@@ -207,6 +207,7 @@ export function createGatewayApp(options: {
   retryDelayFn?: (ms: number, signal?: AbortSignal) => Promise<boolean>;
   preflightRetryMaxElapsedMs?: number;
   claim503MaxAttempts?: number;
+  pendingFinalizeFlushIntervalMs?: number;
   onLeaseLost?: (reason: string, error?: unknown) => void;
 }): GatewayApp {
   const { config, backend, adapters } = options;
@@ -266,6 +267,9 @@ export function createGatewayApp(options: {
     deliveryService,
     dataTaskNotifications,
     webBaseUrl: config.webBaseUrl,
+    pendingFinalizeFlushIntervalMs:
+      options.pendingFinalizeFlushIntervalMs ??
+      config.pendingFinalizeFlushIntervalMs,
   });
   const orchestrator = new ChannelGatewayOrchestrator({
     backend,
@@ -288,6 +292,7 @@ export function createGatewayApp(options: {
     // attachment uploads, in-delivery retry waits, and long-polling loops BEFORE waiting on
     // any async teardown, and prevent any post-lease-loss I-7 settlement.
     leaseReady = false;
+    agentRoutes.dispose();
     deliveryService.abortOnLeaseLost();
     dataTaskNotifications.abortOnLeaseLost();
     backend.setGatewayEpoch?.(null);
@@ -851,6 +856,7 @@ export function createGatewayApp(options: {
           orchestrator.dispatchStartupRecoverySnapshot(startupRecoverySnapshot);
         }
       }
+      agentRoutes.startPendingFinalizationSweeper();
       const addr = server.address() as AddressInfo;
       return { host: addr.address, port: addr.port };
     },

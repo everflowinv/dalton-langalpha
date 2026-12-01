@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Unified sandbox connector transport helper for Dalton skills.
 
-Resolves dedicated Batch 3 MCP connectors (`dalton_sec`, `dalton_macro`,
+Resolves dedicated Batch 3b + Batch 4 MCP connectors (`dalton_sec`, `dalton_macro`,
 `dalton_company_wiki`, `dalton_research_all`, `dalton_guidepoint`,
-`dalton_sales_notes`, `dalton_tmtb`, `dalton_funda_ai`) when mounted in the
-workspace MCP config **and** exposing the requested tool and parameters, with
-transparent fallback to the legacy `researchdata` wrapper or explicit
-`DALTON_RESEARCHDATA_URL` HTTP bridge.
+`dalton_sales_notes`, `dalton_tmtb`, `dalton_funda_ai`, `dalton_alphaengine`,
+`dalton_office`, `dalton_estimates`, `dalton_cnhk`, `dalton_market_regime`,
+`dalton_community`, `dalton_discord_history`) at highest priority whenever mounted
+in the workspace MCP config **and** exposing the requested tool and parameters,
+falling back to the legacy `researchdata` wrapper or explicit `DALTON_RESEARCHDATA_URL`
+HTTP bridge only when the dedicated connector is absent (e.g. `b3b_steady` or rollback).
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import urllib.request
 from typing import Any
 
 ROUTE_TO_DEDICATED_SERVER: dict[str, str] = {
+    # Batch 3b public + host research connectors
     "sec": "dalton_sec",
     "macro": "dalton_macro",
     "fred": "dalton_macro",
@@ -29,6 +32,19 @@ ROUTE_TO_DEDICATED_SERVER: dict[str, str] = {
     "funda-ai": "dalton_funda_ai",
     "all": "dalton_research_all",
     "sales-mail": "dalton_research_all",
+    # Batch 4 dedicated connectors
+    "alphaengine": "dalton_alphaengine",
+    "transcript": "dalton_alphaengine",
+    "tmeet": "dalton_office",
+    "gcal": "dalton_office",
+    "estimates": "dalton_estimates",
+    "cn-hk": "dalton_cnhk",
+    "market-regime": "dalton_market_regime",
+    "xueqiu": "dalton_community",
+    "employee": "dalton_community",
+    "last30days": "dalton_community",
+    "x-timeline": "dalton_community",
+    "discord-history": "dalton_discord_history",
 }
 
 SEC_OPERATION_TO_TOOL: dict[str, str] = {
@@ -83,7 +99,7 @@ MACRO_OPERATION_TO_TOOL: dict[str, str] = {
     "list_macro_catalog": "list_macro_catalog",
 }
 
-# Research connectors whose MCP tools take top-level `(query, ticker, document, start, end, limit, timeout, params)`
+# Research connectors whose MCP tools take top-level `(query, ticker, document, doc_id, start, end, limit, timeout, params)`
 # rather than flattened filter kwargs.
 _NESTED_PARAMS_SERVERS: frozenset[str] = frozenset(
     {
@@ -93,11 +109,12 @@ _NESTED_PARAMS_SERVERS: frozenset[str] = frozenset(
         "dalton_tmtb",
         "dalton_funda_ai",
         "dalton_research_all",
+        "dalton_alphaengine",
     }
 )
 
 _RESEARCH_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
-    {"query", "ticker", "document", "start", "end", "limit", "timeout"}
+    {"query", "ticker", "document", "doc_id", "start", "end", "limit", "timeout", "filter_type", "roadshow_id"}
 )
 
 MIGRATED_RESEARCH_CONNECTORS: dict[str, str] = {
@@ -107,13 +124,50 @@ MIGRATED_RESEARCH_CONNECTORS: dict[str, str] = {
     "tmtb": "dalton_tmtb",
     "funda-ai": "dalton_funda_ai",
     "all": "dalton_research_all",
+    "alphaengine": "dalton_alphaengine",
+    "transcript": "dalton_alphaengine",
+    "tmeet": "dalton_office",
+    "gcal": "dalton_office",
+    "discord-history": "dalton_discord_history",
+}
+
+COMMUNITY_ROUTE_TO_TOOL: dict[str, str] = {
+    "xueqiu": "xueqiu",
+    "employee": "employee",
+    "last30days": "last30days",
+    "x-timeline": "x_timeline",
 }
 
 LEGACY_SERVER = "researchdata"
 
+BATCH4_COMMERCIAL_SERVERS: tuple[str, ...] = (
+    "dalton_alphaengine",
+    "dalton_office",
+    "dalton_estimates",
+    "dalton_cnhk",
+    "dalton_market_regime",
+    "dalton_community",
+)
 
-def load_mcp_servers_config(config_path: str | None = None) -> tuple[dict[str, Any] | None, str]:
-    """Read `servers` mapping from workspace `.agents/tools/mcp_client_config.json`."""
+BATCH4_SERVERS: tuple[str, ...] = (
+    *BATCH4_COMMERCIAL_SERVERS,
+    "dalton_discord_history",
+)
+
+
+_VALID_CUTOVER_STATES: frozenset[str] = frozenset(
+    {
+        "core_split_public",
+        "b3b_steady",
+        "b4_forwarding",
+        "b4_discord_only",
+        "cutover_mode_conflict",
+    }
+)
+
+
+def _load_mcp_config_dict(config_path: str | None = None) -> tuple[dict[str, Any] | None, str]:
+    """Read top-level JSON object from workspace `.agents/tools/mcp_client_config.json`."""
     path = config_path or os.environ.get(
         "PTC_WORKSPACE_CONFIG", ".agents/tools/mcp_client_config.json"
     )
@@ -129,6 +183,167 @@ def load_mcp_servers_config(config_path: str | None = None) -> tuple[dict[str, A
             None,
             f"工作区 MCP 配置结构不对（{path}）：顶层须为 JSON 对象、servers 须为对象映射",
         )
+    return cfg, ""
+
+
+def resolve_cutover_state_name(*, config_path: str | None = None) -> str:
+    """Resolve the unified connector cutover state name without failing if ``src`` is unavailable.
+
+    Precedence:
+    1. Server-resolved ``dalton_cutover_state`` / ``dalton_profile`` stamped into workspace
+       ``mcp_client_config.json`` (authoritative in standard sandboxes that carry neither host
+       env vars nor ``src.dalton``).
+    2. Explicit deployment/cutover environment variables (``DALTON_PROFILE``, ``APP_ENV``,
+       ``DALTON_BATCH4_CONNECTORS_ENABLED``, ``DALTON_BRIDGE_MCP_MODE``). Core mode is entered
+       ONLY when an explicit core profile marker is present.
+    3. Default when unreadable / unset: Everflow steady state (``b3b_steady``) — never Core and
+       never Batch 4 unless ``b4_forwarding`` / ``b4_discord_only`` is explicitly read.
+    """
+    cfg, _err = _load_mcp_config_dict(config_path=config_path)
+    if isinstance(cfg, dict):
+        cfg_state = str(cfg.get("dalton_cutover_state") or "").strip().lower()
+        if cfg_state in _VALID_CUTOVER_STATES:
+            return cfg_state
+        cfg_profile = str(cfg.get("dalton_profile") or "").strip().lower()
+        if cfg_profile == "core":
+            return "core_split_public"
+
+    profile = os.environ.get("DALTON_PROFILE", "").strip().lower()
+    app_env = os.environ.get("APP_ENV", "").strip().lower()
+    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
+    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
+
+    if not any((profile, app_env, raw_b4, raw_mode)):
+        return "b3b_steady"
+
+    try:
+        from src.dalton.capabilities import resolve_connector_cutover_state
+
+        return str(resolve_connector_cutover_state().value)
+    except ValueError:
+        return "cutover_mode_conflict"
+    except Exception:
+        pass
+
+    if profile not in {"", "everflow", "core"}:
+        return "cutover_mode_conflict"
+    if profile == "core" and app_env not in {"", "core"}:
+        return "cutover_mode_conflict"
+    if profile == "everflow" and app_env == "core":
+        return "cutover_mode_conflict"
+    if profile == "core" or app_env == "core":
+        return "core_split_public"
+
+    if raw_b4 in {"", "0", "false", "no", "off"}:
+        b4_enabled = False
+    elif raw_b4 in {"1", "true", "yes", "on"}:
+        b4_enabled = True
+    else:
+        return "cutover_mode_conflict"
+
+    mcp_mode = raw_mode or "full"
+    if not b4_enabled and mcp_mode == "full":
+        return "b3b_steady"
+    if b4_enabled and mcp_mode == "forward_migrated":
+        return "b4_forwarding"
+    if b4_enabled and mcp_mode == "discord_only":
+        return "b4_discord_only"
+    return "cutover_mode_conflict"
+
+
+def _is_server_enabled_in_config(servers: dict[str, Any] | None, name: str) -> bool:
+    if servers is None:
+        return False
+    entry = servers.get(name)
+    if entry is None:
+        return False
+    if isinstance(entry, dict) and entry.get("enabled") is False:
+        return False
+    return True
+
+
+def resolve_batch4_plan_entry(
+    server_name: str,
+    *,
+    config_path: str | None = None,
+) -> str:
+    """Resolve which entry shape a weekly plan script should emit for ``server_name``.
+
+    Returns one of ``"dedicated"``, ``"legacy"``, or ``"unavailable"``:
+    - Cutover state restricts which entry shapes are allowed (e.g. ``b3b_steady`` /
+      rollback never allows Batch 4 dedicated calls even if a stale workspace MCP config
+      still lists them; ``b4_discord_only`` never allows legacy bridge calls for migrated
+      routes; ``dalton_sec`` legacy calls are retired in both ``b4_forwarding`` and
+      ``b4_discord_only``).
+    - When workspace MCP config is readable, it confirms whether the allowed target server
+      is actually mounted and enabled — a missing server in a read config is NEVER promoted
+      to mounted by cutover state alone.
+    """
+    state = resolve_cutover_state_name(config_path=config_path)
+    servers, _err = load_mcp_servers_config(config_path=config_path)
+
+    if server_name == "dalton_sec":
+        if state == "core_split_public":
+            if servers is None or _is_server_enabled_in_config(servers, "dalton_sec"):
+                return "dedicated"
+            return "unavailable"
+        if state in ("b4_forwarding", "b4_discord_only"):
+            if servers is None or _is_server_enabled_in_config(servers, "dalton_sec"):
+                return "dedicated"
+            return "unavailable"
+        if state == "b3b_steady":
+            if servers is None or _is_server_enabled_in_config(servers, LEGACY_SERVER):
+                return "legacy"
+            return "unavailable"
+        return "unavailable"
+
+    if state == "b3b_steady":
+        if servers is None or _is_server_enabled_in_config(servers, LEGACY_SERVER):
+            return "legacy"
+        return "unavailable"
+
+    if state == "b4_forwarding":
+        if servers is None:
+            return "dedicated"
+        if _is_server_enabled_in_config(servers, server_name):
+            return "dedicated"
+        if _is_server_enabled_in_config(servers, LEGACY_SERVER):
+            return "legacy"
+        return "unavailable"
+
+    if state == "b4_discord_only":
+        if servers is None:
+            return "dedicated"
+        if _is_server_enabled_in_config(servers, server_name):
+            return "dedicated"
+        return "unavailable"
+
+    return "unavailable"
+
+
+def is_batch4_server_active(
+    server_name: str | None = None,
+    *,
+    config_path: str | None = None,
+) -> bool:
+    """Return True only when cutover state allows Batch 4 AND the target server is mounted (or no config exists)."""
+    if server_name:
+        return resolve_batch4_plan_entry(server_name, config_path=config_path) == "dedicated"
+
+    state = resolve_cutover_state_name(config_path=config_path)
+    if state not in ("b4_forwarding", "b4_discord_only"):
+        return False
+    servers, _err = load_mcp_servers_config(config_path=config_path)
+    if servers is not None:
+        return any(_is_server_enabled_in_config(servers, srv) for srv in BATCH4_COMMERCIAL_SERVERS)
+    return True
+
+
+def load_mcp_servers_config(config_path: str | None = None) -> tuple[dict[str, Any] | None, str]:
+    """Read `servers` mapping from workspace `.agents/tools/mcp_client_config.json`."""
+    cfg, err = _load_mcp_config_dict(config_path=config_path)
+    if cfg is None:
+        return None, err
     return dict(cfg.get("servers") or {}), ""
 
 
@@ -310,15 +525,53 @@ def resolve_connector_transport(
     tool_name: str | None = None,
     required_params: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Resolve the active transport for a logical research/finance route.
+    """Resolve the active transport for a logical research/finance/macro/community route.
 
-    Priority:
-      1. Explicit `DALTON_RESEARCHDATA_URL` HTTP override -> `mode="bridge"`.
-      2. When `prefer_dedicated=True` and the route's dedicated MCP server is mounted
-         AND exposes `tool_name` + `required_params` -> `mode="dedicated"`.
+    Priority (§3.1 #1 — dedicated connectors always win over env bridge overrides):
+      1. When `prefer_dedicated=True` and the route's dedicated MCP server is mounted in
+         `.agents/tools/mcp_client_config.json` AND exposes `tool_name` + `required_params`
+         -> `mode="dedicated"`.
+      2. Explicit `DALTON_RESEARCHDATA_URL` HTTP fallback (only when dedicated connector is
+         absent/unsupported, e.g. `b3b_steady` or rollback) -> `mode="bridge"`.
       3. Legacy `researchdata` MCP server when mounted -> `mode="legacy"`, `server="researchdata"`.
       4. Dedicated server fallback if `prefer_dedicated=False` and `researchdata` is absent.
     """
+    servers_cfg, err = load_mcp_servers_config(config_path=config_path)
+    dedicated_server = ROUTE_TO_DEDICATED_SERVER.get(route)
+    reasons: list[str] = []
+
+    def _try_dedicated() -> dict[str, Any] | None:
+        if not dedicated_server or not servers_cfg or dedicated_server not in servers_cfg:
+            return None
+        supported, support_err = _diagnose_server_tool_support(
+            dedicated_server,
+            tool_name,
+            required_params=required_params,
+            servers_cfg=servers_cfg,
+        )
+        if not supported:
+            if support_err:
+                reasons.append(support_err)
+            return None
+        call_fn, call_err = _resolve_mcp_callable(dedicated_server)
+        if callable(call_fn):
+            return {
+                "mode": "dedicated",
+                "server": dedicated_server,
+                "call": call_fn,
+                "error": "",
+            }
+        if call_err:
+            reasons.append(call_err)
+        return None
+
+    # 1. Dedicated connector has highest priority (cannot be hijacked by DALTON_RESEARCHDATA_URL).
+    if prefer_dedicated:
+        ded_hit = _try_dedicated()
+        if ded_hit is not None:
+            return ded_hit
+
+    # 2. Explicit DALTON_RESEARCHDATA_URL HTTP bridge fallback (pre-cutover / rollback / tests).
     bridge_url = os.environ.get("DALTON_RESEARCHDATA_URL", "").strip()
     if bridge_url:
         return {
@@ -328,43 +581,27 @@ def resolve_connector_transport(
             "error": "",
         }
 
-    servers_cfg, err = load_mcp_servers_config(config_path=config_path)
     if servers_cfg is None:
         return {"mode": None, "server": None, "call": None, "error": err}
 
-    dedicated_server = ROUTE_TO_DEDICATED_SERVER.get(route)
-    order: list[tuple[str, str]] = []
-    if prefer_dedicated and dedicated_server:
-        order.append(("dedicated", dedicated_server))
-    order.append(("legacy", LEGACY_SERVER))
-    if not prefer_dedicated and dedicated_server:
-        order.append(("dedicated", dedicated_server))
-
-    reasons: list[str] = []
-    for mode, server_name in order:
-        if server_name not in servers_cfg:
-            continue
-        if mode == "dedicated":
-            supported, support_err = _diagnose_server_tool_support(
-                server_name,
-                tool_name,
-                required_params=required_params,
-                servers_cfg=servers_cfg,
-            )
-            if not supported:
-                if support_err:
-                    reasons.append(support_err)
-                continue
-        call_fn, call_err = _resolve_mcp_callable(server_name)
+    # 3. Legacy `researchdata` MCP wrapper fallback when mounted (`b3b_steady` / rollback).
+    if LEGACY_SERVER in servers_cfg:
+        call_fn, call_err = _resolve_mcp_callable(LEGACY_SERVER)
         if callable(call_fn):
             return {
-                "mode": mode,
-                "server": server_name,
+                "mode": "legacy",
+                "server": LEGACY_SERVER,
                 "call": call_fn,
                 "error": "",
             }
         if call_err:
             reasons.append(call_err)
+
+    # 4. Dedicated server fallback when `prefer_dedicated=False` and `researchdata` is absent.
+    if not prefer_dedicated:
+        ded_hit = _try_dedicated()
+        if ded_hit is not None:
+            return ded_hit
 
     wanted = dedicated_server or LEGACY_SERVER
     if reasons:
@@ -515,7 +752,36 @@ def _prepare_research_dedicated_args(
 ) -> tuple[str, str, dict[str, Any]]:
     """Build `(server_name, tool_name, call_args)` matching each dedicated server's real schema."""
     server_name = ROUTE_TO_DEDICATED_SERVER.get(route, "")
-    tool_name = "sales_mail" if route == "sales-mail" else operation
+    if route == "sales-mail":
+        tool_name = "sales_mail"
+    elif route == "transcript":
+        tool_name = "transcript"
+    elif route in ("tmeet", "gcal"):
+        tool_name = route
+    elif route == "discord-history":
+        tool_name = "research"
+    else:
+        tool_name = operation
+
+    if route == "discord-history":
+        call_args: dict[str, Any] = {"route": "discord-history"}
+        if operation:
+            call_args["operation"] = operation
+        else:
+            call_args["operation"] = "list_messages"
+        for key, value in arguments.items():
+            if key in ("route", "operation") or value is None:
+                continue
+            call_args[key] = value
+        return server_name, tool_name, call_args
+
+    if route in ("tmeet", "gcal"):
+        call_args = {"operation": operation} if operation else {}
+        for key, value in arguments.items():
+            if key in ("route", "operation") or value is None:
+                continue
+            call_args[key] = value
+        return server_name, tool_name, call_args
 
     if server_name in _NESTED_PARAMS_SERVERS:
         nested: dict[str, Any] = {}
@@ -524,7 +790,7 @@ def _prepare_research_dedicated_args(
             for nk, nv in raw_nested.items():
                 if nv is not None:
                     nested[nk] = nv
-        call_args: dict[str, Any] = {}
+        call_args = {}
         if route == "sales-mail" and operation:
             call_args["operation"] = operation
         for key, value in arguments.items():
@@ -551,13 +817,48 @@ def _prepare_research_dedicated_args(
     return server_name, tool_name, flat_args
 
 
+def _prepare_finance_dedicated_args(
+    route: str,
+    operation: str,
+    arguments: dict[str, Any],
+) -> tuple[str, str, dict[str, Any]]:
+    if route == "sec":
+        tool_name, args = _prepare_sec_dedicated_args(operation, arguments)
+        return "dalton_sec", tool_name, args
+    if route == "estimates":
+        tool_name = operation or "consensus"
+        args = {k: v for k, v in arguments.items() if k not in ("route", "operation") and v is not None}
+        return "dalton_estimates", tool_name, args
+    if route == "cn-hk":
+        tool_name = operation or "filings"
+        args = {k: v for k, v in arguments.items() if k not in ("route", "operation") and v is not None}
+        return "dalton_cnhk", tool_name, args
+    return "", "", {}
+
+
+def _prepare_community_dedicated_args(
+    route: str,
+    operation: str,
+    arguments: dict[str, Any],
+) -> tuple[str, str, dict[str, Any]]:
+    tool_name = COMMUNITY_ROUTE_TO_TOOL.get(route, "")
+    if not tool_name:
+        return "", "", {}
+    args = {k: v for k, v in arguments.items() if k != "route" and v is not None}
+    if route == "last30days":
+        args.pop("operation", None)
+    elif operation and "operation" not in args:
+        args["operation"] = operation
+    return "dalton_community", tool_name, args
+
+
 def resolve_dedicated_for_legacy_call(
     tool_name: str,
     arguments: dict[str, Any],
     *,
     config_path: str | None = None,
 ) -> tuple[str | None, str | None, dict[str, Any]]:
-    """Map a legacy `(tool_name, arguments)` call to a dedicated Batch 3 MCP tool when supported.
+    """Map a legacy `(tool_name, arguments)` call to a dedicated Batch 3b/4 MCP tool when supported.
 
     Checks that the target server is mounted in workspace MCP config AND exposes
     the mapped tool and required parameters. Returns `(None, None, {})` when the
@@ -566,41 +867,80 @@ def resolve_dedicated_for_legacy_call(
     route = str(arguments.get("route") or "").strip().lower()
     operation = str(arguments.get("operation") or "").strip()
 
-    if tool_name == "finance" and route == "sec":
-        if operation not in SEC_OPERATION_TO_TOOL:
+    if tool_name == "finance":
+        if route == "sec":
+            if operation not in SEC_OPERATION_TO_TOOL:
+                return None, None, {}
+            server, mapped_tool, mapped_args = _prepare_finance_dedicated_args(
+                route, operation, arguments
+            )
+        elif route in ("estimates", "cn-hk"):
+            server, mapped_tool, mapped_args = _prepare_finance_dedicated_args(
+                route, operation, arguments
+            )
+        else:
             return None, None, {}
-        mapped_tool, mapped_args = _prepare_sec_dedicated_args(operation, arguments)
+        if not server or not mapped_tool:
+            return None, None, {}
         servers_cfg, _ = load_mcp_servers_config(config_path=config_path)
         if not server_supports_tool(
-            "dalton_sec",
+            server,
             mapped_tool,
             required_params=set(mapped_args.keys()),
             servers_cfg=servers_cfg,
         ):
             return None, None, {}
-        return "dalton_sec", mapped_tool, mapped_args
+        return server, mapped_tool, mapped_args
 
-    if tool_name == "macro" and route in ("fred", "treasury", "macro"):
-        op_clean = (operation or route).strip().lower()
-        mapped_tool = MACRO_OPERATION_TO_TOOL.get(op_clean)
-        if not mapped_tool:
+    if tool_name == "macro":
+        if route in ("fred", "treasury", "macro"):
+            op_clean = (operation or route).strip().lower()
+            mapped_tool = MACRO_OPERATION_TO_TOOL.get(op_clean)
+            if not mapped_tool:
+                return None, None, {}
+            mapped_args = {
+                k: v for k, v in arguments.items() if k not in ("route", "operation") and v is not None
+            }
+            if op_clean in ("tga", "debt") and "dataset" not in mapped_args:
+                mapped_args["dataset"] = op_clean
+            server = "dalton_macro"
+        elif route == "market-regime":
+            mapped_tool = operation or "snapshot"
+            mapped_args = {
+                k: v for k, v in arguments.items() if k not in ("route", "operation") and v is not None
+            }
+            server = "dalton_market_regime"
+        else:
             return None, None, {}
-        mapped_args = {
-            k: v for k, v in arguments.items() if k not in ("route", "operation") and v is not None
-        }
-        if op_clean in ("tga", "debt") and "dataset" not in mapped_args:
-            mapped_args["dataset"] = op_clean
         servers_cfg, _ = load_mcp_servers_config(config_path=config_path)
         if not server_supports_tool(
-            "dalton_macro",
+            server,
             mapped_tool,
             required_params=set(mapped_args.keys()),
             servers_cfg=servers_cfg,
         ):
             return None, None, {}
-        return "dalton_macro", mapped_tool, mapped_args
+        return server, mapped_tool, mapped_args
 
-    if tool_name == "research" and route in ROUTE_TO_DEDICATED_SERVER and operation:
+    if tool_name == "community" and route in COMMUNITY_ROUTE_TO_TOOL:
+        server, mapped_tool, mapped_args = _prepare_community_dedicated_args(
+            route, operation, arguments
+        )
+        if not server or not mapped_tool:
+            return None, None, {}
+        servers_cfg, _ = load_mcp_servers_config(config_path=config_path)
+        if not server_supports_tool(
+            server,
+            mapped_tool,
+            required_params=set(mapped_args.keys()),
+            servers_cfg=servers_cfg,
+        ):
+            return None, None, {}
+        return server, mapped_tool, mapped_args
+
+    if tool_name == "research" and route in ROUTE_TO_DEDICATED_SERVER and (
+        operation or route in ("transcript", "discord-history")
+    ):
         server, mapped_tool, mapped_args = _prepare_research_dedicated_args(
             route, operation, arguments
         )
@@ -736,3 +1076,163 @@ def call_research_route(
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
     return {"ok": False, "status": "unconfigured", "error": transport["error"]}
+
+
+def call_finance_route(
+    route: str,
+    operation: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    prefer_dedicated: bool = True,
+    timeout: int = 120,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Invoke a finance connector (`sec`, `estimates`, `cn-hk`) on its dedicated MCP server or legacy `researchdata`."""
+    if route == "sec":
+        return call_sec_operation(
+            operation,
+            dict(arguments or {}),
+            prefer_dedicated=prefer_dedicated,
+            timeout=timeout,
+            config_path=config_path,
+        )
+    args_in = dict(arguments or {})
+    _srv, tool_name, ded_args = _prepare_finance_dedicated_args(route, operation, args_in)
+    transport = resolve_connector_transport(
+        route,
+        prefer_dedicated=prefer_dedicated,
+        config_path=config_path,
+        tool_name=tool_name,
+        required_params=set(ded_args.keys()),
+    )
+    if transport["mode"] == "dedicated":
+        try:
+            raw = transport["call"](transport["server"], tool_name, ded_args)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
+        return _normalize_wrapper_output(raw)
+    legacy_args = {"route": route, "operation": operation, **args_in}
+    if transport["mode"] == "bridge":
+        return _call_bridge_http(transport["call"], "finance", legacy_args, timeout=timeout)
+    if transport["mode"] == "legacy":
+        try:
+            raw = transport["call"](LEGACY_SERVER, "finance", legacy_args)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
+        return _normalize_wrapper_output(raw)
+    return {"ok": False, "status": "unconfigured", "error": transport["error"]}
+
+
+def call_community_route(
+    route: str,
+    operation: str = "",
+    arguments: dict[str, Any] | None = None,
+    *,
+    prefer_dedicated: bool = True,
+    timeout: int = 120,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Invoke a community connector (`xueqiu`, `employee`, `last30days`, `x-timeline`) on `dalton_community` or legacy fallback."""
+    args_in = dict(arguments or {})
+    _srv, tool_name, ded_args = _prepare_community_dedicated_args(route, operation, args_in)
+    transport = resolve_connector_transport(
+        route,
+        prefer_dedicated=prefer_dedicated,
+        config_path=config_path,
+        tool_name=tool_name,
+        required_params=set(ded_args.keys()),
+    )
+    if transport["mode"] == "dedicated":
+        try:
+            raw = transport["call"](transport["server"], tool_name, ded_args)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
+        return _normalize_wrapper_output(raw)
+    legacy_args: dict[str, Any] = {"route": route, **args_in}
+    if operation:
+        legacy_args.setdefault("operation", operation)
+    if transport["mode"] == "bridge":
+        return _call_bridge_http(transport["call"], "community", legacy_args, timeout=timeout)
+    if transport["mode"] == "legacy":
+        try:
+            raw = transport["call"](LEGACY_SERVER, "community", legacy_args)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
+        return _normalize_wrapper_output(raw)
+    return {"ok": False, "status": "unconfigured", "error": transport["error"]}
+
+
+def call_office_route(
+    route: str,
+    operation: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    prefer_dedicated: bool = True,
+    timeout: int = 120,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Invoke `tmeet` or `gcal` on `dalton_office` (dedicated highest priority) or legacy fallback."""
+    return call_research_route(
+        route,
+        operation,
+        arguments,
+        prefer_dedicated=prefer_dedicated,
+        timeout=timeout,
+        config_path=config_path,
+    )
+
+
+def call_market_regime_route(
+    operation: str = "snapshot",
+    arguments: dict[str, Any] | None = None,
+    *,
+    prefer_dedicated: bool = True,
+    timeout: int = 65,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Invoke `market-regime` on `dalton_market_regime` (dedicated highest priority) or legacy fallback."""
+    args_in = dict(arguments or {})
+    tool_name = str(operation or "snapshot").strip() or "snapshot"
+    ded_args = {k: v for k, v in args_in.items() if k not in ("route", "operation") and v is not None}
+    transport = resolve_connector_transport(
+        "market-regime",
+        prefer_dedicated=prefer_dedicated,
+        config_path=config_path,
+        tool_name=tool_name,
+        required_params=set(ded_args.keys()),
+    )
+    if transport["mode"] == "dedicated":
+        try:
+            raw = transport["call"](transport["server"], tool_name, ded_args)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
+        return _normalize_wrapper_output(raw)
+    legacy_args = {"route": "market-regime", "operation": tool_name, **ded_args}
+    if transport["mode"] == "bridge":
+        return _call_bridge_http(transport["call"], "macro", legacy_args, timeout=timeout)
+    if transport["mode"] == "legacy":
+        try:
+            raw = transport["call"](LEGACY_SERVER, "macro", legacy_args)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
+        return _normalize_wrapper_output(raw)
+    return {"ok": False, "status": "unconfigured", "error": transport["error"]}
+
+
+def call_discord_history(
+    arguments: dict[str, Any] | None = None,
+    *,
+    operation: str = "list_messages",
+    prefer_dedicated: bool = True,
+    timeout: int = 90,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Invoke `discord-history` on `dalton_discord_history.research` or fallback to legacy `researchdata`."""
+    return call_research_route(
+        "discord-history",
+        operation,
+        arguments,
+        prefer_dedicated=prefer_dedicated,
+        timeout=timeout,
+        config_path=config_path,
+    )

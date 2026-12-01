@@ -314,11 +314,23 @@ PY
 }
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
+  guard_args=(--script "rollback_research_host.sh")
+  if [[ -n "${SNAPSHOT_DIR}" ]]; then
+    guard_args+=(--snapshot-dir "${SNAPSHOT_DIR}")
+  fi
+  if ! rh_verify_rollback_target "${guard_args[@]}" >/dev/null; then
+    echo "ERROR: single-level rollback guard blocked legacy rollback_research_host.sh." >&2
+    exit 1
+  fi
   if [[ -z "${SNAPSHOT_DIR}" ]]; then
-    if ! SNAPSHOT_DIR="$(rh_snapshot_latest)"; then
-      echo "ERROR: could not find a valid latest snapshot under ${RH_SNAPSHOTS_ROOT}" >&2
+    if ! SNAPSHOT_DIR="$(rh_snapshot_latest --allowed-stage none --allowed-stage b3b_pre)"; then
+      echo "ERROR: could not find a valid latest legacy/b3b_pre snapshot under ${RH_SNAPSHOTS_ROOT}" >&2
       exit 1
     fi
+  fi
+  if ! rh_verify_rollback_target --script "rollback_research_host.sh" --snapshot-dir "${SNAPSHOT_DIR}" >/dev/null; then
+    echo "ERROR: single-level rollback guard rejected snapshot ${SNAPSHOT_DIR} for legacy rollback_research_host.sh." >&2
+    exit 1
   fi
   if ! rh_snapshot_verify --snapshot-dir "${SNAPSHOT_DIR}" >/dev/null; then
     echo "ERROR: snapshot integrity verification failed for ${SNAPSHOT_DIR}" >&2
@@ -356,6 +368,16 @@ trap rh_release_ops_lock EXIT
 trap 'rh_release_ops_lock; exit 130' INT
 trap 'rh_release_ops_lock; exit 143' TERM
 rh_acquire_ops_lock "rollback_research_host" || exit 1
+
+# Single-level batch guard under .ops.lock BEFORE closing gate or mutating state
+live_guard_args=(--script "rollback_research_host.sh")
+if [[ -n "${SNAPSHOT_DIR}" ]]; then
+  live_guard_args+=(--snapshot-dir "${SNAPSHOT_DIR}")
+fi
+if ! rh_verify_rollback_target "${live_guard_args[@]}" >/dev/null; then
+  echo "ERROR: single-level rollback guard blocked legacy rollback_research_host.sh (refusing to pause admission or mutate state)." >&2
+  exit 1
+fi
 
 gate_set_extra=()
 if [[ "${NO_DB_LOCK}" -eq 1 ]]; then
@@ -470,9 +492,13 @@ fi
 # Step 1b: Resolve & verify snapshot directory (host gate is already closed & read back;
 # verifies SHA-256 manifest AND frontend rollback target dir/version.json before stopping services)
 if [[ -z "${SNAPSHOT_DIR}" ]]; then
-  if ! SNAPSHOT_DIR="$(rh_snapshot_latest)"; then
-    fail_with_gate_closed "1/7 resolve-snapshot" "Could not find a valid latest snapshot under ${RH_SNAPSHOTS_ROOT}. Pass an explicit verified snapshot directory."
+  if ! SNAPSHOT_DIR="$(rh_snapshot_latest --allowed-stage none --allowed-stage b3b_pre)"; then
+    fail_with_gate_closed "1/7 resolve-snapshot" "Could not find a valid latest legacy/b3b_pre snapshot under ${RH_SNAPSHOTS_ROOT}. Pass an explicit verified snapshot directory."
   fi
+fi
+
+if ! rh_verify_rollback_target --script "rollback_research_host.sh" --snapshot-dir "${SNAPSHOT_DIR}" >/dev/null; then
+  fail_with_gate_closed "1/7 verify-rollback-target" "Snapshot ${SNAPSHOT_DIR} is not eligible for legacy rollback_research_host.sh."
 fi
 
 if ! rh_snapshot_verify --snapshot-dir "${SNAPSHOT_DIR}" >/dev/null; then

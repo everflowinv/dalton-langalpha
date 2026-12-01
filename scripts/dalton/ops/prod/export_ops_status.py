@@ -51,10 +51,12 @@ import fcntl
 import http.client
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import plistlib
 import re
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -70,6 +72,12 @@ DEFAULT_REDIS_DIAG_STALE_SECONDS = 180
 DEFAULT_REDIS_SERVER_SAMPLE_INTERVAL_SECONDS = 30
 DEFAULT_REDIS_SERVER_STALE_SECONDS = DEFAULT_REDIS_SERVER_SAMPLE_INTERVAL_SECONDS * 3
 DEFAULT_REDIS_ALERT_COOLDOWN_SECONDS = 1800
+PG_BASEBACKUP_LABEL = "com.dalton.pg-basebackup"
+DEFAULT_PG_BASEBACKUP_INCR_MAX_AGE_HOURS = 36.0
+DEFAULT_PG_BASEBACKUP_FULL_MAX_AGE_HOURS = 8 * 24.0
+DEFAULT_PG_BASEBACKUP_WEEKLY_FULL_EXEMPT_HOURS = 26.0
+DEFAULT_PG_BASEBACKUP_WEEKLY_FULL_INCR_GRACE_HOURS = 62.0
+DEFAULT_PG_BASEBACKUP_ALERT_COOLDOWN_SECONDS = 6 * 3600
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:8962"
 DEFAULT_RESEARCH_HOST_HEALTH_URL = "http://127.0.0.1:8951/healthz"
 DEFAULT_LEGACY_BRIDGE_HEALTH_URL = "http://127.0.0.1:8960/healthz"
@@ -385,6 +393,705 @@ def inspect_pg_backup_job(
     return job
 
 
+def _parse_pg_basebackup_ts(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _format_human_bytes_compact(num_bytes: int) -> str:
+    val = float(max(0, int(num_bytes)))
+    for unit in ("B", "K", "M", "G", "T"):
+        if val < 1024.0 or unit == "T":
+            if unit == "B":
+                return f"{int(val)}B"
+            if val >= 100:
+                return f"{val:.0f}{unit}"
+            return f"{val:.1f}{unit}"
+        val /= 1024.0
+    return f"{int(num_bytes)}B"
+
+
+def _extract_plist_backup_dir_arg(pdata: Any) -> str:
+    """Extract ``--backup-dir <dir>`` or ``--backup-dir=<dir>`` from launchd ``ProgramArguments``."""
+    if not isinstance(pdata, dict):
+        return ""
+    prog_args = pdata.get("ProgramArguments")
+    if not isinstance(prog_args, list):
+        return ""
+    found = ""
+    i = 0
+    while i < len(prog_args):
+        tok = prog_args[i]
+        if isinstance(tok, str):
+            if tok == "--backup-dir" and i + 1 < len(prog_args) and isinstance(prog_args[i + 1], str):
+                found = prog_args[i + 1].strip()
+                i += 2
+                continue
+            if tok.startswith("--backup-dir="):
+                found = tok.split("=", 1)[1].strip()
+        i += 1
+    return found
+
+
+def resolve_pg_basebackup_dir(
+    *,
+    explicit_dir: Path | None = None,
+    plist_file: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> Path:
+    """Resolve ``pg-base`` directory following the backup launchd job's actual configuration first.
+
+    Precedence:
+      1. Explicit caller argument (``explicit_dir`` / ``--pg-basebackup-dir``)
+      2. ``--backup-dir`` in ``com.dalton.pg-basebackup.plist`` ``ProgramArguments``
+      3. ``EnvironmentVariables.DALTON_PG_BASE_BACKUP_DIR`` in ``com.dalton.pg-basebackup.plist``
+      4. ``${DALTON_BACKUP_ROOT}/pg-base`` from plist ``EnvironmentVariables``
+      5. ``${DALTON_EXTERNAL_MOUNT_ROOT}/Dalton/backups/pg-base`` from plist ``EnvironmentVariables``
+      6. Exporter environment fallback: ``DALTON_PG_BASE_BACKUP_DIR`` -> ``${DALTON_BACKUP_ROOT}/pg-base``
+         -> ``${DALTON_EXTERNAL_MOUNT_ROOT}/Dalton/backups/pg-base`` (default ``/Volumes/EveSSD/Dalton/backups/pg-base``)
+    """
+    if explicit_dir is not None:
+        return Path(explicit_dir).expanduser()
+
+    plist_env: dict[str, Any] = {}
+    plist_cli_dir = ""
+    if plist_file is not None:
+        pdata = load_plist_dict(plist_file)
+        if isinstance(pdata, dict):
+            plist_cli_dir = _extract_plist_backup_dir_arg(pdata)
+            if isinstance(pdata.get("EnvironmentVariables"), dict):
+                plist_env = pdata["EnvironmentVariables"]
+
+    if plist_cli_dir:
+        return Path(plist_cli_dir).expanduser()
+    raw_plist_dir = str(plist_env.get("DALTON_PG_BASE_BACKUP_DIR") or "").strip()
+    if raw_plist_dir:
+        return Path(raw_plist_dir).expanduser()
+    plist_backup_root = str(plist_env.get("DALTON_BACKUP_ROOT") or "").strip()
+    if plist_backup_root:
+        return Path(plist_backup_root).expanduser() / "pg-base"
+    plist_ext_root = str(plist_env.get("DALTON_EXTERNAL_MOUNT_ROOT") or "").strip()
+    if plist_ext_root:
+        return Path(plist_ext_root).expanduser() / "Dalton" / "backups" / "pg-base"
+
+    em = os.environ if env is None else env
+    raw_env = (em.get("DALTON_PG_BASE_BACKUP_DIR") or "").strip()
+    if raw_env:
+        return Path(raw_env).expanduser()
+    backup_root = (em.get("DALTON_BACKUP_ROOT") or "").strip()
+    if backup_root:
+        return Path(backup_root).expanduser() / "pg-base"
+    ext_root = (em.get("DALTON_EXTERNAL_MOUNT_ROOT") or "").strip() or "/Volumes/EveSSD"
+    return Path(ext_root).expanduser() / "Dalton" / "backups" / "pg-base"
+
+
+def _is_pg_basebackup_lock_held(base_dir: Path) -> bool:
+    """Return True iff ``base_dir/.pg-basebackup.lock`` exists as a regular file and is currently locked."""
+    lock_path = base_dir / ".pg-basebackup.lock"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(lock_path), flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return False
+    finally:
+        os.close(fd)
+
+
+def _compact_basebackup_entry(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate one backup record field-by-field; never raises on malformed JSON values."""
+    if raw is None:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, "record_not_object"
+    raw_bid = raw.get("backup_id")
+    if not isinstance(raw_bid, str) or not raw_bid.strip():
+        return None, "missing_backup_id"
+    bid = raw_bid.strip()
+
+    raw_kind = raw.get("kind")
+    kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
+    if kind not in ("full", "incremental"):
+        return None, f"invalid_kind:{bid}"
+
+    raw_size = raw.get("size_bytes", 0)
+    if isinstance(raw_size, bool) or (isinstance(raw_size, float) and not math.isfinite(raw_size)):
+        return None, f"invalid_size_bytes:{bid}"
+    try:
+        size_bytes = int(raw_size if raw_size is not None else 0)
+    except (TypeError, ValueError, OverflowError):
+        return None, f"invalid_size_bytes:{bid}"
+    if size_bytes < 0:
+        return None, f"negative_size_bytes:{bid}"
+
+    raw_completed = raw.get("completed_at") or raw.get("created_at")
+    completed_ts = _parse_pg_basebackup_ts(raw_completed)
+    if completed_ts is None:
+        return None, f"invalid_completed_at:{bid}"
+    completed_at = str(raw_completed).strip()
+
+    raw_verified = raw.get("verified", False)
+    if not isinstance(raw_verified, bool):
+        return None, f"invalid_verified:{bid}"
+
+    raw_human = raw.get("human_size")
+    human_size = (
+        raw_human.strip()
+        if isinstance(raw_human, str) and raw_human.strip()
+        else _format_human_bytes_compact(size_bytes)
+    )
+    raw_tag = raw.get("tag")
+    tag = raw_tag.strip() if isinstance(raw_tag, str) and raw_tag.strip() else "scheduled"
+    raw_ver_at = raw.get("verified_at")
+    verified_at = raw_ver_at.strip() if isinstance(raw_ver_at, str) and raw_ver_at.strip() else None
+
+    return (
+        {
+            "backup_id": bid,
+            "kind": kind,
+            "tag": tag,
+            "completed_at": completed_at,
+            "size_bytes": size_bytes,
+            "human_size": human_size,
+            "verified": raw_verified,
+            "verified_at": verified_at,
+        },
+        None,
+    )
+
+
+def _iso_week_pair(ts: datetime, tz: Any) -> tuple[int, int]:
+    iso = ts.astimezone(tz).isocalendar()
+    return (int(iso.year), int(iso.week))
+
+
+def _load_pg_basebackup_state(
+    base_dir: Path,
+    *,
+    now: datetime | None = None,
+    tz: Any = UTC,
+) -> dict[str, Any]:
+    """Read ``status.json`` and scan ``meta/*.json`` under ``base_dir``, isolating corrupt records."""
+    summary: dict[str, Any] = {
+        "initialized": False,
+        "last_run_at": None,
+        "last_run_ok": None,
+        "last_error": None,
+        "latest_full": None,
+        "latest_incremental": None,
+        "latest_verified": None,
+        "verified_fulls_this_week": 0,
+        "corrupt_records": [],
+        "backup_in_progress": False,
+    }
+    if not base_dir.is_dir():
+        return summary
+
+    summary["backup_in_progress"] = _is_pg_basebackup_lock_held(base_dir)
+    now_utc = (now or datetime.now(UTC)).astimezone(UTC)
+    cur_week = _iso_week_pair(now_utc, tz)
+    corrupt: list[str] = []
+
+    status_path = base_dir / "status.json"
+    if status_path.is_file():
+        summary["initialized"] = True
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                corrupt.append("status.json:not_object")
+            else:
+                raw_last_run = loaded.get("last_run_at")
+                if isinstance(raw_last_run, str) and _parse_pg_basebackup_ts(raw_last_run) is not None:
+                    summary["last_run_at"] = raw_last_run.strip()
+                raw_ok = loaded.get("last_run_ok")
+                if isinstance(raw_ok, bool):
+                    summary["last_run_ok"] = raw_ok
+                raw_err = loaded.get("last_error")
+                if isinstance(raw_err, str) and raw_err.strip():
+                    summary["last_error"] = raw_err.strip()
+                expected_slot_kind = {
+                    "latest_full": "full",
+                    "latest_incremental": "incremental",
+                    "latest_verified": None,
+                }
+                for field_name, req_kind in expected_slot_kind.items():
+                    try:
+                        entry, err_reason = _compact_basebackup_entry(loaded.get(field_name))
+                    except Exception as exc:
+                        corrupt.append(f"status.json:{field_name}:{type(exc).__name__}")
+                        continue
+                    if err_reason:
+                        corrupt.append(f"status.json:{field_name}:{err_reason}")
+                    elif entry is not None:
+                        if req_kind is not None and entry.get("kind") != req_kind:
+                            corrupt.append(
+                                f"status.json:{field_name}:kind_mismatch:{entry.get('kind')}"
+                            )
+                        elif field_name == "latest_verified" and entry.get("verified") is not True:
+                            corrupt.append(f"status.json:{field_name}:unverified_slot")
+                        else:
+                            summary[field_name] = entry
+        except Exception as exc:
+            corrupt.append(f"status.json:{type(exc).__name__}")
+
+    meta_dir = base_dir / "meta"
+    meta_entries: list[dict[str, Any]] = []
+    if meta_dir.is_dir():
+        for path in sorted(meta_dir.glob("*.json")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            summary["initialized"] = True
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                comp, err_reason = _compact_basebackup_entry(raw)
+            except Exception as exc:
+                corrupt.append(f"meta/{path.name}:{type(exc).__name__}")
+                continue
+            if err_reason or comp is None:
+                corrupt.append(f"meta/{path.name}:{err_reason or 'invalid'}")
+                continue
+            meta_entries.append(comp)
+
+    if meta_entries:
+        meta_entries.sort(
+            key=lambda e: (
+                _parse_pg_basebackup_ts(e.get("completed_at")) or datetime.min.replace(tzinfo=UTC),
+                str(e.get("backup_id") or ""),
+            )
+        )
+        verified_entries = [e for e in meta_entries if e.get("verified") is True]
+        fulls = [e for e in meta_entries if e.get("kind") == "full"]
+        verified_fulls = [e for e in verified_entries if e.get("kind") == "full"]
+        incrs = [e for e in meta_entries if e.get("kind") == "incremental"]
+        verified_incrs = [e for e in verified_entries if e.get("kind") == "incremental"]
+
+        # Authoritative meta/*.json records always take precedence over status.json slots.
+        if verified_fulls or fulls:
+            summary["latest_full"] = (verified_fulls or fulls)[-1]
+        if verified_incrs or incrs:
+            summary["latest_incremental"] = (verified_incrs or incrs)[-1]
+        if verified_entries:
+            summary["latest_verified"] = verified_entries[-1]
+        if summary["last_run_at"] is None:
+            summary["last_run_at"] = meta_entries[-1].get("completed_at")
+
+        summary["verified_fulls_this_week"] = sum(
+            1
+            for e in verified_fulls
+            if (ts := _parse_pg_basebackup_ts(e.get("completed_at"))) is not None
+            and _iso_week_pair(ts, tz) == cur_week
+        )
+    elif isinstance(summary["latest_full"], dict) and summary["latest_full"].get("verified") is True:
+        fts = _parse_pg_basebackup_ts(summary["latest_full"].get("completed_at"))
+        if fts is not None and _iso_week_pair(fts, tz) == cur_week:
+            summary["verified_fulls_this_week"] = 1
+
+    if summary["latest_verified"] is None:
+        cands = [
+            e
+            for e in (summary["latest_full"], summary["latest_incremental"])
+            if isinstance(e, dict) and e.get("verified") is True
+        ]
+        if cands:
+            cands.sort(
+                key=lambda e: (
+                    _parse_pg_basebackup_ts(e.get("completed_at")) or datetime.min.replace(tzinfo=UTC),
+                    str(e.get("backup_id") or ""),
+                )
+            )
+            summary["latest_verified"] = cands[-1]
+
+    summary["corrupt_records"] = corrupt
+    return summary
+
+
+def evaluate_pg_basebackup_staleness(
+    *,
+    latest_full: dict[str, Any] | None,
+    latest_incremental: dict[str, Any] | None,
+    latest_verified: dict[str, Any] | None = None,
+    verified_fulls_this_week: int | None = None,
+    backup_in_progress: bool = False,
+    enabled: bool = True,
+    now: datetime | None = None,
+    tz: Any = UTC,
+    incr_max_age_hours: float = DEFAULT_PG_BASEBACKUP_INCR_MAX_AGE_HOURS,
+    full_max_age_hours: float = DEFAULT_PG_BASEBACKUP_FULL_MAX_AGE_HOURS,
+    weekly_full_exempt_hours: float = DEFAULT_PG_BASEBACKUP_WEEKLY_FULL_EXEMPT_HOURS,
+    weekly_full_incr_grace_hours: float = DEFAULT_PG_BASEBACKUP_WEEKLY_FULL_INCR_GRACE_HOURS,
+) -> list[dict[str, Any]]:
+    """Evaluate staleness rules (>36h without verified incremental or >8d without verified full).
+
+    Incremental timing rule:
+    - Always timed strictly against ``latest_incremental`` (threshold: 36 hours).
+    - **Weekly full-day exemption**: ONLY when the current ISO week has **exactly 1** verified
+      full backup completed within the last 26 hours (``weekly_full_exempt_hours``, covering the
+      next day's scheduled incremental completion window) AND any prior verified incremental is
+      within 62 hours (``weekly_full_incr_grace_hours``, or no incremental exists yet during
+      initial week-1 bootstrap). Repeated full backups in the same week
+      (``verified_fulls_this_week >= 2``) never suppress ``incremental_overdue``.
+    - **In-progress lock exemption**: While ``.pg-basebackup.lock`` is actively held by a running
+      backup (``backup_in_progress=True``), ``incremental_overdue`` is suppressed to avoid
+      mid-run false alerts.
+    """
+    _ = latest_verified  # Retained in signature for backward compatibility; timing uses latest_full & latest_incremental.
+    if not enabled:
+        return []
+    now_utc = (now or datetime.now(UTC)).astimezone(UTC)
+    cur_week = _iso_week_pair(now_utc, tz)
+    issues: list[dict[str, Any]] = []
+
+    full_ok = (
+        isinstance(latest_full, dict)
+        and latest_full.get("kind") == "full"
+        and latest_full.get("verified") is True
+    )
+    full_ts = _parse_pg_basebackup_ts(latest_full.get("completed_at")) if full_ok else None
+    full_age_h: float | None = None
+    if not full_ok or full_ts is None:
+        issues.append(
+            {
+                "reason": "full_overdue",
+                "detail": f"超过 {int(round(full_max_age_hours / 24))} 天无校验通过的全量物理备份（尚未发现有效全量）",
+            }
+        )
+    else:
+        full_age_h = (now_utc - full_ts).total_seconds() / 3600.0
+        if full_age_h > float(full_max_age_hours):
+            issues.append(
+                {
+                    "reason": "full_overdue",
+                    "detail": (
+                        f"距最近校验通过的全量物理备份已过 {full_age_h / 24.0:.1f} 天"
+                        f"（阈值 {full_max_age_hours / 24.0:.0f} 天）"
+                    ),
+                }
+            )
+
+    incr_ok = (
+        isinstance(latest_incremental, dict)
+        and latest_incremental.get("kind") == "incremental"
+        and latest_incremental.get("verified") is True
+    )
+    incr_ts = _parse_pg_basebackup_ts(latest_incremental.get("completed_at")) if incr_ok else None
+    incr_age_h = ((now_utc - incr_ts).total_seconds() / 3600.0) if incr_ts is not None else None
+
+    eff_week_fulls = (
+        int(verified_fulls_this_week)
+        if verified_fulls_this_week is not None
+        else (1 if (full_ts is not None and _iso_week_pair(full_ts, tz) == cur_week) else 0)
+    )
+    weekly_full_day_exempt = bool(
+        full_ok
+        and full_ts is not None
+        and full_age_h is not None
+        and _iso_week_pair(full_ts, tz) == cur_week
+        and eff_week_fulls == 1
+        and 0.0 <= full_age_h <= float(weekly_full_exempt_hours)
+        and (incr_age_h is None or incr_age_h <= float(weekly_full_incr_grace_hours))
+    )
+
+    if not weekly_full_day_exempt and not backup_in_progress:
+        if not incr_ok or incr_age_h is None:
+            issues.append(
+                {
+                    "reason": "incremental_overdue",
+                    "detail": f"超过 {incr_max_age_hours:.0f} 小时无校验通过的增量物理备份（尚未发现有效增量）",
+                }
+            )
+        elif incr_age_h > float(incr_max_age_hours):
+            issues.append(
+                {
+                    "reason": "incremental_overdue",
+                    "detail": (
+                        f"距最近校验通过的增量物理备份已过 {incr_age_h:.1f} 小时"
+                        f"（阈值 {incr_max_age_hours:.0f} 小时）"
+                    ),
+                }
+            )
+
+    return issues
+
+
+def _format_basebackup_part(label: str, entry: dict[str, Any] | None, tz: Any) -> str:
+    if not isinstance(entry, dict):
+        return f"{label}：暂无"
+    ts = _parse_pg_basebackup_ts(entry.get("completed_at"))
+    ts_str = ts.astimezone(tz).strftime("%m-%d %H:%M") if ts is not None else "未知时间"
+    size_str = str(entry.get("human_size") or "0B")
+    ver_str = "校验通过" if entry.get("verified") is True else "未通过校验"
+    return f"{label} {ts_str}（{size_str}，{ver_str}）"
+
+
+def inspect_pg_basebackup_job(
+    *,
+    pg_basebackup_dir: Path | None,
+    pg_basebackup_plist_file: Path,
+    now: datetime | None = None,
+    launchctl_bin: str | None = None,
+    uid: int | None = None,
+    localtime_path: Path = Path("/etc/localtime"),
+    incr_max_age_hours: float = DEFAULT_PG_BASEBACKUP_INCR_MAX_AGE_HOURS,
+    full_max_age_hours: float = DEFAULT_PG_BASEBACKUP_FULL_MAX_AGE_HOURS,
+) -> dict[str, Any]:
+    """Inspect ``com.dalton.pg-basebackup`` launchd status, latest full/incremental backups, and staleness."""
+    job: dict[str, Any] = {
+        "key": "ops-pg-basebackup",
+        "kind": "ops_pg_basebackup",
+        "scope": "ops",
+        "title": "数据库增量物理备份",
+        "description": "宿主机 launchd 每日增量 / 每周全量 PostgreSQL 物理备份",
+        "status": "unknown",
+        "last_run_at": None,
+        "last_result": None,
+        "next_run_at": None,
+        "can_toggle": False,
+        "can_run_now": False,
+        "latest_full": None,
+        "latest_incremental": None,
+        "latest_verified": None,
+        "verified_fulls_this_week": 0,
+        "stale_reasons": [],
+        "corrupt_records": [],
+        "last_run_ok": None,
+    }
+    try:
+        job["status"] = probe_launchd_label_status(
+            PG_BASEBACKUP_LABEL,
+            uid=uid,
+            launchctl_bin=launchctl_bin,
+        )
+    except Exception:
+        job["status"] = "unknown"
+
+    try:
+        plist_data = load_plist_dict(pg_basebackup_plist_file)
+        job["next_run_at"] = compute_next_calendar_interval_iso(
+            plist_data,
+            now=now,
+            localtime_path=localtime_path,
+        )
+    except Exception:
+        pass
+
+    tz = resolve_host_tzinfo(localtime_path=localtime_path, fallback_now=now)
+    eff_dir = resolve_pg_basebackup_dir(
+        explicit_dir=pg_basebackup_dir,
+        plist_file=pg_basebackup_plist_file,
+    )
+    try:
+        state = _load_pg_basebackup_state(eff_dir, now=now, tz=tz)
+    except Exception as exc:
+        job["status"] = "partial" if job["status"] == "on" else "unknown"
+        job["last_result"] = _scrub_local_paths(f"状态读取异常：{type(exc).__name__}")
+        job["corrupt_records"] = [f"load_error:{type(exc).__name__}"]
+        return job
+
+    job["latest_full"] = state["latest_full"]
+    job["latest_incremental"] = state["latest_incremental"]
+    job["latest_verified"] = state["latest_verified"]
+    job["verified_fulls_this_week"] = state["verified_fulls_this_week"]
+    job["corrupt_records"] = state["corrupt_records"]
+    job["last_run_at"] = state["last_run_at"]
+    job["last_run_ok"] = state["last_run_ok"]
+    job["backup_in_progress"] = bool(state.get("backup_in_progress"))
+
+    enabled = job["status"] == "on" or bool(state["initialized"])
+    issues = evaluate_pg_basebackup_staleness(
+        latest_full=state["latest_full"],
+        latest_incremental=state["latest_incremental"],
+        latest_verified=state["latest_verified"],
+        verified_fulls_this_week=state["verified_fulls_this_week"],
+        backup_in_progress=bool(state.get("backup_in_progress")),
+        enabled=enabled,
+        now=now,
+        tz=tz,
+        incr_max_age_hours=incr_max_age_hours,
+        full_max_age_hours=full_max_age_hours,
+    )
+    job["stale_reasons"] = [i["reason"] for i in issues]
+
+    if enabled:
+        parts = [
+            _format_basebackup_part("全量", state["latest_full"], tz),
+            _format_basebackup_part("增量", state["latest_incremental"], tz),
+        ]
+        if state["last_run_ok"] is False:
+            parts.append("最近一次运行失败")
+        if state["corrupt_records"]:
+            parts.append(f"忽略损坏元数据 {len(state['corrupt_records'])} 条")
+        if issues:
+            parts.append("超期：" + "；".join(i["detail"] for i in issues))
+            if job["status"] == "on":
+                job["status"] = "partial"
+        elif (state["last_run_ok"] is False or state["corrupt_records"]) and job["status"] == "on":
+            job["status"] = "partial"
+        job["last_result"] = _scrub_local_paths("；".join(parts))
+
+    return job
+
+
+def evaluate_pg_basebackup_alerts(
+    job: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+    now: datetime | None = None,
+    tz: Any = UTC,
+    incr_max_age_hours: float = DEFAULT_PG_BASEBACKUP_INCR_MAX_AGE_HOURS,
+    full_max_age_hours: float = DEFAULT_PG_BASEBACKUP_FULL_MAX_AGE_HOURS,
+    cooldown_seconds: int = DEFAULT_PG_BASEBACKUP_ALERT_COOLDOWN_SECONDS,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Evaluate deduplicated overdue alerts for PostgreSQL incremental physical backups."""
+    now_utc = (now or datetime.now(UTC)).astimezone(UTC)
+    now_ts = now_utc.timestamp()
+    cur_state = dict(state or {})
+    next_state = dict(cur_state)
+
+    enabled = bool(
+        job.get("status") in ("on", "partial")
+        or job.get("latest_full") is not None
+        or job.get("latest_incremental") is not None
+        or job.get("last_run_at") is not None
+    )
+    issues = evaluate_pg_basebackup_staleness(
+        latest_full=job.get("latest_full"),
+        latest_incremental=job.get("latest_incremental"),
+        latest_verified=job.get("latest_verified"),
+        verified_fulls_this_week=job.get("verified_fulls_this_week"),
+        backup_in_progress=bool(job.get("backup_in_progress")),
+        enabled=enabled,
+        now=now_utc,
+        tz=tz,
+        incr_max_age_hours=incr_max_age_hours,
+        full_max_age_hours=full_max_age_hours,
+    )
+    if not issues:
+        next_state["active_reasons"] = []
+        next_state["last_sent_ts"] = 0.0
+        return [], next_state
+
+    reason_keys = sorted(i["reason"] for i in issues)
+    prev_reasons = sorted(str(x) for x in (cur_state.get("active_reasons") or []))
+    prev_ts = float(cur_state.get("last_sent_ts", 0.0) or 0.0)
+    cooldown_elapsed = (not prev_ts) or ((now_ts - prev_ts) >= max(0, int(cooldown_seconds)))
+    has_new_reason = any(r not in prev_reasons for r in reason_keys)
+
+    if not (cooldown_elapsed or has_new_reason):
+        return [], next_state
+
+    detail = _scrub_local_paths("PostgreSQL 增量物理备份告警：" + "；".join(i["detail"] for i in issues))
+    next_state["active_reasons"] = reason_keys
+    next_state["last_sent_ts"] = now_ts
+    return [
+        {
+            "code": "backup_failed",
+            "reasons": reason_keys,
+            "detail": detail,
+        }
+    ], next_state
+
+
+def dispatch_pg_basebackup_alerts(
+    job: dict[str, Any],
+    *,
+    state_file: Path | None = None,
+    gateway_url: str = "",
+    service_token: str = "",
+    gateway_env_file: Path | None = None,
+    now: datetime | None = None,
+    tz: Any = UTC,
+    incr_max_age_hours: float = DEFAULT_PG_BASEBACKUP_INCR_MAX_AGE_HOURS,
+    full_max_age_hours: float = DEFAULT_PG_BASEBACKUP_FULL_MAX_AGE_HOURS,
+    cooldown_seconds: int = DEFAULT_PG_BASEBACKUP_ALERT_COOLDOWN_SECONDS,
+    sender: Callable[[str, str], tuple[bool, int | None, str | None]] | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate and dispatch deduplicated PostgreSQL incremental backup alerts via existing gateway channel."""
+    state: dict[str, Any] = {}
+    if state_file is not None and state_file.is_file():
+        try:
+            loaded = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except Exception:
+            state = {}
+
+    alerts, next_state = evaluate_pg_basebackup_alerts(
+        job,
+        state=state,
+        now=now,
+        tz=tz,
+        incr_max_age_hours=incr_max_age_hours,
+        full_max_age_hours=full_max_age_hours,
+        cooldown_seconds=cooldown_seconds,
+    )
+    if not alerts:
+        if state_file is not None and state.get("active_reasons") and not next_state.get("active_reasons"):
+            try:
+                write_ops_status_atomic(state_file, next_state)
+            except Exception:
+                pass
+        return []
+
+    eff_gw, eff_tok = gateway_url, service_token
+    if sender is None:
+        eff_gw, eff_tok = resolve_ops_alert_transport(
+            gateway_url=gateway_url,
+            service_token=service_token,
+            gateway_env_file=gateway_env_file,
+        )
+        if not eff_gw or not eff_tok:
+            return []
+
+    dispatched: list[dict[str, Any]] = []
+    for alert in alerts:
+        code = str(alert["code"])
+        detail = str(alert["detail"])
+        try:
+            if sender is not None:
+                ok, status, err = sender(code, detail)
+            else:
+                ok, status, err = post_gateway_ops_alert(
+                    code,
+                    detail,
+                    gateway_url=eff_gw,
+                    service_token=eff_tok,
+                )
+        except Exception as exc:
+            ok, status, err = False, None, f"{type(exc).__name__}: {exc}"
+        if ok and state_file is not None:
+            try:
+                write_ops_status_atomic(state_file, next_state)
+            except Exception:
+                pass
+        dispatched.append({**alert, "ok": ok, "status": status, "error": err})
+    return dispatched
+
+
 def inspect_backend_watchdog_job(
     *,
     backend_watchdog_plist_file: Path,
@@ -572,6 +1279,10 @@ def collect_ops_jobs(
     localtime_path: Path = Path("/etc/localtime"),
     monitor_pg_dsn: str | None = None,
     monitor_issue_rows: list[dict[str, Any]] | None = None,
+    pg_basebackup_dir: Path | None = None,
+    pg_basebackup_plist_file: Path | None = None,
+    pg_basebackup_incr_max_age_hours: float = DEFAULT_PG_BASEBACKUP_INCR_MAX_AGE_HOURS,
+    pg_basebackup_full_max_age_hours: float = DEFAULT_PG_BASEBACKUP_FULL_MAX_AGE_HOURS,
 ) -> list[dict[str, Any]]:
     """Collect read-only operational job snapshots."""
     jobs = [
@@ -590,6 +1301,22 @@ def collect_ops_jobs(
             uid=uid,
         ),
     ]
+    if pg_basebackup_dir is not None or pg_basebackup_plist_file is not None:
+        eff_plist = pg_basebackup_plist_file or Path(
+            os.path.expanduser("~/Library/LaunchAgents/com.dalton.pg-basebackup.plist")
+        )
+        jobs.append(
+            inspect_pg_basebackup_job(
+                pg_basebackup_dir=pg_basebackup_dir,
+                pg_basebackup_plist_file=eff_plist,
+                now=now,
+                launchctl_bin=launchctl_bin,
+                uid=uid,
+                localtime_path=localtime_path,
+                incr_max_age_hours=pg_basebackup_incr_max_age_hours,
+                full_max_age_hours=pg_basebackup_full_max_age_hours,
+            )
+        )
     # Production backend reads ``ops-monitor-publish`` directly from its existing
     # PostgreSQL pool (``src/dalton/autonomy/system_jobs.py``) without extra DSN config.
     # The exporter only appends it when an explicit caller passes rows or a DSN.
@@ -1182,6 +1909,144 @@ def _fetch_health_json(url: str, timeout_s: float = 3.0) -> tuple[int | None, di
         return None, None
 
 
+def _accumulate_nested_counter_map_checked(
+    accumulated: dict[str, dict[str, int]],
+    prev_raw: dict[str, dict[str, int]],
+    curr_raw: dict[str, Any],
+    *,
+    boot_changed: bool,
+    prev_boot_final_raw: dict[str, Any] | None = None,
+    field_name: str = "",
+    ts_iso: str = "",
+    boot_id: str | None = None,
+) -> tuple[dict[str, dict[str, int]], list[dict[str, Any]]]:
+    """Compute restart-aware monotonic deltas, reconciling previous boot tail counters & recording regressions.
+
+    - Same boot_id (`boot_changed=False`): delta = `cur - prev`; any `cur < prev` (or disappeared positive
+      counter) is recorded in `regressions` so downstream gates can fail closed.
+    - Boot changed with valid `prev_boot_final_raw`: first adds the tail delta (`prev_final - prev_raw`)
+      of the previous boot_id before exit (recording regressions if `prev_final < prev_raw`), then adds
+      the new process's `cur_raw`.
+    - Boot changed without `prev_boot_final_raw`: adds `cur_raw` (caller separately records an
+      unreconciled boot-change gap so pre-restart traffic can never be silently treated as zero).
+    """
+    regressions: list[dict[str, Any]] = []
+    if boot_changed and isinstance(prev_boot_final_raw, dict):
+        all_prev_keys = set(prev_raw.keys()) | {
+            str(k) for k, v in prev_boot_final_raw.items() if isinstance(v, dict)
+        }
+        for k_str in sorted(all_prev_keys):
+            p_bucket = prev_raw.get(k_str, {}) if isinstance(prev_raw.get(k_str), dict) else {}
+            f_bucket = (
+                prev_boot_final_raw.get(k_str, {})
+                if isinstance(prev_boot_final_raw.get(k_str), dict)
+                else {}
+            )
+            acc_bucket = accumulated.setdefault(k_str, {})
+            all_metrics = set(p_bucket.keys()) | {
+                str(mk)
+                for mk, mv in f_bucket.items()
+                if not isinstance(mv, bool) and isinstance(mv, (int, float))
+            }
+            for mk in sorted(all_metrics):
+                prev_int = max(0, int(p_bucket.get(mk, 0)))
+                raw_fv = f_bucket.get(mk, 0)
+                final_int = (
+                    max(0, int(raw_fv))
+                    if not isinstance(raw_fv, bool) and isinstance(raw_fv, (int, float))
+                    else 0
+                )
+                if final_int < prev_int:
+                    regressions.append(
+                        {
+                            "at": ts_iso,
+                            "boot_id": boot_id,
+                            "field": field_name,
+                            "key": k_str,
+                            "metric": mk,
+                            "prev": prev_int,
+                            "current": final_int,
+                            "reason": "previous_boot_final_below_last_sample",
+                        }
+                    )
+                else:
+                    acc_bucket[mk] = int(acc_bucket.get(mk, 0)) + (final_int - prev_int)
+
+    next_raw: dict[str, dict[str, int]] = {}
+    if not isinstance(curr_raw, dict):
+        return next_raw, regressions
+
+    if not boot_changed:
+        for pk, p_bucket in prev_raw.items():
+            if not isinstance(p_bucket, dict):
+                continue
+            cur_bucket_check = curr_raw.get(pk)
+            if not isinstance(cur_bucket_check, dict):
+                for mk, pv in p_bucket.items():
+                    if int(pv or 0) > 0:
+                        regressions.append(
+                            {
+                                "at": ts_iso,
+                                "boot_id": boot_id,
+                                "field": field_name,
+                                "key": str(pk),
+                                "metric": str(mk),
+                                "prev": int(pv),
+                                "current": 0,
+                                "reason": "counter_bucket_disappeared_same_boot",
+                            }
+                        )
+
+    for key, val in curr_raw.items():
+        if not isinstance(val, dict):
+            continue
+        k_str = str(key)
+        acc_bucket = accumulated.setdefault(k_str, {})
+        prev_bucket = {} if boot_changed else (prev_raw.get(k_str, {}) if isinstance(prev_raw.get(k_str), dict) else {})
+        cur_clean: dict[str, int] = {}
+        for metric_k, metric_v in val.items():
+            if isinstance(metric_v, bool) or not isinstance(metric_v, (int, float)):
+                continue
+            mk_str = str(metric_k)
+            cur_int = max(0, int(metric_v))
+            cur_clean[mk_str] = cur_int
+            prev_int = max(0, int(prev_bucket.get(mk_str, 0)))
+            if not boot_changed and cur_int < prev_int:
+                regressions.append(
+                    {
+                        "at": ts_iso,
+                        "boot_id": boot_id,
+                        "field": field_name,
+                        "key": k_str,
+                        "metric": mk_str,
+                        "prev": prev_int,
+                        "current": cur_int,
+                        "reason": "counter_regressed_same_boot",
+                    }
+                )
+                delta = 0
+            else:
+                delta = cur_int if boot_changed else max(0, cur_int - prev_int)
+            acc_bucket[mk_str] = int(acc_bucket.get(mk_str, 0)) + delta
+        if not boot_changed:
+            for mk_prev, pv in prev_bucket.items():
+                if mk_prev not in cur_clean and int(pv or 0) > 0:
+                    regressions.append(
+                        {
+                            "at": ts_iso,
+                            "boot_id": boot_id,
+                            "field": field_name,
+                            "key": k_str,
+                            "metric": str(mk_prev),
+                            "prev": int(pv),
+                            "current": 0,
+                            "reason": "metric_disappeared_same_boot",
+                        }
+                    )
+        next_raw[k_str] = cur_clean
+    return next_raw, regressions
+
+
 def _accumulate_nested_counter_map(
     accumulated: dict[str, dict[str, int]],
     prev_raw: dict[str, dict[str, int]],
@@ -1190,25 +2055,12 @@ def _accumulate_nested_counter_map(
     boot_changed: bool,
 ) -> dict[str, dict[str, int]]:
     """Compute restart-aware monotonic deltas (`cur - prev` on same boot_id, `cur` on boot_id change)."""
-    next_raw: dict[str, dict[str, int]] = {}
-    if not isinstance(curr_raw, dict):
-        return next_raw
-    for key, val in curr_raw.items():
-        if not isinstance(val, dict):
-            continue
-        k_str = str(key)
-        acc_bucket = accumulated.setdefault(k_str, {})
-        prev_bucket = {} if boot_changed else prev_raw.get(k_str, {})
-        cur_clean: dict[str, int] = {}
-        for metric_k, metric_v in val.items():
-            if isinstance(metric_v, bool) or not isinstance(metric_v, (int, float)):
-                continue
-            cur_int = max(0, int(metric_v))
-            cur_clean[str(metric_k)] = cur_int
-            prev_int = max(0, int(prev_bucket.get(str(metric_k), 0)))
-            delta = cur_int if boot_changed else max(0, cur_int - prev_int)
-            acc_bucket[str(metric_k)] = int(acc_bucket.get(str(metric_k), 0)) + delta
-        next_raw[k_str] = cur_clean
+    next_raw, _regressions = _accumulate_nested_counter_map_checked(
+        accumulated,
+        prev_raw,
+        curr_raw,
+        boot_changed=boot_changed,
+    )
     return next_raw
 
 
@@ -1285,6 +2137,38 @@ def _load_public_stdio_metrics_and_probes(
     return metrics_mod.load_public_stdio_metrics_document(path)
 
 
+def _is_legacy_zero_seeded_bucket(entry: dict[str, Any]) -> bool:
+    """Identify pre-upgrade Step-1 zero-seeded placeholder buckets.
+
+    Step-1 persisted placeholder buckets had ``baseline_established=True`` without
+    the ``seeded_only`` flag, and had zeroed counters with no ``last_boot_id``,
+    ``last_workers``, ``last_sample_at``, ``last_ok_at``, or ``last_status``.
+    Treat them as unbaselined placeholders on first real read after upgrade so
+    historical buckets missing ``first_sample_at`` establish a baseline instead
+    of backfilling historical totals into the short observation window.
+    """
+    if "seeded_only" in entry:
+        return bool(entry.get("seeded_only"))
+    if not entry.get("baseline_established"):
+        return False
+    if entry.get("last_boot_id") or entry.get("last_workers"):
+        return False
+    if (
+        entry.get("last_sample_at") is not None
+        or entry.get("last_ok_at") is not None
+        or entry.get("last_status") is not None
+    ):
+        return False
+    for field in ("last_raw", "accumulated"):
+        vals = entry.get(field)
+        if isinstance(vals, dict) and any(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+            for v in vals.values()
+        ):
+            return False
+    return True
+
+
 def _accumulate_public_stdio_section(
     section_state: dict[str, Any],
     raw_section: dict[str, Any],
@@ -1302,6 +2186,7 @@ def _accumulate_public_stdio_section(
             if known not in raw_section and known not in section_state:
                 section_state[known] = {
                     "baseline_established": True,
+                    "seeded_only": True,
                     "last_boot_id": None,
                     "boot_changes": 0,
                     "last_raw": {"requests": 0, "ok": 0, "failures": 0, "timeouts": 0},
@@ -1323,6 +2208,7 @@ def _accumulate_public_stdio_section(
             src_key,
             {
                 "baseline_established": False,
+                "seeded_only": False,
                 "last_boot_id": None,
                 "boot_changes": 0,
                 "last_raw": {},
@@ -1334,8 +2220,9 @@ def _accumulate_public_stdio_section(
                 "last_sample_at": None,
             },
         )
+        was_seeded_only = _is_legacy_zero_seeded_bucket(entry)
         if "baseline_established" in entry:
-            was_baselined = bool(entry.get("baseline_established"))
+            was_baselined = bool(entry.get("baseline_established")) and not was_seeded_only
         else:
             was_baselined = bool(
                 entry.get("last_boot_id") or entry.get("last_raw") or entry.get("last_workers")
@@ -1343,8 +2230,15 @@ def _accumulate_public_stdio_section(
         # If the source bucket was first created AT/AFTER `t_metrics_live` (and we are past the
         # opening baseline tick), every sample in `raw_src` happened inside the live observation
         # window, so accumulate from a zero baseline rather than swallowing the first real call.
+        # Legacy buckets missing `first_sample_at` (or marked `first_sample_at_unknown`) MUST
+        # only establish a baseline on first read so historical calls are never backfilled.
         started_in_window = False
-        if not was_baselined and not just_went_live and t_metrics_live_dt is not None:
+        if (
+            not was_baselined
+            and not just_went_live
+            and t_metrics_live_dt is not None
+            and not bool(raw_src.get("first_sample_at_unknown"))
+        ):
             first_dt = _parse_iso_utc(raw_src.get("first_sample_at"))
             if first_dt is not None and first_dt >= t_metrics_live_dt:
                 started_in_window = True
@@ -1394,6 +2288,7 @@ def _accumulate_public_stdio_section(
                     acc_src[m_key] = int(acc_src.get(m_key, 0)) + delta
             entry["last_raw"] = next_raw
         entry["baseline_established"] = True
+        entry["seeded_only"] = False
         if raw_src.get("last_ok_at"):
             entry["last_ok_at"] = raw_src.get("last_ok_at")
         if raw_src.get("last_status") is not None:
@@ -1412,6 +2307,7 @@ def update_short_observation_state(
     legacy_bridge_health: dict[str, Any] | None,
     public_stdio_metrics: dict[str, Any] | None = None,
     public_stdio_probes: dict[str, Any] | None = None,
+    public_stdio_unobservable_reason: str | None = None,
     now: datetime | None = None,
     max_gap_seconds: float = SHORT_OBS_MAX_GAP_SECONDS,
 ) -> dict[str, Any]:
@@ -1441,6 +2337,8 @@ def update_short_observation_state(
             "unobserved_windows": [],
             "services": {},
             "public_stdio_baseline_established": False,
+            "public_stdio_observable": True,
+            "public_stdio_unobservable_reason": None,
             "public_stdio_sources": {},
             "public_stdio_probes": {},
             "guidepoint": {
@@ -1478,6 +2376,7 @@ def update_short_observation_state(
     both_live = rh_live and lb_live
 
     was_live = out.get("t_metrics_live") is not None
+    prev_sample_at_before = out.get("last_sample_at")
     just_went_live = False
     if not was_live:
         if both_live:
@@ -1549,15 +2448,29 @@ def update_short_observation_state(
             {
                 "last_boot_id": None,
                 "boot_changes": 0,
+                "reconciled_boot_changes": 0,
+                "unreconciled_boot_change_count": 0,
+                "unreconciled_boot_changes": [],
+                "counter_regressions": [],
                 "http_200_samples": 0,
                 "non_200_samples": 0,
                 "draining_true_samples": 0,
+                "forwarding_persist_failure_samples": 0,
                 "last_http_status": None,
                 "last_draining": None,
+                "last_forwarding_persisted": None,
                 "last_raw_counters": {},
+                "last_cumulative_counters": {},
                 "accumulated": {},
             },
         )
+        svc.setdefault("reconciled_boot_changes", 0)
+        svc.setdefault("unreconciled_boot_change_count", 0)
+        svc.setdefault("unreconciled_boot_changes", [])
+        svc.setdefault("counter_regressions", [])
+        svc.setdefault("forwarding_persist_failure_samples", 0)
+        svc.setdefault("last_forwarding_persisted", None)
+        svc.setdefault("last_cumulative_counters", {})
         svc["last_http_status"] = http_status
         if http_status == 200 and isinstance(health, dict):
             svc["http_200_samples"] = int(svc.get("http_200_samples", 0)) + 1
@@ -1566,10 +2479,20 @@ def update_short_observation_state(
             svc["last_draining"] = raw_draining if isinstance(raw_draining, bool) else None
             if draining:
                 svc["draining_true_samples"] = int(svc.get("draining_true_samples", 0)) + 1
+            prev_persisted = svc.get("last_forwarding_persisted")
+            has_persisted_flag = "forwarding_metrics_persisted" in health
+            cur_persisted = (
+                health.get("forwarding_metrics_persisted")
+                if has_persisted_flag and isinstance(health.get("forwarding_metrics_persisted"), bool)
+                else None
+            )
+            if has_persisted_flag:
+                svc["last_forwarding_persisted"] = cur_persisted
             if not is_live_now:
                 # Never accumulate counters before t_metrics_live baseline is established.
                 return
             cur_boot = str(health.get("boot_id") or "").strip() or None
+            raw_cum = health.get("forwarding_counters_cumulative")
             if just_went_live:
                 # Establish baseline snapshot at t_metrics_live without counting pre-baseline traffic.
                 if cur_boot:
@@ -1579,27 +2502,142 @@ def update_short_observation_state(
                     cur_map = health.get(field_name)
                     if isinstance(cur_map, dict):
                         last_raw[field_name] = _snapshot_counter_map(cur_map)
+                if isinstance(raw_cum, dict):
+                    last_cum = svc.setdefault("last_cumulative_counters", {})
+                    for field_name in counter_fields:
+                        cm = raw_cum.get(field_name)
+                        if isinstance(cm, dict):
+                            last_cum[field_name] = _snapshot_counter_map(cm)
                 return
             if not svc_valid:
                 return
+            if cur_persisted is False:
+                svc["forwarding_persist_failure_samples"] = (
+                    int(svc.get("forwarding_persist_failure_samples", 0)) + 1
+                )
             prev_boot = svc.get("last_boot_id")
             boot_changed = bool(cur_boot and prev_boot and cur_boot != prev_boot)
+            prev_boot_final_maps: dict[str, Any] = {}
+            has_prev_final_maps = False
             if boot_changed:
                 svc["boot_changes"] = int(svc.get("boot_changes", 0)) + 1
+                prev_final_obj = health.get("previous_boot_final_counters")
+                prev_boot_matches = (
+                    isinstance(prev_final_obj, dict)
+                    and str(prev_final_obj.get("boot_id") or "").strip() == str(prev_boot)
+                )
+                prev_fields_present = prev_boot_matches and all(
+                    isinstance(prev_final_obj.get(fn), dict) for fn in counter_fields
+                )
+                if prev_fields_present:
+                    has_prev_final_maps = True
+                    for fn in counter_fields:
+                        prev_boot_final_maps[fn] = prev_final_obj.get(fn)
+                prev_clean_shutdown = (
+                    isinstance(prev_final_obj, dict)
+                    and prev_final_obj.get("clean_shutdown") is True
+                )
+                reconciled_this_boot = (
+                    has_prev_final_maps
+                    and prev_clean_shutdown
+                    and (prev_persisted is not False)
+                )
+                if reconciled_this_boot:
+                    svc["reconciled_boot_changes"] = int(svc.get("reconciled_boot_changes", 0)) + 1
+                else:
+                    svc["unreconciled_boot_change_count"] = (
+                        int(svc.get("unreconciled_boot_change_count", 0)) + 1
+                    )
+                    unrec_list = list(svc.get("unreconciled_boot_changes") or [])
+                    prev_reported = (
+                        str(prev_final_obj.get("boot_id") or "").strip()
+                        if isinstance(prev_final_obj, dict)
+                        else None
+                    )
+                    if not isinstance(prev_final_obj, dict):
+                        reason = "missing_previous_boot_final_counters"
+                    elif not prev_boot_matches:
+                        reason = f"previous_boot_id_mismatch(expected={prev_boot}, got={prev_reported})"
+                    elif not prev_fields_present:
+                        reason = "incomplete_previous_boot_final_counters"
+                    elif prev_persisted is False:
+                        reason = "previous_boot_forwarding_metrics_persist_failed"
+                    else:
+                        reason = "unclean_bridge_shutdown_cannot_prove_zero"
+                    unrec_list.append(
+                        {
+                            "start": prev_sample_at_before,
+                            "end": ts_iso,
+                            "prev_boot_id": prev_boot,
+                            "cur_boot_id": cur_boot,
+                            "reason": reason,
+                        }
+                    )
+                    svc["unreconciled_boot_changes"] = unrec_list[-200:]
             if cur_boot:
                 svc["last_boot_id"] = cur_boot
             acc = svc.setdefault("accumulated", {})
             last_raw = svc.setdefault("last_raw_counters", {})
+            last_cum = svc.setdefault("last_cumulative_counters", {})
+            new_regs: list[dict[str, Any]] = []
             for field_name in counter_fields:
                 cur_map = health.get(field_name)
                 if isinstance(cur_map, dict):
-                    next_raw = _accumulate_nested_counter_map(
+                    before_acc_snap = _snapshot_counter_map(acc.get(field_name, {}))
+                    next_raw, field_regs = _accumulate_nested_counter_map_checked(
                         acc.setdefault(field_name, {}),
                         last_raw.get(field_name, {}),
                         cur_map,
                         boot_changed=boot_changed,
+                        prev_boot_final_raw=(
+                            prev_boot_final_maps.get(field_name) if has_prev_final_maps else None
+                        ),
+                        field_name=field_name,
+                        ts_iso=ts_iso,
+                        boot_id=cur_boot,
                     )
                     last_raw[field_name] = next_raw
+                    new_regs.extend(field_regs)
+                    # Cross-check against persisted cumulative ledger if present
+                    if isinstance(raw_cum, dict) and isinstance(raw_cum.get(field_name), dict):
+                        cur_cum_map = _snapshot_counter_map(raw_cum.get(field_name))
+                        prev_cum_map = (
+                            last_cum.get(field_name)
+                            if isinstance(last_cum.get(field_name), dict)
+                            else None
+                        )
+                        if prev_cum_map is not None:
+                            acc_field = acc.setdefault(field_name, {})
+                            for ck in sorted(set(cur_cum_map.keys()) | set(prev_cum_map.keys())):
+                                cur_cb = cur_cum_map.get(ck, {})
+                                prev_cb = prev_cum_map.get(ck, {})
+                                for cmk in sorted(set(cur_cb.keys()) | set(prev_cb.keys())):
+                                    c_val = int(cur_cb.get(cmk, 0))
+                                    p_val = int(prev_cb.get(cmk, 0))
+                                    if c_val < p_val:
+                                        new_regs.append(
+                                            {
+                                                "at": ts_iso,
+                                                "boot_id": cur_boot,
+                                                "field": f"cumulative.{field_name}",
+                                                "key": ck,
+                                                "metric": cmk,
+                                                "prev": p_val,
+                                                "current": c_val,
+                                                "reason": "cumulative_counter_regressed",
+                                            }
+                                        )
+                                    else:
+                                        cum_delta = c_val - p_val
+                                        before_val = int((before_acc_snap.get(ck) or {}).get(cmk, 0))
+                                        after_val = int((acc_field.get(ck) or {}).get(cmk, 0))
+                                        if after_val - before_val < cum_delta:
+                                            acc_field.setdefault(ck, {})[cmk] = before_val + cum_delta
+                        last_cum[field_name] = cur_cum_map
+            if new_regs:
+                reg_list = list(svc.get("counter_regressions") or [])
+                reg_list.extend(new_regs)
+                svc["counter_regressions"] = reg_list[-200:]
         else:
             svc["non_200_samples"] = int(svc.get("non_200_samples", 0)) + 1
 
@@ -1625,13 +2663,23 @@ def update_short_observation_state(
     # Data-map probes are recorded separately under `public_stdio_probes` and NEVER inflate real samples.
     t_metrics_live_dt = _parse_iso_utc(out.get("t_metrics_live"))
     stdio_state = out.setdefault("public_stdio_sources", {})
-    if is_live_now and isinstance(public_stdio_metrics, dict):
-        _accumulate_public_stdio_section(
-            stdio_state,
-            public_stdio_metrics,
-            seed_known_sources=True,
-            t_metrics_live_dt=t_metrics_live_dt,
-            just_went_live=just_went_live,
+    if isinstance(public_stdio_metrics, dict):
+        out["public_stdio_observable"] = True
+        out["public_stdio_unobservable_reason"] = None
+        if is_live_now:
+            _accumulate_public_stdio_section(
+                stdio_state,
+                public_stdio_metrics,
+                seed_known_sources=True,
+                t_metrics_live_dt=t_metrics_live_dt,
+                just_went_live=just_went_live,
+            )
+    else:
+        out["public_stdio_observable"] = False
+        out["public_stdio_unobservable_reason"] = (
+            str(public_stdio_unobservable_reason).strip()
+            if public_stdio_unobservable_reason
+            else "unreadable"
         )
     out["public_stdio_baseline_established"] = any(
         isinstance(e, dict) and bool(e.get("baseline_established"))
@@ -1716,6 +2764,7 @@ def sample_short_observation_metrics(
     fetch_fn = fetcher or _fetch_health_json
     rh_status, rh_health = fetch_fn(research_host_health_url)
     lb_status, lb_health = fetch_fn(legacy_bridge_health_url)
+    stdio_unobservable_reason: str | None = None
     if public_stdio_metrics is not None:
         eff_stdio: dict[str, Any] | None = public_stdio_metrics
         eff_probes: dict[str, Any] | None = None
@@ -1723,8 +2772,14 @@ def sample_short_observation_metrics(
         if public_stdio_metrics_path is not None:
             p_stdio = Path(public_stdio_metrics_path).expanduser()
             if not p_stdio.exists():
-                _import_public_stdio_metrics().ensure_public_stdio_metrics_file(p_stdio, now=now)
-        eff_stdio, eff_probes = _load_public_stdio_metrics_and_probes(public_stdio_metrics_path)
+                try:
+                    _import_public_stdio_metrics().ensure_public_stdio_metrics_file(p_stdio, now=now)
+                except OSError as exc:
+                    stdio_unobservable_reason = f"baseline_init_failed:{type(exc).__name__}"
+        if stdio_unobservable_reason is not None:
+            eff_stdio, eff_probes = None, None
+        else:
+            eff_stdio, eff_probes = _load_public_stdio_metrics_and_probes(public_stdio_metrics_path)
     updated = update_short_observation_state(
         prev_state,
         research_host_status=rh_status,
@@ -1733,6 +2788,7 @@ def sample_short_observation_metrics(
         legacy_bridge_health=lb_health,
         public_stdio_metrics=eff_stdio,
         public_stdio_probes=eff_probes,
+        public_stdio_unobservable_reason=stdio_unobservable_reason,
         now=now,
         max_gap_seconds=max_gap_seconds,
     )
@@ -1785,6 +2841,21 @@ def resolve_default_paths() -> dict[str, Path]:
             os.environ.get(
                 "DALTON_PG_BACKUP_LOG_FILE",
                 os.path.expanduser("~/Library/Logs/dalton-pg-backup.log"),
+            )
+        ).expanduser(),
+        "pg_basebackup_plist": (
+            _pg_basebackup_plist := Path(
+                os.environ.get(
+                    "DALTON_PG_BASEBACKUP_PLIST_FILE",
+                    str(launch_agents / "com.dalton.pg-basebackup.plist"),
+                )
+            ).expanduser()
+        ),
+        "pg_basebackup_dir": resolve_pg_basebackup_dir(plist_file=_pg_basebackup_plist),
+        "pg_basebackup_alert_state": Path(
+            os.environ.get(
+                "DALTON_PG_BASEBACKUP_ALERT_STATE_FILE",
+                str(repo_root / "var" / "dalton" / "ops" / "pg_basebackup_alert_state.json"),
             )
         ).expanduser(),
         "watchdog_plist": Path(
@@ -1855,6 +2926,9 @@ def export_once(
     research_host_health_url: str = DEFAULT_RESEARCH_HOST_HEALTH_URL,
     legacy_bridge_health_url: str = DEFAULT_LEGACY_BRIDGE_HEALTH_URL,
     health_fetcher: Callable[[str], tuple[int | None, dict[str, Any] | None]] | None = None,
+    pg_basebackup_dir: Path | None = None,
+    pg_basebackup_plist_file: Path | None = None,
+    pg_basebackup_alert_state_file: Path | None = None,
 ) -> dict[str, Any]:
     """Collect host ops job states and write ``ops_jobs_status.json`` atomically."""
     jobs = collect_ops_jobs(
@@ -1866,7 +2940,28 @@ def export_once(
         launchctl_bin=launchctl_bin,
         uid=uid,
         localtime_path=localtime_path,
+        pg_basebackup_dir=pg_basebackup_dir,
+        pg_basebackup_plist_file=pg_basebackup_plist_file,
     )
+    for j in jobs:
+        if j.get("key") == "ops-pg-basebackup":
+            try:
+                dispatch_pg_basebackup_alerts(
+                    j,
+                    state_file=pg_basebackup_alert_state_file,
+                    gateway_url=gateway_url,
+                    service_token=service_token,
+                    gateway_env_file=gateway_env_file,
+                    now=now,
+                    tz=resolve_host_tzinfo(localtime_path=localtime_path, fallback_now=now),
+                    sender=alert_sender,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[export_ops_status] pg_basebackup alert dispatch failed: %s",
+                    type(exc).__name__,
+                )
+            break
     redis_diag_summary: dict[str, Any] | None = None
     if redis_diag_dir is not None and redis_diag_dir.is_dir():
         has_diag_files = (redis_diag_dir / "redis_diag_server.json").is_file() or any(
@@ -1943,6 +3038,9 @@ def build_cli_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--pg-backup-log", type=Path, default=defaults["pg_backup_log"])
     parser.add_argument("--pg-backup-plist", type=Path, default=defaults["pg_backup_plist"])
+    parser.add_argument("--pg-basebackup-dir", type=Path, default=None)
+    parser.add_argument("--pg-basebackup-plist", type=Path, default=defaults["pg_basebackup_plist"])
+    parser.add_argument("--pg-basebackup-alert-state", type=Path, default=defaults["pg_basebackup_alert_state"])
     parser.add_argument("--watchdog-plist", type=Path, default=defaults["watchdog_plist"])
     parser.add_argument("--watchdog-failures", type=Path, default=defaults["watchdog_failures"])
     parser.add_argument("--redis-diag-dir", type=Path, default=defaults["redis_diag_dir"])
@@ -1977,6 +3075,11 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_cli_parser().parse_args(argv)
+    eff_pg_basebackup_plist = args.pg_basebackup_plist.expanduser()
+    eff_pg_basebackup_dir = resolve_pg_basebackup_dir(
+        explicit_dir=args.pg_basebackup_dir,
+        plist_file=eff_pg_basebackup_plist,
+    )
     payload = export_once(
         output_path=args.output.expanduser(),
         pg_backup_log_file=args.pg_backup_log.expanduser(),
@@ -1992,6 +3095,9 @@ def main(argv: list[str] | None = None) -> int:
         public_stdio_metrics_path=args.public_stdio_metrics.expanduser(),
         research_host_health_url=str(args.research_host_health_url or "").strip(),
         legacy_bridge_health_url=str(args.legacy_bridge_health_url or "").strip(),
+        pg_basebackup_dir=eff_pg_basebackup_dir,
+        pg_basebackup_plist_file=eff_pg_basebackup_plist,
+        pg_basebackup_alert_state_file=args.pg_basebackup_alert_state.expanduser(),
     )
     if args.print_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

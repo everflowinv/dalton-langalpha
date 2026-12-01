@@ -155,6 +155,7 @@ NO_USER_CREDENTIAL = {
     ("PUT", "/api/v1/dalton/monitors/internal/{slug}/data/{key}"),
     ("POST", "/api/v1/dalton/monitors/internal/data-jobs/{job_key}/publish"),
     # DALTON-HOOK(dalton-notify): internal service-to-service routes guarded by X-Service-Token.
+    ("GET", "/api/v1/dalton/channels/internal/automation-runs/finishing"),
     ("GET", "/api/v1/dalton/channels/internal/data-task-notifications/runs/{run_id}/artifacts/{artifact_id}"),
     ("GET", "/api/v1/dalton/channels/internal/recover"),
     ("GET", "/api/v1/dalton/channels/internal/state"),
@@ -208,6 +209,9 @@ NO_USER_CREDENTIAL = {
     ("POST", "/api/v1/dalton/integrations/feishu/events"),
     ("POST", "/api/v1/dalton/integrations/internal/feishu/events"),
     ("POST", "/api/v1/dalton/mcp/tracker-calendar"),
+    # DALTON-HOOK(personal-integrations): internal bridge token-exchange endpoint for market-digest
+    # mail ingest, protected by X-Dalton-Bridge-Token + signed mail_exchange_handle (no user session credential).
+    ("POST", "/api/v1/dalton/internal/market-digest/mail-token"),
 }
 
 

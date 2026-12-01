@@ -137,11 +137,26 @@ rh_release_ops_lock() {
   return 0
 }
 
+rh_require_ops_lock_held() {
+  rh_paths
+  if [[ "${RH_OPS_LOCK_HELD:-0}" -ne 1 || "${DALTON_OPS_LOCK_OWNER_PID:-}" != "$$" ]]; then
+    echo "ERROR: current shell (pid=$$) does not hold .ops.lock on FD 8; run in the Step 1 shell or re-acquire via rh_acquire_ops_lock." >&2
+    return 1
+  fi
+  if ! PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" lock-verify \
+      --repo "${RH_REPO_ROOT}" --lock-fd 8 >/dev/null 2>&1; then
+    echo "ERROR: kernel flock verification failed on FD 8 for ${RH_OPS_LOCK_FILE}; aborting to prevent unlocked cutover step." >&2
+    return 1
+  fi
+  return 0
+}
+
 rh_persist_recovery_bin() {
   rh_paths
   local src_commit_override="${1:-${DALTON_RECOVERY_SOURCE_COMMIT:-}}"
   local src_dir="${RH_REPO_ROOT}/scripts/dalton/ops/prod"
   local gp_lock_src="${RH_REPO_ROOT}/scripts/dalton/research_runtime/guidepoint_lock.py"
+  local ae_lock_src="${RH_REPO_ROOT}/scripts/dalton/research_runtime/alphaengine_lock.py"
 
   if [[ ! -f "${src_dir}/rollback_research_host.sh" ]]; then
     src_dir="${RH_LIB_DIR}"
@@ -149,26 +164,47 @@ rh_persist_recovery_bin() {
   if [[ ! -f "${gp_lock_src}" && -f "${RH_LIB_DIR}/guidepoint_lock.py" ]]; then
     gp_lock_src="${RH_LIB_DIR}/guidepoint_lock.py"
   fi
+  if [[ ! -f "${ae_lock_src}" && -f "${RH_LIB_DIR}/alphaengine_lock.py" ]]; then
+    ae_lock_src="${RH_LIB_DIR}/alphaengine_lock.py"
+  fi
 
   local src_commit="${src_commit_override}"
   if [[ -z "${src_commit}" ]]; then
     src_commit="$(git -C "${src_dir}" rev-parse HEAD 2>/dev/null || git -C "${RH_REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo "unknown")"
   fi
 
+  local extra_args=()
+  if [[ -f "${ae_lock_src}" ]]; then
+    extra_args+=(--ae-lock-src "${ae_lock_src}")
+  fi
+
   # Single shared atomic Python implementation (strict fsync + single-syscall os.replace / RENAME_SWAP)
-  PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" recovery-publish \
-    --repo "${RH_REPO_ROOT}" \
-    --src-dir "${src_dir}" \
-    --gp-lock-src "${gp_lock_src}" \
-    --source-commit "${src_commit}"
+  if [[ ${#extra_args[@]} -gt 0 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" recovery-publish \
+      --repo "${RH_REPO_ROOT}" \
+      --src-dir "${src_dir}" \
+      --gp-lock-src "${gp_lock_src}" \
+      --source-commit "${src_commit}" \
+      "${extra_args[@]}"
+  else
+    PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" recovery-publish \
+      --repo "${RH_REPO_ROOT}" \
+      --src-dir "${src_dir}" \
+      --gp-lock-src "${gp_lock_src}" \
+      --source-commit "${src_commit}"
+  fi
 }
 
 rh_verify_recovery_manifest() {
   rh_paths
   local target_dir="${1:-${RH_RECOVERY_BIN_DIR}}"
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
   # Always verify with the trusted caller entrypoint BEFORE executing any code in target_dir
   PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" manifest-verify \
-    --recovery-dir "${target_dir}"
+    --recovery-dir "${target_dir}" \
+    "$@"
 }
 
 rh_compose_args() {
@@ -229,6 +265,8 @@ rh_require_no_incomplete_journal() {
       --key operation 2>/dev/null || true)"
     if [[ "${op}" == "deploy" ]]; then
       echo "ERROR: incomplete handoff-journal.json (operation=deploy, completed=false). Run deploy_main.sh --recover-deploy first." >&2
+    elif [[ "${op}" == "switch_b4" || "${op}" == "rollback_b4" ]]; then
+      echo "ERROR: incomplete handoff-journal.json (operation=${op}, completed=false). Run bash ${RH_RECOVERY_BIN_DIR}/rollback_batch4_connectors.sh (or ${RH_REPO_ROOT}/scripts/dalton/ops/prod/rollback_batch4_connectors.sh) first." >&2
     else
       echo "ERROR: incomplete handoff-journal.json (operation=${op:-unknown}, completed=false). Run bash ${RH_RECOVERY_BIN_DIR}/rollback_research_host.sh (or ${RH_REPO_ROOT}/scripts/dalton/ops/prod/rollback_research_host.sh) first." >&2
     fi
@@ -400,4 +438,89 @@ rh_wait_lock_free() {
     --repo "${RH_REPO_ROOT}" \
     --home "${RH_HOME}" \
     "$@"
+}
+
+rh_baseline_read() {
+  rh_paths
+  PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" baseline-read \
+    --repo "${RH_REPO_ROOT}" \
+    "$@"
+}
+
+rh_baseline_set() {
+  rh_paths
+  PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" baseline-set \
+    --repo "${RH_REPO_ROOT}" \
+    --lock-fd 8 \
+    "$@"
+}
+
+rh_verify_rollback_target() {
+  rh_paths
+  PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" verify-rollback-target \
+    --repo "${RH_REPO_ROOT}" \
+    "$@"
+}
+
+rh_alphaengine_lock_holder() {
+  rh_paths
+  PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" alphaengine-lock-holder \
+    --repo "${RH_REPO_ROOT}" \
+    --home "${RH_HOME}" \
+    "$@"
+}
+
+rh_prepare_alphaengine_handoff() {
+  rh_paths
+  PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" prepare-alphaengine-handoff \
+    --repo "${RH_REPO_ROOT}" \
+    --home "${RH_HOME}" \
+    "$@"
+}
+
+rh_http_status_code() {
+  local url="$1"
+  local curl_bin="${CURL_BIN:-curl}"
+  local code=""
+  code="$("${curl_bin}" -sS --max-time 3 -o /dev/null -w '%{http_code}' "${url}" 2>/dev/null)" || true
+  if [[ -z "${code}" ]]; then
+    code="000"
+  fi
+  printf '%s\n' "${code}"
+}
+
+rh_wait_url_down() {
+  local url="$1"
+  local timeout_s="$2"
+  local elapsed=0
+  while [[ "${elapsed}" -lt "${timeout_s}" ]]; do
+    local code
+    code="$(rh_http_status_code "${url}")"
+    if [[ "${code}" == "000" ]]; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  return 1
+}
+
+rh_is_gate_fully_closed() {
+  local gate_json=""
+  gate_json="$(rh_gate_status)" || return 1
+  local closed_flag=""
+  closed_flag="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - "${gate_json}" <<'PY'
+import json
+import sys
+
+d = json.loads(sys.argv[1])
+closed = (
+    d.get("paused") is True
+    and d.get("pause_host_direct") is True
+    and not (d.get("allow_workspace_ids") or [])
+)
+print("1" if closed else "0")
+PY
+)" || return 1
+  [[ "${closed_flag}" == "1" ]]
 }

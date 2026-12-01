@@ -1999,7 +1999,18 @@ mark_backend_drain_restarting() {
   if [[ "${BACKEND_DRAIN_STARTED:-0}" != "1" ]]; then
     return 0
   fi
+  local deadline_mono="${1:-}" now_mono=0 rem=0 pg_t=4 cli_t=4
   local target="" safe_id="" where_clause="" sql="" out="" rc=0
+  if [[ -n "$deadline_mono" ]]; then
+    now_mono="$(drain_monotonic_now_s)"
+    rem=$((deadline_mono - now_mono))
+    if [[ "$rem" -le 0 ]]; then
+      return 0
+    fi
+    if [[ "$rem" -lt "$pg_t" ]]; then
+      pg_t="$rem"
+    fi
+  fi
   target="$(sanitize_drain_token "${BACKEND_DRAIN_TARGET:-default}" "default")"
   safe_id="$(sanitize_drain_token "${BACKEND_DRAIN_ID:-}" "")"
   where_clause="target = '${target}' AND draining = TRUE"
@@ -2008,18 +2019,29 @@ mark_backend_drain_restarting() {
   fi
   sql="BEGIN; SET LOCAL statement_timeout = '3000'; SET LOCAL lock_timeout = '2000'; SELECT pg_advisory_xact_lock(hashtext('dalton_backend_drain:${target}')); UPDATE dalton_backend_drain SET phase = 'restarting', heartbeat_at = NOW(), updated_at = NOW() WHERE ${where_clause}; COMMIT; SELECT 'DALTON_DRAIN_RESTARTING';"
   set +e
-  out="$(compose_cmd_timeout 4 exec -T postgres psql -U "${MIG_DB_USER:-postgres}" -d "${MIG_DB_NAME:-postgres}" -v ON_ERROR_STOP=1 -Atc "$sql" 2>&1)"
+  out="$(compose_cmd_timeout "$pg_t" exec -T postgres psql -U "${MIG_DB_USER:-postgres}" -d "${MIG_DB_NAME:-postgres}" -v ON_ERROR_STOP=1 -Atc "$sql" 2>&1)"
   rc=$?
   set -e
   if [[ "$rc" -eq 0 ]] && printf '%s\n' "$out" | grep -qx 'DALTON_DRAIN_RESTARTING'; then
     return 0
   fi
-  local -a cli_args=(mark-restarting --target "$target" --timeout-seconds 3)
+  if [[ -n "$deadline_mono" ]]; then
+    now_mono="$(drain_monotonic_now_s)"
+    rem=$((deadline_mono - now_mono))
+    if [[ "$rem" -le 0 ]]; then
+      return 0
+    fi
+    if [[ "$rem" -lt "$cli_t" ]]; then
+      cli_t="$rem"
+    fi
+  fi
+  local cli_inner_t=$((cli_t > 1 ? cli_t - 1 : 1))
+  local -a cli_args=(mark-restarting --target "$target" --timeout-seconds "$cli_inner_t")
   if [[ -n "$safe_id" ]]; then
     cli_args+=(--drain-id "$safe_id")
   fi
   set +e
-  out="$(compose_cmd_timeout 4 exec -T backend /app/.venv/bin/python -m src.server.ops.drain "${cli_args[@]}" 2>&1)"
+  out="$(compose_cmd_timeout "$cli_t" exec -T backend /app/.venv/bin/python -m src.server.ops.drain "${cli_args[@]}" 2>&1)"
   rc=$?
   set -e
   if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then
@@ -2080,7 +2102,7 @@ fallback_readonly_drain_wait() {
   local sql="" out="" rc=0 now_mono=0 wall_rem=0 cmd_timeout=15 sleep_s=0 line=""
   local last_counts="unknown" last_items="" cur_items="" counts_line=""
   local _tag="" conv="0" sub="0" claimed="0" running="0" outbox_n="0" total="0"
-  sql="SET statement_timeout = '8000'; SELECT 'COUNTS|' || (SELECT count(*) FROM conversation_threads ct WHERE ct.current_status = 'in_progress' AND NOT (ct.updated_at < NOW() - INTERVAL '15 minutes' AND EXISTS (SELECT 1 FROM automation_executions ae WHERE ae.conversation_thread_id = ct.conversation_thread_id) AND NOT EXISTS (SELECT 1 FROM automation_executions ae WHERE ae.conversation_thread_id = ct.conversation_thread_id AND ae.status NOT IN ('completed', 'failed', 'skipped', 'cancelled', 'timeout')) AND NOT EXISTS (SELECT 1 FROM conversation_responses cr WHERE cr.conversation_thread_id = ct.conversation_thread_id AND cr.status = 'in_progress'))) || '|' || (SELECT count(*) FROM subagent_runs WHERE status = 'in_progress') || '|' || (SELECT count(*) FROM automation_executions WHERE status = 'pending') || '|' || (SELECT count(*) FROM automation_executions WHERE status = 'running') || '|' || (SELECT count(*) FROM hook_outbox WHERE hook_type IN ('wakeup','market_target') AND status = 'claimed' AND lease_expires_at > NOW()) UNION ALL SELECT 'ITEM|conversation|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(ct.title,''),'(untitled)'),'|','/') || '|' || COALESCE(to_char(ct.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM conversation_threads ct LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE ct.current_status = 'in_progress' UNION ALL SELECT 'ITEM|subagent|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(st.description,''),NULLIF(ct.title,''),sr.task_id),'|','/') || '|' || COALESCE(to_char(sr.started_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM subagent_runs sr LEFT JOIN subagent_tasks st ON st.thread_id = sr.thread_id AND st.task_id = sr.task_id LEFT JOIN conversation_threads ct ON ct.conversation_thread_id = sr.thread_id LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE sr.status = 'in_progress' UNION ALL SELECT 'ITEM|automation:' || ae.status || '|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),a.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(a.name,''),ae.automation_id::text),'|','/') || '|' || COALESCE(to_char(COALESCE(ae.started_at,ae.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM automation_executions ae JOIN automations a ON a.automation_id = ae.automation_id LEFT JOIN users u ON u.user_id = a.user_id WHERE ae.status IN ('pending','running');"
+  sql="SET statement_timeout = '8000'; SELECT 'COUNTS|' || (SELECT count(*) FROM conversation_threads ct WHERE ct.current_status = 'in_progress' AND NOT (ct.updated_at < NOW() - INTERVAL '15 minutes' AND EXISTS (SELECT 1 FROM automation_executions ae WHERE ae.conversation_thread_id = ct.conversation_thread_id) AND NOT EXISTS (SELECT 1 FROM automation_executions ae WHERE ae.conversation_thread_id = ct.conversation_thread_id AND ae.status NOT IN ('completed', 'failed', 'skipped', 'cancelled', 'timeout')) AND NOT EXISTS (SELECT 1 FROM conversation_responses cr WHERE cr.conversation_thread_id = ct.conversation_thread_id AND cr.status = 'in_progress'))) || '|' || (SELECT count(*) FROM subagent_runs WHERE status = 'in_progress') || '|' || (SELECT count(*) FROM automation_executions WHERE status = 'pending') || '|' || (SELECT count(*) FROM automation_executions WHERE status = 'running') || '|' || (SELECT count(*) FROM hook_outbox WHERE hook_type IN ('wakeup','market_target') AND status = 'claimed' AND lease_expires_at > NOW()) UNION ALL SELECT 'ITEM|conversation|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(ct.title,''),'(untitled)'),'|','/') || '|' || COALESCE(to_char(ct.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM conversation_threads ct LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE ct.current_status = 'in_progress' UNION ALL SELECT 'ITEM|subagent|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(st.description,''),NULLIF(ct.title,''),sr.task_id),'|','/') || '|' || COALESCE(to_char(sr.started_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM subagent_runs sr LEFT JOIN subagent_tasks st ON st.thread_id = sr.thread_id AND st.task_id = sr.task_id LEFT JOIN conversation_threads ct ON ct.conversation_thread_id = sr.thread_id LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE sr.status = 'in_progress' UNION ALL SELECT 'ITEM|automation:' || ae.status || '|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),a.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(a.name,''),ae.automation_id::text),'|','/') || '|' || COALESCE(to_char(COALESCE(ae.started_at,ae.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM automation_executions ae JOIN automations a ON a.automation_id = ae.automation_id LEFT JOIN users u ON u.user_id = a.user_id WHERE ae.status IN ('pending','running') UNION ALL SELECT 'ITEM|outbox:' || COALESCE(o.hook_type,'notification') || '|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,o.payload->>'user_id','unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(ct.title,''),o.hook_type,'(untitled)'),'|','/') || '|' || COALESCE(to_char(o.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM hook_outbox o LEFT JOIN conversation_threads ct ON ct.conversation_thread_id = o.conversation_thread_id LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE o.hook_type IN ('wakeup','market_target') AND o.status = 'claimed' AND o.lease_expires_at > NOW();"
 
   while true; do
     now_mono="$(drain_monotonic_now_s)"
@@ -2173,10 +2195,26 @@ print_interrupted_upgrade_items() {
 }
 
 drain_backend_before_stop() {
-  local running_svcs=""
-  set +e
-  running_svcs="$(compose_cmd_timeout 10 ps --status running --services 2>/dev/null)"
-  set -e
+  local running_svcs="" ps_rc=1 ps_attempt=1
+  while [[ "$ps_attempt" -le 3 ]]; do
+    ps_rc=0
+    set +e
+    running_svcs="$(compose_cmd_timeout 10 ps --status running --services 2>/dev/null)"
+    ps_rc=$?
+    set -e
+    if [[ "$ps_rc" -eq 0 ]]; then
+      break
+    fi
+    warn "Failed to query running services before drain (attempt ${ps_attempt}/3, exit ${ps_rc})."
+    if [[ "$ps_attempt" -lt 3 ]]; then
+      sleep 1
+    fi
+    ps_attempt=$((ps_attempt + 1))
+  done
+  if [[ "$ps_rc" -ne 0 ]]; then
+    err "Could not confirm whether backend is running after 3 attempts (last exit ${ps_rc}); aborting upgrade."
+    return 1
+  fi
   if ! grep -qx "backend" <<<"$running_svcs"; then
     return 0
   fi
@@ -2259,7 +2297,7 @@ drain_backend_before_stop() {
   else
     warn "No host python found to parse backend drain status; falling back to bounded readonly idle wait."
     fallback_readonly_drain_wait "$deadline_mono" "$poll_s" "$deadline_min"
-    mark_backend_drain_restarting
+    mark_backend_drain_restarting "$deadline_mono"
     return 0
   fi
 
@@ -2280,7 +2318,7 @@ drain_backend_before_stop() {
       else
         warn "Backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with upgrade."
       fi
-      mark_backend_drain_restarting
+      mark_backend_drain_restarting "$deadline_mono"
       return 0
     fi
 
@@ -2353,7 +2391,7 @@ for item in data.get("in_progress_items") or []:
         else
           warn "Backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with upgrade."
         fi
-        mark_backend_drain_restarting
+        mark_backend_drain_restarting "$deadline_mono"
         return 0
       fi
       sleep_s="$poll_s"
@@ -2380,7 +2418,7 @@ for item in data.get("in_progress_items") or []:
     IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto outbox_notif <<<"$summary_line"
     if [[ "$idle" == "1" ]]; then
       ok "Backend drain idle (conversations=0, subagents=0, claimed_automations=0, running_automations=0, outbox_notifications=0, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding to stop services."
-      mark_backend_drain_restarting
+      mark_backend_drain_restarting "$deadline_mono"
       return 0
     fi
 
@@ -2389,7 +2427,7 @@ for item in data.get("in_progress_items") or []:
     if [[ "$expired" == "1" || ( "$rem" -ge 0 && "$rem" -le 0 ) || "$wall_rem" -le 0 ]]; then
       warn "Backend drain deadline reached (${deadline_min}m) with in-progress work remaining (conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, outbox_notifications=${outbox_notif}, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with upgrade."
       print_interrupted_upgrade_items "$item_lines"
-      mark_backend_drain_restarting
+      mark_backend_drain_restarting "$deadline_mono"
       return 0
     fi
 

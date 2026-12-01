@@ -651,6 +651,55 @@ v1 的 `scripts/standalone/restore.sh` **只恢复到空的目标实例**（不�
    ```
 2. 打开 Web UI，确认历史工作区、对话线程回放与既有上传文件均可正常打开与下载，并尝试上传一个新文件验证对象存储可写。
 
+### 6.2.1 PostgreSQL 18 增量物理备份与快速数据库恢复（可选）
+
+> **清晰定位**：本节的增量物理备份（`pg_incremental_backup.sh` / `pg_incremental_restore.sh`）**仅包含 PostgreSQL 数据库**，用于部署或升级前的分钟级还原点与快速数据库恢复；**整机灾难恢复**以 §6.1–§6.2 的「数据库 + 对象存储」一致性备份集（`backup.sh` / `restore.sh`，每日定时照常运行）为准。
+
+#### 1. 开启 PostgreSQL 18 增量物理备份（零停机）
+
+1. 在线开启 `summarize_wal` 并设置 14 天摘要保留窗口（每条 `ALTER SYSTEM` 单独一个 `-c`），核对 `pg_available_wal_summaries()` 非空（如刚开启时 `summary_count` 为 `0`，执行一次 `SELECT pg_switch_wal();` 等待数秒后复查至 `summary_count >= 1`）：
+   ```bash
+   cd /opt/dalton
+   PROJECT_NAME="$(bash -c 'source scripts/standalone/_compose_env.sh && standalone_read_env_file_var .env COMPOSE_PROJECT_NAME ""')"
+   docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env exec postgres \
+     psql -U postgres -d postgres \
+     -c "ALTER SYSTEM SET summarize_wal = on" \
+     -c "ALTER SYSTEM SET wal_summary_keep_time = '14d'" \
+     -c "SELECT pg_reload_conf()"
+   docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env exec postgres \
+     psql -U postgres -d postgres \
+     -c "SELECT count(*) AS summary_count, min(start_lsn), max(end_lsn) FROM pg_available_wal_summaries();"
+   ```
+2. 确认 `summary_count >= 1` 后执行首份全量物理备份（默认写入 `/opt/dalton/backups/pg-base`，可通过 `DALTON_PG_BASE_BACKUP_DIR` 或 `--backup-dir` 指定绝对路径）：
+   ```bash
+   bash scripts/standalone/pg_incremental_backup.sh --work-dir /opt/dalton --full --tag init
+   ```
+
+#### 2. 配置每日定时与部署前手动增量
+
+1. 在 `crontab -e` 中加入每日任务（与 `02:30` 的 `backup.sh` 错开；每个 ISO 自然周首次运行自动做全量，其余日子基于上一份 `backup_manifest` 做增量，经 `pg_verifybackup` 校验通过后发布，默认保留 2 份全量及所属增量，每次先清理已过期旧链再按预估大小 × 1.2 核验空间）：
+   ```cron
+   30 4 * * * cd /opt/dalton && /usr/bin/env bash scripts/standalone/pg_incremental_backup.sh --work-dir /opt/dalton >> /var/log/dalton/pg-basebackup.log 2>&1
+   ```
+2. 升级或变更前手动做一次增量留点：
+   ```bash
+   bash scripts/standalone/pg_incremental_backup.sh --work-dir /opt/dalton --incremental --tag deploy
+   ```
+
+#### 3. 快速数据库恢复与演练
+
+恢复脚本先完成全部只读安全校验（保护本机所有运行中的 PostgreSQL 容器与当前 Compose 项目的挂载），随后在配置的隔离恢复根（默认 `/opt/dalton/backups/pg-restore`，可通过环境变量 `DALTON_PG_BASE_RESTORE_DIR` 配置）下新建唯一子目录，使用 `pg_combinebackup` 合成整条链并以绑定挂载启动全新的临时容器，打印主要表行数：
+
+```bash
+# 恢复到最新校验通过的备份并在核对行数后自动清理本次临时容器与合成目录
+bash scripts/standalone/pg_incremental_restore.sh --work-dir /opt/dalton --cleanup
+
+# 恢复到指定历史增量点并保留临时容器以便人工 SQL 核查（结束后按输出末尾的 Cleanup 命令清理）
+bash scripts/standalone/pg_incremental_restore.sh --work-dir /opt/dalton --target incr-20261201-043000Z
+```
+
+更多细节（保留策略、断链与缺失 WAL 摘要自动回退、安全边界）见 `docs/dalton/features/pg-incremental-backup.md`。
+
 ### 6.3 平滑升级与回滚
 
 `scripts/standalone/upgrade.sh` 按以下安全顺序执行原地升级：

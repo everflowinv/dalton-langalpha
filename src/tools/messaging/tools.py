@@ -564,6 +564,24 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
     }
 
     async def _attempt_once() -> tuple[str, str | None]:
+        if _remaining() <= 0.0:
+            return "unknown", None
+        # DALTON-HOOK(quota-exhaustion): re-render notice against current clock on each attempt/retry while preserving notice_key
+        current_text = notice_text
+        current_notice_fn = getattr(ctrl, "current_notice", None)
+        if callable(current_notice_fn):
+            # The re-render may read the model catalog; run it off the event loop and give up
+            # within the remaining budget so it cannot hold up the reply body.
+            try:
+                refreshed = await asyncio.wait_for(
+                    asyncio.to_thread(current_notice_fn), timeout=max(0.0, _remaining())
+                )
+            except asyncio.TimeoutError:
+                return "unknown", None
+            if isinstance(refreshed, str) and refreshed.strip():
+                current_text = refreshed.strip()
+        attempt_body = {**notice_body, "text": current_text}
+        # The re-render may have read the model catalog; budget the request from what is left now.
         rem = _remaining()
         if rem <= 0.0:
             return "unknown", None
@@ -575,7 +593,7 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
                     "/agent/send",
                     user_id=turn["user_id"],
                     timeout=attempt_timeout,
-                    body=notice_body,
+                    body=attempt_body,
                 ),
                 timeout=rem,
             )

@@ -7,6 +7,8 @@ background budget gate and journal.
 
 from __future__ import annotations
 
+import asyncio
+from decimal import Decimal
 import json
 import logging
 from typing import Any, Literal
@@ -17,8 +19,11 @@ from pydantic import BaseModel, Field, create_model
 from src.dalton.app.channels_router import require_channel_service_token
 from src.dalton.capabilities import CapabilityId, require_capability_dep
 from src.dalton.llm.complete import (
+    DaltonCompleteResult,
+    _merge_attempt_usage,
+    claim_completion_journal,
     dalton_complete,
-    inspect_existing_completion_journal,
+    finalize_claimed_completion_journal,
 )
 from src.dalton.settings import get_dalton_config
 
@@ -140,6 +145,28 @@ def _serialize_result_text(text: str | None, data: Any) -> str | None:
     return text
 
 
+def _build_complete_response(
+    result: Any,
+    *,
+    fallback_model: str,
+) -> InternalLLMCompleteResponse:
+    if result.ok:
+        return InternalLLMCompleteResponse(
+            ok=True,
+            text=_serialize_result_text(result.text, result.data),
+            model=result.model or fallback_model,
+            status=result.status,  # type: ignore[arg-type]
+            error=None,
+        )
+    return InternalLLMCompleteResponse(
+        ok=False,
+        text=_serialize_result_text(result.text, result.data),
+        model=result.model or fallback_model,
+        status=result.status,  # type: ignore[arg-type]
+        error=_format_error_message(result.error, result.error_kind, result.status),
+    )
+
+
 @internal_llm_router.post("/complete", response_model=InternalLLMCompleteResponse)
 async def internal_llm_complete(
     payload: InternalLLMCompleteRequest,
@@ -183,130 +210,307 @@ async def internal_llm_complete(
     from src.dalton.settings import is_unattended_quota_fallback_enabled
 
     unattended_on = is_unattended_quota_fallback_enabled()
+    if not unattended_on:
+        result = await dalton_complete(
+            user_id=primary_admin_id,
+            system_prompt=payload.system_prompt,
+            user_prompt=payload.user_prompt,
+            model=requested_model,
+            response_schema=schema_model,
+            slot="background",
+            purpose=payload.purpose,
+            timeout_s=payload.timeout_s,
+        )
+        return _build_complete_response(result, fallback_model=requested_model)
+
     configured_order = [m for m in get_admin_subscription_whitelist() if m in allowed_models]
     for m in sorted(allowed_models):
         if m not in configured_order:
             configured_order.append(m)
 
-    primary_avail = None
+    # Atomically claim the single journal record keyed by the original request
+    # (requested_model + purpose + system_prompt + user_prompt + response_schema)
+    # BEFORE selecting a primary/fallback model so concurrent duplicates cannot
+    # race across models and independent requests for different models stay isolated.
+    try:
+        claim_action, early_result, claimed_journal = await claim_completion_journal(
+            user_id=primary_admin_id,
+            purpose=payload.purpose,
+            requested_model=requested_model,
+            system_prompt=payload.system_prompt,
+            user_prompt=payload.user_prompt,
+            response_schema=schema_model,
+            slot="background",
+            ignore_custom_models=True,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[InternalLLM] Failed claiming completion journal for %s (%s); refusing provider dispatch",
+            requested_model,
+            type(exc).__name__,
+        )
+        return InternalLLMCompleteResponse(
+            ok=False,
+            text=None,
+            model=requested_model,
+            status="failed",
+            error=_format_error_message(
+                f"Completion journal unavailable ({type(exc).__name__}); retry later",
+                "journal_unavailable",
+                "failed",
+            ),
+        )
+
+    if claim_action != "claimed" or claimed_journal is None:
+        if early_result is not None:
+            return _build_complete_response(early_result, fallback_model=requested_model)
+        return InternalLLMCompleteResponse(
+            ok=False,
+            text=None,
+            model=requested_model,
+            status="failed",
+            error=_format_error_message(
+                f"Unexpected completion journal claim state {claim_action!r}",
+                "journal_unavailable",
+                "failed",
+            ),
+        )
+
     active_model = requested_model
-    if unattended_on:
+    actual_model = requested_model
+    active_call_trace: dict[str, Any] | None = None
+    succeeded_result: DaltonCompleteResult | None = None
+    any_indeterminate = False
+    accumulated_usage: dict[str, Any] = {}
+    accumulated_call_records: list[dict[str, Any]] = []
+    total_cash = Decimal("0")
+    total_notional = Decimal("0")
+
+    def _append_trace_call_records(trace: dict[str, Any] | None) -> None:
+        if not isinstance(trace, dict):
+            return
+        recs = trace.get("call_records")
+        if not isinstance(recs, list):
+            return
+        for rec in recs:
+            if not isinstance(rec, dict):
+                continue
+            item = dict(rec)
+            item["call_seq"] = len(accumulated_call_records) + 1
+            accumulated_call_records.append(item)
+
+    def _did_active_call_enter_provider(trace: dict[str, Any] | None) -> bool:
+        if trace is None:
+            return False
+        if trace.get("handled"):
+            return bool(trace.get("provider_call_entered"))
+        return bool(trace.get("provider_call_entered", True))
+
+    try:
         primary_avail = await inspect_subscription_availability(
             primary_admin_id, requested_model, ignore_custom_models=True
         )
         if not primary_avail.available:
-            existing_action = "proceed"
-            try:
-                existing_action, _ = await inspect_existing_completion_journal(
-                    purpose=payload.purpose,
-                    model_key=requested_model,
+            skip_keys = [primary_avail.cooldown_key] if primary_avail.cooldown_key else []
+            pre_candidates = resolve_unattended_fallback_chain(
+                primary_model=requested_model,
+                allowed_pool=configured_order,
+                skip_cooldown_keys=skip_keys,
+                user_id=primary_admin_id,
+                ignore_custom_models=True,
+            )
+            for cand_model in pre_candidates:
+                if not is_verified_system_subscription_model(cand_model):
+                    continue
+                cand_avail = await inspect_subscription_availability(
+                    primary_admin_id,
+                    cand_model,
+                    ignore_custom_models=True,
+                    include_any_cooldown=True,
+                )
+                if cand_avail.available:
+                    active_model = cand_model
+                    break
+
+        actual_model = active_model
+        active_call_trace = {}
+        result = await dalton_complete(
+            user_id=primary_admin_id,
+            system_prompt=payload.system_prompt,
+            user_prompt=payload.user_prompt,
+            model=active_model,
+            response_schema=schema_model,
+            slot="background",
+            purpose=payload.purpose,
+            timeout_s=payload.timeout_s,
+            ignore_custom_models=True,
+            skip_journal=True,
+            enforce_cash_budget=True,
+            journal_trace=active_call_trace,
+        )
+        _append_trace_call_records(active_call_trace)
+        active_call_trace = None
+        actual_model = result.model or active_model
+        if result.ok:
+            succeeded_result = result
+        if result.status == "indeterminate":
+            any_indeterminate = True
+        if isinstance(result.usage, dict) and result.usage:
+            accumulated_usage = dict(result.usage)
+        total_cash += Decimal(str(result.cash_usd or 0))
+        total_notional += Decimal(str(result.notional_usd or 0))
+
+        if not result.ok and is_complete_result_quota_or_auth_trigger(result):
+            if active_model != requested_model:
+                active_avail = await inspect_subscription_availability(
+                    primary_admin_id, active_model, ignore_custom_models=True
+                )
+            else:
+                active_avail = primary_avail
+            skip_keys = [active_avail.cooldown_key] if active_avail.cooldown_key else []
+            tried = {active_model}
+            remaining_pool = [m for m in configured_order if m not in tried]
+            candidates = resolve_unattended_fallback_chain(
+                primary_model=active_model,
+                allowed_pool=remaining_pool,
+                skip_cooldown_keys=skip_keys,
+                user_id=primary_admin_id,
+                ignore_custom_models=True,
+            )
+            for cand_model in candidates:
+                if not is_verified_system_subscription_model(cand_model):
+                    continue
+                cand_avail = await inspect_subscription_availability(
+                    primary_admin_id,
+                    cand_model,
+                    ignore_custom_models=True,
+                    include_any_cooldown=True,
+                )
+                if not cand_avail.available:
+                    continue
+                actual_model = cand_model
+                active_call_trace = {}
+                cand_res = await dalton_complete(
+                    user_id=primary_admin_id,
                     system_prompt=payload.system_prompt,
                     user_prompt=payload.user_prompt,
+                    model=cand_model,
                     response_schema=schema_model,
                     slot="background",
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[InternalLLM] Failed inspecting original journal state for %s (%s); keeping requested model",
-                    requested_model,
-                    type(exc).__name__,
-                )
-                existing_action = "error"
-            if existing_action == "proceed":
-                skip_keys = [primary_avail.cooldown_key] if primary_avail.cooldown_key else []
-                pre_candidates = resolve_unattended_fallback_chain(
-                    primary_model=requested_model,
-                    allowed_pool=configured_order,
-                    skip_cooldown_keys=skip_keys,
-                    user_id=primary_admin_id,
+                    purpose=payload.purpose,
+                    timeout_s=payload.timeout_s,
                     ignore_custom_models=True,
+                    skip_journal=True,
+                    enforce_cash_budget=True,
+                    journal_trace=active_call_trace,
                 )
-                for cand_model in pre_candidates:
-                    if not is_verified_system_subscription_model(cand_model):
-                        continue
-                    cand_avail = await inspect_subscription_availability(
-                        primary_admin_id,
-                        cand_model,
-                        ignore_custom_models=True,
-                        include_any_cooldown=True,
+                _append_trace_call_records(active_call_trace)
+                active_call_trace = None
+                result = cand_res
+                actual_model = cand_res.model or cand_model
+                if cand_res.ok:
+                    succeeded_result = cand_res
+                if cand_res.status == "indeterminate":
+                    any_indeterminate = True
+                if isinstance(cand_res.usage, dict) and cand_res.usage:
+                    accumulated_usage = (
+                        _merge_attempt_usage(accumulated_usage, cand_res.usage)
+                        if accumulated_usage
+                        else dict(cand_res.usage)
                     )
-                    if cand_avail.available:
-                        active_model = cand_model
-                        break
-
-    result = await dalton_complete(
-        user_id=primary_admin_id,
-        system_prompt=payload.system_prompt,
-        user_prompt=payload.user_prompt,
-        model=active_model,
-        response_schema=schema_model,
-        slot="background",
-        purpose=payload.purpose,
-        timeout_s=payload.timeout_s,
-        **({"ignore_custom_models": True} if unattended_on else {}),
-    )
-
-    if not result.ok and unattended_on and is_complete_result_quota_or_auth_trigger(result):
-        if primary_avail is None:
-            primary_avail = await inspect_subscription_availability(
-                primary_admin_id, active_model, ignore_custom_models=True
-            )
-        skip_keys = [primary_avail.cooldown_key] if primary_avail.cooldown_key else []
-        tried = {active_model}
-        remaining_pool = [m for m in configured_order if m not in tried]
-        candidates = resolve_unattended_fallback_chain(
-            primary_model=active_model,
-            allowed_pool=remaining_pool,
-            skip_cooldown_keys=skip_keys,
-            user_id=primary_admin_id,
-            ignore_custom_models=True,
-        )
-        for cand_model in candidates:
-            if not is_verified_system_subscription_model(cand_model):
-                continue
-            cand_avail = await inspect_subscription_availability(
-                primary_admin_id,
-                cand_model,
-                ignore_custom_models=True,
-                include_any_cooldown=True,
-            )
-            if not cand_avail.available:
-                continue
-            cand_res = await dalton_complete(
-                user_id=primary_admin_id,
-                system_prompt=payload.system_prompt,
-                user_prompt=payload.user_prompt,
-                model=cand_model,
-                response_schema=schema_model,
-                slot="background",
-                purpose=payload.purpose,
-                timeout_s=payload.timeout_s,
-                ignore_custom_models=True,
-            )
-            result = cand_res
-            if cand_res.ok:
-                logger.info(
-                    "[InternalLLM] Primary %s quota/auth failed; succeeded on whitelisted fallback %s",
-                    requested_model,
-                    cand_model,
+                total_cash += Decimal(str(cand_res.cash_usd or 0))
+                total_notional += Decimal(str(cand_res.notional_usd or 0))
+                if cand_res.ok:
+                    logger.info(
+                        "[InternalLLM] Primary %s quota/auth failed; succeeded on whitelisted fallback %s",
+                        requested_model,
+                        cand_model,
+                    )
+                    break
+                if not is_complete_result_quota_or_auth_trigger(cand_res):
+                    break
+    except asyncio.CancelledError:
+        entered = _did_active_call_enter_provider(active_call_trace)
+        if isinstance(active_call_trace, dict):
+            _append_trace_call_records(active_call_trace)
+            trace_usage = active_call_trace.get("usage")
+            if isinstance(trace_usage, dict) and trace_usage:
+                accumulated_usage = (
+                    _merge_attempt_usage(accumulated_usage, trace_usage)
+                    if accumulated_usage
+                    else dict(trace_usage)
                 )
-                break
-            if not is_complete_result_quota_or_auth_trigger(cand_res):
-                break
+            total_cash += Decimal(str(active_call_trace.get("cash_usd") or 0))
+            total_notional += Decimal(str(active_call_trace.get("notional_usd") or 0))
+        if succeeded_result is not None:
+            await finalize_claimed_completion_journal(
+                claimed_journal,
+                succeeded_result,
+                actual_model=actual_model,
+                cancelled=True,
+                provider_call_entered=True,
+                force_indeterminate=True,
+                accumulated_usage=accumulated_usage,
+                total_cash_usd=total_cash,
+                total_notional_usd=total_notional,
+                call_records=accumulated_call_records or None,
+            )
+        else:
+            await finalize_claimed_completion_journal(
+                claimed_journal,
+                None,
+                actual_model=actual_model,
+                cancelled=True,
+                provider_call_entered=entered,
+                force_indeterminate=any_indeterminate,
+                accumulated_usage=accumulated_usage,
+                total_cash_usd=total_cash,
+                total_notional_usd=total_notional,
+                call_records=accumulated_call_records or None,
+            )
+        raise
+    except Exception as exc:
+        entered = _did_active_call_enter_provider(active_call_trace)
+        if isinstance(active_call_trace, dict):
+            _append_trace_call_records(active_call_trace)
+        if succeeded_result is not None:
+            await finalize_claimed_completion_journal(
+                claimed_journal,
+                succeeded_result,
+                actual_model=actual_model,
+                provider_call_entered=True,
+                force_indeterminate=True,
+                accumulated_usage=accumulated_usage,
+                total_cash_usd=total_cash,
+                total_notional_usd=total_notional,
+                call_records=accumulated_call_records or None,
+            )
+        else:
+            await finalize_claimed_completion_journal(
+                claimed_journal,
+                None,
+                actual_model=actual_model,
+                unexpected_error=exc,
+                provider_call_entered=entered,
+                force_indeterminate=any_indeterminate,
+                accumulated_usage=accumulated_usage,
+                total_cash_usd=total_cash,
+                total_notional_usd=total_notional,
+                call_records=accumulated_call_records or None,
+            )
+        raise
 
-    if result.ok:
-        return InternalLLMCompleteResponse(
-            ok=True,
-            text=_serialize_result_text(result.text, result.data),
-            model=result.model or requested_model,
-            status=result.status,  # type: ignore[arg-type]
-            error=None,
-        )
-
-    return InternalLLMCompleteResponse(
-        ok=False,
-        text=_serialize_result_text(result.text, result.data),
-        model=result.model or requested_model,
-        status=result.status,  # type: ignore[arg-type]
-        error=_format_error_message(result.error, result.error_kind, result.status),
+    finalized = await finalize_claimed_completion_journal(
+        claimed_journal,
+        result,
+        actual_model=actual_model,
+        force_indeterminate=(any_indeterminate and not result.ok),
+        accumulated_usage=accumulated_usage,
+        total_cash_usd=total_cash,
+        total_notional_usd=total_notional,
+        call_records=accumulated_call_records or None,
     )
+    if finalized is not None:
+        result = finalized
+
+    return _build_complete_response(result, fallback_model=requested_model)

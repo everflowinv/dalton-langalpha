@@ -720,25 +720,29 @@ async def test_reconciler_remove_pauses_standard_and_future_earnings_on_same_con
 
 
 def test_dst_aware_cron_and_threshold_validation() -> None:
+    # Fix scan clock to 2026-01-01 00:00 UTC (08:00 Asia/Shanghai, Thu) so the 370-day
+    # DST scan and same-day vs <23h error ordering are independent of run time-of-day.
+    fixed_clock = lambda: datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+
     # Valid defaults pass 370-day DST scan
-    assert policies_mod.validate_watch_cron("*/30 6-20 * * 1-5") == "*/30 6-20 * * 1-5"
-    assert policies_mod.validate_delta_cron("0 11 * * 2-6", "Asia/Shanghai") == (
+    assert policies_mod.validate_watch_cron("*/30 6-20 * * 1-5", clock=fixed_clock) == "*/30 6-20 * * 1-5"
+    assert policies_mod.validate_delta_cron("0 11 * * 2-6", "Asia/Shanghai", clock=fixed_clock) == (
         "0 11 * * 2-6",
         "Asia/Shanghai",
     )
     # US Eastern DST spring-forward day has a 23h gap between consecutive 09:00 fires -> allowed (>=23h)
-    assert policies_mod.validate_delta_cron("0 9 * * 1-5", "America/New_York") == (
+    assert policies_mod.validate_delta_cron("0 9 * * 1-5", "America/New_York", clock=fixed_clock) == (
         "0 9 * * 1-5",
         "America/New_York",
     )
 
     # Watch < 30 min interval rejected
     with pytest.raises(ValueError, match="30 分钟"):
-        policies_mod.validate_watch_cron("*/15 6-20 * * 1-5")
+        policies_mod.validate_watch_cron("*/15 6-20 * * 1-5", clock=fixed_clock)
 
     # Delta twice per local day rejected
     with pytest.raises(ValueError, match="每日最多触发 1 次"):
-        policies_mod.validate_delta_cron("0 9,18 * * 1-5", "Asia/Shanghai")
+        policies_mod.validate_delta_cron("0 9,18 * * 1-5", "Asia/Shanghai", clock=fixed_clock)
 
     # Move threshold bounds
     assert policies_mod.validate_move_threshold_pct(4.5) == 4.5

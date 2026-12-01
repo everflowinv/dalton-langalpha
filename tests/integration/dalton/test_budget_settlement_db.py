@@ -23,6 +23,32 @@ from src.server.database.runs import credit_ledger, subagent_runs
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
+async def _set_parent_settled_age(
+    conn: Any,
+    *,
+    run_ref: str,
+    age_minutes: int,
+) -> None:
+    """Stamp both `usage_settled_at` and `metadata.dalton_finalized_at` to `NOW() - age_minutes`."""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            UPDATE conversation_responses
+            SET status = 'completed',
+                usage_settled_at = NOW() - make_interval(mins => %s),
+                metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                    'dalton_finalized_at',
+                    to_char(
+                        (NOW() - make_interval(mins => %s)) AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+                    )
+                )
+            WHERE conversation_response_id = %s
+            """,
+            (int(age_minutes), int(age_minutes), run_ref),
+        )
+
+
 async def _seed_settled_parent_response(
     conn: Any,
     *,
@@ -32,7 +58,8 @@ async def _seed_settled_parent_response(
     turn_index: int = 1,
     settled_age_minutes: int = 0,
 ) -> None:
-    """Insert a `conversation_responses` row born `in_progress` and transition to `completed` with `usage_settled_at`."""
+    """Insert a `conversation_responses` row born `in_progress` and transition to `completed`
+    with both `usage_settled_at` and `metadata.dalton_finalized_at` stamped."""
     async with conn.cursor() as cur:
         await cur.execute(
             """
@@ -48,15 +75,7 @@ async def _seed_settled_parent_response(
             """,
             (run_ref, thread_id, turn_index, user_id),
         )
-        await cur.execute(
-            """
-            UPDATE conversation_responses
-            SET status = 'completed',
-                usage_settled_at = NOW() - make_interval(mins => %s)
-            WHERE conversation_response_id = %s
-            """,
-            (int(settled_age_minutes), run_ref),
-        )
+    await _set_parent_settled_age(conn, run_ref=run_ref, age_minutes=settled_age_minutes)
 
 
 async def _insert_reservation(
@@ -281,6 +300,7 @@ async def test_completed_subagent_without_usage_settled_at_blocks_early_zero_set
             workspace_id=ws_id,
             msg_type="task",
             cash_usd=task_cash,
+            task_run_id=task_run_id,
         )
         assert await credit_ledger.settle_task_run(task_run_id, conn=conn)
 
@@ -390,7 +410,8 @@ async def test_abandoned_subagent_settles_conservatively_only_after_30m_grace(
     patched_get_db_connection,
 ):
     """Case 3: Abandoned unsettled subagent conservative settlement requires BOTH parent
-    `usage_settled_at` and every unsettled child's `finalized_at` to be older than 30 minutes."""
+    `metadata.dalton_finalized_at` (with `usage_settled_at` stamped) and every unsettled
+    child's `finalized_at` to be older than 30 minutes."""
     from src.server.database.pool import get_db_connection
 
     user_id = str(seed_workspace["user_id"])
@@ -462,17 +483,14 @@ async def test_abandoned_subagent_settles_conservatively_only_after_30m_grace(
     assert resv_recent_child["state"] == "released"
     assert resv_recent_child["settled_usd"] is None
 
-    # (b) Child finalized 31 minutes ago, but parent settled only 5 minutes ago -> must NOT settle
+    # (b) Child finalized 31 minutes ago, but parent finalized/settled only 5 minutes ago -> must NOT settle
     async with get_db_connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
                 "UPDATE subagent_runs SET finalized_at = NOW() - INTERVAL '31 minutes' WHERE task_run_id = %s",
                 (task_run_id,),
             )
-            await cur.execute(
-                "UPDATE conversation_responses SET usage_settled_at = NOW() - INTERVAL '5 minutes' WHERE conversation_response_id = %s",
-                (run_ref,),
-            )
+        await _set_parent_settled_age(conn, run_ref=run_ref, age_minutes=5)
         async with conn.transaction():
             await reconcile_and_summarize_day(conn, user_id)
         resv_recent_parent = await _fetch_reservation_row(conn, run_ref)
@@ -480,13 +498,9 @@ async def test_abandoned_subagent_settles_conservatively_only_after_30m_grace(
     assert resv_recent_parent["state"] == "released"
     assert resv_recent_parent["settled_usd"] is None
 
-    # (c) Parent settled 31m ago + one old unsettled child (31m) + one young unsettled child (5m) -> must NOT settle
+    # (c) Parent finalized/settled 31m ago + one old unsettled child (31m) + one young unsettled child (5m) -> must NOT settle
     async with get_db_connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "UPDATE conversation_responses SET usage_settled_at = NOW() - INTERVAL '31 minutes' WHERE conversation_response_id = %s",
-                (run_ref,),
-            )
+        await _set_parent_settled_age(conn, run_ref=run_ref, age_minutes=31)
         await subagent_runs.start_task_run(
             task_run_id=young_task_run_id,
             thread_id=thread_id,

@@ -26,7 +26,6 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 async def _reset_drain_state(test_db_uri: str) -> None:
     async with await psycopg.AsyncConnection.connect(test_db_uri, autocommit=True) as conn:
-        await conn.execute("DELETE FROM dalton_drain_deferred_triggers")
         await conn.execute("DELETE FROM dalton_backend_drain")
 
 
@@ -86,7 +85,9 @@ async def test_d066_drain_lifecycle_lease_grace_heartbeat_and_slot_scoped_cleanu
         mismatch = await drain_db.stop_drain(drain_id="wrong-id", conn=conn)
         assert mismatch["cleared"] is False
 
-        # Blue/green isolation: starting green must NOT clear blue's restarting row
+        # Blue/green isolation & restarting preservation:
+        # Startup clear_expired_drain() must NOT clear non-expired 'restarting' rows on any slot,
+        # and green must NOT clear default or blue even when lease has expired.
         await drain_db.start_drain(
             deadline_minutes=15,
             target="blue",
@@ -95,12 +96,20 @@ async def test_d066_drain_lifecycle_lease_grace_heartbeat_and_slot_scoped_cleanu
             conn=conn,
         )
         await drain_db.mark_drain_restarting(target="blue", drain_id="deploy-blue-1", conn=conn)
-        # Clear only 'default' (green checks ['default', 'green'], never 'blue')
-        assert await drain_db.clear_expired_drain(target="green", now=t0 + timedelta(minutes=20), conn=conn) == 1
+        assert await drain_db.clear_expired_drain(target="default", now=t0 + timedelta(minutes=20), conn=conn) == 0
+        assert await drain_db.clear_expired_drain(target="blue", now=t0 + timedelta(minutes=20), conn=conn) == 0
+        assert await drain_db.is_backend_draining(target="default", now=t0 + timedelta(minutes=20), conn=conn) is True
         assert await drain_db.is_backend_draining(target="blue", now=t0 + timedelta(minutes=20), conn=conn) is True
 
-        # Now blue's own startup clears 'blue'
-        assert await drain_db.clear_expired_drain(target="blue", now=t0 + timedelta(minutes=20), conn=conn) == 1
+        # Normal exit is stopped explicitly by deploy script with matching target + drain_id
+        stopped_default = await drain_db.stop_drain(target="default", drain_id="deploy-int-2", conn=conn)
+        assert stopped_default["cleared"] is True
+        assert await drain_db.is_backend_draining(target="default", now=t0 + timedelta(minutes=20), conn=conn) is False
+        assert await drain_db.is_backend_draining(target="blue", now=t0 + timedelta(minutes=20), conn=conn) is True
+
+        # Lease expiry cleanup is strictly scoped to own slot (green cannot clear expired blue)
+        assert await drain_db.clear_expired_drain(target="green", now=t0 + timedelta(minutes=50), conn=conn) == 0
+        assert await drain_db.clear_expired_drain(target="blue", now=t0 + timedelta(minutes=50), conn=conn) == 1
         assert await drain_db.is_backend_draining(target="blue", now=t0 + timedelta(minutes=20), conn=conn) is False
 
 
@@ -207,8 +216,9 @@ async def test_drain_start_and_claim_interleaving_is_race_free_on_real_postgres(
 async def test_price_and_wakeup_claimers_respect_drain_and_recover_once(
     dalton_schema, patched_get_db_connection, test_db_uri: str
 ) -> None:
-    """Real PG test covering Dalton price-move zero-write gating, regular price pullback
-    replay, market_watch_targets + wakeups durable outbox capture, and outbox drain gating."""
+    """Real PG test covering Dalton price-move zero-write gating, regular price
+    skip-then-claim gating, market_watch_targets + wakeups durable outbox capture,
+    and outbox drain gating."""
     await _reset_drain_state(test_db_uri)
     user_id = f"drain-pw-{uuid4().hex[:8]}"
     workspace_id = str(uuid4())
@@ -312,12 +322,8 @@ async def test_price_and_wakeup_claimers_respect_drain_and_recover_once(
                 )
                 assert (await cur.fetchone())[0] == 0
 
-        # 2. Regular price automation: direct claim refused; deferred hit persisted & held until drain stops
+        # 2. Regular price automation: direct claim refused while draining
         assert await auto_db.claim_price_firing(price_auto_id, server_id="w1") is None
-        assert await drain_db.record_deferred_price_trigger(
-            price_auto_id, symbol="NVDA", triggered_price=155.0
-        ) is True
-        assert await drain_db.claim_deferred_price_triggers(server_id="w1") == []
 
         # 3. Timer wakeup slot stays due (not fired during drain)
         assert await wakeup_fire_db.fire_due_slots() == []
@@ -359,10 +365,10 @@ async def test_price_and_wakeup_claimers_respect_drain_and_recover_once(
             server_id="w1",
         ) == (None, True)
 
-        # 2b. Deferred regular price hit replays once (survives pullback & restart!)
-        replayed = await drain_db.claim_deferred_price_triggers(server_id="w1")
-        assert [str(r["automation_id"]) for r in replayed] == [price_auto_id]
-        assert await drain_db.claim_deferred_price_triggers(server_id="w1") == []
+        # 2b. Regular price automation claims naturally once after drain ends
+        price_exec_id = await auto_db.claim_price_firing(price_auto_id, server_id="w1")
+        assert price_exec_id is not None
+        assert await auto_db.claim_price_firing(price_auto_id, server_id="w1") is None
 
         # 3b. Due timer wakeup fires once
         fired_slots = await wakeup_fire_db.fire_due_slots()
@@ -383,7 +389,6 @@ async def test_price_and_wakeup_claimers_respect_drain_and_recover_once(
             await conn.execute("DELETE FROM wakeups WHERE conversation_thread_id = %s", (thread_id,))
             await conn.execute("DELETE FROM market_watch_targets WHERE conversation_thread_id = %s", (thread_id,))
             await conn.execute("DELETE FROM dalton_price_move_firings WHERE user_id = %s", (user_id,))
-            await conn.execute("DELETE FROM dalton_drain_deferred_triggers WHERE automation_id IN (%s, %s)", (price_auto_id, dalton_move_auto_id))
             await conn.execute(
                 "DELETE FROM automation_executions WHERE automation_id IN (%s, %s)",
                 (price_auto_id, dalton_move_auto_id),

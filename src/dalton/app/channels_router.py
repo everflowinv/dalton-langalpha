@@ -36,6 +36,7 @@ from src.dalton.database.channel_gateway import (
     execute_session_command,
     finish_automation_run,
     get_channel_internal_state,
+    list_finishing_automation_runs,
     lookup_bot_topic,
     reconcile_steer,
     recover_channel_state,
@@ -1996,6 +1997,24 @@ async def internal_automation_runs_register_endpoint(
     )
 
 
+@channels_router.get(
+    "/internal/automation-runs/finishing",
+    dependencies=[Depends(require_channel_service_token)],
+)
+async def internal_automation_runs_finishing_endpoint(
+    request: Request,
+) -> Any:
+    """I-8 read-only: list automation runs currently stuck in `finishing` for periodic gateway recovery."""
+    _resolve_optional_internal_user_id(request)
+    try:
+        epoch = _parse_gateway_epoch(request, required=False)
+        return await list_finishing_automation_runs(
+            gateway_epoch=epoch,
+        )
+    except HTTPException as exc:
+        return _handle_structured_http_error(exc)
+
+
 @channels_router.post(
     "/internal/automation-runs/{execution_id}/finish",
     dependencies=[Depends(require_channel_service_token)],
@@ -2004,21 +2023,26 @@ async def internal_automation_runs_finish_endpoint(
     execution_id: str,
     body: AutomationRunFinishRequest,
     request: Request,
-) -> dict[str, Any]:
+) -> Any:
     """I-8 (2): Claim or finalize automation run delivery settlement."""
     _resolve_optional_internal_user_id(
         request,
         getattr(body, "user_id", None),
     )
-    return await finish_automation_run(
-        execution_id=execution_id,
-        status=body.status,
-        thread_id=body.thread_id,
-        run_id=body.run_id,
-        final_text=body.final_text,
-        targets=body.targets,
-        mark_finished=body.mark_finished,
-    )
+    try:
+        epoch = _parse_gateway_epoch(request, required=False)
+        return await finish_automation_run(
+            execution_id=execution_id,
+            status=body.status,
+            thread_id=body.thread_id,
+            run_id=body.run_id,
+            final_text=body.final_text,
+            targets=body.targets,
+            mark_finished=body.mark_finished,
+            gateway_epoch=epoch,
+        )
+    except HTTPException as exc:
+        return _handle_structured_http_error(exc)
 
 
 # ---------------------------------------------------------------------------

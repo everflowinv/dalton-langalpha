@@ -20,6 +20,8 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import os
+from pathlib import Path
 import re
 import time
 from typing import Any
@@ -38,6 +40,7 @@ from src.dalton.notify.channel_transport import (
     post_failure_notice_gateway_notify,
 )
 from src.dalton.settings import (
+    REPO_ROOT,
     is_failure_notice_enabled,
     redact_managed_tokens,
 )
@@ -114,6 +117,10 @@ FAILURE_NOTICE_RETRY_BACKOFF_SECONDS: tuple[int, ...] = (60, 300)
 FAILURE_NOTICE_SWEEP_INTERVAL_SECONDS = 30.0
 
 PENDING_SETTLEMENT_KEY = "pending_settlement"
+PENDING_SETTLEMENT_PERSIST_MAX_ATTEMPTS = 3
+PENDING_SETTLEMENT_PERSIST_BACKOFF_SECONDS: tuple[float, ...] = (0.1, 0.3)
+PENDING_SETTLEMENT_SPOOL_SUBDIR = "pending_settlements"
+_UNSETTLED_EXECUTION_STATUSES: frozenset[str] = frozenset({"pending", "waiting", "running"})
 
 _STABLE_CODE_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _SAFE_SEGMENT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -190,24 +197,198 @@ def build_pending_settlement_record(
     return rec
 
 
-def read_pending_settlement(exec_row: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Read a persisted ``pending_settlement`` record from ``automation_executions.delivery``."""
+def get_pending_settlement_spool_dir(spool_dir: Path | str | None = None) -> Path:
+    """Return the host-local spool directory under ``var/dalton/`` for unpersisted ``pending_settlement`` files."""
+    if spool_dir is not None:
+        return Path(spool_dir)
+    var_dir = os.getenv("DALTON_BACKEND_VAR_DIR", "").strip()
+    base = Path(var_dir).expanduser() if var_dir else (REPO_ROOT / "var" / "dalton")
+    return base / PENDING_SETTLEMENT_SPOOL_SUBDIR
+
+
+def _pending_settlement_spool_path(
+    exec_uuid: str, *, spool_dir: Path | str | None = None
+) -> Path:
+    return get_pending_settlement_spool_dir(spool_dir) / f"{exec_uuid}.json"
+
+
+def _is_valid_pending_settlement_record(raw: Any) -> bool:
+    return isinstance(raw, Mapping) and bool(
+        raw.get("outcome")
+        or raw.get("failure_reason")
+        or raw.get("is_quota_limit") is True
+    )
+
+
+def _write_spooled_pending_settlement(
+    exec_uuid: str,
+    record: Mapping[str, Any],
+    *,
+    spool_dir: Path | str | None = None,
+) -> Path:
+    """Atomically persist a ``pending_settlement`` payload to disk with ``0600`` permissions."""
+    target_dir = get_pending_settlement_spool_dir(spool_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target_dir, 0o700)
+    except OSError:
+        pass
+    target_path = target_dir / f"{exec_uuid}.json"
+    tmp_path = target_dir / f".{exec_uuid}.{os.getpid()}.{uuid4().hex}.tmp"
+    envelope = {
+        "execution_id": exec_uuid,
+        "record": dict(record),
+        "spooled_at": datetime.now(timezone.utc).isoformat(),
+    }
+    encoded = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        view = memoryview(encoded)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(str(tmp_path), str(target_path))
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return target_path
+
+
+def _read_spooled_pending_settlement(
+    exec_uuid: str, *, spool_dir: Path | str | None = None
+) -> dict[str, Any] | None:
+    path = _pending_settlement_spool_path(exec_uuid, spool_dir=spool_dir)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.warning(
+            "[FAILURE_NOTICE] Failed reading spooled pending_settlement for execution_id=%s (%s)",
+            exec_uuid,
+            type(exc).__name__,
+        )
+        return None
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError:
+        logger.warning(
+            "[FAILURE_NOTICE] Ignoring malformed spooled pending_settlement JSON for execution_id=%s",
+            exec_uuid,
+        )
+        return None
+    record = parsed.get("record") if isinstance(parsed, Mapping) and "record" in parsed else parsed
+    if _is_valid_pending_settlement_record(record):
+        return dict(record)
+    return None
+
+
+def _remove_spooled_pending_settlement(
+    exec_uuid: str, *, spool_dir: Path | str | None = None
+) -> bool:
+    path = _pending_settlement_spool_path(exec_uuid, spool_dir=spool_dir)
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        logger.warning(
+            "[FAILURE_NOTICE] Failed removing spooled pending_settlement for execution_id=%s (%s)",
+            exec_uuid,
+            type(exc).__name__,
+        )
+        return False
+
+
+def has_spooled_pending_settlements(*, spool_dir: Path | str | None = None) -> bool:
+    """Return True when the local ``pending_settlement`` spool directory contains any queued JSON files."""
+    target_dir = get_pending_settlement_spool_dir(spool_dir)
+    try:
+        with os.scandir(target_dir) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json") and not entry.name.startswith("."):
+                    return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    return False
+
+
+def clear_unpersisted_pending_settlement(
+    execution_id: str, *, spool_dir: Path | str | None = None
+) -> None:
+    """Remove the local spooled ``pending_settlement`` file once settlement has committed."""
+    exec_uuid = _normalize_uuid(execution_id)
+    if exec_uuid is not None:
+        _remove_spooled_pending_settlement(exec_uuid, spool_dir=spool_dir)
+
+
+def read_pending_settlement(
+    exec_row: Mapping[str, Any] | None,
+    *,
+    spool_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Read a persisted ``pending_settlement`` record from the local spool first, then ``automation_executions.delivery``."""
     if not isinstance(exec_row, Mapping):
         return None
+    if is_failure_notice_enabled():
+        status = exec_row.get("status")
+        if status is None or str(status) in _UNSETTLED_EXECUTION_STATUSES:
+            exec_uuid = _normalize_uuid(exec_row.get("automation_execution_id"))
+            if exec_uuid is not None:
+                spooled = _read_spooled_pending_settlement(exec_uuid, spool_dir=spool_dir)
+                if spooled is not None:
+                    return spooled
     delivery = exec_row.get("delivery")
     if isinstance(delivery, str) and delivery.strip():
         try:
             delivery = json.loads(delivery)
         except json.JSONDecodeError:
-            return None
-    if not isinstance(delivery, Mapping):
-        return None
-    raw = delivery.get(PENDING_SETTLEMENT_KEY)
-    if not isinstance(raw, Mapping):
-        return None
-    if not (raw.get("outcome") or raw.get("failure_reason") or raw.get("is_quota_limit") is True):
-        return None
-    return dict(raw)
+            delivery = None
+    if isinstance(delivery, Mapping):
+        raw = delivery.get(PENDING_SETTLEMENT_KEY)
+        if _is_valid_pending_settlement_record(raw):
+            return dict(raw)
+    return None
+
+
+async def clear_pending_settlement_in_tx(conn: Any, execution_id: str) -> None:
+    """Strip ``pending_settlement`` from ``automation_executions.delivery`` inside a settle tx."""
+    exec_uuid = _normalize_uuid(execution_id)
+    if exec_uuid is None or conn is None:
+        return
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            UPDATE automation_executions
+            SET delivery = delivery - 'pending_settlement'
+            WHERE automation_execution_id = %s::uuid
+              AND delivery ? 'pending_settlement'
+            """,
+            (exec_uuid,),
+        )
 
 
 async def persist_pending_settlement(
@@ -215,41 +396,244 @@ async def persist_pending_settlement(
     record: Mapping[str, Any],
     *,
     conn: Any = None,
+    max_attempts: int = PENDING_SETTLEMENT_PERSIST_MAX_ATTEMPTS,
+    backoff_seconds: Sequence[float] = PENDING_SETTLEMENT_PERSIST_BACKOFF_SECONDS,
+    spool_dir: Path | str | None = None,
 ) -> bool:
-    """Persist ``pending_settlement`` into ``automation_executions.delivery`` on rollback.
+    """Persist ``pending_settlement`` into ``automation_executions.delivery``.
 
-    Best-effort: logs and returns False on DB error so it never masks the caller's
-    original settlement rollback exception.
+    When ``conn is None`` and ``is_failure_notice_enabled()`` is True, atomically
+    writes the record (mode ``0600``) to the host-local spool directory under
+    ``var/dalton/`` **before** the first database wait/attempt so another worker on
+    the same host that regains DB access while this worker's first DB call is still
+    hanging can immediately read it under its ``FOR UPDATE`` row lock. Retries
+    transiently failing DB writes up to ``max_attempts`` times with bounded backoff.
+    Once a DB write succeeds (or confirms the execution row is already terminal/missing),
+    the local spool file is removed; if all retries fail, the spool file remains for
+    startup/sweeper replay.
     """
     exec_uuid = _normalize_uuid(execution_id)
     if exec_uuid is None or not isinstance(record, Mapping):
         return False
     payload_json = json.dumps(dict(record), ensure_ascii=False)
-    try:
-        async with get_db_connection(conn) as owned:
-            async with owned.cursor() as cur:
-                await cur.execute(
-                    """
-                    UPDATE automation_executions
-                    SET delivery = jsonb_set(
-                        COALESCE(delivery, '{}'::jsonb),
-                        '{pending_settlement}',
-                        %s::jsonb,
-                        true
+    eff_max = 1 if conn is not None else max(1, int(max_attempts))
+    notice_enabled = is_failure_notice_enabled()
+    spooled_path: Path | None = None
+
+    if notice_enabled and conn is None:
+        try:
+            spooled_path = _write_spooled_pending_settlement(
+                exec_uuid, record, spool_dir=spool_dir
+            )
+        except Exception as spool_exc:
+            logger.error(
+                "[FAILURE_NOTICE] Failed writing local spool before DB persist for "
+                "execution_id=%s (spool=%s)",
+                exec_uuid,
+                type(spool_exc).__name__,
+            )
+
+    for attempt in range(1, eff_max + 1):
+        try:
+            row_terminal_or_missing = False
+            async with get_db_connection(conn) as owned:
+                async with owned.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        UPDATE automation_executions
+                        SET delivery = jsonb_set(
+                            COALESCE(delivery, '{}'::jsonb),
+                            '{pending_settlement}',
+                            %s::jsonb,
+                            true
+                        )
+                        WHERE automation_execution_id = %s::uuid
+                          AND status IN ('pending', 'waiting', 'running')
+                        """,
+                        (payload_json, exec_uuid),
                     )
-                    WHERE automation_execution_id = %s::uuid
-                      AND status IN ('pending', 'waiting', 'running')
-                    """,
-                    (payload_json, exec_uuid),
+                    updated = cur.rowcount > 0
+                    if not updated and spooled_path is not None:
+                        await cur.execute(
+                            """
+                            SELECT status
+                            FROM automation_executions
+                            WHERE automation_execution_id = %s::uuid
+                            """,
+                            (exec_uuid,),
+                        )
+                        status_row = await cur.fetchone()
+                        if status_row is None:
+                            row_terminal_or_missing = True
+                        else:
+                            row_status = (
+                                status_row.get("status")
+                                if isinstance(status_row, Mapping)
+                                else (status_row[0] if status_row else None)
+                            )
+                            row_terminal_or_missing = (
+                                str(row_status or "") not in _UNSETTLED_EXECUTION_STATUSES
+                            )
+            if updated and conn is None and (spooled_path is not None or notice_enabled):
+                _remove_spooled_pending_settlement(exec_uuid, spool_dir=spool_dir)
+            elif not updated and spooled_path is not None and row_terminal_or_missing:
+                _remove_spooled_pending_settlement(exec_uuid, spool_dir=spool_dir)
+            return updated
+        except Exception as exc:
+            if notice_enabled and conn is None and spooled_path is None:
+                try:
+                    spooled_path = _write_spooled_pending_settlement(
+                        exec_uuid, record, spool_dir=spool_dir
+                    )
+                except Exception as spool_exc:
+                    logger.error(
+                        "[FAILURE_NOTICE] Failed writing local spool on DB persist error for "
+                        "execution_id=%s (attempt %d/%d, db=%s, spool=%s)",
+                        exec_uuid,
+                        attempt,
+                        eff_max,
+                        type(exc).__name__,
+                        type(spool_exc).__name__,
+                    )
+            if attempt < eff_max:
+                logger.warning(
+                    "[FAILURE_NOTICE] Failed to persist pending_settlement for execution_id=%s "
+                    "(attempt %d/%d, %s); retrying",
+                    exec_uuid,
+                    attempt,
+                    eff_max,
+                    type(exc).__name__,
                 )
-                return cur.rowcount > 0
-    except Exception as exc:
+                if backoff_seconds:
+                    delay_s = float(
+                        backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)]
+                    )
+                    if delay_s > 0:
+                        await asyncio.sleep(delay_s)
+                continue
+            if notice_enabled and conn is None:
+                if spooled_path is not None:
+                    logger.error(
+                        "[FAILURE_NOTICE] Exhausted %d attempt(s) persisting pending_settlement for "
+                        "execution_id=%s (%s); retained atomic local spool %s for startup/sweeper replay",
+                        eff_max,
+                        exec_uuid,
+                        type(exc).__name__,
+                        spooled_path.name,
+                    )
+                else:
+                    logger.error(
+                        "[FAILURE_NOTICE] Exhausted %d attempt(s) persisting pending_settlement for "
+                        "execution_id=%s (%s) AND failed writing local spool",
+                        eff_max,
+                        exec_uuid,
+                        type(exc).__name__,
+                    )
+            else:
+                logger.warning(
+                    "[FAILURE_NOTICE] Failed to persist pending_settlement for execution_id=%s (%s)",
+                    exec_uuid,
+                    type(exc).__name__,
+                )
+            return False
+    return False
+
+
+async def flush_unpersisted_pending_settlements(
+    *,
+    conn: Any = None,
+    spool_dir: Path | str | None = None,
+) -> int:
+    """Replay host-local spooled ``pending_settlement`` records back to PostgreSQL.
+
+    A spooled file is removed only after PostgreSQL confirms the execution row has
+    reached a terminal status (or no longer exists). When ``UPDATE`` affects 0 rows
+    while the execution row is still unsettled, the file is retained and a warning
+    is logged.
+    """
+    if not is_failure_notice_enabled():
+        return 0
+    target_dir = get_pending_settlement_spool_dir(spool_dir)
+    try:
+        entries = sorted(
+            p
+            for p in target_dir.iterdir()
+            if p.is_file() and p.name.endswith(".json") and not p.name.startswith(".")
+        )
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
         logger.warning(
-            "[FAILURE_NOTICE] Failed to persist pending_settlement for execution_id=%s (%s)",
-            exec_uuid,
+            "[FAILURE_NOTICE] Failed scanning pending_settlement spool dir (%s)",
             type(exc).__name__,
         )
-        return False
+        return 0
+
+    if not entries:
+        return 0
+
+    flushed = 0
+    for file_path in entries:
+        exec_uuid = _normalize_uuid(file_path.stem)
+        if exec_uuid is None:
+            logger.warning(
+                "[FAILURE_NOTICE] Ignoring unexpected file in pending_settlement spool: %s",
+                file_path.name,
+            )
+            continue
+        record = _read_spooled_pending_settlement(exec_uuid, spool_dir=target_dir)
+        if record is None:
+            logger.warning(
+                "[FAILURE_NOTICE] Retaining unreadable pending_settlement spool file %s for inspection",
+                file_path.name,
+            )
+            continue
+        payload_json = json.dumps(record, ensure_ascii=False)
+        try:
+            async with get_db_connection(conn) as owned:
+                async with owned.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        UPDATE automation_executions
+                        SET delivery = jsonb_set(
+                            COALESCE(delivery, '{}'::jsonb),
+                            '{pending_settlement}',
+                            %s::jsonb,
+                            true
+                        )
+                        WHERE automation_execution_id = %s::uuid
+                          AND status IN ('pending', 'waiting', 'running')
+                        """,
+                        (payload_json, exec_uuid),
+                    )
+                    if cur.rowcount > 0:
+                        flushed += 1
+                        continue
+                    await cur.execute(
+                        """
+                        SELECT status
+                        FROM automation_executions
+                        WHERE automation_execution_id = %s::uuid
+                        """,
+                        (exec_uuid,),
+                    )
+                    status_row = await cur.fetchone()
+            if status_row is None or str(status_row.get("status") or "") not in _UNSETTLED_EXECUTION_STATUSES:
+                _remove_spooled_pending_settlement(exec_uuid, spool_dir=target_dir)
+            else:
+                logger.warning(
+                    "[FAILURE_NOTICE] Deferred flush of pending_settlement updated 0 rows while "
+                    "execution_id=%s is still unsettled (status=%s); retaining spool file",
+                    exec_uuid,
+                    status_row.get("status"),
+                )
+        except Exception as exc:
+            logger.warning(
+                "[FAILURE_NOTICE] Deferred flush of pending_settlement failed for execution_id=%s (%s)",
+                exec_uuid,
+                type(exc).__name__,
+            )
+    return flushed
 
 
 def failure_notice_delivery_key(target_receipt_id: str) -> str:
@@ -1839,6 +2223,8 @@ async def process_due_failure_notices(
     """
     if not is_failure_notice_enabled():
         return {"reconciled": 0, "claimed": 0, "sent": 0, "failed": 0, "uncertain": 0}
+    if has_spooled_pending_settlements():
+        await flush_unpersisted_pending_settlements(conn=conn)
     if post_fn is post_failure_notice_gateway_notify and not has_capability(
         CapabilityId.CHANNEL_GATEWAY
     ):
@@ -2000,9 +2386,15 @@ class FailureNoticeSweeper:
                 pass
 
     async def run_once(self) -> dict[str, int]:
-        if not is_failure_notice_enabled() or not has_capability(CapabilityId.CHANNEL_GATEWAY):
+        if not is_failure_notice_enabled():
+            return {"reconciled": 0, "claimed": 0, "sent": 0, "failed": 0, "uncertain": 0}
+        if not has_capability(CapabilityId.CHANNEL_GATEWAY):
+            if has_spooled_pending_settlements():
+                await flush_unpersisted_pending_settlements()
             return {"reconciled": 0, "claimed": 0, "sent": 0, "failed": 0, "uncertain": 0}
         fn = self._process_fn or process_due_failure_notices
+        if self._process_fn is not None and has_spooled_pending_settlements():
+            await flush_unpersisted_pending_settlements()
         return await fn(limit=self._limit, max_duration_s=self._max_duration_s)
 
     async def _run(self) -> None:

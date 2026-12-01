@@ -4,8 +4,9 @@
 
 日常跟踪只改工作区 `research/tracker/thesis.md`。导入档案 `research/tracker/imported-<ticker小写>/thesis.md` 保持原字节。工作区根目录的财报 `thesis.md` 和 `data/thesis.json` 不是这份工作底稿，不覆盖，也不把工作底稿写进通用知识 JSON。
 
-网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）调用对应的独立研究连接器，AlphaEngine 和 SEC 公告调用研究数据工具（`researchdata`）；本公司规则里的 SEC 调用是 `finance`。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
-
+<!-- DALTON_CAP:batch4_connectors -->网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）、AlphaEngine（`dalton_alphaengine`）和 SEC 公告（`dalton_sec`）调用对应的独立连接器。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
+<!-- DALTON_CAP_ELSE -->网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）调用对应的独立研究连接器，AlphaEngine 和 SEC 公告调用研究数据工具（`researchdata`）；本公司规则里的 SEC 调用是 `finance`。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
+<!-- /DALTON_CAP -->
 ## 工作底稿要保住的内容
 
 工作底稿包含以下章节：核心判断、多空分歧（Debate，编号 D1 至 D7）、关键经营指标（KPI）、修正假设、专家来源可靠性、观点池、待核实线索、变更记录。每条数据写明来源和时间。

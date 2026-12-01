@@ -84,6 +84,8 @@ _POSIX_AND_TOOL_VARS: frozenset[str] = frozenset(
         "GITHUB_REF",
         "DOCKER_HOST",
         "DOCKER_BUILDKIT",
+        "COLIMA_HOME",
+        "COLIMA_PROFILE",
         "COMPOSE_PROJECT_NAME",
         "COMPOSE_FILE",
         "COMPOSE_PROFILES",
@@ -102,6 +104,8 @@ _POSIX_AND_TOOL_VARS: frozenset[str] = frozenset(
         "PGPORT",
         "PGDATABASE",
         "PGSSLMODE",
+        "LAUNCHCTL_BIN",
+        "PSQL_BIN",
         "AWS_DEFAULT_REGION",
         "AWS_SESSION_TOKEN",
         "AWS_PROFILE",
@@ -188,14 +192,49 @@ def _parse_env_example(path: Path) -> set[str]:
     return keys
 
 
-def _scan_python_src_env_keys() -> dict[str, list[str]]:
+def _expr_references_os_environ(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Attribute)
+            and sub.attr == "environ"
+            and isinstance(sub.value, ast.Name)
+            and sub.value.id == "os"
+        ):
+            return True
+    return False
+
+
+def _scan_python_paths_env_keys(
+    py_paths: list[Path],
+    *,
+    track_aliases: bool = False,
+) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
-    for py_path in sorted((REPO_ROOT / "src").rglob("*.py")):
+    for py_path in sorted(py_paths):
+        if not py_path.is_file():
+            continue
         try:
             tree = ast.parse(py_path.read_text(encoding="utf-8", errors="ignore"))
         except SyntaxError:
             continue
         rel = str(py_path.relative_to(REPO_ROOT))
+
+        # Optionally collect local variable aliases assigned from os.environ (e.g. `em = os.environ if env is None else env`).
+        env_aliases: set[str] = set()
+        if track_aliases:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign) and _expr_references_os_environ(node.value):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            env_aliases.add(tgt.id)
+                elif (
+                    isinstance(node, ast.AnnAssign)
+                    and node.value is not None
+                    and isinstance(node.target, ast.Name)
+                    and _expr_references_os_environ(node.value)
+                ):
+                    env_aliases.add(node.target.id)
+
         for node in ast.walk(tree):
             key: str | None = None
             if isinstance(node, ast.Call):
@@ -213,8 +252,10 @@ def _scan_python_src_env_keys() -> dict[str, list[str]]:
                 elif (
                     isinstance(fn, ast.Attribute)
                     and fn.attr in ("get", "pop")
-                    and isinstance(fn.value, ast.Attribute)
-                    and fn.value.attr == "environ"
+                    and (
+                        (isinstance(fn.value, ast.Attribute) and fn.value.attr == "environ")
+                        or (track_aliases and isinstance(fn.value, ast.Name) and fn.value.id in env_aliases)
+                    )
                     and node.args
                     and isinstance(node.args[0], ast.Constant)
                     and isinstance(node.args[0].value, str)
@@ -222,8 +263,11 @@ def _scan_python_src_env_keys() -> dict[str, list[str]]:
                     key = node.args[0].value
             elif (
                 isinstance(node, ast.Subscript)
-                and isinstance(node.value, ast.Attribute)
-                and node.value.attr == "environ"
+                and isinstance(node.ctx, ast.Load)
+                and (
+                    (isinstance(node.value, ast.Attribute) and node.value.attr == "environ")
+                    or (track_aliases and isinstance(node.value, ast.Name) and node.value.id in env_aliases)
+                )
                 and isinstance(node.slice, ast.Constant)
                 and isinstance(node.slice.value, str)
             ):
@@ -231,6 +275,24 @@ def _scan_python_src_env_keys() -> dict[str, list[str]]:
             if key and _ENV_NAME_RE.match(key) and key not in _POSIX_AND_TOOL_VARS:
                 found.setdefault(key, []).append(rel)
     return found
+
+
+def _scan_python_src_env_keys() -> dict[str, list[str]]:
+    return _scan_python_paths_env_keys(list((REPO_ROOT / "src").rglob("*.py")), track_aliases=False)
+
+
+def _scan_scripts_python_env_keys() -> dict[str, list[str]]:
+    """Scan Python scripts under ``scripts/standalone/`` (recursive) and core ops backup/status Python entrypoints."""
+    paths = list((REPO_ROOT / "scripts" / "standalone").rglob("*.py"))
+    paths.extend(
+        [
+            REPO_ROOT / "scripts" / "dalton" / "ops" / "backup_lib.py",
+            REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "export_ops_status.py",
+            REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "local_backup_set.py",
+            REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "offsite_sync.py",
+        ]
+    )
+    return _scan_python_paths_env_keys(paths, track_aliases=True)
 
 
 def _scan_web_src_vite_keys() -> dict[str, list[str]]:
@@ -290,18 +352,18 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_total = sum(len(inv[c]) for c in categories)
     assert baseline_total == 460, f"Expected 460 baseline env keys across A/B/C/D, got {baseline_total}"
 
-    # §1.7 incremental ledger: 22 standalone A6 (+DALTON_DRAIN_DEADLINE_MIN, DALTON_DRAIN_POLL_S, lane 142) + 141 ops C3 (+DALTON_FROZEN_PACK_SPACE_MULTIPLIER, PR #529; +11 deploy_main image/bridge overrides and DALTON_PYPI_MIRROR, lane 126) + 42 src/plugin additions (+DALTON_DRAIN_TARGET, lane 142; 15 from research bridge batch 4 + 3 from personal email batch 2 + 1 channel quota fallback) = 205
-    assert len(inv["1_7_2_a6"]) == 22, f"Expected 22 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
-    assert len(inv["1_7_2_c3"]) == 141, f"Expected 141 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
+    # §1.7 incremental ledger: 29 standalone A6 (+7 pg incremental backup/restore, lane 141; +2 DALTON_DRAIN_DEADLINE_MIN, DALTON_DRAIN_POLL_S, lane 142) + 158 ops C3 (+1 DALTON_PG_BASEBACKUP_DETAIL_LOG + 7 export_ops_status.py keys, lane 141; +8 batch-4 cutover/rollback keys, lane 119; +1 backend health wait, D11) + 42 src/plugin additions (+DALTON_DRAIN_TARGET, lane 142) = 229
+    assert len(inv["1_7_2_a6"]) == 29, f"Expected 29 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
+    assert len(inv["1_7_2_c3"]) == 158, f"Expected 158 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
     assert len(inv["1_7_3"]) == 42, f"Expected 42 §1.7.3 src/plugin keys, got {len(inv['1_7_3'])}"
     assert inv["1_7_2_a6"] & inv["1_7_2_c3"] == set()
     assert (inv["1_7_2_a6"] | inv["1_7_2_c3"]) & inv["1_7_3"] == set()
-    assert len(inv["1_7"]) == 205, f"Expected 205 §1.7 archived keys, got {len(inv['1_7'])}"
+    assert len(inv["1_7"]) == 229, f"Expected 229 §1.7 archived keys, got {len(inv['1_7'])}"
 
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 665
+    assert len(baseline_all | inv["1_7"]) == 689
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 6
@@ -355,4 +417,13 @@ def test_source_and_shell_env_reads_are_reconciled_with_design_inventory() -> No
     missing_overrides = sorted(k for k in override_keys if not _is_in_inventory(k, inv))
     assert missing_overrides == [], (
         f"Unclassified shell override env keys outside §1.2-§1.7/§7: {missing_overrides}"
+    )
+
+    # 5. Python env reads in scripts/standalone/*.py and ops backup/status scripts (100% in §1.2-§1.7)
+    script_py_keys = _scan_scripts_python_env_keys()
+    assert len(script_py_keys) >= 20
+    missing_script_py = sorted(k for k in script_py_keys if not _is_in_inventory(k, inv))
+    assert missing_script_py == [], (
+        "Unclassified scripts/ Python env keys (add to §1/§1.6/§1.7/§7): "
+        + ", ".join(f"{k} ({script_py_keys[k][0]})" for k in missing_script_py)
     )

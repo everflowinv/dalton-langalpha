@@ -945,10 +945,17 @@ async def _lifespan(app: FastAPI):
     except Exception as e:  # diagnostics must never block startup
         logger.warning(f"Failed to start RedisDiagnosticsService: {e}")
 
-    # DALTON-HOOK(dalton-notify): start periodic durable failure-notice sweeper (PG SKIP LOCKED across workers)
+    # DALTON-HOOK(dalton-notify): replay host-local pending_settlement spool on startup and start periodic failure-notice sweeper
     try:
-        from src.dalton.notify.failure_receipts import FailureNoticeSweeper
+        from src.dalton.notify.failure_receipts import (
+            FailureNoticeSweeper,
+            flush_unpersisted_pending_settlements,
+            has_spooled_pending_settlements,
+        )
+        from src.dalton.settings import is_failure_notice_enabled
 
+        if is_failure_notice_enabled() and has_spooled_pending_settlements():
+            await flush_unpersisted_pending_settlements()
         FailureNoticeSweeper.get_instance().start()
     except Exception as e:
         logger.warning(f"Failed to start FailureNoticeSweeper: {e}")
@@ -967,11 +974,11 @@ async def _lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Failed to start MarketDataFeed: {e}")
 
-    # DALTON-HOOK(backend-drain): clear expired, restarting, or stale-heartbeat Postgres drain state for this slot before starting AutomationScheduler
+    # DALTON-HOOK(backend-drain): clear lease-expired or stale-heartbeat Postgres drain state for this slot before starting AutomationScheduler (normal exit is stopped explicitly by deploy script)
     try:
         from src.server.database.backend_drain import clear_expired_drain
 
-        cleared_drains = await clear_expired_drain()
+        cleared_drains = await clear_expired_drain(clear_restarting=False)
         if cleared_drains:
             logger.warning(
                 f"Cleared {cleared_drains} stale backend drain state(s) on startup"

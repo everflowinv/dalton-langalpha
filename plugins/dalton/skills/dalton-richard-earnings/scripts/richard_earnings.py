@@ -192,18 +192,51 @@ def _watchlist_exists(workspace: Path) -> bool:
     return path.is_file() and not path.is_symlink()
 
 
-def call_research(**arguments: Any) -> dict[str, Any]:
-    """Call ``research`` from the sandbox researchdata tool and return an object."""
-    from tools.researchdata import research
+def _load_connector_transport() -> Any | None:
+    import importlib.util
 
-    result = research(**arguments)
+    helper_path = (
+        Path(__file__).resolve().parents[2]
+        / "dalton-conventions"
+        / "scripts"
+        / "connector_transport.py"
+    )
+    if not helper_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_dalton_connector_transport_gcal", helper_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def call_research(**arguments: Any) -> dict[str, Any]:
+    """Call ``dalton_office.gcal`` (dedicated Batch 4 connector), falling back via ``connector_transport`` in ``b3b_steady``."""
+    route = str(arguments.get("route") or "gcal").strip()
+    op = str(arguments.get("operation") or "").strip()
+    forwarded = {k: v for k, v in arguments.items() if k != "route"}
+    try:
+        from tools.dalton_office import gcal  # type: ignore[import-not-found]
+    except ImportError:
+        ct = _load_connector_transport()
+        if ct is not None and hasattr(ct, "call_office_route"):
+            call_args = {k: v for k, v in arguments.items() if k not in ("route", "operation")}
+            wrapped = ct.call_office_route(route, op, call_args)
+            if isinstance(wrapped, dict) and isinstance(wrapped.get("data"), dict):
+                return wrapped["data"]
+            if isinstance(wrapped, dict):
+                return wrapped
+        raise
+
+    result = gcal(**forwarded)
     if isinstance(result, str):
         parsed = json.loads(result)
         if not isinstance(parsed, dict):
-            raise TypeError("research returned a non-object")
+            raise TypeError("gcal returned a non-object")
         return parsed
     if not isinstance(result, dict):
-        raise TypeError("research returned a non-object")
+        raise TypeError("gcal returned a non-object")
     return result
 
 

@@ -149,6 +149,9 @@ if [ "$1" = "kickstart" ] && echo "$*" | grep -q "com.dalton.research-host"; the
   echo "$(( $(cat "{tmp_path}/rh.pid" 2>/dev/null || echo 501) + 1 ))" > "{tmp_path}/rh.pid"
   exit 0
 fi
+if [ "$1" = "kickstart" ] && echo "$*" | grep -q "com.dalton.alphaengine-mcp"; then
+  exit 0
+fi
 if [ "$1" = "kickstart" ] && echo "$*" | grep -q "com.dalton.researchdata-bridge"; then
   exit 0
 fi
@@ -289,6 +292,11 @@ fi
 if echo "$*" | grep -q ":8951/healthz"; then
   echo "curl:research_host_health" >> "{events_trace}"
   echo '{{"ok":true,"draining":false,"guidepoint_owner":"none"}}'
+  exit 0
+fi
+if echo "$*" | grep -q ":8950/mcp"; then
+  echo "curl:alphaengine_mcp_health" >> "{events_trace}"
+  echo '{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{{"name":"search"}}]}} }}'
   exit 0
 fi
 if echo "$*" | grep -q ":8960/healthz"; then
@@ -958,3 +966,67 @@ exit 1
         "upgrade_pg:mark_restarting",
         "upgrade_pg:stop",
     ]
+
+    # Medium 2: readonly fallback SQL lists claimed outbox notifications alongside counts in both scripts
+    deploy_src = _DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "SELECT 'ITEM|outbox:'" in deploy_src
+    assert "SELECT 'ITEM|outbox:'" in src
+
+    # Medium 1: exhausted monotonic budget skips mark-restarting in both deploy_main.sh and upgrade.sh
+    budget_trace = tmp_path / "budget_mark.trace"
+    budget_trace.write_text("")
+    budget_script = f"""
+set -uo pipefail
+DALTON_DEPLOY_LIB_ONLY=1
+source "{_DEPLOY_SCRIPT}"
+BACKEND_DRAIN_STARTED=1
+BACKEND_DRAIN_ID="deploy-budget-1"
+_monotonic_now_s() {{ echo 100; }}
+_run_cmd_bounded_timeout() {{ echo "pg_called" >> "{budget_trace}"; return 0; }}
+_backend_drain_cmd_timeout() {{ echo "cli_called" >> "{budget_trace}"; return 0; }}
+_mark_backend_drain_restarting 100
+"""
+    res_b1 = subprocess.run(["bash", "-c", budget_script], capture_output=True, text=True, check=False)
+    assert res_b1.returncode == 0
+    assert budget_trace.read_text() == ""
+
+    budget_up_trace = tmp_path / "budget_up_mark.trace"
+    budget_up_trace.write_text("")
+    budget_up_script = f"""
+set -euo pipefail
+info() {{ :; }}; ok() {{ :; }}; warn() {{ :; }}; err() {{ echo "$*" >&2; }}
+MIG_DB_USER="postgres"; MIG_DB_NAME="postgres"
+BACKEND_DRAIN_STARTED=1; BACKEND_DRAIN_ID="upgrade-budget-1"; BACKEND_DRAIN_TARGET="default"
+compose_cmd_timeout() {{ echo "compose_called" >> "{budget_up_trace}"; return 0; }}
+{helper_block}
+drain_monotonic_now_s() {{ echo 100; }}
+mark_backend_drain_restarting 100
+"""
+    res_b2 = subprocess.run(["bash", "-c", budget_up_script], capture_output=True, text=True, check=False)
+    assert res_b2.returncode == 0
+    assert budget_up_trace.read_text() == ""
+
+    # High 5: upgrade.sh retries `compose ps` up to 3 times on non-zero exit and aborts instead of skipping drain
+    ps_trace = tmp_path / "ps_fail.trace"
+    ps_trace.write_text("")
+    ps_fail_runner = f"""
+set -euo pipefail
+info() {{ echo "INFO: $*"; }}; ok() {{ echo "OK: $*"; }}; warn() {{ echo "WARN: $*"; }}; err() {{ echo "ERR: $*" >&2; }}
+MIG_DB_USER="postgres"; MIG_DB_NAME="postgres"
+BACKEND_DRAIN_STARTED=0; BACKEND_DRAIN_ID=""; BACKEND_DRAIN_TARGET="default"
+sleep() {{ :; }}
+compose_cmd_timeout() {{
+  shift
+  if [[ "$1" == "ps" ]]; then
+    echo "ps_attempt" >> "{ps_trace}"
+    return 124
+  fi
+  return 0
+}}
+{helper_block}
+drain_backend_before_stop
+"""
+    res_ps = subprocess.run(["bash", "-c", ps_fail_runner], capture_output=True, text=True, check=False)
+    assert res_ps.returncode == 1
+    assert ps_trace.read_text().splitlines() == ["ps_attempt", "ps_attempt", "ps_attempt"]
+    assert "Could not confirm whether backend is running after 3 attempts" in res_ps.stderr

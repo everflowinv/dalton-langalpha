@@ -1502,8 +1502,8 @@ class OpenWikiStore:
             }
 
         # 1. Atomic DB-backed idempotent replay & crash-recovery backfill (with OR without request_id)
-        self.ensure_schema()
         if not dry_run:
+            self.ensure_schema()
             if request_id:
                 db_prior = self._find_db_receipt_by_request_id(request_id)
                 audit_prior = self._find_audit_by_request_id(request_id)
@@ -1533,12 +1533,17 @@ class OpenWikiStore:
                         "idempotent_replay": True,
                     }
 
-        # 2. Exact content fingerprint duplicate check
-        with self._connect_readonly(self.wiki_db) as conn:
-            dup_row = conn.execute(
-                "SELECT id, filepath, filename, date FROM documents WHERE content_sha256 = ?",
-                (payload_sha,),
-            ).fetchone()
+        # 2. Exact content fingerprint duplicate check (strictly read-only on dry_run; never creates DB)
+        dup_row = None
+        if self.wiki_db.is_file():
+            try:
+                with self._connect_readonly(self.wiki_db) as conn:
+                    dup_row = conn.execute(
+                        "SELECT id, filepath, filename, date FROM documents WHERE content_sha256 = ?",
+                        (payload_sha,),
+                    ).fetchone()
+            except sqlite3.OperationalError:
+                dup_row = None
         if dup_row is not None:
             return 200, {
                 "ok": False,

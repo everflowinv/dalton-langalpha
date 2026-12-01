@@ -3,6 +3,8 @@ import { loadSecureGatewayEnvFile } from "./vault-credentials.js";
 export type GatewayStartupMode = "incoming" | "outgoing";
 export type FeishuCredentialSource = "vault" | "env";
 
+export const DEFAULT_PENDING_FINALIZE_FLUSH_INTERVAL_MS = 30_000;
+
 export interface StatusFeedbackConfig {
   /** Global master switch (`DALTON_STATUS_FEEDBACK_ENABLED`, default `true`). */
   enabled: boolean;
@@ -36,6 +38,11 @@ export interface GatewayConfig {
   opsAlertsFile?: string;
   /** Whether colleague workspace dispatch is enabled (`DALTON_COLLEAGUE_DISPATCH_ENABLED`). */
   colleagueDispatchEnabled: boolean;
+  /**
+   * Interval in milliseconds for periodically flushing pending automation run finalizations
+   * (`DALTON_PENDING_FINALIZE_FLUSH_INTERVAL_MS`, default `30000`; `0` disables the periodic timer).
+   */
+  pendingFinalizeFlushIntervalMs?: number;
   /**
    * Processing status feedback switches (global + per-platform, all default `true`).
    * Identical defaults for Everflow and standalone core installs; active handles live
@@ -215,6 +222,18 @@ export function loadConfig(
     },
   };
 
+  const rawPendingFinalizeFlushMs = (
+    mergedEnv.DALTON_PENDING_FINALIZE_FLUSH_INTERVAL_MS ?? ""
+  ).trim();
+  const parsedPendingFinalizeFlushMs = rawPendingFinalizeFlushMs
+    ? Number.parseInt(rawPendingFinalizeFlushMs, 10)
+    : Number.NaN;
+  const pendingFinalizeFlushIntervalMs =
+    Number.isFinite(parsedPendingFinalizeFlushMs) &&
+    parsedPendingFinalizeFlushMs >= 0
+      ? parsedPendingFinalizeFlushMs
+      : DEFAULT_PENDING_FINALIZE_FLUSH_INTERVAL_MS;
+
   return {
     host: "127.0.0.1",
     port,
@@ -228,6 +247,7 @@ export function loadConfig(
       mergedEnv.DALTON_COLLEAGUE_DISPATCH_ENABLED,
       true,
     ),
+    pendingFinalizeFlushIntervalMs,
     statusFeedback,
     channels: {
       feishu: {

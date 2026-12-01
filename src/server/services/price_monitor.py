@@ -838,30 +838,15 @@ class PriceMonitorService:
         current_price: float,
     ) -> None:
         """Attempt to trigger an automation with Redis dedup lock."""
-        # DALTON-HOOK(backend-drain): durably defer price automation hits during drain without burning dedup locks
-        from src.server.database.backend_drain import (
-            is_backend_draining,
-            record_deferred_price_trigger,
-        )
+        # DALTON-HOOK(backend-drain): skip price automation triggers during drain without consuming dedup locks
+        from src.server.database.backend_drain import is_backend_draining
 
         automation_id = str(automation["automation_id"])
         if await is_backend_draining(ignore_closed_pool=True):
             logger.info(
-                "[PriceMonitor] Backend is draining; recording deferred hit for price automation %s (%s price=%.4f)",
+                "[PriceMonitor] Backend is draining; skipping price automation %s (%s price=%.4f)",
                 automation_id, config.symbol, current_price,
             )
-            try:
-                await record_deferred_price_trigger(
-                    automation_id,
-                    symbol=config.symbol,
-                    triggered_price=current_price,
-                )
-            except Exception:
-                logger.warning(
-                    "[PriceMonitor] Failed to persist deferred hit for %s",
-                    automation_id,
-                    exc_info=True,
-                )
             return
 
         lock_key = f"price_trigger:{automation_id}:lock"
@@ -903,26 +888,6 @@ class PriceMonitorService:
             await self._hold_until_reload(automation_id, lock_key, lock_ttl)
             return
         if execution_id is None:
-            # DALTON-HOOK(backend-drain): if claim refused because drain started mid-flight, persist deferred hit and release dedup lock
-            if await is_backend_draining(ignore_closed_pool=True):
-                logger.info(
-                    "[PriceMonitor] Backend entered drain during claim for %s; recording deferred hit and releasing dedup lock",
-                    automation_id,
-                )
-                try:
-                    await record_deferred_price_trigger(
-                        automation_id,
-                        symbol=config.symbol,
-                        triggered_price=current_price,
-                    )
-                except Exception:
-                    logger.warning(
-                        "[PriceMonitor] Failed to persist deferred hit for %s",
-                        automation_id,
-                        exc_info=True,
-                    )
-                await self._release_lock(automation_id, lock_key)
-                return
             logger.info(
                 "[PriceMonitor] Not triggering %s: no longer active",
                 automation_id,
@@ -986,18 +951,6 @@ class PriceMonitorService:
             pass
         if automation_id in self._local_locks:
             self._local_locks[automation_id] = time.monotonic() + _REFRESH_INTERVAL
-
-    async def _release_lock(self, automation_id: str, lock_key: str) -> None:
-        """DALTON-HOOK(backend-drain): release dedup lock immediately when a trigger is deferred by drain."""
-        try:
-            from src.utils.cache.redis_cache import get_cache_client
-
-            cache = get_cache_client()
-            if cache.enabled and cache.client:
-                await cache.client.delete(lock_key)
-        except Exception:
-            pass
-        self._local_locks.pop(automation_id, None)
 
     # ─── Targets ─────────────────────────────────────────────────────
 

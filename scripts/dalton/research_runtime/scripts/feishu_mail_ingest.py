@@ -503,7 +503,7 @@ def _is_gmail_message_not_found_error(exc: BaseException) -> bool:
     return False
 
 
-def _extract_valid_gmail_headers(meta: Any) -> list[Mapping[str, Any]] | None:
+def extract_valid_gmail_headers(meta: Any) -> list[Mapping[str, Any]] | None:
     """Return validated Gmail metadata headers list, or None if response is incomplete/malformed."""
     if not isinstance(meta, Mapping):
         return None
@@ -525,6 +525,9 @@ def _extract_valid_gmail_headers(meta: Any) -> list[Mapping[str, Any]] | None:
             return None
         valid.append(h)
     return valid
+
+
+_extract_valid_gmail_headers = extract_valid_gmail_headers
 
 
 def backfill_dedupe_keys(
@@ -2426,15 +2429,33 @@ def build_shadow_compare_report(
       3. Zero production-only messages, zero body-hash diffs, zero image-count diffs,
          and zero source-type routing diffs between matched messages.
     """
-    prod_by_rfc: dict[str, Mapping[str, Any]] = {}
-    prod_by_sha: dict[str, Mapping[str, Any]] = {}
-    for item in prod_items:
+    prod_list = list(prod_items)
+    prod_by_rfc: dict[str, list[int]] = {}
+    prod_no_rfc_by_sha: dict[str, list[int]] = {}
+    for idx, item in enumerate(prod_list):
         rfc = normalize_rfc_message_id(str(item.get("rfc_message_id") or ""))
         bsha = str(item.get("body_sha256") or "")
         if rfc:
-            prod_by_rfc[rfc] = item
-        if bsha:
-            prod_by_sha[bsha] = item
+            prod_by_rfc.setdefault(rfc, []).append(idx)
+        elif bsha:
+            prod_no_rfc_by_sha.setdefault(bsha, []).append(idx)
+
+    # Deduplicate shadow items by (mailbox_key, feishu_message_id) before 1-to-1 pairing so a
+    # single Feishu message returned across multiple folders can never offset two Gmail messages.
+    deduped_shadow_items: list[Mapping[str, Any]] = []
+    seen_shadow_keys: set[tuple[str, str]] = set()
+    shadow_missing_message_id = False
+    for s in shadow_items:
+        s_mb = str(s.get("mailbox_key") or "").strip()
+        s_mid = str(s.get("feishu_message_id") or "").strip()
+        if not s_mid:
+            shadow_missing_message_id = True
+        else:
+            skey = (s_mb, s_mid)
+            if skey in seen_shadow_keys:
+                continue
+            seen_shadow_keys.add(skey)
+        deduped_shadow_items.append(s)
 
     matched_by_rfc = 0
     matched_by_sha256 = 0
@@ -2443,9 +2464,12 @@ def build_shadow_compare_report(
     image_count_diffs: list[dict[str, Any]] = []
     source_type_diffs: list[dict[str, Any]] = []
     feishu_only: list[dict[str, Any]] = []
-    matched_prod_keys: set[str] = set()
+    # Track matched production items 1-to-1 by entry index (each Gmail message ID is distinct),
+    # so one Feishu message can never offset two Gmail messages.
+    matched_prod_indices: set[int] = set()
+    pending_no_rfc_by_sha: dict[str, list[Mapping[str, Any]]] = {}
 
-    for s in shadow_items:
+    for s in deduped_shadow_items:
         s_rfc = normalize_rfc_message_id(str(s.get("rfc_message_id") or ""))
         s_sha = str(s.get("body_sha256") or "")
         s_img = int(s.get("image_count") or 0)
@@ -2454,9 +2478,12 @@ def build_shadow_compare_report(
         s_src = str(s.get("source_type") or "").strip()
 
         if s_rfc and s_rfc in prod_by_rfc:
-            p = prod_by_rfc[s_rfc]
+            rfc_candidates = prod_by_rfc[s_rfc]
+            unmatched_rfc = [idx for idx in rfc_candidates if idx not in matched_prod_indices]
+            matched_idx = unmatched_rfc[0] if unmatched_rfc else rfc_candidates[0]
+            p = prod_list[matched_idx]
             matched_by_rfc += 1
-            matched_prod_keys.add(f"rfc:{s_rfc}")
+            matched_prod_indices.add(matched_idx)
             p_src = str(p.get("source_type") or "").strip()
             if s_src != p_src:
                 source_type_diffs.append(
@@ -2491,41 +2518,8 @@ def build_shadow_compare_report(
                         "prod_images": p_img,
                     }
                 )
-        elif s_sha and s_sha in prod_by_sha:
-            p = prod_by_sha[s_sha]
-            matched_by_sha256 += 1
-            matched_prod_keys.add(f"sha256:{s_sha}")
-            p_src = str(p.get("source_type") or "").strip()
-            if s_src != p_src:
-                source_type_diffs.append(
-                    {
-                        "mailbox_key": s_mb,
-                        "feishu_message_id": s_mid,
-                        "prod_id": str(p.get("id") or ""),
-                        "body_sha256": s_sha,
-                        "feishu_source_type": s_src,
-                        "prod_source_type": p_src,
-                    }
-                )
-            hash_only_samples.append(
-                {
-                    "mailbox_key": s_mb,
-                    "feishu_message_id": s_mid,
-                    "body_sha256": s_sha,
-                    "reason": "no_rfc_message_id_matched_by_hash",
-                }
-            )
-            p_img = int(p.get("image_count") or 0)
-            if p_img != s_img:
-                image_count_diffs.append(
-                    {
-                        "mailbox_key": s_mb,
-                        "feishu_message_id": s_mid,
-                        "body_sha256": s_sha,
-                        "feishu_images": s_img,
-                        "prod_images": p_img,
-                    }
-                )
+        elif s_sha and s_sha in prod_no_rfc_by_sha:
+            pending_no_rfc_by_sha.setdefault(s_sha, []).append(s)
         else:
             feishu_only.append(
                 {
@@ -2539,12 +2533,157 @@ def build_shadow_compare_report(
                 }
             )
 
+    def _record_no_rfc_pair(s: Mapping[str, Any], matched_idx: int) -> None:
+        nonlocal matched_by_sha256
+        p = prod_list[matched_idx]
+        matched_by_sha256 += 1
+        matched_prod_indices.add(matched_idx)
+        s_sha = str(s.get("body_sha256") or "")
+        s_img = int(s.get("image_count") or 0)
+        s_mid = str(s.get("feishu_message_id") or "")
+        s_mb = str(s.get("mailbox_key") or "")
+        s_src = str(s.get("source_type") or "").strip()
+        p_src = str(p.get("source_type") or "").strip()
+        if s_src != p_src:
+            source_type_diffs.append(
+                {
+                    "mailbox_key": s_mb,
+                    "feishu_message_id": s_mid,
+                    "prod_id": str(p.get("id") or ""),
+                    "body_sha256": s_sha,
+                    "feishu_source_type": s_src,
+                    "prod_source_type": p_src,
+                }
+            )
+        hash_only_samples.append(
+            {
+                "mailbox_key": s_mb,
+                "feishu_message_id": s_mid,
+                "prod_id": str(p.get("id") or ""),
+                "body_sha256": s_sha,
+                "reason": "no_rfc_message_id_matched_by_hash",
+            }
+        )
+        p_img = int(p.get("image_count") or 0)
+        if p_img != s_img:
+            image_count_diffs.append(
+                {
+                    "mailbox_key": s_mb,
+                    "feishu_message_id": s_mid,
+                    "body_sha256": s_sha,
+                    "feishu_images": s_img,
+                    "prod_images": p_img,
+                }
+            )
+
+    # Order-independent 1-to-1 pairing for no-RFC candidates within each body_sha256 bucket:
+    #   Pass 1: exact (body_sha256, source_type, image_count)
+    #   Pass 2: (body_sha256, source_type)
+    #   Pass 3: remaining body_sha256 (preferring matching image_count before fallback)
+    for bsha in sorted(pending_no_rfc_by_sha.keys()):
+        rem_shadow = sorted(
+            pending_no_rfc_by_sha[bsha],
+            key=lambda s: (
+                str(s.get("source_type") or "").strip(),
+                int(s.get("image_count") or 0),
+                str(s.get("mailbox_key") or "").strip(),
+                str(s.get("feishu_message_id") or "").strip(),
+            ),
+        )
+        rem_prod = sorted(
+            (idx for idx in prod_no_rfc_by_sha[bsha] if idx not in matched_prod_indices),
+            key=lambda idx: (
+                str(prod_list[idx].get("source_type") or "").strip(),
+                int(prod_list[idx].get("image_count") or 0),
+                str(prod_list[idx].get("id") or "").strip(),
+            ),
+        )
+        used_s: set[int] = set()
+        used_p: set[int] = set()
+
+        # Pass 1: exact source_type + image_count
+        for s_i, s in enumerate(rem_shadow):
+            s_src = str(s.get("source_type") or "").strip()
+            s_img = int(s.get("image_count") or 0)
+            match_p = next(
+                (
+                    idx
+                    for idx in rem_prod
+                    if idx not in used_p
+                    and str(prod_list[idx].get("source_type") or "").strip() == s_src
+                    and int(prod_list[idx].get("image_count") or 0) == s_img
+                ),
+                None,
+            )
+            if match_p is not None:
+                used_s.add(s_i)
+                used_p.add(match_p)
+                _record_no_rfc_pair(s, match_p)
+
+        # Pass 2: same source_type
+        for s_i, s in enumerate(rem_shadow):
+            if s_i in used_s:
+                continue
+            s_src = str(s.get("source_type") or "").strip()
+            match_p = next(
+                (
+                    idx
+                    for idx in rem_prod
+                    if idx not in used_p
+                    and str(prod_list[idx].get("source_type") or "").strip() == s_src
+                ),
+                None,
+            )
+            if match_p is not None:
+                used_s.add(s_i)
+                used_p.add(match_p)
+                _record_no_rfc_pair(s, match_p)
+
+        # Pass 3a: remaining with same image_count
+        for s_i, s in enumerate(rem_shadow):
+            if s_i in used_s:
+                continue
+            s_img = int(s.get("image_count") or 0)
+            match_p = next(
+                (
+                    idx
+                    for idx in rem_prod
+                    if idx not in used_p and int(prod_list[idx].get("image_count") or 0) == s_img
+                ),
+                None,
+            )
+            if match_p is not None:
+                used_s.add(s_i)
+                used_p.add(match_p)
+                _record_no_rfc_pair(s, match_p)
+
+        # Pass 3b: any remaining prod item with same body_sha256
+        for s_i, s in enumerate(rem_shadow):
+            if s_i in used_s:
+                continue
+            match_p = next((idx for idx in rem_prod if idx not in used_p), None)
+            if match_p is not None:
+                used_s.add(s_i)
+                used_p.add(match_p)
+                _record_no_rfc_pair(s, match_p)
+            else:
+                feishu_only.append(
+                    {
+                        "mailbox_key": str(s.get("mailbox_key") or ""),
+                        "feishu_message_id": str(s.get("feishu_message_id") or ""),
+                        "source_type": str(s.get("source_type") or "").strip(),
+                        "dedupe_key": str(s.get("dedupe_key") or ""),
+                        "rfc_message_id": normalize_rfc_message_id(str(s.get("rfc_message_id") or "")),
+                        "internal_date_ms": int(s.get("internal_date_ms") or 0),
+                        "image_count": int(s.get("image_count") or 0),
+                    }
+                )
+
     prod_only: list[dict[str, Any]] = []
-    for p in prod_items:
-        p_rfc = normalize_rfc_message_id(str(p.get("rfc_message_id") or ""))
-        p_sha = str(p.get("body_sha256") or "")
-        key = f"rfc:{p_rfc}" if p_rfc else f"sha256:{p_sha}"
-        if key not in matched_prod_keys:
+    for idx, p in enumerate(prod_list):
+        if idx not in matched_prod_indices:
+            p_rfc = normalize_rfc_message_id(str(p.get("rfc_message_id") or ""))
+            p_sha = str(p.get("body_sha256") or "")
             prod_only.append(
                 {
                     "id": str(p.get("id") or ""),
@@ -2555,11 +2694,16 @@ def build_shadow_compare_report(
             )
 
     def _parse_coverage_explicit(cov: Mapping[str, Any] | None) -> tuple[bool, bool, int]:
-        """Return ``(explicitly_present, more_unfetched, failed_reads)``; missing data is NOT complete."""
+        """Return ``(explicitly_present, more_unfetched, failed_reads)``; missing/malformed data is NOT complete."""
         if not isinstance(cov, Mapping) or "more_unfetched" not in cov:
             return False, True, 0
         raw_more = cov.get("more_unfetched")
         if not isinstance(raw_more, bool):
+            return False, True, 0
+        if "failed_reads" not in cov:
+            return False, True, 0
+        raw_failed = cov.get("failed_reads")
+        if isinstance(raw_failed, bool) or not isinstance(raw_failed, int) or raw_failed < 0:
             return False, True, 0
         more_flag = bool(
             raw_more
@@ -2567,11 +2711,7 @@ def build_shadow_compare_report(
             or cov.get("incomplete")
             or (cov.get("complete") is False)
         )
-        try:
-            failed = int(cov.get("failed_reads") or 0)
-        except (TypeError, ValueError):
-            failed = 1
-        return True, more_flag, max(0, failed)
+        return True, more_flag, raw_failed
 
     s_cov = dict(shadow_coverage) if isinstance(shadow_coverage, Mapping) else {}
     p_cov = dict(prod_coverage) if isinstance(prod_coverage, Mapping) else {}
@@ -2583,6 +2723,8 @@ def build_shadow_compare_report(
     prod_scan_complete = prod_cov_present and (not prod_more_unfetched) and (eff_prod_failed == 0)
 
     failure_reasons: list[str] = []
+    if shadow_missing_message_id:
+        failure_reasons.append("shadow_item_missing_message_id")
     if not shadow_cov_present:
         failure_reasons.append("shadow_coverage_missing")
     elif shadow_more_unfetched:
@@ -2611,7 +2753,7 @@ def build_shadow_compare_report(
         "period": period,
         "ingest_backend": ingest_backend,
         "generated_at": utc_now_iso(),
-        "shadow_total": len(shadow_items),
+        "shadow_total": len(deduped_shadow_items),
         "prod_total": len(prod_items),
         "matched_by_rfc": matched_by_rfc,
         "matched_by_sha256": matched_by_sha256,

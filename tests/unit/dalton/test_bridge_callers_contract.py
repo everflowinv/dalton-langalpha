@@ -74,6 +74,11 @@ DOCUMENTED_TOOLS_CALL_EXCEPTIONS: dict[str, str] = {
     "scripts/dalton/realrun/g4_autonomy.py": (
         "Historical G4 real-run evidence script (_check_live_internal_literature_today), not production runtime."
     ),
+    "scripts/dalton/ops/prod/migrate_automation_instructions_b4.py": (
+        "Batch 4 offline automation instruction migration tool; references 'tools/call' only inside "
+        "read-only regex/AST detectors for legacy JSON-RPC envelopes in stored instructions and never "
+        "issues live bridge HTTP requests."
+    ),
     "scripts/dalton/research_runtime/scripts/data_gateway.py": (
         "Migrated OpenClaw downstream MCP gateway inside research_runtime: invokes upstream MCP servers "
         "(per data_sources.json) rather than calling Dalton's HTTP bridge route contract."
@@ -746,14 +751,17 @@ def test_preflight_probe_services_legacy_requests_match_bridge_route_contract() 
 async def test_model_audit_research_host_requests_match_bridge_route_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify model_audit_tools._fetch_default_research_host_facts sends contract-valid bridge calls."""
+    """Verify model_audit_tools._fetch_default_research_host_facts uses Batch 4 connectors in B4
+    (`/mcp/cnhk` + `dalton_sec`) AND falls back cleanly to legacy bridge CN/HK in pre-cutover `b3b_steady`."""
     import io
     import urllib.request
 
     from src.dalton import data_map
+    from src.dalton import settings as dalton_settings
     from src.dalton.tools import model_audit_tools
 
-    captured: list[dict[str, Any]] = []
+    captured: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+    sec_calls: list[str] = []
 
     class _FakeResp(io.BytesIO):
         def __enter__(self) -> "_FakeResp":
@@ -766,14 +774,22 @@ async def test_model_audit_research_host_requests_match_bridge_route_contract(
         del timeout
         body = json.loads((req.data or b"{}").decode("utf-8"))
         assert body["method"] == "tools/call"
-        params = body["params"]
-        assert_valid_bridge_call(params["name"], params["arguments"])
-        captured.append(params)
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        captured.append((req.full_url, body, hdrs))
         return _FakeResp(
             json.dumps(
                 {"jsonrpc": "2.0", "id": body["id"], "result": {"structuredContent": {"facts": []}}}
             ).encode("utf-8")
         )
+
+    async def _fake_sec(
+        ticker: str,
+        *,
+        fiscal_year_end_month: int | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        del fiscal_year_end_month
+        sec_calls.append(ticker)
+        return [], None
 
     monkeypatch.setattr(
         model_audit_tools,
@@ -781,22 +797,97 @@ async def test_model_audit_research_host_requests_match_bridge_route_contract(
         create_autospec(model_audit_tools.has_capability, return_value=True),
     )
     monkeypatch.setattr(
+        model_audit_tools,
+        "_fetch_default_sec_facts",
+        create_autospec(model_audit_tools._fetch_default_sec_facts, side_effect=_fake_sec),
+    )
+    monkeypatch.setattr(
+        dalton_settings,
+        "get_dalton_research_host_base_url",
+        create_autospec(dalton_settings.get_dalton_research_host_base_url, return_value="http://127.0.0.1:8951"),
+    )
+    monkeypatch.setattr(
+        dalton_settings,
+        "get_dalton_research_host_token",
+        create_autospec(dalton_settings.get_dalton_research_host_token, return_value="rh-tok-test"),
+    )
+    monkeypatch.setattr(
         data_map,
         "resolve_researchdata_endpoint_and_token",
         create_autospec(
             data_map.resolve_researchdata_endpoint_and_token,
-            return_value=("http://127.0.0.1:8960/mcp", "tok-test", {}),
+            return_value=("http://127.0.0.1:8960/mcp", "br-tok-test", set()),
         ),
     )
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", create_autospec(urllib.request.urlopen, side_effect=_fake_urlopen))
+
+    # 1) Batch 4 active (`b4_forwarding`) -> CN/HK calls `:8951/mcp/cnhk` native `filings`; US calls `dalton_sec`
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("DALTON_BATCH3_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "forward_migrated")
 
     facts_us, _err_us = await model_audit_tools._fetch_default_research_host_facts("NVDA")
     assert facts_us == []
     facts_hk, _err_hk = await model_audit_tools._fetch_default_research_host_facts("0700.HK")
     assert facts_hk == []
 
-    assert [c["name"] for c in captured] == ["finance", "finance"]
-    assert captured[0]["arguments"]["route"] == "sec"
-    assert captured[0]["arguments"]["operation"] == "financials"
-    assert captured[1]["arguments"]["route"] == "cn-hk"
-    assert captured[1]["arguments"]["operation"] == "filings"
+    assert sec_calls == ["NVDA"]
+    assert len(captured) == 1
+    assert captured[0][0] == "http://127.0.0.1:8951/mcp/cnhk"
+    assert captured[0][1]["params"]["name"] == "filings"
+    assert captured[0][1]["params"]["arguments"]["ticker"] == "0700.HK"
+    assert "start" in captured[0][1]["params"]["arguments"] and "end" in captured[0][1]["params"]["arguments"]
+    assert "route" not in captured[0][1]["params"]["arguments"]
+    assert captured[0][2]["authorization"] == "Bearer rh-tok-test"
+    assert "x-dalton-bridge-token" not in captured[0][2]
+
+    # 2) Pre-cutover `b3b_steady` (Batch 4 connectors NOT enabled on :8951 yet) -> field-for-field
+    #    identical to baseline e47e1f770 for BOTH non-CN/HK (`finance(route="sec", operation="financials")`)
+    #    and CN/HK (`finance(route="cn-hk", operation="filings")`), with both auth headers, and
+    #    WITHOUT calling `_fetch_default_sec_facts`.
+    captured.clear()
+    sec_calls.clear()
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "false")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "full")
+
+    await model_audit_tools._fetch_default_research_host_facts("NVDA")
+    await model_audit_tools._fetch_default_research_host_facts("0700.HK")
+    assert sec_calls == []
+    assert len(captured) == 2
+
+    us_url, us_body, us_hdrs = captured[0]
+    assert us_url == "http://127.0.0.1:8960/mcp"
+    assert us_body == {
+        "jsonrpc": "2.0",
+        "id": "model-audit-facts-NVDA",
+        "method": "tools/call",
+        "params": {
+            "name": "finance",
+            "arguments": {
+                "route": "sec",
+                "operation": "financials",
+                "ticker": "NVDA",
+            },
+        },
+    }
+    assert us_hdrs["authorization"] == "Bearer br-tok-test"
+    assert us_hdrs["x-dalton-bridge-token"] == "br-tok-test"
+    assert_valid_bridge_call(us_body["params"]["name"], us_body["params"]["arguments"])
+
+    hk_url, hk_body, hk_hdrs = captured[1]
+    assert hk_url == "http://127.0.0.1:8960/mcp"
+    assert hk_body["jsonrpc"] == "2.0"
+    assert hk_body["id"] == "model-audit-facts-0700.HK"
+    assert hk_body["method"] == "tools/call"
+    assert hk_body["params"]["name"] == "finance"
+    hk_args = hk_body["params"]["arguments"]
+    assert set(hk_args.keys()) == {"route", "operation", "ticker", "start", "end", "limit"}
+    assert hk_args["route"] == "cn-hk"
+    assert hk_args["operation"] == "filings"
+    assert hk_args["ticker"] == "0700.HK"
+    assert hk_args["limit"] == 10
+    assert hk_hdrs["authorization"] == "Bearer br-tok-test"
+    assert hk_hdrs["x-dalton-bridge-token"] == "br-tok-test"
+    assert_valid_bridge_call(hk_body["params"]["name"], hk_args)

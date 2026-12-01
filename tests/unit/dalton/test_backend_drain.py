@@ -117,8 +117,7 @@ def test_d066_migration_single_head_and_ddl() -> None:
     assert "lease_expires_at TIMESTAMPTZ" in joined_up
     assert "heartbeat_at TIMESTAMPTZ" in joined_up
     assert "heartbeat_ttl_seconds INTEGER" in joined_up
-    assert "CREATE TABLE IF NOT EXISTS dalton_drain_deferred_triggers" in joined_up
-    assert any("DROP TABLE IF EXISTS dalton_drain_deferred_triggers" in s for s in down_sql)
+    assert "dalton_drain_deferred_triggers" not in joined_up
     assert any("DROP TABLE IF EXISTS dalton_backend_drain" in s for s in down_sql)
 
 
@@ -309,12 +308,12 @@ async def test_dalton_price_move_zero_writes_while_draining_and_triggers_once_af
 
 
 # ---------------------------------------------------------------------------
-# 4. Scheduler + deferred price replay, PriceMonitor, WakeupSweeper, Outbox
+# 4. Scheduler, PriceMonitor, WakeupSweeper, Outbox
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_scheduler_skips_while_draining_then_claims_due_and_replays_deferred_price_once() -> None:
+async def test_scheduler_skips_while_draining_then_claims_due_once() -> None:
     scheduler = AutomationScheduler()
     drain_flag = {"active": True}
 
@@ -336,13 +335,6 @@ async def test_scheduler_skips_while_draining_then_claims_due_and_replays_deferr
             "timezone": "UTC",
         }
     ]
-    deferred_queue: list[dict[str, Any]] = [
-        {
-            "automation_id": "33333333-3333-3333-3333-333333333333",
-            "_execution_id": "44444444-4444-4444-4444-444444444444",
-            "trigger_type": "price",
-        }
-    ]
     dispatched: list[str] = []
 
     async def _fake_claim(now: datetime, server_id: str, limit: int = 10) -> list[dict[str, Any]]:
@@ -350,14 +342,8 @@ async def test_scheduler_skips_while_draining_then_claims_due_and_replays_deferr
         due_queue.clear()
         return claimed
 
-    async def _fake_replay(*, server_id: str, limit: int = 20, conn: Any = None) -> list[dict[str, Any]]:
-        replayed = list(deferred_queue)
-        deferred_queue.clear()
-        return replayed
-
     is_draining_mock = create_autospec(drain_db.is_backend_draining, side_effect=_fake_draining)
     claim_mock = create_autospec(auto_db.claim_due_automations, side_effect=_fake_claim)
-    replay_mock = create_autospec(drain_db.claim_deferred_price_triggers, side_effect=_fake_replay)
     purge_mock = create_autospec(automation_recycle.purge_expired_automations_if_due, return_value=0)
     abandoned_mock = create_autospec(scheduler._sweep_abandoned_firings, return_value=None)
     parked_mock = create_autospec(automation_computer_wait.sweep_parked, return_value=None)
@@ -372,7 +358,6 @@ async def test_scheduler_skips_while_draining_then_claims_due_and_replays_deferr
     with (
         patch.object(drain_db, "is_backend_draining", is_draining_mock),
         patch.object(auto_db, "claim_due_automations", claim_mock),
-        patch.object(drain_db, "claim_deferred_price_triggers", replay_mock),
         patch.object(automation_recycle, "purge_expired_automations_if_due", purge_mock),
         patch.object(scheduler, "_sweep_abandoned_firings", abandoned_mock),
         patch.object(automation_computer_wait, "sweep_parked", parked_mock),
@@ -385,7 +370,6 @@ async def test_scheduler_skips_while_draining_then_claims_due_and_replays_deferr
             scheduler._sweep_task = None
 
         assert claim_mock.call_count == 0
-        assert replay_mock.call_count == 0
         assert dispatched == []
 
         drain_flag["active"] = False
@@ -394,21 +378,18 @@ async def test_scheduler_skips_while_draining_then_claims_due_and_replays_deferr
             await scheduler._sweep_task
             scheduler._sweep_task = None
 
-        assert dispatched == [
-            "22222222-2222-2222-2222-222222222222",
-            "44444444-4444-4444-4444-444444444444",
-        ]
+        assert dispatched == ["22222222-2222-2222-2222-222222222222"]
 
-        # Subsequent poll does not duplicate either execution
+        # Subsequent poll does not duplicate execution
         await scheduler._poll_once()
         if scheduler._sweep_task is not None:
             await scheduler._sweep_task
             scheduler._sweep_task = None
-        assert len(dispatched) == 2
+        assert len(dispatched) == 1
 
 
 @pytest.mark.asyncio
-async def test_price_monitor_persists_deferred_price_hits_and_captures_targets_into_outbox() -> None:
+async def test_price_monitor_skips_price_trigger_during_drain_and_captures_targets_into_outbox() -> None:
     svc = PriceMonitorService()
     drain_flag = {"active": True}
 
@@ -428,11 +409,11 @@ async def test_price_monitor_persists_deferred_price_hits_and_captures_targets_i
         retrigger=RetriggerConfig(mode=RetriggerMode.RECURRING, cooldown_seconds=14400),
     )
     acquire_mock = create_autospec(svc._acquire_lock, return_value=True)
-    release_mock = create_autospec(svc._release_lock, return_value=None)
-    record_deferred_mock = create_autospec(drain_db.record_deferred_price_trigger, return_value=True)
     claim_price_mock = create_autospec(auto_db.claim_price_firing, return_value="exec-price-1")
     fire_targets_mock = create_autospec(mt_db.fire_targets, return_value=[{"target_id": "tgt-1"}])
     claim_warn_mock = create_autospec(mt_db.claim_due_warnings, return_value=[])
+    sched_mock = create_autospec(AutomationScheduler, instance=True)
+    sched_mock.server_id = "srv-1"
 
     target_row = {
         "target_id": "tgt-1",
@@ -444,20 +425,17 @@ async def test_price_monitor_persists_deferred_price_hits_and_captures_targets_i
 
     with (
         patch.object(drain_db, "is_backend_draining", create_autospec(drain_db.is_backend_draining, side_effect=_fake_draining)),
-        patch.object(drain_db, "record_deferred_price_trigger", record_deferred_mock),
         patch.object(svc, "_acquire_lock", acquire_mock),
-        patch.object(svc, "_release_lock", release_mock),
         patch.object(auto_db, "claim_price_firing", claim_price_mock),
+        patch.object(AutomationScheduler, "get_instance", create_autospec(AutomationScheduler.get_instance, return_value=sched_mock)),
         patch.object(mt_db, "fire_targets", fire_targets_mock),
         patch.object(mt_db, "claim_due_warnings", claim_warn_mock),
     ):
-        # 1. Price automation hit during drain -> durably persisted without burning dedup lock
+        # 1. Price automation hit during drain -> skipped without consuming dedup lock
         await svc._try_trigger(auto_row, price_cfg, 155.0)
         assert acquire_mock.call_count == 0
         assert claim_price_mock.call_count == 0
-        assert record_deferred_mock.call_count == 1
-        assert record_deferred_mock.call_args.args == ("auto-price-1",)
-        assert record_deferred_mock.call_args.kwargs["triggered_price"] == 155.0
+        assert sched_mock.dispatch.call_count == 0
 
         # 2. Market watch target hit during drain -> durably fired into hook_outbox (delivery held by outbox drain gate)
         await svc._fire_targets([target_row], 155.0, None)
@@ -467,18 +445,12 @@ async def test_price_monitor_persists_deferred_price_hits_and_captures_targets_i
         await svc._sweep_targets()
         assert claim_warn_mock.call_count == 0
 
-        # 4. Race case: pre-check saw draining=False, lock acquired, drain flips on before claim -> persists deferred hit & releases lock
+        # 4. After drain ends, if price condition still holds, triggers normally once
         drain_flag["active"] = False
-
-        async def _claim_race(*_args: Any, **_kwargs: Any) -> None:
-            drain_flag["active"] = True
-            return None
-
-        claim_price_mock.side_effect = _claim_race
         await svc._try_trigger(auto_row, price_cfg, 156.0)
         assert acquire_mock.call_count == 1
-        assert release_mock.call_count == 1
-        assert record_deferred_mock.call_count == 2
+        assert claim_price_mock.call_count == 1
+        assert sched_mock.dispatch.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -556,9 +528,12 @@ async def test_get_drain_status_counts_claimed_outbox_notifications_and_4way_aut
     t_lease = t0 + timedelta(minutes=45)
     t_now = t0 + timedelta(minutes=5)
 
-    # Case A: claimed outbox notification ALONE must block idle and appear in in_progress_items
-    conn_outbox, _ = _make_autospec_conn(
+    # Case A: claimed outbox notification ALONE must block idle and appear in in_progress_items,
+    # and all reads run inside a single REPEATABLE READ READ ONLY snapshot transaction
+    conn_outbox, exec_outbox = _make_autospec_conn(
         [
+            {},  # SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY
+            {},  # SAVEPOINT dalton_backend_drain_status_row
             {
                 "fetchone": {
                     "target": "default",
@@ -576,6 +551,7 @@ async def test_get_drain_status_counts_claimed_outbox_notifications_and_4way_aut
                     "db_now": t_now,
                 }
             },
+            {},  # RELEASE SAVEPOINT dalton_backend_drain_status_row
             {"fetchone": {"cnt": 0}},  # conversations
             {"fetchone": {"cnt": 0}},  # subagents
             {"fetchone": {"cnt": 2}},  # due_automations
@@ -597,6 +573,8 @@ async def test_get_drain_status_counts_claimed_outbox_notifications_and_4way_aut
     )
 
     status_a = await drain_db.get_drain_status(now=t_now, conn=conn_outbox)
+    assert conn_outbox.transaction.call_count == 1
+    assert exec_outbox[0][0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
     assert status_a["in_progress_outbox_notifications"] == 1
     assert status_a["pending_outbox_notifications"] == 3
     assert status_a["idle"] is False
@@ -606,6 +584,8 @@ async def test_get_drain_status_counts_claimed_outbox_notifications_and_4way_aut
     # Case B: due + parked automations + pending outbox notifications ONLY -> idle=True
     conn_idle, _ = _make_autospec_conn(
         [
+            {},  # SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY
+            {},  # SAVEPOINT
             {
                 "fetchone": {
                     "target": "default",
@@ -623,6 +603,7 @@ async def test_get_drain_status_counts_claimed_outbox_notifications_and_4way_aut
                     "db_now": t_now,
                 }
             },
+            {},  # RELEASE SAVEPOINT
             {"fetchone": {"cnt": 0}},
             {"fetchone": {"cnt": 0}},
             {"fetchone": {"cnt": 5}},
@@ -639,44 +620,43 @@ async def test_get_drain_status_counts_claimed_outbox_notifications_and_4way_aut
 
 
 @pytest.mark.asyncio
-async def test_clear_expired_drain_scopes_lock_and_update_to_own_slot_and_stale_heartbeat(
+async def test_clear_expired_drain_scopes_lock_and_update_to_own_slot_and_preserves_restarting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DALTON_DRAIN_TARGET", "green")
     now = datetime(2026, 11, 30, 15, 0, 0, tzinfo=timezone.utc)
     conn, executed = _make_autospec_conn(
         [
-            {},  # advisory lock default
-            {},  # advisory lock green
+            {},  # advisory lock green only
             {"rowcount": 1},
         ]
     )
     cleared = await drain_db.clear_expired_drain(now=now, conn=conn)
     assert cleared == 1
 
+    # Slot-scoped: green only locks and updates ['green'] (never clears 'default' or 'blue')
     lock_params = [p for sql, p in executed if "pg_advisory_xact_lock" in sql]
-    assert lock_params == [("dalton_backend_drain:default",), ("dalton_backend_drain:green",)]
+    assert lock_params == [("dalton_backend_drain:green",)]
 
     update_sql, update_params = executed[-1]
     assert "target = ANY(%s)" in update_sql
     assert "COALESCE(lease_expires_at, deadline_at)" in update_sql
     assert "heartbeat_ttl_seconds" in update_sql
-    assert "phase = 'restarting'" in update_sql
-    # Update target list matches locked target list identically (blue slot untouched!)
-    assert update_params[0] == ["default", "green"]
+    assert "phase = 'restarting'" not in update_sql
+    assert update_params[0] == ["green"]
     assert update_params[1] == now
     assert update_params[2] == now
 
     # Missing table returns 0 cleanly
     conn_missing, _ = _make_autospec_conn(
-        [{}, {}, {"raise": UndefinedTable("relation dalton_backend_drain does not exist")}]
+        [{}, {"raise": UndefinedTable("relation dalton_backend_drain does not exist")}]
     )
     assert await drain_db.clear_expired_drain(conn=conn_missing) == 0
 
 
 def test_setup_lifespan_clears_expired_drain_before_starting_scheduler() -> None:
     setup_src = (REPO_ROOT / "src" / "server" / "app" / "setup.py").read_text(encoding="utf-8")
-    idx_clear = setup_src.index("await clear_expired_drain()")
+    idx_clear = setup_src.index("await clear_expired_drain(clear_restarting=False)")
     idx_sched = setup_src.index("await automation_scheduler.start()")
     assert idx_clear < idx_sched
 
@@ -752,6 +732,8 @@ async def test_cli_start_heartbeat_mark_restarting_status_stop_and_missing_table
         conn_factory=_factory_for(
             [
                 {"rowcount": 1},  # heartbeat UPDATE
+                {},  # SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY
+                {},  # SAVEPOINT
                 {
                     "fetchone": {
                         "target": "default",
@@ -769,6 +751,7 @@ async def test_cli_start_heartbeat_mark_restarting_status_stop_and_missing_table
                         "db_now": t0,
                     }
                 },
+                {},  # RELEASE SAVEPOINT
                 {"fetchone": {"cnt": 0}},
                 {"fetchone": {"cnt": 0}},
                 {"fetchone": {"cnt": 0}},

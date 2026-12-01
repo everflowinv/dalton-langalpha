@@ -266,6 +266,12 @@ def _run_long_read_with_delay_hook(
     )
 
 
+def _is_batch4_enabled() -> bool:
+    from scripts.dalton.realrun.check_env import is_batch4_cutover_active
+
+    return is_batch4_cutover_active()
+
+
 def _run_real_content_long_reads(
     live_bridge_url: str,
     token: str,
@@ -273,13 +279,14 @@ def _run_real_content_long_reads(
     research_host_url: str = "http://127.0.0.1:8951",
     research_host_token: str | None = None,
 ) -> dict[str, Any]:
-    """Call live research-host (`dalton_company_wiki`) and live bridge (`alphaengine`, `sec:financials`)."""
+    """Call live research-host (`dalton_company_wiki`, and in Batch 4 `dalton_alphaengine` / `dalton_estimates`) and live bridge."""
     with httpx.Client(timeout=10.0, trust_env=False) as hc:
         health_resp = hc.get(f"{live_bridge_url.rstrip('/')}/healthz")
         health_resp.raise_for_status()
         live_health = health_resp.json()
 
     host_tok = research_host_token or _read_research_host_token(fallback_token=token)
+    batch4_on = _is_batch4_enabled()
 
     # 1. Dedicated connector probe on research-host: dalton_company_wiki.search for GOOGL
     wiki_status, wiki_elapsed_s, wiki_rpc, wiki_payload = _call_research_host_mcp(
@@ -296,36 +303,56 @@ def _run_real_content_long_reads(
     wiki_sources = wiki_payload.get("_sources") or []
     wiki_text_preview = json.dumps(wiki_payload.get("results") or wiki_payload, ensure_ascii=False)[:400]
 
-    # 2. Extra bridge research route read: alphaengine for GOOGL (unmigrated bridge route)
-    ae_status, ae_elapsed_s, ae_rpc, ae_payload = _call_bridge_mcp(
-        base_url=live_bridge_url,
-        token=token,
-        tool_name="research",
-        arguments={
-            "route": "alphaengine",
-            "operation": "search_library",
-            "query": "GOOGL",
-            "limit": 5,
-        },
-        timeout_s=300.0,
-    )
+    # 2. AlphaEngine read: dedicated research-host connector in Batch 4, legacy bridge in b3b_steady
+    if batch4_on:
+        ae_status, ae_elapsed_s, ae_rpc, ae_payload = _call_research_host_mcp(
+            base_url=research_host_url,
+            token=host_tok,
+            endpoint_path="/mcp/alphaengine",
+            tool_name="search_library",
+            arguments={"query": "GOOGL", "limit": 5},
+            timeout_s=300.0,
+        )
+    else:
+        ae_status, ae_elapsed_s, ae_rpc, ae_payload = _call_bridge_mcp(
+            base_url=live_bridge_url,
+            token=token,
+            tool_name="research",
+            arguments={
+                "route": "alphaengine",
+                "operation": "search_library",
+                "query": "GOOGL",
+                "limit": 5,
+            },
+            timeout_s=300.0,
+        )
     ae_keys = list(ae_payload.keys())
     ae_declared = ae_payload.get("_declared_sources") or []
     ae_sources = ae_payload.get("_sources") or []
     ae_text_preview = json.dumps(ae_payload.get("data") or ae_payload, ensure_ascii=False)[:400]
 
-    # 3. Real SEC long read on bridge: sec:financials for GOOGL
-    sec_status, sec_elapsed_s, sec_rpc, sec_payload = _call_bridge_mcp(
-        base_url=live_bridge_url,
-        token=token,
-        tool_name="finance",
-        arguments={
-            "route": "sec",
-            "operation": "financials",
-            "ticker": "GOOGL",
-        },
-        timeout_s=300.0,
-    )
+    # 3. Third read: dedicated `dalton_estimates` on research-host in Batch 4, legacy `sec:financials` in b3b_steady
+    if batch4_on:
+        sec_status, sec_elapsed_s, sec_rpc, sec_payload = _call_research_host_mcp(
+            base_url=research_host_url,
+            token=host_tok,
+            endpoint_path="/mcp/estimates",
+            tool_name="consensus",
+            arguments={"ticker": "GOOGL"},
+            timeout_s=300.0,
+        )
+    else:
+        sec_status, sec_elapsed_s, sec_rpc, sec_payload = _call_bridge_mcp(
+            base_url=live_bridge_url,
+            token=token,
+            tool_name="finance",
+            arguments={
+                "route": "sec",
+                "operation": "financials",
+                "ticker": "GOOGL",
+            },
+            timeout_s=300.0,
+        )
     sec_keys = list(sec_payload.keys())
     sec_declared = sec_payload.get("_declared_sources") or []
     sec_sources = sec_payload.get("_sources") or []
@@ -338,10 +365,14 @@ def _run_real_content_long_reads(
         and wiki_payload.get("ok") is not False
         and len(wiki_sources) > 0
     ), f"dalton_company_wiki probe failed: status={wiki_status} rpc={wiki_rpc}"
-    assert ae_status == 200 and len(ae_declared) > 0 and len(ae_sources) > 0
-    assert ae_keys[:2] == ["_declared_sources", "_sources"]
-    assert sec_status == 200 and len(sec_declared) > 0 and len(sec_sources) > 0
-    assert sec_keys[:2] == ["_declared_sources", "_sources"]
+    if batch4_on:
+        assert ae_status == 200 and ae_payload.get("ok") is not False and (len(ae_declared) > 0 or len(ae_sources) > 0)
+        assert sec_status == 200 and sec_payload.get("ok") is not False and (len(sec_declared) > 0 or len(sec_sources) > 0)
+    else:
+        assert ae_status == 200 and len(ae_declared) > 0 and len(ae_sources) > 0
+        assert ae_keys[:2] == ["_declared_sources", "_sources"]
+        assert sec_status == 200 and len(sec_declared) > 0 and len(sec_sources) > 0
+        assert sec_keys[:2] == ["_declared_sources", "_sources"]
 
     return {
         "live_bridge_url": live_bridge_url,

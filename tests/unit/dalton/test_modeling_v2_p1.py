@@ -3140,11 +3140,16 @@ async def test_p1_r3_deleted_inference_rules_and_bridge_contract(
     sel, err = mat._select_unambiguous_fact(undated_conflict_facts, model_scale=1e6, per_share=False)
     assert sel is None and err is not None
 
-    # Everflow research_host default bridge contract check (Codex R2 #9 + R3 #14 real 3-tuple signature!)
+    # Everflow research_host Batch 4 connector contract check (:8951/mcp/cnhk filings + dalton_sec)
+    monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
     monkeypatch.setenv("DALTON_CAP_CN_HK", "true")
-    captured_reqs: list[dict[str, Any]] = []
+    monkeypatch.setenv("DALTON_BATCH3_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "forward_migrated")
+    captured_reqs: list[tuple[str, dict[str, Any]]] = []
+    sec_calls: list[str] = []
 
     class _FakeResp:
         def __enter__(self) -> _FakeResp:
@@ -3157,27 +3162,76 @@ async def test_p1_r3_deleted_inference_rules_and_bridge_contract(
             return json.dumps({"result": {"structuredContent": {"rows": []}}}).encode("utf-8")
 
     import urllib.request
-    from src.dalton import data_map as dalton_data_map
+    from src.dalton import settings as dalton_settings
 
     def _fake_urlopen(req: Any, timeout: float = 10.0) -> _FakeResp:
         _ = timeout
-        captured_reqs.append(json.loads(req.data.decode("utf-8")))
+        captured_reqs.append((req.full_url, json.loads(req.data.decode("utf-8"))))
         return _FakeResp()
 
-    mock_resolve = create_autospec(
-        dalton_data_map.resolve_researchdata_endpoint_and_token,
-        return_value=("http://127.0.0.1:9999/mcp", "tok", set()),
+    async def _fake_sec_fetch(
+        ticker: str,
+        *,
+        fiscal_year_end_month: int | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        _ = fiscal_year_end_month
+        sec_calls.append(ticker)
+        return [], None
+
+    monkeypatch.setattr(
+        dalton_settings,
+        "get_dalton_research_host_base_url",
+        create_autospec(dalton_settings.get_dalton_research_host_base_url, return_value="http://127.0.0.1:8951"),
     )
-    monkeypatch.setattr(dalton_data_map, "resolve_researchdata_endpoint_and_token", mock_resolve)
+    monkeypatch.setattr(
+        dalton_settings,
+        "get_dalton_research_host_token",
+        create_autospec(dalton_settings.get_dalton_research_host_token, return_value="tok"),
+    )
+    monkeypatch.setattr(
+        mat,
+        "_fetch_default_sec_facts",
+        create_autospec(mat._fetch_default_sec_facts, side_effect=_fake_sec_fetch),
+    )
     monkeypatch.setattr(urllib.request, "urlopen", create_autospec(urllib.request.urlopen, side_effect=_fake_urlopen))
 
     await mat._fetch_default_research_host_facts("00700.HK")
     await mat._fetch_default_research_host_facts("PDD")
-    assert captured_reqs[0]["params"]["arguments"]["route"] == "cn-hk"
-    assert captured_reqs[0]["params"]["arguments"]["operation"] == "filings"
-    assert "start" in captured_reqs[0]["params"]["arguments"] and "end" in captured_reqs[0]["params"]["arguments"]
-    assert captured_reqs[1]["params"]["arguments"]["route"] == "sec"
-    assert captured_reqs[1]["params"]["arguments"]["operation"] == "financials"
+    assert len(captured_reqs) == 1
+    assert captured_reqs[0][0] == "http://127.0.0.1:8951/mcp/cnhk"
+    assert captured_reqs[0][1]["params"]["name"] == "filings"
+    assert captured_reqs[0][1]["params"]["arguments"]["ticker"] == "00700.HK"
+    assert "start" in captured_reqs[0][1]["params"]["arguments"] and "end" in captured_reqs[0][1]["params"]["arguments"]
+    assert sec_calls == ["PDD"]
+
+    # Pre-cutover b3b_steady matches baseline e47e1f770 field-for-field for BOTH CN/HK and non-CN/HK
+    from src.dalton import data_map as dalton_data_map
+
+    captured_reqs.clear()
+    sec_calls.clear()
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "false")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "full")
+    monkeypatch.setattr(
+        dalton_data_map,
+        "resolve_researchdata_endpoint_and_token",
+        create_autospec(
+            dalton_data_map.resolve_researchdata_endpoint_and_token,
+            return_value=("http://127.0.0.1:8960/mcp", "br-tok", set()),
+        ),
+    )
+    await mat._fetch_default_research_host_facts("00700.HK")
+    await mat._fetch_default_research_host_facts("PDD")
+    assert sec_calls == []
+    assert len(captured_reqs) == 2
+    assert captured_reqs[0][0] == "http://127.0.0.1:8960/mcp"
+    assert captured_reqs[0][1]["params"]["name"] == "finance"
+    assert captured_reqs[0][1]["params"]["arguments"]["route"] == "cn-hk"
+    assert captured_reqs[0][1]["params"]["arguments"]["operation"] == "filings"
+    assert captured_reqs[1][0] == "http://127.0.0.1:8960/mcp"
+    assert captured_reqs[1][1]["params"] == {
+        "name": "finance",
+        "arguments": {"route": "sec", "operation": "financials", "ticker": "PDD"},
+    }
 
 
 def test_p1_r3_report_revision_direct_historical_comparison_and_cumulative_columns(
@@ -4315,7 +4369,6 @@ async def test_p1_r4_formal_tool_url_fetcher_and_everflow_research_host_3tuple_a
     - Formal check_model_numbers tool fetches uncached public IR URL via controlled web fetch service;
     - Everflow research_host unpacks real 3-tuple (url, token, handoff) using create_autospec and
       propagates resolver exceptions instead of swallowing them as '未配置'."""
-    from src.dalton import data_map as dalton_data_map
     from src.dalton.tools import model_audit_tools as mat
     from src.tools.web import fetch as web_fetch_mod
     from src.tools.web.types import FetchResponse, FetchResult
@@ -4383,15 +4436,22 @@ async def test_p1_r4_formal_tool_url_fetcher_and_everflow_research_host_3tuple_a
     assert "web_url" in parsed["sources_used"]
     assert fake_svc.fetch.call_count == 1
 
-    # Everflow research_host: exception in resolve_researchdata_endpoint_and_token MUST NOT be swallowed as "未配置"
+    # Everflow research_host: exception in get_dalton_research_host_base_url MUST NOT be swallowed as "未配置"
+    from src.dalton import settings as dalton_settings_r4
+
+    monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
+    monkeypatch.setenv("DALTON_CAP_CN_HK", "true")
+    monkeypatch.setenv("DALTON_BATCH3_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "forward_migrated")
     failing_resolver = create_autospec(
-        dalton_data_map.resolve_researchdata_endpoint_and_token,
+        dalton_settings_r4.get_dalton_research_host_base_url,
         side_effect=RuntimeError("boom-config-corrupt"),
     )
-    monkeypatch.setattr(dalton_data_map, "resolve_researchdata_endpoint_and_token", failing_resolver)
-    rh_facts, rh_err = await mat._fetch_default_research_host_facts("PDD")
+    monkeypatch.setattr(dalton_settings_r4, "get_dalton_research_host_base_url", failing_resolver)
+    rh_facts, rh_err = await mat._fetch_default_research_host_facts("00700.HK")
     assert rh_facts == []
     assert rh_err is not None
     assert "未配置" not in rh_err

@@ -579,6 +579,26 @@ async def install_tool_modules(
     uploads.append((_TOOLS_INIT_BODY.encode("utf-8"), layout.tools_init))
     uploads.append((_TOOLS_INIT_BODY.encode("utf-8"), f"{workspace.tools}/__init__.py"))
 
+    ws_config = dict(
+        sandbox.tool_generator.generate_workspace_tool_config(
+            project.workspace_id, project.dir_name or "", server_names
+        )
+    )
+    # DALTON-HOOK(standalone-core): stamp server-resolved deployment profile and
+    # connector cutover state into workspace mcp_client_config.json so standard sandboxes
+    # (which lack host env vars and src.dalton) read authoritative state without guessing.
+    from src.dalton.capabilities import resolve_connector_cutover_state
+    from src.dalton.profile import resolve_profile
+
+    try:
+        ws_config["dalton_profile"] = resolve_profile().value
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ws_config["dalton_cutover_state"] = resolve_connector_cutover_state().value
+    except Exception:  # noqa: BLE001
+        ws_config["dalton_cutover_state"] = "cutover_mode_conflict"
+
     args_path = f"{layout.internal}/.union_args.{uuid.uuid4().hex}.json"
     args: dict[str, Any] = {
         "ledger": layout.union_ledger,
@@ -599,9 +619,7 @@ async def install_tool_modules(
         ),
         "wsDocsKeep": server_names,
         "wsConfigPath": workspace.mcp_client_config,
-        "wsConfig": sandbox.tool_generator.generate_workspace_tool_config(
-            project.workspace_id, project.dir_name or "", server_names
-        ),
+        "wsConfig": ws_config,
         "expectedDocs": expected_docs,
         "links": [
             list(pair) for pair in overlay_link_plan(layout, workspace, server_names)

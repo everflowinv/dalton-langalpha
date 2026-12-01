@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import inspect
 import json
+import os
 import re
 import sys
 import threading
@@ -103,26 +104,107 @@ def rpc_call(tool: str, arguments: dict[str, Any], timeout: int = 150) -> dict[s
     )
 
 
-def _http_rpc(url: str, default_timeout: int = 150) -> Callable[..., dict[str, Any]]:
+def resolve_alphaengine_transport_config(
+    *,
+    explicit_url: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve AlphaEngine MCP endpoint & optional bearer token via `resolve_connector_cutover_state()`.
+
+    - Explicit `--transport-url` always takes precedence for direct CLI runs.
+    - When Batch 4 connectors are active (`b4_forwarding` / `b4_discord_only`), resolves
+      `<DALTON_RESEARCH_HOST_URL or http://127.0.0.1:8951>/mcp/alphaengine` with
+      `DALTON_RESEARCH_HOST_TOKEN` passed via `Authorization: Bearer` (never in URL).
+    - In `cutover_mode_conflict`, fails closed with `TransportUnconfigured`.
+    """
+    env = os.environ if environ is None else environ
+    token = str(env.get("DALTON_RESEARCH_HOST_TOKEN") or "").strip()
+    if explicit_url:
+        cleaned = str(explicit_url).strip()
+        return {
+            "url": cleaned,
+            "bearer_token": token if "/mcp/alphaengine" in cleaned else "",
+        }
+    try:
+        from src.dalton.capabilities import resolve_connector_cutover_state
+
+        state = resolve_connector_cutover_state(environ=env)
+    except Exception:
+        state = None
+    if state is not None and state.value == "cutover_mode_conflict":
+        raise TransportUnconfigured("AlphaEngine transport blocked: cutover_mode_conflict")
+    if state is not None and state.value in ("b4_forwarding", "b4_discord_only"):
+        base = (
+            str(env.get("DALTON_RESEARCH_HOST_URL") or "").strip()
+            or str(env.get("DALTON_RESEARCH_HOST_BASE_URL") or "").strip()
+            or "http://127.0.0.1:8951"
+        ).rstrip("/")
+        url = base if base.endswith("/mcp/alphaengine") else f"{base}/mcp/alphaengine"
+        return {"url": url, "bearer_token": token}
+    raise TransportUnconfigured(
+        "AlphaEngine transport is not configured; pass --transport-url or inject an rpc callable"
+    )
+
+
+def _unwrap_alphaengine_rpc_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap both direct local RPC responses and `:8951/mcp/alphaengine` `{ok, data: {structuredContent}}` envelopes."""
+    if not isinstance(payload, dict):
+        return payload
+    if payload.get("ok") is False:
+        raise RuntimeError(str(payload.get("error") or payload.get("status") or "AlphaEngine connector error"))
+    inner = payload.get("data")
+    if isinstance(inner, dict):
+        if inner.get("isError"):
+            detail = (inner.get("content") or [{}])[0].get("text") or "AlphaEngine MCP tool error"
+            raise RuntimeError(detail)
+        sc = inner.get("structuredContent")
+        if isinstance(sc, dict):
+            return sc
+    return payload
+
+
+def _http_rpc(
+    url: str,
+    default_timeout: int = 150,
+    *,
+    bearer_token: str = "",
+) -> Callable[..., dict[str, Any]]:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
         raise TransportUnconfigured("AlphaEngine transport URL must be an explicit http(s) endpoint without credentials")
+    is_host_connector = "/mcp/alphaengine" in parsed.path
 
     def rpc(tool: str, arguments: dict[str, Any], timeout: int = default_timeout) -> dict[str, Any]:
         global _rpc_counter
         with _rpc_lock:
             _rpc_counter += 1
             rpc_id = _rpc_counter
+        call_args: dict[str, Any]
+        if is_host_connector:
+            call_args = {"params": dict(arguments)} if arguments else {}
+            if tool == "get_document" and "doc_id" in arguments:
+                call_args["doc_id"] = arguments["doc_id"]
+            if timeout:
+                call_args["timeout"] = max(1, min(600, int(round(float(timeout)))))
+        else:
+            call_args = dict(arguments)
         payload = {
             "jsonrpc": "2.0",
             "id": rpc_id,
             "method": "tools/call",
-            "params": {"name": tool, "arguments": arguments},
+            "params": {"name": tool, "arguments": call_args},
         }
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "Eve-AI-Finance-Scanner/1.0",
+            "X-Dalton-Request-Timeout-Ms": str(max(1000, int(round(float(timeout) * 1000)))),
+        }
+        if bearer_token:
+            headers["Authorization"] = f"Bearer {bearer_token}"
         req = Request(
             url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": "Eve-AI-Finance-Scanner/1.0"},
+            headers=headers,
         )
         with urlopen(req, timeout=timeout) as response:
             data = json.load(response)
@@ -134,8 +216,9 @@ def _http_rpc(url: str, default_timeout: int = 150) -> Callable[..., dict[str, A
             raise RuntimeError(detail)
         structured = result.get("structuredContent")
         if isinstance(structured, dict):
-            return structured
-        return json.loads((result.get("content") or [{}])[0]["text"])
+            return _unwrap_alphaengine_rpc_payload(structured)
+        parsed_body = json.loads((result.get("content") or [{}])[0]["text"])
+        return _unwrap_alphaengine_rpc_payload(parsed_body)
 
     return rpc
 
@@ -150,7 +233,11 @@ def rpc_from_transport(transport: Any, *, timeout: int = 150) -> Callable[..., d
             return rpc_from_transport(callback, timeout=timeout)
         url = transport.get("url")
         if url:
-            return _http_rpc(str(url), timeout)
+            return _http_rpc(
+                str(url),
+                timeout,
+                bearer_token=str(transport.get("bearer_token") or "").strip(),
+            )
         raise TransportUnconfigured(
             "AlphaEngine transport is not configured; pass an rpc callable or an explicit transport URL"
         )
@@ -646,14 +733,15 @@ def main() -> int:
         return 0
     if args.max_documents < 1:
         parser.error("--max-documents must be at least 1")
-    if not args.transport_url:
+    try:
+        args.transport = resolve_alphaengine_transport_config(explicit_url=args.transport_url)
+    except TransportUnconfigured as exc:
         sys.stderr.write(json.dumps({
             "ok": False,
             "error": "TransportUnconfigured",
-            "message": "AlphaEngine transport is not configured; pass --transport-url or inject an rpc callable",
+            "message": str(exc),
         }, ensure_ascii=False) + "\n")
         return 1
-    args.transport = {"url": args.transport_url}
     if args.now:
         args.now = datetime.fromisoformat(args.now)
         if args.now.tzinfo is None:

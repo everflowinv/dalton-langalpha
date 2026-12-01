@@ -1,4 +1,4 @@
-"""Postgres-backed backend drain state, deferred trigger replay, and live workload status queries.
+"""Postgres-backed backend drain state and live workload status queries.
 
 Shared by Everflow production deploys, standalone core upgrades, the
 ``src.server.ops.drain`` CLI, ``AutomationScheduler``, ``PriceMonitorService``,
@@ -15,8 +15,7 @@ Wait deadline vs drain lease expiry:
   becomes True so the deploy proceeds to restart).
 - ``lease_expires_at`` (default ``deadline_at + 30 minutes``) is the safety cap
   keeping new automatic claims blocked across the restart handoff window until
-  the deploy explicitly stops drain or the restarted backend clears
-  ``phase = 'restarting'``.
+  the deploy script explicitly runs ``stop`` (or the lease expires as fallback).
 - Optional ``heartbeat_at`` + ``heartbeat_ttl_seconds`` (set by automated deploy
   scripts and refreshed on each status poll) allow PostgreSQL-native detection
   of orphaned ``phase = 'draining'`` rows without relying on host filesystem
@@ -42,7 +41,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DRAIN_TARGET = "default"
 DEFAULT_LEASE_GRACE_MINUTES = 30
-DEFAULT_DEFERRED_TRIGGER_TTL_MINUTES = 120
 DRAIN_LOCK_PREFIX = "dalton_backend_drain:"
 DRAIN_OUTBOX_HOOK_TYPES = ("wakeup", "market_target")
 
@@ -485,9 +483,10 @@ async def mark_drain_restarting(
 ) -> Dict[str, Any]:
     """Transition an active drain row to ``phase = 'restarting'`` right before container restart.
 
-    When the restarted backend starts up, ``clear_expired_drain()`` clears any row
-    for its own target in ``phase = 'restarting'`` even if the deploy script was
-    terminated before running ``stop``.
+    Keeps the drain row active across the restart window (exempt from
+    ``phase = 'draining'`` heartbeat staleness) until the deploy script
+    explicitly runs ``stop`` for its ``target`` and ``drain_id``, or
+    ``lease_expires_at`` lapses as a safety cap.
     """
     clean_target = resolve_drain_target(target)
     clean_drain_id = str(drain_id).strip() if drain_id is not None and str(drain_id).strip() else None
@@ -728,23 +727,22 @@ async def clear_expired_drain(
     target: Optional[str] = None,
     drain_id: Optional[str] = None,
     now: Optional[datetime] = None,
-    clear_restarting: bool = True,
+    clear_restarting: bool = False,
     conn: Any = None,
 ) -> int:
-    """Clear stale or completed-restart drain rows on startup, scoped strictly to locked targets:
+    """Clear stale drain rows on startup, scoped strictly to this backend's own slot:
 
     1. Lease-expired rows (``COALESCE(lease_expires_at, deadline_at) <= now``).
-    2. Rows marked ``phase = 'restarting'`` for this backend's target(s)
-       (when ``clear_restarting=True``), meaning the deploy that set the drain
-       had already moved past draining to restart this backend.
-    3. Orphaned ``phase = 'draining'`` rows whose deploy-script heartbeat in
+    2. Orphaned ``phase = 'draining'`` rows whose deploy-script heartbeat in
        PostgreSQL has gone stale (``heartbeat_at + heartbeat_ttl_seconds <= now``).
+    3. Optionally ``phase = 'restarting'`` rows only when ``clear_restarting=True``;
+       normal startup leaves ``restarting`` rows intact so the deploy script
+       explicitly stops drain after verifying the new backend is healthy.
 
-    Lock scope and UPDATE scope are identical (``_effective_targets(target)``),
-    so restarting one blue/green slot never clears another slot's active or
-    restarting drain row.
+    Lock scope and UPDATE scope are identical (``[resolve_drain_target(target)]``),
+    so starting one slot (e.g. ``green``) never clears ``default`` or ``blue``.
     """
-    lock_targets = _effective_targets(target)
+    lock_targets = [resolve_drain_target(target)]
     clean_drain_id = str(drain_id).strip() if drain_id is not None and str(drain_id).strip() else None
 
     async with _borrow_conn(conn) as active_conn:
@@ -822,203 +820,6 @@ async def clear_expired_drain(
 
 
 # ---------------------------------------------------------------------------
-# Deferred price-automation triggers (survives price pullback & restart)
-# ---------------------------------------------------------------------------
-
-
-async def record_deferred_price_trigger(
-    automation_id: str,
-    *,
-    symbol: str,
-    triggered_price: float,
-    ttl_minutes: int = DEFAULT_DEFERRED_TRIGGER_TTL_MINUTES,
-    conn: Any = None,
-) -> bool:
-    """Persist a valid price-automation hit observed during drain so it is not lost
-    if the price pulls back or the backend restarts before drain ends.
-
-    Returns True if recorded, False if the deferred table is not migrated yet or
-    the pool is unopened in isolated unit tests.
-    """
-    try:
-        async with _borrow_conn(conn) as active_conn:
-            if conn is None and not _is_real_db_conn(active_conn):
-                return False
-            try:
-                async with active_conn.cursor() as cur:
-                    await cur.execute(
-                        """
-                        INSERT INTO dalton_drain_deferred_triggers (
-                            automation_id, symbol, triggered_price, hit_at, expires_at
-                        )
-                        VALUES (%s, %s, %s, NOW(), NOW() + make_interval(mins => %s))
-                        ON CONFLICT (automation_id) DO UPDATE
-                        SET symbol = EXCLUDED.symbol,
-                            triggered_price = EXCLUDED.triggered_price,
-                            hit_at = NOW(),
-                            expires_at = GREATEST(
-                                dalton_drain_deferred_triggers.expires_at,
-                                EXCLUDED.expires_at
-                            )
-                        """,
-                        (
-                            str(automation_id),
-                            str(symbol).upper(),
-                            float(triggered_price),
-                            max(1, int(ttl_minutes)),
-                        ),
-                    )
-                    return True
-            except Exception as exc:
-                if _is_undefined_table(exc):
-                    return False
-                raise
-    except Exception as exc:
-        if conn is None and _is_pool_unopened_error(exc):
-            return False
-        raise
-
-
-async def claim_deferred_price_triggers(
-    *,
-    server_id: str,
-    limit: int = 20,
-    conn: Any = None,
-) -> List[Dict[str, Any]]:
-    """Atomically replay non-expired deferred price-automation hits after drain ends.
-
-    Runs inside one transaction under ``is_draining_in_txn(conn)``:
-    - If still draining, returns ``[]`` without touching deferred rows.
-    - Otherwise purges expired deferred rows, locks due rows with ``FOR UPDATE SKIP LOCKED``,
-      removes them, and atomically claims each eligible ``active`` price automation
-      (updating ``automations`` and inserting a ``pending`` row into
-      ``automation_executions``) so multi-worker replay fires each automation at most once.
-    """
-    try:
-        async with _borrow_conn(conn) as active_conn:
-            if conn is None and not _is_real_db_conn(active_conn):
-                return []
-            try:
-                async with active_conn.transaction():
-                    if await is_draining_in_txn(active_conn):
-                        return []
-                    async with active_conn.cursor(row_factory=dict_row) as cur:
-                        await cur.execute(
-                            "DELETE FROM dalton_drain_deferred_triggers WHERE expires_at <= NOW()"
-                        )
-                        await cur.execute(
-                            """
-                            WITH picked AS (
-                                SELECT d.automation_id, d.symbol, d.triggered_price, d.hit_at
-                                FROM dalton_drain_deferred_triggers d
-                                WHERE d.expires_at > NOW()
-                                ORDER BY d.hit_at ASC
-                                LIMIT %s
-                                FOR UPDATE OF d SKIP LOCKED
-                            )
-                            DELETE FROM dalton_drain_deferred_triggers t
-                            USING picked p
-                            WHERE t.automation_id = p.automation_id
-                            RETURNING p.automation_id::text AS automation_id,
-                                      p.symbol,
-                                      p.triggered_price,
-                                      p.hit_at
-                            """,
-                            (max(1, int(limit)),),
-                        )
-                        deferred_rows = await cur.fetchall()
-                        if not deferred_rows:
-                            return []
-
-                        claimed: List[Dict[str, Any]] = []
-                        for drow in deferred_rows:
-                            aid = str(drow["automation_id"])
-                            await cur.execute(
-                                """
-                                SELECT *
-                                FROM automations
-                                WHERE automation_id = %s
-                                  AND trigger_type = 'price'
-                                  AND status = 'active'
-                                  AND deleted_at IS NULL
-                                  AND (next_run_at IS NULL OR next_run_at <= NOW())
-                                FOR UPDATE
-                                """,
-                                (aid,),
-                            )
-                            auto = await cur.fetchone()
-                            if auto is None:
-                                continue
-
-                            tcfg = auto.get("trigger_config") or {}
-                            retrigger = tcfg.get("retrigger") if isinstance(tcfg, dict) else {}
-                            if not isinstance(retrigger, dict):
-                                retrigger = {}
-                            mode = str(retrigger.get("mode") or "one_shot")
-                            cooldown = retrigger.get("cooldown_seconds")
-                            last_run_at = _ensure_utc(auto.get("last_run_at"))
-                            if (
-                                mode == "recurring"
-                                and isinstance(cooldown, (int, float))
-                                and cooldown > 0
-                                and last_run_at is not None
-                                and (datetime.now(timezone.utc) - last_run_at).total_seconds() < float(cooldown)
-                            ):
-                                continue
-
-                            exec_id = str(uuid4())
-                            await cur.execute(
-                                """
-                                UPDATE automations
-                                SET status = 'executing',
-                                    next_run_at = NULL,
-                                    last_run_at = NOW(),
-                                    updated_at = NOW()
-                                WHERE automation_id = %s
-                                  AND status = 'active'
-                                  AND deleted_at IS NULL
-                                  AND (next_run_at IS NULL OR next_run_at <= NOW())
-                                """,
-                                (aid,),
-                            )
-                            if cur.rowcount == 0:
-                                continue
-
-                            await cur.execute(
-                                """
-                                INSERT INTO automation_executions (
-                                    automation_execution_id, automation_id,
-                                    status, scheduled_at, server_id, created_at,
-                                    heartbeat_at, llm_model, reasoning_effort,
-                                    llm_model_system_only, snapshot_taken
-                                )
-                                SELECT %s::uuid, a.automation_id,
-                                       'pending', NOW(), %s::text, NOW(), NOW(),
-                                       a.llm_model, a.reasoning_effort,
-                                       COALESCE((a.metadata->>'llm_model_system_only')::boolean, FALSE),
-                                       TRUE
-                                FROM automations a
-                                WHERE a.automation_id = %s::uuid
-                                """,
-                                (exec_id, server_id, aid),
-                            )
-                            row_out = dict(auto)
-                            row_out["_execution_id"] = exec_id
-                            row_out["_deferred_triggered_price"] = float(drow["triggered_price"])
-                            row_out["_deferred_hit_at"] = _iso_or_none(drow.get("hit_at"))
-                            claimed.append(row_out)
-                        return claimed
-            except Exception as exc:
-                if _is_undefined_table(exc):
-                    return []
-                raise
-    except Exception as exc:
-        if conn is None and _is_pool_unopened_error(exc):
-            return []
-        raise
-
-
-# ---------------------------------------------------------------------------
 # Status & live workload counts
 # ---------------------------------------------------------------------------
 
@@ -1087,252 +888,284 @@ async def get_drain_status(
                 conn=active_conn,
             )
 
-        drain_state = await get_drain_state(target=clean_target, now=now, conn=active_conn)
-
-        async with active_conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                f"""
-                SELECT count(*) AS cnt
-                FROM conversation_threads ct
-                WHERE {BUSY_THREADS_WHERE_SQL}
-                """
-            )
-            in_progress_conversations = int((await cur.fetchone())["cnt"])
-
-            await cur.execute(
-                "SELECT count(*) AS cnt FROM subagent_runs WHERE status = 'in_progress'"
-            )
-            in_progress_subagents = int((await cur.fetchone())["cnt"])
-
-            if now is not None:
-                ref_now = _ensure_utc(now)
+        async with active_conn.transaction():
+            async with active_conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
-                    """
-                    SELECT count(*) AS cnt
-                    FROM automations
-                    WHERE status = 'active'
-                      AND trigger_type != 'price'
-                      AND next_run_at IS NOT NULL
-                      AND next_run_at <= %s
-                    """,
-                    (ref_now,),
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
                 )
-            else:
-                await cur.execute(
-                    """
-                    SELECT count(*) AS cnt
-                    FROM automations
-                    WHERE status = 'active'
-                      AND trigger_type != 'price'
-                      AND next_run_at IS NOT NULL
-                      AND next_run_at <= NOW()
-                    """
-                )
-            due_automations = int((await cur.fetchone())["cnt"])
-
-            await cur.execute(
-                """
-                SELECT
-                    count(*) FILTER (WHERE status = 'pending') AS claimed_pending_cnt,
-                    count(*) FILTER (WHERE status = 'running') AS running_cnt,
-                    count(*) FILTER (WHERE status = 'waiting') AS parked_cnt
-                FROM automation_executions
-                WHERE status IN ('pending', 'waiting', 'running')
-                """
-            )
-            exec_counts = await cur.fetchone() or {}
-            claimed_pending_automations = int(exec_counts.get("claimed_pending_cnt") or 0)
-            running_automations = int(exec_counts.get("running_cnt") or 0)
-            parked_automations = int(exec_counts.get("parked_cnt") or 0)
-            pending_automations = due_automations + parked_automations
-            active_automations = claimed_pending_automations + running_automations
-
-            await cur.execute(
-                """
-                SELECT
-                    count(*) FILTER (
-                        WHERE status = 'claimed' AND lease_expires_at > NOW()
-                    ) AS claimed_cnt,
-                    count(*) FILTER (
-                        WHERE status = 'pending'
-                          AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-                    ) AS pending_cnt
-                FROM hook_outbox
-                WHERE hook_type = ANY(%s::varchar[])
-                  AND status IN ('pending', 'claimed')
-                """,
-                (list(DRAIN_OUTBOX_HOOK_TYPES),),
-            )
-            outbox_counts = await cur.fetchone() or {}
-            in_progress_outbox_notifications = int(outbox_counts.get("claimed_cnt") or 0)
-            pending_outbox_notifications = int(outbox_counts.get("pending_cnt") or 0)
-
-            in_progress_items: List[Dict[str, Any]] = []
-            if include_items:
-                if in_progress_conversations > 0:
+                await cur.execute("SAVEPOINT dalton_backend_drain_status_row")
+                try:
                     await cur.execute(
                         f"""
-                        SELECT
-                            ct.conversation_thread_id::text AS id,
-                            ct.conversation_thread_id::text AS thread_id,
-                            COALESCE(
-                                NULLIF(u.name, ''),
-                                NULLIF(u.email, ''),
-                                ct.user_id,
-                                w.user_id,
-                                'unknown'
-                            ) AS user_display,
-                            COALESCE(NULLIF(ct.title, ''), '(untitled)') AS title,
-                            COALESCE(
-                                (
-                                    SELECT MIN(cr.created_at)
-                                    FROM conversation_responses cr
-                                    WHERE cr.conversation_thread_id = ct.conversation_thread_id
-                                      AND cr.status = 'in_progress'
-                                ),
-                                ct.updated_at,
-                                ct.created_at
-                            ) AS started_at
-                        FROM conversation_threads ct
-                        LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id
-                        LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id)
-                        WHERE {BUSY_THREADS_WHERE_SQL}
-                        ORDER BY started_at ASC NULLS LAST
-                        """
-                    )
-                    for r in await cur.fetchall():
-                        in_progress_items.append(
-                            {
-                                "kind": "conversation",
-                                "id": str(r["id"]),
-                                "thread_id": str(r["thread_id"]),
-                                "user": str(r["user_display"] or "unknown"),
-                                "title": str(r["title"] or "(untitled)"),
-                                "started_at": _iso_or_none(r.get("started_at")),
-                            }
-                        )
-
-                if in_progress_subagents > 0:
-                    await cur.execute(
-                        """
-                        SELECT
-                            sr.task_run_id::text AS id,
-                            sr.thread_id::text AS thread_id,
-                            sr.task_id AS task_id,
-                            COALESCE(
-                                NULLIF(u.name, ''),
-                                NULLIF(u.email, ''),
-                                ct.user_id,
-                                w.user_id,
-                                'unknown'
-                            ) AS user_display,
-                            COALESCE(
-                                NULLIF(st.description, ''),
-                                NULLIF(ct.title, ''),
-                                sr.task_id
-                            ) AS title,
-                            sr.started_at AS started_at
-                        FROM subagent_runs sr
-                        LEFT JOIN subagent_tasks st
-                          ON st.thread_id = sr.thread_id AND st.task_id = sr.task_id
-                        LEFT JOIN conversation_threads ct
-                          ON ct.conversation_thread_id = sr.thread_id
-                        LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id
-                        LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id)
-                        WHERE sr.status = 'in_progress'
-                        ORDER BY sr.started_at ASC NULLS LAST
-                        """
-                    )
-                    for r in await cur.fetchall():
-                        in_progress_items.append(
-                            {
-                                "kind": "subagent",
-                                "id": str(r["id"]),
-                                "thread_id": str(r["thread_id"]),
-                                "task_id": str(r["task_id"]),
-                                "user": str(r["user_display"] or "unknown"),
-                                "title": str(r["title"] or "(untitled)"),
-                                "started_at": _iso_or_none(r.get("started_at")),
-                            }
-                        )
-
-                if active_automations > 0:
-                    await cur.execute(
-                        """
-                        SELECT
-                            ae.automation_execution_id::text AS id,
-                            ae.automation_id::text AS automation_id,
-                            ae.conversation_thread_id::text AS thread_id,
-                            ae.status AS exec_status,
-                            COALESCE(
-                                NULLIF(u.name, ''),
-                                NULLIF(u.email, ''),
-                                a.user_id,
-                                'unknown'
-                            ) AS user_display,
-                            COALESCE(NULLIF(a.name, ''), ae.automation_id::text) AS title,
-                            COALESCE(ae.started_at, ae.created_at) AS started_at
-                        FROM automation_executions ae
-                        JOIN automations a ON a.automation_id = ae.automation_id
-                        LEFT JOIN users u ON u.user_id = a.user_id
-                        WHERE ae.status IN ('pending', 'running')
-                        ORDER BY COALESCE(ae.started_at, ae.created_at) ASC NULLS LAST
-                        """
-                    )
-                    for r in await cur.fetchall():
-                        in_progress_items.append(
-                            {
-                                "kind": "automation",
-                                "status": str(r.get("exec_status") or "running"),
-                                "id": str(r["id"]),
-                                "automation_id": str(r["automation_id"]),
-                                "thread_id": str(r["thread_id"]) if r.get("thread_id") else None,
-                                "user": str(r["user_display"] or "unknown"),
-                                "title": str(r["title"] or "(untitled)"),
-                                "started_at": _iso_or_none(r.get("started_at")),
-                            }
-                        )
-
-                if in_progress_outbox_notifications > 0:
-                    await cur.execute(
-                        """
-                        SELECT
-                            o.hook_outbox_id::text AS id,
-                            o.hook_type AS hook_type,
-                            o.conversation_thread_id::text AS thread_id,
-                            COALESCE(
-                                NULLIF(u.name, ''),
-                                NULLIF(u.email, ''),
-                                ct.user_id,
-                                w.user_id,
-                                o.payload->>'user_id',
-                                'unknown'
-                            ) AS user_display,
-                            COALESCE(NULLIF(ct.title, ''), o.hook_type) AS title,
-                            o.created_at AS started_at
-                        FROM hook_outbox o
-                        LEFT JOIN conversation_threads ct
-                          ON ct.conversation_thread_id = o.conversation_thread_id
-                        LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id
-                        LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id)
-                        WHERE o.hook_type = ANY(%s::varchar[])
-                          AND o.status = 'claimed'
-                          AND o.lease_expires_at > NOW()
-                        ORDER BY o.created_at ASC NULLS LAST
+                        SELECT {_DRAIN_ROW_COLUMNS}, NOW() AS db_now
+                        FROM dalton_backend_drain
+                        WHERE target = %s
                         """,
-                        (list(DRAIN_OUTBOX_HOOK_TYPES),),
+                        (clean_target,),
                     )
-                    for r in await cur.fetchall():
-                        in_progress_items.append(
-                            {
-                                "kind": f"outbox:{r.get('hook_type') or 'notification'}",
-                                "id": str(r["id"]),
-                                "thread_id": str(r["thread_id"]) if r.get("thread_id") else None,
-                                "user": str(r["user_display"] or "unknown"),
-                                "title": str(r["title"] or "(untitled)"),
-                                "started_at": _iso_or_none(r.get("started_at")),
-                            }
+                    drain_row = await cur.fetchone()
+                except Exception as exc:
+                    if _is_undefined_table(exc):
+                        await cur.execute("ROLLBACK TO SAVEPOINT dalton_backend_drain_status_row")
+                        await cur.execute("RELEASE SAVEPOINT dalton_backend_drain_status_row")
+                        ref = _ensure_utc(now) or datetime.now(timezone.utc)
+                        drain_state = _format_drain_row(
+                            None, target=clean_target, ref_now=ref, table_ready=False
                         )
+                    else:
+                        raise
+                else:
+                    await cur.execute("RELEASE SAVEPOINT dalton_backend_drain_status_row")
+                    row_dict = dict(drain_row) if drain_row else None
+                    db_now = _ensure_utc(row_dict.get("db_now")) if row_dict else None
+                    ref = _ensure_utc(now) or db_now or datetime.now(timezone.utc)
+                    drain_state = _format_drain_row(
+                        row_dict, target=clean_target, ref_now=ref, table_ready=True
+                    )
+
+                await cur.execute(
+                    f"""
+                    SELECT count(*) AS cnt
+                    FROM conversation_threads ct
+                    WHERE {BUSY_THREADS_WHERE_SQL}
+                    """
+                )
+                in_progress_conversations = int((await cur.fetchone())["cnt"])
+
+                await cur.execute(
+                    "SELECT count(*) AS cnt FROM subagent_runs WHERE status = 'in_progress'"
+                )
+                in_progress_subagents = int((await cur.fetchone())["cnt"])
+
+                if now is not None:
+                    ref_now = _ensure_utc(now)
+                    await cur.execute(
+                        """
+                        SELECT count(*) AS cnt
+                        FROM automations
+                        WHERE status = 'active'
+                          AND trigger_type != 'price'
+                          AND next_run_at IS NOT NULL
+                          AND next_run_at <= %s
+                        """,
+                        (ref_now,),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT count(*) AS cnt
+                        FROM automations
+                        WHERE status = 'active'
+                          AND trigger_type != 'price'
+                          AND next_run_at IS NOT NULL
+                          AND next_run_at <= NOW()
+                        """
+                    )
+                due_automations = int((await cur.fetchone())["cnt"])
+
+                await cur.execute(
+                    """
+                    SELECT
+                        count(*) FILTER (WHERE status = 'pending') AS claimed_pending_cnt,
+                        count(*) FILTER (WHERE status = 'running') AS running_cnt,
+                        count(*) FILTER (WHERE status = 'waiting') AS parked_cnt
+                    FROM automation_executions
+                    WHERE status IN ('pending', 'waiting', 'running')
+                    """
+                )
+                exec_counts = await cur.fetchone() or {}
+                claimed_pending_automations = int(exec_counts.get("claimed_pending_cnt") or 0)
+                running_automations = int(exec_counts.get("running_cnt") or 0)
+                parked_automations = int(exec_counts.get("parked_cnt") or 0)
+                pending_automations = due_automations + parked_automations
+                active_automations = claimed_pending_automations + running_automations
+
+                await cur.execute(
+                    """
+                    SELECT
+                        count(*) FILTER (
+                            WHERE status = 'claimed' AND lease_expires_at > NOW()
+                        ) AS claimed_cnt,
+                        count(*) FILTER (
+                            WHERE status = 'pending'
+                              AND (next_retry_at IS NULL OR next_retry_at <= NOW())
+                        ) AS pending_cnt
+                    FROM hook_outbox
+                    WHERE hook_type = ANY(%s::varchar[])
+                      AND status IN ('pending', 'claimed')
+                    """,
+                    (list(DRAIN_OUTBOX_HOOK_TYPES),),
+                )
+                outbox_counts = await cur.fetchone() or {}
+                in_progress_outbox_notifications = int(outbox_counts.get("claimed_cnt") or 0)
+                pending_outbox_notifications = int(outbox_counts.get("pending_cnt") or 0)
+
+                in_progress_items: List[Dict[str, Any]] = []
+                if include_items:
+                    if in_progress_conversations > 0:
+                        await cur.execute(
+                            f"""
+                            SELECT
+                                ct.conversation_thread_id::text AS id,
+                                ct.conversation_thread_id::text AS thread_id,
+                                COALESCE(
+                                    NULLIF(u.name, ''),
+                                    NULLIF(u.email, ''),
+                                    ct.user_id,
+                                    w.user_id,
+                                    'unknown'
+                                ) AS user_display,
+                                COALESCE(NULLIF(ct.title, ''), '(untitled)') AS title,
+                                COALESCE(
+                                    (
+                                        SELECT MIN(cr.created_at)
+                                        FROM conversation_responses cr
+                                        WHERE cr.conversation_thread_id = ct.conversation_thread_id
+                                          AND cr.status = 'in_progress'
+                                    ),
+                                    ct.updated_at,
+                                    ct.created_at
+                                ) AS started_at
+                            FROM conversation_threads ct
+                            LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id
+                            LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id)
+                            WHERE {BUSY_THREADS_WHERE_SQL}
+                            ORDER BY started_at ASC NULLS LAST
+                            """
+                        )
+                        for r in await cur.fetchall():
+                            in_progress_items.append(
+                                {
+                                    "kind": "conversation",
+                                    "id": str(r["id"]),
+                                    "thread_id": str(r["thread_id"]),
+                                    "user": str(r["user_display"] or "unknown"),
+                                    "title": str(r["title"] or "(untitled)"),
+                                    "started_at": _iso_or_none(r.get("started_at")),
+                                }
+                            )
+
+                    if in_progress_subagents > 0:
+                        await cur.execute(
+                            """
+                            SELECT
+                                sr.task_run_id::text AS id,
+                                sr.thread_id::text AS thread_id,
+                                sr.task_id AS task_id,
+                                COALESCE(
+                                    NULLIF(u.name, ''),
+                                    NULLIF(u.email, ''),
+                                    ct.user_id,
+                                    w.user_id,
+                                    'unknown'
+                                ) AS user_display,
+                                COALESCE(
+                                    NULLIF(st.description, ''),
+                                    NULLIF(ct.title, ''),
+                                    sr.task_id
+                                ) AS title,
+                                sr.started_at AS started_at
+                            FROM subagent_runs sr
+                            LEFT JOIN subagent_tasks st
+                              ON st.thread_id = sr.thread_id AND st.task_id = sr.task_id
+                            LEFT JOIN conversation_threads ct
+                              ON ct.conversation_thread_id = sr.thread_id
+                            LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id
+                            LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id)
+                            WHERE sr.status = 'in_progress'
+                            ORDER BY sr.started_at ASC NULLS LAST
+                            """
+                        )
+                        for r in await cur.fetchall():
+                            in_progress_items.append(
+                                {
+                                    "kind": "subagent",
+                                    "id": str(r["id"]),
+                                    "thread_id": str(r["thread_id"]),
+                                    "task_id": str(r["task_id"]),
+                                    "user": str(r["user_display"] or "unknown"),
+                                    "title": str(r["title"] or "(untitled)"),
+                                    "started_at": _iso_or_none(r.get("started_at")),
+                                }
+                            )
+
+                    if active_automations > 0:
+                        await cur.execute(
+                            """
+                            SELECT
+                                ae.automation_execution_id::text AS id,
+                                ae.automation_id::text AS automation_id,
+                                ae.conversation_thread_id::text AS thread_id,
+                                ae.status AS exec_status,
+                                COALESCE(
+                                    NULLIF(u.name, ''),
+                                    NULLIF(u.email, ''),
+                                    a.user_id,
+                                    'unknown'
+                                ) AS user_display,
+                                COALESCE(NULLIF(a.name, ''), ae.automation_id::text) AS title,
+                                COALESCE(ae.started_at, ae.created_at) AS started_at
+                            FROM automation_executions ae
+                            JOIN automations a ON a.automation_id = ae.automation_id
+                            LEFT JOIN users u ON u.user_id = a.user_id
+                            WHERE ae.status IN ('pending', 'running')
+                            ORDER BY COALESCE(ae.started_at, ae.created_at) ASC NULLS LAST
+                            """
+                        )
+                        for r in await cur.fetchall():
+                            in_progress_items.append(
+                                {
+                                    "kind": "automation",
+                                    "status": str(r.get("exec_status") or "running"),
+                                    "id": str(r["id"]),
+                                    "automation_id": str(r["automation_id"]),
+                                    "thread_id": str(r["thread_id"]) if r.get("thread_id") else None,
+                                    "user": str(r["user_display"] or "unknown"),
+                                    "title": str(r["title"] or "(untitled)"),
+                                    "started_at": _iso_or_none(r.get("started_at")),
+                                }
+                            )
+
+                    if in_progress_outbox_notifications > 0:
+                        await cur.execute(
+                            """
+                            SELECT
+                                o.hook_outbox_id::text AS id,
+                                o.hook_type AS hook_type,
+                                o.conversation_thread_id::text AS thread_id,
+                                COALESCE(
+                                    NULLIF(u.name, ''),
+                                    NULLIF(u.email, ''),
+                                    ct.user_id,
+                                    w.user_id,
+                                    o.payload->>'user_id',
+                                    'unknown'
+                                ) AS user_display,
+                                COALESCE(NULLIF(ct.title, ''), o.hook_type) AS title,
+                                o.created_at AS started_at
+                            FROM hook_outbox o
+                            LEFT JOIN conversation_threads ct
+                              ON ct.conversation_thread_id = o.conversation_thread_id
+                            LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id
+                            LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id)
+                            WHERE o.hook_type = ANY(%s::varchar[])
+                              AND o.status = 'claimed'
+                              AND o.lease_expires_at > NOW()
+                            ORDER BY o.created_at ASC NULLS LAST
+                            """,
+                            (list(DRAIN_OUTBOX_HOOK_TYPES),),
+                        )
+                        for r in await cur.fetchall():
+                            in_progress_items.append(
+                                {
+                                    "kind": f"outbox:{r.get('hook_type') or 'notification'}",
+                                    "id": str(r["id"]),
+                                    "thread_id": str(r["thread_id"]) if r.get("thread_id") else None,
+                                    "user": str(r["user_display"] or "unknown"),
+                                    "title": str(r["title"] or "(untitled)"),
+                                    "started_at": _iso_or_none(r.get("started_at")),
+                                }
+                            )
 
     idle = (
         in_progress_conversations == 0

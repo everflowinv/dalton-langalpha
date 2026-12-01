@@ -971,7 +971,9 @@ def test_gateway_health_timeout_rolls_back_gateway_only_and_keeps_new_backend(
         gateway_changed=True,
         gateway_health_mode="ready_false_until_restored",
     )
-    res = _run_deploy(ctx, tmp_path, gateway_timeout="1", gateway_poll="1")
+    # Use a 3s timeout (with 1s poll) so the post-rollback wait_gateway_health probe never
+    # loses to a <1s integer `date +%s` second-boundary tick while spawning python3 under load.
+    res = _run_deploy(ctx, tmp_path, gateway_timeout="3", gateway_poll="1")
     assert res.returncode != 0
 
     uid = os.getuid()
