@@ -61,6 +61,7 @@ BACKEND_IMAGE_REPO="${DALTON_BACKEND_IMAGE_REPO:-dalton-langalpha-backend}"
 BACKEND_IMAGE_TAG="${DALTON_BACKEND_IMAGE_TAG:-latest}"
 BACKEND_IMAGE_BUILD_SCRIPT="${DALTON_BACKEND_IMAGE_BUILD_SCRIPT:-scripts/dalton/docker_build_backend.sh}"
 BACKEND_IMAGE_BUILD_TIMEOUT="${DALTON_BACKEND_IMAGE_BUILD_TIMEOUT:-2700}"
+REMOTE_BUILD_TIMEOUT="${DALTON_REMOTE_BUILD_TIMEOUT:-5400}"
 BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT="${DALTON_BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT:-120}"
 BACKEND_IMAGE_IMPORT_CHECK_CODE='import uvloop, uvicorn, src.dalton.crawl_service, src.dalton.crawl_service.__main__, src.dalton.download_ticket, src.server.http_protocol, src.server.app'
 CONTAINER_LOG_DIR="${DALTON_CONTAINER_LOG_DIR:-${HOME:-/tmp}/Library/Logs/Dalton/containers}"
@@ -1907,6 +1908,123 @@ _rebuild_backend_image_if_needed() {
     printf '%s\n' "$out" | tail -5
   fi
   _verify_and_promote_backend_candidate
+}
+
+# Run remote_build.sh for a pinned commit and verify pulled artifacts locally.
+# Does not touch git HEAD, :latest, live containers, web/releases/current, or gateway .deploy-current.
+# On failure, cleans up newly created frontend/gateway staging directories and prints --local-build hint.
+_run_remote_build_and_verify() {
+  local target_commit="$1"
+  local rel_dir="" short_target="" remote_script="" remote_out_file="" remote_rc=0 remote_out=""
+  local gw_dir="" gw_rel_id="" rel_tree=""
+  local -a remote_args=()
+
+  rel_dir=$(_frontend_releases_dir)
+  short_target="${target_commit:0:12}"
+  short_target="${short_target:-deploy}"
+  NEW_FRONTEND_RELEASE_ID="${short_target}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  ACTIVE_FRONTEND_RELEASE_DIR="${rel_dir}/${NEW_FRONTEND_RELEASE_ID}"
+  if [ -e "$ACTIVE_FRONTEND_RELEASE_DIR" ] || [ -L "$ACTIVE_FRONTEND_RELEASE_DIR" ]; then
+    echo "ERROR: frontend release directory already exists: ${ACTIVE_FRONTEND_RELEASE_DIR}; 可用 --local-build 在本机构建" >&2
+    ACTIVE_FRONTEND_RELEASE_DIR=""
+    return 1
+  fi
+
+  remote_args=(
+    --commit "$target_commit"
+    --frontend-out-dir "$ACTIVE_FRONTEND_RELEASE_DIR"
+    --frontend-release-id "$NEW_FRONTEND_RELEASE_ID"
+  )
+  if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
+    _populate_backend_compose_args || {
+      cleanup_frontend_staging || true
+      return 1
+    }
+    remote_args+=(--backend-tag "$IMAGE_CANDIDATE_TAG" --skip-import-check)
+    if [ -n "${BACKEND_COMPOSE_PROJECT:-}" ]; then
+      remote_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
+    fi
+  fi
+  if [ "${DEPLOY_GATEWAY:-0}" = "1" ]; then
+    gw_dir=$(_gateway_dir)
+    rm -rf "${gw_dir}/.deploy-staging" 2>/dev/null || true
+    GATEWAY_RELEASE_SEQ=$(( ${GATEWAY_RELEASE_SEQ:-0} + 1 ))
+    gw_rel_id="rel-$(date -u +%Y%m%dT%H%M%SZ)-$$-${GATEWAY_RELEASE_SEQ}"
+    ACTIVE_GATEWAY_STAGING_DIR="${gw_dir}/.deploy-releases/${gw_rel_id}"
+    STAGED_GATEWAY_RELEASE_ID="$gw_rel_id"
+    remote_args+=(--gateway-out-dir "$ACTIVE_GATEWAY_STAGING_DIR")
+  fi
+
+  remote_script=$(_resolve_remote_build_script)
+  if [ ! -f "$remote_script" ]; then
+    echo "ERROR: 远程构建脚本不存在 (${remote_script})，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+    cleanup_frontend_staging || true
+    cleanup_gateway_staging || true
+    return 1
+  fi
+
+  remote_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-remote-build.XXXXXX") || {
+    echo "ERROR: failed to create temp output file for remote build; 可用 --local-build 在本机构建" >&2
+    cleanup_frontend_staging || true
+    cleanup_gateway_staging || true
+    return 1
+  }
+  echo "$(date '+%T') running remote build via ${remote_script} (commit=${short_target}, backend_image=${IMAGE_REBUILD_NEEDED:-0}, frontend=1, gateway=${DEPLOY_GATEWAY:-0}, timeout=${REMOTE_BUILD_TIMEOUT}s)"
+  _run_cmd_in_pgid_with_timeout "$REMOTE_BUILD_TIMEOUT" 0 "$remote_out_file" \
+    env DALTON_REPO_ROOT="$REPO_ROOT" \
+    DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}" \
+    bash "$remote_script" "${remote_args[@]}" || remote_rc=$?
+  remote_out=$(cat "$remote_out_file" 2>/dev/null || true)
+  rm -f "$remote_out_file"
+  if [ "$remote_rc" -ne 0 ]; then
+    if [ "$remote_rc" -eq 124 ]; then
+      echo "ERROR: 远程构建超时 (${REMOTE_BUILD_TIMEOUT}s)，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+    else
+      echo "ERROR: 远程构建失败 (exit=${remote_rc})，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+    fi
+    [ -n "$remote_out" ] && printf '%s\n' "$remote_out" | tail -20 >&2
+    cleanup_frontend_staging || true
+    cleanup_gateway_staging || true
+    return 1
+  fi
+  [ -n "$remote_out" ] && printf '%s\n' "$remote_out" | tail -10
+
+  if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
+    if ! _get_docker_image_id "$IMAGE_CANDIDATE_TAG" >/dev/null; then
+      echo "ERROR: 远程构建完成后本机未找到候选镜像 ${IMAGE_CANDIDATE_TAG}，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+      cleanup_frontend_staging || true
+      cleanup_gateway_staging || true
+      return 1
+    fi
+  fi
+  if ! _is_servable_frontend_release_dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
+    echo "ERROR: 远程构建拉回的前端静态包不完整 (${ACTIVE_FRONTEND_RELEASE_DIR})，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+    cleanup_frontend_staging || true
+    cleanup_gateway_staging || true
+    return 1
+  fi
+  if [ "${DEPLOY_GATEWAY:-0}" = "1" ]; then
+    rel_tree="${TARGET_GATEWAY_TREE:-}"
+    if [ -z "$rel_tree" ]; then
+      rel_tree=$(git rev-parse "${target_commit}:integrations/dalton-channel-gateway" 2>/dev/null || true)
+    fi
+    if [ -n "$rel_tree" ]; then
+      if ! printf '%s\n' "$rel_tree" > "${ACTIVE_GATEWAY_STAGING_DIR}/.deploy-tree"; then
+        echo "ERROR: failed to write release tree hash to ${ACTIVE_GATEWAY_STAGING_DIR}/.deploy-tree; 可用 --local-build 在本机构建" >&2
+        cleanup_frontend_staging || true
+        cleanup_gateway_staging || true
+        return 1
+      fi
+    fi
+    if ! verify_gateway_release_import "$ACTIVE_GATEWAY_STAGING_DIR"; then
+      echo "ERROR: 远程构建拉回的渠道网关产物在本机 Node 导入校验失败，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+      cleanup_frontend_staging || true
+      cleanup_gateway_staging || true
+      return 1
+    fi
+  fi
+  REMOTE_BUILD_DONE=1
+  return 0
 }
 
 recreate_edge() {
@@ -5946,6 +6064,7 @@ ROLLBACK_IN_PROGRESS=0
 DEPLOY_BACKUP_STATUS="${DEPLOY_BACKUP_STATUS:-}"
 DEPLOY_TARGET_HEADS="${DEPLOY_TARGET_HEADS:-}"
 DEPLOY_FF_DONE="${DEPLOY_FF_DONE:-0}"
+REMOTE_BUILD_DONE="${REMOTE_BUILD_DONE:-0}"
 DEPLOY_LOCK_OWNED=0
 _ENSURED_LOCAL_LOCK=0
 ACTIVE_REEXEC_CHILD_PID=""
@@ -7837,6 +7956,13 @@ _write_deploy_reexec_state() {
     printf 'TARGET_GATEWAY_TREE=%s\n' "${TARGET_GATEWAY_TREE:-}"
     printf 'PRE_FF_GATEWAY_TREE=%s\n' "${PRE_FF_GATEWAY_TREE:-}"
     printf 'DEPLOY_GATEWAY=%s\n' "${DEPLOY_GATEWAY:-0}"
+    if [ "${REMOTE_BUILD_DONE:-0}" = "1" ]; then
+      printf 'REMOTE_BUILD_DONE=1\n'
+      printf 'NEW_FRONTEND_RELEASE_ID=%s\n' "${NEW_FRONTEND_RELEASE_ID:-}"
+      printf 'ACTIVE_FRONTEND_RELEASE_DIR=%s\n' "${ACTIVE_FRONTEND_RELEASE_DIR:-}"
+      printf 'ACTIVE_GATEWAY_STAGING_DIR=%s\n' "${ACTIVE_GATEWAY_STAGING_DIR:-}"
+      printf 'STAGED_GATEWAY_RELEASE_ID=%s\n' "${STAGED_GATEWAY_RELEASE_ID:-}"
+    fi
   } > "$state_file"
 }
 
@@ -7872,6 +7998,11 @@ _load_deploy_reexec_state() {
       TARGET_GATEWAY_TREE) TARGET_GATEWAY_TREE="$val" ;;
       PRE_FF_GATEWAY_TREE) PRE_FF_GATEWAY_TREE="$val" ;;
       DEPLOY_GATEWAY) DEPLOY_GATEWAY="$val" ;;
+      REMOTE_BUILD_DONE) REMOTE_BUILD_DONE="$val" ;;
+      NEW_FRONTEND_RELEASE_ID) NEW_FRONTEND_RELEASE_ID="$val" ;;
+      ACTIVE_FRONTEND_RELEASE_DIR) ACTIVE_FRONTEND_RELEASE_DIR="$val" ;;
+      ACTIVE_GATEWAY_STAGING_DIR) ACTIVE_GATEWAY_STAGING_DIR="$val" ;;
+      STAGED_GATEWAY_RELEASE_ID) STAGED_GATEWAY_RELEASE_ID="$val" ;;
       *)
         echo "ERROR: unknown key in re-exec state file: ${key}" >&2
         return 1
@@ -8009,6 +8140,7 @@ run_deploy_main() {
   ACTIVE_REEXEC_CHILD_PID=""
   ACTIVE_REEXEC_TMP_DIR=""
   DEPLOY_LOCK_OWNED=0
+  REMOTE_BUILD_DONE=0
   trap '_on_deploy_interrupt_signal INT' INT
   trap '_on_deploy_interrupt_signal TERM' TERM
 
@@ -8411,23 +8543,7 @@ run_deploy_main() {
         DEPLOY_GATEWAY=1
       fi
     fi
-    if [ "$DEPLOY_GATEWAY" = "1" ]; then
-      if ! _write_gateway_pending "${TARGET_GATEWAY_TREE:-pending}"; then
-        echo "ERROR: failed to write gateway pending marker to $(_gateway_pending_file): aborting before fast-forward (backend not restarted)" >&2
-        release_deploy_lock || true
-        exit 1
-      fi
-      if [ -z "$PREV_DEPLOYED_GATEWAY_TREE" ] && [ -n "$PRE_FF_GATEWAY_TREE" ] && [ "$PRE_FF_GATEWAY_TREE" != "$TARGET_GATEWAY_TREE" ]; then
-        if ! _write_gateway_deployed_tree "$PRE_FF_GATEWAY_TREE"; then
-          echo "ERROR: failed to write pre-deploy gateway tree hash to $(_gateway_deployed_tree_file): aborting before fast-forward (backend not restarted)" >&2
-          release_deploy_lock || true
-          exit 1
-        fi
-        PREV_DEPLOYED_GATEWAY_TREE="$PRE_FF_GATEWAY_TREE"
-      fi
-    fi
-    # Determine whether backend image rebuild is needed BEFORE fast-forwarding so we persist the
-    # state file (PRE_FF, TARGET, candidate tag, rollback tag, started time) ahead of git merge.
+    # Determine whether backend image rebuild is needed BEFORE remote build and fast-forward.
     local img_diff_rc=0 _pre_ff_short="" _target_short=""
     _backend_image_inputs_changed "$PRE_FF" "$TARGET" || img_diff_rc=$?
     if [ "$img_diff_rc" -eq 2 ]; then
@@ -8447,14 +8563,49 @@ run_deploy_main() {
       IMAGE_CANDIDATE_TAG="${BACKEND_IMAGE_REPO}:candidate-${_target_short}"
       IMAGE_ROLLBACK_TAG="${BACKEND_IMAGE_REPO}:rollback-${_pre_ff_short}"
       IMAGE_BUILD_STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    fi
+    # Default path: run remote build & artifact verification for the pinned TARGET BEFORE
+    # fast-forwarding the production checkout. On failure, abort directly so neither the
+    # production working tree nor live services are touched.
+    if [ "${LOCAL_BUILD:-0}" != "1" ]; then
+      if ! _run_remote_build_and_verify "$TARGET"; then
+        release_deploy_lock || true
+        trap - INT TERM
+        exit 1
+      fi
+    fi
+    if [ "$DEPLOY_GATEWAY" = "1" ]; then
+      if ! _write_gateway_pending "${TARGET_GATEWAY_TREE:-pending}"; then
+        echo "ERROR: failed to write gateway pending marker to $(_gateway_pending_file): aborting before fast-forward (backend not restarted)" >&2
+        cleanup_frontend_staging || true
+        cleanup_gateway_staging || true
+        release_deploy_lock || true
+        exit 1
+      fi
+      if [ -z "$PREV_DEPLOYED_GATEWAY_TREE" ] && [ -n "$PRE_FF_GATEWAY_TREE" ] && [ "$PRE_FF_GATEWAY_TREE" != "$TARGET_GATEWAY_TREE" ]; then
+        if ! _write_gateway_deployed_tree "$PRE_FF_GATEWAY_TREE"; then
+          echo "ERROR: failed to write pre-deploy gateway tree hash to $(_gateway_deployed_tree_file): aborting before fast-forward (backend not restarted)" >&2
+          cleanup_frontend_staging || true
+          cleanup_gateway_staging || true
+          release_deploy_lock || true
+          exit 1
+        fi
+        PREV_DEPLOYED_GATEWAY_TREE="$PRE_FF_GATEWAY_TREE"
+      fi
+    fi
+    if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
       if ! _write_pending_backend_image_state "$PRE_FF" "$TARGET" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "$IMAGE_BUILD_STARTED_AT" "pre_ff"; then
         echo "ERROR: failed to write pending backend image state file $(_pending_backend_image_state_file): aborting before fast-forward (backend not restarted)" >&2
+        cleanup_frontend_staging || true
+        cleanup_gateway_staging || true
         release_deploy_lock || true
         exit 1
       fi
     fi
     if ! git merge -q --ff-only "$TARGET"; then
       echo "ff failed, abort"
+      cleanup_frontend_staging || true
+      cleanup_gateway_staging || true
       if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && [ "$(git rev-parse HEAD 2>/dev/null || true)" = "$PRE_FF" ]; then
         _clear_pending_backend_image_state || echo "WARN: failed to clear pre_ff pending image state file $(_pending_backend_image_state_file)" >&2
       fi
@@ -8661,21 +8812,21 @@ run_deploy_main() {
     fi
   fi
   rel_dir=$(_frontend_releases_dir)
-  short_target="${TARGET:0:12}"
-  short_target="${short_target:-deploy}"
-  NEW_FRONTEND_RELEASE_ID="${short_target}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  ACTIVE_FRONTEND_RELEASE_DIR="${rel_dir}/${NEW_FRONTEND_RELEASE_ID}"
-  if [ -e "$ACTIVE_FRONTEND_RELEASE_DIR" ] || [ -L "$ACTIVE_FRONTEND_RELEASE_DIR" ]; then
-    echo "ERROR: frontend release directory already exists: ${ACTIVE_FRONTEND_RELEASE_DIR}: reverting (backend not restarted)" >&2
-    ACTIVE_FRONTEND_RELEASE_DIR=""
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
-  fi
 
   if [ "${LOCAL_BUILD:-0}" = "1" ]; then
     # Local build fallback (--local-build): rebuild backend image (if inputs changed),
     # frontend/help bundle, and channel gateway (if changed) directly on this host.
+    short_target="${TARGET:0:12}"
+    short_target="${short_target:-deploy}"
+    NEW_FRONTEND_RELEASE_ID="${short_target}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    ACTIVE_FRONTEND_RELEASE_DIR="${rel_dir}/${NEW_FRONTEND_RELEASE_ID}"
+    if [ -e "$ACTIVE_FRONTEND_RELEASE_DIR" ] || [ -L "$ACTIVE_FRONTEND_RELEASE_DIR" ]; then
+      echo "ERROR: frontend release directory already exists: ${ACTIVE_FRONTEND_RELEASE_DIR}: reverting (backend not restarted)" >&2
+      ACTIVE_FRONTEND_RELEASE_DIR=""
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
     if ! _rebuild_backend_image_if_needed; then
       if [ "${IMAGE_PROMOTING_REACHED:-0}" = "1" ]; then
         echo "ERROR: backend image promotion failed after entering promoting stage: preserving pending image state file" >&2
@@ -8725,80 +8876,31 @@ run_deploy_main() {
       exit 1
     fi
   else
-    # Default path: run needed builds on remote builder via remote_build.sh.
-    # On any failure, abort immediately without touching live services and print the --local-build hint.
-    local prep_rc=0 remote_script="" remote_out_file="" remote_rc=0 remote_out="" eff_target=""
-    local gw_dir="" gw_rel_id=""
-    local -a remote_args=()
+    # Default path: remote build already ran & verified artifacts before fast-forward.
+    # If resumed from an older pre-ff script (REMOTE_BUILD_DONE != 1), run it here as fallback.
+    local prep_rc=0 eff_target=""
     _prepare_backend_image_rebuild || prep_rc=$?
     if [ "$prep_rc" -eq 1 ]; then
       echo "ERROR: backend image rebuild preparation failed: reverting (backend not restarted)" >&2
       IMAGE_PRE_CONTAINER_FAILURE=1
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
-    fi
-    eff_target=$(git rev-parse HEAD 2>/dev/null || printf '%s' "${TARGET:-}")
-    remote_args=(
-      --commit "$eff_target"
-      --frontend-out-dir "$ACTIVE_FRONTEND_RELEASE_DIR"
-      --frontend-release-id "$NEW_FRONTEND_RELEASE_ID"
-    )
-    if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
-      remote_args+=(--backend-tag "$IMAGE_CANDIDATE_TAG" --skip-import-check)
-      if [ -n "${BACKEND_COMPOSE_PROJECT:-}" ]; then
-        remote_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
-      fi
-    fi
-    if [ "$DEPLOY_GATEWAY" = "1" ]; then
-      gw_dir=$(_gateway_dir)
-      rm -rf "${gw_dir}/.deploy-staging" 2>/dev/null || true
-      GATEWAY_RELEASE_SEQ=$(( ${GATEWAY_RELEASE_SEQ:-0} + 1 ))
-      gw_rel_id="rel-$(date -u +%Y%m%dT%H%M%SZ)-$$-${GATEWAY_RELEASE_SEQ}"
-      ACTIVE_GATEWAY_STAGING_DIR="${gw_dir}/.deploy-releases/${gw_rel_id}"
-      STAGED_GATEWAY_RELEASE_ID="$gw_rel_id"
-      remote_args+=(--gateway-out-dir "$ACTIVE_GATEWAY_STAGING_DIR")
-    fi
-    remote_script=$(_resolve_remote_build_script)
-    if [ ! -f "$remote_script" ]; then
-      echo "ERROR: 远程构建脚本不存在 (${remote_script})，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
-      [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && IMAGE_PRE_CONTAINER_FAILURE=1
-      [ "$DEPLOY_GATEWAY" = "1" ] && GATEWAY_BUILD_FAILED=1
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
-    fi
-    remote_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-remote-build.XXXXXX") || {
-      echo "ERROR: failed to create temp output file for remote build; 可用 --local-build 在本机构建" >&2
-      [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && IMAGE_PRE_CONTAINER_FAILURE=1
-      [ "$DEPLOY_GATEWAY" = "1" ] && GATEWAY_BUILD_FAILED=1
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
-    }
-    echo "$(date '+%T') running remote build via ${remote_script} (backend_image=${IMAGE_REBUILD_NEEDED:-0}, frontend=1, gateway=${DEPLOY_GATEWAY:-0})"
-    _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_BUILD_TIMEOUT" 0 "$remote_out_file" \
-      env DALTON_REPO_ROOT="$REPO_ROOT" \
-      DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}" \
-      bash "$remote_script" "${remote_args[@]}" || remote_rc=$?
-    remote_out=$(cat "$remote_out_file" 2>/dev/null || true)
-    rm -f "$remote_out_file"
-    if [ "$remote_rc" -ne 0 ]; then
-      if [ "$remote_rc" -eq 124 ]; then
-        echo "ERROR: 远程构建超时 (${BACKEND_IMAGE_BUILD_TIMEOUT}s)，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
-      else
-        echo "ERROR: 远程构建失败 (exit=${remote_rc})，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
-      fi
-      [ -n "$remote_out" ] && printf '%s\n' "$remote_out" | tail -20 >&2
-      [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && IMAGE_PRE_CONTAINER_FAILURE=1
-      [ "$DEPLOY_GATEWAY" = "1" ] && GATEWAY_BUILD_FAILED=1
       cleanup_frontend_staging || true
       cleanup_gateway_staging || true
       revert_deploy
       release_deploy_lock || true
       exit 1
     fi
-    [ -n "$remote_out" ] && printf '%s\n' "$remote_out" | tail -10
+    if [ "${REMOTE_BUILD_DONE:-0}" != "1" ]; then
+      eff_target=$(git rev-parse HEAD 2>/dev/null || printf '%s' "${TARGET:-}")
+      if ! _run_remote_build_and_verify "$eff_target"; then
+        [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && IMAGE_PRE_CONTAINER_FAILURE=1
+        [ "$DEPLOY_GATEWAY" = "1" ] && GATEWAY_BUILD_FAILED=1
+        cleanup_frontend_staging || true
+        cleanup_gateway_staging || true
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      fi
+    fi
     if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
       if ! _verify_and_promote_backend_candidate; then
         if [ "${IMAGE_PROMOTING_REACHED:-0}" = "1" ]; then
@@ -8817,14 +8919,6 @@ run_deploy_main() {
         release_deploy_lock || true
         exit 1
       fi
-    fi
-    if ! _is_servable_frontend_release_dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
-      echo "ERROR: 远程构建拉回的前端静态包不完整 (${ACTIVE_FRONTEND_RELEASE_DIR})，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
-      cleanup_frontend_staging || true
-      cleanup_gateway_staging || true
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
     fi
   fi
   if ! _finalize_frontend_version_manifest "$ACTIVE_FRONTEND_RELEASE_DIR" "$NEW_FRONTEND_RELEASE_ID" 0; then
@@ -8850,39 +8944,14 @@ run_deploy_main() {
       exit 1
     fi
   fi
-  if [ "$DEPLOY_GATEWAY" = "1" ]; then
-    if [ "${LOCAL_BUILD:-0}" = "1" ]; then
-      echo "$(date '+%T') building channel gateway in staging"
-      if ! build_gateway_staging; then
-        GATEWAY_BUILD_FAILED=1
-        echo "gateway build failed (网关未切换，生产目录未改动): cleaning staging and reverting (backend not restarted)"
-        revert_deploy
-        release_deploy_lock || true
-        exit 1
-      fi
-    else
-      local rel_tree="${TARGET_GATEWAY_TREE:-}"
-      if [ -z "$rel_tree" ]; then
-        rel_tree=$(git rev-parse HEAD:integrations/dalton-channel-gateway 2>/dev/null || true)
-      fi
-      if [ -n "$rel_tree" ]; then
-        if ! printf '%s\n' "$rel_tree" > "${ACTIVE_GATEWAY_STAGING_DIR}/.deploy-tree"; then
-          GATEWAY_BUILD_FAILED=1
-          echo "ERROR: failed to write release tree hash to ${ACTIVE_GATEWAY_STAGING_DIR}/.deploy-tree: reverting" >&2
-          cleanup_gateway_staging || true
-          revert_deploy
-          release_deploy_lock || true
-          exit 1
-        fi
-      fi
-      if ! verify_gateway_release_import "$ACTIVE_GATEWAY_STAGING_DIR"; then
-        GATEWAY_BUILD_FAILED=1
-        echo "ERROR: 远程构建拉回的渠道网关产物在本机 Node 导入校验失败，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
-        cleanup_gateway_staging || true
-        revert_deploy
-        release_deploy_lock || true
-        exit 1
-      fi
+  if [ "$DEPLOY_GATEWAY" = "1" ] && [ "${LOCAL_BUILD:-0}" = "1" ]; then
+    echo "$(date '+%T') building channel gateway in staging"
+    if ! build_gateway_staging; then
+      GATEWAY_BUILD_FAILED=1
+      echo "gateway build failed (网关未切换，生产目录未改动): cleaning staging and reverting (backend not restarted)"
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
     fi
   fi
   # Re-check right before the restart: the backup and build take minutes, and a turn

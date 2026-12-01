@@ -67,16 +67,16 @@ bash scripts/dalton/ops/prod/deploy_main.sh --expect-migration d044
 bash scripts/dalton/ops/prod/deploy_main.sh --reuse-backup-minutes 60
 ```
 
-- **远程构建（默认）与 `--local-build` 后备**：`deploy_main.sh` 默认调用 `scripts/dalton/ops/prod/remote_build.sh` 在远程 Apple Silicon 构建机上按目标提交构建所需产物（后端镜像仅在依赖/Dockerfile/chart-render 输入变更时构建，前端与帮助站每次构建，渠道网关仅在目录变更或传 `--gateway` 时构建）。远程构建只发送 `scripts/dalton/ops/prod/remote_build_vite_whitelist.txt` 白名单里的公开 `VITE_*` 配置，生产密钥留在生产机；产物经 `zstd` 压缩与 `rsync --partial` 拉回外置盘暂存目录，核对 SHA-256 与镜像 ID 后 `docker load` 并做离线导入检查。远程构建机不可达或构建/校验失败时立即中止部署（线上不动），确认生产机内存充裕后可显式加 `--local-build` 走本机构建。
+- **远程构建（默认）与 `--local-build` 后备**：`deploy_main.sh` 默认在快进生产检出**之前**按锁定的 `TARGET` 调用 `scripts/dalton/ops/prod/remote_build.sh`，在远程 Apple Silicon 构建机上构建所需产物（后端镜像仅在依赖/Dockerfile/chart-render 输入变更时构建，前端与帮助站每次构建，渠道网关仅在目录变更或传 `--gateway` 时构建）。前端配置与本地 `build_frontend_prod.sh` 保持一致：转发 `.env` 中全部 `VITE_*` 公开项以及 `scripts/dalton/ops/prod/remote_build_vite_whitelist.txt` 点名的非 `VITE_` 公开项，禁用 dotenv 变量插值并拒绝 `${...}` / `$(...)` 变量展开，生产密钥留在生产机；后端镜像的 `INSTALL_OBSERVABILITY` 在生产端按 Compose 规则（`INSTALL_OBSERVABILITY` 或 `OTEL_EXPORTER_OTLP_ENDPOINT`）求出有效布尔值后仅传 `true`/`false`。产物经 `zstd` 压缩与 `rsync --partial` 拉回外置盘暂存目录，核对 SHA-256、镜像 ID 与产物完整性后才快进生产检出并在本机完成后端候选镜像 Compose 导入检查。远程构建机不可达、超时或构建/校验失败时直接退出（生产检出和线上服务都不动），确认生产机内存充裕后可显式加 `--local-build` 走本机构建。
   - **环境变量（脚本不写死主机与目录，可在 shell 或 `.env` 中配置）**：
     - `DALTON_REMOTE_BUILD_HOST`：远程构建机 SSH 目标（推荐默认示例：`everflow-builder` 或 Tailscale SSH 主机名）
-    - `DALTON_REMOTE_BUILD_DIR`：远程构建机工作目录（推荐默认：`~/dalton-remote-build`）
+    - `DALTON_REMOTE_BUILD_DIR`：远程构建机工作目录，**必须是构建机绝对路径，不依赖 `~` 展开**（推荐默认示例：`/Users/<builder-user>/dalton-remote-build`）
     - `DALTON_REMOTE_STAGING_DIR`：生产机外置盘暂存目录（推荐默认：`/Volumes/EveSSD/Dalton/staging`）
-    - 可选：`DALTON_REMOTE_BUILD_PLATFORM`（默认 `linux/arm64`）、`DALTON_PYPI_MIRROR`（同 `docker_build_backend.sh`）、`INSTALL_FULL_CHROMIUM=true`（`Dockerfile.dalton` 默认仅装 `--only-shell` 无头浏览器，需装完整 Chromium 时设置）
+    - 可选：`DALTON_REMOTE_BUILD_TIMEOUT`（远程整段超时上限，默认 `5400` 秒，独立于本地镜像构建 `DALTON_BACKEND_IMAGE_BUILD_TIMEOUT`）、`DALTON_REMOTE_BUILD_PLATFORM`（默认 `linux/arm64`，daemon 预检自动将 `aarch64` 归一为 `arm64`）、`DALTON_PYPI_MIRROR`（同 `docker_build_backend.sh`）、`INSTALL_FULL_CHROMIUM`（`Dockerfile.dalton` 默认 `true` 安装完整 Chromium；显式设为 `false` 时仅装 `--only-shell` 无头浏览器）
   - **单独调用远程构建示例**：
     ```bash
     DALTON_REMOTE_BUILD_HOST=everflow-builder \
-    DALTON_REMOTE_BUILD_DIR=~/dalton-remote-build \
+    DALTON_REMOTE_BUILD_DIR=/Users/<builder-user>/dalton-remote-build \
     DALTON_REMOTE_STAGING_DIR=/Volumes/EveSSD/Dalton/staging \
     bash scripts/dalton/ops/prod/remote_build.sh \
       --commit HEAD --backend-tag dalton-langalpha-backend:candidate-test

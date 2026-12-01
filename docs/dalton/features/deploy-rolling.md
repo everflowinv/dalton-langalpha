@@ -14,7 +14,7 @@
 | 议题 | 推荐方案结论 | 预期效果 |
 |---|---|---|
 | **1. 镜像与前端远程构建** | 利用第二台 Apple M4 Mac（16 GB 内存，经 Tailscale〔基于 WireGuard 协议的组建私有网络工具〕SSH〔Secure Shell，远程安全登录协议〕可达）完成**后端镜像、前端及帮助站静态包、渠道网关产物**的全部编译；构建机只接收干净的 Git（版本控制系统）代码树与公开的 `VITE_*` 前端配置，生产密钥留在生产机；产物经 `zstd`（快速无损压缩工具）压缩与 `rsync --partial`（支持断点续传的文件同步工具）拉回生产机外置 SSD（固态硬盘），核对文件 SHA-256（256 位安全散列摘要）与 Docker（容器引擎）镜像 ID 后加载并执行导入检查；生产机本地构建保留为显式参数 `--local-build` 后备路径。 | 生产机部署期编译 CPU 与 3–5 GB 内存尖峰清零；单次部署准备耗时可控且支持断网续传。 |
-| **2. 后端镜像瘦身** | 保持 `backend` 与 `crawler` 共用同一镜像以复用磁盘层；在 `scripts/dalton/Dockerfile.dalton` 中为 `uv`（Python 包管理器）启用 `--no-cache`、清理 `apt`（Debian 软件包管理器）索引列表，并将浏览器安装改为 `--only-shell`（仅安装后台无界面渲染版 `chromium-headless-shell`，省去约 450 MB 从未被调用的完整桌面版 Chromium）。 | 单个后端镜像体积缩减约 **1.0–1.4 GB**，浏览器下载耗时与远程传输体积同步减半。 |
+| **2. 后端镜像瘦身** | 保持 `backend` 与 `crawler` 共用同一镜像以复用磁盘层；第一阶段在 `scripts/dalton/Dockerfile.dalton` 中为 `uv`（Python 包管理器）启用 `--no-cache` 并清理 `apt`（Debian 软件包管理器）索引列表与 `uv` 缓存；因爬虫第 2、3 层经 Scrapling 0.4.7 传入 `channel: "chromium"`，默认继续安装完整 Chromium，`--only-shell` 保留为显式构建参数选项（`ARG INSTALL_FULL_CHROMIUM=true`，设为 `false` 才仅装 shell）。 | 第一阶段仅清缓存即可缩减约 **600 MB – 1.0 GB**，零行为风险；后续改造 Scrapling 通道后再切换 `--only-shell` 默认。 |
 | **3. 两份后端轮换** | 维护两个固定命名的后端容器槽位 `backend-blue`（`127.0.0.1:8001`）与 `backend-green`（`127.0.0.1:8002`），每个槽位挂载各自提交导出的只读源码版本目录（保障代码快进合并时旧后端文件维持原状）；让 `edge` 容器内的 Caddy（支持配置热重载的反向代理与静态网页服务器）同时监听 `:8088`（公网入口）与 `:8000`（本机内部入口，统一承接渠道网关、沙箱回调与看门狗巡检）；新后端以预热状态拉起并通过健康检查后，锁定旧后端停止领取后台任务、放开新后端并执行 `caddy reload` 毫秒级切流；旧后端仅保留存量流式对话与子代理自然跑完后停机回收内存。数据库迁移抽离为独立一次性 `migrate` 容器，常规轮换只执行向前兼容迁移。 | 部署期间 API（Application Programming Interface，应用编程接口）与流式对话**全程保持连通**；异常回退从重启等待 90 秒缩短为 **3 秒热切回旧容器**。 |
 | **4. 后端排空模式（开发分支 lane 142）去向** | **合入约 75% 的核心底座，精简移除约 25% 的过渡表与重放补丁**：保留 `dalton_backend_drain` 表（已内置 `target` 槽位主键）、`src.server.ops.drain` 命令行工具、各任务领取点的事务锁门禁及部署脚本有界排空；**移除 `dalton_drain_deferred_triggers` 延迟价格重放表及相关逻辑**（由此直接消除第 3 轮审查的前 2 个高优先级竞态问题），并用约 20 行代码修完其余 3 个高优先级边角（`REPEATABLE READ`〔可重复读事务隔离级别〕一致性状态快照、启动清理保留 `restarting` 重启中状态、`upgrade.sh` 校验容器查询退出码），在第一阶段一并上线。 | 第一阶段立刻将“苦等 159 分钟全空闲”缩短为“最多等 15 分钟有界排空”，且排空接口原样供第二阶段双后端轮换直接调用。 |
 | **5. 宿主机服务策略** | **研究宿主、研究数据桥、渠道网关均保持单实例原地切换**（三者分别受 Guidepoint〔专家访谈数据源〕排他文件锁、转写 `.owner.lock` 文件锁和渠道长连接单活租约约束，适合单实例运行）；在边缘 `:8000` 统一代理下，日常纯后端发布期间**渠道网关保持常驻运行**，仅在网关自身代码变更时重启；为研究数据桥补齐重启前排空，将启动就绪超时从 120 秒放宽至 180 秒，并将慢速远端转写对账移至端口监听后异步执行。 | 保持单实例独占锁语义与渠道长连接稳定，消除研究数据桥启动 125 秒触发整次部署回退的问题。 |
@@ -135,8 +135,8 @@ flowchart LR
 | `backend` | 工作区 HTML（超文本标记语言）导出 PDF（便携式文档格式） | `src/server/services/pdf_render.py:255-320` → `src/server/services/headless_browser.py:631-776` | `playwright==1.58.0`（Playwright 浏览器自动化库，`pyproject.toml:63`） | `headless=True`（无界面模式）；`_oom_first()`（`headless_browser.py:640-702`）显式调用 `--only-shell` 定位并启动 **`chromium-headless-shell`** |
 | `backend` | `ShowWidget`（对话内嵌交互式小组件）服务端渲染与截图 | `src/server/services/widget_render.py:73-79, 133` → `headless_browser.py` | `playwright==1.58.0` | 复用 `headless_browser.py` 单例，启动 **`chromium-headless-shell`** |
 | `backend` | 渠道消息图表快照渲染 | `src/dalton/channel_chart_snapshots.py:1252-1368` → `libs/chartkit/chartkit/_renderer.py:498-525` | `playwright==1.58.0`（`sync_api`） | `pw.chromium.launch(...)` 默认 `headless=True`；Playwright 1.58 驱动在 `headless=True` 时固定解析到 **`chromium-headless-shell`** |
-| `crawler`（共用后端镜像，`docker-compose.dalton.yml:99`） | Scrapling（网页抓取库）第 2 层动态网页抓取（`AsyncDynamicSession`） | `src/tools/web/inhouse/scrapling_crawler.py:6` → `mcp_servers/_browser.py:87-95` | `playwright==1.58.0`（由 `scrapling[fetchers]==0.4.7` 调起） | 固定传 `headless=True`（`_browser.py:91`），驱动解析启动 **`chromium-headless-shell`** |
-| `crawler`（共用后端镜像） | Scrapling 第 3 层反爬抓取（`AsyncStealthySession`） | `src/tools/web/inhouse/scrapling_crawler.py:7` → `mcp_servers/_browser.py:97-101` | `patchright==1.58.2`（反检测版 Playwright 驱动，`scrapling[fetchers]==0.4.7` 子依赖） | 固定传 `headless=True`（`_browser.py:100`），Patchright 1.58.2 驱动同样在 `headless=True` 时解析启动 **`chromium-headless-shell`** |
+| `crawler`（共用后端镜像，`docker-compose.dalton.yml:99`） | Scrapling（网页抓取库）第 2 层动态网页抓取（`AsyncDynamicSession`） | `src/tools/web/inhouse/scrapling_crawler.py:6` → `mcp_servers/_browser.py:87-95` | `playwright==1.58.0`（由 `scrapling[fetchers]==0.4.7` 调起） | Scrapling 0.4.7 默认写入 `channel: "chromium"`，Playwright 1.58 据此解析并启动**完整版 `chromium`**（仅装 `--only-shell` 会启动失败） |
+| `crawler`（共用后端镜像） | Scrapling 第 3 层反爬抓取（`AsyncStealthySession`） | `src/tools/web/inhouse/scrapling_crawler.py:7` → `mcp_servers/_browser.py:97-101` | `patchright==1.58.2`（反检测版 Playwright 驱动，`scrapling[fetchers]==0.4.7` 子依赖） | 同上，Scrapling 传入 `channel: "chromium"`，Patchright 1.58.2 解析并启动**完整版 `chromium`** |
 
 > **核实说明**：`docker-compose.dalton.yml:81` 与 `deploy/Dockerfile.dev:122` 注释中提到的 `Camoufox`（基于 Firefox 的反爬浏览器）仅存在于沙箱镜像 `Dockerfile.sandbox:145,157` 所装的 `scrapling[all]==0.4.15` 中；后端 `pyproject.toml:57` 锁定 `scrapling[fetchers]==0.4.7`，仅安装 `playwright` 与 `patchright` 两套 Chromium 驱动，而 `Dockerfile.dalton:118-119` 默认同时下载了**完整桌面 GUI（图形用户界面）版 `chromium-1208`** 和**无界面专用版 `chromium_headless_shell-1208`** 两套浏览器二进制。
 
@@ -147,7 +147,7 @@ flowchart LR
 | 序号 | 裁剪项与现状位置 | 具体改法 | 预估减重 | 风险评估与防控办法 |
 |---|---|---|---|---|
 | **1** | **`uv` 下载解压缓存与 `apt` 包列表残留**（`scripts/dalton/Dockerfile.dalton:50-102, 118-120`） | 为 `uv pip install` 与 `uv sync` 增加 `--no-cache` 参数，并在浏览器安装层末尾追加 `&& rm -rf /var/lib/apt/lists/* /root/.cache/uv` 清理安装期临时索引与包缓存。 | **约 600 MB – 1.0 GB** | **极低风险**：运行期容器直接读取已安装就绪的 `/app/.venv` 环境。 |
-| **2** | **未被调用的完整桌面版 `chromium-1208`**（`scripts/dalton/Dockerfile.dalton:118-119`） | 将 `patchright install --with-deps chromium` 与 `scrapling install`（内部执行安装完整版的 `playwright install chromium`）改为：`uv run patchright install --with-deps --only-shell chromium` + `uv run playwright install --only-shell chromium` + 更新 `tld` 顶级域名后缀表并创建 `.scrapling_dependencies_installed` 标记文件。若未来 `playwright` 与 `patchright` 修订号错开，更可省去两份完整桌面版下载。 | **约 450 MB**（若修订号错开则省 **900 MB**） | **低风险**：上表全部 5 条服务端路径均固定 `headless=True` 并运行 `chromium-headless-shell`；保留构建参数 `ARG INSTALL_FULL_CHROMIUM=false`，在构建机实测 `crawler` 第 2/3 层抓取与图表快照通过后合入，遇兼容需要可传参一键恢复。 |
+| **2** | **（保留参数、默认不裁）完整版 `chromium-1208` 切换为 `--only-shell`**（`scripts/dalton/Dockerfile.dalton:106-129`） | 因 Scrapling 0.4.7 对第 2、3 层爬虫固定传 `channel: "chromium"`，默认继续安装完整 Chromium（`ARG INSTALL_FULL_CHROMIUM=true`）；仅在显式传 `--build-arg INSTALL_FULL_CHROMIUM=false` 时改为 `patchright/playwright install --with-deps --only-shell chromium` 与更新 `tld` 标记文件。 | 启用 `false` 后可再省 **约 450 MB** | **零风险（默认保持完整版）**：待后续在业务/Scrapling 侧去掉 `channel: "chromium"` 后再切换默认。 |
 | **3** | **编译工具链隔离（保持 `Dockerfile.dalton` 精简运行层现状）** | 上游 `deploy/Dockerfile.backend:50-51` 在运行镜像中安装了 C/C++ 编译工具链（`build-essential`，含 `gcc`/`g++`/`make` 等约 220 MB）；而 `scripts/dalton/Dockerfile.dalton:24-28` 已保持只装运行库。后续若引入需编译的 C 扩展源码包，统一在独立构建阶段（builder）编译 `/app/.venv` 后复制到运行阶段，使运行镜像始终只保留运行期库文件。 | **保持已省的 ~220 MB** | **零风险**：当前 `uv.lock` 在 `linux/aarch64` 下全部命中预编译二进制包（wheel）。 |
 | **4** | **（可选后续）沙箱镜像双份浏览器缓存去重**（`Dockerfile.sandbox:34, 183-185`） | 沙箱镜像独立于日常后端发布，但 `:183-185` 执行 `cp -r /root/.cache/camoufox /home/workspace/.cache/camoufox` 使同一份 Camoufox 在镜像层存了两遍。下次手工重建沙箱镜像时改为安装至 `/usr/local/share/camoufox` 全局只读目录并配环境变量。 | 沙箱镜像减重 **约 300–500 MB** | **低风险**：沙箱内保留 `build-essential`（`:34`）供分析代码按需编译安装 Python 包，仅合并重复浏览器目录。 |
 | **保持共用** | **`backend` 与 `crawler` 继续共用同一镜像** | 保持 `docker-compose.dalton.yml:99` 共用 `dalton-langalpha-backend` 镜像：同一宿主机 Docker 自动复用底层镜像层，单镜像只需一次远程传输与一套回退状态机；`backend` 已通过 `agent_config.dalton.yaml:121`（`browser_service_url: http://crawler:8100`）将爬虫浏览器调用全部路由至独立 `crawler` 容器，运行期内存天然隔离。 | — | 保持单镜像架构最简洁稳妥。 |
@@ -327,7 +327,7 @@ flowchart TB
 - **改动文件范围**：
   - `scripts/dalton/ops/prod/remote_build.sh`（新增）：远程构建机预检、干净代码树同步、白名单公开 `VITE_*` 提取、远程构建后端候选镜像/前端包/网关包、`zstd + rsync --partial` 断点续传拉回外置盘、文件 SHA-256 与镜像 ID 核验；
   - `scripts/dalton/ops/prod/deploy_main.sh`：接入远程构建流程，新增 `--local-build` 后备参数，合入有界排空调用（默认 15 分钟）与 `--wait-full-idle` 开关；
-  - `scripts/dalton/Dockerfile.dalton`：`uv` 安装加 `--no-cache`，浏览器改为 `--only-shell`（配 `ARG INSTALL_FULL_CHROMIUM=false` 开关），清理 `apt` 列表，补齐 `widget-render` 静态页；
+  - `scripts/dalton/Dockerfile.dalton`：`uv` 安装加 `--no-cache`，清理 `apt` 列表与 `uv` 缓存；浏览器默认继续安装完整 Chromium（保留 `ARG INSTALL_FULL_CHROMIUM=true`，显式传 `false` 才仅装 `--only-shell`）；`widget-render` 静态页**后续再做**（本轮不补，组件截图仍从检出目录取页面）；
   - 数据库迁移版本 `src/dalton/migrations/versions/d066_backend_drain.py`、`src/server/database/backend_drain.py`、`src/server/ops/drain.py` 及各任务领取点钩子（合入开发分支 lane 142 核心排空底座，移除 `dalton_drain_deferred_triggers`，修完第 4.2 节的高 3/4/5 及中小项）；
   - `scripts/standalone/upgrade.sh` 与共用镜像校验辅助函数：合入有界排空与预构建镜像包校验；
   - `docs/dalton/features/deployment-credentials.md`、`docs/dalton/OPERATIONS.md`、`scripts/dalton/dalton_paths.txt`、`scripts/dalton/check_hooks.sh` 及对应单测/集成测试。
@@ -338,7 +338,7 @@ flowchart TB
   4. 执行 `ruff`、`check_hooks.sh --strict`、单测及真实 PostgreSQL 排空并发集成测试，随后上线生产完成一次真实发布，观察生产机部署全程内存余量。
 - **回退办法**：
   - 需在生产机本地构建时加 `--local-build`；
-  - 浏览器需安装完整桌面版时传 `--build-arg INSTALL_FULL_CHROMIUM=true`；
+  - 仅装无头 shell 试验瘦身时可显式传 `--build-arg INSTALL_FULL_CHROMIUM=false`（默认 `true` 安装完整 Chromium）；
   - 排空等待需走全空闲等待时传 `--wait-full-idle`。
 
 ### 第二阶段：两份后端（`blue`/`green`）零中断轮换 + 独立 `migrate` 服务 + 边缘双端口热切

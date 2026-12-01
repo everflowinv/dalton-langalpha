@@ -43,6 +43,9 @@ def _setup_remote_build_harness(
     ssh_unreachable: bool = False,
     corrupt_backend_archive: bool = False,
     wrong_loaded_image_id: bool = False,
+    remote_docker_info_platform: str = "linux/aarch64",
+    remote_image_platform: str = "linux/arm64",
+    extra_dotenv_lines: list[str] | None = None,
 ) -> dict[str, Path | str]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -104,27 +107,30 @@ echo 'OK: Production bundle'
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "initial"], check=True)
     head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
-    # Production .env with BOTH whitelisted public vars and server secrets.
-    (repo / ".env").write_text(
-        "\n".join(
-            [
-                "APP_ENV=dalton",
-                "BRAND_NAME=Everflow",
-                "VITE_DALTON_AUTH=supabase",
-                "SUPABASE_URL=https://example.supabase.co",
-                "SUPABASE_PUBLISHABLE_KEY=sb_publishable_public_123",
-                "DOCS_SITE_ORIGIN=https://everflow.example.com",
-                "VITE_SENTRY_DSN=https://pub@sentry.example.com/1",
-                "SENTRY_AUTH_TOKEN=secret_sentry_token_must_not_leak",
-                "SUPABASE_SECRET_KEY=secret_supabase_service_role_must_not_leak",
-                "INTERNAL_SERVICE_TOKEN=secret_internal_token_must_not_leak",
-                "BYOK_ENCRYPTION_KEY=secret_byok_key_must_not_leak",
-                "DB_PASSWORD=secret_db_password_must_not_leak",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    # Production .env with public VITE_* vars (including ones not named in the non-VITE whitelist),
+    # whitelisted non-VITE vars, and server secrets (including a server-side ${...} interpolation).
+    dotenv_lines = [
+        "APP_ENV=dalton",
+        "BRAND_NAME=Everflow",
+        "VITE_DALTON_AUTH=supabase",
+        "SUPABASE_URL=https://example.supabase.co",
+        "SUPABASE_PUBLISHABLE_KEY=sb_publishable_public_123",
+        "DOCS_SITE_ORIGIN=https://everflow.example.com",
+        "VITE_SENTRY_DSN=https://pub@sentry.example.com/1",
+        "VITE_DALTON_MODE=prod",
+        "VITE_PLATFORM_URL=https://platform.example.com",
+        "VITE_APP_ENTRY_PATH=/app",
+        "VITE_AUTH_USER_ID=public-user-hint",
+        "SENTRY_AUTH_TOKEN=secret_sentry_token_must_not_leak",
+        "SUPABASE_SECRET_KEY=secret_supabase_service_role_must_not_leak",
+        "INTERNAL_SERVICE_TOKEN=secret_internal_token_must_not_leak",
+        "BYOK_ENCRYPTION_KEY=secret_byok_key_must_not_leak",
+        "DB_PASSWORD=secret_db_password_must_not_leak",
+        "REDIS_URL=redis://:${DB_PASSWORD}@redis:6379/0",
+    ]
+    if extra_dotenv_lines:
+        dotenv_lines.extend(extra_dotenv_lines)
+    (repo / ".env").write_text("\n".join(dotenv_lines) + "\n", encoding="utf-8")
 
     remote_home = tmp_path / "remote_home"
     remote_home.mkdir()
@@ -176,16 +182,24 @@ with open({str(remote_docker_log)!r}, "a", encoding="utf-8") as fh:
         "argv": argv,
         "env": {{
             k: os.environ.get(k)
-            for k in ("BUILD_GIT_SHA", "BUILD_GIT_DIRTY", "DOCKER_DEFAULT_PLATFORM", "DALTON_PYPI_MIRROR", "INSTALL_FULL_CHROMIUM")
+            for k in (
+                "BUILD_GIT_SHA",
+                "BUILD_GIT_DIRTY",
+                "DOCKER_DEFAULT_PLATFORM",
+                "DALTON_PYPI_MIRROR",
+                "INSTALL_FULL_CHROMIUM",
+                "INSTALL_OBSERVABILITY",
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+            )
         }},
     }}) + "\\n")
 if argv[:1] == ["info"]:
-    print("linux/arm64")
+    print({remote_docker_info_platform!r})
     sys.exit(0)
 if argv[:2] == ["image", "inspect"]:
     fmt = argv[argv.index("--format") + 1] if "--format" in argv else ""
     if "Architecture" in fmt:
-        print("linux/arm64")
+        print({remote_image_platform!r})
     else:
         print({expected_image_id!r})
     sys.exit(0)
@@ -318,12 +332,18 @@ def _read_jsonl(path: Path) -> list[dict[str, object]]:
 
 
 def test_remote_build_happy_path_backend_frontend_gateway_and_vite_whitelist(tmp_path: Path) -> None:
-    ctx = _setup_remote_build_harness(tmp_path)
+    # Daemon reports linux/aarch64 (Colima on Apple Silicon) while built image reports linux/arm64.
+    ctx = _setup_remote_build_harness(
+        tmp_path,
+        remote_docker_info_platform="linux/aarch64",
+        remote_image_platform="linux/arm64",
+    )
     repo = Path(ctx["repo"])
     head_sha = str(ctx["head_sha"])
     fe_out = repo / "web/releases/rel-remote-1"
     gw_out = repo / "integrations/dalton-channel-gateway/.deploy-releases/gw-remote-1"
     tag = f"dalton-langalpha-backend:candidate-{head_sha[:12]}"
+    remote_build_dir = str(Path(ctx["remote_home"]) / "dalton-remote-build")
 
     env = os.environ.copy()
     env.update(
@@ -331,7 +351,7 @@ def test_remote_build_happy_path_backend_frontend_gateway_and_vite_whitelist(tmp
             "PATH": f"{ctx['local_bin']}:/usr/bin:/bin",
             "DALTON_REPO_ROOT": str(repo),
             "DALTON_REMOTE_BUILD_HOST": "fake-m4-builder",
-            "DALTON_REMOTE_BUILD_DIR": "~/dalton-remote-build",
+            "DALTON_REMOTE_BUILD_DIR": remote_build_dir,
             "DALTON_REMOTE_STAGING_DIR": str(ctx["staging_dir"]),
         }
     )
@@ -356,7 +376,7 @@ def test_remote_build_happy_path_backend_frontend_gateway_and_vite_whitelist(tmp
     )
     assert res.returncode == 0, res.stdout + res.stderr
 
-    # Remote docker build received clean git SHA + DIRTY=false + linux/arm64.
+    # Remote docker build received clean git SHA + DIRTY=false + linux/arm64 + INSTALL_OBSERVABILITY=false.
     remote_docker = _read_jsonl(Path(ctx["remote_docker_log"]))
     compose_builds = [c for c in remote_docker if c["argv"][:1] == ["compose"]]
     assert len(compose_builds) == 1
@@ -364,6 +384,7 @@ def test_remote_build_happy_path_backend_frontend_gateway_and_vite_whitelist(tmp
     assert build_env["BUILD_GIT_SHA"] == head_sha[:8]
     assert build_env["BUILD_GIT_DIRTY"] == "false"
     assert build_env["DOCKER_DEFAULT_PLATFORM"] == "linux/arm64"
+    assert build_env["INSTALL_OBSERVABILITY"] == "false"
 
     # rsync used --partial.
     rsync_calls = _read_jsonl(Path(ctx["rsync_log"]))
@@ -384,7 +405,7 @@ def test_remote_build_happy_path_backend_frontend_gateway_and_vite_whitelist(tmp
     assert (gw_out / "dist/index.mjs").is_file()
     assert (gw_out / "node_modules").is_dir()
 
-    # Only whitelisted public vars reached the remote builder; secrets stayed on prod.
+    # All VITE_* vars and whitelisted non-VITE vars reached the remote builder; secrets stayed on prod.
     sent_env = Path(ctx["captured_remote_env"]).read_text(encoding="utf-8")
     for expected_key in (
         "APP_ENV='dalton'",
@@ -394,6 +415,10 @@ def test_remote_build_happy_path_backend_frontend_gateway_and_vite_whitelist(tmp
         "SUPABASE_PUBLISHABLE_KEY='sb_publishable_public_123'",
         "DOCS_SITE_ORIGIN='https://everflow.example.com'",
         "VITE_SENTRY_DSN='https://pub@sentry.example.com/1'",
+        "VITE_DALTON_MODE='prod'",
+        "VITE_PLATFORM_URL='https://platform.example.com'",
+        "VITE_APP_ENTRY_PATH='/app'",
+        "VITE_AUTH_USER_ID='public-user-hint'",
     ):
         assert expected_key in sent_env
     for secret in (
@@ -405,8 +430,200 @@ def test_remote_build_happy_path_backend_frontend_gateway_and_vite_whitelist(tmp
         "secret_internal_token",
         "BYOK_ENCRYPTION_KEY",
         "DB_PASSWORD",
+        "REDIS_URL",
     ):
         assert secret not in sent_env
+
+
+def test_remote_build_rejects_daemon_platform_mismatch(tmp_path: Path) -> None:
+    ctx = _setup_remote_build_harness(
+        tmp_path,
+        remote_docker_info_platform="linux/x86_64",
+        remote_image_platform="linux/arm64",
+    )
+    repo = Path(ctx["repo"])
+    head_sha = str(ctx["head_sha"])
+    tag = f"dalton-langalpha-backend:candidate-{head_sha[:12]}"
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{ctx['local_bin']}:/usr/bin:/bin",
+            "DALTON_REPO_ROOT": str(repo),
+            "DALTON_REMOTE_BUILD_HOST": "fake-x86-builder",
+            "DALTON_REMOTE_BUILD_DIR": str(Path(ctx["remote_home"]) / "dalton-remote-build"),
+            "DALTON_REMOTE_STAGING_DIR": str(ctx["staging_dir"]),
+        }
+    )
+
+    res = subprocess.run(
+        [
+            "bash",
+            str(repo / "scripts/dalton/ops/prod/remote_build.sh"),
+            "--commit",
+            head_sha,
+            "--backend-tag",
+            tag,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "Docker 平台不匹配" in res.stderr
+    assert "可用 --local-build 在本机构建" in res.stderr
+    assert _read_jsonl(Path(ctx["rsync_log"])) == []
+    assert _read_jsonl(Path(ctx["local_docker_log"])) == []
+
+
+def test_remote_build_rejects_tilde_or_relative_remote_build_dir(tmp_path: Path) -> None:
+    ctx = _setup_remote_build_harness(tmp_path)
+    repo = Path(ctx["repo"])
+    head_sha = str(ctx["head_sha"])
+    tag = f"dalton-langalpha-backend:candidate-{head_sha[:12]}"
+
+    for bad_dir in ("~/dalton-remote-build", "dalton-remote-build"):
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{ctx['local_bin']}:/usr/bin:/bin",
+                "DALTON_REPO_ROOT": str(repo),
+                "DALTON_REMOTE_BUILD_HOST": "fake-m4-builder",
+                "DALTON_REMOTE_BUILD_DIR": bad_dir,
+                "DALTON_REMOTE_STAGING_DIR": str(ctx["staging_dir"]),
+            }
+        )
+        res = subprocess.run(
+            [
+                "bash",
+                str(repo / "scripts/dalton/ops/prod/remote_build.sh"),
+                "--commit",
+                head_sha,
+                "--backend-tag",
+                tag,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, bad_dir
+        assert "绝对路径" in res.stderr
+        assert "可用 --local-build 在本机构建" in res.stderr
+    assert _read_jsonl(Path(ctx["ssh_log"])) == []
+
+
+def test_remote_build_rejects_env_var_expansion_and_never_sends_secret(tmp_path: Path) -> None:
+    fake_secret = "FAKE_SECRET_MUST_NEVER_BE_SENT_998877"
+    for label, bad_line in (
+        ("vite_braced_ref", "VITE_API_BASE_URL=${FAKE_PROD_SECRET}"),
+        ("whitelisted_braced_ref", 'DOCS_SITE_ORIGIN="https://${FAKE_PROD_SECRET}.example.com"'),
+        ("cmd_substitution", "VITE_CUSTOM_TAG=$(echo leaked)"),
+    ):
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        ctx = _setup_remote_build_harness(
+            case_dir,
+            extra_dotenv_lines=[f"FAKE_PROD_SECRET={fake_secret}", bad_line],
+        )
+        repo = Path(ctx["repo"])
+        head_sha = str(ctx["head_sha"])
+        fe_out = repo / "web/releases/rel-reject"
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{ctx['local_bin']}:/usr/bin:/bin",
+                "DALTON_REPO_ROOT": str(repo),
+                "DALTON_REMOTE_BUILD_HOST": "fake-m4-builder",
+                "DALTON_REMOTE_BUILD_DIR": str(Path(ctx["remote_home"]) / "dalton-remote-build"),
+                "DALTON_REMOTE_STAGING_DIR": str(ctx["staging_dir"]),
+            }
+        )
+
+        res = subprocess.run(
+            [
+                "bash",
+                str(repo / "scripts/dalton/ops/prod/remote_build.sh"),
+                "--commit",
+                head_sha,
+                "--frontend-out-dir",
+                str(fe_out),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, label
+        assert "不支持变量展开" in res.stderr
+        assert fake_secret not in res.stdout
+        assert fake_secret not in res.stderr
+        assert not Path(ctx["captured_remote_env"]).exists()
+        assert _read_jsonl(Path(ctx["ssh_log"])) == []
+
+
+def test_remote_build_resolves_install_observability_boolean_on_prod(tmp_path: Path) -> None:
+    secret_otel_endpoint = "http://otel-internal-secret.prod.local:4318"
+    cases = [
+        ("otel_enables_observability", [f"OTEL_EXPORTER_OTLP_ENDPOINT={secret_otel_endpoint}"], "true"),
+        (
+            "explicit_false_overrides_otel",
+            ["INSTALL_OBSERVABILITY=false", f"OTEL_EXPORTER_OTLP_ENDPOINT={secret_otel_endpoint}"],
+            "false",
+        ),
+        ("explicit_true", ["INSTALL_OBSERVABILITY=true"], "true"),
+        ("default_false", [], "false"),
+    ]
+    for label, extra_lines, expected_bool in cases:
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        ctx = _setup_remote_build_harness(case_dir, extra_dotenv_lines=extra_lines)
+        repo = Path(ctx["repo"])
+        head_sha = str(ctx["head_sha"])
+        tag = f"dalton-langalpha-backend:candidate-{head_sha[:12]}"
+
+        env = os.environ.copy()
+        env.pop("INSTALL_OBSERVABILITY", None)
+        env.pop("OTEL_EXPORTER_OTLP_ENDPOINT", None)
+        env.update(
+            {
+                "PATH": f"{ctx['local_bin']}:/usr/bin:/bin",
+                "DALTON_REPO_ROOT": str(repo),
+                "DALTON_REMOTE_BUILD_HOST": "fake-m4-builder",
+                "DALTON_REMOTE_BUILD_DIR": str(Path(ctx["remote_home"]) / "dalton-remote-build"),
+                "DALTON_REMOTE_STAGING_DIR": str(ctx["staging_dir"]),
+            }
+        )
+
+        res = subprocess.run(
+            [
+                "bash",
+                str(repo / "scripts/dalton/ops/prod/remote_build.sh"),
+                "--commit",
+                head_sha,
+                "--backend-tag",
+                tag,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"{label}: {res.stdout}\n{res.stderr}"
+        remote_docker = _read_jsonl(Path(ctx["remote_docker_log"]))
+        compose_builds = [c for c in remote_docker if c["argv"][:1] == ["compose"]]
+        assert len(compose_builds) == 1, label
+        argv = compose_builds[0]["argv"]
+        build_env = compose_builds[0]["env"]
+        assert build_env["INSTALL_OBSERVABILITY"] == expected_bool, label
+        assert build_env["OTEL_EXPORTER_OTLP_ENDPOINT"] is None, label
+        assert any(
+            argv[i] == "--build-arg" and argv[i + 1] == f"INSTALL_OBSERVABILITY={expected_bool}"
+            for i in range(len(argv) - 1)
+        ), f"{label}: {argv}"
+        assert secret_otel_endpoint not in json.dumps(compose_builds[0]), label
 
 
 def test_remote_build_aborts_when_remote_host_unreachable(tmp_path: Path) -> None:
@@ -422,7 +639,7 @@ def test_remote_build_aborts_when_remote_host_unreachable(tmp_path: Path) -> Non
             "PATH": f"{ctx['local_bin']}:/usr/bin:/bin",
             "DALTON_REPO_ROOT": str(repo),
             "DALTON_REMOTE_BUILD_HOST": "unreachable-builder",
-            "DALTON_REMOTE_BUILD_DIR": "~/dalton-remote-build",
+            "DALTON_REMOTE_BUILD_DIR": str(Path(ctx["remote_home"]) / "dalton-remote-build"),
             "DALTON_REMOTE_STAGING_DIR": str(ctx["staging_dir"]),
         }
     )
@@ -462,7 +679,7 @@ def test_remote_build_aborts_without_docker_load_on_sha256_mismatch(tmp_path: Pa
             "PATH": f"{ctx['local_bin']}:/usr/bin:/bin",
             "DALTON_REPO_ROOT": str(repo),
             "DALTON_REMOTE_BUILD_HOST": "fake-m4-builder",
-            "DALTON_REMOTE_BUILD_DIR": "~/dalton-remote-build",
+            "DALTON_REMOTE_BUILD_DIR": str(Path(ctx["remote_home"]) / "dalton-remote-build"),
             "DALTON_REMOTE_STAGING_DIR": str(ctx["staging_dir"]),
         }
     )
@@ -499,7 +716,7 @@ def test_remote_build_aborts_on_image_id_mismatch_and_skips_import_check(tmp_pat
             "PATH": f"{ctx['local_bin']}:/usr/bin:/bin",
             "DALTON_REPO_ROOT": str(repo),
             "DALTON_REMOTE_BUILD_HOST": "fake-m4-builder",
-            "DALTON_REMOTE_BUILD_DIR": "~/dalton-remote-build",
+            "DALTON_REMOTE_BUILD_DIR": str(Path(ctx["remote_home"]) / "dalton-remote-build"),
             "DALTON_REMOTE_STAGING_DIR": str(ctx["staging_dir"]),
         }
     )
@@ -562,12 +779,18 @@ def _write_fake_remote_build_script(
     calls_file: Path,
     images_file: Path,
     fail: bool = False,
+    head_record_file: Path | None = None,
+    sleep_seconds: float = 0.0,
 ) -> None:
+    head_snippet = ""
+    if head_record_file is not None:
+        head_snippet = f'git -C "${{DALTON_REPO_ROOT:-.}}" rev-parse HEAD >> "{head_record_file}"\n'
+    sleep_snippet = f"/bin/sleep {sleep_seconds}\n" if sleep_seconds > 0 else ""
     path.write_text(
         f"""#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "{calls_file}"
-if [ "{1 if fail else 0}" = "1" ]; then
+{head_snippet}{sleep_snippet}if [ "{1 if fail else 0}" = "1" ]; then
   echo "ERROR: simulated remote builder unreachable" >&2
   exit 1
 fi
@@ -611,11 +834,13 @@ def test_deploy_main_default_uses_remote_build_only_for_needed_artifacts(tmp_pat
     case_a.mkdir()
     ctx_a = _setup_image_deploy_env(case_a, change_files={"web/src/App.tsx": "export const x = 2;\n"})
     calls_a = case_a / "remote_calls.txt"
+    head_during_remote_a = case_a / "head_during_remote.txt"
     fake_remote_a = case_a / "fake_remote_build.sh"
     _write_fake_remote_build_script(
         fake_remote_a,
         calls_file=calls_a,
         images_file=case_a / "docker_images.list",
+        head_record_file=head_during_remote_a,
     )
     res_a = subprocess.run(
         ["bash", str(Path(ctx_a["repo"]) / "scripts/dalton/ops/prod/deploy_main.sh")],
@@ -626,7 +851,10 @@ def test_deploy_main_default_uses_remote_build_only_for_needed_artifacts(tmp_pat
     )
     assert res_a.returncode == 0, res_a.stdout + res_a.stderr
     assert "image_rebuilt=0" in res_a.stdout
+    # Remote build executed BEFORE fast-forwarding production checkout!
+    assert head_during_remote_a.read_text(encoding="utf-8").strip() == ctx_a["v1"]
     recorded_a = calls_a.read_text(encoding="utf-8")
+    assert f"--commit {ctx_a['v2']}" in recorded_a
     assert "--frontend-out-dir" in recorded_a
     assert "--backend-tag" not in recorded_a
     assert "--gateway-out-dir" not in recorded_a
@@ -642,11 +870,13 @@ def test_deploy_main_default_uses_remote_build_only_for_needed_artifacts(tmp_pat
         change_files={"pyproject.toml": '[project]\nname = "dalton"\nversion = "1.2.0"\n'},
     )
     calls_b = case_b / "remote_calls.txt"
+    head_during_remote_b = case_b / "head_during_remote.txt"
     fake_remote_b = case_b / "fake_remote_build.sh"
     _write_fake_remote_build_script(
         fake_remote_b,
         calls_file=calls_b,
         images_file=case_b / "docker_images.list",
+        head_record_file=head_during_remote_b,
     )
     res_b = subprocess.run(
         ["bash", str(Path(ctx_b["repo"]) / "scripts/dalton/ops/prod/deploy_main.sh")],
@@ -657,7 +887,9 @@ def test_deploy_main_default_uses_remote_build_only_for_needed_artifacts(tmp_pat
     )
     assert res_b.returncode == 0, res_b.stdout + res_b.stderr
     assert "image_rebuilt=1" in res_b.stdout
+    assert head_during_remote_b.read_text(encoding="utf-8").strip() == ctx_b["v1"]
     recorded_b = calls_b.read_text(encoding="utf-8")
+    assert f"--commit {ctx_b['v2']}" in recorded_b
     assert "--backend-tag" in recorded_b
     assert "--skip-import-check" in recorded_b
     assert "--frontend-out-dir" in recorded_b
@@ -667,37 +899,143 @@ def test_deploy_main_default_uses_remote_build_only_for_needed_artifacts(tmp_pat
     assert any(e.startswith("docker:compose_run:") for e in events_b)
 
 
-def test_deploy_main_default_aborts_on_remote_build_failure_and_hints_local_build(tmp_path: Path) -> None:
+def test_deploy_main_default_aborts_before_ff_on_remote_build_failure_and_hints_local_build(
+    tmp_path: Path,
+) -> None:
+    # Case 1: image rebuild inputs changed + remote build fails before fast-forward.
+    case_img = tmp_path / "fail_image"
+    case_img.mkdir()
     ctx = _setup_image_deploy_env(
-        tmp_path,
+        case_img,
         change_files={"pyproject.toml": '[project]\nname = "dalton"\nversion = "1.3.0"\n'},
     )
-    calls_file = tmp_path / "remote_calls.txt"
-    fake_remote = tmp_path / "fake_remote_fail.sh"
+    calls_file = case_img / "remote_calls.txt"
+    head_record = case_img / "head_during_remote.txt"
+    fake_remote = case_img / "fake_remote_fail.sh"
     _write_fake_remote_build_script(
         fake_remote,
         calls_file=calls_file,
-        images_file=tmp_path / "docker_images.list",
+        images_file=case_img / "docker_images.list",
         fail=True,
+        head_record_file=head_record,
     )
 
     repo = Path(ctx["repo"])
     res = subprocess.run(
         ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh")],
-        env=_deploy_env_dict(ctx, tmp_path, {"DALTON_REMOTE_BUILD_SCRIPT": str(fake_remote)}),
+        env=_deploy_env_dict(ctx, case_img, {"DALTON_REMOTE_BUILD_SCRIPT": str(fake_remote)}),
         capture_output=True,
         text=True,
         check=False,
     )
     assert res.returncode != 0
     assert "可用 --local-build 在本机构建" in res.stderr
-    # Code reverted to v1, containers never restarted/recreated, current frontend symlink untouched.
+    assert head_record.read_text(encoding="utf-8").strip() == ctx["v1"]
     assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == ctx["v1"]
+    assert "AUTO-REVERT ABORTED" not in res.stdout
     assert os.readlink(repo / "web/releases/current") == "v1-initial"
     assert not Path(ctx["pending_state_file"]).exists()
     events = Path(ctx["events_trace"]).read_text(encoding="utf-8").splitlines()
     assert not any(e.startswith("docker:restart:") or e.startswith("docker:compose_up:") for e in events)
     assert not any(e.startswith("docker:compose_build:") for e in events)
+
+    # Case 2: migrating deploy WITHOUT image rebuild + remote build fails -> checkout STILL stays at v1
+    # (never fast-forwarded, so migration protection never leaves working tree stranded at TARGET).
+    case_mig = tmp_path / "fail_migrating"
+    case_mig.mkdir()
+    ctx_m = _setup_image_deploy_env(
+        case_mig,
+        change_files={"web/src/App.tsx": "export const y = 3;\n"},
+        with_migration_change=True,
+    )
+    calls_m = case_mig / "remote_calls.txt"
+    head_m = case_mig / "head_during_remote.txt"
+    fake_remote_m = case_mig / "fake_remote_fail_mig.sh"
+    _write_fake_remote_build_script(
+        fake_remote_m,
+        calls_file=calls_m,
+        images_file=case_mig / "docker_images.list",
+        fail=True,
+        head_record_file=head_m,
+    )
+    repo_m = Path(ctx_m["repo"])
+    res_m = subprocess.run(
+        ["bash", str(repo_m / "scripts/dalton/ops/prod/deploy_main.sh")],
+        env=_deploy_env_dict(ctx_m, case_mig, {"DALTON_REMOTE_BUILD_SCRIPT": str(fake_remote_m)}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_m.returncode != 0
+    assert "可用 --local-build 在本机构建" in res_m.stderr
+    assert head_m.read_text(encoding="utf-8").strip() == ctx_m["v1"]
+    assert subprocess.check_output(["git", "-C", str(repo_m), "rev-parse", "HEAD"], text=True).strip() == ctx_m["v1"]
+    assert "AUTO-REVERT ABORTED" not in res_m.stdout
+    assert os.readlink(repo_m / "web/releases/current") == "v1-initial"
+    events_m = Path(ctx_m["events_trace"]).read_text(encoding="utf-8").splitlines()
+    assert not any(e.startswith("docker:restart:") or e.startswith("docker:compose_up:") for e in events_m)
+
+
+def test_deploy_main_remote_build_uses_dedicated_timeout(tmp_path: Path) -> None:
+    # Case A: DALTON_BACKEND_IMAGE_BUILD_TIMEOUT=1 does NOT cut off a 2s remote build when
+    # DALTON_REMOTE_BUILD_TIMEOUT=30.
+    case_ok = tmp_path / "timeout_independent"
+    case_ok.mkdir()
+    ctx_ok = _setup_image_deploy_env(case_ok, change_files={"web/src/App.tsx": "export const z = 1;\n"})
+    fake_ok = case_ok / "fake_remote_slow_ok.sh"
+    _write_fake_remote_build_script(
+        fake_ok,
+        calls_file=case_ok / "remote_calls.txt",
+        images_file=case_ok / "docker_images.list",
+        sleep_seconds=2.0,
+    )
+    res_ok = subprocess.run(
+        ["bash", str(Path(ctx_ok["repo"]) / "scripts/dalton/ops/prod/deploy_main.sh")],
+        env=_deploy_env_dict(
+            ctx_ok,
+            case_ok,
+            {
+                "DALTON_REMOTE_BUILD_SCRIPT": str(fake_ok),
+                "DALTON_BACKEND_IMAGE_BUILD_TIMEOUT": "1",
+                "DALTON_REMOTE_BUILD_TIMEOUT": "30",
+            },
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+
+    # Case B: DALTON_REMOTE_BUILD_TIMEOUT=1 times out a stuck remote build before fast-forward.
+    case_to = tmp_path / "timeout_exceeded"
+    case_to.mkdir()
+    ctx_to = _setup_image_deploy_env(case_to, change_files={"web/src/App.tsx": "export const z = 2;\n"})
+    fake_to = case_to / "fake_remote_hang.sh"
+    _write_fake_remote_build_script(
+        fake_to,
+        calls_file=case_to / "remote_calls.txt",
+        images_file=case_to / "docker_images.list",
+        sleep_seconds=10.0,
+    )
+    repo_to = Path(ctx_to["repo"])
+    res_to = subprocess.run(
+        ["bash", str(repo_to / "scripts/dalton/ops/prod/deploy_main.sh")],
+        env=_deploy_env_dict(
+            ctx_to,
+            case_to,
+            {
+                "DALTON_REMOTE_BUILD_SCRIPT": str(fake_to),
+                "DALTON_REMOTE_BUILD_TIMEOUT": "1",
+            },
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_to.returncode != 0
+    assert "远程构建超时 (1s)" in res_to.stderr
+    assert "可用 --local-build 在本机构建" in res_to.stderr
+    assert subprocess.check_output(["git", "-C", str(repo_to), "rev-parse", "HEAD"], text=True).strip() == ctx_to["v1"]
 
 
 def test_deploy_main_local_build_flag_uses_local_path_and_skips_remote_build(tmp_path: Path) -> None:

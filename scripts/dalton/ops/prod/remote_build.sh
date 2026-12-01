@@ -10,16 +10,17 @@
 # Required environment variables (can also be defined in repo .env; defaults are
 # documented in docs/dalton/OPERATIONS.md and intentionally not hardcoded here):
 #   DALTON_REMOTE_BUILD_HOST     SSH target for the remote builder
-#   DALTON_REMOTE_BUILD_DIR      Working root directory on the remote builder
+#   DALTON_REMOTE_BUILD_DIR      Absolute working root directory on the remote builder
 #   DALTON_REMOTE_STAGING_DIR    Local staging directory on production external SSD
 #
 # Optional environment variables:
 #   DALTON_REMOTE_BUILD_PLATFORM Expected Docker platform (default: linux/arm64)
 #   DALTON_PYPI_MIRROR           Forwarded to docker_build_backend.sh
-#   INSTALL_FULL_CHROMIUM        Forwarded to docker_build_backend.sh when set
+#   INSTALL_FULL_CHROMIUM        Forwarded to docker_build_backend.sh when set (default true in Dockerfile; set false for --only-shell)
 #   DALTON_ENV_FILE              Production .env path (default: <repo>/.env)
 #   DALTON_REMOTE_BUILD_VITE_WHITELIST
-#                                Whitelist file of public VITE_* / frontend vars
+#                                Whitelist file of allowed non-VITE_ public frontend vars
+#                                (all VITE_* vars from .env are forwarded automatically)
 #   DALTON_REMOTE_RSYNC_RETRIES  rsync retry attempts on disconnect (default: 3)
 #   DALTON_REMOTE_SSH_CONNECT_TIMEOUT
 #                                SSH connect timeout in seconds (default: 15)
@@ -178,7 +179,7 @@ import sys
 key, path = sys.argv[1], sys.argv[2]
 try:
     from dotenv import dotenv_values
-    val = dotenv_values(path).get(key)
+    val = dotenv_values(path, interpolate=False).get(key)
     if val:
         sys.stdout.write(val)
     sys.exit(0)
@@ -219,6 +220,11 @@ _missing_cfg=()
 [ -n "$STAGING_DIR" ] || _missing_cfg+=("DALTON_REMOTE_STAGING_DIR")
 if [ "${#_missing_cfg[@]}" -gt 0 ]; then
   echo "ERROR: 缺少远程构建环境变量: ${_missing_cfg[*]}（默认值与配置说明见 docs/dalton/OPERATIONS.md；可用 --local-build 在本机构建）" >&2
+  exit 1
+fi
+
+if [[ "$REMOTE_BUILD_DIR" != /* ]]; then
+  echo "ERROR: DALTON_REMOTE_BUILD_DIR 必须是远程构建机的绝对路径（不能依赖 ~ 展开，当前值: ${REMOTE_BUILD_DIR}）；可用 --local-build 在本机构建" >&2
   exit 1
 fi
 
@@ -293,6 +299,73 @@ _verify_sha256_file() {
   return 0
 }
 
+_normalize_docker_platform() {
+  local plat="${1:-}"
+  case "$plat" in
+    */aarch64) printf '%s/arm64' "${plat%/aarch64}" ;;
+    *) printf '%s' "$plat" ;;
+  esac
+}
+
+_resolve_install_observability() {
+  local env_file="$1"
+  "$PYTHON_BIN" -B - "$env_file" <<'PY'
+import os
+import re
+import sys
+
+env_path = sys.argv[1]
+file_vars: dict[str, str] = {}
+if os.path.isfile(env_path):
+    parsed = None
+    try:
+        from dotenv import dotenv_values
+        parsed = dotenv_values(env_path, interpolate=False)
+    except Exception:
+        parsed = None
+
+    if parsed is not None:
+        for k in ("INSTALL_OBSERVABILITY", "OTEL_EXPORTER_OTLP_ENDPOINT"):
+            v = parsed.get(k)
+            if v is not None:
+                file_vars[k] = str(v)
+    else:
+        with open(env_path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+                if not m:
+                    continue
+                k, v = m.group(1), m.group(2).strip()
+                if k not in ("INSTALL_OBSERVABILITY", "OTEL_EXPORTER_OTLP_ENDPOINT"):
+                    continue
+                qm = re.match(r'^"([^"]*)"(?:\s*#.*)?$', v) or re.match(r"^'([^']*)'(?:\s*#.*)?$", v)
+                if qm:
+                    v = qm.group(1)
+                elif v.startswith("#"):
+                    v = ""
+                else:
+                    v = re.split(r"\s#", v, maxsplit=1)[0].rstrip()
+                file_vars[k] = v
+
+def effective(name: str) -> str:
+    if name in os.environ:
+        return os.environ[name]
+    return file_vars.get(name, "")
+
+raw_install = effective("INSTALL_OBSERVABILITY")
+raw_otel = effective("OTEL_EXPORTER_OTLP_ENDPOINT")
+# Mirrors docker-compose.yml: ${INSTALL_OBSERVABILITY:-${OTEL_EXPORTER_OTLP_ENDPOINT:+true}}
+# and Dockerfile.dalton: [ "$INSTALL_OBSERVABILITY" = "true" ]
+enabled = (raw_install == "true") or (not raw_install and bool(raw_otel))
+sys.stdout.write("true" if enabled else "false")
+PY
+}
+
 _extract_whitelisted_env() {
   local whitelist_file="$1" env_file="$2"
   "$PYTHON_BIN" -B - "$whitelist_file" "$env_file" <<'PY'
@@ -301,29 +374,31 @@ import re
 import sys
 
 whitelist_path, env_path = sys.argv[1], sys.argv[2]
-allowed: list[str] = []
-seen: set[str] = set()
+allowed_non_vite: set[str] = set()
 with open(whitelist_path, encoding="utf-8") as fh:
     for raw in fh:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if line not in seen:
-            seen.add(line)
-            allowed.append(line)
+        allowed_non_vite.add(line)
+
+def is_forwarded(key: str) -> bool:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        return False
+    return key.startswith("VITE_") or key in allowed_non_vite
 
 values: dict[str, str] = {}
 if os.path.isfile(env_path):
     parsed = None
     try:
         from dotenv import dotenv_values
-        parsed = dotenv_values(env_path)
+        parsed = dotenv_values(env_path, interpolate=False)
     except Exception:
         parsed = None
 
     if parsed is not None:
         for k, v in parsed.items():
-            if k in seen and v is not None:
+            if k is not None and is_forwarded(k) and v is not None:
                 values[k] = str(v)
     else:
         with open(env_path, encoding="utf-8") as fh:
@@ -333,32 +408,34 @@ if os.path.isfile(env_path):
                     continue
                 if line.startswith("export "):
                     line = line[7:].lstrip()
-                if "=" not in line:
+                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+                if not m:
                     continue
-                k, v = line.split("=", 1)
-                k = k.strip()
-                if k not in seen:
+                k, v = m.group(1), m.group(2).strip()
+                if not is_forwarded(k):
                     continue
-                v = v.strip()
-                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-                    v = v[1:-1]
-                elif " #" in v:
-                    v = v.split(" #", 1)[0].rstrip()
+                qm = re.match(r'^"([^"]*)"(?:\s*#.*)?$', v) or re.match(r"^'([^']*)'(?:\s*#.*)?$", v)
+                if qm:
+                    v = qm.group(1)
+                elif v.startswith("#"):
+                    v = ""
+                else:
+                    v = re.split(r"\s#", v, maxsplit=1)[0].rstrip()
                 values[k] = v
 
-for key in allowed:
-    if key not in values:
-        continue
-    val = values[key]
+for key, val in values.items():
+    if "${" in val or "$(" in val:
+        print(f"ERROR: 不支持变量展开，请在 .env 里写字面值 ({key})", file=sys.stderr)
+        sys.exit(1)
     if "\n" in val or "\r" in val:
-        print(f"ERROR: whitelisted env var {key} contains newline", file=sys.stderr)
+        print(f"ERROR: forwarded env var {key} contains newline", file=sys.stderr)
         sys.exit(1)
     if "'" not in val:
         sys.stdout.write(f"{key}='{val}'\n")
     elif '"' not in val and not re.search(r"[$`\\]", val):
         sys.stdout.write(f'{key}="{val}"\n')
     else:
-        print(f"ERROR: whitelisted env var {key} contains unsupported quote characters", file=sys.stderr)
+        print(f"ERROR: forwarded env var {key} contains unsupported quote characters", file=sys.stderr)
         sys.exit(1)
 PY
 }
@@ -421,13 +498,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# 0. Extract & validate public frontend env vars locally BEFORE touching SSH/rsync
+#    so any disallowed variable expansion aborts immediately without sending anything.
+PUBLIC_ENV_FILE="${LOCAL_RUN_DIR}/frontend_public.env"
+: > "$PUBLIC_ENV_FILE"
+chmod 0600 "$PUBLIC_ENV_FILE"
+if [ "$NEED_FRONTEND" -eq 1 ]; then
+  _extract_whitelisted_env "$VITE_WHITELIST_FILE" "$ENV_FILE" > "$PUBLIC_ENV_FILE"
+fi
+
 # 1. Pre-check SSH reachability, create remote run directory, and verify Docker platform.
 echo "[remote_build] Pre-checking remote builder ${REMOTE_HOST} (commit=${SHORT_SHA}, backend=${NEED_BACKEND}, frontend=${NEED_FRONTEND}, gateway=${NEED_GATEWAY})"
+REMOTE_BUILD_ROOT="${REMOTE_BUILD_DIR%/}"
+REMOTE_RUN_TARGET="${REMOTE_BUILD_ROOT}/runs/${RUN_ID}"
 PRECHECK_OUT=""
 PRECHECK_RC=0
 PRECHECK_OUT="$(
   ssh "${SSH_OPTS[@]}" "$REMOTE_HOST" \
-    "BASE=$(printf '%q' "$REMOTE_BUILD_DIR"); case \"\$BASE\" in '~') BASE=\"\$HOME\";; '~/'*) BASE=\"\$HOME/\${BASE#~/}\";; esac; RUN_DIR=\"\$BASE/runs/$(printf '%q' "$RUN_ID")\"; mkdir -p \"\$RUN_DIR/artifacts\" && printf 'REMOTE_RUN_DIR=%s\n' \"\$RUN_DIR\" && if [ '${NEED_BACKEND}' = '1' ]; then printf 'REMOTE_DOCKER_PLATFORM=%s\n' \"\$(docker info --format '{{.OSType}}/{{.Architecture}}')\"; fi" \
+    "RUN_DIR=$(printf '%q' "$REMOTE_RUN_TARGET"); mkdir -p \"\$RUN_DIR/artifacts\" && printf 'REMOTE_RUN_DIR=%s\n' \"\$RUN_DIR\" && if [ '${NEED_BACKEND}' = '1' ]; then printf 'REMOTE_DOCKER_PLATFORM=%s\n' \"\$(docker info --format '{{.OSType}}/{{.Architecture}}')\"; fi" \
     2>&1
 )" || PRECHECK_RC=$?
 
@@ -446,7 +534,8 @@ if [ -z "$REMOTE_RUN_ABS" ]; then
   exit 1
 fi
 
-if [ "$NEED_BACKEND" -eq 1 ] && [ "$REMOTE_DOCKER_PLATFORM" != "$REMOTE_PLATFORM" ]; then
+REMOTE_DOCKER_PLATFORM_NORM="$(_normalize_docker_platform "$REMOTE_DOCKER_PLATFORM")"
+if [ "$NEED_BACKEND" -eq 1 ] && [ "$REMOTE_DOCKER_PLATFORM_NORM" != "$REMOTE_PLATFORM" ]; then
   echo "ERROR: 远程构建机 Docker 平台不匹配: expected=${REMOTE_PLATFORM}, actual=${REMOTE_DOCKER_PLATFORM:-unknown}；已中止部署，可用 --local-build 在本机构建" >&2
   exit 1
 fi
@@ -466,17 +555,13 @@ if ! _rsync_with_retries "$BUNDLE_FILE" "${REMOTE_HOST}:${REMOTE_RUN_ABS}/repo.b
 fi
 rm -f "$BUNDLE_FILE"
 
-# 3. Extract whitelisted public frontend env vars (if frontend build requested).
-PUBLIC_ENV_FILE="${LOCAL_RUN_DIR}/frontend_public.env"
-: > "$PUBLIC_ENV_FILE"
-chmod 0600 "$PUBLIC_ENV_FILE"
-if [ "$NEED_FRONTEND" -eq 1 ]; then
-  _extract_whitelisted_env "$VITE_WHITELIST_FILE" "$ENV_FILE" > "$PUBLIC_ENV_FILE"
-fi
-
-# 4. Execute remote build on builder host (reusing docker_build_backend.sh & build_frontend_prod.sh).
+# 3. Resolve effective backend build toggles on production (only pass boolean INSTALL_OBSERVABILITY).
 PYPI_MIRROR_VAL="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}"
 FULL_CHROMIUM_VAL="${INSTALL_FULL_CHROMIUM:-}"
+INSTALL_OBSERVABILITY_VAL="false"
+if [ "$NEED_BACKEND" -eq 1 ]; then
+  INSTALL_OBSERVABILITY_VAL="$(_resolve_install_observability "$ENV_FILE")"
+fi
 
 REMOTE_SCRIPT="$(cat <<EOF
 set -euo pipefail
@@ -523,6 +608,7 @@ if [ '${NEED_BACKEND}' = '1' ]; then
   DOCKER_DEFAULT_PLATFORM="\$EXPECTED_PLATFORM" \
     DALTON_PYPI_MIRROR=$(printf '%q' "$PYPI_MIRROR_VAL") \
     INSTALL_FULL_CHROMIUM=$(printf '%q' "$FULL_CHROMIUM_VAL") \
+    INSTALL_OBSERVABILITY=$(printf '%q' "$INSTALL_OBSERVABILITY_VAL") \
     bash scripts/dalton/docker_build_backend.sh "\${BUILD_ARGS[@]}"
 
   IMG_PLAT="\$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "\$BACKEND_TAG")"

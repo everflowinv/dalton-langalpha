@@ -103,7 +103,7 @@ RUN set -e; \
     && rm -rf /root/.cache/uv
 
 ARG INSTALL_BROWSER_CRAWLER=true
-ARG INSTALL_FULL_CHROMIUM=false
+ARG INSTALL_FULL_CHROMIUM=true
 RUN set -e; \
     retry() { \
         attempt=1; \
@@ -117,13 +117,13 @@ RUN set -e; \
         done; \
     }; \
     if [ "$INSTALL_BROWSER_CRAWLER" = "true" ]; then \
-        if [ "$INSTALL_FULL_CHROMIUM" = "true" ]; then \
-            retry uv run --no-cache patchright install --with-deps chromium; \
-            retry uv run --no-cache scrapling install; \
-        else \
+        if [ "$INSTALL_FULL_CHROMIUM" = "false" ]; then \
             retry uv run --no-cache patchright install --with-deps --only-shell chromium; \
             retry uv run --no-cache playwright install --with-deps --only-shell chromium; \
             uv run --no-cache python -c 'from pathlib import Path; import scrapling; from tld.utils import update_tld_names; update_tld_names(fail_silently=True); Path(scrapling.__file__).parent.joinpath(".scrapling_dependencies_installed").touch()'; \
+        else \
+            retry uv run --no-cache patchright install --with-deps chromium; \
+            retry uv run --no-cache scrapling install; \
         fi; \
         rm -rf /var/lib/apt/lists/* /root/.cache/uv; \
     fi

@@ -1,33 +1,20 @@
-# Public frontend/docs build environment variables allowed to be sent from
-# production .env to the remote build host (see docs/dalton/features/deploy-rolling.md §1.4).
+# Explicit whitelist of non-VITE_ public frontend/docs build environment variables
+# allowed to be sent from production .env to the remote build host
+# (matches scripts/dalton/build_frontend_prod.sh and docs/dalton/features/deploy-rolling.md §1.4).
 #
-# ONLY browser-visible / public build configuration belongs here.
+# All VITE_* variables from .env are forwarded automatically (just like
+# build_frontend_prod.sh, since Vite inlines them into the browser bundle).
+# Any non-VITE_ variable MUST be explicitly listed here.
 # NEVER add server secrets (e.g. SENTRY_AUTH_TOKEN, SUPABASE_SECRET_KEY,
 # INTERNAL_SERVICE_TOKEN, BYOK_ENCRYPTION_KEY, DB passwords, or LLM API keys).
 
 APP_ENV
 DALTON_PROFILE
 BRAND_NAME
-VITE_BRAND_NAME
-VITE_BRAND_MARK
 DALTON_AUTH_MODE
-VITE_DALTON_AUTH
 SUPABASE_URL
-VITE_SUPABASE_URL
 SUPABASE_PUBLISHABLE_KEY
-VITE_SUPABASE_PUBLISHABLE_KEY
 DOCS_SITE_ORIGIN
 DALTON_FRONTEND_URL
 PUBLIC_APP_URL
 FRONTEND_URL
-VITE_HOST_MODE
-VITE_API_BASE_URL
-VITE_DALTON_UI
-VITE_CDN_BASE
-VITE_DALTON_INVITE_EMAIL_DOMAIN
-VITE_COOKIE_DOMAIN
-VITE_CONTACT_EMAILS
-VITE_PRIVACY_URL
-VITE_SUPPORT_CONTACT_ENABLED
-VITE_SENTRY_DSN
-VITE_SENTRY_ENVIRONMENT
