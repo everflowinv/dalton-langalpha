@@ -341,7 +341,32 @@ class ProvisioningMixin:
                 # tool view, the folder) is read after a wait for another
                 # worker's sync, and its folder is not held through one.
                 async with sync_turn(binding.computer_id):
-                    assets = await _sync_assets()
+                    try:
+                        assets = await _sync_assets()
+                    except sandbox_assets.HiddenSkillPruneError as exc:
+                        # DALTON-HOOK(standalone-core): isolate unpruned hidden skills
+                        # outside `.agents/skills/` before acquire exposes the skills dir.
+                        logger.warning(
+                            f"Hidden skill cleanup failed for {workspace_id} "
+                            f"({sorted(exc.failed_skills)}); isolating outside skills directory"
+                        )
+                        isolated, still_exposed = (
+                            await sandbox_assets.quarantine_failed_hidden_skills(
+                                sandbox,
+                                exc.failed_skills,
+                                remote_manifest=exc.remote_manifest,
+                            )
+                        )
+                        if isolated:
+                            logger.info(
+                                f"Isolated unpruned hidden skills for {workspace_id}: "
+                                f"{sorted(isolated)}"
+                            )
+                        if still_exposed:
+                            logger.error(
+                                f"Failed to isolate hidden skills for {workspace_id}: "
+                                f"{sorted(still_exposed)}; will retry on next acquire"
+                            )
             except LayoutMigrationError:
                 raise
             except WorkspaceFolderMoving:

@@ -43,8 +43,9 @@ With no saved preference, name your choices in one line beside the order ("DAY l
 - **A deadline:** an `at` wakeup for when a resting order should stop resting.
 - **The levels:** a price wakeup at the stop, the target, and any add or trim level. It lasts through the market's next full session and reminds you before it lapses. Crypto, currencies and futures take a cron series instead.
 - **A cadence:** intraday, a cron every 20 to 30 minutes in the session with `until` at the close; swing, after the open and before the close each trading day; longer, a daily or weekly check. A series stops after 24 fires or 7 days.
-- **Live prices while you work an order in the session:** the `market-watch` skill.
-- **A position held on a thesis:** the `thesis-tracker` skill keeps its triggers.
+<!-- DALTON-HOOK(standalone-core): render watch and thesis-tracking skill references by deployment capability -->
+- **Live prices while you work an order in the session:** the <!-- DALTON_CAP:upstream_research_skills -->`market-watch`<!-- DALTON_CAP_ELSE -->`dalton-market-watch`<!-- /DALTON_CAP --> skill.
+- **A position held on a thesis:** <!-- DALTON_CAP:upstream_research_skills -->the `dalton-thesis-delta` and `dalton-agenda` skills keep its triggers (or `thesis-tracker` in upstream-only mode).<!-- DALTON_CAP_ELSE -->the `dalton-thesis-delta` and `dalton-agenda` skills keep its triggers.<!-- /DALTON_CAP -->
 - **Beyond a week or across conversations:** propose a scheduled automation; it needs the user's yes (an instruction to manage the portfolio is that yes).
 
 A conversation holds at most 20 pending wakeups, and a series counts as one: spend them on the order, its levels and one cadence per position.

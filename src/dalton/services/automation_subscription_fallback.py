@@ -430,6 +430,7 @@ async def resolve_with_subscription_fallback(
                 "fallback_model": chosen_model,
                 "provider": failed_provider,
                 "reason": reason,
+                "notice_kind": "oauth_auth_unavailable",
                 "reset_at": None,
                 "notice": format_channel_quota_fallback_notice(
                     original_model=orig_label,
@@ -619,6 +620,7 @@ async def resolve_automation_turn_llm_config(
                             "fallback_model": chosen,
                             "provider": avail.provider,
                             "reason": avail.refusal_code or kind,
+                            "notice_kind": kind,
                             "reset_at": (
                                 avail.reset_at.isoformat() if avail.reset_at is not None else None
                             ),
@@ -635,6 +637,7 @@ async def resolve_automation_turn_llm_config(
                             "fallback_model": chosen,
                             "provider": avail.provider,
                             "reason": avail.refusal_code or kind,
+                            "notice_kind": kind,
                             "notice": format_unattended_quota_notice(
                                 kind,
                                 model_name=probe_model,
@@ -912,24 +915,55 @@ async def get_execution_fallback_notice(
     return "\n".join(notices) if notices else None
 
 
+def _bounded_text(text: str, *, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars == 1:
+        return "…"
+    return text[: max_chars - 1].rstrip() + "…"
+
+
+def _deduplicate_leading_notice(
+    notice: str, existing: str | None, *, max_chars: int | None = None
+) -> str | None:
+    """Return *notice* unless *existing* already begins with the full notice
+    (or its truncated form when *max_chars* is set)."""
+    stripped_notice = notice.strip()
+    if not stripped_notice:
+        return None
+    if not existing or not existing.strip():
+        return stripped_notice
+    stripped_existing = existing.strip()
+    if stripped_existing == stripped_notice or stripped_existing.startswith(
+        f"{stripped_notice}\n"
+    ):
+        return None
+    if max_chars is not None and len(stripped_notice) > max_chars > 1:
+        truncated = stripped_notice[: max_chars - 1].rstrip() + "…"
+        if stripped_existing == truncated:
+            return None
+    return stripped_notice
+
+
 def prepend_fallback_notice_to_excerpt(
     notice: str, answer_excerpt: str | None, *, max_chars: int = _EXCERPT_MAX_CHARS
 ) -> str:
-    """Prepend *notice* to *answer_excerpt* strictly bounded by *max_chars*."""
+    """Prepend *notice* to *answer_excerpt* strictly bounded by *max_chars* without duplicating leading notices."""
     if max_chars <= 0:
         return ""
-    if not answer_excerpt or len(notice) + 1 >= max_chars:
-        if len(notice) <= max_chars:
-            return notice
-        if max_chars == 1:
-            return "…"
-        return notice[: max_chars - 1].rstrip() + "…"
-    combined = f"{notice}\n{answer_excerpt}"
+    to_prepend = _deduplicate_leading_notice(notice, answer_excerpt, max_chars=max_chars)
+    if to_prepend is None:
+        return _bounded_text(answer_excerpt or "", max_chars=max_chars)
+    if not answer_excerpt or len(to_prepend) + 1 >= max_chars:
+        return _bounded_text(to_prepend, max_chars=max_chars)
+    combined = f"{to_prepend}\n{answer_excerpt}"
     if len(combined) <= max_chars:
         return combined
     limit = max_chars - 1
     cut = combined[:limit]
-    min_cut = len(notice) + 1
+    min_cut = len(to_prepend) + 1
     if len(cut) > min_cut:
         space = cut.rfind(" ", min_cut)
         if space > min_cut:
@@ -941,10 +975,13 @@ def prepend_fallback_notice_to_excerpt(
 
 
 def prepend_fallback_notice_to_text(notice: str, text: str | None) -> str:
-    """Prepend *notice* to delivery text."""
+    """Prepend *notice* to delivery text without duplicating an already-present leading notice."""
+    to_prepend = _deduplicate_leading_notice(notice, text)
+    if to_prepend is None:
+        return text or ""
     if text and text.strip():
-        return f"{notice}\n\n{text}"
-    return notice
+        return f"{to_prepend}\n\n{text}"
+    return to_prepend
 
 
 async def apply_execution_fallback_notice(

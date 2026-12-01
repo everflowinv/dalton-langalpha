@@ -3595,7 +3595,10 @@ class TestUpstreamResearchSkillsGate:
         for sup_name in SUPERSEDED_UPSTREAM_SKILLS:
             assert get_skill(sup_name) is None, sup_name
 
-        # Pure OSS (DALTON_ENABLED=false): direct call and explicit effective_capabilities() agree
+        # Pure OSS (DALTON_ENABLED=false): direct call, explicit effective_capabilities(),
+        # and disabled_bundled_plugin_skill_names() all agree with registry availability
+        from ptc_agent.config.plugins import disabled_bundled_plugin_skill_names
+
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setenv("DALTON_ENABLED", "false")
         oss_caps = effective_capabilities()
@@ -3605,6 +3608,16 @@ class TestUpstreamResearchSkillsGate:
         assert is_bundled_plugin_enabled_by_capability("langalpha-research") is True
         assert is_bundled_plugin_enabled_by_capability("langalpha-research", capabilities=oss_caps) is True
         assert "langalpha_research" in {b.name for b in bundles()}
+        oss_disabled = disabled_bundled_plugin_skill_names()
+        assert "onboarding" not in oss_disabled
+        assert "comps-analysis" not in oss_disabled
+        assert "research-conventions" not in oss_disabled
+        # Core explicit override disabling upstream_research_skills hides the 12+1
+        _clean_cap_env(monkeypatch, app_env="core")
+        monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "false")
+        assert is_upstream_research_skills_enabled() is False
+        core_off_disabled = disabled_bundled_plugin_skill_names()
+        assert {"comps-analysis", "research-conventions", "onboarding"}.issubset(core_off_disabled)
 
     def test_dalton_market_watch_injects_body_and_instruction_in_everflow(
         self,
@@ -3633,8 +3646,20 @@ class TestUpstreamResearchSkillsGate:
     async def test_sandbox_sync_excludes_hidden_and_prunes_upgraded_platform_lock_while_keeping_user_skills(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
     ) -> None:
-        from ptc_agent.config.plugins import bundled_skill_dirs
+        import hashlib
+        import os
+        import shutil
+        import subprocess
+        from types import SimpleNamespace
+
+        from ptc_agent.agent.middleware.skills.lock import LOCK_FILE_VERSION
+        from ptc_agent.config.plugins import (
+            bundled_skill_dirs,
+            disabled_bundled_plugin_skill_dirs,
+        )
+        from ptc_agent.core.paths import SandboxLayout
         from ptc_agent.core.sandbox.assets import _collect_local_skill_names, _prune_remote_skills
         from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
 
@@ -3651,62 +3676,354 @@ class TestUpstreamResearchSkillsGate:
         assert "dalton-comps-analysis" in local_names
         assert "dalton-conventions" in local_names
 
-        # 2. Upgraded sandbox: platform-locked hidden skills AND missing-lock-entry hidden
-        #    bundle/upstream skills are pruned; user-owned & unknown dirs are preserved.
-        sandbox = create_autospec(PTCSandbox, instance=True)
-        sandbox.runtime = type("Rt", (), {"exec": object()})()
-        sandbox.layout = type("Lay", (), {"skills": "/home/workspace/.agents/skills"})()
-        sandbox.als_directory.return_value = [
-            {"name": "comps-analysis", "is_dir": True, "path": "/home/workspace/.agents/skills/comps-analysis"},
-            {"name": "research-conventions", "is_dir": True, "path": "/home/workspace/.agents/skills/research-conventions"},
-            {"name": "onboarding", "is_dir": True, "path": "/home/workspace/.agents/skills/onboarding"},
-            {"name": "dalton-comps-analysis", "is_dir": True, "path": "/home/workspace/.agents/skills/dalton-comps-analysis"},
-            {"name": "my-custom-skill", "is_dir": True, "path": "/home/workspace/.agents/skills/my-custom-skill"},
-            {"name": "untracked-legacy", "is_dir": True, "path": "/home/workspace/.agents/skills/untracked-legacy"},
-        ]
-        removed_cmds: list[str] = []
+        def _make_shell_sandbox(work_dir: Path) -> Any:
+            skills_dir = Path(SandboxLayout(str(work_dir)).skills)
+            skills_dir.mkdir(parents=True, exist_ok=True)
+            sandbox = create_autospec(PTCSandbox, instance=True)
+            sandbox._work_dir = str(work_dir)
+            sandbox.layout = SandboxLayout(str(work_dir))
+            sandbox.mcp_registry = None
 
-        async def _fake_runtime_call(_fn, cmd, **_kw):
-            removed_cmds.append(cmd)
-            return type("Res", (), {"exit_code": 0, "stderr": ""})()
+            class _LocalRuntime:
+                async def upload_file(self, content: bytes, dest_path: str) -> None:
+                    dest = Path(dest_path)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(content)
 
-        sandbox._runtime_call.side_effect = _fake_runtime_call
-        # Lock has comps-analysis as platform, omits research-conventions & onboarding
-        existing_lock = {
-            "comps-analysis": {"owner": "platform", "source": "bundled", "sourceType": "local"},
-            "dalton-comps-analysis": {"owner": "platform", "source": "bundled", "sourceType": "local"},
-            "my-custom-skill": {"owner": "user", "source": "user/repo", "sourceType": "github"},
-        }
-        failed = await _prune_remote_skills(sandbox, local_names, existing_lock=existing_lock)
-        assert failed == set()
-        assert set(removed_cmds) == {
-            "rm -rf /home/workspace/.agents/skills/comps-analysis",
-            "rm -rf /home/workspace/.agents/skills/research-conventions",
-            "rm -rf /home/workspace/.agents/skills/onboarding",
-        }
+                async def exec(self, command: str, *args: Any, env: dict[str, str] | None = None, **kwargs: Any) -> Any:
+                    proc = subprocess.run(
+                        command,
+                        shell=True,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        env={**os.environ, **(env or {})},
+                    )
+                    return SimpleNamespace(
+                        stdout=proc.stdout, stderr=proc.stderr, exit_code=proc.returncode
+                    )
 
-        # 3. Missing/unreadable lockfile (None): still prunes known hidden bundle/upstream
-        #    skills while preserving unknown directories.
-        removed_cmds.clear()
-        failed_no_lock = await _prune_remote_skills(sandbox, local_names, existing_lock=None)
-        assert failed_no_lock == set()
-        assert set(removed_cmds) == {
-            "rm -rf /home/workspace/.agents/skills/comps-analysis",
-            "rm -rf /home/workspace/.agents/skills/research-conventions",
-            "rm -rf /home/workspace/.agents/skills/onboarding",
-        }
+            sandbox.runtime = _LocalRuntime()
 
-        # 4. Explicit user ownership in lock protects even a colliding name
-        removed_cmds.clear()
-        user_owned_lock = {
-            "comps-analysis": {"owner": "user", "source": "user/repo", "sourceType": "github"},
-            "onboarding": {"owner": "user", "source": "user/repo", "sourceType": "github"},
-        }
-        failed_user_owned = await _prune_remote_skills(
-            sandbox, local_names, existing_lock=user_owned_lock
+            async def _als_directory(path: str) -> list[dict[str, Any]]:
+                base = Path(path)
+                if not base.is_dir():
+                    return []
+                return [
+                    {"name": p.name, "is_dir": p.is_dir(), "path": str(p)}
+                    for p in sorted(base.iterdir())
+                    if not p.name.startswith(".")
+                ]
+
+            async def _runtime_call(fn: Any, *args: Any, retry_policy: Any = None, **kwargs: Any) -> Any:
+                return await fn(*args, **kwargs)
+
+            sandbox.als_directory.side_effect = _als_directory
+            sandbox._runtime_call.side_effect = _runtime_call
+            return sandbox, skills_dir
+
+        disabled_dirs = disabled_bundled_plugin_skill_dirs()
+        comps_src = disabled_dirs["comps-analysis"][0]
+        onboarding_src = disabled_dirs["onboarding"][0]
+
+        # 2. Lock missing (None) + provenance proof:
+        #    - comps-analysis: unmodified copy matching host bundle fingerprint -> pruned under flock
+        #    - research-conventions: older platform copy matching remote_manifest -> pruned under flock
+        #    - onboarding: user-modified copy with same name -> PRESERVED (never blind rm -rf)
+        #    - untracked-legacy: unknown dir -> PRESERVED
+        sandbox_a, skills_a = _make_shell_sandbox(tmp_path / "case_a")
+        shutil.copytree(comps_src, skills_a / "comps-analysis")
+        rc_dir = skills_a / "research-conventions"
+        rc_dir.mkdir()
+        old_rc_bytes = b"---\nname: research-conventions\ndescription: old platform copy\n---\nOld.\n"
+        (rc_dir / "SKILL.md").write_bytes(old_rc_bytes)
+        shutil.copytree(onboarding_src, skills_a / "onboarding")
+        (skills_a / "onboarding" / "SKILL.md").write_text(
+            "---\nname: onboarding\ndescription: user edited\n---\nMy custom onboarding notes.\n",
+            encoding="utf-8",
         )
-        assert failed_user_owned == set()
-        assert removed_cmds == ["rm -rf /home/workspace/.agents/skills/research-conventions"]
+        (skills_a / "untracked-legacy").mkdir()
+        (skills_a / "untracked-legacy" / "SKILL.md").write_text("custom", encoding="utf-8")
+
+        remote_manifest = {
+            "modules": {
+                "skills": {
+                    "files": {
+                        "research-conventions/SKILL.md": hashlib.sha256(old_rc_bytes).hexdigest(),
+                    }
+                }
+            }
+        }
+        warning_logs: list[str] = []
+        import ptc_agent.core.sandbox.assets as assets_mod
+
+        orig_warn = assets_mod.logger.warning
+        monkeypatch.setattr(
+            assets_mod.logger,
+            "warning",
+            lambda msg, *a, **kw: (warning_logs.append(f"{msg} {kw}"), orig_warn(msg, *a, **kw)),
+        )
+        failed_a = await _prune_remote_skills(
+            sandbox_a,
+            local_names,
+            existing_lock=None,
+            remote_manifest=remote_manifest,
+        )
+        assert failed_a == set()
+        assert not (skills_a / "comps-analysis").exists()
+        assert not (skills_a / "research-conventions").exists()
+        # User-modified same-name directory & unknown directory are preserved with pending log!
+        assert (skills_a / "onboarding" / "SKILL.md").is_file()
+        assert "My custom onboarding notes." in (skills_a / "onboarding" / "SKILL.md").read_text(encoding="utf-8")
+        assert (skills_a / "untracked-legacy" / "SKILL.md").is_file()
+        assert any("cleanup pending" in m and "onboarding" in m for m in warning_logs)
+
+        # 3. Lock present with partial entries:
+        #    - comps-analysis: owner=platform in lock -> pruned under flock
+        #    - onboarding: missing from lock AND modified by user -> PRESERVED
+        #    - research-conventions: owner=user in lock -> PRESERVED even if content matches bundle
+        sandbox_b, skills_b = _make_shell_sandbox(tmp_path / "case_b")
+        shutil.copytree(comps_src, skills_b / "comps-analysis")
+        shutil.copytree(onboarding_src, skills_b / "onboarding")
+        (skills_b / "onboarding" / "user-extra.md").write_text("user notes", encoding="utf-8")
+        shutil.copytree(disabled_dirs["research-conventions"][0], skills_b / "research-conventions")
+        lock_b = {
+            "comps-analysis": {"owner": "platform", "source": "platform", "sourceType": "platform"},
+            "research-conventions": {"owner": "user", "source": "user/repo", "sourceType": "github"},
+        }
+        (skills_b / "skills-lock.json").write_text(
+            json.dumps({"version": LOCK_FILE_VERSION, "skills": lock_b}),
+            encoding="utf-8",
+        )
+        failed_b = await _prune_remote_skills(
+            sandbox_b,
+            local_names,
+            existing_lock=lock_b,
+            remote_manifest=None,
+        )
+        assert failed_b == set()
+        assert not (skills_b / "comps-analysis").exists()
+        assert (skills_b / "onboarding" / "user-extra.md").is_file()
+        assert (skills_b / "research-conventions" / "SKILL.md").is_file()
+        updated_lock = json.loads((skills_b / "skills-lock.json").read_text(encoding="utf-8"))["skills"]
+        assert "comps-analysis" not in updated_lock
+        assert "research-conventions" in updated_lock
+
+    @pytest.mark.asyncio
+    async def test_acquire_isolates_failed_hidden_skill_prune_and_retries_when_quarantine_fails(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        import os
+        import shutil
+        import subprocess
+        from contextlib import asynccontextmanager
+        from types import SimpleNamespace
+
+        import src.server.services.computer_manager._provisioning as prov_mod
+        from ptc_agent.agent.middleware.skills.lock import LOCK_FILE_VERSION
+        from ptc_agent.config.plugins import disabled_bundled_plugin_skill_dirs
+        from ptc_agent.core.paths import SandboxLayout
+        from ptc_agent.core.sandbox import assets as sandbox_assets
+        from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+        from src.server.services.computer_manager._provisioning import ProvisioningMixin
+        from src.server.services.computer_manager._types import ComputerBinding
+
+        _clean_cap_env(monkeypatch, app_env="dalton")
+
+        monkeypatch.setattr(
+            prov_mod,
+            "sandbox_skill_sync_params",
+            create_autospec(prov_mod.sandbox_skill_sync_params, return_value={}),
+        )
+        monkeypatch.setattr(
+            prov_mod,
+            "get_workspace_dir_names_for_computer",
+            create_autospec(
+                prov_mod.get_workspace_dir_names_for_computer, return_value=("proj",)
+            ),
+        )
+        monkeypatch.setattr(
+            prov_mod,
+            "workspace_status",
+            create_autospec(prov_mod.workspace_status, return_value="running"),
+        )
+
+        @asynccontextmanager
+        async def _noop_sync_turn(_cid: str):
+            yield
+
+        monkeypatch.setattr(prov_mod, "sync_turn", _noop_sync_turn)
+
+        work_dir = tmp_path / "acquire_sandbox"
+        layout = SandboxLayout(str(work_dir))
+        skills_dir = Path(layout.skills)
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        comps_src = disabled_bundled_plugin_skill_dirs()["comps-analysis"][0]
+        shutil.copytree(comps_src, skills_dir / "comps-analysis")
+        (skills_dir / "my-custom-skill").mkdir()
+        (skills_dir / "my-custom-skill" / "SKILL.md").write_text("user skill", encoding="utf-8")
+        (skills_dir / "skills-lock.json").write_text(
+            json.dumps(
+                {
+                    "version": LOCK_FILE_VERSION,
+                    "skills": {
+                        "comps-analysis": {"owner": "platform", "sourceType": "platform"},
+                        "my-custom-skill": {"owner": "user", "sourceType": "github"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        class _LocalRuntime:
+            async def upload_file(self, content: bytes, dest_path: str) -> None:
+                dest = Path(dest_path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(content)
+
+            async def exec(self, command: str, *args: Any, env: dict[str, str] | None = None, **kwargs: Any) -> Any:
+                proc = subprocess.run(
+                    command,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env={**os.environ, **(env or {})},
+                )
+                return SimpleNamespace(
+                    stdout=proc.stdout, stderr=proc.stderr, exit_code=proc.returncode
+                )
+
+        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox._work_dir = str(work_dir)
+        sandbox.layout = layout
+        sandbox.runtime = _LocalRuntime()
+        sandbox.mcp_registry = None
+        sandbox.vault_secrets = {}
+        sandbox.installs_browser = False
+
+        async def _runtime_call(fn: Any, *args: Any, retry_policy: Any = None, **kwargs: Any) -> Any:
+            return await fn(*args, **kwargs)
+
+        sandbox._runtime_call.side_effect = _runtime_call
+
+        class _AcquireManager(ProvisioningMixin):
+            config = SimpleNamespace(
+                skills=SimpleNamespace(enabled=True, local_skill_dirs=lambda: [])
+            )
+
+            def _machine(self, _cid: str) -> Any:
+                return SimpleNamespace(tool_views={})
+
+            async def _vault_snapshot(self, *_args: Any, **_kwargs: Any) -> tuple[None, None, None]:
+                return (None, None, None)
+
+            @asynccontextmanager
+            async def _held_workspace_folder(self, _ws_id: str):
+                yield "proj"
+
+            async def _layout_root_owner_dir(self, _binding: Any) -> str:
+                return "proj"
+
+            async def _stamp_layout_version(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            async def _stamp_mcp_config_version(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            async def _keep_computer_tokens(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+        mgr = _AcquireManager()
+        binding = ComputerBinding(
+            workspace_id="ws-1",
+            computer_id="comp-1",
+            kind="docker",
+            root_dir=str(work_dir),
+            provider_ref="sb-reuse",
+        )
+
+        # 1. Acquire catches HiddenSkillPruneError and isolates hidden skill into .hidden-skills/<name>
+        sandbox.sync_sandbox_assets.side_effect = sandbox_assets.HiddenSkillPruneError(
+            {"comps-analysis"}
+        )
+        res1 = await mgr._sync_project_assets(
+            binding, "user-1", sandbox, reusing_sandbox=True
+        )
+        assert res1 is None
+        assert not (skills_dir / "comps-analysis").exists()
+        assert (Path(layout.skills).parent / ".hidden-skills" / "comps-analysis" / "SKILL.md").is_file()
+        assert (skills_dir / "my-custom-skill" / "SKILL.md").is_file()
+
+        # 2. When quarantine also fails, acquire logs error and does not raise so next acquire retries
+        shutil.copytree(comps_src, skills_dir / "comps-analysis")
+        error_logs: list[str] = []
+        orig_error = prov_mod.logger.error
+        monkeypatch.setattr(
+            prov_mod.logger,
+            "error",
+            lambda msg, *a, **kw: (error_logs.append(str(msg)), orig_error(msg, *a, **kw)),
+        )
+        monkeypatch.setattr(
+            sandbox_assets,
+            "quarantine_failed_hidden_skills",
+            create_autospec(
+                sandbox_assets.quarantine_failed_hidden_skills,
+                return_value=([], ["comps-analysis"]),
+            ),
+        )
+        res2 = await mgr._sync_project_assets(
+            binding, "user-1", sandbox, reusing_sandbox=True
+        )
+        assert res2 is None
+        assert any("Failed to isolate hidden skills" in m and "comps-analysis" in m for m in error_logs)
+
+        # 3. Next acquire succeeds when sync_sandbox_assets finishes cleanly
+        sync_ok = SimpleNamespace(refreshed_modules=["skills"], forced=False, layout_version=4)
+        sandbox.sync_sandbox_assets.side_effect = None
+        sandbox.sync_sandbox_assets.return_value = sync_ok
+        res3 = await mgr._sync_project_assets(
+            binding, "user-1", sandbox, reusing_sandbox=True
+        )
+        assert res3 is sync_ok
+
+    def test_shared_upstream_skills_render_capability_aware_cross_references(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from src.dalton.content_assembly import read_assembled_text
+
+        xlsx_path = REPO_ROOT / "plugins/langalpha_deliverables/skills/xlsx/SKILL.md"
+        order_path = REPO_ROOT / "plugins/langalpha_service/skills/order-execution/SKILL.md"
+
+        # Everflow (upstream_research_skills off): routes to Dalton skills, no hidden upstream refs
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        ef_xlsx = read_assembled_text(xlsx_path)
+        ef_order = read_assembled_text(order_path)
+        assert "DALTON-HOOK" not in ef_xlsx and "DALTON_CAP" not in ef_xlsx
+        assert "DALTON-HOOK" not in ef_order and "DALTON_CAP" not in ef_order
+        assert "dalton-model" in ef_xlsx and "dalton-comps-analysis" in ef_xlsx
+        assert "`dcf-model`" not in ef_xlsx and "`3-statements`" not in ef_xlsx and "`comps-analysis`" not in ef_xlsx
+        assert "`dalton-market-watch`" in ef_order
+        assert "`dalton-thesis-delta`" in ef_order and "`dalton-agenda`" in ef_order
+        assert "`market-watch`" not in ef_order and "`thesis-tracker`" not in ef_order
+
+        # Core (upstream_research_skills on): preserves available upstream model & watch refs
+        _clean_cap_env(monkeypatch, app_env="core")
+        core_xlsx = read_assembled_text(xlsx_path)
+        core_order = read_assembled_text(order_path)
+        assert "`dcf-model`" in core_xlsx and "`3-statements`" in core_xlsx and "`comps-analysis`" in core_xlsx
+        assert "`market-watch`" in core_order
+
+        # Pure OSS (DALTON_ENABLED=false): also preserves upstream refs
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        monkeypatch.setenv("DALTON_ENABLED", "false")
+        oss_xlsx = read_assembled_text(xlsx_path)
+        oss_order = read_assembled_text(order_path)
+        assert "`dcf-model`" in oss_xlsx and "`3-statements`" in oss_xlsx and "`comps-analysis`" in oss_xlsx
+        assert "`market-watch`" in oss_order and "`thesis-tracker`" in oss_order
 
     @pytest.mark.asyncio
     async def test_sandbox_sync_fails_and_retries_when_hidden_skill_prune_fails(

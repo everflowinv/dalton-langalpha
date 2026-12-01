@@ -35,8 +35,9 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 4. **基线快照**：
    - 读取工作区 `thesis.md`、`debate.md`、`drivers.md`、`management.md`；
    - 取公司上一季财报给出的最新官方指引作为比较基线；
-   - <!-- DALTON_CAP:researchdata_bridge -->调用 `researchdata.finance(route="estimates", ticker=T)` 获取一致预期快照<!-- DALTON_CAP_ELSE -->通过公开市场数据与一致预期工具（如 Yahoo Finance 与公开行情接口）获取一致预期快照<!-- /DALTON_CAP -->，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`；同步通过流通股与空头数据工具拉取财报前流通股与空头持仓数据，连同数据所属时点与取数时间冻结写入 `research/<D>-preview-<季度>/positioning.json`（供财报后深度点评归因持仓拥挤度）。
-
+<!-- DALTON_CAP:batch4_connectors -->   - <!-- DALTON_CAP:estimates -->调用 `dalton_estimates.consensus(ticker=T)` 获取一致预期快照<!-- DALTON_CAP_ELSE -->通过公开市场数据与一致预期工具（如 Yahoo Finance 与公开行情接口）获取一致预期快照<!-- /DALTON_CAP -->，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`；同步通过流通股与空头数据工具拉取财报前流通股与空头持仓数据，写明目标财季、数据公开时点与检索时点并冻结写入 `research/<D>-preview-<季度>/positioning.json`（供财报后深度点评归因持仓拥挤度；历史回测仅采信 `as-of` 前已公开的版本，拿不到合格历史快照时如实记为缺口，不写入事后数据）。
+<!-- DALTON_CAP_ELSE -->   - <!-- DALTON_CAP:researchdata_bridge -->调用 `researchdata.finance(route="estimates", ticker=T)` 获取一致预期快照<!-- DALTON_CAP_ELSE -->通过公开市场数据与一致预期工具（如 Yahoo Finance 与公开行情接口）获取一致预期快照<!-- /DALTON_CAP -->，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`；同步通过流通股与空头数据工具拉取财报前流通股与空头持仓数据，写明目标财季、数据公开时点与检索时点并冻结写入 `research/<D>-preview-<季度>/positioning.json`（供财报后深度点评归因持仓拥挤度；历史回测仅采信 `as-of` 前已公开的版本，拿不到合格历史快照时如实记为缺口，不写入事后数据）。
+<!-- /DALTON_CAP -->
 ### Step 2：优先级 1 —— Buyside Bogey 与高频数字 Color（投入最大检索精力）
 
 按 [`references/retrieval.md`](references/retrieval.md) <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->必须分别检索已启用的内部研究库入口（<!-- DALTON_CAP:alphaengine -->**AlphaEngine**<!-- /DALTON_CAP --><!-- DALTON_CAP:alphaengine,sales_notes|alphaengine,tmtb|alphaengine,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->**sales-notes**<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->**TMTB**<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->**FUNDA AI**<!-- /DALTON_CAP -->；每个入口按公司名和 ticker 分别查）<!-- DALTON_CAP_ELSE -->通过 `web_search`、工作区历史笔记及公开市场/研究渠道，按公司名和 ticker 分别检索财报前瞻、一致预期修正与高频跟踪数据<!-- /DALTON_CAP -->：
@@ -82,7 +83,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - 称为“共享 narrative”至少需要 **≥2 个独立原始来源**支持；同一份卖方报告被<!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->邮件、TMTB、FUNDA AI、X <!-- DALTON_CAP_ELSE -->多家媒体、资讯摘要或 X <!-- /DALTON_CAP -->转述只算 **1 条来源链**；
    - 仅单一来源支持的标“**单源观点**”；点赞量、转发量不证明机构共识。
 4. **可观察验证点、电话会必听问题与事前冻结（`frozen_pre_event=true`）**：
-   - 每个核心 debate 必须绑定一个**本次财报可观察的验证点**（及管理层电话会最需关注的 3–4 个核心问题：为什么重要、什么回答证实、什么回答证伪、需要警惕的回避措辞）；近期重大新闻争议中可随本次财报或指引直接检验的量化预测写入 `predictions.json`（财报后由 `reconcile.py` 逐条对账），其余定性或跨季跟踪问题写入 `agenda`（`next_validations` / `open_questions`），由财报后深度点评按验证项编号在议程更新步骤结案；
+   - 每个核心 debate 必须绑定一个**本次财报可观察的验证点**（及管理层电话会最需关注的 3–4 个核心问题：为什么重要、什么回答证实、什么回答证伪、需要警惕的回避措辞）；近期重大新闻争议中可随本次财报或指引直接检验的量化预测写入 `predictions.json`（财报后由 `reconcile.py` 逐条对账），其余定性或跨季跟踪问题在前瞻收尾登记到 `agenda`（`next_validations` / `open_questions`）并记下验证项 ID，由财报后深度点评按 ID 只结案本次确实可验证的条目（跨季或本季无法验证的保持未结案并更新下次验证日期）；
    - 只能长期验证、本季财报无法证伪的条件单独列出；
    - 对照工作区 `debate.md`，写明本轮分歧与知识层现有 debate 的对应关系，并在收尾（Step 8 第 5 项）将本次财报前的预期门槛写入 `debate` 的 `debates[].expectations[]` 数组中 `frozen_pre_event=true` 的事前冻结条目（含 `metric`、`period`、`unit`、`street`/`buyside`/`house` 各带 `value`、`basis`、`as_of`、`sources`，以及 `event_id`、官方财报发布时刻 `t0`、严格早于 `t0` 的三个时间戳 `published_at`、`acquired_at`、`frozen_at` 与 `reconstructed: false`；完整样例见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`），防止财报后用事后评论倒推事前 bogey。
 
@@ -134,7 +135,7 @@ python3 .agents/skills/dalton-earnings-preview/scripts/predictions.py validate \
 5. **知识层写入与 `dalton-agenda` 收尾三步**：
    - 调用 `knowledge_update(doc="drivers", ...)` 追加本轮取得的高频指标最新读数；
    - **在 T−3 将预期门槛写入 `debate` 的事前冻结条目**：调用 `knowledge_update(doc="debate", ...)` 标注本次财报可检验的 debate，并在对应分歧的 `debates[].expectations[]` 中将财报前锁定的预期门槛写为 `frozen_pre_event: true` 条目——带齐 `metric`、`period`、`unit`、`street`/`buyside`/`house`（非空一侧必填 `value`、`basis`、`as_of`、`sources`）、`event_id`（如 `"META_FY26Q3_EARNINGS"`）、官方财报发布时刻 `t0`（ISO 8601 时间戳）、**三个均严格早于 `t0`（`< t0`）的时间戳** `published_at`（预期来源发布时间）、`acquired_at`（我方检索获取时间）、`frozen_at`（本次前瞻冻结时间，即 `as-of`）以及 `reconstructed: false`（样例见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`）。若工作区的 `thesis` 已是 v2（含 `underwriting`），可同步更新 `thesis.market_view.observations`（每项含 `claim`、`who`、`as_of`、`sources`、`confidence`）；**若工作区的 `thesis` 还是 v1（没有 `underwriting`），收尾不要往 `thesis` 里单独加 `market_view.observations`**（一旦写入任何 v2 字段，整份 `thesis` 就会按 v2 校验并要求同时补齐 `underwriting` 与 `house_view` 的全部 v2 字段）；
-   - 调用 `knowledge_append_verdict` 记录事件五词结论（`trigger.kind="earnings"`，`trigger.ref` 填 `<dalton_wake>` 的 `tm3` 信号 id 或 `"manual"`；通常为 `NO_CHANGE`，若前瞻研究已改变判断则如实填写），并在同次调用的 `agenda_ops` 中加入“财报发布当天对照 `debate` 中 `frozen_pre_event=true` 冻结门槛与 `research/<D>-preview-<季度>/predictions.json` 逐条核对”的验证项；
+   - 调用 `knowledge_append_verdict` 记录事件五词结论（`trigger.kind="earnings"`，`trigger.ref` 填 `<dalton_wake>` 的 `tm3` 信号 id 或 `"manual"`；通常为 `NO_CHANGE`，若前瞻研究已改变判断则如实填写），并在同次调用的 `agenda_ops` 中加入“财报发布当天对照 `debate` 中 `frozen_pre_event=true` 冻结门槛与 `research/<D>-preview-<季度>/predictions.json` 逐条核对”的验证项，同时把 Step 5 梳理出的定性/跨季跟踪问题登记为带明确 ID 与目标日期的 `next_validations` / `open_questions`（供后续深度点评按 ID 仅结案当季可验证条目）；
    - 调用 `check_draft(draft_path="drafts/<D>-preview-<季度>.md")` 生成数字核验反馈；PM 要求正式发布时调用 `publish_report(draft_path="drafts/<D>-preview-<季度>.md", title="<公司名>（<TICKER>）<季度> 财报前瞻", kind="earnings_preview", slug="<ticker-lower>-preview-<季度小写>-<D>")`；
    - **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将推送正文写入 `research/push/<D>-earnings-preview-<季度>.md`，完成两轮 `check_language` 后以该文件全文逐字作为最后回复（外部通知由 Dalton 通知模块按用户的<!-- DALTON_CAP:channel_feishu -->飞书<!-- DALTON_CAP_ELSE -->通知<!-- /DALTON_CAP -->开关统一处理）。
 

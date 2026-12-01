@@ -98,13 +98,13 @@ PUBLIC_MIGRATED_SOURCE_DIRS: tuple[str, ...] = (
     "src/dalton/research_host",
     "plugins/dalton_company_wiki",
     "plugins/dalton_research_all",
-    "plugins/dalton_discord_history",
     "plugins/dalton_sec",
     "plugins/dalton_macro",
 )
 
 EXPORT_FORBIDDEN_PATHS: tuple[str, ...] = (
     "plugins/dalton_data",
+    "plugins/dalton_discord_history",
     "scripts/dalton/research_runtime",
     "scripts/dalton/researchdata_bridge.py",
     "scripts/dalton/ops",
@@ -121,7 +121,6 @@ EXPORT_MIGRATED_TARGETS: tuple[str, ...] = (
     "src/dalton/research_host",
     "plugins/dalton_company_wiki",
     "plugins/dalton_research_all",
-    "plugins/dalton_discord_history",
     "plugins/dalton_sec",
     "plugins/dalton_macro",
     "scripts/standalone",

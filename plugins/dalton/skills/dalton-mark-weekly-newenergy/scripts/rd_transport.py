@@ -5,9 +5,9 @@ Copied from plugins/dalton/skills/dalton-thesis-delta/scripts/collect.py:
 the sandbox wrapper resolver and callers, and the route item extraction
 (about lines 1000-1060). This directory does not import that file.
 
-The HTTP bridge path has been removed. There is no DALTON_RESEARCHDATA_URL
-override and no _call_bridge_http. The only call path is the sandbox wrapper
-module tools.researchdata plus mcp_client.
+The HTTP bridge path has been removed. There is no bridge URL override and no
+_call_bridge_http. The only call path is dedicated MCP connectors or the
+sandbox wrapper module tools.researchdata plus mcp_client.
 
 Bash exports PYTHONPATH and PTC_WORKSPACE_CONFIG before it runs this skill's
 script, so `from tools import researchdata` works the same way it does inside
@@ -48,19 +48,11 @@ def clean_val(value: Any) -> Any:
 
 
 def resolve_researchdata_transport() -> dict[str, Any]:
-    """Pick the researchdata call path.
+    """Pick the active connector or legacy sandbox wrapper call path.
 
-    Uses the sandbox wrapper only. Returns {"mode": "wrapper"|None, "call":
-    callable or None, "error": reason when mode is None}.
+    Prefers dedicated Batch 3b/4 MCP connectors when mounted in `.agents/tools/mcp_client_config.json`;
+    falls back to the legacy `researchdata` wrapper only in `b3b_steady` / rollback.
     """
-    try:
-        from tools import researchdata as wrapper  # type: ignore
-    except Exception as exc:  # noqa: BLE001 - any import failure means the wrapper is unavailable
-        return {
-            "mode": None,
-            "call": None,
-            "error": f"无法导入沙箱包装模块 tools.{RESEARCHDATA_SERVER}（{str(exc)[:200]}）",
-        }
     try:
         import mcp_client as mcp_client_module  # type: ignore
     except Exception as exc:  # noqa: BLE001 - a missing runtime cannot call MCP
@@ -95,15 +87,34 @@ def resolve_researchdata_transport() -> dict[str, Any]:
             ),
         }
     enabled = set((cfg.get("servers") or {}).keys())
+    flagged = getattr(mcp_client_module, "call_mcp_tool_with_error_flag", None)
+    dedicated_servers = {
+        "dalton_alphaengine",
+        "dalton_company_wiki",
+        "dalton_guidepoint",
+        "dalton_sales_notes",
+        "dalton_tmtb",
+        "dalton_funda_ai",
+        "dalton_research_all",
+    }
+    if (enabled & dedicated_servers) and callable(flagged):
+        return {"mode": "wrapper", "call": flagged, "error": ""}
     if RESEARCHDATA_SERVER not in enabled:
         return {
             "mode": None,
             "call": None,
-            "error": f"工作区未启用 {RESEARCHDATA_SERVER} MCP 服务器（{config_path}）",
+            "error": f"工作区未启用专用研究连接器或 {RESEARCHDATA_SERVER} MCP 服务器（{config_path}）",
         }
-    flagged = getattr(mcp_client_module, "call_mcp_tool_with_error_flag", None)
     if callable(flagged):
         return {"mode": "wrapper", "call": flagged, "error": ""}
+    try:
+        from tools import researchdata as wrapper  # type: ignore  # b3b_steady-compat
+    except Exception as exc:  # noqa: BLE001 - any import failure means the wrapper is unavailable
+        return {
+            "mode": None,
+            "call": None,
+            "error": f"无法导入沙箱包装模块 tools.{RESEARCHDATA_SERVER}（{str(exc)[:200]}）",
+        }
     call_fn = getattr(wrapper, "_call_mcp_tool", None)
     if not callable(call_fn):
         return {

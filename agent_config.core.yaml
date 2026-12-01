@@ -46,3 +46,7 @@ crawler:
 
 compaction:
   cold_compact_tokens: 0
+  # sync16 (#922) lets an idle summary start a stopped cloud computer.
+  # The core install runs local Docker sandboxes; keep the summary from waking a computer.
+  idle_compact:
+    start_computer: false

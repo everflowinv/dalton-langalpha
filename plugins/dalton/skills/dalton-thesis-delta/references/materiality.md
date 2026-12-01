@@ -34,7 +34,7 @@
    - 披露实质性 8-K / 6-K、股权或债券融资（S-3ASR、424B2/B5）、重大并购或重组；
    - 管理层在公开会议或访谈中对核心驱动变量（增长、利润率、Capex、新产品商业化）做出新表态；
    - 金额重大或改变业务时间表的法律诉讼、反垄断与监管进展；
-   - **会计与披露红旗**：命中 `.agents/skills/dalton-earnings-deep/references/calibration.md` §1b 所列任一项会计或披露红旗即判为重要变化，并同步降低相关管理层口径证据的 `quality` 评级，在 `agenda` 新增带明确日期的专项核查跟进。
+   - **会计与披露红旗**：仅当 `.agents/skills/dalton-earnings-deep/references/calibration.md` §1b 所列任一项会计或披露红旗为**本轮新出现或较已登记状态实质恶化**时判为重要变化（已登记且无恶化的同一红旗不重复触发）；写入知识层时新证据直接按较低 `quality`（`"medium"` 或 `"low"`）入账，重评已有证据须遵循只追加原则、追加带 `supersedes` 指向原条目 ID 的新条目（不原位改历史条目），并在 `agenda` 新增带明确日期的专项核查跟进。
 4. **核心 Debate 倾向或置信度变化**：
    - 本轮新证据（<!-- DALTON_CAP:company_wiki|guidepoint|sales_notes|tmtb|funda_ai -->含研究库专家访谈、渠道调研或同业财报交叉印证<!-- DALTON_CAP_ELSE -->含公开产业链访谈、渠道调研或同业财报交叉印证<!-- /DALTON_CAP -->）使 `debate.md` 中某条争论的倾向（`my_view`）或置信度需要调整，或浮现知识层尚未记录的新核心分歧。
 5. **KPI 越过 Thesis 阈值**：

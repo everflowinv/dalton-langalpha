@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Screen A-share earnings filings saved by the agent.
 
-The agent fetches each name with finance(route="cn-hk", operation="filings").
+The agent fetches each name with dalton_cnhk.filings().
 This script applies the title screen and the UTC+8 announcement date. It does
 not open a network connection. The start and end dates are a closed interval:
 a filing on the end date stays, and the next day is dropped.

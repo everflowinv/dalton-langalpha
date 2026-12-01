@@ -630,6 +630,8 @@ ALLOWED_HOOKS=(
   # PyPI), bounded retries for browser downloads, and .dockerignore exclusions for var/ and
   # web/releases/.
   "backend-build-speed"
+  # sync16: browser runtime lock files (#914/#915) are run-time state, kept out of git.
+  "browser-runtime-lock"
   # Modeling v2 P1a: read-only workflow attachment injection (attachFiles),
   # zero-tool model reviewer compilation (tools: []), and dynamic cross-family
   # model selection based on the actual modeling subagent effective model.

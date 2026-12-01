@@ -808,6 +808,10 @@ async def settle_execution(
     require_capacity_expired: bool = False,
     capacity_max_wait_seconds: float = 900.0,
     allow_capacity_pending: bool = False,
+    # DALTON-HOOK(dalton-notify): re-read pending_settlement under FOR UPDATE before settling
+    resolve_pending_in_lock: Optional[
+        Callable[[Dict[str, Any]], Awaitable[Optional[Dict[str, Any]]]]
+    ] = None,
     in_transaction: Optional[Callable[[Any, Dict[str, Any]], Awaitable[Any]]] = None,
     **fields: Any,
 ) -> Optional[Dict[str, Any]]:
@@ -951,6 +955,23 @@ async def settle_execution(
                             ):
                                 return None
 
+                # DALTON-HOOK(dalton-notify): resolve pending_settlement inside FOR UPDATE row lock before settling
+                eff_to = to
+                eff_strike = strike
+                eff_schedule = schedule
+                eff_fields = dict(fields)
+                if resolve_pending_in_lock is not None and prior_run_id is None:
+                    pending_override = await resolve_pending_in_lock(dict(prior))
+                    if isinstance(pending_override, Mapping):
+                        if "to" in pending_override:
+                            eff_to = pending_override["to"]
+                        if "strike" in pending_override:
+                            eff_strike = pending_override["strike"]
+                        if "schedule" in pending_override:
+                            eff_schedule = pending_override["schedule"]
+                        if isinstance(pending_override.get("fields"), Mapping):
+                            eff_fields.update(pending_override["fields"])
+
                 # DALTON-HOOK(automation-continuation-identity): explicit uuid casts for prior/CAS queries
                 await cur.execute(f"""
                     SELECT p.failure_reason, p.delivery_result
@@ -973,7 +994,7 @@ async def settle_execution(
                     where_clause = "automation_execution_id = %s::uuid"
                     where_params = [execution_id]
                 query, update_params = _execution_update(
-                    to, where_clause, where_params, fields
+                    eff_to, where_clause, where_params, eff_fields
                 )
                 await cur.execute(query, update_params)
                 updated_row = await cur.fetchone()
@@ -981,9 +1002,9 @@ async def settle_execution(
                     return None
                 row = dict(updated_row)
 
-                if strike in ("count", "fuse"):
-                    await _count_strike(cur, automation_id, fuse=strike == "fuse")
-                elif strike == "reset":
+                if eff_strike in ("count", "fuse"):
+                    await _count_strike(cur, automation_id, fuse=eff_strike == "fuse")
+                elif eff_strike == "reset":
                     # DALTON-HOOK(company-automations): success keeps disable_reason
                     # A success keeps disable_reason. Only an explicit resume
                     # or enable clears it. A disabled automation also keeps its
@@ -996,9 +1017,9 @@ async def settle_execution(
                         WHERE automation_id = %s
                     """, (automation_id,))
                 # After the strike, which may have disabled the automation.
-                if schedule is not None:
+                if eff_schedule is not None:
                     await cur.execute(
-                        _SCHEDULE_SQL[schedule], (automation_id, prior["created_at"])
+                        _SCHEDULE_SQL[eff_schedule], (automation_id, prior["created_at"])
                     )
                 settled = {
                     **row,

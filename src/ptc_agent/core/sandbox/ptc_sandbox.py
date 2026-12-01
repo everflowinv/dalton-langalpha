@@ -1267,8 +1267,14 @@ class PTCSandbox:
         local_skill_names: set[str],
         *,
         existing_lock: dict[str, Any] | None = None,
+        remote_manifest: dict[str, Any] | None = None,
     ) -> set[str]:  # DALTON-HOOK(standalone-core)
-        return await _assets._prune_remote_skills(self, local_skill_names, existing_lock=existing_lock)
+        return await _assets._prune_remote_skills(
+            self,
+            local_skill_names,
+            existing_lock=existing_lock,
+            remote_manifest=remote_manifest,
+        )
 
     async def _upload_skills(
         self,

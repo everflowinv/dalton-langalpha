@@ -177,13 +177,13 @@ A `Strong` with an empty observed column is an opinion in a table. Keep the obse
 
 **For an investment context:**
 
-| Scenario | Probability | Key driver |
+| Scenario | Key competitive driver | Observable evidence / trigger |
 |---|---|---|
-| Bull | 30% | Share gains, margin expansion |
-| Base | 50% | Current trajectory continues |
-| Bear | 20% | Competitive pressure, margin compression |
+| Bull | Share gains, margin expansion | e.g. net retention acceleration, tier-1 wins |
+| Base | Current trajectory continues | e.g. stable share and margins |
+| Bear | Competitive pressure, margin compression | e.g. price cuts, rising churn |
 
-Scenarios follow `.agents/skills/dalton-conventions/references/risk-reward.md` (§2, no invented probabilities), and each scenario names the competitive driver that produces it.
+Scenarios follow `.agents/skills/dalton-conventions/references/risk-reward.md` (§2, no invented probabilities), and each scenario names the competitive driver and observable evidence that produce it.
 
 ## Quality checklist
 
@@ -197,11 +197,11 @@ Verify before delivery. Deck and document formatting has its own checklist in `.
 **Provenance**
 - Every figure carries an as-of and one evidence label.
 - Every number cites its source following `.agents/skills/dalton-conventions/references/writing.md` (§4).
-- Missing metrics read `not disclosed` with a table note saying what was searched, and no cell holds an unlabelled estimate.
+- Missing metrics follow `.agents/skills/dalton-conventions/references/evidence-and-sources.md` (§7: distinguish `not obtained in this run`, confirmed `not disclosed`, and tool failures) with a table note saying what was searched, and no cell holds an unlabelled estimate.
 - Values taken from user-supplied files match those files exactly, and one metric shows one value everywhere it appears.
 
 **Analysis**
 - Moat ratings sit beside their observed evidence.
-- Scenario probabilities sum to one, or the weighting is withheld.
+- Each scenario names its competitive driver and observable evidence without invented point probabilities (following `.agents/skills/dalton-conventions/references/risk-reward.md` §2).
 - The comparison table's rows merge only where the hub's row-merge discipline allows.
 - The artifact states its readiness posture and meets its scope without padding.

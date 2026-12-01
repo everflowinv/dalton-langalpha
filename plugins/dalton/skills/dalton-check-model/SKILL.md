@@ -173,7 +173,7 @@ Material inputs are the ones the output moves with: revenue and margin drivers, 
 
 ## Step 8: Write the report
 
-Save deliverables to `{task}/`.
+Save standalone audit reports under `research/` by default (or to the output path specified by the caller/workflow), and follow `.agents/skills/dalton-conventions/references/writing.md` for citations.
 
 ### Readiness posture, at the top
 
@@ -243,6 +243,6 @@ Group the log by owner at the end of the report, so each owner's list is a task 
 - **Sign conventions** on cash outflows are the second most common
 - **A model that "works" can still be wrong.** Sanity-check outputs against sector benchmarks and against where the stock trades
 - **VBA**: note any macro-driven calculation, which cannot be audited from formulas alone and blocks a decision-grade posture
-- **Report, do not repair.** Findings and suggested fixes go to the user (save standalone audit notes under `research/` and follow `.agents/skills/dalton-conventions/references/writing.md` for citations); the model changes when they ask for it. When they do ask, the edit runs under `.agents/skills/dalton-model/SKILL.md`, which keeps the original intact and logs every write
+- **Report, do not repair.** Findings and suggested fixes go to the user; the model changes when they ask for it. When they do ask, the edit runs under `.agents/skills/dalton-model/SKILL.md`, which keeps the original intact and logs every write
 
 > For Excel formatting standards, the verification scripts and their flags, see `.agents/skills/xlsx/SKILL.md`.

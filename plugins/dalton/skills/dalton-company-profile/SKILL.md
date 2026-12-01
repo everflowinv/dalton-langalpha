@@ -264,7 +264,7 @@ Quadrant 4 has no share price, so it becomes holders and history: top five holde
 
 ## Compact profile
 
-When the profile has to sit inside a memo, a deck or a chat message rather than on its own page, compress it to one concise paragraph in a fixed order: what the company does and how it makes money, scale (revenue, growth, margin) with the period, the balance-sheet and positioning facts that bear on the reader's decision, the valuation context with its as-of, and the one thing that would change the picture. Every number carries its period and source, and the same never-silently-omit list applies: what is not sourced is named in the last sentence.
+When the profile has to sit inside a memo, a deck or a chat message rather than on its own page, compress it to one concise paragraph in a fixed order: what the company does and how it makes money, scale (revenue, growth, margin) with the period, the balance-sheet and positioning facts that bear on the reader's decision, the valuation context with its as-of, and the one thing that would change the picture. Every number carries its period and source, and the same never-silently-omit list applies: what is not sourced is named in the last sentence. When embedded into a Dalton Markdown report or draft, adopt Dalton's inline `[引用N]` citation format backed by the report's `## 引用` table (per `.agents/skills/dalton-conventions/references/writing.md` §4), keeping the one-line slide footer only for the standalone `.pptx` page.
 
 ## Profile decks
 
@@ -280,7 +280,7 @@ When the user asked for two or three more slides, the profile slide does not cha
 - [ ] `check.py --strict` passes.
 - [ ] The montage was rendered and looked at, not just generated.
 - [ ] Nothing under 10pt, table text at 14pt, at most two font families.
-- [ ] Source line names the tools behind the numbers and the as-of date.
+- [ ] Standalone slide: source line names the tools behind the numbers and the as-of date (with full provenance in working notes); when embedded in a Dalton Markdown report, figures carry inline `[引用N]` citations backed by `## 引用`.
 - [ ] The build script sits next to the deck and reruns cleanly.
 
 Content, before the render is looked at:

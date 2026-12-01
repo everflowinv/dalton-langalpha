@@ -1084,6 +1084,34 @@ def cmd_diff(args):
           "direction_flips": flips, "largest_divergence_moves": moves[:6]})
 
 
+def _resolve_plan_entry(server_name: str) -> str:
+    helper_path = (
+        Path(__file__).resolve().parents[2]
+        / "dalton-conventions"
+        / "scripts"
+        / "connector_transport.py"
+    )
+    if helper_path.is_file():
+        spec = importlib.util.spec_from_file_location("_dalton_ct_gcw", helper_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            fn = getattr(mod, "resolve_batch4_plan_entry", None)
+            if callable(fn):
+                return str(fn(server_name))
+    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
+    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
+    if raw_b4 in {"1", "true", "yes", "on"} and raw_mode not in {"", "full"}:
+        return "dedicated"
+    if raw_b4 in {"", "0", "false", "no", "off"} and raw_mode in {"", "full"}:
+        return "legacy"
+    return "unavailable"
+
+
+def _is_batch4_server_active(server_name: str) -> bool:
+    return _resolve_plan_entry(server_name) == "dedicated"
+
+
 def cmd_plan(args):
     idx = build_index(args.as_of)
     scored = []
@@ -1115,6 +1143,27 @@ def cmd_plan(args):
     due = [{key: row[key] for key in ("id", "subsector", "company", "claim", "metric", "threshold", "due")}
            for row in read_checkpoints()
            if row["status"] == "open" and parse_date(row["due"]) <= anchor]
+    ae_entry = _resolve_plan_entry("dalton_alphaengine")
+    comm_entry = _resolve_plan_entry("dalton_community")
+    sec_entry = _resolve_plan_entry("dalton_sec")
+    if ae_entry == "dedicated":
+        ae_next = "web_search(query, start_date, end_date)；点名公司的卖方用 dalton_alphaengine.search_library(query=中文名, start=..., end=..., limit=..., params={\"sort\": \"relevance\", \"document_categories\": [\"foreign_report\"]})，再 dalton_alphaengine.get_document。主题检索才传 industry_names。带 query 时 sort 只用 relevance"
+    elif ae_entry == "legacy":
+        ae_next = "web_search(query, start_date, end_date)；点名公司的卖方用 research(route=\"alphaengine\", operation=\"search_library\", query=中文名, start, end, limit, params={\"sort\": \"relevance\", \"document_categories\": [\"foreign_report\"]})，再 get_document。主题检索才传 industry_names。带 query 时 sort 只用 relevance"  # b3b_steady-compat
+    else:
+        ae_next = "web_search(query, start_date, end_date)；当前未挂载 dalton_alphaengine 且旧桥不可用，跳过卖方库检索并在正文记录缺口"
+    if comm_entry == "dedicated":
+        comm_next = "dalton_community.last30days(query=..., days=7, plan={\"subqueries\": [{\"search_query\": ..., \"ranking_query\": ...}]})"
+    elif comm_entry == "legacy":
+        comm_next = "community(route=\"last30days\", operation=\"search\", query, days=7, plan={\"subqueries\": [{\"search_query\": ..., \"ranking_query\": ...}]})"  # b3b_steady-compat
+    else:
+        comm_next = "当前未挂载 dalton_community 且旧桥不可用，跳过 last30days 社区检索并记录缺口"
+    if sec_entry == "dedicated":
+        sec_next = "美股公告用 dalton_sec.list_filings(ticker=..., form=...)"
+    elif sec_entry == "legacy":
+        sec_next = "美股公告用 finance(route=\"sec\", operation=\"list-filings\", ticker, form)"  # b3b_steady-compat
+    else:
+        sec_next = "当前未挂载 dalton_sec 且旧桥 SEC 入口不可用，改用公开 SEC EDGAR / WebFetch 并记录缺口"
     emit({"ok": True, "as_of_anchor": friday, "friday": friday,
           "requested_as_of": idx["requested_as_of"], "price_as_of": idx["price_as_of"],
           "holiday_note": idx["holiday_note"], "missing_count": idx["missing_count"],
@@ -1140,11 +1189,11 @@ def cmd_plan(args):
           "next": [
               "跑 earnings --lookback 10 --days 21，先用已披露的财报解释本周，再给待验证写到期日",
               "跑 names --subsector <key> 取 ae_query，按顺序试，中文名只来自这份输出",
-              "web_search(query, start_date, end_date)；点名公司的卖方用 research(route=\"alphaengine\", operation=\"search_library\", query=中文名, start, end, limit, params={\"sort\": \"relevance\", \"document_categories\": [\"foreign_report\"]})，再 get_document。主题检索才传 industry_names。带 query 时 sort 只用 relevance",
+              ae_next,
               "dalton_guidepoint.search_library(query=..., start=..., end=..., limit=30, params={\"keywords\": [...], \"recency_bias\": 50})",
-              "community(route=\"last30days\", operation=\"search\", query, days=7, plan={\"subqueries\": [{\"search_query\": ..., \"ranking_query\": ...}]})",
+              comm_next,
               "日股披露跑 jp-disclosures；标题没有数字的 guidance 与 monthly_sales 用 WebFetch 打开 PDF",
-              "美股公告用 finance(route=\"sec\", operation=\"list-filings\", ticker, form)",
+              sec_next,
               "每条结论进正文前要有可核对数字、口径与期间、基数或同比基准",
               "品牌方自述要有下游、渠道、上游或平台侧印证，否则只进观察项",
           ]})

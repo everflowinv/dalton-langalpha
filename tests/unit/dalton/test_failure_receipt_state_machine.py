@@ -139,6 +139,23 @@ class _InMemoryFailureNoticeDB:
                         cur.rowcount = 1
                     return
 
+                if "UPDATE automation_executions SET delivery = delivery - 'pending_settlement'" in s:
+                    eid = str(p[0])
+                    rec = db.automation_executions.get(eid)
+                    if rec and isinstance(rec.get("delivery"), dict) and "pending_settlement" in rec["delivery"]:
+                        updated_del = dict(rec["delivery"])
+                        updated_del.pop("pending_settlement", None)
+                        rec["delivery"] = updated_del
+                        cur.rowcount = 1
+                    return
+
+                if "SELECT status FROM automation_executions WHERE automation_execution_id =" in s:
+                    eid = str(p[0])
+                    rec = db.automation_executions.get(eid)
+                    if rec is not None:
+                        last_rows = [{"status": rec.get("status")}]
+                    return
+
                 if "FROM dalton_data_task_defs" in s:
                     jk = str(p[0])
                     if jk in db.data_task_defs:
@@ -2922,3 +2939,1852 @@ async def test_process_due_failure_notices_rechecks_deadline_after_claim_and_rel
     assert db.targets[tr_id]["claim_expires_at"] is None
 
 
+@pytest.mark.asyncio
+async def test_pending_settlement_persisted_before_settle_with_retry_and_switch_off_contrast(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Any,
+) -> None:
+    """Item 3: With switch ON, pending_settlement is persisted BEFORE settle() with finite retries;
+    exhausted persist retries write atomically (mode 0600) to the local disk spool under var/dalton/,
+    replay on startup/sweeper, retain the file until the execution row is confirmed terminal, and
+    warn+retain if flush updates 0 rows on an unsettled row. With switch OFF, no pre-settle write
+    or spool file is created."""
+    import logging
+    import stat
+
+    from fastapi import HTTPException
+    from src.dalton.database import automation_recycle as recycle_mod
+    from src.server.database import automation_executions as exec_db
+    from src.server.services import account as account_mod
+    from src.server.services import automation_executor as executor_mod
+    from src.server.services import automation_outcomes as outcomes_mod
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services import webhook_client as wh_mod
+    from src.server.services.turn_runtime import TurnRoute
+
+    caplog.set_level(logging.WARNING, logger=fr_mod.logger.name)
+    monkeypatch.setenv("DALTON_BACKEND_VAR_DIR", str(tmp_path))
+    spool_dir = fr_mod.get_pending_settlement_spool_dir()
+    assert spool_dir == tmp_path / "pending_settlements"
+
+    orig_wake = fr_mod.wake_failure_notice_dispatcher
+    orig_begin = exec_db.begin_execution_if_not_deleted
+    orig_touch = exec_db.touch_execution
+    orig_settle_exec = exec_db.settle_execution
+    orig_get_exec = exec_db.get_execution_for_settlement
+    orig_acc_standing = account_mod.read_standing
+    orig_settle_standing = settle_mod.read_standing
+    orig_turn_place = executor_mod._turn_place
+    orig_turn_route = executor_mod.turn_route
+    orig_park = executor_mod.park_for_computer
+    orig_creds = executor_mod._credentials
+    orig_credit_limit = executor_mod.enforce_credit_limit
+
+    def _setup_executor_env(
+        db: _InMemoryFailureNoticeDB,
+        exec_id: str,
+        auto_id: str,
+        user_id: str,
+        *,
+        db_conn_factory: Any,
+        settle_impl: Any,
+    ) -> dict[str, Any]:
+        one_shot_auto = {
+            "automation_id": auto_id,
+            "user_id": user_id,
+            "name": "AAPL Price Alert",
+            "trigger_type": "price",
+            "trigger_config": {
+                "symbol": "AAPL",
+                "conditions": [{"type": "price_above", "value": 200}],
+                "retrigger": {"mode": "one_shot"},
+            },
+            "instruction": "Alert me",
+            "thread_strategy": "new",
+            "workspace_id": None,
+            "delivery_config": None,
+            "metadata": None,
+        }
+        monkeypatch.setattr(fr_mod, "get_db_connection", db_conn_factory)
+        monkeypatch.setattr(recycle_mod, "get_db_connection", db_conn_factory)
+        monkeypatch.setattr(
+            fr_mod,
+            "wake_failure_notice_dispatcher",
+            create_autospec(orig_wake, return_value=None),
+        )
+        monkeypatch.setattr(
+            exec_db,
+            "begin_execution_if_not_deleted",
+            create_autospec(
+                orig_begin,
+                side_effect=lambda eid, *, started_at: {
+                    "conversation_thread_id": None,
+                    "conversation_response_id": None,
+                    "scheduled_at": NOW,
+                    "wait_reason": None,
+                    "awaits_computer": False,
+                    "checked_computer_id": None,
+                    "llm_model": None,
+                    "reasoning_effort": None,
+                    "llm_model_system_only": False,
+                    "snapshot_taken": True,
+                },
+            ),
+        )
+        monkeypatch.setattr(
+            exec_db,
+            "touch_execution",
+            create_autospec(orig_touch, return_value=None),
+        )
+        monkeypatch.setattr(
+            exec_db,
+            "settle_execution",
+            create_autospec(orig_settle_exec, side_effect=settle_impl),
+        )
+        monkeypatch.setattr(
+            exec_db,
+            "get_execution_for_settlement",
+            create_autospec(
+                orig_get_exec,
+                side_effect=lambda eid: db.automation_executions.get(eid),
+            ),
+        )
+        wh_double = create_autospec(wh_mod.WebhookClient, instance=True)
+        wh_double.fire_event.return_value = None
+        monkeypatch.setattr(settle_mod, "WebhookClient", lambda: wh_double)
+        standing = create_autospec(account_mod.Standing, instance=True)
+        standing.suspended = False
+        standing.refuse_if_suspended.return_value = None
+        monkeypatch.setattr(
+            account_mod,
+            "read_standing",
+            create_autospec(orig_acc_standing, return_value=standing),
+        )
+        monkeypatch.setattr(
+            settle_mod,
+            "read_standing",
+            create_autospec(orig_settle_standing, return_value=standing),
+        )
+        monkeypatch.setattr(
+            executor_mod,
+            "_turn_place",
+            create_autospec(
+                orig_turn_place,
+                return_value=executor_mod._Place(workspace=None, thread_id=None),
+            ),
+        )
+        route_double = create_autospec(TurnRoute, instance=True)
+        route_double.workspace_id = None
+        monkeypatch.setattr(
+            executor_mod,
+            "turn_route",
+            create_autospec(orig_turn_route, return_value=route_double),
+        )
+        monkeypatch.setattr(
+            executor_mod,
+            "park_for_computer",
+            create_autospec(orig_park, return_value=False),
+        )
+        monkeypatch.setattr(
+            executor_mod,
+            "_credentials",
+            create_autospec(orig_creds, return_value=(False, False)),
+        )
+        quota_exc = HTTPException(
+            status_code=429,
+            detail={"type": "credit_limit_exceeded", "message": "Monthly usage limit reached"},
+        )
+        monkeypatch.setattr(
+            executor_mod,
+            "enforce_credit_limit",
+            create_autospec(orig_credit_limit, side_effect=quota_exc),
+        )
+        return one_shot_auto
+
+    # --- Case A (Switch ON): pending_settlement persisted BEFORE settle(); survives settle + DB outage ---
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setattr(fr_mod, "PENDING_SETTLEMENT_PERSIST_BACKOFF_SECONDS", (0.0, 0.0))
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    conn = db.make_conn()
+    user_id = "user-item3-a"
+    open_id = "ou_item3_a"
+    auto_id = str(uuid4())
+    exec_id = str(uuid4())
+    db.add_identity(user_id, "feishu", open_id)
+    db.user_prefs[user_id] = {
+        "model_preference": {
+            "dalton_notify_enabled": True,
+            "dalton_notify_targets": [f"feishu:user:{open_id}"],
+        }
+    }
+    db.automation_executions[exec_id] = {
+        "automation_execution_id": exec_id,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    db_outage = {"down": False}
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def _conn_with_outage(existing: Any = None):
+        if existing is not None:
+            yield existing
+            return
+        if db_outage["down"]:
+            raise psycopg.OperationalError("db outage during settle")
+        yield conn
+
+    def _on_sql(sql: str, _params: Any) -> None:
+        if "pending_settlement" in sql and "jsonb_set" in sql:
+            events.append("persist_pending_settlement")
+
+    db.on_sql = _on_sql
+
+    async def _settle_with_outage(
+        eid: str,
+        *,
+        automation_id: str,
+        from_statuses: Any,
+        to: str,
+        strike: Any = None,
+        schedule: Any = None,
+        in_transaction: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        events.append("enter_settle")
+        rec = db.automation_executions[eid]
+        if rec["status"] not in from_statuses:
+            return None
+        if not db_outage["down"] and events.count("enter_settle") == 1:
+            # DB goes down right inside the first settle -> rollback AND post-rollback DB writes would fail!
+            db_outage["down"] = True
+            raise psycopg.OperationalError("simulated tx failure + immediate DB outage")
+        snap_rec = dict(rec)
+        rec["status"] = to
+        rec["failure_reason"] = fields.get("failure_reason")
+        rec["error_message"] = fields.get("error_message")
+        settled_row = {
+            **rec,
+            "settled_from": snap_rec["status"],
+            "previous_failure_reason": None,
+            "previous_delivery_result": None,
+        }
+        if in_transaction is not None:
+            await in_transaction(conn, settled_row)
+        return settled_row
+
+    auto_a = _setup_executor_env(
+        db, exec_id, auto_id, user_id, db_conn_factory=_conn_with_outage, settle_impl=_settle_with_outage
+    )
+    with pytest.raises(psycopg.OperationalError, match="simulated tx failure"):
+        await executor_mod.AutomationExecutor().execute(auto_a, exec_id)
+
+    # Persisted strictly BEFORE settle was entered, so even with immediate DB outage it survived!
+    assert events[:2] == ["persist_pending_settlement", "enter_settle"]
+    saved_a = fr_mod.read_pending_settlement(db.automation_executions[exec_id])
+    assert saved_a is not None
+    assert saved_a["failure_reason"] == "usage_limit"
+    assert saved_a["schedule_action"] == "close_price"
+
+    # DB recovers -> settle_abandoned recovers exact outcome & strips pending_settlement on commit
+    db_outage["down"] = False
+    recovered_a = await settle_mod.settle_abandoned(
+        auto_a, db.automation_executions[exec_id], quiet_for=300
+    )
+    assert recovered_a is outcomes_mod.Outcome.LIMITED
+    assert db.automation_executions[exec_id]["status"] == "failed"
+    assert db.automation_executions[exec_id]["failure_reason"] == "usage_limit"
+    assert "pending_settlement" not in (db.automation_executions[exec_id].get("delivery") or {})
+    assert len(db.notices) == 1
+
+    # --- Case B (Switch ON): transient persist failures retry finitely and succeed on 3rd try ---
+    exec_b = str(uuid4())
+    db.automation_executions[exec_b] = {
+        "automation_execution_id": exec_b,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "delivery": None,
+    }
+    flaky_attempts = {"n": 0}
+
+    @asynccontextmanager
+    async def _flaky_persist_conn(existing: Any = None):
+        if existing is not None:
+            yield existing
+            return
+        flaky_attempts["n"] += 1
+        if flaky_attempts["n"] <= 2:
+            raise psycopg.OperationalError("transient db blip")
+        yield conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _flaky_persist_conn)
+    rec_b = fr_mod.build_pending_settlement_record(
+        outcome="limited",
+        failure_reason="usage_limit",
+        is_quota_limit=True,
+        schedule_policy="close_alert",
+        schedule_action="close_price",
+        error="Monthly usage limit reached",
+    )
+    ok_b = await fr_mod.persist_pending_settlement(
+        exec_b, rec_b, max_attempts=3, backoff_seconds=(0.0, 0.0)
+    )
+    assert ok_b is True
+    assert flaky_attempts["n"] == 3
+    assert fr_mod.read_pending_settlement(db.automation_executions[exec_b]) is not None
+
+    # --- Case C (Switch ON): all persist attempts exhausted -> ERROR log + 0600 atomic disk spool ---
+    caplog.clear()
+    exec_c = str(uuid4())
+    db.automation_executions[exec_c] = {
+        "automation_execution_id": exec_c,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "delivery": None,
+    }
+    always_fail_calls = {"n": 0}
+
+    @asynccontextmanager
+    async def _always_down_conn(existing: Any = None):
+        if existing is not None:
+            yield existing
+            return
+        always_fail_calls["n"] += 1
+        raise psycopg.OperationalError("db completely unreachable")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _always_down_conn)
+    ok_c = await fr_mod.persist_pending_settlement(
+        exec_c, rec_b, max_attempts=3, backoff_seconds=(0.0, 0.0)
+    )
+    assert ok_c is False
+    assert always_fail_calls["n"] == 3
+    assert any(
+        r.levelno == logging.ERROR and "Exhausted 3 attempt(s)" in r.message
+        for r in caplog.records
+    )
+    spool_file_c = spool_dir / f"{exec_c}.json"
+    assert spool_file_c.is_file()
+    assert stat.S_IMODE(spool_file_c.stat().st_mode) == 0o600
+    assert fr_mod.has_spooled_pending_settlements() is True
+    # Any process on the same host (including after restart) reads the spooled record
+    assert fr_mod.read_pending_settlement(db.automation_executions[exec_c]) is not None
+
+    # Once DB recovers, flush writes pending_settlement durably into PostgreSQL AND keeps the
+    # spool file on disk until the execution row is confirmed in a terminal state.
+    @asynccontextmanager
+    async def _recovered_conn(existing: Any = None):
+        yield existing if existing is not None else conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _recovered_conn)
+    flushed = await fr_mod.flush_unpersisted_pending_settlements()
+    assert flushed == 1
+    assert "pending_settlement" in (db.automation_executions[exec_c].get("delivery") or {})
+    assert spool_file_c.is_file()  # Still running -> kept until terminal!
+
+    # Once another process settles exec_c to terminal status, next flush verifies terminal status
+    # and removes the spool file.
+    db.automation_executions[exec_c]["status"] = "failed"
+    flushed_after_terminal = await fr_mod.flush_unpersisted_pending_settlements()
+    assert flushed_after_terminal == 0
+    assert not spool_file_c.exists()
+
+    # --- Case C2: flush UPDATE affects 0 rows while row is STILL unsettled -> retain file + WARNING ---
+    caplog.clear()
+    exec_c2 = str(uuid4())
+    db.automation_executions[exec_c2] = {
+        "automation_execution_id": exec_c2,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "delivery": None,
+    }
+    monkeypatch.setattr(fr_mod, "get_db_connection", _always_down_conn)
+    assert await fr_mod.persist_pending_settlement(
+        exec_c2, rec_b, max_attempts=1, backoff_seconds=(0.0,)
+    ) is False
+    spool_file_c2 = spool_dir / f"{exec_c2}.json"
+    assert spool_file_c2.is_file()
+
+    # Simulate UPDATE returning rowcount=0 while SELECT status reports 'running'
+    class _ZeroRowUpdateCursor:
+        rowcount = 0
+
+        def __init__(self) -> None:
+            self._rows: list[dict[str, Any]] = []
+
+        async def __aenter__(self) -> "_ZeroRowUpdateCursor":
+            return self
+
+        async def __aexit__(self, *_a: Any) -> bool:
+            return False
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            s = " ".join(str(sql).split())
+            self._rows = []
+            self.rowcount = 0
+            if "SELECT status FROM automation_executions" in s:
+                self._rows = [{"status": "running"}]
+
+        async def fetchone(self) -> dict[str, Any] | None:
+            return self._rows[0] if self._rows else None
+
+    class _ZeroRowUpdateConn:
+        def cursor(self, **_kw: Any) -> _ZeroRowUpdateCursor:
+            return _ZeroRowUpdateCursor()
+
+    @asynccontextmanager
+    async def _zero_row_conn(existing: Any = None):
+        yield existing if existing is not None else _ZeroRowUpdateConn()
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _zero_row_conn)
+    assert await fr_mod.flush_unpersisted_pending_settlements() == 0
+    assert spool_file_c2.is_file()  # MUST be retained!
+    assert any(
+        r.levelno == logging.WARNING and "still unsettled" in r.message
+        for r in caplog.records
+    )
+    fr_mod.clear_unpersisted_pending_settlement(exec_c2)
+    assert not spool_file_c2.exists()
+
+    # --- Case D (Switch OFF): no pre-settle persist on normal settle; no spool file on error ---
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "0")
+    exec_d = str(uuid4())
+    db.automation_executions[exec_d] = {
+        "automation_execution_id": exec_d,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    monkeypatch.setattr(fr_mod, "get_db_connection", _always_down_conn)
+    assert await fr_mod.persist_pending_settlement(
+        exec_d, rec_b, max_attempts=1, backoff_seconds=(0.0,)
+    ) is False
+    assert not (spool_dir / f"{exec_d}.json").exists()
+    off_events: list[str] = []
+    db.on_sql = lambda sql, _p: (
+        off_events.append("persist_pending_settlement")
+        if ("pending_settlement" in sql and "jsonb_set" in sql)
+        else None
+    )
+
+    async def _settle_off_ok(
+        eid: str,
+        *,
+        automation_id: str,
+        from_statuses: Any,
+        to: str,
+        in_transaction: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        off_events.append("enter_settle")
+        rec = db.automation_executions[eid]
+        rec["status"] = to
+        return {
+            **rec,
+            "settled_from": "running",
+            "previous_failure_reason": None,
+            "previous_delivery_result": None,
+        }
+
+    auto_d = _setup_executor_env(
+        db, exec_d, auto_id, user_id, db_conn_factory=_recovered_conn, settle_impl=_settle_off_ok
+    )
+    await executor_mod.AutomationExecutor().execute(auto_d, exec_d)
+    assert off_events == ["enter_settle"]
+    assert db.automation_executions[exec_d]["delivery"] is None
+
+
+@pytest.mark.asyncio
+async def test_recovery_settlement_deduplicates_subscription_fallback_notice_in_excerpt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 5: Recovery settlement via pending_settlement must not duplicate a subscription
+    fallback notice that the executor already prepended to excerpt before rollback."""
+    from src.dalton.database import automation_recycle as recycle_mod
+    from src.dalton.services import automation_subscription_fallback as auto_fb_mod
+    from src.server.database import automation_executions as exec_db
+    from src.server.services import account as account_mod
+    from src.server.services import automation_outcomes as outcomes_mod
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services import webhook_client as wh_mod
+
+    notice = (
+        "gemini-4-hydrogen-high-oauth 的登录已失效，本次改用 gpt-6.2-sol-oauth；"
+        "请到设置里重新连接"
+    )
+    # Direct idempotency checks (single-line, with body, multi-line full-prefix-only, and delivery text)
+    assert auto_fb_mod.prepend_fallback_notice_to_excerpt(notice, notice) == notice
+    with_body = f"{notice}\nSummary body line"
+    assert auto_fb_mod.prepend_fallback_notice_to_excerpt(notice, with_body) == with_body
+    assert auto_fb_mod.prepend_fallback_notice_to_text(notice, notice) == notice
+    assert auto_fb_mod.prepend_fallback_notice_to_text(notice, f"{notice}\n\nBody") == f"{notice}\n\nBody"
+    # Multi-line notice: full-prefix match deduplicates, partial line overlap does NOT drop/reorder lines
+    multiline_notice = "Line A fallback notice\nLine B fallback notice"
+    assert auto_fb_mod.prepend_fallback_notice_to_excerpt(multiline_notice, multiline_notice) == multiline_notice
+    assert (
+        auto_fb_mod.prepend_fallback_notice_to_excerpt(multiline_notice, f"{multiline_notice}\nBody")
+        == f"{multiline_notice}\nBody"
+    )
+    partial_overlap = "Line B fallback notice\nUser body"
+    assert (
+        auto_fb_mod.prepend_fallback_notice_to_excerpt(multiline_notice, partial_overlap)
+        == f"{multiline_notice}\n{partial_overlap}"
+    )
+    assert (
+        auto_fb_mod.prepend_fallback_notice_to_text(multiline_notice, partial_overlap)
+        == f"{multiline_notice}\n\n{partial_overlap}"
+    )
+    # Non-matching excerpt still prepends normally (switch OFF/normal contrast)
+    assert auto_fb_mod.prepend_fallback_notice_to_excerpt(notice, "Plain body") == f"{notice}\nPlain body"
+
+    # End-to-end recovery via settle_abandoned with pending_settlement carrying the notice
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    exec_id = str(uuid4())
+    auto_id = str(uuid4())
+    user_id = "user-item5"
+    automation = {
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "name": "Daily Watch",
+        "trigger_type": "cron",
+        "instruction": "Check market",
+        "thread_strategy": "new",
+        "workspace_id": None,
+        "delivery_config": None,
+        "metadata": None,
+    }
+    pending_rec = fr_mod.build_pending_settlement_record(
+        outcome="limited",
+        failure_reason="usage_limit",
+        is_quota_limit=True,
+        schedule_policy="rearm",
+        schedule_action=None,
+        error="Monthly usage limit reached",
+        excerpt=notice,
+    )
+    exec_row = {
+        "automation_execution_id": exec_id,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": {
+            "subscription_fallback": True,
+            "pending_settlement": pending_rec,
+        },
+    }
+
+    monkeypatch.setattr(
+        auto_fb_mod,
+        "get_execution_fallback_notice",
+        create_autospec(auto_fb_mod.get_execution_fallback_notice, return_value=notice),
+    )
+    standing = create_autospec(account_mod.Standing, instance=True)
+    standing.suspended = False
+    monkeypatch.setattr(
+        settle_mod,
+        "read_standing",
+        create_autospec(settle_mod.read_standing, return_value=standing),
+    )
+    wh_double = create_autospec(wh_mod.WebhookClient, instance=True)
+    wh_double.fire_event.return_value = None
+    monkeypatch.setattr(settle_mod, "WebhookClient", lambda: wh_double)
+    monkeypatch.setattr(
+        recycle_mod,
+        "automation_is_soft_deleted",
+        create_autospec(recycle_mod.automation_is_soft_deleted, return_value=False),
+    )
+
+    captured_excerpts: list[str | None] = []
+
+    async def _capture_settle(
+        eid: str,
+        *,
+        automation_id: str,
+        from_statuses: Any,
+        to: str,
+        in_transaction: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        captured_excerpts.append(fields.get("result_excerpt"))
+        return {
+            **exec_row,
+            "status": to,
+            "result_excerpt": fields.get("result_excerpt"),
+            "settled_from": "running",
+            "previous_failure_reason": None,
+            "previous_delivery_result": None,
+        }
+
+    monkeypatch.setattr(
+        exec_db,
+        "settle_execution",
+        create_autospec(exec_db.settle_execution, side_effect=_capture_settle),
+    )
+    recovered = await settle_mod.settle_abandoned(automation, exec_row, quiet_for=300)
+    assert recovered is outcomes_mod.Outcome.LIMITED
+    assert captured_excerpts == [notice]
+    assert captured_excerpts[0].count(notice) == 1
+
+
+@pytest.mark.asyncio
+async def test_in_lock_pending_settlement_overrides_abandoned_and_timeout_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """R2 Item 3: Abandoned sweep (interrupted / timeout / waiting) re-reads pending_settlement
+    inside the FOR UPDATE execution row lock; even if pending_settlement landed after the pre-lock
+    SELECT, settlement applies the quota failure reason, one-shot schedule_action, and failure notice
+    and strips pending_settlement in the same transaction. With switch OFF, no in-lock override runs."""
+    from src.dalton.database import automation_recycle as recycle_mod
+    from src.server.database import automation_executions as exec_db
+    from src.server.services import account as account_mod
+    from src.server.services import automation_outcomes as outcomes_mod
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services import webhook_client as wh_mod
+
+    monkeypatch.setenv("DALTON_BACKEND_VAR_DIR", str(tmp_path))
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    conn = db.make_conn()
+    user_id = "user-inlock-3"
+    open_id = "ou_inlock_3"
+    auto_id = str(uuid4())
+    db.add_identity(user_id, "feishu", open_id)
+    db.user_prefs[user_id] = {
+        "model_preference": {
+            "dalton_notify_enabled": True,
+            "dalton_notify_targets": [f"feishu:user:{open_id}"],
+        }
+    }
+
+    @asynccontextmanager
+    async def _db_conn(existing: Any = None):
+        yield existing if existing is not None else conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _db_conn)
+    monkeypatch.setattr(recycle_mod, "get_db_connection", _db_conn)
+    monkeypatch.setattr(
+        fr_mod,
+        "wake_failure_notice_dispatcher",
+        create_autospec(fr_mod.wake_failure_notice_dispatcher, return_value=None),
+    )
+    standing = create_autospec(account_mod.Standing, instance=True)
+    standing.suspended = False
+    monkeypatch.setattr(
+        settle_mod,
+        "read_standing",
+        create_autospec(settle_mod.read_standing, return_value=standing),
+    )
+    wh_double = create_autospec(wh_mod.WebhookClient, instance=True)
+    wh_double.fire_event.return_value = None
+    monkeypatch.setattr(settle_mod, "WebhookClient", lambda: wh_double)
+    monkeypatch.setattr(
+        settle_mod,
+        "is_execution_timed_out",
+        create_autospec(settle_mod.is_execution_timed_out, return_value=True),
+    )
+
+    one_shot_auto = {
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "name": "OneShot Quota Task",
+        "trigger_type": "price",
+        "trigger_config": {"retrigger": {"mode": "one_shot"}},
+        "instruction": "Check AAPL",
+        "thread_strategy": "new",
+        "workspace_id": None,
+        "delivery_config": None,
+        "metadata": None,
+    }
+
+    pending_rec = fr_mod.build_pending_settlement_record(
+        outcome="limited",
+        failure_reason="usage_limit",
+        is_quota_limit=True,
+        schedule_policy="close_alert",
+        schedule_action="close_price",
+        error="Monthly quota reached",
+    )
+
+    recorded_calls: list[dict[str, Any]] = []
+
+    async def _in_lock_settle_exec(
+        eid: str,
+        *,
+        automation_id: str,
+        from_statuses: Any,
+        to: str,
+        strike: Any = None,
+        schedule: Any = None,
+        resolve_pending_in_lock: Any = None,
+        in_transaction: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        prior = dict(db.automation_executions[eid])
+        eff_to = to
+        eff_strike = strike
+        eff_schedule = schedule
+        eff_fields = dict(fields)
+        if resolve_pending_in_lock is not None and prior.get("conversation_response_id") is None:
+            override = await resolve_pending_in_lock(prior)
+            if isinstance(override, dict):
+                eff_to = override.get("to", eff_to)
+                eff_strike = override.get("strike", eff_strike)
+                eff_schedule = override.get("schedule", eff_schedule)
+                if isinstance(override.get("fields"), dict):
+                    eff_fields.update(override["fields"])
+        recorded_calls.append(
+            {
+                "eid": eid,
+                "to": eff_to,
+                "strike": eff_strike,
+                "schedule": eff_schedule,
+                "failure_reason": eff_fields.get("failure_reason"),
+                "error_message": eff_fields.get("error_message"),
+                "had_in_lock_hook": resolve_pending_in_lock is not None,
+            }
+        )
+        db.automation_executions[eid]["status"] = eff_to
+        db.automation_executions[eid]["failure_reason"] = eff_fields.get("failure_reason")
+        settled = {
+            **db.automation_executions[eid],
+            "settled_from": prior["status"],
+            "delivery": prior.get("delivery"),
+            "previous_failure_reason": None,
+            "previous_delivery_result": None,
+        }
+        if in_transaction is not None:
+            await in_transaction(conn, settled)
+        return settled
+
+    monkeypatch.setattr(
+        exec_db,
+        "settle_execution",
+        create_autospec(exec_db.settle_execution, side_effect=_in_lock_settle_exec),
+    )
+
+    # Case A (Switch ON, timed-out abandoned sweep): stale pre-lock row has NO pending_settlement,
+    # but locked DB row HAS pending_settlement -> settles as LIMITED with close_price and clears it.
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    exec_timeout = str(uuid4())
+    stale_row_before_flush = {
+        "automation_execution_id": exec_timeout,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    # Concurrent flush landed in DB before FOR UPDATE acquired the lock
+    db.automation_executions[exec_timeout] = {
+        **stale_row_before_flush,
+        "delivery": {"pending_settlement": pending_rec},
+    }
+    res_timeout = await settle_mod.settle_abandoned(
+        one_shot_auto, stale_row_before_flush, quiet_for=300
+    )
+    assert res_timeout is outcomes_mod.Outcome.LIMITED
+    assert recorded_calls[-1]["to"] == "failed"
+    assert recorded_calls[-1]["failure_reason"] == "usage_limit"
+    assert recorded_calls[-1]["schedule"] == "close_price"
+    assert recorded_calls[-1]["had_in_lock_hook"] is True
+    assert "pending_settlement" not in (db.automation_executions[exec_timeout].get("delivery") or {})
+    assert len(db.notices) == 1
+
+    # Case B (Switch OFF, timed-out abandoned sweep): no in-lock hook, settles as TIMEOUT unchanged.
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "0")
+    exec_off = str(uuid4())
+    stale_off = {
+        "automation_execution_id": exec_off,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    db.automation_executions[exec_off] = {
+        **stale_off,
+        "delivery": {"pending_settlement": pending_rec},
+    }
+    res_off = await settle_mod.settle_abandoned(one_shot_auto, stale_off, quiet_for=300)
+    assert res_off is outcomes_mod.Outcome.TIMEOUT
+    assert recorded_calls[-1]["to"] == "timeout"
+    assert recorded_calls[-1]["had_in_lock_hook"] is False
+
+
+@pytest.mark.asyncio
+async def test_finish_and_list_finishing_automation_runs_enforce_gateway_epoch_and_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Items 4 & 5 (backend): list_finishing_automation_runs respects switch OFF (0 DB queries)
+    and switch ON (returns finishing runs); both list_finishing_automation_runs and finish_automation_run
+    enforce X-Gateway-Epoch inside the DB transaction and reject stale epochs with 409."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from src.dalton.app import channels_router as cr_mod
+    from src.dalton.database import channel_gateway as cg_mod
+    from src.dalton.database import weixin_multi_account as wx_db
+
+    exec_id = str(uuid4())
+    lease_state: dict[str, Any] = {
+        "epoch": 5,
+        "expires_at": NOW + timedelta(seconds=30),
+        "db_now": NOW,
+        "advance_on_row_lock": timedelta(0),
+        "epoch_after_row_lock": None,
+    }
+    rows_state: dict[str, dict[str, Any]] = {
+        exec_id: {
+            "execution_id": exec_id,
+            "user_id": "user-ep-1",
+            "workspace_id": None,
+            "thread_id": None,
+            "run_id": None,
+            "automation_name": "Epoch Brief",
+            "status": "finishing",
+            "finish_status": "failed",
+            "final_text": None,
+            "targets": [],
+        }
+    }
+    db_queries: list[str] = []
+    tx_rollbacks = 0
+
+    class _FakeEpochCursor:
+        def __init__(self) -> None:
+            self._rows: list[dict[str, Any]] = []
+
+        async def __aenter__(self) -> "_FakeEpochCursor":
+            return self
+
+        async def __aexit__(self, *_a: Any) -> bool:
+            return False
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            s = " ".join(str(sql).split())
+            db_queries.append(s)
+            self._rows = []
+            if "FROM dalton_channel_gateway_lease" in s:
+                self._rows = [
+                    {
+                        "epoch": lease_state["epoch"],
+                        "expires_at": lease_state["expires_at"],
+                        "db_now": lease_state["db_now"],
+                    }
+                ]
+            elif "FROM dalton_channel_automation_runs WHERE status = 'finishing'" in s:
+                self._rows = [
+                    dict(r) for r in rows_state.values() if r.get("status") == "finishing"
+                ]
+            elif "FROM dalton_channel_automation_runs WHERE execution_id = %s FOR UPDATE" in s:
+                eid = str(params[0])
+                if eid in rows_state:
+                    self._rows = [dict(rows_state[eid])]
+                if lease_state["advance_on_row_lock"]:
+                    lease_state["db_now"] = lease_state["db_now"] + lease_state["advance_on_row_lock"]
+                if lease_state["epoch_after_row_lock"] is not None:
+                    lease_state["epoch"] = lease_state["epoch_after_row_lock"]
+            elif "UPDATE dalton_channel_automation_runs SET status = 'finished'" in s:
+                eid = str(params[-1])
+                rows_state[eid]["status"] = "finished"
+                self._rows = [dict(rows_state[eid])]
+            elif "FROM dalton_channel_deliveries" in s:
+                self._rows = []
+            elif "FROM conversation_threads" in s:
+                self._rows = []
+
+        async def fetchone(self) -> dict[str, Any] | None:
+            return self._rows[0] if self._rows else None
+
+        async def fetchall(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _FakeEpochConn:
+        @asynccontextmanager
+        async def transaction(self):
+            nonlocal tx_rollbacks
+            snapshot = {k: dict(v) for k, v in rows_state.items()}
+            try:
+                yield
+            except Exception:
+                tx_rollbacks += 1
+                rows_state.clear()
+                rows_state.update(snapshot)
+                raise
+
+        def cursor(self, **_kw: Any) -> _FakeEpochCursor:
+            return _FakeEpochCursor()
+
+    @asynccontextmanager
+    async def _fake_get_db(existing: Any = None):
+        yield existing if existing is not None else _FakeEpochConn()
+
+    monkeypatch.setattr(cg_mod, "get_db_connection", _fake_get_db)
+
+    # 1. Switch OFF: list_finishing_automation_runs returns empty with zero DB queries
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "0")
+    off_res = await cg_mod.list_finishing_automation_runs(gateway_epoch=5)
+    assert off_res["failure_notice_enabled"] is False
+    assert off_res["automation_runs"] == []
+    assert db_queries == []
+
+    # 2. Switch ON: valid epoch lists finishing run; stale epoch rejected with 409
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    on_res = await cg_mod.list_finishing_automation_runs(gateway_epoch=5)
+    assert on_res["failure_notice_enabled"] is True
+    assert len(on_res["automation_runs"]) == 1
+    assert on_res["automation_runs"][0]["execution_id"] == exec_id
+
+    with pytest.raises(wx_db.StaleGatewayEpochError):
+        await cg_mod.list_finishing_automation_runs(gateway_epoch=4)
+
+    # 3. finish_automation_run rejects stale epoch BEFORE updating DB row
+    with pytest.raises(wx_db.StaleGatewayEpochError):
+        await cg_mod.finish_automation_run(
+            execution_id=exec_id,
+            status="failed",
+            mark_finished=True,
+            gateway_epoch=4,
+        )
+    assert rows_state[exec_id]["status"] == "finishing"
+
+    # 4. R3 Decision #3: Lease valid at Level 0b FOR SHARE check, but expires while waiting on
+    #    execution FOR UPDATE row lock -> post-lock recheck rejects, rolls back, and returns 409.
+    svc_tok = "t" * 40
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", svc_tok)
+    app = FastAPI()
+    app.include_router(cr_mod.channels_router)
+    client = TestClient(app)
+
+    db_queries.clear()
+    rollbacks_before = tx_rollbacks
+    lease_state["db_now"] = NOW
+    lease_state["expires_at"] = NOW + timedelta(seconds=10)
+    lease_state["advance_on_row_lock"] = timedelta(seconds=15)
+    expired_after_lock_http = client.post(
+        f"/channels/internal/automation-runs/{exec_id}/finish",
+        json={"status": "failed", "mark_finished": True},
+        headers={"X-Service-Token": svc_tok, "X-Gateway-Epoch": "5"},
+    )
+    assert expired_after_lock_http.status_code == 409
+    assert expired_after_lock_http.json().get("code") == "stale_gateway_epoch"
+    assert rows_state[exec_id]["status"] == "finishing"
+    assert tx_rollbacks == rollbacks_before + 1
+    # Verify lock order: initial FOR SHARE precedes FOR UPDATE, post-lock recheck has no FOR SHARE,
+    # and UPDATE SET status = 'finished' was never executed.
+    lease_idxs = [i for i, q in enumerate(db_queries) if "FROM dalton_channel_gateway_lease" in q]
+    row_lock_idx = next(
+        i for i, q in enumerate(db_queries)
+        if "FROM dalton_channel_automation_runs WHERE execution_id = %s FOR UPDATE" in q
+    )
+    assert len(lease_idxs) == 2
+    assert lease_idxs[0] < row_lock_idx < lease_idxs[1]
+    assert "FOR SHARE" in db_queries[lease_idxs[0]]
+    assert "FOR SHARE" not in db_queries[lease_idxs[1]]
+    assert not any("UPDATE dalton_channel_automation_runs SET status = 'finished'" in q for q in db_queries)
+
+    # Also verify epoch mismatch detected after row lock rolls back with 409
+    lease_state["db_now"] = NOW
+    lease_state["expires_at"] = NOW + timedelta(seconds=30)
+    lease_state["advance_on_row_lock"] = timedelta(0)
+    lease_state["epoch_after_row_lock"] = 6
+    epoch_changed_http = client.post(
+        f"/channels/internal/automation-runs/{exec_id}/finish",
+        json={"status": "failed", "mark_finished": True},
+        headers={"X-Service-Token": svc_tok, "X-Gateway-Epoch": "5"},
+    )
+    assert epoch_changed_http.status_code == 409
+    assert epoch_changed_http.json().get("code") == "stale_gateway_epoch"
+    assert rows_state[exec_id]["status"] == "finishing"
+
+    # Reset lease to valid epoch 5 for remaining assertions
+    lease_state["epoch"] = 5
+    lease_state["epoch_after_row_lock"] = None
+    lease_state["db_now"] = NOW
+    lease_state["expires_at"] = NOW + timedelta(seconds=30)
+
+    # 5. Route-level HTTP 409 stale_gateway_epoch check & valid epoch commit
+    stale_http = client.post(
+        f"/channels/internal/automation-runs/{exec_id}/finish",
+        json={"status": "failed", "mark_finished": True},
+        headers={"X-Service-Token": svc_tok, "X-Gateway-Epoch": "4"},
+    )
+    assert stale_http.status_code == 409
+    assert stale_http.json().get("code") == "stale_gateway_epoch"
+    assert rows_state[exec_id]["status"] == "finishing"
+
+    ok_list_http = client.get(
+        "/channels/internal/automation-runs/finishing",
+        headers={"X-Service-Token": svc_tok, "X-Gateway-Epoch": "5"},
+    )
+    assert ok_list_http.status_code == 200
+    assert len(ok_list_http.json()["automation_runs"]) == 1
+
+    db_queries.clear()
+    ok_finish_http = client.post(
+        f"/channels/internal/automation-runs/{exec_id}/finish",
+        json={"status": "failed", "mark_finished": True},
+        headers={"X-Service-Token": svc_tok, "X-Gateway-Epoch": "5"},
+    )
+    assert ok_finish_http.status_code == 200
+    assert ok_finish_http.json()["status"] == "finished"
+    assert rows_state[exec_id]["status"] == "finished"
+    lease_idxs_ok = [i for i, q in enumerate(db_queries) if "FROM dalton_channel_gateway_lease" in q]
+    update_idx_ok = next(
+        i for i, q in enumerate(db_queries)
+        if "UPDATE dalton_channel_automation_runs SET status = 'finished'" in q
+    )
+    assert len(lease_idxs_ok) == 2 and lease_idxs_ok[1] < update_idx_ok
+
+
+@pytest.mark.asyncio
+async def test_persist_pending_settlement_spools_before_retry_and_dual_worker_recovery_orders(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """R3 Decision #1: On first DB failure, persist_pending_settlement atomically spools
+    (0600) to disk BEFORE retrying DB writes, and deletes the spool file once DB write
+    succeeds. Covers both dual-worker recovery orders:
+    - Order A: Sweeper regains DB during original worker's retry backoff -> reads spool
+      inside FOR UPDATE row lock and settles as LIMITED; original worker's retry sees
+      terminal status and does not overwrite or leave stale spool files.
+    - Order B: Original worker's retry succeeds before sweeper runs -> writes DB and
+      deletes spool file; sweeper reads pending_settlement from DB under FOR UPDATE."""
+    import asyncio
+    import stat
+
+    from src.dalton.database import automation_recycle as recycle_mod
+    from src.server.database import automation_executions as exec_db
+    from src.server.services import account as account_mod
+    from src.server.services import automation_outcomes as outcomes_mod
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services import webhook_client as wh_mod
+
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setenv("DALTON_BACKEND_VAR_DIR", str(tmp_path))
+    spool_dir = fr_mod.get_pending_settlement_spool_dir()
+
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    conn = db.make_conn()
+    user_id = "user-dual-worker"
+    open_id = "ou_dual_worker"
+    auto_id = str(uuid4())
+    db.add_identity(user_id, "feishu", open_id)
+    db.user_prefs[user_id] = {
+        "model_preference": {
+            "dalton_notify_enabled": True,
+            "dalton_notify_targets": [f"feishu:user:{open_id}"],
+        }
+    }
+    one_shot_auto = {
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "name": "Dual Worker Quota Task",
+        "trigger_type": "price",
+        "trigger_config": {"retrigger": {"mode": "one_shot"}},
+        "instruction": "Check NVDA",
+        "thread_strategy": "new",
+        "workspace_id": None,
+        "delivery_config": None,
+        "metadata": None,
+    }
+    pending_rec = fr_mod.build_pending_settlement_record(
+        outcome="limited",
+        failure_reason="usage_limit",
+        is_quota_limit=True,
+        schedule_policy="close_alert",
+        schedule_action="close_price",
+        error="Monthly quota reached",
+    )
+
+    standing = create_autospec(account_mod.Standing, instance=True)
+    standing.suspended = False
+    monkeypatch.setattr(
+        settle_mod,
+        "read_standing",
+        create_autospec(settle_mod.read_standing, return_value=standing),
+    )
+    wh_double = create_autospec(wh_mod.WebhookClient, instance=True)
+    wh_double.fire_event.return_value = None
+    monkeypatch.setattr(settle_mod, "WebhookClient", lambda: wh_double)
+    monkeypatch.setattr(
+        fr_mod,
+        "wake_failure_notice_dispatcher",
+        create_autospec(fr_mod.wake_failure_notice_dispatcher, return_value=None),
+    )
+
+    settled_log: list[dict[str, Any]] = []
+
+    async def _in_lock_settle_exec(
+        eid: str,
+        *,
+        automation_id: str,
+        from_statuses: Any,
+        to: str,
+        strike: Any = None,
+        schedule: Any = None,
+        resolve_pending_in_lock: Any = None,
+        in_transaction: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        prior = dict(db.automation_executions[eid])
+        if prior["status"] not in from_statuses:
+            return None
+        eff_to = to
+        eff_strike = strike
+        eff_schedule = schedule
+        eff_fields = dict(fields)
+        if resolve_pending_in_lock is not None and prior.get("conversation_response_id") is None:
+            override = await resolve_pending_in_lock(prior)
+            if isinstance(override, dict):
+                eff_to = override.get("to", eff_to)
+                eff_strike = override.get("strike", eff_strike)
+                eff_schedule = override.get("schedule", eff_schedule)
+                if isinstance(override.get("fields"), dict):
+                    eff_fields.update(override["fields"])
+        settled_log.append(
+            {
+                "eid": eid,
+                "to": eff_to,
+                "schedule": eff_schedule,
+                "failure_reason": eff_fields.get("failure_reason"),
+                "error_message": eff_fields.get("error_message"),
+            }
+        )
+        db.automation_executions[eid]["status"] = eff_to
+        db.automation_executions[eid]["failure_reason"] = eff_fields.get("failure_reason")
+        row = {
+            "automation_execution_id": eid,
+            "automation_id": automation_id,
+            "status": eff_to,
+            "settled_from": prior["status"],
+            "delivery": prior.get("delivery"),
+            "conversation_thread_id": None,
+            "conversation_response_id": None,
+            "previous_failure_reason": None,
+            "previous_delivery_result": None,
+        }
+        if in_transaction is not None:
+            await in_transaction(conn, row)
+        return row
+
+    monkeypatch.setattr(
+        exec_db,
+        "settle_execution",
+        create_autospec(exec_db.settle_execution, side_effect=_in_lock_settle_exec),
+    )
+
+    # --- Order A: Sweeper regains DB during Worker A's retry backoff ---
+    exec_a = str(uuid4())
+    db.automation_executions[exec_a] = {
+        "automation_execution_id": exec_a,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    worker_a_failed_first = asyncio.Event()
+    allow_worker_a_retry = asyncio.Event()
+    worker_a_attempts = 0
+
+    @asynccontextmanager
+    async def _db_conn_order_a(existing: Any = None):
+        nonlocal worker_a_attempts
+        if existing is not None:
+            yield existing
+            return
+        if not allow_worker_a_retry.is_set() and worker_a_attempts == 0:
+            worker_a_attempts += 1
+            raise psycopg.OperationalError("worker A initial DB outage")
+        yield conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _db_conn_order_a)
+    monkeypatch.setattr(recycle_mod, "get_db_connection", _db_conn_order_a)
+
+    orig_sleep = asyncio.sleep
+
+    async def _controlled_sleep(delay: float) -> None:
+        worker_a_failed_first.set()
+        await allow_worker_a_retry.wait()
+        await orig_sleep(0)
+
+    monkeypatch.setattr(fr_mod.asyncio, "sleep", _controlled_sleep)
+
+    worker_a_task = asyncio.create_task(
+        fr_mod.persist_pending_settlement(
+            exec_a,
+            pending_rec,
+            max_attempts=3,
+            backoff_seconds=(0.1, 0.2),
+        )
+    )
+    await worker_a_failed_first.wait()
+
+    # Spool file MUST already exist with 0600 permissions BEFORE Worker A retries DB!
+    spool_a = spool_dir / f"{exec_a}.json"
+    assert spool_a.exists()
+    assert stat.S_IMODE(spool_a.stat().st_mode) == 0o600
+    assert db.automation_executions[exec_a]["delivery"] is None
+
+    # Worker B (sweeper) regains DB first and settles timeout -> reads spool inside FOR UPDATE!
+    sweeper_outcomes: list[outcomes_mod.Outcome] = []
+    sweeper_ok = await settle_mod._settle_timeout_for_run(
+        one_shot_auto,
+        exec_a,
+        None,
+        thread_id=None,
+        workspace_id=None,
+        exec_row=db.automation_executions[exec_a],
+        settled_outcome_out=sweeper_outcomes,
+    )
+    assert sweeper_ok is True
+    assert sweeper_outcomes == [outcomes_mod.Outcome.LIMITED]
+    assert settled_log[-1]["failure_reason"] == "usage_limit"
+    assert settled_log[-1]["schedule"] == "close_price"
+    assert not spool_a.exists()
+    assert any(n.get("subject_id") == exec_a for n in db.notices.values())
+
+    # Now unblock Worker A's retry -> sees row is terminal, returns False, leaves no spool file
+    allow_worker_a_retry.set()
+    worker_a_res = await worker_a_task
+    assert worker_a_res is False
+    assert not spool_a.exists()
+    assert db.automation_executions[exec_a]["status"] == "failed"
+    assert db.automation_executions[exec_a]["failure_reason"] == "usage_limit"
+
+    # --- Order B: Worker A's retry succeeds BEFORE Sweeper runs ---
+    monkeypatch.setattr(fr_mod.asyncio, "sleep", orig_sleep)
+    exec_b = str(uuid4())
+    db.automation_executions[exec_b] = {
+        "automation_execution_id": exec_b,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    order_b_attempts = 0
+    saw_spool_before_retry_b = False
+
+    @asynccontextmanager
+    async def _db_conn_order_b(existing: Any = None):
+        nonlocal order_b_attempts, saw_spool_before_retry_b
+        if existing is not None:
+            yield existing
+            return
+        order_b_attempts += 1
+        if order_b_attempts == 1:
+            raise psycopg.OperationalError("transient attempt 1 failure")
+        if order_b_attempts == 2:
+            saw_spool_before_retry_b = (spool_dir / f"{exec_b}.json").exists()
+        yield conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _db_conn_order_b)
+    monkeypatch.setattr(recycle_mod, "get_db_connection", _db_conn_order_b)
+
+    persisted_b = await fr_mod.persist_pending_settlement(
+        exec_b,
+        pending_rec,
+        max_attempts=3,
+        backoff_seconds=(0.0, 0.0),
+    )
+    assert persisted_b is True
+    assert saw_spool_before_retry_b is True
+    # Spool file removed immediately once DB write succeeded; DB holds pending_settlement
+    assert not (spool_dir / f"{exec_b}.json").exists()
+    assert isinstance(db.automation_executions[exec_b]["delivery"], dict)
+    assert "pending_settlement" in db.automation_executions[exec_b]["delivery"]
+
+    # Sweeper subsequently runs and consumes pending_settlement from DB under FOR UPDATE
+    sweeper_outcomes_b: list[outcomes_mod.Outcome] = []
+    sweeper_ok_b = await settle_mod._settle_timeout_for_run(
+        one_shot_auto,
+        exec_b,
+        None,
+        thread_id=None,
+        workspace_id=None,
+        exec_row=db.automation_executions[exec_b],
+        settled_outcome_out=sweeper_outcomes_b,
+    )
+    assert sweeper_ok_b is True
+    assert sweeper_outcomes_b == [outcomes_mod.Outcome.LIMITED]
+    assert settled_log[-1]["failure_reason"] == "usage_limit"
+    assert settled_log[-1]["schedule"] == "close_price"
+    assert "pending_settlement" not in (db.automation_executions[exec_b].get("delivery") or {})
+    assert any(n.get("subject_id") == exec_b for n in db.notices.values())
+
+
+@pytest.mark.asyncio
+async def test_persist_pending_settlement_spools_before_first_db_wait_and_sweeper_preempts_hung_write(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """R4 Item #2: persist_pending_settlement atomically writes the 0600 local spool
+    BEFORE its very first DB wait/attempt (not only after first DB error), deletes it
+    once DB write succeeds, and read_pending_settlement inside the sweeper's FOR UPDATE
+    row lock checks the local spool first. Covers the exact race where Worker A is still
+    hanging on its first DB wait while Worker B regains DB first and sweeps."""
+    import asyncio
+    import stat
+
+    from src.dalton.database import automation_recycle as recycle_mod
+    from src.server.database import automation_executions as exec_db
+    from src.server.services import account as account_mod
+    from src.server.services import automation_outcomes as outcomes_mod
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services import webhook_client as wh_mod
+
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setenv("DALTON_BACKEND_VAR_DIR", str(tmp_path))
+    spool_dir = fr_mod.get_pending_settlement_spool_dir()
+
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    conn = db.make_conn()
+    user_id = "user-hung-first-write"
+    open_id = "ou_hung_first_write"
+    auto_id = str(uuid4())
+    db.add_identity(user_id, "feishu", open_id)
+    db.user_prefs[user_id] = {
+        "model_preference": {
+            "dalton_notify_enabled": True,
+            "dalton_notify_targets": [f"feishu:user:{open_id}"],
+        }
+    }
+    one_shot_auto = {
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "name": "Hung First Write Quota Task",
+        "trigger_type": "price",
+        "trigger_config": {"retrigger": {"mode": "one_shot"}},
+        "instruction": "Check AAPL",
+        "thread_strategy": "new",
+        "workspace_id": None,
+        "delivery_config": None,
+        "metadata": None,
+    }
+    pending_rec = fr_mod.build_pending_settlement_record(
+        outcome="limited",
+        failure_reason="usage_limit",
+        is_quota_limit=True,
+        schedule_policy="close_alert",
+        schedule_action="close_price",
+        error="Quota reached during hung write",
+    )
+
+    standing = create_autospec(account_mod.Standing, instance=True)
+    standing.suspended = False
+    monkeypatch.setattr(
+        settle_mod,
+        "read_standing",
+        create_autospec(settle_mod.read_standing, return_value=standing),
+    )
+    wh_double = create_autospec(wh_mod.WebhookClient, instance=True)
+    wh_double.fire_event.return_value = None
+    monkeypatch.setattr(
+        settle_mod,
+        "WebhookClient",
+        create_autospec(wh_mod.WebhookClient, instance=False, return_value=wh_double),
+    )
+    monkeypatch.setattr(
+        fr_mod,
+        "wake_failure_notice_dispatcher",
+        create_autospec(fr_mod.wake_failure_notice_dispatcher, return_value=None),
+    )
+
+    settled_log: list[dict[str, Any]] = []
+
+    async def _in_lock_settle_exec(
+        eid: str,
+        *,
+        automation_id: str,
+        from_statuses: Any,
+        to: str,
+        strike: Any = None,
+        schedule: Any = None,
+        resolve_pending_in_lock: Any = None,
+        in_transaction: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        prior = dict(db.automation_executions[eid])
+        if prior["status"] not in from_statuses:
+            return None
+        eff_to = to
+        eff_strike = strike
+        eff_schedule = schedule
+        eff_fields = dict(fields)
+        if resolve_pending_in_lock is not None and prior.get("conversation_response_id") is None:
+            override = await resolve_pending_in_lock(prior)
+            if isinstance(override, dict):
+                eff_to = override.get("to", eff_to)
+                eff_strike = override.get("strike", eff_strike)
+                eff_schedule = override.get("schedule", eff_schedule)
+                if isinstance(override.get("fields"), dict):
+                    eff_fields.update(override["fields"])
+        settled_log.append(
+            {
+                "eid": eid,
+                "to": eff_to,
+                "schedule": eff_schedule,
+                "failure_reason": eff_fields.get("failure_reason"),
+                "error_message": eff_fields.get("error_message"),
+            }
+        )
+        db.automation_executions[eid]["status"] = eff_to
+        db.automation_executions[eid]["failure_reason"] = eff_fields.get("failure_reason")
+        row = {
+            "automation_execution_id": eid,
+            "automation_id": automation_id,
+            "status": eff_to,
+            "settled_from": prior["status"],
+            "delivery": prior.get("delivery"),
+            "conversation_thread_id": None,
+            "conversation_response_id": None,
+            "previous_failure_reason": None,
+            "previous_delivery_result": None,
+        }
+        if in_transaction is not None:
+            await in_transaction(conn, row)
+        return row
+
+    monkeypatch.setattr(
+        exec_db,
+        "settle_execution",
+        create_autospec(exec_db.settle_execution, side_effect=_in_lock_settle_exec),
+    )
+
+    # --- Case 1: Worker A hangs on its VERY FIRST DB wait; Worker B regains DB first and sweeps ---
+    exec_hung = str(uuid4())
+    db.automation_executions[exec_hung] = {
+        "automation_execution_id": exec_hung,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    first_db_wait_entered = asyncio.Event()
+    unblock_first_db_wait = asyncio.Event()
+    worker_a_entered_count = 0
+
+    @asynccontextmanager
+    async def _db_conn_worker_a_hangs_first(existing: Any = None):
+        nonlocal worker_a_entered_count
+        if existing is not None:
+            yield existing
+            return
+        if worker_a_entered_count == 0:
+            worker_a_entered_count += 1
+            first_db_wait_entered.set()
+            await unblock_first_db_wait.wait()
+        yield conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _db_conn_worker_a_hangs_first)
+    monkeypatch.setattr(recycle_mod, "get_db_connection", _db_conn_worker_a_hangs_first)
+
+    worker_a_task = asyncio.create_task(
+        fr_mod.persist_pending_settlement(
+            exec_hung,
+            pending_rec,
+            max_attempts=3,
+            backoff_seconds=(0.0, 0.0),
+        )
+    )
+    await first_db_wait_entered.wait()
+
+    # Spool file MUST already exist with 0600 permissions WHILE Worker A is still hanging on attempt 1!
+    spool_hung = spool_dir / f"{exec_hung}.json"
+    assert spool_hung.exists()
+    assert stat.S_IMODE(spool_hung.stat().st_mode) == 0o600
+    assert db.automation_executions[exec_hung]["delivery"] is None
+
+    # Worker B (abandoned/timeout sweeper) regains DB connection first and sweeps under FOR UPDATE
+    sweeper_outcomes: list[outcomes_mod.Outcome] = []
+    sweeper_ok = await settle_mod._settle_timeout_for_run(
+        one_shot_auto,
+        exec_hung,
+        None,
+        thread_id=None,
+        workspace_id=None,
+        exec_row=db.automation_executions[exec_hung],
+        settled_outcome_out=sweeper_outcomes,
+    )
+    assert sweeper_ok is True
+    assert sweeper_outcomes == [outcomes_mod.Outcome.LIMITED]
+    assert settled_log[-1]["failure_reason"] == "usage_limit"
+    assert settled_log[-1]["schedule"] == "close_price"
+    assert settled_log[-1]["error_message"] == "Quota reached during hung write"
+    assert not spool_hung.exists()
+    assert any(n.get("subject_id") == exec_hung for n in db.notices.values())
+
+    # Now unblock Worker A's hanging first DB write -> sees 0 rows updated & terminal status, returns False
+    unblock_first_db_wait.set()
+    worker_a_res = await worker_a_task
+    assert worker_a_res is False
+    assert not spool_hung.exists()
+    assert db.automation_executions[exec_hung]["status"] == "failed"
+    assert db.automation_executions[exec_hung]["failure_reason"] == "usage_limit"
+
+    # --- Case 2: Worker A's hanging first DB wait fails AFTER Worker B already settled & deleted spool ---
+    exec_hung_err = str(uuid4())
+    db.automation_executions[exec_hung_err] = {
+        "automation_execution_id": exec_hung_err,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    err_wait_entered = asyncio.Event()
+    unblock_err_wait = asyncio.Event()
+    err_attempts = 0
+
+    @asynccontextmanager
+    async def _db_conn_hang_then_fail(existing: Any = None):
+        nonlocal err_attempts
+        if existing is not None:
+            yield existing
+            return
+        err_attempts += 1
+        if err_attempts == 1:
+            err_wait_entered.set()
+            await unblock_err_wait.wait()
+            raise psycopg.OperationalError("worker A first DB wait timed out")
+        yield conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _db_conn_hang_then_fail)
+    monkeypatch.setattr(recycle_mod, "get_db_connection", _db_conn_hang_then_fail)
+
+    worker_a2 = asyncio.create_task(
+        fr_mod.persist_pending_settlement(
+            exec_hung_err,
+            pending_rec,
+            max_attempts=1,
+            backoff_seconds=(0.0,),
+        )
+    )
+    await err_wait_entered.wait()
+    spool_hung_err = spool_dir / f"{exec_hung_err}.json"
+    assert spool_hung_err.exists()
+
+    sweeper_outcomes_2: list[outcomes_mod.Outcome] = []
+    sweeper_ok_2 = await settle_mod._settle_timeout_for_run(
+        one_shot_auto,
+        exec_hung_err,
+        None,
+        thread_id=None,
+        workspace_id=None,
+        exec_row=db.automation_executions[exec_hung_err],
+        settled_outcome_out=sweeper_outcomes_2,
+    )
+    assert sweeper_ok_2 is True
+    assert sweeper_outcomes_2 == [outcomes_mod.Outcome.LIMITED]
+    assert not spool_hung_err.exists()
+
+    unblock_err_wait.set()
+    worker_a2_res = await worker_a2
+    assert worker_a2_res is False
+    # Must NOT recreate a zombie spool file after Worker B already settled and deleted it
+    assert not spool_hung_err.exists()
+
+    # --- Case 3: read_pending_settlement checks local spool FIRST over stale DB delivery, and DB success removes spool ---
+    exec_prec = str(uuid4())
+    stale_db_rec = fr_mod.build_pending_settlement_record(
+        outcome="failed",
+        failure_reason="model_error",
+        is_quota_limit=False,
+        schedule_policy="keep",
+        schedule_action=None,
+        error="stale db error",
+    )
+    fresh_spool_rec = fr_mod.build_pending_settlement_record(
+        outcome="limited",
+        failure_reason="usage_limit",
+        is_quota_limit=True,
+        schedule_policy="close_alert",
+        schedule_action="close_price",
+        error="fresh spool quota error",
+    )
+    fr_mod._write_spooled_pending_settlement(exec_prec, fresh_spool_rec, spool_dir=spool_dir)
+    read_val = fr_mod.read_pending_settlement(
+        {
+            "automation_execution_id": exec_prec,
+            "status": "running",
+            "delivery": {"pending_settlement": stale_db_rec},
+        },
+        spool_dir=spool_dir,
+    )
+    assert read_val is not None
+    assert read_val["failure_reason"] == "usage_limit"
+    assert read_val["error"] == "fresh spool quota error"
+    fr_mod.clear_unpersisted_pending_settlement(exec_prec, spool_dir=spool_dir)
+
+    # First DB write succeeds -> spool written before DB wait is removed immediately after commit
+    exec_ok = str(uuid4())
+    db.automation_executions[exec_ok] = {
+        "automation_execution_id": exec_ok,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    saw_spool_during_first_db_call = False
+
+    @asynccontextmanager
+    async def _db_conn_check_spool_on_first_call(existing: Any = None):
+        nonlocal saw_spool_during_first_db_call
+        if existing is not None:
+            yield existing
+            return
+        saw_spool_during_first_db_call = (spool_dir / f"{exec_ok}.json").exists()
+        yield conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _db_conn_check_spool_on_first_call)
+    persisted_ok = await fr_mod.persist_pending_settlement(exec_ok, pending_rec)
+    assert persisted_ok is True
+    assert saw_spool_during_first_db_call is True
+    assert not (spool_dir / f"{exec_ok}.json").exists()
+
+    # --- Case 4: Switch OFF does not create any local spool file before DB wait ---
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "0")
+    exec_off = str(uuid4())
+    db.automation_executions[exec_off] = {
+        "automation_execution_id": exec_off,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    saw_spool_when_off = False
+
+    @asynccontextmanager
+    async def _db_conn_check_off(existing: Any = None):
+        nonlocal saw_spool_when_off
+        if existing is not None:
+            yield existing
+            return
+        saw_spool_when_off = (spool_dir / f"{exec_off}.json").exists()
+        yield conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _db_conn_check_off)
+    assert await fr_mod.persist_pending_settlement(exec_off, pending_rec) is True
+    assert saw_spool_when_off is False
+    assert not (spool_dir / f"{exec_off}.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_finish_automation_run_claim_finishing_rechecks_gateway_epoch_in_row_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 Item #3: mark_finished=False (claiming as 'finishing') must also call
+    recheck_gateway_epoch_in_tx AFTER SELECT ... FOR UPDATE and BEFORE UPDATE.
+    If the gateway lease expires or its epoch changes while waiting for the row lock,
+    the transaction rolls back and returns HTTP 409 without updating the row."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.dalton.app import channels_router as cr_mod
+    from src.dalton.database import channel_gateway as cg_mod
+
+    exec_id = str(uuid4())
+    lease_state: dict[str, Any] = {
+        "epoch": 5,
+        "expires_at": NOW + timedelta(seconds=10),
+        "db_now": NOW,
+        "advance_on_row_lock": timedelta(0),
+        "epoch_after_row_lock": None,
+    }
+    rows_state: dict[str, dict[str, Any]] = {
+        exec_id: {
+            "execution_id": exec_id,
+            "user_id": "user-claim-ep-1",
+            "workspace_id": None,
+            "thread_id": None,
+            "run_id": None,
+            "automation_name": "Claim Epoch Brief",
+            "status": "running",
+            "finish_status": None,
+            "final_text": None,
+            "targets": [],
+        }
+    }
+    db_queries: list[str] = []
+    tx_rollbacks = 0
+
+    class _FakeClaimCursor:
+        def __init__(self) -> None:
+            self._rows: list[dict[str, Any]] = []
+
+        async def __aenter__(self) -> "_FakeClaimCursor":
+            return self
+
+        async def __aexit__(self, *_a: Any) -> bool:
+            return False
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            s = " ".join(str(sql).split())
+            db_queries.append(s)
+            self._rows = []
+            if "FROM dalton_channel_gateway_lease" in s:
+                self._rows = [
+                    {
+                        "epoch": lease_state["epoch"],
+                        "expires_at": lease_state["expires_at"],
+                        "db_now": lease_state["db_now"],
+                    }
+                ]
+            elif "FROM dalton_channel_automation_runs WHERE execution_id = %s FOR UPDATE" in s:
+                eid = str(params[0])
+                if eid in rows_state:
+                    self._rows = [dict(rows_state[eid])]
+                if lease_state["advance_on_row_lock"]:
+                    lease_state["db_now"] = lease_state["db_now"] + lease_state["advance_on_row_lock"]
+                if lease_state["epoch_after_row_lock"] is not None:
+                    lease_state["epoch"] = lease_state["epoch_after_row_lock"]
+            elif "UPDATE dalton_channel_automation_runs SET status = 'finishing'" in s:
+                eid = str(params[-1])
+                rows_state[eid]["status"] = "finishing"
+                rows_state[eid]["finish_status"] = params[0]
+                rows_state[eid]["final_text"] = params[1]
+                self._rows = [dict(rows_state[eid])]
+            elif "FROM dalton_channel_deliveries" in s:
+                self._rows = []
+            elif "FROM automation_executions" in s:
+                self._rows = []
+            elif "FROM conversation_threads" in s:
+                self._rows = []
+
+        async def fetchone(self) -> dict[str, Any] | None:
+            return self._rows[0] if self._rows else None
+
+        async def fetchall(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _FakeClaimConn:
+        @asynccontextmanager
+        async def transaction(self):
+            nonlocal tx_rollbacks
+            snapshot = {k: dict(v) for k, v in rows_state.items()}
+            try:
+                yield
+            except Exception:
+                tx_rollbacks += 1
+                rows_state.clear()
+                rows_state.update(snapshot)
+                raise
+
+        def cursor(self, **_kw: Any) -> _FakeClaimCursor:
+            return _FakeClaimCursor()
+
+    @asynccontextmanager
+    async def _fake_get_db(existing: Any = None):
+        yield existing if existing is not None else _FakeClaimConn()
+
+    monkeypatch.setattr(cg_mod, "get_db_connection", _fake_get_db)
+
+    svc_tok = "c" * 40
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", svc_tok)
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    app = FastAPI()
+    app.include_router(cr_mod.channels_router)
+    client = TestClient(app)
+
+    # 1. Lease expires while waiting on FOR UPDATE -> mark_finished=False rolls back with 409
+    db_queries.clear()
+    rollbacks_before = tx_rollbacks
+    lease_state["db_now"] = NOW
+    lease_state["expires_at"] = NOW + timedelta(seconds=10)
+    lease_state["advance_on_row_lock"] = timedelta(seconds=15)
+    lease_state["epoch_after_row_lock"] = None
+    expired_claim_http = client.post(
+        f"/channels/internal/automation-runs/{exec_id}/finish",
+        json={"status": "failed", "final_text": "quota err", "mark_finished": False},
+        headers={"X-Service-Token": svc_tok, "X-Gateway-Epoch": "5"},
+    )
+    assert expired_claim_http.status_code == 409
+    assert expired_claim_http.json().get("code") == "stale_gateway_epoch"
+    assert tx_rollbacks == rollbacks_before + 1
+    assert rows_state[exec_id]["status"] == "running"
+    assert rows_state[exec_id]["finish_status"] is None
+    assert rows_state[exec_id]["final_text"] is None
+    lease_idxs = [i for i, q in enumerate(db_queries) if "FROM dalton_channel_gateway_lease" in q]
+    row_lock_idx = next(
+        i
+        for i, q in enumerate(db_queries)
+        if "FROM dalton_channel_automation_runs WHERE execution_id = %s FOR UPDATE" in q
+    )
+    assert len(lease_idxs) == 2
+    assert lease_idxs[0] < row_lock_idx < lease_idxs[1]
+    assert "FOR SHARE" in db_queries[lease_idxs[0]]
+    assert "FOR SHARE" not in db_queries[lease_idxs[1]]
+    assert not any(
+        "UPDATE dalton_channel_automation_runs SET status = 'finishing'" in q
+        for q in db_queries
+    )
+
+    # 2. Epoch changes while waiting on FOR UPDATE -> mark_finished=False rolls back with 409
+    db_queries.clear()
+    rollbacks_before = tx_rollbacks
+    lease_state["db_now"] = NOW
+    lease_state["expires_at"] = NOW + timedelta(seconds=30)
+    lease_state["advance_on_row_lock"] = timedelta(0)
+    lease_state["epoch_after_row_lock"] = 6
+    epoch_changed_claim_http = client.post(
+        f"/channels/internal/automation-runs/{exec_id}/finish",
+        json={"status": "failed", "final_text": "quota err", "mark_finished": False},
+        headers={"X-Service-Token": svc_tok, "X-Gateway-Epoch": "5"},
+    )
+    assert epoch_changed_claim_http.status_code == 409
+    assert epoch_changed_claim_http.json().get("code") == "stale_gateway_epoch"
+    assert tx_rollbacks == rollbacks_before + 1
+    assert rows_state[exec_id]["status"] == "running"
+    assert not any(
+        "UPDATE dalton_channel_automation_runs SET status = 'finishing'" in q
+        for q in db_queries
+    )
+
+    # 3. Valid lease & epoch through row lock -> mark_finished=False commits 'finishing' after recheck
+    db_queries.clear()
+    lease_state["epoch"] = 5
+    lease_state["epoch_after_row_lock"] = None
+    lease_state["db_now"] = NOW
+    lease_state["expires_at"] = NOW + timedelta(seconds=30)
+    ok_claim_http = client.post(
+        f"/channels/internal/automation-runs/{exec_id}/finish",
+        json={"status": "failed", "final_text": "quota err", "mark_finished": False},
+        headers={"X-Service-Token": svc_tok, "X-Gateway-Epoch": "5"},
+    )
+    assert ok_claim_http.status_code == 200
+    assert ok_claim_http.json()["status"] == "finishing"
+    assert rows_state[exec_id]["status"] == "finishing"
+    assert rows_state[exec_id]["finish_status"] == "failed"
+    assert rows_state[exec_id]["final_text"] == "quota err"
+    lease_idxs_ok = [i for i, q in enumerate(db_queries) if "FROM dalton_channel_gateway_lease" in q]
+    update_idx_ok = next(
+        i
+        for i, q in enumerate(db_queries)
+        if "UPDATE dalton_channel_automation_runs SET status = 'finishing'" in q
+    )
+    assert len(lease_idxs_ok) == 2 and lease_idxs_ok[1] < update_idx_ok

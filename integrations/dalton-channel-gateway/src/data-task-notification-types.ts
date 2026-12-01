@@ -88,6 +88,7 @@ export interface DataTaskItemDeliveryOutcome {
   duplicate: boolean;
   platform_message_ids: string[];
   code?: string | null;
+  platform_error_code?: string;
   message?: string;
 }
 
@@ -95,6 +96,7 @@ export interface DataTaskNotificationResponse {
   ok: boolean;
   status: "sent" | "skipped" | "failed" | "unknown";
   code: string | null;
+  platform_error_code?: string;
   message: string;
   run_id: string;
   target: string;

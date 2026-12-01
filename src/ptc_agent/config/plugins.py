@@ -353,28 +353,27 @@ def bundled_skill_dirs() -> list[Path]:
     return [d for b in bundles() if (d := b.path / "skills").is_dir()]
 
 
-def disabled_bundled_plugin_skill_names() -> frozenset[str]:
-    """Skill directory names shipped by hidden/disabled upstream bundled plugins.
+def disabled_bundled_plugin_skill_dirs() -> dict[str, tuple[Path, ...]]:
+    """Map hidden/disabled upstream bundled skill names to their host directories.
 
-    DALTON-HOOK(standalone-core): lets sandbox pruning remove skills from hidden
-    bundles (such as ``langalpha-research`` under Everflow) as well as hidden
-    upstream skills shipped inside enabled bundles (``onboarding`` under Everflow
-    and superseded upstream skills in every profile) on upgraded sandboxes even
-    when ``skills-lock.json`` is missing, unreadable, or lacks entries for them,
-    without guessing ownership of arbitrary unknown directories.
+    DALTON-HOOK(standalone-core): lets sandbox pruning verify platform content
+    provenance before deleting skills from hidden bundles (such as
+    ``langalpha-research`` under Everflow) or hidden upstream skills inside
+    enabled bundles (``onboarding`` under Everflow and superseded upstream
+    skills in every Dalton profile), while reusing the same availability check
+    (``is_upstream_research_skills_enabled``) as the registry and bundle loader.
     """
     from src.dalton.capabilities import (
-        CapabilityId,
-        has_capability,
         is_bundled_plugin_enabled_by_capability,
+        is_upstream_research_skills_enabled,
     )
     from ptc_agent.agent.middleware.skills.dalton_registry import (
         SUPERSEDED_UPSTREAM_SKILLS,
         UPSTREAM_RESEARCH_GATED_SKILLS,
     )
 
-    upstream_research_on = has_capability(CapabilityId.UPSTREAM_RESEARCH_SKILLS)
-    names: set[str] = set()
+    upstream_research_on = is_upstream_research_skills_enabled()
+    dirs_by_name: dict[str, list[Path]] = {}
     for path in _bundle_dirs():
         manifest, _ = _read_json(path / "plugin.json")
         manifest = manifest or {}
@@ -391,16 +390,26 @@ def disabled_bundled_plugin_skill_names() -> frozenset[str]:
             for child in skills_dir.iterdir():
                 if not (child.is_dir() and (child / "SKILL.md").is_file()):
                     continue
-                if bundle_disabled:
-                    names.add(child.name)
-                elif child.name in SUPERSEDED_UPSTREAM_SKILLS or (
-                    not upstream_research_on
-                    and child.name in UPSTREAM_RESEARCH_GATED_SKILLS
+                if bundle_disabled or (
+                    child.name in SUPERSEDED_UPSTREAM_SKILLS
+                    or (
+                        not upstream_research_on
+                        and child.name in UPSTREAM_RESEARCH_GATED_SKILLS
+                    )
                 ):
-                    names.add(child.name)
+                    dirs_by_name.setdefault(child.name, []).append(child)
         except OSError as exc:
             logger.warning("disabled bundled plugin: cannot read %s: %s", skills_dir, exc)
-    return frozenset(names)
+    return {name: tuple(paths) for name, paths in dirs_by_name.items()}
+
+
+def disabled_bundled_plugin_skill_names() -> frozenset[str]:
+    """Skill directory names shipped by hidden/disabled upstream bundled plugins.
+
+    DALTON-HOOK(standalone-core): thin wrapper over
+    :func:`disabled_bundled_plugin_skill_dirs`.
+    """
+    return frozenset(disabled_bundled_plugin_skill_dirs())
 
 
 @functools.lru_cache(maxsize=1)

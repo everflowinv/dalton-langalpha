@@ -909,3 +909,90 @@ async def test_submit_preserves_inline_code_backticks_for_digest_stability(
     forwarded_cards = storage.submit.await_args.kwargs["cards"]
     assert forwarded_cards == cards
     assert "warnings" not in payload
+
+
+@pytest.mark.asyncio
+async def test_submit_card_invalid_refuses_without_saving_or_dispatching(
+    storage: SimpleNamespace,
+) -> None:
+    bad_cards = [
+        {
+            "schema": "2.0",
+            "body": {
+                "elements": [
+                    {"tag": "markdown", "content": "要点"},
+                    {"tag": "hr"},
+                    {"tag": "markdown", "content": "分段 2"},
+                    {"tag": "hr"},
+                    {"tag": "markdown", "content": "分段 3"},
+                    {"tag": "hr"},
+                    {"tag": "markdown", "content": "分段 4"},
+                    {"tag": "hr"},
+                    {"tag": "hr", "content": "分割线误带文字"},
+                ]
+            },
+        }
+    ]
+    payload = await _invoke(_submit_args(cards=bad_cards))
+    assert payload["ok"] is False
+    assert payload["action"] == "submit"
+    assert payload["status"] == "card_invalid"
+    assert payload["code"] == "card_invalid"
+    assert payload["delivery_confirmed"] is False
+    assert payload["report_run_id"] == _REPORT
+    assert "body.elements[8]" in payload["error"]
+    assert "report_run_id" in payload["error"]
+    assert len(payload["errors"]) == 1
+    assert payload["errors"][0]["card_index"] == 1
+    assert payload["errors"][0]["path"] == "body.elements[8]"
+    assert payload["errors"][0]["tag"] == "hr"
+    assert payload["errors"][0]["property"] == "content"
+    storage.submit.assert_not_awaited()
+    storage.sender.assert_not_awaited()
+    storage.status.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_submit_card_invalid_then_fixed_with_same_report_run_id_succeeds(
+    storage: SimpleNamespace,
+) -> None:
+    bad_cards = [
+        {
+            "schema": "2.0",
+            "body": {
+                "elements": [
+                    {"tag": "hr", "content": "不能带文字"},
+                ]
+            },
+        }
+    ]
+    rejected = await _invoke(_submit_args(report_run_id=_REPORT, cards=bad_cards))
+    assert rejected["ok"] is False
+    assert rejected["status"] == "card_invalid"
+    storage.submit.assert_not_awaited()
+    storage.sender.assert_not_awaited()
+
+    fixed_cards = [
+        {
+            "schema": "2.0",
+            "body": {
+                "elements": [
+                    {"tag": "hr"},
+                    {"tag": "markdown", "content": "已修复正文"},
+                ]
+            },
+        }
+    ]
+    accepted = await _invoke(_submit_args(report_run_id=_REPORT, cards=fixed_cards))
+    assert accepted["ok"] is True
+    assert accepted["report_run_id"] == _REPORT
+    storage.submit.assert_awaited_once()
+    assert storage.submit.await_args.kwargs["report_run_id"] == _REPORT
+    assert storage.submit.await_args.kwargs["cards"] == fixed_cards
+    _assert_sender_received_only(storage, _EXECUTION)
+
+
+def test_tool_description_mentions_card_precheck_and_same_report_run_id() -> None:
+    desc = _tool().description
+    assert "card_invalid" in desc
+    assert "report_run_id" in desc

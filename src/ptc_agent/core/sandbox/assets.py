@@ -8,10 +8,11 @@ semantics are unchanged.
 import asyncio
 import hashlib
 import json
+import posixpath  # DALTON-HOOK(standalone-core)
 import shlex
 import time
 from secrets import token_hex
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping  # DALTON-HOOK(standalone-core)
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -58,6 +59,24 @@ if TYPE_CHECKING:
     from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
 
 logger = structlog.get_logger(__name__)
+
+
+# DALTON-HOOK(standalone-core): typed prune failure so acquire can isolate unpruned hidden skills
+class HiddenSkillPruneError(RuntimeError):
+    """Raised when confirmed platform/hidden skills could not be deleted during sync."""
+
+    def __init__(
+        self,
+        failed_skills: Iterable[str],
+        *,
+        remote_manifest: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.failed_skills: frozenset[str] = frozenset(failed_skills)
+        self.remote_manifest: Mapping[str, Any] | None = remote_manifest
+        super().__init__(
+            "Failed to prune hidden/stale sandbox skills: "
+            + ", ".join(sorted(self.failed_skills))
+        )
 
 # DALTON-HOOK(sec-issuer-map): sidecar data files shipped beside specific built-in MCP server entrypoints
 _MCP_SERVER_SIDECAR_FILES: dict[str, tuple[str, ...]] = {
@@ -263,6 +282,29 @@ def _compute_builtin_remote_config_hash(sandbox: "PTCSandbox") -> str:
     ]
     if not parts:
         return ""
+    # DALTON-HOOK(standalone-core): fold server-resolved profile & cutover state
+    # into the remote built-in hash so cutover flips (e.g. b4_forwarding -> b4_discord_only
+    # or rollback) invalidate warm workspace overlays and refresh mcp_client_config.json.
+    from src.dalton.capabilities import resolve_connector_cutover_state
+    from src.dalton.profile import resolve_profile
+
+    try:
+        profile_val = resolve_profile().value
+    except Exception:  # noqa: BLE001
+        profile_val = "conflict"
+    try:
+        cutover_val = resolve_connector_cutover_state().value
+    except Exception:  # noqa: BLE001
+        cutover_val = "cutover_mode_conflict"
+    parts.append(
+        json.dumps(
+            {
+                "dalton_profile": profile_val,
+                "dalton_cutover_state": cutover_val,
+            },
+            sort_keys=True,
+        )
+    )
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
@@ -1148,7 +1190,9 @@ async def sync_sandbox_assets(
             existing_lock = await sandbox._download_skills_lock()
 
             failed_prunes = await sandbox._prune_remote_skills(
-                local_skill_names, existing_lock=existing_lock
+                local_skill_names,
+                existing_lock=existing_lock,
+                remote_manifest=remote_manifest,
             )
             # DALTON-HOOK(standalone-core): real non-empty prune failures fail the skills sync so it retries
             prune_failed_set = failed_prunes if isinstance(failed_prunes, set) else set()
@@ -1168,9 +1212,9 @@ async def sync_sandbox_assets(
                 if merged_lock:
                     sandbox._build_complete_skills_cache(skills_mod, merged_lock)
             if prune_failed_set:
-                raise RuntimeError(
-                    "Failed to prune hidden/stale sandbox skills: "
-                    + ", ".join(sorted(prune_failed_set))
+                raise HiddenSkillPruneError(
+                    prune_failed_set,
+                    remote_manifest=remote_manifest,
                 )
 
         # Group 1: independent uploads in parallel
@@ -1525,24 +1569,151 @@ def _build_complete_skills_cache(
     sandbox._skills_manifest = {**skills_mod, "skills": all_skills}
 
 
+# DALTON-HOOK(standalone-core): compute platform content tree hashes (matching
+# skill_sync.tree_state) so hidden skill pruning proves provenance before deleting.
+_PROJECTED_SKIP_DIRS = frozenset({"__pycache__", "__MACOSX"})
+_PROJECTED_SKIP_FILES = frozenset({"LICENSE.txt", "__pycache__", "__MACOSX", ".DS_Store"})
+
+
+def _tree_hash_from_file_hashes(file_hashes: Mapping[str, str]) -> str:
+    parts = [f"{rel}\x00{sha}" for rel, sha in sorted(file_hashes.items())]
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def _expected_hidden_skill_tree_hashes(
+    candidate_names: Iterable[str],
+    *,
+    remote_manifest: Mapping[str, Any] | None = None,
+    discovered_servers: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, list[str]]:
+    """Build acceptable platform tree hashes for hidden skill provenance checks.
+
+    Combines (1) file hashes recorded in the previous deployment's unified
+    manifest (`remote_manifest["modules"]["skills"]["files"]`) and (2) content
+    fingerprints of the host's bundled platform skill directories (both raw and
+    capability-assembled bytes).
+    """
+    from ptc_agent.config.plugins import disabled_bundled_plugin_skill_dirs
+    from src.dalton.content_assembly import sha256_assembled_file
+
+    bundle_dirs = disabled_bundled_plugin_skill_dirs()
+    manifest_files = (
+        ((remote_manifest or {}).get("modules") or {}).get("skills") or {}
+    ).get("files")
+    if not isinstance(manifest_files, Mapping):
+        manifest_files = {}
+
+    expected: dict[str, list[str]] = {}
+    for name in sorted(set(candidate_names)):
+        hashes: set[str] = set()
+        prefix = f"{name}/"
+        from_manifest: dict[str, str] = {}
+        for rel, sha in manifest_files.items():
+            if not (isinstance(rel, str) and rel.startswith(prefix) and isinstance(sha, str)):
+                continue
+            sub_rel = rel[len(prefix):]
+            parts = sub_rel.split("/")
+            if any(p in _PROJECTED_SKIP_DIRS for p in parts[:-1]):
+                continue
+            fname = parts[-1]
+            if fname in _PROJECTED_SKIP_FILES or fname.startswith("._"):
+                continue
+            from_manifest[sub_rel] = sha
+        if from_manifest:
+            hashes.add(_tree_hash_from_file_hashes(from_manifest))
+
+        for skill_dir in bundle_dirs.get(name, ()):
+            if not skill_dir.is_dir():
+                continue
+            raw_map: dict[str, str] = {}
+            assembled_map: dict[str, str] = {}
+            for fp in skill_dir.rglob("*"):
+                if not fp.is_file():
+                    continue
+                rel_path = fp.relative_to(skill_dir)
+                if any(p in _PROJECTED_SKIP_DIRS for p in rel_path.parts[:-1]):
+                    continue
+                if fp.name in _PROJECTED_SKIP_FILES or fp.name.startswith("._"):
+                    continue
+                rel_posix = rel_path.as_posix()
+                raw_map[rel_posix] = _sha256_file(fp)
+                assembled_map[rel_posix] = sha256_assembled_file(
+                    fp, discovered_servers=discovered_servers
+                )
+            if raw_map:
+                hashes.add(_tree_hash_from_file_hashes(raw_map))
+            if assembled_map:
+                hashes.add(_tree_hash_from_file_hashes(assembled_map))
+        expected[name] = sorted(hashes)
+    return expected
+
+
+async def quarantine_failed_hidden_skills(
+    sandbox: "PTCSandbox",
+    failed_skills: Iterable[str],
+    *,
+    remote_manifest: Mapping[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Move unpruned hidden platform skill dirs outside the skills directory.
+
+    DALTON-HOOK(standalone-core): called by acquire before exposing the skills
+    directory when deletion failed, isolating hidden skills into
+    ``<skills_parent>/.hidden-skills/<name>`` under ``.skills-sync.flock``.
+    Never raises; returns ``(isolated, still_exposed)``.
+    """
+    names = sorted(set(failed_skills))
+    if not names or sandbox.runtime is None:
+        return [], names
+    skills_base = sandbox.layout.skills
+    quarantine_dir = f"{posixpath.dirname(skills_base.rstrip('/'))}/.hidden-skills"
+    try:
+        from .skill_sync import quarantine_hidden_skills
+
+        discovered_servers = _discovered_servers_for_skills(sandbox)
+        expected_hashes = await asyncio.to_thread(
+            _expected_hidden_skill_tree_hashes,
+            names,
+            remote_manifest=remote_manifest,
+            discovered_servers=discovered_servers,
+        )
+        return await quarantine_hidden_skills(
+            sandbox,
+            names,
+            quarantine_dir,
+            expected_hashes=expected_hashes,
+            base=skills_base,
+        )
+    except Exception as exc:
+        logger.error(
+            "Failed to quarantine hidden sandbox skills outside skills directory",
+            skills=names,
+            quarantine_dir=quarantine_dir,
+            error=str(exc),
+        )
+        return [], names
+
+
 async def _prune_remote_skills(
     sandbox: "PTCSandbox",
     local_skill_names: set[str],
     *,
     existing_lock: dict[str, Any] | None = None,
+    remote_manifest: dict[str, Any] | None = None,
 ) -> set[str]:
     """Prune stale server-authoritative skills, protecting agent-installed ones.
 
     Safe default: if lock is unavailable or a skill has no lock entry,
-    it is preserved to prevent data loss on transient failures.
+    it is preserved to prevent data loss on transient failures unless
+    provenance as an unmodified platform hidden skill is verified under
+    ``.skills-sync.flock`` (DALTON-HOOK(standalone-core)).
 
     Returns the set of skill names whose removal failed so the caller can
-    retain retry state in the manifest (DALTON-HOOK(standalone-core)).
+    retain retry state and isolate them before exposing the skills directory.
     """
     from ptc_agent.agent.middleware.skills.lock import is_agent_installed, is_linked
     # DALTON-HOOK(standalone-core): identify skills belonging to capability-disabled bundles
-    # from the bundle manifests on disk so old sandboxes with missing/unreadable/incomplete
-    # lock files still prune hidden bundle skills without touching arbitrary unknown dirs.
+    # from the bundle manifests on disk; deletion without a readable lock entry requires
+    # provenance verification under `.skills-sync.flock` (manifest record or content fingerprint).
     from ptc_agent.config.plugins import disabled_bundled_plugin_skill_names
 
     disabled_bundle_skills = disabled_bundled_plugin_skill_names() - local_skill_names
@@ -1557,7 +1728,8 @@ async def _prune_remote_skills(
     if not entries:
         return set()
 
-    targets: list[tuple[str, str]] = []
+    lock_confirmed_targets: list[tuple[str, str]] = []
+    verified_prune_candidates: set[str] = set()
     for entry in entries:
         name = entry.get("name")
         if not name:
@@ -1578,57 +1750,119 @@ async def _prune_remote_skills(
                 # writer/pruner; a disabled linked row keeps its files on purpose.
                 logger.debug("Preserving linked workspace skill", skill=name)
                 continue
-            # Platform or server-managed skill no longer in local set — stale
-            # (deleted or disabled server-side), prune it
-            targets.append((name, entry["path"]))
+            if name in disabled_bundle_skills:
+                # DALTON-HOOK(standalone-core): re-verify under `.skills-sync.flock`
+                # before deleting hidden bundle skills.
+                verified_prune_candidates.add(name)
+            else:
+                # Platform or server-managed skill no longer in local set — stale
+                # (deleted or disabled server-side), prune it
+                lock_confirmed_targets.append((name, entry["path"]))
         elif name in disabled_bundle_skills:
-            # DALTON-HOOK(standalone-core): known skill from a capability-disabled bundle;
-            # prune even when lock is missing, unreadable, or lacks this entry.
-            targets.append((name, entry["path"]))
+            # DALTON-HOOK(standalone-core): lock is missing/unreadable or lacks
+            # an entry — never blind `rm -rf`; verify provenance under flock first.
+            verified_prune_candidates.add(name)
         else:
             # Unknown origin and not a disabled bundle skill — preserve (safe default)
             continue
 
-    if not targets:
+    if not lock_confirmed_targets and not verified_prune_candidates:
         return set()
 
     failed: set[str] = set()
 
-    async def remove_one(skill_name: str, path: str) -> None:
-        try:
-            res = await sandbox._runtime_call(
-                runtime.exec,
-                f"rm -rf {shlex.quote(path)}",
-                retry_policy=RetryPolicy.SAFE,
-            )
-        except Exception as exc:
-            failed.add(skill_name)
-            logger.warning(
-                "Failed to prune stale platform skill from sandbox",
-                skill=skill_name,
-                path=path,
-                error=str(exc),
-            )
-            return
-        exit_code = getattr(res, "exit_code", None)
-        if exit_code != 0:
-            failed.add(skill_name)
-            logger.warning(
-                "Stale platform skill removal exited non-zero",
-                skill=skill_name,
-                path=path,
-                exit_code=exit_code,
-                stderr=getattr(res, "stderr", ""),
+    if lock_confirmed_targets:
+        async def remove_one(skill_name: str, path: str) -> None:
+            try:
+                res = await sandbox._runtime_call(
+                    runtime.exec,
+                    f"rm -rf {shlex.quote(path)}",
+                    retry_policy=RetryPolicy.SAFE,
+                )
+            except Exception as exc:
+                failed.add(skill_name)
+                logger.warning(
+                    "Failed to prune stale platform skill from sandbox",
+                    skill=skill_name,
+                    path=path,
+                    error=str(exc),
+                )
+                return
+            exit_code = getattr(res, "exit_code", None)
+            if exit_code != 0:
+                failed.add(skill_name)
+                logger.warning(
+                    "Stale platform skill removal exited non-zero",
+                    skill=skill_name,
+                    path=path,
+                    exit_code=exit_code,
+                    stderr=getattr(res, "stderr", ""),
+                )
+
+        await asyncio.gather(
+            *[remove_one(name, path) for name, path in lock_confirmed_targets]
+        )
+        removed_lock = len(lock_confirmed_targets) - len(failed)
+        if removed_lock:
+            logger.info(
+                "Pruned stale platform skills from sandbox",
+                removed=removed_lock,
+                sandbox_root=skills_base,
             )
 
-    await asyncio.gather(*[remove_one(name, path) for name, path in targets])
-    removed = len(targets) - len(failed)
-    if removed:
-        logger.info(
-            "Pruned stale platform skills from sandbox",
-            removed=removed,
-            sandbox_root=skills_base,
+    if verified_prune_candidates:
+        # DALTON-HOOK(standalone-core): verify provenance (live lock or manifest/bundle
+        # content tree hash) under `.skills-sync.flock` before deleting hidden skills.
+        from .skill_sync import prune_verified_skills
+
+        discovered_servers = _discovered_servers_for_skills(sandbox)
+        expected_hashes = await asyncio.to_thread(
+            _expected_hidden_skill_tree_hashes,
+            verified_prune_candidates,
+            remote_manifest=remote_manifest,
+            discovered_servers=discovered_servers,
         )
+        try:
+            outcome = await prune_verified_skills(
+                sandbox, expected_hashes, base=skills_base
+            )
+        except Exception as exc:
+            failed.update(verified_prune_candidates)
+            logger.warning(
+                "Failed provenance-verified prune of hidden sandbox skills",
+                skills=sorted(verified_prune_candidates),
+                sandbox_root=skills_base,
+                error=str(exc),
+            )
+        else:
+            if outcome["removed"]:
+                logger.info(
+                    "Pruned verified hidden platform skills from sandbox",
+                    removed=len(outcome["removed"]),
+                    skills=outcome["removed"],
+                    sandbox_root=skills_base,
+                )
+            if outcome["preserved_unverified"]:
+                logger.warning(
+                    "Preserving hidden skill directory whose platform provenance "
+                    "could not be verified; cleanup pending",
+                    skills=outcome["preserved_unverified"],
+                    sandbox_root=skills_base,
+                )
+            if outcome["preserved_protected"]:
+                logger.debug(
+                    "Preserving user/linked skill colliding with hidden bundle name",
+                    skills=outcome["preserved_protected"],
+                    sandbox_root=skills_base,
+                )
+            if outcome["failed"]:
+                failed.update(outcome["failed"])
+                logger.warning(
+                    "Failed to remove verified hidden platform skills from sandbox",
+                    skills=outcome["failed"],
+                    sandbox_root=skills_base,
+                )
+
     return failed
 
 

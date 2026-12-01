@@ -8,8 +8,9 @@
 
 ### 1. 一手证据优先级阶梯（Evidence Ladder）
 报告中所有实际财务与经营数字必须按以下优先级从高到低采信，在句末或表格单元格内标注 `[引用N]`，并在文末 `## 引用` 给出可定位的出处（文件、页码/表名/章节或电话会说话人）：
-1. 已提交的当季 **`10-Q` / `10-K`**（外国私人发行人 **`6-K` / `20-F`**；港股与 A 股为<!-- DALTON_CAP:researchdata_bridge -->通过 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 获取的 **HKEX 披露易业绩公告/中报/年报与巨潮资讯法定定期报告**，港股若 `cn-hk filings` 未覆盖则用 `web_search` 查 `site:hkexnews.hk` 原文链接；`researchdata.finance(route="cn-hk", operation="ask", ...)` 平台财务表仅作二手初值线索，核心财务数字必须回法定公告原文核实<!-- DALTON_CAP_ELSE -->通过 `web_search` 查披露易（`site:hkexnews.hk`）与巨潮资讯获取的 **HKEX 披露易业绩公告/中报/年报与法定定期报告**原文<!-- /DALTON_CAP -->）；
-2. 披露当季业绩的 **`8-K EX-99.1`** 及其财务附表（Financial Supplement）；
+<!-- DALTON_CAP:batch4_connectors -->1. 已提交的当季 **`10-Q` / `10-K`**（外国私人发行人 **`6-K` / `20-F`**；港股与 A 股为<!-- DALTON_CAP:cn_hk -->通过 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 获取的 **HKEX 披露易业绩公告/中报/年报与巨潮资讯法定定期报告**，港股若 `dalton_cnhk.filings` 未覆盖则用 `web_search` 查 `site:hkexnews.hk` 原文链接；`dalton_cnhk.ask(...)` 平台财务表仅作二手初值线索，核心财务数字必须回法定公告原文核实<!-- DALTON_CAP_ELSE -->通过 `web_search` 查披露易（`site:hkexnews.hk`）与巨潮资讯获取的 **HKEX 披露易业绩公告/中报/年报与法定定期报告**原文<!-- /DALTON_CAP -->）；
+<!-- DALTON_CAP_ELSE -->1. 已提交的当季 **`10-Q` / `10-K`**（外国私人发行人 **`6-K` / `20-F`**；港股与 A 股为<!-- DALTON_CAP:researchdata_bridge -->通过 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 获取的 **HKEX 披露易业绩公告/中报/年报与巨潮资讯法定定期报告**，港股若 `cn-hk filings` 未覆盖则用 `web_search` 查 `site:hkexnews.hk` 原文链接；`researchdata.finance(route="cn-hk", operation="ask", ...)` 平台财务表仅作二手初值线索，核心财务数字必须回法定公告原文核实<!-- DALTON_CAP_ELSE -->通过 `web_search` 查披露易（`site:hkexnews.hk`）与巨潮资讯获取的 **HKEX 披露易业绩公告/中报/年报与法定定期报告**原文<!-- /DALTON_CAP -->）；
+<!-- /DALTON_CAP -->2. 披露当季业绩的 **`8-K EX-99.1`** 及其财务附表（Financial Supplement）；
 3. 公司官方 **财报新闻稿（Earnings Release）**；
 4. 公司官方 **业绩演示 PPT（Investor Presentation）与预备发言稿（Prepared Remarks）**；
 5. **业绩电话会纪要（Transcript）**——仅作为定性机制、问答（Q&A）和背景支撑，绝不单独作为已披露报表数字的首选来源。

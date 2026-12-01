@@ -29,8 +29,9 @@ description: "无人值守的中美 ToB 软件与信息服务周报：按 120 �
 4. 管理层发言：业绩会原话不超过 20 词，只放进本地全文稿；卡片里改写，并给一句话解读。
 5. 卖方点评与预测修正：机构名、日期、口径、上修或下修、目标价变化。
 
-预测修正从 AlphaEngine 卖方点评和新闻提取，是文本口径。每条带机构名和日期。`finance(route="estimates", operation="consensus", ticker=...)` 只作单家共识快照，修正方向仍以点评文本为准。
-
+<!-- DALTON_CAP:batch4_connectors -->预测修正从 AlphaEngine 卖方点评和新闻提取，是文本口径。每条带机构名和日期。`dalton_estimates.consensus(ticker=...)` 只作单家共识快照，修正方向仍以点评文本为准。
+<!-- DALTON_CAP_ELSE -->预测修正从 AlphaEngine 卖方点评和新闻提取，是文本口径。每条带机构名和日期。`finance(route="estimates", operation="consensus", ticker=...)` 只作单家共识快照，修正方向仍以点评文本为准。
+<!-- /DALTON_CAP -->
 本报不计算 120 家涨跌幅。行情日期只用来标业绩窗口终点。
 
 ## 窗口
@@ -48,8 +49,9 @@ get_market_overview(region="hk", date=FRIDAY)
 get_market_overview(region="us", date=FRIDAY)
 ```
 
-非交易日会落到前一个交易日。读返回里的 `date`，三个市场分别交给 `record-sessions` 的 `--a-date`、`--hk-date`、`--us-date`，并带 `--as-of <friday>`。某个市场没有日期就省略对应参数。`sessions.json` 按报告周 `<friday>` 写在 `weeks` 里。本周没有记录的市场就是缺失，不读上一周的日期。`finance(route="cn-hk", operation="quote", ticker=...)` 只是现货备用，不接受历史日期，不拿它填交易日。
-
+<!-- DALTON_CAP:batch4_connectors -->非交易日会落到前一个交易日。读返回里的 `date`，三个市场分别交给 `record-sessions` 的 `--a-date`、`--hk-date`、`--us-date`，并带 `--as-of <friday>`。某个市场没有日期就省略对应参数。`sessions.json` 按报告周 `<friday>` 写在 `weeks` 里。本周没有记录的市场就是缺失，不读上一周的日期。`dalton_cnhk.quote(ticker=...)` 只是现货备用，不接受历史日期，不拿它填交易日。
+<!-- DALTON_CAP_ELSE -->非交易日会落到前一个交易日。读返回里的 `date`，三个市场分别交给 `record-sessions` 的 `--a-date`、`--hk-date`、`--us-date`，并带 `--as-of <friday>`。某个市场没有日期就省略对应参数。`sessions.json` 按报告周 `<friday>` 写在 `weeks` 里。本周没有记录的市场就是缺失，不读上一周的日期。`finance(route="cn-hk", operation="quote", ticker=...)` 只是现货备用，不接受历史日期，不拿它填交易日。
+<!-- /DALTON_CAP -->
 然后跑 `perf`。`price_as_of` 是本周三个交易日里最早且都不晚于请求日的那一天。`as_of` 在有交易日时等于 `price_as_of`。缺一个市场时 `price_as_of` 为空，`missing_count` 是缺的市场数，业绩窗口终点回到周五。这个 `price_as_of` 早于窗口起点时，`price_as_of` 留空，`price_window` 不输出，`as_of` 回到周五，原因在 `holiday_note`。
 
 ## 证据
@@ -67,36 +69,46 @@ B 和 C 入库要带 `--cross-check`。本周没有印证就传 `--cross-check n
 
 ### 公司披露
 
-- 美股：`finance(route="sec", operation="list-filings", ticker="MSFT", form="8-K", limit=20)`，再单独查 `form="10-Q"`。外国发行人再查 `form="6-K"`。`form` 放在顶层。这条没有 `start`/`end`，由你按信源窗口滤日期。正文用 `finance(route="sec", operation="attachments", ticker="MSFT", form="8-K", params={"accession": "0000789019-26-000010", "document_type": "EX-99.1", "max_chars": 100000})`。新闻稿只作交叉，数字回 filing。
+<!-- DALTON_CAP:batch4_connectors -->- 美股：`dalton_sec.list_filings(ticker="MSFT", forms="8-K", limit=20)`，再单独查 `forms="10-Q"`。外国发行人再查 `forms="6-K"`。这条没有 `start`/`end`，由你按信源窗口滤日期。正文用 `dalton_sec.get_filing_attachments(ticker="MSFT", form="8-K", accession="0000789019-26-000010", document_type="EX-99.1", max_chars=100000)`。新闻稿只作交叉，数字回 filing。
+- A 股：`dalton_cnhk.filings(ticker="600588", start=START, end=END, limit=30)`。代码用 6 位数字，去掉 `.SH` / `.SZ`。`start` 与 `end` 都要，`end` 不得晚于香港当天。单次返回条数达到 `limit` 时，按更小日期段再查并合并。任一段仍顶满 `limit`，在「本期缺口」注明可能截断。不要用全市场分类翻页。
+<!-- DALTON_CAP_ELSE -->- 美股：`finance(route="sec", operation="list-filings", ticker="MSFT", form="8-K", limit=20)`，再单独查 `form="10-Q"`。外国发行人再查 `form="6-K"`。`form` 放在顶层。这条没有 `start`/`end`，由你按信源窗口滤日期。正文用 `finance(route="sec", operation="attachments", ticker="MSFT", form="8-K", params={"accession": "0000789019-26-000010", "document_type": "EX-99.1", "max_chars": 100000})`。新闻稿只作交叉，数字回 filing。
 - A 股：`finance(route="cn-hk", operation="filings", ticker="600588", start=START, end=END, limit=30)`。代码用 6 位数字，去掉 `.SH` / `.SZ`。`start` 与 `end` 都要，`end` 不得晚于香港当天。单次返回条数达到 `limit` 时，按更小日期段再查并合并。任一段仍顶满 `limit`，在「本期缺口」注明可能截断。不要用全市场分类翻页。
-- 港股：同一条 `filings`。代码去掉 `.HK` 后左侧补零到 5 位（`0268.HK` → `00268`，`0020.HK` → `00020`，`6051.HK` → `06051`）。
+<!-- /DALTON_CAP -->- 港股：同一条 `filings`。代码去掉 `.HK` 后左侧补零到 5 位（`0268.HK` → `00268`，`0020.HK` → `00020`，`6051.HK` → `06051`）。
 
-A 股把每次 `finance(route="cn-hk", operation="filings")` 的返回原样放进 `state/tob-industry-weekly/a-filings.json`，格式见第 3 节，再交给筛选脚本。脚本按东八区换算 `announcementTime`，起止日都算在窗口内，只留业绩类标题，并按标题、日期、链接去重。它不打开网络连接。港股标题规则不同，港股公告由你直接阅读后 `add-note`，不进这个筛选。
-
+<!-- DALTON_CAP:batch4_connectors -->A 股把每次 `dalton_cnhk.filings` 的返回原样放进 `state/tob-industry-weekly/a-filings.json`，格式见第 3 节，再交给筛选脚本。脚本按东八区换算 `announcementTime`，起止日都算在窗口内，只留业绩类标题，并按标题、日期、链接去重。它不打开网络连接。港股标题规则不同，港股公告由你直接阅读后 `add-note`，不进这个筛选。
+<!-- DALTON_CAP_ELSE -->A 股把每次 `finance(route="cn-hk", operation="filings")` 的返回原样放进 `state/tob-industry-weekly/a-filings.json`，格式见第 3 节，再交给筛选脚本。脚本按东八区换算 `announcementTime`，起止日都算在窗口内，只留业绩类标题，并按标题、日期、链接去重。它不打开网络连接。港股标题规则不同，港股公告由你直接阅读后 `add-note`，不进这个筛选。
+<!-- /DALTON_CAP -->
 ### AlphaEngine
 
 纪要：
 
-```text
+<!-- DALTON_CAP:batch4_connectors -->```text
+dalton_alphaengine.search_library(query="用友 业绩发布会 管理层发言", start=START, end=END, limit=20, params={"sort": "relevance", "document_categories": ["meeting_minutes", "sell_side_comment"]})
+```
+<!-- DALTON_CAP_ELSE -->```text
 research(route="alphaengine", operation="search_library", query="用友 业绩发布会 管理层发言", start=START, end=END, limit=20, params={"sort": "relevance", "document_categories": ["meeting_minutes", "sell_side_comment"]})
 ```
-
+<!-- /DALTON_CAP -->
 美股可用英文正式名加 earnings call。`start` 与 `end` 成对。带 query 时 `sort` 只用 `relevance`。`limit` 传 20。查具体公司只传中文名或英文正式名，不传 `industry_names`，不传 `markets`。`institution_meetings` 或 `personal_meetings` 与卖方分类同用会得到 `E_SCOPE_CONFLICT`，这两类要单独调用。
 
 全文：
 
-```text
+<!-- DALTON_CAP:batch4_connectors -->```text
+dalton_alphaengine.get_document(params={"doc_id": "DOC_ID", "content_field": "original_text", "offset": 0, "max_chars": 30000})
+```
+<!-- DALTON_CAP_ELSE -->```text
 research(route="alphaengine", operation="get_document", params={"doc_id": "DOC_ID", "content_field": "original_text", "offset": 0, "max_chars": 30000})
 ```
-
+<!-- /DALTON_CAP -->
 `content_field` 可用 `original_text`、`question_answer` 或 `content`。卖方长文另一次 `get_document`，类别用 `sell_side_report`。纪要和点评只取最近 2 周；更旧的标发布日期，并写「背景，非本周增量」。纪要走 AlphaEngine。回退到 roic.ai 禁止。AlphaEngine 不可用时，纪要和卖方点评写「未取到」，缺口进卡片「⚠️ 本期缺口」。公告数字留在业绩栏，不拿公告顶替纪要或卖方。
 
 Guidepoint 不是每周必扫。只有需要专家库时才用：`dalton_guidepoint.search_library(query=..., start=..., end=..., limit=30, params={"keywords": [...], "recency_bias": 50})`。逐字引用不超过 20 个英文词，并写来源属性。不写专家姓名。
 
 网页：`WebSearch(query=QUERY, start_date=START, end_date=END, time_range="week")`。不传 `country`、`language`、`domain_filter`。用来补财报日历、目标价新闻和池外亮点。
 
-社区默认关闭。用户点名某家口碑时才用 `community(route="xueqiu", operation="search", query=QUERY)` 或 `community(route="last30days", operation="search", query=QUERY, days=7)`。社区内容只作发现。
-
+<!-- DALTON_CAP:batch4_connectors -->社区默认关闭。用户点名某家口碑时才用 `dalton_community.xueqiu(operation="search", query=QUERY)` 或 `dalton_community.last30days(operation="search", query=QUERY, days=7)`。社区内容只作发现。
+<!-- DALTON_CAP_ELSE -->社区默认关闭。用户点名某家口碑时才用 `community(route="xueqiu", operation="search", query=QUERY)` 或 `community(route="last30days", operation="search", query=QUERY, days=7)`。社区内容只作发现。
+<!-- /DALTON_CAP -->
 ## 1. 自检
 
 ```bash
@@ -142,8 +154,9 @@ python3 .agents/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py
   --json perf --workspace-dir <workspace> --as-of <friday>
 ```
 
-A 股只按下面这一种格式写入 `state/tob-industry-weekly/a-filings.json`。键是 6 位代码。值是列表，每个元素是一次 `finance(route="cn-hk", operation="filings")` 的返回原样保存，含 `ok`，以及 `rows` 或 `data`。日期段被拆开时，同一家放多段；被拆分的那次顶满 `limit` 的原始调用不放进列表。列表为空，或名单里没有这家，记为 `missing`。任一元素的 `ok` 不是 `true`，这家记为 `error`，并保留返回里的错误文字（`error_details`）。全部 `ok` 为 `true` 才算成功：合并各段的 `rows` 或 `data` 后再筛选。`<source-start>` 用 `source_window.start`。
-
+<!-- DALTON_CAP:batch4_connectors -->A 股只按下面这一种格式写入 `state/tob-industry-weekly/a-filings.json`。键是 6 位代码。值是列表，每个元素是一次 `dalton_cnhk.filings` 的返回原样保存，含 `ok`，以及 `rows` 或 `data`。日期段被拆开时，同一家放多段；被拆分的那次顶满 `limit` 的原始调用不放进列表。列表为空，或名单里没有这家，记为 `missing`。任一元素的 `ok` 不是 `true`，这家记为 `error`，并保留返回里的错误文字（`error_details`）。全部 `ok` 为 `true` 才算成功：合并各段的 `rows` 或 `data` 后再筛选。`<source-start>` 用 `source_window.start`。
+<!-- DALTON_CAP_ELSE -->A 股只按下面这一种格式写入 `state/tob-industry-weekly/a-filings.json`。键是 6 位代码。值是列表，每个元素是一次 `finance(route="cn-hk", operation="filings")` 的返回原样保存，含 `ok`，以及 `rows` 或 `data`。日期段被拆开时，同一家放多段；被拆分的那次顶满 `limit` 的原始调用不放进列表。列表为空，或名单里没有这家，记为 `missing`。任一元素的 `ok` 不是 `true`，这家记为 `error`，并保留返回里的错误文字（`error_details`）。全部 `ok` 为 `true` 才算成功：合并各段的 `rows` 或 `data` 后再筛选。`<source-start>` 用 `source_window.start`。
+<!-- /DALTON_CAP -->
 ```json
 {
   "companies": {
@@ -285,8 +298,10 @@ automation_report(
 ## 已知限制
 
 - 财报日历没有专用数据源，靠 AlphaEngine、`WebSearch` 和逐家公告拼。池内 120 家靠逐家检索。
-- `finance(route="sec", operation="list-filings")` 没有日期参数，日期在本地滤。
+<!-- DALTON_CAP:batch4_connectors -->- `dalton_sec.list_filings` 没有日期参数，日期在本地滤。
+- `dalton_cnhk.quote` 没有历史日期。交易日来自 `get_market_overview` 的返回，按报告周写入 `sessions.json`。返回里没有日期时，`price_as_of` 留空，业绩窗口终点用周五，并写上 `holiday_note`。三市最早的 `price_as_of` 早于窗口起点时不输出业绩窗口。
+<!-- DALTON_CAP_ELSE -->- `finance(route="sec", operation="list-filings")` 没有日期参数，日期在本地滤。
 - `finance(route="cn-hk", operation="quote")` 没有历史日期。交易日来自 `get_market_overview` 的返回，按报告周写入 `sessions.json`。返回里没有日期时，`price_as_of` 留空，业绩窗口终点用周五，并写上 `holiday_note`。三市最早的 `price_as_of` 早于窗口起点时不输出业绩窗口。
-- 公告筛选只看 A 股标题。只发业绩说明会通知的公司不算命中。标题写法特殊、命中数明显偏低时，再读一遍原始 filings。
+<!-- /DALTON_CAP -->- 公告筛选只看 A 股标题。只发业绩说明会通知的公司不算命中。标题写法特殊、命中数明显偏低时，再读一遍原始 filings。
 - 预测修正无全市场统计库。覆盖到写进本期的机构为止。
 - 美股财报高峰单周可能超过 30 家。时间不够时先放下池外亮点，池内照写。

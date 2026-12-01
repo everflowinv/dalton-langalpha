@@ -362,7 +362,7 @@ const kp = await agent(
     currentSha || '修订后记录值'
   }）一致。${modelPath ? `最终模型为 ${modelPath}（终态：${modelStatus}，账本：${modelVerificationPath}）。` : ''}然后汇总 ${R}/ 全部文件与审稿意见（${
     finalReview ? '见下' : '审稿缺席：只写 NO_CHANGE 以外结论为待审说明，不改核心支柱状态'
-  }），按知识层修订 JSON 规范写知识层修订草案 ${R}/knowledge-revision.json（{doc: {ops, reason, evidence_refs}}）：thesis 支柱信号与证据行、debate 变化、drivers 新读数、management 指引兑现行、lessons（前瞻错判的原因）、models（按 .agents/skills/dalton-model/SKILL.md 登记新模型版本与关键输出单元格；若模型未产出可读候选则写“模型未更新”并在 agenda_ops 排入人工跟进待办）、事件五词终判。\n${
+  }），按知识层修订 JSON 规范写知识层修订草案 ${R}/knowledge-revision.json（{doc: {ops, reason, evidence_refs}}）：thesis 支柱信号与证据行、debate 变化、drivers 新读数、management 指引兑现行、lessons（前瞻错判的原因）、agenda（读取工作区 data/agenda.json 中前瞻登记的 next_validations / open_questions 验证项 ID，仅对本季财报与电话会已给出明确证据的条目按 ID 结案，跨季或本季尚无法验证的条目保持未结案并按需更新下次验证日期）、models（按 .agents/skills/dalton-model/SKILL.md 登记新模型版本与关键输出单元格；若模型未产出可读候选则写“模型未更新”并在 agenda_ops 排入人工跟进待办）、事件五词终判。\n${
     finalReview ? JSON.stringify(finalReview) : ''
   }`,
   { agentType: 'general-purpose', label: '知识层修订草案', phase: '审稿', schema: OUT }

@@ -1416,9 +1416,13 @@ async function verifyFullCoverageSheetsOnDisk(ctx) {
   }
 }
 
-/* DALTON_CAP:researchdata_bridge */
+/* DALTON_CAP:estimates */
 function _mConsensusSourceHint() {
-  return '一致预期按能力调用 researchdata.finance(route="estimates", ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json。'
+  /* DALTON_CAP:batch4_connectors */
+  return '一致预期调用 tools.dalton_estimates.consensus(ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json。';
+  /* DALTON_CAP_ELSE */
+  return '一致预期按能力调用 researchdata.finance(route="estimates", ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json。';
+  /* /DALTON_CAP */
 }
 /* DALTON_CAP_ELSE */
 function _mConsensusSourceHint() {
@@ -2480,7 +2484,7 @@ async function runModelingPipeline(ctx) {
   if (deepNotes && candidatePath && finalStatus !== 'failed_unusable') {
     const deltaPhase = setPhase('模型变动拆解')
     const deltaPrompt = [
-      `${extraCtx}基于最终候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）与起点模型 ${baselinePath || startModelPath}，结合 ${checkMdPath} 与 ${consensusMdPath}，按 .agents/skills/dalton-model/references/forecast-rules.md 第 13 节输出当季预测偏差分解与预测变动桥（Estimate Walk）及估值变化说明至 ${modelDeltaPath}（至少 50 字节；不修改模型文件）。`,
+      `${extraCtx}基于最终候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）与起点模型 ${baselinePath || startModelPath}，结合 ${checkMdPath} 与 ${consensusMdPath}，按 .agents/skills/dalton-model/references/forecast-rules.md 第 13 节的只读分解口径，复用建模阶段已写入的工作簿变更记录输出当季预测偏差分解、预测变动桥（Estimate Walk）及估值变化说明至 ${modelDeltaPath}（至少 50 字节；只读不修改已核验锁定哈希的模型文件）。`,
       `返回 JSON：files（含 ${modelDeltaPath}）与 summary。`,
     ].join('\n')
 

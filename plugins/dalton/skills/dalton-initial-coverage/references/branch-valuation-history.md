@@ -8,13 +8,14 @@
 
 - **时间跨度**：覆盖过去 3 个完整年度至今（上市不足 3 年则取上市以来全部历史）。
 - **核心序列**：
-  - 复权股价序列（默认使用 `yfinance` 的 `yf_price.get_stock_history`，统一基准日）；
-  - 远期估值倍数序列（按行业特性选主倍数：盈利稳定/成长股用 **NTM P/E**，高增长未稳态盈利股用 **NTM EV/Sales**，重资产/周期股用 **NTM EV/EBITDA**；调用 `fundamentals.get_historical_valuation` 或 `yf_fundamentals.compare_valuations`）；
+  - **收益率与相对表现**：使用复权股价序列（默认 `yfinance` 的 `yf_price.get_stock_history`，统一基准日）；
+  - **历史时点远期估值倍数序列**：按行业特性选主倍数（盈利稳定/成长股用 **NTM P/E**，高增长未稳态盈利股用 **NTM EV/Sales**，重资产/周期股用 **NTM EV/EBITDA**）；历史时点 P/E 必须用**当时未复权股价**除以**同口径（同拆股基准）的当时远期 12 个月（NTM）一致预期**，严禁拿含分红复权的股价直接除以历史 EPS。`fundamentals.get_historical_valuation` 与 `yf_fundamentals.compare_valuations` 仅提供历史报告期/当前估值参考，不直接返回历史 NTM 远期倍数序列，NTM 远期序列须用各历史时点股价与下方取得的历史 NTM 一致预期自行计算；
   - 远期 12 个月（NTM）EPS（或核心盈利指标）一致预期路径。
 - **历史一致预期缺失时的近似规则**：
   - 首先检查工作区 `data/consensus/` 是否有历史一致预期快照；
-  - 若无历史快照，<!-- DALTON_CAP:alphaengine -->从 `researchdata.research(route="alphaengine")` 检索各历史时点附近的外资行研报提取当时的 NTM EPS 预测点，或<!-- DALTON_CAP_ELSE -->结合 `web_search` 检索历史财报期公开一致预期报道，或<!-- /DALTON_CAP -->采用滚动后验实现的未来 4 季实际 EPS（或财报季当季年化 EPS）作为近似，**必须在正文与表注中显式标明所采用的近似方法与口径**。
-  - **近似规则仅用于补齐 §2 分解序列的缺口**：§6「历史叙事分期」计算当时的估值倍数时，必须使用当时的远期 EPS 预期，不得用事后实现的 EPS 回填（详见 §6），两处口径须在表注中明确区分。
+<!-- DALTON_CAP:batch4_connectors -->  - 若无历史快照，<!-- DALTON_CAP:alphaengine -->从 `dalton_alphaengine.search_library` 检索各历史时点附近的外资行研报提取当时的 NTM EPS 预测点，或<!-- DALTON_CAP_ELSE -->结合 `web_search` 检索历史财报期公开一致预期报道，或<!-- /DALTON_CAP -->采用滚动后验实现的未来 4 季实际 EPS（或财报季当季年化 EPS）作为近似，**必须在正文与表注中显式标明所采用的近似方法与口径**。
+<!-- DALTON_CAP_ELSE -->  - 若无历史快照，<!-- DALTON_CAP:alphaengine -->从 `researchdata.research(route="alphaengine")` 检索各历史时点附近的外资行研报提取当时的 NTM EPS 预测点，或<!-- DALTON_CAP_ELSE -->结合 `web_search` 检索历史财报期公开一致预期报道，或<!-- /DALTON_CAP -->采用滚动后验实现的未来 4 季实际 EPS（或财报季当季年化 EPS）作为近似，**必须在正文与表注中显式标明所采用的近似方法与口径**。
+<!-- /DALTON_CAP -->  - **近似规则仅用于补齐 §2 分解序列的缺口**：§6「历史叙事分期」计算当时的估值倍数时，必须使用当时的远期 EPS 预期，不得用事后实现的 EPS 回填（详见 §6），两处口径须在表注中明确区分。
 
 ---
 
@@ -52,7 +53,7 @@ $$\ln\left(\frac{P_1}{P_0}\right) = \ln\left(\frac{\text{EPS}_1}{\text{EPS}_0}\r
 ## 4. 可比公司估值表（复用 `dalton-comps-analysis` 输出 `comps.xlsx`）
 
 - **两阶段分工**：取数阶段仅收集原始数据、可比清单与选取理由并写入 `research/<D>-ic/valuation-data.json`（不写正式稿、不建 `comps.xlsx`）；写稿阶段基于 `valuation-data.json` 严格遵循 `.agents/skills/dalton-comps-analysis/SKILL.md` 输出 `research/<D>-ic/comps.xlsx` 与 `research/<D>-ic/valuation.md`（初次覆盖采用 **screen-grade** 精度，重在同口径横向可比与统计汇总）。
-- **同业样本选择与口径对齐**：优先选取 **3 家以上一档直接可比公司（Tier-1 Peers）**；若直接可比不足 3 家（含 0 家），按 `dalton-comps-analysis` 规则将具名的二档/替代可比放在独立分档区（不混入一档分位数统计），仍交付 `comps.xlsx`，同时将可比部分就绪等级标为 `screen-grade`；当一档样本不足 3 家或标的分母为负/不可得时，将不适用的汇总分位数、隐含估值单元格及 `Checks` 表对应核对行标为 `N/A`（注明原因，不留空、不按失败阻断）。采用 P/E 目标或同业 P/E 比较时，对公司调整后 EPS 逐项判定接受还是拒绝，股权激励费用（SBC）是否剔除由本方决定，并确保同一张表内所有同业倍数使用同一盈利口径。
+- **同业样本选择与口径对齐**：优先选取 **3 家以上一档直接可比公司（Tier-1 Peers）**；若直接可比不足 3 家（含 0 家）或标的分母为负/不可得，分支处理与 `Checks` 勾稽统一按 `.agents/skills/dalton-comps-analysis/SKILL.md` 执行（具名二档/替代可比放独立分档区、不混入一档分位数，仍交付 `comps.xlsx` 并标 `screen-grade`；区分「一档统计不可算」「具名替代有可用倍数」「标的分母无效」，凡实际展示了具名替代推导的隐含估值仍须过隐含值与股权桥勾稽）。采用 P/E 目标或同业 P/E 比较时，对公司调整后 EPS 逐项判定接受还是拒绝，股权激励费用（SBC）是否剔除由本方决定，并确保同一张表内所有同业倍数使用同一盈利口径。
 - **输出要求**：
   1. 生成带动态公式与统计汇总行（Max、75th Percentile、Median、Mean、25th Percentile、Min）的工作簿 `research/<D>-ic/comps.xlsx`；
   2. 在 `research/<D>-ic/valuation.md` 中内嵌 Markdown 摘要表（包含：代码、市值、EV、未来两年收入增速、毛利率、EBITDA/营业利润率、NTM P/E、NTM EV/EBITDA、NTM EV/Sales、PEG），每个同业数字标明数据日期与来源。
