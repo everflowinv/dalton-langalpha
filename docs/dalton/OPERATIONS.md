@@ -222,7 +222,9 @@ docker compose -f docker-compose.yml -f docker-compose.dalton.yml exec -T \
 launchctl print gui/$(id -u)/com.dalton.researchdata-bridge | head -n 40
 ```
 
-> 安全提醒：改了 Vault 里的飞书应用凭据（`DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET`）后，需在确认无进行中推送时执行 `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway` 重启网关以刷新内存凭据。
+> 安全提醒：在网页 **「设置 → 团队管理 → 集成凭据」** 修改飞书应用凭据（`DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET`）、Discord 机器人凭据或渠道网关开关后，需在确认无进行中推送时执行 `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway` 重启网关以拉取最新配置。
+>
+> 模板切换提醒：发布脚本不会自动改写现网已安装的 `~/Library/LaunchAgents/com.dalton.channel-gateway.plist`。新版模板（`scripts/dalton/launchd/com.dalton.channel-gateway.plist.template`）已移除 `DALTON_FEISHU_ENABLED`、`DALTON_DISCORD_ENABLED`、`DALTON_WEIXIN_ENABLED`、`WEB_BASE_URL` 与 `DALTON_COLLEAGUE_DISPATCH_ENABLED`，改由网关启动时从后端部署凭据拉取（`DALTON_FEISHU_CREDENTIAL_SOURCE=deployment`）。在用新版模板替换现网已有 plist 之前，请先在网页「设置 → 团队管理 → 集成凭据」确认上述开关与 `WEB_BASE_URL` 已保存，再更新 plist 并重启网关。
 
 ### 3.2 研究数据常驻服务
 
@@ -487,7 +489,7 @@ python3 scripts/dalton/alphaengine_usage_report.py
 | 改了 `.env` 后后端行为没变 / 新变量没生效 | 只跑了 `restart`，没重建容器 | 跑 `docker compose -f docker-compose.yml -f docker-compose.dalton.yml up -d --force-recreate backend` |
 | `/api/v1/dalton/openclaw/health` 报镜像或清单漂移 | 容器里的代码或配置和镜像构建指纹对不上 | 跑 `bash scripts/dalton/docker_build_backend.sh` 重新打包构建 |
 | 前端打开空白页、旧 UI 或登录报错 | 没重跑生产构建，或漏加 `--require-supabase` | 跑 `bash scripts/dalton/build_frontend_prod.sh --require-supabase`，再查 `web/dist` 权限和 `edge` 状态 |
-| 飞书文档授权或通知报 401 / 启动退出 | Vault 凭据缺失，或改完没重启网关 | 在设置页确认 `DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET` 已保存，然后重启 `com.dalton.channel-gateway` |
+| 飞书文档授权或通知报 401 / 启动退出 | 集成凭据缺失，或修改后尚未重启网关 | 在「设置 → 团队管理 → 集成凭据」确认 `DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET` 已保存，然后重启 `com.dalton.channel-gateway` |
 | A 股盘中监测分时或 ETF 板块偶发延迟 / 502 | 东方财富全市场扫描触发上游 IP 限流 | 确认在用限流后的默认参数（`ETF_SCAN_TTL_TRADING=120`、`EASTMONEY_PAGE_WORKERS=2`）并关掉残留旧脚本，再查 `com.dalton.monitor-feeds` 状态 |
 | 语音转写或大文件上传报存储未配置 | 起 Compose 时漏了 `--profile storage`（或 `--profile infra`），或者 MinIO 没初始化 | 用 `--profile infra --profile storage up -d`（用外部 DB/Redis 时 `--profile storage up -d minio`）拉起 `minio`，并对照 `AUDIO-STORAGE.md` 查 `DALTON_ASR_STORAGE_*` 变量 |
 | 外置盘没挂载导致夜间备份失败 | `/Volumes/EveSSD` 掉线，脚本按规定拒绝退回内置盘 | 挂回外置盘后手动补跑 `bash scripts/dalton/ops/dalton_db_offsite.sh` |

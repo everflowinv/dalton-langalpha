@@ -437,7 +437,8 @@ class TestReadWriteValidationAndConflicts:
             assert data0["google_redirect_uri_eligible"] is True
             assert data0["google_redirect_uri_reason"] is None
             assert len([f for f in data0["fields"] if f["batch"] == 1]) == 6
-            assert len(data0["fields"]) == 31
+            # Everflow with DEFAULT_MAX_BATCH == 3: 6 B1 + 25 B2 (excluding Core-only invite domain) + 17 B3 = 48
+            assert len(data0["fields"]) == 48
 
             # Write all 6 B1 credentials in one atomic request
             put1 = client.put(
@@ -1686,8 +1687,8 @@ class TestBatch2DeploymentCredentials:
     def test_default_max_batch_gating_profile_filtering_and_rollback_silence(
         self, monkeypatch: pytest.MonkeyPatch, max_batch: int
     ) -> None:
-        # Verify production default constant is switched to 2 in Step 2b
-        assert dc_catalog.DEFAULT_MAX_BATCH == 2
+        # Verify production default constant is switched to 3 in Step 3b
+        assert dc_catalog.DEFAULT_MAX_BATCH == 3
 
         client, _ = self._setup_batch2_env(
             monkeypatch,
@@ -3930,7 +3931,10 @@ class TestBatch3Step3aDeploymentCredentials:
     def test_default_max_batch_2_gates_batch3_fields_and_discord_probe(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert dc_catalog.DEFAULT_MAX_BATCH == 2
+        # Step 3b opens Batch 3 by default; verify rollback to DEFAULT_MAX_BATCH == 2 gates Batch 3.
+        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
+        key_specs.cache_clear()
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         fake_db = _FakeEncryptedStore(revision=0)
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())

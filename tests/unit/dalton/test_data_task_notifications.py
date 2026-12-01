@@ -1197,20 +1197,17 @@ def test_launchd_template_contains_no_plaintext_feishu_or_service_secrets() -> N
     assert env_vars["DALTON_CHANNEL_GATEWAY_ENV_FILE"] == (
         "__HOME__/.config/dalton/channel-gateway.env"
     )
-    # Step 3a keeps existing B5 switches/URLs in the template (removed in Step 3b).
-    for preserved_key in (
-        "WEB_BASE_URL",
-        "DALTON_FEISHU_ENABLED",
-        "DALTON_DISCORD_ENABLED",
-        "DALTON_WEIXIN_ENABLED",
-        "DALTON_COLLEAGUE_DISPATCH_ENABLED",
-    ):
-        assert preserved_key in env_vars
+    # Step 3b removes B5 switches/URLs from the template (now editable in web UI) and keeps secrets out.
     for forbidden_key in (
         "DALTON_FEISHU_APP_ID",
         "DALTON_FEISHU_APP_SECRET",
         "DALTON_DISCORD_BOT_TOKEN",
         "INTERNAL_SERVICE_TOKEN",
+        "WEB_BASE_URL",
+        "DALTON_FEISHU_ENABLED",
+        "DALTON_DISCORD_ENABLED",
+        "DALTON_WEIXIN_ENABLED",
+        "DALTON_COLLEAGUE_DISPATCH_ENABLED",
     ):
         assert forbidden_key not in env_vars
 

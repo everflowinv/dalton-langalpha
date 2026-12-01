@@ -392,11 +392,11 @@ describe('DaltonDeploymentCredentialsPanel', () => {
     expect(feishuRow.querySelector('button[role="switch"]')).toBeDisabled();
   });
 
-  it('hides plaintext IDs behind per-field configured/source badges, clears vault_error dots, and keeps feishu_event editable', async () => {
+  it('hides plaintext IDs behind per-field configured/source badges, locks env-provided feishu_app while keeping feishu_event editable', async () => {
     await i18n.changeLanguage('zh-CN');
 
-    // 1) vault_readonly: shows configured status & source without prefilling plaintext App ID; feishu_event stays editable
-    const readonlyResp = makeResponse({
+    // env-locked feishu_app: shows configured status & source without prefilling plaintext App ID; feishu_event stays editable
+    const envLockedResp = makeResponse({
       revision: 7,
       fields: makeBaseFields({
         DALTON_GOOGLE_OAUTH_CLIENT_ID: {
@@ -411,19 +411,19 @@ describe('DaltonDeploymentCredentialsPanel', () => {
           configured: true,
         },
         DALTON_FEISHU_APP_ID: {
-          source: 'vault_readonly',
+          source: 'env',
           readonly: true,
           configured: true,
-          value: 'cli_vault_readonly_001',
+          value: 'cli_env_locked_001',
         },
         DALTON_FEISHU_APP_SECRET: {
-          source: 'vault_readonly',
+          source: 'env',
           readonly: true,
           configured: true,
         },
       }),
     });
-    mocks.fetchMock.mockResolvedValue(readonlyResp);
+    mocks.fetchMock.mockResolvedValue(envLockedResp);
     mocks.updateMock.mockResolvedValueOnce({
       revision: 8,
       changed: ['DALTON_FEISHU_ENCRYPT_KEY'],
@@ -432,22 +432,24 @@ describe('DaltonDeploymentCredentialsPanel', () => {
     });
 
     const first = renderPanel();
-    const readonlyBadge = await screen.findByTestId('feishu-app-source-badge');
-    expect(readonlyBadge).toHaveTextContent('现网飞书机器人使用中（只读 · 第 3 批迁移后可在此修改）');
-    expect(screen.getByTestId('feishu-vault-readonly-notice')).toBeInTheDocument();
+    const envBadge = await screen.findByTestId('feishu-app-source-badge');
+    expect(envBadge).toHaveTextContent('由服务器环境变量提供（只读）');
+    expect(screen.getByTestId('feishu-app-env-locked-notice')).toBeInTheDocument();
+    expect(screen.queryByTestId('feishu-vault-readonly-notice')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('feishu-vault-error-notice')).not.toBeInTheDocument();
 
     // Neither Google Client ID nor Feishu App ID prefills plaintext values into inputs
     expect(screen.getByTestId('input-google-client-id')).toHaveValue('');
     expect(screen.getByTestId('input-feishu-app-id')).toHaveValue('');
     expect(document.body.textContent).not.toContain('test-client-id-not-prefilled');
-    expect(document.body.textContent).not.toContain('cli_vault_readonly_001');
+    expect(document.body.textContent).not.toContain('cli_env_locked_001');
 
     // Per-field badges show configured + source accurately
     expect(screen.getByTestId('field-status-DALTON_GOOGLE_OAUTH_CLIENT_ID')).toHaveTextContent(
       '已设置 · 网页已保存',
     );
     expect(screen.getByTestId('field-status-DALTON_FEISHU_APP_ID')).toHaveTextContent(
-      '已设置 · 现网 Vault 只读',
+      '已设置 · 环境变量',
     );
     expect(screen.getByTestId('input-feishu-app-id')).toBeDisabled();
     expect(screen.getByTestId('save-feishu-app-btn')).toBeDisabled();
@@ -468,39 +470,6 @@ describe('DaltonDeploymentCredentialsPanel', () => {
       queryKey: queryKeys.dalton.capabilities(),
     });
     first.unmount();
-
-    // 2) vault_error: distinct danger badge, no misleading '••••••••' placeholder on secret, feishu_event stays editable
-    mocks.fetchMock.mockReset();
-    mocks.fetchMock.mockResolvedValue(
-      makeResponse({
-        revision: 8,
-        fields: makeBaseFields({
-          DALTON_FEISHU_APP_ID: {
-            source: 'vault_error',
-            readonly: true,
-            configured: false,
-            value: null,
-          },
-          DALTON_FEISHU_APP_SECRET: {
-            source: 'vault_error',
-            readonly: true,
-            configured: false,
-          },
-        }),
-      }),
-    );
-
-    renderPanel();
-    const errorBadge = await screen.findByTestId('feishu-app-source-badge');
-    expect(errorBadge).toHaveTextContent('主管理员 Vault 读取异常（只读锁定 · 请检查数据库或加密密钥）');
-    expect(screen.getByTestId('feishu-vault-error-notice')).toBeInTheDocument();
-    expect(screen.getByTestId('field-status-DALTON_FEISHU_APP_ID')).toHaveTextContent('读取异常');
-    expect(screen.getByTestId('field-status-DALTON_FEISHU_APP_SECRET')).toHaveTextContent('读取异常');
-    expect(screen.getByTestId('input-feishu-app-id')).toHaveAttribute('placeholder', '—');
-    expect(screen.getByTestId('input-feishu-app-secret')).toHaveAttribute('placeholder', '—');
-    expect(screen.getByTestId('input-feishu-app-id')).toBeDisabled();
-    expect(screen.getByTestId('test-feishu-app-btn')).toBeDisabled();
-    expect(screen.getByTestId('input-feishu-verify-token')).not.toBeDisabled();
   });
 
   it('binds drafts to their starting revision, blocks silent overwrite after refresh, and reconciles via rebase or discard', async () => {
@@ -782,26 +751,26 @@ describe('DaltonDeploymentCredentialsPanel', () => {
     expect(feishuIdInput).not.toBeDisabled();
   });
 
-  it('clears prior green probe verdict after same-revision Vault refresh and displays accurate Feishu events URL guidance', async () => {
+  it('clears prior green probe verdict after same-revision refresh and displays accurate Feishu events URL guidance', async () => {
     await i18n.changeLanguage('zh-CN');
-    const vaultResp = makeResponse({
+    const savedResp = makeResponse({
       revision: 7,
       fields: makeBaseFields({
         DALTON_FEISHU_APP_ID: {
-          source: 'vault_readonly',
-          readonly: true,
+          source: 'saved',
+          readonly: false,
           configured: true,
-          value: 'cli_vault_same_rev_001',
+          value: 'cli_saved_same_rev_001',
         },
         DALTON_FEISHU_APP_SECRET: {
-          source: 'vault_readonly',
-          readonly: true,
+          source: 'saved',
+          readonly: false,
           configured: true,
         },
       }),
     });
-    // Both initial load and post-Vault-rotation refresh return the same deployment revision v7
-    mocks.fetchMock.mockResolvedValueOnce(vaultResp).mockResolvedValueOnce({ ...vaultResp });
+    // Both initial load and subsequent refresh return the same deployment revision v7
+    mocks.fetchMock.mockResolvedValueOnce(savedResp).mockResolvedValueOnce({ ...savedResp });
     mocks.testMock.mockResolvedValueOnce({
       ok: true,
       network_reachable: true,
@@ -2345,5 +2314,477 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     fireEvent.change(screen.getByTestId('input-APNS_PRIVATE_KEY'), { target: { value: nextPem } });
     expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveValue(nextPem);
     expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveAttribute('data-masked', 'true');
+  });
+
+  function makeBatch3ChannelFields(
+    overrides: Record<string, Partial<DeploymentSettingField>> = {},
+  ): DeploymentSettingField[] {
+    const channelFields: DeploymentSettingField[] = [
+      {
+        name: 'DALTON_CAP_CHANNEL_GATEWAY',
+        section: 'channels',
+        label_zh: '消息渠道网关总能力开关',
+        label_en: 'Channel Gateway Capability',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'none',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: true,
+      },
+      {
+        name: 'DALTON_CAP_CHANNEL_FEISHU',
+        section: 'channels',
+        label_zh: '飞书机器人与卡片通知能力开关',
+        label_en: 'Feishu Channel Capability',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'none',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: false,
+      },
+      {
+        name: 'DALTON_CAP_CHANNEL_DISCORD',
+        section: 'channels',
+        label_zh: 'Discord 机器人频道与私信能力开关',
+        label_en: 'Discord Channel Capability',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'none',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: false,
+      },
+      {
+        name: 'DALTON_CAP_CHANNEL_WEIXIN',
+        section: 'channels',
+        label_zh: '微信机器人能力开关',
+        label_en: 'Weixin Channel Capability',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'none',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: false,
+      },
+      {
+        name: 'DALTON_NOTIFY_VIA_GATEWAY',
+        section: 'channels',
+        label_zh: '通知统一经由渠道网关投递',
+        label_en: 'Deliver Notifications via Channel Gateway',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'none',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: true,
+      },
+      {
+        name: 'FEISHU_SEND_CARD_TIMEOUT_S',
+        section: 'channels',
+        label_zh: '飞书消息卡片发送超时（秒）',
+        label_en: 'Feishu Card Send Timeout (seconds)',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'text',
+        requires_restart: 'none',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        value: null,
+      },
+      {
+        name: 'DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS',
+        section: 'channels',
+        label_zh: '微信同时在线绑定账号上限',
+        label_en: 'Max Concurrent Weixin Accounts',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'text',
+        requires_restart: 'none',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        value: null,
+      },
+      {
+        name: 'DALTON_DISCORD_BOT_TOKEN',
+        section: 'channels',
+        label_zh: 'Discord 机器人令牌（Bot Token）',
+        label_en: 'Discord Bot Token',
+        secret: true,
+        credential_group: 'discord_bot',
+        pair_with: 'DALTON_DISCORD_APPLICATION_ID',
+        input_kind: 'secret',
+        requires_restart: 'gateway_hint',
+        test_kind: 'discord_bot',
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+      },
+      {
+        name: 'DALTON_DISCORD_APPLICATION_ID',
+        section: 'channels',
+        label_zh: 'Discord 应用 ID（Application ID，选填）',
+        label_en: 'Discord Application ID (Optional)',
+        secret: false,
+        credential_group: 'discord_bot',
+        pair_with: 'DALTON_DISCORD_BOT_TOKEN',
+        input_kind: 'text',
+        requires_restart: 'gateway_hint',
+        test_kind: 'discord_bot',
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        value: null,
+      },
+      {
+        name: 'WEB_BASE_URL',
+        section: 'channels',
+        label_zh: '渠道消息卡片前端跳转根地址',
+        label_en: 'Channel Card Web Base URL',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'url',
+        requires_restart: 'gateway_hint',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        value: null,
+      },
+      {
+        name: 'DALTON_FEISHU_ENABLED',
+        section: 'channels',
+        label_zh: '网关启用飞书机器人适配器',
+        label_en: 'Enable Feishu Adapter in Gateway',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'gateway_hint',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: false,
+      },
+      {
+        name: 'DALTON_DISCORD_ENABLED',
+        section: 'channels',
+        label_zh: '网关启用 Discord 机器人适配器',
+        label_en: 'Enable Discord Adapter in Gateway',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'gateway_hint',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: false,
+      },
+      {
+        name: 'DALTON_WEIXIN_ENABLED',
+        section: 'channels',
+        label_zh: '网关启用微信机器人适配器',
+        label_en: 'Enable Weixin Adapter in Gateway',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'gateway_hint',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: false,
+      },
+      {
+        name: 'DALTON_STATUS_FEEDBACK_ENABLED',
+        section: 'channels',
+        label_zh: '渠道对话进度反馈总开关',
+        label_en: 'Channel Status Feedback Master Switch',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'gateway_hint',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: true,
+      },
+      {
+        name: 'DALTON_FEISHU_STATUS_FEEDBACK_ENABLED',
+        section: 'channels',
+        label_zh: '飞书对话进度反馈子开关',
+        label_en: 'Feishu Status Feedback',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'gateway_hint',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: true,
+      },
+      {
+        name: 'DALTON_DISCORD_STATUS_FEEDBACK_ENABLED',
+        section: 'channels',
+        label_zh: 'Discord 对话进度反馈子开关',
+        label_en: 'Discord Status Feedback',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'gateway_hint',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: true,
+      },
+      {
+        name: 'DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED',
+        section: 'channels',
+        label_zh: '微信对话进度反馈子开关',
+        label_en: 'Weixin Status Feedback',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'gateway_hint',
+        test_kind: null,
+        batch: 3,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: true,
+      },
+    ];
+    return [
+      ...makeBatch2Fields(overrides),
+      ...channelFields.map((f) => (overrides[f.name] ? { ...f, ...overrides[f.name] } : f)),
+    ];
+  }
+
+  it('Batch 3 Card F renders all 17 channel fields on Everflow, supports discord_bot probe/save, confirms Feishu App ID change, and displays gateway restart banner', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.profile = 'everflow';
+    mocks.brandName = 'Everflow';
+    mocks.capabilities = new Set<CapabilityId>([
+      'channel_gateway',
+      'channel_feishu',
+      'channel_discord',
+      'channel_weixin',
+    ]);
+
+    const efResp = makeResponse({
+      profile: 'everflow',
+      revision: 40,
+      applied_revision: 40,
+      pending_apply: false,
+      fields: makeBatch3ChannelFields({
+        DALTON_FEISHU_APP_ID: {
+          source: 'saved',
+          readonly: false,
+          configured: true,
+          value: 'cli_existing_feishu_01',
+        },
+        DALTON_FEISHU_APP_SECRET: {
+          source: 'saved',
+          readonly: false,
+          configured: true,
+        },
+      }),
+    });
+    mocks.fetchMock.mockResolvedValue(efResp);
+
+    renderPanel();
+    await screen.findByTestId('channels-card');
+
+    // Channel toggles live in Card F, not in the Batch 1 connector switches card
+    expect(screen.getByTestId('switch-row-DALTON_CAP_CHANNEL_GATEWAY')).toBeInTheDocument();
+    expect(screen.getByTestId('switch-row-DALTON_FEISHU_ENABLED')).toBeInTheDocument();
+    expect(screen.getByTestId('switch-row-DALTON_STATUS_FEEDBACK_ENABLED')).toBeInTheDocument();
+    expect(screen.getByTestId('input-FEISHU_SEND_CARD_TIMEOUT_S')).toBeInTheDocument();
+    expect(screen.getByTestId('input-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS')).toBeInTheDocument();
+    expect(screen.getByTestId('input-WEB_BASE_URL')).toBeInTheDocument();
+
+    // 1. Discord Bot connectivity probe & save -> shows gateway restart banner with launchctl command
+    mocks.testMock.mockResolvedValueOnce({
+      ok: true,
+      network_reachable: true,
+      credentials_valid: true,
+      verdict: 'valid',
+      detail_code: 'discord_verified',
+    });
+    fireEvent.change(screen.getByTestId('input-DALTON_DISCORD_BOT_TOKEN'), {
+      target: { value: 'test-secret-not-real-discord-0001' },
+    });
+    fireEvent.change(screen.getByTestId('input-DALTON_DISCORD_APPLICATION_ID'), {
+      target: { value: '123456789012345678' },
+    });
+    fireEvent.click(screen.getByTestId('test-discord-bot-btn'));
+    await waitFor(() => {
+      expect(mocks.testMock).toHaveBeenCalledWith(
+        'discord_bot',
+        {
+          DALTON_DISCORD_BOT_TOKEN: 'test-secret-not-real-discord-0001',
+          DALTON_DISCORD_APPLICATION_ID: '123456789012345678',
+        },
+        expect.objectContaining({ expectedRevision: 40 }),
+      );
+    });
+    expect(await screen.findByTestId('discord-bot-probe-result')).toHaveTextContent('凭据有效');
+
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 41,
+      changed: ['DALTON_DISCORD_BOT_TOKEN', 'DALTON_DISCORD_APPLICATION_ID'],
+      pending_apply: false,
+      warnings: [],
+    });
+    fireEvent.click(screen.getByTestId('save-discord-bot-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 40,
+        values: {
+          DALTON_DISCORD_BOT_TOKEN: 'test-secret-not-real-discord-0001',
+          DALTON_DISCORD_APPLICATION_ID: '123456789012345678',
+        },
+      });
+    });
+
+    const restartBanner = await screen.findByTestId('deployment-credentials-gateway-restart-banner');
+    expect(restartBanner).toHaveTextContent('重启渠道网关');
+    expect(screen.getByTestId('gateway-restart-command')).toHaveTextContent(
+      'launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway',
+    );
+
+    // Dismissing the banner hides it
+    fireEvent.click(screen.getByTestId('dismiss-gateway-restart-banner-btn'));
+    expect(
+      screen.queryByTestId('deployment-credentials-gateway-restart-banner'),
+    ).not.toBeInTheDocument();
+
+    // 2. Changing an already-saved DALTON_FEISHU_APP_ID triggers confirmation dialog
+    fireEvent.change(screen.getByTestId('input-feishu-app-id'), {
+      target: { value: 'cli_new_feishu_02' },
+    });
+    fireEvent.click(screen.getByTestId('save-feishu-app-btn'));
+    const confirmDialog = await screen.findByTestId('feishu-app-id-change-dialog');
+    expect(confirmDialog).toHaveTextContent('重启渠道网关');
+    expect(confirmDialog).toHaveTextContent('重新完成飞书授权与账号绑定');
+    expect(mocks.updateMock).toHaveBeenCalledTimes(1);
+
+    // Cancel aborts save
+    fireEvent.click(screen.getByTestId('cancel-feishu-app-id-change-btn'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('feishu-app-id-change-dialog')).not.toBeInTheDocument();
+    });
+    expect(mocks.updateMock).toHaveBeenCalledTimes(1);
+
+    // Confirm submits save and shows gateway restart banner again
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 42,
+      changed: ['DALTON_FEISHU_APP_ID'],
+      pending_apply: false,
+      warnings: [],
+    });
+    fireEvent.click(screen.getByTestId('save-feishu-app-btn'));
+    await screen.findByTestId('feishu-app-id-change-dialog');
+    fireEvent.click(screen.getByTestId('confirm-feishu-app-id-change-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledTimes(2);
+      expect(mocks.updateMock).toHaveBeenLastCalledWith({
+        expected_revision: 40,
+        values: { DALTON_FEISHU_APP_ID: 'cli_new_feishu_02' },
+      });
+    });
+    expect(
+      await screen.findByTestId('deployment-credentials-gateway-restart-banner'),
+    ).toBeInTheDocument();
+  });
+
+  it('hides Batch 3 Card F on Core profile responses', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.profile = 'core';
+    mocks.brandName = 'Dalton';
+    mocks.capabilities = new Set<CapabilityId>();
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        profile: 'core',
+        revision: 12,
+        fields: makeBatch2Fields(),
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('extensions-push-card');
+    expect(screen.queryByTestId('channels-card')).not.toBeInTheDocument();
   });
 });

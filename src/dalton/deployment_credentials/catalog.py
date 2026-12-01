@@ -40,8 +40,8 @@ BatchNumber = Literal[1, 2, 3, 4]
 
 #: Single authoritative open-batch gate shared by catalog projection, DB row
 #: filtering, store validation, credential probes, and admin REST routes (§2.1, §5.3.2).
-#: Step 3a keeps this at ``2``; Step 3b opens Batch 3 by setting it to ``3``.
-DEFAULT_MAX_BATCH: BatchNumber = 2
+#: Step 3b opens Batch 3 by setting this to ``3``.
+DEFAULT_MAX_BATCH: BatchNumber = 3
 
 ALL_PROFILES: frozenset[DeploymentProfile] = frozenset(
     {DeploymentProfile.CORE, DeploymentProfile.EVERFLOW}
