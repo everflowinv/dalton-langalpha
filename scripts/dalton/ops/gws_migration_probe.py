@@ -2881,6 +2881,13 @@ async def run_mail_shadow_streak_check(
     else:
         schedules, outcomes = await _query()
 
+    runtime_scripts = str(
+        (Path(__file__).resolve().parents[3] / "scripts" / "dalton" / "research_runtime" / "scripts").resolve()
+    )
+    if runtime_scripts not in sys.path:
+        sys.path.insert(0, runtime_scripts)
+    import feishu_mail_ingest as fmi
+
     if not schedules:
         return 1, {
             "ok": False,
@@ -2889,17 +2896,11 @@ async def run_mail_shadow_streak_check(
             "as_of": eff_as_of.isoformat(),
             "consecutive_green": 0,
             "required": int(required),
+            "rules_version": int(fmi.SHADOW_COMPARE_RULES_VERSION),
             "ready_for_cutover": False,
             "schedules": [],
             "shifts": [],
         }
-
-    runtime_scripts = str(
-        (Path(__file__).resolve().parents[3] / "scripts" / "dalton" / "research_runtime" / "scripts").resolve()
-    )
-    if runtime_scripts not in sys.path:
-        sys.path.insert(0, runtime_scripts)
-    import feishu_mail_ingest as fmi
 
     streak = fmi.count_consecutive_green_shadow_shifts(
         data_root,
@@ -2909,11 +2910,13 @@ async def run_mail_shadow_streak_check(
         holiday_dates=list(holiday_dates),
         execution_outcomes=outcomes,
         ingest_backend=(str(ingest_backend).strip() or None) if ingest_backend else None,
+        min_rules_version=fmi.SHADOW_COMPARE_RULES_VERSION,
     )
     payload = {
         "ok": True,
         "data_root": str(data_root),
         "as_of": eff_as_of.isoformat(),
+        "rules_version": int(fmi.SHADOW_COMPARE_RULES_VERSION),
         "schedules": schedules,
         **streak,
     }

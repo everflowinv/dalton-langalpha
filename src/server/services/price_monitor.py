@@ -838,7 +838,17 @@ class PriceMonitorService:
         current_price: float,
     ) -> None:
         """Attempt to trigger an automation with Redis dedup lock."""
+        # DALTON-HOOK(backend-drain): skip price automation triggers during drain without consuming dedup locks
+        from src.server.database.backend_drain import is_backend_draining
+
         automation_id = str(automation["automation_id"])
+        if await is_backend_draining(ignore_closed_pool=True):
+            logger.info(
+                "[PriceMonitor] Backend is draining; skipping price automation %s (%s price=%.4f)",
+                automation_id, config.symbol, current_price,
+            )
+            return
+
         lock_key = f"price_trigger:{automation_id}:lock"
 
         # Determine lock TTL based on retrigger mode
@@ -993,6 +1003,7 @@ class PriceMonitorService:
         same tick, and the guarded UPDATE in each claim is what lets exactly
         one of them win each target; the winner's transaction also enqueues
         the notice."""
+        # DALTON-HOOK(backend-drain): hits durably enqueue into hook_outbox while outbox claiming defers delivery during drain
         # Off this worker's books whatever the claim returns: a lost race, or
         # a claim that failed, would otherwise query on every tick until a
         # load restores a target that is still armed.
@@ -1192,6 +1203,12 @@ class PriceMonitorService:
 
     async def _sweep_targets(self) -> None:
         from src.server.database import market_targets as targets_db
+        from src.server.database.backend_drain import is_backend_draining
+
+        # DALTON-HOOK(backend-drain): pause target warning claims while backend is draining
+        if await is_backend_draining(ignore_closed_pool=True):
+            logger.info("[PriceMonitor] Backend is draining; skipping target warning sweep")
+            return
 
         try:
             warned = 0

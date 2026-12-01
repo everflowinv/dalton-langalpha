@@ -15,7 +15,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 **行业不采集单公司证券数据**（见行业议程任务说明）：SEC filing、港 A 公告、财报窗口、一致预期与股价都不采集——成员公司的这类事件由**公司侧**的 `dalton-<t>-watch` / `dalton-<t>-delta` 发现一次，再经跨单元联动向本行业产生待复核/更新候选；本技能绝不为成员公司重复采集证券类材料。<!-- DALTON_CAP:alphaengine -->`alphaengine` 的“覆盖边界”窗口模型按单一公司查询词维护游标，行业多检索词无法复用该状态，暂不扫描（`packet` 的 `skipped` 有说明）。<!-- /DALTON_CAP -->
 
 - **零成本预检与 `<dalton_wake>`**：每周 cron（`dalton-sector-<slug>-delta.json`，北京时间 11:00）唤醒后线程首条上下文包含 `<dalton_wake>`（`probe` 为 `"schedule"`，`kind` 为 `"sector_delta"`），无信号的轮次在预检就被记 `skip`、花费为 0。
-- **无重要变化不打扰 PM**：所有来源取数成功且判定不属于重要变化时，只记一条 `NO_CHANGE` 结论<!-- DALTON_CAP:sales_notes|tmtb|funda_ai|guidepoint -->并 `commit --material no`<!-- /DALTON_CAP -->，**绝不向 PM 推送消息**。
+- **无重要变化不打扰 PM**：所有来源取数成功且判定不属于重要变化时，只记一条 `NO_CHANGE` 结论<!-- DALTON_CAP:sales_notes|tmtb|funda_ai|guidepoint -->并 `commit --material no`<!-- /DALTON_CAP -->，**绝不向 PM 推送消息**。出现行业级冲击时，按 `.agents/skills/dalton-conventions/references/writing.md` §1 将一、二、三阶影响分行写进增量笔记。
 
 ## 三步执行流程
 

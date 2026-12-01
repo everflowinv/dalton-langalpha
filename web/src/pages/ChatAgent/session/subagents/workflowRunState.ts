@@ -12,6 +12,8 @@
  * that saw `run_completed` before the frames preceding it would drop every
  * child on the floor.
  */
+import type { RunModel } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
+import { parseFinalModel } from '../../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 import type { SubagentDisplayStatus, SubagentTerminalStatus } from './subagentStatus';
 
 /** Card `type` discriminant for a workflow run task — the value the backend
@@ -60,6 +62,7 @@ export interface WorkflowLifecycleFrame {
   child_task_id?: unknown;
   duration_s?: unknown;
   tokens_used?: unknown;
+  final_model?: unknown; // DALTON-HOOK(subagent-actual-model)
   /** child_done / run_completed */
   status?: unknown;
   error?: unknown;
@@ -80,6 +83,8 @@ export interface WorkflowChild {
   durationS: number | null;
   error: string | null;
   tokensUsed: number | null;
+  // DALTON-HOOK(subagent-actual-model): confirmed final model executed by this workflow child.
+  finalModel?: RunModel | null;
 }
 
 export interface WorkflowRunState {
@@ -354,6 +359,8 @@ export function applyWorkflowLifecycle(
       const seq = asNumber(evt.seq);
       if (seq == null) return state;
       const status = asString(evt.status);
+      // DALTON-HOOK(subagent-actual-model): parse confirmed final model on child_done (null if no call occurred).
+      const finalModel = parseFinalModel(evt.final_model) ?? null;
       return {
         ...state,
         children: upsertChild(state.children, seq, {
@@ -363,6 +370,7 @@ export function applyWorkflowLifecycle(
           childTaskId: asString(evt.child_task_id),
           error: asString(evt.error),
           tokensUsed: asNumber(evt.tokens_used),
+          finalModel,
         }),
         tokensSpent: asNumber(evt.tokens_spent) ?? state.tokensSpent,
       };

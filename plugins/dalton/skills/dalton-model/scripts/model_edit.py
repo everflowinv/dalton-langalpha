@@ -161,6 +161,11 @@ def _is_resume_ancestor(ws_root: Path, holder_run_id: str, candidate_ancestor_id
     return False
 
 
+def _now() -> float:
+    """Wall-clock time source for modeling lock verification (overrideable in tests)."""
+    return time.time()
+
+
 def verify_modeling_lock_ownership(
     workspace_root: Path,
     run_id: str | None,
@@ -182,7 +187,7 @@ def verify_modeling_lock_ownership(
     lock_file = ws_root / _MODELING_LOCK_REL
     if not lock_file.exists():
         return
-    cur_now = time.time() if now is None else float(now)
+    cur_now = float(_now()) if now is None else float(now)
     try:
         doc = json.loads(lock_file.read_text(encoding="utf-8"))
     except Exception as exc:

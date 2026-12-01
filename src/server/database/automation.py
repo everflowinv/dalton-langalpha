@@ -1140,6 +1140,11 @@ async def claim_due_automations(
     async with get_db_connection() as conn:
         # Need an explicit transaction (autocommit is ON by default)
         async with conn.transaction():
+            # DALTON-HOOK(backend-drain): serialize claim against drain start under shared xact lock
+            from src.server.database.backend_drain import is_draining_in_txn
+
+            if await is_draining_in_txn(conn):
+                return []
             async with conn.cursor(row_factory=dict_row) as cur:
                 # Lock and fetch due automations
                 await cur.execute(f"""
@@ -1240,6 +1245,11 @@ async def claim_price_firing(automation_id: str, server_id: str) -> Optional[str
     execution_id = str(uuid4())
     async with get_db_connection() as conn:
         async with conn.transaction():
+            # DALTON-HOOK(backend-drain): serialize price firing claim against drain start under shared xact lock
+            from src.server.database.backend_drain import is_draining_in_txn
+
+            if await is_draining_in_txn(conn):
+                return None
             async with conn.cursor() as cur:
                 # DALTON-HOOK(cos-settings-tools): read model config snapshot from locked automation row and stamp onto automation_executions in the same transaction
                 await cur.execute("""

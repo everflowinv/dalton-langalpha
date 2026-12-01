@@ -352,18 +352,18 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_total = sum(len(inv[c]) for c in categories)
     assert baseline_total == 460, f"Expected 460 baseline env keys across A/B/C/D, got {baseline_total}"
 
-    # §1.7 incremental ledger: 27 standalone A6 (+7 pg incremental backup/restore, lane 141) + 149 ops C3 (+1 DALTON_PG_BASEBACKUP_DETAIL_LOG + 7 export_ops_status.py keys, lane 141) + 8 batch-4 cutover/rollback keys (lane 119) + 1 backend health wait (D11) + 41 src/plugin additions = 226
-    assert len(inv["1_7_2_a6"]) == 27, f"Expected 27 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
-    assert len(inv["1_7_2_c3"]) == 158, f"Expected 158 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
-    assert len(inv["1_7_3"]) == 41, f"Expected 41 §1.7.3 src/plugin keys, got {len(inv['1_7_3'])}"
+    # §1.7 incremental ledger: 29 standalone A6 (+7 pg incremental backup/restore, lane 141; +2 DALTON_DRAIN_DEADLINE_MIN, DALTON_DRAIN_POLL_S, lane 142) + 170 ops C3 (+1 DALTON_PG_BASEBACKUP_DETAIL_LOG + 7 export_ops_status.py keys, lane 141; +8 batch-4 cutover/rollback keys, lane 119; +1 backend health wait, D11; +12 remote build keys, lane 150) + 43 src/plugin additions (+DALTON_DRAIN_TARGET, lane 142; +DALTON_UNATTENDED_CASH_FALLBACK_ENABLED, lane 148) = 242
+    assert len(inv["1_7_2_a6"]) == 29, f"Expected 29 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
+    assert len(inv["1_7_2_c3"]) == 170, f"Expected 170 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
+    assert len(inv["1_7_3"]) == 43, f"Expected 43 §1.7.3 src/plugin keys, got {len(inv['1_7_3'])}"
     assert inv["1_7_2_a6"] & inv["1_7_2_c3"] == set()
     assert (inv["1_7_2_a6"] | inv["1_7_2_c3"]) & inv["1_7_3"] == set()
-    assert len(inv["1_7"]) == 226, f"Expected 226 §1.7 archived keys, got {len(inv['1_7'])}"
+    assert len(inv["1_7"]) == 242, f"Expected 242 §1.7 archived keys, got {len(inv['1_7'])}"
 
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 686
+    assert len(baseline_all | inv["1_7"]) == 702
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 6

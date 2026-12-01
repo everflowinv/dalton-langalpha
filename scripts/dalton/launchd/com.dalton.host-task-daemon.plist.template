@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent template for Everflow standalone host data-task daemon `com.dalton.host-task-daemon` (127.0.0.1:8952).
+  Acquires `<data_root>/.dalton-host-runner.owner.lock` BEFORE constructing the state manager,
+  reading `.dalton-host-runner-state.json`, running startup recovery, or accepting requests.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.dalton.host-task-daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON_BIN__</string>
+        <string>__REPO__/scripts/dalton/ops/prod/host_task_daemon.py</string>
+        <string>--env-file</string>
+        <string>__HOST_TASK_DAEMON_ENV_FILE__</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__REPO__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>PYTHONPATH</key>
+        <string>__REPO__/src:__REPO__</string>
+        <key>DALTON_HOST_PLATFORM</key>
+        <string>macos</string>
+        <key>DALTON_HOST_TASK_DAEMON_HOST</key>
+        <string>127.0.0.1</string>
+        <key>DALTON_HOST_TASK_DAEMON_PORT</key>
+        <string>8952</string>
+        <key>DALTON_HOST_TASK_DAEMON_ENV_FILE</key>
+        <string>__HOST_TASK_DAEMON_ENV_FILE__</string>
+        <key>DALTON_DATA_TASKS_DATA_ROOT</key>
+        <string>__DATA_ROOT__</string>
+        <key>DALTON_RESEARCH_HOME</key>
+        <string>__RESEARCH_HOME__</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/dalton-host-task-daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/dalton-host-task-daemon.err.log</string>
+</dict>
+</plist>

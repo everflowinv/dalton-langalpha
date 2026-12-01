@@ -1532,7 +1532,7 @@ async def test_fix1_item1_xreach_version_strips_credentials_and_all_bridge_subpr
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Item 1: `/healthz` `xreach --version` strips ASR/TOS credentials, and AST scan confirms every subprocess call in bridge modules explicitly passes `env=`."""
-    # 1. AST audit of bridge modules (`researchdata_bridge.py` and `asr_jobs.py`)
+    # 1. AST audit of bridge modules (`researchdata_bridge.py`, `asr_jobs.py`, and `research_runtime/host_runner/*.py`)
     subproc_funcs = {
         "create_subprocess_exec",
         "create_subprocess_shell",
@@ -1542,11 +1542,16 @@ async def test_fix1_item1_xreach_version_strips_credentials_and_all_bridge_subpr
         "check_call",
         "call",
     }
-    found_sites: list[tuple[str, int, str]] = []
-    for mod_name, mod_path in (
+    scan_modules: list[tuple[str, Path]] = [
         ("researchdata_bridge.py", BRIDGE_DIR / "researchdata_bridge.py"),
         ("asr_jobs.py", BRIDGE_DIR / "asr_jobs.py"),
-    ):
+        *(
+            (str(p.relative_to(BRIDGE_DIR)), p)
+            for p in sorted((BRIDGE_DIR / "research_runtime" / "host_runner").glob("*.py"))
+        ),
+    ]
+    found_sites: list[tuple[str, int, str]] = []
+    for mod_name, mod_path in scan_modules:
         tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=mod_name)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
@@ -1578,7 +1583,7 @@ async def test_fix1_item1_xreach_version_strips_credentials_and_all_bridge_subpr
                 f"{mod_name}:{node.lineno} ({call_name}) must explicitly pass `env=` keyword argument"
             )
 
-    # DALTON-HOOK(data-jobs): 13 sites in researchdata_bridge.py + 2 sites in asr_jobs.py = 15 sites total
+    # DALTON-HOOK(data-jobs): 10 sites in researchdata_bridge.py + 2 sites in asr_jobs.py + 3 sites in research_runtime/host_runner/ = 15 sites total
     assert len(found_sites) == 15
 
     # 2. Verify `probe_xreach_version` (`/healthz` xreach --version) strips all 7 ASR/TOS credentials

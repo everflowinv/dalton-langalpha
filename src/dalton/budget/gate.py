@@ -53,21 +53,29 @@ def build_local_run_gate(
     is_byok: bool = False,
     *,
     sender: Optional[str] = None,
+    is_unattended_fallback: bool = False,
+    initial_verdict: Any = None,
+    dormant_until_cash_fallback: bool = False,
 ) -> Optional[CreditGateState]:
     """Construct a `CreditGateState` bound to `LOCAL_PORT` (P0.8 §2)."""
     if not user_id:
         return None
+    lease = CreditLease(
+        recorded_as=user_id,
+        sender=sender or user_id,
+        run_ref=run_id,
+        port=LOCAL_PORT,
+        is_byok=is_byok,
+        is_unattended_fallback=bool(is_unattended_fallback),
+        dormant_until_cash_fallback=bool(dormant_until_cash_fallback and not is_unattended_fallback),
+    )
+    if initial_verdict is not None:
+        lease._record(initial_verdict)
     return CreditGateState(
         run_ref=run_id,
         kind="run",
         port=LOCAL_PORT,
-        lease=CreditLease(
-            recorded_as=user_id,
-            sender=sender or user_id,
-            run_ref=run_id,
-            port=LOCAL_PORT,
-            is_byok=is_byok,
-        ),
+        lease=lease,
         tracker=token_callback,
         tool_tracker=tool_tracker,
         rate_multiplier=1.0,

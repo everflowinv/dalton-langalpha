@@ -387,6 +387,11 @@ async def claim_due_warnings(limit: int = 100) -> List[Dict[str, Any]]:
     worker's sweep run at once without two claiming the same row."""
     async with get_db_connection() as conn:
         async with conn.transaction():
+            # DALTON-HOOK(backend-drain): serialize target warning claim against drain start under shared xact lock
+            from src.server.database.backend_drain import is_draining_in_txn
+
+            if await is_draining_in_txn(conn):
+                return []
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     f"""

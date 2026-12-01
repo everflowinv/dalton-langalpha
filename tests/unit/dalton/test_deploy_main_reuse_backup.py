@@ -127,7 +127,20 @@ exit 0
         """#!/bin/bash
 case "$1" in
   exec)
-    if echo "$*" | grep -q "conversation_threads"; then
+    if echo "$*" | grep -q "src.server.ops.drain"; then
+      if echo "$*" | grep -q " status"; then
+        echo '{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}'
+      else
+        echo '{"draining":true}'
+      fi
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_STOPPED"; then
+      echo "DALTON_DRAIN_STOPPED"
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_RESTARTING"; then
+      echo "DALTON_DRAIN_RESTARTING"
+      exit 0
+    elif echo "$*" | grep -q "conversation_threads"; then
       echo "0"
       exit 0
     fi
@@ -172,7 +185,7 @@ WAIT_IDLE_SCRIPT="{env_ctx['wait_idle']}"
 get_dalton_alembic_version() {{ {dalton_fn}; }}
 get_upstream_alembic_version() {{ {upstream_fn}; }}
 {extra_setup}
-run_deploy_main {args}
+run_deploy_main --local-build {args}
 """
     return subprocess.run(
         ["bash", "-c", script],
@@ -664,7 +677,20 @@ def test_run_deploy_main_accepts_db_revision_from_target_not_present_in_pre_ff_t
         """#!/bin/bash
 case "$1" in
   exec)
-    if echo "$*" | grep -q "alembic_version_dalton"; then
+    if echo "$*" | grep -q "src.server.ops.drain"; then
+      if echo "$*" | grep -q " status"; then
+        echo '{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}'
+      else
+        echo '{"draining":true}'
+      fi
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_STOPPED"; then
+      echo "DALTON_DRAIN_STOPPED"
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_RESTARTING"; then
+      echo "DALTON_DRAIN_RESTARTING"
+      exit 0
+    elif echo "$*" | grep -q "alembic_version_dalton"; then
       echo "d047"
       exit 0
     elif echo "$*" | grep -q "alembic_version"; then
@@ -686,7 +712,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --local-build --reuse-backup-minutes 60
 """
     res = subprocess.run(
         ["bash", "-c", script],
@@ -1023,7 +1049,7 @@ exec "{real_git}" "$@"
     res = _run_deploy(
         ctx,
         tmp_path,
-        args="--reuse-backup-minutes 60",
+        args="--wait-full-idle --reuse-backup-minutes 60",
         dalton_fn=f'echo "read_dalton" >> "{order_log}"; printf "d040"',
         upstream_fn=f'echo "read_upstream" >> "{order_log}"; printf "146"',
     )
@@ -1042,7 +1068,7 @@ exec "{real_git}" "$@"
     res_busy = _run_deploy(
         ctx,
         tmp_path,
-        args="--reuse-backup-minutes 60",
+        args="--wait-full-idle --reuse-backup-minutes 60",
         dalton_fn=f'echo "read_dalton" >> "{order_log}"; printf "d040"',
         upstream_fn=f'echo "read_upstream" >> "{order_log}"; printf "146"',
     )

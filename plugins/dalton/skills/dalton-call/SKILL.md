@@ -29,7 +29,8 @@ Conviction Call（高确信度投资建议）是 Dalton 研究体系的最高级
   - **路径 B（倍数 regime 切换，五条条件必须全部满足）**：① 点名是**增长持续期、资本强度 / 现金转化、资本配置、尾部折价**四类中的哪一类发生变化，并给出可观测的领先指标；② 给出**同一份盈利预测下**新旧估值倍数的价格桥，盈利变动贡献与估值倍数变动贡献分开列示；③ 给出**历史或同业估值倍数锚，并说明为什么适用于当前环境**；④ 存在 **1–4 个季度内**可观测的证伪或去折价催化剂节点与量化阈值；⑤ **同一原因不能在 EPS 和估值倍数里各算一次**（此外当估值倍数变动对目标回报贡献超过 50% 时，除非重估机制已在当期或近期现金流中实际兑现〔`underwriting.rerating_observed=true` 且附 `rerating_sources`〕，否则 `conviction` 最高只能标 `medium`）。**“估值终将回到历史均值”仍判 `FAIL`**。
 - **Gate 5 赔率与高确信路径检查（直接取 `knowledge_update(doc="thesis", dry_run=True)` 返回的赔率计算摘要，严禁心算）**：
   - 所主张方向的 `underwriting.breakeven_verdict` 中每条 `verdict` 必须为 `"clearly_above"`（显著高于门槛），且不利方向价带端点相对基准股价的亏损幅度在上限之内（`act_now` 默认 ≤ 25%，空头须同时具备逼空压力情景 `underwriting.stress` 且借券成本 `underwriting.borrow_cost_annual` 已知）；
-  - 若拟给 `conviction="high"`（高确信），必须满足两条路径之一：① **有来源支撑的权重区间整体达标**（`weight_bounds` 有历史基率或二元事件来源支撑、`rationale` 不得为风险中性期权口径，且赔率计算摘要显示全部权重组合都过最低回报要求，包括对所主张方向最不利的那组权重）；或 ② **不需要乐观情景兑现即可达标**（在 `b=25%` 与 `b=50%` 两行测试权重下，赔率计算摘要显示价格区间下端〔多头〕或上端〔空头〕也无需 bull/bear 即可达标，且满足立即行动的不利波动上限）；并且若估值倍数变动占目标回报比例 > 50%，重估机制必须已在现金流中兑现（`underwriting.rerating_observed=true` 且附 `rerating_sources`）。
+  - 若拟给 `conviction="high"`（高确信），必须满足两条路径之一：① **有来源支撑的权重区间整体达标**（`weight_bounds` 有历史基率或二元事件来源支撑、`rationale` 不得为风险中性期权口径，且赔率计算摘要显示全部权重组合都过最低回报要求，包括对所主张方向最不利的那组权重）；或 ② **不需要乐观情景兑现即可达标**（在 `b=25%` 与 `b=50%` 两行测试权重下，赔率计算摘要显示价格区间下端〔多头〕或上端〔空头〕也无需 bull/bear 即可达标，且满足立即行动的不利波动上限）；并且若估值倍数变动占目标回报比例 > 50%，重估机制必须已在现金流中兑现（`underwriting.rerating_observed=true` 且附 `rerating_sources`）；
+  - **融资型增长前置核查**：若投资逻辑依赖尚未落地的外部融资，须在 Gate 5 同步执行 `.agents/skills/dalton-conventions/references/risk-reward.md` §6 的五项核查；五项缺任一项即判 Gate 5 为 `FAIL`，走下方 `passed=false` 门禁未通过分支（写明缺失项、交付赔率卡与议程验证项并按门禁未过分支过完成检查，不进入正式高确信推荐与发布审批）。
 - **Gate 6 支柱健康度检查**：
   - 近 30 天的 `verdicts.md` 中无未处理的 `THESIS_BROKEN`；
   - **主驱动支柱不得为 `impaired`（受损）或 `broken`（证伪）**；其他非主驱动支柱若处于 `impaired` 状态，仅在**已在三情景估值中全额扣减其受损影响、且在过去 30 天内已经重估过**时允许通过。
@@ -50,12 +51,13 @@ Conviction Call（高确信度投资建议）是 Dalton 研究体系的最高级
 3. **为什么错误定价至今仍存、何时因何催化剂纠正？**（从惯性外推 / 拥挤交易 / 旧叙事锚定 / 近因偏差 / 卖方覆盖盲区中指明原因，并给出带具体日期窗口与置信度的重估催化剂）
 
 ### Step 4：可证伪主张（Falsifiable Claims，2–5 条）
-列出支撑本次 Call 的 2–5 条核心可证伪主张，每条必填 7 列：
+列出支撑本次 Call 的 2–5 条核心可证伪主张——**每条主张都必须承重，删掉任一条推荐结论就会改变**（不放凑数主张）。每条必填 7 列：
 `主张｜今日证据｜证据标签（事实/公司表态/一致预期/模型推导/判断/假设）｜若为真的财务/估值含义｜检验指标｜证伪条件（量化阈值）｜揭晓时间窗口`
 
 ### Step 5：三档情景与 `thesis.underwriting` 赔率卡计算
 1. 构建 **Bear / Base / Bull** 三档情景并写入 `thesis.underwriting`（字段结构见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`）：
    - 每档 `states[]` 必须写明：情景名称 `name`（`bear` / `base` / `bull`）、成立与失效条件 `condition`、计算定义 `calc`（`method="eps_pe"` 时填目标期 `period`、盈利口径 `basis`、EPS 区间 `eps`、估值倍数区间 `multiple` 与来源引用 `sources`；完整覆盖有已登记模型时优先用 `method="reference"`，填 `price_range` 与指向 `data/models.json` 已登记模型工作表单元格的 `ref`，如 `"model/META-model-v01.xlsx#Valuation!G18"`，或指向 `thesis.evidence` 中计算类证据的 `ref`），以及期限内每股现金回报 `cash_return_per_share` 与关联分歧 `debate_ids`。
+   - **悲观情景生存检查（`protection.survival`）**：核验低谷流动性、债务契约（covenant）余量与持有期内债务到期墙（依赖尚未落地外部融资的标的须已在 Step 2 Gate 5 通过 `.agents/skills/dalton-conventions/references/risk-reward.md` §6 的五项核查，此处将核查结论写入生存层）。
    - **情景权重区间可选**（`weight_bounds`）：仅在有客观依据（历史基率或二元事件，填 `bear`、`base`、`bull` 区间与 `rationale`、`sources`；若为风险中性期权隐含概率，必须在 `rationale` 中写明“风险中性”且仅作展示参考，不能支撑 `high` 确信）时填写，严禁编造无来源的概率点值。
 2. **先调用 `knowledge_update(doc="thesis", dry_run=True, ...)` 查看赔率计算摘要**（严禁心算）：
    - 直接读取返回摘要中的：三情景价格区间与含现金终值、达标终值、两行固定测试权重（`base` 权重占 25% 与 50%）下的盈亏平衡所需概率（中点与自洽端点展示区间）、全部权重组合是否都过最低回报要求、最不利情景相对基准股价的不利变动幅度、估值倍数变动占目标回报比例及标签、基准股价是否过期。
@@ -70,12 +72,13 @@ Conviction Call（高确信度投资建议）是 Dalton 研究体系的最高级
 - **拟对冲风险**（板块 Beta / 大盘利率敏感度 / 单一原材料或汇率 / 竞争对手配对）
 - **对冲工具 / 配对标的**（行业 ETF、同组空头配对 Peer Pair、或期权结构）
 - **对冲成本、基差风险（Basis Risk）、残余风险与对冲失效情景**
-- **替代方案**：显式对比“直接缩小仓位（Down-sizing）”与“上对冲”的优劣。
+- **否决红线**：按 `.agents/skills/dalton-conventions/references/risk-reward.md` §3.2 附对冲失效情景并与缩仓对照；**若某对冲方案会把核心建仓理由本身抵消掉，直接否掉该对冲，改为缩小仓位**。
 
-### Step 8：退出与监控机制（Exit & Monitoring）
-1. **三类退出边界**：止损复核线（Stop-loss review level）、基本面重估线（Reassessment level）、时间止损（Time stop：若至 `<YYYY-MM-DD>` 催化剂仍未兑现则无条件复盘退出）。
-2. **监控表（6 列齐全）**：`触发事件｜监控指标｜量化阈值｜数据来源｜日期或窗口｜正反两边各怎么做（若达标如何加仓/持有 vs 若破线如何减仓/止损）`（同步写入 `thesis.house_view.flip_conditions`）。
-3. **“什么会让我们改变主意”**：用一段话清晰定义空头（或反方）获胜的标志。
+### Step 8：退出、监控与交接跟踪（Exit, Monitoring & Handoff）
+1. **三类退出边界与跳空风险**：止损复核线（Stop-loss review level）、基本面重估线（Reassessment level）、时间止损（Time stop：若至 `<YYYY-MM-DD>` 催化剂仍未兑现则无条件复盘退出）。凡依赖财报、监管裁决等明确日期事件的仓位，估算最坏亏损时须按**跳空后的价格**而非止损挂单价计量（跳空风险）。
+2. **监控表（6 列齐全）**：`触发事件｜监控指标｜量化阈值｜数据来源｜日期或窗口｜正反两边各怎么做（若达标如何加仓/持有 vs 若破线如何减仓/止损）`（同步写入 `thesis.house_view.flip_conditions`）。**Step 4 的每条主张必须至少对应一个监控触发项**。
+3. **“什么会让我们改变主意”**：直接从 Step 4 各条主张的证伪条件列提炼成一段话，清晰定义反方获胜的标志。
+4. **交接给持续跟踪**：在 Step 9 写入知识层时完成结构化交接（字段照 `.agents/skills/dalton-knowledge/references/structured-write-example.md`）——Step 4 主张按 ID 更新已有 `thesis.pillars`（新增支柱时补齐 `thresholds` 下的 `confirm` / `warn` / `break` 数组），证伪条件写入 `thresholds.break`；监控触发项写入 `agenda`（验证项用 `next_validations[].due`，日期唤醒用 `wake_conditions[].params.date`），并将验证项 ID 回链至对应支柱的 `next_proof_point.validation_id`，供 `dalton-thesis-delta` 持续盯盘。
 
 ### Step 9：撰写草稿、质检、更新知识层与发布审批
 1. 按 [templates/call.md](templates/call.md) 写入 `drafts/<YYYY-MM-DD>-call-<TICKER>.md`（赔率卡数字直接取 `knowledge_update(doc="thesis", dry_run=True)` 的计算摘要）。

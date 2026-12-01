@@ -8,6 +8,9 @@ import { isImeComposing } from '@/lib/ime';
 import Markdown from './Markdown';
 import { deriveSubagentStatus } from '../session/subagents/subagentStatus';
 import { SubagentStatusIcon } from './taskStatusUi';
+import { RunModelPart } from './messageList/RunModelPart'; // DALTON-HOOK(subagent-actual-model)
+import { resolveSubagentModelValue } from '../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
+import type { RunModel } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
 import './NavigationPanel.css';
 
 interface AgentMessage {
@@ -27,6 +30,8 @@ interface Agent {
   currentTool?: string;
   toolCalls?: number;
   messages?: AgentMessage[];
+  // DALTON-HOOK(subagent-actual-model): confirmed final model used by this subagent run.
+  finalModel?: RunModel;
   [key: string]: unknown;
 }
 
@@ -169,7 +174,7 @@ function SubagentStatusBar({ agent, onSendInstruction }: SubagentStatusBarProps)
 
         {/* Info */}
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
               {agent.name}
             </span>
@@ -182,6 +187,18 @@ function SubagentStatusBar({ agent, onSendInstruction }: SubagentStatusBarProps)
             >
               {agent.type}
             </span>
+            {/* DALTON-HOOK(subagent-actual-model): reuse RunModelPart for confirmed final model. */}
+            {(() => {
+              const resolvedModel = resolveSubagentModelValue(agent.finalModel);
+              return resolvedModel ? (
+                <RunModelPart
+                  model={resolvedModel}
+                  withDot={false}
+                  requireDisplayName
+                  className="text-xs text-(--color-text-tertiary)"
+                />
+              ) : null;
+            })()}
           </div>
           {agent.description && (
             <div

@@ -253,7 +253,20 @@ case "$1" in
     fi
     ;;
   exec)
-    if echo "$*" | grep -q "alembic_version_dalton"; then
+    if echo "$*" | grep -q "src.server.ops.drain"; then
+      if echo "$*" | grep -q " status"; then
+        echo '{{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}}'
+      else
+        echo '{{"draining":true}}'
+      fi
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_STOPPED"; then
+      echo "DALTON_DRAIN_STOPPED"
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_RESTARTING"; then
+      echo "DALTON_DRAIN_RESTARTING"
+      exit 0
+    elif echo "$*" | grep -q "alembic_version_dalton"; then
       echo "d040"
       exit 0
     elif echo "$*" | grep -q "alembic_version"; then
@@ -486,7 +499,7 @@ DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
 {extra_setup}
-run_deploy_main {args}
+run_deploy_main --local-build {args}
 """
     return subprocess.run(
         ["bash", "-c", script],
@@ -834,7 +847,7 @@ def test_migrating_deploy_aborts_before_backend_restart_leaves_prod_untouched_an
         with_migration_change=True,
         wait_idle_fail_after_first=True,
     )
-    res = _run_deploy(ctx, tmp_path, args="")
+    res = _run_deploy(ctx, tmp_path, args="--wait-full-idle")
     assert res.returncode != 0
 
     gw_dir = Path(ctx["gw_dir"])
@@ -1154,7 +1167,7 @@ def test_redeploy_after_migrating_wait_idle_abort_or_gateway_rollback_deploys_ga
         with_migration_change=True,
         wait_idle_fail_after_first=True,
     )
-    res_a1 = _run_deploy(ctx_a, case_a, args="")
+    res_a1 = _run_deploy(ctx_a, case_a, args="--wait-full-idle")
     assert res_a1.returncode != 0
     gw_dir_a = Path(ctx_a["gw_dir"])
     assert (gw_dir_a / "dist/index.mjs").read_text() == "v1-bundle\n"
@@ -1364,7 +1377,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --local-build --wait-full-idle --reuse-backup-minutes 60
 """
     proc = subprocess.Popen(
         ["bash", "-c", script],
@@ -1908,7 +1921,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --local-build --wait-full-idle --reuse-backup-minutes 60
 """
     proc = subprocess.Popen(
         ["bash", "-c", script],
@@ -2065,7 +2078,7 @@ def test_pre_ff_gateway_pending_persists_across_migrating_abort_and_first_time_f
         wait_idle_fail_after_first=True,
     )
     gw_dir2 = Path(ctx2["gw_dir"])
-    res2_abort = _run_deploy(ctx2, case2, args="")
+    res2_abort = _run_deploy(ctx2, case2, args="--wait-full-idle")
     assert res2_abort.returncode != 0
     assert (gw_dir2 / ".deploy-gateway-pending").exists()
     # Even if .deploy-deployed-tree were missing, .deploy-gateway-pending guarantees retry builds gateway

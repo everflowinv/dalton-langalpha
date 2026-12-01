@@ -93,15 +93,17 @@ RUN set -e; \
             'pathlib.Path(sys.argv[3]).write_text("\n".join(kept) + ("\n" if kept else ""), "utf-8")' \
             | /app/.venv/bin/python - /app/uv.lock /tmp/requirements.lock.txt /tmp/requirements.wheels.txt \
         && if [ -s /tmp/requirements.wheels.txt ]; then \
-            uv pip install --python /app/.venv/bin/python --require-hashes --only-binary :all: --no-deps --default-index "$DALTON_PYPI_MIRROR" -r /tmp/requirements.wheels.txt; \
+            uv pip install --no-cache --python /app/.venv/bin/python --require-hashes --only-binary :all: --no-deps --default-index "$DALTON_PYPI_MIRROR" -r /tmp/requirements.wheels.txt; \
         fi \
         && rm -f /tmp/requirements.lock.txt /tmp/requirements.wheels.txt \
-        && uv sync --frozen --no-dev $extras; \
+        && uv sync --no-cache --frozen --no-dev $extras; \
     else \
-        uv sync --frozen --no-dev $extras; \
-    fi
+        uv sync --no-cache --frozen --no-dev $extras; \
+    fi \
+    && rm -rf /root/.cache/uv
 
 ARG INSTALL_BROWSER_CRAWLER=true
+ARG INSTALL_FULL_CHROMIUM=true
 RUN set -e; \
     retry() { \
         attempt=1; \
@@ -115,8 +117,15 @@ RUN set -e; \
         done; \
     }; \
     if [ "$INSTALL_BROWSER_CRAWLER" = "true" ]; then \
-        retry uv run patchright install --with-deps chromium; \
-        retry uv run scrapling install; \
+        if [ "$INSTALL_FULL_CHROMIUM" = "false" ]; then \
+            retry uv run --no-cache patchright install --with-deps --only-shell chromium; \
+            retry uv run --no-cache playwright install --with-deps --only-shell chromium; \
+            uv run --no-cache python -c 'from pathlib import Path; import scrapling; from tld.utils import update_tld_names; update_tld_names(fail_silently=True); Path(scrapling.__file__).parent.joinpath(".scrapling_dependencies_installed").touch()'; \
+        else \
+            retry uv run --no-cache patchright install --with-deps chromium; \
+            retry uv run --no-cache scrapling install; \
+        fi; \
+        rm -rf /var/lib/apt/lists/* /root/.cache/uv; \
     fi
 
 # Install git + OC-1 data-task APT packages (poppler-utils, fonts-noto-cjk) + ffmpeg/ffprobe for transcription service

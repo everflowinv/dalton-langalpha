@@ -49,6 +49,9 @@ HARDCODED_LITERAL_ALLOWLIST: dict[tuple[str, str], str] = {
     ("llm/unattended_fallback.py", "muse-api-key"): (
         "Prefix of Muse's sentinel account_id; the cooldown key mirrors oauth_refresh.py and skips it"
     ),
+    ("llm/unattended_cash_fallback.py", "deepseek_credentials_missing"): (
+        "Credential-missing reason code for unattended cash fallback, not a model name"
+    ),
     ("llm/oauth_refresh.py", "muse-api-key"): (
         "Prefix of Muse's sentinel account_id (MUSE_API_KEY_ACCOUNT_ID, providers/muse/oauth.py); "
         "an API-key row has no account identity, so quota cooldown keys skip it. Not a model name."
@@ -235,6 +238,7 @@ def test_settings_defaults_empty_when_dalton_yaml_missing_and_single_assist_sour
     assert empty_cfg.conversations.embedding_model == ""
     assert empty_cfg.conversations.embedding_model_preferred == ""
     assert empty_cfg.internal_llm.allowed_models == []
+    assert empty_cfg.autonomy.unattended_cash_fallback_model == ""
 
     # agent_config.dalton.yaml must not define llm.assist (single source in src/dalton/dalton.yaml)
     agent_dalton_cfg = yaml.safe_load(

@@ -539,6 +539,9 @@ class BackgroundSubagentMiddleware(AgentMiddleware):
         # DALTON-HOOK(subagent-resume): the stopped orphan's seal is
         # round-scoped — this task's stream writes again from here on.
         task.stream_sealed = False
+        # DALTON-HOOK(subagent-actual-model): clear prior round's executed model.
+        task.actual_model_key = None
+        task.actual_model = None
         # Billed before the new round's writer exists: that round's ledger
         # settle also settles the run this usage spent, so its row lands first.
         if earlier_round is not None:

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager
 import fcntl
 import hashlib
 import json
@@ -21,7 +21,6 @@ import logging
 import os
 import shlex
 import sys
-import weakref
 import zlib
 from datetime import date
 from pathlib import Path
@@ -77,9 +76,6 @@ _PUBLISH_CHUNK_RAW_LIMIT = 36864
 _DIGEST_STAGE_ROOT: str | None = None
 _DIGEST_FENCE_ROOT: str | None = None
 _DIGEST_TARGET_STAGE_DIR: str | None = None
-_DIGEST_ASYNC_LOCKS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
-] = weakref.WeakKeyDictionary()
 
 _SANDBOX_FENCE_EXIT_STALE = 42
 _SANDBOX_FENCE_EXIT_VERIFY = 43
@@ -191,6 +187,25 @@ _SANDBOX_FENCE_HELPERS = (
     "    _write_fence_json(fdir, ver_path, {'ver': int(ver), 'gen': int(gen), 'op': str(op), 'state': 'committed'})\n"
     "    _unlink_quiet(intent_path)\n"
     "    _fsync_dir(fdir)\n"
+    "def _finish_pending_remove_locked(target, fdir, ver_path, intent_path):\n"
+    "    if not os.path.exists(intent_path):\n"
+    "        return\n"
+    "    try:\n"
+    "        with open(intent_path, 'r', encoding='utf-8') as vf:\n"
+    "            obj = json.loads(vf.read().strip())\n"
+    "    except Exception:\n"
+    "        return\n"
+    "    if not isinstance(obj, dict) or obj.get('op') != 'remove' or obj.get('state') != 'pending':\n"
+    "        return\n"
+    "    iv, ig = int(obj.get('ver', 0)), int(obj.get('gen', 0))\n"
+    "    vv, vg = _read_fence_record(ver_path)\n"
+    "    if iv < vv or ig < vg:\n"
+    "        return\n"
+    "    _unlink_quiet(target)\n"
+    "    _commit_fence_ver(fdir, ver_path, intent_path, iv, ig, 'remove')\n"
+    "    parent = os.path.dirname(target) or '.'\n"
+    "    if os.path.isdir(parent):\n"
+    "        _fsync_dir(parent)\n"
     "def _reap_older_tmps(parent, base, my_ver, my_gen, keep_name=None):\n"
     "    prefix = f'.{base}.digest-publish.'\n"
     "    try:\n"
@@ -359,7 +374,7 @@ _SANDBOX_FENCE_HELPERS = (
     "        _unlink_quiet(backup_path)\n"
     "        sys.stdout.write('DIGEST_VERIFY_FAILED_DIRTY\\n')\n"
     "        sys.exit(43)\n"
-    "    except Exception:\n"
+    "    except BaseException:\n"
     "        if target_touched:\n"
     "            _restore_target_from_backup(target, had_prior, backup_path, parent)\n"
     "        _unlink_quiet(pub_tmp)\n"
@@ -383,6 +398,7 @@ _SANDBOX_PUBLISH_INLINE_SCRIPT = (
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _finish_pending_remove_locked(target, fdir, ver_path, intent_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
     "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir, ws_root)\n"
@@ -409,6 +425,7 @@ _SANDBOX_PUBLISH_CHUNK_SCRIPT = (
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _finish_pending_remove_locked(target, fdir, ver_path, intent_path)\n"
     "        _unlink_quiet(stage_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
@@ -443,6 +460,7 @@ _SANDBOX_PUBLISH_COMMIT_SCRIPT = (
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _finish_pending_remove_locked(target, fdir, ver_path, intent_path)\n"
     "        _unlink_quiet(stage_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
@@ -479,6 +497,7 @@ _HOST_PUBLISH_FROM_STAGE_SCRIPT = (
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _finish_pending_remove_locked(target, fdir, ver_path, intent_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
     "    with open(stage_path, 'rb') as sfh:\n"
@@ -505,6 +524,7 @@ _SANDBOX_REMOVE_SCRIPT = (
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _finish_pending_remove_locked(target, fdir, ver_path, intent_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
     "    _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'remove')\n"
@@ -635,54 +655,109 @@ def _ensure_backend_stage_dir(stage_dir: str) -> str:
     return stage_dir_abs
 
 
-def _read_backend_gen(stage_dir_abs: str) -> tuple[int, int, str, str]:
-    gen_path = os.path.join(stage_dir_abs, ".digest-gen")
-    if not os.path.exists(gen_path):
-        return 0, 0, "committed", ""
+def _local_fence_paths(canon_target: str) -> tuple[str, str, str, str]:
+    """Resolve the single canonical lock & version-state directory under ``_digest_fence_root()``."""
+    root = _digest_fence_root()
+    os.makedirs(root, mode=0o700, exist_ok=True)
     try:
-        raw = Path(gen_path).read_text(encoding="utf-8").strip()
-        if not raw:
-            return 0, 0, "committed", ""
-        if raw.startswith("{"):
-            obj = json.loads(raw)
-            return (
-                int(obj.get("ver", 0)),
-                int(obj.get("gen", 0)),
-                str(obj.get("status") or "committed"),
-                str(obj.get("action") or ""),
-            )
-        parts = raw.split()
-        if len(parts) >= 2:
-            return int(parts[0]), int(parts[1]), "committed", ""
-    except Exception:
+        os.chmod(root, 0o700)
+    except OSError:
         pass
-    return 0, 0, "committed", ""
+    key = hashlib.sha256(canon_target.encode("utf-8")).hexdigest()[:24]
+    fdir = os.path.join(root, key)
+    os.makedirs(fdir, mode=0o700, exist_ok=True)
+    os.chmod(fdir, 0o700)
+    return (
+        fdir,
+        os.path.join(fdir, "lock"),
+        os.path.join(fdir, "ver.json"),
+        os.path.join(fdir, "intent.json"),
+    )
 
 
-def _write_backend_gen(
-    stage_dir_abs: str,
+def _read_fence_record_local(path: str) -> tuple[int, int, str, str]:
+    if not os.path.exists(path):
+        return 0, 0, "", ""
+    raw = Path(path).read_text(encoding="utf-8").strip()
+    if not raw:
+        raise ValueError(f"corrupt empty fence file: {path}")
+    obj = json.loads(raw)
+    if not isinstance(obj, dict):
+        raise ValueError(f"corrupt fence payload: {path}")
+    return (
+        int(obj.get("ver", 0)),
+        int(obj.get("gen", 0)),
+        str(obj.get("op") or ""),
+        str(obj.get("state") or ""),
+    )
+
+
+def _write_fence_intent_local(
+    fdir: str,
+    intent_path: str,
     ver: int,
     gen: int,
-    action: str,
-    status: str,
+    op: str,
 ) -> None:
-    gen_path = os.path.join(stage_dir_abs, ".digest-gen")
-    gen_tmp = os.path.join(stage_dir_abs, f".digest-gen.tmp.{os.getpid()}.{uuid4().hex[:8]}")
+    vtmp = os.path.join(fdir, f".intent.json.{os.getpid()}.{uuid4().hex[:8]}.tmp")
     payload = json.dumps(
-        {"ver": int(ver), "gen": int(gen), "status": status, "action": action},
+        {"ver": int(ver), "gen": int(gen), "op": str(op), "state": "pending"},
         separators=(",", ":"),
     )
-    fd = os.open(gen_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(vtmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as gfh:
-            gfh.write(payload + "\n")
-            gfh.flush()
-            os.fsync(gfh.fileno())
-        os.replace(gen_tmp, gen_path)
-        _fsync_dir_local(stage_dir_abs)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(vtmp, intent_path)
+        _fsync_dir_local(fdir)
     except Exception:
-        _unlink_quiet_local(gen_tmp)
+        _unlink_quiet_local(vtmp)
         raise
+
+
+def _precheck_and_mark_local_fence(
+    raw_target: str,
+    *,
+    my_ver: int,
+    my_gen: int,
+    action: str,
+) -> tuple[str, str, int, int, bool, bool]:
+    """Acquire the single canonical target fence lock, check ``(ver.json, intent.json)``,
+    and record pending intent when not stale.
+
+    Returns ``(locked_target, fdir, cur_ver, cur_gen, is_stale, pending_remove)``.
+    """
+    locked_target = os.path.realpath(os.path.abspath(raw_target))
+    fdir, lock_path, ver_path, intent_path = _local_fence_paths(locked_target)
+    lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        try:
+            vv, vg, _vop, _vstate = _read_fence_record_local(ver_path)
+            iv, ig, iop, istate = _read_fence_record_local(intent_path)
+            cur_ver, cur_gen = max(vv, iv), max(vg, ig)
+            if my_ver < cur_ver or my_gen < cur_gen:
+                pending_remove = (
+                    iop == "remove"
+                    and istate == "pending"
+                    and iv >= vv
+                    and ig >= vg
+                )
+                return locked_target, fdir, cur_ver, cur_gen, True, pending_remove
+            _write_fence_intent_local(
+                fdir,
+                intent_path,
+                my_ver,
+                my_gen,
+                "publish" if action == "write" else "remove",
+            )
+            return locked_target, fdir, cur_ver, cur_gen, False, False
+        finally:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+    finally:
+        os.close(lfd)
 
 
 def _stage_digest_in_backend_storage(
@@ -722,9 +797,6 @@ def _reap_backend_stage_files(
     except OSError:
         return
     for name in names:
-        if name.startswith(".digest-gen.tmp."):
-            _unlink_quiet_local(os.path.join(stage_dir_abs, name))
-            continue
         if not name.startswith("stage."):
             continue
         parts = name.split(".")
@@ -741,30 +813,6 @@ def _reap_backend_stage_files(
         )
         if stale:
             _unlink_quiet_local(os.path.join(stage_dir_abs, name))
-
-
-@asynccontextmanager
-async def _backend_digest_fence_lock(stage_dir: str) -> Any:
-    """Serialize writers per target across coroutines and backend worker processes."""
-    stage_dir_abs = _ensure_backend_stage_dir(stage_dir)
-    loop = asyncio.get_running_loop()
-    loop_locks = _DIGEST_ASYNC_LOCKS.setdefault(loop, {})
-    async_lock = loop_locks.get(stage_dir_abs)
-    if async_lock is None:
-        async_lock = asyncio.Lock()
-        loop_locks[stage_dir_abs] = async_lock
-
-    lock_path = os.path.join(stage_dir_abs, ".digest-lock")
-    async with async_lock:
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
-            try:
-                yield stage_dir_abs
-            finally:
-                await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _resolve_sandbox_target_path(backend: Any, rel_path: str) -> str:
@@ -1079,16 +1127,31 @@ async def _atomic_fenced_publish_on_backend(
     date_et: str,
     rel_path: str,
 ) -> None:
-    """Fence and stage strictly in backend-controlled private storage, then publish
-    only the final content atomically to the workspace filesystem with a target-side
-    version check at the actual ``os.replace`` / ``os.unlink`` step.
+    """Publish or remove a conversation digest using ONE lock and ONE version state.
+
+    - Local / Docker bind-mount backends share the SINGLE canonical lock & version state
+      under ``_digest_fence_root()`` (``lock``, ``ver.json``, ``intent.json``) across both
+      pre-check and isolated target publish/remove (zero secondary ``.digest-lock`` or
+      ``.digest-gen`` files).
+    - Remote sandbox runtimes enforce the SINGLE canonical lock & version state inside the
+      target sandbox's private fence directory (no duplicate backend version file).
     """
     my_ver = int(expected_version)
     my_gen = int(writer_gen)
-    async with _backend_digest_fence_lock(stage_dir) as stage_dir_abs:
-        cur_ver, cur_gen, cur_status, cur_action = _read_backend_gen(stage_dir_abs)
-        if my_ver < cur_ver or my_gen < cur_gen:
-            if cur_status == "pending" and cur_action == "remove":
+    is_remote = _is_remote_sandbox_runtime(backend)
+    host_bind_target = _resolve_host_bind_mount_target(backend, target_path)
+    local_raw_target = host_bind_target if host_bind_target is not None else (None if is_remote else target_path)
+
+    if local_raw_target is not None:
+        _locked_target, _fdir, cur_ver, cur_gen, is_stale, pending_remove = await asyncio.to_thread(
+            _precheck_and_mark_local_fence,
+            local_raw_target,
+            my_ver=my_ver,
+            my_gen=my_gen,
+            action=action,
+        )
+        if is_stale:
+            if pending_remove:
                 try:
                     await _publish_remove_to_sandbox(
                         backend,
@@ -1099,54 +1162,52 @@ async def _atomic_fenced_publish_on_backend(
                     )
                 except Exception:
                     pass
-            _reap_backend_stage_files(stage_dir_abs, cur_ver, cur_gen, include_equal=False)
             raise StaleDigestWriteError(
                 f"Aborted stale digest sandbox {action} for date_et={date_et} path={rel_path} "
                 f"(version={my_ver}, writer_gen={my_gen})",
                 file_dirty=False,
             )
 
-        if action == "write":
-            if md_bytes is None:
-                raise ValueError("missing digest write payload")
+    if action == "write":
+        if md_bytes is None:
+            raise ValueError("missing digest write payload")
+        stage_path: str | None = None
+        stage_dir_abs: str | None = None
+        if host_bind_target is not None:
+            stage_dir_abs = _ensure_backend_stage_dir(stage_dir)
             stage_path = _stage_digest_in_backend_storage(
                 stage_dir_abs,
                 expected_version=my_ver,
                 writer_gen=my_gen,
                 md_bytes=md_bytes,
             )
-            try:
-                _write_backend_gen(stage_dir_abs, my_ver, my_gen, "write", "pending")
-                staged_final = Path(stage_path).read_bytes()
-                await _publish_final_bytes_to_sandbox(
-                    backend,
-                    target_path=target_path,
-                    md_bytes=staged_final,
-                    expected_version=my_ver,
-                    writer_gen=my_gen,
-                    rel_path=rel_path,
-                    stage_path=stage_path,
-                    stage_dir_abs=stage_dir_abs,
-                )
-                _write_backend_gen(stage_dir_abs, my_ver, my_gen, "write", "committed")
-                _unlink_quiet_local(stage_path)
-            except Exception:
-                _unlink_quiet_local(stage_path)
-                raise
-        elif action == "remove":
-            _write_backend_gen(stage_dir_abs, my_ver, my_gen, "remove", "pending")
-            await _publish_remove_to_sandbox(
+        try:
+            staged_final = Path(stage_path).read_bytes() if stage_path is not None else md_bytes
+            await _publish_final_bytes_to_sandbox(
                 backend,
                 target_path=target_path,
-                rel_path=rel_path,
+                md_bytes=staged_final,
                 expected_version=my_ver,
                 writer_gen=my_gen,
+                rel_path=rel_path,
+                stage_path=stage_path,
+                stage_dir_abs=stage_dir_abs,
             )
-            _write_backend_gen(stage_dir_abs, my_ver, my_gen, "remove", "committed")
-        else:
-            raise ValueError(f"unknown action: {action}")
-
-        _reap_backend_stage_files(stage_dir_abs, my_ver, my_gen, include_equal=True)
+        finally:
+            if stage_path is not None:
+                _unlink_quiet_local(stage_path)
+            if stage_dir_abs is not None:
+                _reap_backend_stage_files(stage_dir_abs, my_ver, my_gen, include_equal=True)
+    elif action == "remove":
+        await _publish_remove_to_sandbox(
+            backend,
+            target_path=target_path,
+            rel_path=rel_path,
+            expected_version=my_ver,
+            writer_gen=my_gen,
+        )
+    else:
+        raise ValueError(f"unknown action: {action}")
 
 
 def archive_owner_user_id() -> str:

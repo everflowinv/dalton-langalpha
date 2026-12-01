@@ -51,6 +51,7 @@ WORKFLOW_FRAME_FIELDS: tuple[str, ...] = (
     "children_total",
     "tokens_used",
     "tokens_spent",
+    "final_model",  # DALTON-HOOK(subagent-actual-model)
 )
 
 # Membership is the per-field read on the emit path; the tuple stays authority.

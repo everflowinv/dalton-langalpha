@@ -10,3 +10,63 @@ export function parseRunModel(value: unknown): RunModel | undefined {
   if (typeof id !== 'string' || !id || typeof provider !== 'string' || !provider) return undefined;
   return typeof effort === 'string' && effort ? { id, provider, effort } : { id, provider };
 }
+
+// DALTON-HOOK(subagent-actual-model): parse confirmed final executed model from wire payloads.
+// Provider is optional (omitted / undefined when absent, never '').
+export function parseFinalModel(value: unknown, fallbackKey?: unknown): RunModel | undefined {
+  const key = typeof fallbackKey === 'string' && fallbackKey.trim() ? fallbackKey.trim() : undefined;
+  if (typeof value === 'string') {
+    const id = value.trim();
+    return id ? { id } : key ? { id: key } : undefined;
+  }
+  if (value && typeof value === 'object') {
+    const raw = value as {
+      id?: unknown;
+      provider?: unknown;
+      effort?: unknown;
+      display_name?: unknown;
+      displayName?: unknown;
+    };
+    const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : key;
+    if (!id) return undefined;
+    const provider = typeof raw.provider === 'string' && raw.provider.trim() ? raw.provider.trim() : undefined;
+    const effort = typeof raw.effort === 'string' && raw.effort.trim() ? raw.effort.trim() : undefined;
+    const rawDisplay = raw.display_name ?? raw.displayName;
+    const displayName = typeof rawDisplay === 'string' && rawDisplay.trim() ? rawDisplay.trim() : undefined;
+    return {
+      id,
+      ...(provider ? { provider } : {}),
+      ...(effort ? { effort } : {}),
+      ...(displayName ? { displayName } : {}),
+    };
+  }
+  return key ? { id: key } : undefined;
+}
+
+// DALTON-HOOK(subagent-actual-model): single model-selection helper shared across all subagent surfaces.
+export function resolveSubagentModelValue(
+  finalModel: RunModel | string | null | undefined,
+  fallbackModel?: RunModel | null,
+): RunModel | undefined {
+  const parsed = parseFinalModel(finalModel);
+  if (parsed) {
+    const sameFallback = fallbackModel && fallbackModel.id === parsed.id ? fallbackModel : undefined;
+    const provider = parsed.provider || sameFallback?.provider || undefined;
+    const effort = parsed.effort || sameFallback?.effort || undefined;
+    const displayName = parsed.displayName || sameFallback?.displayName || undefined;
+    return {
+      id: parsed.id,
+      ...(provider ? { provider } : {}),
+      ...(effort ? { effort } : {}),
+      ...(displayName ? { displayName } : {}),
+    };
+  }
+  if (!fallbackModel) return undefined;
+  const provider = fallbackModel.provider?.trim() || undefined;
+  return {
+    id: fallbackModel.id,
+    ...(provider ? { provider } : {}),
+    ...(fallbackModel.effort ? { effort: fallbackModel.effort } : {}),
+    ...(fallbackModel.displayName ? { displayName: fallbackModel.displayName } : {}),
+  };
+}

@@ -37,13 +37,25 @@ def v2_stream_key(thread_id: str, task_run_id: str) -> str:
     return f"subagent:stream:{thread_id}:{task_run_id}"
 
 
-def _run_end_payload(outcome: str, finalized_at: Optional[datetime]) -> Dict[str, Any]:
+def _run_end_payload(
+    outcome: str,
+    finalized_at: Optional[datetime],
+    *,
+    final_model: Optional[Dict[str, Any]] = None,  # DALTON-HOOK(subagent-actual-model)
+    final_model_key: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
+) -> Dict[str, Any]:
     """``run_end``'s payload: the outcome, and when the CAS settled the run
     (``finished``, epoch ms), so a live card ends its run where the ledger
     did rather than whenever the frame reached it."""
     payload: Dict[str, Any] = {"outcome": outcome}
     if finalized_at is not None:
         payload["finished"] = epoch_ms(finalized_at)
+    # DALTON-HOOK(subagent-actual-model): carry confirmed final executed model on run_end.
+    if isinstance(final_model, dict) and isinstance(final_model.get("id"), str) and final_model["id"].strip():
+        payload["final_model"] = final_model
+        payload["final_model_key"] = final_model["id"].strip()
+    if isinstance(final_model_key, str) and final_model_key.strip():
+        payload["final_model_key"] = final_model_key.strip()
     return payload
 
 
@@ -322,6 +334,8 @@ class SubagentRunCoordinator:
         task_id: Optional[str] = None,
         failure: Optional[Dict[str, Any]] = None,
         defer_run_end: bool = False,
+        final_model: Optional[Dict[str, Any]] = None,  # DALTON-HOOK(subagent-actual-model)
+        final_model_key: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
     ) -> Dict[str, Any]:
         """One CAS to terminal, then the cursor-bearing run_end append
         (commit-then-signal). Idempotent: losing the CAS returns the
@@ -349,6 +363,13 @@ class SubagentRunCoordinator:
             status=status,
             failure=failure,
             final_checkpoint_id=final_checkpoint_id,
+            # DALTON-HOOK(subagent-actual-model): persist confirmed final model separately from admission.
+            **({"final_model": final_model} if final_model else {}),
+            **(
+                {"final_model_key": final_model_key}
+                if isinstance(final_model_key, str) and final_model_key.strip()
+                else {}
+            ),
         )
         if result["applied"]:
             run = result["run"]
@@ -374,11 +395,20 @@ class SubagentRunCoordinator:
             # still wrote; now it can.
             _refresh_launching_turn(self.thread_id, run.get("parent_run_id"))
             if not defer_run_end:
+                facts = run.get("replay_facts")
+                facts_dict = facts if isinstance(facts, dict) else {}
+                eff_final_model = final_model or facts_dict.get("final_model")
+                eff_final_key = final_model_key or facts_dict.get("final_model_key")
                 await self._append_v2_frame(
                     task_run_id,
                     lane=f"task:{run['task_id']}",
                     frame_type="run_end",
-                    payload=_run_end_payload(run["status"], run.get("finalized_at")),
+                    payload=_run_end_payload(
+                        run["status"],
+                        run.get("finalized_at"),
+                        final_model=eff_final_model,
+                        final_model_key=eff_final_key,
+                    ),
                     terminal=True,
                 )
             if run["status"] in REPORT_BACK_STATUSES and run.get("parent_run_id"):
@@ -400,6 +430,8 @@ class SubagentRunCoordinator:
         task_id: str,
         outcome: str,
         finalized_at: datetime,
+        final_model: Optional[Dict[str, Any]] = None,  # DALTON-HOOK(subagent-actual-model)
+        final_model_key: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
     ) -> None:
         """Cursor-bearing terminal frame for the wrapper's deferred path —
         appended after the run's steering_returned frames so they precede it
@@ -429,7 +461,12 @@ class SubagentRunCoordinator:
             task_run_id,
             lane=f"task:{task_id}",
             frame_type="run_end",
-            payload=_run_end_payload(outcome, finalized_at),
+            payload=_run_end_payload(
+                outcome,
+                finalized_at,
+                final_model=final_model,
+                final_model_key=final_model_key,
+            ),
             terminal=True,
         )
 

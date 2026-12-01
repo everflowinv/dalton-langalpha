@@ -57,6 +57,8 @@ class DaltonBudgetDefaults(BaseModel):
 
     default_daily_cap_usd: float | None = None
     default_task_cap_usd: float | None = None
+    unattended_cash_daily_cap_usd: float = Field(default=2.00, ge=0)
+    company_unattended_cash_daily_cap_usd: float = Field(default=10.00, ge=0)
     reserve_chunk_usd: float = Field(default=1.00, gt=0)
     admission_floor_usd: float = Field(default=0.25, ge=0)
     lease_ttl_seconds: int = Field(default=300, ge=30)
@@ -162,6 +164,8 @@ class DaltonAutonomyConfig(BaseModel):
     data_health_timeout_s: float = Field(default=600.0, gt=0)
     backoff: DaltonBackoffConfig = Field(default_factory=DaltonBackoffConfig)
     vendor_quota_alert_ratio: float = Field(default=0.8, gt=0, le=1.0)
+    unattended_cash_fallback_enabled: bool = False
+    unattended_cash_fallback_model: str = ""
     est_cost_by_kind: dict[str, float] = Field(
         default_factory=lambda: {
             "initial_coverage": 4.50,
@@ -2510,6 +2514,27 @@ def is_unattended_quota_fallback_enabled() -> bool:
         "unattended_quota_fallback_enabled",
         default=False,
     )
+
+
+def is_unattended_cash_fallback_enabled() -> bool:
+    """Switch for unattended-turn cash model fallback (default ``False``).
+
+    Reads ``DALTON_UNATTENDED_CASH_FALLBACK_ENABLED`` -> YAML
+    ``autonomy.unattended_cash_fallback_enabled`` -> ``False``.
+    """
+    return _parse_bool_env_or_section_yaml(
+        "DALTON_UNATTENDED_CASH_FALLBACK_ENABLED",
+        "autonomy",
+        "unattended_cash_fallback_enabled",
+        default=False,
+    )
+
+
+def get_unattended_cash_fallback_model() -> str:
+    """Return configured unattended cash fallback model from ``dalton.yaml`` / ``dalton.core.yaml``."""
+    return str(
+        getattr(get_dalton_config().autonomy, "unattended_cash_fallback_model", "") or ""
+    ).strip()
 
 
 def is_channel_quota_fallback_enabled(*, platform: str | None = None) -> bool:

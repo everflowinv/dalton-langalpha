@@ -946,6 +946,17 @@ settings:
       - default_task_cap_usd
       - timezone
 
+  - key: dalton.budget.unattended_cash_daily_cap
+    stored_in: dalton_budget_config（unattended_cash_daily_cap_usd；个人与公司主体 system:dalton-company）
+    web_entry: 设置 → 用量与预算 → 无人值守现金保底每日上限
+    cos: tool:dalton_system_jobs
+    profiles: [everflow, core]
+    routes:
+      - PUT /api/v1/dalton/budget
+    route_fields:
+      - unattended_cash_daily_cap_usd
+      - company_unattended_cash_daily_cap_usd
+
   - key: dalton.budget.task_caps
     stored_in: dalton_budget_task_caps（scope_kind / scope_id / cap_usd）
     web_entry: 设置 → 用量与预算 → 个人每日美元预算 → 按工作区覆盖单任务上限

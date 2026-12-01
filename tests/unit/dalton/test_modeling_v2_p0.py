@@ -5498,7 +5498,8 @@ async def test_p0b_earnings_deep_update_timeout_before_model_delta_and_report_re
                 "run_id": led["run_id"],
             }
         if label == "审稿":
-            return nine_revise
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {**nine_revise, **({"files": json.loads(m_files.group(1))} if m_files else {})}
         if label == "计算联动新路径":
             m_next = re.search(r"`(python3 \.agents/skills/dalton-model/scripts/model_edit\.py next-path [^`]+)`", prompt)
             assert m_next
@@ -5592,7 +5593,8 @@ async def test_p0b_earnings_deep_update_timeout_before_model_delta_and_report_re
             assert report_sha_after_rev["sha"] in prompt
             return {"files": ["drafts/2026-11-27-deep-FY26Q3.md"], "summary": label, "sha256": report_sha_after_rev["sha"]}
         if label == "复审 1" or label == "终稿审稿":
-            return nine_pass
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {**nine_pass, **({"files": json.loads(m_files.group(1))} if m_files else {})}
         if label == "产物核验":
             paths = [ln[2:].strip() for ln in prompt.splitlines() if ln.startswith("- ")]
             return {"files": [f"{p}|{'e' * 64}" for p in paths]}
@@ -8356,7 +8358,14 @@ async def test_p0b_r4_full_coverage_build_mode_propagates_to_report_revision_and
         if lbl == "语言审查 1":
             return {"files": ["drafts/2026-11-27-memo.md"], "summary": "lang1", "sha256": memo_sha}
         if lbl == "独立审稿":
-            return {"verdict": "revise", "summary": "update numbers", "must_fix": ["revise model"], "items": nine_items}
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {
+                "files": json.loads(m_files.group(1)) if m_files else [],
+                "verdict": "revise",
+                "summary": "update numbers",
+                "must_fix": ["revise model"],
+                "items": nine_items,
+            }
         if lbl == "计算联动新路径":
             return {"files": [f"{r_rel}/model_dump/rev-planned.json"], "summary": "v02", "next_path": "model/PDD-model-v02.xlsx"}
         if lbl == "模型联动修订":
@@ -9408,7 +9417,14 @@ async def test_p0b_r5_1_revise_model_probes_prebound_first_disk_checks_unchanged
         if lbl == "语言审查 1":
             return {"files": ["drafts/2026-11-27-deep-FY26Q3.md"], "summary": "lang1", "sha256": "3" * 64}
         if lbl == "审稿":
-            return {"verdict": "revise", "summary": "adjust model", "must_fix": ["fix eps"], "items": nine_items}
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {
+                "files": json.loads(m_files.group(1)) if m_files else [],
+                "verdict": "revise",
+                "summary": "adjust model",
+                "must_fix": ["fix eps"],
+                "items": nine_items,
+            }
         if lbl == "计算联动新路径":
             return {"files": [f"{r_rel}/model_dump/rev-planned.json"], "summary": "v03", "next_path": "model/PDD-model-v03.xlsx"}
         if lbl == "模型联动修订":
@@ -9438,7 +9454,14 @@ async def test_p0b_r5_1_revise_model_probes_prebound_first_disk_checks_unchanged
         if lbl == "修订 1":
             return {"files": ["drafts/2026-11-27-deep-FY26Q3.md"], "summary": "revised report", "sha256": "4" * 64}
         if lbl == "复审 1":
-            return {"verdict": "pass", "summary": "ok", "must_fix": [], "items": nine_items}
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {
+                "files": json.loads(m_files.group(1)) if m_files else [],
+                "verdict": "pass",
+                "summary": "ok",
+                "must_fix": [],
+                "items": nine_items,
+            }
         if lbl == "笔记语言审查":
             return {"files": [f"{r_rel}/reconcile.md"], "summary": "notes ok"}
         if lbl == "语言审查 2":
@@ -10460,7 +10483,14 @@ async def test_p0b_r6_4_probe_timeout_retries_once_and_degrades_without_aborting
         if lbl == "语言审查 1":
             return {"files": ["drafts/2026-11-27-deep-FY26Q3.md"], "summary": "lang1", "sha256": "3" * 64}
         if lbl == "审稿":
-            return {"verdict": "revise", "summary": "polish text", "must_fix": ["clarify wording"], "items": nine_items}
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {
+                "files": json.loads(m_files.group(1)) if m_files else [],
+                "verdict": "revise",
+                "summary": "polish text",
+                "must_fix": ["clarify wording"],
+                "items": nine_items,
+            }
         if lbl == "计算联动新路径":
             return {"files": [f"{r_rel}/model_dump/rev-planned.json"], "summary": "v03", "next_path": "model/PDD-model-v03.xlsx"}
         if lbl == "模型联动修订":
@@ -10492,7 +10522,14 @@ async def test_p0b_r6_4_probe_timeout_retries_once_and_degrades_without_aborting
         if lbl == "修订 1":
             return {"files": ["drafts/2026-11-27-deep-FY26Q3.md"], "summary": "revised", "sha256": "4" * 64}
         if lbl == "复审 1":
-            return {"verdict": "pass", "summary": "ok", "must_fix": [], "items": nine_items}
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {
+                "files": json.loads(m_files.group(1)) if m_files else [],
+                "verdict": "pass",
+                "summary": "ok",
+                "must_fix": [],
+                "items": nine_items,
+            }
         if lbl == "笔记语言审查":
             return {"files": [f"{r_rel}/reconcile.md"], "summary": "notes ok"}
         if lbl == "语言审查 2":
@@ -12237,8 +12274,10 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
     modeled_done_prep = asyncio.Event()
     modeled_prompts: dict[str, str] = {}
 
-    def _review_pass() -> dict[str, Any]:
+    def _review_pass(prompt: str = "") -> dict[str, Any]:
+        m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
         return {
+            "files": json.loads(m_files.group(1)) if m_files else [],
             "verdict": "pass",
             "summary": "ok",
             "must_fix": [],
@@ -12271,7 +12310,7 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
             sha = hashlib.sha256((ws / draft_rel).read_bytes()).hexdigest()
             return {"files": [draft_rel, f"{r_rel}/reconcile.md"], "summary": "calib", "sha256": sha}
         if lbl == "审稿":
-            return _review_pass()
+            return _review_pass(prompt)
         if lbl == "笔记语言审查":
             for rel in (f"{r_rel}/reconcile.md", f"{r_rel}/thesis-calibration.md", f"{r_rel}/management-delta.md"):
                 _touch_text(f"{rel}.language.json", '{"rounds": [1, 2]}')
@@ -12394,7 +12433,7 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
             sha = hashlib.sha256((ws / draft_rel).read_bytes()).hexdigest()
             return {"files": [draft_rel, f"{r_rel}/reconcile.md"], "summary": "calib", "sha256": sha}
         if lbl == "审稿":
-            return _review_pass()
+            return _review_pass(prompt)
         if lbl == "笔记语言审查":
             for rel in (f"{r_rel}/reconcile.md", f"{r_rel}/thesis-calibration.md", f"{r_rel}/management-delta.md", f"{r_rel}/mapping.md", f"{r_rel}/model-delta.md"):
                 _touch_text(f"{rel}.language.json", '{"rounds": [1, 2]}')
@@ -12557,7 +12596,6 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
        writer process still alive), the driver does NOT release the lock prematurely: a new
        modeling entry is refused while the lease holds, and succeeds once the short lease expires."""
     import asyncio
-    import time
     from types import SimpleNamespace as _NS
 
     from ptc_agent.agent.backends.sandbox import SandboxBackend
@@ -12694,10 +12732,35 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
         workspace_id="ws-r9-2",
     )
 
-    # 3. Heartbeat renews lease while driver is running!
-    monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_TTL_SECONDS", 1.5)
-    monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_HEARTBEAT_SECONDS", 0.06)
-    monkeypatch.setattr(mlock, "DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS", 0.06)
+    # 3. Heartbeat renews lease while driver is running (using controllable virtual clock)!
+    clock = {"now": 1_700_000_000.0, "mono": 100.0}
+    monkeypatch.setattr(mlock, "_now", lambda: clock["now"])
+    monkeypatch.setattr(mlock, "_monotonic", lambda: clock["mono"])
+    monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_TTL_SECONDS", 60.0)
+    monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_HEARTBEAT_SECONDS", 20.0)
+    monkeypatch.setattr(mlock, "DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS", 0.05)
+
+    hb_waiting = asyncio.Event()
+    hb_allow = asyncio.Event()
+    hb_after_renew = asyncio.Event()
+    hb_sleep_count = {"n": 0}
+
+    async def _controlled_sleep(seconds: float) -> None:
+        task = asyncio.current_task()
+        if task is not None and task.get_name().startswith("modeling_lock_heartbeat_"):
+            hb_sleep_count["n"] += 1
+            if hb_sleep_count["n"] == 1:
+                hb_waiting.set()
+            else:
+                hb_after_renew.set()
+            await hb_allow.wait()
+            hb_allow.clear()
+            clock["now"] += float(seconds)
+            return
+        clock["mono"] += max(float(seconds), 0.01)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(mlock, "_sleep", _controlled_sleep)
 
     cm_wait_js = (
         "export const meta = { name: 'company-model', description: 'cm' }\n"
@@ -12790,12 +12853,14 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
 
     drv_hb, _ = _make_driver_with_child("run-r9-hb", on_entered=hb_entered, finish_event=hb_release)
     hb_task = asyncio.create_task(drv_hb.run())
-    await hb_entered.wait()
+    await asyncio.wait_for(hb_entered.wait(), timeout=5.0)
+    await asyncio.wait_for(hb_waiting.wait(), timeout=5.0)
     initial_lock = json.loads((ws / mlock.MODELING_LOCK_PATH).read_text(encoding="utf-8"))
-    await asyncio.sleep(0.18)
+    hb_allow.set()
+    await asyncio.wait_for(hb_after_renew.wait(), timeout=5.0)
     renewed_lock = json.loads((ws / mlock.MODELING_LOCK_PATH).read_text(encoding="utf-8"))
     assert renewed_lock["status"] == "locked" and renewed_lock["run_id"] == "run-r9-hb"
-    assert renewed_lock.get("renewed_at") is not None
+    assert renewed_lock.get("renewed_at") == initial_lock["acquired_at"] + 20.0
     assert renewed_lock["expires_at"] > initial_lock["expires_at"]
     hb_release.set()
     await hb_task
@@ -12811,7 +12876,7 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
         slow_unwind_event=allow_unwind,
     )
     slow_task = asyncio.create_task(drv_slow.run())
-    await slow_entered.wait()
+    await asyncio.wait_for(slow_entered.wait(), timeout=5.0)
     slow_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await slow_task
@@ -12829,9 +12894,8 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
     )
     assert mlock.MODELING_LOCK_BUSY_MESSAGE in str(refused_during_delay)
 
-    # Wait for the short lease to expire -> heartbeat was stopped, so new entry now SUCCEEDS!
-    wait_for_expiry = max(lock_held_after_cancel["expires_at"] - time.time() + 0.05, 0.05)
-    await asyncio.sleep(wait_for_expiry)
+    # Advance virtual clock past lease expiry -> heartbeat was stopped, so new entry now SUCCEEDS!
+    clock["now"] = float(lock_held_after_cancel["expires_at"]) + 1.0
     allow_unwind.set()
 
     ok_after_short_lease = await tool.coroutine(
@@ -12856,7 +12920,7 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
     sbx_entered = asyncio.Event()
     drv_sbx, _ = _make_driver_with_child("run-r9-sbx-alive", on_entered=sbx_entered)
     sbx_task = asyncio.create_task(drv_sbx.run())
-    await sbx_entered.wait()
+    await asyncio.wait_for(sbx_entered.wait(), timeout=5.0)
     sbx_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await sbx_task
@@ -12869,7 +12933,7 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
         tool_call_id="call-during-sbx-alive",
     )
     assert mlock.MODELING_LOCK_BUSY_MESSAGE in str(refused_sbx)
-    await asyncio.sleep(max(sbx_lock["expires_at"] - time.time() + 0.05, 0.05))
+    clock["now"] = float(sbx_lock["expires_at"]) + 1.0
     ok_sbx_after_expiry = await tool.coroutine(
         workflow="company-model",
         params={"ticker": "PDD", "workspace_dir": ".", "as_of": "2026-11-27"},
@@ -13639,6 +13703,7 @@ async def test_p0b_r10_1_nomodel_progress_path_single_resolution_from_tool_to_dr
 @pytest.mark.asyncio
 async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_alive_and_exited(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R10 #2 (Codex P1 + Grok 高):
     1) Sandbox writer probe does not depend on ``pgrep``/``procps`` and has no
@@ -13650,11 +13715,21 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
        - exited processes -> gone (True, lock may release);
        - ``/proc/*/cmdline`` directory scan matching all 4 writer types and
          respecting explicit ``--run-id`` isolation."""
+    import asyncio
     import os
     from types import SimpleNamespace as _NS
 
     from ptc_agent.agent.backends.sandbox import SandboxBackend
     from src.dalton.workflows import modeling_lock as mlock
+
+    mono_clock = {"t": 100.0}
+
+    async def _fast_poll_sleep(seconds: float) -> None:
+        mono_clock["t"] += max(float(seconds), 0.01)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(mlock, "_monotonic", lambda: mono_clock["t"])
+    monkeypatch.setattr(mlock, "_sleep", _fast_poll_sleep)
 
     assert "pgrep" not in mlock._MODEL_WRITER_PROBE_CMD
     assert "|| echo" not in mlock._MODEL_WRITER_PROBE_CMD
@@ -13691,7 +13766,7 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
             backend=shell_backend,
             check_sandbox_processes=True,
             probe_cmd=missing_bin_cmd,
-            timeout=0.05,
+            timeout=5.0,
         )
         is False
     )
@@ -13705,7 +13780,7 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
             backend=empty_path_backend,
             check_sandbox_processes=True,
             probe_cmd=mlock.build_model_writer_probe_cmd(run_id="run-r10-probe"),
-            timeout=0.05,
+            timeout=5.0,
         )
         is False
     )
@@ -13724,7 +13799,7 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
             backend=shell_backend,
             check_sandbox_processes=True,
             probe_cmd=bad_proc_cmd,
-            timeout=0.05,
+            timeout=5.0,
         )
         is False
     )
@@ -13736,7 +13811,7 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
             backend=shell_backend,
             check_sandbox_processes=True,
             probe_cmd="echo unexpected_output_only",
-            timeout=0.05,
+            timeout=5.0,
         )
         is False
     )
@@ -13754,6 +13829,7 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
     real_probe_cmd = mlock.build_model_writer_probe_cmd(
         run_id="run-r10-live",
         python_bin=sys.executable,
+        parent_pid=os.getpid(),
     )
 
     spawn_cases = [
@@ -13773,8 +13849,8 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
                     backend=shell_backend,
                     check_sandbox_processes=True,
                     probe_cmd=real_probe_cmd,
-                    timeout=0.08,
-                    poll_interval=0.02,
+                    timeout=5.0,
+                    poll_interval=2.5,
                 )
                 is False
             ), f"Expected ALIVE while {argv} is running"
@@ -13790,8 +13866,8 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
                 backend=shell_backend,
                 check_sandbox_processes=True,
                 probe_cmd=real_probe_cmd,
-                timeout=0.2,
-                poll_interval=0.02,
+                timeout=5.0,
+                poll_interval=2.5,
             )
             is True
         ), f"Expected GONE after {argv} exited"
@@ -13819,7 +13895,7 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
             backend=shell_backend,
             check_sandbox_processes=True,
             probe_cmd=proc_probe_cmd,
-            timeout=0.1,
+            timeout=5.0,
         )
         is True
     )
@@ -13843,8 +13919,8 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
                 backend=shell_backend,
                 check_sandbox_processes=True,
                 probe_cmd=proc_probe_cmd,
-                timeout=0.05,
-                poll_interval=0.01,
+                timeout=5.0,
+                poll_interval=2.5,
             )
             is False
         ), f"Expected /proc scan ALIVE for {raw_cmd!r}"
@@ -13858,7 +13934,7 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
                 backend=shell_backend,
                 check_sandbox_processes=True,
                 probe_cmd=proc_probe_cmd,
-                timeout=0.1,
+                timeout=5.0,
             )
             is True
         )
@@ -13877,7 +13953,6 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
        initial publish, recalc write-back, and ``model_consensus.write_consensus_snapshot``),
        lock ownership is re-verified and writes are refused once the lock is lost."""
     import asyncio
-    import time
     from types import SimpleNamespace as _NS
 
     from ptc_agent.agent.backends.sandbox import SandboxBackend
@@ -13892,9 +13967,28 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
     from src.dalton.workflows import modeling_lock as mlock
 
     # --- Part A: Heartbeat renew failure cancels active child and blocks next step ---
-    monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_TTL_SECONDS", 2.0)
-    monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_HEARTBEAT_SECONDS", 0.04)
+    clock = {"now": 1_700_000_000.0, "mono": 100.0}
+    monkeypatch.setattr(mlock, "_now", lambda: clock["now"])
+    monkeypatch.setattr(mlock, "_monotonic", lambda: clock["mono"])
+    monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_TTL_SECONDS", 60.0)
+    monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_HEARTBEAT_SECONDS", 20.0)
     monkeypatch.setattr(mlock, "DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS", 0.2)
+
+    hb_waiting = asyncio.Event()
+    hb_allow = asyncio.Event()
+
+    async def _controlled_sleep(seconds: float) -> None:
+        task = asyncio.current_task()
+        if task is not None and task.get_name().startswith("modeling_lock_heartbeat_"):
+            hb_waiting.set()
+            await hb_allow.wait()
+            hb_allow.clear()
+            clock["now"] += float(seconds)
+            return
+        clock["mono"] += max(float(seconds), 0.01)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(mlock, "_sleep", _controlled_sleep)
 
     ws = tmp_path / "ws_r10_hb_loss"
     ws.mkdir(parents=True, exist_ok=True)
@@ -14002,8 +14096,10 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
 
     run_task = asyncio.create_task(drv.run())
     await asyncio.wait_for(step1_entered.wait(), timeout=5.0)
+    await asyncio.wait_for(hb_waiting.wait(), timeout=5.0)
     # Trigger heartbeat renewal failure while step 1 is in flight
     fail_lock_writes["enabled"] = True
+    hb_allow.set()
 
     with pytest.raises(WorkflowRunError, match="续约失败"):
         await asyncio.wait_for(run_task, timeout=5.0)
@@ -14013,7 +14109,12 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
     status_doc = json.loads((ws / ".agents/threads/r10hb111/workflows/run-r10-hb-loss/status.json").read_text(encoding="utf-8"))
     assert status_doc["status"] == "failed"
 
-    # --- Part B: Publish-time lock ownership re-verification ---
+    # --- Part B: Publish-time lock ownership re-verification (controllable clock) ---
+    fixed_now = 1_700_000_000.0
+    monkeypatch.setattr(medit, "_now", lambda: fixed_now)
+    if hasattr(mcons, "model_edit"):
+        monkeypatch.setattr(mcons.model_edit, "_now", lambda: fixed_now)
+
     ws_pub = tmp_path / "ws_r10_pub_lock"
     ws_pub.mkdir(parents=True, exist_ok=True)
     base_p = ws_pub / "model" / "PDD-model-v01.xlsx"
@@ -14030,7 +14131,7 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
                 "status": "locked",
                 "run_id": "run-new",
                 "workflow": "company-model",
-                "expires_at": time.time() + 600.0,
+                "expires_at": fixed_now + 600.0,
             }
         ),
         encoding="utf-8",
@@ -14057,7 +14158,7 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
                 "status": "locked",
                 "run_id": "run-old",
                 "workflow": "company-model",
-                "expires_at": time.time() - 5.0,
+                "expires_at": fixed_now - 5.0,
             }
         ),
         encoding="utf-8",
@@ -14083,7 +14184,7 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
                 "status": "locked",
                 "run_id": "run-old",
                 "workflow": "company-model",
-                "expires_at": time.time() + 600.0,
+                "expires_at": fixed_now + 600.0,
             }
         ),
         encoding="utf-8",
@@ -14117,7 +14218,7 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
                 "status": "locked",
                 "run_id": "run-takeover",
                 "workflow": "company-model",
-                "expires_at": time.time() + 600.0,
+                "expires_at": fixed_now + 600.0,
             }
         ),
         encoding="utf-8",
@@ -14137,7 +14238,7 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
                 "status": "locked",
                 "run_id": "run-recalc-owner",
                 "workflow": "company-model",
-                "expires_at": time.time() + 600.0,
+                "expires_at": fixed_now + 600.0,
             }
         ),
         encoding="utf-8",
@@ -14155,7 +14256,7 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
                     "status": "locked",
                     "run_id": "run-stole-mid-recalc",
                     "workflow": "company-model",
-                    "expires_at": time.time() + 600.0,
+                    "expires_at": fixed_now + 600.0,
                 }
             ),
             encoding="utf-8",

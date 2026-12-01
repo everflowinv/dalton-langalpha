@@ -5,17 +5,28 @@ import { useSyncExternalStore } from 'react';
  * Module-level store (like the panel's pin state) so every panel instance —
  * one mounts per cached ChatView — sees the same values.
  */
-/** Workspace ordering — mirrors the workspace gallery's sort modes. */
+/** Workspace & sidebar section ordering — mirrors the workspace gallery's sort modes. */
 export type NavOrderBy = 'activity' | 'name' | 'custom';
+
+/** Display count cap for a sidebar section; `'all'` disables truncation. */
+export type DisplayLimit = number | 'all';
 
 export interface NavDisplayPrefs {
   /** Workspaces visible before the "Load all" row; 'all' shows everything. */
-  workspaceLimit: number | 'all';
+  workspaceLimit: DisplayLimit;
   /** Threads fetched/shown per workspace page ("Show more" loads another page). */
   threadPageSize: number;
   /** Workspace order: recency ('activity'), alphabetical ('name'), or the
    *  manual/pinned arrangement ('custom', synced with the gallery). */
   orderBy: NavOrderBy;
+  /** Top-level sectors visible in the coverage tree before "Show more"; 'all' shows everything. */
+  coverageLimit: DisplayLimit;
+  /** Ordering for the coverage tree ('custom' keeps API/document order; 'name'/'activity' re-sort siblings). */
+  coverageOrderBy: NavOrderBy;
+  /** Standalone companies visible before "Show more"; 'all' shows everything. */
+  standaloneLimit: DisplayLimit;
+  /** Ordering for the standalone companies list ('custom' keeps API order). */
+  standaloneOrderBy: NavOrderBy;
 }
 
 const STORAGE_KEY = 'nav.display';
@@ -27,20 +38,52 @@ export const NAV_PREFS_DEFAULTS: NavDisplayPrefs = {
   workspaceLimit: 'all',
   threadPageSize: 10,
   orderBy: 'custom',
+  coverageLimit: 'all',
+  coverageOrderBy: 'custom',
+  standaloneLimit: 'all',
+  standaloneOrderBy: 'custom',
 };
+
+function isValidLimit(value: unknown): value is DisplayLimit {
+  return value === 'all' || (typeof value === 'number' && Number.isInteger(value) && value > 0);
+}
+
+function isValidOrderBy(value: unknown): value is NavOrderBy {
+  return value === 'activity' || value === 'name' || value === 'custom';
+}
 
 function sanitize(raw: unknown): NavDisplayPrefs {
   const prefs = { ...NAV_PREFS_DEFAULTS };
   if (raw && typeof raw === 'object') {
-    const { workspaceLimit, threadPageSize, orderBy } = raw as Record<string, unknown>;
-    if (workspaceLimit === 'all' || (typeof workspaceLimit === 'number' && Number.isInteger(workspaceLimit) && workspaceLimit > 0)) {
+    const {
+      workspaceLimit,
+      threadPageSize,
+      orderBy,
+      coverageLimit,
+      coverageOrderBy,
+      standaloneLimit,
+      standaloneOrderBy,
+    } = raw as Record<string, unknown>;
+    if (isValidLimit(workspaceLimit)) {
       prefs.workspaceLimit = workspaceLimit;
     }
     if (typeof threadPageSize === 'number' && Number.isInteger(threadPageSize) && threadPageSize > 0) {
       prefs.threadPageSize = threadPageSize;
     }
-    if (orderBy === 'activity' || orderBy === 'name' || orderBy === 'custom') {
+    if (isValidOrderBy(orderBy)) {
       prefs.orderBy = orderBy;
+    }
+    if (isValidLimit(coverageLimit)) {
+      prefs.coverageLimit = coverageLimit;
+    }
+    if (isValidOrderBy(coverageOrderBy)) {
+      prefs.coverageOrderBy = coverageOrderBy;
+    }
+    if (isValidLimit(standaloneLimit)) {
+      prefs.standaloneLimit = standaloneLimit;
+    }
+    if (isValidOrderBy(standaloneOrderBy)) {
+      prefs.standaloneOrderBy = standaloneOrderBy;
     }
   }
   return prefs;
@@ -80,6 +123,13 @@ export function resetNavPrefs(): void {
     // ignore
   }
   _listeners.forEach((fn) => fn());
+}
+
+/** Re-read preferences from localStorage (used by tests simulating a page reload). */
+export function reloadNavPrefs(): NavDisplayPrefs {
+  _prefs = load();
+  _listeners.forEach((fn) => fn());
+  return _prefs;
 }
 
 function subscribe(fn: () => void): () => void {

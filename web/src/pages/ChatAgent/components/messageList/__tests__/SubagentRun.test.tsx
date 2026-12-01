@@ -267,7 +267,8 @@ describe('the model a subagent ran on', () => {
 
   it('shows the short name and the effort before the detail, and says them in full', () => {
     render(withCatalog(ui([member('a', { status: 'completed' })], {
-      a: { ...BEGUN, lastText: 'Margins held.', model: { id: 'claude-sonnet-4-6', provider: 'anthropic', effort: 'high' } },
+      // DALTON-HOOK(subagent-actual-model): settled rows render finalModel rather than admission model
+      a: { ...BEGUN, lastText: 'Margins held.', finalModel: { id: 'claude-sonnet-4-6', provider: 'anthropic', effort: 'high' } },
     }, { onOpen: vi.fn() })));
     expect(within(screen.getByTestId('run-model')).getByText('Sonnet 4.6')).toBeInTheDocument();
     expect(within(screen.getByTestId('run-model')).getByText('High')).toBeInTheDocument();
@@ -277,7 +278,8 @@ describe('the model a subagent ran on', () => {
 
   it('keeps the whole name for a provider we ship no mark for, with no effort for a model without levels', () => {
     render(withCatalog(ui([member('a', { status: 'completed' })], {
-      a: { ...BEGUN, lastText: 'Margins held.', model: { id: 'qwen-local', provider: 'my-endpoint' } },
+      // DALTON-HOOK(subagent-actual-model): settled rows render finalModel rather than admission model
+      a: { ...BEGUN, lastText: 'Margins held.', finalModel: { id: 'qwen-local', provider: 'my-endpoint' } },
     }, { onOpen: vi.fn() })));
     expect(shown()).toBe('Qwen Local');
     expect(screen.getByRole('button')).toHaveAccessibleDescription('Finished Qwen Local Margins held.');
@@ -285,7 +287,8 @@ describe('the model a subagent ran on', () => {
 
   it("draws the mark the model menu draws, from the catalog's provider over the run's", () => {
     render(withCatalog(ui([member('a', { status: 'completed' })], {
-      a: { ...BEGUN, lastText: 'Margins held.', model: { id: 'claude-opus-5-5-code', provider: 'anthropic', effort: 'max' } },
+      // DALTON-HOOK(subagent-actual-model): settled rows render finalModel rather than admission model
+      a: { ...BEGUN, lastText: 'Margins held.', finalModel: { id: 'claude-opus-5-5-code', provider: 'anthropic', effort: 'max' } },
     }, { onOpen: vi.fn() })));
     const mark = screen.getByTestId('run-model').querySelector('img');
     expect(mark?.getAttribute('src')).toBe(llmProviderArt('claude-code')?.src);

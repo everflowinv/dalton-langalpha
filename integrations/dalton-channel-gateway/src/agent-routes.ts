@@ -143,18 +143,20 @@ export class AgentRoutesHandler {
   private readonly finishExecutorOwners = new Map<string, symbol>();
 
   private tryAcquireFinishExecutor(executionId: string, owner: symbol): boolean {
-    if (this.activeFinishExecutors.has(executionId)) {
+    const key = this.canonicalAutomationExecutionId(executionId);
+    if (this.activeFinishExecutors.has(key)) {
       return false;
     }
-    this.activeFinishExecutors.add(executionId);
-    this.finishExecutorOwners.set(executionId, owner);
+    this.activeFinishExecutors.add(key);
+    this.finishExecutorOwners.set(key, owner);
     return true;
   }
 
   private releaseFinishExecutor(executionId: string, owner: symbol): void {
-    if (this.finishExecutorOwners.get(executionId) === owner) {
-      this.finishExecutorOwners.delete(executionId);
-      this.activeFinishExecutors.delete(executionId);
+    const key = this.canonicalAutomationExecutionId(executionId);
+    if (this.finishExecutorOwners.get(key) === owner) {
+      this.finishExecutorOwners.delete(key);
+      this.activeFinishExecutors.delete(key);
     }
   }
 
@@ -252,11 +254,12 @@ export class AgentRoutesHandler {
   }
 
   private clearPendingFinalization(executionId: string): void {
-    this.pendingFinalizations.delete(executionId);
-    const timer = this.pendingFinalizeTimers.get(executionId);
+    const key = this.canonicalAutomationExecutionId(executionId);
+    this.pendingFinalizations.delete(key);
+    const timer = this.pendingFinalizeTimers.get(key);
     if (timer) {
       clearTimeout(timer);
-      this.pendingFinalizeTimers.delete(executionId);
+      this.pendingFinalizeTimers.delete(key);
     }
   }
 
@@ -264,7 +267,8 @@ export class AgentRoutesHandler {
     record: Omit<PendingAutomationFinalizeRecord, "attempts" | "notBefore">,
     scheduleAutoRetry = true,
   ): void {
-    const prev = this.pendingFinalizations.get(record.executionId);
+    const key = this.canonicalAutomationExecutionId(record.executionId);
+    const prev = this.pendingFinalizations.get(key);
     const nextAttempts = (prev?.attempts ?? 0) + 1;
     const willScheduleShortRetry =
       scheduleAutoRetry &&
@@ -280,23 +284,23 @@ export class AgentRoutesHandler {
       attempts: nextAttempts,
       notBefore: willScheduleShortRetry ? Date.now() + delayMs : 0,
     };
-    this.pendingFinalizations.set(record.executionId, next);
+    this.pendingFinalizations.set(key, next);
     if (!willScheduleShortRetry) {
       return;
     }
-    const existingTimer = this.pendingFinalizeTimers.get(record.executionId);
+    const existingTimer = this.pendingFinalizeTimers.get(key);
     if (existingTimer) {
       clearTimeout(existingTimer);
     }
     const timer = setTimeout(() => {
-      this.pendingFinalizeTimers.delete(record.executionId);
+      this.pendingFinalizeTimers.delete(key);
       if (this.disposed) return;
-      void this.retryPendingFinalization(record.executionId).catch(() => {
+      void this.retryPendingFinalization(key).catch(() => {
         // Entry stays in pendingFinalizations for subsequent recovery attempts.
       });
     }, delayMs);
     timer.unref?.();
-    this.pendingFinalizeTimers.set(record.executionId, timer);
+    this.pendingFinalizeTimers.set(key, timer);
   }
 
   /**
@@ -310,7 +314,8 @@ export class AgentRoutesHandler {
       callerHoldsExecutionLock?: boolean;
     },
   ): Promise<boolean> {
-    const rec = this.pendingFinalizations.get(executionId);
+    const key = this.canonicalAutomationExecutionId(executionId);
+    const rec = this.pendingFinalizations.get(key);
     if (!rec) {
       return true;
     }
@@ -388,7 +393,11 @@ export class AgentRoutesHandler {
       ) {
         continue;
       }
-      if (this.activeFinishExecutors.has(executionId)) {
+      if (
+        this.activeFinishExecutors.has(
+          this.canonicalAutomationExecutionId(executionId),
+        )
+      ) {
         continue;
       }
       try {
@@ -482,6 +491,8 @@ export class AgentRoutesHandler {
   ): Promise<{ status: number; data: AgentSendResponse }> {
     const deliveryKey = DeliveryService.makeAgentSendDeliveryKey(body);
     const isModelFallbackNotice = isChannelFallbackNoticeDeliveryKey(deliveryKey);
+    const isUcashDailyNotice = deliveryKey.startsWith("notice:ucash_daily:");
+    const isStandaloneNotice = isModelFallbackNotice || isUcashDailyNotice;
     const trimmedTarget =
       typeof body.target === "string" ? body.target.trim() : "";
     const hasExplicitTarget = trimmedTarget.length > 0;
@@ -499,39 +510,44 @@ export class AgentRoutesHandler {
       body.automation_execution_id.trim().length > 0;
     const result = await this.deliveryService.executeDelivery({
       deliveryKey,
+      // Daily unattended cash fallback reminders (`notice:ucash_daily:*`) use the
+      // existing explicit-target proactive DM path (`kind: "agent_send"`, authorized
+      // against the primary admin's bound DM target), not current-conversation `notice`.
       kind: isModelFallbackNotice ? "notice" : "agent_send",
       userId,
-      threadId: body.thread_id,
-      workspaceId: body.workspace_id ?? null,
-      runId: body.run_id,
-      automationExecutionId: body.automation_execution_id ?? null,
+      threadId: isUcashDailyNotice ? null : body.thread_id,
+      workspaceId: isUcashDailyNotice ? null : (body.workspace_id ?? null),
+      runId: isUcashDailyNotice ? null : body.run_id,
+      automationExecutionId: isUcashDailyNotice
+        ? null
+        : (body.automation_execution_id ?? null),
       platform: effectivePlatform,
       target: body.target ?? null,
       text: body.text ?? "",
-      files: isModelFallbackNotice ? [] : (body.files ?? []),
+      files: isStandaloneNotice ? [] : (body.files ?? []),
       replyToMessageId: null,
-      newThread: isModelFallbackNotice ? false : Boolean(body.new_thread),
+      newThread: isStandaloneNotice ? false : Boolean(body.new_thread),
       activityOrigin: isModelFallbackNotice
         ? "none"
-        : isAutomationSend || hasExplicitTarget
+        : isUcashDailyNotice || isAutomationSend || hasExplicitTarget
           ? "notification"
           : "conversation",
-      retryDedupByTarget: isModelFallbackNotice
+      retryDedupByTarget: isStandaloneNotice
         ? false
         : Boolean(body.retry_dedup_by_target),
-      payloadDigest: isModelFallbackNotice ? null : (body.payload_digest ?? null),
-      sourceMessageId: isModelFallbackNotice
+      payloadDigest: isStandaloneNotice ? null : (body.payload_digest ?? null),
+      sourceMessageId: isStandaloneNotice
         ? null
         : (body.source_message_id ?? null),
-      capturedImages: isModelFallbackNotice
+      capturedImages: isStandaloneNotice
         ? null
         : (body.captured_images ?? null),
       channelFallbackNotice:
-        isModelFallbackNotice || isAutomationSend
+        isStandaloneNotice || isAutomationSend
           ? null
           : (body.channel_fallback_notice ?? null),
       channelFallbackNoticeKey:
-        isModelFallbackNotice || isAutomationSend
+        isStandaloneNotice || isAutomationSend
           ? null
           : (body.channel_fallback_notice_key ?? null),
     });
@@ -1163,7 +1179,7 @@ export class AgentRoutesHandler {
         return base.toLowerCase();
       }
     }
-    return trimmed;
+    return trimmed.toLowerCase();
   }
 
   async handleFinishAutomationRun(

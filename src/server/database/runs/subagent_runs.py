@@ -630,6 +630,8 @@ async def finalize_task_run(
     status: str,
     failure: Optional[Dict[str, Any]] = None,
     final_checkpoint_id: Optional[str] = None,
+    final_model: Optional[Dict[str, Any]] = None,  # DALTON-HOOK(subagent-actual-model)
+    final_model_key: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
     conn=None,
 ) -> Dict[str, Any]:
     """Exactly one CAS from in_progress to terminal.
@@ -643,11 +645,45 @@ async def finalize_task_run(
     if status not in TERMINAL_STATUSES:
         raise ValueError(f"finalize_task_run: {status!r} is not a terminal status")
 
+    # DALTON-HOOK(subagent-actual-model): persist confirmed final executed model
+    # onto separate replay_facts fields without overwriting admission's `model`
+    # or `actual_model_key` (resume route verification depends on them).
+    model_facts_patch: Dict[str, Any] = {}
+    if (
+        isinstance(final_model, dict)
+        and isinstance(final_model.get("id"), str)
+        and final_model["id"].strip()
+    ):
+        fid = final_model["id"].strip()
+        cleaned: Dict[str, Any] = {"id": fid}
+        for field in ("provider", "effort", "display_name"):
+            val = final_model.get(field)
+            if isinstance(val, str) and val.strip():
+                cleaned[field] = val.strip()
+        model_facts_patch["final_model"] = cleaned
+        model_facts_patch["final_model_key"] = fid
+    if isinstance(final_model_key, str) and final_model_key.strip():
+        model_facts_patch["final_model_key"] = final_model_key.strip()
+
+    replay_facts_sql = ""
+    params: list[Any] = [
+        status,
+        status,
+        SafeJson(failure) if failure is not None else None,
+        final_checkpoint_id,
+    ]
+    if model_facts_patch:
+        replay_facts_sql = (
+            ",\n                        replay_facts = COALESCE(replay_facts, '{}'::jsonb) || %s::jsonb"
+        )
+        params.append(SafeJson(model_facts_patch))
+    params.append(task_run_id)
+
     async with _ledger_connection(conn) as conn:
         async with conn.transaction():
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
-                    """
+                    f"""
                     UPDATE subagent_runs
                     SET status = CASE
                             WHEN cancel_requested_at IS NOT NULL THEN 'cancelled'
@@ -662,20 +698,14 @@ async def finalize_task_run(
                         -- and the stop it names is the run's.
                         failure = COALESCE(failure, %s::jsonb),
                         final_checkpoint_id = COALESCE(%s, final_checkpoint_id),
-                        finalized_at = NOW()
+                        finalized_at = NOW(){replay_facts_sql}
                         -- usage_settled_at is deliberately not stamped here:
                         -- terminating is not being billed. See "Terminal vs
                         -- billing-settled" in the module docstring.
                     WHERE task_run_id = %s AND status = 'in_progress'
                     RETURNING *
                     """,
-                    (
-                        status,
-                        status,
-                        SafeJson(failure) if failure is not None else None,
-                        final_checkpoint_id,
-                        task_run_id,
-                    ),
+                    tuple(params),
                 )
                 run_row = await cur.fetchone()
             if run_row is not None:
@@ -1168,7 +1198,9 @@ async def get_latest_run_details(
                            AS last_activity_at,
                        r.started_at,
                        r.finalized_at,
-                       r.replay_facts -> 'model' AS model
+                       r.replay_facts -> 'model' AS model,
+                       r.replay_facts ->> 'final_model_key' AS final_model_key,
+                       r.replay_facts -> 'final_model' AS final_model
                 FROM subagent_tasks t
                 JOIN subagent_runs r ON r.task_run_id = t.latest_run_id
                 WHERE t.thread_id = %s AND t.task_id = ANY(%s)
@@ -1186,6 +1218,9 @@ async def get_latest_run_details(
                     "started_at": r["started_at"],
                     "finalized_at": r["finalized_at"],
                     "model": r["model"],
+                    # DALTON-HOOK(subagent-actual-model): pass confirmed final executed model.
+                    "final_model_key": r.get("final_model_key"),
+                    "final_model": r.get("final_model"),
                 }
                 for r in rows
             }
@@ -1216,7 +1251,9 @@ async def get_task_run_telemetry(
                        task_id,
                        started_at,
                        finalized_at,
-                       replay_facts -> 'model' AS model
+                       replay_facts -> 'model' AS model,
+                       replay_facts ->> 'final_model_key' AS final_model_key,
+                       replay_facts -> 'final_model' AS final_model
                 FROM subagent_runs
                 WHERE thread_id = %s AND task_run_id = ANY(%s)
                 """,
@@ -1229,6 +1266,9 @@ async def get_task_run_telemetry(
                     "started_at": r["started_at"],
                     "finalized_at": r["finalized_at"],
                     "model": r["model"],
+                    # DALTON-HOOK(subagent-actual-model): pass confirmed final executed model.
+                    "final_model_key": r.get("final_model_key"),
+                    "final_model": r.get("final_model"),
                 }
                 for r in rows
             }

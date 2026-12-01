@@ -8,11 +8,18 @@ parses, and carries the feed vocabulary the agent needs.
 
 import re
 
+import pytest  # DALTON-HOOK(skills-registry): fixture import
 import yaml
 
 from ptc_agent.agent.prompts import get_loader
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+
+
+@pytest.fixture(autouse=True)
+def _enable_upstream_research_skills(monkeypatch):
+    # DALTON-HOOK(skills-registry): exercise upstream market-watch SKILL.md with capability enabled
+    monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
 
 
 def test_system_prompt_never_renders_the_market_watch_section():

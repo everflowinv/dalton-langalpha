@@ -257,7 +257,9 @@ describe('useCapabilities build-time initial state and server authority', () => 
     }
     expect(mod.CAPABILITY_IDS).toContain('problem_reports');
     expect(mod.EVERFLOW_DEFAULT_CAPABILITIES).not.toContain('problem_reports');
-    expect(mod.CORE_DEFAULT_CAPABILITIES).toEqual(['company_wiki']);
+    expect(mod.CAPABILITY_IDS).toContain('upstream_research_skills');
+    expect(mod.EVERFLOW_DEFAULT_CAPABILITIES).not.toContain('upstream_research_skills');
+    expect(mod.CORE_DEFAULT_CAPABILITIES).toEqual(['company_wiki', 'upstream_research_skills']);
     expect(
       mod.hasRequiredCapability(new Set(['company_wiki']), ['company_wiki', 'sales_notes']),
     ).toBe(true);

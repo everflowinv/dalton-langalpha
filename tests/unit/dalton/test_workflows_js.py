@@ -352,15 +352,24 @@ class ScriptedHost:
                         for n in range(1, 10)
                     ],
                 }
-            if "files" not in result:
-                review_files = [
-                    "./drafts/2026-10-23-initial-coverage.md",
-                    "./research/2026-10-23-ic/questions.md",
-                    "./research/2026-10-23-ic/underwriting-summary.md",
-                ]
-                review_draft = opts.get("reviewDraft")
-                if isinstance(review_draft, str) and review_draft not in review_files:
-                    review_files.append(review_draft)
+            if "files" not in result or (
+                label not in self.by_label and result.get("files") == OUT["files"]
+            ):
+                m_files = re.search(
+                    r"(?:必须声明实际检查的全部文件|固定返回)\s*`(\[[^\]]*\])`",
+                    prompt,
+                )
+                if m_files:
+                    review_files = json.loads(m_files.group(1))
+                else:
+                    review_files = [
+                        "./drafts/2026-10-23-initial-coverage.md",
+                        "./research/2026-10-23-ic/questions.md",
+                        "./research/2026-10-23-ic/underwriting-summary.md",
+                    ]
+                    review_draft = opts.get("reviewDraft")
+                    if isinstance(review_draft, str) and review_draft not in review_files:
+                        review_files.append(review_draft)
                 result = {**result, "files": review_files}
         return result
 
@@ -440,15 +449,20 @@ async def test_revise_verdict_triggers_revision_and_re_review() -> None:
 async def test_two_revise_rounds_then_still_revise_reports_incomplete() -> None:
     revise = {"verdict": "revise", "summary": "仍有 P0", "must_fix": ["x"]}
     host = ScriptedHost(
-        by_label={"审稿": revise, "复审 1": revise}
+        by_label={"审稿": revise, "复审 1": revise, "复审 2": revise}
     )
     result = await _run("initial-coverage", IC_PARAMS, host)
 
     assert result["ok"] is False
-    assert result["revise_rounds"] == 1
-    assert any("审稿未最终通过" in item for item in result["incomplete"])
+    assert result["handoff_to_pm"] is True
+    assert result["do_not_resume"] is True
+    assert result["revise_rounds"] == 2
+    assert result["review_rounds"] == 3
+    assert result["review_open_items"] == "./research/2026-10-23-ic/review-open-items.md"
+    assert any("不要再续跑" in item and "向用户报告剩余问题" in item for item in result["incomplete"])
     assert host.labels().count("修订 1") == 1
-    assert host.labels().count("修订 2") == 0
+    assert host.labels().count("修订 2") == 1
+    assert host.labels().count("审稿未决清单") == 1
 
 
 @pytest.mark.asyncio
@@ -645,6 +659,7 @@ async def test_rereview_block_after_revision_reports_incomplete() -> None:
     result = await _run("initial-coverage", IC_PARAMS, host)
 
     assert result["ok"] is False
+    assert "修订引入事实错误" in result["blocked"]
     assert any(item.startswith("复审 block") for item in result["incomplete"])
     assert "修订 1" in host.labels()
 
@@ -1015,9 +1030,9 @@ async def test_revision_without_valid_hash_stops_without_falling_back() -> None:
 
 @pytest.mark.asyncio
 async def test_second_revision_round_uses_the_first_rounds_hash() -> None:
-    """Single revision round + round-2 language review: revision 1 verifies
-    lang1's hash, re-review 1 verifies revision 1's hash, and final review
-    verifies lang2's hash (with no second revision round)."""
+    """Single revision round with pre-re-review round-2 polish: revision 1 verifies
+    lang1's hash, lang2 polishes revision 1's draft before re-review 1, and
+    re-review 1 verifies lang2's hash directly without a 3rd review (终稿审稿)."""
     lang1_hash = "d" * 64
     round1_hash = "b" * 64
     round2_hash = "c" * 64
@@ -1038,29 +1053,32 @@ async def test_second_revision_round_uses_the_first_rounds_hash() -> None:
                 "summary": "r1",
                 "sha256": round1_hash,
             },
-            "复审 1": {"verdict": "pass", "summary": "ok", "must_fix": [], "draft_sha256": round1_hash},
             "语言审查 2": {
                 "files": ["drafts/2026-10-23-initial-coverage.md"],
                 "summary": "l2",
                 "sha256": round2_hash,
             },
-            "终稿审稿": {"verdict": "pass", "summary": "ok", "must_fix": [], "draft_sha256": round2_hash},
+            "复审 1": {"verdict": "pass", "summary": "ok", "must_fix": [], "draft_sha256": round2_hash},
         }
     )
     result = await _run("initial-coverage", IC_PARAMS, host)
 
-    round1_prompt = host.prompts[host.labels().index("修订 1")]
+    labels = host.labels()
+    round1_prompt = host.prompts[labels.index("修订 1")]
     assert lang1_hash in round1_prompt, "round 1 must verify lang1's hash"
     assert round1_hash not in round1_prompt
-    rereview1_prompt = host.prompts[host.labels().index("复审 1")]
-    assert round1_hash in rereview1_prompt, "the re-review judges the current draft"
-    final_review_prompt = host.prompts[host.labels().index("终稿审稿")]
-    assert round2_hash in final_review_prompt, "final review judges the lang2 draft"
-    assert "修订 2" not in host.labels()
+    lang2_prompt = host.prompts[labels.index("语言审查 2")]
+    assert round1_hash in lang2_prompt, "lang2 polishes revision 1's draft"
+    assert labels.index("修订 1") < labels.index("语言审查 2") < labels.index("复审 1")
+    rereview1_prompt = host.prompts[labels.index("复审 1")]
+    assert round2_hash in rereview1_prompt, "re-review 1 judges the polished draft"
+    assert "终稿审稿" not in labels
+    assert "修订 2" not in labels
+    assert result["review_rounds"] == 2
     assert result["revise_rounds"] == 1
-    draft_prompt = host.prompts[host.labels().index("初筛成稿")]
-    notes_prompt = host.prompts[host.labels().index("笔记语言审查")]
-    verify_prompt = host.prompts[host.labels().index("产物核验")]
+    draft_prompt = host.prompts[labels.index("初筛成稿")]
+    notes_prompt = host.prompts[labels.index("笔记语言审查")]
+    verify_prompt = host.prompts[labels.index("产物核验")]
     assert "research/2026-10-23-ic/questions.md" in draft_prompt
     assert "research/2026-10-23-ic/questions.md" in notes_prompt
     assert "research/2026-10-23-ic/questions.md" in verify_prompt
@@ -1411,17 +1429,16 @@ def _fc_host(tmp_path: Path, **kw: Any) -> DiskHost:
 
 @pytest.mark.asyncio
 async def test_full_model_revision_saves_v02_and_ends_there(tmp_path: Path) -> None:
-    """One revision round only: shared reviseModelForReport saves v02, the re-review
-    passes, the final language round edits the draft and the final re-review
-    re-binds the hash — the run ends on v02 in the return value and evidence list;
-    no v03 round is dispatched."""
+    """One revision round only: shared reviseModelForReport saves v02, round-2
+    language polish runs before re-review 1 so re-review 1 passes on the final
+    polished hash without spending a 3rd review — the run ends on v02 in the
+    return value and evidence list; no v03 round is dispatched."""
     host = _fc_host(
         tmp_path,
         by_label={
             "独立审稿": REVISE,
-            "复审 1": PASS,
             "语言审查 2": {**OUT, "sha256": "c" * 64},
-            "终稿审稿": PASS,
+            "复审 1": PASS,
         },
         revise_modes={"修订 1": "save"},
     )
@@ -1433,7 +1450,9 @@ async def test_full_model_revision_saves_v02_and_ends_there(tmp_path: Path) -> N
     assert "model/META-model-v02.xlsx" in host.prompts[labels.index("修订 1")]
     assert "model/META-model-v02.xlsx" in host.prompts[labels.index("复审 1")]
     assert "修订 2" not in labels and "复审 2" not in labels, "one revision round only"
-    assert labels.index("终稿审稿") > labels.index("语言审查 2"), "final review follows round 2"
+    assert labels.index("修订 1") < labels.index("语言审查 2") < labels.index("复审 1")
+    assert "c" * 64 in host.prompts[labels.index("复审 1")], "re-review 1 binds the polished hash"
+    assert "终稿审稿" not in labels
     final = "model/META-model-v02.xlsx"
     assert result["model"] == final
     assert result["model_status"] == "pass"
@@ -1441,22 +1460,33 @@ async def test_full_model_revision_saves_v02_and_ends_there(tmp_path: Path) -> N
     assert _contract_verify_done_cmd("full-coverage")
     assert _evidence_models(host) == [final]
     assert result["ok"] is True, result["incomplete"]
+    assert result["review_rounds"] == 2
     assert result["revise_rounds"] == 1
     assert result["language_done"] is True
 
 
 @pytest.mark.asyncio
-async def test_full_rereview_still_revise_has_no_second_round(tmp_path: Path) -> None:
-    """The re-review after the single revision round still says revise: the
-    run ends incomplete with 审稿未最终通过 — no second revision dispatch."""
-    host = _fc_host(tmp_path, by_label={"独立审稿": REVISE, "复审 1": REVISE},
-                    revise_modes={"修订 1": "keep"})
+async def test_full_rereview_still_revise_runs_second_round_and_hands_off_at_three(tmp_path: Path) -> None:
+    """When 复审 1 still says revise, full-coverage runs a second revision round in the
+    same run; if 复审 2 (3rd review) still says revise, it writes review-open-items.md
+    and ends with PM handoff."""
+    host = _fc_host(
+        tmp_path,
+        by_label={"独立审稿": REVISE, "复审 1": REVISE, "复审 2": REVISE},
+        revise_modes={"修订 1": "keep", "修订 2": "keep"},
+    )
     result = await _run("full-coverage", FC_PARAMS, host)
 
     assert result["ok"] is False
-    assert result["revise_rounds"] == 1
-    assert "修订 2" not in host.labels()
-    assert result["tracking"]["reason"] == "审稿未最终通过"
+    assert result["handoff_to_pm"] is True
+    assert result["do_not_resume"] is True
+    assert result["revise_rounds"] == 2
+    assert result["review_rounds"] == 3
+    assert result["review_open_items"] == "./research/2026-10-23-fc/review-open-items.md"
+    assert "修订 2" in host.labels()
+    assert "审稿未决清单" in host.labels()
+    assert result["tracking"]["skipped"] is True
+    assert "交 PM" in result["tracking"]["reason"]
 
 
 @pytest.mark.asyncio
@@ -1720,9 +1750,10 @@ async def test_initial_review_never_passes_skips_tracking() -> None:
     result = await _run("initial-coverage", IC_PARAMS, host)
 
     assert result["ok"] is False
+    assert result["handoff_to_pm"] is True
     assert result["tracking"]["ok"] is False
     assert result["tracking"]["skipped"] is True
-    assert result["tracking"]["reason"] == "审稿未最终通过"
+    assert "交 PM" in result["tracking"]["reason"]
     assert "action" not in result["tracking"]
     assert not any("初筛完成" in m for m in host.logs), host.logs
 
@@ -1872,17 +1903,18 @@ async def test_first_review_pass_still_runs_round2_and_final_review() -> None:
 
 
 @pytest.mark.asyncio
-async def test_notes_get_two_rounds_after_the_loop_before_the_draft_round2() -> None:
-    """The write-once notes (background/lenses/branches/bullbear-quick) get
-    their own two-round batch after the revise loop and before the draft's
-    round 2; the batch names each note and excludes machine outputs."""
+async def test_notes_get_two_rounds_after_final_review_before_deliverables_check() -> None:
+    """In initial-coverage, the notes two-round batch runs after the final
+    review/revision path (so questions.md cannot be rewritten afterwards) and
+    before 产物核验; the batch names each note and excludes machine outputs."""
     host = ScriptedHost(by_label={"审稿": {"verdict": "pass", "summary": "ok", "must_fix": []}})
     result = await _run("initial-coverage", IC_PARAMS, host)
 
     labels = host.labels()
     idx = labels.index("笔记语言审查")
     assert idx > labels.index("审稿")
-    assert idx < labels.index("语言审查 2"), "notes batch precedes the draft's round 2"
+    assert idx > labels.index("语言审查 2"), "notes batch runs after post-pass lang2/final-review"
+    assert idx < labels.index("产物核验"), "notes batch precedes deliverables hash check"
     prompt = host.prompts[idx]
     assert "check_language" in prompt and "round=1" in prompt and "round=2" in prompt
     for note in (
@@ -1891,6 +1923,7 @@ async def test_notes_get_two_rounds_after_the_loop_before_the_draft_round2() -> 
         "industry.md",
         "valuation.md",
         "bullbear-quick.md",
+        "questions.md",
     ):
         assert note in prompt, note
     # Machine outputs are not listed for review; the exclusion sentence stands.
@@ -2704,7 +2737,8 @@ async def test_initial_coverage_pauses_before_final_review_when_revision_request
     assert "版本 1" in mismatch_paused["blocked"] and "版本 2" in mismatch_paused["blocked"]
     assert "终稿审稿" not in version_mismatch_host.labels()
 
-    # 5) When finalDraftVersion (2) == summary first-line version (2), runs 终稿审稿 and completes
+    # 5) When finalDraftVersion (2) == summary first-line version (2), completes
+    #    after 赔率摘要复核 without spending an extra 终稿审稿 (语言审查 2 ran before 复审 1)
     rewritten_host = ScriptedHost(
         by_label={
             "审稿": {"verdict": "revise", "summary": "下调倍数假设", "must_fix": ["下调 Bull 倍数"]},
@@ -2721,13 +2755,14 @@ async def test_initial_coverage_pauses_before_final_review_when_revision_request
                 "exists": True,
                 "first_line": "已保存 thesis 版本 2",
             },
-            "终稿审稿": {"verdict": "pass", "summary": "数字一致", "must_fix": []},
         }
     )
     completed = await _run("initial-coverage", IC_PARAMS, rewritten_host)
     assert completed["ok"] is True, completed["incomplete"]
+    assert completed["review_rounds"] == 2
     labels = rewritten_host.labels()
-    assert labels.index("修订 1") < labels.index("复审 1") < labels.index("赔率摘要复核") < labels.index("终稿审稿")
+    assert labels.index("修订 1") < labels.index("语言审查 2") < labels.index("复审 1") < labels.index("赔率摘要复核")
+    assert "终稿审稿" not in labels
 
 
 @pytest.mark.asyncio
@@ -2779,10 +2814,10 @@ async def test_initial_coverage_legacy_in_flight_run_skips_pre_draft_pause_and_r
     assert any("产物核验返回无效条目" in item for item in bogus_res["incomplete"])
 
 @pytest.mark.asyncio
-async def test_initial_coverage_writer_must_declare_the_payoff_summary() -> None:
-    """The writer reads underwriting-summary.md, so its `files` must name it: the
-    journal only re-runs a dispatch when a declared file changes. A writer that
-    leaves it out is not accepted, and nothing after drafting runs."""
+async def test_initial_coverage_writer_does_not_bind_payoff_summary_in_files() -> None:
+    """初筛成稿 must NOT require underwriting-summary.md in `files`, so updating the
+    payoff summary version does not invalidate the initial draft cache; 修订 handles
+    syncing new payoff numbers into the draft."""
     uw_path = "./research/2026-10-23-ic/underwriting-summary.md"
     host = ScriptedHost(
         by_label={
@@ -2793,17 +2828,24 @@ async def test_initial_coverage_writer_must_declare_the_payoff_summary() -> None
             },
             "初筛成稿": {
                 "_strict_files": True,
-                "files": ["./drafts/2026-10-23-initial-coverage.md"],
+                "files": [
+                    "./drafts/2026-10-23-initial-coverage.md",
+                    "./research/2026-10-23-ic/questions.md",
+                ],
                 "summary": "成稿",
                 "sha256": "a" * 64,
                 "underwriting_version": 1,
             },
+            "审稿": {"verdict": "pass", "summary": "ok", "must_fix": []},
         }
     )
     out = await _run("initial-coverage", IC_PARAMS, host)
-    assert out["ok"] is False
-    assert "初筛成稿" in host.labels()
-    assert "审稿" not in host.labels()
+    assert out["ok"] is True, out["incomplete"]
+    labels = host.labels()
+    assert "初筛成稿" in labels
+    assert "审稿" in labels
+    draft_prompt = host.prompts[labels.index("初筛成稿")]
+    assert "不声明" in draft_prompt and "underwriting-summary.md" in draft_prompt
 
 
 @pytest.mark.asyncio
@@ -2979,4 +3021,451 @@ async def test_full_existing_draft_with_stale_model_updates_affected_sections(
     labels_b = host_b.labels()
     assert "成稿" in labels_b, "stale model sha256 in existing memo must trigger update"
     assert "更新受影响的预测、估值、表格与全部 model: 引用" in host_b.prompts[labels_b.index("成稿")]
+
+
+# ------------------------------------------------- lane 153: shared review-loop controls & PM handoff
+
+_DEEP_NO_MODEL_PARAMS: dict[str, Any] = {
+    "ticker": "META",
+    "quarter": "FY26Q3",
+    "workspace_dir": ".",
+    "release_date": "2026-10-28",
+    "model_path": None,
+    "preview_predictions": None,
+}
+_BULLBEAR_PARAMS: dict[str, Any] = {
+    "ticker": "META",
+    "company": "Meta Platforms",
+    "workspace_dir": ".",
+    "as_of": "2026-10-23",
+}
+
+_REVIEW_LOOP_SPECS = [
+    (
+        "initial-coverage",
+        IC_PARAMS,
+        "审稿",
+        "复审 1",
+        "复审 2",
+        "./drafts/2026-10-23-initial-coverage.md",
+        "./research/2026-10-23-ic/review-open-items.md",
+        False,
+    ),
+    (
+        "earnings-deep-update",
+        _DEEP_NO_MODEL_PARAMS,
+        "审稿",
+        "复审 1",
+        "复审 2",
+        "./drafts/2026-10-28-deep-FY26Q3.md",
+        "./research/2026-10-28-deep-FY26Q3/review-open-items.md",
+        False,
+    ),
+    (
+        "full-coverage",
+        FC_PARAMS,
+        "独立审稿",
+        "复审 1",
+        "复审 2",
+        "./drafts/2026-10-23-memo.md",
+        "./research/2026-10-23-fc/review-open-items.md",
+        True,
+    ),
+    (
+        "bullbear-doc",
+        _BULLBEAR_PARAMS,
+        "META 审稿",
+        "META 复审 1",
+        "META 复审 2",
+        "./drafts/2026-10-23-bullbear.md",
+        "./research/2026-10-23-bullbear/review-open-items.md",
+        False,
+    ),
+    (
+        "topic-research",
+        TOPIC_PARAMS,
+        "独立审稿",
+        "复审 1",
+        "复审 2",
+        "./drafts/2026-10-23-topic-ai-capex.md",
+        "./research/2026-10-23-topic-ai-capex/review-open-items.md",
+        False,
+    ),
+]
+
+
+def _make_review_loop_host(
+    tmp_path: Path, workflow: str, needs_fc_host: bool, by_label: dict[str, Any]
+) -> ScriptedHost:
+    if needs_fc_host:
+        ws = tmp_path / f"{workflow}_ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        return _fc_host(ws, by_label=by_label, revise_modes={"修订 1": "keep", "修订 2": "keep"})
+    return ScriptedHost(by_label=by_label)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow", "params", "r1_label", "r2_label", "r3_label", "draft_path", "open_items_path", "needs_fc_host"),
+    _REVIEW_LOOP_SPECS,
+    ids=[spec[0] for spec in _REVIEW_LOOP_SPECS],
+)
+async def test_review_loop_three_revise_rounds_hands_off_to_pm(
+    tmp_path: Path,
+    workflow: str,
+    params: dict[str, Any],
+    r1_label: str,
+    r2_label: str,
+    r3_label: str,
+    draft_path: str,
+    open_items_path: str,
+    needs_fc_host: bool,
+) -> None:
+    """Across all 5 review-loop workflows, 3 consecutive revise rounds write
+    review-open-items.md from round 3's must_fix and end with PM handoff."""
+    by_label = {
+        r1_label: {"verdict": "revise", "summary": "r1", "must_fix": ["首轮项 A"]},
+        r2_label: {"verdict": "revise", "summary": "r2", "must_fix": ["次轮项 B"]},
+        r3_label: {
+            "verdict": "revise",
+            "summary": "r3 仍未过",
+            "must_fix": ["终轮未决项 1", "终轮未决项 2"],
+        },
+    }
+    host = _make_review_loop_host(tmp_path, workflow, needs_fc_host, by_label)
+    res = await _run(workflow, params, host)
+
+    assert res["ok"] is False
+    assert res["handoff_to_pm"] is True
+    assert res["do_not_resume"] is True
+    assert res["review_rounds"] == 3
+    assert res["revise_rounds"] == 2
+    assert res["review_open_items"] == open_items_path
+    assert res["open_items"] == ["终轮未决项 1", "终轮未决项 2"]
+    assert "不要再续跑" in res["pm_instruction"]
+    assert "向用户报告剩余问题" in res["pm_instruction"]
+    assert "resume_hint" not in res
+    labels = host.labels()
+    assert labels.index("语言审查 2") < labels.index(r3_label)
+    assert "审稿未决清单" in labels
+    open_prompt = host.prompts[labels.index("审稿未决清单")]
+    assert open_items_path in open_prompt
+    assert "终轮未决项 1" in open_prompt and "终轮未决项 2" in open_prompt
+    assert "一次列全所有 must_fix" in host.prompts[labels.index(r1_label)]
+    assert "只核对上一轮 must_fix 是否全部解决" in host.prompts[labels.index(r2_label)]
+    assert "笔记语言审查" not in labels
+    assert "产物核验" not in labels
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow", "params", "r1_label", "r2_label", "r3_label", "draft_path", "_open_items_path", "needs_fc_host"),
+    _REVIEW_LOOP_SPECS,
+    ids=[spec[0] for spec in _REVIEW_LOOP_SPECS],
+)
+async def test_review_loop_lang2_before_round3_pass_no_fourth_review(
+    tmp_path: Path,
+    workflow: str,
+    params: dict[str, Any],
+    r1_label: str,
+    r2_label: str,
+    r3_label: str,
+    draft_path: str,
+    _open_items_path: str,
+    needs_fc_host: bool,
+) -> None:
+    """Across all 5 review-loop workflows, 语言审查 2 runs BEFORE the 3rd (last)
+    review round; even when 语言审查 2 edits the draft, round-3 pass binds directly
+    to the polished draft hash and never triggers a 4th review (终稿审稿)."""
+    lang2_sha = "9" * 64
+    by_label = {
+        r1_label: {"verdict": "revise", "summary": "需修订", "must_fix": ["补强核心论证"]},
+        r2_label: {"verdict": "revise", "summary": "仍有细节", "must_fix": ["核对关键口径"]},
+        "语言审查 2": {"files": [draft_path], "summary": "语言润色改动", "sha256": lang2_sha},
+        r3_label: {"verdict": "pass", "summary": "通过", "must_fix": []},
+    }
+    host = _make_review_loop_host(tmp_path, workflow, needs_fc_host, by_label)
+    res = await _run(workflow, params, host)
+
+    assert res["ok"] is True, res["incomplete"]
+    assert res["review_rounds"] == 3
+    assert res["revise_rounds"] == 2
+    labels = host.labels()
+    lang2_positions = [i for i, lbl in enumerate(labels) if lbl == "语言审查 2"]
+    assert lang2_positions, "语言审查 2 must run before re-review"
+    assert lang2_positions[0] < labels.index(r2_label) < lang2_positions[-1] < labels.index(r3_label)
+    assert "终稿审稿" not in labels, "round-3 pass after 语言审查 2 must not trigger a 4th review"
+    assert lang2_sha in host.prompts[labels.index(r2_label)], "round-2 review must review the lang2 draft hash"
+    assert lang2_sha in host.prompts[labels.index(r3_label)], "round-3 review must review the lang2 draft hash"
+    notes_prompt = host.prompts[labels.index("笔记语言审查")]
+    assert "明确排除报告正文" in notes_prompt
+    assert draft_path in notes_prompt
+    assert "正文只由送审前的正文语言步骤修改" in notes_prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow", "params", "r1_label", "r2_label", "_r3_label", "draft_path", "_open_items_path", "needs_fc_host"),
+    _REVIEW_LOOP_SPECS,
+    ids=[spec[0] for spec in _REVIEW_LOOP_SPECS],
+)
+async def test_review_loop_revise_then_pass_runs_lang2_before_rereview_no_extra_review(
+    tmp_path: Path,
+    workflow: str,
+    params: dict[str, Any],
+    r1_label: str,
+    r2_label: str,
+    _r3_label: str,
+    draft_path: str,
+    _open_items_path: str,
+    needs_fc_host: bool,
+) -> None:
+    """When initial review says revise, 语言审查 2 completes BEFORE 复审 1 so
+    a pass on 复审 1 finishes in 2 reviews total without spending a 3rd review."""
+    lang2_sha = "8" * 64
+    by_label = {
+        r1_label: {"verdict": "revise", "summary": "需修订", "must_fix": ["补强论据"]},
+        "语言审查 2": {"files": [draft_path], "summary": "润色", "sha256": lang2_sha},
+        r2_label: {"verdict": "pass", "summary": "通过", "must_fix": []},
+    }
+    host = _make_review_loop_host(tmp_path, workflow, needs_fc_host, by_label)
+    res = await _run(workflow, params, host)
+
+    assert res["ok"] is True, res["incomplete"]
+    assert res["review_rounds"] == 2
+    assert res["revise_rounds"] == 1
+    labels = host.labels()
+    assert labels.index("语言审查 2") < labels.index(r2_label)
+    assert lang2_sha in host.prompts[labels.index(r2_label)]
+    assert "终稿审稿" not in labels
+    notes_prompt = host.prompts[labels.index("笔记语言审查")]
+    assert "明确排除报告正文" in notes_prompt and draft_path in notes_prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow", "params", "r1_label", "r2_label", "_r3_label", "draft_path", "open_items_path", "needs_fc_host"),
+    _REVIEW_LOOP_SPECS,
+    ids=[spec[0] for spec in _REVIEW_LOOP_SPECS],
+)
+async def test_review_loop_initial_pass_lang2_edit_revise_enters_revision_branch(
+    tmp_path: Path,
+    workflow: str,
+    params: dict[str, Any],
+    r1_label: str,
+    r2_label: str,
+    _r3_label: str,
+    draft_path: str,
+    open_items_path: str,
+    needs_fc_host: bool,
+) -> None:
+    """When initial review passes directly, post-pass 语言审查 2 edits the draft,
+    and the 2nd review (终稿审稿) returns revise, the workflow enters the normal
+    revision branch instead of exiting or handing off early — passing on review 3
+    or handing off to PM only when review 3 still fails."""
+    polished_sha = "7" * 64
+
+    # Case A: review 2 (终稿审稿) -> revise -> 修订 1 -> 语言审查 2 -> 复审 1 (review 3) -> pass
+    by_label_pass = {
+        r1_label: {"verdict": "pass", "summary": "首审通过", "must_fix": []},
+        "语言审查 2": {"files": [draft_path], "summary": "润色改稿", "sha256": polished_sha},
+        "终稿审稿": {"verdict": "revise", "summary": "润色后需补口径", "must_fix": ["恢复原口径"]},
+        r2_label: {"verdict": "pass", "summary": "复审通过", "must_fix": []},
+    }
+    host_pass = _make_review_loop_host(tmp_path / "pass", workflow, needs_fc_host, by_label_pass)
+    res_pass = await _run(workflow, params, host_pass)
+
+    assert res_pass["ok"] is True, res_pass["incomplete"]
+    assert res_pass["review_rounds"] == 3
+    assert res_pass["revise_rounds"] == 1
+    assert "handoff_to_pm" not in res_pass
+    labels_pass = host_pass.labels()
+    assert labels_pass.index("终稿审稿") < labels_pass.index(r2_label)
+    assert any("恢复原口径" in p for p in host_pass.prompts)
+
+    # Case B: review 2 (终稿审稿) -> revise -> 修订 1 -> 语言审查 2 -> 复审 1 (review 3) -> revise -> PM handoff
+    by_label_handoff = {
+        r1_label: {"verdict": "pass", "summary": "首审通过", "must_fix": []},
+        "语言审查 2": {"files": [draft_path], "summary": "润色改稿", "sha256": polished_sha},
+        "终稿审稿": {"verdict": "revise", "summary": "润色后需补口径", "must_fix": ["恢复原口径"]},
+        r2_label: {"verdict": "revise", "summary": "仍未解决", "must_fix": ["剩余口径问题"]},
+    }
+    host_handoff = _make_review_loop_host(tmp_path / "handoff", workflow, needs_fc_host, by_label_handoff)
+    res_handoff = await _run(workflow, params, host_handoff)
+
+    assert res_handoff["ok"] is False
+    assert res_handoff["handoff_to_pm"] is True
+    assert res_handoff["do_not_resume"] is True
+    assert res_handoff["review_rounds"] == 3
+    assert res_handoff["revise_rounds"] == 1
+    assert res_handoff["review_open_items"] == open_items_path
+    assert res_handoff["open_items"] == ["剩余口径问题"]
+
+
+@pytest.mark.asyncio
+async def test_open_items_write_failure_returns_null_path_and_inline_open_items() -> None:
+    """When 审稿未决清单 fails to write, PM handoff omits/nulls review_open_items,
+    does not claim the file was written, and hands back open_items directly."""
+    revise = {
+        "verdict": "revise",
+        "summary": "仍未通过",
+        "must_fix": ["未决问题 1", "未决问题 2"],
+    }
+    host = ScriptedHost(
+        by_label={"审稿": revise, "复审 1": revise, "复审 2": revise},
+        fail_labels={"审稿未决清单"},
+    )
+    res = await _run("initial-coverage", IC_PARAMS, host)
+
+    assert res["ok"] is False
+    assert res["handoff_to_pm"] is True
+    assert res["do_not_resume"] is True
+    assert res["review_open_items"] is None
+    assert res["open_items"] == ["未决问题 1", "未决问题 2"]
+    assert "review-open-items.md" not in res["pm_instruction"]
+    assert "open_items" in res["pm_instruction"]
+    assert "不要再续跑" in res["pm_instruction"]
+
+
+@pytest.mark.asyncio
+async def test_initial_coverage_notes_review_runs_after_post_lang2_revision_before_deliverables() -> None:
+    """When initial-coverage passes review 1, post-pass 语言审查 2 edits the draft,
+    and 终稿审稿 returns revise (triggering 修订 1 which rewrites questions.md),
+    笔记语言审查 MUST run AFTER 修订 1 / 复审 1 pass and BEFORE 产物核验 so
+    questions.md.language.json binds the final questions.md hash."""
+    polished_sha = "7" * 64
+    revised_sha = "8" * 64
+    host = ScriptedHost(
+        by_label={
+            "审稿": {"verdict": "pass", "summary": "首审通过", "must_fix": []},
+            "语言审查 2": {
+                "files": ["./drafts/2026-10-23-initial-coverage.md"],
+                "summary": "润色改稿",
+                "sha256": polished_sha,
+            },
+            "终稿审稿": {
+                "verdict": "revise",
+                "summary": "润色后需同步底稿与正文",
+                "must_fix": ["同步 questions.md 结论"],
+            },
+            "修订 1": {
+                "files": [
+                    "./drafts/2026-10-23-initial-coverage.md",
+                    "./research/2026-10-23-ic/questions.md",
+                    "./research/2026-10-23-ic/underwriting-summary.md",
+                    "./research/2026-10-23-ic/knowledge-proposal.json",
+                ],
+                "summary": "已同步修订正文与 questions.md",
+                "sha256": revised_sha,
+                "needs_reunderwrite": False,
+                "underwriting_version": 1,
+            },
+            "复审 1": {"verdict": "pass", "summary": "第 3 审通过", "must_fix": []},
+        }
+    )
+    res = await _run("initial-coverage", IC_PARAMS, host)
+
+    assert res["ok"] is True, res["incomplete"]
+    assert res["review_rounds"] == 3
+    assert res["revise_rounds"] == 1
+    labels = host.labels()
+    rev1_idx = labels.index("修订 1")
+    rerev1_idx = labels.index("复审 1")
+    notes_idx = labels.index("笔记语言审查")
+    check_idx = labels.index("产物核验")
+    assert rev1_idx < rerev1_idx < notes_idx < check_idx, labels
+    notes_prompt = host.prompts[notes_idx]
+    assert "./research/2026-10-23-ic/questions.md" in notes_prompt
+    assert "明确排除报告正文 ./drafts/2026-10-23-initial-coverage.md" in notes_prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow", "params", "review_label", "draft_path", "required_verify_files", "needs_fc_host"),
+    [
+        (
+            "topic-research",
+            {"topic": "AI capex", "slug": "ai-capex", "workspace_dir": ".", "as_of": "2026-10-23"},
+            "独立审稿",
+            "./drafts/2026-10-23-topic-ai-capex.md",
+            [
+                "./research/2026-10-23-topic-ai-capex/number-audit.md",
+                "./research/2026-10-23-topic-ai-capex/cross-check.md",
+            ],
+            False,
+        ),
+        (
+            "earnings-deep-update",
+            {
+                "ticker": "META",
+                "company": "Meta",
+                "quarter": "FY26Q3",
+                "workspace_dir": ".",
+                "release_date": "2026-10-28",
+            },
+            "审稿",
+            "./drafts/2026-10-28-deep-FY26Q3.md",
+            [
+                "./research/2026-10-28-deep-FY26Q3/reconcile.md",
+                "./research/2026-10-28-deep-FY26Q3/thesis-calibration.md",
+                "./research/2026-10-28-deep-FY26Q3/management-delta.md",
+            ],
+            False,
+        ),
+        (
+            "full-coverage",
+            {"ticker": "META", "company": "Meta", "workspace_dir": ".", "as_of": "2026-10-23"},
+            "独立审稿",
+            "./drafts/2026-10-23-memo.md",
+            [
+                "./research/2026-10-23-fc/questions.md",
+                "./research/2026-10-23-fc/facts.md",
+                "model/META-model-v01.xlsx",
+                "./research/2026-10-23-fc/model_dump/model-check.md",
+            ],
+            True,
+        ),
+        (
+            "bullbear-doc",
+            {"ticker": "META", "company": "Meta", "workspace_dir": ".", "as_of": "2026-10-23"},
+            "META 审稿",
+            "./drafts/2026-10-23-bullbear.md",
+            [
+                "./research/2026-10-23-bullbear/fincheck.md",
+                "./research/2026-10-23-bullbear/consensus.md",
+            ],
+            False,
+        ),
+    ],
+    ids=["topic-research", "earnings-deep-update", "full-coverage", "bullbear-doc"],
+)
+async def test_review_dispatches_declare_and_require_verification_files(
+    tmp_path: Path,
+    workflow: str,
+    params: dict[str, Any],
+    review_label: str,
+    draft_path: str,
+    required_verify_files: list[str],
+    needs_fc_host: bool,
+) -> None:
+    """Every report reviewer declares the verification/input files it reads in
+    its prompt and requires them in result.files so journal replay checks their
+    hashes; omitting those verification files is rejected instead of passing."""
+    by_label = {
+        review_label: {
+            "files": [draft_path],
+            "verdict": "pass",
+            "summary": "只声明正文、漏掉核验文件",
+            "must_fix": [],
+        }
+    }
+    host = _make_review_loop_host(tmp_path, workflow, needs_fc_host, by_label)
+    res = await _run(workflow, params, host)
+
+    labels = host.labels()
+    rev_prompt = host.prompts[labels.index(review_label)]
+    for verify_path in required_verify_files:
+        assert verify_path in rev_prompt, f"{workflow} review prompt missing {verify_path}"
+    assert res["ok"] is False
+    assert any("未完整声明检查文件" in item for item in res["incomplete"]), res["incomplete"]
 

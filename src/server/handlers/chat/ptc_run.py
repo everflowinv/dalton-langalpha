@@ -598,6 +598,8 @@ async def astream_ptc_workflow(
                             setup.agent_config, user_id, request, is_byok=is_byok, thread_id=thread_id,
                             workspace_id=workspace_id, identity=identity, role=route.role, run_metadata=run_metadata,
                             service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
+                            run_id=run_id,  # DALTON-HOOK(budget-gate)
+                            defer_cash_reservation=True,  # DALTON-HOOK(budget-gate)
                         )
 
                 # Persist query start
@@ -756,6 +758,12 @@ async def astream_ptc_workflow(
                     and str(workspace_owner_id) != str(user_id)
                 )
 
+                # DALTON-HOOK(budget-gate): bind unattended cash fallback reservation into START txn so duplicate/failed START never leaks reservations
+                _pending_ucash = getattr(config, "_dalton_unattended_cash_fallback", None)
+                _has_pending_ucash = bool(
+                    isinstance(_pending_ucash, dict) and _pending_ucash.get("pending") is True
+                )
+
                 # DALTON-HOOK(automation-continuation-identity): take over firing inside START txn after FOR UPDATE lock on execution
                 async def _on_start(conn) -> None:
                     if turn_attachments:
@@ -777,6 +785,34 @@ async def astream_ptc_workflow(
                         await mark_execution_subscription_fallback(
                             str(_fb_exec_id), conn=conn
                         )
+                    if _has_pending_ucash:
+                        from fastapi import HTTPException as _HTTPException
+
+                        from src.dalton.llm.unattended_cash_fallback import (
+                            build_cash_budget_exhausted_http_exception,
+                            reserve_unattended_cash_fallback,
+                        )
+
+                        admission = await reserve_unattended_cash_fallback(
+                            subject_id=str(_pending_ucash.get("subject_id") or identity.recorded_as),
+                            user_id=str(_pending_ucash.get("user_id") or user_id),
+                            run_id=run_id,
+                            model_pref=_pending_ucash.get("model_pref"),
+                            conn=conn,
+                        )
+                        if admission.status == "budget_exhausted" and admission.verdict is not None:
+                            raise build_cash_budget_exhausted_http_exception(admission.verdict)
+                        if not admission.admitted or admission.verdict is None:
+                            raise _HTTPException(
+                                status_code=503,
+                                detail={
+                                    "type": "dalton_budget_unavailable",
+                                    "message": admission.message
+                                    or "无人值守现金保底额度预留失败，请稍后重试。",
+                                },
+                            )
+                        _pending_ucash["verdict"] = admission.verdict
+                        _pending_ucash["pending"] = False
                     # DALTON-HOOK(colleague-access): atomically stamp pending_outbound_confirm on workspace before START commits
                     if _is_cross_user_analyst and workspace_id:
                         from src.dalton.colleague_outbound_guard import (
@@ -867,6 +903,7 @@ async def astream_ptc_workflow(
                             turn_attachments
                             or firing
                             or _fb_exec_id
+                            or _has_pending_ucash
                             or _is_cross_user_analyst
                         )
                         else None,
@@ -922,6 +959,40 @@ async def astream_ptc_workflow(
         # Runtime credit gate (None when platform gating is inactive): the
         # run's spend meter, lease, and refresher. Admission above is its
         # seed verdict; the stream wrapper below owns its lifetime.
+        # DALTON-HOOK(budget-gate): seed unattended cash fallback flag/verdict (always bind local lease even when DALTON_BUDGET_GATE is off) and send daily admin notice
+        from src.dalton.budget.gate import local_gate_enabled as _local_gate_enabled_fn
+        from src.dalton.llm.unattended_fallback import is_unattended_turn as _is_unattended_turn_fn
+        from src.dalton.settings import is_unattended_cash_fallback_enabled as _is_ucash_enabled_fn
+
+        _ucash_enabled = _is_ucash_enabled_fn()
+        _is_unattended_for_subagents = _is_unattended_turn_fn(
+            request,
+            run_metadata=run_metadata,
+            from_service=from_server,
+        )
+        _ucash_info = getattr(config, "_dalton_unattended_cash_fallback", None)
+        _ucash_dict = _ucash_info if isinstance(_ucash_info, dict) and _ucash_info else None
+        _fb_meta = (run_metadata or {}).get("subscription_fallback") if isinstance(run_metadata, dict) else None
+        _is_ucash_turn = bool(
+            _ucash_enabled
+            and (
+                _ucash_dict is not None
+                or (isinstance(_fb_meta, dict) and _fb_meta.get("cash_fallback") is True)
+            )
+        )
+        _dormant_ucash_gate = bool(
+            _ucash_enabled
+            and not _is_ucash_turn
+            and _is_unattended_for_subagents
+            and not _local_gate_enabled_fn()
+        )
+        _ucash_gate_kwargs: dict[str, Any] = {}
+        if _is_ucash_turn:
+            _ucash_gate_kwargs["is_unattended_fallback"] = True
+            if _ucash_dict is not None and _ucash_dict.get("verdict") is not None:
+                _ucash_gate_kwargs["initial_verdict"] = _ucash_dict.get("verdict")
+        elif _dormant_ucash_gate:
+            _ucash_gate_kwargs["dormant_until_cash_fallback"] = True
         credit_gate = build_run_credit_gate(
             identity.recorded_as,
             run_id,
@@ -930,7 +1001,29 @@ async def astream_ptc_workflow(
             effective_model,
             is_byok=own_key,
             sender=user_id,
+            **_ucash_gate_kwargs,
         )
+        if _is_ucash_turn:
+            from src.dalton.llm.unattended_cash_fallback import (
+                maybe_send_daily_admin_cash_fallback_notice,
+                resolve_unattended_cash_fallback_model,
+            )
+
+            _ucash_task_label = (
+                str(_fb_meta.get("task_label") or "").strip() or None
+                if isinstance(_fb_meta, dict)
+                else None
+            )
+            asyncio.create_task(
+                maybe_send_daily_admin_cash_fallback_notice(
+                    subject_id=identity.recorded_as,
+                    model_name=effective_model or resolve_unattended_cash_fallback_model(),
+                    task_label=_ucash_task_label,
+                    thread_id=thread_id,
+                    run_id=run_id,
+                ),
+                name=f"ucash-notice-{run_id[:8]}",
+            )
 
         _mark_phase("db_setup")
 
@@ -1394,7 +1487,7 @@ async def astream_ptc_workflow(
             thread_id, meta=prior_thread
         )
 
-        # DALTON-HOOK(quota-exhaustion): forward per-turn channel quota fallback controller for send_message & finalization
+        # DALTON-HOOK(quota-exhaustion): forward per-turn channel quota fallback controller and unattended turn marker for subagents & send_message
         _channel_quota_fallback = getattr(config, "_dalton_channel_quota_fallback", None)
 
         # DALTON-HOOK(colleague-dispatch): stamp turn_admitted_workspace_id and workspace_owner_id in configurable
@@ -1408,6 +1501,7 @@ async def astream_ptc_workflow(
                 if _channel_quota_fallback is not None
                 else {}
             ),
+            **({"dalton_unattended_turn": True} if _is_unattended_for_subagents else {}),
             **({"tail_turn_no_new_work": True} if tail_turn_no_new_work else {}),
             **(
                 {"has_personal_integration_data": True}

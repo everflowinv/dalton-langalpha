@@ -501,7 +501,7 @@ def _collect_dalton_skills_visibility() -> dict[str, dict[str, Any]]:
     disk_skills = sorted(
         p.name for p in DALTON_SKILLS_DIR.iterdir() if p.is_dir() and not p.name.startswith(".")
     )
-    assert len(disk_skills) == 52, f"Expected 52 Dalton skills on disk, got {len(disk_skills)}"
+    assert len(disk_skills) == 61, f"Expected 61 Dalton skills on disk, got {len(disk_skills)}"
     assert sorted(DALTON_SKILL_DEFINITIONS) == disk_skills
 
     enabled_registry = get_skill_registry()
@@ -523,19 +523,23 @@ def _collect_dalton_skills_visibility() -> dict[str, dict[str, Any]]:
 
 
 def _assemble_all_dalton_skills_fulltext() -> str:
-    """Assemble full text of all 52 Dalton skills from repo dirs only (never ~/.ptc-agent)."""
+    """Assemble full text of all 61 Dalton skills from repo dirs only (never ~/.ptc-agent)."""
     disk_skills = sorted(
         p.name for p in DALTON_SKILLS_DIR.iterdir() if p.is_dir() and not p.name.startswith(".")
     )
-    assert len(disk_skills) == 52
+    assert len(disk_skills) == 61
     repo_skill_dirs = [str(DALTON_SKILLS_DIR)]
 
     sections: list[str] = []
     for name in disk_skills:
-        skill_dir = resolve_skill_dir(name, skill_dirs=repo_skill_dirs)
+        skill_dir = resolve_skill_dir(
+            name, skill_dirs=repo_skill_dirs, registry=DALTON_SKILL_DEFINITIONS
+        )
         assert skill_dir is not None, f"Could not resolve skill dir for {name}"
         assert skill_dir.resolve().is_relative_to(DALTON_SKILLS_DIR.resolve())
-        skill_md = load_skill_content(name, skill_dirs=repo_skill_dirs)
+        skill_md = load_skill_content(
+            name, skill_dirs=repo_skill_dirs, registry=DALTON_SKILL_DEFINITIONS
+        )
         assert skill_md is not None, f"Could not load SKILL.md for {name}"
 
         parts = [f"===== SKILL: {name} =====", f"--- FILE: {name}/SKILL.md ---", skill_md]

@@ -186,7 +186,7 @@ ls -la /Volumes/EveSSD/Dalton/backups/pg-base/meta/
 ```
 **预期输出**：`status.json` 中 `last_run_ok` 为 `true`，`latest_full.verified` 为 `true`，且元数据包含 `system_identifier` 与 `manifest_sha256`。
 
-**失败回退**：备份先写入 `/Volumes/EveSSD/Dalton/backups/pg-base/.staging/`，校验失败或中断时脚本自动清理暂存目录，保持已有备份与生产库完好。排查 `~/Library/Logs/dalton-pg-basebackup-detail.log` 修正后重跑即可。
+**失败回退**：备份先写入 `/Volumes/EveSSD/Dalton/backups/pg-base/.staging/`，校验失败或中断时脚本自动清理暂存目录，保持已有备份与生产库完好。排查详细错误日志（默认 `~/Library/Logs/dalton-pg-basebackup-detail.log`，可通过环境变量 `DALTON_PG_BASEBACKUP_DETAIL_LOG` 覆写）修正后重跑即可。
 
 ---
 

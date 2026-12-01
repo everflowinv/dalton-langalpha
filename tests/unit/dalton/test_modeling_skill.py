@@ -130,14 +130,14 @@ def test_dalton_model_registration_core_and_everflow(monkeypatch: pytest.MonkeyP
     from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
     from ptc_agent.agent.middleware.skills import registry as reg_mod
 
-    assert ("dalton-model", "dalton-model", ("dalton-conventions", "research-conventions")) in dr_mod._DALTON_SKILL_SPECS
+    assert ("dalton-model", "dalton-model", ("dalton-conventions",)) in dr_mod._DALTON_SKILL_SPECS
     assert dr_mod.DALTON_SKILL_CAPABILITY_MAP["dalton-model"] is CORE_CAPABILITY
-    assert len(dr_mod._DALTON_SKILL_SPECS) == 52
-    assert len(dr_mod.DALTON_SKILL_DEFINITIONS) == 52
+    assert len(dr_mod._DALTON_SKILL_SPECS) == 61
+    assert len(dr_mod.DALTON_SKILL_DEFINITIONS) == 61
 
     defn = dr_mod.DALTON_SKILL_DEFINITIONS["dalton-model"]
     assert defn.command == "dalton-model"
-    assert defn.requires == ("dalton-conventions", "research-conventions")
+    assert defn.requires == ("dalton-conventions",)
     assert len(defn.description) <= 120
     assert "触发词" not in defn.description
 
@@ -146,7 +146,7 @@ def test_dalton_model_registration_core_and_everflow(monkeypatch: pytest.MonkeyP
         monkeypatch.setenv("APP_ENV", "core" if profile == "core" else "dalton")
         sk = reg_mod.get_skill("dalton-model")
         assert sk is not None, f"get_skill('dalton-model') returned None in profile={profile}"
-        assert sk.requires == ("dalton-conventions", "research-conventions")
+        assert sk.requires == ("dalton-conventions",)
 
 
 @pytest.mark.asyncio

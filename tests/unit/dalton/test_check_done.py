@@ -6314,7 +6314,11 @@ class _FcRunHost:
             m = re.search(r"sha256：([0-9a-f]{64})", prompt)
             if m:
                 self.review_sha = m.group(1)
-            return json.loads(json.dumps(_PASS_VERDICT))
+            verdict = json.loads(json.dumps(_PASS_VERDICT))
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            if m_files:
+                verdict["files"] = json.loads(m_files.group(1))
+            return verdict
         if label.startswith("解析"):
             return {"path": "model/META-model-v01.xlsx", "sha256": _draft_hash(self.files["model/META-model-v01.xlsx"])}
         if label == "知识层修订草案":

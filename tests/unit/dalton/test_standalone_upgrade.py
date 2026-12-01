@@ -204,6 +204,22 @@ if [[ "${{1:-}}" == "compose" ]]; then
       ;;
     exec)
       joined="$*"
+      if [[ "$joined" == *"src.server.ops.drain"* ]]; then
+        if [[ "$joined" == *" status"* ]]; then
+          echo '{{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}}'
+        else
+          echo '{{"draining":true}}'
+        fi
+        exit 0
+      fi
+      if [[ "$joined" == *"DALTON_DRAIN_STOPPED"* ]]; then
+        echo "DALTON_DRAIN_STOPPED"
+        exit 0
+      fi
+      if [[ "$joined" == *"DALTON_DRAIN_RESTARTING"* ]]; then
+        echo "DALTON_DRAIN_RESTARTING"
+        exit 0
+      fi
       if [[ "$joined" == *"pg_stat_activity"* ]]; then
         if [[ "{drain_sleep_s}" != "0.0" && "{drain_sleep_s}" != "0" ]]; then
           sleep {drain_sleep_s}
