@@ -8,13 +8,7 @@ import sys
 
 import pytest
 
-from src.config.env import (
-    BLANK_IS_A_VALUE,
-    RENAMED_SETTINGS,
-    RenamedSettingError,
-    _compat_renamed,
-    _refuse_renamed,
-)
+from src.config import env
 
 TEST_RENAMED = {
     "GINLIX_DATA_TEST_VAR": "LANGALPHA_DATA_TEST_VAR",
@@ -28,8 +22,8 @@ def _clean_env(monkeypatch):
     all_keys = (
         *TEST_RENAMED.keys(),
         *TEST_RENAMED.values(),
-        *RENAMED_SETTINGS.keys(),
-        *RENAMED_SETTINGS.values(),
+        *env.RENAMED_SETTINGS.keys(),
+        *env.RENAMED_SETTINGS.values(),
     )
     for key in all_keys:
         monkeypatch.delenv(key, raising=False)
@@ -44,7 +38,7 @@ def test_former_name_only_maps_to_new_name_and_warns_keys_only(monkeypatch, capl
     monkeypatch.setenv("GINLIX_DATA_TEST_VAR", secret_val)
 
     with caplog.at_level(logging.WARNING, logger="src.config.env"):
-        _compat_renamed(TEST_RENAMED, frozenset())
+        env._compat_renamed(TEST_RENAMED, frozenset())
 
     assert os.environ["LANGALPHA_DATA_TEST_VAR"] == secret_val
     assert len(caplog.records) == 1
@@ -61,7 +55,7 @@ def test_former_and_new_same_value_warns_keys_only_and_continues(monkeypatch, ca
     monkeypatch.setenv("LANGALPHA_DATA_TEST_VAR", secret_val)
 
     with caplog.at_level(logging.WARNING, logger="src.config.env"):
-        _compat_renamed(TEST_RENAMED, frozenset())
+        env._compat_renamed(TEST_RENAMED, frozenset())
 
     assert os.environ["LANGALPHA_DATA_TEST_VAR"] == secret_val
     assert len(caplog.records) == 1
@@ -77,8 +71,8 @@ def test_former_and_new_different_values_raises_without_leaking_values(monkeypat
     monkeypatch.setenv("GINLIX_DATA_TEST_VAR", old_val)
     monkeypatch.setenv("LANGALPHA_DATA_TEST_VAR", new_val)
 
-    with pytest.raises(RenamedSettingError) as exc_info:
-        _compat_renamed(TEST_RENAMED, frozenset())
+    with pytest.raises(env.RenamedSettingError) as exc_info:
+        env._compat_renamed(TEST_RENAMED, frozenset())
 
     err = str(exc_info.value)
     assert "GINLIX_DATA_TEST_VAR" in err
@@ -94,8 +88,8 @@ def test_multiple_former_names_same_target_conflict_raises(monkeypatch):
     monkeypatch.setenv("GINLIX_LOOPBACK_A", val_a)
     monkeypatch.setenv("GINLIX_LOOPBACK_B", val_b)
 
-    with pytest.raises(RenamedSettingError) as exc_info:
-        _compat_renamed(TEST_RENAMED, frozenset())
+    with pytest.raises(env.RenamedSettingError) as exc_info:
+        env._compat_renamed(TEST_RENAMED, frozenset())
 
     err = str(exc_info.value)
     assert "GINLIX_LOOPBACK_B" in err
@@ -109,7 +103,7 @@ def test_blank_is_a_value_maps_empty_string_and_checks_conflicts(monkeypatch, ca
     # Case 1: Only former name set to meaningful empty string -> maps "" to new name, warns keys only
     monkeypatch.setenv("GINLIX_DATA_SEC_ENABLED", "")
     with caplog.at_level(logging.WARNING, logger="src.config.env"):
-        _compat_renamed(RENAMED_SETTINGS, BLANK_IS_A_VALUE)
+        env._compat_renamed(env.RENAMED_SETTINGS, env.BLANK_IS_A_VALUE)
 
     assert "LANGALPHA_DATA_SEC_ENABLED" in os.environ
     assert os.environ["LANGALPHA_DATA_SEC_ENABLED"] == ""
@@ -121,15 +115,15 @@ def test_blank_is_a_value_maps_empty_string_and_checks_conflicts(monkeypatch, ca
     # Case 2: Both former and new set to empty string -> warns and continues
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="src.config.env"):
-        _compat_renamed(RENAMED_SETTINGS, BLANK_IS_A_VALUE)
+        env._compat_renamed(env.RENAMED_SETTINGS, env.BLANK_IS_A_VALUE)
     assert len(caplog.records) == 1
     assert "GINLIX_DATA_SEC_ENABLED" in caplog.records[0].getMessage()
     assert "LANGALPHA_DATA_SEC_ENABLED" in caplog.records[0].getMessage()
 
     # Case 3: Former is empty string, new is "true" -> raises conflict
     monkeypatch.setenv("LANGALPHA_DATA_SEC_ENABLED", "true")
-    with pytest.raises(RenamedSettingError) as exc_info:
-        _compat_renamed(RENAMED_SETTINGS, BLANK_IS_A_VALUE)
+    with pytest.raises(env.RenamedSettingError) as exc_info:
+        env._compat_renamed(env.RENAMED_SETTINGS, env.BLANK_IS_A_VALUE)
     err = str(exc_info.value)
     assert "GINLIX_DATA_SEC_ENABLED" in err
     assert "LANGALPHA_DATA_SEC_ENABLED" in err
@@ -139,8 +133,8 @@ def test_blank_is_a_value_maps_empty_string_and_checks_conflicts(monkeypatch, ca
     # Case 4: Former is "false", new is empty string -> raises conflict
     monkeypatch.setenv("GINLIX_DATA_SEC_ENABLED", "false")
     monkeypatch.setenv("LANGALPHA_DATA_SEC_ENABLED", "")
-    with pytest.raises(RenamedSettingError) as exc_info2:
-        _compat_renamed(RENAMED_SETTINGS, BLANK_IS_A_VALUE)
+    with pytest.raises(env.RenamedSettingError) as exc_info2:
+        env._compat_renamed(env.RENAMED_SETTINGS, env.BLANK_IS_A_VALUE)
     err2 = str(exc_info2.value)
     assert "GINLIX_DATA_SEC_ENABLED" in err2
     assert "LANGALPHA_DATA_SEC_ENABLED" in err2
@@ -157,7 +151,7 @@ def test_fresh_import_reads_legacy_sandbox_url_and_blank_sec_flag():
     child_env = {
         k: v
         for k, v in os.environ.items()
-        if k not in RENAMED_SETTINGS and k not in set(RENAMED_SETTINGS.values())
+        if k not in env.RENAMED_SETTINGS and k not in set(env.RENAMED_SETTINGS.values())
     }
     child_env["EGRESS_RELAY_BASE_URL"] = secret_url
     child_env["GINLIX_DATA_SEC_ENABLED"] = ""
@@ -199,8 +193,8 @@ def test_fresh_import_reads_legacy_sandbox_url_and_blank_sec_flag():
 def test_upstream_refuse_renamed_remains_strict(monkeypatch):
     """Upstream _refuse_renamed keeps its original strict behavior outside the Dalton hook."""
     monkeypatch.setenv("GINLIX_DATA_TEST_VAR", "http://data.example")
-    with pytest.raises(RenamedSettingError, match="GINLIX_DATA_TEST_VAR was renamed to LANGALPHA_DATA_TEST_VAR"):
-        _refuse_renamed(TEST_RENAMED, frozenset())
+    with pytest.raises(env.RenamedSettingError, match="GINLIX_DATA_TEST_VAR was renamed to LANGALPHA_DATA_TEST_VAR"):
+        env._refuse_renamed(TEST_RENAMED, frozenset())
 
 
 def test_core_compose_sandbox_url_falls_back_to_former_name_before_default() -> None:

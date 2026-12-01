@@ -1971,10 +1971,10 @@ stop_backend_drain_via_postgres() {
   out="$(compose_cmd_timeout "$timeout_s" exec -T postgres psql -U "${MIG_DB_USER:-postgres}" -d "${MIG_DB_NAME:-postgres}" -v ON_ERROR_STOP=1 -Atc "$sql" 2>&1)"
   rc=$?
   set -e
-  if [[ "$rc" -eq 0 ]] && printf '%s\n' "$out" | grep -qx 'DALTON_DRAIN_STOPPED'; then
+  if [[ "$rc" -eq 0 ]] && grep -qx 'DALTON_DRAIN_STOPPED' <<<"$out"; then
     return 0
   fi
-  if printf '%s' "$out" | grep -qiE 'relation "dalton_backend_drain" does not exist|42P01'; then
+  if grep -qiE 'relation "dalton_backend_drain" does not exist|42P01' <<<"$out"; then
     return 0
   fi
   printf '%s' "$out"
@@ -1992,7 +1992,7 @@ drain_id_is_active_in_postgres() {
   out="$(compose_cmd_timeout "$timeout_s" exec -T postgres psql -U "${MIG_DB_USER:-postgres}" -d "${MIG_DB_NAME:-postgres}" -v ON_ERROR_STOP=1 -Atc "$sql" 2>/dev/null)"
   rc=$?
   set -e
-  [[ "$rc" -eq 0 ]] && printf '%s\n' "$out" | grep -qx 'DALTON_DRAIN_ACTIVE'
+  [[ "$rc" -eq 0 ]] && grep -qx 'DALTON_DRAIN_ACTIVE' <<<"$out"
 }
 
 mark_backend_drain_restarting() {
@@ -2019,7 +2019,7 @@ mark_backend_drain_restarting() {
   out="$(compose_cmd_timeout "$pg_t" exec -T postgres psql -U "${MIG_DB_USER:-postgres}" -d "${MIG_DB_NAME:-postgres}" -v ON_ERROR_STOP=1 -Atc "$sql" 2>&1)"
   rc=$?
   set -e
-  if [[ "$rc" -eq 0 ]] && printf '%s\n' "$out" | grep -qx 'DALTON_DRAIN_RESTARTING'; then
+  if [[ "$rc" -eq 0 ]] && grep -qx 'DALTON_DRAIN_RESTARTING' <<<"$out"; then
     return 0
   fi
   if [[ -n "$deadline_mono" ]]; then
@@ -2072,7 +2072,7 @@ stop_backend_drain_if_started() {
     stop_out="$(compose_cmd_timeout 10 exec -T backend /app/.venv/bin/python -m src.server.ops.drain "${cli_args[@]}" 2>&1)"
     stop_rc=$?
     set -e
-    if [[ "$stop_rc" -eq 0 ]] && printf '%s' "$stop_out" | grep -q '"draining"'; then
+    if [[ "$stop_rc" -eq 0 ]] && grep -q '"draining"' <<<"$stop_out"; then
       BACKEND_DRAIN_STARTED=0
       ok "Backend drain mode cleared (target=${target}, drain_id=${safe_id:-none}, via=backend_cli)."
       return 0

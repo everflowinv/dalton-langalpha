@@ -348,6 +348,12 @@ def _read_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
     return b"".join(chunks)
 
 
+# DALTON-HOOK(frontmatter-depth): cap YAML container nesting on the iterative
+# event stream ahead of yaml.safe_load so deep nesting is rejected uniformly
+# regardless of the host interpreter's recursion limit or call-stack depth.
+_MAX_FRONTMATTER_DEPTH = 64
+
+
 def _forbid_alias_expansion(content: str) -> None:
     """Reject YAML anchors and aliases in the frontmatter block.
 
@@ -362,6 +368,7 @@ def _forbid_alias_expansion(content: str) -> None:
     match = _FRONTMATTER_RE.match(content)
     if not match:
         return
+    depth = 0  # DALTON-HOOK(frontmatter-depth)
     try:
         for event in yaml.parse(match.group(1)):
             if getattr(event, "anchor", None) is not None:
@@ -369,6 +376,16 @@ def _forbid_alias_expansion(content: str) -> None:
                     "YAML anchors and aliases are not allowed in frontmatter",
                     code="yaml_anchors",
                 )
+            # DALTON-HOOK(frontmatter-depth): reject runaway nesting before safe_load
+            if isinstance(event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+                depth += 1
+                if depth > _MAX_FRONTMATTER_DEPTH:
+                    raise SkillValidationError(
+                        "invalid YAML frontmatter: nesting exceeds maximum depth",
+                        code="bad_frontmatter",
+                    )
+            elif isinstance(event, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+                depth -= 1
     except yaml.YAMLError:
         return  # the downstream parse names the syntax error
 
