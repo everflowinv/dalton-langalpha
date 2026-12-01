@@ -30,6 +30,7 @@ import httpx
 import psycopg
 import pytest
 import pytest_asyncio
+from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 import src.dalton.budget.port as budget_port_mod
@@ -160,7 +161,7 @@ async def test_concurrent_unattended_fallback_acquire_never_exceeds_daily_cap(
     assert all((v.quota or {}).get("type") == "dalton_daily_budget" for v in denied)
 
     async with pool_mod.get_db_connection() as conn:
-        async with conn.cursor() as cur:
+        async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
                 SELECT COUNT(*) AS cnt, COALESCE(SUM(reserved_usd), 0) AS total_reserved
@@ -200,7 +201,7 @@ async def test_duplicate_submission_and_reconcile_charge_strictly_once(
     )
 
     run_ref = str(uuid.uuid4())
-    req_key = f"auto-fire-{uuid.uuid4().hex[:10]}"
+    req_key = str(uuid.uuid4())
 
     # 1) Pre-dispatch synchronous reservation
     verdict = await LOCAL_PORT.acquire(
@@ -208,7 +209,9 @@ async def test_duplicate_submission_and_reconcile_charge_strictly_once(
     )
     assert verdict is not None and verdict.granted is True
 
-    # 2) Persist response with request_key; duplicate submission with same request_key fails unique index
+    # 2) Persist response with UUID request_key (born 'in_progress' per lifecycle guard,
+    #    then transitioned to 'completed' so the thread's in_progress slot is clear);
+    #    duplicate submission with same request_key fails uq_responses_request_key.
     async with pool_mod.get_db_connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
@@ -222,13 +225,21 @@ async def test_duplicate_submission_and_reconcile_charge_strictly_once(
                     request_key,
                     created_at
                 )
-                VALUES (%s, %s, 0, 'completed', %s, %s, NOW())
+                VALUES (%s, %s, 0, 'in_progress', %s, %s, NOW())
                 """,
                 (run_ref, thread_id, user_id, req_key),
             )
+            await cur.execute(
+                """
+                UPDATE conversation_responses
+                SET status = 'completed'
+                WHERE conversation_response_id = %s
+                """,
+                (run_ref,),
+            )
         await conn.commit()
 
-    with pytest.raises(psycopg.errors.UniqueViolation):
+    with pytest.raises(psycopg.errors.UniqueViolation) as exc_info:
         async with pool_mod.get_db_connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
@@ -246,6 +257,7 @@ async def test_duplicate_submission_and_reconcile_charge_strictly_once(
                     """,
                     (str(uuid.uuid4()), thread_id, user_id, req_key),
                 )
+    assert exc_info.value.diag.constraint_name == "uq_responses_request_key"
 
     # 3) Record $0.06 deepseek-flash usage and stamp usage_settled_at
     async with pool_mod.get_db_connection() as conn:
