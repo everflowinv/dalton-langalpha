@@ -170,9 +170,9 @@ phase('审稿')
 const incomplete = []
 const reviewTracker = createReviewTracker()
 const openItemsPath = `${R}/review-open-items.md`
-const runLang2 = async () =>
+const runLang2 = async (sha) =>
   await agent(
-    `对 ${reportPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${reportPath}", round=2)，读 ${reportPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${reportPath}", round=2) 对终稿复核（记录追加在同一 json）。返回 ${reportPath} 最终 sha256。`,
+    `对 ${reportPath}${sha ? `（当前草稿 sha256：${sha}）` : ''} 做第 2 轮语言审查：调用工具 check_language(draft_path="${reportPath}", round=2)，读 ${reportPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${reportPath}", round=2) 对终稿复核（记录追加在同一 json）。返回 ${reportPath} 最终 sha256。`,
     { agentType: 'general-purpose', label: '语言审查 2', phase: '审稿', schema: DRAFT_OUT }
   )
 
@@ -320,8 +320,8 @@ const loop = await runReviewLoop({
   reReviewFailSuffix: '，流程终止',
 })
 if (loop.earlyReturn !== null) return loop.earlyReturn
-const { review, rounds, lang2Done } = loop
-let { finalReview, lang2Sha, reviewPassed } = loop
+const { review, lang2Done } = loop
+let { rounds, finalReview, lang2Sha, reviewPassed } = loop
 currentSha = loop.currentSha
 
 // 笔记两轮：只对本次实际已生成的给人读 .md 笔记做两轮语言审查；model_dump/ 下机器报告免审。
@@ -339,38 +339,36 @@ const notesReview =
     : await agent(
         `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。每个文件依次：1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n${noteFiles
           .map((p) => `- ${p}`)
-          .join('\n')}\n清单之外本次运行写的其他给人读的 .md 一并同法处理；json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 侧车不审。返回处理过的文件列表与摘要。`,
+          .join('\n')}\n清单之外本次运行写的其他给人读的 .md 笔记一并同法处理；明确排除报告正文 ${reportPath}（正文只由送审前的正文语言步骤修改，不得修改），json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 侧车不审。返回处理过的文件列表与摘要。`,
         { agentType: 'general-purpose', label: '笔记语言审查', phase: '审稿', schema: OUT }
       )
 if (reportOk && reviewPassed && notesReview === null) {
   incomplete.push('笔记语言审查失败（校准/对账笔记未完成两轮语言审查）')
 }
 
-// 第 2 轮语言审查：若前面未在最后一次审稿前执行，则在通过后执行一次；
-// 改了稿且未达 3 轮上限时补一次终稿审稿绑定终稿哈希。
+// 第 2 轮语言审查：若首审直接通过（尚未润色），在此执行一次；
+// 改了稿且未达 3 轮上限时补一次终稿审稿（若 revise 则进入正常修订分支）。
 const preLang2Sha = currentSha
-const lang2 = !reportOk || !reviewPassed || lang2Done ? null : await runLang2()
+const lang2 = !reportOk || !reviewPassed || lang2Done ? null : await runLang2(currentSha)
 if (!lang2Done) lang2Sha = lang2 === null ? null : shaOf(lang2)
 if (reportOk && reviewPassed && lang2Sha === null) {
   incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
   reviewPassed = false
 } else if (reportOk && reviewPassed && !lang2Done && lang2Sha !== preLang2Sha && !reviewTracker.capReached()) {
   currentSha = lang2Sha
-  const finalRes = await runFinalReviewCheck({
+  const finalRes = await loop.runFinalReviewCheck({
     runFinalReview: () =>
       agent(
         `终稿审稿（语言修改后）：审阅 ${reportPath}（被审草稿 sha256：${lang2Sha}）及 ${R}/ 下的对账与校准文件${modelPath ? `、最终模型 ${modelPath}` : ''}（只读不改任何文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决。按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
         { agentType: 'dalton-reviewer', label: '终稿审稿', phase: '审稿', schema: VERDICT, reviewDraft: reportPath }
       ),
-    reviewTracker,
-    completeReviewFn: completeReview,
-    verdictOfFn: verdictOf,
-    incomplete,
-    onHandoff: (fc) => handoffToPm(fc, rounds),
-    currentFinalReview: finalReview,
+    currentSha: lang2Sha,
   })
   if (finalRes.earlyReturn !== null) return finalRes.earlyReturn
   finalReview = finalRes.finalReview
+  rounds = finalRes.rounds
+  currentSha = finalRes.currentSha
+  if ('lang2Sha' in finalRes) lang2Sha = finalRes.lang2Sha
   reviewPassed = finalRes.reviewPassed
 }
 

@@ -720,22 +720,31 @@ class WorkflowJournal:
             migrated_model_sha: str | None = None
             current_digests: dict[str, str | None] | None = None
             artifacts_drifted = False
+            allow_superseded = (
+                check_files and not is_model_reviewer and not is_report_reviewer
+            )
             if artifacts:
                 current_digests = await digest_paths(
                     self.backend, [a["path"] for a in artifacts]
                 )
                 artifacts_drifted = any(
-                    current_digests.get(a["path"]) != a.get("sha256")
+                    not isinstance(a.get("sha256"), str)
+                    or current_digests.get(a["path"]) != a.get("sha256")
                     for a in artifacts
                 )
-                matched, migrated_model_sha = await self._artifacts_match_or_superseded(
-                    entry,
-                    artifacts,
-                    current_digests,
-                    index,
-                )
-                if not matched:
-                    continue
+                if artifacts_drifted:
+                    if not allow_superseded:
+                        continue
+                    matched, migrated_model_sha = (
+                        await self._artifacts_match_or_superseded(
+                            entry,
+                            artifacts,
+                            current_digests,
+                            index,
+                        )
+                    )
+                    if not matched:
+                        continue
                 # A terminal model verification ledger is bound to a specific run_id:
                 # never replay a prior run's ledger entry on resume so the stage re-runs
                 # and re-binds model-verification.json to THIS run's run_id.
@@ -771,13 +780,7 @@ class WorkflowJournal:
                 if migrated_model_sha and "model_sha256" in updated_result:
                     updated_result = {**updated_result, "model_sha256": migrated_model_sha}
             refresh_artifacts = current_digests is not None and (
-                bool(migrated_model_sha)
-                or (
-                    artifacts_drifted
-                    and check_files
-                    and not is_model_reviewer
-                    and not is_report_reviewer
-                )
+                bool(migrated_model_sha) or (artifacts_drifted and allow_superseded)
             )
             if updated_result is not result or refresh_artifacts:
                 updated_artifacts = (

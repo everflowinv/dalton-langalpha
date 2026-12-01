@@ -1,6 +1,7 @@
 // Shared in-run report review-loop skeleton:
 // - Up to 2 revise -> re-review rounds after initial review (at most 3 reviews per run)
-// - Runs round-2 language edit before the 3rd (last) review so a pass binds the final draft hash
+// - Runs round-2 language edit after each revision before re-review so every pass binds the final polished draft hash
+// - If initial review passes and post-pass language edit modifies the draft, a revise on the 2nd review enters the same revision loop (still capped at 3 reviews)
 // - Hands off to PM with ${R}/review-open-items.md when the 3rd review still does not pass
 
 const MAX_IN_RUN_REVISE_ROUNDS = 2
@@ -24,13 +25,12 @@ function createReviewTracker() {
   return {
     count: () => total,
     capReached: () => total >= MAX_REVIEW_ROUNDS,
-    needLang2BeforeNextReview: () => total >= MAX_REVIEW_ROUNDS - 1,
     record: () => ++total,
   }
 }
 
-async function runPreReviewLang2(runLang2, shaOfFn, incomplete) {
-  const res = await runLang2()
+async function runPreReviewLang2(runLang2, shaOfFn, incomplete, currentSha) {
+  const res = await runLang2(currentSha)
   const sha = res === null ? null : shaOfFn(res)
   if (sha === null) incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
   return sha
@@ -115,43 +115,24 @@ async function buildPmHandoff({
   }
 }
 
-async function runReviewLoop({
-  draftOk, initialSha, reviewTracker, runInitialReview, onInitialBlock, onEnterLoop,
-  runRevision, runLang2, runReReview, onReReviewBlock, onHandoff, onLoopFailure,
+async function runRevisionRounds({
+  initialFinalReview, initialSha, initialRounds = 0, initialFix = null,
+  reviewTracker, runRevision, runLang2, runReReview, onReReviewBlock, onHandoff, onLoopFailure,
   completeReviewFn, verdictOfFn, shaOfFn, incomplete,
-  incompleteReviewMsg = '审稿结果未覆盖 1–9 项检查，按审稿失败处理',
   reReviewFailSuffix = '',
   incompleteReReviewMsg = (r) => `第 ${r} 轮复审结果未覆盖 1–9 项检查，按复审失败处理${reReviewFailSuffix}`,
 }) {
+  let finalReview = initialFinalReview
   let currentSha = initialSha
-  let review = null
-  let finalReview = null
-  let fix = null
-  let rounds = 0
+  let rounds = initialRounds
+  let fix = initialFix
   let lang2Sha = null
   let lang2Done = false
   const done = (earlyReturn = null, passed = false) => ({
-    review, finalReview, fix, rounds, currentSha, lang2Sha, lang2Done, reviewPassed: passed, earlyReturn,
+    finalReview, fix, rounds, currentSha, lang2Sha, lang2Done, reviewPassed: passed, earlyReturn,
   })
   const failStop = () => (typeof onLoopFailure === 'function' ? done(onLoopFailure(rounds, fix)) : null)
 
-  if (!draftOk) return done()
-
-  const raw = await runInitialReview(currentSha)
-  if (raw !== null && !completeReviewFn(raw)) {
-    incomplete.push(incompleteReviewMsg)
-  } else if (raw !== null) {
-    review = raw
-    reviewTracker.record()
-  }
-  if (review && verdictOfFn(review) === 'block') {
-    incomplete.push(`审稿 block：${review.summary || '存在不可修订级问题'}`)
-    finalReview = review
-    return done(onInitialBlock(review))
-  }
-  if (typeof onEnterLoop === 'function') onEnterLoop()
-
-  finalReview = review
   while (
     finalReview &&
     verdictOfFn(finalReview) === 'revise' &&
@@ -168,16 +149,14 @@ async function runReviewLoop({
       break
     }
     currentSha = revRes.sha
-    if (!lang2Done && reviewTracker.needLang2BeforeNextReview()) {
-      lang2Sha = await runPreReviewLang2(runLang2, shaOfFn, incomplete)
-      if (lang2Sha === null) {
-        const early = failStop()
-        if (early) return early
-        break
-      }
-      lang2Done = true
-      currentSha = lang2Sha
+    lang2Sha = await runPreReviewLang2(runLang2, shaOfFn, incomplete, currentSha)
+    if (lang2Sha === null) {
+      const early = failStop()
+      if (early) return early
+      break
     }
+    lang2Done = true
+    currentSha = lang2Sha
     const reReview = await runReReview(rounds, finalReview, currentSha)
     if (reReview === null) {
       incomplete.push(`第 ${rounds} 轮复审失败${reReviewFailSuffix}`)
@@ -208,23 +187,172 @@ async function runReviewLoop({
   return done(null, reviewPassed)
 }
 
+async function runReviewLoop({
+  draftOk, initialSha, reviewTracker, runInitialReview, onInitialBlock, onEnterLoop,
+  runRevision, runLang2, runReReview, onReReviewBlock, onHandoff, onLoopFailure,
+  completeReviewFn, verdictOfFn, shaOfFn, incomplete,
+  incompleteReviewMsg = '审稿结果未覆盖 1–9 项检查，按审稿失败处理',
+  reReviewFailSuffix = '',
+  incompleteReReviewMsg = (r) => `第 ${r} 轮复审结果未覆盖 1–9 项检查，按复审失败处理${reReviewFailSuffix}`,
+}) {
+  let currentSha = initialSha
+  let review = null
+  let finalReview = null
+  let fix = null
+  let rounds = 0
+  let lang2Sha = null
+  let lang2Done = false
+  const makeFinalCheck = () => (opts) =>
+    runFinalReviewCheck({
+      reviewTracker,
+      runRevision,
+      runLang2,
+      runReReview,
+      onReReviewBlock,
+      onHandoff,
+      onLoopFailure,
+      completeReviewFn,
+      verdictOfFn,
+      shaOfFn,
+      incomplete,
+      reReviewFailSuffix,
+      incompleteReReviewMsg,
+      rounds,
+      fix,
+      currentFinalReview: finalReview,
+      ...opts,
+    })
+  const done = (earlyReturn = null, passed = false) => ({
+    review,
+    finalReview,
+    fix,
+    rounds,
+    currentSha,
+    lang2Sha,
+    lang2Done,
+    reviewPassed: passed,
+    earlyReturn,
+    runFinalReviewCheck: makeFinalCheck(),
+  })
+
+  if (!draftOk) return done()
+
+  const raw = await runInitialReview(currentSha)
+  if (raw !== null && !completeReviewFn(raw)) {
+    incomplete.push(incompleteReviewMsg)
+  } else if (raw !== null) {
+    review = raw
+    reviewTracker.record()
+  }
+  if (review && verdictOfFn(review) === 'block') {
+    incomplete.push(`审稿 block：${review.summary || '存在不可修订级问题'}`)
+    finalReview = review
+    return done(onInitialBlock(review))
+  }
+  if (typeof onEnterLoop === 'function') onEnterLoop()
+
+  const revLoop = await runRevisionRounds({
+    initialFinalReview: review,
+    initialSha: currentSha,
+    initialRounds: 0,
+    initialFix: null,
+    reviewTracker,
+    runRevision,
+    runLang2,
+    runReReview,
+    onReReviewBlock,
+    onHandoff,
+    onLoopFailure,
+    completeReviewFn,
+    verdictOfFn,
+    shaOfFn,
+    incomplete,
+    reReviewFailSuffix,
+    incompleteReReviewMsg,
+  })
+  finalReview = revLoop.finalReview
+  fix = revLoop.fix
+  rounds = revLoop.rounds
+  currentSha = revLoop.currentSha
+  lang2Sha = revLoop.lang2Sha
+  lang2Done = revLoop.lang2Done
+  return done(revLoop.earlyReturn, revLoop.reviewPassed)
+}
+
 async function runFinalReviewCheck({
-  runFinalReview, reviewTracker, completeReviewFn, verdictOfFn, incomplete,
-  incompleteMsg = '终稿审稿结果未覆盖 1–9 项检查，按审稿失败处理', onHandoff, currentFinalReview,
+  runFinalReview, currentSha = null, rounds = 0, fix = null, reviewTracker,
+  runRevision, runLang2, runReReview, onReReviewBlock, onHandoff, onLoopFailure,
+  completeReviewFn, verdictOfFn, shaOfFn, incomplete,
+  incompleteMsg = '终稿审稿结果未覆盖 1–9 项检查，按审稿失败处理',
+  reReviewFailSuffix = '',
+  incompleteReReviewMsg = (r) => `第 ${r} 轮复审结果未覆盖 1–9 项检查，按复审失败处理${reReviewFailSuffix}`,
+  currentFinalReview,
 }) {
   const finalCheck = await runFinalReview()
   if (finalCheck === null) {
     incomplete.push('终稿审稿失败')
-    return { finalReview: currentFinalReview, reviewPassed: false, earlyReturn: null }
+    return { finalReview: currentFinalReview, fix, rounds, currentSha, reviewPassed: false, earlyReturn: null }
   }
   if (!completeReviewFn(finalCheck)) {
     incomplete.push(incompleteMsg)
-    return { finalReview: null, reviewPassed: false, earlyReturn: null }
+    return { finalReview: null, fix, rounds, currentSha, reviewPassed: false, earlyReturn: null }
   }
   reviewTracker.record()
-  const passed = verdictOfFn(finalCheck) === 'pass'
-  if (!passed && reviewTracker.capReached()) {
-    return { finalReview: finalCheck, reviewPassed: false, earlyReturn: await onHandoff(finalCheck) }
+  const verdict = verdictOfFn(finalCheck)
+  if (verdict === 'pass') {
+    return { finalReview: finalCheck, fix, rounds, currentSha, reviewPassed: true, earlyReturn: null }
   }
-  return { finalReview: finalCheck, reviewPassed: passed, earlyReturn: null }
+  if (verdict === 'block') {
+    if (reviewTracker.capReached()) {
+      return {
+        finalReview: finalCheck,
+        fix,
+        rounds,
+        currentSha,
+        reviewPassed: false,
+        earlyReturn: await onHandoff(finalCheck, rounds, fix),
+      }
+    }
+    incomplete.push(`终稿审稿 block：${finalCheck.summary || '存在不可修订级问题'}${reReviewFailSuffix}`)
+    return {
+      finalReview: finalCheck,
+      fix,
+      rounds,
+      currentSha,
+      reviewPassed: false,
+      earlyReturn: typeof onReReviewBlock === 'function' ? onReReviewBlock(finalCheck, rounds, fix) : null,
+    }
+  }
+  if (verdict === 'revise' && !reviewTracker.capReached() && typeof runRevision === 'function') {
+    return await runRevisionRounds({
+      initialFinalReview: finalCheck,
+      initialSha: currentSha,
+      initialRounds: rounds,
+      initialFix: fix,
+      reviewTracker,
+      runRevision,
+      runLang2,
+      runReReview,
+      onReReviewBlock,
+      onHandoff,
+      onLoopFailure,
+      completeReviewFn,
+      verdictOfFn,
+      shaOfFn,
+      incomplete,
+      reReviewFailSuffix,
+      incompleteReReviewMsg,
+    })
+  }
+  if (reviewTracker.capReached()) {
+    return {
+      finalReview: finalCheck,
+      fix,
+      rounds,
+      currentSha,
+      reviewPassed: false,
+      earlyReturn: await onHandoff(finalCheck, rounds, fix),
+    }
+  }
+  return { finalReview: finalCheck, fix, rounds, currentSha, reviewPassed: false, earlyReturn: null }
 }

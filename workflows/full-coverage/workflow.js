@@ -447,9 +447,9 @@ phase('独立审稿')
 const incomplete = []
 const reviewTracker = createReviewTracker()
 const openItemsPath = `${R}/review-open-items.md`
-const runLang2 = async () =>
+const runLang2 = async (sha) =>
   await agent(
-    `对 ${memoPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${memoPath}", round=2)，读 ${memoPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${memoPath}", round=2) 对终稿复核（记录追加在同一 json），并跑 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 确认 0 FAIL。返回 ${memoPath} 最终 sha256。`,
+    `对 ${memoPath}${sha ? `（当前草稿 sha256：${sha}）` : ''} 做第 2 轮语言审查：调用工具 check_language(draft_path="${memoPath}", round=2)，读 ${memoPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${memoPath}", round=2) 对终稿复核（记录追加在同一 json），并跑 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 确认 0 FAIL。返回 ${memoPath} 最终 sha256。`,
     { agentType: 'general-purpose', label: '语言审查 2', phase: '修订', schema: DRAFT_OUT }
   )
 
@@ -603,15 +603,15 @@ const loop = await runReviewLoop({
   reReviewFailSuffix: '，流程终止',
 })
 if (loop.earlyReturn !== null) return loop.earlyReturn
-const { review, fix, rounds, lang2Done } = loop
-let { finalReview, currentSha: currentMemoSha, lang2Sha, reviewPassed } = loop
+const { review, lang2Done } = loop
+let { fix, rounds, finalReview, currentSha: currentMemoSha, lang2Sha, reviewPassed } = loop
 
 // 笔记两轮：支线与底稿笔记做两轮语言审查；model_dump/ 下机器报告免审。
 const notesReview =
   !memoOk || !reviewPassed
     ? null
     : await agent(
-        `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。每个文件依次：1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n- ${R}/facts.md\n- ${R}/questions.md\n- ${R}/ea.md\n- ${R}/eb.md\n- ${R}/ec.md\n- ${R}/ed.md\n本次运行清单之外新写的其他给人读的 .md 一并同法处理；跳过 model_dump/ 下的全部机器报告、json/xlsx 等机器文件与 .audit/.annotated/.language 侧车。返回处理过的文件列表与摘要。`,
+        `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。每个文件依次：1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n- ${R}/facts.md\n- ${R}/questions.md\n- ${R}/ea.md\n- ${R}/eb.md\n- ${R}/ec.md\n- ${R}/ed.md\n本次运行清单之外新写的其他给人读的 .md 笔记一并同法处理；明确排除报告正文 ${memoPath}（正文只由送审前的正文语言步骤修改，不得修改），并跳过 model_dump/ 下的全部机器报告、json/xlsx 等机器文件与 .audit/.annotated/.language 侧车。返回处理过的文件列表与摘要。`,
         { agentType: 'general-purpose', label: '笔记语言审查', phase: '修订', schema: OUT }
       )
 if (memoOk && reviewPassed && notesReview === null) {
@@ -619,28 +619,27 @@ if (memoOk && reviewPassed && notesReview === null) {
 }
 
 const preLang2Sha = currentMemoSha
-const lang2 = !memoOk || !reviewPassed || lang2Done ? null : await runLang2()
+const lang2 = !memoOk || !reviewPassed || lang2Done ? null : await runLang2(currentMemoSha)
 if (!lang2Done) lang2Sha = lang2 === null ? null : shaOf(lang2)
 if (memoOk && reviewPassed && lang2Sha === null) {
   incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
   reviewPassed = false
 } else if (memoOk && reviewPassed && !lang2Done && lang2Sha !== preLang2Sha && !reviewTracker.capReached()) {
   currentMemoSha = lang2Sha
-  const finalRes = await runFinalReviewCheck({
+  const finalRes = await loop.runFinalReviewCheck({
     runFinalReview: () =>
       agent(
         `终稿审稿（语言修改后）：审阅 ${memoPath}（被审草稿 sha256：${lang2Sha}；模型 ${modelPath}；${W}/model/*.xlsx 只读不改）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决，validate_memo 仍 0 FAIL。按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
         { agentType: 'dalton-reviewer', label: '终稿审稿', phase: '修订', schema: VERDICT, reviewDraft: memoPath }
       ),
-    reviewTracker,
-    completeReviewFn: completeReview,
-    verdictOfFn: verdictOf,
-    incomplete,
-    onHandoff: (fc) => handoffToPm(fc, rounds, fix),
-    currentFinalReview: finalReview,
+    currentSha: lang2Sha,
   })
   if (finalRes.earlyReturn !== null) return finalRes.earlyReturn
   finalReview = finalRes.finalReview
+  fix = finalRes.fix
+  rounds = finalRes.rounds
+  currentMemoSha = finalRes.currentSha
+  if ('lang2Sha' in finalRes) lang2Sha = finalRes.lang2Sha
   reviewPassed = finalRes.reviewPassed
 }
 

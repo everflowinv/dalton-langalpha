@@ -2683,34 +2683,55 @@ async def test_superseded_artifacts_stay_cached_across_two_hop_resume() -> None:
 
 
 @pytest.mark.asyncio
-async def test_read_only_probe_and_reviewer_replays_do_not_rewrite_recorded_artifact_hashes() -> None:
-    """Replaying a read-only probe (check_files=False) or a report reviewer whose
-    non-draft artifact was superseded keeps its recorded artifact hashes instead
-    of overwriting them with current disk hashes; a reviewer whose draft changed
-    never replays."""
+async def test_read_only_probe_and_reviewer_refuse_replay_when_any_recorded_input_changed() -> None:
+    """Reviewers (report and model) and read-only probes (check_files=False)
+    replay ONLY when every recorded input artifact hash still matches disk;
+    even if a later step in the source run superseded one of those files (e.g.
+    notes/questions edited while draft stayed unchanged), they must re-dispatch,
+    while writing steps still reuse superseded outputs."""
     from src.dalton.workflows.journal import WorkflowJournal, prompt_digest
 
     draft_path = "drafts/2026-10-23-initial-coverage.md"
     notes_path = "research/2026-10-23-ic/questions.md"
+    model_path = "model/META-model-v01.xlsx"
     draft_sha = hashlib.sha256(b"draft v1").hexdigest()
     notes_v1_sha = hashlib.sha256(b"notes v1").hexdigest()
     notes_v2_sha = hashlib.sha256(b"notes v2").hexdigest()
+    model_v1_sha = hashlib.sha256(b"model v1").hexdigest()
+    model_v2_sha = hashlib.sha256(b"model v2").hexdigest()
     run1 = ".agents/threads/short-1/workflows/wf-run-1"
+    writer_prompt = "write questions"
     probe_prompt = "verify files"
     review_prompt = "review draft"
+    model_review_prompt = "review model"
     items_pass = [
         {"check": n, "result": "pass", "reason": "ok"} for n in range(1, 10)
     ]
 
-    store: dict[str, str] = {
-        draft_path: "draft v1",
-        notes_path: "notes v2",
+    journal_files: dict[str, str] = {
+        f"{run1}/journal/支线写作.json": json.dumps(
+            {
+                "label": "支线写作",
+                "dispatches": [
+                    {
+                        "seq": 1,
+                        "label": "支线写作",
+                        "subagent_type": "dalton-evidence",
+                        "prompt_sha256": prompt_digest(writer_prompt),
+                        "status": "ok",
+                        "result": {"files": [notes_path], "summary": "wrote notes"},
+                        "artifacts": [{"path": notes_path, "sha256": notes_v1_sha}],
+                        "replayable": True,
+                    }
+                ],
+            }
+        ),
         f"{run1}/journal/支线核验.json": json.dumps(
             {
                 "label": "支线核验",
                 "dispatches": [
                     {
-                        "seq": 1,
+                        "seq": 2,
                         "label": "支线核验",
                         "subagent_type": "dalton-evidence",
                         "prompt_sha256": prompt_digest(probe_prompt),
@@ -2727,7 +2748,7 @@ async def test_read_only_probe_and_reviewer_replays_do_not_rewrite_recorded_arti
                 "label": "审稿",
                 "dispatches": [
                     {
-                        "seq": 2,
+                        "seq": 3,
                         "label": "审稿",
                         "subagent_type": "dalton-reviewer",
                         "prompt_sha256": prompt_digest(review_prompt),
@@ -2750,18 +2771,44 @@ async def test_read_only_probe_and_reviewer_replays_do_not_rewrite_recorded_arti
                 ],
             }
         ),
-        f"{run1}/journal/笔记语言审查.json": json.dumps(
+        f"{run1}/journal/模型审查.json": json.dumps(
             {
-                "label": "笔记语言审查",
+                "label": "模型审查",
                 "dispatches": [
                     {
-                        "seq": 3,
-                        "label": "笔记语言审查",
-                        "subagent_type": "general-purpose",
-                        "prompt_sha256": prompt_digest("polish notes"),
+                        "seq": 4,
+                        "label": "模型审查",
+                        "subagent_type": "dalton-model-reviewer",
+                        "prompt_sha256": prompt_digest(model_review_prompt),
                         "status": "ok",
-                        "result": {"files": [notes_path], "summary": "polished"},
-                        "artifacts": [{"path": notes_path, "sha256": notes_v2_sha}],
+                        "result": {
+                            "files": [model_path],
+                            "verdict": "pass",
+                            "summary": "model ok",
+                            "must_fix": [],
+                            "notes": [],
+                        },
+                        "artifacts": [{"path": model_path, "sha256": model_v1_sha}],
+                        "replayable": True,
+                    }
+                ],
+            }
+        ),
+        f"{run1}/journal/后续改写.json": json.dumps(
+            {
+                "label": "后续改写",
+                "dispatches": [
+                    {
+                        "seq": 5,
+                        "label": "后续改写",
+                        "subagent_type": "general-purpose",
+                        "prompt_sha256": prompt_digest("update notes and model"),
+                        "status": "ok",
+                        "result": {"files": [notes_path, model_path], "summary": "updated"},
+                        "artifacts": [
+                            {"path": notes_path, "sha256": notes_v2_sha},
+                            {"path": model_path, "sha256": model_v2_sha},
+                        ],
                         "replayable": True,
                     }
                 ],
@@ -2769,41 +2816,81 @@ async def test_read_only_probe_and_reviewer_replays_do_not_rewrite_recorded_arti
         ),
     }
 
-    j2 = WorkflowJournal(
-        make_fs_backend(store),
-        base_rel=".agents/threads/short-1/workflows/wf-run-2",
-        run_id="wf-run-2",
-        workflow="initial-coverage",
-        journal_source=run1,
-    )
-    probe_hit = await j2.find_replayable(
-        "支线核验", probe_prompt, subagent_type="dalton-evidence", check_files=False
-    )
-    assert probe_hit is not None
-    assert probe_hit["artifacts"] == [{"path": notes_path, "sha256": notes_v1_sha}]
-
-    rev_hit = await j2.find_replayable(
-        "审稿", review_prompt, subagent_type="dalton-reviewer", check_files=True
-    )
-    assert rev_hit is not None
-    assert rev_hit["artifacts"] == [
-        {"path": draft_path, "sha256": draft_sha},
-        {"path": notes_path, "sha256": notes_v1_sha},
-    ]
-    assert rev_hit["draft_sha256"] == draft_sha
-
-    # If the reviewed draft itself changed on disk, reviewer never replays.
-    store_changed_draft = {**store, draft_path: "draft v2"}
-    j3 = WorkflowJournal(
-        make_fs_backend(store_changed_draft),
-        base_rel=".agents/threads/short-1/workflows/wf-run-3",
-        run_id="wf-run-3",
+    # All recorded input hashes match disk: probe and reviewers replay cleanly.
+    exact_store = {
+        **journal_files,
+        draft_path: "draft v1",
+        notes_path: "notes v1",
+        model_path: "model v1",
+    }
+    j_exact = WorkflowJournal(
+        make_fs_backend(exact_store),
+        base_rel=".agents/threads/short-1/workflows/wf-run-exact",
+        run_id="wf-run-exact",
         workflow="initial-coverage",
         journal_source=run1,
     )
     assert (
-        await j3.find_replayable(
+        await j_exact.find_replayable(
+            "支线核验", probe_prompt, subagent_type="dalton-evidence", check_files=False
+        )
+        is not None
+    )
+    assert (
+        await j_exact.find_replayable(
+            "审稿", review_prompt, subagent_type="dalton-reviewer", check_files=True
+        )
+        is not None
+    )
+    assert (
+        await j_exact.find_replayable(
+            "模型审查",
+            model_review_prompt,
+            subagent_type="dalton-model-reviewer",
+            check_files=True,
+        )
+        is not None
+    )
+
+    # Draft unchanged, but non-draft input (questions.md / model) was updated by a
+    # later step in run1: probe and reviewers MUST re-dispatch (None), whereas the
+    # writing step (支线写作) still reuses its superseded artifact.
+    drifted_store = {
+        **journal_files,
+        draft_path: "draft v1",
+        notes_path: "notes v2",
+        model_path: "model v2",
+    }
+    j_drifted = WorkflowJournal(
+        make_fs_backend(drifted_store),
+        base_rel=".agents/threads/short-1/workflows/wf-run-drifted",
+        run_id="wf-run-drifted",
+        workflow="initial-coverage",
+        journal_source=run1,
+    )
+    assert (
+        await j_drifted.find_replayable(
+            "支线核验", probe_prompt, subagent_type="dalton-evidence", check_files=False
+        )
+        is None
+    )
+    assert (
+        await j_drifted.find_replayable(
             "审稿", review_prompt, subagent_type="dalton-reviewer", check_files=True
         )
         is None
     )
+    assert (
+        await j_drifted.find_replayable(
+            "模型审查",
+            model_review_prompt,
+            subagent_type="dalton-model-reviewer",
+            check_files=True,
+        )
+        is None
+    )
+    writer_hit = await j_drifted.find_replayable(
+        "支线写作", writer_prompt, subagent_type="dalton-evidence", check_files=True
+    )
+    assert writer_hit is not None
+    assert writer_hit["artifacts"] == [{"path": notes_path, "sha256": notes_v2_sha}]

@@ -394,9 +394,9 @@ if (missingClusters.length)
   incomplete.push(`分簇取证失败（${missingClusters.join('、')}），缺口已传给写作并在报告中交代`)
 const reviewTracker = createReviewTracker()
 const openItemsPath = `${R}/review-open-items.md`
-const runLang2 = async () =>
+const runLang2 = async (sha) =>
   await agent(
-    `对 ${draftPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=2)，读 ${draftPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${draftPath}", round=2) 对终稿复核（记录追加在同一 json），并跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 确认仍通过。返回 ${draftPath} 最终 sha256。`,
+    `对 ${draftPath}${sha ? `（当前草稿 sha256：${sha}）` : ''} 做第 2 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=2)，读 ${draftPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${draftPath}", round=2) 对终稿复核（记录追加在同一 json），并跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 确认仍通过。返回 ${draftPath} 最终 sha256。`,
     { agentType: 'general-purpose', label: '语言审查 2', phase: '独立审稿与修订', schema: DRAFT_OUT }
   )
 const draftSha = lang1Sha || draftSha0
@@ -486,8 +486,8 @@ const loop = await runReviewLoop({
   incomplete,
 })
 if (loop.earlyReturn !== null) return loop.earlyReturn
-const { review, rounds, lang2Done } = loop
-let { finalReview, currentSha: currentDraftSha, lang2Sha, reviewPassed } = loop
+const { review, lang2Done } = loop
+let { rounds, finalReview, currentSha: currentDraftSha, lang2Sha, reviewPassed } = loop
 
 // 笔记两轮：一次写完、不再改的取证/核验笔记同样审两轮——第 1 轮审完按清单改，
 // 第 2 轮复核（改动过的文件再补一次 round=2 确认，绑定终态哈希）。
@@ -495,38 +495,36 @@ const notesReview =
   !draftOk || !reviewPassed
     ? null
     : await agent(
-        `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。每个文件依次：1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n- ${R}/plan.md\n- ${R}/primary.md\n/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */${_runInternalBranch ? `- ${R}/internal-memory.md\n` : ''}/* /DALTON_CAP *//* DALTON_CAP:guidepoint */${_runGuidepointBranch ? `- ${R}/guidepoint.md\n` : ''}/* /DALTON_CAP */- ${R}/cross-check.md\n- ${R}/number-audit.md\n清单之外本次运行写的其他给人读的 .md 一并同法处理；json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 侧车不审。返回处理过的文件列表与摘要。`,
+        `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。每个文件依次：1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n- ${R}/plan.md\n- ${R}/primary.md\n/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */${_runInternalBranch ? `- ${R}/internal-memory.md\n` : ''}/* /DALTON_CAP *//* DALTON_CAP:guidepoint */${_runGuidepointBranch ? `- ${R}/guidepoint.md\n` : ''}/* /DALTON_CAP */- ${R}/cross-check.md\n- ${R}/number-audit.md\n清单之外本次运行写的其他给人读的 .md 笔记一并同法处理；明确排除报告正文 ${draftPath}（正文只由送审前的正文语言步骤修改，不得修改），json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 侧车不审。返回处理过的文件列表与摘要。`,
         { agentType: 'general-purpose', label: '笔记语言审查', phase: '独立审稿与修订', schema: OUT }
       )
 if (draftOk && reviewPassed && notesReview === null) {
   incomplete.push('笔记语言审查失败（取证/核验笔记未完成两轮语言审查）')
 }
 
-// 第 2 轮语言审查：若前面未在最后一次审稿前执行，则在通过后执行一次；
-// 改了稿且未达 3 轮上限时补一次终稿审稿绑定终稿哈希。
+// 第 2 轮语言审查：若首审直接通过（尚未润色），在此执行一次；
+// 改了稿且未达 3 轮上限时补一次终稿审稿（若 revise 则进入正常修订分支）。
 const preLang2Sha = currentDraftSha
-const lang2 = !draftOk || !reviewPassed || lang2Done ? null : await runLang2()
+const lang2 = !draftOk || !reviewPassed || lang2Done ? null : await runLang2(currentDraftSha)
 if (!lang2Done) lang2Sha = lang2 === null ? null : shaOf(lang2)
 if (draftOk && reviewPassed && lang2Sha === null) {
   incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
   reviewPassed = false
 } else if (draftOk && reviewPassed && !lang2Done && lang2Sha !== preLang2Sha && !reviewTracker.capReached()) {
   currentDraftSha = lang2Sha
-  const finalRes = await runFinalReviewCheck({
+  const finalRes = await loop.runFinalReviewCheck({
     runFinalReview: () =>
       agent(
         `终稿审稿（语言修改后）：审阅 ${draftPath}（被审草稿 sha256：${lang2Sha}）及 ${R}/number-audit.md、${R}/cross-check.md（只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决。按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
         { agentType: 'dalton-reviewer', label: '终稿审稿', phase: '独立审稿与修订', schema: VERDICT, reviewDraft: draftPath }
       ),
-    reviewTracker,
-    completeReviewFn: completeReview,
-    verdictOfFn: verdictOf,
-    incomplete,
-    onHandoff: (fc) => handoffToPm(fc, rounds),
-    currentFinalReview: finalReview,
+    currentSha: lang2Sha,
   })
   if (finalRes.earlyReturn !== null) return finalRes.earlyReturn
   finalReview = finalRes.finalReview
+  rounds = finalRes.rounds
+  currentDraftSha = finalRes.currentSha
+  if ('lang2Sha' in finalRes) lang2Sha = finalRes.lang2Sha
   reviewPassed = finalRes.reviewPassed
 }
 
