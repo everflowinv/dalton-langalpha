@@ -1276,7 +1276,7 @@ async def test_prepare_handoff_joins_running_quick_check_before_wal_checkpoint(
         aec.AlphaEngineSearchCache,
         "quick_check_sync",
         create_autospec(
-            aec.AlphaEngineSearchCache.quick_check_sync,
+            orig_quick_check,
             side_effect=_slow_failing_quick_check,
         ),
     )
