@@ -27,6 +27,7 @@ const OUT = {
 const VERDICT = {
   type: 'object',
   properties: {
+    files: { type: 'array', items: { type: 'string', minLength: 1 } },
     verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
     summary: { type: 'string', minLength: 1 },
     must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
@@ -34,7 +35,7 @@ const VERDICT = {
     // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
     items: { type: 'array', items: { type: 'object' } },
   },
-  required: ['verdict', 'summary', 'items'],
+  required: ['files', 'verdict', 'summary', 'items'],
 }
 const HASH = {
   type: 'object',
@@ -52,10 +53,11 @@ const verdictOf = (r) => {
   return r && typeof r === 'object' ? r.verdict : null
 }
 // 审稿结果与 dalton-reviewer 提示词、服务端发布审稿（publish/review.py）同一契约：
-// items 必须逐项覆盖 1–9 项检查；缺项的结果不可作为 verdict 使用（fail-closed）。
+// items 必须逐项覆盖 1–9 项检查，且 files 必须声明审稿子任务实际读取检查的全部文件。
 const REVIEW_CHECKS = [1, 2, 3, 4, 5, 6, 7, 8, 9]
-const completeReview = (r) => {
+const completeReview = (r, expectedFiles = []) => {
   if (!r || typeof r !== 'object') return false
+  if (!Array.isArray(r.files) || expectedFiles.some((f) => !hasArtifact(r.files, f))) return false
   const items = Array.isArray(r.items) ? r.items : []
   const done = new Set()
   for (const it of items) {
@@ -276,6 +278,14 @@ const runRevision = async (rounds, finalReview, revSha) => {
   return { fix: fixed, sha: fixedSha }
 }
 
+const reviewExpectedFiles = () => [
+  reportPath,
+  `${R}/reconcile.md`,
+  `${R}/thesis-calibration.md`,
+  `${R}/management-delta.md`,
+  ...(modelPath ? [modelPath] : []),
+]
+
 const loop = await runReviewLoop({
   draftOk: calibSha !== null,
   initialSha: currentSha,
@@ -284,7 +294,7 @@ const loop = await runReviewLoop({
     agent(
       `审阅 ${reportPath}（被审草稿 sha256：${
         sha || '未知'
-      }）及 ${R}/ 下的对账与校准文件${modelPath ? `、最终模型 ${modelPath}` : ''}（只读不改任何文件）。重点：超预期/低于预期（beat/miss）口径；摘要与各节是否有独立判断；核心论点（thesis）信号是否被价格走势替代；对账是否回避了错判；核对正文「投资逻辑的验证」节是否已各用一两句话准确写入 reconcile.md、thesis-calibration.md、management-delta.md 的结论（逐条表格留在内部文件）。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
+      }）及 ${R}/ 下的对账与校准文件${modelPath ? `、最终模型 ${modelPath}` : ''}（只读不改任何文件）。重点：超预期/低于预期（beat/miss）口径；摘要与各节是否有独立判断；核心论点（thesis）信号是否被价格走势替代；对账是否回避了错判；核对正文「投资逻辑的验证」节是否已各用一两句话准确写入 reconcile.md、thesis-calibration.md、management-delta.md 的结论（逐条表格留在内部文件）。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${JSON.stringify(reviewExpectedFiles())}\`；verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
       { agentType: 'dalton-reviewer', label: '审稿', phase: '审稿', schema: VERDICT, reviewDraft: reportPath }
     ),
   onInitialBlock: (rev) =>
@@ -300,7 +310,7 @@ const loop = await runReviewLoop({
         sha
       }）及 ${R}/ 下的对账与校准文件${
         modelPath ? `、最终模型 ${modelPath}` : ''
-      }（只读不改任何文件）。${REVIEW_FOLLOWUP_RULE}按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。上一轮审稿意见：\n${JSON.stringify(
+      }（只读不改任何文件）。${REVIEW_FOLLOWUP_RULE}按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${JSON.stringify(reviewExpectedFiles())}\`；verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。上一轮审稿意见：\n${JSON.stringify(
         lastRev
       )}`,
       { agentType: 'dalton-reviewer', label: `复审 ${r}`, phase: '审稿', schema: VERDICT, reviewDraft: reportPath }
@@ -313,11 +323,14 @@ const loop = await runReviewLoop({
     }),
   onHandoff: (lastRev, r) => handoffToPm(lastRev, r),
   onLoopFailure: (r) => finish({ revise_rounds: r }),
-  completeReviewFn: completeReview,
+  completeReviewFn: (r) => completeReview(r, reviewExpectedFiles()),
   verdictOfFn: verdictOf,
   shaOfFn: shaOf,
   incomplete,
   reReviewFailSuffix: '，流程终止',
+  incompleteReviewMsg: '审稿结果未覆盖 1–9 项检查或未完整声明检查文件，按审稿失败处理',
+  incompleteReReviewMsg: (r) =>
+    `第 ${r} 轮复审结果未覆盖 1–9 项检查或未完整声明检查文件，按复审失败处理，流程终止`,
 })
 if (loop.earlyReturn !== null) return loop.earlyReturn
 const { review, lang2Done } = loop
@@ -359,10 +372,11 @@ if (reportOk && reviewPassed && lang2Sha === null) {
   const finalRes = await loop.runFinalReviewCheck({
     runFinalReview: () =>
       agent(
-        `终稿审稿（语言修改后）：审阅 ${reportPath}（被审草稿 sha256：${lang2Sha}）及 ${R}/ 下的对账与校准文件${modelPath ? `、最终模型 ${modelPath}` : ''}（只读不改任何文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决。按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
+        `终稿审稿（语言修改后）：审阅 ${reportPath}（被审草稿 sha256：${lang2Sha}）及 ${R}/ 下的对账与校准文件${modelPath ? `、最终模型 ${modelPath}` : ''}（只读不改任何文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${JSON.stringify(reviewExpectedFiles())}\`；verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
         { agentType: 'dalton-reviewer', label: '终稿审稿', phase: '审稿', schema: VERDICT, reviewDraft: reportPath }
       ),
     currentSha: lang2Sha,
+    incompleteMsg: '终稿审稿结果未覆盖 1–9 项检查或未完整声明检查文件，按审稿失败处理',
   })
   if (finalRes.earlyReturn !== null) return finalRes.earlyReturn
   finalReview = finalRes.finalReview

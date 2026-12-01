@@ -2894,3 +2894,248 @@ async def test_read_only_probe_and_reviewer_refuse_replay_when_any_recorded_inpu
     )
     assert writer_hit is not None
     assert writer_hit["artifacts"] == [{"path": notes_path, "sha256": notes_v2_sha}]
+
+
+@pytest.mark.asyncio
+async def test_topic_research_review_re_dispatches_when_number_audit_changes_with_unchanged_draft() -> None:
+    """End-to-end topic-research resume via WorkflowDriver: 独立审稿 declares
+    draft + number-audit.md + cross-check.md in files so journal binds all three
+    digests. On resume with unchanged inputs, 独立审稿 replays; when
+    number-audit.md changes (e.g. PASS -> unit error FAIL) while the draft stays
+    identical, 独立审稿 MUST re-dispatch instead of reusing the stale pass."""
+    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+        WorkflowHost,
+        WorkflowLimits,
+        run_workflow_script,
+    )
+    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+        read_assembled_workflow_file,
+    )
+
+    r_dir = "./research/2026-10-23-topic-ai-capex"
+    draft_path = "./drafts/2026-10-23-topic-ai-capex.md"
+    audit_path = f"{r_dir}/number-audit.md"
+    cross_path = f"{r_dir}/cross-check.md"
+    plan_path = f"{r_dir}/plan.md"
+    primary_path = f"{r_dir}/primary.md"
+    draft_text = "# AI Capex 专题\n\n资本开支 100 亿美元 [引用1]。\n"
+    draft_sha = hashlib.sha256(draft_text.encode("utf-8")).hexdigest()
+    audit_v1 = "| 指标 | 结果 |\n|---|---|\n| Capex | PASS |\n"
+    audit_v2 = "| 指标 | 结果 |\n|---|---|\n| Capex | FAIL（单位错误：实为百万美元）|\n"
+    cross_v1 = "# 交叉验证\n\n盲区检查完成。\n"
+    items_pass = [
+        {"check": n, "result": "pass", "reason": "ok"} for n in range(1, 10)
+    ]
+
+    script = read_assembled_workflow_file(
+        REPO_ROOT / "workflows" / "topic-research" / "workflow.js"
+    )
+    params = {
+        "topic": "AI Capex",
+        "slug": "ai-capex",
+        "workspace_dir": ".",
+        "as_of": "2026-10-23",
+    }
+
+    async def _drive_topic(
+        store: dict[str, str],
+        by_label: dict[str, Any],
+        *,
+        journal_source: str | None = None,
+    ) -> tuple[Any, WorkflowDriver, Any, Any]:
+        registry = RecordingRegistry()
+        run_task = await registry.register(
+            tool_call_id="workflow-run",
+            description="topic resume test",
+            prompt="script",
+            subagent_type="workflow",
+            run_id="launch-topic-1",
+        )
+        backend = make_fs_backend(store)
+        dispatcher = make_label_dispatcher(
+            registry, backend, by_label, default=_generic_writes
+        )
+        spec = WorkflowRunSpec(
+            run_task=run_task,
+            registry=registry,
+            dispatcher=dispatcher,
+            backend=backend,
+            thread_id="thread-1",
+            short_thread_id="short-1",
+            script=script,
+            meta=compile_check(script),
+            source="inline",
+            caps=_caps(),
+            journal_source=journal_source,
+        )
+        driver = WorkflowDriver(spec)
+        driver._sem = asyncio.Semaphore(8)
+        spec_host = create_autospec(WorkflowHost, instance=True)
+        spec_host.agent.side_effect = driver.agent
+        spec_host.phase.side_effect = driver.phase
+        spec_host.log.side_effect = driver.log
+        outcome = await run_workflow_script(
+            script,
+            params,
+            spec_host,
+            WorkflowLimits(memory_limit_mb=64, cpu_budget_s=10.0),
+        )
+        return outcome, driver, dispatcher, backend
+
+    def _evidence_hash(prompt: str, backend: Any) -> Immediate:
+        paths = [
+            ln[2:].strip()
+            for ln in prompt.splitlines()
+            if ln.startswith("- ") and "|" not in ln
+        ]
+        entries = []
+        for p in paths:
+            if p not in backend.files:
+                backend.files[p] = f"content of {p}"
+            h = hashlib.sha256(backend.files[p].encode("utf-8")).hexdigest()
+            entries.append(f"{p}|{h}")
+        return Immediate(_ok({"files": entries}))
+
+    base_by_label: dict[str, Any] = {
+        "规划": Writes(
+            _ok(
+                {
+                    "file": plan_path,
+                    "clusters": [
+                        {"id": "a", "name": "簇 A", "queries": ["q1"]},
+                        {"id": "b", "name": "簇 B", "queries": ["q2"]},
+                        {"id": "c", "name": "簇 C", "queries": ["q3"]},
+                    ],
+                    "questions": ["Q1"],
+                    "summary": "plan ok",
+                }
+            ),
+            {plan_path: "# Plan\n"},
+        ),
+        "一手材料": Writes(
+            _ok({"files": [primary_path], "summary": "primary ok"}),
+            {primary_path: "# Primary\n" * 20},
+        ),
+        "内部记忆": Writes(
+            _ok({"files": [f"{r_dir}/internal-memory.md"], "summary": "internal ok"}),
+            {f"{r_dir}/internal-memory.md": "# Internal\n" * 20},
+        ),
+        "专家纪要": Writes(
+            _ok({"files": [f"{r_dir}/guidepoint.md"], "summary": "gp ok"}),
+            {f"{r_dir}/guidepoint.md": "# GP\n" * 20},
+        ),
+        "簇 a": Writes(
+            _ok({"files": [f"{r_dir}/cluster-a.md"], "summary": "a ok"}),
+            {f"{r_dir}/cluster-a.md": "# A\n" * 20},
+        ),
+        "簇 b": Writes(
+            _ok({"files": [f"{r_dir}/cluster-b.md"], "summary": "b ok"}),
+            {f"{r_dir}/cluster-b.md": "# B\n" * 20},
+        ),
+        "簇 c": Writes(
+            _ok({"files": [f"{r_dir}/cluster-c.md"], "summary": "c ok"}),
+            {f"{r_dir}/cluster-c.md": "# C\n" * 20},
+        ),
+        "支线核验": _probe_answer,
+        "交叉验证与盲区": Writes(
+            _ok({"files": [cross_path], "summary": "cross ok", "gaps": []}),
+            {cross_path: cross_v1},
+        ),
+        "专题写作": Writes(
+            _ok({"files": [draft_path], "summary": "draft ok", "sha256": draft_sha}),
+            {draft_path: draft_text},
+        ),
+        "语言审查 1": Writes(
+            _ok({"files": [draft_path], "summary": "lang1 ok", "sha256": draft_sha}),
+            {draft_path: draft_text},
+        ),
+        "数字核验": Writes(
+            _ok({"files": [audit_path], "summary": "audit ok"}),
+            {audit_path: audit_v1},
+        ),
+        "独立审稿": Immediate(
+            _ok(
+                {
+                    "files": [draft_path, audit_path, cross_path],
+                    "verdict": "pass",
+                    "summary": "首审通过",
+                    "must_fix": [],
+                    "items": items_pass,
+                }
+            )
+        ),
+        "笔记语言审查": Writes(
+            _ok(
+                {
+                    "files": [plan_path, primary_path, cross_path, audit_path],
+                    "summary": "notes ok",
+                }
+            ),
+            {},
+        ),
+        "语言审查 2": Writes(
+            _ok({"files": [draft_path], "summary": "lang2 ok", "sha256": draft_sha}),
+            {draft_path: draft_text},
+        ),
+        "知识层修订草案": Writes(
+            _ok({"files": [f"{r_dir}/knowledge-revision.json"], "summary": "kr ok"}),
+            {f"{r_dir}/knowledge-revision.json": "{}"},
+        ),
+        "产物核验": _evidence_hash,
+    }
+
+    # Run 1: passes 独立审稿 with [draft, number-audit.md, cross-check.md] bound in journal.
+    outcome1, driver1, disp1, backend1 = await _drive_topic({}, base_by_label)
+    assert outcome1.status == "completed", outcome1.error
+    assert outcome1.result["ok"] is True, outcome1.result["incomplete"]
+    assert "独立审稿" in [str(c["description"]) for c in disp1.calls]
+
+    source1 = f".agents/threads/short-1/workflows/{driver1.wf_task_id}"
+    review_journal = json.loads(backend1.writes[f"{source1}/journal/独立审稿.json"])
+    recorded_paths = {a["path"] for a in review_journal["dispatches"][-1]["artifacts"]}
+    assert {draft_path, audit_path, cross_path} <= recorded_paths
+
+    # Run 2a: resume with all files unchanged -> 独立审稿 replays cleanly.
+    outcome2a, _, disp2a, _ = await _drive_topic(
+        dict(backend1.writes),
+        base_by_label,
+        journal_source=source1,
+    )
+    assert outcome2a.status == "completed", outcome2a.error
+    assert outcome2a.result["ok"] is True, outcome2a.result["incomplete"]
+    assert "独立审稿" not in [str(c["description"]) for c in disp2a.calls]
+
+    # Run 2b: draft unchanged, but number-audit.md changed (PASS -> unit error FAIL) ->
+    # 独立审稿 MUST re-dispatch and NOT reuse the stale pass!
+    mutated_store = dict(backend1.writes)
+    mutated_store[audit_path] = audit_v2
+    by_label_2b = {
+        **base_by_label,
+        "数字核验": Writes(
+            _ok({"files": [audit_path], "summary": "audit found unit error"}),
+            {audit_path: audit_v2},
+        ),
+        "独立审稿": Immediate(
+            _ok(
+                {
+                    "files": [draft_path, audit_path, cross_path],
+                    "verdict": "block",
+                    "summary": "数字核验发现单位错误，不得发布",
+                    "must_fix": ["修复 Capex 单位错误"],
+                    "items": [
+                        {"check": 1, "result": "revise", "reason": "单位错误"},
+                        *[{"check": n, "result": "pass", "reason": "ok"} for n in range(2, 10)],
+                    ],
+                }
+            )
+        ),
+    }
+    outcome2b, _, disp2b, _ = await _drive_topic(
+        mutated_store,
+        by_label_2b,
+        journal_source=source1,
+    )
+    assert outcome2b.status == "completed", outcome2b.error
+    assert "独立审稿" in [str(c["description"]) for c in disp2b.calls]
+    assert outcome2b.result["ok"] is False
+    assert "单位错误" in str(outcome2b.result.get("blocked") or "")

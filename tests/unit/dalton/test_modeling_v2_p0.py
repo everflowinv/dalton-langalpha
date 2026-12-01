@@ -5498,7 +5498,8 @@ async def test_p0b_earnings_deep_update_timeout_before_model_delta_and_report_re
                 "run_id": led["run_id"],
             }
         if label == "审稿":
-            return nine_revise
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {**nine_revise, **({"files": json.loads(m_files.group(1))} if m_files else {})}
         if label == "计算联动新路径":
             m_next = re.search(r"`(python3 \.agents/skills/dalton-model/scripts/model_edit\.py next-path [^`]+)`", prompt)
             assert m_next
@@ -5592,7 +5593,8 @@ async def test_p0b_earnings_deep_update_timeout_before_model_delta_and_report_re
             assert report_sha_after_rev["sha"] in prompt
             return {"files": ["drafts/2026-11-27-deep-FY26Q3.md"], "summary": label, "sha256": report_sha_after_rev["sha"]}
         if label == "复审 1" or label == "终稿审稿":
-            return nine_pass
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {**nine_pass, **({"files": json.loads(m_files.group(1))} if m_files else {})}
         if label == "产物核验":
             paths = [ln[2:].strip() for ln in prompt.splitlines() if ln.startswith("- ")]
             return {"files": [f"{p}|{'e' * 64}" for p in paths]}
@@ -8356,7 +8358,14 @@ async def test_p0b_r4_full_coverage_build_mode_propagates_to_report_revision_and
         if lbl == "语言审查 1":
             return {"files": ["drafts/2026-11-27-memo.md"], "summary": "lang1", "sha256": memo_sha}
         if lbl == "独立审稿":
-            return {"verdict": "revise", "summary": "update numbers", "must_fix": ["revise model"], "items": nine_items}
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {
+                "files": json.loads(m_files.group(1)) if m_files else [],
+                "verdict": "revise",
+                "summary": "update numbers",
+                "must_fix": ["revise model"],
+                "items": nine_items,
+            }
         if lbl == "计算联动新路径":
             return {"files": [f"{r_rel}/model_dump/rev-planned.json"], "summary": "v02", "next_path": "model/PDD-model-v02.xlsx"}
         if lbl == "模型联动修订":
@@ -9408,7 +9417,14 @@ async def test_p0b_r5_1_revise_model_probes_prebound_first_disk_checks_unchanged
         if lbl == "语言审查 1":
             return {"files": ["drafts/2026-11-27-deep-FY26Q3.md"], "summary": "lang1", "sha256": "3" * 64}
         if lbl == "审稿":
-            return {"verdict": "revise", "summary": "adjust model", "must_fix": ["fix eps"], "items": nine_items}
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {
+                "files": json.loads(m_files.group(1)) if m_files else [],
+                "verdict": "revise",
+                "summary": "adjust model",
+                "must_fix": ["fix eps"],
+                "items": nine_items,
+            }
         if lbl == "计算联动新路径":
             return {"files": [f"{r_rel}/model_dump/rev-planned.json"], "summary": "v03", "next_path": "model/PDD-model-v03.xlsx"}
         if lbl == "模型联动修订":
@@ -9438,7 +9454,14 @@ async def test_p0b_r5_1_revise_model_probes_prebound_first_disk_checks_unchanged
         if lbl == "修订 1":
             return {"files": ["drafts/2026-11-27-deep-FY26Q3.md"], "summary": "revised report", "sha256": "4" * 64}
         if lbl == "复审 1":
-            return {"verdict": "pass", "summary": "ok", "must_fix": [], "items": nine_items}
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {
+                "files": json.loads(m_files.group(1)) if m_files else [],
+                "verdict": "pass",
+                "summary": "ok",
+                "must_fix": [],
+                "items": nine_items,
+            }
         if lbl == "笔记语言审查":
             return {"files": [f"{r_rel}/reconcile.md"], "summary": "notes ok"}
         if lbl == "语言审查 2":
@@ -10460,7 +10483,14 @@ async def test_p0b_r6_4_probe_timeout_retries_once_and_degrades_without_aborting
         if lbl == "语言审查 1":
             return {"files": ["drafts/2026-11-27-deep-FY26Q3.md"], "summary": "lang1", "sha256": "3" * 64}
         if lbl == "审稿":
-            return {"verdict": "revise", "summary": "polish text", "must_fix": ["clarify wording"], "items": nine_items}
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {
+                "files": json.loads(m_files.group(1)) if m_files else [],
+                "verdict": "revise",
+                "summary": "polish text",
+                "must_fix": ["clarify wording"],
+                "items": nine_items,
+            }
         if lbl == "计算联动新路径":
             return {"files": [f"{r_rel}/model_dump/rev-planned.json"], "summary": "v03", "next_path": "model/PDD-model-v03.xlsx"}
         if lbl == "模型联动修订":
@@ -10492,7 +10522,14 @@ async def test_p0b_r6_4_probe_timeout_retries_once_and_degrades_without_aborting
         if lbl == "修订 1":
             return {"files": ["drafts/2026-11-27-deep-FY26Q3.md"], "summary": "revised", "sha256": "4" * 64}
         if lbl == "复审 1":
-            return {"verdict": "pass", "summary": "ok", "must_fix": [], "items": nine_items}
+            m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
+            return {
+                "files": json.loads(m_files.group(1)) if m_files else [],
+                "verdict": "pass",
+                "summary": "ok",
+                "must_fix": [],
+                "items": nine_items,
+            }
         if lbl == "笔记语言审查":
             return {"files": [f"{r_rel}/reconcile.md"], "summary": "notes ok"}
         if lbl == "语言审查 2":
@@ -12237,8 +12274,10 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
     modeled_done_prep = asyncio.Event()
     modeled_prompts: dict[str, str] = {}
 
-    def _review_pass() -> dict[str, Any]:
+    def _review_pass(prompt: str = "") -> dict[str, Any]:
+        m_files = re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
         return {
+            "files": json.loads(m_files.group(1)) if m_files else [],
             "verdict": "pass",
             "summary": "ok",
             "must_fix": [],
@@ -12271,7 +12310,7 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
             sha = hashlib.sha256((ws / draft_rel).read_bytes()).hexdigest()
             return {"files": [draft_rel, f"{r_rel}/reconcile.md"], "summary": "calib", "sha256": sha}
         if lbl == "审稿":
-            return _review_pass()
+            return _review_pass(prompt)
         if lbl == "笔记语言审查":
             for rel in (f"{r_rel}/reconcile.md", f"{r_rel}/thesis-calibration.md", f"{r_rel}/management-delta.md"):
                 _touch_text(f"{rel}.language.json", '{"rounds": [1, 2]}')
@@ -12394,7 +12433,7 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
             sha = hashlib.sha256((ws / draft_rel).read_bytes()).hexdigest()
             return {"files": [draft_rel, f"{r_rel}/reconcile.md"], "summary": "calib", "sha256": sha}
         if lbl == "审稿":
-            return _review_pass()
+            return _review_pass(prompt)
         if lbl == "笔记语言审查":
             for rel in (f"{r_rel}/reconcile.md", f"{r_rel}/thesis-calibration.md", f"{r_rel}/management-delta.md", f"{r_rel}/mapping.md", f"{r_rel}/model-delta.md"):
                 _touch_text(f"{rel}.language.json", '{"rounds": [1, 2]}')

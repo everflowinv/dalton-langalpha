@@ -352,15 +352,24 @@ class ScriptedHost:
                         for n in range(1, 10)
                     ],
                 }
-            if "files" not in result:
-                review_files = [
-                    "./drafts/2026-10-23-initial-coverage.md",
-                    "./research/2026-10-23-ic/questions.md",
-                    "./research/2026-10-23-ic/underwriting-summary.md",
-                ]
-                review_draft = opts.get("reviewDraft")
-                if isinstance(review_draft, str) and review_draft not in review_files:
-                    review_files.append(review_draft)
+            if "files" not in result or (
+                label not in self.by_label and result.get("files") == OUT["files"]
+            ):
+                m_files = re.search(
+                    r"(?:必须声明实际检查的全部文件|固定返回)\s*`(\[[^\]]*\])`",
+                    prompt,
+                )
+                if m_files:
+                    review_files = json.loads(m_files.group(1))
+                else:
+                    review_files = [
+                        "./drafts/2026-10-23-initial-coverage.md",
+                        "./research/2026-10-23-ic/questions.md",
+                        "./research/2026-10-23-ic/underwriting-summary.md",
+                    ]
+                    review_draft = opts.get("reviewDraft")
+                    if isinstance(review_draft, str) and review_draft not in review_files:
+                        review_files.append(review_draft)
                 result = {**result, "files": review_files}
         return result
 
@@ -1894,17 +1903,18 @@ async def test_first_review_pass_still_runs_round2_and_final_review() -> None:
 
 
 @pytest.mark.asyncio
-async def test_notes_get_two_rounds_after_the_loop_before_the_draft_round2() -> None:
-    """The write-once notes (background/lenses/branches/bullbear-quick) get
-    their own two-round batch after the revise loop and before the draft's
-    round 2; the batch names each note and excludes machine outputs."""
+async def test_notes_get_two_rounds_after_final_review_before_deliverables_check() -> None:
+    """In initial-coverage, the notes two-round batch runs after the final
+    review/revision path (so questions.md cannot be rewritten afterwards) and
+    before 产物核验; the batch names each note and excludes machine outputs."""
     host = ScriptedHost(by_label={"审稿": {"verdict": "pass", "summary": "ok", "must_fix": []}})
     result = await _run("initial-coverage", IC_PARAMS, host)
 
     labels = host.labels()
     idx = labels.index("笔记语言审查")
     assert idx > labels.index("审稿")
-    assert idx < labels.index("语言审查 2"), "notes batch precedes the draft's round 2"
+    assert idx > labels.index("语言审查 2"), "notes batch runs after post-pass lang2/final-review"
+    assert idx < labels.index("产物核验"), "notes batch precedes deliverables hash check"
     prompt = host.prompts[idx]
     assert "check_language" in prompt and "round=1" in prompt and "round=2" in prompt
     for note in (
@@ -1913,6 +1923,7 @@ async def test_notes_get_two_rounds_after_the_loop_before_the_draft_round2() -> 
         "industry.md",
         "valuation.md",
         "bullbear-quick.md",
+        "questions.md",
     ):
         assert note in prompt, note
     # Machine outputs are not listed for review; the exclusion sentence stands.
@@ -3314,4 +3325,147 @@ async def test_open_items_write_failure_returns_null_path_and_inline_open_items(
     assert "review-open-items.md" not in res["pm_instruction"]
     assert "open_items" in res["pm_instruction"]
     assert "不要再续跑" in res["pm_instruction"]
+
+
+@pytest.mark.asyncio
+async def test_initial_coverage_notes_review_runs_after_post_lang2_revision_before_deliverables() -> None:
+    """When initial-coverage passes review 1, post-pass 语言审查 2 edits the draft,
+    and 终稿审稿 returns revise (triggering 修订 1 which rewrites questions.md),
+    笔记语言审查 MUST run AFTER 修订 1 / 复审 1 pass and BEFORE 产物核验 so
+    questions.md.language.json binds the final questions.md hash."""
+    polished_sha = "7" * 64
+    revised_sha = "8" * 64
+    host = ScriptedHost(
+        by_label={
+            "审稿": {"verdict": "pass", "summary": "首审通过", "must_fix": []},
+            "语言审查 2": {
+                "files": ["./drafts/2026-10-23-initial-coverage.md"],
+                "summary": "润色改稿",
+                "sha256": polished_sha,
+            },
+            "终稿审稿": {
+                "verdict": "revise",
+                "summary": "润色后需同步底稿与正文",
+                "must_fix": ["同步 questions.md 结论"],
+            },
+            "修订 1": {
+                "files": [
+                    "./drafts/2026-10-23-initial-coverage.md",
+                    "./research/2026-10-23-ic/questions.md",
+                    "./research/2026-10-23-ic/underwriting-summary.md",
+                    "./research/2026-10-23-ic/knowledge-proposal.json",
+                ],
+                "summary": "已同步修订正文与 questions.md",
+                "sha256": revised_sha,
+                "needs_reunderwrite": False,
+                "underwriting_version": 1,
+            },
+            "复审 1": {"verdict": "pass", "summary": "第 3 审通过", "must_fix": []},
+        }
+    )
+    res = await _run("initial-coverage", IC_PARAMS, host)
+
+    assert res["ok"] is True, res["incomplete"]
+    assert res["review_rounds"] == 3
+    assert res["revise_rounds"] == 1
+    labels = host.labels()
+    rev1_idx = labels.index("修订 1")
+    rerev1_idx = labels.index("复审 1")
+    notes_idx = labels.index("笔记语言审查")
+    check_idx = labels.index("产物核验")
+    assert rev1_idx < rerev1_idx < notes_idx < check_idx, labels
+    notes_prompt = host.prompts[notes_idx]
+    assert "./research/2026-10-23-ic/questions.md" in notes_prompt
+    assert "明确排除报告正文 ./drafts/2026-10-23-initial-coverage.md" in notes_prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow", "params", "review_label", "draft_path", "required_verify_files", "needs_fc_host"),
+    [
+        (
+            "topic-research",
+            {"topic": "AI capex", "slug": "ai-capex", "workspace_dir": ".", "as_of": "2026-10-23"},
+            "独立审稿",
+            "./drafts/2026-10-23-topic-ai-capex.md",
+            [
+                "./research/2026-10-23-topic-ai-capex/number-audit.md",
+                "./research/2026-10-23-topic-ai-capex/cross-check.md",
+            ],
+            False,
+        ),
+        (
+            "earnings-deep-update",
+            {
+                "ticker": "META",
+                "company": "Meta",
+                "quarter": "FY26Q3",
+                "workspace_dir": ".",
+                "release_date": "2026-10-28",
+            },
+            "审稿",
+            "./drafts/2026-10-28-deep-FY26Q3.md",
+            [
+                "./research/2026-10-28-deep-FY26Q3/reconcile.md",
+                "./research/2026-10-28-deep-FY26Q3/thesis-calibration.md",
+                "./research/2026-10-28-deep-FY26Q3/management-delta.md",
+            ],
+            False,
+        ),
+        (
+            "full-coverage",
+            {"ticker": "META", "company": "Meta", "workspace_dir": ".", "as_of": "2026-10-23"},
+            "独立审稿",
+            "./drafts/2026-10-23-memo.md",
+            [
+                "./research/2026-10-23-fc/questions.md",
+                "./research/2026-10-23-fc/facts.md",
+                "model/META-model-v01.xlsx",
+                "./research/2026-10-23-fc/model_dump/model-check.md",
+            ],
+            True,
+        ),
+        (
+            "bullbear-doc",
+            {"ticker": "META", "company": "Meta", "workspace_dir": ".", "as_of": "2026-10-23"},
+            "META 审稿",
+            "./drafts/2026-10-23-bullbear.md",
+            [
+                "./research/2026-10-23-bullbear/fincheck.md",
+                "./research/2026-10-23-bullbear/consensus.md",
+            ],
+            False,
+        ),
+    ],
+    ids=["topic-research", "earnings-deep-update", "full-coverage", "bullbear-doc"],
+)
+async def test_review_dispatches_declare_and_require_verification_files(
+    tmp_path: Path,
+    workflow: str,
+    params: dict[str, Any],
+    review_label: str,
+    draft_path: str,
+    required_verify_files: list[str],
+    needs_fc_host: bool,
+) -> None:
+    """Every report reviewer declares the verification/input files it reads in
+    its prompt and requires them in result.files so journal replay checks their
+    hashes; omitting those verification files is rejected instead of passing."""
+    by_label = {
+        review_label: {
+            "files": [draft_path],
+            "verdict": "pass",
+            "summary": "只声明正文、漏掉核验文件",
+            "must_fix": [],
+        }
+    }
+    host = _make_review_loop_host(tmp_path, workflow, needs_fc_host, by_label)
+    res = await _run(workflow, params, host)
+
+    labels = host.labels()
+    rev_prompt = host.prompts[labels.index(review_label)]
+    for verify_path in required_verify_files:
+        assert verify_path in rev_prompt, f"{workflow} review prompt missing {verify_path}"
+    assert res["ok"] is False
+    assert any("未完整声明检查文件" in item for item in res["incomplete"]), res["incomplete"]
 

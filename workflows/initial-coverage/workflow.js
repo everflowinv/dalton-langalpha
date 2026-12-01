@@ -594,27 +594,6 @@ if (loop.earlyReturn !== null) return loop.earlyReturn
 const { review, lang2Done } = loop
 let { fix, rounds, finalReview, currentSha: currentDraftSha, lang2Sha, reviewPassed } = loop
 
-// 笔记两轮：一次写完、不再改的支线/背景笔记同样审两轮——第 1 轮审完按清单改，
-// 第 2 轮复核（改动过的文件再补一次 round=2 确认，绑定终态哈希）。
-const noteListLines = [
-  `- ${W}/drafts/${D}-background.md`,
-  `- ${W}/drafts/${D}-lenses.md`,
-  `- ${R}/industry.md`,
-  `- ${R}/valuation.md`,
-  `- ${R}/bullbear-quick.md`,
-  ...(isLegacyDraft ? [] : [`- ${R}/questions.md`]),
-].join('\n')
-const notesReview =
-  !draftOk || !reviewPassed
-    ? null
-    : await agent(
-        `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。每个文件先检查 <文件>.language.json 是否已有绑定当前文件 sha256 的 round=2 记录，已有则跳过不再重审；否则依次：1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n${noteListLines}\n清单之外本次运行写的其他给人读的 .md 笔记一并同法处理；明确排除报告正文 ${draftPath}（正文只由送审前的正文语言步骤修改，不得修改），${R}/underwriting-summary.md、json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 附属文件不审。返回处理过的文件列表与摘要。`,
-        { agentType: 'general-purpose', label: '笔记语言审查', phase: '审稿', schema: OUT }
-      )
-if (draftOk && reviewPassed && notesReview === null) {
-  incomplete.push('笔记语言审查失败（支线/背景笔记未完成两轮语言审查）')
-}
-
 // 第 2 轮语言审查：若首审直接通过（尚未润色），在此执行一次；
 // 改了稿且未达 3 轮上限时补一次终稿审稿（若 revise 则进入正常修订分支）。
 const preLang2Sha = currentDraftSha
@@ -675,6 +654,27 @@ if (draftOk && reviewPassed && lang2Sha === null) {
     if ('lang2Sha' in finalRes) lang2Sha = finalRes.lang2Sha
     reviewPassed = finalRes.reviewPassed
   }
+}
+
+// 笔记两轮：放在最后一次可能改写 questions.md 的修订与复审之后、产物核验之前——
+// 第 1 轮审完按清单改，第 2 轮复核（改动过的文件再补一次 round=2 确认，绑定终态哈希）。
+const noteListLines = [
+  `- ${W}/drafts/${D}-background.md`,
+  `- ${W}/drafts/${D}-lenses.md`,
+  `- ${R}/industry.md`,
+  `- ${R}/valuation.md`,
+  `- ${R}/bullbear-quick.md`,
+  ...(isLegacyDraft ? [] : [`- ${R}/questions.md`]),
+].join('\n')
+const notesReview =
+  !draftOk || !reviewPassed
+    ? null
+    : await agent(
+        `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。每个文件先检查 <文件>.language.json 是否已有绑定当前文件 sha256 的 round=2 记录，已有则跳过不再重审；否则依次：1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n${noteListLines}\n清单之外本次运行写的其他给人读的 .md 笔记一并同法处理；明确排除报告正文 ${draftPath}（正文只由送审前的正文语言步骤修改，不得修改），${R}/underwriting-summary.md、json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 附属文件不审。返回处理过的文件列表与摘要。`,
+        { agentType: 'general-purpose', label: '笔记语言审查', phase: '审稿', schema: OUT }
+      )
+if (draftOk && reviewPassed && notesReview === null) {
+  incomplete.push('笔记语言审查失败（支线/背景笔记未完成两轮语言审查）')
 }
 
 if (missing.length) incomplete.push(`支线失败：${missing.join('、')}`)
