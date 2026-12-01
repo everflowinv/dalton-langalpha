@@ -186,6 +186,11 @@ function scheduleInvalidate(workspaceId?: string | null): void {
       refetchCacheOnlyLists(qc, queryKeys.threads.byWorkspace(ws));
     }
     void qc.invalidateQueries({ queryKey: queryKeys.threads.recentAll() });
+    // DALTON-HOOK(mobile-web): the coverage tree's activity sort reads
+    // the full workspace list; refresh its timestamps when a turn ends.
+    if (workspaces.length > 0) {
+      void qc.invalidateQueries({ queryKey: queryKeys.workspaces.list({ view: 'all' }) });
+    }
     // A wait starting or ending moves the whole automations family: the chat
     // notice, the list and the run feed. Any other turn may be a scheduled
     // run, which the feed shows and stops polling for once a second page is
