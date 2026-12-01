@@ -836,7 +836,7 @@ def _wrapper_env_and_cmd(
     if extra_env:
         env.update(extra_env)
 
-    cmd = ["bash", str(wrapper_tmp / "deploy_main.sh"), *(args or [])]
+    cmd = ["bash", str(wrapper_tmp / "deploy_main.sh"), "--local-build", *(args or [])]
     return cmd, env
 
 

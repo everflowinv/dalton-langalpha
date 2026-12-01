@@ -88,6 +88,12 @@ BUILD_ARG_FLAGS=(
   --build-arg "all_proxy="
   --build-arg "DALTON_PYPI_MIRROR=${DALTON_PYPI_MIRROR}"
 )
+if [ -n "${INSTALL_FULL_CHROMIUM:-}" ]; then
+  BUILD_ARG_FLAGS+=(--build-arg "INSTALL_FULL_CHROMIUM=${INSTALL_FULL_CHROMIUM}")
+fi
+if [ -n "${INSTALL_OBSERVABILITY:-}" ]; then
+  BUILD_ARG_FLAGS+=(--build-arg "INSTALL_OBSERVABILITY=${INSTALL_OBSERVABILITY}")
+fi
 
 COMPOSE_ARGS=()
 if [ -n "$PROJECT_NAME" ]; then

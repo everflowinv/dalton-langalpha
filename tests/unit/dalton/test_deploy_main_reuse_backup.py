@@ -185,7 +185,7 @@ WAIT_IDLE_SCRIPT="{env_ctx['wait_idle']}"
 get_dalton_alembic_version() {{ {dalton_fn}; }}
 get_upstream_alembic_version() {{ {upstream_fn}; }}
 {extra_setup}
-run_deploy_main {args}
+run_deploy_main --local-build {args}
 """
     return subprocess.run(
         ["bash", "-c", script],
@@ -712,7 +712,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --local-build --reuse-backup-minutes 60
 """
     res = subprocess.run(
         ["bash", "-c", script],

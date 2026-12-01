@@ -705,7 +705,7 @@ def _run_deploy(
     args: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     repo = Path(ctx["repo"])
-    cmd = ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), *(args or [])]
+    cmd = ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), "--local-build", *(args or [])]
     return subprocess.run(cmd, env=_deploy_env_dict(ctx, tmp_path, extra_env), capture_output=True, text=True, check=False)
 
 
@@ -802,7 +802,7 @@ def test_image_rebuilt_for_python_and_chart_render_inputs_with_candidate_tag_and
         idx_promote = events.index(f"docker:tag:{candidate_tag}->dalton-langalpha-backend:latest")
         idx_fe_start = events.index("frontend_build:start")
         idx_recreate = events.index(
-            "docker:compose_up:compose -p dalton-langalpha -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --force-recreate backend crawler"
+            "docker:compose_up:compose -p dalton-langalpha -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --no-build --force-recreate backend crawler"
         )
 
         assert idx_tag_rb < idx_build < idx_run < idx_promote < idx_fe_start < idx_recreate, (
@@ -919,7 +919,7 @@ def test_revert_after_image_rebuild_restores_rollback_tag_and_recreates_with_sam
 
     idx_restore_tag = post_reset.index(f"docker:tag:{rollback_tag}->dalton-langalpha-backend:latest")
     idx_revert_recreate = post_reset.index(
-        "docker:compose_up:compose -p dalton-langalpha -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --force-recreate backend crawler"
+        "docker:compose_up:compose -p dalton-langalpha -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --no-build --force-recreate backend crawler"
     )
     assert idx_restore_tag < idx_revert_recreate, f"Unexpected post-reset order: {post_reset}"
     assert not any(e.startswith("docker:restart:") for e in post_reset)
@@ -1053,7 +1053,7 @@ def _run_and_interrupt_at_marker(
 ) -> subprocess.CompletedProcess[str]:
     repo = Path(ctx["repo"])
     proc = subprocess.Popen(
-        ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh")],
+        ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), "--local-build"],
         env=_deploy_env_dict(ctx, case_dir),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

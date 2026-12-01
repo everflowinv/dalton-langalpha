@@ -887,7 +887,7 @@ def _run_deploy(
         env["DALTON_BRIDGE_WAIT_TIMEOUT"] = "30"
     if extra_env:
         env.update(extra_env)
-    cmd = ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), *(args or [])]
+    cmd = ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), "--local-build", *(args or [])]
     return subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
 
 
@@ -1167,7 +1167,7 @@ def test_research_host_signal_during_drain_undrains_without_kickstart(tmp_path: 
         "DALTON_BRIDGE_WAIT_TIMEOUT": "30",
     }
     proc = subprocess.Popen(
-        ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), "--bridge"],
+        ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), "--local-build", "--bridge"],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2353,7 +2353,7 @@ def test_full_deploy_under_bash_x_never_leaks_compose_or_launchctl_tokens(tmp_pa
         "DALTON_BRIDGE_WAIT_TIMEOUT": "30",
     }
     res = subprocess.run(
-        ["bash", "-x", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), "--bridge", "--recreate"],
+        ["bash", "-x", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), "--local-build", "--bridge", "--recreate"],
         env=env,
         capture_output=True,
         text=True,

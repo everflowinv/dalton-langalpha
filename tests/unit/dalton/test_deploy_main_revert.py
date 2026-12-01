@@ -434,7 +434,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{wait_idle}"
-run_deploy_main
+run_deploy_main --local-build
 """
     res = subprocess.run(
         ["bash", "-c", script],
@@ -794,7 +794,7 @@ exit 0
     backend_up_idx = next(
         i
         for i, line in enumerate(trace_lines)
-        if "-f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps backend" in line
+        if "-f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --no-build backend" in line
     )
     crawler_logs_idx = trace_lines.index("docker:logs --timestamps dalton-langalpha-crawler-1")
     crawler_up_idx = next(
@@ -1038,7 +1038,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{wait_idle}"
-run_deploy_main
+run_deploy_main --local-build
 """
     res = subprocess.run(
         ["bash", "-c", script],
@@ -1163,7 +1163,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{wait_idle}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --local-build --reuse-backup-minutes 60
 """
     res = subprocess.run(
         ["bash", "-c", script],
