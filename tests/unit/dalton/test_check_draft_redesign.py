@@ -240,9 +240,9 @@ async def test_false_positive_gaap_op_income_vs_non_gaap_or_segment_or_other_per
 
 
 @pytest.mark.asyncio
-async def test_derived_percentage_computed_from_source_raw_values() -> None:
-    """Variance / growth / share percentages verify when raw values exist in the cited source(s),
-    and fall back to unverified ('来源里没有该项') when raw values are insufficient."""
+async def test_derived_percentage_computed_from_source_raw_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Derived percentages are NOT guessed deterministically without explicit operands;
+    they verify as ``derived`` when the judge supplies an explicit formula + two verbatim anchored operands."""
     thesis_doc = {
         "evidence": [
             {
@@ -283,11 +283,66 @@ async def test_derived_percentage_computed_from_source_raw_values() -> None:
         "[引用2]: evidence:E-REV-YOY\n"
         "[引用3]: evidence:E-OPM\n"
     )
+    # Without LLM explicit operands, derived ratios are NOT brute-forced from source items
+    res_no_llm = await aaudit_draft(
+        draft, thesis_doc=thesis_doc, use_llm_judge=False, user_id="local-dev-user"
+    )
+    assert res_no_llm.matched == 0
+    assert len(res_no_llm.unverified) == 3
+
+    async def _derived_assist(
+        task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kwargs: Any
+    ) -> AssistResult:
+        if task == "audit.label_figures":
+            return AssistResult(
+                ok=True,
+                data={
+                    "items": [
+                        {"id": f["id"], "metric": f.get("metric") or "", "period": f.get("period") or "", "unit": "pct", "kind": "derived"}
+                        for f in payload.get("extracted_figures") or []
+                    ],
+                    "extra_figures": [],
+                },
+                model="test-model",
+            )
+        items = []
+        for f in payload.get("figures") or []:
+            raw = f["raw"]
+            if raw == "2.8%":
+                items.append({
+                    "id": f["id"], "verdict": "derived", "formula": "variance", "quote_metric_raw": "总营收指引中点",
+                    "operands": [
+                        {"source_id": "E-GUID-CONS", "quote": "4Q26 总营收指引中点为 2250.0 CNY_mn", "quote_number_raw": "2250.0", "quote_metric_raw": "总营收指引中点", "period": "4Q26"},
+                        {"source_id": "E-GUID-CONS", "quote": "市场一致预期总营收为 2188.7 CNY_mn", "quote_number_raw": "2188.7", "quote_metric_raw": "市场一致预期总营收", "period": "4Q26"},
+                    ],
+                    "explanation": "(2250.0 - 2188.7) / 2188.7 = 2.8%",
+                })
+            elif raw == "15.0%":
+                items.append({
+                    "id": f["id"], "verdict": "derived", "formula": "growth", "quote_metric_raw": "总营收",
+                    "operands": [
+                        {"source_id": "E-REV-YOY", "quote": "3Q26 总营收为 1150.0 CNY_mn", "quote_number_raw": "1150.0", "quote_metric_raw": "总营收", "period": "3Q26"},
+                        {"source_id": "E-REV-YOY", "quote": "3Q25 总营收为 1000.0 CNY_mn", "quote_number_raw": "1000.0", "quote_metric_raw": "总营收", "period": "3Q25"},
+                    ],
+                    "explanation": "(1150 - 1000) / 1000 = 15.0%",
+                })
+            else:
+                items.append({
+                    "id": f["id"], "verdict": "derived", "formula": "ratio", "quote_metric_raw": "GAAP 营业利润",
+                    "operands": [
+                        {"source_id": "E-OPM", "quote": "3Q26 GAAP 营业利润 845.0 CNY_mn", "quote_number_raw": "845.0", "quote_metric_raw": "GAAP 营业利润", "period": "3Q26"},
+                        {"source_id": "E-OPM", "quote": "总营收 8450.0 CNY_mn", "quote_number_raw": "8450.0", "quote_metric_raw": "总营收", "period": "3Q26"},
+                    ],
+                    "explanation": "845 / 8450 = 10.0%",
+                })
+        return AssistResult(ok=True, data={"items": items}, model="test-model")
+
+    stub = create_autospec(assist_json, side_effect=_derived_assist)
+    monkeypatch.setattr(numbers_mod, "assist_json", stub)
+    monkeypatch.setattr(audit_mod, "assist_json", stub)
+
     res = await aaudit_draft(
-        draft,
-        thesis_doc=thesis_doc,
-        use_llm_judge=False,
-        user_id="local-dev-user",
+        draft, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user"
     )
     assert res.passed, f"Unexpected unmatched: {res.unmatched}"
     assert res.matched == 3
@@ -743,19 +798,19 @@ async def test_incremental_paragraph_cache_only_reaudits_modified_paragraph(
 async def test_skip_rules_exclude_non_verifiable_numbers_from_extraction_and_llm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Dates, years, quarter labels (3Q26, FY2026, FY26Q3), [引用N], section numbers,
-    ranking ordinals, and earnings call times are skipped and never sent to LLM."""
+    """Explicit non-data tokens (dates, years, quarter labels, [引用N], section numbers,
+    tickers, EX-99.1 exhibit codes, and earnings call times) are skipped and never sent to LLM;
+    rankings (e.g. Top 10) are NOT hard-skipped and are left for paragraph-level LLM judgment."""
     assert normalize_period("FY26Q3") == "3Q26"
     assert normalize_period("FY2026Q3") == "3Q26"
     assert normalize_period("3QFY26") == "3Q26"
     assert normalize_period("2026年三季度") == "3Q26"
 
     draft = (
-        "# 1.2 美团 FY26Q3 深度点评\n\n"
+        "# 1.2 美团（3690.HK）FY26Q3 深度点评\n\n"
         "## 2.1 业绩回顾\n"
-        "本报告发布于 2026-11-30（2026年11月30日，Nov 30, 2026），覆盖 2025-2027E 财年与 3Q26、FY2026、Q3 2026。\n"
-        "业绩电话会于北京时间 20:00（8:00 AM ET / 晚上 8 点 30 分 / UTC+8）召开，详见第 3.2 节、Section 4.1、表 2 及图 15。\n"
-        "公司在本地生活行业排名第 1，位列 Top 10（No. 1 / #1 / 1st），参考 [引用1] 与 [引用12]。\n"
+        "本报告发布于 2026-11-30（2026年11月30日，Nov 30, 2026），覆盖 2025-2027E 财年与 3Q26、FY2026、Q3 2026，附件见 EX-99.1。\n"
+        "业绩电话会于北京时间 20:00（8:00 AM ET / 晚上 8 点 30 分 / UTC+8）召开，详见第 3.2 节、Section 4.1、表 2 及图 15，参考 [引用1] 与 [引用12]。\n"
         "3Q26 GAAP 营业利润为 8.45 亿元 [引用1]。\n\n"
         "## 引用\n"
         "[引用1]: evidence:E-SKIP-01\n"
