@@ -1037,6 +1037,10 @@ class HostTaskManager(HostRunnerMixin):
                 "timed_out": True,
                 "timeout_s": eff_timeout,
                 **snap,
+                # A concurrent drain may have synced state; this response still reports not-ready.
+                "state_synced": False,
+                "ready_to_release_lock": False,
+                "ready_for_handoff": False,
             }
 
         first_attempt = True
