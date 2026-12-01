@@ -19052,6 +19052,8 @@ async def _resolve_verified_automation_run_id(
 async def _load_finishing_automation_runs_in_tx(
     cur: Any,
     owned_conn: Any,
+    *,
+    settled_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Load and enrich all `dalton_channel_automation_runs` rows currently in `status = 'finishing'`."""
     from src.dalton.settings import (
@@ -19066,9 +19068,10 @@ async def _load_finishing_automation_runs_in_tx(
         """
         SELECT * FROM dalton_channel_automation_runs
         WHERE status = 'finishing'
-          AND updated_at < NOW() - INTERVAL '2 minutes'
+          AND (NOT %s OR updated_at < NOW() - INTERVAL '2 minutes')
         ORDER BY created_at ASC
-        """
+        """,
+        (settled_only,),
     )
     automation_runs = [dict(r) for r in await cur.fetchall()]
     for auto_row in automation_runs:
@@ -19160,7 +19163,7 @@ async def list_finishing_automation_runs(
                         required=require_gateway_epoch,
                     )
                 automation_runs = await _load_finishing_automation_runs_in_tx(
-                    cur, owned_conn
+                    cur, owned_conn, settled_only=True
                 )
                 return {
                     "automation_runs": _json_safe_rows(automation_runs),
