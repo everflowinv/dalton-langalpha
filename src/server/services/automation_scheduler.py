@@ -144,6 +144,12 @@ class AutomationScheduler:
 
     async def _sweep(self) -> None:
         await self._sweep_abandoned_firings()
+        # DALTON-HOOK(backend-drain): do not dispatch parked firings while Postgres drain mode is active
+        from src.server.database.backend_drain import is_backend_draining
+
+        if await is_backend_draining(ignore_closed_pool=True):
+            logger.info("[SCHEDULER] Backend is draining; skipping parked firing sweeps")
+            return
         await self._sweep_parked_firings()
         # DALTON-HOOK(automation-capacity-retry): sweep DB-parked capacity backoff retries across workers
         from src.dalton.automations.capacity_retry import sweep_capacity_parked
@@ -252,10 +258,17 @@ class AutomationScheduler:
         loop, since its webhooks can take a channel's timeout each and must
         not hold up the next claim."""
         now = datetime.now(timezone.utc)
-        claimed = await auto_db.claim_due_automations(
-            now=now,
-            server_id=self._server_id,
-        )
+        # DALTON-HOOK(backend-drain): pause claiming new scheduled automations while Postgres drain mode is active
+        from src.server.database.backend_drain import is_backend_draining
+
+        if await is_backend_draining(now=now, ignore_closed_pool=True):
+            logger.info("[SCHEDULER] Backend is draining; skipping claim of due automations")
+            claimed = []
+        else:
+            claimed = await auto_db.claim_due_automations(
+                now=now,
+                server_id=self._server_id,
+            )
         if claimed:
             logger.info(f"[SCHEDULER] Claimed {len(claimed)} due automations")
 

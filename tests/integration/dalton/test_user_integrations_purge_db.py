@@ -533,7 +533,7 @@ def test_d064_migration_upgrade_head_and_downgrade_roundtrip(dalton_schema, test
     command.upgrade(cfg, "head")
     with psycopg.connect(test_db_uri) as conn:
         ver = conn.execute("SELECT version_num FROM alembic_version_dalton").fetchone()
-        assert ver is not None and ver[0] == "d065"
+        assert ver is not None and ver[0] == "d066"
         for tbl in (
             "dalton_user_integrations",
             "dalton_user_integration_oauth_states",

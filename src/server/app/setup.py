@@ -974,6 +974,18 @@ async def _lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Failed to start MarketDataFeed: {e}")
 
+    # DALTON-HOOK(backend-drain): clear lease-expired or stale-heartbeat Postgres drain state for this slot before starting AutomationScheduler (normal exit is stopped explicitly by deploy script)
+    try:
+        from src.server.database.backend_drain import clear_expired_drain
+
+        cleared_drains = await clear_expired_drain(clear_restarting=False)
+        if cleared_drains:
+            logger.warning(
+                f"Cleared {cleared_drains} stale backend drain state(s) on startup"
+            )
+    except Exception as e:
+        logger.warning(f"Failed to clear stale backend drain state on startup: {e}")
+
     # Start AutomationScheduler (polling loop for time-based triggers)
     try:
         from src.server.services.automation_scheduler import AutomationScheduler

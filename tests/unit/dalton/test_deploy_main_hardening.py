@@ -625,7 +625,20 @@ case "${{1:-}}" in
     exit 0
     ;;
   exec)
-    if [[ "$*" == *"alembic_version_dalton"* ]]; then
+    if [[ "$*" == *"src.server.ops.drain"* ]]; then
+      if [[ "$*" == *" status"* ]]; then
+        echo '{{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}}'
+      else
+        echo '{{"draining":true}}'
+      fi
+      exit 0
+    elif [[ "$*" == *"DALTON_DRAIN_STOPPED"* ]]; then
+      echo "DALTON_DRAIN_STOPPED"
+      exit 0
+    elif [[ "$*" == *"DALTON_DRAIN_RESTARTING"* ]]; then
+      echo "DALTON_DRAIN_RESTARTING"
+      exit 0
+    elif [[ "$*" == *"alembic_version_dalton"* ]]; then
       echo "d040"
       exit 0
     elif [[ "$*" == *"alembic_version"* ]]; then
@@ -1426,7 +1439,7 @@ def test_reexec_handshake_runs_updated_script_once_under_same_lock(tmp_path: Pat
     (seed / "scripts/dalton/ops/prod/deploy_main.sh").write_text(deploy_v2)
     v2 = _commit_and_push_seed(seed, "v2 updates deploy_main.sh")
 
-    res = _run_via_wrapper(ctx, tmp_path, args=["--bridge"])
+    res = _run_via_wrapper(ctx, tmp_path, args=["--bridge", "--wait-full-idle"])
     assert res.returncode == 0, res.stdout + res.stderr
     assert f"deploy script changed in {v2}; handshake ok (protocol=2); re-executing updated script" in res.stdout
     assert res.stdout.count("re-executing updated script") == 1
@@ -1456,7 +1469,7 @@ def test_reexec_for_companion_wait_idle_change_and_no_reexec_when_unchanged(tmp_
     (Path(ctx1["seed"]) / "scripts/dalton/ops/prod/wait_backend_idle.sh").chmod(0o755)
     v2 = _commit_and_push_seed(Path(ctx1["seed"]), "v2 updates wait_backend_idle.sh")
 
-    res1 = _run_via_wrapper(ctx1, c1)
+    res1 = _run_via_wrapper(ctx1, c1, args=["--wait-full-idle"])
     assert res1.returncode == 0, res1.stdout + res1.stderr
     assert f"deploy script changed in {v2}; handshake ok (protocol=2); re-executing updated script" in res1.stdout
     assert wait_trace.read_text().splitlines() == ["wait_idle_v1", "wait_idle_v2"]

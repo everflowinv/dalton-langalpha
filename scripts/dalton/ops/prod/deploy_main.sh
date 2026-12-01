@@ -65,11 +65,17 @@ BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT="${DALTON_BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT:
 BACKEND_IMAGE_IMPORT_CHECK_CODE='import uvloop, uvicorn, src.dalton.crawl_service, src.dalton.crawl_service.__main__, src.dalton.download_ticket, src.server.http_protocol, src.server.app'
 CONTAINER_LOG_DIR="${DALTON_CONTAINER_LOG_DIR:-${HOME:-/tmp}/Library/Logs/Dalton/containers}"
 CONTAINER_LOG_RETENTION_DAYS=14
-BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
+BACKEND_CONTAINER="${DALTON_BACKEND_CONTAINER:-dalton-langalpha-backend-1}"
+DRAIN_DEADLINE_MIN="${DALTON_DRAIN_DEADLINE_MIN:-15}"
+DRAIN_POLL_S="${DALTON_DRAIN_POLL_S:-30}"
+DRAIN_TARGET="${DALTON_DRAIN_TARGET:-default}"
+BACKEND_DRAIN_STARTED=0
+BACKEND_DRAIN_ID=""
+BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; WAIT_FULL_IDLE=0; EXPECT=""; REUSE_BACKUP_MIN=""
 
 usage() {
   cat <<'EOF'
-Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
+Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--wait-full-idle] [--expect-migration dNNN] [--reuse-backup-minutes N]
   Waits for backend idle, reads pre-deploy DB revisions, fetches origin once and pins
   TARGET=origin/dalton/main, verifies HEAD is an ancestor of TARGET and migration directories
   are clean (ignoring __pycache__/ and *.pyc), re-checks migration directories and heads right
@@ -110,6 +116,8 @@ Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--e
                             deploy) when the dump itself was taken at the database's current migration heads.
   --expect-migration dNNN   Verify post-deploy dalton migration starts with dNNN.
   --recreate                Recreate backend/crawler containers using explicit Compose files after config check.
+  --wait-full-idle          Use legacy wait_backend_idle.sh full-idle waiting before backup and restart instead of
+                            bounded Postgres backend drain mode (default deadline: DALTON_DRAIN_DEADLINE_MIN=15 min).
   --bridge                  Update com.dalton.research-host (pin expected Guidepoint ownership + drain + kickstart
                             with confirmed new-PID check + /healthz matching pinned owner/lock/standby for both
                             research_host_8951 and legacy_proxy_8943), com.dalton.alphaengine-mcp (:8950, when
@@ -133,6 +141,7 @@ parse_deploy_args() {
       --research-host) RESEARCH_HOST=1;;
       --gateway) GATEWAY=1;;
       --recreate) RECREATE=1;;
+      --wait-full-idle) WAIT_FULL_IDLE=1;;
       --expect-migration)
         if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
           echo "ERROR: --expect-migration requires a revision argument (e.g. dNNN)" >&2
@@ -3145,6 +3154,9 @@ _on_deploy_interrupt_signal() {
       echo "     DALTON_REPO_ROOT=\"${REPO_ROOT}\" DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && undrain_research_host'" >&2
       echo "     curl -fsS -m5 http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz" >&2
     fi
+  fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    _stop_backend_drain || true
   fi
   if [ "${IMAGE_REBUILT:-0}" = "1" ] && [ "${BACKEND_TOUCHED:-0}" = "0" ] && [ "${CRAWLER_TOUCHED:-0}" = "0" ] && [ "${IMAGE_ROLLBACK_TAG_CREATED:-0}" = "1" ]; then
     echo "WARN: deploy interrupted by SIG${sig} after backend image promotion (before container recreate); restoring ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG} and preserving pending image state" >&2
@@ -6269,6 +6281,9 @@ revert_deploy() {
       failed_steps+=("research_host_undrain")
     fi
   fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    _stop_backend_drain || true
+  fi
 
   # If the backend image was promoted to :latest before any container was touched (e.g.
   # frontend build or pre-restart check failed), restore :latest from the rollback tag before
@@ -6557,6 +6572,12 @@ revert_deploy() {
       echo "POST-REVERT CHECK: public edge check FAILED"
       post_ok=0
       failed_steps+=("public_edge_check")
+    fi
+  fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    if ! _stop_backend_drain; then
+      post_ok=0
+      failed_steps+=("backend_drain_stop")
     fi
   fi
   if [ "$post_ok" = "1" ]; then
@@ -7944,6 +7965,641 @@ _pre_restart_busy() {
   [ "$(docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -Atc "$total_sql")" != "0" ]
 }
 
+_sanitize_drain_token() {
+  local val="${1:-}" fallback="${2:-}"
+  if [[ "$val" =~ ^[A-Za-z0-9_.:-]+$ ]]; then
+    printf '%s' "$val"
+  else
+    printf '%s' "$fallback"
+  fi
+}
+
+_monotonic_now_s() {
+  local py=""
+  if py=$(_resolve_deploy_python 2>/dev/null); then
+    "$py" -B -c 'import time; print(int(time.monotonic()))' 2>/dev/null && return 0
+  fi
+  date +%s
+}
+
+_run_cmd_bounded_timeout() {
+  local secs="${1:-15}" py=""
+  shift
+  if ! [[ "$secs" =~ ^[1-9][0-9]*$ ]]; then
+    secs=15
+  fi
+  if py=$(_resolve_deploy_python 2>/dev/null); then
+    "$py" -B -c '
+import os
+import signal
+import subprocess
+import sys
+
+timeout_s = float(sys.argv[1])
+cmd = sys.argv[2:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+
+def _kill_pg() -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+def _on_sig(signum, _frame) -> None:
+    _kill_pg()
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, _on_sig)
+signal.signal(signal.SIGINT, _on_sig)
+try:
+    sys.exit(proc.wait(timeout=timeout_s))
+except subprocess.TimeoutExpired:
+    _kill_pg()
+    sys.exit(124)
+' "$secs" "$@"
+    return $?
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+    return $?
+  fi
+  "$@"
+}
+
+_backend_drain_cmd() {
+  docker exec "${BACKEND_CONTAINER:-dalton-langalpha-backend-1}" /app/.venv/bin/python -m src.server.ops.drain "$@"
+}
+
+_backend_drain_cmd_timeout() {
+  local secs="${1:-15}"
+  shift
+  _run_cmd_bounded_timeout "$secs" docker exec "${BACKEND_CONTAINER:-dalton-langalpha-backend-1}" /app/.venv/bin/python -m src.server.ops.drain "$@"
+}
+
+_stop_backend_drain_via_postgres() {
+  local target="$1" drain_id="$2" timeout_s="${3:-10}"
+  local safe_target="" safe_id="" where_clause="" sql="" out="" rc=0
+  safe_target=$(_sanitize_drain_token "$target" "default")
+  safe_id=$(_sanitize_drain_token "$drain_id" "")
+  where_clause="target = '${safe_target}' AND draining = TRUE"
+  if [ -n "$safe_id" ]; then
+    where_clause="${where_clause} AND (drain_id IS NULL OR drain_id = '${safe_id}')"
+  fi
+  sql="BEGIN; SET LOCAL statement_timeout = '8000'; SET LOCAL lock_timeout = '5000'; SELECT pg_advisory_xact_lock(hashtext('dalton_backend_drain:${safe_target}')); UPDATE dalton_backend_drain SET draining = FALSE, drain_id = NULL, phase = 'draining', started_at = NULL, deadline_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL, heartbeat_ttl_seconds = NULL, initiator = NULL, reason = NULL, updated_at = NOW() WHERE ${where_clause}; COMMIT; SELECT 'DALTON_DRAIN_STOPPED';"
+  set +e
+  out=$(_run_cmd_bounded_timeout "$timeout_s" docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc "$sql" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx 'DALTON_DRAIN_STOPPED'; then
+    return 0
+  fi
+  if printf '%s' "$out" | grep -qiE 'relation "dalton_backend_drain" does not exist|42P01'; then
+    return 0
+  fi
+  printf '%s' "$out"
+  return 1
+}
+
+_drain_id_is_active_in_postgres() {
+  local target="$1" drain_id="$2" timeout_s="${3:-5}"
+  local safe_target="" safe_id="" sql="" out="" rc=0
+  safe_target=$(_sanitize_drain_token "$target" "default")
+  safe_id=$(_sanitize_drain_token "$drain_id" "")
+  [ -n "$safe_id" ] || return 1
+  sql="SET statement_timeout = '3000'; SELECT 'DALTON_DRAIN_ACTIVE' FROM dalton_backend_drain WHERE target = '${safe_target}' AND draining = TRUE AND drain_id = '${safe_id}' LIMIT 1;"
+  set +e
+  out=$(_run_cmd_bounded_timeout "$timeout_s" docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc "$sql" 2>/dev/null)
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx 'DALTON_DRAIN_ACTIVE'
+}
+
+_mark_backend_drain_restarting() {
+  if [ "${BACKEND_DRAIN_STARTED:-0}" != "1" ]; then
+    return 0
+  fi
+  local deadline_mono="${1:-}" now_mono=0 rem=0 pg_t=4 cli_t=4
+  local target="" safe_id="" where_clause="" sql="" out="" rc=0
+  if [ -n "$deadline_mono" ]; then
+    now_mono=$(_monotonic_now_s)
+    rem=$(( deadline_mono - now_mono ))
+    if [ "$rem" -gt 0 ] && [ "$rem" -lt "$pg_t" ]; then
+      pg_t="$rem"
+    fi
+  fi
+  target=$(_sanitize_drain_token "${DRAIN_TARGET:-default}" "default")
+  safe_id=$(_sanitize_drain_token "${BACKEND_DRAIN_ID:-}" "")
+  where_clause="target = '${target}' AND draining = TRUE"
+  if [ -n "$safe_id" ]; then
+    where_clause="${where_clause} AND (drain_id IS NULL OR drain_id = '${safe_id}')"
+  fi
+  sql="BEGIN; SET LOCAL statement_timeout = '3000'; SET LOCAL lock_timeout = '2000'; SELECT pg_advisory_xact_lock(hashtext('dalton_backend_drain:${target}')); UPDATE dalton_backend_drain SET phase = 'restarting', heartbeat_at = NOW(), updated_at = NOW() WHERE ${where_clause}; COMMIT; SELECT 'DALTON_DRAIN_RESTARTING';"
+  set +e
+  out=$(_run_cmd_bounded_timeout "$pg_t" docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc "$sql" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx 'DALTON_DRAIN_RESTARTING'; then
+    return 0
+  fi
+  if [ -n "$deadline_mono" ]; then
+    now_mono=$(_monotonic_now_s)
+    rem=$(( deadline_mono - now_mono ))
+    if [ "$rem" -gt 0 ] && [ "$rem" -lt "$cli_t" ]; then
+      cli_t="$rem"
+    fi
+  fi
+  local cli_inner_t=$(( cli_t > 1 ? cli_t - 1 : 1 ))
+  local -a cli_args=(mark-restarting --target "$target" --timeout-seconds "$cli_inner_t")
+  if [ -n "$safe_id" ]; then
+    cli_args+=(--drain-id "$safe_id")
+  fi
+  set +e
+  out=$(_backend_drain_cmd_timeout "$cli_t" "${cli_args[@]}" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+    echo "WARN: failed to mark backend drain phase=restarting (exit=${rc}): ${out}" >&2
+  fi
+  return 0
+}
+
+_stop_backend_drain() {
+  local target="" safe_id="" attempt=1 pg_out="" pg_rc=0 stop_out="" stop_rc=0
+  target=$(_sanitize_drain_token "${DRAIN_TARGET:-default}" "default")
+  safe_id=$(_sanitize_drain_token "${BACKEND_DRAIN_ID:-}" "")
+  local -a cli_args=(stop --target "$target" --timeout-seconds 8)
+  if [ -n "$safe_id" ]; then
+    cli_args+=(--drain-id "$safe_id")
+  fi
+
+  while [ "$attempt" -le 3 ]; do
+    pg_rc=0
+    pg_out=$(_stop_backend_drain_via_postgres "$target" "$safe_id" 10) || pg_rc=$?
+    if [ "$pg_rc" -eq 0 ]; then
+      BACKEND_DRAIN_STARTED=0
+      echo "$(date '+%T') backend drain stopped (target=${target}, drain_id=${safe_id:-none}, via=postgres)"
+      return 0
+    fi
+    stop_rc=0
+    set +e
+    stop_out=$(_backend_drain_cmd_timeout 10 "${cli_args[@]}" 2>&1)
+    stop_rc=$?
+    set -e
+    if [ "$stop_rc" -eq 0 ] && printf '%s' "$stop_out" | grep -q '"draining"'; then
+      BACKEND_DRAIN_STARTED=0
+      echo "$(date '+%T') backend drain stopped (target=${target}, drain_id=${safe_id:-none}, via=backend_cli)"
+      return 0
+    fi
+    if [ "$stop_rc" -eq 3 ]; then
+      BACKEND_DRAIN_STARTED=0
+      return 0
+    fi
+    echo "WARN: backend drain stop attempt ${attempt}/3 failed (pg_rc=${pg_rc}: ${pg_out:-none}; cli_rc=${stop_rc}: ${stop_out:-none})" >&2
+    if [ "$attempt" -lt 3 ]; then
+      sleep 1
+    fi
+    attempt=$(( attempt + 1 ))
+  done
+  echo "ERROR: failed to clear backend drain mode after 3 attempts (target=${target}, drain_id=${safe_id:-none}); clear manually with: docker exec ${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1} psql -U postgres -d postgres -c \"UPDATE dalton_backend_drain SET draining = FALSE, drain_id = NULL, phase = 'draining', updated_at = NOW() WHERE target = '${target}';\"" >&2
+  return 1
+}
+
+_on_deploy_exit() {
+  local rc=$?
+  if [ -n "${ACTIVE_REEXEC_CHILD_PID:-}" ]; then
+    return "$rc"
+  fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    _stop_backend_drain || true
+  fi
+  return "$rc"
+}
+
+_parse_backend_drain_status_stdin() {
+  local py=""
+  py=$(_resolve_deploy_python) || return 1
+  "$py" -B -c '
+import json
+import sys
+
+raw = sys.stdin.read().strip()
+if not raw:
+    sys.exit(1)
+try:
+    data = json.loads(raw)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+required = (
+    "in_progress_conversations",
+    "in_progress_subagents",
+    "running_automations",
+    "pending_automations",
+)
+if not all(k in data for k in required):
+    sys.exit(1)
+conv = int(data["in_progress_conversations"])
+sub = int(data["in_progress_subagents"])
+claimed_auto = int(data.get("claimed_pending_automations") or 0)
+run_auto = int(data["running_automations"])
+active_auto = int(data["active_automations"]) if "active_automations" in data else (claimed_auto + run_auto)
+due_auto = int(data.get("due_automations") or 0)
+parked_auto = int(data.get("parked_automations") or 0)
+pend_auto = int(data["pending_automations"])
+outbox_notif = int(data.get("in_progress_outbox_notifications") or 0)
+idle = 1 if (conv == 0 and sub == 0 and active_auto == 0 and outbox_notif == 0) else 0
+expired = 1 if data.get("expired") else 0
+draining = 1 if data.get("draining") else 0
+rem_raw = data.get("remaining_seconds")
+rem = int(rem_raw) if isinstance(rem_raw, (int, float)) and not isinstance(rem_raw, bool) else -1
+print(f"SUMMARY|{idle}|{expired}|{draining}|{rem}|{conv}|{sub}|{claimed_auto}|{run_auto}|{due_auto}|{parked_auto}|{pend_auto}|{outbox_notif}")
+
+def clean(val) -> str:
+    return str(val if val is not None else "").replace("|", "/").replace("\n", " ").replace("\r", " ").strip()
+
+for item in data.get("in_progress_items") or []:
+    if not isinstance(item, dict):
+        continue
+    kind = clean(item.get("kind") or "work")
+    status = clean(item.get("status") or "")
+    if kind == "automation" and status:
+        kind = f"{kind}:{status}"
+    user = clean(item.get("user") or "unknown")
+    title = clean(item.get("title") or "(untitled)")
+    started = clean(item.get("started_at") or "unknown")
+    print(f"ITEM|{kind}|{user}|{title}|{started}")
+'
+}
+
+_fallback_readonly_drain_wait() {
+  local deadline_mono="$1" poll_s="$2" deadline_min="$3"
+  local busy_threads_sql="" sql="" out="" rc=0 line=""
+  local now_mono=0 wall_rem=0 cmd_timeout=15 sleep_s=0
+  local last_counts="unknown" last_items="" cur_items="" counts_line=""
+  local _tag="" conv="0" sub="0" claimed="0" running="0" outbox_n="0" total="0"
+  if ! busy_threads_sql="$(_load_backend_busy_threads_sql 2>/dev/null)"; then
+    busy_threads_sql="SELECT 0"
+  fi
+  sql="SET statement_timeout = '8000'; SELECT 'COUNTS|' || (${busy_threads_sql}) || '|' || (SELECT count(*) FROM subagent_runs WHERE status='in_progress') || '|' || (SELECT count(*) FROM automation_executions WHERE status='pending') || '|' || (SELECT count(*) FROM automation_executions WHERE status='running') || '|' || (SELECT count(*) FROM hook_outbox WHERE hook_type IN ('wakeup','market_target') AND status='claimed' AND lease_expires_at > NOW()) UNION ALL SELECT 'ITEM|conversation|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(ct.title,''),'(untitled)'),'|','/') || '|' || COALESCE(to_char(ct.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM conversation_threads ct LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE ct.current_status = 'in_progress' UNION ALL SELECT 'ITEM|subagent|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(st.description,''),NULLIF(ct.title,''),sr.task_id),'|','/') || '|' || COALESCE(to_char(sr.started_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM subagent_runs sr LEFT JOIN subagent_tasks st ON st.thread_id = sr.thread_id AND st.task_id = sr.task_id LEFT JOIN conversation_threads ct ON ct.conversation_thread_id = sr.thread_id LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE sr.status = 'in_progress' UNION ALL SELECT 'ITEM|automation:' || ae.status || '|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),a.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(a.name,''),ae.automation_id::text),'|','/') || '|' || COALESCE(to_char(COALESCE(ae.started_at,ae.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM automation_executions ae JOIN automations a ON a.automation_id = ae.automation_id LEFT JOIN users u ON u.user_id = a.user_id WHERE ae.status IN ('pending','running') UNION ALL SELECT 'ITEM|outbox:' || COALESCE(o.hook_type,'notification') || '|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,o.payload->>'user_id','unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(ct.title,''),o.hook_type,'(untitled)'),'|','/') || '|' || COALESCE(to_char(o.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM hook_outbox o LEFT JOIN conversation_threads ct ON ct.conversation_thread_id = o.conversation_thread_id LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE o.hook_type IN ('wakeup','market_target') AND o.status = 'claimed' AND o.lease_expires_at > NOW();"
+
+  while :; do
+    now_mono=$(_monotonic_now_s)
+    wall_rem=$(( deadline_mono - now_mono ))
+    if [ "$wall_rem" -le 0 ]; then
+      echo "$(date '+%T') backend drain deadline reached (${deadline_min}m, fallback readonly mode) with work remaining (${last_counts}); proceeding with restart"
+      _print_interrupted_work_items "$last_items"
+      return 0
+    fi
+    cmd_timeout=15
+    if [ "$wall_rem" -lt "$cmd_timeout" ]; then
+      cmd_timeout="$wall_rem"
+    fi
+    set +e
+    out=$(_run_cmd_bounded_timeout "$cmd_timeout" docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -At -c "$sql" 2>/dev/null)
+    rc=$?
+    set -e
+    counts_line=""
+    cur_items=""
+    if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+      while IFS= read -r line; do
+        case "$line" in
+          COUNTS\|*) counts_line="$line" ;;
+          ITEM\|*) cur_items="${cur_items:+${cur_items}$'\n'}${line}" ;;
+        esac
+      done <<<"$out"
+      if [ -n "$counts_line" ] && [[ "$counts_line" =~ ^COUNTS\|[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+$ ]]; then
+        IFS='|' read -r _tag conv sub claimed running outbox_n <<<"$counts_line"
+        total=$(( conv + sub + claimed + running + outbox_n ))
+        last_counts="conversations=${conv}, subagents=${sub}, claimed_automations=${claimed}, running_automations=${running}, outbox_notifications=${outbox_n}"
+        last_items="$cur_items"
+        if [ "$total" -eq 0 ]; then
+          echo "$(date '+%T') backend fallback idle (${last_counts}); proceeding with restart"
+          return 0
+        fi
+      else
+        local last_raw=""
+        last_raw=$(printf '%s\n' "$out" | tail -1)
+        if [[ "$last_raw" =~ ^[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+$ ]]; then
+          IFS='|' read -r conv sub claimed running <<<"$last_raw"
+          total=$(( conv + sub + claimed + running ))
+          last_counts="conversations=${conv}, subagents=${sub}, claimed_automations=${claimed}, running_automations=${running}"
+          last_items="$cur_items"
+          if [ "$total" -eq 0 ]; then
+            echo "$(date '+%T') backend fallback idle (${last_counts}); proceeding with restart"
+            return 0
+          fi
+        elif [[ "$last_raw" =~ ^[0-9]+$ ]]; then
+          total="$last_raw"
+          last_counts="busy_total=${total}"
+          last_items="$cur_items"
+          if [ "$total" -eq 0 ]; then
+            echo "$(date '+%T') backend fallback idle (${last_counts}); proceeding with restart"
+            return 0
+          fi
+        else
+          echo "WARN: backend fallback readonly idle query returned invalid output; treating as busy until deadline" >&2
+        fi
+      fi
+    else
+      echo "WARN: backend fallback readonly idle query failed (rc=${rc}); treating as busy until deadline" >&2
+    fi
+
+    now_mono=$(_monotonic_now_s)
+    wall_rem=$(( deadline_mono - now_mono ))
+    if [ "$wall_rem" -le 0 ]; then
+      echo "$(date '+%T') backend drain deadline reached (${deadline_min}m, fallback readonly mode) with work remaining (${last_counts}); proceeding with restart"
+      _print_interrupted_work_items "$last_items"
+      return 0
+    fi
+
+    echo "$(date '+%T') backend fallback waiting for idle: ${last_counts} (remaining=${wall_rem}s)"
+    sleep_s="$poll_s"
+    if [ "$sleep_s" -gt "$wall_rem" ]; then
+      sleep_s="$wall_rem"
+    fi
+    if [ "$sleep_s" -gt 0 ]; then
+      sleep "$sleep_s" &
+      ACTIVE_SLEEP_PID=$!
+      wait "$ACTIVE_SLEEP_PID" 2>/dev/null || true
+      ACTIVE_SLEEP_PID=""
+    fi
+  done
+}
+
+_print_interrupted_work_items() {
+  local item_lines="${1:-}" line="" _tag="" _ikind="" _iuser="" _ititle="" _istart=""
+  [ -n "$item_lines" ] || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    IFS='|' read -r _tag _ikind _iuser _ititle _istart <<<"$line"
+    echo "  interrupted [${_ikind}] user=${_iuser} title=${_ititle} started_at=${_istart}"
+  done <<<"$item_lines"
+}
+
+_drain_backend_before_restart() {
+  local backend_container="${BACKEND_CONTAINER:-dalton-langalpha-backend-1}"
+  local probe_out="" probe_rc=1 probe_attempt=1
+  while [ "$probe_attempt" -le 3 ]; do
+    probe_rc=0
+    set +e
+    probe_out=$(_run_cmd_bounded_timeout 10 docker inspect -f '{{.State.Running}}' "$backend_container" 2>&1)
+    probe_rc=$?
+    set -e
+    probe_out="${probe_out%$'\r'}"
+    if [ "$probe_rc" -eq 0 ]; then
+      if [ "$probe_out" = "false" ]; then
+        echo "$(date '+%T') backend container ${backend_container} is not running; skipping drain and proceeding with start/recreate"
+        return 0
+      fi
+      break
+    fi
+    case "$probe_out" in
+      *"No such object"*|*"No such container"*|*"no such object"*|*"no such container"*)
+        echo "$(date '+%T') backend container ${backend_container} does not exist; skipping drain and proceeding with start/recreate"
+        return 0
+        ;;
+    esac
+    echo "WARN: failed to query backend container state before drain (attempt ${probe_attempt}/3, exit=${probe_rc}): ${probe_out}" >&2
+    if [ "$probe_attempt" -lt 3 ]; then
+      sleep 1
+    fi
+    probe_attempt=$(( probe_attempt + 1 ))
+  done
+  if [ "$probe_rc" -ne 0 ]; then
+    echo "ERROR: could not confirm whether backend container ${backend_container} is running after 3 attempts (last exit=${probe_rc}); aborting before restart" >&2
+    return 1
+  fi
+
+  local deadline_min="${DRAIN_DEADLINE_MIN:-15}"
+  local poll_s="${DRAIN_POLL_S:-30}"
+  local target="" start_out="" start_rc=0 status_out="" status_rc=0 parsed="" parse_rc=0
+  local summary_line="" item_lines="" last_summary="" last_items="" line=""
+  local _tag="" idle="0" expired="0" draining="0" rem="-1"
+  local conv="0" sub="0" claimed_auto="0" run_auto="0" due_auto="0" parked_auto="0" pend_auto="0" outbox_notif="0"
+  local start_mono=0 now_mono=0 deadline_mono=0 wall_rem=0 sleep_s=0 display_rem=0 cmd_timeout=15
+  local hb_ttl=120 start_attempt=1 start_ok=0 marked_restarting=0 before_mark=0 mark_elapsed=0
+  local reason="deploy ${TARGET:0:12}"
+  if ! [[ "$deadline_min" =~ ^[1-9][0-9]*$ ]]; then
+    echo "WARN: invalid DALTON_DRAIN_DEADLINE_MIN='${deadline_min}'; falling back to 15m" >&2
+    deadline_min=15
+  fi
+  if ! [[ "$poll_s" =~ ^[1-9][0-9]*$ ]]; then
+    echo "WARN: invalid DALTON_DRAIN_POLL_S='${poll_s}'; falling back to 30s" >&2
+    poll_s=30
+  fi
+  hb_ttl=$(( poll_s * 3 ))
+  if [ "$hb_ttl" -lt 120 ]; then
+    hb_ttl=120
+  fi
+  target=$(_sanitize_drain_token "${DRAIN_TARGET:-default}" "default")
+  # Arm drain_id and cleanup flag BEFORE issuing `drain start` so timeout/SIGINT
+  # after a committed write still runs id-scoped cleanup on exit/interrupt.
+  BACKEND_DRAIN_ID="deploy-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  BACKEND_DRAIN_STARTED=1
+  start_mono=$(_monotonic_now_s)
+  deadline_mono=$(( start_mono + deadline_min * 60 ))
+
+  while [ "$start_attempt" -le 3 ]; do
+    now_mono=$(_monotonic_now_s)
+    wall_rem=$(( deadline_mono - now_mono ))
+    if [ "$wall_rem" -le 0 ]; then
+      break
+    fi
+    cmd_timeout=15
+    if [ "$wall_rem" -lt "$cmd_timeout" ]; then
+      cmd_timeout="$wall_rem"
+    fi
+    start_rc=0
+    set +e
+    start_out=$(_backend_drain_cmd_timeout "$cmd_timeout" start --target "$target" --deadline-minutes "$deadline_min" --heartbeat-ttl-seconds "$hb_ttl" --drain-id "$BACKEND_DRAIN_ID" --reason "$reason" --initiator "deploy_main.sh" --timeout-seconds "$cmd_timeout" 2>&1)
+    start_rc=$?
+    set -e
+    if [ "$start_rc" -eq 0 ]; then
+      start_ok=1
+      echo "$(date '+%T') backend drain started (target=${target}, drain_id=${BACKEND_DRAIN_ID}, deadline=${deadline_min}m, poll=${poll_s}s, hb_ttl=${hb_ttl}s, reason=${reason})"
+      break
+    elif [ "$start_rc" -eq 3 ] || printf '%s' "$start_out" | grep -q "No module named"; then
+      BACKEND_DRAIN_STARTED=0
+      echo "WARN: backend drain table/module not ready yet (first rollout); falling back to bounded readonly idle wait" >&2
+      _fallback_readonly_drain_wait "$deadline_mono" "$poll_s" "$deadline_min"
+      return 0
+    fi
+    # Check if the write actually committed in Postgres before timing out
+    if _drain_id_is_active_in_postgres "$target" "$BACKEND_DRAIN_ID" 4; then
+      start_ok=1
+      echo "$(date '+%T') backend drain confirmed active in postgres after start rc=${start_rc} (target=${target}, drain_id=${BACKEND_DRAIN_ID})"
+      break
+    fi
+    echo "WARN: backend drain start attempt ${start_attempt}/3 failed (exit=${start_rc}): ${start_out}" >&2
+    if [ "$start_attempt" -lt 3 ]; then
+      sleep 1
+    fi
+    start_attempt=$(( start_attempt + 1 ))
+  done
+
+  if [ "$start_ok" != "1" ]; then
+    echo "ERROR: failed to start backend drain mode after retries; refusing to restart without pausing claims" >&2
+    _stop_backend_drain || true
+    return 1
+  fi
+
+  while :; do
+    now_mono=$(_monotonic_now_s)
+    wall_rem=$(( deadline_mono - now_mono ))
+    if [ "$wall_rem" -le 0 ]; then
+      # Budget exhausted: do not issue an extra status query; use last known summary/items
+      if [ -n "$last_summary" ]; then
+        IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto outbox_notif <<<"$last_summary"
+        echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with in-progress work remaining (conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, outbox_notifications=${outbox_notif}, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with restart"
+        _print_interrupted_work_items "$last_items"
+      else
+        echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with restart"
+      fi
+      if [ "$marked_restarting" != "1" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
+      return 0
+    fi
+
+    cmd_timeout=15
+    if [ "$wall_rem" -lt "$cmd_timeout" ]; then
+      cmd_timeout="$wall_rem"
+    fi
+
+    status_rc=0
+    set +e
+    status_out=$(_backend_drain_cmd_timeout "$cmd_timeout" status --target "$target" --heartbeat-drain-id "$BACKEND_DRAIN_ID" --timeout-seconds "$cmd_timeout" 2>/dev/null)
+    status_rc=$?
+    set -e
+    parse_rc=1
+    parsed=""
+    if [ "$status_rc" -eq 0 ] && [ -n "$status_out" ]; then
+      parse_rc=0
+      parsed=$(printf '%s' "$status_out" | _parse_backend_drain_status_stdin 2>/dev/null) || parse_rc=$?
+    fi
+
+    if [ "$status_rc" -ne 0 ] || [ "$parse_rc" -ne 0 ] || [ -z "$parsed" ]; then
+      now_mono=$(_monotonic_now_s)
+      wall_rem=$(( deadline_mono - now_mono ))
+      echo "WARN: backend drain status unavailable or invalid (status_rc=${status_rc}, parse_rc=${parse_rc}); treating as busy (remaining=${wall_rem}s)" >&2
+      if [ "$wall_rem" -le 0 ]; then
+        if [ -n "$last_summary" ]; then
+          IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto outbox_notif <<<"$last_summary"
+          echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with status unreadable on final check (last known: conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, outbox_notifications=${outbox_notif}, pending_automations=${pend_auto}); proceeding with restart"
+          _print_interrupted_work_items "$last_items"
+        else
+          echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with restart"
+        fi
+        if [ "$marked_restarting" != "1" ]; then
+          _mark_backend_drain_restarting "$deadline_mono"
+          marked_restarting=1
+        fi
+        return 0
+      fi
+      sleep_s="$poll_s"
+      if [ "$sleep_s" -gt "$wall_rem" ]; then
+        sleep_s="$wall_rem"
+      fi
+      if [ "$marked_restarting" != "1" ] && [ "$wall_rem" -le "$poll_s" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+        now_mono=$(_monotonic_now_s)
+        wall_rem=$(( deadline_mono - now_mono ))
+        if [ "$wall_rem" -le 0 ]; then
+          sleep_s=0
+        elif [ "$sleep_s" -gt "$wall_rem" ]; then
+          sleep_s="$wall_rem"
+        fi
+      fi
+      if [ "$sleep_s" -gt 0 ]; then
+        sleep "$sleep_s" &
+        ACTIVE_SLEEP_PID=$!
+        wait "$ACTIVE_SLEEP_PID" 2>/dev/null || true
+        ACTIVE_SLEEP_PID=""
+      fi
+      continue
+    fi
+
+    summary_line=""
+    item_lines=""
+    while IFS= read -r line; do
+      case "$line" in
+        SUMMARY\|*) summary_line="$line" ;;
+        ITEM\|*) item_lines="${item_lines:+${item_lines}$'\n'}${line}" ;;
+      esac
+    done <<<"$parsed"
+    last_summary="$summary_line"
+    last_items="$item_lines"
+
+    IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto outbox_notif <<<"$summary_line"
+    if [ "$idle" = "1" ]; then
+      echo "$(date '+%T') backend drain idle (conversations=0, subagents=0, claimed_automations=0, running_automations=0, outbox_notifications=0, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with restart"
+      if [ "$marked_restarting" != "1" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
+      return 0
+    fi
+
+    now_mono=$(_monotonic_now_s)
+    wall_rem=$(( deadline_mono - now_mono ))
+    if [ "$expired" = "1" ] || { [ "$rem" -ge 0 ] && [ "$rem" -le 0 ]; } || [ "$wall_rem" -le 0 ]; then
+      echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with in-progress work remaining (conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, outbox_notifications=${outbox_notif}, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with restart"
+      _print_interrupted_work_items "$item_lines"
+      if [ "$marked_restarting" != "1" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
+      return 0
+    fi
+
+    display_rem="$wall_rem"
+    if [ "$rem" -gt 0 ] && [ "$rem" -lt "$display_rem" ]; then
+      display_rem="$rem"
+    fi
+    echo "$(date '+%T') backend draining: conversations=${conv} subagents=${sub} claimed_automations=${claimed_auto} running_automations=${run_auto} outbox_notifications=${outbox_notif} due_automations=${due_auto} parked_automations=${parked_auto} pending_automations=${pend_auto} (remaining=${display_rem}s)"
+    sleep_s="$poll_s"
+    if [ "$sleep_s" -gt "$display_rem" ]; then
+      sleep_s="$display_rem"
+    fi
+    if [ "$marked_restarting" != "1" ] && [ "$display_rem" -le "$poll_s" ]; then
+      before_mark="$now_mono"
+      _mark_backend_drain_restarting "$deadline_mono"
+      marked_restarting=1
+      now_mono=$(_monotonic_now_s)
+      wall_rem=$(( deadline_mono - now_mono ))
+      mark_elapsed=$(( now_mono - before_mark ))
+      if [ "$mark_elapsed" -gt 0 ]; then
+        sleep_s=$(( sleep_s - mark_elapsed ))
+      fi
+      if [ "$wall_rem" -le 0 ]; then
+        sleep_s=0
+      elif [ "$sleep_s" -gt "$wall_rem" ]; then
+        sleep_s="$wall_rem"
+      fi
+    fi
+    if [ "$sleep_s" -gt 0 ]; then
+      sleep "$sleep_s" &
+      ACTIVE_SLEEP_PID=$!
+      wait "$ACTIVE_SLEEP_PID" 2>/dev/null || true
+      ACTIVE_SLEEP_PID=""
+    fi
+  done
+}
+
 _stop_on_reexec_handshake_failure() {
   local msg="${1:-re-exec handshake failed}" cur_head="" cur_dalton_rev="" cur_upstream_rev=""
   echo "ERROR: ${msg}; stopping without executing target deploy_main.sh (services and frontend untouched)" >&2
@@ -7981,7 +8637,10 @@ run_deploy_main() {
   STAGED_GATEWAY_RELEASE_ID=""
   ACTIVE_REEXEC_CHILD_PID=""
   ACTIVE_REEXEC_TMP_DIR=""
+  BACKEND_DRAIN_STARTED=0
+  BACKEND_DRAIN_ID=""
   DEPLOY_LOCK_OWNED=0
+  trap '_on_deploy_exit' EXIT
   trap '_on_deploy_interrupt_signal INT' INT
   trap '_on_deploy_interrupt_signal TERM' TERM
 
@@ -8071,7 +8730,9 @@ run_deploy_main() {
     DEPLOY_BACKUP_STATUS=""
     DEPLOY_TARGET_HEADS=""
     DEPLOY_FF_DONE=0
-    bash "$WAIT_IDLE_SCRIPT" || { echo "still busy, abort"; release_deploy_lock || true; exit 1; }
+    if [ "$WAIT_FULL_IDLE" = "1" ]; then
+      bash "$WAIT_IDLE_SCRIPT" || { echo "still busy, abort"; release_deploy_lock || true; exit 1; }
+    fi
     PRE_FF_DALTON_REV=$(get_dalton_alembic_version || true)
     PRE_FF_UPSTREAM_REV=$(get_upstream_alembic_version || true)
     echo "pre-deploy migrations: dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}"
@@ -8729,19 +9390,22 @@ run_deploy_main() {
       exit 1
     fi
   fi
-  # Re-check right before the restart: the backup and build take minutes, and a turn
-  # started in that gap would be cut off (2026-10-28: a new EDU turn died this way).
-  # Uses the exact same thread-busy SQL file (backend_busy_threads.sql) + subagent_runs check as wait_backend_idle.sh.
-  local pre_restart_busy_sql="" combined_busy_sql=""
-  if ! pre_restart_busy_sql="$(_pre_restart_busy_sql)"; then
-    echo "ERROR: failed to load backend_busy_threads.sql: reverting (backend not restarted)" >&2
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
+  # Legacy --wait-full-idle mode re-checks full idle before migration/bridge checks.
+  # Default backend drain mode runs after migration, env, --bridge, and compose checks,
+  # immediately before backend restart so interrupted-work reporting is fresh and
+  # pre-restart check failures never enter drain mode unnecessarily.
+  if [ "$WAIT_FULL_IDLE" = "1" ]; then
+    local pre_restart_busy_sql="" combined_busy_sql=""
+    if ! pre_restart_busy_sql="$(_pre_restart_busy_sql)"; then
+      echo "ERROR: failed to load backend_busy_threads.sql: reverting (backend not restarted)" >&2
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+    combined_busy_sql="SELECT (${pre_restart_busy_sql}) + (SELECT count(*) FROM subagent_runs WHERE status='in_progress')"
+    busy() { [ "$(docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -Atc "$combined_busy_sql")" != "0" ]; }
+    while busy; do echo "$(date '+%T') work started during backup/build; waiting for idle again"; bash "$WAIT_IDLE_SCRIPT" || { echo "still busy: reverting (backend not restarted)"; revert_deploy; release_deploy_lock || true; exit 1; }; done
   fi
-  combined_busy_sql="SELECT (${pre_restart_busy_sql}) + (SELECT count(*) FROM subagent_runs WHERE status='in_progress')"
-  busy() { [ "$(docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -Atc "$combined_busy_sql")" != "0" ]; }
-  while busy; do echo "$(date '+%T') work started during backup/build; waiting for idle again"; bash "$WAIT_IDLE_SCRIPT" || { echo "still busy: reverting (backend not restarted)"; revert_deploy; release_deploy_lock || true; exit 1; }; done
 
   if ! check_clean_migration_dirs; then
     echo "ERROR: pre-restart migration directory check failed (migration directories changed after pre-backup check): reverting (backend not restarted)" >&2
@@ -8870,8 +9534,9 @@ run_deploy_main() {
       fi
       launchctl list | grep researchdata-bridge || true
     fi
-    if [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ]; then
-      # Re-check backend idle AFTER research-host & researchdata-bridge are ready and BEFORE touching backend.
+    if [ "$WAIT_FULL_IDLE" = "1" ] && { [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ]; }; then
+      # Re-check backend idle AFTER research-host & researchdata-bridge are ready and BEFORE touching backend
+      # (legacy --wait-full-idle mode only; in drain mode backend drain is already active).
       while busy; do
         echo "$(date '+%T') work started during research-host/bridge restart; waiting for idle again"
         bash "$WAIT_IDLE_SCRIPT" || {
@@ -8884,6 +9549,7 @@ run_deploy_main() {
     fi
   fi
 
+  local _crawler_svc_rc=0
   if [ "$IMAGE_REBUILT" = "1" ]; then
     if ! _verify_backend_crawler_compose_config "${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"; then
       echo "ERROR: compose config verification failed before backend/crawler recreate: reverting (backend not restarted)" >&2
@@ -8891,17 +9557,7 @@ run_deploy_main() {
       release_deploy_lock || true
       exit 1
     fi
-    BACKEND_TOUCHED=1
-    CRAWLER_TOUCHED=1
-    echo "$(date '+%T') image rebuilt; force-recreating backend and crawler containers"
-    if ! recreate_backend_and_crawler; then
-      echo "ERROR: backend/crawler container recreate after image rebuild failed: reverting"
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
-    fi
   else
-    local _crawler_svc_rc=0
     _compose_has_crawler_strict || _crawler_svc_rc=$?
     if [ "$_crawler_svc_rc" -eq 2 ]; then
       echo "ERROR: compose config --services failed before restarting backend/crawler: reverting (backend not restarted)" >&2
@@ -8917,6 +9573,31 @@ run_deploy_main() {
         exit 1
       fi
     fi
+  fi
+
+  # Default backend drain runs right before touching backend containers (after migration,
+  # env, --bridge, and compose checks) so no new automatic work starts and the
+  # interrupted-work summary reflects live state at restart time.
+  if [ "$WAIT_FULL_IDLE" != "1" ]; then
+    if ! _drain_backend_before_restart; then
+      echo "ERROR: backend drain failed to start: reverting (backend not restarted)" >&2
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+  fi
+
+  if [ "$IMAGE_REBUILT" = "1" ]; then
+    BACKEND_TOUCHED=1
+    CRAWLER_TOUCHED=1
+    echo "$(date '+%T') image rebuilt; force-recreating backend and crawler containers"
+    if ! recreate_backend_and_crawler; then
+      echo "ERROR: backend/crawler container recreate after image rebuild failed: reverting"
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+  else
     BACKEND_TOUCHED=1
     if ! apply_backend; then
       echo "ERROR: backend restart/recreate failed: reverting"
@@ -8977,6 +9658,9 @@ run_deploy_main() {
     revert_deploy
     release_deploy_lock || true
     exit 1
+  fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    _stop_backend_drain || true
   fi
   cur=$(docker exec dalton-langalpha-backend-1 sh -c "cd /app && uv run alembic -c src/dalton/alembic.ini current 2>/dev/null" | tail -1 || true); echo "dalton migration: $cur"
   [ -n "$EXPECT" ] && { case "$cur" in "$EXPECT"*) echo "migration ok";; *) echo "MIGRATION MISMATCH (expected $EXPECT)";; esac; }
@@ -9088,9 +9772,12 @@ run_deploy_main() {
       echo "ERROR: 服务已发布、状态清理未完成 — 全部服务健康与公网检查均已通过，但无法确认删除状态文件 $(_pending_backend_image_state_file)；请检查目录权限后手工删除该文件再进行下次部署。" >&2
     fi
   fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    _stop_backend_drain || true
+  fi
   _format_deploy_record "$(git rev-parse HEAD 2>/dev/null || echo unknown)"
   release_deploy_lock || true
-  trap - INT TERM
+  trap - EXIT INT TERM
   if [ "$_state_cleanup_failed" = "1" ]; then
     exit 1
   fi

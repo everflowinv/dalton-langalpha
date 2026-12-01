@@ -864,59 +864,64 @@ async def release_capacity_parked_execution(
     stale worker's ``claim_token`` is rejected at start and lease-release time.
     """
     claim_token = str(uuid4())
+    from src.server.database.backend_drain import is_draining_in_txn
+
     async with get_db_connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                f"""
-                UPDATE automation_executions e
-                SET status = 'pending',
-                    heartbeat_at = NOW(),
-                    delivery = jsonb_set(
-                        COALESCE(e.delivery, '{{}}'::jsonb),
-                        '{{capacity_retry}}',
-                        COALESCE(e.delivery->'capacity_retry', '{{}}'::jsonb)
-                        || jsonb_build_object(
-                            'claimed_at', to_jsonb(NOW()),
-                            'claim_token', to_jsonb(%(claim_token)s::text),
-                            'dispatch_lease_until',
-                            to_jsonb(NOW() + make_interval(secs => %(lease_s)s::double precision))
-                        ),
-                        true
-                    )
-                WHERE e.automation_execution_id = %(execution_id)s::uuid
-                  AND e.wait_reason = %(wait_reason)s
-                  AND NOT {_CAPACITY_EXPIRED_SQL}
-                  AND (
-                      (
-                          e.status = 'waiting'
-                          AND COALESCE(
-                              (e.delivery->'capacity_retry'->>'next_retry_at')::timestamptz <= NOW(),
-                              TRUE
+        async with conn.transaction():
+            if await is_draining_in_txn(conn):
+                return None
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    f"""
+                    UPDATE automation_executions e
+                    SET status = 'pending',
+                        heartbeat_at = NOW(),
+                        delivery = jsonb_set(
+                            COALESCE(e.delivery, '{{}}'::jsonb),
+                            '{{capacity_retry}}',
+                            COALESCE(e.delivery->'capacity_retry', '{{}}'::jsonb)
+                            || jsonb_build_object(
+                                'claimed_at', to_jsonb(NOW()),
+                                'claim_token', to_jsonb(%(claim_token)s::text),
+                                'dispatch_lease_until',
+                                to_jsonb(NOW() + make_interval(secs => %(lease_s)s::double precision))
+                            ),
+                            true
+                        )
+                    WHERE e.automation_execution_id = %(execution_id)s::uuid
+                      AND e.wait_reason = %(wait_reason)s
+                      AND NOT {_CAPACITY_EXPIRED_SQL}
+                      AND (
+                          (
+                              e.status = 'waiting'
+                              AND COALESCE(
+                                  (e.delivery->'capacity_retry'->>'next_retry_at')::timestamptz <= NOW(),
+                                  TRUE
+                              )
+                          )
+                          OR (
+                              e.status = 'pending'
+                              AND COALESCE(
+                                  (e.delivery->'capacity_retry'->>'dispatch_lease_until')::timestamptz <= NOW(),
+                                  TRUE
+                              )
                           )
                       )
-                      OR (
-                          e.status = 'pending'
-                          AND COALESCE(
-                              (e.delivery->'capacity_retry'->>'dispatch_lease_until')::timestamptz <= NOW(),
-                              TRUE
-                          )
+                      AND EXISTS (
+                          SELECT 1 FROM automations a
+                          WHERE a.automation_id = e.automation_id
+                            AND a.deleted_at IS NULL
                       )
-                  )
-                  AND EXISTS (
-                      SELECT 1 FROM automations a
-                      WHERE a.automation_id = e.automation_id
-                        AND a.deleted_at IS NULL
-                  )
-                """,
-                {
-                    "execution_id": execution_id,
-                    "wait_reason": CAPACITY_WAIT_REASON,
-                    "claim_token": claim_token,
-                    "lease_s": float(lease_seconds),
-                    "max_wait_s": float(max_wait_seconds),
-                },
-            )
-            return claim_token if cur.rowcount == 1 else None
+                    """,
+                    {
+                        "execution_id": execution_id,
+                        "wait_reason": CAPACITY_WAIT_REASON,
+                        "claim_token": claim_token,
+                        "lease_s": float(lease_seconds),
+                        "max_wait_s": float(max_wait_seconds),
+                    },
+                )
+                return claim_token if cur.rowcount == 1 else None
 
 
 async def release_dispatch_lease(

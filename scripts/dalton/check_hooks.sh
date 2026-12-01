@@ -638,6 +638,10 @@ ALLOWED_HOOKS=(
   "workflow-attach-files"
   "toolless-reviewer"
   "subagent-cross-family-reviewer"
+  # Backend drain mode (d066): Postgres-backed drain state read by AutomationScheduler
+  # (skip claiming new executions and parked dispatches while draining) and auto-clearing
+  # expired drain rows on FastAPI lifespan startup.
+  "backend-drain"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)
