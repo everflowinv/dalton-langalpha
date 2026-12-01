@@ -129,6 +129,8 @@ async def ucash_live_pool(
             patch.object(pool_mod, "get_or_create_pool", lambda: local_pool)
         )
         for module in holders:
+            if not hasattr(module, "get_db_connection"):
+                continue  # reads pool.get_db_connection at call time; covered by pool_mod
             stack.enter_context(
                 patch.object(module, "get_db_connection", _live_get_db_connection)
             )
