@@ -20,9 +20,9 @@ describe('navPrefs', () => {
       threadPageSize: 10,
       orderBy: 'custom',
       coverageLimit: 'all',
-      coverageOrderBy: 'name',
+      coverageOrderBy: 'custom',
       standaloneLimit: 'all',
-      standaloneOrderBy: 'name',
+      standaloneOrderBy: 'custom',
     });
   });
 
@@ -31,7 +31,7 @@ describe('navPrefs', () => {
       coverageLimit: 5,
       coverageOrderBy: 'activity',
       standaloneLimit: 10,
-      standaloneOrderBy: 'activity',
+      standaloneOrderBy: 'name',
     });
 
     const stored = JSON.parse(localStorage.getItem('nav.display') ?? '{}');
@@ -39,7 +39,7 @@ describe('navPrefs', () => {
       coverageLimit: 5,
       coverageOrderBy: 'activity',
       standaloneLimit: 10,
-      standaloneOrderBy: 'activity',
+      standaloneOrderBy: 'name',
     });
 
     // Mutate in-memory state via reset-then-restore-storage to simulate a fresh page load.
@@ -51,11 +51,11 @@ describe('navPrefs', () => {
       coverageLimit: 5,
       coverageOrderBy: 'activity',
       standaloneLimit: 10,
-      standaloneOrderBy: 'activity',
+      standaloneOrderBy: 'name',
     });
   });
 
-  it('fills defaults when loading legacy nav.display missing coverage and standalone fields', () => {
+  it('fills defaults (custom order) when loading legacy nav.display missing coverage and standalone fields', () => {
     localStorage.setItem(
       'nav.display',
       JSON.stringify({
@@ -70,9 +70,9 @@ describe('navPrefs', () => {
       threadPageSize: 20,
       orderBy: 'activity',
       coverageLimit: 'all',
-      coverageOrderBy: 'name',
+      coverageOrderBy: 'custom',
       standaloneLimit: 'all',
-      standaloneOrderBy: 'name',
+      standaloneOrderBy: 'custom',
     });
   });
 
@@ -82,7 +82,7 @@ describe('navPrefs', () => {
       JSON.stringify({
         workspaceLimit: 10,
         coverageLimit: -3,
-        coverageOrderBy: 'custom',
+        coverageOrderBy: 'unknown',
         standaloneLimit: 'invalid',
         standaloneOrderBy: 123,
       }),

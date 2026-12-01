@@ -36,3 +36,18 @@
     opacity: 1;
   }
 }
+
+/* Touch screens show both the display-options and collapse buttons side by
+   side: size each button to its own 36px touch slot with a 4px gap (matching
+   .nav-panel-action-btn) so neither .tap-target::after overlaps its neighbor. */
+@media (max-width: 767px), (hover: none), (pointer: coarse) {
+  .coverage-section-actions {
+    gap: 4px;
+  }
+  .coverage-section-actions > .tap-target {
+    min-width: 36px;
+    min-height: 36px;
+    --tap-target-w: 36px;
+    --tap-target-h: 44px;
+  }
+}

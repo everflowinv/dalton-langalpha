@@ -5,11 +5,8 @@ import { useSyncExternalStore } from 'react';
  * Module-level store (like the panel's pin state) so every panel instance —
  * one mounts per cached ChatView — sees the same values.
  */
-/** Workspace ordering — mirrors the workspace gallery's sort modes. */
+/** Workspace & sidebar section ordering — mirrors the workspace gallery's sort modes. */
 export type NavOrderBy = 'activity' | 'name' | 'custom';
-
-/** Ordering for sidebar sections without a manual/custom sort source. */
-export type SectionOrderBy = 'activity' | 'name';
 
 /** Display count cap for a sidebar section; `'all'` disables truncation. */
 export type DisplayLimit = number | 'all';
@@ -24,12 +21,12 @@ export interface NavDisplayPrefs {
   orderBy: NavOrderBy;
   /** Top-level sectors visible in the coverage tree before "Show more"; 'all' shows everything. */
   coverageLimit: DisplayLimit;
-  /** Ordering for the coverage tree (applied to siblings at each level). */
-  coverageOrderBy: SectionOrderBy;
+  /** Ordering for the coverage tree ('custom' keeps API/document order; 'name'/'activity' re-sort siblings). */
+  coverageOrderBy: NavOrderBy;
   /** Standalone companies visible before "Show more"; 'all' shows everything. */
   standaloneLimit: DisplayLimit;
-  /** Ordering for the standalone companies list. */
-  standaloneOrderBy: SectionOrderBy;
+  /** Ordering for the standalone companies list ('custom' keeps API order). */
+  standaloneOrderBy: NavOrderBy;
 }
 
 const STORAGE_KEY = 'nav.display';
@@ -42,17 +39,17 @@ export const NAV_PREFS_DEFAULTS: NavDisplayPrefs = {
   threadPageSize: 10,
   orderBy: 'custom',
   coverageLimit: 'all',
-  coverageOrderBy: 'name',
+  coverageOrderBy: 'custom',
   standaloneLimit: 'all',
-  standaloneOrderBy: 'name',
+  standaloneOrderBy: 'custom',
 };
 
 function isValidLimit(value: unknown): value is DisplayLimit {
   return value === 'all' || (typeof value === 'number' && Number.isInteger(value) && value > 0);
 }
 
-function isValidSectionOrder(value: unknown): value is SectionOrderBy {
-  return value === 'activity' || value === 'name';
+function isValidOrderBy(value: unknown): value is NavOrderBy {
+  return value === 'activity' || value === 'name' || value === 'custom';
 }
 
 function sanitize(raw: unknown): NavDisplayPrefs {
@@ -73,19 +70,19 @@ function sanitize(raw: unknown): NavDisplayPrefs {
     if (typeof threadPageSize === 'number' && Number.isInteger(threadPageSize) && threadPageSize > 0) {
       prefs.threadPageSize = threadPageSize;
     }
-    if (orderBy === 'activity' || orderBy === 'name' || orderBy === 'custom') {
+    if (isValidOrderBy(orderBy)) {
       prefs.orderBy = orderBy;
     }
     if (isValidLimit(coverageLimit)) {
       prefs.coverageLimit = coverageLimit;
     }
-    if (isValidSectionOrder(coverageOrderBy)) {
+    if (isValidOrderBy(coverageOrderBy)) {
       prefs.coverageOrderBy = coverageOrderBy;
     }
     if (isValidLimit(standaloneLimit)) {
       prefs.standaloneLimit = standaloneLimit;
     }
-    if (isValidSectionOrder(standaloneOrderBy)) {
+    if (isValidOrderBy(standaloneOrderBy)) {
       prefs.standaloneOrderBy = standaloneOrderBy;
     }
   }

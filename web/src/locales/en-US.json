@@ -246,6 +246,7 @@
     "pin": "Pin panel",
     "minimize": "Minimize panel",
     "displayOptions": "Display options",
+    "sectionDisplayOptions": "{{section}} display options",
     "newThread": "New thread",
     "orderBy": "Order by",
     "itemsShown": "Items shown",

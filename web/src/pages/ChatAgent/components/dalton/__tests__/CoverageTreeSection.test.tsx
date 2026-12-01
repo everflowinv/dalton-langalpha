@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { api } from '@/api/client';
+import { allWorkspacesKey } from '@/hooks/useAllWorkspaces';
 import { createTestQueryClient } from '@/test/utils';
 import type { CoverageUnitEntry, SectorMember } from '@/lib/dalton/coverage';
 import { queryKeys } from '@/lib/queryKeys';
@@ -21,6 +23,7 @@ import {
 // 用例都走缓存种子（setQueryData）；无数据/刷新失败用例由它兜底拒绝，不触网。
 vi.mock('@/api/client', () => ({
   api: {
+    defaults: { baseURL: '' },
     get: vi.fn(() => Promise.reject(new Error('no network in tests'))),
   },
 }));
@@ -34,6 +37,8 @@ function seed(data: ReturnType<typeof buildUnitsResponse> | { enabled: false }) 
 beforeEach(() => {
   localStorage.clear();
   resetNavPrefs();
+  vi.mocked(api.get).mockReset();
+  vi.mocked(api.get).mockImplementation(() => Promise.reject(new Error('no network in tests')));
 });
 
 describe('CoverageTreeSection', () => {
@@ -240,7 +245,7 @@ describe('CoverageTreeSection', () => {
     expect(currentUrl()).toBe('/settings?tab=coverage#dalton-coverage-unclassified');
   });
 
-  it('sorts coverage sectors and sibling members by name and by recent activity', () => {
+  it('keeps API order by default (Custom) and sorts coverage sectors and sibling members by Name or Activity', () => {
     const sectors: CoverageUnitEntry[] = [
       {
         unit_id: 'sec-gamma',
@@ -315,20 +320,17 @@ describe('CoverageTreeSection', () => {
     ];
 
     const queryClient = seed(buildUnitsResponse({ units: sectors, unclassified: [] }));
-    queryClient.setQueryData(
-      queryKeys.workspaces.list({ limit: 20, offset: 0, sortBy: 'custom', includeHome: true }),
-      {
-        workspaces: [
-          { workspace_id: 'ws-sec-gamma', name: 'Gamma', is_home: false, last_activity_at: '2026-12-01T12:00:00Z' },
-          { workspace_id: 'ws-sec-beta', name: 'Beta', is_home: false, last_activity_at: '2026-12-01T10:00:00Z' },
-          { workspace_id: 'ws-sec-alpha', name: 'Alpha', is_home: false, last_activity_at: '2026-12-01T08:00:00Z' },
-          { workspace_id: 'ws-m-b', name: 'Beta Corp', is_home: false, last_activity_at: '2026-12-01T11:00:00Z' },
-          { workspace_id: 'ws-m-z', name: 'Zeta Corp', is_home: false, last_activity_at: '2026-12-01T09:00:00Z' },
-          { workspace_id: 'ws-m-a', name: 'Acme Corp', is_home: false, last_activity_at: '2026-12-01T07:00:00Z' },
-        ],
-        total: 6,
-      },
-    );
+    queryClient.setQueryData(allWorkspacesKey('activity', true), {
+      workspaces: [
+        { workspace_id: 'ws-sec-gamma', name: 'Gamma', is_home: false, last_activity_at: '2026-12-01T12:00:00Z' },
+        { workspace_id: 'ws-sec-beta', name: 'Beta', is_home: false, last_activity_at: '2026-12-01T10:00:00Z' },
+        { workspace_id: 'ws-sec-alpha', name: 'Alpha', is_home: false, last_activity_at: '2026-12-01T08:00:00Z' },
+        { workspace_id: 'ws-m-b', name: 'Beta Corp', is_home: false, last_activity_at: '2026-12-01T11:00:00Z' },
+        { workspace_id: 'ws-m-z', name: 'Zeta Corp', is_home: false, last_activity_at: '2026-12-01T09:00:00Z' },
+        { workspace_id: 'ws-m-a', name: 'Acme Corp', is_home: false, last_activity_at: '2026-12-01T07:00:00Z' },
+      ],
+      total: 6,
+    });
 
     renderWithRouterProbe(<CoverageTreeSection currentWorkspaceId={null} />, queryClient);
 
@@ -337,32 +339,124 @@ describe('CoverageTreeSection', () => {
         .getAllByTestId(/^coverage-tree-sector-sec-/)
         .map((el) => el.getAttribute('data-testid')?.replace('coverage-tree-sector-', ''));
 
-    // Default order is by name
-    expect(sectorIdsInDom()).toEqual(['sec-alpha', 'sec-beta', 'sec-gamma']);
+    // Default order is Custom (preserves API/document order, not alphabetical)
+    expect(sectorIdsInDom()).toEqual(['sec-gamma', 'sec-alpha', 'sec-beta']);
 
-    // Expand Alpha Sector: sibling members are also sorted by name
+    // Expand Alpha Sector: sibling members also preserve document position order
     fireEvent.click(screen.getByTestId('coverage-tree-sector-toggle-sec-alpha'));
     const memberIdsInDom = () =>
       within(screen.getByTestId('coverage-tree-members-sec-alpha'))
         .getAllByTestId(/^coverage-tree-member-/)
         .map((el) => el.getAttribute('data-testid')?.replace('coverage-tree-member-', ''));
+    expect(memberIdsInDom()).toEqual(['m-z', 'm-a', 'm-b']);
+
+    // Open coverage display options: Custom is selected by default
+    const trigger = screen.getByTestId('coverage-display-options-trigger');
+    expect(trigger).toHaveAttribute('aria-label', 'Coverage display options');
+    fireEvent.click(trigger);
+    const popover = screen.getByTestId('coverage-display-options-popover');
+    expect(within(popover).getByRole('button', { name: 'Custom' })).toHaveAttribute('aria-pressed', 'true');
+
+    // Switch to Name
+    fireEvent.click(within(popover).getByRole('button', { name: 'Name' }));
+    expect(sectorIdsInDom()).toEqual(['sec-alpha', 'sec-beta', 'sec-gamma']);
     expect(memberIdsInDom()).toEqual(['m-a', 'm-b', 'm-z']);
 
-    // Switch coverage order to Activity (no Custom option)
-    fireEvent.click(screen.getByTestId('coverage-display-options-trigger'));
-    const popover = screen.getByTestId('coverage-display-options-popover');
-    expect(within(popover).queryByRole('button', { name: 'Custom' })).toBeNull();
+    // Switch to Activity
     fireEvent.click(within(popover).getByRole('button', { name: 'Activity' }));
-
     // Gamma (12:00) > Alpha (member Beta Corp 11:00) > Beta (10:00)
     expect(sectorIdsInDom()).toEqual(['sec-gamma', 'sec-alpha', 'sec-beta']);
     // Members inside Alpha: Beta Corp (11:00) > Zeta Corp (09:00) > Acme Corp (07:00)
     expect(memberIdsInDom()).toEqual(['m-b', 'm-z', 'm-a']);
 
-    // Switch back to Name
-    fireEvent.click(within(popover).getByRole('button', { name: 'Name' }));
-    expect(sectorIdsInDom()).toEqual(['sec-alpha', 'sec-beta', 'sec-gamma']);
-    expect(memberIdsInDom()).toEqual(['m-a', 'm-b', 'm-z']);
+    // Switch back to Custom restores original API/document order
+    fireEvent.click(within(popover).getByRole('button', { name: 'Custom' }));
+    expect(sectorIdsInDom()).toEqual(['sec-gamma', 'sec-alpha', 'sec-beta']);
+    expect(memberIdsInDom()).toEqual(['m-z', 'm-a', 'm-b']);
+  });
+
+  it('fetches the complete personal workspace list via useAllWorkspaces when sorting by Activity', async () => {
+    const companies: CoverageUnitEntry[] = [
+      {
+        unit_id: 'co-early',
+        kind: 'company',
+        slug: 'early',
+        display_name: 'Early Co',
+        owner_user_id: 'u1',
+        workspace_id: 'ws-early',
+        readable: true,
+        delegatable: true,
+        auto_tracked: false,
+        ticker: 'EARLY',
+      },
+      {
+        unit_id: 'co-late',
+        kind: 'company',
+        slug: 'late',
+        display_name: 'Late Co',
+        owner_user_id: 'u1',
+        workspace_id: 'ws-late',
+        readable: true,
+        delegatable: true,
+        auto_tracked: false,
+        ticker: 'LATE',
+      },
+    ];
+
+    const queryClient = seed(buildUnitsResponse({ units: companies, unclassified: [] }));
+    // Sidebar's initial 20-item page only contains ws-early (ws-late is past the first 20)
+    queryClient.setQueryData(
+      queryKeys.workspaces.list({ limit: 20, offset: 0, sortBy: 'custom', includeHome: true }),
+      {
+        workspaces: [
+          { workspace_id: 'ws-early', name: 'Early Co', is_home: false, last_activity_at: '2026-12-01T10:00:00Z' },
+        ],
+        total: 25,
+      },
+    );
+
+    vi.mocked(api.get).mockImplementation(async (url) => {
+      if (url === '/api/v1/workspaces') {
+        return {
+          data: {
+            workspaces: [
+              { workspace_id: 'ws-late', name: 'Late Co', is_home: false, last_activity_at: '2026-12-01T16:00:00Z' },
+              { workspace_id: 'ws-early', name: 'Early Co', is_home: false, last_activity_at: '2026-12-01T10:00:00Z' },
+            ],
+            total: 2,
+          },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+        };
+      }
+      throw new Error(`unexpected url: ${url}`);
+    });
+
+    renderWithRouterProbe(<CoverageTreeSection currentWorkspaceId={null} />, queryClient);
+
+    const standaloneIdsInDom = () =>
+      screen
+        .getAllByTestId(/^coverage-tree-standalone-co-/)
+        .map((el) => el.getAttribute('data-testid')?.replace('coverage-tree-standalone-', ''));
+
+    // Under default Custom order, no full-list workspace fetch is triggered
+    expect(standaloneIdsInDom()).toEqual(['co-early', 'co-late']);
+    expect(api.get).not.toHaveBeenCalled();
+
+    // Switching to Activity triggers useAllWorkspaces and ranks ws-late ahead of ws-early
+    fireEvent.click(screen.getByTestId('standalone-display-options-trigger'));
+    fireEvent.click(within(screen.getByTestId('standalone-display-options-popover')).getByRole('button', { name: 'Activity' }));
+
+    await waitFor(() => {
+      expect(standaloneIdsInDom()).toEqual(['co-late', 'co-early']);
+    });
+    expect(api.get).toHaveBeenCalledWith(
+      '/api/v1/workspaces',
+      expect.objectContaining({
+        params: expect.objectContaining({ limit: 100, offset: 0, sort_by: 'activity', include_home: true }),
+      }),
+    );
   });
 
   it('limits top-level coverage sectors to 5 or 10 with Show more while keeping expanded members unlimited', () => {
@@ -431,32 +525,32 @@ describe('CoverageTreeSection', () => {
   });
 
   it('sorts standalone companies and limits displayed count with Show more', () => {
-    const companies: CoverageUnitEntry[] = Array.from({ length: 12 }, (_, i) => ({
-      unit_id: `co-${String(i + 1).padStart(2, '0')}`,
-      kind: 'company',
-      slug: `company-${String(i + 1).padStart(2, '0')}`,
-      display_name: `Company ${String(i + 1).padStart(2, '0')}`,
-      owner_user_id: 'u1',
-      workspace_id: `ws-co-${String(i + 1).padStart(2, '0')}`,
-      readable: true,
-      delegatable: true,
-      auto_tracked: false,
-      ticker: `C${i + 1}`,
-    }));
+    // Deliberately non-alphabetical API order
+    const companies: CoverageUnitEntry[] = Array.from({ length: 12 }, (_, i) => {
+      const n = 12 - i;
+      return {
+        unit_id: `co-${String(n).padStart(2, '0')}`,
+        kind: 'company' as const,
+        slug: `company-${String(n).padStart(2, '0')}`,
+        display_name: `Company ${String(n).padStart(2, '0')}`,
+        owner_user_id: 'u1',
+        workspace_id: `ws-co-${String(n).padStart(2, '0')}`,
+        readable: true,
+        delegatable: true,
+        auto_tracked: false,
+        ticker: `C${n}`,
+      };
+    });
 
     const queryClient = seed(buildUnitsResponse({ units: companies, unclassified: [] }));
-    // Give Company 12 the most recent activity, Company 07 second most recent
-    queryClient.setQueryData(
-      queryKeys.workspaces.list({ limit: 20, offset: 0, sortBy: 'custom', includeHome: true }),
-      {
-        workspaces: [
-          { workspace_id: 'ws-co-12', name: 'Company 12', is_home: false, last_activity_at: '2026-12-01T15:00:00Z' },
-          { workspace_id: 'ws-co-07', name: 'Company 07', is_home: false, last_activity_at: '2026-12-01T14:00:00Z' },
-          { workspace_id: 'ws-co-01', name: 'Company 01', is_home: false, last_activity_at: '2026-12-01T13:00:00Z' },
-        ],
-        total: 3,
-      },
-    );
+    queryClient.setQueryData(allWorkspacesKey('activity', true), {
+      workspaces: [
+        { workspace_id: 'ws-co-07', name: 'Company 07', is_home: false, last_activity_at: '2026-12-01T15:00:00Z' },
+        { workspace_id: 'ws-co-01', name: 'Company 01', is_home: false, last_activity_at: '2026-12-01T14:00:00Z' },
+        { workspace_id: 'ws-co-12', name: 'Company 12', is_home: false, last_activity_at: '2026-12-01T13:00:00Z' },
+      ],
+      total: 3,
+    });
 
     renderWithRouterProbe(<CoverageTreeSection currentWorkspaceId={null} />, queryClient);
 
@@ -465,21 +559,29 @@ describe('CoverageTreeSection', () => {
         .getAllByTestId(/^coverage-tree-standalone-co-/)
         .map((el) => el.getAttribute('data-testid')?.replace('coverage-tree-standalone-', ''));
 
-    // Default: all 12 in alphabetical order
+    // Default: all 12 in original API order (co-12 first)
     expect(standaloneIdsInDom()).toHaveLength(12);
-    expect(standaloneIdsInDom()[0]).toBe('co-01');
+    expect(standaloneIdsInDom()[0]).toBe('co-12');
     expect(screen.queryByTestId('coverage-standalone-show-more')).toBeNull();
 
-    // Open standalone display options: switch to Activity and limit to 5
-    fireEvent.click(screen.getByTestId('standalone-display-options-trigger'));
+    // Open standalone display options: check section-scoped aria-label and Custom default
+    const trigger = screen.getByTestId('standalone-display-options-trigger');
+    expect(trigger).toHaveAttribute('aria-label', 'Standalone companies display options');
+    fireEvent.click(trigger);
     const popover = screen.getByTestId('standalone-display-options-popover');
-    expect(within(popover).queryByRole('button', { name: 'Custom' })).toBeNull();
+    expect(within(popover).getByRole('button', { name: 'Custom' })).toHaveAttribute('aria-pressed', 'true');
+
+    // Switch to Name -> co-01 first
+    fireEvent.click(within(popover).getByRole('button', { name: 'Name' }));
+    expect(standaloneIdsInDom()[0]).toBe('co-01');
+
+    // Switch to Activity and limit to 5 -> co-07, co-01, co-12
     fireEvent.click(within(popover).getByRole('button', { name: 'Activity' }));
     fireEvent.click(within(popover).getByRole('button', { name: '5' }));
     fireEvent.keyDown(popover, { key: 'Escape' });
 
     expect(standaloneIdsInDom()).toHaveLength(5);
-    expect(standaloneIdsInDom().slice(0, 3)).toEqual(['co-12', 'co-07', 'co-01']);
+    expect(standaloneIdsInDom().slice(0, 3)).toEqual(['co-07', 'co-01', 'co-12']);
     expect(screen.getByTestId('coverage-standalone-show-more')).toBeInTheDocument();
 
     // Click Show more shows all 12
@@ -492,6 +594,60 @@ describe('CoverageTreeSection', () => {
     fireEvent.click(within(screen.getByTestId('standalone-display-options-popover')).getByRole('button', { name: '10' }));
     expect(standaloneIdsInDom()).toHaveLength(10);
     expect(screen.getByTestId('coverage-standalone-show-more')).toBeInTheDocument();
+  });
+
+  it('moves keyboard focus to the first newly revealed focusable row after Show more', () => {
+    // 7 sectors: sec-06 is inert (no workspace, no members), sec-07 is focusable
+    const sectors: CoverageUnitEntry[] = Array.from({ length: 7 }, (_, i) => ({
+      unit_id: `sec-${String(i + 1).padStart(2, '0')}`,
+      kind: 'sector',
+      slug: `sec-${String(i + 1).padStart(2, '0')}`,
+      display_name: `Sector ${String(i + 1).padStart(2, '0')}`,
+      owner_user_id: 'u1',
+      workspace_id: i === 5 ? null : `ws-sec-${i + 1}`,
+      readable: true,
+      delegatable: true,
+      auto_tracked: false,
+      members: [],
+    }));
+    // 7 standalone companies: co-06 is inert (no workspace), co-07 is focusable
+    const companies: CoverageUnitEntry[] = Array.from({ length: 7 }, (_, i) => ({
+      unit_id: `co-${String(i + 1).padStart(2, '0')}`,
+      kind: 'company',
+      slug: `co-${String(i + 1).padStart(2, '0')}`,
+      display_name: `Company ${String(i + 1).padStart(2, '0')}`,
+      owner_user_id: 'u1',
+      workspace_id: i === 5 ? null : `ws-co-${i + 1}`,
+      readable: true,
+      delegatable: true,
+      auto_tracked: false,
+      ticker: `C${i + 1}`,
+    }));
+
+    localStorage.setItem(
+      'nav.display',
+      JSON.stringify({ coverageLimit: 5, standaloneLimit: 5 }),
+    );
+    act(() => {
+      reloadNavPrefs();
+    });
+
+    const queryClient = seed(buildUnitsResponse({ units: [...sectors, ...companies], unclassified: [] }));
+    renderWithRouterProbe(<CoverageTreeSection currentWorkspaceId={null} />, queryClient);
+
+    // Activate sectors Show more via keyboard -> skips inert sec-06 and lands on sec-07
+    fireEvent.keyDown(window, { key: 'Enter' });
+    const moreSectors = screen.getByTestId('coverage-tree-show-more');
+    moreSectors.focus();
+    fireEvent.click(moreSectors);
+    expect(document.activeElement).toBe(screen.getByTestId('coverage-tree-sector-sec-07'));
+
+    // Activate standalone Show more via keyboard -> skips inert co-06 and lands on co-07
+    fireEvent.keyDown(window, { key: 'Enter' });
+    const moreStandalone = screen.getByTestId('coverage-standalone-show-more');
+    moreStandalone.focus();
+    fireEvent.click(moreStandalone);
+    expect(document.activeElement).toBe(screen.getByTestId('coverage-tree-standalone-co-07'));
   });
 
   it('persists coverage and standalone display options in localStorage across reload and remount', () => {
@@ -521,16 +677,13 @@ describe('CoverageTreeSection', () => {
     }));
 
     const queryClient = seed(buildUnitsResponse({ units: [...sectors, ...companies], unclassified: [] }));
-    queryClient.setQueryData(
-      queryKeys.workspaces.list({ limit: 20, offset: 0, sortBy: 'custom', includeHome: true }),
-      {
-        workspaces: [
-          { workspace_id: 'ws-sec-7', name: 'Sector 7', is_home: false, last_activity_at: '2026-12-01T18:00:00Z' },
-          { workspace_id: 'ws-co-11', name: 'Company 11', is_home: false, last_activity_at: '2026-12-01T18:00:00Z' },
-        ],
-        total: 2,
-      },
-    );
+    queryClient.setQueryData(allWorkspacesKey('activity', true), {
+      workspaces: [
+        { workspace_id: 'ws-sec-7', name: 'Sector 7', is_home: false, last_activity_at: '2026-12-01T18:00:00Z' },
+        { workspace_id: 'ws-co-11', name: 'Company 11', is_home: false, last_activity_at: '2026-12-01T18:00:00Z' },
+      ],
+      total: 2,
+    });
 
     const first = renderWithRouterProbe(<CoverageTreeSection currentWorkspaceId={null} />, queryClient);
 
@@ -571,7 +724,7 @@ describe('CoverageTreeSection', () => {
     expect(screen.getByTestId('coverage-standalone-show-more')).toBeInTheDocument();
   });
 
-  it('handles legacy nav.display payload without coverage or standalone keys', () => {
+  it('handles legacy nav.display payload by defaulting coverage and standalone order to Custom (API order)', () => {
     localStorage.setItem(
       'nav.display',
       JSON.stringify({
@@ -584,37 +737,69 @@ describe('CoverageTreeSection', () => {
       reloadNavPrefs();
     });
 
-    const sectors: CoverageUnitEntry[] = Array.from({ length: 7 }, (_, i) => ({
-      unit_id: `sec-${i + 1}`,
-      kind: 'sector',
-      slug: `sec-${i + 1}`,
-      display_name: `Sector ${i + 1}`,
-      owner_user_id: 'u1',
-      workspace_id: `ws-sec-${i + 1}`,
-      readable: true,
-      delegatable: true,
-      auto_tracked: false,
-      members: [],
-    }));
-    const companies: CoverageUnitEntry[] = Array.from({ length: 7 }, (_, i) => ({
-      unit_id: `co-${i + 1}`,
-      kind: 'company',
-      slug: `co-${i + 1}`,
-      display_name: `Company ${i + 1}`,
-      owner_user_id: 'u1',
-      workspace_id: `ws-co-${i + 1}`,
-      readable: true,
-      delegatable: true,
-      auto_tracked: false,
-      ticker: `C${i + 1}`,
-    }));
+    const sectors: CoverageUnitEntry[] = [
+      {
+        unit_id: 'sec-z',
+        kind: 'sector',
+        slug: 'sec-z',
+        display_name: 'Zeta Sector',
+        owner_user_id: 'u1',
+        workspace_id: 'ws-sec-z',
+        readable: true,
+        delegatable: true,
+        auto_tracked: false,
+        members: [],
+      },
+      {
+        unit_id: 'sec-a',
+        kind: 'sector',
+        slug: 'sec-a',
+        display_name: 'Alpha Sector',
+        owner_user_id: 'u1',
+        workspace_id: 'ws-sec-a',
+        readable: true,
+        delegatable: true,
+        auto_tracked: false,
+        members: [],
+      },
+    ];
+    const companies: CoverageUnitEntry[] = [
+      {
+        unit_id: 'co-z',
+        kind: 'company',
+        slug: 'co-z',
+        display_name: 'Zeta Co',
+        owner_user_id: 'u1',
+        workspace_id: 'ws-co-z',
+        readable: true,
+        delegatable: true,
+        auto_tracked: false,
+        ticker: 'ZETA',
+      },
+      {
+        unit_id: 'co-a',
+        kind: 'company',
+        slug: 'co-a',
+        display_name: 'Alpha Co',
+        owner_user_id: 'u1',
+        workspace_id: 'ws-co-a',
+        readable: true,
+        delegatable: true,
+        auto_tracked: false,
+        ticker: 'ALPHA',
+      },
+    ];
 
     const queryClient = seed(buildUnitsResponse({ units: [...sectors, ...companies], unclassified: [] }));
     renderWithRouterProbe(<CoverageTreeSection currentWorkspaceId={null} />, queryClient);
 
-    // Defaults apply: all 7 sectors and all 7 standalone companies shown, existing workspace prefs preserved
-    expect(screen.getAllByTestId(/^coverage-tree-sector-sec-/)).toHaveLength(7);
-    expect(screen.getAllByTestId(/^coverage-tree-standalone-co-/)).toHaveLength(7);
+    // Defaults apply: API order preserved, all items shown, existing workspace prefs preserved
+    expect(
+      screen.getAllByTestId(/^coverage-tree-sector-sec-/).map((el) => el.getAttribute('data-testid')),
+    ).toEqual(['coverage-tree-sector-sec-z', 'coverage-tree-sector-sec-a']);
+    expect(
+      screen.getAllByTestId(/^coverage-tree-standalone-co-/).map((el) => el.getAttribute('data-testid')),
+    ).toEqual(['coverage-tree-standalone-co-z', 'coverage-tree-standalone-co-a']);
     expect(screen.queryByTestId('coverage-tree-show-more')).toBeNull();
     expect(screen.queryByTestId('coverage-standalone-show-more')).toBeNull();
     expect(getNavPrefs()).toMatchObject({
@@ -622,9 +807,9 @@ describe('CoverageTreeSection', () => {
       threadPageSize: 20,
       orderBy: 'activity',
       coverageLimit: 'all',
-      coverageOrderBy: 'name',
+      coverageOrderBy: 'custom',
       standaloneLimit: 'all',
-      standaloneOrderBy: 'name',
+      standaloneOrderBy: 'custom',
     });
   });
 });

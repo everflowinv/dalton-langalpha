@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { Building2, ChevronRight, ChevronsDown, Folder, Layers } from 'lucide-react';
+import { useAllWorkspaces } from '@/hooks/useAllWorkspaces';
 import { useLocale } from '@/hooks/useLocale';
 import {
   coverageNoEntryReason,
@@ -15,17 +16,19 @@ import { queryKeys } from '@/lib/queryKeys';
 import type { WorkspacesResponse } from '@/types/api';
 import type { SharedWorkspaceList } from '@/types/sharedWorkspaces';
 import { ChoiceGroup, DisplayOptionsPopover } from '../DisplayOptionsPopover';
+import { useLoadMoreFocus } from '../loadMoreFocus';
 import {
   setNavPrefs,
   useNavPrefs,
   type DisplayLimit,
-  type SectionOrderBy,
+  type NavOrderBy,
 } from '../../utils/navPrefs';
 import type { TeamWorkspacesResponse } from './TeamSharing';
 import './coverageTree.css';
 
-const SECTION_ORDER_CHOICES: readonly SectionOrderBy[] = ['activity', 'name'];
+const SECTION_ORDER_CHOICES: readonly NavOrderBy[] = ['activity', 'name', 'custom'];
 const SECTION_LIMIT_CHOICES: readonly DisplayLimit[] = [5, 10, 'all'];
+const EMPTY_ACTIVITY_MAP: ReadonlyMap<string, number> = new Map();
 
 function parseActivityMs(ts: string | null | undefined): number | null {
   if (!ts) return null;
@@ -45,8 +48,15 @@ function recordWorkspaceActivity(
   if (prev === undefined || ms > prev) map.set(workspaceId, ms);
 }
 
-function readWorkspaceActivityMap(queryClient: QueryClient): ReadonlyMap<string, number> {
+function readWorkspaceActivityMap(
+  queryClient: QueryClient,
+  allWorkspaces?: WorkspacesResponse,
+): ReadonlyMap<string, number> {
   const map = new Map<string, number>();
+
+  for (const ws of allWorkspaces?.workspaces ?? []) {
+    recordWorkspaceActivity(map, ws.workspace_id, ws.last_activity_at ?? ws.updated_at ?? ws.created_at);
+  }
 
   for (const [, data] of queryClient.getQueriesData<WorkspacesResponse>({
     queryKey: queryKeys.workspaces.lists(),
@@ -88,18 +98,26 @@ function isWorkspaceActivityQueryKey(queryKey: readonly unknown[]): boolean {
 }
 
 /**
- * Passively reads workspace activity timestamps already in the React Query cache
- * (personal, team, shared) so activity sorting adds zero extra network requests.
+ * Resolves workspace activity timestamps for activity sorting. When enabled,
+ * fetches the full personal workspace list via `useAllWorkspaces` (without
+ * changing the sidebar's own workspace pagination) and merges cached team /
+ * shared workspace entries.
  */
-function useWorkspaceActivityMap(): ReadonlyMap<string, number> {
+function useWorkspaceActivityMap(enabled: boolean): ReadonlyMap<string, number> {
   const queryClient = useQueryClient();
+  const { data: allWorkspaces } = useAllWorkspaces({
+    sortBy: 'activity',
+    includeHome: true,
+    enabled,
+  });
   const [activityMap, setActivityMap] = useState<ReadonlyMap<string, number>>(() =>
-    readWorkspaceActivityMap(queryClient),
+    enabled ? readWorkspaceActivityMap(queryClient, allWorkspaces) : EMPTY_ACTIVITY_MAP,
   );
 
   useEffect(() => {
+    if (!enabled) return;
     const sync = () => {
-      const next = readWorkspaceActivityMap(queryClient);
+      const next = readWorkspaceActivityMap(queryClient, allWorkspaces);
       setActivityMap((prev) => (activityMapsEqual(prev, next) ? prev : next));
     };
     sync();
@@ -108,9 +126,9 @@ function useWorkspaceActivityMap(): ReadonlyMap<string, number> {
         sync();
       }
     });
-  }, [queryClient]);
+  }, [queryClient, enabled, allWorkspaces]);
 
-  return activityMap;
+  return enabled ? activityMap : EMPTY_ACTIVITY_MAP;
 }
 
 function unitLabel(unit: CoverageUnitEntry): string {
@@ -138,11 +156,11 @@ function sectorActivityMs(sector: CoverageUnitEntry, activityMap: ReadonlyMap<st
 
 function sortMembers(
   members: SectorMember[],
-  orderBy: SectionOrderBy,
+  orderBy: NavOrderBy,
   locale: string,
   activityMap: ReadonlyMap<string, number>,
 ): SectorMember[] {
-  if (members.length <= 1) return members;
+  if (orderBy === 'custom' || members.length <= 1) return members;
   if (orderBy === 'name') {
     return [...members].sort((a, b) => memberLabel(a).localeCompare(memberLabel(b), locale));
   }
@@ -155,10 +173,11 @@ function sortMembers(
 
 function sortSectors(
   sectors: CoverageUnitEntry[],
-  orderBy: SectionOrderBy,
+  orderBy: NavOrderBy,
   locale: string,
   activityMap: ReadonlyMap<string, number>,
 ): CoverageUnitEntry[] {
+  if (orderBy === 'custom') return sectors;
   const sorted =
     sectors.length <= 1
       ? sectors
@@ -176,11 +195,11 @@ function sortSectors(
 
 function sortStandaloneCompanies(
   companies: CoverageUnitEntry[],
-  orderBy: SectionOrderBy,
+  orderBy: NavOrderBy,
   locale: string,
   activityMap: ReadonlyMap<string, number>,
 ): CoverageUnitEntry[] {
-  if (companies.length <= 1) return companies;
+  if (orderBy === 'custom' || companies.length <= 1) return companies;
   if (orderBy === 'name') {
     return [...companies].sort((a, b) => unitLabel(a).localeCompare(unitLabel(b), locale));
   }
@@ -253,7 +272,6 @@ export function CoverageTreeSection({
   const navigate = useNavigate();
   const { data, isError } = useDaltonCoverageUnits();
   const { coverageLimit, coverageOrderBy, standaloneLimit, standaloneOrderBy } = useNavPrefs();
-  const activityMap = useWorkspaceActivityMap();
   const [sectionExpanded, setSectionExpanded] = useState(() => !readSectionCollapsed());
   const [expandedSectors, setExpandedSectors] = useState<Set<string>>(() => new Set());
   const [showAllSectors, setShowAllSectors] = useState(false);
@@ -267,6 +285,12 @@ export function CoverageTreeSection({
     [data, isError],
   );
 
+  const needsActivity =
+    Boolean(split) &&
+    ((coverageOrderBy === 'activity' && split!.sectors.length > 0) ||
+      (standaloneOrderBy === 'activity' && split!.standaloneCompanies.length > 0));
+  const activityMap = useWorkspaceActivityMap(needsActivity);
+
   const sortedSectors = useMemo(
     () => (split ? sortSectors(split.sectors, coverageOrderBy, locale, activityMap) : []),
     [split, coverageOrderBy, locale, activityMap],
@@ -275,6 +299,43 @@ export function CoverageTreeSection({
   const sortedStandalone = useMemo(
     () => (split ? sortStandaloneCompanies(split.standaloneCompanies, standaloneOrderBy, locale, activityMap) : []),
     [split, standaloneOrderBy, locale, activityMap],
+  );
+
+  const visibleSectors = useMemo(
+    () => (showAllSectors || coverageLimit === 'all' ? sortedSectors : sortedSectors.slice(0, coverageLimit)),
+    [showAllSectors, coverageLimit, sortedSectors],
+  );
+  const hasMoreSectors =
+    !showAllSectors && coverageLimit !== 'all' && sortedSectors.length > coverageLimit;
+  const visibleStandalone = useMemo(
+    () => (showAllStandalone || standaloneLimit === 'all' ? sortedStandalone : sortedStandalone.slice(0, standaloneLimit)),
+    [showAllStandalone, standaloneLimit, sortedStandalone],
+  );
+  const hasMoreStandalone =
+    !showAllStandalone && standaloneLimit !== 'all' && sortedStandalone.length > standaloneLimit;
+
+  const focusableSectorIds = useMemo(
+    () =>
+      visibleSectors
+        .filter((sector) => (!!sector.workspace_id && sector.readable) || (sector.members?.length ?? 0) > 0)
+        .map((sector) => sector.unit_id),
+    [visibleSectors],
+  );
+  const focusableStandaloneIds = useMemo(
+    () =>
+      visibleStandalone
+        .filter((unit) => !!unit.workspace_id && unit.readable)
+        .map((unit) => unit.unit_id),
+    [visibleStandalone],
+  );
+
+  const pressMoreSectors = useLoadMoreFocus(focusableSectorIds, hasMoreSectors, (scope, id) =>
+    scope.querySelector(id ? `[data-testid="coverage-tree-sector-${id}"]` : '[data-testid="coverage-tree-show-more"]'),
+  );
+  const pressMoreStandalone = useLoadMoreFocus(focusableStandaloneIds, hasMoreStandalone, (scope, id) =>
+    scope.querySelector(
+      id ? `[data-testid="coverage-tree-standalone-${id}"]` : '[data-testid="coverage-standalone-show-more"]',
+    ),
   );
 
   const toggleSection = useCallback(() => {
@@ -326,14 +387,8 @@ export function CoverageTreeSection({
   if (!split || (split.sectors.length === 0 && split.standaloneCompanies.length === 0)) return null;
 
   const unclassifiedCount = data.unclassified?.length ?? 0;
-  const visibleSectors =
-    showAllSectors || coverageLimit === 'all' ? sortedSectors : sortedSectors.slice(0, coverageLimit);
-  const hasMoreSectors =
-    !showAllSectors && coverageLimit !== 'all' && sortedSectors.length > coverageLimit;
-  const visibleStandalone =
-    showAllStandalone || standaloneLimit === 'all' ? sortedStandalone : sortedStandalone.slice(0, standaloneLimit);
-  const hasMoreStandalone =
-    !showAllStandalone && standaloneLimit !== 'all' && sortedStandalone.length > standaloneLimit;
+  const formatOrderChoice = (c: NavOrderBy) =>
+    c === 'activity' ? t('workspace.activity') : c === 'name' ? t('common.name') : t('workspace.custom');
   const enterWorkspace = (wsId: string) => {
     navigate(`/chat/${wsId}`);
     onNavigate?.();
@@ -353,16 +408,17 @@ export function CoverageTreeSection({
         >
           {t('dalton.coverage.treeTitle')}
         </button>
-        <div className="sidebar-section-actions">
+        <div className="sidebar-section-actions coverage-section-actions">
           <DisplayOptionsPopover
             triggerTestId="coverage-display-options-trigger"
             contentTestId="coverage-display-options-popover"
+            ariaLabel={t('nav.sectionDisplayOptions', { section: t('dalton.coverage.treeTitle') })}
           >
             <ChoiceGroup
               label={t('nav.orderBy')}
               choices={SECTION_ORDER_CHOICES}
               value={coverageOrderBy}
-              format={(c) => (c === 'activity' ? t('workspace.activity') : t('common.name'))}
+              format={formatOrderChoice}
               onSelect={(c) => setNavPrefs({ coverageOrderBy: c })}
             />
             <ChoiceGroup
@@ -409,7 +465,10 @@ export function CoverageTreeSection({
               className="nav-panel-row"
               style={{ paddingLeft: 10, justifyContent: 'center' }}
               data-testid="coverage-tree-show-more"
-              onClick={() => setShowAllSectors(true)}
+              onClick={(e) => {
+                pressMoreSectors(e.currentTarget.parentElement);
+                setShowAllSectors(true);
+              }}
             >
               <ChevronsDown className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--color-text-tertiary)' }} />
               <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
@@ -431,12 +490,13 @@ export function CoverageTreeSection({
                   <DisplayOptionsPopover
                     triggerTestId="standalone-display-options-trigger"
                     contentTestId="standalone-display-options-popover"
+                    ariaLabel={t('nav.sectionDisplayOptions', { section: t('dalton.coverage.tabCompanies') })}
                   >
                     <ChoiceGroup
                       label={t('nav.orderBy')}
                       choices={SECTION_ORDER_CHOICES}
                       value={standaloneOrderBy}
-                      format={(c) => (c === 'activity' ? t('workspace.activity') : t('common.name'))}
+                      format={formatOrderChoice}
                       onSelect={(c) => setNavPrefs({ standaloneOrderBy: c })}
                     />
                     <ChoiceGroup
@@ -508,7 +568,10 @@ export function CoverageTreeSection({
                   className="nav-panel-row"
                   style={{ paddingLeft: 10, justifyContent: 'center' }}
                   data-testid="coverage-standalone-show-more"
-                  onClick={() => setShowAllStandalone(true)}
+                  onClick={(e) => {
+                    pressMoreStandalone(e.currentTarget.parentElement);
+                    setShowAllStandalone(true);
+                  }}
                 >
                   <ChevronsDown className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--color-text-tertiary)' }} />
                   <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
