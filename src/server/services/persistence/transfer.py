@@ -446,12 +446,6 @@ def _set_aside_unencodable(
     return kept, shown, {path for path in tops if _encodable(path)}
 
 
-# DALTON-HOOK(workflow-run-sync): max byte size per synced workflow run JSON
-# (status.json, error.json, children/*.json, journal/*.json); larger files are
-# skipped and logged rather than uploaded or flagged as unsaved.
-WORKFLOW_RECORD_MAX_BYTES = 256 * 1024
-
-
 @dataclass(slots=True)
 class ScanResult:
     entries: list[ScanEntry]
@@ -470,8 +464,6 @@ class ScanResult:
     #: Folders taken whole past ``GIT_HISTORY_MAX_BYTES``, as ``{path,
     #: size}``: sized by stat and never read, so they have no entries.
     whole_too_large: list[dict[str, Any]] = field(default_factory=list)
-    #: Workflow run JSONs skipped for exceeding ``WORKFLOW_RECORD_MAX_BYTES``.
-    skipped_workflow_files: list[dict[str, Any]] = field(default_factory=list)
     # The sandbox clock when the walk began, and the boot it belongs to:
     # the raw material of the project's scan mark.
     started_ns: int | None = None
@@ -540,8 +532,6 @@ def exclusion_spec(
         "whole_dir_names": sorted(WHOLE_DIR_NAMES),
         "max_whole_dir_bytes": max_history_bytes,
         "max_file_bytes": max_file_bytes,
-        # DALTON-HOOK(workflow-run-sync): sync small workflow run JSONs up to 256 KB.
-        "workflow_record_max_bytes": WORKFLOW_RECORD_MAX_BYTES,
     }
     # DALTON-HOOK(workspace-file-exclusions): append optional Dalton exclusions when configured
     from src.dalton.storage_config import apply_wsfiles_exclusions
@@ -755,14 +745,8 @@ async def scan_workspace(
     # A runtime that predates ``whole_dir_names`` applies the name rules
     # inside ``.git`` and drops a branch ``node_modules/topic``; it does not
     # answer ``whole_too_large`` either, so asking for it replaces that one.
-    # DALTON-HOOK(workflow-run-sync): require `skipped_workflow_files` so warm
-    # sandboxes running an older transfer runtime auto-upgrade before scanning.
     out = await run_transfer_op(
-        sandbox,
-        "scan",
-        spec,
-        timeout_s=SCAN_TIMEOUT_S,
-        reports=("whole_too_large", "skipped_workflow_files"),
+        sandbox, "scan", spec, timeout_s=SCAN_TIMEOUT_S, reports=("whole_too_large",)
     )
     # A runtime that predates the exact-name key reports the marker as a
     # file; a manifest row for it would restore a "populated" claim into a
@@ -799,12 +783,6 @@ async def scan_workspace(
         whole_too_large=[
             {**item, "transient": named(item.get("transient") or [])}
             for item in out.get("whole_too_large", [])
-            if _encodable(str(item.get("path")))
-        ],
-        # DALTON-HOOK(workflow-run-sync): carry skipped >256 KB workflow JSONs for logging.
-        skipped_workflow_files=[
-            item
-            for item in (out.get("skipped_workflow_files") or ())
             if _encodable(str(item.get("path")))
         ],
         errors=named(out.get("errors", [])),

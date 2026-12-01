@@ -1,23 +1,41 @@
-"""Unit tests for lane 152 round 1: workflow check_draft suppression, script preflight checks,
-workflow run JSON sync (<= 256 KB), and audit-cache figure_ids stable keys.
+"""Unit tests for lane 152 (round 2):
+- workflow check_draft suppression (config markers only, no DB fallback)
+- lightweight workflow script preflight (compile-only hard fail, undeclared-variable hints)
+- compact terminal workflow run summary (.agents/workflow-runs/<thread>/<run_id>.json)
+- audit-cache figure_ids stable keys
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
-import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec
 
 import pytest
+from langchain_core.messages import ToolMessage
+from langgraph.types import Command
 
 from ptc_agent.agent.middleware.background_subagent import dispatch as dispatch_mod
+from ptc_agent.agent.middleware.background_subagent.middleware import (
+    BackgroundSubagentMiddleware,
+)
 from ptc_agent.agent.middleware.background_subagent.registry import (
     BackgroundTask,
     BackgroundTaskRegistry,
 )
 from ptc_agent.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
+from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    WorkflowDriver,
+    WorkflowRunError,
+    WorkflowRunSpec,
+)
+from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    WorkflowLimits,
+    compile_check,
+    run_workflow_script,
+)
 from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
     PrebuiltWorkflowRegistry,
 )
@@ -32,9 +50,8 @@ from src.dalton.workflows.preflight_check import (
     check_workflow_script,
     scan_workflow_script_issues,
 )
-from src.server.services.persistence import backup as backup_mod
+from src.dalton.workflows.run_summary import workflow_run_summary_path
 from src.server.services.persistence import transfer as transfer_mod
-from src.server.services.persistence.sync_result import SyncResult
 
 
 # ---------------------------------------------------------------------------
@@ -43,7 +60,7 @@ from src.server.services.persistence.sync_result import SyncResult
 
 
 class _MemBackend:
-    """Minimal in-memory filesystem backend for run_check_draft tests."""
+    """Minimal in-memory filesystem backend for check_draft / workflow driver tests."""
 
     def __init__(self, files: dict[str, str] | None = None) -> None:
         self.files: dict[str, str] = dict(files or {})
@@ -51,8 +68,12 @@ class _MemBackend:
     async def aread_text(self, path: str) -> str | None:
         return self.files.get(path)
 
-    async def awrite_text(self, path: str, content: str) -> None:
+    async def awrite_text(self, path: str, content: str) -> bool:
         self.files[path] = content
+        return True
+
+    async def aexists(self, path: str) -> bool:
+        return path in self.files
 
 
 def _make_sample_audit(
@@ -98,8 +119,33 @@ def _write_file(root: Path, rel: str, content: bytes = b"x") -> Path:
     return p
 
 
+def _make_autospec_dispatcher(
+    registry: BackgroundTaskRegistry,
+    *,
+    subagent_types: list[str] | None = None,
+    dispatch_side_effect: Any = None,
+) -> Any:
+    mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
+    mw.registry = registry
+    mw.checkpointer = None
+    mw.admit_task_run.return_value = "run-admit-1"
+    mw.model_name_for.return_value = ""
+    mw.model_client_for.return_value = None
+    mw.task_models = None
+
+    dispatcher = create_autospec(dispatch_mod.SubagentDispatcher, instance=True)
+    dispatcher.middleware = mw
+    dispatcher.registry = registry
+    dispatcher.subagent_types = list(
+        subagent_types or ["research", "general-purpose", "dalton-reviewer"]
+    )
+    if dispatch_side_effect is not None:
+        dispatcher.dispatch.side_effect = dispatch_side_effect
+    return dispatcher
+
+
 # ---------------------------------------------------------------------------
-# Item 1: publish.check_draft.surface_in_workflows
+# Item 1: publish.check_draft.surface_in_workflows (markers only, no DB fallback)
 # ---------------------------------------------------------------------------
 
 
@@ -127,7 +173,7 @@ async def test_check_draft_suppresses_items_in_workflow_subagent_and_writes_side
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("DALTON_PUBLISH_CHECK_DRAFT_SURFACE_IN_WORKFLOWS", raising=False)
-    monkeypatch.setenv("DALTON_AUDIT_CACHE_KEY", "test-cache-key-workflow-r1")
+    monkeypatch.setenv("DALTON_AUDIT_CACHE_KEY", "test-cache-key-workflow-r2")
     dalton_settings.get_dalton_config.cache_clear()
 
     draft_path = "drafts/2026-12-01-test.md"
@@ -201,12 +247,10 @@ async def test_check_draft_suppresses_items_in_workflow_subagent_and_writes_side
     )
 
     assert res["ok"] is True
-    # Sidecars are still written with full detail.
     assert "drafts/2026-12-01-test.audit.md" in backend.files
     assert "drafts/2026-12-01-test.annotated.md" in backend.files
     assert "## 未核实与冲突数字清单" in backend.files["drafts/2026-12-01-test.audit.md"]
 
-    # Returned audit payload strips all *_items and list fields.
     audit_out = res["audit"]
     assert audit_out["contradicted"] == 1
     assert audit_out["unverified"] == 1
@@ -215,7 +259,6 @@ async def test_check_draft_suppresses_items_in_workflow_subagent_and_writes_side
     assert "unmatched" not in audit_out
     assert not any(k.endswith("_items") for k in audit_out)
 
-    # Returned message is a single summary line with no per-item IDs.
     msg = res["message"]
     assert "\n" not in msg
     assert "drafts/2026-12-01-test.audit.md" in msg
@@ -258,7 +301,6 @@ async def test_check_draft_web_main_agent_and_flag_enabled_unchanged(
         create_autospec(publish_svc.aaudit_draft, return_value=fake_audit),
     )
 
-    # Direct main-agent / web call keeps *_items and conflict IDs even when flag is False.
     res_web = await publish_svc.run_check_draft(
         workspace_id="ws-1",
         draft_path=draft_path,
@@ -276,7 +318,6 @@ async def test_check_draft_web_main_agent_and_flag_enabled_unchanged(
     assert len(res_web["audit"]["contradicted_items"]) == 1
     assert "F7" in res_web["message"]
 
-    # Workflow subagent call when env override turns flag True surfaces full items too.
     monkeypatch.setenv("DALTON_PUBLISH_CHECK_DRAFT_SURFACE_IN_WORKFLOWS", "true")
     backend_wf = _MemBackend({draft_path: draft_text})
     res_wf_on = await publish_svc.run_check_draft(
@@ -297,7 +338,7 @@ async def test_check_draft_web_main_agent_and_flag_enabled_unchanged(
 
 
 @pytest.mark.asyncio
-async def test_check_draft_tool_detects_workflow_subagent_from_runtime_context(
+async def test_check_draft_tool_reads_injected_markers_without_db_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     run_check_mock = create_autospec(
@@ -318,7 +359,7 @@ async def test_check_draft_tool_detects_workflow_subagent_from_runtime_context(
         t for t in publish_tools_mod.create_publish_tools(_MemBackend()) if t.name == "check_draft"
     )
 
-    # 1. Configurable carries workflow_driver_run_id
+    # 1. Configurable carries workflow_driver_run_id -> True
     await check_draft_tool.ainvoke(
         {
             "name": "check_draft",
@@ -336,9 +377,8 @@ async def test_check_draft_tool_detects_workflow_subagent_from_runtime_context(
         },
     )
     assert run_check_mock.call_args.kwargs["in_workflow_subagent"] is True
-    assert replay_facts_mock.call_count == 0
 
-    # 2. Configurable carries workflow_owner_task_id
+    # 2. Configurable carries workflow_owner_task_id -> True
     await check_draft_tool.ainvoke(
         {
             "name": "check_draft",
@@ -357,7 +397,7 @@ async def test_check_draft_tool_detects_workflow_subagent_from_runtime_context(
     )
     assert run_check_mock.call_args.kwargs["in_workflow_subagent"] is True
 
-    # 3. Fallback via metadata.task_run_id -> replay_facts.workflow_driver_run_id
+    # 3. Bare task_run_id without workflow markers -> False (no DB query fallback)
     await check_draft_tool.ainvoke(
         {
             "name": "check_draft",
@@ -370,10 +410,10 @@ async def test_check_draft_tool_detects_workflow_subagent_from_runtime_context(
             "metadata": {"task_run_id": "child-run-1"},
         },
     )
-    assert run_check_mock.call_args.kwargs["in_workflow_subagent"] is True
-    assert replay_facts_mock.call_count == 1
+    assert run_check_mock.call_args.kwargs["in_workflow_subagent"] is False
+    assert replay_facts_mock.call_count == 0
 
-    # 4. Direct main-agent web call (no workflow markers, no task_run_id)
+    # 4. Direct main-agent web call -> False
     await check_draft_tool.ainvoke(
         {
             "name": "check_draft",
@@ -401,7 +441,9 @@ async def test_dispatch_background_subagent_propagates_workflow_context_to_confi
     )
     monkeypatch.setattr(dispatch_mod, "run_subagent_graph", run_graph_mock)
 
-    async def _fake_spawn_task_writer(mw: Any, task: BackgroundTask, runner: Any, **kwargs: Any) -> None:
+    async def _fake_spawn_task_writer(
+        mw: Any, task: BackgroundTask, runner: Any, **kwargs: Any
+    ) -> None:
         await runner(None)
 
     monkeypatch.setattr(
@@ -410,16 +452,16 @@ async def test_dispatch_background_subagent_propagates_workflow_context_to_confi
         create_autospec(dispatch_mod.spawn_task_writer, side_effect=_fake_spawn_task_writer),
     )
 
-    class _MinMW:
-        def __init__(self) -> None:
-            self.registry = BackgroundTaskRegistry()
-
-        async def admit_task_run(self, task: BackgroundTask, **kwargs: Any) -> str:
-            return "child-run-99"
+    mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
+    mw.registry = BackgroundTaskRegistry()
+    mw.admit_task_run.return_value = "child-run-99"
+    mw.model_client_for.return_value = None
+    mw.check_dispatch_quota_detail.return_value = (None, None)
+    mw.check_dispatch_quota.return_value = None
 
     caller_cfg = {"user_id": "u-1", "workspace_id": "ws-1"}
     await dispatch_mod.dispatch_background_subagent(
-        _MinMW(),  # type: ignore[arg-type]
+        mw,
         {"research": object()},
         subagent_type="research",
         description="step 1",
@@ -433,18 +475,17 @@ async def test_dispatch_background_subagent_propagates_workflow_context_to_confi
 
     assert captured["base_configurable"]["workflow_driver_run_id"] == "drv-run-99"
     assert captured["base_configurable"]["workflow_owner_task_id"] == "wf-task-99"
-    # Caller dict was not mutated.
     assert "workflow_driver_run_id" not in caller_cfg
     assert "workflow_owner_task_id" not in caller_cfg
 
 
 # ---------------------------------------------------------------------------
-# Item 2: Workflow script preflight static checks
+# Item 2: Workflow script preflight (compile-only hard block + undeclared hints)
 # ---------------------------------------------------------------------------
 
 
-def test_preflight_catches_syntax_error_with_script_line_number() -> None:
-    script = (
+def test_preflight_catches_syntax_and_meta_compile_errors_with_script_line_number() -> None:
+    bad_syntax = (
         'export const meta = { name: "bad-syntax", description: "broken" };\n'
         "const a = 1;\n"
         "const b = 2;\n"
@@ -452,120 +493,140 @@ def test_preflight_catches_syntax_error_with_script_line_number() -> None:
         "return { a, b };\n"
     )
     with pytest.raises(WorkflowPreflightError) as exc_info:
-        check_workflow_script(script)
+        check_workflow_script(bad_syntax)
     assert "line 4" in str(exc_info.value)
 
+    missing_meta = "const a = 1;\nreturn { a };\n"
+    with pytest.raises(WorkflowPreflightError):
+        check_workflow_script(missing_meta)
 
-def test_preflight_catches_undeclared_and_uninitialized_variables() -> None:
-    # 1. Completely undeclared variable
-    undecl_script = (
-        'export const meta = { name: "undecl", description: "test" };\n'
-        "const x = RC + 1;\n"
+
+@pytest.mark.asyncio
+async def test_preflight_allows_short_circuit_defaults_and_later_declarations() -> None:
+    # Covers: short-circuit (`||`, `&&`, `??`) referencing later-declared const,
+    # destructured parameter defaults (`{ value, label = String(value) }`),
+    # lazy helper referencing later-declared const, data field named `agentType`,
+    # and spreading a Set into a plain JSON object.
+    script = (
+        'export const meta = { name: "valid-js-patterns", description: "valid" };\n'
+        "const rows = [{ value: 10 }];\n"
+        "const mapped = rows.map(({ value, label = String(value) }) => ({ value, label }));\n"
+        "const { value: v0, label: l0 = String(v0) } = rows[0];\n"
+        "const shortOr = args.x || laterVal;\n"
+        "const shortAnd = false && laterVal;\n"
+        "const shortNullish = args.x ?? laterVal;\n"
+        "function readLater() { return laterVal; }\n"
+        "const laterVal = 42;\n"
+        'return { mapped, v0, l0, shortOr, shortAnd, shortNullish, lazy: readLater(), agentType: "skipped", ...new Set(), ok: true };\n'
+    )
+    issues = check_workflow_script(script)
+    assert issues == []
+
+    # Also verify QuickJS actually executes this valid script cleanly.
+    outcome = await run_workflow_script(
+        script,
+        args={"x": 7},
+        host=object(),
+        limits=WorkflowLimits(),
+    )
+    assert outcome.status == "completed"
+    assert outcome.result["shortOr"] == 7
+    assert outcome.result["shortAnd"] is False
+    assert outcome.result["shortNullish"] == 7
+    assert outcome.result["lazy"] == 42
+    assert outcome.result["mapped"] == [{"value": 10, "label": "10"}]
+    assert outcome.result["agentType"] == "skipped"
+    assert outcome.result["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_preflight_undeclared_variable_warns_without_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = (
+        'export const meta = { name: "warn-only", description: "hint test" };\n'
+        "const x = UNDECLARED_VAR;\n"
         "return { x };\n"
     )
-    issues = scan_workflow_script_issues(undecl_script)
-    assert any(i.kind == "undeclared_variable" and i.line == 2 and "RC" in i.message for i in issues)
-
-    # 2. TDZ: const referenced before initialization (including inside template literal)
-    tdz_script = (
-        'export const meta = { name: "tdz", description: "test" };\n'
-        "const msg = `date=${__ARGON_ISO}`;\n"
-        "const val = RC;\n"
-        'const __ARGON_ISO = "2026-12-01";\n'
-        "const RC = 42;\n"
-        "return { msg, val };\n"
-    )
-    tdz_issues = scan_workflow_script_issues(tdz_script)
-    assert any(
-        i.kind == "uninitialized_variable" and i.line == 2 and "__ARGON_ISO" in i.message
-        for i in tdz_issues
-    )
-    assert any(
-        i.kind == "uninitialized_variable" and i.line == 3 and "RC" in i.message
-        for i in tdz_issues
-    )
-
-    # 3. Valid: helper function references outer const declared later (called lazily)
-    valid_lazy = (
-        'export const meta = { name: "lazy", description: "test" };\n'
-        "function readRc() { return RC; }\n"
-        "const RC = 42;\n"
-        "return { v: readRc() };\n"
-    )
-    check_workflow_script(valid_lazy)
-
-
-def test_preflight_catches_invalid_agent_type() -> None:
-    known = ["research", "general-purpose", "data-prep"]
-    bad_literal = (
-        'export const meta = { name: "bad-agent", description: "test" };\n'
-        'const res = await agent("hi", { agentType: "nonexistent-agent" });\n'
-        "return { res };\n"
-    )
-    issues = scan_workflow_script_issues(bad_literal, known_subagent_types=known)
+    # check_workflow_script returns hints without raising.
+    issues = check_workflow_script(script)
     assert len(issues) == 1
-    assert issues[0].kind == "invalid_agent_type"
+    assert issues[0].kind == "undeclared_variable"
     assert issues[0].line == 2
-    assert "nonexistent-agent" in issues[0].message
+    assert "UNDECLARED_VAR" in issues[0].message
 
-    bad_const = (
-        'export const meta = { name: "bad-agent-const", description: "test" };\n'
-        'const TYPE = "bogus";\n'
-        'const res = await agent("hi", { agentType: TYPE });\n'
-        "return { res };\n"
-    )
-    issues_const = scan_workflow_script_issues(bad_const, known_subagent_types=known)
-    assert any(i.kind == "invalid_agent_type" and i.line == 3 and "bogus" in i.message for i in issues_const)
+    # RunWorkflow admits and starts the run, carrying the non-blocking hint in the reply.
+    registry = BackgroundTaskRegistry()
+    dispatcher = _make_autospec_dispatcher(registry)
+    spawned: list[str] = []
 
-    valid = (
-        'export const meta = { name: "ok-agent", description: "test" };\n'
-        'const res = await agent("hi", { agentType: "research" });\n'
-        "return { res };\n"
-    )
-    check_workflow_script(valid, known_subagent_types=known)
+    async def _fake_spawn(mw: Any, task: BackgroundTask, runner: Any, **kwargs: Any) -> None:
+        spawned.append(task.task_id)
 
-
-def test_preflight_catches_non_serializable_return_values() -> None:
-    direct_set = (
-        'export const meta = { name: "ret-set", description: "test" };\n'
-        "return new Set([1, 2]);\n"
-    )
-    issues = scan_workflow_script_issues(direct_set)
-    assert any(i.kind == "non_serializable_return" and i.line == 2 and "Set" in i.message for i in issues)
-
-    var_set_nested = (
-        'export const meta = { name: "ret-nested-set", description: "test" };\n'
-        "const seen = new Set(['a', 'b']);\n"
-        "return { items: seen };\n"
-    )
-    issues_nested = scan_workflow_script_issues(var_set_nested)
-    assert any(
-        i.kind == "non_serializable_return" and i.line == 3 and "Set" in i.message
-        for i in issues_nested
+    monkeypatch.setattr(
+        wf_tool_mod,
+        "spawn_task_writer",
+        create_autospec(wf_tool_mod.spawn_task_writer, side_effect=_fake_spawn),
     )
 
-    ret_fn = (
-        'export const meta = { name: "ret-fn", description: "test" };\n'
-        "return { cb: () => 1 };\n"
+    run_wf_tool = wf_tool_mod.create_run_workflow_tool(
+        dispatcher=dispatcher,
+        backend=_MemBackend(),
+        thread_id="thread-preflight-warn",
+        short_thread_id="abcd1234",
     )
-    issues_fn = scan_workflow_script_issues(ret_fn)
-    assert any(i.kind == "non_serializable_return" and "Function" in i.message for i in issues_fn)
+    reply = await run_wf_tool.ainvoke(
+        {
+            "name": "RunWorkflow",
+            "args": {"script": script},
+            "id": "tc-preflight-warn-1",
+            "type": "tool_call",
+        }
+    )
 
-    # Spreading a Set into a plain Array is JSON-serializable and must pass.
-    valid_spread = (
-        'export const meta = { name: "ret-spread", description: "test" };\n'
-        "const seen = new Set(['a', 'b']);\n"
-        "return { items: [...seen] };\n"
-    )
-    check_workflow_script(valid_spread)
+    text = reply.content if hasattr(reply, "content") else str(reply)
+    assert "Workflow run started" in text
+    assert "Preflight hint (non-blocking):" in text
+    assert "line 2: undeclared variable 'UNDECLARED_VAR'" in text
+    assert len(spawned) == 1
 
-    # Returning a Set inside an inner helper function (not top-level return) must pass.
-    valid_helper = (
-        'export const meta = { name: "helper-set", description: "test" };\n'
-        "function makeSet() { return new Set([1, 2]); }\n"
-        "return { count: makeSet().size };\n"
+
+@pytest.mark.asyncio
+async def test_run_workflow_tool_rejects_syntax_error_without_dispatching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = BackgroundTaskRegistry()
+    dispatcher = _make_autospec_dispatcher(registry)
+    driver_cls_spy = create_autospec(wf_tool_mod.WorkflowDriver)
+    monkeypatch.setattr(wf_tool_mod, "WorkflowDriver", driver_cls_spy)
+
+    run_wf_tool = wf_tool_mod.create_run_workflow_tool(
+        dispatcher=dispatcher,
+        backend=_MemBackend(),
+        thread_id="thread-preflight-err",
+        short_thread_id="abcd1234",
     )
-    check_workflow_script(valid_helper)
+
+    bad_script = (
+        'export const meta = { name: "adhoc-bad", description: "broken" };\n'
+        "const a = 1;\n"
+        "const b = ;\n"
+        "return { a };\n"
+    )
+    reply = await run_wf_tool.ainvoke(
+        {
+            "name": "RunWorkflow",
+            "args": {"script": bad_script},
+            "id": "tc-preflight-err-1",
+            "type": "tool_call",
+        }
+    )
+
+    text = reply.content if hasattr(reply, "content") else str(reply)
+    assert "Invalid workflow script" in text
+    assert "line 3" in text
+    assert dispatcher.middleware.admit_task_run.call_count == 0
+    assert driver_cls_spy.call_count == 0
 
 
 def test_preflight_all_builtin_workflows_pass() -> None:
@@ -573,171 +634,200 @@ def test_preflight_all_builtin_workflows_pass() -> None:
     registry = PrebuiltWorkflowRegistry(repo_root)
     names = registry.names()
     assert len(names) >= 7
-    known_types = [
-        "research",
-        "general-purpose",
-        "data-prep",
-        "equity-analyst",
-        "report-builder",
-        "dalton-reviewer",
-        "dalton-evidence",
-        "dalton-model-reviewer",
-    ]
     for name in names:
         source = registry.get(name)
         assert source is not None
-        check_workflow_script(source, known_subagent_types=known_types)
+        assert check_workflow_script(source) == []
+        assert scan_workflow_script_issues(source) == []
+
+
+# ---------------------------------------------------------------------------
+# Item 3: Compact terminal workflow run summary & Audit cache figure_ids
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_run_workflow_tool_rejects_bad_inline_script_without_dispatching(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _StubMW:
-        def __init__(self) -> None:
-            self.registry = BackgroundTaskRegistry()
-            self.checkpointer = None
-            self.admitted = False
-
-        async def admit_task_run(self, task: Any, **kwargs: Any) -> str:
-            self.admitted = True
-            return ""
-
-    class _StubDispatcher:
-        def __init__(self) -> None:
-            self.middleware = _StubMW()
-            self.subagent_types = ["research", "general-purpose"]
-
-        @property
-        def registry(self) -> BackgroundTaskRegistry:
-            return self.middleware.registry
-
-    dispatcher = _StubDispatcher()
-    driver_cls_spy = create_autospec(wf_tool_mod.WorkflowDriver)
-    monkeypatch.setattr(wf_tool_mod, "WorkflowDriver", driver_cls_spy)
-
-    run_wf_tool = wf_tool_mod.create_run_workflow_tool(
-        dispatcher=dispatcher,  # type: ignore[arg-type]
-        backend=_MemBackend(),
-        thread_id="thread-preflight",
-        short_thread_id="abcd1234",
+async def test_workflow_driver_writes_compact_terminal_summary_without_body() -> None:
+    script = (
+        'export const meta = { name: "summary-test", description: "summary" };\n'
+        'const draft = await agent("SECRET_PROMPT_DRAFT_111", { label: "draft", agentType: "general-purpose" });\n'
+        'const review = await agent("SECRET_PROMPT_REVIEW_222", {\n'
+        '  label: "review",\n'
+        '  agentType: "dalton-reviewer",\n'
+        "  schema: {\n"
+        '    type: "object",\n'
+        '    properties: { verdict: { type: "string" }, summary: { type: "string" }, items: { type: "array" }, must_fix: { type: "array" }, nice_to_have: { type: "array" } },\n'
+        '    required: ["verdict", "summary", "items", "must_fix", "nice_to_have"],\n'
+        "  },\n"
+        "});\n"
+        "return { ok: true, verdict: review && review.verdict };\n"
+    )
+    meta = compile_check(script)
+    backend = _MemBackend()
+    registry = BackgroundTaskRegistry(thread_id="thread-summary-1")
+    run_task = await registry.register(
+        tool_call_id="tc-wf-summary-1",
+        description="summary",
+        prompt=script[:100],
+        subagent_type="workflow",
     )
 
-    bad_script = (
-        'export const meta = { name: "adhoc-bad", description: "broken" };\n'
-        'const x = UNDECLARED_VAR;\n'
-        'await agent("run", { agentType: "unknown-subagent" });\n'
-        "return new Set([x]);\n"
-    )
-    reply = await run_wf_tool.ainvoke(
+    reviewer_items = [
+        {"check": idx, "result": "pass", "reason": f"ok {idx}"}
+        for idx in range(1, 10)
+    ]
+    valid_review_json = json.dumps(
         {
-            "name": "RunWorkflow",
-            "args": {"script": bad_script},
-            "id": "tc-preflight-1",
-            "type": "tool_call",
+            "verdict": "revise",
+            "summary": "SECRET_REVIEW_BODY_TEXT_333",
+            "items": reviewer_items,
+            "must_fix": ["SECRET_MUST_FIX_ITEM_A", "SECRET_MUST_FIX_ITEM_B"],
+            "nice_to_have": [],
         }
     )
+    responses = [
+        "SECRET_DRAFT_FULL_CONTENT_444",  # step 1: draft
+        "not valid json at all",  # step 2 attempt 1: triggers schema retry
+        valid_review_json,  # step 2 attempt 2: valid reviewer JSON
+    ]
+    call_idx = 0
 
-    text = reply.content if hasattr(reply, "content") else str(reply)
-    assert "Invalid workflow script" in text
-    assert "line 2" in text and "UNDECLARED_VAR" in text
-    assert "line 3" in text and "unknown-subagent" in text
-    assert "line 4" in text and "Set" in text
-    assert dispatcher.middleware.admitted is False
-    assert driver_cls_spy.call_count == 0
+    async def _fake_dispatch(**kwargs: Any) -> BackgroundTask:
+        nonlocal call_idx
+        payload_text = responses[call_idx]
+        call_idx += 1
+        child_task = await registry.register(
+            tool_call_id=f"tc-child-{call_idx}",
+            description=kwargs["description"],
+            prompt=kwargs["prompt"],
+            subagent_type=kwargs["subagent_type"],
+            owner_task_id=kwargs.get("owner_task_id"),
+        )
+
+        async def _finish() -> dict[str, Any]:
+            msg = ToolMessage(content=payload_text, tool_call_id=f"child-{call_idx}")
+            return {"success": True, "result": Command(update={"messages": [msg]})}
+
+        child_task.asyncio_task = asyncio.create_task(_finish())
+        return child_task
+
+    dispatcher = _make_autospec_dispatcher(registry, dispatch_side_effect=_fake_dispatch)
+    driver = WorkflowDriver(
+        WorkflowRunSpec(
+            run_task=run_task,
+            registry=registry,
+            dispatcher=dispatcher,
+            backend=backend,
+            thread_id="thread-summary-1",
+            short_thread_id="abcd1234",
+            script=script,
+            meta=meta,
+        )
+    )
+
+    await driver.run(None)
+
+    summary_rel = workflow_run_summary_path("abcd1234", run_task.task_id)
+    assert summary_rel == f".agents/workflow-runs/abcd1234/{run_task.task_id}.json"
+    assert summary_rel in backend.files
+    assert f".agents/threads/abcd1234/workflows/{run_task.task_id}/status.json" in backend.files
+
+    raw_summary = backend.files[summary_rel]
+    # Body text, prompts, and full review prose must never appear in the compact summary.
+    for forbidden in (
+        "SECRET_PROMPT_DRAFT_111",
+        "SECRET_PROMPT_REVIEW_222",
+        "SECRET_REVIEW_BODY_TEXT_333",
+        "SECRET_DRAFT_FULL_CONTENT_444",
+        "SECRET_MUST_FIX_ITEM_A",
+        "SECRET_MUST_FIX_ITEM_B",
+    ):
+        assert forbidden not in raw_summary
+
+    summary = json.loads(raw_summary)
+    assert summary["run_id"] == run_task.task_id
+    assert summary["workflow"] == "summary-test"
+    assert summary["status"] == "completed"
+    assert isinstance(summary["started_at"], float)
+    assert isinstance(summary["ended_at"], float)
+    assert summary["ended_at"] >= summary["started_at"]
+    assert summary["error"] is None
+    assert len(summary["steps"]) == 2
+
+    step_draft, step_review = summary["steps"]
+    assert step_draft["label"] == "draft"
+    assert step_draft["status"] == "ok"
+    assert step_draft["retries"] == 0
+    assert isinstance(step_draft["duration_s"], (int, float))
+    assert "verdict" not in step_draft
+    assert "must_fix_count" not in step_draft
+
+    assert step_review["label"] == "review"
+    assert step_review["status"] == "ok"
+    assert step_review["retries"] == 1
+    assert step_review["verdict"] == "revise"
+    assert step_review["must_fix_count"] == 2
+    assert set(step_review.keys()) == {
+        "label",
+        "status",
+        "duration_s",
+        "retries",
+        "verdict",
+        "must_fix_count",
+    }
+
+    # Also verify failed runs bound & sanitize the error summary to <= 500 chars.
+    fail_script = (
+        'export const meta = { name: "fail-summary", description: "fail" };\n'
+        f'throw new Error("Bearer sk-secret-token-1234567890 " + "x".repeat(900));\n'
+    )
+    fail_meta = compile_check(fail_script)
+    fail_task = await registry.register(
+        tool_call_id="tc-wf-fail-1",
+        description="fail",
+        prompt=fail_script[:100],
+        subagent_type="workflow",
+    )
+    fail_driver = WorkflowDriver(
+        WorkflowRunSpec(
+            run_task=fail_task,
+            registry=registry,
+            dispatcher=_make_autospec_dispatcher(registry),
+            backend=backend,
+            thread_id="thread-summary-1",
+            short_thread_id="abcd1234",
+            script=fail_script,
+            meta=fail_meta,
+        )
+    )
+    with pytest.raises(WorkflowRunError):
+        await fail_driver.run(None)
+
+    fail_summary_rel = workflow_run_summary_path("abcd1234", fail_task.task_id)
+    assert fail_summary_rel in backend.files
+    fail_summary = json.loads(backend.files[fail_summary_rel])
+    assert fail_summary["status"] == "failed"
+    assert isinstance(fail_summary["error"], str)
+    assert len(fail_summary["error"]) <= 500
+    assert "sk-secret-token-1234567890" not in fail_summary["error"]
 
 
-# ---------------------------------------------------------------------------
-# Item 3: Workflow run JSON sync (<= 256 KB) & Audit cache figure_ids
-# ---------------------------------------------------------------------------
-
-
-def test_wsfiles_scan_and_sweep_sync_workflow_run_jsons_only(tmp_path: Path) -> None:
+def test_workflow_run_summary_path_included_in_normal_wsfiles_sync(tmp_path: Path) -> None:
     root = tmp_path / "ws"
-    base = ".agents/threads/abcd1234/workflows/wf-run-1"
-    _write_file(root, "report.md", b"# Report\n")
-    _write_file(root, f"{base}/status.json", b'{"status":"completed"}')
-    _write_file(root, f"{base}/error.json", b'{"error":"none"}')
-    _write_file(root, f"{base}/children/001.json", b'{"seq":1,"status":"ok"}')
-    _write_file(root, f"{base}/journal/001.json", b'{"seq":1,"label":"step1"}')
-    # Must be excluded:
-    _write_file(root, f"{base}/result.json", b'{"big":true}')
-    _write_file(root, f"{base}/args.json", b'{"ticker":"AAPL"}')
-    _write_file(root, f"{base}/script.js", b"export const meta = {};")
-    _write_file(root, ".agents/threads/abcd1234/commands/bg-1.log", b"stdout")
-    # Over 256 KB workflow record -> must be skipped and reported in skipped_workflow_files
-    _write_file(root, f"{base}/children/002-huge.json", b"{" + b"a" * (260 * 1024) + b"}")
+    summary_rel = ".agents/workflow-runs/abcd1234/wf-run-1.json"
+    thread_wf_rel = ".agents/threads/abcd1234/workflows/wf-run-1/status.json"
+    _write_file(root, summary_rel, b'{"workflow":"full-coverage","status":"completed"}')
+    _write_file(root, thread_wf_rel, b'{"status":"completed"}')
 
     spec = transfer_mod.exclusion_spec(None)
-    assert spec["workflow_record_max_bytes"] == 256 * 1024
+    assert "workflow_record_max_bytes" not in spec
     spec["root"] = str(root)
 
     out = ws_rt.scan(spec)
     paths = {e["path"] for e in out["entries"]}
 
-    assert f"{base}/status.json" in paths
-    assert f"{base}/error.json" in paths
-    assert f"{base}/children/001.json" in paths
-    assert f"{base}/journal/001.json" in paths
-    assert f"{base}/result.json" not in paths
-    assert f"{base}/args.json" not in paths
-    assert f"{base}/script.js" not in paths
-    assert ".agents/threads/abcd1234/commands/bg-1.log" not in paths
-    assert f"{base}/children/002-huge.json" not in paths
-
-    skipped = out["skipped_workflow_files"]
-    assert len(skipped) == 1
-    assert skipped[0]["path"] == f"{base}/children/002-huge.json"
-    assert skipped[0]["size"] > 256 * 1024
-
-    # Sweep parity: editing commands/*.log leaves project unchanged; editing status.json marks changed.
-    mark = {
-        "ns": time.time_ns() + 10_000_000,
-        "boot_id": ws_rt._boot_id(),
-        "offset_ns": ws_rt._clock_offset_ns(),
-    }
-    time.sleep(0.02)
-    sweep_spec = {
-        **spec,
-        "projects": [{"key": "ws", "root": str(root), "mark": mark}],
-    }
-    assert ws_rt.sweep(sweep_spec)["unchanged"] == ["ws"]
-
-    _write_file(root, ".agents/threads/abcd1234/commands/bg-1.log", b"more log")
-    assert ws_rt.sweep(sweep_spec)["unchanged"] == ["ws"]
-
-    _write_file(root, f"{base}/status.json", b'{"status":"updated"}')
-    assert ws_rt.sweep(sweep_spec)["changed"] == ["ws"]
-
-
-def test_triage_scan_logs_oversized_workflow_record_without_marking_unsaved(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    oversized_wf = ".agents/threads/abcd1234/workflows/wf-1/children/002.json"
-    scan = transfer_mod.ScanResult(
-        entries=[],
-        oversized=[],
-        errors=[],
-        hashed=0,
-        reused=0,
-        skipped_workflow_files=[{"path": oversized_wf, "size": 300_000, "mtime_ns": 123}],
-    )
-    result = SyncResult(max_file_bytes=None)
-    with caplog.at_level("WARNING"):
-        triage = backup_mod._triage_scan(
-            scan,
-            existing={},
-            result=result,
-            workspace_id="ws-wf-1",
-            scan_cap=None,
-            restore_incomplete=False,
-            withheld=frozenset(),
-            max_history_bytes=transfer_mod.GIT_HISTORY_MAX_BYTES,
-        )
-
-    assert result.unsaved == []
-    assert oversized_wf in triage.oversized_paths
-    assert any(oversized_wf in rec.message and "300000" in rec.message for rec in caplog.records)
+    assert summary_rel in paths
+    assert thread_wf_rel not in paths
 
 
 def test_audit_cache_includes_figure_ids_stable_keys_and_cross_version_diff(
@@ -747,7 +837,6 @@ def test_audit_cache_includes_figure_ids_stable_keys_and_cross_version_diff(
     hmac_key = dalton_settings.get_dalton_audit_cache_hmac_key()
     assert hmac_key is not None
 
-    # Version 1: 3 flagged figures (F1 retained, F2 fixed by citation in v2, F3 value edited in v2)
     audit_v1 = _make_sample_audit(
         draft_sha="1" * 64,
         contradicted=[
@@ -782,7 +871,6 @@ def test_audit_cache_includes_figure_ids_stable_keys_and_cross_version_diff(
             },
         ],
     )
-    # Version 2: lines shifted; F1 still contradicted; F2 now matched; F3 edited to 19.0% (matched)
     audit_v2 = _make_sample_audit(
         draft_sha="2" * 64,
         contradicted=[
@@ -835,22 +923,17 @@ def test_audit_cache_includes_figure_ids_stable_keys_and_cross_version_diff(
     k_growth_old = audit_mod.build_figure_stable_key("YoY Growth", "FY2026", "18.5%")
     k_growth_new = audit_mod.build_figure_stable_key("YoY Growth", "FY2026", "19.0%")
 
-    # Retained across line shifts despite different positional IDs (F1 -> F4)
     assert v1_by_key[k_margin]["status"] == "contradicted"
     assert v2_by_key[k_margin]["status"] == "contradicted"
-    # Resolved via citation without changing the raw number
     assert v1_by_key[k_rev]["status"] == "unverified"
     assert v2_by_key[k_rev]["status"] == "matched"
-    # Edited/removed from v1 to v2
     assert k_growth_old in v1_by_key and k_growth_old not in v2_by_key
     assert k_growth_new in v2_by_key and v2_by_key[k_growth_new]["status"] == "matched"
 
-    # Tampering with figure_ids breaks HMAC validation.
     tampered = dict(cache_v1)
     tampered["figure_ids"] = []
     assert audit_mod._validate_and_verify_cache_payload(tampered, hmac_key=hmac_key) is None
 
-    # Legacy cache without figure_ids remains backwards-compatible.
     legacy_unsigned = {
         k: v for k, v in cache_v1.items() if k not in ("hmac_sha256", "figure_ids")
     }

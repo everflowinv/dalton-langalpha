@@ -802,6 +802,9 @@ class WorkflowDriver:
         self._modeling_writer_model_unknown: bool = False
         self._latest_model_reviewer_meta: dict[str, Any] | None = None
         self._latest_review_attached_files: list[dict[str, Any]] = []
+        # DALTON-HOOK(workflow-run-summary): compact per-step metrics written
+        # on terminal state to .agents/workflow-runs/<thread>/<run_id>.json.
+        self._step_summaries: list[dict[str, Any]] = []
 
     @staticmethod
     def _is_modeling_writer_dispatch(
@@ -1541,6 +1544,18 @@ class WorkflowDriver:
             await self._journal.record_replay(
                 replay_entry, seq=seq, label=label, phase=phase
             )
+            # DALTON-HOOK(workflow-run-summary): record replayed step summary.
+            from src.dalton.workflows.run_summary import build_step_summary
+
+            self._step_summaries.append(
+                build_step_summary(
+                    label=label,
+                    status="replayed",
+                    duration_s=0.0,
+                    retries=0,
+                    parsed=replayed_res,
+                )
+            )
             return engine_safe(replayed_res)
 
         # DALTON-HOOK(workflow-journal): the replay lookup above awaits, so
@@ -1596,6 +1611,38 @@ class WorkflowDriver:
                         eff_modeling_for_review
                     )
 
+        # DALTON-HOOK(workflow-run-summary): track logical step metrics across
+        # initial dispatch and any quota / schema retries.
+        from src.dalton.workflows.run_summary import build_step_summary
+
+        step_started_at = time.time()
+        step_retries = 0
+        step_rec: dict[str, Any] = {
+            "label": label,
+            "status": "running",
+            "duration_s": 0.0,
+            "retries": 0,
+            "_started_at": step_started_at,
+        }
+        self._step_summaries.append(step_rec)
+
+        def _sync_step_summary(completed: _ChildRun) -> None:
+            elapsed = (
+                completed.ended_at - step_started_at
+                if completed.ended_at
+                else completed.duration_s
+            )
+            step_rec.clear()
+            step_rec.update(
+                build_step_summary(
+                    label=label,
+                    status=completed.status,
+                    duration_s=elapsed,
+                    retries=step_retries,
+                    parsed=completed.parsed,
+                )
+            )
+
         active_model_override: Any = initial_model_override
         child = await self._dispatch_child(
             seq=seq,
@@ -1608,6 +1655,7 @@ class WorkflowDriver:
             model_override=active_model_override,
             allow_quota_fallback=True,
         )
+        _sync_step_summary(child)
         if child.quota_fallback_used and getattr(child.task, "runs_on", None) is not None:
             active_model_override = child.task.runs_on
 
@@ -1631,6 +1679,7 @@ class WorkflowDriver:
                 )
                 self._dispatched += 1
                 self._journal.dispatched = self._dispatched
+                step_retries += 1
                 active_model_override = retry_model
                 child = await self._dispatch_child(
                     seq=self._next_seq(),
@@ -1644,6 +1693,7 @@ class WorkflowDriver:
                     allow_quota_fallback=False,
                 )
                 child.quota_fallback_used = True
+                _sync_step_summary(child)
 
         # DALTON-HOOK(subagent-cross-family-reviewer): record writer attempts even
         # on timeout/partial so subsequent disk-verified candidate adoption binds
@@ -1709,6 +1759,7 @@ class WorkflowDriver:
             raise WorkflowHostError(str(error)) from error
         self._dispatched += 1
         self._journal.dispatched = self._dispatched
+        step_retries += 1
         # Grok R2 #6 fix: keep the already-selected $0 pool model (`active_model_override`)
         # on schema retry instead of reverting to the cooled-down initial model.
         retry = await self._dispatch_child(
@@ -1722,6 +1773,7 @@ class WorkflowDriver:
             model_override=active_model_override,
             allow_quota_fallback=not child.quota_fallback_used,
         )
+        _sync_step_summary(retry)
         _record_child_model_binding(retry)
         # DALTON-HOOK(workflow-journal): the retry inherits the partial gate
         # too — a redispatch whose artifacts are still missing still hands
@@ -2346,15 +2398,38 @@ class WorkflowDriver:
                 else None
             ),
         )
+        ended_at = time.time()
         payload = {
             "run_id": self.wf_task_id,
             "status": status,
             "name": self.spec.meta.name,
             "dispatched_total": self._dispatched,
             "error": error,
-            "updated_at": time.time(),
+            "updated_at": ended_at,
         }
         await self._write_json("status.json", payload)
+        # DALTON-HOOK(workflow-run-summary): write compact terminal run summary
+        # to normally-synced .agents/workflow-runs/<thread>/<run_id>.json.
+        try:
+            from src.dalton.workflows.run_summary import write_workflow_run_summary
+
+            await write_workflow_run_summary(
+                self.spec.backend,
+                short_thread_id=self.spec.short_thread_id,
+                run_id=self.wf_task_id,
+                workflow_name=self.spec.meta.name,
+                status=status,
+                started_at=self._started_at,
+                ended_at=ended_at,
+                error=error,
+                steps=self._step_summaries,
+            )
+        except Exception:
+            logger.debug(
+                "Failed to write compact workflow run summary",
+                wf_task_id=self.wf_task_id,
+                exc_info=True,
+            )
         # DALTON-HOOK(workflow-journal): the terminal progress write is what
         # retires the marker the launching skill resumes from.
         # DALTON-HOOK(modeling-lock): skip touching shared progress when this
