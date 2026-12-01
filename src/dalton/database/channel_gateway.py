@@ -3793,15 +3793,23 @@ async def _register_and_resolve_inbound_once(
                     # Phase 2 Batch 4: Discord context-menu (`ctx:`) replay reconciliation:
                     # (1) backfill an already-admitted run from `conversation_responses` by
                     # `request_key`, then (2) expire rows still in initial `pending` after 30m.
-                    if (
-                        cleaned_platform == "discord"
-                        and cleaned_msg_id.startswith(CONTEXT_MENU_MESSAGE_ID_PREFIX)
-                        and existing.get("status") == "pending"
-                        and not existing.get("run_id")
+                    if cleaned_platform == "discord" and cleaned_msg_id.startswith(
+                        CONTEXT_MENU_MESSAGE_ID_PREFIX
                     ):
-                        existing, ctx_expired = await _reconcile_ctx_inbound_replay_in_tx(
-                            cur, existing
-                        )
+                        ctx_expired = False
+                        if existing.get("status") == "pending" and not existing.get("run_id"):
+                            existing, ctx_expired = await _reconcile_ctx_inbound_replay_in_tx(
+                                cur, existing
+                            )
+                        else:
+                            # Expired by startup recovery before this replay read it:
+                            # answer as the reconcile path does.
+                            prior_payload = existing.get("raw_payload")
+                            ctx_expired = (
+                                existing.get("status") == "failed"
+                                and isinstance(prior_payload, dict)
+                                and prior_payload.get("deny_reason") == "context_menu_dispatch_expired"
+                            )
                         existing_payload = existing.get("raw_payload")
                         if ctx_expired:
                             ctx_gen_val = existing.get("session_generation")
@@ -19766,7 +19774,6 @@ async def _reconcile_ctx_inbound_replay_in_tx(
 
     Returns ``(updated_row, expired_to_failed)``.
     """
-    req_key = existing.get("request_key")
     msg_id = str(existing.get("message_id") or "")
     # The caller read the row without a row lock; startup recovery may have moved
     # it since (failed or accepted). Lock and re-read it so the answer is current.
@@ -19774,16 +19781,17 @@ async def _reconcile_ctx_inbound_replay_in_tx(
         """
         SELECT *
         FROM dalton_channel_inbound_events
-        WHERE platform = 'discord' AND message_id = %s
+        WHERE platform = %s AND message_id = %s
         FOR UPDATE
         """,
-        (msg_id,),
+        ("discord", msg_id),
     )
     current = await cur.fetchone()
     if current is not None:
         existing = dict(current)
         if existing.get("status") != "pending" or existing.get("run_id") is not None:
             return existing, existing.get("status") == "failed"
+    req_key = existing.get("request_key")
     if req_key:
         await cur.execute(
             """
