@@ -208,6 +208,8 @@ class CreditLease(_GateLoop):
     # quota service's rule, and admission already asks it the same question.
     # Dropping it is what let a lease answer a turn admission had allowed.
     is_byok: bool = False
+    # DALTON-HOOK(budget-gate): unattended cash fallback runs terminate via CreditStopError instead of HITL interrupt
+    is_unattended_fallback: bool = False
     ceiling_credits: float = 0.0
     denial: Optional[dict] = None
     # The service's own version of this reservation, echoed back on release so
@@ -323,6 +325,16 @@ class CreditLease(_GateLoop):
 
     async def _acquire(self, spent: float) -> Optional[LeaseVerdict]:
         try:
+            # DALTON-HOOK(budget-gate): forward unattended fallback flag on renewals
+            if self.is_unattended_fallback:
+                return await self.port.acquire(
+                    self.recorded_as,
+                    self.run_ref,
+                    spent,
+                    self.rate_multiplier(),
+                    self.is_byok,
+                    is_unattended_fallback=True,
+                )
             return await self.port.acquire(
                 self.recorded_as,
                 self.run_ref,
@@ -356,14 +368,16 @@ class CreditLease(_GateLoop):
         # the task before the poll loop starts — and a dead refresher never
         # comes back, because ``start`` sees a non-None task and returns. The
         # turn would run to completion with no ceiling and no denial.
-        try:
-            self._record(await self._acquire(self.spend()))
-        except Exception:
-            logger.warning(
-                "[CreditGate] lease priming acquire failed for %s",
-                self.run_ref,
-                exc_info=True,
-            )
+        # DALTON-HOOK(budget-gate): skip redundant priming acquire when lease was already pre-acquired synchronously
+        if self._lease_deadline <= 0.0:
+            try:
+                self._record(await self._acquire(self.spend()))
+            except Exception:
+                logger.warning(
+                    "[CreditGate] lease priming acquire failed for %s",
+                    self.run_ref,
+                    exc_info=True,
+                )
         await self._poll_forever(self._tick, f"lease {self.run_ref}")
 
     async def _tick(self) -> None:
@@ -688,7 +702,8 @@ class CreditGateMiddleware(AgentMiddleware):
         spent = lease.spend()
         if not lease.should_stop(spent):
             return None
-        if gate.kind == "task":
+        # DALTON-HOOK(budget-gate): unattended cash fallback runs raise CreditStopError cleanly instead of HITL interrupt()
+        if gate.kind == "task" or lease.is_unattended_fallback:
             denial = lease.denial or {}
             raise CreditStopError(denial.get("message") or DEFAULT_STOP_MESSAGE)
         # Main run: pause at a clean checkpoint. Nothing here re-checks on the

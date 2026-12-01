@@ -53,6 +53,21 @@ def format_task_cap_exhausted_message(task_cap_usd: Decimal, used_usd: Decimal) 
     )
 
 
+def format_unattended_cash_cap_exhausted_message(
+    cap_usd: Decimal,
+    used_usd: Decimal,
+) -> str:
+    if cap_usd <= 0:
+        return (
+            "无人值守现金保底每日上限已设为 $0.00（已停用保底）。"
+            "可在 设置 → 用量与预算 调整现金保底每日上限。"
+        )
+    return (
+        f"无人值守现金保底每日上限 ${cap_usd:.2f} 已用完（今日保底已用 ${used_usd:.2f}）。"
+        "可在 设置 → 用量与预算 调高额度，或等次日重置。"
+    )
+
+
 class LocalBudgetPort:
     """Stateless local daily USD budget port backed by Postgres."""
 
@@ -63,6 +78,8 @@ class LocalBudgetPort:
         spent_credits: float,
         rate_multiplier: float = 1.0,
         byok: bool = False,
+        *,
+        is_unattended_fallback: bool = False,
     ) -> Optional[LeaseVerdict]:
         """Acquire or renew a cash budget lease for `run_ref` (G1.1 / P0N.6).
 
@@ -108,15 +125,16 @@ class LocalBudgetPort:
                                 INSERT INTO dalton_budget_reservations (
                                     user_id, budget_day, run_ref, thread_id, workspace_id,
                                     reserved_usd, observed_usd, task_cap_usd, state,
-                                    generation, expires_at
+                                    generation, expires_at, is_unattended_fallback
                                 )
                                 VALUES (
                                     %s, %s, %s, %s, %s,
                                     0, %s, %s, 'open',
-                                    1, NOW() + (%s || ' seconds')::interval
+                                    1, NOW() + (%s || ' seconds')::interval, %s
                                 )
                                 ON CONFLICT (run_ref) DO UPDATE
                                 SET observed_usd = GREATEST(dalton_budget_reservations.observed_usd, EXCLUDED.observed_usd),
+                                    is_unattended_fallback = dalton_budget_reservations.is_unattended_fallback OR EXCLUDED.is_unattended_fallback,
                                     renewed_at = NOW()
                                 RETURNING *,
                                     (SELECT COALESCE(
@@ -135,6 +153,7 @@ class LocalBudgetPort:
                                     spent_usd_reported,
                                     task_cap,
                                     str(lease_ttl),
+                                    bool(is_unattended_fallback),
                                     rate,
                                     run_ref,
                                 ),
@@ -151,11 +170,12 @@ class LocalBudgetPort:
                                 """
                                 UPDATE dalton_budget_reservations
                                 SET observed_usd = GREATEST(observed_usd, %s),
+                                    is_unattended_fallback = is_unattended_fallback OR %s,
                                     renewed_at = NOW()
                                 WHERE run_ref = %s
                                 RETURNING *
                                 """,
-                                (spent_usd_reported, run_ref),
+                                (spent_usd_reported, bool(is_unattended_fallback), run_ref),
                             )
                             updated = await cur.fetchone()
                             if updated:
@@ -175,23 +195,22 @@ class LocalBudgetPort:
                         else None
                     )
                     generation = int(existing.get("generation") or 1)
+                    eff_unattended = bool(
+                        is_unattended_fallback or existing.get("is_unattended_fallback")
+                    )
 
                     decs = summary["_decimals"]
                     daily_cap = decs["cap_usd"]
                     spent_today = decs["spent_usd"]
                     # If existing was already in summary["spent_usd"], subtract its previous charge
-                    was_in_summary = any(str(r["run_ref"]) == str(run_ref) for r in rows)
+                    matching_summary_row = next(
+                        (r for r in rows if str(r["run_ref"]) == str(run_ref)),
+                        None,
+                    )
+                    was_in_summary = matching_summary_row is not None
                     prev_charge_in_summary = (
-                        Decimal(
-                            str(
-                                next(
-                                    r["charge_usd"]
-                                    for r in rows
-                                    if str(r["run_ref"]) == str(run_ref)
-                                )
-                            )
-                        )
-                        if was_in_summary
+                        Decimal(str(matching_summary_row["charge_usd"]))
+                        if matching_summary_row is not None
                         else Decimal("0")
                     )
 
@@ -199,13 +218,46 @@ class LocalBudgetPort:
                     others = spent_today - prev_charge_in_summary
                     available = daily_cap - others - this_floor
 
+                    unattended_cap: Decimal | None = None
+                    unattended_others = Decimal("0")
+                    unattended_available: Decimal | None = None
+                    if eff_unattended:
+                        raw_ucap = decs.get(
+                            "unattended_cash_cap_usd",
+                            cfg.get("unattended_cash_daily_cap_usd"),
+                        )
+                        unattended_cap = (
+                            Decimal(str(raw_ucap))
+                            if raw_ucap is not None
+                            else Decimal("0")
+                        )
+                        unattended_spent_today = Decimal(
+                            str(decs.get("unattended_fallback_spent_usd") or "0")
+                        )
+                        was_unattended_in_summary = bool(
+                            matching_summary_row is not None
+                            and matching_summary_row.get("is_unattended_fallback")
+                        )
+                        prev_unattended = (
+                            prev_charge_in_summary
+                            if was_unattended_in_summary
+                            else Decimal("0")
+                        )
+                        unattended_others = unattended_spent_today - prev_unattended
+                        unattended_available = (
+                            unattended_cap - unattended_others - this_floor
+                        )
+                        effective_available = min(available, unattended_available)
+                    else:
+                        effective_available = available
+
                     chunk_usd = Decimal(str(settings.reserve_chunk_usd or 1.00))
                     if task_cap_usd is not None:
                         task_left = task_cap_usd - this_floor
-                        grant = min(chunk_usd, available, task_left)
+                        grant = min(chunk_usd, effective_available, task_left)
                     else:
                         task_left = None
-                        grant = min(chunk_usd, available)
+                        grant = min(chunk_usd, effective_available)
 
                     if grant > Decimal("0"):
                         new_reserved = max(reserved_usd, this_floor + grant)
@@ -215,13 +267,14 @@ class LocalBudgetPort:
                                 UPDATE dalton_budget_reservations
                                 SET reserved_usd = %s,
                                     state = CASE WHEN state = 'released' THEN 'open' ELSE state END,
+                                    is_unattended_fallback = is_unattended_fallback OR %s,
                                     renewed_at = NOW(),
                                     expires_at = NOW() + (%s || ' seconds')::interval,
                                     generation = generation + 1
                                 WHERE run_ref = %s
                                 RETURNING generation
                                 """,
-                                (new_reserved, str(lease_ttl), run_ref),
+                                (new_reserved, eff_unattended, str(lease_ttl), run_ref),
                             )
                             g_row = await cur.fetchone()
                             if g_row:
@@ -234,13 +287,48 @@ class LocalBudgetPort:
                             generation=generation,
                         )
 
-                    # Denied: determine whether task cap or daily cap triggered
-                    if task_left is not None and task_left <= Decimal("0") and available > Decimal("0"):
+                    # Denied on fresh zero-charge row: avoid leaving an orphan open $0 row.
+                    if (
+                        not was_in_summary
+                        and this_floor == Decimal("0")
+                        and reserved_usd == Decimal("0")
+                    ):
+                        async with conn.cursor() as cur:
+                            await cur.execute(
+                                """
+                                DELETE FROM dalton_budget_reservations
+                                WHERE run_ref = %s
+                                  AND reserved_usd = 0
+                                  AND observed_usd = 0
+                                """,
+                                (run_ref,),
+                            )
+
+                    # Denied: determine whether task cap, unattended cash cap, or daily cap triggered
+                    spent_reported_out = float(others + this_floor)
+                    if (
+                        task_left is not None
+                        and task_left <= Decimal("0")
+                        and effective_available > Decimal("0")
+                    ):
                         q_type = "dalton_task_cap"
                         msg = format_task_cap_exhausted_message(
                             task_cap_usd or Decimal("0"), this_floor
                         )
                         cap_val = float(task_cap_usd or Decimal("0"))
+                    elif (
+                        eff_unattended
+                        and unattended_available is not None
+                        and unattended_available <= Decimal("0")
+                        and available > Decimal("0")
+                    ):
+                        q_type = "dalton_daily_budget"
+                        msg = format_unattended_cash_cap_exhausted_message(
+                            unattended_cap or Decimal("0"),
+                            unattended_others + this_floor,
+                        )
+                        cap_val = float(unattended_cap or Decimal("0"))
+                        spent_reported_out = float(unattended_others + this_floor)
                     else:
                         q_type = "dalton_daily_budget"
                         settled_total = decs["settled_usd"] + decs["unreserved_usage_usd"]
@@ -261,7 +349,7 @@ class LocalBudgetPort:
                         quota={
                             "type": q_type,
                             "message": msg,
-                            "spent_usd": float(others + this_floor),
+                            "spent_usd": spent_reported_out,
                             "cap_usd": cap_val,
                             "open_reservations_usd": float(decs["open_reserved_usd"]),
                         },

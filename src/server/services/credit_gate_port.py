@@ -416,6 +416,8 @@ def build_run_credit_gate(
     is_byok: bool = False,
     *,
     sender: str,
+    is_unattended_fallback: bool = False,  # DALTON-HOOK(budget-gate)
+    initial_verdict: Any = None,  # DALTON-HOOK(budget-gate)
 ) -> Optional[CreditGateState]:
     """The main lane's gate state, or None when platform gating is inactive.
 
@@ -431,7 +433,17 @@ def build_run_credit_gate(
     # DALTON-HOOK(budget-gate): local daily-USD gate in OSS mode
     from src.dalton.budget.gate import local_gate_enabled, build_local_run_gate
     if local_gate_enabled():
-        return build_local_run_gate(recorded_as, run_id, token_callback, tool_tracker, model_name, is_byok, sender=sender)
+        return build_local_run_gate(
+            recorded_as,
+            run_id,
+            token_callback,
+            tool_tracker,
+            model_name,
+            is_byok,
+            sender=sender,
+            is_unattended_fallback=is_unattended_fallback,
+            initial_verdict=initial_verdict,
+        )
     if not recorded_as or not platform_client.platform_gating_active():
         return None
     return CreditGateState(

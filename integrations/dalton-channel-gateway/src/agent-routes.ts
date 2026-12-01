@@ -143,18 +143,20 @@ export class AgentRoutesHandler {
   private readonly finishExecutorOwners = new Map<string, symbol>();
 
   private tryAcquireFinishExecutor(executionId: string, owner: symbol): boolean {
-    if (this.activeFinishExecutors.has(executionId)) {
+    const key = this.canonicalAutomationExecutionId(executionId);
+    if (this.activeFinishExecutors.has(key)) {
       return false;
     }
-    this.activeFinishExecutors.add(executionId);
-    this.finishExecutorOwners.set(executionId, owner);
+    this.activeFinishExecutors.add(key);
+    this.finishExecutorOwners.set(key, owner);
     return true;
   }
 
   private releaseFinishExecutor(executionId: string, owner: symbol): void {
-    if (this.finishExecutorOwners.get(executionId) === owner) {
-      this.finishExecutorOwners.delete(executionId);
-      this.activeFinishExecutors.delete(executionId);
+    const key = this.canonicalAutomationExecutionId(executionId);
+    if (this.finishExecutorOwners.get(key) === owner) {
+      this.finishExecutorOwners.delete(key);
+      this.activeFinishExecutors.delete(key);
     }
   }
 
@@ -481,7 +483,9 @@ export class AgentRoutesHandler {
     body: AgentSendRequest,
   ): Promise<{ status: number; data: AgentSendResponse }> {
     const deliveryKey = DeliveryService.makeAgentSendDeliveryKey(body);
-    const isModelFallbackNotice = isChannelFallbackNoticeDeliveryKey(deliveryKey);
+    const isModelFallbackNotice =
+      isChannelFallbackNoticeDeliveryKey(deliveryKey) ||
+      deliveryKey.startsWith("notice:ucash_daily:");
     const trimmedTarget =
       typeof body.target === "string" ? body.target.trim() : "";
     const hasExplicitTarget = trimmedTarget.length > 0;
@@ -1163,7 +1167,7 @@ export class AgentRoutesHandler {
         return base.toLowerCase();
       }
     }
-    return trimmed;
+    return trimmed.toLowerCase();
   }
 
   async handleFinishAutomationRun(

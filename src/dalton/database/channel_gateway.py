@@ -11671,7 +11671,7 @@ async def authorize_and_claim_delivery(
                     ("deliverables:", "deliverables-links:")
                 )
                 is_non_body_key = is_deliverables_key or cleaned_key.startswith(
-                    "notice:model_fallback:"
+                    ("notice:model_fallback:", "notice:ucash_daily:")
                 )
                 effective_has_non_empty_text = (
                     False if is_non_body_key else bool(has_non_empty_text)
@@ -19049,6 +19049,7 @@ async def _load_finishing_automation_runs_in_tx(
         """
         SELECT * FROM dalton_channel_automation_runs
         WHERE status = 'finishing'
+          AND updated_at < NOW() - INTERVAL '2 minutes'
         ORDER BY created_at ASC
         """
     )

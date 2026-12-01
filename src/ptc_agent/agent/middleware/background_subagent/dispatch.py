@@ -255,6 +255,8 @@ async def dispatch_background_subagent(
                 cooldown_reason=quota_reason,
                 user_id=user_id,
                 subscription_pool_only=eff_pool_only,
+                unattended_turn=bool((base_configurable or {}).get("dalton_unattended_turn")),
+                run_id=run_id,
             )
             if fallback_tm is not None:
                 subagent_graph = graph_on(subagent_type, fallback_tm)

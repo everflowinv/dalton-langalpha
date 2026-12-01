@@ -1229,16 +1229,18 @@ async def test_quota_fallback_excludes_plan_excludes_and_respects_dalton_gate(
     )
     from src.dalton.settings import get_dalton_config, is_dalton_enabled
 
-    # 1) Eligibility predicate
-    assert "plan_excludes" not in QUOTA_FALLBACK_REASONS
-    assert QUOTA_FALLBACK_REASONS == frozenset({"out_of_credit", "quota_exceeded", "plan_limit"})
-    assert is_quota_fallback_eligible("plan_excludes", "该模型不在当前订阅范围内") is False
+    from src.dalton.llm.unattended_fallback import QUOTA_OR_AUTH_REASONS
+
+    # 1) Eligibility predicate (aligned with lane 104 QUOTA_OR_AUTH_REASONS; rate_limited stays excluded)
+    assert QUOTA_FALLBACK_REASONS == QUOTA_OR_AUTH_REASONS
+    assert is_quota_fallback_eligible("plan_excludes", "该模型不在当前订阅范围内") is True
+    assert is_quota_fallback_eligible("invalid_key", "key invalid") is True
     assert is_quota_fallback_eligible("rate_limited", "请求频率限制") is False
     assert is_quota_fallback_eligible("out_of_credit", "balance exhausted") is True
     assert is_quota_fallback_eligible("quota_exceeded", "quota exhausted") is True
     assert is_quota_fallback_eligible("plan_limit", "plan_limit reached") is True
 
-    # 2) resolve_subagent_quota_fallback refuses plan_excludes without switching
+    # 2) resolve_subagent_quota_fallback refuses rate_limited without switching
     fb_client = SimpleNamespace(metadata={"manifest_model": "fallback-m"})
     mw_stub = SimpleNamespace(
         fallback_models=("fallback-m",),
@@ -1250,10 +1252,10 @@ async def test_quota_fallback_excludes_plan_excludes_and_respects_dalton_gate(
         "general-purpose",
         failed_client=SimpleNamespace(metadata={"manifest_model": "primary-m"}),
         failed_model_name="primary-m",
-        quota_msg="模型不在当前订阅内",
-        cooldown_reason="plan_excludes",
+        quota_msg="请求频率限制",
+        cooldown_reason="rate_limited",
     )
-    assert picked is None and err == "模型不在当前订阅内"
+    assert picked is None and err == "请求频率限制"
 
     # 3) Profile / Dalton-enabled gate across Everflow, Standalone Core, and Dalton Disabled
     for env_overrides, expected_enabled in (

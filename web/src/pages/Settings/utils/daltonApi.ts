@@ -19,6 +19,8 @@ export interface DaltonTaskCapEntry {
 export interface DaltonBudgetSettings {
   daily_cap_usd: number | null;
   default_task_cap_usd: number | null;
+  unattended_cash_daily_cap_usd?: number | null;
+  company_unattended_cash_daily_cap_usd?: number | null;
   timezone: string;
   configured: boolean;
   task_caps: DaltonTaskCapEntry[];
@@ -341,6 +343,8 @@ export async function updateDaltonBudget(payload: {
   daily_cap_usd: number;
   default_task_cap_usd: number | null;
   timezone: string;
+  unattended_cash_daily_cap_usd?: number | null;
+  company_unattended_cash_daily_cap_usd?: number | null;
 }): Promise<DaltonBudgetSettings> {
   const { data } = await api.put<DaltonBudgetSettings>('/api/v1/dalton/budget', payload);
   return data;

@@ -53,6 +53,8 @@ export function DaltonBudgetCard() {
 
   const [dailyCapInput, setDailyCapInput] = useState('');
   const [defaultTaskCapInput, setDefaultTaskCapInput] = useState('');
+  const [unattendedCashCapInput, setUnattendedCashCapInput] = useState('');
+  const [companyUnattendedCashCapInput, setCompanyUnattendedCashCapInput] = useState('');
   const [timezoneInput, setTimezoneInput] = useState('Asia/Shanghai');
 
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState('');
@@ -77,8 +79,23 @@ export function DaltonBudgetCard() {
     setDefaultTaskCapInput(
       settings.default_task_cap_usd != null ? String(settings.default_task_cap_usd) : '',
     );
+    setUnattendedCashCapInput(
+      settings.unattended_cash_daily_cap_usd != null
+        ? String(settings.unattended_cash_daily_cap_usd)
+        : '2',
+    );
+    if (settings.company_unattended_cash_daily_cap_usd !== undefined) {
+      setCompanyUnattendedCashCapInput(
+        settings.company_unattended_cash_daily_cap_usd != null
+          ? String(settings.company_unattended_cash_daily_cap_usd)
+          : '10',
+      );
+    }
     setTimezoneInput(settings.timezone || 'Asia/Shanghai');
   }, [settings]);
+
+  const showCompanyCashCap =
+    isAdmin || settings?.company_unattended_cash_daily_cap_usd !== undefined;
 
   const handleSaveBudget = async () => {
     setBudgetSaved(false);
@@ -97,11 +114,35 @@ export function DaltonBudgetCard() {
       }
       parsedTaskCap = n;
     }
+    let parsedUnattendedCashCap: number | undefined;
+    if (unattendedCashCapInput.trim() !== '') {
+      const n = Number(unattendedCashCapInput.trim());
+      if (!Number.isFinite(n) || n < 0) {
+        setBudgetError(t('dalton.budget.errors.invalidCap'));
+        return;
+      }
+      parsedUnattendedCashCap = n;
+    }
+    let parsedCompanyUnattendedCashCap: number | undefined;
+    if (showCompanyCashCap && companyUnattendedCashCapInput.trim() !== '') {
+      const n = Number(companyUnattendedCashCapInput.trim());
+      if (!Number.isFinite(n) || n < 0) {
+        setBudgetError(t('dalton.budget.errors.invalidCap'));
+        return;
+      }
+      parsedCompanyUnattendedCashCap = n;
+    }
     try {
       await updateBudget.mutateAsync({
         daily_cap_usd: parsedDaily,
         default_task_cap_usd: parsedTaskCap,
         timezone: timezoneInput || 'Asia/Shanghai',
+        ...(parsedUnattendedCashCap !== undefined
+          ? { unattended_cash_daily_cap_usd: parsedUnattendedCashCap }
+          : {}),
+        ...(parsedCompanyUnattendedCashCap !== undefined
+          ? { company_unattended_cash_daily_cap_usd: parsedCompanyUnattendedCashCap }
+          : {}),
       });
       setBudgetSaved(true);
     } catch {
@@ -258,6 +299,50 @@ export function DaltonBudgetCard() {
                 className="w-full md:w-36 h-9 md:h-8 text-xs tabular-nums"
               />
             </SettingRow>
+
+            <SettingRow
+              id="dalton-budget-unattended-cash-cap"
+              label={t('dalton.budget.unattendedCashCapLabel')}
+              description={t('dalton.budget.unattendedCashCapHint')}
+              htmlFor="dalton-budget-unattended-cash-cap-input"
+            >
+              <Input
+                id="dalton-budget-unattended-cash-cap-input"
+                data-testid="dalton-budget-unattended-cash-cap-input"
+                type="number"
+                min="0"
+                step="0.5"
+                value={unattendedCashCapInput}
+                onChange={(e) => {
+                  setUnattendedCashCapInput(e.target.value);
+                  setBudgetSaved(false);
+                }}
+                className="w-full md:w-36 h-9 md:h-8 text-xs tabular-nums"
+              />
+            </SettingRow>
+
+            {showCompanyCashCap && (
+              <SettingRow
+                id="dalton-budget-company-unattended-cash-cap"
+                label={t('dalton.budget.companyUnattendedCashCapLabel')}
+                description={t('dalton.budget.companyUnattendedCashCapHint')}
+                htmlFor="dalton-budget-company-unattended-cash-cap-input"
+              >
+                <Input
+                  id="dalton-budget-company-unattended-cash-cap-input"
+                  data-testid="dalton-budget-company-unattended-cash-cap-input"
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={companyUnattendedCashCapInput}
+                  onChange={(e) => {
+                    setCompanyUnattendedCashCapInput(e.target.value);
+                    setBudgetSaved(false);
+                  }}
+                  className="w-full md:w-36 h-9 md:h-8 text-xs tabular-nums"
+                />
+              </SettingRow>
+            )}
 
             <SettingRow
               id="dalton-budget-timezone"

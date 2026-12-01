@@ -33,11 +33,15 @@ async def acquire_budget_advisory_lock(conn: Any, user_id: str, budget_day: date
         await cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
 
 
+_UNSET = object()
+
+
 async def fetch_budget_config(conn: Any, user_id: str) -> dict[str, Any] | None:
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at
+            SELECT user_id, daily_cap_usd, default_task_cap_usd,
+                   unattended_cash_daily_cap_usd, timezone, updated_at
             FROM dalton_budget_config
             WHERE user_id = %s
             """,
@@ -51,22 +55,50 @@ async def upsert_budget_config(
     daily_cap_usd: Decimal,
     default_task_cap_usd: Decimal | None,
     timezone_str: str,
+    unattended_cash_daily_cap_usd: Any = _UNSET,
 ) -> dict[str, Any]:
     async with get_db_connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                """
-                INSERT INTO dalton_budget_config (user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at)
-                VALUES (%s, %s, %s, %s, NOW())
-                ON CONFLICT (user_id) DO UPDATE
-                SET daily_cap_usd = EXCLUDED.daily_cap_usd,
-                    default_task_cap_usd = EXCLUDED.default_task_cap_usd,
-                    timezone = EXCLUDED.timezone,
-                    updated_at = NOW()
-                RETURNING user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at
-                """,
-                (user_id, daily_cap_usd, default_task_cap_usd, timezone_str),
-            )
+            if unattended_cash_daily_cap_usd is _UNSET:
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_budget_config (user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at)
+                    VALUES (%s, %s, %s, %s, NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET daily_cap_usd = EXCLUDED.daily_cap_usd,
+                        default_task_cap_usd = EXCLUDED.default_task_cap_usd,
+                        timezone = EXCLUDED.timezone,
+                        updated_at = NOW()
+                    RETURNING user_id, daily_cap_usd, default_task_cap_usd,
+                              unattended_cash_daily_cap_usd, timezone, updated_at
+                    """,
+                    (user_id, daily_cap_usd, default_task_cap_usd, timezone_str),
+                )
+            else:
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_budget_config (
+                        user_id, daily_cap_usd, default_task_cap_usd,
+                        unattended_cash_daily_cap_usd, timezone, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET daily_cap_usd = EXCLUDED.daily_cap_usd,
+                        default_task_cap_usd = EXCLUDED.default_task_cap_usd,
+                        unattended_cash_daily_cap_usd = EXCLUDED.unattended_cash_daily_cap_usd,
+                        timezone = EXCLUDED.timezone,
+                        updated_at = NOW()
+                    RETURNING user_id, daily_cap_usd, default_task_cap_usd,
+                              unattended_cash_daily_cap_usd, timezone, updated_at
+                    """,
+                    (
+                        user_id,
+                        daily_cap_usd,
+                        default_task_cap_usd,
+                        unattended_cash_daily_cap_usd,
+                        timezone_str,
+                    ),
+                )
             row = await cur.fetchone()
             assert row is not None
             return dict(row)

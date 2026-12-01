@@ -1044,6 +1044,7 @@ async def _handle_send_message(
 
         fallback_records: list[dict[str, object]] = []
         automation_run_ctx: dict[str, object] = {}
+        config = None
         with (
             resume_verify_scope(
                 resume_verify_run_id,
@@ -1063,8 +1064,9 @@ async def _handle_send_message(
                 service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
                 is_server_retry=is_server_retry,
                 retry_of_run_id=retry_of_run_id,
-                # DALTON-HOOK(quota-exhaustion): pass payer_user_id for pre-dispatch unattended fallback admission
+                # DALTON-HOOK(quota-exhaustion): pass payer_user_id and run_id for pre-dispatch unattended fallback admission
                 payer_user_id=identity.recorded_as,
+                run_id=run_id,
                 # DALTON-HOOK(cos-settings-tools): forward already-read execution id from /retry so snapshot lookup failures fail closed with 503
                 **(
                     {"retry_source_execution_id": retry_source_execution_id}
@@ -1174,6 +1176,25 @@ async def _handle_send_message(
             raise
 
     except BaseException:
+        # DALTON-HOOK(budget-gate): release pre-acquired unattended cash fallback lease on pre-START abort
+        _pre_ucash = getattr(config, "_dalton_unattended_cash_fallback", None) if "config" in locals() and config is not None else None
+        if isinstance(_pre_ucash, dict) and _pre_ucash.get("verdict") is not None:
+            from src.dalton.budget.port import LOCAL_PORT
+
+            try:
+                await asyncio.shield(
+                    LOCAL_PORT.release(
+                        str(_pre_ucash.get("subject_id") or identity.recorded_as),
+                        str(_pre_ucash.get("run_id") or run_id),
+                        getattr(_pre_ucash["verdict"], "generation", None),
+                    )
+                )
+            except Exception:
+                logger.warning(
+                    "Releasing pre-acquired unattended cash fallback lease failed for run_id=%s",
+                    run_id,
+                    exc_info=True,
+                )
         await scope.release_slot()
         raise
 

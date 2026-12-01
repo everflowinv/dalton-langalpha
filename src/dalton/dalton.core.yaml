@@ -46,6 +46,8 @@ models:
     gemini: "gemini-4-neon"
 
 budget:
+  unattended_cash_daily_cap_usd: 2.00
+  company_unattended_cash_daily_cap_usd: 10.00
   timezone: "UTC"
 
 publish:
@@ -57,6 +59,7 @@ publish:
 autonomy:
   enabled: true
   timezone: "UTC"
+  unattended_cash_fallback_enabled: false
 
 conversations:
   enabled: false

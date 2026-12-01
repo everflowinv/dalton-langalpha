@@ -598,6 +598,7 @@ async def astream_ptc_workflow(
                             setup.agent_config, user_id, request, is_byok=is_byok, thread_id=thread_id,
                             workspace_id=workspace_id, identity=identity, role=route.role, run_metadata=run_metadata,
                             service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
+                            run_id=run_id,  # DALTON-HOOK(budget-gate)
                         )
 
                 # Persist query start
@@ -922,6 +923,13 @@ async def astream_ptc_workflow(
         # Runtime credit gate (None when platform gating is inactive): the
         # run's spend meter, lease, and refresher. Admission above is its
         # seed verdict; the stream wrapper below owns its lifetime.
+        # DALTON-HOOK(budget-gate): seed unattended cash fallback flag/verdict and send daily admin notice
+        _ucash_info = getattr(config, "_dalton_unattended_cash_fallback", None)
+        _fb_meta = (run_metadata or {}).get("subscription_fallback") if isinstance(run_metadata, dict) else None
+        _is_ucash_turn = bool(
+            _ucash_info
+            or (isinstance(_fb_meta, dict) and _fb_meta.get("cash_fallback") is True)
+        )
         credit_gate = build_run_credit_gate(
             identity.recorded_as,
             run_id,
@@ -930,7 +938,31 @@ async def astream_ptc_workflow(
             effective_model,
             is_byok=own_key,
             sender=user_id,
+            is_unattended_fallback=_is_ucash_turn,
+            initial_verdict=(
+                _ucash_info.get("verdict") if isinstance(_ucash_info, dict) else None
+            ),
         )
+        if _is_ucash_turn:
+            from src.dalton.llm.unattended_cash_fallback import (
+                maybe_send_daily_admin_cash_fallback_notice,
+            )
+
+            _ucash_task_label = (
+                str(_fb_meta.get("task_label") or "").strip() or None
+                if isinstance(_fb_meta, dict)
+                else None
+            )
+            asyncio.create_task(
+                maybe_send_daily_admin_cash_fallback_notice(
+                    subject_id=identity.recorded_as,
+                    model_name=effective_model or "deepseek-flash",
+                    task_label=_ucash_task_label,
+                    thread_id=thread_id,
+                    run_id=run_id,
+                ),
+                name=f"ucash-notice-{run_id[:8]}",
+            )
 
         _mark_phase("db_setup")
 
@@ -1394,8 +1426,15 @@ async def astream_ptc_workflow(
             thread_id, meta=prior_thread
         )
 
-        # DALTON-HOOK(quota-exhaustion): forward per-turn channel quota fallback controller for send_message & finalization
+        # DALTON-HOOK(quota-exhaustion): forward per-turn channel quota fallback controller and unattended turn marker for subagents & send_message
         _channel_quota_fallback = getattr(config, "_dalton_channel_quota_fallback", None)
+        from src.dalton.llm.unattended_fallback import is_unattended_turn as _is_unattended_turn_fn
+
+        _is_unattended_for_subagents = _is_unattended_turn_fn(
+            request,
+            run_metadata=run_metadata,
+            from_service=from_server,
+        )
 
         # DALTON-HOOK(colleague-dispatch): stamp turn_admitted_workspace_id and workspace_owner_id in configurable
         extra_configurable = {
@@ -1408,6 +1447,7 @@ async def astream_ptc_workflow(
                 if _channel_quota_fallback is not None
                 else {}
             ),
+            **({"dalton_unattended_turn": True} if _is_unattended_for_subagents else {}),
             **({"tail_turn_no_new_work": True} if tail_turn_no_new_work else {}),
             **(
                 {"has_personal_integration_data": True}

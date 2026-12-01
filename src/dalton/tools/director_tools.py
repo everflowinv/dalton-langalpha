@@ -1920,6 +1920,8 @@ def build_director_tools(
         cron_expr: str | None = None,
         timezone: str | None = None,
         notify_routes: list[str] | None = None,
+        scope: str | None = None,
+        cap_usd: float | None = None,
         config: RunnableConfig = None,
     ) -> str:
         """Inspect, toggle, update, rollback, or immediately trigger Dalton system jobs across company, Home, data, and ops scopes.
@@ -1927,20 +1929,25 @@ def build_director_tools(
         Use when the user asks to view all scheduled jobs, enable/disable global Home tasks
         (`dalton-earnings-calendar`, `dalton-director-daily`, `dalton-director-weekly`, `dalton-data-health`),
         manage company auto-tracking (`company:<TICKER>`),
-        or manage company-wide data tasks (`data:<job_key>`). For `data:<job_key>` (Chief of Staff + internal/admin only),
+        manage company-wide data tasks (`data:<job_key>`),
+        or read/update the unattended cash fallback daily cap (`action="get_cash_fallback_cap"` / `action="set_cash_fallback_cap"`,
+        `scope="personal" | "company"`, `cap_usd >= 0`, Chief of Staff only; company scope requires admin).
+        For `data:<job_key>` (Chief of Staff + internal/admin only),
         `update`/`enable`/`disable` also support modifying schedule (`cron_expr`, `timezone`) and `notify_routes`, and `rollback` restores the previous version.
         Ops jobs (`ops-*`) are strictly read-only. When `action="run_now"` succeeds, always inform the user
         that the job runs asynchronously in the background and state where to check the result (`where_to_check`).
 
         Args:
-            action: `"list"` (all jobs), `"status"` (single job by `key`), `"enable"`, `"disable"`, `"update"`, `"rollback"`, or `"run_now"`.
-            key: Job key (e.g. `"dalton-data-health"`, `"company:NVDA"`, `"data:softbank-nav-monitor"`, `"ops-db-backup"`). Required except for `"list"`.
+            action: `"list"` (all jobs), `"status"` (single job by `key`), `"enable"`, `"disable"`, `"update"`, `"rollback"`, `"run_now"`, `"get_cash_fallback_cap"`, or `"set_cash_fallback_cap"`.
+            key: Job key (e.g. `"dalton-data-health"`, `"company:NVDA"`, `"data:softbank-nav-monitor"`, `"ops-db-backup"`). Required except for `"list"`, `"get_cash_fallback_cap"`, `"set_cash_fallback_cap"`.
             cron_expr: Optional 5-field cron expression when updating a `data:<job_key>` task.
             timezone: Optional IANA timezone name (e.g. `"Asia/Shanghai"`, `"America/New_York"`) when updating a `data:<job_key>` task.
             notify_routes: Optional list of notification target strings when updating a `data:<job_key>` task.
+            scope: Optional scope for cash fallback daily cap (`"personal"` or `"company"`).
+            cap_usd: Optional non-negative USD daily cap for `action="set_cash_fallback_cap"` (`0` disables cash fallback for that subject).
 
         Returns:
-            JSON object with job manifest/status (`on` | `off` | `partial` | `unknown`), config version details, or async `run_now` dispatch details (`async`, `where_to_check`, `message`).
+            JSON object with job manifest/status (`on` | `off` | `partial` | `unknown`), config version details, async `run_now` dispatch details (`async`, `where_to_check`, `message`), or unattended cash fallback daily cap settings.
         """
         from src.dalton.autonomy.system_jobs import (
             classify_system_job_key,
@@ -1964,12 +1971,14 @@ def build_director_tools(
             "update",
             "rollback",
             "run_now",
+            "get_cash_fallback_cap",
+            "set_cash_fallback_cap",
         ):
             return json.dumps(
                 {
                     "ok": False,
                     "error": "invalid_action",
-                    "message": "action 必须为 list、status、enable、disable、update、rollback 或 run_now",
+                    "message": "action 必须为 list、status、enable、disable、update、rollback、run_now、get_cash_fallback_cap 或 set_cash_fallback_cap",
                 },
                 ensure_ascii=False,
             )
@@ -1978,6 +1987,98 @@ def build_director_tools(
         user_id = str(configurable.get("user_id") or "").strip()
         if not user_id:
             raise ValueError("user_id is required")
+
+        if act in ("get_cash_fallback_cap", "set_cash_fallback_cap"):
+            if role != "chief_of_staff":
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "forbidden",
+                        "message": "仅研究总监可读写无人值守现金保底每日上限。",
+                    },
+                    ensure_ascii=False,
+                )
+            from src.dalton.access_tiers import is_admin_user
+            from src.dalton.budget.service import (
+                get_budget_settings,
+                update_unattended_cash_daily_cap,
+            )
+            from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
+            from src.dalton.settings import is_dalton_auth_enabled
+
+            caller_is_admin = (
+                await is_admin_user(user_id) if is_dalton_auth_enabled() else True
+            )
+            if act == "get_cash_fallback_cap":
+                settings_out = await get_budget_settings(
+                    user_id, include_company=caller_is_admin
+                )
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "unattended_cash_daily_cap_usd": settings_out.get(
+                        "unattended_cash_daily_cap_usd"
+                    ),
+                }
+                if caller_is_admin:
+                    payload["company_unattended_cash_daily_cap_usd"] = settings_out.get(
+                        "company_unattended_cash_daily_cap_usd"
+                    )
+                return json.dumps(payload, ensure_ascii=False, default=str)
+
+            target_scope = str(scope or "personal").strip().lower() or "personal"
+            if target_scope not in ("personal", "company"):
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "invalid_scope",
+                        "message": "scope 必须为 personal 或 company。",
+                    },
+                    ensure_ascii=False,
+                )
+            if target_scope == "company" and not caller_is_admin:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "forbidden",
+                        "message": "仅管理员可修改公司主体现金保底每日上限。",
+                    },
+                    ensure_ascii=False,
+                )
+            if cap_usd is None:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "invalid_cap",
+                        "message": "请提供非负美元金额 cap_usd（设为 0 表示停用保底）。",
+                    },
+                    ensure_ascii=False,
+                )
+            subject_id = (
+                COMPANY_SYSTEM_USER_ID if target_scope == "company" else user_id
+            )
+            try:
+                updated = await update_unattended_cash_daily_cap(subject_id, cap_usd)
+            except ValueError as exc:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "invalid_cap",
+                        "message": str(exc),
+                    },
+                    ensure_ascii=False,
+                )
+            return json.dumps(
+                {
+                    "ok": True,
+                    "scope": target_scope,
+                    "subject_id": subject_id,
+                    "unattended_cash_daily_cap_usd": updated.get(
+                        "unattended_cash_daily_cap_usd"
+                    ),
+                },
+                ensure_ascii=False,
+                default=str,
+            )
         current_ws = str(configurable.get("workspace_id") or "").strip() or None
         raw_key = str(key or "").strip() or None
 
