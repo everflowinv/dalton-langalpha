@@ -302,8 +302,33 @@ def load_operator_config(config_path: Path) -> OperatorConfig:
     )
 
 
+def alphaengine_connector_params(
+    tool: str,
+    arguments: Mapping[str, Any],
+    *,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Build one direct `:8951/mcp/alphaengine` tool call payload (Batch 4 cutover)."""
+    if tool not in _ALLOWED_OPERATIONS:
+        raise AeCallError("operation_rejected")
+    if not isinstance(arguments, dict):
+        raise AeCallError("invalid_arguments")
+    call_args: dict[str, Any] = {}
+    if arguments:
+        call_args["params"] = dict(arguments)
+        # Preserve top-level doc_id/query keys when present so both connector styles match.
+        if tool == "get_document" and "doc_id" in arguments:
+            call_args["doc_id"] = arguments["doc_id"]
+    if timeout is not None and not isinstance(timeout, bool) and isinstance(timeout, (int, float)) and timeout > 0:
+        call_args["timeout"] = max(1, min(600, int(round(float(timeout)))))
+    return {
+        "name": tool,
+        "arguments": call_args,
+    }
+
+
 def research_params(tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-    """Build one ``research`` call. The route and operation are not taken from arguments."""
+    """Build one legacy ``research`` call (`b3b_steady` / rollback compatibility only)."""
     if tool not in _ALLOWED_OPERATIONS:
         raise AeCallError("operation_rejected")
     if not isinstance(arguments, dict):
@@ -352,6 +377,7 @@ def run_research_call(
     tool: str,
     arguments: Mapping[str, Any],
     timeout: float,
+    use_dedicated_connector: bool = False,
 ) -> dict[str, Any]:
     """Submit one call and wait once.
 
@@ -359,9 +385,12 @@ def run_research_call(
     ``ConfirmedRetrievalFailure``. A timeout stays ``AeCallError`` and does
     not submit ``get_document`` again.
     """
-    params = research_params(tool, arguments)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         raise AeCallError("invalid_arguments")
+    if use_dedicated_connector:
+        params = alphaengine_connector_params(tool, arguments, timeout=float(timeout))
+    else:
+        params = research_params(tool, arguments)
     future = submit(params)
     try:
         envelope = future.result(timeout=float(timeout))

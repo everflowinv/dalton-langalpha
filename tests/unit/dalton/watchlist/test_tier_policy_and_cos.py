@@ -47,29 +47,33 @@ def _fake_db_ctx() -> Any:
 
 def test_tier_policy_dst_cron_and_range_validation() -> None:
     """Validate DST-aware watch/delta cron intervals, threshold bounds, and earnings stages."""
+    # Fix scan clock to 2026-01-01 00:00 UTC (08:00 Asia/Shanghai, Thu) so the 370-day
+    # DST scan and same-day vs <23h error ordering are independent of run time-of-day.
+    fixed_clock = lambda: datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+
     # Valid watch crons
-    assert policies_mod.validate_watch_cron("*/30 6-20 * * 1-5") == "*/30 6-20 * * 1-5"
-    assert policies_mod.validate_watch_cron("0 6-20 * * 1-5") == "0 6-20 * * 1-5"
-    assert policies_mod.validate_watch_cron("30 7 * * 1-5") == "30 7 * * 1-5"
+    assert policies_mod.validate_watch_cron("*/30 6-20 * * 1-5", clock=fixed_clock) == "*/30 6-20 * * 1-5"
+    assert policies_mod.validate_watch_cron("0 6-20 * * 1-5", clock=fixed_clock) == "0 6-20 * * 1-5"
+    assert policies_mod.validate_watch_cron("30 7 * * 1-5", clock=fixed_clock) == "30 7 * * 1-5"
 
     # Rejects < 30 min watch cron & non-5-field
     with pytest.raises(ValueError, match="30 分钟"):
-        policies_mod.validate_watch_cron("*/15 6-20 * * 1-5")
+        policies_mod.validate_watch_cron("*/15 6-20 * * 1-5", clock=fixed_clock)
     with pytest.raises(ValueError, match="5 段"):
-        policies_mod.validate_watch_cron("0 9 * *")
+        policies_mod.validate_watch_cron("0 9 * *", clock=fixed_clock)
 
     # Valid delta cron across US DST spring-forward (23h gap is permitted!)
-    cron_us, tz_us = policies_mod.validate_delta_cron("0 9 * * 1-5", "America/New_York")
+    cron_us, tz_us = policies_mod.validate_delta_cron("0 9 * * 1-5", "America/New_York", clock=fixed_clock)
     assert cron_us == "0 9 * * 1-5"
     assert tz_us == "America/New_York"
 
     # Rejects > 1 run per local day
     with pytest.raises(ValueError, match="每日最多触发 1 次"):
-        policies_mod.validate_delta_cron("0 9,15 * * 1-5", "Asia/Shanghai")
+        policies_mod.validate_delta_cron("0 9,15 * * 1-5", "Asia/Shanghai", clock=fixed_clock)
 
     # Rejects < 23h consecutive interval across weekdays (23:00 Mon -> 01:00 Tue = 2h)
     with pytest.raises(ValueError, match="每日最多触发 1 次|23 小时"):
-        policies_mod.validate_delta_cron("0 1,23 * * 1-5", "America/New_York")
+        policies_mod.validate_delta_cron("0 1,23 * * 1-5", "America/New_York", clock=fixed_clock)
 
     # Threshold bounds (including non-finite NaN/Inf) & earnings stage ordering
     assert policies_mod.validate_move_threshold_pct(1.0) == 1.0

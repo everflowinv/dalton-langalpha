@@ -72,13 +72,13 @@ catalog_routes:
     rules: "10-K/10-Q/8-K/20-F/6-K"
     description: "美股SEC公告原文与报表，核实法定披露与附注。"
   estimates:
-    capability: researchdata_bridge
+    capability: estimates
     category: finance
     title: 一致预期
     rules: "operation=consensus"
     description: "营收/EPS等一致预期快照，用于Beat/Miss对比。"
   cn-hk:
-    capability: researchdata_bridge
+    capability: cn_hk
     category: finance
     title: 港A股财务公告
     rules: "operation=ask|filings|quote"
@@ -96,39 +96,43 @@ catalog_routes:
     rules: "operation=treasury, dataset=tga|debt"
     description: "财政部TGA余额与联邦债务，查流动性；收益率走fred。"
   market-regime:
-    capability: researchdata_bridge
+    capability: data_jobs
     category: macro
     title: 市场状态与拥挤度
     rules: "operation=snapshot|us_topbottom|crowding|cn_leverage"
     description: "大盘过热/超卖、顶部底部阶段、拥挤度、两融杠杆；回答大盘和仓位问题时先读"
   xueqiu:
-    capability: researchdata_bridge
+    capability: community_sources
     category: community
     title: 雪球讨论
     rules: "posts/post/comments/search/user,pages≤3"
     description: "港A股与中概散户及KOL观点。"
   employee:
-    capability: researchdata_bridge
+    capability: community_sources
     category: community
     title: 员工评论
     rules: "blind/summary免费;付费须allow_paid=True"
     description: "员工侧情绪与组织变化。"
   last30days:
-    capability: researchdata_bridge
+    capability: community_sources
     category: community
     title: 跨平台社区情绪
     rules: "query+days≤30"
     description: "跨平台与StockTwits/Polymarket情绪。"
   x-timeline:
-    capability: researchdata_bridge
+    capability: community_sources
     category: community
     title: X固定账号时间线
     rules: "tweets/tweet/thread/search,count≤100;与x_search按原帖URL去重"
     description: "固定账号建不漏底表；跨账号观点与媒体补充用x_search。"
+  tmeet:
+    capability: fund_automations
+    category: research
+    title: 腾讯会议录制纪要
+    rules: "operation=auth_status|record_search|record_content"
+    description: "检索并读取腾讯会议录制的会议纪要与逐字稿，用于周度内部会议复盘。"
   gcal:
-    capability:
-      - researchdata_bridge
-      - fund_automations
+    capability: fund_automations
     category: research
     title: Richard 财报日历
     rules: "不并入 all;日历 ID 不由调用方传入;删除前核对 tracker 标记;自检使用只读 health_check"

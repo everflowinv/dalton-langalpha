@@ -35,8 +35,9 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 4. **基线快照**：
    - 读取工作区 `thesis.md`、`debate.md`、`drivers.md`、`management.md`；
    - 取公司上一季财报给出的最新官方指引作为比较基线；
-   - <!-- DALTON_CAP:researchdata_bridge -->调用 `researchdata.finance(route="estimates", ticker=T)` 获取一致预期快照<!-- DALTON_CAP_ELSE -->通过公开市场数据与一致预期工具（如 Yahoo Finance 与公开行情接口）获取一致预期快照<!-- /DALTON_CAP -->，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`。
-
+<!-- DALTON_CAP:batch4_connectors -->   - <!-- DALTON_CAP:estimates -->调用 `dalton_estimates.consensus(ticker=T)` 获取一致预期快照<!-- DALTON_CAP_ELSE -->通过公开市场数据与一致预期工具（如 Yahoo Finance 与公开行情接口）获取一致预期快照<!-- /DALTON_CAP -->，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`。
+<!-- DALTON_CAP_ELSE -->   - <!-- DALTON_CAP:researchdata_bridge -->调用 `researchdata.finance(route="estimates", ticker=T)` 获取一致预期快照<!-- DALTON_CAP_ELSE -->通过公开市场数据与一致预期工具（如 Yahoo Finance 与公开行情接口）获取一致预期快照<!-- /DALTON_CAP -->，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`。
+<!-- /DALTON_CAP -->
 ### Step 2：优先级 1 —— Buyside Bogey 与高频数字 Color（投入最大检索精力）
 
 按 [`references/retrieval.md`](references/retrieval.md) <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->必须分别检索已启用的内部研究库入口（<!-- DALTON_CAP:alphaengine -->**AlphaEngine**<!-- /DALTON_CAP --><!-- DALTON_CAP:alphaengine,sales_notes|alphaengine,tmtb|alphaengine,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->**sales-notes**<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->**TMTB**<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->**FUNDA AI**<!-- /DALTON_CAP -->；每个入口按公司名和 ticker 分别查）<!-- DALTON_CAP_ELSE -->通过 `web_search`、工作区历史笔记及公开市场/研究渠道，按公司名和 ticker 分别检索财报前瞻、一致预期修正与高频跟踪数据<!-- /DALTON_CAP -->：

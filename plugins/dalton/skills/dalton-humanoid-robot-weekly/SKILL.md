@@ -100,11 +100,25 @@ dalton_guidepoint.search_library(
 
 三次问题用计划里的 `guidepoint_queries`。只收窗口内完成并发布的访谈。按 transcript id 去重。只是提到自动化或 AI、主题不是人形或具身机器人的结果剔除。每份访谈最多引用一段，少于 20 个英文词。引用后如果结果里有 `source_attribution.markdown` 就紧跟它；没有就用对应 `_sources` 的 publisher、as_of、title 和 url。publisher 是角色和公司。不写专家姓名。专家观点和已核实事实分开。没有相关新增就写「本周 Guidepoint 无相关新增访谈」。
 
-已经知道完整 `doc_id` 的卖方全文，可以用 `research(route="alphaengine", operation="get_document", params={"doc_id": DOC_ID})` 阅读。这不是本周额外必做的一条扫描。
-
+<!-- DALTON_CAP:batch4_connectors --><!-- DALTON_CAP:alphaengine -->已经知道完整 `doc_id` 的卖方全文，可以用 `dalton_alphaengine.get_document(params={"doc_id": DOC_ID})` 阅读。这不是本周额外必做的一条扫描。
+<!-- DALTON_CAP_ELSE -->当前工作区未挂载 `dalton_alphaengine`，跳过卖方全文阅读并在成稿来源中记明缺口。
+<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->已经知道完整 `doc_id` 的卖方全文，可以用 `research(route="alphaengine", operation="get_document", params={"doc_id": DOC_ID})` 阅读。这不是本周额外必做的一条扫描。
+<!-- /DALTON_CAP -->
 ## 7. 社区
 
-时间线用 `community`，不要传嵌套 `params`。`since` 和 `until` 是日历日，取回后还会再按窗口过滤。15 个 handle 用计划里的列表，`count` 用 20。
+<!-- DALTON_CAP:batch4_connectors --><!-- DALTON_CAP:community_sources -->时间线用 `dalton_community.x_timeline`，不要传嵌套 `params`。`since` 和 `until` 是日历日，取回后还会再按窗口过滤。15 个 handle 用计划里的列表，`count` 用 20。
+
+```python
+dalton_community.x_timeline(
+    operation="tweets",
+    handle="physical_int",
+    since=START_DATE,
+    until=END_DATE,
+    count=20,
+)
+```
+<!-- DALTON_CAP_ELSE -->当前工作区未挂载 `dalton_community`，跳过 `x_timeline` 时间线拉取并在成稿来源中记明缺口，保留下方的 `x_search` 主题补充。
+<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->时间线用 `community`，不要传嵌套 `params`。`since` 和 `until` 是日历日，取回后还会再按窗口过滤。15 个 handle 用计划里的列表，`count` 用 20。
 
 ```python
 community(
@@ -116,7 +130,7 @@ community(
     count=20,
 )
 ```
-
+<!-- /DALTON_CAP -->
 主题补充用一次 `x_search`。`handles` 就是这 15 个账号。不要传 `allowed_x_handles`、`enable_image_understanding` 或 `enable_video_understanding`。这些参数不存在。返回的是摘录。图片和视频没有被读到时，在来源栏写明可读文本是正文或摘录。
 
 ```python
@@ -128,8 +142,10 @@ x_search(
 )
 ```
 
-精确帖用 `community(route="x-timeline", operation="tweet", url=URL)`，长线程用 `operation="thread"`。按 URL 去重。
-
+<!-- DALTON_CAP:batch4_connectors --><!-- DALTON_CAP:community_sources -->精确帖用 `dalton_community.x_timeline(operation="tweet", url=URL)`，长线程用 `operation="thread"`。按 URL 去重。
+<!-- DALTON_CAP_ELSE -->当前工作区未挂载 `dalton_community`，跳过 `x_timeline` 精确帖与长线程拉取。
+<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->精确帖用 `community(route="x-timeline", operation="tweet", url=URL)`，长线程用 `operation="thread"`。按 URL 去重。
+<!-- /DALTON_CAP -->
 Reddit 当前没有对应数据工具。名单只作来源记录，不要用代理、浏览器 cookie 或其他抓取路径去绕。社区内容只作发现、争议和开发者反馈，不作为部署量、收入、价格或产能的一手来源。
 
 同一论文、同一融资、同一客户部署只留一条，以原始来源为主。关键数字至少两个独立来源。

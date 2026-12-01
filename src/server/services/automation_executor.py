@@ -1566,11 +1566,42 @@ class AutomationExecutor:
                     exc_info=True,
                 )
                 excerpt = None
-            # DALTON-HOOK(dalton-notify): persist original settlement parameters if settle rolls back
-            # (e.g. transient failure-notice enqueue SQL error) so abandoned-firing recovery retries
-            # with the exact same outcome, failure_reason, quota flag, and one-shot schedule policy.
+            # DALTON-HOOK(dalton-notify): persist original settlement parameters BEFORE settle when
+            # failure-notice receipts are enabled so a settle rollback (e.g. transient DB/enqueue error)
+            # leaves durable recovery state; retry on transient persist failure and retry once more on rollback.
             # DALTON-HOOK(automation-capacity-retry): reset pre-START thread status atomically in the settlement transaction
+            from src.dalton.settings import is_failure_notice_enabled
+
             eff_workspace_id = firing.workspace_id or automation.get("workspace_id")
+            failure_notice_on = is_failure_notice_enabled()
+            pending_record: dict[str, Any] | None = None
+            persisted_before_settle = False
+            if failure_notice_on:
+                from src.dalton.notify.failure_receipts import (
+                    build_pending_settlement_record,
+                    persist_pending_settlement,
+                )
+                from src.server.services.automation_outcomes import POLICIES, schedule_action
+
+                policy = POLICIES[outcome]
+                pending_record = build_pending_settlement_record(
+                    outcome=outcome.value,
+                    failure_reason=policy.failure_reason,
+                    is_quota_limit=(outcome in LIMITS),
+                    schedule_policy=policy.schedule,
+                    schedule_action=schedule_action(
+                        policy, firing.automation, outcome=outcome, excerpt=excerpt
+                    ),
+                    error=error_msg,
+                    excerpt=excerpt,
+                    workspace_id=eff_workspace_id,
+                    thread_id=firing.thread_id,
+                    release_pre_start_signals=True,
+                )
+                persisted_before_settle = await persist_pending_settlement(
+                    execution_id,
+                    pending_record,
+                )
             try:
                 settled = await settle(
                     firing.automation, execution_id, outcome,
@@ -1581,30 +1612,38 @@ class AutomationExecutor:
                     reset_prestart_thread_status=True,
                 )
             except Exception:
-                from src.dalton.notify.failure_receipts import (
-                    build_pending_settlement_record,
-                    persist_pending_settlement,
-                )
-                from src.server.services.automation_outcomes import POLICIES, schedule_action
+                if failure_notice_on:
+                    if not persisted_before_settle and pending_record is not None:
+                        await persist_pending_settlement(
+                            execution_id,
+                            pending_record,
+                        )
+                else:
+                    from src.dalton.notify.failure_receipts import (
+                        build_pending_settlement_record,
+                        persist_pending_settlement,
+                    )
+                    from src.server.services.automation_outcomes import POLICIES, schedule_action
 
-                policy = POLICIES[outcome]
-                await persist_pending_settlement(
-                    execution_id,
-                    build_pending_settlement_record(
-                        outcome=outcome.value,
-                        failure_reason=policy.failure_reason,
-                        is_quota_limit=(outcome in LIMITS),
-                        schedule_policy=policy.schedule,
-                        schedule_action=schedule_action(
-                            policy, firing.automation, outcome=outcome, excerpt=excerpt
+                    policy = POLICIES[outcome]
+                    await persist_pending_settlement(
+                        execution_id,
+                        build_pending_settlement_record(
+                            outcome=outcome.value,
+                            failure_reason=policy.failure_reason,
+                            is_quota_limit=(outcome in LIMITS),
+                            schedule_policy=policy.schedule,
+                            schedule_action=schedule_action(
+                                policy, firing.automation, outcome=outcome, excerpt=excerpt
+                            ),
+                            error=error_msg,
+                            excerpt=excerpt,
+                            workspace_id=eff_workspace_id,
+                            thread_id=firing.thread_id,
+                            release_pre_start_signals=True,
                         ),
-                        error=error_msg,
-                        excerpt=excerpt,
-                        workspace_id=eff_workspace_id,
-                        thread_id=firing.thread_id,
-                        release_pre_start_signals=True,
-                    ),
-                )
+                        max_attempts=1,
+                    )
                 raise
             _exec_span.set_attribute(
                 "status",

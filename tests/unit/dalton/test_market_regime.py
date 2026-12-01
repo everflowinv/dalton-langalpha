@@ -544,11 +544,17 @@ async def test_tools_list_catalog_and_data_map_integration(
     assert '若可用服务包含 `researchdata`，大盘、仓位和超买超卖问题先查 `macro(route="market-regime", operation="snapshot")`' in analyst_prompt
 
     stock_move_md = (REPO_ROOT / "plugins/dalton/skills/dalton-stock-move/SKILL.md").read_text(encoding="utf-8")
-    assert 'macro(route="market-regime", operation="snapshot")' in stock_move_md
+    assert "dalton_market_regime.snapshot()" in stock_move_md
+    from src.dalton.content_assembly import assemble_text as _assemble_text
+
+    assert 'macro(route="market-regime", operation="snapshot")' in _assemble_text(
+        stock_move_md,
+        path=REPO_ROOT / "plugins/dalton/skills/dalton-stock-move/SKILL.md",
+    )
 
     weekly_md = (REPO_ROOT / "plugins/dalton/skills/dalton-weekly-review/SKILL.md").read_text(encoding="utf-8")
     assert "市场状态" in weekly_md
-    assert 'operation="crowding", top=5' in weekly_md
+    assert "dalton_market_regime.crowding(top=5" in weekly_md
 
     evidence_md = (
         REPO_ROOT / "plugins/dalton/skills/dalton-conventions/references/evidence-and-sources.md"

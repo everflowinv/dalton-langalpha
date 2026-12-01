@@ -293,12 +293,15 @@ def merge_catalog_routes(
       (when ``researchdata_bridge`` is enabled) and marked with `description = "未写说明"`.
     """
     active_caps = effective_capabilities() if capabilities is None else capabilities
+    from src.dalton.capabilities import is_batch4_connectors_enabled
+
     bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
+    b4_active = is_batch4_connectors_enabled()
     if not bridge_on and not has_any_research_connector_capability(active_caps):
         return []
 
     def _route_enabled(rid: str) -> bool:
-        if bridge_on:
+        if bridge_on and not b4_active:
             return is_bridge_route_enabled(rid, capabilities=active_caps)
         return is_research_source_enabled(rid, capabilities=active_caps)
 
@@ -519,9 +522,13 @@ def _build_data_map_lines(
             )
 
     if routes:
-        from src.dalton.capabilities import is_batch3_connectors_enabled
+        from src.dalton.capabilities import (
+            is_batch3_connectors_enabled,
+            is_batch4_connectors_enabled,
+        )
 
         b3_active = is_batch3_connectors_enabled()
+        b4_active = is_batch4_connectors_enabled()
         b3_route_entry_map: dict[str, str] = {
             "sec": "dalton_sec",
             "fred": "dalton_macro",
@@ -533,8 +540,27 @@ def _build_data_map_lines(
             "funda-ai": "dalton_funda_ai",
             "all": "dalton_research_all",
         }
+        b4_route_entry_map: dict[str, str] = {
+            **b3_route_entry_map,
+            "alphaengine": "dalton_alphaengine",
+            "transcript": "dalton_alphaengine",
+            "tmeet": "dalton_office",
+            "gcal": "dalton_office",
+            "estimates": "dalton_estimates",
+            "cn-hk": "dalton_cnhk",
+            "market-regime": "dalton_market_regime",
+            "xueqiu": "dalton_community",
+            "employee": "dalton_community",
+            "last30days": "dalton_community",
+            "x-timeline": "dalton_community",
+            "discord-history": "dalton_discord_history",
+        }
         lines.append("")
-        if CapabilityId.RESEARCHDATA_BRIDGE in active_caps:
+        if b4_active:
+            lines.append(
+                "### 2. 已启用的研究连接器与金融/宏观/社区连接器（经 `ExecuteCode` 调用对应专用连接器）"
+            )
+        elif CapabilityId.RESEARCHDATA_BRIDGE in active_caps:
             if b3_active:
                 lines.append(
                     "### 2. 研究连接器与金融/宏观/社区路由（经 `ExecuteCode` 调用对应专用连接器或 `researchdata`）"
@@ -556,7 +582,10 @@ def _build_data_map_lines(
             desc = r["description"]
             st_label = format_health_status(health_lookup.get(rid) or health_lookup.get(f"researchdata:{rid}"))
             rules_part = f"({rules_text})" if rules_text else ""
-            if b3_active:
+            if b4_active:
+                entry_name = b4_route_entry_map.get(rid, rid)
+                lines.append(f"- `{rid}`[{cat}/{title}|{st_label}|`{entry_name}`]:{desc}{rules_part}")
+            elif b3_active:
                 entry_name = b3_route_entry_map.get(rid, "researchdata")
                 lines.append(f"- `{rid}`[{cat}/{title}|{st_label}|`{entry_name}`]:{desc}{rules_part}")
             else:

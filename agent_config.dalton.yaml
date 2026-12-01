@@ -64,6 +64,20 @@ mcp:
       call_timeout_s: 625
     - name: "dalton_funda_ai"
       call_timeout_s: 625
+    - name: "dalton_alphaengine"
+      call_timeout_s: 625
+    - name: "dalton_office"
+      call_timeout_s: 205
+    - name: "dalton_estimates"
+      call_timeout_s: 265
+    - name: "dalton_cnhk"
+      call_timeout_s: 265
+    - name: "dalton_market_regime"
+      call_timeout_s: 65
+    - name: "dalton_community"
+      call_timeout_s: 625
+    - name: "dalton_discord_history"
+      call_timeout_s: 90
     # Keep upstream's Firecrawl MCP / Alexandria data catalog off on Dalton
     # (only the shared FIRECRAWL_API_KEY web-fetch fallback stays enabled).
     - name: "firecrawl"
@@ -119,3 +133,7 @@ fetch_chain: ["inhouse", "firecrawl"]
 # when upstream reads the hint from the live setting.
 compaction:
   cold_compact_tokens: 0
+  # sync16 (#922) lets an idle summary start a stopped
+  # cloud computer. Dalton runs local Docker sandboxes; keep the summary from waking a computer.
+  idle_compact:
+    start_computer: false

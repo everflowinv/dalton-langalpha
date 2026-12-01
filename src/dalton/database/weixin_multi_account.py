@@ -519,6 +519,47 @@ async def release_gateway_lease(
                 return {"ok": True, "released": True}
 
 
+async def _check_gateway_epoch_in_tx(
+    cur: Any,
+    gateway_epoch: int | None,
+    *,
+    required: bool = False,
+    platform: str | None = None,
+    enforce_post_lease_for_non_weixin: bool = True,
+    lock_row: bool = True,
+) -> int | None:
+    cleaned_plat = str(platform or "").strip().lower() or None
+    is_weixin = cleaned_plat == "weixin"
+    if gateway_epoch is None and not required:
+        return None
+    if gateway_epoch is None and not is_weixin and not enforce_post_lease_for_non_weixin:
+        return None
+    lock_clause = "\n        FOR SHARE" if lock_row else ""
+    await cur.execute(
+        f"""
+        SELECT epoch, expires_at, clock_timestamp() AS db_now
+        FROM dalton_channel_gateway_lease
+        WHERE singleton_id = 1{lock_clause}
+        """
+    )
+    row = await cur.fetchone()
+    if lock_row and _after_lease_share_hook is not None:
+        await _after_lease_share_hook()
+    if row is None:
+        if is_weixin or gateway_epoch is not None:
+            raise StaleGatewayEpochError("No active gateway lease found.")
+        return None
+    if gateway_epoch is None:
+        raise StaleGatewayEpochError("Missing X-Gateway-Epoch header.")
+    db_now = _coerce_utc(row.get("db_now")) or datetime.now(timezone.utc)
+    expires_at = _coerce_utc(row.get("expires_at")) or db_now
+    if int(row["epoch"]) != int(gateway_epoch) or expires_at <= db_now:
+        raise StaleGatewayEpochError(
+            f"Stale gateway epoch: got {gateway_epoch}, active {row['epoch']}."
+        )
+    return int(row["epoch"])
+
+
 async def verify_gateway_epoch_in_tx(
     cur: Any,
     gateway_epoch: int | None,
@@ -542,36 +583,38 @@ async def verify_gateway_epoch_in_tx(
     - Any request explicitly supplying ``X-Gateway-Epoch`` is always validated
       against the active lease row.
     """
-    cleaned_plat = str(platform or "").strip().lower() or None
-    is_weixin = cleaned_plat == "weixin"
-    if gateway_epoch is None and not required:
-        return None
-    if gateway_epoch is None and not is_weixin and not enforce_post_lease_for_non_weixin:
-        return None
-    await cur.execute(
-        """
-        SELECT epoch, expires_at, clock_timestamp() AS db_now
-        FROM dalton_channel_gateway_lease
-        WHERE singleton_id = 1
-        FOR SHARE
-        """
+    return await _check_gateway_epoch_in_tx(
+        cur,
+        gateway_epoch,
+        required=required,
+        platform=platform,
+        enforce_post_lease_for_non_weixin=enforce_post_lease_for_non_weixin,
+        lock_row=True,
     )
-    row = await cur.fetchone()
-    if _after_lease_share_hook is not None:
-        await _after_lease_share_hook()
-    if row is None:
-        if is_weixin or gateway_epoch is not None:
-            raise StaleGatewayEpochError("No active gateway lease found.")
-        return None
-    if gateway_epoch is None:
-        raise StaleGatewayEpochError("Missing X-Gateway-Epoch header.")
-    db_now = _coerce_utc(row.get("db_now")) or datetime.now(timezone.utc)
-    expires_at = _coerce_utc(row.get("expires_at")) or db_now
-    if int(row["epoch"]) != int(gateway_epoch) or expires_at <= db_now:
-        raise StaleGatewayEpochError(
-            f"Stale gateway epoch: got {gateway_epoch}, active {row['epoch']}."
-        )
-    return int(row["epoch"])
+
+
+async def recheck_gateway_epoch_in_tx(
+    cur: Any,
+    gateway_epoch: int | None,
+    *,
+    required: bool = False,
+    platform: str | None = None,
+    enforce_post_lease_for_non_weixin: bool = True,
+) -> int | None:
+    """Re-verify lease epoch & live ``clock_timestamp()`` expiry after row locks are acquired.
+
+    Runs a plain ``SELECT`` (without ``FOR SHARE``) in a transaction that already
+    performed Level 0b ``verify_gateway_epoch_in_tx``, preserving the global lock
+    order while rejecting leases that expired while waiting on downstream row locks.
+    """
+    return await _check_gateway_epoch_in_tx(
+        cur,
+        gateway_epoch,
+        required=required,
+        platform=platform,
+        enforce_post_lease_for_non_weixin=enforce_post_lease_for_non_weixin,
+        lock_row=False,
+    )
 
 
 # ---------------------------------------------------------------------------

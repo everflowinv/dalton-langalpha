@@ -238,7 +238,13 @@ async def test_browser_routes_and_view_helpers_unavailable_under_dalton_overlay(
             f"{base}/browser-navigate", json={"holder": "view-1", "action": "back"}
         )
 
-    expected_unavailable = {"state": "unavailable", "url": None, "expires_in": None, "local_url": None}
+    expected_unavailable = {
+        "state": "unavailable",
+        "url": None,
+        "expires_in": None,
+        "local_url": None,
+        "native": False,
+    }
     assert view_no_start.status_code == 200
     assert view_no_start.json() == expected_unavailable
     assert view_start.status_code == 200

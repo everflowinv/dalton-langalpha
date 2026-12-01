@@ -1139,7 +1139,10 @@ def test_gpt6x_context_window_and_compaction_threshold_match_upstream() -> None:
     dalton_agent_cfg = yaml.safe_load(
         (REPO_ROOT / "agent_config.dalton.yaml").read_text(encoding="utf-8")
     )
-    assert dalton_agent_cfg.get("compaction") == {"cold_compact_tokens": 0}
+    assert dalton_agent_cfg.get("compaction") == {
+        "cold_compact_tokens": 0,
+        "idle_compact": {"start_computer": False},
+    }
 
     openai_cards = {
         item["id"]: item

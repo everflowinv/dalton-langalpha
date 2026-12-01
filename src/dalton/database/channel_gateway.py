@@ -16980,13 +16980,19 @@ async def _update_inbound_progress_once(
                             if (
                                 isinstance(fb_meta, dict)
                                 and fb_meta.get("scope") == "channel_chat"
-                                and isinstance(fb_meta.get("notice"), str)
-                                and fb_meta["notice"].strip()
                             ):
-                                channel_fallback_notice = fb_meta["notice"].strip()
-                                raw_fb_model = fb_meta.get("fallback_model")
-                                if isinstance(raw_fb_model, str) and raw_fb_model.strip():
-                                    channel_fallback_model = raw_fb_model.strip()
+                                from src.dalton.llm.unattended_fallback import (
+                                    format_channel_fallback_notice_from_record,
+                                )
+
+                                rendered_notice = format_channel_fallback_notice_from_record(
+                                    fb_meta
+                                )
+                                if rendered_notice:
+                                    channel_fallback_notice = rendered_notice
+                                    raw_fb_model = fb_meta.get("fallback_model")
+                                    if isinstance(raw_fb_model, str) and raw_fb_model.strip():
+                                        channel_fallback_model = raw_fb_model.strip()
                         except Exception:
                             logger.debug(
                                 "Could not read channel subscription_fallback notice for run_id=%s",
@@ -18538,73 +18544,9 @@ async def _recover_channel_state_once(
                                 },
                             )
 
-                await cur.execute(
-                    """
-                    SELECT * FROM dalton_channel_automation_runs
-                    WHERE status = 'finishing'
-                    ORDER BY created_at ASC
-                    """
+                automation_runs = await _load_finishing_automation_runs_in_tx(
+                    cur, owned_conn
                 )
-                automation_runs = [dict(r) for r in await cur.fetchall()]
-                for auto_row in automation_runs:
-                    eff_tid = (
-                        str(auto_row["thread_id"])
-                        if auto_row.get("thread_id")
-                        else None
-                    )
-                    persisted_rid = (
-                        str(auto_row.get("run_id") or "").strip() or None
-                    )
-                    verified_rid: str | None = None
-                    auto_snaps: list[dict[str, Any]] = []
-                    auto_blocked: bool | None = None
-                    if persisted_rid:
-                        try:
-                            async with owned_conn.transaction():
-                                verified_rid = await _resolve_verified_automation_run_id(
-                                    cur,
-                                    execution_id=str(auto_row["execution_id"]),
-                                    owner_user_id=str(auto_row["user_id"]),
-                                    thread_id=eff_tid,
-                                    candidate_run_id=persisted_rid,
-                                )
-                                if verified_rid:
-                                    from src.dalton.channel_chart_snapshots import (
-                                        get_run_chart_snapshots_status,
-                                    )
-
-                                    snap_info = await get_run_chart_snapshots_status(
-                                        run_id=verified_rid,
-                                        thread_id=eff_tid,
-                                        conn=owned_conn,
-                                    )
-                                    raw_blocked = snap_info.get("outbound_blocked")
-                                    if isinstance(raw_blocked, bool):
-                                        auto_blocked = raw_blocked
-                                    if auto_blocked is False and isinstance(
-                                        snap_info.get("snapshots"), list
-                                    ):
-                                        auto_snaps = list(snap_info["snapshots"])
-                        except Exception:
-                            logger.debug(
-                                "[channel_gateway] recovery chart_snapshots load failed for automation %s",
-                                auto_row.get("execution_id"),
-                                exc_info=True,
-                            )
-                    auto_row["run_id"] = verified_rid
-                    auto_row["chart_snapshots"] = auto_snaps
-                    if auto_blocked is not None:
-                        auto_row["outbound_blocked"] = auto_blocked
-                    from src.dalton.settings import (
-                        is_failure_notice_enabled,
-                        is_strict_deliverable_text_enabled,
-                    )
-                    auto_row["strict_deliverable_text_enabled"] = is_strict_deliverable_text_enabled()
-                    auto_row["failure_notice_enabled"] = is_failure_notice_enabled()
-                    auto_is_priv, _ = await _read_thread_personal_privacy_in_tx(
-                        cur, eff_tid
-                    )
-                    auto_row["has_personal_integration_data"] = bool(auto_is_priv)
 
                 (
                     bt2_link_recoveries,
@@ -19090,6 +19032,125 @@ async def _resolve_verified_automation_run_id(
     return cleaned_rid
 
 
+async def _load_finishing_automation_runs_in_tx(
+    cur: Any,
+    owned_conn: Any,
+) -> list[dict[str, Any]]:
+    """Load and enrich all `dalton_channel_automation_runs` rows currently in `status = 'finishing'`."""
+    from src.dalton.settings import (
+        is_failure_notice_enabled,
+        is_strict_deliverable_text_enabled,
+    )
+
+    strict_on = is_strict_deliverable_text_enabled()
+    failure_notice_on = is_failure_notice_enabled()
+
+    await cur.execute(
+        """
+        SELECT * FROM dalton_channel_automation_runs
+        WHERE status = 'finishing'
+        ORDER BY created_at ASC
+        """
+    )
+    automation_runs = [dict(r) for r in await cur.fetchall()]
+    for auto_row in automation_runs:
+        eff_tid = (
+            str(auto_row["thread_id"])
+            if auto_row.get("thread_id")
+            else None
+        )
+        persisted_rid = (
+            str(auto_row.get("run_id") or "").strip() or None
+        )
+        verified_rid: str | None = None
+        auto_snaps: list[dict[str, Any]] = []
+        auto_blocked: bool | None = None
+        if persisted_rid:
+            try:
+                async with owned_conn.transaction():
+                    verified_rid = await _resolve_verified_automation_run_id(
+                        cur,
+                        execution_id=str(auto_row["execution_id"]),
+                        owner_user_id=str(auto_row["user_id"]),
+                        thread_id=eff_tid,
+                        candidate_run_id=persisted_rid,
+                    )
+                    if verified_rid:
+                        from src.dalton.channel_chart_snapshots import (
+                            get_run_chart_snapshots_status,
+                        )
+
+                        snap_info = await get_run_chart_snapshots_status(
+                            run_id=verified_rid,
+                            thread_id=eff_tid,
+                            conn=owned_conn,
+                        )
+                        raw_blocked = snap_info.get("outbound_blocked")
+                        if isinstance(raw_blocked, bool):
+                            auto_blocked = raw_blocked
+                        if auto_blocked is False and isinstance(
+                            snap_info.get("snapshots"), list
+                        ):
+                            auto_snaps = list(snap_info["snapshots"])
+            except Exception:
+                logger.debug(
+                    "[channel_gateway] recovery chart_snapshots load failed for automation %s",
+                    auto_row.get("execution_id"),
+                    exc_info=True,
+                )
+        auto_row["run_id"] = verified_rid
+        auto_row["chart_snapshots"] = auto_snaps
+        if auto_blocked is not None:
+            auto_row["outbound_blocked"] = auto_blocked
+        auto_row["strict_deliverable_text_enabled"] = strict_on
+        auto_row["failure_notice_enabled"] = failure_notice_on
+        auto_is_priv, _ = await _read_thread_personal_privacy_in_tx(
+            cur, eff_tid
+        )
+        auto_row["has_personal_integration_data"] = bool(auto_is_priv)
+    return automation_runs
+
+
+async def list_finishing_automation_runs(
+    *,
+    gateway_epoch: int | None = None,
+    require_gateway_epoch: bool = False,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """I-8 read-only helper: list automation runs currently stuck in `status = 'finishing'`."""
+    from src.dalton.settings import (
+        is_failure_notice_enabled,
+        is_strict_deliverable_text_enabled,
+    )
+
+    strict_on = is_strict_deliverable_text_enabled()
+    failure_notice_on = is_failure_notice_enabled()
+    if not failure_notice_on:
+        return {
+            "automation_runs": [],
+            "strict_deliverable_text_enabled": strict_on,
+            "failure_notice_enabled": False,
+        }
+
+    async with get_db_connection(conn) as owned_conn:
+        async with owned_conn.transaction():
+            async with owned_conn.cursor(row_factory=dict_row) as cur:
+                if gateway_epoch is not None or require_gateway_epoch:
+                    await wx_db.verify_gateway_epoch_in_tx(
+                        cur,
+                        gateway_epoch,
+                        required=require_gateway_epoch,
+                    )
+                automation_runs = await _load_finishing_automation_runs_in_tx(
+                    cur, owned_conn
+                )
+                return {
+                    "automation_runs": _json_safe_rows(automation_runs),
+                    "strict_deliverable_text_enabled": strict_on,
+                    "failure_notice_enabled": True,
+                }
+
+
 async def finish_automation_run(
     *,
     execution_id: str,
@@ -19099,6 +19160,8 @@ async def finish_automation_run(
     final_text: str | None = None,
     targets: list[dict[str, Any]] | None = None,
     mark_finished: bool = False,
+    gateway_epoch: int | None = None,
+    require_gateway_epoch: bool = False,
     conn: Any = None,
 ) -> dict[str, Any]:
     """I-8 (2): Claim/update or finalize `dalton_channel_automation_runs` for `/finish` (§1.2.7)."""
@@ -19111,6 +19174,12 @@ async def finish_automation_run(
     async with get_db_connection(conn) as owned_conn:
         async with owned_conn.transaction():
             async with owned_conn.cursor(row_factory=dict_row) as cur:
+                if gateway_epoch is not None or require_gateway_epoch:
+                    await wx_db.verify_gateway_epoch_in_tx(
+                        cur,
+                        gateway_epoch,
+                        required=require_gateway_epoch,
+                    )
                 await cur.execute(
                     """
                     SELECT * FROM dalton_channel_automation_runs
@@ -19231,6 +19300,12 @@ async def finish_automation_run(
                             "final_text": row.get("final_text"),
                             "targets": list(row.get("targets") or []),
                         }
+                    if gateway_epoch is not None or require_gateway_epoch:
+                        await wx_db.recheck_gateway_epoch_in_tx(
+                            cur,
+                            gateway_epoch,
+                            required=require_gateway_epoch,
+                        )
                     eff_targets = (
                         targets if targets is not None else list(row.get("targets") or [])
                     )
@@ -19341,6 +19416,12 @@ async def finish_automation_run(
                     )
                     enriched_targets.append(t_copy)
 
+                if gateway_epoch is not None or require_gateway_epoch:
+                    await wx_db.recheck_gateway_epoch_in_tx(
+                        cur,
+                        gateway_epoch,
+                        required=require_gateway_epoch,
+                    )
                 await cur.execute(
                     """
                     UPDATE dalton_channel_automation_runs

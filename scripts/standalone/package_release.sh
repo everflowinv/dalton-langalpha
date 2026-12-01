@@ -241,7 +241,6 @@ ALLOWLIST_OPTIONAL=(
   "plugins/dalton_macro"
   "plugins/dalton_company_wiki"
   "plugins/dalton_research_all"
-  "plugins/dalton_discord_history"
 )
 
 # Exported only when `--include-ci` is explicitly passed so customer release
@@ -298,6 +297,7 @@ git archive --format=tar "$COMMIT_SHA" -- "${ARCHIVE_PATHS[@]}" | tar ${TAR_EXTR
 # under Core, so stripping them keeps the Core release clean.
 DENY_PATHS=(
   "plugins/dalton_data"
+  "plugins/dalton_discord_history"
   "plugins/dalton/skills/dalton-richard-coverage-weekly"
   "plugins/dalton/skills/dalton-ai-app-weekly-monitor"
   "scripts/dalton/researchdata_bridge.py"
@@ -327,8 +327,10 @@ if [[ "$INCLUDE_CI" -eq 0 ]]; then
   fi
 fi
 
-# Strip Everflow-only `DALTON_CAP:researchdata_bridge` branches from exported skill
-# docs so proprietary emails/host paths never ship inside Standalone Core artifacts.
+# Strip Everflow-only `DALTON_CAP:researchdata_bridge`, `DALTON_CAP:cn_hk`, and
+# `DALTON_CAP:batch4_connectors` branches (using a stack-based parser so nested cutover
+# blocks are handled cleanly) from exported skill docs, YAML configs, and JS workflows so
+# proprietary endpoints/connectors never ship inside Standalone Core artifacts.
 if [[ -d "${EXPORT_ROOT}/plugins" ]]; then
   python3 - "${EXPORT_ROOT}/plugins" <<'PY'
 import re
@@ -336,23 +338,87 @@ import sys
 from pathlib import Path
 
 plugins_root = Path(sys.argv[1])
-block_re = re.compile(
-    r"<!--\s*DALTON_CAP:researchdata_bridge\s*-->"
-    r"(?:(?!-->|<!--\s*/DALTON_CAP\s*-->).|\n)*?"
-    r"(?:<!--\s*DALTON_CAP_ELSE\s*-->(?P<else_body>(?:(?!<!--\s*/DALTON_CAP\s*-->).|\n)*?))?"
-    r"<!--\s*/DALTON_CAP\s*-->",
+html_token_re = re.compile(
+    r"<!--\s*(?P<kind>/DALTON_CAP|DALTON_CAP_ELSE|DALTON_CAP:(?P<expr>.*?))\s*-->",
     re.DOTALL,
 )
+js_token_re = re.compile(
+    r"/\*\s*(?P<kind>/DALTON_CAP|DALTON_CAP_ELSE|DALTON_CAP:(?P<expr>.*?))\s*\*/",
+    re.DOTALL,
+)
+STRIP_EXPRS = frozenset({"researchdata_bridge", "cn_hk", "batch4_connectors"})
 
-for md_path in sorted(plugins_root.rglob("*.md")):
-    if not md_path.is_file():
+
+def strip_everflow_blocks(text: str, *, is_js: bool = False) -> str:
+    if "DALTON_CAP:" not in text:
+        return text
+    token_re = js_token_re if is_js else html_token_re
+    out: list[str] = []
+    # Each stack item: (is_stripped_target, in_else, parent_emitting)
+    stack: list[list[bool]] = []
+    cursor = 0
+    for m in token_re.finditer(text):
+        start, end = m.span()
+        emitting = all(
+            (frame[1] if frame[0] else True) and frame[2] for frame in stack
+        )
+        if emitting and start > cursor:
+            out.append(text[cursor:start])
+        kind = m.group("kind")
+        if kind == "/DALTON_CAP":
+            if not stack:
+                if emitting:
+                    out.append(m.group(0))
+            else:
+                frame = stack.pop()
+                if not frame[0] and frame[2]:
+                    out.append(m.group(0))
+        elif kind == "DALTON_CAP_ELSE":
+            if stack:
+                frame = stack[-1]
+                frame[1] = True
+                if not frame[0] and frame[2]:
+                    out.append(m.group(0))
+            elif emitting:
+                out.append(m.group(0))
+        else:
+            expr = (m.group("expr") or "").strip()
+            is_target = expr in STRIP_EXPRS
+            stack.append([is_target, False, emitting])
+            if not is_target and emitting:
+                out.append(m.group(0))
+        cursor = end
+    emitting = all((frame[1] if frame[0] else True) and frame[2] for frame in stack)
+    if emitting and cursor < len(text):
+        out.append(text[cursor:])
+    return "".join(out)
+
+
+def _has_strip_target(text: str) -> bool:
+    return any(f"DALTON_CAP:{expr}" in text for expr in STRIP_EXPRS)
+
+
+for doc_path in sorted(plugins_root.rglob("*")):
+    if not doc_path.is_file() or doc_path.suffix.lower() not in (".md", ".yaml", ".yml"):
         continue
-    original = md_path.read_text(encoding="utf-8", errors="replace")
-    if "DALTON_CAP:researchdata_bridge" not in original:
+    original = doc_path.read_text(encoding="utf-8", errors="replace")
+    if not _has_strip_target(original):
         continue
-    updated = block_re.sub(lambda m: m.group("else_body") or "", original)
+    updated = strip_everflow_blocks(original, is_js=False)
     if updated != original:
-        md_path.write_text(updated, encoding="utf-8")
+        doc_path.write_text(updated, encoding="utf-8")
+
+workflows_root = plugins_root.parent / "workflows"
+if workflows_root.is_dir():
+    for js_path in sorted(workflows_root.rglob("*.js")):
+        if not js_path.is_file():
+            continue
+        original = js_path.read_text(encoding="utf-8", errors="replace")
+        if not _has_strip_target(original):
+            continue
+        updated = strip_everflow_blocks(original, is_js=True)
+        if updated != original:
+            js_path.write_text(updated, encoding="utf-8")
 PY
 fi
 

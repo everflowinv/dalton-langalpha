@@ -20,7 +20,7 @@ description: "无人值守的覆盖池公告日报：扫描美股 SEC 与中港�
 ## 分工与依赖
 
 - 美股扫描、正文补齐、分层、更正公告过滤、回购正文/摘要/导语生成和卡片版面由脚本完成。模型按脚本结果填写 `payload`（待渲染卡片的输入数据），保持重点区与例行区归类不变，不在 `payload` 中手写任何回购数字。
-- A 股和港股公告在 `ExecuteCode`（代码执行工具）里调用 `finance`（行情与公告接口）取回，写成一份 raw JSON（原始接口汇总数据）。`scan-cn-hk` 按窗口筛选、去重，写入 `id`（公告编号）、A 股正文（`body_excerpt` 正文摘录、`digest` 要点摘要、`ndr` 翌日披露结构化解析结果）以及回购校验结果 `buyback_results`（按公告 ID 或 URL 链接为键）。
+- A 股和港股公告<!-- DALTON_CAP:cn_hk --><!-- DALTON_CAP:batch4_connectors -->在 `ExecuteCode`（代码执行工具）里调用 `dalton_cnhk.filings`（中港公告接口）取回<!-- DALTON_CAP_ELSE -->在 `ExecuteCode`（代码执行工具）里调用 `finance`（行情与公告接口）取回<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->通过 `web_search` 与 `web_fetch` 检索巨潮资讯网与港交所披露易公开公告页面取回<!-- /DALTON_CAP -->，写成一份 raw JSON（原始接口汇总数据）。`scan-cn-hk` 按窗口筛选、去重，写入 `id`（公告编号）、A 股正文（`body_excerpt` 正文摘录、`digest` 要点摘要、`ndr` 翌日披露结构化解析结果）以及回购校验结果 `buyback_results`（按公告 ID 或 URL 链接为键）。
 - 港股及尚未完成解析的回购/翌日披露 PDF（便携式文档）由 `scripts/buyback_parse.py`（港交所/巨潮 FF305 翌日披露报表解析脚本，FF305 为港交所翌日披露报表编号）下载校验，并将结果写回同一份扫描输出文件（`--scan-output`）；解析时先用 `pdfplumber`，缺失时回退至 `pypdf`（均为 PDF 文本提取库），均缺失或校验失败时记录 `validated: false`（未通过校验）与 `error`（错误原因）。
 - 模型负责取回中港列表与 A 股正文、按规则运行扫描与 `buyback_parse.py`、撰写非回购摘要与精简 `payload`（回购条目只保留公告 `id`/`url` 与 `title` 标题、`date` 日期、`tag` 标签），再提交卡片。
 
@@ -33,7 +33,7 @@ python3 .agents/skills/dalton-daily-filing-alert/scripts/daily_filing_alert.py \
   --json window --workspace-dir <workspace>
 ```
 
-记下 `start`（开始日期）、`end`（结束日期）、`limit`（单次返回条数上限）和 `cn_hk`（中港股票查询配置列表）。`start` 与 `end` 是美股边界：报告日减去 `lookback_days` 到报告日，两端都包含。SEC `scan` 参数仍传 `--days`，无需传入这两个日期。`window` 会为 `watchlist_cn_hk.txt` 中的每只 A 股与港股生成完整 `cn_hk` 条目：`ticker`（传给 `finance` 的 5 位港股或 6 位 A 股代码）、`code`（卡片展示代码）、`name`（公司简称）、`market`（市场标识）、`start`、`end`，模型无需手工补齐。A 股在 `lookback_days` 为 1 时 `start` 和 `end` 都是报告日，只含当天；为 3 时含报告日和它前面的两天。港股 `start` 是报告日减去 `lookback_days`，`end` 是报告日的下一天。
+记下 `start`（开始日期）、`end`（结束日期）、`limit`（单次返回条数上限）和 `cn_hk`（中港股票查询配置列表）。`start` 与 `end` 是美股边界：报告日减去 `lookback_days` 到报告日，两端都包含。SEC `scan` 参数仍传 `--days`，无需传入这两个日期。`window` 会为 `watchlist_cn_hk.txt` 中的每只 A 股与港股生成完整 `cn_hk` 条目：`ticker`（<!-- DALTON_CAP:cn_hk --><!-- DALTON_CAP:batch4_connectors -->传给 `dalton_cnhk.filings` 的 5 位港股或 6 位 A 股代码<!-- DALTON_CAP_ELSE -->传给 `finance` 的 5 位港股或 6 位 A 股代码<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->5 位港股或 6 位 A 股代码<!-- /DALTON_CAP -->）、`code`（卡片展示代码）、`name`（公司简称）、`market`（市场标识）、`start`、`end`，模型无需手工补齐。A 股在 `lookback_days` 为 1 时 `start` 和 `end` 都是报告日，只含当天；为 3 时含报告日和它前面的两天。港股 `start` 是报告日减去 `lookback_days`，`end` 是报告日的下一天。
 
 自检可以单独跑。自检失败就按文末失败节处理，停止后续扫描。
 
@@ -57,9 +57,30 @@ python3 .agents/skills/dalton-daily-filing-alert/scripts/daily_filing_alert.py \
 
 ## 2. 取 A 股和港股公告
 
-对 `cn_hk` 里的每一个 `ticker` 调用一次。`start` 和 `end` 用该项自己的日期，`limit` 用窗口里的 `limit`。参数名用 `ticker`、`start`、`end`、`limit`。一次失败就重试这一次；仍然失败就在 raw JSON 里把该代码标成 `ok: false`，继续其余代码。
+<!-- DALTON_CAP:cn_hk -->对 `cn_hk` 里的每一个 `ticker` 调用一次。`start` 和 `end` 用该项自己的日期，`limit` 用窗口里的 `limit`。参数名用 `ticker`、`start`、`end`、`limit`。一次失败就重试这一次；仍然失败就在 raw JSON 里把该代码标成 `ok: false`，继续其余代码。
 
-```python
+<!-- DALTON_CAP:batch4_connectors -->```python
+from tools import dalton_cnhk
+
+dalton_cnhk.filings(
+    ticker="300308",
+    start=A_START,
+    end=A_END,
+    limit=50,
+)
+dalton_cnhk.filings(
+    ticker="00700",
+    start=HK_START,
+    end=HK_END,
+    limit=50,
+)
+```
+
+`A_START`、`A_END` 用 300308 那一项的 `start`、`end`。`HK_START`、`HK_END` 用 00700 那一项的 `start`、`end`。其余代码同样用各自在 `cn_hk` 中的条目。
+
+一次返回的条数等于 `limit` 时，把该代码的日期区间拆成更小的几段，用同样的 `ticker`、`limit` 再调用 `dalton_cnhk.filings`，只改 `start` 和 `end`。每一段都放进 `calls`，`ticker` 保持不变；那次达到 `limit` 的原始调用省略，只放拆分后的各段。脚本按标题、日期和链接合并去重。某一段的条数仍然等于 `limit`，就继续拆这一段。已经拆到单独一天并且仍然等于 `limit` 时停止，该代码会标成截断，写进确认发送后的缺口说明。严禁编造未返回的公告。
+
+`dalton_cnhk.filings` 只有列表，需要通过工具补取正文或解析 PDF。对 A 股公告的 `pdf_link`（公告链接）取正文；每条 A 股公告只调用一次 `WebFetch`（网页抓取工具）取回全文，即使标题里看不出翌日披露或回购也要取，正文开头可能才是翌日披露报表。<!-- DALTON_CAP_ELSE -->```python
 from tools.researchdata import finance
 
 finance(
@@ -84,7 +105,9 @@ finance(
 
 一次返回的条数等于 `limit` 时，把该代码的日期区间拆成更小的几段，用同样的 `route`、`operation`、`ticker`、`limit` 再调用，只改 `start` 和 `end`。每一段都放进 `calls`，`ticker` 保持不变；那次达到 `limit` 的原始调用省略，只放拆分后的各段。脚本按标题、日期和链接合并去重。某一段的条数仍然等于 `limit`，就继续拆这一段。已经拆到单独一天并且仍然等于 `limit` 时停止，该代码会标成截断，写进确认发送后的缺口说明。严禁编造未返回的公告。
 
-`finance` 的 `cn-hk` 只有列表，需要通过工具补取正文或解析 PDF。对 A 股公告的 `pdf_link`（公告链接）取正文；每条 A 股公告只调用一次 `WebFetch`（网页抓取工具）取回全文，即使标题里看不出翌日披露或回购也要取，正文开头可能才是翌日披露报表。
+`finance` 的 `cn-hk` 只有列表，需要通过工具补取正文或解析 PDF。对 A 股公告的 `pdf_link`（公告链接）取正文；每条 A 股公告只调用一次 `WebFetch`（网页抓取工具）取回全文，即使标题里看不出翌日披露或回购也要取，正文开头可能才是翌日披露报表。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->对 `cn_hk` 里的每一个 `ticker`，通过公开公告通道（`web_search` 与 `web_fetch` 检索巨潮资讯网 `cninfo.com.cn`、港交所披露易 `site:hkexnews.hk` 或公司 IR 官网）按各条目自己的 `start`、`end` 日期范围检索法定公告列表与公告链接（`pdf_link`）。某只股票检索失败时，在 raw JSON 里把该代码标成 `ok: false` 并继续其余代码；严禁编造未返回的公告。
+
+对 A 股公告的 `pdf_link`（公告链接）取正文；每条 A 股公告只调用一次 `WebFetch`（网页抓取工具）取回全文，即使标题里看不出翌日披露或回购也要取，正文开头可能才是翌日披露报表。<!-- /DALTON_CAP -->
 
 ```python
 WebFetch(url, prompt)
@@ -223,7 +246,7 @@ automation_report(action="status", report_run_id=RUN_ID)
 
 ## 失败
 
-SEC 代码表不可用、美股扫描失败，或 A 股与港股的 `finance` 一次都没有写成 raw JSON：严禁编造公告或提交空卡片冒充成功。提交一行失败说明，`cards` 省略：
+SEC 代码表不可用、美股扫描失败，或<!-- DALTON_CAP:cn_hk --><!-- DALTON_CAP:batch4_connectors --> A 股与港股的 `dalton_cnhk.filings` <!-- DALTON_CAP_ELSE --> A 股与港股的 `finance` <!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE --> A 股与港股公开公告检索<!-- /DALTON_CAP -->一次都没有写成 raw JSON：严禁编造公告或提交空卡片冒充成功。提交一行失败说明，`cards` 省略：
 
 ```python
 automation_report(
@@ -240,7 +263,7 @@ automation_report(
 
 ## 口径
 
-- 美股列表和正文来自 SEC EDGAR `submissions`（申报档案列表接口）与公告原文，由 `scan` 读取；代码到 CIK 精确匹配 `company_tickers.json`，若存在多个 CIK 则跳过并写入 `errors`。A 股和港股列表来自 `finance` 的 `cn-hk` `filings`，字段是日期、标题、类别和 `pdf_link`。A 股正文由 `WebFetch` 取回该链接，`scan-cn-hk` 生成 `body_excerpt`、`digest` 和翌日披露解析；港股及尚未解析的回购/翌日披露公告由 `buyback_parse.py` 提取回购明细。
+- 美股列表和正文来自 SEC EDGAR `submissions`（申报档案列表接口）与公告原文，由 `scan` 读取；代码到 CIK 精确匹配 `company_tickers.json`，若存在多个 CIK 则跳过并写入 `errors`。A 股和港股列表来自<!-- DALTON_CAP:cn_hk --><!-- DALTON_CAP:batch4_connectors --> `dalton_cnhk.filings`<!-- DALTON_CAP_ELSE --> `finance` 的 `cn-hk` `filings`<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->公开公告通道（巨潮资讯网与港交所披露易）<!-- /DALTON_CAP -->，字段是日期、标题、类别和 `pdf_link`。A 股正文由 `WebFetch` 取回该链接，`scan-cn-hk` 生成 `body_excerpt`、`digest` 和翌日披露解析；港股及尚未解析的回购/翌日披露公告由 `buyback_parse.py` 提取回购明细。
 - 回看按公告日期的日历日比较。SEC `scan` 的默认天数是 3，本轮改用窗口里的 `{LOOKBACK_DAYS}`，包含报告日减去该天数。`scan-cn-hk` 传入同一个天数。A 股只保留从报告日往前数的 `days` 个日历日，`days` 为 1 时只有报告日。港股保留报告日减去 `days` 到报告日的下一天。raw JSON 的 `end` 写香港报告日。
 - 观察名单之外的公司跳过入卡。调试时可以加 `--tickers` 或 `--no-enrich`，定时运行省略这两项。
 

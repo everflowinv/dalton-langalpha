@@ -10,7 +10,7 @@
 - eps_per_10bn_expense = -10 * (1 - tax) / shares
 - eps_per_1pct_revenue = rev * 0.01 * (1 - tax) / shares
 
-币种契约（对齐 researchdata 1.5）：只有某期间 EPS 与收入的 `currency` 都明确为 USD
+币种契约（对齐 dalton_estimates 1.5）：只有某期间 EPS 与收入的 `currency` 都明确为 USD
 才计算美元隐含模型；币种为其他或缺失（未知）时该期间不出美元数字，保留原币种
 一致预期数值并在 warnings 写明原因。零 EPS 是有效值（None 才是缺失）；收入换算
 统一按"原始值为报表币种元、除以 1e9 得十亿"，不按数值大小猜单位。
@@ -18,7 +18,7 @@
 用法 1（直接传参测算单期）：
   python implied_model.py --rev-bn 205.0 --eps 25.5 --shares-bn 2.55 --tax 0.15 --period +1y
 
-用法 2（读取 researchdata.finance(route="estimates") 保存的快照 JSON）：
+用法 2（读取 dalton_estimates.consensus() 保存的快照 JSON）：
   python implied_model.py --estimates-json data/consensus/2026-10-18_0900.json [--shares-bn 2.55] [--tax 0.15] [--md consensus.md]
 """
 from __future__ import annotations
@@ -197,7 +197,7 @@ def render_md(im: dict[str, Any], ticker: str = "") -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Dalton 一致预期隐含费用空间与 EPS 敏感度测算")
-    ap.add_argument("--estimates-json", default=None, help="researchdata.finance(route='estimates') 快照 JSON 路径")
+    ap.add_argument("--estimates-json", default=None, help="dalton_estimates.consensus() 快照 JSON 路径")
     ap.add_argument("--ticker", default="", help="股票代码（用于 Markdown 标题）")
     ap.add_argument("--period", default="+1y", choices=["0y", "+1y"], help="直接传参模式下的期间标签（默认 +1y）")
     ap.add_argument("--rev-bn", type=float, default=None, help="一致预期收入（十亿美元）")
