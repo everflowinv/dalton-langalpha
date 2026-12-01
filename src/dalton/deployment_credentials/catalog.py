@@ -39,8 +39,8 @@ RestartKind = Literal[
 BatchNumber = Literal[1, 2, 3, 4]
 
 #: Single authoritative open-batch gate shared by catalog projection, DB row
-#: filtering, store validation, credential probes, and admin REST routes (§2.1, §5.2.4).
-#: Step 2a kept this at ``1``; Step 2b opens Batch 2 by setting it to ``2``.
+#: filtering, store validation, credential probes, and admin REST routes (§2.1, §5.3.2).
+#: Step 3a keeps this at ``2``; Step 3b opens Batch 3 by setting it to ``3``.
 DEFAULT_MAX_BATCH: BatchNumber = 2
 
 ALL_PROFILES: frozenset[DeploymentProfile] = frozenset(
@@ -48,6 +48,9 @@ ALL_PROFILES: frozenset[DeploymentProfile] = frozenset(
 )
 CORE_ONLY_PROFILES: frozenset[DeploymentProfile] = frozenset(
     {DeploymentProfile.CORE}
+)
+EVERFLOW_ONLY_PROFILES: frozenset[DeploymentProfile] = frozenset(
+    {DeploymentProfile.EVERFLOW}
 )
 
 # ── Batch 1 key names ───────────────────────────────────────────────────────
@@ -145,6 +148,25 @@ APNS_ENV_LOCK_KEYS: tuple[str, ...] = (
     APNS_PRIVATE_KEY_PATH_KEY,
 )
 
+# ── Batch 3 key names (B5: channel bots & runtime toggles, EVERFLOW only) ───
+DALTON_CAP_CHANNEL_GATEWAY_KEY = "DALTON_CAP_CHANNEL_GATEWAY"
+DALTON_CAP_CHANNEL_FEISHU_KEY = "DALTON_CAP_CHANNEL_FEISHU"
+DALTON_CAP_CHANNEL_DISCORD_KEY = "DALTON_CAP_CHANNEL_DISCORD"
+DALTON_CAP_CHANNEL_WEIXIN_KEY = "DALTON_CAP_CHANNEL_WEIXIN"
+DALTON_NOTIFY_VIA_GATEWAY_KEY = "DALTON_NOTIFY_VIA_GATEWAY"
+FEISHU_SEND_CARD_TIMEOUT_S_KEY = "FEISHU_SEND_CARD_TIMEOUT_S"
+DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY = "DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS"
+DALTON_DISCORD_BOT_TOKEN_KEY = "DALTON_DISCORD_BOT_TOKEN"
+DALTON_DISCORD_APPLICATION_ID_KEY = "DALTON_DISCORD_APPLICATION_ID"
+WEB_BASE_URL_KEY = "WEB_BASE_URL"
+DALTON_FEISHU_ENABLED_KEY = "DALTON_FEISHU_ENABLED"
+DALTON_DISCORD_ENABLED_KEY = "DALTON_DISCORD_ENABLED"
+DALTON_WEIXIN_ENABLED_KEY = "DALTON_WEIXIN_ENABLED"
+DALTON_STATUS_FEEDBACK_ENABLED_KEY = "DALTON_STATUS_FEEDBACK_ENABLED"
+DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY = "DALTON_FEISHU_STATUS_FEEDBACK_ENABLED"
+DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY = "DALTON_DISCORD_STATUS_FEEDBACK_ENABLED"
+DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY = "DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED"
+
 # Pure backend-only deployment secrets included in sandbox/log redaction (§2.3, §3.2).
 # FMP_API_KEY is deliberately excluded here so sandbox visibility and value-filtering
 # match current .env behavior; it still uses secret=True for zero-echo admin APIs.
@@ -163,6 +185,7 @@ DEPLOYMENT_SECRET_ENV_NAMES: tuple[str, ...] = (
     E2B_API_KEY,
     PLUGIN_MARKETPLACE_TOKEN_KEY,
     APNS_PRIVATE_KEY_KEY,
+    DALTON_DISCORD_BOT_TOKEN_KEY,
 )
 
 
@@ -215,7 +238,7 @@ CREDENTIAL_GROUP_SPECS: dict[str, CredentialGroupSpec] = {
         group="feishu_app",
         keys=(FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY),
         pair_required=True,
-        vault_fallback=True,
+        vault_fallback=False,
         batch=1,
     ),
     "feishu_event": CredentialGroupSpec(
@@ -315,6 +338,16 @@ CREDENTIAL_GROUP_SPECS: dict[str, CredentialGroupSpec] = {
         vault_fallback=False,
         env_lock_keys=APNS_ENV_LOCK_KEYS,
         batch=2,
+    ),
+    "discord_bot": CredentialGroupSpec(
+        group="discord_bot",
+        keys=(
+            DALTON_DISCORD_BOT_TOKEN_KEY,
+            DALTON_DISCORD_APPLICATION_ID_KEY,
+        ),
+        pair_required=False,
+        vault_fallback=False,
+        batch=3,
     ),
 }
 
@@ -817,11 +850,276 @@ BATCH2_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
     ),
 )
 
+BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
+    # B5: Channel capability tri-state toggles (4 open fields, EVERFLOW only)
+    DaltonDeploymentFieldSpec(
+        name=DALTON_CAP_CHANNEL_GATEWAY_KEY,
+        group="channels",
+        provider="channel_gateway",
+        section="channels",
+        label_zh="消息渠道网关总能力开关",
+        label_en="Channel Gateway Capability",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_CAP_CHANNEL_FEISHU_KEY,
+        group="channels",
+        provider="feishu",
+        section="channels",
+        label_zh="飞书机器人与卡片通知能力开关",
+        label_en="Feishu Channel Capability",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_CAP_CHANNEL_DISCORD_KEY,
+        group="channels",
+        provider="discord",
+        section="channels",
+        label_zh="Discord 机器人频道与私信能力开关",
+        label_en="Discord Channel Capability",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_CAP_CHANNEL_WEIXIN_KEY,
+        group="channels",
+        provider="weixin",
+        section="channels",
+        label_zh="微信机器人能力开关",
+        label_en="Weixin Channel Capability",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=3,
+    ),
+    # B5: Pure backend runtime channel settings (3 open fields, EVERFLOW only)
+    DaltonDeploymentFieldSpec(
+        name=DALTON_NOTIFY_VIA_GATEWAY_KEY,
+        group="channels",
+        provider="channel_gateway",
+        section="channels",
+        label_zh="通知统一经由渠道网关投递",
+        label_en="Deliver Notifications via Channel Gateway",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=FEISHU_SEND_CARD_TIMEOUT_S_KEY,
+        group="channels",
+        provider="feishu",
+        section="channels",
+        label_zh="飞书消息卡片发送超时（秒）",
+        label_en="Feishu Card Send Timeout (seconds)",
+        secret=False,
+        credential_group=None,
+        input_kind="text",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY,
+        group="channels",
+        provider="weixin",
+        section="channels",
+        label_zh="微信同时在线绑定账号上限",
+        label_en="Max Concurrent Weixin Accounts",
+        secret=False,
+        credential_group=None,
+        input_kind="text",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=3,
+    ),
+    # B5: Discord bot credential group (2 open fields, EVERFLOW only)
+    DaltonDeploymentFieldSpec(
+        name=DALTON_DISCORD_BOT_TOKEN_KEY,
+        group="channels",
+        provider="discord",
+        section="channels",
+        label_zh="Discord 机器人令牌（Bot Token）",
+        label_en="Discord Bot Token",
+        secret=True,
+        credential_group="discord_bot",
+        pair_with=DALTON_DISCORD_APPLICATION_ID_KEY,
+        input_kind="secret",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="gateway_hint",
+        test_kind="discord_bot",
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_DISCORD_APPLICATION_ID_KEY,
+        group="channels",
+        provider="discord",
+        section="channels",
+        label_zh="Discord 应用 ID（Application ID，选填）",
+        label_en="Discord Application ID (Optional)",
+        secret=False,
+        credential_group="discord_bot",
+        pair_with=DALTON_DISCORD_BOT_TOKEN_KEY,
+        input_kind="text",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="gateway_hint",
+        test_kind="discord_bot",
+        batch=3,
+    ),
+    # B5: Gateway runtime settings & status feedback switches (8 open fields, EVERFLOW only)
+    DaltonDeploymentFieldSpec(
+        name=WEB_BASE_URL_KEY,
+        group="channels",
+        provider="channel_gateway",
+        section="channels",
+        label_zh="渠道消息卡片前端跳转根地址",
+        label_en="Channel Card Web Base URL",
+        secret=False,
+        credential_group=None,
+        input_kind="url",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="gateway_hint",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_FEISHU_ENABLED_KEY,
+        group="channels",
+        provider="feishu",
+        section="channels",
+        label_zh="网关启用飞书机器人适配器",
+        label_en="Enable Feishu Adapter in Gateway",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="gateway_hint",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_DISCORD_ENABLED_KEY,
+        group="channels",
+        provider="discord",
+        section="channels",
+        label_zh="网关启用 Discord 机器人适配器",
+        label_en="Enable Discord Adapter in Gateway",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="gateway_hint",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_WEIXIN_ENABLED_KEY,
+        group="channels",
+        provider="weixin",
+        section="channels",
+        label_zh="网关启用微信机器人适配器",
+        label_en="Enable Weixin Adapter in Gateway",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="gateway_hint",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_STATUS_FEEDBACK_ENABLED_KEY,
+        group="channels",
+        provider="channel_gateway",
+        section="channels",
+        label_zh="渠道对话进度反馈总开关",
+        label_en="Channel Status Feedback Master Switch",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="gateway_hint",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY,
+        group="channels",
+        provider="feishu",
+        section="channels",
+        label_zh="飞书对话进度反馈子开关",
+        label_en="Feishu Status Feedback",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="gateway_hint",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY,
+        group="channels",
+        provider="discord",
+        section="channels",
+        label_zh="Discord 对话进度反馈子开关",
+        label_en="Discord Status Feedback",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="gateway_hint",
+        test_kind=None,
+        batch=3,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY,
+        group="channels",
+        provider="weixin",
+        section="channels",
+        label_zh="微信对话进度反馈子开关",
+        label_en="Weixin Status Feedback",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=EVERFLOW_ONLY_PROFILES,
+        requires_restart="gateway_hint",
+        test_kind=None,
+        batch=3,
+    ),
+)
+
 # Active field registry tuple; tests may monkeypatch this to register temporary fields
 # (for example, a temporary tri-state boolean field in unit tests).
 _ACTIVE_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
     *BATCH1_FIELD_SPECS,
     *BATCH2_FIELD_SPECS,
+    *BATCH3_FIELD_SPECS,
 )
 
 

@@ -2913,18 +2913,13 @@ class TestDeploymentCredentialsReadContract:
             get_feishu_event_credentials,
             resolve_credential_group,
         )
-        from src.dalton.deployment_credentials import snapshot as snap_mod
         from src.dalton.deployment_credentials.snapshot import build_snapshot, set_active_snapshot
 
-        # Single-sided saved + full Vault pair -> locks to saved, ready=False, never falls back to Vault
+        # Single-sided saved -> locks to saved, ready=False
         set_active_snapshot(
             build_snapshot(
                 2,
                 {"DALTON_FEISHU_APP_ID": "saved-app-only"},
-                feishu_vault_pair={
-                    "DALTON_FEISHU_APP_ID": "vault-app-id",
-                    "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-vault-03",
-                },
             )
         )
         locked = get_credential_group("feishu_app")
@@ -2937,22 +2932,18 @@ class TestDeploymentCredentialsReadContract:
         assert resolved_locked.source == "saved"
         assert resolved_locked.ready is False
 
-        # Neither env nor saved -> Vault fallback (sync reads slot, async resolves live & updates slot)
+        # Neither env nor saved -> unset (Vault fallback removed in Step 3a after d068)
         set_active_snapshot(
             build_snapshot(
                 3,
                 {"DALTON_FEISHU_VERIFICATION_TOKEN": "test-secret-not-real-evt-04"},
-                feishu_vault_pair={
-                    "DALTON_FEISHU_APP_ID": "vault-old-id",
-                    "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-old-05",
-                },
             )
         )
         sync_v = get_credential_group("feishu_app")
-        assert sync_v.source == "vault_readonly"
-        assert sync_v.ready is True
-        assert sync_v.values["DALTON_FEISHU_APP_ID"] == "vault-old-id"
-        assert feishu_app_ready() is True
+        assert sync_v.source == "unset"
+        assert sync_v.ready is False
+        assert dict(sync_v.values) == {}
+        assert feishu_app_ready() is False
 
         # feishu_event is independent and ready with single key
         evt = get_feishu_event_credentials()
@@ -2963,43 +2954,10 @@ class TestDeploymentCredentialsReadContract:
             "DALTON_FEISHU_VERIFICATION_TOKEN": "test-secret-not-real-evt-04",
         }
 
-        # Async resolve_credential_group("feishu_app") queries Vault live and updates active snapshot
-        orig_query_vault = snap_mod.query_feishu_vault_pair_strict
-        monkeypatch.setattr(
-            snap_mod,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                orig_query_vault,
-                return_value=(
-                    {
-                        "DALTON_FEISHU_APP_ID": "vault-new-id",
-                        "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-new-06",
-                    },
-                    False,
-                    None,
-                ),
-            ),
-        )
         live_v = await resolve_credential_group("feishu_app")
-        assert live_v.source == "vault_readonly"
-        assert live_v.ready is True
-        assert live_v.values["DALTON_FEISHU_APP_ID"] == "vault-new-id"
-        assert get_credential_group("feishu_app").values["DALTON_FEISHU_APP_ID"] == "vault-new-id"
-
-        # Vault error maps to source="vault_error", ready=False, empty values
-        monkeypatch.setattr(
-            snap_mod,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                orig_query_vault,
-                return_value=(None, True, None),
-            ),
-        )
-        err_v = await resolve_credential_group("feishu_app")
-        assert err_v.source == "vault_error"
-        assert err_v.ready is False
-        assert dict(err_v.values) == {}
-        assert feishu_app_ready() is False
+        assert live_v.source == "unset"
+        assert live_v.ready is False
+        assert dict(live_v.values) == {}
 
     def test_tristate_explicit_false_overrides_everflow_default_and_legacy_env(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3023,7 +2981,6 @@ class TestDeploymentCredentialsReadContract:
             google_oauth_ready,
             resolve_credential_group,
         )
-        from src.dalton.deployment_credentials import snapshot as snap_mod
         from src.dalton.integrations.constants import (
             FEISHU_INTEGRATION_EVENTS_PATH,
             GOOGLE_OAUTH_CALLBACK_PATH,
@@ -3043,14 +3000,6 @@ class TestDeploymentCredentialsReadContract:
         assert _param_names(build_feishu_integration_events_url) == []
 
         monkeypatch.setenv("PUBLIC_APP_URL", "https://research.example.com")
-        monkeypatch.setattr(
-            snap_mod,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                snap_mod.query_feishu_vault_pair_strict,
-                return_value=(None, False, None),
-            ),
-        )
 
         g_res = get_credential_group(group_name="google_oauth")
         assert g_res.group == "google_oauth"
@@ -3070,350 +3019,6 @@ class TestDeploymentCredentialsReadContract:
             build_feishu_integration_events_url()
             == f"https://research.example.com{FEISHU_INTEGRATION_EVENTS_PATH}"
         )
-
-    @pytest.mark.asyncio
-    async def test_resolve_credential_group_reevaluates_when_snapshot_changes_during_vault_await(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from src.dalton.deployment_credentials import resolve_credential_group
-        from src.dalton.deployment_credentials import snapshot as snap_mod
-        from src.dalton.deployment_credentials.snapshot import (
-            build_snapshot,
-            get_active_snapshot,
-            set_active_snapshot,
-            update_active_snapshot_vault,
-        )
-
-        initial_snap = build_snapshot(3, {}, feishu_vault_pair=None, feishu_vault_error=False)
-        set_active_snapshot(initial_snap)
-
-        async def _swap_snapshot_during_vault_query():
-            # Simulate a concurrent refresh saving feishu_app (revision + 1) while awaiting Vault.
-            set_active_snapshot(
-                build_snapshot(
-                    4,
-                    {
-                        "DALTON_FEISHU_APP_ID": "saved-fresh-app-id",
-                        "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-fresh-07",
-                    },
-                    feishu_vault_pair=None,
-                    feishu_vault_error=False,
-                )
-            )
-            return (
-                {
-                    "DALTON_FEISHU_APP_ID": "vault-stale-app-id",
-                    "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-stale-08",
-                },
-                False,
-                None,
-            )
-
-        monkeypatch.setattr(
-            snap_mod,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                snap_mod.query_feishu_vault_pair_strict,
-                side_effect=_swap_snapshot_during_vault_query,
-            ),
-        )
-
-        res = await resolve_credential_group(group_name="feishu_app")
-        assert res.source == "saved"
-        assert res.revision == 4
-        assert res.ready is True
-        assert res.values["DALTON_FEISHU_APP_ID"] == "saved-fresh-app-id"
-        # New snapshot's Vault slot must remain untouched.
-        current = get_active_snapshot()
-        assert current.revision == 4
-        assert current.feishu_vault_pair is None
-        assert current.feishu_vault_error is False
-        assert (
-            update_active_snapshot_vault(
-                {"DALTON_FEISHU_APP_ID": "late", "DALTON_FEISHU_APP_SECRET": "late-secret"},
-                feishu_vault_error=False,
-                expected=initial_snap,
-            )
-            is None
-        )
-        assert get_active_snapshot() is current
-
-    @pytest.mark.asyncio
-    async def test_resolve_credential_group_concurrent_vault_rotation_returns_new_value_and_rejects_older_slot_write(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from src.dalton.deployment_credentials import (
-            get_credential_group,
-            resolve_credential_group,
-        )
-        from src.dalton.deployment_credentials import snapshot as snap_mod
-        from src.dalton.deployment_credentials.snapshot import (
-            build_snapshot,
-            get_active_snapshot,
-            set_active_snapshot,
-            update_active_snapshot_vault,
-        )
-
-        old_secret = "test-secret-not-real-vault-old-r301"
-        new_secret = "test-secret-not-real-vault-new-r302"
-
-        s0 = build_snapshot(3, {}, feishu_vault_pair=None, feishu_vault_error=False)
-        set_active_snapshot(s0)
-
-        first_entered = asyncio.Event()
-        both_started = asyncio.Event()
-        release_second = asyncio.Event()
-        call_count = 0
-
-        async def _vault_query_sequence():
-            nonlocal call_count
-            call_count += 1
-            idx = call_count
-            if idx == 1:
-                first_entered.set()
-                await both_started.wait()
-                # First request finishes first with pre-rotation secret.
-                return (
-                    {
-                        "DALTON_FEISHU_APP_ID": "cli_vault_old_r3",
-                        "DALTON_FEISHU_APP_SECRET": old_secret,
-                    },
-                    False,
-                    None,
-                )
-            if idx == 2:
-                # Signal that both concurrent requests started from the same snapshot S0.
-                both_started.set()
-                await release_second.wait()
-                # Vault rotated before second request finishes; its initial query sees rotated value.
-                return (
-                    {
-                        "DALTON_FEISHU_APP_ID": "cli_vault_new_r3",
-                        "DALTON_FEISHU_APP_SECRET": new_secret,
-                    },
-                    False,
-                    None,
-                )
-            # Re-query triggered because snapshot changed while second request awaited.
-            return (
-                {
-                    "DALTON_FEISHU_APP_ID": "cli_vault_new_r3",
-                    "DALTON_FEISHU_APP_SECRET": new_secret,
-                },
-                False,
-                None,
-            )
-
-        monkeypatch.setattr(
-            snap_mod,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                snap_mod.query_feishu_vault_pair_strict,
-                side_effect=_vault_query_sequence,
-            ),
-        )
-
-        task_a = asyncio.create_task(resolve_credential_group(group_name="feishu_app"))
-        await first_entered.wait()
-        task_b = asyncio.create_task(resolve_credential_group(group_name="feishu_app"))
-
-        res_a = await task_a
-        assert res_a.source == "vault_readonly"
-        assert res_a.values["DALTON_FEISHU_APP_ID"] == "cli_vault_old_r3"
-        assert res_a.values["DALTON_FEISHU_APP_SECRET"] == old_secret
-        s1 = get_active_snapshot()
-        assert s1.version > s0.version
-
-        # Now let task_b return after snapshot moved to s1.
-        release_second.set()
-        res_b = await task_b
-        assert res_b.source == "vault_readonly"
-        assert res_b.ready is True
-        assert res_b.values["DALTON_FEISHU_APP_ID"] == "cli_vault_new_r3"
-        assert res_b.values["DALTON_FEISHU_APP_SECRET"] == new_secret
-        assert call_count == 3
-
-        # Active snapshot slot now holds the rotated new secret, and older versions cannot overwrite it.
-        s2 = get_active_snapshot()
-        assert s2.version > s1.version
-        active_group = get_credential_group("feishu_app")
-        assert active_group.source == "vault_readonly"
-        assert active_group.values["DALTON_FEISHU_APP_SECRET"] == new_secret
-
-        assert (
-            update_active_snapshot_vault(
-                {
-                    "DALTON_FEISHU_APP_ID": "cli_stale_overwrite",
-                    "DALTON_FEISHU_APP_SECRET": old_secret,
-                },
-                feishu_vault_error=False,
-                expected=s0,
-            )
-            is None
-        )
-        assert (
-            update_active_snapshot_vault(
-                {
-                    "DALTON_FEISHU_APP_ID": "cli_stale_overwrite",
-                    "DALTON_FEISHU_APP_SECRET": old_secret,
-                },
-                feishu_vault_error=False,
-                expected=s1,
-            )
-            is None
-        )
-        assert get_active_snapshot() is s2
-
-        # Same-or-newer snapshot version is accepted.
-        updated_s3 = update_active_snapshot_vault(
-            {
-                "DALTON_FEISHU_APP_ID": "cli_vault_newest_r3",
-                "DALTON_FEISHU_APP_SECRET": new_secret,
-            },
-            feishu_vault_error=False,
-            expected=s2,
-        )
-        assert updated_s3 is not None
-        assert updated_s3.version > s2.version
-        assert get_active_snapshot() is updated_s3
-
-    @pytest.mark.asyncio
-    async def test_resolve_credential_group_second_query_rotation_and_requery_cap_uses_current_snapshot(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        import logging
-
-        from src.dalton.deployment_credentials import resolve_credential_group
-        from src.dalton.deployment_credentials import snapshot as snap_mod
-        from src.dalton.deployment_credentials.snapshot import (
-            build_snapshot,
-            get_active_snapshot,
-            set_active_snapshot,
-        )
-
-        old_secret = "test-secret-not-real-r4-old-0001"
-        rotated_secret = "test-secret-not-real-r4-rot-0002"
-        newest_secret = "test-secret-not-real-r4-new-0003"
-        saved_secret = "test-secret-not-real-r4-sav-0004"
-
-        old_pair = {
-            "DALTON_FEISHU_APP_ID": "cli_r4_old",
-            "DALTON_FEISHU_APP_SECRET": old_secret,
-        }
-        rotated_pair = {
-            "DALTON_FEISHU_APP_ID": "cli_r4_rotated",
-            "DALTON_FEISHU_APP_SECRET": rotated_secret,
-        }
-        newest_pair = {
-            "DALTON_FEISHU_APP_ID": "cli_r4_newest",
-            "DALTON_FEISHU_APP_SECRET": newest_secret,
-        }
-        saved_pair = {
-            "DALTON_FEISHU_APP_ID": "cli_r4_saved",
-            "DALTON_FEISHU_APP_SECRET": saved_secret,
-        }
-        orig_query = snap_mod.query_feishu_vault_pair_strict
-
-        with caplog.at_level(logging.DEBUG):
-            # Case A: Snapshot advances during both query 1 and query 2 (rotation on 2nd query);
-            # query 3 (2nd re-query) succeeds against the rotated snapshot.
-            set_active_snapshot(build_snapshot(10, {}))
-            calls_a = 0
-
-            async def _query_rotates_during_second():
-                nonlocal calls_a
-                calls_a += 1
-                if calls_a == 1:
-                    set_active_snapshot(build_snapshot(11, {}, feishu_vault_pair=old_pair))
-                    return old_pair, False, None
-                if calls_a == 2:
-                    set_active_snapshot(build_snapshot(12, {}, feishu_vault_pair=rotated_pair))
-                    return old_pair, False, None
-                return rotated_pair, False, None
-
-            monkeypatch.setattr(
-                snap_mod,
-                "query_feishu_vault_pair_strict",
-                create_autospec(
-                    orig_query,
-                    side_effect=_query_rotates_during_second,
-                ),
-            )
-            res_a = await resolve_credential_group(group_name="feishu_app")
-            assert calls_a == 3
-            assert res_a.source == "vault_readonly"
-            assert res_a.ready is True
-            assert res_a.revision == 12
-            assert dict(res_a.values) == rotated_pair
-
-            # Case B: Snapshot keeps advancing across all 3 queries (initial + 2 re-queries);
-            # slot write is rejected and result + revision come strictly from the current snapshot.
-            set_active_snapshot(build_snapshot(20, {}))
-            calls_b = 0
-
-            async def _query_always_stale_vs_current():
-                nonlocal calls_b
-                calls_b += 1
-                if calls_b == 1:
-                    set_active_snapshot(build_snapshot(21, {}, feishu_vault_pair=old_pair))
-                elif calls_b == 2:
-                    set_active_snapshot(build_snapshot(22, {}, feishu_vault_pair=rotated_pair))
-                else:
-                    set_active_snapshot(build_snapshot(23, {}, feishu_vault_pair=newest_pair))
-                return old_pair, False, None
-
-            monkeypatch.setattr(
-                snap_mod,
-                "query_feishu_vault_pair_strict",
-                create_autospec(
-                    orig_query,
-                    side_effect=_query_always_stale_vs_current,
-                ),
-            )
-            res_b = await resolve_credential_group(group_name="feishu_app")
-            assert calls_b == 3
-            assert res_b.source == "vault_readonly"
-            assert res_b.ready is True
-            assert res_b.revision == 23
-            assert dict(res_b.values) == newest_pair
-            assert get_active_snapshot().revision == 23
-            assert dict(get_active_snapshot().feishu_vault_pair or {}) == newest_pair
-
-            # Case C: Source switches to saved during the final allowed re-query;
-            # result + revision come strictly from the current saved snapshot.
-            set_active_snapshot(build_snapshot(30, {}))
-            calls_c = 0
-
-            async def _query_switches_to_saved_on_final():
-                nonlocal calls_c
-                calls_c += 1
-                if calls_c == 1:
-                    set_active_snapshot(build_snapshot(31, {}, feishu_vault_pair=old_pair))
-                elif calls_c == 2:
-                    set_active_snapshot(build_snapshot(32, {}, feishu_vault_pair=rotated_pair))
-                else:
-                    set_active_snapshot(build_snapshot(33, saved_pair))
-                return old_pair, False, None
-
-            monkeypatch.setattr(
-                snap_mod,
-                "query_feishu_vault_pair_strict",
-                create_autospec(
-                    orig_query,
-                    side_effect=_query_switches_to_saved_on_final,
-                ),
-            )
-            res_c = await resolve_credential_group(group_name="feishu_app")
-            assert calls_c == 3
-            assert res_c.source == "saved"
-            assert res_c.ready is True
-            assert res_c.revision == 33
-            assert dict(res_c.values) == saved_pair
-
-        for secret in (old_secret, rotated_secret, newest_secret, saved_secret):
-            assert secret not in caplog.text
 
     def test_feishu_event_group_ready_with_at_least_one_valid_key_when_sibling_invalid(
         self,

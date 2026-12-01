@@ -1050,144 +1050,130 @@ def test_dedicated_feishu_vault_credentials_endpoint_and_log_redaction(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Narrow Vault startup endpoint enforces service auth, rejects caller overrides, sets no-store, and never logs secret values."""
+    """Compatibility Feishu startup endpoint enforces service auth, rejects caller overrides, sets no-store, and never logs secret values."""
     import logging
 
-    import src.dalton.services.channel_vault_credentials as vault_creds_mod
+    from src.dalton.deployment_credentials.snapshot import (
+        build_snapshot,
+        reset_active_snapshot_for_test,
+        set_active_snapshot,
+    )
+    from src.server.services.setup_settings import environment as setup_env
 
-    pm_uid = "pm-vault-admin-synth"
     synth_app_id = "cli_synth_vault_app_9001"
     synth_app_secret = "sec_synth_vault_secret_never_logged_9001"
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
-
-    orig_get_secrets = vault_creds_mod.get_user_secrets_decrypted
-    secrets_calls: list[tuple[str, tuple[str, ...]]] = []
-
-    async def _fake_get_secrets_ok(
-        user_id: str,
-        names: Any = None,
-    ) -> dict[str, str]:
-        secrets_calls.append((user_id, tuple(names or ())))
-        return {
-            "DALTON_FEISHU_APP_ID": synth_app_id,
-            "DALTON_FEISHU_APP_SECRET": synth_app_secret,
-            "UNREQUESTED_EXTRA_KEY": "should_never_be_returned",
-        }
-
-    monkeypatch.setattr(
-        vault_creds_mod,
-        "get_user_secrets_decrypted",
-        create_autospec(orig_get_secrets, side_effect=_fake_get_secrets_ok),
-    )
+    monkeypatch.delenv("DALTON_FEISHU_APP_ID", raising=False)
+    monkeypatch.delenv("DALTON_FEISHU_APP_SECRET", raising=False)
+    monkeypatch.setattr(setup_env, "_at_start", {})
+    reset_active_snapshot_for_test()
 
     app = FastAPI()
     app.include_router(dalton_router)
     client = TestClient(app)
     endpoint = "/api/v1/dalton/channels/internal/data-task-notifications/feishu-credentials"
 
-    # 1. Invalid or missing service token -> 401/403
-    assert client.post(endpoint, json={}).status_code in (401, 403)
-    assert (
-        client.post(endpoint, headers={"X-Service-Token": "wrong"}, json={}).status_code
-        in (401, 403)
-    )
+    try:
+        set_active_snapshot(
+            build_snapshot(
+                1,
+                {
+                    "DALTON_FEISHU_APP_ID": synth_app_id,
+                    "DALTON_FEISHU_APP_SECRET": synth_app_secret,
+                    "UNREQUESTED_EXTRA_KEY": "should_never_be_returned",
+                },
+            )
+        )
 
-    # 2. Caller-supplied query params, X-User-Id header, or body fields (`user_id`, `names`) -> rejected without reading Vault
-    assert (
-        client.post(
-            f"{endpoint}?user_id=other_user",
-            headers={"X-Service-Token": SERVICE_TOKEN},
-            json={},
-        ).status_code
-        == 400
-    )
-    assert (
-        client.post(
-            endpoint,
-            headers={"X-Service-Token": SERVICE_TOKEN, "X-User-Id": "other_user"},
-            json={},
-        ).status_code
-        == 400
-    )
-    for bad_body in (
-        {"user_id": "other_user"},
-        {"names": ["DALTON_FEISHU_APP_ID", "OTHER_SECRET"]},
-    ):
+        # 1. Invalid or missing service token -> 401/403
+        assert client.post(endpoint, json={}).status_code in (401, 403)
+        assert (
+            client.post(endpoint, headers={"X-Service-Token": "wrong"}, json={}).status_code
+            in (401, 403)
+        )
+
+        # 2. Caller-supplied query params, X-User-Id header, or body fields (`user_id`, `names`) -> rejected
+        assert (
+            client.post(
+                f"{endpoint}?user_id=other_user",
+                headers={"X-Service-Token": SERVICE_TOKEN},
+                json={},
+            ).status_code
+            == 400
+        )
         assert (
             client.post(
                 endpoint,
-                headers={"X-Service-Token": SERVICE_TOKEN},
-                json=bad_body,
+                headers={"X-Service-Token": SERVICE_TOKEN, "X-User-Id": "other_user"},
+                json={},
             ).status_code
-            == 422
+            == 400
         )
-    assert secrets_calls == []
+        for bad_body in (
+            {"user_id": "other_user"},
+            {"names": ["DALTON_FEISHU_APP_ID", "OTHER_SECRET"]},
+        ):
+            assert (
+                client.post(
+                    endpoint,
+                    headers={"X-Service-Token": SERVICE_TOKEN},
+                    json=bad_body,
+                ).status_code
+                == 422
+            )
 
-    # 3. Valid empty-body request loads strictly the 2 keys for configured primary admin with `Cache-Control: no-store`
-    with caplog.at_level(logging.DEBUG):
-        ok_res = client.post(
-            endpoint,
-            headers={"X-Service-Token": SERVICE_TOKEN},
-            json={},
-        )
-    assert ok_res.status_code == 200
-    assert ok_res.headers.get("cache-control") == "no-store"
-    assert ok_res.json() == {
-        "credentials": {
-            "DALTON_FEISHU_APP_ID": synth_app_id,
-            "DALTON_FEISHU_APP_SECRET": synth_app_secret,
+        # 3. Valid empty-body request returns strictly the 2 keys with `Cache-Control: no-store`
+        with caplog.at_level(logging.DEBUG):
+            ok_res = client.post(
+                endpoint,
+                headers={"X-Service-Token": SERVICE_TOKEN},
+                json={},
+            )
+        assert ok_res.status_code == 200
+        assert ok_res.headers.get("cache-control") == "no-store"
+        assert ok_res.json() == {
+            "credentials": {
+                "DALTON_FEISHU_APP_ID": synth_app_id,
+                "DALTON_FEISHU_APP_SECRET": synth_app_secret,
+            }
         }
-    }
-    assert secrets_calls == [
-        (pm_uid, ("DALTON_FEISHU_APP_ID", "DALTON_FEISHU_APP_SECRET"))
-    ]
-    assert synth_app_secret not in caplog.text
+        assert synth_app_secret not in caplog.text
 
-    # 4. Missing credential returns 503 naming only the missing key, never returning partial values
-    monkeypatch.setattr(
-        vault_creds_mod,
-        "get_user_secrets_decrypted",
-        create_autospec(
-            orig_get_secrets,
-            return_value={"DALTON_FEISHU_APP_ID": synth_app_id},
-        ),
-    )
-    with caplog.at_level(logging.DEBUG):
-        miss_res = client.post(
-            endpoint,
-            headers={"X-Service-Token": SERVICE_TOKEN},
-            json={},
-        )
-    assert miss_res.status_code == 503
-    assert miss_res.headers.get("cache-control") == "no-store"
-    assert miss_res.json()["code"] == "vault_credentials_missing"
-    assert miss_res.json()["missing"] == ["DALTON_FEISHU_APP_SECRET"]
-    assert synth_app_id not in miss_res.text
-    assert synth_app_id not in caplog.text
+        # 4. Missing sibling credential returns 503 naming only the missing key, never returning partial values
+        set_active_snapshot(build_snapshot(2, {"DALTON_FEISHU_APP_ID": synth_app_id}))
+        with caplog.at_level(logging.DEBUG):
+            miss_res = client.post(
+                endpoint,
+                headers={"X-Service-Token": SERVICE_TOKEN},
+                json={},
+            )
+        assert miss_res.status_code == 503
+        assert miss_res.headers.get("cache-control") == "no-store"
+        assert miss_res.json()["code"] == "saved_credentials_missing"
+        assert miss_res.json()["missing"] == ["DALTON_FEISHU_APP_SECRET"]
+        assert synth_app_id not in miss_res.text
+        assert synth_app_id not in caplog.text
 
-    # 5. Vault decryption error whose exception text contains a secret never leaks into HTTP body or logs
-    async def _failing_decrypt(user_id: str, names: Any = None) -> dict[str, str]:
-        _ = (user_id, names)
-        raise RuntimeError(f"pgcrypto failure near {synth_app_secret}")
-
-    monkeypatch.setattr(
-        vault_creds_mod,
-        "get_user_secrets_decrypted",
-        create_autospec(orig_get_secrets, side_effect=_failing_decrypt),
-    )
-    caplog.clear()
-    with caplog.at_level(logging.DEBUG):
-        err_res = client.post(
-            endpoint,
-            headers={"X-Service-Token": SERVICE_TOKEN},
-            json={},
-        )
-    assert err_res.status_code == 503
-    assert err_res.json()["code"] == "vault_unavailable"
-    assert synth_app_secret not in err_res.text
-    assert synth_app_secret not in caplog.text
+        # 5. Unset credentials return 503 vault_credentials_missing (backward-compatible code for legacy gateways)
+        set_active_snapshot(build_snapshot(3, {}))
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG):
+            unset_res = client.post(
+                endpoint,
+                headers={"X-Service-Token": SERVICE_TOKEN},
+                json={},
+            )
+        assert unset_res.status_code == 503
+        assert unset_res.json()["code"] == "vault_credentials_missing"
+        assert unset_res.json()["missing"] == [
+            "DALTON_FEISHU_APP_ID",
+            "DALTON_FEISHU_APP_SECRET",
+        ]
+        assert synth_app_secret not in unset_res.text
+        assert synth_app_secret not in caplog.text
+    finally:
+        reset_active_snapshot_for_test()
 
 
 def test_launchd_template_contains_no_plaintext_feishu_or_service_secrets() -> None:
@@ -1207,7 +1193,7 @@ def test_launchd_template_contains_no_plaintext_feishu_or_service_secrets() -> N
     env_vars = parsed["EnvironmentVariables"]
 
     assert env_vars["GATEWAY_HOST"] == "127.0.0.1"
-    assert env_vars["DALTON_FEISHU_CREDENTIAL_SOURCE"] == "vault"
+    assert env_vars["DALTON_FEISHU_CREDENTIAL_SOURCE"] == "deployment"
     assert env_vars["DALTON_CHANNEL_GATEWAY_ENV_FILE"] == (
         "__HOME__/.config/dalton/channel-gateway.env"
     )
@@ -1216,6 +1202,11 @@ def test_launchd_template_contains_no_plaintext_feishu_or_service_secrets() -> N
         "DALTON_FEISHU_APP_SECRET",
         "DALTON_DISCORD_BOT_TOKEN",
         "INTERNAL_SERVICE_TOKEN",
+        "WEB_BASE_URL",
+        "DALTON_FEISHU_ENABLED",
+        "DALTON_DISCORD_ENABLED",
+        "DALTON_WEIXIN_ENABLED",
+        "DALTON_COLLEAGUE_DISPATCH_ENABLED",
     ):
         assert forbidden_key not in env_vars
 
@@ -5748,7 +5739,6 @@ def test_feishu_credentials_endpoint_live_vault_rotation_and_env_saved_sources(
         reset_active_snapshot_for_test,
         set_active_snapshot,
     )
-    from src.dalton.services import channel_vault_credentials as vault_creds_mod
     from src.server.services.setup_settings import environment as setup_env
     from src.server.services.setup_settings.catalog import key_specs
 
@@ -5772,45 +5762,15 @@ def test_feishu_credentials_endpoint_live_vault_rotation_and_env_saved_sources(
     headers = {"X-Service-Token": SERVICE_TOKEN}
 
     try:
-        # 1. Vault source: stale secret cached in worker snapshot, Vault rotated to new secret ->
-        #    endpoint reads Vault live, returns new secret, and updates worker snapshot slot.
-        old_secret = "test-secret-not-real-vault-old-001"
-        new_secret = "test-secret-not-real-vault-new-002"
-        set_active_snapshot(
-            build_snapshot(
-                2,
-                {},
-                feishu_vault_pair={
-                    "DALTON_FEISHU_APP_ID": "cli_vault_old",
-                    "DALTON_FEISHU_APP_SECRET": old_secret,
-                },
-            )
-        )
-        monkeypatch.setattr(
-            vault_creds_mod,
-            "get_user_secrets_decrypted",
-            create_autospec(
-                vault_creds_mod.get_user_secrets_decrypted,
-                return_value={
-                    "DALTON_FEISHU_APP_ID": "cli_vault_new",
-                    "DALTON_FEISHU_APP_SECRET": new_secret,
-                },
-            ),
-        )
-        res_vault = client.post(endpoint, headers=headers, json={})
-        assert res_vault.status_code == 200
-        assert res_vault.headers.get("cache-control") == "no-store"
-        assert res_vault.json() == {
-            "credentials": {
-                "DALTON_FEISHU_APP_ID": "cli_vault_new",
-                "DALTON_FEISHU_APP_SECRET": new_secret,
-            }
-        }
-        # Worker snapshot Vault slot was updated atomically.
+        # 1. Unset in both env and saved snapshot -> 503 vault_credentials_missing
+        set_active_snapshot(build_snapshot(2, {}))
+        res_unset = client.post(endpoint, headers=headers, json={})
+        assert res_unset.status_code == 503
+        assert res_unset.headers.get("cache-control") == "no-store"
+        assert res_unset.json()["code"] == "vault_credentials_missing"
         slot = get_credential_group("feishu_app")
-        assert slot.source == "vault_readonly"
-        assert slot.values["DALTON_FEISHU_APP_ID"] == "cli_vault_new"
-        assert slot.values["DALTON_FEISHU_APP_SECRET"] == new_secret
+        assert slot.source == "unset"
+        assert slot.ready is False
 
         # 2. Saved source: complete pair returns 200; half pair returns 503 with missing list
         saved_secret = "test-secret-not-real-saved-003"
@@ -5870,11 +5830,11 @@ def test_feishu_credentials_endpoint_live_vault_rotation_and_env_saved_sources(
 
 
 @pytest.mark.asyncio
-async def test_feishu_credentials_endpoint_concurrent_vault_rotation_and_error_code_preserved(
+async def test_feishu_credentials_endpoint_saved_rotation_and_error_code_preserved(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Concurrent /feishu-credentials reads return rotated Vault secrets and preserve exact error codes."""
+    """After d068, /feishu-credentials reads saved/env snapshot atomically and preserves 200/503 contracts."""
     import logging
 
     from src.dalton.deployment_credentials import get_credential_group
@@ -5883,14 +5843,11 @@ async def test_feishu_credentials_endpoint_concurrent_vault_rotation_and_error_c
         reset_active_snapshot_for_test,
         set_active_snapshot,
     )
-    from src.dalton.services import channel_vault_credentials as vault_creds_mod
     from src.server.services.setup_settings import environment as setup_env
     from src.server.services.setup_settings.catalog import key_specs
 
-    pm_uid = "pm-vault-concurrent-r3-001"
     monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "true")
@@ -5908,68 +5865,36 @@ async def test_feishu_credentials_endpoint_concurrent_vault_rotation_and_error_c
     old_secret = "test-secret-not-real-concurrent-old-01"
     new_secret = "test-secret-not-real-concurrent-new-02"
     invalid_secret = "test-secret-not-real bad-space-03"
-    orig_get_secrets = vault_creds_mod.get_user_secrets_decrypted
 
     try:
-        # 1. Two concurrent requests start from the same snapshot; Vault rotates before request 2 finishes.
-        set_active_snapshot(build_snapshot(1, {}))
-        first_entered = asyncio.Event()
-        both_started = asyncio.Event()
-        release_second = asyncio.Event()
-        rot_calls = 0
-
-        async def _get_secrets_rotation(
-            user_id: str, names: Any = None
-        ) -> dict[str, str]:
-            _ = (user_id, names)
-            nonlocal rot_calls
-            rot_calls += 1
-            idx = rot_calls
-            if idx == 1:
-                first_entered.set()
-                await both_started.wait()
-                return {
-                    "DALTON_FEISHU_APP_ID": "cli_old_conc",
-                    "DALTON_FEISHU_APP_SECRET": old_secret,
-                }
-            if idx == 2:
-                both_started.set()
-                await release_second.wait()
-                return {
-                    "DALTON_FEISHU_APP_ID": "cli_new_conc",
-                    "DALTON_FEISHU_APP_SECRET": new_secret,
-                }
-            return {
-                "DALTON_FEISHU_APP_ID": "cli_new_conc",
-                "DALTON_FEISHU_APP_SECRET": new_secret,
-            }
-
-        monkeypatch.setattr(
-            vault_creds_mod,
-            "get_user_secrets_decrypted",
-            create_autospec(
-                orig_get_secrets,
-                side_effect=_get_secrets_rotation,
-            ),
-        )
-
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://testserver",
         ) as async_client:
-            req1 = asyncio.create_task(
-                async_client.post(endpoint, headers=headers, json={})
+            # 1. Saved snapshot rotation reflects atomically on the next read.
+            set_active_snapshot(
+                build_snapshot(
+                    1,
+                    {
+                        "DALTON_FEISHU_APP_ID": "cli_old_conc",
+                        "DALTON_FEISHU_APP_SECRET": old_secret,
+                    },
+                )
             )
-            await first_entered.wait()
-            req2 = asyncio.create_task(
-                async_client.post(endpoint, headers=headers, json={})
-            )
-            res1 = await req1
+            res1 = await async_client.post(endpoint, headers=headers, json={})
             assert res1.status_code == 200
             assert res1.json()["credentials"]["DALTON_FEISHU_APP_SECRET"] == old_secret
 
-            release_second.set()
-            res2 = await req2
+            set_active_snapshot(
+                build_snapshot(
+                    2,
+                    {
+                        "DALTON_FEISHU_APP_ID": "cli_new_conc",
+                        "DALTON_FEISHU_APP_SECRET": new_secret,
+                    },
+                )
+            )
+            res2 = await async_client.post(endpoint, headers=headers, json={})
             assert res2.status_code == 200
             assert res2.json()["credentials"] == {
                 "DALTON_FEISHU_APP_ID": "cli_new_conc",
@@ -5977,93 +5902,24 @@ async def test_feishu_credentials_endpoint_concurrent_vault_rotation_and_error_c
             }
             assert get_credential_group("feishu_app").values["DALTON_FEISHU_APP_SECRET"] == new_secret
 
-            # 2. Two concurrent requests hitting invalid Vault credentials both preserve
-            #    exact `vault_credentials_invalid` (never downgraded to `vault_unavailable`).
-            set_active_snapshot(build_snapshot(2, {}))
-            err_first_entered = asyncio.Event()
-            err_both_started = asyncio.Event()
-            err_release_second = asyncio.Event()
-            err_calls = 0
-
-            async def _get_secrets_invalid(
-                user_id: str, names: Any = None
-            ) -> dict[str, str]:
-                _ = (user_id, names)
-                nonlocal err_calls
-                err_calls += 1
-                idx = err_calls
-                if idx == 1:
-                    err_first_entered.set()
-                    await err_both_started.wait()
-                elif idx == 2:
-                    err_both_started.set()
-                    await err_release_second.wait()
-                return {
-                    "DALTON_FEISHU_APP_ID": "cli_invalid_conc",
-                    "DALTON_FEISHU_APP_SECRET": invalid_secret,
-                }
-
-            monkeypatch.setattr(
-                vault_creds_mod,
-                "get_user_secrets_decrypted",
-                create_autospec(
-                    orig_get_secrets,
-                    side_effect=_get_secrets_invalid,
-                ),
-            )
-
-            with caplog.at_level(logging.DEBUG):
-                err_req1 = asyncio.create_task(
-                    async_client.post(endpoint, headers=headers, json={})
+            # 2. Invalid saved format returns 503 saved_credentials_invalid without echoing secret.
+            set_active_snapshot(
+                build_snapshot(
+                    3,
+                    {
+                        "DALTON_FEISHU_APP_ID": "cli_invalid_conc",
+                        "DALTON_FEISHU_APP_SECRET": invalid_secret,
+                    },
                 )
-                await err_first_entered.wait()
-                err_req2 = asyncio.create_task(
-                    async_client.post(endpoint, headers=headers, json={})
-                )
-                err_res1 = await err_req1
-                err_release_second.set()
-                err_res2 = await err_req2
-
-            for resp in (err_res1, err_res2):
-                assert resp.status_code == 503
-                assert resp.headers.get("cache-control") == "no-store"
-                body = resp.json()
-                assert body["code"] == "vault_credentials_invalid"
-                assert body["missing"] == ["DALTON_FEISHU_APP_SECRET"]
-                assert invalid_secret not in resp.text
-
-            # 3. Even if a background refresh advances the snapshot during both awaits,
-            #    the request preserves its own `vault_credentials_invalid` error code.
-            set_active_snapshot(build_snapshot(3, {}))
-            bg_rev = 3
-
-            async def _get_secrets_invalid_with_bg_swap(
-                user_id: str, names: Any = None
-            ) -> dict[str, str]:
-                _ = (user_id, names)
-                nonlocal bg_rev
-                bg_rev += 1
-                set_active_snapshot(build_snapshot(bg_rev, {}, feishu_vault_error=True))
-                return {
-                    "DALTON_FEISHU_APP_ID": "cli_invalid_bg",
-                    "DALTON_FEISHU_APP_SECRET": invalid_secret,
-                }
-
-            monkeypatch.setattr(
-                vault_creds_mod,
-                "get_user_secrets_decrypted",
-                create_autospec(
-                    orig_get_secrets,
-                    side_effect=_get_secrets_invalid_with_bg_swap,
-                ),
             )
-
             with caplog.at_level(logging.DEBUG):
-                bg_resp = await async_client.post(endpoint, headers=headers, json={})
-            assert bg_resp.status_code == 503
-            assert bg_resp.json()["code"] == "vault_credentials_invalid"
-            assert bg_resp.json()["missing"] == ["DALTON_FEISHU_APP_SECRET"]
-            assert invalid_secret not in bg_resp.text
+                err_res = await async_client.post(endpoint, headers=headers, json={})
+            assert err_res.status_code == 503
+            assert err_res.headers.get("cache-control") == "no-store"
+            body = err_res.json()
+            assert body["code"] == "saved_credentials_invalid"
+            assert body["missing"] == ["DALTON_FEISHU_APP_SECRET"]
+            assert invalid_secret not in err_res.text
             assert old_secret not in caplog.text
             assert new_secret not in caplog.text
             assert invalid_secret not in caplog.text
@@ -6073,144 +5929,65 @@ async def test_feishu_credentials_endpoint_concurrent_vault_rotation_and_error_c
 
 
 @pytest.mark.asyncio
-async def test_feishu_credentials_endpoint_second_query_rotation_returns_new_credentials_and_revision(
+async def test_discord_channel_lookup_reads_from_discord_bot_credential_group(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """When Vault rotates again during the 2nd query, /feishu-credentials returns the new credentials and revision."""
-    import logging
-
-    from src.dalton.deployment_credentials import get_credential_group
+    """Discord channel lookup reads DALTON_DISCORD_BOT_TOKEN via get_credential_group('discord_bot')."""
+    from src.dalton.database import data_task_notifications as dtn_db
+    from src.dalton.deployment_credentials import catalog as dc_catalog
     from src.dalton.deployment_credentials.snapshot import (
         build_snapshot,
         reset_active_snapshot_for_test,
         set_active_snapshot,
     )
-    from src.dalton.services import channel_vault_credentials as vault_creds_mod
     from src.server.services.setup_settings import environment as setup_env
-    from src.server.services.setup_settings.catalog import key_specs
 
-    pm_uid = "pm-vault-second-rot-r4-001"
-    monkeypatch.setenv("DALTON_ENABLED", "1")
-    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
-    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
-    monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "true")
-    monkeypatch.delenv("DALTON_FEISHU_APP_ID", raising=False)
-    monkeypatch.delenv("DALTON_FEISHU_APP_SECRET", raising=False)
-    monkeypatch.setattr(setup_env, "_at_start", None)
-    key_specs.cache_clear()
+    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
+    monkeypatch.delenv("DALTON_DISCORD_BOT_TOKEN", raising=False)
+    monkeypatch.setattr(setup_env, "_at_start", {})
     reset_active_snapshot_for_test()
 
-    app = FastAPI()
-    app.include_router(dalton_router)
-    endpoint = "/api/v1/dalton/channels/internal/data-task-notifications/feishu-credentials"
-    headers = {"X-Service-Token": SERVICE_TOKEN}
+    seen_tokens: list[str] = []
 
-    old_secret = "test-secret-not-real-2ndrot-old-01"
-    rotated_secret = "test-secret-not-real-2ndrot-rot-02"
-    newest_secret = "test-secret-not-real-2ndrot-new-03"
-    old_pair = {
-        "DALTON_FEISHU_APP_ID": "cli_2ndrot_old",
-        "DALTON_FEISHU_APP_SECRET": old_secret,
-    }
-    rotated_pair = {
-        "DALTON_FEISHU_APP_ID": "cli_2ndrot_rotated",
-        "DALTON_FEISHU_APP_SECRET": rotated_secret,
-    }
-    newest_pair = {
-        "DALTON_FEISHU_APP_ID": "cli_2ndrot_newest",
-        "DALTON_FEISHU_APP_SECRET": newest_secret,
-    }
-    orig_get_secrets = vault_creds_mod.get_user_secrets_decrypted
+    def _fake_fetch(channel_id: str, token: str) -> dict[str, Any]:
+        seen_tokens.append(token)
+        return {"id": channel_id, "type": 0, "guild_id": "111222333444555666", "name": "general"}
+
+    monkeypatch.setattr(
+        dtn_db,
+        "_fetch_discord_channel_sync",
+        create_autospec(dtn_db._fetch_discord_channel_sync, side_effect=_fake_fetch),
+    )
 
     try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://testserver",
-        ) as async_client:
-            # 1. Rotation happens during the 2nd Vault query; 3rd query adopts rotated credentials + rev 12.
-            set_active_snapshot(build_snapshot(10, {}))
-            calls_rot2 = 0
+        # 1. Unset -> skips live lookup (returns ok=True, name=None)
+        ok_none, err_none, name_none = await dtn_db.lookup_discord_guild_text_channel(
+            "123456789012345678"
+        )
+        assert (ok_none, err_none, name_none) == (True, None, None)
+        assert seen_tokens == []
 
-            async def _get_secrets_rotates_on_second(
-                user_id: str, names: Any = None
-            ) -> dict[str, str]:
-                _ = (user_id, names)
-                nonlocal calls_rot2
-                calls_rot2 += 1
-                if calls_rot2 == 1:
-                    set_active_snapshot(build_snapshot(11, {}, feishu_vault_pair=old_pair))
-                    return dict(old_pair)
-                if calls_rot2 == 2:
-                    set_active_snapshot(build_snapshot(12, {}, feishu_vault_pair=rotated_pair))
-                    return dict(old_pair)
-                return dict(rotated_pair)
+        # 2. Saved snapshot token -> used for Discord channel lookup
+        set_active_snapshot(
+            build_snapshot(1, {"DALTON_DISCORD_BOT_TOKEN": "saved-discord-token-001"})
+        )
+        ok_saved, err_saved, name_saved = await dtn_db.lookup_discord_guild_text_channel(
+            "123456789012345678"
+        )
+        assert (ok_saved, err_saved, name_saved) == (True, None, "general")
+        assert seen_tokens == ["saved-discord-token-001"]
 
-            monkeypatch.setattr(
-                vault_creds_mod,
-                "get_user_secrets_decrypted",
-                create_autospec(
-                    orig_get_secrets,
-                    side_effect=_get_secrets_rotates_on_second,
-                ),
-            )
-
-            with caplog.at_level(logging.DEBUG):
-                res_rot2 = await async_client.post(endpoint, headers=headers, json={})
-
-            assert res_rot2.status_code == 200
-            assert res_rot2.headers.get("cache-control") == "no-store"
-            assert res_rot2.json()["credentials"] == rotated_pair
-            assert calls_rot2 == 3
-            snap_after_rot2 = get_credential_group("feishu_app")
-            assert snap_after_rot2.revision == 12
-            assert dict(snap_after_rot2.values) == rotated_pair
-
-            # 2. Rotation persists across all 3 queries (initial + 2 re-queries): slot write is rejected
-            #    and endpoint returns the current snapshot's newest credentials + rev 23 instead of stale values.
-            set_active_snapshot(build_snapshot(20, {}))
-            calls_cap = 0
-
-            async def _get_secrets_always_stale(
-                user_id: str, names: Any = None
-            ) -> dict[str, str]:
-                _ = (user_id, names)
-                nonlocal calls_cap
-                calls_cap += 1
-                if calls_cap == 1:
-                    set_active_snapshot(build_snapshot(21, {}, feishu_vault_pair=old_pair))
-                elif calls_cap == 2:
-                    set_active_snapshot(build_snapshot(22, {}, feishu_vault_pair=rotated_pair))
-                else:
-                    set_active_snapshot(build_snapshot(23, {}, feishu_vault_pair=newest_pair))
-                return dict(old_pair)
-
-            monkeypatch.setattr(
-                vault_creds_mod,
-                "get_user_secrets_decrypted",
-                create_autospec(
-                    orig_get_secrets,
-                    side_effect=_get_secrets_always_stale,
-                ),
-            )
-
-            with caplog.at_level(logging.DEBUG):
-                res_cap = await async_client.post(endpoint, headers=headers, json={})
-
-            assert res_cap.status_code == 200
-            assert res_cap.headers.get("cache-control") == "no-store"
-            assert res_cap.json()["credentials"] == newest_pair
-            assert calls_cap == 3
-            snap_after_cap = get_credential_group("feishu_app")
-            assert snap_after_cap.revision == 23
-            assert dict(snap_after_cap.values) == newest_pair
-
-            for secret in (old_secret, rotated_secret, newest_secret):
-                assert secret not in caplog.text
+        # 3. Env token takes precedence over saved snapshot
+        monkeypatch.setattr(
+            setup_env, "_at_start", {"DALTON_DISCORD_BOT_TOKEN": "env-discord-token-002"}
+        )
+        ok_env, err_env, name_env = await dtn_db.lookup_discord_guild_text_channel(
+            "123456789012345678"
+        )
+        assert (ok_env, err_env, name_env) == (True, None, "general")
+        assert seen_tokens == ["saved-discord-token-001", "env-discord-token-002"]
     finally:
         reset_active_snapshot_for_test()
-        key_specs.cache_clear()
+
 
 

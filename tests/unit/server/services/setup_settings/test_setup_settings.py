@@ -607,16 +607,7 @@ class TestDaltonDeploymentSettingsHooks:
     ) -> None:
         from unittest.mock import create_autospec
 
-        from src.dalton.deployment_credentials import get_credential_group, hooks, snapshot, store
-
-        monkeypatch.setattr(
-            snapshot,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                snapshot.query_feishu_vault_pair_strict,
-                return_value=(None, False, None),
-            ),
-        )
+        from src.dalton.deployment_credentials import get_credential_group, hooks, store
 
         # 1. Empty table
         monkeypatch.setattr(
@@ -712,23 +703,14 @@ class TestDaltonDeploymentSettingsHooks:
         assert get_credential_group("feishu_app").ready is False
 
     @pytest.mark.asyncio
-    async def test_strict_admin_db_error_maps_to_vault_error_without_blocking_other_groups(
+    async def test_feishu_app_uses_pure_env_saved_unset_without_vault_lookup(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from unittest.mock import create_autospec
 
-        from src.dalton import access_tiers
         from src.dalton.deployment_credentials import get_credential_group, hooks, store
 
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
-        monkeypatch.setattr(
-            access_tiers,
-            "get_primary_admin_user_id_strict",
-            create_autospec(
-                access_tiers.get_primary_admin_user_id_strict,
-                side_effect=RuntimeError("pg role table unreachable"),
-            ),
-        )
         monkeypatch.setattr(
             hooks,
             "read_settings_snapshot",
@@ -748,7 +730,7 @@ class TestDaltonDeploymentSettingsHooks:
         await apply.refresh()
 
         feishu_res = get_credential_group("feishu_app")
-        assert feishu_res.source == "vault_error"
+        assert feishu_res.source == "unset"
         assert feishu_res.ready is False
         assert feishu_res.values == {}
 
@@ -763,16 +745,8 @@ class TestDaltonDeploymentSettingsHooks:
     ) -> None:
         from unittest.mock import create_autospec
 
-        from src.dalton.deployment_credentials import hooks, snapshot, store
+        from src.dalton.deployment_credentials import hooks, store
 
-        monkeypatch.setattr(
-            snapshot,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                snapshot.query_feishu_vault_pair_strict,
-                return_value=(None, False, None),
-            ),
-        )
         rows = {
             "DALTON_GOOGLE_OAUTH_CLIENT_ID": "retry-g-id",
             "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": "test-secret-not-real-retry-0004",
@@ -897,18 +871,13 @@ class TestDaltonDeploymentSettingsHooks:
 
         from ptc_agent.config.core import MCPConfig, SandboxConfig
         from src.dalton.deployment_credentials import catalog as dc_catalog
-        from src.dalton.deployment_credentials import hooks, snapshot, store
+        from src.dalton.deployment_credentials import hooks, store
 
         monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
         key_specs.cache_clear()
         for k in ("SEC_USER_AGENT", "EDGAR_IDENTITY", "DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT"):
             monkeypatch.delenv(k, raising=False)
         monkeypatch.setattr(environment, "_at_start", {})
-        monkeypatch.setattr(
-            snapshot,
-            "query_feishu_vault_pair_strict",
-            create_autospec(snapshot.query_feishu_vault_pair_strict, return_value=(None, False, None)),
-        )
         monkeypatch.setattr(
             hooks,
             "read_settings_snapshot",

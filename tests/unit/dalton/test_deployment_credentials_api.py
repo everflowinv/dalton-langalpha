@@ -25,7 +25,6 @@ from src.dalton.deployment_credentials import (
     catalog as dc_catalog,
     hooks as dc_hooks,
     probes as dc_probes,
-    router as dc_router,
     snapshot as dc_snapshot,
     store as dc_store,
     worker_status as dc_worker_status,
@@ -353,11 +352,6 @@ class TestAuthMatrix:
     ) -> None:
         fake_db = _FakeEncryptedStore()
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
-        monkeypatch.setattr(
-            dc_router,
-            "preload_feishu_vault_pair",
-            create_autospec(dc_snapshot.preload_feishu_vault_pair, return_value=(None, False)),
-        )
         client = _make_client()
 
         # Local admin -> 200
@@ -414,19 +408,6 @@ class TestReadWriteValidationAndConflicts:
     ) -> None:
         fake_db = _FakeEncryptedStore()
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
-        monkeypatch.setattr(
-            dc_router,
-            "preload_feishu_vault_pair",
-            create_autospec(dc_snapshot.preload_feishu_vault_pair, return_value=(None, False)),
-        )
-        monkeypatch.setattr(
-            dc_store,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                dc_snapshot.query_feishu_vault_pair_strict,
-                return_value=(None, False, None),
-            ),
-        )
         monkeypatch.setattr(
             setup_apply,
             "refresh",
@@ -506,14 +487,6 @@ class TestReadWriteValidationAndConflicts:
     ) -> None:
         fake_db = _FakeEncryptedStore()
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
-        monkeypatch.setattr(
-            dc_store,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                dc_snapshot.query_feishu_vault_pair_strict,
-                return_value=(None, False, None),
-            ),
-        )
         _patch_local_admin(monkeypatch)
         client = _make_client()
 
@@ -769,105 +742,62 @@ class TestReadWriteValidationAndConflicts:
         assert r_env.status_code == 409
         assert r_env.json()["code"] == "env_locked"
 
-        # vault_readonly: GET echoes App ID, hides secret; PUT feishu_app -> 409, PUT feishu_event -> 200
-        vault_pair = {
-            "DALTON_FEISHU_APP_ID": "cli_vault_readonly_id",
-            "DALTON_FEISHU_APP_SECRET": FAKE_FEISHU_SECRET,
-        }
-        monkeypatch.setattr(
-            dc_router,
-            "preload_feishu_vault_pair",
-            create_autospec(dc_snapshot.preload_feishu_vault_pair, return_value=(vault_pair, False)),
-        )
-        monkeypatch.setattr(
-            dc_store,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                dc_snapshot.query_feishu_vault_pair_strict,
-                return_value=(vault_pair, False, None),
-            ),
-        )
-        g_ro = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
-        assert g_ro.status_code == 200
-        _assert_no_secrets_leaked(g_ro.text)
-        ro_fields = {f["name"]: f for f in g_ro.json()["fields"]}
-        assert ro_fields["DALTON_FEISHU_APP_ID"]["source"] == "vault_readonly"
-        assert ro_fields["DALTON_FEISHU_APP_ID"]["readonly"] is True
-        assert ro_fields["DALTON_FEISHU_APP_ID"]["value"] == "cli_vault_readonly_id"
-        assert ro_fields["DALTON_FEISHU_APP_SECRET"]["source"] == "vault_readonly"
-        assert "value" not in ro_fields["DALTON_FEISHU_APP_SECRET"]
+        # Step 3a: feishu_app is unlocked (env > saved > unset) and writable via web UI
+        g_unset = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_unset.status_code == 200
+        _assert_no_secrets_leaked(g_unset.text)
+        unset_fields = {f["name"]: f for f in g_unset.json()["fields"]}
+        assert unset_fields["DALTON_FEISHU_APP_ID"]["source"] == "unset"
+        assert unset_fields["DALTON_FEISHU_APP_ID"]["readonly"] is False
+        assert unset_fields["DALTON_FEISHU_APP_SECRET"]["source"] == "unset"
+        assert "value" not in unset_fields["DALTON_FEISHU_APP_SECRET"]
 
-        r_ro_put = client.put(
+        r_feishu_put = client.put(
             ENDPOINT,
             headers={"Authorization": "Bearer local-jwt"},
             json={
                 "expected_revision": 4,
                 "values": {
-                    "DALTON_FEISHU_APP_ID": "cli_overwrite",
+                    "DALTON_FEISHU_APP_ID": "cli_saved_unlocked",
                     "DALTON_FEISHU_APP_SECRET": FAKE_FEISHU_SECRET,
                 },
             },
         )
-        assert r_ro_put.status_code == 409
-        assert r_ro_put.json()["code"] == "feishu_bot_readonly_in_batch1"
+        assert r_feishu_put.status_code == 200
+        assert r_feishu_put.json()["revision"] == 5
 
-        # feishu_event remains writable under vault_readonly
+        g_saved = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_saved.status_code == 200
+        _assert_no_secrets_leaked(g_saved.text)
+        saved_fields = {f["name"]: f for f in g_saved.json()["fields"]}
+        assert saved_fields["DALTON_FEISHU_APP_ID"]["source"] == "saved"
+        assert saved_fields["DALTON_FEISHU_APP_ID"]["readonly"] is False
+        assert saved_fields["DALTON_FEISHU_APP_ID"]["value"] == "cli_saved_unlocked"
+        assert saved_fields["DALTON_FEISHU_APP_SECRET"]["source"] == "saved"
+        assert "value" not in saved_fields["DALTON_FEISHU_APP_SECRET"]
+
+        # feishu_event remains independently writable
         r_evt = client.put(
             ENDPOINT,
             headers={"Authorization": "Bearer local-jwt"},
             json={
-                "expected_revision": 4,
+                "expected_revision": 5,
                 "values": {"DALTON_FEISHU_VERIFICATION_TOKEN": FAKE_VERIFY_TOKEN},
             },
         )
         assert r_evt.status_code == 200
-        assert r_evt.json()["revision"] == 5
-
-        # vault_error: GET hides App ID (None), PUT feishu_app -> 409, PUT feishu_event -> 200
-        monkeypatch.setattr(
-            dc_router,
-            "preload_feishu_vault_pair",
-            create_autospec(dc_snapshot.preload_feishu_vault_pair, return_value=(None, True)),
-        )
-        monkeypatch.setattr(
-            dc_store,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                dc_snapshot.query_feishu_vault_pair_strict,
-                return_value=(None, True, None),
-            ),
-        )
-        g_err = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
-        assert g_err.status_code == 200
-        err_fields = {f["name"]: f for f in g_err.json()["fields"]}
-        assert err_fields["DALTON_FEISHU_APP_ID"]["source"] == "vault_error"
-        assert err_fields["DALTON_FEISHU_APP_ID"]["readonly"] is True
-        assert err_fields["DALTON_FEISHU_APP_ID"]["value"] is None
-
-        r_err_put = client.put(
-            ENDPOINT,
-            headers={"Authorization": "Bearer local-jwt"},
-            json={
-                "expected_revision": 5,
-                "values": {
-                    "DALTON_FEISHU_APP_ID": "cli_overwrite",
-                    "DALTON_FEISHU_APP_SECRET": FAKE_FEISHU_SECRET,
-                },
-            },
-        )
-        assert r_err_put.status_code == 409
-        assert r_err_put.json()["code"] == "feishu_bot_readonly_in_batch1"
+        assert r_evt.json()["revision"] == 6
 
         r_evt2 = client.put(
             ENDPOINT,
             headers={"Authorization": "Bearer local-jwt"},
             json={
-                "expected_revision": 5,
+                "expected_revision": 6,
                 "values": {"DALTON_FEISHU_ENCRYPT_KEY": FAKE_ENCRYPT_KEY},
             },
         )
         assert r_evt2.status_code == 200
-        assert r_evt2.json()["revision"] == 6
+        assert r_evt2.json()["revision"] == 7
 
     def test_post_commit_refresh_failure_returns_200_pending_apply_and_still_publishes(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -961,27 +891,33 @@ class TestRedirectUriRedactionAndVaultHooks:
         assert "[REDACTED:DALTON_FEISHU_ENCRYPT_KEY]" in redacted_text
         assert "[REDACTED:DALTON_FEISHU_VERIFICATION_TOKEN]" in redacted_text
 
-        # Vault-only Feishu App Secret (Everflow prod fallback) is scrubbed by both redactors
-        vault_only_secret = "test-secret-not-real-vault-only-0010"
+        # Saved snapshot Feishu App Secret & Discord Bot Token are scrubbed by both redactors
+        saved_feishu_secret = "test-secret-not-real-saved-only-0010"
+        saved_discord_token = "test-secret-not-real-discord-tok-0011"
         dc_snapshot.set_active_snapshot(
             dc_snapshot.build_snapshot(
                 2,
-                {},
-                feishu_vault_pair={
-                    "DALTON_FEISHU_APP_ID": "cli_vault_only_id",
-                    "DALTON_FEISHU_APP_SECRET": vault_only_secret,
+                {
+                    "DALTON_FEISHU_APP_ID": "cli_saved_only_id",
+                    "DALTON_FEISHU_APP_SECRET": saved_feishu_secret,
+                    "DALTON_DISCORD_BOT_TOKEN": saved_discord_token,
                 },
             )
         )
-        vault_payload = f"app=cli_vault_only_id sec={vault_only_secret}"
-        redacted_vault_tokens = dalton_settings.redact_managed_tokens(vault_payload)
-        assert vault_only_secret not in redacted_vault_tokens
-        assert "cli_vault_only_id" in redacted_vault_tokens
+        saved_payload = (
+            f"app=cli_saved_only_id sec={saved_feishu_secret} bot={saved_discord_token}"
+        )
+        redacted_saved_tokens = dalton_settings.redact_managed_tokens(saved_payload)
+        assert saved_feishu_secret not in redacted_saved_tokens
+        assert saved_discord_token not in redacted_saved_tokens
+        assert "cli_saved_only_id" in redacted_saved_tokens
 
-        redacted_vault_text = redactor.redact(vault_payload)
-        assert vault_only_secret not in redacted_vault_text
-        assert "[REDACTED:DALTON_FEISHU_APP_SECRET]" in redacted_vault_text
-        assert "cli_vault_only_id" in redacted_vault_text
+        redacted_saved_text = redactor.redact(saved_payload)
+        assert saved_feishu_secret not in redacted_saved_text
+        assert saved_discord_token not in redacted_saved_text
+        assert "[REDACTED:DALTON_FEISHU_APP_SECRET]" in redacted_saved_text
+        assert "[REDACTED:DALTON_DISCORD_BOT_TOKEN]" in redacted_saved_text
+        assert "cli_saved_only_id" in redacted_saved_text
 
     def test_short_vault_secret_excluded_from_managed_tokens_and_sandbox_sanitization(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -1015,9 +951,8 @@ class TestRedirectUriRedactionAndVaultHooks:
         dc_snapshot.set_active_snapshot(
             dc_snapshot.build_snapshot(
                 3,
-                {},
-                feishu_vault_pair={
-                    "DALTON_FEISHU_APP_ID": "cli_short_vault_id",
+                {
+                    "DALTON_FEISHU_APP_ID": "cli_short_saved_id",
                     "DALTON_FEISHU_APP_SECRET": short_vault_secret,
                 },
             )
@@ -1056,15 +991,14 @@ class TestRedirectUriRedactionAndVaultHooks:
         assert sanitized_entry == mcp_entry
         assert unrelated_server.enabled is True
 
-        # Vault secret meeting MIN_REDACT_SECRET_LEN is included and still filtered from sandbox configs.
+        # Saved secret meeting MIN_REDACT_SECRET_LEN is included and still filtered from sandbox configs.
         long_vault_secret = "test-secret-not-real-vault-long-0011"
         assert len(long_vault_secret) >= MIN_REDACT_SECRET_LEN
         dc_snapshot.set_active_snapshot(
             dc_snapshot.build_snapshot(
                 4,
-                {},
-                feishu_vault_pair={
-                    "DALTON_FEISHU_APP_ID": "cli_long_vault_id",
+                {
+                    "DALTON_FEISHU_APP_ID": "cli_long_saved_id",
                     "DALTON_FEISHU_APP_SECRET": long_vault_secret,
                 },
             )
@@ -1525,13 +1459,19 @@ class TestDeploymentCredentialProbes:
         assert resp_bad_target.json()["code"] == "validation_error"
         _assert_no_secrets_leaked(resp_bad_target.text)
 
-    def test_feishu_probe_reads_vault_readonly_and_handles_vault_error(
+    def test_feishu_probe_reads_saved_snapshot_and_returns_incomplete_when_unset(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import httpx
 
         _patch_local_admin(monkeypatch, is_admin=True)
-        fake_store = _FakeEncryptedStore(revision=2, rows={})
+        fake_store = _FakeEncryptedStore(
+            revision=2,
+            rows={
+                "DALTON_FEISHU_APP_ID": "cli_saved_probe_id",
+                "DALTON_FEISHU_APP_SECRET": FAKE_FEISHU_SECRET,
+            },
+        )
         monkeypatch.setattr(
             dc_store,
             "get_db_connection",
@@ -1542,56 +1482,34 @@ class TestDeploymentCredentialProbes:
         )
         client = _make_client()
 
-        # Vault readonly pair -> probes Feishu with Vault credentials
-        monkeypatch.setattr(
-            dc_probes,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                dc_snapshot.query_feishu_vault_pair_strict,
-                return_value=(
-                    {
-                        "DALTON_FEISHU_APP_ID": "cli_vault_probe_id",
-                        "DALTON_FEISHU_APP_SECRET": FAKE_FEISHU_SECRET,
-                    },
-                    False,
-                    None,
-                ),
-            ),
-        )
+        # Saved pair -> probes Feishu with saved credentials
         mock_http = self._patch_probe_client(
             monkeypatch,
             response=httpx.Response(
                 200,
-                json={"code": 0, "tenant_access_token": "t-vault-discard-not-real-0009"},
+                json={"code": 0, "tenant_access_token": "t-saved-discard-not-real-0009"},
             ),
         )
         resp_ok = client.post(f"{ENDPOINT}/test", json={"target": "feishu_app"})
         assert resp_ok.status_code == 200
         assert resp_ok.json()["verdict"] == "valid"
-        assert "t-vault-discard-not-real-0009" not in resp_ok.text
-        assert mock_http.post.call_args.kwargs["json"]["app_id"] == "cli_vault_probe_id"
+        assert "t-saved-discard-not-real-0009" not in resp_ok.text
+        assert mock_http.post.call_args.kwargs["json"]["app_id"] == "cli_saved_probe_id"
         _assert_no_secrets_leaked(resp_ok.text)
 
-        # Vault error -> format_invalid / vault_error without outbound HTTP call
-        monkeypatch.setattr(
-            dc_probes,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                dc_snapshot.query_feishu_vault_pair_strict,
-                return_value=(None, True, None),
-            ),
-        )
+        # Unset -> format_invalid / incomplete_credential_group without outbound HTTP call
+        fake_store.rows.clear()
         mock_http_unused = self._patch_probe_client(
             monkeypatch, response=httpx.Response(200, json={"code": 0})
         )
-        resp_err = client.post(f"{ENDPOINT}/test", json={"target": "feishu_app"})
-        assert resp_err.status_code == 200
-        assert resp_err.json() == {
+        resp_unset = client.post(f"{ENDPOINT}/test", json={"target": "feishu_app"})
+        assert resp_unset.status_code == 200
+        assert resp_unset.json() == {
             "ok": False,
             "network_reachable": False,
             "credentials_valid": None,
             "verdict": "format_invalid",
-            "detail_code": "vault_error",
+            "detail_code": "incomplete_credential_group",
         }
         mock_http_unused.post.assert_not_awaited()
 
@@ -3576,8 +3494,6 @@ class TestBatch2DeploymentCredentials:
         state = dc_hooks.DaltonReadState(
             revision=1,
             rows=dict(fake_store.rows),
-            feishu_vault_pair=None,
-            feishu_vault_error=False,
         )
         asyncio.run(dc_hooks.notify_dalton_refreshed(state, {"BRAND_NAME"}, fake_store.rows))
 
@@ -3981,3 +3897,481 @@ class TestBatch2DeploymentCredentials:
         assert get_after.status_code == 200
         assert get_after.json()["applied_revision"] == 1
         assert get_after.json()["pending_apply"] is False
+
+
+
+class TestBatch3Step3aDeploymentCredentials:
+    """Step 3a contract tests: Batch 3 gate, EVERFLOW profile scope, discord_bot group/probe,
+    channel capability prerequisites, numeric/URL validation, and POST /internal/runtime-credentials."""
+
+    def _patch_probe_client(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        response: Any = None,
+        side_effect: Any = None,
+    ) -> Any:
+        import httpx
+
+        mock_client = create_autospec(httpx.AsyncClient, instance=True)
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = False
+        if side_effect is not None:
+            mock_client.get.side_effect = side_effect
+        else:
+            mock_client.get.return_value = response
+        monkeypatch.setattr(
+            dc_probes,
+            "create_probe_http_client",
+            create_autospec(_ORIG_CREATE_PROBE_HTTP_CLIENT, return_value=mock_client),
+        )
+        return mock_client
+
+    def test_default_max_batch_2_gates_batch3_fields_and_discord_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert dc_catalog.DEFAULT_MAX_BATCH == 2
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        fake_db = _FakeEncryptedStore(revision=0)
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # GET omits all 17 Batch 3 fields while DEFAULT_MAX_BATCH == 2
+        g = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g.status_code == 200
+        names = {f["name"] for f in g.json()["fields"]}
+        assert "DALTON_DISCORD_BOT_TOKEN" not in names
+        assert "DALTON_CAP_CHANNEL_GATEWAY" not in names
+        assert "WEB_BASE_URL" not in names
+
+        # PUT rejects Batch 3 fields as unknown_setting
+        p = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"DALTON_DISCORD_BOT_TOKEN": "test-secret-not-real-disc-0001"},
+            },
+        )
+        assert p.status_code == 422
+        assert p.json()["errors"] == [{"setting_name": "_unknown", "reason": "unknown_setting"}]
+
+        # POST /test rejects target="discord_bot" while DEFAULT_MAX_BATCH == 2
+        t = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "discord_bot",
+                "values": {"DALTON_DISCORD_BOT_TOKEN": "test-secret-not-real-disc-0001"},
+            },
+        )
+        assert t.status_code == 422
+        assert t.json()["errors"] == [{"setting_name": "_unknown", "reason": "unknown_setting"}]
+
+    def test_batch3_everflow_only_profile_gate_and_field_validations(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
+        key_specs.cache_clear()
+        fake_db = _FakeEncryptedStore(revision=0)
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(setup_apply.refresh, return_value={}),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(setup_follow.publish_changed, return_value=None),
+        )
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # Core profile hides all 17 Batch 3 fields even when DEFAULT_MAX_BATCH == 3
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        g_core = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_core.status_code == 200
+        core_names = {f["name"] for f in g_core.json()["fields"]}
+        for spec in dc_catalog.BATCH3_FIELD_SPECS:
+            assert spec.name not in core_names
+
+        # Everflow profile exposes all 17 Batch 3 fields
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        g_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_ef.status_code == 200
+        ef_fields = {f["name"]: f for f in g_ef.json()["fields"]}
+        for spec in dc_catalog.BATCH3_FIELD_SPECS:
+            assert spec.name in ef_fields
+        assert ef_fields["DALTON_STATUS_FEEDBACK_ENABLED"]["effective_value"] is True
+        assert ef_fields["DALTON_FEISHU_ENABLED"]["effective_value"] is False
+
+        # Discord bot token rejects "Bot " prefix and whitespace
+        r_bot_prefix = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"DALTON_DISCORD_BOT_TOKEN": "Bot fake-token-0001"},
+            },
+        )
+        assert r_bot_prefix.status_code == 422
+        assert r_bot_prefix.json()["errors"] == [
+            {"setting_name": "DALTON_DISCORD_BOT_TOKEN", "reason": "invalid_discord_bot_token"}
+        ]
+        assert "fake-token-0001" not in r_bot_prefix.text
+
+        # Application ID without Bot Token -> incomplete_credential_group
+        r_app_only = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"DALTON_DISCORD_APPLICATION_ID": "123456789012345678"},
+            },
+        )
+        assert r_app_only.status_code == 422
+        assert r_app_only.json()["errors"] == [
+            {"setting_name": "DALTON_DISCORD_BOT_TOKEN", "reason": "incomplete_credential_group"}
+        ]
+
+        # Non-snowflake Application ID -> invalid_discord_application_id
+        r_bad_app = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "DALTON_DISCORD_BOT_TOKEN": "discord-raw-token-not-real-0001",
+                    "DALTON_DISCORD_APPLICATION_ID": "not-a-snowflake",
+                },
+            },
+        )
+        assert r_bad_app.status_code == 422
+        assert r_bad_app.json()["errors"] == [
+            {
+                "setting_name": "DALTON_DISCORD_APPLICATION_ID",
+                "reason": "invalid_discord_application_id",
+            }
+        ]
+
+        # Numeric & WEB_BASE_URL validation bounds
+        r_bad_nums = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "FEISHU_SEND_CARD_TIMEOUT_S": "301",
+                    "DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS": "5001",
+                    "WEB_BASE_URL": "https://user:pass@app.example.com",
+                },
+            },
+        )
+        assert r_bad_nums.status_code == 422
+        err_map = {e["setting_name"]: e["reason"] for e in r_bad_nums.json()["errors"]}
+        assert err_map == {
+            "FEISHU_SEND_CARD_TIMEOUT_S": "invalid_number_range",
+            "DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS": "invalid_number_range",
+            "WEB_BASE_URL": "url_contains_userinfo",
+        }
+
+        # Channel capability prerequisites: CHANNEL_FEISHU/DISCORD="true" require gateway + credentials
+        r_no_creds = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "DALTON_CAP_CHANNEL_FEISHU": "true",
+                    "DALTON_CAP_CHANNEL_DISCORD": "true",
+                },
+            },
+        )
+        assert r_no_creds.status_code == 422
+        cred_errs = {e["setting_name"]: e["reason"] for e in r_no_creds.json()["errors"]}
+        assert cred_errs == {
+            "DALTON_CAP_CHANNEL_FEISHU": "channel_credentials_required",
+            "DALTON_CAP_CHANNEL_DISCORD": "channel_credentials_required",
+        }
+
+        r_no_gw = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "DALTON_CAP_CHANNEL_GATEWAY": "false",
+                    "DALTON_CAP_CHANNEL_FEISHU": "true",
+                    "DALTON_CAP_CHANNEL_DISCORD": "true",
+                },
+            },
+        )
+        assert r_no_gw.status_code == 422
+        gw_errs = {e["setting_name"]: e["reason"] for e in r_no_gw.json()["errors"]}
+        assert gw_errs == {
+            "DALTON_CAP_CHANNEL_FEISHU": "prerequisite_capability_disabled",
+            "DALTON_CAP_CHANNEL_DISCORD": "prerequisite_capability_disabled",
+        }
+
+        # Valid combined save succeeds and normalizes WEB_BASE_URL
+        r_ok = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "DALTON_FEISHU_APP_ID": "cli_batch3_ok",
+                    "DALTON_FEISHU_APP_SECRET": FAKE_FEISHU_SECRET,
+                    "DALTON_DISCORD_BOT_TOKEN": "discord-raw-token-not-real-0002",
+                    "DALTON_DISCORD_APPLICATION_ID": "123456789012345678",
+                    "DALTON_CAP_CHANNEL_FEISHU": "true",
+                    "DALTON_CAP_CHANNEL_DISCORD": "true",
+                    "FEISHU_SEND_CARD_TIMEOUT_S": "25.5",
+                    "DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS": "500",
+                    "WEB_BASE_URL": "https://app.example.com/",
+                },
+            },
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["revision"] == 1
+        assert fake_db.rows["WEB_BASE_URL"] == "https://app.example.com"
+        assert "discord-raw-token-not-real-0002" not in r_ok.text
+
+    def test_discord_bot_probe_verdicts_and_app_id_matching(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        key_specs.cache_clear()
+        fake_db = _FakeEncryptedStore(
+            revision=2,
+            rows={
+                "DALTON_DISCORD_BOT_TOKEN": "discord-saved-token-not-real-0003",
+                "DALTON_DISCORD_APPLICATION_ID": "123456789012345678",
+            },
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # 1. 200 matching Application ID -> valid
+        mock_http = self._patch_probe_client(
+            monkeypatch,
+            response=httpx.Response(200, json={"id": "123456789012345678", "name": "Dalton"}),
+        )
+        r_ok = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "discord_bot", "expected_revision": 2},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json() == {
+            "ok": True,
+            "network_reachable": True,
+            "credentials_valid": True,
+            "verdict": "valid",
+            "detail_code": "discord_verified",
+        }
+        assert mock_http.get.call_args.args[0] == dc_probes.DISCORD_OAUTH_APPLICATION_ME_ENDPOINT
+        assert (
+            mock_http.get.call_args.kwargs["headers"]["Authorization"]
+            == "Bot discord-saved-token-not-real-0003"
+        )
+        assert "discord-saved-token-not-real-0003" not in r_ok.text
+
+        # 2. 200 mismatched Application ID -> invalid_credentials / discord_app_id_mismatch
+        self._patch_probe_client(
+            monkeypatch,
+            response=httpx.Response(200, json={"id": "999999999999999999"}),
+        )
+        r_mismatch = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "discord_bot", "expected_revision": 2},
+        )
+        assert r_mismatch.status_code == 200
+        assert r_mismatch.json()["verdict"] == "invalid_credentials"
+        assert r_mismatch.json()["detail_code"] == "discord_app_id_mismatch"
+
+        # 3. 200 without Application ID (cleared in draft) -> valid
+        self._patch_probe_client(
+            monkeypatch,
+            response=httpx.Response(200, json={"id": "999999999999999999"}),
+        )
+        r_no_app = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "discord_bot",
+                "values": {
+                    "DALTON_DISCORD_BOT_TOKEN": "discord-draft-token-not-real-0004",
+                    "DALTON_DISCORD_APPLICATION_ID": None,
+                },
+            },
+        )
+        assert r_no_app.status_code == 200
+        assert r_no_app.json()["verdict"] == "valid"
+
+        # 4. 401 -> invalid_credentials / discord_invalid_token
+        self._patch_probe_client(monkeypatch, response=httpx.Response(401))
+        r_401 = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "discord_bot", "expected_revision": 2},
+        )
+        assert r_401.status_code == 200
+        assert r_401.json()["verdict"] == "invalid_credentials"
+        assert r_401.json()["detail_code"] == "discord_invalid_token"
+
+        # 5. 429 -> rate_limited
+        self._patch_probe_client(monkeypatch, response=httpx.Response(429))
+        r_429 = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "discord_bot", "expected_revision": 2},
+        )
+        assert r_429.status_code == 200
+        assert r_429.json()["verdict"] == "rate_limited"
+
+        # 6. Network timeout -> network_error
+        self._patch_probe_client(monkeypatch, side_effect=httpx.ConnectTimeout("timeout"))
+        r_timeout = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "discord_bot", "expected_revision": 2},
+        )
+        assert r_timeout.status_code == 200
+        assert r_timeout.json()["verdict"] == "network_error"
+        assert r_timeout.json()["detail_code"] == "network_timeout"
+
+        # 7. "Bot " prefix in draft -> format_invalid without outbound request
+        mock_unused = self._patch_probe_client(
+            monkeypatch, response=httpx.Response(200, json={"id": "123456789012345678"})
+        )
+        r_prefix = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "discord_bot",
+                "values": {"DALTON_DISCORD_BOT_TOKEN": "Bot bad-prefix-token"},
+            },
+        )
+        assert r_prefix.status_code == 200
+        assert r_prefix.json()["verdict"] == "format_invalid"
+        assert r_prefix.json()["detail_code"] == "invalid_discord_bot_token"
+        mock_unused.get.assert_not_awaited()
+
+    def test_internal_runtime_credentials_endpoint_auth_and_payload(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.dalton.app.router import router as dalton_router
+
+        svc_token = "test-service-token-runtime-creds-0123456789"
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
+        monkeypatch.setenv("DALTON_ENABLED", "1")
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", svc_token)
+        monkeypatch.setenv("PUBLIC_APP_URL", "https://fallback.example.com/")
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        dc_snapshot.set_active_snapshot(
+            dc_snapshot.build_snapshot(
+                9,
+                {
+                    "DALTON_FEISHU_APP_ID": "cli_rt_9",
+                    "DALTON_FEISHU_APP_SECRET": FAKE_FEISHU_SECRET,
+                    "DALTON_FEISHU_ENABLED": "true",
+                    "DALTON_DISCORD_BOT_TOKEN": "discord-rt-tok-not-real-0009",
+                    "DALTON_DISCORD_APPLICATION_ID": "123456789012345678",
+                    "DALTON_DISCORD_ENABLED": "true",
+                    "DALTON_WEIXIN_ENABLED": "true",
+                    "DALTON_DISCORD_STATUS_FEEDBACK_ENABLED": "false",
+                    "DALTON_COLLEAGUE_DISPATCH_ENABLED": "false",
+                },
+            )
+        )
+
+        app = FastAPI()
+        app.include_router(dalton_router)
+        rt_url = "/api/v1/dalton/channels/internal/runtime-credentials"
+
+        with TestClient(app) as client:
+            # Missing token -> 401
+            assert client.post(rt_url, json={}).status_code == 401
+
+            # Query params rejected -> 400
+            r_qp = client.post(
+                f"{rt_url}?foo=1",
+                headers={"X-Service-Token": svc_token},
+                json={},
+            )
+            assert r_qp.status_code == 400
+            assert r_qp.headers.get("cache-control") == "no-store"
+
+            # X-User-Id rejected -> 400
+            r_uid = client.post(
+                rt_url,
+                headers={"X-Service-Token": svc_token, "X-User-Id": "u-1"},
+                json={},
+            )
+            assert r_uid.status_code == 400
+
+            # Extra body keys rejected -> 422
+            r_extra = client.post(
+                rt_url,
+                headers={"X-Service-Token": svc_token},
+                json={"unexpected": True},
+            )
+            assert r_extra.status_code == 422
+
+            # Valid call -> 200 with Cache-Control: no-store and PUBLIC_APP_URL fallback
+            r_ok = client.post(
+                rt_url,
+                headers={"X-Service-Token": svc_token},
+                json={},
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.headers.get("cache-control") == "no-store"
+            assert r_ok.json() == {
+                "revision": 9,
+                "web_base_url": "https://fallback.example.com",
+                "colleague_dispatch_enabled": False,
+                "status_feedback": {
+                    "enabled": True,
+                    "platforms": {
+                        "feishu": True,
+                        "discord": False,
+                        "weixin": True,
+                    },
+                },
+                "feishu": {
+                    "enabled": True,
+                    "app_id": "cli_rt_9",
+                    "app_secret": FAKE_FEISHU_SECRET,
+                },
+                "discord": {
+                    "enabled": True,
+                    "bot_token": "discord-rt-tok-not-real-0009",
+                    "application_id": "123456789012345678",
+                },
+                "weixin": {
+                    "enabled": True,
+                },
+            }
+
+            # Disabling CHANNEL_DISCORD hides discord secret and forces discord.enabled=False
+            monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "false")
+            r_no_disc = client.post(
+                rt_url,
+                headers={"X-Service-Token": svc_token},
+                json={},
+            )
+            assert r_no_disc.status_code == 200
+            assert r_no_disc.json()["discord"] == {
+                "enabled": False,
+                "bot_token": "",
+                "application_id": "",
+            }
