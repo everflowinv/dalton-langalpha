@@ -233,7 +233,7 @@ export class BoundedHttpClient {
   }
 
   async requestJson(params: {
-    method: "GET" | "POST" | "PATCH";
+    method: "GET" | "POST" | "PATCH" | "DELETE";
     path: string;
     headers: Record<string, string>;
     body?: Record<string, unknown>;

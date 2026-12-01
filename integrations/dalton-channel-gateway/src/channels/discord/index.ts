@@ -11,10 +11,12 @@ import { createSubsystemLogger, type SubsystemLogger } from "../../shared/logger
 import type { SafeFetchOptions } from "../../shared/safe-fetch.js";
 import {
   MAX_ATTACHMENT_BYTES,
+  type InboundAttachmentDescriptor,
   type InboundChannelEvent,
   type NativeAutocompleteResponder,
   type NativeCommandResponder,
   type NativeInteractionEvent,
+  type NativeMessageContextCommandResponder,
 } from "../../types.js";
 import {
   canViewPlatformChat,
@@ -30,8 +32,10 @@ import {
   type DiscordGatewayInfo, type DiscordWebSocketFactory,
 } from "./gateway.js";
 import {
-  downloadDiscordAttachment, isBotMentioned, isDiscordThreadChannelType,
-  parseDiscordInboundMessage, type DiscordChannelContext, type DiscordMessageLike,
+  DISCORD_CHANNEL_TYPES,
+  downloadDiscordAttachment, extractDiscordAttachments, isBotMentioned,
+  isDiscordThreadChannelType, parseDiscordInboundMessage, resolveDiscordMentions,
+  type DiscordChannelContext, type DiscordMessageLike,
 } from "./inbound.js";
 import {
   DiscordInteractionHttpClient,
@@ -42,7 +46,16 @@ import {
   parseDiscordInteractionCreate,
   type ParsedDiscordCommandInteraction,
   type ParsedDiscordComponentInteraction,
+  type ParsedDiscordMessageContextCommandInteraction,
+  type ParsedDiscordModalSubmitInteraction,
 } from "./interactions.js";
+import {
+  canAccessPrivateThreadWithoutMembership,
+  canCreateAndPostPublicThread,
+  canReadDiscordChannelHistory,
+  computeDiscordChannelPermissions,
+  type DiscordRoleLike,
+} from "./permissions.js";
 import { classifyDiscordDeliveryError, DiscordError, DiscordQueueError, RequestClient, type DiscordFetch } from "./rest.js";
 import { createDmChannelId, parseDiscordTarget, sendFileDiscord, sendMessageDiscord } from "./send.js";
 import { ensureThreadUnarchived, getDiscordChannel, type DiscordChannelInfo } from "./threading.js";
@@ -52,6 +65,7 @@ export * from "./gateway.js";
 export * from "./inbound.js";
 export * from "./interaction-response.js";
 export * from "./interactions.js";
+export * from "./permissions.js";
 export * from "./rest.js";
 export * from "./send.js";
 export * from "./threading.js";
@@ -73,7 +87,7 @@ export function resolveDiscordFeedbackTarget(
   channelCache?: ReadonlyMap<string, DiscordChannelContext>,
 ): { channelId: string; messageId: string; shouldSendTyping: boolean } | null {
   const messageId = event.messageId.trim();
-  if (!messageId) return null;
+  if (!messageId || messageId.startsWith("ctx:")) return null;
 
   const rawMessage =
     event.rawPayload &&
@@ -124,6 +138,282 @@ export function resolveDiscordFeedbackTarget(
     messageId,
     shouldSendTyping: event.chatType === "dm" || isThread,
   };
+}
+
+export interface DiscordContextMenuVerifyParams {
+  readonly clickerPlatformUserId: string;
+  readonly botUserId: string;
+  readonly sourceChatType: "dm" | "group";
+  readonly sourceGuildId?: string | null;
+  readonly sourceChannelId: string;
+  readonly targetMessageId: string;
+  readonly deliveryMode: "dm" | "public_thread";
+  readonly destChannelId?: string | null;
+  readonly lockedChatAddress?: string | null;
+}
+
+export type DiscordContextMenuSourceResult =
+  | {
+      readonly ok: true;
+      readonly message: DiscordMessageLike;
+      readonly text: string;
+      readonly attachments: InboundAttachmentDescriptor[];
+      readonly authorName?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly retryable: boolean;
+    };
+
+function isDefiniteContextMenuRestError(err: unknown): boolean {
+  if (err instanceof DiscordError) {
+    return err.status >= 400 && err.status < 500 && err.status !== 429;
+  }
+  if (err instanceof ChannelDeliveryError) {
+    return err.code === "not_allowed" || err.code === "target_not_found";
+  }
+  return false;
+}
+
+/**
+ * Shared live REST verifier & message re-reader for Discord message context menu turns
+ * (used by both first-time Modal submit and startup recovery of pending `ctx:` rows).
+ */
+export async function verifyAndFetchDiscordContextMenuSource(
+  rest: RequestClient,
+  params: DiscordContextMenuVerifyParams,
+): Promise<DiscordContextMenuSourceResult> {
+  const clickerId = params.clickerPlatformUserId.trim();
+  const botId = params.botUserId.trim();
+  const sourceChannelId = params.sourceChannelId.trim();
+  const targetMessageId = params.targetMessageId.trim();
+  const sourceGuildId = params.sourceGuildId?.trim() || "";
+  const destChannelId = params.destChannelId?.trim() || "";
+  const lockedChatAddress = params.lockedChatAddress?.trim() || "";
+
+  if (!clickerId || !sourceChannelId || !targetMessageId) {
+    return { ok: false, reason: "invalid_context_menu_source", retryable: false };
+  }
+
+  try {
+    if (params.sourceChatType === "dm") {
+      if (params.deliveryMode === "public_thread") {
+        return { ok: false, reason: "public_thread_not_allowed", retryable: false };
+      }
+      const dmChannel = await getDiscordChannel(rest, sourceChannelId);
+      const recipients = dmChannel.recipients ?? [];
+      if (
+        dmChannel.type !== DISCORD_CHANNEL_TYPES.DM ||
+        !recipients.some((r) => r.id === clickerId)
+      ) {
+        return { ok: false, reason: "dm_source_not_accessible", retryable: false };
+      }
+    } else {
+      if (!sourceGuildId || !botId) {
+        return { ok: false, reason: "missing_guild_or_bot_identity", retryable: false };
+      }
+
+      const [rawGuild, rawClickerMember, rawBotMember, sourceChannel] = await Promise.all([
+        rest.get(`/guilds/${encodeURIComponent(sourceGuildId)}`),
+        rest.get(`/guilds/${encodeURIComponent(sourceGuildId)}/members/${encodeURIComponent(clickerId)}`),
+        rest.get(`/guilds/${encodeURIComponent(sourceGuildId)}/members/${encodeURIComponent(botId)}`),
+        getDiscordChannel(rest, sourceChannelId),
+      ]);
+
+      if (
+        !rawGuild ||
+        typeof rawGuild !== "object" ||
+        Array.isArray(rawGuild) ||
+        !rawClickerMember ||
+        typeof rawClickerMember !== "object" ||
+        Array.isArray(rawClickerMember) ||
+        !rawBotMember ||
+        typeof rawBotMember !== "object" ||
+        Array.isArray(rawBotMember)
+      ) {
+        return { ok: false, reason: "malformed_guild_or_member_payload", retryable: false };
+      }
+
+      const guildObj = rawGuild as { owner_id?: unknown; roles?: unknown };
+      const guildOwnerId =
+        typeof guildObj.owner_id === "string" && guildObj.owner_id.trim()
+          ? guildObj.owner_id.trim()
+          : null;
+      const guildRoles: DiscordRoleLike[] = [];
+      if (Array.isArray(guildObj.roles)) {
+        for (const r of guildObj.roles) {
+          if (r && typeof r === "object" && !Array.isArray(r)) {
+            const rObj = r as { id?: unknown; permissions?: unknown };
+            if (typeof rObj.id === "string" && rObj.id.trim()) {
+              guildRoles.push({
+                id: rObj.id.trim(),
+                permissions:
+                  typeof rObj.permissions === "string"
+                    ? rObj.permissions
+                    : typeof rObj.permissions === "number"
+                      ? String(rObj.permissions)
+                      : "0",
+              });
+            }
+          }
+        }
+      }
+
+      const extractRoleIds = (memberObj: Record<string, unknown>): string[] =>
+        Array.isArray(memberObj.roles)
+          ? memberObj.roles.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+          : [];
+      const clickerRoles = extractRoleIds(rawClickerMember as Record<string, unknown>);
+      const botRoles = extractRoleIds(rawBotMember as Record<string, unknown>);
+
+      if (sourceChannel.guild_id !== sourceGuildId) {
+        return { ok: false, reason: "source_channel_guild_mismatch", retryable: false };
+      }
+
+      let sourceParentChannel: DiscordChannelInfo | null = null;
+      let effectiveSourceOverwrites = sourceChannel.permission_overwrites ?? [];
+      if (isDiscordThreadChannelType(sourceChannel.type)) {
+        const parentId = sourceChannel.parent_id?.trim() || "";
+        if (!parentId || parentId === sourceChannelId) {
+          return { ok: false, reason: "missing_source_thread_parent", retryable: false };
+        }
+        sourceParentChannel = await getDiscordChannel(rest, parentId);
+        if (sourceParentChannel.guild_id !== sourceGuildId) {
+          return { ok: false, reason: "source_parent_guild_mismatch", retryable: false };
+        }
+        effectiveSourceOverwrites = sourceParentChannel.permission_overwrites ?? [];
+      }
+
+      const clickerSourcePerms = computeDiscordChannelPermissions({
+        guildId: sourceGuildId,
+        guildOwnerId,
+        guildRoles,
+        userId: clickerId,
+        memberRoleIds: clickerRoles,
+        channelOverwrites: effectiveSourceOverwrites,
+      });
+      const botSourcePerms = computeDiscordChannelPermissions({
+        guildId: sourceGuildId,
+        guildOwnerId,
+        guildRoles,
+        userId: botId,
+        memberRoleIds: botRoles,
+        channelOverwrites: effectiveSourceOverwrites,
+      });
+
+      if (!canReadDiscordChannelHistory(clickerSourcePerms)) {
+        return { ok: false, reason: "clicker_missing_source_read_permissions", retryable: false };
+      }
+      if (!canReadDiscordChannelHistory(botSourcePerms)) {
+        return { ok: false, reason: "bot_missing_source_read_permissions", retryable: false };
+      }
+
+      if (
+        sourceChannel.type === DISCORD_CHANNEL_TYPES.PrivateThread &&
+        !canAccessPrivateThreadWithoutMembership({
+          guildOwnerId,
+          userId: clickerId,
+          effectiveParentPermissions: clickerSourcePerms,
+        })
+      ) {
+        const tm = await rest.get(
+          `/channels/${encodeURIComponent(sourceChannelId)}/thread-members/${encodeURIComponent(clickerId)}`,
+        );
+        if (!tm || typeof tm !== "object" || Array.isArray(tm)) {
+          return { ok: false, reason: "clicker_not_private_thread_member", retryable: false };
+        }
+        const tmUserId = (tm as { user_id?: unknown }).user_id;
+        if (typeof tmUserId === "string" && tmUserId.trim() && tmUserId.trim() !== clickerId) {
+          return { ok: false, reason: "clicker_not_private_thread_member", retryable: false };
+        }
+      }
+
+      if (params.deliveryMode === "public_thread") {
+        if (!destChannelId) {
+          return { ok: false, reason: "missing_dest_channel_id", retryable: false };
+        }
+        const expectedAddr = `discord:${sourceGuildId}/${destChannelId}`;
+        if (lockedChatAddress && lockedChatAddress !== expectedAddr) {
+          return { ok: false, reason: "dest_address_mismatch", retryable: false };
+        }
+        const destChannel =
+          destChannelId === sourceChannel.id
+            ? sourceChannel
+            : sourceParentChannel && destChannelId === sourceParentChannel.id
+              ? sourceParentChannel
+              : await getDiscordChannel(rest, destChannelId);
+        if (
+          destChannel.type !== DISCORD_CHANNEL_TYPES.GuildText ||
+          destChannel.guild_id !== sourceGuildId
+        ) {
+          return { ok: false, reason: "dest_channel_not_guild_text", retryable: false };
+        }
+        const destOverwrites = destChannel.permission_overwrites ?? [];
+        const clickerDestPerms = computeDiscordChannelPermissions({
+          guildId: sourceGuildId,
+          guildOwnerId,
+          guildRoles,
+          userId: clickerId,
+          memberRoleIds: clickerRoles,
+          channelOverwrites: destOverwrites,
+        });
+        const botDestPerms = computeDiscordChannelPermissions({
+          guildId: sourceGuildId,
+          guildOwnerId,
+          guildRoles,
+          userId: botId,
+          memberRoleIds: botRoles,
+          channelOverwrites: destOverwrites,
+        });
+        if (!canCreateAndPostPublicThread(clickerDestPerms)) {
+          return { ok: false, reason: "clicker_missing_public_thread_permissions", retryable: false };
+        }
+        if (!canCreateAndPostPublicThread(botDestPerms)) {
+          return { ok: false, reason: "bot_missing_public_thread_permissions", retryable: false };
+        }
+      }
+    }
+
+    const rawMsg = await rest.get(
+      `/channels/${encodeURIComponent(sourceChannelId)}/messages/${encodeURIComponent(targetMessageId)}`,
+    );
+    if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
+      return { ok: false, reason: "source_message_not_found", retryable: false };
+    }
+    const msg = rawMsg as DiscordMessageLike;
+    if (typeof msg.id !== "string" || msg.id.trim() !== targetMessageId) {
+      return { ok: false, reason: "source_message_id_mismatch", retryable: false };
+    }
+    if (typeof msg.channel_id === "string" && msg.channel_id.trim() && msg.channel_id.trim() !== sourceChannelId) {
+      return { ok: false, reason: "source_message_channel_mismatch", retryable: false };
+    }
+    const rawContent = typeof msg.content === "string" ? msg.content : "";
+    const text = resolveDiscordMentions(rawContent, msg, botId || undefined).trim();
+    const attachments = extractDiscordAttachments({
+      ...msg,
+      channel_id: sourceChannelId,
+      id: targetMessageId,
+    });
+    const authorName =
+      (typeof msg.author?.global_name === "string" && msg.author.global_name.trim()) ||
+      (typeof msg.author?.username === "string" && msg.author.username.trim()) ||
+      undefined;
+
+    return {
+      ok: true,
+      message: msg,
+      text,
+      attachments,
+      ...(authorName ? { authorName } : {}),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : String(err),
+      retryable: !isDefiniteContextMenuRestError(err),
+    };
+  }
 }
 
 export interface DiscordChannelAdapterOptions {
@@ -725,6 +1015,239 @@ export class DiscordChannelAdapter implements ChannelAdapter {
       }
       if (!responded) {
         await responder.respondChoices([]);
+      }
+      return;
+    }
+
+    if (initialInteraction.kind === "message_context_command") {
+      // Message context menu (data.type = 3): MUST NOT defer before calling `prepare`,
+      // because Discord forbids opening a MODAL after a DEFERRED_CHANNEL_MESSAGE callback.
+      const contextMenuDeadlineMs = Math.min(
+        receivedAtMs + 2_000,
+        receivedAtMs + this.interactionClient.getInitialCallbackTimeoutMs(),
+      );
+      let responded = false;
+      const responder: NativeMessageContextCommandResponder = {
+        receivedAtMs,
+        deadlineMs: contextMenuDeadlineMs,
+        respondModal: async (modal) => {
+          if (responded) {
+            return { outcome: "acknowledged", status: 204 };
+          }
+          responded = true;
+          return this.interactionClient.respondModal({
+            interactionId: initialInteraction.interactionId,
+            interactionToken: initialInteraction.interactionToken,
+            modal,
+            receivedAtMs,
+          });
+        },
+        respondEphemeralMessage: async (text) => {
+          if (responded) {
+            return { outcome: "acknowledged", status: 204 };
+          }
+          responded = true;
+          return this.interactionClient.respondEphemeralMessage({
+            interactionId: initialInteraction.interactionId,
+            interactionToken: initialInteraction.interactionToken,
+            content: text,
+            receivedAtMs,
+          });
+        },
+      };
+
+      let ctxInteraction: ParsedDiscordMessageContextCommandInteraction = initialInteraction;
+      let parentChannelType: number | undefined;
+      const raceWithDeadline = async <T>(promise: Promise<T>): Promise<T | null> => {
+        const remainingMs = contextMenuDeadlineMs - this.interactionClient.getNow();
+        if (remainingMs <= 0) return null;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<null>((resolve) => {
+              timer = setTimeout(() => resolve(null), remainingMs);
+              (timer as { unref?: () => void }).unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      };
+
+      if (ctxInteraction.needsChannelResolution) {
+        const resolvedCtxChannel = await raceWithDeadline(
+          this.fetchAndCacheInteractionChannel(
+            ctxInteraction.channelId,
+            ctxInteraction.guildId,
+          ),
+        );
+        if (resolvedCtxChannel) {
+          const enriched = await parseDiscordInteractionCreate(data, {
+            verifiedApplicationId: verifiedAppId,
+            botUserId: this.botUserId,
+            resolveChannelInfo: async (id) =>
+              (id === ctxInteraction.channelId ? resolvedCtxChannel : null) ??
+              this.channelCache.get(id) ??
+              null,
+            allowUnresolvedThreadParent: false,
+          });
+          if (enriched.ok && enriched.interaction.kind === "message_context_command") {
+            ctxInteraction = enriched.interaction;
+          }
+        }
+      }
+
+      if (ctxInteraction.isThread && ctxInteraction.parentId && ctxInteraction.guildId) {
+        const cachedParent = this.channelCache.get(ctxInteraction.parentId);
+        if (typeof cachedParent?.type === "number") {
+          parentChannelType = cachedParent.type;
+        } else {
+          const resolvedParent = await raceWithDeadline(
+            this.fetchAndCacheInteractionChannel(
+              ctxInteraction.parentId,
+              ctxInteraction.guildId,
+            ),
+          );
+          if (typeof resolvedParent?.type === "number") {
+            parentChannelType = resolvedParent.type;
+          }
+        }
+      }
+
+      const event: NativeInteractionEvent = {
+        kind: "message_context_command",
+        platform: "discord",
+        interactionId: ctxInteraction.interactionId,
+        applicationId: ctxInteraction.applicationId,
+        commandName: ctxInteraction.commandName,
+        targetMessageId: ctxInteraction.targetMessageId,
+        platformUserId: ctxInteraction.platformUserId,
+        platformUsername: ctxInteraction.platformUsername,
+        chatType: ctxInteraction.chatType,
+        chatAddress: ctxInteraction.chatAddress,
+        chatId: ctxInteraction.chatId,
+        chatName: ctxInteraction.chatName,
+        guildId: ctxInteraction.guildId,
+        channelId: ctxInteraction.channelId,
+        channelType: ctxInteraction.channelType,
+        parentId: ctxInteraction.parentId,
+        parentChannelType,
+        isThread: ctxInteraction.isThread,
+        threadScopeKey: ctxInteraction.threadScopeKey,
+        rawPayload: ctxInteraction.sanitizedRawPayload,
+        responder,
+      };
+
+      try {
+        for (const handler of this.nativeInteractionHandlers) {
+          await handler(event);
+        }
+      } catch (err) {
+        this.logger.error("Discord message context menu interaction handler error", {
+          interactionId: ctxInteraction.interactionId,
+          error: err,
+        });
+      }
+      if (!responded) {
+        await responder.respondEphemeralMessage(
+          "暂时无法打开研判窗口，请稍后重试。",
+        );
+      }
+      return;
+    }
+
+    if (initialInteraction.kind === "modal_submit") {
+      // Modal submit (type = 5): immediately send ephemeral deferred ack (`type = 5, flags = 64`).
+      const ackState = await this.acquireOrSendInitialDefer(
+        initialInteraction.interactionId,
+        initialInteraction.interactionToken,
+        receivedAtMs,
+        "ephemeral_command",
+      );
+
+      let modalInteraction: ParsedDiscordModalSubmitInteraction = initialInteraction;
+      if (modalInteraction.needsChannelResolution) {
+        const resolvedModalChannel = await this.fetchAndCacheInteractionChannel(
+          modalInteraction.channelId,
+          modalInteraction.guildId,
+        );
+        const enriched = await parseDiscordInteractionCreate(data, {
+          verifiedApplicationId: verifiedAppId,
+          botUserId: this.botUserId,
+          resolveChannelInfo: async (id) =>
+            (id === modalInteraction.channelId ? resolvedModalChannel : null) ??
+            this.channelCache.get(id) ??
+            null,
+          allowUnresolvedThreadParent: false,
+        });
+        if (enriched.ok && enriched.interaction.kind === "modal_submit") {
+          modalInteraction = enriched.interaction;
+        }
+      }
+
+      const finalAckState = ackState;
+      const interactionToken = modalInteraction.interactionToken;
+      const responder: NativeCommandResponder = {
+        ackResult: finalAckState.ackResult,
+        receivedAtMs: finalAckState.receivedAtMs,
+        expiresAtMs: finalAckState.expiresAtMs,
+        isExpired: () => this.interactionClient.getNow() >= finalAckState.expiresAtMs,
+        sendPrivateReply: async (text, options) => {
+          if (finalAckState.ackResult.outcome !== "acknowledged") {
+            return {
+              outcome: "failed",
+              reason: `cannot_send_reply_when_ack_${finalAckState.ackResult.outcome}`,
+            };
+          }
+          return this.interactionClient.editOriginalEphemeralResponse({
+            applicationId: verifiedAppId,
+            interactionId: modalInteraction.interactionId,
+            interactionToken,
+            content: text,
+            ...(options?.components !== undefined
+              ? { components: options.components }
+              : {}),
+            expiresAtMs: finalAckState.expiresAtMs,
+          });
+        },
+      };
+
+      const event: NativeInteractionEvent = {
+        kind: "modal_submit",
+        platform: "discord",
+        interactionId: modalInteraction.interactionId,
+        requestKey: modalInteraction.requestKey,
+        applicationId: modalInteraction.applicationId,
+        customId: modalInteraction.customId,
+        draftNonce: modalInteraction.draftNonce,
+        question: modalInteraction.question,
+        deliveryMode: modalInteraction.deliveryMode,
+        platformUserId: modalInteraction.platformUserId,
+        platformUsername: modalInteraction.platformUsername,
+        chatType: modalInteraction.chatType,
+        chatAddress: modalInteraction.chatAddress,
+        chatId: modalInteraction.chatId,
+        chatName: modalInteraction.chatName,
+        guildId: modalInteraction.guildId,
+        channelId: modalInteraction.channelId,
+        parentId: modalInteraction.parentId,
+        isThread: modalInteraction.isThread,
+        threadScopeKey: modalInteraction.threadScopeKey,
+        rawPayload: modalInteraction.sanitizedRawPayload,
+        responder,
+      };
+
+      try {
+        for (const handler of this.nativeInteractionHandlers) {
+          await handler(event);
+        }
+      } catch (err) {
+        this.logger.error("Discord modal submit interaction handler error", {
+          interactionId: modalInteraction.interactionId,
+          customId: modalInteraction.customId,
+          error: err,
+        });
       }
       return;
     }
@@ -1492,6 +2015,37 @@ export class DiscordChannelAdapter implements ChannelAdapter {
       error = err instanceof Error ? err.message : String(err);
     }
     return { chats, complete, error };
+  }
+
+  async verifyAndFetchContextMenuSource(params: {
+    clickerPlatformUserId: string;
+    sourceChatType: "dm" | "group";
+    sourceGuildId?: string | null;
+    sourceChannelId: string;
+    targetMessageId: string;
+    deliveryMode: "dm" | "public_thread";
+    destChannelId?: string | null;
+    lockedChatAddress?: string | null;
+  }): Promise<DiscordContextMenuSourceResult> {
+    const rest = this.getRest();
+    if (!this.botUserId && params.sourceChatType === "group") {
+      try {
+        const me = (await rest.get("/users/@me")) as { id?: string } | undefined;
+        if (typeof me?.id === "string" && me.id.trim()) {
+          this.botUserId = me.id.trim();
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          reason: err instanceof Error ? err.message : String(err),
+          retryable: !isDefiniteContextMenuRestError(err),
+        };
+      }
+    }
+    return verifyAndFetchDiscordContextMenuSource(rest, {
+      ...params,
+      botUserId: this.botUserId ?? "",
+    });
   }
 
   async checkTargetLive(params: {

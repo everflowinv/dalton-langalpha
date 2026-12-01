@@ -8,6 +8,7 @@
  * licensed under the MIT License.
  */
 
+import { truncateUtf16Safe } from "../shared/text.js";
 import {
   type DiscordRegistrationScope,
   type NativeCommandDefinition,
@@ -25,7 +26,9 @@ export const FEISHU_BOT_MENU_CHECK_NOTE =
   "飞书单聊快捷菜单自检：请在飞书开发者后台「机器人 → 自定义菜单」配置事件键 dalton:menu:main、dalton:menu:workspace、dalton:menu:new、dalton:menu:stop，并在「事件与回调」开启长连接事件 application.bot.menu_v6 后发布应用版本。";
 
 export const DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT = 1;
+export const DISCORD_APPLICATION_COMMAND_TYPE_MESSAGE = 3;
 export const DISCORD_COMMAND_OPTION_TYPE_STRING = 3;
+export const DISCORD_CONTEXT_MENU_NAME_MAX_UTF16 = 32;
 export const DISCORD_INTEGRATION_TYPE_GUILD_INSTALL = 0;
 export const DISCORD_INTERACTION_CONTEXT_GUILD = 0;
 export const DISCORD_INTERACTION_CONTEXT_BOT_DM = 1;
@@ -38,6 +41,52 @@ export const DISCORD_GLOBAL_CONTEXTS: readonly number[] = [
   DISCORD_INTERACTION_CONTEXT_GUILD,
   DISCORD_INTERACTION_CONTEXT_BOT_DM,
 ];
+
+export interface DiscordManagedCommandDefinition {
+  readonly name: string;
+  readonly commandType:
+    | typeof DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT
+    | typeof DISCORD_APPLICATION_COMMAND_TYPE_MESSAGE;
+  readonly description: string;
+  readonly options: readonly NativeCommandDefinition["options"][number][];
+}
+
+export function buildDiscordContextMenuCommandName(brandName: string): string {
+  const cleaned = brandName.trim() || "Everflow";
+  const raw = `转入 ${cleaned} 研判`;
+  return truncateUtf16Safe(raw, DISCORD_CONTEXT_MENU_NAME_MAX_UTF16).trim();
+}
+
+export function discordCommandCompositeKey(
+  name: string,
+  commandType: number,
+): string {
+  return `${commandType}:${name}`;
+}
+
+export function buildDiscordManagedCommands(
+  brandName?: string,
+): readonly DiscordManagedCommandDefinition[] {
+  const slashCommands: DiscordManagedCommandDefinition[] =
+    DALTON_NATIVE_COMMANDS.map((cmd) => ({
+      name: cmd.name,
+      commandType: DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT,
+      description: cmd.description,
+      options: cmd.options,
+    }));
+  const contextMenuName = buildDiscordContextMenuCommandName(
+    brandName ?? "Everflow",
+  );
+  return [
+    ...slashCommands,
+    {
+      name: contextMenuName,
+      commandType: DISCORD_APPLICATION_COMMAND_TYPE_MESSAGE,
+      description: "",
+      options: [],
+    },
+  ];
+}
 
 /**
  * Canonical fixed native commands shared across channels.
@@ -446,21 +495,31 @@ function doDiscordOptionsMatch(
 }
 
 export function buildDiscordCreatePayload(
-  spec: NativeCommandDefinition,
+  spec: NativeCommandDefinition | DiscordManagedCommandDefinition,
   scope: DiscordRegistrationScope,
 ): Record<string, unknown> {
+  const commandType =
+    "commandType" in spec
+      ? spec.commandType
+      : DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT;
   const body: Record<string, unknown> = {
     name: validateNativeCommandName(spec.name),
-    type: DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT,
-    description: spec.description,
+    type: commandType,
   };
+
+  if (commandType === DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT) {
+    body.description = spec.description;
+  }
 
   if (scope.kind === "global") {
     body.integration_types = [...DISCORD_GLOBAL_INTEGRATION_TYPES];
     body.contexts = [...DISCORD_GLOBAL_CONTEXTS];
   }
 
-  if (spec.options.length > 0) {
+  if (
+    commandType === DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT &&
+    spec.options.length > 0
+  ) {
     body.options = spec.options.map((opt) => buildDiscordOptionPayload(opt));
   }
 
@@ -469,17 +528,24 @@ export function buildDiscordCreatePayload(
 
 export function diffDiscordApplicationCommand(
   existing: DiscordRemoteApplicationCommand,
-  spec: NativeCommandDefinition,
+  spec: NativeCommandDefinition | DiscordManagedCommandDefinition,
   scope: DiscordRegistrationScope,
 ): {
   needsUpdate: boolean;
   changedFields: string[];
   patchBody?: Record<string, unknown>;
 } {
+  const commandType =
+    "commandType" in spec
+      ? spec.commandType
+      : DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT;
   const changedFields: string[] = [];
   const patchBody: Record<string, unknown> = {};
 
-  if (existing.description !== spec.description) {
+  if (
+    commandType === DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT &&
+    existing.description !== spec.description
+  ) {
     changedFields.push("description");
     patchBody.description = spec.description;
   }
@@ -500,7 +566,10 @@ export function diffDiscordApplicationCommand(
     }
   }
 
-  if (!doDiscordOptionsMatch(existing.options, spec.options)) {
+  if (
+    commandType === DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT &&
+    !doDiscordOptionsMatch(existing.options, spec.options)
+  ) {
     changedFields.push("options");
     if (spec.options.length === 0) {
       patchBody.options = [];

@@ -722,21 +722,25 @@ export function classifyDiscordDeliveryError(
     return new ChannelDeliveryError(`${prefix}: rate limited`, { outcome: "rate_limited", code: "rate_limited" });
   }
   if (err instanceof DiscordError) {
+    const errorDetail =
+      typeof err.discordCode === "number"
+        ? `discord_code:${err.discordCode}`
+        : undefined;
     if (err.status === 429) {
-      return new ChannelDeliveryError(`${prefix}: rate limited`, { outcome: "rate_limited", code: "rate_limited" });
+      return new ChannelDeliveryError(`${prefix}: rate limited`, { outcome: "rate_limited", code: "rate_limited", errorDetail });
     }
     if (err.status === 404 || err.discordCode === 10003 || err.discordCode === 10008 || err.discordCode === 10013) {
-      return new ChannelDeliveryError(`${prefix}: ${err.message}`, { outcome: "failed", code: "target_not_found" });
+      return new ChannelDeliveryError(`${prefix}: ${err.message}`, { outcome: "failed", code: "target_not_found", errorDetail });
     }
-    if (err.status === 401 || err.status === 403 || err.discordCode === 50001 || err.discordCode === 50013) {
-      return new ChannelDeliveryError(`${prefix}: ${err.message}`, { outcome: "failed", code: "not_allowed" });
+    if (err.status === 401 || err.status === 403 || err.discordCode === 50001 || err.discordCode === 50007 || err.discordCode === 50013) {
+      return new ChannelDeliveryError(`${prefix}: ${err.message}`, { outcome: "failed", code: "not_allowed", errorDetail });
     }
     if (err.status >= 500) {
       return new ChannelDeliveryError(`${prefix}: ${err.message}`, {
-        outcome: stage === "send" ? "unknown" : "failed", code: "unavailable",
+        outcome: stage === "send" ? "unknown" : "failed", code: "unavailable", errorDetail,
       });
     }
-    return new ChannelDeliveryError(`${prefix}: ${err.message}`, { outcome: "failed", code: "unavailable" });
+    return new ChannelDeliveryError(`${prefix}: ${err.message}`, { outcome: "failed", code: "unavailable", errorDetail });
   }
   const message = err instanceof Error ? err.message : String(err);
   return new ChannelDeliveryError(`${prefix}: ${redactCredentialString(message)}`, {

@@ -1185,6 +1185,7 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
       ["workspace", "update"],
       ["new", "create"],
       ["stop", "create"],
+      ["转入 Everflow 研判", "create"],
     ]);
     expect(previewRes.preservedCommands).toEqual([
       { name: "help", remoteId: "cmd_legacy_help", commandType: 1 },
@@ -1208,6 +1209,7 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
       "GET /api/v10/oauth2/applications/@me",
       `GET /api/v10/applications/${TEST_DISCORD_APP_ID}/commands?with_localizations=true`,
       `PATCH /api/v10/applications/${TEST_DISCORD_APP_ID}/commands/cmd_chat_ws`,
+      `POST /api/v10/applications/${TEST_DISCORD_APP_ID}/commands`,
       `POST /api/v10/applications/${TEST_DISCORD_APP_ID}/commands`,
       `POST /api/v10/applications/${TEST_DISCORD_APP_ID}/commands`,
     ]);
@@ -1283,6 +1285,7 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
     expect(srv.requests.map((r) => `${r.method} ${r.url}`)).toEqual([
       "GET /api/v10/oauth2/applications/@me",
       `GET /api/v10/applications/${TEST_DISCORD_APP_ID}/guilds/${TEST_GUILD_ID}/commands?with_localizations=true`,
+      `POST /api/v10/applications/${TEST_DISCORD_APP_ID}/guilds/${TEST_GUILD_ID}/commands`,
       `POST /api/v10/applications/${TEST_DISCORD_APP_ID}/guilds/${TEST_GUILD_ID}/commands`,
       `POST /api/v10/applications/${TEST_DISCORD_APP_ID}/guilds/${TEST_GUILD_ID}/commands`,
       `POST /api/v10/applications/${TEST_DISCORD_APP_ID}/guilds/${TEST_GUILD_ID}/commands`,
@@ -1434,6 +1437,13 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
         integration_types: [0],
         contexts: [0, 1],
       },
+      {
+        id: "cmd_ctx",
+        type: 3,
+        name: "转入 Everflow 研判",
+        integration_types: [0],
+        contexts: [0, 1],
+      },
     ];
 
     let patchCalls = 0;
@@ -1467,6 +1477,7 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
     expect(patchCalls).toBe(1);
     expect(res.outcomes?.[0]).toEqual({
       name: "main",
+      commandType: 1,
       status: "updated",
       remoteId: "cmd_m",
       changedFields: ["description"],
@@ -1535,6 +1546,7 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
       ["workspace", "skipped"],
       ["new", "skipped"],
       ["stop", "skipped"],
+      ["转入 Everflow 研判", "skipped"],
     ]);
   });
 
@@ -1847,6 +1859,13 @@ describe("Localization query preservation, PATCH verification, partial-apply out
         integration_types: [0],
         contexts: [0, 1],
       },
+      {
+        id: "g_ctx",
+        type: 3,
+        name: "转入 Everflow 研判",
+        integration_types: [0],
+        contexts: [0, 1],
+      },
     ];
     const guildPage1: Array<Record<string, unknown>> = [
       {
@@ -1873,6 +1892,11 @@ describe("Localization query preservation, PATCH verification, partial-apply out
         type: 1,
         name: "stop",
         description: "停止当前任务",
+      },
+      {
+        id: "guild_ctx",
+        type: 3,
+        name: "转入 Everflow 研判",
       },
     ];
 
@@ -2051,6 +2075,13 @@ describe("Localization query preservation, PATCH verification, partial-apply out
         integration_types: [0],
         contexts: [0, 1],
       },
+      {
+        id: "dc_ctx",
+        type: 3,
+        name: "转入 Everflow 研判",
+        integration_types: [0],
+        contexts: [0, 1],
+      },
     ];
     let discordStore = makeDiscordStore();
 
@@ -2115,6 +2146,7 @@ describe("Localization query preservation, PATCH verification, partial-apply out
     expect(confirmedEmptyPatch.ok).toBe(true);
     expect(confirmedEmptyPatch.outcomes?.[0]).toEqual({
       name: "main",
+      commandType: 1,
       status: "updated",
       remoteId: "dc_m",
       changedFields: ["description"],
@@ -2643,7 +2675,7 @@ describe("Localization query preservation, PATCH verification, partial-apply out
       };
       expect(parsedChildJson.ok).toBe(true);
       expect(parsedChildJson.status).toBe("applied");
-      expect(parsedChildJson.outcomes).toHaveLength(4);
+      expect(parsedChildJson.outcomes).toHaveLength(5);
       expect(childApply.stderr).toContain("[native-commands/discord]");
       expect(childApply.stderr).not.toContain(TEST_DISCORD_BOT_TOKEN);
       expect(childApply.stdout).not.toContain("[native-commands");
@@ -3373,6 +3405,7 @@ describe("Structured result sanitization, JSON integrity, and dynamic token scru
       ["workspace", "id_ws_[REDACTED]"],
       ["new", "id_new_[REDACTED]"],
       ["stop", "id_stop_[REDACTED]"],
+      ["转入 Everflow 研判", "id_转入 Everflow 研判_[REDACTED]"],
     ]);
   });
 

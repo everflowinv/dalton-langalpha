@@ -669,7 +669,7 @@ export async function syncFeishuNativeCommands(
 
         const confirmedId = verifyFeishuWriteResponsePayload({
           body,
-          action: item.action,
+          action: item.action === "create" ? "create" : "update",
           expectedRemoteId: item.remoteId,
           spec,
         });
@@ -745,7 +745,7 @@ export async function syncFeishuNativeCommands(
         try {
           const freshItems = await listAllRemoteCommands();
           const freshIndexed = indexRemoteFeishuCommands(freshItems, redact);
-          const freshMatch = freshIndexed.matchedByName.get(item.name);
+          const freshMatch = freshIndexed.matchedByName.get(spec.name);
           if (freshMatch) {
             const postDiff = diffFeishuSlashCommand(freshMatch.raw, spec);
             if (!postDiff.needsUpdate) {

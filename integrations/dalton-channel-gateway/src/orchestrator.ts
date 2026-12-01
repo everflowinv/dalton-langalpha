@@ -34,6 +34,7 @@ import {
 } from "./backend-client.js";
 import type { ChannelAdapter } from "./channels/adapter.js";
 import {
+  buildDiscordContextMenuModalPayload,
   buildDiscordWorkspaceSelectComponents,
   DISCORD_WORKSPACE_SELECT_CUSTOM_ID,
   DISCORD_WORKSPACE_SELECT_HOME_VALUE,
@@ -116,6 +117,8 @@ import {
   type NativeCommandResponder,
   type NativeComponentInteractionEvent,
   type NativeInteractionEvent,
+  type NativeMessageContextCommandInteractionEvent,
+  type NativeModalSubmitInteractionEvent,
   type OneTimeWeixinReplyEnvelope,
   type PendingInterruptState,
   PUBLIC_LIVE_STATUSES,
@@ -420,6 +423,14 @@ export class ChannelGatewayOrchestrator {
   >();
   private static readonly MAX_SETTLED_DELIVERABLE_KEYS = 2_000;
   private readonly deliveredPersonalFirstTouchThreads = new Set<string>();
+  private readonly contextMenuResponders = new Map<
+    string,
+    {
+      responder: NativeCommandResponder;
+      deliveryMode: "dm" | "public_thread";
+      webThreadNotified: boolean;
+    }
+  >();
   private readonly logger = createSubsystemLogger("orchestrator");
   private readonly activeInboundUploadControllers = new Map<
     AbortController,
@@ -923,7 +934,9 @@ export class ChannelGatewayOrchestrator {
       resolved.existing_status === "dispatched" ||
       resolved.existing_status === "streaming" ||
       resolved.existing_status === "steered" ||
-      resolved.existing_status === "pending_resubmit"
+      resolved.existing_status === "pending_resubmit" ||
+      (resolved.existing_status === "accepted" &&
+        Boolean(resolved.thread_id && resolved.run_id))
     ) {
       await this.recoverSingleInboundRow({
         platform: event.platform,
@@ -1009,6 +1022,22 @@ export class ChannelGatewayOrchestrator {
         "无法读取这条语音消息的文字内容（当前未包含语音转写）。请在微信中开启语音转文字后重试，或直接发送文字消息。",
       );
       return;
+    }
+
+    // Step 2b-ctx: Discord message context menu live permission verification & message re-read
+    // (shared between first Modal submit and startup recovery of pending `ctx:` rows).
+    if (
+      event.platform === "discord" &&
+      event.messageId.startsWith("ctx:") &&
+      resolved.raw_payload?.kind === "discord_context_menu"
+    ) {
+      const preparedOk = await this.prepareContextMenuInboundTurn(
+        event,
+        resolved,
+      );
+      if (!preparedOk) {
+        return;
+      }
     }
 
     // Step 2c: Start best-effort processing status feedback (non-blocking, in-memory only).
@@ -1727,7 +1756,323 @@ export class ChannelGatewayOrchestrator {
       await this.handleNativeComponentInteraction(event);
       return;
     }
+    if (event.kind === "message_context_command") {
+      await this.handleNativeMessageContextCommandInteraction(event);
+      return;
+    }
+    if (event.kind === "modal_submit") {
+      await this.handleNativeModalSubmitInteraction(event);
+      return;
+    }
     await this.handleNativeCommandInteraction(event);
+  }
+
+  private buildPublicThreadDeepLink(threadId: string | null | undefined): string {
+    const cleanWebBase = this.webBaseUrl.trim().replace(/\/+$/, "");
+    const cleanTid = (threadId ?? "").trim();
+    if (
+      !cleanWebBase ||
+      !cleanTid ||
+      !/^https?:\/\//i.test(cleanWebBase) ||
+      /^https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|\[::1\]|0\.0\.0\.0)(?:[:/]|$)/i.test(
+        cleanWebBase,
+      )
+    ) {
+      return "";
+    }
+    return `${cleanWebBase}/chat/t/${encodeURIComponent(cleanTid)}`;
+  }
+
+  private formatContextMenuDenyMessage(denyReason: string | null | undefined): string {
+    switch (denyReason) {
+      case "not_linked":
+        return notLinkedBindHelp(this.webBaseUrl, "discord");
+      case "external_member_group_forbidden":
+        return "外部成员请通过机器人私聊使用此功能。";
+      case "context_menu_disabled":
+        return "当前未启用右键研判功能，请直接向机器人发送消息或前往网页端使用。";
+      case "draft_expired":
+        return "研判窗口已过期（超过 15 分钟），请重新右键原消息发起研判。";
+      case "draft_already_consumed":
+        return "该研判请求已提交，请勿重复提交。";
+      case "clicker_mismatch":
+        return "只有发起该操作的本人可以提交此研判请求。";
+      case "public_thread_not_allowed":
+        return "当前频道不支持公开建帖，请重新操作并选择「发到我的机器人私聊」。";
+      default:
+        return "暂时无法处理此研判请求，请确认原消息仍可访问后重新操作。";
+    }
+  }
+
+  private async handleNativeMessageContextCommandInteraction(
+    event: NativeMessageContextCommandInteractionEvent,
+  ): Promise<void> {
+    const remainingMs = Math.min(
+      2_000,
+      Math.max(50, event.responder.deadlineMs - this.nowFn()),
+    );
+    if (!this.backend.prepareDiscordContextMenuDraft) {
+      await event.responder.respondEphemeralMessage(
+        "当前未启用右键研判功能，请直接向机器人发送消息或前往网页端使用。",
+      );
+      return;
+    }
+    try {
+      const prep = await this.backend.prepareDiscordContextMenuDraft(
+        {
+          clicker_platform_user_id: event.platformUserId,
+          source_chat_type: event.chatType,
+          source_chat_address: event.chatAddress,
+          source_guild_id: event.guildId ?? null,
+          source_channel_id: event.channelId,
+          source_channel_type: event.channelType ?? null,
+          source_parent_channel_id: event.parentId ?? null,
+          source_parent_channel_type: event.parentChannelType ?? null,
+          target_message_id: event.targetMessageId,
+        },
+        { timeoutMs: remainingMs },
+      );
+      if (!prep.ok || !prep.draft_nonce) {
+        await event.responder.respondEphemeralMessage(
+          this.formatContextMenuDenyMessage(prep.deny_reason),
+        );
+        return;
+      }
+      const modal = buildDiscordContextMenuModalPayload({
+        draftNonce: prep.draft_nonce,
+        brandName: (prep.brand_name ?? "").trim() || "Everflow",
+        allowPublicThread: Boolean(prep.allow_public_thread),
+      });
+      await event.responder.respondModal(modal);
+    } catch (err) {
+      this.logger.warn("Discord context menu prepare failed", {
+        interactionId: event.interactionId,
+        error: extractSafeLogErrorFields(err),
+      });
+      await event.responder.respondEphemeralMessage(
+        "暂时无法打开研判窗口，请稍后重试。",
+      );
+    }
+  }
+
+  private async handleNativeModalSubmitInteraction(
+    event: NativeModalSubmitInteractionEvent,
+  ): Promise<void> {
+    if (event.responder.ackResult.outcome !== "acknowledged") {
+      return;
+    }
+    if (!this.backend.consumeDiscordContextMenuDraft) {
+      await event.responder.sendPrivateReply(
+        "当前未启用右键研判功能。",
+      );
+      return;
+    }
+    let consumed;
+    try {
+      consumed = await this.backend.consumeDiscordContextMenuDraft({
+        draft_nonce: event.draftNonce,
+        clicker_platform_user_id: event.platformUserId,
+        delivery_mode: event.deliveryMode,
+        question: event.question,
+      });
+    } catch (err) {
+      this.logger.warn("Discord context menu consume failed", {
+        interactionId: event.interactionId,
+        error: extractSafeLogErrorFields(err),
+      });
+      await event.responder.sendPrivateReply(
+        "提交研判请求失败，请稍后重试。",
+      );
+      return;
+    }
+
+    if (
+      !consumed.ok ||
+      !consumed.inbound_message_id ||
+      !consumed.dalton_user_id ||
+      !consumed.request_key ||
+      !consumed.workspace_id ||
+      !consumed.chat_address ||
+      !consumed.thread_scope_key
+    ) {
+      await event.responder.sendPrivateReply(
+        this.formatContextMenuDenyMessage(consumed.deny_reason),
+      );
+      return;
+    }
+
+    const inboundMessageId = consumed.inbound_message_id;
+    const deliveryMode = consumed.delivery_mode ?? event.deliveryMode;
+    const generation = consumed.generation ?? consumed.session_generation ?? 1;
+    const rawPayload: Record<string, unknown> = {
+      kind: "discord_context_menu",
+      platform_user_id: event.platformUserId,
+      generation,
+      delivery_mode: deliveryMode,
+      source_chat_type: consumed.source_chat_type ?? event.chatType,
+      source_chat_address: consumed.source_chat_address ?? event.chatAddress,
+      source_guild_id: consumed.source_guild_id ?? event.guildId ?? null,
+      source_channel_id: consumed.source_channel_id ?? event.channelId,
+      source_channel_type: consumed.source_channel_type ?? null,
+      source_parent_channel_id:
+        consumed.source_parent_channel_id ?? event.parentId ?? null,
+      dest_channel_id: consumed.dest_channel_id ?? null,
+      target_message_id: consumed.target_message_id ?? "",
+      question: consumed.question ?? event.question,
+    };
+
+    const syntheticEvent: InboundChannelEvent = {
+      platform: "discord",
+      platformUserId: event.platformUserId,
+      platformUsername: event.platformUsername,
+      chatType: consumed.chat_type ?? (deliveryMode === "public_thread" ? "group" : "dm"),
+      chatAddress: consumed.chat_address,
+      chatId:
+        deliveryMode === "public_thread" && consumed.source_guild_id && consumed.dest_channel_id
+          ? `${consumed.source_guild_id}/${consumed.dest_channel_id}`
+          : "@me",
+      threadScopeKey: consumed.thread_scope_key,
+      messageId: inboundMessageId,
+      text: "",
+      isGroupTrigger: deliveryMode === "public_thread" ? true : undefined,
+      rawPayload,
+    };
+
+    const syntheticResolved: I1RegisterAndResolveResponse = {
+      existing_status: null,
+      linked: true,
+      allowed: true,
+      dalton_user_id: consumed.dalton_user_id,
+      user_tier: consumed.user_tier ?? null,
+      request_key: consumed.request_key,
+      retry_request_key: null,
+      resubmitted_request_key: null,
+      steered_into_run_id: null,
+      thread_id: null,
+      run_id: null,
+      turn_index: null,
+      workspace_id: consumed.workspace_id,
+      workspace_status: consumed.workspace_status ?? null,
+      workspace_owner_id: consumed.workspace_owner_id ?? null,
+      external_thread_id: consumed.external_thread_id ?? null,
+      generation,
+      fallback_pending: false,
+      sent_to_current_count: 0,
+      uploaded_attachments: [],
+      raw_payload: rawPayload,
+      pending_interrupt: null,
+    };
+
+    this.contextMenuResponders.set(inboundMessageId, {
+      responder: event.responder,
+      deliveryMode,
+      webThreadNotified: false,
+    });
+    try {
+      await this.executeRegisteredInboundTurn(syntheticEvent, syntheticResolved);
+    } finally {
+      this.contextMenuResponders.delete(inboundMessageId);
+    }
+  }
+
+  /**
+   * Shared live REST permission verifier and source message re-reader for Discord
+   * context menu turns (invoked on both first submission and startup recovery).
+   */
+  private async prepareContextMenuInboundTurn(
+    event: InboundChannelEvent,
+    resolved: I1RegisterAndResolveResponse,
+  ): Promise<boolean> {
+    const adapter = this.adapters.get("discord");
+    const raw = resolved.raw_payload ?? event.rawPayload ?? {};
+    const sourceChatType =
+      raw.source_chat_type === "group" ? "group" : "dm";
+    const sourceGuildId =
+      typeof raw.source_guild_id === "string" && raw.source_guild_id.trim()
+        ? raw.source_guild_id.trim()
+        : null;
+    const sourceChannelId =
+      typeof raw.source_channel_id === "string" ? raw.source_channel_id.trim() : "";
+    const targetMessageId =
+      typeof raw.target_message_id === "string" ? raw.target_message_id.trim() : "";
+    const deliveryMode =
+      raw.delivery_mode === "public_thread" ? "public_thread" : "dm";
+    const destChannelId =
+      typeof raw.dest_channel_id === "string" && raw.dest_channel_id.trim()
+        ? raw.dest_channel_id.trim()
+        : null;
+    const clickerPuid =
+      (typeof raw.platform_user_id === "string" && raw.platform_user_id.trim()) ||
+      event.platformUserId;
+    const question =
+      typeof raw.question === "string" ? raw.question.trim() : "";
+
+    const failDefinitively = async (reason: string): Promise<false> => {
+      await this.backend.updateInboundProgress({
+        platform: "discord",
+        message_id: event.messageId,
+        status: "failed",
+        fallback_pending: false,
+        raw_payload_patch: { deny_reason: reason },
+      });
+      const entry = this.contextMenuResponders.get(event.messageId);
+      if (entry && !entry.responder.isExpired()) {
+        await entry.responder.sendPrivateReply(
+          "请确认原消息仍可访问后重新操作。",
+        );
+      }
+      return false;
+    };
+
+    if (!adapter?.verifyAndFetchContextMenuSource || !sourceChannelId || !targetMessageId) {
+      return failDefinitively("context_menu_verifier_unavailable");
+    }
+
+    const verified = await adapter.verifyAndFetchContextMenuSource({
+      clickerPlatformUserId: clickerPuid,
+      sourceChatType,
+      sourceGuildId,
+      sourceChannelId,
+      targetMessageId,
+      deliveryMode,
+      destChannelId,
+      lockedChatAddress: event.chatAddress,
+    });
+
+    if (!verified.ok) {
+      if (!verified.retryable) {
+        return failDefinitively(verified.reason);
+      }
+      const entry = this.contextMenuResponders.get(event.messageId);
+      if (entry && !entry.responder.isExpired()) {
+        await entry.responder.sendPrivateReply(
+          "暂时无法读取原消息，请稍后重试或确认原消息仍可访问。",
+        );
+      }
+      return false;
+    }
+
+    const sourceText = verified.text.trim();
+    const attachments = verified.attachments ?? [];
+    if (!sourceText && attachments.length === 0 && !question) {
+      return failDefinitively("source_message_empty");
+    }
+
+    const authorSuffix = verified.authorName ? ` (${verified.authorName})` : "";
+    const parts: string[] = [];
+    if (sourceText) {
+      parts.push(`[引用 Discord 消息${authorSuffix}]\n${sourceText}`);
+    } else if (attachments.length > 0) {
+      parts.push(`[引用 Discord 消息附件${authorSuffix}]`);
+    }
+    if (question) {
+      parts.push(`[补充研判问题]\n${question}`);
+    }
+    event.text = parts.join("\n\n");
+    if (attachments.length > 0) {
+      event.attachments = attachments;
+    }
+    return true;
   }
 
   private async handleNativeAutocompleteInteraction(
@@ -4995,6 +5340,28 @@ export class ChannelGatewayOrchestrator {
             generation: resolved.generation,
             lastSeenTurnIndex: currentTurnIndex ?? 0,
           });
+          if (
+            event.platform === "discord" &&
+            event.messageId.startsWith("ctx:")
+          ) {
+            const ctxEntry = this.contextMenuResponders.get(event.messageId);
+            if (
+              ctxEntry &&
+              !ctxEntry.webThreadNotified &&
+              !ctxEntry.responder.isExpired()
+            ) {
+              ctxEntry.webThreadNotified = true;
+              const deepLink = this.buildPublicThreadDeepLink(currentThreadId);
+              const targetLabel =
+                ctxEntry.deliveryMode === "public_thread"
+                  ? "所属公开频道的新建子区"
+                  : "你的机器人私聊";
+              const msg = deepLink
+                ? `已转入研判，结果将发往${targetLabel}。也可前往网页端查看：${deepLink}`
+                : `已转入研判，结果将发往${targetLabel}。`;
+              void ctxEntry.responder.sendPrivateReply(msg).catch(() => undefined);
+            }
+          }
         }
         if (params.onRunStarted && !runStartedCallbackInvoked && currentRunId) {
           runStartedCallbackInvoked = true;
@@ -10604,8 +10971,12 @@ export class ChannelGatewayOrchestrator {
         ? row.raw_payload.busy_wait_started_at_ms
         : undefined;
 
-    // Case 2: `status == 'dispatched'` or `'streaming'` (`src/dalton/database/channel_gateway.py:3733`)
-    if (row.status === "dispatched" || row.status === "streaming") {
+    // Case 2: `status == 'dispatched'` or `'streaming'` (or backfilled `ctx:` `'accepted'` with thread_id + run_id)
+    if (
+      row.status === "dispatched" ||
+      row.status === "streaming" ||
+      (row.status === "accepted" && Boolean(row.thread_id && row.run_id))
+    ) {
       // Subcase 2a: Missing `thread_id` or `run_id` (crashed before receiving `event: metadata`) -> re-dispatch idempotently with same `request_key`
       if (!row.thread_id || !row.run_id) {
         const effectiveKey =
@@ -11799,6 +12170,27 @@ export class ChannelGatewayOrchestrator {
         deliveryRes.status !== "sent" &&
         deliveryRes.status !== "partial"
       ) {
+        const isDiscordDm50007 =
+          params.platform === "discord" &&
+          Boolean(params.inboundMessageId?.startsWith("ctx:")) &&
+          params.targetAddress.trim().toLowerCase() === "discord:@me" &&
+          (deliveryRes.error_detail === "discord_code:50007" ||
+            /\b50007\b|cannot send messages to this user/i.test(
+              deliveryRes.message ?? "",
+            ));
+        if (isDiscordDm50007 && params.inboundMessageId) {
+          const ctxEntry = this.contextMenuResponders.get(
+            params.inboundMessageId,
+          );
+          if (ctxEntry && !ctxEntry.responder.isExpired()) {
+            const deepLink = this.buildPublicThreadDeepLink(params.threadId);
+            const fallbackNotice = deepLink
+              ? `已生成研判结果，但你的 Discord 隐私设置关闭了服务器成员私信（50007），无法私聊投递，请前往网页端查看：${deepLink}`
+              : "已生成研判结果，但你的 Discord 隐私设置关闭了服务器成员私信（50007），无法私聊投递，请前往网页工作区查看。";
+            await ctxEntry.responder.sendPrivateReply(fallbackNotice);
+            return true;
+          }
+        }
         return false;
       }
       if (deliveryRes.status === "partial") {

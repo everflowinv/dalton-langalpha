@@ -117,6 +117,18 @@ export function discordStandaloneThreadName(displayName: string, mark: string): 
   return name;
 }
 
+export interface DiscordChannelPermissionOverwrite {
+  id: string;
+  type: number;
+  allow: string;
+  deny: string;
+}
+
+export interface DiscordChannelRecipient {
+  id: string;
+  username?: string;
+}
+
 export interface DiscordChannelInfo {
   id: string;
   type?: number;
@@ -125,6 +137,8 @@ export interface DiscordChannelInfo {
   name?: string;
   owner_id?: string | null;
   thread_metadata?: { archived?: boolean; locked?: boolean };
+  permission_overwrites?: DiscordChannelPermissionOverwrite[];
+  recipients?: DiscordChannelRecipient[];
 }
 
 export async function getDiscordChannel(rest: RequestClient, channelId: string): Promise<DiscordChannelInfo> {
@@ -306,6 +320,59 @@ function parseDiscordThreadChannel(value: unknown): DiscordChannelInfo | null {
       ...(typeof archived === "boolean" ? { archived } : {}),
       ...(typeof locked === "boolean" ? { locked } : {}),
     };
+  }
+  if (Array.isArray(value.permission_overwrites)) {
+    const overwrites: DiscordChannelPermissionOverwrite[] = [];
+    for (const rawOw of value.permission_overwrites) {
+      if (!isRecord(rawOw)) return null;
+      const owId = typeof rawOw.id === "string" ? rawOw.id.trim() : "";
+      const owType = rawOw.type;
+      const owAllow =
+        typeof rawOw.allow === "string"
+          ? rawOw.allow
+          : typeof rawOw.allow === "number" && Number.isSafeInteger(rawOw.allow)
+            ? String(rawOw.allow)
+            : null;
+      const owDeny =
+        typeof rawOw.deny === "string"
+          ? rawOw.deny
+          : typeof rawOw.deny === "number" && Number.isSafeInteger(rawOw.deny)
+            ? String(rawOw.deny)
+            : null;
+      if (
+        !owId ||
+        typeof owType !== "number" ||
+        !Number.isInteger(owType) ||
+        owAllow === null ||
+        owDeny === null
+      ) {
+        return null;
+      }
+      overwrites.push({
+        id: owId,
+        type: owType,
+        allow: owAllow,
+        deny: owDeny,
+      });
+    }
+    thread.permission_overwrites = overwrites;
+  } else if (value.permission_overwrites !== undefined) {
+    return null;
+  }
+  if (Array.isArray(value.recipients)) {
+    const recipients: DiscordChannelRecipient[] = [];
+    for (const rawRec of value.recipients) {
+      if (!isRecord(rawRec)) return null;
+      const recId = typeof rawRec.id === "string" ? rawRec.id.trim() : "";
+      if (!recId) return null;
+      recipients.push({
+        id: recId,
+        ...(typeof rawRec.username === "string" ? { username: rawRec.username } : {}),
+      });
+    }
+    thread.recipients = recipients;
+  } else if (value.recipients !== undefined) {
+    return null;
   }
   return thread;
 }

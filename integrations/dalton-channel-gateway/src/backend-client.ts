@@ -213,6 +213,70 @@ export interface I1RegisterAndResolveResponse {
   topic_newly_registered?: boolean;
 }
 
+export interface ContextMenuPrepareRequest {
+  clicker_platform_user_id: string;
+  source_chat_type: "dm" | "group";
+  source_chat_address: string;
+  source_guild_id?: string | null;
+  source_channel_id: string;
+  source_channel_type?: number | null;
+  source_parent_channel_id?: string | null;
+  source_parent_channel_type?: number | null;
+  target_message_id: string;
+}
+
+export interface ContextMenuPrepareResponse {
+  ok: boolean;
+  linked?: boolean;
+  allowed?: boolean;
+  deny_reason?: string | null;
+  dalton_user_id?: string | null;
+  user_tier?: string | null;
+  draft_nonce?: string | null;
+  allow_public_thread?: boolean;
+  brand_name?: string | null;
+  expires_at?: string | null;
+}
+
+export interface ContextMenuConsumeRequest {
+  draft_nonce: string;
+  clicker_platform_user_id: string;
+  delivery_mode: "dm" | "public_thread";
+  question?: string | null;
+}
+
+export interface ContextMenuConsumeResponse {
+  ok: boolean;
+  linked?: boolean;
+  allowed?: boolean;
+  deny_reason?: string | null;
+  dalton_user_id?: string | null;
+  user_tier?: string | null;
+  inbound_message_id?: string | null;
+  request_key?: string | null;
+  workspace_id?: string | null;
+  workspace_status?: string | null;
+  workspace_owner_id?: string | null;
+  home_workspace_id?: string | null;
+  generation?: number | null;
+  session_generation?: number | null;
+  chat_type?: "dm" | "group" | null;
+  chat_address?: string | null;
+  thread_scope_key?: string | null;
+  external_thread_id?: string | null;
+  delivery_mode?: "dm" | "public_thread" | null;
+  source_chat_type?: "dm" | "group" | null;
+  source_chat_address?: string | null;
+  source_guild_id?: string | null;
+  source_channel_id?: string | null;
+  source_channel_type?: number | null;
+  source_parent_channel_id?: string | null;
+  dest_channel_id?: string | null;
+  target_message_id?: string | null;
+  question?: string | null;
+  brand_name?: string | null;
+}
+
 export interface I2BindCodeConsumeRequest {
   action: "bind" | "unbind";
   platform: ChannelPlatform;
@@ -1677,6 +1741,15 @@ export interface BackendClient {
     reason?: string | null;
     purge_ids?: string[];
   }>;
+
+  prepareDiscordContextMenuDraft?(
+    req: ContextMenuPrepareRequest,
+    options?: { timeoutMs?: number },
+  ): Promise<ContextMenuPrepareResponse>;
+
+  consumeDiscordContextMenuDraft?(
+    req: ContextMenuConsumeRequest,
+  ): Promise<ContextMenuConsumeResponse>;
 
   authorizeFailureNoticePlan?(req: {
     target_receipt_id: string;
@@ -3356,6 +3429,37 @@ export class HttpBackendClient implements BackendClient {
         cache: "no-store",
         strictJson: true,
         operationLabel: "authorizeAutomationNotificationPlan",
+      },
+    );
+    return data;
+  }
+
+  async prepareDiscordContextMenuDraft(
+    req: ContextMenuPrepareRequest,
+    options?: { timeoutMs?: number },
+  ): Promise<ContextMenuPrepareResponse> {
+    const { data } = await this.jsonRequest<ContextMenuPrepareResponse>(
+      "POST",
+      "/api/v1/dalton/channels/internal/context-menu/prepare",
+      {
+        body: req,
+        timeoutMs: options?.timeoutMs ?? 2_000,
+        operationLabel: "prepareDiscordContextMenuDraft",
+      },
+    );
+    return data;
+  }
+
+  async consumeDiscordContextMenuDraft(
+    req: ContextMenuConsumeRequest,
+  ): Promise<ContextMenuConsumeResponse> {
+    const { data } = await this.jsonRequest<ContextMenuConsumeResponse>(
+      "POST",
+      "/api/v1/dalton/channels/internal/context-menu/consume",
+      {
+        body: req,
+        timeoutMs: 15_000,
+        operationLabel: "consumeDiscordContextMenuDraft",
       },
     );
     return data;

@@ -216,6 +216,11 @@ export async function sendMessageDiscord(
     channelId = parsed.channelId;
   }
 
+  const rawReplyMessageId = params.replyToMessageId?.trim() || null;
+  const isSyntheticContextMenuId = Boolean(
+    rawReplyMessageId && rawReplyMessageId.startsWith("ctx:"),
+  );
+
   if (
     params.newThread &&
     !confirmedAddress &&
@@ -224,8 +229,11 @@ export async function sendMessageDiscord(
     !scopeThreadId &&
     parsed.kind !== "thread"
   ) {
-    const messageId = params.replyToMessageId?.trim() || null;
-    const name = sanitizeDiscordThreadName(params.text, messageId ?? undefined);
+    // Context-menu public threads (`ctx:<hash>`) are always created as standalone
+    // channel-level `type = 11` public threads so the same source message can be
+    // investigated multiple times independently.
+    const messageId = isSyntheticContextMenuId ? null : rawReplyMessageId;
+    const name = sanitizeDiscordThreadName(params.text, rawReplyMessageId ?? undefined);
     let createdThread: Awaited<ReturnType<typeof createThreadDiscord>> | null = null;
     try {
       createdThread = await createThreadDiscord(rest, {
@@ -296,11 +304,12 @@ export async function sendMessageDiscord(
       : {}),
   };
   if (
-    params.replyToMessageId &&
+    rawReplyMessageId &&
+    !isSyntheticContextMenuId &&
     !fallbackDeletedMessageNotice &&
     ((!params.newThread && !confirmedAddress && !explicitTopicId) || fallbackToParentReply)
   ) {
-    body.message_reference = { message_id: params.replyToMessageId };
+    body.message_reference = { message_id: rawReplyMessageId };
   }
   let response: unknown;
   try {
