@@ -544,22 +544,27 @@ async def assist_json(
                 invocation_id=getattr(comp, "invocation_id", None),
             )
 
+        async def _mark_parse_failure_non_replayable(comp_obj: Any, exc: Exception) -> None:
+            bad_inv_id = getattr(comp_obj, "invocation_id", None)
+            if not bad_inv_id:
+                return
+            try:
+                from src.dalton.database.llm_journal import mark_journal_response_non_replayable
+
+                await mark_journal_response_non_replayable(
+                    bad_inv_id, reason=type(exc).__name__
+                )
+            except Exception as mark_exc:
+                logger.debug(
+                    "[DaltonAssist] mark_journal_response_non_replayable failed for %s: %s",
+                    bad_inv_id,
+                    mark_exc,
+                )
+
         try:
             parsed = _parse_assist_payload(comp, schema)
         except _STRUCTURED_OUTPUT_ERRORS as parse_exc:
-            if bad_inv_id := getattr(comp, "invocation_id", None):
-                try:
-                    from src.dalton.database.llm_journal import mark_journal_response_non_replayable
-
-                    await mark_journal_response_non_replayable(
-                        bad_inv_id, reason=type(parse_exc).__name__
-                    )
-                except Exception as mark_exc:
-                    logger.debug(
-                        "[DaltonAssist] mark_journal_response_non_replayable failed for %s: %s",
-                        bad_inv_id,
-                        mark_exc,
-                    )
+            await _mark_parse_failure_non_replayable(comp, parse_exc)
             # One repair send. A different system prompt and scope_ref make a new
             # journal invocation, so the cached bad JSON is not replayed. Past the
             # deadline nothing new may be sent. An upstream failure of the repair
@@ -643,7 +648,11 @@ async def assist_json(
             used_model = comp.model or resolved_model
             is_cached = bool(getattr(comp, "cached", False) or getattr(comp, "replayed", False))
             is_replayed = bool(getattr(comp, "replayed", False) or getattr(comp, "cached", False))
-            parsed = _parse_assist_payload(comp, schema)
+            try:
+                parsed = _parse_assist_payload(comp, schema)
+            except _STRUCTURED_OUTPUT_ERRORS as repair_parse_exc:
+                await _mark_parse_failure_non_replayable(comp, repair_parse_exc)
+                raise
 
         billed_cost = carried_cost + float(comp.cash_usd or 0.0)
         billed_usage = _sum_usage(carried_usage, getattr(comp, "usage", None))
@@ -710,4 +719,5 @@ async def assist_json(
             status="error",
             usage=err_usage,
             error_kind=type(exc).__name__,
+            invocation_id=getattr(comp, "invocation_id", None) if comp is not None else None,
         )

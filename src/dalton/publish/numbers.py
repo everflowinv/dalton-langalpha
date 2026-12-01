@@ -55,13 +55,6 @@ _HEADING_LEVEL_RE = re.compile(r"^\s*(#{1,6})\s+")
 _HEADING_PREFIX_RE = re.compile(r"^\s*#{1,6}\s+(?:(?![1-4]Q\d|[12]H\d|20\d{2}\s*[QH][1-4])\d+(?:\.\d+)*(?:[.)]\s*|\s+))?", re.IGNORECASE)
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)]|（\d+）|\(\d+\))\s+")
 _STRUCTURAL_COUNT_RE = re.compile(r"(?:第\s*\d+\s*(?:季度|节|章|步|阶段|部分|页|行|列|条|项|版|次)|\b\d+\s*(?:个支柱|条支柱|条分歧|个分歧|个问题|条问题|个驱动|条经验|家公司|个工作区|页|行))")
-_CONTEXT_CUE_RE = re.compile(
-    r"(?:以下|下文|本节|本表|除另有说明|除特别说明|均以|均为|口径|币种|货币|单位\s*[：:]|"
-    r"non[\s\-_]*gaap|\bgaap\b|\bifrs\b|经调整|通用会计准则|国际财务报告准则|"
-    r"人民币|美元|港元|港币|\b(?:cny|rmb|usd|hkd|twd|eur|gbp|jpy)\b|"
-    r"all\s+figures|unless\s+otherwise|reported\s+in|denominated\s+in)",
-    re.IGNORECASE,
-)
 
 # Core financial number regex (literal sign/parens, tight currency, number, scale, unit)
 _NUMBER_RE = re.compile(
@@ -762,7 +755,10 @@ def _merge_range_number_matches(source_text: str, matches: list[re.Match[str]]) 
             hyphen_abs = (
                 m2.group("sign") == "-" and not m2.group("open_paren") and m2.start() + 1 < len(source_text)
                 and source_text[m2.start()] == "-" and not (m1.group("open_paren") and m1.group("close_paren"))
-                and ((between == "" and source_text[m2.start() + 1].isdigit()) or (between == " " and source_text[m2.start() + 1] == " "))
+                and (
+                    (between == "" and (source_text[m2.start() + 1].isdigit() or bool(m2.group("currency"))))
+                    or (between == " " and source_text[m2.start() + 1] == " ")
+                )
             )
             if _RANGE_CONNECTOR_RE.match(between) or hyphen_abs:
                 b1, b2 = ub((m1.group("unit") or "").strip().lower()), ub((m2.group("unit") or "").strip().lower())
@@ -790,7 +786,10 @@ def _parse_number_or_range(
     if nm2 is not None:
         dec_str2, sign2 = nm2.group("dec") or "", (None if hyphen_abs else (nm2.group("sign") or nm2.group("sign2")))
         val2, dec = float(nm2.group("num").replace(",", "") + dec_str2), max(dec1, len(dec_str2) - 1 if dec_str2 else 0)
-        if sign2 in ("-", "−") or (nm2.group("open_paren") and nm2.group("close_paren")):
+        wrap_paren = bool(nm.group("open_paren") and not nm.group("close_paren") and nm2.group("close_paren") and not nm2.group("open_paren"))
+        if wrap_paren:
+            val1, val2, has_exp = -abs(val1), -abs(val2), True
+        elif sign2 in ("-", "−") or (nm2.group("open_paren") and nm2.group("close_paren")):
             val2 = -val2
         return (round((val1 + val2) / 2.0, dec + 1), dec, source_text[nm.start() : nm2.start() + len(nm2.group("full").rstrip())].strip(), nm.group("currency") or nm2.group("currency"), nm.group("scale") or nm2.group("scale"), nm.group("unit") or nm2.group("unit"), min(val1, val2), max(val1, val2), has_exp)
     return (val1, dec1, nm.group("full").strip(), nm.group("currency"), nm.group("scale"), nm.group("unit"), None, None, has_exp)
@@ -1022,27 +1021,35 @@ def extract_figures(markdown_text: str) -> list[ExtractedFigure]:
     return figures
 
 
-_YEAR_CUE_RE = re.compile(r"(?:(?:19|20)\d{2}\s*年|(?<![\d.])(?:19|20)\d{2}(?![\d.]))")
+_CONTEXT_PREFIX_MAX_CHARS = 2000
 
 
-def _extract_context_cue_sentences(text: str) -> list[str]:
-    """Extract sentences declaring period, year, currency, or accounting-basis context from a paragraph."""
-    cues: list[str] = []
-    for raw_line in (text or "").splitlines():
-        s = raw_line.strip()
-        if not s or s.startswith(("#", "|", ">", "```", "~~~")):
-            continue
-        for part in re.split(r"(?<=[。！？!?；;])", s):
-            sent = part.strip()
-            if sent and (
-                _PERIOD_TOKEN_RE.search(sent)
-                or _LTM_EXPR_RE.search(sent)
-                or _CONTEXT_CUE_RE.search(sent)
-                or _YEAR_CUE_RE.search(sent)
-            ):
-                if sent not in cues:
-                    cues.append(sent)
-    return cues
+def _build_section_context_prefix(
+    sec_chain: str, section_paras: list[tuple[int, str]], *, max_chars: int = _CONTEXT_PREFIX_MAX_CHARS
+) -> str:
+    """Build full upstream prose context for a paragraph (section chain + lead & preceding prose)."""
+    if not section_paras:
+        return sec_chain
+    all_texts = [p for _, p in section_paras]
+    if sum(len(p) for p in all_texts) <= max_chars:
+        chosen = all_texts
+    else:
+        keep_indices: set[int] = set()
+        seen_lvls: set[int] = set()
+        for idx, (lvl, _) in enumerate(section_paras):
+            if lvl not in seen_lvls:
+                keep_indices.add(idx)
+                seen_lvls.add(lvl)
+        used = sum(len(section_paras[idx][1]) for idx in keep_indices)
+        for idx in range(len(section_paras) - 1, -1, -1):
+            if idx in keep_indices:
+                continue
+            p_len = len(section_paras[idx][1])
+            if used + p_len <= max_chars or idx == len(section_paras) - 1:
+                keep_indices.add(idx)
+                used += p_len
+        chosen = [section_paras[idx][1] for idx in sorted(keep_indices)]
+    return "\n".join(p for p in ([sec_chain] if sec_chain else []) + chosen if p)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1062,7 +1069,7 @@ class ParagraphBlock:
 
 
 def compute_paragraph_blocks(markdown_text: str) -> tuple[list[ParagraphBlock], dict[int, ParagraphBlock]]:
-    """Split ``markdown_text`` into content-hashed paragraph & whole-table blocks bound to upstream period/caliber context."""
+    """Split ``markdown_text`` into content-hashed paragraph & whole-table blocks bound to full upstream prose context."""
     trad_fns, cit_table, has_cit_table = _parse_footnote_namespaces_with_status(markdown_text)
     lines = markdown_text.splitlines()
     blocks: list[ParagraphBlock] = []
@@ -1070,12 +1077,12 @@ def compute_paragraph_blocks(markdown_text: str) -> tuple[list[ParagraphBlock], 
     in_code = in_html = in_cit = False
     sec_title = sec_period = last_cap = table_cap = ""
     heading_stack: list[tuple[int, str]] = []
-    section_cues: list[tuple[int, str]] = []
+    section_paras: list[tuple[int, str]] = []
     cur_lvl = 2
     para_lines: list[tuple[int, str]] = []
     table_lines: list[tuple[int, str]] = []
 
-    def _emit(s_line: int, e_line: int, text: str, *, is_tbl: bool = False, hdr: str = "", record_cues: bool = True) -> None:
+    def _emit(s_line: int, e_line: int, text: str, *, is_tbl: bool = False, hdr: str = "", record_context: bool = True) -> None:
         fn_map: dict[str, str] = {}
         resolved_targets: list[str] = []
         for fid in _find_all_footnotes(text):
@@ -1091,21 +1098,21 @@ def compute_paragraph_blocks(markdown_text: str) -> tuple[list[ParagraphBlock], 
             else:
                 fn_map[fid] = "__DUP__" if raw_e == _DUPLICATE_CITATION_TARGET else "__MISSING__"
         sec_chain = " > ".join(h for _, h in heading_stack) or sec_title
-        ctx_prefix = "\n".join(p for p in ([sec_chain] if sec_chain else []) + [c for _, c in section_cues] if p)
+        all_preceding = [p for _, p in section_paras]
+        ctx_prefix = _build_section_context_prefix(sec_chain, section_paras)
         h = hashlib.sha256(json.dumps({
             "section": sec_title, "section_chain": sec_chain, "section_period": sec_period,
-            "context_prefix": ctx_prefix, "header": hdr, "text": text, "footnotes": fn_map,
+            "context_prefix": ctx_prefix, "preceding_context": all_preceding,
+            "header": hdr, "text": text, "footnotes": fn_map,
         }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         blk = ParagraphBlock(h, s_line, e_line, sec_title, sec_period, text, is_tbl, sec_chain, ctx_prefix, tuple(sorted(resolved_targets)))
         blocks.append(blk)
         for lno in range(s_line, e_line + 1):
             line_to_block[lno] = blk
-        if record_cues and not is_tbl:
-            existing_texts = {c for _, c in section_cues}
-            for cue in _extract_context_cue_sentences(text):
-                if cue not in existing_texts:
-                    section_cues.append((cur_lvl, cue))
-                    existing_texts.add(cue)
+        if record_context and not is_tbl:
+            clean_para = text.strip()
+            if clean_para:
+                section_paras.append((cur_lvl, clean_para))
 
     def _flush() -> None:
         nonlocal table_cap
@@ -1113,7 +1120,7 @@ def compute_paragraph_blocks(markdown_text: str) -> tuple[list[ParagraphBlock], 
             _emit(para_lines[0][0], para_lines[-1][0], "\n".join(t for _, t in para_lines))
             para_lines.clear()
         if table_lines:
-            _emit(table_lines[0][0], table_lines[-1][0], "\n".join(t for _, t in table_lines), is_tbl=True, hdr=table_cap, record_cues=False)
+            _emit(table_lines[0][0], table_lines[-1][0], "\n".join(t for _, t in table_lines), is_tbl=True, hdr=table_cap, record_context=False)
             table_lines.clear()
             table_cap = ""
 
@@ -1143,14 +1150,14 @@ def compute_paragraph_blocks(markdown_text: str) -> tuple[list[ParagraphBlock], 
                 heading_stack.pop()
             if h_txt:
                 heading_stack.append((cur_lvl, h_txt))
-            section_cues = [(lvl, c) for lvl, c in section_cues if lvl < cur_lvl]
+            section_paras = [(lvl, p) for lvl, p in section_paras if lvl < cur_lvl]
             if stripped.startswith("## ") or not sec_title:
                 sec_title = h_txt
             if pm := _PERIOD_TOKEN_RE.search(h_txt):
                 sec_period = normalize_period(pm.group(1))
             last_cap = h_txt
             if not in_cit:
-                _emit(line_no, line_no, stripped, record_cues=False)
+                _emit(line_no, line_no, stripped, record_context=False)
             continue
         if in_cit:
             continue

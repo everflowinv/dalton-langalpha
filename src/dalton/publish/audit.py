@@ -29,6 +29,7 @@ from src.dalton.publish.match import (
     _to_base,
     match_figures,
     retrieve_candidate_sources,
+    split_text_into_chunks,
     values_within_tolerance,
     verify_derived_formula,
 )
@@ -81,8 +82,8 @@ _VALUATION_SECTION_RE = re.compile(r"(?:估值|目标价|情景|赔率|定价|dc
 CONTRADICTED_REASONS = frozenset({"source_conflict"})
 
 AUDIT_PROMPT_VERSION = "audit_v9"
-AUDIT_ALGO_VERSION = "audit_v14"
-_PARA_CACHE_VERSION = 3
+AUDIT_ALGO_VERSION = "audit_v15"
+_PARA_CACHE_VERSION = 4
 
 _AUDIT_CACHE_TAG_RE = re.compile(r"<!--\s*dalton:audit-cache\b")
 _AUDIT_CACHE_RE = re.compile(r"<!--\s*dalton:audit-cache\s*\n(.*?)\n-->", re.DOTALL)
@@ -470,7 +471,7 @@ AuditReport = AuditResult
 # Step 4: Pure mechanical verification (verbatim quote + unit + arithmetic)
 # ---------------------------------------------------------------------------
 
-_CLAUSE_SEP_CHARS = "。！？!?；;，,、\n"
+_CLAUSE_SEP_CHARS = "。！？!?；;，,、|（()）\n"
 _NEG_DIR_RE = re.compile(
     r"(?:下降|下滑|下跌|减少|缩减|收缩|收窄|回落|降低|降幅|跌幅|净流出|流出|净亏损|亏损|负增长|萎缩|下行|"
     r"(?<![a-z])(?:decline[ds]?|decrease[ds]?|drop(?:ped|s)?|fell|fall(?:s|ing)?|down|lower|"
@@ -513,6 +514,16 @@ def _source_id_matches(matched_sid: str, src: dict[str, Any]) -> bool:
     return False
 
 
+def _is_cited_target_source(fig: ExtractedFigure, target_src: dict[str, Any]) -> bool:
+    """For figures with explicit footnotes, accept only the resolved cited source (exact full ID match)."""
+    if not (fig.footnote_target or fig.footnote_targets):
+        return True
+    if "is_cited" in target_src:
+        return bool(target_src.get("is_cited"))
+    targets = list(fig.footnote_targets) if fig.footnote_targets else ([fig.footnote_target] if fig.footnote_target else [])
+    return any(_source_id_matches(t, target_src) for t in targets if t)
+
+
 def _is_whole_number_token_at(text: str, start: int, end: int) -> bool:
     if start < 0 or end <= start or end > len(text):
         return False
@@ -540,21 +551,22 @@ def _is_whole_number_token_at(text: str, start: int, end: int) -> bool:
     return True
 
 
-def _find_whole_token_span_in_source(norm_src: str, norm_q: str, norm_num: str) -> tuple[int, int] | None:
+def _iter_whole_token_spans_in_source(norm_src: str, norm_q: str, norm_num: str) -> list[tuple[int, int]]:
+    """Return all ``(src_start, src_end)`` spans of ``norm_num`` inside ``norm_q`` within ``norm_src``."""
     if not norm_src or not norm_q or not norm_num or not re.search(r"\d", norm_num):
-        return None
+        return []
+    spans: list[tuple[int, int]] = []
     q_cursor = 0
     while (q_idx := norm_src.find(norm_q, q_cursor)) >= 0:
         n_cursor = 0
         while (n_idx := norm_q.find(norm_num, n_cursor)) >= 0:
             n_end = n_idx + len(norm_num)
-            if _is_whole_number_token_at(norm_q, n_idx, n_end) and _is_whole_number_token_at(
-                norm_src, q_idx + n_idx, q_idx + n_end
-            ):
-                return n_idx, n_end
+            src_st, src_en = q_idx + n_idx, q_idx + n_end
+            if _is_whole_number_token_at(norm_q, n_idx, n_end) and _is_whole_number_token_at(norm_src, src_st, src_en):
+                spans.append((src_st, src_en))
             n_cursor = n_idx + 1
         q_cursor = q_idx + 1
-    return None
+    return spans
 
 
 def _extract_quote_numbers(quote: str) -> list[ExtractedFigure]:
@@ -566,6 +578,43 @@ def _extract_quote_numbers(quote: str) -> list[ExtractedFigure]:
                 if qf.unit == "other" and qf.scale == 1.0:
                     qf.unit = canon_u
     return q_figs
+
+
+def _extract_source_figure_at_span(
+    norm_src: str, src_n_start: int, src_n_end: int, norm_q: str
+) -> tuple[ExtractedFigure | None, tuple[int, int] | None]:
+    """Expand a located numeric token in ``norm_src`` to the full source numeric expression (sign, parens, currency, scale, unit, range)."""
+    token_slice = norm_src[src_n_start:src_n_end]
+    digit_matches = list(re.finditer(r"\d", token_slice))
+    if not digit_matches:
+        return None, None
+    dig_start = src_n_start + digit_matches[0].start()
+    dig_end = src_n_start + digit_matches[-1].end()
+
+    win_start = max(0, src_n_start - 200)
+    while win_start > 0 and not norm_src[win_start - 1].isspace():
+        win_start -= 1
+    win_end = min(len(norm_src), src_n_end + 200)
+    while win_end < len(norm_src) and not norm_src[win_end].isspace():
+        win_end += 1
+
+    pad = 2  # Neutral prefix prevents markdown heading/blockquote/list parsing on the slice
+    window_text = "_ " + norm_src[win_start:win_end]
+    src_figs = extract_figures(window_text)
+    for sf in src_figs:
+        cs = (sf.location or {}).get("char_start")
+        ce = (sf.location or {}).get("char_end")
+        if not (isinstance(cs, int) and isinstance(ce, int)):
+            continue
+        f_start = win_start + cs - pad
+        f_end = win_start + ce - pad
+        if f_start <= dig_start and dig_end <= f_end:
+            if sf.unit == "other" and sf.scale == 1.0 and (m_unit := _CANONICAL_UNIT_TOKEN_RE.search(norm_q)):
+                canon_u = m_unit.group(1)
+                if canon_u in UNIT_BASE:
+                    sf = dataclasses.replace(sf, unit=canon_u)
+            return sf, (max(0, f_start), min(len(norm_src), f_end))
+    return None, None
 
 
 def _qf_range(qf: ExtractedFigure) -> tuple[float, float] | None:
@@ -620,9 +669,20 @@ def _resolve_signed_figure(
     other_is_directional: bool = False,
     is_model_cell: bool = False,
 ) -> tuple[ExtractedFigure, int | None, bool]:
-    """Determine direction once and apply it consistently to both scalar value and range endpoints."""
+    """Determine direction once and apply it consistently to both scalar value and range endpoints.
+
+    When the model's direction conflicts with clear source/draft text direction (explicit sign,
+    accounting negative parentheses, or unambiguous direction words), return ``direction=None``
+    so mechanical verification downgrades the item to ``uncertain``.
+    """
+    m_dir: int | None = (
+        1 if model_dir in (1, "1", "positive")
+        else (-1 if model_dir in (-1, "-1", "negative") else None)
+    )
     if is_model_cell:
         s_dir = -1 if fig.value < 0 else (1 if fig.value > 0 else 0)
+        if m_dir is not None and s_dir != 0 and m_dir != s_dir:
+            return fig, None, True
         return fig, s_dir, False
     clause = _extract_local_clause(context_text, fig.raw, char_start=char_start, char_end=char_end)
     has_neg = bool(_NEG_DIR_RE.search(clause))
@@ -638,11 +698,15 @@ def _resolve_signed_figure(
         return fig, 0, has_dir_cue
     if (fig.location or {}).get("has_explicit_sign"):
         s_dir = -1 if fig.value < 0 else (1 if fig.value > 0 else 0)
+        if m_dir is not None and s_dir != 0 and m_dir != s_dir:
+            return fig, None, True
         return fig, s_dir, has_dir_cue
-    if model_dir in (1, "1", "positive"):
-        return fig, 1, has_dir_cue
-    if model_dir in (-1, "-1", "negative"):
-        return _negate_figure_and_range(fig), -1, True
+    if m_dir is not None:
+        if has_neg and not has_pos and m_dir == 1:
+            return fig, None, True
+        if has_pos and not has_neg and m_dir == -1:
+            return fig, None, True
+        return (_negate_figure_and_range(fig), -1, True) if m_dir == -1 else (fig, 1, has_dir_cue)
     if has_neg and not has_pos:
         return _negate_figure_and_range(fig), -1, True
     if has_pos and not has_neg:
@@ -671,16 +735,16 @@ def _resolve_pair_directions(
     draft_model_dir: Any,
     qf: ExtractedFigure,
     quote_model_dir: Any,
-    norm_quote: str,
-    q_span: tuple[int, int] | None,
+    src_context: str,
+    src_span: tuple[int, int] | None,
     *,
     is_model_cell: bool = False,
 ) -> tuple[ExtractedFigure, int | None, ExtractedFigure, int | None]:
     d_ctx, d_cs, d_ce = _draft_direction_context(fig)
     eff_fig, d_dir, d_is_dir = _resolve_signed_figure(fig, draft_model_dir, d_ctx, char_start=d_cs, char_end=d_ce)
-    q_cs, q_ce = q_span if q_span is not None else (None, None)
+    q_cs, q_ce = src_span if src_span is not None else (None, None)
     eff_qf, q_dir, q_is_dir = _resolve_signed_figure(
-        qf, quote_model_dir, norm_quote, char_start=q_cs, char_end=q_ce,
+        qf, quote_model_dir, src_context, char_start=q_cs, char_end=q_ce,
         other_is_directional=d_is_dir, is_model_cell=is_model_cell,
     )
     if q_is_dir and not d_is_dir and draft_model_dir is None and not (fig.location or {}).get("has_explicit_sign"):
@@ -726,70 +790,39 @@ def _build_model_cell_quote_figure(
 
 def _verify_quote_location(
     matched_sid: str, quote: str, quote_num_raw: str, candidate_sources: list[dict[str, Any]]
-) -> tuple[dict[str, Any] | None, ExtractedFigure | None, tuple[int, int] | None, bool, str]:
-    """Verify source_id, verbatim quote, and whole-number-token match in the specified source."""
+) -> tuple[dict[str, Any] | None, ExtractedFigure | None, tuple[int, int] | None, str, bool, str]:
+    """Verify source_id, verbatim quote, and expand the located number to the full source expression."""
     if not matched_sid:
-        return None, None, None, False, "缺少来源标识 matched_source_id"
+        return None, None, None, "", False, "缺少来源标识 matched_source_id"
     if not quote:
-        return None, None, None, False, "缺少来源引文 quote"
+        return None, None, None, "", False, "缺少来源引文 quote"
     if not quote_num_raw:
-        return None, None, None, False, "缺少 quote_number_raw"
+        return None, None, None, "", False, "缺少 quote_number_raw"
     matching_srcs = [src for src in candidate_sources if _source_id_matches(matched_sid, src)]
     if not matching_srcs:
-        return None, None, None, False, f"来源 ID {matched_sid!r} 未在候选来源中命中"
+        return None, None, None, "", False, f"来源 ID {matched_sid!r} 未在候选来源中命中"
     norm_q, norm_num = _normalize_ws(quote), _normalize_ws(quote_num_raw)
-    target_src: dict[str, Any] | None = None
-    matched_span: tuple[int, int] | None = None
+
+    located_any = False
     for src in matching_srcs:
         norm_src = _normalize_ws(str(src.get("text") or ""))
-        if (span := _find_whole_token_span_in_source(norm_src, norm_q, norm_num)) is not None:
-            target_src, matched_span = src, span
-            break
-    if target_src is None or matched_span is None:
-        return None, None, None, False, f"引文 {quote!r} 或完整数字 token {quote_num_raw!r} 未在来源 {matched_sid!r} 原文中命中"
+        spans = _iter_whole_token_spans_in_source(norm_src, norm_q, norm_num)
+        if not spans:
+            continue
+        located_any = True
+        if src.get("kind") == "model" and src.get("cell_value") is not None:
+            cell_fig, cell_err = _build_model_cell_quote_figure(norm_num, src)
+            if cell_fig is None:
+                return None, None, None, "", False, cell_err
+            return src, cell_fig, spans[0], norm_src, True, ""
+        for src_st, src_en in spans:
+            chosen, exp_span = _extract_source_figure_at_span(norm_src, src_st, src_en, norm_q)
+            if chosen is not None and exp_span is not None:
+                return src, chosen, exp_span, norm_src, False, ""
 
-    if target_src.get("kind") == "model" and target_src.get("cell_value") is not None:
-        cell_fig, cell_err = _build_model_cell_quote_figure(norm_num, target_src)
-        if cell_fig is None:
-            return None, None, None, False, cell_err
-        return target_src, cell_fig, matched_span, True, ""
-
-    n_start, n_end = matched_span
-    q_figs = _extract_quote_numbers(norm_q)
-    chosen: ExtractedFigure | None = None
-    for qf in q_figs:
-        cs = (qf.location or {}).get("char_start")
-        ce = (qf.location or {}).get("char_end")
-        if cs == n_start and ce == n_end:
-            chosen = qf
-            break
-    if chosen is None:
-        for qf in q_figs:
-            cs = (qf.location or {}).get("char_start")
-            ce = (qf.location or {}).get("char_end")
-            if isinstance(cs, int) and isinstance(ce, int) and cs <= n_start and n_end <= ce:
-                qnf_list = _extract_quote_numbers(norm_num)
-                if len(qnf_list) == 1 and abs(abs(qnf_list[0].value) - abs(qf.value)) <= 1e-9:
-                    chosen = qf
-                    break
-    if chosen is None:
-        qnf_list = _extract_quote_numbers(norm_num)
-        if len(qnf_list) == 1:
-            chosen = qnf_list[0]
-            if (m_unit := _CANONICAL_UNIT_TOKEN_RE.search(norm_q)) and m_unit.group(1) in UNIT_BASE:
-                if chosen.unit == "other" and chosen.scale == 1.0:
-                    chosen.unit = m_unit.group(1)
-    if chosen is None:
-        return None, None, None, False, f"引文 {quote!r} 中未抽出 {quote_num_raw!r} 对应的唯一数字"
-    if norm_num[:1] in ("+", "-", "−") and not (chosen.location or {}).get("has_explicit_sign"):
-        new_loc = dict(chosen.location or {})
-        new_loc["has_explicit_sign"] = True
-        chosen = dataclasses.replace(
-            chosen,
-            value=(-abs(chosen.value) if norm_num[:1] in ("-", "−") else abs(chosen.value)),
-            location=new_loc,
-        )
-    return target_src, chosen, matched_span, False, ""
+    if not located_any:
+        return None, None, None, "", False, f"引文 {quote!r} 或完整数字 token {quote_num_raw!r} 未在来源 {matched_sid!r} 原文中命中"
+    return None, None, None, "", False, f"来源 {matched_sid!r} 原文定位处未解析出 {quote_num_raw!r} 对应的完整数字"
 
 
 def _check_cited_model_conflict(eff_fig: ExtractedFigure, candidate_sources: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -813,7 +846,7 @@ def _check_cited_model_conflict(eff_fig: ExtractedFigure, candidate_sources: lis
 def verify_llm_judge_verdict(
     fig: ExtractedFigure, verdict_data: dict[str, Any], candidate_sources: list[dict[str, Any]]
 ) -> tuple[str, dict[str, Any]]:
-    """Mechanically verify a model-first verdict: verbatim quote + whole-token match, direction, unit, and formula math."""
+    """Mechanically verify a model-first verdict: full source number expansion, cited source match, direction, unit, and formula math."""
     verdict = str(verdict_data.get("verdict") or "unverified").strip().lower()
     explanation = str(verdict_data.get("explanation") or "").strip()
     matched_sid = str(verdict_data.get("matched_source_id") or verdict_data.get("source_id") or "").strip()
@@ -822,6 +855,7 @@ def verify_llm_judge_verdict(
     quote_metric_raw = str(verdict_data.get("quote_metric_raw") or "").strip()
     meta = {"metric": str(verdict_data.get("metric") or quote_metric_raw or "").strip(), "period": str(verdict_data.get("period") or "").strip()}
     draft_dir_arg, quote_dir_arg = verdict_data.get("direction"), verdict_data.get("quote_direction")
+    has_footnote = bool(fig.footnote_target or fig.footnote_targets)
     _unc = lambda hint, inc="verify_failed": ("uncertain", {"reason": "uncertain", "hint": hint, **({"incomplete_reason": inc} if inc else {}), **meta})
     _ver = lambda src: ("verified", {
         "kind": str(src.get("kind") or "evidence"), "ref": str(src.get("source_id") or matched_sid),
@@ -831,23 +865,22 @@ def verify_llm_judge_verdict(
     })
 
     if verdict == "exempt":
-        has_footnote = bool(fig.footnote_target or fig.footnote_targets)
         if not has_footnote:
             return "exempt", {"exempt_reason": explanation or "author_assumption"}
         d_ctx, d_cs, d_ce = _draft_direction_context(fig)
         eff_fig_pre, _, _ = _resolve_signed_figure(fig, draft_dir_arg, d_ctx, char_start=d_cs, char_end=d_ce)
         if (c_src := _check_cited_model_conflict(eff_fig_pre, candidate_sources)) is not None:
             return "contradicted", {"reason": "source_conflict", "ref": str(c_src.get("source_id") or ""), "quote": str(c_src.get("text") or ""), "hint": f"带假设标签但与所引模型单元格 {c_src.get('source_id')} 数值冲突（{c_src.get('text')}）", **meta}
-        target_src, qf, q_span, is_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
+        target_src, qf, src_span, norm_src, is_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
         if target_src is None or qf is None:
             return _unc(f"带脚注假设项原文复核失败（{err}），归为无法判断")
-        if any(c.get("is_cited") for c in candidate_sources) and not target_src.get("is_cited"):
+        if not _is_cited_target_source(fig, target_src):
             return _unc(f"带脚注假设项引文来源 {matched_sid!r} 并非脚注所指来源，归为无法判断")
         eff_fig, d_dir, eff_qf, q_dir = _resolve_pair_directions(
-            fig, draft_dir_arg, qf, quote_dir_arg, _normalize_ws(quote), q_span, is_model_cell=is_cell
+            fig, draft_dir_arg, qf, quote_dir_arg, norm_src, src_span, is_model_cell=is_cell
         )
         if d_dir is None or q_dir is None:
-            return _unc("带脚注假设项或所引来源方向无法确定，归为无法判断")
+            return _unc("带脚注假设项或所引来源方向无法确定或与原文冲突，归为无法判断")
         if values_within_tolerance(eff_fig, eff_qf.value, eff_qf.unit, eff_qf.scale, src_currency=eff_qf.currency, src_range=_qf_range(eff_qf))[0]:
             return "exempt", {"exempt_reason": explanation or "author_assumption", "ref": str(target_src.get("source_id") or matched_sid), "quote": quote}
         fb, fd = _to_base(eff_fig.value, eff_fig.unit, eff_fig.scale, eff_fig.currency)
@@ -869,23 +902,23 @@ def verify_llm_judge_verdict(
         d_ctx, d_cs, d_ce = _draft_direction_context(fig)
         eff_fig, d_dir, _ = _resolve_signed_figure(fig, draft_dir_arg, d_ctx, char_start=d_cs, char_end=d_ce)
         if d_dir is None:
-            return _unc("推算待核指标方向无法确定，归为无法判断")
+            return _unc("推算待核指标方向无法确定或与原文冲突，归为无法判断")
         ops: list[tuple[ExtractedFigure, str]] = []
         for op in raw_ops:
             if not isinstance(op, dict):
                 return _unc("推算操作数格式无效，归为无法判断")
             op_q = str(op.get("quote") or "").strip()
-            op_src, op_qf, op_span, op_is_cell, op_err = _verify_quote_location(
+            op_src, op_qf, op_span, op_norm_src, op_is_cell, op_err = _verify_quote_location(
                 str(op.get("source_id") or "").strip(), op_q, str(op.get("quote_number_raw") or "").strip(), candidate_sources
             )
             if op_src is None or op_qf is None:
                 return _unc(f"推算操作数原文复核失败（{op_err}），归为无法判断")
             op_cs, op_ce = op_span if op_span is not None else (None, None)
             eff_op, op_dir, _ = _resolve_signed_figure(
-                op_qf, op.get("direction"), _normalize_ws(op_q), char_start=op_cs, char_end=op_ce, is_model_cell=op_is_cell
+                op_qf, op.get("direction"), op_norm_src, char_start=op_cs, char_end=op_ce, is_model_cell=op_is_cell
             )
             if op_dir is None:
-                return _unc("推算操作数方向无法确定，归为无法判断")
+                return _unc("推算操作数方向无法确定或与原文冲突，归为无法判断")
             ops.append((eff_op, str(op_src.get("source_id") or op.get("source_id") or "")))
         ok_d, detail_d = verify_derived_formula(eff_fig, formula, ops[0][0], ops[1][0])
         if not ok_d:
@@ -894,14 +927,16 @@ def verify_llm_judge_verdict(
         return "verified", {"kind": "derived", "ref": sid_a if sid_a == sid_b else f"{sid_a},{sid_b}", "excerpt": f"已核实（推算）：{detail_d}", "quote": f"{raw_ops[0].get('quote', '')} ; {raw_ops[1].get('quote', '')}", "quote_metric_raw": quote_metric_raw, "sentence": str(fig.location.get("sentence") or ""), "verified_by": "derived", **meta}
 
     if verdict == "contradicted":
-        target_src, qf, q_span, is_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
+        target_src, qf, src_span, norm_src, is_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
         if target_src is None or qf is None:
             return _unc(f"模型判冲突但原文复核失败（{err}），归为无法判断")
+        if has_footnote and not _is_cited_target_source(fig, target_src):
+            return _unc(f"带脚注数字的冲突引文来源 {matched_sid!r} 并非脚注所指来源，归为无法判断")
         eff_fig, d_dir, eff_qf, q_dir = _resolve_pair_directions(
-            fig, draft_dir_arg, qf, quote_dir_arg, _normalize_ws(quote), q_span, is_model_cell=is_cell
+            fig, draft_dir_arg, qf, quote_dir_arg, norm_src, src_span, is_model_cell=is_cell
         )
         if d_dir is None or q_dir is None:
-            return _unc("模型判冲突但草稿或来源方向无法确定，归为无法判断")
+            return _unc("模型判冲突但草稿或来源方向无法确定或与原文冲突，归为无法判断")
         if values_within_tolerance(eff_fig, eff_qf.value, eff_qf.unit, eff_qf.scale, src_currency=eff_qf.currency, src_range=_qf_range(eff_qf))[0]:
             return _ver(target_src)
         fb, fd = _to_base(eff_fig.value, eff_fig.unit, eff_fig.scale, eff_fig.currency)
@@ -912,15 +947,19 @@ def verify_llm_judge_verdict(
         return _unc(f"模型判冲突但引文「{quote}」量纲与草稿 {fig.raw} 不兼容，归为无法判断")
 
     if verdict not in ("supported", "verified"):
+        if any(c.get("is_cited") and c.get("source_truncated") for c in candidate_sources):
+            return _unc("所引来源未读全，不能判为来源里没有 — 交由 PM 决定", inc="source_truncated")
         return "unverified", {"reason": "unverified", "hint": explanation or "来源里没有这一项", **meta}
-    target_src, qf, q_span, is_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
+    target_src, qf, src_span, norm_src, is_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
     if target_src is None or qf is None:
         return _unc(f"原文定位复核失败（{err}），归为无法判断")
+    if has_footnote and not _is_cited_target_source(fig, target_src):
+        return _unc(f"带脚注数字的引文来源 {matched_sid!r} 并非脚注所指来源，归为无法判断")
     eff_fig, d_dir, eff_qf, q_dir = _resolve_pair_directions(
-        fig, draft_dir_arg, qf, quote_dir_arg, _normalize_ws(quote), q_span, is_model_cell=is_cell
+        fig, draft_dir_arg, qf, quote_dir_arg, norm_src, src_span, is_model_cell=is_cell
     )
     if d_dir is None or q_dir is None:
-        return _unc("草稿或来源方向无法确定，归为无法判断")
+        return _unc("草稿或来源方向无法确定或与原文冲突，归为无法判断")
     if values_within_tolerance(eff_fig, eff_qf.value, eff_qf.unit, eff_qf.scale, src_currency=eff_qf.currency, src_range=_qf_range(eff_qf))[0]:
         return _ver(target_src)
     return _unc(f"引文「{quote}」中的数字与草稿 {fig.raw} 换算后不相等或量纲不符，归为无法判断")
@@ -1001,26 +1040,124 @@ def _build_judge_batch_payload(
     return {"section_title": section_title, "candidate_sources_pool": list(pool_by_snippet.values()), "figures": figures_payload}, local_map
 
 
+def _split_single_item_by_budget(
+    item: tuple[int, ExtractedFigure, list[dict[str, Any]]],
+    *,
+    token_budget: int,
+    section_title: str = "",
+) -> list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]:
+    """Split a single figure's candidates into budget-bounded slices (sub-chunking any oversized candidate)."""
+    idx, fig, cands = item
+    if not cands:
+        return [item]
+    full_payload, _ = _build_judge_batch_payload([item], section_title=section_title)
+    if _estimate_json_tokens(json.dumps(full_payload, ensure_ascii=False)) <= token_budget:
+        return [item]
+
+    base_payload, _ = _build_judge_batch_payload([(idx, fig, [])], section_title=section_title)
+    base_tokens = _estimate_json_tokens(json.dumps(base_payload, ensure_ascii=False))
+    avail_tokens = max(120, token_budget - base_tokens - 80)
+
+    expanded_cands: list[dict[str, Any]] = []
+    for c in cands:
+        txt = str(c.get("text") or "")
+        if txt and _estimate_json_tokens(txt) > avail_tokens:
+            chunk_cap = max(100, avail_tokens - 64)
+            for chunk_txt in split_text_into_chunks(txt, max_tokens_per_chunk=chunk_cap, overlap_chars=120):
+                expanded_cands.append({**c, "text": chunk_txt})
+        else:
+            expanded_cands.append(c)
+
+    slices: list[list[dict[str, Any]]] = []
+    pos = 0
+    n_cands = len(expanded_cands)
+    while pos < n_cands:
+        end = pos + 1
+        est = base_tokens + _estimate_json_tokens(str(expanded_cands[pos].get("text") or "")) + len(str(expanded_cands[pos].get("source_id") or "")) + 40
+        while end < n_cands:
+            c_est = _estimate_json_tokens(str(expanded_cands[end].get("text") or "")) + len(str(expanded_cands[end].get("source_id") or "")) + 40
+            if est + c_est > token_budget:
+                break
+            est += c_est
+            end += 1
+        while end > pos + 1:
+            p_chk, _ = _build_judge_batch_payload([(idx, fig, expanded_cands[pos:end])], section_title=section_title)
+            if _estimate_json_tokens(json.dumps(p_chk, ensure_ascii=False)) <= token_budget:
+                break
+            end -= 1
+        slices.append(expanded_cands[pos:end])
+        pos = end
+    return [(idx, fig, sl) for sl in slices]
+
+
 def _split_judge_batches_by_budget(
     items: list[tuple[int, ExtractedFigure, list[dict[str, Any]]]], *, max_items: int, token_budget: int = _JUDGE_BATCH_TOKEN_BUDGET, section_title: str = ""
 ) -> list[list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]]:
-    """Pack adjacent items into batches bounded by ``max_items`` (30–50) and ACTUAL serialized JSON tokens (≤ 20k)."""
+    """Pack adjacent items into batches bounded by ``max_items`` (30–50) and ACTUAL serialized JSON tokens (≤ 20k).
+
+    A single figure whose candidates exceed ``token_budget`` is split into multiple single-figure slices so
+    every outgoing LLM call respects ``token_budget``.
+    """
     batches: list[list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]] = []
     cur: list[tuple[int, ExtractedFigure, list[dict[str, Any]]]] = []
     for item in items:
+        item_slices = _split_single_item_by_budget(item, token_budget=token_budget, section_title=section_title)
+        if len(item_slices) > 1:
+            if cur:
+                batches.append(cur)
+                cur = []
+            for sl_item in item_slices:
+                batches.append([sl_item])
+            continue
+        single_item = item_slices[0]
         if cur:
             if len(cur) >= max_items:
                 batches.append(cur)
                 cur = []
             else:
-                cand_payload, _ = _build_judge_batch_payload(cur + [item], section_title=section_title)
+                cand_payload, _ = _build_judge_batch_payload(cur + [single_item], section_title=section_title)
                 if _estimate_json_tokens(json.dumps(cand_payload, ensure_ascii=False)) > token_budget:
                     batches.append(cur)
                     cur = []
-        cur.append(item)
+        cur.append(single_item)
     if cur:
         batches.append(cur)
     return batches
+
+
+def _merge_figure_slice_verdicts(
+    verdicts: list[tuple[str, dict[str, Any]]],
+    all_cands: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any]]:
+    """Aggregate multiple candidate-slice verdicts for the same figure.
+
+    Priority: any ``contradicted`` wins immediately; else ``verified``; else ``exempt``;
+    else ``uncertain``; else ``incidental``; only when ALL slices returned ``unverified``
+    (and cited sources were read in full) does the figure become ``unverified``.
+    """
+    if not verdicts:
+        return "uncertain", {"reason": "uncertain", "hint": "无法判断（模型批次未返回该条目判定）— 交由 PM 决定", "incomplete_reason": "missing_item"}
+    for b, det in verdicts:
+        if b == "contradicted":
+            return b, det
+    for b, det in verdicts:
+        if b == "verified":
+            return b, det
+    for b, det in verdicts:
+        if b == "exempt":
+            return b, det
+    unc_list = [(b, det) for b, det in verdicts if b == "uncertain"]
+    if unc_list:
+        for b, det in unc_list:
+            if det.get("incomplete_reason"):
+                return b, det
+        return unc_list[0]
+    for b, det in verdicts:
+        if b == "incidental":
+            return b, det
+    if any(c.get("is_cited") and c.get("source_truncated") for c in all_cands):
+        return "uncertain", {"reason": "uncertain", "hint": "所引来源未读全，不能判为来源里没有 — 交由 PM 决定", "incomplete_reason": "source_truncated"}
+    return verdicts[0]
 
 
 def _is_single_call_timeout(res: Any, *, deadline: float | None = None) -> bool:
@@ -1413,15 +1550,55 @@ def _extract_task(draft_markdown: str, facts_markdown: str | None) -> tuple[list
     return extract_figures(draft_markdown), (parse_facts_ledger(facts_markdown) if facts_markdown else {}), *compute_paragraph_blocks(draft_markdown)
 
 
+def _is_affected_by_source_read_errors(
+    fig: ExtractedFigure,
+    source_read_errors: dict[str, Any] | None,
+    facts_ledger: dict[str, dict[str, Any]] | None = None,
+) -> bool:
+    """Return True if ``fig`` depends on a provenance or evidence source that failed to read."""
+    if not source_read_errors:
+        return False
+    prov_err = bool(source_read_errors.get("provenance"))
+    thesis_err = bool(source_read_errors.get("thesis"))
+    failed_ev_ids = {str(x).replace("-", "").upper() for x in (source_read_errors.get("evidence_ids") or ()) if x}
+    has_ev_ref_err = bool(source_read_errors.get("evidence_refs") or failed_ev_ids)
+    targets = list(fig.footnote_targets) if fig.footnote_targets else ([fig.footnote_target] if fig.footnote_target else [])
+    if not targets:
+        return prov_err or thesis_err or has_ev_ref_err
+    expanded: list[str] = list(targets)
+    if facts_ledger:
+        for t in list(targets):
+            if t.startswith("f:"):
+                frow = facts_ledger.get(t[2:].strip())
+                if isinstance(frow, dict) and (sub := str(frow.get("ref") or "").strip()):
+                    expanded.append(sub)
+    for t in expanded:
+        if t.startswith("prov:") and prov_err:
+            return True
+        if t.startswith("evidence:"):
+            if thesis_err:
+                return True
+            eid_norm = t.split(":", 1)[1].strip().replace("-", "").upper()
+            if eid_norm and eid_norm in failed_ev_ids:
+                return True
+    return False
+
+
 def _prepare_and_recall_task(
     extracted: list[ExtractedFigure], *, thesis_doc: dict[str, Any] | None, models_doc: dict[str, Any] | None,
     model_cells: dict[str, dict[str, Any]] | None, provenance_records: dict[str, dict[str, Any]] | None,
     facts_ledger: dict[str, dict[str, Any]], metric_aliases: dict[str, list[str]] | None,
     evidence_ref_bodies: dict[str, str] | None, draft_path: str, match_deadline: float | None,
     collect_candidates: bool, pre_settled_by_id: dict[str, MatchOutcome] | None = None, skip_judge_ids: set[str] | None = None,
+    source_read_errors: dict[str, Any] | None = None,
 ) -> tuple[list[MatchOutcome], dict[str, list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]], dict[int, list[dict[str, Any]]]]:
     cache = SourceParseCache()
-    outcomes = match_figures(extracted, thesis_doc=thesis_doc, models_doc=models_doc, model_cells=model_cells, provenance_records=provenance_records, facts_ledger=facts_ledger, metric_aliases=metric_aliases, source_cache=cache, evidence_ref_bodies=evidence_ref_bodies, draft_path=draft_path, deadline=match_deadline, pre_settled_by_id=pre_settled_by_id)
+    outcomes = match_figures(
+        extracted, thesis_doc=thesis_doc, models_doc=models_doc, model_cells=model_cells,
+        provenance_records=provenance_records, facts_ledger=facts_ledger, metric_aliases=metric_aliases,
+        source_cache=cache, evidence_ref_bodies=evidence_ref_bodies, draft_path=draft_path,
+        deadline=match_deadline, pre_settled_by_id=pre_settled_by_id, source_read_errors=source_read_errors,
+    )
     if not collect_candidates:
         return outcomes, {}, {}
     p_sec, p_idx = _collect_judge_candidates(outcomes, thesis_doc=thesis_doc, models_doc=models_doc, model_cells=model_cells, provenance_records=provenance_records, facts_ledger=facts_ledger, metric_aliases=metric_aliases, source_cache=cache, evidence_ref_bodies=evidence_ref_bodies, draft_path=draft_path, deadline=match_deadline, skip_judge_ids=skip_judge_ids)
@@ -1471,13 +1648,14 @@ async def aaudit_draft(
     user_id: str, workspace_id: str | None = None, thread_id: str | None = None,
     previous_audit_md: str | None = None, previous_paragraph_cache: dict[str, Any] | str | None = None,
     require_paragraph_cache_hmac: bool = False, prompt_version: str | None = None, deadline: float | None = None,
+    source_read_errors: dict[str, Any] | None = None,
 ) -> AuditResult:
     """Single-round model-first figure audit: Extract -> Citation check & wide recall -> LLM judge -> Mechanical verify."""
     if not user_id or not str(user_id).strip():
         raise ValueError("user_id is required")
     user_id = str(user_id).strip()
     config_fp = await resolve_audit_config_fingerprint(user_id, use_llm_judge=use_llm_judge, prompt_version=prompt_version)
-    if previous_audit_md:
+    if previous_audit_md and not source_read_errors:
         cached = try_load_reusable_audit_from_md(
             previous_audit_md, draft_markdown=draft_markdown, thesis_doc=thesis_doc, models_doc=models_doc,
             model_cells=model_cells, provenance_records=provenance_records, facts_markdown=facts_markdown,
@@ -1521,7 +1699,11 @@ async def aaudit_draft(
             evidence_ref_bodies=evidence_ref_bodies, draft_path=draft_path, sources_sha256=sources_sha,
         ) for blk in para_blocks
     }
-    valid_cached_paras = load_paragraph_cache(previous_paragraph_cache, sources_sha256=sources_sha, config_fingerprint=config_fp, require_hmac=require_paragraph_cache_hmac)
+    valid_cached_paras = (
+        {}
+        if source_read_errors
+        else load_paragraph_cache(previous_paragraph_cache, sources_sha256=sources_sha, config_fingerprint=config_fp, require_hmac=require_paragraph_cache_hmac)
+    )
     cached_outcomes_by_id, reused_para_hashes, reused_fig_count = _restore_cached_paragraphs(extracted, para_blocks, line_to_block, valid_cached_paras, para_source_digests)
 
     labeling_stats: dict[str, Any] = {"cached_paragraphs": len(reused_para_hashes), "cached_figures": reused_fig_count} if reused_para_hashes else {}
@@ -1532,7 +1714,7 @@ async def aaudit_draft(
             provenance_records=provenance_records, facts_ledger=facts_ledger, metric_aliases=metric_aliases,
             evidence_ref_bodies=evidence_ref_bodies, draft_path=draft_path, match_deadline=deadline,
             collect_candidates=use_llm_judge, pre_settled_by_id=cached_outcomes_by_id,
-            skip_judge_ids=set(cached_outcomes_by_id) or None,
+            skip_judge_ids=set(cached_outcomes_by_id) or None, source_read_errors=source_read_errors,
             timeout_s=max(0.0, deadline - time.monotonic()) + max(_DEADLINE_GRACE_S, _DETERMINISTIC_MATCH_FLOOR_S),
             label="audit.match",
         )
@@ -1563,12 +1745,44 @@ async def aaudit_draft(
             mark_unjudged_incomplete(outcomes, set())
             section_batches = []
 
+        scheduled_figs_by_idx: dict[int, ExtractedFigure] = {}
+        slice_verdicts_by_idx: dict[int, list[tuple[str, dict[str, Any]]]] = {}
+        for _sec_title, b_items in section_batches:
+            for idx, fig, _cands in b_items:
+                scheduled_figs_by_idx[idx] = fig
+                slice_verdicts_by_idx.setdefault(idx, [])
+
         async def _judge_batch(sec_title: str, batch_items: list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]) -> None:
             async with sem:
                 verdicts_map = await judge_figures_batch_with_llm(batch_items, section_title=sec_title, user_id=user_id, workspace_id=workspace_id, thread_id=thread_id, deadline=deadline)
-            for idx, fig, _ in batch_items:
+            for idx, _fig, _ in batch_items:
+                verdict_pair = verdicts_map.get(idx, ("uncertain", {"reason": "uncertain", "hint": "无法判断 — 交由 PM 决定", "incomplete_reason": "missing_item"}))
+                slice_verdicts_by_idx[idx].append(verdict_pair)
+
+        if section_batches:
+            task_to_indices: dict[asyncio.Task[None], list[int]] = {}
+            tasks = []
+            for sec_title, b_items in section_batches:
+                t = asyncio.create_task(_judge_batch(sec_title, b_items))
+                task_to_indices[t] = [idx for idx, _, _ in b_items]
+                tasks.append(t)
+            done, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - time.monotonic()) + _DEADLINE_GRACE_S)
+            for p_task in pending:
+                p_task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+                for p_task in pending:
+                    for idx in task_to_indices.get(p_task, []):
+                        slice_verdicts_by_idx[idx].append(("uncertain", {"reason": "uncertain", "hint": "核验步超时 — 交由 PM 决定", "incomplete_reason": "timeout"}))
+            for d_task in done:
+                if not d_task.cancelled() and (exc := d_task.exception()) is not None:
+                    logger.warning("Judge batch task failed with exception: %s", exc)
+                    for idx in task_to_indices.get(d_task, []):
+                        slice_verdicts_by_idx[idx].append(("uncertain", {"reason": "uncertain", "hint": "无法判断（核验任务异常）— 交由 PM 决定", "incomplete_reason": "llm_error"}))
+
+            for idx, fig in scheduled_figs_by_idx.items():
                 out = outcomes[idx]
-                bucket, detail = verdicts_map.get(idx, ("uncertain", {"reason": "uncertain", "hint": "无法判断 — 交由 PM 决定", "incomplete_reason": "missing_item"}))
+                bucket, detail = _merge_figure_slice_verdicts(slice_verdicts_by_idx.get(idx, []), pending_cands_by_idx.get(idx, []))
                 if detail.get("metric") and not fig.metric:
                     fig.metric = str(detail["metric"])
                 if detail.get("period") and not fig.period:
@@ -1585,46 +1799,27 @@ async def aaudit_draft(
                     outcomes[idx] = MatchOutcome(figure=fig, matched=False, reason="source_conflict", ref=detail.get("ref"), excerpt=str(detail.get("quote") or ""), hint=str(detail.get("hint") or ""), candidates=out.candidates)
                 elif bucket == "uncertain":
                     outcomes[idx] = MatchOutcome(figure=fig, matched=False, reason="uncertain", hint=str(detail.get("hint") or "无法判断 — 交由 PM 决定"), candidates=out.candidates, incomplete_reason=str(detail.get("incomplete_reason") or ""))
+                elif _is_affected_by_source_read_errors(fig, source_read_errors, facts_ledger):
+                    outcomes[idx] = MatchOutcome(figure=fig, matched=False, reason="uncertain", hint="部分来源读取失败，无法确认来源里没有该项 — 交由 PM 决定", candidates=out.candidates, incomplete_reason="source_read_error")
                 else:
                     has_cit = bool(fig.footnote_target or fig.footnote_targets)
                     outcomes[idx] = MatchOutcome(figure=fig, matched=False, reason="unverified", hint=str(detail.get("hint") or ("来源里没有这一项" if has_cit else "无引用，未在来源中找到")), candidates=out.candidates, unverified_category="来源里没有该项" if has_cit else "无脚注")
-
-        if section_batches:
-            task_to_indices: dict[asyncio.Task[None], list[int]] = {}
-            tasks = []
-            for sec_title, b_items in section_batches:
-                t = asyncio.create_task(_judge_batch(sec_title, b_items))
-                task_to_indices[t] = [idx for idx, _, _ in b_items]
-                tasks.append(t)
-            done, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - time.monotonic()) + _DEADLINE_GRACE_S)
-            for p_task in pending:
-                p_task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-                for p_task in pending:
-                    for idx in task_to_indices.get(p_task, []):
-                        out = outcomes[idx]
-                        if not out.matched and not out.figure.exempt and out.reason not in CONTRADICTED_REASONS and out.reason != "uncertain":
-                            outcomes[idx] = MatchOutcome(figure=out.figure, matched=False, reason="uncertain", hint="核验步超时 — 交由 PM 决定", candidates=out.candidates, incomplete_reason="timeout")
-            for d_task in done:
-                if not d_task.cancelled() and (exc := d_task.exception()) is not None:
-                    logger.warning("Judge batch task failed with exception: %s", exc)
-                    for idx in task_to_indices.get(d_task, []):
-                        out = outcomes[idx]
-                        if not out.matched and not out.figure.exempt and out.reason not in CONTRADICTED_REASONS:
-                            outcomes[idx] = MatchOutcome(figure=out.figure, matched=False, reason="uncertain", hint="无法判断（核验任务异常）— 交由 PM 决定", candidates=out.candidates, incomplete_reason="llm_error")
         outcomes = await _finalize_outcomes(outcomes, pending_cands_by_idx=pending_cands_by_idx)
     else:
         outcomes = await _finalize_outcomes(outcomes, pending_cands_by_idx=None)
 
-    labeling_incomplete = any(bool(o.incomplete_reason) for o in outcomes)
+    labeling_incomplete = any(bool(o.incomplete_reason) for o in outcomes) or bool(source_read_errors)
     built = await _build_result_isolated(draft_sha, extracted, outcomes, labeling_incomplete, labeling_stats)
     built.reused, built.inputs_sha256, built.config_sha256 = False, inputs_sha, cfg_sha
     built.audit_model, built.prompt_version = eff_model, eff_prompt_ver
     built.missing_citation_table_count = count_unparsed_citations_when_table_missing(draft_markdown)
     built.model_unit_warnings = _extract_model_unit_warnings(model_cells, built.matches, built.unmatched)
     built.model_file_sha256s = _extract_model_file_sha256s(model_cells)
-    built.paragraph_cache = _build_paragraph_cache_payload(para_blocks, line_to_block, outcomes, para_source_digests=para_source_digests, sources_sha256=sources_sha, config_fingerprint=config_fp)
+    built.paragraph_cache = (
+        {}
+        if source_read_errors
+        else _build_paragraph_cache_payload(para_blocks, line_to_block, outcomes, para_source_digests=para_source_digests, sources_sha256=sources_sha, config_fingerprint=config_fp)
+    )
     return built
 
 

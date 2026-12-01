@@ -509,11 +509,25 @@ async def _load_evidence_ref_bodies(
     backend: Any,
     thesis_doc: dict[str, Any] | None,
     draft_path: str = "",
+    *,
+    read_errors: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Load workspace file bodies referenced by `thesis.json` `evidence[].source.ref`, excluding the draft itself."""
     if backend is None or not isinstance(thesis_doc, dict):
         return {}
     out: dict[str, str] = {}
+    failed_paths: dict[str, str] = {}
+
+    def _record_err(ref_p: str, ev_obj: dict[str, Any], err_txt: str) -> None:
+        if read_errors is None:
+            return
+        read_errors.setdefault("evidence_refs", {})[ref_p] = err_txt
+        eid = str(ev_obj.get("id") or "").strip()
+        if eid:
+            ev_ids = read_errors.setdefault("evidence_ids", [])
+            if eid not in ev_ids:
+                ev_ids.append(eid)
+
     for ev in thesis_doc.get("evidence") or []:
         if not isinstance(ev, dict) or _is_legacy_thesis_evidence(ev):
             continue
@@ -522,7 +536,33 @@ async def _load_evidence_ref_bodies(
             continue
         if ref_path in out:
             continue
-        text = await _read_optional_text(backend, ref_path)
+        if ref_path in failed_paths:
+            _record_err(ref_path, ev, failed_paths[ref_path])
+            continue
+        text: str | None = None
+        read_exc: Exception | None = None
+        if hasattr(backend, "aread_text"):
+            try:
+                val = await backend.aread_text(ref_path)
+                text = val if isinstance(val, str) else None
+            except FileNotFoundError:
+                text = None
+            except Exception as exc:
+                read_exc = exc
+        elif hasattr(backend, "adownload_file_bytes"):
+            try:
+                raw = await backend.adownload_file_bytes(ref_path)
+                text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else None
+            except FileNotFoundError:
+                text = None
+            except Exception as exc:
+                read_exc = exc
+        if read_exc is not None:
+            err_msg = str(read_exc) or type(read_exc).__name__
+            logger.warning("Failed to read evidence ref %s: %s", ref_path, err_msg)
+            failed_paths[ref_path] = err_msg
+            _record_err(ref_path, ev, err_msg)
+            continue
         if isinstance(text, str) and text.strip():
             out[ref_path] = text
     return out
@@ -820,6 +860,7 @@ async def _load_workspace_provenance(
     initial_limit: int = 300,
     max_limit: int = 1500,
     deadline: float | None = None,
+    read_errors: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Load provenance records and inline bodies for threads in ``workspace_id`` using tiered + on-demand retrieval.
 
@@ -966,7 +1007,9 @@ async def _load_workspace_provenance(
                         for row in await cur.fetchall():
                             _add_row(row)
     except Exception as e:
-        logger.debug("Could not load provenance records for workspace %s: %s", workspace_id, e)
+        logger.warning("Could not load provenance records for workspace %s: %s", workspace_id, e)
+        if read_errors is not None:
+            read_errors["provenance"] = str(e) or type(e).__name__
     return out
 
 
@@ -1012,9 +1055,15 @@ async def run_check_draft(
     # time) before the budgeted phases even began.
     audit_deadline = time.monotonic() + get_dalton_config().publish.audit_total_timeout_s
 
+    source_read_errors: dict[str, Any] = {}
     if thesis_doc is None:
-        t_row = await db_knowledge.latest_valid_version(workspace_id, "thesis")
-        thesis_doc = t_row["content"] if t_row else None
+        try:
+            t_row = await db_knowledge.latest_valid_version(workspace_id, "thesis")
+            thesis_doc = t_row["content"] if t_row else None
+        except Exception as e:
+            logger.warning("Could not load thesis document for workspace %s: %s", workspace_id, e)
+            source_read_errors["thesis"] = str(e) or type(e).__name__
+            thesis_doc = None
     if models_doc is None:
         m_row = await db_knowledge.latest_valid_version(workspace_id, "models")
         models_doc = m_row["content"] if m_row else None
@@ -1034,6 +1083,7 @@ async def run_check_draft(
             draft_text=draft_text,
             referenced_ids=_extract_referenced_prov_ids(draft_text, facts_text),
             deadline=audit_deadline,
+            read_errors=source_read_errors,
         )
     if model_cells is None:
         model_cells = await _load_referenced_model_cells(
@@ -1041,7 +1091,7 @@ async def run_check_draft(
         )
     if evidence_ref_bodies is None:
         evidence_ref_bodies = await _load_evidence_ref_bodies(
-            backend, thesis_doc, draft_path=draft_path
+            backend, thesis_doc, draft_path=draft_path, read_errors=source_read_errors
         )
 
     unrecalc_warnings = await _check_unrecalculated_models(
@@ -1055,7 +1105,7 @@ async def run_check_draft(
     # bodies included), so it runs in a subprocess with its own capped sub-budget
     # when an existing sidecar is present.
     cached_audit = None
-    if existing_audit_md:
+    if existing_audit_md and not source_read_errors:
         cache_check_deadline = min(
             audit_deadline, time.monotonic() + _CACHE_CHECK_MAX_S
         )
@@ -1127,6 +1177,7 @@ async def run_check_draft(
             previous_paragraph_cache=existing_para_cache,
             require_paragraph_cache_hmac=bool(get_dalton_audit_cache_hmac_key()),
             deadline=audit_deadline,
+            **({"source_read_errors": source_read_errors} if source_read_errors else {}),
         )
     except AuditBuildTimeout as e:
         # The assembly phase died at its grace budget: no sidecars to write,
@@ -1750,6 +1801,7 @@ async def _run_publish_state_machine(
     prov_records: dict[str, dict[str, Any]] | None = None
     model_cells: dict[str, dict[str, Any]] | None = None
     evidence_ref_bodies: dict[str, str] | None = None
+    source_read_errors: dict[str, Any] = {}
     if status in ("audit_failed", "review_revise", "review_unavailable") and not created:
         if request_id is not None:
             # Round-5 item 2: an EXPLICIT request_id re-entry never rewrites
@@ -1774,12 +1826,13 @@ async def _run_publish_state_machine(
             draft_text=draft_text,
             referenced_ids=_extract_referenced_prov_ids(draft_text, facts_text),
             deadline=audit_deadline,
+            read_errors=source_read_errors,
         )
         model_cells = await _load_referenced_model_cells(
             backend, draft_text, facts_text, models_doc
         )
         evidence_ref_bodies = await _load_evidence_ref_bodies(
-            backend, thesis_doc, draft_path=draft_path
+            backend, thesis_doc, draft_path=draft_path, read_errors=source_read_errors
         )
         try:
             current_inputs_sha = await run_in_heavy_subprocess(
@@ -1902,6 +1955,7 @@ async def _run_publish_state_machine(
                 draft_text=draft_text,
                 referenced_ids=_extract_referenced_prov_ids(draft_text, facts_text),
                 deadline=audit_deadline,
+                read_errors=source_read_errors,
             )
         if model_cells is None:
             model_cells = await _load_referenced_model_cells(
@@ -1909,14 +1963,14 @@ async def _run_publish_state_machine(
             )
         if evidence_ref_bodies is None:
             evidence_ref_bodies = await _load_evidence_ref_bodies(
-                backend, thesis_doc, draft_path=draft_path
+                backend, thesis_doc, draft_path=draft_path, read_errors=source_read_errors
             )
         audit_path, annotated_path = _derive_sidecar_paths(draft_path)
         para_cache_path = _derive_para_cache_path(draft_path)
         existing_audit_md = await _read_optional_text(backend, audit_path)
         existing_para_cache = await _read_optional_text(backend, para_cache_path)
         audit = None
-        if existing_audit_md:
+        if existing_audit_md and not source_read_errors:
             cache_check_deadline = min(
                 audit_deadline, time.monotonic() + _CACHE_CHECK_MAX_S
             )
@@ -1958,6 +2012,7 @@ async def _run_publish_state_machine(
                     previous_paragraph_cache=existing_para_cache,
                     require_paragraph_cache_hmac=True,
                     deadline=audit_deadline,
+                    **({"source_read_errors": source_read_errors} if source_read_errors else {}),
                 )
             except Exception as e:
                 # Design §7.3: audit execution failures (timeout / call error) degrade

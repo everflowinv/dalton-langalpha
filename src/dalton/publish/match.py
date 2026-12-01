@@ -825,11 +825,39 @@ def _broken(fig: ExtractedFigure, hint: str, keys: list[str] | None = None) -> M
     return MatchOutcome(figure=fig, matched=False, reason="unverified", hint=hint, lock_unverified=True, unverified_category="来源不可读", broken_ref_keys=list(keys or ()))
 
 
+def _source_read_uncertain(fig: ExtractedFigure, hint: str) -> MatchOutcome:
+    return MatchOutcome(figure=fig, matched=False, reason="uncertain", hint=hint, lock_unverified=True, incomplete_reason="source_read_error")
+
+
+def resolve_provenance_target(
+    pid: str, prov_map: dict[str, dict[str, Any]]
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Resolve a ``prov:<pid>`` reference to a single canonical ``(full_pid, record)`` pair."""
+    key = (pid or "").strip()
+    if not key or not prov_map:
+        return None, None
+    if key in prov_map and isinstance(prov_map[key], dict):
+        return key, prov_map[key]
+    id_matches = [
+        (k, v)
+        for k, v in prov_map.items()
+        if isinstance(v, dict)
+        and (str(v.get("identifier") or "") == key or str(v.get("document_id") or "") == key)
+    ]
+    if len(id_matches) == 1:
+        return id_matches[0]
+    pfx_matches = [(k, v) for k, v in prov_map.items() if isinstance(v, dict) and k.startswith(key)]
+    if len(pfx_matches) == 1:
+        return pfx_matches[0]
+    return None, None
+
+
 def _check_target_exists(
     fig: ExtractedFigure, target_ref: str, *,
     evidence_by_id: dict[str, dict[str, Any]], prov_map: dict[str, dict[str, Any]],
     facts_map: dict[str, dict[str, Any]], cells_map: dict[str, dict[str, Any]],
     draft_path: str = "", _visited: set[str] | None = None, _scoped_path: str | None = None,
+    source_read_errors: dict[str, Any] | None = None,
 ) -> MatchOutcome | None:
     if target_ref.startswith("f:") or re.match(r"^(?:[\w./-]+[./])?facts\.md#", target_ref, re.IGNORECASE):
         raw_ref = target_ref[2:].strip() if target_ref.startswith("f:") else target_ref.strip()
@@ -853,7 +881,11 @@ def _check_target_exists(
             return _broken(fig, f"事实台账中没有条目 {lookup_key}，请检查引用的键名和对应的 facts.md 文件", [f"f:{lookup_key}"])
         ref_str = str(frow.get("ref") or "").strip()
         if ref_str.startswith(("evidence:", "model:", "prov:", "f:")) or re.match(r"^(?:[\w./-]+[./])?facts\.md#", ref_str, re.IGNORECASE):
-            return _check_target_exists(fig, ref_str, evidence_by_id=evidence_by_id, prov_map=prov_map, facts_map=facts_map, cells_map=cells_map, draft_path=draft_path, _visited=visited, _scoped_path=exp_path)
+            return _check_target_exists(
+                fig, ref_str, evidence_by_id=evidence_by_id, prov_map=prov_map, facts_map=facts_map,
+                cells_map=cells_map, draft_path=draft_path, _visited=visited, _scoped_path=exp_path,
+                source_read_errors=source_read_errors,
+            )
         return _broken(fig, f"事实台账条目 {lookup_key} 没有可用的数值") if frow.get("value") is None else None
 
     if target_ref.startswith("evidence:"):
@@ -866,6 +898,8 @@ def _check_target_exists(
                     ev, eid = v_ev, k_id
                     break
         if not ev:
+            if (source_read_errors or {}).get("thesis"):
+                return _source_read_uncertain(fig, f"证据库（thesis）读取失败，无法确认 {target_ref} — 交由 PM 决定")
             return _broken(fig, f"Evidence {eid} not found in thesis.json", [f"evidence:{eid}"])
         if _is_legacy_thesis_evidence(ev):
             return _broken(fig, "旧认知中的说法，尚未用原始来源核实")
@@ -886,8 +920,10 @@ def _check_target_exists(
 
     if target_ref.startswith("prov:"):
         pid = target_ref.split(":", 1)[1].strip()
-        prec = prov_map.get(pid) or next((v for k, v in prov_map.items() if k.startswith(pid) or str(v.get("identifier") or "") == pid or str(v.get("document_id") or "") == pid), None)
+        _resolved_pid, prec = resolve_provenance_target(pid, prov_map)
         if not prec:
+            if (source_read_errors or {}).get("provenance"):
+                return _source_read_uncertain(fig, f"来源记录（provenance）读取失败，无法确认 {target_ref} — 交由 PM 决定")
             return _broken(fig, f"Provenance record {pid} not found", [f"prov:{pid}"])
         return _broken(fig, f"来源记录 {pid} 指向草稿自身，不能用于核实") if _is_draft_provenance_record(prec, draft_path) else None
 
@@ -901,6 +937,7 @@ def match_figures(
     facts_ledger: dict[str, dict[str, Any]] | None = None, metric_aliases: dict[str, list[str]] | None = None,
     source_cache: SourceParseCache | None = None, evidence_ref_bodies: dict[str, str] | None = None,
     draft_path: str = "", deadline: float | None = None, pre_settled_by_id: dict[str, MatchOutcome] | None = None,
+    source_read_errors: dict[str, Any] | None = None,
 ) -> list[MatchOutcome]:
     """Deterministic pre-check: mark structural blockquotes exempt and verify explicit citation keys exist and are readable."""
     evidence_by_id = {str(e["id"]): e for e in ((thesis_doc or {}).get("evidence") or []) if isinstance(e, dict) and "id" in e}
@@ -925,6 +962,7 @@ def match_figures(
 
         broken_hints: list[str] = []
         broken_keys: list[str] = []
+        uncertain_hints: list[str] = []
         if fig.duplicate_citations:
             broken_hints.append(f"{'、'.join(fig.duplicate_citations)} 在引用表中重复定义")
             broken_keys.extend(k for k in fig.duplicate_citations if k not in broken_keys)
@@ -932,12 +970,21 @@ def match_figures(
             broken_hints.append(f"{'、'.join(fig.missing_citations)} 在引用表中没有对应项")
             broken_keys.extend(k for k in fig.missing_citations if k not in broken_keys)
         for t in targets:
-            if (err_out := _check_target_exists(fig, t, evidence_by_id=evidence_by_id, prov_map=prov_map, facts_map=facts_map, cells_map=cells_map, draft_path=draft_path)) is not None:
-                if err_out.hint and err_out.hint not in broken_hints:
-                    broken_hints.append(err_out.hint)
-                broken_keys.extend(k for k in err_out.broken_ref_keys if k not in broken_keys)
+            if (err_out := _check_target_exists(
+                fig, t, evidence_by_id=evidence_by_id, prov_map=prov_map, facts_map=facts_map,
+                cells_map=cells_map, draft_path=draft_path, source_read_errors=source_read_errors,
+            )) is not None:
+                if err_out.reason == "uncertain":
+                    if err_out.hint and err_out.hint not in uncertain_hints:
+                        uncertain_hints.append(err_out.hint)
+                else:
+                    if err_out.hint and err_out.hint not in broken_hints:
+                        broken_hints.append(err_out.hint)
+                    broken_keys.extend(k for k in err_out.broken_ref_keys if k not in broken_keys)
         if broken_hints:
             outcomes.append(_broken(fig, "；".join(broken_hints), broken_keys))
+        elif uncertain_hints:
+            outcomes.append(_source_read_uncertain(fig, "；".join(uncertain_hints)))
         else:
             outcomes.append(MatchOutcome(figure=fig, matched=False, reason="unverified", hint=f"来源里没有这一项（{targets[0]}）" if targets else "来源里没有这一项", unverified_category="来源里没有该项"))
     return outcomes
@@ -948,7 +995,53 @@ def match_figures(
 # ---------------------------------------------------------------------------
 
 
-def _extract_hit_window(body: str, fig: ExtractedFigure, *, window: int = 1000, source_cache: SourceParseCache | None = None) -> str:
+def _estimate_text_tokens(text: str) -> int:
+    if not text:
+        return 0
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    return non_ascii + (len(text) - non_ascii + 3) // 4
+
+
+def split_text_into_chunks(
+    body: str, *, max_tokens_per_chunk: int = 3500, overlap_chars: int = 120
+) -> list[str]:
+    """Split a long source text into overlapping chunks covering 100% of ``body`` within ``max_tokens_per_chunk``."""
+    if not body:
+        return []
+    cap = max(100, int(max_tokens_per_chunk))
+    if _estimate_text_tokens(body) <= cap:
+        return [body]
+    chunks: list[str] = []
+    n = len(body)
+    start = 0
+    while start < n:
+        tok_est = 0
+        end = start
+        while end < n:
+            ch = body[end]
+            tok_est += 4 if ord(ch) > 127 else 1
+            if tok_est > cap * 4 and end > start:
+                break
+            end += 1
+        if end < n:
+            # Prefer a nearby sentence/newline boundary inside the last 15% of the chunk
+            search_lo = start + max(1, int((end - start) * 0.85))
+            for sep_idx in range(end - 1, search_lo - 1, -1):
+                if body[sep_idx] in "\n。！？!?；;":
+                    end = sep_idx + 1
+                    break
+        chunks.append(body[start:end])
+        if end >= n:
+            break
+        eff_overlap = min(overlap_chars, max(0, (end - start) // 4))
+        start = max(start + 1, end - eff_overlap)
+    return chunks
+
+
+def _extract_hit_window(
+    body: str, fig: ExtractedFigure, *, window: int = 1000, source_cache: SourceParseCache | None = None,
+    q_tokens: set[str] | None = None,
+) -> str:
     if not body or len(body) <= window:
         return body
     hit_span: tuple[int, int] | None = None
@@ -984,6 +1077,12 @@ def _extract_hit_window(body: str, fig: ExtractedFigure, *, window: int = 1000, 
                 break
     if hit_span is None and fig.period and (fp := normalize_period(fig.period)) and (idx := body.lower().find(fp.lower())) >= 0:
         hit_span = (idx, idx + len(fp))
+    if hit_span is None and q_tokens:
+        low_body = body.lower()
+        for tok in sorted(q_tokens, key=len, reverse=True):
+            if len(tok) >= 2 and (idx := low_body.find(tok)) >= 0:
+                hit_span = (idx, idx + len(tok))
+                break
     if hit_span is None:
         return body[:window]
     start = max(0, (hit_span[0] + hit_span[1]) // 2 - window // 2)
@@ -1060,6 +1159,13 @@ def retrieve_candidate_sources(
     fn_targets = _expand_cited_targets(raw_fn, facts_ledger)
     fn_targets_norm = {t.replace("-", "").upper() for t in fn_targets}
     fn_model_norms = {_normalize_model_spec(t.split(":", 1)[1]) for t in fn_targets if t.startswith("model:")}
+    prov_map = provenance_records or {}
+    cited_prov_ids: set[str] = set()
+    for t in fn_targets:
+        if t.startswith("prov:"):
+            r_pid, _ = resolve_provenance_target(t.split(":", 1)[1].strip(), prov_map)
+            if r_pid:
+                cited_prov_ids.add(r_pid)
 
     loc = fig.location or {}
     q_text = " ".join(str(x or "") for x in (fig.metric, loc.get("row"), loc.get("col"), loc.get("sentence"), loc.get("context_prefix")))
@@ -1104,19 +1210,37 @@ def retrieve_candidate_sources(
         ref_path, ref_body = _resolve_evidence_ref_body(ev, evidence_ref_bodies, draft_path=draft_path)
         if _is_draft_self_ref(ref_path, draft_path) and not fig_lines:
             continue
-        ref_snip = ""
+        ev_identity = str((ev.get("source") or {}).get("identity") or "")
+        base_combined = fact_str
+        if fig_lines:
+            base_combined = f"{base_combined} | Figures: {'; '.join(fig_lines)}".strip(" |")
         if ref_body:
             rv, rp = _text_vp(ref_body)
             val_hit, per_hit = max(val_hit, rv), max(per_hit, rp)
             raw_hit = max(raw_hit, int(bool(fig.raw and fig.raw in ref_body)))
-            ref_snip = _extract_hit_window(ref_body, fig, window=1000, source_cache=cache)
-        combined = fact_str
-        if fig_lines:
-            combined = f"{combined} | Figures: {'; '.join(fig_lines)}".strip(" |")
-        if ref_snip:
-            combined = f"{combined} | Ref({ref_path}): {ref_snip}".strip(" |")
+            if fn_hit and len(ref_body) > 1000 and not (val_hit or raw_hit):
+                ref_chunks = split_text_into_chunks(ref_body, max_tokens_per_chunk=3500, overlap_chars=120)
+                for c_idx, chunk_txt in enumerate(ref_chunks):
+                    prefix = f"{base_combined} | " if (c_idx == 0 and base_combined) else ""
+                    chunk_combined = f"{prefix}Ref({ref_path}) [{c_idx + 1}/{len(ref_chunks)}]: {chunk_txt}".strip(" |")
+                    _add(fn_hit, chunk_combined, per_hit, val_hit, raw_hit, {
+                        "source_id": eid, "ref": f"evidence:{eid}", "kind": "evidence",
+                        "source_identity": ev_identity, "text": chunk_combined, "is_cited": True,
+                        "source_truncated": False,
+                    })
+                continue
+            ref_snip = _extract_hit_window(ref_body, fig, window=1000, source_cache=cache, q_tokens=q_tokens)
+            combined = f"{base_combined} | Ref({ref_path}): {ref_snip}".strip(" |")
+            truncated = len(ref_body) > len(ref_snip)
+        else:
+            combined = base_combined
+            truncated = False
         if combined:
-            _add(fn_hit, combined, per_hit, val_hit, raw_hit, {"source_id": eid, "ref": f"evidence:{eid}", "kind": "evidence", "source_identity": str((ev.get("source") or {}).get("identity") or ""), "text": combined, "is_cited": bool(fn_hit)})
+            _add(fn_hit, combined, per_hit, val_hit, raw_hit, {
+                "source_id": eid, "ref": f"evidence:{eid}", "kind": "evidence",
+                "source_identity": ev_identity, "text": combined, "is_cited": bool(fn_hit),
+                "source_truncated": truncated,
+            })
 
     # 1b. thesis.json market_view.figures[]
     if mv_figs := (((thesis_doc or {}).get("market_view") or {}).get("figures") or []):
@@ -1164,18 +1288,28 @@ def retrieve_candidate_sources(
         })
 
     # 3. provenance_records
-    for pid, prec in (provenance_records or {}).items():
+    for pid, prec in prov_map.items():
         if not isinstance(prec, dict) or _is_draft_provenance_record(prec, draft_path):
             continue
         body = str(prec.get("body") or prec.get("body_inline") or prec.get("result_snippet") or "")
         if not body:
             continue
         val_hit, per_hit = _text_vp(body)
-        p_text = _extract_hit_window(body, fig, window=1000, source_cache=cache)
-        fn_hit = int(f"prov:{pid}" in fn_targets)
-        _add(fn_hit, p_text, per_hit, val_hit, int(bool(fig.raw and fig.raw in body)), {
-            "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": p_text, "source_sha256": str(prec.get("result_sha256") or ""), "is_cited": bool(fn_hit),
-        })
+        raw_hit = int(bool(fig.raw and fig.raw in body))
+        fn_hit = int(pid in cited_prov_ids)
+        sha = str(prec.get("result_sha256") or "")
+        if fn_hit and len(body) > 1000 and not (val_hit or raw_hit):
+            for chunk_txt in split_text_into_chunks(body, max_tokens_per_chunk=3500, overlap_chars=120):
+                _add(fn_hit, chunk_txt, per_hit, val_hit, raw_hit, {
+                    "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": chunk_txt,
+                    "source_sha256": sha, "is_cited": True, "source_truncated": False,
+                })
+        else:
+            p_text = _extract_hit_window(body, fig, window=1000, source_cache=cache, q_tokens=q_tokens)
+            _add(fn_hit, p_text, per_hit, val_hit, raw_hit, {
+                "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": p_text,
+                "source_sha256": sha, "is_cited": bool(fn_hit), "source_truncated": len(body) > len(p_text),
+            })
 
     # 4. facts_ledger
     for fid, frow in (facts_ledger or {}).items():
