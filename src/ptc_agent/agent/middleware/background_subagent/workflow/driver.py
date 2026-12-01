@@ -223,6 +223,8 @@ class _ChildRun:
             "partial_artifacts": list(self.partial_artifacts),
             # DALTON-HOOK(workflow-attach-files): metadata for injected attachments.
             **({"attached_files": list(self.attached_files)} if self.attached_files else {}),
+            # DALTON-HOOK(subagent-actual-model): persist final executed model on child record.
+            **({"actual_model": self.actual_model} if self.actual_model else {}),
             "error": error,
             "truncated": self.truncated,
             "full_result_ref": {"task_id": task_id} if task_id else None,
@@ -851,6 +853,12 @@ class WorkflowDriver:
         return stages
 
     def _actual_child_model(self, subagent_type: str, task: BackgroundTask | None) -> str | None:
+        # DALTON-HOOK(subagent-actual-model): prefer the last model that actually
+        # answered a step inside the child (captures mid-run resilience fallback).
+        if task is not None:
+            executed = getattr(task, "actual_model_key", None)
+            if isinstance(executed, str) and executed.strip():
+                return executed.strip()
         # DALTON-HOOK(subagent-cross-family-reviewer): read the actual executed model
         # (including any pre-dispatch/runtime fallback or override) for a child task.
         runs_on = getattr(task, "runs_on", None) if task is not None else None
@@ -1914,6 +1922,8 @@ class WorkflowDriver:
                     subagent_type=rec["subagent_type"],
                     workflow_phase=phase,
                     child_task_id=run.task.task_id,
+                    # DALTON-HOOK(subagent-actual-model): emit initial actual model on child_started.
+                    **({"actual_model": run.actual_model} if run.actual_model else {}),
                 )
                 self._inflight[seq] = {
                     "task": run.task,
@@ -1921,6 +1931,12 @@ class WorkflowDriver:
                     "started_at": run.started_at,
                 }
                 await self._await_child(run)
+                # DALTON-HOOK(subagent-actual-model): refresh actual_model after child finishes
+                # so mid-run ModelResilienceMiddleware fallback is reflected in child_done and record.
+                run.actual_model = (
+                    self._actual_child_model(rec["subagent_type"], run.task)
+                    or run.actual_model
+                )
                 # Read-only accrual at child completion: the turn collector
                 # later snapshots-and-clears per_call_records when it bills,
                 # so this must run first (and must never clear them itself).
@@ -2003,6 +2019,8 @@ class WorkflowDriver:
             error=run.error,
             tokens_used=run.tokens_used,
             tokens_spent=self._tokens_spent,
+            # DALTON-HOOK(subagent-actual-model): emit final actual model on child_done.
+            **({"actual_model": run.actual_model} if run.actual_model else {}),
         )
         await self._write_json(f"children/{seq:03d}.json", run.to_record())
         # DALTON-HOOK(modeling-error-class): record non-ok child error with

@@ -60,6 +60,7 @@ export interface WorkflowLifecycleFrame {
   child_task_id?: unknown;
   duration_s?: unknown;
   tokens_used?: unknown;
+  actual_model?: unknown; // DALTON-HOOK(subagent-actual-model)
   /** child_done / run_completed */
   status?: unknown;
   error?: unknown;
@@ -80,6 +81,8 @@ export interface WorkflowChild {
   durationS: number | null;
   error: string | null;
   tokensUsed: number | null;
+  // DALTON-HOOK(subagent-actual-model): final model key used by this workflow child.
+  actualModel?: string | null;
 }
 
 export interface WorkflowRunState {
@@ -339,6 +342,7 @@ export function applyWorkflowLifecycle(
     case 'child_started': {
       const seq = asNumber(evt.seq);
       if (seq == null) return state;
+      const actualModel = asString(evt.actual_model)?.trim() || null; // DALTON-HOOK(subagent-actual-model)
       return {
         ...state,
         children: upsertChild(state.children, seq, {
@@ -347,6 +351,7 @@ export function applyWorkflowLifecycle(
           phase: asString(evt.workflow_phase),
           childTaskId: asString(evt.child_task_id),
           status: 'running',
+          ...(actualModel ? { actualModel } : {}),
         }),
       };
     }
@@ -354,6 +359,7 @@ export function applyWorkflowLifecycle(
       const seq = asNumber(evt.seq);
       if (seq == null) return state;
       const status = asString(evt.status);
+      const actualModel = asString(evt.actual_model)?.trim() || null; // DALTON-HOOK(subagent-actual-model)
       return {
         ...state,
         children: upsertChild(state.children, seq, {
@@ -363,6 +369,7 @@ export function applyWorkflowLifecycle(
           childTaskId: asString(evt.child_task_id),
           error: asString(evt.error),
           tokensUsed: asNumber(evt.tokens_used),
+          ...(actualModel ? { actualModel } : {}),
         }),
         tokensSpent: asNumber(evt.tokens_spent) ?? state.tokensSpent,
       };

@@ -19,7 +19,7 @@ import {
   type SubagentDataLike,
   type SubagentHistoryLike,
 } from '../../session/subagents/resolveSubagentTelemetry';
-import { taskRunFromWire } from '../../session/subagents/taskRuns';
+import { latestRun, taskRunFromWire } from '../../session/subagents/taskRuns'; // DALTON-HOOK(subagent-actual-model)
 import {
   resolveWorkflowRun as resolveWorkflowRunPure,
   type WorkflowRunState,
@@ -134,6 +134,9 @@ export function useSubagentTabs({
         // Only the live stream stamps a display id; a card opened from history
         // has none, and its id still names the task.
         const taskId = taskIdFromAgentId(id);
+        // DALTON-HOOK(subagent-actual-model): read latest run's actual model for SubagentStatusBar.
+        const latestTaskRun = latestRun(getTaskRuns?.(id) ?? []);
+        const cardActualModel = typeof sd?.actualModel === 'string' ? sd.actualModel : undefined;
         return {
           id,
           name: sd?.displayId || (taskId ? `Task-${taskId}` : t('chat.worker')),
@@ -154,6 +157,8 @@ export function useSubagentTabs({
           isMainAgent: false,
           ownerTaskId: sd?.ownerTaskId,
           workflowRun: sd?.workflowRun,
+          model: latestTaskRun?.model,
+          actualModel: latestTaskRun?.actualModel ?? cardActualModel,
         };
       })
       .reverse();
@@ -168,7 +173,7 @@ export function useSubagentTabs({
       subagentAgents: visible.slice(0, maxSubagents),
       excessSubagents: visible.slice(maxSubagents),
     };
-  }, [cards, hiddenAgentIds, t]);
+  }, [cards, hiddenAgentIds, t, getTaskRuns]);
 
   // Per-subagent telemetry resolver consumed by MessageList. Maps a message
   // segment's `subagentId` (a toolCallId) through `resolveSubagentIdToAgentId`
@@ -266,6 +271,7 @@ export function useSubagentTabs({
     const existingType = cards[cardId]?.subagentData?.type;
     const existingStatus = cards[cardId]?.subagentData?.status;
     const existingOwner = cards[cardId]?.subagentData?.ownerTaskId;
+    const existingActualModel = cards[cardId]?.subagentData?.actualModel;
     const finalDescription = history?.description || existingDescription || overrides.description || '';
     const finalPrompt = history?.prompt || existingPrompt || overrides.prompt || '';
     const finalType = history?.type || existingType || overrides.type || 'general-purpose';
@@ -273,6 +279,7 @@ export function useSubagentTabs({
     // (overrides) covers replayed threads whose child lanes have no history
     // entry — the owner drives back-navigation and sidebar hiding.
     const finalOwner = history?.ownerTaskId || existingOwner || overrides.ownerTaskId;
+    const finalActualModel = overrides.actualModel || (typeof existingActualModel === 'string' ? existingActualModel : undefined); // DALTON-HOOK(subagent-actual-model)
     // A card that already settled terminal is authoritative: never downgrade it to
     // a stale non-terminal history value (a history entry can still read 'running'
     // when the ledger hasn't refreshed locally yet). A genuine resume — a separate
@@ -304,6 +311,7 @@ export function useSubagentTabs({
       isActive: !history && (isLive || !isTerminalStatus(finalStatus)),
     };
     if (finalOwner) updateData.ownerTaskId = finalOwner;
+    if (finalActualModel) updateData.actualModel = finalActualModel; // DALTON-HOOK(subagent-actual-model)
     if (isLive) {
       // Card is actively streaming — preserve its current status and currentTool.
       // Overwriting these causes a brief "completed" flash in the SubagentStatusBar.
@@ -413,7 +421,7 @@ export function useSubagentTabs({
 
   // Open subagent task (navigate to subagent tab) - shared between MessageList and DetailPanel
   const handleOpenSubagentTask = useCallback((subagentInfo: SubagentInfo) => {
-    const { subagentId, description, prompt, type, status, ownerTaskId } = subagentInfo;
+    const { subagentId, description, prompt, type, status, ownerTaskId, actualModel } = subagentInfo; // DALTON-HOOK(subagent-actual-model)
     // Resolve subagentId (may be toolCallId from segment) to stable agent_id for card operations
     const agentId = resolveSubagentIdToAgentId
       ? resolveSubagentIdToAgentId(subagentId)
@@ -424,7 +432,7 @@ export function useSubagentTabs({
       return;
     }
 
-    refreshSubagentCard(agentId, { description, prompt, type, status, ownerTaskId });
+    refreshSubagentCard(agentId, { description, prompt, type, status, ownerTaskId, actualModel });
     void hydrateTaskStatusIfStale(agentId);
     hydrateTranscriptThenRefresh(agentId, { description, prompt, type, status, ownerTaskId });
 

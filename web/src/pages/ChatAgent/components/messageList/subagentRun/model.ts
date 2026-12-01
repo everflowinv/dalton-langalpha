@@ -182,7 +182,12 @@ export function describeMember(
   const startMs = ran
     ? telemetry?.startedAtMs ?? (live ? launchedAt(member.toolCallProcess) : undefined)
     : undefined;
-  const model = ran ? telemetry?.model : undefined;
+  // DALTON-HOOK(subagent-actual-model): reflect final actualModel even if provider was absent.
+  const model = ran
+    ? (telemetry?.actualModel && telemetry.model?.id !== telemetry.actualModel
+        ? { id: telemetry.actualModel, provider: '' }
+        : telemetry?.model ?? (telemetry?.actualModel ? { id: telemetry.actualModel, provider: '' } : undefined))
+    : undefined;
   return {
     id: member.subagentId,
     type: task.type,

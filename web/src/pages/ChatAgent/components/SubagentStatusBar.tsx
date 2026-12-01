@@ -7,7 +7,8 @@ import iconRoboSing from '../../../assets/img/icon-robo-sing.png';
 import { isImeComposing } from '@/lib/ime';
 import Markdown from './Markdown';
 import { deriveSubagentStatus } from '../session/subagents/subagentStatus';
-import { SubagentStatusIcon } from './taskStatusUi';
+import { resolveSubagentModelValue, SubagentModelBadge, SubagentStatusIcon } from './taskStatusUi'; // DALTON-HOOK(subagent-actual-model)
+import type { RunModel } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
 import './NavigationPanel.css';
 
 interface AgentMessage {
@@ -27,6 +28,9 @@ interface Agent {
   currentTool?: string;
   toolCalls?: number;
   messages?: AgentMessage[];
+  // DALTON-HOOK(subagent-actual-model): actual model used by this subagent run.
+  model?: RunModel;
+  actualModel?: string;
   [key: string]: unknown;
 }
 
@@ -169,7 +173,7 @@ function SubagentStatusBar({ agent, onSendInstruction }: SubagentStatusBarProps)
 
         {/* Info */}
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
               {agent.name}
             </span>
@@ -182,6 +186,8 @@ function SubagentStatusBar({ agent, onSendInstruction }: SubagentStatusBarProps)
             >
               {agent.type}
             </span>
+            {/* DALTON-HOOK(subagent-actual-model): show actual model used when available. */}
+            <SubagentModelBadge model={resolveSubagentModelValue(agent.model, agent.actualModel)} />
           </div>
           {agent.description && (
             <div

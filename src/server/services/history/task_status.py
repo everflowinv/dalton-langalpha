@@ -53,27 +53,61 @@ def _artifact_run_id(data: Any) -> str | None:
     return str(run_id) if run_id else None
 
 
+def _actual_model_key(row: dict[str, Any]) -> str | None:  # DALTON-HOOK(subagent-actual-model)
+    raw = row.get("actual_model_key")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    model = row.get("model")
+    if isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"].strip():
+        return model["id"].strip()
+    return None
+
+
 def _model(row: dict[str, Any]) -> RunModel | None:
     """The row's recorded model, or None for a row admitted before every run
     recorded its model."""
+    # DALTON-HOOK(subagent-actual-model): prefer actual_model_key when it
+    # differs from admission's model (e.g. mid-run fallback without RunModel),
+    # and resolve its catalog provider when possible.
+    actual_key = row.get("actual_model_key")
+    actual_key = actual_key.strip() if isinstance(actual_key, str) and actual_key.strip() else None
     model = row.get("model")
-    if not (isinstance(model, dict) and model.get("id") and model.get("provider")):
-        return None
-    effort = model.get("effort")
-    return {
-        "id": str(model["id"]),
-        "provider": str(model["provider"]),
-        **({"effort": effort} if isinstance(effort, str) and effort else {}),
-    }
+    if (
+        isinstance(model, dict)
+        and model.get("id")
+        and model.get("provider")
+        and (actual_key is None or str(model["id"]).strip() == actual_key)
+    ):
+        effort = model.get("effort")
+        return {
+            "id": str(model["id"]),
+            "provider": str(model["provider"]),
+            **({"effort": effort} if isinstance(effort, str) and effort else {}),
+        }
+    if actual_key is not None:
+        try:
+            from src.llms.llm import LLM
+
+            entry = LLM.get_model_config().get_model_config(actual_key) or {}
+            provider = entry.get("provider")
+            if isinstance(provider, str) and provider.strip():
+                return {"id": actual_key, "provider": provider.strip()}
+        except Exception:
+            pass
+    return None
 
 
 def _telemetry(row: dict[str, Any]) -> dict[str, Any]:
     """A run's bounds and model, from its ledger row: no finish while it
     runs, no model for a row that recorded none."""
+    model = _model(row)
+    # DALTON-HOOK(subagent-actual-model): include actual_model key alongside model.
+    actual_model = _actual_model_key(row)
     return {
         "started_ms": epoch_ms(row.get("started_at")),
         "finished_ms": epoch_ms(row.get("finalized_at")),
-        "model": _model(row),
+        "model": model,
+        **({"actual_model": actual_model} if actual_model else {}),
     }
 
 
@@ -267,7 +301,8 @@ def stamp_task_artifact_data(
     detail = details[task_id]
     payload = {**(data.get("payload") or {}), "status": detail["status"]}
     run = run_telemetry(detail, _artifact_run_id(data)) or {}
-    for key in ("started_ms", "finished_ms", "model"):
+    # DALTON-HOOK(subagent-actual-model): stamp actual_model alongside model.
+    for key in ("started_ms", "finished_ms", "model", "actual_model"):
         if run.get(key) is not None:
             payload[key] = run[key]
     if not status_only:

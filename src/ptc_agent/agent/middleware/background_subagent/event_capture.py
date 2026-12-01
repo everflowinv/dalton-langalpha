@@ -33,6 +33,11 @@ from ptc_agent.agent.middleware.tool.empty_call_retry import (
     malformed_call_stop_reason,
     output_cap_stop_reason,
 )
+from src.llms.model_identity import (  # DALTON-HOOK(subagent-actual-model)
+    api_model_id,
+    catalog_model,
+    client_effort,
+)
 from src.llms.reasoning_payload import is_unfinished_reply
 from src.server.utils.content_normalizer import normalize_text_content
 
@@ -143,8 +148,58 @@ class SubagentEventCaptureMiddleware(AgentMiddleware):
         # of the task: a tool call it returns is never run.
         if TAG_NOSTREAM in ((var_child_runnable_config.get() or {}).get("tags") or ()):
             return response
-        await self.capture(response.result[0] if response.result else None)
+        ai_msg = response.result[0] if response.result else None
+        # DALTON-HOOK(subagent-actual-model): record the last model client that
+        # actually answered a completed step (captures mid-run resilience fallback).
+        if (
+            ai_msg
+            and not is_unfinished_reply(ai_msg)
+            and output_cap_stop_reason(ai_msg) is None
+            and malformed_call_stop_reason(ai_msg) is None
+        ):
+            self._record_actual_model(getattr(request, "model", None))
+        await self.capture(ai_msg)
         return response
+
+    def _record_actual_model(self, client: Any) -> None:
+        # DALTON-HOOK(subagent-actual-model): stamp the last actually-executed
+        # model key and RunModel onto the active BackgroundTask.
+        if client is None or not self.registry:
+            return
+        tool_call_id = current_background_tool_call_id.get()
+        if not tool_call_id:
+            return
+        task = self.registry.get_by_tool_call_id(tool_call_id)
+        if task is None:
+            return
+        model_key = catalog_model(client) or api_model_id(client)
+        if not isinstance(model_key, str) or not model_key.strip():
+            return
+        model_key = model_key.strip()
+        task.actual_model_key = model_key
+        meta = getattr(client, "metadata", None)
+        provider = (
+            meta.get("pricing_provider") or meta.get("provider")
+            if isinstance(meta, dict)
+            else None
+        )
+        if not (isinstance(provider, str) and provider.strip()):
+            try:
+                from src.llms.llm import LLM
+
+                entry = LLM.get_model_config().get_model_config(model_key) or {}
+                provider = entry.get("provider")
+            except Exception:
+                provider = None
+        if isinstance(provider, str) and provider.strip():
+            effort = client_effort(client)
+            task.actual_model = {
+                "id": model_key,
+                "provider": provider.strip(),
+                **({"effort": effort} if isinstance(effort, str) and effort else {}),
+            }
+        else:
+            task.actual_model = None
 
     async def capture(self, ai_msg: Any) -> None:
         """Capture a reply's tool calls into the per-task event stream, for

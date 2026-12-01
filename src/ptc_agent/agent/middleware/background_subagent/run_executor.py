@@ -8,6 +8,7 @@ namespace-owner handles, never itself.
 """
 
 import asyncio
+import inspect  # DALTON-HOOK(subagent-actual-model)
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -496,6 +497,16 @@ async def _flush_held_delta(
         )
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:  # DALTON-HOOK(subagent-actual-model)
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 async def _settle_terminal_run(
     task: BackgroundTask,
     *,
@@ -548,6 +559,17 @@ async def _settle_terminal_run(
     # on the snapshot, not the (resettable) task field.
     if run_ledger is not None and task_run_id:
         try:
+            # DALTON-HOOK(subagent-actual-model): persist the last actually-executed
+            # model onto subagent_runs.replay_facts when recorded during the run.
+            finalize_extra: dict[str, Any] = {}
+            if task.actual_model_key and _accepts_kwarg(
+                run_ledger.finalize_task_run, "actual_model_key"
+            ):
+                finalize_extra["actual_model_key"] = task.actual_model_key
+            if task.actual_model and _accepts_kwarg(
+                run_ledger.finalize_task_run, "actual_model"
+            ):
+                finalize_extra["actual_model"] = task.actual_model
             finalized = await run_ledger.finalize_task_run(
                 task_run_id,
                 "cancelled" if task.cancelled else ledger_status,
@@ -559,6 +581,7 @@ async def _settle_terminal_run(
                 # steering_returned frames — they must precede the
                 # terminal frame, and nothing may follow it.
                 defer_run_end=True,
+                **finalize_extra,
             )
             run_finalized = True
             cas_applied = bool(finalized.get("applied"))
@@ -603,11 +626,31 @@ async def _settle_terminal_run(
     # as complete.
     if run_finalized and cas_applied and not task.redis_write_failed:
         try:
+            # DALTON-HOOK(subagent-actual-model): carry the run's final actual
+            # model on run_end so live subagent UI reflects mid-run model switches.
+            run_end_extra: dict[str, Any] = {}
+            facts = run_row.get("replay_facts")
+            facts_dict = facts if isinstance(facts, dict) else {}
+            final_model = task.actual_model or facts_dict.get("model")
+            final_actual_key = (
+                task.actual_model_key
+                or facts_dict.get("actual_model_key")
+                or (final_model.get("id") if isinstance(final_model, dict) else None)
+            )
+            if isinstance(final_model, dict) and _accepts_kwarg(
+                run_ledger.append_run_end, "model"
+            ):
+                run_end_extra["model"] = final_model
+            if isinstance(final_actual_key, str) and final_actual_key.strip() and _accepts_kwarg(
+                run_ledger.append_run_end, "actual_model"
+            ):
+                run_end_extra["actual_model"] = final_actual_key.strip()
             await run_ledger.append_run_end(
                 task_run_id,
                 task_id=task.task_id,
                 outcome=terminal_status,
                 finalized_at=run_row.get("finalized_at"),
+                **run_end_extra,
             )
         except Exception:
             logger.warning(

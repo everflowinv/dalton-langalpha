@@ -354,19 +354,43 @@ export class ThreadStreamMux {
     const ftype = typeof frame.type === 'string' ? frame.type : 'message_chunk';
     if (ftype === 'run_end') {
       chan.cursor = entryId;
-      const p = frame.payload as { outcome?: unknown; finished?: unknown } | null;
+      const p = frame.payload as {
+        outcome?: unknown;
+        finished?: unknown;
+        model?: unknown;
+        actual_model?: unknown;
+      } | null;
       if (p && typeof p.outcome === 'string') chan.outcome = p.outcome;
       if (p && typeof p.finished === 'number') chan.finishedAt = p.finished;
+      // DALTON-HOOK(subagent-actual-model): update run's model on run_end to reflect mid-run fallback.
+      const endModel = parseRunModel(p?.model);
+      const endActualModel = typeof p?.actual_model === 'string' && p.actual_model.trim() ? p.actual_model.trim() : undefined;
+      if (endModel || endActualModel) {
+        this.reportRun(chan, {
+          ...(endModel ? { model: endModel } : {}),
+          ...(endActualModel ? { actualModel: endActualModel } : {}),
+        });
+      }
       return; // closure is delivered via the chan_close that follows
     }
     if (ftype === 'lane_open') {
       chan.cursor = entryId;
       // The run's first frame, so its model is filed before any content.
-      const open = frame.payload as { launch_tool_call_id?: unknown; model?: unknown } | null;
+      const open = frame.payload as {
+        launch_tool_call_id?: unknown;
+        model?: unknown;
+        actual_model?: unknown;
+      } | null;
       const launch = typeof open?.launch_tool_call_id === 'string' ? open.launch_tool_call_id : undefined;
       const model = parseRunModel(open?.model);
-      if (launch || model) {
-        this.reportRun(chan, { ...(launch ? { launchToolCallId: launch } : {}), ...(model ? { model } : {}) });
+      // DALTON-HOOK(subagent-actual-model): capture actual_model even when RunModel is absent.
+      const actualModel = typeof open?.actual_model === 'string' && open.actual_model.trim() ? open.actual_model.trim() : undefined;
+      if (launch || model || actualModel) {
+        this.reportRun(chan, {
+          ...(launch ? { launchToolCallId: launch } : {}),
+          ...(model ? { model } : {}),
+          ...(actualModel ? { actualModel } : {}),
+        });
       }
       return; // channel metadata, not content
     }

@@ -14,7 +14,7 @@ import {
 import type { SubagentTelemetry } from '../session/subagents/resolveSubagentTelemetry';
 import { useWorkflowRun } from './WorkflowRunContext';
 import { MONO_STACK } from './TaskCardShell';
-import { TaskStatusChip, type TaskCardStatusKind } from './taskStatusUi';
+import { resolveSubagentModelValue, TaskStatusChip, type TaskCardStatusKind } from './taskStatusUi'; // DALTON-HOOK(subagent-actual-model)
 import {
   SECTION_LABEL_STYLE,
   WorkflowChildRow,
@@ -207,12 +207,17 @@ function PhaseGroup({
           ].filter(Boolean).join(' · ');
           const showError =
             child.status !== 'running' && child.status !== 'ok' && !!child.error;
+          const childModel = resolveSubagentModelValue(
+            telemetry?.model,
+            child.actualModel ?? telemetry?.actualModel,
+          ); // DALTON-HOOK(subagent-actual-model)
           return (
             <React.Fragment key={child.seq}>
               <WorkflowChildRow
                 child={child}
                 surface="detail"
                 meta={meta}
+                model={childModel}
                 onOpen={
                   onOpenChild && child.childTaskId ? () => onOpenChild(child) : undefined
                 }
@@ -297,6 +302,8 @@ function WorkflowRunDetail({
         status: identity.status ?? 'active',
         // Ownership drives hierarchical back-navigation (child → this view).
         ownerTaskId: agent.id,
+        // DALTON-HOOK(subagent-actual-model): carry workflow child's actual model into its tab bar.
+        ...(child.actualModel ? { actualModel: child.actualModel } : {}),
       });
     },
     [onOpenChild, agent.id],

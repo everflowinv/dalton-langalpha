@@ -4,6 +4,7 @@ import {
   AlertCircle, Check, ChevronRight, StopCircle, type LucideIcon,
 } from 'lucide-react';
 import { Loader } from '@/components/ui/loader';
+import { SubagentModelBadge, type SubagentModelInput } from './taskStatusUi'; // DALTON-HOOK(subagent-actual-model)
 import type {
   WorkflowChild, WorkflowChildStatus, WorkflowRunState,
 } from '../session/subagents/workflowRunState';
@@ -190,18 +191,22 @@ export function WorkflowChildRow({
   child,
   surface,
   meta,
+  model,
   onOpen,
 }: {
   child: WorkflowChild;
   surface: WorkflowChildRowSurface;
   /** Trailing telemetry cell (tool calls · tokens); detail only. */
   meta?: string;
+  // DALTON-HOOK(subagent-actual-model): actual model override (falls back to child.actualModel).
+  model?: SubagentModelInput;
   /** Makes the row a control that opens the child's own task view. */
   onOpen?: () => void;
 }): React.ReactElement {
   const { t } = useTranslation();
   const ui = CHILD_ROW_UI[surface];
   const cellFontSize = ui.cellFontSize;
+  const effectiveModel = model ?? child.actualModel; // DALTON-HOOK(subagent-actual-model)
   return (
     <div
       role={onOpen ? 'button' : undefined}
@@ -269,6 +274,8 @@ export function WorkflowChildRow({
           {child.subagentType}
         </span>
       )}
+      {/* DALTON-HOOK(subagent-actual-model): show actual model used by this workflow child when present. */}
+      <SubagentModelBadge model={effectiveModel} variant="inline" fontSize={cellFontSize} />
       <span
         style={{
           color: 'var(--color-text-tertiary)',

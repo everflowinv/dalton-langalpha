@@ -11,7 +11,7 @@ import { TermPanel } from './charts/TermPanel';
 import { hostOf, readWebSearch, text } from './charts/cardReaders';
 import { artifactPanel } from './charts/panelArtifacts';
 import Markdown, { CodeBlock } from './Markdown';
-import { TaskStatusChip, taskCardStatusKind } from './taskStatusUi';
+import { SubagentModelBadge, TaskStatusChip, taskCardStatusKind, type SubagentModelInput } from './taskStatusUi'; // DALTON-HOOK(subagent-actual-model)
 import iconRobo from '../../../assets/img/icon-robo.png';
 import iconRoboSing from '../../../assets/img/icon-robo-sing.png';
 import { parseDisplayableResults, buildRichResultMap, resolveSnippet } from './webSearchUtils';
@@ -48,6 +48,8 @@ export interface ToolCallProcessRecord {
   isComplete?: boolean;
   isFailed?: boolean;
   _subagentStatus?: string | null;
+  // DALTON-HOOK(subagent-actual-model): actual model used by this subagent run.
+  _subagentModel?: SubagentModelInput;
   [key: string]: unknown;
 }
 
@@ -104,6 +106,7 @@ export default function ToolCallDetailView({
             type={subagentType}
             subagentId={subagentId}
             subagentStatus={toolCallProcess._subagentStatus || null}
+            subagentModel={toolCallProcess._subagentModel}
             onOpenSubagentTask={onOpenSubagentTask}
           />
         ) : (
@@ -153,6 +156,7 @@ interface TaskToolContentProps {
   type: string;
   subagentId: string | null;
   subagentStatus: string | null;
+  subagentModel?: SubagentModelInput; // DALTON-HOOK(subagent-actual-model)
   onOpenSubagentTask?: (info: SubagentInfo) => void;
 }
 
@@ -166,7 +170,7 @@ interface TaskToolContentProps {
  * which used to render here under a heading reading "Result", telling the
  * reader to call `TaskOutput(...)`. The output lives in the subagent's tab.
  */
-function TaskToolContent({ description, type, subagentId, subagentStatus, onOpenSubagentTask }: TaskToolContentProps): React.ReactElement {
+function TaskToolContent({ description, type, subagentId, subagentStatus, subagentModel, onOpenSubagentTask }: TaskToolContentProps): React.ReactElement {
   const { t } = useTranslation();
 
   const handleGoToSubagent = () => {
@@ -188,11 +192,14 @@ function TaskToolContent({ description, type, subagentId, subagentStatus, onOpen
     // sibling-space-y, not space-y: the chip is inline, so space-y's margin
     // would sit inside its line box instead of below it.
     <div className="sibling-space-y-4">
-      <TaskStatusChip
-        kind={taskCardStatusKind(subagentStatus)}
-        rawStatus={subagentStatus ?? undefined}
-        style={{ paddingLeft: 4 }}
-      />
+      <div className="flex items-center gap-2 flex-wrap" style={{ paddingLeft: 4 }}>
+        <TaskStatusChip
+          kind={taskCardStatusKind(subagentStatus)}
+          rawStatus={subagentStatus ?? undefined}
+        />
+        {/* DALTON-HOOK(subagent-actual-model): show actual model used when available. */}
+        <SubagentModelBadge model={subagentModel} />
+      </div>
 
       {description && (
         <div>

@@ -839,7 +839,9 @@ export async function getSubagentTaskStatus(
   started_ms?: number | null;
   finished_ms?: number | null;
   /** That run's model, present only when it was not its launcher's. */
-  model?: { id: string; provider: string };
+  model?: { id: string; provider: string; effort?: string };
+  // DALTON-HOOK(subagent-actual-model): final actual model key executed by the run.
+  actual_model?: string | null;
 }> {
   const { data } = await api.get(
     `/api/v1/threads/${threadId}/tasks/${taskId}/status`,

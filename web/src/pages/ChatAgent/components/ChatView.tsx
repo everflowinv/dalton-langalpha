@@ -1208,6 +1208,17 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   // Right-panel controller (chatView/useRightPanel).
   const { data: chatComputer } = useComputer(workspaceRecord?.computer_id ?? null);
   const browserOn = useFeatureEnabled(BROWSER_FEATURE);
+  // DALTON-HOOK(subagent-actual-model): surface each task's actual model in DetailPanel.
+  const resolveSubagentModel = useCallback(
+    (toolCallId: string) => {
+      const tlm = resolveSubagentTelemetry(toolCallId);
+      if (!tlm) return undefined;
+      return tlm.actualModel && tlm.model?.id !== tlm.actualModel
+        ? tlm.actualModel
+        : (tlm.model ?? tlm.actualModel);
+    },
+    [resolveSubagentTelemetry],
+  );
   const {
     panelTarget,
     handleTargetHandled,
@@ -1265,6 +1276,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     // DALTON-HOOK(workspace-sharing-settings): suppress preview sandbox startup for colleagues (ro and rw)
     readOnly: teamReadOnly.isColleague,
     isColleague: teamReadOnly.isColleague,
+    resolveSubagentModel,
   });
   // A reader without a Drive sees its links as text.
   const driveOn = useFeatureEnabled('drive');

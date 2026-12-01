@@ -46,6 +46,8 @@ export interface SubagentTelemetry {
   /** The model the run used and its effort; absent on a run from before the
    *  server sent it. */
   model?: RunModel;
+  // DALTON-HOOK(subagent-actual-model): final executed model key (covers fallback or missing provider).
+  actualModel?: string;
   /** Present while the run this launch draws is the task's live one, once
    *  the ledger has said it started. */
   running?: true;
@@ -270,6 +272,8 @@ export function resolveSubagentTelemetry(
       ...(run?.startedAtMs !== undefined ? { startedAtMs: run.startedAtMs } : {}),
       ...(run?.finishedAtMs !== undefined ? { finishedAtMs: run.finishedAtMs } : {}),
       ...(run?.model ? { model: run.model } : {}),
+      // DALTON-HOOK(subagent-actual-model): carry final actual model key alongside RunModel.
+      ...(run?.actualModel ? { actualModel: run.actualModel } : {}),
       ...(currentToolCall ? { currentToolCall } : {}),
       ...(open && open.count > 1 ? { runningCalls: open.count } : {}),
       ...(between ? { between } : {}),
