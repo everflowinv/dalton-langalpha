@@ -248,6 +248,7 @@
     "displayOptions": "Display options",
     "newThread": "New thread",
     "orderBy": "Order by",
+    "itemsShown": "Items shown",
     "workspacesShown": "Workspaces shown",
     "threadsPerWorkspace": "Threads per workspace",
     "all": "All",
