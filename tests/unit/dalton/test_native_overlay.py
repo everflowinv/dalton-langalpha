@@ -1577,7 +1577,6 @@ _CARBON_USAGE = {
     "output_tokens": 1_000_000,
     "cached_tokens": 1_000_000,
 }
-_CARBON_NOTIONAL_USD = 12.1
 
 
 def test_gemini_4_carbon_client_request_and_upstream_notional_price(monkeypatch):
@@ -1711,7 +1710,11 @@ def test_gemini_4_carbon_client_request_and_upstream_notional_price(monkeypatch)
         )
         assert billed["total_cost"] == 0.0
         assert billed["platform_cost"] == 0.0
-        assert billed["notional_cost"] == pytest.approx(_CARBON_NOTIONAL_USD)
+        assert billed["notional_cost"] == pytest.approx(
+            float(carbon_cash["input"])
+            + float(carbon_cash["output"])
+            + float(carbon_cash["cached_input"])
+        )
 
     clamped = LLM(
         "gemini-4-carbon-low-oauth",
