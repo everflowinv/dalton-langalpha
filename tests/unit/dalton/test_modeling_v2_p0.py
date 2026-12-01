@@ -12853,11 +12853,11 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
 
     drv_hb, _ = _make_driver_with_child("run-r9-hb", on_entered=hb_entered, finish_event=hb_release)
     hb_task = asyncio.create_task(drv_hb.run())
-    await asyncio.wait_for(hb_entered.wait(), timeout=15.0)
-    await asyncio.wait_for(hb_waiting.wait(), timeout=15.0)
+    await asyncio.wait_for(hb_entered.wait(), timeout=8.0)
+    await asyncio.wait_for(hb_waiting.wait(), timeout=8.0)
     initial_lock = json.loads((ws / mlock.MODELING_LOCK_PATH).read_text(encoding="utf-8"))
     hb_allow.set()
-    await asyncio.wait_for(hb_after_renew.wait(), timeout=15.0)
+    await asyncio.wait_for(hb_after_renew.wait(), timeout=8.0)
     renewed_lock = json.loads((ws / mlock.MODELING_LOCK_PATH).read_text(encoding="utf-8"))
     assert renewed_lock["status"] == "locked" and renewed_lock["run_id"] == "run-r9-hb"
     assert renewed_lock.get("renewed_at") == initial_lock["acquired_at"] + 20.0
@@ -12876,7 +12876,7 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
         slow_unwind_event=allow_unwind,
     )
     slow_task = asyncio.create_task(drv_slow.run())
-    await asyncio.wait_for(slow_entered.wait(), timeout=15.0)
+    await asyncio.wait_for(slow_entered.wait(), timeout=8.0)
     slow_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await slow_task
@@ -12920,7 +12920,7 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
     sbx_entered = asyncio.Event()
     drv_sbx, _ = _make_driver_with_child("run-r9-sbx-alive", on_entered=sbx_entered)
     sbx_task = asyncio.create_task(drv_sbx.run())
-    await asyncio.wait_for(sbx_entered.wait(), timeout=15.0)
+    await asyncio.wait_for(sbx_entered.wait(), timeout=8.0)
     sbx_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await sbx_task
