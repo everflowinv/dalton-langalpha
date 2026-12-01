@@ -318,7 +318,7 @@ if (missing.length) {
 
 phase('bull/bear 快速版')
 const bb = await agent(
-  `${base} 读 ${R}/ 下全部支线文件与 ${W}/drafts/${D}-background.md，按 .agents/skills/dalton-bullbear/SKILL.md 的快速版方法写成文字版到 ${R}/bullbear-quick.md（机制或估值区间无法识别时按 `no_view` 处理：不编价格带与胜率，写明缺口）/* DALTON_CAP:alphaengine|company_wiki|sales_notes|tmtb|funda_ai */（可补充检索/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */内部库/* /DALTON_CAP *//* DALTON_CAP:company_wiki,alphaengine|sales_notes,alphaengine|tmtb,alphaengine|funda_ai,alphaengine */与 /* /DALTON_CAP *//* DALTON_CAP:alphaengine */AlphaEngine/* /DALTON_CAP */）/* /DALTON_CAP */。缺失支线：${
+  `${base} 读 ${R}/ 下全部支线文件与 ${W}/drafts/${D}-background.md，按 .agents/skills/dalton-bullbear/SKILL.md 的快速版方法写成文字版到 ${R}/bullbear-quick.md（机制或估值区间无法识别时按 \`no_view\` 处理：不编价格带与胜率，写明缺口）/* DALTON_CAP:alphaengine|company_wiki|sales_notes|tmtb|funda_ai */（可补充检索/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */内部库/* /DALTON_CAP *//* DALTON_CAP:company_wiki,alphaengine|sales_notes,alphaengine|tmtb,alphaengine|funda_ai,alphaengine */与 /* /DALTON_CAP *//* DALTON_CAP:alphaengine */AlphaEngine/* /DALTON_CAP */）/* /DALTON_CAP */。缺失支线：${
     missing.join(',') || '无'
   }。`,
   { agentType: 'general-purpose', label: 'bull/bear 快速版', phase: 'bull/bear 快速版', schema: OUT }
