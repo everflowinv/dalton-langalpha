@@ -1569,10 +1569,6 @@ async def test_muse_ember_client_wire_payload_contributor_zero_and_tool_calling(
         assert resp_tool.tool_calls[0]["args"] == {"a": 2, "b": 3}
 
 
-_CARBON_SOURCE = (
-    "https://blog.google/innovation-and-ai/models-and-research/"
-    "gemini-models/introducing-gemini-4-carbon/"
-)
 # Carbon carries no display_name: like Argon and Flash, the picker shows the key.
 _CARBON_BY_EFFORT = {"low": None, "medium": None, "high": None}
 # 2M prompt with 1M cached, plus 1M output: fresh input $2, cache $0.10, output $10.
@@ -1584,9 +1580,9 @@ _CARBON_USAGE = {
 _CARBON_NOTIONAL_USD = 12.1
 
 
-def test_gemini_4_carbon_client_request_and_introductory_notional_price(monkeypatch):
+def test_gemini_4_carbon_client_request_and_upstream_notional_price(monkeypatch):
     """Carbon is three Antigravity identities. The factory writes each effort
-    onto thinkingLevel, and nominal cost is the current introductory card."""
+    onto thinkingLevel, and nominal cost follows the upstream card."""
     from src.dalton.llm.notional_pricing import resolve_notional_card
     from src.dalton.llm.role_policy import family_of, is_text_only
     from src.utils.tracking.core import calculate_cost_from_per_call_records
@@ -1656,16 +1652,16 @@ def test_gemini_4_carbon_client_request_and_introductory_notional_price(monkeypa
         carbon_meta = meta[key]
         assert carbon_meta["billing"] == "subscription"
         assert carbon_meta["tool_calling"] is True
-        assert "notional_ref" not in carbon_meta
-        stored = carbon_meta["notional_pricing"]
-        assert stored["estimated"] is False
-        assert stored["verified_at"] == "2026-11-10"
-        assert stored["source"] == _CARBON_SOURCE
-        assert resolve_notional_card(key) == {
-            "input": 2.0,
-            "output": 10.0,
-            "cached_input": 0.1,
-        }
+        # DALTON: nominal cost follows the upstream card (providers.json), so
+        # the introductory-to-list repricing arrives with the upstream sync.
+        assert carbon_meta["notional_ref"] == "gemini-4-carbon"
+        assert "notional_pricing" not in carbon_meta
+        carbon_cash = find_model_pricing("gemini-4-carbon", provider="gemini")
+        assert carbon_cash is not None
+        card = resolve_notional_card(key)
+        assert card["input"] == float(carbon_cash["input"])
+        assert card["output"] == float(carbon_cash["output"])
+        assert card["cached_input"] == float(carbon_cash["cached_input"])
 
         factory = LLM(key, api_key="fake-ag-token")
         assert factory.model == model_id
