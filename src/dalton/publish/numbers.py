@@ -982,7 +982,6 @@ def extract_figures(markdown_text: str) -> list[ExtractedFigure]:
                 last_cap = stripped
 
         # Prose line scanning
-        is_bq = stripped.startswith(">")
         masked = _mask_excluded_spans(scan_line)
         for sm in _STRUCTURAL_COUNT_RE.finditer(scan_line):
             masked = masked[: sm.start()] + (" " * (sm.end() - sm.start())) + masked[sm.end() :]
@@ -1015,7 +1014,7 @@ def extract_figures(markdown_text: str) -> list[ExtractedFigure]:
                 fn_list=_find_footnotes_for_span(raw_line, raw_end, start_pos=sp_st),
                 loc={"line": line_no, "table": False, "row": None, "col": None, "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": p_exp, "char_start": max(0, sp_st - lead_ws), "char_end": max(0, raw_end - lead_ws)},
                 range_lo=r_lo, range_hi=r_hi, has_exp=has_exp,
-                exempt=is_bq, exempt_reason="blockquote_quote" if is_bq else None,
+                exempt=False, exempt_reason=None,
             )
         i += 1
     return figures
