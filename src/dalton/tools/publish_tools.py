@@ -142,6 +142,29 @@ def _build_check_language_tool(
     return _check_language
 
 
+async def _is_workflow_subagent_call(config: RunnableConfig | None) -> bool:
+    """Return True when ``config`` belongs to a workflow-dispatched subagent run."""
+    cfg = (config or {}).get("configurable") or {}
+    meta = (config or {}).get("metadata") or {}
+    if (
+        cfg.get("workflow_driver_run_id")
+        or cfg.get("workflow_owner_task_id")
+        or meta.get("workflow_driver_run_id")
+    ):
+        return True
+    task_run_id = meta.get("task_run_id") or cfg.get("task_run_id")
+    if task_run_id:
+        try:
+            from src.server.database.runs.lifecycle import get_run_replay_facts
+
+            facts = await get_run_replay_facts(str(task_run_id))
+            if isinstance(facts, dict) and facts.get("workflow_driver_run_id"):
+                return True
+        except Exception:
+            return False
+    return False
+
+
 def create_publish_tools(filesystem_backend: Any = None) -> list[BaseTool]:
     """Build ``[check_draft, check_language, publish_report]`` bound to ``filesystem_backend``."""
 
@@ -161,6 +184,7 @@ def create_publish_tools(filesystem_backend: Any = None) -> list[BaseTool]:
         user_id, workspace_id, thread_id, _ = _extract_run_identity(config)
         if not user_id or not workspace_id:
             return "ERROR: user_id and workspace_id are required in RunnableConfig."
+        in_workflow_subagent = await _is_workflow_subagent_call(config)
         res = await run_check_draft(
             workspace_id=workspace_id,
             draft_path=draft_path,
@@ -169,6 +193,7 @@ def create_publish_tools(filesystem_backend: Any = None) -> list[BaseTool]:
             use_llm_judge=True,
             user_id=user_id,
             thread_id=thread_id,
+            in_workflow_subagent=in_workflow_subagent,
         )
         return str(res["message"])
 

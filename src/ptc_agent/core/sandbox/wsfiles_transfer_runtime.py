@@ -504,6 +504,90 @@ def _tree_bytes(path: str, rel: str) -> tuple[int, list[dict[str, Any]], list[di
     return total, transient, errors
 
 
+# DALTON-HOOK(workflow-run-sync): small workflow-run JSON files under
+# `.agents/threads/<thread>/workflows/<run>/` synced for post-stop analytics.
+_WORKFLOW_RUN_ROOT_FILES = frozenset({"status.json", "error.json"})
+_WORKFLOW_RUN_JSON_SUBDIRS = ("children", "journal")
+
+
+def _iter_workflow_record_files(
+    root: str,
+    excluded: _Exclusions,
+) -> list[tuple[str, str]]:
+    """Return ``[(abs_path, rel_path), ...]`` for allowed workflow run JSON files.
+
+    Matches only regular (non-symlink) files at:
+    - ``.agents/threads/<thread>/workflows/<run>/status.json``
+    - ``.agents/threads/<thread>/workflows/<run>/error.json``
+    - ``.agents/threads/<thread>/workflows/<run>/children/*.json``
+    - ``.agents/threads/<thread>/workflows/<run>/journal/*.json``
+    """
+    threads_abs = os.path.join(root, ".agents", "threads")
+    found: list[tuple[str, str]] = []
+    try:
+        st_threads = os.lstat(threads_abs)
+        if not stat.S_ISDIR(st_threads.st_mode):
+            return found
+        thread_entries = sorted(os.scandir(threads_abs), key=lambda e: e.name)
+    except OSError:
+        return found
+
+    for t_entry in thread_entries:
+        try:
+            if not t_entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        wf_abs = os.path.join(t_entry.path, "workflows")
+        try:
+            st_wf = os.lstat(wf_abs)
+            if not stat.S_ISDIR(st_wf.st_mode):
+                continue
+            run_entries = sorted(os.scandir(wf_abs), key=lambda e: e.name)
+        except OSError:
+            continue
+
+        for r_entry in run_entries:
+            try:
+                if not r_entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            run_rel = f".agents/threads/{t_entry.name}/workflows/{r_entry.name}"
+            for fname in sorted(_WORKFLOW_RUN_ROOT_FILES):
+                f_abs = os.path.join(r_entry.path, fname)
+                f_rel = f"{run_rel}/{fname}"
+                if excluded._left_out_by_glob(f_rel):
+                    continue
+                try:
+                    st_f = os.lstat(f_abs)
+                    if stat.S_ISREG(st_f.st_mode):
+                        found.append((f_abs, f_rel))
+                except OSError:
+                    continue
+            for sub in _WORKFLOW_RUN_JSON_SUBDIRS:
+                sub_abs = os.path.join(r_entry.path, sub)
+                try:
+                    st_sub = os.lstat(sub_abs)
+                    if not stat.S_ISDIR(st_sub.st_mode):
+                        continue
+                    sub_entries = sorted(os.scandir(sub_abs), key=lambda e: e.name)
+                except OSError:
+                    continue
+                for child in sub_entries:
+                    if not child.name.endswith(".json"):
+                        continue
+                    f_rel = f"{run_rel}/{sub}/{child.name}"
+                    if excluded._left_out_by_glob(f_rel):
+                        continue
+                    try:
+                        if child.is_file(follow_symlinks=False):
+                            found.append((child.path, f_rel))
+                    except OSError:
+                        continue
+    return found
+
+
 def scan(spec: dict[str, Any]) -> dict[str, Any]:
     root = _root(spec)
     excluded = _Exclusions(spec)
@@ -512,6 +596,8 @@ def scan(spec: dict[str, Any]) -> dict[str, Any]:
     started_ns = time.time_ns()
     clock_offset_ns = _clock_offset_ns()
     max_file_bytes = spec.get("max_file_bytes")
+    # DALTON-HOOK(workflow-run-sync): per-file size ceiling for synced workflow run JSONs.
+    workflow_record_max_bytes = spec.get("workflow_record_max_bytes")
     prior = spec.get("prior") or {}
     # A listing that only compares sizes and mtimes has no use for digests,
     # and hashing a new multi-GiB file on every status poll is the whole cost.
@@ -519,6 +605,7 @@ def scan(spec: dict[str, Any]) -> dict[str, Any]:
 
     entries: list[dict[str, Any]] = []
     oversized: list[dict[str, Any]] = []
+    skipped_workflow_files: list[dict[str, Any]] = []
     whole_too_large: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     counts = {"hashed": 0, "reused": 0}
@@ -653,6 +740,24 @@ def scan(spec: dict[str, Any]) -> dict[str, Any]:
         root_mode, root_mtime_ns, left_out = None, None, False
     if not left_out:
         walk(root, "")
+        # DALTON-HOOK(workflow-run-sync): include small workflow run JSONs under
+        # `.agents/threads/<thread>/workflows/<run>/` (skipping files over the cap).
+        if isinstance(workflow_record_max_bytes, int) and workflow_record_max_bytes > 0:
+            for wf_abs, wf_rel in _iter_workflow_record_files(root, excluded):
+                try:
+                    st_wf = os.stat(wf_abs, follow_symlinks=False)
+                    if st_wf.st_size > workflow_record_max_bytes:
+                        skipped_workflow_files.append(
+                            {
+                                "path": wf_rel,
+                                "size": st_wf.st_size,
+                                "mtime_ns": st_wf.st_mtime_ns,
+                            }
+                        )
+                        continue
+                    file_entry(wf_abs, wf_rel)
+                except OSError as exc:
+                    errors.append({"path": wf_rel, "error": str(exc), "errno": exc.errno})
     entries.sort(key=lambda e: e["path"])
     return {
         "root_mode": root_mode,
@@ -660,6 +765,7 @@ def scan(spec: dict[str, Any]) -> dict[str, Any]:
         "root_left_out": left_out,
         "entries": entries,
         "oversized": oversized,
+        "skipped_workflow_files": skipped_workflow_files,
         "whole_too_large": whole_too_large,
         "errors": errors,
         "hashed": counts["hashed"],
@@ -682,6 +788,8 @@ def sweep(spec: dict[str, Any]) -> dict[str, Any]:
     one the wall clock has since stepped back past, is changed without a walk.
     """
     excluded = _Exclusions(spec)
+    # DALTON-HOOK(workflow-run-sync): keep sweep parity with workflow run JSON scan.
+    workflow_record_max_bytes = spec.get("workflow_record_max_bytes")
     boot_id = _boot_id()
     offset_ns = _clock_offset_ns()
     changed: list[str] = []
@@ -689,6 +797,88 @@ def sweep(spec: dict[str, Any]) -> dict[str, Any]:
     missing: list[str] = []
     visited = 0
     started = time.monotonic()
+
+    def workflow_records_newer(root: str, mark_ns: int) -> bool:
+        nonlocal visited
+        if not (isinstance(workflow_record_max_bytes, int) and workflow_record_max_bytes > 0):
+            return False
+        threads_abs = os.path.join(root, ".agents", "threads")
+        try:
+            if not stat.S_ISDIR(os.lstat(threads_abs).st_mode):
+                return False
+            t_entries = list(os.scandir(threads_abs))
+        except OSError:
+            return False
+        for t_entry in t_entries:
+            try:
+                if not t_entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            wf_abs = os.path.join(t_entry.path, "workflows")
+            try:
+                st_wf = os.lstat(wf_abs)
+                if not stat.S_ISDIR(st_wf.st_mode):
+                    continue
+                if st_wf.st_ctime_ns >= mark_ns:
+                    return True
+                run_entries = list(os.scandir(wf_abs))
+            except OSError:
+                continue
+            for r_entry in run_entries:
+                try:
+                    if not r_entry.is_dir(follow_symlinks=False):
+                        continue
+                    if r_entry.stat(follow_symlinks=False).st_ctime_ns >= mark_ns:
+                        return True
+                except OSError:
+                    continue
+                run_rel = f".agents/threads/{t_entry.name}/workflows/{r_entry.name}"
+                for fname in _WORKFLOW_RUN_ROOT_FILES:
+                    f_rel = f"{run_rel}/{fname}"
+                    if excluded._left_out_by_glob(f_rel):
+                        continue
+                    f_abs = os.path.join(r_entry.path, fname)
+                    try:
+                        st_f = os.lstat(f_abs)
+                        if not stat.S_ISREG(st_f.st_mode):
+                            continue
+                        if st_f.st_size > workflow_record_max_bytes:
+                            continue
+                        visited += 1
+                        if st_f.st_ctime_ns >= mark_ns:
+                            return True
+                    except OSError:
+                        continue
+                for sub in _WORKFLOW_RUN_JSON_SUBDIRS:
+                    sub_abs = os.path.join(r_entry.path, sub)
+                    try:
+                        st_sub = os.lstat(sub_abs)
+                        if not stat.S_ISDIR(st_sub.st_mode):
+                            continue
+                        if st_sub.st_ctime_ns >= mark_ns:
+                            return True
+                        sub_entries = list(os.scandir(sub_abs))
+                    except OSError:
+                        continue
+                    for child in sub_entries:
+                        if not child.name.endswith(".json"):
+                            continue
+                        f_rel = f"{run_rel}/{sub}/{child.name}"
+                        if excluded._left_out_by_glob(f_rel):
+                            continue
+                        try:
+                            if not child.is_file(follow_symlinks=False):
+                                continue
+                            st_c = child.stat(follow_symlinks=False)
+                            if st_c.st_size > workflow_record_max_bytes:
+                                continue
+                            visited += 1
+                            if st_c.st_ctime_ns >= mark_ns:
+                                return True
+                        except OSError:
+                            continue
+        return False
 
     def newer(abs_dir: str, rel_dir: str, mark_ns: int) -> bool:
         nonlocal visited
@@ -757,7 +947,11 @@ def sweep(spec: dict[str, Any]) -> dict[str, Any]:
             changed.append(key)
             continue
         try:
-            dirty = root_ctime >= mark_ns or newer(root, "", mark_ns)
+            dirty = (
+                root_ctime >= mark_ns
+                or newer(root, "", mark_ns)
+                or workflow_records_newer(root, mark_ns)  # DALTON-HOOK(workflow-run-sync)
+            )
         except OSError:
             dirty = True
         (changed if dirty else unchanged).append(key)

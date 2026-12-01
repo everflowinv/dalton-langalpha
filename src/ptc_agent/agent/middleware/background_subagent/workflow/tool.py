@@ -496,7 +496,38 @@ def create_run_workflow_tool(
         try:
             meta = await acompile_check(script)
         except WorkflowScriptError as error:
-            raise _Refused(f"Invalid workflow script — {error}") from error
+            # DALTON-HOOK(workflow-script-preflight): report script-relative line
+            # numbers for ad-hoc scripts when QuickJS reports wrapper-offset lines.
+            detail = str(error)
+            if script_source != "builtin":
+                from src.dalton.workflows.preflight_check import (
+                    _adjust_compile_error_lines,
+                )
+
+                detail = _adjust_compile_error_lines(detail)
+            raise _Refused(f"Invalid workflow script — {detail}") from error
+        # DALTON-HOOK(workflow-script-preflight): static preflight check for
+        # agent-authored (non-builtin) scripts before admission or subagent dispatch.
+        if script_source != "builtin":
+            from src.dalton.workflows.preflight_check import (
+                WorkflowPreflightError,
+                acheck_workflow_script,
+            )
+
+            raw_subagent_types = getattr(dispatcher, "subagent_types", None)
+            known_subagent_types = (
+                raw_subagent_types
+                if isinstance(raw_subagent_types, (list, tuple, set, frozenset))
+                else None
+            )
+            try:
+                await acheck_workflow_script(
+                    script,
+                    known_subagent_types=known_subagent_types,
+                    skip_compile=True,
+                )
+            except WorkflowPreflightError as error:
+                raise _Refused(f"Invalid workflow script — {error}") from error
         # A name-resolved run is announced, framed and carded under meta.name,
         # so a script saved as one name and declaring another runs as the
         # other everywhere — while the REST surface lists it invalid.

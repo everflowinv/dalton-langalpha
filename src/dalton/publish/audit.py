@@ -136,6 +136,53 @@ _REQUIRED_CACHE_KEYS = (
     "labeling_incomplete",
     "labeling",
 )
+_OPTIONAL_CACHE_KEYS = ("figure_ids",)
+
+
+def build_figure_stable_key(
+    metric: Any,
+    period: Any,
+    raw: Any,
+) -> str:
+    """Build a cross-version stable key for one audited figure from (metric, period, raw)."""
+    norm_metric = " ".join(str(metric or "").split()).lower()
+    raw_period = " ".join(str(period or "").split())
+    norm_period = (normalize_period(raw_period) if raw_period else "") or raw_period.lower()
+    norm_raw = " ".join(str(raw or "").split())
+    return f"{norm_metric}|{norm_period}|{norm_raw}"
+
+
+def build_audit_figure_ids(audit: "AuditResult") -> list[dict[str, Any]]:
+    """Build ``figure_ids`` records for cross-version flag tracking in ``dalton:audit-cache``."""
+    buckets: tuple[tuple[str, list[dict[str, Any]]], ...] = (
+        ("matched", audit.matches),
+        ("contradicted", audit.contradicted),
+        ("unverified", audit.unverified),
+        ("uncertain", audit.uncertain),
+        ("incidental", audit.incidental),
+    )
+    rows: list[dict[str, Any]] = []
+    for status, items in buckets:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            metric = str(item.get("metric") or "")
+            period = str(item.get("period") or "")
+            raw = str(item.get("raw") or "")
+            rows.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "stable_key": build_figure_stable_key(metric, period, raw),
+                    "metric": metric,
+                    "period": period,
+                    "raw": raw,
+                    "status": status,
+                    "reason": str(item.get("reason") or ""),
+                    "line": int(item.get("line") or 0),
+                }
+            )
+    rows.sort(key=lambda r: (r["line"], r["id"], r["stable_key"], r["status"]))
+    return rows
 
 
 def _sign_audit_cache_payload(
@@ -170,8 +217,10 @@ def _validate_and_verify_cache_payload(
     sig = cached.get("hmac_sha256")
     if not isinstance(sig, str) or not sig:
         return None
-    expected_keys = set(_REQUIRED_CACHE_KEYS) | {"hmac_sha256"}
-    if set(cached.keys()) != expected_keys:
+    required_keys = set(_REQUIRED_CACHE_KEYS) | {"hmac_sha256"}
+    allowed_keys = required_keys | set(_OPTIONAL_CACHE_KEYS)
+    cached_keys = set(cached.keys())
+    if not required_keys.issubset(cached_keys) or not cached_keys.issubset(allowed_keys):
         return None
     for k in _REQUIRED_CACHE_STR_KEYS:
         if not isinstance(cached.get(k), str):
@@ -188,12 +237,24 @@ def _validate_and_verify_cache_payload(
         return None
     if not isinstance(cached.get("labeling"), dict):
         return None
+    if "figure_ids" in cached:
+        fids = cached.get("figure_ids")
+        if not isinstance(fids, list) or not all(
+            isinstance(x, dict)
+            and isinstance(x.get("stable_key"), str)
+            and isinstance(x.get("metric"), str)
+            and isinstance(x.get("period"), str)
+            and isinstance(x.get("raw"), str)
+            and isinstance(x.get("status"), str)
+            for x in fids
+        ):
+            return None
     if cached["matched"] != len(cached["matches"]):
         return None
     if cached["unmatched"] != (cached["contradicted"] + cached["unverified"]):
         return None
 
-    unsigned = {k: cached[k] for k in _REQUIRED_CACHE_KEYS}
+    unsigned = {k: cached[k] for k in cached if k != "hmac_sha256"}
     expected_sig = _sign_audit_cache_payload(unsigned, hmac_key=key)
     if not expected_sig or not hmac.compare_digest(sig, expected_sig):
         return None
@@ -2203,6 +2264,7 @@ def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
         "incidental": audit.incidental,
         "labeling_incomplete": audit.labeling_incomplete,
         "labeling": audit.labeling,
+        "figure_ids": build_audit_figure_ids(audit),
     }
     sig = _sign_audit_cache_payload(cache_payload)
     if sig is not None:

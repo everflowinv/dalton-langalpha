@@ -54,6 +54,7 @@ from src.server.services.persistence.sync_result import (
     UnsavedReason,
 )
 from src.server.services.persistence.transfer import (
+    WORKFLOW_RECORD_MAX_BYTES,  # DALTON-HOOK(workflow-run-sync)
     history_cap_bytes,
     scan_cap_bytes,
     PACK_CUTOFF,
@@ -276,6 +277,17 @@ def _triage_scan(
             f"{item.get('size')} bytes exceeds this transfer path's "
             f"{scan_cap} byte limit. Its existing manifest row is kept; the "
             f"file itself is not backed up."
+        )
+    # DALTON-HOOK(workflow-run-sync): log and skip workflow run JSON files over 256 KB
+    # without recording them as unsaved user files or pruning an earlier smaller row.
+    for item in scan.skipped_workflow_files:
+        wf_path = str(item.get("path") or "")
+        if wf_path:
+            oversized_paths.add(wf_path)
+        logger.warning(
+            f"Skipping oversized workflow record {wf_path} in workspace "
+            f"{workspace_id}: {item.get('size')} bytes exceeds "
+            f"{WORKFLOW_RECORD_MAX_BYTES} byte workflow record limit."
         )
     result.unsaved.extend(
         UnsavedFile(str(item["path"]), "history_too_large", item.get("size"))

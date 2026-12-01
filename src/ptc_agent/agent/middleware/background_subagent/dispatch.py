@@ -321,6 +321,16 @@ async def dispatch_background_subagent(
             # task by reading these vars during graph execution.
             current_background_tool_call_id.set(task.tool_call_id)
             current_background_agent_id.set(task.agent_id)
+            # DALTON-HOOK(workflow-check-draft-context): propagate workflow child
+            # ownership onto RunnableConfig.configurable so tools (e.g. check_draft)
+            # can detect workflow-dispatched subagents from runtime context.
+            child_configurable = base_configurable
+            if workflow_driver_run_id or owner_task_id:
+                child_configurable = dict(base_configurable or {})
+                if workflow_driver_run_id:
+                    child_configurable["workflow_driver_run_id"] = workflow_driver_run_id
+                if owner_task_id:
+                    child_configurable["workflow_owner_task_id"] = owner_task_id
             return await run_subagent_graph(
                 subagent_graph,
                 prompt=prompt,
@@ -329,7 +339,7 @@ async def dispatch_background_subagent(
                 subagent_type=subagent_type,
                 registry=mw.registry,
                 tool_call_id=task.tool_call_id,
-                base_configurable=base_configurable,
+                base_configurable=child_configurable,
                 task_run_id=task.task_run_id,
                 time_limit=time_limit,
             )

@@ -53,6 +53,8 @@ publish:
   audit_model: ""
   language_model: ""
   audit_fallback_models: []
+  check_draft:
+    surface_in_workflows: false
 
 autonomy:
   enabled: true

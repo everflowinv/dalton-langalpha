@@ -638,6 +638,11 @@ ALLOWED_HOOKS=(
   "workflow-attach-files"
   "toolless-reviewer"
   "subagent-cross-family-reviewer"
+  # Lane 152 r1: workflow check_draft subagent context propagation, preflight static
+  # checks for non-builtin workflow scripts, and small workflow-run JSON sync (<=256 KB).
+  "workflow-check-draft-context"
+  "workflow-script-preflight"
+  "workflow-run-sync"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

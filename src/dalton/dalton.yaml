@@ -130,6 +130,10 @@ publish:
   consensus_providers:
     - "estimates:"
     - "yf_analysis"
+  check_draft:
+    # 工作流子代理内调用 check_draft 时是否向智能体返回逐条核验清单（默认 false：照常写
+    # .audit.md / .annotated.md，仅返回一行摘要；网页对话主智能体直接调用行为不变）。
+    surface_in_workflows: false
 
 autonomy:
   enabled: true
