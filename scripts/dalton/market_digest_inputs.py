@@ -1066,12 +1066,8 @@ def _load_json_file(path: Path) -> tuple[dict[str, Any] | None, bytes | None, st
     except _OutputRejected as exc:
         return None, None, exc.reason
     try:
-        decoded = raw.decode("utf-8")
-    except UnicodeError:
-        return None, None, "invalid_utf8"
-    try:
-        value = json.loads(decoded)
-    except json.JSONDecodeError:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
         return None, None, "invalid_json"
     if not isinstance(value, dict):
         return None, None, "not_object"
@@ -1449,31 +1445,16 @@ def _fsync_dir_quiet(dir_path: Path) -> None:
         pass
 
 
-def _candidate_emails_covered_by_formal(
-    cand_doc: Mapping[str, Any] | None,
-    formal_doc: Mapping[str, Any] | None,
-) -> bool:
-    """Return True iff every email in ``cand_doc`` is present by non-empty ID in ``formal_doc``."""
-    if not isinstance(cand_doc, Mapping) or not isinstance(formal_doc, Mapping):
-        return False
-    cand_emails = cand_doc.get("emails")
-    formal_emails = formal_doc.get("emails")
-    if not isinstance(cand_emails, list) or not isinstance(formal_emails, list):
-        return False
-    formal_ids = {
-        e["id"].strip()
-        for e in formal_emails
-        if isinstance(e, Mapping) and isinstance(e.get("id"), str) and e["id"].strip()
-    }
-    for e in cand_emails:
-        if not isinstance(e, Mapping):
-            return False
-        raw_id = e.get("id")
-        if not isinstance(raw_id, str) or not raw_id.strip():
-            return False
-        if raw_id.strip() not in formal_ids:
-            return False
-    return True
+def _load_feishu_ingest_module(config: PrepareConfig) -> Any | None:
+    try:
+        script_dir = str((config.repo_root / "scripts" / "dalton" / "research_runtime" / "scripts").resolve())
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import feishu_mail_ingest as fmi  # type: ignore[import-not-found]
+
+        return fmi
+    except Exception:
+        return None
 
 
 def _mark_batch_snapshot_published_best_effort(config: PrepareConfig, batch_id: str) -> None:
@@ -1486,15 +1467,9 @@ def _mark_batch_snapshot_published_best_effort(config: PrepareConfig, batch_id: 
     try:
         conn = sqlite3.connect(str(db_path), timeout=5.0)
         try:
-            cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(email_batch_commits)").fetchall()
-            }
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(email_batch_commits)").fetchall()}
             if cols and "snapshot_published" in cols:
-                conn.execute(
-                    "UPDATE email_batch_commits SET snapshot_published = 1 WHERE batch_id = ?",
-                    (bid,),
-                )
+                conn.execute("UPDATE email_batch_commits SET snapshot_published = 1 WHERE batch_id = ?", (bid,))
                 conn.commit()
         finally:
             conn.close()
@@ -1507,24 +1482,14 @@ def _recover_committed_candidate_for_date(
     date_value: str,
     period: str,
 ) -> bool:
-    """Verify and promote any SQLite-committed candidate snapshot for ``(date_value, period)``.
-
-    Promotes ONLY when the formal snapshot is missing, invalid JSON (NEVER invalid UTF-8),
-    uncommitted, or strictly older than the candidate's ``email_batch_commits`` order.
-    Never overwrites a valid pure-Gmail formal snapshot (one without ``mail_commit``) or a
-    non-UTF-8 corrupt formal snapshot. Deletes an older candidate ONLY after confirming the
-    active formal snapshot already contains all of that candidate's emails.
-    """
+    """Verify and promote any SQLite-committed candidate snapshot for ``(date_value, period)``."""
     directory = config.digest_output_dir
     if directory is None or not directory.is_dir():
         return False
     out_file = _expected_file(directory, _digest_filename(date_value, period))
-    pattern = f".{out_file.name}.candidate.*.tmp"
     try:
-        cand_paths = sorted(directory.glob(pattern))
+        cand_paths = sorted(directory.glob(f".{out_file.name}.candidate.*.tmp"))
     except OSError:
-        return False
-    if not cand_paths:
         return False
 
     out_is_pure_gmail = False
@@ -1532,9 +1497,6 @@ def _recover_committed_candidate_for_date(
     out_doc_valid: dict[str, Any] | None = None
     if out_file.exists() or out_file.is_symlink():
         out_doc, _out_raw, out_err = _load_json_file(out_file)
-        if out_err == "invalid_utf8":
-            logger.warning("Refusing to overwrite non-UTF-8 formal snapshot %s during recovery", out_file.name)
-            return False
         if out_err is None and out_doc is not None and _emails_ok(out_doc, date_value, period) is None:
             out_commit = out_doc.get("mail_commit")
             if isinstance(out_commit, Mapping):
@@ -1545,95 +1507,113 @@ def _recover_committed_candidate_for_date(
             else:
                 out_is_pure_gmail = True
 
+    def _mark_pub(doc_obj: Mapping[str, Any] | None) -> None:
+        if isinstance(doc_obj, Mapping):
+            _mark_batch_snapshot_published_best_effort(
+                config, str((doc_obj.get("mail_commit") or {}).get("batch_id") or "")
+            )
+
+    if not cand_paths:
+        _mark_pub(out_doc_valid)
+        return False
+
     committed_candidates: list[tuple[tuple[int, str], str, Path, dict[str, Any]]] = []
     for cp in cand_paths:
         try:
             doc, _raw, err = _load_json_file(cp)
         except OSError:
             continue
-        if err is not None or doc is None:
-            continue
-        if _emails_ok(doc, date_value, period) is not None:
+        if err is not None or doc is None or _emails_ok(doc, date_value, period) is not None:
             continue
         commit = doc.get("mail_commit")
-        if not isinstance(commit, Mapping):
-            continue
-        info = _batch_commit_info_ro(config, str(commit.get("batch_id") or ""))
-        if info is None:
-            continue
-        row_date, row_period = info[2], info[3]
-        if row_date and row_date != date_value:
-            continue
-        if row_period and row_period != period:
+        info = _batch_commit_info_ro(config, str(commit.get("batch_id") or "")) if isinstance(commit, Mapping) else None
+        if info is None or (info[2] and info[2] != date_value) or (info[3] and info[3] != period):
             continue
         committed_candidates.append(((info[0], info[1]), cp.name, cp, doc))
 
     if not committed_candidates:
+        _mark_pub(out_doc_valid)
         return False
-
     if out_is_pure_gmail:
         return False
 
+    fmi = _load_feishu_ingest_module(config)
     committed_candidates.sort(key=lambda item: (item[0], item[1]))
     best_order, _best_name, best_cp, best_doc = committed_candidates[-1]
     backup_path = out_file.with_name(f".{out_file.name}.last_committed.json")
     needs_promote = out_order is None or best_order > out_order
     promoted = False
+    used_best_via_replace = False
     active_formal_doc: dict[str, Any] | None = out_doc_valid
+
+    def _merge(base: dict[str, Any], donors: Sequence[Mapping[str, Any] | None]) -> tuple[dict[str, Any], bool]:
+        if fmi is not None:
+            merged, changed = fmi.merge_missing_emails_into_formal(base, donors)
+            return (merged if merged is not None else base), changed
+        return base, False
+
+    def _covered(cand: Mapping[str, Any], formal: Mapping[str, Any] | None) -> bool:
+        return bool(fmi.candidate_emails_covered_by_formal(cand, formal)) if fmi is not None else False
+
     if needs_promote:
+        donors: list[Mapping[str, Any] | None] = ([out_doc_valid] if out_doc_valid is not None else []) + [
+            cand_doc for _o, _n, cp, cand_doc in committed_candidates if cp != best_cp
+        ]
+        target_doc, did_merge = _merge(best_doc, donors)
         if out_doc_valid is not None:
             try:
                 _atomic_json(backup_path, out_doc_valid)
             except OSError:
                 pass
         try:
-            os.replace(best_cp, out_file)
+            if did_merge:
+                _atomic_json(out_file, target_doc)
+            else:
+                os.replace(best_cp, out_file)
+                used_best_via_replace = True
             _fsync_dir_quiet(directory)
             promoted = True
-            active_formal_doc = best_doc
+            active_formal_doc = target_doc
+            _mark_pub(target_doc)
+            try:
+                _atomic_json(backup_path, target_doc)
+            except OSError:
+                pass
         except OSError:
             promoted = False
-        if promoted:
-            best_bid = str((best_doc.get("mail_commit") or {}).get("batch_id") or "").strip()
-            _mark_batch_snapshot_published_best_effort(config, best_bid)
-            try:
-                _atomic_json(backup_path, best_doc)
-            except OSError:
-                pass
     elif out_doc_valid is not None:
-        out_bid = str((out_doc_valid.get("mail_commit") or {}).get("batch_id") or "").strip()
-        _mark_batch_snapshot_published_best_effort(config, out_bid)
-
-    if promoted:
-        for _order, _name, cp, cand_doc in committed_candidates:
-            if cp == best_cp:
-                continue
-            if not _candidate_emails_covered_by_formal(cand_doc, active_formal_doc):
-                continue
+        donors = [cand_doc for order, _n, _cp, cand_doc in committed_candidates if out_order is not None and order <= out_order]
+        merged_doc, did_merge = _merge(out_doc_valid, donors)
+        if did_merge:
             try:
-                cp.unlink(missing_ok=True)
+                _atomic_json(backup_path, out_doc_valid)
             except OSError:
                 pass
-    elif not needs_promote:
-        for order, _name, cp, cand_doc in committed_candidates:
-            if out_order is not None and order <= out_order:
-                if not _candidate_emails_covered_by_formal(cand_doc, active_formal_doc):
-                    continue
+            try:
+                _atomic_json(out_file, merged_doc)
+                _fsync_dir_quiet(directory)
+                promoted = True
+                active_formal_doc = merged_doc
                 try:
-                    cp.unlink(missing_ok=True)
+                    _atomic_json(backup_path, merged_doc)
                 except OSError:
                     pass
-    else:
-        # Atomic replace failed: preserve best_cp and any candidate with emails absent from formal snapshot.
-        if out_order is not None:
-            for order, _name, cp, cand_doc in committed_candidates:
-                if order <= out_order and cp != best_cp:
-                    if not _candidate_emails_covered_by_formal(cand_doc, active_formal_doc):
-                        continue
-                    try:
-                        cp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            except OSError:
+                pass
+        _mark_pub(active_formal_doc)
+
+    for order, _name, cp, cand_doc in committed_candidates:
+        if used_best_via_replace and cp == best_cp:
+            continue
+        if not promoted and (out_order is None or order > out_order or cp == best_cp):
+            continue
+        if not _covered(cand_doc, active_formal_doc):
+            continue
+        _mark_pub(cand_doc)
+        try:
+            cp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return promoted
 
 
@@ -1681,8 +1661,12 @@ def _select_digest(
         emails = doc.get("emails")
         if confirmed["status"] == DIGEST_EMPTY_STATUS and isinstance(emails, list) and not emails:
             return doc, raw, "empty", None
-        if use_feishu_checks and _doc_requires_batch_commit(attempt, doc) and not _batch_commit_verified(config, doc):
-            return None, None, "error", "uncommitted_mail_batch"
+        if use_feishu_checks and _doc_requires_batch_commit(attempt, doc):
+            if not _batch_commit_verified(config, doc):
+                return None, None, "error", "uncommitted_mail_batch"
+            _mark_batch_snapshot_published_best_effort(
+                config, str((doc.get("mail_commit") or {}).get("batch_id") or "")
+            )
         return doc, raw, "file", None
     started = str(attempt["started_hkt_date"])
     primary_doc, primary_raw, primary_path, primary_error = _load_digest_file(config, started, period)
@@ -1721,8 +1705,16 @@ def _select_digest(
     if primary and secondary:
         return None, None, "error", "ambiguous"
     if primary:
+        if use_feishu_checks and isinstance(primary[0].get("mail_commit"), Mapping):
+            _mark_batch_snapshot_published_best_effort(
+                config, str((primary[0].get("mail_commit") or {}).get("batch_id") or "")
+            )
         return primary[0], primary[1], "file", None
     if secondary:
+        if use_feishu_checks and isinstance(secondary[0].get("mail_commit"), Mapping):
+            _mark_batch_snapshot_published_best_effort(
+                config, str((secondary[0].get("mail_commit") or {}).get("batch_id") or "")
+            )
         return secondary[0], secondary[1], "file", None
     if uncommitted_seen:
         return None, None, "error", "uncommitted_mail_batch"
@@ -1962,6 +1954,17 @@ def _covering_attempt(state_root: Path, period: str, started: str) -> dict[str, 
     return None
 
 
+def _feishu_attempt_has_live_digest(attempt: Mapping[str, Any]) -> bool:
+    """Return True iff ``attempt`` has a ``still_running`` digest child whose PID is still alive."""
+    digest_obj = attempt.get("digest")
+    if not isinstance(digest_obj, Mapping) or not digest_obj.get("still_running"):
+        return False
+    pid = digest_obj.get("pid")
+    if isinstance(pid, int):
+        return _pid_alive(pid)
+    return True
+
+
 def _reconcile_running_digests(
     state_root: Path,
     period: str,
@@ -1972,6 +1975,19 @@ def _reconcile_running_digests(
         if _is_incompatible_incomplete_feishu_attempt(
             attempt, caller_is_feishu_prod=caller_is_feishu_prod
         ):
+            # Do not mutate or recover an incomplete Feishu attempt in Gmail mode.
+            # If its digest child PID is still alive, wait for it to exit rather than
+            # launching a parallel Gmail write against the same formal digest path;
+            # once the PID is dead, ignore it so Gmail starts cleanly.
+            if _feishu_attempt_has_live_digest(attempt):
+                public = _public_from_attempt(
+                    attempt, digest_invoked=False, tmtb_invoked=False, reused=False
+                )
+                public["ok"] = False
+                public["usable"] = False
+                public["preparation_status"] = "unresolved"
+                public["reason"] = "digest_child_may_still_be_running"
+                return public
             continue
         digest = attempt.get("digest")
         if not isinstance(digest, dict) or not digest.get("still_running"):
@@ -2080,8 +2096,6 @@ def _capture_digest(
         sanitized_fetch = _sanitize_mail_fetch(source.get("mail_fetch"))
         if sanitized_fetch is not None:
             attempt["digest"]["mail_fetch"] = sanitized_fetch
-        else:
-            attempt["digest"].pop("mail_fetch", None)
         attempt["_digest_doc"] = None
         attempt["_digest_raw"] = None
         _write_date_index(attempt)
@@ -2987,12 +3001,16 @@ def _resume(
     if _is_incompatible_incomplete_feishu_attempt(
         attempt, caller_is_feishu_prod=caller_is_feishu
     ):
-        # Refuse to process or mutate an incomplete Feishu attempt (including still_running) in Gmail mode.
+        # Refuse to process or mutate an incomplete Feishu attempt in Gmail mode.
         public = _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
         public["ok"] = False
         public["usable"] = False
         public["preparation_status"] = "unresolved"
-        public["reason"] = "incompatible_incomplete_feishu_attempt"
+        public["reason"] = (
+            "digest_child_may_still_be_running"
+            if _feishu_attempt_has_live_digest(attempt)
+            else "incompatible_incomplete_feishu_attempt"
+        )
         return public
     digest = attempt.get("digest")
     if not isinstance(digest, dict):
@@ -3129,17 +3147,22 @@ def _sanitize_mail_fetch(raw: object) -> dict[str, Any] | None:
         return None
     if "more_unfetched" not in raw or not isinstance(raw.get("more_unfetched"), bool):
         return None
-    for int_key in ("pages", "listed", "failed_reads"):
-        if int_key not in raw:
-            return None
-        val = raw.get(int_key)
-        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-            return None
+    if "failed_reads" not in raw:
+        return None
+    raw_failed = raw.get("failed_reads")
+    if isinstance(raw_failed, bool) or not isinstance(raw_failed, int) or raw_failed < 0:
+        return None
+
+    def _nn_int(value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return 0
+        return value
+
     return {
-        "pages": int(raw["pages"]),
-        "listed": int(raw["listed"]),
-        "more_unfetched": bool(raw["more_unfetched"]),
-        "failed_reads": int(raw["failed_reads"]),
+        "pages": _nn_int(raw.get("pages")),
+        "listed": _nn_int(raw.get("listed")),
+        "more_unfetched": bool(raw.get("more_unfetched")),
+        "failed_reads": raw_failed,
     }
 
 
@@ -3243,34 +3266,16 @@ def _ensure_failed_shadow_report_on_disk(
         return False, err_code
 
 
-def _shadow_report_path_for_execution(
-    config: PrepareConfig,
-    *,
-    date_str: str,
-    period: str,
-    execution_id: str,
-) -> Path | None:
+def _read_shadow_report_sha256(
+    config: PrepareConfig, *, date_str: str, period: str, execution_id: str
+) -> str | None:
     data_root = _research_data_root_for_config(config)
     if data_root is None:
         return None
-    rep_dir = data_root / "state" / "mail-ingest" / "shadow_reports"
     safe_eid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(execution_id or "").strip())[:64]
-    if safe_eid:
-        return rep_dir / f"shadow_{date_str}_{period}_{safe_eid}.json"
-    return rep_dir / f"shadow_{date_str}_{period}.json"
-
-
-def _read_shadow_report_sha256(
-    config: PrepareConfig,
-    *,
-    date_str: str,
-    period: str,
-    execution_id: str,
-) -> str | None:
-    path = _shadow_report_path_for_execution(
-        config, date_str=date_str, period=period, execution_id=execution_id
-    )
-    if path is None or not path.is_file() or path.is_symlink():
+    name = f"shadow_{date_str}_{period}_{safe_eid}.json" if safe_eid else f"shadow_{date_str}_{period}.json"
+    path = data_root / "state" / "mail-ingest" / "shadow_reports" / name
+    if not path.is_file() or path.is_symlink():
         return None
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -3279,68 +3284,25 @@ def _read_shadow_report_sha256(
 
 
 def _record_shadow_execution_verdict(
-    config: PrepareConfig,
-    state_root: Path,
-    *,
-    execution_id: str,
-    verdict: str,
-    ok: bool,
-    all_green: bool,
-    report_written: bool,
-    reason: str | None = None,
-    all_green_reasons: Sequence[str] = (),
-    period: str = "",
-    date_str: str = "",
-    ingest_backend: str = "",
-    report_sha256: str = "",
+    config: PrepareConfig, state_root: Path, *, execution_id: str, verdict: str, **kwargs: Any
 ) -> bool:
-    """Persist the latest shadow verdict keyed by ``execution_id`` in both data_root and state_root.
-
-    Never raises so Gmail production is unaffected; returns True if at least one verdict record
-    was written durably.
-    """
+    """Persist the latest shadow verdict keyed by ``execution_id`` in state_root and data_root."""
     eid = str(execution_id or "").strip()
-    if not eid:
+    fmi = _load_feishu_ingest_module(config) if eid else None
+    if fmi is None:
         return False
-    try:
-        script_dir = str((config.repo_root / "scripts" / "dalton" / "research_runtime" / "scripts").resolve())
-        if script_dir not in sys.path:
-            sys.path.insert(0, script_dir)
-        import feishu_mail_ingest as fmi  # type: ignore[import-not-found]
-    except Exception:
-        return False
-
-    targets: list[Path] = [state_root / "shadow_verdicts"]
+    targets = [state_root / "shadow_verdicts"]
     data_root = _research_data_root_for_config(config)
     if data_root is not None:
         targets.append(fmi.shadow_verdicts_dir(data_root))
-
-    wrote_any = False
+    wrote = 0
     for vdir in targets:
         try:
-            fmi.write_shadow_execution_verdict_to_dir(
-                vdir,
-                execution_id=eid,
-                verdict=verdict,
-                ok=ok,
-                all_green=all_green,
-                report_written=report_written,
-                reason=reason,
-                all_green_reasons=all_green_reasons,
-                period=period,
-                date_str=date_str,
-                ingest_backend=ingest_backend,
-                report_sha256=report_sha256,
-            )
-            wrote_any = True
+            fmi.write_shadow_execution_verdict_to_dir(vdir, execution_id=eid, verdict=verdict, **kwargs)
+            wrote += 1
         except Exception as exc:
-            logger.warning(
-                "Failed to persist shadow execution verdict (dir=%s, period=%s, err=%s)",
-                vdir,
-                period,
-                type(exc).__name__,
-            )
-    return wrote_any
+            logger.warning("Failed to persist shadow verdict (dir=%s, err=%s)", vdir, type(exc).__name__)
+    return (wrote == len(targets)) if verdict == "green" else (wrote > 0)
 
 
 def _record_shadow_shift_outcome(
@@ -3430,22 +3392,8 @@ def _record_shadow_shift_outcome(
             reasons.append("shadow_read_failed")
         if prod_failed_reads > 0 and "prod_read_failed" not in reasons:
             reasons.append("prod_read_failed")
-        all_green = (
-            bool(child_shadow.get("all_green"))
-            and bool(child_shadow.get("ok"))
-            and failed_reads == 0
-            and prod_failed_reads == 0
-            and report_written
-            and not host_reason
-            and not child_error
-            and not report_write_error
-            and not reasons
-        )
-        shadow_ok = all_green
     else:
         report_written = False
-        shadow_ok = False
-        all_green = False
         if not host_reason:
             host_reason = "shadow_scan_timeout" if child_timed_out else "shadow_result_missing"
 
@@ -3456,15 +3404,17 @@ def _record_shadow_shift_outcome(
     if report_write_error and report_write_error not in reasons:
         reasons.append(report_write_error)
 
-    failed = (
-        (not all_green)
-        or (not shadow_ok)
-        or (not report_written)
-        or bool(host_reason)
-        or (failed_reads > 0)
-        or (prod_failed_reads > 0)
-        or bool(reasons)
+    all_green = bool(
+        child_shadow is not None
+        and child_shadow.get("all_green")
+        and child_shadow.get("ok")
+        and report_written
+        and failed_reads == 0
+        and prod_failed_reads == 0
+        and not reasons
     )
+    shadow_ok = all_green
+    failed = not all_green
     primary_reason: str | None = (
         host_reason
         or child_error
@@ -3529,7 +3479,7 @@ def _record_shadow_shift_outcome(
     else:
         verdict_status = "failed"
 
-    _record_shadow_execution_verdict(
+    verdict_ok = _record_shadow_execution_verdict(
         config,
         state_root,
         execution_id=exec_ident,
@@ -3544,6 +3494,14 @@ def _record_shadow_shift_outcome(
         ingest_backend=shadow_backend,
         report_sha256=report_sha or "",
     )
+    if exec_ident and all_green and not verdict_ok:
+        all_green = False
+        shadow_ok = False
+        failed = True
+        vw_reason = "shadow_verdict_write_failed"
+        primary_reason = vw_reason
+        if vw_reason not in reasons:
+            reasons.insert(0, vw_reason)
 
     shadow_state: dict[str, Any] = {
         "ingest_backend": shadow_backend,
@@ -4414,6 +4372,41 @@ def run_shadow_compare_inputs(
         _mkdir(state_root)
         with _shadow_lock(state_root, selected):
             known_date: str = ""
+            # Invalidate any prior green verdict for this execution_id immediately on run/rerun start.
+            existing_rep_date = _find_existing_report_date(canonical)
+            if not _record_shadow_execution_verdict(
+                checked,
+                state_root,
+                execution_id=canonical,
+                verdict="running",
+                ok=False,
+                all_green=False,
+                report_written=False,
+                reason="shadow_run_in_progress",
+                all_green_reasons=["shadow_run_in_progress"],
+                period=selected,
+                date_str=existing_rep_date,
+                ingest_backend=shadow_backend,
+                report_sha256="",
+            ):
+                if existing_rep_date:
+                    _ensure_failed_shadow_report_on_disk(
+                        checked,
+                        date_str=existing_rep_date,
+                        period=selected,
+                        ingest_backend=shadow_backend,
+                        reason="shadow_verdict_write_failed",
+                        execution_id=canonical,
+                        overwrite=True,
+                    )
+                return {
+                    "ok": False,
+                    "code": "shadow_verdict_write_failed",
+                    "reason": "shadow_verdict_write_failed",
+                    "error": "Could not invalidate prior shadow execution verdict before starting.",
+                    "period": selected,
+                    "automation_execution_id": canonical,
+                }
 
             def _reject_shadow(
                 code: str,

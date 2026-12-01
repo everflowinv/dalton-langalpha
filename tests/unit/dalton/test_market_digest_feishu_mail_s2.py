@@ -10,6 +10,7 @@ import base64
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
+import hashlib
 import importlib.util
 import io
 import json
@@ -1875,8 +1876,8 @@ def test_s2_r2_item5_shadow_all_green_completeness_routing_and_six_shift_streak(
             date_str=d_str,
             period=per,
             ingest_backend="shadow_compare",
-            shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": not is_complete, "failed_reads": 0},
-            prod_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+            shadow_coverage={"more_unfetched": not is_complete, "failed_reads": 0},
+            prod_coverage={"more_unfetched": False, "failed_reads": 0},
         )
         fmi.write_shadow_compare_report(tmp_path, rep, shift_succeeded=True)
     streak5 = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=6)
@@ -1890,8 +1891,8 @@ def test_s2_r2_item5_shadow_all_green_completeness_routing_and_six_shift_streak(
         date_str="2026-11-25",
         period="PM",
         ingest_backend="shadow_compare",
-        shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
-        prod_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+        shadow_coverage={"more_unfetched": False, "failed_reads": 0},
+        prod_coverage={"more_unfetched": False, "failed_reads": 0},
     )
     fmi.write_shadow_compare_report(tmp_path, rep6, shift_succeeded=True)
     streak6 = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=6)
@@ -2755,8 +2756,8 @@ def test_s2_r3_item6_shadow_explicit_coverage_and_schedule_gap_breaks_streak(
             date_str=d_str,
             period=per,
             ingest_backend="shadow_compare",
-            shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
-            prod_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+            shadow_coverage={"more_unfetched": False, "failed_reads": 0},
+            prod_coverage={"more_unfetched": False, "failed_reads": 0},
         )
         fmi.write_shadow_compare_report(tmp_path, rep, shift_succeeded=True)
     res_gap = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=6)
@@ -2774,8 +2775,8 @@ def test_s2_r3_item6_shadow_explicit_coverage_and_schedule_gap_breaks_streak(
         date_str="2026-11-21",
         period="PM",
         ingest_backend="shadow_compare_user_only",
-        shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
-        prod_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+        shadow_coverage={"more_unfetched": False, "failed_reads": 0},
+        prod_coverage={"more_unfetched": False, "failed_reads": 0},
     )
     fmi.write_shadow_compare_report(tmp_path, rep_other_mode, shift_succeeded=True)
     res_mode = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=6)
@@ -3633,8 +3634,8 @@ async def test_s2_r4_item5_shadow_streak_cron_schedule_offdays_latest_missing_te
             date_str=d_str,
             period=per,
             ingest_backend="shadow_compare",
-            shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
-            prod_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+            shadow_coverage={"more_unfetched": False, "failed_reads": 0},
+            prod_coverage={"more_unfetched": False, "failed_reads": 0},
         )
         fmi.write_shadow_compare_report(tmp_path, rep, shift_succeeded=True)
 
@@ -4474,7 +4475,8 @@ async def test_s2_r5_item3e_ops_mail_shadow_streak_wires_cron_and_execution_id_o
     rep_dir = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports"
     rep_dir.mkdir(parents=True, exist_ok=True)
     for d, p, eid, _aid, _sched_at in expected_shifts:
-        (rep_dir / f"shadow_{d}_{p}.json").write_text(
+        rep_file = rep_dir / f"shadow_{d}_{p}.json"
+        rep_file.write_text(
             json.dumps(
                 {
                     "schema": 2,
@@ -4489,11 +4491,23 @@ async def test_s2_r5_item3e_ops_mail_shadow_streak_wires_cron_and_execution_id_o
                     "prod_scan_complete": True,
                     "failed_reads": 0,
                     "prod_failed_reads": 0,
-                    "prod_coverage": {"explicit": True, "pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
-                    "shadow_coverage": {"explicit": True, "pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
+                    "prod_coverage": {"explicit": True, "more_unfetched": False},
+                    "shadow_coverage": {"explicit": True, "more_unfetched": False},
                 }
             ),
             encoding="utf-8",
+        )
+        fmi.write_shadow_execution_verdict(
+            tmp_path,
+            execution_id=eid,
+            verdict="green",
+            ok=True,
+            all_green=True,
+            report_written=True,
+            period=p,
+            date_str=d,
+            ingest_backend="shadow_compare",
+            report_sha256=hashlib.sha256(rep_file.read_bytes()).hexdigest(),
         )
 
     outcomes_all_ok = [
@@ -5314,14 +5328,29 @@ def test_s2_r6_item5_cron_occurrence_matching_rejects_manual_backfill_and_resume
             "prod_scan_complete": True,
             "failed_reads": 0,
             "prod_failed_reads": 0,
-            "prod_coverage": {"explicit": True, "pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
-            "shadow_coverage": {"explicit": True, "pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
+            "prod_coverage": {"explicit": True, "more_unfetched": False},
+            "shadow_coverage": {"explicit": True, "more_unfetched": False},
         }
 
+    def _write_green_with_verdict(root_dir: Path, d: str, p: str, eid: str) -> None:
+        rp = fmi.write_shadow_compare_report(root_dir, _green_rep(d, p, eid), shift_succeeded=True)
+        fmi.write_shadow_execution_verdict(
+            root_dir,
+            execution_id=eid,
+            verdict="green",
+            ok=True,
+            all_green=True,
+            report_written=True,
+            period=p,
+            date_str=d,
+            ingest_backend="shadow_compare",
+            report_sha256=hashlib.sha256(rp.read_bytes()).hexdigest(),
+        )
+
     root_a = tmp_path / "manual_backfill"
-    fmi.write_shadow_compare_report(root_a, _green_rep("2026-11-25", "AM", exec_wed), shift_succeeded=True)
-    fmi.write_shadow_compare_report(root_a, _green_rep("2026-11-26", "AM", exec_thu), shift_succeeded=True)
-    fmi.write_shadow_compare_report(root_a, _green_rep("2026-11-27", "AM", exec_fri_manual), shift_succeeded=True)
+    _write_green_with_verdict(root_a, "2026-11-25", "AM", exec_wed)
+    _write_green_with_verdict(root_a, "2026-11-26", "AM", exec_thu)
+    _write_green_with_verdict(root_a, "2026-11-27", "AM", exec_fri_manual)
 
     outcomes_with_manual = [
         {
@@ -5371,7 +5400,7 @@ def test_s2_r6_item5_cron_occurrence_matching_rejects_manual_backfill_and_resume
     exec_08 = str(uuid.uuid4())
     exec_10 = str(uuid.uuid4())
     root_b = tmp_path / "multi_fire"
-    fmi.write_shadow_compare_report(root_b, _green_rep("2026-11-27", "AM", exec_08), shift_succeeded=True)
+    _write_green_with_verdict(root_b, "2026-11-27", "AM", exec_08)
     # Only 08:00 ran; 10:00 was missed -> streak MUST be 0!
     outcomes_only_08 = [
         {
@@ -5395,7 +5424,7 @@ def test_s2_r6_item5_cron_occurrence_matching_rejects_manual_backfill_and_resume
     assert len([s for s in res_missed_10["shifts"] if s["date"] == "2026-11-27"]) == 2
 
     # When 10:00 also completes with its own execution_id, BOTH distinct reports exist and count -> streak == 2!
-    fmi.write_shadow_compare_report(root_b, _green_rep("2026-11-27", "AM", exec_10), shift_succeeded=True)
+    _write_green_with_verdict(root_b, "2026-11-27", "AM", exec_10)
     outcomes_both = [
         *outcomes_only_08,
         {

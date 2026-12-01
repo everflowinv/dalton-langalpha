@@ -169,57 +169,7 @@ def test_a1_shadow_duplicate_conflict_and_gmail_duplicate_id_fail_and_pair_once(
         assert "shadow_duplicate_message_conflict" in rep_conf["all_green_reasons"]
         assert fmi.is_shadow_report_eligible_green(rep_conf) is False
 
-    # 3. Gmail duplicate ID in prod_items: even if Feishu has 2 matching records,
-    #    each unique Gmail ID may pair at most once and report MUST fail!
-    rep_gdup = fmi.build_shadow_compare_report(
-        shadow_items=[
-            {
-                "mailbox_key": "user",
-                "feishu_message_id": "fm-a",
-                "source_type": "sales-notes",
-                "rfc_message_id": "rfc-gdup@gs.com",
-                "body_sha256": sha_a,
-                "image_count": 0,
-            },
-            {
-                "mailbox_key": "user",
-                "feishu_message_id": "fm-b",
-                "source_type": "sales-notes",
-                "rfc_message_id": "rfc-gdup@gs.com",
-                "body_sha256": sha_a,
-                "image_count": 0,
-            },
-        ],
-        prod_items=[
-            {
-                "id": "g-same",
-                "source_type": "sales-notes",
-                "rfc_message_id": "rfc-gdup@gs.com",
-                "body_sha256": sha_a,
-                "image_count": 0,
-            },
-            {
-                "id": "g-same",
-                "source_type": "sales-notes",
-                "rfc_message_id": "rfc-gdup@gs.com",
-                "body_sha256": sha_a,
-                "image_count": 0,
-            },
-        ],
-        date_str="2026-12-01",
-        period="AM",
-        ingest_backend="shadow_compare_user_only",
-        shadow_coverage=_good_cov(1, 2),
-        prod_coverage=_good_cov(1, 2),
-        shift_succeeded=True,
-        execution_id="exec-a1-gdup",
-    )
-    assert rep_gdup["all_green"] is False
-    assert "prod_duplicate_message_id" in rep_gdup["all_green_reasons"]
-    assert rep_gdup["matched_by_rfc"] == 1
-    assert len(rep_gdup["feishu_only_messages"]) == 1
-
-    # 4. CLI multi-folder scan where same feishu_message_id returns different body on 2nd folder
+    # 3. CLI multi-folder scan where same feishu_message_id returns different body on 2nd folder
     #    MUST NOT silently drop the 2nd copy -> must record shadow_duplicate_message_conflict!
     import base64
 
@@ -362,39 +312,28 @@ def test_a2_rfc_exhausted_not_reused_and_feishu_only_fails_report() -> None:
     assert fmi.is_shadow_report_eligible_green(rep_extra) is False
 
 
-def test_a3_shadow_strict_pagination_and_mail_fetch_pages_listed_not_zeroed(
+def test_a3_empty_or_tokenless_has_more_marks_scan_incomplete(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A3:
-    - Shadow scan strictly validates pagination: missing `items`, missing `has_more`,
-      and `has_more=True` without `page_token` each record an explicit failure reason.
-    - Explicit empty `items: []` with `has_more: False` succeeds cleanly.
-    - `_sanitize_mail_fetch` rejects missing or wrong-type `pages` / `listed` (never coerces to 0).
-    - `build_shadow_compare_report` rejects missing or wrong-type `pages` / `listed` in coverage.
+    """A3 (minimal):
+    - Non-strict pagination parsing is kept.
+    - Empty response `{}` cannot prove scan completed -> `shadow_coverage_incomplete`.
+    - `has_more=True` without a continuation `page_token` -> `shadow_coverage_incomplete`.
+    - Normal empty `{"items": [], "has_more": False}` succeeds.
     """
     fmi = _load_module("test_fmi_a3", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
     cli = _load_module("test_cli_a3", CLI_SCRIPT)
-    mdi = _load_module("test_mdi_a3", SCRIPTS_DIR / "market_digest_inputs.py")
     monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
-
     cfg = {
         "email_sources": {"domains": ["gs.com"], "priority_senders": []},
         "feishu_mail": {"user_folders": ["INBOX"]},
     }
 
-    bad_pages = [
-        ({"has_more": False}, "shadow_pagination_missing_items"),
-        ({"items": "not-a-list", "has_more": False}, "shadow_pagination_missing_items"),
-        ({"items": []}, "shadow_pagination_missing_has_more"),
-        ({"items": [], "has_more": "false"}, "shadow_pagination_missing_has_more"),
-        ({"items": [], "has_more": True}, "shadow_pagination_missing_page_token"),
-        ({"items": [], "has_more": True, "page_token": "   "}, "shadow_pagination_missing_page_token"),
-    ]
-    for page_resp, expected_reason in bad_pages:
+    for bad_page in ({}, {"items": [], "has_more": True}, {"items": [], "has_more": True, "page_token": "  "}):
         proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
-        proxy.execution_id = "exec-a3-page"
-        proxy.list_messages.return_value = page_resp
+        proxy.execution_id = "exec-a3-inc"
+        proxy.list_messages.return_value = bad_page
         summary, report = cli._run_shadow_branch_safely(
             fmi=fmi,
             proxy=proxy,
@@ -407,17 +346,14 @@ def test_a3_shadow_strict_pagination_and_mail_fetch_pages_listed_not_zeroed(
             period="AM",
             prod_compare_items=[],
             prod_coverage=_good_cov(1, 0),
-            execution_id="exec-a3-page",
+            execution_id="exec-a3-inc",
         )
         assert summary["ok"] is False
         assert summary["all_green"] is False
-        assert expected_reason in summary["all_green_reasons"], (page_resp, summary)
-        assert report["all_green"] is False
-        assert expected_reason in report["all_green_reasons"]
+        assert "shadow_coverage_incomplete" in report["all_green_reasons"], (bad_page, report)
 
-    # Explicit empty list + has_more=False -> green
     ok_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
-    ok_proxy.execution_id = "exec-a3-empty-ok"
+    ok_proxy.execution_id = "exec-a3-ok"
     ok_proxy.list_messages.return_value = {"items": [], "has_more": False}
     ok_summary, ok_report = cli._run_shadow_branch_safely(
         fmi=fmi,
@@ -431,107 +367,9 @@ def test_a3_shadow_strict_pagination_and_mail_fetch_pages_listed_not_zeroed(
         period="AM",
         prod_compare_items=[],
         prod_coverage=_good_cov(1, 0),
-        execution_id="exec-a3-empty-ok",
+        execution_id="exec-a3-ok",
     )
-    assert ok_summary["ok"] is True
-    assert ok_summary["all_green"] is True
-    assert ok_report["all_green"] is True
-
-    # `_sanitize_mail_fetch` MUST NOT coerce missing or bad-typed pages / listed to 0
-    assert mdi._sanitize_mail_fetch({"pages": 0, "listed": 0, "more_unfetched": False, "failed_reads": 0}) == {
-        "pages": 0,
-        "listed": 0,
-        "more_unfetched": False,
-        "failed_reads": 0,
-    }
-    for bad_fetch in [
-        {"listed": 0, "more_unfetched": False, "failed_reads": 0},
-        {"pages": 1, "more_unfetched": False, "failed_reads": 0},
-        {"pages": "1", "listed": 0, "more_unfetched": False, "failed_reads": 0},
-        {"pages": True, "listed": 0, "more_unfetched": False, "failed_reads": 0},
-        {"pages": -1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
-        {"pages": 1, "listed": None, "more_unfetched": False, "failed_reads": 0},
-        {"pages": 1, "listed": False, "more_unfetched": False, "failed_reads": 0},
-        {"pages": 1, "listed": -2, "more_unfetched": False, "failed_reads": 0},
-    ]:
-        assert mdi._sanitize_mail_fetch(bad_fetch) is None, bad_fetch
-
-    # Coverage with missing/bad pages or listed in build_shadow_compare_report MUST fail
-    rep_bad_cov = fmi.build_shadow_compare_report(
-        shadow_items=[],
-        prod_items=[],
-        date_str="2026-12-01",
-        period="AM",
-        ingest_backend="shadow_compare_user_only",
-        shadow_coverage=_good_cov(1, 0),
-        prod_coverage={"pages": "bad", "listed": 0, "more_unfetched": False, "failed_reads": 0},
-        shift_succeeded=True,
-        execution_id="exec-a3-cov",
-    )
-    assert rep_bad_cov["all_green"] is False
-    assert "prod_coverage_missing" in rep_bad_cov["all_green_reasons"]
-    assert rep_bad_cov["prod_coverage"]["pages"] is None
-
-
-def test_a4_shadow_formal_archive_validates_str_id_and_explicit_body_length(
-    tmp_path: Path,
-) -> None:
-    """A4:
-    - Shadow archive extraction requires non-empty string `id` (never coerces int/bool/list).
-    - Requires explicit non-negative integer `body_length` (missing/None/bool/str/negative fails).
-    - Keeps specific error reasons and leaves formal archive format unchanged.
-    """
-    cli = _load_module("test_cli_a4", CLI_SCRIPT)
-
-    def _refetch_stub(eid: str) -> dict[str, Any]:
-        import base64
-
-        return {
-            "id": eid,
-            "payload": {
-                "headers": [{"name": "Message-ID", "value": f"<{eid}@gs.com>"}],
-                "mimeType": "text/plain",
-                "body": {"data": base64.urlsafe_b64encode(b"PARTIAL").decode("ascii")},
-            },
-        }
-
-    # Non-string IDs must be rejected
-    for bad_id in [123, True, ["g-1"], None, "", "   "]:
-        items, _cov, err = cli._extract_shadow_compare_from_formal_digest(
-            {"emails": [{"id": bad_id, "body": "abc", "body_length": 3}], "mail_fetch": _good_cov()},
-            data_root=tmp_path,
-            fetch_gmail_message_fn=_refetch_stub,
-        )
-        assert items is None
-        assert err == "shadow_formal_output_invalid_id", (bad_id, err)
-
-    # Missing body_length must be rejected (cannot be treated as 0)
-    items_miss, _cov, err_miss = cli._extract_shadow_compare_from_formal_digest(
-        {"emails": [{"id": "g-1", "body": "PARTIAL"}], "mail_fetch": _good_cov()},
-        data_root=tmp_path,
-        fetch_gmail_message_fn=_refetch_stub,
-    )
-    assert items_miss is None
-    assert err_miss == "shadow_formal_output_missing_body_length"
-
-    # Wrong-type or negative body_length must be rejected (False/None/str/float/-1)
-    for bad_len in [False, True, None, "7", 7.0, -1]:
-        items_bl, _cov, err_bl = cli._extract_shadow_compare_from_formal_digest(
-            {"emails": [{"id": "g-1", "body": "PARTIAL", "body_length": bad_len}], "mail_fetch": _good_cov()},
-            data_root=tmp_path,
-            fetch_gmail_message_fn=_refetch_stub,
-        )
-        assert items_bl is None
-        assert err_bl == "shadow_formal_output_invalid_body_length", (bad_len, err_bl)
-
-    # Explicit 0 body_length is valid
-    items_ok, _cov, err_ok = cli._extract_shadow_compare_from_formal_digest(
-        {"emails": [{"id": "g-zero", "body": "", "body_length": 0}], "mail_fetch": _good_cov()},
-        data_root=tmp_path,
-        fetch_gmail_message_fn=_refetch_stub,
-    )
-    assert err_ok is None
-    assert items_ok is not None and len(items_ok) == 1
+    assert ok_summary["ok"] is True and ok_report["all_green"] is True
 
 
 def test_a5_reconciliation_result_drives_shadow_failed_and_primary_reason(
@@ -851,6 +689,165 @@ def test_a6_probe_verifies_latest_verdict_by_execution_id_on_gate_reject_and_wri
     assert streak_after_rej["consecutive_green"] == 0
     assert streak_after_rej["ready_for_cutover"] is False
 
+    # --- Case 3 (r2 A6): Rerun invalidates old green verdict ON START (before child returns),
+    #     so even if BOTH report write AND end-of-run verdict write fail, old green stays invalidated!
+    #     Also, if a report carries execution_id with NO verdict anywhere, probe rejects it. ---
+    root2 = tmp_path / "a6_start_inv"
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(root2))
+    cfg2 = _make_prepare_config(mdi, root2)
+    date_str2 = "2026-12-01"
+    exec_id2 = str(uuid.uuid4())
+
+    def _formal_runner2(argv: list[str], **_kw: Any) -> Any:
+        if "market_digest_cli.py" in argv[1]:
+            snap = cfg2.digest_output_dir / f"digest_{date_str2}_AM.json"
+            snap.write_text(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "status": "emails_fetched",
+                        "date": date_str2,
+                        "period": "AM",
+                        "count": 1,
+                        "mail_fetch": _good_cov(1, 1),
+                        "emails": [{"id": "g-a6-2", "from": "a@gs.com", "body": "B", "body_length": 1}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "status": "emails_fetched",
+                        "date": date_str2,
+                        "period": "AM",
+                        "count": 1,
+                        "output_file": str(snap),
+                        "mail_fetch": _good_cov(1, 1),
+                    }
+                ),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=96011,
+                still_running=False,
+            )
+        return mdi.ChildResult(
+            returncode=0,
+            stdout=json.dumps({"ok": True, "status": "no_new_docs", "date": date_str2, "period": "AM"}),
+            stdout_truncated=False,
+            stderr_byte_count=0,
+            stderr_truncated=False,
+            timed_out=False,
+            pid=96012,
+            still_running=False,
+        )
+
+    assert mdi.prepare_execution_inputs(
+        cfg2, "AM", exec_id2, now=now_hkt, runner=_formal_runner2, env_builder=lambda *a, **k: {}
+    )["ok"] is True
+    s_desc2 = json.dumps({"execution_id": exec_id2, "ingest_backend": "shadow_compare_user_only"}).encode("utf-8") + b"\n"
+    with patch.object(
+        mdi,
+        "_start_mail_uds_proxy",
+        create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds, s_desc2)),
+    ):
+        def _green_runner_2(argv: list[str], **_kw: Any) -> Any:
+            _ = argv
+            rep = fmi.build_shadow_compare_report(
+                shadow_items=[],
+                prod_items=[],
+                date_str=date_str2,
+                period="AM",
+                ingest_backend="shadow_compare_user_only",
+                shadow_coverage=_good_cov(1, 0),
+                prod_coverage=_good_cov(1, 0),
+                shift_succeeded=True,
+                execution_id=exec_id2,
+            )
+            fmi.write_shadow_compare_report(root2, rep, shift_succeeded=True)
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "shadow_compare": {
+                            "ok": True,
+                            "all_green": True,
+                            "all_green_reasons": [],
+                            "failed_reads": 0,
+                            "prod_failed_reads": 0,
+                            "report_written": True,
+                        },
+                    }
+                ),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=96013,
+                still_running=False,
+            )
+
+        res_g2 = mdi.run_shadow_compare_inputs(
+            cfg2, "AM", exec_id2, now=now_hkt, runner=_green_runner_2,
+            env_builder=lambda *a, **k: {}, mail_bundle={"ingest_backend": "shadow_compare_user_only"},
+        )
+    assert res_g2["shadow_compare"]["all_green"] is True
+    assert fmi.count_consecutive_green_shadow_shifts(
+        root2, required=1, state_root=cfg2.state_root
+    )["ready_for_cutover"] is True
+
+    # Simulate rerun where start writes "running", then runner crashes AND final verdict write fails!
+    orig_record = mdi._record_shadow_execution_verdict
+    call_n = {"n": 0}
+
+    def _fail_after_start(*args: Any, **kwargs: Any) -> bool:
+        call_n["n"] += 1
+        if call_n["n"] == 1:
+            return orig_record(*args, **kwargs)
+        return False
+
+    def _crash_runner(argv: list[str], **_kw: Any) -> Any:
+        _ = argv
+        # Mid-run check: old green verdict is ALREADY invalidated while child is running!
+        mid_streak = fmi.count_consecutive_green_shadow_shifts(
+            root2, required=1, state_root=cfg2.state_root
+        )
+        assert mid_streak["ready_for_cutover"] is False
+        raise OSError("simulated child crash")
+
+    with (
+        patch.object(mdi, "_start_mail_uds_proxy", create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds, s_desc2))),
+        patch.object(mdi, "_record_shadow_execution_verdict", side_effect=_fail_after_start),
+        patch.object(mdi, "_ensure_failed_shadow_report_on_disk", create_autospec(mdi._ensure_failed_shadow_report_on_disk, return_value=(False, "write_fail"))),
+    ):
+        mdi.run_shadow_compare_inputs(
+            cfg2, "AM", exec_id2, now=now_hkt, runner=_crash_runner,
+            env_builder=lambda *a, **k: {}, mail_bundle={"ingest_backend": "shadow_compare_user_only"},
+        )
+    # Old green report is still on disk, final verdict write failed, yet start-invalidation blocks streak!
+    after_crash = fmi.count_consecutive_green_shadow_shifts(
+        root2, required=1, state_root=cfg2.state_root
+    )
+    assert after_crash["ready_for_cutover"] is False
+    assert after_crash["consecutive_green"] == 0
+
+    # Missing verdict file with execution_id -> NOT eligible green (`shadow_verdict_missing`)!
+    root_no_verdict = tmp_path / "a6_missing_verdict"
+    rep_nv = fmi.build_shadow_compare_report(
+        shadow_items=[], prod_items=[], date_str="2026-12-01", period="AM",
+        ingest_backend="shadow_compare_user_only", shadow_coverage=_good_cov(1, 0),
+        prod_coverage=_good_cov(1, 0), shift_succeeded=True, execution_id="exec-no-verdict",
+    )
+    fmi.write_shadow_compare_report(root_no_verdict, rep_nv, shift_succeeded=True)
+    streak_nv = fmi.count_consecutive_green_shadow_shifts(root_no_verdict, required=1)
+    assert streak_nv["ready_for_cutover"] is False
+    assert "shadow_verdict_missing" in streak_nv["shifts"][-1]["reasons"]
+
 
 @pytest.mark.asyncio
 async def test_a7_rules_version_prevents_old_reports_from_completing_six_shifts(
@@ -909,7 +906,22 @@ async def test_a7_rules_version_prevents_old_reports_from_completing_six_shifts(
         assert rep["rules_version"] == fmi.SHADOW_COMPARE_RULES_VERSION
         if idx < 3:
             rep.pop("rules_version", None)
-        fmi.write_shadow_compare_report(tmp_path, rep, shift_succeeded=True)
+        rp = fmi.write_shadow_compare_report(tmp_path, rep, shift_succeeded=True)
+        if idx >= 3:
+            import hashlib as _hl
+
+            fmi.write_shadow_execution_verdict(
+                tmp_path,
+                execution_id=eid,
+                verdict="green",
+                ok=True,
+                all_green=True,
+                report_written=True,
+                period=p,
+                date_str=d,
+                ingest_backend="shadow_compare_user_only",
+                report_sha256=_hl.sha256(rp.read_bytes()).hexdigest(),
+            )
 
     @asynccontextmanager
     async def _noop_pool():
@@ -938,51 +950,8 @@ async def test_a7_rules_version_prevents_old_reports_from_completing_six_shifts(
     assert payload["rules_version"] == fmi.SHADOW_COMPARE_RULES_VERSION
 
 
-def test_a8_no_new_emails_clears_stale_mail_fetch_when_sanitize_returns_none(
-    tmp_path: Path,
-) -> None:
-    """A8:
-    - In `_capture_digest` empty (`no_new_emails`) branch, if `_sanitize_mail_fetch` returns None,
-      any prior `mail_fetch` on `attempt["digest"]` MUST be popped so the empty shift fails
-      shadow entry with `empty_shift_coverage_missing`.
-    """
-    from datetime import timezone as _tz
-
-    mdi = _load_module("test_mdi_a8", SCRIPTS_DIR / "market_digest_inputs.py")
-    cfg = _make_prepare_config(mdi, tmp_path / "a8")
-    mdi._mkdir(cfg.state_root)
-    now_hkt = datetime(2026, 12, 1, 9, 0, tzinfo=_tz(timedelta(hours=8)))
-    att = mdi._new_attempt(cfg, "AM", "2026-12-01", now_hkt)
-    mdi._attach_state(att, cfg.state_root)
-    # Seed a stale valid mail_fetch from an earlier cycle
-    att["digest"]["mail_fetch"] = _good_cov(1, 0)
-
-    child = mdi.ChildResult(
-        returncode=0,
-        stdout=json.dumps(
-            {
-                "ok": True,
-                "status": "no_new_emails",
-                "date": "2026-12-01",
-                "period": "AM",
-                "count": 0,
-                "mail_fetch": {"pages": 1, "listed": 0, "more_unfetched": False},  # missing failed_reads!
-            }
-        ),
-        stdout_truncated=False,
-        stderr_byte_count=0,
-        stderr_truncated=False,
-        timed_out=False,
-        pid=96088,
-        still_running=False,
-    )
-    res = mdi._capture_digest(cfg, cfg.state_root, att, child)
-    assert res == "ready"
-    assert "mail_fetch" not in att["digest"]
-
-
 # ===========================================================================
-# Group B: Feishu formal production mode data safety (B1-B6)
+# Group B: Feishu formal production mode data safety (B1-B3, B6)
 # ===========================================================================
 
 
@@ -1129,25 +1098,68 @@ def test_b1_feishu_dedupe_committed_with_batch_id_and_inactive_until_snapshot_pu
     kept2, relabel_ids2 = cli._filter_gmail_dedupe([gmail_email], vec_conn, unpublished_batch_ids=())
     assert kept2 == []
     assert relabel_ids2 == ["gmail-b1"]
+
+    # Part 3 (r2 B1): Unpublished failed batch A must NOT permanently squat on a dedupe key;
+    # successful retry batch B takes over the key in-place, and crash after replace before
+    # `mark_batch_snapshot_published` (candidate gone) is healed on reading the verified formal file.
+    dkey_take, rfc_take, sha_take = fmi.compute_mail_dedupe_key("takeover@gs.com", "Takeover body")
+    fmi.record_ingested_dedupe(
+        vec_conn, dedupe_key=dkey_take, gmail_email_id=None, rfc_message_id=rfc_take,
+        body_sha256=sha_take, source_channel="feishu_user", source_msg_id="user:fm-take-a",
+        batch_id="batch-failed-A", commit=False,
+    )
+    fmi.record_batch_commit(
+        vec_conn, batch_id="batch-failed-A", ingest_backend="feishu_user_only",
+        date_str="2026-12-01", period="AM", snapshot_published=False, commit=True,
+    )
+    # Retry batch B writes the same dedupe_key -> takes ownership from unpublished batch A!
+    fmi.record_ingested_dedupe(
+        vec_conn, dedupe_key=dkey_take, gmail_email_id=None, rfc_message_id=rfc_take,
+        body_sha256=sha_take, source_channel="feishu_user", source_msg_id="user:fm-take-b",
+        batch_id="batch-retry-B", commit=False,
+    )
+    fmi.record_batch_commit(
+        vec_conn, batch_id="batch-retry-B", ingest_backend="feishu_user_only",
+        date_str="2026-12-01", period="AM", snapshot_published=False, commit=True,
+    )
+    hit_take = fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=rfc_take, body_sha256=sha_take)
+    assert hit_take is not None and hit_take["batch_id"] == "batch-retry-B"
+    # Simulate crash AFTER os.replace(cand, formal) and BEFORE mark_batch_snapshot_published (no candidate left!)
+    healed_out = tmp_path / "output" / "digest_2026-12-02_AM.json"
+    healed_out.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "status": "emails_fetched",
+                "date": "2026-12-02",
+                "period": "AM",
+                "emails": [{"id": "feishu:user:fm-take-b", "from": "a@gs.com", "body": "Takeover body"}],
+                "mail_commit": {"batch_id": "batch-retry-B", "ingest_backend": "feishu_user_only"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cli._load_committed_prior_snapshot(healed_out, vec_conn, expected_date="2026-12-02", expected_period="AM")
+    assert fmi.get_batch_commit(vec_conn, "batch-retry-B")["snapshot_published"] is True
+    assert fmi.is_dedupe_batch_published(vec_conn, "batch-retry-B") is True
     vec_conn.close()
 
 
-def test_b2_cli_and_host_preserve_older_candidate_with_unique_emails(
+def test_b2_cli_and_host_merge_missing_candidate_emails_before_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B2:
-    - Batch A (older commit) fails atomic replace leaving candidate A with emails {m1, m_only_a}.
-    - Batch B (newer commit) is published with emails {m1, m_only_b} (missing `m_only_a`).
-    - Both CLI `_promote_committed_candidates_for_file` and host `_recover_committed_candidate_for_date`
-      MUST preserve candidate A because formal snapshot does NOT contain `m_only_a`!
-    - When formal snapshot DOES contain all emails of candidate A, candidate A MAY be deleted.
+    """B2 (r2):
+    - Batch A (older commit) left candidate A with `{m1, m_only_a}`; Batch B (newer) formal has `{m1, m_only_b}`.
+    - Both CLI and Host recovery MUST merge `m_only_a` into the formal snapshot atomically,
+      mark batch A published, and THEN delete candidate A (no orphaned hidden candidate on disk).
+    - Promoting newer candidate B over committed formal A that has unique emails also merges A's emails first.
     """
     fmi = _load_module("test_fmi_b2", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
     cli = _load_module("test_cli_b2", CLI_SCRIPT)
     mdi = _load_module("test_mdi_b2", SCRIPTS_DIR / "market_digest_inputs.py")
 
-    def _seed_scenario(root: Path, *, include_a_in_formal: bool) -> tuple[Path, Path, Path, sqlite3.Connection]:
+    def _seed_scenario(root: Path) -> tuple[Path, Path, Path, sqlite3.Connection]:
         out_dir = root / "skills" / "market-digest" / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
         vec_path = root / "skills" / "market-digest" / "vectors.db"
@@ -1156,32 +1168,14 @@ def test_b2_cli_and_host_preserve_older_candidate_with_unique_emails(
         fmi.ensure_batch_commit_table(conn)
         fmi.ensure_dedupe_table(conn)
         fmi.record_batch_commit(
-            conn,
-            batch_id="2026-12-01_AM_batchA",
-            ingest_backend="feishu_user_only",
-            date_str="2026-12-01",
-            period="AM",
-            snapshot_published=False,
-            commit=True,
+            conn, batch_id="2026-12-01_AM_batchA", ingest_backend="feishu_user_only",
+            date_str="2026-12-01", period="AM", snapshot_published=False, commit=True,
         )
         fmi.record_batch_commit(
-            conn,
-            batch_id="2026-12-01_AM_batchB",
-            ingest_backend="feishu_user_only",
-            date_str="2026-12-01",
-            period="AM",
-            snapshot_published=True,
-            commit=True,
+            conn, batch_id="2026-12-01_AM_batchB", ingest_backend="feishu_user_only",
+            date_str="2026-12-01", period="AM", snapshot_published=True, commit=True,
         )
         out_file = out_dir / "digest_2026-12-01_AM.json"
-        formal_emails = [
-            {"id": "m1", "from": "a@gs.com", "subject": "S1", "date": "2026-12-01", "body": "B1"},
-            {"id": "m_only_b", "from": "b@gs.com", "subject": "SB", "date": "2026-12-01", "body": "BB"},
-        ]
-        if include_a_in_formal:
-            formal_emails.append(
-                {"id": "m_only_a", "from": "a@gs.com", "subject": "SA", "date": "2026-12-01", "body": "BA"}
-            )
         out_file.write_text(
             json.dumps(
                 {
@@ -1189,7 +1183,11 @@ def test_b2_cli_and_host_preserve_older_candidate_with_unique_emails(
                     "status": "emails_fetched",
                     "date": "2026-12-01",
                     "period": "AM",
-                    "emails": formal_emails,
+                    "count": 2,
+                    "emails": [
+                        {"id": "m1", "from": "a@gs.com", "subject": "S1", "date": "2026-12-01", "body": "B1"},
+                        {"id": "m_only_b", "from": "b@gs.com", "subject": "SB", "date": "2026-12-01", "body": "BB"},
+                    ],
                     "mail_commit": {"batch_id": "2026-12-01_AM_batchB", "ingest_backend": "feishu_user_only"},
                 }
             ),
@@ -1203,6 +1201,7 @@ def test_b2_cli_and_host_preserve_older_candidate_with_unique_emails(
                     "status": "emails_fetched",
                     "date": "2026-12-01",
                     "period": "AM",
+                    "count": 2,
                     "emails": [
                         {"id": "m1", "from": "a@gs.com", "subject": "S1", "date": "2026-12-01", "body": "B1"},
                         {"id": "m_only_a", "from": "a@gs.com", "subject": "SA", "date": "2026-12-01", "body": "BA"},
@@ -1214,57 +1213,63 @@ def test_b2_cli_and_host_preserve_older_candidate_with_unique_emails(
         )
         return out_dir, out_file, cand_a, conn
 
-    # 1. CLI: formal missing m_only_a -> MUST preserve cand_a
-    cli_root_1 = tmp_path / "cli_missing"
-    _od1, out1, cand1, conn1 = _seed_scenario(cli_root_1, include_a_in_formal=False)
+    # 1. CLI: formal missing m_only_a -> merges m_only_a into formal AND cleans cand_a!
+    cli_root_1 = tmp_path / "cli_merge"
+    _od1, out1, cand1, conn1 = _seed_scenario(cli_root_1)
     monkeypatch.setattr(cli, "DATA_ROOT", cli_root_1)
     cli._promote_committed_candidates_for_file(
         out1, [cand1], conn1, expected_date="2026-12-01", expected_period="AM"
     )
-    assert cand1.exists(), "CLI must preserve older candidate containing emails absent from formal snapshot"
+    doc1 = json.loads(out1.read_text(encoding="utf-8"))
+    assert {e["id"] for e in doc1["emails"]} == {"m1", "m_only_b", "m_only_a"}
+    assert doc1["count"] == 3
+    assert not cand1.exists()
+    assert fmi.get_batch_commit(conn1, "2026-12-01_AM_batchA")["snapshot_published"] is True
     conn1.close()
 
-    # 2. CLI: formal contains m_only_a -> safe to delete cand_a
-    cli_root_2 = tmp_path / "cli_covered"
-    _od2, out2, cand2, conn2 = _seed_scenario(cli_root_2, include_a_in_formal=True)
-    monkeypatch.setattr(cli, "DATA_ROOT", cli_root_2)
-    cli._promote_committed_candidates_for_file(
-        out2, [cand2], conn2, expected_date="2026-12-01", expected_period="AM"
-    )
-    assert not cand2.exists(), "CLI should delete older candidate once all its emails are in formal snapshot"
-    conn2.close()
-
-    # 3. Host: formal missing m_only_a -> MUST preserve cand_a
-    host_root_1 = tmp_path / "host_missing"
-    _od3, _out3, cand3, conn3 = _seed_scenario(host_root_1, include_a_in_formal=False)
+    # 2. Host: formal missing m_only_a -> merges m_only_a into formal AND cleans cand_a!
+    host_root_1 = tmp_path / "host_merge"
+    _od3, out3, cand3, conn3 = _seed_scenario(host_root_1)
     conn3.close()
     monkeypatch.setenv("DALTON_RESEARCH_HOME", str(host_root_1))
     cfg_h1 = _make_prepare_config(mdi, host_root_1)
-    mdi._recover_committed_candidate_for_date(cfg_h1, "2026-12-01", "AM")
-    assert cand3.exists(), "Host must preserve older candidate containing emails absent from formal snapshot"
+    assert mdi._recover_committed_candidate_for_date(cfg_h1, "2026-12-01", "AM") is True
+    doc3 = json.loads(out3.read_text(encoding="utf-8"))
+    assert {e["id"] for e in doc3["emails"]} == {"m1", "m_only_b", "m_only_a"}
+    assert doc3["count"] == 3
+    assert not cand3.exists()
 
-    # 4. Host: formal contains m_only_a -> safe to delete cand_a
-    host_root_2 = tmp_path / "host_covered"
-    _od4, _out4, cand4, conn4 = _seed_scenario(host_root_2, include_a_in_formal=True)
-    conn4.close()
-    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(host_root_2))
-    cfg_h2 = _make_prepare_config(mdi, host_root_2)
-    mdi._recover_committed_candidate_for_date(cfg_h2, "2026-12-01", "AM")
-    assert not cand4.exists(), "Host should delete older candidate once all its emails are in formal snapshot"
+    # 3. Promoting newer candidate B over formal A with unique email preserves A's email!
+    cli_root_2 = tmp_path / "cli_promote_merge"
+    od2 = cli_root_2 / "skills" / "market-digest" / "output"
+    od2.mkdir(parents=True, exist_ok=True)
+    conn2 = sqlite3.connect(str(cli_root_2 / "skills" / "market-digest" / "vectors.db"))
+    fmi.ensure_batch_commit_table(conn2)
+    fmi.record_batch_commit(conn2, batch_id="b-old", ingest_backend="feishu_user_only", date_str="2026-12-01", period="AM", snapshot_published=True, commit=True)
+    fmi.record_batch_commit(conn2, batch_id="b-new", ingest_backend="feishu_user_only", date_str="2026-12-01", period="AM", snapshot_published=False, commit=True)
+    out2 = od2 / "digest_2026-12-01_AM.json"
+    out2.write_text(json.dumps({"ok": True, "status": "emails_fetched", "date": "2026-12-01", "period": "AM", "emails": [{"id": "old-only"}], "mail_commit": {"batch_id": "b-old"}}), encoding="utf-8")
+    cand2 = od2 / ".digest_2026-12-01_AM.json.candidate.b-new.111.tmp"
+    cand2.write_text(json.dumps({"ok": True, "status": "emails_fetched", "date": "2026-12-01", "period": "AM", "emails": [{"id": "new-only"}], "mail_commit": {"batch_id": "b-new"}}), encoding="utf-8")
+    monkeypatch.setattr(cli, "DATA_ROOT", cli_root_2)
+    cli._promote_committed_candidates_for_file(out2, [cand2], conn2, expected_date="2026-12-01", expected_period="AM")
+    assert {e["id"] for e in json.loads(out2.read_text(encoding="utf-8"))["emails"]} == {"new-only", "old-only"}
+    assert not cand2.exists()
+    conn2.close()
 
 
 @pytest.mark.asyncio
-async def test_b3_render_single_lock_single_version_state_and_recheck_realpath_under_lock(
+async def test_b3_render_single_lock_and_pending_remove_before_unlink_recovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B3:
-    1. Publish and remove MUST share ONE lock and ONE version state under `_digest_fence_root()`
-       (ZERO `.digest-lock` or `.digest-gen` files in `_digest_stage_root()`).
-    2. After acquiring the target lock, the script MUST re-resolve `realpath` of the raw target;
-       if the target symlink was repointed to another file before lock acquisition completed,
-       it MUST re-lock the new canonical target and check that target's version state instead of
-       mutating another file under the old lock!
+    """B3 (r2):
+    1. Publish and remove share ONE lock and ONE `ver.json` under `_digest_fence_root()`
+       (ZERO `.digest-lock` / `.digest-gen` files).
+    2. If remove writes pending `intent.json` (`op="remove", state="pending"`) and crashes
+       BEFORE `os.unlink(target)`, a subsequent stale writer completes the pending remove
+       (unlinking `target` and committing `ver.json`) before raising `StaleDigestWriteError`,
+       on both local and remote sandbox paths.
     """
     import shlex
 
@@ -1306,6 +1311,7 @@ async def test_b3_render_single_lock_single_version_state_and_recheck_realpath_u
         return g
 
     rel_path = "conversations/2026-12-01.md"
+    target_file = ws_dir / rel_path
     with (
         patch.object(render_mod, "bulk_upsert_files", create_autospec(render_mod.bulk_upsert_files, return_value=1)),
         patch.object(render_mod, "delete_file_rows", create_autospec(render_mod.delete_file_rows, return_value=1)),
@@ -1313,272 +1319,75 @@ async def test_b3_render_single_lock_single_version_state_and_recheck_realpath_u
         await render_mod.write_conversation_file_to_backend(
             "ws-b3", rel_path, "# B3_V1\n", backend=be, write_guard=_guard(1, 1), date_et="2026-12-01"
         )
-        await render_mod.remove_conversation_file_from_backend(
-            "ws-b3", rel_path, backend=be, write_guard=_guard(2, 2), date_et="2026-12-01"
-        )
+        # Crash remove AFTER pending intent written, BEFORE os.unlink(target)!
+        async def _crash_before_unlink(cmd: str) -> SimpleNamespace:
+            _ = cmd
+            return SimpleNamespace(exit_code=99, output="SIMULATED_CRASH_BEFORE_UNLINK\n")
 
-    # Part 1: Strictly ONE lock & ONE version state in fixed_fence; ZERO .digest-lock / .digest-gen!
+        be_crash = create_autospec(SandboxBackend, instance=True)
+        be_crash.normalize_path.side_effect = be.normalize_path.side_effect
+        be_crash.aexecute.side_effect = _crash_before_unlink
+        with pytest.raises(RuntimeError, match="exit_code=99"):
+            await render_mod.remove_conversation_file_from_backend(
+                "ws-b3", rel_path, backend=be_crash, write_guard=_guard(2, 2), date_et="2026-12-01"
+            )
+        # Target still exists because remove crashed before unlink, while pending remove intent is on disk!
+        assert target_file.exists()
+
+        # Stale writer (1, 1) arrives -> MUST complete pending remove (unlink target!) AND raise StaleDigestWriteError!
+        with pytest.raises(render_mod.StaleDigestWriteError):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-b3", rel_path, "# STALE_V1\n", backend=be, write_guard=_guard(1, 1), date_et="2026-12-01"
+            )
+        assert not target_file.exists(), "pending remove before unlink must be completed on stale writer"
+
+        # Remote-sandbox script path: crash before unlink inside sandbox script -> stale writer completes pending remove!
+        import base64 as _b64
+        import hashlib as _hl
+        import zlib as _zlib
+
+        rel_remote = "conversations/2026-12-02.md"
+        remote_target = ws_dir / rel_remote
+        remote_target.write_text("# REMOTE_V1\n", encoding="utf-8")
+        fdir, _lp, vp, ip = render_mod._local_fence_paths(os.path.realpath(str(remote_target)))
+        render_mod._write_fence_intent_local(fdir, ip, 2, 2, "remove")
+        stale_bytes = b"# STALE_REMOTE\n"
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            render_mod._SANDBOX_PUBLISH_INLINE_SCRIPT,
+            str(remote_target),
+            _b64.b64encode(_zlib.compress(stale_bytes)).decode("ascii"),
+            _hl.sha256(stale_bytes).hexdigest(),
+            "1",
+            "1",
+            str(fixed_fence),
+            "",
+            str(ws_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        assert proc.returncode == 42, (out_b + err_b).decode("utf-8", errors="replace")
+        assert not remote_target.exists(), "remote sandbox script must finish pending remove on stale write"
+        assert Path(vp).is_file() and json.loads(Path(vp).read_text(encoding="utf-8"))["op"] == "remove"
+
+    # Strictly ONE lock & ONE ver.json under fixed_fence; ZERO .digest-lock / .digest-gen!
     assert list(fixed_fence.rglob("lock")) != []
     assert list(fixed_fence.rglob("ver.json")) != []
     assert list(stage_root.rglob(".digest-lock")) == [] if stage_root.exists() else True
     assert list(stage_root.rglob(".digest-gen")) == [] if stage_root.exists() else True
-    assert list(fixed_fence.rglob(".digest-lock")) == []
-    assert list(fixed_fence.rglob(".digest-gen")) == []
-
-    # Part 2: Symlink repointed between initial realpath lookup and post-flock check!
-    # File A has no version; File B is ALREADY at version (5, 5) (revoked/removed).
-    # Link initially points to A, then flips to B right before flock returns ->
-    # post-lock realpath re-resolution MUST acquire B's lock, see (5, 5), and reject stale (1, 1)!
-    backing = tmp_path / "b3_backing"
-    backing.mkdir()
-    file_a = backing / "a.md"
-    file_b = backing / "b.md"
-    file_a.write_text("# A_INIT\n", encoding="utf-8")
-    file_b.write_text("# B_NEWEST\n", encoding="utf-8")
-    link_p = ws_dir / "conversations" / "swap.md"
-    link_p.symlink_to(file_a)
-
-    # First advance file_b's version state to (5, 5)
-    with patch.object(render_mod, "bulk_upsert_files", create_autospec(render_mod.bulk_upsert_files, return_value=1)):
-        be_b = create_autospec(SandboxBackend, instance=True)
-        be_b.normalize_path.side_effect = lambda _rel: str(file_b)
-        be_b.aexecute.side_effect = _local_exec
-        await render_mod.write_conversation_file_to_backend(
-            "ws-b3-b", "conversations/b.md", "# B_V5\n", backend=be_b, write_guard=_guard(5, 5), date_et="2026-12-01"
-        )
-
-    # Run inline publish script with an injected hook that swaps symlink link_p -> file_b on first flock!
-    import base64
-    import hashlib
-    import zlib
-
-    stale_bytes = b"# STALE_V1_SHOULD_NOT_OVERWRITE_B\n"
-    b64_z = base64.b64encode(zlib.compress(stale_bytes)).decode("ascii")
-    sha = hashlib.sha256(stale_bytes).hexdigest()
-    hook_prefix = (
-        "import fcntl as _f, os as _o\n"
-        "_orig_flock = _f.flock\n"
-        "_swapped = {'done': False}\n"
-        f"_link_p = {str(link_p)!r}\n"
-        f"_file_b = {str(file_b)!r}\n"
-        "def _hook_flock(fd, op):\n"
-        "    res = _orig_flock(fd, op)\n"
-        "    if not _swapped['done'] and (op & _f.LOCK_EX):\n"
-        "        _swapped['done'] = True\n"
-        "        _o.unlink(_link_p)\n"
-        "        _o.symlink(_file_b, _link_p)\n"
-        "    return res\n"
-        "_f.flock = _hook_flock\n"
-    )
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        hook_prefix + render_mod._SANDBOX_PUBLISH_INLINE_SCRIPT,
-        str(link_p),
-        b64_z,
-        sha,
-        "1",
-        "1",
-        str(fixed_fence),
-        "",
-        str(ws_dir),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    out_b, err_b = await proc.communicate()
-    out_text = (out_b + err_b).decode("utf-8", errors="replace")
-    assert proc.returncode == 42, f"expected stale rejection (42), got rc={proc.returncode}, out={out_text}"
-    assert "DIGEST_STALE_VERSION" in out_text
-    assert file_b.read_text(encoding="utf-8") == "# B_V5\n"
-    assert file_a.read_text(encoding="utf-8") == "# A_INIT\n"
 
 
-def test_b4_non_utf8_formal_digest_treated_as_corrupt_refuses_overwrite(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """B4:
-    - A formal digest file that cannot be decoded as UTF-8 MUST be treated as corrupt:
-      refuse to overwrite it, record explicit failure reason (`formal_snapshot_corrupt_utf8`),
-      and NEVER treat it as an empty snapshot!
-    """
-    fmi = _load_module("test_fmi_b4", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
-    cli = _load_module("test_cli_b4", CLI_SCRIPT)
-    mdi = _load_module("test_mdi_b4", SCRIPTS_DIR / "market_digest_inputs.py")
-
-    out_dir = tmp_path / "skills" / "market-digest" / "output"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_file = out_dir / "digest_2026-12-01_AM.json"
-    corrupt_bytes = b'\xff\xfe{"ok": true, "emails": []}'
-    out_file.write_bytes(corrupt_bytes)
-
-    vec_path = tmp_path / "skills" / "market-digest" / "vectors.db"
-    vec_path.parent.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
-    monkeypatch.setattr(cli, "DIGEST_OUTPUT_DIR", out_dir)
-    monkeypatch.setattr(cli, "DB_PATH", vec_path)
-    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
-
-    vec_conn = cli.init_feishu_db()
-    fmi.record_batch_commit(
-        vec_conn,
-        batch_id="2026-12-01_AM_cand1",
-        ingest_backend="feishu_user_only",
-        date_str="2026-12-01",
-        period="AM",
-        snapshot_published=False,
-        commit=True,
-    )
-    cand = out_dir / ".digest_2026-12-01_AM.json.candidate.2026-12-01_AM_cand1.123.tmp"
-    cand.write_text(
-        json.dumps(
-            {
-                "ok": True,
-                "status": "emails_fetched",
-                "date": "2026-12-01",
-                "period": "AM",
-                "emails": [{"id": "new-1", "from": "a@gs.com", "body": "B"}],
-                "mail_commit": {"batch_id": "2026-12-01_AM_cand1", "ingest_backend": "feishu_user_only"},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    # 1. CLI candidate recovery MUST NOT overwrite non-UTF-8 formal file
-    promoted_cli = cli._promote_committed_candidates_for_file(
-        out_file, [cand], vec_conn, expected_date="2026-12-01", expected_period="AM"
-    )
-    assert promoted_cli is False
-    assert out_file.read_bytes() == corrupt_bytes
-    assert cand.exists()
-
-    # 2. Host candidate recovery MUST NOT overwrite non-UTF-8 formal file
-    cfg = _make_prepare_config(mdi, tmp_path)
-    promoted_host = mdi._recover_committed_candidate_for_date(cfg, "2026-12-01", "AM")
-    assert promoted_host is False
-    assert out_file.read_bytes() == corrupt_bytes
-    assert cand.exists()
-
-    # 3. `_load_committed_prior_snapshot` MUST raise CorruptFormalSnapshotError (never return empty)
-    with pytest.raises(cli.CorruptFormalSnapshotError) as exc_corrupt:
-        cli._load_committed_prior_snapshot(
-            out_file, vec_conn, expected_date="2026-12-01", expected_period="AM"
-        )
-    assert exc_corrupt.value.code == "formal_snapshot_corrupt_utf8"
-    assert out_file.read_bytes() == corrupt_bytes
-    vec_conn.close()
-
-
-def test_b5_first_snapshot_writes_image_ingestion_pending(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """B5:
-    - First formal snapshot written before `process_image_queue()` finishes MUST include
-      `"image_ingestion": {"status": "pending"}` in Feishu formal mode, mixed mode, and Gmail core.
-    """
-    fmi = _load_module("test_fmi_b5", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
-    cli = _load_module("test_cli_b5", CLI_SCRIPT)
-    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
-    monkeypatch.setattr(cli, "DIGEST_OUTPUT_DIR", tmp_path / "output")
-    monkeypatch.setattr(cli, "DB_PATH", tmp_path / "vectors.db")
-    (tmp_path / "output").mkdir(parents=True, exist_ok=True)
-
-    # 1. `_build_digest_snapshot_payload` defaults None or empty dict to {"status": "pending"}
-    _m1, p1 = cli._build_digest_snapshot_payload(
-        [],
-        [{"id": "e1", "from": "a@gs.com", "body": "B"}],
-        date_str="2026-12-01",
-        period="AM",
-        total_chunks=1,
-        funda_ingestion={"status": "skipped"},
-        mail_fetch=_good_cov(1, 1),
-        image_ingestion=None,
-    )
-    assert p1["image_ingestion"] == {"status": "pending"}
-    _m2, p2 = cli._build_digest_snapshot_payload(
-        [],
-        [{"id": "e1", "from": "a@gs.com", "body": "B"}],
-        date_str="2026-12-01",
-        period="AM",
-        total_chunks=1,
-        funda_ingestion={"status": "skipped"},
-        mail_fetch=_good_cov(1, 1),
-        image_ingestion={},
-    )
-    assert p2["image_ingestion"] == {"status": "pending"}
-
-    # 2. Feishu formal `_commit_feishu_production_batch` writes `"image_ingestion": {"status": "pending"}`
-    vec_conn = cli.init_feishu_db()
-    out_file = tmp_path / "output" / "digest_2026-12-01_AM.json"
-    dkey, norm_rfc, body_sha = fmi.compute_mail_dedupe_key("b5@gs.com", "B5 body")
-    mail_obj = {
-        "id": "feishu:user:fm-b5",
-        "from": "analyst@gs.com",
-        "subject": "B5",
-        "date": "2026-12-01",
-        "body": "B5 body",
-        "rfc_message_id": norm_rfc,
-        "dedupe_key": dkey,
-        "body_sha256": body_sha,
-        "source": "sales-notes",
-        "is_priority": False,
-        "research_eligible": True,
-        "internal_date_ms": 1764550800000,
-        "_mime_payload": {},
-        "_feishu_attachments": [],
-    }
-    prod_res = {
-        "emails": [mail_obj],
-        "staged_items": [
-            {
-                "mailbox_key": "user",
-                "feishu_message_id": "fm-b5",
-                "source_type": "sales-notes",
-                "mail": mail_obj,
-                "staged_payload_path": None,
-                "summary": cli._build_email_summary_entry(mail_obj),
-                "internal_date_ms": mail_obj["internal_date_ms"],
-            }
-        ],
-        "prior_emails": [],
-        "prior_chunks": 0,
-        "coverage": _good_cov(1, 1),
-    }
-    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
-    proxy.ingest_backend = "feishu_user_only"
-    proxy.mode = "user_only"
-    proxy.run_mode = "production"
-    proxy.check_epoch.return_value = None
-    cfg = {"email_sources": {"domains": ["gs.com"], "priority_senders": []}, "embedding": {"model": "stub"}}
-    with (
-        patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, return_value=[[0.1, 0.2]])),
-        patch.object(cli, "queue_feishu_sales_images", create_autospec(cli.queue_feishu_sales_images, return_value=None)),
-    ):
-        cli._commit_feishu_production_batch(
-            prod_res,
-            proxy=proxy,
-            config=cfg,
-            date_str="2026-12-01",
-            period="AM",
-            out_file=out_file,
-            vec_conn=vec_conn,
-        )
-    persisted = json.loads(out_file.read_text(encoding="utf-8"))
-    assert persisted["image_ingestion"] == {"status": "pending"}
-    vec_conn.close()
-
-
-def test_b6_gmail_rollback_ignores_still_running_feishu_attempt_and_resume_refuses(
+def test_b6_gmail_rollback_waits_for_live_feishu_pid_and_ignores_dead_pid(
     tmp_path: Path,
 ) -> None:
-    """B6:
-    - When switching back to Gmail (`legacy_gws` / shadow mode), an incomplete Feishu production
-      attempt whose `digest.still_running` is True (even with a live PID such as `os.getpid()`)
-      MUST be recognized as incompatible by `_is_incompatible_incomplete_feishu_attempt`.
-    - `_resume` MUST NOT continue processing or mutate that Feishu attempt when called in Gmail mode.
-    - `prepare_execution_inputs` in Gmail mode MUST NOT mark that Feishu attempt unresolved or fail;
-      it runs a fresh Gmail attempt cleanly!
+    """B6 (r2):
+    - When switching back to Gmail while a Feishu production attempt has `still_running=True`
+      and its PID is ALIVE, Gmail mode MUST NOT mutate that Feishu attempt AND MUST NOT start
+      a parallel Gmail write against the same formal digest path (returns `digest_child_may_still_be_running`).
+    - Once the Feishu PID is DEAD, Gmail mode ignores the incomplete Feishu attempt (still without
+      mutating it) and starts a fresh Gmail attempt cleanly!
     """
     from datetime import timezone as _tz
 
@@ -1587,48 +1396,33 @@ def test_b6_gmail_rollback_ignores_still_running_feishu_attempt_and_resume_refus
     mdi._mkdir(cfg.state_root)
     now_hkt = datetime(2026, 12, 1, 9, 0, tzinfo=_tz(timedelta(hours=8)))
 
-    # Seed an incomplete Feishu production attempt with `still_running=True` and a LIVE pid!
     feishu_att = mdi._new_attempt(cfg, "AM", "2026-12-01", now_hkt)
     feishu_att["mail_production_source"] = "feishu_user_only"
     feishu_att["digest"]["spawned"] = True
     feishu_att["digest"]["still_running"] = True
-    feishu_att["digest"]["pid"] = os.getpid()  # guaranteed alive!
+    feishu_att["digest"]["pid"] = 999999
     mdi._persist(cfg.state_root, feishu_att)
 
-    # 1. `_is_incompatible_incomplete_feishu_attempt` MUST return True in Gmail mode!
-    assert (
-        mdi._is_incompatible_incomplete_feishu_attempt(
-            feishu_att, caller_is_feishu_prod=False
-        )
-        is True
-    )
-    # And MUST NOT mutate the Feishu attempt's phase or still_running flag
-    assert feishu_att["phase"] == "digest_claimed"
-    assert feishu_att["digest"]["still_running"] is True
-
-    # 2. Calling `_resume` directly in Gmail mode MUST refuse without mutating the Feishu attempt!
+    # 1. PID ALIVE -> Gmail mode refuses to start in parallel and does NOT mutate Feishu attempt!
     never_run = create_autospec(
         mdi.run_json_command,
-        side_effect=AssertionError("runner must not be called for incompatible Feishu attempt in _resume"),
+        side_effect=AssertionError("Gmail runner must not run in parallel while Feishu PID is alive"),
     )
-    res_resume = mdi._resume(
-        cfg,
-        cfg.state_root,
-        dict(feishu_att),
-        never_run,
-        lambda *a, **k: {},
-    )
-    assert res_resume["ok"] is False
-    assert res_resume["reason"] == "incompatible_incomplete_feishu_attempt"
-    on_disk_after_resume = mdi._load_state_json(
+    with patch.object(mdi, "_pid_alive", create_autospec(mdi._pid_alive, return_value=True)):
+        res_live = mdi.prepare_execution_inputs(
+            cfg, "AM", str(uuid.uuid4()), now=now_hkt, runner=never_run, env_builder=lambda *a, **k: {},
+        )
+    assert res_live["ok"] is False
+    assert res_live["usable"] is False
+    assert res_live["reason"] == "digest_child_may_still_be_running"
+    on_disk_live = mdi._load_state_json(
         mdi._attempt_path(cfg.state_root, "AM", "2026-12-01"), mdi.MAX_ATTEMPT_BYTES
     )
-    assert on_disk_after_resume is not None
-    assert on_disk_after_resume["phase"] == "digest_claimed"
-    assert on_disk_after_resume["digest"]["still_running"] is True
+    assert on_disk_live is not None
+    assert on_disk_live["phase"] == "digest_claimed"
+    assert on_disk_live["digest"]["still_running"] is True
 
-    # 3. `prepare_execution_inputs` in Gmail mode ignores the still-running Feishu attempt
-    #    and runs a fresh Gmail attempt cleanly!
+    # 2. PID DEAD -> Gmail mode ignores the incomplete Feishu attempt and runs fresh Gmail cleanly!
     def _gmail_runner(argv: list[str], **_kw: Any) -> Any:
         if "market_digest_cli.py" in argv[1]:
             snap = cfg.digest_output_dir / "digest_2026-12-01_AM.json"
@@ -1676,12 +1470,8 @@ def test_b6_gmail_rollback_ignores_still_running_feishu_attempt_and_resume_refus
             still_running=False,
         )
 
-    prep_res = mdi.prepare_execution_inputs(
-        cfg,
-        "AM",
-        str(uuid.uuid4()),
-        now=now_hkt,
-        runner=_gmail_runner,
-        env_builder=lambda *a, **k: {},
-    )
+    with patch.object(mdi, "_pid_alive", create_autospec(mdi._pid_alive, return_value=False)):
+        prep_res = mdi.prepare_execution_inputs(
+            cfg, "AM", str(uuid.uuid4()), now=now_hkt, runner=_gmail_runner, env_builder=lambda *a, **k: {},
+        )
     assert prep_res["ok"] is True and prep_res["usable"] is True

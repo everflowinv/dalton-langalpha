@@ -153,29 +153,6 @@ _SANDBOX_FENCE_HELPERS = (
     "    fdir = os.path.join(root, key)\n"
     "    os.makedirs(fdir, mode=0o700, exist_ok=True)\n"
     "    return fdir, os.path.join(fdir, 'lock'), os.path.join(fdir, 'ver.json'), os.path.join(fdir, 'intent.json')\n"
-    "def _acquire_canonical_target_lock(raw_target, fence_root=''):\n"
-    "    for _ in range(8):\n"
-    "        locked_target = _canonical_target(raw_target)\n"
-    "        fdir, lock_path, ver_path, intent_path = _fence_paths(locked_target, fence_root)\n"
-    "        lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
-    "        try:\n"
-    "            fcntl.flock(lfd, fcntl.LOCK_EX)\n"
-    "            rechecked = _canonical_target(raw_target)\n"
-    "            if rechecked == locked_target and not os.path.islink(locked_target):\n"
-    "                return locked_target, fdir, lfd, ver_path, intent_path\n"
-    "        except Exception:\n"
-    "            try:\n"
-    "                os.close(lfd)\n"
-    "            except OSError:\n"
-    "                pass\n"
-    "            raise\n"
-    "        old_lfd = lfd\n"
-    "        try:\n"
-    "            fcntl.flock(old_lfd, fcntl.LOCK_UN)\n"
-    "        finally:\n"
-    "            os.close(old_lfd)\n"
-    "    sys.stdout.write('DIGEST_TARGET_PATH_UNSTABLE\\n')\n"
-    "    sys.exit(45)\n"
     "def _read_fence_record(path):\n"
     "    if not os.path.exists(path):\n"
     "        return 0, 0\n"
@@ -210,6 +187,25 @@ _SANDBOX_FENCE_HELPERS = (
     "    _write_fence_json(fdir, ver_path, {'ver': int(ver), 'gen': int(gen), 'op': str(op), 'state': 'committed'})\n"
     "    _unlink_quiet(intent_path)\n"
     "    _fsync_dir(fdir)\n"
+    "def _finish_pending_remove_locked(target, fdir, ver_path, intent_path):\n"
+    "    if not os.path.exists(intent_path):\n"
+    "        return\n"
+    "    try:\n"
+    "        with open(intent_path, 'r', encoding='utf-8') as vf:\n"
+    "            obj = json.loads(vf.read().strip())\n"
+    "    except Exception:\n"
+    "        return\n"
+    "    if not isinstance(obj, dict) or obj.get('op') != 'remove' or obj.get('state') != 'pending':\n"
+    "        return\n"
+    "    iv, ig = int(obj.get('ver', 0)), int(obj.get('gen', 0))\n"
+    "    vv, vg = _read_fence_record(ver_path)\n"
+    "    if iv < vv or ig < vg:\n"
+    "        return\n"
+    "    _unlink_quiet(target)\n"
+    "    _commit_fence_ver(fdir, ver_path, intent_path, iv, ig, 'remove')\n"
+    "    parent = os.path.dirname(target) or '.'\n"
+    "    if os.path.isdir(parent):\n"
+    "        _fsync_dir(parent)\n"
     "def _reap_older_tmps(parent, base, my_ver, my_gen, keep_name=None):\n"
     "    prefix = f'.{base}.digest-publish.'\n"
     "    try:\n"
@@ -317,10 +313,8 @@ _SANDBOX_FENCE_HELPERS = (
     "        _fsync_dir(parent)\n"
     "    except OSError:\n"
     "        pass\n"
-    "def _publish_bytes_locked(raw_target, target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir='', ws_root=''):\n"
-    "    if _canonical_target(raw_target) != target or os.path.islink(target):\n"
-    "        sys.stdout.write('DIGEST_TARGET_PATH_CHANGED\\n')\n"
-    "        sys.exit(45)\n"
+    "def _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir='', ws_root=''):\n"
+    "    target = _canonical_target(target)\n"
     "    parent = os.path.dirname(target) or '.'\n"
     "    base = os.path.basename(target)\n"
     "    if hashlib.sha256(raw).hexdigest() != expected_sha:\n"
@@ -339,14 +333,8 @@ _SANDBOX_FENCE_HELPERS = (
     "            fh.flush()\n"
     "            os.fsync(fh.fileno())\n"
     "        os.chmod(pub_tmp, 0o644)\n"
-    "        if _canonical_target(raw_target) != target or os.path.islink(target):\n"
-    "            sys.stdout.write('DIGEST_TARGET_PATH_CHANGED\\n')\n"
-    "            sys.exit(45)\n"
     "        if had_prior:\n"
-    "            st_old = os.lstat(target)\n"
-    "            if stat.S_ISLNK(st_old.st_mode):\n"
-    "                sys.stdout.write('DIGEST_TARGET_PATH_CHANGED\\n')\n"
-    "                sys.exit(45)\n"
+    "            st_old = os.stat(target)\n"
     "            backup_mode = (st_old.st_mode & 0o777) or 0o644\n"
     "            with open(target, 'rb') as rf:\n"
     "                old_bytes = rf.read()\n"
@@ -357,9 +345,6 @@ _SANDBOX_FENCE_HELPERS = (
     "                bfh.flush()\n"
     "                os.fsync(bfh.fileno())\n"
     "            os.chmod(backup_path, backup_mode)\n"
-    "        if _canonical_target(raw_target) != target or os.path.islink(target):\n"
-    "            sys.stdout.write('DIGEST_TARGET_PATH_CHANGED\\n')\n"
-    "            sys.exit(45)\n"
     "        _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'publish')\n"
     "        os.replace(pub_tmp, target)\n"
     "        target_touched = True\n"
@@ -400,20 +385,23 @@ _SANDBOX_FENCE_HELPERS = (
 _SANDBOX_PUBLISH_INLINE_SCRIPT = (
     "import base64, zlib\n"
     + _SANDBOX_FENCE_HELPERS
-    + "raw_target = sys.argv[1]\n"
+    + "target = _canonical_target(sys.argv[1])\n"
     "b64_zpayload, expected_sha = sys.argv[2], sys.argv[3]\n"
     "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
     "fence_root = sys.argv[6] if len(sys.argv) > 6 else ''\n"
     "extra_stage_dir = sys.argv[7] if len(sys.argv) > 7 else ''\n"
     "ws_root = sys.argv[8] if len(sys.argv) > 8 else ''\n"
     "raw = zlib.decompress(base64.b64decode(b64_zpayload.encode('ascii')))\n"
-    "target, fdir, lfd, ver_path, intent_path = _acquire_canonical_target_lock(raw_target, fence_root)\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
+    "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
+    "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _finish_pending_remove_locked(target, fdir, ver_path, intent_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
-    "    _publish_bytes_locked(raw_target, target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir, ws_root)\n"
+    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir, ws_root)\n"
     "finally:\n"
     "    try:\n"
     "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
@@ -425,16 +413,19 @@ _SANDBOX_PUBLISH_INLINE_SCRIPT = (
 _SANDBOX_PUBLISH_CHUNK_SCRIPT = (
     "import base64\n"
     + _SANDBOX_FENCE_HELPERS
-    + "raw_target = sys.argv[1]\n"
+    + "target = _canonical_target(sys.argv[1])\n"
     "stage_name, mode_flag, b64_cchunk = sys.argv[2], sys.argv[3], sys.argv[4]\n"
     "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
     "fence_root = sys.argv[7] if len(sys.argv) > 7 else ''\n"
-    "cchunk = base64.b64decode(b64_cchunk.encode('ascii'))\n"
-    "target, fdir, lfd, ver_path, intent_path = _acquire_canonical_target_lock(raw_target, fence_root)\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
     "stage_path = os.path.join(fdir, stage_name)\n"
+    "cchunk = base64.b64decode(b64_cchunk.encode('ascii'))\n"
+    "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
+    "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _finish_pending_remove_locked(target, fdir, ver_path, intent_path)\n"
     "        _unlink_quiet(stage_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
@@ -455,25 +446,28 @@ _SANDBOX_PUBLISH_CHUNK_SCRIPT = (
 _SANDBOX_PUBLISH_COMMIT_SCRIPT = (
     "import base64\n"
     + _SANDBOX_FENCE_HELPERS
-    + "raw_target = sys.argv[1]\n"
+    + "target = _canonical_target(sys.argv[1])\n"
     "stage_name, expected_sha, b64_key = sys.argv[2], sys.argv[3], sys.argv[4]\n"
     "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
     "fence_root = sys.argv[7] if len(sys.argv) > 7 else ''\n"
     "extra_stage_dir = sys.argv[8] if len(sys.argv) > 8 else ''\n"
     "ws_root = sys.argv[9] if len(sys.argv) > 9 else ''\n"
     "enc_key = base64.b64decode(b64_key.encode('ascii'))\n"
-    "target, fdir, lfd, ver_path, intent_path = _acquire_canonical_target_lock(raw_target, fence_root)\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
     "stage_path = os.path.join(fdir, stage_name)\n"
+    "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
+    "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _finish_pending_remove_locked(target, fdir, ver_path, intent_path)\n"
     "        _unlink_quiet(stage_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
     "    with open(stage_path, 'rb') as sfh:\n"
     "        cipher_bytes = sfh.read()\n"
     "    raw = _xor_stream(cipher_bytes, enc_key)\n"
-    "    _publish_bytes_locked(raw_target, target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir, ws_root)\n"
+    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir, ws_root)\n"
     "    _unlink_quiet(stage_path)\n"
     "except SystemExit:\n"
     "    _unlink_quiet(stage_path)\n"
@@ -491,21 +485,24 @@ _SANDBOX_PUBLISH_COMMIT_SCRIPT = (
 
 _HOST_PUBLISH_FROM_STAGE_SCRIPT = (
     _SANDBOX_FENCE_HELPERS
-    + "raw_target = sys.argv[1]\n"
+    + "target = _canonical_target(sys.argv[1])\n"
     "stage_path, expected_sha = sys.argv[2], sys.argv[3]\n"
     "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
     "fence_root = sys.argv[6] if len(sys.argv) > 6 else ''\n"
     "extra_stage_dir = sys.argv[7] if len(sys.argv) > 7 else ''\n"
     "ws_root = sys.argv[8] if len(sys.argv) > 8 else ''\n"
-    "target, fdir, lfd, ver_path, intent_path = _acquire_canonical_target_lock(raw_target, fence_root)\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
+    "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
+    "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _finish_pending_remove_locked(target, fdir, ver_path, intent_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
     "    with open(stage_path, 'rb') as sfh:\n"
     "        raw = sfh.read()\n"
-    "    _publish_bytes_locked(raw_target, target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir, ws_root)\n"
+    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir, ws_root)\n"
     "finally:\n"
     "    try:\n"
     "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
@@ -516,20 +513,20 @@ _HOST_PUBLISH_FROM_STAGE_SCRIPT = (
 
 _SANDBOX_REMOVE_SCRIPT = (
     _SANDBOX_FENCE_HELPERS
-    + "raw_target = sys.argv[1]\n"
+    + "target = _canonical_target(sys.argv[1])\n"
     "my_ver, my_gen = int(sys.argv[2]), int(sys.argv[3])\n"
     "fence_root = sys.argv[4] if len(sys.argv) > 4 else ''\n"
-    "target, fdir, lfd, ver_path, intent_path = _acquire_canonical_target_lock(raw_target, fence_root)\n"
     "parent = os.path.dirname(target) or '.'\n"
     "base = os.path.basename(target)\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
+    "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
+    "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _finish_pending_remove_locked(target, fdir, ver_path, intent_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
-    "    if _canonical_target(raw_target) != target or os.path.islink(target):\n"
-    "        sys.stdout.write('DIGEST_TARGET_PATH_CHANGED\\n')\n"
-    "        sys.exit(45)\n"
     "    _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'remove')\n"
     "    _unlink_quiet(target)\n"
     "    _commit_fence_ver(fdir, ver_path, intent_path, my_ver, my_gen, 'remove')\n"
@@ -678,22 +675,21 @@ def _local_fence_paths(canon_target: str) -> tuple[str, str, str, str]:
     )
 
 
-def _read_fence_record_local(path: str) -> tuple[int, int]:
+def _read_fence_record_local(path: str) -> tuple[int, int, str, str]:
     if not os.path.exists(path):
-        return 0, 0
+        return 0, 0, "", ""
     raw = Path(path).read_text(encoding="utf-8").strip()
     if not raw:
         raise ValueError(f"corrupt empty fence file: {path}")
     obj = json.loads(raw)
     if not isinstance(obj, dict):
         raise ValueError(f"corrupt fence payload: {path}")
-    return int(obj.get("ver", 0)), int(obj.get("gen", 0))
-
-
-def _read_fence_watermark_local(ver_path: str, intent_path: str) -> tuple[int, int]:
-    vv, vg = _read_fence_record_local(ver_path)
-    iv, ig = _read_fence_record_local(intent_path)
-    return max(vv, iv), max(vg, ig)
+    return (
+        int(obj.get("ver", 0)),
+        int(obj.get("gen", 0)),
+        str(obj.get("op") or ""),
+        str(obj.get("state") or ""),
+    )
 
 
 def _write_fence_intent_local(
@@ -727,38 +723,41 @@ def _precheck_and_mark_local_fence(
     my_ver: int,
     my_gen: int,
     action: str,
-) -> tuple[str, str, int, int, bool]:
-    """Acquire the single canonical target fence lock, re-resolve ``realpath`` under the lock,
-    check ``(ver.json, intent.json)``, and record pending intent when not stale.
+) -> tuple[str, str, int, int, bool, bool]:
+    """Acquire the single canonical target fence lock, check ``(ver.json, intent.json)``,
+    and record pending intent when not stale.
 
-    Returns ``(locked_target, fdir, cur_ver, cur_gen, is_stale)``.
+    Returns ``(locked_target, fdir, cur_ver, cur_gen, is_stale, pending_remove)``.
     """
-    for _ in range(8):
-        locked_target = os.path.realpath(os.path.abspath(raw_target))
-        fdir, lock_path, ver_path, intent_path = _local_fence_paths(locked_target)
-        lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    locked_target = os.path.realpath(os.path.abspath(raw_target))
+    fdir, lock_path, ver_path, intent_path = _local_fence_paths(locked_target)
+    lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
         try:
-            fcntl.flock(lfd, fcntl.LOCK_EX)
-            try:
-                rechecked = os.path.realpath(os.path.abspath(raw_target))
-                if rechecked != locked_target or os.path.islink(locked_target):
-                    continue
-                cur_ver, cur_gen = _read_fence_watermark_local(ver_path, intent_path)
-                if my_ver < cur_ver or my_gen < cur_gen:
-                    return locked_target, fdir, cur_ver, cur_gen, True
-                _write_fence_intent_local(
-                    fdir,
-                    intent_path,
-                    my_ver,
-                    my_gen,
-                    "publish" if action == "write" else "remove",
+            vv, vg, _vop, _vstate = _read_fence_record_local(ver_path)
+            iv, ig, iop, istate = _read_fence_record_local(intent_path)
+            cur_ver, cur_gen = max(vv, iv), max(vg, ig)
+            if my_ver < cur_ver or my_gen < cur_gen:
+                pending_remove = (
+                    iop == "remove"
+                    and istate == "pending"
+                    and iv >= vv
+                    and ig >= vg
                 )
-                return locked_target, fdir, cur_ver, cur_gen, False
-            finally:
-                fcntl.flock(lfd, fcntl.LOCK_UN)
+                return locked_target, fdir, cur_ver, cur_gen, True, pending_remove
+            _write_fence_intent_local(
+                fdir,
+                intent_path,
+                my_ver,
+                my_gen,
+                "publish" if action == "write" else "remove",
+            )
+            return locked_target, fdir, cur_ver, cur_gen, False, False
         finally:
-            os.close(lfd)
-    raise RuntimeError(f"DIGEST_TARGET_PATH_UNSTABLE: target path changed repeatedly for {raw_target}")
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+    finally:
+        os.close(lfd)
 
 
 def _stage_digest_in_backend_storage(
@@ -905,10 +904,6 @@ def _raise_for_publish_outcome(
         raise RuntimeError(
             f"DIGEST_STAGE_DIR_UNAVAILABLE: no same-filesystem out-of-workspace staging directory "
             f"for {rel_path} during {action}"
-        )
-    if exit_code == 45 or "DIGEST_TARGET_PATH_CHANGED" in output or "DIGEST_TARGET_PATH_UNSTABLE" in output:
-        raise RuntimeError(
-            f"DIGEST_TARGET_PATH_CHANGED: target path changed under lock for {rel_path} during {action}"
         )
     if exit_code != 0:
         raise RuntimeError(
@@ -1148,7 +1143,7 @@ async def _atomic_fenced_publish_on_backend(
     local_raw_target = host_bind_target if host_bind_target is not None else (None if is_remote else target_path)
 
     if local_raw_target is not None:
-        _locked_target, _fdir, _cur_ver, _cur_gen, is_stale = await asyncio.to_thread(
+        _locked_target, _fdir, cur_ver, cur_gen, is_stale, pending_remove = await asyncio.to_thread(
             _precheck_and_mark_local_fence,
             local_raw_target,
             my_ver=my_ver,
@@ -1156,6 +1151,17 @@ async def _atomic_fenced_publish_on_backend(
             action=action,
         )
         if is_stale:
+            if pending_remove:
+                try:
+                    await _publish_remove_to_sandbox(
+                        backend,
+                        target_path=target_path,
+                        rel_path=rel_path,
+                        expected_version=cur_ver,
+                        writer_gen=cur_gen,
+                    )
+                except Exception:
+                    pass
             raise StaleDigestWriteError(
                 f"Aborted stale digest sandbox {action} for date_et={date_et} path={rel_path} "
                 f"(version={my_ver}, writer_gen={my_gen})",

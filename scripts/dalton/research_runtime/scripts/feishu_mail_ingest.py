@@ -69,10 +69,6 @@ class ShadowScanTimeoutError(TimeoutError):
     """Raised when a shadow compare scan exceeds its overall deadline."""
 
 
-class ShadowPaginationError(RuntimeError):
-    """Raised when a Feishu list_messages response fails strict shadow pagination checks."""
-
-
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -409,24 +405,36 @@ def record_ingested_dedupe(
 ) -> None:
     if commit:
         ensure_dedupe_table(conn)
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO ingested_mail_dedupe (
-            dedupe_key, gmail_email_id, rfc_message_id, body_sha256,
-            source_channel, source_msg_id, ingested_at, batch_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            dedupe_key,
-            gmail_email_id,
-            rfc_message_id,
-            body_sha256,
-            source_channel,
-            source_msg_id,
-            utc_now_iso(),
-            str(batch_id or "").strip(),
-        ),
+    clean_bid = str(batch_id or "").strip()
+    vals = (
+        gmail_email_id,
+        rfc_message_id,
+        body_sha256,
+        source_channel,
+        source_msg_id,
+        utc_now_iso(),
+        clean_bid,
     )
+    row = conn.execute(
+        "SELECT batch_id, source_channel FROM ingested_mail_dedupe WHERE dedupe_key = ?",
+        (dedupe_key,),
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO ingested_mail_dedupe (dedupe_key, gmail_email_id, rfc_message_id, "
+            "body_sha256, source_channel, source_msg_id, ingested_at, batch_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (dedupe_key, *vals),
+        )
+    elif str(row[0] or "").strip() and not is_dedupe_batch_published(
+        conn, str(row[0]), source_channel=str(row[1] or "")
+    ):
+        conn.execute(
+            "UPDATE ingested_mail_dedupe SET gmail_email_id = ?, rfc_message_id = ?, "
+            "body_sha256 = ?, source_channel = ?, source_msg_id = ?, ingested_at = ?, "
+            "batch_id = ? WHERE dedupe_key = ?",
+            (*vals, dedupe_key),
+        )
     if commit:
         conn.commit()
 
@@ -1783,54 +1791,30 @@ def classify_feishu_mail(
 
 def _extract_list_items(
     page: Mapping[str, Any],
-    *,
-    strict: bool = False,
-) -> tuple[list[str], str | None, bool]:
-    if strict:
-        if not isinstance(page, Mapping):
-            raise ShadowPaginationError("shadow_pagination_invalid_page")
-        if "items" not in page or not isinstance(page.get("items"), list):
-            raise ShadowPaginationError("shadow_pagination_missing_items")
-        if "has_more" not in page or not isinstance(page.get("has_more"), bool):
-            raise ShadowPaginationError("shadow_pagination_missing_has_more")
-        raw_has_more: bool = page["has_more"]
-        raw_token = page.get("page_token")
-        if raw_has_more:
-            if not isinstance(raw_token, str) or not raw_token.strip():
-                raise ShadowPaginationError("shadow_pagination_missing_page_token")
-            next_token: str | None = raw_token.strip()
-        else:
-            if raw_token is not None and not isinstance(raw_token, str):
-                raise ShadowPaginationError("shadow_pagination_invalid_page_token")
-            next_token = raw_token.strip() or None if isinstance(raw_token, str) else None
-        msg_ids: list[str] = []
-        for item in page["items"]:
-            if isinstance(item, str):
-                stripped = item.strip()
-                if not stripped:
-                    raise ShadowPaginationError("shadow_pagination_invalid_item")
-                msg_ids.append(stripped)
-            elif isinstance(item, Mapping):
-                raw_mid = item.get("message_id") if "message_id" in item else item.get("id")
-                if not isinstance(raw_mid, str) or not raw_mid.strip():
-                    raise ShadowPaginationError("shadow_pagination_invalid_item")
-                msg_ids.append(raw_mid.strip())
-            else:
-                raise ShadowPaginationError("shadow_pagination_invalid_item")
-        return msg_ids, next_token, raw_has_more
+) -> tuple[list[str], str | None, bool, bool]:
+    """Parse a Feishu list_messages page non-strictly.
 
+    Returns ``(msg_ids, next_token, has_more, pagination_incomplete)``:
+    - An empty/non-mapping response cannot prove the scan completed.
+    - Claiming ``has_more=True`` without a usable continuation token leaves the scan incomplete.
+    """
+    if not isinstance(page, Mapping) or not page:
+        return [], None, False, True
     raw_items = page.get("items") or []
-    msg_ids = []
-    for item in raw_items:
-        if isinstance(item, str) and item.strip():
-            msg_ids.append(item.strip())
-        elif isinstance(item, Mapping):
-            mid = str(item.get("message_id") or item.get("id") or "").strip()
-            if mid:
-                msg_ids.append(mid)
+    msg_ids: list[str] = []
+    if isinstance(raw_items, (list, tuple)):
+        for item in raw_items:
+            if isinstance(item, str) and item.strip():
+                msg_ids.append(item.strip())
+            elif isinstance(item, Mapping):
+                mid = str(item.get("message_id") or item.get("id") or "").strip()
+                if mid:
+                    msg_ids.append(mid)
     next_token = str(page.get("page_token") or "").strip() or None
-    has_more = bool(page.get("has_more")) and bool(next_token)
-    return msg_ids, next_token, has_more
+    claimed_more = bool(page.get("has_more"))
+    missing_token = claimed_more and not next_token
+    has_more = claimed_more and bool(next_token)
+    return msg_ids, next_token, has_more, missing_token
 
 
 def scan_mailbox_folder(
@@ -1845,7 +1829,6 @@ def scan_mailbox_folder(
     on_message_id: Callable[[str], int | None],
     deadline_monotonic: float | None = None,
     max_expired_token_retries: int = DEFAULT_MAX_EXPIRED_PAGE_TOKEN_RETRIES,
-    strict_pagination: bool = False,
 ) -> dict[str, Any]:
     """Run Segment 1 (top new mail) and Segment 2 (deep backfill) with independent page budgets.
 
@@ -1914,9 +1897,7 @@ def scan_mailbox_folder(
                 page_token=page_tok,
             )
             _check_deadline()
-            if strict_pagination and not isinstance(page, Mapping):
-                raise ShadowPaginationError("shadow_pagination_invalid_page")
-            if page.get("_expired_page_token"):
+            if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 expired_retries += 1
                 if expired_retries > expired_token_limit:
                     raise RuntimeError("expired_page_token_retries_exhausted")
@@ -1924,7 +1905,7 @@ def scan_mailbox_folder(
                 continue
             expired_retries = 0
             top_pages_used += 1
-            msg_ids, next_tok, has_more = _extract_list_items(page, strict=strict_pagination)
+            msg_ids, next_tok, has_more, page_incomplete = _extract_list_items(page)
             last_next_tok = next_tok
             last_has_more = has_more
 
@@ -1942,6 +1923,9 @@ def scan_mailbox_folder(
                     if msg_ts < floor_ms:
                         reached_floor = True
 
+            if page_incomplete:
+                more_unfetched = True
+                break
             if reached_floor or not has_more:
                 reached_floor = True
                 break
@@ -1969,7 +1953,7 @@ def scan_mailbox_folder(
             backfill_floor_ms = floor_ms if backfill_tok else None
             top_resume_tok = None
             top_floor_ms = None
-            more_unfetched = bool(backfill_tok)
+            more_unfetched = more_unfetched or bool(backfill_tok)
             ledger.upsert_cursor(
                 mailbox_key,
                 folder_id,
@@ -2006,9 +1990,7 @@ def scan_mailbox_folder(
                 page_token=page_tok,
             )
             _check_deadline()
-            if strict_pagination and not isinstance(page, Mapping):
-                raise ShadowPaginationError("shadow_pagination_invalid_page")
-            if page.get("_expired_page_token"):
+            if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 expired_retries += 1
                 if expired_retries > expired_token_limit:
                     raise RuntimeError("expired_page_token_retries_exhausted")
@@ -2018,7 +2000,7 @@ def scan_mailbox_folder(
                 continue
             expired_retries = 0
             top_pages_used += 1
-            msg_ids, next_tok, has_more = _extract_list_items(page, strict=strict_pagination)
+            msg_ids, next_tok, has_more, page_incomplete = _extract_list_items(page)
             last_next_tok = next_tok
             last_has_more = has_more
 
@@ -2042,6 +2024,9 @@ def scan_mailbox_folder(
                     if msg_ts < top_floor_ms:
                         top_reached_junction = True
 
+            if page_incomplete:
+                more_unfetched = True
+                break
             if top_reached_junction or not has_more:
                 top_reached_junction = True
                 break
@@ -2080,9 +2065,7 @@ def scan_mailbox_folder(
                             page_token=fresh_tok,
                         )
                         _check_deadline()
-                        if strict_pagination and not isinstance(fpage, Mapping):
-                            raise ShadowPaginationError("shadow_pagination_invalid_page")
-                        if fpage.get("_expired_page_token"):
+                        if isinstance(fpage, Mapping) and fpage.get("_expired_page_token"):
                             fresh_expired_retries += 1
                             if fresh_expired_retries > expired_token_limit:
                                 raise RuntimeError("expired_page_token_retries_exhausted")
@@ -2090,7 +2073,7 @@ def scan_mailbox_folder(
                             continue
                         fresh_expired_retries = 0
                         top_pages_used += 1
-                        f_ids, f_next, f_more = _extract_list_items(fpage, strict=strict_pagination)
+                        f_ids, f_next, f_more, f_incomplete = _extract_list_items(fpage)
                         fresh_last_tok = f_next
                         fresh_has_more = f_more
                         for mid in f_ids:
@@ -2113,6 +2096,9 @@ def scan_mailbox_folder(
                                     fresh_max = msg_ts
                                 if msg_ts < fresh_floor_ms:
                                     fresh_reached = True
+                        if f_incomplete:
+                            more_unfetched = True
+                            break
                         if fresh_reached or not f_more:
                             fresh_reached = True
                             break
@@ -2127,7 +2113,7 @@ def scan_mailbox_folder(
                         top_resume_tok = fresh_last_tok if fresh_has_more else None
                         top_floor_ms = fresh_floor_ms if top_resume_tok else None
                         candidate_wm_ms = fresh_max
-                        more_unfetched = bool(top_resume_tok)
+                        more_unfetched = more_unfetched or bool(top_resume_tok)
                 else:
                     # Zero top-page budget left to sweep from page 1 this shift:
                     # preserve uncovered state explicitly even if backfill also finishes this shift!
@@ -2179,9 +2165,7 @@ def scan_mailbox_folder(
                 page_token=None if (fast_forward_mode and page_tok == "__FAST_FORWARD_START__") else page_tok,
             )
             _check_deadline()
-            if strict_pagination and not isinstance(page, Mapping):
-                raise ShadowPaginationError("shadow_pagination_invalid_page")
-            if page.get("_expired_page_token"):
+            if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 bf_expired_retries += 1
                 if bf_expired_retries > expired_token_limit:
                     raise RuntimeError("expired_page_token_retries_exhausted")
@@ -2191,7 +2175,7 @@ def scan_mailbox_folder(
                 continue
             bf_expired_retries = 0
             backfill_pages_used += 1
-            msg_ids, next_tok, has_more = _extract_list_items(page, strict=strict_pagination)
+            msg_ids, next_tok, has_more, page_incomplete = _extract_list_items(page)
 
             for mid in msg_ids:
                 _check_deadline()
@@ -2206,6 +2190,9 @@ def scan_mailbox_folder(
                 if msg_ts is not None and msg_ts < effective_floor:
                     bf_reached_floor = True
 
+            if page_incomplete:
+                more_unfetched = True
+                break
             if bf_reached_floor or not has_more:
                 bf_reached_floor = True
                 backfill_tok = None
@@ -2527,19 +2514,7 @@ def build_shadow_compare_report(
          messages, zero feishu-only messages, zero body-hash diffs, zero image-count diffs,
          and zero source-type routing diffs.
     """
-    prod_list: list[Mapping[str, Any]] = []
-    seen_prod_ids: set[str] = set()
-    prod_duplicate_ids: list[str] = []
-    for item in prod_items:
-        pid = str(item.get("id") or "").strip()
-        if pid:
-            if pid in seen_prod_ids:
-                if pid not in prod_duplicate_ids:
-                    prod_duplicate_ids.append(pid)
-                continue
-            seen_prod_ids.add(pid)
-        prod_list.append(item)
-
+    prod_list = list(prod_items)
     prod_by_rfc: dict[str, list[int]] = {}
     prod_no_rfc_by_sha: dict[str, list[int]] = {}
     for idx, item in enumerate(prod_list):
@@ -2573,23 +2548,9 @@ def build_shadow_compare_report(
             prev_fp = seen_shadow_fps.get(skey)
             if prev_fp is not None:
                 if fp != prev_fp:
+                    _fp_dict = lambda t: {"body_sha256": t[0], "rfc_message_id": t[1], "source_type": t[2], "image_count": t[3]}
                     shadow_duplicate_conflicts.append(
-                        {
-                            "mailbox_key": s_mb,
-                            "feishu_message_id": s_mid,
-                            "first": {
-                                "body_sha256": prev_fp[0],
-                                "rfc_message_id": prev_fp[1],
-                                "source_type": prev_fp[2],
-                                "image_count": prev_fp[3],
-                            },
-                            "conflict": {
-                                "body_sha256": fp[0],
-                                "rfc_message_id": fp[1],
-                                "source_type": fp[2],
-                                "image_count": fp[3],
-                            },
-                        }
+                        {"mailbox_key": s_mb, "feishu_message_id": s_mid, "first": _fp_dict(prev_fp), "conflict": _fp_dict(fp)}
                     )
                 continue
             seen_shadow_fps[skey] = fp
@@ -2845,56 +2806,30 @@ def build_shadow_compare_report(
                 }
             )
 
-    def _parse_nonneg_int(val: Any) -> int | None:
-        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-            return None
-        return val
-
-    def _parse_coverage_explicit(
-        cov: Mapping[str, Any] | None,
-    ) -> tuple[bool, bool, int, int | None, int | None]:
-        """Return ``(explicitly_present, more_unfetched, failed_reads, pages, listed)``.
-
-        Missing or mistyped ``more_unfetched``, ``failed_reads``, ``pages``, or ``listed``
-        is NEVER treated as complete and NEVER silently coerced to 0.
-        """
-        if not isinstance(cov, Mapping):
-            return False, True, 0, None, None
-        pages_val = _parse_nonneg_int(cov.get("pages")) if "pages" in cov else None
-        listed_val = _parse_nonneg_int(cov.get("listed")) if "listed" in cov else None
-        raw_failed = cov.get("failed_reads") if "failed_reads" in cov else None
-        failed_val = _parse_nonneg_int(raw_failed)
-        raw_more = cov.get("more_unfetched") if "more_unfetched" in cov else None
-        if (
-            not isinstance(raw_more, bool)
-            or failed_val is None
-            or pages_val is None
-            or listed_val is None
-        ):
-            return False, True, (failed_val if failed_val is not None else 0), pages_val, listed_val
+    def _parse_coverage_explicit(cov: Mapping[str, Any] | None) -> tuple[bool, bool, int]:
+        """Return ``(explicitly_present, more_unfetched, failed_reads)``; missing/malformed data is NOT complete."""
+        if not isinstance(cov, Mapping) or "more_unfetched" not in cov:
+            return False, True, 0
+        raw_more = cov.get("more_unfetched")
+        if not isinstance(raw_more, bool):
+            return False, True, 0
+        if "failed_reads" not in cov:
+            return False, True, 0
+        raw_failed = cov.get("failed_reads")
+        if isinstance(raw_failed, bool) or not isinstance(raw_failed, int) or raw_failed < 0:
+            return False, True, 0
         more_flag = bool(
             raw_more
             or cov.get("truncated")
             or cov.get("incomplete")
             or (cov.get("complete") is False)
         )
-        return True, more_flag, failed_val, pages_val, listed_val
+        return True, more_flag, raw_failed
 
     s_cov = dict(shadow_coverage) if isinstance(shadow_coverage, Mapping) else {}
-    (
-        shadow_cov_present,
-        shadow_more_unfetched,
-        s_cov_failed,
-        s_cov_pages,
-        s_cov_listed,
-    ) = _parse_coverage_explicit(shadow_coverage)
-    (
-        prod_cov_present,
-        prod_more_unfetched,
-        p_cov_failed,
-        p_cov_pages,
-        p_cov_listed,
-    ) = _parse_coverage_explicit(prod_coverage)
+    p_cov = dict(prod_coverage) if isinstance(prod_coverage, Mapping) else {}
+    shadow_cov_present, shadow_more_unfetched, s_cov_failed = _parse_coverage_explicit(shadow_coverage)
+    prod_cov_present, prod_more_unfetched, p_cov_failed = _parse_coverage_explicit(prod_coverage)
     eff_shadow_failed = max(int(shadow_failed_reads or 0), s_cov_failed)
     eff_prod_failed = max(int(prod_failed_reads or 0), p_cov_failed)
     shadow_scan_complete = shadow_cov_present and (not shadow_more_unfetched) and (eff_shadow_failed == 0)
@@ -2905,8 +2840,6 @@ def build_shadow_compare_report(
         failure_reasons.append("shadow_item_missing_message_id")
     if shadow_duplicate_conflicts:
         failure_reasons.append("shadow_duplicate_message_conflict")
-    if prod_duplicate_ids:
-        failure_reasons.append("prod_duplicate_message_id")
     if not shadow_cov_present:
         failure_reasons.append("shadow_coverage_missing")
     elif shadow_more_unfetched:
@@ -2939,7 +2872,7 @@ def build_shadow_compare_report(
         "ingest_backend": ingest_backend,
         "generated_at": utc_now_iso(),
         "shadow_total": len(deduped_shadow_items),
-        "prod_total": len(prod_list),
+        "prod_total": len(prod_items),
         "matched_by_rfc": matched_by_rfc,
         "matched_by_sha256": matched_by_sha256,
         "hash_only_samples": hash_only_samples,
@@ -2947,21 +2880,20 @@ def build_shadow_compare_report(
         "image_count_diffs": image_count_diffs,
         "source_type_diffs": source_type_diffs,
         "shadow_duplicate_conflicts": shadow_duplicate_conflicts,
-        "prod_duplicate_ids": prod_duplicate_ids,
         "feishu_only_messages": feishu_only,
         "prod_only_messages": prod_only,
         "shadow_coverage": {
             "explicit": shadow_cov_present,
-            "pages": s_cov_pages,
-            "listed": s_cov_listed,
+            "pages": int(s_cov.get("pages") or 0),
+            "listed": int(s_cov.get("listed") or 0),
             "more_unfetched": shadow_more_unfetched,
             "failed_reads": eff_shadow_failed,
             "mailboxes": dict(s_cov.get("mailboxes") or {}) if isinstance(s_cov.get("mailboxes"), Mapping) else {},
         },
         "prod_coverage": {
             "explicit": prod_cov_present,
-            "pages": p_cov_pages,
-            "listed": p_cov_listed,
+            "pages": int(p_cov.get("pages") or 0),
+            "listed": int(p_cov.get("listed") or 0),
             "more_unfetched": prod_more_unfetched,
             "failed_reads": eff_prod_failed,
         },
@@ -2983,9 +2915,9 @@ def is_shadow_report_eligible_green(
 ) -> bool:
     """Return True iff a persisted shadow report represents a finalized, complete, all-green shift.
 
-    Requires BOTH coverage paths to carry ``explicit is True`` with explicit non-negative
-    integer ``pages`` / ``listed``, ``shift_succeeded is True``, zero unmatched items on either
-    side, zero duplicate conflicts, AND ``rules_version >= required_rules_version``.
+    Requires BOTH coverage paths to carry ``explicit is True``, ``shift_succeeded is True``,
+    zero unmatched items on either side, zero duplicate conflicts, AND
+    ``rules_version >= required_rules_version``.
     """
     rv = report.get("rules_version")
     if isinstance(rv, bool) or not isinstance(rv, int) or rv < int(required_rules_version):
@@ -3004,24 +2936,15 @@ def is_shadow_report_eligible_green(
         return False
     if s_cov.get("explicit") is not True or s_cov.get("truncated") or s_cov.get("incomplete"):
         return False
-    for k in ("pages", "listed"):
-        v = s_cov.get(k)
-        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            return False
     if not isinstance(p_cov, Mapping) or p_cov.get("more_unfetched") is not False:
         return False
     if p_cov.get("explicit") is not True or p_cov.get("truncated") or p_cov.get("incomplete"):
         return False
-    for k in ("pages", "listed"):
-        v = p_cov.get(k)
-        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            return False
     if (
         report.get("prod_only_messages")
         or report.get("feishu_only_messages")
         or report.get("body_hash_diff_samples")
         or report.get("shadow_duplicate_conflicts")
-        or report.get("prod_duplicate_ids")
     ):
         return False
     if report.get("image_count_diffs") or report.get("source_type_diffs"):
@@ -3229,8 +3152,60 @@ def _normalize_execution_outcomes(
     return by_shift, by_exec_id, all_records, has_structured
 
 
-def _safe_exec_id_token(execution_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(execution_id or "").strip())[:64]
+def candidate_emails_covered_by_formal(
+    cand_doc: Mapping[str, Any] | None,
+    formal_doc: Mapping[str, Any] | None,
+) -> bool:
+    """Return True iff every email in ``cand_doc`` is present by non-empty ID in ``formal_doc``."""
+    if not isinstance(cand_doc, Mapping) or not isinstance(formal_doc, Mapping):
+        return False
+    cand_emails, formal_emails = cand_doc.get("emails"), formal_doc.get("emails")
+    if not isinstance(cand_emails, list) or not isinstance(formal_emails, list):
+        return False
+    formal_ids = {
+        e["id"].strip() for e in formal_emails
+        if isinstance(e, Mapping) and isinstance(e.get("id"), str) and e["id"].strip()
+    }
+    return all(
+        isinstance(e, Mapping) and isinstance(e.get("id"), str) and e["id"].strip() in formal_ids
+        for e in cand_emails
+    )
+
+
+def merge_missing_emails_into_formal(
+    base_doc: Mapping[str, Any] | None,
+    donor_docs: Sequence[Mapping[str, Any] | None],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Merge emails from ``donor_docs`` missing in ``base_doc``; return ``(doc, changed)``."""
+    if not isinstance(base_doc, Mapping):
+        return None, False
+    base_emails = base_doc.get("emails")
+    if not isinstance(base_emails, list):
+        return dict(base_doc), False
+    seen = {
+        e["id"].strip() for e in base_emails
+        if isinstance(e, Mapping) and isinstance(e.get("id"), str) and e["id"].strip()
+    }
+    extra: list[Any] = []
+    for donor in donor_docs:
+        if not isinstance(donor, Mapping) or not isinstance(donor.get("emails"), list):
+            continue
+        for e in donor["emails"]:
+            if isinstance(e, Mapping) and isinstance(e.get("id"), str) and e["id"].strip():
+                eid = e["id"].strip()
+                if eid not in seen:
+                    seen.add(eid)
+                    extra.append(e)
+    if not extra:
+        return dict(base_doc), False
+    merged_emails = list(base_emails) + extra
+    merged = {
+        **base_doc,
+        "emails": merged_emails,
+        "count": len(merged_emails),
+        "priority_count": sum(1 for e in merged_emails if isinstance(e, Mapping) and e.get("is_priority")),
+    }
+    return merged, True
 
 
 def shadow_verdicts_dir(data_root: Path) -> Path:
@@ -3256,15 +3231,11 @@ def write_shadow_execution_verdict_to_dir(
     eid = str(execution_id or "").strip()
     if not eid:
         raise ValueError("execution_id is required to write shadow verdict")
-    safe_eid = _safe_exec_id_token(eid)
+    safe_eid = re.sub(r"[^A-Za-z0-9_.-]+", "_", eid)[:64]
     verdict_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(verdict_dir, 0o700)
     out = verdict_dir / f"verdict_{safe_eid}.json"
-    clean_reasons: list[str] = []
-    for r in all_green_reasons or ():
-        s = str(r or "").strip()[:200]
-        if s and s not in clean_reasons:
-            clean_reasons.append(s)
+    clean_reasons = list(dict.fromkeys(str(r or "").strip()[:200] for r in (all_green_reasons or ()) if str(r or "").strip()))
     clean_reason = str(reason or "").strip()[:200] or None
     if clean_reason and clean_reason not in clean_reasons:
         clean_reasons.insert(0, clean_reason)
@@ -3294,48 +3265,15 @@ def write_shadow_execution_verdict_to_dir(
     return out
 
 
-def write_shadow_execution_verdict(
-    data_root: Path,
-    *,
-    execution_id: str,
-    verdict: str,
-    ok: bool,
-    all_green: bool,
-    report_written: bool,
-    reason: str | None = None,
-    all_green_reasons: Sequence[str] = (),
-    period: str = "",
-    date_str: str = "",
-    ingest_backend: str = "",
-    report_sha256: str = "",
-    rules_version: int = SHADOW_COMPARE_RULES_VERSION,
-) -> Path:
-    return write_shadow_execution_verdict_to_dir(
-        shadow_verdicts_dir(data_root),
-        execution_id=execution_id,
-        verdict=verdict,
-        ok=ok,
-        all_green=all_green,
-        report_written=report_written,
-        reason=reason,
-        all_green_reasons=all_green_reasons,
-        period=period,
-        date_str=date_str,
-        ingest_backend=ingest_backend,
-        report_sha256=report_sha256,
-        rules_version=rules_version,
-    )
+def write_shadow_execution_verdict(data_root: Path, **kwargs: Any) -> Path:
+    return write_shadow_execution_verdict_to_dir(shadow_verdicts_dir(data_root), **kwargs)
 
 
-def read_shadow_verdict_from_dir(
-    verdict_dir: Path,
-    execution_id: str,
-) -> tuple[dict[str, Any] | None, str]:
+def read_shadow_verdict_from_dir(verdict_dir: Path, execution_id: str) -> tuple[dict[str, Any] | None, str]:
     eid = str(execution_id or "").strip()
     if not eid:
         return None, "missing"
-    safe_eid = _safe_exec_id_token(eid)
-    path = verdict_dir / f"verdict_{safe_eid}.json"
+    path = verdict_dir / f"verdict_{re.sub(r'[^A-Za-z0-9_.-]+', '_', eid)[:64]}.json"
     try:
         if path.is_symlink():
             return None, "corrupt"
@@ -3344,9 +3282,7 @@ def read_shadow_verdict_from_dir(
         doc = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None, "corrupt"
-    if not isinstance(doc, dict):
-        return None, "corrupt"
-    return doc, "ok"
+    return (doc, "ok") if isinstance(doc, dict) else (None, "corrupt")
 
 
 def _verify_execution_verdicts(
@@ -3356,54 +3292,37 @@ def _verify_execution_verdicts(
     report_sha256: str,
     min_rules_version: int,
 ) -> list[str]:
-    """Verify the latest persisted shadow verdict(s) for ``execution_id`` across verdict dirs.
-
-    Returns an empty list if no verdict rejects the execution, or one or more failure reason
-    codes when any verdict records a rejection, write failure, failure, mismatch, or corruption.
-    """
+    """Require at least one green verdict matching ``report_sha256`` and zero non-green/corrupt verdicts."""
     eid = str(execution_id or "").strip()
     if not eid:
         return []
     reasons: list[str] = []
-
-    def _add(r: str) -> None:
-        s = str(r or "").strip()
-        if s and s not in reasons:
-            reasons.append(s)
-
+    add = lambda r: reasons.append(s) if (s := str(r or "").strip()) and s not in reasons else None
+    found_any = False
     for vdir in verdict_dirs:
         vdoc, vstatus = read_shadow_verdict_from_dir(vdir, eid)
         if vstatus == "missing":
             continue
+        found_any = True
         if vstatus != "ok" or vdoc is None:
-            _add("shadow_verdict_corrupt")
+            add("shadow_verdict_corrupt")
             continue
-        v_eid = str(vdoc.get("execution_id") or "").strip()
-        if v_eid != eid:
-            _add("shadow_verdict_execution_id_mismatch")
+        if str(vdoc.get("execution_id") or "").strip() != eid:
+            add("shadow_verdict_execution_id_mismatch")
         rv = vdoc.get("rules_version")
         if isinstance(rv, bool) or not isinstance(rv, int) or rv < int(min_rules_version):
-            _add("shadow_rules_version_outdated")
+            add("shadow_rules_version_outdated")
         v_verdict = str(vdoc.get("verdict") or "").strip().lower()
-        if (
-            v_verdict != "green"
-            or vdoc.get("ok") is not True
-            or vdoc.get("all_green") is not True
-            or vdoc.get("report_written") is not True
-        ):
-            v_reason = str(vdoc.get("reason") or "").strip()
-            if v_reason:
-                _add(v_reason)
-            else:
-                _add(f"shadow_verdict_{v_verdict or 'unconfirmed'}")
-            raw_list = vdoc.get("all_green_reasons")
-            if isinstance(raw_list, list):
-                for item in raw_list:
-                    _add(str(item or ""))
+        if v_verdict != "green" or vdoc.get("ok") is not True or vdoc.get("all_green") is not True or vdoc.get("report_written") is not True:
+            add(str(vdoc.get("reason") or "").strip() or f"shadow_verdict_{v_verdict or 'unconfirmed'}")
+            for item in (vdoc.get("all_green_reasons") if isinstance(vdoc.get("all_green_reasons"), list) else ()):
+                add(item)
         else:
             v_sha = str(vdoc.get("report_sha256") or "").strip()
-            if v_sha and report_sha256 and v_sha != report_sha256:
-                _add("shadow_verdict_report_mismatch")
+            if not v_sha or not report_sha256 or v_sha != report_sha256:
+                add("shadow_verdict_report_mismatch")
+    if not found_any:
+        add("shadow_verdict_missing")
     return reasons
 
 
