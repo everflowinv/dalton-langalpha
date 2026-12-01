@@ -49,7 +49,14 @@ def upgrade() -> None:
         return
     op.execute("SET LOCAL lock_timeout = '5s'")
     conn = op.get_bind()
-    migrate_feishu_vault_credentials(conn)
+    result = migrate_feishu_vault_credentials(conn)
+    if getattr(result, "reason", None) == "vault_decrypt_failed":
+        # The Vault holds a full pair this key cannot read: recording d068 would
+        # leave Feishu unconfigured (the Vault fallback is gone) with no rerun.
+        raise RuntimeError(
+            "d068: the primary admin's Feishu Vault pair could not be decrypted with "
+            "BYOK_ENCRYPTION_KEY; fix the key and rerun the upgrade"
+        )
 
 
 def downgrade() -> None:
