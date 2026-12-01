@@ -646,6 +646,10 @@ ALLOWED_HOOKS=(
   # (including pre-dispatch and mid-run fallback), pass through ledger/SSE/workflow frames,
   # and show consistent catalog display name badges on subagent result surfaces.
   "subagent-actual-model"
+  # Lane 152: compile-only preflight line numbers and compact terminal workflow
+  # run summaries.
+  "workflow-script-preflight"
+  "workflow-run-summary"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)
