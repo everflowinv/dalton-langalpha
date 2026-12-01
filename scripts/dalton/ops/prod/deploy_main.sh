@@ -66,7 +66,7 @@ BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT="${DALTON_BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT:
 BACKEND_IMAGE_IMPORT_CHECK_CODE='import uvloop, uvicorn, src.dalton.crawl_service, src.dalton.crawl_service.__main__, src.dalton.download_ticket, src.server.http_protocol, src.server.app'
 CONTAINER_LOG_DIR="${DALTON_CONTAINER_LOG_DIR:-${HOME:-/tmp}/Library/Logs/Dalton/containers}"
 CONTAINER_LOG_RETENTION_DAYS=14
-LOCAL_BUILD=0; BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
+LOCAL_BUILD="${DALTON_LOCAL_BUILD:-0}"; BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
 
 _resolve_remote_build_script() {
   if [ -n "${DALTON_REMOTE_BUILD_SCRIPT:-}" ]; then

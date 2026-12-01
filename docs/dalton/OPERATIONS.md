@@ -68,7 +68,7 @@ bash scripts/dalton/ops/prod/deploy_main.sh --reuse-backup-minutes 60
 ```
 
 - **远程构建（默认）与 `--local-build` 后备**：`deploy_main.sh` 默认在快进生产检出**之前**按锁定的 `TARGET` 调用 `scripts/dalton/ops/prod/remote_build.sh`，在远程 Apple Silicon 构建机上构建所需产物（后端镜像仅在依赖/Dockerfile/chart-render 输入变更时构建，前端与帮助站每次构建，渠道网关仅在目录变更或传 `--gateway` 时构建）。
-  - **首次上线须知**：本功能合并后的**第一次部署**请显式执行 `bash scripts/dalton/ops/prod/deploy_main.sh --local-build`（生产机当时启动的旧版脚本会先快进生产检出再交接给新版脚本，远程构建无法在快进前完成）；首次部署完成后，之后的日常部署直接运行 `bash scripts/dalton/ops/prod/deploy_main.sh` 走默认远程构建。
+  - **首次上线须知**：本功能合并后的**第一次部署**运行 `DALTON_LOCAL_BUILD=1 bash scripts/dalton/ops/prod/deploy_main.sh`。生产检出里当时还是旧版脚本，它不认识 `--local-build`，会忽略这个环境变量并照旧快进；快进后交接给新版脚本时，新版脚本从环境变量读到本机构建，不会在快进之后才去远程构建。首次部署完成后，之后的日常部署直接运行 `bash scripts/dalton/ops/prod/deploy_main.sh` 走默认远程构建（`DALTON_LOCAL_BUILD=1` 与 `--local-build` 等价，任何时候都可用）。
   - **前端配置转发规则**：与本地 `build_frontend_prod.sh` 一致，Vite 会把 `VITE_*` 静态内联进浏览器公开包，因此 `.env` 中全部 `VITE_*` 变量均按公开配置自动转发（请勿在 `VITE_*` 键下存放私有密钥）；非 `VITE_` 变量必须列入 `scripts/dalton/ops/prod/remote_build_vite_whitelist.txt` 显式点名才转发，其余服务端变量与密钥留在生产机。转发提取阶段禁用 dotenv 变量插值并拒绝 `${...}` / `$(...)` 变量展开，命中则在连接 SSH 前直接报错退出。
   - **后端构建开关与产物校验**：后端镜像的 `INSTALL_OBSERVABILITY` 在生产端通过 `docker compose config --format json` 按 Compose 规则解析 `backend.build.args.INSTALL_OBSERVABILITY` 后仅将最终布尔值（`true` / `false`）传给远程构建机。产物经 `zstd` 压缩与 `rsync --partial` 拉回外置盘暂存目录后，在执行 `docker load` **之前**先核对归档 SHA-256 并检查归档内 `manifest.json` 及配置对象的候选标签与镜像 ID（不一致直接拒绝加载），加载后再用 `docker image inspect` 复核镜像 ID；全部通过后才快进生产检出并在本机完成后端候选镜像 Compose 导入检查。重建 `backend` 与 `crawler` 容器的 `docker compose up` 统一附带 `--no-build`，防止镜像缺失时在生产机隐式触发本地构建。远程构建机不可达、超时或构建/校验失败时直接退出（生产检出和线上服务都不动），确认生产机内存充裕后可显式加 `--local-build` 走本机构建。
   - **环境变量配置来源（脚本不写死主机与目录）**：
