@@ -280,7 +280,12 @@ export interface NativeCommandResponder {
   readonly receivedAtMs: number;
   readonly expiresAtMs: number;
   isExpired(): boolean;
-  sendPrivateReply(text: string): Promise<{
+  sendPrivateReply(
+    text: string,
+    options?: {
+      components?: Array<Record<string, unknown>>;
+    },
+  ): Promise<{
     outcome: NativeInteractionReplyOutcome;
     status?: number;
     discordCode?: number;
@@ -342,9 +347,30 @@ export interface NativeAutocompleteInteractionEvent {
   responder: NativeAutocompleteResponder;
 }
 
+export interface NativeComponentInteractionEvent {
+  kind: "message_component";
+  platform: "discord";
+  interactionId: string;
+  requestKey: string;
+  applicationId: string;
+  customId: string;
+  componentType: number;
+  values: string[];
+  platformUserId: string;
+  platformUsername?: string;
+  chatType: "dm" | "group";
+  chatAddress: string;
+  chatId: string;
+  chatName?: string;
+  threadScopeKey: string;
+  rawPayload: Record<string, unknown>;
+  responder: NativeCommandResponder;
+}
+
 export type NativeInteractionEvent =
   | NativeCommandInteractionEvent
-  | NativeAutocompleteInteractionEvent;
+  | NativeAutocompleteInteractionEvent
+  | NativeComponentInteractionEvent;
 
 // ---------------------------------------------------------------------------
 // `/agent/*` Request & Response Shapes (§1.2.1 ~ §1.2.7)

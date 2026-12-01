@@ -41,6 +41,7 @@ import {
 import {
   parseDiscordInteractionCreate,
   type ParsedDiscordCommandInteraction,
+  type ParsedDiscordComponentInteraction,
 } from "./interactions.js";
 import { classifyDiscordDeliveryError, DiscordError, DiscordQueueError, RequestClient, type DiscordFetch } from "./rest.js";
 import { createDmChannelId, parseDiscordTarget, sendFileDiscord, sendMessageDiscord } from "./send.js";
@@ -494,6 +495,7 @@ export class DiscordChannelAdapter implements ChannelAdapter {
     interactionId: string,
     interactionToken: string,
     receivedAtMs: number,
+    mode: "ephemeral_command" | "component_update" = "ephemeral_command",
   ): Promise<StoredInteractionAckState> {
     const existing = this.interactionAckStates.get(interactionId);
     if (existing) {
@@ -505,11 +507,18 @@ export class DiscordChannelAdapter implements ChannelAdapter {
     }
     const task = (async (): Promise<StoredInteractionAckState> => {
       try {
-        const rawAck = await this.interactionClient.deferEphemeralCommand({
-          interactionId,
-          interactionToken,
-          receivedAtMs,
-        });
+        const rawAck =
+          mode === "component_update"
+            ? await this.interactionClient.deferComponentUpdate({
+                interactionId,
+                interactionToken,
+                receivedAtMs,
+              })
+            : await this.interactionClient.deferEphemeralCommand({
+                interactionId,
+                interactionToken,
+                receivedAtMs,
+              });
         const state: StoredInteractionAckState = {
           ackResult: rawAck,
           receivedAtMs,
@@ -720,6 +729,116 @@ export class DiscordChannelAdapter implements ChannelAdapter {
       return;
     }
 
+    if (initialInteraction.kind === "message_component") {
+      // Component interaction (type = 3):
+      // Send initial DEFERRED_UPDATE_MESSAGE (`type = 6`) BEFORE any channel lookup or backend work.
+      const ackState = await this.acquireOrSendInitialDefer(
+        initialInteraction.interactionId,
+        initialInteraction.interactionToken,
+        receivedAtMs,
+        "component_update",
+      );
+
+      let componentInteraction: ParsedDiscordComponentInteraction = initialInteraction;
+      if (componentInteraction.needsChannelResolution) {
+        const resolvedCompChannel = await this.fetchAndCacheInteractionChannel(
+          componentInteraction.channelId,
+          componentInteraction.guildId,
+        );
+        const enriched = await parseDiscordInteractionCreate(data, {
+          verifiedApplicationId: verifiedAppId,
+          botUserId: this.botUserId,
+          resolveChannelInfo: async (id) =>
+            (id === componentInteraction.channelId ? resolvedCompChannel : null) ??
+            this.channelCache.get(id) ??
+            null,
+          allowUnresolvedThreadParent: false,
+        });
+        if (!enriched.ok || enriched.interaction.kind !== "message_component") {
+          this.logger.warn(
+            "Rejecting Discord component interaction after channel context verification",
+            {
+              interactionId: componentInteraction.interactionId,
+              reason: !enriched.ok ? enriched.reason : "unexpected_kind",
+            },
+          );
+          if (ackState.ackResult.outcome === "acknowledged") {
+            await this.interactionClient.editOriginalEphemeralResponse({
+              applicationId: verifiedAppId,
+              interactionId: initialInteraction.interactionId,
+              interactionToken: initialInteraction.interactionToken,
+              content:
+                "Unable to verify the Discord channel or thread context for this selection. Please try again.",
+              components: [],
+              expiresAtMs: ackState.expiresAtMs,
+            });
+          }
+          return;
+        }
+        componentInteraction = enriched.interaction;
+      }
+
+      const finalAckState = ackState;
+      const interactionToken = componentInteraction.interactionToken;
+      const responder: NativeCommandResponder = {
+        ackResult: finalAckState.ackResult,
+        receivedAtMs: finalAckState.receivedAtMs,
+        expiresAtMs: finalAckState.expiresAtMs,
+        isExpired: () => this.interactionClient.getNow() >= finalAckState.expiresAtMs,
+        sendPrivateReply: async (text, options) => {
+          if (finalAckState.ackResult.outcome !== "acknowledged") {
+            return {
+              outcome: "failed",
+              reason: `cannot_send_reply_when_ack_${finalAckState.ackResult.outcome}`,
+            };
+          }
+          return this.interactionClient.editOriginalEphemeralResponse({
+            applicationId: verifiedAppId,
+            interactionId: componentInteraction.interactionId,
+            interactionToken,
+            content: text,
+            ...(options?.components !== undefined
+              ? { components: options.components }
+              : {}),
+            expiresAtMs: finalAckState.expiresAtMs,
+          });
+        },
+      };
+
+      const event: NativeInteractionEvent = {
+        kind: "message_component",
+        platform: "discord",
+        interactionId: componentInteraction.interactionId,
+        requestKey: componentInteraction.requestKey,
+        applicationId: componentInteraction.applicationId,
+        customId: componentInteraction.customId,
+        componentType: componentInteraction.componentType,
+        values: componentInteraction.values,
+        platformUserId: componentInteraction.platformUserId,
+        platformUsername: componentInteraction.platformUsername,
+        chatType: componentInteraction.chatType,
+        chatAddress: componentInteraction.chatAddress,
+        chatId: componentInteraction.chatId,
+        chatName: componentInteraction.chatName,
+        threadScopeKey: componentInteraction.threadScopeKey,
+        rawPayload: componentInteraction.sanitizedRawPayload,
+        responder,
+      };
+
+      try {
+        for (const handler of this.nativeInteractionHandlers) {
+          await handler(event);
+        }
+      } catch (err) {
+        this.logger.error("Discord native component interaction handler error", {
+          interactionId: componentInteraction.interactionId,
+          customId: componentInteraction.customId,
+          error: err,
+        });
+      }
+      return;
+    }
+
     // Command interaction (type = 2):
     // Send initial ephemeral defer callback (`type=5, flags=64`) BEFORE waiting on
     // channel REST lookups, session queues, database transactions, or `/stop` cancellation.
@@ -771,7 +890,7 @@ export class DiscordChannelAdapter implements ChannelAdapter {
       receivedAtMs: finalAckState.receivedAtMs,
       expiresAtMs: finalAckState.expiresAtMs,
       isExpired: () => this.interactionClient.getNow() >= finalAckState.expiresAtMs,
-      sendPrivateReply: async (text: string) => {
+      sendPrivateReply: async (text: string, options?: { components?: Array<Record<string, unknown>> }) => {
         if (finalAckState.ackResult.outcome !== "acknowledged") {
           return {
             outcome: "failed",
@@ -783,6 +902,9 @@ export class DiscordChannelAdapter implements ChannelAdapter {
           interactionId: commandInteraction.interactionId,
           interactionToken,
           content: text,
+          ...(options?.components !== undefined
+            ? { components: options.components }
+            : {}),
           expiresAtMs: finalAckState.expiresAtMs,
         });
       },

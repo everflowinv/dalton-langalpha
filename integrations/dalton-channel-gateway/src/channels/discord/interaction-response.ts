@@ -5,6 +5,7 @@ import { renderDiscordMarkdown } from "./chunk.js";
 export const DISCORD_API_V10_BASE = "https://discord.com/api/v10";
 
 export const DISCORD_INTERACTION_CALLBACK_TYPE_DEFERRED_CHANNEL_MESSAGE = 5;
+export const DISCORD_INTERACTION_CALLBACK_TYPE_DEFERRED_UPDATE_MESSAGE = 6;
 export const DISCORD_INTERACTION_CALLBACK_TYPE_AUTOCOMPLETE_RESULT = 8;
 export const DISCORD_EPHEMERAL_MESSAGE_FLAG = 64;
 
@@ -229,6 +230,33 @@ export class DiscordInteractionHttpClient {
   }
 
   /**
+   * Sends the initial deferred component update callback (`type=6`, `DEFERRED_UPDATE_MESSAGE`)
+   * within the 3-second budget so the subsequent `@original` PATCH updates the component message in place.
+   */
+  async deferComponentUpdate(params: {
+    interactionId: string;
+    interactionToken: string;
+    receivedAtMs?: number;
+  }): Promise<DiscordInteractionAckResult> {
+    const startMs = params.receivedAtMs ?? this.now();
+    const deadlineMs = startMs + this.initialCallbackTimeoutMs;
+    const url = `${this.apiBaseUrl}/interactions/${encodeURIComponent(params.interactionId)}/${encodeURIComponent(params.interactionToken)}/callback`;
+    const routeSummary = `POST /interactions/${params.interactionId}/[redacted]/callback (component_update)`;
+    const body = JSON.stringify({
+      type: DISCORD_INTERACTION_CALLBACK_TYPE_DEFERRED_UPDATE_MESSAGE,
+    });
+
+    return this.sendCallbackWithBudget({
+      url,
+      routeSummary,
+      body,
+      deadlineMs,
+      interactionId: params.interactionId,
+      interactionToken: params.interactionToken,
+    });
+  }
+
+  /**
    * Sends autocomplete choices (`type=8`, max 25 items) directly within the 3-second budget.
    * Autocomplete cannot be deferred.
    */
@@ -269,6 +297,7 @@ export class DiscordInteractionHttpClient {
     interactionId: string;
     interactionToken: string;
     content: string;
+    components?: Array<Record<string, unknown>>;
     expiresAtMs: number;
   }): Promise<DiscordInteractionReplyResult> {
     const currentNow = this.now();
@@ -285,11 +314,15 @@ export class DiscordInteractionHttpClient {
 
     const url = `${this.apiBaseUrl}/webhooks/${encodeURIComponent(params.applicationId)}/${encodeURIComponent(params.interactionToken)}/messages/@original`;
     const routeSummary = `PATCH /webhooks/${params.applicationId}/[redacted]/messages/@original`;
-    const body = JSON.stringify({
+    const payload: Record<string, unknown> = {
       content: truncateInteractionReplyContent(params.content),
       allowed_mentions: { parse: [] },
       flags: DISCORD_EPHEMERAL_MESSAGE_FLAG,
-    });
+    };
+    if (params.components !== undefined) {
+      payload.components = params.components;
+    }
+    const body = JSON.stringify(payload);
 
     const maxEditDeadlineMs = Math.min(
       params.expiresAtMs,

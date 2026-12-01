@@ -21,6 +21,9 @@ export const FEISHU_SLASH_COMMAND_BASE_PATH =
 export const FEISHU_CLIENT_CACHE_NOTE =
   "飞书服务端命令已更新；飞书客户端命令面板约有 5 分钟本地缓存，列表接口会立即反映最新状态。";
 
+export const FEISHU_BOT_MENU_CHECK_NOTE =
+  "飞书单聊快捷菜单自检：请在飞书开发者后台「机器人 → 自定义菜单」配置事件键 dalton:menu:main、dalton:menu:workspace、dalton:menu:new、dalton:menu:stop，并在「事件与回调」开启长连接事件 application.bot.menu_v6 后发布应用版本。";
+
 export const DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT = 1;
 export const DISCORD_COMMAND_OPTION_TYPE_STRING = 3;
 export const DISCORD_INTEGRATION_TYPE_GUILD_INSTALL = 0;

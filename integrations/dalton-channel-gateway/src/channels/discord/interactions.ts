@@ -16,10 +16,19 @@ import {
 
 export const DISCORD_INTERACTION_TYPE_PING = 1;
 export const DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND = 2;
+export const DISCORD_INTERACTION_TYPE_MESSAGE_COMPONENT = 3;
 export const DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND_AUTOCOMPLETE = 4;
 
 export const DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT = 1;
 export const DISCORD_COMMAND_OPTION_TYPE_STRING = 3;
+export const DISCORD_COMPONENT_TYPE_ACTION_ROW = 1;
+export const DISCORD_COMPONENT_TYPE_STRING_SELECT = 3;
+
+export const DISCORD_WORKSPACE_SELECT_CUSTOM_ID = "dlt:ws:select";
+export const DISCORD_WORKSPACE_SELECT_HOME_VALUE = "home";
+export const DISCORD_SELECT_MAX_OPTIONS = 25;
+export const DISCORD_SELECT_MAX_LABEL_LENGTH = 100;
+export const DISCORD_SELECT_MAX_VALUE_LENGTH = 100;
 
 export type ParsedSessionSlashCommand = Omit<
   Extract<ParsedSlashCommand, { kind: "session" }>,
@@ -41,6 +50,9 @@ export interface DiscordRawInteractionData {
   name?: unknown;
   type?: unknown;
   options?: unknown;
+  custom_id?: unknown;
+  component_type?: unknown;
+  values?: unknown;
 }
 
 export interface DiscordRawInteractionPayload {
@@ -61,7 +73,6 @@ export interface ParsedDiscordInteractionBase {
   interactionId: string;
   applicationId: string;
   interactionToken: string;
-  commandName: NativeCommandName;
   platformUserId: string;
   platformUsername?: string;
   chatType: "dm" | "group";
@@ -85,6 +96,7 @@ export interface ParsedDiscordInteractionBase {
 export interface ParsedDiscordCommandInteraction extends ParsedDiscordInteractionBase {
   kind: "command";
   interactionType: typeof DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND;
+  commandName: NativeCommandName;
   requestKey: string;
   workspaceArg?: string;
   parsedCommand: ParsedSessionSlashCommand;
@@ -93,13 +105,24 @@ export interface ParsedDiscordCommandInteraction extends ParsedDiscordInteractio
 export interface ParsedDiscordAutocompleteInteraction extends ParsedDiscordInteractionBase {
   kind: "autocomplete";
   interactionType: typeof DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND_AUTOCOMPLETE;
+  commandName: NativeCommandName;
   focusedOptionName: "workspace";
   query: string;
 }
 
+export interface ParsedDiscordComponentInteraction extends ParsedDiscordInteractionBase {
+  kind: "message_component";
+  interactionType: typeof DISCORD_INTERACTION_TYPE_MESSAGE_COMPONENT;
+  requestKey: string;
+  customId: string;
+  componentType: number;
+  values: string[];
+}
+
 export type ParsedDiscordInteraction =
   | ParsedDiscordCommandInteraction
-  | ParsedDiscordAutocompleteInteraction;
+  | ParsedDiscordAutocompleteInteraction
+  | ParsedDiscordComponentInteraction;
 
 export type DiscordInteractionRejectReason =
   | "invalid_payload"
@@ -112,6 +135,8 @@ export type DiscordInteractionRejectReason =
   | "unsupported_command_type"
   | "unsupported_command_name"
   | "invalid_command_options"
+  | "invalid_component_data"
+  | "unsupported_component_custom_id"
   | "missing_guild_member"
   | "missing_dm_user"
   | "user_identity_mismatch"
@@ -226,6 +251,7 @@ export async function parseDiscordInteractionCreate(
   const interactionType = raw.type;
   if (
     interactionType !== DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND &&
+    interactionType !== DISCORD_INTERACTION_TYPE_MESSAGE_COMPONENT &&
     interactionType !== DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND_AUTOCOMPLETE
   ) {
     return {
@@ -235,99 +261,150 @@ export async function parseDiscordInteractionCreate(
     };
   }
 
-  if (!isRecord(raw.data)) {
-    return { ok: false, reason: "invalid_command_data" };
-  }
-  const data = raw.data as DiscordRawInteractionData;
-  if (data.type !== undefined && data.type !== DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT) {
-    return {
-      ok: false,
-      reason: "unsupported_command_type",
-      detail: `Unsupported application command type: ${String(data.type)}`,
-    };
-  }
-
-  const rawCommandName = typeof data.name === "string" ? data.name.trim().toLowerCase() : "";
-  if (!isManagedNativeCommandName(rawCommandName)) {
-    return {
-      ok: false,
-      reason: "unsupported_command_name",
-      detail: `Unsupported native command name: ${rawCommandName || "<empty>"}`,
-    };
-  }
-  const commandName: NativeCommandName = rawCommandName;
-
-  if (data.options !== undefined && !Array.isArray(data.options)) {
-    return { ok: false, reason: "invalid_command_options", detail: "data.options must be an array" };
-  }
-  const rawOptions = (data.options as DiscordRawInteractionOption[] | undefined) ?? [];
-
+  let commandName: NativeCommandName | undefined;
+  let rawOptions: DiscordRawInteractionOption[] = [];
   let workspaceOptionValue: string | undefined;
   let workspaceOptionFocused = false;
-  if (commandName !== "workspace") {
-    if (rawOptions.length > 0) {
+  let componentCustomId: string | undefined;
+  let componentType: number | undefined;
+  let componentValues: string[] = [];
+
+  if (interactionType === DISCORD_INTERACTION_TYPE_MESSAGE_COMPONENT) {
+    if (!isRecord(raw.data)) {
+      return { ok: false, reason: "invalid_component_data" };
+    }
+    const data = raw.data as DiscordRawInteractionData;
+    const rawCustomId = typeof data.custom_id === "string" ? data.custom_id.trim() : "";
+    if (!rawCustomId || rawCustomId !== DISCORD_WORKSPACE_SELECT_CUSTOM_ID) {
       return {
         ok: false,
-        reason: "invalid_command_options",
-        detail: `Command /${commandName} does not accept options`,
+        reason: "unsupported_component_custom_id",
+        detail: `Unsupported component custom_id: ${rawCustomId || "<empty>"}`,
       };
     }
-    if (interactionType === DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND_AUTOCOMPLETE) {
+    if (data.component_type !== DISCORD_COMPONENT_TYPE_STRING_SELECT) {
       return {
         ok: false,
-        reason: "invalid_command_options",
-        detail: `Command /${commandName} does not support autocomplete`,
+        reason: "invalid_component_data",
+        detail: `Unsupported component_type for ${rawCustomId}: ${String(data.component_type)}`,
       };
     }
+    if (!Array.isArray(data.values) || data.values.length !== 1) {
+      return {
+        ok: false,
+        reason: "invalid_component_data",
+        detail: `StringSelect ${rawCustomId} requires exactly one selected value`,
+      };
+    }
+    const rawVal = data.values[0];
+    const trimmedVal = typeof rawVal === "string" ? rawVal.trim() : "";
+    if (
+      !trimmedVal ||
+      /[\r\n]/.test(trimmedVal) ||
+      trimmedVal.length > DISCORD_SELECT_MAX_VALUE_LENGTH
+    ) {
+      return {
+        ok: false,
+        reason: "invalid_component_data",
+        detail: `Invalid selected value for ${rawCustomId}`,
+      };
+    }
+    componentCustomId = rawCustomId;
+    componentType = DISCORD_COMPONENT_TYPE_STRING_SELECT;
+    componentValues = [trimmedVal];
   } else {
-    if (rawOptions.length > 1) {
+    if (!isRecord(raw.data)) {
+      return { ok: false, reason: "invalid_command_data" };
+    }
+    const data = raw.data as DiscordRawInteractionData;
+    if (data.type !== undefined && data.type !== DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT) {
       return {
         ok: false,
-        reason: "invalid_command_options",
-        detail: "Command /workspace accepts at most one option",
+        reason: "unsupported_command_type",
+        detail: `Unsupported application command type: ${String(data.type)}`,
       };
     }
-    if (rawOptions.length === 1) {
-      const opt = rawOptions[0];
-      if (!isRecord(opt)) {
-        return { ok: false, reason: "invalid_command_options", detail: "Option must be an object" };
-      }
-      if (opt.name !== "workspace") {
-        return {
-          ok: false,
-          reason: "invalid_command_options",
-          detail: `Unexpected option name on /workspace: ${String(opt.name)}`,
-        };
-      }
-      if (opt.type !== DISCORD_COMMAND_OPTION_TYPE_STRING) {
-        return {
-          ok: false,
-          reason: "invalid_command_options",
-          detail: `Option workspace must have string type (3), got ${String(opt.type)}`,
-        };
-      }
-      if (typeof opt.value !== "string") {
-        return {
-          ok: false,
-          reason: "invalid_command_options",
-          detail: "Option workspace value must be a string",
-        };
-      }
-      if (opt.focused !== undefined && typeof opt.focused !== "boolean") {
-        return {
-          ok: false,
-          reason: "invalid_command_options",
-          detail: "Option focused flag must be a boolean",
-        };
-      }
-      workspaceOptionValue = opt.value;
-      workspaceOptionFocused = opt.focused === true;
-    } else if (interactionType === DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND_AUTOCOMPLETE) {
+
+    const rawCommandName = typeof data.name === "string" ? data.name.trim().toLowerCase() : "";
+    if (!isManagedNativeCommandName(rawCommandName)) {
       return {
         ok: false,
-        reason: "invalid_command_options",
-        detail: "Autocomplete on /workspace requires the workspace option",
+        reason: "unsupported_command_name",
+        detail: `Unsupported native command name: ${rawCommandName || "<empty>"}`,
       };
+    }
+    commandName = rawCommandName;
+
+    if (data.options !== undefined && !Array.isArray(data.options)) {
+      return { ok: false, reason: "invalid_command_options", detail: "data.options must be an array" };
+    }
+    rawOptions = (data.options as DiscordRawInteractionOption[] | undefined) ?? [];
+
+    if (commandName !== "workspace") {
+      if (rawOptions.length > 0) {
+        return {
+          ok: false,
+          reason: "invalid_command_options",
+          detail: `Command /${commandName} does not accept options`,
+        };
+      }
+      if (interactionType === DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND_AUTOCOMPLETE) {
+        return {
+          ok: false,
+          reason: "invalid_command_options",
+          detail: `Command /${commandName} does not support autocomplete`,
+        };
+      }
+    } else {
+      if (rawOptions.length > 1) {
+        return {
+          ok: false,
+          reason: "invalid_command_options",
+          detail: "Command /workspace accepts at most one option",
+        };
+      }
+      if (rawOptions.length === 1) {
+        const opt = rawOptions[0];
+        if (!isRecord(opt)) {
+          return { ok: false, reason: "invalid_command_options", detail: "Option must be an object" };
+        }
+        if (opt.name !== "workspace") {
+          return {
+            ok: false,
+            reason: "invalid_command_options",
+            detail: `Unexpected option name on /workspace: ${String(opt.name)}`,
+          };
+        }
+        if (opt.type !== DISCORD_COMMAND_OPTION_TYPE_STRING) {
+          return {
+            ok: false,
+            reason: "invalid_command_options",
+            detail: `Option workspace must have string type (3), got ${String(opt.type)}`,
+          };
+        }
+        if (typeof opt.value !== "string") {
+          return {
+            ok: false,
+            reason: "invalid_command_options",
+            detail: "Option workspace value must be a string",
+          };
+        }
+        if (opt.focused !== undefined && typeof opt.focused !== "boolean") {
+          return {
+            ok: false,
+            reason: "invalid_command_options",
+            detail: "Option focused flag must be a boolean",
+          };
+        }
+        workspaceOptionValue = opt.value;
+        workspaceOptionFocused = opt.focused === true;
+      } else if (interactionType === DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND_AUTOCOMPLETE) {
+        return {
+          ok: false,
+          reason: "invalid_command_options",
+          detail: "Autocomplete on /workspace requires the workspace option",
+        };
+      }
     }
   }
 
@@ -555,7 +632,10 @@ export async function parseDiscordInteractionCreate(
       id: interactionId,
       application_id: verifiedAppId,
       type: interactionType,
-      command_name: commandName,
+      ...(commandName ? { command_name: commandName } : {}),
+      ...(componentCustomId
+        ? { custom_id: componentCustomId, component_type: componentType }
+        : {}),
       guild_id: isGuild ? guildId : null,
       channel_id: channelId,
       parent_id: isThread && parentId ? parentId : null,
@@ -563,6 +643,36 @@ export async function parseDiscordInteractionCreate(
       user_id: platformUserId,
     },
   };
+
+  if (interactionType === DISCORD_INTERACTION_TYPE_MESSAGE_COMPONENT) {
+    return {
+      ok: true,
+      interaction: {
+        kind: "message_component",
+        interactionType: DISCORD_INTERACTION_TYPE_MESSAGE_COMPONENT,
+        interactionId,
+        applicationId: verifiedAppId,
+        interactionToken,
+        requestKey: makeInboundRequestKey("discord", interactionId),
+        customId: componentCustomId!,
+        componentType: componentType!,
+        values: componentValues,
+        platformUserId,
+        platformUsername,
+        chatType,
+        chatAddress,
+        chatId,
+        chatName,
+        threadScopeKey,
+        guildId: isGuild ? guildId : undefined,
+        channelId,
+        parentId: isThread ? parentId : undefined,
+        isThread,
+        needsChannelResolution,
+        sanitizedRawPayload,
+      },
+    };
+  }
 
   if (interactionType === DISCORD_INTERACTION_TYPE_APPLICATION_COMMAND_AUTOCOMPLETE) {
     if (commandName !== "workspace" || (rawOptions.length === 1 && !workspaceOptionFocused)) {
@@ -600,7 +710,7 @@ export async function parseDiscordInteractionCreate(
     };
   }
 
-  const parsedCommand = mapDiscordNativeCommandToSlashCommand(commandName, workspaceOptionValue);
+  const parsedCommand = mapDiscordNativeCommandToSlashCommand(commandName!, workspaceOptionValue);
   if (!parsedCommand) {
     return {
       ok: false,
@@ -620,7 +730,7 @@ export async function parseDiscordInteractionCreate(
       interactionId,
       applicationId: verifiedAppId,
       interactionToken,
-      commandName,
+      commandName: commandName!,
       requestKey: makeInboundRequestKey("discord", interactionId),
       workspaceArg: workspaceOptionValue,
       parsedCommand,
@@ -638,5 +748,85 @@ export async function parseDiscordInteractionCreate(
       needsChannelResolution,
       sanitizedRawPayload,
     },
+  };
+}
+
+export interface DiscordWorkspaceSelectBuildResult {
+  components: Array<Record<string, unknown>>;
+  optionCount: number;
+  truncated: boolean;
+  totalCandidateCount: number;
+}
+
+/**
+ * Builds the ephemeral `ActionRow` + `StringSelect` (`custom_id = "dlt:ws:select"`)
+ * for Discord empty-arg `/workspace`, capped at Discord's 25-option limit
+ * (`Home` plus up to 24 recently active writable workspaces).
+ */
+export function buildDiscordWorkspaceSelectComponents(params: {
+  workspaces: ReadonlyArray<{ workspace_id: string; name: string }>;
+  currentWorkspaceId?: string | null;
+  homeWorkspaceId?: string | null;
+  isCurrentHome: boolean;
+}): DiscordWorkspaceSelectBuildResult {
+  const options: Array<{
+    label: string;
+    value: string;
+    default?: boolean;
+  }> = [
+    {
+      label: "Home (Chief of Staff)",
+      value: DISCORD_WORKSPACE_SELECT_HOME_VALUE,
+      default: params.isCurrentHome,
+    },
+  ];
+  const seenValues = new Set<string>([DISCORD_WORKSPACE_SELECT_HOME_VALUE]);
+  const homeIdNorm = params.homeWorkspaceId?.trim().toLowerCase() || "";
+  const currentIdNorm = params.currentWorkspaceId?.trim() || "";
+  let totalValid = 1;
+
+  for (const ws of params.workspaces) {
+    const rawId = typeof ws.workspace_id === "string" ? ws.workspace_id.trim() : "";
+    const rawName = typeof ws.name === "string" ? ws.name.trim() : "";
+    if (!rawId || !rawName) continue;
+    if (homeIdNorm && rawId.toLowerCase() === homeIdNorm) continue;
+    if (rawId.length > DISCORD_SELECT_MAX_VALUE_LENGTH) continue;
+    if (seenValues.has(rawId)) continue;
+    seenValues.add(rawId);
+    totalValid += 1;
+    if (options.length >= DISCORD_SELECT_MAX_OPTIONS) {
+      continue;
+    }
+    const labelChars = Array.from(rawName);
+    const label =
+      labelChars.length > DISCORD_SELECT_MAX_LABEL_LENGTH
+        ? `${labelChars.slice(0, DISCORD_SELECT_MAX_LABEL_LENGTH - 1).join("")}…`
+        : rawName;
+    options.push({
+      label,
+      value: rawId,
+      default: !params.isCurrentHome && rawId === currentIdNorm,
+    });
+  }
+
+  return {
+    components: [
+      {
+        type: DISCORD_COMPONENT_TYPE_ACTION_ROW,
+        components: [
+          {
+            type: DISCORD_COMPONENT_TYPE_STRING_SELECT,
+            custom_id: DISCORD_WORKSPACE_SELECT_CUSTOM_ID,
+            placeholder: "选择要切换的工作区",
+            min_values: 1,
+            max_values: 1,
+            options,
+          },
+        ],
+      },
+    ],
+    optionCount: options.length,
+    truncated: totalValid > DISCORD_SELECT_MAX_OPTIONS,
+    totalCandidateCount: totalValid,
   };
 }

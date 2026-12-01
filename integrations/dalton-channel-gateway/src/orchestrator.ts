@@ -33,10 +33,16 @@ import {
   type WorkspaceUploadWeixinContext,
 } from "./backend-client.js";
 import type { ChannelAdapter } from "./channels/adapter.js";
+import {
+  buildDiscordWorkspaceSelectComponents,
+  DISCORD_WORKSPACE_SELECT_CUSTOM_ID,
+  DISCORD_WORKSPACE_SELECT_HOME_VALUE,
+} from "./channels/discord/interactions.js";
 import type { WeixinPersistedAttachmentMeta } from "./channels/weixin/types.js";
 import type { StatusFeedbackConfig } from "./config.js";
 import {
   expiredBindCodeUsage,
+  formatSlashCommandHelp,
   missingBindCodeUsage,
   notLinkedBindHelp,
   parseSlashCommand,
@@ -107,6 +113,7 @@ import {
   type NativeAutocompleteInteractionEvent,
   type NativeCommandInteractionEvent,
   type NativeCommandResponder,
+  type NativeComponentInteractionEvent,
   type NativeInteractionEvent,
   type OneTimeWeixinReplyEnvelope,
   type PendingInterruptState,
@@ -1467,6 +1474,20 @@ export class ChannelGatewayOrchestrator {
       return true;
     }
 
+    if (parsedCmd.kind === "help") {
+      const helpText = formatSlashCommandHelp();
+      if (event.platform === "weixin") {
+        await this.sendWeixinCommandHintViaPreflight(
+          event,
+          `notice:weixin:${event.messageId}:help`,
+          helpText,
+        );
+        return true;
+      }
+      await this.sendDirectAdapterNotice(event, helpText);
+      return true;
+    }
+
     // Weixin `/unbind` invokes I-2 directly with all 4 required identity fields (Batch A contract)
     // and delivers D16 `one_time_weixin_reply` directly with inbound `context_token`.
     // R8 #1: Do NOT cancel in-flight attachments before I-2 succeeds; let snapshot sync drive cancellation.
@@ -1701,6 +1722,10 @@ export class ChannelGatewayOrchestrator {
       await this.handleNativeAutocompleteInteraction(event);
       return;
     }
+    if (event.kind === "message_component") {
+      await this.handleNativeComponentInteraction(event);
+      return;
+    }
     await this.handleNativeCommandInteraction(event);
   }
 
@@ -1866,6 +1891,115 @@ export class ChannelGatewayOrchestrator {
     });
   }
 
+  private async handleNativeComponentInteraction(
+    event: NativeComponentInteractionEvent,
+  ): Promise<void> {
+    if (event.customId !== DISCORD_WORKSPACE_SELECT_CUSTOM_ID) {
+      return;
+    }
+    const selectedValue = (event.values[0] ?? "").trim();
+    if (!selectedValue) {
+      return;
+    }
+    const isHome =
+      selectedValue.toLowerCase() === DISCORD_WORKSPACE_SELECT_HOME_VALUE;
+    const targetKind: SessionCommandTargetKind = isHome
+      ? "home"
+      : "workspace_id";
+    const workspaceId = isHome ? null : selectedValue;
+    const workspaceQuery = isHome ? "home" : selectedValue;
+
+    const ackOutcome = event.responder.ackResult.outcome;
+    const rawPayload: Record<string, unknown> = {
+      ...event.rawPayload,
+      platform_user_id: event.platformUserId,
+      ...(event.platformUsername
+        ? { platform_username: event.platformUsername }
+        : {}),
+      chat_id: event.chatId,
+      ...(event.chatName ? { chat_name: event.chatName } : {}),
+      command: isHome ? "/main" : `/workspace ${selectedValue}`,
+      cmd: "workspace_switch",
+      native_interaction: true,
+      native_ack_status: ackOutcome,
+      native_reply_status:
+        ackOutcome === "acknowledged" ? "pending" : "not_applicable",
+    };
+
+    if (ackOutcome !== "acknowledged") {
+      await this.backend.sessionCommand({
+        cmd: "workspace_switch",
+        platform: event.platform,
+        platform_user_id: event.platformUserId,
+        chat_type: event.chatType,
+        chat_address: event.chatAddress,
+        chat_id: event.chatId,
+        chat_name: event.chatName ?? null,
+        scope_key: event.threadScopeKey,
+        message_id: event.interactionId,
+        request_key: event.requestKey,
+        raw_payload: rawPayload,
+        target_kind: targetKind,
+        workspace_id: workspaceId,
+        workspace_query: workspaceQuery,
+        native_interaction: true,
+        native_ack_status: ackOutcome,
+        native_reply_status: "not_applicable",
+      });
+      return;
+    }
+
+    const cmdRes = await this.backend.sessionCommand({
+      cmd: "workspace_switch",
+      platform: event.platform,
+      platform_user_id: event.platformUserId,
+      chat_type: event.chatType,
+      chat_address: event.chatAddress,
+      chat_id: event.chatId,
+      chat_name: event.chatName ?? null,
+      scope_key: event.threadScopeKey,
+      message_id: event.interactionId,
+      request_key: event.requestKey,
+      raw_payload: rawPayload,
+      target_kind: targetKind,
+      workspace_id: workspaceId,
+      workspace_query: workspaceQuery,
+      native_interaction: true,
+      native_ack_status: "acknowledged",
+      native_reply_status: "pending",
+    });
+
+    if (cmdRes.not_executed === true) {
+      return;
+    }
+
+    const syntheticEvent: InboundChannelEvent = {
+      platform: event.platform,
+      platformUserId: event.platformUserId,
+      ...(event.platformUsername
+        ? { platformUsername: event.platformUsername }
+        : {}),
+      chatType: event.chatType,
+      chatAddress: event.chatAddress,
+      chatId: event.chatId,
+      ...(event.chatName ? { chatName: event.chatName } : {}),
+      threadScopeKey: event.threadScopeKey,
+      messageId: event.interactionId,
+      text: "",
+      rawPayload,
+    };
+
+    await this.completeSessionCommandExecution({
+      event: syntheticEvent,
+      cmd: "workspace_switch",
+      targetKind,
+      workspaceQuery,
+      cmdRes,
+      nativeResponder: event.responder,
+      clearComponentsOnReply: true,
+    });
+  }
+
   private isNativeInteractionEvent(
     rawPayload?: Record<string, unknown> | null,
     cmdRes?: I3SessionCommandResponse | null,
@@ -1887,9 +2021,11 @@ export class ChannelGatewayOrchestrator {
     cmd: "workspace_list" | "workspace_switch" | "new" | "stop";
     cmdRes: I3SessionCommandResponse;
     replyText: string;
+    components?: Array<Record<string, unknown>>;
     nativeResponder?: NativeCommandResponder;
   }): Promise<void> {
-    const { event, cmd, cmdRes, replyText, nativeResponder } = params;
+    const { event, cmd, cmdRes, replyText, components, nativeResponder } =
+      params;
     const terminalStatus = cmdRes.ok ? "completed" : "failed";
     const effectDonePatch =
       cmd === "stop" && cmdRes.ok ? { command_effect_status: "done" } : {};
@@ -1928,7 +2064,10 @@ export class ChannelGatewayOrchestrator {
       return;
     }
 
-    const editOutcome = await nativeResponder.sendPrivateReply(replyText);
+    const editOutcome = await nativeResponder.sendPrivateReply(
+      replyText,
+      components !== undefined ? { components } : undefined,
+    );
     if (editOutcome.outcome === "sent") {
       await this.backend.updateInboundProgress({
         platform: event.platform,
@@ -1983,6 +2122,7 @@ export class ChannelGatewayOrchestrator {
     workspaceQuery?: string | null;
     cmdRes: I3SessionCommandResponse;
     nativeResponder?: NativeCommandResponder;
+    clearComponentsOnReply?: boolean;
   }): Promise<void> {
     const {
       event,
@@ -1991,6 +2131,7 @@ export class ChannelGatewayOrchestrator {
       workspaceQuery,
       cmdRes,
       nativeResponder,
+      clearComponentsOnReply,
     } = params;
     const isNative =
       Boolean(nativeResponder) ||
@@ -2046,6 +2187,7 @@ export class ChannelGatewayOrchestrator {
                 : "workspace_list",
             cmdRes,
             replyText: denyText,
+            ...(clearComponentsOnReply ? { components: [] } : {}),
             nativeResponder,
           });
         }
@@ -2165,7 +2307,7 @@ export class ChannelGatewayOrchestrator {
       return;
     }
 
-    const replyText = this.formatSessionCommandReply({
+    let replyText = this.formatSessionCommandReply({
       platform: event.platform,
       cmd,
       targetKind: targetKind ?? null,
@@ -2174,6 +2316,32 @@ export class ChannelGatewayOrchestrator {
     });
 
     if (isNative) {
+      let components: Array<Record<string, unknown>> | undefined =
+        clearComponentsOnReply ? [] : undefined;
+      if (
+        event.platform === "discord" &&
+        cmd === "workspace_list" &&
+        cmdRes.ok
+      ) {
+        const currentWs = cmdRes.current_workspace_id ?? null;
+        const isCurrentHome =
+          cmdRes.is_home === true ||
+          currentWs === null ||
+          (cmdRes.home_workspace_id !== undefined &&
+            cmdRes.home_workspace_id !== null &&
+            currentWs === cmdRes.home_workspace_id);
+        const select = buildDiscordWorkspaceSelectComponents({
+          workspaces: cmdRes.workspaces ?? [],
+          currentWorkspaceId: currentWs,
+          homeWorkspaceId: cmdRes.home_workspace_id ?? null,
+          isCurrentHome,
+        });
+        components = select.components;
+        if (select.truncated) {
+          replyText +=
+            "\n可切换工作区超过 25 项（下拉最多展示前 25 项），其余工作区请使用 `/workspace <名称>` 切换。";
+        }
+      }
       await this.deliverNativeCommandReply({
         event,
         cmd:
@@ -2182,6 +2350,7 @@ export class ChannelGatewayOrchestrator {
             : "workspace_list",
         cmdRes,
         replyText,
+        ...(components !== undefined ? { components } : {}),
         nativeResponder,
       });
       return;
@@ -2197,7 +2366,7 @@ export class ChannelGatewayOrchestrator {
         target: event.chatAddress,
         inboundMessageId: event.messageId,
         text: replyText,
-        replyToMessageId: event.messageId,
+        replyToMessageId: this.resolveCommandReplyToMessageId(event),
         threadScopeKey: event.threadScopeKey,
         sourceScopeKey: event.threadScopeKey,
         sourceGeneration:
@@ -2303,7 +2472,7 @@ export class ChannelGatewayOrchestrator {
         target: event.chatAddress,
         inboundMessageId: event.messageId,
         text: failText,
-        replyToMessageId: event.messageId,
+        replyToMessageId: this.resolveCommandReplyToMessageId(event),
         threadScopeKey: event.threadScopeKey,
         sourceScopeKey: event.threadScopeKey,
         sourceGeneration:
@@ -2367,7 +2536,7 @@ export class ChannelGatewayOrchestrator {
         `- \`home\` / \`/main\` (Chief of Staff)${isCurrentHome ? " [current]" : ""}`,
         ...(cmdRes.workspaces ?? []).map(
           (w) =>
-            `- \`${w.name}\` (\`${w.workspace_id}\`)${!isCurrentHome && w.workspace_id === currentWs ? " [current]" : ""}`,
+            `- \`/${w.name}\` (\`${w.workspace_id}\`)${!isCurrentHome && w.workspace_id === currentWs ? " [current]" : ""}`,
         ),
         "Use `/main` for Chief of Staff, `/<workspace name>`, or `/workspace <name|id|home>` to switch.",
       ];
@@ -11752,6 +11921,19 @@ export class ChannelGatewayOrchestrator {
     return true;
   }
 
+  private resolveCommandReplyToMessageId(
+    event: InboundChannelEvent,
+  ): string | null {
+    if (
+      event.platform === "feishu" &&
+      (event.messageId.startsWith("menu:") ||
+        event.rawPayload?.feishu_menu_event === true)
+    ) {
+      return null;
+    }
+    return event.messageId;
+  }
+
   private async sendInboundNotice(
     event: InboundChannelEvent,
     userId: string | null | undefined,
@@ -11770,7 +11952,7 @@ export class ChannelGatewayOrchestrator {
       target: targetAddress,
       inboundMessageId: event.messageId,
       text,
-      replyToMessageId: event.messageId,
+      replyToMessageId: this.resolveCommandReplyToMessageId(event),
       threadScopeKey: event.threadScopeKey,
     });
   }
@@ -12015,6 +12197,7 @@ export class ChannelGatewayOrchestrator {
   ): Promise<void> {
     const adapter = this.adapters.get(event.platform);
     if (!adapter || !adapter.isConfigured() || !adapter.isConnected()) return;
+    const replyToMessageId = this.resolveCommandReplyToMessageId(event);
     const chunks = adapter.splitTextChunks(text);
     for (let i = 0; i < chunks.length; i++) {
       await adapter.sendTextChunk({
@@ -12024,7 +12207,7 @@ export class ChannelGatewayOrchestrator {
         text: chunks[i]!,
         chunkIndex: i,
         totalChunks: chunks.length,
-        replyToMessageId: i === 0 ? event.messageId : null,
+        replyToMessageId: i === 0 ? replyToMessageId : null,
         threadScopeKey: event.threadScopeKey,
         weixinContextToken: event.weixinContextToken ?? null,
         inboundMessageId: event.messageId,

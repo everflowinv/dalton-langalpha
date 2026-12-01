@@ -34,6 +34,10 @@ export type ParsedSlashCommand =
       canonicalCommand: string;
     }
   | {
+      kind: "help";
+      canonicalCommand: string;
+    }
+  | {
       kind: "session";
       cmd: SessionCommand;
       targetKind?: SessionCommandTargetKind;
@@ -98,6 +102,21 @@ export function notLinkedTargetMessage(webBaseUrl: string, platform: string): st
   return `Your ${platform} account is not linked. Open ${personalChannelBindingsUrl(webBaseUrl)} to link it.`;
 }
 
+/** Unified quick-command guide returned by `/help` across Feishu, Discord, and Weixin. */
+export function formatSlashCommandHelp(): string {
+  return [
+    "可用快捷指令：",
+    "- `/main` — 返回研究总监（Chief of Staff）",
+    "- `/workspace` — 查看可访问的工作区列表",
+    "- `/workspace <名称>` — 切换到指定工作区",
+    "- `/<工作区名>` — 快捷切换到同名工作区",
+    "- `/new` — 在当前工作区新建对话",
+    "- `/stop` — 停止当前任务",
+    "- `/unbind` — 解除当前账号绑定",
+    "- `/help` — 显示本指令说明",
+  ].join("\n");
+}
+
 /**
  * Trim outer whitespace from candidate command text after the channel adapter
  * has already removed any structured bot mention. Preserves all internal
@@ -124,6 +143,7 @@ export function normalizeCommandCandidateText(
  * - `/main`
  * - `/new`
  * - `/stop`
+ * - `/help`
  * - `/<exact workspace name>` (shortcut for switching to a workspace by exact outer-trimmed name)
  */
 export function parseSlashCommand(
@@ -151,7 +171,7 @@ export function parseSlashCommand(
       kind: "invalid",
       reason: "empty_command",
       message:
-        "Unknown command. Available commands: `/main`, `/<workspace name>`, `/workspace`, `/new`, `/stop`, `/bind <CODE>`, `/unbind`.",
+        "Unknown command. Available commands: `/main`, `/<workspace name>`, `/workspace`, `/new`, `/stop`, `/help`, `/bind <CODE>`, `/unbind`.",
     };
   }
 
@@ -162,7 +182,7 @@ export function parseSlashCommand(
       kind: "invalid",
       reason: "empty_command",
       message:
-        "Unknown command. Available commands: `/main`, `/<workspace name>`, `/workspace`, `/new`, `/stop`, `/bind <CODE>`, `/unbind`.",
+        "Unknown command. Available commands: `/main`, `/<workspace name>`, `/workspace`, `/new`, `/stop`, `/help`, `/bind <CODE>`, `/unbind`.",
     };
   }
 
@@ -242,6 +262,20 @@ export function parseSlashCommand(
       kind: "session",
       cmd: "stop",
       canonicalCommand: "/stop",
+    };
+  }
+
+  if (head === "help") {
+    if (rest) {
+      return {
+        kind: "invalid",
+        reason: "unexpected_arguments",
+        message: `Usage: \`/help\` (takes no arguments). To switch to a workspace named "${fullBody}", use \`/workspace ${fullBody}\`.`,
+      };
+    }
+    return {
+      kind: "help",
+      canonicalCommand: "/help",
     };
   }
 
