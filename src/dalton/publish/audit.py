@@ -20,6 +20,7 @@ from src.dalton.publish.match import (
     _RequiresModelCellOnly,
     _are_dimensions_compatible,
     _to_base,
+    apply_author_judgement_classification,
     apply_derived_figure_matching,
     match_figures,
     metrics_match,
@@ -91,6 +92,7 @@ REASON_ZH: dict[str, str] = {
     "unverified": "未核实",
     "no_source_found": "未找到匹配来源",
     "source_conflict": "同指标同期间数值冲突",
+    "missing_annotation": "缺标注",
     "uncertain": "未能判断 — 交由 PM 决定",
 }
 
@@ -126,12 +128,85 @@ _UNREADABLE_SOURCE_HINTS: tuple[str, ...] = (
     "has no numeric value",
 )
 
+_BROKEN_EVIDENCE_KEY_RE = re.compile(r"Evidence\s+([^\s；;]+)\s+not\s+found\s+in\s+thesis\.json", re.IGNORECASE)
+_BROKEN_PROV_KEY_RE = re.compile(r"Provenance\s+record\s+([^\s；;]+)\s+not\s+found", re.IGNORECASE)
+_BROKEN_FACTS_KEY_RE = re.compile(
+    r"(?:Facts\s+ledger\s+entry\s+([^\s；;]+)\s+not\s+found|事实台账中没有条目\s+([^\s，,；;]+))",
+    re.IGNORECASE,
+)
+_BROKEN_MODEL_KEY_RE = re.compile(r"Model\s+cell\s+([^\s；;]+)\s+not\s+found", re.IGNORECASE)
+_MISSING_CIT_LIST_RE = re.compile(r"((?:\[(?:回报)?引用\d+\][、,，\s]*)+)\s*在引用表中没有对应项")
+_CIT_KEY_RE = re.compile(r"\[(?:回报)?引用\d+\]")
+
+_SUMMARY_SECTION_RE = re.compile(
+    r"(?:摘要|结论|核心判断|核心观点|投资建议|执行摘要|赔率|概要|总结|要点|summary|executive|thesis|conclusion|tldr)",
+    re.IGNORECASE,
+)
+_VALUATION_SECTION_RE = re.compile(
+    r"(?:估值|目标价|情景|赔率|定价|dcf|可比|同业估值|valuation|scenarios?|target\s+price)",
+    re.IGNORECASE,
+)
+
+
+def extract_broken_ref_keys(item: dict[str, Any]) -> list[str]:
+    """Extract canonical missing reference keys from an audit item's ``hint`` (Item 5)."""
+    if not isinstance(item, dict):
+        return []
+    hint = str(item.get("hint") or "")
+    if not hint:
+        return []
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    def _add(k: str) -> None:
+        if k and k not in seen:
+            seen.add(k)
+            keys.append(k)
+
+    for m in _BROKEN_EVIDENCE_KEY_RE.finditer(hint):
+        _add(f"evidence:{m.group(1).strip()}")
+    for m in _BROKEN_PROV_KEY_RE.finditer(hint):
+        _add(f"prov:{m.group(1).strip()}")
+    for m in _BROKEN_FACTS_KEY_RE.finditer(hint):
+        k = (m.group(1) or m.group(2) or "").strip()
+        if k:
+            _add(f"f:{k}")
+    for m in _BROKEN_MODEL_KEY_RE.finditer(hint):
+        _add(f"model:{m.group(1).strip()}")
+    for m in _MISSING_CIT_LIST_RE.finditer(hint):
+        for cm in _CIT_KEY_RE.finditer(m.group(1)):
+            _add(cm.group(0))
+    return keys
+
+
+def is_broken_ref_item(item: dict[str, Any]) -> bool:
+    """Return True if an audit item failed because a referenced key/citation could not be resolved."""
+    return bool(extract_broken_ref_keys(item))
+
+
+def is_missing_annotation_item(item: dict[str, Any]) -> bool:
+    """Return True if an audit item is an unannotated author judgement or model output (Item 4)."""
+    if not isinstance(item, dict):
+        return False
+    return str(item.get("reason") or "") == "missing_annotation" or str(item.get("hint") or "").startswith("缺标注")
+
+
+def is_derived_missing_item(item: dict[str, Any]) -> bool:
+    """Return True if an audit item is a derived figure missing formula components (Item 2)."""
+    if not isinstance(item, dict):
+        return False
+    return str(item.get("hint") or "").startswith("未核实（推算")
+
 
 def classify_unverified_reason(item: dict[str, Any]) -> str:
     """Classify an ``unverified`` audit item into one of: ``来源里没有该项``, ``无脚注``, or ``来源不可读``."""
     preset = str(item.get("unverified_category") or "").strip()
     if preset in UNVERIFIED_CATEGORIES:
         return preset
+    if is_missing_annotation_item(item):
+        return "来源里没有该项"
+    if is_derived_missing_item(item):
+        return "来源里没有该项"
     hint = str(item.get("hint") or "").strip()
     low = hint.lower()
     if hint.startswith(("无引用", "无脚注")) or "无脚注" in hint:
@@ -141,6 +216,17 @@ def classify_unverified_reason(item: dict[str, Any]) -> str:
     if not hint and not item.get("candidates"):
         return "无脚注"
     return "来源里没有该项"
+
+
+def is_true_missing_item(item: dict[str, Any]) -> bool:
+    """Return True when an unverified item is a genuine unsourced factual figure (Item 7)."""
+    if not isinstance(item, dict):
+        return False
+    if str(item.get("reason") or "") in CONTRADICTED_REASONS:
+        return False
+    if is_broken_ref_item(item) or is_missing_annotation_item(item) or is_derived_missing_item(item):
+        return False
+    return classify_unverified_reason(item) == "无脚注"
 
 
 def count_unverified_by_reason(items: list[dict[str, Any]]) -> dict[str, int]:
@@ -171,8 +257,59 @@ def _is_timeout_uncertain_item(item: Any) -> bool:
         or "timeout" in low
     )
 
+
+def _is_unjudged_this_round_item(item: Any) -> bool:
+    """Return True when an ``uncertain`` item was not verified this round due to timeout or transport/LLM failure (Item 6)."""
+    if _is_timeout_uncertain_item(item):
+        return True
+    if not isinstance(item, dict):
+        return False
+    hint = str(item.get("hint") or "")
+    low = hint.lower()
+    return (
+        "核验未完成" in hint
+        or "核验任务异常" in hint
+        or "connecterror" in low
+        or "connection" in low
+        or "error:" in low
+        or "未能判断（" in hint
+    )
+
+
+def _section_impact_rank(section: str, first_section: str = "") -> int:
+    """Return impact priority rank for a section (lower = higher impact: summary & valuation first)."""
+    sec = (section or "").strip()
+    if sec and _SUMMARY_SECTION_RE.search(sec):
+        return 0
+    if sec and _VALUATION_SECTION_RE.search(sec):
+        return 1
+    if first_section and sec == first_section:
+        return 2
+    if not sec:
+        return 2
+    return 3
+
+
+def _figure_priority_key(
+    idx: int,
+    fig: ExtractedFigure,
+    out: MatchOutcome,
+    first_section: str = "",
+) -> tuple[int, int, int, int]:
+    """Priority order under deadline (Item 6): conflict candidates first, then lead/summary/valuation sections."""
+    is_conflict_cand = (
+        out.reason in CONTRADICTED_REASONS
+        or "冲突" in (out.hint or "")
+        or any("冲突" in (c.why or "") or "超容差" in (c.why or "") for c in (out.candidates or []))
+    )
+    sec_rank = _section_impact_rank(str((fig.location or {}).get("section") or ""), first_section)
+    tier = 0 if is_conflict_cand else (1 if sec_rank <= 2 else 2)
+    line_no = int((fig.location or {}).get("line") or 0)
+    return (tier, sec_rank, line_no, idx)
+
+
 AUDIT_PROMPT_VERSION = "audit_v8"
-AUDIT_ALGO_VERSION = "audit_v10"
+AUDIT_ALGO_VERSION = "audit_v11"
 _AUDIT_CACHE_TAG_RE = re.compile(r"<!--\s*dalton:audit-cache\b")
 _AUDIT_CACHE_RE = re.compile(
     r"<!--\s*dalton:audit-cache\s*\n(.*?)\n-->",
@@ -715,6 +852,59 @@ class AuditResult:
         return len(self.timed_out_items)
 
     @property
+    def unjudged_this_round_items(self) -> list[dict[str, Any]]:
+        return [u for u in self.uncertain if _is_unjudged_this_round_item(u)]
+
+    @property
+    def unjudged_this_round_count(self) -> int:
+        return len(self.unjudged_this_round_items)
+
+    @property
+    def broken_ref_items(self) -> list[dict[str, Any]]:
+        return [u for u in self.unverified if is_broken_ref_item(u)]
+
+    @property
+    def broken_ref_keys(self) -> list[str]:
+        keys: list[str] = []
+        seen: set[str] = set()
+        for u in self.unverified:
+            for k in extract_broken_ref_keys(u):
+                if k not in seen:
+                    seen.add(k)
+                    keys.append(k)
+        return keys
+
+    @property
+    def missing_annotation_items(self) -> list[dict[str, Any]]:
+        return [u for u in self.unverified if is_missing_annotation_item(u)]
+
+    @property
+    def derived_missing_items(self) -> list[dict[str, Any]]:
+        return [u for u in self.unverified if is_derived_missing_item(u)]
+
+    @property
+    def true_missing_items(self) -> list[dict[str, Any]]:
+        return [u for u in self.unverified if is_true_missing_item(u)]
+
+    def high_confidence_issues(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return only conflicts and genuine missing-source items, sorted by impact (summary/valuation first), capped at ``limit``."""
+        all_sections = [
+            str(it.get("section") or "").strip()
+            for it in (self.matches + self.contradicted + self.unverified + self.uncertain)
+            if isinstance(it, dict) and str(it.get("section") or "").strip()
+        ]
+        first_section = all_sections[0] if all_sections else ""
+        combined: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+        for item in self.contradicted:
+            sec_rank = _section_impact_rank(str(item.get("section") or ""), first_section)
+            combined.append(((0, sec_rank, int(item.get("line") or 0)), item))
+        for item in self.true_missing_items:
+            sec_rank = _section_impact_rank(str(item.get("section") or ""), first_section)
+            combined.append(((1, sec_rank, int(item.get("line") or 0)), item))
+        combined.sort(key=lambda pair: pair[0])
+        return [it for _key, it in combined[: max(0, limit)]]
+
+    @property
     def not_required_count(self) -> int:
         return self.exempt + len(self.incidental)
 
@@ -734,6 +924,20 @@ class AuditResult:
             if m.get("verified_by") == "derived" or m.get("kind") == "derived"
         )
         timed_out_list = self.timed_out_items
+        broken_refs = self.broken_ref_items
+        broken_keys = self.broken_ref_keys
+        missing_ann = self.missing_annotation_items
+        derived_miss = self.derived_missing_items
+        true_miss = self.true_missing_items
+        unjudged_cnt = self.unjudged_this_round_count
+        other_not_in_source = max(
+            0,
+            len(self.unverified)
+            - len(true_miss)
+            - len(broken_refs)
+            - len(missing_ann)
+            - len(derived_miss),
+        )
         return {
             "draft_sha256": self.draft_sha256,
             "figures": self.figures,
@@ -743,6 +947,7 @@ class AuditResult:
             "unverified": len(self.unverified),
             "uncertain": len(self.uncertain),
             "timed_out": len(timed_out_list),
+            "unjudged_this_round": unjudged_cnt,
             "exempt": self.exempt,
             "incidental": len(self.incidental),
             "not_required": self.not_required_count,
@@ -762,6 +967,19 @@ class AuditResult:
                 "llm_judge": llm_judge_cnt,
                 "derived": derived_cnt,
             },
+            "category_counts": {
+                "冲突": len(self.contradicted),
+                "真缺来源": len(true_miss),
+                "引用失效": len(broken_refs),
+                "引用失效键数": len(broken_keys),
+                "缺标注": len(missing_ann),
+                "推算缺组成项": len(derived_miss),
+                "来源里没有该项": other_not_in_source,
+                "本轮未核": unjudged_cnt,
+            },
+            "broken_ref_keys": broken_keys,
+            "missing_annotation_count": len(missing_ann),
+            "true_missing_count": len(true_miss),
             "unmatched": self.unmatched,
             "matches": self.matches,
             "verified_items": self.matches,
@@ -1300,6 +1518,7 @@ def _build_audit_result(
                 "id": fig.id,
                 "raw": fig.raw,
                 "line": fig.location.get("line", 0),
+                "section": str(fig.location.get("section") or ""),
                 "metric": fig.metric,
                 "period": fig.period,
                 "kind": out.kind,
@@ -1332,6 +1551,7 @@ def _build_audit_result(
                     "id": fig.id,
                     "raw": fig.raw,
                     "line": fig.location.get("line", 0),
+                    "section": str(fig.location.get("section") or ""),
                     "metric": fig.metric,
                     "period": fig.period,
                     "reason": "uncertain",
@@ -1346,6 +1566,7 @@ def _build_audit_result(
                 "id": fig.id,
                 "raw": fig.raw,
                 "line": fig.location.get("line", 0),
+                "section": str(fig.location.get("section") or ""),
                 "metric": fig.metric,
                 "period": fig.period,
                 "reason": reason_code,
@@ -2328,9 +2549,19 @@ async def aaudit_draft(
         sem = asyncio.Semaphore(pub.audit_concurrency)
         judge_batch_size = max(1, int(getattr(pub, "audit_judge_batch_size", 50) or 50))
 
-        section_batches: list[tuple[str, list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]]] = []
+        first_sec_title = next(
+            (
+                str((f.location or {}).get("section") or "").strip()
+                for f in extracted
+                if str((f.location or {}).get("section") or "").strip()
+            ),
+            "",
+        )
+        prioritized_batches: list[
+            tuple[tuple[int, int, int, int], str, list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]]
+        ] = []
         for sec_key, sec_items in pending_by_section.items():
-            # Group by paragraph / primary candidate source while preserving section cache isolation
+            # Group by paragraph / primary candidate source while prioritizing conflict candidates & summary/lead sections
             grouped_sec_items: list[tuple[int, ExtractedFigure, list[dict[str, Any]]]] = []
             by_group: dict[tuple[str, str], list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]] = {}
             group_order: list[tuple[str, str]] = []
@@ -2347,10 +2578,25 @@ async def aaudit_draft(
                     by_group[g_key] = []
                     group_order.append(g_key)
                 by_group[g_key].append(item)
+            group_order.sort(
+                key=lambda gk: min(
+                    _figure_priority_key(i, f, outcomes[i], first_sec_title)
+                    for i, f, _c in by_group[gk]
+                )
+            )
             for g_key in group_order:
                 grouped_sec_items.extend(by_group[g_key])
             for offset in range(0, len(grouped_sec_items), judge_batch_size):
-                section_batches.append((sec_key, grouped_sec_items[offset : offset + judge_batch_size]))
+                chunk = grouped_sec_items[offset : offset + judge_batch_size]
+                batch_prio = min(
+                    _figure_priority_key(i, f, outcomes[i], first_sec_title)
+                    for i, f, _c in chunk
+                )
+                prioritized_batches.append((batch_prio, sec_key, chunk))
+        prioritized_batches.sort(key=lambda b: b[0])
+        section_batches: list[tuple[str, list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]]] = [
+            (sec_key, chunk) for _prio, sec_key, chunk in prioritized_batches
+        ]
 
         if section_batches and time.monotonic() >= deadline:
             logger.warning(
@@ -2525,6 +2771,7 @@ def _finalize_outcomes_task(
     if with_derived:
         # Re-run Order 5 so derived figures can use figures verified by Step D (P0I §1.2, L34)
         outcomes = apply_derived_figure_matching(outcomes)
+        outcomes = apply_author_judgement_classification(outcomes)
     for idx, cand_sources in pending_cands_by_idx.items():
         out = outcomes[idx]
         if out.matched or out.figure.exempt or out.figure.label_hint == "incidental":
@@ -2672,7 +2919,21 @@ def _collect_judge_candidates(
     pending_cands_by_idx: dict[int, list[dict[str, Any]]] = {}
     skipped_ids = set(skip_judge_ids or ())
     deadline_hit = False
-    for idx, out in enumerate(outcomes):
+    first_section = next(
+        (
+            str((o.figure.location or {}).get("section") or "").strip()
+            for o in outcomes
+            if str((o.figure.location or {}).get("section") or "").strip()
+        ),
+        "",
+    )
+    # Item 6: Prioritize conflict candidates and lead/summary/valuation sections under deadline
+    ordered_indices = sorted(
+        range(len(outcomes)),
+        key=lambda i: _figure_priority_key(i, outcomes[i].figure, outcomes[i], first_section),
+    )
+    for idx in ordered_indices:
+        out = outcomes[idx]
         if deadline is not None and time.monotonic() >= deadline:
             deadline_hit = True
             break
@@ -2704,7 +2965,13 @@ def _collect_judge_candidates(
 
 
 def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
-    """Render the Chinese audit sidecar ``drafts/<slug>.audit.md`` sorted by line number (PK.9 / G3.1)."""
+    """Render the concise Chinese audit sidecar ``drafts/<slug>.audit.md`` (Items 5, 6, 7).
+
+    Top section reports only high-confidence issues (conflicts and genuine missing sources),
+    sorted by impact (summary & valuation sections first) and capped at 20 items;
+    broken reference keys are collapsed into one merged entry; unjudged/timed-out items and
+    other categories are shown as counts without per-figure repetition.
+    """
     counts_str = format_audit_counts_phrase(
         audit.matched,
         len(audit.contradicted),
@@ -2765,7 +3032,28 @@ def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
     conflict_lead = audit.conflict_lead_sentence()
     if conflict_lead:
         lines.extend([f"> ⚠️ **{conflict_lead}**", ""])
+
     unverified_counts = count_unverified_by_reason(audit.unverified)
+    broken_items = audit.broken_ref_items
+    broken_keys = audit.broken_ref_keys
+    missing_ann_items = audit.missing_annotation_items
+    derived_miss_items = audit.derived_missing_items
+    true_miss_items = audit.true_missing_items
+    unjudged_cnt = audit.unjudged_this_round_count
+    derived_verified_cnt = sum(
+        1
+        for m in audit.matches
+        if m.get("verified_by") == "derived" or m.get("kind") == "derived"
+    )
+    other_unv_items = [
+        u
+        for u in audit.unverified
+        if not is_broken_ref_item(u)
+        and not is_missing_annotation_item(u)
+        and not is_derived_missing_item(u)
+        and not is_true_missing_item(u)
+    ]
+
     lines.extend(
         [
             f"- **核验摘要**：{summary_str}",
@@ -2774,6 +3062,10 @@ def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
             f"- **核验状态**：{format_audit_status(audit)}",
         ]
     )
+    if derived_verified_cnt > 0:
+        lines.append(f"- **已核实（推算）**：{derived_verified_cnt} 个")
+    if unjudged_cnt > 0:
+        lines.append(f"- **本轮未核**：{unjudged_cnt} 个（因超时或调用失败本轮未完成核验，不逐条列出）")
     if audit.unverified:
         lines.append(
             "- **未核实原因分类**："
@@ -2781,14 +3073,55 @@ def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
             f"无脚注 {unverified_counts['无脚注']} / "
             f"来源不可读 {unverified_counts['来源不可读']}"
         )
+    lines.append(
+        "- **分类计数**："
+        f"冲突 {len(audit.contradicted)} / "
+        f"真缺来源 {len(true_miss_items)} / "
+        f"引用失效 {len(broken_items)}（{len(broken_keys)} 个失效键） / "
+        f"缺标注 {len(missing_ann_items)} / "
+        f"推算缺组成项 {len(derived_miss_items)} / "
+        f"来源里没有该项 {len(other_unv_items)} / "
+        f"本轮未核 {unjudged_cnt}"
+    )
+    if broken_keys:
+        keys_preview = "、".join(f"`{k}`" for k in broken_keys)
+        lines.append(
+            f"- **引用失效（合并 1 条，共 {len(broken_items)} 个数字受影响；未核实：来源不可读）**：{keys_preview}"
+        )
+    if missing_ann_items:
+        sample_ann = "、".join(f"`{it['raw']}`(L{it['line']})" for it in missing_ann_items[:5])
+        suffix = " 等" if len(missing_ann_items) > 5 else ""
+        lines.append(
+            f"- **缺标注（共 {len(missing_ann_items)} 个作者判断/模型输出）**：请补标 `[assumption]` / `[judgement]` / `[model-derived]` 或指向模型单元格（例：{sample_ann}{suffix}）"
+        )
+    if derived_miss_items:
+        lines.append(
+            f"- **未核实（推算，缺组成项）**：{len(derived_miss_items)} 个（未核实：来源里没有该项）"
+        )
+    if other_unv_items:
+        distinct_hints: list[str] = []
+        for u in other_unv_items:
+            h = str(u.get("hint") or "").strip()
+            if h and h not in distinct_hints:
+                distinct_hints.append(h)
+            if len(distinct_hints) >= 5:
+                break
+        hints_note = f"（常见原因：{'；'.join(distinct_hints)}）" if distinct_hints else ""
+        other_cats = sorted({classify_unverified_reason(u) for u in other_unv_items})
+        cats_label = " / ".join(f"未核实：{c}" for c in other_cats)
+        lines.append(f"- **其他未核实分类**：{len(other_unv_items)} 个（{cats_label}）{hints_note}")
     lines.append("")
 
-    if audit.unmatched:
-        lines.append("## 未核实与冲突数字清单（按行号排序）")
+    # Item 7: Top table lists ONLY high-confidence issues (conflicts + true missing sources),
+    # sorted by impact (summary & valuation sections first), max 20 items.
+    total_hc = len(audit.contradicted) + len(true_miss_items)
+    top_issues = audit.high_confidence_issues(limit=20)
+    if top_issues:
+        lines.append("## 高置信问题清单（冲突与真缺来源，按影响排序，最多 20 条）")
         lines.append("")
-        lines.append("| ID | 行号 | 原文数字 | 指标 | 期间 | 原因分类 | 候选来源与修复建议 |")
-        lines.append("|---|---|---|---|---|---|---|")
-        for item in sorted(audit.unmatched, key=lambda x: int(x.get("line") or 0)):
+        lines.append("| ID | 章节 | 行号 | 原文数字 | 指标 | 期间 | 原因分类 | 候选来源与修复建议 |")
+        lines.append("|---|---|---|---|---|---|---|---|")
+        for item in top_issues:
             r_code = str(item.get("reason") or "unverified")
             if r_code == "unverified":
                 r_zh = f"未核实：{classify_unverified_reason(item)}"
@@ -2797,7 +3130,7 @@ def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
             cands = item.get("candidates") or []
             hint_str = str(item.get("hint") or "")
             cand_only = "；".join(
-                f"`{c['kind']}:{c['id']}` ({c['why']})" for c in cands
+                f"`{c['kind']}:{c['id']}` ({c['why']})" for c in cands[:3]
             )
             if cand_only and hint_str:
                 cand_str = f"{hint_str}；{cand_only}"
@@ -2805,40 +3138,14 @@ def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
                 cand_str = cand_only
             else:
                 cand_str = hint_str or "补充脚注来源"
+            sec_cell = str(item.get("section") or "—")
             lines.append(
-                f"| **{item['id']}** | L{item['line']} | `{item['raw']}` | {item.get('metric') or '—'} "
+                f"| **{item['id']}** | {sec_cell} | L{item['line']} | `{item['raw']}` | {item.get('metric') or '—'} "
                 f"| {item.get('period') or '—'} | `{r_code}` ({r_zh}) | {cand_str} |"
             )
-        lines.append("")
-
-    if audit.uncertain:
-        lines.append("## 未能判断 — 交由 PM 决定（不自动拦截）")
-        lines.append("")
-        lines.append("| ID | 行号 | 原文数字 | 指标 | 期间 | 说明 |")
-        lines.append("|---|---|---|---|---|---|")
-        for item in sorted(audit.uncertain, key=lambda x: int(x.get("line") or 0)):
-            lines.append(
-                f"| **{item['id']}** | L{item['line']} | `{item['raw']}` | {item.get('metric') or '—'} "
-                f"| {item.get('period') or '—'} | {item.get('hint') or '未能判断 — 交由 PM 决定'} |"
-            )
-        lines.append("")
-
-    if audit.matches:
-        lines.append("## 已核实数字明细")
-        lines.append("")
-        lines.append("| ID | 行号 | 原文数字 | 指标 | 期间 | 来源类型 | 来源引用 |")
-        lines.append("|---|---|---|---|---|---|---|")
-        for m in sorted(audit.matches, key=lambda x: int(x.get("line") or 0)):
-            m_hint = str(m.get("hint") or "")
-            ref_cell = (
-                f"`{m.get('ref')}`（{m_hint}）"
-                if m_hint
-                else f"`{m.get('ref')}`"
-            )
-            lines.append(
-                f"| {m['id']} | L{m['line']} | `{m['raw']}` | {m.get('metric') or '—'} "
-                f"| {m.get('period') or '—'} | `{m.get('kind')}` | {ref_cell} |"
-            )
+        if total_hc > len(top_issues):
+            lines.append("")
+            lines.append(f"> 共 {total_hc} 条高置信问题，已按影响排序仅展示前 {len(top_issues)} 条。")
         lines.append("")
 
     cache_payload = {

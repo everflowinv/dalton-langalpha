@@ -16,6 +16,10 @@ from src.dalton.publish.numbers import (
     _PERIOD_TOKEN_RE,
     _PerShareUnit,
     extract_figures,
+    has_exempt_marker,
+    has_inline_model_cell_ref,
+    has_judgement_annotation,
+    is_non_evidence_key,
     normalize_period,
 )
 from src.dalton.settings import get_dalton_config
@@ -74,6 +78,22 @@ UNIT_BASE: dict[str, tuple[float, str]] = {
     "万元": (1e4, "CNY"),
     "百万元": (1e6, "CNY"),
     "亿元": (1e8, "CNY"),
+    "TWD": (1.0, "TWD"),
+    "TWD_mn": (1e6, "TWD"),
+    "TWD_100mn": (1e8, "TWD"),
+    "TWD_bn": (1e9, "TWD"),
+    "EUR": (1.0, "EUR"),
+    "EUR_mn": (1e6, "EUR"),
+    "EUR_100mn": (1e8, "EUR"),
+    "EUR_bn": (1e9, "EUR"),
+    "GBP": (1.0, "GBP"),
+    "GBP_mn": (1e6, "GBP"),
+    "GBP_100mn": (1e8, "GBP"),
+    "GBP_bn": (1e9, "GBP"),
+    "JPY": (1.0, "JPY"),
+    "JPY_mn": (1e6, "JPY"),
+    "JPY_100mn": (1e8, "JPY"),
+    "JPY_bn": (1e9, "JPY"),
     "unknown_mn": (1e6, "unknown_currency"),
     "unknown_100mn": (1e8, "unknown_currency"),
     "unknown_bn": (1e9, "unknown_currency"),
@@ -374,6 +394,354 @@ def canonical_metric_group(
     return m_low
 
 
+_YOY_QUAL_RE = re.compile(r"(?:同比|\byoy\b|年同比)", re.IGNORECASE)
+_QOQ_QUAL_RE = re.compile(r"(?:环比|\bqoq\b|季环比)", re.IGNORECASE)
+_DELTA_FLOW_RE = re.compile(
+    r"(?:增加额|净增|增量|减少额|差额|差值|变动额|收窄|走阔|高出|低于|高于|较.{0,12}(?:增加|减少|激增|高出|低于|变动|提升|下降)|\bdelta\b|\bincrease\b|\bdecrease\b)",
+    re.IGNORECASE,
+)
+_CUMULATIVE_METRIC_RE = re.compile(
+    r"(?:累计|前三季度|前九个月|前9个月|年初至今|\b9m\d{0,4}\b|\bytd\b|cumulative)",
+    re.IGNORECASE,
+)
+_BROKER_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("goldman sachs", "goldman"),
+    ("goldman", "goldman"),
+    ("高盛", "goldman"),
+    ("morgan stanley", "morgan_stanley"),
+    ("摩根士丹利", "morgan_stanley"),
+    ("大摩", "morgan_stanley"),
+    ("j.p. morgan", "jpm"),
+    ("jp morgan", "jpm"),
+    ("jpmorgan", "jpm"),
+    ("摩根大通", "jpm"),
+    ("jpm", "jpm"),
+    ("bank of america", "bofa"),
+    ("bofa", "bofa"),
+    ("美银", "bofa"),
+    ("citigroup", "citi"),
+    ("citi", "citi"),
+    ("花旗", "citi"),
+    ("cicc", "cicc"),
+    ("中金", "cicc"),
+    ("华泰", "huatai"),
+    ("ubs", "ubs"),
+    ("瑞银", "ubs"),
+    ("nomura", "nomura"),
+    ("野村", "nomura"),
+    ("hsbc", "hsbc"),
+    ("汇丰", "hsbc"),
+    ("bernstein", "bernstein"),
+    ("wedbush", "wedbush"),
+    ("wells fargo", "wells_fargo"),
+    ("国泰海通", "gtht"),
+    ("中银国际", "boci"),
+    ("国海", "guohai"),
+    ("华福", "huafu"),
+    ("中信", "citic"),
+    ("cantor", "cantor"),
+    ("barclays", "barclays"),
+    ("jefferies", "jefferies"),
+    ("deutsche bank", "db"),
+    ("visible alpha", "visible_alpha"),
+    ("bloomberg", "bloomberg"),
+    ("彭博", "bloomberg"),
+    ("yahoo", "yahoo"),
+    ("factset", "factset"),
+    ("tmt breakout", "tmtb"),
+    ("tmtb", "tmtb"),
+)
+_STAT_QUAL_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("历史均值", "mean"),
+    ("均值", "mean"),
+    ("平均", "mean"),
+    ("中位数", "median"),
+    ("中值", "median"),
+    ("上限", "upper"),
+    ("下限", "lower"),
+    ("上沿", "upper"),
+    ("下沿", "lower"),
+    ("高点", "high"),
+    ("低点", "low"),
+    ("峰值", "high"),
+    ("单均", "per_unit"),
+    ("应计", "accrued"),
+    ("现金资本开支", "cash_capex"),
+    ("现金", "cash_basis"),
+)
+
+
+def _extract_broker_qualifier(text: str) -> str:
+    low = " ".join((text or "").lower().split())
+    if not low:
+        return ""
+    for phrase, canon in _BROKER_PATTERNS:
+        if phrase[0].isascii():
+            if re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", low):
+                return canon
+        elif phrase in low:
+            return canon
+    return ""
+
+
+def _extract_stat_qualifier(text: str) -> str:
+    low = " ".join((text or "").lower().split())
+    if not low:
+        return ""
+    for phrase, canon in _STAT_QUAL_PATTERNS:
+        if phrase in low:
+            return canon
+    return ""
+
+
+_GENERIC_SUBJECT_STRIP_WORDS = (
+    "营业收入",
+    "总营收",
+    "总收入",
+    "合并收入",
+    "合并总营收",
+    "净收入",
+    "收入",
+    "营收",
+    "营业利润率",
+    "经营利润率",
+    "运营利润率",
+    "毛利率",
+    "净利率",
+    "利润率",
+    "营业利润",
+    "经营利润",
+    "运营利润",
+    "归母净利润",
+    "净利润",
+    "净亏损",
+    "利润",
+    "毛利",
+    "自由现金流",
+    "经营活动现金流",
+    "现金流",
+    "资本开支",
+    "资本支出",
+    "每股收益",
+    "每ads收益",
+    "稀释每股收益",
+    "摊薄每股收益",
+    "市盈率",
+    "市销率",
+    "市净率",
+    "目标价",
+    "估值倍数",
+    "当季",
+    "单季",
+    "本季",
+    "本期",
+    "实际",
+    "合并",
+    "集团",
+    "公司",
+    "全公司",
+    "总计",
+    "合计",
+    "同比",
+    "环比",
+    "增速",
+    "增长",
+    "下降",
+    "下滑",
+    "占比",
+    "比重",
+    "比例",
+    "经调整",
+    "调整后",
+    "非通用会计准则",
+    "通用会计准则",
+    "一致预期",
+    "市场预期",
+    "指引",
+    "中点",
+    "美元",
+    "港元",
+    "人民币",
+    "亿元",
+    "百万元",
+    "万元",
+    "新台币",
+    "分部",
+    "业务",
+    "亏损",
+    "盈利",
+    "净流出",
+    "流出",
+    "流入",
+    "付款",
+    "我们给予",
+    "本方给予",
+    "给予",
+    "我们",
+    "维持",
+    "预计",
+    "预测",
+    "实现",
+    "录得",
+    "达到",
+    "截至期末",
+    "截至",
+    "期末",
+    "目前",
+    "当前",
+    "本次",
+    "本轮",
+)
+_GENERIC_SUBJECT_ASCII_STOP = frozenset(
+    {
+        "gaap",
+        "non",
+        "ifrs",
+        "adj",
+        "adjusted",
+        "ebit",
+        "ebita",
+        "ebitda",
+        "eps",
+        "fcf",
+        "capex",
+        "rev",
+        "revenue",
+        "revenues",
+        "income",
+        "profit",
+        "loss",
+        "margin",
+        "growth",
+        "yoy",
+        "qoq",
+        "total",
+        "net",
+        "gross",
+        "operating",
+        "diluted",
+        "basic",
+        "actual",
+        "guidance",
+        "consensus",
+        "street",
+        "est",
+        "estimate",
+        "usd",
+        "cny",
+        "rmb",
+        "hkd",
+        "twd",
+        "mn",
+        "bn",
+        "pct",
+        "bps",
+        "bp",
+        "pe",
+        "ps",
+        "pb",
+        "ev",
+        "ntm",
+        "ltm",
+        "ttm",
+        "fy",
+        "ads",
+        "share",
+        "per",
+        "vs",
+        "cc",
+        "fx",
+        "fxn",
+        "group",
+        "company",
+        "consolidated",
+        "segment",
+        "was",
+        "were",
+        "is",
+        "are",
+        "be",
+        "been",
+        "reached",
+        "reach",
+        "hit",
+        "grew",
+        "grow",
+        "rose",
+        "rise",
+        "fell",
+        "fall",
+        "declined",
+        "increased",
+        "decreased",
+        "totaled",
+        "totalled",
+        "reported",
+        "recorded",
+        "posted",
+        "delivered",
+        "achieved",
+        "stood",
+        "came",
+        "at",
+        "of",
+        "in",
+        "to",
+        "by",
+        "for",
+        "from",
+        "the",
+        "our",
+        "its",
+        "their",
+        "this",
+        "that",
+        "these",
+        "those",
+        "such",
+        "each",
+        "all",
+        "both",
+        "any",
+        "some",
+        "full",
+        "year",
+        "quarter",
+        "annual",
+        "quarterly",
+        "and",
+        "or",
+        "with",
+        "about",
+        "around",
+        "approximately",
+        "approx",
+        "up",
+        "down",
+        "over",
+        "under",
+        "above",
+        "below",
+    }
+)
+
+
+def _extract_subject_residual_tokens(metric: str) -> set[str]:
+    """Extract residual entity/segment/product/line-item tokens after stripping generic metric & period words."""
+    s = " ".join((metric or "").lower().split())
+    if not s:
+        return set()
+    s = _PERIOD_TOKEN_RE.sub(" ", s)
+    for w in sorted(_GENERIC_SUBJECT_STRIP_WORDS, key=len, reverse=True):
+        s = s.replace(w, " ")
+    tokens: set[str] = set()
+    for tok in re.findall(r"[a-z]{2,}[a-z0-9]*|[\u4e00-\u9fff]{2,}", s):
+        if tok in _GENERIC_SUBJECT_ASCII_STOP or tok in _METRIC_OVERLAP_STOPWORDS:
+            continue
+        tokens.add(tok)
+    return tokens
+
+
 def metrics_match(
     m1: str, m2: str, aliases: dict[str, list[str]] | None = None
 ) -> bool:
@@ -390,6 +758,20 @@ def metrics_match(
     has_growth_1 = any(w in s1 for w in _GROWTH_WORDS)
     has_growth_2 = any(w in s2 for w in _GROWTH_WORDS)
     if has_growth_1 != has_growth_2:
+        return False
+
+    # Never cross-match YoY vs QoQ growth rates
+    yoy1, qoq1 = bool(_YOY_QUAL_RE.search(s1)), bool(_QOQ_QUAL_RE.search(s1))
+    yoy2, qoq2 = bool(_YOY_QUAL_RE.search(s2)), bool(_QOQ_QUAL_RE.search(s2))
+    if (yoy1 and qoq2 and not qoq1) or (qoq1 and yoy2 and not yoy1):
+        return False
+
+    # Never cross-match cumulative (9M / YTD / 累计) vs single-period metrics
+    if bool(_CUMULATIVE_METRIC_RE.search(s1)) != bool(_CUMULATIVE_METRIC_RE.search(s2)):
+        return False
+
+    # Never cross-match a delta/flow change (增加额 / 净增 / 差额 / 高出) against a balance/level
+    if bool(_DELTA_FLOW_RE.search(s1)) != bool(_DELTA_FLOW_RE.search(s2)):
         return False
 
     has_margin_1 = any(w in s1 for w in _MARGIN_WORDS)
@@ -431,6 +813,12 @@ def metrics_match(
     if (has_guid_1 and has_cons_2 and not has_cons_1) or (
         has_guid_2 and has_cons_1 and not has_cons_2
     ):
+        return False
+
+    # Broker qualifier mismatch (e.g. BofA vs Citi or Goldman vs Morgan Stanley)
+    br1 = _extract_broker_qualifier(s1)
+    br2 = _extract_broker_qualifier(s2)
+    if br1 and br2 and br1 != br2:
         return False
 
     # Segment qualifier mismatch (both identified and different -> distinct metrics)
@@ -623,9 +1011,12 @@ def values_within_tolerance(
     stored_as_ratio: bool = False,
     pct_from_number_format: bool = False,
     src_currency: str | None = None,
+    src_range: tuple[float, float] | None = None,
 ) -> tuple[bool, bool, float]:
-    """Compare ``fig`` against ``(src_value, src_unit, src_scale)``.
+    """Compare ``fig`` against ``(src_value, src_unit, src_scale)`` (or optional ``src_range``).
 
+    Supports range containment (``range_low..range_high`` vs midpoint or overlapping range)
+    and negative-direction wording (e.g. ``净流出 344.72`` / ``同比下降 37.8%`` vs ``-344.72`` / ``-37.8%``).
     Returns ``(matched, is_unit_mismatch, relative_or_abs_diff)``.
     """
     is_pct_ratio = (
@@ -661,10 +1052,45 @@ def values_within_tolerance(
     dims_compatible = _are_dimensions_compatible(
         fig, fig_base, fig_dim, eff_src_unit, eff_src_scale, src_base, src_dim
     )
+    loc = fig.location or {}
+    allow_sign_flip = bool(loc.get("negative_wording"))
+    fig_lo = loc.get("range_low")
+    fig_hi = loc.get("range_high")
 
     if dims_compatible:
+        if fig_lo is not None and fig_hi is not None:
+            lo_base, _ = _to_base(float(fig_lo), fig.unit, fig.scale, fig.currency)
+            hi_base, _ = _to_base(float(fig_hi), fig.unit, fig.scale, fig.currency)
+            if lo_base > hi_base:
+                lo_base, hi_base = hi_base, lo_base
+            if src_range is not None:
+                s_lo_val = src_range[0] * 100.0 if is_pct_ratio else src_range[0]
+                s_hi_val = src_range[1] * 100.0 if is_pct_ratio else src_range[1]
+                s_lo_base, _ = _to_base(s_lo_val, eff_src_unit, eff_src_scale, eff_src_currency)
+                s_hi_base, _ = _to_base(s_hi_val, eff_src_unit, eff_src_scale, eff_src_currency)
+                if s_lo_base > s_hi_base:
+                    s_lo_base, s_hi_base = s_hi_base, s_lo_base
+                if lo_base - tol_base * 1.0001 <= s_hi_base and s_lo_base <= hi_base + tol_base * 1.0001:
+                    return True, False, 0.0
+            if lo_base - tol_base * 1.0001 <= src_base <= hi_base + tol_base * 1.0001:
+                return True, False, 0.0
+            if allow_sign_flip and (-hi_base - tol_base * 1.0001 <= src_base <= -lo_base + tol_base * 1.0001):
+                return True, False, 0.0
+        elif src_range is not None:
+            s_lo_val = src_range[0] * 100.0 if is_pct_ratio else src_range[0]
+            s_hi_val = src_range[1] * 100.0 if is_pct_ratio else src_range[1]
+            s_lo_base, _ = _to_base(s_lo_val, eff_src_unit, eff_src_scale, eff_src_currency)
+            s_hi_base, _ = _to_base(s_hi_val, eff_src_unit, eff_src_scale, eff_src_currency)
+            if s_lo_base > s_hi_base:
+                s_lo_base, s_hi_base = s_hi_base, s_lo_base
+            if s_lo_base - tol_base * 1.0001 <= fig_base <= s_hi_base + tol_base * 1.0001:
+                return True, False, 0.0
+            if allow_sign_flip and (s_lo_base - tol_base * 1.0001 <= -fig_base <= s_hi_base + tol_base * 1.0001):
+                return True, False, 0.0
         diff_base = abs(fig_base - src_base)
         if diff_base <= tol_base * 1.0001:
+            return True, False, 0.0
+        if allow_sign_flip and abs(-fig_base - src_base) <= tol_base * 1.0001:
             return True, False, 0.0
 
     # Chinese prose '翻倍' (2.0x) vs '+100%' (100 pct)
@@ -948,10 +1374,11 @@ def metrics_strictly_same(
     *,
     for_conflict: bool = False,
 ) -> bool:
-    """Strict same-metric check requiring both names to be present and agree on concept, basis, and segment.
+    """Strict same-metric check requiring both names to be present and agree on concept, basis, segment, broker, and subject.
 
-    When ``for_conflict=True``, guidance vs actual and consensus vs actual are also treated as
-    distinct items so they never produce false ``source_conflict`` findings.
+    When ``for_conflict=True``, guidance vs actual, consensus vs actual, broker vs consensus/actual,
+    statistical aggregates (mean/median/upper/lower/cash vs accrued), and distinct segment/entity subjects
+    are treated as distinct items so they never produce false ``source_conflict`` findings.
     """
     if not (m1 or "").strip() or not (m2 or "").strip():
         return False
@@ -964,12 +1391,33 @@ def metrics_strictly_same(
             return False
         if bool(_CONSENSUS_QUAL_RE.search(s1)) != bool(_CONSENSUS_QUAL_RE.search(s2)):
             return False
+        # Broker / party distinction (e.g. BofA vs median, Citi vs consensus, Goldman vs total)
+        br1 = _extract_broker_qualifier(s1)
+        br2 = _extract_broker_qualifier(s2)
+        if br1 != br2:
+            return False
+        # Statistical / basis qualifier distinction (e.g. mean vs current, cash capex vs accrued capex, per-unit vs total)
+        st1 = _extract_stat_qualifier(s1)
+        st2 = _extract_stat_qualifier(s2)
+        if st1 != st2:
+            return False
+        # Residual entity / segment / sub-line-item subject check
+        res1 = _extract_subject_residual_tokens(m1)
+        res2 = _extract_subject_residual_tokens(m2)
+        if res1 and res2:
+            if not (res1 & res2) and not any(
+                (t1 in t2 or t2 in t1) for t1 in res1 for t2 in res2
+            ):
+                return False
+        elif res1 or res2:
+            # One side names a specific segment/entity/product/line-item while the other is consolidated/generic
+            return False
     return True
 
 
 @dataclasses.dataclass(frozen=True)
 class _RawSourceItem:
-    """Normalized raw numeric item extracted from a cited source for derived-percentage verification."""
+    """Normalized raw numeric item extracted from a source or draft context for derived-formula verification."""
 
     value: float
     unit: str
@@ -979,11 +1427,25 @@ class _RawSourceItem:
     period: str
     source_id: str
     label: str = ""
+    decimals: int = 2
 
 
 _PCT_RANGE_RE = re.compile(
     r"(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*[-–~至]\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*"
     r"(千亿|百亿|百万|万亿|亿|万|billion|million|bn|mn|CNY_mn|CNY_100mn|CNY_bn|USD_mn|USD_bn|HKD_mn|HKD_bn|元|美元|港元)?",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_DERIVED_WORDING_RE = re.compile(
+    r"(?:本稿计算|本方计算|推算|倒推|隐含|测算|折合|按.*计算|由.*除以|由.*加回|由.*得出|若.{0,12}(?:扣减|扣除|剔除|加回)|占.*的\s*\d|贡献.*%|翻逾一倍|翻倍|翻番)",
+    re.IGNORECASE,
+)
+_DIFF_METRIC_WORDING_RE = re.compile(
+    r"(?:增加额|净增|减少额|差额|差值|高出|低于|高于|扣除.{0,18}后|转为|净现金|净债务|净负债|收窄|扩大|增量|合计|小计|之和|净流出|自由现金流)",
+    re.IGNORECASE,
+)
+_MULTIPLE_METRIC_WORDING_RE = re.compile(
+    r"(?:市盈率|市销率|市净率|倍数|对应|\bp/e\b|\bp/s\b|\bp/b\b|\bev/ebitda\b|\bev/sales\b|翻逾一倍|翻倍|翻番)",
     re.IGNORECASE,
 )
 
@@ -1003,23 +1465,371 @@ def _strip_pct_qualifiers(metric: str) -> str:
 
 
 def _classify_derived_pct_kind(fig: ExtractedFigure) -> str:
-    """Return ``'variance'``, ``'growth'``, ``'ratio'``, or ``''`` for a percentage figure."""
+    """Return ``'variance'``, ``'growth'``, ``'ratio'``, or ``''`` for a percentage/bp figure."""
     if fig.unit not in ("pct", "bp", "bps"):
         return ""
     m_low = (fig.metric or "").lower()
     s_low = str((fig.location or {}).get("sentence") or "").lower()
     combined = f"{m_low} {s_low}"
     if any(w in m_low for w in _VARIANCE_WORDS) or any(
-        w in s_low for w in ("较一致预期", "较市场预期", "较预期", "较指引", "预期差", "差异", "偏离", "超预期", "低于预期", "vs consensus")
+        w in s_low for w in ("较一致预期", "较市场预期", "较预期", "较指引", "预期差", "差异", "偏离", "超预期", "低于预期", "vs consensus", "vs 共识", "高出", "提升约")
     ):
         return "variance"
     if any(w in m_low for w in _GROWTH_WORDS) or any(
         w in combined for w in ("同比", "环比", "增速", "yoy", "qoq")
     ):
         return "growth"
-    if any(w in m_low for w in _MARGIN_WORDS) or _SHARE_METRIC_RE.search(m_low) or _SHARE_METRIC_RE.search(s_low):
+    if (
+        any(w in m_low for w in _MARGIN_WORDS)
+        or _SHARE_METRIC_RE.search(m_low)
+        or _SHARE_METRIC_RE.search(s_low)
+        or "贡献" in m_low
+        or "相当于" in m_low
+        or "\\ln(" in m_low
+    ):
+        return "ratio"
+    # Parenthetical share percentage like `+0.2096（38.1%）` or table-cell percentage share/margin
+    raw = fig.raw or ""
+    if fig.unit == "pct" and raw and (f"（{raw}）" in s_low or f"({raw})" in s_low):
+        return "ratio"
+    if fig.unit == "pct" and bool((fig.location or {}).get("table")) and 0.0 < fig.value < 100.0:
         return "ratio"
     return ""
+
+
+def _classify_derived_kind(fig: ExtractedFigure) -> str:
+    """Classify a figure into a derived-formula kind: ``variance``, ``growth``, ``ratio``, ``diff``, ``multiple``, or ``''``."""
+    pct_kind = _classify_derived_pct_kind(fig)
+    if pct_kind:
+        return pct_kind
+    m_low = (fig.metric or "").lower()
+    s_low = str((fig.location or {}).get("sentence") or "").lower()
+    if fig.unit == "x" or fig.raw in ("翻倍", "翻一番", "翻逾一倍"):
+        if _MULTIPLE_METRIC_WORDING_RE.search(m_low) or _MULTIPLE_METRIC_WORDING_RE.search(s_low):
+            return "multiple"
+    if fig.unit not in ("pct", "bp", "bps", "x"):
+        if (
+            _DIFF_METRIC_WORDING_RE.search(m_low)
+            or _EXPLICIT_DERIVED_WORDING_RE.search(m_low)
+            or (
+                _DIFF_METRIC_WORDING_RE.search(s_low)
+                and any(
+                    k in s_low
+                    for k in ("扣除", "高出", "低于", "增加", "减少", "收窄", "扩大", "差额", "合计", "转为", "=")
+                )
+            )
+        ):
+            return "diff"
+    return ""
+
+
+def _is_explicitly_derived_figure(fig: ExtractedFigure) -> bool:
+    """Return True when a figure is explicitly marked or clearly structured as a derived calculation."""
+    m = fig.metric or ""
+    s = str((fig.location or {}).get("sentence") or "")
+    if fig.label_hint == "derived":
+        return True
+    if _EXPLICIT_DERIVED_WORDING_RE.search(m):
+        return True
+    # Check local text around `fig.raw` inside sentence for explicit derived wording
+    pos = s.find(fig.raw) if fig.raw else -1
+    if pos >= 0:
+        local = s[max(0, pos - 24) : min(len(s), pos + len(fig.raw) + 24)]
+        if _EXPLICIT_DERIVED_WORDING_RE.search(local):
+            return True
+    if _classify_derived_pct_kind(fig) in ("variance", "ratio") and (
+        any(w in m.lower() for w in _VARIANCE_WORDS)
+        or bool(re.search(r"(?:占比|比重|占.{0,12}的|share of|proportion)", m, re.IGNORECASE))
+        or "贡献" in m
+        or "相当于" in m
+        or "\\ln(" in m
+    ):
+        return True
+    if _DELTA_FLOW_RE.search(m):
+        return True
+    return False
+
+
+def _has_explicit_derived_wording(fig: ExtractedFigure) -> bool:
+    """Return True only when the figure carries explicit derived wording ('推算'/'隐含'/'本稿计算' etc.)."""
+    m = fig.metric or ""
+    s = str((fig.location or {}).get("sentence") or "")
+    if fig.label_hint == "derived" or _EXPLICIT_DERIVED_WORDING_RE.search(m):
+        return True
+    pos = s.find(fig.raw) if fig.raw else -1
+    if pos >= 0:
+        local = s[max(0, pos - 24) : min(len(s), pos + len(fig.raw) + 24)]
+        if _EXPLICIT_DERIVED_WORDING_RE.search(local):
+            return True
+    return False
+
+
+def _dims_compatible_for_multiple(dim_a: str, dim_b: str) -> bool:
+    """Allow same-dimension ratios (e.g. EV/EBITDA) and price/EPS ratios (e.g. USD / USD_per_share)."""
+    if dim_a == dim_b and dim_a not in ("unknown_currency", "unknown_per_share", "pct", "x"):
+        return True
+    for cur in ("USD", "CNY", "HKD", "TWD", "EUR", "GBP", "JPY"):
+        if {dim_a, dim_b} == {cur, f"{cur}_per_share"}:
+            return True
+    if {dim_a, dim_b} <= {"count", "other"}:
+        return True
+    return False
+
+
+def _try_compute_derived_from_items(
+    fig: ExtractedFigure,
+    items: list[_RawSourceItem],
+    *,
+    metric_aliases: dict[str, list[str]] | None = None,
+    from_draft_context: bool = False,
+) -> tuple[bool, str, str]:
+    """Attempt to recompute a derived figure (variance / growth / ratio / diff / multiple) from component items.
+
+    Components may come from cited source(s) or from the same draft sentence / table row / table.
+    Tolerance follows the figure's displayed precision (plus conservative input-rounding propagation).
+    Returns ``(matched, ref, excerpt)``.
+    """
+    calc_kind = _classify_derived_kind(fig)
+    if not calc_kind or len(items) < 2:
+        return False, "", ""
+
+    fig_p = normalize_period(fig.period)
+    base_metric = _strip_pct_qualifiers(fig.metric)
+    base_group = _specific_text_metric_group(base_metric, metric_aliases) if base_metric else ""
+
+    # --- 1. Percentage & basis-point formulas (variance / growth / ratio) ---
+    if calc_kind in ("variance", "growth", "ratio") and fig.unit in ("pct", "bp", "bps"):
+        fig_pct_val = fig.value * 0.01 if fig.unit in ("bp", "bps") else fig.value
+        tol_pct = (
+            max(0.05, 0.5 * (10.0 ** (-fig.decimals)) * 0.01)
+            if fig.unit in ("bp", "bps")
+            else max(0.05, 0.5 * (10.0 ** (-fig.decimals)))
+        )
+
+        # Special bp variance: difference of two percentages (e.g. 42.27% - 34.2% = +807bp ~ 780-800bp)
+        if fig.unit in ("bp", "bps"):
+            pct_items = [it for it in items if it.unit in ("pct", "%", "％")]
+            loc = fig.location or {}
+            lo_bp = float(loc["range_low"]) if loc.get("range_low") is not None else fig.value
+            hi_bp = float(loc["range_high"]) if loc.get("range_high") is not None else fig.value
+            tol_bp = max(10.0 if (hi_bp - lo_bp) >= 10 else 1.5, 0.5 * (10.0 ** (-fig.decimals)))
+            for i in range(len(pct_items)):
+                for j in range(len(pct_items)):
+                    if i == j:
+                        continue
+                    diff_bp = (pct_items[i].value - pct_items[j].value) * 100.0
+                    if (lo_bp - tol_bp <= diff_bp <= hi_bp + tol_bp) or (
+                        lo_bp - tol_bp <= abs(diff_bp) <= hi_bp + tol_bp
+                    ):
+                        ref = (
+                            pct_items[i].source_id
+                            if pct_items[i].source_id == pct_items[j].source_id
+                            else f"{pct_items[i].source_id},{pct_items[j].source_id}"
+                        )
+                        return (
+                            True,
+                            ref,
+                            f"已核实（推算）：({pct_items[i].value}% - {pct_items[j].value}%) = {diff_bp:.0f}bp",
+                        )
+
+        converted: list[tuple[_RawSourceItem, float, str, str]] = []
+        for it in items:
+            if it.unit in ("pct", "%", "％", "bp", "bps", "x"):
+                continue
+            bval, bdim = _to_base(it.value, it.unit, it.scale, it.currency)
+            if bdim in ("unknown_currency", "unknown_per_share", "pct", "x"):
+                continue
+            it_p = normalize_period(it.period)
+            converted.append((it, bval, bdim, it_p))
+
+        if len(converted) < 2:
+            return False, "", ""
+
+        def _matches_base(it_metric: str) -> bool:
+            if not base_metric or from_draft_context:
+                return True
+            if not it_metric:
+                return False
+            stripped_it = _strip_pct_qualifiers(it_metric)
+            if not stripped_it:
+                return False
+            if base_group and _specific_text_metric_group(stripped_it, metric_aliases) == base_group:
+                return True
+            return metrics_match(base_metric, stripped_it, metric_aliases)
+
+        allow_unsigned_diff = calc_kind == "variance" and fig_pct_val > 0 and any(
+            w in f"{fig.metric} {(fig.location or {}).get('sentence', '')}".lower()
+            for w in ("差异", "偏离", "差幅", "variance", "diff", "gap", "高出", "低于", "超预期")
+        )
+        loc = fig.location or {}
+        has_range = loc.get("range_low") is not None and loc.get("range_high") is not None
+        lo_pct = (
+            float(loc["range_low"]) * (0.01 if fig.unit in ("bp", "bps") else 1.0)
+            if has_range
+            else fig_pct_val
+        )
+        hi_pct = (
+            float(loc["range_high"]) * (0.01 if fig.unit in ("bp", "bps") else 1.0)
+            if has_range
+            else fig_pct_val
+        )
+
+        def _pct_hits(calc_val: float, allow_abs: bool = False, extra_tol: float = 0.0) -> bool:
+            eff_tol = (tol_pct + extra_tol) * 1.0001
+            if lo_pct - eff_tol <= calc_val <= hi_pct + eff_tol:
+                return True
+            if allow_abs and (lo_pct - eff_tol <= abs(calc_val) <= hi_pct + eff_tol):
+                return True
+            return False
+
+        for i in range(len(converted)):
+            it_a, val_a, dim_a, p_a = converted[i]
+            for j in range(len(converted)):
+                if i == j:
+                    continue
+                it_b, val_b, dim_b, p_b = converted[j]
+                if dim_a != dim_b or val_b == 0:
+                    continue
+
+                if calc_kind == "variance":
+                    if fig_p and not from_draft_context:
+                        if (p_a and p_a != fig_p) or (p_b and p_b != fig_p):
+                            continue
+                    if base_metric and not (_matches_base(it_a.metric) and _matches_base(it_b.metric)):
+                        continue
+                    if abs(val_a - val_b) == 0 and abs(fig_pct_val) > tol_pct:
+                        continue
+                    signed_pct = ((val_a - val_b) / abs(val_b)) * 100.0
+                    if _pct_hits(signed_pct, allow_abs=allow_unsigned_diff):
+                        ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
+                        return (
+                            True,
+                            ref,
+                            f"已核实（推算）：({it_a.value} {it_a.unit} - {it_b.value} {it_b.unit}) / {it_b.value} {it_b.unit} = {signed_pct:.2f}%",
+                        )
+
+                elif calc_kind == "growth":
+                    if not from_draft_context:
+                        if not p_a or not p_b or p_a == p_b:
+                            continue
+                        if fig_p and p_a != fig_p:
+                            continue
+                        if base_metric and not (_matches_base(it_a.metric) and _matches_base(it_b.metric)):
+                            continue
+                    growth_pct = ((val_a - val_b) / abs(val_b)) * 100.0
+                    # Input rounding propagation (e.g. 20.9 / 25.8 - 1 = -18.99% vs -19.3% from unrounded)
+                    in_tol = 0.0
+                    if from_draft_context and min(it_a.decimals, it_b.decimals) <= 1 and abs(it_b.value) > 0:
+                        in_tol = min(0.5, (0.5 * (10.0 ** (-min(it_a.decimals, it_b.decimals))) / abs(it_b.value)) * 200.0)
+                    if _pct_hits(growth_pct, allow_abs=bool(loc.get("negative_wording")), extra_tol=in_tol):
+                        ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
+                        return (
+                            True,
+                            ref,
+                            f"已核实（推算）：({it_a.value} / {it_b.value} - 1) = {growth_pct:.2f}%",
+                        )
+
+                elif calc_kind == "ratio":
+                    if not from_draft_context:
+                        if fig_p:
+                            if (p_a and p_a != fig_p) or (p_b and p_b != fig_p):
+                                continue
+                        elif p_a and p_b and p_a != p_b:
+                            continue
+                    if val_b == 0:
+                        continue
+                    if not from_draft_context:
+                        den_group = _specific_text_metric_group(it_b.metric, metric_aliases) if it_b.metric else ""
+                        if base_metric and not _matches_base(it_a.metric) and den_group != "revenue":
+                            continue
+                    ratio_pct = (val_a / val_b) * 100.0
+                    if _pct_hits(ratio_pct):
+                        ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
+                        return (
+                            True,
+                            ref,
+                            f"已核实（推算）：{it_a.value} {it_a.unit} / {it_b.value} {it_b.unit} = {ratio_pct:.2f}%",
+                        )
+        return False, "", ""
+
+    # --- 2. Difference / Sum formula (a - b, b - a, a + b, -a - b) ---
+    if calc_kind == "diff":
+        fig_base, fig_dim = _to_base(fig.value, fig.unit, fig.scale, fig.currency)
+        if fig_dim in ("unknown_currency", "unknown_per_share", "pct", "x"):
+            return False, "", ""
+        ulp_half = 0.5 * (10.0 ** (-fig.decimals))
+        fig_eff_scale = fig.scale if fig.scale > 1.0 else UNIT_BASE.get(fig.unit, (1.0, ""))[0]
+        tol_base = ulp_half * fig_eff_scale
+        allow_neg = bool((fig.location or {}).get("negative_wording"))
+
+        converted_d: list[tuple[_RawSourceItem, float, str, float]] = []
+        for it in items:
+            if it.unit in ("pct", "%", "％", "bp", "bps", "x"):
+                continue
+            bval, bdim = _to_base(it.value, it.unit, it.scale, it.currency)
+            if bdim != fig_dim:
+                continue
+            it_scale = it.scale if it.scale > 1.0 else UNIT_BASE.get(it.unit, (1.0, ""))[0]
+            it_ulp = 0.5 * (10.0 ** (-it.decimals)) * it_scale
+            converted_d.append((it, bval, bdim, it_ulp))
+
+        for i in range(len(converted_d)):
+            it_a, val_a, _da, ulp_a = converted_d[i]
+            for j in range(i + 1, len(converted_d)):
+                it_b, val_b, _db, ulp_b = converted_d[j]
+                # Propagated display-precision tolerance from both inputs, conservatively capped
+                prop_tol = max(tol_base, min(ulp_a + ulp_b, max(tol_base * 10.0, abs(fig_base) * 0.015)))
+                for expr_lbl, calc_v in (
+                    (f"{it_a.value} - {it_b.value}", val_a - val_b),
+                    (f"{it_b.value} - {it_a.value}", val_b - val_a),
+                    (f"{it_a.value} + {it_b.value}", val_a + val_b),
+                    (f"-{it_a.value} - {it_b.value}", -val_a - val_b),
+                ):
+                    if abs(fig_base - calc_v) <= prop_tol * 1.0001 or (
+                        allow_neg and abs(-fig_base - calc_v) <= prop_tol * 1.0001
+                    ):
+                        ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
+                        return (
+                            True,
+                            ref,
+                            f"已核实（推算）：{expr_lbl}",
+                        )
+        return False, "", ""
+
+    # --- 3. Multiple / Ratio formula (x = a / b, e.g. P/E = Price / EPS) ---
+    if calc_kind == "multiple":
+        converted_m: list[tuple[_RawSourceItem, float, str]] = []
+        for it in items:
+            if it.unit in ("pct", "%", "％", "bp", "bps", "x"):
+                continue
+            bval, bdim = _to_base(it.value, it.unit, it.scale, it.currency)
+            if bdim in ("unknown_currency", "unknown_per_share", "pct", "x") or bval == 0:
+                continue
+            converted_m.append((it, bval, bdim))
+
+        for i in range(len(converted_m)):
+            it_a, val_a, dim_a = converted_m[i]
+            for j in range(len(converted_m)):
+                if i == j:
+                    continue
+                it_b, val_b, dim_b = converted_m[j]
+                if val_b == 0 or not _dims_compatible_for_multiple(dim_a, dim_b):
+                    continue
+                calc_x = val_a / val_b
+                if fig.raw == "翻逾一倍" and calc_x >= 2.0:
+                    ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
+                    return True, ref, f"已核实（推算）：{it_a.value} / {it_b.value} = {calc_x:.2f}x（翻逾一倍）"
+                ok_x, _, _ = values_within_tolerance(fig, calc_x, "x")
+                if ok_x:
+                    ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
+                    return (
+                        True,
+                        ref,
+                        f"已核实（推算）：{it_a.value} / {it_b.value} = {calc_x:.2f}x",
+                    )
+        return False, "", ""
+
+    return False, "", ""
 
 
 def _try_compute_derived_pct_from_items(
@@ -1028,121 +1838,8 @@ def _try_compute_derived_pct_from_items(
     *,
     metric_aliases: dict[str, list[str]] | None = None,
 ) -> tuple[bool, str, str]:
-    """Attempt to recompute a percentage figure (variance/growth/share/margin) from raw source items.
-
-    Returns ``(matched, ref, excerpt)``. Only compares compatible dimensions and matching base metrics/periods.
-    """
-    calc_kind = _classify_derived_pct_kind(fig)
-    if not calc_kind or len(items) < 2:
-        return False, "", ""
-
-    fig_p = normalize_period(fig.period)
-    base_metric = _strip_pct_qualifiers(fig.metric)
-    base_group = _specific_text_metric_group(base_metric, metric_aliases) if base_metric else ""
-    fig_pct_val = fig.value * 0.01 if fig.unit in ("bp", "bps") else fig.value
-    tol_pct = (
-        max(0.005, 0.5 * (10.0 ** (-fig.decimals)) * 0.01)
-        if fig.unit in ("bp", "bps")
-        else max(0.05, 0.5 * (10.0 ** (-fig.decimals)))
-    )
-
-    # Convert each raw item to its base monetary/count value
-    converted: list[tuple[_RawSourceItem, float, str, str]] = []
-    for it in items:
-        if it.unit in ("pct", "%", "bp", "bps", "x"):
-            continue
-        bval, bdim = _to_base(it.value, it.unit, it.scale, it.currency)
-        if bdim in ("unknown_currency", "unknown_per_share", "pct", "x"):
-            continue
-        it_p = normalize_period(it.period)
-        converted.append((it, bval, bdim, it_p))
-
-    if len(converted) < 2:
-        return False, "", ""
-
-    def _matches_base(it_metric: str) -> bool:
-        if not base_metric:
-            return True
-        if not it_metric:
-            return False
-        stripped_it = _strip_pct_qualifiers(it_metric)
-        if not stripped_it:
-            return False
-        if base_group and _specific_text_metric_group(stripped_it, metric_aliases) == base_group:
-            return True
-        return metrics_match(base_metric, stripped_it, metric_aliases)
-
-    allow_unsigned_diff = calc_kind == "variance" and fig_pct_val > 0 and any(
-        w in f"{fig.metric} {(fig.location or {}).get('sentence', '')}".lower()
-        for w in ("差异", "偏离", "差幅", "variance", "diff", "gap")
-    )
-
-    for i in range(len(converted)):
-        it_a, val_a, dim_a, p_a = converted[i]
-        for j in range(len(converted)):
-            if i == j:
-                continue
-            it_b, val_b, dim_b, p_b = converted[j]
-            if dim_a != dim_b or val_b == 0:
-                continue
-
-            if calc_kind == "variance":
-                if fig_p:
-                    if (p_a and p_a != fig_p) or (p_b and p_b != fig_p):
-                        continue
-                if base_metric and not (_matches_base(it_a.metric) and _matches_base(it_b.metric)):
-                    continue
-                if abs(val_a - val_b) == 0 and abs(fig_pct_val) > tol_pct:
-                    continue
-                signed_pct = ((val_a - val_b) / abs(val_b)) * 100.0
-                if abs(fig_pct_val - signed_pct) <= tol_pct * 1.0001 or (
-                    allow_unsigned_diff and abs(fig_pct_val - abs(signed_pct)) <= tol_pct * 1.0001
-                ):
-                    ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
-                    return (
-                        True,
-                        ref,
-                        f"由来源原始值计算验证：({it_a.value} {it_a.unit} - {it_b.value} {it_b.unit}) / {it_b.value} {it_b.unit} = {signed_pct:.2f}%",
-                    )
-
-            elif calc_kind == "growth":
-                if not p_a or not p_b or p_a == p_b:
-                    continue
-                if fig_p and p_a != fig_p:
-                    continue
-                if base_metric and not (_matches_base(it_a.metric) and _matches_base(it_b.metric)):
-                    continue
-                growth_pct = ((val_a - val_b) / abs(val_b)) * 100.0
-                if abs(fig_pct_val - growth_pct) <= tol_pct * 1.0001:
-                    ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
-                    return (
-                        True,
-                        ref,
-                        f"由来源原始值计算增速：({p_a} {it_a.value} {it_a.unit} / {p_b} {it_b.value} {it_b.unit} - 1) = {growth_pct:.2f}%",
-                    )
-
-            elif calc_kind == "ratio":
-                if fig_p:
-                    if (p_a and p_a != fig_p) or (p_b and p_b != fig_p):
-                        continue
-                elif p_a and p_b and p_a != p_b:
-                    continue
-                if val_b <= 0:
-                    continue
-                # Require numerator to match base metric or denominator to be revenue/total
-                den_group = _specific_text_metric_group(it_b.metric, metric_aliases) if it_b.metric else ""
-                if base_metric and not _matches_base(it_a.metric) and den_group != "revenue":
-                    continue
-                ratio_pct = (val_a / val_b) * 100.0
-                if abs(fig_pct_val - ratio_pct) <= tol_pct * 1.0001:
-                    ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
-                    return (
-                        True,
-                        ref,
-                        f"由来源原始值计算比率：{it_a.value} {it_a.unit} / {it_b.value} {it_b.unit} = {ratio_pct:.2f}%",
-                    )
-
-    return False, "", ""
+    """Backward-compatible entry point delegating to ``_try_compute_derived_from_items``."""
+    return _try_compute_derived_from_items(fig, items, metric_aliases=metric_aliases)
 
 
 def _inspect_text_source(
@@ -1165,6 +1862,11 @@ def _inspect_text_source(
     src_figures = cache.figures(body)
     fig_p = normalize_period(fig.period)
     all_body_periods = cache.periods(body)
+    body_currency = _infer_currency_from_text(body)
+    fig_base_top, fig_dim_top = _to_base(fig.value, fig.unit, fig.scale, fig.currency)
+    fig_ulp_top = 0.5 * (10.0 ** (-fig.decimals))
+    fig_eff_scale_top = fig.scale if fig.scale > 1.0 else UNIT_BASE.get(fig.unit, (1.0, ""))[0]
+    fig_tol_base_top = fig_ulp_top * fig_eff_scale_top
 
     # First pass: check if any figure in the text source matches both value and compatible metric/period
     for sf in src_figures:
@@ -1183,15 +1885,32 @@ def _inspect_text_source(
                 continue
             if not sf_p and all_body_periods and fig_p not in all_body_periods:
                 continue
-        ok_val, _, _ = values_within_tolerance(
-            fig, sf.value, sf.unit, sf.scale, src_currency=sf.currency
+        sf_loc = sf.location or {}
+        sf_range = (
+            (float(sf_loc["range_low"]), float(sf_loc["range_high"]))
+            if sf_loc.get("range_low") is not None and sf_loc.get("range_high") is not None
+            else None
         )
+        ok_val, _, _ = values_within_tolerance(
+            fig, sf.value, sf.unit, sf.scale, src_currency=sf.currency, src_range=sf_range
+        )
+        if not ok_val and (
+            sf.unit == "other"
+            and sf.scale == 1.0
+            and abs(sf.value) >= 1e5
+            and fig.currency is not None
+            and fig_dim_top in ("CNY", "USD", "HKD", "TWD", "EUR", "GBP", "JPY")
+            and (body_currency is None or body_currency == fig.currency)
+            and abs(fig_base_top - sf.value) <= fig_tol_base_top * 1.0001
+        ):
+            # Raw unscaled financial-statement number (e.g. 9,545,499,792.61 vs 9,545.50 CNY_mn)
+            ok_val = True
         if ok_val:
             excerpt = str(sf.location.get("sentence") or body[:160]).strip()
             return True, excerpt[:200], None, "", []
 
-    # Derived percentage pass: if fig is a variance/growth/ratio pct, check if computable from raw figures in body
-    if fig.unit in ("pct", "bp", "bps"):
+    # Derived formula pass: check if variance/growth/ratio/diff/multiple is computable from raw figures in body
+    if _classify_derived_kind(fig):
         raw_items = [
             _RawSourceItem(
                 value=sf.value,
@@ -1201,11 +1920,12 @@ def _inspect_text_source(
                 metric=sf.metric,
                 period=sf.period or (next(iter(all_body_periods)) if len(all_body_periods) == 1 else ""),
                 source_id=source_id,
+                decimals=sf.decimals,
             )
             for sf in src_figures
             if not sf.exempt
         ]
-        d_ok, _d_ref, d_excerpt = _try_compute_derived_pct_from_items(
+        d_ok, _d_ref, d_excerpt = _try_compute_derived_from_items(
             fig, raw_items, metric_aliases=metric_aliases
         )
         if d_ok:
@@ -1950,15 +2670,42 @@ _CONSENSUS_METRIC_HINTS = (
     "券商",
     "分析师",
 )
+_PEER_OR_SPOT_PRICE_HINTS = (
+    "同业对比",
+    "同业",
+    "可比",
+    "收盘",
+    "现价",
+    "股价",
+    "最新收盘价",
+    "peer",
+    "comps",
+)
 
 
 def _RequiresModelCellOnly(fig: ExtractedFigure) -> bool:
-    """House target price, IRR, and 3-scenario returns must point to a model cell (PK.9)."""
+    """House target price, IRR, and 3-scenario returns must point to a model cell (PK.9).
+
+    Does NOT apply to consensus/broker target prices, peer comparison rows, or market closing prices.
+    """
     if (fig.label_hint or "").strip().lower() == "consensus":
         return False
     low = (fig.metric or "").lower()
-    if any(h in low for h in _CONSENSUS_METRIC_HINTS):
+    row_low = str((fig.location or {}).get("row") or "").lower()
+    sent_low = str((fig.location or {}).get("sentence") or "").lower()
+    if any(h in low or h in row_low for h in _CONSENSUS_METRIC_HINTS):
         return False
+    # Broker target prices (e.g. 高盛目标价 116 港元, Citi 目标价 500 美元) are external facts, not house model cells
+    if _extract_broker_qualifier(low) or _extract_broker_qualifier(row_low):
+        return False
+    # Peer comparison rows or spot/closing prices in a "评级与目标价" column (e.g. 同业对比：华住 11-10 收盘 50.65 美元)
+    if any(h in low or h in row_low for h in _PEER_OR_SPOT_PRICE_HINTS):
+        return False
+    raw_pos = sent_low.find((fig.raw or "").lower()) if fig.raw else -1
+    if raw_pos >= 0:
+        local_ctx = sent_low[max(0, raw_pos - 16) : min(len(sent_low), raw_pos + len(fig.raw) + 16)]
+        if any(w in local_ctx for w in ("收盘", "现价", "股价", "最新价")):
+            return False
     g = canonical_metric_group(fig.metric)
     return g in ("target_price", "irr") or any(
         _alias_in_metric(k, low)
@@ -1966,94 +2713,340 @@ def _RequiresModelCellOnly(fig: ExtractedFigure) -> bool:
     )
 
 
-def apply_derived_figure_matching(outcomes: list[MatchOutcome]) -> list[MatchOutcome]:
-    """Order 5: Match derived figures (rates, margins, multiples) recomputable from two already-verified figures (P0I §1.2, L34).
+_AUTHOR_JUDGEMENT_METRIC_RE = re.compile(
+    r"(?:"
+    r"\bwacc\b|加权平均资本成本|资本成本|折现率|贴现率|永续增长|永续增速|"
+    r"目标倍数|退出倍数|基准倍数|假设倍数|p/e\s*假设|情景.*(?:p/e|倍数|上行|下行|目标价|收益|概率)|"
+    r"(?:base|bull|bear)\s*(?:情景|case)?.*(?:p/e|倍数|假设|上行|下行|占比)|"
+    r"[\(（]\s*(?:base|bull|bear)\s*[\)）]|"
+    r"改判阈值|行动上限|立即行动上限|阈值|门槛|观察区间|理想买点|"
+    r"所需.*概率|乐观概率|悲观概率|基准权重|测试权重|胜率|"
+    r"本方(?:预测|模型|假设|估计|悲观|乐观|基准|eps|扣非|归母|目标)|"
+    r"我方(?:预测|前瞻|假设|模型)|"
+    r"模型取|模型推导|模型测算|模型敏感度|模型输出|"
+    r"\bp\s*值\b|\bp[\-\s]?value\b|截距|对数分解|未四舍五入"
+    r")",
+    re.IGNORECASE,
+)
+_AUTHOR_JUDGEMENT_SENTENCE_RE = re.compile(
+    r"(?:"
+    r"什么情况下改判|待\s*pm\s*确认的假设|本方假设|为模型推导|按.*保守折扣评估|"
+    r"资本成本\s*\d|永续增长\s*\d|立即行动上限|基准情景权重取|权重取\s*\d+%?\s*时|"
+    r"(?:bull|bear|base)\s*情景（|宽区间（\d+[-–]\d+）会把|"
+    r"我们\s*\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?\s*元|"
+    r"Y\s*=\s*[-+]?\d|多元拆解|回归方程|\(n\s*=\s*\d+\)"
+    r")",
+    re.IGNORECASE,
+)
+_SCENARIO_ROW_RE = re.compile(r"^(?:base|bull|bear|乐观|悲观|基准|现金流折现|dcf)(?:[（(].*)?$", re.IGNORECASE)
 
-    Only figures verified via Order 0–3 footnotes or Step D (`audit.judge` + code anchoring) may serve as inputs.
+
+def _has_author_annotation(fig: ExtractedFigure) -> bool:
+    """Return True if ``fig`` carries an explicit judgement/assumption/model-derived tag or inline model cell ref."""
+    sent = str((fig.location or {}).get("sentence") or "")
+    metric = fig.metric or ""
+    if has_exempt_marker(sent) or has_judgement_annotation(sent) or has_judgement_annotation(metric):
+        return True
+    if has_inline_model_cell_ref(sent):
+        return True
+    # Explicit parenthetical `(推算，假设...)` or `(2028 年数字取本方模型...)` around the figure
+    if fig.raw and fig.raw in sent:
+        pos = sent.find(fig.raw)
+        local = sent[max(0, pos - 28) : min(len(sent), pos + len(fig.raw) + 40)]
+        if re.search(r"[（(\[]\s*(?:[^）)\]]*(?:假设|估计|推算|本方模型|模型推导|judgement|assumption|model-derived)[^）)\]]*)[）)\]]", local, re.IGNORECASE):
+            return True
+    return False
+
+
+def _is_author_judgement_or_model_output(fig: ExtractedFigure) -> bool:
+    """Return True when ``fig`` represents an author valuation assumption, threshold, own forecast, or model/regression output."""
+    metric = fig.metric or ""
+    row = str((fig.location or {}).get("row") or "").strip()
+    col = str((fig.location or {}).get("col") or "").strip()
+    sent = str((fig.location or {}).get("sentence") or "")
+    if _AUTHOR_JUDGEMENT_METRIC_RE.search(metric):
+        return True
+    if row and _SCENARIO_ROW_RE.match(row):
+        return True
+    if col and _AUTHOR_JUDGEMENT_METRIC_RE.search(col):
+        return True
+    # Narrow sentence check: only when sentence itself states a judgement/threshold/own-estimate rule
+    if _AUTHOR_JUDGEMENT_SENTENCE_RE.search(sent):
+        # Do not swallow external broker/actual numbers sitting in another part of the same paragraph
+        if _extract_broker_qualifier(metric):
+            return False
+        return True
+    return False
+
+
+def apply_author_judgement_classification(
+    outcomes: list[MatchOutcome],
+) -> list[MatchOutcome]:
+    """Item 4: Author judgements, valuation assumptions, own forecasts, and model outputs.
+
+    - With explicit annotation (`judgement` / `assumption` / `model-derived` / `[假设]` / inline model cell):
+      classify as `exempt` ("不需核实").
+    - Without annotation (and not verified by an external source):
+      classify as `missing_annotation` ("缺标注"), never as "缺来源" or "冲突".
+    """
+    for idx, out in enumerate(outcomes):
+        fig = out.figure
+        if out.matched or fig.exempt or fig.label_hint == "incidental":
+            continue
+        # Preserve explicit broken-ref / duplicate-citation / model-cell-only locks
+        if out.lock_unverified:
+            continue
+        # Preserve genuine direct conflicts on factual citations unless explicitly annotated as assumption/model-derived
+        if out.reason == "source_conflict" and not _has_author_annotation(fig) and not _is_author_judgement_or_model_output(fig):
+            continue
+        if _has_author_annotation(fig) and _is_author_judgement_or_model_output(fig):
+            fig.exempt = True
+            fig.exempt_reason = (
+                "model_derived"
+                if (has_inline_model_cell_ref(str((fig.location or {}).get("sentence") or "")) or "模型" in (fig.metric or ""))
+                else "author_judgement"
+            )
+            outcomes[idx] = MatchOutcome(
+                figure=fig,
+                matched=True,
+                kind="exempt",
+                ref=fig.exempt_reason,
+            )
+            continue
+        if _is_author_judgement_or_model_output(fig):
+            outcomes[idx] = MatchOutcome(
+                figure=fig,
+                matched=False,
+                reason="missing_annotation",
+                hint="缺标注：作者判断或模型输出请补标 [assumption] / [judgement] / [model-derived] 或指向模型单元格",
+                candidates=out.candidates,
+                lock_unverified=True,
+            )
+    return outcomes
+
+
+def apply_derived_figure_matching(outcomes: list[MatchOutcome]) -> list[MatchOutcome]:
+    """Order 5: Verify derived figures (growth, margin, diff, ratio, multiple) by formula.
+
+    Checks components from already-verified figures first, then from the same draft sentence / table row / table.
+    - Formula agrees within display tolerance -> matched=True, kind="derived" ("已核实（推算）").
+    - Explicitly/structurally derived figure with missing components -> unverified ("未核实（推算，缺组成项）"), never conflict.
     """
     matched_by_line: list[ExtractedFigure] = [
         o.figure
         for o in outcomes
         if o.matched and o.kind not in ("exempt", "derived")
     ]
+    all_figs: list[ExtractedFigure] = [o.figure for o in outcomes]
+
+    def _same_table_group(f1: ExtractedFigure, f2: ExtractedFigure) -> bool:
+        l1 = f1.location or {}
+        l2 = f2.location or {}
+        if not (l1.get("table") and l2.get("table")):
+            return False
+        if l1.get("section") != l2.get("section"):
+            return False
+        return abs(int(l1.get("line") or 0) - int(l2.get("line") or 0)) <= 20
+
+    def _to_raw_item(f: ExtractedFigure) -> _RawSourceItem:
+        return _RawSourceItem(
+            value=f.value,
+            unit=f.unit,
+            scale=f.scale,
+            currency=f.currency,
+            metric=f.metric,
+            period=f.period,
+            source_id=f.id,
+            decimals=f.decimals,
+        )
+
     for idx, out in enumerate(outcomes):
+        fig = out.figure
         if (
             out.matched
             or out.lock_unverified
-            or bool(out.figure.missing_citations)
-            or bool(out.figure.duplicate_citations)
-            or out.figure.exempt
-            or out.figure.label_hint == "incidental"
-            or out.reason == "source_conflict"
-            or out.figure.unit not in ("pct", "x")
+            or bool(fig.missing_citations)
+            or bool(fig.duplicate_citations)
+            or fig.exempt
+            or fig.label_hint == "incidental"
         ):
             continue
-        fig = out.figure
-        fig_p = normalize_period(fig.period)
-        if not fig_p:
+        is_explicit_derived = _is_explicitly_derived_figure(fig)
+        if out.reason == "source_conflict" and not is_explicit_derived:
             continue
-        nearby = [
-            m
-            for m in matched_by_line
-            if m.id != fig.id
-            and m.unit not in ("pct", "bp", "bps", "x")
-            and (
-                m.location.get("line", 0) == fig.location.get("line", 0)
-                or (
-                    abs(m.location.get("line", 0) - fig.location.get("line", 0)) <= 1
-                    and not str(fig.location.get("sentence") or "").lstrip().startswith(("-", "*", "+"))
+
+        # 1. Existing Order 5: recompute from already-verified figures on same line / adjacent line
+        fig_p = normalize_period(fig.period)
+        if fig.unit in ("pct", "x") and fig_p:
+            nearby = [
+                m
+                for m in matched_by_line
+                if m.id != fig.id
+                and m.unit not in ("pct", "bp", "bps", "x")
+                and (
+                    m.location.get("line", 0) == fig.location.get("line", 0)
+                    or (
+                        abs(m.location.get("line", 0) - fig.location.get("line", 0)) <= 1
+                        and not str(fig.location.get("sentence") or "").lstrip().startswith(("-", "*", "+"))
+                    )
                 )
-            )
-        ]
-        recomputed_pair: tuple[str, str] | None = None
-        for i in range(len(nearby)):
-            for j in range(len(nearby)):
-                if i == j:
-                    continue
-                a, dim_a = _to_base(nearby[i].value, nearby[i].unit, nearby[i].scale)
-                b, dim_b = _to_base(nearby[j].value, nearby[j].unit, nearby[j].scale)
-                if b == 0 or dim_a != dim_b:
-                    continue
-                pa = normalize_period(nearby[i].period)
-                pb = normalize_period(nearby[j].period)
-                same_period_as_fig = bool(pa and pb and pa == fig_p and pb == fig_p)
-                if fig.unit == "pct":
-                    tol_pct = max(0.05, 0.5 * (10.0 ** (-fig.decimals)))
-                    candidates_pct: list[float] = []
-                    if same_period_as_fig:
-                        candidates_pct.append((a / b) * 100.0)
-                    if (
-                        fig.label_hint == "derived"
-                        and pa
-                        and pb
-                        and pa != pb
-                        and canonical_metric_group(nearby[i].metric)
-                        == canonical_metric_group(nearby[j].metric)
-                    ):
-                        candidates_pct.append(((a - b) / b) * 100.0)
-                    for derived_pct in candidates_pct:
-                        if abs(fig.value - derived_pct) <= tol_pct * 1.0001:
+            ]
+            recomputed_pair: tuple[str, str] | None = None
+            for i in range(len(nearby)):
+                for j in range(len(nearby)):
+                    if i == j:
+                        continue
+                    a, dim_a = _to_base(nearby[i].value, nearby[i].unit, nearby[i].scale, nearby[i].currency)
+                    b, dim_b = _to_base(nearby[j].value, nearby[j].unit, nearby[j].scale, nearby[j].currency)
+                    if b == 0:
+                        continue
+                    pa = normalize_period(nearby[i].period)
+                    pb = normalize_period(nearby[j].period)
+                    same_period_as_fig = bool(pa and pb and pa == fig_p and pb == fig_p)
+                    if fig.unit == "pct" and dim_a == dim_b:
+                        tol_pct = max(0.05, 0.5 * (10.0 ** (-fig.decimals)))
+                        candidates_pct: list[float] = []
+                        if same_period_as_fig:
+                            candidates_pct.append((a / b) * 100.0)
+                        if (
+                            fig.label_hint == "derived"
+                            and pa
+                            and pb
+                            and pa != pb
+                            and canonical_metric_group(nearby[i].metric)
+                            == canonical_metric_group(nearby[j].metric)
+                        ):
+                            candidates_pct.append(((a - b) / b) * 100.0)
+                        for derived_pct in candidates_pct:
+                            if abs(fig.value - derived_pct) <= tol_pct * 1.0001:
+                                recomputed_pair = (nearby[i].id, nearby[j].id)
+                                break
+                    elif fig.unit == "x" and same_period_as_fig and _dims_compatible_for_multiple(dim_a, dim_b):
+                        derived_x = a / b
+                        ok_d, _, _ = values_within_tolerance(fig, derived_x, "x")
+                        if ok_d:
                             recomputed_pair = (nearby[i].id, nearby[j].id)
                             break
-                elif fig.unit == "x" and same_period_as_fig:
-                    derived_x = a / b
-                    ok_d, _, _ = values_within_tolerance(fig, derived_x, "x")
-                    if ok_d:
-                        recomputed_pair = (nearby[i].id, nearby[j].id)
+                    if recomputed_pair:
                         break
                 if recomputed_pair:
                     break
-            if recomputed_pair:
-                break
 
-        if recomputed_pair:
-            outcomes[idx] = MatchOutcome(
-                figure=fig,
-                matched=True,
-                kind="derived",
-                ref=f"{recomputed_pair[0]},{recomputed_pair[1]}",
-                excerpt=f"Derived from matched figures {recomputed_pair[0]} and {recomputed_pair[1]}",
+            if recomputed_pair:
+                outcomes[idx] = MatchOutcome(
+                    figure=fig,
+                    matched=True,
+                    kind="derived",
+                    ref=f"{recomputed_pair[0]},{recomputed_pair[1]}",
+                    excerpt=f"已核实（推算）：由 {recomputed_pair[0]} 与 {recomputed_pair[1]} 推导",
+                )
+                continue
+
+        # 2. Expanded Item 2 formula check: growth, margin, diff, ratio, multiple using same sentence / same table row / same table.
+        # Guard against cross-control false positives on unfootnoted prose bullets:
+        # unverified draft components are only used when the figure is inside a Markdown table OR carries an explicit
+        # citation (`footnote_targets` / `footnote_id`), and components must sit in the same sentence (not across
+        # unrelated sentences on the same long bullet line) with financial units (not bare unitless integers for diff/growth).
+        calc_kind = _classify_derived_kind(fig)
+        fig_sent = str((fig.location or {}).get("sentence") or "")
+        in_table = bool((fig.location or {}).get("table")) or fig_sent.lstrip().startswith("|")
+        has_citation = bool(fig.footnote_targets or fig.footnote_target or fig.footnote_id)
+        if calc_kind and (in_table or has_citation):
+            fig_line = int((fig.location or {}).get("line") or 0)
+
+            def _same_sub_sentence(f_other: ExtractedFigure) -> bool:
+                if in_table:
+                    return True
+                # For footnoted paragraphs, allow monetary / per-share components across `。`
+                # within the same paragraph (e.g. anchor price in sentence 1 + EPS in sentence 5 -> P/E,
+                # or base net cash in sentence 2 + lease debt in sentence 3 -> strict net cash).
+                if (
+                    has_citation
+                    and calc_kind in ("multiple", "diff", "ratio")
+                    and (f_other.currency is not None or f_other.unit == "per_share")
+                ):
+                    return True
+                if not fig.raw or not f_other.raw or not fig_sent:
+                    return True
+                p1 = fig_sent.find(fig.raw)
+                p2 = fig_sent.find(f_other.raw)
+                if p1 < 0 or p2 < 0:
+                    return False
+                lo_p, hi_p = (p1, p2) if p1 <= p2 else (p2, p1)
+                # Stay within the same full sentence (never cross `。` / `！` / `？`)
+                return not bool(re.search(r"[。！？!?]", fig_sent[lo_p:hi_p]))
+
+            def _valid_draft_component(f_other: ExtractedFigure) -> bool:
+                # For diff and growth, never match arbitrary bare unitless numbers (`other`/`count` with scale=1)
+                if calc_kind in ("diff", "growth") and f_other.unit in ("other", "count") and f_other.scale == 1.0:
+                    return False
+                return True
+
+            same_line_items = [
+                _to_raw_item(f)
+                for f in all_figs
+                if f.id != fig.id
+                and int((f.location or {}).get("line") or 0) == fig_line
+                and _same_sub_sentence(f)
+                and _valid_draft_component(f)
+            ]
+            # For tables, also include other cells in the same table (e.g. total row for share %)
+            if in_table:
+                table_extra = [
+                    _to_raw_item(f)
+                    for f in all_figs
+                    if f.id != fig.id
+                    and int((f.location or {}).get("line") or 0) != fig_line
+                    and _same_table_group(fig, f)
+                    and _valid_draft_component(f)
+                ]
+                context_items = same_line_items + table_extra
+            else:
+                context_items = same_line_items
+            # Also include any numeric candidates already collected from cited sources
+            for c in out.candidates:
+                if c.unit and c.value is not None:
+                    if calc_kind in ("diff", "growth") and c.unit in ("other", "count"):
+                        continue
+                    context_items.append(
+                        _RawSourceItem(
+                            value=c.value,
+                            unit=c.unit,
+                            scale=1.0,
+                            currency=None,
+                            metric="",
+                            period=c.period,
+                            source_id=c.id,
+                        )
+                    )
+            d_ok, d_ref, d_excerpt = _try_compute_derived_from_items(
+                fig, context_items, from_draft_context=True
             )
+            if d_ok:
+                outcomes[idx] = MatchOutcome(
+                    figure=fig,
+                    matched=True,
+                    kind="derived",
+                    ref=d_ref,
+                    excerpt=d_excerpt,
+                )
+                continue
+
+        # 3. Item 2: Explicitly derived figure with missing components -> unverified ("未核实（推算，缺组成项）"), NEVER conflict
+        if is_explicit_derived:
+            if (
+                out.reason == "source_conflict"
+                or not out.hint
+                or out.hint.startswith("来源里没有这一项")
+                or (out.hint.startswith("无引用") and _has_explicit_derived_wording(fig))
+            ):
+                outcomes[idx] = MatchOutcome(
+                    figure=fig,
+                    matched=False,
+                    reason="unverified",
+                    hint="未核实（推算，缺组成项）",
+                    candidates=out.candidates,
+                )
     return outcomes
 
 
@@ -2467,6 +3460,37 @@ def match_figures(
                         eid = k_id
                         break
             if not ev:
+                # Item 5: Handle SEC accession / provenance namespace IDs and vendor/ticker labels
+                non_ev_kind = is_non_evidence_key(eid)
+                if non_ev_kind == "prov":
+                    # Try matching evidence by source.document_id / source.ref / source.identity first
+                    for k_id, v_ev in evidence_by_id.items():
+                        src_obj = v_ev.get("source") if isinstance(v_ev.get("source"), dict) else {}
+                        ref_obj = src_obj.get("ref")
+                        ref_str = (
+                            str(ref_obj.get("path") or ref_obj.get("document_id") or "")
+                            if isinstance(ref_obj, dict)
+                            else str(ref_obj or "")
+                        )
+                        if eid in (
+                            str(src_obj.get("document_id") or ""),
+                            str(src_obj.get("identity") or ""),
+                            ref_str,
+                        ) or (eid and eid in ref_str):
+                            ev = v_ev
+                            eid = k_id
+                            break
+                    if not ev:
+                        return _try_match_target(fig, f"prov:{eid}", _visited_facts, _scoped_facts_path)
+                elif non_ev_kind == "label":
+                    # Vendor/ticker label (e.g. `Yahoo`, `ACMR`) is not an evidence ID; never report `Evidence Yahoo not found`
+                    return MatchOutcome(
+                        figure=fig,
+                        matched=False,
+                        reason="unverified",
+                        hint=f"来源里没有这一项（引用标签 {eid} 非证据 ID）",
+                    )
+            if not ev:
                 return MatchOutcome(
                     figure=fig,
                     matched=False,
@@ -2625,8 +3649,8 @@ def match_figures(
                         )
                     )
 
-            # Derived percentage computation from structured figures[] + fact_text (variance/growth/share/margin)
-            if not has_source_conflict and fig.unit in ("pct", "bp", "bps"):
+            # Derived formula computation from structured figures[] + fact_text (variance/growth/ratio/diff/multiple)
+            if not has_source_conflict and _classify_derived_kind(fig):
                 ev_raw_items: list[_RawSourceItem] = [
                     _RawSourceItem(
                         value=ef_val,
@@ -2651,9 +3675,10 @@ def match_figures(
                                     metric=sf.metric,
                                     period=sf.period or ev_period,
                                     source_id=eid,
+                                    decimals=sf.decimals,
                                 )
                             )
-                d_ok, _d_ref, d_excerpt = _try_compute_derived_pct_from_items(
+                d_ok, _d_ref, d_excerpt = _try_compute_derived_from_items(
                     fig, ev_raw_items, metric_aliases=metric_aliases
                 )
                 if d_ok:
@@ -2819,8 +3844,15 @@ def match_figures(
                 else:
                     c_unit = raw_c_unit if has_reliable_unit else "other"
             c_period = normalize_period(cell_info.get("period"))
+            c_metric = str(cell_info.get("metric") or "").strip()
             fig_p = normalize_period(fig.period)
-            if fig_p and c_period and fig_p != c_period:
+            fig_period_explicit = bool((fig.location or {}).get("period_explicit", True))
+            if (
+                fig_p
+                and c_period
+                and fig_p != c_period
+                and (fig_period_explicit or not _RequiresModelCellOnly(fig))
+            ):
                 return MatchOutcome(
                     figure=fig,
                     matched=False,
@@ -2914,6 +3946,45 @@ def match_figures(
                         )
                     ],
                 )
+            # In a multi-citation bundle at the end of a sentence, a cell belonging to another figure
+            # (different or unspecified metric) must not trigger a false source_conflict.
+            is_multi_bundle = len(fig.footnote_targets) >= 2 or len(fig.footnote_ids) >= 2
+            if c_metric and fig.metric and not metrics_strictly_same(
+                fig.metric, c_metric, metric_aliases, for_conflict=True
+            ):
+                return MatchOutcome(
+                    figure=fig,
+                    matched=False,
+                    reason="unverified",
+                    hint=f"来源里没有这一项（模型单元格 {m_spec} 指标为 {c_metric}）",
+                    candidates=[
+                        MatchCandidate(
+                            kind="model",
+                            id=m_spec,
+                            value=c_val,
+                            unit=c_unit,
+                            period=c_period,
+                            why=f"模型 {m_spec} 指标 {c_metric} 与正文 {fig.metric} 不同",
+                        )
+                    ],
+                )
+            if is_multi_bundle and not c_metric:
+                return MatchOutcome(
+                    figure=fig,
+                    matched=False,
+                    reason="unverified",
+                    hint=f"来源里没有这一项（多引用组合中模型单元格 {m_spec} 未标明对应指标）",
+                    candidates=[
+                        MatchCandidate(
+                            kind="model",
+                            id=m_spec,
+                            value=c_val,
+                            unit=c_unit,
+                            period=c_period,
+                            why=f"多引用组合中模型 {m_spec} 为 {c_val} {c_unit}",
+                        )
+                    ],
+                )
             return MatchOutcome(
                 figure=fig,
                 matched=False,
@@ -2937,7 +4008,7 @@ def match_figures(
             prec = prov_map.get(pid)
             if not prec:
                 for k, v in prov_map.items():
-                    if k.startswith(pid):
+                    if k.startswith(pid) or str(v.get("identifier") or "") == pid or str(v.get("document_id") or "") == pid:
                         prec = v
                         pid = k
                         break
@@ -3136,10 +4207,10 @@ def match_figures(
             if matched_out is not None:
                 outcomes.append(matched_out)
                 continue
-            # Cross-target derived percentage check (e.g. [引用1][引用2] providing guidance + consensus)
+            # Cross-target derived formula check (e.g. [引用1][引用2] providing guidance + consensus or revenue + cost)
             if (
                 len(targets) >= 2
-                and fig.unit in ("pct", "bp", "bps")
+                and _classify_derived_kind(fig)
                 and not any(o.reason == "source_conflict" for o in failed_outs)
             ):
                 combined_raw: list[_RawSourceItem] = []
@@ -3300,8 +4371,10 @@ def match_figures(
                 lock_unverified=True,
             )
 
-    # Order 5: Derived figures from Order 0–3 verified figures (also deterministic and cheap)
+    # Order 5: Derived figures from verified figures & draft context (also deterministic and cheap)
     outcomes = apply_derived_figure_matching(outcomes)
+    # Item 4: Author judgement / valuation assumption / model output classification
+    outcomes = apply_author_judgement_classification(outcomes)
     if footnote_only:
         return outcomes
 
@@ -3309,7 +4382,7 @@ def match_figures(
     # Unfootnoted figures NEVER become `matched=True` here; auto-search only collects candidate sources
     # for Step D (`audit.judge` + code anchoring). Enforces `deadline` per figure and inside the provenance loop.
     for idx in unfootnoted_indices:
-        if outcomes[idx].matched:
+        if outcomes[idx].matched or outcomes[idx].lock_unverified:
             continue
         fig = figures[idx]
         if deadline is not None and time.monotonic() >= deadline:
@@ -3463,11 +4536,17 @@ def match_figures(
             )
             continue
 
+        prev_hint = outcomes[idx].hint or ""
+        eff_hint = (
+            prev_hint
+            if prev_hint.startswith("未核实（推算")
+            else "无引用，未在来源中找到"
+        )
         outcomes[idx] = MatchOutcome(
             figure=fig,
             matched=False,
             reason="unverified",
-            hint="无引用，未在来源中找到",
+            hint=eff_hint,
             candidates=auto_candidates[:5],
         )
 
