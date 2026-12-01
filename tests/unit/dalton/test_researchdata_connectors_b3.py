@@ -3964,7 +3964,11 @@ async def test_bz3_discovered_tool_selection_unimportable_wrapper_health_missing
                 ]
                 return {"files": [f"{p}|{'e' * 64}" for p in paths]}
             if (opts or {}).get("agentType") == "dalton-reviewer":
+                import re as _re
+
+                m_files = _re.search(r"必须声明实际检查的全部文件\s*`(\[[^\]]*\])`", prompt)
                 return {
+                    "files": json.loads(m_files.group(1)) if m_files else [],
                     "verdict": "pass",
                     "summary": "ok",
                     "must_fix": [],

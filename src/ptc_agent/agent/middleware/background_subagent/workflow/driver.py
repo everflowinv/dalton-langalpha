@@ -1568,7 +1568,10 @@ class WorkflowDriver:
         # the previous run's journal never reaches the dispatcher — the cap
         # below counts real children only, so a replayed run keeps its budget.
         replay_entry = await self._journal.find_replayable(
-            label, rec["prompt"], subagent_type=rec["subagent_type"]  # DALTON-HOOK(reviewer-contract)
+            label,
+            rec["prompt"],
+            subagent_type=rec["subagent_type"],  # DALTON-HOOK(reviewer-contract)
+            check_files=rec["check_files"],
         )
         if replay_entry is not None:
             self._last_child_error_by_label.pop(label, None)  # DALTON-HOOK(modeling-error-class)

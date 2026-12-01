@@ -1811,6 +1811,9 @@ async def _drive_workflow(
         WorkflowLimits,
         run_workflow_script,
     )
+    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+        read_assembled_workflow_file,
+    )
 
     registry = RecordingRegistry()
     run_task = await registry.register(
@@ -1821,8 +1824,8 @@ async def _drive_workflow(
         run_id="launch-1",
     )
     backend = make_fs_backend(store)
-    script = (REPO_ROOT / "workflows" / "initial-coverage" / "workflow.js").read_text(
-        encoding="utf-8"
+    script = read_assembled_workflow_file(
+        REPO_ROOT / "workflows" / "initial-coverage" / "workflow.js"
     )
     dispatcher = make_label_dispatcher(registry, backend, by_label, default=default)
     spec = WorkflowRunSpec(
@@ -2254,7 +2257,7 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
             return Writes(
                 _ok(
                     {
-                        "files": [draft_path, uw_path],
+                        "files": [draft_path, q_path],
                         "summary": "成稿 v1",
                         "sha256": draft_v1_raw_sha,
                         "underwriting_version": 1,
@@ -2265,7 +2268,7 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
         return Writes(
             _ok(
                 {
-                    "files": [draft_path, uw_path],
+                    "files": [draft_path, q_path],
                     "summary": "成稿 v2（按新摘要重跑）",
                     "sha256": draft_v2_raw_sha,
                     "underwriting_version": 2,
@@ -2475,6 +2478,7 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
     )
     assert outcome2.status == "completed", outcome2.error
     assert outcome2.result["ok"] is False
+    assert outcome2.result["needs_reunderwrite"] is True
     assert "needs_reunderwrite=true" in outcome2.result["blocked"]
     dispatched2 = [str(c["description"]) for c in dispatcher2.calls]
     assert "初筛成稿" in dispatched2
@@ -2506,9 +2510,9 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
     )
     store3 = dict(backend2.writes)
 
-    # 5) Run 3 (resume=run2, started at 200.0): because 语言审查 1 modified draft_path in Run 2
-    #    and uw_path changed in Pause 2, 初筛成稿 and 修订 1 re-run with version 2 ->
-    #    复审 1 -> 赔率摘要复核 (verifies version 2 === finalDraftVersion 2) -> 终稿审稿 -> completes
+    # 5) Run 3 (resume=run2, started at 200.0): normal cache replay reuses branches,
+    #    初筛成稿 (not bound to underwriting-summary.md) and 语言审查 1; 审稿 and 修订 1
+    #    re-run against v2 summary, syncing the new payoff into the draft, then 复审 1 passes.
     outcome3, driver3, dispatcher3, backend3 = await _drive_workflow(
         store3,
         by_label,
@@ -2518,11 +2522,26 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
     assert outcome3.status == "completed", outcome3.error
     assert outcome3.result["ok"] is True, outcome3.result["incomplete"]
     dispatched3 = [str(c["description"]) for c in dispatcher3.calls]
-    assert "初筛成稿" in dispatched3
+    for cached in (
+        "公司背景",
+        "行业支线",
+        "财务镜头",
+        "估值取数",
+        "估值历史与可比",
+        "bull/bear 快速版",
+        "知识层草案",
+        "初筛成稿",
+        "语言审查 1",
+    ):
+        assert cached not in dispatched3, f"{cached} must hit cache on resume"
+    assert "赔率摘要核验" in dispatched3
+    assert "审稿" in dispatched3
     assert "修订 1" in dispatched3
     assert "复审 1" in dispatched3
     assert "赔率摘要复核" in dispatched3
-    assert "终稿审稿" in dispatched3
+    # 语言审查 2 did not change draft_v2_sha, so no redundant 终稿审稿 dispatch
+    assert "终稿审稿" not in dispatched3
+    assert outcome3.result["review_rounds"] == 2
 
     source3 = f".agents/threads/short-1/workflows/{driver3.wf_task_id}"
     _pin_dispatch_timestamps(backend3.writes, source3, 200.0)
@@ -2572,3 +2591,551 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
     )
     assert done_res["done"] is True, done_res["missing"]
     assert done_res["missing"] == []
+
+
+@pytest.mark.asyncio
+async def test_superseded_artifacts_stay_cached_across_two_hop_resume() -> None:
+    """When a later ok dispatch (e.g. 笔记语言审查) edits a branch file in Run 1,
+    replaying the branch in Run 2 refreshes its recorded artifact hash to the
+    superseded disk digest so Run 3 (resuming from Run 2 even if Run 2 stopped
+    before 笔记语言审查) still hits cache on the branch."""
+    prompt = "write branch note"
+    digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    orig_sha = hashlib.sha256(b"v1 branch content").hexdigest()
+    polished_body = "v2 language-polished branch content"
+    polished_sha = hashlib.sha256(polished_body.encode("utf-8")).hexdigest()
+
+    run1 = ".agents/threads/short-1/workflows/run-1"
+    run2 = ".agents/threads/short-1/workflows/run-2"
+    run3 = ".agents/threads/short-1/workflows/run-3"
+    backend = make_fs_backend(
+        {
+            "./drafts/2026-10-23-background.md": polished_body,
+            f"{run1}/journal/公司背景.json": json.dumps(
+                {
+                    "label": "公司背景",
+                    "dispatches": [
+                        {
+                            "seq": 1,
+                            "label": "公司背景",
+                            "prompt_sha256": digest,
+                            "status": "ok",
+                            "result": {"files": ["./drafts/2026-10-23-background.md"]},
+                            "result_kind": "parsed",
+                            "artifacts": [
+                                {"path": "./drafts/2026-10-23-background.md", "sha256": orig_sha}
+                            ],
+                            "replayable": True,
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            # 笔记语言审查 lists path without leading './' and updates the file on disk.
+            f"{run1}/journal/笔记语言审查.json": json.dumps(
+                {
+                    "label": "笔记语言审查",
+                    "dispatches": [
+                        {
+                            "seq": 15,
+                            "label": "笔记语言审查",
+                            "prompt_sha256": "f" * 64,
+                            "status": "ok",
+                            "result": {"files": ["drafts/2026-10-23-background.md"]},
+                            "result_kind": "parsed",
+                            "artifacts": [
+                                {"path": "drafts/2026-10-23-background.md", "sha256": polished_sha}
+                            ],
+                            "replayable": True,
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        }
+    )
+
+    j2 = WorkflowJournal(
+        backend,
+        base_rel=run2,
+        run_id="run-2",
+        workflow="initial-coverage",
+        journal_source=run1,
+    )
+    replayed_2 = await j2.find_replayable("公司背景", prompt)
+    assert replayed_2 is not None, "normalized path match must recognize superseded artifact"
+    assert replayed_2["artifacts"] == [
+        {"path": "./drafts/2026-10-23-background.md", "sha256": polished_sha}
+    ]
+    await j2.record_replay(replayed_2, seq=1, label="公司背景", phase="取证")
+
+    # Run 2 stopped before 笔记语言审查; Run 3 resumes from Run 2 and must still hit cache.
+    j3 = WorkflowJournal(
+        backend,
+        base_rel=run3,
+        run_id="run-3",
+        workflow="initial-coverage",
+        journal_source=run2,
+    )
+    replayed_3 = await j3.find_replayable("公司背景", prompt)
+    assert replayed_3 is not None, "two-hop resume must keep superseded branch cached"
+
+
+
+@pytest.mark.asyncio
+async def test_read_only_probe_and_reviewer_refuse_replay_when_any_recorded_input_changed() -> None:
+    """Reviewers (report and model) and read-only probes (check_files=False)
+    replay ONLY when every recorded input artifact hash still matches disk;
+    even if a later step in the source run superseded one of those files (e.g.
+    notes/questions edited while draft stayed unchanged), they must re-dispatch,
+    while writing steps still reuse superseded outputs."""
+    from src.dalton.workflows.journal import WorkflowJournal, prompt_digest
+
+    draft_path = "drafts/2026-10-23-initial-coverage.md"
+    notes_path = "research/2026-10-23-ic/questions.md"
+    model_path = "model/META-model-v01.xlsx"
+    draft_sha = hashlib.sha256(b"draft v1").hexdigest()
+    notes_v1_sha = hashlib.sha256(b"notes v1").hexdigest()
+    notes_v2_sha = hashlib.sha256(b"notes v2").hexdigest()
+    model_v1_sha = hashlib.sha256(b"model v1").hexdigest()
+    model_v2_sha = hashlib.sha256(b"model v2").hexdigest()
+    run1 = ".agents/threads/short-1/workflows/wf-run-1"
+    writer_prompt = "write questions"
+    probe_prompt = "verify files"
+    review_prompt = "review draft"
+    model_review_prompt = "review model"
+    items_pass = [
+        {"check": n, "result": "pass", "reason": "ok"} for n in range(1, 10)
+    ]
+
+    journal_files: dict[str, str] = {
+        f"{run1}/journal/支线写作.json": json.dumps(
+            {
+                "label": "支线写作",
+                "dispatches": [
+                    {
+                        "seq": 1,
+                        "label": "支线写作",
+                        "subagent_type": "dalton-evidence",
+                        "prompt_sha256": prompt_digest(writer_prompt),
+                        "status": "ok",
+                        "result": {"files": [notes_path], "summary": "wrote notes"},
+                        "artifacts": [{"path": notes_path, "sha256": notes_v1_sha}],
+                        "replayable": True,
+                    }
+                ],
+            }
+        ),
+        f"{run1}/journal/支线核验.json": json.dumps(
+            {
+                "label": "支线核验",
+                "dispatches": [
+                    {
+                        "seq": 2,
+                        "label": "支线核验",
+                        "subagent_type": "dalton-evidence",
+                        "prompt_sha256": prompt_digest(probe_prompt),
+                        "status": "ok",
+                        "result": {"files": [f"{notes_path}|ok"]},
+                        "artifacts": [{"path": notes_path, "sha256": notes_v1_sha}],
+                        "replayable": True,
+                    }
+                ],
+            }
+        ),
+        f"{run1}/journal/审稿.json": json.dumps(
+            {
+                "label": "审稿",
+                "dispatches": [
+                    {
+                        "seq": 3,
+                        "label": "审稿",
+                        "subagent_type": "dalton-reviewer",
+                        "prompt_sha256": prompt_digest(review_prompt),
+                        "status": "ok",
+                        "result": {
+                            "files": [draft_path, notes_path],
+                            "verdict": "pass",
+                            "summary": "pass",
+                            "must_fix": [],
+                            "items": items_pass,
+                        },
+                        "artifacts": [
+                            {"path": draft_path, "sha256": draft_sha},
+                            {"path": notes_path, "sha256": notes_v1_sha},
+                        ],
+                        "review_draft": draft_path,
+                        "draft_sha256": draft_sha,
+                        "replayable": True,
+                    }
+                ],
+            }
+        ),
+        f"{run1}/journal/模型审查.json": json.dumps(
+            {
+                "label": "模型审查",
+                "dispatches": [
+                    {
+                        "seq": 4,
+                        "label": "模型审查",
+                        "subagent_type": "dalton-model-reviewer",
+                        "prompt_sha256": prompt_digest(model_review_prompt),
+                        "status": "ok",
+                        "result": {
+                            "files": [model_path],
+                            "verdict": "pass",
+                            "summary": "model ok",
+                            "must_fix": [],
+                            "notes": [],
+                        },
+                        "artifacts": [{"path": model_path, "sha256": model_v1_sha}],
+                        "replayable": True,
+                    }
+                ],
+            }
+        ),
+        f"{run1}/journal/后续改写.json": json.dumps(
+            {
+                "label": "后续改写",
+                "dispatches": [
+                    {
+                        "seq": 5,
+                        "label": "后续改写",
+                        "subagent_type": "general-purpose",
+                        "prompt_sha256": prompt_digest("update notes and model"),
+                        "status": "ok",
+                        "result": {"files": [notes_path, model_path], "summary": "updated"},
+                        "artifacts": [
+                            {"path": notes_path, "sha256": notes_v2_sha},
+                            {"path": model_path, "sha256": model_v2_sha},
+                        ],
+                        "replayable": True,
+                    }
+                ],
+            }
+        ),
+    }
+
+    # All recorded input hashes match disk: probe and reviewers replay cleanly.
+    exact_store = {
+        **journal_files,
+        draft_path: "draft v1",
+        notes_path: "notes v1",
+        model_path: "model v1",
+    }
+    j_exact = WorkflowJournal(
+        make_fs_backend(exact_store),
+        base_rel=".agents/threads/short-1/workflows/wf-run-exact",
+        run_id="wf-run-exact",
+        workflow="initial-coverage",
+        journal_source=run1,
+    )
+    assert (
+        await j_exact.find_replayable(
+            "支线核验", probe_prompt, subagent_type="dalton-evidence", check_files=False
+        )
+        is not None
+    )
+    assert (
+        await j_exact.find_replayable(
+            "审稿", review_prompt, subagent_type="dalton-reviewer", check_files=True
+        )
+        is not None
+    )
+    assert (
+        await j_exact.find_replayable(
+            "模型审查",
+            model_review_prompt,
+            subagent_type="dalton-model-reviewer",
+            check_files=True,
+        )
+        is not None
+    )
+
+    # Draft unchanged, but non-draft input (questions.md / model) was updated by a
+    # later step in run1: probe and reviewers MUST re-dispatch (None), whereas the
+    # writing step (支线写作) still reuses its superseded artifact.
+    drifted_store = {
+        **journal_files,
+        draft_path: "draft v1",
+        notes_path: "notes v2",
+        model_path: "model v2",
+    }
+    j_drifted = WorkflowJournal(
+        make_fs_backend(drifted_store),
+        base_rel=".agents/threads/short-1/workflows/wf-run-drifted",
+        run_id="wf-run-drifted",
+        workflow="initial-coverage",
+        journal_source=run1,
+    )
+    assert (
+        await j_drifted.find_replayable(
+            "支线核验", probe_prompt, subagent_type="dalton-evidence", check_files=False
+        )
+        is None
+    )
+    assert (
+        await j_drifted.find_replayable(
+            "审稿", review_prompt, subagent_type="dalton-reviewer", check_files=True
+        )
+        is None
+    )
+    assert (
+        await j_drifted.find_replayable(
+            "模型审查",
+            model_review_prompt,
+            subagent_type="dalton-model-reviewer",
+            check_files=True,
+        )
+        is None
+    )
+    writer_hit = await j_drifted.find_replayable(
+        "支线写作", writer_prompt, subagent_type="dalton-evidence", check_files=True
+    )
+    assert writer_hit is not None
+    assert writer_hit["artifacts"] == [{"path": notes_path, "sha256": notes_v2_sha}]
+
+
+@pytest.mark.asyncio
+async def test_topic_research_review_re_dispatches_when_number_audit_changes_with_unchanged_draft() -> None:
+    """End-to-end topic-research resume via WorkflowDriver: 独立审稿 declares
+    draft + number-audit.md + cross-check.md in files so journal binds all three
+    digests. On resume with unchanged inputs, 独立审稿 replays; when
+    number-audit.md changes (e.g. PASS -> unit error FAIL) while the draft stays
+    identical, 独立审稿 MUST re-dispatch instead of reusing the stale pass."""
+    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+        WorkflowHost,
+        WorkflowLimits,
+        run_workflow_script,
+    )
+    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+        read_assembled_workflow_file,
+    )
+
+    r_dir = "./research/2026-10-23-topic-ai-capex"
+    draft_path = "./drafts/2026-10-23-topic-ai-capex.md"
+    audit_path = f"{r_dir}/number-audit.md"
+    cross_path = f"{r_dir}/cross-check.md"
+    plan_path = f"{r_dir}/plan.md"
+    primary_path = f"{r_dir}/primary.md"
+    draft_text = "# AI Capex 专题\n\n资本开支 100 亿美元 [引用1]。\n"
+    draft_sha = hashlib.sha256(draft_text.encode("utf-8")).hexdigest()
+    audit_v1 = "| 指标 | 结果 |\n|---|---|\n| Capex | PASS |\n"
+    audit_v2 = "| 指标 | 结果 |\n|---|---|\n| Capex | FAIL（单位错误：实为百万美元）|\n"
+    cross_v1 = "# 交叉验证\n\n盲区检查完成。\n"
+    items_pass = [
+        {"check": n, "result": "pass", "reason": "ok"} for n in range(1, 10)
+    ]
+
+    script = read_assembled_workflow_file(
+        REPO_ROOT / "workflows" / "topic-research" / "workflow.js"
+    )
+    params = {
+        "topic": "AI Capex",
+        "slug": "ai-capex",
+        "workspace_dir": ".",
+        "as_of": "2026-10-23",
+    }
+
+    async def _drive_topic(
+        store: dict[str, str],
+        by_label: dict[str, Any],
+        *,
+        journal_source: str | None = None,
+    ) -> tuple[Any, WorkflowDriver, Any, Any]:
+        registry = RecordingRegistry()
+        run_task = await registry.register(
+            tool_call_id="workflow-run",
+            description="topic resume test",
+            prompt="script",
+            subagent_type="workflow",
+            run_id="launch-topic-1",
+        )
+        backend = make_fs_backend(store)
+        dispatcher = make_label_dispatcher(
+            registry, backend, by_label, default=_generic_writes
+        )
+        spec = WorkflowRunSpec(
+            run_task=run_task,
+            registry=registry,
+            dispatcher=dispatcher,
+            backend=backend,
+            thread_id="thread-1",
+            short_thread_id="short-1",
+            script=script,
+            meta=compile_check(script),
+            source="inline",
+            caps=_caps(),
+            journal_source=journal_source,
+        )
+        driver = WorkflowDriver(spec)
+        driver._sem = asyncio.Semaphore(8)
+        spec_host = create_autospec(WorkflowHost, instance=True)
+        spec_host.agent.side_effect = driver.agent
+        spec_host.phase.side_effect = driver.phase
+        spec_host.log.side_effect = driver.log
+        outcome = await run_workflow_script(
+            script,
+            params,
+            spec_host,
+            WorkflowLimits(memory_limit_mb=64, cpu_budget_s=10.0),
+        )
+        return outcome, driver, dispatcher, backend
+
+    def _evidence_hash(prompt: str, backend: Any) -> Immediate:
+        paths = [
+            ln[2:].strip()
+            for ln in prompt.splitlines()
+            if ln.startswith("- ") and "|" not in ln
+        ]
+        entries = []
+        for p in paths:
+            if p not in backend.files:
+                backend.files[p] = f"content of {p}"
+            h = hashlib.sha256(backend.files[p].encode("utf-8")).hexdigest()
+            entries.append(f"{p}|{h}")
+        return Immediate(_ok({"files": entries}))
+
+    base_by_label: dict[str, Any] = {
+        "规划": Writes(
+            _ok(
+                {
+                    "file": plan_path,
+                    "clusters": [
+                        {"id": "a", "name": "簇 A", "queries": ["q1"]},
+                        {"id": "b", "name": "簇 B", "queries": ["q2"]},
+                        {"id": "c", "name": "簇 C", "queries": ["q3"]},
+                    ],
+                    "questions": ["Q1"],
+                    "summary": "plan ok",
+                }
+            ),
+            {plan_path: "# Plan\n"},
+        ),
+        "一手材料": Writes(
+            _ok({"files": [primary_path], "summary": "primary ok"}),
+            {primary_path: "# Primary\n" * 20},
+        ),
+        "内部记忆": Writes(
+            _ok({"files": [f"{r_dir}/internal-memory.md"], "summary": "internal ok"}),
+            {f"{r_dir}/internal-memory.md": "# Internal\n" * 20},
+        ),
+        "专家纪要": Writes(
+            _ok({"files": [f"{r_dir}/guidepoint.md"], "summary": "gp ok"}),
+            {f"{r_dir}/guidepoint.md": "# GP\n" * 20},
+        ),
+        "簇 a": Writes(
+            _ok({"files": [f"{r_dir}/cluster-a.md"], "summary": "a ok"}),
+            {f"{r_dir}/cluster-a.md": "# A\n" * 20},
+        ),
+        "簇 b": Writes(
+            _ok({"files": [f"{r_dir}/cluster-b.md"], "summary": "b ok"}),
+            {f"{r_dir}/cluster-b.md": "# B\n" * 20},
+        ),
+        "簇 c": Writes(
+            _ok({"files": [f"{r_dir}/cluster-c.md"], "summary": "c ok"}),
+            {f"{r_dir}/cluster-c.md": "# C\n" * 20},
+        ),
+        "支线核验": _probe_answer,
+        "交叉验证与盲区": Writes(
+            _ok({"files": [cross_path], "summary": "cross ok", "gaps": []}),
+            {cross_path: cross_v1},
+        ),
+        "专题写作": Writes(
+            _ok({"files": [draft_path], "summary": "draft ok", "sha256": draft_sha}),
+            {draft_path: draft_text},
+        ),
+        "语言审查 1": Writes(
+            _ok({"files": [draft_path], "summary": "lang1 ok", "sha256": draft_sha}),
+            {draft_path: draft_text},
+        ),
+        "数字核验": Writes(
+            _ok({"files": [audit_path], "summary": "audit ok"}),
+            {audit_path: audit_v1},
+        ),
+        "独立审稿": Immediate(
+            _ok(
+                {
+                    "files": [draft_path, audit_path, cross_path],
+                    "verdict": "pass",
+                    "summary": "首审通过",
+                    "must_fix": [],
+                    "items": items_pass,
+                }
+            )
+        ),
+        "笔记语言审查": Writes(
+            _ok(
+                {
+                    "files": [plan_path, primary_path, cross_path, audit_path],
+                    "summary": "notes ok",
+                }
+            ),
+            {},
+        ),
+        "语言审查 2": Writes(
+            _ok({"files": [draft_path], "summary": "lang2 ok", "sha256": draft_sha}),
+            {draft_path: draft_text},
+        ),
+        "知识层修订草案": Writes(
+            _ok({"files": [f"{r_dir}/knowledge-revision.json"], "summary": "kr ok"}),
+            {f"{r_dir}/knowledge-revision.json": "{}"},
+        ),
+        "产物核验": _evidence_hash,
+    }
+
+    # Run 1: passes 独立审稿 with [draft, number-audit.md, cross-check.md] bound in journal.
+    outcome1, driver1, disp1, backend1 = await _drive_topic({}, base_by_label)
+    assert outcome1.status == "completed", outcome1.error
+    assert outcome1.result["ok"] is True, outcome1.result["incomplete"]
+    assert "独立审稿" in [str(c["description"]) for c in disp1.calls]
+
+    source1 = f".agents/threads/short-1/workflows/{driver1.wf_task_id}"
+    review_journal = json.loads(backend1.writes[f"{source1}/journal/独立审稿.json"])
+    recorded_paths = {a["path"] for a in review_journal["dispatches"][-1]["artifacts"]}
+    assert {draft_path, audit_path, cross_path} <= recorded_paths
+
+    # Run 2a: resume with all files unchanged -> 独立审稿 replays cleanly.
+    outcome2a, _, disp2a, _ = await _drive_topic(
+        dict(backend1.writes),
+        base_by_label,
+        journal_source=source1,
+    )
+    assert outcome2a.status == "completed", outcome2a.error
+    assert outcome2a.result["ok"] is True, outcome2a.result["incomplete"]
+    assert "独立审稿" not in [str(c["description"]) for c in disp2a.calls]
+
+    # Run 2b: draft unchanged, but number-audit.md changed (PASS -> unit error FAIL) ->
+    # 独立审稿 MUST re-dispatch and NOT reuse the stale pass!
+    mutated_store = dict(backend1.writes)
+    mutated_store[audit_path] = audit_v2
+    by_label_2b = {
+        **base_by_label,
+        "数字核验": Writes(
+            _ok({"files": [audit_path], "summary": "audit found unit error"}),
+            {audit_path: audit_v2},
+        ),
+        "独立审稿": Immediate(
+            _ok(
+                {
+                    "files": [draft_path, audit_path, cross_path],
+                    "verdict": "block",
+                    "summary": "数字核验发现单位错误，不得发布",
+                    "must_fix": ["修复 Capex 单位错误"],
+                    "items": [
+                        {"check": 1, "result": "revise", "reason": "单位错误"},
+                        *[{"check": n, "result": "pass", "reason": "ok"} for n in range(2, 10)],
+                    ],
+                }
+            )
+        ),
+    }
+    outcome2b, _, disp2b, _ = await _drive_topic(
+        mutated_store,
+        by_label_2b,
+        journal_source=source1,
+    )
+    assert outcome2b.status == "completed", outcome2b.error
+    assert "独立审稿" in [str(c["description"]) for c in disp2b.calls]
+    assert outcome2b.result["ok"] is False
+    assert "单位错误" in str(outcome2b.result.get("blocked") or "")
