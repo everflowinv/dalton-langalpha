@@ -2720,7 +2720,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     });
 
     const restartBanner = await screen.findByTestId('deployment-credentials-gateway-restart-banner');
-    expect(restartBanner).toHaveTextContent('重启渠道网关');
+    expect(restartBanner).toHaveTextContent('重启后生效');
     expect(restartBanner).toHaveTextContent('DALTON_FEISHU_CREDENTIAL_SOURCE=deployment');
     expect(restartBanner).not.toHaveTextContent('docker compose restart channel-gateway');
     expect(screen.getByTestId('gateway-restart-command')).toHaveTextContent(
