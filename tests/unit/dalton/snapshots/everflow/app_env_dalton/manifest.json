@@ -68,6 +68,7 @@
       "reserve_for_events_usd": 5.0,
       "timezone": "Asia/Shanghai",
       "unattended_cash_fallback_enabled": false,
+      "unattended_cash_fallback_model": "deepseek-flash",
       "vendor_quota_alert_ratio": 0.8
     },
     "budget": {

@@ -1,10 +1,10 @@
-"""Unattended-turn cash model fallback (``deepseek-flash``), pre-dispatch lease, and daily admin notice."""
+"""Unattended-turn cash model fallback, pre-dispatch lease, and daily admin notice."""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -31,6 +31,7 @@ from src.dalton.llm.unattended_fallback import (
 from src.dalton.settings import (
     get_dalton_channel_gateway_url,
     get_internal_service_token,
+    get_unattended_cash_fallback_model,
     is_unattended_cash_fallback_enabled,
 )
 from src.ptc_agent.agent.middleware.credit_gate import LeaseVerdict
@@ -38,15 +39,46 @@ from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
 
-UNATTENDED_CASH_FALLBACK_MODEL = "deepseek-flash"
-UNATTENDED_CASH_FALLBACK_PROVIDER = "deepseek"
 DAILY_ADMIN_NOTICE_KEY_PREFIX = "notice:ucash_daily:"
 _DAILY_NOTICE_TIMEOUT_S = 5.0
 
 
+def resolve_unattended_cash_fallback_model() -> str:
+    """Return the configured unattended cash fallback model key from Dalton YAML config."""
+    return get_unattended_cash_fallback_model()
+
+
+def resolve_unattended_cash_fallback_provider(
+    model_name: str | None = None,
+    *,
+    model_config: Any = None,
+) -> str:
+    """Resolve the provider ID for the cash fallback model from the model catalog."""
+    target = str(model_name or resolve_unattended_cash_fallback_model() or "").strip()
+    if not target:
+        return ""
+    try:
+        mc = model_config
+        if mc is None:
+            from src.llms.llm import LLM as LLMFactory
+
+            mc = LLMFactory.get_model_config()
+        entry = mc.get_model_config(target) if mc is not None else None
+        if isinstance(entry, Mapping):
+            provider = str(entry.get("provider") or "").strip()
+            if provider:
+                return provider
+    except Exception:
+        pass
+    return ""
+
+
+UNATTENDED_CASH_FALLBACK_MODEL = resolve_unattended_cash_fallback_model()
+
+
 @dataclass(frozen=True)
 class CashFallbackAdmission:
-    """Outcome of attempting to reserve cash fallback onto ``deepseek-flash``."""
+    """Outcome of attempting to reserve cash fallback onto the configured cash model."""
 
     status: Literal[
         "disabled",
@@ -56,7 +88,7 @@ class CashFallbackAdmission:
         "error",
         "admitted",
     ]
-    model_name: str = UNATTENDED_CASH_FALLBACK_MODEL
+    model_name: str = field(default_factory=resolve_unattended_cash_fallback_model)
     verdict: LeaseVerdict | None = None
     subject_id: str = ""
     run_id: str | None = None
@@ -69,15 +101,16 @@ class CashFallbackAdmission:
 
 
 def unattended_cash_fallback_display_name(
-    model_name: str = UNATTENDED_CASH_FALLBACK_MODEL,
+    model_name: str | None = None,
 ) -> str:
     """Return human-readable display name for the cash fallback model."""
-    shown = _resolve_model_display_name(model_name)
-    if shown and shown != model_name:
+    target = str(model_name or resolve_unattended_cash_fallback_model() or "").strip()
+    if not target:
+        return ""
+    shown = _resolve_model_display_name(target)
+    if shown and shown != target:
         return shown
-    if model_name == UNATTENDED_CASH_FALLBACK_MODEL:
-        return "DeepSeek-V4.1-Flash"
-    return shown or model_name
+    return shown or target
 
 
 def build_daily_admin_notice_delivery_key(
@@ -92,7 +125,7 @@ def format_daily_admin_cash_fallback_notice(
     *,
     subject_id: str,
     cap_usd: Decimal | float,
-    model_name: str = UNATTENDED_CASH_FALLBACK_MODEL,
+    model_name: str | None = None,
     task_label: str | None = None,
 ) -> str:
     """Format the once-per-day-per-subject primary-admin DM notice."""
@@ -111,7 +144,7 @@ def format_daily_admin_cash_fallback_notice(
 def format_cash_fallback_summary_line(
     *,
     charge_usd: Decimal | float | None,
-    model_name: str = UNATTENDED_CASH_FALLBACK_MODEL,
+    model_name: str | None = None,
 ) -> str:
     """Format the first-line summary/delivery notice for cash fallback runs."""
     display_name = unattended_cash_fallback_display_name(model_name)
@@ -130,27 +163,31 @@ async def has_deepseek_cash_credentials(
     allow_platform_fallback: bool = True,
     allow_byok: bool = True,
 ) -> bool:
-    """Return True iff an admissible DeepSeek credential (BYOK or deployment key) is configured.
+    """Return True iff an admissible credential (BYOK or deployment key) is configured for the cash fallback model.
 
     Checked BEFORE calling ``LOCAL_PORT.acquire`` so core installations without
-    DeepSeek credentials — or subagent turns disallowed from using the deployment
-    key by the same-payer rule — skip cash fallback cleanly without reserving budget.
+    configured cash-model credentials — or subagent turns disallowed from using the
+    deployment key by the same-payer rule — skip cash fallback cleanly without reserving budget.
     """
     try:
         from src.llms.llm import LLM as LLMFactory
         from src.server.services.llm.byok import walk_byok_candidates
         from src.server.services.llm.config import deployment_key
 
+        target_model = resolve_unattended_cash_fallback_model()
+        if not target_model:
+            return False
         mc = LLMFactory.get_model_config()
-        if mc.get_model_config(UNATTENDED_CASH_FALLBACK_MODEL) is None:
+        if mc.get_model_config(target_model) is None:
+            return False
+        provider = resolve_unattended_cash_fallback_provider(target_model, model_config=mc)
+        if not provider:
             return False
         if allow_byok:
-            byok_cfg, _ = await walk_byok_candidates(
-                user_id, UNATTENDED_CASH_FALLBACK_PROVIDER, mc
-            )
+            byok_cfg, _ = await walk_byok_candidates(user_id, provider, mc)
             if byok_cfg and byok_cfg.get("api_key"):
                 return True
-        if allow_platform_fallback and deployment_key(UNATTENDED_CASH_FALLBACK_PROVIDER):
+        if allow_platform_fallback and deployment_key(provider):
             return True
         return False
     except Exception:
@@ -213,14 +250,26 @@ async def check_unattended_cash_fallback_eligibility(
             reason="missing_subject_or_run_id",
         )
 
+    target_model = resolve_unattended_cash_fallback_model()
+    if not target_model:
+        return CashFallbackAdmission(
+            status="policy_denied",
+            model_name="",
+            subject_id=subj,
+            run_id=run_id,
+            reason="cash_fallback_model_unconfigured",
+        )
+
     # 1. Provider kill switch / role policy / org policy check
     try:
         from src.dalton.settings import get_dalton_settings
 
         disabled_providers = set(get_dalton_settings().models.disabled_providers or ())
-        if UNATTENDED_CASH_FALLBACK_PROVIDER in disabled_providers:
+        target_provider = resolve_unattended_cash_fallback_provider(target_model)
+        if target_provider and target_provider in disabled_providers:
             return CashFallbackAdmission(
                 status="policy_denied",
+                model_name=target_model,
                 subject_id=subj,
                 run_id=run_id,
                 reason="provider_disabled",
@@ -228,10 +277,11 @@ async def check_unattended_cash_fallback_eligibility(
     except Exception:
         pass
 
-    # 2. Check DeepSeek credentials BEFORE touching budget reservation (design §4.2)
+    # 2. Check cash-model credentials BEFORE touching budget reservation (design §4.2)
     if not allow_platform_fallback and not allow_byok:
         return CashFallbackAdmission(
             status="no_credentials",
+            model_name=target_model,
             subject_id=subj,
             run_id=run_id,
             reason="deepseek_credentials_missing",
@@ -254,6 +304,7 @@ async def check_unattended_cash_fallback_eligibility(
     if not has_cred:
         return CashFallbackAdmission(
             status="no_credentials",
+            model_name=target_model,
             subject_id=subj,
             run_id=run_id,
             reason="deepseek_credentials_missing",
@@ -274,7 +325,7 @@ async def check_unattended_cash_fallback_eligibility(
     if effective_policy is not None:
         allowed_ok, policy_reason = _policy_allows_model(
             effective_policy,
-            UNATTENDED_CASH_FALLBACK_MODEL,
+            target_model,
             "cash",
             model_pref=model_pref,
             ignore_custom_models=True,
@@ -282,6 +333,7 @@ async def check_unattended_cash_fallback_eligibility(
         if not allowed_ok:
             return CashFallbackAdmission(
                 status="policy_denied",
+                model_name=target_model,
                 subject_id=subj,
                 run_id=run_id,
                 reason=policy_reason or "policy_denied",
@@ -352,9 +404,10 @@ async def reserve_unattended_cash_fallback(
             message=str(quota.get("message") or ""),
         )
 
+    target_model = resolve_unattended_cash_fallback_model()
     return CashFallbackAdmission(
         status="admitted",
-        model_name=UNATTENDED_CASH_FALLBACK_MODEL,
+        model_name=target_model,
         verdict=verdict,
         subject_id=subj,
         run_id=run_id,
@@ -370,20 +423,21 @@ def build_unattended_cash_fallback_record(
     subject_id: str = "",
     execution_id: str | None = None,
     task_label: str | None = None,
-    model_name: str = UNATTENDED_CASH_FALLBACK_MODEL,
+    model_name: str | None = None,
 ) -> dict[str, Any]:
     """Build run metadata payload stored under ``subscription_fallback`` for cash fallback."""
+    eff_model = str(model_name or resolve_unattended_cash_fallback_model() or "").strip()
     rec: dict[str, Any] = {
         "scope": "unattended_cash_fallback",
         "cash_fallback": True,
         "original_model": str(original_model or "当前订阅模型").strip(),
-        "fallback_model": model_name,
+        "fallback_model": eff_model,
         "provider": provider,
         "reason": reason or notice_kind,
         "notice_kind": notice_kind,
         "subject_id": str(subject_id or "").strip(),
         "notice": format_cash_fallback_summary_line(
-            charge_usd=None, model_name=model_name
+            charge_usd=None, model_name=eff_model
         ),
     }
     if execution_id:
@@ -476,7 +530,7 @@ async def _resolve_primary_admin_dm_target(admin_user_id: str, conn: Any) -> str
 async def maybe_send_daily_admin_cash_fallback_notice(
     *,
     subject_id: str,
-    model_name: str = UNATTENDED_CASH_FALLBACK_MODEL,
+    model_name: str | None = None,
     task_label: str | None = None,
     thread_id: str | None = None,
     run_id: str | None = None,

@@ -567,12 +567,16 @@ async def resolve_automation_turn_llm_config(
             return None
         from src.dalton.budget.port import LOCAL_PORT
         from src.dalton.llm.unattended_cash_fallback import (
-            UNATTENDED_CASH_FALLBACK_MODEL,
             build_cash_budget_exhausted_http_exception,
             build_unattended_cash_fallback_record,
             check_unattended_cash_fallback_eligibility,
             reserve_unattended_cash_fallback,
+            resolve_unattended_cash_fallback_model,
         )
+
+        cash_model = resolve_unattended_cash_fallback_model()
+        if not cash_model:
+            return None
 
         verdict = None
         if defer_cash_reservation:
@@ -598,7 +602,7 @@ async def resolve_automation_turn_llm_config(
             verdict = admission.verdict
 
         try:
-            cfg = await _resolve_fallback_candidate(UNATTENDED_CASH_FALLBACK_MODEL)
+            cfg = await _resolve_fallback_candidate(cash_model)
             if getattr(cfg, "llm_client", None) is None:
                 builder = getattr(cfg, "get_llm_client", None)
                 if not callable(builder) or builder() is None:
@@ -632,7 +636,7 @@ async def resolve_automation_turn_llm_config(
             execution_id=execution_id,
             task_label=task_label,
             model_name=getattr(getattr(cfg, "llm", None), "name", None)
-            or UNATTENDED_CASH_FALLBACK_MODEL,
+            or cash_model,
         )
         return cfg, rec
 
@@ -992,7 +996,11 @@ def _cash_fallback_model_from_metadata(metadata: Any) -> str:
             raw = str(fb.get("fallback_model") or "").strip()
             if raw:
                 return raw
-    return "deepseek-flash"
+    from src.dalton.llm.unattended_cash_fallback import (
+        resolve_unattended_cash_fallback_model,
+    )
+
+    return resolve_unattended_cash_fallback_model()
 
 
 async def get_execution_fallback_notice(

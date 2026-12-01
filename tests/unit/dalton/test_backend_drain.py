@@ -100,7 +100,10 @@ def test_d066_migration_single_head_and_ddl() -> None:
     cfg = Config(str(REPO_ROOT / "src" / "dalton" / "alembic.ini"))
     cfg.set_main_option("script_location", str(REPO_ROOT / "src" / "dalton" / "migrations"))
     script_dir = ScriptDirectory.from_config(cfg)
-    assert script_dir.get_heads() == ["d066"]
+    rev = script_dir.get_revision("d066")
+    assert rev is not None
+    assert rev.down_revision == "d065"
+    assert script_dir.get_heads() == ["d067"]
 
     up_sql: list[str] = []
     down_sql: list[str] = []

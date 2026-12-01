@@ -964,23 +964,35 @@ async def astream_ptc_workflow(
         from src.dalton.llm.unattended_fallback import is_unattended_turn as _is_unattended_turn_fn
         from src.dalton.settings import is_unattended_cash_fallback_enabled as _is_ucash_enabled_fn
 
+        _ucash_enabled = _is_ucash_enabled_fn()
         _is_unattended_for_subagents = _is_unattended_turn_fn(
             request,
             run_metadata=run_metadata,
             from_service=from_server,
         )
         _ucash_info = getattr(config, "_dalton_unattended_cash_fallback", None)
+        _ucash_dict = _ucash_info if isinstance(_ucash_info, dict) and _ucash_info else None
         _fb_meta = (run_metadata or {}).get("subscription_fallback") if isinstance(run_metadata, dict) else None
         _is_ucash_turn = bool(
-            _ucash_info
-            or (isinstance(_fb_meta, dict) and _fb_meta.get("cash_fallback") is True)
+            _ucash_enabled
+            and (
+                _ucash_dict is not None
+                or (isinstance(_fb_meta, dict) and _fb_meta.get("cash_fallback") is True)
+            )
         )
         _dormant_ucash_gate = bool(
-            not _is_ucash_turn
+            _ucash_enabled
+            and not _is_ucash_turn
             and _is_unattended_for_subagents
-            and _is_ucash_enabled_fn()
             and not _local_gate_enabled_fn()
         )
+        _ucash_gate_kwargs: dict[str, Any] = {}
+        if _is_ucash_turn:
+            _ucash_gate_kwargs["is_unattended_fallback"] = True
+            if _ucash_dict is not None and _ucash_dict.get("verdict") is not None:
+                _ucash_gate_kwargs["initial_verdict"] = _ucash_dict.get("verdict")
+        elif _dormant_ucash_gate:
+            _ucash_gate_kwargs["dormant_until_cash_fallback"] = True
         credit_gate = build_run_credit_gate(
             identity.recorded_as,
             run_id,
@@ -989,19 +1001,12 @@ async def astream_ptc_workflow(
             effective_model,
             is_byok=own_key,
             sender=user_id,
-            is_unattended_fallback=_is_ucash_turn,
-            initial_verdict=(
-                _ucash_info.get("verdict") if isinstance(_ucash_info, dict) else None
-            ),
-            **(
-                {"dormant_until_cash_fallback": True}
-                if _dormant_ucash_gate
-                else {}
-            ),
+            **_ucash_gate_kwargs,
         )
         if _is_ucash_turn:
             from src.dalton.llm.unattended_cash_fallback import (
                 maybe_send_daily_admin_cash_fallback_notice,
+                resolve_unattended_cash_fallback_model,
             )
 
             _ucash_task_label = (
@@ -1012,7 +1017,7 @@ async def astream_ptc_workflow(
             asyncio.create_task(
                 maybe_send_daily_admin_cash_fallback_notice(
                     subject_id=identity.recorded_as,
-                    model_name=effective_model or "deepseek-flash",
+                    model_name=effective_model or resolve_unattended_cash_fallback_model(),
                     task_label=_ucash_task_label,
                     thread_id=thread_id,
                     run_id=run_id,

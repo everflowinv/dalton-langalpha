@@ -1452,12 +1452,16 @@ async def resolve_turn_config_with_automation_inheritance(
             return None
         from src.dalton.budget.port import LOCAL_PORT
         from src.dalton.llm.unattended_cash_fallback import (
-            UNATTENDED_CASH_FALLBACK_MODEL,
             build_cash_budget_exhausted_http_exception,
             build_unattended_cash_fallback_record,
             check_unattended_cash_fallback_eligibility,
             reserve_unattended_cash_fallback,
+            resolve_unattended_cash_fallback_model,
         )
+
+        cash_model = resolve_unattended_cash_fallback_model()
+        if not cash_model:
+            return None
 
         verdict = None
         if defer_cash_reservation:
@@ -1483,7 +1487,7 @@ async def resolve_turn_config_with_automation_inheritance(
             verdict = admission.verdict
 
         try:
-            cfg = await _resolve_unattended_candidate(UNATTENDED_CASH_FALLBACK_MODEL)
+            cfg = await _resolve_unattended_candidate(cash_model)
             if getattr(cfg, "llm_client", None) is None:
                 builder = getattr(cfg, "get_llm_client", None)
                 if not callable(builder) or builder() is None:
@@ -1527,7 +1531,7 @@ async def resolve_turn_config_with_automation_inheritance(
             execution_id=exec_id,
             task_label=task_label,
             model_name=getattr(getattr(cfg, "llm", None), "name", None)
-            or UNATTENDED_CASH_FALLBACK_MODEL,
+            or cash_model,
         )
         if on_fallback is not None:
             on_fallback(record)

@@ -192,12 +192,16 @@ async def _try_subagent_cash_fallback(
     """
     from ptc_agent.agent.middleware.credit_gate import current_credit_gate
     from src.dalton.llm.unattended_cash_fallback import (
-        UNATTENDED_CASH_FALLBACK_MODEL,
         maybe_send_daily_admin_cash_fallback_notice,
         reserve_unattended_cash_fallback,
+        resolve_unattended_cash_fallback_model,
     )
 
     if not _is_unattended_cash_active(unattended_turn):
+        return None, None
+
+    cash_model = resolve_unattended_cash_fallback_model()
+    if not cash_model:
         return None, None
 
     gate = current_credit_gate.get()
@@ -262,11 +266,12 @@ async def _try_subagent_cash_fallback(
     if not admission.admitted or admission.verdict is None:
         return None, None
 
+    cash_model = admission.model_name or cash_model
     picked: TaskModel | None = None
     if task_models is not None and callable(getattr(task_models, "resolve", None)):
         try:
             resolved = await task_models.resolve(
-                TaskAsk(model=UNATTENDED_CASH_FALLBACK_MODEL), subagent_type
+                TaskAsk(model=cash_model), subagent_type
             )
             if resolved is not None and not isinstance(resolved, TaskModelRefused):
                 picked = resolved
@@ -274,7 +279,7 @@ async def _try_subagent_cash_fallback(
             logger.warning(
                 "[SubagentQuotaFallback] Cash fallback model resolution raised",
                 subagent_type=subagent_type,
-                model=UNATTENDED_CASH_FALLBACK_MODEL,
+                model=cash_model,
                 error=str(exc),
             )
             if not was_already_unattended:
@@ -290,11 +295,11 @@ async def _try_subagent_cash_fallback(
             return None, None
     else:
         _, clients_by_name = _candidate_names_and_clients(mw, "")
-        cand_client = clients_by_name.get(UNATTENDED_CASH_FALLBACK_MODEL)
+        cand_client = clients_by_name.get(cash_model)
         if cand_client is not None:
             picked = TaskModel(
-                name=UNATTENDED_CASH_FALLBACK_MODEL,
-                display_name=UNATTENDED_CASH_FALLBACK_MODEL,
+                name=cash_model,
+                display_name=cash_model,
                 client=cand_client,
                 guidance=None,
                 model=None,
@@ -324,7 +329,7 @@ async def _try_subagent_cash_fallback(
     try:
         await maybe_send_daily_admin_cash_fallback_notice(
             subject_id=eff_subject,
-            model_name=picked.name or UNATTENDED_CASH_FALLBACK_MODEL,
+            model_name=picked.name or cash_model,
             run_id=eff_run_id,
         )
     except Exception:

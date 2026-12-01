@@ -165,6 +165,7 @@ class DaltonAutonomyConfig(BaseModel):
     backoff: DaltonBackoffConfig = Field(default_factory=DaltonBackoffConfig)
     vendor_quota_alert_ratio: float = Field(default=0.8, gt=0, le=1.0)
     unattended_cash_fallback_enabled: bool = False
+    unattended_cash_fallback_model: str = ""
     est_cost_by_kind: dict[str, float] = Field(
         default_factory=lambda: {
             "initial_coverage": 4.50,
@@ -2516,7 +2517,7 @@ def is_unattended_quota_fallback_enabled() -> bool:
 
 
 def is_unattended_cash_fallback_enabled() -> bool:
-    """Switch for unattended-turn cash model fallback to ``deepseek-flash`` (default ``False``).
+    """Switch for unattended-turn cash model fallback (default ``False``).
 
     Reads ``DALTON_UNATTENDED_CASH_FALLBACK_ENABLED`` -> YAML
     ``autonomy.unattended_cash_fallback_enabled`` -> ``False``.
@@ -2527,6 +2528,13 @@ def is_unattended_cash_fallback_enabled() -> bool:
         "unattended_cash_fallback_enabled",
         default=False,
     )
+
+
+def get_unattended_cash_fallback_model() -> str:
+    """Return configured unattended cash fallback model from ``dalton.yaml`` / ``dalton.core.yaml``."""
+    return str(
+        getattr(get_dalton_config().autonomy, "unattended_cash_fallback_model", "") or ""
+    ).strip()
 
 
 def is_channel_quota_fallback_enabled(*, platform: str | None = None) -> bool:
