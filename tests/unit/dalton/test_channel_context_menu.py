@@ -589,6 +589,8 @@ def _seed_base_db() -> _InMemoryContextMenuDB:
 def _patch_common(monkeypatch: pytest.MonkeyPatch, *, enabled: bool = True) -> None:
     verify_epoch = create_autospec(wx_db.verify_gateway_epoch_in_tx, return_value=1)
     monkeypatch.setattr(wx_db, "verify_gateway_epoch_in_tx", verify_epoch)
+    recheck_epoch = create_autospec(wx_db.recheck_gateway_epoch_in_tx, return_value=1)
+    monkeypatch.setattr(wx_db, "recheck_gateway_epoch_in_tx", recheck_epoch)
 
     async def _fake_tier(uid: str, **_kwargs: Any) -> str:
         return "external" if uid == USER_EXT else "internal"
