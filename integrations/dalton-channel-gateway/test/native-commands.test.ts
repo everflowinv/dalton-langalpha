@@ -1590,6 +1590,7 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
       ["workspace", "skipped"],
       ["new", "skipped"],
       ["stop", "skipped"],
+      ["转入 Everflow 研判", "skipped"],
     ]);
   });
 });
@@ -2450,6 +2451,7 @@ describe("Localization query preservation, PATCH verification, partial-apply out
       ["workspace", "created", "dc_created_ws"],
       ["new", "failed", undefined],
       ["stop", "skipped", undefined],
+      ["转入 Everflow 研判", "skipped", undefined],
     ]);
     expect(dcJsonOut.text()).not.toContain(TEST_DISCORD_BOT_TOKEN);
     expect(dcJsonErr.text()).not.toContain(TEST_DISCORD_BOT_TOKEN);
@@ -2507,8 +2509,9 @@ describe("Localization query preservation, PATCH verification, partial-apply out
       }
       if (rec.method === "POST" && rec.pathname === base) {
         const body = rec.jsonBody as Record<string, unknown>;
+        const idSlug = String(body.name).replace(/\s+/g, "_");
         sendJson(res, 201, {
-          id: `id_${String(body.name)}`,
+          id: `id_${idSlug}`,
           ...body,
         });
         return;
@@ -3320,8 +3323,9 @@ describe("Structured result sanitization, JSON integrity, and dynamic token scru
           req.socket.destroy();
           return;
         }
+        const idSlug = String(body.name).replace(/\s+/g, "_");
         const created: DiscordCmd = {
-          id: `id_${String(body.name)}_${OPAQUE_BOT_TOKEN}`,
+          id: `id_${idSlug}_${OPAQUE_BOT_TOKEN}`,
           ...body,
         };
         store.push(created);
@@ -3405,7 +3409,7 @@ describe("Structured result sanitization, JSON integrity, and dynamic token scru
       ["workspace", "id_ws_[REDACTED]"],
       ["new", "id_new_[REDACTED]"],
       ["stop", "id_stop_[REDACTED]"],
-      ["转入 Everflow 研判", "id_转入 Everflow 研判_[REDACTED]"],
+      ["转入 Everflow 研判", "id_转入_Everflow_研判_[REDACTED]"],
     ]);
   });
 
