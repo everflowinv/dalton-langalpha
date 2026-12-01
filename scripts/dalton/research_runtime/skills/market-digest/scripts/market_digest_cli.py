@@ -2090,6 +2090,7 @@ def _run_feishu_shadow_mailboxes(
     now_ms = int(time.time() * 1000)
     batch_id = f"shadow_{date_str}_{period}"
     shadow_items = []
+    seen_shadow_keys = set()
     failed_reads = 0
     shadow_coverage = {
         "pages": 0,
@@ -2154,16 +2155,20 @@ def _run_feishu_shadow_mailboxes(
                     batch_id=batch_id,
                     committed_at=fmi.utc_now_iso(),
                 )
-                shadow_items.append({
-                    "mailbox_key": _mb,
-                    "feishu_message_id": fmsg_id,
-                    "source_type": stype,
-                    "dedupe_key": mail["dedupe_key"],
-                    "rfc_message_id": mail["rfc_message_id"],
-                    "body_sha256": mail["body_sha256"],
-                    "internal_date_ms": internal_ms,
-                    "image_count": img_cnt,
-                })
+                shadow_key = (_mb, str(fmsg_id or "").strip())
+                if not shadow_key[1] or shadow_key not in seen_shadow_keys:
+                    if shadow_key[1]:
+                        seen_shadow_keys.add(shadow_key)
+                    shadow_items.append({
+                        "mailbox_key": _mb,
+                        "feishu_message_id": fmsg_id,
+                        "source_type": stype,
+                        "dedupe_key": mail["dedupe_key"],
+                        "rfc_message_id": mail["rfc_message_id"],
+                        "body_sha256": mail["body_sha256"],
+                        "internal_date_ms": internal_ms,
+                        "image_count": img_cnt,
+                    })
                 return internal_ms
 
             for folder_id in _feishu_folders_for_mailbox(config, mailbox_key):
@@ -2570,13 +2575,52 @@ def _finalize_shadow_compare_after_gmail(
     return shadow_summary
 
 
-def _extract_shadow_compare_from_formal_digest(formal_doc, *, data_root=None):
+def _fetch_gmail_message_full_readonly(msg_id):
+    """Read-only Gmail full message fetch for isolated shadow reconciliation.
+
+    Uses ``gmail users messages get --params '{"userId":"me","id":...,"format":"full"}'``
+    only (never modifies labels or message state).
+    """
+    eid = str(msg_id or "").strip()
+    if not eid:
+        raise ValueError("MissingEmailId")
+    msg = gws_run(
+        "gmail",
+        "users",
+        "messages",
+        "get",
+        "--params",
+        json.dumps({"userId": "me", "id": eid, "format": "full"}),
+    )
+    fmi = feishu_ingest_helpers()
+    if not isinstance(msg, dict) or not isinstance(msg.get("payload"), dict):
+        raise ValueError("InvalidGmailMessagePayload")
+    fetched_id = msg.get("id")
+    if not isinstance(fetched_id, str) or fetched_id.strip() != eid:
+        raise ValueError("GmailMessageIdMismatch")
+    if fmi.extract_valid_gmail_headers(msg) is None:
+        raise ValueError("InvalidGmailMessageHeaders")
+    return msg
+
+
+def _extract_shadow_compare_from_formal_digest(
+    formal_doc,
+    *,
+    data_root=None,
+    fetch_gmail_message_fn=None,
+):
     """Extract Gmail production compare items strictly inside the isolated shadow subprocess
     from the already-persisted formal digest JSON and read-only formal artifacts on disk.
 
+    When a formal email lacks a complete local MIME payload on disk (e.g. no-image sales-notes
+    emails whose formal JSON omits RFC ``Message-ID`` and truncates body at 50,000 chars, or
+    excluded FUNDA AI non-research emails whose formal body is emptied), performs a read-only
+    Gmail ``messages.get(format="full")`` refetch by Gmail message ID instead of hashing the
+    formal digest's truncated/stripped body. Any refetch failure marks the shift failed.
+
     Never mutates formal files and never raises; returns ``(items, prod_coverage, error_code)``.
-    Any schema, artifact-read, or extraction error clears partial items and returns an explicit
-    ``error_code`` so the shift's shadow compare is marked failed rather than empty-green.
+    Any schema, artifact-read, refetch, or extraction error clears partial items and returns an
+    explicit ``error_code`` so the shift's shadow compare is marked failed rather than empty-green.
     """
     if not isinstance(formal_doc, dict) or not isinstance(formal_doc.get("emails"), list):
         return None, None, "shadow_formal_output_invalid"
@@ -2584,6 +2628,7 @@ def _extract_shadow_compare_from_formal_digest(formal_doc, *, data_root=None):
     prod_coverage = dict(raw_cov) if isinstance(raw_cov, dict) else None
     root = Path(data_root) if data_root is not None else DATA_ROOT
     queue_dir = root / "state" / "research-images" / "queue"
+    gmail_fetcher = fetch_gmail_message_fn or _fetch_gmail_message_full_readonly
     try:
         fmi = feishu_ingest_helpers()
         from research_image_ingest import gmail_items
@@ -2594,9 +2639,12 @@ def _extract_shadow_compare_from_formal_digest(formal_doc, *, data_root=None):
         for e in formal_doc["emails"]:
             if not isinstance(e, dict):
                 return None, prod_coverage, "shadow_formal_output_invalid"
-            eid = str(e.get("id") or "")
+            eid = str(e.get("id") or "").strip()
+            if not eid:
+                return None, prod_coverage, "shadow_formal_output_invalid"
             source_type = str(e.get("source") or "sales-notes").strip() or "sales-notes"
             mime_payload = None
+            refetched_from_gmail = False
 
             orig_rel = e.get("original_path")
             if isinstance(orig_rel, str) and orig_rel.strip():
@@ -2609,7 +2657,9 @@ def _extract_shadow_compare_from_formal_digest(formal_doc, *, data_root=None):
                         with open(orig_resolved, encoding="utf-8") as ofh:
                             parsed_orig = json.load(ofh)
                         if isinstance(parsed_orig, dict):
-                            mime_payload = parsed_orig
+                            orig_id = parsed_orig.get("id")
+                            if isinstance(orig_id, str) and orig_id.strip() == eid:
+                                mime_payload = parsed_orig
 
             img_job = e.get("image_job")
             job_key = (
@@ -2617,40 +2667,81 @@ def _extract_shadow_compare_from_formal_digest(formal_doc, *, data_root=None):
                 if isinstance(img_job, dict)
                 else ""
             )
-            if mime_payload is None and job_key:
-                if queue_resolved is None:
-                    return None, prod_coverage, "shadow_sample_extract_failed:ImageJobUnavailable"
+            if mime_payload is None and job_key and queue_resolved is not None:
                 qpath = (queue_dir / f"{job_key}.json").resolve()
-                if not qpath.is_relative_to(queue_resolved) or not qpath.is_file():
-                    return None, prod_coverage, "shadow_sample_extract_failed:ImageJobUnavailable"
-                with open(qpath, encoding="utf-8") as qfh:
-                    qdoc = json.load(qfh)
-                if not isinstance(qdoc, dict):
-                    return None, prod_coverage, "shadow_sample_extract_failed:ImageJobInvalid"
-                if qdoc.get("kind") == "gmail" and isinstance(qdoc.get("payload"), dict):
-                    mime_payload = qdoc["payload"]
+                if qpath.is_relative_to(queue_resolved) and qpath.is_file():
+                    with open(qpath, encoding="utf-8") as qfh:
+                        qdoc = json.load(qfh)
+                    if not isinstance(qdoc, dict):
+                        return None, prod_coverage, "shadow_sample_extract_failed:ImageJobInvalid"
+                    if qdoc.get("kind") == "gmail" and isinstance(qdoc.get("payload"), dict):
+                        q_payload = qdoc["payload"]
+                        q_payload_id = q_payload.get("id")
+                        if isinstance(q_payload_id, str) and q_payload_id.strip() == eid:
+                            mime_payload = q_payload
 
-            if mime_payload is not None:
-                rfc_raw = _extract_gmail_rfc_message_id({"_mime_payload": mime_payload})
-            else:
-                rfc_raw = str(e.get("rfc_message_id") or "").strip()
-
-            body_text = str(e.get("body") or "")
+            formal_body = str(e.get("body") or "")
             expected_len = int(e.get("body_length") or 0)
-            if mime_payload is not None and (
-                (not body_text and expected_len > 0) or len(body_text) < expected_len
-            ):
-                extracted_body = extract_body(mime_payload.get("payload", {}))
-                if extracted_body:
-                    body_text = extracted_body
+            if expected_len < 0:
+                return None, prod_coverage, "shadow_formal_output_invalid"
+            research_eligible = e.get("research_eligible") is not False
+
+            needs_refetch = mime_payload is None
+            if not needs_refetch:
+                payload_id = mime_payload.get("id")
+                id_ok = isinstance(payload_id, str) and payload_id.strip() == eid
+                payload_node = mime_payload.get("payload")
+                headers_ok = fmi.extract_valid_gmail_headers(mime_payload) is not None
+                extracted_disk_body = extract_body(payload_node) if isinstance(payload_node, dict) else ""
+                body_incomplete = (
+                    (expected_len > 0 and len(extracted_disk_body) < expected_len)
+                    or (
+                        not extracted_disk_body
+                        and (
+                            (not research_eligible)
+                            or (not formal_body and expected_len > 0)
+                            or (len(formal_body) < expected_len)
+                        )
+                    )
+                )
+                if not id_ok or not headers_ok or body_incomplete:
+                    needs_refetch = True
+
+            if needs_refetch:
+                try:
+                    fetched_msg = gmail_fetcher(eid)
+                except Exception as exc:
+                    log(
+                        f"Shadow read-only Gmail refetch failed for id={eid or '<missing>'} "
+                        f"({type(exc).__name__})"
+                    )
+                    return None, prod_coverage, f"shadow_gmail_refetch_failed:{type(exc).__name__}"
+                if (
+                    not isinstance(fetched_msg, dict)
+                    or not isinstance(fetched_msg.get("payload"), dict)
+                ):
+                    return None, prod_coverage, "shadow_gmail_refetch_failed:InvalidPayload"
+                fetched_id = fetched_msg.get("id")
+                if not isinstance(fetched_id, str) or fetched_id.strip() != eid:
+                    return None, prod_coverage, "shadow_gmail_refetch_failed:IdMismatch"
+                if fmi.extract_valid_gmail_headers(fetched_msg) is None:
+                    return None, prod_coverage, "shadow_gmail_refetch_failed:InvalidHeaders"
+                mime_payload = fetched_msg
+                refetched_from_gmail = True
+
+            rfc_raw = _extract_gmail_rfc_message_id({"_mime_payload": mime_payload})
+            extracted_body = extract_body(mime_payload.get("payload", {}))
+            if refetched_from_gmail:
+                if expected_len > 0 and not extracted_body:
+                    return None, prod_coverage, "shadow_gmail_refetch_failed:EmptyBody"
+                if expected_len > 0 and len(extracted_body) < expected_len:
+                    return None, prod_coverage, "shadow_gmail_refetch_failed:TruncatedBody"
+                body_text = extracted_body
+            else:
+                body_text = extracted_body if extracted_body else formal_body
 
             _dkey, norm_rfc, body_sha = fmi.compute_mail_dedupe_key(rfc_raw, body_text)
-            if mime_payload is not None:
-                image_count = len(gmail_items(mime_payload))
-            elif job_key:
-                return None, prod_coverage, "shadow_sample_extract_failed:ImageJobUnavailable"
-            else:
-                image_count = 0
+            image_count = len(gmail_items(mime_payload))
 
             items.append({
                 "id": eid,
@@ -2872,57 +2963,71 @@ def cmd_shadow_compare(args, config):
 
     prod_compare_items = []
     prod_coverage = None
+    override_prod_coverage = None
     compare_input_error = None
     formal_digest_file = getattr(args, "formal_digest_file", None)
     formal_empty_shift = bool(getattr(args, "formal_empty_shift", False))
     formal_coverage_json = getattr(args, "formal_coverage_json", None)
 
+    if formal_coverage_json:
+        try:
+            parsed_cov = json.loads(formal_coverage_json)
+            if isinstance(parsed_cov, dict):
+                override_prod_coverage = parsed_cov
+            else:
+                compare_input_error = "shadow_formal_coverage_invalid"
+        except Exception:
+            compare_input_error = "shadow_formal_coverage_invalid"
+
     if formal_empty_shift:
         prod_compare_items = []
-        if formal_coverage_json:
-            try:
-                parsed_cov = json.loads(formal_coverage_json)
-                if isinstance(parsed_cov, dict):
-                    prod_coverage = parsed_cov
-                else:
-                    compare_input_error = "shadow_formal_coverage_invalid"
-            except Exception:
-                compare_input_error = "shadow_formal_coverage_invalid"
+        prod_coverage = override_prod_coverage
     elif formal_digest_file:
         fp = Path(formal_digest_file)
         if not fp.is_file():
-            compare_input_error = "shadow_formal_output_missing"
+            compare_input_error = compare_input_error or "shadow_formal_output_missing"
             log("Formal digest output file missing; marking shift shadow compare failed")
         else:
             try:
                 with open(fp, encoding="utf-8") as fh:
                     formal_doc = json.load(fh)
             except Exception as exc:
-                compare_input_error = f"shadow_formal_output_read_failed:{type(exc).__name__}"
+                compare_input_error = compare_input_error or f"shadow_formal_output_read_failed:{type(exc).__name__}"
                 log(
                     f"Could not read formal digest output file ({type(exc).__name__}); marking shift shadow compare failed"
                 )
             else:
-                extracted_items, extracted_cov, extract_err = _extract_shadow_compare_from_formal_digest(
-                    formal_doc,
-                    data_root=DATA_ROOT,
-                )
-                if extract_err is not None:
-                    compare_input_error = extract_err
-                    if isinstance(extracted_cov, dict):
-                        prod_coverage = extracted_cov
+                if shadow_failure_reason is not None or compare_input_error is not None:
+                    raw_cov = formal_doc.get("mail_fetch") if isinstance(formal_doc, dict) else None
+                    extracted_cov = dict(raw_cov) if isinstance(raw_cov, dict) else None
+                    prod_coverage = (
+                        override_prod_coverage
+                        if override_prod_coverage is not None
+                        else extracted_cov
+                    )
                 else:
-                    prod_compare_items = extracted_items or []
-                    prod_coverage = extracted_cov
-                    if (
-                        not getattr(args, "date", None)
-                        and isinstance(formal_doc, dict)
-                        and isinstance(formal_doc.get("date"), str)
-                        and formal_doc["date"].strip()
-                    ):
-                        date_str = formal_doc["date"].strip()
+                    extracted_items, extracted_cov, extract_err = _extract_shadow_compare_from_formal_digest(
+                        formal_doc,
+                        data_root=DATA_ROOT,
+                    )
+                    prod_coverage = (
+                        override_prod_coverage
+                        if override_prod_coverage is not None
+                        else extracted_cov
+                    )
+                    if extract_err is not None:
+                        compare_input_error = extract_err
+                    else:
+                        prod_compare_items = extracted_items or []
+                        if (
+                            not getattr(args, "date", None)
+                            and isinstance(formal_doc, dict)
+                            and isinstance(formal_doc.get("date"), str)
+                            and formal_doc["date"].strip()
+                        ):
+                            date_str = formal_doc["date"].strip()
     else:
-        compare_input_error = "shadow_formal_output_missing"
+        compare_input_error = compare_input_error or "shadow_formal_output_missing"
 
     if compare_input_error and not shadow_failure_reason:
         shadow_failure_reason = compare_input_error
@@ -4258,7 +4363,7 @@ def main():
     p_shadow.add_argument("--mail-proxy-stdin", action="store_true", help="Read Feishu UDS proxy descriptor JSON from stdin")
     p_shadow.add_argument("--formal-digest-file", help="Path to persisted formal digest JSON file to extract Gmail baseline from (read-only)")
     p_shadow.add_argument("--formal-empty-shift", action="store_true", help="Formal Gmail shift completed with no_new_emails (no digest JSON file written)")
-    p_shadow.add_argument("--formal-coverage-json", help="Optional JSON string carrying formal Gmail mail_fetch coverage for empty shifts")
+    p_shadow.add_argument("--formal-coverage-json", help="Optional JSON string carrying the current shift's formal Gmail mail_fetch coverage (takes precedence over archived digest mail_fetch)")
 
     # backfill-dedupe-keys
     sub.add_parser("backfill-dedupe-keys", help="Backfill RFC Message-ID & body SHA-256 dedupe keys in vectors.db")

@@ -576,16 +576,19 @@ async def _count_running_executions(
             return int(row["running_count"]) if row else 0
 
 
-async def fetch_bridge_tracker_runtime_info(
+def resolve_tracker_calendar_bridge_target(
     *,
     bridge_url: str | None = None,
     admin_token: str | None = None,
-    http_client: Any = None,
-    timeout_s: float = 20.0,
-) -> dict[str, Any] | None:
-    """Query the running researchdata bridge's ``GET /internal/tracker-calendar/runtime-info``."""
-    import httpx
+) -> tuple[str, str, dict[str, str], bool] | None:
+    """Resolve tracker-calendar internal endpoint base URL, admin token, and headers by cutover state.
 
+    Shared by ``runtime-info``, ``get_event``, and ``health_check`` probe steps:
+    - ``b4_forwarding`` / ``b4_discord_only`` -> ``dalton-research-host`` (``:8951``) +
+      ``DALTON_RESEARCH_ADMIN_TOKEN`` (unless explicit ``--bridge-url`` / ``admin_token`` passed).
+    - ``b3b_steady`` (or rollback) -> legacy bridge (``:8960``) + ``DALTON_BRIDGE_ADMIN_TOKEN``.
+    - ``cutover_mode_conflict`` -> ``None`` (fail-closed).
+    """
     from src.dalton.capabilities import ConnectorCutoverState, resolve_connector_cutover_state
     from src.dalton.settings import (
         get_dalton_bridge_admin_token,
@@ -615,13 +618,33 @@ async def fetch_bridge_tracker_runtime_info(
     token = str(admin_token or default_token or "").strip()
     if not base or not token:
         return None
-    url = f"{base}{BRIDGE_RUNTIME_INFO_PATH}"
     headers = {
         "Authorization": f"Bearer {token}",
         "X-Dalton-Bridge-Token": token,
     }
     if use_research_host:
         headers["X-Dalton-Research-Admin-Token"] = token
+    return base, token, headers, use_research_host
+
+
+async def fetch_bridge_tracker_runtime_info(
+    *,
+    bridge_url: str | None = None,
+    admin_token: str | None = None,
+    http_client: Any = None,
+    timeout_s: float = 20.0,
+) -> dict[str, Any] | None:
+    """Query the running tracker-calendar host's ``GET /internal/tracker-calendar/runtime-info``."""
+    import httpx
+
+    resolved = resolve_tracker_calendar_bridge_target(
+        bridge_url=bridge_url,
+        admin_token=admin_token,
+    )
+    if resolved is None:
+        return None
+    base, _token, headers, _use_research_host = resolved
+    url = f"{base}{BRIDGE_RUNTIME_INFO_PATH}"
     timeout_cfg = httpx.Timeout(
         connect=min(5.0, timeout_s),
         read=timeout_s,
@@ -665,28 +688,32 @@ async def fetch_bridge_legacy_gws_event(
     http_client: Any = None,
     timeout_s: float = 15.0,
 ) -> dict[str, Any] | None:
-    """Read a single calendar event by ID via the running research bridge's restricted ``gws``
-    subprocess (``POST /internal/tracker-calendar/legacy-gws`` with ``operation='get_event'``).
+    """Read a single calendar event by ID via the cutover-resolved tracker-calendar host's
+    restricted ``gws`` subprocess (``POST /internal/tracker-calendar/legacy-gws`` with
+    ``operation='get_event'``).
 
     Never invokes ``gws`` directly from the current shell environment.
     """
     import httpx
 
-    from src.dalton.settings import get_dalton_bridge_admin_token, get_dalton_bridge_base_url
-
-    base = str(bridge_url or get_dalton_bridge_base_url() or "").strip().rstrip("/")
-    token = str(admin_token or get_dalton_bridge_admin_token() or "").strip()
-    if not base or not token or not str(event_id or "").strip():
+    cleaned_event_id = str(event_id or "").strip()
+    if not cleaned_event_id:
         return None
+    resolved = resolve_tracker_calendar_bridge_target(
+        bridge_url=bridge_url,
+        admin_token=admin_token,
+    )
+    if resolved is None:
+        return None
+    base, _token, resolved_headers, _use_research_host = resolved
     url = f"{base}{BRIDGE_LEGACY_GWS_PATH}"
     headers = {
+        **resolved_headers,
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {token}",
-        "X-Dalton-Bridge-Token": token,
     }
     req_body = {
         "operation": "get_event",
-        "arguments": {"event_id": str(event_id).strip()},
+        "arguments": {"event_id": cleaned_event_id},
         "timeout_s": min(max(float(timeout_s), 1.0), 25.0),
     }
     timeout_cfg = httpx.Timeout(
@@ -722,20 +749,21 @@ async def fetch_bridge_legacy_gws_health(
     http_client: Any = None,
     timeout_s: float = 20.0,
 ) -> dict[str, Any] | None:
-    """Invoke ``POST /internal/tracker-calendar/legacy-gws`` with ``health_check``."""
+    """Invoke ``POST /internal/tracker-calendar/legacy-gws`` with ``health_check``
+    against the cutover-resolved tracker-calendar host."""
     import httpx
 
-    from src.dalton.settings import get_dalton_bridge_admin_token, get_dalton_bridge_base_url
-
-    base = str(bridge_url or get_dalton_bridge_base_url() or "").strip().rstrip("/")
-    token = str(admin_token or get_dalton_bridge_admin_token() or "").strip()
-    if not base or not token:
+    resolved = resolve_tracker_calendar_bridge_target(
+        bridge_url=bridge_url,
+        admin_token=admin_token,
+    )
+    if resolved is None:
         return None
+    base, _token, resolved_headers, _use_research_host = resolved
     url = f"{base}{BRIDGE_LEGACY_GWS_PATH}"
     headers = {
+        **resolved_headers,
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {token}",
-        "X-Dalton-Bridge-Token": token,
     }
     req_body = {"operation": "health_check", "arguments": {}, "timeout_s": min(timeout_s, 25.0)}
     timeout_cfg = httpx.Timeout(
@@ -2914,7 +2942,7 @@ def build_parser() -> argparse.ArgumentParser:
             "--owner-id", default=os.getenv("DALTON_TRACKER_CALENDAR_OWNER_ID", "")
         )
         p_prod.add_argument("--calendar-id", default="")
-        p_prod.add_argument("--bridge-url", default=os.getenv("DALTON_BRIDGE_URL", ""))
+        p_prod.add_argument("--bridge-url", default="")
         p_prod.add_argument(
             "--require-write",
             action="store_true",
@@ -2939,7 +2967,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--owner-id", default=os.getenv("DALTON_TRACKER_CALENDAR_OWNER_ID", "")
     )
     p_write.add_argument("--calendar-id", default="")
-    p_write.add_argument("--bridge-url", default=os.getenv("DALTON_BRIDGE_URL", ""))
+    p_write.add_argument("--bridge-url", default="")
 
     p_drain = sub.add_parser(
         "drain",

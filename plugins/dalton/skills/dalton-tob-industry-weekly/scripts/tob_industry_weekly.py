@@ -237,9 +237,42 @@ def word_count(text: str) -> int:
     return len(english) + len(chinese)
 
 
+def _resolve_cnhk_entry() -> str:
+    helper_path = (
+        Path(__file__).resolve().parents[2]
+        / "dalton-conventions"
+        / "scripts"
+        / "connector_transport.py"
+    )
+    if helper_path.is_file():
+        spec = importlib.util.spec_from_file_location("_dalton_ct_tob", helper_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            fn = getattr(mod, "resolve_batch4_plan_entry", None)
+            if callable(fn):
+                return str(fn("dalton_cnhk"))
+    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
+    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
+    if raw_b4 in {"1", "true", "yes", "on"} and raw_mode not in {"", "full"}:
+        return "dedicated"
+    if raw_b4 in {"", "0", "false", "no", "off"} and raw_mode in {"", "full"}:
+        return "legacy"
+    return "unavailable"
+
+
+def _is_batch4_cnhk_active() -> bool:
+    return _resolve_cnhk_entry() == "dedicated"
+
+
 def _network_probe() -> dict[str, str]:
-    """Filings come from finance(). This probe does not open a socket."""
-    return {"detail": "公告由 finance 取数，脚本不打开网络连接"}
+    """Filings come from dedicated MCP connectors (dalton_sec / dalton_cnhk) in Batch 4, or finance() in b3b_steady."""
+    entry = _resolve_cnhk_entry()
+    if entry == "dedicated":
+        return {"detail": "公告由 dalton_sec / dalton_cnhk 连接器取数，脚本不打开网络连接"}
+    if entry == "legacy":
+        return {"detail": "公告由 finance 取数，脚本不打开网络连接"}  # b3b_steady-compat
+    return {"detail": "当前未挂载 dalton_cnhk 且旧桥不可用，脚本不打开网络连接"}
 
 
 def load_sessions(friday: str) -> dict[str, str]:

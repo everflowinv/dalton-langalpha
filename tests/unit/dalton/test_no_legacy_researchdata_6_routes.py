@@ -1359,7 +1359,7 @@ async def test_check_bridge_sh_allows_bridge_community_routes_and_reaches_wiki_a
             if url.endswith("/healthz"):
                 return _FakeHttpResp({"ok": True, "server_version": "test", "max_inflight": 4})
             if "/mcp/invalid-token-probe" in url:
-                raise urllib.error.HTTPError(url, 404, "Not Found", {}, BytesIO(b""))
+                raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, BytesIO(b""))
             body = json.loads((req.data or b"{}").decode("utf-8"))
             method = body.get("method")
             if method == "tools/list":

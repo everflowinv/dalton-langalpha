@@ -10,15 +10,15 @@
 # JSON config check via stdin & force-recreate), build web/releases/<build-id>/ & gateway,
 # restart services, verify /health & /version.json, then clear pending image state and verify removal.
 # 首次上线本版脚本时，目标提交不应同时改动镜像构建输入。
-# Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
+# Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
 # --reuse-backup-minutes N: reuse ' ok ' dump <= N min old when both migration chains match
 #             TARGET heads; otherwise take a fresh backup.
 # --recreate: recreate backend/crawler containers with explicit Compose files after config check.
 # --bridge:   update com.dalton.research-host (:8951: -B --self-test, pin Guidepoint owner, drain,
-#             kickstart + new-PID check, :8951/healthz matching pinned owner) then
-#             com.dalton.researchdata-bridge (:8960: -B --self-test, kickstart, :8960/healthz
-#             ok:true & server_version!=unknown, 35s/req, 120s budget), then re-check backend
-#             idle before backend restart/health.
+#             kickstart + new-PID check, :8951/healthz matching pinned owner), com.dalton.alphaengine-mcp
+#             (:8950: kickstart + read-only /mcp tools/list when loaded), then com.dalton.researchdata-bridge
+#             (:8960: -B --self-test, kickstart, :8960/healthz ok:true & server_version!=unknown, 35s/req,
+#             120s budget), then re-check backend idle before backend restart/health.
 # --gateway:  build integrations/dalton-channel-gateway/ inside .deploy-releases/<id>/
 #             before backend restart, atomically switch .deploy-current (symlinking dist
 #             and node_modules), verify import, kickstart com.dalton.channel-gateway,
@@ -47,6 +47,9 @@ BRIDGE_PORT="${DALTON_BRIDGE_PORT:-8960}"
 BRIDGE_WAIT_TIMEOUT="${DALTON_BRIDGE_WAIT_TIMEOUT:-120}"
 BRIDGE_HEALTH_REQUEST_TIMEOUT="${DALTON_BRIDGE_HEALTH_REQUEST_TIMEOUT:-35}"
 BRIDGE_POLL_INTERVAL="${DALTON_BRIDGE_POLL_INTERVAL:-1}"
+ALPHAENGINE_MCP_PORT="${DALTON_ALPHAENGINE_MCP_PORT:-8950}"
+ALPHAENGINE_MCP_WAIT_TIMEOUT="${DALTON_ALPHAENGINE_MCP_WAIT_TIMEOUT:-30}"
+ALPHAENGINE_MCP_POLL_INTERVAL="${DALTON_ALPHAENGINE_MCP_POLL_INTERVAL:-1}"
 RESEARCH_HOST_PORT="${DALTON_RESEARCH_HOST_PORT:-8951}"
 RESEARCH_HOST_DRAIN_TIMEOUT="${DALTON_RESEARCH_HOST_DRAIN_TIMEOUT:-30}"
 RESEARCH_HOST_DRAIN_CHECK_TIMEOUT="${DALTON_RESEARCH_HOST_DRAIN_CHECK_TIMEOUT:-10}"
@@ -62,11 +65,11 @@ BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT="${DALTON_BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT:
 BACKEND_IMAGE_IMPORT_CHECK_CODE='import uvloop, uvicorn, src.dalton.crawl_service, src.dalton.crawl_service.__main__, src.dalton.download_ticket, src.server.http_protocol, src.server.app'
 CONTAINER_LOG_DIR="${DALTON_CONTAINER_LOG_DIR:-${HOME:-/tmp}/Library/Logs/Dalton/containers}"
 CONTAINER_LOG_RETENTION_DAYS=14
-BRIDGE=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
+BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
 
 usage() {
   cat <<'EOF'
-Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
+Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
   Waits for backend idle, reads pre-deploy DB revisions, fetches origin once and pins
   TARGET=origin/dalton/main, verifies HEAD is an ancestor of TARGET and migration directories
   are clean (ignoring __pycache__/ and *.pyc), re-checks migration directories and heads right
@@ -109,9 +112,14 @@ Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dN
   --recreate                Recreate backend/crawler containers using explicit Compose files after config check.
   --bridge                  Update com.dalton.research-host (pin expected Guidepoint ownership + drain + kickstart
                             with confirmed new-PID check + /healthz matching pinned owner/lock/standby for both
-                            research_host_8951 and legacy_proxy_8943) and com.dalton.researchdata-bridge (kickstart
-                            + /healthz with 35s/req, 120s total budget requiring ok:true and initialized server_version),
-                            then re-check backend idle before touching backend.
+                            research_host_8951 and legacy_proxy_8943), com.dalton.alphaengine-mcp (:8950, when
+                            loaded in launchd: kickstart + read-only /mcp tools/list check), and
+                            com.dalton.researchdata-bridge (kickstart + /healthz with 35s/req, 120s total budget
+                            requiring ok:true and initialized server_version), then re-check backend idle before
+                            touching backend.
+  --research-host           Update com.dalton.research-host (self-test, pin expected Guidepoint ownership, drain,
+                            kickstart with confirmed new-PID check, /healthz, then re-check backend idle before
+                            touching backend).
   --gateway                 Force build and restart of com.dalton.channel-gateway (auto when integrations/dalton-channel-gateway/ changes).
   --first-releases-rollout [--pre-ff <sha>]
                             One-time first rollout from legacy web/dist to web/releases/current after fast-forward.
@@ -122,6 +130,7 @@ parse_deploy_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --bridge) BRIDGE=1;;
+      --research-host) RESEARCH_HOST=1;;
       --gateway) GATEWAY=1;;
       --recreate) RECREATE=1;;
       --expect-migration)
@@ -1884,12 +1893,16 @@ recreate_edge() {
 
 wait_backend_health() {
   local ok=0 code rc i
-  for i in $(seq 1 80); do
+  # The production backend takes ~90s+ to serve after a recreate (entrypoint migrations + uv run),
+  # and longer under VM memory pressure; 11-30 D10 reverted on a too-short wait. Default ~10 min.
+  local tries="${DALTON_BACKEND_HEALTH_WAIT_TRIES:-200}"
+  case "$tries" in ''|*[!0-9]*|0) tries=200 ;; esac
+  for i in $(seq 1 "$tries"); do
     if health; then
       ok=1
       break
     fi
-    [ "$i" -lt 80 ] && sleep 3
+    [ "$i" -lt "$tries" ] && sleep 3
   done
   code=$(curl -s -m3 --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health)
   rc=$?
@@ -4296,7 +4309,7 @@ _self_test_uses_repo_venv() {
   if _service_uses_repo_venv "bridge"; then
     return 0
   fi
-  if [ "${BRIDGE:-0}" = "1" ] && _service_uses_repo_venv "research_host"; then
+  if { [ "${BRIDGE:-0}" = "1" ] || [ "${RESEARCH_HOST:-0}" = "1" ]; } && _service_uses_repo_venv "research_host"; then
     return 0
   fi
   return 1
@@ -5589,10 +5602,82 @@ wait_bridge_health() {
   return 1
 }
 
+_alphaengine_mcp_tools_list_ok() {
+  local body="${1:-}"
+  [ -n "$body" ] || return 1
+  local pybin="python3"
+  [ -x "${REPO_ROOT}/.venv/bin/python" ] && pybin="${REPO_ROOT}/.venv/bin/python"
+  "$pybin" -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("error"):
+    sys.exit(1)
+result = data.get("result")
+if not isinstance(result, dict):
+    sys.exit(1)
+tools = result.get("tools")
+if not isinstance(tools, list) or not tools:
+    sys.exit(1)
+sys.exit(0)
+' <<< "$body" 2>/dev/null
+}
+
+wait_alphaengine_mcp_health() {
+  local timeout="${1:-$ALPHAENGINE_MCP_WAIT_TIMEOUT}"
+  local ok=0 deadline=0 now=0 remaining=0 max_time=5 sleep_s=0 body="" rc=0
+  local payload='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+  deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    now=$(date +%s)
+    remaining=$(( deadline - now ))
+    if [ "$remaining" -le 0 ]; then
+      break
+    fi
+    max_time=5
+    if [ "$remaining" -lt "$max_time" ] 2>/dev/null; then
+      max_time="$remaining"
+    fi
+    if [ "$max_time" -lt 1 ] 2>/dev/null; then
+      max_time=1
+    fi
+    rc=0
+    body=$(curl -q -sf --max-time "$max_time" --noproxy '*' \
+      -H 'Content-Type: application/json' \
+      -H 'Accept: application/json' \
+      -X POST --data "$payload" \
+      "http://127.0.0.1:${ALPHAENGINE_MCP_PORT}/mcp" 2>/dev/null) || rc=$?
+    if [ "$rc" -eq 0 ] && _alphaengine_mcp_tools_list_ok "$body"; then
+      ok=1
+      break
+    fi
+    now=$(date +%s)
+    remaining=$(( deadline - now ))
+    if [ "$remaining" -le 0 ]; then
+      break
+    fi
+    sleep_s="${ALPHAENGINE_MCP_POLL_INTERVAL}"
+    if [ "$sleep_s" -gt 0 ] 2>/dev/null; then
+      if [ "$remaining" -lt "$sleep_s" ]; then
+        sleep_s="$remaining"
+      fi
+      sleep "$sleep_s"
+    fi
+  done
+  if [ "$ok" = "1" ]; then
+    echo "alphaengine-mcp health ok"
+    return 0
+  fi
+  echo "alphaengine-mcp health: failed (not ready within ${timeout}s)"
+  return 1
+}
+
 _format_deploy_record() {
   local cur_head="${1:-unknown}" extra="${2:-}"
   local target_ref="${TARGET:-$cur_head}"
-  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
+  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, alphaengine_mcp_touched=${ALPHAENGINE_MCP_TOUCHED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
   if [ -n "$extra" ]; then
     rec="${rec}, ${extra}"
   fi
@@ -5639,6 +5724,10 @@ _print_research_services_revert_manual_instructions() {
   elif [ "$undrain_failed" = "1" ]; then
     echo "     DALTON_REPO_ROOT=\"${REPO_ROOT}\" DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && undrain_research_host'"
     echo "     curl -fsS -m5 http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz"
+  fi
+  if [ "$ALPHAENGINE_MCP_TOUCHED" = "1" ]; then
+    echo "     launchctl kickstart -k gui/\$(id -u)/com.dalton.alphaengine-mcp"
+    echo "     curl -fsS -m5 -H 'Content-Type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}' http://127.0.0.1:${ALPHAENGINE_MCP_PORT}/mcp"
   fi
   if [ "$BRIDGE_TOUCHED" = "1" ] || [ "$bridge_skipped" = "1" ]; then
     echo "     launchctl kickstart -k gui/\$(id -u)/com.dalton.researchdata-bridge"
@@ -5778,6 +5867,7 @@ BACKEND_TOUCHED="${BACKEND_TOUCHED:-0}"
 CRAWLER_TOUCHED="${CRAWLER_TOUCHED:-0}"
 EDGE_TOUCHED="${EDGE_TOUCHED:-0}"
 BRIDGE_TOUCHED="${BRIDGE_TOUCHED:-0}"
+ALPHAENGINE_MCP_TOUCHED="${ALPHAENGINE_MCP_TOUCHED:-0}"
 RESEARCH_HOST_TOUCHED="${RESEARCH_HOST_TOUCHED:-0}"
 RESEARCH_HOST_DRAINED="${RESEARCH_HOST_DRAINED:-0}"
 RESEARCH_HOST_RESTARTED="${RESEARCH_HOST_RESTARTED:-0}"
@@ -6314,6 +6404,22 @@ revert_deploy() {
       fi
     fi
   fi
+  if [ "$ALPHAENGINE_MCP_TOUCHED" = "1" ]; then
+    echo "$(date '+%T') reverting alphaengine-mcp"
+    if launchctl kickstart -k "gui/$(id -u)/com.dalton.alphaengine-mcp" >/dev/null 2>&1; then
+      if wait_alphaengine_mcp_health; then
+        echo "POST-REVERT CHECK: alphaengine-mcp health OK"
+      else
+        echo "POST-REVERT CHECK: alphaengine-mcp health FAILED"
+        post_ok=0
+        failed_steps+=("alphaengine_mcp_health")
+      fi
+    else
+      echo "WARN: alphaengine-mcp revert kickstart failed"
+      post_ok=0
+      failed_steps+=("alphaengine_mcp_revert")
+    fi
+  fi
   if [ "$BRIDGE_TOUCHED" = "1" ]; then
     if [ "$uv_sync_ok" != "1" ] && _service_uses_repo_venv "bridge"; then
       echo "WARN: skipping researchdata-bridge revert restart because host .venv re-sync failed"
@@ -6472,7 +6578,7 @@ revert_deploy() {
     return 0
   else
     echo "POST-REVERT REPORT: FAILED (failed steps: ${failed_steps[*]})"
-    if [ "$RESEARCH_HOST_TOUCHED" = "1" ] || [ "$BRIDGE_TOUCHED" = "1" ] || [ "$research_host_restart_skipped" = "1" ] || [ "$bridge_restart_skipped" = "1" ] || [ "$research_host_undrain_failed" = "1" ]; then
+    if [ "$RESEARCH_HOST_TOUCHED" = "1" ] || [ "$BRIDGE_TOUCHED" = "1" ] || [ "$ALPHAENGINE_MCP_TOUCHED" = "1" ] || [ "$research_host_restart_skipped" = "1" ] || [ "$bridge_restart_skipped" = "1" ] || [ "$research_host_undrain_failed" = "1" ]; then
       _print_research_services_revert_manual_instructions "$cur_head" "${failed_steps[*]}" "$research_host_restart_skipped" "$bridge_restart_skipped" "$research_host_undrain_failed"
     else
       _format_deploy_record "$cur_head"
@@ -7266,6 +7372,193 @@ ensure_everflow_host_platform_env() {
   return 0
 }
 
+_cutover_shared_lock_file() {
+  if [ -n "${DALTON_OPS_LOCK_FILE:-}" ]; then
+    printf '%s' "${DALTON_OPS_LOCK_FILE}"
+  else
+    printf '%s' "${REPO_ROOT}/var/dalton/cutover-snapshots/research-host/.ops.lock"
+  fi
+}
+
+_verify_inherited_cutover_lock_fd8() {
+  local ops_lock_file="" py=""
+  ops_lock_file="$(_cutover_shared_lock_file)"
+  [ -n "$ops_lock_file" ] || return 1
+  py=$(_resolve_deploy_python) || return 1
+  "$py" - "$ops_lock_file" <<'PY'
+import fcntl
+import os
+import sys
+
+lock_file = sys.argv[1]
+try:
+    path_st = os.stat(lock_file)
+    fd_st = os.fstat(8)
+except OSError:
+    sys.exit(1)
+if (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
+    sys.exit(1)
+probe_fd = None
+try:
+    probe_fd = os.open(lock_file, os.O_RDONLY)
+    try:
+        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        sys.exit(1)
+except OSError:
+    sys.exit(1)
+finally:
+    if probe_fd is not None:
+        try:
+            os.close(probe_fd)
+        except OSError:
+            pass
+try:
+    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+_acquire_cutover_lock_for_deploy() {
+  local ops_lock_file="" ops_lock_dir="" py=""
+  ops_lock_file="$(_cutover_shared_lock_file)"
+  if [ -z "$ops_lock_file" ]; then
+    return 0
+  fi
+  if [ "${DALTON_OPS_LOCK_HELD_FD:-}" = "8" ] && _verify_inherited_cutover_lock_fd8 2>/dev/null; then
+    DEPLOY_OPS_LOCK_OWNED=0
+    return 0
+  fi
+  ops_lock_dir=$(dirname "$ops_lock_file")
+  if ! mkdir -p "$ops_lock_dir" 2>/dev/null; then
+    echo "ERROR: failed to create ops lock directory ${ops_lock_dir}" >&2
+    return 1
+  fi
+  chmod 0700 "$ops_lock_dir" 2>/dev/null || true
+  py=$(_resolve_deploy_python) || return 1
+  if ! exec 8<>"$ops_lock_file"; then
+    echo "ERROR: failed to open shared ops lock file ${ops_lock_file}" >&2
+    return 1
+  fi
+  if ! "$py" - "$ops_lock_file" "$$" "$REPO_ROOT" <<'PY'
+import datetime
+import fcntl
+import os
+import sys
+
+lock_file, pid_str, repo_root = sys.argv[1:4]
+try:
+    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    holder = ""
+    try:
+        with open(lock_file, encoding="utf-8") as fh:
+            holder = fh.read().strip()
+    except OSError:
+        holder = ""
+    detail = f" ({holder})" if holder else ""
+    print(
+        f"ERROR: refusing deploy because a research-host cutover/rollback holds shared ops lock {lock_file}{detail}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+os.ftruncate(8, 0)
+os.lseek(8, 0, os.SEEK_SET)
+ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+os.write(8, f"pid={pid_str} started={ts} repo={repo_root} caller=deploy_main\n".encode("utf-8"))
+os.fsync(8)
+PY
+  then
+    { exec 8>&-; } 2>/dev/null || true
+    return 1
+  fi
+  DEPLOY_OPS_LOCK_OWNED=1
+  export DALTON_OPS_LOCK_HELD_FD=8
+  export DALTON_OPS_LOCK_FILE="$ops_lock_file"
+  export DALTON_OPS_LOCK_OWNER_PID="$$"
+  return 0
+}
+
+_release_cutover_lock_for_deploy() {
+  if [ "${DEPLOY_OPS_LOCK_OWNED:-0}" = "1" ]; then
+    { exec 8>&-; } 2>/dev/null || true
+    DEPLOY_OPS_LOCK_OWNED=0
+    unset DALTON_OPS_LOCK_HELD_FD
+    unset DALTON_OPS_LOCK_OWNER_PID
+  fi
+  return 0
+}
+
+_check_connectors_cutover_guard() {
+  local _rh_cutover_dir="${REPO_ROOT}/var/dalton/cutover-snapshots/research-host"
+  if [ ! -f "${_rh_cutover_dir}/baseline-snapshot.json" ] && [ ! -f "${_rh_cutover_dir}/handoff-journal.json" ]; then
+    return 0
+  fi
+  local _cutover_py="${REPO_ROOT}/.venv/bin/python"
+  [ -x "$_cutover_py" ] || _cutover_py="$(command -v python3 2>/dev/null || true)"
+  if [ -z "$_cutover_py" ]; then
+    return 0
+  fi
+  local _cutover_guard_msg=""
+  if ! _cutover_guard_msg="$("$_cutover_py" -B - "${_rh_cutover_dir}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+d = Path(sys.argv[1])
+b = d / "baseline-snapshot.json"
+bd = None
+if b.is_file():
+    try:
+        bd = json.loads(b.read_text(encoding="utf-8"))
+        if isinstance(bd, dict) and bd.get("pending_transition") is not None:
+            print(f"baseline-snapshot.json has active pending_transition={bd.get('pending_transition')!r}")
+            sys.exit(1)
+    except Exception as exc:
+        print(f"baseline-snapshot.json unreadable: {exc}")
+        sys.exit(1)
+j = d / "handoff-journal.json"
+if j.is_file():
+    try:
+        jd = json.loads(j.read_text(encoding="utf-8"))
+        if (
+            isinstance(jd, dict)
+            and jd.get("completed") is False
+            and str(jd.get("operation") or "").strip() in ("switch_b4", "rollback_b4", "switch_b5", "rollback_b5")
+        ):
+            j_op = str(jd.get("operation") or "").strip()
+            ab = str(bd.get("active_batch") or "").strip() if isinstance(bd, dict) else ""
+            if j_op in ("switch_b4", "switch_b5") and ab in ("b4", "b5"):
+                rb_script = (
+                    "rollback_batch5_connectors.sh" if j_op == "switch_b5" else "rollback_batch4_connectors.sh"
+                )
+                print(
+                    f"active_batch={ab!r} pointer updated but handoff-journal.json {j_op} is incomplete "
+                    f"(completed=false, operation_id={jd.get('operation_id')!r}); "
+                    f"run {rb_script} to rollback OR finish Step 10 gate reopen + journal-set completed=true first"
+                )
+            else:
+                print(f"handoff-journal.json has incomplete operation={j_op!r}")
+            sys.exit(1)
+    except Exception as exc:
+        print(f"handoff-journal.json unreadable: {exc}")
+        sys.exit(1)
+PY
+)"; then
+    echo "ERROR: refusing routine deploy during incomplete connectors cutover/rollback (${_cutover_guard_msg}). Complete cutover or run rollback script first." >&2
+    return 1
+  fi
+  return 0
+}
+
 _acquire_deploy_lock() {
   local lock_file="${DEPLOY_LOCK_FILE}" lock_dir="" py=""
   if [ -z "$lock_file" ]; then
@@ -7338,6 +7631,13 @@ PY
   export DALTON_DEPLOY_LOCK_HELD_FD=9
   export DALTON_DEPLOY_LOCK_FILE="$lock_file"
   export DALTON_DEPLOY_LOCK_OWNER_PID="$$"
+  if ! _acquire_cutover_lock_for_deploy; then
+    exec 9>&-
+    DEPLOY_LOCK_OWNED=0
+    unset DALTON_DEPLOY_LOCK_HELD_FD
+    unset DALTON_DEPLOY_LOCK_OWNER_PID
+    return 1
+  fi
   return 0
 }
 
@@ -7429,9 +7729,18 @@ if f"pid={owner_pid}" not in content:
     print(f"ERROR: inherited deploy lock fd 9 does not match DALTON_DEPLOY_LOCK_OWNER_PID={owner_pid}; please re-run deploy_main.sh directly.", file=sys.stderr)
     sys.exit(1)
 PY
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return "$rc"
+  fi
+  if [ "${DALTON_OPS_LOCK_HELD_FD:-}" = "8" ] && _verify_inherited_cutover_lock_fd8 2>/dev/null; then
+    return 0
+  fi
+  _acquire_cutover_lock_for_deploy || return 1
 }
 
 release_deploy_lock() {
+  _release_cutover_lock_for_deploy || true
   if [ "${DEPLOY_LOCK_OWNED:-0}" = "1" ]; then
     exec 9>&-
     DEPLOY_LOCK_OWNED=0
@@ -7668,6 +7977,7 @@ run_deploy_main() {
 
   if [ -n "${DALTON_DEPLOY_REEXECED:-}" ] && [ -n "${DALTON_DEPLOY_STATE_FILE:-}" ]; then
     _verify_inherited_deploy_lock || exit 1
+    _check_connectors_cutover_guard || { release_deploy_lock || true; exit 1; }
     _load_deploy_reexec_state "$DALTON_DEPLOY_STATE_FILE" || exit 1
     if [ "$DALTON_DEPLOY_REEXECED" != "$TARGET" ]; then
       echo "ERROR: DALTON_DEPLOY_REEXECED (${DALTON_DEPLOY_REEXECED}) does not match state TARGET (${TARGET})" >&2
@@ -7684,6 +7994,7 @@ run_deploy_main() {
     CRAWLER_TOUCHED=0
     EDGE_TOUCHED=0
     BRIDGE_TOUCHED=0
+    ALPHAENGINE_MCP_TOUCHED=0
     RESEARCH_HOST_TOUCHED=0
     RESEARCH_HOST_DRAINED=0
     RESEARCH_HOST_RESTART_INITIATED=0
@@ -7715,6 +8026,11 @@ run_deploy_main() {
     echo "$(date '+%T') resumed re-executed deploy script for ${TARGET} (protocol=${DEPLOY_RESUME_PROTOCOL}, PRE_FF=${PRE_FF}, backup=${DEPLOY_BACKUP_STATUS:-done})"
   else
     _acquire_deploy_lock || exit 1
+    if ! _check_connectors_cutover_guard; then
+      release_deploy_lock || true
+      trap - INT TERM
+      exit 1
+    fi
     if ! _reject_if_pending_backend_image_state_exists; then
       release_deploy_lock || true
       trap - INT TERM
@@ -7988,6 +8304,7 @@ run_deploy_main() {
     CRAWLER_TOUCHED=0
     EDGE_TOUCHED=0
     BRIDGE_TOUCHED=0
+    ALPHAENGINE_MCP_TOUCHED=0
     RESEARCH_HOST_TOUCHED=0
     RESEARCH_HOST_DRAINED=0
     RESEARCH_HOST_RESTART_INITIATED=0
@@ -8270,7 +8587,7 @@ run_deploy_main() {
     printf '%s\n' "$uv_sync_out" | tail -2
   fi
   if [ "$uv_sync_rc" -ne 0 ]; then
-    if [ "$BRIDGE" = "1" ] || _self_test_uses_repo_venv; then
+    if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ] || _self_test_uses_repo_venv; then
       echo "ERROR: host venv sync failed (exit=${uv_sync_rc}): reverting (backend not restarted)" >&2
       revert_deploy
       release_deploy_lock || true
@@ -8280,14 +8597,14 @@ run_deploy_main() {
     fi
   fi
   # Pre-deploy offline import & config self-test: always check researchdata-bridge (backend /health
-  # depends on it), and check research-host as well when --bridge is passed and loaded in launchd.
+  # depends on it), and check research-host as well when --bridge or --research-host is passed.
   if ! run_bridge_self_test; then
     echo "ERROR: researchdata-bridge pre-deploy self-test failed: reverting (backend not restarted)" >&2
     revert_deploy
     release_deploy_lock || true
     exit 1
   fi
-  if [ "$BRIDGE" = "1" ]; then
+  if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ]; then
     if _is_research_host_loaded; then
       research_host_loaded=1
       if ! run_research_host_self_test; then
@@ -8296,6 +8613,11 @@ run_deploy_main() {
         release_deploy_lock || true
         exit 1
       fi
+    elif [ "$RESEARCH_HOST" = "1" ]; then
+      echo "ERROR: --research-host requested, but com.dalton.research-host is not loaded in launchd: reverting (backend not restarted)" >&2
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
     else
       research_host_loaded=0
       echo "research-host (com.dalton.research-host) is not loaded in launchd; skipping self-test and restart"
@@ -8437,7 +8759,7 @@ run_deploy_main() {
     exit 1
   fi
 
-  if [ "$BRIDGE" = "1" ]; then
+  if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ]; then
     if [ "$research_host_loaded" = "1" ]; then
       if ! EXPECTED_GUIDEPOINT_OWNER=$(_resolve_expected_guidepoint_owner); then
         echo "ERROR: cannot confirm Guidepoint ownership before restarting research-host: reverting (backend not restarted)" >&2
@@ -8504,31 +8826,52 @@ run_deploy_main() {
         exit 1
       fi
     fi
-    echo "$(date '+%T') restarting researchdata-bridge"
-    BRIDGE_TOUCHED=1
-    if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.researchdata-bridge"; then
-      echo "ERROR: researchdata-bridge kickstart failed: reverting" >&2
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
-    fi
-    if ! wait_bridge_health; then
-      echo "ERROR: researchdata-bridge health check failed: reverting" >&2
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
-    fi
-    launchctl list | grep researchdata-bridge || true
-    # Re-check backend idle AFTER research-host & researchdata-bridge are ready and BEFORE touching backend.
-    while busy; do
-      echo "$(date '+%T') work started during research-host/bridge restart; waiting for idle again"
-      bash "$WAIT_IDLE_SCRIPT" || {
-        echo "still busy after research-host/bridge restart: reverting (backend not restarted)"
+    if [ "$BRIDGE" = "1" ]; then
+      if _is_launchd_service_loaded "com.dalton.alphaengine-mcp"; then
+        echo "$(date '+%T') restarting alphaengine-mcp"
+        ALPHAENGINE_MCP_TOUCHED=1
+        if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.alphaengine-mcp"; then
+          echo "ERROR: alphaengine-mcp kickstart failed: reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+        if ! wait_alphaengine_mcp_health; then
+          echo "ERROR: alphaengine-mcp health check failed: reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+        launchctl list | grep alphaengine-mcp || true
+      fi
+      echo "$(date '+%T') restarting researchdata-bridge"
+      BRIDGE_TOUCHED=1
+      if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.researchdata-bridge"; then
+        echo "ERROR: researchdata-bridge kickstart failed: reverting" >&2
         revert_deploy
         release_deploy_lock || true
         exit 1
-      }
-    done
+      fi
+      if ! wait_bridge_health; then
+        echo "ERROR: researchdata-bridge health check failed: reverting" >&2
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      fi
+      launchctl list | grep researchdata-bridge || true
+    fi
+    if [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ]; then
+      # Re-check backend idle AFTER research-host & researchdata-bridge are ready and BEFORE touching backend.
+      while busy; do
+        echo "$(date '+%T') work started during research-host/bridge restart; waiting for idle again"
+        bash "$WAIT_IDLE_SCRIPT" || {
+          echo "still busy after research-host/bridge restart: reverting (backend not restarted)"
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        }
+      done
+    fi
   fi
 
   if [ "$IMAGE_REBUILT" = "1" ]; then

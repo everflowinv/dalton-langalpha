@@ -149,8 +149,9 @@ Guidepoint 只返回摘录，没有全文，也没有翻页游标。`ok: false` 
 
 第一层：财报、业绩快报、业绩会、港交所披露易、巨潮、公司 IR（投资者关系网站）、SEC 8-K。SEC 用 `finance`，不用 yfinance 的季度财务替代一手文件。yfinance 只给周报里的 3 个月和 12 个月涨跌幅。
 
-第二层：AlphaEngine 先 `search_library` 再 `get_document`。业绩会纪要走 `research(route="transcript")`。`complete` 为 false 时，续查回到 `research(route="alphaengine", operation="search_library")`，不要再传回 transcript。
-
+<!-- DALTON_CAP:batch4_connectors -->第二层：AlphaEngine 先 `dalton_alphaengine.search_library` 再 `dalton_alphaengine.get_document`。业绩会纪要走 `dalton_alphaengine.transcript(...)`。`complete` 为 false 时，续查回到 `dalton_alphaengine.search_library(...)`，不要再传回 transcript。
+<!-- DALTON_CAP_ELSE -->第二层：AlphaEngine 先 `search_library` 再 `get_document`。业绩会纪要走 `research(route="transcript")`。`complete` 为 false 时，续查回到 `research(route="alphaengine", operation="search_library")`，不要再传回 transcript。
+<!-- /DALTON_CAP -->
 第三层：Sensor Tower、七麦、QuestMobile、Similarweb、应用商店榜。X 用直接工具 `x_search`：先用 `handles`（最多 20 个，可带或不带 `@`）建固定账号底表，再用一次主题与媒体检索补充。日期放在 `from_date` 和 `to_date`（`YYYY-MM-DD`），账号放在 `handles`，不要写进 `query`。按原帖 URL 去重。只有带 URL 的帖子可以引用；摘要没有来源帖子时记 `no_evidence`。Reddit 当前未覆盖。未检索到的社区内容按未覆盖处理，不要把未检索写成不存在。不要调用 `xreach`。不要使用 firecrawl。时间不够可以跳过，报告末尾写明跳过了哪一层。第三层只作发现和拐点观察，不作为收入、用户数、增速的一手来源。
 
 ### 本周结论前先回答
@@ -163,8 +164,9 @@ Guidepoint 只返回摘录，没有全文，也没有翻页游标。`ok: false` 
 
 ## 取数
 
-`research` 与 `finance`（AlphaEngine、业绩会转写 transcript、SEC）只在 ExecuteCode 里调用：`from tools.researchdata import research`，`from tools.researchdata import finance`；Guidepoint 在 ExecuteCode 里调用独立连接器：`from tools import dalton_guidepoint`（`dalton_guidepoint.search_library(...)`）。`web_search`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
-
+<!-- DALTON_CAP:batch4_connectors -->AlphaEngine / 业绩会转写（`dalton_alphaengine`）、SEC（`dalton_sec`）与 Guidepoint（`dalton_guidepoint`）均在 ExecuteCode 里调用对应独立连接器：`from tools import dalton_alphaengine`、`from tools import dalton_sec`、`from tools import dalton_guidepoint`。`web_search`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
+<!-- DALTON_CAP_ELSE -->`research` 与 `finance`（AlphaEngine、业绩会转写 transcript、SEC）只在 ExecuteCode 里调用：`from tools.researchdata import research`，`from tools.researchdata import finance`；Guidepoint 在 ExecuteCode 里调用独立连接器：`from tools import dalton_guidepoint`（`dalton_guidepoint.search_library(...)`）。`web_search`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
+<!-- /DALTON_CAP -->
 `web_search` 只传 `query`、`start_date`、`end_date`。日期用 `YYYY-MM-DD` 的具体日子。不要传 `date_after`、`date_before`、`freshness`、`country`、`language`、`domain_filter`、`count`、`time_range`、`topic`。
 
 ```python
@@ -184,7 +186,15 @@ x_search(
 )
 ```
 
-```python
+<!-- DALTON_CAP:batch4_connectors -->```python
+from tools import dalton_sec
+
+dalton_sec.list_filings(
+    ticker="NET",
+    forms="8-K",
+)
+```
+<!-- DALTON_CAP_ELSE -->```python
 from tools.researchdata import finance
 
 finance(
@@ -194,10 +204,44 @@ finance(
     form="8-K",
 )
 ```
+<!-- /DALTON_CAP -->
+<!-- DALTON_CAP:batch4_connectors -->`forms` 必须写在顶层。
+<!-- DALTON_CAP_ELSE -->`form` 必须写在顶层。不写时网关默认 10-Q。
+<!-- /DALTON_CAP -->
+<!-- DALTON_CAP:batch4_connectors -->```python
+from tools import dalton_alphaengine, dalton_guidepoint
 
-`form` 必须写在顶层。不写时网关默认 10-Q。
-
-```python
+dalton_alphaengine.search_library(
+    query="Cloudflare AI revenue",
+    start="2026-11-07",
+    end="2026-11-13",
+    limit=20,
+    params={"search_in": "title", "sort": "relevance"},
+)
+dalton_alphaengine.get_document(
+    params={
+        "doc_id": "290001790954279_inst_134249",
+        "content_field": "original_text",
+        "offset": 0,
+        "max_chars": 30000,
+    },
+)
+dalton_guidepoint.search_library(
+    query="Enterprise adoption and budget for AI agents seat expansion usage-based pricing renewal",
+    start="2026-11-07",
+    end="2026-11-13",
+    limit=10,
+    params={"recency_bias": 30},
+)
+dalton_alphaengine.transcript(
+    ticker="NET",
+    query="Cloudflare",
+    start="2026-11-07",
+    end="2026-11-13",
+    limit=4,
+)
+```
+<!-- DALTON_CAP_ELSE -->```python
 from tools import dalton_guidepoint
 from tools.researchdata import research
 
@@ -237,7 +281,7 @@ research(
     limit=4,
 )
 ```
-
+<!-- /DALTON_CAP -->
 另外两次 Guidepoint 检索分别使用「原话与 Guidepoint」一节的第 2、3 组英文检索词，日期窗口同上。
 
 ## 补库步骤

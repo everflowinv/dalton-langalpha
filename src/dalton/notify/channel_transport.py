@@ -283,6 +283,15 @@ async def dispatch_data_task_target_via_gateway(
                 if item_msg:
                     raw_message = item_msg
                     break
+    raw_platform_code = str(parsed.get("platform_error_code") or "").strip()
+    if not raw_platform_code and isinstance(parsed.get("items"), list):
+        for item in parsed["items"]:
+            if isinstance(item, Mapping):
+                item_pcode = str(item.get("platform_error_code") or "").strip()
+                if item_pcode:
+                    raw_platform_code = item_pcode
+                    break
+    safe_platform_code = redact_managed_tokens(raw_platform_code)[:32] if raw_platform_code else ""
     safe_message = redact_managed_tokens(raw_message)[:256] if raw_message else ""
 
     if resp.status_code == 200 and gw_status == "sent":
@@ -351,6 +360,8 @@ async def dispatch_data_task_target_via_gateway(
     }
     if safe_message:
         fail_item["error_message"] = safe_message
+    if safe_platform_code:
+        fail_item["platform_error_code"] = safe_platform_code
     fail_out: dict[str, Any] = {
         "ok": False,
         "status": "failed",
@@ -361,6 +372,8 @@ async def dispatch_data_task_target_via_gateway(
     }
     if safe_message:
         fail_out["error_message"] = safe_message
+    if safe_platform_code:
+        fail_out["platform_error_code"] = safe_platform_code
     return fail_out
 
 
@@ -390,6 +403,7 @@ async def post_data_task_gateway_notify(
     last_status_code = 200
     first_error_code: str | None = None
     first_error_message: str | None = None
+    first_platform_error_code: str | None = None
 
     for raw_target in targets:
         tgt = str(raw_target or "").strip()
@@ -418,6 +432,8 @@ async def post_data_task_gateway_notify(
                 first_error_code = str(single.get("error_code") or "target_failed")
             if first_error_message is None and single.get("error_message"):
                 first_error_message = str(single.get("error_message"))
+            if first_platform_error_code is None and single.get("platform_error_code"):
+                first_platform_error_code = str(single.get("platform_error_code"))
 
     overall_status = "unknown" if any_uncertain else ("sent" if all_ok else "failed")
     out: dict[str, Any] = {
@@ -432,6 +448,8 @@ async def post_data_task_gateway_notify(
         out["error"] = first_error_code
     if first_error_message:
         out["error_message"] = first_error_message
+    if first_platform_error_code:
+        out["platform_error_code"] = first_platform_error_code
     return out
 
 

@@ -49,6 +49,10 @@ from src.dalton.data_jobs.notification_payloads import (
     split_feishu_card_to_chunks,
 )
 from src.dalton.notify.card_normalize import normalize_feishu_cards
+from src.dalton.notify.card_validate import (
+    format_feishu_rejection_reason,
+    sanitize_rejection_error_text,
+)
 from src.dalton.notify.channel_transport import UNCERTAIN_NOTIFY_ERROR_CODES
 from src.server.database.pool import get_db_connection
 
@@ -462,11 +466,38 @@ def failure_alert_text(
     for row in ordered:
         target = str(row.get("target") or "").strip()
         code = str(row.get("error_code") or "").strip().lower()
+        channel = str(row.get("channel") or "").strip().lower()
+        if not channel and ":" in target:
+            channel = target.split(":", 1)[0].strip().lower()
         try:
             attempt = int(row.get("attempt_count") or 0)
         except (TypeError, ValueError):
             attempt = 0
-        lines.append(f"- {target}: {code} attempt {attempt}")
+        line = f"- {target}: {code} attempt {attempt}"
+        raw_error_message = str(row.get("error_message") or "").strip()
+        explicit_feishu_code = row.get("feishu_code") or row.get("platform_error_code")
+        reason = ""
+        if channel == "feishu" and (raw_error_message or explicit_feishu_code):
+            try:
+                reason = format_feishu_rejection_reason(
+                    raw_error_message,
+                    feishu_code=explicit_feishu_code,
+                )
+            except Exception:
+                try:
+                    fallback = sanitize_rejection_error_text(raw_error_message)
+                except Exception:
+                    # The alert must still go out; drop the unformattable error text.
+                    fallback = ""
+                reason = f"飞书返回: {fallback}" if fallback else "飞书拒收（错误原文无法解析）"
+        elif raw_error_message:
+            try:
+                reason = sanitize_rejection_error_text(raw_error_message)
+            except Exception:
+                reason = ""
+        if reason:
+            line = f"{line} ({reason})"
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -2136,11 +2167,10 @@ def _alert_result(
     }
 
 
-def _failure_alert_payload_matches(
+def _failure_alert_payload_matches_single(
     stored: Mapping[str, Any],
     expected: Mapping[str, Any],
 ) -> bool:
-    """True when ``stored`` is the same notice, ignoring later reconcile stamps."""
     if stored.get("source") != FAILURE_ALERT_SOURCE:
         return False
     for key in (
@@ -2169,6 +2199,26 @@ def _failure_alert_payload_matches(
     return list(stored.get("target_snapshot") or []) == list(
         expected.get("target_snapshot") or []
     )
+
+
+def _failure_alert_payload_matches(
+    stored: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    *,
+    legacy_expected: Mapping[str, Any] | None = None,
+) -> bool:
+    """True when ``stored`` is the same notice, ignoring later reconcile stamps.
+
+    Also matches an existing pre-upgrade alert whose text equals ``legacy_expected``
+    (before persisted channel rejection reasons were appended).
+    """
+    if _failure_alert_payload_matches_single(stored, expected):
+        return True
+    if legacy_expected is not None and _failure_alert_payload_matches_single(
+        stored, legacy_expected
+    ):
+        return True
+    return False
 
 
 class _ReconcileLockSetChanged(Exception):
@@ -2323,6 +2373,101 @@ def _report_rows_of(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return selected
 
 
+def _canonical_channel_target_address(channel: str, target: str) -> str | None:
+    """Derive ``dalton_channel_deliveries.target_address`` for a report target."""
+    ch = str(channel or "").strip().lower()
+    parts = str(target or "").strip().split(":", 2)
+    if len(parts) != 3 or parts[0].strip().lower() != ch:
+        return None
+    kind = parts[1].strip().lower()
+    ident = parts[2].strip()
+    if not ident:
+        return None
+    if kind in {"chat", "channel"}:
+        return f"{ch}:{ident}"
+    if kind == "user":
+        return f"{ch}:@me"
+    return None
+
+
+async def _enrich_terminal_rows_with_channel_errors(
+    cur: Any,
+    terminal_rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach persisted ``dalton_channel_deliveries.error_message`` to terminal rows."""
+    from src.dalton.data_jobs.notification_payloads import (
+        DataTaskArtifactError,
+        normalize_run_uuid,
+    )
+
+    enriched: list[dict[str, Any]] = []
+    for row in terminal_rows:
+        copied = dict(row)
+        if str(copied.get("error_message") or "").strip():
+            enriched.append(copied)
+            continue
+        exec_id = str(copied.get("execution_id") or "").strip()
+        channel = str(copied.get("channel") or "").strip().lower()
+        target = str(copied.get("target") or "").strip()
+        if not (exec_id and channel and target):
+            enriched.append(copied)
+            continue
+        try:
+            norm_run_id = normalize_run_uuid(exec_id)
+        except DataTaskArtifactError:
+            enriched.append(copied)
+            continue
+        payload = _payload_dict(copied.get("payload_json"))
+        persisted_keys = payload.get("reconcile_delivery_keys")
+        delivery_keys = (
+            [str(k).strip() for k in persisted_keys if isinstance(k, str) and str(k).strip()]
+            if isinstance(persisted_keys, list)
+            else []
+        )
+        fetched: Any = None
+        if delivery_keys:
+            await cur.execute(
+                """
+                SELECT error_message
+                FROM dalton_channel_deliveries
+                WHERE delivery_key = ANY(%s)
+                  AND kind = 'data_task'
+                  AND run_id = %s
+                  AND status = 'failed'
+                  AND COALESCE(error_message, '') <> ''
+                ORDER BY delivery_key ASC
+                LIMIT 1
+                """,
+                (delivery_keys, norm_run_id),
+            )
+            fetched = await cur.fetchone()
+        else:
+            canonical_target = _canonical_channel_target_address(channel, target)
+            if canonical_target:
+                await cur.execute(
+                    """
+                    SELECT error_message
+                    FROM dalton_channel_deliveries
+                    WHERE kind = 'data_task'
+                      AND run_id = %s
+                      AND platform = %s
+                      AND target_address = %s
+                      AND status = 'failed'
+                      AND COALESCE(error_message, '') <> ''
+                    ORDER BY delivery_key ASC
+                    LIMIT 1
+                    """,
+                    (norm_run_id, channel, canonical_target),
+                )
+                fetched = await cur.fetchone()
+        if isinstance(fetched, Mapping):
+            err_msg = str(fetched.get("error_message") or "").strip()
+            if err_msg:
+                copied["error_message"] = err_msg
+        enriched.append(copied)
+    return enriched
+
+
 async def _ensure_report_failure_alert_locked(
     cur: Any,
     owned: Any,
@@ -2420,7 +2565,14 @@ async def _ensure_report_failure_alert_locked(
             ok=True,
             targets=skipped,
         )
+    enriched_terminal = await _enrich_terminal_rows_with_channel_errors(cur, terminal)
     expected = build_failure_alert_payload(
+        report_payload=report_payload,
+        execution_id=stored_execution,
+        terminal_rows=enriched_terminal,
+        failure_targets=alert_targets,
+    )
+    legacy_expected = build_failure_alert_payload(
         report_payload=report_payload,
         execution_id=stored_execution,
         terminal_rows=terminal,
@@ -2434,6 +2586,7 @@ async def _ensure_report_failure_alert_locked(
         if not _failure_alert_payload_matches(
             _payload_dict(existing.get("payload_json")),
             expected,
+            legacy_expected=legacy_expected,
         ):
             raise _FailureAlertConflict()
     encoded = json.dumps(expected, ensure_ascii=False)
@@ -2476,6 +2629,7 @@ async def _ensure_report_failure_alert_locked(
         if len(matched) != 1 or not _failure_alert_payload_matches(
             _payload_dict(matched[0].get("payload_json")),
             expected,
+            legacy_expected=legacy_expected,
         ):
             raise _FailureAlertConflict()
     return _alert_result(

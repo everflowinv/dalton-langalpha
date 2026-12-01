@@ -4080,8 +4080,10 @@ async def test_deployment_key_journal_leaves_credential_holder_empty(
     j_cur.execute.side_effect = _j_execute
     j_cur.fetchone.side_effect = [
         {"invocation_id": "lj1:test", "user_id": USER_CALLER, "state": "pending", "attempt": 1},
+        {"state": "pending"},
         {"invocation_id": "lj1:test", "user_id": USER_CALLER, "state": "done", "usage": {}},
     ]
+    j_cur.fetchall.return_value = []
     j_conn = create_autospec(psycopg.AsyncConnection, instance=True)
     j_conn.cursor.return_value = j_cur
 
@@ -4129,10 +4131,10 @@ async def test_deployment_key_journal_leaves_credential_holder_empty(
     match = await find_existing_company_workspace(USER_CALLER, "Anthropic")
     assert match is not None
     assert match.workspace_id == WS_2
-    assert len(executed_journal) == 2
+    assert len(executed_journal) == 4
 
     claim_sql, claim_params = executed_journal[0]
-    done_sql, done_params = executed_journal[1]
+    done_sql, done_params = executed_journal[-1]
     assert "usage" not in claim_sql
     assert USER_RICHARD not in repr(claim_params)
     assert "COALESCE(usage" not in done_sql

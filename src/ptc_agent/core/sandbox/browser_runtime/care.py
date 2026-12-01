@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from . import daemon, engine, hold, host, launch, signin, system
-from .protocol import ENGINE_PROFILE_PREFIX, lock, locked, state_file, write_state
+from . import daemon, desktop_host, engine, hold, host, launch, signin, system
+from .protocol import ENGINE_PROFILE_PREFIX, ENGINE_SCREEN_AUTH_PREFIX, VIRTUAL_SCREEN, lock, locked, state_file, write_state
 from .system import Process
 
 #: Share of the computer's memory in use past which no more browser is opened: a tab
@@ -33,6 +33,8 @@ ADMISSION_LOCK = "admitting.lock"
 #: When the page was last used, by an agent command or the person holding it,
 #: read by its file's time.
 _LAST_USE = "last-use"
+#: Chrome writes the port and path of its DevTools here, in its profile, once it listens.
+_ACTIVE_PORT = "DevToolsActivePort"
 
 
 def note_use() -> None:
@@ -119,16 +121,31 @@ def forget_browser() -> None:
     """Drop what lasts as long as a browser, once it is gone: the person's hold
     on its page and what it was launched with, a size the agent set the page
     among it. Kept, the next browser would start held, at a size no one asked
-    of it, or on the closed one's user agent."""
+    of it, or on the closed one's user agent.
+
+    A browser the desktop app hosts leaves its tabs in the app however it
+    ends, since the engine's own close, or its exit, only lets go of them;
+    they go here, as Chrome's go with it, or they would keep running in the
+    app and the next browser would attach to them.
+    """
+    launched = launch.current()
     hold.forget()
+    if launched is not None and launched.attach and not desktop_host.close_tabs(launched.attach):
+        # Kept as closing, with its gate, so the bridge's next tick, or the
+        # next browser's start, closes what is left; closing, the next browser
+        # takes nothing else of it.
+        launch.write(dataclasses.replace(launched, closing=True))
+        return
     launch.forget()
 
 
 def _reading(h: host.Host, *, admitting: bool = False) -> Look:
-    engines = engine.files(h, launch.current())
+    record = launch.current()
+    engines = engine.files(h, record)
     mine = engines | {h.chrome}
     processes = system.processes(lambda exe: exe in mine or os.path.basename(exe).lower().startswith("python"))
-    return Look(h, tuple(processes), engines, admitting=admitting)
+    browser = _AppTabs(record.attach) if record is not None and record.attach else _CHROME
+    return Look(h, tuple(processes), engines, admitting=admitting, browser=browser)
 
 
 def memory_full() -> bool:
@@ -149,6 +166,63 @@ def memory_full() -> bool:
 
 
 @dataclass(frozen=True)
+class _Chrome:
+    """A Chrome the engine started, on a profile of the runtime's: up while
+    the daemon that runs it does, and ended with it."""
+
+    def up(self, seen: Look) -> bool:
+        return any(seen._run_by_engine(p) for p in seen.browsers())
+
+    def daemons_without_browser(self, seen: Look) -> list[Process]:
+        running = {p.ppid for p in seen.browsers()}
+        return [p for p in seen.daemons() if p.pid not in running]
+
+    def devtools(self, seen: Look) -> str | None:
+        """Where its DevTools listens, which Chrome writes in its profile once
+        it does."""
+        for browser in seen.browsers():
+            profile = profile_of(browser)
+            if profile is None:
+                continue
+            try:
+                port, path = (Path(profile) / _ACTIVE_PORT).read_text().split()[:2]
+            except (OSError, ValueError):
+                continue
+            if port.isdigit() and path.startswith("/devtools/browser/"):
+                return f"ws://127.0.0.1:{port}{path}"
+        return None
+
+
+@dataclass(frozen=True)
+class _AppTabs:
+    """Tabs the desktop app hosts, at the gate of the app run the browser
+    started in (``Launch.attach``). No Chrome of the runtime's runs them: they
+    are up while the engine's daemon runs, its stream listens and that run
+    still serves the gate with a tab in it. A run since holds none of them,
+    and one with no tab left is a browser closed, as Chrome closes with its
+    last; one that cannot say whether it is that run, or how many it holds,
+    is left as it is."""
+
+    gate: str
+
+    def up(self, seen: Look) -> bool:
+        return bool(seen.daemons()) and daemon.listening(seen.host.stream_port) and self._holds_tabs()
+
+    def daemons_without_browser(self, seen: Look) -> list[Process]:
+        return [] if self._holds_tabs() else seen.daemons()
+
+    def devtools(self, seen: Look) -> str | None:
+        return self.gate
+
+    def _holds_tabs(self) -> bool:
+        serving = desktop_host.serves(self.gate)
+        return serving is None or (serving and desktop_host.tab_count(self.gate) != 0)
+
+
+_CHROME = _Chrome()
+
+
+@dataclass(frozen=True)
 class Look:
     """One reading of the machine's processes, which a command's checks share:
     on a machine running a thousand, each reading costs it tens of milliseconds.
@@ -158,6 +232,9 @@ class Look:
     so the checks that hold off for one stay right however long ago it was
     taken. What ends processes returns the reading without them, so the next
     check sees the machine as it left it.
+
+    ``browser`` is what the launch on record when the reading was taken runs
+    the pages in, a Chrome or the desktop app's tabs, which says when it is up.
     """
 
     host: host.Host
@@ -165,6 +242,7 @@ class Look:
     #: The files the engine's processes run from (``engine.files``).
     engines: frozenset[str]
     admitting: bool = False
+    browser: _Chrome | _AppTabs = _CHROME
 
     def tend(self, up: bool) -> Look:
         """While the browser is up it is first for the OOM killer, and a daemon
@@ -172,7 +250,12 @@ class Look:
         its dead daemon left behind is reaped. Reaping is only under the gate's
         lock, so what it forgets is never what a command is recording."""
         if not up:
-            return self._reap_left_behind()
+            seen = self._reap_left_behind()
+            if isinstance(seen.browser, _AppTabs) and seen.engine_gone():
+                # Its engine exited, unused or with the computer, and left
+                # the app's tabs running: the browser is closed all the same.
+                forget_browser()
+            return seen
         seen = self.end_browserless()
         seen._browser_dies_first()
         return seen
@@ -219,8 +302,7 @@ class Look:
         """
         if self.busy():
             return self
-        running = {p.ppid for p in self.browsers()}
-        return self.close(p for p in self.daemons() if p.pid not in running)
+        return self.close(self.browser.daemons_without_browser(self))
 
     def end_on_profile(self) -> Look:
         """End every Chrome of the engine's on the kept profile, and the daemon
@@ -249,6 +331,8 @@ class Look:
         if record is not None and self.browser_up():
             with suppress(OSError, subprocess.SubprocessError):
                 record.run(self.host, "close", timeout=timeout)
+        # The app's tabs, which the engine only lets go of, go with the rest
+        # (``forget_browser``), its engine still up or long gone.
         seen = self.reread().end_all().reread()
         if not seen.browsers():
             forget_browser()
@@ -277,7 +361,7 @@ class Look:
             for p in self.processes
             if p.argv[:1] == [self.host.chrome]
             and p.uid == uid
-            and (on := _profile(p)) is not None
+            and (on := profile_of(p)) is not None
             and (on == kept or (_throwaway(on) and ours in p.argv and not kept_only))
         ]
 
@@ -353,8 +437,9 @@ class Look:
 
     def browser_up(self) -> bool:
         """Whether a Chrome the engine's daemon runs is up. One its dead daemon left
-        behind is not: no command reaches it, and the next command reaps it."""
-        return any(self._run_by_engine(p) for p in self.browsers())
+        behind is not: no command reaches it, and the next command reaps it.
+        One the desktop app hosts is up while the engine is attached to it."""
+        return self.browser.up(self)
 
     def live(self) -> bool:
         """Whether Chrome is up behind the engine's stream.
@@ -400,10 +485,30 @@ class Look:
         seen = self.close(reaped)
         for p in reaped:
             # The kept profile stays, sign-ins and all, for the next browser.
-            profile = _profile(p)
+            profile = profile_of(p)
             if profile and _throwaway(profile):
                 shutil.rmtree(profile, ignore_errors=True)
+        seen._end_screens_left_behind()
         return seen
+
+    def _end_screens_left_behind(self) -> None:
+        """End each virtual screen (``window.on_own_screen``) whose daemon is
+        gone, which the daemon ends only when it exits on its own. Any engine's,
+        since one with no daemon serves no browser; one whose daemon still runs
+        is left to it, another engine's on the same machine included. Nothing
+        else of the browser goes with it: what lasted as long as the browser
+        went with its Chrome."""
+        uid = os.getuid()
+        running = {p.pid: p for p in self.processes}
+        for p in self.processes:
+            auth = _screen_auth(p)
+            parent = running.get(p.ppid)
+            if p.uid != uid or auth is None or (parent is not None and _is_engine(parent)):
+                continue
+            with suppress(OSError):
+                os.kill(p.pid, signal.SIGKILL)
+            with suppress(OSError):
+                os.unlink(auth)
 
     def _tree(self, tops: Iterable[Process]) -> list[Process]:
         """Each of *tops* and every process under it, each once. Chrome's own
@@ -443,14 +548,32 @@ def _kept_may_start() -> bool:
     profile: the launch on record, which the gate wrote for the last command it
     admitted, runs there, or none is on record and the computer keeps sign-ins."""
     launched = launch.current()
-    return launched.kept if launched else signin.kept()
+    return launched.on_kept_profile if launched else signin.kept()
 
 
-def _profile(browser: Process) -> str | None:
+def profile_of(browser: Process) -> str | None:
     for arg in browser.argv:
         if arg.startswith("--user-data-dir="):
             return arg.split("=", 1)[1].rstrip("/")
     return None
+
+
+def _screen_auth(p: Process) -> str | None:
+    """The authority file of a virtual screen an engine started, or None for
+    any other process. The engine names the file, which only it writes."""
+    if not p.argv or os.path.basename(p.argv[0]) != VIRTUAL_SCREEN:
+        return None
+    for flag, value in zip(p.argv, p.argv[1:]):
+        if flag == "-auth" and os.path.basename(value).startswith(ENGINE_SCREEN_AUTH_PREFIX):
+            return value
+    return None
+
+
+def _is_engine(p: Process) -> bool:
+    """Whether *p* runs an engine, this runtime's or another's: each release's
+    file is named for it, whatever folder holds it."""
+    name = os.path.basename(p.exe or (p.argv[0] if p.argv else ""))
+    return name.startswith("agent-browser")
 
 
 def _throwaway(profile: str) -> bool:

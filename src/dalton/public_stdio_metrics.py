@@ -62,6 +62,26 @@ def _default_bucket_entry(series_id: str, worker_id: str) -> dict[str, Any]:
     }
 
 
+def _bucket_has_prior_samples(bucket: Mapping[str, Any]) -> bool:
+    """Return True when a counter bucket already holds historical counts or timestamps."""
+    for key in ("requests", "ok", "failures", "timeouts"):
+        val = bucket.get(key, 0)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0:
+            return True
+    workers = bucket.get("workers")
+    if isinstance(workers, Mapping):
+        for w_entry in workers.values():
+            if not isinstance(w_entry, Mapping):
+                continue
+            for key in ("requests", "ok", "failures", "timeouts"):
+                val = w_entry.get(key, 0)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0:
+                    return True
+    if bucket.get("last_sample_at") or bucket.get("last_ok_at"):
+        return True
+    return False
+
+
 def _apply_sample(
     bucket: dict[str, Any],
     *,
@@ -76,7 +96,16 @@ def _apply_sample(
     bucket["boot_id"] = series_id
     bucket["last_worker_id"] = worker_id
     if not bucket.get("first_sample_at"):
-        bucket["first_sample_at"] = ts_iso
+        # Only stamp `first_sample_at` on genuinely empty buckets. If a legacy/pre-existing
+        # bucket already carries counts or timestamps without `first_sample_at`, leave it
+        # unknown so short-observation only establishes a baseline on first read and never
+        # counts pre-existing calls as in-window samples.
+        if _bucket_has_prior_samples(bucket):
+            bucket["first_sample_at"] = None
+            bucket["first_sample_at_unknown"] = True
+        else:
+            bucket["first_sample_at"] = ts_iso
+            bucket.pop("first_sample_at_unknown", None)
     workers = bucket.setdefault("workers", {})
     if not isinstance(workers, dict):
         workers = {}

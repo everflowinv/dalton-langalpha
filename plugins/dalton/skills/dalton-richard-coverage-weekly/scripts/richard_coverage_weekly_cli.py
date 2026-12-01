@@ -1253,14 +1253,14 @@ def cmd_self_test(_args: argparse.Namespace) -> None:
 
     try:
         kind, _ = resolve_researchdata_transport()
-        checks.append({"name": "researchdata sandbox transport", "ok": True, "info": kind})
+        checks.append({"name": "dalton connector sandbox transport", "ok": True, "info": kind})
     except Exception as exc:  # noqa: BLE001
         checks.append(
             {
-                "name": "researchdata sandbox transport",
+                "name": "dalton connector sandbox transport",
                 "ok": False,
                 "error": str(exc),
-                "note": "expected outside Dalton sandbox; inside agent runs tools.researchdata is injected",
+                "note": "expected outside Dalton sandbox; inside agent runs dedicated dalton_* MCP connectors are injected",
             }
         )
 

@@ -484,16 +484,70 @@ RESEARCH_HOST_CONNECTOR_ROUTES: frozenset[str] = frozenset(
     }
 )
 
+BATCH4_RESEARCH_HOST_CONNECTOR_ROUTES: frozenset[str] = frozenset(
+    {
+        "alphaengine",
+        "transcript",
+        "tmeet",
+        "gcal",
+        "estimates",
+        "cn-hk",
+        "market-regime",
+        "xueqiu",
+        "employee",
+        "last30days",
+        "x-timeline",
+    }
+)
+
+
+def resolve_research_host_probe_call(
+    route_id: str,
+    call_args: Mapping[str, Any],
+) -> tuple[str, str, dict[str, Any]]:
+    """Map a data-map probe `(route_id, bridge_args)` to `(connector_id, tool_name, tool_args)` on `:8951`."""
+    rid = str(route_id or "").strip()
+    op_name = str(call_args.get("operation") or "").strip()
+    no_route = {k: v for k, v in call_args.items() if k != "route"}
+    no_route_op = {k: v for k, v in no_route.items() if k != "operation"}
+
+    if rid in RESEARCH_HOST_CONNECTOR_ROUTES:
+        return rid, (op_name or "list"), no_route_op
+    if rid == "alphaengine":
+        return "alphaengine", (op_name or "search_library"), no_route_op
+    if rid == "transcript":
+        return "alphaengine", "transcript", no_route_op
+    if rid in ("tmeet", "gcal"):
+        return "office", rid, no_route
+    if rid == "estimates":
+        return "estimates", (op_name or "consensus"), no_route_op
+    if rid == "cn-hk":
+        return "cnhk", (op_name or "filings"), no_route_op
+    if rid == "market-regime":
+        return "market-regime", (op_name or "snapshot"), no_route_op
+    if rid in ("xueqiu", "employee"):
+        return "community", rid, no_route
+    if rid == "last30days":
+        return "community", "last30days", no_route_op
+    if rid == "x-timeline":
+        return "community", "x_timeline", no_route
+    return rid, (op_name or "list"), no_route_op
+
 
 def resolve_route_probe_target(route_id: str) -> str:
     """Return the active probe backend for `route_id`: 'research_host', 'dalton_macro', 'dalton_sec', or 'bridge'.
 
     Pre-cutover Everflow returns 'bridge' for every route so existing behavior is unchanged.
-    Once Batch 3 connectors are enabled (Core or post-cutover Everflow), migrated routes
-    probe their dedicated entry points while unmigrated routes (e.g. `alphaengine`,
-    `estimates`, `cn-hk`) continue probing the legacy bridge.
+    In `b3b_steady` (Batch 3 connectors enabled, Batch 4 disabled), Batch 3b routes probe
+    their dedicated entry points while Batch 4 routes (`alphaengine`, `estimates`, `cn-hk`,
+    `market-regime`, community, office) continue probing the legacy bridge.
+    In `b4_forwarding` / `b4_discord_only` (Batch 4 connectors enabled via
+    `resolve_connector_cutover_state()`), all Batch 4 routes probe `research_host` directly.
     """
-    from src.dalton.capabilities import is_batch3_connectors_enabled
+    from src.dalton.capabilities import (
+        is_batch3_connectors_enabled,
+        is_batch4_connectors_enabled,
+    )
 
     rid = str(route_id or "").strip()
     if not is_batch3_connectors_enabled():
@@ -504,6 +558,8 @@ def resolve_route_probe_target(route_id: str) -> str:
         return "dalton_macro"
     if rid == "sec":
         return "dalton_sec"
+    if rid in BATCH4_RESEARCH_HOST_CONNECTOR_ROUTES and is_batch4_connectors_enabled():
+        return "research_host"
     return "bridge"
 
 
@@ -899,7 +955,9 @@ async def _execute_probes(
     from src.dalton.capabilities import (
         CapabilityId,
         effective_capabilities,
+        is_batch4_connectors_enabled,
         is_bridge_route_enabled,
+        is_research_source_enabled,
     )
     from src.dalton.data_map.builder import _configured_x_search_enabled
     from src.dalton.profile import is_core_profile
@@ -907,14 +965,15 @@ async def _execute_probes(
 
     active_caps = effective_capabilities()
     bridge_enabled = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
+    b4_active = is_batch4_connectors_enabled()
     sem = asyncio.Semaphore(clamped_concurrency)
     spec = load_sources_spec()
     _, _, handoff_routes = resolve_researchdata_endpoint_and_token()
 
-    # 1. Discover routes via catalog() only when researchdata_bridge is enabled
+    # 1. Discover routes via catalog() only when legacy researchdata_bridge is active and Batch 4 has NOT cut over
     catalog_routes: list[dict[str, Any]] | None = None
     routes_to_probe: list[tuple[str, str]] = []
-    if bridge_enabled:
+    if bridge_enabled and not b4_active:
         try:
             cat_payload = await asyncio.wait_for(
                 call_bridge("catalog", {}, timeout_s=min(15.0, clamped_timeout)),
@@ -966,12 +1025,29 @@ async def _execute_probes(
                     and is_bridge_route_enabled(rid_s, capabilities=active_caps)
                 ):
                     routes_to_probe.append((rid_s, str(entry.get("category") or "research").strip()))
+    elif b4_active:
+        # Batch 4 cutover active (`b4_forwarding` / `b4_discord_only`): do NOT call legacy `:8960`
+        # `catalog()`; probe every enabled route declared in `sources.yaml` via its dedicated target.
+        yaml_routes = (
+            dict(spec.get("catalog_routes") or {})
+            if isinstance(spec.get("catalog_routes"), Mapping)
+            else {}
+        )
+        catalog_routes = None
+        for rid, entry in yaml_routes.items():
+            rid_s = str(rid).strip()
+            if (
+                rid_s
+                and rid_s not in handoff_routes
+                and isinstance(entry, Mapping)
+                and is_research_source_enabled(rid_s, capabilities=active_caps)
+            ):
+                routes_to_probe.append((rid_s, str(entry.get("category") or "research").strip()))
     else:
         catalog_routes = []
         # Standalone Core (no legacy bridge): probe enabled research-host connectors
         # using the actually resolved research-host base URL (including Core's default
         # `http://research-host:8951`) or an injected caller.
-        from src.dalton.capabilities import is_research_source_enabled
         from src.dalton.settings import get_dalton_research_host_base_url
 
         if research_host_caller is not None or bool(get_dalton_research_host_base_url()):
@@ -1058,13 +1134,10 @@ async def _execute_probes(
                 )
                 probe_target = resolve_route_probe_target(r_id)
                 if probe_target == "research_host":
-                    op_name = str(call_args.get("operation") or "list")
-                    conn_args = {
-                        k: v for k, v in call_args.items() if k not in ("route", "operation")
-                    }
+                    conn_id, op_name, conn_args = resolve_research_host_probe_call(r_id, call_args)
                     rh_call = research_host_caller or default_call_research_host_connector
                     res = await rh_call(
-                        r_id, op_name, conn_args, timeout_s=clamped_timeout
+                        conn_id, op_name, conn_args, timeout_s=clamped_timeout
                     )
                 elif probe_target == "dalton_macro" and call_bridge is default_bridge_rpc_call:
                     from plugins.dalton_macro import dalton_macro_mcp_server as macro_mod

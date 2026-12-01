@@ -797,7 +797,7 @@ function createAccountManager({
     }
   }
 
-  function syncAccounts() {
+  function syncAccounts({ readOnly = false } = {}) {
     const currentNowMs = nowMs();
     const nowIso = new Date(currentNowMs).toISOString();
     const { appRunning, candidates } = readDesktopSnapshot();
@@ -837,7 +837,7 @@ function createAccountManager({
           nickname: existingKc.nickname || appCandidate.nickname,
           phoneLast4: existingKc.phoneLast4 || appCandidate.phoneLast4,
         };
-      } else if (!existingKc?.token || appCandidate.exp > existingKc.exp) {
+      } else if (!readOnly && (!existingKc?.token || appCandidate.exp > existingKc.exp)) {
         if (effectiveKeychain.save(uid, appCandidate)) {
           keychainUsers.add(uid);
         }
@@ -897,7 +897,7 @@ function createAccountManager({
 
     // A retry after a failed write carries this process's pending clears too,
     // so a cleared exhausted_at is not merged back from the stale file.
-    if (stateDirty || unsavedState) saveState(state);
+    if (!readOnly && (stateDirty || unsavedState)) saveState(state);
 
     const appOrdered = [
       ...resolvedAppEntries,
@@ -981,8 +981,8 @@ function createAccountManager({
     return [...ephemeralSecrets];
   }
 
-  function statusSummary() {
-    const snapshot = syncAccounts();
+  function statusSummary({ readOnly = false } = {}) {
+    const snapshot = syncAccounts({ readOnly });
     const { nowMs: currentNowMs, nowSec, appRunning, desktopCandidates, orderedAccounts, state } = snapshot;
     const { validAccounts, available: availableSearch } = selectCandidates(snapshot, "search");
     const { available: availableRead } = selectCandidates(snapshot, "read");
@@ -2124,11 +2124,15 @@ async function getDocumentInfo(args, request = apiRequest) {
     note: "仅基础类型/已读状态，不读取全文；完整文本使用 get_document。" };
 }
 
-async function authStatus(_args = {}, manager = defaultAccountManager) {
-  const { _snapshot, ...publicStatus } = manager.statusSummary();
-  void manager.checkExpiringAccountsAndAlert(_snapshot).catch(() => {});
+async function authStatus(args = {}, manager = defaultAccountManager) {
+  const readOnly = Boolean(args && args.read_only === true);
+  const { _snapshot, ...publicStatus } = manager.statusSummary({ readOnly });
+  if (!readOnly) {
+    void manager.checkExpiringAccountsAndAlert(_snapshot).catch(() => {});
+  }
   return {
     ...publicStatus,
+    ...(readOnly ? { read_only: true } : {}),
     api_base: API_BASE,
     note: "Token 优先从运行中的 AlphaEngine Desktop 读取并按账号保存在 macOS 钥匙串；不写入明文状态文件、不写日志、不返回。",
   };
@@ -2286,7 +2290,17 @@ const TOOLS = {
   auth_status: {
     description:
       "检查 AlphaEngine Desktop 与已保存多账号状态（含昵称、手机号后四位、过期时间、检索/阅读额度与当前账号）；不会返回 token。status 区分 ready / app_not_running / no_module_page / token_expired。",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        read_only: {
+          type: "boolean",
+          default: false,
+          description: "为 true 时严格只读：不写入钥匙串、不改写账号状态文件、不创建告警标记、不发临期告警。",
+        },
+      },
+      additionalProperties: false,
+    },
     call: authStatus,
   },
 };

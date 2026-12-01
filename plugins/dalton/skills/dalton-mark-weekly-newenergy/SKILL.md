@@ -92,8 +92,9 @@ python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
 - `internal`：`handled_by` 为 `collect`。脚本先调用 `dalton_company_wiki.list`（公司 Wiki，`limit` 100，`indexed_since` 用窗口的 `date_from`），再调用 `dalton_sales_notes.search`、`dalton_tmtb.search`、`dalton_funda_ai.search`（内部邮件与笔记库）按公司检索，读正文时用 `dalton_research_all.read`。
 - `WebSearch` 与 `get_document`：在 `assemble` 之后执行，见第 4 节末。
 
-`researchdata`（AlphaEngine）与独立研究连接器（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）只能从 Python 调用。Bash 运行本技能脚本前会带上 `PYTHONPATH` 和 `PTC_WORKSPACE_CONFIG`，所以脚本里可以直接导入对应 `tools.*` 模块。`WebSearch`、`feishu_create_doc`、`automation_report` 是直接工具。
-
+<!-- DALTON_CAP:batch4_connectors -->独立研究连接器（`dalton_alphaengine`、`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）只能从 Python 调用。Bash 运行本技能脚本前会带上 `PYTHONPATH` 和 `PTC_WORKSPACE_CONFIG`，所以脚本里可以直接导入对应 `tools.*` 模块。`WebSearch`、`feishu_create_doc`、`automation_report` 是直接工具。
+<!-- DALTON_CAP_ELSE -->`researchdata`（AlphaEngine）与独立研究连接器（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）只能从 Python 调用。Bash 运行本技能脚本前会带上 `PYTHONPATH` 和 `PTC_WORKSPACE_CONFIG`，所以脚本里可以直接导入对应 `tools.*` 模块。`WebSearch`、`feishu_create_doc`、`automation_report` 是直接工具。
+<!-- /DALTON_CAP -->
 ## 3. 采集
 
 `collect` 按 `plan` 调用 `research`，把 AlphaEngine 81 条、一条 company-wiki `list`、以及每家公司的内部库结果写入 `state/mark-weekly-news/runs/<saturday>/raw.json`。每写完一个键就原子替换这个文件。旁边的 `state/mark-weekly-news/runs/<saturday>/collect-state.json` 记录每个键已经尝试的次数。已经完成的键会跳过。失败或检索不完整的键记 1 次，累计满 2 次后进入 `exhausted_keys`，不再重试。默认预算 2400 秒。到点就停：还没发出的请求保持未完成，不记成失败，也不增加尝试次数。
@@ -145,7 +146,19 @@ python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
 
 需要 AlphaEngine 全文时，整次运行最多 6 篇。在 ExecuteCode（Python 代码执行工具）里运行，把 `doc_id` 换成检索命中的编号。下面的 `doc_id` 仅为格式示例：
 
-```python
+<!-- DALTON_CAP:batch4_connectors -->```python
+from tools import dalton_alphaengine
+
+dalton_alphaengine.get_document(
+    params={
+        "doc_id": "290001790954279_inst_134249",
+        "content_field": "original_text",
+        "offset": 0,
+        "max_chars": 30000,
+    },
+)
+```
+<!-- DALTON_CAP_ELSE -->```python
 from tools.researchdata import research
 
 research(
@@ -159,7 +172,7 @@ research(
     },
 )
 ```
-
+<!-- /DALTON_CAP -->
 优先读摘要。只在要写进稿件的数字或原话对不上摘要时才读全文。这 6 篇不代替 `collect` 已经做过的 `search_library`。
 
 网页检索在对话里调用。工具名是 `WebSearch`。只传 `query`、`start_date`、`end_date`。不要传 `count`、`country`、`language`、`domain_filter`、`freshness`、`date_after`、`date_before`、`time_range`、`topic`。日期用 `plan` 里该条的 `start_date` 和 `end_date`。样例窗口是 2026-10-31 至 2026-11-08：

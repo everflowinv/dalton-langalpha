@@ -33,7 +33,17 @@ description: "无人值守的美国与日本消费周报：按本币超额、跨
 
 点名公司的 AlphaEngine 只用 `names --subsector` 给出的中文名，不传 `industry_names`，也不用纯英文 query 配 `foreign_report`。需要外文研报类别时，中文名和 `params.document_categories=["foreign_report"]` 一起用。没有公司名的主题检索才用 `industry_names`。带 query 时 sort 只用 `relevance`。查不到写「该库未检索到」。AlphaEngine 撞额度上限时不重试超过两轮，照实记录。
 
-```python
+<!-- DALTON_CAP:batch4_connectors -->```python
+dalton_alphaengine.search_library(query=NAME_ZH, start=START, end=END,
+         limit=20, params={"sort": "relevance", "document_categories": ["foreign_report"]})
+dalton_guidepoint.search_library(query=QUERY, start=START, end=END,
+                                 limit=30, params={"keywords": ["running shoe"], "recency_bias": 50})
+web_search(query=QUERY, start_date=START, end_date=END)
+dalton_community.last30days(operation="search", query=QUERY, days=7,
+          plan={"subqueries": [{"search_query": QUERY, "ranking_query": QUERY}]})
+dalton_sec.list_filings(ticker=TICKER, forms="8-K")
+```
+<!-- DALTON_CAP_ELSE -->```python
 research(route="alphaengine", operation="search_library", query=NAME_ZH, start=START, end=END,
          limit=20, params={"sort": "relevance", "document_categories": ["foreign_report"]})
 dalton_guidepoint.search_library(query=QUERY, start=START, end=END,
@@ -43,7 +53,7 @@ community(route="last30days", operation="search", query=QUERY, days=7,
           plan={"subqueries": [{"search_query": QUERY, "ranking_query": QUERY}]})
 finance(route="sec", operation="list-filings", ticker=TICKER, form="8-K")
 ```
-
+<!-- /DALTON_CAP -->
 last30days 只在实物消费品细分上跑。不用 cashtag，不查 StockTwits。Reddit 未覆盖，不绕道。社区证据最高 C 级，只作品类旁证，不作数字来源。社区内容只作发现，销量、价格和份额用一手来源。
 
 Guidepoint 优先本周，否则最近 2 周并标「背景，非本周增量」。再没有就写「本周无相关新增访谈」。三个角度：份额与价格、单店与渠道经济性、竞争与新品。`recency_bias` 只是排序权重。返回的是问答摘录。

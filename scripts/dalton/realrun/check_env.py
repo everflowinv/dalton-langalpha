@@ -62,6 +62,7 @@ from scripts.dalton.realrun.journal_dump import (  # noqa: E402
 )
 
 BRIDGE_ENV_FILE = Path.home() / ".config" / "dalton" / "researchdata-bridge.env"
+RESEARCH_HOST_ENV_FILE = Path.home() / ".config" / "dalton" / "research-host.env"
 
 _FROM_SRC_RE = re.compile(r"\b(?:from|import)\s+src\b")
 _INSERT_INTO_RE = re.compile(r"\bINSERT\s+INTO\s+([a-zA-Z0-9_]+)", re.IGNORECASE)
@@ -76,6 +77,21 @@ def _read_bridge_token() -> str:
             if line.startswith("DALTON_BRIDGE_TOKEN="):
                 return line.split("=", 1)[1].strip().strip("'").strip('"')
     return os.environ.get("DALTON_BRIDGE_TOKEN", "").strip()
+
+
+def _read_research_host_token() -> str:
+    tok = os.environ.get("DALTON_RESEARCH_HOST_TOKEN", "").strip()
+    if tok:
+        return tok
+    for p in (RESEARCH_HOST_ENV_FILE, BRIDGE_ENV_FILE):
+        if p.is_file():
+            for line in p.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("DALTON_RESEARCH_HOST_TOKEN="):
+                    val = line.split("=", 1)[1].strip().strip("'").strip('"')
+                    if val:
+                        return val
+    return ""
 
 
 def scan_realrun_scripts(
@@ -832,8 +848,136 @@ def check_conversation_transport(
     }
 
 
-def check_bridge(bridge_url: str = "http://127.0.0.1:8960") -> dict[str, Any]:
-    """Run check #4: bridge `/healthz` and one real MCP read."""
+def resolve_realrun_cutover_state(
+    environ: dict[str, str] | None = None,
+) -> tuple[Any, Any]:
+    """Resolve `(DeploymentProfile, ConnectorCutoverState)` uniformly via `resolve_profile()` + `resolve_connector_cutover_state()`."""
+    from src.dalton.capabilities import resolve_connector_cutover_state
+    from src.dalton.profile import resolve_profile
+
+    env_map = dict(os.environ) if environ is None else dict(environ)
+    if "DALTON_PROFILE" not in env_map and "APP_ENV" not in env_map:
+        env_map["APP_ENV"] = "dalton"
+    profile = resolve_profile(
+        app_env=env_map.get("APP_ENV"),
+        dalton_profile=env_map.get("DALTON_PROFILE"),
+    )
+    cutover_state = resolve_connector_cutover_state(profile=profile, environ=env_map)
+    return profile, cutover_state
+
+
+def is_batch4_cutover_active(
+    environ: dict[str, str] | None = None,
+) -> bool:
+    """Return True for `b4_forwarding`/`b4_discord_only`, False for `b3b_steady`, and fail closed on conflict or core profile."""
+    from src.dalton.capabilities import ConnectorCutoverState
+
+    profile, cutover_state = resolve_realrun_cutover_state(environ=environ)
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        raise RuntimeError(
+            "cutover_mode_conflict: DALTON_BATCH4_CONNECTORS_ENABLED conflicts with DALTON_BRIDGE_MCP_MODE"
+        )
+    if cutover_state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
+        raise RuntimeError(
+            f"Everflow researchdata bridge / AlphaEngine probe is not applicable in profile={profile.value} ({cutover_state.value})"
+        )
+    return cutover_state in (
+        ConnectorCutoverState.B4_FORWARDING,
+        ConnectorCutoverState.B4_DISCORD_ONLY,
+    )
+
+
+def check_bridge(
+    bridge_url: str = "http://127.0.0.1:8960",
+    *,
+    research_host_url: str | None = None,
+) -> dict[str, Any]:
+    """Run check #4: bridge `/healthz` and cutover-aware real MCP read (`:8951` in Batch 4, `:8960` in b3b_steady)."""
+    from src.dalton.capabilities import ConnectorCutoverState
+
+    profile, cutover_state = resolve_realrun_cutover_state()
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        return {
+            "status": "FAIL",
+            "profile": profile.value,
+            "cutover_state": cutover_state.value,
+            "reason": "cutover_mode_conflict",
+        }
+    if cutover_state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
+        return {
+            "status": "FAIL",
+            "profile": profile.value,
+            "cutover_state": cutover_state.value,
+            "reason": "core_profile_no_everflow_bridge",
+        }
+
+    if cutover_state in (ConnectorCutoverState.B4_FORWARDING, ConnectorCutoverState.B4_DISCORD_ONLY):
+        rh_url = (
+            research_host_url
+            or os.environ.get("DALTON_RESEARCH_HOST_URL")
+            or "http://127.0.0.1:8951"
+        ).rstrip("/")
+        rh_token = _read_research_host_token()
+        if not rh_token:
+            return {
+                "status": "FAIL",
+                "cutover_state": cutover_state.value,
+                "reason": "missing_research_host_token",
+            }
+        expected_mode = (
+            "discord_only"
+            if cutover_state is ConnectorCutoverState.B4_DISCORD_ONLY
+            else "forward_migrated"
+        )
+        try:
+            with httpx.Client(timeout=30.0, trust_env=False) as c:
+                h_resp = c.get(f"{bridge_url.rstrip('/')}/healthz")
+                rh_h_resp = c.get(f"{rh_url}/healthz")
+                rpc_resp = c.post(
+                    f"{rh_url}/mcp/company-wiki",
+                    headers={
+                        "Authorization": f"Bearer {rh_token}",
+                        "Content-Type": "application/json",
+                        "X-Dalton-Ops-Controlled-Probe": "1",
+                    },
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search",
+                            "arguments": {"query": "Meta", "limit": 1},
+                        },
+                    },
+                )
+            h_body = h_resp.json() if h_resp.status_code == 200 else {}
+            rh_body = rh_h_resp.json() if rh_h_resp.status_code == 200 else {}
+            rpc_body = rpc_resp.json() if rpc_resp.status_code == 200 else {}
+            blocks = ((rpc_body.get("result") or {}).get("content") or []) if isinstance(rpc_body, dict) else []
+            actual_mode = str(h_body.get("mcp_mode") or "").strip().lower() if isinstance(h_body, dict) else ""
+            mode_ok = (not actual_mode) or (actual_mode == expected_mode)
+            rh_ok = isinstance(rh_body, dict) and rh_body.get("ok") is True and rh_body.get("draining") is not True
+            ok = h_resp.status_code == 200 and rh_h_resp.status_code == 200 and rh_ok and mode_ok and rpc_resp.status_code == 200 and len(blocks) > 0
+            return {
+                "status": "PASS" if ok else "FAIL",
+                "cutover_state": cutover_state.value,
+                "bridge_url": bridge_url,
+                "research_host_url": rh_url,
+                "healthz_status": h_resp.status_code,
+                "bridge_mcp_mode": actual_mode or expected_mode,
+                "research_host_healthz_status": rh_h_resp.status_code,
+                "mcp_read_status": rpc_resp.status_code,
+                "mcp_content_blocks": len(blocks),
+            }
+        except Exception as exc:
+            return {
+                "status": "FAIL",
+                "cutover_state": cutover_state.value,
+                "bridge_url": bridge_url,
+                "research_host_url": rh_url,
+                "error": _safe_exc_summary(exc, "research-host or bridge healthz/MCP read failed"),
+            }
+
     token = _read_bridge_token()
     if not token:
         return {"status": "FAIL", "reason": "missing_bridge_token"}
@@ -857,6 +1001,7 @@ def check_bridge(bridge_url: str = "http://127.0.0.1:8960") -> dict[str, Any]:
         ok = h_resp.status_code == 200 and rpc_resp.status_code == 200 and len(blocks) > 0
         return {
             "status": "PASS" if ok else "FAIL",
+            "cutover_state": cutover_state.value,
             "bridge_url": bridge_url,
             "healthz_status": h_resp.status_code,
             "mcp_read_status": rpc_resp.status_code,
@@ -865,6 +1010,7 @@ def check_bridge(bridge_url: str = "http://127.0.0.1:8960") -> dict[str, Any]:
     except Exception as exc:
         return {
             "status": "FAIL",
+            "cutover_state": cutover_state.value,
             "bridge_url": bridge_url,
             "error": _safe_exc_summary(exc, "bridge healthz or MCP read failed"),
         }

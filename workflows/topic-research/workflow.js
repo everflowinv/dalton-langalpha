@@ -162,7 +162,7 @@ phase('一手材料')
 const primary = await agent(
   `${base} 阶段 0.5 一手材料：规划见 ${R}/plan.md。涉及上市公司（${
     related.join(', ') || '按规划'
-  }）时读最近定期报告与 8-K 附件、1–2 次电话会、近 6 个月卖方报告/* DALTON_CAP:alphaengine */；行业/宏观题读 AlphaEngine 行业检索/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */与研究库/* /DALTON_CAP *//* DALTON_CAP_ELSE *//* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */；行业/宏观题结合研究库、公开行业报告与宏观数据检索/* DALTON_CAP_ELSE */；行业/宏观题结合公开行业报告与宏观数据检索/* /DALTON_CAP *//* /DALTON_CAP */，写 ${R}/primary.md。若目标文件已存在，先读并核对，缺什么补什么，不必推倒重写。`,
+  }）时读最近定期报告与 8-K 附件、1–2 次电话会、近 6 个月卖方报告/* DALTON_CAP:alphaengine */；行业/宏观题读 /* DALTON_CAP:batch4_connectors */dalton_alphaengine（AlphaEngine 行业检索）/* DALTON_CAP_ELSE */AlphaEngine 行业检索/* /DALTON_CAP *//* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */与研究库/* /DALTON_CAP *//* DALTON_CAP_ELSE *//* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */；行业/宏观题结合研究库、公开行业报告与宏观数据检索/* DALTON_CAP_ELSE */；行业/宏观题结合公开行业报告与宏观数据检索/* /DALTON_CAP *//* /DALTON_CAP */，写 ${R}/primary.md。若目标文件已存在，先读并核对，缺什么补什么，不必推倒重写。`,
   { agentType: 'dalton-evidence', label: '一手材料', phase: '一手材料', schema: OUT }
 )
 

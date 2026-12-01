@@ -1416,9 +1416,13 @@ async function verifyFullCoverageSheetsOnDisk(ctx) {
   }
 }
 
-/* DALTON_CAP:researchdata_bridge */
+/* DALTON_CAP:estimates */
 function _mConsensusSourceHint() {
-  return '一致预期按能力调用 researchdata.finance(route="estimates", ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json。'
+  /* DALTON_CAP:batch4_connectors */
+  return '一致预期调用 tools.dalton_estimates.consensus(ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json。';
+  /* DALTON_CAP_ELSE */
+  return '一致预期按能力调用 researchdata.finance(route="estimates", ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json。';
+  /* /DALTON_CAP */
 }
 /* DALTON_CAP_ELSE */
 function _mConsensusSourceHint() {

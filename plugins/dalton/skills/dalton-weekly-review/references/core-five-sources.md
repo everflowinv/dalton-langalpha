@@ -14,13 +14,15 @@
 ## 二、五类必查来源（Core Five Sources）
 
 <!-- DALTON_CAP:alphaengine -->### 1. AlphaEngine（卖方研报、卖方点评、会议纪要、本机构会议、新闻公告）
-通过 PTC 直接使用友好分类 `params.document_categories`（或显式调用 `researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})` 查询细粒度 `type_ids`——注意无参 `list_filters()` 只返回友好 `categories`，不返回 `type_ids`），再调用 `researchdata.research(route="alphaengine", operation="search_library", ...)`，每家公司执行以下独立检索（输出中须明确注明**“首屏 / 限定检索”**，不得声称全量穷尽）：
-1. **研报与纪要类**：
+<!-- DALTON_CAP:batch4_connectors -->通过 PTC 直接使用友好分类 `params.document_categories`（或显式调用 `dalton_alphaengine.list_filters(params={"filter_type": "document_types", "document_code": "summary"})` 查询细粒度 `type_ids`——注意无参 `list_filters()` 只返回友好 `categories`，不返回 `type_ids`），再调用 `dalton_alphaengine.search_library(...)`，每家公司执行以下独立检索（输出中须明确注明**“首屏 / 限定检索”**，不得声称全量穷尽）：
+<!-- DALTON_CAP_ELSE -->通过 PTC 直接使用友好分类 `params.document_categories`（或显式调用 `researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})` 查询细粒度 `type_ids`——注意无参 `list_filters()` 只返回友好 `categories`，不返回 `type_ids`），再调用 `researchdata.research(route="alphaengine", operation="search_library", ...)`，每家公司执行以下独立检索（输出中须明确注明**“首屏 / 限定检索”**，不得声称全量穷尽）：
+<!-- /DALTON_CAP -->1. **研报与纪要类**：
    - `params={"document_categories": ["sell_side_report", "sell_side_comment", "foreign_report", "meeting_minutes"], "sort": "relevance"}`（或对应 `type_ids`）
    - `start: base - 1d`，`end: end + 1d`，`query`: 公司主名（美股用英文名/ticker，中概用中文名）。
 2. **本周本机构会议（`meeting_scope="institution"` 独立检索）**：
-   - 单独调用 `researchdata.research(route="alphaengine", operation="search_library", query=..., start=base_minus_1d, end=end_plus_1d, params={"meeting_scope": "institution", "sort": "relevance", "limit": 20})`（若无关键词浏览本周本机构全部最新会议，则不传 `query` 并用 `params={"meeting_scope": "institution", "sort": "newest", "limit": 20}`）；
-   - 输出时注明**“首屏 / 限定检索”**，并保留完整字符串 `doc_id`（含 `_inst_` 后缀）。
+<!-- DALTON_CAP:batch4_connectors -->   - 单独调用 `dalton_alphaengine.search_library(query=..., start=base_minus_1d, end=end_plus_1d, params={"meeting_scope": "institution", "sort": "relevance", "limit": 20})`（若无关键词浏览本周本机构全部最新会议，则不传 `query` 并用 `params={"meeting_scope": "institution", "sort": "newest", "limit": 20}`）；
+<!-- DALTON_CAP_ELSE -->   - 单独调用 `researchdata.research(route="alphaengine", operation="search_library", query=..., start=base_minus_1d, end=end_plus_1d, params={"meeting_scope": "institution", "sort": "relevance", "limit": 20})`（若无关键词浏览本周本机构全部最新会议，则不传 `query` 并用 `params={"meeting_scope": "institution", "sort": "newest", "limit": 20}`）；
+<!-- /DALTON_CAP -->   - 输出时注明**“首屏 / 限定检索”**，并保留完整字符串 `doc_id`（含 `_inst_` 后缀）。
 3. **新闻与公告类**：
    - `params={"document_categories": ["news", "announcement"], "sort": "relevance"}`（或对应 `type_ids`）
    - 参数同上。
@@ -42,19 +44,26 @@
 
 ### 3. 公开新闻与法定公告（`web_search` / `sec`<!-- DALTON_CAP:researchdata_bridge --> / `cn-hk`<!-- /DALTON_CAP -->）
 1. 执行 1 次带显式日期范围（`start_date = base - 1d`、`end_date = end + 1d`）的常规新闻检索；
-2. 对 `screen.json` 中该公司出现**放量（量比 ≥ 2.0x）或单日明显偏离同组（|日超额| ≥ 3pp 或 |z| ≥ 2）**的每个异常交易日，额外执行 1 次定向检索：`"{公司名/TICKER} stock {YYYY-MM-DD} why"`。
+<!-- DALTON_CAP:batch4_connectors -->2. 对 `screen.json` 中该公司出现**放量（量比 ≥ 2.0x）或单日明显偏离同组（|日超额| ≥ 3pp 或 |z| ≥ 2）**的每个异常交易日，额外执行 1 次定向检索：`"{公司名/TICKER} stock {YYYY-MM-DD} why"`。
+<!-- DALTON_CAP:cn_hk -->3. **港股与 A 股必加 `dalton_cnhk` 深度检索（公告 + 资金面/交易结构）**：
+   - **一手公告核查（`dalton_cnhk.filings`）**：调用 `dalton_cnhk.filings(ticker=code_5_or_6, start=base_minus_1d, end=min(end_plus_1d, TODAY), limit=20)`（`filings` 的 `end` 不得晚于当天 `TODAY`，否则整次调用失败；港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`，不带 `.HK`/`.SS`/`.SZ` 后缀），检索窗口内巨潮资讯（cninfo）发布的业绩、回购、股东增减持、重大合同或监管公告及 `pdf_link`；查不到，或者需要仅英文版的公告时，再用 `web_search` 查 `site:hkexnews.hk`。
+   - **资金流、两融、龙虎榜、股东/回购与 AH 溢价（`dalton_cnhk.ask`）**：每次调用只查**单一意图**（不要把多个意图拼成一条 query）：资金流类查询必须带具体异动日或窗口日期（如 `query="宁德时代 300750 2026-10-21 主力资金净流入和成交额"`）；两融（`query=f"{code_or_name} {event_date} 两融"`）、龙虎榜（`query=f"{code_or_name} {event_date} 龙虎榜"`）、大宗交易（`query=f"{code_or_name} {event_date} 大宗交易"`）、回购（`query=f"{code_or_name} 回购"`）、分红（`query=f"{code_or_name} 分红"`）、AH 溢价（`query="AH溢价"`）各自单独调用一条 `ask`。必须检查返回的 `summary` 与实际来源：若东财接口失败回退到同花顺当日即时口径，成稿必须标明口径；拿不到指定历史日的数据就写明缺口，不得把即时/最新值当作窗口内日终数。若涉及财务报表数字，平台数据仅作二手初值线索，核心数字必须回法定公告原文核实；核对周度与区间回报时须核实复权口径（A 股默认前复权 `qfq`、港股默认不复权，跨源回退核查 `plan.source`）、分红、拆股与币种。<!-- DALTON_CAP_ELSE -->3. **港股与 A 股法定公告与交易面检索**：
+   - 使用 `web_search` 与 `web_fetch` 检索港交所披露易（`site:hkexnews.hk`）、巨潮资讯网及公司 IR 官网在 `[base - 1d, end + 1d]` 窗口内的业绩、回购、股东增减持、重大合同与监管公告原文；核心财务数字必须回法定公告原文核实，核对周度与区间回报时须核实复权口径、分红、拆股与币种。<!-- /DALTON_CAP -->
+<!-- DALTON_CAP_ELSE -->2. 对 `screen.json` 中该公司出现**放量（量比 ≥ 2.0x）或单日明显偏离同组（|日超额| ≥ 3pp 或 |z| ≥ 2）**的每个异常交易日，额外执行 1 次定向检索：`"{公司名/TICKER} stock {YYYY-MM-DD} why"`。
 <!-- DALTON_CAP:researchdata_bridge -->3. **港股与 A 股必加 `cn-hk` 深度检索（公告 + 资金面/交易结构）**：
    - **一手公告核查（`operation="filings"`）**：调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=code_5_or_6, start=base_minus_1d, end=min(end_plus_1d, TODAY), limit=20)`（`filings` 的 `end` 不得晚于当天 `TODAY`，否则整次调用失败；港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`，不带 `.HK`/`.SS`/`.SZ` 后缀），检索窗口内巨潮资讯（cninfo）发布的业绩、回购、股东增减持、重大合同或监管公告及 `pdf_link`；查不到，或者需要仅英文版的公告时，再用 `web_search` 查 `site:hkexnews.hk`。
    - **资金流、两融、龙虎榜、股东/回购与 AH 溢价（`operation="ask"`）**：每次调用只查**单一意图**（不要把多个意图拼成一条 query）：资金流类查询必须带具体异动日或窗口日期（如 `query="宁德时代 300750 2026-10-21 主力资金净流入和成交额"`）；两融（`query=f"{code_or_name} {event_date} 两融"`）、龙虎榜（`query=f"{code_or_name} {event_date} 龙虎榜"`）、大宗交易（`query=f"{code_or_name} {event_date} 大宗交易"`）、回购（`query=f"{code_or_name} 回购"`）、分红（`query=f"{code_or_name} 分红"`）、AH 溢价（`query="AH溢价"`）各自单独调用一条 `ask`。必须检查返回的 `summary` 与实际来源：若东财接口失败回退到同花顺当日即时口径，成稿必须标明口径；拿不到指定历史日的数据就写明缺口，不得把即时/最新值当作窗口内日终数。若涉及财务报表数字，平台数据仅作二手初值线索，核心数字必须回法定公告原文核实；核对周度与区间回报时须核实复权口径（A 股默认前复权 `qfq`、港股默认不复权，跨源回退核查 `plan.source`）、分红、拆股与币种。<!-- DALTON_CAP_ELSE -->3. **港股与 A 股法定公告与交易面检索**：
    - 使用 `web_search` 与 `web_fetch` 检索港交所披露易（`site:hkexnews.hk`）、巨潮资讯网及公司 IR 官网在 `[base - 1d, end + 1d]` 窗口内的业绩、回购、股东增减持、重大合同与监管公告原文；核心财务数字必须回法定公告原文核实，核对周度与区间回报时须核实复权口径、分红、拆股与币种。<!-- /DALTON_CAP -->
-
+<!-- /DALTON_CAP -->
 ### 4. 社交媒体 X
 - 检索带 `since:{base}` 的帖子，优先按浏览量与点赞数排序阅读；
 - 只采纳有实质数据或基本面拆解的观点，且**必须能与行情走势或其他独立来源相互印证；对不上的内容直接弃用并在文末说明**。
 
-### 5. 雪球讨论<!-- DALTON_CAP:researchdata_bridge -->（`community(route="xueqiu")`）<!-- /DALTON_CAP -->
+<!-- DALTON_CAP:batch4_connectors -->### 5. 雪球讨论<!-- DALTON_CAP:community_sources -->（`dalton_community.xueqiu`）<!-- /DALTON_CAP -->
+- 对港股、A 股、中概股及中文社区关注度高的核心标的，<!-- DALTON_CAP:community_sources -->调用 `dalton_community.xueqiu(operation="posts", ticker=..., pages=2)`（港股传 5 位代码如 `"00700"`、`"06181"`，A 股传 `"SH600519"` / `"SZ300750"`）或 `dalton_community.xueqiu(operation="search", query=f"{公司名/TICKER}", pages=1)` 获取窗口内讨论；对高价值长帖调用 `operation="post"` 读取全文；<!-- DALTON_CAP_ELSE -->使用 `web_search` 与 `web_fetch` 检索雪球及中文投资社区在窗口内的深度分析帖与财报拆解，并读取高价值长帖正文；<!-- /DALTON_CAP -->
+<!-- DALTON_CAP_ELSE -->### 5. 雪球讨论<!-- DALTON_CAP:researchdata_bridge -->（`community(route="xueqiu")`）<!-- /DALTON_CAP -->
 - 对港股、A 股、中概股及中文社区关注度高的核心标的，<!-- DALTON_CAP:researchdata_bridge -->调用 `researchdata.community(route="xueqiu", operation="posts", ticker=..., pages=2)`（港股传 5 位代码如 `"00700"`、`"06181"`，A 股传 `"SH600519"` / `"SZ300750"`）或 `researchdata.community(route="xueqiu", operation="search", query=f"{公司名/TICKER}", pages=1)` 获取窗口内讨论；对高价值长帖调用 `operation="post"` 读取全文；<!-- DALTON_CAP_ELSE -->使用 `web_search` 与 `web_fetch` 检索雪球及中文投资社区在窗口内的深度分析帖与财报拆解，并读取高价值长帖正文；<!-- /DALTON_CAP -->
-- 区分中文 KOL 基本面分析与散户情绪，只引用带发帖日期（`created_at`）和原帖链接（`url`）的帖子，且必须能与公告、行情或其他独立来源相互印证。
+<!-- /DALTON_CAP -->- 区分中文 KOL 基本面分析与散户情绪，只引用带发帖日期（`created_at`）和原帖链接（`url`）的帖子，且必须能与公告、行情或其他独立来源相互印证。
 
 ---
 

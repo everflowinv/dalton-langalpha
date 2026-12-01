@@ -27,19 +27,19 @@ def resolve_researchdata_transport() -> tuple[str, Any]:
             sys.path.insert(0, item)
 
     try:
-        import tools.researchdata as mod  # type: ignore[import-not-found]
-
-        return "tools.researchdata", mod
-    except ImportError:
-        pass
-    try:
         import mcp_client as mod  # type: ignore[import-not-found]
 
         return "mcp_client", mod
     except ImportError:
         pass
+    try:
+        import tools.researchdata as mod  # type: ignore[import-not-found]  # b3b_steady-compat
+
+        return "tools.researchdata", mod
+    except ImportError:
+        pass
     raise RuntimeError(
-        "researchdata sandbox transport is not available; set MCP_CLIENT_DIR or run inside Dalton sandbox"
+        "Dalton connector sandbox transport is not available; set MCP_CLIENT_DIR or run inside Dalton sandbox"
     )
 
 
@@ -195,16 +195,23 @@ def _load_connector_transport() -> Any:
 
 
 def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Invoke a dedicated `<server>.<tool>` connector directly, or a legacy ``researchdata`` tool for unmigrated routes."""
+    """Invoke a dedicated `<server>.<tool>` connector directly, or route via `connector_transport` (Batch 3b/4 dedicated highest priority, legacy `researchdata` fallback in `b3b_steady`)."""
+    ct = _load_connector_transport()
     if "." in tool_name:
         server, mcp_tool = tool_name.split(".", 1)
-        ct = _load_connector_transport()
         if ct is not None and hasattr(ct, "call_dedicated_connector"):
             return unwrap_bridge_response(ct.call_dedicated_connector(server, mcp_tool, arguments))
         raise RuntimeError(f"connector_transport helper missing; cannot call {server}.{mcp_tool}")
+    if ct is not None and hasattr(ct, "resolve_dedicated_for_legacy_call"):
+        server, mapped_tool, mapped_args = ct.resolve_dedicated_for_legacy_call(tool_name, arguments)
+        if server and mapped_tool:
+            res = ct.call_connector_tool(server, mapped_tool, mapped_args)
+            if isinstance(res, dict) and isinstance(res.get("data"), dict):
+                return unwrap_bridge_response(res["data"])
+            return unwrap_bridge_response(res)
     kind, mod = resolve_researchdata_transport()
     if kind == "tools.researchdata":
-        fn = getattr(mod, tool_name, None)
+        fn = getattr(mod, tool_name, None)  # b3b_steady-compat
         if fn is None:
             raise RuntimeError(f"tools.researchdata has no attribute {tool_name!r}")
         raw = fn(**arguments)

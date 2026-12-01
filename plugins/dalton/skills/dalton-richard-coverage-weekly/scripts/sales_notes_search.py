@@ -424,7 +424,7 @@ def main() -> None:
                     "ok": False,
                     "engine": "dalton_researchdata",
                     "error": f"{type(exc).__name__}: {exc}"[:500],
-                    "hint": "检查沙箱内 tools.researchdata / researchdata 桥接与内部库服务可用性",
+                    "hint": "检查沙箱内专用研究连接器（dalton_sales_notes / dalton_tmtb / dalton_funda_ai / dalton_research_all）与内部库服务可用性",
                 },
                 ensure_ascii=False,
             )

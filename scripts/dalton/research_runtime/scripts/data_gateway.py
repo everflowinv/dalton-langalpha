@@ -543,7 +543,11 @@ def native_request(route, args, execute_request=False):
             raw_err = ""
             try:
                 raw_err = exc.read().decode("utf-8", errors="replace")
-            except OSError:
+            except http.client.IncompleteRead as read_exc:
+                partial = getattr(read_exc, "partial", b"")
+                if isinstance(partial, (bytes, bytearray)) and partial:
+                    raw_err = bytes(partial).decode("utf-8", errors="replace")
+            except (OSError, http.client.HTTPException):
                 pass
             verdict = _get_legacy_shared().inspect_alphaengine_upstream_result(
                 None,
