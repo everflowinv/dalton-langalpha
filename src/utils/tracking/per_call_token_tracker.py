@@ -252,6 +252,9 @@ class PerCallTokenTracker(BaseCallbackHandler):
         # remains that finalize-time pass, so a pricing failure here costs
         # gating precision, never money.
         self._platform_usd: float = 0.0
+        # DALTON-HOOK(budget-gate): running USD total of all non-OAuth cash calls
+        # (platform + BYOK), matching `dalton_cash_usd` settlement accounting.
+        self._cash_usd: float = 0.0
         self._priced_upto: int = 0
         self._pricing_error_logged = False
         # One per turn, so a model with no card warns once rather than on
@@ -392,6 +395,42 @@ class PerCallTokenTracker(BaseCallbackHandler):
         with self._lock:
             self._run_attribution.pop(run_id, None)
 
+    def _advance_pricing(self) -> tuple[float, float]:
+        """Price newly appended call records once, updating both platform and cash USD totals."""
+        # The lock guards the records and the cursor, not the pricing pass:
+        # this is called on every model boundary and on a two-second
+        # heartbeat, and holding it across the pass stalls the callbacks
+        # appending the records being priced.
+        with self._lock:
+            tail = self.per_call_records[self._priced_upto:]
+            self._priced_upto = len(self.per_call_records)
+            if not tail:
+                return self._platform_usd, self._cash_usd
+        try:
+            res = calculate_cost_from_per_call_records(tail, self._pricer)
+            priced_platform = float(res.get("platform_cost") or 0.0)
+            per_call = res.get("per_call_costs") or ()
+            priced_cash = sum(
+                float(c.get("cost") or 0.0)
+                for c in per_call
+                if str(c.get("billing_type") or "platform").strip().lower() != "oauth"
+            )
+        except Exception:
+            priced_platform = 0.0
+            priced_cash = 0.0
+            if not self._pricing_error_logged:
+                self._pricing_error_logged = True
+                logger.warning(
+                    "Failed to price %d record(s) into the running total; "
+                    "the mid-run spend figure undercounts them",
+                    len(tail),
+                    exc_info=True,
+                )
+        with self._lock:
+            self._platform_usd += priced_platform
+            self._cash_usd += priced_cash
+            return self._platform_usd, self._cash_usd
+
     def platform_usd_total(self) -> float:
         """Running USD total of platform-billed calls, for mid-run gating.
 
@@ -402,32 +441,15 @@ class PerCallTokenTracker(BaseCallbackHandler):
         the rest of the turn, and a record that cannot be priced here cannot be
         billed at finalize either, so it is already a money bug elsewhere.
         """
-        # The lock guards the records and the cursor, not the pricing pass:
-        # this is called on every model boundary and on a two-second
-        # heartbeat, and holding it across the pass stalls the callbacks
-        # appending the records being priced.
-        with self._lock:
-            tail = self.per_call_records[self._priced_upto:]
-            self._priced_upto = len(self.per_call_records)
-            if not tail:
-                return self._platform_usd
-        try:
-            priced = calculate_cost_from_per_call_records(tail, self._pricer)[
-                "platform_cost"
-            ]
-        except Exception:
-            priced = 0.0
-            if not self._pricing_error_logged:
-                self._pricing_error_logged = True
-                logger.warning(
-                    "Failed to price %d record(s) into the running total; "
-                    "the mid-run spend figure undercounts them",
-                    len(tail),
-                    exc_info=True,
-                )
-        with self._lock:
-            self._platform_usd += priced
-            return self._platform_usd
+        return self._advance_pricing()[0]
+
+    def cash_usd_total(self) -> float:
+        """Running USD total of all cash-billed calls (platform + BYOK, excluding OAuth).
+
+        Matches ``dalton_cash_usd`` settlement accounting so unattended cash fallback
+        runs accumulate DeepSeek BYOK and platform spend alike in real time.
+        """
+        return self._advance_pricing()[1]
 
     def get_aggregated_usage(self) -> Dict[str, UsageMetadata]:
         """

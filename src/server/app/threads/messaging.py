@@ -1064,9 +1064,10 @@ async def _handle_send_message(
                 service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
                 is_server_retry=is_server_retry,
                 retry_of_run_id=retry_of_run_id,
-                # DALTON-HOOK(quota-exhaustion): pass payer_user_id and run_id for pre-dispatch unattended fallback admission
+                # DALTON-HOOK(quota-exhaustion): pass payer_user_id and run_id for pre-dispatch unattended fallback admission; defer reservation to START txn
                 payer_user_id=identity.recorded_as,
                 run_id=run_id,
+                defer_cash_reservation=True,
                 # DALTON-HOOK(cos-settings-tools): forward already-read execution id from /retry so snapshot lookup failures fail closed with 503
                 **(
                     {"retry_source_execution_id": retry_source_execution_id}

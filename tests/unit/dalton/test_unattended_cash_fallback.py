@@ -106,6 +106,10 @@ def _make_db_conn_ctx(fetch_results: list[object]):
         def cursor(self, row_factory=None):
             return cursor
 
+        @asynccontextmanager
+        async def transaction(self):
+            yield self
+
     @asynccontextmanager
     async def _ctx():
         yield _FakeConn()
@@ -405,11 +409,26 @@ async def test_credit_gate_middleware_raises_credit_stop_error_for_unattended_fa
 async def test_subagent_cash_fallback_aligned_reasons_and_cap_enforcement(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Subagent fallback aligns QUOTA_FALLBACK_REASONS and switches to deepseek-flash only for unattended turns within cap."""
-    assert QUOTA_FALLBACK_REASONS == QUOTA_OR_AUTH_REASONS
+    """QUOTA_FALLBACK_REASONS preserves main-branch defaults; extended auth reasons and cash fallback activate only when switch is ON on unattended turns."""
+    from src.dalton.llm.subagent_quota_fallback import is_quota_fallback_eligible
 
+    # Main-branch parity when switch is OFF (default)
+    monkeypatch.delenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", raising=False)
+    get_dalton_config.cache_clear()
+    assert QUOTA_FALLBACK_REASONS == frozenset({"out_of_credit", "quota_exceeded", "plan_limit"})
+    assert is_quota_fallback_eligible("plan_excludes", "该模型不在当前订阅内") is False
+    assert is_quota_fallback_eligible("invalid_key", "invalid key") is False
+    assert is_quota_fallback_eligible("plan_excludes", "该模型不在当前订阅内", unattended_turn=True) is False
+
+    # Switch ON: human turn still rejects plan_excludes / invalid_key; unattended turn allows QUOTA_OR_AUTH_REASONS
     monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
     get_dalton_config.cache_clear()
+    assert is_quota_fallback_eligible("plan_excludes", "该模型不在当前订阅内", unattended_turn=False) is False
+    assert is_quota_fallback_eligible("invalid_key", "invalid key", unattended_turn=False) is False
+    assert is_quota_fallback_eligible("plan_excludes", "该模型不在当前订阅内", unattended_turn=True) is True
+    assert is_quota_fallback_eligible("invalid_key", "invalid key", unattended_turn=True) is True
+    assert is_quota_fallback_eligible("rate_limited", "请求频率限制", unattended_turn=True) is False
+    assert "plan_excludes" in QUOTA_OR_AUTH_REASONS and "invalid_key" in QUOTA_OR_AUTH_REASONS
 
     ds_client = SimpleNamespace(metadata={"manifest_model": UNATTENDED_CASH_FALLBACK_MODEL})
     ds_tm = TaskModel(
@@ -481,6 +500,306 @@ async def test_subagent_cash_fallback_aligned_reasons_and_cap_enforcement(
         )
     assert picked2 is None
     assert "每日上限已用完" in err2
+    get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_switch_off_human_and_task_subagent_parity_with_main(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Items 1 & 2: switch OFF matches main branch; switch ON unattended Task subagents cannot bypass cash cap via legacy fallback_models."""
+    from src.dalton.llm.subagent_quota_fallback import resolve_subagent_quota_fallback
+
+    paid_client = SimpleNamespace(
+        metadata={"manifest_model": UNATTENDED_CASH_FALLBACK_MODEL, "billing_type": "platform"}
+    )
+    paid_tm = TaskModel(
+        name=UNATTENDED_CASH_FALLBACK_MODEL,
+        display_name="DeepSeek-V4.1-Flash",
+        client=paid_client,
+        guidance=None,
+        model=None,
+    )
+    mw_with_paid_tail = SimpleNamespace(
+        fallback_models=(UNATTENDED_CASH_FALLBACK_MODEL,),
+        fallback_clients=((UNATTENDED_CASH_FALLBACK_MODEL, paid_client),),
+        task_models=SimpleNamespace(resolve=AsyncMock(return_value=paid_tm)),
+    )
+
+    # 1) Switch OFF: human turn with plan_excludes is refused (matches main branch);
+    #    quota_exceeded on normal Task subagent walks legacy fallback_models directly.
+    monkeypatch.delenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", raising=False)
+    get_dalton_config.cache_clear()
+    port_unused = create_autospec(LocalBudgetPort, instance=True)
+    port_unused.acquire = AsyncMock()
+    with patch(
+        "ptc_agent.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+        new=AsyncMock(return_value=None),
+    ):
+        refused_tm, refused_err = await resolve_subagent_quota_fallback(
+            mw_with_paid_tail,
+            "general-purpose",
+            failed_client=SimpleNamespace(metadata={"manifest_model": "claude-opus-5-5-oauth"}),
+            failed_model_name="claude-opus-5-5-oauth",
+            quota_msg="模型不在当前订阅内",
+            cooldown_reason="plan_excludes",
+            user_id="human-1",
+            unattended_turn=False,
+            budget_port=port_unused,
+        )
+        assert refused_tm is None and refused_err == "模型不在当前订阅内"
+
+        legacy_tm, legacy_err = await resolve_subagent_quota_fallback(
+            mw_with_paid_tail,
+            "general-purpose",
+            failed_client=SimpleNamespace(metadata={"manifest_model": "claude-opus-5-5-oauth"}),
+            failed_model_name="claude-opus-5-5-oauth",
+            quota_msg="额度已用完",
+            cooldown_reason="quota_exceeded",
+            user_id="human-1",
+            unattended_turn=False,
+            budget_port=port_unused,
+        )
+        assert legacy_tm is paid_tm and legacy_err == ""
+        port_unused.acquire.assert_not_awaited()
+
+    # 2) Switch ON + unattended normal Task subagent: MUST go through $0 pool -> cash budget admission,
+    #    NEVER jumping directly to deepseek-flash from legacy fallback_models when cash cap is $0!
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
+    get_dalton_config.cache_clear()
+    port_zero_cap = create_autospec(LocalBudgetPort, instance=True)
+    port_zero_cap.acquire = AsyncMock(
+        return_value=LeaseVerdict(
+            granted=False,
+            quota={
+                "type": "dalton_daily_budget",
+                "message": "无人值守现金保底每日上限已设为 $0.00（已停用保底）。",
+            },
+        )
+    )
+    with (
+        patch(
+            "ptc_agent.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+            new=AsyncMock(return_value=None),
+        ),
+        patch(
+            "src.server.services.account.require_policy",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        denied_tm, denied_err = await resolve_subagent_quota_fallback(
+            mw_with_paid_tail,
+            "general-purpose",
+            failed_client=SimpleNamespace(metadata={"manifest_model": "claude-opus-5-5-oauth"}),
+            failed_model_name="claude-opus-5-5-oauth",
+            quota_msg="额度已用完",
+            cooldown_reason="quota_exceeded",
+            user_id="user-1",
+            allowed_pool=[],
+            unattended_turn=True,
+            run_id="66666666-6666-6666-6666-666666666670",
+            subject_id="user-1",
+            budget_port=port_zero_cap,
+            cash_credential_check_fn=AsyncMock(return_value=True),
+        )
+    assert denied_tm is None
+    assert "每日上限" in denied_err
+    port_zero_cap.acquire.assert_awaited_once()
+    get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_subagent_cash_fallback_releases_on_model_resolution_failure_or_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Item 4 (Grok High 2): subagent calls release(..., clear_unattended_fallback=True) if model resolve fails/refuses, keeping lease & DB consistent."""
+    from ptc_agent.config.agent import TaskModelRefused
+
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
+    get_dalton_config.cache_clear()
+
+    for resolve_side_effect in (
+        AsyncMock(return_value=TaskModelRefused(reason="model_denied", message="denied")),
+        AsyncMock(side_effect=RuntimeError("provider build boom")),
+    ):
+        port = create_autospec(LocalBudgetPort, instance=True)
+        port.acquire = AsyncMock(
+            return_value=LeaseVerdict(
+                granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=7
+            )
+        )
+        port.release = AsyncMock(return_value=None)
+
+        lease = CreditLease(
+            recorded_as="user-1",
+            sender="user-1",
+            run_ref="66666666-6666-6666-6666-666666666680",
+            port=port,
+            is_unattended_fallback=False,
+        )
+        gate = CreditGateState(
+            run_ref="66666666-6666-6666-6666-666666666680",
+            kind="run",
+            port=port,
+            lease=lease,
+        )
+        mw_stub = SimpleNamespace(
+            fallback_models=(),
+            fallback_clients=(),
+            task_models=SimpleNamespace(resolve=resolve_side_effect),
+        )
+        tok = current_credit_gate.set(gate)
+        try:
+            with patch(
+                "src.server.services.account.require_policy",
+                new=AsyncMock(return_value=None),
+            ):
+                picked, _err = await resolve_subscription_pool_fallback(
+                    mw_stub,
+                    "research",
+                    failed_model_name="claude-opus-5-5-oauth",
+                    quota_msg="额度冷却",
+                    user_id="user-1",
+                    allowed_pool=[],
+                    unattended_turn=True,
+                    run_id="66666666-6666-6666-6666-666666666680",
+                    subject_id="user-1",
+                    budget_port=port,
+                    cash_credential_check_fn=AsyncMock(return_value=True),
+                )
+        finally:
+            current_credit_gate.reset(tok)
+
+        assert picked is None
+        assert lease.is_unattended_fallback is False
+        port.release.assert_awaited_once_with(
+            "user-1",
+            "66666666-6666-6666-6666-666666666680",
+            7,
+            clear_unattended_fallback=True,
+        )
+
+    # Also verify CreditGateMiddleware raises CreditStopError (not interrupt) when DB denial carries is_unattended_fallback=True
+    port_m = create_autospec(LocalBudgetPort, instance=True)
+    lease_m = CreditLease(
+        recorded_as="user-1",
+        sender="user-1",
+        run_ref="66666666-6666-6666-6666-666666666681",
+        port=port_m,
+        is_unattended_fallback=False,
+        ceiling_credits=0.0,
+        denial={
+            "type": "dalton_daily_budget",
+            "message": "无人值守现金保底每日上限 $2.00 已用完",
+            "is_unattended_fallback": True,
+        },
+    )
+    gate_m = CreditGateState(
+        run_ref="66666666-6666-6666-6666-666666666681",
+        kind="run",
+        port=port_m,
+        lease=lease_m,
+    )
+    tok = current_credit_gate.set(gate_m)
+    try:
+        with pytest.raises(CreditStopError, match="每日上限"):
+            await CreditGateMiddleware().abefore_model({}, None)
+    finally:
+        current_credit_gate.reset(tok)
+    get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_runtime_cash_fallback_binds_lease_with_budget_gate_off_and_tracks_byok(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Item 7 (Codex High 3): cash fallback binds LOCAL_PORT lease even with DALTON_BUDGET_GATE=0, tracks BYOK spend, and stops synchronously before next paid call."""
+    from src.config.env import USD_TO_CREDITS_RATE
+    from src.server.services.credit_gate_port import build_run_credit_gate
+    from src.utils.tracking.per_call_token_tracker import PerCallTokenTracker
+
+    monkeypatch.setenv("DALTON_BUDGET_GATE", "0")
+    get_dalton_config.cache_clear()
+
+    tracker = PerCallTokenTracker()
+    initial_verdict = LeaseVerdict(
+        granted=True,
+        ceiling_credits=0.10 * USD_TO_CREDITS_RATE,
+        ttl_seconds=300.0,
+        generation=1,
+    )
+    gate = build_run_credit_gate(
+        "user-byok",
+        "66666666-6666-6666-6666-666666666690",
+        tracker,
+        None,
+        "deepseek-flash",
+        is_byok=True,
+        sender="user-byok",
+        is_unattended_fallback=True,
+        initial_verdict=initial_verdict,
+    )
+    assert gate is not None
+    assert gate.lease.is_unattended_fallback is True
+    assert gate.lease.ceiling_credits == pytest.approx(0.10 * USD_TO_CREDITS_RATE)
+
+    # Record a BYOK call costing $0.12 (exceeding the $0.10 ceiling) + an OAuth call ($0 cash)
+    tracker.per_call_records.extend(
+        [
+            {
+                "model_name": "deepseek-flash",
+                "billing_type": "byok",
+                "usage": {"input_tokens": 1000, "output_tokens": 500},
+            },
+            {
+                "model_name": "claude-opus-5-5-oauth",
+                "billing_type": "oauth",
+                "usage": {"input_tokens": 1000, "output_tokens": 500},
+            },
+        ]
+    )
+    fake_priced = {
+        "platform_cost": 0.0,
+        "per_call_costs": [
+            {"model_name": "deepseek-flash", "billing_type": "byok", "cost": 0.12},
+            {"model_name": "claude-opus-5-5-oauth", "billing_type": "oauth", "cost": 0.50},
+        ],
+    }
+    mock_port = create_autospec(LocalBudgetPort, instance=True)
+    mock_port.acquire = AsyncMock(
+        return_value=LeaseVerdict(
+            granted=False,
+            ceiling_credits=0.10 * USD_TO_CREDITS_RATE,
+            ttl_seconds=300.0,
+            generation=2,
+            quota={
+                "type": "dalton_daily_budget",
+                "message": "无人值守现金保底每日上限已用完",
+                "is_unattended_fallback": True,
+            },
+        )
+    )
+    gate.lease.port = mock_port
+    gate.port = mock_port
+    gate.lease._members.add(gate)
+
+    with patch(
+        "src.utils.tracking.per_call_token_tracker.calculate_cost_from_per_call_records",
+        return_value=fake_priced,
+    ):
+        assert tracker.platform_usd_total() == pytest.approx(0.0)
+        assert tracker.cash_usd_total() == pytest.approx(0.12)
+        assert gate.spend() == pytest.approx(0.12 * USD_TO_CREDITS_RATE)
+
+        # Next model boundary synchronously checks renewal via ensure_covered and raises CreditStopError!
+        tok = current_credit_gate.set(gate)
+        try:
+            with pytest.raises(CreditStopError, match="每日上限已用完"):
+                await CreditGateMiddleware().abefore_model({}, None)
+        finally:
+            current_credit_gate.reset(tok)
+
+    mock_port.acquire.assert_awaited_once()
     get_dalton_config.cache_clear()
 
 
@@ -566,6 +885,8 @@ async def test_daily_admin_notice_dedup_and_capability_gate():
     sent_payload = mock_http.post.call_args.kwargs["json"]
     assert sent_payload["idempotency_key"] == res_first["delivery_key"]
     assert sent_payload["target"] == "feishu:@me"
+    assert sent_payload["thread_id"] is None
+    assert sent_payload["run_id"] is None
 
     # 3) Second trigger sees existing 'sent' row in dalton_channel_deliveries -> deduped, 0 HTTP calls
     mock_http.post.reset_mock()
@@ -599,8 +920,10 @@ async def test_daily_admin_notice_dedup_and_capability_gate():
 
 
 @pytest.mark.asyncio
-async def test_execution_summary_first_line_includes_model_and_charge_usd():
-    """Result excerpt and delivery text first line state DeepSeek-V4.1-Flash and exact USD charge."""
+async def test_execution_summary_first_line_includes_model_and_charge_usd(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Result excerpt and delivery text first line use actual settled cash USD (including subagent-only cash fallback)."""
     run_id = "77777777-7777-7777-7777-777777777777"
     fb_rec = build_unattended_cash_fallback_record(
         original_model="claude-opus-5-5-oauth",
@@ -618,7 +941,7 @@ async def test_execution_summary_first_line_includes_model_and_charge_usd():
             db_ctx,
         ),
         patch(
-            "src.dalton.budget.service.get_run_charge_usd",
+            "src.dalton.budget.service.get_run_actual_cash_usd",
             new=AsyncMock(return_value=Decimal("0.06")),
         ) as mock_charge,
     ):
@@ -635,6 +958,33 @@ async def test_execution_summary_first_line_includes_model_and_charge_usd():
     assert expected_first == "（注：订阅模型均在冷却，本次由按量模型 DeepSeek-V4.1-Flash 完成，花费 $0.06）"
     assert new_excerpt is not None and new_excerpt.startswith(f"{expected_first}\n")
     assert new_text is not None and new_text.startswith(f"{expected_first}\n\n")
+
+    # Subagent-only cash fallback (no subscription_fallback metadata on main run, detected via persisted reservation)
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
+    get_dalton_config.cache_clear()
+    sub_run_id = "77777777-7777-7777-7777-777777777778"
+    sub_db_ctx, _ = _make_db_conn_ctx(
+        [[{"run_id": sub_run_id, "metadata": {}, "has_cash_reservation": True}]]
+    )
+    with (
+        patch(
+            "src.dalton.services.automation_subscription_fallback.get_db_connection",
+            sub_db_ctx,
+        ),
+        patch(
+            "src.dalton.budget.service.get_run_actual_cash_usd",
+            new=AsyncMock(return_value=Decimal("0.04")),
+        ) as mock_sub_charge,
+    ):
+        sub_excerpt, _ = await apply_execution_fallback_notice(
+            "88888888-8888-8888-8888-888888888889",
+            run={"conversation_response_id": sub_run_id, "metadata": {}},
+            excerpt="子代理分析正文",
+            include_text=False,
+        )
+    mock_sub_charge.assert_awaited_once_with(sub_run_id)
+    assert sub_excerpt is not None and "DeepSeek-V4.1-Flash" in sub_excerpt and "$0.04" in sub_excerpt
+    get_dalton_config.cache_clear()
 
 
 @pytest.mark.asyncio
@@ -712,3 +1062,152 @@ async def test_channel_gateway_finishing_sql_has_two_minute_window():
     sql = cursor.executed[0][0]
     assert "status = 'finishing'" in sql
     assert "updated_at < NOW() - INTERVAL '2 minutes'" in sql
+
+
+@pytest.mark.asyncio
+async def test_shared_run_ref_conversion_checks_whole_reservation_unit():
+    """Item 3 unit verification: converting a $1.00 normal reservation with $0.20 cash remaining is denied without writing is_unattended_fallback."""
+    port = LocalBudgetPort()
+    existing_row = {
+        "run_ref": "run-shared-1",
+        "budget_day": date(2026, 12, 1),
+        "reserved_usd": Decimal("1.00"),
+        "observed_usd": Decimal("0.00"),
+        "usage_usd": Decimal("0.00"),
+        "charge_usd": Decimal("1.00"),
+        "task_cap_usd": None,
+        "generation": 2,
+        "is_unattended_fallback": False,
+    }
+    summary = {
+        "configured": True,
+        "retry_after_seconds": 3600,
+        "_raw_rows": [existing_row],
+        "_decimals": {
+            "cap_usd": Decimal("100.00"),
+            "spent_usd": Decimal("2.80"),
+            "settled_usd": Decimal("1.80"),
+            "unreserved_usage_usd": Decimal("0.00"),
+            "open_reserved_usd": Decimal("1.00"),
+            "expired_conservative_usd": Decimal("0.00"),
+            "unattended_cash_cap_usd": Decimal("2.00"),
+            "unattended_fallback_spent_usd": Decimal("1.80"),
+        },
+    }
+    db_ctx, cursor = _make_db_conn_ctx([{"budget_day": date(2026, 12, 1)}])
+    with (
+        patch("src.dalton.budget.port.get_db_connection", db_ctx),
+        patch(
+            "src.dalton.budget.port.reconcile_and_summarize_day",
+            new=AsyncMock(return_value=summary),
+        ) as mock_reconcile,
+        patch(
+            "src.dalton.budget.port.resolve_user_budget_config",
+            new=AsyncMock(
+                return_value={
+                    "user_id": "user-1",
+                    "daily_cap_usd": Decimal("100.00"),
+                    "default_task_cap_usd": None,
+                    "unattended_cash_daily_cap_usd": Decimal("2.00"),
+                    "timezone": "Asia/Shanghai",
+                    "configured": True,
+                }
+            ),
+        ),
+    ):
+        verdict = await port.acquire(
+            "user-1",
+            "run-shared-1",
+            0.0,
+            1.0,
+            False,
+            is_unattended_fallback=True,
+        )
+
+    assert verdict is not None and verdict.granted is False
+    assert (verdict.quota or {}).get("is_unattended_fallback") is True
+    # Summary row was never mutated in-place and no UPDATE wrote is_unattended_fallback
+    assert existing_row["is_unattended_fallback"] is False
+    assert all("is_unattended_fallback" not in sql for sql, _ in cursor.executed)
+    # Item 5: existing row's budget_day was forwarded to reconcile_and_summarize_day
+    assert mock_reconcile.await_args.kwargs.get("budget_day") == date(2026, 12, 1)
+
+
+@pytest.mark.asyncio
+async def test_defer_cash_reservation_skips_pre_start_acquire(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Item 6 unit verification: defer_cash_reservation=True resolves deepseek-flash without pre-START DB acquire."""
+    from src.dalton.services.automation_subscription_fallback import (
+        resolve_automation_turn_llm_config,
+    )
+
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
+    get_dalton_config.cache_clear()
+
+    ds_cfg = SimpleNamespace(
+        llm=SimpleNamespace(name=UNATTENDED_CASH_FALLBACK_MODEL),
+        llm_client=SimpleNamespace(metadata={"manifest_model": UNATTENDED_CASH_FALLBACK_MODEL}),
+    )
+    mock_acquire = AsyncMock()
+    with (
+        patch(
+            "src.server.services.llm.user_models.get_model_preference",
+            new=AsyncMock(return_value={}),
+        ),
+        patch(
+            "src.dalton.llm.unattended_fallback.inspect_subscription_availability",
+            new=AsyncMock(
+                return_value=SimpleNamespace(
+                    available=False,
+                    kind="quota_cooldown",
+                    model="claude-opus-5-5-oauth",
+                    provider="claude-oauth",
+                    refusal_code="quota_exceeded",
+                    reason="quota_exceeded",
+                    cooldown_key="cd:claude",
+                    cooldown_ttl=600,
+                    reset_at=None,
+                    is_subscription=True,
+                    billing="oauth",
+                    route=None,
+                )
+            ),
+        ),
+        patch(
+            "src.dalton.llm.unattended_fallback.resolve_unattended_fallback_chain",
+            return_value=[],
+        ),
+        patch(
+            "src.dalton.llm.unattended_cash_fallback.has_deepseek_cash_credentials",
+            new=AsyncMock(return_value=True),
+        ),
+        patch(
+            "src.server.services.account.require_policy",
+            new=AsyncMock(return_value=None),
+        ),
+        patch(
+            "src.dalton.budget.port.LOCAL_PORT.acquire",
+            new=mock_acquire,
+        ),
+        patch(
+            "src.dalton.services.automation_subscription_fallback.resolve_llm_config",
+            new=AsyncMock(return_value=ds_cfg),
+        ),
+    ):
+        cfg, rec = await resolve_automation_turn_llm_config(
+            SimpleNamespace(),
+            "user-1",
+            "claude-opus-5-5-oauth",
+            False,
+            payer_user_id="user-1",
+            run_id="99999999-9999-9999-9999-999999999999",
+            defer_cash_reservation=True,
+        )
+
+    assert cfg is ds_cfg
+    assert rec is not None and rec["cash_fallback"] is True
+    ucash_attr = getattr(cfg, "_dalton_unattended_cash_fallback", None)
+    assert isinstance(ucash_attr, dict) and ucash_attr["pending"] is True and ucash_attr["verdict"] is None
+    mock_acquire.assert_not_awaited()
+    get_dalton_config.cache_clear()

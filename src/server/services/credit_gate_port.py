@@ -418,6 +418,7 @@ def build_run_credit_gate(
     sender: str,
     is_unattended_fallback: bool = False,  # DALTON-HOOK(budget-gate)
     initial_verdict: Any = None,  # DALTON-HOOK(budget-gate)
+    dormant_until_cash_fallback: bool = False,  # DALTON-HOOK(budget-gate)
 ) -> Optional[CreditGateState]:
     """The main lane's gate state, or None when platform gating is inactive.
 
@@ -430,9 +431,14 @@ def build_run_credit_gate(
     No gate without an account: a heartbeat onto a ``user_id IS NULL`` row
     would spend against an aggregate that can never see it.
     """
-    # DALTON-HOOK(budget-gate): local daily-USD gate in OSS mode
+    # DALTON-HOOK(budget-gate): local daily-USD gate in OSS mode (always bound when unattended cash fallback is active or armed)
     from src.dalton.budget.gate import local_gate_enabled, build_local_run_gate
-    if local_gate_enabled():
+    if (
+        local_gate_enabled()
+        or is_unattended_fallback
+        or initial_verdict is not None
+        or dormant_until_cash_fallback
+    ):
         return build_local_run_gate(
             recorded_as,
             run_id,
@@ -443,6 +449,7 @@ def build_run_credit_gate(
             sender=sender,
             is_unattended_fallback=is_unattended_fallback,
             initial_verdict=initial_verdict,
+            dormant_until_cash_fallback=dormant_until_cash_fallback,
         )
     if not recorded_as or not platform_client.platform_gating_active():
         return None

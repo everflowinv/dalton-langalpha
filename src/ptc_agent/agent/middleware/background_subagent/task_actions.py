@@ -1176,11 +1176,14 @@ async def _handle_init(
                 resolve_subagent_quota_fallback,
             )
 
-            if not is_quota_fallback_eligible(quota_reason, quota_msg):
-                return _refusal(quota_msg, tool_call_id)
-
             runtime_cfg = getattr(getattr(request, "runtime", None), "config", None) or {}
             runtime_configurable = runtime_cfg.get("configurable") or {}
+            unattended_turn = bool(runtime_configurable.get("dalton_unattended_turn"))
+            if not is_quota_fallback_eligible(
+                quota_reason, quota_msg, unattended_turn=unattended_turn
+            ):
+                return _refusal(quota_msg, tool_call_id)
+
             raw_user = runtime_configurable.get("user_id")
             user_id = str(raw_user).strip() or None if raw_user is not None else None
             fallback_tm, err_msg = await resolve_subagent_quota_fallback(
@@ -1191,7 +1194,7 @@ async def _handle_init(
                 quota_msg=quota_msg,
                 cooldown_reason=quota_reason,
                 user_id=user_id,
-                unattended_turn=bool(runtime_configurable.get("dalton_unattended_turn")),
+                unattended_turn=unattended_turn,
                 run_id=current_run_id,
             )
             if fallback_tm is not None:

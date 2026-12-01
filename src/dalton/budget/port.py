@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from datetime import date
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 
 from psycopg.rows import dict_row
 
@@ -80,280 +81,379 @@ class LocalBudgetPort:
         byok: bool = False,
         *,
         is_unattended_fallback: bool = False,
+        conn: Any = None,
     ) -> Optional[LeaseVerdict]:
         """Acquire or renew a cash budget lease for `run_ref` (G1.1 / P0N.6).
 
         Even when the main turn uses an OAuth subscription (`byok=True`), subagents
         on cash models and background models (`deepseek-flash`) share the same lease
         and spend cash credits. Therefore, `byok` never bypasses the daily USD cap.
+
+        When ``conn`` is supplied, executes inside the caller's open transaction
+        (e.g., ``START``) so reservation and run persistence commit or roll back
+        atomically. Renewals always lock, summarize, and write on the existing
+        reservation's original ``budget_day``.
         """
         settings = get_dalton_settings().budget
         lease_ttl = int(settings.lease_ttl_seconds or 300)
         rate = Decimal(str(USD_TO_CREDITS_RATE))
 
-        try:
-            async with get_db_connection() as conn:
-                async with conn.transaction():
-                    summary = await reconcile_and_summarize_day(conn, user_id)
-                    cfg = await resolve_user_budget_config(conn, user_id)
-                    b_day, _, _, _ = _local_day_bounds(cfg["timezone"])
+        async def _probe_existing_budget_day(db_conn: Any) -> date | None:
+            async with db_conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT budget_day
+                    FROM dalton_budget_reservations
+                    WHERE run_ref = %s
+                    """,
+                    (run_ref,),
+                )
+                row = await cur.fetchone()
+            if isinstance(row, dict) and isinstance(row.get("budget_day"), date):
+                return row["budget_day"]
+            return None
 
-                    spent_usd_reported = max(
-                        Decimal("0"),
-                        (Decimal(str(spent_credits)) / rate).quantize(Decimal("0.000001")),
+        async def _run_in_tx(
+            db_conn: Any,
+            forced_budget_day: date | None = None,
+            *,
+            allow_cross_day_retry: bool = True,
+        ) -> tuple[Optional[LeaseVerdict], date | None]:
+            target_day = (
+                forced_budget_day
+                if forced_budget_day is not None
+                else await _probe_existing_budget_day(db_conn)
+            )
+            if target_day is not None:
+                summary = await reconcile_and_summarize_day(
+                    db_conn, user_id, budget_day=target_day
+                )
+            else:
+                summary = await reconcile_and_summarize_day(db_conn, user_id)
+            cfg = await resolve_user_budget_config(db_conn, user_id)
+            b_day, _, _, _ = _local_day_bounds(cfg["timezone"], budget_day=target_day)
+
+            spent_usd_reported = max(
+                Decimal("0"),
+                (Decimal(str(spent_credits)) / rate).quantize(Decimal("0.000001")),
+            )
+
+            # Immutable snapshot of pre-update summary state (never mutate summary["_raw_rows"]).
+            rows = summary["_raw_rows"]
+            matching_summary_row = next(
+                (r for r in rows if str(r["run_ref"]) == str(run_ref)),
+                None,
+            )
+
+            # Midnight insert-race guard: if we locked today for a seemingly new run_ref
+            # and a concurrent worker just inserted it on another budget_day, retry cleanly
+            # on that row's original budget_day so at most one day lock is held per tx.
+            if matching_summary_row is None and target_day is None:
+                raced_day = await _probe_existing_budget_day(db_conn)
+                if raced_day is not None and raced_day != b_day:
+                    if allow_cross_day_retry:
+                        return None, raced_day
+                    summary = await reconcile_and_summarize_day(
+                        db_conn, user_id, budget_day=raced_day
                     )
-
-                    # Check existing reservation row for this run_ref
+                    b_day = raced_day
                     rows = summary["_raw_rows"]
-                    existing = next(
-                        (r for r in rows if str(r["run_ref"]) == str(run_ref)),
-                        None,
-                    )
-
-                    if existing is None:
-                        thread_id, workspace_id = await lookup_run_context(conn, run_ref)
-                        task_cap = await resolve_effective_task_cap(
-                            conn,
-                            user_id,
-                            thread_id,
-                            workspace_id,
-                            cfg["default_task_cap_usd"],
-                        )
-                        async with conn.cursor(row_factory=dict_row) as cur:
-                            await cur.execute(
-                                """
-                                INSERT INTO dalton_budget_reservations (
-                                    user_id, budget_day, run_ref, thread_id, workspace_id,
-                                    reserved_usd, observed_usd, task_cap_usd, state,
-                                    generation, expires_at, is_unattended_fallback
-                                )
-                                VALUES (
-                                    %s, %s, %s, %s, %s,
-                                    0, %s, %s, 'open',
-                                    1, NOW() + (%s || ' seconds')::interval, %s
-                                )
-                                ON CONFLICT (run_ref) DO UPDATE
-                                SET observed_usd = GREATEST(dalton_budget_reservations.observed_usd, EXCLUDED.observed_usd),
-                                    is_unattended_fallback = dalton_budget_reservations.is_unattended_fallback OR EXCLUDED.is_unattended_fallback,
-                                    renewed_at = NOW()
-                                RETURNING *,
-                                    (SELECT COALESCE(
-                                         SUM(dalton_cash_usd(token_usage::jsonb, total_credits, infrastructure_credits, %s)),
-                                         0
-                                     )
-                                     FROM conversation_usages
-                                     WHERE conversation_response_id = %s) AS usage_usd
-                                """,
-                                (
-                                    user_id,
-                                    b_day,
-                                    run_ref,
-                                    thread_id,
-                                    workspace_id,
-                                    spent_usd_reported,
-                                    task_cap,
-                                    str(lease_ttl),
-                                    bool(is_unattended_fallback),
-                                    rate,
-                                    run_ref,
-                                ),
-                            )
-                            existing = dict(await cur.fetchone() or {})
-                            existing["charge_usd"] = max(
-                                Decimal(str(existing.get("reserved_usd") or "0")),
-                                Decimal(str(existing.get("observed_usd") or "0")),
-                                Decimal(str(existing.get("usage_usd") or "0")),
-                            )
-                    else:
-                        async with conn.cursor(row_factory=dict_row) as cur:
-                            await cur.execute(
-                                """
-                                UPDATE dalton_budget_reservations
-                                SET observed_usd = GREATEST(observed_usd, %s),
-                                    is_unattended_fallback = is_unattended_fallback OR %s,
-                                    renewed_at = NOW()
-                                WHERE run_ref = %s
-                                RETURNING *
-                                """,
-                                (spent_usd_reported, bool(is_unattended_fallback), run_ref),
-                            )
-                            updated = await cur.fetchone()
-                            if updated:
-                                existing.update(dict(updated))
-                                existing["charge_usd"] = max(
-                                    Decimal(str(existing.get("reserved_usd") or "0")),
-                                    Decimal(str(existing.get("observed_usd") or "0")),
-                                    Decimal(str(existing.get("usage_usd") or "0")),
-                                )
-
-                    observed_usd = Decimal(str(existing.get("observed_usd") or "0"))
-                    usage_for_run = Decimal(str(existing.get("usage_usd") or "0"))
-                    reserved_usd = Decimal(str(existing.get("reserved_usd") or "0"))
-                    task_cap_usd = (
-                        Decimal(str(existing["task_cap_usd"]))
-                        if existing.get("task_cap_usd") is not None
-                        else None
-                    )
-                    generation = int(existing.get("generation") or 1)
-                    eff_unattended = bool(
-                        is_unattended_fallback or existing.get("is_unattended_fallback")
-                    )
-
-                    decs = summary["_decimals"]
-                    daily_cap = decs["cap_usd"]
-                    spent_today = decs["spent_usd"]
-                    # If existing was already in summary["spent_usd"], subtract its previous charge
                     matching_summary_row = next(
                         (r for r in rows if str(r["run_ref"]) == str(run_ref)),
                         None,
                     )
-                    was_in_summary = matching_summary_row is not None
-                    prev_charge_in_summary = (
-                        Decimal(str(matching_summary_row["charge_usd"]))
-                        if matching_summary_row is not None
-                        else Decimal("0")
+
+            was_in_summary = matching_summary_row is not None
+            prev_charge_in_summary = (
+                Decimal(str(matching_summary_row["charge_usd"]))
+                if matching_summary_row is not None
+                else Decimal("0")
+            )
+            was_unattended_in_summary = bool(
+                matching_summary_row is not None
+                and matching_summary_row.get("is_unattended_fallback")
+            )
+            prev_reserved_usd = (
+                Decimal(str(matching_summary_row.get("reserved_usd") or "0"))
+                if matching_summary_row is not None
+                else Decimal("0")
+            )
+            prev_observed_usd = (
+                Decimal(str(matching_summary_row.get("observed_usd") or "0"))
+                if matching_summary_row is not None
+                else Decimal("0")
+            )
+
+            thread_id: str | None = None
+            workspace_id: str | None = None
+            if matching_summary_row is None:
+                thread_id, workspace_id = await lookup_run_context(db_conn, run_ref)
+                task_cap_usd = await resolve_effective_task_cap(
+                    db_conn,
+                    user_id,
+                    thread_id,
+                    workspace_id,
+                    cfg["default_task_cap_usd"],
+                )
+                async with db_conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        SELECT COALESCE(
+                            SUM(dalton_cash_usd(token_usage::jsonb, total_credits, infrastructure_credits, %s)),
+                            0
+                        ) AS usage_usd
+                        FROM conversation_usages
+                        WHERE conversation_response_id = %s
+                        """,
+                        (rate, run_ref),
                     )
+                    u_row = await cur.fetchone()
+                usage_for_run = Decimal(str((u_row or {}).get("usage_usd") or "0"))
+                generation = 1
+            else:
+                usage_for_run = Decimal(str(matching_summary_row.get("usage_usd") or "0"))
+                task_cap_usd = (
+                    Decimal(str(matching_summary_row["task_cap_usd"]))
+                    if matching_summary_row.get("task_cap_usd") is not None
+                    else None
+                )
+                generation = int(matching_summary_row.get("generation") or 1)
 
-                    this_floor = max(observed_usd, usage_for_run)
-                    others = spent_today - prev_charge_in_summary
-                    available = daily_cap - others - this_floor
+            observed_usd = max(prev_observed_usd, spent_usd_reported)
+            reserved_usd = prev_reserved_usd
+            eff_unattended = bool(is_unattended_fallback or was_unattended_in_summary)
 
-                    unattended_cap: Decimal | None = None
-                    unattended_others = Decimal("0")
-                    unattended_available: Decimal | None = None
-                    if eff_unattended:
-                        raw_ucap = decs.get(
-                            "unattended_cash_cap_usd",
-                            cfg.get("unattended_cash_daily_cap_usd"),
-                        )
-                        unattended_cap = (
-                            Decimal(str(raw_ucap))
-                            if raw_ucap is not None
-                            else Decimal("0")
-                        )
-                        unattended_spent_today = Decimal(
-                            str(decs.get("unattended_fallback_spent_usd") or "0")
-                        )
-                        was_unattended_in_summary = bool(
-                            matching_summary_row is not None
-                            and matching_summary_row.get("is_unattended_fallback")
-                        )
-                        prev_unattended = (
-                            prev_charge_in_summary
-                            if was_unattended_in_summary
-                            else Decimal("0")
-                        )
-                        unattended_others = unattended_spent_today - prev_unattended
-                        unattended_available = (
-                            unattended_cap - unattended_others - this_floor
-                        )
-                        effective_available = min(available, unattended_available)
-                    else:
-                        effective_available = available
+            decs = summary["_decimals"]
+            daily_cap = decs["cap_usd"]
+            spent_today = decs["spent_usd"]
 
-                    chunk_usd = Decimal(str(settings.reserve_chunk_usd or 1.00))
-                    if task_cap_usd is not None:
-                        task_left = task_cap_usd - this_floor
-                        grant = min(chunk_usd, effective_available, task_left)
-                    else:
-                        task_left = None
-                        grant = min(chunk_usd, effective_available)
+            this_floor = max(observed_usd, usage_for_run)
+            others = spent_today - prev_charge_in_summary
+            daily_cap_for_this_run = daily_cap - others
+            available = daily_cap_for_this_run - this_floor
 
-                    if grant > Decimal("0"):
-                        new_reserved = max(reserved_usd, this_floor + grant)
-                        async with conn.cursor(row_factory=dict_row) as cur:
-                            await cur.execute(
-                                """
-                                UPDATE dalton_budget_reservations
-                                SET reserved_usd = %s,
-                                    state = CASE WHEN state = 'released' THEN 'open' ELSE state END,
-                                    is_unattended_fallback = is_unattended_fallback OR %s,
-                                    renewed_at = NOW(),
-                                    expires_at = NOW() + (%s || ' seconds')::interval,
-                                    generation = generation + 1
-                                WHERE run_ref = %s
-                                RETURNING generation
-                                """,
-                                (new_reserved, eff_unattended, str(lease_ttl), run_ref),
+            unattended_cap: Decimal | None = None
+            unattended_others = Decimal("0")
+            unattended_max_for_this_run: Decimal | None = None
+            unattended_available: Decimal | None = None
+            if eff_unattended:
+                raw_ucap = decs.get(
+                    "unattended_cash_cap_usd",
+                    cfg.get("unattended_cash_daily_cap_usd"),
+                )
+                unattended_cap = (
+                    Decimal(str(raw_ucap))
+                    if raw_ucap is not None
+                    else Decimal("0")
+                )
+                unattended_spent_today = Decimal(
+                    str(decs.get("unattended_fallback_spent_usd") or "0")
+                )
+                prev_unattended = (
+                    prev_charge_in_summary
+                    if was_unattended_in_summary
+                    else Decimal("0")
+                )
+                unattended_others = unattended_spent_today - prev_unattended
+                unattended_max_for_this_run = unattended_cap - unattended_others
+                unattended_available = unattended_max_for_this_run - this_floor
+                effective_available = min(available, unattended_available)
+            else:
+                effective_available = available
+
+            chunk_usd = Decimal(str(settings.reserve_chunk_usd or 1.00))
+            if task_cap_usd is not None:
+                task_left = task_cap_usd - this_floor
+                grant = min(chunk_usd, effective_available, task_left)
+            else:
+                task_left = None
+                grant = min(chunk_usd, effective_available)
+
+            candidate_reserved = max(reserved_usd, this_floor + grant)
+            # When converting a shared normal reservation into unattended cash fallback
+            # (or renewing an unattended fallback row), the ENTIRE resulting reservation
+            # must fit inside the unattended cash daily cap and total daily cap.
+            unattended_whole_fits = (not eff_unattended) or (
+                unattended_max_for_this_run is not None
+                and candidate_reserved <= unattended_max_for_this_run
+            )
+            daily_whole_fits = (not eff_unattended) or (
+                candidate_reserved <= daily_cap_for_this_run
+            )
+
+            if grant > Decimal("0") and unattended_whole_fits and daily_whole_fits:
+                new_reserved = candidate_reserved
+                async with db_conn.cursor(row_factory=dict_row) as cur:
+                    if not was_in_summary:
+                        await cur.execute(
+                            """
+                            INSERT INTO dalton_budget_reservations (
+                                user_id, budget_day, run_ref, thread_id, workspace_id,
+                                reserved_usd, observed_usd, task_cap_usd, state,
+                                generation, expires_at, is_unattended_fallback
                             )
-                            g_row = await cur.fetchone()
-                            if g_row:
-                                generation = int(g_row["generation"])
-
-                        return LeaseVerdict(
-                            granted=True,
-                            ceiling_credits=float(new_reserved * rate),
-                            ttl_seconds=float(lease_ttl),
-                            generation=generation,
-                        )
-
-                    # Denied on fresh zero-charge row: avoid leaving an orphan open $0 row.
-                    if (
-                        not was_in_summary
-                        and this_floor == Decimal("0")
-                        and reserved_usd == Decimal("0")
-                    ):
-                        async with conn.cursor() as cur:
-                            await cur.execute(
-                                """
-                                DELETE FROM dalton_budget_reservations
-                                WHERE run_ref = %s
-                                  AND reserved_usd = 0
-                                  AND observed_usd = 0
-                                """,
-                                (run_ref,),
+                            VALUES (
+                                %s, %s, %s, %s, %s,
+                                %s, %s, %s, 'open',
+                                1, NOW() + (%s || ' seconds')::interval, %s
                             )
-
-                    # Denied: determine whether task cap, unattended cash cap, or daily cap triggered
-                    spent_reported_out = float(others + this_floor)
-                    if (
-                        task_left is not None
-                        and task_left <= Decimal("0")
-                        and effective_available > Decimal("0")
-                    ):
-                        q_type = "dalton_task_cap"
-                        msg = format_task_cap_exhausted_message(
-                            task_cap_usd or Decimal("0"), this_floor
+                            ON CONFLICT (run_ref) DO UPDATE
+                            SET reserved_usd = GREATEST(dalton_budget_reservations.reserved_usd, EXCLUDED.reserved_usd),
+                                observed_usd = GREATEST(dalton_budget_reservations.observed_usd, EXCLUDED.observed_usd),
+                                state = CASE
+                                    WHEN dalton_budget_reservations.state = 'released' THEN 'open'
+                                    ELSE dalton_budget_reservations.state
+                                END,
+                                is_unattended_fallback = dalton_budget_reservations.is_unattended_fallback OR EXCLUDED.is_unattended_fallback,
+                                renewed_at = NOW(),
+                                expires_at = EXCLUDED.expires_at,
+                                generation = dalton_budget_reservations.generation + 1
+                            RETURNING generation
+                            """,
+                            (
+                                user_id,
+                                b_day,
+                                run_ref,
+                                thread_id,
+                                workspace_id,
+                                new_reserved,
+                                observed_usd,
+                                task_cap_usd,
+                                str(lease_ttl),
+                                eff_unattended,
+                            ),
                         )
-                        cap_val = float(task_cap_usd or Decimal("0"))
-                    elif (
-                        eff_unattended
-                        and unattended_available is not None
-                        and unattended_available <= Decimal("0")
-                        and available > Decimal("0")
-                    ):
-                        q_type = "dalton_daily_budget"
-                        msg = format_unattended_cash_cap_exhausted_message(
-                            unattended_cap or Decimal("0"),
-                            unattended_others + this_floor,
-                        )
-                        cap_val = float(unattended_cap or Decimal("0"))
-                        spent_reported_out = float(unattended_others + this_floor)
                     else:
-                        q_type = "dalton_daily_budget"
-                        settled_total = decs["settled_usd"] + decs["unreserved_usage_usd"]
-                        open_total = decs["open_reserved_usd"] + decs["expired_conservative_usd"]
-                        msg = format_daily_budget_exhausted_message(
-                            daily_cap,
-                            settled_total,
-                            open_total,
-                            configured=bool(summary.get("configured", True)),
+                        await cur.execute(
+                            """
+                            UPDATE dalton_budget_reservations
+                            SET reserved_usd = %s,
+                                observed_usd = GREATEST(observed_usd, %s),
+                                state = CASE WHEN state = 'released' THEN 'open' ELSE state END,
+                                is_unattended_fallback = is_unattended_fallback OR %s,
+                                renewed_at = NOW(),
+                                expires_at = NOW() + (%s || ' seconds')::interval,
+                                generation = generation + 1
+                            WHERE run_ref = %s
+                            RETURNING generation
+                            """,
+                            (
+                                new_reserved,
+                                observed_usd,
+                                eff_unattended,
+                                str(lease_ttl),
+                                run_ref,
+                            ),
                         )
-                        cap_val = float(daily_cap)
+                    g_row = await cur.fetchone()
+                    if g_row and g_row.get("generation") is not None:
+                        generation = int(g_row["generation"])
 
-                    return LeaseVerdict(
-                        granted=False,
-                        ceiling_credits=float(this_floor * rate),
+                return (
+                    LeaseVerdict(
+                        granted=True,
+                        ceiling_credits=float(new_reserved * rate),
                         ttl_seconds=float(lease_ttl),
                         generation=generation,
-                        quota={
-                            "type": q_type,
-                            "message": msg,
-                            "spent_usd": spent_reported_out,
-                            "cap_usd": cap_val,
-                            "open_reservations_usd": float(decs["open_reserved_usd"]),
-                        },
+                    ),
+                    None,
+                )
+
+            # Denied: never stamp is_unattended_fallback=TRUE and never leave a phantom $0 row.
+            if was_in_summary and spent_usd_reported > prev_observed_usd:
+                async with db_conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        UPDATE dalton_budget_reservations
+                        SET observed_usd = GREATEST(observed_usd, %s),
+                            renewed_at = NOW()
+                        WHERE run_ref = %s
+                        """,
+                        (spent_usd_reported, run_ref),
                     )
+
+            spent_reported_out = float(others + this_floor)
+            if (
+                task_left is not None
+                and task_left <= Decimal("0")
+                and effective_available > Decimal("0")
+                and unattended_whole_fits
+            ):
+                q_type = "dalton_task_cap"
+                msg = format_task_cap_exhausted_message(
+                    task_cap_usd or Decimal("0"), this_floor
+                )
+                cap_val = float(task_cap_usd or Decimal("0"))
+            elif (
+                eff_unattended
+                and (
+                    not unattended_whole_fits
+                    or (
+                        unattended_available is not None
+                        and unattended_available <= Decimal("0")
+                    )
+                )
+                and available > Decimal("0")
+                and daily_whole_fits
+            ):
+                q_type = "dalton_daily_budget"
+                msg = format_unattended_cash_cap_exhausted_message(
+                    unattended_cap or Decimal("0"),
+                    unattended_others + this_floor,
+                )
+                cap_val = float(unattended_cap or Decimal("0"))
+                spent_reported_out = float(unattended_others + this_floor)
+            else:
+                q_type = "dalton_daily_budget"
+                settled_total = decs["settled_usd"] + decs["unreserved_usage_usd"]
+                open_total = decs["open_reserved_usd"] + decs["expired_conservative_usd"]
+                msg = format_daily_budget_exhausted_message(
+                    daily_cap,
+                    settled_total,
+                    open_total,
+                    configured=bool(summary.get("configured", True)),
+                )
+                cap_val = float(daily_cap)
+
+            quota_payload: dict[str, Any] = {
+                "type": q_type,
+                "message": msg,
+                "spent_usd": spent_reported_out,
+                "cap_usd": cap_val,
+                "open_reservations_usd": float(decs["open_reserved_usd"]),
+            }
+            if eff_unattended:
+                quota_payload["is_unattended_fallback"] = True
+
+            return (
+                LeaseVerdict(
+                    granted=False,
+                    ceiling_credits=float(this_floor * rate),
+                    ttl_seconds=float(lease_ttl),
+                    generation=generation,
+                    quota=quota_payload,
+                ),
+                None,
+            )
+
+        try:
+            if conn is not None:
+                verdict, _ = await _run_in_tx(conn, allow_cross_day_retry=False)
+                return verdict
+
+            forced_day: date | None = None
+            for attempt in range(2):
+                async with get_db_connection() as db_conn:
+                    async with db_conn.transaction():
+                        verdict, retry_day = await _run_in_tx(
+                            db_conn,
+                            forced_budget_day=forced_day,
+                            allow_cross_day_retry=(attempt == 0),
+                        )
+                        if retry_day is None:
+                            return verdict
+                        forced_day = retry_day
+            return None
         except Exception as exc:
             logger.error("[DaltonBudget] acquire failed for run_ref=%s: %s", run_ref, exc, exc_info=True)
             return None
@@ -363,11 +463,21 @@ class LocalBudgetPort:
         user_id: str,
         run_ref: str,
         generation: Optional[int] = None,
+        *,
+        clear_unattended_fallback: bool = False,
     ) -> None:
         try:
             async with get_db_connection() as conn:
                 async with conn.transaction():
-                    await release_reservation(conn, run_ref, generation=generation)
+                    if clear_unattended_fallback:
+                        await release_reservation(
+                            conn,
+                            run_ref,
+                            generation=generation,
+                            clear_unattended_fallback=True,
+                        )
+                    else:
+                        await release_reservation(conn, run_ref, generation=generation)
                     # Trigger a lazy reconcile right away if usage was already settled
                     await reconcile_and_summarize_day(conn, user_id)
         except Exception as exc:

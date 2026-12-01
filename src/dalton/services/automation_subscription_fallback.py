@@ -479,6 +479,7 @@ async def resolve_automation_turn_llm_config(
     run_id: str | None = None,
     task_label: str | None = None,
     execution_id: str | None = None,
+    defer_cash_reservation: bool = False,
 ) -> tuple[Any, dict[str, Any] | None]:
     """Resolve an automation or eligible channel-chat turn's LLM config with subscription fallback."""
     from src.dalton.llm.unattended_fallback import (
@@ -569,19 +570,32 @@ async def resolve_automation_turn_llm_config(
             UNATTENDED_CASH_FALLBACK_MODEL,
             build_cash_budget_exhausted_http_exception,
             build_unattended_cash_fallback_record,
+            check_unattended_cash_fallback_eligibility,
             reserve_unattended_cash_fallback,
         )
 
-        admission = await reserve_unattended_cash_fallback(
-            subject_id=eff_payer_id,
-            user_id=user_id,
-            run_id=run_id,
-            model_pref=model_pref,
-        )
-        if admission.status == "budget_exhausted" and admission.verdict is not None:
-            raise build_cash_budget_exhausted_http_exception(admission.verdict)
-        if not admission.admitted or admission.verdict is None:
-            return None
+        verdict = None
+        if defer_cash_reservation:
+            ineligible = await check_unattended_cash_fallback_eligibility(
+                subject_id=eff_payer_id,
+                user_id=user_id,
+                run_id=run_id,
+                model_pref=model_pref,
+            )
+            if ineligible is not None:
+                return None
+        else:
+            admission = await reserve_unattended_cash_fallback(
+                subject_id=eff_payer_id,
+                user_id=user_id,
+                run_id=run_id,
+                model_pref=model_pref,
+            )
+            if admission.status == "budget_exhausted" and admission.verdict is not None:
+                raise build_cash_budget_exhausted_http_exception(admission.verdict)
+            if not admission.admitted or admission.verdict is None:
+                return None
+            verdict = admission.verdict
 
         try:
             cfg = await _resolve_fallback_candidate(UNATTENDED_CASH_FALLBACK_MODEL)
@@ -590,9 +604,8 @@ async def resolve_automation_turn_llm_config(
                 if not callable(builder) or builder() is None:
                     raise RuntimeError("cash fallback client unavailable")
         except Exception:
-            await LOCAL_PORT.release(
-                eff_payer_id, str(run_id), admission.verdict.generation
-            )
+            if verdict is not None:
+                await LOCAL_PORT.release(eff_payer_id, str(run_id), verdict.generation)
             return None
 
         try:
@@ -600,9 +613,12 @@ async def resolve_automation_turn_llm_config(
                 cfg,
                 "_dalton_unattended_cash_fallback",
                 {
-                    "verdict": admission.verdict,
+                    "pending": bool(defer_cash_reservation and verdict is None),
+                    "verdict": verdict,
                     "subject_id": eff_payer_id,
+                    "user_id": user_id,
                     "run_id": str(run_id),
+                    "model_pref": dict(model_pref) if isinstance(model_pref, Mapping) else None,
                 },
             )
         except Exception:
@@ -825,6 +841,7 @@ async def resolve_ptc_turn_llm_config(
     run_metadata: dict[str, Any] | None = None,
     service_token_verified: bool = False,
     run_id: str | None = None,
+    defer_cash_reservation: bool = False,
 ) -> tuple[Any, dict[str, Any] | None]:
     """Resolve LLM config for ``ptc_run`` with automation or channel-chat subscription fallback."""
     ignore_custom = bool(getattr(request, "llm_model_system_only", False))
@@ -869,6 +886,8 @@ async def resolve_ptc_turn_llm_config(
             extra_kw["task_label"] = task_label
         if exec_id is not None:
             extra_kw["execution_id"] = exec_id
+        if defer_cash_reservation:
+            extra_kw["defer_cash_reservation"] = True
         config, fallback_record = await resolve_automation_turn_llm_config(
             base_config,
             user_id,
@@ -990,15 +1009,27 @@ async def get_execution_fallback_notice(
     ``conversation_thread_id`` so PostgreSQL uses its thread index.
     """
     from decimal import Decimal
+    from src.dalton.settings import is_unattended_cash_fallback_enabled
 
     run_meta = (run or {}).get("metadata") if isinstance(run, Mapping) else None
     run_notice = _notice_from_metadata(run_meta)
     run_is_cash = _is_cash_fallback_metadata(run_meta)
-    if not run_notice and not run_is_cash and not execution_has_fallback_marker(exec_row):
+    cash_switch_on = is_unattended_cash_fallback_enabled()
+    if (
+        not run_notice
+        and not run_is_cash
+        and not execution_has_fallback_marker(exec_row)
+        and not cash_switch_on
+    ):
         return None
 
     exec_text = str(execution_id or "").strip()
     tid_uuid = normalize_uuid(str(thread_id or "").strip()) if thread_id else None
+    settling_rid = (
+        str(run.get("conversation_response_id") or run.get("run_id") or "").strip() or None
+        if isinstance(run, Mapping)
+        else None
+    )
     notices: list[str] = []
     seen: set[str] = set()
     cash_run_ids: list[str] = []
@@ -1030,9 +1061,16 @@ async def get_execution_fallback_notice(
                     await cur.execute(
                         f"""
                         SELECT r.conversation_response_id::text AS run_id,
-                               r.metadata
+                               r.metadata,
+                               COALESCE(dbr.is_unattended_fallback, FALSE) AS has_cash_reservation
                         FROM conversation_responses r
-                        WHERE r.metadata ? 'subscription_fallback'
+                        LEFT JOIN dalton_budget_reservations dbr
+                          ON dbr.run_ref = r.conversation_response_id
+                         AND dbr.is_unattended_fallback = TRUE
+                        WHERE (
+                            r.metadata ? 'subscription_fallback'
+                            OR dbr.is_unattended_fallback = TRUE
+                        )
                           {thread_clause}
                           AND (
                             r.metadata->>'automation_execution_id' = %(eid)s
@@ -1068,7 +1106,8 @@ async def get_execution_fallback_notice(
                 if not isinstance(row, Mapping):
                     continue
                 row_meta = row.get("metadata")
-                if _is_cash_fallback_metadata(row_meta):
+                has_cash_res = bool(row.get("has_cash_reservation"))
+                if _is_cash_fallback_metadata(row_meta) or has_cash_res:
                     _note_cash_run(row_meta, row.get("run_id"))
                 else:
                     _add(_notice_from_metadata(row_meta))
@@ -1080,17 +1119,12 @@ async def get_execution_fallback_notice(
             )
 
     if run_is_cash:
-        settling_rid = (
-            (run.get("conversation_response_id") or run.get("run_id"))
-            if isinstance(run, Mapping)
-            else None
-        )
         _note_cash_run(run_meta, settling_rid)
     else:
         _add(run_notice)
 
     if cash_model_name is not None:
-        from src.dalton.budget.service import get_run_charge_usd
+        from src.dalton.budget.service import get_run_actual_cash_usd
         from src.dalton.llm.unattended_cash_fallback import (
             format_cash_fallback_summary_line,
         )
@@ -1098,7 +1132,7 @@ async def get_execution_fallback_notice(
         total_charge: Decimal | None = None
         for rid in cash_run_ids:
             try:
-                charge = await get_run_charge_usd(rid)
+                charge = await get_run_actual_cash_usd(rid)
             except Exception:
                 charge = None
             if charge is not None:

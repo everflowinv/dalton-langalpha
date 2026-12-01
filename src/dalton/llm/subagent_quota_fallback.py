@@ -24,19 +24,44 @@ from src.llms.model_identity import api_model_id, catalog_model
 
 logger = structlog.get_logger(__name__)
 
-# Structured Redis refusal reasons aligned with lane 104 ``QUOTA_OR_AUTH_REASONS``
-# (explicit quota/balance exhaustion and terminal subscription/auth refusals;
-# ordinary ``rate_limited`` throttling remains excluded).
-QUOTA_FALLBACK_REASONS: frozenset[str] = QUOTA_OR_AUTH_REASONS
+# Structured Redis refusal reasons that represent explicit quota / balance
+# exhaustion and therefore qualify for pre-dispatch model fallback. Ordinary
+# ``rate_limited`` throttling and subscription entitlement ``plan_excludes``
+# are intentionally excluded unless unattended cash fallback is explicitly
+# enabled on a confirmed unattended turn.
+QUOTA_FALLBACK_REASONS: frozenset[str] = frozenset(
+    {
+        "out_of_credit",
+        "quota_exceeded",
+        "plan_limit",
+    }
+)
+
+
+def _is_unattended_cash_active(unattended_turn: bool = False) -> bool:
+    """Return True iff the cash fallback switch is ON and the turn is confirmed unattended."""
+    from ptc_agent.agent.middleware.credit_gate import current_credit_gate
+    from src.dalton.settings import is_unattended_cash_fallback_enabled
+
+    if not is_unattended_cash_fallback_enabled():
+        return False
+    if unattended_turn:
+        return True
+    gate = current_credit_gate.get()
+    return bool(gate is not None and getattr(gate.lease, "is_unattended_fallback", False))
 
 
 def is_quota_fallback_eligible(
     reason: str | None,
     quota_msg: str | None = None,
+    *,
+    unattended_turn: bool = False,
 ) -> bool:
-    """Return True iff the cooldown represents terminal quota/auth exhaustion."""
+    """Return True iff the cooldown qualifies for pre-dispatch subagent fallback."""
+    extended_unattended = _is_unattended_cash_active(unattended_turn)
+    allowed_reasons = QUOTA_OR_AUTH_REASONS if extended_unattended else QUOTA_FALLBACK_REASONS
     if isinstance(reason, str) and reason.strip():
-        return reason.strip().lower() in QUOTA_FALLBACK_REASONS
+        return reason.strip().lower() in allowed_reasons
     text = str(quota_msg or "").strip()
     if not text:
         return False
@@ -47,6 +72,16 @@ def is_quota_fallback_eligible(
         or "rate limit" in low
     ):
         return False
+    if not extended_unattended and (
+        "plan_excludes" in low or "不在当前订阅" in text
+    ):
+        return False
+    if extended_unattended and (
+        "plan_excludes" in low
+        or "不在当前订阅" in text
+        or "invalid_key" in low
+    ):
+        return True
     return classify_workflow_error(None, text) == "quota_exhausted"
 
 
@@ -99,6 +134,44 @@ def _candidate_names_and_clients(
     return ordered_names, clients_by_name
 
 
+async def _release_failed_subagent_cash_reservation(
+    port: Any,
+    subject_id: str,
+    run_id: str,
+    generation: int | None,
+    *,
+    clear_unattended_fallback: bool,
+) -> None:
+    """Release a subagent cash fallback reservation when model resolution fails or is refused."""
+    from src.dalton.budget.port import LOCAL_PORT
+
+    eff_port = port if port is not None else LOCAL_PORT
+    release_fn = getattr(eff_port, "release", None)
+    if not callable(release_fn):
+        return
+    try:
+        if clear_unattended_fallback:
+            try:
+                await release_fn(
+                    subject_id,
+                    run_id,
+                    generation,
+                    clear_unattended_fallback=True,
+                )
+                return
+            except TypeError:
+                pass
+        await release_fn(subject_id, run_id, generation)
+    except Exception as exc:
+        logger.warning(
+            "[SubagentQuotaFallback] Failed releasing unused cash fallback reservation",
+            subject_id=subject_id,
+            run_id=run_id,
+            generation=generation,
+            error=str(exc),
+        )
+
+
 async def _try_subagent_cash_fallback(
     mw: Any,
     subagent_type: str,
@@ -123,18 +196,14 @@ async def _try_subagent_cash_fallback(
         maybe_send_daily_admin_cash_fallback_notice,
         reserve_unattended_cash_fallback,
     )
-    from src.dalton.settings import is_unattended_cash_fallback_enabled
 
-    if not is_unattended_cash_fallback_enabled():
+    if not _is_unattended_cash_active(unattended_turn):
         return None, None
 
     gate = current_credit_gate.get()
-    is_unattended = bool(
-        unattended_turn
-        or (gate is not None and getattr(gate.lease, "is_unattended_fallback", False))
+    was_already_unattended = bool(
+        gate is not None and getattr(gate.lease, "is_unattended_fallback", False)
     )
-    if not is_unattended:
-        return None, None
 
     eff_run_id = (
         str(run_id or "").strip()
@@ -180,6 +249,16 @@ async def _try_subagent_cash_fallback(
                 model=UNATTENDED_CASH_FALLBACK_MODEL,
                 error=str(exc),
             )
+            if not was_already_unattended:
+                await _release_failed_subagent_cash_reservation(
+                    port,
+                    eff_subject,
+                    eff_run_id,
+                    admission.verdict.generation,
+                    clear_unattended_fallback=True,
+                )
+            elif gate is not None:
+                gate.lease._record(admission.verdict)
             return None, None
     else:
         _, clients_by_name = _candidate_names_and_clients(mw, "")
@@ -194,11 +273,25 @@ async def _try_subagent_cash_fallback(
             )
 
     if picked is None:
+        if not was_already_unattended:
+            await _release_failed_subagent_cash_reservation(
+                port,
+                eff_subject,
+                eff_run_id,
+                admission.verdict.generation,
+                clear_unattended_fallback=True,
+            )
+        elif gate is not None:
+            gate.lease._record(admission.verdict)
         return None, None
 
     if gate is not None:
-        gate.lease.is_unattended_fallback = True
-        gate.lease._record(admission.verdict)
+        activate_fn = getattr(gate.lease, "activate_unattended_fallback", None)
+        if callable(activate_fn):
+            await activate_fn(admission.verdict)
+        else:
+            gate.lease.is_unattended_fallback = True
+            gate.lease._record(admission.verdict)
 
     try:
         await maybe_send_daily_admin_cash_fallback_notice(
@@ -568,13 +661,18 @@ async def resolve_subagent_quota_fallback(
     """
     from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
 
-    if not is_quota_fallback_eligible(cooldown_reason, quota_msg):
+    unattended_cash_active = _is_unattended_cash_active(unattended_turn)
+    if not is_quota_fallback_eligible(
+        cooldown_reason,
+        quota_msg,
+        unattended_turn=unattended_turn,
+    ):
         return None, quota_msg
 
     failed_name = _client_model_name(failed_client, failed_model_name)
     candidates, clients_by_name = _candidate_names_and_clients(mw, failed_name)
 
-    if subscription_pool_only:
+    if subscription_pool_only or unattended_cash_active:
         return await resolve_subscription_pool_fallback(
             mw,
             subagent_type,

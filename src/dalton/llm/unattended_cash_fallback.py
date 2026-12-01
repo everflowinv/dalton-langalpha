@@ -176,19 +176,21 @@ def build_cash_budget_exhausted_http_exception(
     )
 
 
-async def reserve_unattended_cash_fallback(
+async def check_unattended_cash_fallback_eligibility(
     *,
     subject_id: str,
     user_id: str,
     run_id: str | None,
-    spent_credits: float = 0.0,
     policy: Any = None,
     model_pref: Mapping[str, Any] | None = None,
-    port: Any = None,
     credential_check_fn: Any = None,
     require_policy_fn: Any = None,
-) -> CashFallbackAdmission:
-    """Check switch, DeepSeek credentials, policy, and synchronously reserve cash budget."""
+) -> CashFallbackAdmission | None:
+    """Run non-mutating eligibility checks (switch, provider, DeepSeek credentials, policy).
+
+    Returns a non-admitted ``CashFallbackAdmission`` if ineligible, or ``None`` when
+    eligible to proceed to synchronous lease reservation.
+    """
     if not is_unattended_cash_fallback_enabled():
         return CashFallbackAdmission(status="disabled", subject_id=subject_id, run_id=run_id)
 
@@ -254,16 +256,49 @@ async def reserve_unattended_cash_fallback(
                 run_id=run_id,
                 reason=policy_reason or "policy_denied",
             )
+    return None
+
+
+async def reserve_unattended_cash_fallback(
+    *,
+    subject_id: str,
+    user_id: str,
+    run_id: str | None,
+    spent_credits: float = 0.0,
+    policy: Any = None,
+    model_pref: Mapping[str, Any] | None = None,
+    port: Any = None,
+    credential_check_fn: Any = None,
+    require_policy_fn: Any = None,
+    conn: Any = None,
+) -> CashFallbackAdmission:
+    """Check switch, DeepSeek credentials, policy, and synchronously reserve cash budget."""
+    denied = await check_unattended_cash_fallback_eligibility(
+        subject_id=subject_id,
+        user_id=user_id,
+        run_id=run_id,
+        policy=policy,
+        model_pref=model_pref,
+        credential_check_fn=credential_check_fn,
+        require_policy_fn=require_policy_fn,
+    )
+    if denied is not None:
+        return denied
+
+    subj = str(subject_id or user_id or "").strip()
 
     # 4. Synchronous lease reservation under PostgreSQL advisory lock
     eff_port = port if port is not None else LOCAL_PORT
+    acquire_kwargs: dict[str, Any] = {"is_unattended_fallback": True}
+    if conn is not None:
+        acquire_kwargs["conn"] = conn
     verdict = await eff_port.acquire(
         subj,
         str(run_id),
         float(spent_credits),
         1.0,
         False,
-        is_unattended_fallback=True,
+        **acquire_kwargs,
     )
     if verdict is None:
         return CashFallbackAdmission(
@@ -325,14 +360,21 @@ def build_unattended_cash_fallback_record(
 
 
 async def _resolve_primary_admin_dm_target(admin_user_id: str, conn: Any) -> str | None:
-    """Resolve the first enabled bound DM target for ``admin_user_id``."""
+    """Resolve the first enabled bound proactive DM target (``<platform>:@me``) for ``admin_user_id``."""
     from src.dalton.llm.model_prefs import load_bound_dm_targets
     from src.dalton.notify.failure_receipts import (
         _is_dm_target,
         normalize_channel_target,
     )
 
-    candidates: list[str] = []
+    bound = await load_bound_dm_targets(admin_user_id, conn=conn)
+    bound_platforms = {
+        item.split(":", 1)[0].strip().lower()
+        for item in bound
+        if isinstance(item, str) and ":" in item
+    }
+
+    preferred_candidates: list[str] = []
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
@@ -350,22 +392,26 @@ async def _resolve_primary_admin_dm_target(admin_user_id: str, conn: Any) -> str
                 for item in bag["dalton_notify_targets"]:
                     s = str(item or "").strip()
                     if s:
-                        candidates.append(s)
+                        preferred_candidates.append(s)
                 break
-    bound = await load_bound_dm_targets(admin_user_id, conn=conn)
-    for item in sorted(bound):
-        if item not in candidates:
-            candidates.append(item)
 
-    for raw in candidates:
+    for raw in preferred_candidates:
         parsed = normalize_channel_target(raw)
         if parsed is None:
             continue
         ch, canon = parsed
-        if not is_channel_target_enabled(canon):
+        me_addr = f"{ch}:@me"
+        if not is_channel_target_enabled(me_addr):
             continue
-        if canon == f"{ch}:@me" or _is_dm_target(canon):
-            return canon
+        if bound_platforms and ch not in bound_platforms:
+            continue
+        if canon == me_addr or _is_dm_target(canon):
+            return me_addr
+
+    for ch in sorted(bound_platforms):
+        me_addr = f"{ch}:@me"
+        if is_channel_target_enabled(me_addr):
+            return me_addr
     return None
 
 
@@ -480,9 +526,12 @@ async def maybe_send_daily_admin_cash_fallback_notice(
             model_name=model_name,
             task_label=task_label,
         )
+        # Send via the existing explicit-target proactive DM path (`POST /agent/send`
+        # with `target="<platform>:@me"` and no source thread/run binding) so company
+        # or cross-user tasks still authorize cleanly against the primary admin's DM.
         payload = {
-            "thread_id": thread_id,
-            "run_id": run_id,
+            "thread_id": None,
+            "run_id": None,
             "tool_call_id": None,
             "idempotency_key": prep["delivery_key"],
             "turn_platform": None,

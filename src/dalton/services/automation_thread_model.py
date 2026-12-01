@@ -1213,6 +1213,7 @@ async def resolve_turn_config_with_automation_inheritance(
     retry_source_execution_id: str | None = None,
     payer_user_id: str | None = None,
     run_id: str | None = None,
+    defer_cash_reservation: bool = False,
     resolve: Callable[..., Awaitable[Any]],
     flagged_subscription: tuple[Any, str | None] | None = None,
     on_fallback: Callable[[dict[str, Any]], None] | None = None,
@@ -1454,19 +1455,32 @@ async def resolve_turn_config_with_automation_inheritance(
             UNATTENDED_CASH_FALLBACK_MODEL,
             build_cash_budget_exhausted_http_exception,
             build_unattended_cash_fallback_record,
+            check_unattended_cash_fallback_eligibility,
             reserve_unattended_cash_fallback,
         )
 
-        admission = await reserve_unattended_cash_fallback(
-            subject_id=eff_payer_id,
-            user_id=user_id,
-            run_id=run_id,
-            model_pref=model_pref,
-        )
-        if admission.status == "budget_exhausted" and admission.verdict is not None:
-            raise build_cash_budget_exhausted_http_exception(admission.verdict)
-        if not admission.admitted or admission.verdict is None:
-            return None
+        verdict = None
+        if defer_cash_reservation:
+            ineligible = await check_unattended_cash_fallback_eligibility(
+                subject_id=eff_payer_id,
+                user_id=user_id,
+                run_id=run_id,
+                model_pref=model_pref,
+            )
+            if ineligible is not None:
+                return None
+        else:
+            admission = await reserve_unattended_cash_fallback(
+                subject_id=eff_payer_id,
+                user_id=user_id,
+                run_id=run_id,
+                model_pref=model_pref,
+            )
+            if admission.status == "budget_exhausted" and admission.verdict is not None:
+                raise build_cash_budget_exhausted_http_exception(admission.verdict)
+            if not admission.admitted or admission.verdict is None:
+                return None
+            verdict = admission.verdict
 
         try:
             cfg = await _resolve_unattended_candidate(UNATTENDED_CASH_FALLBACK_MODEL)
@@ -1475,9 +1489,8 @@ async def resolve_turn_config_with_automation_inheritance(
                 if not callable(builder) or builder() is None:
                     raise RuntimeError("cash fallback client unavailable")
         except Exception:
-            await LOCAL_PORT.release(
-                eff_payer_id, str(run_id), admission.verdict.generation
-            )
+            if verdict is not None:
+                await LOCAL_PORT.release(eff_payer_id, str(run_id), verdict.generation)
             return None
 
         try:
@@ -1485,9 +1498,12 @@ async def resolve_turn_config_with_automation_inheritance(
                 cfg,
                 "_dalton_unattended_cash_fallback",
                 {
-                    "verdict": admission.verdict,
+                    "pending": bool(defer_cash_reservation and verdict is None),
+                    "verdict": verdict,
                     "subject_id": eff_payer_id,
+                    "user_id": user_id,
                     "run_id": str(run_id),
+                    "model_pref": dict(model_pref) if isinstance(model_pref, Mapping) else None,
                 },
             )
         except Exception:

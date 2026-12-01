@@ -48,7 +48,11 @@ from src.server.database.pool import get_db_connection
 logger = logging.getLogger(__name__)
 
 
-def _local_day_bounds(tz_name: str, now_utc: datetime | None = None) -> tuple[date, datetime, datetime, int]:
+def _local_day_bounds(
+    tz_name: str,
+    now_utc: datetime | None = None,
+    budget_day: date | None = None,
+) -> tuple[date, datetime, datetime, int]:
     """Return `(budget_day, day_start_utc, day_end_utc, seconds_until_midnight)` in `tz_name`."""
     try:
         tz = ZoneInfo(tz_name)
@@ -57,7 +61,7 @@ def _local_day_bounds(tz_name: str, now_utc: datetime | None = None) -> tuple[da
 
     now = now_utc or datetime.now(timezone.utc)
     local_now = now.astimezone(tz)
-    b_day = local_now.date()
+    b_day = budget_day if budget_day is not None else local_now.date()
     local_start = datetime.combine(b_day, time.min, tzinfo=tz)
     local_end = datetime.combine(b_day + timedelta(days=1), time.min, tzinfo=tz)
     retry_after = max(1, int((local_end - local_now).total_seconds()))
@@ -536,11 +540,12 @@ async def reconcile_and_summarize_day(
     conn: Any,
     user_id: str,
     now_utc: datetime | None = None,
+    budget_day: date | None = None,
 ) -> dict[str, Any]:
-    """Run lazy reconciliation inside caller's transaction and return full today summary."""
+    """Run lazy reconciliation inside caller's transaction and return full day summary."""
     cfg = await resolve_user_budget_config(conn, user_id)
     b_day, day_start_utc, day_end_utc, retry_after = _local_day_bounds(
-        cfg["timezone"], now_utc=now_utc
+        cfg["timezone"], now_utc=now_utc, budget_day=budget_day
     )
     await acquire_budget_advisory_lock(conn, user_id, b_day)
 
@@ -758,6 +763,90 @@ async def get_run_charge_usd(run_ref: str) -> Decimal | None:
                     else max(reserved_usd, observed_usd, usage_usd)
                 )
             return max(reserved_usd, observed_usd, usage_usd)
+
+
+async def get_run_actual_cash_usd(run_ref: str) -> Decimal | None:
+    """Return actual billed cash USD for ``run_ref`` (settling its reservation first if ready).
+
+    Unlike ``get_run_charge_usd`` (which returns the conservative reservation ceiling
+    for open/released rows), this helper never reports unconsumed ``reserved_usd`` as
+    actual spend in user-facing summaries.
+    """
+    rate = Decimal(str(USD_TO_CREDITS_RATE))
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT user_id, budget_day, state
+                    FROM dalton_budget_reservations
+                    WHERE run_ref = %s
+                    """,
+                    (run_ref,),
+                )
+                res_meta = await cur.fetchone()
+            if res_meta and str(res_meta.get("state") or "") in ("open", "released"):
+                res_uid = str(res_meta.get("user_id") or "").strip()
+                res_day = res_meta.get("budget_day")
+                if res_uid:
+                    if isinstance(res_day, date):
+                        await acquire_budget_advisory_lock(conn, res_uid, res_day)
+                    await reconcile_reservations_sql(conn, res_uid, rate)
+
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT
+                        r.state,
+                        r.settled_usd,
+                        r.settle_source,
+                        COUNT(cu.conversation_usage_id) AS usage_rows,
+                        COALESCE(
+                            SUM(dalton_cash_usd(cu.token_usage::jsonb, cu.total_credits, cu.infrastructure_credits, %s)),
+                            0
+                        ) AS usage_usd
+                    FROM dalton_budget_reservations r
+                    LEFT JOIN conversation_usages cu
+                        ON cu.conversation_response_id = r.run_ref
+                    WHERE r.run_ref = %s
+                    GROUP BY r.reservation_id
+                    """,
+                    (rate, run_ref),
+                )
+                row = await cur.fetchone()
+                if row is not None:
+                    state = str(row.get("state") or "")
+                    settle_source = str(row.get("settle_source") or "")
+                    settled_usd = (
+                        Decimal(str(row["settled_usd"]))
+                        if row.get("settled_usd") is not None
+                        else None
+                    )
+                    usage_rows = int(row.get("usage_rows") or 0)
+                    usage_usd = Decimal(str(row.get("usage_usd") or "0"))
+                    if state == "settled" and settle_source == "usage" and settled_usd is not None:
+                        return settled_usd
+                    if usage_rows > 0:
+                        return usage_usd
+                    return None
+
+                await cur.execute(
+                    """
+                    SELECT
+                        COUNT(conversation_usage_id) AS usage_rows,
+                        COALESCE(
+                            SUM(dalton_cash_usd(token_usage::jsonb, total_credits, infrastructure_credits, %s)),
+                            0
+                        ) AS usage_usd
+                    FROM conversation_usages
+                    WHERE conversation_response_id = %s
+                    """,
+                    (rate, run_ref),
+                )
+                u_row = await cur.fetchone()
+                if u_row and int(u_row.get("usage_rows") or 0) > 0:
+                    return Decimal(str(u_row.get("usage_usd") or "0"))
+                return None
 
 
 async def get_budget_settings(

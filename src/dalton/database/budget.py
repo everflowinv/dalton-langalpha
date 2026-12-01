@@ -204,20 +204,36 @@ async def release_reservation(
     conn: Any,
     run_ref: str,
     generation: int | None = None,
+    *,
+    clear_unattended_fallback: bool = False,
 ) -> int:
     """Mark an open reservation as released, gated on optional generation (G1.4 / R2-7)."""
     async with conn.cursor() as cur:
-        await cur.execute(
-            """
-            UPDATE dalton_budget_reservations
-            SET state = 'released',
-                released_at = NOW()
-            WHERE run_ref = %s
-              AND state = 'open'
-              AND (%s::int IS NULL OR generation = %s::int)
-            """,
-            (run_ref, generation, generation),
-        )
+        if clear_unattended_fallback:
+            await cur.execute(
+                """
+                UPDATE dalton_budget_reservations
+                SET state = 'released',
+                    released_at = NOW(),
+                    is_unattended_fallback = FALSE
+                WHERE run_ref = %s
+                  AND state = 'open'
+                  AND (%s::int IS NULL OR generation = %s::int)
+                """,
+                (run_ref, generation, generation),
+            )
+        else:
+            await cur.execute(
+                """
+                UPDATE dalton_budget_reservations
+                SET state = 'released',
+                    released_at = NOW()
+                WHERE run_ref = %s
+                  AND state = 'open'
+                  AND (%s::int IS NULL OR generation = %s::int)
+                """,
+                (run_ref, generation, generation),
+            )
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
@@ -604,6 +620,43 @@ async def reconcile_reservations_sql(
                   WHERE sr.parent_run_id = r.run_ref
                     AND (sr.usage_settled_at IS NULL OR sr.status = 'in_progress')
               )
+            """,
+            (rate, user_id),
+        )
+
+        # 1b. Settle released reservations that have no persisted `conversation_responses` row
+        # (e.g., pre-START abort / duplicate START loser / failed subagent admission release).
+        # Because no run row exists, charge actual observed/persisted usage (0 when unused)
+        # instead of leaving `reserved_usd` stuck against the daily cap.
+        await cur.execute(
+            """
+            WITH orphan_released AS (
+                SELECT
+                    r.reservation_id,
+                    COALESCE(
+                        SUM(dalton_cash_usd(cu.token_usage::jsonb, cu.total_credits, cu.infrastructure_credits, %s)),
+                        0
+                    ) AS usage_usd
+                FROM dalton_budget_reservations r
+                LEFT JOIN conversation_usages cu
+                    ON cu.conversation_response_id = r.run_ref
+                WHERE r.user_id = %s
+                  AND r.state = 'released'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM conversation_responses cr
+                      WHERE cr.conversation_response_id = r.run_ref
+                  )
+                GROUP BY r.reservation_id
+            )
+            UPDATE dalton_budget_reservations r
+            SET state = 'settled',
+                settled_at = NOW(),
+                settled_usd = GREATEST(r.observed_usd, orl.usage_usd),
+                settle_source = 'usage'
+            FROM orphan_released orl
+            WHERE r.reservation_id = orl.reservation_id
+              AND r.state = 'released'
             """,
             (rate, user_id),
         )
