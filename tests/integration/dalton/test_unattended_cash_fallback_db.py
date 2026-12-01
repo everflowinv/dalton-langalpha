@@ -54,6 +54,7 @@ from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
 from src.dalton.database.budget import reconcile_reservations_sql
 from src.dalton.database.channel_gateway import authorize_and_claim_delivery
 from src.dalton.llm.unattended_cash_fallback import (
+    DAILY_ADMIN_NOTICE_KEY_PREFIX,
     build_daily_admin_notice_delivery_key,
     maybe_send_daily_admin_cash_fallback_notice,
 )
@@ -121,22 +122,40 @@ async def ucash_live_pool(
         ),
     }
 
-    with ExitStack() as stack:
-        stack.enter_context(
-            patch.object(pool_mod, "get_db_connection_string", lambda: test_db_uri)
-        )
-        stack.enter_context(
-            patch.object(pool_mod, "get_or_create_pool", lambda: local_pool)
-        )
-        for module in holders:
-            if not hasattr(module, "get_db_connection"):
-                continue  # reads pool.get_db_connection at call time; covered by pool_mod
-            stack.enter_context(
-                patch.object(module, "get_db_connection", _live_get_db_connection)
+    async def _cleanup_ucash_channel_rows() -> None:
+        async with (
+            local_pool.connection(timeout=15) as cleanup_conn,
+            cleanup_conn.transaction(),
+            cleanup_conn.cursor() as cur,
+        ):
+            await cur.execute(
+                "DELETE FROM dalton_channel_deliveries WHERE delivery_key LIKE %s",
+                (f"{DAILY_ADMIN_NOTICE_KEY_PREFIX}%",),
             )
-        yield local_pool
+            await cur.execute(
+                "DELETE FROM dalton_channel_identities WHERE user_id LIKE 'ucash-%'"
+            )
 
-    await local_pool.close()
+    await _cleanup_ucash_channel_rows()
+
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(pool_mod, "get_db_connection_string", lambda: test_db_uri)
+            )
+            stack.enter_context(
+                patch.object(pool_mod, "get_or_create_pool", lambda: local_pool)
+            )
+            for module in holders:
+                if not hasattr(module, "get_db_connection"):
+                    continue  # reads pool.get_db_connection at call time; covered by pool_mod
+                stack.enter_context(
+                    patch.object(module, "get_db_connection", _live_get_db_connection)
+                )
+            yield local_pool
+    finally:
+        await _cleanup_ucash_channel_rows()
+        await local_pool.close()
 
 
 async def test_concurrent_unattended_fallback_acquire_never_exceeds_daily_cap(
@@ -590,7 +609,7 @@ async def test_start_txn_binds_reservation_and_released_orphan_counts_zero(
     await create_thread(
         conversation_thread_id=thread_id,
         workspace_id=ws_id,
-        current_status="idle",
+        current_status="completed",
         msg_type="ptc",
     )
     await save_budget_settings(
@@ -699,7 +718,7 @@ async def test_daily_admin_notice_proactive_dm_authorizes_without_source_convers
         total_chunks=1,
         activity_origin="notification",
     )
-    assert first["claim_status"] == "claimed"
+    assert first["claim_status"] == "claimed", first
     assert first["platform"] == "feishu"
     assert first["target_address"] == "feishu:@me"
     assert first["recipient_id"] == f"ou_{admin_uid}"
@@ -717,7 +736,7 @@ async def test_daily_admin_notice_proactive_dm_authorizes_without_source_convers
         total_chunks=1,
         activity_origin="notification",
     )
-    assert second["claim_status"] in ("in_flight_or_unknown", "duplicate")
+    assert second["claim_status"] in ("in_flight_or_unknown", "duplicate"), second
 
 
 async def test_summary_uses_actual_usage_not_reserved_and_detects_subagent_only_cash_fallback(
@@ -737,7 +756,7 @@ async def test_summary_uses_actual_usage_not_reserved_and_detects_subagent_only_
         await create_thread(
             conversation_thread_id=thread_id,
             workspace_id=ws_id,
-            current_status="idle",
+            current_status="completed",
             msg_type="ptc",
         )
         await save_budget_settings(
