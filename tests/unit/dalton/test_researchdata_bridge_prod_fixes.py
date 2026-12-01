@@ -454,7 +454,6 @@ async def test_startup_defers_ensure_initialized_after_listen_and_healthz_return
     monkeypatch.setenv("DALTON_BRIDGE_TOKEN", "test-bridge-token-147")
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "test-admin-token-147")
     monkeypatch.setenv("DALTON_BRIDGE_ASR_DISABLED", "true")
-    monkeypatch.setenv("DALTON_BRIDGE_STARTUP_HOST_RUNNER_TIMEOUT_S", "5")
     monkeypatch.setenv("DALTON_BRIDGE_FORWARDING_METRICS_FILE", str(tmp_path / "fwd.json"))
 
     order: list[str] = []
@@ -1123,3 +1122,276 @@ def test_startup_valid_handoff_receipt_skips_background_quick_check(
         assert qc_spy.call_count == 0
     finally:
         bridge.release_alphaengine_owner_lock()
+
+
+@pytest.mark.asyncio
+async def test_prepare_handoff_refuses_receipt_when_background_quick_check_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When background quick_check marks the cache abnormal, prepare-handoff
+    must not issue a valid receipt so the receiver falls back to no-receipt recovery."""
+    import asyncio
+    from unittest.mock import create_autospec
+
+    import alphaengine_lock as ae_lock
+    import alphaengine_search_cache as aec
+
+    cache_db = _isolate_bridge_env(monkeypatch, tmp_path)
+    qc_stub = create_autospec(
+        aec.AlphaEngineSearchCache.quick_check_sync,
+        return_value={
+            "ok": False,
+            "quick_check": "*** in database main *** page 3 is malformed",
+            "quick_check_ms": 4,
+        },
+    )
+    monkeypatch.setattr(aec.AlphaEngineSearchCache, "quick_check_sync", qc_stub)
+
+    bridge = rb.ResearchDataBridge(rb.BridgeConfig())
+    try:
+        res = bridge.initialize_alphaengine_on_startup()
+        assert res["ok"] is True
+        bg_thread = bridge.start_alphaengine_background_quick_check()
+        assert bg_thread is not None
+        await asyncio.to_thread(bg_thread.join, 5.0)
+        assert not bg_thread.is_alive()
+
+        code, body = await bridge.handle_alphaengine_prepare_handoff(
+            "POST",
+            {"operation_id": "op-r3-qc-failed", "timeout_s": 5.0},
+        )
+        assert code == 409
+        assert body["ok"] is False
+        assert body["handoff_ready"] is False
+        assert body["error_code"] == "alphaengine_quick_check_failed"
+
+        receipt = ae_lock.read_handoff_receipt(cache_db)
+        assert receipt is None
+        assert (
+            ae_lock.is_handoff_receipt_valid(
+                receipt, expected_operation_id="op-r3-qc-failed"
+            )
+            is False
+        )
+    finally:
+        bridge.release_alphaengine_owner_lock()
+
+
+@pytest.mark.asyncio
+async def test_prepare_handoff_joins_running_quick_check_before_wal_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """prepare-handoff waits for an in-flight background quick_check thread to close
+    its WAL read snapshot before running wal_checkpoint(TRUNCATE), avoiding spurious
+    busy=1 409s, and respects the handoff timeout / late failure result."""
+    import asyncio
+    import sqlite3
+    import threading
+    from unittest.mock import create_autospec
+
+    import alphaengine_lock as ae_lock
+    import alphaengine_search_cache as aec
+
+    cache_db = _isolate_bridge_env(monkeypatch, tmp_path)
+
+    # Case 1: quick_check pins a real WAL read snapshot while a write occurs;
+    # prepare-handoff joins it first so wal_checkpoint(TRUNCATE) succeeds with busy == 0.
+    qc_started = threading.Event()
+    qc_release = threading.Event()
+    orig_quick_check = aec.AlphaEngineSearchCache.quick_check_sync
+
+    def _pinned_reader_quick_check(self_cache):
+        conn = sqlite3.connect(str(self_cache.db_path), timeout=2.0, isolation_level=None)
+        try:
+            conn.execute("PRAGMA query_only=ON;")
+            conn.execute("BEGIN")
+            conn.execute("SELECT COUNT(*) FROM ae_daily_usage").fetchone()
+            qc_started.set()
+            qc_release.wait(timeout=5.0)
+            conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+        return orig_quick_check(self_cache)
+
+    monkeypatch.setattr(
+        aec.AlphaEngineSearchCache,
+        "quick_check_sync",
+        create_autospec(
+            aec.AlphaEngineSearchCache.quick_check_sync,
+            side_effect=_pinned_reader_quick_check,
+        ),
+    )
+
+    bridge = rb.ResearchDataBridge(rb.BridgeConfig())
+    bg_thread = None
+    try:
+        assert bridge.initialize_alphaengine_on_startup()["ok"] is True
+        cache = bridge._get_alphaengine_search_cache()
+        cache.record_doc_read_and_publish_sync("doc-r3-1", 100, bridge.cfg.usage_file)
+
+        bg_thread = bridge.start_alphaengine_background_quick_check()
+        assert bg_thread is not None
+        assert await asyncio.to_thread(qc_started.wait, 5.0) is True
+
+        # Write a new WAL frame while quick_check holds an older WAL snapshot
+        cache.record_doc_read_and_publish_sync("doc-r3-2", 200, bridge.cfg.usage_file)
+
+        handoff_task = asyncio.create_task(
+            bridge.handle_alphaengine_prepare_handoff(
+                "POST", {"operation_id": "op-r3-join-ok", "timeout_s": 5.0}
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert not handoff_task.done(), "prepare-handoff must wait for running quick_check"
+
+        qc_release.set()
+        code, body = await asyncio.wait_for(handoff_task, timeout=5.0)
+        assert code == 200
+        assert body["ok"] is True
+        assert body["handoff_ready"] is True
+        assert body["wal_checkpoint_busy"] == 0
+        assert ae_lock.is_handoff_receipt_valid(
+            ae_lock.read_handoff_receipt(cache_db),
+            expected_operation_id="op-r3-join-ok",
+        )
+    finally:
+        qc_release.set()
+        if bg_thread is not None:
+            await asyncio.to_thread(bg_thread.join, 5.0)
+        bridge.release_alphaengine_owner_lock()
+
+    # Case 2: quick_check outlasts handoff timeout -> 503 drain_timeout, no receipt
+    # Case 3: once quick_check finishes with failure, retry returns 409 without receipt
+    qc2_started = threading.Event()
+    qc2_release = threading.Event()
+
+    def _slow_failing_quick_check(_self_cache):
+        qc2_started.set()
+        qc2_release.wait(timeout=5.0)
+        return {"ok": False, "quick_check": "malformed page", "quick_check_ms": 5}
+
+    monkeypatch.setattr(
+        aec.AlphaEngineSearchCache,
+        "quick_check_sync",
+        create_autospec(
+            aec.AlphaEngineSearchCache.quick_check_sync,
+            side_effect=_slow_failing_quick_check,
+        ),
+    )
+
+    bridge2 = rb.ResearchDataBridge(rb.BridgeConfig())
+    bg2 = None
+    try:
+        assert bridge2.initialize_alphaengine_on_startup()["ok"] is True
+        bg2 = bridge2.start_alphaengine_background_quick_check()
+        assert bg2 is not None
+        assert await asyncio.to_thread(qc2_started.wait, 5.0) is True
+
+        code_to, body_to = await bridge2.handle_alphaengine_prepare_handoff(
+            "POST", {"operation_id": "op-r3-join-timeout", "timeout_s": 0.1}
+        )
+        assert code_to == 503
+        assert body_to["error_code"] == "prepare_handoff_drain_timeout"
+        assert body_to["quick_check_running"] is True
+        assert body_to["handoff_ready"] is False
+        assert not ae_lock.is_handoff_receipt_valid(
+            ae_lock.read_handoff_receipt(cache_db),
+            expected_operation_id="op-r3-join-timeout",
+        )
+
+        # Retry while quick_check is finishing with failure -> joins and refuses receipt
+        retry_task = asyncio.create_task(
+            bridge2.handle_alphaengine_prepare_handoff(
+                "POST", {"operation_id": "op-r3-join-late-fail", "timeout_s": 5.0}
+            )
+        )
+        await asyncio.sleep(0.05)
+        qc2_release.set()
+        code_fail, body_fail = await asyncio.wait_for(retry_task, timeout=5.0)
+        assert code_fail == 409
+        assert body_fail["error_code"] == "alphaengine_quick_check_failed"
+        assert body_fail["handoff_ready"] is False
+        assert not ae_lock.is_handoff_receipt_valid(
+            ae_lock.read_handoff_receipt(cache_db),
+            expected_operation_id="op-r3-join-late-fail",
+        )
+    finally:
+        qc2_release.set()
+        if bg2 is not None:
+            await asyncio.to_thread(bg2.join, 5.0)
+        bridge2.release_alphaengine_owner_lock()
+
+
+@pytest.mark.asyncio
+async def test_healthz_cache_available_reflects_standby_recovery_sealed_and_check_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """/healthz alphaengine.cache_available is False on standby, recovery failure,
+    quick_check failure, and sealed cache, and True only when locally usable."""
+    import alphaengine_lock as ae_lock
+
+    _isolate_bridge_env(monkeypatch, tmp_path)
+    ownership_file = tmp_path / "handoff-journal.json"
+    monkeypatch.setenv("DALTON_ALPHAENGINE_OWNERSHIP_FILE", str(ownership_file))
+
+    # 1. Standby after cutover to research_host -> cache_available is False
+    ae_lock.set_alphaengine_target_owner(
+        ae_lock.OWNER_RESEARCH_HOST,
+        ownership_file=ownership_file,
+        extra_fields={"operation_id": "op-r3-standby"},
+    )
+    standby_bridge = rb.ResearchDataBridge(rb.BridgeConfig())
+    standby_res = standby_bridge.initialize_alphaengine_on_startup()
+    assert standby_res["standby"] is True
+    standby_snap = standby_bridge.alphaengine_status_snapshot()
+    assert standby_snap["standby"] is True
+    assert standby_snap["owner_lock_held"] is False
+    assert standby_snap["cache_available"] is False
+
+    # 2. Active owner -> True; sealed -> False; recovery_failed -> False;
+    # quick_check failed -> False; released/standby -> False
+    ae_lock.set_alphaengine_target_owner(
+        ae_lock.OWNER_LEGACY_BRIDGE,
+        ownership_file=ownership_file,
+        extra_fields={"operation_id": "op-r3-active"},
+    )
+    active_bridge = rb.ResearchDataBridge(rb.BridgeConfig())
+    try:
+        assert active_bridge.initialize_alphaengine_on_startup()["ok"] is True
+        assert active_bridge.alphaengine_status_snapshot()["cache_available"] is True
+
+        # Sealed cache after prepare-handoff
+        code, _ = await active_bridge.handle_alphaengine_prepare_handoff(
+            "POST", {"operation_id": "op-r3-seal", "timeout_s": 5.0}
+        )
+        assert code == 200
+        sealed_snap = active_bridge.alphaengine_status_snapshot()
+        assert sealed_snap["sealed"] is True
+        assert sealed_snap["cache_available"] is False
+
+        # Unseal and test recovery_failed
+        active_bridge._get_alphaengine_search_cache()._sealed = False
+        active_bridge._alphaengine_recovery_failed = True
+        assert active_bridge.alphaengine_status_snapshot()["cache_available"] is False
+        active_bridge._alphaengine_recovery_failed = False
+
+        # Quick check failure
+        active_bridge._mark_alphaengine_cache_unavailable("corrupt page")
+        assert active_bridge.alphaengine_status_snapshot()["cache_available"] is False
+    finally:
+        active_bridge.release_alphaengine_owner_lock()
+    assert active_bridge.alphaengine_status_snapshot()["cache_available"] is False
+
+
+def test_host_runner_startup_timeout_removed_from_bridge_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 3 removed the r1 60s startup timeout wrapper around host runner recovery."""
+    _isolate_bridge_env(monkeypatch, tmp_path)
+    cfg = rb.BridgeConfig()
+    assert not hasattr(cfg, "startup_host_runner_timeout_s")
+    assert not hasattr(rb, "_DEFAULT_STARTUP_HOST_RUNNER_TIMEOUT_S")

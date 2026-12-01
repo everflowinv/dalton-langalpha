@@ -265,7 +265,6 @@ logging.basicConfig(
 logger = logging.getLogger("researchdata_bridge")
 
 _STARTUP_STEP_SLOW_WARN_MS: float = 5000.0
-_DEFAULT_STARTUP_HOST_RUNNER_TIMEOUT_S: float = 60.0
 
 
 def _log_startup_step_timing(
@@ -1620,19 +1619,6 @@ class BridgeConfig:
         ).resolve()
         self.host_task_sigterm_grace_s: float = 5.0
         self.host_task_mirror_poll_interval_s: float = 15.0
-        try:
-            self.startup_host_runner_timeout_s: float = max(
-                1.0,
-                float(
-                    os.environ.get(
-                        "DALTON_BRIDGE_STARTUP_HOST_RUNNER_TIMEOUT_S",
-                        str(_DEFAULT_STARTUP_HOST_RUNNER_TIMEOUT_S),
-                    )
-                    or _DEFAULT_STARTUP_HOST_RUNNER_TIMEOUT_S
-                ),
-            )
-        except ValueError:
-            self.startup_host_runner_timeout_s = _DEFAULT_STARTUP_HOST_RUNNER_TIMEOUT_S
         self.test_mode: bool = os.environ.get("DALTON_BRIDGE_TEST_MODE", "0").strip().lower() in (
             "1",
             "true",
@@ -8763,24 +8749,40 @@ class ResearchDataBridge:
 
     def alphaengine_status_snapshot(self) -> dict[str, Any]:
         cache = getattr(self, "_alphaengine_cache", None)
+        owner_lock_held = self._alphaengine_lock_held()
+        standby = bool(getattr(self, "_alphaengine_standby", False))
         cache_bypass = bool(getattr(self, "_alphaengine_cache_bypass", False))
+        quick_check_status = str(
+            getattr(self, "_alphaengine_quick_check_status", "not_run")
+        )
+        recovery_failed = bool(getattr(self, "_alphaengine_recovery_failed", False))
+        sealed = bool(getattr(cache, "sealed", False)) if cache is not None else False
+        ownership_initialized = bool(
+            getattr(self, "_alphaengine_ownership_initialized", False)
+        )
+        cache_available = (
+            not standby
+            and not recovery_failed
+            and not cache_bypass
+            and quick_check_status != "failed"
+            and not sealed
+            and (not ownership_initialized or owner_lock_held)
+        )
         return {
-            "owner_lock_held": self._alphaengine_lock_held(),
-            "standby": bool(getattr(self, "_alphaengine_standby", False)),
+            "owner_lock_held": owner_lock_held,
+            "standby": standby,
             "cache_bypass": cache_bypass,
-            "cache_available": not cache_bypass,
-            "quick_check_status": str(
-                getattr(self, "_alphaengine_quick_check_status", "not_run")
-            ),
+            "cache_available": cache_available,
+            "quick_check_status": quick_check_status,
             "quick_check_error": getattr(self, "_alphaengine_quick_check_error", None),
-            "recovery_failed": bool(getattr(self, "_alphaengine_recovery_failed", False)),
+            "recovery_failed": recovery_failed,
             "draining": bool(getattr(self, "_alphaengine_draining", False)),
             "handoff_ready": bool(getattr(self, "_alphaengine_handoff_ready", False)),
             "target_owner": self._alphaengine_target_owner(),
             "inflight": int(getattr(self, "_alphaengine_inflight", 0)),
             "alphaengine_bg_tasks": self._alphaengine_bg_tasks_count(),
             "alphaengine_active_write_threads": self._alphaengine_active_write_threads(),
-            "sealed": bool(getattr(cache, "sealed", False)) if cache is not None else False,
+            "sealed": sealed,
             "tmp_files_count": self._count_alphaengine_tmp_files(),
         }
 
@@ -8855,6 +8857,26 @@ class ResearchDataBridge:
                     }
                 await asyncio.sleep(0.02)
 
+            qc_thread = getattr(self, "_alphaengine_quick_check_thread", None)
+            if qc_thread is not None and qc_thread.is_alive():
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    await asyncio.to_thread(qc_thread.join, remaining)
+                if qc_thread.is_alive():
+                    self._alphaengine_handoff_ready = False
+                    return 503, {
+                        "ok": False,
+                        "handoff_ready": False,
+                        "status": "drain_timeout",
+                        "error_code": "prepare_handoff_drain_timeout",
+                        "draining": True,
+                        "inflight": int(self._alphaengine_inflight),
+                        "alphaengine_bg_tasks": self._alphaengine_bg_tasks_count(),
+                        "alphaengine_active_write_threads": self._alphaengine_active_write_threads(),
+                        "quick_check_running": True,
+                        "owner_lock_held": self._alphaengine_lock_held(),
+                    }
+
             if not self._alphaengine_lock_held():
                 self._alphaengine_handoff_ready = False
                 return 409, {
@@ -8866,6 +8888,26 @@ class ResearchDataBridge:
                     "owner_lock_held": False,
                     "standby": bool(self._alphaengine_standby),
                     "error": "Lost .alphaengine.owner.lock before sealing cache.",
+                }
+
+            if (
+                getattr(self, "_alphaengine_quick_check_status", "not_run") == "failed"
+                or bool(getattr(self, "_alphaengine_cache_bypass", False))
+            ):
+                self._alphaengine_handoff_ready = False
+                return 409, {
+                    "ok": False,
+                    "handoff_ready": False,
+                    "status": "quick_check_failed",
+                    "error_code": "alphaengine_quick_check_failed",
+                    "draining": True,
+                    "owner_lock_held": self._alphaengine_lock_held(),
+                    "quick_check_status": str(
+                        getattr(self, "_alphaengine_quick_check_status", "not_run")
+                    ),
+                    "quick_check_error": getattr(self, "_alphaengine_quick_check_error", None),
+                    "cache_bypass": bool(getattr(self, "_alphaengine_cache_bypass", False)),
+                    "error": "AlphaEngine cache failed background quick_check; refusing to issue handoff receipt.",
                 }
 
             # Step 3: verify 5-field usage sync, fsync logs, seal & WAL checkpoint(TRUNCATE)
@@ -30738,16 +30780,7 @@ async def main() -> None:
     t0_host = time.monotonic()
     host_detail = ""
     try:
-        await asyncio.wait_for(
-            bridge.recover_host_runner_state_on_startup(),
-            timeout=cfg.startup_host_runner_timeout_s,
-        )
-    except asyncio.TimeoutError:
-        host_detail = f"timeout={cfg.startup_host_runner_timeout_s:.1f}s"
-        logger.error(
-            "Startup host data-task runner recovery timed out after %.1fs",
-            cfg.startup_host_runner_timeout_s,
-        )
+        await bridge.recover_host_runner_state_on_startup()
     except Exception as exc:
         host_detail = f"error={type(exc).__name__}"
         logger.warning("Startup host data-task runner recovery warning: %s", type(exc).__name__)
