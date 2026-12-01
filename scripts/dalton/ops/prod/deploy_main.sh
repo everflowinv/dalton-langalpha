@@ -10,7 +10,7 @@
 # JSON config check via stdin & force-recreate), build web/releases/<build-id>/ & gateway,
 # restart services, verify /health & /version.json, then clear pending image state and verify removal.
 # 首次上线本版脚本时，目标提交不应同时改动镜像构建输入。
-# Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
+# Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
 # --reuse-backup-minutes N: reuse ' ok ' dump <= N min old when both migration chains match
 #             TARGET heads; otherwise take a fresh backup.
 # --recreate: recreate backend/crawler containers with explicit Compose files after config check.
@@ -65,11 +65,21 @@ BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT="${DALTON_BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT:
 BACKEND_IMAGE_IMPORT_CHECK_CODE='import uvloop, uvicorn, src.dalton.crawl_service, src.dalton.crawl_service.__main__, src.dalton.download_ticket, src.server.http_protocol, src.server.app'
 CONTAINER_LOG_DIR="${DALTON_CONTAINER_LOG_DIR:-${HOME:-/tmp}/Library/Logs/Dalton/containers}"
 CONTAINER_LOG_RETENTION_DAYS=14
-BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
+LOCAL_BUILD=0; BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
+
+_resolve_remote_build_script() {
+  if [ -n "${DALTON_REMOTE_BUILD_SCRIPT:-}" ]; then
+    printf '%s' "$DALTON_REMOTE_BUILD_SCRIPT"
+  elif [ -f "${REPO_ROOT}/scripts/dalton/ops/prod/remote_build.sh" ]; then
+    printf '%s' "${REPO_ROOT}/scripts/dalton/ops/prod/remote_build.sh"
+  else
+    printf '%s' "${SCRIPT_DIR}/remote_build.sh"
+  fi
+}
 
 usage() {
   cat <<'EOF'
-Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
+Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
   Waits for backend idle, reads pre-deploy DB revisions, fetches origin once and pins
   TARGET=origin/dalton/main, verifies HEAD is an ancestor of TARGET and migration directories
   are clean (ignoring __pycache__/ and *.pyc), re-checks migration directories and heads right
@@ -106,6 +116,8 @@ Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--e
   after backend health passes, and records the deployed tree hash in .deploy-deployed-tree
   whenever integrations/dalton-channel-gateway/ differs from .deploy-deployed-tree or
   PRE_FF..TARGET changes integrations/dalton-channel-gateway/ or --gateway is given.
+  --local-build             Build backend image (when needed), frontend/help, and gateway locally on this machine
+                            instead of using the default remote builder (scripts/dalton/ops/prod/remote_build.sh).
   --reuse-backup-minutes N  Reuse last ' ok ' dump <= N min old when DB revisions match TARGET heads, or (migrating
                             deploy) when the dump itself was taken at the database's current migration heads.
   --expect-migration dNNN   Verify post-deploy dalton migration starts with dNNN.
@@ -129,6 +141,7 @@ EOF
 parse_deploy_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
+      --local-build) LOCAL_BUILD=1;;
       --bridge) BRIDGE=1;;
       --research-host) RESEARCH_HOST=1;;
       --gateway) GATEWAY=1;;
@@ -1687,11 +1700,10 @@ _cleanup_import_check_container() {
   return 1
 }
 
-_rebuild_backend_image_if_needed() {
+# Prepare backend image rebuild state & rollback tag when inputs changed.
+# Returns: 0 = rebuild needed & prepared, 2 = inputs unchanged (skip), 1 = error.
+_prepare_backend_image_rebuild() {
   local diff_rc=0 eff_pre_ff="" eff_target="" short_pre_ff="" short_target="" image_ref=""
-  local build_out_file="" build_rc=0 out="" check_out_file="" check_rc=0 check_out=""
-  local candidate_override_file="" import_container_name="" cleanup_rc=0 promote_rc=0 deferred_sig="" actual_latest_id=""
-  local -a build_args=()
 
   _backend_image_inputs_changed "${PRE_FF:-}" HEAD || diff_rc=$?
   if [ "$diff_rc" -eq 2 ]; then
@@ -1701,7 +1713,7 @@ _rebuild_backend_image_if_needed() {
   if [ "$diff_rc" -eq 1 ]; then
     IMAGE_REBUILD_NEEDED=0
     IMAGE_REBUILT=0
-    return 0
+    return 2
   fi
 
   IMAGE_REBUILD_NEEDED=1
@@ -1741,38 +1753,16 @@ _rebuild_backend_image_if_needed() {
     echo "ERROR: failed to write pending backend image state file $(_pending_backend_image_state_file)" >&2
     return 1
   fi
-  build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-img-build.XXXXXX") || {
-    echo "ERROR: failed to create temp output file for backend image build" >&2
-    return 1
-  }
-  build_args=(--build-only --tag "$IMAGE_CANDIDATE_TAG")
-  if [ -n "$BACKEND_COMPOSE_PROJECT" ]; then
-    build_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
-  fi
-  echo "$(date '+%T') rebuilding backend candidate image ${IMAGE_CANDIDATE_TAG} sequentially via ${BACKEND_IMAGE_BUILD_SCRIPT} (timeout=${BACKEND_IMAGE_BUILD_TIMEOUT}s)"
-  _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_BUILD_TIMEOUT" 0 "$build_out_file" \
-    env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
-    DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}" \
-    bash "$BACKEND_IMAGE_BUILD_SCRIPT" "${build_args[@]}" || build_rc=$?
-  out=$(cat "$build_out_file" 2>/dev/null || true)
-  rm -f "$build_out_file"
-  if [ "$build_rc" -eq 124 ]; then
-    echo "ERROR: backend image build timed out after ${BACKEND_IMAGE_BUILD_TIMEOUT}s (${IMAGE_CANDIDATE_TAG})" >&2
-    if [ -n "$out" ]; then
-      printf '%s\n' "$out" | tail -20 >&2
-    fi
-    return 1
-  fi
-  if [ "$build_rc" -ne 0 ]; then
-    echo "ERROR: backend image build failed (exit=${build_rc}):" >&2
-    if [ -n "$out" ]; then
-      printf '%s\n' "$out" | tail -20 >&2
-    fi
-    return 1
-  fi
-  if [ -n "$out" ]; then
-    printf '%s\n' "$out" | tail -5
-  fi
+  return 0
+}
+
+# Verify candidate backend image imports inside a named Compose container, then promote to :latest.
+_verify_and_promote_backend_candidate() {
+  local eff_pre_ff="${PRE_FF:-}" eff_target="" image_ref="${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"
+  local check_out_file="" check_rc=0 check_out=""
+  local candidate_override_file="" import_container_name="" cleanup_rc=0 promote_rc=0 deferred_sig="" actual_latest_id=""
+
+  eff_target=$(git rev-parse HEAD 2>/dev/null || printf '%s' "${TARGET:-}")
   if ! _write_pending_backend_image_state "$eff_pre_ff" "$eff_target" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "$IMAGE_BUILD_STARTED_AT" "checking"; then
     echo "ERROR: failed to update pending backend image state file to checking" >&2
     return 1
@@ -1870,6 +1860,53 @@ _rebuild_backend_image_if_needed() {
   fi
   echo "backend image rebuilt and import check ok (${IMAGE_CANDIDATE_TAG} -> ${image_ref}, rollback=${IMAGE_ROLLBACK_TAG})"
   return 0
+}
+
+_rebuild_backend_image_if_needed() {
+  local prep_rc=0 build_out_file="" build_rc=0 out=""
+  local -a build_args=()
+
+  _prepare_backend_image_rebuild || prep_rc=$?
+  if [ "$prep_rc" -eq 2 ]; then
+    return 0
+  fi
+  if [ "$prep_rc" -ne 0 ]; then
+    return 1
+  fi
+
+  build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-img-build.XXXXXX") || {
+    echo "ERROR: failed to create temp output file for backend image build" >&2
+    return 1
+  }
+  build_args=(--build-only --tag "$IMAGE_CANDIDATE_TAG")
+  if [ -n "$BACKEND_COMPOSE_PROJECT" ]; then
+    build_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
+  fi
+  echo "$(date '+%T') rebuilding backend candidate image ${IMAGE_CANDIDATE_TAG} sequentially via ${BACKEND_IMAGE_BUILD_SCRIPT} (timeout=${BACKEND_IMAGE_BUILD_TIMEOUT}s)"
+  _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_BUILD_TIMEOUT" 0 "$build_out_file" \
+    env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
+    DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}" \
+    bash "$BACKEND_IMAGE_BUILD_SCRIPT" "${build_args[@]}" || build_rc=$?
+  out=$(cat "$build_out_file" 2>/dev/null || true)
+  rm -f "$build_out_file"
+  if [ "$build_rc" -eq 124 ]; then
+    echo "ERROR: backend image build timed out after ${BACKEND_IMAGE_BUILD_TIMEOUT}s (${IMAGE_CANDIDATE_TAG})" >&2
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | tail -20 >&2
+    fi
+    return 1
+  fi
+  if [ "$build_rc" -ne 0 ]; then
+    echo "ERROR: backend image build failed (exit=${build_rc}):" >&2
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | tail -20 >&2
+    fi
+    return 1
+  fi
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | tail -5
+  fi
+  _verify_and_promote_backend_candidate
 }
 
 recreate_edge() {
@@ -8623,26 +8660,6 @@ run_deploy_main() {
       echo "research-host (com.dalton.research-host) is not loaded in launchd; skipping self-test and restart"
     fi
   fi
-  # Rebuild dalton-langalpha-backend:candidate-<TARGET[:12]> sequentially when Python/Dockerfile/chart-render
-  # build inputs changed (or pending image state exists), verify imports, then promote to :latest,
-  # BEFORE frontend/gateway build, migrations, or restarting any service.
-  if ! _rebuild_backend_image_if_needed; then
-    if [ "${IMAGE_PROMOTING_REACHED:-0}" = "1" ]; then
-      echo "ERROR: backend image promotion failed after entering promoting stage: preserving pending image state file" >&2
-      IMAGE_PRE_CONTAINER_FAILURE=0
-    elif [ "${IMAGE_IMPORT_CLEANUP_UNCERTAIN:-0}" = "1" ]; then
-      echo "ERROR: backend image import check container cleanup could not be confirmed (${ACTIVE_IMPORT_CHECK_CONTAINER:-unknown}): preserving pending image state file" >&2
-      IMAGE_PRE_CONTAINER_FAILURE=0
-    else
-      echo "ERROR: backend image rebuild or import check failed: reverting (backend not restarted)" >&2
-      IMAGE_PRE_CONTAINER_FAILURE=1
-    fi
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
-  fi
-  # The build does not install: keep web/node_modules on the lockfile (sync5 changed it).
-  (cd web && pnpm install --frozen-lockfile) >/dev/null 2>&1 || { echo "pnpm install failed: reverting"; revert_deploy; release_deploy_lock || true; exit 1; }
   rel_dir=$(_frontend_releases_dir)
   short_target="${TARGET:0:12}"
   short_target="${short_target:-deploy}"
@@ -8655,36 +8672,160 @@ run_deploy_main() {
     release_deploy_lock || true
     exit 1
   fi
-  local build_out_file=""
-  build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-fe-build.XXXXXX") || {
-    echo "ERROR: failed to create temp output file for frontend build: reverting (backend not restarted)" >&2
-    cleanup_frontend_staging || true
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
-  }
-  ACTIVE_STEP_OUT_FILE="$build_out_file"
-  build_rc=0
-  if _spawn_in_new_pgid "$build_out_file" bash scripts/dalton/build_frontend_prod.sh --require-supabase --out-dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
-    wait "$ACTIVE_STEP_CHILD_PID" || build_rc=$?
-    ACTIVE_STEP_CHILD_PID=""
-    ACTIVE_STEP_PGID=""
+
+  if [ "${LOCAL_BUILD:-0}" = "1" ]; then
+    # Local build fallback (--local-build): rebuild backend image (if inputs changed),
+    # frontend/help bundle, and channel gateway (if changed) directly on this host.
+    if ! _rebuild_backend_image_if_needed; then
+      if [ "${IMAGE_PROMOTING_REACHED:-0}" = "1" ]; then
+        echo "ERROR: backend image promotion failed after entering promoting stage: preserving pending image state file" >&2
+        IMAGE_PRE_CONTAINER_FAILURE=0
+      elif [ "${IMAGE_IMPORT_CLEANUP_UNCERTAIN:-0}" = "1" ]; then
+        echo "ERROR: backend image import check container cleanup could not be confirmed (${ACTIVE_IMPORT_CHECK_CONTAINER:-unknown}): preserving pending image state file" >&2
+        IMAGE_PRE_CONTAINER_FAILURE=0
+      else
+        echo "ERROR: backend image rebuild or import check failed: reverting (backend not restarted)" >&2
+        IMAGE_PRE_CONTAINER_FAILURE=1
+      fi
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+    # The build does not install: keep web/node_modules on the lockfile (sync5 changed it).
+    (cd web && pnpm install --frozen-lockfile) >/dev/null 2>&1 || { echo "pnpm install failed: reverting"; revert_deploy; release_deploy_lock || true; exit 1; }
+    local build_out_file=""
+    build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-fe-build.XXXXXX") || {
+      echo "ERROR: failed to create temp output file for frontend build: reverting (backend not restarted)" >&2
+      cleanup_frontend_staging || true
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    }
+    ACTIVE_STEP_OUT_FILE="$build_out_file"
+    build_rc=0
+    if _spawn_in_new_pgid "$build_out_file" bash scripts/dalton/build_frontend_prod.sh --require-supabase --out-dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
+      wait "$ACTIVE_STEP_CHILD_PID" || build_rc=$?
+      ACTIVE_STEP_CHILD_PID=""
+      ACTIVE_STEP_PGID=""
+    else
+      build_rc=1
+    fi
+    out=$(cat "$build_out_file" 2>/dev/null || true)
+    rm -f "$build_out_file"
+    ACTIVE_STEP_OUT_FILE=""
+    printf '%s\n' "$out" | grep -E "VITE_DALTON_AUTH=|OK:|ERROR|OVER BUDGET" || true
+    # Here-string, not a pipe: under pipefail, grep -q stopping early on a long build log
+    # SIGPIPEs printf and reads as a failed build (2026-11-17, #380 deploy).
+    if [ "$build_rc" -ne 0 ] || ! grep -q "OK: Production bundle" <<<"$out" \
+       || ! _is_servable_frontend_release_dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
+      echo "frontend build failed: cleaning staging and reverting (backend not restarted)"
+      cleanup_frontend_staging || true
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
   else
-    build_rc=1
-  fi
-  out=$(cat "$build_out_file" 2>/dev/null || true)
-  rm -f "$build_out_file"
-  ACTIVE_STEP_OUT_FILE=""
-  printf '%s\n' "$out" | grep -E "VITE_DALTON_AUTH=|OK:|ERROR|OVER BUDGET" || true
-  # Here-string, not a pipe: under pipefail, grep -q stopping early on a long build log
-  # SIGPIPEs printf and reads as a failed build (2026-11-17, #380 deploy).
-  if [ "$build_rc" -ne 0 ] || ! grep -q "OK: Production bundle" <<<"$out" \
-     || ! _is_servable_frontend_release_dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
-    echo "frontend build failed: cleaning staging and reverting (backend not restarted)"
-    cleanup_frontend_staging || true
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
+    # Default path: run needed builds on remote builder via remote_build.sh.
+    # On any failure, abort immediately without touching live services and print the --local-build hint.
+    local prep_rc=0 remote_script="" remote_out_file="" remote_rc=0 remote_out="" eff_target=""
+    local gw_dir="" gw_rel_id=""
+    local -a remote_args=()
+    _prepare_backend_image_rebuild || prep_rc=$?
+    if [ "$prep_rc" -eq 1 ]; then
+      echo "ERROR: backend image rebuild preparation failed: reverting (backend not restarted)" >&2
+      IMAGE_PRE_CONTAINER_FAILURE=1
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+    eff_target=$(git rev-parse HEAD 2>/dev/null || printf '%s' "${TARGET:-}")
+    remote_args=(
+      --commit "$eff_target"
+      --frontend-out-dir "$ACTIVE_FRONTEND_RELEASE_DIR"
+      --frontend-release-id "$NEW_FRONTEND_RELEASE_ID"
+    )
+    if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
+      remote_args+=(--backend-tag "$IMAGE_CANDIDATE_TAG" --skip-import-check)
+      if [ -n "${BACKEND_COMPOSE_PROJECT:-}" ]; then
+        remote_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
+      fi
+    fi
+    if [ "$DEPLOY_GATEWAY" = "1" ]; then
+      gw_dir=$(_gateway_dir)
+      rm -rf "${gw_dir}/.deploy-staging" 2>/dev/null || true
+      GATEWAY_RELEASE_SEQ=$(( ${GATEWAY_RELEASE_SEQ:-0} + 1 ))
+      gw_rel_id="rel-$(date -u +%Y%m%dT%H%M%SZ)-$$-${GATEWAY_RELEASE_SEQ}"
+      ACTIVE_GATEWAY_STAGING_DIR="${gw_dir}/.deploy-releases/${gw_rel_id}"
+      STAGED_GATEWAY_RELEASE_ID="$gw_rel_id"
+      remote_args+=(--gateway-out-dir "$ACTIVE_GATEWAY_STAGING_DIR")
+    fi
+    remote_script=$(_resolve_remote_build_script)
+    if [ ! -f "$remote_script" ]; then
+      echo "ERROR: 远程构建脚本不存在 (${remote_script})，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
+      [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && IMAGE_PRE_CONTAINER_FAILURE=1
+      [ "$DEPLOY_GATEWAY" = "1" ] && GATEWAY_BUILD_FAILED=1
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+    remote_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-remote-build.XXXXXX") || {
+      echo "ERROR: failed to create temp output file for remote build; 可用 --local-build 在本机构建" >&2
+      [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && IMAGE_PRE_CONTAINER_FAILURE=1
+      [ "$DEPLOY_GATEWAY" = "1" ] && GATEWAY_BUILD_FAILED=1
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    }
+    echo "$(date '+%T') running remote build via ${remote_script} (backend_image=${IMAGE_REBUILD_NEEDED:-0}, frontend=1, gateway=${DEPLOY_GATEWAY:-0})"
+    _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_BUILD_TIMEOUT" 0 "$remote_out_file" \
+      env DALTON_REPO_ROOT="$REPO_ROOT" \
+      DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}" \
+      bash "$remote_script" "${remote_args[@]}" || remote_rc=$?
+    remote_out=$(cat "$remote_out_file" 2>/dev/null || true)
+    rm -f "$remote_out_file"
+    if [ "$remote_rc" -ne 0 ]; then
+      if [ "$remote_rc" -eq 124 ]; then
+        echo "ERROR: 远程构建超时 (${BACKEND_IMAGE_BUILD_TIMEOUT}s)，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
+      else
+        echo "ERROR: 远程构建失败 (exit=${remote_rc})，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
+      fi
+      [ -n "$remote_out" ] && printf '%s\n' "$remote_out" | tail -20 >&2
+      [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && IMAGE_PRE_CONTAINER_FAILURE=1
+      [ "$DEPLOY_GATEWAY" = "1" ] && GATEWAY_BUILD_FAILED=1
+      cleanup_frontend_staging || true
+      cleanup_gateway_staging || true
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+    [ -n "$remote_out" ] && printf '%s\n' "$remote_out" | tail -10
+    if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
+      if ! _verify_and_promote_backend_candidate; then
+        if [ "${IMAGE_PROMOTING_REACHED:-0}" = "1" ]; then
+          echo "ERROR: backend image promotion failed after entering promoting stage: preserving pending image state file" >&2
+          IMAGE_PRE_CONTAINER_FAILURE=0
+        elif [ "${IMAGE_IMPORT_CLEANUP_UNCERTAIN:-0}" = "1" ]; then
+          echo "ERROR: backend image import check container cleanup could not be confirmed (${ACTIVE_IMPORT_CHECK_CONTAINER:-unknown}): preserving pending image state file" >&2
+          IMAGE_PRE_CONTAINER_FAILURE=0
+        else
+          echo "ERROR: backend image import check failed after remote build: reverting (backend not restarted)" >&2
+          IMAGE_PRE_CONTAINER_FAILURE=1
+        fi
+        cleanup_frontend_staging || true
+        cleanup_gateway_staging || true
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      fi
+    fi
+    if ! _is_servable_frontend_release_dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
+      echo "ERROR: 远程构建拉回的前端静态包不完整 (${ACTIVE_FRONTEND_RELEASE_DIR})，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
+      cleanup_frontend_staging || true
+      cleanup_gateway_staging || true
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
   fi
   if ! _finalize_frontend_version_manifest "$ACTIVE_FRONTEND_RELEASE_DIR" "$NEW_FRONTEND_RELEASE_ID" 0; then
     echo "ERROR: failed to finalize frontend version.json manifest: reverting (backend not restarted)" >&2
@@ -8710,13 +8851,38 @@ run_deploy_main() {
     fi
   fi
   if [ "$DEPLOY_GATEWAY" = "1" ]; then
-    echo "$(date '+%T') building channel gateway in staging"
-    if ! build_gateway_staging; then
-      GATEWAY_BUILD_FAILED=1
-      echo "gateway build failed (网关未切换，生产目录未改动): cleaning staging and reverting (backend not restarted)"
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
+    if [ "${LOCAL_BUILD:-0}" = "1" ]; then
+      echo "$(date '+%T') building channel gateway in staging"
+      if ! build_gateway_staging; then
+        GATEWAY_BUILD_FAILED=1
+        echo "gateway build failed (网关未切换，生产目录未改动): cleaning staging and reverting (backend not restarted)"
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      fi
+    else
+      local rel_tree="${TARGET_GATEWAY_TREE:-}"
+      if [ -z "$rel_tree" ]; then
+        rel_tree=$(git rev-parse HEAD:integrations/dalton-channel-gateway 2>/dev/null || true)
+      fi
+      if [ -n "$rel_tree" ]; then
+        if ! printf '%s\n' "$rel_tree" > "${ACTIVE_GATEWAY_STAGING_DIR}/.deploy-tree"; then
+          GATEWAY_BUILD_FAILED=1
+          echo "ERROR: failed to write release tree hash to ${ACTIVE_GATEWAY_STAGING_DIR}/.deploy-tree: reverting" >&2
+          cleanup_gateway_staging || true
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+      fi
+      if ! verify_gateway_release_import "$ACTIVE_GATEWAY_STAGING_DIR"; then
+        GATEWAY_BUILD_FAILED=1
+        echo "ERROR: 远程构建拉回的渠道网关产物在本机 Node 导入校验失败，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
+        cleanup_gateway_staging || true
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      fi
     fi
   fi
   # Re-check right before the restart: the backup and build take minutes, and a turn

@@ -486,7 +486,7 @@ DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
 {extra_setup}
-run_deploy_main {args}
+run_deploy_main --local-build {args}
 """
     return subprocess.run(
         ["bash", "-c", script],
@@ -1364,7 +1364,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --local-build --reuse-backup-minutes 60
 """
     proc = subprocess.Popen(
         ["bash", "-c", script],
@@ -1908,7 +1908,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --local-build --reuse-backup-minutes 60
 """
     proc = subprocess.Popen(
         ["bash", "-c", script],

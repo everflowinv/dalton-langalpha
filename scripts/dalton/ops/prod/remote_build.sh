@@ -1,0 +1,693 @@
+#!/usr/bin/env bash
+# Remote build helper for Dalton production deployments (Stage 1: remote build).
+#
+# Builds requested artifacts (backend Docker image, frontend + docs-site release
+# bundle, and/or channel gateway bundle) on a remote Apple Silicon build host for
+# a pinned git commit, transfers compressed artifacts back to the production
+# staging directory via `rsync --partial`, verifies SHA-256 checksums and Docker
+# image ID before/after `docker load`, and runs the offline backend import check.
+#
+# Required environment variables (can also be defined in repo .env; defaults are
+# documented in docs/dalton/OPERATIONS.md and intentionally not hardcoded here):
+#   DALTON_REMOTE_BUILD_HOST     SSH target for the remote builder
+#   DALTON_REMOTE_BUILD_DIR      Working root directory on the remote builder
+#   DALTON_REMOTE_STAGING_DIR    Local staging directory on production external SSD
+#
+# Optional environment variables:
+#   DALTON_REMOTE_BUILD_PLATFORM Expected Docker platform (default: linux/arm64)
+#   DALTON_PYPI_MIRROR           Forwarded to docker_build_backend.sh
+#   INSTALL_FULL_CHROMIUM        Forwarded to docker_build_backend.sh when set
+#   DALTON_ENV_FILE              Production .env path (default: <repo>/.env)
+#   DALTON_REMOTE_BUILD_VITE_WHITELIST
+#                                Whitelist file of public VITE_* / frontend vars
+#   DALTON_REMOTE_RSYNC_RETRIES  rsync retry attempts on disconnect (default: 3)
+#   DALTON_REMOTE_SSH_CONNECT_TIMEOUT
+#                                SSH connect timeout in seconds (default: 15)
+#   DALTON_BACKEND_IMAGE_IMPORT_CHECK_CODE
+#                                Python import check snippet for backend image
+#   DALTON_REMOTE_BUILD_KEEP_STAGING
+#                                Set to 1 to retain local staging archives
+#
+# Usage:
+#   remote_build.sh [--commit <sha>] \
+#     [--backend-tag <image:tag>] [--project-name <name>] [--skip-import-check] \
+#     [--frontend-out-dir <path>] [--frontend-release-id <id>] [--no-require-supabase] \
+#     [--gateway-out-dir <path>]
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${DALTON_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../../../.." && pwd)}"
+ENV_FILE="${DALTON_ENV_FILE:-${REPO_ROOT}/.env}"
+VITE_WHITELIST_FILE="${DALTON_REMOTE_BUILD_VITE_WHITELIST:-${SCRIPT_DIR}/remote_build_vite_whitelist.txt}"
+REMOTE_PLATFORM="${DALTON_REMOTE_BUILD_PLATFORM:-linux/arm64}"
+RSYNC_RETRIES="${DALTON_REMOTE_RSYNC_RETRIES:-3}"
+SSH_CONNECT_TIMEOUT="${DALTON_REMOTE_SSH_CONNECT_TIMEOUT:-15}"
+BACKEND_IMAGE_IMPORT_CHECK_CODE="${DALTON_BACKEND_IMAGE_IMPORT_CHECK_CODE:-import uvloop, uvicorn, src.dalton.crawl_service, src.dalton.crawl_service.__main__, src.dalton.download_ticket, src.server.http_protocol, src.server.app}"
+
+COMMIT_REF="HEAD"
+BACKEND_TAG=""
+PROJECT_NAME="${COMPOSE_PROJECT_NAME:-}"
+SKIP_IMPORT_CHECK=0
+FRONTEND_OUT_DIR=""
+FRONTEND_RELEASE_ID=""
+REQUIRE_SUPABASE=1
+GATEWAY_OUT_DIR=""
+
+usage() {
+  sed -n '2,35p' "${BASH_SOURCE[0]}"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --commit)
+      [ "$#" -ge 2 ] && [ -n "${2:-}" ] || { echo "ERROR: --commit requires a git commit or ref" >&2; exit 2; }
+      COMMIT_REF="$2"
+      shift 2
+      ;;
+    --commit=*)
+      COMMIT_REF="${1#--commit=}"
+      [ -n "$COMMIT_REF" ] || { echo "ERROR: --commit requires a non-empty value" >&2; exit 2; }
+      shift
+      ;;
+    --backend-tag)
+      [ "$#" -ge 2 ] && [ -n "${2:-}" ] || { echo "ERROR: --backend-tag requires an image:tag reference" >&2; exit 2; }
+      BACKEND_TAG="$2"
+      shift 2
+      ;;
+    --backend-tag=*)
+      BACKEND_TAG="${1#--backend-tag=}"
+      [ -n "$BACKEND_TAG" ] || { echo "ERROR: --backend-tag requires a non-empty value" >&2; exit 2; }
+      shift
+      ;;
+    -p|--project-name)
+      [ "$#" -ge 2 ] && [ -n "${2:-}" ] || { echo "ERROR: $1 requires a project name" >&2; exit 2; }
+      PROJECT_NAME="$2"
+      shift 2
+      ;;
+    --project-name=*)
+      PROJECT_NAME="${1#--project-name=}"
+      [ -n "$PROJECT_NAME" ] || { echo "ERROR: --project-name requires a non-empty value" >&2; exit 2; }
+      shift
+      ;;
+    --skip-import-check)
+      SKIP_IMPORT_CHECK=1
+      shift
+      ;;
+    --frontend-out-dir)
+      [ "$#" -ge 2 ] && [ -n "${2:-}" ] || { echo "ERROR: --frontend-out-dir requires a directory path" >&2; exit 2; }
+      FRONTEND_OUT_DIR="$2"
+      shift 2
+      ;;
+    --frontend-out-dir=*)
+      FRONTEND_OUT_DIR="${1#--frontend-out-dir=}"
+      [ -n "$FRONTEND_OUT_DIR" ] || { echo "ERROR: --frontend-out-dir requires a non-empty value" >&2; exit 2; }
+      shift
+      ;;
+    --frontend-release-id)
+      [ "$#" -ge 2 ] && [ -n "${2:-}" ] || { echo "ERROR: --frontend-release-id requires an identifier" >&2; exit 2; }
+      FRONTEND_RELEASE_ID="$2"
+      shift 2
+      ;;
+    --frontend-release-id=*)
+      FRONTEND_RELEASE_ID="${1#--frontend-release-id=}"
+      [ -n "$FRONTEND_RELEASE_ID" ] || { echo "ERROR: --frontend-release-id requires a non-empty value" >&2; exit 2; }
+      shift
+      ;;
+    --no-require-supabase)
+      REQUIRE_SUPABASE=0
+      shift
+      ;;
+    --gateway-out-dir)
+      [ "$#" -ge 2 ] && [ -n "${2:-}" ] || { echo "ERROR: --gateway-out-dir requires a directory path" >&2; exit 2; }
+      GATEWAY_OUT_DIR="$2"
+      shift 2
+      ;;
+    --gateway-out-dir=*)
+      GATEWAY_OUT_DIR="${1#--gateway-out-dir=}"
+      [ -n "$GATEWAY_OUT_DIR" ] || { echo "ERROR: --gateway-out-dir requires a non-empty value" >&2; exit 2; }
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+NEED_BACKEND=0
+NEED_FRONTEND=0
+NEED_GATEWAY=0
+[ -n "$BACKEND_TAG" ] && NEED_BACKEND=1
+[ -n "$FRONTEND_OUT_DIR" ] && NEED_FRONTEND=1
+[ -n "$GATEWAY_OUT_DIR" ] && NEED_GATEWAY=1
+
+if [ "$NEED_BACKEND" -eq 0 ] && [ "$NEED_FRONTEND" -eq 0 ] && [ "$NEED_GATEWAY" -eq 0 ]; then
+  echo "ERROR: specify at least one of --backend-tag, --frontend-out-dir, or --gateway-out-dir" >&2
+  usage >&2
+  exit 2
+fi
+
+_resolve_python() {
+  if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
+    printf '%s' "${REPO_ROOT}/.venv/bin/python"
+  elif command -v python3 >/dev/null 2>&1; then
+    command -v python3
+  else
+    return 1
+  fi
+}
+
+PYTHON_BIN="$(_resolve_python)" || {
+  echo "ERROR: python3 is required by remote_build.sh" >&2
+  exit 1
+}
+
+# Allow non-secret remote build settings to be defined in .env when not already
+# exported in the shell environment (still no hardcoded host/dir defaults).
+_read_dotenv_var() {
+  local key="$1" file="$2"
+  [ -f "$file" ] || return 0
+  "$PYTHON_BIN" -B - "$key" "$file" <<'PY'
+import sys
+key, path = sys.argv[1], sys.argv[2]
+try:
+    from dotenv import dotenv_values
+    val = dotenv_values(path).get(key)
+    if val:
+        sys.stdout.write(val)
+    sys.exit(0)
+except Exception:
+    pass
+
+with open(path, encoding="utf-8") as fh:
+    found = ""
+    for raw in fh:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() != key:
+            continue
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        elif " #" in v:
+            v = v.split(" #", 1)[0].rstrip()
+        found = v
+    if found:
+        sys.stdout.write(found)
+PY
+}
+
+REMOTE_HOST="${DALTON_REMOTE_BUILD_HOST:-$(_read_dotenv_var DALTON_REMOTE_BUILD_HOST "$ENV_FILE")}"
+REMOTE_BUILD_DIR="${DALTON_REMOTE_BUILD_DIR:-$(_read_dotenv_var DALTON_REMOTE_BUILD_DIR "$ENV_FILE")}"
+STAGING_DIR="${DALTON_REMOTE_STAGING_DIR:-$(_read_dotenv_var DALTON_REMOTE_STAGING_DIR "$ENV_FILE")}"
+
+_missing_cfg=()
+[ -n "$REMOTE_HOST" ] || _missing_cfg+=("DALTON_REMOTE_BUILD_HOST")
+[ -n "$REMOTE_BUILD_DIR" ] || _missing_cfg+=("DALTON_REMOTE_BUILD_DIR")
+[ -n "$STAGING_DIR" ] || _missing_cfg+=("DALTON_REMOTE_STAGING_DIR")
+if [ "${#_missing_cfg[@]}" -gt 0 ]; then
+  echo "ERROR: 缺少远程构建环境变量: ${_missing_cfg[*]}（默认值与配置说明见 docs/dalton/OPERATIONS.md；可用 --local-build 在本机构建）" >&2
+  exit 1
+fi
+
+if ! [[ "$RSYNC_RETRIES" =~ ^[1-9][0-9]*$ ]]; then
+  RSYNC_RETRIES=3
+fi
+if ! [[ "$SSH_CONNECT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  SSH_CONNECT_TIMEOUT=15
+fi
+
+TARGET_SHA="$(git -C "$REPO_ROOT" rev-parse --verify "${COMMIT_REF}^{commit}" 2>/dev/null)" || {
+  echo "ERROR: 无法解析目标提交: ${COMMIT_REF}" >&2
+  exit 1
+}
+SHORT_SHA="${TARGET_SHA:0:12}"
+
+if [ "$NEED_FRONTEND" -eq 1 ]; then
+  if [ -e "$FRONTEND_OUT_DIR" ] || [ -L "$FRONTEND_OUT_DIR" ]; then
+    echo "ERROR: --frontend-out-dir 已存在: ${FRONTEND_OUT_DIR}" >&2
+    exit 2
+  fi
+  if [ ! -f "$VITE_WHITELIST_FILE" ]; then
+    echo "ERROR: 缺少前端公开配置白名单文件: ${VITE_WHITELIST_FILE}" >&2
+    exit 1
+  fi
+  if [ -z "$FRONTEND_RELEASE_ID" ]; then
+    FRONTEND_RELEASE_ID="$(basename "$FRONTEND_OUT_DIR")"
+  fi
+fi
+
+if [ "$NEED_GATEWAY" -eq 1 ]; then
+  if [ -e "$GATEWAY_OUT_DIR" ] || [ -L "$GATEWAY_OUT_DIR" ]; then
+    echo "ERROR: --gateway-out-dir 已存在: ${GATEWAY_OUT_DIR}" >&2
+    exit 2
+  fi
+fi
+
+_sha256_file() {
+  local path="$1"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  else
+    "$PYTHON_BIN" -B - "$path" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as fh:
+    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+        h.update(chunk)
+print(h.hexdigest())
+PY
+  fi
+}
+
+_verify_sha256_file() {
+  local target_file="$1" sha_file="$2" expected="" actual=""
+  if [ ! -f "$target_file" ] || [ ! -s "$sha_file" ]; then
+    echo "ERROR: 缺少产物或 SHA-256 校验文件: ${target_file} / ${sha_file}" >&2
+    return 1
+  fi
+  expected="$(awk 'NR==1 {print $1}' "$sha_file" | tr '[:upper:]' '[:lower:]')"
+  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: SHA-256 校验文件格式非法: ${sha_file} (got '${expected}')" >&2
+    return 1
+  fi
+  actual="$(_sha256_file "$target_file" | tr '[:upper:]' '[:lower:]')" || return 1
+  if [ "$actual" != "$expected" ]; then
+    echo "ERROR: SHA-256 校验不一致 (${target_file}): expected=${expected}, actual=${actual}" >&2
+    return 1
+  fi
+  return 0
+}
+
+_extract_whitelisted_env() {
+  local whitelist_file="$1" env_file="$2"
+  "$PYTHON_BIN" -B - "$whitelist_file" "$env_file" <<'PY'
+import os
+import re
+import sys
+
+whitelist_path, env_path = sys.argv[1], sys.argv[2]
+allowed: list[str] = []
+seen: set[str] = set()
+with open(whitelist_path, encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line not in seen:
+            seen.add(line)
+            allowed.append(line)
+
+values: dict[str, str] = {}
+if os.path.isfile(env_path):
+    parsed = None
+    try:
+        from dotenv import dotenv_values
+        parsed = dotenv_values(env_path)
+    except Exception:
+        parsed = None
+
+    if parsed is not None:
+        for k, v in parsed.items():
+            if k in seen and v is not None:
+                values[k] = str(v)
+    else:
+        with open(env_path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k not in seen:
+                    continue
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                elif " #" in v:
+                    v = v.split(" #", 1)[0].rstrip()
+                values[k] = v
+
+for key in allowed:
+    if key not in values:
+        continue
+    val = values[key]
+    if "\n" in val or "\r" in val:
+        print(f"ERROR: whitelisted env var {key} contains newline", file=sys.stderr)
+        sys.exit(1)
+    if "'" not in val:
+        sys.stdout.write(f"{key}='{val}'\n")
+    elif '"' not in val and not re.search(r"[$`\\]", val):
+        sys.stdout.write(f'{key}="{val}"\n')
+    else:
+        print(f"ERROR: whitelisted env var {key} contains unsupported quote characters", file=sys.stderr)
+        sys.exit(1)
+PY
+}
+
+_create_git_bundle_for_commit() {
+  local target_sha="$1" out_bundle="$2" head_sha="" tmp_clone=""
+  head_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+  if [ -n "$head_sha" ] && [ "$head_sha" = "$target_sha" ]; then
+    git -C "$REPO_ROOT" bundle create "$out_bundle" HEAD >/dev/null
+    return $?
+  fi
+  tmp_clone="$(mktemp -d "${TMPDIR:-/tmp}/dalton-bundle-src.XXXXXX")" || return 1
+  if git clone --quiet --local --no-checkout "$REPO_ROOT" "$tmp_clone" \
+     && git -C "$tmp_clone" update-ref refs/heads/remote-build-target "$target_sha" \
+     && git -C "$tmp_clone" bundle create "$out_bundle" refs/heads/remote-build-target >/dev/null; then
+    rm -rf "$tmp_clone"
+    return 0
+  fi
+  rm -rf "$tmp_clone"
+  return 1
+}
+
+_rsync_with_retries() {
+  local src="$1" dst="$2" attempt=1 rc=0
+  local ssh_cmd="ssh -o BatchMode=yes -o ConnectTimeout=${SSH_CONNECT_TIMEOUT} -o ServerAliveInterval=15"
+  while [ "$attempt" -le "$RSYNC_RETRIES" ]; do
+    rc=0
+    rsync -r --partial --inplace --timeout=60 -e "$ssh_cmd" "$src" "$dst" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$attempt" -lt "$RSYNC_RETRIES" ]; then
+      echo "[remote_build] WARN: rsync failed (attempt ${attempt}/${RSYNC_RETRIES}, exit=${rc}); retrying with partial resume..." >&2
+      sleep 2
+    fi
+    attempt=$((attempt + 1))
+  done
+  return "$rc"
+}
+
+SSH_OPTS=(
+  -o BatchMode=yes
+  -o "ConnectTimeout=${SSH_CONNECT_TIMEOUT}"
+  -o ServerAliveInterval=15
+)
+
+RUN_ID="${SHORT_SHA}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+LOCAL_RUN_DIR="${STAGING_DIR}/${RUN_ID}"
+LOCAL_ART_DIR="${LOCAL_RUN_DIR}/artifacts"
+mkdir -p "$LOCAL_ART_DIR"
+
+REMOTE_RUN_ABS=""
+cleanup() {
+  if [ "${DALTON_REMOTE_BUILD_KEEP_STAGING:-0}" != "1" ] && [ -n "${LOCAL_RUN_DIR:-}" ] && [ -d "$LOCAL_RUN_DIR" ]; then
+    rm -rf "$LOCAL_RUN_DIR" 2>/dev/null || true
+  fi
+  if [ -n "${REMOTE_RUN_ABS:-}" ]; then
+    ssh "${SSH_OPTS[@]}" "$REMOTE_HOST" "rm -rf $(printf '%q' "$REMOTE_RUN_ABS")" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+# 1. Pre-check SSH reachability, create remote run directory, and verify Docker platform.
+echo "[remote_build] Pre-checking remote builder ${REMOTE_HOST} (commit=${SHORT_SHA}, backend=${NEED_BACKEND}, frontend=${NEED_FRONTEND}, gateway=${NEED_GATEWAY})"
+PRECHECK_OUT=""
+PRECHECK_RC=0
+PRECHECK_OUT="$(
+  ssh "${SSH_OPTS[@]}" "$REMOTE_HOST" \
+    "BASE=$(printf '%q' "$REMOTE_BUILD_DIR"); case \"\$BASE\" in '~') BASE=\"\$HOME\";; '~/'*) BASE=\"\$HOME/\${BASE#~/}\";; esac; RUN_DIR=\"\$BASE/runs/$(printf '%q' "$RUN_ID")\"; mkdir -p \"\$RUN_DIR/artifacts\" && printf 'REMOTE_RUN_DIR=%s\n' \"\$RUN_DIR\" && if [ '${NEED_BACKEND}' = '1' ]; then printf 'REMOTE_DOCKER_PLATFORM=%s\n' \"\$(docker info --format '{{.OSType}}/{{.Architecture}}')\"; fi" \
+    2>&1
+)" || PRECHECK_RC=$?
+
+if [ "$PRECHECK_RC" -ne 0 ]; then
+  echo "ERROR: 无法连接远程构建机 ${REMOTE_HOST} (exit=${PRECHECK_RC})，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
+  [ -n "$PRECHECK_OUT" ] && printf '%s\n' "$PRECHECK_OUT" | tail -10 >&2
+  exit 1
+fi
+
+REMOTE_RUN_ABS="$(printf '%s\n' "$PRECHECK_OUT" | awk -F= '$1=="REMOTE_RUN_DIR"{print substr($0, index($0,"=")+1); exit}')"
+REMOTE_DOCKER_PLATFORM="$(printf '%s\n' "$PRECHECK_OUT" | awk -F= '$1=="REMOTE_DOCKER_PLATFORM"{print substr($0, index($0,"=")+1); exit}')"
+
+if [ -z "$REMOTE_RUN_ABS" ]; then
+  echo "ERROR: 远程构建机预检未返回工作目录，已中止部署；可用 --local-build 在本机构建" >&2
+  [ -n "$PRECHECK_OUT" ] && printf '%s\n' "$PRECHECK_OUT" | tail -10 >&2
+  exit 1
+fi
+
+if [ "$NEED_BACKEND" -eq 1 ] && [ "$REMOTE_DOCKER_PLATFORM" != "$REMOTE_PLATFORM" ]; then
+  echo "ERROR: 远程构建机 Docker 平台不匹配: expected=${REMOTE_PLATFORM}, actual=${REMOTE_DOCKER_PLATFORM:-unknown}；已中止部署，可用 --local-build 在本机构建" >&2
+  exit 1
+fi
+
+# 2. Sync clean git tree for TARGET_SHA to remote builder via git bundle (no remote git credentials needed).
+BUNDLE_FILE="${LOCAL_RUN_DIR}/repo.bundle"
+echo "[remote_build] Creating git bundle for ${SHORT_SHA}"
+_create_git_bundle_for_commit "$TARGET_SHA" "$BUNDLE_FILE" || {
+  echo "ERROR: 生成目标提交 ${TARGET_SHA} 的 git bundle 失败" >&2
+  exit 1
+}
+
+echo "[remote_build] Uploading git bundle to ${REMOTE_HOST}:${REMOTE_RUN_ABS}/repo.bundle"
+if ! _rsync_with_retries "$BUNDLE_FILE" "${REMOTE_HOST}:${REMOTE_RUN_ABS}/repo.bundle"; then
+  echo "ERROR: 推送代码 bundle 到远程构建机失败，已中止部署；可用 --local-build 在本机构建" >&2
+  exit 1
+fi
+rm -f "$BUNDLE_FILE"
+
+# 3. Extract whitelisted public frontend env vars (if frontend build requested).
+PUBLIC_ENV_FILE="${LOCAL_RUN_DIR}/frontend_public.env"
+: > "$PUBLIC_ENV_FILE"
+chmod 0600 "$PUBLIC_ENV_FILE"
+if [ "$NEED_FRONTEND" -eq 1 ]; then
+  _extract_whitelisted_env "$VITE_WHITELIST_FILE" "$ENV_FILE" > "$PUBLIC_ENV_FILE"
+fi
+
+# 4. Execute remote build on builder host (reusing docker_build_backend.sh & build_frontend_prod.sh).
+PYPI_MIRROR_VAL="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}"
+FULL_CHROMIUM_VAL="${INSTALL_FULL_CHROMIUM:-}"
+
+REMOTE_SCRIPT="$(cat <<EOF
+set -euo pipefail
+RUN_DIR=$(printf '%q' "$REMOTE_RUN_ABS")
+SRC_DIR="\${RUN_DIR}/src"
+ART_DIR="\${RUN_DIR}/artifacts"
+ENV_TMP="\${RUN_DIR}/frontend_public.env"
+trap 'rm -f "\$ENV_TMP"' EXIT
+
+cat > "\$ENV_TMP"
+chmod 0600 "\$ENV_TMP"
+
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "\$1" | awk '{print \$1}'
+  else
+    sha256sum "\$1" | awk '{print \$1}'
+  fi
+}
+
+git clone --quiet --no-checkout "\${RUN_DIR}/repo.bundle" "\$SRC_DIR"
+git -C "\$SRC_DIR" checkout --quiet --detach $(printf '%q' "$TARGET_SHA")
+rm -f "\${RUN_DIR}/repo.bundle"
+
+if [ "\$(git -C "\$SRC_DIR" rev-parse HEAD)" != $(printf '%q' "$TARGET_SHA") ]; then
+  echo "ERROR: remote checkout HEAD mismatch" >&2
+  exit 1
+fi
+if [ -n "\$(git -C "\$SRC_DIR" status --porcelain)" ]; then
+  echo "ERROR: remote checkout tree is unexpectedly dirty" >&2
+  exit 1
+fi
+
+cd "\$SRC_DIR"
+
+if [ '${NEED_BACKEND}' = '1' ]; then
+  BACKEND_TAG=$(printf '%q' "$BACKEND_TAG")
+  PROJECT_NAME=$(printf '%q' "$PROJECT_NAME")
+  EXPECTED_PLATFORM=$(printf '%q' "$REMOTE_PLATFORM")
+  BUILD_ARGS=(--build-only --tag "\$BACKEND_TAG")
+  if [ -n "\$PROJECT_NAME" ]; then
+    BUILD_ARGS+=(--project-name "\$PROJECT_NAME")
+  fi
+  DOCKER_DEFAULT_PLATFORM="\$EXPECTED_PLATFORM" \
+    DALTON_PYPI_MIRROR=$(printf '%q' "$PYPI_MIRROR_VAL") \
+    INSTALL_FULL_CHROMIUM=$(printf '%q' "$FULL_CHROMIUM_VAL") \
+    bash scripts/dalton/docker_build_backend.sh "\${BUILD_ARGS[@]}"
+
+  IMG_PLAT="\$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "\$BACKEND_TAG")"
+  if [ "\$IMG_PLAT" != "\$EXPECTED_PLATFORM" ]; then
+    echo "ERROR: built image platform mismatch: expected=\${EXPECTED_PLATFORM}, actual=\${IMG_PLAT}" >&2
+    exit 1
+  fi
+  IMG_ID="\$(docker image inspect --format '{{.Id}}' "\$BACKEND_TAG")"
+  if [ -z "\$IMG_ID" ]; then
+    echo "ERROR: empty image ID for \${BACKEND_TAG}" >&2
+    exit 1
+  fi
+  printf '%s\n' "\$IMG_ID" > "\${ART_DIR}/backend.image_id"
+  docker save "\$BACKEND_TAG" | zstd -T0 -3 -f -o "\${ART_DIR}/backend.tar.zst"
+  printf '%s  %s\n' "\$(sha256_file "\${ART_DIR}/backend.tar.zst")" "backend.tar.zst" > "\${ART_DIR}/backend.tar.zst.sha256"
+fi
+
+if [ '${NEED_FRONTEND}' = '1' ]; then
+  FE_REL_ID=$(printf '%q' "$FRONTEND_RELEASE_ID")
+  (cd web && pnpm install --frozen-lockfile)
+  FE_ARGS=(--out-dir "web/releases/\${FE_REL_ID}")
+  if [ '${REQUIRE_SUPABASE}' = '1' ]; then
+    FE_ARGS=(--require-supabase "\${FE_ARGS[@]}")
+  fi
+  DALTON_ENV_FILE="\$ENV_TMP" \
+    DALTON_DEPLOY_LOCK_FILE="\${RUN_DIR}/frontend_build.lock" \
+    bash scripts/dalton/build_frontend_prod.sh "\${FE_ARGS[@]}"
+  rm -f "\$ENV_TMP"
+  tar -cf - -C "web/releases/\${FE_REL_ID}" . | zstd -T0 -3 -f -o "\${ART_DIR}/frontend.tar.zst"
+  printf '%s  %s\n' "\$(sha256_file "\${ART_DIR}/frontend.tar.zst")" "frontend.tar.zst" > "\${ART_DIR}/frontend.tar.zst.sha256"
+fi
+
+if [ '${NEED_GATEWAY}' = '1' ]; then
+  GW_SRC="\$SRC_DIR/integrations/dalton-channel-gateway"
+  GW_STAGING="\${RUN_DIR}/gateway-staging"
+  mkdir -p "\$GW_STAGING"
+  for item in package.json pnpm-lock.yaml pnpm-workspace.yaml build.mjs tsconfig.json src; do
+    if [ "\$item" = "pnpm-workspace.yaml" ] && [ ! -e "\${GW_SRC}/\${item}" ]; then
+      printf 'allowBuilds:\n  esbuild: true\n  protobufjs: false\n' > "\${GW_STAGING}/\${item}"
+      continue
+    fi
+    cp -Rp "\${GW_SRC}/\${item}" "\${GW_STAGING}/\${item}"
+  done
+  (cd "\$GW_STAGING" && pnpm install --frozen-lockfile && node build.mjs)
+  if [ ! -f "\${GW_STAGING}/dist/index.mjs" ] || [ ! -d "\${GW_STAGING}/node_modules" ]; then
+    echo "ERROR: remote gateway build missing dist/index.mjs or node_modules/" >&2
+    exit 1
+  fi
+  tar -cf - -C "\$GW_STAGING" . | zstd -T0 -3 -f -o "\${ART_DIR}/gateway.tar.zst"
+  printf '%s  %s\n' "\$(sha256_file "\${ART_DIR}/gateway.tar.zst")" "gateway.tar.zst" > "\${ART_DIR}/gateway.tar.zst.sha256"
+fi
+EOF
+)"
+
+echo "[remote_build] Running remote build on ${REMOTE_HOST} for ${SHORT_SHA}"
+BUILD_RC=0
+ssh "${SSH_OPTS[@]}" "$REMOTE_HOST" "bash -c $(printf '%q' "$REMOTE_SCRIPT")" < "$PUBLIC_ENV_FILE" || BUILD_RC=$?
+rm -f "$PUBLIC_ENV_FILE"
+if [ "$BUILD_RC" -ne 0 ]; then
+  echo "ERROR: 远程构建失败 (host=${REMOTE_HOST}, exit=${BUILD_RC})，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
+  exit 1
+fi
+
+# 5. Pull compressed artifacts and checksums to production staging directory via rsync --partial.
+echo "[remote_build] Pulling artifacts via rsync --partial to ${LOCAL_ART_DIR}"
+if ! _rsync_with_retries "${REMOTE_HOST}:${REMOTE_RUN_ABS}/artifacts/" "${LOCAL_ART_DIR}/"; then
+  echo "ERROR: 从远程构建机拉取产物失败，已中止部署（线上服务未改动）；可用 --local-build 在本机构建" >&2
+  exit 1
+fi
+
+# 6. Verify checksums, load backend image & verify image ID, run import check, extract frontend/gateway.
+if [ "$NEED_BACKEND" -eq 1 ]; then
+  BACKEND_ARCHIVE="${LOCAL_ART_DIR}/backend.tar.zst"
+  BACKEND_SHA_FILE="${LOCAL_ART_DIR}/backend.tar.zst.sha256"
+  BACKEND_ID_FILE="${LOCAL_ART_DIR}/backend.image_id"
+
+  echo "[remote_build] Verifying SHA-256 for ${BACKEND_ARCHIVE}"
+  if ! _verify_sha256_file "$BACKEND_ARCHIVE" "$BACKEND_SHA_FILE"; then
+    echo "ERROR: 后端镜像归档校验不一致，拒绝执行 docker load；已中止部署，可用 --local-build 在本机构建" >&2
+    exit 1
+  fi
+
+  if [ ! -s "$BACKEND_ID_FILE" ]; then
+    echo "ERROR: 缺少镜像 ID 文件 ${BACKEND_ID_FILE}，拒绝执行 docker load；可用 --local-build 在本机构建" >&2
+    exit 1
+  fi
+  EXPECTED_IMAGE_ID="$(tr -d '[:space:]' < "$BACKEND_ID_FILE")"
+  if ! [[ "$EXPECTED_IMAGE_ID" =~ ^sha256:[0-9a-fA-F]{12,}$ ]]; then
+    echo "ERROR: 镜像 ID 格式非法 (${EXPECTED_IMAGE_ID})，拒绝执行 docker load；可用 --local-build 在本机构建" >&2
+    exit 1
+  fi
+
+  echo "[remote_build] Loading backend image ${BACKEND_TAG} via zstd -dc | docker load"
+  zstd -dc "$BACKEND_ARCHIVE" | docker load
+
+  ACTUAL_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$BACKEND_TAG" 2>/dev/null | tr -d '[:space:]')" || ACTUAL_IMAGE_ID=""
+  if [ "$ACTUAL_IMAGE_ID" != "$EXPECTED_IMAGE_ID" ]; then
+    echo "ERROR: 加载后的后端镜像 ID 不一致 (${BACKEND_TAG}): expected=${EXPECTED_IMAGE_ID}, actual=${ACTUAL_IMAGE_ID:-missing}；已中止部署，可用 --local-build 在本机构建" >&2
+    exit 1
+  fi
+  echo "[remote_build] Backend image verified: ${BACKEND_TAG} (${ACTUAL_IMAGE_ID})"
+
+  if [ "$SKIP_IMPORT_CHECK" -eq 0 ]; then
+    echo "[remote_build] Running offline Python import check inside ${BACKEND_TAG}"
+    docker run --rm --entrypoint "" -e PYTHONPATH=/app/src "$BACKEND_TAG" \
+      /app/.venv/bin/python -B -c "$BACKEND_IMAGE_IMPORT_CHECK_CODE"
+    echo "[remote_build] Backend image import check ok"
+  fi
+fi
+
+if [ "$NEED_FRONTEND" -eq 1 ]; then
+  FE_ARCHIVE="${LOCAL_ART_DIR}/frontend.tar.zst"
+  FE_SHA_FILE="${LOCAL_ART_DIR}/frontend.tar.zst.sha256"
+
+  echo "[remote_build] Verifying SHA-256 for ${FE_ARCHIVE}"
+  if ! _verify_sha256_file "$FE_ARCHIVE" "$FE_SHA_FILE"; then
+    echo "ERROR: 前端静态包校验不一致，已中止部署；可用 --local-build 在本机构建" >&2
+    exit 1
+  fi
+
+  mkdir -p "$(dirname "$FRONTEND_OUT_DIR")"
+  if ! mkdir "$FRONTEND_OUT_DIR"; then
+    echo "ERROR: 创建前端输出目录失败: ${FRONTEND_OUT_DIR}" >&2
+    exit 1
+  fi
+  if ! zstd -dc "$FE_ARCHIVE" | tar -xf - -C "$FRONTEND_OUT_DIR"; then
+    rm -rf "$FRONTEND_OUT_DIR" 2>/dev/null || true
+    echo "ERROR: 解压前端静态包失败: ${FRONTEND_OUT_DIR}" >&2
+    exit 1
+  fi
+  if [ ! -s "${FRONTEND_OUT_DIR}/index.html" ] || [ ! -s "${FRONTEND_OUT_DIR}/version.json" ] \
+     || [ ! -d "${FRONTEND_OUT_DIR}/assets" ] || [ ! -s "${FRONTEND_OUT_DIR}/help/index.html" ]; then
+    rm -rf "$FRONTEND_OUT_DIR" 2>/dev/null || true
+    echo "ERROR: 前端静态包缺少必要产物 (index.html/version.json/assets/help/index.html)" >&2
+    exit 1
+  fi
+  echo "[remote_build] OK: Production bundle synced to ${FRONTEND_OUT_DIR}"
+fi
+
+if [ "$NEED_GATEWAY" -eq 1 ]; then
+  GW_ARCHIVE="${LOCAL_ART_DIR}/gateway.tar.zst"
+  GW_SHA_FILE="${LOCAL_ART_DIR}/gateway.tar.zst.sha256"
+
+  echo "[remote_build] Verifying SHA-256 for ${GW_ARCHIVE}"
+  if ! _verify_sha256_file "$GW_ARCHIVE" "$GW_SHA_FILE"; then
+    echo "ERROR: 渠道网关产物校验不一致，已中止部署；可用 --local-build 在本机构建" >&2
+    exit 1
+  fi
+
+  mkdir -p "$(dirname "$GATEWAY_OUT_DIR")"
+  if ! mkdir "$GATEWAY_OUT_DIR"; then
+    echo "ERROR: 创建渠道网关输出目录失败: ${GATEWAY_OUT_DIR}" >&2
+    exit 1
+  fi
+  if ! zstd -dc "$GW_ARCHIVE" | tar -xf - -C "$GATEWAY_OUT_DIR"; then
+    rm -rf "$GATEWAY_OUT_DIR" 2>/dev/null || true
+    echo "ERROR: 解压渠道网关产物失败: ${GATEWAY_OUT_DIR}" >&2
+    exit 1
+  fi
+  if [ ! -f "${GATEWAY_OUT_DIR}/dist/index.mjs" ] || [ ! -d "${GATEWAY_OUT_DIR}/node_modules" ]; then
+    rm -rf "$GATEWAY_OUT_DIR" 2>/dev/null || true
+    echo "ERROR: 渠道网关产物缺少 dist/index.mjs 或 node_modules/" >&2
+    exit 1
+  fi
+  echo "[remote_build] OK: Gateway bundle synced to ${GATEWAY_OUT_DIR}"
+fi
+
+echo "[remote_build] Remote build completed for ${SHORT_SHA}"

@@ -55,6 +55,8 @@ DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh 
 
 ```bash
 bash scripts/dalton/ops/prod/deploy_main.sh
+# 远程构建机不可用时，显式退回生产机本机构建：
+bash scripts/dalton/ops/prod/deploy_main.sh --local-build
 # 变更了 docker-compose*.yml 容器配置（如 mem_limit、环境变量注入或挂载）时：
 bash scripts/dalton/ops/prod/deploy_main.sh --recreate
 # 同步更新研究宿主（com.dalton.research-host）与研究数据桥（com.dalton.researchdata-bridge）时：
@@ -64,6 +66,21 @@ bash scripts/dalton/ops/prod/deploy_main.sh --expect-migration d044
 # 当数据库双链版本与目标提交一致时，复用 N 分钟内的成功备份以跳过重新 dump：
 bash scripts/dalton/ops/prod/deploy_main.sh --reuse-backup-minutes 60
 ```
+
+- **远程构建（默认）与 `--local-build` 后备**：`deploy_main.sh` 默认调用 `scripts/dalton/ops/prod/remote_build.sh` 在远程 Apple Silicon 构建机上按目标提交构建所需产物（后端镜像仅在依赖/Dockerfile/chart-render 输入变更时构建，前端与帮助站每次构建，渠道网关仅在目录变更或传 `--gateway` 时构建）。远程构建只发送 `scripts/dalton/ops/prod/remote_build_vite_whitelist.txt` 白名单里的公开 `VITE_*` 配置，生产密钥留在生产机；产物经 `zstd` 压缩与 `rsync --partial` 拉回外置盘暂存目录，核对 SHA-256 与镜像 ID 后 `docker load` 并做离线导入检查。远程构建机不可达或构建/校验失败时立即中止部署（线上不动），确认生产机内存充裕后可显式加 `--local-build` 走本机构建。
+  - **环境变量（脚本不写死主机与目录，可在 shell 或 `.env` 中配置）**：
+    - `DALTON_REMOTE_BUILD_HOST`：远程构建机 SSH 目标（推荐默认示例：`everflow-builder` 或 Tailscale SSH 主机名）
+    - `DALTON_REMOTE_BUILD_DIR`：远程构建机工作目录（推荐默认：`~/dalton-remote-build`）
+    - `DALTON_REMOTE_STAGING_DIR`：生产机外置盘暂存目录（推荐默认：`/Volumes/EveSSD/Dalton/staging`）
+    - 可选：`DALTON_REMOTE_BUILD_PLATFORM`（默认 `linux/arm64`）、`DALTON_PYPI_MIRROR`（同 `docker_build_backend.sh`）、`INSTALL_FULL_CHROMIUM=true`（`Dockerfile.dalton` 默认仅装 `--only-shell` 无头浏览器，需装完整 Chromium 时设置）
+  - **单独调用远程构建示例**：
+    ```bash
+    DALTON_REMOTE_BUILD_HOST=everflow-builder \
+    DALTON_REMOTE_BUILD_DIR=~/dalton-remote-build \
+    DALTON_REMOTE_STAGING_DIR=/Volumes/EveSSD/Dalton/staging \
+    bash scripts/dalton/ops/prod/remote_build.sh \
+      --commit HEAD --backend-tag dalton-langalpha-backend:candidate-test
+    ```
 
 - **发布流程**：脚本先在检出外的固定锁文件（默认 `~/Library/Logs/Dalton/deploy_main.lock`，可用 `DALTON_DEPLOY_LOCK_FILE` 覆盖）上获取排他 `flock`（并发启动的第二个部署会直接提示退出，父子接续全程共享同一把锁），核查是否存在未解决的 `deploy_pending_image.state`，再在触动任何服务、备份或 Git 前通过 Python dotenv 解析器校验生产 `.env` 语法（仅校验格式并在出错时报出行号，不执行 `source`、不打印变量值）；随后调用 `wait_backend_idle.sh` 连续两次确认后端空闲，按单次 10 秒超时（`perl` 进程超时与 PostgreSQL `statement_timeout`）读取并记录当前数据库两条 Alembic 迁移链版本（`alembic_version_dalton` 与 `alembic_version`；读取失败或超时时按有迁移处理并继续流程）。接着只执行一次 `git fetch origin` 并锁定目标提交 `TARGET=origin/dalton/main`，依次完成三项预检：（1）校验当前检出 `HEAD` 是 `TARGET` 的祖先（存在本地额外或分叉提交时直接报错退出）；（2）用 `git status --porcelain --untracked-files=all --ignored -- migrations/versions src/dalton/migrations/versions` 检查两条迁移目录保持干净（只排除 `__pycache__/` 与 `*.pyc`，存在未跟踪、被忽略、已修改或已暂存文件时列出文件并退出，先清理或提交后再部署）；（3）按 Alembic 规则（`versions` 目录下所有 `*.py`，排除 `__init__.py`）直接从 `TARGET` 的 Git 树解析 Dalton 与上游两条迁移链的唯一 head，校验每个迁移文件都显式赋值 `revision` 与 `down_revision`、全部父修订存在且从唯一 head 可遍历整条迁移链（发现缺字段、缺父修订、环或多余 head 时直接报错退出）。随后把部署前读取的数据库双链版本与 `TARGET` 的双链 head 比对：传入 `--reuse-backup-minutes N`、双链版本全部一致且 `dalton-pg-backup.log` 末行为 N 分钟内 ` ok ` 记录时复用已有备份；其余情况触发 `com.dalton.pg-backup` 完成一次新备份并核对备份日志。备份完成后记录 `PRE_FF`，快进到锁定的 `TARGET` 并断言 `HEAD` 等于 `TARGET`。
   - **快进后协议握手与新版接续**：快进完成后，脚本对比当前执行中的脚本与目标提交里的 `scripts/dalton/ops/prod/deploy_main.sh` 和 `wait_backend_idle.sh`。任一文件有更新时，将新版脚本复制到新的临时目录并依次完成三项握手校验：（1）`bash -n` 语法检查；（2）调用新版 `--resume-protocol` 核对协议版本（当前为 `2`）一致；（3）写入包含协议版本、`PRE_FF`、`TARGET`、双链版本、备份结果与网关预检状态的临时状态文件，再调用新版 `--validate-resume <state-file> -- <原参数>` 核对状态格式与原参数全部兼容。任一握手项通过后，携带成对的 `DALTON_DEPLOY_REEXECED=<TARGET>` 与 `DALTON_DEPLOY_STATE_FILE`、沿用原排他锁文件描述符启动新版脚本，从快进之后直接继续，跳过重复备份与快进；握手未通过时停止并输出手工复位指引（保留服务与前端原样，不启动新版脚本）。`DALTON_DEPLOY_REEXECED` 与 `DALTON_DEPLOY_STATE_FILE` 必须成对出现，单独传入时脚本立即拒绝运行。

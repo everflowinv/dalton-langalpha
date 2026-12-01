@@ -421,7 +421,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{wait_idle}"
-run_deploy_main
+run_deploy_main --local-build
 """
     res = subprocess.run(
         ["bash", "-c", script],
@@ -1025,7 +1025,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{wait_idle}"
-run_deploy_main
+run_deploy_main --local-build
 """
     res = subprocess.run(
         ["bash", "-c", script],
@@ -1150,7 +1150,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{wait_idle}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --local-build --reuse-backup-minutes 60
 """
     res = subprocess.run(
         ["bash", "-c", script],

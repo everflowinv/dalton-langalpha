@@ -692,7 +692,7 @@ def _run_deploy(
     args: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     repo = Path(ctx["repo"])
-    cmd = ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), *(args or [])]
+    cmd = ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), "--local-build", *(args or [])]
     return subprocess.run(cmd, env=_deploy_env_dict(ctx, tmp_path, extra_env), capture_output=True, text=True, check=False)
 
 
@@ -1040,7 +1040,7 @@ def _run_and_interrupt_at_marker(
 ) -> subprocess.CompletedProcess[str]:
     repo = Path(ctx["repo"])
     proc = subprocess.Popen(
-        ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh")],
+        ["bash", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), "--local-build"],
         env=_deploy_env_dict(ctx, case_dir),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
