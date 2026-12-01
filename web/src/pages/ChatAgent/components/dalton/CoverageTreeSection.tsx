@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
-import { Building2, ChevronRight, Folder, Layers } from 'lucide-react';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { Building2, ChevronRight, ChevronsDown, Folder, Layers } from 'lucide-react';
+import { useAllWorkspaces } from '@/hooks/useAllWorkspaces';
+import { useLocale } from '@/hooks/useLocale';
 import {
   coverageNoEntryReason,
   splitCoverageUnits,
@@ -9,7 +12,203 @@ import {
   type CoverageUnitEntry,
   type SectorMember,
 } from '@/lib/dalton/coverage';
+import { queryKeys } from '@/lib/queryKeys';
+import type { WorkspacesResponse } from '@/types/api';
+import type { SharedWorkspaceList } from '@/types/sharedWorkspaces';
+import { ChoiceGroup, DisplayOptionsPopover } from '../DisplayOptionsPopover';
+import { useLoadMoreFocus } from '../loadMoreFocus';
+import {
+  setNavPrefs,
+  useNavPrefs,
+  type DisplayLimit,
+  type NavOrderBy,
+} from '../../utils/navPrefs';
+import type { TeamWorkspacesResponse } from './TeamSharing';
 import './coverageTree.css';
+
+const SECTION_ORDER_CHOICES: readonly NavOrderBy[] = ['activity', 'name', 'custom'];
+const SECTION_LIMIT_CHOICES: readonly DisplayLimit[] = [5, 10, 'all'];
+const EMPTY_ACTIVITY_MAP: ReadonlyMap<string, number> = new Map();
+
+function parseActivityMs(ts: string | null | undefined): number | null {
+  if (!ts) return null;
+  const ms = Date.parse(ts);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function recordWorkspaceActivity(
+  map: Map<string, number>,
+  workspaceId: string | null | undefined,
+  ts: string | null | undefined,
+): void {
+  if (!workspaceId) return;
+  const ms = parseActivityMs(ts);
+  if (ms === null) return;
+  const prev = map.get(workspaceId);
+  if (prev === undefined || ms > prev) map.set(workspaceId, ms);
+}
+
+function readWorkspaceActivityMap(
+  queryClient: QueryClient,
+  allWorkspaces?: WorkspacesResponse,
+): ReadonlyMap<string, number> {
+  const map = new Map<string, number>();
+
+  for (const ws of allWorkspaces?.workspaces ?? []) {
+    recordWorkspaceActivity(map, ws.workspace_id, ws.last_activity_at ?? ws.updated_at ?? ws.created_at);
+  }
+
+  for (const [, data] of queryClient.getQueriesData<WorkspacesResponse>({
+    queryKey: queryKeys.workspaces.lists(),
+  })) {
+    for (const ws of data?.workspaces ?? []) {
+      recordWorkspaceActivity(map, ws.workspace_id, ws.last_activity_at ?? ws.updated_at ?? ws.created_at);
+    }
+  }
+
+  const team = queryClient.getQueryData<TeamWorkspacesResponse>(queryKeys.workspaces.team());
+  for (const member of team?.members ?? []) {
+    for (const ws of member.workspaces ?? []) {
+      recordWorkspaceActivity(map, ws.workspace_id, ws.last_activity_at ?? ws.updated_at ?? ws.created_at);
+    }
+  }
+
+  const shared = queryClient.getQueryData<SharedWorkspaceList>(queryKeys.sharedWorkspaces.list());
+  for (const entry of shared?.workspaces ?? []) {
+    const ws = entry.workspace;
+    recordWorkspaceActivity(map, ws.workspace_id, ws.last_activity_at ?? ws.updated_at ?? ws.created_at);
+  }
+
+  return map;
+}
+
+function activityMapsEqual(a: ReadonlyMap<string, number>, b: ReadonlyMap<string, number>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
+}
+
+function isWorkspaceActivityQueryKey(queryKey: readonly unknown[]): boolean {
+  return (
+    (queryKey[0] === 'workspaces' && (queryKey[1] === 'list' || queryKey[1] === 'team')) ||
+    (queryKey[0] === 'sharedWorkspaces' && queryKey[1] === 'list')
+  );
+}
+
+/**
+ * Resolves workspace activity timestamps for activity sorting. When enabled,
+ * fetches the full personal workspace list via `useAllWorkspaces` (without
+ * changing the sidebar's own workspace pagination) and merges cached team /
+ * shared workspace entries.
+ */
+function useWorkspaceActivityMap(enabled: boolean): ReadonlyMap<string, number> {
+  const queryClient = useQueryClient();
+  const { data: allWorkspaces } = useAllWorkspaces({
+    sortBy: 'activity',
+    includeHome: true,
+    enabled,
+  });
+  const [activityMap, setActivityMap] = useState<ReadonlyMap<string, number>>(() =>
+    enabled ? readWorkspaceActivityMap(queryClient, allWorkspaces) : EMPTY_ACTIVITY_MAP,
+  );
+
+  useEffect(() => {
+    if (!enabled) return;
+    const sync = () => {
+      const next = readWorkspaceActivityMap(queryClient, allWorkspaces);
+      setActivityMap((prev) => (activityMapsEqual(prev, next) ? prev : next));
+    };
+    sync();
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (isWorkspaceActivityQueryKey(event.query.queryKey)) {
+        sync();
+      }
+    });
+  }, [queryClient, enabled, allWorkspaces]);
+
+  return enabled ? activityMap : EMPTY_ACTIVITY_MAP;
+}
+
+function unitLabel(unit: CoverageUnitEntry): string {
+  return unit.display_name ?? unit.slug ?? unit.unit_id;
+}
+
+function memberLabel(member: SectorMember): string {
+  return member.name ?? member.ticker ?? member.member_id ?? '';
+}
+
+function compareActivityMs(aMs: number, bMs: number): number {
+  if (aMs !== bMs) return bMs > aMs ? 1 : -1;
+  return 0;
+}
+
+function sectorActivityMs(sector: CoverageUnitEntry, activityMap: ReadonlyMap<string, number>): number {
+  let maxMs = sector.workspace_id ? (activityMap.get(sector.workspace_id) ?? -Infinity) : -Infinity;
+  for (const m of sector.members ?? []) {
+    if (!m.workspace_id) continue;
+    const ms = activityMap.get(m.workspace_id);
+    if (ms !== undefined && ms > maxMs) maxMs = ms;
+  }
+  return maxMs;
+}
+
+function sortMembers(
+  members: SectorMember[],
+  orderBy: NavOrderBy,
+  locale: string,
+  activityMap: ReadonlyMap<string, number>,
+): SectorMember[] {
+  if (orderBy === 'custom' || members.length <= 1) return members;
+  if (orderBy === 'name') {
+    return [...members].sort((a, b) => memberLabel(a).localeCompare(memberLabel(b), locale));
+  }
+  return [...members].sort((a, b) => {
+    const aMs = a.workspace_id ? (activityMap.get(a.workspace_id) ?? -Infinity) : -Infinity;
+    const bMs = b.workspace_id ? (activityMap.get(b.workspace_id) ?? -Infinity) : -Infinity;
+    return compareActivityMs(aMs, bMs);
+  });
+}
+
+function sortSectors(
+  sectors: CoverageUnitEntry[],
+  orderBy: NavOrderBy,
+  locale: string,
+  activityMap: ReadonlyMap<string, number>,
+): CoverageUnitEntry[] {
+  if (orderBy === 'custom') return sectors;
+  const sorted =
+    sectors.length <= 1
+      ? sectors
+      : orderBy === 'name'
+        ? [...sectors].sort((a, b) => unitLabel(a).localeCompare(unitLabel(b), locale))
+        : [...sectors].sort((a, b) =>
+            compareActivityMs(sectorActivityMs(a, activityMap), sectorActivityMs(b, activityMap)),
+          );
+  return sorted.map((sector) =>
+    sector.members && sector.members.length > 1
+      ? { ...sector, members: sortMembers(sector.members, orderBy, locale, activityMap) }
+      : sector,
+  );
+}
+
+function sortStandaloneCompanies(
+  companies: CoverageUnitEntry[],
+  orderBy: NavOrderBy,
+  locale: string,
+  activityMap: ReadonlyMap<string, number>,
+): CoverageUnitEntry[] {
+  if (orderBy === 'custom' || companies.length <= 1) return companies;
+  if (orderBy === 'name') {
+    return [...companies].sort((a, b) => unitLabel(a).localeCompare(unitLabel(b), locale));
+  }
+  return [...companies].sort((a, b) => {
+    const aMs = a.workspace_id ? (activityMap.get(a.workspace_id) ?? -Infinity) : -Infinity;
+    const bMs = b.workspace_id ? (activityMap.get(b.workspace_id) ?? -Infinity) : -Infinity;
+    return compareActivityMs(aMs, bMs);
+  });
+}
 
 /** Enter / Space activate a clickable row, as the workspace rows' handle does. */
 function rowKeyDown(activate: () => void) {
@@ -69,10 +268,14 @@ export function CoverageTreeSection({
   onNavigate?: () => void;
 }): React.ReactElement | null {
   const { t } = useTranslation();
+  const locale = useLocale();
   const navigate = useNavigate();
   const { data, isError } = useDaltonCoverageUnits();
+  const { coverageLimit, coverageOrderBy, standaloneLimit, standaloneOrderBy } = useNavPrefs();
   const [sectionExpanded, setSectionExpanded] = useState(() => !readSectionCollapsed());
   const [expandedSectors, setExpandedSectors] = useState<Set<string>>(() => new Set());
+  const [showAllSectors, setShowAllSectors] = useState(false);
+  const [showAllStandalone, setShowAllStandalone] = useState(false);
 
   // 只列本人可读的单元；成员公司判定也基于过滤后的行业集合。
   const split = useMemo(
@@ -80,6 +283,59 @@ export function CoverageTreeSection({
       ? splitCoverageUnits(data.units.filter((u) => u.readable))
       : null),
     [data, isError],
+  );
+
+  const needsActivity =
+    Boolean(split) &&
+    ((coverageOrderBy === 'activity' && split!.sectors.length > 0) ||
+      (standaloneOrderBy === 'activity' && split!.standaloneCompanies.length > 0));
+  const activityMap = useWorkspaceActivityMap(needsActivity);
+
+  const sortedSectors = useMemo(
+    () => (split ? sortSectors(split.sectors, coverageOrderBy, locale, activityMap) : []),
+    [split, coverageOrderBy, locale, activityMap],
+  );
+
+  const sortedStandalone = useMemo(
+    () => (split ? sortStandaloneCompanies(split.standaloneCompanies, standaloneOrderBy, locale, activityMap) : []),
+    [split, standaloneOrderBy, locale, activityMap],
+  );
+
+  const visibleSectors = useMemo(
+    () => (showAllSectors || coverageLimit === 'all' ? sortedSectors : sortedSectors.slice(0, coverageLimit)),
+    [showAllSectors, coverageLimit, sortedSectors],
+  );
+  const hasMoreSectors =
+    !showAllSectors && coverageLimit !== 'all' && sortedSectors.length > coverageLimit;
+  const visibleStandalone = useMemo(
+    () => (showAllStandalone || standaloneLimit === 'all' ? sortedStandalone : sortedStandalone.slice(0, standaloneLimit)),
+    [showAllStandalone, standaloneLimit, sortedStandalone],
+  );
+  const hasMoreStandalone =
+    !showAllStandalone && standaloneLimit !== 'all' && sortedStandalone.length > standaloneLimit;
+
+  const focusableSectorIds = useMemo(
+    () =>
+      visibleSectors
+        .filter((sector) => (!!sector.workspace_id && sector.readable) || (sector.members?.length ?? 0) > 0)
+        .map((sector) => sector.unit_id),
+    [visibleSectors],
+  );
+  const focusableStandaloneIds = useMemo(
+    () =>
+      visibleStandalone
+        .filter((unit) => !!unit.workspace_id && unit.readable)
+        .map((unit) => unit.unit_id),
+    [visibleStandalone],
+  );
+
+  const pressMoreSectors = useLoadMoreFocus(focusableSectorIds, hasMoreSectors, (scope, id) =>
+    scope.querySelector(id ? `[data-testid="coverage-tree-sector-${id}"]` : '[data-testid="coverage-tree-show-more"]'),
+  );
+  const pressMoreStandalone = useLoadMoreFocus(focusableStandaloneIds, hasMoreStandalone, (scope, id) =>
+    scope.querySelector(
+      id ? `[data-testid="coverage-tree-standalone-${id}"]` : '[data-testid="coverage-standalone-show-more"]',
+    ),
   );
 
   const toggleSection = useCallback(() => {
@@ -131,6 +387,8 @@ export function CoverageTreeSection({
   if (!split || (split.sectors.length === 0 && split.standaloneCompanies.length === 0)) return null;
 
   const unclassifiedCount = data.unclassified?.length ?? 0;
+  const formatOrderChoice = (c: NavOrderBy) =>
+    c === 'activity' ? t('workspace.activity') : c === 'name' ? t('common.name') : t('workspace.custom');
   const enterWorkspace = (wsId: string) => {
     navigate(`/chat/${wsId}`);
     onNavigate?.();
@@ -139,7 +397,7 @@ export function CoverageTreeSection({
   return (
     <div className="shrink-0" data-testid="coverage-tree-section">
       {/* 与"工作区"区块同款标题：sidebar-section-header 自带上下间距，
-          折叠按钮是 actions 区的同款 action 按钮（hover 才显示）。 */}
+          显示选项与折叠按钮都在 actions 区（hover 才显示）。 */}
       <div className="sidebar-section-header">
         <button
           type="button"
@@ -150,7 +408,30 @@ export function CoverageTreeSection({
         >
           {t('dalton.coverage.treeTitle')}
         </button>
-        <div className="sidebar-section-actions">
+        <div className="sidebar-section-actions coverage-section-actions">
+          <DisplayOptionsPopover
+            triggerTestId="coverage-display-options-trigger"
+            contentTestId="coverage-display-options-popover"
+            ariaLabel={t('nav.sectionDisplayOptions', { section: t('dalton.coverage.treeTitle') })}
+          >
+            <ChoiceGroup
+              label={t('nav.orderBy')}
+              choices={SECTION_ORDER_CHOICES}
+              value={coverageOrderBy}
+              format={formatOrderChoice}
+              onSelect={(c) => setNavPrefs({ coverageOrderBy: c })}
+            />
+            <ChoiceGroup
+              label={t('nav.itemsShown')}
+              choices={SECTION_LIMIT_CHOICES}
+              value={coverageLimit}
+              format={(c) => (c === 'all' ? t('nav.all') : String(c))}
+              onSelect={(c) => {
+                setNavPrefs({ coverageLimit: c });
+                setShowAllSectors(false);
+              }}
+            />
+          </DisplayOptionsPopover>
           <button
             type="button"
             className="nav-panel-dismiss-btn sidebar-section-action-btn tap-target"
@@ -168,7 +449,7 @@ export function CoverageTreeSection({
 
       {sectionExpanded && (
         <div className="flex flex-col py-2" data-testid="coverage-tree-body">
-          {split.sectors.map((sector) => (
+          {visibleSectors.map((sector) => (
             <SectorRow
               key={sector.unit_id}
               sector={sector}
@@ -178,20 +459,63 @@ export function CoverageTreeSection({
               onEnterWorkspace={enterWorkspace}
             />
           ))}
+          {hasMoreSectors && (
+            <button
+              type="button"
+              className="nav-panel-row"
+              style={{ paddingLeft: 10, justifyContent: 'center' }}
+              data-testid="coverage-tree-show-more"
+              onClick={(e) => {
+                pressMoreSectors(e.currentTarget.parentElement);
+                setShowAllSectors(true);
+              }}
+            >
+              <ChevronsDown className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--color-text-tertiary)' }} />
+              <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+                {t('nav.showMore')}
+              </span>
+            </button>
+          )}
 
-          {split.standaloneCompanies.length > 0 && (
+          {sortedStandalone.length > 0 && (
             <div data-testid="coverage-tree-standalone-group">
               {/* 分组标签：区块标题同款 class（sidebar-section-header 自带
-                  间距），不可点、不变色（pointer-events-none 不触发 hover）。 */}
+                  间距），标题本身不可点、不变色（pointer-events-none），
+                  鼠标经过整行标题栏时右侧浮现"显示选项"按钮。 */}
               <div className="sidebar-section-header">
                 <div className="sidebar-section-title pointer-events-none">
                   {t('dalton.coverage.tabCompanies')}
                 </div>
+                <div className="sidebar-section-actions">
+                  <DisplayOptionsPopover
+                    triggerTestId="standalone-display-options-trigger"
+                    contentTestId="standalone-display-options-popover"
+                    ariaLabel={t('nav.sectionDisplayOptions', { section: t('dalton.coverage.tabCompanies') })}
+                  >
+                    <ChoiceGroup
+                      label={t('nav.orderBy')}
+                      choices={SECTION_ORDER_CHOICES}
+                      value={standaloneOrderBy}
+                      format={formatOrderChoice}
+                      onSelect={(c) => setNavPrefs({ standaloneOrderBy: c })}
+                    />
+                    <ChoiceGroup
+                      label={t('nav.itemsShown')}
+                      choices={SECTION_LIMIT_CHOICES}
+                      value={standaloneLimit}
+                      format={(c) => (c === 'all' ? t('nav.all') : String(c))}
+                      onSelect={(c) => {
+                        setNavPrefs({ standaloneLimit: c });
+                        setShowAllStandalone(false);
+                      }}
+                    />
+                  </DisplayOptionsPopover>
+                </div>
               </div>
-              {split.standaloneCompanies.map((unit) => {
+              {visibleStandalone.map((unit) => {
                 const active = !!unit.workspace_id && unit.workspace_id === currentWorkspaceId;
                 const enterable = !!unit.workspace_id && unit.readable;
-                const label = unit.display_name ?? unit.slug ?? unit.unit_id;
+                const label = unitLabel(unit);
                 return enterable ? (
                   <div
                     key={unit.unit_id}
@@ -238,6 +562,23 @@ export function CoverageTreeSection({
                   </div>
                 );
               })}
+              {hasMoreStandalone && (
+                <button
+                  type="button"
+                  className="nav-panel-row"
+                  style={{ paddingLeft: 10, justifyContent: 'center' }}
+                  data-testid="coverage-standalone-show-more"
+                  onClick={(e) => {
+                    pressMoreStandalone(e.currentTarget.parentElement);
+                    setShowAllStandalone(true);
+                  }}
+                >
+                  <ChevronsDown className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--color-text-tertiary)' }} />
+                  <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+                    {t('nav.showMore')}
+                  </span>
+                </button>
+              )}
             </div>
           )}
 
