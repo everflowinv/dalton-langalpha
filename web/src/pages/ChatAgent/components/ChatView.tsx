@@ -88,6 +88,7 @@ import WorkflowRunDetail from './WorkflowRunDetail';
 import { WORKFLOW_TASK_TYPE } from '../session/subagents/workflowRunState';
 import { deriveSubagentStatus, isTerminalStatus } from '../session/subagents/subagentStatus';
 import { threadPath } from '../utils/chatRoutes';
+import { resolveSubagentModelValue } from '../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 import { ChatBreadcrumb } from './chatView/ChatBreadcrumb';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { useChatTrail } from './chatView/useChatTrail';
@@ -1208,6 +1209,11 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   // Right-panel controller (chatView/useRightPanel).
   const { data: chatComputer } = useComputer(workspaceRecord?.computer_id ?? null);
   const browserOn = useFeatureEnabled(BROWSER_FEATURE);
+  // DALTON-HOOK(subagent-actual-model): surface each task's confirmed final model in DetailPanel.
+  const resolveSubagentModel = useCallback(
+    (toolCallId: string) => resolveSubagentModelValue(resolveSubagentTelemetry(toolCallId)?.finalModel),
+    [resolveSubagentTelemetry],
+  );
   const {
     panelTarget,
     handleTargetHandled,
@@ -1265,6 +1271,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     // DALTON-HOOK(workspace-sharing-settings): suppress preview sandbox startup for colleagues (ro and rw)
     readOnly: teamReadOnly.isColleague,
     isColleague: teamReadOnly.isColleague,
+    resolveSubagentModel,
   });
   // A reader without a Drive sees its links as text.
   const driveOn = useFeatureEnabled('drive');

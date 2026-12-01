@@ -51,7 +51,7 @@ class FakeLedger:
         self.finalized.append((task_run_id, status, failure))
         return {"applied": True, "run": {"task_run_id": task_run_id, "status": status}}
 
-    async def append_run_end(self, task_run_id, *, task_id, outcome, finalized_at=None):
+    async def append_run_end(self, task_run_id, *, task_id, outcome, finalized_at=None, **_):
         return None
 
 

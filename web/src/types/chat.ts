@@ -510,8 +510,10 @@ export interface QuestionProposalState {
  *  level it ran at, absent for a model with no levels. */
 export interface RunModel {
   id: string;
-  provider: string;
+  provider?: string;
   effort?: string;
+  // DALTON-HOOK(subagent-actual-model): runtime-known catalog display name (covers hidden models).
+  displayName?: string;
 }
 
 /** A `delegate_to_analyst` hand-off, as the approval request carried it or,

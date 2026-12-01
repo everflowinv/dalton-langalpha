@@ -642,6 +642,10 @@ ALLOWED_HOOKS=(
   # (skip claiming new executions and parked dispatches while draining) and auto-clearing
   # expired drain rows on FastAPI lifespan startup.
   "backend-drain"
+  # Subagent actual model display: track last actually-executed model on subagent runs
+  # (including pre-dispatch and mid-run fallback), pass through ledger/SSE/workflow frames,
+  # and show consistent catalog display name badges on subagent result surfaces.
+  "subagent-actual-model"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

@@ -548,6 +548,8 @@ async def _settle_terminal_run(
     # on the snapshot, not the (resettable) task field.
     if run_ledger is not None and task_run_id:
         try:
+            # DALTON-HOOK(subagent-actual-model): persist confirmed final executed model
+            # onto separate replay_facts fields without overwriting admission model.
             finalized = await run_ledger.finalize_task_run(
                 task_run_id,
                 "cancelled" if task.cancelled else ledger_status,
@@ -559,6 +561,8 @@ async def _settle_terminal_run(
                 # steering_returned frames — they must precede the
                 # terminal frame, and nothing may follow it.
                 defer_run_end=True,
+                final_model=task.actual_model,
+                final_model_key=task.actual_model_key,
             )
             run_finalized = True
             cas_applied = bool(finalized.get("applied"))
@@ -603,11 +607,15 @@ async def _settle_terminal_run(
     # as complete.
     if run_finalized and cas_applied and not task.redis_write_failed:
         try:
+            # DALTON-HOOK(subagent-actual-model): carry confirmed final executed model
+            # on run_end (omitted when no model call ever completed).
             await run_ledger.append_run_end(
                 task_run_id,
                 task_id=task.task_id,
                 outcome=terminal_status,
                 finalized_at=run_row.get("finalized_at"),
+                final_model=task.actual_model,
+                final_model_key=task.actual_model_key,
             )
         except Exception:
             logger.warning(

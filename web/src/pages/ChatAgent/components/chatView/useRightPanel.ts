@@ -20,6 +20,7 @@ import { chartParts } from '@/lib/bars/chartId';
 import { readArtifactCommentReply, type ArtifactCommentRef } from '../artifactComments/artifactCommentReply';
 import { useDriveCommentOpener } from '../artifactComments/driveCommentOpener';
 import { NO_TRANSCRIPTS, useToolCallLookup, type TranscriptMessage } from './toolCallLookup';
+import type { RunModel } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
 import { useTranscriptReader } from '../filePanel/transcriptStore';
 import { DEFAULT_PANEL_WIDTH, detailPanelWidth } from '../filePanel/detailWidth';
 import { panelWidthFor, panelWidthKind, readKeptWidths, saveKeptWidths, withKeptWidth, type PanelTabKind } from '../filePanel/panelWidths';
@@ -56,6 +57,8 @@ export function useRightPanel({
   // DALTON-HOOK(workspace-sharing-settings): prevent preview sandbox startup for colleague workspaces
   readOnly = false,
   isColleague = readOnly,
+  // DALTON-HOOK(subagent-actual-model): resolve a spawned task's actual model for DetailPanel.
+  resolveSubagentModel,
 }: {
   isMobile: boolean;
   workspaceId: string;
@@ -85,6 +88,8 @@ export function useRightPanel({
   // DALTON-HOOK(workspace-sharing-settings): prevent preview sandbox startup for colleague workspaces
   readOnly?: boolean;
   isColleague?: boolean;
+  // DALTON-HOOK(subagent-actual-model): resolve a spawned task's confirmed final model for DetailPanel.
+  resolveSubagentModel?: (toolCallId: string) => RunModel | undefined;
 }) {
   const location = useLocation();
   const navigate = useNavigate();
@@ -357,7 +362,7 @@ export function useRightPanel({
   // What this controller reads a tool call through: remade per transcript
   // change and read at render, so the mobile sheet and a click see the call as
   // it is now (see useToolCallLookup for why a click-time copy would not do).
-  const getToolCallProcess = useToolCallLookup(messages, subagentTranscripts);
+  const getToolCallProcess = useToolCallLookup(messages, subagentTranscripts, resolveSubagentModel);
   // Read when a tool lands, so the landing keeps its identity as the
   // transcript streams and the openers built on it do too.
   const toolWidth = useStableHandler((toolCallId: string) => detailPanelWidth(getToolCallProcess(toolCallId) ?? null));

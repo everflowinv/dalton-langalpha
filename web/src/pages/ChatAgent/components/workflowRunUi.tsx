@@ -4,6 +4,9 @@ import {
   AlertCircle, Check, ChevronRight, StopCircle, type LucideIcon,
 } from 'lucide-react';
 import { Loader } from '@/components/ui/loader';
+import type { RunModel } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
+import { RunModelPart } from './messageList/RunModelPart'; // DALTON-HOOK(subagent-actual-model)
+import { resolveSubagentModelValue } from '../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 import type {
   WorkflowChild, WorkflowChildStatus, WorkflowRunState,
 } from '../session/subagents/workflowRunState';
@@ -190,18 +193,22 @@ export function WorkflowChildRow({
   child,
   surface,
   meta,
+  model,
   onOpen,
 }: {
   child: WorkflowChild;
   surface: WorkflowChildRowSurface;
   /** Trailing telemetry cell (tool calls · tokens); detail only. */
   meta?: string;
+  // DALTON-HOOK(subagent-actual-model): confirmed final model override (falls back to child.finalModel).
+  model?: RunModel | null;
   /** Makes the row a control that opens the child's own task view. */
   onOpen?: () => void;
 }): React.ReactElement {
   const { t } = useTranslation();
   const ui = CHILD_ROW_UI[surface];
   const cellFontSize = ui.cellFontSize;
+  const effectiveModel = resolveSubagentModelValue(model ?? child.finalModel); // DALTON-HOOK(subagent-actual-model)
   return (
     <div
       role={onOpen ? 'button' : undefined}
@@ -268,6 +275,16 @@ export function WorkflowChildRow({
         >
           {child.subagentType}
         </span>
+      )}
+      {/* DALTON-HOOK(subagent-actual-model): reuse RunModelPart for confirmed final model. */}
+      {effectiveModel && (
+        <RunModelPart
+          model={effectiveModel}
+          withDot={false}
+          requireDisplayName
+          className="text-(--color-text-quaternary) max-w-[180px] min-w-0"
+          style={{ fontSize: cellFontSize }}
+        />
       )}
       <span
         style={{
