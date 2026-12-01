@@ -168,6 +168,7 @@ channels:
   interactive_actions_enabled: true
   interrupt_ledger_enabled: true
   bt2_link_recovery_enabled: true
+  context_menu_enabled: true
   quota_fallback_enabled: true
 
 # 工作区文件对象存储写入回退与排除规则（§1.1 第 3 点、§4）。

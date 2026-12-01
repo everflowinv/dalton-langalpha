@@ -2227,6 +2227,14 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
             CapabilityId.CHANNEL_GATEWAY,
             CapabilityId.CHANNEL_WEIXIN,
         ),
+        ("channels_router.py", "internal_context_menu_prepare_endpoint"): (
+            CapabilityId.CHANNEL_GATEWAY,
+            CapabilityId.CHANNEL_DISCORD,
+        ),
+        ("channels_router.py", "internal_context_menu_consume_endpoint"): (
+            CapabilityId.CHANNEL_GATEWAY,
+            CapabilityId.CHANNEL_DISCORD,
+        ),
         ("channels_router.py", "web_create_bind_code_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "web_get_bindings_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "web_put_channel_settings_endpoint"): CapabilityId.CHANNEL_GATEWAY,

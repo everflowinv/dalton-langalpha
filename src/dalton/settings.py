@@ -2379,6 +2379,15 @@ def is_channel_bt2_link_recovery_enabled() -> bool:
     )
 
 
+def is_channel_context_menu_enabled() -> bool:
+    """Switch for Discord message context menu research handoff (``DALTON_CHANNEL_CONTEXT_MENU_ENABLED``)."""
+    return _parse_bool_env_or_channels_yaml(
+        "DALTON_CHANNEL_CONTEXT_MENU_ENABLED",
+        "context_menu_enabled",
+        default=True,
+    )
+
+
 def is_redis_diagnostics_enabled() -> bool:
     """Runtime switch for Redis write-timeout diagnostics & sampling (``DALTON_REDIS_DIAG_ENABLED``).
 
