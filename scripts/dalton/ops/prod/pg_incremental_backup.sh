@@ -128,6 +128,23 @@ if [[ -z "${PY_BIN}" ]] || [[ ! -x "${PY_BIN}" ]]; then
   exit 1
 fi
 
+# Test-hygiene guard: refuse to write to production ~/Library/Logs during pytest runs.
+if [[ -n "${PYTEST_CURRENT_TEST:-}" ]]; then
+  if ! "${PY_BIN}" -c '
+import os, sys
+from pathlib import Path
+
+detail = Path(os.path.expanduser(sys.argv[1])).resolve(strict=False)
+prod_logs = (Path(os.path.expanduser("~")) / "Library" / "Logs").resolve(strict=False)
+if detail == prod_logs or detail.is_relative_to(prod_logs):
+    sys.stderr.write(f"refusing production detail log under ~/Library/Logs during tests: {detail}\n")
+    sys.exit(1)
+' "${DETAIL_LOG}"; then
+    echo "$(date '+%F %T') fail test_log_guard: DALTON_PG_BASEBACKUP_DETAIL_LOG must not resolve under ~/Library/Logs during tests (${DETAIL_LOG})" >&2
+    exit 1
+  fi
+fi
+
 cd "${REPO_ROOT}"
 
 # Load only PostgreSQL connection keys from repo `.env` via python-dotenv when available.

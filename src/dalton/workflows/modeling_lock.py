@@ -41,6 +41,21 @@ DEFAULT_MODELING_LOCK_TTL_SECONDS = 600.0
 DEFAULT_MODELING_LOCK_HEARTBEAT_SECONDS = 180.0
 DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS = 10.0
 
+
+def _now() -> float:
+    """Wall-clock time source for modeling lock leases (overrideable in tests)."""
+    return time.time()
+
+
+def _monotonic() -> float:
+    """Monotonic clock source for writer-exit deadlines (overrideable in tests)."""
+    return time.monotonic()
+
+
+async def _sleep(seconds: float) -> None:
+    """Async sleep source for heartbeat and writer-exit polling (overrideable in tests)."""
+    await asyncio.sleep(seconds)
+
 _MODEL_WRITER_ALIVE_SENTINEL = "__MODEL_WRITER_ALIVE__"
 _MODEL_WRITER_GONE_SENTINEL = "__MODEL_WRITER_GONE__"
 _MODEL_WRITER_PROBE_SELF_TAG = "__MODEL_WRITER_PROBE_SELF__"
@@ -58,6 +73,7 @@ def _build_probe_python_code(
     *,
     run_id: str | None = None,
     proc_root: str = "/proc",
+    parent_pid: int | None = None,
 ) -> str:
     """Return a self-contained Python snippet that scans active modeling writers.
 
@@ -67,6 +83,7 @@ def _build_probe_python_code(
     closed and keep the short lease intact.
     """
     want_run_id = str(run_id or "").strip()
+    want_ppid = int(parent_pid) if parent_pid is not None and int(parent_pid) > 0 else 0
     return (
         "import ctypes,ctypes.util,os,struct,sys\n"
         f"TAG={_MODEL_WRITER_PROBE_SELF_TAG!r}\n"
@@ -74,6 +91,7 @@ def _build_probe_python_code(
         f"GONE={_MODEL_WRITER_GONE_SENTINEL!r}\n"
         f"RUN_ID={want_run_id!r}\n"
         f"PROC_ROOT={proc_root!r}\n"
+        f"PARENT_PID={want_ppid!r}\n"
         f"SCRIPTS={sorted(_MODEL_WRITER_SCRIPT_NAMES)!r}\n"
         f"OFFICE={sorted(_MODEL_WRITER_OFFICE_NAMES)!r}\n"
         "def match_argv(argv):\n"
@@ -107,6 +125,15 @@ def _build_probe_python_code(
         "        pid=int(name)\n"
         "        if pid==my_pid or pid==ppid:\n"
         "            continue\n"
+        "        if PARENT_PID:\n"
+        "            try:\n"
+        "                st_raw=open(os.path.join(PROC_ROOT,name,'stat'),'r',encoding='utf-8',errors='replace').read()\n"
+        "                rp=st_raw.rfind(')')\n"
+        "                parts=st_raw[rp+2:].split() if rp!=-1 else []\n"
+        "                if len(parts)<2 or int(parts[1])!=PARENT_PID:\n"
+        "                    continue\n"
+        "            except (OSError,ValueError):\n"
+        "                continue\n"
         "        try:\n"
         "            raw=open(os.path.join(PROC_ROOT,name,'cmdline'),'rb').read()\n"
         "        except OSError:\n"
@@ -145,6 +172,8 @@ def _build_probe_python_code(
         "        _pp,uid=struct.unpack_from('=II',info.raw,16)\n"
         "        if uid!=me:\n"
         "            continue\n"
+        "        if PARENT_PID and _pp!=PARENT_PID:\n"
+        "            continue\n"
         "        sz=ctypes.c_size_t(len(abuf))\n"
         "        mib=(ctypes.c_int*3)(1,49,pid)\n"
         "        if libc.sysctl(mib,3,abuf,ctypes.byref(sz),None,0)!=0 or sz.value<4:\n"
@@ -167,9 +196,10 @@ def build_model_writer_probe_cmd(
     run_id: str | None = None,
     python_bin: str = "python3",
     proc_root: str = "/proc",
+    parent_pid: int | None = None,
 ) -> str:
     """Build a ``procps``-free shell probe command for active modeling writers."""
-    code = _build_probe_python_code(run_id=run_id, proc_root=proc_root)
+    code = _build_probe_python_code(run_id=run_id, proc_root=proc_root, parent_pid=parent_pid)
     return f"{shlex.quote(python_bin)} -c {shlex.quote(code)}"
 
 
@@ -403,13 +433,13 @@ async def acquire_modeling_lock(
     workspace_id: str | None = None,
     ttl_seconds: float = DEFAULT_MODELING_LOCK_TTL_SECONDS,
     lock_path: str = MODELING_LOCK_PATH,
-    now_fn: Any = time.time,
+    now_fn: Any = None,
 ) -> dict[str, Any]:
     """Acquire this workspace's modeling lock for ``run_id`` or raise ``ModelingLockBusy``."""
     scope_key = _workspace_scope_key(backend, workspace_id)
 
     async def _critical() -> dict[str, Any]:
-        now = float(now_fn())
+        now = float((_now if now_fn is None else now_fn)())
         try:
             existing = await _read_lock_doc(backend, lock_path)
         except Exception as error:
@@ -460,13 +490,13 @@ async def renew_modeling_lock(
     workspace_id: str | None = None,
     ttl_seconds: float = DEFAULT_MODELING_LOCK_TTL_SECONDS,
     lock_path: str = MODELING_LOCK_PATH,
-    now_fn: Any = time.time,
+    now_fn: Any = None,
 ) -> bool:
     """Extend the lease for ``run_id`` if it still holds an unexpired lock."""
     scope_key = _workspace_scope_key(backend, workspace_id)
 
     async def _critical() -> bool:
-        now = float(now_fn())
+        now = float((_now if now_fn is None else now_fn)())
         try:
             existing = await _read_lock_doc(backend, lock_path)
         except Exception:
@@ -517,14 +547,14 @@ async def release_modeling_lock(
     workflow: str | None = None,
     workspace_id: str | None = None,
     lock_path: str = MODELING_LOCK_PATH,
-    now_fn: Any = time.time,
+    now_fn: Any = None,
 ) -> bool:
     """Release the workspace modeling lock if (and only if) it is still held by ``run_id``
     and has not already expired."""
     scope_key = _workspace_scope_key(backend, workspace_id)
 
     async def _critical() -> bool:
-        now = float(now_fn())
+        now = float((_now if now_fn is None else now_fn)())
         try:
             existing = await _read_lock_doc(backend, lock_path)
         except Exception:
@@ -582,7 +612,8 @@ class ModelingLockHeartbeat:
         ttl_seconds: float = DEFAULT_MODELING_LOCK_TTL_SECONDS,
         interval_seconds: float | None = None,
         lock_path: str = MODELING_LOCK_PATH,
-        now_fn: Any = time.time,
+        now_fn: Any = None,
+        sleep_fn: Any = None,
         on_lease_lost: Any = None,
     ) -> None:
         self._backend = backend
@@ -600,6 +631,7 @@ class ModelingLockHeartbeat:
             self._interval_seconds = max(float(interval_seconds), 0.01)
         self._lock_path = lock_path
         self._now_fn = now_fn
+        self._sleep_fn = sleep_fn
         self._on_lease_lost = on_lease_lost
         self._lease_lost = False
         self._lease_lost_reason: str | None = None
@@ -642,7 +674,8 @@ class ModelingLockHeartbeat:
     async def _run(self) -> None:
         try:
             while True:
-                await asyncio.sleep(self._interval_seconds)
+                sleep_fn = _sleep if self._sleep_fn is None else self._sleep_fn
+                await sleep_fn(self._interval_seconds)
                 renewed = await renew_modeling_lock(
                     self._backend,
                     registry=self._registry,
@@ -700,6 +733,8 @@ async def confirm_modeling_writers_exited(
     probe_cmd: str | None = None,
     timeout: float | None = None,
     poll_interval: float = 0.2,
+    monotonic_fn: Any = None,
+    sleep_fn: Any = None,
 ) -> bool:
     """Confirm every child writer task (and, when cancelling, any sandbox modeling
     writer process) for ``owner_task_id`` has exited within ``timeout``.
@@ -709,8 +744,10 @@ async def confirm_modeling_writers_exited(
     modeling lock so the short lease blocks overlapping model writes until it
     expires.
     """
+    eff_monotonic = _monotonic if monotonic_fn is None else monotonic_fn
+    eff_sleep = _sleep if sleep_fn is None else sleep_fn
     eff_timeout = DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS if timeout is None else float(timeout)
-    deadline = time.monotonic() + max(eff_timeout, 0.0)
+    deadline = eff_monotonic() + max(eff_timeout, 0.0)
 
     async def _collect_live_writers() -> list[asyncio.Task[Any]]:
         seen_tasks: dict[int, Any] = {}
@@ -751,7 +788,7 @@ async def confirm_modeling_writers_exited(
         writers = await _collect_live_writers()
         if not writers:
             break
-        remaining = deadline - time.monotonic()
+        remaining = deadline - eff_monotonic()
         if remaining <= 0:
             return False
         await asyncio.wait(writers, timeout=remaining)
@@ -769,7 +806,7 @@ async def confirm_modeling_writers_exited(
             return False
         eff_cmd = probe_cmd or build_model_writer_probe_cmd(run_id=run_id or owner_task_id)
         while True:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - eff_monotonic()
             probe_timeout = max(remaining, 0.05)
             try:
                 response = await asyncio.wait_for(
@@ -793,9 +830,9 @@ async def confirm_modeling_writers_exited(
                 return False
             lines = [ln.strip() for ln in raw_output.splitlines() if ln.strip()]
             if _MODEL_WRITER_ALIVE_SENTINEL in lines:
-                if time.monotonic() >= deadline:
+                if eff_monotonic() >= deadline:
                     return False
-                await asyncio.sleep(min(poll_interval, max(deadline - time.monotonic(), 0.01)))
+                await eff_sleep(min(poll_interval, max(deadline - eff_monotonic(), 0.01)))
                 continue
             if lines == [_MODEL_WRITER_GONE_SENTINEL]:
                 return True

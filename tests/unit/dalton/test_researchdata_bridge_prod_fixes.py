@@ -417,3 +417,213 @@ def test_real_upstream_errors_are_not_misread_as_sec_no_match(err_msg):
         "finance", "sec", "list-filings", payload
     )
     assert category != "没有匹配", err_msg
+
+
+def test_startup_step_timing_logs_info_and_warns_over_5s(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="researchdata_bridge"):
+        rb._log_startup_step_timing("fast_step", 42.3, detail="ok=True")
+        rb._log_startup_step_timing("slow_step", 5432.1, detail="wal_checkpoint_ms=5200")
+
+    fast_recs = [r for r in caplog.records if "Startup step fast_step" in r.getMessage()]
+    slow_recs = [r for r in caplog.records if "Startup step slow_step" in r.getMessage()]
+    assert len(fast_recs) == 1
+    assert fast_recs[0].levelno == logging.INFO
+    assert "42ms" in fast_recs[0].getMessage()
+    assert len(slow_recs) == 1
+    assert slow_recs[0].levelno == logging.WARNING
+    assert "5432ms" in slow_recs[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_startup_defers_ensure_initialized_after_listen_and_healthz_returns_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """In main(): data-consistency steps run before start_server with timing logs;
+    ensure_initialized runs in background after start_server; /healthz returns ready
+    immediately even while ensure_initialized is still in flight."""
+    import asyncio
+    import json
+    import logging
+
+    monkeypatch.setenv("DALTON_BRIDGE_TOKEN", "test-bridge-token-147")
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "test-admin-token-147")
+    monkeypatch.setenv("DALTON_BRIDGE_ASR_DISABLED", "true")
+    monkeypatch.setenv("DALTON_BRIDGE_STARTUP_HOST_RUNNER_TIMEOUT_S", "5")
+    monkeypatch.setenv("DALTON_BRIDGE_STARTUP_ALPHAENGINE_WAL_TIMEOUT_S", "5")
+
+    order: list[str] = []
+    init_started = asyncio.Event()
+    init_release = asyncio.Event()
+    server_started = asyncio.Event()
+    stop_server = asyncio.Event()
+    captured_handler: list = []
+    captured_bridge: list = []
+
+    orig_init = rb.ResearchDataBridge.__init__
+
+    def _capture_bridge_init(self, cfg):
+        orig_init(self, cfg)
+        captured_bridge.append(self)
+
+    monkeypatch.setattr(rb.ResearchDataBridge, "__init__", _capture_bridge_init)
+
+    async def _fake_ensure_initialized(self):
+        order.append("ensure_initialized")
+        init_started.set()
+        await init_release.wait()
+        self.server_version = "1.5.0"
+        return {"serverInfo": {"version": "1.5.0"}}
+
+    def _fake_init_asr(self):
+        order.append("initialize_asr_on_startup")
+        return []
+
+    async def _fake_recover_host(self):
+        order.append("recover_host_runner_state_on_startup")
+        return {"confirmed": True}
+
+    def _fake_init_ae(self, *, timeout_s: float = 2.0, wal_timeout_s: float | None = None):
+        order.append("initialize_alphaengine_on_startup")
+        return {"ok": True, "standby": False}
+
+    monkeypatch.setattr(rb.ResearchDataBridge, "ensure_initialized", _fake_ensure_initialized)
+    monkeypatch.setattr(rb.ResearchDataBridge, "initialize_asr_on_startup", _fake_init_asr)
+    monkeypatch.setattr(rb.ResearchDataBridge, "recover_host_runner_state_on_startup", _fake_recover_host)
+    monkeypatch.setattr(rb.ResearchDataBridge, "initialize_alphaengine_on_startup", _fake_init_ae)
+
+    async def _fake_probe_xreach(self):
+        return {"ok": True, "available": False}
+
+    async def _fake_probe_tmeet(self):
+        return {"ok": True, "available": False}
+
+    monkeypatch.setattr(rb.ResearchDataBridge, "probe_xreach_version", _fake_probe_xreach)
+    monkeypatch.setattr(rb.ResearchDataBridge, "probe_tmeet_version", _fake_probe_tmeet)
+
+    class _FakeServer:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def serve_forever(self):
+            await stop_server.wait()
+
+    async def _fake_start_server(client_cb, host=None, port=None, **_kw):
+        order.append("start_server")
+        captured_handler.append(client_cb)
+        server_started.set()
+        return _FakeServer()
+
+    monkeypatch.setattr(asyncio, "start_server", _fake_start_server)
+
+    class _FakeWriter:
+        def __init__(self) -> None:
+            self.chunks: list[bytes] = []
+            self.closed = False
+
+        def write(self, data: bytes) -> None:
+            self.chunks.append(data)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    with caplog.at_level(logging.INFO, logger="researchdata_bridge"):
+        main_task = asyncio.create_task(rb.main())
+        await asyncio.wait_for(server_started.wait(), timeout=5.0)
+        await asyncio.wait_for(init_started.wait(), timeout=5.0)
+
+        # Consistency steps completed BEFORE start_server; ensure_initialized started AFTER start_server
+        assert order == [
+            "initialize_asr_on_startup",
+            "recover_host_runner_state_on_startup",
+            "initialize_alphaengine_on_startup",
+            "start_server",
+            "ensure_initialized",
+        ]
+
+        # While ensure_initialized is still blocked in background, GET /healthz returns 200 ok=True immediately
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:8960\r\n\r\n")
+        reader.feed_eof()
+        writer = _FakeWriter()
+        await asyncio.wait_for(captured_handler[0](reader, writer), timeout=2.0)
+        raw_resp = b"".join(writer.chunks).decode("utf-8")
+        assert raw_resp.startswith("HTTP/1.1 200 OK\r\n")
+        body = json.loads(raw_resp.split("\r\n\r\n", 1)[1])
+        assert body["ok"] is True
+        assert body["status"] == "ok"
+
+        # Let background ensure_initialized complete -> server_version updates to 1.5.0
+        init_release.set()
+        await asyncio.wait_for(captured_bridge[0]._startup_init_task, timeout=5.0)
+        assert captured_bridge[0].server_version == "1.5.0"
+
+        stop_server.set()
+        await asyncio.wait_for(main_task, timeout=5.0)
+
+    msgs = [r.getMessage() for r in caplog.records]
+    for step_name in (
+        "initialize_asr_on_startup",
+        "recover_host_runner_state_on_startup",
+        "initialize_alphaengine_on_startup",
+        "start_server",
+        "ensure_initialized",
+    ):
+        assert any(f"Startup step {step_name} completed in " in m for m in msgs), (
+            f"Missing timing log for {step_name}: {msgs}"
+        )
+
+
+def test_alphaengine_wal_recovery_timeout_and_timing_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wal_recover_and_check_sync reports quick_check_ms/wal_checkpoint_ms and raises TimeoutError
+    (sealing cache cleanly) when SQLite progress handler deadline expires."""
+    import alphaengine_search_cache as aec
+
+    db_path = tmp_path / "ae_cache.db"
+    cache = aec.AlphaEngineSearchCache(db_path=db_path)
+    cache.set_lock_check(lambda: True)
+
+    rec = cache.wal_recover_and_check_sync(timeout_s=10.0)
+    assert rec["ok"] is True
+    assert isinstance(rec["quick_check_ms"], int) and rec["quick_check_ms"] >= 0
+    assert isinstance(rec["wal_checkpoint_ms"], int) and rec["wal_checkpoint_ms"] >= 0
+
+    # Force immediate progress-handler timeout via controllable monotonic clock
+    ticks = iter([100.0, 200.0, 200.0, 200.0])
+    monkeypatch.setattr(aec.time, "monotonic", lambda: next(ticks, 200.0))
+    # Populate enough rows so SQLite invokes the progress handler during PRAGMA quick_check(1)
+    conn = cache._open_conn()
+    try:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO ae_search_cache (
+                cache_key, base_key, op, user_scope, req_limit, result_count,
+                has_more, payload_json, fetched_at, expires_at, retain_until,
+                hit_count, last_accessed_at
+            ) VALUES (?, ?, 'search', 'default', 10, 1, 0, ?, 1.0, 9999999999.0, 9999999999.0, 0, 1.0)
+            """,
+            [(f"k-{i}", f"b-{i}", "x" * 1024) for i in range(400)],
+        )
+    finally:
+        conn.close()
+
+    with pytest.raises(TimeoutError, match="WAL recovery timed out"):
+        cache.wal_recover_and_check_sync(timeout_s=1.0)
+    assert cache.sealed is True

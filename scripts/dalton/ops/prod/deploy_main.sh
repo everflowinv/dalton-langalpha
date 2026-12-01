@@ -44,7 +44,7 @@ BRIDGE_PLIST_FILE="${DALTON_BRIDGE_PLIST_FILE:-${LAUNCH_AGENTS_DIR}/com.dalton.r
 RESEARCH_HOST_PLIST_FILE="${DALTON_RESEARCH_HOST_PLIST_FILE:-${LAUNCH_AGENTS_DIR}/com.dalton.research-host.plist}"
 RESEARCH_HOST_ENV_FILE="${DALTON_RESEARCH_HOST_ENV_FILE:-${HOME:-/tmp}/.config/dalton/research-host.env}"
 BRIDGE_PORT="${DALTON_BRIDGE_PORT:-8960}"
-BRIDGE_WAIT_TIMEOUT="${DALTON_BRIDGE_WAIT_TIMEOUT:-120}"
+BRIDGE_WAIT_TIMEOUT="${DALTON_BRIDGE_WAIT_TIMEOUT:-300}"
 BRIDGE_HEALTH_REQUEST_TIMEOUT="${DALTON_BRIDGE_HEALTH_REQUEST_TIMEOUT:-35}"
 BRIDGE_POLL_INTERVAL="${DALTON_BRIDGE_POLL_INTERVAL:-1}"
 ALPHAENGINE_MCP_PORT="${DALTON_ALPHAENGINE_MCP_PORT:-8950}"
@@ -5560,8 +5560,11 @@ wait_research_host_health() {
 wait_bridge_health() {
   local timeout="${1:-$BRIDGE_WAIT_TIMEOUT}"
   local req_max="${BRIDGE_HEALTH_REQUEST_TIMEOUT:-35}"
-  local ok=0 deadline=0 now=0 remaining=0 max_time=0 sleep_s=0 body="" rc=0
-  deadline=$(( $(date +%s) + timeout ))
+  local progress_interval=30
+  local ok=0 start_ts=0 deadline=0 next_progress=0 now=0 elapsed=0 remaining=0 max_time=0 sleep_s=0 body="" rc=0
+  start_ts=$(date +%s)
+  deadline=$(( start_ts + timeout ))
+  next_progress=$(( start_ts + progress_interval ))
   while :; do
     now=$(date +%s)
     remaining=$(( deadline - now ))
@@ -5585,6 +5588,13 @@ wait_bridge_health() {
     remaining=$(( deadline - now ))
     if [ "$remaining" -le 0 ]; then
       break
+    fi
+    if [ "$now" -ge "$next_progress" ]; then
+      elapsed=$(( now - start_ts ))
+      echo "bridge health: still waiting (${elapsed}s/${timeout}s elapsed, ${remaining}s remaining)"
+      while [ "$next_progress" -le "$now" ]; do
+        next_progress=$(( next_progress + progress_interval ))
+      done
     fi
     sleep_s="${BRIDGE_POLL_INTERVAL}"
     if [ "$sleep_s" -gt 0 ] 2>/dev/null; then

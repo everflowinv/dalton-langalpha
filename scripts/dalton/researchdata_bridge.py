@@ -23,6 +23,7 @@ import difflib
 import hashlib
 import hmac
 import http.client
+import inspect
 import io
 import ipaddress
 import json
@@ -262,6 +263,43 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] researchdata_bridge: %(message)s",
 )
 logger = logging.getLogger("researchdata_bridge")
+
+_STARTUP_STEP_SLOW_WARN_MS: float = 5000.0
+_DEFAULT_STARTUP_HOST_RUNNER_TIMEOUT_S: float = 60.0
+_DEFAULT_STARTUP_ALPHAENGINE_WAL_TIMEOUT_S: float = 180.0
+
+
+def _log_startup_step_timing(
+    step_name: str,
+    elapsed_ms: float,
+    *,
+    detail: str = "",
+    slow_threshold_ms: float = _STARTUP_STEP_SLOW_WARN_MS,
+) -> None:
+    """Emit a single structured timing line for a bridge startup step (WARNING when >5s)."""
+    elapsed_int = int(round(max(0.0, float(elapsed_ms))))
+    suffix = f" ({detail})" if detail else ""
+    if elapsed_ms > slow_threshold_ms:
+        logger.warning(
+            "Startup step %s completed in %dms%s [slow >%dms]",
+            step_name,
+            elapsed_int,
+            suffix,
+            int(round(slow_threshold_ms)),
+        )
+    else:
+        logger.info("Startup step %s completed in %dms%s", step_name, elapsed_int, suffix)
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+            return True
+    return False
 
 # P0 fix1 item 7: correlation id for log lines emitted outside
 # handle_tools_call's own scope (the stdio subprocess warning, the HTTP
@@ -1583,6 +1621,32 @@ class BridgeConfig:
         ).resolve()
         self.host_task_sigterm_grace_s: float = 5.0
         self.host_task_mirror_poll_interval_s: float = 15.0
+        try:
+            self.startup_host_runner_timeout_s: float = max(
+                1.0,
+                float(
+                    os.environ.get(
+                        "DALTON_BRIDGE_STARTUP_HOST_RUNNER_TIMEOUT_S",
+                        str(_DEFAULT_STARTUP_HOST_RUNNER_TIMEOUT_S),
+                    )
+                    or _DEFAULT_STARTUP_HOST_RUNNER_TIMEOUT_S
+                ),
+            )
+        except ValueError:
+            self.startup_host_runner_timeout_s = _DEFAULT_STARTUP_HOST_RUNNER_TIMEOUT_S
+        try:
+            self.startup_alphaengine_wal_timeout_s: float = max(
+                1.0,
+                float(
+                    os.environ.get(
+                        "DALTON_BRIDGE_STARTUP_ALPHAENGINE_WAL_TIMEOUT_S",
+                        str(_DEFAULT_STARTUP_ALPHAENGINE_WAL_TIMEOUT_S),
+                    )
+                    or _DEFAULT_STARTUP_ALPHAENGINE_WAL_TIMEOUT_S
+                ),
+            )
+        except ValueError:
+            self.startup_alphaengine_wal_timeout_s = _DEFAULT_STARTUP_ALPHAENGINE_WAL_TIMEOUT_S
         self.test_mode: bool = os.environ.get("DALTON_BRIDGE_TEST_MODE", "0").strip().lower() in (
             "1",
             "true",
@@ -7680,6 +7744,7 @@ class ResearchDataBridge:
         self._inflight_searches: dict[str, dict[str, Any]] = {}
         self._singleflight_runners: dict[int, dict[str, Any]] = {}
         self._asr_owner_lock: Any | None = None
+        self._startup_init_task: asyncio.Task[Any] | None = None
         self._asr_draining: bool = False
         self._research_draining: bool = False
         self._ingest_inflight: int = 0
@@ -8315,7 +8380,12 @@ class ResearchDataBridge:
             "target_owner": target_owner,
         }
 
-    def initialize_alphaengine_on_startup(self, *, timeout_s: float = 2.0) -> dict[str, Any]:
+    def initialize_alphaengine_on_startup(
+        self,
+        *,
+        timeout_s: float = 2.0,
+        wal_timeout_s: float | None = None,
+    ) -> dict[str, Any]:
         """Acquire `.alphaengine.owner.lock` when target_owner == legacy_bridge_8960; else enter standby.
 
         Receipt is accepted ONLY when `operation_id` matches the current handoff journal's
@@ -8327,6 +8397,17 @@ class ResearchDataBridge:
         In pre-cutover `b3b_steady`, failures preserve main-branch availability by warning and
         degrading local cache to passthrough/bypass while continuing to serve upstream requests.
         """
+        eff_wal_timeout_s = (
+            float(wal_timeout_s)
+            if wal_timeout_s is not None
+            else float(
+                getattr(
+                    self.cfg,
+                    "startup_alphaengine_wal_timeout_s",
+                    _DEFAULT_STARTUP_ALPHAENGINE_WAL_TIMEOUT_S,
+                )
+            )
+        )
         lock_mod = _load_alphaengine_lock_module()
         self._alphaengine_ownership_initialized = True
         env = self._effective_capability_env()
@@ -8355,10 +8436,16 @@ class ResearchDataBridge:
             )
             self._alphaengine_owner_lock = lock
         previously_held = lock.held
+        t0_lock = time.monotonic()
         try:
             if not previously_held:
                 lock.acquire(timeout_s=timeout_s)
         except Exception as exc:
+            _log_startup_step_timing(
+                "alphaengine_lock_acquire",
+                (time.monotonic() - t0_lock) * 1000.0,
+                detail=f"error={type(exc).__name__}",
+            )
             if strict_ownership:
                 self._alphaengine_standby = True
                 self._alphaengine_cache_bypass = False
@@ -8375,6 +8462,11 @@ class ResearchDataBridge:
                 reason=type(exc).__name__,
                 target_owner=target_owner,
             )
+        _log_startup_step_timing(
+            "alphaengine_lock_acquire",
+            (time.monotonic() - t0_lock) * 1000.0,
+            detail=f"previously_held={previously_held}",
+        )
 
         try:
             # Re-read ownership journal, target_owner, and handoff receipt AFTER acquiring the
@@ -8420,6 +8512,7 @@ class ResearchDataBridge:
             if valid_receipt:
                 # Atomically consume receipt BEFORE opening/writing SQLite so any crash during
                 # initial startup forces WAL recovery on the next restart.
+                t0_cache = time.monotonic()
                 consumed = lock_mod.consume_handoff_receipt_atomic(
                     cache_db,
                     consumed_by=lock_mod.OWNER_LEGACY_BRIDGE,
@@ -8429,10 +8522,38 @@ class ResearchDataBridge:
                     raise RuntimeError("Failed to atomically consume AlphaEngine handoff receipt")
                 self._alphaengine_last_receipt = consumed
                 cache._sealed = False
-                if not cache.initialize_sync():
+                init_ok = cache.initialize_sync()
+                _log_startup_step_timing(
+                    "alphaengine_cache_initialize",
+                    (time.monotonic() - t0_cache) * 1000.0,
+                    detail=f"ok={init_ok}",
+                )
+                if not init_ok:
                     raise RuntimeError("AlphaEngine cache initialize_sync failed on valid receipt")
             else:
-                rec = cache.wal_recover_and_check_sync()
+                t0_wal = time.monotonic()
+                wal_detail = ""
+                try:
+                    if _accepts_kwarg(cache.wal_recover_and_check_sync, "timeout_s"):
+                        rec = cache.wal_recover_and_check_sync(timeout_s=eff_wal_timeout_s)
+                    else:
+                        rec = cache.wal_recover_and_check_sync()
+                    if isinstance(rec, dict):
+                        wal_detail = (
+                            f"ok={rec.get('ok')}, quick_check_ms={rec.get('quick_check_ms')}, "
+                            f"wal_checkpoint_ms={rec.get('wal_checkpoint_ms')}, "
+                            f"log_frames={rec.get('wal_checkpoint_log')}, "
+                            f"ckpt_frames={rec.get('wal_checkpoint_checkpointed')}"
+                        )
+                except Exception as wal_exc:
+                    wal_detail = f"error={type(wal_exc).__name__}"
+                    raise
+                finally:
+                    _log_startup_step_timing(
+                        "alphaengine_wal_recover_and_check",
+                        (time.monotonic() - t0_wal) * 1000.0,
+                        detail=wal_detail,
+                    )
                 if not isinstance(rec, dict) or not rec.get("ok"):
                     err_detail = (
                         f"quick_check={rec.get('quick_check')!r}, "
@@ -8441,7 +8562,30 @@ class ResearchDataBridge:
                         else "wal_recover_returned_invalid"
                     )
                     raise RuntimeError(f"AlphaEngine WAL recovery check failed: {err_detail}")
-            cache.sync_usage_ledger_on_startup_sync(self.cfg.usage_file)
+            t0_ledger = time.monotonic()
+            ledger_detail = ""
+            try:
+                if _accepts_kwarg(cache.sync_usage_ledger_on_startup_sync, "timeout_s"):
+                    ledger_res = cache.sync_usage_ledger_on_startup_sync(
+                        self.cfg.usage_file,
+                        timeout_s=eff_wal_timeout_s,
+                    )
+                else:
+                    ledger_res = cache.sync_usage_ledger_on_startup_sync(self.cfg.usage_file)
+                if isinstance(ledger_res, dict):
+                    ledger_detail = (
+                        f"days_synced={ledger_res.get('days_synced')}, "
+                        f"repaired={ledger_res.get('repaired')}"
+                    )
+            except Exception as ledger_exc:
+                ledger_detail = f"error={type(ledger_exc).__name__}"
+                raise
+            finally:
+                _log_startup_step_timing(
+                    "alphaengine_sync_usage_ledger",
+                    (time.monotonic() - t0_ledger) * 1000.0,
+                    detail=ledger_detail,
+                )
         except Exception as exc:
             if not previously_held:
                 try:
@@ -29445,14 +29589,16 @@ async def _handle_client(
         if method == "GET" and path == "/healthz":
             mcp_mode = bridge._bridge_mcp_mode()
             if bridge.server_version == "unknown" and mcp_mode != "discord_only":
-                try:
-                    await bridge.ensure_initialized()
-                except Exception as exc:
-                    logger.warning(
-                        "Healthz init probe failed: %s (exit_code=%s)",
-                        type(exc).__name__,
-                        getattr(exc, "exit_code", None),
-                    )
+                startup_init_task = getattr(bridge, "_startup_init_task", None)
+                if startup_init_task is None or startup_init_task.done():
+                    try:
+                        await bridge.ensure_initialized()
+                    except Exception as exc:
+                        logger.warning(
+                            "Healthz init probe failed: %s (exit_code=%s)",
+                            type(exc).__name__,
+                            getattr(exc, "exit_code", None),
+                        )
             conc_snap = bridge._get_concurrency().status_snapshot()
             rh_limiter = getattr(bridge, "_research_host_concurrency", None)
             rh_snap = rh_limiter.status_snapshot() if rh_limiter is not None else {}
@@ -30508,23 +30654,48 @@ async def main() -> None:
         )
 
     bridge = ResearchDataBridge(cfg)
+    t0_asr = time.monotonic()
     try:
-        await bridge.ensure_initialized()
-    except Exception as exc:
-        logger.warning(
-            "Startup initialize probe warning: %s (exit_code=%s)",
-            type(exc).__name__,
-            getattr(exc, "exit_code", None),
+        bridge.initialize_asr_on_startup()
+    finally:
+        _log_startup_step_timing(
+            "initialize_asr_on_startup",
+            (time.monotonic() - t0_asr) * 1000.0,
         )
-    bridge.initialize_asr_on_startup()
     # DALTON-HOOK(data-jobs): recover host runner state and stop leftover process groups before serving (§2.3 item 3)
+    t0_host = time.monotonic()
+    host_detail = ""
     try:
-        await bridge.recover_host_runner_state_on_startup()
+        await asyncio.wait_for(
+            bridge.recover_host_runner_state_on_startup(),
+            timeout=cfg.startup_host_runner_timeout_s,
+        )
+    except asyncio.TimeoutError:
+        host_detail = f"timeout={cfg.startup_host_runner_timeout_s:.1f}s"
+        logger.error(
+            "Startup host data-task runner recovery timed out after %.1fs",
+            cfg.startup_host_runner_timeout_s,
+        )
     except Exception as exc:
+        host_detail = f"error={type(exc).__name__}"
         logger.warning("Startup host data-task runner recovery warning: %s", type(exc).__name__)
+    finally:
+        _log_startup_step_timing(
+            "recover_host_runner_state_on_startup",
+            (time.monotonic() - t0_host) * 1000.0,
+            detail=host_detail,
+        )
+    t0_ae = time.monotonic()
+    ae_detail = ""
     try:
-        bridge.initialize_alphaengine_on_startup()
+        if _accepts_kwarg(bridge.initialize_alphaengine_on_startup, "wal_timeout_s"):
+            bridge.initialize_alphaengine_on_startup(
+                wal_timeout_s=cfg.startup_alphaengine_wal_timeout_s,
+            )
+        else:
+            bridge.initialize_alphaengine_on_startup()
     except Exception as exc:
+        ae_detail = f"error={type(exc).__name__}"
         if bridge._alphaengine_strict_ownership_required():
             bridge._alphaengine_standby = True
             logger.error("ALERT: Startup AlphaEngine ownership/cache init failed (%s); staying in standby", type(exc).__name__)
@@ -30537,11 +30708,22 @@ async def main() -> None:
                 "Startup AlphaEngine ownership/cache init degraded in b3b_steady (%s); bypassing cache",
                 type(exc).__name__,
             )
+    finally:
+        _log_startup_step_timing(
+            "initialize_alphaengine_on_startup",
+            (time.monotonic() - t0_ae) * 1000.0,
+            detail=ae_detail,
+        )
 
+    t0_srv = time.monotonic()
     server = await asyncio.start_server(
         lambda r, w: _handle_client(bridge, r, w),
         host=cfg.host,
         port=cfg.port,
+    )
+    _log_startup_step_timing(
+        "start_server",
+        (time.monotonic() - t0_srv) * 1000.0,
     )
     logger.warning(
         "路径令牌已弃用 (POST /mcp/<token> is deprecated; use POST /mcp with Authorization: Bearer <token> or X-Dalton-Bridge-Token)"
@@ -30553,6 +30735,33 @@ async def main() -> None:
         bridge.server_version,
         cfg.max_inflight,
         cfg.caller_budget_s,
+    )
+
+    async def _run_bg_ensure_initialized() -> None:
+        t0_init = time.monotonic()
+        init_detail = ""
+        try:
+            await bridge.ensure_initialized()
+            init_detail = f"server_version={bridge.server_version}"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            init_detail = f"error={type(exc).__name__}"
+            logger.warning(
+                "Startup initialize probe warning: %s (exit_code=%s)",
+                type(exc).__name__,
+                getattr(exc, "exit_code", None),
+            )
+        finally:
+            _log_startup_step_timing(
+                "ensure_initialized",
+                (time.monotonic() - t0_init) * 1000.0,
+                detail=init_detail,
+            )
+
+    bridge._startup_init_task = asyncio.create_task(
+        _run_bg_ensure_initialized(),
+        name="bridge_startup_ensure_initialized",
     )
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
@@ -30574,6 +30783,13 @@ async def main() -> None:
     except asyncio.CancelledError:
         pass
     finally:
+        init_task = getattr(bridge, "_startup_init_task", None)
+        if init_task is not None and not init_task.done():
+            init_task.cancel()
+            try:
+                await init_task
+            except (asyncio.CancelledError, Exception):
+                pass
         for sig in installed_signals:
             try:
                 loop.remove_signal_handler(sig)

@@ -2523,3 +2523,101 @@ def test_research_host_revert_confirms_pid_replacement_before_health_and_records
             assert "revert kickstart returned 0 but process PID did not change" in res.stderr
         else:
             assert "revert kickstart returned 0 but could not confirm a new PID" in res.stderr
+
+
+def test_wait_bridge_health_default_300s_override_and_30s_progress_logging(
+    tmp_path: Path,
+) -> None:
+    """Verify BRIDGE_WAIT_TIMEOUT defaults to 300s (overrideable via DALTON_BRIDGE_WAIT_TIMEOUT)
+    and wait_bridge_health prints progress every 30s while waiting."""
+    deploy_sh = _REPO_ROOT / "scripts/dalton/ops/prod/deploy_main.sh"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    clock_file = tmp_path / "clock_s.txt"
+    curl_count_file = tmp_path / "curl_count.txt"
+
+    # Fake date advances by 10s per `date +%s` call after start so 30s progress intervals trigger fast.
+    fake_date = bin_dir / "date"
+    fake_date.write_text(
+        f"""#!/usr/bin/env bash
+if [ "$1" = "+%s" ]; then
+  cur=1000
+  if [ -f "{clock_file}" ]; then
+    cur=$(cat "{clock_file}")
+    cur=$((cur + 10))
+  fi
+  echo "$cur" > "{clock_file}"
+  echo "$cur"
+  exit 0
+fi
+exec /bin/date "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_date.chmod(0o755)
+
+    # Fake curl fails for the first 4 polls (80s virtual elapsed), then returns healthy JSON on poll 5.
+    fake_curl = bin_dir / "curl"
+    fake_curl.write_text(
+        f"""#!/usr/bin/env bash
+n=0
+if [ -f "{curl_count_file}" ]; then
+  n=$(cat "{curl_count_file}")
+fi
+n=$((n + 1))
+echo "$n" > "{curl_count_file}"
+if [ "${{STUB_ALWAYS_FAIL:-0}}" = "1" ] || [ "$n" -lt 5 ]; then
+  exit 7
+fi
+printf '{{"ok": true, "draining": false, "server_version": "1.5.0"}}\\n'
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_curl.chmod(0o755)
+
+    env = {
+        **dict(os.environ),
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "DALTON_DEPLOY_LIB_ONLY": "1",
+        "DALTON_BRIDGE_POLL_INTERVAL": "0",
+    }
+    env.pop("DALTON_BRIDGE_WAIT_TIMEOUT", None)
+
+    # 1. Default BRIDGE_WAIT_TIMEOUT is 300 and progress logs emit every 30s before succeeding
+    res_ok = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{deploy_sh}"; echo "DEFAULT_TIMEOUT=$BRIDGE_WAIT_TIMEOUT"; wait_bridge_health',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert "DEFAULT_TIMEOUT=300" in res_ok.stdout
+    assert "bridge health: still waiting (" in res_ok.stdout
+    assert "/300s elapsed," in res_ok.stdout
+    assert "bridge health ok" in res_ok.stdout
+
+    # 2. Override DALTON_BRIDGE_WAIT_TIMEOUT=70 with persistent failure -> emits progress and fails with 70s
+    clock_file.unlink(missing_ok=True)
+    curl_count_file.unlink(missing_ok=True)
+    res_fail = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{deploy_sh}"; echo "CFG_TIMEOUT=$BRIDGE_WAIT_TIMEOUT"; wait_bridge_health',
+        ],
+        env={**env, "DALTON_BRIDGE_WAIT_TIMEOUT": "70", "STUB_ALWAYS_FAIL": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fail.returncode == 1
+    assert "CFG_TIMEOUT=70" in res_fail.stdout
+    assert "bridge health: still waiting (" in res_fail.stdout
+    assert "/70s elapsed," in res_fail.stdout
+    assert "bridge health: failed (not ready within 70s)" in res_fail.stdout

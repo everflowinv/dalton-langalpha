@@ -1783,7 +1783,12 @@ class AlphaEngineSearchCache:
             return True
         return False
 
-    def sync_usage_ledger_on_startup_sync(self, usage_file: Path | str | None) -> dict[str, Any]:
+    def sync_usage_ledger_on_startup_sync(
+        self,
+        usage_file: Path | str | None,
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
         """Import first-run JSON baseline and reconcile SQLite `ae_daily_usage` <-> `bridge-usage.json` (§6.5 (3) #3)."""
         self._assert_lock_held("sync_usage_ledger_on_startup_sync")
         if usage_file is None:
@@ -1799,8 +1804,20 @@ class AlphaEngineSearchCache:
                     if self._sealed:
                         raise AlphaEngineCacheSealedError("AlphaEngineSearchCache is sealed")
                     conn: sqlite3.Connection | None = None
+                    timed_out = False
                     try:
                         conn = self._open_conn()
+                        if timeout_s is not None and float(timeout_s) > 0.0:
+                            deadline = time.monotonic() + float(timeout_s)
+
+                            def _on_progress() -> int:
+                                nonlocal timed_out
+                                if time.monotonic() >= deadline:
+                                    timed_out = True
+                                    return 1
+                                return 0
+
+                            conn.set_progress_handler(_on_progress, 10000)
                         conn.execute("BEGIN IMMEDIATE")
                         try:
                             db_rows = self._load_all_daily_usage_rows(conn)
@@ -1874,12 +1891,30 @@ class AlphaEngineSearchCache:
                                         )
                                         authoritative[day] = (new_seq, merged_entry)
                             conn.execute("COMMIT")
-                        except Exception:
-                            conn.execute("ROLLBACK")
+                        except Exception as exc:
+                            try:
+                                conn.set_progress_handler(None, 0)
+                                conn.execute("ROLLBACK")
+                            except sqlite3.Error:
+                                pass
+                            if timed_out:
+                                raise TimeoutError(
+                                    f"AlphaEngine usage ledger sync timed out after {float(timeout_s):.1f}s"
+                                ) from exc
                             raise
                         self._chmod_secure()
+                    except sqlite3.OperationalError as exc:
+                        if timed_out:
+                            raise TimeoutError(
+                                f"AlphaEngine usage ledger sync timed out after {float(timeout_s):.1f}s"
+                            ) from exc
+                        raise
                     finally:
                         if conn is not None:
+                            try:
+                                conn.set_progress_handler(None, 0)
+                            except sqlite3.Error:
+                                pass
                             try:
                                 conn.close()
                             except sqlite3.Error:
@@ -2252,7 +2287,7 @@ class AlphaEngineSearchCache:
     async def seal_and_checkpoint(self) -> dict[str, Any]:
         return await asyncio.to_thread(self.seal_and_checkpoint_sync)
 
-    def wal_recover_and_check_sync(self) -> dict[str, Any]:
+    def wal_recover_and_check_sync(self, *, timeout_s: float | None = None) -> dict[str, Any]:
         """Open SQLite preserving WAL/SHM, run `PRAGMA quick_check(1)` and `PRAGMA wal_checkpoint(TRUNCATE)`."""
         self._assert_lock_held("wal_recover_and_check_sync")
         self._begin_write_thread()
@@ -2260,11 +2295,27 @@ class AlphaEngineSearchCache:
             with self._lock:
                 self._sealed = False
                 conn: sqlite3.Connection | None = None
+                timed_out = False
                 try:
                     conn = self._open_conn()
+                    if timeout_s is not None and float(timeout_s) > 0.0:
+                        deadline = time.monotonic() + float(timeout_s)
+
+                        def _on_progress() -> int:
+                            nonlocal timed_out
+                            if time.monotonic() >= deadline:
+                                timed_out = True
+                                return 1
+                            return 0
+
+                        conn.set_progress_handler(_on_progress, 10000)
+                    t_qc0 = time.monotonic()
                     qc_row = conn.execute("PRAGMA quick_check(1);").fetchone()
+                    quick_check_ms = int(round((time.monotonic() - t_qc0) * 1000.0))
                     qc_val = str(qc_row[0]).strip().lower() if qc_row and qc_row[0] is not None else ""
+                    t_ck0 = time.monotonic()
                     ck_row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                    wal_checkpoint_ms = int(round((time.monotonic() - t_ck0) * 1000.0))
                     busy = int(ck_row[0]) if ck_row and ck_row[0] is not None else 1
                     log_frames = int(ck_row[1]) if ck_row and len(ck_row) > 1 and ck_row[1] is not None else 0
                     ckpt_frames = int(ck_row[2]) if ck_row and len(ck_row) > 2 and ck_row[2] is not None else 0
@@ -2274,12 +2325,25 @@ class AlphaEngineSearchCache:
                     return {
                         "ok": ok,
                         "quick_check": qc_val,
+                        "quick_check_ms": quick_check_ms,
                         "wal_checkpoint_busy": busy,
                         "wal_checkpoint_log": log_frames,
                         "wal_checkpoint_checkpointed": ckpt_frames,
+                        "wal_checkpoint_ms": wal_checkpoint_ms,
                     }
+                except sqlite3.OperationalError as exc:
+                    if timed_out:
+                        self._sealed = True
+                        raise TimeoutError(
+                            f"AlphaEngine WAL recovery timed out after {float(timeout_s):.1f}s"
+                        ) from exc
+                    raise
                 finally:
                     if conn is not None:
+                        try:
+                            conn.set_progress_handler(None, 0)
+                        except sqlite3.Error:
+                            pass
                         try:
                             conn.close()
                         except sqlite3.Error:
@@ -2287,8 +2351,8 @@ class AlphaEngineSearchCache:
         finally:
             self._end_write_thread()
 
-    async def wal_recover_and_check(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self.wal_recover_and_check_sync)
+    async def wal_recover_and_check(self, *, timeout_s: float | None = None) -> dict[str, Any]:
+        return await asyncio.to_thread(self.wal_recover_and_check_sync, timeout_s=timeout_s)
 
 
 class AlphaEngineSearchCircuitBreaker:
