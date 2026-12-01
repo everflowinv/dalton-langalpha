@@ -335,5 +335,35 @@ describe("Deployment runtime credentials bootstrap (Batch 3 Step 3a)", () => {
     expect(outgoingApplied.channels.weixin.enabled).toBe(false);
     expect(outgoingApplied.channels.feishu.enabled).toBe(true);
     expect(outgoingApplied.channels.discord.enabled).toBe(true);
+
+    // 4. prepareGatewayRuntime passes logger so half-pair env override warns (key names only) and uses fetched pair
+    const halfPairWarns: string[] = [];
+    const halfPairLogger = createSubsystemLogger("test/half-pair", {
+      sink: {
+        info: () => {},
+        warn: (line) => halfPairWarns.push(line),
+        error: () => {},
+      },
+    });
+    const halfPairRuntime = await prepareGatewayRuntime({
+      env: {
+        INTERNAL_SERVICE_TOKEN: TEST_SERVICE_TOKEN,
+        DALTON_BACKEND_URL: "http://127.0.0.1:8000",
+        DALTON_FEISHU_CREDENTIAL_SOURCE: "deployment",
+        DALTON_FEISHU_APP_ID: "cli_partial_only_env",
+      },
+      fetchImpl,
+      logger: halfPairLogger,
+    });
+    expect(halfPairRuntime.config.channels.feishu.appId).toBe("cli_deploy_app_1");
+    expect(halfPairRuntime.config.channels.feishu.appSecret).toBe(
+      "test-secret-not-real-feishu-deploy-0001",
+    );
+    expect(halfPairWarns.join("\n")).toContain("DALTON_FEISHU_APP_ID");
+    expect(halfPairWarns.join("\n")).toContain("DALTON_FEISHU_APP_SECRET");
+    expect(halfPairWarns.join("\n")).not.toContain("cli_partial_only_env");
+    expect(halfPairWarns.join("\n")).not.toContain(
+      "test-secret-not-real-feishu-deploy-0001",
+    );
   });
 });

@@ -52,23 +52,26 @@ class _FakeMigrationConn:
         *,
         revision: int = 0,
         deployment_rows: dict[str, tuple[str, str]] | None = None,
-        vault_rows: dict[tuple[str, str], tuple[str, str]] | None = None,
+        vault_rows: dict[tuple[str, str], tuple[Any, str]] | None = None,
         holder_user_id: str | None = None,
         admin_users: list[str] | None = None,
         missing_tables: set[str] | None = None,
+        fail_on_insert_deployment: bool = False,
     ) -> None:
         self.revision = revision
         self.meta_updated_by: str | None = None
         # name -> (plaintext, enc_key)
         self.deployment_rows: dict[str, tuple[str, str]] = dict(deployment_rows or {})
-        # (user_id, name) -> (plaintext, enc_key)
-        self.vault_rows: dict[tuple[str, str], tuple[str, str]] = dict(vault_rows or {})
+        # (user_id, name) -> (plaintext_or_bytes_or_memoryview, enc_key)
+        self.vault_rows: dict[tuple[str, str], tuple[Any, str]] = dict(vault_rows or {})
         self.holder_user_id = holder_user_id
         self.admin_users = list(admin_users or [])
         self.missing_tables = set(missing_tables or ())
+        self.fail_on_insert_deployment = fail_on_insert_deployment
         self.audit_rows: list[dict[str, Any]] = []
         self.advisory_locks: list[str] = []
         self.nested_rollbacks = 0
+        self.vault_decrypt_queries = 0
 
     @contextmanager
     def begin_nested(self):
@@ -111,16 +114,32 @@ class _FakeMigrationConn:
                 return _FakeResult([(self.admin_users[0],)])
             return _FakeResult([])
 
-        if "FROM user_vault_secrets WHERE user_id = :user_id AND name = :name" in sql:
-            entry = self.vault_rows.get((p["user_id"], p["name"]))
-            if entry is None:
-                return _FakeResult([])
-            plaintext, stored_key = entry
-            if stored_key != p["enc_key"]:
-                raise RuntimeError("wrong encryption key / corrupt pgp ciphertext")
-            return _FakeResult([(plaintext,)])
+        if sql.startswith("SELECT name FROM user_vault_secrets WHERE user_id = :user_id AND name IN"):
+            wanted = {p["k_id"], p["k_secret"]}
+            hits = [
+                (name,)
+                for (uid, name) in sorted(self.vault_rows)
+                if uid == p["user_id"] and name in wanted
+            ]
+            return _FakeResult(hits)
+
+        if "SELECT name, pgp_sym_decrypt(value, :enc_key) AS plaintext FROM user_vault_secrets" in sql:
+            self.vault_decrypt_queries += 1
+            wanted = {p["k_id"], p["k_secret"]}
+            rows: list[tuple[Any, ...]] = []
+            for (uid, name), (plaintext, stored_key) in sorted(self.vault_rows.items()):
+                if uid != p["user_id"] or name not in wanted:
+                    continue
+                if stored_key != p["enc_key"]:
+                    raise RuntimeError("wrong encryption key / corrupt pgp ciphertext")
+                rows.append((name, plaintext))
+            return _FakeResult(rows)
 
         if sql.startswith("INSERT INTO deployment_settings"):
+            if self.fail_on_insert_deployment:
+                raise ValueError(
+                    f"DBAPIError [parameters: plaintext={p['plaintext']!r}, enc_key={p['enc_key']!r}]"
+                )
             name = str(p["name"])
             if name in self.deployment_rows:
                 return _FakeResult([], rowcount=0)
@@ -162,14 +181,33 @@ def test_d068_empty_db_and_missing_prerequisites_skip_cleanly(
     monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
     monkeypatch.delenv("BYOK_ENCRYPTION_KEY", raising=False)
 
-    # 1. Missing encryption key -> skips
-    conn_no_key = _FakeMigrationConn(revision=0)
-    res_no_key = migrate_feishu_vault_credentials(conn_no_key)
-    assert res_no_key.migrated is False
-    assert res_no_key.reason == "encryption_unconfigured"
-    assert conn_no_key.revision == 0
-    assert conn_no_key.deployment_rows == {}
-    assert conn_no_key.audit_rows == []
+    # 1. Missing encryption key on empty DB / no owner / empty Vault / half-pair -> skips cleanly
+    conn_no_key_empty = _FakeMigrationConn(revision=0)
+    res_no_key_empty = migrate_feishu_vault_credentials(conn_no_key_empty)
+    assert res_no_key_empty.migrated is False
+    assert res_no_key_empty.reason == "owner_unconfigured"
+    assert conn_no_key_empty.revision == 0
+    assert conn_no_key_empty.deployment_rows == {}
+    assert conn_no_key_empty.audit_rows == []
+
+    conn_no_key_no_vault = _FakeMigrationConn(revision=0)
+    res_no_key_no_vault = migrate_feishu_vault_credentials(
+        conn_no_key_no_vault, pm_user_ids=["pm-1"]
+    )
+    assert res_no_key_no_vault.migrated is False
+    assert res_no_key_no_vault.reason == "vault_credentials_missing_or_invalid"
+    assert conn_no_key_no_vault.revision == 0
+
+    conn_no_key_half = _FakeMigrationConn(
+        revision=0,
+        vault_rows={("pm-1", "DALTON_FEISHU_APP_ID"): (FAKE_APP_ID, FAKE_ENC_KEY)},
+    )
+    res_no_key_half = migrate_feishu_vault_credentials(
+        conn_no_key_half, pm_user_ids=["pm-1"]
+    )
+    assert res_no_key_half.migrated is False
+    assert res_no_key_half.reason == "vault_credentials_missing_or_invalid"
+    assert conn_no_key_half.revision == 0
 
     # 2. Empty DB with no primary admin -> skips
     conn_empty = _FakeMigrationConn(revision=0)
@@ -272,6 +310,99 @@ def test_d068_migrates_idempotently_preserves_vault_and_writes_audit() -> None:
     assert res2.revision == 5
     assert conn.revision == 5
     assert len(conn.audit_rows) == 2
+
+
+def test_d068_fails_when_vault_has_pair_but_encryption_key_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-1")
+    monkeypatch.delenv("BYOK_ENCRYPTION_KEY", raising=False)
+
+    conn = _FakeMigrationConn(
+        revision=3,
+        vault_rows={
+            ("pm-1", "DALTON_FEISHU_APP_ID"): (FAKE_APP_ID, FAKE_ENC_KEY),
+            ("pm-1", "DALTON_FEISHU_APP_SECRET"): (FAKE_APP_SECRET, FAKE_ENC_KEY),
+        },
+    )
+    with pytest.raises(RuntimeError, match="BYOK_ENCRYPTION_KEY"):
+        migrate_feishu_vault_credentials(conn)
+    assert conn.revision == 3
+    assert conn.deployment_rows == {}
+    assert conn.audit_rows == []
+
+
+def test_d068_non_local_auth_does_not_fallback_to_local_admin_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
+
+    conn = _FakeMigrationConn(
+        revision=0,
+        holder_user_id="local-holder-admin",
+        admin_users=["local-holder-admin"],
+        vault_rows={
+            ("local-holder-admin", "DALTON_FEISHU_APP_ID"): (FAKE_APP_ID, FAKE_ENC_KEY),
+            ("local-holder-admin", "DALTON_FEISHU_APP_SECRET"): (
+                FAKE_APP_SECRET,
+                FAKE_ENC_KEY,
+            ),
+        },
+    )
+    res = migrate_feishu_vault_credentials(conn, enc_key=FAKE_ENC_KEY)
+    assert res.migrated is False
+    assert res.reason == "owner_unconfigured"
+    assert conn.deployment_rows == {}
+
+
+def test_d068_single_query_decrypt_decodes_bytes_and_memoryview() -> None:
+    conn = _FakeMigrationConn(
+        revision=1,
+        vault_rows={
+            ("pm-1", "DALTON_FEISHU_APP_ID"): (FAKE_APP_ID.encode("utf-8"), FAKE_ENC_KEY),
+            ("pm-1", "DALTON_FEISHU_APP_SECRET"): (
+                memoryview(FAKE_APP_SECRET.encode("utf-8")),
+                FAKE_ENC_KEY,
+            ),
+        },
+    )
+    res = migrate_feishu_vault_credentials(
+        conn, enc_key=FAKE_ENC_KEY, pm_user_ids=["pm-1"], local_auth=False
+    )
+    assert res.migrated is True
+    assert res.revision == 2
+    # Both keys must be read together in a single SQL statement.
+    assert conn.vault_decrypt_queries == 1
+    assert conn.deployment_rows == {
+        "DALTON_FEISHU_APP_ID": (FAKE_APP_ID, FAKE_ENC_KEY),
+        "DALTON_FEISHU_APP_SECRET": (FAKE_APP_SECRET, FAKE_ENC_KEY),
+    }
+
+
+def test_d068_write_error_raises_sanitized_error_without_secrets() -> None:
+    conn = _FakeMigrationConn(
+        revision=1,
+        vault_rows={
+            ("pm-1", "DALTON_FEISHU_APP_ID"): (FAKE_APP_ID, FAKE_ENC_KEY),
+            ("pm-1", "DALTON_FEISHU_APP_SECRET"): (FAKE_APP_SECRET, FAKE_ENC_KEY),
+        },
+        fail_on_insert_deployment=True,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        migrate_feishu_vault_credentials(
+            conn, enc_key=FAKE_ENC_KEY, pm_user_ids=["pm-1"], local_auth=False
+        )
+    err = exc_info.value
+    msg = str(err)
+    assert "step=insert_deployment_settings" in msg
+    assert "ValueError" in msg
+    assert err.__cause__ is None
+    assert err.__suppress_context__ is True
+    assert FAKE_APP_ID not in msg
+    assert FAKE_APP_SECRET not in msg
+    assert FAKE_ENC_KEY not in msg
 
 
 def test_d068_local_auth_resolves_credential_holder_or_earliest_admin() -> None:

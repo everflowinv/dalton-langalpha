@@ -130,6 +130,18 @@ def _list_local_admin_ids_sync() -> list[str]:
         return []
 
 
+_LOCAL_CREDENTIAL_HOLDER_ADMIN_SQL = (
+    "SELECT h.holder_user_id "
+    "FROM dalton_credential_holder h "
+    "JOIN dalton_user_roles r ON r.user_id = h.holder_user_id "
+    "WHERE h.singleton_id = 1 AND r.tier = 'admin'"
+)
+_LOCAL_EARLIEST_ADMIN_SQL = (
+    "SELECT user_id FROM dalton_user_roles "
+    "WHERE tier = 'admin' ORDER BY created_at ASC, user_id ASC LIMIT 1"
+)
+
+
 def _fetch_local_primary_admin_sync() -> str | None:
     """Return the team credential holder or first admin from PostgreSQL synchronously."""
     try:
@@ -139,19 +151,11 @@ def _fetch_local_primary_admin_sync() -> str | None:
 
         with psycopg.connect(get_db_connection_string(), connect_timeout=3) as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT h.holder_user_id "
-                    "FROM dalton_credential_holder h "
-                    "JOIN dalton_user_roles r ON r.user_id = h.holder_user_id "
-                    "WHERE h.singleton_id = 1 AND r.tier = 'admin'"
-                )
+                cur.execute(_LOCAL_CREDENTIAL_HOLDER_ADMIN_SQL)
                 holder = cur.fetchone()
                 if holder and holder[0] and str(holder[0]).strip():
                     return str(holder[0]).strip()
-                cur.execute(
-                    "SELECT user_id FROM dalton_user_roles "
-                    "WHERE tier = 'admin' ORDER BY created_at ASC, user_id ASC LIMIT 1"
-                )
+                cur.execute(_LOCAL_EARLIEST_ADMIN_SQL)
                 row = cur.fetchone()
                 if row and row[0] and str(row[0]).strip():
                     return str(row[0]).strip()
@@ -357,9 +361,38 @@ async def get_primary_admin_user_id(*, conn: Any = None) -> str | None:
     return pm_ids[0] if pm_ids else None
 
 
-def get_primary_admin_user_id_sync() -> str | None:
-    """Synchronous counterpart of :func:`get_primary_admin_user_id`."""
+def _fetch_local_primary_admin_on_sa_conn(sa_conn: Any) -> str | None:
+    """Resolve the local-auth primary admin on an existing SQLAlchemy sync connection."""
+    import sqlalchemy as sa
+
+    def _exists(tbl: str) -> bool:
+        row = sa_conn.execute(
+            sa.text("SELECT to_regclass(:name)"),
+            {"name": f"public.{tbl}"},
+        ).fetchone()
+        return row is not None and row[0] is not None
+
+    if _exists("dalton_credential_holder") and _exists("dalton_user_roles"):
+        holder = sa_conn.execute(sa.text(_LOCAL_CREDENTIAL_HOLDER_ADMIN_SQL)).fetchone()
+        if holder is not None and holder[0] and str(holder[0]).strip():
+            return str(holder[0]).strip()
+    if _exists("dalton_user_roles"):
+        row = sa_conn.execute(sa.text(_LOCAL_EARLIEST_ADMIN_SQL)).fetchone()
+        if row is not None and row[0] and str(row[0]).strip():
+            return str(row[0]).strip()
+    return None
+
+
+def get_primary_admin_user_id_sync(*, sa_conn: Any = None) -> str | None:
+    """Synchronous counterpart of :func:`get_primary_admin_user_id`.
+
+    When ``sa_conn`` is provided in ``local`` mode, queries run inside that SQLAlchemy
+    connection's transaction (used by Alembic migrations); non-local modes strictly read
+    ``DALTON_PM_USER_IDS[0]`` with no fallback to local admin tables.
+    """
     if is_dalton_local_auth_enabled():
+        if sa_conn is not None:
+            return _fetch_local_primary_admin_on_sa_conn(sa_conn)
         return _fetch_local_primary_admin_sync()
     pm_ids = dalton_settings.get_configured_pm_user_ids()
     return pm_ids[0] if pm_ids else None

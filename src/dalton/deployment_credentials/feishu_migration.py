@@ -16,6 +16,10 @@ from typing import Any
 
 import sqlalchemy as sa
 
+from src.dalton.access_tiers import (
+    _fetch_local_primary_admin_on_sa_conn,
+    get_primary_admin_user_id_sync,
+)
 from src.dalton.deployment_credentials.catalog import (
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
@@ -57,46 +61,39 @@ def _table_exists(conn: Any, table_name: str) -> bool:
     return row is not None and _col(row, 0, "to_regclass") is not None
 
 
+def _decode_decrypted_text(value: Any) -> str | None:
+    """Decode pgp_sym_decrypt output (str / bytes / bytearray / memoryview) as UTF-8."""
+    if value is None:
+        return None
+    if isinstance(value, memoryview):
+        value = value.tobytes()
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(value, str):
+        return value
+    return None
+
+
 def _resolve_primary_admin_sync(
     conn: Any,
     *,
     pm_user_ids: Sequence[str] | None = None,
     local_auth: bool | None = None,
 ) -> str | None:
-    """Resolve the primary administrator user ID using the active auth mode inside ``conn``."""
+    """Resolve the primary administrator user ID using the same logic as ``access_tiers``.
+
+    Strictly matches ``get_primary_admin_user_id_strict`` / ``get_primary_admin_user_id_sync``:
+    non-local auth never falls back to ``dalton_credential_holder`` / ``dalton_user_roles``.
+    """
+    if pm_user_ids is None and local_auth is None:
+        return get_primary_admin_user_id_sync(sa_conn=conn)
+
     is_local = is_dalton_local_auth_enabled() if local_auth is None else bool(local_auth)
-
-    def _query_local_admin() -> str | None:
-        if _table_exists(conn, "dalton_credential_holder") and _table_exists(
-            conn, "dalton_user_roles"
-        ):
-            holder = conn.execute(
-                sa.text(
-                    "SELECT h.holder_user_id "
-                    "FROM dalton_credential_holder h "
-                    "JOIN dalton_user_roles r ON r.user_id = h.holder_user_id "
-                    "WHERE h.singleton_id = 1 AND r.tier = 'admin'"
-                )
-            ).fetchone()
-            if holder is not None:
-                val = str(_col(holder, 0, "holder_user_id") or "").strip()
-                if val:
-                    return val
-        if _table_exists(conn, "dalton_user_roles"):
-            row = conn.execute(
-                sa.text(
-                    "SELECT user_id FROM dalton_user_roles "
-                    "WHERE tier = 'admin' ORDER BY created_at ASC, user_id ASC LIMIT 1"
-                )
-            ).fetchone()
-            if row is not None:
-                val = str(_col(row, 0, "user_id") or "").strip()
-                if val:
-                    return val
-        return None
-
     if is_local:
-        return _query_local_admin()
+        return _fetch_local_primary_admin_on_sa_conn(conn)
 
     configured_pms = (
         list(pm_user_ids) if pm_user_ids is not None else list(get_configured_pm_user_ids())
@@ -105,8 +102,36 @@ def _resolve_primary_admin_sync(
         uid = str(raw_uid or "").strip()
         if uid:
             return uid
+    return None
 
-    return _query_local_admin()
+
+def _read_vault_feishu_pair_sync(
+    conn: Any,
+    *,
+    user_id: str,
+    enc_key: str,
+) -> dict[str, str]:
+    """Read both Feishu Vault keys in one statement (sync equivalent of ``get_user_secrets_decrypted``)."""
+    rows = conn.execute(
+        sa.text(
+            "SELECT name, pgp_sym_decrypt(value, :enc_key) AS plaintext "
+            "FROM user_vault_secrets "
+            "WHERE user_id = :user_id AND name IN (:k_id, :k_secret)"
+        ),
+        {
+            "enc_key": enc_key,
+            "user_id": user_id,
+            "k_id": FEISHU_APP_ID_KEY,
+            "k_secret": FEISHU_APP_SECRET_KEY,
+        },
+    ).fetchall()
+    decrypted: dict[str, str] = {}
+    for row in rows:
+        key_name = str(_col(row, 0, "name") or "").strip()
+        decoded = _decode_decrypted_text(_col(row, 1, "plaintext"))
+        if key_name in _FEISHU_KEYS and decoded is not None:
+            decrypted[key_name] = decoded
+    return decrypted
 
 
 def migrate_feishu_vault_credentials(
@@ -167,24 +192,7 @@ def migrate_feishu_vault_credentials(
             revision=current_revision,
         )
 
-    # Step 4: require encryption key to decrypt Vault and re-encrypt into deployment_settings.
-    effective_key = enc_key
-    if effective_key is None:
-        if not encryption_configured():
-            return FeishuVaultMigrationResult(
-                migrated=False,
-                reason="encryption_unconfigured",
-                revision=current_revision,
-            )
-        effective_key = get_encryption_key()
-    if not effective_key:
-        return FeishuVaultMigrationResult(
-            migrated=False,
-            reason="encryption_unconfigured",
-            revision=current_revision,
-        )
-
-    # Step 5: resolve primary administrator user ID.
+    # Step 4: resolve primary administrator user ID (matches get_primary_admin_user_id_strict).
     owner_user_id = _resolve_primary_admin_sync(
         conn,
         pm_user_ids=pm_user_ids,
@@ -197,54 +205,66 @@ def migrate_feishu_vault_credentials(
             revision=current_revision,
         )
 
-    # Step 6: decrypt primary admin's Feishu Vault pair inside a SAVEPOINT so bad ciphertext
-    # never aborts the surrounding Alembic transaction.
-    decrypted: dict[str, str] = {}
-    for key_name in _FEISHU_KEYS:
-        begin_nested = getattr(conn, "begin_nested", None)
-        try:
-            if callable(begin_nested):
-                with begin_nested():
-                    row = conn.execute(
-                        sa.text(
-                            "SELECT pgp_sym_decrypt(value, :enc_key) AS plaintext "
-                            "FROM user_vault_secrets "
-                            "WHERE user_id = :user_id AND name = :name"
-                        ),
-                        {
-                            "enc_key": effective_key,
-                            "user_id": owner_user_id,
-                            "name": key_name,
-                        },
-                    ).fetchone()
-            else:
-                row = conn.execute(
-                    sa.text(
-                        "SELECT pgp_sym_decrypt(value, :enc_key) AS plaintext "
-                        "FROM user_vault_secrets "
-                        "WHERE user_id = :user_id AND name = :name"
-                    ),
-                    {
-                        "enc_key": effective_key,
-                        "user_id": owner_user_id,
-                        "name": key_name,
-                    },
-                ).fetchone()
-        except Exception as exc:
-            logger.warning(
-                "d068 Feishu Vault decryption skipped for %s (%s)",
-                key_name,
-                type(exc).__name__,
+    # Step 5: check whether Vault holds a complete Feishu pair before requiring BYOK_ENCRYPTION_KEY
+    # (empty DB, no Vault rows, or half-pair skip cleanly even when encryption key is unset).
+    vault_name_rows = conn.execute(
+        sa.text(
+            "SELECT name FROM user_vault_secrets "
+            "WHERE user_id = :user_id AND name IN (:k_id, :k_secret)"
+        ),
+        {
+            "user_id": owner_user_id,
+            "k_id": FEISHU_APP_ID_KEY,
+            "k_secret": FEISHU_APP_SECRET_KEY,
+        },
+    ).fetchall()
+    present_vault_keys = {str(_col(r, 0, "name") or "").strip() for r in vault_name_rows}
+    if not set(_FEISHU_KEYS).issubset(present_vault_keys):
+        return FeishuVaultMigrationResult(
+            migrated=False,
+            reason="vault_credentials_missing_or_invalid",
+            revision=current_revision,
+        )
+
+    # Step 6: require BYOK_ENCRYPTION_KEY when Vault holds a complete Feishu pair so d068 is not
+    # silently marked applied without migrating existing credentials.
+    effective_key = enc_key
+    if effective_key is None and encryption_configured():
+        effective_key = get_encryption_key()
+    if not effective_key:
+        raise RuntimeError(
+            "d068 migration failed: primary administrator Vault contains a Feishu "
+            "credential pair but BYOK_ENCRYPTION_KEY is not configured; configure "
+            "BYOK_ENCRYPTION_KEY and re-run migrations."
+        )
+
+    # Step 7: decrypt both Vault keys in a single query inside a SAVEPOINT so bad ciphertext
+    # never aborts the surrounding Alembic transaction and both keys come from one snapshot.
+    begin_nested = getattr(conn, "begin_nested", None)
+    try:
+        if callable(begin_nested):
+            with begin_nested():
+                decrypted = _read_vault_feishu_pair_sync(
+                    conn,
+                    user_id=owner_user_id,
+                    enc_key=effective_key,
+                )
+        else:
+            decrypted = _read_vault_feishu_pair_sync(
+                conn,
+                user_id=owner_user_id,
+                enc_key=effective_key,
             )
-            return FeishuVaultMigrationResult(
-                migrated=False,
-                reason="vault_decrypt_failed",
-                revision=current_revision,
-            )
-        if row is not None:
-            raw_val = _col(row, 0, "plaintext")
-            if isinstance(raw_val, str):
-                decrypted[key_name] = raw_val
+    except Exception as exc:
+        logger.warning(
+            "d068 Feishu Vault decryption skipped (%s)",
+            type(exc).__name__,
+        )
+        return FeishuVaultMigrationResult(
+            migrated=False,
+            reason="vault_decrypt_failed",
+            revision=current_revision,
+        )
 
     app_id, id_invalid = _validate_credential_value(decrypted.get(FEISHU_APP_ID_KEY))
     app_secret, sec_invalid = _validate_credential_value(decrypted.get(FEISHU_APP_SECRET_KEY))
@@ -255,64 +275,73 @@ def migrate_feishu_vault_credentials(
             revision=current_revision,
         )
 
-    # Step 7: insert encrypted pair with ON CONFLICT DO NOTHING, bump revision, append audit.
-    inserted_names: list[str] = []
-    for key_name, plaintext in (
-        (FEISHU_APP_ID_KEY, app_id),
-        (FEISHU_APP_SECRET_KEY, app_secret),
-    ):
-        res = conn.execute(
-            sa.text(
-                "INSERT INTO deployment_settings (name, value, updated_at) "
-                "VALUES (:name, pgp_sym_encrypt(:plaintext, :enc_key), NOW()) "
-                "ON CONFLICT (name) DO NOTHING"
-            ),
-            {"name": key_name, "plaintext": plaintext, "enc_key": effective_key},
-        )
-        rowcount = getattr(res, "rowcount", 1)
-        if rowcount is None or rowcount > 0:
-            inserted_names.append(key_name)
+    # Step 8: insert encrypted pair with ON CONFLICT DO NOTHING, bump revision, append audit.
+    # Catch any DB/encryption error and re-raise without bound parameters so secrets never leak.
+    write_step = "insert_deployment_settings"
+    try:
+        inserted_names: list[str] = []
+        for key_name, plaintext in (
+            (FEISHU_APP_ID_KEY, app_id),
+            (FEISHU_APP_SECRET_KEY, app_secret),
+        ):
+            res = conn.execute(
+                sa.text(
+                    "INSERT INTO deployment_settings (name, value, updated_at) "
+                    "VALUES (:name, pgp_sym_encrypt(:plaintext, :enc_key), NOW()) "
+                    "ON CONFLICT (name) DO NOTHING"
+                ),
+                {"name": key_name, "plaintext": plaintext, "enc_key": effective_key},
+            )
+            rowcount = getattr(res, "rowcount", 1)
+            if rowcount is None or rowcount > 0:
+                inserted_names.append(key_name)
 
-    if not inserted_names:
-        return FeishuVaultMigrationResult(
-            migrated=False,
-            reason="already_present",
-            revision=current_revision,
-        )
+        if not inserted_names:
+            return FeishuVaultMigrationResult(
+                migrated=False,
+                reason="already_present",
+                revision=current_revision,
+            )
 
-    new_revision = current_revision + 1
-    conn.execute(
-        sa.text(
-            "UPDATE dalton_deployment_settings_meta "
-            "SET revision = :revision, updated_at = NOW(), updated_by = :actor "
-            "WHERE singleton = TRUE"
-        ),
-        {"revision": new_revision, "actor": MIGRATION_D068_ACTOR},
-    )
-
-    audit_rows = (
-        (FEISHU_APP_ID_KEY, app_id[:200]),
-        (FEISHU_APP_SECRET_KEY, _secret_fingerprint(effective_key, app_secret)),
-    )
-    for key_name, fingerprint in audit_rows:
-        if key_name not in inserted_names:
-            continue
+        write_step = "update_settings_meta"
+        new_revision = current_revision + 1
         conn.execute(
             sa.text(
-                "INSERT INTO dalton_deployment_settings_audit ("
-                "    revision, actor_user_id, setting_name, action, "
-                "    previous_source, value_fingerprint, client_ip"
-                ") VALUES ("
-                "    :revision, :actor, :name, 'set', 'unset', :fingerprint, NULL"
-                ")"
+                "UPDATE dalton_deployment_settings_meta "
+                "SET revision = :revision, updated_at = NOW(), updated_by = :actor "
+                "WHERE singleton = TRUE"
             ),
-            {
-                "revision": new_revision,
-                "actor": MIGRATION_D068_ACTOR,
-                "name": key_name,
-                "fingerprint": fingerprint,
-            },
+            {"revision": new_revision, "actor": MIGRATION_D068_ACTOR},
         )
+
+        write_step = "insert_settings_audit"
+        audit_rows = (
+            (FEISHU_APP_ID_KEY, app_id[:200]),
+            (FEISHU_APP_SECRET_KEY, _secret_fingerprint(effective_key, app_secret)),
+        )
+        for key_name, fingerprint in audit_rows:
+            if key_name not in inserted_names:
+                continue
+            conn.execute(
+                sa.text(
+                    "INSERT INTO dalton_deployment_settings_audit ("
+                    "    revision, actor_user_id, setting_name, action, "
+                    "    previous_source, value_fingerprint, client_ip"
+                    ") VALUES ("
+                    "    :revision, :actor, :name, 'set', 'unset', :fingerprint, NULL"
+                    ")"
+                ),
+                {
+                    "revision": new_revision,
+                    "actor": MIGRATION_D068_ACTOR,
+                    "name": key_name,
+                    "fingerprint": fingerprint,
+                },
+            )
+    except Exception as exc:
+        raise RuntimeError(
+            f"d068 migration failed at step={write_step} ({type(exc).__name__})"
+        ) from None
 
     logger.info(
         "d068 migrated dedicated Feishu credentials into deployment_settings (revision=%s)",

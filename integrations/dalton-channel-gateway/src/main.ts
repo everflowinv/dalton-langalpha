@@ -186,6 +186,7 @@ export async function prepareGatewayRuntime(
         config,
         runtimeCreds,
         effectiveEnv,
+        logger,
       );
     } catch (err) {
       if (err instanceof VaultBootstrapError) {

@@ -3,16 +3,17 @@
 <!--
   LaunchAgent template for Dalton Channel Gateway (127.0.0.1:8962).
   Zero plaintext platform credentials are stored in this plist or in any env file:
-    - Channel credentials and runtime switches (Feishu, Discord, Weixin, WEB_BASE_URL,
-      status feedback, colleague dispatch) are fetched in memory once at startup from
+    - Channel credentials (Feishu, Discord) are fetched in memory once at startup from
       POST /api/v1/dalton/channels/internal/runtime-credentials
       (DALTON_FEISHU_CREDENTIAL_SOURCE=deployment).
+    - Existing B5 switches and WEB_BASE_URL stay in this plist during Step 3a as explicit
+      process-env overrides until Step 3b opens web editing.
     - INTERNAL_SERVICE_TOKEN is read from an owner-only (chmod 0600) regular file at
       __HOME__/.config/dalton/channel-gateway.env via DALTON_CHANNEL_GATEWAY_ENV_FILE.
   Install to ~/Library/LaunchAgents/com.dalton.channel-gateway.plist:
     1. Build the bundle: cd integrations/dalton-channel-gateway && pnpm install && pnpm build
     2. Create ~/.config/dalton/channel-gateway.env (mode 0600) containing INTERNAL_SERVICE_TOKEN.
-    3. Replace __PROJECT_DIR__, __NODE_BIN__, __HOME__, __LOG_DIR__, and __DALTON_GATEWAY_MODE__.
+    3. Replace __PROJECT_DIR__, __NODE_BIN__, __HOME__, __LOG_DIR__, __WEB_BASE_URL__, __DALTON_GATEWAY_MODE__, and boolean switches.
     4. Load with: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dalton.channel-gateway.plist
 -->
 <plist version="1.0">
@@ -42,11 +43,21 @@
     <string>__DALTON_GATEWAY_MODE__</string>
     <key>DALTON_BACKEND_URL</key>
     <string>http://127.0.0.1:8000</string>
+    <key>WEB_BASE_URL</key>
+    <string>__WEB_BASE_URL__</string>
     <key>DALTON_CHANNEL_GATEWAY_ENV_FILE</key>
     <string>__HOME__/.config/dalton/channel-gateway.env</string>
-    <!-- Channel credentials and B5 toggles are loaded once at startup from backend deployment settings. -->
+    <key>DALTON_COLLEAGUE_DISPATCH_ENABLED</key>
+    <string>true</string>
+    <!-- Channel credentials are loaded once at startup from backend deployment settings; B5 switches stay here until Step 3b. -->
+    <key>DALTON_FEISHU_ENABLED</key>
+    <string>__DALTON_FEISHU_ENABLED__</string>
     <key>DALTON_FEISHU_CREDENTIAL_SOURCE</key>
     <string>deployment</string>
+    <key>DALTON_DISCORD_ENABLED</key>
+    <string>__DALTON_DISCORD_ENABLED__</string>
+    <key>DALTON_WEIXIN_ENABLED</key>
+    <string>__DALTON_WEIXIN_ENABLED__</string>
     <key>DALTON_WEIXIN_API_BASE_URL</key>
     <string>https://ilinkai.weixin.qq.com</string>
   </dict>

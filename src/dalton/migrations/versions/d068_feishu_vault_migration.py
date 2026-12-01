@@ -7,6 +7,11 @@ audit rows (``actor_user_id='system:migration_d068'``). Original rows in
 ``user_vault_secrets`` are preserved intact so rollback is lossless, and
 ``downgrade()`` is a no-op.
 
+When the primary administrator's Vault contains a complete Feishu credential pair
+but ``BYOK_ENCRYPTION_KEY`` is missing, ``upgrade()`` raises so Alembic does not
+mark ``d068`` applied. Offline ``--sql`` mode skips data migration to avoid
+writing secrets into generated SQL scripts.
+
 Revision ID: d068
 Revises: d067
 Create Date: 2026-12-01

@@ -1,3 +1,4 @@
+import type { SubsystemLogger } from "./shared/logger.js";
 import {
   type LoadedDeploymentRuntimeCredentials,
   loadSecureGatewayEnvFile,
@@ -191,14 +192,7 @@ export function loadConfig(
       ? "deployment"
       : mergedCredSourceRaw === "vault"
         ? "vault"
-        : mergedCredSourceRaw === "env"
-          ? "env"
-          : mode === "outgoing" &&
-              !rawEnvFeishuAppId &&
-              !rawEnvFeishuAppSecret &&
-              parseBool(mergedEnv.DALTON_FEISHU_ENABLED, false)
-            ? "vault"
-            : "env";
+        : "env";
 
   // In `"vault"` mode, environment Feishu credentials are strictly ignored so failed Vault loads never fall back to env.
   const feishuAppId =
@@ -318,13 +312,55 @@ export function applyDeploymentRuntimeCredentials<
   config: T,
   runtime: LoadedDeploymentRuntimeCredentials,
   explicitEnv: NodeJS.ProcessEnv = {},
+  logger?: SubsystemLogger,
 ): T {
-  const hasExplicitFeishuCreds =
-    hasExplicitEnvValue(explicitEnv, "DALTON_FEISHU_APP_ID") ||
-    hasExplicitEnvValue(explicitEnv, "DALTON_FEISHU_APP_SECRET");
-  const hasExplicitDiscordCreds =
-    hasExplicitEnvValue(explicitEnv, "DALTON_DISCORD_BOT_TOKEN") ||
-    hasExplicitEnvValue(explicitEnv, "DALTON_DISCORD_APPLICATION_ID");
+  const hasExplicitFeishuId = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_FEISHU_APP_ID",
+  );
+  const hasExplicitFeishuSecret = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_FEISHU_APP_SECRET",
+  );
+  const hasCompleteExplicitFeishuPair =
+    hasExplicitFeishuId && hasExplicitFeishuSecret;
+  if (hasExplicitFeishuId !== hasExplicitFeishuSecret) {
+    logger?.warn(
+      "Ignoring partial Feishu process-env credential override; using fetched runtime credentials",
+      {
+        presentKey: hasExplicitFeishuId
+          ? "DALTON_FEISHU_APP_ID"
+          : "DALTON_FEISHU_APP_SECRET",
+        missingKey: hasExplicitFeishuId
+          ? "DALTON_FEISHU_APP_SECRET"
+          : "DALTON_FEISHU_APP_ID",
+      },
+    );
+  }
+
+  const hasExplicitDiscordToken = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_DISCORD_BOT_TOKEN",
+  );
+  const hasExplicitDiscordAppId = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_DISCORD_APPLICATION_ID",
+  );
+  const hasCompleteExplicitDiscordPair =
+    hasExplicitDiscordToken && hasExplicitDiscordAppId;
+  if (hasExplicitDiscordToken !== hasExplicitDiscordAppId) {
+    logger?.warn(
+      "Ignoring partial Discord process-env credential override; using fetched runtime credentials",
+      {
+        presentKey: hasExplicitDiscordToken
+          ? "DALTON_DISCORD_BOT_TOKEN"
+          : "DALTON_DISCORD_APPLICATION_ID",
+        missingKey: hasExplicitDiscordToken
+          ? "DALTON_DISCORD_APPLICATION_ID"
+          : "DALTON_DISCORD_BOT_TOKEN",
+      },
+    );
+  }
 
   const webBaseUrl =
     !hasExplicitEnvValue(explicitEnv, "WEB_BASE_URL") && runtime.webBaseUrl
@@ -393,19 +429,19 @@ export function applyDeploymentRuntimeCredentials<
     channels: {
       feishu: {
         enabled: feishuEnabled,
-        appId: hasExplicitFeishuCreds
+        appId: hasCompleteExplicitFeishuPair
           ? config.channels.feishu.appId
           : runtime.feishu.appId,
-        appSecret: hasExplicitFeishuCreds
+        appSecret: hasCompleteExplicitFeishuPair
           ? config.channels.feishu.appSecret
           : runtime.feishu.appSecret,
       },
       discord: {
         enabled: discordEnabled,
-        botToken: hasExplicitDiscordCreds
+        botToken: hasCompleteExplicitDiscordPair
           ? config.channels.discord.botToken
           : runtime.discord.botToken,
-        applicationId: hasExplicitDiscordCreds
+        applicationId: hasCompleteExplicitDiscordPair
           ? config.channels.discord.applicationId
           : runtime.discord.applicationId,
       },
