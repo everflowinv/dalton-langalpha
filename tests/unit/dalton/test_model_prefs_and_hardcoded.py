@@ -831,9 +831,8 @@ async def test_yaml_audit_timeout_s_preserves_positive_float_without_user_range_
 async def test_audit_entry_points_use_user_and_pm_dalton_audit_preferences(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify aaudit_draft, label_figures_with_status, and judge_figures_batch_with_llm resolve audit model/fallbacks/timeout via model_prefs."""
+    """Verify aaudit_draft and judge_figures_batch_with_llm resolve audit model/fallbacks/timeout via model_prefs."""
     from src.dalton.publish import audit as audit_mod
-    from src.dalton.publish import numbers as numbers_mod
 
     prefs_by_user: dict[str, dict[str, Any]] = {
         "user-analyst": {
@@ -873,7 +872,6 @@ async def test_audit_entry_points_use_user_and_pm_dalton_audit_preferences(
         )
 
     stub = create_autospec(assist_mod.assist_json, side_effect=_stub_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", stub)
     monkeypatch.setattr(audit_mod, "assist_json", stub)
 
     draft = "## 业绩\n公司2Q26广告收入为512亿美元，同比增长21%。\n"
@@ -886,11 +884,11 @@ async def test_audit_entry_points_use_user_and_pm_dalton_audit_preferences(
     await audit_mod.aaudit_draft(
         draft, provenance_records=prov, use_llm_judge=True, user_id="user-analyst"
     )
-    assert {c["task"] for c in seen_calls} == {"audit.label_figures", "audit.judge"}
+    assert {c["task"] for c in seen_calls} == {"audit.judge"}
     for call in seen_calls:
         assert call["model"] == "claude-opus-5-5-oauth"
         assert call["fallback_models"] == ["grok-4.7-oauth"]
-        assert call["timeout_s"] == 240
+        assert call["timeout_s"] == 90.0
         assert call["deadline"] is not None
 
 

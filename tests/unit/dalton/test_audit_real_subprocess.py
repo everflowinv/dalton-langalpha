@@ -66,8 +66,9 @@ async def test_small_audit_runs_real_subprocess_and_matches_double(
     )
     elapsed = time.monotonic() - t0
 
-    # Both figures verified through the prov: footnotes matched both numbers.
-    assert _summaries(real) == (2, 2, 0, 0, True, ("$1,234 million", "$456 million"))
+    # With model-first judging disabled, citation existence checks run in the real
+    # subprocess and return both readable citations pending verification identically.
+    assert _summaries(real) == (2, 0, 2, 0, False, ())
     assert real.inputs_sha256  # the identity hash also survived the round trip
     assert elapsed < 20.0, f"real-subprocess audit took {elapsed:.1f}s; too slow for CI"
 

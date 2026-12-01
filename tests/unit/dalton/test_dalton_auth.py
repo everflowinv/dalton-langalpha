@@ -1100,7 +1100,6 @@ class TestNoOwnerFallbackWhenUserMissing:
             explain_model_availability,
         )
         from src.dalton.publish.audit import aaudit_draft, judge_figures_batch_with_llm
-        from src.dalton.publish.numbers import label_figures_with_status
         from src.dalton.publish.review import ReviewBundle, run_review
         from src.dalton.publish.service import run_check_draft
         from src.dalton.services.provider_status import (
@@ -1136,9 +1135,6 @@ class TestNoOwnerFallbackWhenUserMissing:
 
         with pytest.raises(ValueError, match="user_id is required"):
             await aaudit_draft("# draft", use_llm_judge=False, user_id="")
-
-        with pytest.raises(ValueError, match="user_id is required"):
-            await label_figures_with_status("# draft", [], user_id="")
 
         bundle = ReviewBundle(
             title="t", kind="topic", draft_markdown="# d", audit_summary={}

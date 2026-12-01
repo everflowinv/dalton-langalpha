@@ -1,6 +1,6 @@
-"""Regression tests for lane 145 check_draft redesign: metric-period matching, unit conversion,
-batch judging (50/batch, concurrency 8, split-half timeout retry), paragraph incremental cache,
-non-verifiable figure skipping, and categorized audit report rendering.
+"""Tests for check_draft model-first batching (30–50/batch, token-bounded, concurrency 8,
+split-half timeout retry), incremental paragraph cache, non-verifiable skip rules,
+report categorization, and tool signature stability.
 """
 
 from __future__ import annotations
@@ -15,11 +15,9 @@ import pytest
 from src.dalton import auth as dalton_auth
 from src.dalton.llm.assist import AssistResult, assist_json
 from src.dalton.publish import audit as audit_mod
-from src.dalton.publish import numbers as numbers_mod
 from src.dalton.publish import service as publish_svc
 from src.dalton.publish.audit import (
     aaudit_draft,
-    classify_unverified_reason,
     judge_figures_batch_with_llm,
     render_audit_md,
 )
@@ -29,335 +27,15 @@ from src.dalton.tools.publish_tools import check_draft
 
 
 # ---------------------------------------------------------------------------
-# 1. Real false-positive regressions: metric + period first, unit conversion,
-#    derived percentages, and true conflicts only on same metric + same period
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_false_positive_variance_pct_vs_revenue_cny_mn_is_unverified_not_conflict() -> None:
-    """Real prod case #1: '总营收指引中点较一致预期差异 2.8%' vs evidence '2210.0 CNY_mn'
-    must be unverified ('来源里没有该项'), never source_conflict or unit mismatch."""
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-REV-01",
-                "period": "4Q26",
-                "fact": "4Q26 总营收为 2210.0 CNY_mn。",
-                "figures": [
-                    {
-                        "metric": "总营收",
-                        "value": 2210.0,
-                        "unit": "CNY_mn",
-                        "period": "4Q26",
-                        "label": "reported",
-                    }
-                ],
-            }
-        ]
-    }
-    draft = (
-        "# 财报点评\n\n"
-        "4Q26 总营收指引中点较一致预期差异 2.8% [引用1]。\n\n"
-        "## 引用\n"
-        "[引用1]: evidence:E-REV-01\n"
-    )
-    res = await aaudit_draft(
-        draft,
-        thesis_doc=thesis_doc,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert len(res.contradicted) == 0, f"Unexpected conflicts: {res.contradicted}"
-    assert len(res.unverified) == 1
-    item = res.unverified[0]
-    assert item["raw"] == "2.8%"
-    assert item["reason"] == "unverified"
-    assert "量纲" not in str(item.get("hint") or "")
-    assert classify_unverified_reason(item) == "来源里没有该项"
-
-
-@pytest.mark.asyncio
-async def test_false_positive_gaap_op_income_vs_non_gaap_or_segment_or_other_period() -> None:
-    """Real prod case #2: 'GAAP 营业利润 8.45 亿元' vs Non-GAAP / segment / other period '1076.21 CNY_mn'
-    must be unverified ('来源里没有该项'), never source_conflict; while same metric + same period
-    845.0 CNY_mn verifies cleanly and differing same-metric same-period value IS source_conflict."""
-    # Case A: Evidence only has Non-GAAP 营业利润 1076.21 CNY_mn (different accounting basis)
-    thesis_non_gaap = {
-        "evidence": [
-            {
-                "id": "E-OP-01",
-                "period": "3Q26",
-                "fact": "3Q26 Non-GAAP 营业利润为 1076.21 CNY_mn。",
-                "figures": [
-                    {
-                        "metric": "Non-GAAP 营业利润",
-                        "value": 1076.21,
-                        "unit": "CNY_mn",
-                        "period": "3Q26",
-                        "label": "reported",
-                    }
-                ],
-            },
-            {
-                "id": "E-OP-SEG",
-                "period": "3Q26",
-                "fact": "3Q26 核心本地商业营业利润为 1076.21 CNY_mn。",
-                "figures": [
-                    {
-                        "metric": "核心本地商业营业利润",
-                        "value": 1076.21,
-                        "unit": "CNY_mn",
-                        "period": "3Q26",
-                        "label": "reported",
-                    }
-                ],
-            },
-            {
-                "id": "E-OP-OTHER-P",
-                "period": "2Q26",
-                "fact": "2Q26 GAAP 营业利润为 1076.21 CNY_mn。",
-                "figures": [
-                    {
-                        "metric": "GAAP 营业利润",
-                        "value": 1076.21,
-                        "unit": "CNY_mn",
-                        "period": "2Q26",
-                        "label": "reported",
-                    }
-                ],
-            },
-            {
-                "id": "E-OP-MATCH",
-                "period": "3Q26",
-                "fact": "3Q26 Non-GAAP 营业利润为 1076.21 CNY_mn；3Q26 GAAP 营业利润为 845.0 CNY_mn。",
-                "figures": [
-                    {
-                        "metric": "Non-GAAP 营业利润",
-                        "value": 1076.21,
-                        "unit": "CNY_mn",
-                        "period": "3Q26",
-                        "label": "reported",
-                    },
-                    {
-                        "metric": "GAAP 营业利润",
-                        "value": 845.0,
-                        "unit": "CNY_mn",
-                        "period": "3Q26",
-                        "label": "reported",
-                    },
-                ],
-            },
-            {
-                "id": "E-OP-CONFLICT",
-                "period": "3Q26",
-                "fact": "3Q26 GAAP 营业利润为 1076.21 CNY_mn。",
-                "figures": [
-                    {
-                        "metric": "GAAP 营业利润",
-                        "value": 1076.21,
-                        "unit": "CNY_mn",
-                        "period": "3Q26",
-                        "label": "reported",
-                    }
-                ],
-            },
-        ]
-    }
-
-    draft_unverified = (
-        "# 财报点评\n\n"
-        "3Q26 GAAP 营业利润为 8.45 亿元 [引用1]。\n"
-        "3Q26 GAAP 营业利润为 8.45 亿元 [引用2]。\n"
-        "3Q26 GAAP 营业利润为 8.45 亿元 [引用3]。\n\n"
-        "## 引用\n"
-        "[引用1]: evidence:E-OP-01\n"
-        "[引用2]: evidence:E-OP-SEG\n"
-        "[引用3]: evidence:E-OP-OTHER-P\n"
-    )
-    res_unv = await aaudit_draft(
-        draft_unverified,
-        thesis_doc=thesis_non_gaap,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert len(res_unv.contradicted) == 0, f"Expected 0 conflicts, got: {res_unv.contradicted}"
-    assert len(res_unv.unverified) == 3
-    assert all(classify_unverified_reason(u) == "来源里没有该项" for u in res_unv.unverified)
-
-    # Case B: Unit conversion 8.45 亿元 == 845.0 CNY_mn == 845 百万元 == 845,000,000 元; % == pct == bps
-    draft_match = (
-        "# 单位换算核验\n\n"
-        "3Q26 GAAP 营业利润为 8.45 亿元 [引用1]，折合 845 百万元 [引用1] 或 845,000,000 元 [引用1]。\n"
-        "3Q26 毛利率变动 2.8% [引用2]，即 2.8 pct [引用2] 或 280 bps [引用2]。\n\n"
-        "## 引用\n"
-        "[引用1]: evidence:E-OP-MATCH\n"
-        "[引用2]: evidence:E-PCT-MATCH\n"
-    )
-    thesis_with_pct = {
-        "evidence": [
-            *thesis_non_gaap["evidence"],
-            {
-                "id": "E-PCT-MATCH",
-                "period": "3Q26",
-                "fact": "3Q26 毛利率变动 2.8 pct。",
-                "figures": [
-                    {
-                        "metric": "毛利率变动",
-                        "value": 2.8,
-                        "unit": "pct",
-                        "period": "3Q26",
-                        "label": "reported",
-                    }
-                ],
-            },
-        ]
-    }
-    res_match = await aaudit_draft(
-        draft_match,
-        thesis_doc=thesis_with_pct,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert res_match.passed, f"Unexpected unmatched: {res_match.unmatched}"
-    assert res_match.matched == 6
-
-    # Case C: True conflict when EXACT same metric + same period + compatible dimension disagree
-    draft_conflict = (
-        "# 真实冲突\n\n"
-        "3Q26 GAAP 营业利润为 8.45 亿元 [引用1]。\n\n"
-        "## 引用\n"
-        "[引用1]: evidence:E-OP-CONFLICT\n"
-    )
-    res_conf = await aaudit_draft(
-        draft_conflict,
-        thesis_doc=thesis_non_gaap,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert len(res_conf.contradicted) == 1
-    assert res_conf.contradicted[0]["reason"] == "source_conflict"
-
-
-@pytest.mark.asyncio
-async def test_derived_percentage_computed_from_source_raw_values(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Derived percentages are NOT guessed deterministically without explicit operands;
-    they verify as ``derived`` when the judge supplies an explicit formula + two verbatim anchored operands."""
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-GUID-CONS",
-                "period": "4Q26",
-                "fact": "4Q26 总营收指引中点为 2250.0 CNY_mn，市场一致预期总营收为 2188.7 CNY_mn。",
-                "figures": [
-                    {"metric": "总营收指引中点", "value": 2250.0, "unit": "CNY_mn", "period": "4Q26"},
-                    {"metric": "一致预期总营收", "value": 2188.7, "unit": "CNY_mn", "period": "4Q26"},
-                ],
-            },
-            {
-                "id": "E-REV-YOY",
-                "fact": "3Q26 总营收为 1150.0 CNY_mn，3Q25 总营收为 1000.0 CNY_mn。",
-                "figures": [
-                    {"metric": "总营收", "value": 1150.0, "unit": "CNY_mn", "period": "3Q26"},
-                    {"metric": "总营收", "value": 1000.0, "unit": "CNY_mn", "period": "3Q25"},
-                ],
-            },
-            {
-                "id": "E-OPM",
-                "period": "3Q26",
-                "fact": "3Q26 GAAP 营业利润 845.0 CNY_mn，总营收 8450.0 CNY_mn。",
-                "figures": [
-                    {"metric": "GAAP 营业利润", "value": 845.0, "unit": "CNY_mn", "period": "3Q26"},
-                    {"metric": "总营收", "value": 8450.0, "unit": "CNY_mn", "period": "3Q26"},
-                ],
-            },
-        ]
-    }
-    draft = (
-        "# 百分比计算核验\n\n"
-        "4Q26 总营收指引中点较一致预期差异 2.8% [引用1]。\n"
-        "3Q26 总营收同比增速 15.0% [引用2]。\n"
-        "3Q26 GAAP 营业利润率 10.0% [引用3]。\n\n"
-        "## 引用\n"
-        "[引用1]: evidence:E-GUID-CONS\n"
-        "[引用2]: evidence:E-REV-YOY\n"
-        "[引用3]: evidence:E-OPM\n"
-    )
-    # Without LLM explicit operands, derived ratios are NOT brute-forced from source items
-    res_no_llm = await aaudit_draft(
-        draft, thesis_doc=thesis_doc, use_llm_judge=False, user_id="local-dev-user"
-    )
-    assert res_no_llm.matched == 0
-    assert len(res_no_llm.unverified) == 3
-
-    async def _derived_assist(
-        task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kwargs: Any
-    ) -> AssistResult:
-        if task == "audit.label_figures":
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {"id": f["id"], "metric": f.get("metric") or "", "period": f.get("period") or "", "unit": "pct", "kind": "derived"}
-                        for f in payload.get("extracted_figures") or []
-                    ],
-                    "extra_figures": [],
-                },
-                model="test-model",
-            )
-        items = []
-        for f in payload.get("figures") or []:
-            raw = f["raw"]
-            if raw == "2.8%":
-                items.append({
-                    "id": f["id"], "verdict": "derived", "formula": "variance", "quote_metric_raw": "总营收指引中点",
-                    "operands": [
-                        {"source_id": "E-GUID-CONS", "quote": "4Q26 总营收指引中点为 2250.0 CNY_mn", "quote_number_raw": "2250.0", "quote_metric_raw": "总营收指引中点", "period": "4Q26"},
-                        {"source_id": "E-GUID-CONS", "quote": "市场一致预期总营收为 2188.7 CNY_mn", "quote_number_raw": "2188.7", "quote_metric_raw": "市场一致预期总营收", "period": "4Q26"},
-                    ],
-                    "explanation": "(2250.0 - 2188.7) / 2188.7 = 2.8%",
-                })
-            elif raw == "15.0%":
-                items.append({
-                    "id": f["id"], "verdict": "derived", "formula": "growth", "quote_metric_raw": "总营收",
-                    "operands": [
-                        {"source_id": "E-REV-YOY", "quote": "3Q26 总营收为 1150.0 CNY_mn", "quote_number_raw": "1150.0", "quote_metric_raw": "总营收", "period": "3Q26"},
-                        {"source_id": "E-REV-YOY", "quote": "3Q25 总营收为 1000.0 CNY_mn", "quote_number_raw": "1000.0", "quote_metric_raw": "总营收", "period": "3Q25"},
-                    ],
-                    "explanation": "(1150 - 1000) / 1000 = 15.0%",
-                })
-            else:
-                items.append({
-                    "id": f["id"], "verdict": "derived", "formula": "ratio", "quote_metric_raw": "GAAP 营业利润",
-                    "operands": [
-                        {"source_id": "E-OPM", "quote": "3Q26 GAAP 营业利润 845.0 CNY_mn", "quote_number_raw": "845.0", "quote_metric_raw": "GAAP 营业利润", "period": "3Q26"},
-                        {"source_id": "E-OPM", "quote": "总营收 8450.0 CNY_mn", "quote_number_raw": "8450.0", "quote_metric_raw": "总营收", "period": "3Q26"},
-                    ],
-                    "explanation": "845 / 8450 = 10.0%",
-                })
-        return AssistResult(ok=True, data={"items": items}, model="test-model")
-
-    stub = create_autospec(assist_json, side_effect=_derived_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", stub)
-    monkeypatch.setattr(audit_mod, "assist_json", stub)
-
-    res = await aaudit_draft(
-        draft, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user"
-    )
-    assert res.passed, f"Unexpected unmatched: {res.unmatched}"
-    assert res.matched == 3
-    assert all(m["kind"] == "derived" for m in res.matches)
-
-
-# ---------------------------------------------------------------------------
-# 2. Batch judging: 50 figures in 1 call, concurrency 8, single-batch timeout
+# 1. Batch judging: 50 figures in 1 call, concurrency 8, single-batch timeout
 #    splits in half and retries once (all doubles via create_autospec)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_batch_judge_50_figures_single_call(monkeypatch: pytest.MonkeyPatch) -> None:
-    """50 unfootnoted figures in one section must be judged in a single audit.judge LLM call."""
+    """50 figures in one section are judged in a single audit.judge LLM call
+    with deduplicated candidate_sources_pool."""
     assert get_dalton_config().publish.audit_concurrency == 8
     assert get_dalton_config().publish.audit_judge_batch_size == 50
 
@@ -386,6 +64,7 @@ async def test_batch_judge_50_figures_single_call(monkeypatch: pytest.MonkeyPatc
     }
 
     judge_batch_sizes: list[int] = []
+    pool_sizes: list[int] = []
 
     async def _fake_assist(
         task: str,
@@ -394,47 +73,29 @@ async def test_batch_judge_50_figures_single_call(monkeypatch: pytest.MonkeyPatc
         schema: dict[str, Any],
         **kwargs: Any,
     ) -> AssistResult:
-        if task == "audit.label_figures":
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {
-                            "id": f["id"],
-                            "metric": f.get("metric") or "",
-                            "period": "3Q26",
-                            "unit": f.get("unit") or "CNY_100mn",
-                            "kind": "reported",
-                        }
-                        for f in payload.get("extracted_figures") or []
-                    ],
-                    "extra_figures": [],
-                },
-                model="test-model",
+        assert task == "audit.judge"
+        figs = payload.get("figures") or []
+        judge_batch_sizes.append(len(figs))
+        pool_sizes.append(len(payload.get("candidate_sources_pool") or []))
+        items = []
+        for f in figs:
+            raw_val = f["raw"]
+            sent = f.get("sentence") or ""
+            tag = sent.split("业务分项")[1].split(" ")[0]
+            quote = f"3Q26 业务分项{tag} 收入为 {raw_val}"
+            items.append(
+                {
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": "E-BATCH-50",
+                    "quote": quote,
+                    "quote_number_raw": raw_val,
+                    "explanation": "exact match",
+                }
             )
-        if task == "audit.judge":
-            figs = payload.get("figures") or []
-            judge_batch_sizes.append(len(figs))
-            items = []
-            for f in figs:
-                raw_val = f["raw"]
-                quote = f"3Q26 {f['metric']}为 {raw_val}"
-                items.append(
-                    {
-                        "id": f["id"],
-                        "verdict": "supported",
-                        "matched_source_id": "E-BATCH-50",
-                        "quote": quote,
-                        "quote_number_raw": raw_val,
-                        "quote_metric_raw": f["metric"],
-                        "explanation": "exact match",
-                    }
-                )
-            return AssistResult(ok=True, data={"items": items}, model="test-model")
-        return AssistResult(ok=False, error="unexpected")
+        return AssistResult(ok=True, data={"items": items}, model="test-model")
 
     stub = create_autospec(assist_json, side_effect=_fake_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", stub)
     monkeypatch.setattr(audit_mod, "assist_json", stub)
 
     res = await aaudit_draft(
@@ -444,6 +105,7 @@ async def test_batch_judge_50_figures_single_call(monkeypatch: pytest.MonkeyPatc
         user_id="local-dev-user",
     )
     assert judge_batch_sizes == [50], f"Expected 1 judge call of 50 figures, got {judge_batch_sizes}"
+    assert pool_sizes == [1], f"Shared source should be sent once in pool, got {pool_sizes}"
     assert res.matched == 50
     assert len(res.unmatched) == 0
 
@@ -480,49 +142,24 @@ async def test_batch_judge_concurrency_reaches_8(monkeypatch: pytest.MonkeyPatch
         **kwargs: Any,
     ) -> AssistResult:
         nonlocal in_flight, max_in_flight
-        if task == "audit.label_figures":
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {
-                            "id": f["id"],
-                            "metric": f.get("metric") or "",
-                            "period": "3Q26",
-                            "kind": "reported",
-                        }
-                        for f in payload.get("extracted_figures") or []
-                    ],
-                    "extra_figures": [],
-                },
-                model="test-model",
-            )
-        if task == "audit.judge":
-            in_flight += 1
-            max_in_flight = max(max_in_flight, in_flight)
-            if in_flight >= 8:
-                barrier_reached.set()
-            try:
-                await asyncio.wait_for(barrier_reached.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                pass
-            finally:
-                in_flight -= 1
-            items = []
-            for f in payload.get("figures") or []:
-                items.append(
-                    {
-                        "id": f["id"],
-                        "verdict": "unverified",
-                        "quote_metric_raw": "",
-                        "explanation": "stub",
-                    }
-                )
-            return AssistResult(ok=True, data={"items": items}, model="test-model")
-        return AssistResult(ok=False, error="unexpected")
+        assert task == "audit.judge"
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= 8:
+            barrier_reached.set()
+        try:
+            await asyncio.wait_for(barrier_reached.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            in_flight -= 1
+        items = [
+            {"id": f["id"], "verdict": "unverified", "explanation": "stub"}
+            for f in payload.get("figures") or []
+        ]
+        return AssistResult(ok=True, data={"items": items}, model="test-model")
 
     stub = create_autospec(assist_json, side_effect=_fake_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", stub)
     monkeypatch.setattr(audit_mod, "assist_json", stub)
 
     await aaudit_draft(
@@ -572,9 +209,8 @@ async def test_batch_judge_single_timeout_splits_in_half_and_retries_once(
                         "id": f["id"],
                         "verdict": "supported",
                         "matched_source_id": "E-SPLIT",
-                        "quote": f"3Q26 {f['metric']} 为 {f['raw']}",
+                        "quote": (f.get("sentence") or "").rstrip("。"),
                         "quote_number_raw": f["raw"],
-                        "quote_metric_raw": f["metric"],
                         "explanation": "ok",
                     }
                     for f in flist
@@ -619,7 +255,7 @@ async def test_batch_judge_single_timeout_splits_in_half_and_retries_once(
 
 
 # ---------------------------------------------------------------------------
-# 3. Incremental paragraph cache: editing 1 paragraph only re-audits that paragraph
+# 2. Incremental paragraph cache: editing 1 paragraph only re-audits that paragraph
 # ---------------------------------------------------------------------------
 
 
@@ -628,7 +264,7 @@ async def test_incremental_paragraph_cache_only_reaudits_modified_paragraph(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """After editing 1 paragraph out of 3, run_check_draft reuses the 2 unchanged paragraphs
-    and sends ONLY the edited paragraph's figures to Step B and Step D."""
+    and sends ONLY the edited paragraph's figures to audit.judge."""
     monkeypatch.setenv("DALTON_AUDIT_CACHE_KEY", "unit-test-incremental-cache-key")
 
     class _BackendProto:
@@ -687,67 +323,35 @@ async def test_incremental_paragraph_cache_only_reaudits_modified_paragraph(
         schema: dict[str, Any],
         **kwargs: Any,
     ) -> AssistResult:
-        if task == "audit.label_figures":
-            raws = [f["raw"] for f in payload.get("extracted_figures") or []]
-            calls_log.append((task, raws))
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {
-                            "id": f["id"],
-                            "metric": f.get("metric") or "",
-                            "period": "3Q26",
-                            "kind": "reported",
-                        }
-                        for f in payload.get("extracted_figures") or []
-                    ],
-                    "extra_figures": [],
-                },
-                model="test-model",
-            )
-        if task == "audit.judge":
-            figs = payload.get("figures") or []
-            raws = [f["raw"] for f in figs]
-            calls_log.append((task, raws))
-            items = []
-            for f in figs:
-                raw_v = f["raw"]
-                quote_map = {
-                    "650.0 亿元": ("核心商业收入", "3Q26 核心商业收入 650.0 亿元"),
-                    "91.5 亿元": ("经营利润", "3Q26 经营利润 91.5 亿元"),
-                    "42.0 亿元": ("自由现金流", "3Q26 自由现金流 42.0 亿元"),
-                }
-                if raw_v in quote_map:
-                    m_raw, q_txt = quote_map[raw_v]
-                    items.append(
-                        {
-                            "id": f["id"],
-                            "verdict": "supported",
-                            "matched_source_id": "E-INC-01",
-                            "quote": q_txt,
-                            "quote_number_raw": raw_v,
-                            "quote_metric_raw": m_raw,
-                            "explanation": "matched",
-                        }
-                    )
-                else:
-                    items.append(
-                        {
-                            "id": f["id"],
-                            "verdict": "unverified",
-                            "quote_metric_raw": "",
-                            "explanation": "not found",
-                        }
-                    )
-            return AssistResult(ok=True, data={"items": items}, model="test-model")
-        return AssistResult(ok=False, error="unexpected")
+        assert task == "audit.judge"
+        figs = payload.get("figures") or []
+        calls_log.append((task, [f["raw"] for f in figs]))
+        quote_map = {
+            "650.0 亿元": "3Q26 核心商业收入 650.0 亿元",
+            "91.5 亿元": "3Q26 经营利润 91.5 亿元",
+            "42.0 亿元": "3Q26 自由现金流 42.0 亿元",
+        }
+        items = []
+        for f in figs:
+            raw_v = f["raw"]
+            if raw_v in quote_map:
+                items.append(
+                    {
+                        "id": f["id"],
+                        "verdict": "supported",
+                        "matched_source_id": "E-INC-01",
+                        "quote": quote_map[raw_v],
+                        "quote_number_raw": raw_v,
+                        "explanation": "matched",
+                    }
+                )
+            else:
+                items.append({"id": f["id"], "verdict": "unverified", "explanation": "not found"})
+        return AssistResult(ok=True, data={"items": items}, model="test-model")
 
     stub = create_autospec(assist_json, side_effect=_fake_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", stub)
     monkeypatch.setattr(audit_mod, "assist_json", stub)
 
-    # Round 1: audits all 3 paragraphs and writes cache sidecar next to .audit.md
     r1 = await publish_svc.run_check_draft(
         workspace_id="ws-1",
         draft_path="drafts/review.md",
@@ -764,7 +368,6 @@ async def test_incremental_paragraph_cache_only_reaudits_modified_paragraph(
     assert r1["audit"]["matched"] == 2
     assert r1["audit"]["unverified"] == 1
 
-    # Round 2: modify ONLY Section 2 paragraph; unchanged Sections 1 & 3 must NOT enter Step B or Step D
     calls_log.clear()
     files_store["drafts/review.md"] = draft_v2
     r2 = await publish_svc.run_check_draft(
@@ -782,15 +385,13 @@ async def test_incremental_paragraph_cache_only_reaudits_modified_paragraph(
     assert r2["audit"]["unverified"] == 0
     assert r2["audit"]["labeling"].get("cached_figures", 0) == 2
 
-    label_raws = [r for t, raws in calls_log if t == "audit.label_figures" for r in raws]
     judge_raws = [r for t, raws in calls_log if t == "audit.judge" for r in raws]
-    assert label_raws == ["91.5 亿元"], f"Only edited paragraph should be labeled, got {label_raws}"
     assert judge_raws == ["91.5 亿元"], f"Only edited paragraph should be judged, got {judge_raws}"
 
 
 # ---------------------------------------------------------------------------
-# 4. Skip rules: dates, years, quarter tags, citations, section numbers,
-#    rankings, and call times never enter the LLM
+# 3. Skip rules: dates, years, quarter tags, citations, section numbers,
+#    tickers, exhibit codes, and call times never enter the LLM
 # ---------------------------------------------------------------------------
 
 
@@ -798,9 +399,8 @@ async def test_incremental_paragraph_cache_only_reaudits_modified_paragraph(
 async def test_skip_rules_exclude_non_verifiable_numbers_from_extraction_and_llm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Explicit non-data tokens (dates, years, quarter labels, [引用N], section numbers,
-    tickers, EX-99.1 exhibit codes, and earnings call times) are skipped and never sent to LLM;
-    rankings (e.g. Top 10) are NOT hard-skipped and are left for paragraph-level LLM judgment."""
+    """Explicit non-data tokens are skipped and never sent to LLM;
+    the actual financial figure 8.45 亿元 enters audit.judge once and verifies cleanly."""
     assert normalize_period("FY26Q3") == "3Q26"
     assert normalize_period("FY2026Q3") == "3Q26"
     assert normalize_period("3QFY26") == "3Q26"
@@ -828,14 +428,23 @@ async def test_skip_rules_exclude_non_verifiable_numbers_from_extraction_and_llm
         schema: dict[str, Any],
         **kwargs: Any,
     ) -> AssistResult:
-        for f in payload.get("extracted_figures") or payload.get("figures") or []:
+        assert task == "audit.judge"
+        items = []
+        for f in payload.get("figures") or []:
             sent_raws.append(str(f.get("raw") or ""))
-        if task == "audit.label_figures":
-            return AssistResult(ok=True, data={"items": [], "extra_figures": []}, model="m")
-        return AssistResult(ok=True, data={"items": []}, model="m")
+            items.append(
+                {
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": "E-SKIP-01",
+                    "quote": "3Q26 GAAP 营业利润为 845.0 CNY_mn。",
+                    "quote_number_raw": "845.0 CNY_mn",
+                    "explanation": "8.45 亿元 == 845.0 CNY_mn",
+                }
+            )
+        return AssistResult(ok=True, data={"items": items}, model="m")
 
     stub = create_autospec(assist_json, side_effect=_capture_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", stub)
     monkeypatch.setattr(audit_mod, "assist_json", stub)
 
     thesis_doc = {
@@ -858,11 +467,11 @@ async def test_skip_rules_exclude_non_verifiable_numbers_from_extraction_and_llm
     )
     assert res.passed
     assert res.matched == 1
-    assert sent_raws == [], f"Skipped tokens or pre-matched figure should not enter LLM, got {sent_raws}"
+    assert sent_raws == ["8.45 亿元"], f"Only 8.45 亿元 should enter audit.judge, got {sent_raws}"
 
 
 # ---------------------------------------------------------------------------
-# 5. Report readability (unverified reason breakdown) & check_draft signature
+# 4. Report readability (unverified reason breakdown) & check_draft signature
 # ---------------------------------------------------------------------------
 
 

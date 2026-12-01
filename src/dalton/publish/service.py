@@ -49,18 +49,17 @@ from src.dalton.publish.files import (
 from src.dalton.publish.match import (
     SourceParseCache,
     _extract_evidence_ref_path,
-    _extract_segment_qualifier,
     _is_draft_provenance_record,
     _is_draft_self_ref,
     _is_legacy_thesis_evidence,
     _normalize_cell_coord,
     _normalize_model_spec,
     count_unrecalculated_formulas,
-    metrics_match,
     read_model_cell,
     values_within_tolerance,
 )
 from src.dalton.publish.numbers import (
+    _PERIOD_TOKEN_RE,
     extract_figures,
     normalize_period,
     parse_facts_ledger,
@@ -280,6 +279,22 @@ async def _load_referenced_model_cells(
         unit_conflict_warning = getattr(cell_read, "unit_conflict_warning", None)
         eff_unit = "pct" if stored_as_ratio else (unit_hint if unit_hint else "")
         cell_currency = None if stored_as_ratio else getattr(unit_hint, "currency", None)
+        row_label = str(getattr(cell_read, "row_label", "") or "").strip()
+        col_label = str(getattr(cell_read, "col_label", "") or "").strip()
+        sheet_unit_note = str(getattr(cell_read, "sheet_unit_note", "") or "").strip()
+        inferred_period = ""
+        for hdr_text in (col_label, row_label):
+            if not hdr_text:
+                continue
+            pm = _PERIOD_TOKEN_RE.search(hdr_text)
+            if pm:
+                inferred_period = normalize_period(pm.group(1))
+                break
+            m_yr = re.search(r"\b((?:19|20)\d{2})\b", hdr_text)
+            if m_yr:
+                inferred_period = f"FY{m_yr.group(1)}"
+                break
+        inferred_metric = row_label or (col_label if not inferred_period else "")
         entry = {
             "value": float(val),
             "unit": eff_unit,
@@ -287,8 +302,11 @@ async def _load_referenced_model_cells(
             "stored_as_ratio": stored_as_ratio,
             "pct_from_number_format": stored_as_ratio,
             "unit_conflict_warning": unit_conflict_warning,
-            "period": "",
-            "metric": "",
+            "row_label": row_label,
+            "col_label": col_label,
+            "sheet_unit_note": sheet_unit_note,
+            "period": inferred_period,
+            "metric": inferred_metric,
             "recalculated": recalc,
             "sha256": file_sha,
             "file_sha256": file_sha,
@@ -773,13 +791,6 @@ def _prov_hits_all_key_figures(
             for sf in cache.figures(body):
                 if sf.exempt:
                     continue
-                if fig.metric:
-                    if not sf.metric or not metrics_match(fig.metric, sf.metric):
-                        continue
-                    seg1 = _extract_segment_qualifier(fig.metric)
-                    seg2 = _extract_segment_qualifier(sf.metric)
-                    if seg1 and seg2 and seg1 != seg2:
-                        continue
                 sf_p = normalize_period(sf.period)
                 if fig_p:
                     if sf_p and sf_p != fig_p:
@@ -1798,10 +1809,12 @@ async def _run_publish_state_machine(
                 if isinstance(prev_audit.get("uncertain"), list)
                 else []
             )
-        prev_timed_out = (
-            int(prev_audit.get("timed_out") or 0) > 0
+        prev_incomplete = (
+            bool(prev_uncertain_items)
+            or bool(prev_audit.get("labeling_incomplete"))
+            or int(prev_audit.get("timed_out") or 0) > 0
             or any(
-                _is_timeout_uncertain_item(u)
+                _is_timeout_uncertain_item(u) or bool(u.get("incomplete_reason"))
                 for u in prev_uncertain_items
                 if isinstance(u, dict)
             )
@@ -1809,7 +1822,7 @@ async def _run_publish_state_machine(
         )
         if (
             row.get("bundle_sha256") == bundle_sha256
-            and not prev_timed_out
+            and not prev_incomplete
             and bool(prev_inputs_sha)
             and prev_inputs_sha == current_inputs_sha
             and bool(prev_cfg_sha)

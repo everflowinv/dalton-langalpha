@@ -2,45 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import hashlib
 import json
 import posixpath
 import re
-import time
-from typing import Any, Literal, get_args
+from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
-
-from src.dalton.llm.model_prefs import (
-    resolve_dalton_audit_fallback_models,
-    resolve_dalton_audit_model,
-    resolve_dalton_audit_timeout_s,
-)
-from src.dalton.settings import get_dalton_config
-
-try:
-    from src.dalton.llm.assist import assist_json
-except ImportError:  # pragma: no cover
-    assist_json = None  # type: ignore[assignment]
-
-IncidentalCategory = Literal[
-    "",
-    "点赞数、转发数等社交互动计数",
-    "浏览量",
-    "HTTP 状态码",
-    "文件、文档、邮件和 URL 里的编号",
-    "软件和模型的版本号、硬件型号",
-    "列表序号、页码",
-    "用户名里的数字",
-    "机构、产品、节目名称里的数字",
-    "期间、日期和时间窗口表达里的数字",
-]
-INCIDENTAL_CATEGORIES: tuple[str, ...] = tuple(c for c in get_args(IncidentalCategory) if c)
-_DECIMAL_UNCERTAIN_CATEGORIES = frozenset({"软件和模型的版本号、硬件型号", "机构、产品、节目名称里的数字"})
-
-# Period tokens: FY2026, FY26, FY26Q3, FY2026Q3, 3Q26, 3QFY26, Q3FY26, 26Q4, Q4 26, Q4'26, Q3 2026, 2026Q3, 1H26, 2H26, 2026H1, 9M26, 2026年前三季度, LTM-2026-09, 2026E/A/F/P, NTM
+# Period tokens: FY2026, FY26, FY26Q3, 3Q26, 3QFY26, Q3 2026, 2026Q3, 1H26, 9M26, 2026年前三季度, LTM, NTM
 _PERIOD_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])("
     r"FY(?:(?:19|20)\d{2}|[12]\d)\s*(?:Q[1-4]|[1-4]Q|H[12]|[12]H)[AEFP]?|"
@@ -53,16 +22,11 @@ _PERIOD_TOKEN_RE = re.compile(
     r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-_LTM_EXPR_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])(?:LTM|TTM)(?![A-Za-z0-9])|(?:过去|近)\s*12\s*个月)",
-    re.IGNORECASE,
-)
+_LTM_EXPR_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?:LTM|TTM)(?![A-Za-z0-9])|(?:过去|近)\s*12\s*个月)", re.IGNORECASE)
 
-# Standalone date / period / filing form / identifier / call-time patterns to exclude (explicit non-data only)
+# Explicit structural non-data tokens to mask before numeric scanning
 _SEC_ACCESSION_RE = re.compile(r"\b\d{10}-\d{2}-\d{6}\b")
-_HYPHEN_DOC_CODE_RE = re.compile(
-    r"\b(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9]+(?:-[A-Za-z0-9]+){2,}\b|\b[A-Za-z]{2,}-\d{2,}-\d+\b"
-)
+_HYPHEN_DOC_CODE_RE = re.compile(r"\b(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9]+(?:-[A-Za-z0-9]+){2,}\b|\b[A-Za-z]{2,}-\d{2,}-\d+\b")
 _EXHIBIT_ITEM_RE = re.compile(r"\b(?:EX-\d+(?:\.\d+)?|Exhibit\s+\d+(?:\.\d+)?|Item\s+\d+(?:\.\d+)?|Form\s+\d+[A-Z-]*|Note\s+\d+(?:\.\d+)?)\b|附注\s*\d+(?:\.\d+)?", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])(?:[-/.](?:0?[1-9]|[12]\d|3[01]))?\b")
 _CN_DATE_RE = re.compile(r"(?:(?:19|20)\d{2}\s*年(?:\s*(?:1[0-2]|0?[1-9])\s*月(?:\s*(?:[0-3]?\d)(?:\s*[-–~至到]\s*(?:[0-3]?\d))?\s*[日号])?)?|(?<!\d)(?:1[0-2]|0?[1-9])\s*月(?:\s*(?:[0-3]?\d)(?:\s*[-–~至到]\s*(?:[0-3]?\d))?\s*[日号])?)")
@@ -76,10 +40,7 @@ _STANDALONE_QUARTER_RE = re.compile(r"(?<![A-Za-z0-9$¥￥])(?:Q[1-4]|[1-4]Q|[12
 _STANDALONE_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
 _FILING_FORM_RE = re.compile(r"\b(?:10-K|10-Q|8-K|6-K|20-F|DEF\s*14A|S-1|13F)\b", re.IGNORECASE)
 _TICKER_CODE_RE = re.compile(r"\b\d{4,6}\.(?:HK|SH|SZ|SS|BJ|TW|TWO|T|KS|KQ|SI|KL|AX|L|TO)\b|\b(?:HK|SH|SZ|SS|BJ|TW|TWO):\d{4,6}\b", re.IGNORECASE)
-_ENTITY_ID_RE = re.compile(
-    r"\b(?:P\d+|D\d+|K\d+(?:\.\d+)?|Q-\d{3}|V-\d{3}|T\d+|L-\d{3}|G-\d{3,4}|"
-    r"W\d+|C\d+|H\d+|v\d+|E-\d{8}-\d{2,3}|E\d{3,6}|VD-\d{8}-\d{2,3}|F-\d{3})\b"
-)
+_ENTITY_ID_RE = re.compile(r"\b(?:P\d+|D\d+|K\d+(?:\.\d+)?|Q-\d{3}|V-\d{3}|T\d+|L-\d{3}|G-\d{3,4}|W\d+|C\d+|H\d+|v\d+|E-\d{8}-\d{2,3}|E\d{3,6}|VD-\d{8}-\d{2,3}|F-\d{3})\b")
 _CITATION_RANGE_RE = re.compile(r"\[(?:回报)?引用\s*\d+(?:\s*[,，、\-–~]\s*(?:(?:回报)?引用\s*)?\d+)*\]|(?:回报)?引用\s*\d+")
 _SECTION_REF_RE = re.compile(r"(?:第\s*\d+(?:\.\d+)*\s*(?:章|节|部分|篇|条|款|项|幕|讲|步|阶段|版|次|页|行|列|季度)|(?:章节|表|图表|图|附录)\s*\d+(?:\.\d+)*|\b(?:Section|Sec\.|Chapter|Ch\.|Part|Table|Figure|Fig\.|Appendix|Exhibit)\s+[A-Z]?\d+(?:\.\d+)*\b|(?<![\d.])\d+\.\d+\.\d+(?![\d.]))", re.IGNORECASE)
 _FOOTNOTE_DEF_RE = re.compile(r"^\s*\[\^([^\]]+)\]:\s*(.+?)\s*$")
@@ -90,202 +51,46 @@ _ANY_FOOTNOTE_REF_RE = re.compile(r"\[\^([^\]]+)\]|\[((?:回报)?引用\d+)\]")
 _KNOWN_SOURCE_PREFIXES = ("f:", "evidence:", "model:", "prov:")
 _MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]+\)")
 _INLINE_CODE_RE = re.compile(r"`[^`]+`")
-_HEADING_PREFIX_RE = re.compile(
-    r"^\s*#{1,6}\s+(?:(?![1-4]Q\d|[12]H\d|20\d{2}\s*[QH][1-4])\d+(?:\.\d+)*(?:[.)]\s*|\s+))?",
-    re.IGNORECASE,
-)
+_HEADING_LEVEL_RE = re.compile(r"^\s*(#{1,6})\s+")
+_HEADING_PREFIX_RE = re.compile(r"^\s*#{1,6}\s+(?:(?![1-4]Q\d|[12]H\d|20\d{2}\s*[QH][1-4])\d+(?:\.\d+)*(?:[.)]\s*|\s+))?", re.IGNORECASE)
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)]|（\d+）|\(\d+\))\s+")
-
-# Structural prose counts like "3 个支柱", "第 2 季度", "第 1 节", "2 条分歧"
-_STRUCTURAL_COUNT_RE = re.compile(
-    r"(?:第\s*\d+\s*(?:季度|节|章|步|阶段|部分|页|行|列|条|项|版|次)|"
-    r"\b\d+\s*(?:个支柱|条支柱|条分歧|个分歧|个问题|条问题|个驱动|条经验|家公司|个工作区|页|行))"
-)
-
-# Single authoritative exemption marker table (P0J J2 §6): 5 words × 3 bracket styles
-EXEMPT_MARKER_WORDS: tuple[str, ...] = ("示意", "假设", "估计", "举例", "阈值")
-EXEMPT_MARKER_BRACKETS: tuple[tuple[str, str], ...] = (("〔", "〕"), ("[", "]"), ("（", "）"))
-EXEMPT_MARKERS: tuple[str, ...] = tuple(
-    f"{ob}{w}{cb}" for w in EXEMPT_MARKER_WORDS for ob, cb in EXEMPT_MARKER_BRACKETS
-)
-
-# Explicit author-judgement / assumption / model-derived annotations (scoped per figure span)
-_JUDGEMENT_ANNOTATION_RE = re.compile(
-    r"[\[\(（〔`]\s*(?:judgement|judgment|assumption|model[\s\-_]+derived|author\s+assumption|本方假设|本方模型|模型推导|模型输出|作者判断)\s*[\]\)）〕`]|\(\s*(?:示意|假设|估计|举例|阈值)\s*\)",
+_STRUCTURAL_COUNT_RE = re.compile(r"(?:第\s*\d+\s*(?:季度|节|章|步|阶段|部分|页|行|列|条|项|版|次)|\b\d+\s*(?:个支柱|条支柱|条分歧|个分歧|个问题|条问题|个驱动|条经验|家公司|个工作区|页|行))")
+_CONTEXT_CUE_RE = re.compile(
+    r"(?:以下|下文|本节|本表|除另有说明|除特别说明|均以|均为|口径|币种|货币|单位\s*[：:]|"
+    r"non[\s\-_]*gaap|\bgaap\b|\bifrs\b|经调整|通用会计准则|国际财务报告准则|"
+    r"人民币|美元|港元|港币|\b(?:cny|rmb|usd|hkd|twd|eur|gbp|jpy)\b|"
+    r"all\s+figures|unless\s+otherwise|reported\s+in|denominated\s+in)",
     re.IGNORECASE,
 )
-_THRESHOLD_MARKERS = ("[阈值]", "〔阈值〕", "（阈值）", "(阈值)")
-_CLAUSE_SEP_RE = re.compile(r"[。！？!?；;，,、]")
-_SENT_SEP_RE = re.compile(r"[。！？!?；;\n]")
 
-
-def _exempt_reason_for_text(text: str) -> str | None:
-    if not text:
-        return None
-    if any(m in text for m in EXEMPT_MARKERS):
-        return "illustrative"
-    m = _JUDGEMENT_ANNOTATION_RE.search(text)
-    if not m:
-        return None
-    low = m.group(0).lower()
-    return "model_derived" if ("model" in low or "模型" in low) else ("illustrative" if any(w in low for w in ("示意", "举例", "阈值")) else "author_judgement")
-
-
-def _exempt_reason_for_span(text: str, span_start: int, span_end: int, *, prev_num_end: int = 0, next_num_start: int | None = None) -> str | None:
-    """Scope assumption/illustrative tags strictly to the single modified number; keep sentence-level ``[阈值]``."""
-    if not text:
-        return None
-    left_local = _CLAUSE_SEP_RE.split(text[max(0, prev_num_end) : span_start])[-1]
-    right_local = _CLAUSE_SEP_RE.split(text[span_end : (len(text) if next_num_start is None else min(len(text), next_num_start))], maxsplit=1)[0]
-    if (reason := _exempt_reason_for_text(f"{left_local}{text[span_start:span_end]}{right_local}")):
-        return reason
-    sent_local = f"{_SENT_SEP_RE.split(text[:span_start])[-1]}{text[span_start:span_end]}{_SENT_SEP_RE.split(text[span_end:], maxsplit=1)[0]}"
-    return "illustrative" if any(tm in sent_local for tm in _THRESHOLD_MARKERS) else None
-
-# Approximate qualifiers immediately preceding colloquial numbers, ordered longest-first (P0J J5h)
-COLLOQUIAL_APPROX_QUALIFIERS: tuple[str, ...] = (
-    # Longer negations first, so a suffix match never trims them down to the positive "超过".
-    "不能超过",
-    "不会超过",
-    "不得超过",
-    "没有超过",
-    "并未超过",
-    "不超过",
-    "未超过",
-    "没超过",
-    "将近",
-    "接近",
-    "大约",
-    "约为",
-    "超过",
-    "不超",
-    "未超",
-    "不逾",
-    "未逾",
-    "不到",
-    "不足",
-    "近乎",
-    "几乎",
-    "多达",
-    "近",
-    "约",
-    "超",
-    "逾",
-)
-
-SINGLE_CHAR_QUALIFIER_EXCLUDED_PRECEDING: dict[str, frozenset[str]] = {
-    "近": frozenset(("最", "附", "新", "靠", "邻", "贴", "逼", "亲", "就")),
-    "约": frozenset(
-        ("合", "签", "制", "预", "公", "条", "节", "婚", "违", "践", "履", "契", "相", "邀", "隐")
-    ),
-    "超": frozenset(("高", "赶")),
-    "逾": frozenset(),
-}
-
-
-def has_exempt_marker(text: str) -> bool:
-    return bool(_exempt_reason_for_text(text))
-
-
-def _expand_colloquial_raw_with_qualifier(
-    line_text: str,
-    raw_sub: str,
-    start: int = 0,
-) -> tuple[str, int]:
-    """Expand a colloquial figure `raw_sub` leftward when immediately preceded by an approximate qualifier on `line_text`.
-
-    Returns `(expanded_raw, expanded_start_index)` for the occurrence at or after `start`.
-    """
-    if not line_text or not raw_sub:
-        return raw_sub, -1
-    pos = line_text.find(raw_sub, max(0, start))
-    if pos < 0:
-        return raw_sub, -1
-    core = raw_sub
-    core_pos = pos
-    for q in COLLOQUIAL_APPROX_QUALIFIERS:
-        if raw_sub.startswith(q) and len(raw_sub) > len(q):
-            core = raw_sub[len(q) :]
-            core_pos = pos + len(q)
-            break
-    prefix = line_text[:core_pos]
-    for q in COLLOQUIAL_APPROX_QUALIFIERS:
-        if not prefix.endswith(q):
-            continue
-        if len(q) == 1:
-            excluded_prev = SINGLE_CHAR_QUALIFIER_EXCLUDED_PRECEDING.get(q, frozenset())
-            if len(prefix) >= 2 and prefix[-2] in excluded_prev:
-                continue
-        return q + core, core_pos - len(q)
-    return raw_sub, pos
-
-
-# Core financial number regex:
-# Captures optional sign/parens, optional tight currency prefix (at most one space),
-# number with commas/decimals, optional scale (at most one space), and optional tight unit/currency suffix (at most one space).
+# Core financial number regex (literal sign/parens, tight currency, number, scale, unit)
 _NUMBER_RE = re.compile(
     r"(?P<full>"
-    r"(?P<open_paren>\()?"
-    r"(?P<sign>[+\-−])?\s*"
+    r"(?P<open_paren>\()?(?P<sign>[+\-−])?\s*"
     r"(?:(?P<currency>(?<![A-Za-z])(?:US\$|HK\$|NT\$|RMB|CNY|USD|HKD|TWD|EUR|GBP|JPY)|\$|¥|￥|€|£|人民币) ?)?"
-    r"(?P<sign2>[+\-−])?\s*"
-    r"(?P<num>\d{1,3}(?:,\d{3})+|\d+)(?P<dec>\.\d+)?"
+    r"(?P<sign2>[+\-−])?\s*(?P<num>\d{1,3}(?:,\d{3})+|\d+)(?P<dec>\.\d+)?"
     r"(?: ?(?P<scale>千亿|百亿|百万|万亿|亿|万|billion|million|bn|mn|(?:k|m|b)(?![a-zA-Z])))?"
     r"(?: ?(?P<unit>bps|bp|pp|pts|pct(?![a-zA-Z])|个?百分点|个?基点|%|％|倍|x(?![a-zA-Z])|nm(?![a-zA-Z])|纳米|(?:(?:USD|HKD|CNY|RMB)_(?:100mn|bn|mn)|(?:USD|HKD|CNY|RMB|TWD|EUR|GBP|JPY))(?![a-zA-Z_])|新台币|美元|港元|港币|欧元|英镑|日元|人民币|元(?![素年旦气件])))?"
-    r"(?P<close_paren>\))?"
-    r")",
+    r"(?P<close_paren>\))?)",
     re.IGNORECASE,
 )
-
-# Negative-direction wording immediately preceding an unsigned figure (resolved once at parse time)
-_STRONG_NEG_PREFIX_RE = re.compile(
-    r"(?:现金)?(?:净流出|净支出|净亏损)\s*(?:约|约为|达|达到|为|至)?\s*(?:人民币|美元|港元|港币|USD|CNY|RMB|HKD|\$|¥|￥)?\s*$",
-    re.IGNORECASE,
-)
-
-# Range connector between two adjacent numeric matches
 _RANGE_CONNECTOR_RE = re.compile(r"^\s*(?:[–—~～]|至|到|to)\s*$", re.IGNORECASE)
 
 SCALE_MULTIPLIERS: dict[str, float] = {
-    "k": 1e3,
-    "万": 1e4,
-    "m": 1e6,
-    "mn": 1e6,
-    "million": 1e6,
-    "百万": 1e6,
-    "亿": 1e8,
-    "b": 1e9,
-    "bn": 1e9,
-    "billion": 1e9,
-    "百亿": 1e10,
-    "千亿": 1e11,
-    "万亿": 1e12,
+    "k": 1e3, "万": 1e4, "m": 1e6, "mn": 1e6, "million": 1e6, "百万": 1e6,
+    "亿": 1e8, "b": 1e9, "bn": 1e9, "billion": 1e9, "百亿": 1e10, "千亿": 1e11, "万亿": 1e12,
 }
-
 CURRENCY_MAP: dict[str, str] = {
-    "$": "USD",
-    "us$": "USD",
-    "usd": "USD",
-    "美元": "USD",
-    "hk$": "HKD",
-    "hkd": "HKD",
-    "港元": "HKD",
-    "港币": "HKD",
-    "¥": "CNY",
-    "￥": "CNY",
-    "rmb": "CNY",
-    "cny": "CNY",
-    "人民币": "CNY",
-    "元": "CNY",
-    "nt$": "TWD",
-    "twd": "TWD",
-    "新台币": "TWD",
+    "$": "USD", "us$": "USD", "usd": "USD", "美元": "USD",
+    "hk$": "HKD", "hkd": "HKD", "港元": "HKD", "港币": "HKD",
+    "¥": "CNY", "￥": "CNY", "rmb": "CNY", "cny": "CNY", "人民币": "CNY", "元": "CNY",
+    "nt$": "TWD", "twd": "TWD", "新台币": "TWD",
     "€": "EUR", "eur": "EUR", "欧元": "EUR", "£": "GBP", "gbp": "GBP", "英镑": "GBP", "jpy": "JPY", "日元": "JPY",
 }
 
 
 class _PerShareUnit(str):
-    """Canonical ``"per_share"`` unit string that preserves its explicit currency (``"USD"``, ``"HKD"``, ``"CNY"``, or ``None``)."""
+    """Canonical ``"per_share"`` unit string preserving its explicit currency."""
 
     currency: str | None = None
 
@@ -293,95 +98,6 @@ class _PerShareUnit(str):
         obj = super().__new__(cls, value)
         obj.currency = currency
         return obj
-
-
-class FigureLabelItem(BaseModel):
-    """LLM-annotated metric, period, unit, and kind for one extracted figure ID."""
-
-    id: str = Field(description="Extracted figure ID, e.g. F-001")
-    metric: str = Field(default="", description="Financial metric name")
-    period: str = Field(default="", description="Normalized period, e.g. 4Q23 or FY2023")
-    unit: str = Field(
-        default="",
-        description="Optional canonical unit, e.g. USD_bn, USD_mn, pct, x, per_share, count_mn",
-    )
-    kind: str = Field(
-        default="",
-        description="Semantic figure kind: reported, estimate, consensus, guidance, derived, or incidental",
-    )
-    incidental_category: IncidentalCategory = Field(
-        default="",
-        description="One of the 9 non-verification categories when kind is incidental",
-    )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_null_strings(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            out = {
-                k: ("" if v is None and k in ("metric", "period", "unit", "kind", "incidental_category") else v)
-                for k, v in data.items()
-            }
-            cat = str(out.get("incidental_category") or "").strip()
-            out["incidental_category"] = cat if cat in INCIDENTAL_CATEGORIES else ""
-            return out
-        return data
-
-
-class ExtraFigureItem(BaseModel):
-    """Additional prose figure identified by LLM (e.g. Chinese expressions like '两成', '翻番', '腰斩')."""
-
-    raw: str = Field(description="Exact substring in the draft sentence, e.g. '两成', '翻番', '腰斩', '过半'")
-    line: int = Field(default=1, description="1-based line number in the draft")
-    value: float = Field(description="Numeric value (e.g. 20.0 for 两成, 2.0 for 翻番, -50.0 or 50.0 for 腰斩)")
-    unit: str = Field(default="pct", description="Canonical unit, e.g. pct or x")
-    metric: str = Field(default="", description="Financial metric name")
-    period: str = Field(default="", description="Normalized period if any")
-    kind: str = Field(
-        default="reported",
-        description="Semantic figure kind: reported, estimate, consensus, guidance, or derived",
-    )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_null_strings(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            return {
-                k: ("" if v is None and k in ("unit", "metric", "period", "kind") else (1 if v is None and k == "line" else v))
-                for k, v in data.items()
-            }
-        return data
-
-
-_LABEL_DEADLINE_GRACE_S = 5.0
-
-
-@dataclasses.dataclass(frozen=True)
-class _LabelBatchUnfinished:
-    """Stand-in result for a label batch cut off by the audit deadline."""
-
-    error: str
-    ok: bool = False
-    data: Any = None
-
-
-class FigureLabels(BaseModel):
-    """Structured response for LLM-assisted figure labeling (PK.9 / P0H Step B / P0I §1.4)."""
-
-    items: list[FigureLabelItem] = Field(default_factory=list)
-    extra_figures: list[ExtraFigureItem] = Field(default_factory=list)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _accept_labels_alias(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            copied = dict(data)
-            if "items" not in copied and "labels" in copied:
-                copied["items"] = copied.pop("labels")
-            if copied.get("extra_figures") is None:
-                copied["extra_figures"] = []
-            return copied
-        return data
 
 
 @dataclasses.dataclass
@@ -415,7 +131,6 @@ class ExtractedFigure:
 
 
 def match_ltm_periods(text: str, *, fullmatch: bool = False) -> list[int]:
-    """Match LTM / TTM / '过去 12 个月' / '近 12 个月' period tokens (with word boundaries on LTM/TTM)."""
     if not text:
         return []
     if fullmatch:
@@ -427,83 +142,58 @@ _CN_Q_MAP: dict[str, str] = {"一": "1", "二": "2", "三": "3", "四": "4", "1"
 
 
 def normalize_period(raw_period: str | None) -> str:
-    """Canonicalize period strings (e.g. ``FY26`` -> ``FY2026``, ``FY26Q3`` -> ``3Q26``, ``Q3 2026`` -> ``3Q26``, ``过去 12 个月`` -> ``LTM``)."""
+    """Canonicalize period strings (e.g. ``FY26`` -> ``FY2026``, ``FY26Q3`` -> ``3Q26``, ``过去 12 个月`` -> ``LTM``)."""
     if not raw_period:
         return ""
     s = raw_period.strip().upper()
-    # Strip trailing forecast/actual marker (E/A/F/P) only when attached to a period token
     if len(s) >= 4 and s[-1] in ("E", "A", "F", "P") and s[-2].isdigit():
         s = s[:-1]
     if match_ltm_periods(s, fullmatch=True):
         return "LTM"
-    # FY26Q3 / FY2026Q3 / FY26H1 / 3QFY26 / 1HFY26
-    if (m := re.match(r"^FY(?:20)?(\d{2})\s*(?:Q([1-4])|([1-4])Q)$", s)): return f"{m.group(2) or m.group(3)}Q{m.group(1)}"
-    if (m := re.match(r"^FY(?:20)?(\d{2})\s*(?:H([12])|([12])H)$", s)): return f"{m.group(2) or m.group(3)}H{m.group(1)}"
-    if (m := re.match(r"^(?:([1-4])Q|Q([1-4]))\s*FY(?:20)?(\d{2})$", s)): return f"{m.group(1) or m.group(2)}Q{m.group(3)}"
-    if (m := re.match(r"^([12])H\s*FY(?:20)?(\d{2})$", s)): return f"{m.group(1)}H{m.group(2)}"
-    m_fy_short = re.match(r"^FY(\d{2})$", s)
-    if m_fy_short:
-        return f"FY20{m_fy_short.group(1)}"
-    m_fy_long = re.match(r"^FY(\d{4})$", s)
-    if m_fy_long:
-        return f"FY{m_fy_long.group(1)}"
-    m_q_first = re.match(r"^([1-4])Q(?:20)?(\d{2})$", s)
-    if m_q_first:
-        return f"{m_q_first.group(1)}Q{m_q_first.group(2)}"
-    m_q_second = re.match(r"^Q([1-4])\s*['’]?\s*(?:20)?(\d{2})$", s)
-    if m_q_second:
-        return f"{m_q_second.group(1)}Q{m_q_second.group(2)}"
-    m_year_q = re.match(r"^(?:20)?(\d{2})\s*年?\s*(?:Q([1-4])|([1-4])Q)$", s)
-    if m_year_q:
-        q = m_year_q.group(2) or m_year_q.group(3)
-        return f"{q}Q{m_year_q.group(1)}"
-    m_h = re.match(r"^([12])H(?:20)?(\d{2})$", s)
-    if m_h:
-        return f"{m_h.group(1)}H{m_h.group(2)}"
-    m_year_h = re.match(r"^(?:20)?(\d{2})\s*H([12])$", s)
-    if m_year_h:
-        return f"{m_year_h.group(2)}H{m_year_h.group(1)}"
-    m_9m = re.match(r"^9M(?:20)?(\d{2})$", s)
-    if m_9m:
-        return f"9M{m_9m.group(1)}"
-    m_cn_9m = re.match(r"^(?:19|20)(\d{2})\s*年?\s*(?:前三季度|前九个月|前9个月)$", s)
-    if m_cn_9m:
-        return f"9M{m_cn_9m.group(1)}"
+    if m := re.match(r"^FY(?:20)?(\d{2})\s*(?:Q([1-4])|([1-4])Q)$", s):
+        return f"{m.group(2) or m.group(3)}Q{m.group(1)}"
+    if m := re.match(r"^FY(?:20)?(\d{2})\s*(?:H([12])|([12])H)$", s):
+        return f"{m.group(2) or m.group(3)}H{m.group(1)}"
+    if m := re.match(r"^(?:([1-4])Q|Q([1-4]))\s*FY(?:20)?(\d{2})$", s):
+        return f"{m.group(1) or m.group(2)}Q{m.group(3)}"
+    if m := re.match(r"^([12])H\s*FY(?:20)?(\d{2})$", s):
+        return f"{m.group(1)}H{m.group(2)}"
+    if m := re.match(r"^FY(\d{2})$", s):
+        return f"FY20{m.group(1)}"
+    if m := re.match(r"^FY(\d{4})$", s):
+        return f"FY{m.group(1)}"
+    if m := re.match(r"^([1-4])Q(?:20)?(\d{2})$", s):
+        return f"{m.group(1)}Q{m.group(2)}"
+    if m := re.match(r"^Q([1-4])\s*['’]?\s*(?:20)?(\d{2})$", s):
+        return f"{m.group(1)}Q{m.group(2)}"
+    if m := re.match(r"^(?:20)?(\d{2})\s*年?\s*(?:Q([1-4])|([1-4])Q)$", s):
+        return f"{m.group(2) or m.group(3)}Q{m.group(1)}"
+    if m := re.match(r"^([12])H(?:20)?(\d{2})$", s):
+        return f"{m.group(1)}H{m.group(2)}"
+    if m := re.match(r"^(?:20)?(\d{2})\s*H([12])$", s):
+        return f"{m.group(2)}H{m.group(1)}"
+    if m := re.match(r"^9M(?:20)?(\d{2})$", s):
+        return f"9M{m.group(1)}"
+    if m := re.match(r"^(?:19|20)(\d{2})\s*年?\s*(?:前三季度|前九个月|前9个月)$", s):
+        return f"9M{m.group(1)}"
     if s in ("前三季度", "前九个月", "前9个月", "9M"):
         return "9M"
-    m_cn_q = re.match(r"^(?:19|20)(\d{2})\s*年?\s*第?([一二三四1-4])季度$", s)
-    if m_cn_q:
-        return f"{_CN_Q_MAP[m_cn_q.group(2)]}Q{m_cn_q.group(1)}"
-    m_cn = re.match(r"^(?:19|20)(\d{2})\s*年?\s*(上半年|下半年|全年|财年|年末|年底)$", s)
-    if m_cn:
-        yy, kind_cn = m_cn.group(1), m_cn.group(2)
-        if kind_cn == "上半年":
-            return f"1H{yy}"
-        if kind_cn == "下半年":
-            return f"2H{yy}"
-        return f"FY20{yy}"
-    m_year = re.match(r"^(?:FISCAL(?:\s+YEAR)?\s+)?((?:19|20)\d{2})$", s)
-    if m_year:
-        return f"FY{m_year.group(1)}"
+    if m := re.match(r"^(?:19|20)(\d{2})\s*年?\s*第?([一二三四1-4])季度$", s):
+        return f"{_CN_Q_MAP[m.group(2)]}Q{m.group(1)}"
+    if m := re.match(r"^(?:19|20)(\d{2})\s*年?\s*(上半年|下半年|全年|财年|年末|年底)$", s):
+        yy, kind_cn = m.group(1), m.group(2)
+        return f"1H{yy}" if kind_cn == "上半年" else (f"2H{yy}" if kind_cn == "下半年" else f"FY20{yy}")
+    if m := re.match(r"^(?:FISCAL(?:\s+YEAR)?\s+)?((?:19|20)\d{2})$", s):
+        return f"FY{m.group(1)}"
     return s
 
 
 def _infer_scale_from_header(header_text: str) -> float:
-    """Extract a scale multiplier from table row/column/caption headers (G3.1 R4-4)."""
     if not header_text:
         return 1.0
-    if "万亿" in header_text:
-        return 1e12
-    if "千亿" in header_text:
-        return 1e11
-    if "百亿" in header_text:
-        return 1e10
-    if "亿" in header_text:
-        return 1e8
-    if "百万" in header_text:
-        return 1e6
-    if "万" in header_text:
-        return 1e4
+    for tok, mult in (("万亿", 1e12), ("千亿", 1e11), ("百亿", 1e10), ("亿", 1e8), ("百万", 1e6), ("万", 1e4)):
+        if tok in header_text:
+            return mult
     low = header_text.lower()
     if re.search(r"(?:(?:usd|hkd|cny|rmb)_100mn\b)", low):
         return 1e8
@@ -517,31 +207,18 @@ def _infer_scale_from_header(header_text: str) -> float:
 
 
 def _infer_currency_from_table_header(header_text: str) -> str | None:
-    """Extract currency from a Markdown table row/column/caption unit header when unambiguous."""
     s = (header_text or "").strip()
     if not s:
         return None
     low = s.lower()
     found: set[str] = set()
-    if re.search(
-        r"(?:[（(][^）)]*(?:港元|港币|\bhkd\b|hkd_(?:100mn|bn|mn)|hk\$)[^）)]*[）)]|(?:亿|百万|万)(?:港元|港币)|(?:港元|港币)/股|\bhkd(?:_|(?:\s+))(?:100mn|bn|mn|b|m|k|per\s+share|/sh)\b|hk\$\s*[bmk]\b|单位\s*[：:]\s*[^\n,，;；]*(?:港元|港币|\bhkd\b|hk\$))",
-        low,
-    ):
+    if re.search(r"(?:[（(][^）)]*(?:港元|港币|\bhkd\b|hkd_(?:100mn|bn|mn)|hk\$)[^）)]*[）)]|(?:亿|百万|万)(?:港元|港币)|(?:港元|港币)/股|\bhkd(?:_|(?:\s+))(?:100mn|bn|mn|b|m|k|per\s+share|/sh)\b|hk\$\s*[bmk]\b|单位\s*[：:]\s*[^\n,，;；]*(?:港元|港币|\bhkd\b|hk\$))", low):
         found.add("HKD")
-    low_no_hk = re.sub(r"hk\$", " ", low)
-    if re.search(
-        r"(?:[（(][^）)]*(?:美元|\busd\b|usd_(?:100mn|bn|mn)|us\$|\$)[^）)]*[）)]|(?:万亿|千亿|百亿|亿|百万|万)美元|美元/股|\busd(?:_|(?:\s+))(?:100mn|bn|mn|b|m|k|per\s+share|/sh)\b|(?:us\$|\$)\s*[bmk]\b|单位\s*[：:]\s*[^\n,，;；]*(?:美元|\busd\b|us\$|\$))",
-        low_no_hk,
-    ):
+    if re.search(r"(?:[（(][^）)]*(?:美元|\busd\b|usd_(?:100mn|bn|mn)|us\$|\$)[^）)]*[）)]|(?:万亿|千亿|百亿|亿|百万|万)美元|美元/股|\busd(?:_|(?:\s+))(?:100mn|bn|mn|b|m|k|per\s+share|/sh)\b|(?:us\$|\$)\s*[bmk]\b|单位\s*[：:]\s*[^\n,，;；]*(?:美元|\busd\b|us\$|\$))", re.sub(r"hk\$", " ", low)):
         found.add("USD")
-    if re.search(
-        r"(?:[（(][^）)]*(?:人民币|亿元|百万元|万元|元/股|\bcny\b|\brmb\b|(?:cny|rmb)_(?:100mn|bn|mn)|[¥￥])[^）)]*[）)]|(?:万亿|千亿|百亿|亿|百万|万)(?:人民币|元)|(?:人民币|元)/股|\b(?:cny|rmb)(?:_|(?:\s+))(?:100mn|bn|mn|b|m|k|per\s+share|/sh)\b|单位\s*[：:]\s*[^\n,，;；]*(?:人民币|亿元|百万元|万元|\bcny\b|\brmb\b|[¥￥]))",
-        low,
-    ):
+    if re.search(r"(?:[（(][^）)]*(?:人民币|亿元|百万元|万元|元/股|\bcny\b|\brmb\b|(?:cny|rmb)_(?:100mn|bn|mn)|[¥￥])[^）)]*[）)]|(?:万亿|千亿|百亿|亿|百万|万)(?:人民币|元)|(?:人民币|元)/股|\b(?:cny|rmb)(?:_|(?:\s+))(?:100mn|bn|mn|b|m|k|per\s+share|/sh)\b|单位\s*[：:]\s*[^\n,，;；]*(?:人民币|亿元|百万元|万元|\bcny\b|\brmb\b|[¥￥]))", low):
         found.add("CNY")
-    if len(found) == 1:
-        return next(iter(found))
-    return None
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def _determine_unit_and_scale(
@@ -551,12 +228,7 @@ def _determine_unit_and_scale(
     context_text: str = "",
     header_context: str = "",
 ) -> tuple[str | None, str, float]:
-    """Return ``(currency, canonical_unit, scale_multiplier)``.
-
-    Currency is bound ONLY when a currency symbol/code/word is tightly adjacent to the number itself
-    (captured in ``currency_tok`` or ``unit_tok``), or specified by a table unit header in ``header_context``
-    for non-per-share table cells. Never infer currency from a surrounding prose character window.
-    """
+    """Return ``(currency, canonical_unit, scale_multiplier)``."""
     cur_raw = (currency_tok or "").strip().lower()
     unit_raw = (unit_tok or "").strip().lower()
     scale_raw = (scale_tok or "").strip().lower()
@@ -567,192 +239,32 @@ def _determine_unit_and_scale(
         return None, "bp", 1.0
     if unit_raw in ("x", "倍"):
         return None, "x", 1.0
-    m_canon_cur = re.fullmatch(r"(usd|hkd|cny|rmb)_(100mn|bn|mn)", unit_raw)
-    if m_canon_cur:
-        cur_code = "CNY" if m_canon_cur.group(1) == "rmb" else m_canon_cur.group(1).upper()
-        mag_code = m_canon_cur.group(2)
-        mag_scale = 1e9 if mag_code == "bn" else (1e8 if mag_code == "100mn" else 1e6)
-        return cur_code, f"{cur_code}_{mag_code}", mag_scale
+    if m_cc := re.fullmatch(r"(usd|hkd|cny|rmb)_(100mn|bn|mn)", unit_raw):
+        cur_code = "CNY" if m_cc.group(1) == "rmb" else m_cc.group(1).upper()
+        mag_code = m_cc.group(2)
+        return cur_code, f"{cur_code}_{mag_code}", (1e9 if mag_code == "bn" else (1e8 if mag_code == "100mn" else 1e6))
 
-    # When inside a table and the cell has no explicit currency/scale/unit token,
-    # check if the row/col header specifies percentage, basis points, or multiple.
     if header_context and not cur_raw and not scale_raw and not unit_raw:
         if re.search(r"(?:[%％]|\b(?:pct|bps|bp)\b)", header_context, re.IGNORECASE):
-            if re.search(r"\b(?:bps|bp)\b", header_context, re.IGNORECASE):
-                return None, "bp", 1.0
-            return None, "pct", 1.0
+            return None, ("bp" if re.search(r"\b(?:bps|bp)\b", header_context, re.IGNORECASE) else "pct"), 1.0
         if re.search(r"(?:[（(]\s*(?:倍|x)\s*[)）]|估值倍数|市盈率)", header_context, re.IGNORECASE):
             return None, "x", 1.0
 
     combined_ctx = f"{header_context} {context_text}".strip()
     token_currency = CURRENCY_MAP.get(cur_raw) or CURRENCY_MAP.get(unit_raw)
-    header_currency = _infer_currency_from_table_header(header_context) if header_context else None
-    currency = token_currency or header_currency
-
+    currency = token_currency or (_infer_currency_from_table_header(header_context) if header_context else None)
     scale = SCALE_MULTIPLIERS.get(scale_raw, 1.0)
     if scale == 1.0 and header_context:
         scale = _infer_scale_from_header(header_context)
 
-    if scale == 1.0 and combined_ctx and re.search(
-        r"(?:[美港]元/股|港币/股|人民币/股|元/股|每股|\beps\b|per\s+share|/share\b|/sh\b)",
-        combined_ctx,
-        re.IGNORECASE,
-    ):
+    if scale == 1.0 and combined_ctx and re.search(r"(?:[美港]元/股|港币/股|人民币/股|元/股|每股|\beps\b|per\s+share|/share\b|/sh\b)", combined_ctx, re.IGNORECASE):
         return token_currency, _PerShareUnit("per_share", currency=token_currency), 1.0
-
     if currency:
-        if scale == 1e9:
-            return currency, f"{currency}_bn", scale
-        if scale == 1e6:
-            return currency, f"{currency}_mn", scale
-        if scale == 1e8:
-            return currency, f"{currency}_100mn", scale
-        return currency, currency, scale
-
+        suffix = {1e9: "_bn", 1e6: "_mn", 1e8: "_100mn"}.get(scale, "")
+        return currency, f"{currency}{suffix}", scale
     if scale == 1e6:
         return None, "count_mn", scale
-    if scale > 1.0:
-        return None, "count", scale
-    return None, "other", 1.0
-
-
-_GENERIC_MODIFIER_WORDS = frozenset(
-    {
-        "同比",
-        "环比",
-        "增长",
-        "增速",
-        "同比增速",
-        "同比增长",
-        "环比增长",
-        "环比增速",
-        "上升",
-        "下降",
-        "增加",
-        "减少",
-        "提升",
-        "扩大",
-        "收窄",
-        "下滑",
-        "回落",
-        "yoy",
-        "qoq",
-        "up",
-        "down",
-    }
-)
-
-
-_NUMBER_WITH_SHARE_SUFFIX_RE = re.compile(
-    _NUMBER_RE.pattern + r"(?:\s*/\s*(?:股|share|sh)\b)?",
-    re.IGNORECASE,
-)
-
-
-def _strip_numbers_from_metric_clause(text: str) -> str:
-    """Remove numbers and attached scale/unit suffixes from a metric label while keeping alphanumeric codes like 1P/3P/L3."""
-    def _sub_num(m: re.Match[str]) -> str:
-        end = m.end()
-        start = m.start()
-        if not (m.group("currency") or m.group("scale") or m.group("unit")):
-            if end < len(text) and text[end].isascii() and text[end].isalpha():
-                return m.group(0)
-            if start > 0 and text[start - 1].isascii() and text[start - 1].isalpha():
-                return m.group(0)
-        return " "
-
-    s = _NUMBER_WITH_SHARE_SUFFIX_RE.sub(_sub_num, text)
-    s = re.sub(
-        r"(?:(?<![A-Za-z\u4e00-\u9fff])(?:万亿|千亿|百亿|百万|亿|万|美元|港元|人民币|%|％|bp|bps|pp|pts|倍)(?![A-Za-z\u4e00-\u9fff]))",
-        " ",
-        s,
-        flags=re.IGNORECASE,
-    )
-    return " ".join(s.split()).strip(" +-−~～/")
-
-
-def _extract_metric_from_context(
-    sentence: str, match_start: int, match_end: int
-) -> str:
-    """Heuristically extract the metric phrase preceding or surrounding a number in prose."""
-    before = sentence[:match_start]
-    # Remove period tokens, dates, and footnote markers from 'before' before splitting on '-'
-    cleaned = _PERIOD_TOKEN_RE.sub(" ", before)
-    cleaned = _ISO_DATE_RE.sub(" ", cleaned)
-    cleaned = _CN_DATE_RE.sub(" ", cleaned)
-    cleaned = _ANY_FOOTNOTE_REF_RE.sub(" ", cleaned)
-    # Split on clause punctuation (including 、, ；, 。) without splitting thousands commas inside numbers (e.g. 1,234)
-    clauses = re.split(
-        r"[，；;：:。！？!?\(\)（）—]|(?<!\d),(?!\d)|(?<![A-Za-z0-9])-(?![A-Za-z0-9])",
-        cleaned,
-    )
-    non_empty_cands: list[str] = []
-    for clause in reversed(clauses):
-        if "、" in clause:
-            sub_parts = [
-                _strip_numbers_from_metric_clause(p)
-                for p in clause.split("、")
-                if p.strip()
-            ]
-            sub_parts = [
-                re.sub(
-                    r"^(?:其中|以及|而|且|但|约|达到|为|至|录得|实现|高于|低于|维持|预计|我们的|公司)\s*",
-                    "",
-                    p,
-                ).strip()
-                for p in sub_parts
-            ]
-            sub_parts = [
-                re.sub(r"(?:截至|约为|达到|为|至|约)\s*$", "", p).strip()
-                for p in sub_parts
-            ]
-            sub_parts = [p for p in sub_parts if len(p) >= 2]
-            if len(sub_parts) >= 2:
-                last_sub = sub_parts[-1]
-                first_no_num = sub_parts[0]
-                if last_sub.lower() in _GENERIC_MODIFIER_WORDS and first_no_num:
-                    non_empty_cands.append(f"{first_no_num} {last_sub}"[-36:])
-                    continue
-                m_seg = re.match(r"^([A-Za-z][A-Za-z0-9 &/\-]*)", first_no_num)
-                if (
-                    m_seg
-                    and not re.match(r"^[A-Za-z]", last_sub)
-                    and m_seg.group(1).strip().lower() not in last_sub.lower()
-                ):
-                    non_empty_cands.append(f"{m_seg.group(1).strip()} {last_sub}"[-36:])
-                    continue
-            for sp in reversed(sub_parts):
-                non_empty_cands.append(sp)
-            continue
-
-        cand = _strip_numbers_from_metric_clause(clause)
-        cand = re.sub(
-            r"^(?:其中|以及|而|且|但|约|达到|为|至|录得|实现|高于|低于|维持|预计|我们的|公司|折合|约合|相当于|换算为|换算成|亦即|即|或者|或)\s*",
-            "",
-            cand,
-        ).strip()
-        cand = re.sub(r"(?:截至|约为|达到|为|至|约|折合|约合|相当于|即|或者|或)\s*$", "", cand).strip()
-        cand = re.sub(r"^(?:(?:折合|约合|相当于|即|或者|或|or)\s*)+$", "", cand, flags=re.IGNORECASE).strip()
-        if len(cand) >= 2:
-            non_empty_cands.append(cand)
-
-    if non_empty_cands:
-        nearest = non_empty_cands[0]
-        # If the nearest clause is just a generic growth/change modifier (e.g. "同比"),
-        # combine it with the preceding subject clause (e.g. "广告收入 512 亿美元") so metric matches "广告收入增速".
-        if nearest.lower() in _GENERIC_MODIFIER_WORDS and len(non_empty_cands) >= 2:
-            prev_clause = _strip_numbers_from_metric_clause(non_empty_cands[1])
-            if prev_clause:
-                return f"{prev_clause} {nearest}"[-36:]
-        return nearest[-32:]
-
-    after = sentence[match_end : match_end + 24]
-    after_clauses = re.split(r"[、，；;：:。！？!?\(\)（）]|(?<!\d),(?!\d)", after)
-    if after_clauses and after_clauses[0].strip():
-        cleaned_after = _strip_numbers_from_metric_clause(after_clauses[0])
-        if cleaned_after:
-            return cleaned_after[:24]
-    return _strip_numbers_from_metric_clause(sentence)[:32]
+    return (None, "count", scale) if scale > 1.0 else (None, "other", 1.0)
 
 
 _DUPLICATE_CITATION_TARGET = "__DUPLICATE_CITATION__"
@@ -761,186 +273,106 @@ _CITATION_ANY_HEADING_RE = re.compile(r"^##\s+引用")
 _TOP_HEADING_RE = re.compile(r"^#{1,2}\s+")
 
 
-def _parse_footnote_namespaces_with_status(
-    markdown_text: str,
-) -> tuple[dict[str, str], dict[str, str], bool]:
-    """Parse traditional footnotes ``[^id]: target`` and ``## 引用`` entries ``[引用N]: target`` into separate namespaces.
-
-    Also returns ``has_parseable_citation_table`` indicating whether a valid ``## 引用`` mapping section exists.
-    """
+def _parse_footnote_namespaces_with_status(markdown_text: str) -> tuple[dict[str, str], dict[str, str], bool]:
+    """Parse ``[^id]: target`` and ``## 引用`` ``[引用N]: target`` into separate namespaces."""
     traditional_footnotes: dict[str, str] = {}
     citation_table: dict[str, str] = {}
-    in_code_block = False
-    in_html_comment = False
-    in_citation_section = False
-
+    in_code = in_html = in_cit = False
     for raw_line in markdown_text.splitlines():
         stripped = raw_line.strip()
-
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_code_block = not in_code_block
+        if stripped.startswith(("```", "~~~")):
+            in_code = not in_code
             continue
-        if in_code_block:
+        if in_code:
             continue
-
         if "<!--" in stripped:
             if "-->" not in stripped:
-                in_html_comment = True
+                in_html = True
             continue
-        if in_html_comment:
+        if in_html:
             if "-->" in stripped:
-                in_html_comment = False
+                in_html = False
             continue
-
         if stripped.startswith("#"):
             if _CITATION_SECTION_HEADING_RE.match(stripped):
-                in_citation_section = True
+                in_cit = True
             elif _TOP_HEADING_RE.match(stripped):
-                in_citation_section = False
+                in_cit = False
             continue
-
         m = _FOOTNOTE_DEF_RE.match(raw_line)
-        is_citation = False
-        if not m and in_citation_section:
+        is_cit = False
+        if not m and in_cit:
             m = _CITATION_DEF_RE.match(raw_line)
-            is_citation = m is not None
+            is_cit = m is not None
         if not m:
             continue
-
-        fn_id = (
-            re.sub(r"\s+", "", m.group(1).strip())
-            if is_citation
-            else m.group(1).strip()
-        )
-        raw_target = m.group(2).strip()
-        # Keep the primary locator token before any parenthetical commentary
-        target_tok = re.split(r"[\s（(]", raw_target, maxsplit=1)[0].strip().strip("`")
-        ns = citation_table if is_citation else traditional_footnotes
+        fn_id = re.sub(r"\s+", "", m.group(1).strip()) if is_cit else m.group(1).strip()
+        target_tok = re.split(r"[\s（(]", m.group(2).strip(), maxsplit=1)[0].strip().strip("`")
+        ns = citation_table if is_cit else traditional_footnotes
         if fn_id in ns:
-            existing = ns[fn_id]
-            if existing == _DUPLICATE_CITATION_TARGET or existing != target_tok:
+            if ns[fn_id] == _DUPLICATE_CITATION_TARGET or ns[fn_id] != target_tok:
                 ns[fn_id] = _DUPLICATE_CITATION_TARGET
             continue
         ns[fn_id] = target_tok
-    has_parseable_citation_table = bool(citation_table)
-    return traditional_footnotes, citation_table, has_parseable_citation_table
+    return traditional_footnotes, citation_table, bool(citation_table)
 
 
-def _parse_footnote_namespaces(
-    markdown_text: str,
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Parse traditional footnotes ``[^id]: target`` and ``## 引用`` entries ``[引用N]: target`` into separate namespaces."""
-    traditional_footnotes, citation_table, _ = _parse_footnote_namespaces_with_status(
-        markdown_text
-    )
-    return traditional_footnotes, citation_table
+def _parse_footnote_namespaces(markdown_text: str) -> tuple[dict[str, str], dict[str, str]]:
+    trad, cit, _ = _parse_footnote_namespaces_with_status(markdown_text)
+    return trad, cit
 
 
 def count_unparsed_citations_when_table_missing(markdown_text: str) -> int:
-    """Return the number of ``[引用N]`` citations in the draft body when the ``## 引用`` table is missing."""
     if not markdown_text:
         return 0
-    _, _, has_parseable_citation_table = _parse_footnote_namespaces_with_status(
-        markdown_text
-    )
-    if has_parseable_citation_table:
+    _, _, has_table = _parse_footnote_namespaces_with_status(markdown_text)
+    if has_table:
         return 0
-
-    in_code_block = False
-    in_html_comment = False
-    in_citation_like_section = False
+    in_code = in_html = in_cit = False
     count = 0
     for raw_line in markdown_text.splitlines():
         stripped = raw_line.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_code_block = not in_code_block
+        if stripped.startswith(("```", "~~~")):
+            in_code = not in_code
             continue
-        if in_code_block:
+        if in_code:
             continue
         if "<!--" in stripped:
             if "-->" not in stripped:
-                in_html_comment = True
+                in_html = True
             continue
-        if in_html_comment:
+        if in_html:
             if "-->" in stripped:
-                in_html_comment = False
+                in_html = False
             continue
         if stripped.startswith("#"):
-            if _CITATION_ANY_HEADING_RE.match(stripped):
-                in_citation_like_section = True
-            elif _TOP_HEADING_RE.match(stripped):
-                in_citation_like_section = False
+            in_cit = True if _CITATION_ANY_HEADING_RE.match(stripped) else (False if _TOP_HEADING_RE.match(stripped) else in_cit)
             continue
-        if in_citation_like_section:
+        if in_cit or _FOOTNOTE_DEF_RE.match(raw_line) or _CITATION_DEF_RE.match(raw_line):
             continue
-        if _FOOTNOTE_DEF_RE.match(raw_line) or _CITATION_DEF_RE.match(raw_line):
-            continue
-        masked = _INLINE_CODE_RE.sub(" ", raw_line)
-        count += len(_CITATION_REF_RE.findall(masked))
+        count += len(_CITATION_REF_RE.findall(_INLINE_CODE_RE.sub(" ", raw_line)))
     return count
 
 
 def parse_footnotes(markdown_text: str) -> dict[str, str]:
-    """Parse Markdown footnote definitions ``[^id]: target`` and ``[引用N]: target`` (under ``## 引用``) into ``{id: target_prefix}``."""
-    traditional_footnotes, citation_table = _parse_footnote_namespaces(markdown_text)
-    merged = {
-        (f"^{k}" if _is_citation_id(k) else k): v
-        for k, v in traditional_footnotes.items()
-    }
-    merged.update(citation_table)
+    trad, cit = _parse_footnote_namespaces(markdown_text)
+    merged = {(f"^{k}" if _is_citation_id(k) else k): v for k, v in trad.items()}
+    merged.update(cit)
     return merged
 
 
-_BAKED_SCALE_UNITS = frozenset(
-    {
-        "USD_mn",
-        "USD_100mn",
-        "USD_bn",
-        "HKD_mn",
-        "HKD_100mn",
-        "HKD_bn",
-        "CNY_mn",
-        "CNY_100mn",
-        "CNY_bn",
-        "count_mn",
-    }
-)
-_KNOWN_EXPLICIT_UNITS = _BAKED_SCALE_UNITS | frozenset(
-    {
-        "USD",
-        "HKD",
-        "CNY",
-        "pct",
-        "%",
-        "bps",
-        "bp",
-        "x",
-        "per_share",
-        "count",
-        "other",
-    }
-)
+_BAKED_SCALE_UNITS = frozenset({"USD_mn", "USD_100mn", "USD_bn", "HKD_mn", "HKD_100mn", "HKD_bn", "CNY_mn", "CNY_100mn", "CNY_bn", "count_mn"})
+_KNOWN_EXPLICIT_UNITS = _BAKED_SCALE_UNITS | frozenset({"USD", "HKD", "CNY", "pct", "%", "bps", "bp", "x", "per_share", "count", "other"})
 
 
 def _is_period_cell(s: str) -> bool:
     t = (s or "").strip()
-    if not t:
-        return False
-    return bool(
-        _PERIOD_TOKEN_RE.fullmatch(t)
-        or _CN_DATE_RE.fullmatch(t)
-        or match_ltm_periods(t, fullmatch=True)
-    )
+    return bool(t and (_PERIOD_TOKEN_RE.fullmatch(t) or _CN_DATE_RE.fullmatch(t) or match_ltm_periods(t, fullmatch=True)))
 
 
 def _parse_facts_value_and_unit(
-    val_str: str,
-    explicit_unit: str = "",
-    metric_hint: str = "",
-    *,
-    allow_bare_year_int: bool = False,
+    val_str: str, explicit_unit: str = "", metric_hint: str = "", *, allow_bare_year_int: bool = False
 ) -> tuple[float, str, str | None] | None:
-    """Parse numeric value, canonical unit, and currency from a facts ledger cell, folding non-baked scales into value."""
     cleaned = (val_str or "").strip()
     if not cleaned or _is_period_cell(cleaned):
         return None
@@ -949,96 +381,60 @@ def _parse_facts_value_and_unit(
         try:
             val = float(cleaned.replace(",", "").replace("%", "").strip())
             norm_unit = "pct" if explicit_unit == "%" else ("bps" if explicit_unit == "bp" else explicit_unit)
-            cur_from_unit = (
-                norm_unit.split("_")[0]
-                if norm_unit.startswith(("USD", "HKD", "CNY"))
-                else None
-            )
-            return val, norm_unit, cur_from_unit
+            cur = norm_unit.split("_")[0] if norm_unit.startswith(("USD", "HKD", "CNY")) else None
+            return val, norm_unit, cur
         except ValueError:
             pass
     m = _NUMBER_RE.search(cleaned)
     if not m:
         return None
-    num_str = (m.group("num") or "").replace(",", "")
-    dec_str = m.group("dec") or ""
-    if (
-        not allow_bare_year_int
-        and not dec_str
-        and not m.group("currency")
-        and not m.group("scale")
-        and not m.group("unit")
-        and not explicit_unit
-        and _STANDALONE_YEAR_RE.match(num_str)
-    ):
+    num_str, dec_str = (m.group("num") or "").replace(",", ""), m.group("dec") or ""
+    if not allow_bare_year_int and not (dec_str or m.group("currency") or m.group("scale") or m.group("unit") or explicit_unit) and _STANDALONE_YEAR_RE.match(num_str):
         return None
     try:
         val = float(num_str + dec_str)
     except ValueError:
         return None
-    sign = m.group("sign") or ""
-    if sign in ("-", "−") or (m.group("open_paren") and m.group("close_paren")):
+    if (m.group("sign") or "") in ("-", "−") or (m.group("open_paren") and m.group("close_paren")):
         val = -val
     cur, canon_unit, scale = _determine_unit_and_scale(
-        m.group("currency"),
-        m.group("scale"),
-        m.group("unit") or explicit_unit,
-        context_text=f"{metric_hint} {cleaned}".strip(),
-        header_context=f"{explicit_unit} {cleaned}".strip(),
+        m.group("currency"), m.group("scale"), m.group("unit") or explicit_unit,
+        context_text=f"{metric_hint} {cleaned}".strip(), header_context=f"{explicit_unit} {cleaned}".strip(),
     )
     if explicit_unit in _KNOWN_EXPLICIT_UNITS and canon_unit in ("other", "count"):
         canon_unit = "pct" if explicit_unit == "%" else ("bps" if explicit_unit == "bp" else explicit_unit)
         if not cur and str(canon_unit).startswith(("USD", "HKD", "CNY")):
             cur = str(canon_unit).split("_")[0]
     if cur in ("USD", "HKD", "CNY") and canon_unit in ("USD", "HKD", "CNY", "count"):
-        if scale == 1e6:
-            canon_unit = f"{cur}_mn"
-        elif scale == 1e8:
-            canon_unit = f"{cur}_100mn"
-        elif scale == 1e9:
-            canon_unit = f"{cur}_bn"
-        elif canon_unit == "count":
-            canon_unit = cur
+        canon_unit = {1e6: f"{cur}_mn", 1e8: f"{cur}_100mn", 1e9: f"{cur}_bn"}.get(scale, cur if canon_unit == "count" else canon_unit)
     canon_unit_str = str(canon_unit or "other")
     if scale and scale > 1.0 and canon_unit_str not in _BAKED_SCALE_UNITS:
-        val = val * float(scale)
+        val *= float(scale)
     return val, canon_unit_str, cur
 
 
 def _parse_facts_table_header(cells: list[str]) -> tuple[dict[str, int], str] | None:
-    """Map column role names ('id', 'metric', 'period', 'value', 'unit', 'ref') and optional header unit from a facts table header row."""
     col_map: dict[str, int] = {}
     header_unit = ""
     for idx, raw_cell in enumerate(cells):
         m_paren = re.search(r"[（\(]([^）\)]+)[）\)]", raw_cell)
-        paren_unit = ""
-        if m_paren:
-            paren_unit = re.sub(
-                r"^(?:单位\s*[：:]\s*|in\s+)",
-                "",
-                m_paren.group(1).strip(),
-                flags=re.IGNORECASE,
-            ).strip()
-        base_cell = re.sub(r"[（\(][^）\)]*[）\)]", "", raw_cell)
-        c = re.sub(r"[\s*`]+", "", base_cell).lower()
+        paren_unit = re.sub(r"^(?:单位\s*[：:]\s*|in\s+)", "", m_paren.group(1).strip(), flags=re.IGNORECASE).strip() if m_paren else ""
+        c = re.sub(r"[\s*`]+", "", re.sub(r"[（\(][^）\)]*[）\)]", "", raw_cell)).lower()
         if c in ("id", "key", "编号", "键"):
             col_map.setdefault("id", idx)
         elif c in ("metric", "label", "指标", "项目", "名称"):
             col_map.setdefault("metric", idx)
         elif c in ("period", "期间", "时间", "年度", "季度"):
             col_map.setdefault("period", idx)
-        elif c in ("value", "val", "数值", "值", "金额", "数据"):
-            if "value" not in col_map:
-                col_map["value"] = idx
-                if paren_unit:
-                    header_unit = paren_unit
+        elif c in ("value", "val", "数值", "值", "金额", "数据") and "value" not in col_map:
+            col_map["value"] = idx
+            if paren_unit:
+                header_unit = paren_unit
         elif c in ("unit", "单位"):
             col_map.setdefault("unit", idx)
         elif c in ("ref", "source", "来源", "引用", "出处"):
             col_map.setdefault("ref", idx)
-    if {"id", "metric", "period", "value", "ref"} <= set(col_map.keys()):
-        return col_map, header_unit
-    return None
+    return (col_map, header_unit) if {"id", "metric", "period", "value", "ref"} <= set(col_map) else None
 
 
 _DALTON_FACTS_FILE_BLOCK_RE = re.compile(
@@ -1048,13 +444,10 @@ _DALTON_FACTS_FILE_BLOCK_RE = re.compile(
 
 
 def _parse_single_facts_ledger(facts_markdown: str) -> dict[str, dict[str, Any]]:
-    """Parse ``<!-- FACTS-LEDGER -->`` rows (JSON block, header-mapped table, or positional fallback table) from one ledger document."""
     entries: dict[str, dict[str, Any]] = {}
     if not facts_markdown:
         return entries
 
-    # 1. Support JSON comment payload generated by full-coverage scripts/facts.py:
-    #    <!-- FACTS-LEDGER {"ledger": [{"key": ..., "label": ..., "value": ..., "period": ..., "source": ...}]} -->
     for m_comment in re.finditer(r"<!--\s*FACTS-LEDGER\b(.*?)-->", facts_markdown, re.DOTALL):
         body = m_comment.group(1).strip()
         if not body.startswith("{"):
@@ -1063,10 +456,7 @@ def _parse_single_facts_ledger(facts_markdown: str) -> dict[str, dict[str, Any]]
             data = json.loads(body)
         except Exception:
             continue
-        ledger_rows = data.get("ledger") if isinstance(data, dict) else None
-        if not isinstance(ledger_rows, list):
-            continue
-        for item in ledger_rows:
+        for item in (data.get("ledger") if isinstance(data, dict) else None) or []:
             if not isinstance(item, dict):
                 continue
             row_id = str(item.get("id") or item.get("key") or "").strip()
@@ -1077,171 +467,73 @@ def _parse_single_facts_ledger(facts_markdown: str) -> dict[str, dict[str, Any]]
             ref = str(item.get("ref") or item.get("source") or "").strip()
             explicit_unit = str(item.get("unit") or "").strip()
             raw_val = item.get("value")
-            cur: str | None = None
             if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
-                val = float(raw_val)
-                unit = explicit_unit or "other"
-                if unit.startswith(("USD", "HKD", "CNY")):
-                    cur = unit.split("_")[0]
+                val, unit = float(raw_val), explicit_unit or "other"
+                cur = unit.split("_")[0] if unit.startswith(("USD", "HKD", "CNY")) else None
             else:
-                parsed_vu = _parse_facts_value_and_unit(
-                    str(raw_val or ""),
-                    explicit_unit=explicit_unit,
-                    metric_hint=metric,
-                    allow_bare_year_int=True,
-                )
+                parsed_vu = _parse_facts_value_and_unit(str(raw_val or ""), explicit_unit=explicit_unit, metric_hint=metric, allow_bare_year_int=True)
                 if parsed_vu is None:
                     continue
                 val, unit, cur = parsed_vu
-            entries[row_id] = {
-                "id": row_id,
-                "metric": metric,
-                "period": normalize_period(period_raw) or period_raw,
-                "value": val,
-                "unit": unit,
-                "currency": cur,
-                "ref": ref,
-            }
+            entries[row_id] = {"id": row_id, "metric": metric, "period": normalize_period(period_raw) or period_raw, "value": val, "unit": unit, "currency": cur, "ref": ref}
 
-    # 2. Markdown table immediately following <!-- FACTS-LEDGER ... -->
-    in_ledger_block = False
-    in_table = False
-    header_seen = False
+    in_ledger = in_table = header_seen = False
     col_map: dict[str, int] | None = None
     header_unit = ""
     for line in facts_markdown.splitlines():
         stripped = line.strip()
         if "<!-- FACTS-LEDGER" in stripped:
-            in_ledger_block = True
-            in_table = False
-            header_seen = False
-            col_map = None
-            header_unit = ""
+            in_ledger, in_table, header_seen, col_map, header_unit = True, False, False, None, ""
             continue
-        if not in_ledger_block:
+        if not in_ledger:
             continue
-        if stripped.startswith("<!--") and "END" in stripped.upper():
-            in_ledger_block = False
-            in_table = False
-            header_seen = False
-            col_map = None
-            header_unit = ""
+        if (stripped.startswith("<!--") and "END" in stripped.upper()) or stripped.startswith("#"):
+            in_ledger = in_table = header_seen = False
+            col_map, header_unit = None, ""
             continue
-        if stripped.startswith("#"):
-            in_ledger_block = False
-            in_table = False
-            header_seen = False
-            col_map = None
-            header_unit = ""
-            continue
-        is_pipe_row = stripped.startswith("|") and stripped.endswith("|")
-        if not is_pipe_row:
+        if not (stripped.startswith("|") and stripped.endswith("|")):
             if in_table:
-                in_ledger_block = False
-                in_table = False
-                header_seen = False
-                col_map = None
-                header_unit = ""
+                in_ledger = in_table = header_seen = False
+                col_map, header_unit = None, ""
             continue
         in_table = True
         cells = [c.strip() for c in stripped.strip("|").split("|")]
-        if len(cells) < 5:
-            continue
-        if all(set(c) <= {"-", ":", " "} for c in cells if c):
+        if len(cells) < 5 or all(set(c) <= {"-", ":", " "} for c in cells if c):
             continue
         if not header_seen:
             header_seen = True
             hdr_res = _parse_facts_table_header(cells)
-            if hdr_res is not None:
-                col_map, header_unit = hdr_res
-            else:
-                col_map = None
-                header_unit = ""
+            col_map, header_unit = hdr_res if hdr_res is not None else (None, "")
             continue
         if col_map is not None:
-            max_idx = max(col_map.values())
-            if len(cells) <= max_idx:
+            if len(cells) <= max(col_map.values()):
                 continue
-            row_id = cells[col_map["id"]].strip()
+            row_id, metric, period, val_str, ref = cells[col_map["id"]].strip(), cells[col_map["metric"]].strip(), cells[col_map["period"]].strip(), cells[col_map["value"]].strip(), cells[col_map["ref"]].strip()
+            explicit_unit = (cells[col_map["unit"]].strip() if "unit" in col_map else "") or header_unit
+            parsed_vu = _parse_facts_value_and_unit(val_str, explicit_unit=explicit_unit, metric_hint=metric, allow_bare_year_int=True) if row_id else None
+        elif len(cells) >= 6:
+            row_id, metric, period, val_str, explicit_unit, ref = cells[:6]
+            parsed_vu = _parse_facts_value_and_unit(val_str, explicit_unit=explicit_unit, metric_hint=metric, allow_bare_year_int=True) if row_id else None
+        else:
+            row_id, metric, col2, col3, ref = cells[:5]
             if not row_id:
                 continue
-            metric = cells[col_map["metric"]].strip()
-            period = cells[col_map["period"]].strip()
-            val_str = cells[col_map["value"]].strip()
-            explicit_unit = (
-                cells[col_map["unit"]].strip() if "unit" in col_map else ""
-            ) or header_unit
-            ref = cells[col_map["ref"]].strip()
-            parsed_vu = _parse_facts_value_and_unit(
-                val_str,
-                explicit_unit=explicit_unit,
-                metric_hint=metric,
-                allow_bare_year_int=True,
-            )
-            if parsed_vu is None:
-                continue
-            val, unit, cur = parsed_vu
-        else:
-            # Positional fallback when headers are unrecognized
-            if len(cells) >= 6:
-                row_id, metric, period, val_str, explicit_unit, ref = cells[:6]
-                if not row_id:
-                    continue
-                parsed_vu = _parse_facts_value_and_unit(
-                    val_str,
-                    explicit_unit=explicit_unit,
-                    metric_hint=metric,
-                    allow_bare_year_int=True,
-                )
-                if parsed_vu is None:
-                    continue
-                val, unit, cur = parsed_vu
+            if _is_period_cell(col3) and not _is_period_cell(col2):
+                parsed_vu, period = _parse_facts_value_and_unit(col2, metric_hint=metric, allow_bare_year_int=True), col3
+            elif _is_period_cell(col2) and not _is_period_cell(col3):
+                parsed_vu, period = _parse_facts_value_and_unit(col3, metric_hint=metric, allow_bare_year_int=True), col2
             else:
-                row_id, metric, col2, col3, ref = cells[:5]
-                if not row_id:
-                    continue
-                if _is_period_cell(col3) and not _is_period_cell(col2):
-                    parsed_vu = _parse_facts_value_and_unit(
-                        col2, metric_hint=metric, allow_bare_year_int=True
-                    )
-                    period = col3
-                elif _is_period_cell(col2) and not _is_period_cell(col3):
-                    parsed_vu = _parse_facts_value_and_unit(
-                        col3, metric_hint=metric, allow_bare_year_int=True
-                    )
-                    period = col2
-                else:
-                    parsed_col2 = _parse_facts_value_and_unit(
-                        col2, metric_hint=metric, allow_bare_year_int=False
-                    )
-                    parsed_col3 = _parse_facts_value_and_unit(
-                        col3, metric_hint=metric, allow_bare_year_int=False
-                    )
-                    if parsed_col2 is not None and parsed_col3 is None:
-                        parsed_vu, period = parsed_col2, col3
-                    elif parsed_col3 is not None and parsed_col2 is None:
-                        parsed_vu, period = parsed_col3, col2
-                    elif parsed_col2 is not None:
-                        parsed_vu, period = parsed_col2, col3
-                    else:
-                        parsed_vu, period = None, ""
-                if parsed_vu is None:
-                    continue
-                val, unit, cur = parsed_vu
-        entries[row_id] = {
-            "id": row_id,
-            "metric": metric,
-            "period": normalize_period(period) or period,
-            "value": val,
-            "unit": unit,
-            "currency": cur,
-            "ref": ref,
-        }
+                p2 = _parse_facts_value_and_unit(col2, metric_hint=metric, allow_bare_year_int=False)
+                p3 = _parse_facts_value_and_unit(col3, metric_hint=metric, allow_bare_year_int=False)
+                parsed_vu, period = (p2, col3) if p2 is not None else ((p3, col2) if p3 is not None else (None, ""))
+        if not row_id or parsed_vu is None:
+            continue
+        val, unit, cur = parsed_vu
+        entries[row_id] = {"id": row_id, "metric": metric, "period": normalize_period(period) or period, "value": val, "unit": unit, "currency": cur, "ref": ref}
     return entries
 
 
 def parse_facts_ledger(facts_markdown: str) -> dict[str, dict[str, Any]]:
-    """Parse ``<!-- FACTS-LEDGER -->`` rows from default ledger markdown and optional scoped ``<!-- DALTON-FACTS-FILE path="..." -->`` blocks."""
     entries: dict[str, dict[str, Any]] = {}
     if not facts_markdown:
         return entries
@@ -1249,18 +541,11 @@ def parse_facts_ledger(facts_markdown: str) -> dict[str, dict[str, Any]]:
         norm_p = posixpath.normpath(m_block.group(1).strip()).lstrip("/")
         if not norm_p or norm_p == ".":
             continue
-        scoped_entries = _parse_single_facts_ledger(m_block.group(2))
-        for row_id, row_dict in scoped_entries.items():
-            scoped_key = f"{norm_p}#{row_id}"
-            entries[scoped_key] = {
-                **row_dict,
-                "scoped_only": True,
-                "facts_path": norm_p,
-            }
+        for row_id, row_dict in _parse_single_facts_ledger(m_block.group(2)).items():
+            entries[f"{norm_p}#{row_id}"] = {**row_dict, "scoped_only": True, "facts_path": norm_p}
     remaining = _DALTON_FACTS_FILE_BLOCK_RE.sub("", facts_markdown)
     if remaining.strip():
-        default_entries = _parse_single_facts_ledger(remaining)
-        entries.update(default_entries)
+        entries.update(_parse_single_facts_ledger(remaining))
     return entries
 
 
@@ -1273,9 +558,7 @@ _UNIT_PAREN_STRIP_RE = re.compile(
 
 
 def _clean_metric_header(header_text: str) -> str:
-    """Strip unit parentheticals like '（亿美元）' or '($B)' from a table metric header."""
-    cleaned = _UNIT_PAREN_STRIP_RE.sub("", header_text).strip(" *")
-    return cleaned or header_text.strip(" *")
+    return _UNIT_PAREN_STRIP_RE.sub("", header_text).strip(" *") or header_text.strip(" *")
 
 
 def _is_citation_id(fn_id: str | None) -> bool:
@@ -1290,30 +573,15 @@ def _format_extracted_ref_id(m: re.Match[str]) -> str:
 
 
 def _resolve_footnote_target(
-    fn_id: str | None,
-    traditional_footnotes: dict[str, str],
-    citation_table: dict[str, str] | None = None,
+    fn_id: str | None, traditional_footnotes: dict[str, str], citation_table: dict[str, str] | None = None
 ) -> str | None:
-    """Resolve footnote ID to its target prefix, keeping ``[引用N]`` and ``[^id]`` in separate namespaces."""
     if not fn_id:
         return None
     s = fn_id.strip()
-    cits = (
-        citation_table
-        if citation_table is not None
-        else {k: v for k, v in traditional_footnotes.items() if _is_citation_id(k)}
-    )
+    cits = citation_table if citation_table is not None else {k: v for k, v in traditional_footnotes.items() if _is_citation_id(k)}
     if _is_citation_id(s):
-        norm_s = re.sub(r"\s+", "", s)
-        target = cits.get(norm_s) or cits.get(s)
-        if (
-            target
-            and target != _DUPLICATE_CITATION_TARGET
-            and (
-                target.startswith(_KNOWN_SOURCE_PREFIXES)
-                or bool(re.match(r"^(?:[\w./-]+[./])?facts\.md#", target, re.IGNORECASE))
-            )
-        ):
+        target = cits.get(re.sub(r"\s+", "", s)) or cits.get(s)
+        if target and target != _DUPLICATE_CITATION_TARGET and (target.startswith(_KNOWN_SOURCE_PREFIXES) or bool(re.match(r"^(?:[\w./-]+[./])?facts\.md#", target, re.IGNORECASE))):
             return target
         return None
     trad_key = s[1:] if s.startswith("^") else s
@@ -1326,30 +594,18 @@ def _resolve_footnote_target(
         return None if target == _DUPLICATE_CITATION_TARGET else target
     if re.match(r"^E-?\d+$", trad_key, re.IGNORECASE) or trad_key.upper().startswith("E-"):
         return f"evidence:{trad_key}"
-    if trad_key.startswith(("evidence:", "run:", "filing:", "attachment:")):
-        return trad_key
-    return None
+    return trad_key if trad_key.startswith(("evidence:", "run:", "filing:", "attachment:")) else None
 
 
 def _find_all_footnotes(text: str) -> list[str]:
-    """Extract all ``[^id]`` and ``[引用N]`` identifiers in order of appearance."""
-    return [
-        _format_extracted_ref_id(m)
-        for m in _ANY_FOOTNOTE_REF_RE.finditer(text)
-    ]
+    return [_format_extracted_ref_id(m) for m in _ANY_FOOTNOTE_REF_RE.finditer(text)]
 
 
-_SENTENCE_BOUNDARY_RE = re.compile(
-    r"[。！？!?；;]|(?<!\d)\.(?=\s|$)|(?<=\d)\.(?=\s+[A-Z\u4e00-\u9fff\[]|\s*$)"
-)
+_SENTENCE_BOUNDARY_RE = re.compile(r"[。！？!?；;]|(?<!\d)\.(?=\s|$)|(?<=\d)\.(?=\s+[A-Z\u4e00-\u9fff\[]|\s*$)")
 
 
-def _sentence_bounds_for_span(
-    line_text: str, start_pos: int, end_pos: int
-) -> tuple[int, int]:
-    """Return ``(sent_start, sent_end)`` character offsets for the sentence containing ``[start_pos, end_pos)``."""
-    sent_start = 0
-    sent_end = len(line_text)
+def _sentence_bounds_for_span(line_text: str, start_pos: int, end_pos: int) -> tuple[int, int]:
+    sent_start, sent_end = 0, len(line_text)
     for bm in _SENTENCE_BOUNDARY_RE.finditer(line_text):
         if bm.end() <= start_pos:
             sent_start = max(sent_start, bm.end())
@@ -1359,67 +615,35 @@ def _sentence_bounds_for_span(
     return sent_start, sent_end
 
 
-def _sentence_for_span(line_text: str, start_pos: int, end_pos: int) -> str:
-    """Return the sentence substring within ``line_text`` containing ``[start_pos, end_pos)``."""
-    sent_start, sent_end = _sentence_bounds_for_span(line_text, start_pos, end_pos)
-    return line_text[sent_start:sent_end]
-
-
 def _trailing_header_clause(header: str) -> str:
-    """Return the trailing non-empty sentence of ``header`` for table row/column context."""
     s = (header or "").strip()
     if not s or not _SENTENCE_BOUNDARY_RE.search(s):
         return s
-    non_empty = [p.strip() for p in _SENTENCE_BOUNDARY_RE.split(s) if p.strip()]
-    return non_empty[-1] if non_empty else s
+    parts = [p.strip() for p in _SENTENCE_BOUNDARY_RE.split(s) if p.strip()]
+    return parts[-1] if parts else s
 
 
-def _find_footnotes_for_span(
-    line_text: str, end_pos: int, start_pos: int | None = None
-) -> list[str]:
-    """Find the footnote/citation cluster for a number span within the same sentence only.
-
-    Prefers the first citation cluster at or after ``end_pos`` in the same sentence;
-    falls back to the nearest citation cluster before ``start_pos`` in the same sentence.
-    Never crosses sentence boundaries.
-    """
+def _find_footnotes_for_span(line_text: str, end_pos: int, start_pos: int | None = None) -> list[str]:
     eff_start = end_pos if start_pos is None else start_pos
     sent_start, sent_end = _sentence_bounds_for_span(line_text, eff_start, end_pos)
-
-    matches = [
-        (m.start(), m.end(), _format_extracted_ref_id(m))
-        for m in _ANY_FOOTNOTE_REF_RE.finditer(line_text)
-        if m.start() >= sent_start and m.end() <= sent_end
-    ]
+    matches = [(m.start(), m.end(), _format_extracted_ref_id(m)) for m in _ANY_FOOTNOTE_REF_RE.finditer(line_text) if m.start() >= sent_start and m.end() <= sent_end]
     if not matches:
         return []
-
     clusters: list[tuple[int, int, list[str]]] = []
     idx = 0
     while idx < len(matches):
-        c_start = matches[idx][0]
-        c_end = matches[idx][1]
-        c_ids = [matches[idx][2]]
+        c_start, c_end, c_ids = matches[idx][0], matches[idx][1], [matches[idx][2]]
         k = idx + 1
-        while k < len(matches):
-            between = line_text[matches[k - 1][1] : matches[k][0]]
-            if re.fullmatch(r"[\s,，、/]*", between):
-                c_end = matches[k][1]
-                c_ids.append(matches[k][2])
-                k += 1
-            else:
-                break
+        while k < len(matches) and re.fullmatch(r"[\s,，、/]*", line_text[matches[k - 1][1] : matches[k][0]]):
+            c_end, k = matches[k][1], k + 1
+            c_ids.append(matches[k - 1][2])
         clusters.append((c_start, c_end, c_ids))
         idx = k
-
     for c_start, _c_end, c_ids in clusters:
         if c_start >= end_pos - 1:
             return c_ids
-
     preceding = [c_ids for _c_start, c_end, c_ids in clusters if c_end <= eff_start + 1]
-    if preceding:
-        return preceding[-1]
-    return []
+    return preceding[-1] if preceding else []
 
 
 def _resolve_footnote_bundle(
@@ -1429,12 +653,7 @@ def _resolve_footnote_bundle(
     *,
     citation_table_missing: bool = False,
 ) -> tuple[str | None, str | None, list[str], list[str], list[str], list[str]]:
-    """Resolve a list of footnote/citation IDs into primary ID/target, all targets, missing citations, and duplicate citations."""
-    cits = (
-        citation_table
-        if citation_table is not None
-        else {k: v for k, v in traditional_footnotes.items() if _is_citation_id(k)}
-    )
+    cits = citation_table if citation_table is not None else {k: v for k, v in traditional_footnotes.items() if _is_citation_id(k)}
     kept_fn_ids: list[str] = []
     targets: list[str] = []
     missing_citations: list[str] = []
@@ -1442,51 +661,31 @@ def _resolve_footnote_bundle(
     for fid in fn_ids:
         if _is_citation_id(fid):
             if citation_table_missing:
-                # When the entire ## 引用 table is missing from the draft, treat [引用N] as unreferenced
-                # so the figure enters Step D retrieval instead of being locked unverified.
                 continue
             kept_fn_ids.append(fid)
             s = re.sub(r"\s+", "", fid.strip())
-            raw_entry = cits.get(s) or cits.get(fid.strip())
-            if raw_entry == _DUPLICATE_CITATION_TARGET:
-                label = f"[{s}]"
-                if label not in duplicate_citations:
-                    duplicate_citations.append(label)
+            if (cits.get(s) or cits.get(fid.strip())) == _DUPLICATE_CITATION_TARGET:
+                if f"[{s}]" not in duplicate_citations:
+                    duplicate_citations.append(f"[{s}]")
                 continue
             target = _resolve_footnote_target(fid, traditional_footnotes, cits)
             if target is not None:
                 if target not in targets:
                     targets.append(target)
-            else:
-                label = f"[{s}]"
-                if label not in missing_citations:
-                    missing_citations.append(label)
+            elif f"[{s}]" not in missing_citations:
+                missing_citations.append(f"[{s}]")
         else:
             kept_fn_ids.append(fid)
             trad_key = fid.strip()[1:] if fid.strip().startswith("^") else fid.strip()
-            raw_entry = (
-                traditional_footnotes.get(f"^{trad_key}")
-                if citation_table is None and _is_citation_id(trad_key)
-                else traditional_footnotes.get(trad_key)
-            )
+            raw_entry = traditional_footnotes.get(f"^{trad_key}") if (citation_table is None and _is_citation_id(trad_key)) else traditional_footnotes.get(trad_key)
             if raw_entry == _DUPLICATE_CITATION_TARGET:
-                label = f"[^{trad_key}]"
-                if label not in duplicate_citations:
-                    duplicate_citations.append(label)
+                if f"[^{trad_key}]" not in duplicate_citations:
+                    duplicate_citations.append(f"[^{trad_key}]")
                 continue
             target = _resolve_footnote_target(fid, traditional_footnotes, cits)
             if target is not None and target not in targets:
                 targets.append(target)
-    fn_id = kept_fn_ids[0] if kept_fn_ids else None
-    fn_target = targets[0] if targets else None
-    return (
-        fn_id,
-        fn_target,
-        kept_fn_ids,
-        targets,
-        missing_citations,
-        duplicate_citations,
-    )
+    return (kept_fn_ids[0] if kept_fn_ids else None), (targets[0] if targets else None), kept_fn_ids, targets, missing_citations, duplicate_citations
 
 
 def _split_md_table_row(line: str) -> list[str]:
@@ -1499,94 +698,50 @@ def _split_md_table_row(line: str) -> list[str]:
 
 
 def _is_separator_row(cells: list[str]) -> bool:
-    return bool(cells) and all(
-        bool(re.match(r"^:?-{2,}:?$", c.strip())) for c in cells if c.strip() != ""
-    )
+    return bool(cells) and all(bool(re.match(r"^:?-{2,}:?$", c.strip())) for c in cells if c.strip())
+
+
+_EXCLUDED_MASK_PATTERNS = (
+    _INLINE_CODE_RE, _MARKDOWN_LINK_RE, _ANY_FOOTNOTE_REF_RE, _CITATION_RANGE_RE,
+    _SEC_ACCESSION_RE, _EXHIBIT_ITEM_RE, _HYPHEN_DOC_CODE_RE, _ISO_DATE_RE,
+    _CN_DATE_RE, _EN_DATE_RE, _CONTEXT_SHORT_DATE_RE, _YEAR_RANGE_RE,
+    _CALL_TIME_RE, _CLOCK_TIME_RE, _BATCH_CODE_RE, _FILING_FORM_RE,
+    _TICKER_CODE_RE, _ENTITY_ID_RE, _PERIOD_TOKEN_RE, _STANDALONE_QUARTER_RE, _SECTION_REF_RE,
+)
 
 
 def _mask_excluded_spans(line: str) -> str:
-    """Replace explicit non-data tokens (code, URLs, citations, contextual dates, fiscal periods, filings, tickers, IDs) with spaces."""
+    """Replace explicit structural non-data tokens with spaces."""
     chars = list(line)
-
-    def _blank(pattern: re.Pattern[str]) -> None:
+    for pattern in _EXCLUDED_MASK_PATTERNS:
         current = "".join(chars)
         for m in pattern.finditer(current):
             for i in range(m.start(), m.end()):
                 chars[i] = " "
-
-    _blank(_INLINE_CODE_RE)
-    _blank(_MARKDOWN_LINK_RE)
-    _blank(_ANY_FOOTNOTE_REF_RE)
-    _blank(_CITATION_RANGE_RE)
-    _blank(_SEC_ACCESSION_RE)
-    _blank(_EXHIBIT_ITEM_RE)
-    _blank(_HYPHEN_DOC_CODE_RE)
-    _blank(_ISO_DATE_RE)
-    _blank(_CN_DATE_RE)
-    _blank(_EN_DATE_RE)
-    _blank(_CONTEXT_SHORT_DATE_RE)
-    _blank(_YEAR_RANGE_RE)
-    _blank(_CALL_TIME_RE)
-    _blank(_CLOCK_TIME_RE)
-    _blank(_BATCH_CODE_RE)
-    _blank(_FILING_FORM_RE)
-    _blank(_TICKER_CODE_RE)
-    _blank(_ENTITY_ID_RE)
-    _blank(_PERIOD_TOKEN_RE)
-    _blank(_STANDALONE_QUARTER_RE)
-    _blank(_SECTION_REF_RE)
     return "".join(chars)
 
 
 def _extract_line_periods(text: str) -> list[tuple[int, str]]:
-    """Extract sorted ``(start_pos, normalized_period)`` tokens from ``text`` after masking code/links/footnotes/forms."""
     period_scan = text
     for pat in (_INLINE_CODE_RE, _MARKDOWN_LINK_RE, _ANY_FOOTNOTE_REF_RE, _FILING_FORM_RE):
         period_scan = pat.sub(lambda m: " " * len(m.group(0)), period_scan)
-    return sorted(
-        [
-            (pm.start(), normalize_period(pm.group(1)))
-            for pm in _PERIOD_TOKEN_RE.finditer(period_scan)
-        ]
-        + [(pos, "LTM") for pos in match_ltm_periods(period_scan)]
-    )
+    return sorted([(pm.start(), normalize_period(pm.group(1))) for pm in _PERIOD_TOKEN_RE.finditer(period_scan)] + [(pos, "LTM") for pos in match_ltm_periods(period_scan)])
 
 
 def _resolve_period_for_number_span(
-    text: str,
-    line_periods: list[tuple[int, str]],
-    *,
-    num_start: int,
-    num_end: int,
-    sent_start: int,
-    sent_end: int,
-    fallback_period: str = "",
-    fallback_explicit: bool = False,
+    text: str, line_periods: list[tuple[int, str]], *, num_start: int, num_end: int, sent_start: int, sent_end: int, fallback_period: str = "", fallback_explicit: bool = False
 ) -> tuple[str, bool]:
-    """Resolve ``(period, period_explicit)`` for a number at ``[num_start, num_end)`` within ``text``.
-
-    Prefer the nearest preceding period in the same sentence; only look forward within the same clause
-    (no ``[。；;，,、]`` between number and period). A period from an earlier sentence on the same line
-    is inherited with ``period_explicit=False``.
-    """
     if line_periods:
-        preceding_same_sent = [
-            p for pos, p in line_periods if sent_start <= pos <= num_start
-        ]
-        if preceding_same_sent:
-            return preceding_same_sent[-1], True
-        following_same_clause = [
-            p
-            for pos, p in line_periods
-            if num_start < pos < sent_end
-            and not re.search(r"[。；;，,、]", text[num_end:pos])
-        ]
-        if following_same_clause:
-            return following_same_clause[0], True
+        preceding = [p for pos, p in line_periods if sent_start <= pos <= num_start]
+        if preceding:
+            return preceding[-1], True
+        following = [p for pos, p in line_periods if num_start < pos < sent_end and not re.search(r"[。；;，,、]", text[num_end:pos])]
+        if following:
+            return following[0], True
         if not fallback_explicit:
-            preceding_any = [p for pos, p in line_periods if pos <= num_start]
-            if preceding_any:
-                return preceding_any[-1], False
+            prev_any = [p for pos, p in line_periods if pos <= num_start]
+            if prev_any:
+                return prev_any[-1], False
     return fallback_period, fallback_explicit
 
 
@@ -1595,9 +750,10 @@ _BP_UNIT_TOKENS = frozenset({"bp", "bps", "基点", "个基点"})
 
 
 def _merge_range_number_matches(source_text: str, matches: list[re.Match[str]]) -> list[tuple[re.Match[str], re.Match[str] | None, bool]]:
-    """Group adjacent ``_NUMBER_RE`` matches that form a numeric range (e.g. ``8-12 亿港元``, ``10～20 亿港元``)."""
+    """Group adjacent ``_NUMBER_RE`` matches that form a numeric range (e.g. ``8-12 亿港元``)."""
     out: list[tuple[re.Match[str], re.Match[str] | None, bool]] = []
     idx = 0
+    ub = lambda u: "pct" if u in _PCT_UNIT_TOKENS else ("bp" if u in _BP_UNIT_TOKENS else ("x" if u in ("x", "倍") else u))
     while idx < len(matches):
         m1 = matches[idx]
         if idx + 1 < len(matches):
@@ -1609,20 +765,25 @@ def _merge_range_number_matches(source_text: str, matches: list[re.Match[str]]) 
                 and ((between == "" and source_text[m2.start() + 1].isdigit()) or (between == " " and source_text[m2.start() + 1] == " "))
             )
             if _RANGE_CONNECTOR_RE.match(between) or hyphen_abs:
-                ub = lambda u: "pct" if u in _PCT_UNIT_TOKENS else ("bp" if u in _BP_UNIT_TOKENS else ("x" if u in ("x", "倍") else u))
                 b1, b2 = ub((m1.group("unit") or "").strip().lower()), ub((m2.group("unit") or "").strip().lower())
                 s1, s2 = (m1.group("scale") or "").lower(), (m2.group("scale") or "").lower()
                 c1, c2 = (m1.group("currency") or "").lower(), (m2.group("currency") or "").lower()
-                not_yr = not ((not m1.group("dec") and _STANDALONE_YEAR_RE.match(m1.group("num").replace(",", ""))) or (not m2.group("dec") and _STANDALONE_YEAR_RE.match(m2.group("num").replace(",", ""))))
-                if (not b1 or not b2 or b1 == b2) and (not c1 or not c2 or CURRENCY_MAP.get(c1) == CURRENCY_MAP.get(c2)) and (not s1 or not s2 or SCALE_MULTIPLIERS.get(s1) == SCALE_MULTIPLIERS.get(s2)) and not_yr:
-                    out.append((m1, m2, hyphen_abs)); idx += 2; continue
-        out.append((m1, None, False)); idx += 1
+                bare_yr = lambda m: not (m.group("dec") or m.group("currency") or m.group("scale") or m.group("unit")) and bool(_STANDALONE_YEAR_RE.match(m.group("num").replace(",", "")))
+                if (not b1 or not b2 or b1 == b2) and (not c1 or not c2 or CURRENCY_MAP.get(c1) == CURRENCY_MAP.get(c2)) and (not s1 or not s2 or SCALE_MULTIPLIERS.get(s1) == SCALE_MULTIPLIERS.get(s2)) and not (bare_yr(m1) or bare_yr(m2)):
+                    out.append((m1, m2, hyphen_abs))
+                    idx += 2
+                    continue
+        out.append((m1, None, False))
+        idx += 1
     return out
 
 
-def _parse_number_or_range(source_text: str, nm: re.Match[str], nm2: re.Match[str] | None, hyphen_abs: bool) -> tuple[float, int, str, str | None, str | None, str | None, float | None, float | None, bool]:
-    """Resolve sign ONCE at parse time (preserving explicit signs) and compute optional range endpoints."""
-    dec_str1, sign1, has_p1 = nm.group("dec") or "", nm.group("sign") or nm.group("sign2"), bool(nm.group("open_paren") and nm.group("close_paren"))
+def _parse_number_or_range(
+    source_text: str, nm: re.Match[str], nm2: re.Match[str] | None, hyphen_abs: bool
+) -> tuple[float, int, str, str | None, str | None, str | None, float | None, float | None, bool]:
+    """Parse literal explicit signs (+/-/(x)) and optional range endpoints without regex direction guessing."""
+    dec_str1, sign1 = nm.group("dec") or "", nm.group("sign") or nm.group("sign2")
+    has_p1 = bool(nm.group("open_paren") and nm.group("close_paren"))
     val1, dec1, has_exp = float(nm.group("num").replace(",", "") + dec_str1), (len(dec_str1) - 1 if dec_str1 else 0), bool(sign1 or has_p1)
     if sign1 in ("-", "−") or has_p1:
         val1 = -val1
@@ -1632,708 +793,253 @@ def _parse_number_or_range(source_text: str, nm: re.Match[str], nm2: re.Match[st
         if sign2 in ("-", "−") or (nm2.group("open_paren") and nm2.group("close_paren")):
             val2 = -val2
         return (round((val1 + val2) / 2.0, dec + 1), dec, source_text[nm.start() : nm2.start() + len(nm2.group("full").rstrip())].strip(), nm.group("currency") or nm2.group("currency"), nm.group("scale") or nm2.group("scale"), nm.group("unit") or nm2.group("unit"), min(val1, val2), max(val1, val2), has_exp)
-    if not has_exp and val1 > 0 and _STRONG_NEG_PREFIX_RE.search(_CLAUSE_SEP_RE.split(source_text[max(0, nm.start() - 20) : nm.start()])[-1]):
-        val1 = -val1
     return (val1, dec1, nm.group("full").strip(), nm.group("currency"), nm.group("scale"), nm.group("unit"), None, None, has_exp)
 
 
+def _is_bare_standalone_year(
+    num_str: str, dec_str: str, cur_tok: str | None, scale_tok: str | None, unit_tok: str | None,
+    has_explicit_sign: bool, is_range: bool, resolved_currency: str | None = None, resolved_unit: str = "other", resolved_scale: float = 1.0,
+) -> bool:
+    if is_range or dec_str or has_explicit_sign or cur_tok or scale_tok or unit_tok:
+        return False
+    if resolved_currency or resolved_scale != 1.0 or resolved_unit not in ("", "other"):
+        return False
+    return bool(_STANDALONE_YEAR_RE.match(num_str))
+
+
 def extract_figures(markdown_text: str) -> list[ExtractedFigure]:
-    """Extract all figures (including exempt ones marked ``exempt=True``) from Markdown text (PK.9)."""
-    (
-        traditional_footnotes,
-        citation_table,
-        has_parseable_citation_table,
-    ) = _parse_footnote_namespaces_with_status(markdown_text)
-    citation_table_missing = not has_parseable_citation_table
+    """Extract all figures, ranges, locations, headers, and citation bindings from Markdown prose and tables."""
+    trad_fns, cit_table, has_cit_table = _parse_footnote_namespaces_with_status(markdown_text)
+    cit_missing = not has_cit_table
     lines = markdown_text.splitlines()
-
     figures: list[ExtractedFigure] = []
-    fig_counter = 0
 
-    in_code_block = False
-    in_html_comment = False
-    current_section_period = ""
-    current_section_title = ""
-    last_caption_line = ""
+    def _emit_fig(
+        *, raw: str, val: float, decimals: int, unit: str, scale: float, currency: str | None,
+        metric: str, period: str, fn_list: list[str], loc: dict[str, Any],
+        range_lo: float | None = None, range_hi: float | None = None, has_exp: bool = False,
+        exempt: bool = False, exempt_reason: str | None = None,
+    ) -> None:
+        fn_id, fn_target, fn_ids, fn_targets, missing_cits, dup_cits = _resolve_footnote_bundle(
+            fn_list, trad_fns, cit_table, citation_table_missing=cit_missing
+        )
+        if range_lo is not None and range_hi is not None:
+            loc["range_low"], loc["range_high"] = range_lo, range_hi
+        if has_exp:
+            loc["has_explicit_sign"] = True
+        figures.append(ExtractedFigure(
+            id=f"F-{len(figures) + 1:03d}", raw=raw, value=val, decimals=decimals, unit=unit, scale=scale,
+            currency=currency, metric=metric, period=period, label_hint="reported",
+            footnote_id=fn_id, footnote_target=fn_target, footnote_ids=fn_ids, footnote_targets=fn_targets,
+            missing_citations=missing_cits, duplicate_citations=dup_cits, location=loc,
+            exempt=exempt, exempt_reason=exempt_reason,
+        ))
 
-    # Track Markdown table state
+    in_code = in_html = in_cit = False
+    sec_period = sec_title = last_cap = table_cap = ""
+    heading_stack: list[tuple[int, str]] = []
     table_headers: list[str] | None = None
-    table_shared_footnotes: list[str] = []
-    table_caption: str = ""
+    table_shared_fns: list[str] = []
 
     i = 0
     while i < len(lines):
-        raw_line = lines[i]
-        line_no = i + 1
-        stripped = raw_line.strip()
-
-        # Fenced code block toggle
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_code_block = not in_code_block
+        raw_line, line_no, stripped = lines[i], i + 1, lines[i].strip()
+        if stripped.startswith(("```", "~~~")):
+            in_code = not in_code
             i += 1
             continue
-        if in_code_block:
+        if in_code:
             i += 1
             continue
-
-        # Multi-line HTML comment
-        if "<!--" in stripped:
-            if "-->" not in stripped:
-                in_html_comment = True
+        if "<!--" in stripped or in_html:
+            in_html = "-->" not in stripped
             i += 1
             continue
-        if in_html_comment:
-            if "-->" in stripped:
-                in_html_comment = False
-            i += 1
-            continue
-
-        # Footnote or citation definition line
         if _FOOTNOTE_DEF_RE.match(raw_line) or _CITATION_DEF_RE.match(raw_line):
             i += 1
             continue
 
-        # Section heading check (detect section-level period)
         if stripped.startswith("#"):
-            heading_text = _HEADING_PREFIX_RE.sub("", stripped)
-            if stripped.startswith("## ") or not current_section_title:
-                current_section_title = heading_text.strip()
-            pm = _PERIOD_TOKEN_RE.search(heading_text)
-            if pm:
-                current_section_period = normalize_period(pm.group(1))
-            last_caption_line = heading_text
-            table_headers = None
-            table_shared_footnotes = []
-            table_caption = ""
-            # Strip heading numbering before scanning heading for any actual financial numbers
-            scan_line = _HEADING_PREFIX_RE.sub(
-                lambda m: " " * len(m.group(0)), raw_line
-            )
+            in_cit = True if _CITATION_SECTION_HEADING_RE.match(stripped) else (False if _TOP_HEADING_RE.match(stripped) else in_cit)
+            h_txt = _HEADING_PREFIX_RE.sub("", stripped).strip()
+            hm = _HEADING_LEVEL_RE.match(stripped)
+            lvl = len(hm.group(1)) if hm else 2
+            while heading_stack and heading_stack[-1][0] >= lvl:
+                heading_stack.pop()
+            if h_txt:
+                heading_stack.append((lvl, h_txt))
+            if stripped.startswith("## ") or not sec_title:
+                sec_title = h_txt
+            if pm := _PERIOD_TOKEN_RE.search(h_txt):
+                sec_period = normalize_period(pm.group(1))
+            last_cap, table_headers, table_shared_fns, table_cap = h_txt, None, [], ""
+            if in_cit:
+                i += 1
+                continue
+            scan_line = _HEADING_PREFIX_RE.sub(lambda m: " " * len(m.group(0)), raw_line)
         else:
-            scan_line = _LIST_PREFIX_RE.sub(
-                lambda m: " " * len(m.group(0)), raw_line
-            )
+            if in_cit:
+                i += 1
+                continue
+            scan_line = _LIST_PREFIX_RE.sub(lambda m: " " * len(m.group(0)), raw_line)
 
         if not stripped:
-            table_headers = None
-            table_shared_footnotes = []
-            table_caption = ""
+            table_headers, table_shared_fns, table_cap = None, [], ""
             i += 1
             continue
 
-        # Check if this line is part of a Markdown table
+        section_chain = " > ".join(h for _, h in heading_stack) or sec_title
+
+        # Markdown table handling
         if stripped.startswith("|") and stripped.endswith("|"):
             cells = _split_md_table_row(stripped)
-            # Check if next line is separator row -> this line is table header
-            if (
-                table_headers is None
-                and i + 1 < len(lines)
-                and lines[i + 1].strip().startswith("|")
-                and _is_separator_row(_split_md_table_row(lines[i + 1]))
-            ):
-                table_headers = cells
-                table_caption = last_caption_line
-                hdr_fns = _find_all_footnotes(stripped)
-                if hdr_fns:
-                    table_shared_footnotes = hdr_fns
+            if table_headers is None and i + 1 < len(lines) and lines[i + 1].strip().startswith("|") and _is_separator_row(_split_md_table_row(lines[i + 1])):
+                table_headers, table_cap = cells, last_cap
+                table_shared_fns = _find_all_footnotes(stripped) or table_shared_fns
                 for hdr_cell in cells:
-                    if not _SENTENCE_BOUNDARY_RE.search(hdr_cell) and not has_exempt_marker(hdr_cell):
+                    if not _SENTENCE_BOUNDARY_RE.search(hdr_cell):
                         continue
                     hdr_periods = _extract_line_periods(hdr_cell)
-                    masked_hdr = _mask_excluded_spans(hdr_cell)
-                    for nm in _NUMBER_RE.finditer(masked_hdr):
-                        num_str = nm.group("num").replace(",", "")
-                        dec_str = nm.group("dec") or ""
-                        if not dec_str and _STANDALONE_YEAR_RE.match(num_str):
+                    for nm in _NUMBER_RE.finditer(_mask_excluded_spans(hdr_cell)):
+                        if any(sm.start() <= nm.start() and nm.end() <= sm.end() for sm in _STRUCTURAL_COUNT_RE.finditer(hdr_cell)):
                             continue
-                        if any(
-                            sm.start() <= nm.start() and nm.end() <= sm.end()
-                            for sm in _STRUCTURAL_COUNT_RE.finditer(hdr_cell)
-                        ):
+                        num_str, dec_str = nm.group("num").replace(",", ""), nm.group("dec") or ""
+                        val, dec, raw_tok, cur_t, scale_t, unit_t, _, _, has_exp = _parse_number_or_range(hdr_cell, nm, None, False)
+                        raw_end = nm.start() + len(nm.group("full").rstrip())
+                        s_st, s_en = _sentence_bounds_for_span(hdr_cell, nm.start(), raw_end)
+                        cur, unit, scale = _determine_unit_and_scale(cur_t, scale_t, unit_t, context_text=hdr_cell[s_st:s_en])
+                        if _is_bare_standalone_year(num_str, dec_str, cur_t, scale_t, unit_t, has_exp, False, cur, unit, scale):
                             continue
-                        val = float(num_str + dec_str)
-                        decimals = len(dec_str) - 1 if dec_str else 0
-                        is_neg = bool(
-                            nm.group("sign") in ("-", "−")
-                            or (nm.group("open_paren") and nm.group("close_paren"))
-                        )
-                        if is_neg:
-                            val = -val
-                        raw_hdr_end = nm.start() + len(nm.group("full").rstrip())
-                        sent_start, sent_end = _sentence_bounds_for_span(
-                            hdr_cell, nm.start(), raw_hdr_end
-                        )
-                        hdr_sentence = hdr_cell[sent_start:sent_end]
-                        hdr_cell_fns = _find_footnotes_for_span(
-                            hdr_cell, raw_hdr_end, start_pos=nm.start()
-                        )
-                        (
-                            fn_id,
-                            fn_target,
-                            fn_ids,
-                            fn_targets,
-                            missing_cits,
-                            dup_cits,
-                        ) = _resolve_footnote_bundle(
-                            hdr_cell_fns,
-                            traditional_footnotes,
-                            citation_table,
-                            citation_table_missing=citation_table_missing,
-                        )
-                        eff_period, hdr_period_explicit = _resolve_period_for_number_span(
-                            hdr_cell,
-                            hdr_periods,
-                            num_start=nm.start(),
-                            num_end=nm.end(),
-                            sent_start=sent_start,
-                            sent_end=sent_end,
-                            fallback_period=current_section_period,
-                            fallback_explicit=False,
-                        )
-                        eff_metric = (
-                            _extract_metric_from_context(
-                                hdr_sentence,
-                                nm.start() - sent_start,
-                                nm.end() - sent_start,
-                            )
-                            or _clean_metric_header(hdr_sentence)
-                        )
-                        currency, unit, scale = _determine_unit_and_scale(
-                            nm.group("currency"),
-                            nm.group("scale"),
-                            nm.group("unit"),
-                            context_text=hdr_sentence,
-                            header_context="",
-                        )
-                        is_exempt = has_exempt_marker(hdr_sentence)
-                        fig_counter += 1
-                        figures.append(
-                            ExtractedFigure(
-                                id=f"F-{fig_counter:03d}",
-                                raw=nm.group("full").strip(),
-                                value=val,
-                                decimals=decimals,
-                                unit=unit,
-                                scale=scale,
-                                currency=currency,
-                                metric=eff_metric,
-                                period=eff_period,
-                                label_hint="reported",
-                                footnote_id=fn_id,
-                                footnote_target=fn_target,
-                                footnote_ids=fn_ids,
-                                footnote_targets=fn_targets,
-                                missing_citations=missing_cits,
-                                duplicate_citations=dup_cits,
-                                location={
-                                    "line": line_no,
-                                    "table": True,
-                                    "row": "",
-                                    "col": _ANY_FOOTNOTE_REF_RE.sub("", hdr_cell).strip(" *"),
-                                    "sentence": stripped,
-                                    "section": current_section_title,
-                                    "period_explicit": hdr_period_explicit,
-                                },
-                                exempt=is_exempt,
-                                exempt_reason=_exempt_reason_for_text(hdr_sentence),
-                            )
+                        eff_p, p_exp = _resolve_period_for_number_span(hdr_cell, hdr_periods, num_start=nm.start(), num_end=nm.end(), sent_start=s_st, sent_end=s_en, fallback_period=sec_period)
+                        _emit_fig(
+                            raw=raw_tok, val=val, decimals=dec, unit=unit, scale=scale, currency=cur,
+                            metric=_clean_metric_header(hdr_cell[s_st:s_en]), period=eff_p,
+                            fn_list=_find_footnotes_for_span(hdr_cell, raw_end, start_pos=nm.start()),
+                            loc={"line": line_no, "table": True, "row": "", "col": _ANY_FOOTNOTE_REF_RE.sub("", hdr_cell).strip(" *"), "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": p_exp},
+                            has_exp=has_exp,
                         )
                 i += 2
                 continue
             if _is_separator_row(cells):
                 i += 1
                 continue
-
             if table_headers is not None and cells:
                 row_header = _ANY_FOOTNOTE_REF_RE.sub("", cells[0]).strip(" *—–-•·")
                 if row_header.lower() in ("来源", "数据来源", "source", "sources"):
-                    src_fns = _find_all_footnotes(stripped)
-                    if src_fns:
-                        table_shared_footnotes = src_fns
+                    table_shared_fns = _find_all_footnotes(stripped) or table_shared_fns
                     i += 1
                     continue
-
                 row_fns = _find_all_footnotes(cells[0])
-                table_header_0 = (
-                    _ANY_FOOTNOTE_REF_RE.sub("", table_headers[0]).strip(" *")
-                    if table_headers
-                    else ""
-                )
-
-                # Support 1-column numeric tables or tables where col 0 is itself a data column or multi-sentence prose
-                start_col = 1
-                if len(cells) == 1 or (
-                    _NUMBER_RE.search(_mask_excluded_spans(cells[0]))
-                    and not _PERIOD_TOKEN_RE.fullmatch(row_header)
-                    and (
-                        _SENTENCE_BOUNDARY_RE.search(cells[0])
-                        or (
-                            table_header_0
-                            and table_header_0.lower()
-                            not in ("指标", "项目", "metric", "item", "期间", "period")
-                        )
-                    )
-                ):
-                    start_col = 0
+                th0 = _ANY_FOOTNOTE_REF_RE.sub("", table_headers[0]).strip(" *") if table_headers else ""
+                start_col = 0 if (len(cells) == 1 or (_NUMBER_RE.search(_mask_excluded_spans(cells[0])) and not _PERIOD_TOKEN_RE.fullmatch(row_header) and (_SENTENCE_BOUNDARY_RE.search(cells[0]) or (th0 and th0.lower() not in ("指标", "项目", "metric", "item", "期间", "period"))))) else 1
+                cap_unit_ctx = table_cap if re.search(r"(?:单位|unit|\bin\s+\$|\bin\s+(?:billions?|millions?))", table_cap, re.IGNORECASE) else ""
 
                 for col_idx in range(start_col, len(cells)):
                     cell_text = cells[col_idx]
-                    col_header = (
-                        _ANY_FOOTNOTE_REF_RE.sub("", table_headers[col_idx]).strip(" *")
-                        if col_idx < len(table_headers)
-                        else ""
-                    )
-                    col_fns = (
-                        _find_all_footnotes(table_headers[col_idx])
-                        if col_idx < len(table_headers)
-                        else []
-                    )
-
-                    eff_row_header = "" if col_idx == 0 else row_header
-                    row_clause = _trailing_header_clause(eff_row_header)
-                    col_clause = _trailing_header_clause(col_header)
-                    clean_row = _clean_metric_header(row_clause)
-                    clean_col = _clean_metric_header(col_clause)
-
-                    # Determine period and metric from row_header / col_header
-                    p_col = _PERIOD_TOKEN_RE.search(col_clause)
-                    p_row = _PERIOD_TOKEN_RE.search(row_clause)
-                    cell_period_explicit = bool(p_col or p_row)
+                    col_header = _ANY_FOOTNOTE_REF_RE.sub("", table_headers[col_idx]).strip(" *") if col_idx < len(table_headers) else ""
+                    col_fns = _find_all_footnotes(table_headers[col_idx]) if col_idx < len(table_headers) else []
+                    eff_row_hdr = "" if col_idx == 0 else row_header
+                    row_cl, col_cl = _trailing_header_clause(eff_row_hdr), _trailing_header_clause(col_header)
+                    clean_r, clean_c = _clean_metric_header(row_cl), _clean_metric_header(col_cl)
+                    p_col, p_row = _PERIOD_TOKEN_RE.search(col_cl), _PERIOD_TOKEN_RE.search(row_cl)
+                    cell_p_exp = bool(p_col or p_row)
                     if p_col:
                         period = normalize_period(p_col.group(1))
-                        col_without_period = _PERIOD_TOKEN_RE.sub("", clean_col).strip(" ()（）-")
-                        metric = (
-                            f"{clean_row} {col_without_period}".strip()
-                            if clean_row and col_without_period
-                            else (clean_row or col_without_period or clean_col)
-                        )
+                        c_no_p = _PERIOD_TOKEN_RE.sub("", clean_c).strip(" ()（）-")
+                        metric = f"{clean_r} {c_no_p}".strip() if (clean_r and c_no_p) else (clean_r or c_no_p or clean_c)
                     elif p_row:
                         period = normalize_period(p_row.group(1))
-                        row_without_period = _PERIOD_TOKEN_RE.sub("", clean_row).strip(" ()（）-")
-                        metric = (
-                            f"{row_without_period} {clean_col}".strip()
-                            if row_without_period
-                            else clean_col
-                        )
+                        r_no_p = _PERIOD_TOKEN_RE.sub("", clean_r).strip(" ()（）-")
+                        metric = f"{r_no_p} {clean_c}".strip() if r_no_p else clean_c
                     else:
-                        period = current_section_period
-                        metric = f"{clean_row} ({clean_col})".strip(" ()") if (clean_row and clean_col) else (clean_row or clean_col)
-
-                    caption_unit_ctx = (
-                        table_caption
-                        if re.search(
-                            r"(?:单位|unit|\bin\s+\$|\bin\s+(?:billions?|millions?))",
-                            table_caption,
-                            re.IGNORECASE,
-                        )
-                        else ""
-                    )
-                    header_ctx = f"{row_clause} {col_clause} {table_header_0} {caption_unit_ctx}".strip()
+                        period = sec_period
+                        metric = f"{clean_r} ({clean_c})".strip(" ()") if (clean_r and clean_c) else (clean_r or clean_c)
+                    header_ctx = f"{row_cl} {col_cl} {th0} {cap_unit_ctx}".strip()
                     cell_periods = _extract_line_periods(cell_text)
-                    masked_cell = _mask_excluded_spans(cell_text)
-                    cell_merged = _merge_range_number_matches(cell_text, list(_NUMBER_RE.finditer(masked_cell)))
-                    for cm_idx, (nm, nm2, hyphen_abs) in enumerate(cell_merged):
+                    for nm, nm2, hyphen_abs in _merge_range_number_matches(cell_text, list(_NUMBER_RE.finditer(_mask_excluded_spans(cell_text)))):
                         num_str, dec_str = nm.group("num").replace(",", ""), nm.group("dec") or ""
-                        if not dec_str and _STANDALONE_YEAR_RE.match(num_str):
-                            continue
-                        span_start, span_end = nm.start(), (nm2.end() if nm2 is not None else nm.end())
+                        sp_st, sp_en = nm.start(), (nm2.end() if nm2 is not None else nm.end())
                         raw_end = (nm2.start() + len(nm2.group("full").rstrip())) if nm2 is not None else (nm.start() + len(nm.group("full").rstrip()))
-                        val, decimals, raw_tok, eff_cur_tok, eff_scale_tok, eff_unit_tok, range_low, range_high, has_explicit_sign = _parse_number_or_range(cell_text, nm, nm2, hyphen_abs)
-
-                        cell_fns = _find_footnotes_for_span(
-                            cell_text, raw_end, start_pos=span_start
-                        )
-                        eff_fns = cell_fns or row_fns or col_fns or table_shared_footnotes
-                        (
-                            fn_id,
-                            fn_target,
-                            fn_ids,
-                            fn_targets,
-                            missing_cits,
-                            dup_cits,
-                        ) = _resolve_footnote_bundle(
-                            eff_fns,
-                            traditional_footnotes,
-                            citation_table,
-                            citation_table_missing=citation_table_missing,
-                        )
-
-                        sent_start, sent_end = _sentence_bounds_for_span(
-                            cell_text, span_start, raw_end
-                        )
-                        cell_sentence = cell_text[sent_start:sent_end]
-                        is_first_cell_sentence = sent_start == 0
-                        eff_period = period
-                        eff_period_explicit = cell_period_explicit
-                        eff_metric = metric
-                        if not cell_period_explicit or not is_first_cell_sentence:
-                            eff_period, eff_period_explicit = _resolve_period_for_number_span(
-                                cell_text,
-                                cell_periods,
-                                num_start=span_start,
-                                num_end=span_end,
-                                sent_start=sent_start,
-                                sent_end=sent_end,
-                                fallback_period=period,
-                                fallback_explicit=cell_period_explicit if is_first_cell_sentence else False,
-                            )
-                        if not is_first_cell_sentence or col_idx == 0:
-                            sent_metric = _extract_metric_from_context(
-                                cell_sentence,
-                                span_start - sent_start,
-                                span_end - sent_start,
-                            )
-                            if sent_metric:
-                                eff_metric = sent_metric
-
-                        currency, unit, scale = _determine_unit_and_scale(
-                            eff_cur_tok,
-                            eff_scale_tok,
-                            eff_unit_tok,
-                            context_text=f"{cell_sentence} {row_clause} {col_clause}".strip(),
-                            header_context=header_ctx,
-                        )
-                        prev_c_end = (cell_merged[cm_idx - 1][1] or cell_merged[cm_idx - 1][0]).end() if cm_idx > 0 else 0
-                        next_c_start = cell_merged[cm_idx + 1][0].start() if cm_idx + 1 < len(cell_merged) else len(cell_text)
-                        exempt_reason = _exempt_reason_for_span(cell_text, span_start, raw_end, prev_num_end=prev_c_end, next_num_start=next_c_start)
-                        if exempt_reason == "model_derived" and any(t.startswith("model:") for t in fn_targets):
-                            exempt_reason = None
-                        is_exempt = exempt_reason is not None
-                        loc_dict: dict[str, Any] = {
-                            "line": line_no, "table": True, "row": eff_row_header, "col": col_header,
-                            "sentence": stripped, "section": current_section_title, "period_explicit": eff_period_explicit,
-                        }
-                        if range_low is not None and range_high is not None:
-                            loc_dict["range_low"], loc_dict["range_high"] = range_low, range_high
-                        if has_explicit_sign:
-                            loc_dict["has_explicit_sign"] = True
-                        fig_counter += 1
-                        figures.append(
-                            ExtractedFigure(
-                                id=f"F-{fig_counter:03d}",
-                                raw=raw_tok,
-                                value=val,
-                                decimals=decimals,
-                                unit=unit,
-                                scale=scale,
-                                currency=currency,
-                                metric=eff_metric,
-                                period=eff_period,
-                                label_hint="reported",
-                                footnote_id=fn_id,
-                                footnote_target=fn_target,
-                                footnote_ids=fn_ids,
-                                footnote_targets=fn_targets,
-                                missing_citations=missing_cits,
-                                duplicate_citations=dup_cits,
-                                location=loc_dict,
-                                exempt=is_exempt,
-                                exempt_reason=exempt_reason,
-                            )
+                        val, dec, raw_tok, cur_t, scale_t, unit_t, r_lo, r_hi, has_exp = _parse_number_or_range(cell_text, nm, nm2, hyphen_abs)
+                        s_st, s_en = _sentence_bounds_for_span(cell_text, sp_st, raw_end)
+                        cur, unit, scale = _determine_unit_and_scale(cur_t, scale_t, unit_t, context_text=f"{cell_text[s_st:s_en]} {row_cl} {col_cl}".strip(), header_context=header_ctx)
+                        if _is_bare_standalone_year(num_str, dec_str, cur_t, scale_t, unit_t, has_exp, nm2 is not None, cur, unit, scale):
+                            continue
+                        eff_p, eff_p_exp = (period, cell_p_exp)
+                        if not cell_p_exp or s_st != 0:
+                            eff_p, eff_p_exp = _resolve_period_for_number_span(cell_text, cell_periods, num_start=sp_st, num_end=sp_en, sent_start=s_st, sent_end=s_en, fallback_period=period, fallback_explicit=(cell_p_exp if s_st == 0 else False))
+                        _emit_fig(
+                            raw=raw_tok, val=val, decimals=dec, unit=unit, scale=scale, currency=cur,
+                            metric=metric, period=eff_p,
+                            fn_list=_find_footnotes_for_span(cell_text, raw_end, start_pos=sp_st) or row_fns or col_fns or table_shared_fns,
+                            loc={"line": line_no, "table": True, "row": eff_row_hdr, "col": col_header, "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": eff_p_exp},
+                            range_lo=r_lo, range_hi=r_hi, has_exp=has_exp,
                         )
                 i += 1
                 continue
         else:
-            table_headers = None
-            table_shared_footnotes = []
-            table_caption = ""
+            table_headers, table_shared_fns, table_cap = None, [], ""
             if len(stripped) <= 80:
-                last_caption_line = stripped
+                last_cap = stripped
 
         # Prose line scanning
-        is_blockquote = stripped.startswith(">")
-        masked_line = _mask_excluded_spans(scan_line)
-        # Exclude structural prose counts ("3 个支柱", "第 2 季度") completely
+        is_bq = stripped.startswith(">")
+        masked = _mask_excluded_spans(scan_line)
         for sm in _STRUCTURAL_COUNT_RE.finditer(scan_line):
-            masked_line = (
-                masked_line[: sm.start()]
-                + (" " * (sm.end() - sm.start()))
-                + masked_line[sm.end() :]
-            )
-
-        # Mask filing forms (e.g. "10-Q" in "Q2 10-Q") and inline refs before scanning for period tokens
+            masked = masked[: sm.start()] + (" " * (sm.end() - sm.start())) + masked[sm.end() :]
         line_periods = _extract_line_periods(scan_line)
-
-        merged_prose_matches = _merge_range_number_matches(scan_line, list(_NUMBER_RE.finditer(masked_line)))
-        for nm_idx, (nm, nm2, hyphen_abs) in enumerate(merged_prose_matches):
+        merged_prose = _merge_range_number_matches(scan_line, list(_NUMBER_RE.finditer(masked)))
+        for nm_idx, (nm, nm2, hyphen_abs) in enumerate(merged_prose):
             num_str, dec_str = nm.group("num").replace(",", ""), nm.group("dec") or ""
-            if not dec_str and _STANDALONE_YEAR_RE.match(num_str):
-                continue
-            span_start, span_end = nm.start(), (nm2.end() if nm2 is not None else nm.end())
-            raw_tok_end = (nm2.start() + len(nm2.group("full").rstrip())) if nm2 is not None else (nm.start() + len(nm.group("full").rstrip()))
-            val, decimals, raw_tok, eff_cur_tok, eff_scale_tok, eff_unit_tok, range_low_p, range_high_p, has_explicit_sign_p = _parse_number_or_range(scan_line, nm, nm2, hyphen_abs)
-            has_qualifier = any((
-                eff_cur_tok, eff_scale_tok, eff_unit_tok, dec_str, has_explicit_sign_p, bool(nm2 is not None and nm2.group("dec")),
-                bool(re.match(r"^\s*(?:USD|HKD|CNY|RMB|港币|per\s+share|/share\b|/sh\b)", scan_line[span_end : span_end + 15], re.IGNORECASE)),
-            ))
-            if not has_qualifier and int(num_str) < 10:
-                continue
-
-            sent_start, sent_end = _sentence_bounds_for_span(
-                scan_line, span_start, raw_tok_end
-            )
-
-            period, period_explicit = _resolve_period_for_number_span(
-                scan_line,
-                line_periods,
-                num_start=span_start,
-                num_end=span_end,
-                sent_start=sent_start,
-                sent_end=sent_end,
-                fallback_period=current_section_period,
-                fallback_explicit=False,
-            )
-
-            fn_cluster = _find_footnotes_for_span(
-                raw_line, raw_tok_end, start_pos=span_start
-            )
-            (
-                fn_id,
-                fn_target,
-                fn_ids,
-                fn_targets,
-                missing_cits,
-                dup_cits,
-            ) = _resolve_footnote_bundle(
-                fn_cluster,
-                traditional_footnotes,
-                citation_table,
-                citation_table_missing=citation_table_missing,
-            )
-
-            metric = _extract_metric_from_context(scan_line, span_start, span_end)
-            prev_nm_end = (merged_prose_matches[nm_idx - 1][1] or merged_prose_matches[nm_idx - 1][0]).end() if nm_idx > 0 else 0
-            next_nm_start = merged_prose_matches[nm_idx + 1][0].start() if nm_idx + 1 < len(merged_prose_matches) else len(scan_line)
-            exempt_reason = "blockquote_quote" if is_blockquote else _exempt_reason_for_span(raw_line, span_start, raw_tok_end, prev_num_end=prev_nm_end, next_num_start=next_nm_start)
-            if exempt_reason == "model_derived" and any(t.startswith("model:") for t in fn_targets):
-                exempt_reason = None
-            is_exempt = exempt_reason is not None
-            left_bound, right_bound = max(sent_start, prev_nm_end, span_start - 25), min(sent_end, next_nm_start, span_end + 15)
-            ctx_left = scan_line[left_bound:span_start]
+            sp_st, sp_en = nm.start(), (nm2.end() if nm2 is not None else nm.end())
+            raw_end = (nm2.start() + len(nm2.group("full").rstrip())) if nm2 is not None else (nm.start() + len(nm.group("full").rstrip()))
+            val, dec, raw_tok, cur_t, scale_t, unit_t, r_lo, r_hi, has_exp = _parse_number_or_range(scan_line, nm, nm2, hyphen_abs)
+            s_st, s_en = _sentence_bounds_for_span(scan_line, sp_st, raw_end)
+            prev_end = (merged_prose[nm_idx - 1][1] or merged_prose[nm_idx - 1][0]).end() if nm_idx > 0 else 0
+            next_st = merged_prose[nm_idx + 1][0].start() if nm_idx + 1 < len(merged_prose) else len(scan_line)
+            ctx_l = scan_line[max(s_st, prev_end, sp_st - 25) : sp_st]
             for sep in ("。", "；", ";", "，", ",", "（", "("):
-                if sep in ctx_left:
-                    ctx_left = ctx_left.rsplit(sep, 1)[-1]
-            ctx_right = scan_line[span_end:right_bound]
+                if sep in ctx_l:
+                    ctx_l = ctx_l.rsplit(sep, 1)[-1]
+            ctx_r = scan_line[sp_en : min(s_en, next_st, sp_en + 15)]
             for sep in ("。", "；", ";", "，", ",", "）", ")"):
-                if sep in ctx_right:
-                    ctx_right = ctx_right.split(sep, 1)[0]
-            currency, unit, scale = _determine_unit_and_scale(eff_cur_tok, eff_scale_tok, eff_unit_tok, context_text=f"{ctx_left}{scan_line[span_start:span_end]}{ctx_right}", header_context="")
-            loc_dict_p: dict[str, Any] = {
-                "line": line_no, "table": False, "row": None, "col": None,
-                "sentence": stripped, "section": current_section_title, "period_explicit": period_explicit,
-            }
-            if range_low_p is not None and range_high_p is not None:
-                loc_dict_p["range_low"], loc_dict_p["range_high"] = range_low_p, range_high_p
-            if has_explicit_sign_p:
-                loc_dict_p["has_explicit_sign"] = True
-
-            fig_counter += 1
-            figures.append(
-                ExtractedFigure(
-                    id=f"F-{fig_counter:03d}",
-                    raw=raw_tok,
-                    value=val,
-                    decimals=decimals,
-                    unit=unit,
-                    scale=scale,
-                    currency=currency,
-                    metric=metric,
-                    period=period,
-                    label_hint="reported",
-                    footnote_id=fn_id,
-                    footnote_target=fn_target,
-                    footnote_ids=fn_ids,
-                    footnote_targets=fn_targets,
-                    missing_citations=missing_cits,
-                    duplicate_citations=dup_cits,
-                    location=loc_dict_p,
-                    exempt=is_exempt,
-                    exempt_reason=exempt_reason,
-                )
+                if sep in ctx_r:
+                    ctx_r = ctx_r.split(sep, 1)[0]
+            cur, unit, scale = _determine_unit_and_scale(cur_t, scale_t, unit_t, context_text=f"{ctx_l}{scan_line[sp_st:sp_en]}{ctx_r}")
+            if _is_bare_standalone_year(num_str, dec_str, cur_t, scale_t, unit_t, has_exp, nm2 is not None, cur, unit, scale):
+                continue
+            eff_p, p_exp = _resolve_period_for_number_span(scan_line, line_periods, num_start=sp_st, num_end=sp_en, sent_start=s_st, sent_end=s_en, fallback_period=sec_period)
+            _emit_fig(
+                raw=raw_tok, val=val, decimals=dec, unit=unit, scale=scale, currency=cur,
+                metric="", period=eff_p,
+                fn_list=_find_footnotes_for_span(raw_line, raw_end, start_pos=sp_st),
+                loc={"line": line_no, "table": False, "row": None, "col": None, "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": p_exp},
+                range_lo=r_lo, range_hi=r_hi, has_exp=has_exp,
+                exempt=is_bq, exempt_reason="blockquote_quote" if is_bq else None,
             )
-
         i += 1
-
     return figures
 
 
-_VALID_LABEL_KINDS = frozenset(
-    {"reported", "estimate", "consensus", "guidance", "derived", "incidental"}
-)
-
-_FINANCIAL_RAW_TOKENS = (
-    "%",
-    "％",
-    "pct",
-    "百分点",
-    "基点",
-    "$",
-    "¥",
-    "美元",
-    "港元",
-    "人民币",
-    "元",
-    "亿",
-    "万",
-    "百万",
-    "bn",
-    "mn",
-    "billion",
-    "million",
-    "bp",
-    "bps",
-    "pp",
-    "倍",
-    "cny_",
-    "usd_",
-    "hkd_",
-    "rmb_",
-)
-
-
-def _incidental_guard_reject_reasons(fig: ExtractedFigure, item_unit: str = "") -> list[str]:
-    """Return guard rejection reasons preventing ``fig`` from being ``incidental`` (P0I §1.4 / L35 / L43)."""
-    reasons: list[str] = []
-    if fig.location.get("table"):
-        reasons.append("table")
-    if fig.decimals > 0:
-        reasons.append("decimals")
-    if fig.currency is not None or fig.scale > 1.0:
-        reasons.append("currency_or_scale")
-    if (fig.unit or "").strip().lower() not in ("", "other", "count"):
-        reasons.append("unit")
-    if (item_unit or "").strip().lower() not in ("", "other", "count"):
-        reasons.append("item_unit")
-    raw_low = (fig.raw or "").strip().lower()
-    if any(tok in raw_low for tok in _FINANCIAL_RAW_TOKENS) or re.search(r"\d\s*x$", raw_low):
-        reasons.append("financial_token")
-    return reasons
-
-
-def _can_be_incidental(fig: ExtractedFigure, item_unit: str = "") -> bool:
-    return not _incidental_guard_reject_reasons(fig, item_unit)
-
-
-def _split_markdown_sections_and_chunks(
-    markdown_text: str,
-    max_chunk_chars: int = 6000,
-) -> tuple[list[str], list[tuple[str, int, int, str]]]:
-    """Split markdown by H2 (`## `) sections and paragraph chunks (<=6000 chars with 1-paragraph overlap).
-
-    Returns ``(outline, chunks)`` where each chunk is ``(section_title, start_line, end_line, chunk_text)``.
-    """
-    lines = markdown_text.splitlines()
-    if not lines:
-        return [], []
-
-    outline: list[str] = []
-    sections: list[tuple[str, int, int]] = []
-    curr_title = ""
-    curr_start = 1
-    in_code = False
-
-    for idx, raw_line in enumerate(lines, start=1):
-        stripped = raw_line.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_code = not in_code
+def _extract_context_cue_sentences(text: str) -> list[str]:
+    """Extract sentences declaring period, currency, or accounting-basis context from a paragraph."""
+    cues: list[str] = []
+    for raw_line in (text or "").splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith(("#", "|", ">", "```", "~~~")):
             continue
-        if in_code:
-            continue
-        if stripped.startswith("#"):
-            if stripped.startswith("# ") or stripped.startswith("## "):
-                outline.append(stripped)
-            if stripped.startswith("## "):
-                if idx > curr_start:
-                    sections.append((curr_title, curr_start, idx - 1))
-                curr_title = _HEADING_PREFIX_RE.sub("", stripped).strip() or stripped
-                curr_start = idx
-            elif not curr_title:
-                curr_title = _HEADING_PREFIX_RE.sub("", stripped).strip() or stripped
-
-    if curr_start <= len(lines):
-        sections.append((curr_title, curr_start, len(lines)))
-
-    chunks: list[tuple[str, int, int, str]] = []
-    for sec_title, s_line, e_line in sections:
-        sec_text = "\n".join(lines[s_line - 1 : e_line])
-        if len(sec_text) <= max_chunk_chars:
-            chunks.append((sec_title, s_line, e_line, sec_text))
-            continue
-
-        # Split long section by paragraphs (blank lines), overlapping 1 paragraph between chunks
-        paragraphs: list[tuple[int, int, str]] = []
-        p_start = s_line
-        buf: list[str] = []
-        for l_no in range(s_line, e_line + 1):
-            l_txt = lines[l_no - 1]
-            if not l_txt.strip() and buf:
-                paragraphs.append((p_start, l_no - 1, "\n".join(buf)))
-                buf = []
-                p_start = l_no + 1
-            else:
-                if not buf:
-                    p_start = l_no
-                buf.append(l_txt)
-        if buf:
-            paragraphs.append((p_start, e_line, "\n".join(buf)))
-
-        if not paragraphs:
-            chunks.append((sec_title, s_line, e_line, sec_text))
-            continue
-
-        c_start = paragraphs[0][0]
-        c_end = paragraphs[0][1]
-        c_paras: list[str] = []
-        prev_overlap_para = ""
-        for p_s, p_e, p_txt in paragraphs:
-            candidate_len = sum(len(x) + 2 for x in c_paras) + len(p_txt)
-            if c_paras and candidate_len > max_chunk_chars:
-                prefix = f"{prev_overlap_para}\n\n" if prev_overlap_para else ""
-                chunks.append((sec_title, c_start, c_end, prefix + "\n\n".join(c_paras)))
-                prev_overlap_para = c_paras[-1]
-                c_start = p_s
-                c_end = p_e
-                c_paras = [p_txt]
-            else:
-                if not c_paras:
-                    c_start = p_s
-                c_end = p_e
-                c_paras.append(p_txt)
-        if c_paras:
-            prefix = f"{prev_overlap_para}\n\n" if prev_overlap_para else ""
-            chunks.append((sec_title, c_start, c_end, prefix + "\n\n".join(c_paras)))
-
-    return outline, chunks
-
-
-STEP_B_LABEL_INSTRUCTIONS = (
-    "You are Step B of the Dalton publication audit pipeline. "
-    "1) For each item in extracted_figures, label its financial `metric`, normalized `period` "
-    "(e.g. 4Q23, FY2023, LTM, or 'none' if it is an intraday/spot figure with no fiscal period), "
-    "canonical `unit` (e.g. USD_bn, USD_mn, USD, pct, bp, x, per_share, count_mn, count), "
-    "and semantic `kind` ('reported', 'estimate', 'consensus', 'guidance', 'derived', or 'incidental'). "
-    "Use `incidental` ONLY when a number belongs strictly to one of these 9 non-verification categories (L43), "
-    "and set `incidental_category` to the exact category name: "
-    "(1) 点赞数、转发数等社交互动计数; (2) 浏览量; (3) HTTP 状态码; (4) 文件、文档、邮件和 URL 里的编号; "
-    "(5) 软件和模型的版本号、硬件型号; (6) 列表序号、页码; (7) 用户名里的数字; "
-    "(8) 机构、产品、节目名称里的数字; (9) 期间、日期和时间窗口表达里的数字. "
-    "COUNTEREXAMPLES (MUST NOT be marked `incidental`): Any factual statement in the research report, "
-    "regardless of unit, MUST be verified (`reported`/`estimate`/`consensus`/`guidance`/`derived`), "
-    "including: 装机容量、合同期限、样本量、覆盖半径、调查家数、量子比特数. "
-    "NEVER mark any number with currency, percentage (%), basis points (bp), decimal, or multiple (x/倍) "
-    "as `incidental`. "
-    "2) Also scan markdown_excerpt for any colloquial Chinese numbers not already in extracted_figures "
-    "(such as '两成', '四成', '五分之一', '四分之三', '过半', '减半', '翻番', '腰斩') "
-    "and return them in `extra_figures` with exact `raw` substring from the draft "
-    "(`raw` 必须包含紧挨在数字前面的约数限定词，如 '将近四成'、'不到五分之一'), `line` number, "
-    "numeric `value` (e.g. 20.0 for 两成, 50.0 for 过半/减半/腰斩, 2.0 for 翻番), `unit` ('pct' or 'x'), "
-    "`metric`, `period`, and `kind`."
-)
+        for part in re.split(r"(?<=[。！？!?；;])", s):
+            sent = part.strip()
+            if sent and (_PERIOD_TOKEN_RE.search(sent) or _LTM_EXPR_RE.search(sent) or _CONTEXT_CUE_RE.search(sent)):
+                if sent not in cues:
+                    cues.append(sent)
+    return cues
 
 
 @dataclasses.dataclass(frozen=True)
 class ParagraphBlock:
-    """Content-hashed paragraph or table row in a Markdown draft (independent of line numbers)."""
+    """Content-hashed paragraph or whole table in a Markdown draft (independent of line numbers)."""
+
     para_hash: str
     start_line: int
     end_line: int
@@ -2341,522 +1047,115 @@ class ParagraphBlock:
     section_period: str
     text: str
     is_table_row: bool = False
+    section_chain: str = ""
+    context_prefix: str = ""
+    referenced_targets: tuple[str, ...] = ()
 
 
 def compute_paragraph_blocks(markdown_text: str) -> tuple[list[ParagraphBlock], dict[int, ParagraphBlock]]:
-    """Split ``markdown_text`` into content-hashed paragraph / table-row blocks."""
+    """Split ``markdown_text`` into content-hashed paragraph & whole-table blocks bound to upstream period/caliber context."""
     trad_fns, cit_table, has_cit_table = _parse_footnote_namespaces_with_status(markdown_text)
     lines = markdown_text.splitlines()
-    blocks, line_to_block = [], {}
+    blocks: list[ParagraphBlock] = []
+    line_to_block: dict[int, ParagraphBlock] = {}
     in_code = in_html = in_cit = False
-    sec_title = sec_period = last_cap = tbl_hdr = tbl_cap = ""
-    tbl_fns: list[str] = []
+    sec_title = sec_period = last_cap = table_cap = ""
+    heading_stack: list[tuple[int, str]] = []
+    section_cues: list[tuple[int, str]] = []
+    cur_lvl = 2
     para_lines: list[tuple[int, str]] = []
+    table_lines: list[tuple[int, str]] = []
 
-    def _emit(s_line: int, e_line: int, text: str, *, is_tbl: bool = False, hdr: str = "", extra_fns: list[str] | None = None) -> None:
+    def _emit(s_line: int, e_line: int, text: str, *, is_tbl: bool = False, hdr: str = "", record_cues: bool = True) -> None:
         fn_map: dict[str, str] = {}
-        for fid in list(extra_fns or ()) + _find_all_footnotes(text):
+        resolved_targets: list[str] = []
+        for fid in _find_all_footnotes(text):
             if _is_citation_id(fid) and not has_cit_table:
-                fn_map[fid] = "__MISSING_TABLE__"; continue
+                fn_map[fid] = "__MISSING_TABLE__"
+                continue
             tgt = _resolve_footnote_target(fid, trad_fns, cit_table)
             raw_e = cit_table.get(re.sub(r"\s+", "", fid.strip())) if _is_citation_id(fid) else trad_fns.get(fid.lstrip("^"))
-            fn_map[fid] = tgt if tgt is not None else ("__DUP__" if raw_e == _DUPLICATE_CITATION_TARGET else "__MISSING__")
-        h = hashlib.sha256(json.dumps({"section": sec_title, "section_period": sec_period, "header": hdr, "text": text, "footnotes": fn_map}, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-        blk = ParagraphBlock(h, s_line, e_line, sec_title, sec_period, text, is_tbl)
+            if tgt is not None:
+                fn_map[fid] = tgt
+                if tgt not in resolved_targets:
+                    resolved_targets.append(tgt)
+            else:
+                fn_map[fid] = "__DUP__" if raw_e == _DUPLICATE_CITATION_TARGET else "__MISSING__"
+        sec_chain = " > ".join(h for _, h in heading_stack) or sec_title
+        ctx_prefix = "\n".join(p for p in ([sec_chain] if sec_chain else []) + [c for _, c in section_cues[-4:]] if p)
+        h = hashlib.sha256(json.dumps({
+            "section": sec_title, "section_chain": sec_chain, "section_period": sec_period,
+            "context_prefix": ctx_prefix, "header": hdr, "text": text, "footnotes": fn_map,
+        }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        blk = ParagraphBlock(h, s_line, e_line, sec_title, sec_period, text, is_tbl, sec_chain, ctx_prefix, tuple(sorted(resolved_targets)))
         blocks.append(blk)
         for lno in range(s_line, e_line + 1):
             line_to_block[lno] = blk
+        if record_cues and not is_tbl:
+            existing_texts = {c for _, c in section_cues}
+            for cue in _extract_context_cue_sentences(text):
+                if cue not in existing_texts:
+                    section_cues.append((cur_lvl, cue))
+                    existing_texts.add(cue)
 
     def _flush() -> None:
+        nonlocal table_cap
         if para_lines:
-            _emit(para_lines[0][0], para_lines[-1][0], "\n".join(t for _, t in para_lines)); para_lines.clear()
+            _emit(para_lines[0][0], para_lines[-1][0], "\n".join(t for _, t in para_lines))
+            para_lines.clear()
+        if table_lines:
+            _emit(table_lines[0][0], table_lines[-1][0], "\n".join(t for _, t in table_lines), is_tbl=True, hdr=table_cap, record_cues=False)
+            table_lines.clear()
+            table_cap = ""
 
-    i = 0
-    while i < len(lines):
-        raw_line, line_no, stripped = lines[i], i + 1, lines[i].strip()
+    for idx, raw_line in enumerate(lines):
+        line_no, stripped = idx + 1, raw_line.strip()
         if stripped.startswith(("```", "~~~")):
-            _flush(); in_code = not in_code; i += 1; continue
+            _flush()
+            in_code = not in_code
+            continue
         if in_code:
-            i += 1; continue
+            continue
         if "<!--" in stripped or in_html:
-            if "<!--" in stripped: _flush()
-            in_html = "-->" not in stripped; i += 1; continue
+            if "<!--" in stripped:
+                _flush()
+            in_html = "-->" not in stripped
+            continue
         if not stripped or _FOOTNOTE_DEF_RE.match(raw_line) or _CITATION_DEF_RE.match(raw_line):
             _flush()
-            if not stripped: tbl_hdr = tbl_cap = ""; tbl_fns = []
-            i += 1; continue
+            continue
         if stripped.startswith("#"):
             _flush()
             in_cit = True if _CITATION_SECTION_HEADING_RE.match(stripped) else (False if _TOP_HEADING_RE.match(stripped) else in_cit)
-            h_txt = _HEADING_PREFIX_RE.sub("", stripped)
-            if stripped.startswith("## ") or not sec_title: sec_title = h_txt.strip()
-            if (pm := _PERIOD_TOKEN_RE.search(h_txt)): sec_period = normalize_period(pm.group(1))
-            last_cap, tbl_hdr, tbl_cap, tbl_fns = h_txt, "", "", []
-            if not in_cit: _emit(line_no, line_no, stripped)
-            i += 1; continue
+            h_txt = _HEADING_PREFIX_RE.sub("", stripped).strip()
+            hm = _HEADING_LEVEL_RE.match(stripped)
+            cur_lvl = len(hm.group(1)) if hm else 2
+            while heading_stack and heading_stack[-1][0] >= cur_lvl:
+                heading_stack.pop()
+            if h_txt:
+                heading_stack.append((cur_lvl, h_txt))
+            section_cues = [(lvl, c) for lvl, c in section_cues if lvl < cur_lvl]
+            if stripped.startswith("## ") or not sec_title:
+                sec_title = h_txt
+            if pm := _PERIOD_TOKEN_RE.search(h_txt):
+                sec_period = normalize_period(pm.group(1))
+            last_cap = h_txt
+            if not in_cit:
+                _emit(line_no, line_no, stripped, record_cues=False)
+            continue
         if in_cit:
-            i += 1; continue
+            continue
         if stripped.startswith("|") and stripped.endswith("|"):
-            _flush(); cells = _split_md_table_row(stripped)
-            if not tbl_hdr and i + 1 < len(lines) and lines[i + 1].strip().startswith("|") and _is_separator_row(_split_md_table_row(lines[i + 1])):
-                tbl_hdr, tbl_cap, tbl_fns = stripped, last_cap, _find_all_footnotes(stripped)
-                _emit(line_no, line_no, stripped, is_tbl=True, hdr=tbl_cap); i += 2; continue
-            if _is_separator_row(cells): i += 1; continue
-            if tbl_hdr and cells:
-                if _ANY_FOOTNOTE_REF_RE.sub("", cells[0]).strip(" *").lower() in ("来源", "数据来源", "source", "sources"):
-                    tbl_fns = _find_all_footnotes(stripped) or tbl_fns
-                else:
-                    _emit(line_no, line_no, stripped, is_tbl=True, hdr=f"{tbl_cap}\n{tbl_hdr}", extra_fns=tbl_fns)
-                i += 1; continue
-        tbl_hdr = tbl_cap = ""; tbl_fns = []
-        if len(stripped) <= 80: last_cap = stripped
-        para_lines.append((line_no, raw_line)); i += 1
+            if para_lines:
+                _flush()
+            if not table_lines:
+                table_cap = last_cap
+            table_lines.append((line_no, stripped))
+            continue
+        if table_lines:
+            _flush()
+        if len(stripped) <= 80:
+            last_cap = stripped
+        para_lines.append((line_no, raw_line))
     _flush()
     return blocks, line_to_block
-
-
-async def label_figures_with_status(
-    markdown_text: str,
-    figures: list[ExtractedFigure],
-    *,
-    user_id: str,
-    workspace_id: str | None = None,
-    thread_id: str | None = None,
-    stats_out: dict[str, Any] | None = None,
-    deadline: float | None = None,
-    pre_settled_ids: set[str] | None = None,
-    cached_para_hashes: set[str] | None = None,
-    line_to_para_hash: dict[int, str] | None = None,
-) -> tuple[list[ExtractedFigure], bool]:
-    """Step B LLM figure labeling (`audit.label_figures`) across all figures and sections (P0I §1.4, L28, L35, L43)."""
-    if not user_id or not str(user_id).strip():
-        raise ValueError("user_id is required")
-    user_id = str(user_id).strip()
-    settled_ids = set(pre_settled_ids or ())
-    pre_settled_count = sum(1 for f in figures if f.id in settled_ids)
-    total_initial = len(figures)
-    if assist_json is None:
-        for f in figures:
-            if f.id not in settled_ids:
-                f.label_hint = "reported"
-                f.incidental_category = ""
-        if stats_out is not None:
-            unsettled_initial = max(0, total_initial - pre_settled_count)
-            stats_out.update(
-                {
-                    "total": total_initial,
-                    "labeled": pre_settled_count,
-                    "pre_matched": pre_settled_count,
-                    "batches": 1 if unsettled_initial else 0,
-                    "failed_batches": 1 if unsettled_initial else 0,
-                    "failed_batch_details": (
-                        [{"batch_index": 1, "start_fig": 1, "end_fig": total_initial, "section": ""}]
-                        if unsettled_initial
-                        else []
-                    ),
-                    "incidental_excluded": 0,
-                    "llm_period_overrides": 0,
-                }
-            )
-        return figures, (total_initial == pre_settled_count)
-
-    (
-        traditional_footnotes,
-        citation_table,
-        has_parseable_citation_table,
-    ) = _parse_footnote_namespaces_with_status(markdown_text)
-    citation_table_missing = not has_parseable_citation_table
-    lines = markdown_text.splitlines()
-    outline, chunks = _split_markdown_sections_and_chunks(markdown_text, max_chunk_chars=6000)
-
-    # Map each figure to its chunk; batch up to 40 figures per call.
-    # Figures already settled by deterministic footnote matching before Step B
-    # (pre_settled_ids) are excluded from LLM labeling batches.
-    batches: list[tuple[str, int, str, list[ExtractedFigure], int, int]] = []
-    assigned_ids: set[str] = set()
-    fig_ordinal_map = {f.id: idx for idx, f in enumerate(figures, start=1)}
-
-    cached_hashes = set(cached_para_hashes or ())
-    line_hash_map = dict(line_to_para_hash or {})
-
-    for sec_title, c_start, c_end, chunk_text in chunks:
-        chunk_figs_all = [
-            f
-            for f in figures
-            if f.id not in assigned_ids
-            and c_start <= int(f.location.get("line") or 1) <= c_end
-        ]
-        for f in chunk_figs_all:
-            assigned_ids.add(f.id)
-        chunk_figs = [f for f in chunk_figs_all if f.id not in settled_ids]
-
-        if chunk_figs:
-            for offset in range(0, len(chunk_figs), 40):
-                sub = chunk_figs[offset : offset + 40]
-                s_idx = fig_ordinal_map[sub[0].id]
-                e_idx = fig_ordinal_map[sub[-1].id]
-                batches.append((sec_title, c_start, chunk_text, sub, s_idx, e_idx))
-        elif chunk_text.strip() and sec_title.strip() != "引用":
-            non_def_lines = [
-                (lno, lines[lno - 1])
-                for lno in range(c_start, min(c_end, len(lines)) + 1)
-                if lines[lno - 1].strip()
-                and not lines[lno - 1].strip().startswith("#")
-                and not _FOOTNOTE_DEF_RE.match(lines[lno - 1])
-                and not _CITATION_DEF_RE.match(lines[lno - 1])
-            ]
-            if cached_hashes and line_hash_map:
-                non_def_lines = [
-                    (lno, ln)
-                    for lno, ln in non_def_lines
-                    if line_hash_map.get(lno) not in cached_hashes
-                ]
-            if non_def_lines:
-                batches.append((sec_title, c_start, chunk_text, [], 0, 0))
-
-    leftover = [
-        f for f in figures if f.id not in assigned_ids and f.id not in settled_ids
-    ]
-    if leftover:
-        for offset in range(0, len(leftover), 40):
-            sub = leftover[offset : offset + 40]
-            s_idx = fig_ordinal_map[sub[0].id]
-            e_idx = fig_ordinal_map[sub[-1].id]
-            batches.append(("", 1, markdown_text[:6000], sub, s_idx, e_idx))
-
-    if not batches and markdown_text.strip() and not cached_hashes:
-        batches.append(("", 1, markdown_text[:6000], [], 0, 0))
-
-    fig_counter = len(figures)
-    existing_raws_by_line: set[tuple[int, int, str]] = set()
-    for f in figures:
-        f_line = f.location.get("line")
-        if isinstance(f_line, int) and 1 <= f_line <= len(lines) and f.raw:
-            l_txt = lines[f_line - 1]
-            search_pos = 0
-            while search_pos <= len(l_txt):
-                found_pos = l_txt.find(f.raw, search_pos)
-                if found_pos < 0:
-                    break
-                if (f_line, found_pos, f.raw) not in existing_raws_by_line:
-                    existing_raws_by_line.add((f_line, found_pos, f.raw))
-                    break
-                search_pos = found_pos + max(1, len(f.raw))
-
-    labeled_count = pre_settled_count
-    failed_batches = 0
-    failed_batch_details: list[dict[str, Any]] = []
-    llm_period_overrides = 0
-
-    pub = get_dalton_config().publish
-    sem = asyncio.Semaphore(pub.audit_concurrency)
-    audit_model = await resolve_dalton_audit_model(user_id)
-    audit_fallback_models = await resolve_dalton_audit_fallback_models(user_id)
-    audit_timeout_s = await resolve_dalton_audit_timeout_s(user_id)
-    label_schema = FigureLabels.model_json_schema()
-
-    prepared_batches: list[
-        tuple[int, str, int, str, list[ExtractedFigure], int, int, dict[str, ExtractedFigure], dict[str, Any]]
-    ] = []
-    for batch_idx, (sec_title, c_start, chunk_text, batch_figs, s_idx, e_idx) in enumerate(batches, start=1):
-        local_to_fig: dict[str, ExtractedFigure] = {}
-        payload_figs: list[dict[str, Any]] = []
-        for local_i, f in enumerate(batch_figs, start=1):
-            local_id = f"B-{local_i:03d}"
-            local_to_fig[local_id] = f
-            local_to_fig[f.id] = f
-            rel_line = max(1, int(f.location.get("line") or c_start) - c_start + 1)
-            payload_figs.append(
-                {
-                    "id": local_id,
-                    "raw": f.raw,
-                    "value": f.value,
-                    "unit": f.unit,
-                    "scale": f.scale,
-                    "metric": f.metric,
-                    "period": f.period,
-                    "kind": f.label_hint,
-                    "exempt": f.exempt,
-                    "line": rel_line,
-                    "sentence": f.location.get("sentence"),
-                }
-            )
-        payload = {
-            "outline": outline,
-            "section_title": sec_title,
-            "markdown_excerpt": chunk_text,
-            "extracted_figures": payload_figs,
-        }
-        prepared_batches.append(
-            (batch_idx, sec_title, c_start, chunk_text, batch_figs, s_idx, e_idx, local_to_fig, payload)
-        )
-
-    async def _call_label_batch(payload: dict[str, Any]) -> Any:
-        async with sem:
-            return await assist_json(
-                task="audit.label_figures",
-                instructions=STEP_B_LABEL_INSTRUCTIONS,
-                payload=payload,
-                schema=label_schema,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                thread_id=thread_id,
-                timeout_s=audit_timeout_s,
-                model=audit_model,
-                fallback_models=audit_fallback_models,
-                deadline=deadline,
-            )
-
-    if not prepared_batches:
-        batch_results = []
-    elif deadline is None:
-        batch_results = await asyncio.gather(*[_call_label_batch(pb[8]) for pb in prepared_batches])
-    else:
-        # Outer guard on the audit budget: a batch still running at the deadline is
-        # cancelled and counted failed, like any other failed batch. Its journal row
-        # stays claimed, so the cancelled call can never be billed twice. The finally
-        # also covers the audit itself being cancelled: no batch outlives it.
-        label_tasks = [asyncio.create_task(_call_label_batch(pb[8])) for pb in prepared_batches]
-        try:
-            await asyncio.wait(
-                label_tasks, timeout=max(0.0, deadline - time.monotonic()) + _LABEL_DEADLINE_GRACE_S
-            )
-        finally:
-            unfinished = [t for t in label_tasks if not t.done()]
-            for t in unfinished:
-                t.cancel()
-            if unfinished:
-                await asyncio.gather(*unfinished, return_exceptions=True)
-        batch_results = []
-        for t in label_tasks:
-            if t.cancelled() or t.exception() is not None:
-                batch_results.append(
-                    _LabelBatchUnfinished(error="核验总时限已到，该批未完成" if t.cancelled() else str(t.exception()))
-                )
-            else:
-                batch_results.append(t.result())
-
-    def _apply_label_results(batch_results: list[Any]) -> tuple[list[ExtractedFigure], bool]:
-        # Pure CPU over the draft text; run off the event loop (see aaudit_draft).
-        nonlocal failed_batches, labeled_count, llm_period_overrides, fig_counter
-        for (batch_idx, sec_title, c_start, chunk_text, batch_figs, s_idx, e_idx, local_to_fig, _payload), res in zip(
-            prepared_batches, batch_results, strict=False
-        ):
-            for f in batch_figs:
-                f.label_hint = "reported"
-                f.incidental_category = ""
-
-            if not res.ok or not res.data:
-                failed_batches += 1
-                failed_batch_details.append(
-                    {
-                        "batch_index": batch_idx,
-                        "start_fig": s_idx,
-                        "end_fig": e_idx,
-                        "section": sec_title,
-                    }
-                )
-                continue
-
-            try:
-                parsed = FigureLabels.model_validate(res.data)
-            except Exception:
-                failed_batches += 1
-                failed_batch_details.append(
-                    {
-                        "batch_index": batch_idx,
-                        "start_fig": s_idx,
-                        "end_fig": e_idx,
-                        "section": sec_title,
-                    }
-                )
-                continue
-
-            labeled_count += len(batch_figs)
-            for item in parsed.items:
-                target = local_to_fig.get(item.id)
-                if target is None:
-                    continue
-
-                raw_kind = item.kind.strip().lower() if item.kind else "reported"
-                if raw_kind not in _VALID_LABEL_KINDS:
-                    raw_kind = "reported"
-                inc_cat = (item.incidental_category or "").strip()
-                reject_reasons = _incidental_guard_reject_reasons(target, item.unit)
-                if raw_kind == "incidental" and not reject_reasons:
-                    target.label_hint = "incidental"
-                    target.incidental_category = inc_cat or "未给类别"
-                else:
-                    target.label_hint = "reported" if raw_kind == "incidental" else raw_kind
-                    if (
-                        raw_kind == "incidental"
-                        and reject_reasons == ["decimals"]
-                        and inc_cat in _DECIMAL_UNCERTAIN_CATEGORIES
-                    ):
-                        target.incidental_category = inc_cat
-
-                if item.metric and item.metric.strip():
-                    target.metric = item.metric.strip()
-
-                if item.period and item.period.strip():
-                    p_raw = item.period.strip()
-                    if p_raw.lower() in ("none", "n/a", "null", "spot", "intraday", "无", "-"):
-                        if target.period:
-                            llm_period_overrides += 1
-                        target.period = ""
-                    else:
-                        norm_p = normalize_period(p_raw) or p_raw
-                        if norm_p != target.period:
-                            llm_period_overrides += 1
-                        target.period = norm_p
-
-                if item.unit and item.unit.strip():
-                    u_clean = item.unit.strip()
-                    if target.label_hint != "incidental" or u_clean in ("other", "count"):
-                        if target.scale == 1e8 and u_clean in ("USD_bn", "HKD_bn", "CNY_bn"):
-                            u_clean = f"{u_clean[:-3]}_100mn"
-                        if u_clean == "per_share":
-                            target.unit = _PerShareUnit("per_share", currency=target.currency)
-                        else:
-                            target.unit = u_clean
-                target.location["step_b_completed"] = True
-
-            for extra in parsed.extra_figures:
-                raw_sub = (extra.raw or "").strip()
-                if not raw_sub:
-                    continue
-                matched_line_no = extra.line if 1 <= extra.line <= len(lines) else 1
-                matched_line_text = ""
-                if 1 <= matched_line_no <= len(lines) and raw_sub in lines[matched_line_no - 1]:
-                    matched_line_text = lines[matched_line_no - 1]
-                else:
-                    for idx, l_text in enumerate(lines, start=1):
-                        if raw_sub in l_text:
-                            matched_line_no = idx
-                            matched_line_text = l_text
-                            break
-                if not matched_line_text:
-                    continue
-                if cached_hashes and line_hash_map and line_hash_map.get(matched_line_no) in cached_hashes:
-                    continue
-
-                orig_raw_sub = raw_sub
-                selected_raw: str | None = None
-                raw_pos = -1
-                search_start = 0
-                while search_start <= len(matched_line_text):
-                    occ_pos = matched_line_text.find(orig_raw_sub, search_start)
-                    if occ_pos < 0:
-                        break
-                    cand_raw, cand_pos = _expand_colloquial_raw_with_qualifier(
-                        matched_line_text, orig_raw_sub, occ_pos
-                    )
-                    if (
-                        (matched_line_no, occ_pos, orig_raw_sub) not in existing_raws_by_line
-                        and (matched_line_no, cand_pos, cand_raw) not in existing_raws_by_line
-                    ):
-                        selected_raw = cand_raw
-                        raw_pos = cand_pos
-                        existing_raws_by_line.add((matched_line_no, occ_pos, orig_raw_sub))
-                        existing_raws_by_line.add((matched_line_no, cand_pos, cand_raw))
-                        break
-                    search_start = occ_pos + max(1, len(orig_raw_sub))
-
-                if selected_raw is None or raw_pos < 0:
-                    continue
-                raw_sub = selected_raw
-                fn_cluster = _find_footnotes_for_span(
-                    matched_line_text, raw_pos + len(raw_sub), start_pos=raw_pos
-                )
-                (
-                    fn_id,
-                    fn_target,
-                    fn_ids,
-                    fn_targets,
-                    missing_cits,
-                    dup_cits,
-                ) = _resolve_footnote_bundle(
-                    fn_cluster,
-                    traditional_footnotes,
-                    citation_table,
-                    citation_table_missing=citation_table_missing,
-                )
-                extra_sent_text = _sentence_for_span(
-                    matched_line_text, raw_pos, raw_pos + len(raw_sub)
-                )
-                is_exempt = matched_line_text.strip().startswith(">") or has_exempt_marker(
-                    extra_sent_text
-                )
-                kind_val = (
-                    extra.kind.lower()
-                    if extra.kind and extra.kind.lower() in _VALID_LABEL_KINDS
-                    else "reported"
-                )
-                if kind_val == "incidental":
-                    kind_val = "reported"
-                period_val = normalize_period(extra.period) if extra.period else ""
-                if not period_val:
-                    pm = _PERIOD_TOKEN_RE.search(matched_line_text)
-                    if pm:
-                        period_val = normalize_period(pm.group(1))
-                metric_val = extra.metric or _extract_metric_from_context(
-                    matched_line_text, raw_pos, raw_pos + len(raw_sub)
-                )
-
-                fig_counter += 1
-                new_fig = ExtractedFigure(
-                    id=f"F-{fig_counter:03d}",
-                    raw=raw_sub,
-                    value=extra.value,
-                    decimals=0,
-                    unit=extra.unit or "pct",
-                    scale=1.0,
-                    currency=None,
-                    metric=metric_val,
-                    period=period_val,
-                    label_hint=kind_val,
-                    footnote_id=fn_id,
-                    footnote_target=fn_target,
-                    footnote_ids=fn_ids,
-                    footnote_targets=fn_targets,
-                    missing_citations=missing_cits,
-                    duplicate_citations=dup_cits,
-                    location={
-                        "line": matched_line_no,
-                        "table": False,
-                        "row": None,
-                        "col": None,
-                        "sentence": matched_line_text.strip(),
-                        "section": sec_title,
-                        "step_b_completed": True,
-                        "is_extra_colloquial": True,
-                    },
-                    exempt=is_exempt,
-                    exempt_reason="illustrative" if is_exempt else None,
-                )
-                figures.append(new_fig)
-                labeled_count += 1
-
-        incidental_excluded = sum(
-            1 for f in figures if not f.exempt and f.label_hint == "incidental"
-        )
-        if stats_out is not None:
-            stats_out.update(
-                {
-                    "total": len(figures),
-                    "labeled": labeled_count,
-                    "pre_matched": pre_settled_count,
-                    "batches": len(batches),
-                    "failed_batches": failed_batches,
-                    "failed_batch_details": failed_batch_details,
-                    "incidental_excluded": incidental_excluded,
-                    "llm_period_overrides": llm_period_overrides,
-                }
-            )
-
-        return figures, failed_batches == 0
-
-    return await asyncio.to_thread(_apply_label_results, batch_results)
-
-
-

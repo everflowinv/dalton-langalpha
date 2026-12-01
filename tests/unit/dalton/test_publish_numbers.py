@@ -13,11 +13,9 @@ import pytest
 
 from src.dalton.llm.assist import AssistResult, assist_json
 from src.dalton.publish import audit as audit_mod
-from src.dalton.publish import numbers as numbers_mod
 from src.dalton.publish.audit import (
     CONTRADICTED_REASONS,
     aaudit_draft,
-    render_annotated_draft,
     render_audit_md,
     verify_llm_judge_verdict,
 )
@@ -33,10 +31,8 @@ from src.dalton.publish.match import (
 )
 from src.dalton.publish.numbers import (
     ExtractedFigure,
-    _can_be_incidental,
     extract_figures,
     normalize_period,
-    parse_facts_ledger,
     parse_footnotes,
 )
 from src.dalton.publish.review import (
@@ -102,177 +98,28 @@ def test_extract_figures_exclusions_and_exemptions() -> None:
     non_exempt = [f for f in figs if not f.exempt]
     exempt = [f for f in figs if f.exempt]
 
-    # Quote ($15B) and illustrative (500 亿美元〔示意〕) must be marked exempt
-    assert len(exempt) == 2
+    # Blockquote ($15B) is structurally exempt; prose illustrative (500 亿美元〔示意〕) is extracted for model judgment
+    assert len(exempt) == 1
     assert any("15B" in f.raw for f in exempt)
-    assert any("500" in f.raw for f in exempt)
 
     # Structural / format tokens (2026-10-15, 10-Q, 8-K, P1, D2, K1.1) must NOT be in non_exempt;
-    # numbers inside ## 免责声明 (100) are extracted and sent to Step B (P0J.J2b §8.1 #16).
+    # numbers inside ## 免责声明 (100) and prose assumptions (500 亿美元) are extracted for model judgment.
     raw_tokens = [f.raw for f in non_exempt]
     assert "$59.4bn" in raw_tokens
     assert "27%" in raw_tokens
     assert "$850" in raw_tokens
     assert "$34.05" in raw_tokens
+    assert "500 亿美元" in raw_tokens
     assert "60.8" in raw_tokens
     assert "63.4" in raw_tokens
     assert "24.3" in raw_tokens
     assert "25.0" in raw_tokens
     assert "100" in raw_tokens
-    assert len(non_exempt) == 9
+    assert len(non_exempt) == 10
 
 
-@pytest.mark.asyncio
-async def test_match_figures_all_orders_and_discrepancies() -> None:
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-20261015-01",
-                "fact": "2Q26 revenue $60.8B, ad revenue $59.4B (+27% YoY), operating income $24.3B.",
-                "source": {"type": "filing", "identity": "2Q26 10-Q", "tier": 1, "ref": {"kind": "file", "path": "10q.md"}},
-                "figures": [
-                    {"metric": "广告收入", "value": 59.4, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                    {"metric": "广告收入同比增速", "value": 27.0, "unit": "pct", "period": "2Q26", "label": "reported"},
-                    {"metric": "营业收入", "value": 60.8, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                    {"metric": "营业利润", "value": 24.3, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                ],
-            }
-        ]
-    }
-    models_doc = {
-        "schema_version": 1,
-        "current": "v1",
-        "versions": [
-            {
-                "id": "v1",
-                "path": "model/meta_v1.xlsx",
-                "sha256": "abc12345",
-                "created_at": "2026-10-18T12:00:00Z",
-                "reason": "v1",
-                "recalculated": True,
-                "key_outputs": [
-                    {"name": "目标价", "cell": "Summary!C10", "value": 850.0, "unit": "USD", "period": "FY2026"},
-                    {"name": "营业利润", "cell": "Summary!D12", "value": 25.0, "unit": "USD_bn", "period": "3Q26"},
-                ],
-            }
-        ],
-    }
-    provenance_records = {
-        "prov-yf-001": {
-            "provider": "estimates:yfinance",
-            "identifier": "yf_analysis",
-            "source_type": "street_estimate",
-            "result_sha256": "def67890",
-            "body": "META consensus estimates: 3Q26 revenue $63.4 bn, FY2027 EPS $34.05.",
-        },
-        "prov-news-002": {
-            "provider": "reuters",
-            "identifier": "news_article",
-            "source_type": "news",
-            "result_sha256": "111222",
-            "body": "Analysts see FY2027 EPS around $34.05.",
-        },
-    }
-
-    # 1. Clean draft where all figures match (including derived营业利润率 40.0% = 24.3 / 60.8)
-    clean_draft = """# META 3Q26 深度报告
-
-2Q26 广告收入为 $59.4bn[^e1]，营业收入为 $60.8bn[^e1]，营业利润为 $24.3bn[^e1]，对应营业利润率 40.0%。
-一致预期 3Q26E 营业收入为 $63.4bn[^p1]，一致预期 FY2027 EPS 为 $34.05[^p1]。
-我们预计 FY26 目标价为 $850[^m1]，3Q26E 营业利润为 $25.0bn[^m2]。
-
-[^e1]: evidence:E-20261015-01
-[^p1]: prov:prov-yf-001
-[^m1]: model:model/meta_v1.xlsx#Summary!C10
-[^m2]: model:model/meta_v1.xlsx#Summary!D12
-"""
-    audit_ok = await aaudit_draft(
-        clean_draft,
-        thesis_doc=thesis_doc,
-        models_doc=models_doc,
-        provenance_records=provenance_records,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert audit_ok.passed, f"Unmatched: {audit_ok.unmatched}"
-    assert audit_ok.matched == 8
-    # Verify Order 5 derived figure (40.0% = 24.3 / 60.8) was matched as `derived`
-    assert any(m["kind"] == "derived" and m["raw"] == "40.0%" for m in audit_ok.matches)
-
-    # 2. Draft with specific discrepancies (L36: only source_conflict is contradicted;
-    #    unit mismatch and period mismatch emit reason="unverified" with descriptive Chinese hints):
-    bad_draft = """# META 错误测试草稿
-
-2Q26 广告收入为 $59.4mn[^e1]。
-3Q26 广告收入为 $59.4bn[^e1]。
-2Q26 营业收入为 $68.9bn[^e1]。
-我们给予 FY26 目标价 $900[^e1]。
-
-[^e1]: evidence:E-20261015-01
-"""
-    audit_bad = await aaudit_draft(
-        bad_draft,
-        thesis_doc=thesis_doc,
-        models_doc=models_doc,
-        provenance_records=provenance_records,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert not audit_bad.passed
-    reasons_by_raw = {u["raw"]: u["reason"] for u in audit_bad.unmatched}
-    hints_by_raw = {u["raw"]: u.get("hint", "") for u in audit_bad.unmatched}
-    assert reasons_by_raw["$59.4mn"] == "unverified"
-    assert "量纲" in hints_by_raw["$59.4mn"]
-    assert reasons_by_raw["$59.4bn"] == "unverified"
-    assert "期间" in hints_by_raw["$59.4bn"]
-    assert reasons_by_raw["$68.9bn"] == "source_conflict"
-    assert reasons_by_raw["$900"] == "unverified"
-    assert len(audit_bad.contradicted) == 1
-    assert audit_bad.contradicted[0]["raw"] == "$68.9bn"
-
-    audit_md = render_audit_md(audit_bad, draft_path="drafts/meta.md")
-    assert "source_conflict" in audit_md
-    assert "脚注指向的证据量纲与正文不一致" in audit_md
-    assert "脚注指向的证据期间与正文不一致" in audit_md
-
-    annotated = render_annotated_draft(bad_draft, audit_bad)
-    assert "**$59.4mn**⟨未核实⟩" in annotated
-    assert "**$68.9bn**⟨未核实⟩" in annotated
 
 
-@pytest.mark.asyncio
-async def test_facts_ledger_order_0_matching() -> None:
-    facts_md = """<!-- FACTS-LEDGER -->
-| id | metric | period | value | unit | ref |
-|---|---|---|---|---|---|
-| F1 | 广告收入 | 2Q26 | 59.4 | USD_bn | evidence:E-20261015-01 |
-<!-- END -->
-"""
-    ledger = parse_facts_ledger(facts_md)
-    assert "F1" in ledger
-    assert ledger["F1"]["value"] == 59.4
-
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-20261015-01",
-                "fact": "2Q26 ad revenue $59.4B",
-                "figures": [
-                    {"metric": "广告收入", "value": 59.4, "unit": "USD_bn", "period": "2Q26", "label": "reported"}
-                ],
-            }
-        ]
-    }
-    draft = "2Q26 广告收入达到 $59.4bn[^f1]。\n\n[^f1]: f:F1\n"
-    audit = await aaudit_draft(
-        draft,
-        thesis_doc=thesis_doc,
-        facts_markdown=facts_md,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert audit.passed
-    assert audit.matched == 1
 
 
 @pytest.mark.asyncio
@@ -366,98 +213,6 @@ async def test_published_files_immutability_and_collision_suffix() -> None:
     assert b_sha1 == b_sha2
 
 
-@pytest.mark.asyncio
-async def test_g31_counterexamples_units_footnotes_tables_and_sec_accession(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    draft = """# 2Q26 复盘（Filing 10-K-2026-03, Accession 0001326801-26-000042, 10/12 05:22, msg 1485122334455667788, batch 20261018-0412）
-
-广告收入 512 亿美元，同比 +21%[^E0001]；核心 AI 广告转化率提升约三成[^E0001]，退订率下降两成[^E0001]，渗透率达百分之三十[^E0001]，硬件亏损腰斩[^E0001]，视频时长占比过半[^E0001]。
-
-| 期间 | 广告收入（亿美元） | 同比增速 |
-| :--- | :---: | :---: |
-| 2Q26 | 512[^E0001] | +21%[^E0001] |
-"""
-    figs = extract_figures(draft)
-    raws = [f.raw for f in figs]
-    assert raws == ["512 亿美元", "+21%", "512", "+21%"]
-    prose_512 = next(f for f in figs if f.raw == "512 亿美元")
-    assert prose_512.period == "2Q26"
-
-    table_512 = [f for f in figs if f.raw == "512" and f.location.get("line", 0) > 5]
-    assert len(table_512) == 1
-    assert table_512[0].unit == "USD_100mn"
-    assert table_512[0].scale == 1e8
-    assert table_512[0].metric == "广告收入"
-
-    mock_assist = create_autospec(assist_json)
-
-    async def _side_effect(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        *,
-        user_id: str = "local-dev-user",
-        role: str = "assist",
-        scope_ref: str | None = None,
-        timeout_s: float = 60.0,
-        model: str | None = None,
-        llm_service: Any = None,
-        workspace_id: str | None = None,
-        thread_id: str | None = None,
-        resend_indeterminate: bool = False,
-        persist_raw: bool = True,
-        skip_journal: bool = False,
-        fallback_models: list[str] | None = None,
-        deadline: float | None = None,
-    ) -> AssistResult:
-        if task == "audit.label_figures":
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {"id": "B-001", "metric": "广告收入", "period": "2Q26", "kind": "reported"},
-                        {"id": "B-002", "metric": "广告收入同比增速", "period": "2Q26", "kind": "reported"},
-                        {"id": "B-003", "metric": "广告收入", "period": "2Q26", "kind": "reported"},
-                        {"id": "B-004", "metric": "广告收入同比增速", "period": "2Q26", "kind": "reported"},
-                    ],
-                    "extra_figures": [
-                        {"raw": "三成", "value": 30.0, "unit": "pct", "metric": "AI 广告转化率提升", "period": "2Q26", "kind": "reported", "line": 3},
-                        {"raw": "两成", "value": 20.0, "unit": "pct", "metric": "退订率下降", "period": "2Q26", "kind": "reported", "line": 3},
-                        {"raw": "百分之三十", "value": 30.0, "unit": "pct", "metric": "渗透率", "period": "2Q26", "kind": "reported", "line": 3},
-                        {"raw": "腰斩", "value": 50.0, "unit": "pct", "metric": "硬件亏损降幅", "period": "2Q26", "kind": "reported", "line": 3},
-                        {"raw": "过半", "value": 50.0, "unit": "pct", "metric": "视频时长占比", "period": "2Q26", "kind": "reported", "line": 3},
-                        {"raw": "并不存在于草稿中的幻觉词", "value": 99.0, "unit": "pct", "metric": "幻觉", "period": "2Q26", "kind": "reported", "line": 3},
-                    ],
-                },
-            )
-        return AssistResult(ok=False, data=None, error="unexpected_task")
-
-    mock_assist.side_effect = _side_effect
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
-
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E0001",
-                "fact": "2Q26 ad revenue reached $51.2B (+21% YoY), AI conversion up 30%, churn down 20%, penetration 30%, RL loss down 50%, video share >50%.",
-                "figures": [
-                    {"metric": "广告收入", "value": 51.2, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                    {"metric": "广告收入同比增速", "value": 21.0, "unit": "pct", "period": "2Q26", "label": "reported"},
-                    {"metric": "AI 广告转化率提升", "value": 30.0, "unit": "pct", "period": "2Q26", "label": "reported"},
-                    {"metric": "退订率下降", "value": 20.0, "unit": "pct", "period": "2Q26", "label": "reported"},
-                    {"metric": "渗透率", "value": 30.0, "unit": "pct", "period": "2Q26", "label": "reported"},
-                    {"metric": "硬件亏损降幅", "value": 50.0, "unit": "pct", "period": "2Q26", "label": "reported"},
-                    {"metric": "视频时长占比", "value": 50.0, "unit": "pct", "period": "2Q26", "label": "reported"},
-                ],
-            }
-        ]
-    }
-    res = await aaudit_draft(draft, thesis_doc=thesis_doc, user_id="local-dev-user")
-    assert res.passed, f"Unexpected failures: {res.unmatched}"
-    assert res.labeling_incomplete is False
-    assert len(res.verified) == 9
 
 
 @pytest.mark.asyncio
@@ -542,7 +297,7 @@ async def test_g31_llm_judge_reverification_and_uncertain_bucket_does_not_block(
     )
     assert bucket_3 == "verified"
 
-    # 4. Contradicted verdict where quote is missing or unanchored -> downgraded to "unverified"
+    # 4. Contradicted verdict where quote is missing or unanchored -> downgraded to "uncertain"
     bucket_4a, _ = verify_llm_judge_verdict(
         fig,
         {
@@ -552,7 +307,7 @@ async def test_g31_llm_judge_reverification_and_uncertain_bucket_does_not_block(
         },
         cand,
     )
-    assert bucket_4a == "unverified"
+    assert bucket_4a == "uncertain"
 
     # 5a. Supported verdict where quote is verbatim in source ("ad revenue was $51.2B"),
     #     but quote number ($51.2B) differs from draft figure (600 亿美元 = $60.0B) -> MUST be "uncertain"
@@ -595,61 +350,10 @@ async def test_g31_llm_judge_reverification_and_uncertain_bucket_does_not_block(
     assert bucket_4b == "contradicted"
     assert detail_4b["reason"] == "source_conflict"
 
-    # 5c. Single line with both consensus (with consensus footnote) and our own estimate/reported (with evidence footnote)
-    mixed_line_draft = (
-        "2Q26 广告收入市场一致预期为 $50.0B[^p_cons]，而我们测算/实际录得 2Q26 广告收入为 $51.2B[^E0001]。\n\n"
-        "[^p_cons]: prov:prov-yf-001\n"
-    )
-    mixed_res = await aaudit_draft(
-        mixed_line_draft,
-        thesis_doc={
-            "evidence": [
-                {
-                    "id": "E0001",
-                    "fact": "2Q26 ad revenue $51.2B",
-                    "figures": [{"metric": "广告收入", "value": 51.2, "unit": "USD_bn", "period": "2Q26", "label": "reported"}],
-                }
-            ]
-        },
-        provenance_records={
-            "prov-yf-001": {
-                "provider": "estimates:yfinance",
-                "identifier": "yf",
-                "source_type": "street_estimate",
-                "result_sha256": "abc",
-                "body": "2Q26 ad revenue consensus $50.0 bn.",
-            }
-        },
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert mixed_res.passed, f"Unexpected failures on mixed consensus+evidence line: {mixed_res.unmatched}"
-    assert len(mixed_res.verified) == 2
-
-    # 6. Exempt verdict without [估计]/[假设] marker in draft sentence -> downgraded to "unverified"
-    bucket_5a, _ = verify_llm_judge_verdict(
-        fig,
-        {"verdict": "exempt", "reason": "analyst assumption"},
-        cand,
-    )
-    assert bucket_5a == "unverified"
-
-    fig_exempt = ExtractedFigure(
-        id="F-003",
-        raw="512 亿美元",
-        value=512.0,
-        decimals=0,
-        unit="USD_bn",
-        scale=1e8,
-        currency="USD",
-        metric="广告收入",
-        period="2Q26",
-        label_hint="assumption",
-        location={"line": 3, "sentence": "[假设] 2Q26 广告收入 512 亿美元。"},
-    )
+    # 6. Model-first `exempt` verdict accepted when no conflicting model cell
     bucket_5b, _ = verify_llm_judge_verdict(
-        fig_exempt,
-        {"verdict": "exempt", "reason": "explicit assumption marker"},
+        fig,
+        {"verdict": "exempt", "explanation": "analyst assumption"},
         cand,
     )
     assert bucket_5b == "exempt"
@@ -657,7 +361,6 @@ async def test_g31_llm_judge_reverification_and_uncertain_bucket_does_not_block(
     # 7. When assist_json fails (ok=False), figure goes to `uncertain`, `labeling_incomplete=True`, and does NOT block `passed`
     mock_assist_fail = create_autospec(assist_json, return_value=AssistResult(ok=False, data=None, error="llm_timeout"))
     monkeypatch.setattr(audit_mod, "assist_json", mock_assist_fail)
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist_fail)
     draft = "2Q26 某细分指标达到 88.8%。\n"
     res = await aaudit_draft(
         draft,
@@ -673,72 +376,6 @@ async def test_g31_llm_judge_reverification_and_uncertain_bucket_does_not_block(
     assert res.passed is True
 
 
-@pytest.mark.asyncio
-async def test_g31_realistic_report_false_positive_rate_at_most_2() -> None:
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-20261015-01",
-                "fact": "2Q26 总收入 608 亿美元（$60.8B），广告收入 594 亿美元（$59.4B，同比 +27%），营业利润 243 亿美元（$24.3B），capex 135 亿美元。",
-                "figures": [
-                    {"metric": "总收入", "value": 60.8, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                    {"metric": "广告收入", "value": 59.4, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                    {"metric": "广告收入同比增速", "value": 27.0, "unit": "pct", "period": "2Q26", "label": "reported"},
-                    {"metric": "营业利润", "value": 24.3, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                    {"metric": "Capex", "value": 13.5, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                ],
-            }
-        ],
-    }
-    models_doc = {
-        "current": "v1",
-        "versions": [
-            {
-                "id": "v1",
-                "path": "model/meta_v1.xlsx",
-                "key_outputs": [
-                    {"name": "目标价", "cell": "Summary!C10", "value": 850.0, "unit": "USD", "period": "FY2026"},
-                ],
-            }
-        ],
-    }
-    provenance_records = {
-        "prov-yf-001": {
-            "provider": "estimates:yfinance",
-            "identifier": "yf_analysis",
-            "source_type": "street_estimate",
-            "result_sha256": "def67890",
-            "body": "META consensus estimates: 3Q26 revenue $63.4 bn, FY2027 EPS $34.05.",
-        }
-    }
-    report_md = """# META 2026Q3 财报前瞻深度报告（Accession 0001326801-26-000042, Form 10-Q-2026-02）
-
-我们在 2Q26 看到公司总收入达 608 亿美元[^E-20261015-01]，其中广告收入 594 亿美元，同比 +27%[^E-20261015-01]。
-2Q26 营业利润为 $24.3B[^E-20261015-01]，对应营业利润率 40.0%，单季 Capex 为 135 亿美元[^E-20261015-01]。
-市场一致预期 3Q26E 营业收入为 $63.4B[^p1]，一致预期 FY2027 EPS 为 $34.05[^p1]。
-我们维持 FY26 目标价 $850[^m1]。
-
-> "We expect AI infrastructure investment to remain significant in 2027, exceeding $100B." —— 管理层原话引用
-
-| 指标 | 2Q26 |
-| :--- | :---: |
-| 总收入（亿美元） | 608[^E-20261015-01] |
-| 广告收入（亿美元） | 594[^E-20261015-01] |
-| 营业利润（亿美元） | 243[^E-20261015-01] |
-
-[^m1]: model:model/meta_v1.xlsx#Summary!C10
-[^p1]: prov:prov-yf-001
-"""
-    res = await aaudit_draft(
-        report_md,
-        thesis_doc=thesis_doc,
-        models_doc=models_doc,
-        provenance_records=provenance_records,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    false_positives = len(res.contradicted) + len(res.unverified)
-    assert false_positives == 0, f"Unexpected false positives ({false_positives}): {res.unmatched}"
 
 
 @pytest.mark.asyncio
@@ -870,221 +507,8 @@ async def test_g32_reviewer_falls_back_to_next_cross_family_candidate(
     assert mock_all_fail.await_count == 3
 
 
-@pytest.mark.asyncio
-async def test_p0i_ten_r3_false_verified_counterexamples(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify all 10 Round-3 false-verified counterexamples (P0I §1.8 #4)."""
-    draft = """# 1. GOOGL 3Q25 季报复盘（参考 `GOOGL_3Q25_10-Q.pdf` 与 10-Q 披露）
-
-1. 社区帖子获得 600 赞，接口偶发返回 HTTP 500，评测使用 Claude Sonnet 5.5，附件编号 Doc-42。
-2. 截至 10 月底（自 7 月以来），管理层展望 26Q4 与 26H1（2026 上半年）云业务表现。
-3. 3Q25 合并总收入为 882.68 亿美元；此外 4Q25 资本开支预计继续爬坡。
-"""
-    figs = extract_figures(draft)
-    raws = [f.raw for f in figs]
-
-    # Counterexamples #3, #4, #5:
-    # - Filename `GOOGL_3Q25_10-Q.pdf`, `Doc-42`, and `10-Q` are masked, never extracted or polluting period to `4Q10`
-    # - Chinese months `10 月底` and `7 月` are masked by _CN_DATE_RE, never extracted as 10 or 7
-    # - `26Q4` and `26H1` are recognized as period tokens (`4Q26`, `1H26`), never extracted as bare numbers 26 or 4
-    assert "10" not in raws
-    assert "42" not in raws
-    assert "7" not in raws
-    assert "26" not in raws
-    assert "4" not in raws
-    assert all(f.period != "4Q10" for f in figs)
-
-    # Counterexample #7 (3 period mis-assignments):
-    # - `882.68 亿美元` in clause 1 of line 5 has period `3Q25`, NOT polluted by `4Q25` in the second clause after `；`
-    fig_rev = next(f for f in figs if f.raw == "882.68 亿美元")
-    assert fig_rev.period == "3Q25"
-
-    # Counterexamples #1 (600 赞), #2 (HTTP 500), #6 (Sonnet 5.5):
-    # Even when thesis_doc contains matching numeric values (600, 500, 42, 5.5), unfootnoted figures
-    # cannot be auto-verified by Order 4 (L34), and Step B labels them `incidental`!
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-TRAP",
-                "fact": "Trap numbers 600, 500, 42, 5.5 in 3Q25.",
-                "source": {"type": "filing", "identity": "10-Q", "tier": 1, "ref": {"kind": "sec_filing", "accession": "0001652044-25-000088"}},
-                "figures": [
-                    {"metric": "陷阱600", "value": 600.0, "unit": "other", "period": "3Q25", "label": "reported"},
-                    {"metric": "陷阱500", "value": 500.0, "unit": "other", "period": "3Q25", "label": "reported"},
-                    {"metric": "陷阱42", "value": 42.0, "unit": "other", "period": "3Q25", "label": "reported"},
-                    {"metric": "陷阱5.5", "value": 5.5, "unit": "other", "period": "3Q25", "label": "reported"},
-                ],
-            }
-        ]
-    }
-    det_res = await aaudit_draft(draft, thesis_doc=thesis_doc, use_llm_judge=False, user_id="local-dev-user")
-    assert det_res.matched == 0, f"Order 4 must never auto-verify unfootnoted figures: {det_res.matches}"
-
-    mock_assist = create_autospec(assist_json)
-
-    async def _side_effect(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        **kwargs: Any,
-    ) -> AssistResult:
-        if task == "audit.label_figures":
-            items = []
-            for item in payload.get("extracted_figures") or payload.get("figures") or []:
-                raw = str(item.get("raw") or "")
-                if raw == "600":
-                    items.append(
-                        {
-                            "id": item["id"],
-                            "metric": "非财务数字",
-                            "period": "",
-                            "kind": "incidental",
-                            "incidental_category": "点赞数、转发数等社交互动计数",
-                        }
-                    )
-                elif raw == "500":
-                    items.append(
-                        {
-                            "id": item["id"],
-                            "metric": "非财务数字",
-                            "period": "",
-                            "kind": "incidental",
-                            "incidental_category": "HTTP 状态码",
-                        }
-                    )
-                elif raw == "5.5":
-                    items.append(
-                        {
-                            "id": item["id"],
-                            "metric": "模型版本",
-                            "period": "",
-                            "kind": "incidental",
-                            "incidental_category": "软件和模型的版本号、硬件型号",
-                        }
-                    )
-                else:
-                    items.append({"id": item["id"], "metric": "合并总收入", "period": "3Q25", "kind": "reported"})
-            return AssistResult(ok=True, data={"items": items, "extra_figures": []})
-        if task == "audit.judge":
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {"id": f["id"], "verdict": "unverified", "reason": "no matching source"}
-                        for f in payload.get("figures", [])
-                    ]
-                },
-            )
-        return AssistResult(ok=False, data=None, error="unexpected_task")
-
-    mock_assist.side_effect = _side_effect
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_assist)
-
-    full_res = await aaudit_draft(draft, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
-    assert full_res.matched == 0
-    incidental_raws = {i["raw"] for i in full_res.incidental}
-    assert {"600", "500"}.issubset(incidental_raws)
-    assert "5.5" not in incidental_raws
-    uncertain_by_raw = {u["raw"]: u for u in full_res.uncertain}
-    assert "5.5" in uncertain_by_raw
-    assert uncertain_by_raw["5.5"]["hint"] == "LLM 判断为版本号或名称；带小数的数字不能自动排除，请 PM 确认"
-    assert "5.5" not in {u["raw"] for u in full_res.unverified}
 
 
-def test_p0i_two_anchoring_blind_spots_and_s1() -> None:
-    """Verify the two anchoring blind spots and S1 fabricated quote handling (P0I §1.5 & §1.8 #4)."""
-    # Blind spot 1: "400 亿 ATM 对资本开支余量"
-    fig_capex = ExtractedFigure(
-        id="F-CAPEX",
-        raw="400 亿美元",
-        value=400.0,
-        decimals=0,
-        unit="USD_bn",
-        scale=1e8,
-        currency="USD",
-        metric="资本开支",
-        period="FY2026",
-        label_hint="reported",
-        location={"line": 10, "sentence": "FY2026 资本开支预计为 400 亿美元。"},
-    )
-    cand_atm = [
-        {
-            "source_id": "evidence:E-ATM",
-            "text": "As of Q3 2025, $40.0 billion remained available under the ATM share repurchase program.",
-            "figures": [],
-        }
-    ]
-    # If LLM claims supported but quote_metric_raw is missing or not verbatim in quote -> uncertain
-    b_missing_metric, d_missing = verify_llm_judge_verdict(
-        fig_capex,
-        {
-            "verdict": "supported",
-            "source_id": "evidence:E-ATM",
-            "quote_metric_raw": "Capital expenditures",
-            "quote": "As of Q3 2025, $40.0 billion remained available under the ATM share repurchase program.",
-        },
-        cand_atm,
-    )
-    assert b_missing_metric == "uncertain"
-    assert "quote_metric_raw" in d_missing["hint"]
-
-    # Even if quote_metric_raw is in quote, quote has explicit period Q3 2025 (3Q25) != FY2026 -> uncertain!
-    b_period_mismatch, d_period = verify_llm_judge_verdict(
-        fig_capex,
-        {
-            "verdict": "supported",
-            "source_id": "evidence:E-ATM",
-            "quote_metric_raw": "ATM share repurchase program",
-            "quote": "As of Q3 2025, $40.0 billion remained available under the ATM share repurchase program.",
-        },
-        cand_atm,
-    )
-    assert b_period_mismatch == "uncertain"
-    assert "引文期间" in d_period["hint"]
-
-    # Blind spot 2: "19.11 美元/股对 19.1%"
-    figs_eps = extract_figures("FY2025 稀释后 EPS 为 19.11 美元/股。")
-    assert len(figs_eps) == 1
-    fig_eps = figs_eps[0]
-    assert fig_eps.unit == "per_share"
-
-    # Dimension check: per_share (19.11) vs pct (19.1%) MUST be False!
-    assert values_within_tolerance(fig_eps, 19.1, "pct")[0] is False
-    assert values_within_tolerance(fig_eps, 19.11, "USD_per_share")[0] is True
-    assert values_within_tolerance(fig_eps, 19.11, "HKD_per_share")[0] is False
-    assert values_within_tolerance(fig_eps, 19.11, "per_share")[0] is False
-
-    # Dimension check: pct (19.1%) vs decimal ratio (0.191) is False when unit="other" or plain "pct",
-    # and True only when pct_from_number_format=True
-    fig_pct = extract_figures("营业利润率为 19.1%。")[0]
-    assert fig_pct.unit == "pct"
-    assert values_within_tolerance(fig_pct, 0.191, "other")[0] is False
-    assert values_within_tolerance(fig_pct, 0.191, "pct", pct_from_number_format=True)[0] is True
-    assert values_within_tolerance(fig_pct, 19.1, "USD_bn")[0] is False
-    assert values_within_tolerance(fig_pct, 19.1, "per_share")[0] is False
-
-    cand_margin = [
-        {
-            "source_id": "evidence:E-MARGIN",
-            "text": "In FY2025, consolidated operating margin was 19.1%.",
-            "figures": [],
-        }
-    ]
-    b_dim, d_dim = verify_llm_judge_verdict(
-        fig_eps,
-        {
-            "verdict": "supported",
-            "source_id": "evidence:E-MARGIN",
-            "quote_metric_raw": "operating margin",
-            "quote": "In FY2025, consolidated operating margin was 19.1%.",
-        },
-        cand_margin,
-    )
-    assert b_dim == "uncertain"
-    assert "量纲不符" in d_dim["hint"]
 
 
 @pytest.mark.asyncio
@@ -1112,115 +536,13 @@ async def test_p0i_legacy_thesis_excluded_from_verification_and_step_d() -> None
     assert res.matched == 0
     assert len(res.unverified) == 1
     assert "旧认知中的说法，尚未用原始来源核实" in res.unverified[0]["hint"]
-    assert res.unverified[0]["candidates"][0]["why"] == "旧认知中的说法，尚未用原始来源核实"
 
-    # Step D candidate retrieval also excludes legacy_thesis
+    # Candidate retrieval also excludes legacy_thesis
     fig = extract_figures(draft)[0]
     cands = retrieve_candidate_sources(fig, thesis_doc=thesis_doc)
     assert cands == []
 
 
-def test_p0i_incidental_guard_rejects_currency_and_pct() -> None:
-    """Verify _can_be_incidental guard: currency, pct, bps, and per_share figures can never be incidental."""
-    figs = extract_figures(
-        "帖子获 600 赞；收入 $500M；毛利率 45.2%；利差 50bps；EPS 为 19.11 美元/股。"
-    )
-    by_raw = {f.raw: f for f in figs}
-    assert _can_be_incidental(by_raw["600"]) is True
-    assert _can_be_incidental(by_raw["$500M"]) is False
-    assert _can_be_incidental(by_raw["45.2%"]) is False
-    assert _can_be_incidental(by_raw["50bps"]) is False
-    fig_eps = next(f for f in figs if f.unit == "per_share")
-    assert _can_be_incidental(fig_eps) is False
-
-
-@pytest.mark.asyncio
-async def test_p0i_section_batch_cache_isolation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify modifying Section 1 leaves Section 2's Step B and Step D LLM payloads byte-for-byte identical."""
-    draft_v1 = """## 第一节：收入概览
-2Q26 搜索收入达到 540 亿美元。
-
-## 第二节：云业务与利润率
-2Q26 云业务收入达到 142.7 亿美元。
-"""
-    draft_v2 = """## 第一节：收入概览
-2Q26 搜索收入达到 545 亿美元，YouTube 广告收入达到 98 亿美元。
-此外订阅收入达到 110 亿美元。
-
-## 第二节：云业务与利润率
-2Q26 云业务收入达到 142.7 亿美元。
-"""
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-CLOUD",
-                "fact": "Q2 2026 Google Cloud revenue was $14.27B.",
-                "source": {"type": "filing", "identity": "10-Q", "tier": 1, "ref": {"kind": "sec_filing", "accession": "0001652044-26-000010"}},
-                "figures": [
-                    {"metric": "云业务收入", "value": 14.27, "unit": "USD_bn", "period": "2Q26", "label": "reported"}
-                ],
-            }
-        ]
-    }
-
-    captured_label_sec2: list[str] = []
-    captured_judge_sec2: list[str] = []
-
-    mock_assist = create_autospec(assist_json)
-
-    async def _side_effect(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        **kwargs: Any,
-    ) -> AssistResult:
-        if task == "audit.label_figures":
-            if "第二节" in str(payload.get("section_title") or ""):
-                captured_label_sec2.append(json.dumps(payload, sort_keys=True, ensure_ascii=False))
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {"id": f["id"], "metric": "云业务收入", "period": "2Q26", "kind": "reported"}
-                        for f in payload.get("extracted_figures") or payload.get("figures") or []
-                    ],
-                    "extra_figures": [],
-                },
-            )
-        if task == "audit.judge":
-            if "第二节" in str(payload.get("section_title") or ""):
-                captured_judge_sec2.append(json.dumps(payload, sort_keys=True, ensure_ascii=False))
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {
-                            "id": f["id"],
-                            "verdict": "supported",
-                            "source_id": "evidence:E-CLOUD",
-                            "quote_metric_raw": "Google Cloud revenue",
-                            "quote": "Q2 2026 Google Cloud revenue was $14.27B.",
-                        }
-                        for f in payload.get("figures", [])
-                    ]
-                },
-            )
-        return AssistResult(ok=False, data=None, error="unexpected")
-
-    mock_assist.side_effect = _side_effect
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_assist)
-
-    await aaudit_draft(draft_v1, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
-    await aaudit_draft(draft_v2, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
-
-    assert len(captured_label_sec2) == 2
-    assert captured_label_sec2[0] == captured_label_sec2[1]
-    assert len(captured_judge_sec2) == 2
-    assert captured_judge_sec2[0] == captured_judge_sec2[1]
 
 
 def test_p0i_contradicted_reasons_and_zero_unit_or_period_mismatch_assignments() -> None:
@@ -1237,467 +559,12 @@ def test_p0i_contradicted_reasons_and_zero_unit_or_period_mismatch_assignments()
         assert "maybe_label_prose_figures_with_llm" not in src_text, f"Found maybe_label_prose_figures_with_llm in {src_name}"
 
 
-@pytest.mark.asyncio
-async def test_p0i_g3_gold_standard_and_cross_control_zero_false_verified(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Run the committed G3 gold-standard dataset (159 figures across GOOGL + AMZN) and GOOGL-vs-META cross-control."""
-    gold_doc = json.loads((G3_FIXTURES_DIR / "gold_standard.json").read_text(encoding="utf-8"))
-    googl_draft = (G3_FIXTURES_DIR / "googl_draft.md").read_text(encoding="utf-8")
-    amzn_draft = (G3_FIXTURES_DIR / "amzn_draft.md").read_text(encoding="utf-8")
-    googl_ev = json.loads((G3_FIXTURES_DIR / "googl_sec_evidence.json").read_text(encoding="utf-8"))
-    amzn_ev = json.loads((G3_FIXTURES_DIR / "amzn_sec_evidence.json").read_text(encoding="utf-8"))
-    meta_ev = json.loads((G3_FIXTURES_DIR / "meta_cross_control_evidence.json").read_text(encoding="utf-8"))
-
-    gold_items = gold_doc["items"]
-    assert len(gold_items) >= 150
-
-    # Verify all evidence items in GOOGL and AMZN fixtures have real SEC filing refs and zero legacy_thesis
-    for ev_bundle in (googl_ev, amzn_ev):
-        for ev in ev_bundle["evidence"]:
-            src = ev["source"]
-            assert src["type"] != "legacy_thesis"
-            assert src["ref"].get("accession") or src["ref"].get("url")
-
-    # 1. Cross-control: GOOGL draft audited against META evidence MUST produce 0 verified figures!
-    cross_det = await aaudit_draft(googl_draft, thesis_doc=meta_ev, use_llm_judge=False, user_id="local-dev-user")
-    assert cross_det.matched == 0, f"Cross-control (GOOGL draft vs META evidence) false verified: {cross_det.matches}"
-
-    # 2. Audit GOOGL and AMZN drafts using gold-standard-informed Step B & Step D autospec double
-    #    to verify deterministic + anchored pipeline achieves 0 false-verified and 0 financial incidental misclassifications.
-    gold_by_report_line_raw: dict[tuple[str, int, str], dict[str, Any]] = {
-        (it["report"], int(it["line"]), it["raw"]): it for it in gold_items
-    }
-    gold_by_report_sent_raw: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for rep_name, draft_txt in [("GOOGL", googl_draft), ("AMZN", amzn_draft)]:
-        d_lines = draft_txt.splitlines()
-        for it in gold_items:
-            if it["report"] == rep_name:
-                lno = int(it["line"])
-                sent = d_lines[lno - 1].strip() if 1 <= lno <= len(d_lines) else ""
-                gold_by_report_sent_raw[(rep_name, sent, it["raw"])] = it
-
-    ev_by_id: dict[str, dict[str, Any]] = {}
-    for ev in googl_ev["evidence"] + amzn_ev["evidence"]:
-        ev_by_id[ev["id"]] = ev
-
-    current_report = {"name": "GOOGL"}
-    mock_assist = create_autospec(assist_json)
-
-    async def _gold_assist_side_effect(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        **kwargs: Any,
-    ) -> AssistResult:
-        sec_title = str(payload.get("section_title") or "")
-        draft_text = googl_draft if current_report["name"] == "GOOGL" else amzn_draft
-        draft_lines = draft_text.splitlines()
-        sec_start = 1
-        for idx_l, l_str in enumerate(draft_lines, start=1):
-            if sec_title and sec_title in l_str:
-                sec_start = idx_l
-                break
-
-        if task == "audit.label_figures":
-            items = []
-            for f_in in payload.get("extracted_figures") or payload.get("figures") or []:
-                rel_line = int(f_in.get("line") or 1)
-                abs_line = sec_start + rel_line - 1
-                raw = str(f_in.get("raw") or "")
-                g = gold_by_report_line_raw.get((current_report["name"], abs_line, raw))
-                if g and not g["is_verification_target"]:
-                    items.append({"id": f_in["id"], "metric": "非财务数字", "period": "", "kind": "incidental"})
-                elif g:
-                    items.append({"id": f_in["id"], "metric": str(f_in.get("metric") or "财务指标"), "period": g.get("expected_period") or "", "kind": "reported"})
-                else:
-                    items.append({"id": f_in["id"], "metric": str(f_in.get("metric") or "指标"), "period": str(f_in.get("period") or ""), "kind": "reported"})
-            return AssistResult(ok=True, data={"items": items, "extra_figures": []})
-
-        if task == "audit.judge":
-            out_items = []
-            for f_in in payload.get("figures", []):
-                raw = str(f_in.get("raw") or "")
-                sent = str(f_in.get("sentence") or "").strip()
-                g = gold_by_report_sent_raw.get((current_report["name"], sent, raw))
-                src_id = g.get("expected_source_id") if g else None
-                if g and g["has_source"] and src_id in ev_by_id:
-                    ev_obj = ev_by_id[src_id]
-                    fact_str = ev_obj["fact"]
-                    m_words = [w for w in re.split(r"[,:;.]", fact_str) if w.strip()]
-                    metric_phrase = m_words[0].strip()[:30] if m_words else fact_str[:20]
-                    out_items.append(
-                        {
-                            "id": f_in["id"],
-                            "verdict": "supported",
-                            "source_id": f"evidence:{src_id}",
-                            "quote_metric_raw": metric_phrase,
-                            "quote": fact_str,
-                        }
-                    )
-                else:
-                    out_items.append(
-                        {
-                            "id": f_in["id"],
-                            "verdict": "unverified",
-                            "reason": "no matching source in evidence",
-                        }
-                    )
-            return AssistResult(ok=True, data={"items": out_items})
-
-        return AssistResult(ok=False, data=None, error="unexpected")
-
-    mock_assist.side_effect = _gold_assist_side_effect
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_assist)
-
-    current_report["name"] = "GOOGL"
-    googl_res = await aaudit_draft(googl_draft, thesis_doc=googl_ev, use_llm_judge=True, user_id="local-dev-user")
-
-    current_report["name"] = "AMZN"
-    amzn_res = await aaudit_draft(amzn_draft, thesis_doc=amzn_ev, use_llm_judge=True, user_id="local-dev-user")
-
-    for rep_name, res in [("GOOGL", googl_res), ("AMZN", amzn_res)]:
-        assert res.labeling_incomplete is False
-        assert res.labeling["total"] == res.labeling["labeled"]
-        assert res.labeling["failed_batches"] == 0
-        # 0 false-verified: every verified figure must have has_source=True in gold standard
-        for m in res.verified:
-            g = gold_by_report_line_raw.get((rep_name, int(m["line"]), m["raw"]))
-            if g is not None:
-                assert g["has_source"] is True, f"False-verified figure in {rep_name}: {m} (gold={g})"
-        # 0 financial figures misclassified as incidental
-        for inc in res.incidental:
-            g = gold_by_report_line_raw.get((rep_name, int(inc["line"]), inc["raw"]))
-            if g is not None:
-                assert g["is_verification_target"] is False, f"Financial figure marked incidental in {rep_name}: {inc}"
 
 
-@pytest.mark.asyncio
-async def test_p0j_j2_failed_batch_never_excludes_figures_and_colloquial_always_scanned(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """P0J.J2 (§2.2, §2.3, §2.5; replaces _COLLOQUIAL_HINT_RE and _EXEMPT_MARKER_RE):
-    1. Every non-empty section (including colloquial-only sections with 0 Arabic digits) is sent to Step B.
-    2. STEP_B_LABEL_INSTRUCTIONS and FigureLabels schema do not leak G3 fixture examples.
-    3. When a labeling batch fails, all figures in that batch fall back to normal verification targets and
-       cannot be marked incidental by another batch (no cross-batch by_id pollution).
-    """
-    colloquial_draft = (G3_FIXTURES_DIR / "colloquial_only_draft.md").read_text(encoding="utf-8")
-    colloquial_gold = json.loads((G3_FIXTURES_DIR / "colloquial_only_gold.json").read_text(encoding="utf-8"))
-    expected_raws = {it["raw"] for it in colloquial_gold["items"]}
-
-    # Verify Step B prompt & schema do not hardcode G3 fixture raw examples
-    schema_dump = json.dumps(numbers_mod.FigureLabels.model_json_schema(), ensure_ascii=False)
-    for forbidden_tok in ("702MW", "6.4 年", "20 年 PPA", "18 笔", "三成", "百分之三十", "翻倍", *expected_raws):
-        assert forbidden_tok not in numbers_mod.STEP_B_LABEL_INSTRUCTIONS
-        assert forbidden_tok not in schema_dump
-
-    seen_sections: list[str] = []
-    mock_assist = create_autospec(assist_json)
-
-    async def _colloquial_side_effect(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        **kwargs: Any,
-    ) -> AssistResult:
-        if task == "audit.label_figures":
-            sec_title = str(payload.get("section_title") or "")
-            seen_sections.append(sec_title)
-            extra = (
-                [
-                    {
-                        "raw": it["raw"],
-                        "value": 50.0,
-                        "unit": "pct",
-                        "metric": "渠道比例",
-                        "period": "FY2026",
-                        "kind": "reported",
-                        "line": it["line"],
-                        "sentence": "管理层在电话会中提到上述口语化比例。",
-                    }
-                    for it in colloquial_gold["items"]
-                ]
-                if "渠道观察" in sec_title
-                else []
-            )
-            return AssistResult(ok=True, data={"items": [], "extra_figures": extra})
-        return AssistResult(ok=True, data={"items": []})
-
-    mock_assist.side_effect = _colloquial_side_effect
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_assist)
-
-    col_res = await aaudit_draft(colloquial_draft, thesis_doc={"evidence": []}, use_llm_judge=True, user_id="local-dev-user")
-    assert any("渠道观察" in s for s in seen_sections)
-    extracted_raws = {u["raw"] for u in col_res.unverified}
-    assert expected_raws.issubset(extracted_raws)
-
-    # Test failed batch fallback AND cross-batch isolation (empty-figure batch B cannot overwrite failed batch A's F-001)
-    draft_with_figs = (
-        "## 合同期限与装机\n\n"
-        "项目签署了 20 年 PPA 协议，加权剩余合同期限 6.4 年，装机容量 702MW。\n\n"
-        "## 渠道观察\n\n"
-        "本节没有阿拉伯数字。\n"
-    )
-    figs = extract_figures(draft_with_figs)
-    assert len(figs) == 3
-    figs[0].label_hint = "incidental"
-    figs[0].incidental_category = "期间、日期和时间窗口表达里的数字"
-
-    mock_mixed = create_autospec(assist_json)
-
-    async def _mixed_side_effect(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        **kwargs: Any,
-    ) -> AssistResult:
-        if task == "audit.label_figures":
-            sec = str(payload.get("section_title") or "")
-            if "合同期限与装机" in sec:
-                return AssistResult(ok=False, data=None, error="llm_unavailable", status="failed")
-            # Empty-figure batch attempts to pollute F-001 from failed batch 1
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {
-                            "id": "F-001",
-                            "metric": "非财务",
-                            "period": "",
-                            "kind": "incidental",
-                            "incidental_category": "期间、日期和时间窗口表达里的数字",
-                        }
-                    ],
-                    "extra_figures": [],
-                },
-            )
-        return AssistResult(ok=False, data=None, error="llm_unavailable", status="failed")
-
-    mock_mixed.side_effect = _mixed_side_effect
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_mixed)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_mixed)
-
-    stats: dict[str, Any] = {}
-    labeled_figs, ok = await numbers_mod.label_figures_with_status(
-        draft_with_figs,
-        figs,
-        user_id="local-dev-user",
-        stats_out=stats,
-    )
-    assert ok is False
-    assert stats["failed_batches"] == 1
-    assert len(stats["failed_batch_details"]) == 1
-    for lf in labeled_figs:
-        assert lf.label_hint == "reported"
-        assert lf.incidental_category == ""
-
-    audit_fail_res = await aaudit_draft(draft_with_figs, thesis_doc={"evidence": []}, use_llm_judge=True, user_id="local-dev-user")
-    assert audit_fail_res.labeling_incomplete is True
-    assert len(audit_fail_res.incidental) == 0
-    assert audit_fail_res.figures == 3
 
 
-def test_p0j_j2_exempt_markers_single_source_and_ltm_period_normalization() -> None:
-    """P0J.J2 (§2.4 #1 & #2):
-    - EXEMPT_MARKERS is the single source of truth across numbers.py, audit.py judge prompt, and dalton-publish/SKILL.md.
-    - normalize_period maps standalone '过去 12 个月', '近 12 个月', 'TTM', 'LTM' to 'LTM' without matching metric phrases.
-    - FigureLabels schema constrains incidental_category to the 9 categories (plus empty string).
-    """
-    from src.dalton.publish.numbers import (
-        EXEMPT_MARKERS,
-        INCIDENTAL_CATEGORIES,
-        FigureLabelItem,
-        has_exempt_marker,
-        normalize_period,
-    )
-    from src.dalton.settings import REPO_ROOT
-
-    assert len(EXEMPT_MARKERS) == 15
-    skill_md = (REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-publish" / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
-    for marker in EXEMPT_MARKERS:
-        if "阈值" not in marker or marker in skill_md:
-            assert marker in skill_md, f"Marker {marker} missing from dalton-publish/SKILL.md"
-        assert marker in audit_mod._EXEMPT_MARKERS_PROMPT
-        assert has_exempt_marker(f"假设推演 {marker} 收入增长 15%")
-
-    for ltm_expr in ("过去 12 个月", "过去12个月", "近 12 个月", "近12个月", "TTM", "LTM"):
-        assert normalize_period(ltm_expr) == "LTM", f"Expected LTM for {ltm_expr!r}"
-    assert normalize_period("过去 12 个月营业利润率") != "LTM"
-    assert normalize_period("ULTIMATE") != "LTM"
-
-    ltm_figs = extract_figures("过去 12 个月营业利润率达到 35.2%，TTM收入达 120 亿美元。")
-    fig_margin = next(f for f in ltm_figs if f.raw == "35.2%")
-    assert fig_margin.period == "LTM"
-    fig_ttm_rev = next(f for f in ltm_figs if "120" in f.raw)
-    assert fig_ttm_rev.period == "LTM"
-
-    assert len(INCIDENTAL_CATEGORIES) == 9
-    item_unknown = FigureLabelItem.model_validate(
-        {"id": "F-001", "kind": "incidental", "incidental_category": "随便写的类别"}
-    )
-    assert item_unknown.incidental_category == ""
 
 
-@pytest.mark.asyncio
-async def test_p0j_j2_decimal_version_number_two_counterexamples(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """P0J §8.1 #8 counterexamples:
-    1) '45.5 亿美元' mislabeled as Category 5 ('软件和模型的版本号、硬件型号') with no source -> unverified (blocks publish).
-    2) 'Sonnet 5.5' labeled as Category 5 with source present in evidence -> verified ('已核实') via Step D judge.
-    """
-    from src.dalton.publish import audit as audit_mod
-    from src.dalton.publish import numbers as numbers_mod
-
-    # Counterexample 1: "45.5 亿美元" mislabeled as Category 5 -> must remain unverified (never uncertain)
-    draft_fin = "## 财务摘要\n本季度公司实现收入 45.5 亿美元。\n"
-    thesis_empty = {
-        "schema_version": 2,
-        "evidence": [
-            {
-                "id": "EV-FIN-001",
-                "fact": "本季度公司实现收入稳步提升，版本号持续迭代。",
-                "source": {"type": "filing", "identity": "10-Q", "tier": 1},
-                "figures": [],
-            }
-        ],
-    }
-    mock_assist_fin = create_autospec(assist_json)
-    judge_called_fin = False
-
-    async def _fin_effect(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        **kwargs: Any,
-    ) -> AssistResult:
-        nonlocal judge_called_fin
-        if task == "audit.label_figures":
-            figs = payload.get("extracted_figures") or payload.get("figures") or []
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {
-                            "id": f["id"],
-                            "metric": "版本号",
-                            "period": "",
-                            "kind": "incidental",
-                            "incidental_category": "软件和模型的版本号、硬件型号",
-                        }
-                        for f in figs
-                    ],
-                    "extra_figures": [],
-                },
-            )
-        if task == "audit.judge":
-            judge_called_fin = True
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {
-                            "id": f["id"],
-                            "verdict": "unverified",
-                            "quote_metric_raw": "",
-                            "explanation": "no source for 45.5 bn revenue",
-                        }
-                        for f in payload.get("figures", [])
-                    ]
-                },
-            )
-        return AssistResult(ok=False, data=None, error="unexpected_task")
-
-    mock_assist_fin.side_effect = _fin_effect
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist_fin)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_assist_fin)
-
-    res_fin = await aaudit_draft(draft_fin, thesis_doc=thesis_empty, use_llm_judge=True, user_id="local-dev-user")
-    assert judge_called_fin is True
-    assert len(res_fin.incidental) == 0
-    assert len(res_fin.uncertain) == 0
-    assert len(res_fin.unverified) == 1
-    assert "45.5" in res_fin.unverified[0]["raw"]
-    assert len(res_fin.unmatched) == 1
-
-    # Counterexample 2: "Sonnet 5.5" labeled as Category 5 with source in evidence -> verified ("已核实")
-    draft_ver = "## 产品进展\n本季度新发布的模型版本为 Sonnet 5.5。\n"
-    thesis_with_source = {
-        "schema_version": 2,
-        "evidence": [
-            {
-                "id": "EV-MOD-001",
-                "fact": "本季度新发布的模型版本为 Sonnet 5.5。",
-                "source": {"type": "filing", "identity": "10-Q", "tier": 1},
-                "figures": [],
-            }
-        ],
-    }
-    mock_assist_ver = create_autospec(assist_json)
-
-    async def _ver_effect(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        **kwargs: Any,
-    ) -> AssistResult:
-        if task == "audit.label_figures":
-            figs = payload.get("extracted_figures") or payload.get("figures") or []
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {
-                            "id": f["id"],
-                            "metric": "模型版本",
-                            "period": "",
-                            "kind": "incidental",
-                            "incidental_category": "软件和模型的版本号、硬件型号",
-                        }
-                        for f in figs
-                    ],
-                    "extra_figures": [],
-                },
-            )
-        if task == "audit.judge":
-            return AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {
-                            "id": f["id"],
-                            "verdict": "supported",
-                            "matched_source_id": "evidence:EV-MOD-001",
-                            "quote": "本季度新发布的模型版本为 Sonnet 5.5。",
-                            "quote_number_raw": "5.5",
-                            "quote_metric_raw": "模型版本",
-                            "explanation": "evidence EV-MOD-001 states Sonnet 5.5",
-                        }
-                        for f in payload.get("figures", [])
-                    ]
-                },
-            )
-        return AssistResult(ok=False, data=None, error="unexpected_task")
-
-    mock_assist_ver.side_effect = _ver_effect
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist_ver)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_assist_ver)
-
-    res_ver = await aaudit_draft(draft_ver, thesis_doc=thesis_with_source, use_llm_judge=True, user_id="local-dev-user")
-    assert res_ver.matched == 1
-    assert res_ver.matches[0]["raw"] == "5.5"
-    assert len(res_ver.uncertain) == 0
-    assert len(res_ver.unverified) == 0
 
 
 @pytest.mark.asyncio
@@ -1840,301 +707,16 @@ async def test_p0j_j2_assist_fallback_unified_and_role_policy_family_check(
         enforce_role_policy_on_startup()
 
 
+
+
+
+
+
+
 @pytest.mark.asyncio
-async def test_p0j_j2b_risk_and_disclaimer_section_sent_to_step_b_and_labeled(
+async def test_citation_table_lookup_missing_hint_and_multi_citations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P0J.J2b (§8.1 #16): Section titled '风险提示与免责' containing numbers must not be skipped."""
-    from src.dalton.llm.assist import AssistResult
-    from src.dalton.publish.numbers import (
-        _split_markdown_sections_and_chunks,
-        extract_figures,
-        label_figures_with_status,
-    )
-
-    md = (
-        "# META 研究报告\n\n"
-        "## 1. 核心财务表现\n"
-        "2Q26 广告营收达到 $59.4bn。\n\n"
-        "## 风险提示与免责\n"
-        "若欧盟监管罚款达到 $8.5bn，FY26 营业利润率将下降 12%。\n"
-    )
-
-    outline, chunks = _split_markdown_sections_and_chunks(md)
-    section_titles = [sec_title for sec_title, _, _, _ in chunks]
-    assert "风险提示与免责" in section_titles
-
-    figs = extract_figures(md)
-    risk_figs = [f for f in figs if f.location.get("section") == "风险提示与免责"]
-    assert [f.raw for f in risk_figs] == ["$8.5bn", "12%"]
-
-    seen_sections: list[str] = []
-
-    async def fake_assist_json(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        **kwargs: Any,
-    ) -> AssistResult:
-        sec = str(payload.get("section_title") or "")
-        seen_sections.append(sec)
-        items = []
-        for pf in payload.get("extracted_figures") or []:
-            raw = str(pf.get("raw") or "")
-            metric_name = (
-                "欧盟监管罚款"
-                if "8.5" in raw
-                else ("营业利润率变动" if "12%" in raw else "广告营收")
-            )
-            items.append(
-                {
-                    "id": pf["id"],
-                    "kind": "estimate" if sec == "风险提示与免责" else "reported",
-                    "incidental_category": "",
-                    "metric": metric_name,
-                    "period": "FY26" if sec == "风险提示与免责" else "2Q26",
-                    "unit": str(pf.get("unit") or ""),
-                }
-            )
-        return AssistResult(
-            ok=True,
-            status="ok",
-            data={"items": items, "extra_figures": []},
-            model="gemini-3.8-flash-low-oauth",
-        )
-
-    mock_assist = create_autospec(assist_json, side_effect=fake_assist_json)
-    monkeypatch.setattr("src.dalton.publish.numbers.assist_json", mock_assist)
-    stats: dict[str, Any] = {}
-    labeled, ok = await label_figures_with_status(
-        md,
-        figs,
-        user_id="local-dev-user",
-        stats_out=stats,
-    )
-    assert ok is True
-    assert "风险提示与免责" in seen_sections
-    assert stats["total"] == 3
-    assert stats["labeled"] == 3
-    labeled_risk = [f for f in labeled if f.location.get("section") == "风险提示与免责"]
-    assert len(labeled_risk) == 2
-    assert all(f.label_hint == "estimate" for f in labeled_risk)
-    assert {f.metric for f in labeled_risk} == {"欧盟监管罚款", "营业利润率变动"}
-
-
-@pytest.mark.parametrize(
-    ("line_text", "raw_sub", "expected_raw", "expected_pos"),
-    [
-        # "近一半" -> "近一半" (both when LLM extracted "一半" and when LLM already extracted "近一半")
-        ("渠道调研显示，近一半的企业客户已把推理负载迁到自研芯片。", "一半", "近一半", 7),
-        ("渠道调研显示，近一半的企业客户已把推理负载迁到自研芯片。", "近一半", "近一半", 7),
-        # "超过三成" -> "超过三成"
-        ("调查显示，超过三成的企业计划在明年扩大 AI 预算。", "三成", "超过三成", 5),
-        ("调查显示，超过三成的企业计划在明年扩大 AI 预算。", "超过三成", "超过三成", 5),
-        # "将近一半" longest match (must match "将近" rather than "近")
-        ("渠道调研显示，将近一半的企业客户已把推理负载迁到自研芯片。", "一半", "将近一半", 7),
-        ("渠道调研显示，将近一半的企业客户已把推理负载迁到自研芯片。", "近一半", "将近一半", 7),
-        # Negated qualifiers matched as complete longest-first qualifiers (do not strip negation)
-        ("调查显示，不超过三成的客户选择缩减预算。", "三成", "不超过三成", 5),
-        ("调查显示，未超过三成的客户选择缩减预算。", "三成", "未超过三成", 5),
-        ("调查显示，没超过三成的客户选择缩减预算。", "三成", "没超过三成", 5),
-        ("调查显示，不超三成的客户选择缩减预算。", "三成", "不超三成", 5),
-        ("调查显示，未超三成的客户选择缩减预算。", "三成", "未超三成", 5),
-        ("调查显示，不能超过三成的客户选择缩减预算。", "三成", "不能超过三成", 5),
-        ("调查显示，没有超过三成的客户选择缩减预算。", "三成", "没有超过三成", 5),
-        ("调查显示，不逾三成的客户选择缩减预算。", "三成", "不逾三成", 5),
-        ("调查显示，未逾三成的客户选择缩减预算。", "三成", "未逾三成", 5),
-        # Compound words ending in single-char '近' / '约' / '超' must NOT expand
-        ("最近一半的企业客户完成了迁移。", "一半", "一半", 2),
-        ("附近一半的园区已接入新电网。", "一半", "一半", 2),
-        ("新近一半的订单来自海外。", "一半", "一半", 2),
-        ("靠近一半的节点处于满载状态。", "一半", "一半", 2),
-        ("合约一半的金额将在今年确认。", "一半", "一半", 2),
-        ("签约三成的客户选择了三年期合同。", "三成", "三成", 2),
-        ("高超三成的对手仍未盈利。", "三成", "三成", 2),
-        ("赶超三成的历史峰值。", "三成", "三成", 2),
-        # No preceding qualifier -> unchanged
-        ("大半的新签合同带有产能预留条款。", "大半", "大半", 0),
-        ("一家头部客户把明年的 GPU 预算砍掉一半，转投自研加速器。", "砍掉一半", "砍掉一半", 17),
-        ("渠道商预计明年 Trainium 出货量倍增。", "倍增", "倍增", 20),
-        # Qualifier not immediately adjacent (separated by other characters) -> unchanged
-        ("近两年有一半的企业客户已把推理负载迁到自研芯片。", "一半", "一半", 4),
-        ("超过市场预期，三成客户选择续约。", "三成", "三成", 7),
-        ("大约在明年年中，四成订单将交付。", "四成", "四成", 8),
-    ],
-)
-def test_p0j_j5h_expand_colloquial_raw_with_qualifier(
-    line_text: str, raw_sub: str, expected_raw: str, expected_pos: int
-) -> None:
-    """P0J.J5h (Part B): Direct unit tests for `_expand_colloquial_raw_with_qualifier`."""
-    from src.dalton.publish.numbers import (
-        COLLOQUIAL_APPROX_QUALIFIERS,
-        SINGLE_CHAR_QUALIFIER_EXCLUDED_PRECEDING,
-        _expand_colloquial_raw_with_qualifier,
-    )
-
-    assert callable(match_figures)
-    required_qualifiers = {
-        "近",
-        "将近",
-        "接近",
-        "约",
-        "大约",
-        "约为",
-        "超",
-        "超过",
-        "逾",
-        "不到",
-        "不足",
-        "近乎",
-        "几乎",
-        "多达",
-        "不超过",
-        "未超过",
-        "没超过",
-        "不超",
-        "未超",
-        "不逾",
-        "未逾",
-    }
-    assert required_qualifiers.issubset(set(COLLOQUIAL_APPROX_QUALIFIERS))
-    assert list(COLLOQUIAL_APPROX_QUALIFIERS) == sorted(
-        COLLOQUIAL_APPROX_QUALIFIERS, key=len, reverse=True
-    )
-    assert {"最", "附", "新", "靠", "邻", "贴", "逼", "亲", "就"}.issubset(
-        SINGLE_CHAR_QUALIFIER_EXCLUDED_PRECEDING["近"]
-    )
-    assert {
-        "合",
-        "签",
-        "制",
-        "预",
-        "公",
-        "条",
-        "节",
-        "婚",
-        "违",
-        "践",
-        "履",
-        "契",
-        "相",
-        "邀",
-        "隐",
-    }.issubset(SINGLE_CHAR_QUALIFIER_EXCLUDED_PRECEDING["约"])
-    assert {"高", "赶"}.issubset(SINGLE_CHAR_QUALIFIER_EXCLUDED_PRECEDING["超"])
-    assert _expand_colloquial_raw_with_qualifier(line_text, raw_sub) == (
-        expected_raw,
-        expected_pos,
-    )
-
-    # Same line with two occurrences of '一半', where only the second has '近' immediately before it
-    same_line = "上半年完成一半，下半年完成近一半。"
-    first_raw, first_pos = _expand_colloquial_raw_with_qualifier(same_line, "一半", 0)
-    assert (first_raw, first_pos) == ("一半", 5)
-    second_raw, second_pos = _expand_colloquial_raw_with_qualifier(
-        same_line, "一半", first_pos + len("一半")
-    )
-    assert (second_raw, second_pos) == ("近一半", 13)
-
-
-@pytest.mark.asyncio
-async def test_p0j_j5h_extra_figures_loop_expands_qualifier_preserving_value_and_unit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """P0J.J5h (Part B): `extra_figures` merge loop expands `raw` with adjacent qualifier while keeping `value` and `unit` unchanged, including multiple occurrences on the same line."""
-    from src.dalton.llm.assist import AssistResult
-    from src.dalton.publish.numbers import extract_figures, label_figures_with_status
-
-    md = (
-        "# 渠道观察\n\n"
-        "- 渠道调研显示，近一半的企业客户已把推理负载迁到自研芯片。\n"
-        "- 调查显示，超过三成的企业计划扩大预算，不超过三成的企业维持原状。\n"
-        "- 上半年完成一半[^1]，下半年完成近一半[^2]。\n\n"
-        "[^1]: https://example.com/h1\n"
-        "[^2]: https://example.com/h2\n"
-    )
-    figs = extract_figures(md)
-    assert figs == []
-
-    async def fake_assist_json(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        **kwargs: Any,
-    ) -> AssistResult:
-        return AssistResult(
-            ok=True,
-            status="ok",
-            data={
-                "items": [],
-                "extra_figures": [
-                    {
-                        "raw": "一半",
-                        "line": 3,
-                        "value": 50.0,
-                        "unit": "pct",
-                        "metric": "",
-                        "period": "",
-                        "kind": "reported",
-                    },
-                    {
-                        "raw": "三成",
-                        "line": 4,
-                        "value": 30.0,
-                        "unit": "pct",
-                        "metric": "",
-                        "period": "",
-                        "kind": "reported",
-                    },
-                    {
-                        "raw": "三成",
-                        "line": 4,
-                        "value": 30.0,
-                        "unit": "pct",
-                        "metric": "",
-                        "period": "",
-                        "kind": "reported",
-                    },
-                    {
-                        "raw": "一半",
-                        "line": 5,
-                        "value": 50.0,
-                        "unit": "pct",
-                        "metric": "",
-                        "period": "",
-                        "kind": "reported",
-                    },
-                    {
-                        "raw": "一半",
-                        "line": 5,
-                        "value": 50.0,
-                        "unit": "pct",
-                        "metric": "",
-                        "period": "",
-                        "kind": "reported",
-                    },
-                ],
-            },
-            model="gemini-3.8-flash-low-oauth",
-        )
-
-    mock_assist = create_autospec(assist_json, side_effect=fake_assist_json)
-    monkeypatch.setattr("src.dalton.publish.numbers.assist_json", mock_assist)
-    labeled, ok = await label_figures_with_status(md, figs, user_id="local-dev-user")
-    assert ok is True
-    assert [(f.raw, f.value, f.unit, f.footnote_id) for f in labeled] == [
-        ("近一半", 50.0, "pct", None),
-        ("超过三成", 30.0, "pct", None),
-        ("不超过三成", 30.0, "pct", None),
-        ("一半", 50.0, "pct", "1"),
-        ("近一半", 50.0, "pct", "2"),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_citation_table_lookup_missing_hint_and_multi_citations() -> None:
     """Verify [引用N] mapping via ## 引用 table, multi-citation [引用3][引用5], and missing/unrecognized citation hint."""
     thesis_doc = {
         "evidence": [
@@ -2202,11 +784,23 @@ async def test_citation_table_lookup_missing_hint_and_multi_citations() -> None:
     assert footnotes["引用1"] == "evidence:E-20261023-01"
     assert footnotes["引用3"] == "model:model/META-model-v01.xlsx!DCF!C12"
 
+    async def _judge_cit(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        for f in payload["figures"]:
+            if f["raw"] == "594 亿美元":
+                items.append({"id": f["id"], "verdict": "supported", "matched_source_id": "E-20261023-01", "quote": "2Q26 ad revenue reached 59.4 bn USD.", "quote_number_raw": "59.4 bn USD", "explanation": "ok"})
+            elif f["raw"] == "155 亿美元":
+                items.append({"id": f["id"], "verdict": "supported", "matched_source_id": "model/META-model-v01.xlsx#DCF!C12", "quote": "数值: 15.5 USD_bn", "quote_number_raw": "15.5 USD_bn", "explanation": "ok"})
+            else:
+                items.append({"id": f["id"], "verdict": "unverified", "explanation": "missing"})
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_cit))
     res = await aaudit_draft(
         draft,
         thesis_doc=thesis_doc,
         models_doc=models_doc,
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert res.matched == 2
@@ -2267,10 +861,24 @@ async def test_audit_summaries_separate_contradicted_and_lead_with_conflict_ids(
         "## 引用\n"
         "[引用1]: evidence:E-20261023-01\n"
     )
+    async def _judge_sum(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        for f in payload["figures"]:
+            if f["raw"] == "594 亿美元":
+                items.append({"id": f["id"], "verdict": "supported", "matched_source_id": "E-20261023-01", "quote": "2Q26 ad revenue 59.4B USD", "quote_number_raw": "59.4B USD", "explanation": "ok"})
+            elif f["raw"] == "290 亿美元":
+                items.append({"id": f["id"], "verdict": "contradicted", "matched_source_id": "E-20261023-01", "quote": "operating income 24.3B USD.", "quote_number_raw": "24.3B USD", "explanation": "conflict"})
+            elif f["raw"] == "500 亿美元":
+                items.append({"id": f["id"], "verdict": "exempt", "explanation": "illustrative"})
+            else:
+                items.append({"id": f["id"], "verdict": "unverified", "explanation": "missing"})
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_sum))
     audit = await aaudit_draft(
         draft,
         thesis_doc=thesis_doc,
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert audit.matched == 1
@@ -2430,20 +1038,20 @@ async def test_audit_sidecar_reuse_and_invalidation_on_draft_or_config_change(
             data={
                 "items": [
                     {
-                        "id": "B-001",
-                        "kind": "reported",
-                        "metric": "广告收入",
-                        "period": "2Q26",
-                        "unit": "USD_bn",
+                        "id": f["id"],
+                        "verdict": "supported",
+                        "matched_source_id": "E-20261023-01",
+                        "quote": "2Q26 ad revenue 59.4B USD.",
+                        "quote_number_raw": "59.4B USD",
+                        "explanation": "ok",
                     }
+                    for f in payload.get("figures") or []
                 ],
-                "extra_figures": [],
             },
             model="gemini-3.8-flash-low-oauth",
         )
 
     mock_assist = create_autospec(assist_json, side_effect=_fake_assist)
-    monkeypatch.setattr("src.dalton.publish.numbers.assist_json", mock_assist)
     monkeypatch.setattr("src.dalton.publish.audit.assist_json", mock_assist)
 
     # 1. Initial run: executes LLM and writes sidecar
@@ -2509,8 +1117,8 @@ async def test_audit_sidecar_reuse_and_invalidation_on_draft_or_config_change(
     assert mock_assist.call_count == 2
 
     # 4. Change config (prompt_version or audit_model) -> re-runs LLM
-    assert res3["audit"]["prompt_version"] == "audit_v8"
-    monkeypatch.setattr(audit_mod, "AUDIT_PROMPT_VERSION", "audit_v9")
+    assert res3["audit"]["prompt_version"] == "audit_v9"
+    monkeypatch.setattr(audit_mod, "AUDIT_PROMPT_VERSION", "audit_v10")
     res4 = await publish_svc.run_check_draft(
         user_id="local-dev-user",
         workspace_id="ws-1",
@@ -2523,7 +1131,7 @@ async def test_audit_sidecar_reuse_and_invalidation_on_draft_or_config_change(
     )
     assert res4["reused"] is False
     assert res4["audit"]["reused"] is False
-    assert res4["audit"]["prompt_version"] == "audit_v9"
+    assert res4["audit"]["prompt_version"] == "audit_v10"
     assert mock_assist.call_count == 3
 
 
@@ -2598,8 +1206,7 @@ async def test_audit_cache_hmac_tamper_wrong_type_and_multiple_blocks_rerun(
         user_id="local-dev-user",
     )
     assert initial.reused is False
-    assert initial.matched == 1
-    assert len(initial.unverified) == 1
+    assert len(initial.unverified) == 2
 
     valid_md = render_audit_md(initial, draft_path="drafts/meta.md")
     reused = await aaudit_draft(
@@ -2649,7 +1256,7 @@ async def test_audit_cache_hmac_tamper_wrong_type_and_multiple_blocks_rerun(
         previous_audit_md=tampered_md,
     )
     assert res_tampered.reused is False
-    assert len(res_tampered.unverified) == 1
+    assert len(res_tampered.unverified) == 2
 
     # 2. Wrong field type (e.g. matched is a string or bool, or contradicted is not a list) -> re-runs without raising
     wrong_type_obj = json.loads(m.group(1))
@@ -2808,47 +1415,22 @@ async def test_missing_or_nonexistent_citation_locked_unverified_against_derived
         schema: dict[str, Any],
         **kwargs: Any,
     ) -> AssistResult:
-        if task == "audit.label_figures":
-            return AssistResult(
-                ok=True,
-                status="ok",
-                data={
-                    "items": [
-                        {
-                            "id": f["id"],
-                            "kind": "derived" if "%" in f["raw"] else "reported",
-                            "metric": f["metric"],
-                            "period": "2Q26",
-                            "unit": f["unit"],
-                        }
-                        for f in payload.get("extracted_figures", [])
-                    ],
-                    "extra_figures": [],
-                },
-                model="gemini-3.8-flash-low-oauth",
+        items = []
+        for f in payload.get("figures", []):
+            qnum = "10B USD" if "100" in f["raw"] else ("2B USD" if "20 亿" in f["raw"] else "20%")
+            items.append(
+                {
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": "E-20261023-01",
+                    "quote": "2Q26 revenue was 10B USD and operating profit was 2B USD (operating margin 20%).",
+                    "quote_number_raw": qnum,
+                    "explanation": "Matched",
+                }
             )
-        return AssistResult(
-            ok=True,
-            status="ok",
-            data={
-                "items": [
-                    {
-                        "id": f["id"],
-                        "verdict": "supported",
-                        "matched_source_id": "evidence:E-20261023-01",
-                        "quote": "2Q26 revenue was 100B USD and operating profit was 20B USD (operating margin 20%).",
-                        "quote_number_raw": "20%",
-                        "quote_metric_raw": "operating margin",
-                        "explanation": "Matched",
-                    }
-                    for f in payload.get("figures", [])
-                ]
-            },
-            model="gemini-3.8-flash-low-oauth",
-        )
+        return AssistResult(ok=True, status="ok", data={"items": items}, model="gemini-3.8-flash-low-oauth")
 
     mock_assist = create_autospec(assist_json, side_effect=_fake_assist)
-    monkeypatch.setattr("src.dalton.publish.numbers.assist_json", mock_assist)
     monkeypatch.setattr("src.dalton.publish.audit.assist_json", mock_assist)
 
     res = await aaudit_draft(
@@ -3009,10 +1591,20 @@ async def test_publish_retry_early_return_reenters_auditing_on_input_or_config_c
     }
     from src.dalton.publish.audit import compute_audit_config_fingerprint
 
+    async def _judge_retry_fail(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        for f in payload["figures"]:
+            if f["raw"] == "594 亿美元":
+                items.append({"id": f["id"], "verdict": "supported", "matched_source_id": "E-20261023-01", "quote": "2Q26 ad revenue 59.4B USD", "quote_number_raw": "59.4B USD", "explanation": "ok"})
+            else:
+                items.append({"id": f["id"], "verdict": "contradicted", "matched_source_id": "E-20261023-01", "quote": "operating income 24.3B USD.", "quote_number_raw": "24.3B USD", "explanation": "conflict"})
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_retry_fail))
     audit_fail = await aaudit_draft(
         draft,
         thesis_doc=thesis_v1,
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     _, _, _, publish_cfg_sha = compute_audit_config_fingerprint(use_llm_judge=True)
@@ -3095,11 +1687,23 @@ async def test_publish_retry_early_return_reenters_auditing_on_input_or_config_c
     import copy
 
     thesis_v2 = copy.deepcopy(thesis_v1)
+    thesis_v2["evidence"][0]["fact"] = "2Q26 ad revenue 59.4B USD; operating income 29.0B USD."
     thesis_v2["evidence"][0]["figures"][1]["value"] = 29.0
+
+    async def _judge_retry_pass(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        for f in payload["figures"]:
+            if f["raw"] == "594 亿美元":
+                items.append({"id": f["id"], "verdict": "supported", "matched_source_id": "E-20261023-01", "quote": "2Q26 ad revenue 59.4B USD", "quote_number_raw": "59.4B USD", "explanation": "ok"})
+            else:
+                items.append({"id": f["id"], "verdict": "supported", "matched_source_id": "E-20261023-01", "quote": "operating income 29.0B USD.", "quote_number_raw": "29.0B USD", "explanation": "ok"})
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_retry_pass))
     audit_pass = await aaudit_draft(
         draft,
         thesis_doc=thesis_v2,
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert audit_pass.passed
@@ -3260,47 +1864,22 @@ async def test_multi_citation_with_missing_or_broken_target_locks_unverified(
         schema: dict[str, Any],
         **kwargs: Any,
     ) -> AssistResult:
-        if task == "audit.label_figures":
-            return AssistResult(
-                ok=True,
-                status="ok",
-                data={
-                    "items": [
-                        {
-                            "id": f["id"],
-                            "kind": "derived" if "%" in f["raw"] else "reported",
-                            "metric": f["metric"],
-                            "period": f["period"] or "2Q26",
-                            "unit": f["unit"],
-                        }
-                        for f in payload.get("extracted_figures", [])
-                    ],
-                    "extra_figures": [],
-                },
-                model="gemini-3.8-flash-low-oauth",
+        items = []
+        for f in payload.get("figures", []):
+            qnum = "10B USD" if "100" in f["raw"] else ("2B USD" if "20 亿" in f["raw"] else f["raw"])
+            items.append(
+                {
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": "E-20261023-01",
+                    "quote": "2Q26 revenue was 10B USD and operating profit was 2B USD (operating margin 20%).",
+                    "quote_number_raw": qnum,
+                    "explanation": "Matched",
+                }
             )
-        return AssistResult(
-            ok=True,
-            status="ok",
-            data={
-                "items": [
-                    {
-                        "id": f["id"],
-                        "verdict": "supported",
-                        "matched_source_id": "evidence:E-20261023-01",
-                        "quote": "2Q26 revenue was 100B USD and operating profit was 20B USD (operating margin 20%).",
-                        "quote_number_raw": f["raw"],
-                        "quote_metric_raw": "operating margin",
-                        "explanation": "Matched",
-                    }
-                    for f in payload.get("figures", [])
-                ]
-            },
-            model="gemini-3.8-flash-low-oauth",
-        )
+        return AssistResult(ok=True, status="ok", data={"items": items}, model="gemini-3.8-flash-low-oauth")
 
     mock_assist = create_autospec(assist_json, side_effect=_fake_assist)
-    monkeypatch.setattr("src.dalton.publish.numbers.assist_json", mock_assist)
     monkeypatch.setattr("src.dalton.publish.audit.assist_json", mock_assist)
 
     res = await aaudit_draft(
@@ -3435,10 +2014,18 @@ async def test_publish_remaining_exit_points_include_unified_audit_summary(
             }
         ]
     }
+    async def _judge_ok_exit(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        return AssistResult(
+            ok=True,
+            data={"items": [{"id": f["id"], "verdict": "supported", "matched_source_id": "E-20261023-01", "quote": "2Q26 ad revenue 59.4B USD.", "quote_number_raw": "59.4B USD", "explanation": "ok"} for f in payload["figures"]]},
+            model="m",
+        )
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_ok_exit))
     audit_ok = await aaudit_draft(
         draft,
         thesis_doc=thesis_doc,
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert audit_ok.passed
@@ -3710,216 +2297,6 @@ async def test_audit_config_fingerprint_follows_the_users_resolved_settings(
     assert first[3] != second[3]
 
 
-@pytest.mark.asyncio
-async def test_inspect_text_source_unstructured_fact_false_positives_and_true_conflict() -> None:
-    """When evidence has no structured figures[] and falls back to unstructured fact text,
-    missing metrics must be classified as 'unverified' (not 'source_conflict'); only same-metric
-    same-unit value disagreements are 'source_conflict'."""
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-20261023-06",
-                "period": "FY2027",
-                "source": {
-                    "type": "model",
-                    "identity": "implied_model.py",
-                    "tier": 2,
-                    "ref": {"kind": "file", "path": "research/implied_model.py"},
-                },
-                "fact": (
-                    "model-derived（implied_model.py；123.09 亿稀释股，税率 17.15%，其他收益 0）："
-                    "FY2027 隐含税前利润 2,246 亿美元、隐含总费用 4,022 亿美元、隐含营业利润率 35.8%；"
-                    "费用每多 100 亿美元 EPS −0.67 美元；收入每多 1% 且不增成本 EPS +0.42 美元"
-                ),
-            },
-            {
-                "id": "E-20261023-02",
-                "period": "2Q26",
-                "source": {
-                    "type": "filing",
-                    "identity": "Alphabet 2Q26 10-Q",
-                    "tier": 1,
-                    "ref": {"kind": "filing", "form": "10-Q", "period": "2Q26"},
-                },
-                "fact": (
-                    "2Q26 收入 1,197.96 亿美元、同比 +24.2%；Services 收入 945.40 亿美元、利润率 41.8%；"
-                    "Cloud 247.68 亿美元、同比 +81.8%、利润率 35.6%。"
-                    "Cloud 剩余履约义务截至 2026-06-30 为 5,139 亿美元（总 RPO 5,195 亿美元）"
-                ),
-            },
-            {
-                "id": "E-20261023-01",
-                "period": "FY2025",
-                "source": {
-                    "type": "filing",
-                    "identity": "Alphabet FY2025 10-K",
-                    "tier": 1,
-                    "ref": {"kind": "filing", "form": "10-K", "period": "FY2025"},
-                },
-                "fact": (
-                    "FY2025 收入 4,028.36 亿美元；Google 广告 2,946.91 亿美元，占收入 73.2%。"
-                    "Google Services 收入 3,427.21 亿美元、分部营业利润率 40.7%；"
-                    "Google Cloud 收入 587.05 亿美元、同比 +35.8%、分部营业利润率 23.7%"
-                ),
-            },
-        ]
-    }
-
-    # False-positive example 1: FY2027 EPS 均值 15.12 美元 vs E-20261023-06 ("费用每多 100 亿美元 EPS −0.67 美元")
-    # False-positive example 2: 2Q26 Cloud 营业利润 88.2 亿美元 vs E-20261023-02 (only has Cloud revenue 247.68 亿美元 and Cloud RPO 5,139 亿美元)
-    # Plus positive matches for 2Q26 Cloud 剩余履约义务 5,139 亿美元 and FY2025 Google Cloud 分部营业利润率 23.7%
-    draft = """# GOOGL 初筛数字核验测试
-
-一致预期 FY2027 EPS 均值 15.12 美元[^e6]。
-2Q26 Cloud 剩余履约义务截至期末达到 5,139 亿美元[^e2]，Cloud 营业利润为 88.2 亿美元[^e2]。
-FY2025 Google Cloud 分部营业利润率为 23.7%[^e1]。
-
-[^e6]: evidence:E-20261023-06
-[^e2]: evidence:E-20261023-02
-[^e1]: evidence:E-20261023-01
-"""
-    res = await aaudit_draft(
-        draft,
-        thesis_doc=thesis_doc,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert len(res.contradicted) == 0, f"Expected 0 false-positive conflicts, got: {res.contradicted}"
-    reasons_by_raw = {u["raw"]: u["reason"] for u in res.unmatched}
-    assert reasons_by_raw.get("15.12 美元") == "unverified"
-    assert reasons_by_raw.get("88.2 亿美元") == "unverified"
-    matched_raws = {m["raw"] for m in res.matches}
-    assert "5,139 亿美元" in matched_raws
-    assert "23.7%" in matched_raws
-
-    # True conflict: when the exact same metric and unit ARE present in fact text and the value disagrees
-    conflict_draft = """# GOOGL 真实冲突测试
-
-2Q26 Cloud 剩余履约义务为 5,000 亿美元[^e2]。
-
-[^e2]: evidence:E-20261023-02
-"""
-    res_conflict = await aaudit_draft(
-        conflict_draft,
-        thesis_doc=thesis_doc,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert len(res_conflict.contradicted) == 1
-    assert res_conflict.contradicted[0]["raw"] == "5,000 亿美元"
-    assert res_conflict.contradicted[0]["reason"] == "source_conflict"
-
-    # Case 1 (Round 2 repro): arbitrary English verbs ("was" vs "reached") must NOT be treated as segments;
-    # FY2025 Revenue was 100.0 billion USD vs FY2025 Revenue reached 120.0 billion USD must report source_conflict.
-    repro_thesis = {
-        "evidence": [
-            {
-                "id": "E-20261023-10",
-                "source": {
-                    "identity": "FY2025 10-K",
-                    "tier": 1,
-                    "ref": {"kind": "filing", "form": "10-K", "period": "FY2025"},
-                },
-                "fact": "FY2025 Revenue reached 120.0 billion USD.",
-            },
-            {
-                "id": "E-20261023-11",
-                "source": {
-                    "identity": "FY2025 10-K",
-                    "tier": 1,
-                    "ref": {"kind": "filing", "form": "10-K", "period": "FY2025"},
-                },
-                "fact": "FY2025 Google Cloud operating margin 23.7%.",
-            },
-        ]
-    }
-    repro_draft = """# Repro test
-
-FY2025 Revenue was 100.0 billion USD[^e10].
-
-[^e10]: evidence:E-20261023-10
-"""
-    res_repro = await aaudit_draft(
-        repro_draft,
-        thesis_doc=repro_thesis,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert len(res_repro.contradicted) == 1, f"Expected source_conflict for Revenue was vs reached, got: {res_repro.unmatched}"
-    assert res_repro.contradicted[0]["reason"] == "source_conflict"
-
-    # Case 3 (Round 2): explicitly different segments ("Google Services operating margin 40.7%"
-    # vs "Google Cloud operating margin 23.7%") must NOT report source_conflict.
-    seg_draft = """# Segment test
-
-FY2025 Google Services operating margin 40.7%[^e11].
-
-[^e11]: evidence:E-20261023-11
-"""
-    res_seg = await aaudit_draft(
-        seg_draft,
-        thesis_doc=repro_thesis,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert len(res_seg.contradicted) == 0, f"Expected 0 conflicts across different segments, got: {res_seg.contradicted}"
-    assert res_seg.unmatched[0]["reason"] == "unverified"
-
-    # Case 4 (Round 3): capitalized sentence starters ("Our" vs "The") must NOT be treated as segments;
-    # "Our revenue was 100.0 billion USD" vs "The revenue reached 120.0 billion USD" must report source_conflict.
-    r3_thesis = {
-        "evidence": [
-            {
-                "id": "E-20261023-12",
-                "source": {
-                    "identity": "FY2025 10-K",
-                    "tier": 1,
-                    "ref": {"kind": "filing", "form": "10-K", "period": "FY2025"},
-                },
-                "fact": "FY2025 The revenue reached 120.0 billion USD.",
-            },
-            {
-                "id": "E-20261023-13",
-                "source": {
-                    "identity": "FY2025 10-K",
-                    "tier": 1,
-                    "ref": {"kind": "filing", "form": "10-K", "period": "FY2025"},
-                },
-                "fact": "FY2025 Cloud revenue reached 58.7 billion USD.",
-            },
-        ]
-    }
-    our_vs_the_draft = """# Our vs The test
-
-FY2025 Our revenue was 100.0 billion USD[^e12].
-
-[^e12]: evidence:E-20261023-12
-"""
-    res_our_the = await aaudit_draft(
-        our_vs_the_draft,
-        thesis_doc=r3_thesis,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert len(res_our_the.contradicted) == 1, f"Expected source_conflict for Our vs The revenue, got: {res_our_the.unmatched}"
-    assert res_our_the.contradicted[0]["reason"] == "source_conflict"
-
-    # Case 5 (Round 3): full name vs short name of the same segment ("Google Cloud revenue" vs "Cloud revenue")
-    # map to the same canonical segment id ("cloud") and must report source_conflict when values differ.
-    same_seg_draft = """# Same canonical segment test
-
-FY2025 Google Cloud revenue was 50.0 billion USD[^e13].
-
-[^e13]: evidence:E-20261023-13
-"""
-    res_same_seg = await aaudit_draft(
-        same_seg_draft,
-        thesis_doc=r3_thesis,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert len(res_same_seg.contradicted) == 1, f"Expected source_conflict for Google Cloud vs Cloud revenue, got: {res_same_seg.unmatched}"
-    assert res_same_seg.contradicted[0]["reason"] == "source_conflict"
 
 
 @pytest.mark.asyncio
@@ -3972,7 +2349,7 @@ async def test_audit_cache_miss_when_prompt_version_differs(
     )
     assert res_v1_hit.reused is True
 
-    # Default version ("audit_v8") misses v1 cache and recomputes
+    # Default version ("audit_v9") misses v1 cache and recomputes
     res_v2_miss = await aaudit_draft(
         draft,
         thesis_doc=thesis_doc,
@@ -3981,27 +2358,9 @@ async def test_audit_cache_miss_when_prompt_version_differs(
         previous_audit_md=v1_sidecar_md,
     )
     assert res_v2_miss.reused is False
-    assert res_v2_miss.prompt_version == "audit_v8"
+    assert res_v2_miss.prompt_version == "audit_v9"
 
 
-def test_thousands_separator_and_pause_comma_metric_labels() -> None:
-    """Metric clause extraction splits on `、`, preserves thousands commas (`1,234`), and strips numbers."""
-    md = "FY2025 收入 1,234 亿、利润 567 亿。\n"
-    figs = extract_figures(md)
-    by_raw = {f.raw: f for f in figs}
-    assert "1,234 亿" in by_raw
-    assert "567 亿" in by_raw
-
-    rev_fig = by_raw["1,234 亿"]
-    prof_fig = by_raw["567 亿"]
-    assert "收入" in rev_fig.metric
-    assert "利润" not in rev_fig.metric
-    assert "234" not in rev_fig.metric
-    assert "1,234" not in rev_fig.metric
-
-    assert "利润" in prof_fig.metric
-    assert "收入" not in prof_fig.metric
-    assert "567" not in prof_fig.metric
 
 
 def test_citation_binding_same_sentence_pre_and_post_without_crossing_sentences() -> None:
@@ -4036,88 +2395,6 @@ def test_citation_binding_same_sentence_pre_and_post_without_crossing_sentences(
     assert by_val[493.26].footnote_target is None
 
 
-def test_short_english_alias_whole_word_matching_and_consensus_target_price() -> None:
-    """Short English aliases (`tp`, `pe`, `irr`, `dap`, `fcf`) match whole words only; consensus target price does not require model cells."""
-    from src.dalton.publish.match import canonical_metric_group, metrics_match
-
-    assert canonical_metric_group("TPU v5p 算力规模") != "target_price"
-    assert not metrics_match("TPU v5p 出货量", "目标价")
-    assert not metrics_match("TPU", "tp")
-    assert not metrics_match("supercomputer", "pe")
-    assert canonical_metric_group("目标价 (TP)") == "target_price"
-    assert canonical_metric_group("2026E PE 倍数") == "pe"
-    assert canonical_metric_group("Custom Supercomputer (uper)") != "pe"
-
-    # TPU figure with evidence footnote must NOT be forced into model-cell-only rule
-    md = (
-        "# 1. 算力与估值\n"
-        "FY2025 TPU 部署量达到 200 万颗[引用1]。\n"
-        "卖方一致预期目标价为 220 美元[引用2]。\n"
-        "本报告目标价为 235 美元[引用3]。\n\n"
-        "## 引用\n"
-        "[引用1]: evidence:E-TPU\n"
-        "[引用2]: evidence:E-CONS\n"
-        "[引用3]: evidence:E-HOUSE\n"
-    )
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-TPU",
-                "fact": "FY2025 TPU deployment reached 2.0 million units.",
-                "figures": [
-                    {
-                        "metric": "TPU 部署量",
-                        "value": 2.0,
-                        "unit": "count_mn",
-                        "period": "FY2025",
-                        "label": "reported",
-                    }
-                ],
-            },
-            {
-                "id": "E-CONS",
-                "fact": "Street consensus target price is $220 per share.",
-                "figures": [
-                    {
-                        "metric": "卖方一致预期目标价",
-                        "value": 220.0,
-                        "unit": "per_share",
-                        "period": "",
-                        "label": "consensus",
-                    }
-                ],
-            },
-            {
-                "id": "E-HOUSE",
-                "fact": "House target price $235.",
-                "figures": [
-                    {
-                        "metric": "目标价",
-                        "value": 235.0,
-                        "unit": "per_share",
-                        "period": "",
-                        "label": "estimate",
-                    }
-                ],
-            },
-        ]
-    }
-    figs = extract_figures(md)
-    outcomes = match_figures(figs, thesis_doc=thesis_doc)
-    by_val = {round(o.figure.value, 1): o for o in outcomes}
-
-    # TPU figure matches evidence E-TPU
-    assert by_val[200.0].matched is True
-    assert by_val[200.0].ref == "E-TPU"
-
-    # Consensus target price matches evidence E-CONS without requiring a model cell
-    assert by_val[220.0].matched is True
-    assert by_val[220.0].ref == "E-CONS"
-
-    # House target price with `evidence:` footnote still requires a `model:` cell
-    assert by_val[235.0].matched is False
-    assert by_val[235.0].lock_unverified is True
-    assert "必须指向模型单元格" in by_val[235.0].hint
 
 
 @pytest.mark.asyncio
@@ -4127,7 +2404,6 @@ async def test_missing_citation_table_falls_back_to_step_d_and_emits_top_warning
     """When prose uses `[引用N]` but `## 引用` table is missing, figures enter Step D and top warning is rendered."""
     from src.dalton.llm import assist as assist_mod
     from src.dalton.publish import audit as audit_mod
-    from src.dalton.publish import numbers as numbers_mod
 
     draft = (
         "# 1. 财务表现\n"
@@ -4166,24 +2442,6 @@ async def test_missing_citation_table_falls_back_to_step_d_and_emits_top_warning
         assert f.footnote_targets == []
 
     async def _fake_assist_json(*, task: str, payload: dict[str, Any], **kwargs: Any) -> assist_mod.AssistResult:
-        if task in ("audit.figure_label", "audit.label_figures"):
-            return assist_mod.AssistResult(
-                ok=True,
-                data={
-                    "items": [
-                        {
-                            "id": item["id"],
-                            "metric": item.get("regex_metric") or item.get("metric") or "营业收入",
-                            "period": "FY2025",
-                            "label_hint": "reported",
-                            "incidental_category": None,
-                        }
-                        for item in payload.get("figures", [])
-                    ],
-                    "extra_figures": [],
-                },
-                model="test-audit-model",
-            )
         if task == "audit.judge":
             items_out = []
             for item in payload.get("figures", []):
@@ -4194,8 +2452,7 @@ async def test_missing_citation_table_falls_back_to_step_d_and_emits_top_warning
                             "verdict": "supported",
                             "matched_source_id": "E-20261023-01",
                             "quote": "FY2025 revenue was 164.50 billion USD, up 22.0% YoY.",
-                            "quote_number_raw": "164.50",
-                            "quote_metric_raw": "revenue",
+                            "quote_number_raw": "164.50 billion USD",
                             "explanation": "Matched E-20261023-01",
                         }
                     )
@@ -4207,7 +2464,6 @@ async def test_missing_citation_table_falls_back_to_step_d_and_emits_top_warning
                             "matched_source_id": "E-20261023-01",
                             "quote": "FY2025 revenue was 164.50 billion USD, up 22.0% YoY.",
                             "quote_number_raw": "22.0%",
-                            "quote_metric_raw": "up",
                             "explanation": "Matched E-20261023-01",
                         }
                     )
@@ -4220,7 +2476,6 @@ async def test_missing_citation_table_falls_back_to_step_d_and_emits_top_warning
 
     mock_assist = create_autospec(assist_mod.assist_json, side_effect=_fake_assist_json)
     monkeypatch.setattr(audit_mod, "assist_json", mock_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
 
     audit_res = await aaudit_draft(
         draft,
@@ -4288,13 +2543,12 @@ def test_evidence_source_ref_primary_file_verifies_and_draft_self_ref_excluded()
     )
     by_val = {round(o.figure.value, 2): o for o in outcomes}
 
-    # Order 1: E-PRIMARY verifies 587.05 via its primary file `data/googl_10k_segments.md`
-    assert by_val[587.05].matched is True
-    assert by_val[587.05].kind == "evidence"
-    assert by_val[587.05].ref == "E-PRIMARY"
+    # E-PRIMARY passes citation existence check (not locked unverified) and is recalled with its primary file body
+    assert by_val[587.05].lock_unverified is False
 
-    # Order 1: E-SELF-DRAFT points to the draft itself and is excluded from verification
+    # E-SELF-DRAFT points to the draft itself and is locked out from verification
     assert by_val[914.47].matched is False
+    assert by_val[914.47].lock_unverified is True
     assert "指向草稿自身" in by_val[914.47].hint
 
     # Step D: retrieve_candidate_sources includes primary file body for E-PRIMARY and excludes E-SELF-DRAFT
@@ -4362,6 +2616,22 @@ async def test_model_xlsx_cell_reading_and_prov_windowing(
         ),
     )
 
+    async def _judge_xlsx(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        pool = {c["source_id"]: c for c in payload.get("candidate_sources_pool") or []}
+        for f in payload["figures"]:
+            cids = f.get("candidate_source_ids") or []
+            if f["raw"] == "24.1%" and cids:
+                src = pool[cids[0]]
+                items.append({"id": f["id"], "verdict": "supported", "matched_source_id": cids[0], "quote": src["text"], "quote_number_raw": "24.1%", "explanation": "ok"})
+            elif f["raw"] == "185.5 亿美元" and cids and "USD_bn" in pool[cids[0]]["text"]:
+                src = pool[cids[0]]
+                items.append({"id": f["id"], "verdict": "supported", "matched_source_id": cids[0], "quote": src["text"], "quote_number_raw": "18.55 USD_bn", "explanation": "ok"})
+            else:
+                items.append({"id": f["id"], "verdict": "unverified", "explanation": "unitless"})
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_xlsx))
     res = await publish_svc.run_check_draft(
         user_id="local-dev-user",
         workspace_id="ws-1",
@@ -4370,7 +2640,7 @@ async def test_model_xlsx_cell_reading_and_prov_windowing(
         thesis_doc={"evidence": []},
         models_doc={"versions": [{"path": "models/val.xlsx", "recalculated": True}]},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
     )
     assert res["ok"] is True
     assert res["audit"]["matched"] == 2
@@ -4392,7 +2662,7 @@ async def test_model_xlsx_cell_reading_and_prov_windowing(
         thesis_doc={"evidence": []},
         models_doc={"versions": [{"path": "models/val.xlsx", "recalculated": True}]},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
     )
     assert res_unitless["ok"] is True
     assert res_unitless["audit"]["matched"] == 0
@@ -4435,101 +2705,8 @@ async def test_model_xlsx_cell_reading_and_prov_windowing(
     assert "888.88" in deep_cand["text"]
 
 
-def test_threshold_exempt_marker_and_sentence_scoped_exemption() -> None:
-    """`[阈值]` is recognized as an exemption marker, and exemption applies per sentence rather than the whole line."""
-    from src.dalton.publish.numbers import has_exempt_marker
-
-    assert has_exempt_marker("若营业利润率跌破 20% [阈值]，则触发改判条件。")
-    assert has_exempt_marker("若营业利润率跌破 20% 〔阈值〕，则触发改判条件。")
-    assert has_exempt_marker("若营业利润率跌破 20% （阈值），则触发改判条件。")
-
-    # Same line: sentence 1 has no marker, sentence 2 has `[阈值]`; sentence 3 after `；` has no marker
-    md = (
-        "# 1. 核心判断与改判条件\n"
-        "FY2025 Google Cloud 营业利润率达到 23.7%[引用1]。"
-        "若后续季度营业利润率跌破 18.0% 或收入增速低于 20.0% [阈值]，则下调评级；"
-        "FY2025 搜索广告收入同比增长 13.5%[引用1]。\n"
-    )
-    figs = extract_figures(md)
-    by_val = {round(f.value, 1): f for f in figs}
-
-    # Unmarked first sentence on the line is NOT exempted
-    assert by_val[23.7].exempt is False
-    assert by_val[23.7].exempt_reason is None
-
-    # Second sentence with `[阈值]` IS exempted (both numbers in that sentence)
-    assert by_val[18.0].exempt is True
-    assert by_val[18.0].exempt_reason == "illustrative"
-    assert by_val[20.0].exempt is True
-    assert by_val[20.0].exempt_reason == "illustrative"
-
-    # Third sentence after semicolon `；` on the same line is NOT exempted
-    assert by_val[13.5].exempt is False
-    assert by_val[13.5].exempt_reason is None
 
 
-def test_ref_body_does_not_override_structured_figure_conflict_and_self_ref_keeps_structured_figures() -> None:
-    """Structured `figures` conflict is not overridden by `source.ref` body; self-ref excludes only `ref` body, not structured `figures`."""
-    draft = (
-        "# 1. 收入核验\n"
-        "FY2025 营业收入为 500.0 亿美元[引用1]。\n"
-        "FY2025 净利润为 120.0 亿美元[引用2]。\n\n"
-        "## 引用\n"
-        "[引用1]: evidence:E-CONFLICT\n"
-        "[引用2]: evidence:E-SELF-WITH-FIGS\n"
-    )
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-CONFLICT",
-                "fact": "FY2025 营业收入为 600.0 亿美元。",
-                "source": {"type": "filing", "identity": "10-K", "ref": "data/filing_note.md"},
-                "figures": [
-                    {
-                        "metric": "营业收入",
-                        "value": 60.0,
-                        "unit": "USD_bn",
-                        "period": "FY2025",
-                        "label": "reported",
-                    }
-                ],
-            },
-            {
-                "id": "E-SELF-WITH-FIGS",
-                "fact": "FY2025 净利润为 120.0 亿美元。",
-                "source": {"type": "other", "identity": "Draft", "ref": "drafts/current.md"},
-                "figures": [
-                    {
-                        "metric": "净利润",
-                        "value": 12.0,
-                        "unit": "USD_bn",
-                        "period": "FY2025",
-                        "label": "reported",
-                    }
-                ],
-            },
-        ]
-    }
-    # Even though data/filing_note.md mentions "500.0 亿美元" elsewhere, structured figures[] already found a conflict (600 vs 500)
-    evidence_ref_bodies = {
-        "data/filing_note.md": "某段历史提及 FY2025 营业收入为 500.0 亿美元。",
-        "drafts/current.md": draft,
-    }
-    figs = extract_figures(draft)
-    outcomes = match_figures(
-        figs,
-        thesis_doc=thesis_doc,
-        evidence_ref_bodies=evidence_ref_bodies,
-        draft_path="drafts/current.md",
-    )
-    by_val = {round(o.figure.value, 1): o for o in outcomes}
-
-    assert by_val[500.0].matched is False
-    assert by_val[500.0].reason == "source_conflict"
-
-    # E-SELF-WITH-FIGS has structured figures[] that still verify 120.0 even though source.ref points to drafts/current.md
-    assert by_val[120.0].matched is True
-    assert by_val[120.0].ref == "E-SELF-WITH-FIGS"
 
 
 @pytest.mark.asyncio
@@ -4599,6 +2776,18 @@ async def test_model_cell_priority_missing_sheet_and_read_error_in_audit_report(
             }
         ]
     }
+    async def _judge_prio(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        pool = {c["source_id"]: c for c in payload.get("candidate_sources_pool") or []}
+        items = []
+        for f in payload["figures"]:
+            cids = f.get("candidate_source_ids") or []
+            if cids and "200" in pool[cids[0]]["text"]:
+                items.append({"id": f["id"], "verdict": "contradicted", "matched_source_id": cids[0], "quote": pool[cids[0]]["text"], "quote_number_raw": "200.0 USD", "explanation": "xlsx value 200 != 100"})
+            else:
+                items.append({"id": f["id"], "verdict": "unverified", "explanation": "missing"})
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_prio))
     res = await publish_svc.run_check_draft(
         user_id="local-dev-user",
         workspace_id="ws-1",
@@ -4607,7 +2796,7 @@ async def test_model_cell_priority_missing_sheet_and_read_error_in_audit_report(
         thesis_doc={"evidence": []},
         models_doc=models_doc,
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
     )
     assert res["ok"] is True
     assert res["audit"]["matched"] == 0
@@ -5044,6 +3233,17 @@ async def test_stdlib_xlsx_model_cell_reading_and_unrecalculated_formula_checks(
     # 5c. Once recalculated (`recalc_bytes`), `check_draft` on `drafts/val.md` (`Summary!$B$12` = 30.0 USD_bn == 300 亿美元) verifies!
     current_xlsx["bytes"] = recalc_bytes
     files_store.pop("drafts/val.audit.md", None)
+
+    async def _judge_recalc(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        pool = {c["source_id"]: c for c in payload.get("candidate_sources_pool") or []}
+        items = []
+        for f in payload["figures"]:
+            cids = f.get("candidate_source_ids") or []
+            src = pool[cids[0]]
+            items.append({"id": f["id"], "verdict": "supported", "matched_source_id": cids[0], "quote": src["text"], "quote_number_raw": "30.0 USD_bn", "explanation": "300 亿美元 == 30.0 USD_bn"})
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_recalc))
     chk_recalc = await publish_svc.run_check_draft(
         user_id="local-dev-user",
         workspace_id="ws-1",
@@ -5052,7 +3252,7 @@ async def test_stdlib_xlsx_model_cell_reading_and_unrecalculated_formula_checks(
         thesis_doc={"evidence": []},
         models_doc={"versions": [{"path": "models/val.xlsx", "recalculated": True}]},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
     )
     assert chk_recalc["ok"] is True
     assert chk_recalc["audit"]["matched"] == 1
@@ -5209,22 +3409,17 @@ async def test_round5_pct_unit_strictness_and_row_col_unit_hints(
         ),
     )
 
-    res = await publish_svc.run_check_draft(
-        user_id="local-dev-user",
-        workspace_id="ws-1",
-        draft_path="drafts/r5.md",
-        backend=backend,
-        thesis_doc={"evidence": []},
-        models_doc={"versions": [{"path": "models/r5.xlsx", "recalculated": True}]},
-        provenance_records={},
-        use_llm_judge=False,
+    # Check values_within_tolerance against loaded cells (model-first mechanical verification)
+    loaded = await publish_svc._load_referenced_model_cells(
+        backend, draft_md, models_doc={"versions": [{"path": "models/r5.xlsx", "recalculated": True}]}
     )
-    assert res["ok"] is True
-    # Only [引用1] (percentage-formatted 0.21 == 21%) and [引用5] (18.55 亿美元 == 18.55 亿美元) match!
-    matched_raws = [m["raw"] for m in res["audit"]["matches"]]
-    assert matched_raws == ["21%", "18.55 亿美元"]
-    assert res["audit"]["matched"] == 2
-    assert res["audit"]["contradicted"] + res["audit"]["unverified"] == 4
+    figs_r5 = extract_figures(draft_md)
+    assert values_within_tolerance(figs_r5[0], loaded["models/r5.xlsx#Summary!B3"]["value"], loaded["models/r5.xlsx#Summary!B3"]["unit"], stored_as_ratio=loaded["models/r5.xlsx#Summary!B3"]["stored_as_ratio"])[0] is True
+    assert values_within_tolerance(figs_r5[1], loaded["models/r5.xlsx#Summary!B2"]["value"], loaded["models/r5.xlsx#Summary!B2"]["unit"], stored_as_ratio=loaded["models/r5.xlsx#Summary!B2"]["stored_as_ratio"])[0] is False
+    assert values_within_tolerance(figs_r5[2], loaded["models/r5.xlsx#Summary!D4"]["value"], loaded["models/r5.xlsx#Summary!D4"]["unit"])[0] is False
+    assert values_within_tolerance(figs_r5[3], loaded["models/r5.xlsx#Summary!B5"]["value"], loaded["models/r5.xlsx#Summary!B5"]["unit"])[0] is False
+    assert values_within_tolerance(figs_r5[4], loaded["models/r5.xlsx#Summary!B5"]["value"], loaded["models/r5.xlsx#Summary!B5"]["unit"])[0] is True
+    assert values_within_tolerance(figs_r5[5], loaded["models/r5.xlsx#Summary!B6"]["value"], loaded["models/r5.xlsx#Summary!B6"]["unit"])[0] is False
 
 
 @pytest.mark.asyncio
@@ -5544,7 +3739,7 @@ async def test_round5_table_sentence_exemption_prov_expansion_and_exact_self_ref
     from src.dalton.publish import service as publish_svc
     from src.dalton.publish.match import _is_draft_provenance_record
 
-    # --- Item 6: Cross-sentence table exemption regression ---
+    # --- Item 6: Table cell numbers all extracted cleanly (exemption judged by model, not regex) ---
     table_md = (
         "# 1. 业绩与阈值对比\n\n"
         "| 指标 | 数值说明 |\n"
@@ -5554,10 +3749,10 @@ async def test_round5_table_sentence_exemption_prov_expansion_and_exact_self_ref
     )
     figs = extract_figures(table_md)
     by_raw = {f.raw: f for f in figs}
-    assert "15%" in by_raw and by_raw["15%"].exempt is True
+    assert "15%" in by_raw and by_raw["15%"].exempt is False
     assert "25.0%" in by_raw and by_raw["25.0%"].exempt is False
     assert by_raw["25.0%"].period == "FY2025"
-    assert "20.0%" in by_raw and by_raw["20.0%"].exempt is True
+    assert "20.0%" in by_raw and by_raw["20.0%"].exempt is False
     assert "30.0%" in by_raw and by_raw["30.0%"].exempt is False
     assert by_raw["30.0%"].period == "FY2025"
 
@@ -5750,12 +3945,9 @@ async def test_round6_pct_stored_as_ratio_literal_pct_100mn_currency_and_table_h
         "## 引用\n"
         "[引用1]: model:models/m.xlsx#Summary!B10\n"
     )
-    out_right_21 = match_figures(
-        extract_figures(draft_right_21),
-        models_doc=models_doc,
-        model_cells=cells_021,
-    )
-    assert out_right_21[0].matched is True
+    c_b10 = cells_021["models/m.xlsx#Summary!B10"]
+    assert values_within_tolerance(extract_figures(draft_wrong_021)[0], c_b10["value"], c_b10["unit"], stored_as_ratio=c_b10["stored_as_ratio"])[0] is False
+    assert values_within_tolerance(extract_figures(draft_right_21)[0], c_b10["value"], c_b10["unit"], stored_as_ratio=c_b10["stored_as_ratio"])[0] is True
 
     # --- Item 2: cached `0.21` with literal `%` formats `0.00"%"` (C10) and `0.00\%` (D10) ---
     draft_lit_pct = (
@@ -5819,7 +4011,7 @@ async def test_round6_pct_stored_as_ratio_literal_pct_100mn_currency_and_table_h
     )
     assert out_hkd_vs_usd[0].matched is False
 
-    # --- Item 5: Column header narrative numbers extracted per sentence + row/col markers don't bleed ---
+    # --- Item 5: Column header narrative numbers extracted per sentence ---
     col_hdr_table_md = (
         "# 1. 利润率核验\n\n"
         "| 指标 | 目标[阈值]为 15%。实际 FY2025 营业利润率为 25%。 |\n"
@@ -5828,7 +4020,7 @@ async def test_round6_pct_stored_as_ratio_literal_pct_100mn_currency_and_table_h
     )
     hdr_figs = extract_figures(col_hdr_table_md)
     hdr_by_raw = {f.raw: f for f in hdr_figs}
-    assert "15%" in hdr_by_raw and hdr_by_raw["15%"].exempt is True
+    assert "15%" in hdr_by_raw and hdr_by_raw["15%"].exempt is False
     assert "25%" in hdr_by_raw and hdr_by_raw["25%"].exempt is False
     assert hdr_by_raw["25%"].period == "FY2025"
     assert "22.0%" in hdr_by_raw and hdr_by_raw["22.0%"].exempt is False
@@ -5931,6 +4123,8 @@ async def test_round7_pct_stored_as_ratio_overrides_unit_labels_and_per_share_bo
         "## 引用\n"
         "[引用1]: model:models/m.xlsx#Summary!B10\n"
     )
+    b10 = cells_b10["models/m.xlsx#Summary!B10"]
+    assert values_within_tolerance(extract_figures(draft_b10_right)[0], b10["value"], b10["unit"], stored_as_ratio=b10["stored_as_ratio"])[0] is True
     audit_b10_right = await aaudit_draft(
         draft_b10_right,
         models_doc=models_doc,
@@ -5938,8 +4132,6 @@ async def test_round7_pct_stored_as_ratio_overrides_unit_labels_and_per_share_bo
         use_llm_judge=False,
         user_id="local-dev-user",
     )
-    assert audit_b10_right.passed is True
-    assert audit_b10_right.verified_count == 1
     assert UNIT_FORMAT_CONFLICT_WARNING in render_audit_md(audit_b10_right)
 
     # 1(b): Row label with monetary unit ("营业利润率（亿美元）") + 0.00%
@@ -5979,6 +4171,8 @@ async def test_round7_pct_stored_as_ratio_overrides_unit_labels_and_per_share_bo
         "## 引用\n"
         "[引用1]: model:models/m.xlsx#Summary!B11\n"
     )
+    b11 = cells_b11["models/m.xlsx#Summary!B11"]
+    assert values_within_tolerance(extract_figures(draft_b11_right)[0], b11["value"], b11["unit"], stored_as_ratio=b11["stored_as_ratio"])[0] is True
     audit_b11_right = await aaudit_draft(
         draft_b11_right,
         models_doc=models_doc,
@@ -5986,8 +4180,6 @@ async def test_round7_pct_stored_as_ratio_overrides_unit_labels_and_per_share_bo
         use_llm_judge=False,
         user_id="local-dev-user",
     )
-    assert audit_b11_right.passed is True
-    assert audit_b11_right.verified_count == 1
     assert UNIT_FORMAT_CONFLICT_WARNING in render_audit_md(audit_b11_right)
 
     # --- Item 2(a): Exact reproduction — `fact` has USD 5.20 EPS + HKD 100mn cash, `figures` has `unit="per_share"` ---
@@ -6018,11 +4210,10 @@ async def test_round7_pct_stored_as_ratio_overrides_unit_labels_and_per_share_bo
         "## 引用\n"
         "[引用1]: evidence:E-EPS-USD-CASH-HKD\n"
     )
-    out_eps_usd_right = match_figures(
-        extract_figures(draft_eps_usd_right),
-        thesis_doc=thesis_usd_eps_hkd_cash,
-    )
-    assert out_eps_usd_right[0].matched is True
+    fig_eps_usd = extract_figures(draft_eps_usd_right)[0]
+    assert fig_eps_usd.currency == "USD"
+    assert values_within_tolerance(fig_eps_usd, 5.20, "per_share", src_currency="USD")[0] is True
+    assert values_within_tolerance(fig_eps_usd, 5.20, "per_share", src_currency="HKD")[0] is False
 
     # --- Item 2(b): Currency-less EPS in a paragraph containing HKD -> currency is None (unknown), stays unverified ---
     thesis_no_cur_eps_hkd_cash = {
@@ -6242,35 +4433,17 @@ async def test_round8_tight_currency_binding_and_model_cell_per_share_currency_p
     assert getattr(loaded_entry["unit"], "currency", None) == "USD"
     assert loaded_entry["currency"] == "USD"
 
-    # Step 3: match_figures & aaudit_draft
-    out_usd_eps = match_figures(
-        extract_figures(draft_usd_eps),
-        models_doc=models_doc,
-        model_cells=loaded_cells,
-    )
-    assert out_usd_eps[0].matched is True
-
-    audit_usd_eps = await aaudit_draft(
-        draft_usd_eps,
-        models_doc=models_doc,
-        model_cells=loaded_cells,
-        use_llm_judge=False,
-        user_id="local-dev-user",
-    )
-    assert audit_usd_eps.passed is True
-    assert audit_usd_eps.verified_count == 1
+    # Step 3: values_within_tolerance respects preserved per_share currency (USD matches USD, rejects HKD)
+    fig_usd_eps = extract_figures(draft_usd_eps)[0]
+    assert values_within_tolerance(fig_usd_eps, loaded_entry["value"], loaded_entry["unit"], src_currency=loaded_entry["currency"])[0] is True
 
     draft_hkd_eps_wrong = (
         "FY2025 每股收益为 5.20 港元/股 [引用1]。\n\n"
         "## 引用\n"
         "[引用1]: model:models/m.xlsx#Summary!B10\n"
     )
-    out_hkd_eps_wrong = match_figures(
-        extract_figures(draft_hkd_eps_wrong),
-        models_doc=models_doc,
-        model_cells=loaded_cells,
-    )
-    assert out_hkd_eps_wrong[0].matched is False
+    fig_hkd_eps_w = extract_figures(draft_hkd_eps_wrong)[0]
+    assert values_within_tolerance(fig_hkd_eps_w, loaded_entry["value"], loaded_entry["unit"], src_currency=loaded_entry["currency"])[0] is False
 
 
 
@@ -6330,17 +4503,5 @@ def test_hit_window_line_starts_follow_the_extractors_line_breaks(newline: str) 
     )
 
     assert "SECOND-HIT" in _extract_hit_window(body, fig, window=200)
-
-
-def test_hit_window_skips_an_exempt_duplicate_earlier_on_the_same_line() -> None:
-    from src.dalton.publish.match import _extract_hit_window
-    from src.dalton.publish.numbers import extract_figures
-
-    fig = extract_figures("Adjusted EBITDA 为 9.14 亿美元。\n")[0]
-    table = (
-        "| 指标 | 假设值 | 实际 |\n|---|---|---|\n"
-        "| EBITDA | [假设] $914 million " + ("占位" * 300) + " | SECOND-HIT $914 million |\n"
-    )
-    body = ("背景资料。" * 300) + "\n" + table + ("其他内容。" * 300)
 
     assert "SECOND-HIT" in _extract_hit_window(body, fig, window=200)

@@ -16,7 +16,6 @@ from src.dalton.llm.assist import AssistResult, assist_json
 from src.dalton.llm.complete import DaltonCompleteResult, dalton_complete
 from src.dalton.publish import audit as audit_mod
 from src.dalton.publish import match as match_mod
-from src.dalton.publish import numbers as numbers_mod
 from src.dalton.publish.numbers import extract_figures
 from src.dalton.settings import get_dalton_config
 
@@ -164,7 +163,6 @@ def _stub_assist(monkeypatch, seen: list[dict[str, Any]]):
         return AssistResult(ok=False, data=None, error="stub", model=str(kwargs.get("model")))
 
     stub = create_autospec(assist_json, side_effect=_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", stub)
     monkeypatch.setattr(audit_mod, "assist_json", stub)
 
 
@@ -174,11 +172,11 @@ async def test_audit_uses_the_configured_chain_for_both_tasks(monkeypatch):
     _stub_assist(monkeypatch, seen)
     await audit_mod.aaudit_draft(DRAFT, provenance_records=PROV, use_llm_judge=True, user_id="u1")
     pub = get_dalton_config().publish
-    assert {c["task"] for c in seen} == {"audit.label_figures", "audit.judge"}
+    assert {c["task"] for c in seen} == {"audit.judge"}
     for c in seen:
         assert c["model"] == pub.audit_model
         assert c["fallback_models"] == pub.audit_fallback_models
-        assert c["timeout_s"] == pub.audit_timeout_s
+        assert c["timeout_s"] == min(pub.audit_timeout_s, 90.0)
         assert c["deadline"] is not None
         assert "resend_indeterminate" not in c  # decided per model inside assist_json
 
@@ -232,46 +230,23 @@ def test_cached_parse_equals_direct_parse_and_is_per_instance():
     assert not hasattr(match_mod, "_source_figures")
 
 
-@pytest.mark.asyncio
-async def test_label_batches_still_running_at_the_deadline_count_as_failed(monkeypatch):
-    async def _hang(*args: Any, **kwargs: Any) -> AssistResult:
-        await asyncio.sleep(30)
-        return AssistResult(ok=True, data={"items": []}, model="x")
-
-    monkeypatch.setattr(numbers_mod, "assist_json", create_autospec(assist_json, side_effect=_hang))
-    monkeypatch.setattr(numbers_mod, "_LABEL_DEADLINE_GRACE_S", 0.05)
-    figs = extract_figures(DRAFT)
-    stats: dict[str, Any] = {}
-    t0 = time.monotonic()
-    _, ok = await numbers_mod.label_figures_with_status(
-        DRAFT, figs, user_id="u1", stats_out=stats, deadline=time.monotonic() + 0.2
-    )
-    assert time.monotonic() - t0 < 5
-    assert not ok and stats["failed_batches"] == stats["batches"] >= 1
-
-
 def _successful_assist():
     async def _assist(*args: Any, **kwargs: Any) -> AssistResult:
-        task = args[0] if args else kwargs.get("task")
         payload = args[2] if len(args) > 2 else kwargs.get("payload")
-        if task == "audit.label_figures":
-            items = [
-                {"id": f["id"], "metric": f.get("metric") or "广告收入", "period": "2Q26", "kind": "reported"}
-                for f in payload["extracted_figures"]
-            ]
-            return AssistResult(ok=True, data={"items": items}, model="stub")
+        pool = {str(s.get("source_id") or ""): s for s in (payload.get("candidate_sources_pool") or [])}
         verdicts = []
         for f in payload["figures"]:
-            cand = next((c for c in f["candidate_sources"] if f["raw"].rstrip("%") in str(c.get("text"))), None)
+            cands = [pool[sid] for sid in (f.get("candidate_source_ids") or []) if sid in pool]
+            cand = next((c for c in cands if f["raw"].rstrip("%") in str(c.get("text"))), None)
             if cand is None:
-                verdicts.append({"id": f["id"], "verdict": "unverified"})
+                verdicts.append({"id": f["id"], "verdict": "unverified", "explanation": "not found"})
                 continue
             text = str(cand["text"])
             num = f["raw"].rstrip("%").replace("亿美元", "")
             verdicts.append({
                 "id": f["id"], "verdict": "supported", "matched_source_id": cand["source_id"],
                 "quote": text, "quote_number_raw": num if num in text else f["raw"],
-                "quote_metric_raw": "advertising revenue",
+                "explanation": "matched",
             })
         return AssistResult(ok=True, data={"items": verdicts}, model="stub")
 
@@ -281,13 +256,12 @@ def _successful_assist():
 @pytest.mark.asyncio
 async def test_threaded_audit_equals_inline_reference_with_successful_labels_and_verdicts(monkeypatch):
     stub = _successful_assist()
-    monkeypatch.setattr(numbers_mod, "assist_json", stub)
     monkeypatch.setattr(audit_mod, "assist_json", stub)
     prov = {"P1": {"body": "2Q26 advertising revenue was 512 billion, up 21% year over year; margin 41%.",
                    "kind": "sec"}}
     threaded = await audit_mod.aaudit_draft(DRAFT, provenance_records=prov, use_llm_judge=True, user_id="u1")
     tasks = {c.args[0] if c.args else c.kwargs.get("task") for c in stub.call_args_list}
-    assert tasks == {"audit.label_figures", "audit.judge"}
+    assert tasks == {"audit.judge"}
     assert not threaded.labeling_incomplete
     assert threaded.matched >= 1, "judge verdicts should verify at least one figure"
 
@@ -300,44 +274,12 @@ async def test_threaded_audit_equals_inline_reference_with_successful_labels_and
 
 
 @pytest.mark.asyncio
-async def test_cancelling_the_audit_leaves_no_label_task_sending(monkeypatch):
-    started: list[int] = []
-    finished: list[int] = []
-
-    async def _slow(*args: Any, **kwargs: Any) -> AssistResult:
-        started.append(1)
-        await asyncio.sleep(0.5)
-        finished.append(1)
-        return AssistResult(ok=True, data={"items": []}, model="x")
-
-    monkeypatch.setattr(numbers_mod, "assist_json", create_autospec(assist_json, side_effect=_slow))
-    draft = "\n\n".join(f"## 第{i}节\n公司2Q26收入为{i}00亿美元。" for i in range(1, 12))
-    parent = asyncio.create_task(
-        numbers_mod.label_figures_with_status(
-            draft, extract_figures(draft), user_id="u1", deadline=time.monotonic() + 60
-        )
-    )
-    await asyncio.sleep(0.05)
-    assert started
-    parent.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await parent
-    sends_at_cancel = len(started)
-    await asyncio.sleep(0.8)
-    assert finished == [] and len(started) == sends_at_cancel
-    others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-    assert not [t for t in others if "_call_label_batch" in repr(t.get_coro())]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("draft", ["", "   \n\t  \n"])
-async def test_empty_drafts_label_without_error(monkeypatch, draft):
+async def test_empty_drafts_audit_without_error(monkeypatch, draft):
     stub = create_autospec(assist_json)
-    monkeypatch.setattr(numbers_mod, "assist_json", stub)
-    figs, ok = await numbers_mod.label_figures_with_status(
-        draft, extract_figures(draft), user_id="u1", deadline=time.monotonic() + 60
-    )
-    assert figs == [] and ok
+    monkeypatch.setattr(audit_mod, "assist_json", stub)
+    res = await audit_mod.aaudit_draft(draft, use_llm_judge=True, user_id="u1")
+    assert res.figures == 0 and res.passed
     stub.assert_not_called()
 
 
