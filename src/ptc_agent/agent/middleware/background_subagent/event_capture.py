@@ -20,6 +20,7 @@ import structlog
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import ToolMessage
+from langchain_core.runnables import RunnableBindingBase
 from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.constants import TAG_NOSTREAM
 from langgraph.prebuilt.tool_node import ToolCallRequest
@@ -173,6 +174,8 @@ class SubagentEventCaptureMiddleware(AgentMiddleware):
         task = self.registry.get_by_tool_call_id(tool_call_id)
         if task is None:
             return
+        # A tool-bound client is a RunnableBinding; the factory's stamp is on .bound.
+        client = getattr(client, "bound", client) if isinstance(client, RunnableBindingBase) else client
         model_key = catalog_model(client) or api_model_id(client)
         if not isinstance(model_key, str) or not model_key.strip():
             return
