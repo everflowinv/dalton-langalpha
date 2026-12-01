@@ -121,7 +121,6 @@ class ScriptedHost:
     calls: list[tuple[str, str]] = field(default_factory=list)
     prompts: list[str] = field(default_factory=list)
     logs: list[str] = field(default_factory=list)
-    review_rounds: int = 0
 
     def evidence_default(self, prompt: str) -> Any:
         """The evidence child's honest answer when everything it was asked
@@ -363,11 +362,6 @@ class ScriptedHost:
                 if isinstance(review_draft, str) and review_draft not in review_files:
                     review_files.append(review_draft)
                 result = {**result, "files": review_files}
-            if "__review_rounds" in result:
-                self.review_rounds = int(result["__review_rounds"])
-            else:
-                self.review_rounds += 1
-                result = {**result, "__review_rounds": self.review_rounds}
         return result
 
     def phase(self, title: str) -> None:
@@ -410,8 +404,6 @@ async def _run(name: str, params: dict[str, Any], host: ScriptedHost) -> Any:
         WorkflowHost,
     )
 
-    prior = params.get("__prior_review_rounds")
-    host.review_rounds = prior if isinstance(prior, int) and not isinstance(prior, bool) and prior >= 0 else 0
     spec_host = create_autospec(WorkflowHost, instance=True)
     spec_host.agent.side_effect = host.agent
     spec_host.phase.side_effect = host.phase
@@ -2804,10 +2796,10 @@ async def test_initial_coverage_legacy_in_flight_run_skips_pre_draft_pause_and_r
     assert any("产物核验返回无效条目" in item for item in bogus_res["incomplete"])
 
 @pytest.mark.asyncio
-async def test_initial_coverage_writer_must_declare_the_payoff_summary() -> None:
-    """初筛成稿 reads underwriting-summary.md, so normal runs must require it in
-    `files` (forcing a re-run if the summary changes on a normal resume); a reply
-    that leaves it out is not accepted, and nothing after drafting runs."""
+async def test_initial_coverage_writer_does_not_bind_payoff_summary_in_files() -> None:
+    """初筛成稿 must NOT require underwriting-summary.md in `files`, so updating the
+    payoff summary version does not invalidate the initial draft cache; 修订 handles
+    syncing new payoff numbers into the draft."""
     uw_path = "./research/2026-10-23-ic/underwriting-summary.md"
     host = ScriptedHost(
         by_label={
@@ -2826,12 +2818,16 @@ async def test_initial_coverage_writer_must_declare_the_payoff_summary() -> None
                 "sha256": "a" * 64,
                 "underwriting_version": 1,
             },
+            "审稿": {"verdict": "pass", "summary": "ok", "must_fix": []},
         }
     )
     out = await _run("initial-coverage", IC_PARAMS, host)
-    assert out["ok"] is False
-    assert "初筛成稿" in host.labels()
-    assert "审稿" not in host.labels()
+    assert out["ok"] is True, out["incomplete"]
+    labels = host.labels()
+    assert "初筛成稿" in labels
+    assert "审稿" in labels
+    draft_prompt = host.prompts[labels.index("初筛成稿")]
+    assert "不声明" in draft_prompt and "underwriting-summary.md" in draft_prompt
 
 
 @pytest.mark.asyncio
@@ -3184,49 +3180,6 @@ async def test_review_loop_lang2_before_round3_pass_no_fourth_review(
 
 
 @pytest.mark.asyncio
-async def test_initial_coverage_prior_review_rounds_read_back_caps_at_three() -> None:
-    """Resuming with __prior_review_rounds=2 runs 语言审查 2 before fresh round-3
-    审稿 and caps at 3; a replayed review (server keeps __review_rounds=1) does not double-count."""
-    # Case A: prior_review_rounds=2 -> 语言审查 2 runs before fresh round-3 审稿 -> PM handoff
-    host_cap = ScriptedHost(
-        by_label={"审稿": {"verdict": "revise", "summary": "第 3 轮仍未过", "must_fix": ["剩余项 Z"]}}
-    )
-    res_cap = await _run(
-        "initial-coverage", {**IC_PARAMS, "__prior_review_rounds": 2}, host_cap
-    )
-    assert res_cap["ok"] is False
-    assert res_cap["handoff_to_pm"] is True
-    assert res_cap["review_rounds"] == 3
-    assert res_cap["revise_rounds"] == 0
-    labels_cap = host_cap.labels()
-    assert labels_cap.index("语言审查 2") < labels_cap.index("审稿")
-    assert "修订 1" not in labels_cap
-    assert "审稿未决清单" in labels_cap
-
-    # Case B: prior_review_rounds=1 + replayed 审稿 (server reports __review_rounds=1) ->
-    # stays at 1, runs 2 in-run rounds with 语言审查 2 before round 3 复审 2 to pass at 3
-    host_replay = ScriptedHost(
-        by_label={
-            "审稿": {
-                "verdict": "revise",
-                "summary": "replayed r1",
-                "must_fix": ["m1"],
-                "__review_rounds": 1,
-            },
-            "复审 1": {"verdict": "revise", "summary": "r2", "must_fix": ["m2"]},
-            "复审 2": {"verdict": "pass", "summary": "r3 pass", "must_fix": []},
-        }
-    )
-    res_replay = await _run(
-        "initial-coverage", {**IC_PARAMS, "__prior_review_rounds": 1}, host_replay
-    )
-    assert res_replay["ok"] is True, res_replay["incomplete"]
-    assert res_replay["review_rounds"] == 3
-    assert res_replay["revise_rounds"] == 2
-    assert "终稿审稿" not in host_replay.labels()
-
-
-@pytest.mark.asyncio
 async def test_open_items_write_failure_returns_null_path_and_inline_open_items() -> None:
     """When 审稿未决清单 fails to write, PM handoff omits/nulls review_open_items,
     does not claim the file was written, and hands back open_items directly."""
@@ -3249,86 +3202,4 @@ async def test_open_items_write_failure_returns_null_path_and_inline_open_items(
     assert "review-open-items.md" not in res["pm_instruction"]
     assert "open_items" in res["pm_instruction"]
     assert "不要再续跑" in res["pm_instruction"]
-
-
-@pytest.mark.asyncio
-async def test_reunderwrite_pause_resume_binds_paused_draft_sha_and_original_must_fix() -> None:
-    """When resuming initial-coverage from a needs_reunderwrite=true pause whose
-    prior revision edited the draft before pausing, the resumed run skips 初筛成稿 /
-    语言审查 1 / 审稿 and binds 修订 1 directly to the pause-time draft sha256 and
-    the original review must_fix."""
-    paused_sha = "7" * 64
-    prior_review = {
-        "files": [
-            "./drafts/2026-10-23-initial-coverage.md",
-            "./research/2026-10-23-ic/questions.md",
-            "./research/2026-10-23-ic/underwriting-summary.md",
-        ],
-        "verdict": "revise",
-        "summary": "首轮审稿意见",
-        "must_fix": ["原非赔率项 A", "原赔率项 B"],
-        "items": [{"check": n, "result": "revise" if n == 5 else "pass", "reason": "ok"} for n in range(1, 10)],
-    }
-    host = ScriptedHost(
-        by_label={
-            "赔率摘要核验": {
-                "files": ["./research/2026-10-23-ic/underwriting-summary.md"],
-                "exists": True,
-                "first_line": "已保存 thesis 版本 2",
-            },
-            "赔率摘要复核": {
-                "files": [
-                    "./research/2026-10-23-ic/underwriting-summary.md",
-                    "./drafts/2026-10-23-initial-coverage.md",
-                ],
-                "exists": True,
-                "first_line": "已保存 thesis 版本 2",
-            },
-            "修订 1": {
-                "files": [
-                    "./drafts/2026-10-23-initial-coverage.md",
-                    "./research/2026-10-23-ic/questions.md",
-                    "./research/2026-10-23-ic/underwriting-summary.md",
-                    "./research/2026-10-23-ic/knowledge-proposal.json",
-                ],
-                "summary": "已同步 v2 赔率",
-                "sha256": "8" * 64,
-                "needs_reunderwrite": False,
-                "underwriting_version": 2,
-            },
-            "复审 1": {"verdict": "pass", "summary": "ok", "must_fix": []},
-            "语言审查 2": {
-                "files": ["./drafts/2026-10-23-initial-coverage.md"],
-                "summary": "无改动",
-                "sha256": "8" * 64,
-            },
-        }
-    )
-    res = await _run(
-        "initial-coverage",
-        {
-            **IC_PARAMS,
-            "__prior_review_rounds": 1,
-            "__prior_result": {
-                "ok": False,
-                "needs_reunderwrite": True,
-                "reunderwrite_pause": {
-                    "draft_sha256": paused_sha,
-                    "review": prior_review,
-                    "underwriting_version": 1,
-                },
-            },
-        },
-        host,
-    )
-    assert res["ok"] is True, res["incomplete"]
-    labels = host.labels()
-    assert "初筛成稿" not in labels
-    assert "语言审查 1" not in labels
-    assert "审稿" not in labels
-    assert "修订 1" in labels
-    rev1_prompt = host.prompts[labels.index("修订 1")]
-    assert paused_sha in rev1_prompt, "resumed revision must verify the pause-time draft sha256"
-    assert "原非赔率项 A" in rev1_prompt and "原赔率项 B" in rev1_prompt
-    assert res["review_rounds"] == 2
 

@@ -445,41 +445,13 @@ const reviewedMemoSha = lang1Sha || memoSha
 
 phase('独立审稿')
 const incomplete = []
-const reviewTracker = createReviewTracker(args.__prior_review_rounds)
+const reviewTracker = createReviewTracker()
 const openItemsPath = `${R}/review-open-items.md`
 const runLang2 = async () =>
   await agent(
     `对 ${memoPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${memoPath}", round=2)，读 ${memoPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${memoPath}", round=2) 对终稿复核（记录追加在同一 json），并跑 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 确认 0 FAIL。返回 ${memoPath} 最终 sha256。`,
     { agentType: 'general-purpose', label: '语言审查 2', phase: '修订', schema: DRAFT_OUT }
   )
-const reviewEntry = await enterReviewLoop({
-  argsObj: args,
-  draftPath: memoPath,
-  draftOk: memoOk,
-  initialSha: reviewedMemoSha,
-  reviewTracker,
-  runLang2,
-  runInitialReview: (sha) =>
-    agent(
-      `审阅 ${memoPath}（被审草稿 sha256：${
-        sha || '未知'
-      }；问题提纲 ${R}/questions.md，支线 ${R}/e*.md，底表 ${R}/facts.md，模型 ${modelPath}${
-        modelCheckPath ? `，模型检查报告 ${modelCheckPath}` : ''
-      }，全部只读，不修改任何文件）。先只凭摘要复述投资论点（立场、赔率、改判条件），并对 ${R}/questions.md 中自评为 C、D 档的问题重点核对，再按章节顺序（摘要 → 公司与商业模式 → 行业与竞争〔可并入上一节〕→ 业务质量 → 核心投资逻辑与争议 → 财务预测与估值 → 风险 → 管理层 → 跟踪 → 附录 → 引用）逐节检查：摘要（含投委会四问）、公司与商业模式、行业与竞争、业务质量（Good Business〔生意质量〕/ Good People〔管理与组织质量〕/ Good Price〔价格与赔率〕三项判断是否各自独立且有证据支撑，综合判断评级表与方向和行动是否一致）、核心投资逻辑与争议、财务预测与估值（估值三角、赔率卡与三层保护）、风险（含一年后亏损 30% 的事前推演是否写出了空方最强版本）、管理层、跟踪、附录、引用。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
-      { agentType: 'dalton-reviewer', label: '独立审稿', phase: '独立审稿', schema: VERDICT, reviewDraft: memoPath }
-    ),
-  completeReviewFn: completeReview,
-  verdictOfFn: verdictOf,
-  shaOfFn: shaOf,
-  incomplete,
-})
-let review = reviewEntry.review
-let lang2Sha = reviewEntry.lang2Sha
-let lang2Done = reviewEntry.lang2Done
-let fix = null
-let finalReview = review
-let rounds = reviewEntry.rounds
-let currentMemoSha = reviewEntry.currentSha
 
 // 所有提前返回的出口都经过 finish：直接读取流水线与账本维护的终态。
 const finish = (extra = {}) => ({
@@ -491,65 +463,33 @@ const finish = (extra = {}) => ({
   model_check: modelCheckPath,
   remaining_issues: remainingIssuesPath,
   review_rounds: reviewTracker.count(),
-  revise_rounds: rounds,
+  revise_rounds: 0,
   incomplete,
   ...extra,
 })
 
-const handoffToPm = async (lastReview) => {
-  const { items, savedPath } = await writeReviewOpenItems({
-    openItemsPath,
-    workflowName: 'full-coverage',
-    draftPath: memoPath,
-    reviewRounds: reviewTracker.count(),
-    review: lastReview,
-    phaseName: '修订',
-  })
-  const instruction = pmHandoffInstruction(savedPath, reviewTracker.count())
-  if (savedPath === null) {
-    incomplete.push(`写入剩余问题清单 ${openItemsPath} 失败`)
-  }
-  incomplete.push(instruction)
-  log(instruction)
-  return finish({
-    handoff_to_pm: true,
-    do_not_resume: true,
-    review_done: lastReview !== null,
-    review_verdict: lastReview && verdictOf(lastReview),
-    review_open_items: savedPath,
-    open_items: items,
-    next_action: '不要再续跑，向用户报告剩余问题',
-    pm_instruction: instruction,
-    fix_summary: fix && fix.summary,
+const handoffToPm = async (lastReview, currentRounds, fixResult) =>
+  finish({
+    ...(await buildPmHandoff({
+      openItemsPath,
+      workflowName: 'full-coverage',
+      draftPath: memoPath,
+      reviewTracker,
+      review: lastReview,
+      rounds: currentRounds,
+      phaseName: '修订',
+      verdictOfFn: verdictOf,
+      incomplete,
+    })),
+    fix_summary: fixResult && fixResult.summary,
     tracking: {
       ok: false,
       skipped: true,
       reason: `终审已达上限（${reviewTracker.count()}/${MAX_REVIEW_ROUNDS} 轮）交 PM 处理`,
     },
   })
-}
 
-if (review && verdictOf(review) === 'block') {
-  if (reviewTracker.capReached()) {
-    return await handoffToPm(review)
-  }
-  incomplete.push(`审稿 block：${review.summary || '存在不可修订级问题'}`)
-  return finish({
-    blocked: review.summary || '审稿 block',
-    resume_hint:
-      '审稿 block：先人工处理（按 must_fix 修订 memo 与模型、补证据），再选择：① 需要重走审稿/修订/收尾的，用启动时的同一组参数 + resume=<.progress.json 里的 run_id> 重跑（支线、底表、建模等未变产物直接复用；盘上已有的 memo 与模型不会被重写，流程沿用最新稿）；② 只需人工收尾的，按 dalton-full-coverage SKILL 手动降级路径执行，并以 manual=true 调用 dalton_check_done',
-  })
-}
-
-phase('修订')
-// revise → 共享改模入口 + 备忘录修订 → 复审；单次运行最多 2 轮，跨续跑终审总轮数封顶 3 轮
-while (
-  finalReview &&
-  verdictOf(finalReview) === 'revise' &&
-  rounds < MAX_IN_RUN_REVISE_ROUNDS &&
-  !reviewTracker.capReached()
-) {
-  rounds += 1
+const runRevision = async (rounds, finalReview, currentMemoSha) => {
   const revModel = await reviseModelForReport({
     workspaceDir: W,
     ticker: T,
@@ -586,7 +526,7 @@ while (
       : null
   if (revModel.ok === false || modelStatus === 'failed_unusable' || !modelPath) {
     incomplete.push(`第 ${rounds} 轮报告联动改模未能维持可读候选模型，未复审，流程终止`)
-    return finish()
+    return { earlyReturn: finish({ revise_rounds: rounds }) }
   }
 
   const existingModelReports = []
@@ -599,7 +539,7 @@ while (
     ? `与模型核验报告（${existingModelReports.join('、')}）`
     : ''
 
-  fix = await agent(
+  const fix = await agent(
     `${base} 先核对 ${memoPath} 的 sha256 是否与审稿前（${
       currentMemoSha || '当前记录值'
     }）一致；按审稿意见${reportsClause}做第 ${rounds} 轮备忘录修订（当前最终模型为 ${modelPath}${
@@ -612,49 +552,59 @@ while (
   const fixedMemoSha = shaOf(fix)
   if (fixedMemoSha === null) {
     incomplete.push(`第 ${rounds} 轮修订失败（修订结果或其 sha256 缺失/非法），未复审，流程终止`)
-    return finish()
+    return { fix, earlyReturn: finish({ revise_rounds: rounds }) }
   }
-  currentMemoSha = fixedMemoSha
-  if (!lang2Done && reviewTracker.needLang2BeforeFreshReview()) {
-    lang2Sha = await runPreReviewLang2(runLang2, shaOf, incomplete)
-    if (lang2Sha === null) return finish()
-    lang2Done = true
-    currentMemoSha = lang2Sha
-  }
-  const reReviewRaw = await agent(
-    `复审（第 ${rounds} 轮修订后）：审阅 ${memoPath}（被审草稿 sha256：${
-      currentMemoSha
-    }；模型 ${modelPath}；${W}/model/*.xlsx 只读不改）。${REVIEW_FOLLOWUP_RULE}按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。上一轮审稿意见：\n${JSON.stringify(
-      finalReview
-    )}`,
-    { agentType: 'dalton-reviewer', label: `复审 ${rounds}`, phase: '修订', schema: VERDICT, reviewDraft: memoPath }
-  )
-  if (reReviewRaw === null) {
-    incomplete.push(`第 ${rounds} 轮复审失败，流程终止`)
-    return finish()
-  }
-  if (!completeReview(reReviewRaw)) {
-    incomplete.push(`第 ${rounds} 轮复审结果未覆盖 1–9 项检查，按复审失败处理，流程终止`)
-    return finish()
-  }
-  const reReview = reviewTracker.consume(reReviewRaw)
-  currentMemoSha = reviewTracker.lastDraftSha() || currentMemoSha
-  if (verdictOf(reReview) === 'block') {
-    if (reviewTracker.capReached()) {
-      return await handoffToPm(reReview)
-    }
-    incomplete.push(`复审 block：${reReview.summary || '存在不可修订级问题'}，流程终止`)
-    return finish({
-      blocked: reReview.summary || '复审 block',
+  return { fix, sha: fixedMemoSha }
+}
+
+const loop = await runReviewLoop({
+  draftOk: memoOk,
+  initialSha: reviewedMemoSha,
+  reviewTracker,
+  runInitialReview: (sha) =>
+    agent(
+      `审阅 ${memoPath}（被审草稿 sha256：${
+        sha || '未知'
+      }；问题提纲 ${R}/questions.md，支线 ${R}/e*.md，底表 ${R}/facts.md，模型 ${modelPath}${
+        modelCheckPath ? `，模型检查报告 ${modelCheckPath}` : ''
+      }，全部只读，不修改任何文件）。先只凭摘要复述投资论点（立场、赔率、改判条件），并对 ${R}/questions.md 中自评为 C、D 档的问题重点核对，再按章节顺序（摘要 → 公司与商业模式 → 行业与竞争〔可并入上一节〕→ 业务质量 → 核心投资逻辑与争议 → 财务预测与估值 → 风险 → 管理层 → 跟踪 → 附录 → 引用）逐节检查：摘要（含投委会四问）、公司与商业模式、行业与竞争、业务质量（Good Business〔生意质量〕/ Good People〔管理与组织质量〕/ Good Price〔价格与赔率〕三项判断是否各自独立且有证据支撑，综合判断评级表与方向和行动是否一致）、核心投资逻辑与争议、财务预测与估值（估值三角、赔率卡与三层保护）、风险（含一年后亏损 30% 的事前推演是否写出了空方最强版本）、管理层、跟踪、附录、引用。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
+      { agentType: 'dalton-reviewer', label: '独立审稿', phase: '独立审稿', schema: VERDICT, reviewDraft: memoPath }
+    ),
+  onInitialBlock: (rev) =>
+    finish({
+      blocked: rev.summary || '审稿 block',
+      resume_hint:
+        '审稿 block：先人工处理（按 must_fix 修订 memo 与模型、补证据），再选择：① 需要重走审稿/修订/收尾的，用启动时的同一组参数 + resume=<.progress.json 里的 run_id> 重跑（支线、底表、建模等未变产物直接复用；盘上已有的 memo 与模型不会被重写，流程沿用最新稿）；② 只需人工收尾的，按 dalton-full-coverage SKILL 手动降级路径执行，并以 manual=true 调用 dalton_check_done',
+    }),
+  onEnterLoop: () => phase('修订'),
+  runRevision,
+  runLang2,
+  runReReview: (r, lastRev, sha) =>
+    agent(
+      `复审（第 ${r} 轮修订后）：审阅 ${memoPath}（被审草稿 sha256：${
+        sha
+      }；模型 ${modelPath}；${W}/model/*.xlsx 只读不改）。${REVIEW_FOLLOWUP_RULE}按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。上一轮审稿意见：\n${JSON.stringify(
+        lastRev
+      )}`,
+      { agentType: 'dalton-reviewer', label: `复审 ${r}`, phase: '修订', schema: VERDICT, reviewDraft: memoPath }
+    ),
+  onReReviewBlock: (reRev, r) =>
+    finish({
+      revise_rounds: r,
+      blocked: reRev.summary || '复审 block',
       resume_hint: RESUME_HINT,
-    })
-  }
-  finalReview = reReview
-}
-let reviewPassed = finalReview !== null && verdictOf(finalReview) === 'pass'
-if (!reviewPassed && finalReview !== null && verdictOf(finalReview) === 'revise' && reviewTracker.capReached()) {
-  return await handoffToPm(finalReview)
-}
+    }),
+  onHandoff: (lastRev, r, f) => handoffToPm(lastRev, r, f),
+  onLoopFailure: (r) => finish({ revise_rounds: r }),
+  completeReviewFn: completeReview,
+  verdictOfFn: verdictOf,
+  shaOfFn: shaOf,
+  incomplete,
+  reReviewFailSuffix: '，流程终止',
+})
+if (loop.earlyReturn !== null) return loop.earlyReturn
+const { review, fix, rounds, lang2Done } = loop
+let { finalReview, currentSha: currentMemoSha, lang2Sha, reviewPassed } = loop
 
 // 笔记两轮：支线与底稿笔记做两轮语言审查；model_dump/ 下机器报告免审。
 const notesReview =
@@ -676,24 +626,22 @@ if (memoOk && reviewPassed && lang2Sha === null) {
   reviewPassed = false
 } else if (memoOk && reviewPassed && !lang2Done && lang2Sha !== preLang2Sha && !reviewTracker.capReached()) {
   currentMemoSha = lang2Sha
-  const finalCheckRaw = await agent(
-    `终稿审稿（语言修改后）：审阅 ${memoPath}（被审草稿 sha256：${lang2Sha}；模型 ${modelPath}；${W}/model/*.xlsx 只读不改）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决，validate_memo 仍 0 FAIL。按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
-    { agentType: 'dalton-reviewer', label: '终稿审稿', phase: '修订', schema: VERDICT, reviewDraft: memoPath }
-  )
-  if (finalCheckRaw === null) {
-    incomplete.push('终稿审稿失败')
-    reviewPassed = false
-  } else if (!completeReview(finalCheckRaw)) {
-    incomplete.push('终稿审稿结果未覆盖 1–9 项检查，按审稿失败处理')
-    reviewPassed = false
-  } else {
-    const finalCheck = reviewTracker.consume(finalCheckRaw)
-    finalReview = finalCheck
-    reviewPassed = verdictOf(finalCheck) === 'pass'
-    if (!reviewPassed && reviewTracker.capReached()) {
-      return await handoffToPm(finalCheck)
-    }
-  }
+  const finalRes = await runFinalReviewCheck({
+    runFinalReview: () =>
+      agent(
+        `终稿审稿（语言修改后）：审阅 ${memoPath}（被审草稿 sha256：${lang2Sha}；模型 ${modelPath}；${W}/model/*.xlsx 只读不改）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决，validate_memo 仍 0 FAIL。按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
+        { agentType: 'dalton-reviewer', label: '终稿审稿', phase: '修订', schema: VERDICT, reviewDraft: memoPath }
+      ),
+    reviewTracker,
+    completeReviewFn: completeReview,
+    verdictOfFn: verdictOf,
+    incomplete,
+    onHandoff: (fc) => handoffToPm(fc, rounds, fix),
+    currentFinalReview: finalReview,
+  })
+  if (finalRes.earlyReturn !== null) return finalRes.earlyReturn
+  finalReview = finalRes.finalReview
+  reviewPassed = finalRes.reviewPassed
 }
 
 const kp =

@@ -1803,7 +1803,6 @@ async def _drive_workflow(
     *,
     default: Any,
     journal_source: str | None = None,
-    progress_path: str | None = None,
 ) -> tuple[Any, WorkflowDriver, Any, Any]:
     """Run the shipped initial-coverage script through the real engine with
     the real driver as host; children are answered by ``by_label``."""
@@ -1841,41 +1840,24 @@ async def _drive_workflow(
         source="inline",
         caps=_caps(),
         journal_source=journal_source,
-        progress_path=progress_path,
     )
-    from src.dalton.workflows.modeling_lock import bind_script_run_context
-
     driver = WorkflowDriver(spec)
     driver._sem = asyncio.Semaphore(8)
-    prior_review_rounds = await driver._journal.ensure_review_rounds_loaded()
-    prior_result = await driver._journal.load_prior_result()
-    prior_draft_reviews = await driver._journal.load_prior_draft_reviews()
     spec_host = create_autospec(WorkflowHost, instance=True)
     spec_host.agent.side_effect = driver.agent
     spec_host.phase.side_effect = driver.phase
     spec_host.log.side_effect = driver.log
-    script_args = bind_script_run_context(
+    outcome = await run_workflow_script(
+        script,
         {
             "ticker": "META",
             "company": "Meta",
             "workspace_dir": ".",
             "as_of": "2026-10-23",
         },
-        run_id=driver.wf_task_id,
-        run_dir=driver.base_rel,
-        resumed_from=journal_source,
-        prior_review_rounds=prior_review_rounds,
-        prior_result=prior_result,
-        prior_draft_reviews=prior_draft_reviews,
-    )
-    outcome = await run_workflow_script(
-        script,
-        script_args,
         spec_host,
         WorkflowLimits(memory_limit_mb=64, cpu_budget_s=60.0),
     )
-    if outcome.status == "completed":
-        await driver._write_json("result.json", outcome.result)
     return outcome, driver, dispatcher, backend
 
 
@@ -2275,7 +2257,7 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
             return Writes(
                 _ok(
                     {
-                        "files": [draft_path, q_path, uw_path],
+                        "files": [draft_path, q_path],
                         "summary": "成稿 v1",
                         "sha256": draft_v1_raw_sha,
                         "underwriting_version": 1,
@@ -2286,7 +2268,7 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
         return Writes(
             _ok(
                 {
-                    "files": [draft_path, q_path, uw_path],
+                    "files": [draft_path, q_path],
                     "summary": "成稿 v2（按新摘要重跑）",
                     "sha256": draft_v2_raw_sha,
                     "underwriting_version": 2,
@@ -2455,14 +2437,11 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
                         entry["recorded_at"] = ts
                 store[k] = json.dumps(doc)
 
-    progress_path = "./research/2026-10-23-ic/.progress.json"
-
     # 1) Run 1 (started at 100.0): pauses at 赔率摘要核验 before 初筛成稿
     outcome1, driver1, dispatcher1, backend1 = await _drive_workflow(
         {},
         by_label,
         default=_generic_writes,
-        progress_path=progress_path,
     )
     assert outcome1.status == "completed", outcome1.error
     assert outcome1.result["ok"] is False
@@ -2496,7 +2475,6 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
         by_label,
         default=_generic_writes,
         journal_source=source1,
-        progress_path=progress_path,
     )
     assert outcome2.status == "completed", outcome2.error
     assert outcome2.result["ok"] is False
@@ -2532,15 +2510,14 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
     )
     store3 = dict(backend2.writes)
 
-    # 5) Run 3 (resume=run2, started at 200.0): resuming from Run 2's needs_reunderwrite=true
-    #    pause reuses the existing draft directly and skips 初筛成稿 / 语言审查 1 / 审稿;
-    #    only 赔率摘要核验, 修订 1 (v2), 复审 1, 笔记语言审查, 语言审查 2, 赔率摘要复核 run.
+    # 5) Run 3 (resume=run2, started at 200.0): normal cache replay reuses branches,
+    #    初筛成稿 (not bound to underwriting-summary.md) and 语言审查 1; 审稿 and 修订 1
+    #    re-run against v2 summary, syncing the new payoff into the draft, then 复审 1 passes.
     outcome3, driver3, dispatcher3, backend3 = await _drive_workflow(
         store3,
         by_label,
         default=_generic_writes,
         journal_source=source2,
-        progress_path=progress_path,
     )
     assert outcome3.status == "completed", outcome3.error
     assert outcome3.result["ok"] is True, outcome3.result["incomplete"]
@@ -2555,10 +2532,10 @@ async def test_initial_coverage_e2e_pause_reunderwrite_resume_and_check_done(
         "知识层草案",
         "初筛成稿",
         "语言审查 1",
-        "审稿",
     ):
-        assert cached not in dispatched3, f"{cached} must hit cache on reunderwrite resume"
+        assert cached not in dispatched3, f"{cached} must hit cache on resume"
     assert "赔率摘要核验" in dispatched3
+    assert "审稿" in dispatched3
     assert "修订 1" in dispatched3
     assert "复审 1" in dispatched3
     assert "赔率摘要复核" in dispatched3
@@ -2704,672 +2681,30 @@ async def test_superseded_artifacts_stay_cached_across_two_hop_resume() -> None:
     assert replayed_3 is not None, "two-hop resume must keep superseded branch cached"
 
 
-@pytest.mark.asyncio
-async def test_cross_resume_review_rounds_persisted_in_progress_and_caps_at_three() -> None:
-    """Cumulative review_rounds persists in .progress.json & status.json across resumes:
-    - Run 1: 审稿(1, revise) -> 修订 1(needs_reunderwrite=true) -> pauses (review_rounds=1)
-    - Run 2 (resume=run1, v2 summary): replays 审稿(stays 1), runs 修订 1 -> 复审 1(2, revise) ->
-      in-run 修订 2(needs_reunderwrite=true) -> pauses (review_rounds=2)
-    - Run 3 (resume=run2, v3 summary): reads back review_rounds=2 from .progress.json,
-      replays 审稿/修订 1/复审 1, runs 修订 2 -> 复审 2(3, still revise) ->
-      writes review-open-items.md and ends with PM handoff (do_not_resume=True)."""
-    from tests.unit.dalton.test_check_done import (
-        DEFAULT_IC_DRAFT,
-        DEFAULT_IC_PROPOSAL,
-        DEFAULT_IC_QUESTIONS,
-    )
-
-    bg_path = "./drafts/2026-10-23-background.md"
-    ind_path = "./research/2026-10-23-ic/industry.md"
-    lens_json = "./research/2026-10-23-ic/lenses.json"
-    lens_md = "./drafts/2026-10-23-lenses.md"
-    val_data = "./research/2026-10-23-ic/valuation-data.json"
-    val_md = "./research/2026-10-23-ic/valuation.md"
-    comps_xlsx = "./research/2026-10-23-ic/comps.xlsx"
-    bb_path = "./research/2026-10-23-ic/bullbear-quick.md"
-    q_path = "./research/2026-10-23-ic/questions.md"
-    proposal_path = "./research/2026-10-23-ic/knowledge-proposal.json"
-    uw_path = "./research/2026-10-23-ic/underwriting-summary.md"
-    draft_path = "./drafts/2026-10-23-initial-coverage.md"
-    progress_path = "./research/2026-10-23-ic/.progress.json"
-    open_items_path = "./research/2026-10-23-ic/review-open-items.md"
-
-    draft_v1 = DEFAULT_IC_DRAFT + "\nv1\n"
-    draft_v1_sha = hashlib.sha256(draft_v1.encode("utf-8")).hexdigest()
-    draft_v2 = DEFAULT_IC_DRAFT + "\nv2\n"
-    draft_v2_sha = hashlib.sha256(draft_v2.encode("utf-8")).hexdigest()
-    draft_v3 = DEFAULT_IC_DRAFT + "\nv3\n"
-    draft_v3_sha = hashlib.sha256(draft_v3.encode("utf-8")).hexdigest()
-
-    def _uw_ver(backend: Any) -> int:
-        first_line = backend.files.get(uw_path, "").splitlines()[0]
-        if "版本 3" in first_line:
-            return 3
-        if "版本 2" in first_line:
-            return 2
-        return 1
-
-    def _probe_answer(prompt: str, _backend: Any) -> Immediate:
-        paths = [
-            line[2:].split("（")[0].strip()
-            for line in prompt.splitlines()
-            if line.startswith("- ") and "|" not in line
-        ]
-        return Immediate(_ok({"files": [f"{p}|ok" for p in paths]}))
-
-    def _draft_probe(_prompt: str, backend: Any) -> Immediate:
-        return Immediate(
-            _ok({"files": [draft_path], "draft_content": backend.files.get(draft_path, "absent")})
-        )
-
-    def _uw_probe(_prompt: str, backend: Any) -> Immediate:
-        first_line = backend.files[uw_path].splitlines()[0]
-        return Immediate(_ok({"files": [uw_path], "exists": True, "first_line": first_line}))
-
-    def _rev1_writer(_prompt: str, backend: Any) -> Writes:
-        ver = _uw_ver(backend)
-        if ver == 1:
-            return Writes(
-                _ok(
-                    {
-                        "files": [draft_path, q_path, uw_path, proposal_path],
-                        "summary": "需改赔率至 v2",
-                        "sha256": draft_v1_sha,
-                        "needs_reunderwrite": True,
-                        "underwriting_version": 1,
-                    }
-                ),
-                {draft_path: draft_v1, q_path: DEFAULT_IC_QUESTIONS, proposal_path: DEFAULT_IC_PROPOSAL},
-            )
-        if ver == 2:
-            return Writes(
-                _ok(
-                    {
-                        "files": [draft_path, q_path, uw_path, proposal_path],
-                        "summary": "已同步 v2 赔率",
-                        "sha256": draft_v2_sha,
-                        "needs_reunderwrite": False,
-                        "underwriting_version": 2,
-                    }
-                ),
-                {draft_path: draft_v2, q_path: DEFAULT_IC_QUESTIONS, proposal_path: DEFAULT_IC_PROPOSAL},
-            )
-        return Writes(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path, proposal_path],
-                    "summary": "已同步 v3 赔率",
-                    "sha256": draft_v3_sha,
-                    "needs_reunderwrite": False,
-                    "underwriting_version": 3,
-                }
-            ),
-            {draft_path: draft_v3, q_path: DEFAULT_IC_QUESTIONS, proposal_path: DEFAULT_IC_PROPOSAL},
-        )
-
-    def _rev2_writer(_prompt: str, backend: Any) -> Writes:
-        return Writes(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path, proposal_path],
-                    "summary": "需再改赔率至 v3",
-                    "sha256": draft_v2_sha,
-                    "needs_reunderwrite": True,
-                    "underwriting_version": 2,
-                }
-            ),
-            {draft_path: draft_v2, q_path: DEFAULT_IC_QUESTIONS, proposal_path: DEFAULT_IC_PROPOSAL},
-        )
-
-    def _rereview1_answer(_prompt: str, backend: Any) -> Immediate:
-        if _uw_ver(backend) >= 3:
-            return Immediate(
-                _ok(
-                    {
-                        "files": [draft_path, q_path, uw_path],
-                        "verdict": "revise",
-                        "summary": "第 3 轮复审：退出倍数依据仍不足",
-                        "must_fix": ["估值倍数依据不足"],
-                        "items": items_revise,
-                    }
-                )
-            )
-        return Immediate(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path],
-                    "verdict": "revise",
-                    "summary": "第 2 轮复审：悲观倍数偏高",
-                    "must_fix": ["下调悲观情景倍数"],
-                    "items": items_revise,
-                }
-            )
-        )
-
-    def _lang2_writer(_prompt: str, backend: Any) -> Writes:
-        cur = backend.files.get(draft_path, draft_v3)
-        cur_sha = hashlib.sha256(cur.encode("utf-8")).hexdigest()
-        return Writes(
-            _ok({"files": [draft_path], "summary": "ok", "sha256": cur_sha}),
-            {draft_path: cur},
-        )
-
-    def _open_items_writer(prompt: str, _backend: Any) -> Writes:
-        return Writes(
-            _ok({"files": [open_items_path], "summary": "已写入 1 条未决项"}),
-            {open_items_path: prompt},
-        )
-
-    items_revise = [
-        {"check": n, "result": "revise" if n == 5 else "pass", "reason": "ok"}
-        for n in range(1, 10)
-    ]
-    by_label = {
-        "公司背景": Writes(_ok({"files": [bg_path], "summary": "ok"}), {bg_path: "背景" * 200}),
-        "行业支线": Writes(_ok({"files": [ind_path], "summary": "ok"}), {ind_path: "行业" * 200}),
-        "财务镜头": Writes(
-            _ok({"files": [lens_json, lens_md], "summary": "ok"}),
-            {lens_json: json.dumps({"lenses": ["l" * 20] * 3}), lens_md: "镜头" * 200},
-        ),
-        "估值取数": Writes(_ok({"files": [val_data], "summary": "ok"}), {val_data: json.dumps({"pe": 15})}),
-        "支线核验": _probe_answer,
-        "估值历史与可比": Writes(
-            _ok({"files": [val_md, comps_xlsx], "summary": "ok"}),
-            {val_md: "估值" * 200, comps_xlsx: "x" * 1200},
-        ),
-        "bull/bear 快速版": Writes(_ok({"files": [bb_path], "summary": "ok"}), {bb_path: "多空" * 200}),
-        "草稿探测": _draft_probe,
-        "知识层草案": Writes(
-            _ok({"files": [proposal_path], "summary": "ok"}), {proposal_path: DEFAULT_IC_PROPOSAL}
-        ),
-        "赔率摘要核验": _uw_probe,
-        "初筛成稿": Writes(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path],
-                    "summary": "成稿 v1",
-                    "sha256": draft_v1_sha,
-                    "underwriting_version": 1,
-                }
-            ),
-            {draft_path: draft_v1, q_path: DEFAULT_IC_QUESTIONS},
-        ),
-        "语言审查 1": Writes(
-            _ok({"files": [draft_path], "summary": "ok", "sha256": draft_v1_sha}),
-            {draft_path: draft_v1},
-        ),
-        "语言审查 2": _lang2_writer,
-        "审稿": Immediate(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path],
-                    "verdict": "revise",
-                    "summary": "第 1 轮审稿：乐观倍数偏高",
-                    "must_fix": ["下调乐观情景倍数"],
-                    "items": items_revise,
-                }
-            )
-        ),
-        "修订 1": _rev1_writer,
-        "复审 1": _rereview1_answer,
-        "修订 2": _rev2_writer,
-        "审稿未决清单": _open_items_writer,
-    }
-
-    init_store = {uw_path: "已保存 thesis 版本 1\n赔率摘要 v1\n"}
-
-    # Run 1: 审稿(1) -> 修订 1(needs_reunderwrite=true) -> pauses with review_rounds=1
-    out1, drv1, disp1, bk1 = await _drive_workflow(
-        init_store, by_label, default=_generic_writes, progress_path=progress_path
-    )
-    assert out1.status == "completed", out1.error
-    assert out1.result["ok"] is False
-    assert out1.result["needs_reunderwrite"] is True
-    assert out1.result["review_rounds"] == 1
-    assert json.loads(bk1.writes[progress_path])["review_rounds"] == 1
-    src1 = f".agents/threads/short-1/workflows/{drv1.wf_task_id}"
-
-    # Main agent updates underwriting-summary.md to v2
-    store2 = dict(bk1.writes)
-    store2[uw_path] = "已保存 thesis 版本 2\n赔率摘要 v2\n"
-
-    # Run 2 (resume=run1): resumes directly from pause point (skips 初筛成稿 / 语言审查 1 / 审稿),
-    # runs 修订 1 -> 复审 1(2) -> 修订 2(needs_reunderwrite=true) -> pauses with review_rounds=2
-    out2, drv2, disp2, bk2 = await _drive_workflow(
-        store2,
-        by_label,
-        default=_generic_writes,
-        journal_source=src1,
-        progress_path=progress_path,
-    )
-    assert out2.status == "completed", out2.error
-    assert out2.result["ok"] is False
-    assert out2.result["needs_reunderwrite"] is True
-    assert out2.result["review_rounds"] == 2
-    assert json.loads(bk2.writes[progress_path])["review_rounds"] == 2
-    dispatched2 = [str(c["description"]) for c in disp2.calls]
-    assert "初筛成稿" not in dispatched2
-    assert "审稿" not in dispatched2
-    assert "修订 1" in dispatched2 and "复审 1" in dispatched2 and "修订 2" in dispatched2
-    src2 = f".agents/threads/short-1/workflows/{drv2.wf_task_id}"
-
-    # Main agent updates underwriting-summary.md to v3
-    store3 = dict(bk2.writes)
-    store3[uw_path] = "已保存 thesis 版本 3\n赔率摘要 v3\n"
-
-    # Run 3 (resume=run2): reads back review_rounds=2 from .progress.json and resumes directly
-    # from Run 2's pause point (reusing 复审 1's must_fix), runs 修订 1(v3) -> 语言审查 2 ->
-    # 复审 1(3, revise) -> PM handoff!
-    out3, drv3, disp3, bk3 = await _drive_workflow(
-        store3,
-        by_label,
-        default=_generic_writes,
-        journal_source=src2,
-        progress_path=progress_path,
-    )
-    assert out3.status == "completed", out3.error
-    res3 = out3.result
-    assert res3["ok"] is False
-    assert res3["handoff_to_pm"] is True
-    assert res3["do_not_resume"] is True
-    assert res3["review_rounds"] == 3
-    assert res3["review_open_items"] == open_items_path
-    assert res3["open_items"] == ["估值倍数依据不足"]
-    assert "不要再续跑" in res3["pm_instruction"]
-    assert "向用户报告剩余问题" in res3["pm_instruction"]
-    assert open_items_path in bk3.writes
-    assert "估值倍数依据不足" in bk3.writes[open_items_path]
-    assert json.loads(bk3.writes[progress_path])["review_rounds"] == 3
-
-    dispatched3 = [str(c["description"]) for c in disp3.calls]
-    for cached in ("公司背景", "行业支线", "财务镜头", "估值取数", "初筛成稿", "语言审查 1", "审稿"):
-        assert cached not in dispatched3, f"{cached} must not re-run on Run 3"
-    assert dispatched3.index("修订 1") < dispatched3.index("语言审查 2") < dispatched3.index("复审 1")
-    assert "审稿未决清单" in dispatched3
-
-
-@pytest.mark.asyncio
-async def test_normal_resume_with_changed_underwriting_summary_reruns_initial_draft() -> None:
-    """Codex high 1: on a normal resume (e.g. after 审稿 block, NOT a needs_reunderwrite=true
-    pause), changing underwriting-summary.md MUST invalidate 初筛成稿 so it re-runs with
-    the new summary instead of reusing a stale draft."""
-    from tests.unit.dalton.test_check_done import (
-        DEFAULT_IC_DRAFT,
-        DEFAULT_IC_PROPOSAL,
-        DEFAULT_IC_QUESTIONS,
-    )
-
-    bg_path = "./drafts/2026-10-23-background.md"
-    ind_path = "./research/2026-10-23-ic/industry.md"
-    lens_json = "./research/2026-10-23-ic/lenses.json"
-    lens_md = "./drafts/2026-10-23-lenses.md"
-    val_data = "./research/2026-10-23-ic/valuation-data.json"
-    val_md = "./research/2026-10-23-ic/valuation.md"
-    comps_xlsx = "./research/2026-10-23-ic/comps.xlsx"
-    bb_path = "./research/2026-10-23-ic/bullbear-quick.md"
-    q_path = "./research/2026-10-23-ic/questions.md"
-    proposal_path = "./research/2026-10-23-ic/knowledge-proposal.json"
-    uw_path = "./research/2026-10-23-ic/underwriting-summary.md"
-    draft_path = "./drafts/2026-10-23-initial-coverage.md"
-    progress_path = "./research/2026-10-23-ic/.progress.json"
-
-    draft_v1 = DEFAULT_IC_DRAFT + "\nnormal-v1\n"
-    draft_v1_sha = hashlib.sha256(draft_v1.encode("utf-8")).hexdigest()
-    draft_v2 = DEFAULT_IC_DRAFT + "\nnormal-v2\n"
-    draft_v2_sha = hashlib.sha256(draft_v2.encode("utf-8")).hexdigest()
-
-    def _uw_ver(backend: Any) -> int:
-        return 2 if "版本 2" in backend.files.get(uw_path, "").splitlines()[0] else 1
-
-    def _probe_answer(prompt: str, _backend: Any) -> Immediate:
-        paths = [
-            line[2:].split("（")[0].strip()
-            for line in prompt.splitlines()
-            if line.startswith("- ") and "|" not in line
-        ]
-        return Immediate(_ok({"files": [f"{p}|ok" for p in paths]}))
-
-    def _draft_writer(_prompt: str, backend: Any) -> Writes:
-        if _uw_ver(backend) == 1:
-            return Writes(
-                _ok({"files": [draft_path, q_path, uw_path], "summary": "v1", "sha256": draft_v1_sha, "underwriting_version": 1}),
-                {draft_path: draft_v1, q_path: DEFAULT_IC_QUESTIONS},
-            )
-        return Writes(
-            _ok({"files": [draft_path, q_path, uw_path], "summary": "v2", "sha256": draft_v2_sha, "underwriting_version": 2}),
-            {draft_path: draft_v2, q_path: DEFAULT_IC_QUESTIONS},
-        )
-
-    def _lang_writer(_prompt: str, backend: Any) -> Writes:
-        cur = backend.files[draft_path]
-        sha = hashlib.sha256(cur.encode("utf-8")).hexdigest()
-        return Writes(_ok({"files": [draft_path], "summary": "ok", "sha256": sha}), {draft_path: cur})
-
-    items_ok = [{"check": n, "result": "pass", "reason": "ok"} for n in range(1, 10)]
-
-    def _review_answer(_prompt: str, backend: Any) -> Immediate:
-        if _uw_ver(backend) == 1:
-            return Immediate(
-                _ok(
-                    {
-                        "files": [draft_path, q_path, uw_path],
-                        "verdict": "block",
-                        "summary": "赔率前提需重审",
-                        "must_fix": ["重算赔率"],
-                        "items": items_ok,
-                    }
-                )
-            )
-        return Immediate(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path],
-                    "verdict": "pass",
-                    "summary": "v2 通过",
-                    "must_fix": [],
-                    "items": items_ok,
-                }
-            )
-        )
-
-    def _verify_all(prompt: str, backend: Any) -> Immediate:
-        paths = [line[2:].strip() for line in prompt.splitlines() if line.startswith("- ")]
-        out = []
-        for p in paths:
-            content = backend.files.get(p, "sidecar")
-            out.append(f"{p}|{hashlib.sha256(content.encode('utf-8')).hexdigest()}")
-        return Immediate(_ok({"files": out}))
-
-    by_label = {
-        "公司背景": Writes(_ok({"files": [bg_path], "summary": "ok"}), {bg_path: "背景" * 200}),
-        "行业支线": Writes(_ok({"files": [ind_path], "summary": "ok"}), {ind_path: "行业" * 200}),
-        "财务镜头": Writes(
-            _ok({"files": [lens_json, lens_md], "summary": "ok"}),
-            {lens_json: json.dumps({"lenses": ["l" * 20] * 3}), lens_md: "镜头" * 200},
-        ),
-        "估值取数": Writes(_ok({"files": [val_data], "summary": "ok"}), {val_data: json.dumps({"pe": 15})}),
-        "支线核验": _probe_answer,
-        "估值历史与可比": Writes(
-            _ok({"files": [val_md, comps_xlsx], "summary": "ok"}),
-            {val_md: "估值" * 200, comps_xlsx: "x" * 1200},
-        ),
-        "bull/bear 快速版": Writes(_ok({"files": [bb_path], "summary": "ok"}), {bb_path: "多空" * 200}),
-        "草稿探测": lambda _p, bk: Immediate(
-            _ok({"files": [draft_path], "draft_content": bk.files.get(draft_path, "absent")})
-        ),
-        "知识层草案": Writes(
-            _ok({"files": [proposal_path], "summary": "ok"}), {proposal_path: DEFAULT_IC_PROPOSAL}
-        ),
-        "赔率摘要核验": lambda _p, bk: Immediate(
-            _ok({"files": [uw_path], "exists": True, "first_line": bk.files[uw_path].splitlines()[0]})
-        ),
-        "赔率摘要复核": lambda _p, bk: Immediate(
-            _ok({"files": [uw_path, draft_path], "exists": True, "first_line": bk.files[uw_path].splitlines()[0]})
-        ),
-        "初筛成稿": _draft_writer,
-        "语言审查 1": _lang_writer,
-        "语言审查 2": _lang_writer,
-        "审稿": _review_answer,
-        "笔记语言审查": Immediate(_ok({"files": [bg_path], "summary": "ok"})),
-        "产物核验": _verify_all,
-    }
-
-    # Run 1: 审稿 returns block (NOT needs_reunderwrite pause)
-    out1, drv1, _disp1, bk1 = await _drive_workflow(
-        {uw_path: "已保存 thesis 版本 1\n赔率摘要 v1\n"},
-        by_label,
-        default=_generic_writes,
-        progress_path=progress_path,
-    )
-    assert out1.status == "completed", out1.error
-    assert out1.result["ok"] is False
-    assert "blocked" in out1.result and not out1.result.get("needs_reunderwrite")
-    src1 = f".agents/threads/short-1/workflows/{drv1.wf_task_id}"
-
-    # Main agent updates underwriting-summary.md to v2 while leaving draft_v1 untouched
-    store2 = dict(bk1.writes)
-    store2[uw_path] = "已保存 thesis 版本 2\n赔率摘要 v2\n"
-
-    # Run 2 (normal resume): 初筛成稿 MUST re-run (branches still cached)
-    out2, _drv2, disp2, _bk2 = await _drive_workflow(
-        store2,
-        by_label,
-        default=_generic_writes,
-        journal_source=src1,
-        progress_path=progress_path,
-    )
-    assert out2.status == "completed", out2.error
-    assert out2.result["ok"] is True, out2.result["incomplete"]
-    dispatched2 = [str(c["description"]) for c in disp2.calls]
-    assert "初筛成稿" in dispatched2, "normal resume must re-run 初筛成稿 when underwriting-summary.md changed"
-    for cached in ("公司背景", "行业支线", "财务镜头", "估值取数", "估值历史与可比", "bull/bear 快速版", "知识层草案"):
-        assert cached not in dispatched2
-
-
-@pytest.mark.asyncio
-async def test_revision_timeout_resume_continues_from_last_valid_review_without_rerunning_first_review() -> None:
-    """Codex high 2: 审稿(revise, r1) -> 修订 1(edits draft) -> 复审 1(revise, r2) ->
-    修订 2 times out. Resuming MUST replay 审稿 / 修订 1 / 复审 1 (not re-dispatch 审稿
-    and burn round 3), run 修订 2 with 复审 1's must_fix -> 语言审查 2 -> 复审 2(round 3)
-    on the revised draft, and pass without triggering a 4th review."""
-    from tests.unit.dalton.test_check_done import (
-        DEFAULT_IC_DRAFT,
-        DEFAULT_IC_PROPOSAL,
-        DEFAULT_IC_QUESTIONS,
-    )
-
-    bg_path = "./drafts/2026-10-23-background.md"
-    ind_path = "./research/2026-10-23-ic/industry.md"
-    lens_json = "./research/2026-10-23-ic/lenses.json"
-    lens_md = "./drafts/2026-10-23-lenses.md"
-    val_data = "./research/2026-10-23-ic/valuation-data.json"
-    val_md = "./research/2026-10-23-ic/valuation.md"
-    comps_xlsx = "./research/2026-10-23-ic/comps.xlsx"
-    bb_path = "./research/2026-10-23-ic/bullbear-quick.md"
-    q_path = "./research/2026-10-23-ic/questions.md"
-    proposal_path = "./research/2026-10-23-ic/knowledge-proposal.json"
-    uw_path = "./research/2026-10-23-ic/underwriting-summary.md"
-    draft_path = "./drafts/2026-10-23-initial-coverage.md"
-    progress_path = "./research/2026-10-23-ic/.progress.json"
-
-    draft_v1 = DEFAULT_IC_DRAFT + "\ntimeout-v1\n"
-    draft_v1_sha = hashlib.sha256(draft_v1.encode("utf-8")).hexdigest()
-    draft_v2 = DEFAULT_IC_DRAFT + "\ntimeout-v2\n"
-    draft_v2_sha = hashlib.sha256(draft_v2.encode("utf-8")).hexdigest()
-    draft_v3 = DEFAULT_IC_DRAFT + "\ntimeout-v3\n"
-    draft_v3_sha = hashlib.sha256(draft_v3.encode("utf-8")).hexdigest()
-    draft_v3_lang2 = DEFAULT_IC_DRAFT + "\ntimeout-v3-lang2\n"
-    draft_v3_lang2_sha = hashlib.sha256(draft_v3_lang2.encode("utf-8")).hexdigest()
-
-    items_revise = [
-        {"check": n, "result": "revise" if n == 5 else "pass", "reason": "ok"}
-        for n in range(1, 10)
-    ]
-    items_pass = [{"check": n, "result": "pass", "reason": "ok"} for n in range(1, 10)]
-
-    def _probe_answer(prompt: str, _backend: Any) -> Immediate:
-        paths = [
-            line[2:].split("（")[0].strip()
-            for line in prompt.splitlines()
-            if line.startswith("- ") and "|" not in line
-        ]
-        return Immediate(_ok({"files": [f"{p}|ok" for p in paths]}))
-
-    def _verify_all(prompt: str, backend: Any) -> Immediate:
-        paths = [line[2:].strip() for line in prompt.splitlines() if line.startswith("- ")]
-        out = []
-        for p in paths:
-            content = backend.files.get(p, "sidecar")
-            out.append(f"{p}|{hashlib.sha256(content.encode('utf-8')).hexdigest()}")
-        return Immediate(_ok({"files": out}))
-
-    rev2_should_timeout = True
-    rev2_prompts: list[str] = []
-    rereview2_prompts: list[str] = []
-
-    def _rev2_handler(prompt: str, _backend: Any) -> Any:
-        rev2_prompts.append(prompt)
-        if rev2_should_timeout:
-            return Fail("child timed out")
-        return Writes(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path, proposal_path],
-                    "summary": "第 2 轮修订完成",
-                    "sha256": draft_v3_sha,
-                    "needs_reunderwrite": False,
-                    "underwriting_version": 1,
-                }
-            ),
-            {draft_path: draft_v3, q_path: DEFAULT_IC_QUESTIONS, proposal_path: DEFAULT_IC_PROPOSAL},
-        )
-
-    def _rereview2_handler(prompt: str, _backend: Any) -> Immediate:
-        rereview2_prompts.append(prompt)
-        return Immediate(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path],
-                    "verdict": "pass",
-                    "summary": "第 3 轮复审通过",
-                    "must_fix": [],
-                    "items": items_pass,
-                }
-            )
-        )
-
-    by_label = {
-        "公司背景": Writes(_ok({"files": [bg_path], "summary": "ok"}), {bg_path: "背景" * 200}),
-        "行业支线": Writes(_ok({"files": [ind_path], "summary": "ok"}), {ind_path: "行业" * 200}),
-        "财务镜头": Writes(
-            _ok({"files": [lens_json, lens_md], "summary": "ok"}),
-            {lens_json: json.dumps({"lenses": ["l" * 20] * 3}), lens_md: "镜头" * 200},
-        ),
-        "估值取数": Writes(_ok({"files": [val_data], "summary": "ok"}), {val_data: json.dumps({"pe": 15})}),
-        "支线核验": _probe_answer,
-        "估值历史与可比": Writes(
-            _ok({"files": [val_md, comps_xlsx], "summary": "ok"}),
-            {val_md: "估值" * 200, comps_xlsx: "x" * 1200},
-        ),
-        "bull/bear 快速版": Writes(_ok({"files": [bb_path], "summary": "ok"}), {bb_path: "多空" * 200}),
-        "草稿探测": lambda _p, bk: Immediate(
-            _ok({"files": [draft_path], "draft_content": bk.files.get(draft_path, "absent")})
-        ),
-        "知识层草案": Writes(
-            _ok({"files": [proposal_path], "summary": "ok"}), {proposal_path: DEFAULT_IC_PROPOSAL}
-        ),
-        "赔率摘要核验": lambda _p, bk: Immediate(
-            _ok({"files": [uw_path], "exists": True, "first_line": bk.files[uw_path].splitlines()[0]})
-        ),
-        "赔率摘要复核": lambda _p, bk: Immediate(
-            _ok({"files": [uw_path, draft_path], "exists": True, "first_line": bk.files[uw_path].splitlines()[0]})
-        ),
-        "初筛成稿": Writes(
-            _ok({"files": [draft_path, q_path, uw_path], "summary": "v1", "sha256": draft_v1_sha, "underwriting_version": 1}),
-            {draft_path: draft_v1, q_path: DEFAULT_IC_QUESTIONS},
-        ),
-        "语言审查 1": Writes(
-            _ok({"files": [draft_path], "summary": "l1", "sha256": draft_v1_sha}),
-            {draft_path: draft_v1},
-        ),
-        "审稿": Immediate(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path],
-                    "verdict": "revise",
-                    "summary": "r1 revise",
-                    "must_fix": ["首审问题 A"],
-                    "items": items_revise,
-                }
-            )
-        ),
-        "修订 1": Writes(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path, proposal_path],
-                    "summary": "r1 fixed",
-                    "sha256": draft_v2_sha,
-                    "needs_reunderwrite": False,
-                    "underwriting_version": 1,
-                }
-            ),
-            {draft_path: draft_v2, q_path: DEFAULT_IC_QUESTIONS, proposal_path: DEFAULT_IC_PROPOSAL},
-        ),
-        "复审 1": Immediate(
-            _ok(
-                {
-                    "files": [draft_path, q_path, uw_path],
-                    "verdict": "revise",
-                    "summary": "r2 revise",
-                    "must_fix": ["第 2 轮复审遗留项 B"],
-                    "items": items_revise,
-                }
-            )
-        ),
-        "修订 2": _rev2_handler,
-        "语言审查 2": Writes(
-            _ok({"files": [draft_path], "summary": "l2 polished", "sha256": draft_v3_lang2_sha}),
-            {draft_path: draft_v3_lang2},
-        ),
-        "复审 2": _rereview2_handler,
-        "笔记语言审查": Immediate(_ok({"files": [bg_path], "summary": "ok"})),
-        "产物核验": _verify_all,
-    }
-
-    # Run 1: 审稿(1) -> 修订 1(v2) -> 复审 1(2, revise) -> 修订 2 times out
-    out1, drv1, _disp1, bk1 = await _drive_workflow(
-        {uw_path: "已保存 thesis 版本 1\n赔率摘要 v1\n"},
-        by_label,
-        default=_generic_writes,
-        progress_path=progress_path,
-    )
-    assert out1.status == "completed", out1.error
-    assert out1.result["ok"] is False
-    assert out1.result["review_rounds"] == 2
-    assert json.loads(bk1.writes[progress_path])["review_rounds"] == 2
-    src1 = f".agents/threads/short-1/workflows/{drv1.wf_task_id}"
-
-    # Run 2 (resume): 修订 2 succeeds; 审稿/修订 1/复审 1 MUST replay without burning round 3
-    rev2_should_timeout = False
-    out2, _drv2, disp2, _bk2 = await _drive_workflow(
-        dict(bk1.writes),
-        by_label,
-        default=_generic_writes,
-        journal_source=src1,
-        progress_path=progress_path,
-    )
-    assert out2.status == "completed", out2.error
-    assert out2.result["ok"] is True, out2.result["incomplete"]
-    assert out2.result["review_rounds"] == 3
-    dispatched2 = [str(c["description"]) for c in disp2.calls]
-    for cached in ("初筛成稿", "语言审查 1", "审稿", "修订 1", "复审 1"):
-        assert cached not in dispatched2, f"{cached} must replay on revision-timeout resume"
-    assert dispatched2.index("修订 2") < dispatched2.index("语言审查 2") < dispatched2.index("复审 2")
-    assert "终稿审稿" not in dispatched2, "round-3 pass after 语言审查 2 must not trigger a 4th review"
-    assert "第 2 轮复审遗留项 B" in rev2_prompts[-1], "修订 2 must inherit 复审 1's must_fix"
-    assert draft_v3_lang2_sha in rereview2_prompts[-1], "round 3 复审 2 must review the revised & polished draft"
-
 
 @pytest.mark.asyncio
 async def test_read_only_probe_and_reviewer_replays_do_not_rewrite_recorded_artifact_hashes() -> None:
-    """Codex simplifier 2: replaying a read-only probe (check_files=False) or a
-    report reviewer must keep its recorded artifact hashes instead of overwriting
-    them with current disk hashes."""
+    """Replaying a read-only probe (check_files=False) or a report reviewer whose
+    non-draft artifact was superseded keeps its recorded artifact hashes instead
+    of overwriting them with current disk hashes; a reviewer whose draft changed
+    never replays."""
     from src.dalton.workflows.journal import WorkflowJournal, prompt_digest
 
     draft_path = "drafts/2026-10-23-initial-coverage.md"
-    v1_sha = hashlib.sha256(b"draft v1").hexdigest()
-    v2_sha = hashlib.sha256(b"draft v2").hexdigest()
+    notes_path = "research/2026-10-23-ic/questions.md"
+    draft_sha = hashlib.sha256(b"draft v1").hexdigest()
+    notes_v1_sha = hashlib.sha256(b"notes v1").hexdigest()
+    notes_v2_sha = hashlib.sha256(b"notes v2").hexdigest()
     run1 = ".agents/threads/short-1/workflows/wf-run-1"
     probe_prompt = "verify files"
     review_prompt = "review draft"
-    items_revise = [
-        {"check": n, "result": "revise" if n == 5 else "pass", "reason": "ok"}
-        for n in range(1, 10)
+    items_pass = [
+        {"check": n, "result": "pass", "reason": "ok"} for n in range(1, 10)
     ]
 
     store: dict[str, str] = {
-        draft_path: "draft v2",
+        draft_path: "draft v1",
+        notes_path: "notes v2",
         f"{run1}/journal/支线核验.json": json.dumps(
             {
                 "label": "支线核验",
@@ -3380,8 +2715,8 @@ async def test_read_only_probe_and_reviewer_replays_do_not_rewrite_recorded_arti
                         "subagent_type": "dalton-evidence",
                         "prompt_sha256": prompt_digest(probe_prompt),
                         "status": "ok",
-                        "result": {"files": [f"{draft_path}|ok"]},
-                        "artifacts": [{"path": draft_path, "sha256": v1_sha}],
+                        "result": {"files": [f"{notes_path}|ok"]},
+                        "artifacts": [{"path": notes_path, "sha256": notes_v1_sha}],
                         "replayable": True,
                     }
                 ],
@@ -3398,32 +2733,35 @@ async def test_read_only_probe_and_reviewer_replays_do_not_rewrite_recorded_arti
                         "prompt_sha256": prompt_digest(review_prompt),
                         "status": "ok",
                         "result": {
-                            "files": [draft_path],
-                            "verdict": "revise",
-                            "summary": "revise",
-                            "must_fix": ["fix"],
-                            "items": items_revise,
+                            "files": [draft_path, notes_path],
+                            "verdict": "pass",
+                            "summary": "pass",
+                            "must_fix": [],
+                            "items": items_pass,
                         },
-                        "artifacts": [{"path": draft_path, "sha256": v1_sha}],
+                        "artifacts": [
+                            {"path": draft_path, "sha256": draft_sha},
+                            {"path": notes_path, "sha256": notes_v1_sha},
+                        ],
                         "review_draft": draft_path,
-                        "draft_sha256": v1_sha,
+                        "draft_sha256": draft_sha,
                         "replayable": True,
                     }
                 ],
             }
         ),
-        f"{run1}/journal/修订_1.json": json.dumps(
+        f"{run1}/journal/笔记语言审查.json": json.dumps(
             {
-                "label": "修订 1",
+                "label": "笔记语言审查",
                 "dispatches": [
                     {
                         "seq": 3,
-                        "label": "修订 1",
+                        "label": "笔记语言审查",
                         "subagent_type": "general-purpose",
-                        "prompt_sha256": prompt_digest("revise draft"),
+                        "prompt_sha256": prompt_digest("polish notes"),
                         "status": "ok",
-                        "result": {"files": [draft_path], "summary": "updated"},
-                        "artifacts": [{"path": draft_path, "sha256": v2_sha}],
+                        "result": {"files": [notes_path], "summary": "polished"},
+                        "artifacts": [{"path": notes_path, "sha256": notes_v2_sha}],
                         "replayable": True,
                     }
                 ],
@@ -3442,501 +2780,30 @@ async def test_read_only_probe_and_reviewer_replays_do_not_rewrite_recorded_arti
         "支线核验", probe_prompt, subagent_type="dalton-evidence", check_files=False
     )
     assert probe_hit is not None
-    assert probe_hit["artifacts"] == [{"path": draft_path, "sha256": v1_sha}]
+    assert probe_hit["artifacts"] == [{"path": notes_path, "sha256": notes_v1_sha}]
 
     rev_hit = await j2.find_replayable(
         "审稿", review_prompt, subagent_type="dalton-reviewer", check_files=True
     )
     assert rev_hit is not None
-    assert rev_hit["artifacts"] == [{"path": draft_path, "sha256": v1_sha}]
-    assert rev_hit["draft_sha256"] == v1_sha
+    assert rev_hit["artifacts"] == [
+        {"path": draft_path, "sha256": draft_sha},
+        {"path": notes_path, "sha256": notes_v1_sha},
+    ]
+    assert rev_hit["draft_sha256"] == draft_sha
 
-
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _ic_resume_fixture() -> tuple[dict[str, str], dict[str, Any]]:
-    """Shared path table and base branch/probe handlers for initial-coverage resume tests."""
-    from tests.unit.dalton.test_check_done import DEFAULT_IC_PROPOSAL
-
-    paths = {
-        "bg": "./drafts/2026-10-23-background.md",
-        "ind": "./research/2026-10-23-ic/industry.md",
-        "lens_json": "./research/2026-10-23-ic/lenses.json",
-        "lens_md": "./drafts/2026-10-23-lenses.md",
-        "val_data": "./research/2026-10-23-ic/valuation-data.json",
-        "val_md": "./research/2026-10-23-ic/valuation.md",
-        "comps_xlsx": "./research/2026-10-23-ic/comps.xlsx",
-        "bb": "./research/2026-10-23-ic/bullbear-quick.md",
-        "q": "./research/2026-10-23-ic/questions.md",
-        "proposal": "./research/2026-10-23-ic/knowledge-proposal.json",
-        "uw": "./research/2026-10-23-ic/underwriting-summary.md",
-        "draft": "./drafts/2026-10-23-initial-coverage.md",
-        "progress": "./research/2026-10-23-ic/.progress.json",
-        "open_items": "./research/2026-10-23-ic/review-open-items.md",
-    }
-
-    def _probe(prompt: str, _bk: Any) -> Immediate:
-        items = [
-            line[2:].split("（")[0].strip()
-            for line in prompt.splitlines()
-            if line.startswith("- ") and "|" not in line
-        ]
-        return Immediate(_ok({"files": [f"{p}|ok" for p in items]}))
-
-    def _verify(prompt: str, bk: Any) -> Immediate:
-        items = [line[2:].strip() for line in prompt.splitlines() if line.startswith("- ")]
-        return Immediate(
-            _ok(
-                {
-                    "files": [
-                        f"{p}|{hashlib.sha256(bk.files.get(p, 'sidecar').encode('utf-8')).hexdigest()}"
-                        for p in items
-                    ]
-                }
-            )
+    # If the reviewed draft itself changed on disk, reviewer never replays.
+    store_changed_draft = {**store, draft_path: "draft v2"}
+    j3 = WorkflowJournal(
+        make_fs_backend(store_changed_draft),
+        base_rel=".agents/threads/short-1/workflows/wf-run-3",
+        run_id="wf-run-3",
+        workflow="initial-coverage",
+        journal_source=run1,
+    )
+    assert (
+        await j3.find_replayable(
+            "审稿", review_prompt, subagent_type="dalton-reviewer", check_files=True
         )
-
-    base: dict[str, Any] = {
-        "公司背景": Writes(_ok({"files": [paths["bg"]], "summary": "ok"}), {paths["bg"]: "背景" * 200}),
-        "行业支线": Writes(_ok({"files": [paths["ind"]], "summary": "ok"}), {paths["ind"]: "行业" * 200}),
-        "财务镜头": Writes(
-            _ok({"files": [paths["lens_json"], paths["lens_md"]], "summary": "ok"}),
-            {paths["lens_json"]: json.dumps({"lenses": ["l" * 20] * 3}), paths["lens_md"]: "镜头" * 200},
-        ),
-        "估值取数": Writes(_ok({"files": [paths["val_data"]], "summary": "ok"}), {paths["val_data"]: json.dumps({"pe": 15})}),
-        "支线核验": _probe,
-        "估值历史与可比": Writes(
-            _ok({"files": [paths["val_md"], paths["comps_xlsx"]], "summary": "ok"}),
-            {paths["val_md"]: "估值" * 200, paths["comps_xlsx"]: "x" * 1200},
-        ),
-        "bull/bear 快速版": Writes(_ok({"files": [paths["bb"]], "summary": "ok"}), {paths["bb"]: "多空" * 200}),
-        "草稿探测": lambda _p, bk: Immediate(
-            _ok({"files": [paths["draft"]], "draft_content": bk.files.get(paths["draft"], "absent")})
-        ),
-        "知识层草案": Writes(
-            _ok({"files": [paths["proposal"]], "summary": "ok"}),
-            {paths["proposal"]: DEFAULT_IC_PROPOSAL},
-        ),
-        "赔率摘要核验": lambda _p, bk: Immediate(
-            _ok({"files": [paths["uw"]], "exists": True, "first_line": bk.files[paths["uw"]].splitlines()[0]})
-        ),
-        "赔率摘要复核": lambda _p, bk: Immediate(
-            _ok({"files": [paths["uw"], paths["draft"]], "exists": True, "first_line": bk.files[paths["uw"]].splitlines()[0]})
-        ),
-        "审稿未决清单": lambda prompt, _bk: Writes(
-            _ok({"files": [paths["open_items"]], "summary": "ok"}),
-            {paths["open_items"]: prompt},
-        ),
-        "产物核验": _verify,
-    }
-    return paths, base
-
-
-@pytest.mark.asyncio
-async def test_round3_pass_notes_timeout_resume_finishes_instead_of_pm_handoff() -> None:
-    """Codex high 1 & Grok high 1:
-    - Case A: revise -> revise -> pass (round 3), then 笔记语言审查 times out.
-      Resume must recognize round 3's pass for the current draft hash, finish
-      笔记语言审查 + 产物核验 with ok=True (no PM handoff, no 4th review), and
-      record the pass with current disk sha256 in the resumed run's journal.
-    - Case B: revise -> revise -> revise (round 3), then 审稿未决清单 times out.
-      Resume must hand off to PM using round 3's must_fix (not round 1's stale must_fix)."""
-    from tests.unit.dalton.test_check_done import (
-        DEFAULT_IC_DRAFT,
-        DEFAULT_IC_PROPOSAL,
-        DEFAULT_IC_QUESTIONS,
+        is None
     )
-
-    p, base = _ic_resume_fixture()
-    v1 = DEFAULT_IC_DRAFT + "\nr3-v1\n"
-    v2 = DEFAULT_IC_DRAFT + "\nr3-v2\n"
-    v3 = DEFAULT_IC_DRAFT + "\nr3-v3\n"
-    v3_l2 = DEFAULT_IC_DRAFT + "\nr3-v3-lang2\n"
-    sha = _sha256
-    items_revise = [{"check": n, "result": "revise" if n == 5 else "pass", "reason": "ok"} for n in range(1, 10)]
-    items_pass = [{"check": n, "result": "pass", "reason": "ok"} for n in range(1, 10)]
-
-    # --- Case A: round 3 pass, 笔记语言审查 times out ---
-    notes_fail = True
-
-    def _notes_handler(_prompt: str, _bk: Any) -> Any:
-        if notes_fail:
-            return Fail("notes timeout")
-        return Immediate(_ok({"files": [p["bg"]], "summary": "notes ok"}))
-
-    by_label_a = {
-        **base,
-        "初筛成稿": Writes(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "summary": "v1", "sha256": sha(v1), "underwriting_version": 1}),
-            {p["draft"]: v1, p["q"]: DEFAULT_IC_QUESTIONS},
-        ),
-        "语言审查 1": Writes(_ok({"files": [p["draft"]], "summary": "l1", "sha256": sha(v1)}), {p["draft"]: v1}),
-        "审稿": Immediate(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "revise", "summary": "r1", "must_fix": ["首审问题 A"], "items": items_revise})
-        ),
-        "修订 1": Writes(
-            _ok({"files": [p["draft"], p["q"], p["uw"], p["proposal"]], "summary": "f1", "sha256": sha(v2), "needs_reunderwrite": False, "underwriting_version": 1}),
-            {p["draft"]: v2, p["q"]: DEFAULT_IC_QUESTIONS, p["proposal"]: DEFAULT_IC_PROPOSAL},
-        ),
-        "复审 1": Immediate(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "revise", "summary": "r2", "must_fix": ["次轮问题 B"], "items": items_revise})
-        ),
-        "修订 2": Writes(
-            _ok({"files": [p["draft"], p["q"], p["uw"], p["proposal"]], "summary": "f2", "sha256": sha(v3), "needs_reunderwrite": False, "underwriting_version": 1}),
-            {p["draft"]: v3, p["q"]: DEFAULT_IC_QUESTIONS, p["proposal"]: DEFAULT_IC_PROPOSAL},
-        ),
-        "语言审查 2": Writes(_ok({"files": [p["draft"]], "summary": "l2", "sha256": sha(v3_l2)}), {p["draft"]: v3_l2}),
-        "复审 2": Immediate(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "pass", "summary": "r3 pass", "must_fix": [], "items": items_pass})
-        ),
-        "笔记语言审查": _notes_handler,
-    }
-    out1, drv1, _disp1, bk1 = await _drive_workflow(
-        {p["uw"]: "已保存 thesis 版本 1\n赔率摘要 v1\n"},
-        by_label_a,
-        default=_generic_writes,
-        progress_path=p["progress"],
-    )
-    assert out1.result["ok"] is False
-    assert out1.result["review_rounds"] == 3
-    assert "handoff_to_pm" not in out1.result
-    src1 = f".agents/threads/short-1/workflows/{drv1.wf_task_id}"
-
-    notes_fail = False
-    out2, drv2, disp2, bk2 = await _drive_workflow(
-        dict(bk1.writes),
-        by_label_a,
-        default=_generic_writes,
-        journal_source=src1,
-        progress_path=p["progress"],
-    )
-    assert out2.status == "completed", out2.error
-    assert out2.result["ok"] is True, out2.result["incomplete"]
-    assert "handoff_to_pm" not in out2.result
-    assert out2.result["review_rounds"] == 3
-    dispatched2 = [str(c["description"]) for c in disp2.calls]
-    assert "笔记语言审查" in dispatched2
-    for skipped in ("初筛成稿", "语言审查 1", "审稿", "修订 1", "复审 1", "修订 2", "复审 2", "语言审查 2", "终稿审稿", "审稿未决清单"):
-        assert skipped not in dispatched2, f"{skipped} must not re-run when round-3 pass already matches disk"
-    replayed_rev = _journal_entry_of(bk2, drv2, "审稿")
-    assert replayed_rev["result"]["verdict"] == "pass"
-    assert replayed_rev["draft_sha256"] == sha(v3_l2)
-
-    # --- Case B: round 3 revise, 审稿未决清单 times out -> resume hands off round 3 must_fix ---
-    open_fail = True
-
-    def _open_handler(prompt: str, _bk: Any) -> Any:
-        if open_fail:
-            return Fail("open items timeout")
-        return Writes(_ok({"files": [p["open_items"]], "summary": "ok"}), {p["open_items"]: prompt})
-
-    by_label_b = {
-        **by_label_a,
-        "复审 2": Immediate(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "revise", "summary": "r3 revise", "must_fix": ["终轮未决项 C"], "items": items_revise})
-        ),
-        "审稿未决清单": _open_handler,
-    }
-    out_b1, drv_b1, _disp_b1, bk_b1 = await _drive_workflow(
-        {p["uw"]: "已保存 thesis 版本 1\n赔率摘要 v1\n"},
-        by_label_b,
-        default=_generic_writes,
-        progress_path=p["progress"],
-    )
-    assert out_b1.result["review_rounds"] == 3
-    assert out_b1.result["review_open_items"] is None
-    src_b1 = f".agents/threads/short-1/workflows/{drv_b1.wf_task_id}"
-
-    open_fail = False
-    out_b2, _drv_b2, disp_b2, _bk_b2 = await _drive_workflow(
-        dict(bk_b1.writes),
-        by_label_b,
-        default=_generic_writes,
-        journal_source=src_b1,
-        progress_path=p["progress"],
-    )
-    assert out_b2.result["handoff_to_pm"] is True
-    assert out_b2.result["do_not_resume"] is True
-    assert out_b2.result["review_rounds"] == 3
-    assert out_b2.result["open_items"] == ["终轮未决项 C"]
-    assert "首审问题 A" not in out_b2.result["open_items"]
-    assert "审稿" not in [str(c["description"]) for c in disp_b2.calls]
-
-
-@pytest.mark.asyncio
-async def test_reunderwrite_pause_retained_across_revision_and_rereview_timeouts() -> None:
-    """Codex high 2: after pausing for needs_reunderwrite=true at round 2, if the
-    resumed run fails during 修订 1 (or after 修订 1 during 复审 1), the pause point
-    (paused draft sha + original must_fix) is preserved until BOTH 修订 and 复审 succeed."""
-    from tests.unit.dalton.test_check_done import (
-        DEFAULT_IC_DRAFT,
-        DEFAULT_IC_PROPOSAL,
-        DEFAULT_IC_QUESTIONS,
-    )
-
-    p, base = _ic_resume_fixture()
-    v1 = DEFAULT_IC_DRAFT + "\nreuw-v1\n"
-    v2 = DEFAULT_IC_DRAFT + "\nreuw-v2\n"
-    v2_paused = DEFAULT_IC_DRAFT + "\nreuw-v2-paused\n"
-    v3 = DEFAULT_IC_DRAFT + "\nreuw-v3\n"
-    v3_l2 = DEFAULT_IC_DRAFT + "\nreuw-v3-l2\n"
-    sha = _sha256
-    items_revise = [{"check": n, "result": "revise" if n == 5 else "pass", "reason": "ok"} for n in range(1, 10)]
-    items_pass = [{"check": n, "result": "pass", "reason": "ok"} for n in range(1, 10)]
-
-    rev1_mode = "r1"
-    rereview1_mode = "r2_revise"
-    rev1_prompts: list[str] = []
-
-    def _rev1(prompt: str, bk: Any) -> Any:
-        rev1_prompts.append(prompt)
-        if rev1_mode == "r1":
-            return Writes(
-                _ok({"files": [p["draft"], p["q"], p["uw"], p["proposal"]], "summary": "f1", "sha256": sha(v2), "needs_reunderwrite": False, "underwriting_version": 1}),
-                {p["draft"]: v2, p["q"]: DEFAULT_IC_QUESTIONS, p["proposal"]: DEFAULT_IC_PROPOSAL},
-            )
-        if rev1_mode == "timeout":
-            return Fail("resumed revision timed out")
-        return Writes(
-            _ok({"files": [p["draft"], p["q"], p["uw"], p["proposal"]], "summary": "f-v2", "sha256": sha(v3), "needs_reunderwrite": False, "underwriting_version": 2}),
-            {p["draft"]: v3, p["q"]: DEFAULT_IC_QUESTIONS, p["proposal"]: DEFAULT_IC_PROPOSAL},
-        )
-
-    def _rereview1(_prompt: str, _bk: Any) -> Any:
-        if rereview1_mode == "r2_revise":
-            return Immediate(
-                _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "revise", "summary": "r2", "must_fix": ["原赔率项 P", "原非赔率项 Q"], "items": items_revise})
-            )
-        if rereview1_mode == "timeout":
-            return Fail("rereview timed out")
-        return Immediate(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "pass", "summary": "r3 pass", "must_fix": [], "items": items_pass})
-        )
-
-    by_label = {
-        **base,
-        "初筛成稿": Writes(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "summary": "v1", "sha256": sha(v1), "underwriting_version": 1}),
-            {p["draft"]: v1, p["q"]: DEFAULT_IC_QUESTIONS},
-        ),
-        "语言审查 1": Writes(_ok({"files": [p["draft"]], "summary": "l1", "sha256": sha(v1)}), {p["draft"]: v1}),
-        "审稿": Immediate(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "revise", "summary": "r1", "must_fix": ["首轮项 A"], "items": items_revise})
-        ),
-        "修订 1": _rev1,
-        "复审 1": _rereview1,
-        "修订 2": Writes(
-            _ok({"files": [p["draft"], p["q"], p["uw"], p["proposal"]], "summary": "pause", "sha256": sha(v2_paused), "needs_reunderwrite": True, "underwriting_version": 1}),
-            {p["draft"]: v2_paused, p["q"]: DEFAULT_IC_QUESTIONS, p["proposal"]: DEFAULT_IC_PROPOSAL},
-        ),
-        "语言审查 2": Writes(_ok({"files": [p["draft"]], "summary": "l2", "sha256": sha(v3_l2)}), {p["draft"]: v3_l2}),
-        "笔记语言审查": Immediate(_ok({"files": [p["bg"]], "summary": "ok"})),
-    }
-
-    # Run 1: 审稿(1) -> 修订 1 -> 复审 1(2) -> 修订 2 pauses with needs_reunderwrite=true
-    out1, drv1, _disp1, bk1 = await _drive_workflow(
-        {p["uw"]: "已保存 thesis 版本 1\n赔率摘要 v1\n"},
-        by_label,
-        default=_generic_writes,
-        progress_path=p["progress"],
-    )
-    assert out1.result["needs_reunderwrite"] is True
-    assert out1.result["review_rounds"] == 2
-    assert out1.result["reunderwrite_pause"]["draft_sha256"] == sha(v2_paused)
-    src1 = f".agents/threads/short-1/workflows/{drv1.wf_task_id}"
-
-    # Main agent updates underwriting-summary.md to v2
-    store2 = dict(bk1.writes)
-    store2[p["uw"]] = "已保存 thesis 版本 2\n赔率摘要 v2\n"
-
-    # Run 2: resumed 修订 1 times out -> must keep reunderwrite_pause and stay at 2 rounds
-    rev1_mode = "timeout"
-    out2, drv2, disp2, bk2 = await _drive_workflow(
-        store2,
-        by_label,
-        default=_generic_writes,
-        journal_source=src1,
-        progress_path=p["progress"],
-    )
-    assert out2.result["ok"] is False
-    assert out2.result["review_rounds"] == 2
-    assert out2.result["reunderwrite_pause"]["draft_sha256"] == sha(v2_paused)
-    assert "初筛成稿" not in [str(c["description"]) for c in disp2.calls]
-    src2 = f".agents/threads/short-1/workflows/{drv2.wf_task_id}"
-
-    # Run 3: 修订 1 succeeds, 复审 1 times out -> pause point still retained
-    rev1_mode = "ok"
-    rereview1_mode = "timeout"
-    out3, drv3, disp3, bk3 = await _drive_workflow(
-        dict(bk2.writes),
-        by_label,
-        default=_generic_writes,
-        journal_source=src2,
-        progress_path=p["progress"],
-    )
-    assert out3.result["ok"] is False
-    assert out3.result["review_rounds"] == 2
-    assert out3.result["reunderwrite_pause"]["draft_sha256"] == sha(v2_paused)
-    dispatched3 = [str(c["description"]) for c in disp3.calls]
-    assert "初筛成稿" not in dispatched3 and "审稿" not in dispatched3
-    assert sha(v2_paused) in rev1_prompts[-1]
-    assert "原赔率项 P" in rev1_prompts[-1] and "原非赔率项 Q" in rev1_prompts[-1]
-    src3 = f".agents/threads/short-1/workflows/{drv3.wf_task_id}"
-
-    # Run 4: replays 修订 1 & 语言审查 2, runs only 复审 1 (round 3 pass) and finishes cleanly
-    rereview1_mode = "pass"
-    out4, drv4, disp4, bk4 = await _drive_workflow(
-        dict(bk3.writes),
-        by_label,
-        default=_generic_writes,
-        journal_source=src3,
-        progress_path=p["progress"],
-    )
-    assert out4.status == "completed", out4.error
-    assert out4.result["ok"] is True, out4.result["incomplete"]
-    assert out4.result["review_rounds"] == 3
-    assert "reunderwrite_pause" not in out4.result
-    dispatched4 = [str(c["description"]) for c in disp4.calls]
-    for cached in ("初筛成稿", "语言审查 1", "审稿", "修订 1", "语言审查 2"):
-        assert cached not in dispatched4, f"{cached} must replay on Run 4"
-    assert "复审 1" in dispatched4
-    assert "终稿审稿" not in dispatched4
-    assert _journal_entry_of(bk4, drv4, "复审_1")["draft_sha256"] == sha(v3_l2)
-
-
-@pytest.mark.asyncio
-async def test_rereview_block_and_unreviewed_draft_at_round2_run_lang2_before_round3_review() -> None:
-    """Codex medium & Grok suspect:
-    - Case A (Codex medium): 复审 1 returns block -> Run 1 records `blocked`; after
-      editing the draft, Run 2 runs 语言审查 2 BEFORE fresh round-3 审稿 so the pass
-      review binds the final on-disk draft hash (no post-review draft edit).
-    - Case B (Grok suspect): at review_rounds=2 without prior `blocked`, when the
-      on-disk draft has no matching review record (e.g. external edit / pre-journal
-      write), Run 2 still runs 语言审查 2 BEFORE fresh round-3 审稿."""
-    from tests.unit.dalton.test_check_done import (
-        DEFAULT_IC_DRAFT,
-        DEFAULT_IC_PROPOSAL,
-        DEFAULT_IC_QUESTIONS,
-    )
-
-    p, base = _ic_resume_fixture()
-    v1 = DEFAULT_IC_DRAFT + "\nblk-v1\n"
-    v2 = DEFAULT_IC_DRAFT + "\nblk-v2\n"
-    v2_edited = DEFAULT_IC_DRAFT + "\nblk-v2-edited\n"
-    v3_draft = DEFAULT_IC_DRAFT + "\nblk-v3-draft\n"
-    v3_l2 = DEFAULT_IC_DRAFT + "\nblk-v3-lang2\n"
-    sha = _sha256
-    items_revise = [{"check": n, "result": "revise" if n == 5 else "pass", "reason": "ok"} for n in range(1, 10)]
-    items_pass = [{"check": n, "result": "pass", "reason": "ok"} for n in range(1, 10)]
-
-    phase_two = False
-
-    def _draft_handler(_prompt: str, _bk: Any) -> Writes:
-        body = v3_draft if phase_two else v1
-        return Writes(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "summary": "draft", "sha256": sha(body), "underwriting_version": 1}),
-            {p["draft"]: body, p["q"]: DEFAULT_IC_QUESTIONS},
-        )
-
-    def _lang1_handler(_prompt: str, bk: Any) -> Writes:
-        cur = bk.files[p["draft"]]
-        return Writes(_ok({"files": [p["draft"]], "summary": "l1", "sha256": sha(cur)}), {p["draft"]: cur})
-
-    def _review_handler(_prompt: str, _bk: Any) -> Immediate:
-        if phase_two:
-            return Immediate(
-                _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "pass", "summary": "r3 pass", "must_fix": [], "items": items_pass})
-            )
-        return Immediate(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "revise", "summary": "r1", "must_fix": ["项 A"], "items": items_revise})
-        )
-
-    by_label = {
-        **base,
-        "初筛成稿": _draft_handler,
-        "语言审查 1": _lang1_handler,
-        "审稿": _review_handler,
-        "修订 1": Writes(
-            _ok({"files": [p["draft"], p["q"], p["uw"], p["proposal"]], "summary": "f1", "sha256": sha(v2), "needs_reunderwrite": False, "underwriting_version": 1}),
-            {p["draft"]: v2, p["q"]: DEFAULT_IC_QUESTIONS, p["proposal"]: DEFAULT_IC_PROPOSAL},
-        ),
-        "复审 1": Immediate(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "block", "summary": "复审发现硬伤", "must_fix": ["重修数据"], "items": items_revise})
-        ),
-        "语言审查 2": Writes(_ok({"files": [p["draft"]], "summary": "l2 edited", "sha256": sha(v3_l2)}), {p["draft"]: v3_l2}),
-        "笔记语言审查": Immediate(_ok({"files": [p["bg"]], "summary": "ok"})),
-    }
-
-    # --- Case A: 复审 1 block -> edit draft -> resume ---
-    out1, drv1, _disp1, bk1 = await _drive_workflow(
-        {p["uw"]: "已保存 thesis 版本 1\n赔率摘要 v1\n"},
-        by_label,
-        default=_generic_writes,
-        progress_path=p["progress"],
-    )
-    assert out1.result["ok"] is False
-    assert "复审发现硬伤" in out1.result["blocked"]
-    assert out1.result["review_rounds"] == 2
-    src1 = f".agents/threads/short-1/workflows/{drv1.wf_task_id}"
-
-    store2 = dict(bk1.writes)
-    store2[p["draft"]] = v2_edited
-    phase_two = True
-    out2, drv2, disp2, bk2 = await _drive_workflow(
-        store2,
-        by_label,
-        default=_generic_writes,
-        journal_source=src1,
-        progress_path=p["progress"],
-    )
-    assert out2.status == "completed", out2.error
-    assert out2.result["ok"] is True, out2.result["incomplete"]
-    assert out2.result["review_rounds"] == 3
-    dispatched2 = [str(c["description"]) for c in disp2.calls]
-    assert dispatched2.index("语言审查 2") < dispatched2.index("审稿")
-    assert "终稿审稿" not in dispatched2
-    final_disk_sha = sha(bk2.writes[p["draft"]])
-    assert final_disk_sha == sha(v3_l2)
-    assert _journal_entry_of(bk2, drv2, "审稿")["draft_sha256"] == final_disk_sha
-
-    # --- Case B: review_rounds=2 without prior blocked, unreviewed draft on disk ---
-    phase_two = False
-    by_label_b = {
-        **by_label,
-        "复审 1": Immediate(
-            _ok({"files": [p["draft"], p["q"], p["uw"]], "verdict": "revise", "summary": "r2", "must_fix": ["项 B"], "items": items_revise})
-        ),
-        "修订 2": Fail("crashed after writing unrecorded draft"),
-    }
-    out_b1, drv_b1, _disp_b1, bk_b1 = await _drive_workflow(
-        {p["uw"]: "已保存 thesis 版本 1\n赔率摘要 v1\n"},
-        by_label_b,
-        default=_generic_writes,
-        progress_path=p["progress"],
-    )
-    assert out_b1.result["ok"] is False
-    assert "blocked" not in out_b1.result
-    assert out_b1.result["review_rounds"] == 2
-    src_b1 = f".agents/threads/short-1/workflows/{drv_b1.wf_task_id}"
-
-    store_b2 = dict(bk_b1.writes)
-    store_b2[p["draft"]] = v2_edited  # unreviewed bytes on disk (outside journal)
-    phase_two = True
-    out_b2, drv_b2, disp_b2, bk_b2 = await _drive_workflow(
-        store_b2,
-        by_label_b,
-        default=_generic_writes,
-        journal_source=src_b1,
-        progress_path=p["progress"],
-    )
-    assert out_b2.status == "completed", out_b2.error
-    assert out_b2.result["ok"] is True, out_b2.result["incomplete"]
-    assert out_b2.result["review_rounds"] == 3
-    dispatched_b2 = [str(c["description"]) for c in disp_b2.calls]
-    assert dispatched_b2.index("语言审查 2") < dispatched_b2.index("审稿")
-    assert "终稿审稿" not in dispatched_b2
-    final_disk_sha_b = sha(bk_b2.writes[p["draft"]])
-    assert final_disk_sha_b == sha(v3_l2)
-    assert _journal_entry_of(bk_b2, drv_b2, "审稿")["draft_sha256"] == final_disk_sha_b

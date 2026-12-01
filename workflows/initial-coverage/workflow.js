@@ -340,29 +340,6 @@ const isLegacyDraft = Boolean(
     LEGACY_HEADING_RE.test(draftProbe.draft_content)
 )
 
-const reviewExpectedFiles = isLegacyDraft
-  ? [draftPath]
-  : [draftPath, `${R}/questions.md`, `${R}/underwriting-summary.md`]
-const reviewFilesHint = JSON.stringify(reviewExpectedFiles)
-const priorPause =
-  !isLegacyDraft &&
-  args.__prior_result &&
-  typeof args.__prior_result === 'object' &&
-  args.__prior_result.reunderwrite_pause &&
-  typeof args.__prior_result.reunderwrite_pause === 'object'
-    ? args.__prior_result.reunderwrite_pause
-    : null
-const resumeFromReunderwrite = Boolean(
-  priorPause &&
-    typeof priorPause.draft_sha256 === 'string' &&
-    /^[0-9a-f]{64}$/.test(priorPause.draft_sha256) &&
-    priorPause.review &&
-    typeof priorPause.review === 'object' &&
-    completeReview(priorPause.review, reviewExpectedFiles) &&
-    verdictOf(priorPause.review) === 'revise'
-)
-let reunderwritePending = resumeFromReunderwrite
-
 let kp = null
 let uwInit = null
 if (!isLegacyDraft) {
@@ -375,7 +352,6 @@ if (!isLegacyDraft) {
     return {
       ok: false,
       blocked: `知识层草案失败（未产出 ${R}/knowledge-proposal.json）`,
-      ...(reunderwritePending ? { reunderwrite_pause: priorPause } : {}),
       missing,
       incomplete: [
         `知识层草案失败（未产出 ${R}/knowledge-proposal.json），已停在成稿之前；请重试或补齐后用启动时的同一组参数 + resume=<.progress.json 里的 run_id> 重跑`,
@@ -391,7 +367,6 @@ if (!isLegacyDraft) {
     return {
       ok: false,
       blocked: `赔率摘要核验子任务失败，无法确认 ${R}/underwriting-summary.md 状态`,
-      ...(reunderwritePending ? { reunderwrite_pause: priorPause } : {}),
       knowledge_proposal: `${R}/knowledge-proposal.json`,
       missing,
       incomplete: [
@@ -412,7 +387,6 @@ if (!isLegacyDraft) {
     return {
       ok: false,
       blocked: `待主智能体锁定赔率摘要（${reasonText}）：${pauseInstruction}`,
-      ...(reunderwritePending ? { reunderwrite_pause: priorPause } : {}),
       knowledge_proposal: `${R}/knowledge-proposal.json`,
       underwriting_summary: `${R}/underwriting-summary.md`,
       missing,
@@ -424,80 +398,38 @@ if (!isLegacyDraft) {
   }
 }
 
-const incomplete = []
-const reviewTracker = createReviewTracker(args.__prior_review_rounds)
-const openItemsPath = `${R}/review-open-items.md`
-const priorPassDraft =
-  !resumeFromReunderwrite ? findPriorDraftReview(args, draftPath, null) : null
-const resumeFromPriorPass = Boolean(
-  priorPassDraft &&
-    priorPassDraft.verdict === 'pass' &&
-    completeReview(priorPassDraft.review, reviewExpectedFiles) &&
-    (isLegacyDraft ||
-      !Number.isInteger(priorPassDraft.underwriting_version) ||
-      (uwInit && uwInit.ok && uwInit.version === priorPassDraft.underwriting_version))
-)
-const skipInitialDraft = resumeFromReunderwrite || resumeFromPriorPass
-const runLang2 = async () =>
-  await agent(
-    `对 ${draftPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=2)，读 ${draftPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${draftPath}", round=2) 对终稿复核（记录追加在同一 json）。返回 ${draftPath} 最终 sha256。`,
-    { agentType: 'general-purpose', label: '语言审查 2', phase: '审稿', schema: LANG_OUT }
-  )
-
 phase('12 问初筛')
 const draftPrompt = isLegacyDraft
   ? `${base} 盘上已有在途旧结构草稿 ${draftPath}：综合 ${R}/ 全部文件及 ${W}/drafts/${D}-background.md、${W}/drafts/${D}-lenses.md 保留旧结构继续完善 ${draftPath}（不要求补写 ${R}/questions.md 与 ${R}/underwriting-summary.md；\`underwriting_version\` 固定填 \`1\`），并返回 ${draftPath} 的 \`sha256\`。缺失支线对应的问题写“缺口：需要什么、已尝试路径”。`
-  : `${base} 按 .agents/skills/dalton-initial-coverage/references/screen-12q.md、.agents/skills/dalton-initial-coverage/templates/questions.md 和 .agents/skills/dalton-initial-coverage/templates/initial-coverage.md，综合 ${R}/ 全部文件（含赔率摘要 ${R}/underwriting-summary.md 与 ${R}/knowledge-proposal.json）及 ${W}/drafts/${D}-background.md、${W}/drafts/${D}-lenses.md，由一位写手按以下步骤成稿：\n1) 先写内部 12 问底稿 ${R}/questions.md：逐题回答 Q1–Q12 并标明归属章节；未取得的数据在对应题目下写明“缺口：需要什么、已尝试路径”。\n2) 再写初次覆盖报告 ${draftPath}：直接采用 ${R}/underwriting-summary.md 中的赔率数字。正文第一个二级标题必须是「## 摘要」（或「## 一页摘要」「## Summary」）；摘要不用粗体标签列清单，表前用四到六段连续论证写清结论与行动分类、行情与流动性、生意怎么赚钱与壁垒在哪、利润率为什么在这个水平、长期趋势与短期噪音怎么区分（哪些变量能持续跟踪、哪些短期波动不比市场多预判）、观察价/买点区间为什么由业务质量上限和相对同业估值上限决定，再放紧凑三情景赔率表、赔率结论与决定行动的那一个关键条件（改判条件与确认/预警/证伪阈值全文只在「## 研究议程与跟踪」节完整列一次，摘要与分歧等其他章节不再展开）。其余章节覆盖「## 公司与商业模式」「## 业务质量初判」（按 method.md §5 与 screen-12q.md 第 3 条，用“维度 | 评级 | 一句理由”三行表给出 Good Business〔生意质量〕、Good People〔管理与组织质量〕、Good Price〔价格与赔率〕评级及一句判断加最关键的一个证据，评级格只填一个词；表下一段写组合对应的方向和行动，以及最需要完整覆盖来核实的一点）「## 核心投资逻辑与主要分歧」（每个分歧用两三段连贯的业务机制论证写到我们的判断为止，不再各写改判条件，不用“多方 / 空方 / 我们的判断”三段对称清单；单列「### 交易角度」小节，覆盖卖方覆盖密度、季度噪音、期权隐含波动率与借券成本、动量与回撤、相对同业性价比，无则写“暂无”；「### 核心投资支柱」小节写每个支柱是什么、现在处于什么状态并指明对应哪条分歧，确认 / 预警 / 证伪阈值只在「## 研究议程与跟踪」完整列一次，不重复展开论据或阈值）「## 估值与赔率」（写清观察价/买点区间的业务质量上限与相对同业估值上限依据，正文退出倍数判断与赔率表一致；公司有可分拆的业务、大额净现金或投资时，补一个分部加总的核对来校验倍数法结论）「## 风险」（只写前面分歧与三层保护中还没覆盖到的损失路径，含“若一年后亏损 30%，最可能怎么发生”的 2–3 条最强空方路径）「## 管理层与资本配置」（含背景与指引风格初判、激励与持股、近一年内部人增减持、资本配置记录各一句）「## 研究议程与跟踪」（完整列出改判条件、各支柱验证阈值与催化剂日历，保留文末英文一句话收尾），按需设「## 附注」，文末为单一「## 引用」。\n3) 正文文风与数字纪律：按章节展开论证，不在正文以标题、加粗或列表逐条列 Q1–Q12；每段先用短句给判断，单句事实数字一般不超过两个；同一组同业倍数比较全文只在一处展开；三情景的价格、倍数、回报列成紧凑小表；「[假设]」写在假设数字所在的那一句或那一格里（核验按句〔句末标点或换行断开，见 dalton-conventions 的 writing.md 第 4 节〕或按表格单元格豁免，标记不传到下一句或相邻格子，段前或表前写一次不够）；会改变结论、确信度或行动的数据缺口在相关判断首次出现处用一句话写清影响，其余正文没有说明过的缺口、口径与来源分歧只放进「## 附注」（正文已就影响说过的缺口不再进附注），同一缺口全文只说明一次；成稿后通读全文，同一缺口、同一限定、同一改判条件只保留最合适的一处；正文不出现英文字段名、枚举值和内部代号，常见买方英文术语直接用且不建术语替换表。\n4) 返回 JSON：\`files\` 必须声明 \`["${draftPath}", "${R}/questions.md", "${R}/underwriting-summary.md"]\`，\`underwriting_version\` 填入 ${R}/underwriting-summary.md 第一行的版本号 \`N\`，\`sha256\` 填入 ${draftPath} 的 sha256。`
-// 从改赔率暂停点或已通过审稿的当前草稿续跑时沿用已有草稿；
-// 普通运行与普通续跑保留赔率摘要输入校验，摘要变了初筛成稿会重跑。
-const draft = skipInitialDraft
-  ? null
-  : await agent(draftPrompt, {
-      agentType: 'general-purpose',
-      label: '初筛成稿',
-      phase: '12 问初筛',
-      schema: DRAFT_OUT,
-    })
+  : `${base} 按 .agents/skills/dalton-initial-coverage/references/screen-12q.md、.agents/skills/dalton-initial-coverage/templates/questions.md 和 .agents/skills/dalton-initial-coverage/templates/initial-coverage.md，综合 ${R}/ 全部文件（含赔率摘要 ${R}/underwriting-summary.md 与 ${R}/knowledge-proposal.json）及 ${W}/drafts/${D}-background.md、${W}/drafts/${D}-lenses.md，由一位写手按以下步骤成稿：\n1) 先写内部 12 问底稿 ${R}/questions.md：逐题回答 Q1–Q12 并标明归属章节；未取得的数据在对应题目下写明“缺口：需要什么、已尝试路径”。\n2) 再写初次覆盖报告 ${draftPath}：直接采用 ${R}/underwriting-summary.md 中的赔率数字。正文第一个二级标题必须是「## 摘要」（或「## 一页摘要」「## Summary」）；摘要不用粗体标签列清单，表前用四到六段连续论证写清结论与行动分类、行情与流动性、生意怎么赚钱与壁垒在哪、利润率为什么在这个水平、长期趋势与短期噪音怎么区分（哪些变量能持续跟踪、哪些短期波动不比市场多预判）、观察价/买点区间为什么由业务质量上限和相对同业估值上限决定，再放紧凑三情景赔率表、赔率结论与决定行动的那一个关键条件（改判条件与确认/预警/证伪阈值全文只在「## 研究议程与跟踪」节完整列一次，摘要与分歧等其他章节不再展开）。其余章节覆盖「## 公司与商业模式」「## 业务质量初判」（按 method.md §5 与 screen-12q.md 第 3 条，用“维度 | 评级 | 一句理由”三行表给出 Good Business〔生意质量〕、Good People〔管理与组织质量〕、Good Price〔价格与赔率〕评级及一句判断加最关键的一个证据，评级格只填一个词；表下一段写组合对应的方向和行动，以及最需要完整覆盖来核实的一点）「## 核心投资逻辑与主要分歧」（每个分歧用两三段连贯的业务机制论证写到我们的判断为止，不再各写改判条件，不用“多方 / 空方 / 我们的判断”三段对称清单；单列「### 交易角度」小节，覆盖卖方覆盖密度、季度噪音、期权隐含波动率与借券成本、动量与回撤、相对同业性价比，无则写“暂无”；「### 核心投资支柱」小节写每个支柱是什么、现在处于什么状态并指明对应哪条分歧，确认 / 预警 / 证伪阈值只在「## 研究议程与跟踪」完整列一次，不重复展开论据或阈值）「## 估值与赔率」（写清观察价/买点区间的业务质量上限与相对同业估值上限依据，正文退出倍数判断与赔率表一致；公司有可分拆的业务、大额净现金或投资时，补一个分部加总的核对来校验倍数法结论）「## 风险」（只写前面分歧与三层保护中还没覆盖到的损失路径，含“若一年后亏损 30%，最可能怎么发生”的 2–3 条最强空方路径）「## 管理层与资本配置」（含背景与指引风格初判、激励与持股、近一年内部人增减持、资本配置记录各一句）「## 研究议程与跟踪」（完整列出改判条件、各支柱验证阈值与催化剂日历，保留文末英文一句话收尾），按需设「## 附注」，文末为单一「## 引用」。\n3) 正文文风与数字纪律：按章节展开论证，不在正文以标题、加粗或列表逐条列 Q1–Q12；每段先用短句给判断，单句事实数字一般不超过两个；同一组同业倍数比较全文只在一处展开；三情景的价格、倍数、回报列成紧凑小表；「[假设]」写在假设数字所在的那一句或那一格里（核验按句〔句末标点或换行断开，见 dalton-conventions 的 writing.md 第 4 节〕或按表格单元格豁免，标记不传到下一句或相邻格子，段前或表前写一次不够）；会改变结论、确信度或行动的数据缺口在相关判断首次出现处用一句话写清影响，其余正文没有说明过的缺口、口径与来源分歧只放进「## 附注」（正文已就影响说过的缺口不再进附注），同一缺口全文只说明一次；成稿后通读全文，同一缺口、同一限定、同一改判条件只保留最合适的一处；正文不出现英文字段名、枚举值和内部代号，常见买方英文术语直接用且不建术语替换表。\n4) 返回 JSON：\`files\` 必须声明 \`["${draftPath}", "${R}/questions.md"]\`（不声明 \`${R}/underwriting-summary.md\`，避免赔率摘要版本变化时整篇重跑初筛成稿；后续由修订步骤把新赔率写进正文），\`underwriting_version\` 填入 ${R}/underwriting-summary.md 第一行的版本号 \`N\`，\`sha256\` 填入 ${draftPath} 的 sha256。`
+const draft = await agent(draftPrompt, {
+  agentType: 'general-purpose',
+  label: '初筛成稿',
+  phase: '12 问初筛',
+  schema: DRAFT_OUT,
+})
 
-const draftDeclaresSummary =
-  isLegacyDraft ||
-  (draft !== null &&
-    Array.isArray(draft.files) &&
-    draft.files.some(
-      (f) =>
-        typeof f === 'string' &&
-        f.replace(/^\.\//, '') === `${R}/underwriting-summary.md`.replace(/^\.\//, '')
-    ))
+// 初筛成稿不把 underwriting-summary.md 放进缓存键，避免改赔率续跑时整篇重跑初稿；
+// 改赔率后的正文数字同步由修订步骤（声明 underwriting-summary.md）与赔率摘要复核负责。
 const draftVersionOk =
   draft !== null &&
-  draftDeclaresSummary &&
   Number.isInteger(draft.underwriting_version) &&
   draft.underwriting_version >= 1
 const draftSha = draftVersionOk ? shaOf(draft) : null
-const draftOk = skipInitialDraft || (draft !== null && draftSha !== null)
+const draftOk = draft !== null && draftSha !== null
 
 // 第 1 轮语言审查：初稿写完之后、第一次独立审稿之前（改稿会换哈希，必须先改再送审）。
 phase('语言审查')
 const lang1 =
-  !draftOk || skipInitialDraft
+  !draftOk
     ? null
     : await agent(
         `对 ${draftPath} 做第 1 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=1)（只标问题），读 ${draftPath}.language.md 清单，按清单逐条修改 ${draftPath}（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。改完返回 ${draftPath} 的 sha256。`,
         { agentType: 'general-purpose', label: '语言审查 1', phase: '语言审查', schema: LANG_OUT }
       )
-const lang1Sha = resumeFromReunderwrite
-  ? priorPause.draft_sha256
-  : resumeFromPriorPass
-    ? priorPassDraft.draft_sha256
-    : lang1 === null
-      ? null
-      : shaOf(lang1)
-const lang1Failed = !skipInitialDraft && draftOk && lang1Sha === null
-const reviewedSha = resumeFromReunderwrite
-  ? priorPause.draft_sha256
-  : resumeFromPriorPass
-    ? priorPassDraft.draft_sha256
-    : lang1Sha || draftSha
+const lang1Sha = lang1 === null ? null : shaOf(lang1)
+const lang1Failed = draftOk && lang1Sha === null
+const reviewedSha = lang1Sha || draftSha
 
 if (isLegacyDraft) {
   phase('知识层草案')
@@ -508,121 +440,53 @@ if (isLegacyDraft) {
 }
 
 phase('审稿')
+const incomplete = []
+const reviewTracker = createReviewTracker()
+const openItemsPath = `${R}/review-open-items.md`
+const reviewExpectedFiles = isLegacyDraft
+  ? [draftPath]
+  : [draftPath, `${R}/questions.md`, `${R}/underwriting-summary.md`]
+const reviewFilesHint = JSON.stringify(reviewExpectedFiles)
+const runLang2 = async () =>
+  await agent(
+    `对 ${draftPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=2)，读 ${draftPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${draftPath}", round=2) 对终稿复核（记录追加在同一 json）。返回 ${draftPath} 最终 sha256。`,
+    { agentType: 'general-purpose', label: '语言审查 2', phase: '审稿', schema: LANG_OUT }
+  )
+const handoffToPm = async (lastReview, currentRounds, fixResult) => ({
+  ...(await buildPmHandoff({
+    openItemsPath,
+    workflowName: 'initial-coverage',
+    draftPath,
+    reviewTracker,
+    review: lastReview,
+    rounds: currentRounds,
+    phaseName: '审稿',
+    verdictOfFn: verdictOf,
+    incomplete,
+  })),
+  draft: draftPath,
+  knowledge_proposal: kp && `${R}/knowledge-proposal.json`,
+  missing,
+  fix_summary: fixResult && fixResult.summary,
+  tracking: {
+    ok: false,
+    skipped: true,
+    reason: `终审已达上限（${reviewTracker.count()}/${MAX_REVIEW_ROUNDS} 轮）交 PM 处理`,
+  },
+  incomplete,
+})
+const blockResumeHint =
+  '修订草稿后用启动时的同一组参数 + resume=<.progress.json 里的 run_id> 重跑：label、prompt 哈希与产物哈希一致的已完派发（四条支线等只读产物）会直接复用，成稿及之后的阶段重新派发'
 const buildReviewPrompt = (sha) =>
   isLegacyDraft
     ? `审阅 ${draftPath}（被审草稿 sha256：${sha || '未知'}；支线材料在 ${R}/，只读不改文件）。这是在途旧结构买方初次覆盖，按旧结构规则核对草稿内 Q1/Q2/Q3/Q4/Q5/Q7/Q8/Q12 是否有判断、预期差与壁垒判断是否有证据、估值分解是否算对（两项之和等于股价对数变化）、\`## 引用\` 表是否存在且每个 \`[引用N]\` 都能在表里找到，豁免独立 questions.md、新章节结构与赔率摘要要求。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（\`files\` 固定返回 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。`
     : `审阅 ${draftPath}（被审草稿 sha256：${sha || '未知'}；内部 12 问底稿 ${R}/questions.md、赔率摘要 ${R}/underwriting-summary.md 与支线材料在 ${R}/，只读不改文件）。这是买方初次覆盖，重点核对：1) ${R}/questions.md 的重点题（Q1–Q5、Q7、Q8、Q12）是否有明确判断与定量证据，并对置信度为“低”的题重点核对；2) 正文第一个二级标题是否为摘要（连贯论证而非粗体标签清单，且只写当前结论与决定行动的那一个关键条件），是否完整覆盖公司与商业模式、业务质量初判（Good Business〔生意质量〕/ Good People〔管理与组织质量〕/ Good Price〔价格与赔率〕三行评级表、组合对应的方向和行动及待完整覆盖核实的一点）、核心投资逻辑与主要分歧（每条分歧写到判断为止；含「交易角度」小节；「核心投资支柱」只写支柱内容与当前状态并指明对应分歧，确认/预警/证伪阈值与改判条件只在「研究议程与跟踪」完整列一次）、估值与赔率（写清观察价/买点区间的业务质量上限与相对同业估值上限依据，正文与赔率表的退出倍数一致，以及适用时的分部加总核对）、风险（含一年后亏损 30% 的最强空方路径事前推演）、管理层与资本配置、研究议程与跟踪，章节无遗漏也无重复展开，附注只放正文未说明过的缺口，正文未逐条列 Q1–Q12、未混入英文字段名或内部代号；3) 预期差是否只是复述共识，壁垒“正在形成还是正在被破坏”是否有证据及可证伪指标，估值分解是否算对（两项之和等于股价对数变化）；4) 摘要与估值章节的赔率数字是否与 ${R}/underwriting-summary.md 完全一致，文末 \`## 引用\` 表是否存在且每个 \`[引用N]\` 都能在表里找到。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。`
 
-const reviewEntry = resumeFromReunderwrite
-  ? {
-      review: priorPause.review,
-      currentSha: priorPause.draft_sha256,
-      lang2Sha: null,
-      lang2Done: false,
-      rounds: 0,
-      priorDraftReview: null,
-    }
-  : await enterReviewLoop({
-      argsObj: args,
-      draftPath,
-      draftOk,
-      initialSha: reviewedSha,
-      reviewTracker,
-      runLang2,
-      runInitialReview: (sha) =>
-        agent(buildReviewPrompt(sha), {
-          agentType: 'dalton-reviewer',
-          label: '审稿',
-          phase: '审稿',
-          schema: VERDICT,
-          reviewDraft: draftPath,
-        }),
-      completeReviewFn: (r) => completeReview(r, reviewExpectedFiles),
-      verdictOfFn: verdictOf,
-      shaOfFn: shaOf,
-      incomplete,
-      incompleteReviewMsg: '审稿结果未覆盖 1–9 项检查或未完整声明检查文件，按审稿失败处理',
-    })
-let review = reviewEntry.review
-let lang2Sha = reviewEntry.lang2Sha
-let lang2Done = reviewEntry.lang2Done
-const priorDraftReview = reviewEntry.priorDraftReview
-
-const handoffToPm = async (lastReview, currentRounds, fixResult) => {
-  const { items, savedPath } = await writeReviewOpenItems({
-    openItemsPath,
-    workflowName: 'initial-coverage',
-    draftPath,
-    reviewRounds: reviewTracker.count(),
-    review: lastReview,
-    phaseName: '审稿',
-  })
-  const instruction = pmHandoffInstruction(savedPath, reviewTracker.count())
-  if (savedPath === null) {
-    incomplete.push(`写入剩余问题清单 ${openItemsPath} 失败`)
-  }
-  incomplete.push(instruction)
-  log(instruction)
-  return {
-    ok: false,
-    handoff_to_pm: true,
-    do_not_resume: true,
-    draft: draftPath,
-    knowledge_proposal: kp && `${R}/knowledge-proposal.json`,
-    missing,
-    review_done: lastReview !== null,
-    review_verdict: lastReview && verdictOf(lastReview),
-    review_rounds: reviewTracker.count(),
-    revise_rounds: currentRounds,
-    review_open_items: savedPath,
-    open_items: items,
-    next_action: '不要再续跑，向用户报告剩余问题',
-    pm_instruction: instruction,
-    fix_summary: fixResult && fixResult.summary,
-    tracking: {
-      ok: false,
-      skipped: true,
-      reason: `终审已达上限（${reviewTracker.count()}/${MAX_REVIEW_ROUNDS} 轮）交 PM 处理`,
-    },
-    incomplete,
-  }
-}
-
-if (review && verdictOf(review) === 'block') {
-  if (reviewTracker.capReached()) {
-    return await handoffToPm(review, 0, null)
-  }
-  incomplete.push(`审稿 block：${review.summary || '存在不可修订级问题'}`)
-  return {
-    ok: false,
-    blocked: review.summary || '审稿 block',
-    draft: `${W}/drafts/${D}-initial-coverage.md`,
-    missing,
-    review_rounds: reviewTracker.count(),
-    incomplete,
-    resume_hint:
-      '修订草稿后用启动时的同一组参数 + resume=<.progress.json 里的 run_id> 重跑：label、prompt 哈希与产物哈希一致的已完派发（四条支线等只读产物）会直接复用，成稿及之后的阶段重新派发',
-  }
-}
-
-// revise → 修订 →（需要改赔率时立刻停下重写版本并更新正文数字）→ 复审；
-// 单次运行内最多 2 轮修订→复审，跨续跑终审总轮数封顶 3 轮。
-let fix = null
-let finalReview = review
-let rounds = reviewEntry.rounds
-let currentDraftSha = reviewEntry.currentSha
-let reviewPassed = review !== null && verdictOf(review) === 'pass'
-while (
-  finalReview &&
-  verdictOf(finalReview) === 'revise' &&
-  rounds < MAX_IN_RUN_REVISE_ROUNDS &&
-  !reviewTracker.capReached()
-) {
-  rounds += 1
+const runRevision = async (rounds, finalReview, currentDraftSha) => {
   const fixPrompt = isLegacyDraft
     ? `先核对 ${W}/drafts/${D}-initial-coverage.md 的 sha256 是否与审稿前（${currentDraftSha || '当前记录值'}）一致；按审稿意见做第 ${rounds} 轮修订（\`must_fix\` 必改项全部修改，不新增未核实数字；修订后通读全文，同一缺口、同一限定、同一改判条件只保留最合适的一处；同步修订 ${R}/knowledge-proposal.json，在途旧结构草稿豁免同步 questions.md；\`needs_reunderwrite\` 固定填 \`false\`，\`underwriting_version\` 固定填 \`1\`；改完在 \`sha256\` 返回成稿 sha256）。审稿意见：\n${JSON.stringify(finalReview)}`
     : `先核对 ${W}/drafts/${D}-initial-coverage.md 的 sha256 是否与审稿前（${currentDraftSha || '当前记录值'}）一致，并读取 ${R}/underwriting-summary.md 将其第一行版本号 \`N\` 填入必填字段 \`underwriting_version\`；按审稿意见做第 ${rounds} 轮修订：\n1) \`must_fix\` 必改项全部修改，不新增未核实数字，修订后通读全文，同一缺口、同一限定、同一改判条件只保留最合适的一处，并同步修订 ${R}/questions.md 与 ${R}/knowledge-proposal.json。若本次为改赔率后续跑（${R}/underwriting-summary.md 已更新到新版本），只更新正文中受赔率影响的数字与段落及未决 \`must_fix\`，保留未受影响的章节。\n2) 若无需改动赔率输入（或已按最新 ${R}/underwriting-summary.md 改好正文赔率数字），将 \`needs_reunderwrite\` 设为 \`false\`；若需改动赔率输入（EPS、倍数、持有期、权重等），先在 ${R}/knowledge-proposal.json 的 \`thesis\` 操作列表里更新写 \`/underwriting\` 的那条操作（或 \`create\` 操作 \`value\` 里的 \`underwriting\`），本次暂不修改正文中的赔率数字，将 \`needs_reunderwrite\` 设为 \`true\`。\n3) \`files\` 必须声明 \`["${draftPath}", "${R}/questions.md", "${R}/underwriting-summary.md", "${R}/knowledge-proposal.json"]\`，并在 \`sha256\` 返回成稿 sha256。\n审稿意见：\n${JSON.stringify(finalReview)}`
-  fix = await agent(fixPrompt, {
+  const fix = await agent(fixPrompt, {
     agentType: 'general-purpose',
     label: `修订 ${rounds}`,
     phase: '审稿',
@@ -647,80 +511,88 @@ while (
     incomplete.push(
       `第 ${rounds} 轮修订失败（修订结果、underwriting-summary.md 文件声明、needs_reunderwrite、underwriting_version 或其 sha256 缺失/非法），未复审`
     )
-    break
+    return { fix, stop: true }
   }
-  currentDraftSha = fixedSha
   if (!isLegacyDraft && fix.needs_reunderwrite === true) {
-    const reunderwriteInstruction = `修订子任务发现需要改赔率（\`needs_reunderwrite=true\`，当前修订记录的摘要版本：${fix.underwriting_version}）：请主智能体按 ${R}/knowledge-proposal.json 先将更新过的非 \`thesis\` 依赖文档正式写入（\`dry_run=False\`），再对更新后的 \`thesis\` 先调用 \`knowledge_update(doc="thesis", ..., dry_run=True)\` 检查、通过后调用 \`knowledge_update(doc="thesis", ..., dry_run=False)\` 正式写入新版本，按固定格式更新 ${R}/underwriting-summary.md（第一行固定写 \`已保存 thesis 版本 N\`，\`house_view.stance="no_view"\` 时写 \`已保存 thesis 版本 N；暂不表态，不计算赔率\`，首行之后只贴正式保存后的赔率摘要，不要贴试写的返回），然后用启动时的同一组参数 + \`resume=<.progress.json 里的 run_id>\` 续跑；续跑时取证支线、估值取数、初筛成稿与首轮审稿会沿用上次结果，只重跑赔率摘要核验与修订（按新摘要更新正文受赔率影响的数字与段落、将 \`needs_reunderwrite\` 设为 \`false\` 并记录新的 \`underwriting_version\`）→ 复审`
+    const reunderwriteInstruction = `修订子任务发现需要改赔率（\`needs_reunderwrite=true\`，当前修订记录的摘要版本：${fix.underwriting_version}）：请主智能体按 ${R}/knowledge-proposal.json 先将更新过的非 \`thesis\` 依赖文档正式写入（\`dry_run=False\`），再对更新后的 \`thesis\` 先调用 \`knowledge_update(doc="thesis", ..., dry_run=True)\` 检查、通过后调用 \`knowledge_update(doc="thesis", ..., dry_run=False)\` 正式写入新版本，按固定格式更新 ${R}/underwriting-summary.md（第一行固定写 \`已保存 thesis 版本 N\`，\`house_view.stance="no_view"\` 时写 \`已保存 thesis 版本 N；暂不表态，不计算赔率\`，首行之后只贴正式保存后的赔率摘要，不要贴试写的返回），然后用启动时的同一组参数 + \`resume=<.progress.json 里的 run_id>\` 续跑；续跑时取证支线、估值取数与初筛成稿会沿用缓存，由修订步骤按新摘要更新正文受赔率影响的数字与段落、将 \`needs_reunderwrite\` 设为 \`false\` 并记录新的 \`underwriting_version\` 后进入复审`
     return {
-      ok: false,
-      blocked: `待主智能体重写赔率摘要：${reunderwriteInstruction}`,
-      needs_reunderwrite: true,
-      reunderwrite_pause: {
-        draft_sha256: fixedSha,
-        review: finalReview,
-        underwriting_version: fix.underwriting_version,
+      fix,
+      earlyReturn: {
+        ok: false,
+        blocked: `待主智能体重写赔率摘要：${reunderwriteInstruction}`,
+        needs_reunderwrite: true,
+        draft: draftPath,
+        knowledge_proposal: `${R}/knowledge-proposal.json`,
+        underwriting_summary: `${R}/underwriting-summary.md`,
+        missing,
+        review_rounds: reviewTracker.count(),
+        revise_rounds: rounds,
+        incomplete: [reunderwriteInstruction],
+        resume_hint: reunderwriteInstruction,
       },
-      draft: draftPath,
-      knowledge_proposal: `${R}/knowledge-proposal.json`,
-      underwriting_summary: `${R}/underwriting-summary.md`,
-      missing,
-      review_rounds: reviewTracker.count(),
-      revise_rounds: rounds,
-      incomplete: [reunderwriteInstruction],
-      resume_hint: reunderwriteInstruction,
     }
   }
-  if (!lang2Done && reviewTracker.needLang2BeforeFreshReview()) {
-    lang2Sha = await runPreReviewLang2(runLang2, shaOf, incomplete)
-    if (lang2Sha === null) break
-    lang2Done = true
-    currentDraftSha = lang2Sha
-  }
-  const reReviewPrompt = isLegacyDraft
-    ? `复审（第 ${rounds} 轮修订后）：审阅 ${W}/drafts/${D}-initial-coverage.md（被审草稿 sha256：${currentDraftSha}；支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}（在途旧结构草稿豁免独立 questions.md、新章节结构与赔率摘要一致性要求）。按 dalton-reviewer 规范输出 JSON（\`files\` 固定返回 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。上一轮审稿意见：\n${JSON.stringify(finalReview)}`
-    : `复审（第 ${rounds} 轮修订后）：审阅 ${W}/drafts/${D}-initial-coverage.md（被审草稿 sha256：${currentDraftSha}；内部 12 问底稿 ${R}/questions.md、赔率摘要 ${R}/underwriting-summary.md 与支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点核对上一轮 \`must_fix\` 是否全部解决、新改动处是否满足章节完整且无重复、正文未逐条列 Q1–Q12、摘要与估值章节赔率数字与 ${R}/underwriting-summary.md 完全一致。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。上一轮审稿意见：\n${JSON.stringify(finalReview)}`
-  const reReviewRaw = await agent(reReviewPrompt, {
-    agentType: 'dalton-reviewer',
-    label: `复审 ${rounds}`,
-    phase: '审稿',
-    schema: VERDICT,
-    reviewDraft: draftPath,
-  })
-  if (reReviewRaw === null) {
-    incomplete.push(`第 ${rounds} 轮复审失败`)
-    break
-  }
-  if (!completeReview(reReviewRaw, reviewExpectedFiles)) {
-    incomplete.push(`第 ${rounds} 轮复审结果未覆盖 1–9 项检查或未完整声明检查文件，按复审失败处理`)
-    break
-  }
-  const reReview = reviewTracker.consume(reReviewRaw)
-  reunderwritePending = false
-  currentDraftSha = reviewTracker.lastDraftSha() || currentDraftSha
-  if (verdictOf(reReview) === 'block') {
-    if (reviewTracker.capReached()) {
-      return await handoffToPm(reReview, rounds, fix)
-    }
-    incomplete.push(`复审 block：${reReview.summary || '存在不可修订级问题'}`)
-    return {
-      ok: false,
-      blocked: reReview.summary || '复审 block',
-      draft: draftPath,
-      missing,
-      review_rounds: reviewTracker.count(),
-      revise_rounds: rounds,
-      incomplete,
-      resume_hint:
-        '修订草稿后用启动时的同一组参数 + resume=<.progress.json 里的 run_id> 重跑：label、prompt 哈希与产物哈希一致的已完派发（四条支线等只读产物）会直接复用，成稿及之后的阶段重新派发',
-    }
-  }
-  finalReview = reReview
+  return { fix, sha: fixedSha }
 }
-reviewPassed = finalReview !== null && verdictOf(finalReview) === 'pass'
-if (!reviewPassed && finalReview !== null && verdictOf(finalReview) === 'revise' && reviewTracker.capReached()) {
-  return await handoffToPm(finalReview, rounds, fix)
-}
+
+const loop = await runReviewLoop({
+  draftOk,
+  initialSha: reviewedSha,
+  reviewTracker,
+  runInitialReview: (sha) =>
+    agent(buildReviewPrompt(sha), {
+      agentType: 'dalton-reviewer',
+      label: '审稿',
+      phase: '审稿',
+      schema: VERDICT,
+      reviewDraft: draftPath,
+    }),
+  onInitialBlock: (rev) => ({
+    ok: false,
+    blocked: rev.summary || '审稿 block',
+    draft: `${W}/drafts/${D}-initial-coverage.md`,
+    missing,
+    review_rounds: reviewTracker.count(),
+    incomplete,
+    resume_hint: blockResumeHint,
+  }),
+  runRevision,
+  runLang2,
+  runReReview: (r, lastRev, sha) =>
+    agent(
+      isLegacyDraft
+        ? `复审（第 ${r} 轮修订后）：审阅 ${W}/drafts/${D}-initial-coverage.md（被审草稿 sha256：${sha}；支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}（在途旧结构草稿豁免独立 questions.md、新章节结构与赔率摘要一致性要求）。按 dalton-reviewer 规范输出 JSON（\`files\` 固定返回 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。上一轮审稿意见：\n${JSON.stringify(lastRev)}`
+        : `复审（第 ${r} 轮修订后）：审阅 ${W}/drafts/${D}-initial-coverage.md（被审草稿 sha256：${sha}；内部 12 问底稿 ${R}/questions.md、赔率摘要 ${R}/underwriting-summary.md 与支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点核对上一轮 \`must_fix\` 是否全部解决、新改动处是否满足章节完整且无重复、正文未逐条列 Q1–Q12、摘要与估值章节赔率数字与 ${R}/underwriting-summary.md 完全一致。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。上一轮审稿意见：\n${JSON.stringify(lastRev)}`,
+      {
+        agentType: 'dalton-reviewer',
+        label: `复审 ${r}`,
+        phase: '审稿',
+        schema: VERDICT,
+        reviewDraft: draftPath,
+      }
+    ),
+  onReReviewBlock: (reRev, r) => ({
+    ok: false,
+    blocked: reRev.summary || '复审 block',
+    draft: draftPath,
+    missing,
+    review_rounds: reviewTracker.count(),
+    revise_rounds: r,
+    incomplete,
+    resume_hint: blockResumeHint,
+  }),
+  onHandoff: (lastRev, r, f) => handoffToPm(lastRev, r, f),
+  completeReviewFn: (r) => completeReview(r, reviewExpectedFiles),
+  verdictOfFn: verdictOf,
+  shaOfFn: shaOf,
+  incomplete,
+  incompleteReviewMsg: '审稿结果未覆盖 1–9 项检查或未完整声明检查文件，按审稿失败处理',
+  incompleteReReviewMsg: (r) =>
+    `第 ${r} 轮复审结果未覆盖 1–9 项检查或未完整声明检查文件，按复审失败处理`,
+})
+if (loop.earlyReturn !== null) return loop.earlyReturn
+const { review, fix, rounds, lang2Done } = loop
+let { finalReview, currentSha: currentDraftSha, lang2Sha, reviewPassed } = loop
 
 // 笔记两轮：一次写完、不再改的支线/背景笔记同样审两轮——第 1 轮审完按清单改，
 // 第 2 轮复核（改动过的文件再补一次 round=2 确认，绑定终态哈希）。
@@ -743,8 +615,8 @@ if (draftOk && reviewPassed && notesReview === null) {
   incomplete.push('笔记语言审查失败（支线/背景笔记未完成两轮语言审查）')
 }
 
-// 第 2 轮语言审查：若前面未在最后一个可用审稿轮次前执行，则在通过后执行一次；
-// 改了稿且仍有审稿额度时补一次终稿审稿绑定终稿哈希，确保终审不超过 3 轮。
+// 第 2 轮语言审查：若前面未在最后一次审稿前执行，则在通过后执行一次；
+// 改了稿且未达 3 轮上限时补一次终稿审稿绑定终稿哈希。
 const preLang2Sha = currentDraftSha
 const lang2 = !draftOk || !reviewPassed || lang2Done ? null : await runLang2()
 if (!lang2Done) lang2Sha = lang2 === null ? null : shaOf(lang2)
@@ -755,13 +627,7 @@ if (draftOk && reviewPassed && lang2Sha === null) {
   currentDraftSha = lang2Sha
   if (!isLegacyDraft) {
     const finalDraftVersion =
-      fix !== null
-        ? fix.underwriting_version
-        : priorDraftReview && Number.isInteger(priorDraftReview.underwriting_version)
-          ? priorDraftReview.underwriting_version
-          : draft !== null
-            ? draft.underwriting_version
-            : null
+      fix !== null ? fix.underwriting_version : draft !== null ? draft.underwriting_version : null
     const uwFinal = await verifyUnderwriting('赔率摘要复核', '审稿', [draftPath])
     if (uwFinal.reason === 'probe_failed') {
       incomplete.push(`赔率摘要复核子任务失败（无法确认 ${R}/underwriting-summary.md 版本号）`)
@@ -784,31 +650,31 @@ if (draftOk && reviewPassed && lang2Sha === null) {
     }
   }
   if (reviewPassed && !lang2Done && lang2Sha !== preLang2Sha && !reviewTracker.capReached()) {
-    const finalReviewPrompt = isLegacyDraft
-      ? `终稿审稿（语言修改后）：审阅 ${draftPath}（被审草稿 sha256：${lang2Sha}；支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 \`must_fix\` 仍全部解决（在途旧结构草稿豁免独立 questions.md、新章节结构与赔率摘要一致性要求）。按 dalton-reviewer 规范输出 JSON（\`files\` 固定返回 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。`
-      : `终稿审稿（语言修改后）：审阅 ${draftPath}（被审草稿 sha256：${lang2Sha}；内部 12 问底稿 ${R}/questions.md、赔率摘要 ${R}/underwriting-summary.md 与支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 \`must_fix\` 仍全部解决，摘要与估值章节赔率数字与 ${R}/underwriting-summary.md 完全一致。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。`
-    const finalCheckRaw = await agent(finalReviewPrompt, {
-      agentType: 'dalton-reviewer',
-      label: '终稿审稿',
-      phase: '审稿',
-      schema: VERDICT,
-      reviewDraft: draftPath,
+    const finalRes = await runFinalReviewCheck({
+      runFinalReview: () =>
+        agent(
+          isLegacyDraft
+            ? `终稿审稿（语言修改后）：审阅 ${draftPath}（被审草稿 sha256：${lang2Sha}；支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 \`must_fix\` 仍全部解决（在途旧结构草稿豁免独立 questions.md、新章节结构与赔率摘要一致性要求）。按 dalton-reviewer 规范输出 JSON（\`files\` 固定返回 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。`
+            : `终稿审稿（语言修改后）：审阅 ${draftPath}（被审草稿 sha256：${lang2Sha}；内部 12 问底稿 ${R}/questions.md、赔率摘要 ${R}/underwriting-summary.md 与支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 \`must_fix\` 仍全部解决，摘要与估值章节赔率数字与 ${R}/underwriting-summary.md 完全一致。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。`,
+          {
+            agentType: 'dalton-reviewer',
+            label: '终稿审稿',
+            phase: '审稿',
+            schema: VERDICT,
+            reviewDraft: draftPath,
+          }
+        ),
+      reviewTracker,
+      completeReviewFn: (r) => completeReview(r, reviewExpectedFiles),
+      verdictOfFn: verdictOf,
+      incomplete,
+      incompleteMsg: '终稿审稿结果未覆盖 1–9 项检查或未完整声明检查文件，按审稿失败处理',
+      onHandoff: (fc) => handoffToPm(fc, rounds, fix),
+      currentFinalReview: finalReview,
     })
-    if (finalCheckRaw === null) {
-      incomplete.push('终稿审稿失败')
-      reviewPassed = false
-    } else if (!completeReview(finalCheckRaw, reviewExpectedFiles)) {
-      incomplete.push('终稿审稿结果未覆盖 1–9 项检查或未完整声明检查文件，按审稿失败处理')
-      finalReview = null
-      reviewPassed = false
-    } else {
-      const finalCheck = reviewTracker.consume(finalCheckRaw)
-      finalReview = finalCheck
-      reviewPassed = verdictOf(finalCheck) === 'pass'
-      if (!reviewPassed && reviewTracker.capReached()) {
-        return await handoffToPm(finalCheck, rounds, fix)
-      }
-    }
+    if (finalRes.earlyReturn !== null) return finalRes.earlyReturn
+    finalReview = finalRes.finalReview
+    reviewPassed = finalRes.reviewPassed
   }
 }
 
@@ -901,7 +767,6 @@ return {
   ok: runOk,
   draft: `${W}/drafts/${D}-initial-coverage.md`,
   knowledge_proposal: kp && `${R}/knowledge-proposal.json`,
-  ...(reunderwritePending ? { reunderwrite_pause: priorPause } : {}),
   missing,
   review_done: finalReview !== null,
   review_verdict: finalReview && verdictOf(finalReview),
