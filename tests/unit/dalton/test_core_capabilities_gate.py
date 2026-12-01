@@ -3848,7 +3848,8 @@ class TestUpstreamResearchSkillsGate:
         oss_xlsx = read_assembled_text(xlsx_path)
         oss_order = read_assembled_text(order_path)
         assert "`dcf-model`" in oss_xlsx and "`3-statements`" in oss_xlsx and "`comps-analysis`" in oss_xlsx
-        assert "`market-watch`" in oss_order and "`thesis-tracker`" in oss_order
+        assert "`market-watch`" in oss_order and "`thesis-tracker`" not in oss_order
+        assert "`dalton-thesis-delta`" in oss_order and "`dalton-agenda`" in oss_order
 
     @pytest.mark.asyncio
     async def test_sandbox_sync_continues_when_hidden_skill_prune_fails(

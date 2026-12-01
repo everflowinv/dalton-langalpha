@@ -90,7 +90,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
      ```
    - 每条预测明确判定 **`对` / `错` / `部分`**，凡判为“错”或“部分”的写明具体错因（`数据错` / `模型错` / `判断错` / `意外事件`）并生成 `lessons` 候选；同时将错判与部分命中的计数写入 `research/<D>-deep-<quarter>/reconcile.json`（格式为 `{"wrong": <错的条数>, "partial": <部分的条数>}`）。若本次财报前无 `predictions.json`，在 `reconcile.md` 与报告正文中说明“本次财报前未锁定前瞻预测，跳过前瞻对账”（正文不写 `predictions.json` 文件名），并将 `research/<D>-deep-<quarter>/reconcile.json` 写为 `{"wrong": 0, "partial": 0}`。
 2. **Thesis 财报后校准（`thesis-calibration.md`）**：
-   - 按 `references/calibration.md` 第二节（财报后校准规则），先拆解盈利质量（税率/回购带来的每股收益〔EPS〕超预期〔beat〕不得将经营支柱判为 `confirming`〔验证〕），再对 `thesis.md` 每个支柱给出信号词与状态词（JSON 分别填该节第 2 条规定的 10 个、8 个枚举之一；逐条校准表留在 `thesis-calibration.md`，报告正文结论句用知识层渲染的中文写信号词与状态词，不写 `P1` 编号或英文枚举），并逐一排查五种漂移模式（有/无）。
+   - 按 `references/calibration.md` 第二节（财报后校准规则），先拆解盈利质量（税率/回购/一次性项目带来的每股收益〔EPS〕超预期〔beat〕本身不得作为经营支柱的 `confirming`〔验证〕证据，各支柱仍按各自经营指标与阈值独立判断），再对 `thesis.md` 每个支柱给出信号词与状态词（JSON 分别填该节第 2 条规定的 10 个、8 个枚举之一；逐条校准表留在 `thesis-calibration.md`，报告正文结论句用知识层渲染的中文写信号词与状态词，不写 `P1` 编号或英文枚举），并逐一排查五种漂移模式（有/无）。
 3. **管理层指引兑现记录更新（`management-delta.md`）**：
    - 对比本季实际表现与上一季给出的官方指引中点/区间，记录偏差幅度与方向，判断管理层指引保守/激进风格是否延续。
 
@@ -114,7 +114,7 @@ Workflow 结束后（或独立模式完成后），由当前主智能体读取 `
    - `doc="models"`：只要终态账本 `research/<D>-deep-<quarter>/model_dump/model-verification.json` 指向的新模型文件可读（`pass` 或 `delivered_with_open_issues`），均按 `.agents/skills/dalton-model/SKILL.md` 先调用 `knowledge_read(doc="models")` 取 `latest_version_no`，再调用 `knowledge_update(doc="models", ...)` 登记最终模型路径、`created_at`、`reason`、`recalculated` 与关键输出单元格（`key_outputs`），并将 `current` 指向新版本；若模型终态为「带问题交付」，在回复顶部原样附上 `model_dump/remaining-issues.md` 的内容。若未产出可读的新模型版本，在修订说明中写明“模型未更新”，并在 `agenda_ops` 中排入人工跟进待办。
 2. **调用 `knowledge_append_verdict` 写入事件五词终判与议程**：
    - 写入财报终判（`NO_CHANGE` / `THESIS_STRENGTHENED` / `THESIS_WEAKENED` / `THESIS_BROKEN` / `NEW_THESIS`，`trigger.kind="earnings"`，`trigger.ref` 填 `tp1` 信号 id 或 `"manual"`）；
-   - 在 `agenda_ops` 中写入下一季需要跟踪验证的事项；
+   - 在 `agenda_ops` 中读取工作区 `data/agenda.json` 既有验证项 ID，仅对本季已有明确证据的 `next_validations` / `open_questions` 按 ID 结案、跨季或本季尚无法验证的条目保持未结案并按需改期，并写入下一季需要跟踪验证的新事项（工作流与手动路径共用此条）；
    - **重大异常升级（PM Escalation）**：若终判为 `THESIS_BROKEN` 或任一核心支柱状态变为 `impaired` / `broken`，必须立即通过通知渠道推送 PM，并在 `agenda_ops` 中写入一条 `pm_handoffs`（PK.14）。
 3. **草稿核验（`check_draft`）与推送稿审查**：
    - 末尾合并为单一 `## 引用` 节：确认报告末尾的 `## 引用` 表存在且每个 `[引用N]` 都能在表里找到（每行一条写出核验目标与括号内来源说明，形如 `[引用1]: evidence:E-20261023-01 （法定财报｜SEC 10-Q｜3Q26 季报｜2026-10-28｜accession ...）` 或 `[引用6]: model:model/<TICKER>-model-v<NN>.xlsx!<估值页>!C12 （本方模型｜远期 EPS，`<估值页>` 填实际工作表名）`）；

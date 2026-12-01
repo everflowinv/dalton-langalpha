@@ -44,7 +44,7 @@
 
 ### 1. 第一步：盈利质量拆解与 EPS 质量触发筛查（防假 Beat）
 在将当季业绩作为任何支柱的证据之前，必须先做 **EPS 质量筛查**，逐项检查以下触发条件：1）EPS 超预期幅度显著大于收入或经营利润超预期幅度；2）一致预期口径（GAAP / Non-GAAP）与报告口径不清或不一致；3）有效税率大幅偏离指引或历史常态；4）股票回购缩减分母、外汇顺风、一次性非经营收益或 KPI 定义修改贡献主要超预期。若命中任一项且可量化，须在正文中展开五行经常性 EPS 桥（缺少拆解证据时写明缺项）；**全部未命中时，直接写“未发现实质盈利质量触发项”**。
-- **硬约束**：若当季 EPS Beat 完全由低税率、回购或一次性项目贡献，而核心收入与经营利润未超预期，则**所有经营性 Thesis 支柱必须维持 `untested`（或按实际经营表现判 `neutral`/`weakening`），严禁判为 `confirming`**。
+- **硬约束**：若当季 EPS Beat 完全由低税率、回购或一次性项目贡献，该次 EPS 超预期本身不得用作任何经营性 Thesis 支柱的 `confirming` 证据；各支柱仍按各自对应的经营指标与阈值独立判断。
 
 ### 1b. 会计与披露红旗、管理层可信度
 - **会计与披露红旗**：出现下列任何一项（新出现或较已登记状态实质恶化），在写入知识层证据台账时：新证据直接按较低 `quality`（`"medium"` 或 `"low"`）入账；重评已有证据条目时遵循台账只追加原则（不原位修改历史条目），追加一条带 `supersedes` 指向原条目 ID（如 `E-YYYYMMDD-NN`）且降低 `quality` 的新条目，并在 `agenda` 里建一条带日期的跟进事项：KPI 定义或披露口径变化、non-GAAP 调整占盈利的比例扩大、收入确认方式变化、应收或存货增长快于收入、现金转化明显偏离报告盈利、资本化费用突增、分部重述、审计师或 CFO 离任、关联交易、反复出现的"一次性"费用。
@@ -98,7 +98,7 @@
 
 ## 四、知识层修订草案结构（`knowledge-revision.json`）
 
-阶段 3 生成的 `research/<D>-deep-<quarter>/knowledge-revision.json` 供启动 skill 的主智能体读取并调用 `knowledge_update` 与 `knowledge_append_verdict`：
+阶段 3 生成的 `research/<D>-deep-<quarter>/knowledge-revision.json` 供启动 skill 的主智能体读取并调用 `knowledge_update` 与 `knowledge_append_verdict`（议程的按 ID 结案、改期与下季新增验证项统一写入顶层 `agenda_ops` 随 `knowledge_append_verdict` 落库，工作流与手动路径共用同一规范）：
 
 ```json
 {

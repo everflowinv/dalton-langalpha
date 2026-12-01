@@ -9,7 +9,7 @@
 - **时间跨度**：覆盖过去 3 个完整年度至今（上市不足 3 年则取上市以来全部历史）。
 - **核心序列**：
   - **收益率与相对表现**：使用复权股价序列（默认 `yfinance` 的 `yf_price.get_stock_history`，统一基准日）；
-  - **历史时点远期估值倍数序列**：按行业特性选主倍数（盈利稳定/成长股用 **NTM P/E**，高增长未稳态盈利股用 **NTM EV/Sales**，重资产/周期股用 **NTM EV/EBITDA**）；历史时点 P/E 必须用**当时未复权股价**除以**同口径（同拆股基准）的当时远期 12 个月（NTM）一致预期**，严禁拿含分红复权的股价直接除以历史 EPS。`fundamentals.get_historical_valuation` 与 `yf_fundamentals.compare_valuations` 仅提供历史报告期/当前估值参考，不直接返回历史 NTM 远期倍数序列，NTM 远期序列须用各历史时点股价与下方取得的历史 NTM 一致预期自行计算；
+  - **历史时点远期估值倍数序列**：按行业特性选主倍数（盈利稳定/成长股用 **NTM P/E**，高增长未稳态盈利股用 **NTM EV/Sales**，重资产/周期股用 **NTM EV/EBITDA**）；历史时点 P/E 必须用**当时不含分红复权的股价**除以**同口径（同拆股基准）的当时远期 12 个月（NTM）一致预期**（单点取当时拆股口径，§2 跨期分解起止两端统一换到同一拆股基准），严禁拿含分红复权的股价直接除以历史 EPS。`fundamentals.get_historical_valuation` 与 `yf_fundamentals.compare_valuations` 仅提供历史报告期/当前估值参考，不直接返回历史 NTM 远期倍数序列，NTM 远期序列须用各历史时点股价与下方取得的历史 NTM 一致预期自行计算；
   - 远期 12 个月（NTM）EPS（或核心盈利指标）一致预期路径。
 - **历史一致预期缺失时的近似规则**：
   - 首先检查工作区 `data/consensus/` 是否有历史一致预期快照；
@@ -25,7 +25,7 @@
 
 $$\ln\left(\frac{P_1}{P_0}\right) = \ln\left(\frac{\text{EPS}_1}{\text{EPS}_0}\right) + \ln\left(\frac{\text{PE}_1}{\text{PE}_0}\right)$$
 
-- 其中 $P_t$ 为区间起止时点股价，$\text{EPS}_t$ 为当时的远期 12 个月（NTM）一致预期 EPS（或显式说明的同口径盈利指标），$\text{PE}_t = P_t / \text{EPS}_t$ 为当时的远期市盈率。
+- 其中 $P_t$ 为区间起止时点股价，$\text{EPS}_t$ 为当时的远期 12 个月（NTM）一致预期 EPS（或显式说明的同口径盈利指标），$\text{PE}_t = P_t / \text{EPS}_t$ 为当时的远期市盈率；计算跨期分解前，先把两个端点的 $P_t$ 与 $\text{EPS}_t$ 换到同一拆股基准（不含分红复权），分红复权收益单独展示。
 - **数学校验红线**：每一行中，`EPS 预期变化贡献（对数变动） + 倍数变化贡献（对数变动）` 必须严格等于 `股价对数总变化` $\ln(P_1/P_0)$（表中可同时展示普通百分比涨跌 $(P_1/P_0 - 1)$ 与对数分解贡献占比，确保两项贡献之和严格闭合）。
 - **必须输出以下分解表**：
 
@@ -53,7 +53,7 @@ $$\ln\left(\frac{P_1}{P_0}\right) = \ln\left(\frac{\text{EPS}_1}{\text{EPS}_0}\r
 ## 4. 可比公司估值表（复用 `dalton-comps-analysis` 输出 `comps.xlsx`）
 
 - **两阶段分工**：取数阶段仅收集原始数据、可比清单与选取理由并写入 `research/<D>-ic/valuation-data.json`（不写正式稿、不建 `comps.xlsx`）；写稿阶段基于 `valuation-data.json` 严格遵循 `.agents/skills/dalton-comps-analysis/SKILL.md` 输出 `research/<D>-ic/comps.xlsx` 与 `research/<D>-ic/valuation.md`（初次覆盖采用 **screen-grade** 精度，重在同口径横向可比与统计汇总）。
-- **同业样本选择与口径对齐**：优先选取 **3 家以上一档直接可比公司（Tier-1 Peers）**；若直接可比不足 3 家（含 0 家）或标的分母为负/不可得，分支处理与 `Checks` 勾稽统一按 `.agents/skills/dalton-comps-analysis/SKILL.md` 执行（具名二档/替代可比放独立分档区、不混入一档分位数，仍交付 `comps.xlsx` 并标 `screen-grade`；区分「一档统计不可算」「具名替代有可用倍数」「标的分母无效」，凡实际展示了具名替代推导的隐含估值仍须过隐含值与股权桥勾稽）。采用 P/E 目标或同业 P/E 比较时，对公司调整后 EPS 逐项判定接受还是拒绝，股权激励费用（SBC）是否剔除由本方决定，并确保同一张表内所有同业倍数使用同一盈利口径。
+- **同业样本选择与口径对齐**：优先选取 **3 家以上一档直接可比公司（Tier-1 Peers）**；若直接可比不足 3 家（含 0 家）或标的分母为负/不可得，分支处理与 `Checks` 勾稽统一按 `.agents/skills/dalton-comps-analysis/SKILL.md` 执行（具名二档/替代可比放独立分档区、不混入一档分位数，仍交付 `comps.xlsx` 并标 `screen-grade`；区分「一档统计不可算」「具名替代有可用倍数」「标的分母无效」，凡实际展示了具名替代推导的隐含估值仍须按倍数口径勾稽——P/E 直接核对每股或总股权价值，使用 EV 倍数时才走股权桥）。采用 P/E 目标或同业 P/E 比较时，对公司调整后 EPS 逐项判定接受还是拒绝，股权激励费用（SBC）是否剔除由本方决定，并确保同一张表内所有同业倍数使用同一盈利口径。
 - **输出要求**：
   1. 生成带动态公式与统计汇总行（Max、75th Percentile、Median、Mean、25th Percentile、Min）的工作簿 `research/<D>-ic/comps.xlsx`；
   2. 在 `research/<D>-ic/valuation.md` 中内嵌 Markdown 摘要表（包含：代码、市值、EV、未来两年收入增速、毛利率、EBITDA/营业利润率、NTM P/E、NTM EV/EBITDA、NTM EV/Sales、PEG），每个同业数字标明数据日期与来源。
