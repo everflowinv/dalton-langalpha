@@ -1,7 +1,9 @@
-"""Unit tests for lane 152 (round 3):
-- workflow check_draft suppression (config markers only, no DB fallback)
+"""Unit tests for lane 152 (round 4):
 - compile-only workflow script preflight (QuickJS syntax / meta check with script-relative line numbers)
 - compact terminal workflow run summary (.agents/workflow-runs/<thread>/<run_id>.json)
+  * no body text: missing label -> "第 N 步"; error -> fixed category only
+  * verdict/must_fix_count extracted strictly from reviewer subagent steps (pass/revise/block)
+  * schema retry updates status/retries immediately; cancel mid-retry records cancelled & cumulative duration
 - audit-cache figure_ids stable keys
 """
 
@@ -40,16 +42,20 @@ from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
     PrebuiltWorkflowRegistry,
 )
 from ptc_agent.core.sandbox import wsfiles_transfer_runtime as ws_rt
+from src.config.models import WorkflowOrchestrationConfig
 from src.dalton import settings as dalton_settings
-from src.dalton.profile import DeploymentProfile
 from src.dalton.publish import audit as audit_mod
-from src.dalton.publish import service as publish_svc
-from src.dalton.tools import publish_tools as publish_tools_mod
 from src.dalton.workflows.preflight_check import (
     WorkflowPreflightError,
     check_workflow_script,
 )
-from src.dalton.workflows.run_summary import workflow_run_summary_path
+from src.dalton.workflows.run_summary import (
+    ERROR_CATEGORIES,
+    build_run_summary,
+    build_step_summary,
+    classify_error,
+    workflow_run_summary_path,
+)
 from src.server.services.persistence import transfer as transfer_mod
 
 
@@ -59,7 +65,7 @@ from src.server.services.persistence import transfer as transfer_mod
 
 
 class _MemBackend:
-    """Minimal in-memory filesystem backend for check_draft / workflow driver tests."""
+    """Minimal in-memory filesystem backend for workflow driver tests."""
 
     def __init__(self, files: dict[str, str] | None = None) -> None:
         self.files: dict[str, str] = dict(files or {})
@@ -136,7 +142,14 @@ def _make_autospec_dispatcher(
     dispatcher.middleware = mw
     dispatcher.registry = registry
     dispatcher.subagent_types = list(
-        subagent_types or ["research", "general-purpose", "dalton-reviewer"]
+        subagent_types
+        or [
+            "research",
+            "general-purpose",
+            "dalton-evidence",
+            "dalton-reviewer",
+            "dalton-model-reviewer",
+        ]
     )
     if dispatch_side_effect is not None:
         dispatcher.dispatch.side_effect = dispatch_side_effect
@@ -144,342 +157,7 @@ def _make_autospec_dispatcher(
 
 
 # ---------------------------------------------------------------------------
-# Item 1: publish.check_draft.surface_in_workflows (markers only, no DB fallback)
-# ---------------------------------------------------------------------------
-
-
-def test_check_draft_surface_in_workflows_default_false_and_env_override(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("DALTON_PUBLISH_CHECK_DRAFT_SURFACE_IN_WORKFLOWS", raising=False)
-    dalton_settings.get_dalton_config.cache_clear()
-
-    everflow_cfg = dalton_settings.get_profile_dalton_config(DeploymentProfile.EVERFLOW)
-    core_cfg = dalton_settings.get_profile_dalton_config(DeploymentProfile.CORE)
-    assert everflow_cfg.publish.check_draft.surface_in_workflows is False
-    assert core_cfg.publish.check_draft.surface_in_workflows is False
-    assert dalton_settings.is_check_draft_surface_in_workflows_enabled() is False
-
-    monkeypatch.setenv("DALTON_PUBLISH_CHECK_DRAFT_SURFACE_IN_WORKFLOWS", "true")
-    assert dalton_settings.is_check_draft_surface_in_workflows_enabled() is True
-
-    monkeypatch.setenv("DALTON_PUBLISH_CHECK_DRAFT_SURFACE_IN_WORKFLOWS", "0")
-    assert dalton_settings.is_check_draft_surface_in_workflows_enabled() is False
-
-
-@pytest.mark.asyncio
-async def test_check_draft_suppresses_items_in_workflow_subagent_and_writes_sidecars(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("DALTON_PUBLISH_CHECK_DRAFT_SURFACE_IN_WORKFLOWS", raising=False)
-    monkeypatch.setenv("DALTON_AUDIT_CACHE_KEY", "test-cache-key-workflow-r2")
-    dalton_settings.get_dalton_config.cache_clear()
-
-    draft_path = "drafts/2026-12-01-test.md"
-    draft_text = "# Test\n2Q26 revenue was $59.4B and margin was 41.2%.\n"
-    backend = _MemBackend({draft_path: draft_text})
-
-    verify_stub = create_autospec(publish_svc.verify_workspace_access, return_value=None)
-    monkeypatch.setattr(publish_svc, "verify_workspace_access", verify_stub)
-
-    fake_audit = _make_sample_audit(
-        draft_sha=publish_svc.hashlib.sha256(draft_text.encode("utf-8")).hexdigest(),
-        matches=[
-            {
-                "id": "F1",
-                "raw": "$59.4B",
-                "line": 2,
-                "metric": "revenue",
-                "period": "2Q26",
-                "kind": "evidence",
-                "ref": "evidence:E-1",
-                "verified_by": "footnote",
-            }
-        ],
-        contradicted=[
-            {
-                "id": "F2",
-                "raw": "41.2%",
-                "line": 2,
-                "metric": "margin",
-                "period": "2Q26",
-                "reason": "source_conflict",
-                "hint": "differs from source",
-            }
-        ],
-        unverified=[
-            {
-                "id": "F3",
-                "raw": "12.0%",
-                "line": 2,
-                "metric": "growth",
-                "period": "2Q26",
-                "reason": "unverified",
-                "hint": "no citation",
-            }
-        ],
-    )
-    aaudit_stub = create_autospec(publish_svc.aaudit_draft, return_value=fake_audit)
-    monkeypatch.setattr(publish_svc, "aaudit_draft", aaudit_stub)
-    monkeypatch.setattr(
-        publish_svc,
-        "resolve_audit_config_fingerprint",
-        create_autospec(
-            publish_svc.resolve_audit_config_fingerprint,
-            return_value=("gemini-4-neon-medium-oauth", [], "audit_v8", "c" * 64),
-        ),
-    )
-
-    res = await publish_svc.run_check_draft(
-        workspace_id="ws-1",
-        draft_path=draft_path,
-        backend=backend,
-        thesis_doc={},
-        models_doc={},
-        model_cells={},
-        provenance_records={},
-        evidence_ref_bodies={},
-        use_llm_judge=False,
-        user_id="user-1",
-        thread_id="thread-1",
-        in_workflow_subagent=True,
-    )
-
-    assert res["ok"] is True
-    assert "drafts/2026-12-01-test.audit.md" in backend.files
-    assert "drafts/2026-12-01-test.annotated.md" in backend.files
-    assert "## 未核实与冲突数字清单" in backend.files["drafts/2026-12-01-test.audit.md"]
-
-    audit_out = res["audit"]
-    assert audit_out["contradicted"] == 1
-    assert audit_out["unverified"] == 1
-    assert audit_out["verified"] == 1
-    assert "matches" not in audit_out
-    assert "unmatched" not in audit_out
-    assert not any(k.endswith("_items") for k in audit_out)
-
-    msg = res["message"]
-    assert "\n" not in msg
-    assert "drafts/2026-12-01-test.audit.md" in msg
-    assert "发现 1 处冲突。" in msg
-    assert "F2" not in msg
-
-
-@pytest.mark.asyncio
-async def test_check_draft_web_main_agent_and_flag_enabled_unchanged(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("DALTON_PUBLISH_CHECK_DRAFT_SURFACE_IN_WORKFLOWS", raising=False)
-    dalton_settings.get_dalton_config.cache_clear()
-
-    draft_path = "drafts/2026-12-01-main.md"
-    draft_text = "# Main\n2Q26 margin 41.2%.\n"
-    backend = _MemBackend({draft_path: draft_text})
-
-    monkeypatch.setattr(
-        publish_svc,
-        "verify_workspace_access",
-        create_autospec(publish_svc.verify_workspace_access, return_value=None),
-    )
-    fake_audit = _make_sample_audit(
-        contradicted=[
-            {
-                "id": "F7",
-                "raw": "41.2%",
-                "line": 2,
-                "metric": "margin",
-                "period": "2Q26",
-                "reason": "source_conflict",
-                "hint": "conflict",
-            }
-        ]
-    )
-    monkeypatch.setattr(
-        publish_svc,
-        "aaudit_draft",
-        create_autospec(publish_svc.aaudit_draft, return_value=fake_audit),
-    )
-
-    res_web = await publish_svc.run_check_draft(
-        workspace_id="ws-1",
-        draft_path=draft_path,
-        backend=backend,
-        thesis_doc={},
-        models_doc={},
-        model_cells={},
-        provenance_records={},
-        evidence_ref_bodies={},
-        use_llm_judge=False,
-        user_id="user-1",
-        in_workflow_subagent=False,
-    )
-    assert "contradicted_items" in res_web["audit"]
-    assert len(res_web["audit"]["contradicted_items"]) == 1
-    assert "F7" in res_web["message"]
-
-    monkeypatch.setenv("DALTON_PUBLISH_CHECK_DRAFT_SURFACE_IN_WORKFLOWS", "true")
-    backend_wf = _MemBackend({draft_path: draft_text})
-    res_wf_on = await publish_svc.run_check_draft(
-        workspace_id="ws-1",
-        draft_path=draft_path,
-        backend=backend_wf,
-        thesis_doc={},
-        models_doc={},
-        model_cells={},
-        provenance_records={},
-        evidence_ref_bodies={},
-        use_llm_judge=False,
-        user_id="user-1",
-        in_workflow_subagent=True,
-    )
-    assert "contradicted_items" in res_wf_on["audit"]
-    assert "F7" in res_wf_on["message"]
-
-
-@pytest.mark.asyncio
-async def test_check_draft_tool_reads_injected_markers_without_db_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    run_check_mock = create_autospec(
-        publish_tools_mod.run_check_draft,
-        return_value={"ok": True, "message": "summary line"},
-    )
-    monkeypatch.setattr(publish_tools_mod, "run_check_draft", run_check_mock)
-
-    from src.server.database.runs import lifecycle as lifecycle_mod
-
-    replay_facts_mock = create_autospec(
-        lifecycle_mod.get_run_replay_facts,
-        return_value={"workflow_driver_run_id": "driver-from-db"},
-    )
-    monkeypatch.setattr(lifecycle_mod, "get_run_replay_facts", replay_facts_mock)
-
-    check_draft_tool = next(
-        t for t in publish_tools_mod.create_publish_tools(_MemBackend()) if t.name == "check_draft"
-    )
-
-    # 1. Configurable carries workflow_driver_run_id -> True
-    await check_draft_tool.ainvoke(
-        {
-            "name": "check_draft",
-            "args": {"draft_path": "drafts/a.md"},
-            "id": "tc-cd-1",
-            "type": "tool_call",
-        },
-        config={
-            "configurable": {
-                "user_id": "u1",
-                "workspace_id": "ws1",
-                "thread_id": "t1",
-                "workflow_driver_run_id": "drv-1",
-            }
-        },
-    )
-    assert run_check_mock.call_args.kwargs["in_workflow_subagent"] is True
-
-    # 2. Configurable carries workflow_owner_task_id -> True
-    await check_draft_tool.ainvoke(
-        {
-            "name": "check_draft",
-            "args": {"draft_path": "drafts/a.md"},
-            "id": "tc-cd-2",
-            "type": "tool_call",
-        },
-        config={
-            "configurable": {
-                "user_id": "u1",
-                "workspace_id": "ws1",
-                "thread_id": "t1",
-                "workflow_owner_task_id": "wf-1",
-            }
-        },
-    )
-    assert run_check_mock.call_args.kwargs["in_workflow_subagent"] is True
-
-    # 3. Bare task_run_id without workflow markers -> False (no DB query fallback)
-    await check_draft_tool.ainvoke(
-        {
-            "name": "check_draft",
-            "args": {"draft_path": "drafts/a.md"},
-            "id": "tc-cd-3",
-            "type": "tool_call",
-        },
-        config={
-            "configurable": {"user_id": "u1", "workspace_id": "ws1", "thread_id": "t1"},
-            "metadata": {"task_run_id": "child-run-1"},
-        },
-    )
-    assert run_check_mock.call_args.kwargs["in_workflow_subagent"] is False
-    assert replay_facts_mock.call_count == 0
-
-    # 4. Direct main-agent web call -> False
-    await check_draft_tool.ainvoke(
-        {
-            "name": "check_draft",
-            "args": {"draft_path": "drafts/a.md"},
-            "id": "tc-cd-4",
-            "type": "tool_call",
-        },
-        config={"configurable": {"user_id": "u1", "workspace_id": "ws1", "thread_id": "t1"}},
-    )
-    assert run_check_mock.call_args.kwargs["in_workflow_subagent"] is False
-
-
-@pytest.mark.asyncio
-async def test_dispatch_background_subagent_propagates_workflow_context_to_configurable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, Any] = {}
-
-    async def _fake_run_subagent_graph(*args: Any, **kwargs: Any) -> Any:
-        captured["base_configurable"] = kwargs.get("base_configurable")
-        return "ok"
-
-    run_graph_mock = create_autospec(
-        dispatch_mod.run_subagent_graph, side_effect=_fake_run_subagent_graph
-    )
-    monkeypatch.setattr(dispatch_mod, "run_subagent_graph", run_graph_mock)
-
-    async def _fake_spawn_task_writer(
-        mw: Any, task: BackgroundTask, runner: Any, **kwargs: Any
-    ) -> None:
-        await runner(None)
-
-    monkeypatch.setattr(
-        dispatch_mod,
-        "spawn_task_writer",
-        create_autospec(dispatch_mod.spawn_task_writer, side_effect=_fake_spawn_task_writer),
-    )
-
-    mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
-    mw.registry = BackgroundTaskRegistry()
-    mw.admit_task_run.return_value = "child-run-99"
-    mw.model_client_for.return_value = None
-    mw.check_dispatch_quota_detail.return_value = (None, None)
-    mw.check_dispatch_quota.return_value = None
-
-    caller_cfg = {"user_id": "u-1", "workspace_id": "ws-1"}
-    await dispatch_mod.dispatch_background_subagent(
-        mw,
-        {"research": object()},
-        subagent_type="research",
-        description="step 1",
-        prompt="do work",
-        parent_thread_id="thread-1",
-        run_id="turn-1",
-        owner_task_id="wf-task-99",
-        base_configurable=caller_cfg,
-        workflow_driver_run_id="drv-run-99",
-    )
-
-    assert captured["base_configurable"]["workflow_driver_run_id"] == "drv-run-99"
-    assert captured["base_configurable"]["workflow_owner_task_id"] == "wf-task-99"
-    assert "workflow_driver_run_id" not in caller_cfg
-    assert "workflow_owner_task_id" not in caller_cfg
-
-
-# ---------------------------------------------------------------------------
-# Item 2: Workflow script preflight (compile-only QuickJS syntax / meta check)
+# Item 1: Workflow script preflight (compile-only QuickJS syntax / meta check)
 # ---------------------------------------------------------------------------
 
 
@@ -502,10 +180,6 @@ def test_preflight_catches_syntax_and_meta_compile_errors_with_script_line_numbe
 
 @pytest.mark.asyncio
 async def test_preflight_allows_short_circuit_defaults_and_later_declarations() -> None:
-    # Covers: short-circuit (`||`, `&&`, `??`) referencing later-declared const,
-    # destructured parameter defaults (`{ value, label = String(value) }`),
-    # lazy helper referencing later-declared const, data field named `agentType`,
-    # and spreading a Set into a plain JSON object.
     script = (
         'export const meta = { name: "valid-js-patterns", description: "valid" };\n'
         "const rows = [{ value: 10 }];\n"
@@ -521,7 +195,6 @@ async def test_preflight_allows_short_circuit_defaults_and_later_declarations() 
     meta = check_workflow_script(script)
     assert meta.name == "valid-js-patterns"
 
-    # Also verify QuickJS actually executes this valid script cleanly.
     outcome = await run_workflow_script(
         script,
         args={"x": 7},
@@ -589,16 +262,29 @@ def test_preflight_all_builtin_workflows_pass() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Item 3: Compact terminal workflow run summary & Audit cache figure_ids
+# Item 2: Compact terminal workflow run summary (no body, reviewer verdict only,
+#         retry tracking on mid-retry cancellation)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_workflow_driver_writes_compact_terminal_summary_without_body() -> None:
+async def test_workflow_driver_summary_omits_body_uses_step_number_and_reviewer_verdict_only() -> None:
     script = (
         'export const meta = { name: "summary-test", description: "summary" };\n'
-        'const draft = await agent("SECRET_PROMPT_DRAFT_111", { label: "draft", agentType: "general-purpose" });\n'
-        'const review = await agent("SECRET_PROMPT_REVIEW_222", {\n'
+        # Step 1: omits label -> must become "第 1 步", never prompt prefix.
+        'const unlabeled = await agent("SECRET_PROMPT_UNLABELED_111_RESEARCH_BODY");\n'
+        # Step 2: non-reviewer returning free-text verdict -> must NOT emit verdict/must_fix_count.
+        'const evidence = await agent("SECRET_PROMPT_EVIDENCE_222", {\n'
+        '  label: "筛选",\n'
+        '  agentType: "dalton-evidence",\n'
+        "  schema: {\n"
+        '    type: "object",\n'
+        '    properties: { verdict: { type: "string" }, must_fix: { type: "array" } },\n'
+        '    required: ["verdict"],\n'
+        "  },\n"
+        "});\n"
+        # Step 3: reviewer returning valid enum verdict -> emits verdict & must_fix_count after retry.
+        'const review = await agent("SECRET_PROMPT_REVIEW_333", {\n'
         '  label: "review",\n'
         '  agentType: "dalton-reviewer",\n'
         "  schema: {\n"
@@ -623,6 +309,12 @@ async def test_workflow_driver_writes_compact_terminal_summary_without_body() ->
         {"check": idx, "result": "pass", "reason": f"ok {idx}"}
         for idx in range(1, 10)
     ]
+    evidence_json = json.dumps(
+        {
+            "verdict": "SECRET_WEEKLY_FREEFORM_VERDICT_PROSE_777",
+            "must_fix": ["SECRET_NON_REVIEWER_MUST_FIX_888"],
+        }
+    )
     valid_review_json = json.dumps(
         {
             "verdict": "revise",
@@ -633,9 +325,10 @@ async def test_workflow_driver_writes_compact_terminal_summary_without_body() ->
         }
     )
     responses = [
-        "SECRET_DRAFT_FULL_CONTENT_444",  # step 1: draft
-        "not valid json at all",  # step 2 attempt 1: triggers schema retry
-        valid_review_json,  # step 2 attempt 2: valid reviewer JSON
+        "SECRET_DRAFT_FULL_CONTENT_444",  # step 1: unlabeled
+        evidence_json,  # step 2: dalton-evidence with freeform verdict
+        "not valid json at all",  # step 3 attempt 1: triggers schema retry
+        valid_review_json,  # step 3 attempt 2: valid reviewer JSON
     ]
     call_idx = 0
 
@@ -680,10 +373,12 @@ async def test_workflow_driver_writes_compact_terminal_summary_without_body() ->
     assert f".agents/threads/abcd1234/workflows/{run_task.task_id}/status.json" in backend.files
 
     raw_summary = backend.files[summary_rel]
-    # Body text, prompts, and full review prose must never appear in the compact summary.
     for forbidden in (
-        "SECRET_PROMPT_DRAFT_111",
-        "SECRET_PROMPT_REVIEW_222",
+        "SECRET_PROMPT_UNLABELED_111",
+        "SECRET_PROMPT_EVIDENCE_222",
+        "SECRET_PROMPT_REVIEW_333",
+        "SECRET_WEEKLY_FREEFORM_VERDICT_PROSE_777",
+        "SECRET_NON_REVIEWER_MUST_FIX_888",
         "SECRET_REVIEW_BODY_TEXT_333",
         "SECRET_DRAFT_FULL_CONTENT_444",
         "SECRET_MUST_FIX_ITEM_A",
@@ -699,15 +394,20 @@ async def test_workflow_driver_writes_compact_terminal_summary_without_body() ->
     assert isinstance(summary["ended_at"], float)
     assert summary["ended_at"] >= summary["started_at"]
     assert summary["error"] is None
-    assert len(summary["steps"]) == 2
+    assert len(summary["steps"]) == 3
 
-    step_draft, step_review = summary["steps"]
-    assert step_draft["label"] == "draft"
-    assert step_draft["status"] == "ok"
-    assert step_draft["retries"] == 0
-    assert isinstance(step_draft["duration_s"], (int, float))
-    assert "verdict" not in step_draft
-    assert "must_fix_count" not in step_draft
+    step_unlabeled, step_evidence, step_review = summary["steps"]
+    assert step_unlabeled["label"] == "第 1 步"
+    assert step_unlabeled["status"] == "ok"
+    assert step_unlabeled["retries"] == 0
+    assert "verdict" not in step_unlabeled
+    assert "must_fix_count" not in step_unlabeled
+
+    assert step_evidence["label"] == "筛选"
+    assert step_evidence["status"] == "ok"
+    assert step_evidence["retries"] == 0
+    assert "verdict" not in step_evidence
+    assert "must_fix_count" not in step_evidence
 
     assert step_review["label"] == "review"
     assert step_review["status"] == "ok"
@@ -723,10 +423,16 @@ async def test_workflow_driver_writes_compact_terminal_summary_without_body() ->
         "must_fix_count",
     }
 
-    # Also verify failed runs bound & sanitize the error summary to <= 500 chars.
+
+@pytest.mark.asyncio
+async def test_workflow_driver_failed_and_timeout_summary_stores_fixed_error_category_only() -> None:
+    backend = _MemBackend()
+    registry = BackgroundTaskRegistry(thread_id="thread-err-1")
+
+    # 1. Script error carrying secret & research prose -> error must be "script_error" only.
     fail_script = (
         'export const meta = { name: "fail-summary", description: "fail" };\n'
-        f'throw new Error("Bearer sk-secret-token-1234567890 " + "x".repeat(900));\n'
+        'throw new Error("Bearer sk-secret-token-1234567890 SECRET_RESEARCH_TEXT_999");\n'
     )
     fail_meta = compile_check(fail_script)
     fail_task = await registry.register(
@@ -741,7 +447,7 @@ async def test_workflow_driver_writes_compact_terminal_summary_without_body() ->
             registry=registry,
             dispatcher=_make_autospec_dispatcher(registry),
             backend=backend,
-            thread_id="thread-summary-1",
+            thread_id="thread-err-1",
             short_thread_id="abcd1234",
             script=fail_script,
             meta=fail_meta,
@@ -751,12 +457,234 @@ async def test_workflow_driver_writes_compact_terminal_summary_without_body() ->
         await fail_driver.run(None)
 
     fail_summary_rel = workflow_run_summary_path("abcd1234", fail_task.task_id)
-    assert fail_summary_rel in backend.files
-    fail_summary = json.loads(backend.files[fail_summary_rel])
+    raw_fail = backend.files[fail_summary_rel]
+    assert "sk-secret-token-1234567890" not in raw_fail
+    assert "SECRET_RESEARCH_TEXT_999" not in raw_fail
+    fail_summary = json.loads(raw_fail)
     assert fail_summary["status"] == "failed"
-    assert isinstance(fail_summary["error"], str)
-    assert len(fail_summary["error"]) <= 500
-    assert "sk-secret-token-1234567890" not in fail_summary["error"]
+    assert fail_summary["error"] == "script_error"
+    assert fail_summary["error"] in ERROR_CATEGORIES
+
+    # 2. Run timeout -> error must be "timeout" only.
+    timeout_script = (
+        'export const meta = { name: "timeout-summary", description: "timeout" };\n'
+        'await agent("SECRET_PROMPT_SLOW_STEP");\n'
+        "return { ok: true };\n"
+    )
+    timeout_meta = compile_check(timeout_script)
+    timeout_task = await registry.register(
+        tool_call_id="tc-wf-timeout-1",
+        description="timeout",
+        prompt=timeout_script[:100],
+        subagent_type="workflow",
+    )
+
+    async def _hanging_dispatch(**kwargs: Any) -> BackgroundTask:
+        child_task = await registry.register(
+            tool_call_id="tc-hang-1",
+            description=kwargs["description"],
+            prompt=kwargs["prompt"],
+            subagent_type=kwargs["subagent_type"],
+            owner_task_id=kwargs.get("owner_task_id"),
+        )
+
+        async def _hang() -> dict[str, Any]:
+            await asyncio.sleep(30)
+            return {"success": True, "result": "never"}
+
+        child_task.asyncio_task = asyncio.create_task(_hang())
+        return child_task
+
+    timeout_driver = WorkflowDriver(
+        WorkflowRunSpec(
+            run_task=timeout_task,
+            registry=registry,
+            dispatcher=_make_autospec_dispatcher(
+                registry, dispatch_side_effect=_hanging_dispatch
+            ),
+            backend=backend,
+            thread_id="thread-err-1",
+            short_thread_id="abcd1234",
+            script=timeout_script,
+            meta=timeout_meta,
+            caps=WorkflowOrchestrationConfig().model_copy(
+                update={"run_timeout": 0.15, "child_timeout": 10.0}
+            ),
+        )
+    )
+    with pytest.raises(WorkflowRunError):
+        await timeout_driver.run(None)
+
+    timeout_summary_rel = workflow_run_summary_path("abcd1234", timeout_task.task_id)
+    raw_timeout = backend.files[timeout_summary_rel]
+    assert "SECRET_PROMPT_SLOW_STEP" not in raw_timeout
+    timeout_summary = json.loads(raw_timeout)
+    assert timeout_summary["status"] == "failed"
+    assert timeout_summary["error"] == "timeout"
+    assert timeout_summary["steps"][0]["label"] == "第 1 步"
+    assert timeout_summary["steps"][0]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_workflow_driver_cancel_during_schema_retry_records_retry_and_cumulative_duration() -> None:
+    script = (
+        'export const meta = { name: "retry-cancel-test", description: "retry cancel" };\n'
+        'const res = await agent("SECRET_PROMPT_SCHEMA_STEP", {\n'
+        '  label: "审稿",\n'
+        '  agentType: "dalton-reviewer",\n'
+        "  schema: {\n"
+        '    type: "object",\n'
+        '    properties: { verdict: { type: "string" } },\n'
+        '    required: ["verdict"],\n'
+        "  },\n"
+        "});\n"
+        "return { res };\n"
+    )
+    meta = compile_check(script)
+    backend = _MemBackend()
+    registry = BackgroundTaskRegistry(thread_id="thread-retry-cancel")
+    run_task = await registry.register(
+        tool_call_id="tc-wf-retry-cancel",
+        description="retry cancel",
+        prompt=script[:100],
+        subagent_type="workflow",
+    )
+
+    dispatch_count = 0
+    retry_started = asyncio.Event()
+
+    async def _dispatch_then_hang_on_retry(**kwargs: Any) -> BackgroundTask:
+        nonlocal dispatch_count
+        dispatch_count += 1
+        attempt = dispatch_count
+        child_task = await registry.register(
+            tool_call_id=f"tc-retry-child-{attempt}",
+            description=kwargs["description"],
+            prompt=kwargs["prompt"],
+            subagent_type=kwargs["subagent_type"],
+            owner_task_id=kwargs.get("owner_task_id"),
+        )
+
+        async def _body() -> dict[str, Any]:
+            if attempt == 1:
+                await asyncio.sleep(0.12)
+                msg = ToolMessage(
+                    content="not valid json at all",
+                    tool_call_id=f"child-{attempt}",
+                )
+                return {"success": True, "result": Command(update={"messages": [msg]})}
+            retry_started.set()
+            await asyncio.sleep(30)
+            return {"success": True, "result": "never"}
+
+        child_task.asyncio_task = asyncio.create_task(_body())
+        return child_task
+
+    dispatcher = _make_autospec_dispatcher(
+        registry, dispatch_side_effect=_dispatch_then_hang_on_retry
+    )
+    driver = WorkflowDriver(
+        WorkflowRunSpec(
+            run_task=run_task,
+            registry=registry,
+            dispatcher=dispatcher,
+            backend=backend,
+            thread_id="thread-retry-cancel",
+            short_thread_id="abcd1234",
+            script=script,
+            meta=meta,
+        )
+    )
+
+    driver_task = asyncio.create_task(driver.run(None))
+    await asyncio.wait_for(retry_started.wait(), timeout=5.0)
+    await asyncio.sleep(0.15)
+    driver_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await driver_task
+
+    assert dispatch_count == 2
+    summary_rel = workflow_run_summary_path("abcd1234", run_task.task_id)
+    assert summary_rel in backend.files
+    summary = json.loads(backend.files[summary_rel])
+    assert summary["status"] == "cancelled"
+    assert summary["error"] == "cancelled"
+    assert len(summary["steps"]) == 1
+
+    step = summary["steps"][0]
+    assert step["label"] == "审稿"
+    assert step["status"] == "cancelled"
+    assert step["retries"] == 1
+    # Cumulative duration spans attempt 1 (~0.12s) + attempt 2 (~0.15s) before cancel.
+    assert step["duration_s"] >= 0.2
+    assert "verdict" not in step
+    assert "must_fix_count" not in step
+
+
+def test_run_summary_helpers_enforce_verdict_enum_and_fixed_error_categories() -> None:
+    # Reviewer step with valid verdict vs invalid freeform verdict.
+    rev_ok = build_step_summary(
+        label="独立审稿",
+        status="ok",
+        duration_s=1.2,
+        parsed={"verdict": "block", "must_fix": ["issue 1"]},
+        subagent_type="dalton-reviewer",
+    )
+    assert rev_ok["verdict"] == "block"
+    assert rev_ok["must_fix_count"] == 1
+
+    model_rev = build_step_summary(
+        label="模型审稿",
+        status="ok",
+        duration_s=1.0,
+        parsed={"verdict": "pass", "must_fix": []},
+        subagent_type="dalton-model-reviewer",
+    )
+    assert model_rev["verdict"] == "pass"
+    assert model_rev["must_fix_count"] == 0
+
+    rev_bad_verdict = build_step_summary(
+        label="独立审稿",
+        status="ok",
+        duration_s=1.0,
+        parsed={"verdict": "looks mostly fine with caveats", "must_fix": []},
+        subagent_type="dalton-reviewer",
+    )
+    assert "verdict" not in rev_bad_verdict
+    assert rev_bad_verdict["must_fix_count"] == 0
+
+    non_rev = build_step_summary(
+        label=None,
+        step_index=2,
+        status="ok",
+        duration_s=0.5,
+        parsed={"verdict": "pass", "must_fix": ["x"]},
+        subagent_type="general-purpose",
+    )
+    assert non_rev["label"] == "第 2 步"
+    assert "verdict" not in non_rev
+    assert "must_fix_count" not in non_rev
+
+    # Fixed error categories never echo raw exception strings.
+    assert classify_error("completed") is None
+    assert classify_error("cancelled", "User stopped run with prose") == "cancelled"
+    assert classify_error("failed", "worker_lost: process died unexpectedly") == "worker_lost"
+    assert classify_error("failed", "Run timed out after 1800s") == "timeout"
+    assert classify_error("failed", "Workflow script_error: SECRET_TEXT") == "script_error"
+    assert classify_error("failed", "Arbitrary crash SECRET_BODY") == "driver_error"
+
+    summary = build_run_summary(
+        run_id="wf-1",
+        workflow_name="demo",
+        status="failed",
+        started_at=100.0,
+        ended_at=105.0,
+        error="Arbitrary crash SECRET_BODY",
+        steps=[{"label": "", "status": "ok", "duration_s": 1.0, "verdict": "freeform"}],
+    )
+    assert summary["error"] == "driver_error"
+    assert summary["steps"][0]["label"] == "第 1 步"
+    assert "verdict" not in summary["steps"][0]
 
 
 def test_workflow_run_summary_path_included_in_normal_wsfiles_sync(tmp_path: Path) -> None:
@@ -775,6 +703,11 @@ def test_workflow_run_summary_path_included_in_normal_wsfiles_sync(tmp_path: Pat
 
     assert summary_rel in paths
     assert thread_wf_rel not in paths
+
+
+# ---------------------------------------------------------------------------
+# Item 3: Audit cache figure_ids stable keys
+# ---------------------------------------------------------------------------
 
 
 def test_audit_cache_includes_figure_ids_stable_keys_and_cross_version_diff(

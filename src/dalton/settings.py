@@ -108,12 +108,6 @@ class DaltonMandateSettings(BaseModel):
         }
 
 
-class DaltonCheckDraftConfig(BaseModel):
-    """Settings for ``check_draft`` figure-audit surfacing."""
-
-    surface_in_workflows: bool = False
-
-
 class DaltonPublishConfig(BaseModel):
     """Publication governance settings (PK.8-PK.13, P0N.5)."""
 
@@ -138,7 +132,6 @@ class DaltonPublishConfig(BaseModel):
     consensus_providers: list[str] = Field(
         default_factory=lambda: ["estimates:", "yf_analysis"]
     )
-    check_draft: DaltonCheckDraftConfig = Field(default_factory=DaltonCheckDraftConfig)
 
 
 class DaltonBackoffConfig(BaseModel):
@@ -725,14 +718,6 @@ def is_widget_ssr_enabled() -> bool:
     if env_flag is not None:
         return env_flag.strip().lower() in ("1", "true", "yes")
     return get_dalton_config().widget_render.enabled
-
-
-def is_check_draft_surface_in_workflows_enabled() -> bool:
-    """Whether ``check_draft`` surfaces per-item audit lists in workflow subagents (default False)."""
-    env_flag = os.getenv("DALTON_PUBLISH_CHECK_DRAFT_SURFACE_IN_WORKFLOWS")
-    if env_flag is not None:
-        return _parse_dalton_bool_env(env_flag)
-    return bool(get_dalton_config().publish.check_draft.surface_in_workflows)
 
 
 def is_coverage_units_enabled() -> bool:

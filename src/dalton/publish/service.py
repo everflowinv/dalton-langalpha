@@ -66,10 +66,7 @@ from src.dalton.publish.numbers import (
     parse_footnotes,
 )
 from src.dalton.publish.review import ReviewBundle, run_review
-from src.dalton.settings import (
-    get_dalton_config,
-    is_check_draft_surface_in_workflows_enabled,
-)
+from src.dalton.settings import get_dalton_config
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -953,63 +950,6 @@ async def _load_workspace_provenance(
     return out
 
 
-_WORKFLOW_SUPPRESSED_AUDIT_KEYS: frozenset[str] = frozenset(
-    {
-        "unmatched",
-        "matches",
-        "verified_items",
-        "llm_verified_items",
-        "contradicted_items",
-        "unverified_items",
-        "uncertain_items",
-        "timed_out_items",
-        "incidental_items",
-    }
-)
-
-
-def _format_check_draft_payload(
-    audit: Any,
-    *,
-    audit_path: str,
-    annotated_path: str,
-    reused: bool,
-    unrecalc_warnings: list[str],
-    resolved_facts_path: str | None,
-    facts_notice: str | None,
-    in_workflow_subagent: bool,
-) -> dict[str, Any]:
-    """Assemble the ``run_check_draft`` return dict, stripping per-item lists in workflow subagents when configured."""
-    suppress_items = bool(
-        in_workflow_subagent and not is_check_draft_surface_in_workflows_enabled()
-    )
-    audit_dict = audit.to_dict()
-    if suppress_items:
-        audit_dict = {
-            k: v
-            for k, v in audit_dict.items()
-            if k not in _WORKFLOW_SUPPRESSED_AUDIT_KEYS and not k.endswith("_items")
-        }
-        summary = format_audit_summary_from_dict(audit_dict, audit_path=audit_path)
-    else:
-        summary = audit.summary_line(audit_path)
-    unrecalc_lead = f"{'；'.join(unrecalc_warnings)}。" if unrecalc_warnings else ""
-    facts_suffix = f"（{facts_notice}）" if facts_notice else ""
-    out: dict[str, Any] = {
-        "ok": True,
-        "reused": reused,
-        "audit": audit_dict,
-        "audit_path": audit_path,
-        "annotated_path": annotated_path,
-        "message": f"{unrecalc_lead}{summary}{facts_suffix}",
-    }
-    if resolved_facts_path is not None:
-        out["facts_path"] = resolved_facts_path
-    elif facts_notice:
-        out["facts_warning"] = facts_notice
-    return out
-
-
 async def run_check_draft(
     *,
     workspace_id: str,
@@ -1024,7 +964,6 @@ async def run_check_draft(
     use_llm_judge: bool = True,
     user_id: str,
     thread_id: str | None = None,
-    in_workflow_subagent: bool = False,
 ) -> dict[str, Any]:
     """Execute ``check_draft``: audit figures via ``aaudit_draft``, write ``.audit.md`` and ``.annotated.md``, never block (PK.9 / P0I §1.7)."""
     if not user_id or not str(user_id).strip():
@@ -1133,16 +1072,21 @@ async def run_check_draft(
                     render_audit_md, cached_audit, draft_path=draft_path
                 ),
             )
-        return _format_check_draft_payload(
-            cached_audit,
-            audit_path=audit_path,
-            annotated_path=annotated_path,
-            reused=True,
-            unrecalc_warnings=unrecalc_warnings,
-            resolved_facts_path=resolved_facts_path,
-            facts_notice=facts_notice,
-            in_workflow_subagent=in_workflow_subagent,
-        )
+        unrecalc_lead = f"{'；'.join(unrecalc_warnings)}。" if unrecalc_warnings else ""
+        facts_suffix = f"（{facts_notice}）" if facts_notice else ""
+        res_cached: dict[str, Any] = {
+            "ok": True,
+            "reused": True,
+            "audit": cached_audit.to_dict(),
+            "audit_path": audit_path,
+            "annotated_path": annotated_path,
+            "message": f"{unrecalc_lead}{cached_audit.summary_line(audit_path)}{facts_suffix}",
+        }
+        if resolved_facts_path is not None:
+            res_cached["facts_path"] = resolved_facts_path
+        elif facts_notice:
+            res_cached["facts_warning"] = facts_notice
+        return res_cached
 
     try:
         audit = await aaudit_draft(
@@ -1171,16 +1115,21 @@ async def run_check_draft(
     await backend.awrite_text(audit_path, audit_md)
     await backend.awrite_text(annotated_path, annotated_md)
 
-    return _format_check_draft_payload(
-        audit,
-        audit_path=audit_path,
-        annotated_path=annotated_path,
-        reused=False,
-        unrecalc_warnings=unrecalc_warnings,
-        resolved_facts_path=resolved_facts_path,
-        facts_notice=facts_notice,
-        in_workflow_subagent=in_workflow_subagent,
-    )
+    unrecalc_lead = f"{'；'.join(unrecalc_warnings)}。" if unrecalc_warnings else ""
+    facts_suffix = f"（{facts_notice}）" if facts_notice else ""
+    res_fresh: dict[str, Any] = {
+        "ok": True,
+        "reused": False,
+        "audit": audit.to_dict(),
+        "audit_path": audit_path,
+        "annotated_path": annotated_path,
+        "message": f"{unrecalc_lead}{audit.summary_line(audit_path)}{facts_suffix}",
+    }
+    if resolved_facts_path is not None:
+        res_fresh["facts_path"] = resolved_facts_path
+    elif facts_notice:
+        res_fresh["facts_warning"] = facts_notice
+    return res_fresh
 
 
 def _prefix_with_audit_summary(row: dict[str, Any], message: str) -> str:

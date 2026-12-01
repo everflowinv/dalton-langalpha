@@ -154,6 +154,7 @@ class _Terminal:
     summary: str = ""
     result_preview: str | None = None
     error: str | None = None
+    error_code: str | None = None
 
 
 @dataclass(kw_only=True)
@@ -1105,7 +1106,7 @@ class WorkflowDriver:
                         lock_busy_error = str(lock_err)
 
                 if lock_busy_error is not None:
-                    terminal = _Terminal(error=lock_busy_error)
+                    terminal = _Terminal(error=lock_busy_error, error_code="lock_busy")
                 else:
                     # DALTON-HOOK(modeling-lock): start lease heartbeat, bind
                     # server run identity and workspace root, and run the script inside a task that
@@ -1163,7 +1164,10 @@ class WorkflowDriver:
                             except BaseException:
                                 pass
                     if self._modeling_lock_lost_error is not None:
-                        terminal = _Terminal(error=self._modeling_lock_lost_error)
+                        terminal = _Terminal(
+                            error=self._modeling_lock_lost_error,
+                            error_code="lock_lost",
+                        )
                     else:
                         assert outcome is not None
                         # Terminal bookkeeping runs outside the deadline — a run that
@@ -1179,11 +1183,17 @@ class WorkflowDriver:
                     raise
                 asyncio.current_task().uncancel()
                 error = await self._shielded(
-                    self._fail(f"Run timed out after {caps.run_timeout}s")
+                    self._fail(
+                        f"Run timed out after {caps.run_timeout}s",
+                        error_code="timeout",
+                    )
                 )
                 raise WorkflowRunError(error) from None
             except TimeoutError:
-                terminal = _Terminal(error=f"Run timed out after {caps.run_timeout}s")
+                terminal = _Terminal(
+                    error=f"Run timed out after {caps.run_timeout}s",
+                    error_code="timeout",
+                )
             except Exception as error:
                 logger.error(
                     "Workflow driver crashed",
@@ -1191,12 +1201,14 @@ class WorkflowDriver:
                     error=str(error),
                     exc_info=True,
                 )
-                terminal = _Terminal(error=str(error))
+                terminal = _Terminal(error=str(error), error_code="driver_error")
 
             if terminal.error is None:
                 await self._finalize("completed", result_preview=terminal.result_preview)
                 return terminal.summary
-            raise WorkflowRunError(await self._fail(terminal.error))
+            raise WorkflowRunError(
+                await self._fail(terminal.error, error_code=terminal.error_code)
+            )
         finally:
             # DALTON-HOOK(modeling-lock): safety net heartbeat stop & release if
             # an exception escaped before _finalize ran.
@@ -1212,7 +1224,9 @@ class WorkflowDriver:
         self.spec.run_task.keep_straggler(work)
         return await asyncio.shield(work)
 
-    async def _fail(self, raw_error: str) -> str:
+    async def _fail(
+        self, raw_error: str, *, error_code: str | None = None
+    ) -> str:
         # Scrubbed and clipped once, here, because every delivery below shares
         # this string: the ledger row, the task result TaskOutput reads back,
         # and the reason the children are told. Terminal bookkeeping reaches
@@ -1225,7 +1239,7 @@ class WorkflowDriver:
             sanitize_error_text(raw_error), _RECORD_ERROR_BYTES
         )[0]
         await self._cancel_children(reason=error)
-        await self._finalize("failed", error=error)
+        await self._finalize("failed", error=error, error_code=error_code)
         return error
 
     async def _finish_outcome(self, outcome: WorkflowOutcome) -> _Terminal:
@@ -1241,7 +1255,19 @@ class WorkflowDriver:
             # The failure mode rides the message the run card shows: a CPU
             # timeout and a script error are different problems, and "failed"
             # alone cannot tell the agent which one it hit.
-            return _Terminal(error=f"Workflow {outcome.status}: {outcome.error}")
+            outcome_error_code = (
+                "timeout"
+                if outcome.status == "cpu_timeout"
+                else (
+                    "out_of_memory"
+                    if outcome.status == "out_of_memory"
+                    else "script_error"
+                )
+            )
+            return _Terminal(
+                error=f"Workflow {outcome.status}: {outcome.error}",
+                error_code=outcome_error_code,
+            )
 
         result_json = json.dumps(outcome.result, ensure_ascii=False, default=str)
         wrote_full = await self._write_json("result.json", outcome.result)
@@ -1258,7 +1284,8 @@ class WorkflowDriver:
                     f"Result is {len(result_json)} bytes and was truncated for "
                     f"display, but {self.base_rel}/result.json could not be "
                     f"written — the full result would be unrecoverable"
-                )
+                ),
+                error_code="driver_error",
             )
         # Named only where it is load bearing, and only because it is known to
         # exist: past the guard above, a truncated display always has its full
@@ -1549,11 +1576,13 @@ class WorkflowDriver:
 
             self._step_summaries.append(
                 build_step_summary(
-                    label=label,
+                    label=rec["label"],
+                    step_index=len(self._step_summaries) + 1,
                     status="replayed",
                     duration_s=0.0,
                     retries=0,
                     parsed=replayed_res,
+                    subagent_type=rec["subagent_type"],
                 )
             )
             return engine_safe(replayed_res)
@@ -1613,18 +1642,35 @@ class WorkflowDriver:
 
         # DALTON-HOOK(workflow-run-summary): track logical step metrics across
         # initial dispatch and any quota / schema retries.
-        from src.dalton.workflows.run_summary import build_step_summary
+        from src.dalton.workflows.run_summary import (
+            build_step_summary,
+            format_step_label,
+        )
 
+        step_index = len(self._step_summaries) + 1
+        summary_label = format_step_label(rec["label"], step_index=step_index)
         step_started_at = time.time()
         step_retries = 0
         step_rec: dict[str, Any] = {
-            "label": label,
+            "label": summary_label,
             "status": "running",
             "duration_s": 0.0,
             "retries": 0,
             "_started_at": step_started_at,
         }
         self._step_summaries.append(step_rec)
+
+        def _mark_step_retrying() -> None:
+            step_rec.clear()
+            step_rec.update(
+                {
+                    "label": summary_label,
+                    "status": "running",
+                    "duration_s": 0.0,
+                    "retries": step_retries,
+                    "_started_at": step_started_at,
+                }
+            )
 
         def _sync_step_summary(completed: _ChildRun) -> None:
             elapsed = (
@@ -1635,11 +1681,13 @@ class WorkflowDriver:
             step_rec.clear()
             step_rec.update(
                 build_step_summary(
-                    label=label,
+                    label=summary_label,
+                    step_index=step_index,
                     status=completed.status,
                     duration_s=elapsed,
                     retries=step_retries,
                     parsed=completed.parsed,
+                    subagent_type=rec["subagent_type"],
                 )
             )
 
@@ -1680,6 +1728,7 @@ class WorkflowDriver:
                 self._dispatched += 1
                 self._journal.dispatched = self._dispatched
                 step_retries += 1
+                _mark_step_retrying()
                 active_model_override = retry_model
                 child = await self._dispatch_child(
                     seq=self._next_seq(),
@@ -1760,6 +1809,7 @@ class WorkflowDriver:
         self._dispatched += 1
         self._journal.dispatched = self._dispatched
         step_retries += 1
+        _mark_step_retrying()
         # Grok R2 #6 fix: keep the already-selected $0 pool model (`active_model_override`)
         # on schema retry instead of reverting to the cooled-down initial model.
         retry = await self._dispatch_child(
@@ -2363,7 +2413,9 @@ class WorkflowDriver:
     async def _on_cancelled(self) -> None:
         try:
             await self._cancel_children(reason="Workflow cancelled")
-            await self._finalize("cancelled", error="Workflow cancelled")
+            await self._finalize(
+                "cancelled", error="Workflow cancelled", error_code="cancelled"
+            )
         except Exception:
             logger.warning(
                 "Workflow cancel cleanup failed",
@@ -2376,6 +2428,7 @@ class WorkflowDriver:
         status: WorkflowRunStatus,
         *,
         error: str | None = None,
+        error_code: str | None = None,
         result_preview: str | None = None,
     ) -> None:
         """Emit completion and write terminal status.
@@ -2422,6 +2475,7 @@ class WorkflowDriver:
                 started_at=self._started_at,
                 ended_at=ended_at,
                 error=error,
+                error_code=error_code,
                 steps=self._step_summaries,
             )
         except Exception:
