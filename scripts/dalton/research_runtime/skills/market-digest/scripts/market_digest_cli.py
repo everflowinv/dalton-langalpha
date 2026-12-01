@@ -20,6 +20,7 @@ import argparse
 import base64
 import email.utils
 import gc
+import hashlib
 import json
 import os
 import re
@@ -845,18 +846,34 @@ def _fsync_dir_quiet(dir_path):
         pass
 
 
+def _write_merged_formal_snapshot(out_file, merged_doc):
+    """Atomically write ``merged_doc`` to ``out_file`` via a hidden temp file (fsynced)."""
+    tmp_path = out_file.with_name(f".{out_file.name}.merge.{os.getpid()}.tmp")
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(merged_doc, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        _promote_candidate_snapshot(tmp_path, out_file, result_data=merged_doc)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _promote_committed_candidates_for_file(out_file, cand_paths, vec_conn, *, expected_date="", expected_period=""):
     """Promote the newest SQLite-committed candidate for ``out_file`` when safe.
 
-    Safe promotion rules (Feishu production modes only):
-    - Promote ONLY when ``out_file`` is missing, unreadable/invalid, holds an uncommitted
-      ``mail_commit``, or holds a strictly older committed ``batch_id`` than the candidate.
-    - NEVER overwrite a valid pure-Gmail formal snapshot (readable dict without ``mail_commit``);
-      when a candidate is rejected for this reason, roll back its unpublished Gmail dedupe rows
-      in ``ingested_mail_dedupe`` and delete the rejected candidate file so those emails are
-      re-ingested rather than skipped and relabeled.
-    - Always delete used/superseded candidates once handled.
+    Merges emails from older committed candidates or replaced formal snapshots missing from the
+    active formal snapshot before deleting covered candidates; never overwrites pure-Gmail formal
+    snapshots.
     """
+    fmi = feishu_ingest_helpers()
     out_is_pure_gmail = False
     out_order = None
     out_doc = None
@@ -873,6 +890,14 @@ def _promote_committed_candidates_for_file(out_file, cand_paths, vec_conn, *, ex
             else:
                 out_is_pure_gmail = True
 
+    def _mark_pub(doc_obj):
+        bid = str(((doc_obj or {}).get("mail_commit") or {}).get("batch_id") or "").strip()
+        if vec_conn is not None and bid:
+            try:
+                fmi.mark_batch_snapshot_published(vec_conn, bid, commit=True)
+            except Exception:
+                pass
+
     committed_candidates = []
     for cp in cand_paths:
         try:
@@ -882,53 +907,46 @@ def _promote_committed_candidates_for_file(out_file, cand_paths, vec_conn, *, ex
             continue
         if not isinstance(doc, dict):
             continue
-        doc_date = str(doc.get("date") or "").strip()
-        doc_period = str(doc.get("period") or "").strip().upper()
-        if expected_date and doc_date != expected_date:
+        if expected_date and str(doc.get("date") or "").strip() != expected_date:
             continue
-        if expected_period and doc_period != expected_period:
+        if expected_period and str(doc.get("period") or "").strip().upper() != expected_period:
             continue
         commit = doc.get("mail_commit")
-        if not isinstance(commit, dict):
-            continue
-        info = _batch_commit_info(vec_conn, commit.get("batch_id"))
+        info = _batch_commit_info(vec_conn, commit.get("batch_id")) if isinstance(commit, dict) else None
         if info is None:
             continue
-        row_date, row_period = info[2], info[3]
-        if expected_date and row_date and row_date != expected_date:
-            continue
-        if expected_period and row_period and row_period != expected_period:
+        if (expected_date and info[2] and info[2] != expected_date) or (expected_period and info[3] and info[3] != expected_period):
             continue
         committed_candidates.append(((info[0], info[1]), cp.name, cp, doc))
 
     if not committed_candidates:
+        if out_order is not None and isinstance(out_doc, dict):
+            _mark_pub(out_doc)
         return False
 
     if out_is_pure_gmail:
-        fmi = feishu_ingest_helpers()
         keep_ids = {
             str(e.get("id") or "").strip()
             for e in ((out_doc.get("emails") or []) if isinstance(out_doc, dict) else [])
             if isinstance(e, dict) and str(e.get("id") or "").strip()
         }
         for _order, _name, cp, cand_doc in committed_candidates:
-            cand_commit = cand_doc.get("mail_commit") or {}
-            cand_bid = str(cand_commit.get("batch_id") or "").strip()
+            cand_bid = str((cand_doc.get("mail_commit") or {}).get("batch_id") or "").strip()
             rollback_ok = False
             if vec_conn is not None and cand_bid:
                 try:
-                    fmi.rollback_candidate_gmail_dedupe(
-                        vec_conn,
-                        batch_id=cand_bid,
-                        keep_email_ids=keep_ids,
-                        commit=True,
-                    )
+                    fmi.rollback_candidate_gmail_dedupe(vec_conn, batch_id=cand_bid, keep_email_ids=keep_ids, commit=True)
                     rollback_ok = True
                 except Exception as exc:
                     log(f"Failed rolling back Gmail dedupe for rejected candidate {cp.name}: {exc}")
-            # Only delete the rejected candidate AFTER its batch-scoped dedupe rollback succeeded;
-            # on failure, preserve the candidate so rerun retries rollback and blocks premature relabeling.
-            if rollback_ok:
+            has_uncovered_feishu = any(
+                isinstance(e, dict)
+                and (eid := str(e.get("id") or "").strip())
+                and eid not in keep_ids
+                and (eid.startswith("feishu:") or str(e.get("ingest_channel") or "").startswith("feishu"))
+                for e in (cand_doc.get("emails") or [])
+            )
+            if rollback_ok and not has_uncovered_feishu:
                 try:
                     cp.unlink(missing_ok=True)
                 except OSError:
@@ -939,42 +957,53 @@ def _promote_committed_candidates_for_file(out_file, cand_paths, vec_conn, *, ex
     best_order, _best_name, best_cp, best_doc = committed_candidates[-1]
     needs_promote = out_order is None or best_order > out_order
     promoted = False
+    used_best_via_replace = False
+    active_formal_doc = out_doc if isinstance(out_doc, dict) else None
     if needs_promote:
+        donors = ([out_doc] if (out_order is not None and isinstance(out_doc, dict)) else []) + [
+            cand_doc for _o, _n, cp, cand_doc in committed_candidates if cp != best_cp
+        ]
+        target_doc, did_merge = fmi.merge_missing_emails_into_formal(best_doc, donors)
         _preserve_committed_snapshot_backup(out_file, vec_conn)
         try:
-            _promote_candidate_snapshot(best_cp, out_file, result_data=best_doc)
+            if did_merge:
+                _write_merged_formal_snapshot(out_file, target_doc)
+            else:
+                _promote_candidate_snapshot(best_cp, out_file, result_data=best_doc)
+                used_best_via_replace = True
             log(f"Recovered committed candidate snapshot {best_cp.name} -> {out_file.name}")
             promoted = True
+            active_formal_doc = target_doc
+            _mark_pub(target_doc)
         except OSError as exc:
             log(f"Preserving candidate snapshot {best_cp.name} after atomic replace failure ({exc})")
-            promoted = False
-
-    if promoted:
-        # Promotion succeeded: best_cp has been renamed onto out_file; clean superseded older candidates.
-        for _order, _name, cp, _doc in committed_candidates:
-            if cp == best_cp:
-                continue
+    elif isinstance(out_doc, dict):
+        donors = [cand_doc for order, _n, _cp, cand_doc in committed_candidates if out_order is not None and order <= out_order]
+        merged_doc, did_merge = fmi.merge_missing_emails_into_formal(out_doc, donors)
+        if did_merge:
+            _preserve_committed_snapshot_backup(out_file, vec_conn)
             try:
-                cp.unlink(missing_ok=True)
-            except OSError:
-                pass
-    elif not needs_promote:
-        # Formal snapshot already contains this or a strictly newer committed batch -> safe to clean.
-        for order, _name, cp, _doc in committed_candidates:
-            if out_order is not None and order <= out_order:
-                try:
-                    cp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-    else:
-        # Atomic replace failed: preserve best_cp (and any candidate newer than out_order) for next recovery!
-        if out_order is not None:
-            for order, _name, cp, _doc in committed_candidates:
-                if order <= out_order and cp != best_cp:
-                    try:
-                        cp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                _write_merged_formal_snapshot(out_file, merged_doc)
+                log(f"Merged missing candidate emails into formal snapshot {out_file.name}")
+                promoted = True
+                active_formal_doc = merged_doc
+            except OSError as exc:
+                log(f"Preserving candidates after merged snapshot replace failure ({exc})")
+        _mark_pub(active_formal_doc)
+
+    for order, _name, cp, cand_doc in committed_candidates:
+        if used_best_via_replace and cp == best_cp:
+            continue
+        if not promoted and (out_order is None or order > out_order or cp == best_cp):
+            continue
+        if not fmi.candidate_emails_covered_by_formal(cand_doc, active_formal_doc):
+            log(f"Preserving older candidate {cp.name}: contains emails absent from {out_file.name}")
+            continue
+        _mark_pub(cand_doc)
+        try:
+            cp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return promoted
 
 
@@ -1028,6 +1057,122 @@ def _collect_unpublished_candidate_batch_ids(output_dir):
     return unpublished
 
 
+def _read_committed_formal_doc(path, vec_conn, *, mark_published=False):
+    """Read formal snapshot ``path`` if valid and committed; optionally backfill ``snapshot_published``."""
+    if not path.is_file():
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (json.JSONDecodeError, UnicodeError, OSError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    commit = doc.get("mail_commit")
+    if isinstance(commit, dict):
+        bid = str(commit.get("batch_id") or "").strip()
+        fmi = feishu_ingest_helpers()
+        rec = fmi.get_batch_commit(vec_conn, bid) if (bid and vec_conn is not None) else None
+        if not bid or rec is None:
+            return None
+        if mark_published and not rec.get("snapshot_published"):
+            try:
+                fmi.mark_batch_snapshot_published(vec_conn, bid, commit=True)
+            except Exception:
+                pass
+    return doc
+
+
+def _batch_emails_in_formal_doc(vec_conn, batch_id, formal_doc):
+    """Return True iff every dedupe row tagged with ``batch_id`` is present in ``formal_doc``."""
+    if vec_conn is None or not isinstance(formal_doc, dict):
+        return False
+    formal_ids = {
+        str(e.get("id") or "").strip()
+        for e in (formal_doc.get("emails") or [])
+        if isinstance(e, dict) and str(e.get("id") or "").strip()
+    }
+    if not formal_ids:
+        return False
+    try:
+        rows = vec_conn.execute(
+            "SELECT source_channel, gmail_email_id, source_msg_id "
+            "FROM ingested_mail_dedupe WHERE batch_id = ?",
+            (batch_id,),
+        ).fetchall()
+    except Exception:
+        return False
+    if not rows:
+        return False
+    for source_channel, gmail_email_id, source_msg_id in rows:
+        ch = str(source_channel or "").strip()
+        gid = str(gmail_email_id or "").strip()
+        smid = str(source_msg_id or "").strip()
+        expected_id = f"feishu:{smid}" if (ch.startswith("feishu_") and smid) else (gid or smid)
+        if not expected_id or expected_id not in formal_ids:
+            return False
+    return True
+
+
+def _backfill_published_batches_from_formal_snapshots(output_dir, vec_conn, *, unpublished_batch_ids=()):
+    """Backfill ``snapshot_published=1`` for any unpublished batch already present in its formal snapshot.
+
+    Covers crashes between formal snapshot ``os.replace`` and ``mark_batch_snapshot_published``
+    across prior dates and AM/PM slots, reusing the read-path commit verification rule.
+    """
+    if vec_conn is None:
+        return 0
+    parent = Path(output_dir)
+    if not parent.is_dir():
+        return 0
+    try:
+        cols = {
+            str(r[1])
+            for r in vec_conn.execute("PRAGMA table_info(email_batch_commits)").fetchall()
+        }
+        if "snapshot_published" not in cols:
+            return 0
+        rows = vec_conn.execute(
+            "SELECT batch_id, date_str, period FROM email_batch_commits WHERE snapshot_published = 0"
+        ).fetchall()
+    except Exception:
+        return 0
+    if not rows:
+        return 0
+
+    fmi = feishu_ingest_helpers()
+    unpub = {str(b).strip() for b in (unpublished_batch_ids or ()) if str(b).strip()}
+    doc_cache = {}
+    marked = 0
+    for bid_raw, d_raw, p_raw in rows:
+        bid = str(bid_raw or "").strip()
+        b_date = str(d_raw or "").strip()
+        b_period = str(p_raw or "").strip().upper()
+        if not bid or bid in unpub or not b_date or b_period not in ("AM", "PM"):
+            continue
+        slot_key = (b_date, b_period)
+        if slot_key not in doc_cache:
+            formal_path = parent / f"digest_{b_date}_{b_period}.json"
+            doc_cache[slot_key] = _read_committed_formal_doc(formal_path, vec_conn, mark_published=True)
+        doc = doc_cache[slot_key]
+        if not isinstance(doc, dict):
+            continue
+        if str(doc.get("date") or "").strip() != b_date or str(doc.get("period") or "").strip().upper() != b_period:
+            continue
+        doc_bid = (
+            str((doc.get("mail_commit") or {}).get("batch_id") or "").strip()
+            if isinstance(doc.get("mail_commit"), dict)
+            else ""
+        )
+        if doc_bid == bid or _batch_emails_in_formal_doc(vec_conn, bid, doc):
+            try:
+                fmi.mark_batch_snapshot_published(vec_conn, bid, commit=True)
+                marked += 1
+            except Exception:
+                pass
+    return marked
+
+
 def _recover_all_committed_candidate_snapshots(output_dir, vec_conn):
     """Scan ``output_dir`` and promote committed candidate snapshots across ALL dates and periods.
 
@@ -1057,6 +1202,7 @@ def _recover_all_committed_candidate_snapshots(output_dir, vec_conn):
             expected_period=c_period,
         ):
             any_promoted = True
+    _backfill_published_batches_from_formal_snapshots(parent, vec_conn)
     return any_promoted
 
 
@@ -1138,7 +1284,7 @@ def _load_committed_prior_snapshot(
         expected_period=expected_period,
     )
 
-    def _read_if_committed(path):
+    def _read_if_committed(path, *, mark_published=False):
         if not path.exists():
             return None, 0, None
         try:
@@ -1153,18 +1299,24 @@ def _load_committed_prior_snapshot(
         if isinstance(commit, dict):
             bid = str(commit.get("batch_id") or "").strip()
             fmi = feishu_ingest_helpers()
-            if not bid or fmi.get_batch_commit(vec_conn, bid) is None:
+            rec = fmi.get_batch_commit(vec_conn, bid) if bid else None
+            if not bid or rec is None:
                 log(f"Skipping uncommitted prior snapshot {path.name} (batch_id={bid or 'missing'})")
                 return None, 0, "uncommitted_mail_batch"
+            if mark_published and not rec.get("snapshot_published"):
+                try:
+                    fmi.mark_batch_snapshot_published(vec_conn, bid, commit=True)
+                except Exception:
+                    pass
         emails = [e for e in (doc.get("emails") or []) if isinstance(e, dict)]
         chunks = int(doc.get("raw_chunks_indexed") or 0)
         return emails, chunks, None
 
-    emails, chunks, reason = _read_if_committed(out_file)
+    emails, chunks, reason = _read_if_committed(out_file, mark_published=True)
     if emails is not None:
         return emails, chunks, None
     backup_path = _committed_snapshot_backup_path(out_file)
-    b_emails, b_chunks, b_reason = _read_if_committed(backup_path)
+    b_emails, b_chunks, b_reason = _read_if_committed(backup_path, mark_published=False)
     if b_emails is not None:
         log(f"Recovered prior committed snapshot for {out_file.name} from committed backup")
         return b_emails, b_chunks, None
@@ -1417,7 +1569,9 @@ def _commit_feishu_production_batch(
     )
 
     chunks_added = 0
-    # Step 1: Write SQLite email_chunks (invisible until email_batch_commits) + dedupe
+    # Step 1: Write SQLite email_chunks ONLY (invisible until email_batch_commits).
+    # Dedupe rows are NOT written here — they are committed atomically with email_batch_commits
+    # in Step 4 (carrying commit_batch_id) and take effect only after formal snapshot publish.
     try:
         for item in staged_items:
             mb = item["mailbox_key"]
@@ -1461,17 +1615,6 @@ def _commit_feishu_production_batch(
                             commit=False,
                         )
                     chunks_added += len(chunks)
-
-            fmi.record_ingested_dedupe(
-                vec_conn,
-                dedupe_key=str(m["dedupe_key"]),
-                gmail_email_id=None,
-                rfc_message_id=str(m.get("rfc_message_id") or ""),
-                body_sha256=str(m.get("body_sha256") or ""),
-                source_channel=f"feishu_{mb}",
-                source_msg_id=f"{mb}:{fmsg_id}",
-                commit=False,
-            )
 
             summary = (
                 dict(staged_snap["summary"])
@@ -1566,32 +1709,58 @@ def _commit_feishu_production_batch(
                 inject_fault_fn("after_db_commit_before_batch_commit_record")
                 inject_fault_fn("after_stage_publish_before_batch_commit_record")
 
-        # Step 4: Write SINGLE persisted batch commit record ONLY AFTER email_chunks, funda-ai,
-        # live image queue, and candidate JSON snapshot are ALL durably persisted!
+        # Step 4: Write Feishu dedupe rows (tagged with commit_batch_id) AND batch commit record
+        # (with snapshot_published=False) in ONE atomic SQLite transaction ONLY AFTER email_chunks,
+        # funda-ai, live image queue, and candidate JSON snapshot are ALL durably persisted!
         if write_batch_commit_record:
+            for item in staged_items:
+                mb = item["mailbox_key"]
+                fmsg_id = item["feishu_message_id"]
+                m = item["mail"]
+                fmi.record_ingested_dedupe(
+                    vec_conn,
+                    dedupe_key=str(m["dedupe_key"]),
+                    gmail_email_id=None,
+                    rfc_message_id=str(m.get("rfc_message_id") or ""),
+                    body_sha256=str(m.get("body_sha256") or ""),
+                    source_channel=f"feishu_{mb}",
+                    source_msg_id=f"{mb}:{fmsg_id}",
+                    batch_id=commit_batch_id,
+                    commit=False,
+                )
             fmi.record_batch_commit(
                 vec_conn,
                 batch_id=commit_batch_id,
                 ingest_backend=mail_commit["ingest_backend"],
                 date_str=date_str,
                 period=period,
-                commit=True,
+                snapshot_published=not bool(write_snapshot and cand_path is not None),
+                commit=False,
             )
+            vec_conn.commit()
             db_committed = True
 
         if inject_fault_fn is not None and db_committed and cand_path is not None:
             inject_fault_fn("after_batch_commit_before_snapshot_replace")
 
-        # Step 5: Atomically replace formal ``out_file`` ONLY AFTER commit record succeeded!
+        # Step 5: Atomically replace formal ``out_file`` ONLY AFTER commit record succeeded,
+        # then mark ``snapshot_published=1`` so this batch's dedupe rows take effect!
         if cand_path is not None and out_file is not None:
             _promote_candidate_snapshot(cand_path, out_file, result_data=result_data)
             cand_path = None
+            if db_committed:
+                fmi.mark_batch_snapshot_published(vec_conn, commit_batch_id, commit=True)
     except Exception:
-        if not db_committed and cand_path is not None:
+        if not db_committed:
             try:
-                cand_path.unlink(missing_ok=True)
-            except OSError:
+                vec_conn.rollback()
+            except Exception:
                 pass
+            if cand_path is not None:
+                try:
+                    cand_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         raise
 
     # Step 6: ONLY AFTER commit record & formal snapshot replace succeeded (`finalize_staging=True`),
@@ -1788,6 +1957,66 @@ def _run_feishu_production_mailboxes(
             "image_count": len(feishu_items(feishu_payload)),
         })
 
+    formal_output_dir = out_file.parent if out_file is not None else DIGEST_OUTPUT_DIR
+    _backfill_published_batches_from_formal_snapshots(formal_output_dir, vec_conn)
+    _replay_formal_cache = {}
+
+    def _formal_doc_contains_feishu_msg(rec_batch_id, mb_key, msg_id):
+        target_id = f"feishu:{mb_key}:{msg_id}"
+        candidate_paths = []
+        rb = str(rec_batch_id or "").strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}_(AM|PM)$", rb):
+            candidate_paths.append(formal_output_dir / f"digest_{rb}.json")
+        if out_file is not None and out_file not in candidate_paths:
+            candidate_paths.append(out_file)
+        for fpath in candidate_paths:
+            key = str(fpath)
+            if key not in _replay_formal_cache:
+                _replay_formal_cache[key] = _read_committed_formal_doc(fpath, vec_conn, mark_published=True)
+            fdoc = _replay_formal_cache[key]
+            if not isinstance(fdoc, dict):
+                continue
+            if any(
+                isinstance(e, dict) and str(e.get("id") or "").strip() == target_id
+                for e in (fdoc.get("emails") or [])
+            ):
+                doc_bid = (
+                    str((fdoc.get("mail_commit") or {}).get("batch_id") or "").strip()
+                    if isinstance(fdoc.get("mail_commit"), dict)
+                    else ""
+                )
+                return True, doc_bid
+        return False, ""
+
+    def _complete_published_in_progress(
+        mb_key, msg_id, spath, *, rfc_id="", body_sha="", dedupe_key="", doc_batch_id=""
+    ):
+        if doc_batch_id:
+            try:
+                fmi.mark_batch_snapshot_published(vec_conn, doc_batch_id, commit=True)
+            except Exception:
+                pass
+        norm_rfc = fmi.normalize_rfc_message_id(rfc_id) if rfc_id else ""
+        eff_dkey = dedupe_key or (f"rfc:{norm_rfc}" if norm_rfc else (f"sha256:{body_sha}" if body_sha else ""))
+        if eff_dkey and (doc_batch_id or norm_rfc or body_sha):
+            try:
+                fmi.record_ingested_dedupe(
+                    vec_conn,
+                    dedupe_key=eff_dkey,
+                    gmail_email_id=None,
+                    rfc_message_id=norm_rfc,
+                    body_sha256=body_sha,
+                    source_channel=f"feishu_{mb_key}",
+                    source_msg_id=f"{mb_key}:{msg_id}",
+                    batch_id=doc_batch_id,
+                    commit=True,
+                )
+            except Exception:
+                pass
+        ledger.mark_committed(mb_key, msg_id, stage_mask=fmi.STAGE_ALL)
+        fmi.remove_staged_payload(spath)
+        fmi.remove_staged_artifacts(DATA_ROOT, mb_key, msg_id)
+
     for mailbox_key in mailboxes:
         # Step 0: Replay in_progress and retryable_error rows uniformly for both mailboxes.
         for rec in ledger.list_incomplete_messages(mailbox_key):
@@ -1796,6 +2025,35 @@ def _run_feishu_production_mailboxes(
             staged_path = rec.get("staged_payload_path")
 
             if status == "in_progress":
+                rec_rfc = str(rec.get("rfc_message_id") or "").strip()
+                rec_sha = str(rec.get("body_sha256") or "").strip()
+                rec_dkey = str(rec.get("dedupe_key") or "").strip()
+                hit_ip = (
+                    fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=rec_rfc, body_sha256=rec_sha)
+                    if (rec_rfc or rec_sha)
+                    else None
+                )
+                if hit_ip is not None and fmi.is_dedupe_batch_published(
+                    vec_conn,
+                    hit_ip.get("batch_id"),
+                    source_channel=str(hit_ip.get("source_channel") or ""),
+                ):
+                    _complete_published_in_progress(mailbox_key, fmsg_id, staged_path)
+                    continue
+                in_formal, formal_bid = _formal_doc_contains_feishu_msg(
+                    rec.get("batch_id"), mailbox_key, fmsg_id
+                )
+                if in_formal:
+                    _complete_published_in_progress(
+                        mailbox_key,
+                        fmsg_id,
+                        staged_path,
+                        rfc_id=rec_rfc,
+                        body_sha=rec_sha,
+                        dedupe_key=rec_dkey,
+                        doc_batch_id=formal_bid,
+                    )
+                    continue
                 staged_mail = fmi.load_staged_payload(staged_path) if staged_path else None
                 if staged_mail is None:
                     try:
@@ -1815,6 +2073,18 @@ def _run_feishu_production_mailboxes(
                     except fmi.RetryableMessageError:
                         coverage["failed_reads"] += 1
                         continue
+                hit_ip2 = fmi.lookup_ingested_dedupe(
+                    vec_conn,
+                    rfc_message_id=staged_mail.get("rfc_message_id"),
+                    body_sha256=staged_mail.get("body_sha256"),
+                )
+                if hit_ip2 is not None and fmi.is_dedupe_batch_published(
+                    vec_conn,
+                    hit_ip2.get("batch_id"),
+                    source_channel=str(hit_ip2.get("source_channel") or ""),
+                ):
+                    _complete_published_in_progress(mailbox_key, fmsg_id, staged_path)
+                    continue
                 # Always re-classify in_progress messages against the CURRENT whitelist and funda-ai rules;
                 # never reuse a stale ledger source_type or force-fallback to "sales-notes".
                 stype = fmi.classify_feishu_mail(
@@ -1883,7 +2153,16 @@ def _run_feishu_production_mailboxes(
                 if stype is None:
                     ledger.mark_committed(mailbox_key, fmsg_id, stage_mask=fmi.STAGE_ALL)
                     continue
-                if fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=mail["rfc_message_id"], body_sha256=mail["body_sha256"]):
+                hit_r = fmi.lookup_ingested_dedupe(
+                    vec_conn,
+                    rfc_message_id=mail["rfc_message_id"],
+                    body_sha256=mail["body_sha256"],
+                )
+                if hit_r is not None and fmi.is_dedupe_batch_published(
+                    vec_conn,
+                    hit_r.get("batch_id"),
+                    source_channel=str(hit_r.get("source_channel") or ""),
+                ):
                     ledger.mark_committed(mailbox_key, fmsg_id, stage_mask=fmi.STAGE_ALL)
                     continue
                 staged_path = fmi.write_staged_payload(
@@ -1959,7 +2238,16 @@ def _run_feishu_production_mailboxes(
                 )
                 return internal_ms
 
-            if fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=mail["rfc_message_id"], body_sha256=mail["body_sha256"]):
+            hit_p = fmi.lookup_ingested_dedupe(
+                vec_conn,
+                rfc_message_id=mail["rfc_message_id"],
+                body_sha256=mail["body_sha256"],
+            )
+            if hit_p is not None and fmi.is_dedupe_batch_published(
+                vec_conn,
+                hit_p.get("batch_id"),
+                source_channel=str(hit_p.get("source_channel") or ""),
+            ):
                 ledger.upsert_message(
                     mailbox_key=_mb,
                     feishu_message_id=fmsg_id,
@@ -2090,7 +2378,6 @@ def _run_feishu_shadow_mailboxes(
     now_ms = int(time.time() * 1000)
     batch_id = f"shadow_{date_str}_{period}"
     shadow_items = []
-    seen_shadow_keys = set()
     failed_reads = 0
     shadow_coverage = {
         "pages": 0,
@@ -2155,20 +2442,16 @@ def _run_feishu_shadow_mailboxes(
                     batch_id=batch_id,
                     committed_at=fmi.utc_now_iso(),
                 )
-                shadow_key = (_mb, str(fmsg_id or "").strip())
-                if not shadow_key[1] or shadow_key not in seen_shadow_keys:
-                    if shadow_key[1]:
-                        seen_shadow_keys.add(shadow_key)
-                    shadow_items.append({
-                        "mailbox_key": _mb,
-                        "feishu_message_id": fmsg_id,
-                        "source_type": stype,
-                        "dedupe_key": mail["dedupe_key"],
-                        "rfc_message_id": mail["rfc_message_id"],
-                        "body_sha256": mail["body_sha256"],
-                        "internal_date_ms": internal_ms,
-                        "image_count": img_cnt,
-                    })
+                shadow_items.append({
+                    "mailbox_key": _mb,
+                    "feishu_message_id": fmsg_id,
+                    "source_type": stype,
+                    "dedupe_key": mail["dedupe_key"],
+                    "rfc_message_id": mail["rfc_message_id"],
+                    "body_sha256": mail["body_sha256"],
+                    "internal_date_ms": internal_ms,
+                    "image_count": img_cnt,
+                })
                 return internal_ms
 
             for folder_id in _feishu_folders_for_mailbox(config, mailbox_key):
@@ -2230,13 +2513,21 @@ def _run_feishu_shadow_mailboxes(
         read_failure_error = "shadow_read_failed"
     elif prod_failed_reads > 0:
         read_failure_error = "prod_read_failed"
-    if has_read_failures:
+    compare_ok = bool(report["all_green"]) and (not has_read_failures)
+    compare_error = None
+    if not compare_ok:
+        reasons_list = list(report.get("all_green_reasons") or [])
+        compare_error = (
+            read_failure_error
+            or (str(reasons_list[0]).strip() if reasons_list else "")
+            or "shadow_compare_failed"
+        )
         report["shadow_failed"] = True
-        report["shadow_error"] = read_failure_error
+        report["shadow_error"] = compare_error
     if write_report:
         fmi.write_shadow_compare_report(DATA_ROOT, report)
     summary_out = {
-        "ok": not has_read_failures,
+        "ok": compare_ok,
         "all_green": report["all_green"],
         "all_green_reasons": report["all_green_reasons"],
         "shadow_scan_complete": report["shadow_scan_complete"],
@@ -2256,20 +2547,23 @@ def _run_feishu_shadow_mailboxes(
         "prod_failed_reads": report["prod_failed_reads"],
         "_report": report,
     }
-    if has_read_failures:
-        summary_out["shadow_error"] = read_failure_error
+    if compare_error:
+        summary_out["shadow_error"] = compare_error
     return summary_out
 
 
 def _filter_gmail_dedupe(emails, vec_conn, *, unpublished_batch_ids=()):
     """Split Gmail emails into ``(new_emails, dedupe_relabel_ids)`` using ``ingested_mail_dedupe`` (§3.2(3)).
 
-    Any dedupe row tagged with a ``batch_id`` in ``unpublished_batch_ids`` (from a surviving
-    candidate whose rollback or atomic replace failed) is ignored so unpublished emails are
+    Any dedupe row whose ``batch_id`` is in ``unpublished_batch_ids`` OR whose batch commit
+    is missing / not yet marked ``snapshot_published`` is ignored so unpublished emails are
     never skipped or falsely relabeled in Gmail.
     """
     fmi = feishu_ingest_helpers()
     unpub = {str(b).strip() for b in (unpublished_batch_ids or ()) if str(b).strip()}
+    _backfill_published_batches_from_formal_snapshots(
+        DIGEST_OUTPUT_DIR, vec_conn, unpublished_batch_ids=unpub
+    )
     new_emails = []
     relabel_ids = []
     for e in emails:
@@ -2281,10 +2575,15 @@ def _filter_gmail_dedupe(emails, vec_conn, *, unpublished_batch_ids=()):
         hit = fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=norm_rfc, body_sha256=body_sha)
         if hit is not None:
             hit_bid = str(hit.get("batch_id") or "").strip()
-            if hit_bid and hit_bid in unpub:
-                new_emails.append(e)
-            else:
+            if fmi.is_dedupe_batch_published(
+                vec_conn,
+                hit_bid,
+                source_channel=str(hit.get("source_channel") or ""),
+                unpublished_batch_ids=unpub,
+            ):
                 relabel_ids.append(e["id"])
+            else:
+                new_emails.append(e)
         else:
             new_emails.append(e)
     return new_emails, relabel_ids
@@ -2380,6 +2679,13 @@ def _run_shadow_branch_safely(
         if shadow_source == "dual_feishu"
         else (["user"] if shadow_source == "user_only" else ["public"])
     )
+    helper_fmi = feishu_ingest_helpers()
+    timeout_exc_types = tuple(
+        {t for t in (getattr(fmi, "ShadowScanTimeoutError", None), getattr(helper_fmi, "ShadowScanTimeoutError", None)) if t is not None}
+    )
+    epoch_exc_types = tuple(
+        {t for t in (getattr(fmi, "EpochRevokedError", None), getattr(helper_fmi, "EpochRevokedError", None)) if t is not None}
+    )
     try:
         shadow_summary = _run_feishu_shadow_mailboxes(
             proxy=proxy,
@@ -2395,7 +2701,7 @@ def _run_shadow_branch_safely(
         )
         pending_shadow_report = shadow_summary.pop("_report", None)
         return shadow_summary, pending_shadow_report
-    except fmi.ShadowScanTimeoutError:
+    except timeout_exc_types:
         log("Shadow compare scan timed out; recording failed shadow compare and continuing formal digest production")
         return _build_failed_shadow_result(
             fmi=fmi,
@@ -2407,7 +2713,7 @@ def _run_shadow_branch_safely(
             prod_coverage=prod_coverage,
             execution_id=execution_id,
         )
-    except fmi.EpochRevokedError:
+    except epoch_exc_types:
         if not is_gmail_prod_shadow:
             raise
         log("Shadow Feishu authorization revoked; recording failed shadow compare and continuing Gmail production")
@@ -2494,9 +2800,8 @@ def _finalize_shadow_compare_after_gmail(
         and shadow_failure_reason is None
         and (
             shadow_summary is None
-            or shadow_summary.get("ok") is True
+            or shadow_summary.get("shadow_scan_complete") is True
             or int(shadow_summary.get("failed_reads") or 0) > 0
-            or int(shadow_summary.get("prod_failed_reads") or 0) > 0
         )
     )
     if should_check_epoch:
@@ -2518,15 +2823,8 @@ def _finalize_shadow_compare_after_gmail(
                     else f"shadow_epoch_check_failed:{type(exc).__name__}"
                 )
             )
-            if (
-                shadow_summary is not None
-                and pending_shadow_report is not None
-                and (
-                    int(shadow_summary.get("failed_reads") or 0) > 0
-                    or int(shadow_summary.get("prod_failed_reads") or 0) > 0
-                )
-            ):
-                # Preserve already-collected shadow data while recording the epoch check failure too
+            if shadow_summary is not None and pending_shadow_report is not None and shadow_summary.get("ok") is False:
+                # Preserve already-collected shadow reconciliation details while recording the epoch check failure too
                 shadow_summary["ok"] = False
                 shadow_summary["all_green"] = False
                 shadow_summary["shadow_error"] = err_reason
@@ -3174,11 +3472,30 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
             )
             funda_ingestion = run_funda_index_pending(config, received_count=prod_res["funda_received"])
             images = process_image_queue(proxy_ctx=proxy_desc)
-            if not prod_res["emails"]:
-                if pending_shadow_report is not None:
-                    fmi.write_shadow_compare_report(
-                        DATA_ROOT, pending_shadow_report, shift_succeeded=True
+            def _persist_inline_shadow_report():
+                if pending_shadow_report is None:
+                    return
+                rep_path = fmi.write_shadow_compare_report(DATA_ROOT, pending_shadow_report, shift_succeeded=True)
+                rep_eid = str(pending_shadow_report.get("execution_id") or "").strip()
+                if rep_eid:
+                    rep_green = bool(pending_shadow_report.get("all_green"))
+                    fmi.write_shadow_execution_verdict(
+                        DATA_ROOT,
+                        execution_id=rep_eid,
+                        verdict="green" if rep_green else "failed",
+                        ok=rep_green,
+                        all_green=rep_green,
+                        report_written=True,
+                        reason=str(pending_shadow_report.get("shadow_error") or "") or None,
+                        all_green_reasons=list(pending_shadow_report.get("all_green_reasons") or []),
+                        period=period,
+                        date_str=date_str,
+                        ingest_backend=str(pending_shadow_report.get("ingest_backend") or ""),
+                        report_sha256=hashlib.sha256(rep_path.read_bytes()).hexdigest(),
                     )
+
+            if not prod_res["emails"]:
+                _persist_inline_shadow_report()
                 if prior_emails:
                     out_payload = {
                         "ok": True,
@@ -3225,10 +3542,7 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                 image_ingestion=images,
                 mail_commit=prod_res.get("mail_commit") or _build_mail_commit_record(proxy, date_str=date_str, period=period),
             )
-            if pending_shadow_report is not None:
-                fmi.write_shadow_compare_report(
-                    DATA_ROOT, pending_shadow_report, shift_succeeded=True
-                )
+            _persist_inline_shadow_report()
             out_payload = {
                 "ok": True,
                 "status": "emails_fetched",
@@ -3261,6 +3575,7 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
         # Keep public mailbox staged payloads & snapshot_entry intact (`finalize_staging=False`) until
         # the mixed formal snapshot AND single batch commit record are durably persisted!
         feishu_pub_res = None
+        pending_pub_relabel_ids = []
         if production_source == "legacy_gws_plus_feishu_public":
             assert proxy is not None
             feishu_pub_res = _run_feishu_production_mailboxes(
@@ -3281,11 +3596,29 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
             )
             if inject_fault_fn is not None:
                 inject_fault_fn("after_public_commit_before_mixed_snapshot")
-            # Re-check Gmail emails against dedupe after Feishu public ingested funda-ai
-            emails, extra_relabel = _filter_gmail_dedupe(
-                emails, vec_conn, unpublished_batch_ids=unpublished_batch_ids
-            )
-            dedupe_relabel_ids.extend(extra_relabel)
+            # Deduplicate Gmail emails against THIS run's staged Feishu public items in memory;
+            # their dedupe rows are committed atomically with the mixed batch_commit below and
+            # relabeling happens ONLY after the mixed formal snapshot is published!
+            pub_rfcs = {
+                str((item.get("mail") or {}).get("rfc_message_id") or "").strip()
+                for item in (feishu_pub_res.get("staged_items") or [])
+                if str((item.get("mail") or {}).get("rfc_message_id") or "").strip()
+            }
+            pub_shas_no_rfc = {
+                str((item.get("mail") or {}).get("body_sha256") or "").strip()
+                for item in (feishu_pub_res.get("staged_items") or [])
+                if not str((item.get("mail") or {}).get("rfc_message_id") or "").strip()
+                and str((item.get("mail") or {}).get("body_sha256") or "").strip()
+            }
+            filtered_emails = []
+            for e in emails:
+                e_rfc = str(e.get("rfc_message_id") or "").strip()
+                e_sha = str(e.get("body_sha256") or "").strip()
+                if (e_rfc and e_rfc in pub_rfcs) or (not e_rfc and e_sha and e_sha in pub_shas_no_rfc):
+                    pending_pub_relabel_ids.append(e["id"])
+                else:
+                    filtered_emails.append(e)
+            emails = filtered_emails
 
         funda_ingestion = ingest_funda_emails(emails, config)
         if feishu_pub_res is not None and feishu_pub_res["funda_received"] > 0:
@@ -3378,7 +3711,25 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
         fmi.ensure_batch_commit_table(vec_conn)
         db_committed = False
         try:
-            # Commit newly ingested Gmail dedupe rows AND batch commit record in ONE atomic SQLite tx
+            # Commit Feishu public dedupe rows, Gmail dedupe rows, AND batch commit record
+            # (with snapshot_published=False) in ONE atomic SQLite tx; dedupe takes effect
+            # ONLY after formal snapshot atomic replace succeeds!
+            if feishu_pub_res is not None:
+                for item in (feishu_pub_res.get("staged_items") or []):
+                    mb = item["mailbox_key"]
+                    fmsg_id = item["feishu_message_id"]
+                    m = item["mail"]
+                    fmi.record_ingested_dedupe(
+                        vec_conn,
+                        dedupe_key=str(m["dedupe_key"]),
+                        gmail_email_id=None,
+                        rfc_message_id=str(m.get("rfc_message_id") or ""),
+                        body_sha256=str(m.get("body_sha256") or ""),
+                        source_channel=f"feishu_{mb}",
+                        source_msg_id=f"{mb}:{fmsg_id}",
+                        batch_id=mail_commit_rec["batch_id"],
+                        commit=False,
+                    )
             for e in emails:
                 fmi.record_ingested_dedupe(
                     vec_conn,
@@ -3397,6 +3748,7 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                 ingest_backend=mail_commit_rec["ingest_backend"],
                 date_str=date_str,
                 period=period,
+                snapshot_published=False,
                 commit=False,
             )
             if inject_fault_fn is not None:
@@ -3408,6 +3760,7 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                 inject_fault_fn("after_batch_commit_before_snapshot_replace")
             _promote_candidate_snapshot(mixed_cand, out_file, result_data=result_data)
             mixed_cand = None
+            fmi.mark_batch_snapshot_published(vec_conn, mail_commit_rec["batch_id"], commit=True)
         except Exception:
             if not db_committed:
                 try:
@@ -3427,8 +3780,8 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
             pub_ledger = fmi.FeishuLedger(fmi.prod_ledger_path(DATA_ROOT))
             _finalize_staged_feishu_messages(feishu_pub_res["staged_items"], pub_ledger, fmi)
 
-        # Label both newly ingested Gmail emails AND rollback-deduped emails (§3.2(3) item 2)
-        all_label_ids = [e["id"] for e in emails] + dedupe_relabel_ids
+        # Label newly ingested Gmail emails, rollback-deduped emails, and current-batch Feishu-public dupes
+        all_label_ids = [e["id"] for e in emails] + dedupe_relabel_ids + pending_pub_relabel_ids
         if all_label_ids:
             label_emails(all_label_ids, config["gmail"]["label_id"])
 
