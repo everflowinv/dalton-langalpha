@@ -1197,44 +1197,20 @@
     "gemini-4-carbon-low-oauth": {
       "family": "google-gemini",
       "billing": "subscription",
-      "notional_pricing": {
-        "input": 2.0,
-        "output": 10.0,
-        "cached_input": 0.1,
-        "estimated": false,
-        "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-carbon/",
-        "verified_at": "2026-11-10"
-      },
-      "tool_calling": true,
-      "comment": "Subscription cash cost is 0. Current nominal rates are $2 input / $10 output / $0.1 cached input per million tokens, verified 2026-11-10. Introductory period, then $4 / $20; end date not specified. Source published 2026-10-28: https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-carbon/"
+      "notional_ref": "gemini-4-carbon",
+      "tool_calling": true
     },
     "gemini-4-carbon-medium-oauth": {
       "family": "google-gemini",
       "billing": "subscription",
-      "notional_pricing": {
-        "input": 2.0,
-        "output": 10.0,
-        "cached_input": 0.1,
-        "estimated": false,
-        "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-carbon/",
-        "verified_at": "2026-11-10"
-      },
-      "tool_calling": true,
-      "comment": "Subscription cash cost is 0. Current nominal rates are $2 input / $10 output / $0.1 cached input per million tokens, verified 2026-11-10. Introductory period, then $4 / $20; end date not specified. Source published 2026-10-28: https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-carbon/"
+      "notional_ref": "gemini-4-carbon",
+      "tool_calling": true
     },
     "gemini-4-carbon-high-oauth": {
       "family": "google-gemini",
       "billing": "subscription",
-      "notional_pricing": {
-        "input": 2.0,
-        "output": 10.0,
-        "cached_input": 0.1,
-        "estimated": false,
-        "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-carbon/",
-        "verified_at": "2026-11-10"
-      },
-      "tool_calling": true,
-      "comment": "Subscription cash cost is 0. Current nominal rates are $2 input / $10 output / $0.1 cached input per million tokens, verified 2026-11-10. Introductory period, then $4 / $20; end date not specified. Source published 2026-10-28: https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-carbon/"
+      "notional_ref": "gemini-4-carbon",
+      "tool_calling": true
     },
     "gemini-4-hydrogen-low-oauth": {
       "family": "google-gemini",

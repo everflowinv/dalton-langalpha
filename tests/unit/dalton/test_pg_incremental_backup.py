@@ -62,6 +62,15 @@ ops_mod = _load_module("export_ops_status_pg_incr_test", OPS_EXPORTER_PATH)
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
 
 
+@pytest.fixture(autouse=True)
+def _isolate_pg_basebackup_detail_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Redirect DALTON_PG_BASEBACKUP_DETAIL_LOG into tmp_path for every test in this module."""
+    monkeypatch.setenv(
+        "DALTON_PG_BASEBACKUP_DETAIL_LOG",
+        str(tmp_path / "pg-basebackup-detail.log"),
+    )
+
+
 def _make_record(
     base_dir: Path,
     *,
