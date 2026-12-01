@@ -8,7 +8,7 @@
 >   - `.agents/skills/dalton-model/references/forecast-rules.md`（预测期跨度、版面样板、公式写法与各模块判断依据）
 >   - `.agents/skills/dalton-model/references/format-spec.md`（基金模型格式手册与 `.agents/skills/dalton-model/scripts/model_style.py` 格式脚本）
 >   - `.agents/skills/dalton-model/references/sanity-check.md`（一致预期与卖方预测取数、口径对齐与差异分析）
-> - **新建估值页补充参考**：`.agents/skills/dcf-model/SKILL.md`（`WACC`〔加权平均资本成本〕、`DCF`〔自由现金流折现〕、终值与股权价值桥接参考）与 `.agents/skills/comps-analysis/SKILL.md`（可比公司估值表与统计分位参考）。
+> - **新建估值页补充参考**：`.agents/skills/dalton-comps-analysis/SKILL.md`（可比公司估值表与统计分位参考）；`WACC`（加权平均资本成本）、`DCF`（自由现金流折现）与敏感度矩阵设计规则见 `.agents/skills/dalton-model/references/forecast-rules.md` 与 `.agents/skills/dalton-conventions/references/model-standards.md`。
 
 ---
 

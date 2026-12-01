@@ -1,5 +1,7 @@
 """Registry wiring for the market-watch skill (tool-less)."""
 
+import pytest  # DALTON-HOOK(skills-registry): fixture import
+
 import ptc_agent.agent.middleware.skills.registry as registry
 from ptc_agent.agent.middleware.skills.registry import (
     SKILL_REGISTRY,
@@ -9,6 +11,12 @@ from ptc_agent.agent.middleware.skills.registry import (
     list_skills,
     skills_outside_sandbox,
 )
+
+
+@pytest.fixture(autouse=True)
+def _enable_upstream_research_skills(monkeypatch):
+    # DALTON-HOOK(skills-registry): exercise upstream market-watch with capability enabled
+    monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
 
 
 def test_registered_as_a_tool_less_skill():

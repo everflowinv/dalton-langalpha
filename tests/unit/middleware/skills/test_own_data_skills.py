@@ -12,7 +12,19 @@ from ptc_agent.agent.middleware.skills.registry import build_effective_skill_reg
 from src.server.handlers.chat.request_prep import turn_skill_names
 from src.server.services.user_skills import shared_computer_withheld
 
-OWN_DATA = {"portfolio-diagnosis", "dashboard-page", "onboarding", "x-api"}
+# DALTON-HOOK(skills-registry): include dalton-portfolio-diagnosis & enable upstream research skills
+OWN_DATA = {"portfolio-diagnosis", "dalton-portfolio-diagnosis", "dashboard-page", "onboarding", "x-api"}
+
+
+@pytest.fixture(autouse=True)
+def _enable_upstream_research_skills(monkeypatch):
+    # DALTON-HOOK(skills-registry): test full bundle own-data withholding with upstream skills on
+    from ptc_agent.config.plugins import skills_needing_own_data
+
+    monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
+    skills_needing_own_data.cache_clear()
+    yield
+    skills_needing_own_data.cache_clear()
 
 
 def test_bundles_declare_the_skills_that_need_own_data():
@@ -24,7 +36,7 @@ def test_registry_and_slash_commands_leave_them_out():
     personal = build_effective_skill_registry()
     shared = build_effective_skill_registry(withheld=OWN_DATA)
     registered = OWN_DATA & set(personal)
-    assert registered == {"portfolio-diagnosis", "dashboard-page", "onboarding"}
+    assert registered == {"portfolio-diagnosis", "dalton-portfolio-diagnosis", "dashboard-page", "onboarding"}
     assert set(personal) - set(shared) == registered
     # A skill that requires one still stays; only the withheld one goes.
     assert "interactive-dashboard" in shared

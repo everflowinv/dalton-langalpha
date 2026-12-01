@@ -26,12 +26,11 @@ EXPECTED_REQUIRES = {
     # 行认知按 dalton-knowledge 的读序读、收尾按 dalton-agenda 的三步（SKILL.md 首段）。
     "dalton-sector-delta": (
         "dalton-conventions",
-        "research-conventions",
         "dalton-knowledge",
         "dalton-agenda",
     ),
     # Fund methodology + 知识层读写规范（dalton-knowledge 行业一节）。
-    "dalton-init-sector": ("dalton-conventions", "research-conventions", "dalton-knowledge"),
+    "dalton-init-sector": ("dalton-conventions", "dalton-knowledge"),
     # 语言审查规则自成一体，不引用其他技能。
     "dalton-language": (),
 }

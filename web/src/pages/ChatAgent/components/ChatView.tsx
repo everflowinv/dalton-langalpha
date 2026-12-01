@@ -249,7 +249,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     ? null
     : (identity.status === 'ready' && !identity.isConfirming ? identity.tier : 'unknown');
   // DALTON-HOOK(mobile-web): gate WorkspaceSharingModal entry when either colleague_sharing or conversation_archive is enabled
-  const { hasCapability } = useCapabilities();
+  const { hasCapability, isLoaded: capabilitiesLoaded } = useCapabilities();
   const workspaceSharingEntryReady =
     hasCapability('colleague_sharing') || hasCapability('conversation_archive');
   // DALTON-HOOK(colleague-dispatch): current user for thread ownership check
@@ -972,8 +972,13 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   }, [isCompacting, isLoading, handleStop, stableStopCompaction]);
 
   const panelChart = usePanelChart(chatInputRef);
+  // DALTON-HOOK(skills-registry): send dalton-market-watch when upstream research skills are hidden
+  const marketWatchSkillName =
+    (isDaltonBuild || capabilitiesLoaded) && !hasCapability('upstream_research_skills')
+      ? 'dalton-market-watch'
+      : 'market-watch';
   const pageSendParts = useStableHandler((marketWatch: boolean | null | undefined, present: Record<string, unknown>[]) =>
-    hostSendParts(!!marketWatch && marketWatchEnabled, present, panelChart.viewsForSend()));
+    hostSendParts(!!marketWatch && marketWatchEnabled, present, panelChart.viewsForSend(), marketWatchSkillName));
 
   // Wrapper: converts ChatInput's send into handleSendMessage(message,
   // additionalContext, attachmentMeta), the send itself the draft it gives back.

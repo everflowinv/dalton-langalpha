@@ -349,7 +349,8 @@ def bundled_skill_dirs() -> list[Path]:
     image or as an upload. The manifest's ``skills`` key never says which
     skills there are; it only describes ones the bundle carries.
     """
-    return [d for p in _bundle_dirs() if (d := p / "skills").is_dir()]
+    # DALTON-HOOK(standalone-core): only expose skill dirs of capability-enabled bundles
+    return [d for b in bundles() if (d := b.path / "skills").is_dir()]
 
 
 @functools.lru_cache(maxsize=1)

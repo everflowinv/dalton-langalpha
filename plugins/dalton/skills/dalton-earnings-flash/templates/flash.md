@@ -3,7 +3,7 @@
 叙事与定价机制：{沿旧叙事线性演进；或指出本季哪个数字/指引触发了市场定价规则（regime）向升级或降级方向切换（直接写判断，不堆叠“初判 + 可能在切换 + 待确认证据 + 不更新理由”套话）}
 
 **业绩 summary（分别比较“实际 vs Street”与“实际 vs 冻结门槛”）：**
-- **Key headline numbers：** {绝对值、本季同比（YoY）、上一季同比（prior-quarter YoY）、实际 vs Street beat/miss、实际 vs 事前冻结门槛（无则标“无事前冻结买方门槛”，正文不写 frozen_pre_event=true；注明 GAAP / Non-GAAP / 固定汇率等口径与币种；亏损或零分母给绝对差额）}
+- **Key headline numbers：** {绝对值、本季同比（YoY）、上一季同比（prior-quarter YoY）、实际 vs Street beat/miss、实际 vs 事前冻结门槛（无则标“无事前冻结买方门槛”，正文不写 frozen_pre_event=true；注明 GAAP / Non-GAAP / 固定汇率等口径与币种；亏损或零分母给绝对差额）；末尾附一句 EPS 质量结论（来自核心经营还是税率/回购/一次性项，无异常写“盈利质量无实质异常”）}
 - **Key operating numbers：** {选取 3–6 个核心经营 KPI：当季绝对值、同比、环比、上一季同比；对比 Street 与事前冻结门槛；点出 1–2 个决定本季盈利质量的核心驱动；若有口径调整须标明可比性断点}
 - **Guidance：** {下季与/或全年指引区间及中点，对比上一季发布的官方指引的变化（上修/下修/维持），分别对比卖方一致预期（Street）与事前冻结门槛的 beat/miss；公司未给指引则写“未提供”}
 

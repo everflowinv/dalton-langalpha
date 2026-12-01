@@ -74,13 +74,13 @@ def _read_skill(call_id: str, name: str) -> list:
 def test_a_normal_skill_is_handed_back_to_be_read_again():
     """A sandbox-carried skill whose body a summary replaced is listed, and
     the note names the file to Read back."""
-    summarized = [*_read_skill("r1", "dcf-model")]
+    summarized = [*_read_skill("r1", "dalton-model")]
 
     (name,) = compacted_skills(summarized, [])
-    assert name == "dcf-model"
+    assert name == "dalton-model"
     assert skill_reload_note([name]) == (
         "\n\nThe instructions of these skills were in the summarized part and "
-        "are no longer in your context: `dcf-model`. Before you continue with one "
+        "are no longer in your context: `dalton-model`. Before you continue with one "
         "you are still following, Read its `.agents/skills/<name>/SKILL.md` again."
     )
 
@@ -101,12 +101,12 @@ def test_dalton_onboarding_is_not_sent_to_a_file_it_does_not_have():
     injected = _kickoff("dalton-onboarding", "u1")
     assert skill_bodies([injected]) == {"dalton-onboarding": True}
 
-    summarized = [injected, *_read_skill("r1", "dcf-model")]
+    summarized = [injected, *_read_skill("r1", "dalton-model")]
 
-    assert compacted_skills(summarized, []) == ["dcf-model"]
+    assert compacted_skills(summarized, []) == ["dalton-model"]
     note = skill_reload_note(compacted_skills(summarized, []))
     assert "dalton-onboarding" not in note
-    assert "dcf-model" in note
+    assert "dalton-model" in note
 
 
 def _thread_after_a_summary() -> dict:

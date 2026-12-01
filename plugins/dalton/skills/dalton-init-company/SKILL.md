@@ -6,7 +6,6 @@ description: "初始化或升级覆盖公司的标准工作区目录骨架（含
 # Dalton 公司工作区骨架初始化（`dalton-init-company`）
 
 Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the first deliverable.
-Shared research layer: .agents/skills/research-conventions/SKILL.md.
 
 ## 1. 适用场景与边界
 

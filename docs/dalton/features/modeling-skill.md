@@ -29,7 +29,7 @@
 | `dalton-earnings-deep` | `plugins/dalton/skills/dalton-earnings-deep/`（及 `workflows/earnings-deep-update/`） | 财报后八节深度点评与模型更新工作流。第 2 批接入后，其模型更新支线与审稿后模型修订统一调用 `dalton-model` 执行滚动更新与 `model_scan.py --recalc` 提示性扫描，继续产出原有的映射表 `mapping.md`、`Change Log` 与盈利变动拆解 `model-delta.md`。 |
 | `dalton-full-coverage` | `plugins/dalton/skills/dalton-full-coverage/`（及 `workflows/full-coverage/`） | 买方完整覆盖工作流。第 2 批接入后，工作区已有用户模型时由 `dalton-model` 在原模型基础上滚动补齐期间及 `Facts`、`Guidance vs Actual`、`Street vs House`、`Checks` 表；尚无模型时按 15 页规格新建并统一采用 `dalton-model` 的样式库与 `model_scan.py --recalc` 提示性扫描。 |
 | 上游 `xlsx` | `plugins/langalpha_deliverables/skills/xlsx/` | 底层电子表格操作组件。`dalton-model` 复用其 `scripts/recalc.py`（公式重算与缓存值回写）、`scripts/insert.py`（在输出副本上插入或删除行列并重指公式、命名区域与图表引用）、`scripts/render.py`（导出图片核对版面）和 `scripts/profile.py`（原始数据表探查）；样式辅助与提示性扫描使用 `dalton-model` 自带的 `model_style.py` 与 `model_scan.py`。 |
-| 上游 `model-update` / `3-statements` / `dcf-model` / `check-model` | `plugins/langalpha_research/skills/` | 注册在上游 `src/ptc_agent/agent/middleware/skills/registry.py`，不在 `src/ptc_agent/agent/middleware/skills/dalton_registry.py` 的 `SUPERSEDED_UPSTREAM_SKILLS` 集合中（保留在上游注册表且不加入 `SUPERSEDED_UPSTREAM_SKILLS`，供三表勾稽、自由现金流折现估值 `DCF`〔Discounted Cash Flow〕及只读核查的来源台账与报告格式按路径读取）；Dalton 工作区内的公司与行业建模、滚动更新和修订统一路由至 `dalton-model`。 |
+| 上游 `model-update` / `3-statements` / `dcf-model` / `check-model` | `plugins/langalpha_research/skills/` | 归属 `langalpha-research` 插件包，由 `CapabilityId.UPSTREAM_RESEARCH_SKILLS` 门控（独立核心默认开启，Everflow 生产默认关闭）；只读模型审计已由 `dalton-check-model` 承接，Dalton 工作区内的公司与行业建模、滚动更新和修订统一路由至 `dalton-model`。 |
 
 ---
 
@@ -381,7 +381,7 @@ python3 .agents/skills/dalton-model/scripts/model_scan.py <workbook.xlsx> \
 
 `dalton-model` 依托本地 `.xlsx` 读写、公式重算与公开市场数据工具即可完整运行，在 `src/ptc_agent/agent/middleware/skills/dalton_registry.py` 中注册为 **`CORE_CAPABILITY`**（即 `None`）：
 
-- `_DALTON_SKILL_SPECS` 新增条目：`("dalton-model", "dalton-model", ("dalton-conventions", "research-conventions"))`；
+- `_DALTON_SKILL_SPECS` 新增条目：`("dalton-model", "dalton-model", ("dalton-conventions",))`（注：历史初版曾附带 `research-conventions`，现已由自包含的 `dalton-conventions` 统一承载）；
 - `DALTON_SKILL_CAPABILITY_MAP` 核心投资研究骨架分组新增 `"dalton-model": CORE_CAPABILITY`，并将该分组上方注释中的 `# --- Core investment research skeleton (29 skills) ---` 更新为 `30 skills`（Dalton 内置技能总数由 **51** 增至 **52**）。
 
 ### 8.2 第 1 批（新技能本体与注册）涉及文件
@@ -416,7 +416,7 @@ python3 .agents/skills/dalton-model/scripts/model_scan.py <workbook.xlsx> \
 不依赖外部网络、数据库或未入库的私有用户大文件，测试固件均用 `openpyxl` 在测试内现场构造：
 
 1. **技能注册与三组能力组合装配测试**：
-   - 验证 `dalton-model` 在 `DALTON_PROFILE=core` 与 `DALTON_PROFILE=everflow` 下均可由 `get_skill("dalton-model")` 正常解析，依赖包含 `dalton-conventions` 与 `research-conventions`；
+   - 验证 `dalton-model` 在 `DALTON_PROFILE=core` 与 `DALTON_PROFILE=everflow` 下均可由 `get_skill("dalton-model")` 正常解析，依赖包含 `dalton-conventions`（不再依赖上游 `research-conventions`）；
    - 对 `plugins/dalton/skills/dalton-model/` 下全部 `.md` 文件及 `dalton-conventions/SKILL.md` 测试三组能力组合的 `read_assembled_text` 输出：核心全关组合零专有词命中；桥接开启、卖方关闭组合零 `alphaengine` 命中；桥接与卖方全开组合无残留 `DALTON_CAP` 标记。
 2. **`model_style.py` 默认格式写入、画像沿用与谱系记录测试**：
    - 验证 `apply_cell_style` 与 `clone_period_column_style` 正确写入默认样式与克隆相邻期间列样式，`normalize_period_for_knowledge` 正确转换年度、季度与 `CAGR` 标签；

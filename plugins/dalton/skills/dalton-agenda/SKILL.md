@@ -92,8 +92,10 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 3. **关闭旧验证项与新增下一项验证（`/next_validations`）**：
    - 关闭已完成的验证项：`{"op": "set", "path": "/next_validations/V-001/status", "value": "done"}`
    - 新增下一项验证：`{"op": "append_item", "path": "/next_validations", "value": {"what": "4Q26 财报核验 Capex 指引", "due": "2027-01-29T16:30:00-05:00", "expected": "FY27 Capex 指引不超过 800 亿美元", "status": "pending", "source": "analyst"}}`（知道具体时刻如财报电话会就写带时区偏移的时刻；只知道日期写 `YYYY-MM-DD`，按交易所当地时间 18:00、收盘后才算到期）
-4. **更新高频跟踪配置（`/watch`）**：
-   使用 `set` 或 `append` 更新 `agenda.schema.json` 支持的 `/watch/events`、`/watch/indicators`、`/watch/price`（`{abs_move_pct_1d, excess_vs_benchmark_pct, benchmark}`）、`/watch/filings`（`{sources, forms}`）或 `/watch/internal`。
+4. **更新高频跟踪配置（`/watch`）与事件维护纪律**：
+   - 使用 `set` 或 `append` 更新 `agenda.schema.json` 支持的 `/watch/events`、`/watch/indicators`、`/watch/price`（`{abs_move_pct_1d, excess_vs_benchmark_pct, benchmark}`）、`/watch/filings`（`{sources, forms}`）或 `/watch/internal`。
+   - **五类事件检查清单（维护 `/watch/events`）**：逐项排查①公司财务类（财报、指引、投资者日）、②公司事件类（监管、临床、并购、分拆、激进投资者、诉讼、债务到期、解禁/增发、新品/续约）、③行业类（同业财报、协会数据、展会）、④宏观类（利率、通胀、关税政策）、⑤指数与被动资金类（指数调整与权重再平衡）。非财报事件的必备分析要素见 [references/event-lenses.md](references/event-lenses.md)。
+   - **聚集提示与质量核对**：同一天或同一周叠加多件重磅事件时，在 `plan` 中标注事件聚集风险；宏观事件须写明关联支柱；监管节点精确到具体里程碑（受理不等于批准）；`date_status` 严格按 schema 三值填写——仅公司官方来源（IR、新闻稿、8-K）填 `confirmed`，第三方日历等填 `estimated`，尚无日期填 `unknown`（后两者均必填最晚复核日期 `review_by`）。
 5. **队列容量纪律**：`open_questions` 保持精简高优（`status="open"` 的活跃问题一般不超过 7 条，`value="high"` 且 `urgency="now"` 的问题不超过 3 条）；过期或失去相关性的问题应及时将 `/open_questions/<id>/status` 设为 `"resolved"` 或 `"dropped"` 并填写 `resolution`。
 
 **`agenda_ops` 完整合规示例（符合 `ops.py` 与 `agenda.schema.json`）**：

@@ -45,8 +45,10 @@ def test_skill_that_reads_the_layer_declares_it(name):
     assert LAYER in SKILL_REGISTRY[name].requires
 
 
-def test_layer_survives_its_own_disable():
+def test_layer_survives_its_own_disable(monkeypatch):
     """The switch that takes the layer away is the dependent's, not its own."""
+    # DALTON-HOOK(skills-registry): enable upstream research layer for this contract test
+    monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
     assert resolve_disabled_skills({LAYER}) == frozenset()
 
     registry = build_effective_skill_registry(disabled_skills={LAYER})
@@ -54,7 +56,9 @@ def test_layer_survives_its_own_disable():
     assert "comps-analysis" in registry
 
 
-def test_layer_goes_when_every_dependent_is_off():
+def test_layer_goes_when_every_dependent_is_off(monkeypatch):
+    # DALTON-HOOK(skills-registry): enable upstream research layer for this contract test
+    monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
     disabled = {LAYER, *_dependents()}
     # The three report skills require dalton-bullbear-tracker and not this layer,
     # so the tracker stays enabled while the layer itself still goes.
@@ -64,15 +68,19 @@ def test_layer_goes_when_every_dependent_is_off():
     assert "dalton-bullbear-tracker" in registry
 
 
-def test_disabling_a_dependent_keeps_the_layer():
+def test_disabling_a_dependent_keeps_the_layer(monkeypatch):
+    # DALTON-HOOK(skills-registry): enable upstream research layer for this contract test
+    monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
     registry = build_effective_skill_registry(disabled_skills={"comps-analysis"})
     assert "comps-analysis" not in registry
     assert LAYER in registry
 
 
 @pytest.mark.asyncio
-async def test_sandbox_sync_keeps_the_layer(tmp_path):
+async def test_sandbox_sync_keeps_the_layer(tmp_path, monkeypatch):
     """The sync reads the same rule, so the mandated read finds a file."""
+    # DALTON-HOOK(skills-registry): enable upstream research layer for this contract test
+    monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
     for name in (LAYER, "comps-analysis"):
         (tmp_path / name).mkdir()
         (tmp_path / name / "SKILL.md").write_text("body", encoding="utf-8")
@@ -122,7 +130,8 @@ def _shipped_dalton_dependents() -> list[str]:
 @pytest.mark.parametrize("name", _shipped_dalton_dependents())
 def test_skill_that_reads_dalton_layer_declares_it(name, shipped_skill_md):
     assert DALTON_LAYER in SKILL_REGISTRY[name].requires
-    assert LAYER in SKILL_REGISTRY[name].requires
+    # DALTON-HOOK(skills-registry): Dalton skills depend only on dalton-conventions (self-contained)
+    assert LAYER not in SKILL_REGISTRY[name].requires
     # Verify the mandate line appears within the first 12 lines of the SKILL.md body
     raw = shipped_skill_md(name).read_text(encoding="utf-8")
     parts = raw.split("---", 2)

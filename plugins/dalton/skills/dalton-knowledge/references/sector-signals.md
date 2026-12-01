@@ -2,7 +2,7 @@
 
 Deferred reference for `dalton-knowledge` (moved from the upstream thesis tracker). Read it when framing thesis pillars or the KPIs to track for a name outside a sector you have already covered, and when a KPI moves and you need to know whether it leads or lags the thesis.
 
-Three things per sector: the metrics a pillar can actually rest on, the warning sign that shows up before the reported numbers move, and the way the headline metric flatters the story. The valuation base each sector demands, and the screen traps that come with it, live in `.agents/skills/idea-generation/references/sector-overlays.md`.
+Three things per sector: the metrics a pillar can actually rest on, the warning sign that shows up before the reported numbers move, and the way the headline metric flatters the story. The valuation base each sector demands, and the screen traps that come with it, live in `.agents/skills/dalton-idea-generation/references/sector-overlays.md`.
 
 ## Software and subscription
 
