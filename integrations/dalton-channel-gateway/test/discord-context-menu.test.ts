@@ -359,6 +359,7 @@ describe("Discord message context menu: Modal payload, parsing, and verifyAndFet
       privateThreadMemberStatus?: number;
       sourceMessageStatus?: number;
       sourceIsPrivateThread?: boolean;
+      clickerCommunicationDisabledUntil?: string | null;
     }) =>
       new RequestClient("test-bot-token", {
         fetchImpl: async (rawUrl) => {
@@ -375,7 +376,12 @@ describe("Discord message context menu: Modal payload, parsing, and verifyAndFet
             });
           }
           if (path === `/api/v10/guilds/${GUILD_ID}/members/${CLICKER_ID}`) {
-            return jsonResponse({ roles: [ROLE_ANALYST] });
+            return jsonResponse({
+              roles: [ROLE_ANALYST],
+              ...(opts.clickerCommunicationDisabledUntil !== undefined
+                ? { communication_disabled_until: opts.clickerCommunicationDisabledUntil }
+                : {}),
+            });
           }
           if (path === `/api/v10/guilds/${GUILD_ID}/members/${BOT_USER_ID}`) {
             return jsonResponse({ roles: ["role_bot"] });
@@ -511,7 +517,43 @@ describe("Discord message context menu: Modal payload, parsing, and verifyAndFet
       expect(deletedRes.retryable).toBe(false);
     }
 
-    // 5) Happy path public_thread -> succeeds with re-read text
+    // 5) Timed-out clicker cannot post public_thread, but can still read history for dm
+    const futureTimeout = new Date(Date.now() + 10 * 60_000).toISOString();
+    const timedOutPublicRes = await verifyAndFetchDiscordContextMenuSource(
+      makeRest({ clickerCommunicationDisabledUntil: futureTimeout }),
+      {
+        clickerPlatformUserId: CLICKER_ID,
+        botUserId: BOT_USER_ID,
+        sourceChatType: "group",
+        sourceGuildId: GUILD_ID,
+        sourceChannelId: TEXT_CH_ID,
+        targetMessageId: TARGET_MSG_ID,
+        deliveryMode: "public_thread",
+        destChannelId: TEXT_CH_ID,
+        lockedChatAddress: `discord:${GUILD_ID}/${TEXT_CH_ID}`,
+      },
+    );
+    expect(timedOutPublicRes).toEqual({
+      ok: false,
+      reason: "clicker_missing_public_thread_permissions",
+      retryable: false,
+    });
+
+    const timedOutDmRes = await verifyAndFetchDiscordContextMenuSource(
+      makeRest({ clickerCommunicationDisabledUntil: futureTimeout }),
+      {
+        clickerPlatformUserId: CLICKER_ID,
+        botUserId: BOT_USER_ID,
+        sourceChatType: "group",
+        sourceGuildId: GUILD_ID,
+        sourceChannelId: TEXT_CH_ID,
+        targetMessageId: TARGET_MSG_ID,
+        deliveryMode: "dm",
+      },
+    );
+    expect(timedOutDmRes.ok).toBe(true);
+
+    // 6) Happy path public_thread -> succeeds with re-read text
     const okRes = await verifyAndFetchDiscordContextMenuSource(makeRest({}), {
       clickerPlatformUserId: CLICKER_ID,
       botUserId: BOT_USER_ID,
@@ -581,6 +623,56 @@ describe("Discord message context menu: Modal payload, parsing, and verifyAndFet
     );
     expect(threadPost?.body).toMatchObject({ type: 11 });
   });
+
+  it("never falls back to posting in parent channel when ctx: public_thread creation fails with 50013", async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const rest = new RequestClient("test-bot-token", {
+      fetchImpl: async (rawUrl, init) => {
+        const path = new URL(rawUrl).pathname;
+        const method = (init?.method ?? "GET").toUpperCase();
+        const body =
+          typeof init?.body === "string" && init.body.length > 0
+            ? JSON.parse(init.body)
+            : undefined;
+        calls.push({ method, path, body });
+
+        if (method === "GET" && path === `/api/v10/channels/${TEXT_CH_ID}`) {
+          return jsonResponse({ id: TEXT_CH_ID, type: 0, guild_id: GUILD_ID });
+        }
+        if (method === "GET" && path === `/api/v10/guilds/${GUILD_ID}/threads/active`) {
+          return jsonResponse({ threads: [], members: [] });
+        }
+        if (method === "POST" && path === `/api/v10/channels/${TEXT_CH_ID}/threads`) {
+          return jsonResponse({ code: 50013, message: "Missing Permissions" }, 403);
+        }
+        return jsonResponse({ message: "Unexpected" }, 404);
+      },
+    });
+
+    await expect(
+      sendMessageDiscord(rest, {
+        targetAddress: `discord:${GUILD_ID}/${TEXT_CH_ID}`,
+        text: "研判正文绝不能泄漏到父频道",
+        replyToMessageId: "ctx:abcdef0123456789abcdef0123456789",
+        threadScopeKey: `chat:${GUILD_ID}/${TEXT_CH_ID}:topic:ctx:abcdef0123456789abcdef0123456789`,
+        newThread: true,
+        deliveryKey: "fallback:run_ctx_50013",
+        botUserId: BOT_USER_ID,
+      }),
+    ).rejects.toMatchObject({
+      outcome: "failed",
+      code: "not_allowed",
+      errorDetail: "discord_code:50013",
+    });
+
+    expect(
+      calls.some(
+        (c) =>
+          c.method === "POST" &&
+          c.path === `/api/v10/channels/${TEXT_CH_ID}/messages`,
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("Discord message context menu: Orchestrator end-to-end (prepare -> Modal -> consume -> verify -> 50007 fallback & I-7 fail)", () => {
@@ -589,26 +681,40 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
       | { ok: true; message: { id: string; channel_id: string; content: string }; text: string; attachments: []; authorName?: string }
       | { ok: false; reason: string; retryable: boolean };
     dmSend50007?: boolean;
+    deliveryMode?: "dm" | "public_thread";
+    publicThreadCreate50013?: boolean;
+    failEphemeralPatch?: boolean;
   }) {
     const callbacks: Array<{ url: string; method: string; body: unknown }> = [];
+    const restCalls: Array<{ method: string; path: string; body?: unknown }> = [];
     const interactionClient = new DiscordInteractionHttpClient({
       fetchImpl: async (input, init) => {
+        const method = (init?.method ?? "POST").toUpperCase();
         const body =
           typeof init?.body === "string" && init.body.length > 0
             ? JSON.parse(init.body)
             : undefined;
         callbacks.push({
           url: String(input),
-          method: (init?.method ?? "POST").toUpperCase(),
+          method,
           body,
         });
+        if (opts.failEphemeralPatch && method === "PATCH") {
+          return jsonResponse({ code: 10015, message: "Unknown Webhook" }, 404);
+        }
         return jsonResponse({}, 200);
       },
     });
 
     const rest = new RequestClient("test-bot-token", {
-      fetchImpl: async (rawUrl) => {
+      fetchImpl: async (rawUrl, init) => {
         const path = new URL(rawUrl).pathname;
+        const method = (init?.method ?? "GET").toUpperCase();
+        const body =
+          typeof init?.body === "string" && init.body.length > 0
+            ? JSON.parse(init.body)
+            : undefined;
+        restCalls.push({ method, path, body });
         if (path === "/api/v10/oauth2/applications/@me") {
           return jsonResponse({ id: APP_ID, name: "DaltonBot" });
         }
@@ -624,6 +730,25 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
           }
           return jsonResponse({ id: "dm_sent_1", channel_id: "dm_ch_clicker" });
         }
+        if (method === "GET" && path === `/api/v10/channels/${TEXT_CH_ID}`) {
+          return jsonResponse({ id: TEXT_CH_ID, type: 0, guild_id: GUILD_ID });
+        }
+        if (method === "GET" && path === `/api/v10/guilds/${GUILD_ID}/threads/active`) {
+          return jsonResponse({ threads: [], members: [] });
+        }
+        if (method === "POST" && path === `/api/v10/channels/${TEXT_CH_ID}/threads`) {
+          if (opts.publicThreadCreate50013) {
+            return jsonResponse({ code: 50013, message: "Missing Permissions" }, 403);
+          }
+          return jsonResponse({
+            id: "thread_pub_1",
+            type: 11,
+            guild_id: GUILD_ID,
+            parent_id: TEXT_CH_ID,
+            owner_id: BOT_USER_ID,
+            name: (body as { name?: string })?.name ?? "研判",
+          });
+        }
         return jsonResponse({ message: "Not Found" }, 404);
       },
     });
@@ -635,6 +760,7 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
       rest,
       interactionHttpClient: interactionClient,
     });
+    vi.spyOn(adapter, "isConnected").mockReturnValue(true);
     const verifySpy = vi
       .spyOn(adapter, "verifyAndFetchContextMenuSource")
       .mockResolvedValue(
@@ -661,30 +787,42 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
         allow_public_thread: true,
         brand_name: "Everflow",
       })),
-      consumeDiscordContextMenuDraft: vi.fn(async () => ({
-        ok: true,
-        linked: true,
-        allowed: true,
-        dalton_user_id: "user_alice",
-        user_tier: "internal",
-        inbound_message_id: "ctx:11223344556677889900aabbccddeeff",
-        request_key: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-        workspace_id: "ws_locked_1",
-        external_thread_id: "discord:dm:444:user:user_alice:gen:1",
-        generation: 1,
-        chat_type: "dm" as const,
-        chat_address: "discord:@me",
-        thread_scope_key: `dm:${CLICKER_ID}`,
-        delivery_mode: "dm" as const,
-        source_chat_type: "group" as const,
-        source_chat_address: `discord:${GUILD_ID}/${TEXT_CH_ID}`,
-        source_guild_id: GUILD_ID,
-        source_channel_id: TEXT_CH_ID,
-        dest_channel_id: null,
-        target_message_id: TARGET_MSG_ID,
-        question: "请评估毛利率风险",
-        brand_name: "Everflow",
-      })),
+      consumeDiscordContextMenuDraft: vi.fn(async () => {
+        const isPublic = opts.deliveryMode === "public_thread";
+        const ctxMsgId = "ctx:11223344556677889900aabbccddeeff";
+        return {
+          ok: true,
+          linked: true,
+          allowed: true,
+          dalton_user_id: "user_alice",
+          user_tier: "internal",
+          inbound_message_id: ctxMsgId,
+          request_key: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+          workspace_id: "ws_locked_1",
+          external_thread_id: isPublic
+            ? `discord:chat:${GUILD_ID}/${TEXT_CH_ID}:topic:${ctxMsgId}:user:user_alice:gen:1`
+            : "discord:dm:444:user:user_alice:gen:1",
+          generation: 1,
+          chat_type: (isPublic ? "group" : "dm") as "group" | "dm",
+          chat_address: isPublic
+            ? `discord:${GUILD_ID}/${TEXT_CH_ID}`
+            : "discord:@me",
+          thread_scope_key: isPublic
+            ? `chat:${GUILD_ID}/${TEXT_CH_ID}:topic:${ctxMsgId}`
+            : `dm:${CLICKER_ID}`,
+          delivery_mode: (isPublic ? "public_thread" : "dm") as
+            | "public_thread"
+            | "dm",
+          source_chat_type: "group" as const,
+          source_chat_address: `discord:${GUILD_ID}/${TEXT_CH_ID}`,
+          source_guild_id: GUILD_ID,
+          source_channel_id: TEXT_CH_ID,
+          dest_channel_id: isPublic ? TEXT_CH_ID : null,
+          target_message_id: TARGET_MSG_ID,
+          question: "请评估毛利率风险",
+          brand_name: "Everflow",
+        };
+      }),
       updateInboundProgress: vi.fn(async (req: Record<string, unknown>) => {
         inboundProgressUpdates.push(req);
         return {
@@ -727,15 +865,20 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
         linked: true,
         identities: { discord: { platform_user_id: CLICKER_ID } },
       })),
-      authorizeAndClaimDelivery: vi.fn(async () => ({
-        claim_status: "claimed",
-        delivery_attempt: 1,
-        resolved_platform: "discord",
-        resolved_target_address: "discord:@me",
-        dm_recipient_platform_user_id: CLICKER_ID,
-        sent_chunks: 0,
-        is_current: true,
-      })),
+      authorizeAndClaimDelivery: vi.fn(async (req: Record<string, unknown>) => {
+        const reqTarget = typeof req.target === "string" ? req.target : "discord:@me";
+        const isDm = reqTarget.toLowerCase() === "discord:@me";
+        return {
+          claim_status: "claimed",
+          delivery_attempt: 1,
+          resolved_platform: "discord",
+          resolved_target_address: reqTarget,
+          dm_recipient_platform_user_id: isDm ? CLICKER_ID : null,
+          root_message_id: isDm ? null : "ctx:11223344556677889900aabbccddeeff",
+          sent_chunks: 0,
+          is_current: true,
+        };
+      }),
       registerAndResolveInbound: vi.fn(async (req: Record<string, unknown>) => ({
         existing_status: "pending",
         linked: true,
@@ -820,7 +963,7 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
       webBaseUrl: "https://app.everflow.ai",
     });
 
-    return { adapter, backend, orchestrator, callbacks, verifySpy, inboundProgressUpdates };
+    return { adapter, backend, orchestrator, callbacks, restCalls, verifySpy, inboundProgressUpdates };
   }
 
   it("opens Modal before defer on data.type=3, then on MODAL_SUBMIT hits DM 50007 and updates ephemeral reply with web deep link", async () => {
@@ -950,5 +1093,103 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
         fallback_pending: false,
       }),
     );
+  });
+
+  it("does not leak body to parent channel on public_thread 50013 and prompts clicker privately with web deep link (falling back to DM if ephemeral patch fails)", async () => {
+    // Case 1: active ephemeral responder receives the notice
+    const h1 = buildOrchestratorHarness({
+      deliveryMode: "public_thread",
+      publicThreadCreate50013: true,
+    });
+    await h1.adapter.handleDispatch("INTERACTION_CREATE", {
+      id: "inter_modal_pub_50013",
+      application_id: APP_ID,
+      type: 5,
+      token: "tok_modal_pub_50013",
+      guild_id: GUILD_ID,
+      channel_id: TEXT_CH_ID,
+      channel: { id: TEXT_CH_ID, type: 0, guild_id: GUILD_ID },
+      member: { user: { id: CLICKER_ID, username: "alice" } },
+      data: {
+        custom_id: "dlt:ctx:draft_nonce_e2e",
+        components: [
+          {
+            type: DISCORD_COMPONENT_TYPE_LABEL,
+            component: {
+              type: DISCORD_COMPONENT_TYPE_STRING_SELECT,
+              custom_id: "delivery_mode",
+              values: ["public_thread"],
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      h1.restCalls.some(
+        (c) =>
+          c.method === "POST" &&
+          c.path === `/api/v10/channels/${TEXT_CH_ID}/messages`,
+      ),
+    ).toBe(false);
+    expect(h1.inboundProgressUpdates).toContainEqual(
+      expect.objectContaining({
+        platform: "discord",
+        message_id: "ctx:11223344556677889900aabbccddeeff",
+        status: "completed",
+        fallback_pending: true,
+      }),
+    );
+    const patchEdits = h1.callbacks.filter((c) => c.method === "PATCH");
+    expect(
+      patchEdits.some((e) => {
+        const content = (e.body as { content?: string }).content ?? "";
+        return (
+          content.includes("无法在该频道新建子区，请到网页查看") &&
+          content.includes("https://app.everflow.ai/chat/t/tid_ctx_50007")
+        );
+      }),
+    ).toBe(true);
+
+    // Case 2: ephemeral reply fails -> falls back to clicker DM with web deep link, still never posts to parent channel
+    const h2 = buildOrchestratorHarness({
+      deliveryMode: "public_thread",
+      publicThreadCreate50013: true,
+      failEphemeralPatch: true,
+    });
+    await h2.adapter.handleDispatch("INTERACTION_CREATE", {
+      id: "inter_modal_pub_50013_dm",
+      application_id: APP_ID,
+      type: 5,
+      token: "tok_modal_pub_50013_dm",
+      guild_id: GUILD_ID,
+      channel_id: TEXT_CH_ID,
+      channel: { id: TEXT_CH_ID, type: 0, guild_id: GUILD_ID },
+      member: { user: { id: CLICKER_ID, username: "alice" } },
+      data: {
+        custom_id: "dlt:ctx:draft_nonce_e2e",
+        components: [],
+      },
+    });
+    expect(
+      h2.restCalls.some(
+        (c) =>
+          c.method === "POST" &&
+          c.path === `/api/v10/channels/${TEXT_CH_ID}/messages`,
+      ),
+    ).toBe(false);
+    const dmPosts = h2.restCalls.filter(
+      (c) =>
+        c.method === "POST" &&
+        c.path === "/api/v10/channels/dm_ch_clicker/messages",
+    );
+    expect(
+      dmPosts.some((p) => {
+        const content = (p.body as { content?: string })?.content ?? "";
+        return (
+          content.includes("无法在该频道新建子区，请到网页查看") &&
+          content.includes("https://app.everflow.ai/chat/t/tid_ctx_50007")
+        );
+      }),
+    ).toBe(true);
   });
 });

@@ -12191,6 +12191,64 @@ export class ChannelGatewayOrchestrator {
             return true;
           }
         }
+        const isDiscordContextPublicThreadCreateFailure =
+          params.platform === "discord" &&
+          (Boolean(params.inboundMessageId?.startsWith("ctx:")) ||
+            Boolean(
+              params.threadScopeKey &&
+                /:topic:ctx:/.test(params.threadScopeKey),
+            )) &&
+          params.targetAddress.trim().toLowerCase() !== "discord:@me" &&
+          deliveryRes.status === "failed" &&
+          (deliveryRes.error_detail === "discord_code:50013" ||
+            deliveryRes.error_detail === "discord_code:160006" ||
+            deliveryRes.error_detail === "discord_code:160007" ||
+            deliveryRes.error_detail === "discord_code:50001" ||
+            /discord thread creation failed/i.test(deliveryRes.message ?? ""));
+        if (isDiscordContextPublicThreadCreateFailure) {
+          const deepLink = this.buildPublicThreadDeepLink(params.threadId);
+          const threadFailNotice = deepLink
+            ? `无法在该频道新建子区，请到网页查看：${deepLink}`
+            : "无法在该频道新建子区，请到网页查看。";
+          let notifiedPrivately = false;
+          const ctxEntry = params.inboundMessageId
+            ? this.contextMenuResponders.get(params.inboundMessageId)
+            : undefined;
+          if (ctxEntry && !ctxEntry.responder.isExpired()) {
+            try {
+              const replyRes =
+                await ctxEntry.responder.sendPrivateReply(threadFailNotice);
+              notifiedPrivately = replyRes.outcome === "sent";
+            } catch {
+              notifiedPrivately = false;
+            }
+          }
+          if (!notifiedPrivately) {
+            try {
+              await this.deliveryService.executeDelivery({
+                deliveryKey: `notice:ctx_thread_fail:${params.partialNoticeKeyId}`,
+                kind: "notice",
+                userId: params.userId,
+                threadId: params.threadId,
+                runId: params.runId,
+                platform: "discord",
+                target: "discord:@me",
+                inboundMessageId: params.inboundMessageId ?? null,
+                text: threadFailNotice,
+                replyToMessageId: null,
+                threadScopeKey: null,
+                sourceScopeKey:
+                  params.sourceScopeKey ?? params.threadScopeKey ?? null,
+                sourceGeneration: params.sourceGeneration ?? null,
+                activityOrigin: "none",
+              });
+            } catch (err) {
+              if (isStaleGatewayEpochError(err)) {
+                throw err;
+              }
+            }
+          }
+        }
         return false;
       }
       if (deliveryRes.status === "partial") {

@@ -41,6 +41,21 @@ export interface ComputeDiscordChannelPermissionsParams {
   readonly userId: string;
   readonly memberRoleIds: readonly string[];
   readonly channelOverwrites?: readonly DiscordPermissionOverwriteLike[];
+  /** Guild member ISO8601 `communication_disabled_until` timestamp, if currently timed out. */
+  readonly communicationDisabledUntil?: string | null;
+  /** Optional reference clock in ms (defaults to `Date.now()`) for timeout evaluation. */
+  readonly nowMs?: number;
+}
+
+export function isDiscordMemberTimedOut(
+  communicationDisabledUntil?: string | null,
+  nowMs: number = Date.now(),
+): boolean {
+  if (typeof communicationDisabledUntil !== "string") return false;
+  const trimmed = communicationDisabledUntil.trim();
+  if (!trimmed) return false;
+  const untilMs = Date.parse(trimmed);
+  return Number.isFinite(untilMs) && untilMs > nowMs;
 }
 
 export function parseDiscordPermissionBits(raw: unknown): bigint {
@@ -147,6 +162,14 @@ export function computeDiscordChannelPermissions(
 
   if ((permissions & DISCORD_PERM.VIEW_CHANNEL) === 0n) {
     return 0n;
+  }
+
+  if (
+    isDiscordMemberTimedOut(params.communicationDisabledUntil, params.nowMs)
+  ) {
+    // Discord timeout rule: non-owner / non-administrator timed-out members keep only
+    // VIEW_CHANNEL and READ_MESSAGE_HISTORY from their effective channel permissions.
+    permissions &= DISCORD_PERM.VIEW_CHANNEL | DISCORD_PERM.READ_MESSAGE_HISTORY;
   }
 
   return permissions;

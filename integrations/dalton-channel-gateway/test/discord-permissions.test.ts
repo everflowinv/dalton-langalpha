@@ -191,6 +191,85 @@ describe("Discord BigInt permission computation (permissions.ts)", () => {
     expect(adminPerms).toBe(DISCORD_ALL_PERMISSIONS);
   });
 
+  it("restricts timed-out members (communication_disabled_until) to VIEW_CHANNEL and READ_MESSAGE_HISTORY except owner and ADMINISTRATOR", () => {
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+    const activeTimeout = "2026-12-01T12:30:00.000Z";
+    const expiredTimeout = "2026-12-01T11:30:00.000Z";
+    const fullBits =
+      DISCORD_PERM.VIEW_CHANNEL |
+      DISCORD_PERM.READ_MESSAGE_HISTORY |
+      DISCORD_PERM.SEND_MESSAGES |
+      DISCORD_PERM.MANAGE_THREADS |
+      DISCORD_PERM.CREATE_PUBLIC_THREADS |
+      DISCORD_PERM.SEND_MESSAGES_IN_THREADS;
+
+    const timedOutPerms = computeDiscordChannelPermissions({
+      guildId: GUILD_ID,
+      guildOwnerId: OWNER_ID,
+      guildRoles: [
+        { id: GUILD_ID, permissions: "0" },
+        { id: ROLE_ANALYST, permissions: fullBits.toString() },
+      ],
+      userId: USER_ID,
+      memberRoleIds: [ROLE_ANALYST],
+      communicationDisabledUntil: activeTimeout,
+      nowMs,
+    });
+    expect(timedOutPerms).toBe(
+      DISCORD_PERM.VIEW_CHANNEL | DISCORD_PERM.READ_MESSAGE_HISTORY,
+    );
+    expect(canReadDiscordChannelHistory(timedOutPerms)).toBe(true);
+    expect(canCreateAndPostPublicThread(timedOutPerms)).toBe(false);
+    expect(
+      canAccessPrivateThreadWithoutMembership({
+        guildOwnerId: OWNER_ID,
+        userId: USER_ID,
+        effectiveParentPermissions: timedOutPerms,
+      }),
+    ).toBe(false);
+
+    // Expired timeout restores full permissions
+    const expiredPerms = computeDiscordChannelPermissions({
+      guildId: GUILD_ID,
+      guildOwnerId: OWNER_ID,
+      guildRoles: [
+        { id: GUILD_ID, permissions: "0" },
+        { id: ROLE_ANALYST, permissions: fullBits.toString() },
+      ],
+      userId: USER_ID,
+      memberRoleIds: [ROLE_ANALYST],
+      communicationDisabledUntil: expiredTimeout,
+      nowMs,
+    });
+    expect(canCreateAndPostPublicThread(expiredPerms)).toBe(true);
+
+    // Owner and ADMINISTRATOR remain exempt even if communication_disabled_until is set
+    const ownerTimedOut = computeDiscordChannelPermissions({
+      guildId: GUILD_ID,
+      guildOwnerId: OWNER_ID,
+      guildRoles: [{ id: GUILD_ID, permissions: "0" }],
+      userId: OWNER_ID,
+      memberRoleIds: [],
+      communicationDisabledUntil: activeTimeout,
+      nowMs,
+    });
+    expect(ownerTimedOut).toBe(DISCORD_ALL_PERMISSIONS);
+
+    const adminTimedOut = computeDiscordChannelPermissions({
+      guildId: GUILD_ID,
+      guildOwnerId: OWNER_ID,
+      guildRoles: [
+        { id: GUILD_ID, permissions: "0" },
+        { id: ROLE_ADMIN, permissions: DISCORD_PERM.ADMINISTRATOR.toString() },
+      ],
+      userId: USER_ID,
+      memberRoleIds: [ROLE_ADMIN],
+      communicationDisabledUntil: activeTimeout,
+      nowMs,
+    });
+    expect(adminTimedOut).toBe(DISCORD_ALL_PERMISSIONS);
+  });
+
   it("preserves permission_overwrites and recipients in getDiscordChannel", async () => {
     const rest = new RequestClient("test-bot-token", {
       fetchImpl: async (url) => {

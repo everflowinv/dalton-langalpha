@@ -218,7 +218,8 @@ export async function sendMessageDiscord(
 
   const rawReplyMessageId = params.replyToMessageId?.trim() || null;
   const isSyntheticContextMenuId = Boolean(
-    rawReplyMessageId && rawReplyMessageId.startsWith("ctx:"),
+    (rawReplyMessageId && rawReplyMessageId.startsWith("ctx:")) ||
+      (params.threadScopeKey && /:topic:ctx:/.test(params.threadScopeKey)),
   );
 
   if (
@@ -244,6 +245,11 @@ export async function sendMessageDiscord(
         botUserId: params.botUserId,
       });
     } catch (err) {
+      if (isSyntheticContextMenuId) {
+        // Context-menu public_thread deliveries require thread creation to succeed;
+        // never fall back to posting the body into the parent channel.
+        throw err;
+      }
       const detail = err instanceof ChannelDeliveryError ? err.errorDetail : undefined;
       const codeMatch = detail ? /^discord_code:(\d+)$/.exec(detail) : null;
       const discordCode = codeMatch ? Number.parseInt(codeMatch[1]!, 10) : null;

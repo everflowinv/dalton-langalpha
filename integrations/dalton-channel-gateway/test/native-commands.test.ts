@@ -2480,6 +2480,7 @@ describe("Localization query preservation, PATCH verification, partial-apply out
   });
 
   it("writes default CLI logs to stderr so --json stdout is strictly a single parseable JSON document (both in-process and in a real Node child process)", async () => {
+    let nextDiscordCommandId = 100000000000000001n;
     const srv = await startLocalHttpServer((_req, res, rec) => {
       if (rec.pathname === "/open-apis/auth/v3/tenant_access_token/internal") {
         sendJson(res, 200, {
@@ -2509,9 +2510,8 @@ describe("Localization query preservation, PATCH verification, partial-apply out
       }
       if (rec.method === "POST" && rec.pathname === base) {
         const body = rec.jsonBody as Record<string, unknown>;
-        const idSlug = String(body.name).replace(/\s+/g, "_");
         sendJson(res, 201, {
-          id: `id_${idSlug}`,
+          id: String(nextDiscordCommandId++),
           ...body,
         });
         return;

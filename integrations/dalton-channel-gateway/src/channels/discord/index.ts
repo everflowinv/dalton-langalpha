@@ -264,8 +264,19 @@ export async function verifyAndFetchDiscordContextMenuSource(
         Array.isArray(memberObj.roles)
           ? memberObj.roles.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
           : [];
+      const extractCommunicationDisabledUntil = (memberObj: Record<string, unknown>): string | null =>
+        typeof memberObj.communication_disabled_until === "string" &&
+        memberObj.communication_disabled_until.trim().length > 0
+          ? memberObj.communication_disabled_until.trim()
+          : null;
       const clickerRoles = extractRoleIds(rawClickerMember as Record<string, unknown>);
+      const clickerDisabledUntil = extractCommunicationDisabledUntil(
+        rawClickerMember as Record<string, unknown>,
+      );
       const botRoles = extractRoleIds(rawBotMember as Record<string, unknown>);
+      const botDisabledUntil = extractCommunicationDisabledUntil(
+        rawBotMember as Record<string, unknown>,
+      );
 
       if (sourceChannel.guild_id !== sourceGuildId) {
         return { ok: false, reason: "source_channel_guild_mismatch", retryable: false };
@@ -292,6 +303,7 @@ export async function verifyAndFetchDiscordContextMenuSource(
         userId: clickerId,
         memberRoleIds: clickerRoles,
         channelOverwrites: effectiveSourceOverwrites,
+        communicationDisabledUntil: clickerDisabledUntil,
       });
       const botSourcePerms = computeDiscordChannelPermissions({
         guildId: sourceGuildId,
@@ -300,6 +312,7 @@ export async function verifyAndFetchDiscordContextMenuSource(
         userId: botId,
         memberRoleIds: botRoles,
         channelOverwrites: effectiveSourceOverwrites,
+        communicationDisabledUntil: botDisabledUntil,
       });
 
       if (!canReadDiscordChannelHistory(clickerSourcePerms)) {
@@ -357,6 +370,7 @@ export async function verifyAndFetchDiscordContextMenuSource(
           userId: clickerId,
           memberRoleIds: clickerRoles,
           channelOverwrites: destOverwrites,
+          communicationDisabledUntil: clickerDisabledUntil,
         });
         const botDestPerms = computeDiscordChannelPermissions({
           guildId: sourceGuildId,
@@ -365,6 +379,7 @@ export async function verifyAndFetchDiscordContextMenuSource(
           userId: botId,
           memberRoleIds: botRoles,
           channelOverwrites: destOverwrites,
+          communicationDisabledUntil: botDisabledUntil,
         });
         if (!canCreateAndPostPublicThread(clickerDestPerms)) {
           return { ok: false, reason: "clicker_missing_public_thread_permissions", retryable: false };
