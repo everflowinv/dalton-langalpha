@@ -638,8 +638,8 @@ ALLOWED_HOOKS=(
   "workflow-attach-files"
   "toolless-reviewer"
   "subagent-cross-family-reviewer"
-  # Lane 152: workflow check_draft subagent context propagation, non-blocking
-  # undeclared-variable preflight hints, and compact terminal workflow run summaries.
+  # Lane 152: workflow check_draft subagent context propagation, compile-only
+  # preflight line numbers, and compact terminal workflow run summaries.
   "workflow-check-draft-context"
   "workflow-script-preflight"
   "workflow-run-summary"

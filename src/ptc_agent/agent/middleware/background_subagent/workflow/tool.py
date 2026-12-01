@@ -501,29 +501,11 @@ def create_run_workflow_tool(
             detail = str(error)
             if script_source != "builtin":
                 from src.dalton.workflows.preflight_check import (
-                    _adjust_compile_error_lines,
+                    adjust_compile_error_lines,
                 )
 
-                detail = _adjust_compile_error_lines(detail)
+                detail = adjust_compile_error_lines(detail)
             raise _Refused(f"Invalid workflow script — {detail}") from error
-        # DALTON-HOOK(workflow-script-preflight): non-blocking undeclared-variable
-        # hints for agent-authored (non-builtin) scripts; only QuickJS syntax /
-        # meta compilation above hard-refuses launch.
-        preflight_note: str | None = None
-        if script_source != "builtin":
-            from src.dalton.workflows.preflight_check import (
-                acheck_workflow_script,
-                format_preflight_warnings,
-            )
-
-            try:
-                preflight_warnings = await acheck_workflow_script(
-                    script,
-                    skip_compile=True,
-                )
-                preflight_note = format_preflight_warnings(preflight_warnings)
-            except Exception:
-                logger.debug("Workflow preflight hint scan skipped", exc_info=True)
         # A name-resolved run is announced, framed and carded under meta.name,
         # so a script saved as one name and declaring another runs as the
         # other everywhere — while the REST surface lists it invalid.
@@ -899,8 +881,6 @@ def create_run_workflow_tool(
             workflow=meta.name,
             thread_id=thread_id,
         )
-        launch_notes = [n for n in (company_routing_note, preflight_note) if n]
-        launch_note = "\n\n".join(launch_notes) if launch_notes else None
         return _run_started_reply(
             run_task,
             workflow_name=meta.name,
@@ -910,8 +890,8 @@ def create_run_workflow_tool(
             # DALTON-HOOK(workflow-resume): name the resumed run in the reply.
             resumed_from=resume,
             # DALTON-HOOK(company-routing): the advisory note from the routing
-            # check (and any non-blocking workflow-script-preflight hints).
-            note=launch_note,
+            # check, when the target company has no workspace of its own.
+            note=company_routing_note,
         )
 
     # DALTON-HOOK(workflow-resume): the ``resume`` parameter continues an

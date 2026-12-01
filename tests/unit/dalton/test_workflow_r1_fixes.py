@@ -1,6 +1,6 @@
-"""Unit tests for lane 152 (round 2):
+"""Unit tests for lane 152 (round 3):
 - workflow check_draft suppression (config markers only, no DB fallback)
-- lightweight workflow script preflight (compile-only hard fail, undeclared-variable hints)
+- compile-only workflow script preflight (QuickJS syntax / meta check with script-relative line numbers)
 - compact terminal workflow run summary (.agents/workflow-runs/<thread>/<run_id>.json)
 - audit-cache figure_ids stable keys
 """
@@ -48,7 +48,6 @@ from src.dalton.tools import publish_tools as publish_tools_mod
 from src.dalton.workflows.preflight_check import (
     WorkflowPreflightError,
     check_workflow_script,
-    scan_workflow_script_issues,
 )
 from src.dalton.workflows.run_summary import workflow_run_summary_path
 from src.server.services.persistence import transfer as transfer_mod
@@ -480,7 +479,7 @@ async def test_dispatch_background_subagent_propagates_workflow_context_to_confi
 
 
 # ---------------------------------------------------------------------------
-# Item 2: Workflow script preflight (compile-only hard block + undeclared hints)
+# Item 2: Workflow script preflight (compile-only QuickJS syntax / meta check)
 # ---------------------------------------------------------------------------
 
 
@@ -519,8 +518,8 @@ async def test_preflight_allows_short_circuit_defaults_and_later_declarations() 
         "const laterVal = 42;\n"
         'return { mapped, v0, l0, shortOr, shortAnd, shortNullish, lazy: readLater(), agentType: "skipped", ...new Set(), ok: true };\n'
     )
-    issues = check_workflow_script(script)
-    assert issues == []
+    meta = check_workflow_script(script)
+    assert meta.name == "valid-js-patterns"
 
     # Also verify QuickJS actually executes this valid script cleanly.
     outcome = await run_workflow_script(
@@ -537,58 +536,6 @@ async def test_preflight_allows_short_circuit_defaults_and_later_declarations() 
     assert outcome.result["mapped"] == [{"value": 10, "label": "10"}]
     assert outcome.result["agentType"] == "skipped"
     assert outcome.result["ok"] is True
-
-
-@pytest.mark.asyncio
-async def test_preflight_undeclared_variable_warns_without_blocking(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    script = (
-        'export const meta = { name: "warn-only", description: "hint test" };\n'
-        "const x = UNDECLARED_VAR;\n"
-        "return { x };\n"
-    )
-    # check_workflow_script returns hints without raising.
-    issues = check_workflow_script(script)
-    assert len(issues) == 1
-    assert issues[0].kind == "undeclared_variable"
-    assert issues[0].line == 2
-    assert "UNDECLARED_VAR" in issues[0].message
-
-    # RunWorkflow admits and starts the run, carrying the non-blocking hint in the reply.
-    registry = BackgroundTaskRegistry()
-    dispatcher = _make_autospec_dispatcher(registry)
-    spawned: list[str] = []
-
-    async def _fake_spawn(mw: Any, task: BackgroundTask, runner: Any, **kwargs: Any) -> None:
-        spawned.append(task.task_id)
-
-    monkeypatch.setattr(
-        wf_tool_mod,
-        "spawn_task_writer",
-        create_autospec(wf_tool_mod.spawn_task_writer, side_effect=_fake_spawn),
-    )
-
-    run_wf_tool = wf_tool_mod.create_run_workflow_tool(
-        dispatcher=dispatcher,
-        backend=_MemBackend(),
-        thread_id="thread-preflight-warn",
-        short_thread_id="abcd1234",
-    )
-    reply = await run_wf_tool.ainvoke(
-        {
-            "name": "RunWorkflow",
-            "args": {"script": script},
-            "id": "tc-preflight-warn-1",
-            "type": "tool_call",
-        }
-    )
-
-    text = reply.content if hasattr(reply, "content") else str(reply)
-    assert "Workflow run started" in text
-    assert "Preflight hint (non-blocking):" in text
-    assert "line 2: undeclared variable 'UNDECLARED_VAR'" in text
-    assert len(spawned) == 1
 
 
 @pytest.mark.asyncio
@@ -637,8 +584,8 @@ def test_preflight_all_builtin_workflows_pass() -> None:
     for name in names:
         source = registry.get(name)
         assert source is not None
-        assert check_workflow_script(source) == []
-        assert scan_workflow_script_issues(source) == []
+        meta = check_workflow_script(source)
+        assert meta.name == name
 
 
 # ---------------------------------------------------------------------------
