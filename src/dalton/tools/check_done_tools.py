@@ -1968,7 +1968,7 @@ async def _check_initial_coverage_thesis_underwriting(
     elif db_version != summary_version:
         problems.append(
             f"赔率摘要 {underwriting_path} 第一行记录的版本号（版本 {summary_version}）与数据库里 `thesis` 最新有效版本（版本 {db_version}）不一致；"
-            f"下一步：以数据库最新有效版本（版本 {db_version}）的赔率摘要更新 {underwriting_path}，并确保正文赔率数字与之一致。"
+            f"下一步：以数据库最新有效版本（版本 {db_version}）的赔率摘要更新 {underwriting_path}，并确保正文赔率数字与之一致（`no_view` 时保留首行后缀「；暂不表态，不计算赔率」，只核对版本号）。"
         )
     content = row.get("content")
     if not isinstance(content, dict):

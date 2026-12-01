@@ -318,7 +318,7 @@ if (missing.length) {
 
 phase('bull/bear 快速版')
 const bb = await agent(
-  `${base} 读 ${R}/ 下全部支线文件与 ${W}/drafts/${D}-background.md，按 .agents/skills/dalton-bullbear/SKILL.md 的快速版方法写成文字版到 ${R}/bullbear-quick.md/* DALTON_CAP:alphaengine|company_wiki|sales_notes|tmtb|funda_ai */（可补充检索/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */内部库/* /DALTON_CAP *//* DALTON_CAP:company_wiki,alphaengine|sales_notes,alphaengine|tmtb,alphaengine|funda_ai,alphaengine */与 /* /DALTON_CAP *//* DALTON_CAP:alphaengine */AlphaEngine/* /DALTON_CAP */）/* /DALTON_CAP */。缺失支线：${
+  `${base} 读 ${R}/ 下全部支线文件与 ${W}/drafts/${D}-background.md，按 .agents/skills/dalton-bullbear/SKILL.md 的快速版方法写成文字版到 ${R}/bullbear-quick.md（机制或估值区间无法识别时按 `no_view` 处理：不编价格带与胜率，写明缺口）/* DALTON_CAP:alphaengine|company_wiki|sales_notes|tmtb|funda_ai */（可补充检索/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */内部库/* /DALTON_CAP *//* DALTON_CAP:company_wiki,alphaengine|sales_notes,alphaengine|tmtb,alphaengine|funda_ai,alphaengine */与 /* /DALTON_CAP *//* DALTON_CAP:alphaengine */AlphaEngine/* /DALTON_CAP */）/* /DALTON_CAP */。缺失支线：${
     missing.join(',') || '无'
   }。`,
   { agentType: 'general-purpose', label: 'bull/bear 快速版', phase: 'bull/bear 快速版', schema: OUT }
@@ -612,7 +612,7 @@ if (draftOk && reviewPassed && lang2Sha === null) {
       const mismatchReason = !uwFinal.ok
         ? `赔率摘要状态异常（${uwFinal.reason}）`
         : `最终稿记录的 underwriting_version（版本 ${finalDraftVersion}）与 ${R}/underwriting-summary.md 首行版本号（版本 ${uwFinal.version}）不一致`
-      const syncInstruction = `终稿审稿前赔率版本核对未通过（${mismatchReason}）：请主智能体确认 ${R}/underwriting-summary.md 第一行固定写 \`已保存 thesis 版本 N\`（与数据库 \`thesis\` 最新有效版本一致，首行之后只贴正式保存后的赔率摘要，不要贴试写的返回），然后**由主智能体自己**按摘要里的最新赔率改好 ${draftPath}（及 ${R}/questions.md）中的赔率数字——续跑只会重跑声明的文件有变化的子任务，摘要和正文都没变时，续跑会原样复用旧结果、再次停在这里——改完后再用启动时的同一组参数 + \`resume=<.progress.json 里的 run_id>\` 续跑，修订子任务会因正文变化而重跑并记录新的 \`underwriting_version\``
+      const syncInstruction = `终稿审稿前赔率版本核对未通过（${mismatchReason}）：请主智能体确认 ${R}/underwriting-summary.md 第一行固定写 \`已保存 thesis 版本 N\`（\`no_view\` 时保留后缀 \`；暂不表态，不计算赔率\`，只核对版本号、不补赔率；与数据库 \`thesis\` 最新有效版本一致，首行之后只贴正式保存后的赔率摘要，不要贴试写的返回），然后**由主智能体自己**按摘要里的最新赔率改好 ${draftPath}（及 ${R}/questions.md）中的赔率数字——续跑只会重跑声明的文件有变化的子任务，摘要和正文都没变时，续跑会原样复用旧结果、再次停在这里——改完后再用启动时的同一组参数 + \`resume=<.progress.json 里的 run_id>\` 续跑，修订子任务会因正文变化而重跑并记录新的 \`underwriting_version\``
       return {
         ok: false,
         blocked: `待同步正文与赔率摘要版本：${syncInstruction}`,
