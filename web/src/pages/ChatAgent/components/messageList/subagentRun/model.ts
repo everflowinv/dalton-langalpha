@@ -183,12 +183,11 @@ export function describeMember(
   const startMs = ran
     ? telemetry?.startedAtMs ?? (live ? launchedAt(member.toolCallProcess) : undefined)
     : undefined;
-  // DALTON-HOOK(subagent-actual-model): reuse shared model selector; never fall back to admission model on stopped/failed runs.
+  // DALTON-HOOK(subagent-actual-model): reuse shared model selector; a finished
+  // run shows only the model it actually answered with, the admission model
+  // stands in only while the run is live.
   const model = ran
-    ? resolveSubagentModelValue(
-        telemetry?.finalModel,
-        kind === 'stopped' || kind === 'failed' ? undefined : telemetry?.model,
-      )
+    ? resolveSubagentModelValue(telemetry?.finalModel, live ? telemetry?.model : undefined)
     : undefined;
   return {
     id: member.subagentId,
