@@ -221,6 +221,7 @@ export async function sendMessageDiscord(
     (rawReplyMessageId && rawReplyMessageId.startsWith("ctx:")) ||
       (params.threadScopeKey && /:topic:ctx:/.test(params.threadScopeKey)),
   );
+  let createdPublicThread = false;
 
   if (
     params.newThread &&
@@ -248,6 +249,22 @@ export async function sendMessageDiscord(
       if (isSyntheticContextMenuId) {
         // Context-menu public_thread deliveries require thread creation to succeed;
         // never fall back to posting the body into the parent channel.
+        if (
+          err instanceof ChannelDeliveryError &&
+          !/^discord thread creation failed\b/i.test(err.message)
+        ) {
+          throw new ChannelDeliveryError(
+            `Discord thread creation failed: ${err.message}`,
+            {
+              outcome: err.outcome,
+              code: err.code,
+              retryAfterMs: err.retryAfterMs,
+              retryable: err.retryable,
+              denyCode: err.denyCode,
+              errorDetail: err.errorDetail,
+            },
+          );
+        }
         throw err;
       }
       const detail = err instanceof ChannelDeliveryError ? err.errorDetail : undefined;
@@ -264,6 +281,7 @@ export async function sendMessageDiscord(
       }
     }
     if (createdThread) {
+      createdPublicThread = true;
       channelId = createdThread.id;
       resolvedExternalTopicId = createdThread.id;
       resolvedAddress = formatDiscordThreadAddress({
@@ -321,7 +339,12 @@ export async function sendMessageDiscord(
   try {
     response = await rest.post(`/channels/${encodeURIComponent(channelId)}/messages`, body);
   } catch (err) {
-    throw classifyDiscordDeliveryError(err, { stage: "send", message: "Discord message send failed" });
+    const sendErrorPrefix =
+      isSyntheticContextMenuId &&
+      (createdPublicThread || Boolean(confirmedAddress) || Boolean(explicitTopicId))
+        ? "Discord thread message send failed"
+        : "Discord message send failed";
+    throw classifyDiscordDeliveryError(err, { stage: "send", message: sendErrorPrefix });
   }
   const messageId =
     response && typeof response === "object" && "id" in response && typeof (response as { id?: unknown }).id === "string"

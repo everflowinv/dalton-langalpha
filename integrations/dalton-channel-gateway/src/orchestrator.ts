@@ -5981,6 +5981,7 @@ export class ChannelGatewayOrchestrator {
       deliverableAcc.getImagesByMessage(),
     );
     const liveToolCallMessageIds = deliverableAcc.getToolCallMessageIds();
+    let skipTargetArtifacts = false;
     if (
       !sawInterrupt &&
       (trimmedAssistant.length > 0 || hasUnresolvedAgentSendImages) &&
@@ -6010,6 +6011,9 @@ export class ChannelGatewayOrchestrator {
         toolCallMessageIds: liveToolCallMessageIds,
         channelFallbackNotice: turnChannelFallbackNotice,
         channelFallbackModel: turnChannelFallbackModel,
+        onPrivateWebLinkFallback: () => {
+          skipTargetArtifacts = true;
+        },
       });
       if (!settledOk) {
         fallbackDeliveryFailed = true;
@@ -6053,6 +6057,7 @@ export class ChannelGatewayOrchestrator {
     if (
       !sawInterrupt &&
       !fallbackDeliveryFailed &&
+      !skipTargetArtifacts &&
       !prog.has_in_flight_or_unknown_current_text &&
       currentRunId &&
       runEndDeliverables.length > 0 &&
@@ -6082,6 +6087,7 @@ export class ChannelGatewayOrchestrator {
     if (
       !sawInterrupt &&
       !fallbackDeliveryFailed &&
+      !skipTargetArtifacts &&
       !prog.has_in_flight_or_unknown_current_text &&
       currentRunId &&
       (collectedCharts.size > 0 ||
@@ -6108,12 +6114,13 @@ export class ChannelGatewayOrchestrator {
 
     // Preserve `fallback_pending: true` if an `/agent/send` to current conversation is still `in_flight` or `unknown`,
     // or if `executeDelivery` returned an explicit failure status!
-    const keepFallbackPending =
+    const keepFallbackPending = Boolean(
       interruptDeliveryFailed ||
-      (!sawInterrupt &&
-        (fallbackDeliveryFailed ||
-          (prog.sent_to_current_count === 0 &&
-            prog.has_in_flight_or_unknown_current_text)));
+        (!sawInterrupt &&
+          (fallbackDeliveryFailed ||
+            (prog.sent_to_current_count === 0 &&
+              prog.has_in_flight_or_unknown_current_text))),
+    );
 
     if (!params.deferFinalCompletion) {
       await this.backend.updateInboundProgress({
@@ -7943,6 +7950,7 @@ export class ChannelGatewayOrchestrator {
       !prog.has_in_flight_or_unknown_current_text;
 
     let fallbackTextDeliveryFailed = false;
+    let skipReplayTargetArtifacts = false;
     if (canSettleFallback) {
       const settledOk = await this.settleTurnFallbackAndPartialNotice({
         fallbackDeliveryKey,
@@ -7968,6 +7976,9 @@ export class ChannelGatewayOrchestrator {
         channelFallbackNotice: replayChannelFallbackNotice,
         channelFallbackModel: replayChannelFallbackModel,
         channelFallbackTurnKey: replayChannelFallbackTurnKey,
+        onPrivateWebLinkFallback: () => {
+          skipReplayTargetArtifacts = true;
+        },
       });
       if (!settledOk) {
         fallbackTextDeliveryFailed = true;
@@ -7976,6 +7987,7 @@ export class ChannelGatewayOrchestrator {
 
     if (
       !fallbackTextDeliveryFailed &&
+      !skipReplayTargetArtifacts &&
       !tipInterruptDeliveryFailed &&
       !prog.has_in_flight_or_unknown_current_text &&
       resolvedRunId &&
@@ -8009,6 +8021,7 @@ export class ChannelGatewayOrchestrator {
 
     if (
       !fallbackTextDeliveryFailed &&
+      !skipReplayTargetArtifacts &&
       !tipInterruptDeliveryFailed &&
       !prog.has_in_flight_or_unknown_current_text &&
       resolvedRunId
@@ -9690,6 +9703,7 @@ export class ChannelGatewayOrchestrator {
             deliverableAcc.getImagesByMessage(),
           );
           const bgToolCallMessageIds = deliverableAcc.getToolCallMessageIds();
+          let skipBgTargetArtifacts = false;
           if (
             !sawStreamErrorOrGap &&
             (trimmed.length > 0 || bgHasUnresolvedAgentSendImages) &&
@@ -9716,6 +9730,9 @@ export class ChannelGatewayOrchestrator {
               toolCallMessageIds: bgToolCallMessageIds,
               channelFallbackNotice: bgChannelFallbackNotice,
               channelFallbackModel: bgChannelFallbackModel,
+              onPrivateWebLinkFallback: () => {
+                skipBgTargetArtifacts = true;
+              },
             });
             if (settledOk) {
               handle.pendingReplayFallbacks?.delete(runId);
@@ -9742,6 +9759,7 @@ export class ChannelGatewayOrchestrator {
           }
           if (
             !keepFallbackPending &&
+            !skipBgTargetArtifacts &&
             !sawStreamErrorOrGap &&
             !prog.has_in_flight_or_unknown_current_text &&
             runEndDeliverables.length > 0 &&
@@ -9786,6 +9804,7 @@ export class ChannelGatewayOrchestrator {
           }
           if (
             !keepFallbackPending &&
+            !skipBgTargetArtifacts &&
             !sawStreamErrorOrGap &&
             !prog.has_in_flight_or_unknown_current_text &&
             (collectedCharts.size > 0 ||
@@ -12027,6 +12046,7 @@ export class ChannelGatewayOrchestrator {
     channelFallbackNotice?: string | null;
     channelFallbackModel?: string | null;
     channelFallbackTurnKey?: string | null;
+    onPrivateWebLinkFallback?: () => void;
   }): Promise<boolean> {
     let needsPartialNotice = false;
     const deliverAgentSendImageCorrections = async (): Promise<boolean> => {
@@ -12187,11 +12207,15 @@ export class ChannelGatewayOrchestrator {
             const fallbackNotice = deepLink
               ? `已生成研判结果，但你的 Discord 隐私设置关闭了服务器成员私信（50007），无法私聊投递，请前往网页端查看：${deepLink}`
               : "已生成研判结果，但你的 Discord 隐私设置关闭了服务器成员私信（50007），无法私聊投递，请前往网页工作区查看。";
-            await ctxEntry.responder.sendPrivateReply(fallbackNotice);
-            return true;
+            const replyRes =
+              await ctxEntry.responder.sendPrivateReply(fallbackNotice);
+            if (replyRes.outcome === "sent") {
+              params.onPrivateWebLinkFallback?.();
+              return true;
+            }
           }
         }
-        const isDiscordContextPublicThreadCreateFailure =
+        const isDiscordContextPublicThread =
           params.platform === "discord" &&
           (Boolean(params.inboundMessageId?.startsWith("ctx:")) ||
             Boolean(
@@ -12199,17 +12223,26 @@ export class ChannelGatewayOrchestrator {
                 /:topic:ctx:/.test(params.threadScopeKey),
             )) &&
           params.targetAddress.trim().toLowerCase() !== "discord:@me" &&
-          deliveryRes.status === "failed" &&
-          (deliveryRes.error_detail === "discord_code:50013" ||
-            deliveryRes.error_detail === "discord_code:160006" ||
-            deliveryRes.error_detail === "discord_code:160007" ||
-            deliveryRes.error_detail === "discord_code:50001" ||
-            /discord thread creation failed/i.test(deliveryRes.message ?? ""));
-        if (isDiscordContextPublicThreadCreateFailure) {
+          deliveryRes.status === "failed";
+        const isDiscordContextPublicThreadCreateFailure =
+          isDiscordContextPublicThread &&
+          /^discord thread creation failed\b/i.test(deliveryRes.message ?? "");
+        const isDiscordContextPublicThreadSendFailure =
+          isDiscordContextPublicThread &&
+          /^discord thread message send failed\b/i.test(
+            deliveryRes.message ?? "",
+          );
+        if (
+          isDiscordContextPublicThreadCreateFailure ||
+          isDiscordContextPublicThreadSendFailure
+        ) {
           const deepLink = this.buildPublicThreadDeepLink(params.threadId);
+          const failurePrefix = isDiscordContextPublicThreadCreateFailure
+            ? "无法在该频道新建子区，请到网页查看"
+            : "无法在新建的子区发送消息，请到网页查看";
           const threadFailNotice = deepLink
-            ? `无法在该频道新建子区，请到网页查看：${deepLink}`
-            : "无法在该频道新建子区，请到网页查看。";
+            ? `${failurePrefix}：${deepLink}`
+            : `${failurePrefix}。`;
           let notifiedPrivately = false;
           const ctxEntry = params.inboundMessageId
             ? this.contextMenuResponders.get(params.inboundMessageId)
@@ -12225,7 +12258,7 @@ export class ChannelGatewayOrchestrator {
           }
           if (!notifiedPrivately) {
             try {
-              await this.deliveryService.executeDelivery({
+              const dmNoticeRes = await this.deliveryService.executeDelivery({
                 deliveryKey: `notice:ctx_thread_fail:${params.partialNoticeKeyId}`,
                 kind: "notice",
                 userId: params.userId,
@@ -12242,11 +12275,18 @@ export class ChannelGatewayOrchestrator {
                 sourceGeneration: params.sourceGeneration ?? null,
                 activityOrigin: "none",
               });
+              notifiedPrivately =
+                dmNoticeRes.status === "sent" ||
+                dmNoticeRes.status === "partial";
             } catch (err) {
               if (isStaleGatewayEpochError(err)) {
                 throw err;
               }
             }
+          }
+          if (notifiedPrivately) {
+            params.onPrivateWebLinkFallback?.();
+            return true;
           }
         }
         return false;

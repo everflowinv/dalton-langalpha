@@ -683,6 +683,7 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
     dmSend50007?: boolean;
     deliveryMode?: "dm" | "public_thread";
     publicThreadCreate50013?: boolean;
+    publicThreadMessageSend50013?: boolean;
     failEphemeralPatch?: boolean;
   }) {
     const callbacks: Array<{ url: string; method: string; body: unknown }> = [];
@@ -748,6 +749,12 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
             owner_id: BOT_USER_ID,
             name: (body as { name?: string })?.name ?? "研判",
           });
+        }
+        if (method === "POST" && path === "/api/v10/channels/thread_pub_1/messages") {
+          if (opts.publicThreadMessageSend50013) {
+            return jsonResponse({ code: 50013, message: "Missing Permissions" }, 403);
+          }
+          return jsonResponse({ id: "thread_msg_1", channel_id: "thread_pub_1" });
         }
         return jsonResponse({ message: "Not Found" }, 404);
       },
@@ -946,7 +953,20 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
         automation_runs: [],
         deliveries: [],
       })),
-      updateDeliveryProgress: vi.fn(async () => ({ ok: true })),
+      updateDeliveryProgress: vi.fn(async (req: Record<string, unknown>) => ({
+        ok: true,
+        ...(typeof req.confirmed_thread_address === "string"
+          ? {
+              confirmed_thread_address: req.confirmed_thread_address,
+              discord_body_phase:
+                typeof req.discord_body_phase === "string"
+                  ? req.discord_body_phase
+                  : "before_body",
+            }
+          : typeof req.discord_body_phase === "string"
+            ? { discord_body_phase: req.discord_body_phase }
+            : {}),
+      })),
     } as unknown as BackendClient;
 
     const adapters = new Map([["discord" as const, adapter]]);
@@ -1095,8 +1115,9 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
     );
   });
 
-  it("does not leak body to parent channel on public_thread 50013 and prompts clicker privately with web deep link (falling back to DM if ephemeral patch fails)", async () => {
-    // Case 1: active ephemeral responder receives the notice
+  it("settles inbound (fallback_pending=false) without restart re-delivery when public_thread fails and private web link is sent, and distinguishes thread creation vs thread message send failures", async () => {
+    // Case 1: thread creation fails (50013) -> active ephemeral responder receives create-failure notice,
+    // inbound settles with fallback_pending=false, and restart recovery does not retry public delivery.
     const h1 = buildOrchestratorHarness({
       deliveryMode: "public_thread",
       publicThreadCreate50013: true,
@@ -1131,14 +1152,13 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
           c.path === `/api/v10/channels/${TEXT_CH_ID}/messages`,
       ),
     ).toBe(false);
-    expect(h1.inboundProgressUpdates).toContainEqual(
-      expect.objectContaining({
-        platform: "discord",
-        message_id: "ctx:11223344556677889900aabbccddeeff",
-        status: "completed",
-        fallback_pending: true,
-      }),
-    );
+    const finalInboundUpdate1 = h1.inboundProgressUpdates.at(-1);
+    expect(finalInboundUpdate1).toMatchObject({
+      platform: "discord",
+      message_id: "ctx:11223344556677889900aabbccddeeff",
+      status: "completed",
+      fallback_pending: false,
+    });
     const patchEdits = h1.callbacks.filter((c) => c.method === "PATCH");
     expect(
       patchEdits.some((e) => {
@@ -1150,7 +1170,53 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
       }),
     ).toBe(true);
 
-    // Case 2: ephemeral reply fails -> falls back to clicker DM with web deep link, still never posts to parent channel
+    // Simulate restart recovery seeing the persisted settled row (completed, fallback_pending=false):
+    // must NOT attempt any further delivery to the public channel.
+    h1.restCalls.length = 0;
+    (h1.backend.authorizeAndClaimDelivery as ReturnType<typeof vi.fn>).mockClear();
+    (h1.backend.recoverState as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      inbound_events: [
+        {
+          platform: "discord",
+          message_id: "ctx:11223344556677889900aabbccddeeff",
+          platform_user_id: CLICKER_ID,
+          dalton_user_id: "user_alice",
+          chat_type: "group",
+          chat_address: `discord:${GUILD_ID}/${TEXT_CH_ID}`,
+          thread_scope_key: `chat:${GUILD_ID}/${TEXT_CH_ID}:topic:ctx:11223344556677889900aabbccddeeff`,
+          request_key: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+          retry_request_key: null,
+          resubmitted_request_key: null,
+          steered_into_run_id: null,
+          thread_id: "tid_ctx_50007",
+          run_id: "rid_ctx_50007",
+          turn_index: 1,
+          workspace_id: "ws_locked_1",
+          external_thread_id: `discord:chat:${GUILD_ID}/${TEXT_CH_ID}:topic:ctx:11223344556677889900aabbccddeeff:user:user_alice:gen:1`,
+          generation: 1,
+          status: finalInboundUpdate1!.status,
+          fallback_pending: finalInboundUpdate1!.fallback_pending,
+          sent_to_current_count: 0,
+          uploaded_attachments: [],
+          raw_payload: {
+            kind: "discord_context_menu",
+            platform_user_id: CLICKER_ID,
+            delivery_mode: "public_thread",
+          },
+          pending_interrupt: null,
+        },
+      ],
+      thread_watches: [],
+      background_runs: [],
+      automation_runs: [],
+      deliveries: [],
+    });
+    await h1.orchestrator.startStartupRecoveryInBackground();
+    expect(h1.backend.authorizeAndClaimDelivery).not.toHaveBeenCalled();
+    expect(h1.restCalls).toHaveLength(0);
+
+    // Case 2: ephemeral reply fails -> falls back to clicker DM with web deep link,
+    // settles inbound with fallback_pending=false, and never posts to parent channel.
     const h2 = buildOrchestratorHarness({
       deliveryMode: "public_thread",
       publicThreadCreate50013: true,
@@ -1177,6 +1243,12 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
           c.path === `/api/v10/channels/${TEXT_CH_ID}/messages`,
       ),
     ).toBe(false);
+    expect(h2.inboundProgressUpdates.at(-1)).toMatchObject({
+      platform: "discord",
+      message_id: "ctx:11223344556677889900aabbccddeeff",
+      status: "completed",
+      fallback_pending: false,
+    });
     const dmPosts = h2.restCalls.filter(
       (c) =>
         c.method === "POST" &&
@@ -1188,6 +1260,65 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
         return (
           content.includes("无法在该频道新建子区，请到网页查看") &&
           content.includes("https://app.everflow.ai/chat/t/tid_ctx_50007")
+        );
+      }),
+    ).toBe(true);
+
+    // Case 3: thread creation succeeds, but posting the body into the new thread fails (50013) ->
+    // prompts "无法在新建的子区发送消息，请到网页查看" (NOT "无法在该频道新建子区") and settles inbound.
+    const h3 = buildOrchestratorHarness({
+      deliveryMode: "public_thread",
+      publicThreadMessageSend50013: true,
+    });
+    await h3.adapter.handleDispatch("INTERACTION_CREATE", {
+      id: "inter_modal_pub_send_50013",
+      application_id: APP_ID,
+      type: 5,
+      token: "tok_modal_pub_send_50013",
+      guild_id: GUILD_ID,
+      channel_id: TEXT_CH_ID,
+      channel: { id: TEXT_CH_ID, type: 0, guild_id: GUILD_ID },
+      member: { user: { id: CLICKER_ID, username: "alice" } },
+      data: {
+        custom_id: "dlt:ctx:draft_nonce_e2e",
+        components: [],
+      },
+    });
+    expect(
+      h3.restCalls.some(
+        (c) =>
+          c.method === "POST" &&
+          c.path === `/api/v10/channels/${TEXT_CH_ID}/threads`,
+      ),
+    ).toBe(true);
+    expect(
+      h3.restCalls.some(
+        (c) =>
+          c.method === "POST" &&
+          c.path === "/api/v10/channels/thread_pub_1/messages",
+      ),
+    ).toBe(true);
+    expect(
+      h3.restCalls.some(
+        (c) =>
+          c.method === "POST" &&
+          c.path === `/api/v10/channels/${TEXT_CH_ID}/messages`,
+      ),
+    ).toBe(false);
+    expect(h3.inboundProgressUpdates.at(-1)).toMatchObject({
+      platform: "discord",
+      message_id: "ctx:11223344556677889900aabbccddeeff",
+      status: "completed",
+      fallback_pending: false,
+    });
+    const patchEdits3 = h3.callbacks.filter((c) => c.method === "PATCH");
+    expect(
+      patchEdits3.some((e) => {
+        const content = (e.body as { content?: string }).content ?? "";
+        return (
+          content.includes("无法在新建的子区发送消息，请到网页查看") &&
+          content.includes("https://app.everflow.ai/chat/t/tid_ctx_50007") &&
+          !content.includes("无法在该频道新建子区")
         );
       }),
     ).toBe(true);
