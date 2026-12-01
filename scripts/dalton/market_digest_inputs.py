@@ -3284,25 +3284,26 @@ def _read_shadow_report_sha256(
 
 
 def _record_shadow_execution_verdict(
-    config: PrepareConfig, state_root: Path, *, execution_id: str, verdict: str, **kwargs: Any
+    config: PrepareConfig, *, execution_id: str, verdict: str, **kwargs: Any
 ) -> bool:
-    """Persist the latest shadow verdict keyed by ``execution_id`` in state_root and data_root."""
+    """Persist the single authoritative shadow verdict in ``data_root``."""
     eid = str(execution_id or "").strip()
     fmi = _load_feishu_ingest_module(config) if eid else None
-    if fmi is None:
+    data_root = _research_data_root_for_config(config) if fmi is not None else None
+    if fmi is None or data_root is None:
         return False
-    targets = [state_root / "shadow_verdicts"]
-    data_root = _research_data_root_for_config(config)
-    if data_root is not None:
-        targets.append(fmi.shadow_verdicts_dir(data_root))
-    wrote = 0
-    for vdir in targets:
-        try:
-            fmi.write_shadow_execution_verdict_to_dir(vdir, execution_id=eid, verdict=verdict, **kwargs)
-            wrote += 1
-        except Exception as exc:
-            logger.warning("Failed to persist shadow verdict (dir=%s, err=%s)", vdir, type(exc).__name__)
-    return (wrote == len(targets)) if verdict == "green" else (wrote > 0)
+    try:
+        fmi.write_shadow_execution_verdict(
+            data_root, execution_id=eid, verdict=verdict, **kwargs
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist shadow verdict (dir=%s, err=%s)",
+            fmi.shadow_verdicts_dir(data_root),
+            type(exc).__name__,
+        )
+        return False
 
 
 def _record_shadow_shift_outcome(
@@ -3481,7 +3482,6 @@ def _record_shadow_shift_outcome(
 
     verdict_ok = _record_shadow_execution_verdict(
         config,
-        state_root,
         execution_id=exec_ident,
         verdict=verdict_status,
         ok=shadow_ok,
@@ -4376,7 +4376,6 @@ def run_shadow_compare_inputs(
             existing_rep_date = _find_existing_report_date(canonical)
             if not _record_shadow_execution_verdict(
                 checked,
-                state_root,
                 execution_id=canonical,
                 verdict="running",
                 ok=False,
@@ -4431,7 +4430,6 @@ def run_shadow_compare_inputs(
                     report_overwritten = bool(ok_w)
                 _record_shadow_execution_verdict(
                     checked,
-                    state_root,
                     execution_id=canonical,
                     verdict="rejected",
                     ok=False,
@@ -4606,7 +4604,6 @@ def run_shadow_compare_inputs(
         )
         _record_shadow_execution_verdict(
             checked,
-            state_root,
             execution_id=canonical,
             verdict="unconfirmed",
             ok=False,

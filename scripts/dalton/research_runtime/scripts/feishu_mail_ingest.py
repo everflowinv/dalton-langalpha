@@ -3285,44 +3285,40 @@ def read_shadow_verdict_from_dir(verdict_dir: Path, execution_id: str) -> tuple[
     return (doc, "ok") if isinstance(doc, dict) else (None, "corrupt")
 
 
-def _verify_execution_verdicts(
+def _verify_execution_verdict(
     execution_id: str,
     *,
-    verdict_dirs: Sequence[Path],
+    verdict_dir: Path,
     report_sha256: str,
     min_rules_version: int,
 ) -> list[str]:
-    """Require at least one green verdict matching ``report_sha256`` and zero non-green/corrupt verdicts."""
+    """Verify the single authoritative verdict in ``verdict_dir`` matches ``report_sha256``."""
     eid = str(execution_id or "").strip()
     if not eid:
         return []
     reasons: list[str] = []
     add = lambda r: reasons.append(s) if (s := str(r or "").strip()) and s not in reasons else None
-    found_any = False
-    for vdir in verdict_dirs:
-        vdoc, vstatus = read_shadow_verdict_from_dir(vdir, eid)
-        if vstatus == "missing":
-            continue
-        found_any = True
-        if vstatus != "ok" or vdoc is None:
-            add("shadow_verdict_corrupt")
-            continue
-        if str(vdoc.get("execution_id") or "").strip() != eid:
-            add("shadow_verdict_execution_id_mismatch")
-        rv = vdoc.get("rules_version")
-        if isinstance(rv, bool) or not isinstance(rv, int) or rv < int(min_rules_version):
-            add("shadow_rules_version_outdated")
-        v_verdict = str(vdoc.get("verdict") or "").strip().lower()
-        if v_verdict != "green" or vdoc.get("ok") is not True or vdoc.get("all_green") is not True or vdoc.get("report_written") is not True:
-            add(str(vdoc.get("reason") or "").strip() or f"shadow_verdict_{v_verdict or 'unconfirmed'}")
-            for item in (vdoc.get("all_green_reasons") if isinstance(vdoc.get("all_green_reasons"), list) else ()):
-                add(item)
-        else:
-            v_sha = str(vdoc.get("report_sha256") or "").strip()
-            if not v_sha or not report_sha256 or v_sha != report_sha256:
-                add("shadow_verdict_report_mismatch")
-    if not found_any:
+    vdoc, vstatus = read_shadow_verdict_from_dir(verdict_dir, eid)
+    if vstatus == "missing":
         add("shadow_verdict_missing")
+        return reasons
+    if vstatus != "ok" or vdoc is None:
+        add("shadow_verdict_corrupt")
+        return reasons
+    if str(vdoc.get("execution_id") or "").strip() != eid:
+        add("shadow_verdict_execution_id_mismatch")
+    rv = vdoc.get("rules_version")
+    if isinstance(rv, bool) or not isinstance(rv, int) or rv < int(min_rules_version):
+        add("shadow_rules_version_outdated")
+    v_verdict = str(vdoc.get("verdict") or "").strip().lower()
+    if v_verdict != "green" or vdoc.get("ok") is not True or vdoc.get("all_green") is not True or vdoc.get("report_written") is not True:
+        add(str(vdoc.get("reason") or "").strip() or f"shadow_verdict_{v_verdict or 'unconfirmed'}")
+        for item in (vdoc.get("all_green_reasons") if isinstance(vdoc.get("all_green_reasons"), list) else ()):
+            add(item)
+    else:
+        v_sha = str(vdoc.get("report_sha256") or "").strip()
+        if not v_sha or not report_sha256 or v_sha != report_sha256:
+            add("shadow_verdict_report_mismatch")
     return reasons
 
 
@@ -3336,7 +3332,6 @@ def count_consecutive_green_shadow_shifts(
     holiday_dates: set[str] | frozenset[str] | Sequence[str] | None = None,
     execution_outcomes: Mapping[tuple[str, str], Any] | Sequence[Mapping[str, Any]] | None = None,
     ingest_backend: str | None = None,
-    state_root: Path | None = None,
     min_rules_version: int = SHADOW_COMPARE_RULES_VERSION,
 ) -> dict[str, Any]:
     """Count trailing consecutive finalized all-green shifts in ``shadow_reports/`` (§7.2(3)).
@@ -3348,11 +3343,7 @@ def count_consecutive_green_shadow_shifts(
     produced under ``rules_version >= min_rules_version``.
     """
     rep_dir = mail_ingest_state_dir(data_root) / "shadow_reports"
-    verdict_dirs: list[Path] = [shadow_verdicts_dir(data_root)]
-    if state_root is not None:
-        sr_vdir = Path(state_root) / "shadow_verdicts"
-        if sr_vdir not in verdict_dirs:
-            verdict_dirs.append(sr_vdir)
+    verdict_dir = shadow_verdicts_dir(data_root)
     period_order = {"AM": 0, "PM": 1}
     reports_by_shift: dict[tuple[str, str], list[dict[str, Any]]] = {}
     reports_by_exec_id: dict[str, dict[str, Any]] = {}
@@ -3669,9 +3660,9 @@ def count_consecutive_green_shadow_shifts(
             )
             continue
         doc_eid_for_verdict = str(doc.get("execution_id") or "").strip()
-        verdict_reasons = _verify_execution_verdicts(
+        verdict_reasons = _verify_execution_verdict(
             doc_eid_for_verdict,
-            verdict_dirs=verdict_dirs,
+            verdict_dir=verdict_dir,
             report_sha256=report_sha_by_doc_id.get(id(doc), ""),
             min_rules_version=min_rules_version,
         )

@@ -587,9 +587,8 @@ def test_a6_probe_verifies_latest_verdict_by_execution_id_on_gate_reject_and_wri
         )
     assert res_green["ok"] is True
     assert res_green["shadow_compare"]["all_green"] is True
-    assert fmi.count_consecutive_green_shadow_shifts(
-        tmp_path, required=1, state_root=cfg.state_root
-    )["ready_for_cutover"] is True
+    assert fmi.count_consecutive_green_shadow_shifts(tmp_path, required=1)["ready_for_cutover"] is True
+    assert not (cfg.state_root / "shadow_verdicts").exists()
 
     # --- Case 2: Rerun times out AND fallback report write fails (old green report stays on disk!) ---
     def _timeout_runner(argv: list[str], **_kw: Any) -> Any:
@@ -634,9 +633,7 @@ def test_a6_probe_verifies_latest_verdict_by_execution_id_on_gate_reject_and_wri
     # Old green report file is still physically on disk, yet probe MUST break streak!
     rep_path = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports" / f"shadow_{date_str}_AM_{exec_id}.json"
     assert json.loads(rep_path.read_text(encoding="utf-8"))["all_green"] is True
-    streak_after_wf = fmi.count_consecutive_green_shadow_shifts(
-        tmp_path, required=1, state_root=cfg.state_root
-    )
+    streak_after_wf = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=1)
     assert streak_after_wf["consecutive_green"] == 0
     assert streak_after_wf["ready_for_cutover"] is False
 
@@ -656,9 +653,7 @@ def test_a6_probe_verifies_latest_verdict_by_execution_id_on_gate_reject_and_wri
             mail_bundle={"ingest_backend": "shadow_compare_user_only"},
         )
     assert res_green2["shadow_compare"]["all_green"] is True
-    assert fmi.count_consecutive_green_shadow_shifts(
-        tmp_path, required=1, state_root=cfg.state_root
-    )["ready_for_cutover"] is True
+    assert fmi.count_consecutive_green_shadow_shifts(tmp_path, required=1)["ready_for_cutover"] is True
 
     # Tamper archived digest so entry gate rejects with `snapshot_hash_mismatch`
     archived = cfg.state_root / "batches" / "AM" / date_str / "digest_source.json"
@@ -683,9 +678,7 @@ def test_a6_probe_verifies_latest_verdict_by_execution_id_on_gate_reject_and_wri
         )
     assert res_rej["ok"] is False
     assert res_rej["code"] == "snapshot_hash_mismatch"
-    streak_after_rej = fmi.count_consecutive_green_shadow_shifts(
-        tmp_path, required=1, state_root=cfg.state_root
-    )
+    streak_after_rej = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=1)
     assert streak_after_rej["consecutive_green"] == 0
     assert streak_after_rej["ready_for_cutover"] is False
 
@@ -797,9 +790,7 @@ def test_a6_probe_verifies_latest_verdict_by_execution_id_on_gate_reject_and_wri
             env_builder=lambda *a, **k: {}, mail_bundle={"ingest_backend": "shadow_compare_user_only"},
         )
     assert res_g2["shadow_compare"]["all_green"] is True
-    assert fmi.count_consecutive_green_shadow_shifts(
-        root2, required=1, state_root=cfg2.state_root
-    )["ready_for_cutover"] is True
+    assert fmi.count_consecutive_green_shadow_shifts(root2, required=1)["ready_for_cutover"] is True
 
     # Simulate rerun where start writes "running", then runner crashes AND final verdict write fails!
     orig_record = mdi._record_shadow_execution_verdict
@@ -814,15 +805,13 @@ def test_a6_probe_verifies_latest_verdict_by_execution_id_on_gate_reject_and_wri
     def _crash_runner(argv: list[str], **_kw: Any) -> Any:
         _ = argv
         # Mid-run check: old green verdict is ALREADY invalidated while child is running!
-        mid_streak = fmi.count_consecutive_green_shadow_shifts(
-            root2, required=1, state_root=cfg2.state_root
-        )
+        mid_streak = fmi.count_consecutive_green_shadow_shifts(root2, required=1)
         assert mid_streak["ready_for_cutover"] is False
         raise OSError("simulated child crash")
 
     with (
         patch.object(mdi, "_start_mail_uds_proxy", create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds, s_desc2))),
-        patch.object(mdi, "_record_shadow_execution_verdict", side_effect=_fail_after_start),
+        patch.object(mdi, "_record_shadow_execution_verdict", create_autospec(mdi._record_shadow_execution_verdict, side_effect=_fail_after_start)),
         patch.object(mdi, "_ensure_failed_shadow_report_on_disk", create_autospec(mdi._ensure_failed_shadow_report_on_disk, return_value=(False, "write_fail"))),
     ):
         mdi.run_shadow_compare_inputs(
@@ -830,9 +819,7 @@ def test_a6_probe_verifies_latest_verdict_by_execution_id_on_gate_reject_and_wri
             env_builder=lambda *a, **k: {}, mail_bundle={"ingest_backend": "shadow_compare_user_only"},
         )
     # Old green report is still on disk, final verdict write failed, yet start-invalidation blocks streak!
-    after_crash = fmi.count_consecutive_green_shadow_shifts(
-        root2, required=1, state_root=cfg2.state_root
-    )
+    after_crash = fmi.count_consecutive_green_shadow_shifts(root2, required=1)
     assert after_crash["ready_for_cutover"] is False
     assert after_crash["consecutive_green"] == 0
 
@@ -847,6 +834,168 @@ def test_a6_probe_verifies_latest_verdict_by_execution_id_on_gate_reject_and_wri
     streak_nv = fmi.count_consecutive_green_shadow_shifts(root_no_verdict, required=1)
     assert streak_nv["ready_for_cutover"] is False
     assert "shadow_verdict_missing" in streak_nv["shifts"][-1]["reasons"]
+
+
+def test_a6_single_authoritative_verdict_no_dual_write_false_green(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A6 (r3):
+    - Host and probe share ONE authoritative verdict file under `data_root/state/mail-ingest/shadow_verdicts`.
+    - No verdict is written under `state_root/shadow_verdicts`; a stray green verdict there cannot
+      fool the probe when the authoritative `data_root` verdict is missing or non-green.
+    - When the final green verdict write to `data_root` fails, host fails closed (`shadow_verdict_write_failed`)
+      AND probe never counts the shift as green (verdict remains `running`).
+    """
+    import hashlib as _hl
+
+    mdi = _load_module("test_mdi_a6_single", SCRIPTS_DIR / "market_digest_inputs.py")
+    fmi = _load_module("test_fmi_a6_single", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    cfg = _make_prepare_config(mdi, tmp_path)
+    now_hkt = datetime(2026, 12, 1, 9, 0, tzinfo=mdi.HKT)
+    date_str = "2026-12-01"
+    exec_id = str(uuid.uuid4())
+
+    def _formal_runner(argv: list[str], **_kw: Any) -> Any:
+        if "market_digest_cli.py" in argv[1]:
+            snap = cfg.digest_output_dir / f"digest_{date_str}_AM.json"
+            snap.write_text(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "status": "emails_fetched",
+                        "date": date_str,
+                        "period": "AM",
+                        "count": 1,
+                        "mail_fetch": _good_cov(1, 1),
+                        "emails": [{"id": "g-a6-s", "from": "a@gs.com", "body": "B", "body_length": 1}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "status": "emails_fetched",
+                        "date": date_str,
+                        "period": "AM",
+                        "count": 1,
+                        "output_file": str(snap),
+                        "mail_fetch": _good_cov(1, 1),
+                    }
+                ),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=96101,
+                still_running=False,
+            )
+        return mdi.ChildResult(
+            returncode=0,
+            stdout=json.dumps({"ok": True, "status": "no_new_docs", "date": date_str, "period": "AM"}),
+            stdout_truncated=False,
+            stderr_byte_count=0,
+            stderr_truncated=False,
+            timed_out=False,
+            pid=96102,
+            still_running=False,
+        )
+
+    assert mdi.prepare_execution_inputs(
+        cfg, "AM", exec_id, now=now_hkt, runner=_formal_runner, env_builder=lambda *a, **k: {}
+    )["ok"] is True
+
+    uds_mod = _load_module("test_uds_a6_single", SCRIPTS_DIR / "feishu_mail_uds_proxy.py")
+    fake_uds = create_autospec(uds_mod.FeishuMailReadOnlyUdsProxy, instance=True)
+    fake_uds.is_revoked = False
+    fake_uds.stop.return_value = None
+    s_desc = json.dumps({"execution_id": exec_id, "ingest_backend": "shadow_compare_user_only"}).encode("utf-8") + b"\n"
+
+    def _green_shadow_runner(argv: list[str], **_kw: Any) -> Any:
+        _ = argv
+        rep = fmi.build_shadow_compare_report(
+            shadow_items=[],
+            prod_items=[],
+            date_str=date_str,
+            period="AM",
+            ingest_backend="shadow_compare_user_only",
+            shadow_coverage=_good_cov(1, 0),
+            prod_coverage=_good_cov(1, 0),
+            shift_succeeded=True,
+            execution_id=exec_id,
+        )
+        fmi.write_shadow_compare_report(tmp_path, rep, shift_succeeded=True)
+        return mdi.ChildResult(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "ok": True,
+                    "shadow_compare": {
+                        "ok": True,
+                        "all_green": True,
+                        "all_green_reasons": [],
+                        "report_written": True,
+                        "failed_reads": 0,
+                        "prod_failed_reads": 0,
+                    },
+                }
+            ),
+            stdout_truncated=False,
+            stderr_byte_count=0,
+            stderr_truncated=False,
+            timed_out=False,
+            pid=96103,
+            still_running=False,
+        )
+
+    # Simulate failure on final green verdict write (start "running" write succeeds, final "green" write fails)
+    orig_write = fmi.write_shadow_execution_verdict
+
+    def _fail_green_write(data_root: Path, **kwargs: Any) -> Path:
+        if kwargs.get("verdict") == "green":
+            raise OSError("disk full on authoritative verdict")
+        return orig_write(data_root, **kwargs)
+
+    with (
+        patch.object(mdi, "_start_mail_uds_proxy", create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds, s_desc))),
+        patch.object(mdi, "_load_feishu_ingest_module", create_autospec(mdi._load_feishu_ingest_module, return_value=fmi)),
+        patch.object(fmi, "write_shadow_execution_verdict", create_autospec(fmi.write_shadow_execution_verdict, side_effect=_fail_green_write)),
+    ):
+        res_fail = mdi.run_shadow_compare_inputs(
+            cfg,
+            "AM",
+            exec_id,
+            now=now_hkt,
+            runner=_green_shadow_runner,
+            env_builder=lambda *a, **k: {},
+            mail_bundle={"ingest_backend": "shadow_compare_user_only"},
+        )
+    assert res_fail["shadow_compare"]["all_green"] is False
+    assert res_fail["shadow_compare"]["reason"] == "shadow_verdict_write_failed"
+    assert not (cfg.state_root / "shadow_verdicts").exists()
+
+    # Even if a stray green verdict is planted under state_root, probe ONLY trusts data_root!
+    rep_path = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports" / f"shadow_{date_str}_AM_{exec_id}.json"
+    fmi.write_shadow_execution_verdict_to_dir(
+        cfg.state_root / "shadow_verdicts",
+        execution_id=exec_id,
+        verdict="green",
+        ok=True,
+        all_green=True,
+        report_written=True,
+        period="AM",
+        date_str=date_str,
+        ingest_backend="shadow_compare_user_only",
+        report_sha256=_hl.sha256(rep_path.read_bytes()).hexdigest(),
+    )
+    streak = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=1)
+    assert streak["ready_for_cutover"] is False
+    assert streak["consecutive_green"] == 0
+    assert "shadow_run_in_progress" in streak["shifts"][-1]["reasons"]
 
 
 @pytest.mark.asyncio
@@ -1142,6 +1291,285 @@ def test_b1_feishu_dedupe_committed_with_batch_id_and_inactive_until_snapshot_pu
     cli._load_committed_prior_snapshot(healed_out, vec_conn, expected_date="2026-12-02", expected_period="AM")
     assert fmi.get_batch_commit(vec_conn, "batch-retry-B")["snapshot_published"] is True
     assert fmi.is_dedupe_batch_published(vec_conn, "batch-retry-B") is True
+    vec_conn.close()
+
+
+def test_b1_cross_slot_backfill_prevents_gmail_duplicate_after_replace_before_mark(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1 (r3, Codex high 2):
+    If a prior shift (e.g. 2026-12-01 AM) crashes AFTER `os.replace` writes its formal snapshot
+    and BEFORE `mark_batch_snapshot_published` (candidate is already gone), the NEXT shift
+    (2026-12-01 PM or next day) switching to mixed mode MUST backfill `snapshot_published=1`
+    from that prior formal snapshot before Gmail dedupe so the email is NOT re-ingested from Gmail.
+    """
+    fmi = _load_module("test_fmi_b1_cross", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_b1_cross", CLI_SCRIPT)
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(cli, "DIGEST_OUTPUT_DIR", tmp_path / "output")
+    monkeypatch.setattr(cli, "DB_PATH", tmp_path / "vectors.db")
+    (tmp_path / "output").mkdir(parents=True, exist_ok=True)
+
+    vec_conn = cli.init_feishu_db()
+    am_out = tmp_path / "output" / "digest_2026-12-01_AM.json"
+    pm_out = tmp_path / "output" / "digest_2026-12-01_PM.json"
+    rfc_id = "b1-cross-slot@gs.com"
+    body_text = "Cross-slot Feishu AM research body"
+    dkey, norm_rfc, body_sha = fmi.compute_mail_dedupe_key(rfc_id, body_text)
+    mail_obj = {
+        "id": "feishu:user:fm-cross-1",
+        "from": "analyst@gs.com",
+        "subject": "AM Note",
+        "date": "2026-12-01",
+        "body": body_text,
+        "rfc_message_id": norm_rfc,
+        "dedupe_key": dkey,
+        "body_sha256": body_sha,
+        "source": "sales-notes",
+        "is_priority": False,
+        "research_eligible": True,
+        "internal_date_ms": 1764550800000,
+        "_mime_payload": {},
+        "_feishu_attachments": [],
+    }
+    prod_res = {
+        "emails": [dict(mail_obj)],
+        "staged_items": [
+            {
+                "mailbox_key": "user",
+                "feishu_message_id": "fm-cross-1",
+                "source_type": "sales-notes",
+                "mail": dict(mail_obj),
+                "staged_payload_path": None,
+                "summary": cli._build_email_summary_entry(mail_obj),
+                "internal_date_ms": mail_obj["internal_date_ms"],
+            }
+        ],
+        "prior_emails": [],
+        "prior_chunks": 0,
+        "coverage": _good_cov(1, 1),
+    }
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.ingest_backend = "feishu_user_only"
+    proxy.mode = "user_only"
+    proxy.run_mode = "production"
+    proxy.check_epoch.return_value = None
+    cfg = {
+        "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+        "embedding": {"model": "stub"},
+    }
+
+    # Crash right after os.replace(cand, am_out) BEFORE mark_batch_snapshot_published!
+    with (
+        patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, return_value=[[0.1, 0.2]])),
+        patch.object(cli, "queue_feishu_sales_images", create_autospec(cli.queue_feishu_sales_images, return_value=None)),
+        patch.object(cli, "feishu_ingest_helpers", create_autospec(cli.feishu_ingest_helpers, return_value=fmi)),
+        patch.object(fmi, "mark_batch_snapshot_published", create_autospec(fmi.mark_batch_snapshot_published, side_effect=RuntimeError("crash_before_mark_pub"))),
+        pytest.raises(RuntimeError, match="crash_before_mark_pub"),
+    ):
+        cli._commit_feishu_production_batch(
+            prod_res,
+            proxy=proxy,
+            config=cfg,
+            date_str="2026-12-01",
+            period="AM",
+            out_file=am_out,
+            vec_conn=vec_conn,
+        )
+
+    assert am_out.is_file()
+    assert list((tmp_path / "output").glob(".digest_*.candidate.*.tmp")) == []
+    am_bid = json.loads(am_out.read_text(encoding="utf-8"))["mail_commit"]["batch_id"]
+    assert fmi.get_batch_commit(vec_conn, am_bid)["snapshot_published"] is False
+
+    # Next shift (PM) runs in mixed mode: reads PM prior (empty), then runs Gmail dedupe
+    cli._load_committed_prior_snapshot(pm_out, vec_conn, expected_date="2026-12-01", expected_period="PM")
+    assert fmi.get_batch_commit(vec_conn, am_bid)["snapshot_published"] is True
+
+    gmail_dup = {
+        "id": "gmail-cross-1",
+        "from": "analyst@gs.com",
+        "subject": "AM Note",
+        "body": body_text,
+        "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": f"<{rfc_id}>"}]}},
+    }
+    kept, relabel_ids = cli._filter_gmail_dedupe([gmail_dup], vec_conn, unpublished_batch_ids=())
+    assert kept == []
+    assert relabel_ids == ["gmail-cross-1"]
+    vec_conn.close()
+
+
+def test_b1_feishu_in_progress_replay_skips_already_published_and_cleans_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1 (r3, Codex high 3):
+    If a Feishu batch publishes its formal snapshot and crashes BEFORE finalizing staging
+    (either before or after `mark_batch_snapshot_published`), the next shift replaying
+    `in_progress` ledger rows MUST detect that the formal snapshot already contains those emails,
+    backfill dedupe/publish markers, mark ledger rows `committed`, remove staged payload/artifacts,
+    and NOT re-ingest them into the next shift's snapshot.
+    """
+    fmi = _load_module("test_fmi_b1_replay", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_b1_replay", CLI_SCRIPT)
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(cli, "DIGEST_OUTPUT_DIR", tmp_path / "output")
+    monkeypatch.setattr(cli, "DB_PATH", tmp_path / "vectors.db")
+    (tmp_path / "output").mkdir(parents=True, exist_ok=True)
+
+    vec_conn = cli.init_feishu_db()
+    ledger = fmi.FeishuLedger(fmi.prod_ledger_path(tmp_path))
+
+    # Case 1: Published batch (snapshot_published=True), crashed before _finalize_staged_feishu_messages
+    dkey1, rfc1, sha1 = fmi.compute_mail_dedupe_key("replay-1@gs.com", "Replay body 1")
+    mail1 = {
+        "id": "feishu:user:fm-rep-1",
+        "from": "analyst@gs.com",
+        "subject": "Replay 1",
+        "date": "2026-12-01",
+        "body": "Replay body 1",
+        "rfc_message_id": rfc1,
+        "dedupe_key": dkey1,
+        "body_sha256": sha1,
+        "internal_date_ms": 1764550800000,
+        "_mime_payload": {},
+        "_feishu_attachments": [],
+    }
+    sp1 = fmi.write_staged_payload(tmp_path, "user", "fm-rep-1", mail1)
+    fmi.write_staged_artifact(tmp_path, "user", "fm-rep-1", "snapshot_entry", {"summary": {"id": mail1["id"]}})
+    ledger.upsert_message(
+        mailbox_key="user",
+        feishu_message_id="fm-rep-1",
+        source_type="sales-notes",
+        dedupe_key=dkey1,
+        rfc_message_id=rfc1,
+        internal_date_ms=mail1["internal_date_ms"],
+        body_sha256=sha1,
+        stage_mask=fmi.STAGE_ALL,
+        staged_payload_path=sp1,
+        status="in_progress",
+        batch_id="2026-12-01_AM",
+    )
+    fmi.record_ingested_dedupe(
+        vec_conn,
+        dedupe_key=dkey1,
+        gmail_email_id=None,
+        rfc_message_id=rfc1,
+        body_sha256=sha1,
+        source_channel="feishu_user",
+        source_msg_id="user:fm-rep-1",
+        batch_id="2026-12-01_AM_b1",
+        commit=False,
+    )
+    fmi.record_batch_commit(
+        vec_conn,
+        batch_id="2026-12-01_AM_b1",
+        ingest_backend="feishu_user_only",
+        date_str="2026-12-01",
+        period="AM",
+        snapshot_published=True,
+        commit=True,
+    )
+
+    # Case 2: Formal AM snapshot already contains fm-rep-2, crashed BEFORE mark_batch_snapshot_published
+    #         (and even before dedupe row existed) while ledger is still in_progress!
+    dkey2, rfc2, sha2 = fmi.compute_mail_dedupe_key("replay-2@gs.com", "Replay body 2")
+    mail2 = {
+        "id": "feishu:user:fm-rep-2",
+        "from": "analyst@gs.com",
+        "subject": "Replay 2",
+        "date": "2026-12-01",
+        "body": "Replay body 2",
+        "rfc_message_id": rfc2,
+        "dedupe_key": dkey2,
+        "body_sha256": sha2,
+        "internal_date_ms": 1764550900000,
+        "_mime_payload": {},
+        "_feishu_attachments": [],
+    }
+    sp2 = fmi.write_staged_payload(tmp_path, "user", "fm-rep-2", mail2)
+    fmi.write_staged_artifact(tmp_path, "user", "fm-rep-2", "snapshot_entry", {"summary": {"id": mail2["id"]}})
+    ledger.upsert_message(
+        mailbox_key="user",
+        feishu_message_id="fm-rep-2",
+        source_type="sales-notes",
+        dedupe_key=dkey2,
+        rfc_message_id=rfc2,
+        internal_date_ms=mail2["internal_date_ms"],
+        body_sha256=sha2,
+        stage_mask=fmi.STAGE_ALL,
+        staged_payload_path=sp2,
+        status="in_progress",
+        batch_id="2026-12-01_AM",
+    )
+    fmi.record_batch_commit(
+        vec_conn,
+        batch_id="2026-12-01_AM_b2",
+        ingest_backend="feishu_user_only",
+        date_str="2026-12-01",
+        period="AM",
+        snapshot_published=False,
+        commit=True,
+    )
+    am_out = tmp_path / "output" / "digest_2026-12-01_AM.json"
+    am_out.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "status": "emails_fetched",
+                "date": "2026-12-01",
+                "period": "AM",
+                "emails": [
+                    {"id": "feishu:user:fm-rep-1", "from": "analyst@gs.com", "body": "Replay body 1"},
+                    {"id": "feishu:user:fm-rep-2", "from": "analyst@gs.com", "body": "Replay body 2"},
+                ],
+                "mail_commit": {"batch_id": "2026-12-01_AM_b2", "ingest_backend": "feishu_user_only"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pm_out = tmp_path / "output" / "digest_2026-12-01_PM.json"
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.ingest_backend = "feishu_user_only"
+    proxy.mode = "user_only"
+    proxy.run_mode = "production"
+    proxy.list_messages.return_value = {"items": [], "has_more": False, "page_token": ""}
+    cfg = {
+        "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+        "embedding": {"model": "stub"},
+    }
+
+    with patch.object(cli, "feishu_ingest_helpers", create_autospec(cli.feishu_ingest_helpers, return_value=fmi)):
+        pm_res = cli._run_feishu_production_mailboxes(
+            proxy=proxy,
+            mailboxes=["user"],
+            config=cfg,
+            date_str="2026-12-01",
+            period="PM",
+            out_file=pm_out,
+            prior_emails=[],
+            prior_chunks=0,
+            vec_conn=vec_conn,
+            commit_batch=False,
+        )
+
+    # Neither already-published AM email may enter PM staged items/emails!
+    assert pm_res["emails"] == []
+    assert pm_res["staged_items"] == []
+    # Both ledger rows are now committed and staging files/artifacts are cleaned up
+    assert ledger.get_message("user", "fm-rep-1")["status"] == "committed"
+    assert ledger.get_message("user", "fm-rep-2")["status"] == "committed"
+    assert not Path(sp1).exists()
+    assert not Path(sp2).exists()
+    assert fmi.load_staged_artifact(tmp_path, "user", "fm-rep-1", "snapshot_entry") is None
+    assert fmi.load_staged_artifact(tmp_path, "user", "fm-rep-2", "snapshot_entry") is None
+    # Backfilled publish flag and dedupe row for Case 2
+    assert fmi.get_batch_commit(vec_conn, "2026-12-01_AM_b2")["snapshot_published"] is True
+    hit2 = fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=rfc2, body_sha256=sha2)
+    assert hit2 is not None
+    assert fmi.is_dedupe_batch_published(vec_conn, hit2["batch_id"]) is True
     vec_conn.close()
 
 
