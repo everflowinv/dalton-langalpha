@@ -218,8 +218,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-ai-app-weekly-monitor": {
@@ -254,7 +253,6 @@
       "in_sandbox": true,
       "requires": [
         "dalton-conventions",
-        "research-conventions",
         "run-workflow"
       ]
     },
@@ -266,8 +264,7 @@
       "in_sandbox": true,
       "requires": [
         "dalton-thesis-delta",
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-call": {
@@ -277,8 +274,27 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
+      ]
+    },
+    "dalton-check-deck": {
+      "command": "dalton-check-deck",
+      "enabled_in_registry": true,
+      "hidden": false,
+      "in_list_skills": true,
+      "in_sandbox": true,
+      "requires": [
+        "dalton-conventions"
+      ]
+    },
+    "dalton-check-model": {
+      "command": "dalton-check-model",
+      "enabled_in_registry": true,
+      "hidden": false,
+      "in_list_skills": true,
+      "in_sandbox": true,
+      "requires": [
+        "dalton-conventions"
       ]
     },
     "dalton-china-consumer-weekly": {
@@ -296,8 +312,37 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
+      ]
+    },
+    "dalton-company-profile": {
+      "command": "dalton-company-profile",
+      "enabled_in_registry": true,
+      "hidden": false,
+      "in_list_skills": true,
+      "in_sandbox": true,
+      "requires": [
+        "dalton-conventions"
+      ]
+    },
+    "dalton-competitive-analysis": {
+      "command": "dalton-competitive-analysis",
+      "enabled_in_registry": true,
+      "hidden": false,
+      "in_list_skills": true,
+      "in_sandbox": true,
+      "requires": [
+        "dalton-conventions"
+      ]
+    },
+    "dalton-comps-analysis": {
+      "command": "dalton-comps-analysis",
+      "enabled_in_registry": true,
+      "hidden": false,
+      "in_list_skills": true,
+      "in_sandbox": true,
+      "requires": [
+        "dalton-conventions"
       ]
     },
     "dalton-conventions": {
@@ -306,9 +351,7 @@
       "hidden": false,
       "in_list_skills": true,
       "in_sandbox": true,
-      "requires": [
-        "research-conventions"
-      ]
+      "requires": []
     },
     "dalton-ct-semi-sentiment": {
       "command": null,
@@ -335,8 +378,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-earnings-deep": {
@@ -347,7 +389,6 @@
       "in_sandbox": true,
       "requires": [
         "dalton-conventions",
-        "research-conventions",
         "dalton-model",
         "run-workflow"
       ]
@@ -359,8 +400,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-earnings-preview": {
@@ -370,8 +410,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-filing-review": {
@@ -381,8 +420,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-financial-lenses": {
@@ -392,8 +430,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-full-coverage": {
@@ -404,8 +441,8 @@
       "in_sandbox": true,
       "requires": [
         "dalton-conventions",
-        "research-conventions",
         "dalton-model",
+        "dalton-comps-analysis",
         "run-workflow"
       ]
     },
@@ -427,6 +464,27 @@
         "dalton-bullbear-tracker"
       ]
     },
+    "dalton-idea-generation": {
+      "command": "dalton-idea-generation",
+      "enabled_in_registry": true,
+      "hidden": false,
+      "in_list_skills": true,
+      "in_sandbox": true,
+      "requires": [
+        "dalton-conventions",
+        "dalton-knowledge"
+      ]
+    },
+    "dalton-impact-analysis": {
+      "command": "dalton-impact-analysis",
+      "enabled_in_registry": true,
+      "hidden": false,
+      "in_list_skills": true,
+      "in_sandbox": true,
+      "requires": [
+        "dalton-conventions"
+      ]
+    },
     "dalton-init-company": {
       "command": "dalton-init-company",
       "enabled_in_registry": true,
@@ -434,8 +492,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-init-sector": {
@@ -446,7 +503,6 @@
       "in_sandbox": true,
       "requires": [
         "dalton-conventions",
-        "research-conventions",
         "dalton-knowledge"
       ]
     },
@@ -458,7 +514,7 @@
       "in_sandbox": true,
       "requires": [
         "dalton-conventions",
-        "research-conventions",
+        "dalton-comps-analysis",
         "run-workflow"
       ]
     },
@@ -470,7 +526,7 @@
       "in_sandbox": true,
       "requires": [
         "dalton-conventions",
-        "research-conventions"
+        "dalton-idea-generation"
       ]
     },
     "dalton-language": {
@@ -497,6 +553,16 @@
       "in_sandbox": true,
       "requires": []
     },
+    "dalton-market-watch": {
+      "command": "dalton-market-watch",
+      "enabled_in_registry": false,
+      "hidden": false,
+      "in_list_skills": false,
+      "in_sandbox": false,
+      "requires": [
+        "dalton-conventions"
+      ]
+    },
     "dalton-model": {
       "command": "dalton-model",
       "enabled_in_registry": true,
@@ -504,8 +570,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-onboarding": {
@@ -531,8 +596,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-podcast-weekly": {
@@ -543,6 +607,16 @@
       "in_sandbox": true,
       "requires": []
     },
+    "dalton-portfolio-diagnosis": {
+      "command": "dalton-portfolio-diagnosis",
+      "enabled_in_registry": true,
+      "hidden": false,
+      "in_list_skills": true,
+      "in_sandbox": true,
+      "requires": [
+        "dalton-conventions"
+      ]
+    },
     "dalton-publish": {
       "command": "dalton-publish",
       "enabled_in_registry": true,
@@ -550,8 +624,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-research-director": {
@@ -561,8 +634,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-richard-coverage-weekly": {
@@ -589,7 +661,6 @@
       "in_sandbox": true,
       "requires": [
         "dalton-conventions",
-        "research-conventions",
         "dalton-knowledge",
         "dalton-agenda"
       ]
@@ -609,8 +680,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-thesis-delta": {
@@ -620,8 +690,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-tmeet-weekly-minutes": {
@@ -648,7 +717,6 @@
       "in_sandbox": true,
       "requires": [
         "dalton-conventions",
-        "research-conventions",
         "run-workflow"
       ]
     },
@@ -659,8 +727,7 @@
       "in_list_skills": false,
       "in_sandbox": false,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-us-weekly-movers": {
@@ -691,7 +758,6 @@
       "in_sandbox": true,
       "requires": [
         "dalton-conventions",
-        "research-conventions",
         "run-workflow"
       ]
     },
@@ -710,8 +776,7 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions",
-        "research-conventions"
+        "dalton-conventions"
       ]
     },
     "dalton-x-accounts-daily": {

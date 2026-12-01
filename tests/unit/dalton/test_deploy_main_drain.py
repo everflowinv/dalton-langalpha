@@ -361,7 +361,7 @@ source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
 get_dalton_alembic_version() {{ printf 'd066'; }}
 get_upstream_alembic_version() {{ printf '156'; }}
-run_deploy_main {args}
+run_deploy_main --local-build {args}
 """
     env = {
         "PATH": f"{ctx['fake_bin']}:/bin:/usr/bin",

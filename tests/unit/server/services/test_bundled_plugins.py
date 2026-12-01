@@ -74,7 +74,9 @@ class TestTheMark:
 
 class TestListing:
     @pytest.mark.asyncio
-    async def test_a_bundle_reads_as_a_plugin(self, bundles_dir):
+    async def test_a_bundle_reads_as_a_plugin(self, bundles_dir, monkeypatch):
+        # DALTON-HOOK(skills-registry): enable upstream dcf-model for sample bundle listing
+        monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
         bundle = _write(
             bundles_dir, "market", manifest=_manifest("market"),
             mcp={"mcpServers": {"price": {"type": "stdio", "command": "uv"}}},

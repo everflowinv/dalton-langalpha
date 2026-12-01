@@ -530,15 +530,16 @@ def _assemble_all_dalton_skills_fulltext() -> str:
     assert len(disk_skills) == 61
     repo_skill_dirs = [str(DALTON_SKILLS_DIR)]
 
-    enabled_registry = get_skill_registry()
     sections: list[str] = []
     for name in disk_skills:
-        if name not in enabled_registry:
-            continue
-        skill_dir = resolve_skill_dir(name, skill_dirs=repo_skill_dirs)
+        skill_dir = resolve_skill_dir(
+            name, skill_dirs=repo_skill_dirs, registry=DALTON_SKILL_DEFINITIONS
+        )
         assert skill_dir is not None, f"Could not resolve skill dir for {name}"
         assert skill_dir.resolve().is_relative_to(DALTON_SKILLS_DIR.resolve())
-        skill_md = load_skill_content(name, skill_dirs=repo_skill_dirs)
+        skill_md = load_skill_content(
+            name, skill_dirs=repo_skill_dirs, registry=DALTON_SKILL_DEFINITIONS
+        )
         assert skill_md is not None, f"Could not load SKILL.md for {name}"
 
         parts = [f"===== SKILL: {name} =====", f"--- FILE: {name}/SKILL.md ---", skill_md]

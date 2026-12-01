@@ -3582,6 +3582,7 @@ def test_b4b_skill_prompts_field_paths_and_enums_match_schemas() -> None:
         "date_changed": {"true", "false", "True", "False"},  # calendar_state.py check 返回的改期布尔字段
         "resolved_count": {"0"},  # dalton_resolve_signals 返回的关闭信号计数
         "needs_reunderwrite": {"true", "false", "True", "False"},  # initial-coverage 修订子任务返回布尔字段
+        "handoff_to_pm": {"true", "false", "True", "False"},  # review_loop.js 终审满 3 轮交 PM 返回布尔字段
     }
 
     # Non-schema identifiers that legitimately appear in backticks in the 12 schema-focused skill files,
