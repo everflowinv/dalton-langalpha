@@ -866,6 +866,9 @@ def _run_deploy(
         "DALTON_RESEARCH_HOST_POLL_INTERVAL": "0",
         "DALTON_RESEARCH_HOST_DRAIN_TIMEOUT": "30",
         "DALTON_RESEARCH_HOST_WAIT_TIMEOUT": "30",
+        # The fake backend stays unhealthy for its first 81 polls; pin the former 80-poll wait so
+        # those scenarios still exhaust it (the production default is longer).
+        "DALTON_BACKEND_HEALTH_WAIT_TRIES": "80",
     }
     if not use_default_bridge_timeouts:
         env["DALTON_BRIDGE_WAIT_TIMEOUT"] = "30"
