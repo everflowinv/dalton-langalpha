@@ -859,7 +859,7 @@
       "probeEgressBlocked": "目标地址已被出站安全策略拦截，请改用公网可达的 HTTPS 仓库地址。",
       "probeMarketplaceAccessDenied": "网络可达，但目标仓库拒绝访问（401/403/404），请核对仓库地址与只读令牌权限。",
       "dismiss": "知道了",
-      "gatewayRestartBannerTitle": "已保存渠道网关配置，请重启渠道网关使其生效",
+      "gatewayRestartBannerTitle": "已保存渠道网关配置；网关使用新版启动配置时，重启后生效",
       "gatewayRestartBannerDesc": "渠道网关使用新版启动配置（DALTON_FEISHU_CREDENTIAL_SOURCE=deployment）时，会在启动阶段从网页保存的配置拉取最新凭据与开关；确认当前空闲后，请在宿主机执行以下重启命令：",
       "gatewayRestartBannerDeploymentNote": "若宿主机当前仍使用旧版启动配置，网页修改会先完整保存在数据库中，待切换到新版启动配置并加载生效。",
       "feishuAppIdChangeDialogTitle": "确认修改已保存的飞书 App ID",

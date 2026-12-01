@@ -769,7 +769,7 @@
       "probeEgressBlocked": "The target URL was blocked by outbound security policy. Use a publicly reachable HTTPS repository URL.",
       "probeMarketplaceAccessDenied": "Endpoint reachable, but the repository denied access (401/403/404). Verify the repository URL and read-only token permissions.",
       "dismiss": "Dismiss",
-      "gatewayRestartBannerTitle": "Channel gateway settings saved — restart the channel gateway to apply",
+      "gatewayRestartBannerTitle": "Channel gateway settings saved — they apply after a restart once the gateway uses the new launch configuration",
       "gatewayRestartBannerDesc": "When the channel gateway runs with the new startup config (DALTON_FEISHU_CREDENTIAL_SOURCE=deployment), it loads the latest credentials and toggles at startup. Run the restart command on the host when idle:",
       "gatewayRestartBannerDeploymentNote": "While a host still runs the earlier startup config, web changes are saved in the database and take effect once switched to the new startup config.",
       "feishuAppIdChangeDialogTitle": "Confirm changing saved Feishu App ID",

@@ -226,9 +226,9 @@ launchctl print gui/$(id -u)/com.dalton.researchdata-bridge | head -n 40
 >
 > 模板切换步骤：发布脚本不会自动改写现网已安装的 `~/Library/LaunchAgents/com.dalton.channel-gateway.plist`。新版模板（`scripts/dalton/launchd/com.dalton.channel-gateway.plist.template`）已改为 `DALTON_FEISHU_CREDENTIAL_SOURCE=deployment` 并移除原有的 B5 开关与 `WEB_BASE_URL`。将现有宿主机切换至新版 plist 时，请严格按以下顺序操作：
 > 1. 先在网页 **「设置 → 团队管理 → 集成凭据」** 保存 5 个开关（`DALTON_FEISHU_ENABLED`、`DALTON_DISCORD_ENABLED`、`DALTON_WEIXIN_ENABLED`、`DALTON_COLLEAGUE_DISPATCH_ENABLED`、`DALTON_STATUS_FEEDBACK_ENABLED` 等）、`WEB_BASE_URL` 以及 Discord 机器人令牌（`DALTON_DISCORD_BOT_TOKEN`）；
-> 2. 从 `~/.config/dalton/channel-gateway.env` 删除飞书与 Discord 明文凭据行（`DALTON_FEISHU_APP_ID`、`DALTON_FEISHU_APP_SECRET`、`DALTON_DISCORD_BOT_TOKEN`，仅保留 `INTERNAL_SERVICE_TOKEN`；新版 `deployment` 启动配置遇到明文凭据会拒绝启动）；
+> 2. 在同一页面确认飞书应用凭据（`DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET`）显示为已配置（d068 会把主管理员 Vault 中的成对凭据迁入；未显示时先在网页填写），然后只从 `~/.config/dalton/channel-gateway.env` 删除这三行明文凭据：`DALTON_FEISHU_APP_ID`、`DALTON_FEISHU_APP_SECRET`、`DALTON_DISCORD_BOT_TOKEN`，文件里的其他设置保持原样（新版 `deployment` 启动配置遇到这三项明文会拒绝启动）；
 > 3. 使用 `launchctl bootout gui/$(id -u)/com.dalton.channel-gateway` 卸下旧服务，按新版模板更新 `~/Library/LaunchAgents/com.dalton.channel-gateway.plist` 后，执行 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dalton.channel-gateway.plist` 加载新 plist（`kickstart` 不会重新读取 plist 服务定义）；
-> 4. 查看网关启动日志（`~/Library/Logs/dalton-channel-gateway.out.log` 与 `.err.log`），确认已从后端拉取运行期凭据且各渠道适配器均已连接。
+> 4. 查看网关启动日志（`~/Library/Logs/dalton-channel-gateway.out.log` 与 `.err.log`），确认已从后端拉取运行期凭据，且第 1 步中设为开启的渠道适配器都已连接。
 
 ### 3.2 研究数据常驻服务
 
