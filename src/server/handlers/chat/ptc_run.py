@@ -960,6 +960,7 @@ async def astream_ptc_workflow(
         # run's spend meter, lease, and refresher. Admission above is its
         # seed verdict; the stream wrapper below owns its lifetime.
         # DALTON-HOOK(budget-gate): seed unattended cash fallback flag/verdict (always bind local lease even when DALTON_BUDGET_GATE is off) and send daily admin notice
+        from src.dalton.budget.gate import local_gate_enabled as _local_gate_enabled_fn
         from src.dalton.llm.unattended_fallback import is_unattended_turn as _is_unattended_turn_fn
         from src.dalton.settings import is_unattended_cash_fallback_enabled as _is_ucash_enabled_fn
 
@@ -978,6 +979,7 @@ async def astream_ptc_workflow(
             not _is_ucash_turn
             and _is_unattended_for_subagents
             and _is_ucash_enabled_fn()
+            and not _local_gate_enabled_fn()
         )
         credit_gate = build_run_credit_gate(
             identity.recorded_as,

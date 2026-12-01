@@ -124,11 +124,17 @@ def format_cash_fallback_summary_line(
     return f"（注：订阅模型均在冷却，本次由按量模型 {display_name} 完成）"
 
 
-async def has_deepseek_cash_credentials(user_id: str) -> bool:
-    """Return True iff DeepSeek BYOK or deployment ``DEEPSEEK_API_KEY`` is configured.
+async def has_deepseek_cash_credentials(
+    user_id: str,
+    *,
+    allow_platform_fallback: bool = True,
+    allow_byok: bool = True,
+) -> bool:
+    """Return True iff an admissible DeepSeek credential (BYOK or deployment key) is configured.
 
     Checked BEFORE calling ``LOCAL_PORT.acquire`` so core installations without
-    DeepSeek credentials skip cash fallback cleanly and keep the original model error.
+    DeepSeek credentials — or subagent turns disallowed from using the deployment
+    key by the same-payer rule — skip cash fallback cleanly without reserving budget.
     """
     try:
         from src.llms.llm import LLM as LLMFactory
@@ -138,12 +144,13 @@ async def has_deepseek_cash_credentials(user_id: str) -> bool:
         mc = LLMFactory.get_model_config()
         if mc.get_model_config(UNATTENDED_CASH_FALLBACK_MODEL) is None:
             return False
-        byok_cfg, _ = await walk_byok_candidates(
-            user_id, UNATTENDED_CASH_FALLBACK_PROVIDER, mc
-        )
-        if byok_cfg and byok_cfg.get("api_key"):
-            return True
-        if deployment_key(UNATTENDED_CASH_FALLBACK_PROVIDER):
+        if allow_byok:
+            byok_cfg, _ = await walk_byok_candidates(
+                user_id, UNATTENDED_CASH_FALLBACK_PROVIDER, mc
+            )
+            if byok_cfg and byok_cfg.get("api_key"):
+                return True
+        if allow_platform_fallback and deployment_key(UNATTENDED_CASH_FALLBACK_PROVIDER):
             return True
         return False
     except Exception:
@@ -185,6 +192,8 @@ async def check_unattended_cash_fallback_eligibility(
     model_pref: Mapping[str, Any] | None = None,
     credential_check_fn: Any = None,
     require_policy_fn: Any = None,
+    allow_platform_fallback: bool = True,
+    allow_byok: bool = True,
 ) -> CashFallbackAdmission | None:
     """Run non-mutating eligibility checks (switch, provider, DeepSeek credentials, policy).
 
@@ -220,8 +229,29 @@ async def check_unattended_cash_fallback_eligibility(
         pass
 
     # 2. Check DeepSeek credentials BEFORE touching budget reservation (design §4.2)
-    cred_fn = credential_check_fn or has_deepseek_cash_credentials
-    if not await cred_fn(cred_user):
+    if not allow_platform_fallback and not allow_byok:
+        return CashFallbackAdmission(
+            status="no_credentials",
+            subject_id=subj,
+            run_id=run_id,
+            reason="deepseek_credentials_missing",
+        )
+    if credential_check_fn is not None:
+        try:
+            has_cred = await credential_check_fn(
+                cred_user,
+                allow_platform_fallback=allow_platform_fallback,
+                allow_byok=allow_byok,
+            )
+        except TypeError:
+            has_cred = await credential_check_fn(cred_user)
+    else:
+        has_cred = await has_deepseek_cash_credentials(
+            cred_user,
+            allow_platform_fallback=allow_platform_fallback,
+            allow_byok=allow_byok,
+        )
+    if not has_cred:
         return CashFallbackAdmission(
             status="no_credentials",
             subject_id=subj,
@@ -271,6 +301,8 @@ async def reserve_unattended_cash_fallback(
     credential_check_fn: Any = None,
     require_policy_fn: Any = None,
     conn: Any = None,
+    allow_platform_fallback: bool = True,
+    allow_byok: bool = True,
 ) -> CashFallbackAdmission:
     """Check switch, DeepSeek credentials, policy, and synchronously reserve cash budget."""
     denied = await check_unattended_cash_fallback_eligibility(
@@ -281,6 +313,8 @@ async def reserve_unattended_cash_fallback(
         model_pref=model_pref,
         credential_check_fn=credential_check_fn,
         require_policy_fn=require_policy_fn,
+        allow_platform_fallback=allow_platform_fallback,
+        allow_byok=allow_byok,
     )
     if denied is not None:
         return denied
@@ -360,7 +394,13 @@ def build_unattended_cash_fallback_record(
 
 
 async def _resolve_primary_admin_dm_target(admin_user_id: str, conn: Any) -> str | None:
-    """Resolve the first enabled bound proactive DM target (``<platform>:@me``) for ``admin_user_id``."""
+    """Resolve the first deliverable bound proactive DM target (``<platform>:@me``) for ``admin_user_id``.
+
+    Reuses the channel gateway's ``agent_messages.enabled`` and ``agent_messages.allowed``
+    check (``is_proactive_target_allowed_in_settings``) so platforms that disallow proactive
+    DMs are skipped before claiming ``dalton_channel_deliveries``.
+    """
+    from src.dalton.database.channel_gateway import is_proactive_target_allowed_in_settings
     from src.dalton.llm.model_prefs import load_bound_dm_targets
     from src.dalton.notify.failure_receipts import (
         _is_dm_target,
@@ -373,6 +413,20 @@ async def _resolve_primary_admin_dm_target(admin_user_id: str, conn: Any) -> str
         for item in bound
         if isinstance(item, str) and ":" in item
     }
+    if not bound_platforms:
+        return None
+
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT apps
+            FROM dalton_channel_user_settings
+            WHERE user_id = %s
+            """,
+            (admin_user_id,),
+        )
+        us_row = await cur.fetchone()
+    apps_cfg = (us_row.get("apps") or {}) if isinstance(us_row, Mapping) else None
 
     preferred_candidates: list[str] = []
     async with conn.cursor(row_factory=dict_row) as cur:
@@ -395,23 +449,27 @@ async def _resolve_primary_admin_dm_target(admin_user_id: str, conn: Any) -> str
                         preferred_candidates.append(s)
                 break
 
+    def _is_deliverable_dm(ch: str) -> bool:
+        if ch not in bound_platforms:
+            return False
+        me_addr = f"{ch}:@me"
+        if not is_channel_target_enabled(me_addr):
+            return False
+        allowed_ok, _ = is_proactive_target_allowed_in_settings(apps_cfg, ch, me_addr)
+        return allowed_ok
+
     for raw in preferred_candidates:
         parsed = normalize_channel_target(raw)
         if parsed is None:
             continue
         ch, canon = parsed
         me_addr = f"{ch}:@me"
-        if not is_channel_target_enabled(me_addr):
-            continue
-        if bound_platforms and ch not in bound_platforms:
-            continue
-        if canon == me_addr or _is_dm_target(canon):
+        if (canon == me_addr or _is_dm_target(canon)) and _is_deliverable_dm(ch):
             return me_addr
 
     for ch in sorted(bound_platforms):
-        me_addr = f"{ch}:@me"
-        if is_channel_target_enabled(me_addr):
-            return me_addr
+        if _is_deliverable_dm(ch):
+            return f"{ch}:@me"
     return None
 
 

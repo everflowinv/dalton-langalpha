@@ -1211,3 +1211,548 @@ async def test_defer_cash_reservation_skips_pre_start_acquire(
     assert isinstance(ucash_attr, dict) and ucash_attr["pending"] is True and ucash_attr["verdict"] is None
     mock_acquire.assert_not_awaited()
     get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_switch_off_ordinary_manual_turn_cross_midnight_renews_on_today(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """R5 Fix 1 (Codex High 3): with switch OFF, an ordinary manual turn crossing midnight renews on today's summary (main behavior), while cash fallback rows stay locked to their original budget_day."""
+    monkeypatch.delenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", raising=False)
+    get_dalton_config.cache_clear()
+
+    port = LocalBudgetPort()
+    today_summary = {
+        "configured": True,
+        "retry_after_seconds": 3600,
+        "_raw_rows": [],
+        "_decimals": {
+            "cap_usd": Decimal("1.00"),
+            "spent_usd": Decimal("0.00"),
+            "settled_usd": Decimal("0.00"),
+            "unreserved_usage_usd": Decimal("0.00"),
+            "open_reserved_usd": Decimal("0.00"),
+            "expired_conservative_usd": Decimal("0.00"),
+        },
+    }
+    # 1) _probe_unattended_budget_day (is_unattended_fallback=TRUE filter) -> None
+    # 2) off-day existing row probe -> ordinary yesterday row (is_unattended_fallback=False)
+    # 3) conversation_usages query -> usage_usd=0.50
+    # 4) INSERT ... ON CONFLICT DO UPDATE RETURNING generation -> generation=3
+    db_ctx, cursor = _make_db_conn_ctx(
+        [
+            None,
+            {
+                "budget_day": date(2026, 11, 30),
+                "is_unattended_fallback": False,
+                "reserved_usd": Decimal("0.50"),
+                "observed_usd": Decimal("0.50"),
+                "task_cap_usd": None,
+                "generation": 2,
+            },
+            {"usage_usd": Decimal("0.50")},
+            {"generation": 3},
+        ]
+    )
+    with (
+        patch("src.dalton.budget.port.get_db_connection", db_ctx),
+        patch(
+            "src.dalton.budget.port.reconcile_and_summarize_day",
+            new=AsyncMock(return_value=today_summary),
+        ) as mock_reconcile,
+        patch(
+            "src.dalton.budget.port.resolve_user_budget_config",
+            new=AsyncMock(
+                return_value={
+                    "user_id": "human-1",
+                    "daily_cap_usd": Decimal("1.00"),
+                    "default_task_cap_usd": None,
+                    "timezone": "Asia/Shanghai",
+                    "configured": True,
+                }
+            ),
+        ),
+    ):
+        verdict = await port.acquire("human-1", "run-manual-midnight", 500.0, 1.0, False)
+
+    assert verdict is not None and verdict.granted is True
+    assert verdict.generation == 3
+    # Crucially, ordinary renewal summarized TODAY (no budget_day override), not yesterday!
+    assert "budget_day" not in mock_reconcile.await_args.kwargs
+    assert "is_unattended_fallback = TRUE" in cursor.executed[0][0]
+
+    # Contrast: renewing an existing cash fallback row from yesterday still locks yesterday's budget_day
+    yesterday_summary = {
+        "configured": True,
+        "retry_after_seconds": 3600,
+        "_raw_rows": [
+            {
+                "run_ref": "run-ucash-midnight",
+                "budget_day": date(2026, 11, 30),
+                "reserved_usd": Decimal("1.00"),
+                "observed_usd": Decimal("1.00"),
+                "usage_usd": Decimal("1.00"),
+                "charge_usd": Decimal("1.00"),
+                "task_cap_usd": None,
+                "generation": 2,
+                "is_unattended_fallback": True,
+            }
+        ],
+        "_decimals": {
+            "cap_usd": Decimal("100.00"),
+            "spent_usd": Decimal("1.00"),
+            "settled_usd": Decimal("0.00"),
+            "unreserved_usage_usd": Decimal("0.00"),
+            "open_reserved_usd": Decimal("1.00"),
+            "expired_conservative_usd": Decimal("0.00"),
+            "unattended_cash_cap_usd": Decimal("1.00"),
+            "unattended_fallback_spent_usd": Decimal("1.00"),
+        },
+    }
+    db_ctx_ucash, _ = _make_db_conn_ctx([{"budget_day": date(2026, 11, 30)}])
+    with (
+        patch("src.dalton.budget.port.get_db_connection", db_ctx_ucash),
+        patch(
+            "src.dalton.budget.port.reconcile_and_summarize_day",
+            new=AsyncMock(return_value=yesterday_summary),
+        ) as mock_reconcile_ucash,
+        patch(
+            "src.dalton.budget.port.resolve_user_budget_config",
+            new=AsyncMock(
+                return_value={
+                    "user_id": "user-1",
+                    "daily_cap_usd": Decimal("100.00"),
+                    "default_task_cap_usd": None,
+                    "unattended_cash_daily_cap_usd": Decimal("1.00"),
+                    "timezone": "Asia/Shanghai",
+                    "configured": True,
+                }
+            ),
+        ),
+    ):
+        verdict_ucash = await port.acquire(
+            "user-1", "run-ucash-midnight", 1000.0, 1.0, False
+        )
+
+    assert verdict_ucash is not None and verdict_ucash.granted is False
+    assert mock_reconcile_ucash.await_args.kwargs.get("budget_day") == date(2026, 11, 30)
+    get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_budget_gate_enabled_preserves_active_daily_lease_for_unattended_turns(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """R5 Fix 3 (Codex High 2 / Grok High): DALTON_BUDGET_GATE=1 keeps normal active lease for unattended turns; only ungated turns create a dormant lease."""
+    from src.server.services.credit_gate_port import build_run_credit_gate
+
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
+    monkeypatch.setenv("DALTON_BUDGET_GATE", "1")
+    get_dalton_config.cache_clear()
+
+    # 1) DALTON_BUDGET_GATE=1: even if dormant_until_cash_fallback=True is passed,
+    #    the gate MUST stay active (not dormant) so normal daily budget enforcement runs.
+    with patch("src.dalton.budget.gate.HOST_MODE", "oss"):
+        gate_on = build_run_credit_gate(
+            "user-1",
+            "77777777-7777-7777-7777-777777777701",
+            None,
+            None,
+            "deepseek-chat",
+            is_byok=False,
+            sender="user-1",
+            is_unattended_fallback=False,
+            dormant_until_cash_fallback=True,
+        )
+    assert gate_on is not None
+    assert gate_on.lease.dormant_until_cash_fallback is False
+    assert gate_on.lease.is_unattended_fallback is False
+
+    # 2) DALTON_BUDGET_GATE=0 + platform gating OFF: creates dormant lease that activates on subagent fallback
+    monkeypatch.setenv("DALTON_BUDGET_GATE", "0")
+    get_dalton_config.cache_clear()
+    with (
+        patch("src.dalton.budget.gate.HOST_MODE", "oss"),
+        patch(
+            "src.server.services.credit_gate_port.platform_client.platform_gating_active",
+            return_value=False,
+        ),
+    ):
+        gate_dormant = build_run_credit_gate(
+            "user-1",
+            "77777777-7777-7777-7777-777777777702",
+            None,
+            None,
+            "claude-opus-5-5-oauth",
+            is_byok=True,
+            sender="user-1",
+            is_unattended_fallback=False,
+            dormant_until_cash_fallback=True,
+        )
+    assert gate_dormant is not None
+    assert gate_dormant.lease.dormant_until_cash_fallback is True
+    assert gate_dormant.lease.is_unattended_fallback is False
+
+    await gate_dormant.lease.activate_unattended_fallback(
+        LeaseVerdict(granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=1)
+    )
+    assert gate_dormant.lease.dormant_until_cash_fallback is False
+    assert gate_dormant.lease.is_unattended_fallback is True
+
+    # 3) DALTON_BUDGET_GATE=0 + platform gating ON: preserves platform gate instead of creating dormant local lease
+    with (
+        patch("src.dalton.budget.gate.HOST_MODE", "saas"),
+        patch(
+            "src.server.services.credit_gate_port.platform_client.platform_gating_active",
+            return_value=True,
+        ),
+    ):
+        gate_platform = build_run_credit_gate(
+            "user-1",
+            "77777777-7777-7777-7777-777777777703",
+            None,
+            None,
+            "claude-opus-5-5-oauth",
+            is_byok=False,
+            sender="user-1",
+            is_unattended_fallback=False,
+            dormant_until_cash_fallback=True,
+        )
+    assert gate_platform is not None
+    assert gate_platform.lease.dormant_until_cash_fallback is False
+    assert not isinstance(gate_platform.port, LocalBudgetPort)
+    get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_primary_admin_dm_target_reuses_proactive_allowlist():
+    """R5 Fix 4 (Codex Medium 2): skips bound platforms where proactive DM is disabled/not allowlisted and picks the deliverable platform."""
+    from src.dalton.llm.unattended_cash_fallback import _resolve_primary_admin_dm_target
+
+    # Admin bound to discord + feishu; discord proactive DM disabled, feishu allowed
+    db_ctx_skip_discord, _ = _make_db_conn_ctx(
+        [
+            {
+                "apps": {
+                    "discord": {"agent_messages": {"enabled": False, "allowed": []}},
+                    "feishu": {"agent_messages": {"enabled": True, "allowed": ["feishu:@me"]}},
+                }
+            },
+            {"model_preference": {"dalton_notify_targets": ["discord:@me"]}, "other_preference": {}},
+        ]
+    )
+    with (
+        patch(
+            "src.dalton.llm.model_prefs.load_bound_dm_targets",
+            new=AsyncMock(return_value={"discord:111", "feishu:ou_222"}),
+        ),
+        patch(
+            "src.dalton.llm.unattended_cash_fallback.is_channel_target_enabled",
+            return_value=True,
+        ),
+    ):
+        async with db_ctx_skip_discord() as conn:
+            target = await _resolve_primary_admin_dm_target("admin-1", conn)
+    assert target == "feishu:@me"
+
+    # Discord enabled=True but allowed=[] (missing discord:@me) -> still skipped, picks feishu:@me
+    db_ctx_empty_allowed, _ = _make_db_conn_ctx(
+        [
+            {
+                "apps": {
+                    "discord": {"agent_messages": {"enabled": True, "allowed": []}},
+                    "feishu": {"agent_messages": {"enabled": True, "allowed": ["feishu:@me"]}},
+                }
+            },
+            None,
+        ]
+    )
+    with (
+        patch(
+            "src.dalton.llm.model_prefs.load_bound_dm_targets",
+            new=AsyncMock(return_value={"discord:111", "feishu:ou_222"}),
+        ),
+        patch(
+            "src.dalton.llm.unattended_cash_fallback.is_channel_target_enabled",
+            return_value=True,
+        ),
+    ):
+        async with db_ctx_empty_allowed() as conn:
+            target2 = await _resolve_primary_admin_dm_target("admin-1", conn)
+    assert target2 == "feishu:@me"
+
+    # Neither bound platform allows proactive DM -> returns None
+    db_ctx_none_allowed, _ = _make_db_conn_ctx(
+        [
+            {
+                "apps": {
+                    "discord": {"agent_messages": {"enabled": False, "allowed": []}},
+                    "feishu": {"agent_messages": {"enabled": False, "allowed": []}},
+                }
+            },
+            None,
+        ]
+    )
+    with (
+        patch(
+            "src.dalton.llm.model_prefs.load_bound_dm_targets",
+            new=AsyncMock(return_value={"discord:111", "feishu:ou_222"}),
+        ),
+        patch(
+            "src.dalton.llm.unattended_cash_fallback.is_channel_target_enabled",
+            return_value=True,
+        ),
+    ):
+        async with db_ctx_none_allowed() as conn:
+            target3 = await _resolve_primary_admin_dm_target("admin-1", conn)
+    assert target3 is None
+
+    # No dalton_channel_user_settings row -> default_app_settings allows <platform>:@me
+    db_ctx_default, _ = _make_db_conn_ctx([None, None])
+    with (
+        patch(
+            "src.dalton.llm.model_prefs.load_bound_dm_targets",
+            new=AsyncMock(return_value={"discord:111", "feishu:ou_222"}),
+        ),
+        patch(
+            "src.dalton.llm.unattended_cash_fallback.is_channel_target_enabled",
+            return_value=True,
+        ),
+    ):
+        async with db_ctx_default() as conn:
+            target4 = await _resolve_primary_admin_dm_target("admin-1", conn)
+    assert target4 == "discord:@me"
+
+
+@pytest.mark.asyncio
+async def test_subagent_cash_fallback_checks_same_payer_before_reserving(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """R5 Fix 5 (Codex Medium 1): OAuth parent turn with only deployment DEEPSEEK_API_KEY skips cash fallback BEFORE reserving budget."""
+    from src.server.services.llm.clients import CredentialSource
+    from src.server.services.llm.task_model import TaskModelGate
+
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
+    get_dalton_config.cache_clear()
+
+    fake_mc = SimpleNamespace(get_model_config=lambda name: {"provider": "deepseek"} if name == UNATTENDED_CASH_FALLBACK_MODEL else None)
+
+    # 1) OAuth parent turn, is_byok=False, only deployment DEEPSEEK_API_KEY -> MUST NOT call port.acquire
+    port_no_byok = create_autospec(LocalBudgetPort, instance=True)
+    port_no_byok.acquire = AsyncMock()
+    tm_gate_oauth_no_byok = create_autospec(TaskModelGate, instance=True)
+    tm_gate_oauth_no_byok._config = SimpleNamespace(credential_source=CredentialSource.OAUTH)
+    tm_gate_oauth_no_byok._is_byok = False
+    tm_gate_oauth_no_byok._policy = None
+    tm_gate_oauth_no_byok.resolve = AsyncMock()
+    mw_no_byok = SimpleNamespace(
+        fallback_models=(),
+        fallback_clients=(),
+        task_models=tm_gate_oauth_no_byok,
+    )
+    picked1, _ = await resolve_subscription_pool_fallback(
+        mw_no_byok,
+        "research",
+        failed_model_name="claude-opus-5-5-oauth",
+        quota_msg="额度冷却",
+        user_id="user-1",
+        allowed_pool=[],
+        unattended_turn=True,
+        run_id="88888888-8888-8888-8888-888888888801",
+        subject_id="user-1",
+        budget_port=port_no_byok,
+    )
+    assert picked1 is None
+    port_no_byok.acquire.assert_not_awaited()
+    tm_gate_oauth_no_byok.resolve.assert_not_awaited()
+
+    # 2) OAuth parent turn, is_byok=True, NO user DeepSeek BYOK key, only deployment DEEPSEEK_API_KEY -> MUST NOT call port.acquire
+    port_deploy_only = create_autospec(LocalBudgetPort, instance=True)
+    port_deploy_only.acquire = AsyncMock()
+    tm_gate_oauth_byok = create_autospec(TaskModelGate, instance=True)
+    tm_gate_oauth_byok._config = SimpleNamespace(credential_source=CredentialSource.OAUTH)
+    tm_gate_oauth_byok._is_byok = True
+    tm_gate_oauth_byok._policy = None
+    tm_gate_oauth_byok.resolve = AsyncMock()
+    mw_deploy_only = SimpleNamespace(
+        fallback_models=(),
+        fallback_clients=(),
+        task_models=tm_gate_oauth_byok,
+    )
+    with (
+        patch("src.llms.llm.LLM.get_model_config", return_value=fake_mc),
+        patch(
+            "src.server.services.llm.byok.walk_byok_candidates",
+            new=AsyncMock(return_value=(None, None)),
+        ),
+        patch(
+            "src.server.services.llm.config.deployment_key",
+            return_value="sk-deploy-deepseek",
+        ),
+    ):
+        picked2, _ = await resolve_subscription_pool_fallback(
+            mw_deploy_only,
+            "research",
+            failed_model_name="claude-opus-5-5-oauth",
+            quota_msg="额度冷却",
+            user_id="user-1",
+            allowed_pool=[],
+            unattended_turn=True,
+            run_id="88888888-8888-8888-8888-888888888802",
+            subject_id="user-1",
+            budget_port=port_deploy_only,
+        )
+    assert picked2 is None
+    port_deploy_only.acquire.assert_not_awaited()
+    tm_gate_oauth_byok.resolve.assert_not_awaited()
+
+    # 3) OAuth parent turn, is_byok=True, user HAS own DeepSeek BYOK key -> reserves and resolves!
+    ds_tm = TaskModel(
+        name=UNATTENDED_CASH_FALLBACK_MODEL,
+        display_name="DeepSeek-V4.1-Flash",
+        client=SimpleNamespace(metadata={"manifest_model": UNATTENDED_CASH_FALLBACK_MODEL, "billing_type": "byok"}),
+        guidance=None,
+        model=None,
+    )
+    port_with_byok = create_autospec(LocalBudgetPort, instance=True)
+    port_with_byok.acquire = AsyncMock(
+        return_value=LeaseVerdict(granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=1)
+    )
+    tm_gate_oauth_has_byok = create_autospec(TaskModelGate, instance=True)
+    tm_gate_oauth_has_byok._config = SimpleNamespace(credential_source=CredentialSource.OAUTH)
+    tm_gate_oauth_has_byok._is_byok = True
+    tm_gate_oauth_has_byok._policy = None
+    tm_gate_oauth_has_byok.resolve = AsyncMock(return_value=ds_tm)
+    mw_has_byok = SimpleNamespace(
+        fallback_models=(),
+        fallback_clients=(),
+        task_models=tm_gate_oauth_has_byok,
+    )
+    with (
+        patch("src.llms.llm.LLM.get_model_config", return_value=fake_mc),
+        patch(
+            "src.server.services.llm.byok.walk_byok_candidates",
+            new=AsyncMock(return_value=({"api_key": "sk-user-byok"}, "deepseek")),
+        ),
+        patch(
+            "src.server.services.llm.config.deployment_key",
+            return_value=None,
+        ),
+        patch("src.server.services.account.require_policy", new=AsyncMock(return_value=None)),
+        patch(
+            "src.dalton.llm.unattended_cash_fallback.maybe_send_daily_admin_cash_fallback_notice",
+            new=AsyncMock(return_value={"sent": False}),
+        ),
+    ):
+        picked3, _ = await resolve_subscription_pool_fallback(
+            mw_has_byok,
+            "research",
+            failed_model_name="claude-opus-5-5-oauth",
+            quota_msg="额度冷却",
+            user_id="user-1",
+            allowed_pool=[],
+            unattended_turn=True,
+            run_id="88888888-8888-8888-8888-888888888803",
+            subject_id="user-1",
+            budget_port=port_with_byok,
+        )
+    assert picked3 is ds_tm
+    port_with_byok.acquire.assert_awaited_once()
+
+    # 4) Platform parent turn with deployment DEEPSEEK_API_KEY -> allowed to reserve and resolve!
+    port_platform = create_autospec(LocalBudgetPort, instance=True)
+    port_platform.acquire = AsyncMock(
+        return_value=LeaseVerdict(granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=1)
+    )
+    tm_gate_platform = create_autospec(TaskModelGate, instance=True)
+    tm_gate_platform._config = SimpleNamespace(credential_source=CredentialSource.PLATFORM)
+    tm_gate_platform._is_byok = False
+    tm_gate_platform._policy = None
+    tm_gate_platform.resolve = AsyncMock(return_value=ds_tm)
+    mw_platform = SimpleNamespace(
+        fallback_models=(),
+        fallback_clients=(),
+        task_models=tm_gate_platform,
+    )
+    with (
+        patch("src.llms.llm.LLM.get_model_config", return_value=fake_mc),
+        patch(
+            "src.server.services.llm.byok.walk_byok_candidates",
+            new=AsyncMock(return_value=(None, None)),
+        ),
+        patch(
+            "src.server.services.llm.config.deployment_key",
+            return_value="sk-deploy-deepseek",
+        ),
+        patch("src.server.services.account.require_policy", new=AsyncMock(return_value=None)),
+        patch(
+            "src.dalton.llm.unattended_cash_fallback.maybe_send_daily_admin_cash_fallback_notice",
+            new=AsyncMock(return_value={"sent": False}),
+        ),
+    ):
+        picked4, _ = await resolve_subscription_pool_fallback(
+            mw_platform,
+            "research",
+            failed_model_name="claude-opus-5-5-oauth",
+            quota_msg="额度冷却",
+            user_id="user-1",
+            allowed_pool=[],
+            unattended_turn=True,
+            run_id="88888888-8888-8888-8888-888888888804",
+            subject_id="user-1",
+            budget_port=port_platform,
+        )
+    assert picked4 is ds_tm
+    port_platform.acquire.assert_awaited_once()
+    get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_get_budget_settings_exposes_unattended_cash_fallback_enabled_flag(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """R5 Fix 2 (Codex Medium 3): get_budget_settings exposes unattended_cash_fallback_enabled so Settings UI hides cash caps when switch is OFF."""
+    from src.dalton.budget.service import get_budget_settings
+
+    cfg = {
+        "user_id": "user-1",
+        "daily_cap_usd": Decimal("100.00"),
+        "default_task_cap_usd": None,
+        "unattended_cash_daily_cap_usd": Decimal("2.00"),
+        "timezone": "Asia/Shanghai",
+        "configured": True,
+    }
+    db_ctx, _ = _make_db_conn_ctx([])
+
+    monkeypatch.delenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", raising=False)
+    get_dalton_config.cache_clear()
+    with (
+        patch("src.dalton.budget.service.get_db_connection", db_ctx),
+        patch(
+            "src.dalton.budget.service.resolve_user_budget_config",
+            new=AsyncMock(return_value=cfg),
+        ),
+        patch(
+            "src.dalton.budget.service.list_task_caps",
+            new=AsyncMock(return_value=[]),
+        ),
+    ):
+        out_off = await get_budget_settings("user-1")
+    assert out_off["unattended_cash_fallback_enabled"] is False
+
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
+    get_dalton_config.cache_clear()
+    with (
+        patch("src.dalton.budget.service.get_db_connection", db_ctx),
+        patch(
+            "src.dalton.budget.service.resolve_user_budget_config",
+            new=AsyncMock(return_value=cfg),
+        ),
+        patch(
+            "src.dalton.budget.service.list_task_caps",
+            new=AsyncMock(return_value=[]),
+        ),
+    ):
+        out_on = await get_budget_settings("user-1")
+    assert out_on["unattended_cash_fallback_enabled"] is True
+    get_dalton_config.cache_clear()

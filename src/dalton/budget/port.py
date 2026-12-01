@@ -91,23 +91,34 @@ class LocalBudgetPort:
 
         When ``conn`` is supplied, executes inside the caller's open transaction
         (e.g., ``START``) so reservation and run persistence commit or roll back
-        atomically. Renewals always lock, summarize, and write on the existing
-        reservation's original ``budget_day``.
+        atomically. Cash-fallback reservations and conversions to cash fallback
+        lock, summarize, and write on the existing reservation's original
+        ``budget_day``; ordinary leases keep the main-branch current-day behavior.
         """
         settings = get_dalton_settings().budget
         lease_ttl = int(settings.lease_ttl_seconds or 300)
         rate = Decimal(str(USD_TO_CREDITS_RATE))
 
-        async def _probe_existing_budget_day(db_conn: Any) -> date | None:
+        async def _probe_unattended_budget_day(db_conn: Any) -> date | None:
             async with db_conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(
-                    """
-                    SELECT budget_day
-                    FROM dalton_budget_reservations
-                    WHERE run_ref = %s
-                    """,
-                    (run_ref,),
-                )
+                if is_unattended_fallback:
+                    await cur.execute(
+                        """
+                        SELECT budget_day
+                        FROM dalton_budget_reservations
+                        WHERE run_ref = %s
+                        """,
+                        (run_ref,),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT budget_day
+                        FROM dalton_budget_reservations
+                        WHERE run_ref = %s AND is_unattended_fallback = TRUE
+                        """,
+                        (run_ref,),
+                    )
                 row = await cur.fetchone()
             if isinstance(row, dict) and isinstance(row.get("budget_day"), date):
                 return row["budget_day"]
@@ -122,7 +133,7 @@ class LocalBudgetPort:
             target_day = (
                 forced_budget_day
                 if forced_budget_day is not None
-                else await _probe_existing_budget_day(db_conn)
+                else await _probe_unattended_budget_day(db_conn)
             )
             if target_day is not None:
                 summary = await reconcile_and_summarize_day(
@@ -145,23 +156,44 @@ class LocalBudgetPort:
                 None,
             )
 
-            # Midnight insert-race guard: if we locked today for a seemingly new run_ref
-            # and a concurrent worker just inserted it on another budget_day, retry cleanly
-            # on that row's original budget_day so at most one day lock is held per tx.
+            existing_off_day_row: dict[str, Any] | None = None
             if matching_summary_row is None and target_day is None:
-                raced_day = await _probe_existing_budget_day(db_conn)
-                if raced_day is not None and raced_day != b_day:
-                    if allow_cross_day_retry:
-                        return None, raced_day
-                    summary = await reconcile_and_summarize_day(
-                        db_conn, user_id, budget_day=raced_day
+                async with db_conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        SELECT budget_day, is_unattended_fallback,
+                               reserved_usd, observed_usd, task_cap_usd, generation
+                        FROM dalton_budget_reservations
+                        WHERE run_ref = %s
+                        """,
+                        (run_ref,),
                     )
-                    b_day = raced_day
-                    rows = summary["_raw_rows"]
-                    matching_summary_row = next(
-                        (r for r in rows if str(r["run_ref"]) == str(run_ref)),
-                        None,
-                    )
+                    probed = await cur.fetchone()
+                if isinstance(probed, dict):
+                    probed_day = probed.get("budget_day")
+                    probed_unattended = bool(probed.get("is_unattended_fallback"))
+                    # Midnight insert-race guard for cash fallback reservations and conversions:
+                    # retry cleanly on the row's original budget_day so at most one day lock is held per tx.
+                    if (
+                        isinstance(probed_day, date)
+                        and probed_day != b_day
+                        and (is_unattended_fallback or probed_unattended)
+                    ):
+                        if allow_cross_day_retry:
+                            return None, probed_day
+                        summary = await reconcile_and_summarize_day(
+                            db_conn, user_id, budget_day=probed_day
+                        )
+                        b_day = probed_day
+                        rows = summary["_raw_rows"]
+                        matching_summary_row = next(
+                            (r for r in rows if str(r["run_ref"]) == str(run_ref)),
+                            None,
+                        )
+                    elif not is_unattended_fallback and not probed_unattended:
+                        # Ordinary cross-midnight renewal: keep today's summary (main-branch behavior),
+                        # while preserving the existing row's reserved/observed/task_cap/generation state.
+                        existing_off_day_row = dict(probed)
 
             was_in_summary = matching_summary_row is not None
             prev_charge_in_summary = (
@@ -173,28 +205,38 @@ class LocalBudgetPort:
                 matching_summary_row is not None
                 and matching_summary_row.get("is_unattended_fallback")
             )
+            existing_state_row = matching_summary_row or existing_off_day_row
             prev_reserved_usd = (
-                Decimal(str(matching_summary_row.get("reserved_usd") or "0"))
-                if matching_summary_row is not None
+                Decimal(str(existing_state_row.get("reserved_usd") or "0"))
+                if existing_state_row is not None
                 else Decimal("0")
             )
             prev_observed_usd = (
-                Decimal(str(matching_summary_row.get("observed_usd") or "0"))
-                if matching_summary_row is not None
+                Decimal(str(existing_state_row.get("observed_usd") or "0"))
+                if existing_state_row is not None
                 else Decimal("0")
             )
 
             thread_id: str | None = None
             workspace_id: str | None = None
             if matching_summary_row is None:
-                thread_id, workspace_id = await lookup_run_context(db_conn, run_ref)
-                task_cap_usd = await resolve_effective_task_cap(
-                    db_conn,
-                    user_id,
-                    thread_id,
-                    workspace_id,
-                    cfg["default_task_cap_usd"],
-                )
+                if existing_off_day_row is not None:
+                    task_cap_usd = (
+                        Decimal(str(existing_off_day_row["task_cap_usd"]))
+                        if existing_off_day_row.get("task_cap_usd") is not None
+                        else None
+                    )
+                    generation = int(existing_off_day_row.get("generation") or 1)
+                else:
+                    thread_id, workspace_id = await lookup_run_context(db_conn, run_ref)
+                    task_cap_usd = await resolve_effective_task_cap(
+                        db_conn,
+                        user_id,
+                        thread_id,
+                        workspace_id,
+                        cfg["default_task_cap_usd"],
+                    )
+                    generation = 1
                 async with db_conn.cursor(row_factory=dict_row) as cur:
                     await cur.execute(
                         """
@@ -209,7 +251,6 @@ class LocalBudgetPort:
                     )
                     u_row = await cur.fetchone()
                 usage_for_run = Decimal(str((u_row or {}).get("usage_usd") or "0"))
-                generation = 1
             else:
                 usage_for_run = Decimal(str(matching_summary_row.get("usage_usd") or "0"))
                 task_cap_usd = (
@@ -360,7 +401,7 @@ class LocalBudgetPort:
                 )
 
             # Denied: never stamp is_unattended_fallback=TRUE and never leave a phantom $0 row.
-            if was_in_summary and spent_usd_reported > prev_observed_usd:
+            if (was_in_summary or existing_off_day_row is not None) and spent_usd_reported > prev_observed_usd:
                 async with db_conn.cursor() as cur:
                     await cur.execute(
                         """

@@ -22,7 +22,7 @@ Global lock order across transactions (strictly ascending, zero exceptions, §2.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -364,6 +364,36 @@ def default_app_settings(platform: str) -> dict[str, Any]:
             "allowed": [me_addr],
         },
     }
+
+
+def is_proactive_target_allowed_in_settings(
+    apps_cfg: Mapping[str, Any] | None,
+    platform: str,
+    target_address: str,
+) -> tuple[bool, str | None]:
+    """Check ``agent_messages.enabled`` and ``agent_messages.allowed`` for a proactive target.
+
+    When ``apps_cfg`` is ``None`` (no ``dalton_channel_user_settings`` row for the user),
+    falls back to ``default_app_settings(platform)`` to match Scenario C of
+    ``claim_channel_delivery`` and ``verify_delivery_target_live``.
+    """
+    cleaned_plat = str(platform or "").strip().lower()
+    cleaned_target = str(target_address or "").strip()
+    app_cfg = (
+        apps_cfg.get(cleaned_plat)
+        if apps_cfg is not None
+        else default_app_settings(cleaned_plat)
+    )
+    if not isinstance(app_cfg, dict):
+        return False, "Channel settings not configured for this platform."
+    agent_msgs = app_cfg.get("agent_messages") or {}
+    if not bool(agent_msgs.get("enabled")):
+        return False, "Proactive agent messages are disabled for this platform."
+    allowed_list = list(agent_msgs.get("allowed") or [])
+    group_check_addr = _normalize_topic_chat_address(cleaned_plat, cleaned_target)
+    if cleaned_target not in allowed_list and group_check_addr not in allowed_list:
+        return False, f"Target {cleaned_target!r} is not in agent_messages.allowed."
+    return True, None
 
 
 def bump_version_str(version: str | None) -> str:
@@ -12504,40 +12534,27 @@ async def authorize_and_claim_delivery(
                         (resolved_user_id,),
                     )
                     us_row = await cur.fetchone()
+                    apps_cfg = (us_row.get("apps") or {}) if us_row else None
+                    proactive_ok, proactive_err = is_proactive_target_allowed_in_settings(
+                        apps_cfg,
+                        resolved_platform,
+                        resolved_target_address,
+                    )
+                    if not proactive_ok:
+                        return {
+                            "claim_status": "denied",
+                            "status": "failed",
+                            "code": "not_allowed",
+                            "message": proactive_err or "Proactive agent messages are not allowed.",
+                        }
                     app_cfg = (
-                        (us_row.get("apps") or {}).get(resolved_platform)
-                        if us_row
+                        apps_cfg.get(resolved_platform)
+                        if apps_cfg is not None
                         else default_app_settings(resolved_platform)
                     )
-                    if not isinstance(app_cfg, dict):
-                        return {
-                            "claim_status": "denied",
-                            "status": "failed",
-                            "code": "not_allowed",
-                            "message": "Channel settings not configured for this platform.",
-                        }
-                    agent_msgs = app_cfg.get("agent_messages") or {}
-                    if not bool(agent_msgs.get("enabled")):
-                        return {
-                            "claim_status": "denied",
-                            "status": "failed",
-                            "code": "not_allowed",
-                            "message": "Proactive agent messages are disabled for this platform.",
-                        }
-                    allowed_list = list(agent_msgs.get("allowed") or [])
                     group_check_addr = _normalize_topic_chat_address(
                         resolved_platform, resolved_target_address
                     )
-                    if (
-                        resolved_target_address not in allowed_list
-                        and group_check_addr not in allowed_list
-                    ):
-                        return {
-                            "claim_status": "denied",
-                            "status": "failed",
-                            "code": "not_allowed",
-                            "message": f"Target {resolved_target_address!r} is not in agent_messages.allowed.",
-                        }
 
                     if not is_dm:
                         chats_cfg = app_cfg.get("chats") or {}

@@ -21,6 +21,7 @@ export interface DaltonBudgetSettings {
   default_task_cap_usd: number | null;
   unattended_cash_daily_cap_usd?: number | null;
   company_unattended_cash_daily_cap_usd?: number | null;
+  unattended_cash_fallback_enabled?: boolean;
   timezone: string;
   configured: boolean;
   task_caps: DaltonTaskCapEntry[];

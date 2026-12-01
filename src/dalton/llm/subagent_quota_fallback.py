@@ -218,14 +218,43 @@ async def _try_subagent_cash_fallback(
     if not eff_run_id or not eff_subject:
         return None, None
 
+    task_models = getattr(mw, "task_models", None)
+    allow_platform_fallback = True
+    allow_byok = True
+    tm_policy: Any = None
+    if task_models is not None:
+        tm_config = getattr(task_models, "_config", None)
+        if tm_config is not None:
+            from src.server.services.llm.clients import is_own_key_turn
+
+            allow_platform_fallback = not is_own_key_turn(tm_config)
+        tm_is_byok = getattr(task_models, "_is_byok", None)
+        raw_policy = getattr(task_models, "_policy", None)
+        if raw_policy is not None:
+            from src.server.services.policy import Policy
+
+            if isinstance(raw_policy, Policy):
+                tm_policy = raw_policy
+        if isinstance(tm_is_byok, bool):
+            allow_byok = (
+                bool(tm_policy.byok(tm_is_byok))
+                if tm_policy is not None
+                else tm_is_byok
+            )
+    if not allow_platform_fallback and not allow_byok:
+        return None, None
+
     spent_credits = float(gate.lease.spend()) if gate is not None else 0.0
     admission = await reserve_unattended_cash_fallback(
         subject_id=eff_subject,
         user_id=eff_user,
         run_id=eff_run_id,
         spent_credits=spent_credits,
+        policy=tm_policy,
         port=port,
         credential_check_fn=credential_check_fn,
+        allow_platform_fallback=allow_platform_fallback,
+        allow_byok=allow_byok,
     )
     if admission.status == "budget_exhausted":
         msg = admission.message or f"{quota_msg}（无人值守现金保底每日上限已用完）"
@@ -233,7 +262,6 @@ async def _try_subagent_cash_fallback(
     if not admission.admitted or admission.verdict is None:
         return None, None
 
-    task_models = getattr(mw, "task_models", None)
     picked: TaskModel | None = None
     if task_models is not None and callable(getattr(task_models, "resolve", None)):
         try:

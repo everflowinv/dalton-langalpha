@@ -431,14 +431,13 @@ def build_run_credit_gate(
     No gate without an account: a heartbeat onto a ``user_id IS NULL`` row
     would spend against an aggregate that can never see it.
     """
-    # DALTON-HOOK(budget-gate): local daily-USD gate in OSS mode (always bound when unattended cash fallback is active or armed)
+    # DALTON-HOOK(budget-gate): local daily-USD gate in OSS mode.
+    # Never downgrade an already-enabled budget gate (local or platform) into a dormant
+    # lease: only turns that otherwise have no budget gate receive a dormant local lease
+    # that activates if a subagent later triggers unattended cash fallback.
     from src.dalton.budget.gate import local_gate_enabled, build_local_run_gate
-    if (
-        local_gate_enabled()
-        or is_unattended_fallback
-        or initial_verdict is not None
-        or dormant_until_cash_fallback
-    ):
+
+    if local_gate_enabled() or is_unattended_fallback or initial_verdict is not None:
         return build_local_run_gate(
             recorded_as,
             run_id,
@@ -449,25 +448,38 @@ def build_run_credit_gate(
             sender=sender,
             is_unattended_fallback=is_unattended_fallback,
             initial_verdict=initial_verdict,
-            dormant_until_cash_fallback=dormant_until_cash_fallback,
+            dormant_until_cash_fallback=False,
         )
-    if not recorded_as or not platform_client.platform_gating_active():
-        return None
-    return CreditGateState(
-        run_ref=run_id,
-        kind="run",
-        port=_port,
-        lease=CreditLease(
-            recorded_as=recorded_as,
-            sender=sender,
+    if recorded_as and platform_client.platform_gating_active():
+        return CreditGateState(
             run_ref=run_id,
+            kind="run",
             port=_port,
-            is_byok=is_byok,
-        ),
-        tracker=token_callback,
-        tool_tracker=tool_tracker,
-        rate_multiplier=_model_rate_multiplier(model_name, is_byok),
-    )
+            lease=CreditLease(
+                recorded_as=recorded_as,
+                sender=sender,
+                run_ref=run_id,
+                port=_port,
+                is_byok=is_byok,
+            ),
+            tracker=token_callback,
+            tool_tracker=tool_tracker,
+            rate_multiplier=_model_rate_multiplier(model_name, is_byok),
+        )
+    if dormant_until_cash_fallback:
+        return build_local_run_gate(
+            recorded_as,
+            run_id,
+            token_callback,
+            tool_tracker,
+            model_name,
+            is_byok,
+            sender=sender,
+            is_unattended_fallback=False,
+            initial_verdict=None,
+            dormant_until_cash_fallback=True,
+        )
+    return None
 
 
 def _model_rate_multiplier(model_name: Optional[str], is_byok: bool = False) -> float:

@@ -55,6 +55,8 @@ export function DaltonBudgetCard() {
   const [defaultTaskCapInput, setDefaultTaskCapInput] = useState('');
   const [unattendedCashCapInput, setUnattendedCashCapInput] = useState('');
   const [companyUnattendedCashCapInput, setCompanyUnattendedCashCapInput] = useState('');
+  const [unattendedCashCapDirty, setUnattendedCashCapDirty] = useState(false);
+  const [companyUnattendedCashCapDirty, setCompanyUnattendedCashCapDirty] = useState(false);
   const [timezoneInput, setTimezoneInput] = useState('Asia/Shanghai');
 
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState('');
@@ -90,12 +92,18 @@ export function DaltonBudgetCard() {
           ? String(settings.company_unattended_cash_daily_cap_usd)
           : '10',
       );
+    } else {
+      setCompanyUnattendedCashCapInput('');
     }
+    setUnattendedCashCapDirty(false);
+    setCompanyUnattendedCashCapDirty(false);
     setTimezoneInput(settings.timezone || 'Asia/Shanghai');
   }, [settings]);
 
+  const cashFallbackEnabled = settings?.unattended_cash_fallback_enabled === true;
   const showCompanyCashCap =
-    isAdmin || settings?.company_unattended_cash_daily_cap_usd !== undefined;
+    cashFallbackEnabled &&
+    (isAdmin || settings?.company_unattended_cash_daily_cap_usd !== undefined);
 
   const handleSaveBudget = async () => {
     setBudgetSaved(false);
@@ -115,22 +123,38 @@ export function DaltonBudgetCard() {
       parsedTaskCap = n;
     }
     let parsedUnattendedCashCap: number | undefined;
-    if (unattendedCashCapInput.trim() !== '') {
-      const n = Number(unattendedCashCapInput.trim());
-      if (!Number.isFinite(n) || n < 0) {
-        setBudgetError(t('dalton.budget.errors.invalidCap'));
-        return;
+    if (cashFallbackEnabled && unattendedCashCapDirty) {
+      const trimmed = unattendedCashCapInput.trim();
+      if (trimmed !== '') {
+        const n = Number(trimmed);
+        if (!Number.isFinite(n) || n < 0) {
+          setBudgetError(t('dalton.budget.errors.invalidCap'));
+          return;
+        }
+        if (
+          settings?.unattended_cash_daily_cap_usd == null ||
+          n !== settings.unattended_cash_daily_cap_usd
+        ) {
+          parsedUnattendedCashCap = n;
+        }
       }
-      parsedUnattendedCashCap = n;
     }
     let parsedCompanyUnattendedCashCap: number | undefined;
-    if (showCompanyCashCap && companyUnattendedCashCapInput.trim() !== '') {
-      const n = Number(companyUnattendedCashCapInput.trim());
-      if (!Number.isFinite(n) || n < 0) {
-        setBudgetError(t('dalton.budget.errors.invalidCap'));
-        return;
+    if (cashFallbackEnabled && showCompanyCashCap && companyUnattendedCashCapDirty) {
+      const trimmed = companyUnattendedCashCapInput.trim();
+      if (trimmed !== '') {
+        const n = Number(trimmed);
+        if (!Number.isFinite(n) || n < 0) {
+          setBudgetError(t('dalton.budget.errors.invalidCap'));
+          return;
+        }
+        if (
+          settings?.company_unattended_cash_daily_cap_usd == null ||
+          n !== settings.company_unattended_cash_daily_cap_usd
+        ) {
+          parsedCompanyUnattendedCashCap = n;
+        }
       }
-      parsedCompanyUnattendedCashCap = n;
     }
     try {
       await updateBudget.mutateAsync({
@@ -144,6 +168,8 @@ export function DaltonBudgetCard() {
           ? { company_unattended_cash_daily_cap_usd: parsedCompanyUnattendedCashCap }
           : {}),
       });
+      setUnattendedCashCapDirty(false);
+      setCompanyUnattendedCashCapDirty(false);
       setBudgetSaved(true);
     } catch {
       setBudgetError(t('dalton.budget.errors.saveFailed'));
@@ -300,26 +326,29 @@ export function DaltonBudgetCard() {
               />
             </SettingRow>
 
-            <SettingRow
-              id="dalton-budget-unattended-cash-cap"
-              label={t('dalton.budget.unattendedCashCapLabel')}
-              description={t('dalton.budget.unattendedCashCapHint')}
-              htmlFor="dalton-budget-unattended-cash-cap-input"
-            >
-              <Input
-                id="dalton-budget-unattended-cash-cap-input"
-                data-testid="dalton-budget-unattended-cash-cap-input"
-                type="number"
-                min="0"
-                step="0.5"
-                value={unattendedCashCapInput}
-                onChange={(e) => {
-                  setUnattendedCashCapInput(e.target.value);
-                  setBudgetSaved(false);
-                }}
-                className="w-full md:w-36 h-9 md:h-8 text-xs tabular-nums"
-              />
-            </SettingRow>
+            {cashFallbackEnabled && (
+              <SettingRow
+                id="dalton-budget-unattended-cash-cap"
+                label={t('dalton.budget.unattendedCashCapLabel')}
+                description={t('dalton.budget.unattendedCashCapHint')}
+                htmlFor="dalton-budget-unattended-cash-cap-input"
+              >
+                <Input
+                  id="dalton-budget-unattended-cash-cap-input"
+                  data-testid="dalton-budget-unattended-cash-cap-input"
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  value={unattendedCashCapInput}
+                  onChange={(e) => {
+                    setUnattendedCashCapInput(e.target.value);
+                    setUnattendedCashCapDirty(true);
+                    setBudgetSaved(false);
+                  }}
+                  className="w-full md:w-36 h-9 md:h-8 text-xs tabular-nums"
+                />
+              </SettingRow>
+            )}
 
             {showCompanyCashCap && (
               <SettingRow
@@ -337,6 +366,7 @@ export function DaltonBudgetCard() {
                   value={companyUnattendedCashCapInput}
                   onChange={(e) => {
                     setCompanyUnattendedCashCapInput(e.target.value);
+                    setCompanyUnattendedCashCapDirty(true);
                     setBudgetSaved(false);
                   }}
                   className="w-full md:w-36 h-9 md:h-8 text-xs tabular-nums"

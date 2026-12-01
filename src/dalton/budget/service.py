@@ -42,7 +42,11 @@ from src.dalton.llm.notional_pricing import (
     resolve_notional_card,
 )
 from src.dalton.llm.overlay import load_overlay_data
-from src.dalton.settings import get_dalton_settings, is_dalton_budget_gate_enabled
+from src.dalton.settings import (
+    get_dalton_settings,
+    is_dalton_budget_gate_enabled,
+    is_unattended_cash_fallback_enabled,
+)
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -872,6 +876,7 @@ async def get_budget_settings(
                 else None
             ),
             "unattended_cash_daily_cap_usd": float(cfg["unattended_cash_daily_cap_usd"]),
+            "unattended_cash_fallback_enabled": bool(is_unattended_cash_fallback_enabled()),
             "timezone": cfg["timezone"],
             "configured": cfg["configured"],
             "budget_gate_enabled": bool(is_dalton_budget_gate_enabled()),

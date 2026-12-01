@@ -12,6 +12,7 @@ const h = vi.hoisted(() => ({
     default_task_cap_usd: null as number | null,
     unattended_cash_daily_cap_usd: 2,
     company_unattended_cash_daily_cap_usd: 10 as number | undefined,
+    unattended_cash_fallback_enabled: true as boolean | undefined,
     timezone: 'Asia/Shanghai',
     configured: true,
     task_caps: [],
@@ -104,13 +105,104 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
       default_task_cap_usd: null,
       unattended_cash_daily_cap_usd: 2,
       company_unattended_cash_daily_cap_usd: 10,
+      unattended_cash_fallback_enabled: true,
       timezone: 'Asia/Shanghai',
       configured: true,
       task_caps: [],
     };
   });
 
-  it('renders personal and company cash fallback caps for admins and saves them together', async () => {
+  it('hides and does not submit cash fallback caps when the switch is disabled (matches main)', async () => {
+    h.budgetData = {
+      daily_cap_usd: 100,
+      default_task_cap_usd: null,
+      unattended_cash_daily_cap_usd: 2,
+      company_unattended_cash_daily_cap_usd: 10,
+      unattended_cash_fallback_enabled: false,
+      timezone: 'Asia/Shanghai',
+      configured: true,
+      task_caps: [],
+    };
+    renderCard();
+
+    expect(
+      screen.queryByTestId('dalton-budget-unattended-cash-cap-input'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId('dalton-budget-company-unattended-cash-cap-input'),
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('timezone'), {
+      target: { value: 'America/New_York' },
+    });
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledWith({
+        daily_cap_usd: 100,
+        default_task_cap_usd: null,
+        timezone: 'America/New_York',
+      });
+    });
+  });
+
+  it('does not submit untouched cash fallback caps when switch is enabled and only timezone changes', async () => {
+    renderCard();
+
+    expect(screen.getByTestId('dalton-budget-unattended-cash-cap-input')).toHaveValue(2);
+    expect(screen.getByTestId('dalton-budget-company-unattended-cash-cap-input')).toHaveValue(10);
+
+    fireEvent.change(screen.getByLabelText('timezone'), {
+      target: { value: 'America/New_York' },
+    });
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledWith({
+        daily_cap_usd: 100,
+        default_task_cap_usd: null,
+        timezone: 'America/New_York',
+      });
+    });
+  });
+
+  it('submits only the modified personal cash cap without overwriting company cap', async () => {
+    renderCard();
+
+    fireEvent.change(screen.getByTestId('dalton-budget-unattended-cash-cap-input'), {
+      target: { value: '3.5' },
+    });
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledWith({
+        daily_cap_usd: 100,
+        default_task_cap_usd: null,
+        timezone: 'Asia/Shanghai',
+        unattended_cash_daily_cap_usd: 3.5,
+      });
+    });
+  });
+
+  it('submits only the modified company cash cap without overwriting personal cap', async () => {
+    renderCard();
+
+    fireEvent.change(screen.getByTestId('dalton-budget-company-unattended-cash-cap-input'), {
+      target: { value: '15' },
+    });
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledWith({
+        daily_cap_usd: 100,
+        default_task_cap_usd: null,
+        timezone: 'Asia/Shanghai',
+        company_unattended_cash_daily_cap_usd: 15,
+      });
+    });
+  });
+
+  it('renders personal and company cash fallback caps for admins and saves them together when both change', async () => {
     renderCard();
 
     const personalInput = screen.getByTestId('dalton-budget-unattended-cash-cap-input');
@@ -141,6 +233,7 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
       default_task_cap_usd: null,
       unattended_cash_daily_cap_usd: 2,
       company_unattended_cash_daily_cap_usd: undefined,
+      unattended_cash_fallback_enabled: true,
       timezone: 'Asia/Shanghai',
       configured: true,
       task_caps: [],
