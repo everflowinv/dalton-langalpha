@@ -1,7 +1,17 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { SlidersHorizontal } from 'lucide-react';
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover';
+import { DisplayOptionsButton } from './DisplayOptionsTrigger';
+import {
+  setNavPrefs,
+  useNavPrefs,
+  type DisplayLimit,
+  type NavOrderBy,
+} from '../utils/navPrefs';
+
+const ORDER_CHOICES: readonly NavOrderBy[] = ['activity', 'name', 'custom'];
+const LIMIT_CHOICES: readonly DisplayLimit[] = [5, 10, 'all'];
+const THREAD_CHOICES: readonly number[] = [5, 10, 20];
 
 export interface ChoiceGroupProps<T extends string | number> {
   label: string;
@@ -49,6 +59,8 @@ export function ChoiceGroup<T extends string | number>({
 
 interface DisplayOptionsPopoverProps {
   children: ReactNode;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   triggerTestId?: string;
   contentTestId?: string;
   ariaLabel?: string;
@@ -59,40 +71,113 @@ interface DisplayOptionsPopoverProps {
  */
 export function DisplayOptionsPopover({
   children,
+  open,
+  onOpenChange,
   triggerTestId,
   contentTestId,
   ariaLabel,
 }: DisplayOptionsPopoverProps) {
-  const { t } = useTranslation();
-  const label = ariaLabel ?? t('nav.displayOptions');
-
   return (
-    <Popover>
+    <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverTrigger asChild>
-        <button
-          type="button"
-          // DALTON-HOOK(mobile-web): expand display options trigger touch target on coarse pointers
-          className="nav-panel-dismiss-btn tap-target"
-          style={{
-            padding: 4,
-            background: 'transparent',
-            border: 'none',
-            cursor: 'pointer',
-            borderRadius: 4,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-          title={t('nav.displayOptions')}
-          aria-label={label}
-          data-testid={triggerTestId}
-        >
-          <SlidersHorizontal className="h-4 w-4" style={{ color: 'var(--color-text-tertiary)' }} />
-        </button>
+        <DisplayOptionsButton triggerTestId={triggerTestId} ariaLabel={ariaLabel} />
       </PopoverTrigger>
       <PopoverContent align="start" sideOffset={6} className="w-56 p-3 space-y-3" data-testid={contentTestId}>
         {children}
       </PopoverContent>
     </Popover>
+  );
+}
+
+interface ControlledPopoverProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
+
+/**
+ * Lazy-loaded popover body for the workspace navigation panel display options.
+ */
+export function NavDisplayOptionsPopover({ open, onOpenChange }: ControlledPopoverProps) {
+  const { t } = useTranslation();
+  const { workspaceLimit, threadPageSize, orderBy } = useNavPrefs();
+
+  return (
+    <DisplayOptionsPopover open={open} onOpenChange={onOpenChange}>
+      <ChoiceGroup
+        label={t('nav.orderBy')}
+        choices={ORDER_CHOICES}
+        value={orderBy}
+        format={(c) => (c === 'activity' ? t('workspace.activity') : c === 'name' ? t('common.name') : t('workspace.custom'))}
+        onSelect={(c) => setNavPrefs({ orderBy: c })}
+      />
+      <ChoiceGroup
+        label={t('nav.workspacesShown')}
+        choices={LIMIT_CHOICES}
+        value={workspaceLimit}
+        format={(c) => (c === 'all' ? t('nav.all') : String(c))}
+        onSelect={(c) => setNavPrefs({ workspaceLimit: c })}
+      />
+      <ChoiceGroup
+        label={t('nav.threadsPerWorkspace')}
+        choices={THREAD_CHOICES}
+        value={threadPageSize}
+        format={(c) => String(c)}
+        onSelect={(c) => setNavPrefs({ threadPageSize: c })}
+      />
+    </DisplayOptionsPopover>
+  );
+}
+
+interface SectionDisplayOptionsPopoverProps extends ControlledPopoverProps {
+  triggerTestId?: string;
+  contentTestId?: string;
+  ariaLabel?: string;
+  orderBy: NavOrderBy;
+  limit: DisplayLimit;
+  onOrderChange: (orderBy: NavOrderBy) => void;
+  onLimitChange: (limit: DisplayLimit) => void;
+}
+
+/**
+ * Lazy-loaded popover body for sidebar sections with order + item-limit controls.
+ */
+export function SectionDisplayOptionsPopover({
+  open,
+  onOpenChange,
+  triggerTestId,
+  contentTestId,
+  ariaLabel,
+  orderBy,
+  limit,
+  onOrderChange,
+  onLimitChange,
+}: SectionDisplayOptionsPopoverProps) {
+  const { t } = useTranslation();
+  const formatOrderChoice = (c: NavOrderBy) =>
+    c === 'activity' ? t('workspace.activity') : c === 'name' ? t('common.name') : t('workspace.custom');
+
+  return (
+    <DisplayOptionsPopover
+      open={open}
+      onOpenChange={onOpenChange}
+      triggerTestId={triggerTestId}
+      contentTestId={contentTestId}
+      ariaLabel={ariaLabel}
+    >
+      <ChoiceGroup
+        label={t('nav.orderBy')}
+        choices={ORDER_CHOICES}
+        value={orderBy}
+        format={formatOrderChoice}
+        onSelect={onOrderChange}
+      />
+      <ChoiceGroup
+        label={t('nav.itemsShown')}
+        choices={LIMIT_CHOICES}
+        value={limit}
+        format={(c) => (c === 'all' ? t('nav.all') : String(c))}
+        onSelect={onLimitChange}
+      />
+    </DisplayOptionsPopover>
   );
 }

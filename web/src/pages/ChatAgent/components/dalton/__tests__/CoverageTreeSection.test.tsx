@@ -245,7 +245,7 @@ describe('CoverageTreeSection', () => {
     expect(currentUrl()).toBe('/settings?tab=coverage#dalton-coverage-unclassified');
   });
 
-  it('keeps API order by default (Custom) and sorts coverage sectors and sibling members by Name or Activity', () => {
+  it('keeps API order by default (Custom) and sorts coverage sectors and sibling members by Name or Activity', async () => {
     const sectors: CoverageUnitEntry[] = [
       {
         unit_id: 'sec-gamma',
@@ -354,7 +354,7 @@ describe('CoverageTreeSection', () => {
     const trigger = screen.getByTestId('coverage-display-options-trigger');
     expect(trigger).toHaveAttribute('aria-label', 'Coverage display options');
     fireEvent.click(trigger);
-    const popover = screen.getByTestId('coverage-display-options-popover');
+    const popover = await screen.findByTestId('coverage-display-options-popover');
     expect(within(popover).getByRole('button', { name: 'Custom' })).toHaveAttribute('aria-pressed', 'true');
 
     // Switch to Name
@@ -446,7 +446,7 @@ describe('CoverageTreeSection', () => {
 
     // Switching to Activity triggers useAllWorkspaces and ranks ws-late ahead of ws-early
     fireEvent.click(screen.getByTestId('standalone-display-options-trigger'));
-    fireEvent.click(within(screen.getByTestId('standalone-display-options-popover')).getByRole('button', { name: 'Activity' }));
+    fireEvent.click(within(await screen.findByTestId('standalone-display-options-popover')).getByRole('button', { name: 'Activity' }));
 
     await waitFor(() => {
       expect(standaloneIdsInDom()).toEqual(['co-late', 'co-early']);
@@ -459,7 +459,7 @@ describe('CoverageTreeSection', () => {
     );
   });
 
-  it('limits top-level coverage sectors to 5 or 10 with Show more while keeping expanded members unlimited', () => {
+  it('limits top-level coverage sectors to 5 or 10 with Show more while keeping expanded members unlimited', async () => {
     const members: SectorMember[] = Array.from({ length: 7 }, (_, i) => ({
       member_id: `m-${i + 1}`,
       name: `Member ${String(i + 1).padStart(2, '0')}`,
@@ -495,7 +495,7 @@ describe('CoverageTreeSection', () => {
 
     // Limit to 5 top-level sectors
     fireEvent.click(screen.getByTestId('coverage-display-options-trigger'));
-    const popover = screen.getByTestId('coverage-display-options-popover');
+    const popover = await screen.findByTestId('coverage-display-options-popover');
     fireEvent.click(within(popover).getByRole('button', { name: '5' }));
     fireEvent.keyDown(popover, { key: 'Escape' });
 
@@ -524,7 +524,7 @@ describe('CoverageTreeSection', () => {
     expect(screen.queryByTestId('coverage-tree-show-more')).toBeNull();
   });
 
-  it('sorts standalone companies and limits displayed count with Show more', () => {
+  it('sorts standalone companies and limits displayed count with Show more', async () => {
     // Deliberately non-alphabetical API order
     const companies: CoverageUnitEntry[] = Array.from({ length: 12 }, (_, i) => {
       const n = 12 - i;
@@ -568,7 +568,7 @@ describe('CoverageTreeSection', () => {
     const trigger = screen.getByTestId('standalone-display-options-trigger');
     expect(trigger).toHaveAttribute('aria-label', 'Standalone companies display options');
     fireEvent.click(trigger);
-    const popover = screen.getByTestId('standalone-display-options-popover');
+    const popover = await screen.findByTestId('standalone-display-options-popover');
     expect(within(popover).getByRole('button', { name: 'Custom' })).toHaveAttribute('aria-pressed', 'true');
 
     // Switch to Name -> co-01 first
@@ -650,7 +650,7 @@ describe('CoverageTreeSection', () => {
     expect(document.activeElement).toBe(screen.getByTestId('coverage-tree-standalone-co-07'));
   });
 
-  it('persists coverage and standalone display options in localStorage across reload and remount', () => {
+  it('persists coverage and standalone display options in localStorage across reload and remount', async () => {
     const sectors: CoverageUnitEntry[] = Array.from({ length: 7 }, (_, i) => ({
       unit_id: `sec-${i + 1}`,
       kind: 'sector',
@@ -688,12 +688,12 @@ describe('CoverageTreeSection', () => {
     const first = renderWithRouterProbe(<CoverageTreeSection currentWorkspaceId={null} />, queryClient);
 
     fireEvent.click(screen.getByTestId('coverage-display-options-trigger'));
-    const covPopover = screen.getByTestId('coverage-display-options-popover');
+    const covPopover = await screen.findByTestId('coverage-display-options-popover');
     fireEvent.click(within(covPopover).getByRole('button', { name: 'Activity' }));
     fireEvent.click(within(covPopover).getByRole('button', { name: '5' }));
 
     fireEvent.click(screen.getByTestId('standalone-display-options-trigger'));
-    const coPopover = screen.getByTestId('standalone-display-options-popover');
+    const coPopover = await screen.findByTestId('standalone-display-options-popover');
     fireEvent.click(within(coPopover).getByRole('button', { name: 'Activity' }));
     fireEvent.click(within(coPopover).getByRole('button', { name: '10' }));
 

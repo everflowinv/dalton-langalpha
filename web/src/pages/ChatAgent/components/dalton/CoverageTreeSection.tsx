@@ -15,19 +15,16 @@ import {
 import { queryKeys } from '@/lib/queryKeys';
 import type { WorkspacesResponse } from '@/types/api';
 import type { SharedWorkspaceList } from '@/types/sharedWorkspaces';
-import { ChoiceGroup, DisplayOptionsPopover } from '../DisplayOptionsPopover';
+import { SectionDisplayOptionsTrigger } from '../DisplayOptionsTrigger';
 import { useLoadMoreFocus } from '../loadMoreFocus';
 import {
   setNavPrefs,
   useNavPrefs,
-  type DisplayLimit,
   type NavOrderBy,
 } from '../../utils/navPrefs';
 import type { TeamWorkspacesResponse } from './TeamSharing';
 import './coverageTree.css';
 
-const SECTION_ORDER_CHOICES: readonly NavOrderBy[] = ['activity', 'name', 'custom'];
-const SECTION_LIMIT_CHOICES: readonly DisplayLimit[] = [5, 10, 'all'];
 const EMPTY_ACTIVITY_MAP: ReadonlyMap<string, number> = new Map();
 
 function parseActivityMs(ts: string | null | undefined): number | null {
@@ -387,8 +384,6 @@ export function CoverageTreeSection({
   if (!split || (split.sectors.length === 0 && split.standaloneCompanies.length === 0)) return null;
 
   const unclassifiedCount = data.unclassified?.length ?? 0;
-  const formatOrderChoice = (c: NavOrderBy) =>
-    c === 'activity' ? t('workspace.activity') : c === 'name' ? t('common.name') : t('workspace.custom');
   const enterWorkspace = (wsId: string) => {
     navigate(`/chat/${wsId}`);
     onNavigate?.();
@@ -409,29 +404,18 @@ export function CoverageTreeSection({
           {t('dalton.coverage.treeTitle')}
         </button>
         <div className="sidebar-section-actions coverage-section-actions">
-          <DisplayOptionsPopover
+          <SectionDisplayOptionsTrigger
             triggerTestId="coverage-display-options-trigger"
             contentTestId="coverage-display-options-popover"
             ariaLabel={t('nav.sectionDisplayOptions', { section: t('dalton.coverage.treeTitle') })}
-          >
-            <ChoiceGroup
-              label={t('nav.orderBy')}
-              choices={SECTION_ORDER_CHOICES}
-              value={coverageOrderBy}
-              format={formatOrderChoice}
-              onSelect={(c) => setNavPrefs({ coverageOrderBy: c })}
-            />
-            <ChoiceGroup
-              label={t('nav.itemsShown')}
-              choices={SECTION_LIMIT_CHOICES}
-              value={coverageLimit}
-              format={(c) => (c === 'all' ? t('nav.all') : String(c))}
-              onSelect={(c) => {
-                setNavPrefs({ coverageLimit: c });
-                setShowAllSectors(false);
-              }}
-            />
-          </DisplayOptionsPopover>
+            orderBy={coverageOrderBy}
+            limit={coverageLimit}
+            onOrderChange={(c) => setNavPrefs({ coverageOrderBy: c })}
+            onLimitChange={(c) => {
+              setNavPrefs({ coverageLimit: c });
+              setShowAllSectors(false);
+            }}
+          />
           <button
             type="button"
             className="nav-panel-dismiss-btn sidebar-section-action-btn tap-target"
@@ -487,29 +471,18 @@ export function CoverageTreeSection({
                   {t('dalton.coverage.tabCompanies')}
                 </div>
                 <div className="sidebar-section-actions">
-                  <DisplayOptionsPopover
+                  <SectionDisplayOptionsTrigger
                     triggerTestId="standalone-display-options-trigger"
                     contentTestId="standalone-display-options-popover"
                     ariaLabel={t('nav.sectionDisplayOptions', { section: t('dalton.coverage.tabCompanies') })}
-                  >
-                    <ChoiceGroup
-                      label={t('nav.orderBy')}
-                      choices={SECTION_ORDER_CHOICES}
-                      value={standaloneOrderBy}
-                      format={formatOrderChoice}
-                      onSelect={(c) => setNavPrefs({ standaloneOrderBy: c })}
-                    />
-                    <ChoiceGroup
-                      label={t('nav.itemsShown')}
-                      choices={SECTION_LIMIT_CHOICES}
-                      value={standaloneLimit}
-                      format={(c) => (c === 'all' ? t('nav.all') : String(c))}
-                      onSelect={(c) => {
-                        setNavPrefs({ standaloneLimit: c });
-                        setShowAllStandalone(false);
-                      }}
-                    />
-                  </DisplayOptionsPopover>
+                    orderBy={standaloneOrderBy}
+                    limit={standaloneLimit}
+                    onOrderChange={(c) => setNavPrefs({ standaloneOrderBy: c })}
+                    onLimitChange={(c) => {
+                      setNavPrefs({ standaloneLimit: c });
+                      setShowAllStandalone(false);
+                    }}
+                  />
                 </div>
               </div>
               {visibleStandalone.map((unit) => {
