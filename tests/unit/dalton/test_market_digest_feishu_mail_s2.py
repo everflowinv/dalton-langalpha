@@ -1875,8 +1875,8 @@ def test_s2_r2_item5_shadow_all_green_completeness_routing_and_six_shift_streak(
             date_str=d_str,
             period=per,
             ingest_backend="shadow_compare",
-            shadow_coverage={"more_unfetched": not is_complete, "failed_reads": 0},
-            prod_coverage={"more_unfetched": False, "failed_reads": 0},
+            shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": not is_complete, "failed_reads": 0},
+            prod_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
         )
         fmi.write_shadow_compare_report(tmp_path, rep, shift_succeeded=True)
     streak5 = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=6)
@@ -1890,8 +1890,8 @@ def test_s2_r2_item5_shadow_all_green_completeness_routing_and_six_shift_streak(
         date_str="2026-11-25",
         period="PM",
         ingest_backend="shadow_compare",
-        shadow_coverage={"more_unfetched": False, "failed_reads": 0},
-        prod_coverage={"more_unfetched": False, "failed_reads": 0},
+        shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+        prod_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
     )
     fmi.write_shadow_compare_report(tmp_path, rep6, shift_succeeded=True)
     streak6 = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=6)
@@ -2755,8 +2755,8 @@ def test_s2_r3_item6_shadow_explicit_coverage_and_schedule_gap_breaks_streak(
             date_str=d_str,
             period=per,
             ingest_backend="shadow_compare",
-            shadow_coverage={"more_unfetched": False, "failed_reads": 0},
-            prod_coverage={"more_unfetched": False, "failed_reads": 0},
+            shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+            prod_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
         )
         fmi.write_shadow_compare_report(tmp_path, rep, shift_succeeded=True)
     res_gap = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=6)
@@ -2774,8 +2774,8 @@ def test_s2_r3_item6_shadow_explicit_coverage_and_schedule_gap_breaks_streak(
         date_str="2026-11-21",
         period="PM",
         ingest_backend="shadow_compare_user_only",
-        shadow_coverage={"more_unfetched": False, "failed_reads": 0},
-        prod_coverage={"more_unfetched": False, "failed_reads": 0},
+        shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+        prod_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
     )
     fmi.write_shadow_compare_report(tmp_path, rep_other_mode, shift_succeeded=True)
     res_mode = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=6)
@@ -3633,8 +3633,8 @@ async def test_s2_r4_item5_shadow_streak_cron_schedule_offdays_latest_missing_te
             date_str=d_str,
             period=per,
             ingest_backend="shadow_compare",
-            shadow_coverage={"more_unfetched": False, "failed_reads": 0},
-            prod_coverage={"more_unfetched": False, "failed_reads": 0},
+            shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+            prod_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
         )
         fmi.write_shadow_compare_report(tmp_path, rep, shift_succeeded=True)
 
@@ -4278,6 +4278,7 @@ def test_s2_r5_item3d_commit_after_funda_and_image_queue_and_uncommitted_json_no
         execution_id: str = "",
         date_str: str = "",
         period: str = "",
+        snapshot_published: bool | int = True,
         commit: bool = True,
     ) -> None:
         events.append("batch_commit_record")
@@ -4290,6 +4291,7 @@ def test_s2_r5_item3d_commit_after_funda_and_image_queue_and_uncommitted_json_no
             execution_id=execution_id,
             date_str=date_str,
             period=period,
+            snapshot_published=snapshot_published,
             commit=commit,
         )
 
@@ -4475,6 +4477,8 @@ async def test_s2_r5_item3e_ops_mail_shadow_streak_wires_cron_and_execution_id_o
         (rep_dir / f"shadow_{d}_{p}.json").write_text(
             json.dumps(
                 {
+                    "schema": 2,
+                    "rules_version": fmi.SHADOW_COMPARE_RULES_VERSION,
                     "date": d,
                     "period": p,
                     "ingest_backend": "shadow_compare",
@@ -4485,8 +4489,8 @@ async def test_s2_r5_item3e_ops_mail_shadow_streak_wires_cron_and_execution_id_o
                     "prod_scan_complete": True,
                     "failed_reads": 0,
                     "prod_failed_reads": 0,
-                    "prod_coverage": {"explicit": True, "more_unfetched": False},
-                    "shadow_coverage": {"explicit": True, "more_unfetched": False},
+                    "prod_coverage": {"explicit": True, "pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
+                    "shadow_coverage": {"explicit": True, "pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
                 }
             ),
             encoding="utf-8",
@@ -5298,6 +5302,8 @@ def test_s2_r6_item5_cron_occurrence_matching_rejects_manual_backfill_and_resume
 
     def _green_rep(d: str, p: str, eid: str) -> dict[str, Any]:
         return {
+            "schema": 2,
+            "rules_version": fmi.SHADOW_COMPARE_RULES_VERSION,
             "date": d,
             "period": p,
             "ingest_backend": "shadow_compare",
@@ -5308,8 +5314,8 @@ def test_s2_r6_item5_cron_occurrence_matching_rejects_manual_backfill_and_resume
             "prod_scan_complete": True,
             "failed_reads": 0,
             "prod_failed_reads": 0,
-            "prod_coverage": {"explicit": True, "more_unfetched": False},
-            "shadow_coverage": {"explicit": True, "more_unfetched": False},
+            "prod_coverage": {"explicit": True, "pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
+            "shadow_coverage": {"explicit": True, "pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
         }
 
     root_a = tmp_path / "manual_backfill"
@@ -10344,6 +10350,29 @@ async def test_r5_shadow_tool_returns_immediately_and_never_holds_formal_locks(
                 assert formal_src.is_file()
                 shadow_entered.set()
                 assert release_shadow.wait(timeout=10.0), "Timed out waiting to release shadow child"
+                rep_out = root / "state" / "mail-ingest" / "shadow_reports" / f"shadow_{today_hkt}_AM_{exec_id}.json"
+                rep_out.parent.mkdir(parents=True, exist_ok=True)
+                rep_out.write_text(
+                    json.dumps(
+                        {
+                            "schema": 2,
+                            "rules_version": 2,
+                            "date": today_hkt,
+                            "period": "AM",
+                            "ingest_backend": shadow_backend,
+                            "execution_id": exec_id,
+                            "all_green": True,
+                            "shift_succeeded": True,
+                            "shadow_scan_complete": True,
+                            "prod_scan_complete": True,
+                            "failed_reads": 0,
+                            "prod_failed_reads": 0,
+                            "shadow_coverage": {"explicit": True, "pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+                            "prod_coverage": {"explicit": True, "pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
                 return mdi.ChildResult(
                     returncode=0,
                     stdout=json.dumps(

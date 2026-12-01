@@ -1784,8 +1784,11 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
             date_et="2026-11-28",
         )
         assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V2_BODY"
-        assert (stage_dir.stat().st_mode & 0o777) == 0o700
-        assert (stage_dir / ".digest-gen").exists()
+        fence_dir = Path(render_mod._local_fence_paths(os.path.realpath(os.path.abspath(target_path)))[0])
+        assert (fence_dir.stat().st_mode & 0o777) == 0o700
+        assert (fence_dir / "ver.json").exists()
+        assert not (stage_dir / ".digest-gen").exists()
+        assert not (stage_dir / ".digest-lock").exists()
 
         stale_be = _make_backend()
         with pytest.raises(render_mod.StaleDigestWriteError) as exc_stale:

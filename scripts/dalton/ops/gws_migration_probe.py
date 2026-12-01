@@ -2851,6 +2851,8 @@ async def run_mail_shadow_streak_check(
     holiday_dates: Sequence[str] = (),
     research_home: Path | None = None,
     bridge_env_file: Path | None = None,
+    state_root: Path | None = None,
+    prepare_config_path: Path | None = None,
     conn: Any = None,
 ) -> tuple[int, dict[str, Any]]:
     """Evaluate consecutive green shadow shifts using live DB cron schedules & execution outcomes."""
@@ -2867,6 +2869,20 @@ async def run_mail_shadow_streak_check(
         research_home=research_home,
         bridge_env_file=bridge_env_file,
     )
+    resolved_state_root: Path | None = None
+    if state_root is not None or prepare_config_path is not None:
+        resolved_state_root = resolve_mail_prepare_state_root(
+            prepare_config_path=prepare_config_path,
+            state_root=state_root,
+            bridge_env_file=bridge_env_file,
+        )
+    else:
+        try:
+            resolved_state_root = resolve_mail_prepare_state_root(
+                bridge_env_file=bridge_env_file,
+            )
+        except MailLockCheckError:
+            resolved_state_root = None
     lookback_since = eff_as_of - _timedelta(days=max(28, int(required) * 5))
 
     async def _query() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2881,6 +2897,13 @@ async def run_mail_shadow_streak_check(
     else:
         schedules, outcomes = await _query()
 
+    runtime_scripts = str(
+        (Path(__file__).resolve().parents[3] / "scripts" / "dalton" / "research_runtime" / "scripts").resolve()
+    )
+    if runtime_scripts not in sys.path:
+        sys.path.insert(0, runtime_scripts)
+    import feishu_mail_ingest as fmi
+
     if not schedules:
         return 1, {
             "ok": False,
@@ -2889,17 +2912,11 @@ async def run_mail_shadow_streak_check(
             "as_of": eff_as_of.isoformat(),
             "consecutive_green": 0,
             "required": int(required),
+            "rules_version": int(fmi.SHADOW_COMPARE_RULES_VERSION),
             "ready_for_cutover": False,
             "schedules": [],
             "shifts": [],
         }
-
-    runtime_scripts = str(
-        (Path(__file__).resolve().parents[3] / "scripts" / "dalton" / "research_runtime" / "scripts").resolve()
-    )
-    if runtime_scripts not in sys.path:
-        sys.path.insert(0, runtime_scripts)
-    import feishu_mail_ingest as fmi
 
     streak = fmi.count_consecutive_green_shadow_shifts(
         data_root,
@@ -2909,11 +2926,14 @@ async def run_mail_shadow_streak_check(
         holiday_dates=list(holiday_dates),
         execution_outcomes=outcomes,
         ingest_backend=(str(ingest_backend).strip() or None) if ingest_backend else None,
+        state_root=resolved_state_root,
+        min_rules_version=fmi.SHADOW_COMPARE_RULES_VERSION,
     )
     payload = {
         "ok": True,
         "data_root": str(data_root),
         "as_of": eff_as_of.isoformat(),
+        "rules_version": int(fmi.SHADOW_COMPARE_RULES_VERSION),
         "schedules": schedules,
         **streak,
     }
@@ -2992,6 +3012,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_streak.add_argument("--backend", default="")
     p_streak.add_argument("--as-of", default="", help="Optional ISO-8601 timestamp (defaults to now UTC).")
     p_streak.add_argument("--holiday", action="append", default=[], help="Off-day date YYYY-MM-DD (repeatable).")
+    p_streak.add_argument("--prepare-config", default="")
+    p_streak.add_argument("--state-root", default="")
     p_streak.add_argument("--research-home", default="")
     p_streak.add_argument(
         "--bridge-env-file", default=os.getenv("DALTON_BRIDGE_ENV_FILE", "")
@@ -3090,6 +3112,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
     elif args.command == "mail-shadow-streak":
+        prep_cfg = Path(args.prepare_config).expanduser() if args.prepare_config else None
+        sr = Path(args.state_root).expanduser() if args.state_root else None
         home = Path(args.research_home).expanduser() if args.research_home else None
         benv = Path(args.bridge_env_file).expanduser() if args.bridge_env_file else None
         as_of_dt: datetime | None = None
@@ -3103,6 +3127,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 holiday_dates=list(args.holiday or []),
                 research_home=home,
                 bridge_env_file=benv,
+                state_root=sr,
+                prepare_config_path=prep_cfg,
             )
         )
     else:
