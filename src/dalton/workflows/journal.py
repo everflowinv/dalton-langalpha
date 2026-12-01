@@ -210,6 +210,36 @@ def _is_model_ledger_artifact(path: str) -> bool:
     )
 
 
+def _norm_rel_path(path: Any) -> str:
+    norm = str(path or "").strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_underwriting_summary_artifact(path: Any) -> bool:
+    norm = _norm_rel_path(path)
+    return norm == "underwriting-summary.md" or norm.endswith(
+        "/underwriting-summary.md"
+    )
+
+
+def _is_report_reviewer_entry(
+    entry: dict[str, Any], *, subagent_type: str | None = None
+) -> bool:
+    if (
+        subagent_type == "dalton-model-reviewer"
+        or entry.get("subagent_type") == "dalton-model-reviewer"
+    ):
+        return False
+    return bool(
+        subagent_type == "dalton-reviewer"
+        or entry.get("subagent_type") == "dalton-reviewer"
+        or entry.get("review_draft")
+        or REVIEWER_LABEL_RE.search(str(entry.get("label") or ""))
+    )
+
+
 async def artifact_records(
     backend: Any, result: Any
 ) -> list[dict[str, Any]] | None:
@@ -389,8 +419,69 @@ class WorkflowJournal:
         self.progress_path = progress_path
         self.phases: list[str] = []
         self.dispatched = 0
+        self.review_rounds = 0
+        self._review_rounds_loaded = False
         self._lock = asyncio.Lock()
         self._resume_index: dict[str, list[dict[str, Any]]] | None = None
+
+    def note_fresh_review_round(self) -> int:
+        """Increment the cumulative report-review round count for a fresh ok review."""
+        self.review_rounds += 1
+        return self.review_rounds
+
+    async def ensure_review_rounds_loaded(self) -> int:
+        """Load prior cumulative review rounds once when resuming a previous run.
+
+        Checks `{journal_source}/status.json` and `progress_path` first, falling
+        back to counting completed `dalton-reviewer` entries in the resumed run's
+        journal so interrupted runs without `status.json` still preserve counts.
+        """
+        if self._review_rounds_loaded:
+            return self.review_rounds
+        self._review_rounds_loaded = True
+        if not self.journal_source:
+            self.review_rounds = 0
+            return 0
+
+        candidates: list[int] = []
+        for path, check_workflow in (
+            (f"{self.journal_source}/status.json", False),
+            (self.progress_path, True),
+        ):
+            if not path:
+                continue
+            try:
+                doc = await _read_json(self.backend, path)
+            except Exception:
+                doc = None
+            if not isinstance(doc, dict):
+                continue
+            if check_workflow:
+                wf = doc.get("workflow")
+                if wf is not None and wf != self.workflow:
+                    continue
+            val = doc.get("review_rounds")
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                candidates.append(val)
+
+        if not candidates:
+            try:
+                index = await self._load_resume_index()
+            except Exception:
+                index = {}
+            counted = 0
+            for entries in index.values():
+                for entry in entries:
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("status") == "ok"
+                        and _is_report_reviewer_entry(entry)
+                    ):
+                        counted += 1
+            candidates.append(counted)
+
+        self.review_rounds = max(candidates) if candidates else 0
+        return self.review_rounds
 
     def note_phase(self, title: str) -> None:
         """Best-effort memory of where the run is; persisted at the next
@@ -534,12 +625,98 @@ class WorkflowJournal:
 
         return True, migrated_model_sha
 
+    @staticmethod
+    def _path_superseded_in_index(
+        entry: dict[str, Any],
+        path: str,
+        cur_sha: str | None,
+        index: dict[str, list[dict[str, Any]]],
+    ) -> bool:
+        """Whether a later ``status == 'ok'`` dispatch in the same source run
+        recorded ``path`` with digest ``cur_sha`` (normalizing leading ``./``)."""
+        if cur_sha is None:
+            return False
+        entry_seq = entry.get("seq")
+        target_norm = _norm_rel_path(path)
+        for entries in index.values():
+            for later in entries:
+                if later is entry or later.get("status") != "ok":
+                    continue
+                later_seq = later.get("seq")
+                if (
+                    isinstance(entry_seq, int)
+                    and isinstance(later_seq, int)
+                    and later_seq <= entry_seq
+                ):
+                    continue
+                for la in later.get("artifacts") or ():
+                    if (
+                        _norm_rel_path(la.get("path")) == target_norm
+                        and la.get("sha256") == cur_sha
+                    ):
+                        return True
+        return False
+
+    @staticmethod
+    def _has_later_reunderwrite_pause(
+        entry: dict[str, Any],
+        index: dict[str, list[dict[str, Any]]],
+    ) -> bool:
+        """True when a later completed dispatch in the same source run paused for
+        ``needs_reunderwrite=True`` (so only underwriting-summary.md changed during
+        the pause while earlier completed review/revision steps remain valid)."""
+        entry_seq = entry.get("seq")
+        for entries in index.values():
+            for later in entries:
+                if later is entry or later.get("status") != "ok":
+                    continue
+                later_seq = later.get("seq")
+                if (
+                    isinstance(entry_seq, int)
+                    and isinstance(later_seq, int)
+                    and later_seq <= entry_seq
+                ):
+                    continue
+                later_res = later.get("result")
+                if (
+                    isinstance(later_res, dict)
+                    and later_res.get("needs_reunderwrite") is True
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _is_reunderwrite_exempt_entry(
+        entry: dict[str, Any],
+        *,
+        subagent_type: str | None = None,
+    ) -> bool:
+        """Whether ``entry`` is a prior ``revise`` review or a prior completed
+        (``needs_reunderwrite=False``) revision step that ran before a later
+        ``needs_reunderwrite=True`` pause. ``pass``/``block`` reviews,
+        underwriting probes, and the pausing revision itself are never exempt."""
+        result = entry.get("result")
+        if not isinstance(result, dict):
+            return False
+        if _is_report_reviewer_entry(entry, subagent_type=subagent_type):
+            from src.dalton.publish.review import effective_review_verdict
+
+            return effective_review_verdict(result) == "revise"
+        if (
+            result.get("needs_reunderwrite") is False
+            and "underwriting_version" in result
+        ):
+            return True
+        return False
+
     async def _artifacts_match_or_superseded(
         self,
         entry: dict[str, Any],
         artifacts: list[dict[str, Any]],
         current: dict[str, str | None],
         index: dict[str, list[dict[str, Any]]],
+        *,
+        ignore_underwriting_summary: bool = False,
     ) -> tuple[bool, str | None]:
         """Verify each recorded artifact matches disk directly, OR was updated
         in-place by a later completed dispatch in the same source run, OR
@@ -548,38 +725,26 @@ class WorkflowJournal:
         ``model_edit.py apply --in-place``.
 
         Returns ``(matched, migrated_model_sha256)``."""
-        mismatched = [a for a in artifacts if current.get(a["path"]) != a.get("sha256")]
+        mismatched = [
+            a
+            for a in artifacts
+            if current.get(a["path"]) != a.get("sha256")
+            and not (
+                ignore_underwriting_summary
+                and _is_underwriting_summary_artifact(a.get("path"))
+                and current.get(a["path"]) is not None
+            )
+        ]
         if not mismatched:
             return True, None
         if any(current.get(a["path"]) is None for a in mismatched):
             return False, None
 
-        entry_seq = entry.get("seq")
         unresolved: list[dict[str, Any]] = []
         for a in mismatched:
             path = a["path"]
             cur_sha = current.get(path)
-            superseded = False
-            for entries in index.values():
-                for later in entries:
-                    if later is entry or later.get("status") != "ok":
-                        continue
-                    later_seq = later.get("seq")
-                    if (
-                        isinstance(entry_seq, int)
-                        and isinstance(later_seq, int)
-                        and later_seq <= entry_seq
-                    ):
-                        continue
-                    for la in later.get("artifacts") or ():
-                        if la.get("path") == path and la.get("sha256") == cur_sha:
-                            superseded = True
-                            break
-                    if superseded:
-                        break
-                if superseded:
-                    break
-            if not superseded:
+            if not self._path_superseded_in_index(entry, path, cur_sha, index):
                 unresolved.append(a)
 
         if not unresolved:
@@ -697,14 +862,26 @@ class WorkflowJournal:
             ):
                 continue
             artifacts = entry.get("artifacts") or []
+            reunderwrite_exempt = self._is_reunderwrite_exempt_entry(
+                entry, subagent_type=subagent_type
+            ) and self._has_later_reunderwrite_pause(entry, index)
             migrated_model_sha: str | None = None
             current_digests: dict[str, str | None] | None = None
+            artifacts_drifted = False
             if artifacts:
                 current_digests = await digest_paths(
                     self.backend, [a["path"] for a in artifacts]
                 )
+                artifacts_drifted = any(
+                    current_digests.get(a["path"]) != a.get("sha256")
+                    for a in artifacts
+                )
                 matched, migrated_model_sha = await self._artifacts_match_or_superseded(
-                    entry, artifacts, current_digests, index
+                    entry,
+                    artifacts,
+                    current_digests,
+                    index,
+                    ignore_underwriting_summary=reunderwrite_exempt,
                 )
                 if not matched:
                     continue
@@ -727,14 +904,24 @@ class WorkflowJournal:
             # replaying it against a CHANGED draft would resurrect a review of
             # something that is no longer there — re-dispatch instead. A record
             # whose binding hash failed to compute (draft_sha256 None) never
-            # replays either (prompt review batch 1 round 3 #5).
+            # replays either (prompt review batch 1 round 3 #5). Only a prior
+            # ``revise`` review followed by a ``needs_reunderwrite=True`` pause
+            # in the same source run may replay when its draft was superseded by
+            # that source run's own later completed dispatch.
             review_draft = entry.get("review_draft")
             if review_draft:
                 recorded_sha = entry.get("draft_sha256")
                 current_sha = (
                     await digest_paths(self.backend, [str(review_draft)])
                 ).get(str(review_draft))
-                if not isinstance(recorded_sha, str) or current_sha != recorded_sha:
+                if not isinstance(recorded_sha, str):
+                    continue
+                if current_sha != recorded_sha and not (
+                    reunderwrite_exempt
+                    and self._path_superseded_in_index(
+                        entry, str(review_draft), current_sha, index
+                    )
+                ):
                     continue
             updated_result = result
             if isinstance(updated_result, dict):
@@ -742,13 +929,17 @@ class WorkflowJournal:
                     updated_result = {**updated_result, "run_id": self.run_id}
                 if migrated_model_sha and "model_sha256" in updated_result:
                     updated_result = {**updated_result, "model_sha256": migrated_model_sha}
-            if updated_result is not result or (migrated_model_sha and current_digests is not None):
+            refresh_artifacts = (
+                current_digests is not None
+                and (bool(migrated_model_sha) or artifacts_drifted)
+            )
+            if updated_result is not result or refresh_artifacts:
                 updated_artifacts = (
                     [
                         {**a, "sha256": current_digests.get(a["path"]) or a.get("sha256")}
                         for a in artifacts
                     ]
-                    if migrated_model_sha and current_digests is not None
+                    if refresh_artifacts and current_digests is not None
                     else artifacts
                 )
                 return {**entry, "result": updated_result, "artifacts": updated_artifacts}
@@ -814,6 +1005,7 @@ class WorkflowJournal:
                 "run_dir": self.base_rel,
                 "phases": self.phases,
                 "dispatched": self.dispatched,
+                "review_rounds": self.review_rounds,
                 "status": status,
                 "resumed_from": self.journal_source,
                 "updated_at": time.time(),

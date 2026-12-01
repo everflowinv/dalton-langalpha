@@ -239,8 +239,9 @@ def bind_script_run_context(
     workspace_root: str | None = None,
     model_reviewer_meta: dict[str, Any] | None = None,
     modeling_enabled_stages: list[str] | None = None,
+    prior_review_rounds: int | None = None,
 ) -> Any:
-    """Attach server-bound run identity, workspace root, enabled stages, and reviewer meta to QuickJS ``args``."""
+    """Attach server-bound run identity, workspace root, enabled stages, reviewer meta, and prior review rounds to QuickJS ``args``."""
     if not isinstance(script_args, dict):
         return script_args
     bound = dict(script_args)
@@ -253,6 +254,12 @@ def bind_script_run_context(
         bound["__model_reviewer_meta"] = dict(model_reviewer_meta)
     if isinstance(modeling_enabled_stages, list):
         bound["__modeling_enabled_stages"] = list(modeling_enabled_stages)
+    if (
+        isinstance(prior_review_rounds, int)
+        and not isinstance(prior_review_rounds, bool)
+        and prior_review_rounds >= 0
+    ):
+        bound["__prior_review_rounds"] = prior_review_rounds
     return bound
 
 

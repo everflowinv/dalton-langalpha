@@ -1113,6 +1113,7 @@ class WorkflowDriver:
                     # modeling vs model-reviewer model metadata and enabled P1 stages.
                     reviewer_meta = self._resolve_model_reviewer_meta()
                     modeling_enabled_stages = self._resolve_modeling_enabled_stages()
+                    prior_review_rounds = await self._journal.ensure_review_rounds_loaded()
                     script_args = bind_script_run_context(
                         self.spec.script_args,
                         run_id=self.wf_task_id,
@@ -1125,6 +1126,7 @@ class WorkflowDriver:
                         ),
                         model_reviewer_meta=reviewer_meta,
                         modeling_enabled_stages=modeling_enabled_stages,
+                        prior_review_rounds=prior_review_rounds,
                     )
                     script_task = asyncio.create_task(
                         run_workflow_script(
@@ -1479,6 +1481,11 @@ class WorkflowDriver:
             except DispatchValidationError as error:
                 raise WorkflowHostError(str(error)) from error
 
+        # DALTON-HOOK(workflow-resume): ensure cumulative review round counter is
+        # initialized before any report reviewer dispatch (or replay).
+        if rec["subagent_type"] == "dalton-reviewer":
+            await self._journal.ensure_review_rounds_loaded()
+
         # DALTON-HOOK(workflow-resume): a dispatch this run is resuming from
         # the previous run's journal never reaches the dispatcher — the cap
         # below counts real children only, so a replayed run keeps its budget.
@@ -1541,6 +1548,14 @@ class WorkflowDriver:
             await self._journal.record_replay(
                 replay_entry, seq=seq, label=label, phase=phase
             )
+            if rec["subagent_type"] == "dalton-reviewer" and isinstance(replayed_res, dict):
+                return engine_safe(
+                    {
+                        **replayed_res,
+                        "__replayed": True,
+                        "__review_rounds": self._journal.review_rounds,
+                    }
+                )
             return engine_safe(replayed_res)
 
         # DALTON-HOOK(workflow-journal): the replay lookup above awaits, so
@@ -1691,6 +1706,13 @@ class WorkflowDriver:
         # failed child does, so no stage rides on a deliverable that is not
         # on disk.
         if child.schema_valid and not child.partial_artifacts:
+            if rec["subagent_type"] == "dalton-reviewer" and isinstance(child.parsed, dict):
+                return engine_safe(
+                    {
+                        **child.parsed,
+                        "__review_rounds": self._journal.review_rounds,
+                    }
+                )
             return engine_safe(child.parsed)
         if child.status != "invalid_schema" or child.partial_artifacts:
             return None
@@ -1726,11 +1748,16 @@ class WorkflowDriver:
         # DALTON-HOOK(workflow-journal): the retry inherits the partial gate
         # too — a redispatch whose artifacts are still missing still hands
         # the script null.
-        return (
-            engine_safe(retry.parsed)
-            if retry.schema_valid and not retry.partial_artifacts
-            else None
-        )
+        if retry.schema_valid and not retry.partial_artifacts:
+            if rec["subagent_type"] == "dalton-reviewer" and isinstance(retry.parsed, dict):
+                return engine_safe(
+                    {
+                        **retry.parsed,
+                        "__review_rounds": self._journal.review_rounds,
+                    }
+                )
+            return engine_safe(retry.parsed)
+        return None
 
     async def _pick_subscription_quota_retry_model(
         self,
@@ -2079,6 +2106,8 @@ class WorkflowDriver:
                 eff_mod_rev = rec.get("_eff_modeling_for_review")
                 if eff_mod_rev or run.actual_model:
                     rev_meta_journal = self._compute_reviewer_meta(eff_mod_rev, run.actual_model)
+            if rec["subagent_type"] == "dalton-reviewer":
+                self._journal.note_fresh_review_round()
             await self._journal.append(
                 {
                     "seq": seq,
@@ -2351,6 +2380,7 @@ class WorkflowDriver:
             "status": status,
             "name": self.spec.meta.name,
             "dispatched_total": self._dispatched,
+            "review_rounds": self._journal.review_rounds,
             "error": error,
             "updated_at": time.time(),
         }

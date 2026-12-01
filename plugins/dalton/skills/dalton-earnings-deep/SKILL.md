@@ -30,7 +30,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ## 开始前：检查未完成的 run（中断续跑）
 
 - 读 `research/<D>-deep-<quarter>/.progress.json`（带模型运行）或 `research/<D>-deep-<quarter>/.progress.no-model.json`（无模型运行，`model_path` 为 `null`），以及 `research/` 下其他 `*/.progress.json`、`*/.progress.no-model.json`，看是否有本 workflow 的 `status` 不是终态（`completed`/`failed`/`cancelled`）的 run。
-- 有未完成的 run 时不要新开 run：用**原参数**调用 `RunWorkflow(workflow="earnings-deep-update", params={...原参数..., "progress_path": "research/<D>-deep-<quarter>/.progress.json"}, resume="<对应进度文件里的 run_id>")` 续跑（带模型读 `.progress.json`，无模型读 `.progress.no-model.json`）；label、prompt 哈希与产物哈希都一致的已完派发会直接复用，不重复派子任务。若前一次 run 因审稿 `block` 等原因提前停止，补齐问题后同样用**原参数**加 `resume` 重跑（workflow 返回值里已提供 `resume_hint`）。
+- 有未完成的 run 时不要新开 run：用**原参数**调用 `RunWorkflow(workflow="earnings-deep-update", params={...原参数..., "progress_path": "research/<D>-deep-<quarter>/.progress.json"}, resume="<对应进度文件里的 run_id>")` 续跑（带模型读 `.progress.json`，无模型读 `.progress.no-model.json`）；label、prompt 哈希与产物哈希都一致的已完派发会直接复用，不重复派子任务。若前一次 run 因审稿 `block` 等原因提前停止，补齐问题后同样用**原参数**加 `resume` 重跑（workflow 返回值里已提供 `resume_hint`）；若返回值标明 `handoff_to_pm=true`（跨续跑累计终审满 3 轮仍未通过），**不要再续跑**，读取 `research/<D>-deep-<quarter>/review-open-items.md` 向用户报告剩余问题。
 - 全新启动时也在 `params` 里带上 `"progress_path": "research/<D>-deep-<quarter>/.progress.json"`（无模型运行由宿主自动隔离写入 `research/<D>-deep-<quarter>/.progress.no-model.json`），让中断后的 run 可被发现与续跑。
 
 ## Step 1：组装参数并启动 `earnings-deep-update` Workflow
