@@ -103,7 +103,7 @@ def test_d066_migration_single_head_and_ddl() -> None:
     rev = script_dir.get_revision("d066")
     assert rev is not None
     assert rev.down_revision == "d065"
-    assert script_dir.get_heads() == ["d068"]
+    assert script_dir.get_heads() == ["d069"]
 
     up_sql: list[str] = []
     down_sql: list[str] = []

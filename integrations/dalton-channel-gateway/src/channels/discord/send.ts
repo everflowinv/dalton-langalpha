@@ -216,6 +216,13 @@ export async function sendMessageDiscord(
     channelId = parsed.channelId;
   }
 
+  const rawReplyMessageId = params.replyToMessageId?.trim() || null;
+  const isSyntheticContextMenuId = Boolean(
+    (rawReplyMessageId && rawReplyMessageId.startsWith("ctx:")) ||
+      (params.threadScopeKey && /:topic:ctx:/.test(params.threadScopeKey)),
+  );
+  let createdPublicThread = false;
+
   if (
     params.newThread &&
     !confirmedAddress &&
@@ -224,8 +231,11 @@ export async function sendMessageDiscord(
     !scopeThreadId &&
     parsed.kind !== "thread"
   ) {
-    const messageId = params.replyToMessageId?.trim() || null;
-    const name = sanitizeDiscordThreadName(params.text, messageId ?? undefined);
+    // Context-menu public threads (`ctx:<hash>`) are always created as standalone
+    // channel-level `type = 11` public threads so the same source message can be
+    // investigated multiple times independently.
+    const messageId = isSyntheticContextMenuId ? null : rawReplyMessageId;
+    const name = sanitizeDiscordThreadName(params.text, rawReplyMessageId ?? undefined);
     let createdThread: Awaited<ReturnType<typeof createThreadDiscord>> | null = null;
     try {
       createdThread = await createThreadDiscord(rest, {
@@ -236,6 +246,27 @@ export async function sendMessageDiscord(
         botUserId: params.botUserId,
       });
     } catch (err) {
+      if (isSyntheticContextMenuId) {
+        // Context-menu public_thread deliveries require thread creation to succeed;
+        // never fall back to posting the body into the parent channel.
+        if (
+          err instanceof ChannelDeliveryError &&
+          !/^discord thread creation failed\b/i.test(err.message)
+        ) {
+          throw new ChannelDeliveryError(
+            `Discord thread creation failed: ${err.message}`,
+            {
+              outcome: err.outcome,
+              code: err.code,
+              retryAfterMs: err.retryAfterMs,
+              retryable: err.retryable,
+              denyCode: err.denyCode,
+              errorDetail: err.errorDetail,
+            },
+          );
+        }
+        throw err;
+      }
       const detail = err instanceof ChannelDeliveryError ? err.errorDetail : undefined;
       const codeMatch = detail ? /^discord_code:(\d+)$/.exec(detail) : null;
       const discordCode = codeMatch ? Number.parseInt(codeMatch[1]!, 10) : null;
@@ -250,6 +281,7 @@ export async function sendMessageDiscord(
       }
     }
     if (createdThread) {
+      createdPublicThread = true;
       channelId = createdThread.id;
       resolvedExternalTopicId = createdThread.id;
       resolvedAddress = formatDiscordThreadAddress({
@@ -296,17 +328,23 @@ export async function sendMessageDiscord(
       : {}),
   };
   if (
-    params.replyToMessageId &&
+    rawReplyMessageId &&
+    !isSyntheticContextMenuId &&
     !fallbackDeletedMessageNotice &&
     ((!params.newThread && !confirmedAddress && !explicitTopicId) || fallbackToParentReply)
   ) {
-    body.message_reference = { message_id: params.replyToMessageId };
+    body.message_reference = { message_id: rawReplyMessageId };
   }
   let response: unknown;
   try {
     response = await rest.post(`/channels/${encodeURIComponent(channelId)}/messages`, body);
   } catch (err) {
-    throw classifyDiscordDeliveryError(err, { stage: "send", message: "Discord message send failed" });
+    const sendErrorPrefix =
+      isSyntheticContextMenuId &&
+      (createdPublicThread || Boolean(confirmedAddress) || Boolean(explicitTopicId))
+        ? "Discord thread message send failed"
+        : "Discord message send failed";
+    throw classifyDiscordDeliveryError(err, { stage: "send", message: sendErrorPrefix });
   }
   const messageId =
     response && typeof response === "object" && "id" in response && typeof (response as { id?: unknown }).id === "string"

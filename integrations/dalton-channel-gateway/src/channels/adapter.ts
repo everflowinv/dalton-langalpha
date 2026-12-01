@@ -415,6 +415,30 @@ export interface ChannelAdapter {
   /** Optional structured card send (e.g. Feishu Card Schema 2.0 with uploaded images). */
   sendCard?(options: SendCardOptions): Promise<SendCardResult>;
 
+  /** Optional Discord message context-menu live REST permission verifier & message re-reader. */
+  verifyAndFetchContextMenuSource?(params: {
+    clickerPlatformUserId: string;
+    sourceChatType: "dm" | "group";
+    sourceGuildId?: string | null;
+    sourceChannelId: string;
+    targetMessageId: string;
+    deliveryMode: "dm" | "public_thread";
+    destChannelId?: string | null;
+    lockedChatAddress?: string | null;
+  }): Promise<
+    | {
+        readonly ok: true;
+        readonly text: string;
+        readonly attachments: InboundAttachmentDescriptor[];
+        readonly authorName?: string;
+      }
+    | {
+        readonly ok: false;
+        readonly reason: string;
+        readonly retryable: boolean;
+      }
+  >;
+
   /** Download an inbound attachment from the platform. */
   downloadAttachment(
     descriptor: InboundAttachmentDescriptor,

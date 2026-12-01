@@ -13,6 +13,30 @@ export const DALTON_FEISHU_APP_SECRET_ENV = "DALTON_FEISHU_APP_SECRET";
 export const DALTON_DISCORD_BOT_TOKEN_ENV = "DALTON_DISCORD_BOT_TOKEN";
 export const DALTON_DISCORD_APPLICATION_ID_ENV =
   "DALTON_DISCORD_APPLICATION_ID";
+export const BRAND_NAME_ENV = "BRAND_NAME";
+export const DALTON_PROFILE_ENV = "DALTON_PROFILE";
+export const APP_ENV_ENV = "APP_ENV";
+
+/**
+ * Resolves the deployment brand name matching backend `get_brand_name()`:
+ * explicit `BRAND_NAME` env -> `Dalton` when `DALTON_PROFILE` / `APP_ENV` is `core` -> default `Everflow`.
+ */
+export function resolveNativeCommandBrandName(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const explicit = (env[BRAND_NAME_ENV] ?? "").trim();
+  if (explicit) {
+    return explicit;
+  }
+  const profile = (
+    env[DALTON_PROFILE_ENV] ??
+    env[APP_ENV_ENV] ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  return profile === "core" ? "Dalton" : "Everflow";
+}
 
 const DISCORD_SNOWFLAKE_PATTERN = /^\d{5,22}$/;
 

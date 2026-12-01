@@ -34,6 +34,10 @@ export type ParsedSlashCommand =
       canonicalCommand: string;
     }
   | {
+      kind: "help";
+      canonicalCommand: string;
+    }
+  | {
       kind: "session";
       cmd: SessionCommand;
       targetKind?: SessionCommandTargetKind;
@@ -98,6 +102,46 @@ export function notLinkedTargetMessage(webBaseUrl: string, platform: string): st
   return `Your ${platform} account is not linked. Open ${personalChannelBindingsUrl(webBaseUrl)} to link it.`;
 }
 
+/** Unified command guide returned by `/help` across Feishu, Discord, and Weixin. */
+export function formatSlashCommandHelp(): string {
+  return [
+    "可用指令：",
+    "- `/main` — 返回研究总监（Chief of Staff）",
+    "- `/workspace` — 查看可访问的工作区列表",
+    "- `/workspace <名称>` — 切换工作区的通用方式（支持工作区名称、ID 或 `home`）",
+    "- `/<工作区名>` — 快捷切换方式（工作区名与内置指令重名时请用 `/workspace <名称>`）",
+    "- `/new` — 在当前工作区新建对话",
+    "- `/stop` — 停止当前任务",
+    "- `/unbind` — 解除当前账号绑定",
+    "- `/help` — 显示本指令说明",
+  ].join("\n");
+}
+
+/**
+ * Formats a safe slash command to switch to `workspaceName`.
+ * Delegates directly to `parseSlashCommand` so any workspace name that would
+ * collide with a built-in command (e.g. `unbind`, `stop`, `help`, `new`,
+ * `main`, `bind`, `workspace`, in any case or with arguments) is rendered as
+ * `/workspace <name>` instead of `/<name>`.
+ */
+export function formatWorkspaceSwitchCommand(workspaceName: string): string {
+  const trimmed = workspaceName.trim();
+  if (!trimmed) {
+    return "/workspace";
+  }
+  const parsed = parseSlashCommand(`/${trimmed}`);
+  if (
+    parsed &&
+    parsed.kind === "session" &&
+    parsed.cmd === "workspace_switch" &&
+    parsed.targetKind === "shortcut_name" &&
+    parsed.workspaceQuery === trimmed
+  ) {
+    return `/${trimmed}`;
+  }
+  return `/workspace ${trimmed}`;
+}
+
 /**
  * Trim outer whitespace from candidate command text after the channel adapter
  * has already removed any structured bot mention. Preserves all internal
@@ -124,6 +168,7 @@ export function normalizeCommandCandidateText(
  * - `/main`
  * - `/new`
  * - `/stop`
+ * - `/help`
  * - `/<exact workspace name>` (shortcut for switching to a workspace by exact outer-trimmed name)
  */
 export function parseSlashCommand(
@@ -151,7 +196,7 @@ export function parseSlashCommand(
       kind: "invalid",
       reason: "empty_command",
       message:
-        "Unknown command. Available commands: `/main`, `/<workspace name>`, `/workspace`, `/new`, `/stop`, `/bind <CODE>`, `/unbind`.",
+        "Unknown command. Available commands: `/main`, `/<workspace name>`, `/workspace`, `/new`, `/stop`, `/help`, `/bind <CODE>`, `/unbind`.",
     };
   }
 
@@ -162,7 +207,7 @@ export function parseSlashCommand(
       kind: "invalid",
       reason: "empty_command",
       message:
-        "Unknown command. Available commands: `/main`, `/<workspace name>`, `/workspace`, `/new`, `/stop`, `/bind <CODE>`, `/unbind`.",
+        "Unknown command. Available commands: `/main`, `/<workspace name>`, `/workspace`, `/new`, `/stop`, `/help`, `/bind <CODE>`, `/unbind`.",
     };
   }
 
@@ -242,6 +287,20 @@ export function parseSlashCommand(
       kind: "session",
       cmd: "stop",
       canonicalCommand: "/stop",
+    };
+  }
+
+  if (head === "help") {
+    if (rest) {
+      return {
+        kind: "invalid",
+        reason: "unexpected_arguments",
+        message: `Usage: \`/help\` (takes no arguments). To switch to a workspace named "${fullBody}", use \`/workspace ${fullBody}\`.`,
+      };
+    }
+    return {
+      kind: "help",
+      canonicalCommand: "/help",
     };
   }
 

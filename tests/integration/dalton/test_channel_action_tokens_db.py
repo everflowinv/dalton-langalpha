@@ -594,8 +594,9 @@ async def test_d058_real_db_upgrade_downgrade_roundtrip_and_constraints(pg_b3_en
                 )
                 assert await cur.fetchall() == []
     finally:
-        # 2) Re-upgrade d055 -> d058 (always restore head even on assertion failure)
-        await asyncio.to_thread(alembic_command.upgrade, alembic_cfg, "d058")
+        # 2) Re-upgrade to head (always restore head even on assertion failure): later
+        # tests in this module run on the full schema, including tables after d058.
+        await asyncio.to_thread(alembic_command.upgrade, alembic_cfg, "head")
 
     # 3) Verify schema, 7 columns, 10 indexes, CHECK constraints & Weixin FK ON DELETE SET NULL
     async with pool.connection() as conn:

@@ -2383,6 +2383,9 @@ export class DeliveryService {
         status,
         reason,
       })),
+      ...(chunkFailure?.errorDetail
+        ? { error_detail: chunkFailure.errorDetail }
+        : {}),
       ...(fallbackNoticeDelivered ? { channel_fallback_notice_delivered: true } : {}),
     };
 
