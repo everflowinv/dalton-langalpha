@@ -25,7 +25,11 @@ import {
   monitorWebSocket,
   parseFeishuBotMenuEvent,
 } from "../src/channels/feishu/monitor.js";
-import { formatSlashCommandHelp, parseSlashCommand } from "../src/commands.js";
+import {
+  formatSlashCommandHelp,
+  formatWorkspaceSwitchCommand,
+  parseSlashCommand,
+} from "../src/commands.js";
 import { DeliveryService } from "../src/delivery-service.js";
 import { syncFeishuNativeCommands } from "../src/native-commands/feishu-registrar.js";
 import { FEISHU_BOT_MENU_CHECK_NOTE } from "../src/native-commands/manifest.js";
@@ -91,11 +95,33 @@ describe("Channel Phase 2 Batch 4 Step 1 — /help across all three channels", (
     const helpText = formatSlashCommandHelp();
     expect(helpText).toContain("/main");
     expect(helpText).toContain("/workspace <名称>");
+    expect(helpText).toContain("通用方式");
     expect(helpText).toContain("/<工作区名>");
+    expect(helpText).toContain("快捷");
     expect(helpText).toContain("/new");
     expect(helpText).toContain("/stop");
     expect(helpText).toContain("/unbind");
     expect(helpText).toContain("/help");
+
+    // Workspaces colliding with built-in commands must render as `/workspace <name>`
+    for (const builtinName of [
+      "unbind",
+      "UNBIND",
+      "stop",
+      "help",
+      "new",
+      "main",
+      "bind",
+      "workspace",
+      "stop loss",
+      "bind DLT-1234",
+    ]) {
+      expect(formatWorkspaceSwitchCommand(builtinName)).toBe(
+        `/workspace ${builtinName}`,
+      );
+    }
+    expect(formatWorkspaceSwitchCommand("宏观策略")).toBe("/宏观策略");
+    expect(formatWorkspaceSwitchCommand("A股 量化")).toBe("/A股 量化");
   });
 
   it("delivers /help directly on Feishu and Discord without calling I-3, and via sendWeixinCommandHintViaPreflight on Weixin", async () => {
@@ -328,6 +354,10 @@ describe("Channel Phase 2 Batch 4 Step 1 — Feishu application.bot.menu_v6 (pla
             workspaces: [
               { workspace_id: WS_ALPHA_ID, name: "宏观策略" },
               { workspace_id: WS_BETA_ID, name: "消费研究" },
+              {
+                workspace_id: "33333333-3333-4333-8333-333333333333",
+                name: "unbind",
+              },
             ],
             generation: 2,
           };
@@ -408,10 +438,13 @@ describe("Channel Phase 2 Batch 4 Step 1 — Feishu application.bot.menu_v6 (pla
     expect(createCalls).toHaveLength(4);
 
     // `dalton:menu:workspace` returns plain-text post with `/<工作区名>` commands (no interactive button card)
+    // and safely uses `/workspace unbind` instead of `/unbind` when a workspace collides with a built-in command
     const wsCreate = createCalls[0] as { data: { msg_type: string; content: string } };
     expect(wsCreate.data.msg_type).toBe("post");
     expect(wsCreate.data.content).toContain("/宏观策略");
     expect(wsCreate.data.content).toContain("/消费研究");
+    expect(wsCreate.data.content).toContain("/workspace unbind");
+    expect(wsCreate.data.content).not.toContain("`/unbind`");
     expect(wsCreate.data.content).toContain("/main");
 
     await feishuAdapter.stop();
@@ -716,7 +749,15 @@ describe("Channel Phase 2 Batch 4 Step 1 — Discord empty-arg /workspace String
     expect(listPatch.method).toBe("PATCH");
     expect(listPatch.url).toContain(`/webhooks/${APP_ID}/tok-ws-empty/messages/@original`);
     expect(listPatch.body.flags).toBe(DISCORD_EPHEMERAL_MESSAGE_FLAG);
-    expect(String(listPatch.body.content)).toContain("/workspace <名称>");
+    const listContent = String(listPatch.body.content);
+    const firstLine = listContent.split("\n")[0]!;
+    expect(firstLine).toContain("超过 25");
+    expect(firstLine).toContain("/workspace <名称>");
+    expect(listContent).toContain("Current workspace: Home (Chief of Staff)");
+    // Dropdown body must not enumerate all workspace names/IDs (prevents 2,000-char truncation)
+    expect(listContent).not.toContain(manyWorkspaces[0]!.workspace_id);
+    expect(listContent).not.toContain(manyWorkspaces[25]!.name);
+    expect(listContent.length).toBeLessThan(300);
     const components = listPatch.body.components as Array<{
       type: number;
       components: Array<{ custom_id: string; options: unknown[] }>;

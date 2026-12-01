@@ -43,6 +43,7 @@ import type { StatusFeedbackConfig } from "./config.js";
 import {
   expiredBindCodeUsage,
   formatSlashCommandHelp,
+  formatWorkspaceSwitchCommand,
   missingBindCodeUsage,
   notLinkedBindHelp,
   parseSlashCommand,
@@ -2330,6 +2331,17 @@ export class ChannelGatewayOrchestrator {
           (cmdRes.home_workspace_id !== undefined &&
             cmdRes.home_workspace_id !== null &&
             currentWs === cmdRes.home_workspace_id);
+        const currentWsName =
+          cmdRes.current_workspace_name ??
+          (cmdRes.workspaces ?? []).find((w) => w.workspace_id === currentWs)
+            ?.name ??
+          null;
+        const currentLabel =
+          !isCurrentHome && currentWs
+            ? currentWsName
+              ? `\`${currentWsName}\` (\`${currentWs}\`)`
+              : `\`${currentWs}\``
+            : "Home (Chief of Staff)";
         const select = buildDiscordWorkspaceSelectComponents({
           workspaces: cmdRes.workspaces ?? [],
           currentWorkspaceId: currentWs,
@@ -2337,10 +2349,16 @@ export class ChannelGatewayOrchestrator {
           isCurrentHome,
         });
         components = select.components;
-        if (select.truncated) {
-          replyText +=
-            "\n可切换工作区超过 25 项（下拉最多展示前 25 项），其余工作区请使用 `/workspace <名称>` 切换。";
-        }
+        replyText = select.truncated
+          ? [
+              "可切换工作区超过 25 项，请用 `/workspace <名称>` 切换到其余工作区。",
+              `Current workspace: ${currentLabel}`,
+              "也可直接从下方下拉菜单选择工作区。",
+            ].join("\n")
+          : [
+              `Current workspace: ${currentLabel}`,
+              "请从下方下拉菜单选择工作区，或用 `/workspace <名称>` 切换。",
+            ].join("\n");
       }
       await this.deliverNativeCommandReply({
         event,
@@ -2536,9 +2554,9 @@ export class ChannelGatewayOrchestrator {
         `- \`home\` / \`/main\` (Chief of Staff)${isCurrentHome ? " [current]" : ""}`,
         ...(cmdRes.workspaces ?? []).map(
           (w) =>
-            `- \`/${w.name}\` (\`${w.workspace_id}\`)${!isCurrentHome && w.workspace_id === currentWs ? " [current]" : ""}`,
+            `- \`${formatWorkspaceSwitchCommand(w.name)}\` (\`${w.workspace_id}\`)${!isCurrentHome && w.workspace_id === currentWs ? " [current]" : ""}`,
         ),
-        "Use `/main` for Chief of Staff, `/<workspace name>`, or `/workspace <name|id|home>` to switch.",
+        "Use `/main` for Chief of Staff, `/workspace <name|id|home>`, or `/<workspace name>` to switch.",
       ];
       return lines.join("\n");
     }

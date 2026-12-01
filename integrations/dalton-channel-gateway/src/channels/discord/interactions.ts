@@ -761,7 +761,7 @@ export interface DiscordWorkspaceSelectBuildResult {
 /**
  * Builds the ephemeral `ActionRow` + `StringSelect` (`custom_id = "dlt:ws:select"`)
  * for Discord empty-arg `/workspace`, capped at Discord's 25-option limit
- * (`Home` plus up to 24 recently active writable workspaces).
+ * (`Home` plus up to 24 writable workspaces ordered by name).
  */
 export function buildDiscordWorkspaceSelectComponents(params: {
   workspaces: ReadonlyArray<{ workspace_id: string; name: string }>;
