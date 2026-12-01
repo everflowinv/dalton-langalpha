@@ -1074,21 +1074,32 @@ async def test_background_quick_check_failure_marks_cache_unavailable_healthz_an
     )
 
 
-def test_startup_valid_handoff_receipt_skips_background_quick_check(
+@pytest.mark.asyncio
+@pytest.mark.parametrize("qc_outcome", ["ok", "failed"])
+async def test_startup_valid_handoff_receipt_runs_background_quick_check_and_marks_unavailable_on_failure(
+    qc_outcome: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """With a valid handoff receipt, startup follows the existing receipt-consume path
-    and does NOT schedule background quick_check."""
+    """With a valid handoff receipt, startup skips synchronous pre-listen WAL recovery,
+    consumes the receipt, and still runs quick_check in the background after listening;
+    when that background quick_check fails, cache is marked unavailable in /healthz and
+    requests bypass cache to upstream."""
+    import asyncio
+    import json
+    import logging
+    import threading
     from unittest.mock import create_autospec
 
     import alphaengine_lock as ae_lock
+    import alphaengine_search_cache as aec
 
     cache_db = _isolate_bridge_env(monkeypatch, tmp_path)
     ownership_file = tmp_path / "handoff-journal.json"
     monkeypatch.setenv("DALTON_ALPHAENGINE_OWNERSHIP_FILE", str(ownership_file))
 
-    op_id = "op-r2-valid-receipt"
+    op_id = f"op-r4-valid-receipt-{qc_outcome}"
     ae_lock.set_alphaengine_target_owner(
         ae_lock.OWNER_LEGACY_BRIDGE,
         ownership_file=ownership_file,
@@ -1105,77 +1116,199 @@ def test_startup_valid_handoff_receipt_skips_background_quick_check(
         },
     )
 
-    bridge = rb.ResearchDataBridge(rb.BridgeConfig())
-    cache = bridge._get_alphaengine_search_cache()
-    qc_spy = create_autospec(cache.quick_check_sync, side_effect=AssertionError("must not run on valid receipt"))
-    monkeypatch.setattr(cache, "quick_check_sync", qc_spy)
+    wal_spy = create_autospec(
+        aec.AlphaEngineSearchCache.wal_recover_and_check_sync,
+        side_effect=AssertionError("valid receipt must skip pre-listen WAL recovery"),
+    )
+    monkeypatch.setattr(aec.AlphaEngineSearchCache, "wal_recover_and_check_sync", wal_spy)
 
-    try:
-        res = bridge.initialize_alphaengine_on_startup()
-        assert res["ok"] is True
-        assert res["standby"] is False
-        assert bridge.start_alphaengine_background_quick_check() is None
-        snap = bridge.alphaengine_status_snapshot()
-        assert snap["cache_available"] is True
-        assert snap["cache_bypass"] is False
-        assert snap["quick_check_status"] == "not_run"
-        assert qc_spy.call_count == 0
-    finally:
-        bridge.release_alphaengine_owner_lock()
+    order: list[str] = []
+    qc_started = threading.Event()
+    qc_release = threading.Event()
+    orig_quick_check = aec.AlphaEngineSearchCache.quick_check_sync
 
-
-@pytest.mark.asyncio
-async def test_prepare_handoff_refuses_receipt_when_background_quick_check_failed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When background quick_check marks the cache abnormal, prepare-handoff
-    must not issue a valid receipt so the receiver falls back to no-receipt recovery."""
-    import asyncio
-    from unittest.mock import create_autospec
-
-    import alphaengine_lock as ae_lock
-    import alphaengine_search_cache as aec
-
-    cache_db = _isolate_bridge_env(monkeypatch, tmp_path)
-    qc_stub = create_autospec(
-        aec.AlphaEngineSearchCache.quick_check_sync,
-        return_value={
+    def _controlled_quick_check(self_cache):
+        order.append("quick_check_sync")
+        qc_started.set()
+        qc_release.wait(timeout=5.0)
+        if qc_outcome == "ok":
+            return orig_quick_check(self_cache)
+        return {
             "ok": False,
             "quick_check": "*** in database main *** page 3 is malformed",
-            "quick_check_ms": 4,
-        },
-    )
+            "quick_check_ms": 7,
+        }
+
+    qc_stub = create_autospec(orig_quick_check, side_effect=_controlled_quick_check)
     monkeypatch.setattr(aec.AlphaEngineSearchCache, "quick_check_sync", qc_stub)
 
-    bridge = rb.ResearchDataBridge(rb.BridgeConfig())
-    try:
-        res = bridge.initialize_alphaengine_on_startup()
-        assert res["ok"] is True
-        bg_thread = bridge.start_alphaengine_background_quick_check()
-        assert bg_thread is not None
-        await asyncio.to_thread(bg_thread.join, 5.0)
-        assert not bg_thread.is_alive()
+    server_started = asyncio.Event()
+    stop_server = asyncio.Event()
+    captured_handler: list = []
+    captured_bridge: list = []
 
-        code, body = await bridge.handle_alphaengine_prepare_handoff(
-            "POST",
-            {"operation_id": "op-r3-qc-failed", "timeout_s": 5.0},
-        )
-        assert code == 409
-        assert body["ok"] is False
-        assert body["handoff_ready"] is False
-        assert body["error_code"] == "alphaengine_quick_check_failed"
+    orig_init = rb.ResearchDataBridge.__init__
 
-        receipt = ae_lock.read_handoff_receipt(cache_db)
-        assert receipt is None
-        assert (
-            ae_lock.is_handoff_receipt_valid(
-                receipt, expected_operation_id="op-r3-qc-failed"
-            )
-            is False
-        )
-    finally:
-        bridge.release_alphaengine_owner_lock()
+    def _capture_bridge_init(self, cfg):
+        orig_init(self, cfg)
+        captured_bridge.append(self)
+
+    monkeypatch.setattr(rb.ResearchDataBridge, "__init__", _capture_bridge_init)
+
+    async def _fast_ensure_init(self):
+        self.server_version = "1.5.0"
+        return {"serverInfo": {"version": "1.5.0"}}
+
+    async def _fast_recover_host(self):
+        return {"confirmed": True}
+
+    async def _fast_probe(self):
+        return {"ok": True, "available": False}
+
+    monkeypatch.setattr(
+        rb.ResearchDataBridge,
+        "ensure_initialized",
+        create_autospec(rb.ResearchDataBridge.ensure_initialized, side_effect=_fast_ensure_init),
+    )
+    monkeypatch.setattr(
+        rb.ResearchDataBridge,
+        "recover_host_runner_state_on_startup",
+        create_autospec(rb.ResearchDataBridge.recover_host_runner_state_on_startup, side_effect=_fast_recover_host),
+    )
+    monkeypatch.setattr(
+        rb.ResearchDataBridge,
+        "probe_xreach_version",
+        create_autospec(rb.ResearchDataBridge.probe_xreach_version, side_effect=_fast_probe),
+    )
+    monkeypatch.setattr(
+        rb.ResearchDataBridge,
+        "probe_tmeet_version",
+        create_autospec(rb.ResearchDataBridge.probe_tmeet_version, side_effect=_fast_probe),
+    )
+
+    class _FakeServer:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def serve_forever(self):
+            await stop_server.wait()
+
+    async def _fake_start_server(client_cb, host=None, port=None, **_kw):
+        order.append("start_server")
+        captured_handler.append(client_cb)
+        server_started.set()
+        return _FakeServer()
+
+    monkeypatch.setattr(
+        asyncio,
+        "start_server",
+        create_autospec(asyncio.start_server, side_effect=_fake_start_server),
+    )
+
+    with caplog.at_level(logging.INFO, logger="researchdata_bridge"):
+        main_task = asyncio.create_task(rb.main())
+        try:
+            await asyncio.wait_for(server_started.wait(), timeout=5.0)
+            assert await asyncio.to_thread(qc_started.wait, 5.0) is True
+            assert order == ["start_server", "quick_check_sync"]
+            assert wal_spy.call_count == 0
+
+            consumed_disk = ae_lock.read_handoff_receipt(cache_db)
+            assert isinstance(consumed_disk, dict) and consumed_disk.get("consumed") is True
+
+            header_running, body_running = await _fetch_healthz(captured_handler[0])
+            assert header_running.startswith("HTTP/1.1 200 OK")
+            assert body_running["alphaengine"]["quick_check_status"] == "running"
+
+            qc_release.set()
+            bridge = captured_bridge[0]
+            bg_thread = bridge._alphaengine_quick_check_thread
+            assert bg_thread is not None
+            await asyncio.to_thread(bg_thread.join, 5.0)
+            assert not bg_thread.is_alive()
+            assert qc_stub.call_count == 1
+
+            header_done, body_done = await _fetch_healthz(captured_handler[0])
+            assert header_done.startswith("HTTP/1.1 200 OK")
+            ae_status = body_done["alphaengine"]
+            assert ae_status["standby"] is False
+
+            if qc_outcome == "ok":
+                assert ae_status["quick_check_status"] == "ok"
+                assert ae_status["quick_check_error"] is None
+                assert ae_status["cache_available"] is True
+                assert ae_status["cache_bypass"] is False
+            else:
+                assert ae_status["quick_check_status"] == "failed"
+                assert ae_status["quick_check_error"]
+                assert ae_status["cache_available"] is False
+                assert ae_status["cache_bypass"] is True
+
+                async def _fake_stdio_rpc(requests: list[dict], timeout_s: float = 30.0) -> list[dict]:
+                    req = requests[0]
+                    payload = {
+                        "ok": True,
+                        "status": "ok",
+                        "data": {
+                            "isError": False,
+                            "structuredContent": {
+                                "results": [{"doc_id": "upstream-r4-doc", "title": "Upstream"}],
+                                "returned": 1,
+                                "has_more": False,
+                            },
+                        },
+                    }
+                    return [
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "isError": False,
+                                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                                "structuredContent": payload,
+                            },
+                        }
+                    ]
+
+                monkeypatch.setattr(
+                    bridge,
+                    "_run_stdio_rpc",
+                    create_autospec(bridge._run_stdio_rpc, side_effect=_fake_stdio_rpc),
+                )
+                cache = bridge._get_alphaengine_search_cache()
+                get_spy = create_autospec(cache.get, side_effect=AssertionError("cache.get must be bypassed"))
+                put_spy = create_autospec(cache.put, side_effect=AssertionError("cache.put must be bypassed"))
+                monkeypatch.setattr(cache, "get", get_spy)
+                monkeypatch.setattr(cache, "put", put_spy)
+
+                resp = await bridge.handle_tools_call(
+                    "r4-receipt-qc-fail-search",
+                    {
+                        "name": "research",
+                        "arguments": {
+                            "route": "alphaengine",
+                            "operation": "search_library",
+                            "query": "NVDA",
+                        },
+                    },
+                )
+                sc = resp["result"]["structuredContent"]
+                assert sc["ok"] is True
+                assert sc["_bridge_cache"]["status"] == "bypass"
+                assert sc["data"]["structuredContent"]["results"][0]["doc_id"] == "upstream-r4-doc"
+                assert get_spy.call_count == 0
+                assert put_spy.call_count == 0
+        finally:
+            qc_release.set()
+            stop_server.set()
+            await asyncio.wait_for(main_task, timeout=5.0)
+
+    if qc_outcome == "failed":
+        error_recs = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any("quick_check" in r.getMessage() and "unavailable" in r.getMessage() for r in error_recs)
 
 
 @pytest.mark.asyncio
@@ -1185,7 +1318,8 @@ async def test_prepare_handoff_joins_running_quick_check_before_wal_checkpoint(
 ) -> None:
     """prepare-handoff waits for an in-flight background quick_check thread to close
     its WAL read snapshot before running wal_checkpoint(TRUNCATE), avoiding spurious
-    busy=1 409s, and respects the handoff timeout / late failure result."""
+    busy=1 409s, respects the handoff timeout, and still issues a receipt after
+    quick_check exits (the receiver runs its own post-listen background quick_check)."""
     import asyncio
     import sqlite3
     import threading
@@ -1263,7 +1397,7 @@ async def test_prepare_handoff_joins_running_quick_check_before_wal_checkpoint(
         bridge.release_alphaengine_owner_lock()
 
     # Case 2: quick_check outlasts handoff timeout -> 503 drain_timeout, no receipt
-    # Case 3: once quick_check finishes with failure, retry returns 409 without receipt
+    # Case 3: once quick_check finishes (even with failure), retry joins and issues receipt normally
     qc2_started = threading.Event()
     qc2_release = threading.Event()
 
@@ -1301,21 +1435,22 @@ async def test_prepare_handoff_joins_running_quick_check_before_wal_checkpoint(
             expected_operation_id="op-r3-join-timeout",
         )
 
-        # Retry while quick_check is finishing with failure -> joins and refuses receipt
+        # Retry while quick_check is finishing with failure -> joins and issues receipt normally
         retry_task = asyncio.create_task(
             bridge2.handle_alphaengine_prepare_handoff(
-                "POST", {"operation_id": "op-r3-join-late-fail", "timeout_s": 5.0}
+                "POST", {"operation_id": "op-r4-join-after-fail", "timeout_s": 5.0}
             )
         )
         await asyncio.sleep(0.05)
         qc2_release.set()
-        code_fail, body_fail = await asyncio.wait_for(retry_task, timeout=5.0)
-        assert code_fail == 409
-        assert body_fail["error_code"] == "alphaengine_quick_check_failed"
-        assert body_fail["handoff_ready"] is False
-        assert not ae_lock.is_handoff_receipt_valid(
+        code_retry, body_retry = await asyncio.wait_for(retry_task, timeout=5.0)
+        assert code_retry == 200
+        assert body_retry["ok"] is True
+        assert body_retry["handoff_ready"] is True
+        assert body_retry["wal_checkpoint_busy"] == 0
+        assert ae_lock.is_handoff_receipt_valid(
             ae_lock.read_handoff_receipt(cache_db),
-            expected_operation_id="op-r3-join-late-fail",
+            expected_operation_id="op-r4-join-after-fail",
         )
     finally:
         qc2_release.set()

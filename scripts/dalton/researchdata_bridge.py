@@ -8435,9 +8435,11 @@ class ResearchDataBridge:
         """Acquire `.alphaengine.owner.lock` when target_owner == legacy_bridge_8960; else enter standby.
 
         Receipt is accepted ONLY when `operation_id` matches the current handoff journal's
-        `operation_id` AND `sealed is True` AND `wal_checkpoint_busy == 0`. Otherwise runs
-        synchronous `wal_checkpoint(TRUNCATE)` while holding the lock and schedules read-only
-        `PRAGMA quick_check(1)` to run in a background thread after the server starts listening.
+        `operation_id` AND `sealed is True` AND `wal_checkpoint_busy == 0`. A valid receipt
+        skips synchronous pre-listen WAL recovery (`wal_checkpoint(TRUNCATE)`); otherwise
+        runs synchronous `wal_checkpoint(TRUNCATE)` while holding the lock. In both cases,
+        read-only `PRAGMA quick_check(1)` is scheduled to run in a background thread after
+        the server starts listening.
 
         In Batch 4 observation / cutover / rollback states, any lock acquisition, WAL recovery,
         or ledger reconciliation failure keeps the bridge fail-closed in standby and logs an alert.
@@ -8570,6 +8572,7 @@ class ResearchDataBridge:
                 )
                 if not init_ok:
                     raise RuntimeError("AlphaEngine cache initialize_sync failed on valid receipt")
+                deferred_quick_check = True
             else:
                 t0_wal = time.monotonic()
                 wal_detail = ""
@@ -8888,26 +8891,6 @@ class ResearchDataBridge:
                     "owner_lock_held": False,
                     "standby": bool(self._alphaengine_standby),
                     "error": "Lost .alphaengine.owner.lock before sealing cache.",
-                }
-
-            if (
-                getattr(self, "_alphaengine_quick_check_status", "not_run") == "failed"
-                or bool(getattr(self, "_alphaengine_cache_bypass", False))
-            ):
-                self._alphaengine_handoff_ready = False
-                return 409, {
-                    "ok": False,
-                    "handoff_ready": False,
-                    "status": "quick_check_failed",
-                    "error_code": "alphaengine_quick_check_failed",
-                    "draining": True,
-                    "owner_lock_held": self._alphaengine_lock_held(),
-                    "quick_check_status": str(
-                        getattr(self, "_alphaengine_quick_check_status", "not_run")
-                    ),
-                    "quick_check_error": getattr(self, "_alphaengine_quick_check_error", None),
-                    "cache_bypass": bool(getattr(self, "_alphaengine_cache_bypass", False)),
-                    "error": "AlphaEngine cache failed background quick_check; refusing to issue handoff receipt.",
                 }
 
             # Step 3: verify 5-field usage sync, fsync logs, seal & WAL checkpoint(TRUNCATE)
