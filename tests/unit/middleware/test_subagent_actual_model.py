@@ -1,4 +1,4 @@
-"""Unit tests for subagent actual-model tracking and passthrough (lane 155)."""
+"""Unit tests for subagent final-model tracking, persistence, and passthrough (lane 155)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,14 @@ from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
 )
 from ptc_agent.agent.middleware.background_subagent.workflow.emitter import (
     WORKFLOW_FRAME_FIELDS,
+    WorkflowEmitter,
 )
+from src.dalton.services.team_model_catalog.snapshot import (
+    TURN_SNAPSHOT_SCHEMA,
+    RouteFingerprint,
+    verify_resume_route,
+)
+from src.llms.llm import LLM, ModelConfig
 from src.server.database.runs import subagent_runs as sr_db
 from src.server.services.history.projector import _projected_run_frame
 from src.server.services.history.task_status import (
@@ -40,8 +47,10 @@ from src.server.services.subagent_run_coordinator import SubagentRunCoordinator
 
 
 @pytest.mark.asyncio
-async def test_event_capture_records_last_actual_model_across_mid_run_switch():
-    """Mid-run ModelResilienceMiddleware switches overwrite task.actual_model with the last model used."""
+async def test_event_capture_records_last_actual_model_and_hidden_catalog_display_name(
+    monkeypatch,
+):
+    """Mid-run switches overwrite task.actual_model and retain runtime catalog display_name even for hidden models."""
     registry = BackgroundTaskRegistry()
     task = await registry.register(
         tool_call_id="tc-model-1",
@@ -51,12 +60,23 @@ async def test_event_capture_records_last_actual_model_across_mid_run_switch():
     )
     mw = SubagentEventCaptureMiddleware(registry=registry)
 
+    fake_mc = create_autospec(ModelConfig, instance=True)
+    fake_mc.get_model_config.side_effect = lambda key: {
+        "primary-model": {"provider": "anthropic", "display_name": "Team Primary"},
+        "hidden-fallback": {
+            "provider": "openai",
+            "display_name": "Team Hidden Fallback",
+            "visible": False,
+        },
+    }.get(key)
+    monkeypatch.setattr(LLM, "get_model_config", classmethod(lambda cls: fake_mc))
+
     primary_client = SimpleNamespace(
         metadata={"manifest_model": "primary-model", "pricing_provider": "anthropic"}
     )
     fallback_client = SimpleNamespace(
         metadata={
-            "manifest_model": "fallback-model",
+            "manifest_model": "hidden-fallback",
             "pricing_provider": "openai",
             "reasoning_effort": "high",
         }
@@ -69,22 +89,112 @@ async def test_event_capture_records_last_actual_model_across_mid_run_switch():
     try:
         await mw.awrap_model_call(SimpleNamespace(model=primary_client), _ok_handler)
         assert task.actual_model_key == "primary-model"
-        assert task.actual_model == {"id": "primary-model", "provider": "anthropic"}
+        assert task.actual_model == {
+            "id": "primary-model",
+            "provider": "anthropic",
+            "display_name": "Team Primary",
+        }
 
         await mw.awrap_model_call(SimpleNamespace(model=fallback_client), _ok_handler)
-        assert task.actual_model_key == "fallback-model"
+        assert task.actual_model_key == "hidden-fallback"
         assert task.actual_model == {
-            "id": "fallback-model",
+            "id": "hidden-fallback",
             "provider": "openai",
             "effort": "high",
+            "display_name": "Team Hidden Fallback",
         }
     finally:
         current_background_tool_call_id.reset(token)
 
 
 @pytest.mark.asyncio
-async def test_settle_terminal_run_forwards_actual_model_to_ledger_and_run_end():
-    """_settle_terminal_run forwards task.actual_model(_key) to finalize_task_run and append_run_end."""
+async def test_finalize_preserves_admission_model_for_resume_verification(
+    mock_db_connection, mock_cursor, monkeypatch
+):
+    """finalize_task_run writes final_model(_key) separately so admission model/actual_model_key stay intact for resume checks."""
+    admitted_facts = {
+        "model": {"id": "model-a", "provider": "anthropic"},
+        "actual_model_key": "model-a",
+        "effective_catalog_snapshot": {
+            "schema": TURN_SNAPSHOT_SCHEMA,
+            "models": {
+                "model-a": {
+                    "provider": "anthropic",
+                    "model_id": "claude-a",
+                    "bound_base_url": "https://a.example/v1",
+                    "key_fingerprint": "fp-a-1",
+                    "billing": "cash",
+                }
+            },
+        },
+    }
+
+    captured_patch: dict = {}
+
+    async def _exec(sql, params=None):
+        if params and len(params) == 6:
+            captured_patch.update(params[4].obj)
+
+    mock_cursor.execute.side_effect = _exec
+    mock_cursor.fetchone.return_value = {
+        "task_run_id": "run-1",
+        "thread_id": "t-1",
+        "task_id": "abc123",
+        "status": "completed",
+        "replay_facts": {**admitted_facts},
+    }
+    monkeypatch.setattr(sr_db, "_settle_steers", AsyncMock(side_effect=lambda conn, row: row))
+    monkeypatch.setattr(sr_db, "_enqueue_report_back_job", AsyncMock())
+
+    await sr_db.finalize_task_run(
+        task_run_id="run-1",
+        status="completed",
+        final_model={
+            "id": "model-b",
+            "provider": "openai",
+            "effort": "high",
+            "display_name": "Model B",
+        },
+        final_model_key="model-b",
+    )
+
+    assert "model" not in captured_patch
+    assert "actual_model_key" not in captured_patch
+    assert captured_patch["final_model_key"] == "model-b"
+    assert captured_patch["final_model"] == {
+        "id": "model-b",
+        "provider": "openai",
+        "effort": "high",
+        "display_name": "Model B",
+    }
+
+    merged_row = {
+        "task_run_id": "run-1",
+        "replay_facts": {**admitted_facts, **captured_patch},
+    }
+    # Resume check still resolves admission model-a against its snapshot and catches a rotated credential on model-a.
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as exc_info:
+        await verify_resume_route(
+            "run-1",
+            RouteFingerprint(
+                model_key="model-a",
+                provider="anthropic",
+                model_id="claude-a",
+                bound_base_url="https://a.example/v1",
+                key_fingerprint="fp-a-rotated",
+                billing="cash",
+            ),
+            is_subagent=True,
+            run_row=merged_row,
+        )
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_settle_terminal_run_forwards_final_model_and_omits_when_no_call():
+    """_settle_terminal_run forwards confirmed final_model and passes None when cancelled before any model call."""
     settled_at = datetime.datetime(2026, 12, 1, 8, 0, tzinfo=datetime.timezone.utc)
     ledger = create_autospec(SubagentRunCoordinator, instance=True)
     ledger.finalize_task_run = AsyncMock(
@@ -96,8 +206,8 @@ async def test_settle_terminal_run_forwards_actual_model_to_ledger_and_run_end()
                 "status": "completed",
                 "finalized_at": settled_at,
                 "replay_facts": {
-                    "model": {"id": "fallback-model", "provider": "openai"},
-                    "actual_model_key": "fallback-model",
+                    "model": {"id": "admitted-a", "provider": "anthropic"},
+                    "actual_model_key": "admitted-a",
                 },
             },
         }
@@ -106,37 +216,60 @@ async def test_settle_terminal_run_forwards_actual_model_to_ledger_and_run_end()
 
     registry = BackgroundTaskRegistry()
     registry.run_ledger = ledger
-    task = BackgroundTask(
+
+    # Case 1: confirmed model call completed on fallback-b
+    ran_task = BackgroundTask(
         tool_call_id="tc-settle-1",
         task_id="abc123",
         description="Check filings",
         prompt="Check filings",
         subagent_type="research",
         task_run_id="run-42",
-        actual_model_key="fallback-model",
-        actual_model={"id": "fallback-model", "provider": "openai"},
+        actual_model_key="fallback-b",
+        actual_model={"id": "fallback-b", "provider": "openai", "display_name": "Fallback B"},
     )
-
     await _settle_terminal_run(
-        task,
+        ran_task,
         ledger_status="completed",
         ledger_failure=None,
         registry=registry,
         namespace_owner=None,
     )
+    assert ledger.finalize_task_run.await_args.kwargs["final_model_key"] == "fallback-b"
+    assert ledger.finalize_task_run.await_args.kwargs["final_model"]["id"] == "fallback-b"
+    assert ledger.append_run_end.await_args.kwargs["final_model_key"] == "fallback-b"
+    assert ledger.append_run_end.await_args.kwargs["final_model"]["id"] == "fallback-b"
 
-    fin_kwargs = ledger.finalize_task_run.await_args.kwargs
-    assert fin_kwargs["actual_model_key"] == "fallback-model"
-    assert fin_kwargs["actual_model"] == {"id": "fallback-model", "provider": "openai"}
-
-    end_kwargs = ledger.append_run_end.await_args.kwargs
-    assert end_kwargs["actual_model"] == "fallback-model"
-    assert end_kwargs["model"] == {"id": "fallback-model", "provider": "openai"}
+    # Case 2: cancelled before any model call occurred (never falls back to admission replay_facts.model)
+    ledger.finalize_task_run.reset_mock()
+    ledger.append_run_end.reset_mock()
+    queued_task = BackgroundTask(
+        tool_call_id="tc-settle-2",
+        task_id="abc124",
+        description="Queued task",
+        prompt="Queued task",
+        subagent_type="research",
+        task_run_id="run-43",
+    )
+    queued_task.mark_cancelled()
+    await _settle_terminal_run(
+        queued_task,
+        ledger_status="cancelled",
+        ledger_failure=None,
+        registry=registry,
+        namespace_owner=None,
+    )
+    assert ledger.finalize_task_run.await_args.kwargs["final_model_key"] is None
+    assert ledger.finalize_task_run.await_args.kwargs["final_model"] is None
+    assert ledger.append_run_end.await_args.kwargs["final_model_key"] is None
+    assert ledger.append_run_end.await_args.kwargs["final_model"] is None
 
 
 @pytest.mark.asyncio
-async def test_coordinator_lane_open_and_run_end_carry_actual_model(monkeypatch):
-    """lane_open and run_end v2 frames carry actual_model (and model) to live clients."""
+async def test_coordinator_run_end_carries_final_model_and_lane_open_stays_admission_only(
+    monkeypatch,
+):
+    """lane_open carries no actual_model/final_model; run_end carries final_model only when confirmed."""
     captured_frames: list[tuple[str, dict]] = []
 
     class _FakeCacheClient:
@@ -166,8 +299,8 @@ async def test_coordinator_lane_open_and_run_end_carry_actual_model(monkeypatch)
     run_id = await coord.start_task_run(
         task_id="xyz789",
         cause="init",
-        model=None,
-        actual_model_key="fallback-no-provider",
+        model={"id": "admitted-a", "provider": "anthropic"},
+        actual_model_key="admitted-a",
     )
     assert run_id == "run-99"
 
@@ -177,69 +310,107 @@ async def test_coordinator_lane_open_and_run_end_carry_actual_model(monkeypatch)
         task_id="xyz789",
         outcome="completed",
         finalized_at=settled_at,
-        model={"id": "fallback-final", "provider": "openai"},
-        actual_model="fallback-final",
+        final_model={"id": "fallback-final", "provider": "openai", "display_name": "Fallback Final"},
+        final_model_key="fallback-final",
+    )
+    await coord.append_run_end(
+        "run-100",
+        task_id="xyz790",
+        outcome="cancelled",
+        finalized_at=settled_at,
+        final_model=None,
+        final_model_key=None,
     )
 
     assert captured_frames[0][0] == "lane_open"
-    assert captured_frames[0][1]["actual_model"] == "fallback-no-provider"
+    assert "actual_model" not in captured_frames[0][1]
+    assert "final_model" not in captured_frames[0][1]
+
     assert captured_frames[1][0] == "run_end"
-    assert captured_frames[1][1]["actual_model"] == "fallback-final"
-    assert captured_frames[1][1]["model"] == {"id": "fallback-final", "provider": "openai"}
+    assert captured_frames[1][1]["final_model_key"] == "fallback-final"
+    assert captured_frames[1][1]["final_model"] == {
+        "id": "fallback-final",
+        "provider": "openai",
+        "display_name": "Fallback Final",
+    }
+
+    assert captured_frames[2][0] == "run_end"
+    assert "final_model" not in captured_frames[2][1]
+    assert "final_model_key" not in captured_frames[2][1]
 
 
 @pytest.mark.asyncio
-async def test_task_status_and_replay_stamp_passthrough_actual_model(monkeypatch):
-    """Task status/replay uses actual_model_key over stale admission model and omits it on old rows."""
+async def test_task_status_and_replay_stamp_read_final_model_only_and_resolve_hidden_display_name(
+    monkeypatch,
+):
+    """Status/replay expose final_model only when confirmed, preserving admission model and hidden display_name."""
+    fake_mc = create_autospec(ModelConfig, instance=True)
+    fake_mc.get_model_config.side_effect = lambda key: {
+        "hidden-b": {"provider": "openai", "display_name": "Team Hidden B", "visible": False},
+    }.get(key)
+    monkeypatch.setattr(LLM, "get_model_config", classmethod(lambda cls: fake_mc))
+
     latest_mock = create_autospec(
         sr_db.get_latest_run_details,
         return_value={
-            "t-new": {
+            "t-ran": {
                 "status": "completed",
                 "error": None,
                 "error_type": None,
                 "last_activity_at": None,
-                "latest_run_id": "run-new",
+                "latest_run_id": "run-ran",
                 "started_at": None,
                 "finalized_at": None,
-                # Simulates stale admission model after a mid-run fallback updated actual_model_key
-                "model": {"id": "primary-model", "provider": "anthropic"},
-                "actual_model_key": "fallback-only-key",
+                "model": {"id": "admitted-a", "provider": "anthropic"},
+                "final_model_key": "hidden-b",
+                "final_model": {"id": "hidden-b", "effort": "high"},
             },
-            "t-old": {
-                "status": "completed",
+            "t-cancelled-queued": {
+                "status": "cancelled",
                 "error": None,
                 "error_type": None,
                 "last_activity_at": None,
-                "latest_run_id": "run-old",
+                "latest_run_id": "run-cancel",
                 "started_at": None,
                 "finalized_at": None,
-                "model": None,
-                "actual_model_key": None,
+                "model": {"id": "admitted-a", "provider": "anthropic"},
+                "final_model_key": None,
+                "final_model": None,
             },
         },
     )
     monkeypatch.setattr(sr_db, "get_latest_run_details", latest_mock)
 
-    details = await resolve_task_details("thread-1", ["t-new", "t-old"])
+    details = await resolve_task_details("thread-1", ["t-ran", "t-cancelled-queued"])
 
-    stamped_new = stamp_task_artifact_data(
-        {"artifact_type": "task", "payload": {"task_id": "t-new", "task_run_id": "run-new"}},
+    stamped_ran = stamp_task_artifact_data(
+        {"artifact_type": "task", "payload": {"task_id": "t-ran", "task_run_id": "run-ran"}},
         details,
     )
-    assert stamped_new["payload"]["actual_model"] == "fallback-only-key"
-    assert stamped_new["payload"].get("model") != {"id": "primary-model", "provider": "anthropic"}
+    assert stamped_ran["payload"]["model"] == {"id": "admitted-a", "provider": "anthropic"}
+    assert stamped_ran["payload"]["final_model_key"] == "hidden-b"
+    assert stamped_ran["payload"]["final_model"] == {
+        "id": "hidden-b",
+        "provider": "openai",
+        "effort": "high",
+        "display_name": "Team Hidden B",
+    }
 
-    stamped_old = stamp_task_artifact_data(
-        {"artifact_type": "task", "payload": {"task_id": "t-old", "task_run_id": "run-old"}},
+    stamped_cancelled = stamp_task_artifact_data(
+        {
+            "artifact_type": "task",
+            "payload": {"task_id": "t-cancelled-queued", "task_run_id": "run-cancel"},
+        },
         details,
     )
-    assert "actual_model" not in stamped_old["payload"]
-    assert "model" not in stamped_old["payload"]
+    assert "final_model" not in stamped_cancelled["payload"]
+    assert "final_model_key" not in stamped_cancelled["payload"]
 
 
-def test_workflow_child_record_and_lifecycle_frame_include_actual_model():
-    """Workflow children persist actual_model in children/*.json, frames, and replay projection."""
+@pytest.mark.asyncio
+async def test_workflow_child_final_model_shared_by_completion_and_cancel():
+    """Workflow child_done shares _final_child_model across completion & cancellation, omitting when no call ran."""
+    final_rec = {"id": "gpt-5.4-oauth", "provider": "openai", "display_name": "GPT-5.4"}
     with_model = _ChildRun(
         seq=0,
         label="Draft section",
@@ -248,44 +419,78 @@ def test_workflow_child_record_and_lifecycle_frame_include_actual_model():
         started_at=100.0,
         ended_at=112.0,
         status="ok",
-        actual_model="gpt-5.4-oauth",
+        final_model=final_rec,
     )
-    assert with_model.to_record()["actual_model"] == "gpt-5.4-oauth"
+    assert with_model.to_record()["final_model"] == final_rec
 
     without_model = _ChildRun(
         seq=1,
-        label="Legacy step",
+        label="Cancelled before call",
         phase=None,
         subagent_type="research",
         started_at=100.0,
         ended_at=105.0,
-        status="ok",
+        status="cancelled",
     )
-    assert "actual_model" not in without_model.to_record()
+    assert "final_model" not in without_model.to_record()
 
-    assert "actual_model" in WORKFLOW_FRAME_FIELDS
+    assert "final_model" in WORKFLOW_FRAME_FIELDS
     projected = _projected_run_frame(
         {
             "agent": "task:wf1",
             "run_id": "wf1",
             "phase": "child_done",
             "seq": 0,
-            "status": "ok",
-            "actual_model": "gpt-5.4-oauth",
+            "status": "cancelled",
+            "final_model": final_rec,
         }
     )
-    assert projected["actual_model"] == "gpt-5.4-oauth"
+    assert projected["final_model"] == final_rec
 
-    # WorkflowDriver._actual_child_model prefers executed task.actual_model_key over dispatch runs_on
-    driver_stub = WorkflowDriver.__new__(WorkflowDriver)
-    driver_stub.spec = SimpleNamespace(dispatcher=SimpleNamespace(middleware=None))
-    child_task = BackgroundTask(
-        tool_call_id="tc-wf-child",
-        task_id="wfch01",
+    # Test _emit_child_cancelled directly for both (a) answered on model B before cancel, (b) cancelled before any call
+    emitted: list[dict] = []
+    emitter = create_autospec(WorkflowEmitter, instance=True)
+
+    async def _capture_emit(event, **fields):
+        emitted.append({"event": event, **fields})
+
+    emitter.emit = AsyncMock(side_effect=_capture_emit)
+
+    driver = WorkflowDriver.__new__(WorkflowDriver)
+    driver._emitter = emitter
+    driver._accrued = {}
+    driver._tokens_spent = 0
+
+    task_ran = BackgroundTask(
+        tool_call_id="tc-c1",
+        task_id="c1",
         description="Draft",
         prompt="Draft",
         subagent_type="general-purpose",
-        actual_model_key="fallback-pool-model",
+        actual_model_key="gpt-5.4-oauth",
+        actual_model=dict(final_rec),
     )
-    child_task.runs_on = SimpleNamespace(name="initial-model")
-    assert driver_stub._actual_child_model("general-purpose", child_task) == "fallback-pool-model"
+    task_queued = BackgroundTask(
+        tool_call_id="tc-c2",
+        task_id="c2",
+        description="Queued",
+        prompt="Queued",
+        subagent_type="research",
+    )
+    task_queued.runs_on = SimpleNamespace(name="admitted-never-called")
+
+    driver._inflight = {
+        0: {"task": task_ran, "phase": "Write", "started_at": 100.0},
+        1: {"task": task_queued, "phase": "Write", "started_at": 100.0},
+    }
+
+    await driver._emit_child_cancelled(0)
+    await driver._emit_child_cancelled(1)
+
+    assert emitted[0]["event"] == "child_done"
+    assert emitted[0]["status"] == "cancelled"
+    assert emitted[0]["final_model"] == final_rec
+
+    assert emitted[1]["event"] == "child_done"
+    assert emitted[1]["status"] == "cancelled"
+    assert emitted[1]["final_model"] is None

@@ -1,5 +1,5 @@
-import { useCallback, useContext, useMemo } from 'react';
-import { QueryClient, QueryClientContext, useQuery } from '@tanstack/react-query'; // DALTON-HOOK(subagent-actual-model)
+import { useCallback, useMemo } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { getAvailableModels } from '@/api/model';
 import { getModelDisplayName } from '@/components/ui/chat-input.helpers';
@@ -23,26 +23,17 @@ export function useModelName(): (id: string) => string {
   return useCallback((id: string) => getModelDisplayName(id, metadata), [metadata]);
 }
 
-// DALTON-HOOK(subagent-actual-model): allow cache-only reads outside a QueryClientProvider (e.g. isolated component tests).
-const FALLBACK_QUERY_CLIENT = new QueryClient({
-  defaultOptions: { queries: { enabled: false, retry: false } },
-});
-
 /** The catalog's model entries with the user's own laid over them, as the
  *  composer reads them, so a model saved from a gateway's catalog is named as
  *  the catalog names it. Undefined until the composer has loaded the catalog. */
 export function useModelMetadata(): Record<string, ModelMetadataEntry> | undefined {
-  const contextClient = useContext(QueryClientContext);
   const { data } = useCachedModels();
-  const { data: preferences } = useQuery(
-    {
-      queryKey: queryKeys.user.preferences(),
-      queryFn: getPreferences as () => Promise<UserPreferences>,
-      enabled: false,
-      meta: CACHE_ONLY_META,
-    },
-    contextClient ?? FALLBACK_QUERY_CLIENT,
-  );
+  const { data: preferences } = useQuery({
+    queryKey: queryKeys.user.preferences(),
+    queryFn: getPreferences as () => Promise<UserPreferences>,
+    enabled: false,
+    meta: CACHE_ONLY_META,
+  });
   return useMemo(() => {
     if (!data?.model_metadata) return undefined;
     const { rows } = indexCatalog(data.provider_catalog ?? [], ownProviderNames(modelPrefs(preferences).custom_providers));
@@ -51,16 +42,12 @@ export function useModelMetadata(): Record<string, ModelMetadataEntry> | undefin
 }
 
 function useCachedModels() {
-  const contextClient = useContext(QueryClientContext);
-  return useQuery(
-    {
-      queryKey: queryKeys.models.all,
-      queryFn: getAvailableModels,
-      enabled: false,
-      meta: CACHE_ONLY_META,
-    },
-    contextClient ?? FALLBACK_QUERY_CLIENT,
-  );
+  return useQuery({
+    queryKey: queryKeys.models.all,
+    queryFn: getAvailableModels,
+    enabled: false,
+    meta: CACHE_ONLY_META,
+  });
 }
 
 /** Who pays for a call on `model`, as its tag reads, from the `billing_type`

@@ -8,6 +8,7 @@
  * than a guess.
  */
 import type { RunModel, SubagentTaskRecord } from '@/types/chat';
+import { resolveSubagentModelValue } from '../../../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 import { CREDIT_STOP_ERROR_TYPE } from '@/types/sse';
 import { formatClock, formatTook, type TFn } from '@/lib/elapsed';
 import type { SubagentTelemetry } from '../../../session/subagents/resolveSubagentTelemetry';
@@ -182,11 +183,12 @@ export function describeMember(
   const startMs = ran
     ? telemetry?.startedAtMs ?? (live ? launchedAt(member.toolCallProcess) : undefined)
     : undefined;
-  // DALTON-HOOK(subagent-actual-model): reflect final actualModel even if provider was absent.
+  // DALTON-HOOK(subagent-actual-model): reuse shared model selector; never fall back to admission model on stopped/failed runs.
   const model = ran
-    ? (telemetry?.actualModel && telemetry.model?.id !== telemetry.actualModel
-        ? { id: telemetry.actualModel, provider: '' }
-        : telemetry?.model ?? (telemetry?.actualModel ? { id: telemetry.actualModel, provider: '' } : undefined))
+    ? resolveSubagentModelValue(
+        telemetry?.finalModel,
+        kind === 'stopped' || kind === 'failed' ? undefined : telemetry?.model,
+      )
     : undefined;
   return {
     id: member.subagentId,

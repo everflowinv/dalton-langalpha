@@ -12,7 +12,7 @@
  */
 
 import type { RunModel } from '@/types/chat';
-import { parseRunModel } from '../../utils/runModel';
+import { parseFinalModel, parseRunModel } from '../../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 
 /** One run of a task, as far as it is known. */
 export interface TaskRun {
@@ -26,8 +26,8 @@ export interface TaskRun {
   finishedAtMs?: number;
   /** The model it ran on; absent on a run from before the server sent it. */
   model?: RunModel;
-  // DALTON-HOOK(subagent-actual-model): final executed model key (covers fallback or missing provider).
-  actualModel?: string;
+  // DALTON-HOOK(subagent-actual-model): confirmed final executed model (absent when no model call occurred).
+  finalModel?: RunModel;
 }
 
 /** What a writer learned of a run, its task aside. */
@@ -36,27 +36,28 @@ export type TaskRunFacts = Omit<TaskRun, 'taskId'>;
 export type TaskRunIndex = ReadonlyMap<string, TaskRun>;
 
 /** The facts the server stamps on a launch's artifact and the status route
- *  (`started_ms`, `finished_ms`, `model`, `actual_model`), each only when present. */
+ *  (`started_ms`, `finished_ms`, `model`, `final_model`, `final_model_key`), each only when present. */
 export function taskRunFromWire(p: {
   started_ms?: unknown;
   finished_ms?: unknown;
   model?: unknown;
-  actual_model?: unknown; // DALTON-HOOK(subagent-actual-model)
+  final_model?: unknown; // DALTON-HOOK(subagent-actual-model)
+  final_model_key?: unknown; // DALTON-HOOK(subagent-actual-model)
 }): TaskRunFacts {
   const model = parseRunModel(p.model);
-  const actualModel = typeof p.actual_model === 'string' && p.actual_model.trim() ? p.actual_model.trim() : undefined;
+  const finalModel = parseFinalModel(p.final_model, p.final_model_key);
   return {
     ...(typeof p.started_ms === 'number' ? { startedAtMs: p.started_ms } : {}),
     ...(typeof p.finished_ms === 'number' ? { finishedAtMs: p.finished_ms } : {}),
     ...(model ? { model } : {}),
-    ...(actualModel ? { actualModel } : {}),
+    ...(finalModel ? { finalModel } : {}),
   };
 }
 
-const FACT_KEYS = ['launchToolCallId', 'startedAtMs', 'finishedAtMs', 'model', 'actualModel'] as const;
+const FACT_KEYS = ['launchToolCallId', 'startedAtMs', 'finishedAtMs', 'model', 'finalModel'] as const;
 
 const sameModel = (a: RunModel | undefined, b: RunModel | undefined): boolean =>
-  a === b || (!!a && !!b && a.id === b.id && a.provider === b.provider && a.effort === b.effort);
+  a === b || (!!a && !!b && a.id === b.id && a.provider === b.provider && a.effort === b.effort && a.displayName === b.displayName);
 
 /**
  * `index` with `patch` filed under `runId`: each fact the patch defines fills
@@ -69,7 +70,12 @@ export function putTaskRun(index: TaskRunIndex, runId: string, patch: TaskRun): 
   for (const key of FACT_KEYS) {
     const value = patch[key];
     if (value === undefined) continue;
-    const same = key === 'model' ? sameModel(next.model, patch.model) : next[key] === value;
+    const same =
+      key === 'model'
+        ? sameModel(next.model, patch.model)
+        : key === 'finalModel'
+          ? sameModel(next.finalModel, patch.finalModel)
+          : next[key] === value;
     if (!same) next = { ...next, [key]: value };
   }
   if (next === prev || (!prev && FACT_KEYS.every((key) => next[key] === undefined))) return index;

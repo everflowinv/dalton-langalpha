@@ -20,12 +20,6 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { Loader } from '@/components/ui/loader';
-// DALTON-HOOK(subagent-actual-model): reuse shared model mark + catalog display-name helpers.
-import { ModelMark } from '@/components/model/ModelMark';
-import { getModelDisplayName } from '@/components/ui/chat-input.helpers';
-import { useModelMetadata } from '@/hooks/useModelName';
-import { effortLabelFor } from '@/lib/effortLabels';
-import type { RunModel } from '@/types/chat';
 import type { SubagentDisplayStatus } from '../session/subagents/subagentStatus';
 // Types only: the nav tree loads this module on first paint, and the row kit
 // pulls in framer, so the row status is drawn with the row (`SubagentRow`).
@@ -259,87 +253,3 @@ export const SUBAGENT_ROW_UI: Record<SubagentRowKind, SubagentRowUi> = {
   resumed: { labelKey: 'chat.taskCard.statusResumed', glyph: RotateCw, live: false, danger: false },
   unknown: { labelKey: null, live: false, danger: false },
 };
-
-// DALTON-HOOK(subagent-actual-model): shared small model label for subagent result surfaces.
-export type SubagentModelInput = RunModel | string | null | undefined;
-
-/** Pick the most authoritative model reference for a subagent run. */
-export function resolveSubagentModelValue(
-  model: RunModel | null | undefined,
-  actualModel: string | null | undefined,
-): SubagentModelInput {
-  const actualKey = typeof actualModel === 'string' && actualModel.trim() ? actualModel.trim() : null;
-  if (actualKey) {
-    if (model && model.id === actualKey) return model;
-    return actualKey;
-  }
-  return model ?? null;
-}
-
-/**
- * Small model badge for subagent result views (SubagentStatusBar, DetailPanel /
- * ToolCallDetailView, and WorkflowChildRow). Reads the catalog's display name
- * (never printing raw internal keys when metadata is loaded), uses existing
- * theme tokens, and renders nothing when no model info exists (old records).
- */
-export function SubagentModelBadge({
-  model,
-  variant = 'pill',
-  fontSize,
-}: {
-  model: SubagentModelInput;
-  variant?: 'pill' | 'inline';
-  fontSize?: string;
-}): React.ReactElement | null {
-  const { t } = useTranslation();
-  const metadata = useModelMetadata();
-  const modelId = typeof model === 'string' ? model.trim() : model?.id?.trim();
-  if (!modelId) return null;
-
-  const displayName = getModelDisplayName(modelId, metadata);
-  if (!displayName) return null;
-
-  const provider = metadata?.[modelId]?.provider ?? (typeof model === 'object' ? model?.provider : undefined);
-  const effort = typeof model === 'object' ? effortLabelFor(t, model?.effort ?? null) : null;
-  const fullLabel = effort ? t('chat.runModel.withEffort', { model: displayName, effort }) : displayName;
-
-  if (variant === 'inline') {
-    return (
-      <span
-        data-testid="subagent-model-badge"
-        title={fullLabel}
-        style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 4,
-          color: 'var(--color-text-quaternary)',
-          whiteSpace: 'nowrap',
-          flexShrink: 0,
-          fontSize,
-          maxWidth: 160,
-        }}
-      >
-        <ModelMark provider={provider} className="h-3 w-3" />
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {displayName}
-        </span>
-      </span>
-    );
-  }
-
-  return (
-    <span
-      data-testid="subagent-model-badge"
-      title={fullLabel}
-      className="inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded max-w-full min-w-0"
-      style={{
-        backgroundColor: 'var(--color-border-muted)',
-        color: 'var(--color-text-tertiary)',
-      }}
-    >
-      <ModelMark provider={provider} className="h-3 w-3" />
-      <span className="truncate">{displayName}</span>
-      {effort && <span className="shrink-0 opacity-80">{effort}</span>}
-    </span>
-  );
-}

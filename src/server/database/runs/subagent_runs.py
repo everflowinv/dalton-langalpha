@@ -630,8 +630,8 @@ async def finalize_task_run(
     status: str,
     failure: Optional[Dict[str, Any]] = None,
     final_checkpoint_id: Optional[str] = None,
-    actual_model: Optional[RunModel] = None,  # DALTON-HOOK(subagent-actual-model)
-    actual_model_key: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
+    final_model: Optional[Dict[str, Any]] = None,  # DALTON-HOOK(subagent-actual-model)
+    final_model_key: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
     conn=None,
 ) -> Dict[str, Any]:
     """Exactly one CAS from in_progress to terminal.
@@ -645,18 +645,25 @@ async def finalize_task_run(
     if status not in TERMINAL_STATUSES:
         raise ValueError(f"finalize_task_run: {status!r} is not a terminal status")
 
-    # DALTON-HOOK(subagent-actual-model): persist the final actually-executed
-    # model onto replay_facts when the run recorded one (e.g. mid-run fallback).
+    # DALTON-HOOK(subagent-actual-model): persist confirmed final executed model
+    # onto separate replay_facts fields without overwriting admission's `model`
+    # or `actual_model_key` (resume route verification depends on them).
     model_facts_patch: Dict[str, Any] = {}
-    if isinstance(actual_model_key, str) and actual_model_key.strip():
-        model_facts_patch["actual_model_key"] = actual_model_key.strip()
     if (
-        isinstance(actual_model, dict)
-        and actual_model.get("id")
-        and actual_model.get("provider")
+        isinstance(final_model, dict)
+        and isinstance(final_model.get("id"), str)
+        and final_model["id"].strip()
     ):
-        model_facts_patch["model"] = actual_model
-        model_facts_patch.setdefault("actual_model_key", str(actual_model["id"]).strip())
+        fid = final_model["id"].strip()
+        cleaned: Dict[str, Any] = {"id": fid}
+        for field in ("provider", "effort", "display_name"):
+            val = final_model.get(field)
+            if isinstance(val, str) and val.strip():
+                cleaned[field] = val.strip()
+        model_facts_patch["final_model"] = cleaned
+        model_facts_patch["final_model_key"] = fid
+    if isinstance(final_model_key, str) and final_model_key.strip():
+        model_facts_patch["final_model_key"] = final_model_key.strip()
 
     replay_facts_sql = ""
     params: list[Any] = [
@@ -1192,7 +1199,8 @@ async def get_latest_run_details(
                        r.started_at,
                        r.finalized_at,
                        r.replay_facts -> 'model' AS model,
-                       r.replay_facts ->> 'actual_model_key' AS actual_model_key
+                       r.replay_facts ->> 'final_model_key' AS final_model_key,
+                       r.replay_facts -> 'final_model' AS final_model
                 FROM subagent_tasks t
                 JOIN subagent_runs r ON r.task_run_id = t.latest_run_id
                 WHERE t.thread_id = %s AND t.task_id = ANY(%s)
@@ -1210,8 +1218,9 @@ async def get_latest_run_details(
                     "started_at": r["started_at"],
                     "finalized_at": r["finalized_at"],
                     "model": r["model"],
-                    # DALTON-HOOK(subagent-actual-model): pass persisted actual model key.
-                    "actual_model_key": r.get("actual_model_key"),
+                    # DALTON-HOOK(subagent-actual-model): pass confirmed final executed model.
+                    "final_model_key": r.get("final_model_key"),
+                    "final_model": r.get("final_model"),
                 }
                 for r in rows
             }
@@ -1243,7 +1252,8 @@ async def get_task_run_telemetry(
                        started_at,
                        finalized_at,
                        replay_facts -> 'model' AS model,
-                       replay_facts ->> 'actual_model_key' AS actual_model_key
+                       replay_facts ->> 'final_model_key' AS final_model_key,
+                       replay_facts -> 'final_model' AS final_model
                 FROM subagent_runs
                 WHERE thread_id = %s AND task_run_id = ANY(%s)
                 """,
@@ -1256,8 +1266,9 @@ async def get_task_run_telemetry(
                     "started_at": r["started_at"],
                     "finalized_at": r["finalized_at"],
                     "model": r["model"],
-                    # DALTON-HOOK(subagent-actual-model): pass persisted actual model key.
-                    "actual_model_key": r.get("actual_model_key"),
+                    # DALTON-HOOK(subagent-actual-model): pass confirmed final executed model.
+                    "final_model_key": r.get("final_model_key"),
+                    "final_model": r.get("final_model"),
                 }
                 for r in rows
             }

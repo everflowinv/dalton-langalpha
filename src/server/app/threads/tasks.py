@@ -72,8 +72,9 @@ async def get_subagent_task_status(
         "finished_ms": run.get("finished_ms"),
         # Absent, not null, for a run whose row recorded none.
         **({"model": run["model"]} if run.get("model") else {}),
-        # DALTON-HOOK(subagent-actual-model): expose final actual model key.
-        **({"actual_model": run["actual_model"]} if run.get("actual_model") else {}),
+        # DALTON-HOOK(subagent-actual-model): expose confirmed final executed model.
+        **({"final_model": run["final_model"]} if run.get("final_model") else {}),
+        **({"final_model_key": run["final_model_key"]} if run.get("final_model_key") else {}),
     }
 
 

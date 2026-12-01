@@ -94,7 +94,7 @@ class FakeLedger:
 
     async def finalize_task_run(
         self, task_run_id, status, *, task_id=None, failure=None,
-        defer_run_end=False,
+        defer_run_end=False, final_model=None, final_model_key=None,
     ):
         self.finalized.append((task_run_id, status, failure))
         self.journal.append(("finalize", task_run_id, status))
@@ -104,7 +104,8 @@ class FakeLedger:
         }
 
     async def append_run_end(
-        self, task_run_id, *, task_id, outcome, finalized_at=None
+        self, task_run_id, *, task_id, outcome, finalized_at=None,
+        final_model=None, final_model_key=None,
     ):
         self.journal.append(("run_end", task_run_id, outcome))
 

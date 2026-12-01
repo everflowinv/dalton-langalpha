@@ -41,8 +41,8 @@ def _run_end_payload(
     outcome: str,
     finalized_at: Optional[datetime],
     *,
-    model: Optional[RunModel] = None,  # DALTON-HOOK(subagent-actual-model)
-    actual_model: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
+    final_model: Optional[Dict[str, Any]] = None,  # DALTON-HOOK(subagent-actual-model)
+    final_model_key: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
 ) -> Dict[str, Any]:
     """``run_end``'s payload: the outcome, and when the CAS settled the run
     (``finished``, epoch ms), so a live card ends its run where the ledger
@@ -50,11 +50,12 @@ def _run_end_payload(
     payload: Dict[str, Any] = {"outcome": outcome}
     if finalized_at is not None:
         payload["finished"] = epoch_ms(finalized_at)
-    # DALTON-HOOK(subagent-actual-model): carry final executed model on run_end.
-    if isinstance(model, dict) and model.get("id") and model.get("provider"):
-        payload["model"] = model
-    if isinstance(actual_model, str) and actual_model.strip():
-        payload["actual_model"] = actual_model.strip()
+    # DALTON-HOOK(subagent-actual-model): carry confirmed final executed model on run_end.
+    if isinstance(final_model, dict) and isinstance(final_model.get("id"), str) and final_model["id"].strip():
+        payload["final_model"] = final_model
+        payload["final_model_key"] = final_model["id"].strip()
+    if isinstance(final_model_key, str) and final_model_key.strip():
+        payload["final_model_key"] = final_model_key.strip()
     return payload
 
 
@@ -247,12 +248,6 @@ class SubagentRunCoordinator:
                     "description": description,
                     "subagent_type": subagent_type,
                     **({"model": model} if model else {}),
-                    # DALTON-HOOK(subagent-actual-model): expose actual_model_key even when RunModel is absent.
-                    **(
-                        {"actual_model": actual_model_key.strip()}
-                        if isinstance(actual_model_key, str) and actual_model_key.strip()
-                        else {}
-                    ),
                 },
                 required=True,
             )
@@ -339,8 +334,8 @@ class SubagentRunCoordinator:
         task_id: Optional[str] = None,
         failure: Optional[Dict[str, Any]] = None,
         defer_run_end: bool = False,
-        actual_model: Optional[RunModel] = None,  # DALTON-HOOK(subagent-actual-model)
-        actual_model_key: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
+        final_model: Optional[Dict[str, Any]] = None,  # DALTON-HOOK(subagent-actual-model)
+        final_model_key: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
     ) -> Dict[str, Any]:
         """One CAS to terminal, then the cursor-bearing run_end append
         (commit-then-signal). Idempotent: losing the CAS returns the
@@ -368,11 +363,11 @@ class SubagentRunCoordinator:
             status=status,
             failure=failure,
             final_checkpoint_id=final_checkpoint_id,
-            # DALTON-HOOK(subagent-actual-model): persist final actual model on finalize.
-            **({"actual_model": actual_model} if actual_model else {}),
+            # DALTON-HOOK(subagent-actual-model): persist confirmed final model separately from admission.
+            **({"final_model": final_model} if final_model else {}),
             **(
-                {"actual_model_key": actual_model_key}
-                if isinstance(actual_model_key, str) and actual_model_key.strip()
+                {"final_model_key": final_model_key}
+                if isinstance(final_model_key, str) and final_model_key.strip()
                 else {}
             ),
         )
@@ -402,8 +397,8 @@ class SubagentRunCoordinator:
             if not defer_run_end:
                 facts = run.get("replay_facts")
                 facts_dict = facts if isinstance(facts, dict) else {}
-                final_model = actual_model or facts_dict.get("model")
-                final_actual_key = actual_model_key or facts_dict.get("actual_model_key")
+                eff_final_model = final_model or facts_dict.get("final_model")
+                eff_final_key = final_model_key or facts_dict.get("final_model_key")
                 await self._append_v2_frame(
                     task_run_id,
                     lane=f"task:{run['task_id']}",
@@ -411,8 +406,8 @@ class SubagentRunCoordinator:
                     payload=_run_end_payload(
                         run["status"],
                         run.get("finalized_at"),
-                        model=final_model,
-                        actual_model=final_actual_key,
+                        final_model=eff_final_model,
+                        final_model_key=eff_final_key,
                     ),
                     terminal=True,
                 )
@@ -435,8 +430,8 @@ class SubagentRunCoordinator:
         task_id: str,
         outcome: str,
         finalized_at: datetime,
-        model: Optional[RunModel] = None,  # DALTON-HOOK(subagent-actual-model)
-        actual_model: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
+        final_model: Optional[Dict[str, Any]] = None,  # DALTON-HOOK(subagent-actual-model)
+        final_model_key: Optional[str] = None,  # DALTON-HOOK(subagent-actual-model)
     ) -> None:
         """Cursor-bearing terminal frame for the wrapper's deferred path —
         appended after the run's steering_returned frames so they precede it
@@ -469,8 +464,8 @@ class SubagentRunCoordinator:
             payload=_run_end_payload(
                 outcome,
                 finalized_at,
-                model=model,
-                actual_model=actual_model,
+                final_model=final_model,
+                final_model_key=final_model_key,
             ),
             terminal=True,
         )

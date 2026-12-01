@@ -11,7 +11,9 @@ import { TermPanel } from './charts/TermPanel';
 import { hostOf, readWebSearch, text } from './charts/cardReaders';
 import { artifactPanel } from './charts/panelArtifacts';
 import Markdown, { CodeBlock } from './Markdown';
-import { SubagentModelBadge, TaskStatusChip, taskCardStatusKind, type SubagentModelInput } from './taskStatusUi'; // DALTON-HOOK(subagent-actual-model)
+import { TaskStatusChip, taskCardStatusKind } from './taskStatusUi';
+import { RunModelPart } from './messageList/RunModelPart'; // DALTON-HOOK(subagent-actual-model)
+import type { RunModel } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
 import iconRobo from '../../../assets/img/icon-robo.png';
 import iconRoboSing from '../../../assets/img/icon-robo-sing.png';
 import { parseDisplayableResults, buildRichResultMap, resolveSnippet } from './webSearchUtils';
@@ -48,8 +50,8 @@ export interface ToolCallProcessRecord {
   isComplete?: boolean;
   isFailed?: boolean;
   _subagentStatus?: string | null;
-  // DALTON-HOOK(subagent-actual-model): actual model used by this subagent run.
-  _subagentModel?: SubagentModelInput;
+  // DALTON-HOOK(subagent-actual-model): confirmed final model used by this subagent run.
+  _subagentModel?: RunModel;
   [key: string]: unknown;
 }
 
@@ -156,7 +158,7 @@ interface TaskToolContentProps {
   type: string;
   subagentId: string | null;
   subagentStatus: string | null;
-  subagentModel?: SubagentModelInput; // DALTON-HOOK(subagent-actual-model)
+  subagentModel?: RunModel; // DALTON-HOOK(subagent-actual-model)
   onOpenSubagentTask?: (info: SubagentInfo) => void;
 }
 
@@ -197,8 +199,15 @@ function TaskToolContent({ description, type, subagentId, subagentStatus, subage
           kind={taskCardStatusKind(subagentStatus)}
           rawStatus={subagentStatus ?? undefined}
         />
-        {/* DALTON-HOOK(subagent-actual-model): show actual model used when available. */}
-        <SubagentModelBadge model={subagentModel} />
+        {/* DALTON-HOOK(subagent-actual-model): reuse RunModelPart for confirmed final model. */}
+        {subagentModel && (
+          <RunModelPart
+            model={subagentModel}
+            withDot={false}
+            requireDisplayName
+            className="text-xs text-(--color-text-tertiary)"
+          />
+        )}
       </div>
 
       {description && (

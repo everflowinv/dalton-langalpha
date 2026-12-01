@@ -1,7 +1,6 @@
 import { useCallback } from 'react';
-import type { ProvenanceRecord, SubagentTaskRecord } from '@/types/chat';
+import type { ProvenanceRecord, RunModel, SubagentTaskRecord } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
 import type { ToolCallLike } from '../../utils/fileRefResolver';
-import type { SubagentModelInput } from '../taskStatusUi'; // DALTON-HOOK(subagent-actual-model)
 import type { ToolCallProcessRecord } from '../ToolCallDetailView';
 
 /**
@@ -25,10 +24,9 @@ const withTaskStatus = new WeakMap<
   { status: string | null; modelKey: string; proc: ToolCallProcessRecord }
 >();
 
-function modelCacheKey(model: SubagentModelInput): string { // DALTON-HOOK(subagent-actual-model)
+function modelCacheKey(model: RunModel | undefined): string { // DALTON-HOOK(subagent-actual-model)
   if (!model) return '';
-  if (typeof model === 'string') return model;
-  return `${model.id}|${model.provider}|${model.effort ?? ''}`;
+  return `${model.id}|${model.provider ?? ''}|${model.effort ?? ''}|${model.displayName ?? ''}`;
 }
 
 /**
@@ -43,7 +41,7 @@ function modelCacheKey(model: SubagentModelInput): string { // DALTON-HOOK(subag
 function findToolCallProcess(
   messages: readonly TranscriptMessage[],
   toolCallId: string,
-  resolveSubagentModel?: (toolCallId: string) => SubagentModelInput, // DALTON-HOOK(subagent-actual-model)
+  resolveSubagentModel?: (toolCallId: string) => RunModel | undefined, // DALTON-HOOK(subagent-actual-model)
 ): ToolCallProcessRecord | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
@@ -52,7 +50,7 @@ function findToolCallProcess(
     const task = msg.subagentTasks?.[toolCallId];
     if (!task) return proc;
     const status = task.status || null;
-    const subagentModel = resolveSubagentModel?.(toolCallId) ?? null;
+    const subagentModel = resolveSubagentModel?.(toolCallId);
     const modelKey = modelCacheKey(subagentModel);
     const kept = withTaskStatus.get(proc);
     if (kept && kept.status === status && kept.modelKey === modelKey) return kept.proc;
@@ -71,7 +69,7 @@ export function findInTranscripts(
   messages: readonly TranscriptMessage[],
   subagentTranscripts: readonly (readonly TranscriptMessage[])[],
   toolCallId: string,
-  resolveSubagentModel?: (toolCallId: string) => SubagentModelInput, // DALTON-HOOK(subagent-actual-model)
+  resolveSubagentModel?: (toolCallId: string) => RunModel | undefined, // DALTON-HOOK(subagent-actual-model)
 ): ToolCallProcessRecord | undefined {
   const own = findToolCallProcess(messages, toolCallId, resolveSubagentModel);
   if (own) return own;
@@ -95,7 +93,7 @@ export const NO_TRANSCRIPTS: readonly (readonly TranscriptMessage[])[] = [];
 export function useToolCallLookup(
   messages: readonly TranscriptMessage[],
   subagentTranscripts: readonly (readonly TranscriptMessage[])[] = NO_TRANSCRIPTS,
-  resolveSubagentModel?: (toolCallId: string) => SubagentModelInput, // DALTON-HOOK(subagent-actual-model)
+  resolveSubagentModel?: (toolCallId: string) => RunModel | undefined, // DALTON-HOOK(subagent-actual-model)
 ): (toolCallId: string) => ToolCallProcessRecord | undefined {
   return useCallback(
     (toolCallId: string) => findInTranscripts(messages, subagentTranscripts, toolCallId, resolveSubagentModel),

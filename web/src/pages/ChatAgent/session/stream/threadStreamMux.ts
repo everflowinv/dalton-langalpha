@@ -23,7 +23,7 @@ import { openThreadMuxStream } from '../../utils/api';
 import { RECONNECT_BACKLOG_CAP_MS } from './lifecycle';
 import { taskIdFromAgentId } from '../../utils/agentId';
 import type { TaskRunFacts } from '../subagents/taskRuns';
-import { parseRunModel } from '../../utils/runModel';
+import { parseFinalModel, parseRunModel } from '../../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 
 type SSEEventObj = Record<string, unknown>;
 
@@ -357,40 +357,26 @@ export class ThreadStreamMux {
       const p = frame.payload as {
         outcome?: unknown;
         finished?: unknown;
-        model?: unknown;
-        actual_model?: unknown;
+        final_model?: unknown;
+        final_model_key?: unknown;
       } | null;
       if (p && typeof p.outcome === 'string') chan.outcome = p.outcome;
       if (p && typeof p.finished === 'number') chan.finishedAt = p.finished;
-      // DALTON-HOOK(subagent-actual-model): update run's model on run_end to reflect mid-run fallback.
-      const endModel = parseRunModel(p?.model);
-      const endActualModel = typeof p?.actual_model === 'string' && p.actual_model.trim() ? p.actual_model.trim() : undefined;
-      if (endModel || endActualModel) {
-        this.reportRun(chan, {
-          ...(endModel ? { model: endModel } : {}),
-          ...(endActualModel ? { actualModel: endActualModel } : {}),
-        });
+      // DALTON-HOOK(subagent-actual-model): record confirmed final executed model on run_end.
+      const finalModel = parseFinalModel(p?.final_model, p?.final_model_key);
+      if (finalModel) {
+        this.reportRun(chan, { finalModel });
       }
       return; // closure is delivered via the chan_close that follows
     }
     if (ftype === 'lane_open') {
       chan.cursor = entryId;
       // The run's first frame, so its model is filed before any content.
-      const open = frame.payload as {
-        launch_tool_call_id?: unknown;
-        model?: unknown;
-        actual_model?: unknown;
-      } | null;
+      const open = frame.payload as { launch_tool_call_id?: unknown; model?: unknown } | null;
       const launch = typeof open?.launch_tool_call_id === 'string' ? open.launch_tool_call_id : undefined;
       const model = parseRunModel(open?.model);
-      // DALTON-HOOK(subagent-actual-model): capture actual_model even when RunModel is absent.
-      const actualModel = typeof open?.actual_model === 'string' && open.actual_model.trim() ? open.actual_model.trim() : undefined;
-      if (launch || model || actualModel) {
-        this.reportRun(chan, {
-          ...(launch ? { launchToolCallId: launch } : {}),
-          ...(model ? { model } : {}),
-          ...(actualModel ? { actualModel } : {}),
-        });
+      if (launch || model) {
+        this.reportRun(chan, { ...(launch ? { launchToolCallId: launch } : {}), ...(model ? { model } : {}) });
       }
       return; // channel metadata, not content
     }

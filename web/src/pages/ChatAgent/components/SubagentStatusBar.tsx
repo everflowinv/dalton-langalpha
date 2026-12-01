@@ -7,7 +7,9 @@ import iconRoboSing from '../../../assets/img/icon-robo-sing.png';
 import { isImeComposing } from '@/lib/ime';
 import Markdown from './Markdown';
 import { deriveSubagentStatus } from '../session/subagents/subagentStatus';
-import { resolveSubagentModelValue, SubagentModelBadge, SubagentStatusIcon } from './taskStatusUi'; // DALTON-HOOK(subagent-actual-model)
+import { SubagentStatusIcon } from './taskStatusUi';
+import { RunModelPart } from './messageList/RunModelPart'; // DALTON-HOOK(subagent-actual-model)
+import { resolveSubagentModelValue } from '../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 import type { RunModel } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
 import './NavigationPanel.css';
 
@@ -28,9 +30,8 @@ interface Agent {
   currentTool?: string;
   toolCalls?: number;
   messages?: AgentMessage[];
-  // DALTON-HOOK(subagent-actual-model): actual model used by this subagent run.
-  model?: RunModel;
-  actualModel?: string;
+  // DALTON-HOOK(subagent-actual-model): confirmed final model used by this subagent run.
+  finalModel?: RunModel;
   [key: string]: unknown;
 }
 
@@ -186,8 +187,18 @@ function SubagentStatusBar({ agent, onSendInstruction }: SubagentStatusBarProps)
             >
               {agent.type}
             </span>
-            {/* DALTON-HOOK(subagent-actual-model): show actual model used when available. */}
-            <SubagentModelBadge model={resolveSubagentModelValue(agent.model, agent.actualModel)} />
+            {/* DALTON-HOOK(subagent-actual-model): reuse RunModelPart for confirmed final model. */}
+            {(() => {
+              const resolvedModel = resolveSubagentModelValue(agent.finalModel);
+              return resolvedModel ? (
+                <RunModelPart
+                  model={resolvedModel}
+                  withDot={false}
+                  requireDisplayName
+                  className="text-xs text-(--color-text-tertiary)"
+                />
+              ) : null;
+            })()}
           </div>
           {agent.description && (
             <div

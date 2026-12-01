@@ -163,7 +163,8 @@ class SubagentEventCaptureMiddleware(AgentMiddleware):
 
     def _record_actual_model(self, client: Any) -> None:
         # DALTON-HOOK(subagent-actual-model): stamp the last actually-executed
-        # model key and RunModel onto the active BackgroundTask.
+        # model key and metadata (including runtime catalog display_name so hidden
+        # models keep their configured label) onto the active BackgroundTask.
         if client is None or not self.registry:
             return
         tool_call_id = current_background_tool_call_id.get()
@@ -183,23 +184,27 @@ class SubagentEventCaptureMiddleware(AgentMiddleware):
             if isinstance(meta, dict)
             else None
         )
-        if not (isinstance(provider, str) and provider.strip()):
-            try:
-                from src.llms.llm import LLM
+        entry: dict[str, Any] = {}
+        try:
+            from src.llms.llm import LLM
 
-                entry = LLM.get_model_config().get_model_config(model_key) or {}
-                provider = entry.get("provider")
-            except Exception:
-                provider = None
+            raw_entry = LLM.get_model_config().get_model_config(model_key)
+            if isinstance(raw_entry, dict):
+                entry = raw_entry
+        except Exception:
+            entry = {}
+        if not (isinstance(provider, str) and provider.strip()):
+            provider = entry.get("provider")
+        display_name = entry.get("display_name")
+        effort = client_effort(client)
+        record: dict[str, Any] = {"id": model_key}
         if isinstance(provider, str) and provider.strip():
-            effort = client_effort(client)
-            task.actual_model = {
-                "id": model_key,
-                "provider": provider.strip(),
-                **({"effort": effort} if isinstance(effort, str) and effort else {}),
-            }
-        else:
-            task.actual_model = None
+            record["provider"] = provider.strip()
+        if isinstance(effort, str) and effort.strip():
+            record["effort"] = effort.strip()
+        if isinstance(display_name, str) and display_name.strip():
+            record["display_name"] = display_name.strip()
+        task.actual_model = record
 
     async def capture(self, ai_msg: Any) -> None:
         """Capture a reply's tool calls into the per-task event stream, for

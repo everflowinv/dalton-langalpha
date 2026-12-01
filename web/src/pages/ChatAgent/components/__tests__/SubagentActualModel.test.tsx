@@ -1,15 +1,16 @@
 /**
- * Unit tests for subagent actual-model display badges across SubagentStatusBar,
- * ToolCallDetailView (DetailPanel), WorkflowRunCard / WorkflowChildRow, and
- * run-fact wire parsing (lane 155).
+ * Unit tests for subagent final-model display across SubagentStatusBar,
+ * ToolCallDetailView (DetailPanel), WorkflowRunCard / WorkflowChildRow,
+ * SubagentRow (describeMember), and run-fact wire parsing (lane 155).
  */
 import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/queryKeys';
-import type { AvailableModelsResponse } from '@/api/model';
+import type { ModelsResponse } from '@/api/model';
+import type { RunModel } from '@/types/chat';
 
 vi.mock('../Markdown', () => ({
   default: ({ content }: { content: string }) => <span>{content}</span>,
@@ -27,10 +28,12 @@ import {
   type WorkflowRunState,
 } from '../../session/subagents/workflowRunState';
 import { putTaskRun, taskRunFromWire, type TaskRunIndex } from '../../session/subagents/taskRuns';
+import { resolveSubagentModelValue } from '../../utils/runModel';
+import { describeMember } from '../messageList/subagentRun/model';
 
 function makeQueryClientWithCatalog(): QueryClient {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const modelsResp: Partial<AvailableModelsResponse> = {
+  const modelsResp: Partial<ModelsResponse> = {
     model_metadata: {
       'claude-sonnet-4-6-team': {
         display_name: 'Team Sonnet 4.6',
@@ -40,7 +43,7 @@ function makeQueryClientWithCatalog(): QueryClient {
         display_name: 'GPT-5.4 Fallback',
         provider: 'openai',
       },
-    } as AvailableModelsResponse['model_metadata'],
+    } as ModelsResponse['model_metadata'],
     provider_catalog: [],
   };
   qc.setQueryData(queryKeys.models.all, modelsResp);
@@ -52,7 +55,7 @@ function renderWithCatalog(ui: React.ReactElement) {
   return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
 }
 
-describe('SubagentStatusBar — actual model badge', () => {
+describe('SubagentStatusBar — final model label via RunModelPart', () => {
   const baseAgent = {
     name: 'Task-k7Xm2p',
     type: 'research',
@@ -61,29 +64,60 @@ describe('SubagentStatusBar — actual model badge', () => {
     messages: [],
   };
 
-  it('shows the catalog display name when model info is present', () => {
+  it('shows the catalog display name and effort when finalModel is present', () => {
     renderWithCatalog(
       <SubagentStatusBar
         agent={{
           ...baseAgent,
-          model: { id: 'claude-sonnet-4-6-team', provider: 'anthropic' },
-          actualModel: 'gpt-5.4-fallback',
+          finalModel: { id: 'gpt-5.4-fallback', provider: 'openai', effort: 'high' },
         }}
       />,
     );
-    const badge = screen.getByTestId('subagent-model-badge');
-    expect(badge).toHaveTextContent('GPT-5.4 Fallback');
-    expect(badge).not.toHaveTextContent('gpt-5.4-fallback');
+    const label = screen.getByTestId('run-model');
+    expect(within(label).getByText('5.4 Fallback')).toBeInTheDocument();
+    expect(within(label).getByText('High')).toBeInTheDocument();
+    expect(label).toHaveAttribute('title', expect.stringContaining('GPT-5.4 Fallback'));
+    expect(label).not.toHaveTextContent('gpt-5.4-fallback');
   });
 
-  it('renders no model badge and no placeholder when model info is absent (old record)', () => {
+  it('uses runtime displayName for hidden models absent from frontend catalog', () => {
+    renderWithCatalog(
+      <SubagentStatusBar
+        agent={{
+          ...baseAgent,
+          finalModel: {
+            id: 'internal-hidden-v2',
+            provider: 'openai',
+            displayName: 'Team Hidden Model',
+          },
+        }}
+      />,
+    );
+    const label = screen.getByTestId('run-model');
+    expect(label).toHaveTextContent('Team Hidden Model');
+    expect(label).not.toHaveTextContent('internal-hidden-v2');
+  });
+
+  it('omits the label when no catalog display name is known (never synthesizes from internal key)', () => {
+    renderWithCatalog(
+      <SubagentStatusBar
+        agent={{
+          ...baseAgent,
+          finalModel: { id: 'internal-hidden-no-name', provider: 'openai' },
+        }}
+      />,
+    );
+    expect(screen.queryByTestId('run-model')).toBeNull();
+  });
+
+  it('renders no model label when finalModel is absent (old record or cancelled before call)', () => {
     renderWithCatalog(<SubagentStatusBar agent={baseAgent} />);
-    expect(screen.queryByTestId('subagent-model-badge')).toBeNull();
+    expect(screen.queryByTestId('run-model')).toBeNull();
   });
 });
 
-describe('ToolCallDetailView (DetailPanel) — actual model badge', () => {
-  function makeTaskProcess(subagentModel?: { id: string; provider: string } | string) {
+describe('ToolCallDetailView (DetailPanel) — final model label via RunModelPart', () => {
+  function makeTaskProcess(subagentModel?: RunModel) {
     return {
       toolName: 'Task',
       toolCall: {
@@ -98,50 +132,77 @@ describe('ToolCallDetailView (DetailPanel) — actual model badge', () => {
     };
   }
 
-  it('shows the catalog display name when _subagentModel is present', () => {
+  it('shows the catalog display name and effort when _subagentModel is present', () => {
     renderWithCatalog(
-      <ToolCallDetailView toolCallProcess={makeTaskProcess('claude-sonnet-4-6-team')} />,
+      <ToolCallDetailView
+        toolCallProcess={makeTaskProcess({
+          id: 'claude-sonnet-4-6-team',
+          provider: 'anthropic',
+          effort: 'medium',
+        })}
+      />,
     );
-    const badge = screen.getByTestId('subagent-model-badge');
-    expect(badge).toHaveTextContent('Team Sonnet 4.6');
-    expect(badge).not.toHaveTextContent('claude-sonnet-4-6-team');
+    const label = screen.getByTestId('run-model');
+    expect(label).toHaveTextContent('Team Sonnet 4.6');
+    expect(label).toHaveTextContent('Medium');
+    expect(label).not.toHaveTextContent('claude-sonnet-4-6-team');
   });
 
-  it('renders no model badge when _subagentModel is absent (old record)', () => {
+  it('renders no model label when _subagentModel is absent (old record)', () => {
     renderWithCatalog(<ToolCallDetailView toolCallProcess={makeTaskProcess()} />);
-    expect(screen.queryByTestId('subagent-model-badge')).toBeNull();
+    expect(screen.queryByTestId('run-model')).toBeNull();
   });
 });
 
-describe('WorkflowRunCard & workflowRunState — child actual model badge', () => {
-  it('reduces child_started and child_done actual_model keeping the final model after fallback', () => {
+describe('WorkflowRunCard & workflowRunState — child final_model label', () => {
+  it('reduces child_done final_model on completion and cancellation, leaving null when cancelled before call', () => {
     let state = applyWorkflowLifecycle(createWorkflowRunState(), {
       phase: 'child_started',
       seq: 0,
       label: 'Model builder',
       subagent_type: 'general-purpose',
-      actual_model: 'claude-sonnet-4-6-team',
     });
-    expect(state.children[0].actualModel).toBe('claude-sonnet-4-6-team');
+    expect(state.children[0].finalModel).toBeUndefined();
 
+    // Cancelled after answering on model B
     state = applyWorkflowLifecycle(state, {
       phase: 'child_done',
       seq: 0,
-      status: 'ok',
+      status: 'cancelled',
       duration_s: 12.5,
-      actual_model: 'gpt-5.4-fallback',
+      final_model: { id: 'gpt-5.4-fallback', provider: 'openai', effort: 'high' },
     });
-    expect(state.children[0].actualModel).toBe('gpt-5.4-fallback');
+    expect(state.children[0].finalModel).toEqual({
+      id: 'gpt-5.4-fallback',
+      provider: 'openai',
+      effort: 'high',
+    });
+
+    // Cancelled before any model call occurred
+    state = applyWorkflowLifecycle(state, {
+      phase: 'child_started',
+      seq: 1,
+      label: 'Queued child',
+      subagent_type: 'research',
+    });
+    state = applyWorkflowLifecycle(state, {
+      phase: 'child_done',
+      seq: 1,
+      status: 'cancelled',
+      duration_s: 0.2,
+      final_model: null,
+    });
+    expect(state.children[1].finalModel).toBeNull();
   });
 
-  it('shows catalog display name on workflow child rows with actualModel and omits on old rows', () => {
+  it('shows catalog display name + effort on workflow child rows with finalModel and omits on old/no-call rows', () => {
     const run: WorkflowRunState = {
       ...createWorkflowRunState({ name: 'deep-research', description: 'Deep research run' }),
       status: 'completed',
       children: [
         {
           seq: 0,
-          label: 'With actual model',
+          label: 'With final model',
           subagentType: 'research',
           phase: null,
           childTaskId: 'c1',
@@ -149,7 +210,7 @@ describe('WorkflowRunCard & workflowRunState — child actual model badge', () =
           durationS: 8.2,
           error: null,
           tokensUsed: 1200,
-          actualModel: 'gpt-5.4-fallback',
+          finalModel: { id: 'gpt-5.4-fallback', provider: 'openai', effort: 'high' },
         },
         {
           seq: 1,
@@ -161,37 +222,86 @@ describe('WorkflowRunCard & workflowRunState — child actual model badge', () =
           durationS: 5.0,
           error: null,
           tokensUsed: 900,
-          actualModel: null,
+          finalModel: null,
         },
       ],
     };
 
     renderWithCatalog(<WorkflowRunCard subagentId="task:wf1" workflowRun={run} />);
-    const badges = screen.getAllByTestId('subagent-model-badge');
-    expect(badges).toHaveLength(1);
-    expect(badges[0]).toHaveTextContent('GPT-5.4 Fallback');
-    expect(badges[0]).not.toHaveTextContent('gpt-5.4-fallback');
+    const labels = screen.getAllByTestId('run-model');
+    expect(labels).toHaveLength(1);
+    expect(within(labels[0]).getByText('5.4 Fallback')).toBeInTheDocument();
+    expect(within(labels[0]).getByText('High')).toBeInTheDocument();
+    expect(labels[0]).toHaveAttribute('title', expect.stringContaining('GPT-5.4 Fallback'));
+    expect(labels[0]).not.toHaveTextContent('gpt-5.4-fallback');
   });
 });
 
-describe('taskRunFromWire & putTaskRun — actual_model passthrough', () => {
-  it('parses actual_model and updates an existing run when run_end reports a fallback model', () => {
+describe('resolveSubagentModelValue, taskRunFromWire & describeMember', () => {
+  it('omits provider (undefined, never empty string) when provider is absent', () => {
+    const resolved = resolveSubagentModelValue({ id: 'gpt-5.4-fallback' });
+    expect(resolved).toEqual({ id: 'gpt-5.4-fallback' });
+    expect(resolved?.provider).toBeUndefined();
+  });
+
+  it('parses final_model without overwriting admission model in putTaskRun', () => {
     const initial = taskRunFromWire({
       started_ms: 1_000,
       model: { id: 'claude-sonnet-4-6-team', provider: 'anthropic' },
-      actual_model: 'claude-sonnet-4-6-team',
     });
     let index: TaskRunIndex = new Map();
     index = putTaskRun(index, 'run-1', { taskId: 'task:t1', ...initial });
-    expect(index.get('run-1')?.actualModel).toBe('claude-sonnet-4-6-team');
+    expect(index.get('run-1')?.finalModel).toBeUndefined();
 
     const finalPatch = taskRunFromWire({
       finished_ms: 5_000,
-      model: { id: 'gpt-5.4-fallback', provider: 'openai' },
-      actual_model: 'gpt-5.4-fallback',
+      final_model: { id: 'gpt-5.4-fallback', provider: 'openai', display_name: 'GPT-5.4 Fallback' },
+      final_model_key: 'gpt-5.4-fallback',
     });
     index = putTaskRun(index, 'run-1', { taskId: 'task:t1', ...finalPatch });
-    expect(index.get('run-1')?.model).toEqual({ id: 'gpt-5.4-fallback', provider: 'openai' });
-    expect(index.get('run-1')?.actualModel).toBe('gpt-5.4-fallback');
+    expect(index.get('run-1')?.model).toEqual({ id: 'claude-sonnet-4-6-team', provider: 'anthropic' });
+    expect(index.get('run-1')?.finalModel).toEqual({
+      id: 'gpt-5.4-fallback',
+      provider: 'openai',
+      displayName: 'GPT-5.4 Fallback',
+    });
+  });
+
+  it('describeMember hides admission model when stopped before any model call and shows finalModel when answered', () => {
+    const t = ((k: string) => k) as unknown as (key: string) => string;
+    const member = {
+      subagentId: 'tc-1',
+      task: {
+        subagentId: 'tc-1',
+        description: 'Research task',
+        prompt: 'Research task',
+        type: 'research',
+        action: 'init',
+        status: 'cancelled',
+      },
+    };
+    const cancelledBeforeCall = describeMember(
+      member,
+      {
+        toolCalls: 0,
+        tokenUsage: { input: 0, output: 0, total: 0 },
+        model: { id: 'claude-sonnet-4-6-team', provider: 'anthropic' },
+      },
+      { pausing: false, t },
+    );
+    expect(cancelledBeforeCall?.model).toBeUndefined();
+
+    const cancelledAfterSwitch = describeMember(
+      member,
+      {
+        toolCalls: 1,
+        tokenUsage: { input: 10, output: 5, total: 15 },
+        model: { id: 'claude-sonnet-4-6-team', provider: 'anthropic' },
+        finalModel: { id: 'gpt-5.4-fallback' },
+      },
+      { pausing: false, t },
+    );
+    expect(cancelledAfterSwitch?.model).toEqual({ id: 'gpt-5.4-fallback' });
+    expect(cancelledAfterSwitch?.model?.provider).toBeUndefined();
   });
 });

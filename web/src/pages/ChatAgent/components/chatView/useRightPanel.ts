@@ -20,7 +20,7 @@ import { chartParts } from '@/lib/bars/chartId';
 import { readArtifactCommentReply, type ArtifactCommentRef } from '../artifactComments/artifactCommentReply';
 import { useDriveCommentOpener } from '../artifactComments/driveCommentOpener';
 import { NO_TRANSCRIPTS, useToolCallLookup, type TranscriptMessage } from './toolCallLookup';
-import type { SubagentModelInput } from '../taskStatusUi'; // DALTON-HOOK(subagent-actual-model)
+import type { RunModel } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
 import { useTranscriptReader } from '../filePanel/transcriptStore';
 import { DEFAULT_PANEL_WIDTH, detailPanelWidth } from '../filePanel/detailWidth';
 import { panelWidthFor, panelWidthKind, readKeptWidths, saveKeptWidths, withKeptWidth, type PanelTabKind } from '../filePanel/panelWidths';
@@ -88,8 +88,8 @@ export function useRightPanel({
   // DALTON-HOOK(workspace-sharing-settings): prevent preview sandbox startup for colleague workspaces
   readOnly?: boolean;
   isColleague?: boolean;
-  // DALTON-HOOK(subagent-actual-model): resolve a spawned task's actual model for DetailPanel.
-  resolveSubagentModel?: (toolCallId: string) => SubagentModelInput;
+  // DALTON-HOOK(subagent-actual-model): resolve a spawned task's confirmed final model for DetailPanel.
+  resolveSubagentModel?: (toolCallId: string) => RunModel | undefined;
 }) {
   const location = useLocation();
   const navigate = useNavigate();

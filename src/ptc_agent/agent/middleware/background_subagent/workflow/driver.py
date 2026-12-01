@@ -194,6 +194,9 @@ class _ChildRun:
     # DALTON-HOOK(subagent-cross-family-reviewer): actual effective model name
     # that executed this child (reflects any pre-dispatch/runtime fallback or override).
     actual_model: str | None = None
+    # DALTON-HOOK(subagent-actual-model): confirmed final executed model record
+    # (None when no model call ever completed on this child).
+    final_model: dict[str, Any] | None = None
 
     @property
     def duration_s(self) -> float:
@@ -223,8 +226,8 @@ class _ChildRun:
             "partial_artifacts": list(self.partial_artifacts),
             # DALTON-HOOK(workflow-attach-files): metadata for injected attachments.
             **({"attached_files": list(self.attached_files)} if self.attached_files else {}),
-            # DALTON-HOOK(subagent-actual-model): persist final executed model on child record.
-            **({"actual_model": self.actual_model} if self.actual_model else {}),
+            # DALTON-HOOK(subagent-actual-model): persist confirmed final executed model on child record.
+            **({"final_model": self.final_model} if self.final_model else {}),
             "error": error,
             "truncated": self.truncated,
             "full_result_ref": {"task_id": task_id} if task_id else None,
@@ -851,6 +854,50 @@ class WorkflowDriver:
         if "dalton-model-reviewer" in subagent_types:
             stages.append("review")
         return stages
+
+    @staticmethod
+    def _final_child_model(task: BackgroundTask | None) -> dict[str, Any] | None:
+        # DALTON-HOOK(subagent-actual-model): shared confirmed final model reader
+        # for both normal child_done and cancelled child_done. Returns None when no
+        # model call ever completed on this child (never falls back to runs_on).
+        if task is None:
+            return None
+        raw_model = getattr(task, "actual_model", None)
+        raw_key = getattr(task, "actual_model_key", None)
+        key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+        if key is None and isinstance(raw_model, dict) and isinstance(raw_model.get("id"), str):
+            key = raw_model["id"].strip() or None
+        if key is None:
+            return None
+        provider: str | None = None
+        effort: str | None = None
+        display_name: str | None = None
+        if isinstance(raw_model, dict) and str(raw_model.get("id") or "").strip() == key:
+            if isinstance(raw_model.get("provider"), str) and raw_model["provider"].strip():
+                provider = raw_model["provider"].strip()
+            if isinstance(raw_model.get("effort"), str) and raw_model["effort"].strip():
+                effort = raw_model["effort"].strip()
+            if isinstance(raw_model.get("display_name"), str) and raw_model["display_name"].strip():
+                display_name = raw_model["display_name"].strip()
+        if provider is None or display_name is None:
+            try:
+                from src.llms.llm import LLM
+
+                entry = LLM.get_model_config().get_model_config(key) or {}
+                if provider is None and isinstance(entry.get("provider"), str) and entry["provider"].strip():
+                    provider = entry["provider"].strip()
+                if display_name is None and isinstance(entry.get("display_name"), str) and entry["display_name"].strip():
+                    display_name = entry["display_name"].strip()
+            except Exception:
+                pass
+        result: dict[str, Any] = {"id": key}
+        if provider:
+            result["provider"] = provider
+        if effort:
+            result["effort"] = effort
+        if display_name:
+            result["display_name"] = display_name
+        return result
 
     def _actual_child_model(self, subagent_type: str, task: BackgroundTask | None) -> str | None:
         # DALTON-HOOK(subagent-actual-model): prefer the last model that actually
@@ -1922,8 +1969,6 @@ class WorkflowDriver:
                     subagent_type=rec["subagent_type"],
                     workflow_phase=phase,
                     child_task_id=run.task.task_id,
-                    # DALTON-HOOK(subagent-actual-model): emit initial actual model on child_started.
-                    **({"actual_model": run.actual_model} if run.actual_model else {}),
                 )
                 self._inflight[seq] = {
                     "task": run.task,
@@ -2009,6 +2054,8 @@ class WorkflowDriver:
                 run.content, self.spec.caps.max_result_bytes
             )
         self._inflight.pop(seq, None)
+        # DALTON-HOOK(subagent-actual-model): resolve confirmed final executed model once.
+        run.final_model = self._final_child_model(run.task)
         await self._emitter.emit(
             "child_done",
             seq=seq,
@@ -2019,8 +2066,7 @@ class WorkflowDriver:
             error=run.error,
             tokens_used=run.tokens_used,
             tokens_spent=self._tokens_spent,
-            # DALTON-HOOK(subagent-actual-model): emit final actual model on child_done.
-            **({"actual_model": run.actual_model} if run.actual_model else {}),
+            final_model=run.final_model,
         )
         await self._write_json(f"children/{seq:03d}.json", run.to_record())
         # DALTON-HOOK(modeling-error-class): record non-ok child error with
@@ -2292,6 +2338,8 @@ class WorkflowDriver:
         if rec is None:
             return
         task = rec["task"]
+        # DALTON-HOOK(subagent-actual-model): share final executed model lookup with normal completion.
+        final_model = self._final_child_model(task)
         await self._emitter.emit(
             "child_done",
             terminal=True,
@@ -2303,6 +2351,7 @@ class WorkflowDriver:
             error=None,
             tokens_used=self._accrue_tokens(task),
             tokens_spent=self._tokens_spent,
+            final_model=final_model,
         )
 
     async def _cancel_children(self, *, reason: str) -> int:
