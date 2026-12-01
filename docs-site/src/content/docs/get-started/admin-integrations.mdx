@@ -56,16 +56,14 @@ Google OAuth 2.0 Web 客户端要求由 `PUBLIC_APP_URL` 拼接生成的 Redirec
 4. 确认通过后点击 **「保存该组凭据」** 立即生效。
 
 {/* DALTON_DOC:everflow */}
-:::tip[Everflow 现网飞书应用凭据说明（第 1 批只读保护）]
-在 Everflow 现网环境中，飞书应用双键（`DALTON_FEISHU_APP_ID` 与 `DALTON_FEISHU_APP_SECRET`）在第 1 批继续以只读方式回退读取主管理员 Vault（加密凭据保险箱），页面展示琥珀色徽标 **「现网飞书机器人使用中（只读 · 第 3 批迁移后可在此修改）」** 并标明各字段的已设置状态与来源。如需在现网轮换飞书机器人密钥，可继续在主管理员 Vault 中更新后立即重启渠道网关，新进程会实时读取最新密钥；第 3 批完成 Vault 迁移后即可直接在本页修改。
-
-下方的 **事件订阅验签凭据** 与应用凭据的只读状态相互独立，可在当前网页直接填写与轮换。
+:::tip[Everflow 飞书应用凭据与渠道网关生效说明]
+Everflow 环境的飞书应用双键（`DALTON_FEISHU_APP_ID` 与 `DALTON_FEISHU_APP_SECRET`）已由主管理员 Vault 迁入部署凭据表，管理员可直接在当前页面录入、测试与轮换。保存后后端接口与个人连接器立即同步生效；渠道网关使用新版启动配置（凭据来源 `DALTON_FEISHU_CREDENTIAL_SOURCE=deployment`）时，在宿主机执行 `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway` 重启即可加载最新凭据。若宿主机当前仍使用旧版启动配置，网页修改会先完整保存于数据库，切换到新版启动配置后即读取生效；修改已保存的 `DALTON_FEISHU_APP_ID` 时，页面会弹出确认窗口提醒重启网关并由成员使用新应用重新完成飞书授权与绑定。
 :::
 {/* /DALTON_DOC */}
 
 ### 3. 配置事件订阅验签凭据（Encrypt Key / Verification Token）
 
-在卡片下方的 **事件订阅验签凭据** 区域，可按飞书开放平台「事件与回调 → 加密策略」中的配置，单独填写 `DALTON_FEISHU_VERIFICATION_TOKEN`（验证令牌），或与 `DALTON_FEISHU_ENCRYPT_KEY`（加密密钥）一同填写并点击 **「保存事件验签凭据」**。这两项密钥采用加密存储，与上方应用凭据的只读锁定相互独立。
+在卡片下方的 **事件订阅验签凭据** 区域，可按飞书开放平台「事件与回调 → 加密策略」中的配置，单独填写 `DALTON_FEISHU_VERIFICATION_TOKEN`（验证令牌），或与 `DALTON_FEISHU_ENCRYPT_KEY`（加密密钥）一同填写并点击 **「保存事件验签凭据」**。这两项密钥采用加密存储，与上方应用凭据独立管理。
 
 ## 四、公开金融市场、网页搜索、沙箱与团队扩展配置
 
@@ -98,19 +96,28 @@ Google OAuth 2.0 Web 客户端要求由 `PUBLIC_APP_URL` 拼接生成的 Redirec
 - **外部插件市场（`PLUGIN_MARKETPLACE_URL` / `PLUGIN_MARKETPLACE_TOKEN`）**：请填写纯净的 `https://` 仓库或归档地址（仅含协议、域名与路径）；私有 GitHub 仓库可在下方单独填写只读令牌并点击 **「测试连通性」**。当已保存私有令牌且修改目录地址时，系统会要求重新输入令牌（或勾选清除原有令牌）并弹出二次确认对话框，确保令牌仅发往经确认的目标仓库。
 - **Apple 移动推送 APNs（默认折叠）**：展开后整组维护 `APNS_KEY_ID`、`APNS_TEAM_ID`、`APNS_PRIVATE_KEY`（多行 `.p8` PEM 私钥）与 `APNS_BUNDLE_IDS`。若服务器 `.env` 已配置 `APNS_PRIVATE_KEY_PATH`，整组自动进入环境变量只读锁定并继续沿用服务器本地密钥文件。
 
-## 五、凭据五态来源与能力开关说明
+{/* DALTON_DOC:everflow */}
+### 6. 消息渠道机器人与通知投递（Everflow）
 
-### 五态来源徽标
+Everflow 部署在同一页面提供 **消息渠道机器人与通知投递** 分区卡片，集中管理 17 项渠道配置：
 
-页面为每组与每个字段展示配置状态与生效来源，遵循 **启动环境变量 > 网页数据库已保存值 > Vault 只读回退 > 默认 / 未配置** 的优先级：
+- **渠道能力开关**：通过三态开关维护 `DALTON_CAP_CHANNEL_GATEWAY`（渠道网关总开关）及 `DALTON_CAP_CHANNEL_FEISHU`、`DALTON_CAP_CHANNEL_DISCORD`、`DALTON_CAP_CHANNEL_WEIXIN` 三项子渠道开关。开启飞书或 Discord 渠道能力前，先开启渠道网关总开关并保存对应机器人凭据；能力开关保存后后端立即更新，并同步提示重启渠道网关以对齐网关启动配置。
+- **后端即时生效参数**：`DALTON_NOTIFY_VIA_GATEWAY`（通知经由渠道网关投递）、`FEISHU_SEND_CARD_TIMEOUT_S`（飞书卡片发送超时，1–300 秒）与 `DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS`（微信同时在线账号上限，1–5000）保存后在后端立即同步生效。
+- **Discord 机器人凭据**：填入原始 `DALTON_DISCORD_BOT_TOKEN` 与可选 `DALTON_DISCORD_APPLICATION_ID`，点击 **「测试连通性」** 直连 Discord 官方应用端点核验令牌与所属应用 ID。
+- **渠道网关运行期配置与重启生效**：`WEB_BASE_URL`（消息卡片前端跳转根地址）、三项网关适配器开关（`DALTON_FEISHU_ENABLED`、`DALTON_DISCORD_ENABLED`、`DALTON_WEIXIN_ENABLED`）及对话进度反馈总/子开关（`DALTON_STATUS_FEEDBACK_ENABLED` 等）会在渠道网关使用新版启动配置（凭据来源 `DALTON_FEISHU_CREDENTIAL_SOURCE=deployment`）启动时统一拉取。保存后页面顶部展示重启命令 `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway`，重启渠道网关即可加载最新配置；若宿主机当前仍使用旧版启动配置，网页修改会先保存在数据库中，待切换到新版启动配置后自动生效。微信官方固定协议地址 `DALTON_WEIXIN_API_BASE_URL` 与 `DALTON_WEIXIN_CDN_BASE_URL` 统一保留在网关运行环境中维护。
+{/* /DALTON_DOC */}
+
+## 五、凭据来源与能力开关说明
+
+### 三态来源徽标
+
+页面为每组与每个字段展示配置状态与生效来源，遵循 **启动环境变量 > 网页数据库已保存值 > 默认 / 未配置** 的优先级：
 
 | 徽标状态 | 含义与操作说明 |
 |---|---|
 | **由服务器环境变量提供（只读）** | 服务器启动环境或 `.env` 中已为该项（或同组任一键）赋值，系统以环境变量为准并锁定网页编辑；如需改为网页管理，请在服务器 `.env` 移除该行并执行 `docker compose up -d backend` 重建后端容器。 |
 | **已在网页配置** | 配置已加密保存于数据库；敏感密钥输入框保持空白以实现零字符回显，输入新值保存即可覆盖轮换，也可点击「清除 / 恢复默认」删行清空。 |
-| **现网只读回退（`vault_readonly`）** | 第 1 批仅用于已绑定主管理员 Vault 的飞书应用双键，页面以只读状态展示已设置标识并支持连通性测试，待第 3 批迁移后开放网页修改。 |
-| **Vault 读取异常（`vault_error`）** | 读取主管理员 Vault 时发生数据库或解密异常，系统自动锁定应用双键写入以保护既有绑定；排查数据库与 `BYOK_ENCRYPTION_KEY` 后刷新即可恢复。 |
-| **默认 / 未配置** | 当前尚未配置该项，可在网页直接录入并保存。 |
+| **默认 / 未配置** | 当前采用默认值或处于待配置状态，可在网页直接录入并保存。 |
 
 ### 三态能力开关与「即将推出」状态
 

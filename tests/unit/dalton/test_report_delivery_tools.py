@@ -867,7 +867,7 @@ async def test_get_diagnostics_profile_inference_and_feishu_member_check(
     import httpx
 
     fake_creds = create_autospec(
-        rd_svc.load_dedicated_feishu_vault_credentials,
+        rd_svc._resolve_feishu_app_credentials_dict,
         return_value={"DALTON_FEISHU_APP_ID": "cli_1", "DALTON_FEISHU_APP_SECRET": "sec_1"},
     )
     client_mock = create_autospec(httpx.AsyncClient, instance=True)
@@ -1581,7 +1581,7 @@ async def test_feishu_token_cache_timeout_distinction_and_admin_external_owner_g
 
     rd_svc.clear_feishu_tenant_token_cache()
     fake_creds = create_autospec(
-        rd_svc.load_dedicated_feishu_vault_credentials,
+        rd_svc._resolve_feishu_app_credentials_dict,
         return_value={"DALTON_FEISHU_APP_ID": "cli_cache", "DALTON_FEISHU_APP_SECRET": "sec_cache"},
     )
     client_mock = create_autospec(httpx.AsyncClient, instance=True)

@@ -1,7 +1,7 @@
 import { api, ApiError } from '@/api/client';
 import type { DaltonProfile } from '@/config/brand';
 
-export type CredentialSource = 'env' | 'saved' | 'vault_readonly' | 'vault_error' | 'unset';
+export type CredentialSource = 'env' | 'saved' | 'unset';
 
 export type DeploymentFieldInputKind =
   | 'secret'
@@ -128,7 +128,8 @@ export type ProbeTarget =
   | 'firecrawl_keys'
   | 'daytona'
   | 'e2b'
-  | 'plugin_marketplace';
+  | 'plugin_marketplace'
+  | 'discord_bot';
 
 export type ProbeVerdict =
   | 'valid'

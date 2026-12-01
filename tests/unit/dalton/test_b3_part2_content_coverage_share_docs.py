@@ -867,10 +867,20 @@ if (efOut.includes('DALTON_INVITE_EMAIL_DOMAIN')) {
 }
 
 // Everflow conditional block appears only in Everflow output, never in Core output
-if (!efOut.includes('现网飞书机器人使用中（只读 · 第 3 批迁移后可在此修改）')) {
-  throw new Error('Everflow admin-integrations.mdx missing Batch 1 Vault read-only guidance');
+for (const efOnly of [
+  'DALTON_DISCORD_BOT_TOKEN',
+  'DALTON_CAP_CHANNEL_GATEWAY',
+  'launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway',
+  '消息渠道机器人与通知投递',
+]) {
+  if (!efOut.includes(efOnly)) {
+    throw new Error(`Everflow admin-integrations.mdx missing Batch 3 channel guidance: ${efOnly}`);
+  }
+  if (coreOut.includes(efOnly)) {
+    throw new Error(`Core admin-integrations.mdx leaked Everflow-only Batch 3 token: ${efOnly}`);
+  }
 }
-if (coreOut.includes('现网飞书机器人') || /\beverflow\b/i.test(coreOut)) {
+if (/\beverflow\b/i.test(coreOut)) {
   throw new Error('Core admin-integrations.mdx leaked Everflow-only block');
 }
 

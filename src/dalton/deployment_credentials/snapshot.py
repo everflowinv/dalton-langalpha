@@ -1,23 +1,23 @@
 """Process-local immutable credential snapshot and authoritative group read contract (§2.3).
 
 Every consumer (personal integrations, internal Feishu compatibility endpoint,
-channel gateway sync, FMP market data, Firecrawl key pool, plugin marketplace,
-APNs push, SEC identity) reads deployment-level credentials through this module's
-authoritative read APIs so source precedence
-(``env > saved > vault_readonly / vault_error > unset``) and single-revision
-consistency are guaranteed in one place.
+channel gateway runtime-credentials sync, report delivery, Discord verification,
+FMP market data, Firecrawl key pool, plugin marketplace, APNs push, SEC identity)
+reads deployment-level credentials through this module's authoritative read APIs
+so source precedence (``env > saved > unset``) and single-revision consistency are
+guaranteed in one place.
 """
 
 from __future__ import annotations
 
-import contextvars
 import hashlib
 import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from src.dalton.deployment_credentials import catalog as dc_catalog
@@ -27,6 +27,16 @@ from src.dalton.deployment_credentials.catalog import (
     APNS_PRIVATE_KEY_KEY,
     APNS_PRIVATE_KEY_PATH_KEY,
     APNS_TEAM_ID_KEY,
+    DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+    DALTON_DISCORD_APPLICATION_ID_KEY,
+    DALTON_DISCORD_BOT_TOKEN_KEY,
+    DALTON_DISCORD_ENABLED_KEY,
+    DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY,
+    DALTON_FEISHU_ENABLED_KEY,
+    DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY,
+    DALTON_STATUS_FEEDBACK_ENABLED_KEY,
+    DALTON_WEIXIN_ENABLED_KEY,
+    DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
     FIRECRAWL_API_KEY,
@@ -36,41 +46,38 @@ from src.dalton.deployment_credentials.catalog import (
     PLUGIN_MARKETPLACE_URL_KEY,
     SEC_IDENTITY_ENV_KEYS,
     SEC_USER_AGENT_KEY,
+    WEB_BASE_URL_KEY,
     firecrawl_slot_key,
     get_credential_group_spec,
+    get_field_specs,
     is_firecrawl_pool_key,
     parse_firecrawl_slot,
 )
 from src.dalton.deployment_credentials.redirect_uri import google_redirect_uri_eligible
 from src.dalton.sec_identity import validate_sec_user_agent_header
-from src.dalton.services.channel_vault_credentials import (
-    DEDICATED_FEISHU_VAULT_KEYS,
-    ChannelVaultCredentialError,
-    load_dedicated_feishu_vault_credentials,
+from src.dalton.services.channel_vault_credentials import DEDICATED_FEISHU_VAULT_KEYS
+from src.dalton.settings import (
+    get_dalton_public_app_url,
+    is_dalton_enabled,
+    resolve_runtime_boolean_setting,
 )
-from src.dalton.settings import get_dalton_public_app_url, is_dalton_enabled
 from src.server.services.setup_settings import environment as setup_env
 
 logger = logging.getLogger(__name__)
 
-CredentialSource = Literal["env", "saved", "vault_readonly", "vault_error", "unset"]
+CredentialSource = Literal["env", "saved", "unset"]
 
 _EMPTY_MAPPING: Mapping[str, str] = MappingProxyType({})
 _FEISHU_APP_KEYS: tuple[str, str] = (FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY)
-_VAULT_UNSET_CODES: frozenset[str] = frozenset(
-    {"dalton_disabled", "owner_unconfigured", "vault_credentials_missing"}
-)
-_MAX_VAULT_REQUERIES = 2
+_DISCORD_APPLICATION_ID_RE = re.compile(r"^[0-9]{5,22}$")
 
 
 @dataclass(frozen=True)
 class CredentialSnapshot:
-    """Immutable worker-local view of saved deployment settings and preloaded Feishu Vault."""
+    """Immutable worker-local view of saved deployment settings."""
 
     revision: int
     values: MappingProxyType[str, str]
-    feishu_vault_pair: Mapping[str, str] | None = None
-    feishu_vault_error: bool = False
     version: int = 0
 
 
@@ -114,21 +121,13 @@ class MarketplaceCredentialSnapshot:
 _INITIAL_SNAPSHOT = CredentialSnapshot(
     revision=0,
     values=MappingProxyType({}),
-    feishu_vault_pair=None,
-    feishu_vault_error=False,
     version=0,
 )
 
-# Single module-level immutable reference replaced atomically after export(rows) or Vault refresh.
+# Single module-level immutable reference replaced atomically after export(rows).
 _active_snapshot: CredentialSnapshot = _INITIAL_SNAPSHOT
 # Highest revision that completed boot load or refresh() without error in this worker.
 _applied_revision: int = 0
-
-# Request-scoped detail for the internal Feishu compatibility endpoint so it preserves
-# exact ChannelVaultCredentialError codes without issuing a second Vault DB query.
-_last_feishu_vault_error: contextvars.ContextVar[ChannelVaultCredentialError | None] = (
-    contextvars.ContextVar("_last_feishu_vault_error", default=None)
-)
 
 
 def get_active_snapshot() -> CredentialSnapshot:
@@ -150,19 +149,12 @@ def mark_applied_revision(revision: int) -> None:
 
 
 def set_active_snapshot(snapshot: CredentialSnapshot) -> None:
-    """Atomically replace the worker's active snapshot via a single reference assignment.
-
-    Advances the snapshot's monotonic ``version`` when a caller installs a snapshot whose
-    version is not strictly newer than the active one so older concurrent Vault lookups
-    cannot overwrite newer results.
-    """
+    """Atomically replace the worker's active snapshot via a single reference assignment."""
     global _active_snapshot
     if snapshot is not _INITIAL_SNAPSHOT and snapshot.version <= _active_snapshot.version:
         snapshot = CredentialSnapshot(
             revision=snapshot.revision,
             values=snapshot.values,
-            feishu_vault_pair=snapshot.feishu_vault_pair,
-            feishu_vault_error=snapshot.feishu_vault_error,
             version=_active_snapshot.version + 1,
         )
     _active_snapshot = snapshot
@@ -171,58 +163,13 @@ def set_active_snapshot(snapshot: CredentialSnapshot) -> None:
 def build_snapshot(
     revision: int,
     rows: Mapping[str, str],
-    *,
-    feishu_vault_pair: Mapping[str, str] | None = None,
-    feishu_vault_error: bool = False,
 ) -> CredentialSnapshot:
     """Construct an immutable ``CredentialSnapshot`` from read results."""
-    frozen_vault = (
-        MappingProxyType(dict(feishu_vault_pair))
-        if feishu_vault_pair is not None
-        else None
-    )
     return CredentialSnapshot(
         revision=int(revision),
         values=MappingProxyType(dict(rows)),
-        feishu_vault_pair=frozen_vault,
-        feishu_vault_error=bool(feishu_vault_error),
         version=_active_snapshot.version + 1,
     )
-
-
-def update_active_snapshot_vault(
-    feishu_vault_pair: Mapping[str, str] | None,
-    *,
-    feishu_vault_error: bool,
-    expected: CredentialSnapshot,
-) -> CredentialSnapshot | None:
-    """Atomically update the Vault slot of ``_active_snapshot`` when ``expected`` is current or newer.
-
-    Compares ``(revision, version)`` so queries started against an older snapshot never
-    overwrite a newer Vault result or a snapshot where ``env`` / ``saved`` owns ``feishu_app``.
-    Preserves revision and saved rows while advancing the snapshot version.
-    """
-    current = _active_snapshot
-    if (expected.revision, expected.version) < (current.revision, current.version):
-        return None
-    if any(setup_env.set_outside_app(key) for key in _FEISHU_APP_KEYS) or any(
-        key in current.values for key in _FEISHU_APP_KEYS
-    ):
-        return None
-    frozen_vault = (
-        MappingProxyType(dict(feishu_vault_pair))
-        if feishu_vault_pair is not None
-        else None
-    )
-    updated = CredentialSnapshot(
-        revision=current.revision,
-        values=current.values,
-        feishu_vault_pair=frozen_vault,
-        feishu_vault_error=bool(feishu_vault_error),
-        version=max(current.version, expected.version) + 1,
-    )
-    set_active_snapshot(updated)
-    return updated
 
 
 def reset_active_snapshot_for_test() -> None:
@@ -230,14 +177,13 @@ def reset_active_snapshot_for_test() -> None:
     global _applied_revision
     set_active_snapshot(_INITIAL_SNAPSHOT)
     _applied_revision = 0
-    _last_feishu_vault_error.set(None)
 
 
-def consume_last_feishu_vault_error() -> ChannelVaultCredentialError | None:
-    """Return and clear the most recent Vault error captured in this request context."""
-    err = _last_feishu_vault_error.get()
-    _last_feishu_vault_error.set(None)
-    return err
+def _startup_env() -> Mapping[str, str]:
+    """Return frozen startup env if initialized, else current ``os.environ`` without mutating ``_at_start``."""
+    if setup_env._at_start is not None:
+        return setup_env._at_start
+    return os.environ
 
 
 def _non_empty_trimmed(mapping: Mapping[str, str], key: str) -> str:
@@ -263,8 +209,29 @@ def _validate_credential_value(raw: str | None) -> tuple[str | None, bool]:
     return val, False
 
 
+def validate_discord_bot_token_value(raw: str | None) -> tuple[str | None, bool]:
+    """Validate a raw Discord bot token (no ``Bot `` prefix, no whitespace or control chars)."""
+    if not isinstance(raw, str):
+        return None, False
+    if raw.lstrip().lower().startswith("bot "):
+        return None, True
+    return _validate_credential_value(raw)
+
+
+def validate_discord_application_id_value(raw: str | None) -> tuple[str | None, bool]:
+    """Validate an optional Discord Application ID (5–22 digit Snowflake)."""
+    if not isinstance(raw, str):
+        return None, False
+    val = raw.strip()
+    if not val:
+        return None, False
+    if not _DISCORD_APPLICATION_ID_RE.fullmatch(val):
+        return None, True
+    return val, False
+
+
 def _validate_group_member_value(key: str, raw: str | None) -> tuple[str | None, bool]:
-    """Key-aware value validation supporting multiline PEM and space-bearing headers."""
+    """Key-aware value validation supporting multiline PEM, space-bearing headers, and Discord rules."""
     if not isinstance(raw, str):
         return None, False
     if key == APNS_PRIVATE_KEY_KEY:
@@ -288,6 +255,10 @@ def _validate_group_member_value(key: str, raw: str | None) -> tuple[str | None,
         if "\x00" in val or not val.isprintable():
             return None, True
         return val, False
+    if key == DALTON_DISCORD_BOT_TOKEN_KEY:
+        return validate_discord_bot_token_value(raw)
+    if key == DALTON_DISCORD_APPLICATION_ID_KEY:
+        return validate_discord_application_id_value(raw)
     return _validate_credential_value(raw)
 
 
@@ -296,6 +267,7 @@ def _evaluate_group_from_mapping(
     mapping: Mapping[str, str],
     *,
     pair_required: bool,
+    required_keys: tuple[str, ...] = (),
 ) -> tuple[bool, Mapping[str, str]]:
     """Evaluate group readiness and resolved values strictly from one mapping."""
     resolved: dict[str, str] = {}
@@ -313,6 +285,10 @@ def _evaluate_group_from_mapping(
 
     if pair_required:
         if invalid or missing:
+            return False, _EMPTY_MAPPING
+        return True, MappingProxyType(resolved)
+    if required_keys:
+        if invalid or any(req not in resolved for req in required_keys):
             return False, _EMPTY_MAPPING
         return True, MappingProxyType(resolved)
     if not resolved:
@@ -399,22 +375,7 @@ def resolve_firecrawl_key_pool(
     saved_rows_override: Mapping[str, str] | None = None,
     revision_override: int | None = None,
 ) -> FirecrawlKeyPoolSnapshot:
-    """Resolve the single-source ordered Firecrawl API key pool (§2.3).
-
-    - Checks whether ANY ``FIRECRAWL_API_KEY`` / ``FIRECRAWL_API_KEY_k`` key in the
-      active environment mapping is non-empty after ``.strip()``. Blank/whitespace
-      placeholders (such as ``FIRECRAWL_API_KEY=`` copied from ``.env.core.example``)
-      count as unset.
-    - When any env pool key is non-empty after strip: entire pool locks to
-      ``source="env"``, ignoring saved DB pool rows, and walks contiguous non-empty
-      slots ``1, 2, 3, ...`` (preserving >16 slots for legacy ``.env``) stopping at
-      the first gap and deduplicating in order. If primary slot 1 is empty while a
-      backup slot is non-empty, returns ``keys=()`` and
-      ``warning="env_backup_without_primary"``.
-    - Otherwise uses saved DB pool slots ``1..16`` (when ``DEFAULT_MAX_BATCH >= 2``
-      or ``saved_rows_override`` is explicitly provided) stopping at the first gap
-      and deduplicating in order.
-    """
+    """Resolve the single-source ordered Firecrawl API key pool (§2.3)."""
     snap = get_active_snapshot()
     revision = snap.revision if revision_override is None else int(revision_override)
 
@@ -524,7 +485,7 @@ def resolve_firecrawl_key_pool(
 
 def inspect_feishu_app_incomplete(source: Literal["env", "saved"]) -> tuple[str, str, list[str]]:
     """Return ``(error_code, message, missing_or_invalid_keys)`` when env/saved feishu_app is not ready."""
-    mapping = setup_env._snapshot() if source == "env" else get_active_snapshot().values
+    mapping = _startup_env() if source == "env" else get_active_snapshot().values
     missing: list[str] = []
     invalid: list[str] = []
     for key in _FEISHU_APP_KEYS:
@@ -552,56 +513,6 @@ def inspect_feishu_app_incomplete(source: Literal["env", "saved"]) -> tuple[str,
     )
 
 
-async def query_feishu_vault_pair_strict() -> tuple[
-    Mapping[str, str] | None,
-    bool,
-    ChannelVaultCredentialError | None,
-]:
-    """Query primary admin Vault strictly without mutating ``user_vault_secrets``.
-
-    Returns ``(pair_or_none, vault_error_flag, original_error_or_none)``.
-    All Vault and strict primary-admin lookup exceptions are caught here so
-    callers in ``setup_settings`` never fail boot or refresh.
-    """
-    try:
-        creds = await load_dedicated_feishu_vault_credentials(strict_admin_lookup=True)
-        return MappingProxyType(dict(creds)), False, None
-    except ChannelVaultCredentialError as exc:
-        if exc.code in _VAULT_UNSET_CODES:
-            return None, False, exc
-        logger.warning(
-            "Dedicated Feishu Vault preload returned error code=%s",
-            exc.code,
-        )
-        return None, True, exc
-    except Exception as exc:
-        logger.warning(
-            "Dedicated Feishu Vault preload raised unexpected error (%s)",
-            type(exc).__name__,
-        )
-        wrapped = ChannelVaultCredentialError(
-            "Dedicated Feishu Vault lookup failed.",
-            code="vault_unavailable",
-            status_code=503,
-        )
-        return None, True, wrapped
-
-
-async def preload_feishu_vault_pair(
-    rows: Mapping[str, str],
-) -> tuple[Mapping[str, str] | None, bool]:
-    """Preload primary admin Vault Feishu pair only when neither env nor saved rows hold ``feishu_app``.
-
-    Returns ``(feishu_vault_pair, feishu_vault_error)``. Never raises.
-    """
-    if any(setup_env.set_outside_app(key) for key in _FEISHU_APP_KEYS):
-        return None, False
-    if any(key in rows for key in _FEISHU_APP_KEYS):
-        return None, False
-    pair, vault_error, _err = await query_feishu_vault_pair_strict()
-    return pair, vault_error
-
-
 def _evaluate_non_vault_source(
     group_name: str,
     keys: tuple[str, ...],
@@ -614,6 +525,9 @@ def _evaluate_non_vault_source(
 ) -> CredentialGroupResult | None:
     """Resolve ``env`` or ``saved`` source for a group; return ``None`` when neither owns it."""
     eff_lock_keys = lock_keys or keys
+    required_keys: tuple[str, ...] = (
+        (DALTON_DISCORD_BOT_TOKEN_KEY,) if group_name == "discord_bot" else ()
+    )
     env_locked = (
         locked_env_key_for_group(group_name, at_start) is not None
         if group_name == "sec_identity"
@@ -626,7 +540,10 @@ def _evaluate_non_vault_source(
             ready, values = _evaluate_apns_from_env(at_start)
         else:
             ready, values = _evaluate_group_from_mapping(
-                keys, at_start, pair_required=pair_required
+                keys,
+                at_start,
+                pair_required=pair_required,
+                required_keys=required_keys,
             )
         return CredentialGroupResult(
             group=group_name,
@@ -639,7 +556,10 @@ def _evaluate_non_vault_source(
         key in snap.values for key in keys
     ):
         ready, values = _evaluate_group_from_mapping(
-            keys, snap.values, pair_required=pair_required
+            keys,
+            snap.values,
+            pair_required=pair_required,
+            required_keys=required_keys,
         )
         return CredentialGroupResult(
             group=group_name,
@@ -651,49 +571,10 @@ def _evaluate_non_vault_source(
     return None
 
 
-def _build_vault_result(
-    group_name: str,
-    keys: tuple[str, ...],
-    *,
-    pair_required: bool,
-    revision: int,
-    pair: Mapping[str, str] | None,
-    vault_error: bool,
-) -> CredentialGroupResult:
-    """Build a ``CredentialGroupResult`` from a Vault lookup outcome."""
-    if vault_error:
-        return CredentialGroupResult(
-            group=group_name,
-            source="vault_error",
-            revision=revision,
-            ready=False,
-            values=_EMPTY_MAPPING,
-        )
-    if pair is not None:
-        ready, values = _evaluate_group_from_mapping(
-            keys, pair, pair_required=pair_required
-        )
-        return CredentialGroupResult(
-            group=group_name,
-            source="vault_readonly",
-            revision=revision,
-            ready=ready,
-            values=values,
-        )
-    return CredentialGroupResult(
-        group=group_name,
-        source="unset",
-        revision=revision,
-        ready=False,
-        values=_EMPTY_MAPPING,
-    )
-
-
 def get_credential_group(group_name: str) -> CredentialGroupResult:
     """Synchronously read one credential group from the active worker snapshot.
 
-    Enforces single-source precedence per group:
-    ``env > saved > vault_readonly / vault_error (feishu_app only) > unset``.
+    Enforces single-source precedence per group: ``env > saved > unset``.
     Half-configured paired ``env`` or ``saved`` groups lock to that source with ``ready=False``
     and empty ``values`` rather than falling back to lower-priority sources.
     """
@@ -712,10 +593,9 @@ def get_credential_group(group_name: str) -> CredentialGroupResult:
         )
 
     snap = get_active_snapshot()
-    at_start = setup_env._snapshot()
+    at_start = _startup_env()
 
-    # 1 & 2. Startup environment lock, then saved DB snapshot at one REPEATABLE READ revision.
-    non_vault = _evaluate_non_vault_source(
+    resolved = _evaluate_non_vault_source(
         group_name,
         spec.keys,
         pair_required=spec.pair_required,
@@ -724,21 +604,9 @@ def get_credential_group(group_name: str) -> CredentialGroupResult:
         lock_keys=spec.lock_keys,
         group_batch=spec.batch,
     )
-    if non_vault is not None:
-        return non_vault
+    if resolved is not None:
+        return resolved
 
-    # 3. Primary admin Vault read-only fallback (Batch 1: feishu_app only).
-    if spec.vault_fallback:
-        return _build_vault_result(
-            group_name,
-            spec.keys,
-            pair_required=spec.pair_required,
-            revision=snap.revision,
-            pair=snap.feishu_vault_pair,
-            vault_error=snap.feishu_vault_error,
-        )
-
-    # 4. Unset.
     return CredentialGroupResult(
         group=group_name,
         source="unset",
@@ -749,131 +617,12 @@ def get_credential_group(group_name: str) -> CredentialGroupResult:
 
 
 async def resolve_credential_group(group_name: str) -> CredentialGroupResult:
-    """Asynchronously resolve one credential group using the same single-source precedence.
-
-    When ``group_name == "feishu_app"`` and neither startup ``env`` nor ``saved`` rows hold
-    any ``feishu_app`` key, queries the primary administrator's Vault live. After every Vault
-    lookup, re-evaluates source precedence and snapshot version against the active snapshot;
-    if the snapshot advanced, re-queries live up to ``_MAX_VAULT_REQUERIES`` times (2). When
-    slot write is rejected because a newer snapshot exists or re-queries are exhausted, returns
-    both values and revision strictly from the current snapshot.
-    """
-    spec = get_credential_group_spec(group_name)
-    if spec is None:
-        raise ValueError(f"Unknown credential group: {group_name!r}")
-
-    if group_name == "firecrawl_keys":
-        return get_credential_group(group_name)
-
-    if spec.vault_fallback:
-        _last_feishu_vault_error.set(None)
-
-    snap = get_active_snapshot()
-    at_start = setup_env._snapshot()
-
-    # 1 & 2. Startup environment lock or saved DB snapshot.
-    non_vault = _evaluate_non_vault_source(
-        group_name,
-        spec.keys,
-        pair_required=spec.pair_required,
-        snap=snap,
-        at_start=at_start,
-        lock_keys=spec.lock_keys,
-        group_batch=spec.batch,
-    )
-    if non_vault is not None:
-        return non_vault
-
-    # 3. Live Vault lookup for feishu_app with version-checked worker-slot update.
-    if spec.vault_fallback:
-        for attempt in range(_MAX_VAULT_REQUERIES + 1):
-            pair, vault_error, err = await query_feishu_vault_pair_strict()
-
-            current = get_active_snapshot()
-            non_vault = _evaluate_non_vault_source(
-                group_name,
-                spec.keys,
-                pair_required=spec.pair_required,
-                snap=current,
-                at_start=setup_env._snapshot(),
-                lock_keys=spec.lock_keys,
-                group_batch=spec.batch,
-            )
-            if non_vault is not None:
-                _last_feishu_vault_error.set(None)
-                return non_vault
-
-            if current is not snap and attempt < _MAX_VAULT_REQUERIES:
-                snap = current
-                continue
-
-            updated = (
-                update_active_snapshot_vault(
-                    pair,
-                    feishu_vault_error=vault_error,
-                    expected=snap,
-                )
-                if current is snap
-                else None
-            )
-            if updated is not None:
-                _last_feishu_vault_error.set(err)
-                return _build_vault_result(
-                    group_name,
-                    spec.keys,
-                    pair_required=spec.pair_required,
-                    revision=updated.revision,
-                    pair=pair,
-                    vault_error=vault_error,
-                )
-
-            # Slot write rejected because a newer snapshot replaced ``snap`` (or source switched
-            # to env/saved); derive both values and revision strictly from the current snapshot.
-            latest = get_active_snapshot()
-            non_vault = _evaluate_non_vault_source(
-                group_name,
-                spec.keys,
-                pair_required=spec.pair_required,
-                snap=latest,
-                at_start=setup_env._snapshot(),
-                lock_keys=spec.lock_keys,
-                group_batch=spec.batch,
-            )
-            if non_vault is not None:
-                _last_feishu_vault_error.set(None)
-                return non_vault
-
-            if latest.feishu_vault_error:
-                _last_feishu_vault_error.set(err if vault_error else None)
-            elif (
-                latest.feishu_vault_pair is None
-                and err is not None
-                and err.code in _VAULT_UNSET_CODES
-            ):
-                _last_feishu_vault_error.set(err)
-            else:
-                _last_feishu_vault_error.set(None)
-            return _build_vault_result(
-                group_name,
-                spec.keys,
-                pair_required=spec.pair_required,
-                revision=latest.revision,
-                pair=latest.feishu_vault_pair,
-                vault_error=latest.feishu_vault_error,
-            )
-
-    # 4. Unset.
-    return CredentialGroupResult(
-        group=group_name,
-        source="unset",
-        revision=snap.revision,
-        ready=False,
-        values=_EMPTY_MAPPING,
-    )
+    """Asynchronously resolve one credential group using ``env > saved > unset`` precedence."""
+    return get_credential_group(group_name)
 
 
 async def resolve_feishu_app_credentials() -> CredentialGroupResult:
-    """Resolve the ``feishu_app`` credential group (live Vault refresh when sourced from Vault)."""
+    """Resolve the ``feishu_app`` credential group from the active deployment snapshot."""
     return await resolve_credential_group("feishu_app")
 
 
@@ -883,12 +632,7 @@ def get_feishu_event_credentials() -> CredentialGroupResult:
 
 
 def get_marketplace_credentials() -> MarketplaceCredentialSnapshot:
-    """Return one revision-bound ``(revision, url, token)`` snapshot for the plugin marketplace.
-
-    Reads from the active deployment credential snapshot when Dalton is enabled and
-    ``setup_settings`` has initialized its startup snapshot; otherwise reads the runtime
-    process environment (preserving non-Dalton upstream wizard exports).
-    """
+    """Return one revision-bound ``(revision, url, token)`` snapshot for the plugin marketplace."""
     if is_dalton_enabled() and setup_env._at_start is not None:
         res = get_credential_group("plugin_marketplace")
         return MarketplaceCredentialSnapshot(
@@ -942,19 +686,185 @@ def feishu_app_ready() -> bool:
     return get_credential_group("feishu_app").ready
 
 
+def _resolve_snapshot_scalar(
+    name: str,
+    *,
+    batch: int,
+    snap: CredentialSnapshot,
+    at_start: Mapping[str, str],
+) -> str | None:
+    env_val = _non_empty_trimmed(at_start, name)
+    if env_val:
+        return env_val
+    if batch <= dc_catalog.DEFAULT_MAX_BATCH and name in snap.values:
+        return snap.values[name].strip()
+    return None
+
+
+def _resolve_snapshot_bool(
+    name: str,
+    *,
+    default: bool,
+    batch: int,
+    snap: CredentialSnapshot,
+    at_start: Mapping[str, str],
+) -> bool:
+    raw = _resolve_snapshot_scalar(name, batch=batch, snap=snap, at_start=at_start)
+    if raw is None or raw == "":
+        return default
+    return raw.lower() in ("1", "true", "yes", "on")
+
+
+def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
+    """Assemble the startup runtime-credentials payload for ``dalton-channel-gateway`` (§5.3.1).
+
+    Reads exclusively from the active worker snapshot + startup env (honoring
+    ``DEFAULT_MAX_BATCH`` and ``env > saved > unset`` precedence). Credential
+    fields return empty strings when a group is unconfigured or its channel
+    capability is disabled.
+    """
+    from src.dalton.capabilities import CapabilityId, effective_capabilities
+
+    snap = get_active_snapshot()
+    at_start = _startup_env()
+
+    eff_env: dict[str, str] = dict(os.environ)
+    for spec in get_field_specs(max_batch=dc_catalog.DEFAULT_MAX_BATCH):
+        env_raw = _non_empty_trimmed(at_start, spec.name)
+        if env_raw:
+            eff_env[spec.name] = env_raw
+        elif spec.name in snap.values:
+            eff_env[spec.name] = snap.values[spec.name]
+
+    caps = effective_capabilities(environ=eff_env)
+
+    web_base_raw = (
+        _resolve_snapshot_scalar(WEB_BASE_URL_KEY, batch=3, snap=snap, at_start=at_start)
+        or get_dalton_public_app_url()
+        or ""
+    )
+    web_base_url = web_base_raw.strip().rstrip("/")
+
+    colleague_dispatch_enabled = resolve_runtime_boolean_setting(
+        DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+        environ=eff_env,
+    )
+
+    status_feedback = {
+        "enabled": _resolve_snapshot_bool(
+            DALTON_STATUS_FEEDBACK_ENABLED_KEY,
+            default=True,
+            batch=3,
+            snap=snap,
+            at_start=at_start,
+        ),
+        "platforms": {
+            "feishu": _resolve_snapshot_bool(
+                DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY,
+                default=True,
+                batch=3,
+                snap=snap,
+                at_start=at_start,
+            ),
+            "discord": _resolve_snapshot_bool(
+                DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY,
+                default=True,
+                batch=3,
+                snap=snap,
+                at_start=at_start,
+            ),
+            "weixin": _resolve_snapshot_bool(
+                DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY,
+                default=True,
+                batch=3,
+                snap=snap,
+                at_start=at_start,
+            ),
+        },
+    }
+
+    feishu_cap = CapabilityId.CHANNEL_FEISHU in caps
+    feishu_group = get_credential_group("feishu_app")
+    feishu_ready = bool(feishu_cap and feishu_group.ready)
+    feishu_payload = {
+        "enabled": bool(
+            feishu_cap
+            and _resolve_snapshot_bool(
+                DALTON_FEISHU_ENABLED_KEY,
+                default=False,
+                batch=3,
+                snap=snap,
+                at_start=at_start,
+            )
+        ),
+        "app_id": feishu_group.values.get(FEISHU_APP_ID_KEY, "") if feishu_ready else "",
+        "app_secret": (
+            feishu_group.values.get(FEISHU_APP_SECRET_KEY, "") if feishu_ready else ""
+        ),
+    }
+
+    discord_cap = CapabilityId.CHANNEL_DISCORD in caps
+    discord_group = get_credential_group("discord_bot")
+    discord_ready = bool(discord_cap and discord_group.ready)
+    discord_payload = {
+        "enabled": bool(
+            discord_cap
+            and _resolve_snapshot_bool(
+                DALTON_DISCORD_ENABLED_KEY,
+                default=False,
+                batch=3,
+                snap=snap,
+                at_start=at_start,
+            )
+        ),
+        "bot_token": (
+            discord_group.values.get(DALTON_DISCORD_BOT_TOKEN_KEY, "")
+            if discord_ready
+            else ""
+        ),
+        "application_id": (
+            discord_group.values.get(DALTON_DISCORD_APPLICATION_ID_KEY, "")
+            if discord_ready
+            else ""
+        ),
+    }
+
+    weixin_cap = CapabilityId.CHANNEL_WEIXIN in caps
+    weixin_payload = {
+        "enabled": bool(
+            weixin_cap
+            and _resolve_snapshot_bool(
+                DALTON_WEIXIN_ENABLED_KEY,
+                default=False,
+                batch=3,
+                snap=snap,
+                at_start=at_start,
+            )
+        ),
+    }
+
+    return {
+        "revision": snap.revision,
+        "web_base_url": web_base_url,
+        "colleague_dispatch_enabled": colleague_dispatch_enabled,
+        "status_feedback": status_feedback,
+        "feishu": feishu_payload,
+        "discord": discord_payload,
+        "weixin": weixin_payload,
+    }
+
+
 def active_deployment_secret_values() -> tuple[tuple[str, str], ...]:
     """Return ``(env_name, value)`` pairs for active pure-backend deployment secrets (for redaction).
 
     Includes process environment, startup snapshot (if initialized), active saved
-    snapshot rows, dynamic ``FIRECRAWL_API_KEY_k`` slots (including ``k > 16``), and
-    the active Feishu Vault slot (``DALTON_FEISHU_APP_SECRET``). Deliberately excludes
-    ``FMP_API_KEY`` per §2.3 / §3.2.
+    snapshot rows, and dynamic ``FIRECRAWL_API_KEY_k`` slots (including ``k > 16``).
+    Deliberately excludes ``FMP_API_KEY`` per §2.3 / §3.2.
     """
     from src.dalton.deployment_credentials.catalog import DEPLOYMENT_SECRET_ENV_NAMES
 
     snap = get_active_snapshot()
     at_start = setup_env._at_start or _EMPTY_MAPPING
-    vault_pair = snap.feishu_vault_pair or _EMPTY_MAPPING
 
     names: list[str] = list(DEPLOYMENT_SECRET_ENV_NAMES)
     seen_names: set[str] = set(names)
@@ -971,7 +881,6 @@ def active_deployment_secret_values() -> tuple[tuple[str, str], ...]:
             os.environ.get(name),
             at_start.get(name),
             snap.values.get(name),
-            vault_pair.get(name) if name == FEISHU_APP_SECRET_KEY else None,
         )
         for raw in sources:
             if not isinstance(raw, str):
@@ -1003,8 +912,8 @@ __all__ = [
     "FirecrawlKeyPoolSnapshot",
     "MarketplaceCredentialSnapshot",
     "active_deployment_secret_values",
+    "build_channel_gateway_runtime_credentials",
     "build_snapshot",
-    "consume_last_feishu_vault_error",
     "feishu_app_ready",
     "get_active_snapshot",
     "get_credential_group",
@@ -1014,8 +923,6 @@ __all__ = [
     "inspect_feishu_app_incomplete",
     "locked_env_key_for_group",
     "marketplace_url_host",
-    "preload_feishu_vault_pair",
-    "query_feishu_vault_pair_strict",
     "redact_deployment_secrets",
     "reset_active_snapshot_for_test",
     "resolve_credential_group",
@@ -1023,5 +930,6 @@ __all__ = [
     "resolve_firecrawl_key_pool",
     "resolve_fmp_api_key",
     "set_active_snapshot",
-    "update_active_snapshot_vault",
+    "validate_discord_application_id_value",
+    "validate_discord_bot_token_value",
 ]

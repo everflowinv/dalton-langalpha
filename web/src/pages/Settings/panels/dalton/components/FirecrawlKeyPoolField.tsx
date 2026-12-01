@@ -52,8 +52,6 @@ export interface FirecrawlKeyPoolFieldProps {
 const SOURCE_TONE: Record<CredentialSource, DaltonStatusTone> = {
   env: 'accent',
   saved: 'success',
-  vault_readonly: 'warning',
-  vault_error: 'danger',
   unset: 'neutral',
 };
 

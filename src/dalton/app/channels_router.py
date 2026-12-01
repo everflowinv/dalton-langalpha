@@ -2691,3 +2691,64 @@ async def web_weixin_admin_delete_user_weixin_endpoint(
         return res
     except HTTPException as exc:
         return _handle_structured_http_error(exc)
+
+
+_RUNTIME_CREDENTIALS_NO_STORE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+}
+
+
+class ChannelRuntimeCredentialsRequest(BaseModel):
+    """Empty body schema rejecting caller-supplied fields on startup runtime-credentials fetch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+@channels_router.post(
+    "/internal/runtime-credentials",
+    dependencies=[Depends(require_channel_service_token)],
+)
+async def internal_channel_runtime_credentials_endpoint(
+    request: Request,
+    _body: ChannelRuntimeCredentialsRequest | None = Body(default=None),
+) -> JSONResponse:
+    """Return startup channel credentials and runtime switches from the active deployment snapshot."""
+    if request.query_params:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "code": "invalid_request",
+                "message": "Query parameters are not permitted.",
+            },
+            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+        )
+    if request.headers.get("x-user-id") is not None:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "code": "invalid_request",
+                "message": "Caller user identity override is not permitted.",
+            },
+            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+        )
+
+    from src.dalton.deployment_credentials import build_channel_gateway_runtime_credentials
+    from src.dalton.settings import get_dalton_settings
+
+    if not get_dalton_settings().enabled:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "code": "dalton_disabled",
+                "message": "Dalton mode is disabled.",
+            },
+            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+        )
+
+    payload = build_channel_gateway_runtime_credentials()
+    return JSONResponse(
+        status_code=200,
+        content=payload,
+        headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+    )

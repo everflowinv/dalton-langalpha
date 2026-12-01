@@ -222,7 +222,13 @@ docker compose -f docker-compose.yml -f docker-compose.dalton.yml exec -T \
 launchctl print gui/$(id -u)/com.dalton.researchdata-bridge | head -n 40
 ```
 
-> 安全提醒：改了 Vault 里的飞书应用凭据（`DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET`）后，需在确认无进行中推送时执行 `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway` 重启网关以刷新内存凭据。
+> 安全提醒：在网页 **「设置 → 团队管理 → 集成凭据」** 修改飞书应用凭据（`DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET`）、Discord 机器人凭据、渠道能力开关或渠道网关运行期开关后，当网关已采用新版启动配置（`DALTON_FEISHU_CREDENTIAL_SOURCE=deployment`）时，需在确认无进行中推送后执行 `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway` 重启网关以拉取最新配置。
+>
+> 模板切换步骤：发布脚本不会自动改写现网已安装的 `~/Library/LaunchAgents/com.dalton.channel-gateway.plist`。新版模板（`scripts/dalton/launchd/com.dalton.channel-gateway.plist.template`）已改为 `DALTON_FEISHU_CREDENTIAL_SOURCE=deployment` 并移除原有的 B5 开关与 `WEB_BASE_URL`。将现有宿主机切换至新版 plist 时，请严格按以下顺序操作：
+> 1. 打开现网 `~/Library/LaunchAgents/com.dalton.channel-gateway.plist` 与 `~/.config/dalton/channel-gateway.env`，在网页 **「设置 → 团队管理 → 集成凭据」** 按其中的当前值逐项填写并保存：渠道卡片里的 `DALTON_FEISHU_ENABLED`、`DALTON_DISCORD_ENABLED`、`DALTON_WEIXIN_ENABLED` 与 `WEB_BASE_URL`；卡片 D 的「研究总监向同事工作区派活开关」（对应 `DALTON_COLLEAGUE_DISPATCH_ENABLED`，旧模板为 `true`，网页默认关闭，需要明确打开）；以及从 env 文件复制的 Discord 机器人令牌（`DALTON_DISCORD_BOT_TOKEN`）。进度反馈开关（`DALTON_STATUS_FEEDBACK_ENABLED` 及三个子开关）默认已开启，保持原样即可。保存后，开关与地址的来源徽标显示「已在网页配置」，Discord 令牌显示「已设置 · 网页已保存」；
+> 2. 在同一页面确认飞书应用凭据（`DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET`）显示「已设置 · 网页已保存」（d068 会把主管理员 Vault 中的成对凭据迁入；未显示时先在网页填写），然后只从 `~/.config/dalton/channel-gateway.env` 删除这三行明文凭据：`DALTON_FEISHU_APP_ID`、`DALTON_FEISHU_APP_SECRET`、`DALTON_DISCORD_BOT_TOKEN`，文件里的其他设置保持原样（新版 `deployment` 启动配置遇到这三项明文会拒绝启动）；
+> 3. 使用 `launchctl bootout gui/$(id -u)/com.dalton.channel-gateway` 卸下旧服务，按新版模板更新 `~/Library/LaunchAgents/com.dalton.channel-gateway.plist` 后，执行 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dalton.channel-gateway.plist` 加载新 plist（`kickstart` 不会重新读取 plist 服务定义）；
+> 4. 查看网关启动日志（`~/Library/Logs/dalton-channel-gateway.out.log` 与 `.err.log`），确认已从后端拉取运行期凭据，第 1 步中设为开启的渠道适配器都已连接，并让机器人回复一条带工作区文件的消息，核对其中的网页链接指向 `WEB_BASE_URL`。
 
 ### 3.2 研究数据常驻服务
 
@@ -487,7 +493,7 @@ python3 scripts/dalton/alphaengine_usage_report.py
 | 改了 `.env` 后后端行为没变 / 新变量没生效 | 只跑了 `restart`，没重建容器 | 跑 `docker compose -f docker-compose.yml -f docker-compose.dalton.yml up -d --force-recreate backend` |
 | `/api/v1/dalton/openclaw/health` 报镜像或清单漂移 | 容器里的代码或配置和镜像构建指纹对不上 | 跑 `bash scripts/dalton/docker_build_backend.sh` 重新打包构建 |
 | 前端打开空白页、旧 UI 或登录报错 | 没重跑生产构建，或漏加 `--require-supabase` | 跑 `bash scripts/dalton/build_frontend_prod.sh --require-supabase`，再查 `web/dist` 权限和 `edge` 状态 |
-| 飞书文档授权或通知报 401 / 启动退出 | Vault 凭据缺失，或改完没重启网关 | 在设置页确认 `DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET` 已保存，然后重启 `com.dalton.channel-gateway` |
+| 飞书文档授权或通知报 401 / 启动退出 | 集成凭据缺失，或修改后尚未重启网关 | 在「设置 → 团队管理 → 集成凭据」确认 `DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET` 已保存，然后重启 `com.dalton.channel-gateway` |
 | A 股盘中监测分时或 ETF 板块偶发延迟 / 502 | 东方财富全市场扫描触发上游 IP 限流 | 确认在用限流后的默认参数（`ETF_SCAN_TTL_TRADING=120`、`EASTMONEY_PAGE_WORKERS=2`）并关掉残留旧脚本，再查 `com.dalton.monitor-feeds` 状态 |
 | 语音转写或大文件上传报存储未配置 | 起 Compose 时漏了 `--profile storage`（或 `--profile infra`），或者 MinIO 没初始化 | 用 `--profile infra --profile storage up -d`（用外部 DB/Redis 时 `--profile storage up -d minio`）拉起 `minio`，并对照 `AUDIO-STORAGE.md` 查 `DALTON_ASR_STORAGE_*` 变量 |
 | 外置盘没挂载导致夜间备份失败 | `/Volumes/EveSSD` 掉线，脚本按规定拒绝退回内置盘 | 挂回外置盘后手动补跑 `bash scripts/dalton/ops/dalton_db_offsite.sh` |
