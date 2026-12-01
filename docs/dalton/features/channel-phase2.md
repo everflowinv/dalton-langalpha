@@ -1,9 +1,9 @@
-# 渠道第二阶段设计方案（飞书 / Discord / 个人微信，r13 第 3 批设计 r10 定稿版）
+# 渠道第二阶段设计方案（飞书 / Discord / 个人微信，r14 第 4 批复核收口版）
 
-> **基线分支**：`feat/channel-phase2-b3`（基于已含渠道第二阶段第 1、2 批代码的分支快照；集成分支迁移链已演进至 `d055` 且观察名单第 1 批占用 `d056`，第 3 批迁移按合入时唯一 `head`〔迁移链最新头版本〕顺接）  
+> **基线分支**：`lanes/159`（第 1 批 `d053`、第 2 批 `d054` 与第 3 批后端令牌及恢复账本 `d058` 已合入主干，当前迁移链头版本 `head` 为 `d067`；第 4 批迁移顺接当前 `head` 定为 `d069`（`d068` 已由部署凭据第 3 批占用），合入时按最新 `head` 顺接）  
 > **前置分支**：`fix/channel-sandbox-links`（`lanes/41`，已合入 `src/shared/sandbox-links.ts` 工作区沙箱路径改写登录深链）、`feat/external-member-perms-final`（外部成员服务端权限守卫）、`cos-settings-tools`（#513，`create_workspace` / `archive_workspace` 服务端确认快照校验）  
 > **关联文档**：`docs/dalton/features/standalone-core.md`、`docs/dalton/features/external-member-permissions.md`、`docs/dalton/features/weixin-multi-account.md`、`docs/dalton/features/cos-settings-tools.md`、`docs/dalton/features/cos-delivery-confirmation.md`  
-> **文档状态**：r13 版（第 1 批、第 2 批已开发合入；**第 3 批：复核清单与九轮设计审查意见已全部收口，新增 BT2 补发链接崩溃恢复设计，定稿进入开发**；第 4 批保留设计并附「开发前设计复核清单」，轮到第 4 批开发前对照当时代码复核收口；第七章方案待用户最终确认；第八章附 r10 全局一致性自查表与 B 类实施备忘）
+> **文档状态**：r14 版（第 1 批、第 2 批已开发合入；第 3 批后端令牌与中断恢复账本 `d058` 已合入，网关卡片交互回调待独立合入；**第 4 批：4 条开发前复核清单已对照当前代码逐条收口并简化，可直接分 2 步进入开发**；第七章方案待用户最终确认；第八章附 r10 一致性自查表；第九章汇总留待排期事项）
 
 ---
 
@@ -34,13 +34,14 @@
 - [五、数据库变更设计（Dalton 迁移链）](#五数据库变更设计dalton-迁移链)
   - [5.1 群聊机器人话题登记表 `dalton_channel_bot_topics`（第 1 批新增）](#51-群聊机器人话题登记表-dalton_channel_bot_topics第-1-批新增)
   - [5.2 渠道交互令牌表、运行时屏障表、中断恢复竞争表与补发链接恢复索引（第 3 批新增）](#52-渠道交互令牌表运行时屏障表中断恢复竞争表与补发链接恢复索引第-3-批新增)
-  - [5.3 Discord 右键研判草稿与可重试派发表 `dalton_channel_context_menu_drafts`（第 4 批新增）](#53-discord-右键研判草稿与可重试派发表-dalton_channel_context_menu_drafts第-4-批新增)
+  - [5.3 Discord 右键研判弹窗令牌表 `dalton_channel_context_menu_drafts`（第 4 批新增）](#53-discord-右键研判弹窗令牌表-dalton_channel_context_menu_drafts第-4-批新增)
   - [5.4 存量表边界、迁移链顺接与滚动升级回退方案](#54-存量表边界迁移链顺接与滚动升级回退方案)
 - [六、分批实施计划、测试与上线验收](#六分批实施计划测试与上线验收)
   - [6.1 批次划分总表](#61-批次划分总表)
   - [6.2 各批实施细节、测试用例与验收标准](#62-各批实施细节测试用例与验收标准)
 - [七、已定方案（待用户最终确认）](#七已定方案待用户最终确认)
 - [八、r10 一致性自查](#八r10-一致性自查)
+- [九、留待排期](#九留待排期)
 
 ---
 
@@ -50,13 +51,13 @@
 
 渠道网关（`integrations/dalton-channel-gateway/`，基于 TypeScript〔带静态类型的 JavaScript 超集语言〕独立进程运行，默认监听本机回环地址 `127.0.0.1:8962`，通过部署级单行租约 `dalton_channel_gateway_lease` 保持单活）负责衔接智能体对话后端与飞书、Discord、个人微信三个聊天端。目前已上线处理中表情与输入状态反馈（#499，`src/processing-feedback.ts`）以及个人微信多账号管理（#506/#507，`d049_weixin_multi_account.py`），前置分支 `fix/channel-sandbox-links`（`lanes/41`）完成了回复正文内工作区沙箱路径向网页登录深链的基础改写，前置分支 `feat/external-member-perms-final` 完成了外部成员在网页端的服务端访问守卫。
 
-本设计聚焦收窄后的渠道第二阶段五项交付内容（按 4 个批次推进，其中**第 1、2 批已开发合入，第 3 批已完成开发前复核清单收口并可直接进入开发**，第 4 批在启动开发前先完成 §6.2 对应批次的设计复核清单）：
+本设计聚焦收窄后的渠道第二阶段五项交付内容（按 4 个批次推进，其中**第 1、2 批已开发合入，第 3 批后端账本 `d058` 已合入，第 4 批已完成开发前复核收口与简化，可直接进入开发**）：
 
 1. **② 群聊自动开话题与发起人免 `@` 追问（第 1 批，已合入）**：在飞书群与 Discord 频道顶层 `@机器人` 提问时，首轮由网关直接创建独立话题或 Thread（子区，Discord 频道内的独立讨论串）并锁定 `canonical_scope_key`，话题发起人在该话题内直接发送消息即可连续对话，后续轮次统一按已登记平台话题号 `external_topic_id` 投递回同一话题。
 2. **②a 系统看盘图表图层转图片附网页交互链接（第 2 批，已合入）**：将系统内置渲染页承载的看盘图表图层（`chart_layer`，页面仅消费后端行情数据与强校验图层结构化数据）渲染为高清 PNG（便携式网络图形无损图片格式），**仅在发起人本人私聊中**随回答发出并附上网页交互版登录深链；群聊与频道会话以及自定义交互组件（`ShowWidget` / `html_widget`）统一输出网页交互版登录深链。
 3. **②b 私聊回答生成文件自动附带与链接收尾（第 1 批，已合入）**：在发起人与机器人的私聊会话中，工具写入本人自有工作区成功时同步在 `turn_deliverables` 记录当次 `FileStamp`（`size`、`mtime`、`ctime`、`inode`）与内容 SHA-256（256 位安全哈希算法）哈希；下载接口按已授权 `delivery_key` 在 PostgreSQL 核对运行归属、私聊类型、实际收件人与当前有效平台绑定（个人微信复用账号 ID、机器人代数及上传后复核），并通过 `read_contained_sandbox_file_versioned`（离线回退核对 `workspace_files.sandbox_modified_at` 与 `content_hash` / `blob_sha256`）确认当前文件版本与哈希一致后随私聊发出（版本缺失或存在差异时发网页登录深链）；私聊附件独立于正文发送状态结算并按已确认 `files_status` 去重；群聊与频道会话（含 `/agent/send` 显式传入的 `files`）及 `.html`（HTML，HyperText Markup Language，超文本标记语言）网页报告统一转为网页登录深链；同时扩展已合入的 `src/shared/sandbox-links.ts` 完成引用式链接分片前展开、`workspaceId` 回退，以及后端通知摘要剥离前深链改写与报告入库前改写。
 4. **③ 可交互卡片与单中断单操作原生按钮 + BT2 交付物补发链接崩溃恢复（第 3 批，复核清单与七轮审查已收口，可进入开发）**：将澄清提问卡片升级为原生单选按钮、下拉框或 Modal（模态输入弹窗）输入；对命中「单中断、单操作」明确允许清单的 L1 / L2 确认操作提供渠道原生按钮（群内 L1 与 L2 卡片统一仅展示动作名称与网页 / 私聊或私密卡确认入口，完整参数放入飞书发起人私聊卡或 Discord 私密详情卡；飞书处理中状态由回调同步返回 Toast〔轻提示弹层〕展示，REST〔Representational State Transfer，表述性状态转移接口〕卡片 `PATCH`〔局部更新请求方法〕专门写入终态）；单独持久化优雅重启（`'graceful_restart'`）、停机（`'server_shutdown'`）、断连（`'client_disconnect'`）与陈旧工作区淘汰（`'stale_workspace'`）取消来源并保留显式停止覆盖优先级，对可重试断连/停机/优雅重启轮换 `(claim_id, request_key)` 重派，对显式停止、陈旧工作区及无来源 `cancelled` 收敛至终态并恢复用户入口；通过 `begin_run(in_start=...)` 锁行核对 `claim_id` 与 `pending_dispatch` 恰好更新 1 行提交准入状态；拆分后端运行消费时间戳 `run_consumed_at`、投递结算标记 `delivery_settled`、待网关处理标记 `requires_gateway_ack` 与渠道收尾时间戳 `channel_ack_at`（`bind-card(confirm_bound)` 与点击回调自愈补绑共用同一三分支事务函数 `_apply_confirm_bound_in_tx`：账本开启期间全部未消费占位收到首次绑卡或先到点击回调均走分支 2 / `T-6` 登记 `card_targets` 并重置 `delivery_settled = FALSE, channel_ack_at = NULL` 提交落库，**点击回调 `consume` / `inspect-gate`、`/internal/recover` 普通 `card_targets` 拉取与逐卡 `ack` 三路共用「已消费检查点或进入 `terminal_failed` 且 `delivery_settled = TRUE`」统一刷卡门禁，门禁通过前点击回调只回处理中提示、保持卡片按钮原状**；发卡前先持久化可对账的 `'send_in_flight'`〔发卡请求在途待对账状态〕记录，掉线后经平台历史分页对账收敛——**Discord 先核实机器人具备有效 `VIEW_CHANNEL` 与 `READ_MESSAGE_HISTORY` 权限后再采信 `< 100` 条（含空页），飞书话题按创建时间倒序翻页并由网关判断窗口边界，仅在有效权限下翻完对账时间窗全部历史消息或收到明确容器永久删除错误码（Discord `10003`、飞书群已解散 `232005`）时才判定 `'send_failed'`**，飞书机器人退群（`230002`）、权限受限、单页未覆盖全窗口、缺页或超时重试耗尽一律转为 `'send_unknown'`〔发卡结果未知待核实状态〕留在排水集合，仅尚未发起发卡的 `'pending_bind'` 超 90 秒转为 `'bind_expired'`；`credit_supplement`〔额度暂停恢复附带补充内容〕进入 `pending_resubmit`〔待新回合补发状态〕后原渠道 `ack` 保留补发状态与补发键，交由补发回合写入站终态；原渠道投递结算与逐卡 `ack` 鉴权分离，有卡网页/直连行转 `terminal_failed` 同事务置 `delivery_settled = TRUE`，支持 `terminal_failed` 后由网页或新文字以同构字段原地接管）；**同步纳入 BT2 交付物补发链接崩溃恢复（§3.5）：首次 `I-6` 认领同事务持久化完整待发项清单 `deliverable_manifest`、原授权目的地 `authorized_target_meta` 与单次尝试租约，按 `(workspace_id, normalized_path)` 派生确定性子键逐条推进链接状态机，恢复时复用原投递目标授权并实时重验权限，按单次尝试标识与租约回收滞留 `in_flight` 认领，父键在 `I-7` 按持久化清单逐项核对结算，为重试耗尽与确定性拒绝定义显式失败结案、补救入口及原回合状态更新，恢复扫描与排水验零共用同一「未结清」谓词并通过 `7b-0` `bt2_link_recovery_enabled` 建立回退入账屏障**；全部 12 类事务遵循同一张全局单调锁序表（涉及微信入站/监听/恢复行先在 `3a` 取 `FOR KEY SHARE`〔行级键值共享锁〕，锁住 `7a inbound_events` 后、锁 `thread_watches` 前即核对 `weixin_account_id` 在 `3a` 锁集内，缺失或 `claim_id` 失配一律回滚重试，接管 `UPDATE` 的 `rowcount`〔受影响行数〕异于 `1` 时整笔回滚，`/internal/recover` 对关联表保留 `FOR UPDATE SKIP LOCKED`〔锁定空闲行并跳过已加锁行的查询子句〕）；只关 `interactive_actions_enabled` 的事务仅更新单行屏障表 `dalton_channel_interrupt_runtime_config`（`7b-0` `FOR SHARE`〔行级共享锁〕/ `FOR UPDATE`〔行级排他更新锁〕），仅回退停产排水事务将三项运行时开关同置 `FALSE` 过期未消费令牌并阻断新 BT2 入账，确保跨 worker（后端工作进程）待排空存量真实单调归零；其余操作及额度暂停（`credit_pause`）沿用网页端与现有文字入口。
-5. **④ 机器人快捷菜单与 Discord 消息右键研判（第 4 批）**：提供飞书单聊输入框快捷菜单、Discord `/workspace` 下拉切换菜单与消息右键命令「转入 `<品牌名>` 研判」（首次派发与重启恢复共用实时权限检查与原消息实时重读）。
+5. **④ 机器人快捷菜单与 Discord 消息右键研判（第 4 批，复核已收口，可直接开发）**：提供飞书单聊输入框快捷菜单、Discord `/workspace` 下拉切换菜单、全端 `/help` 指令指引，以及 Discord 消息右键命令「转入 `<品牌名>` 研判」（核销弹窗时直接转入统一入站账本 `dalton_channel_inbound_events`，首次派发与重启恢复共用 `BigInt`〔任意精度整数〕实时权限计算与原消息重读）。
 
 ### 1.2 范围边界
 
@@ -127,7 +128,7 @@
 | **②a 系统看盘图表转图片** | **发起人私聊**：针对系统 `chart_layer` 生成 Schema 2.0（飞书第二代交互卡片规范）卡片，内嵌从 Dalton 对象存储拉取的高清 PNG（`tag: "img"`）+ 底部 `open_url` 按钮 `[打开网页交互版]`（超 10 MB〔兆字节〕自动使用 1x 缩放或转 WebP〔高压缩率网页图片格式〕）；**群聊/话题**、`ShowWidget` 或存储/渲染器未就绪时统一发网页登录深链 | **发起人私聊**：针对系统 `chart_layer` 以 `multipart/form-data`（多部分表单上传格式）附带高清 PNG + `ActionRow`（操作组件行容器）`Link Button`（外链按钮）`[打开网页交互版]`；**群频道/子区**、`ShowWidget` 或存储/渲染器未就绪时统一发网页登录深链 | **发起人私聊**：针对系统 `chart_layer` 在正文后追加加密上传的 `IMAGE` 图片消息，公网地址可达时附纯文本交互深链；`ShowWidget` 或存储/渲染器未就绪时发文字与深链 |
 | **②b 私聊本轮文件附带与深链** | **发起人私聊**：限本轮工具写入本人自有工作区的确认文件（`turn_deliverables` 记录写入时 `FileStamp` 与内容 SHA-256），按已授权 `delivery_key` 在 PostgreSQL 核对运行、私聊类型、收件人与当前有效绑定，并经双路径白名单及 `read_contained_sandbox_file_versioned`（离线核对 `workspace_files` 备份）确认版本/哈希一致后，≤10 MB 图片走 `im.image.create`、≤20 MB 文档/表格走 `im.file.create`；私聊附件独立结算并按 `files_status` 去重；**群聊（含显式 `send_message(files=...)`）**、`.html` 报告及版本差异/缺失文件统一发网页登录深链 | **发起人私聊**：限本轮工具写入本人自有工作区、通过 `delivery_key` 收件人与绑定核验且当前 `FileStamp`/哈希一致的 ≤20 MB 合规文件作为私聊附件发送（整轮 ≤50 MB，最多 5 个），独立于正文结算并按 `files_status` 去重；**群频道/子区（含显式 `send_message(files=...)`）**、`.html` 报告及版本差异/缺失文件统一发网页登录深链 | **发起人私聊**：限本轮工具写入本人自有工作区、通过 `delivery_key` 微信账号 ID/机器人代数核验（含上传后复核）且当前 `FileStamp`/哈希一致的合规文件（≤20 MB，单轮最多 3 个），经 AES-128-ECB（128 位高级加密标准电子密码本模式，`src/channels/weixin/cdn.ts`）加密上传 CDN（内容分发网络）作为 `IMAGE`/`FILE` 发送；其余发网页登录深链 |
 | **③ 提问与单中断单操作按钮** | 所有交互卡常驻独立网页入口；L0 提问渲染按钮组或 `form` 表单；**私聊** L1/L2 发完整参数确认卡（L2 附二次确认框）；**群聊 L1 与 L2 一致**：群卡只显示动作名称与网页入口，完整参数与按钮发往发起人飞书私聊；`credit_pause` 保持文字/网页入口，L3 发网页入口 | 所有交互卡常驻独立网页入口；L0 渲染 `Button` / `StringSelect` + `Modal`；**私聊** L1/L2 发完整参数按钮卡；**群频道/子区 L1 与 L2 一致**：群卡只显示动作名称、网页入口与 `[查看详情并确认]` 门禁按钮，点击签发短期令牌返回 `flags: 64` Ephemeral（仅点击者可见临时消息）详情卡；凭证过期或 L3 给网页入口 | L0 输出数字编号列表供直接回复；`credit_pause` 沿用现有回复 `继续` / `/stop` 文字入口与网页入口；其余确认统一发送动作说明与网页端确认深链 |
-| **④ 快捷菜单与右键研判** | 订阅 `application.bot.menu_v6` 响应单聊输入框上方 4 个固定菜单（返回研究总监、切换工作区卡片、新建对话、停止任务），保留 v7 `/` 命令 | 升级无参 `/workspace` 返回下拉切换菜单；注册消息右键命令（`type = 3`）「转入 `<品牌名>` 研判」，首次同步弹 `Modal`，首次派发与重启恢复共用实时权限检查与原消息实时重读，核验公开目的地可见范围与发帖权，未通过核验时终止并提示重新操作 | 在 `/help` 与扫码成功欢迎语列出快捷指令，发送 `/workspace` 返回编号列表供回复切换 |
+| **④ 快捷菜单与右键研判** | 订阅 `application.bot.menu_v6` 响应单聊输入框上方 4 个固定菜单（返回研究总监、切换工作区卡片、新建对话、停止任务），卡片按钮经 `card.action.trigger` 直调 `I-3`，保留 v7 `/` 命令 | 空参 `/workspace` 返回 `flags: 64` 下拉切换菜单；注册消息右键命令（`type = 3`）「转入 `<品牌名>` 研判」，首次同步弹 `Modal`（模态输入弹窗），核销时原子写入 `dalton_channel_inbound_events`，首次与重启恢复共用 `BigInt` 实时权限核验与原消息重读，普通文字频道及所属公开子区统一新建独立公开子区，其余发机器人私聊 | 新增无状态 `/help` 快捷指引，沿用空参 `/workspace` 展示可写工作区名称列表并支持 `/<工作区名>` 或 `/workspace <名称>` 切换 |
 
 ---
 
@@ -304,45 +305,30 @@
 
 ### 2.6 功能 ④：机器人快捷菜单与 Discord 右键「转入 `<品牌名>` 研判」
 
-> **推进说明**：本节对应第 4 批，进入编码开发前先完成 §6.2「第 4 批开发前设计复核清单」核实收口。
+> **推进说明**：本节对应第 4 批，§6.2 的 4 条开发前复核清单已对照当前代码逐条收口并简化，可直接进入编码开发。
 
-#### （1）机器人快捷菜单
+#### （1）机器人快捷菜单与 `/help` 指令
 
 1. **飞书机器人单聊自定义菜单**：
-   - 在飞书开发者后台配置单聊输入框上方 4 个快捷菜单项（菜单键统一为 `dalton:menu:<action>`）：
-     - `返回研究总监`（`dalton:menu:main`）：切回个人 `Home` 研究总监会话；
-     - `切换工作区`（`dalton:menu:workspace`）：查询用户名下可访问工作区，返回带工作区下拉框与快捷按钮的 Schema 2.0 卡片，点击完成 `/workspace <id>` 切换；
-     - `新建对话`（`dalton:menu:new`）：在当前工作区推进会话代数（`generation + 1`）开启新对话；
-     - `停止当前任务`（`dalton:menu:stop`）：停止当前会话正在运行的回合。
-   - 网关在 `src/channels/feishu/monitor.ts` 的 `eventDispatcher.register` 中订阅 `"application.bot.menu_v6"`（复用现有 `WSClient` 长连接），提取 `operator.operator_id.open_id` 与 `event_key`，通过 `I-3`（`internal/session/command`）执行并向单聊返回反馈。`src/native-commands/feishu-registrar.ts` 已有的 4 个飞书 v7 `/` 命令保持并存，并在同步命令输出中附带自定义菜单配置自检提示。
-2. **Discord 斜杠菜单增强**：
-   - 在现有 `/main`、`/workspace`（含实时自动补全）、`/new`、`/stop` 基础上，当用户无参数执行 `/workspace` 时，在 `flags: 64` Ephemeral 响应中附带 `StringSelect` 工作区下拉菜单（展示最近活跃的最多 25 个可写工作区），支持点选一键切换。
-3. **个人微信快捷指引**：
-   - 在扫码连接成功欢迎语与 `/help` 回复中列出 `/main`、`/workspace`、`/new`、`/stop`、`/unbind` 指令说明；发送无参 `/workspace` 时返回带序号的工作区列表，支持回复 `/workspace <序号或名称>` 切换。
+   - 在飞书开发者后台配置单聊输入框上方 4 个快捷菜单项（菜单键为 `dalton:menu:main` 返回研究总监、`dalton:menu:workspace` 切换工作区、`dalton:menu:new` 新建对话、`dalton:menu:stop` 停止当前任务）。
+   - 网关在 `src/channels/feishu/monitor.ts` 的 `eventDispatcher.register` 中订阅 `"application.bot.menu_v6"`（长连接菜单点击事件）与 `"card.action.trigger"`（卡片交互回调事件，专门匹配 `dlt:ws:` 前缀，与第 3 批确认卡令牌独立运行）：提取 `operator.operator_id.open_id` 与 `event_key`，以幂等键 `menu:<event_id>` 调用 `I-3`（`POST /internal/session/command`）；其中 `dalton:menu:workspace` 先调 `workspace_list` 返回带 `dlt:ws:<id|home>` 按钮的 Schema 2.0 卡片，点击按钮直接调 `I-3` `workspace_switch` 并返回 Toast（轻提示弹层）反馈。`src/native-commands/feishu-registrar.ts` 保留现有 4 个 v7 `/` 命令，并在同步输出中附带自定义菜单配置自检提示。
+2. **Discord 斜杠菜单下拉切换**：
+   - 保留现有 `/main`、`/workspace`（含实时自动补全）、`/new`、`/stop`；用户空参发送 `/workspace` 时，先调 `I-3` `workspace_list`，在 `flags: 64` Ephemeral（仅点击者可见临时消息）响应中附带 `ActionRow`（操作组件行容器）与 `StringSelect`（字符串下拉选择框，`custom_id = "dlt:ws:select"`，展示最近活跃的最多 25 个可写工作区及个人 `Home`）；网关收到 `MESSAGE_COMPONENT`（组件交互事件，`type = 3`）命中 `dlt:ws:select` 时，直接调 `I-3` `workspace_switch` 并更新 `@original` 私密响应。
+3. **个人微信与全端 `/help` 指令指引**：
+   - 在 `src/commands.ts` 新增 `/help` 显式分支（排在 `/<工作区名>` 快捷切换之前解析），三渠道统一返回 `/main`、`/workspace <名称>`、`/<工作区名>`、`/new`、`/stop`、`/unbind` 说明（个人微信复用 `sendWeixinCommandHintViaPreflight` 经最新 `context_token`〔iLink 会话回包令牌〕发送；空参 `/workspace` 沿用现有可写工作区名称列表）。
 
 #### （2）Discord 右键消息菜单「转入 `<品牌名>` 研判」
 
 1. **命令声明、复合键幂等同步与定向撤销命令**：
-   - 在 `src/native-commands/manifest.ts` 与 `src/native-commands/discord-registrar.ts` 新增一条消息上下文菜单命令（`ApplicationCommandType.Message = 3`，全局 `contexts: [0, 1]` 覆盖服务器频道与机器人私聊）。命令名称按 `get_brand_name()` 动态生成：默认 `转入 Dalton 研判`（Everflow 环境按配置生成 `转入 Everflow 研判` 或自定义 `转入 <BRAND_NAME> 研判`，按 UTF-16 安全截断至 32 字符以内）。
-   - 扩展 `discord-registrar.ts` 的 `indexRemoteDiscordCommands`（`:484`）按 `(name, commandType)` 复合键索引，常规同步走定向 `POST` / `PATCH`；同时为 `dalton-native-commands` 新增显式撤销参数 `--revoke-context-menu`（**新增**），定向针对已登记的 `type = 3` Dalton 右键命令发起 `DELETE /applications/{app_id}/commands/{cmd_id}`，在停用或回退时精确下线右键菜单并完整保留其余 `CHAT_INPUT` 斜杠命令。
-2. **首次同步弹 `MODAL`、首次派发与重启恢复共用实时权限检查及原消息重读**：
-   - 建立「轻量目标登记 -> 弹窗提交原子核销 -> 首次与重启恢复共用实时权限检查与原消息重读」协议：
-   - **第 1 步（独立解析与同步弹框前登记目标标识，零正文快照存储）**：
-     - 在 `src/channels/discord/interactions.ts` 新增解析分支 `kind: "message_context_command"`；在 `src/channels/discord/index.ts` 的 `dispatchInteraction`（`:675` 通用延迟应答之前）设置专门分支，在 `2.0` 秒预算内调用后端新增接口 **`POST /api/v1/dalton/channels/internal/context-menu/prepare`**（登记 `(CapabilityId.CHANNEL_GATEWAY, CapabilityId.CHANNEL_DISCORD)`）。
-     - 后端校验 `DALTON_CHANNEL_CONTEXT_MENU_ENABLED` 开关为真，核验点击者在 `dalton_channel_identities` 的绑定状态与成员等级（`src/dalton/access_tiers.py::get_user_tier`）：未绑定账号时同步返回 `flags: 64` 绑定引导；外部成员（`tier == "external"`）在服务器频道触发时同步返回 `flags: 64` 提示「外部成员请通过机器人私聊使用」。
-     - 校验通过时，解析源频道所属父频道：仅当源频道为已通过 `_verify_group_target_deliverable` 授权的公开文字/公告频道（`GuildText = 0`、`GuildAnnouncement = 5`），或其下属公开/公告子区（`AnnouncementThread = 10`、`PublicThread = 11`，其父频道为已授权的 `0` 或 `5`；显式排除私有子区 `PrivateThread = 12` 及论坛/媒体频道）时置 `allow_public_thread = True`。生成 128 位随机 `draft_nonce`，仅将点击者身份、源服务器 `source_guild_id`、源频道 `source_channel_id` 与类型、父频道 `source_parent_channel_id` 及 `target_message_id` 写入 **`dalton_channel_context_menu_drafts`**（**新增**，`dispatch_status = 'draft'`，有效期 `15` 分钟，**表内只记录标识，待派发核验通过并成功重读原消息后才读取正文与附件**，见 §5.3）。
-     - 网关在 3 秒窗口内直接同步返回 `MODAL`（`type = 9`，`custom_id = "dlt:ctx:<draft_nonce>"`），含可选多行输入框「补充研判问题（留空则核查事实并提炼要点）」；`allow_public_thread` 为真时展示投递位置选择项，**默认选中「发到我的机器人私聊」**，可选「在所属公开频道新建子区讨论」（其余频道固定发往本人私聊，见第七章定案 2）。
-   - **第 2 步（弹窗提交同事务核销，首次派发与重启恢复共用实时权限检查与原消息重读）**：
-     - 收到 `MODAL_SUBMIT`（`type = 5`）时，网关先同步返回 `DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE`（`type = 5, flags = 64`）私密延迟占位响应，随即调用后端 **`POST /api/v1/dalton/channels/internal/context-menu/consume`**（**新增**）：
-       - 后端在同一数据库事务内校验 `DALTON_CHANNEL_CONTEXT_MENU_ENABLED` 开启、`consumed_at IS NULL AND expires_at > NOW()`，重验点击者平台身份、当前 `dalton_channel_identities` 绑定与成员等级；若所选投递模式为公开建帖，解析实际目的地父频道地址 `discord:<source_guild_id>/<dest_parent_channel_id>`（顶层频道取 `source_channel_id`，公开子区取 `source_parent_channel_id`）并通过 `_verify_group_target_deliverable` 核验父频道绑定与点击者渠道设置；生成稳定幂等键 `request_key = UUIDv5(DALTON_CTX_MENU_NAMESPACE, draft_nonce_hash)`（UUIDv5，基于命名空间与名称哈希的第五版通用唯一识别码），同事务写入 `consumed_at = NOW()`、`dispatch_status = 'pending_dispatch'`、`submitted_payload`、`resolved_scope_key`、`resolved_workspace_id` 与 `target_delivery_address`。
-     - **共用实时权限检查与原消息重读函数（`verifyAndFetchContextMenuSource`）**：无论是首次 `MODAL_SUBMIT` 派发，还是网关在 `consume` 后退出重启、由 `/internal/recover`（`mode=startup`）拉取未超期 `pending_dispatch` 草稿执行恢复派发（当后端尚无该 `request_key` 对应的已创建运行记录时），网关均执行**完全相同的实时 Discord REST（Representational State Transfer，表述性状态转移 HTTP 接口）权限检查与原消息重读**：
-       1) **源频道当前权限与私有子区成员资格实时核验**：
-          - 服务器来源（`source_chat_type == 'group'`）：按草稿保存的 `source_guild_id`、`clicker_platform_user_id`、`source_channel_id` 实时调用 Discord REST 接口获取频道及父频道详情（`GET /channels/{source_channel_id}`，子区同步获取 `GET /channels/{parent_id}` 并核对 `guild_id === source_guild_id`）、服务器角色（`GET /guilds/{source_guild_id}/roles`）以及点击者与机器人的当前成员角色（`GET /guilds/{source_guild_id}/members/{user_id}`），结合频道/父频道 `permission_overwrites` 实时计算当前有效权限位，确认**点击者与机器人双方当前均具备源频道的 `VIEW_CHANNEL`（`1 << 10`）与 `READ_MESSAGE_HISTORY`（`1 << 16`）**；当源频道为私有子区（`PrivateThread = 12`）时，额外调用 `GET /channels/{source_channel_id}/thread-members/{clicker_user_id}` 确认点击者当前仍在该私有子区成员列表内（或具备父频道 `MANAGE_THREADS` `1 << 34`）；
-          - 私聊来源（`source_chat_type == 'dm'`）：调用 `GET /channels/{source_channel_id}` 确认 `type === 1`（单聊）且接收人为 `clicker_platform_user_id` 本人。
-       2) **公开投递实际目的地可见范围与发帖权限核验**：当投递模式为公开建帖时，解析实际目的地父频道 `dest_channel_id`（源为 `GuildText = 0` / `GuildAnnouncement = 5` 时取 `source_channel_id`；源为已有公开/公告子区 `10` / `11` 时取其实时 `parent_id`，并确认其类型为 `0` 或 `5` 且非私有子区 `12`），核对 `discord:<source_guild_id>/<dest_channel_id> === draft.target_delivery_address`（确保目的地与源消息处于同一公开频道可见边界），并确认**点击者与机器人双方在 `dest_channel_id` 上实时具备 `VIEW_CHANNEL`、`SEND_MESSAGES`（`1 << 11`）、`CREATE_PUBLIC_THREADS`（`1 << 35`）与 `SEND_MESSAGES_IN_THREADS`（`1 << 38`）**（从顶层消息触发时从原消息或独立子区建帖；从已有公开子区触发时调用 `threading.ts` 的 `createThreadDiscord` 在父频道 `dest_channel_id` 新建带恢复标记的独立公开子区）。
-       3) **成功重读原消息后读取正文与附件**：上述权限核验全部通过后，实时调用 `GET /channels/{source_channel_id}/messages/{target_message_id}`；**仅在该请求成功返回原消息对象后，才提取其当前最新正文与有效附件地址**下载上传至 `resolved_workspace_id`，并以 `request_key` 调用 `I-1` 与 `POST /api/v1/threads/{thread_id}/messages` 启动回合。
-       4) **无法核验时终止派发并提示重新操作**：若任一权限检查未通过（含机器人缺少 `READ_MESSAGE_HISTORY`、点击者失去频道权限或私有子区成员资格、公开目的地权限不足）或原消息无法读取（含消息已删除 `404`/`10008`、REST 校验失败），网关立即调用 **`POST /api/v1/dalton/channels/internal/context-menu/ack`**（传入 `status = 'terminal_failed'`）终止派发，并告知用户「无法核验原消息访问权限或原消息已移除，请重新操作」（首次提交更新 `@original` 私密响应；重启恢复时若交互凭证已过期则通过机器人私聊发送简短告知）。
-     - **已创建运行的幂等收敛与结果回执**：当 `POST /api/v1/threads/{thread_id}/messages` 接纳运行（或网关在运行创建后、`ack` 前重启，重放收到 `409 duplicate_request` 且运行进行中或已完成）时，调用 `/internal/context-menu/ack`（`status = 'admitted'`）结案，并将点击者私密响应更新为含登录深链 `${WEB_BASE_URL}/chat/t/${thread_id}` 的确认提示（若 `duplicate_request` 显示该运行已失败或已取消，则标为 `terminal_failed` 并附上网页深链）；发往本人私聊遇到用户关闭服务器成员私信（Discord 错误码 `50007`）时，更新 `flags: 64` 私密响应附上网页会话深链。
+   - 在 `src/native-commands/manifest.ts`、`config.ts` 与 `discord-registrar.ts` 新增消息右键命令（`ApplicationCommandType.Message = 3`，全局 `contexts: [0, 1]` 覆盖服务器频道与机器人私聊）。命令同步器按与后端 `get_brand_name()` 一致的规则（`BRAND_NAME` 环境变量 → `DALTON_PROFILE`/`APP_ENV == "core"` 取 `Dalton`，默认 `Everflow`）生成 `转入 <品牌名> 研判`，并按 UTF-16（16 位统一码转换格式）代码单元截断至 32 个以内。
+   - `indexRemoteDiscordCommands` 按 `(name, commandType)` 复合键索引远端命令；CLI（命令行工具）`dalton-native-commands` 新增 `--revoke-context-menu`，定向对远端 `type = 3` 右键命令发起 `DELETE /applications/{app_id}/commands/{cmd_id}`，同时保留 `CHAT_INPUT`（斜杠输入命令，`type = 1`）。
+2. **短期弹窗令牌登记（`prepare`）→ 提交原子写入统一入站账本（`consume`）→ 共用 `BigInt` 权限核验与原消息重读**：
+   - **第 1 步（`prepare` 登记单次弹窗令牌）**：`src/channels/discord/interactions.ts` 解析 `data.type = 3` 为 `kind: "message_context_command"`；`src/channels/discord/index.ts` 在通用延迟应答之前以 `2.0` 秒预算调用 **`POST /api/v1/dalton/channels/internal/context-menu/prepare`**（绑定 `(CapabilityId.CHANNEL_GATEWAY, CapabilityId.CHANNEL_DISCORD)`，受 `is_channel_context_menu_enabled()` 开关控制）。后端核验点击者在 `dalton_channel_identities` 的绑定与成员等级（待绑定时返回 `flags: 64` 绑定引导；外部成员在服务器频道触发时返回私聊引导）；当源频道为已通过 `_verify_group_target_deliverable` 授权的普通文字频道（`GuildText = 0`），或其下属公开子区（`PublicThread = 11` 且父频道为已授权的 `GuildText = 0`）时置 `allow_public_thread = True`（公告频道 `5`、公告子区 `10`、私有子区 `12`、论坛/媒体频道及私聊均固定发往机器人私聊）。生成 128 位随机 `draft_nonce`，仅将 SHA-256（256 位安全哈希）摘要与源标识写入 `dalton_channel_context_menu_drafts`（有效期 `15` 分钟，详见 §5.3）。网关在 3 秒窗口内同步返回 `MODAL`（`type = 9`，`custom_id = "dlt:ctx:<draft_nonce>"`）：含可选多行 `TextInput`（文本输入框，`type = 4`）「补充研判问题」，`allow_public_thread` 为真时通过 `Label`（标签容器，`type = 18`）包裹 `StringSelect`（`type = 3`）提供投递位置选择，**默认选中「发到我的机器人私聊」**，可选「在所属公开频道新建子区讨论」。
+   - **第 2 步（`consume` 同事务核销并写入 `dalton_channel_inbound_events`）**：收到 `MODAL_SUBMIT`（弹窗提交事件，`type = 5`）时，网关先同步返回 `DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE`（延迟私密响应，`type = 5, flags = 64`），再调 **`POST /api/v1/dalton/channels/internal/context-menu/consume`**。后端预读草稿后按 §3.2 锁序表第 ② 行（`0b-1 dalton_inbound` → `0b-2 gateway_lease FOR SHARE` → `[2 群顾问锁]` → `6 chat_bindings / identities / session_generations` → `7a inbound_events` → `context_menu_drafts FOR UPDATE`）在同一数据库事务内：校验开关开启且 `consumed_at IS NULL AND expires_at > NOW()`，复核点击者绑定、成员等级、公开父频道授权及当前工作区写权限（失权时回退个人 `Home`），置 `consumed_at = NOW()`，派生唯一入站号 `inbound_message_id = f"ctx:{draft_nonce_hash[:32]}"` 与确定性幂等键 `request_key = UUIDv5(DALTON_CHANNEL_NAMESPACE, f"discord:{inbound_message_id}")`（UUIDv5，第五版命名空间唯一识别码），锁定目标 `(workspace_id, session_generation, thread_scope_key, external_thread_id, chat_address)` 直接插入 `dalton_channel_inbound_events`（`status = 'pending'`，`raw_payload` 仅存 `kind = "discord_context_menu"`、源标识、投递模式与补充问题；后续附件上传、运行准入与恢复均共用该锁定行，省去独立派发状态机与专用确认接口）。
+   - **第 3 步（首次与重启恢复共用 `verifyAndFetchContextMenuSource` 及 `BigInt` 权限位计算）**：首次提交与网关重启后 `/internal/recover`（`mode = "startup"`）拉取待处理的 `ctx:` 入站行（经 `I-1` 重放复核同一 `workspace_id` 当前写权限、先按 `request_key` 查 `conversation_responses` 已有运行回填接管，并将提交满 `30` 分钟仍停留在初始 `pending` 的 `ctx:` 行置为 `status = 'failed', fallback_pending = FALSE`），对处于待创建运行阶段的记录调用同一实时 REST（表述性状态转移接口）核验与重读函数：
+     1) **`BigInt`（任意精度整数，规避 JavaScript 32 位移位溢出）有效权限位计算（`src/channels/discord/permissions.ts`）**：服务器来源实时请求 `GET /guilds/{source_guild_id}`（取 `owner_id` 与全量 `roles`）、点击者与机器人的 `GET /guilds/{source_guild_id}/members/{user_id}` 及 `GET /channels/{source_channel_id}`（源为子区 `10/11/12` 时同步请求父频道 `GET /channels/{parent_id}` 取 `permission_overwrites` 并核对 `guild_id === source_guild_id`）。用户等于 `owner_id` 或服务器角色按位或含 `ADMINISTRATOR`（管理员权限，`1n << 3n`）时直接具备全部权限；其余成员严格按 **`@everyone` 角色位 → 成员服务器角色按位或 → 频道 `@everyone` 覆盖 `(p & ~deny) | allow` → 频道命中角色覆盖汇总后一次性应用 `(p & ~roleDeny) | roleAllow`（保证频道角色拒绝优先于服务器角色允许） → 频道成员个人覆盖 `(p & ~deny) | allow`** 计算，当 `(p & (1n << 10n)) === 0n`（缺少 `VIEW_CHANNEL` 查看频道权）时有效权限归零 `0n`；
+     2) **源可读性与公开目的地发帖权核验**：服务器来源确认点击者与机器人在源频道均含 `VIEW_CHANNEL`（`1n << 10n`）与 `READ_MESSAGE_HISTORY`（读取历史消息权，`1n << 16n`），源为私有子区（`PrivateThread = 12`）且点击者缺少管理员、群主及父频道 `MANAGE_THREADS`（管理子区权，`1n << 34n`）时额外请求 `GET /channels/{source_channel_id}/thread-members/{clicker_user_id}` 确认成员在列；私聊来源确认 `type === 1` 且接收人为点击者本人；公开投递时确认目的地父频道 `dest_channel_id` 实时为 `GuildText`（`type === 0`）、地址等于已锁定的 `chat_address`，且点击者与机器人在 `dest_channel_id` 均含 `VIEW_CHANNEL`、`SEND_MESSAGES`（发消息权，`1n << 11n`）、`CREATE_PUBLIC_THREADS`（建公开子区权，`1n << 35n`）与 `SEND_MESSAGES_IN_THREADS`（子区内发言权，`1n << 38n`）；
+     3) **实时重读原消息、独立公开子区建帖与 `I-7` 收尾**：核验通过后请求 `GET /channels/{source_channel_id}/messages/{target_message_id}` 读取最新正文与附件上传至已锁定的 `workspace_id`，调用 `POST /api/v1/threads/{thread_id}/messages` 启动回合（公开投递统一在 `dest_channel_id` 以频道级独立公开子区方式调用 `createThreadDiscord` 新建 `type = 11` 子区，支持同一原消息多次发起研判），并通过 `I-7`（`update_inbound_progress`）更新入站进度；权限或原消息核验失败时通过 `I-7` 将该 `ctx:` 行置为 `status = 'failed', fallback_pending = FALSE` 并提示「请确认原消息仍可访问后重新操作」；私聊投递遇 `50007`（用户关闭服务器成员私信）时更新私密响应附上 `${WEB_BASE_URL}/chat/t/${thread_id}` 登录深链。
 
 ---
 
@@ -840,7 +826,7 @@
 
 ## 五、数据库变更设计（Dalton 迁移链）
 
-所有数据库变更均写入 Dalton Alembic（数据库表结构版本迁移工具）迁移链 `src/dalton/migrations/versions/`。第 1 批已合入 `d053_channel_bot_topics.py`、第 2 批关联自动化列已随 `d054_channel_automation_run_id.py` 合入；当前集成分支迁移头已演进至 `d055`（`d055_drop_model_price_alerts.py`）且观察名单第 1 批占用 `d056`，因此**第 3 批与第 4 批的迁移文件编号及 `down_revision` 均在合入时顺接当时的唯一 `head` 动态确定**（下文以 `d0XX_channel_action_tokens.py` 与 `d0YY_channel_context_menu_drafts.py` 指代）。全部迁移遵循纯增量建表与可空列扩展（`SET LOCAL lock_timeout = '5s'`），共新增 **5 张自有表**（第 1 批 1 张已合入、第 2 批 0 张已合入、第 3 批 3 张、第 4 批 1 张）：
+所有数据库变更均写入 Dalton Alembic（数据库表结构版本迁移工具）迁移链 `src/dalton/migrations/versions/`。第 1 批 `d053_channel_bot_topics.py`、第 2 批关联自动化列 `d054_channel_automation_run_id.py` 与第 3 批后端令牌及恢复表 `d058_channel_action_tokens.py` 均已合入主干；当前迁移链最新 `head` 为 **`d067`**（`d067_unattended_cash_fallback.py`），**第 4 批新增迁移顺接 `d067` 定为 `d069_channel_context_menu_drafts.py`（合入时按当时唯一 `head` 顺接）**。全部迁移遵循纯增量建表与可空列扩展（`SET LOCAL lock_timeout = '5s'`），共新增 **5 张自有表**（第 1 批 1 张已合入、第 2 批 0 张已合入、第 3 批 3 张已合入、第 4 批 1 张）：
 
 ### 5.1 群聊机器人话题登记表 `dalton_channel_bot_topics`（第 1 批新增）与投递收件人列
 
@@ -1149,9 +1135,9 @@ CREATE INDEX IF NOT EXISTS idx_dalton_channel_deliveries_links_recovery
     );
 ```
 
-### 5.3 Discord 右键研判草稿与可重试派发表 `dalton_channel_context_menu_drafts`（第 4 批新增）
+### 5.3 Discord 右键研判弹窗令牌表 `dalton_channel_context_menu_drafts`（第 4 批新增）
 
-仅保存成员、源频道/父频道与目标消息标识（零消息正文快照存储），确保首次派发与重启恢复均在实时权限核验并成功重读原消息后才使用正文和附件：
+专门作为 15 分钟有效期的单次 `Modal` 弹窗令牌表，仅保存点击者、源频道与目标消息标识；`consume` 核销时在同一数据库事务内直接向存量 `dalton_channel_inbound_events` 插入 `ctx:<draft_nonce_hash[:32]>` 入站行，后续派发、进度更新与崩溃恢复全部复用 `dalton_channel_inbound_events`：
 
 ```sql
 CREATE TABLE IF NOT EXISTS dalton_channel_context_menu_drafts (
@@ -1167,27 +1153,14 @@ CREATE TABLE IF NOT EXISTS dalton_channel_context_menu_drafts (
     source_parent_channel_id VARCHAR(255) NULL,       -- 源为子区时记录其父频道 ID
     target_message_id VARCHAR(255) NOT NULL,          -- 被选原消息 ID（派发时实时重读正文与附件）
     allow_public_thread BOOLEAN NOT NULL DEFAULT FALSE,
-    dispatch_status VARCHAR(32) NOT NULL DEFAULT 'draft' CHECK (
-        dispatch_status IN ('draft', 'pending_dispatch', 'admitted', 'terminal_failed')
-    ),
-    request_key UUID NULL,                            -- consume 同事务生成的稳定 UUIDv5 请求键
-    submitted_payload JSONB NULL,                     -- 补充问题与所选投递模式
-    resolved_scope_key VARCHAR(255) NULL,             -- consume 解析锁定的目标会话 scope_key
-    resolved_workspace_id UUID NULL,                  -- consume 解析锁定的目标工作区 ID（附件上传与运行一致）
-    target_delivery_address VARCHAR(255) NULL,        -- consume 解析锁定的实际投递目标地址
-    expires_at TIMESTAMPTZ NOT NULL,                  -- 默认 NOW() + INTERVAL '15 minutes'
-    consumed_at TIMESTAMPTZ NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    expires_at TIMESTAMPTZ NOT NULL,                  -- 弹窗提交有效期 NOW() + INTERVAL '15 minutes'
+    consumed_at TIMESTAMPTZ NULL,                     -- 核销写入 inbound_events 时置 NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_dalton_channel_ctx_drafts_expires
     ON dalton_channel_context_menu_drafts (expires_at)
     WHERE consumed_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_dalton_channel_ctx_drafts_pending
-    ON dalton_channel_context_menu_drafts (updated_at)
-    WHERE dispatch_status = 'pending_dispatch';
 ```
 
 ### 5.4 存量表边界、迁移链顺接与滚动升级回退方案
@@ -1324,7 +1297,7 @@ CREATE INDEX IF NOT EXISTS idx_dalton_channel_ctx_drafts_pending
             **存量归零的四条充要证明条件**：（a）**跨 worker 三开关停产与 BT2 入账屏障保证零新增进入**：第 1 步 `7b-0 FOR UPDATE` 已排空所有屏障前在途入账及含文件 `I-6` 事务，屏障提交后 `mint`、`prepare_send`、`consume`、`claim-text` 零新增待收尾记录，新建网页与 `legacy_direct` 占位自创建起恒为 `requires_gateway_ack = FALSE`，后到普通回合含文件投递恒为 `bt2_enrolled = FALSE` 且被 `I-6` 拒绝新建任何 `deliverables-links:%` 行；（b）**核实有效权限与原始卡片结构的分页发卡对账与晚到绑卡恒等或递减流转，读不到 `nonce`/退群/缺权限/未覆盖窗口留在排水集**：已结案恢复行的 `channel_ack_at` 保持定格；从未发卡的 `'pending_bind'` 转为 `'send_failed'` 或 `'bind_expired'`（计数 `-1`）；已发起发卡的 `'send_in_flight'` 经回调自愈或平台历史对账命中消息时经 `_apply_confirm_bound_in_tx` 原子转为 `'bound' + late_patch_status = 'pending'`（计数 `+0`）再经终态 `PATCH` 转 `'patched'`（计数 `-1`），**唯有在核实有效历史权限（Discord 具备 `VIEW_CHANNEL + READ_MESSAGE_HISTORY`；飞书具备 `im:message.group_msg + im:message:readonly`、`chat` 与 `thread` 均显式传 `card_msg_content_type=user_card_content` 使卡片结构完整可核实且 `thread` 倒序越过窗口起点）翻完整个发卡时间窗全部历史消息或收到明确容器永久删除码（Discord `10003`、飞书群已解散 `232005`）确认未落卡时才转 `'send_failed'`（计数 `-1`），凡飞书读不到 `nonce`（字段缺失或结构不符）、飞书退群 `230002`、Discord 缺历史权限、权限受限、未覆盖全窗口或超时无法核实时一律转 `'send_unknown'`（计数 `+0`，留在排水集合维持 `remaining_drain_items >= 1`）**；（c）**投递（含 BT2 成功或显式失败终态）与全部卡片终态后才减计数，已入账源投递（含已 `'sent'` 源行）向父键恒等交接**：屏障前 `bt2_enrolled = TRUE` 源投递在直接将全部文件写为 `'sent'` / `'linked'` 时 `pending_link_recoveries` `-1`；若源投递仅写完正文（或 `0` 分片纯文件）成为 `'sent'` 而 `files_status` 仍有未确认项，在父键创建前保持 `pending_link_recoveries >= 1`，补建 `deliverables-links:${src_key}` 父键时源分支 `-1`、父键分支 `+1`（合计 `+0`），父键按清单全部 `'sent'` 或达成显式失败终态时 `-1` 并同步推进 `interrupt_resumes.delivery_settled = TRUE`，全部卡片终态后写入 `channel_ack_at = NOW()`；（d）**归零后恒定为 `0` 且零新建父键**：`remaining_drain_items` 与 `pending_link_recoveries` 均严格单调非增，在确认屏障为 `FALSE / FALSE / FALSE` 的同一 `REPEATABLE READ` 事务中读到 **`remaining_drain_items = 0` 且 `pending_link_recoveries = 0`** 即证明全集群派发、投递、有效权限发卡对账、晚到刷卡与全部已受理 BT2 补发义务均已收尾；
           - ④ **切换中第 4 步（切回上一版渠道网关镜像）**：旧版网关配新版后端运行，旧版网关发来的飞书、Discord、个人微信文字答复（无 `X-Channel-Resume-Claim-Id`）走新版后端 `legacy_direct = TRUE` 兼容内联占位并在创建当场写 `requires_gateway_ack = FALSE, channel_ack_at = NOW()`，三渠道文字恢复持续可用；
           - ⑤ **切换后第 5 步（切回上一版后端镜像）**：数据库保留纯增量新表，完成整批无损回退。
-     - **第 4 批有序排水回退**：① 先执行 `dalton-native-commands --revoke-context-menu` 定向撤销 Discord `type = 3` 右键命令、在飞书后台关闭单聊菜单，并将后端配置 `DALTON_CHANNEL_CONTEXT_MENU_ENABLED` 设为 `false`：后端拒绝新的 `context-menu/prepare` 以及已打开 `Modal` 弹窗后续提交的 `context-menu/consume`（返回友好私密提示并附网页入口），**同时继续处理已进入 `pending_dispatch` 的在途记录直至全部到达 `admitted` 或 `terminal_failed` 终态** → ② 查询确认 `dalton_channel_context_menu_drafts` 中 `dispatch_status = 'pending_dispatch'` 的记录数降为 `0` → ③ 再回退网关与后端至旧版本，旧版网关继续平稳处理原有的 4 个斜杠命令。
+     - **第 4 批有序排水回退**：① 先执行 `dalton-native-commands --revoke-context-menu` 定向删除 Discord `type = 3` 右键命令、在飞书后台关闭单聊菜单，并将配置 `DALTON_CHANNEL_CONTEXT_MENU_ENABLED` 设为 `false`：后端停收新的 `context-menu/prepare` 与已打开 `Modal` 的 `context-menu/consume`（返回私密网页引导），同时继续推进已写入 `dalton_channel_inbound_events` 的在途 `ctx:` 记录直至结案 → ② 查询确认 `dalton_channel_inbound_events` 中 `platform = 'discord' AND message_id LIKE 'ctx:%' AND status IN ('pending', 'accepted', 'streaming')` 的行数为 `0` → ③ 切回上一版网关与后端镜像，旧版网关继续处理既有 4 个斜杠命令。
 
 ---
 
@@ -1332,13 +1305,13 @@ CREATE INDEX IF NOT EXISTS idx_dalton_channel_ctx_drafts_pending
 
 ### 6.1 批次划分总表
 
-按收窄后的范围分「**第 1 批（已合入）→ 第 2 批（已合入）→ 第 3 批（复核清单已收口，可进入开发）→ 第 4 批（开发前先过复核清单）**」4 批顺序推进，每批均可独立合入主分支并独立上线：
+按收窄后的范围分「**第 1 批（已合入）→ 第 2 批（已合入）→ 第 3 批（后端账本 `d058` 已合入）→ 第 4 批（复核已收口，可直接分 2 步开发）**」4 批顺序推进，每批均可独立合入主分支并独立上线：
 
 ```mermaid
 flowchart LR
     B1["第 1 批（已合入）：② + ②b<br/>群聊强制建话题与 external_topic_id 路由<br/>私聊版本/收件人核验 + 链接收尾"] --> B2["第 2 批（已合入）：②a<br/>系统 chart_layer 私聊转 PNG<br/>异步预取行情 + Postgres 并发锁"]
-    B2 --> B3["第 3 批（七轮审查收口，可进入开发）：③ + BT2<br/>单中断单操作卡片 + 回调自愈共用三分支<br/>权限与话题边界对账 + BT2 清单/屏障闭环"]
-    B3 --> B4["第 4 批（开发前先过复核清单）：④<br/>飞书快捷菜单 + Discord 下拉切换<br/>Discord 右键共用实时核验与重读"]
+    B2 --> B3["第 3 批（后端 d058 已合入）：③ + BT2<br/>单中断单操作卡片 + 回调自愈共用三分支<br/>权限与话题边界对账 + BT2 清单/屏障闭环"]
+    B3 --> B4["第 4 批（复核已收口，可直接开发）：④<br/>三端快捷菜单与 /help<br/>Discord 右键复用入站账本 + BigInt 鉴权"]
 ```
 
 | 批次 | 推进状态 | 覆盖范围 | 数据库迁移（顺接合入时 `head`） | 平台后台配置变更 | 预估工作量 | 前置依赖 |
@@ -1346,7 +1319,7 @@ flowchart LR
 | **第 1 批** | **已开发合入** | **②** 群聊顶层 `@` 网关强制建话题、锁定 `canonical_scope_key`、后轮按 `dalton_channel_bot_topics.external_topic_id` 出站投递、Discord 父频道鉴权、发起人免 `@` 跟帖与负缓存清理（重启未结算首条回复沿用 `unknown`）+ **②b** 私聊 `turn_deliverables` 记录 `FileStamp` 与内容哈希、按 `delivery_key` 核验收件人与有效绑定（微信含上传后复核）、私聊附件独立结算与 `files_status` 去重、群目标 `files` 统一转登录深链 + 扩展 `src/shared/sandbox-links.ts` 与后端摘要前置改写 | `d053_channel_bot_topics.py`（已合入） | 飞书后台开启 `im:message.group_msg` 与 `im:message:readonly` 权限并发布应用版本；Discord 确认开启 `MESSAGE_CONTENT` 意图 | **4–5 人日** | `fix/channel-sandbox-links`（`lanes/41`）与 `feat/external-member-perms-final` 合入 |
 | **第 2 批** | **已开发合入** | **②a** 系统 `chart_layer`（主循环异步预取行情 + 同步闭包供给 + Postgres 顾问锁控制全局并发）转高清 PNG，**仅在发起人本人私聊发送图片 + 网页交互深链**；群聊与 `ShowWidget` 统一发网页登录深链 | 无（自动化结算 `run_id` 列已随 `d054` 合入） | 无（复用现有私聊图片上传权限） | **2–3 人日** | 第 1 批 + 完成第 2 批复核清单 |
 | **第 3 批** | **复核清单与七轮审查已收口，可进入开发** | **③** `AskUserQuestion` 原生按钮/表单 + 单中断单操作 L1/L2 原生按钮（外层 `kind` 与内层 `type` 双重校验，托管云端 `create_workspace` 双端校验显式 `computer_is_own_machine is False` 与云端电脑快照，群内 L1/L2 统一脱敏，飞书处理中仅回轻提示且 REST `im.message.patch` 专写终态后再 `ack`）+ 12 类事务统一单调锁序表（涉微信入站/监听/恢复行先在 `3a` 取 `FOR KEY SHARE`，`7a` 锁住 `inbound_events` 后、锁 `thread_watches` 前即核对微信锁集，缺失或 `claim_id` 失配一律回滚重试且接管 `UPDATE` 校验 `rowcount == 1`，`recover` 对齐 `7a` 顺序并保留 `FOR UPDATE SKIP LOCKED`）、独立持久化优雅重启/停机/断连/陈旧工作区取消来源、`credit_supplement` 进入 `pending_resubmit` 后原渠道 `ack` 保留补发接管状态、**`confirm_bound` 与点击回调自愈共用 `_apply_confirm_bound_in_tx` 三分支事务**（账本开启期未消费占位统一走 `T-6` 提交登记）、**点击回调（`consume`/`inspect-gate`）、`recover` 拉取与逐卡 `ack` 三路共用已消费/终态门禁**、发卡前持久化 `send_in_flight` 经**核实有效历史权限与飞书话题倒序翻页对账**收敛（飞书退群 `230002` 与权限受限保留 `send_unknown` 留在排水集合）、只关按钮仅改屏障行与三开关同置 `FALSE` 停产排水屏障分离 + **BT2 交付物补发链接崩溃恢复**（首次 `I-6` 持久化完整待发清单与原授权目的地、恢复复用目标授权、按单次尝试租约回收滞留 `in_flight`、父键按清单逐项核对结算、重试耗尽与确定性拒绝显式结案及原回合收尾、共用未结清谓词与 `7b-0` 入账屏障） | **合入时顺接当时唯一 `head`** 新增 `d0XX_channel_action_tokens.py`（集成分支已到 `d055`，观察名单第 1 批占用 `d056`；新增 `dalton_channel_interrupt_runtime_config`、`dalton_channel_action_tokens` 与 `dalton_channel_interrupt_resumes` 共 3 张表、存量 `dalton_channel_deliveries` 增量列及 10 个索引） | 飞书后台确认开启 **`im:message.group_msg`**、**`im:message:readonly`** 权限并开启长连接回调 **`card.action.trigger`** 发布应用版本；Discord 确认绑定频道/子区机器人具备 **`VIEW_CHANNEL`** 与 **`READ_MESSAGE_HISTORY`** 权限 | **5–6 人日** | 第 2 批已合入 + 第 3 批复核清单与七轮设计审查已收口 |
-| **第 4 批** | **开发前先过复核清单（4 条）** | **④** 飞书单聊菜单 + Discord `/workspace` 下拉切换 + Discord 右键「转入 `<品牌名>` 研判」（首次与重启共用实时权限核验及原消息重读、公开目的地可见范围与发帖权核验、`--revoke-context-menu`） | 新增 `dalton_channel_context_menu_drafts` 表（顺接第 3 批 `head`） | 飞书配置机器人菜单并订阅 `application.bot.menu_v6` 发布版本；Discord 执行 `dalton-native-commands` 同步 | **3–4 人日** | 第 3 批 + 完成第 4 批复核清单 |
+| **第 4 批** | **复核清单（4 条）已收口，可直接分 2 步开发** | **④** 飞书单聊菜单 + Discord `/workspace` 下拉切换 + 全端 `/help` + Discord 右键「转入 `<品牌名>` 研判」（`consume` 原子写入 `dalton_channel_inbound_events`、首次与重启共用 `BigInt` 实时权限核验与原消息重读、普通文字频道统一新建独立公开子区、`--revoke-context-menu`） | `d069_channel_context_menu_drafts.py`（顺接当前 `head` `d067`，新增单次弹窗令牌表 `dalton_channel_context_menu_drafts`） | 飞书配置机器人单聊菜单并开启 `application.bot.menu_v6` 与 `card.action.trigger` 发布版本；Discord 执行 `dalton-native-commands` 同步 | **2.5–3.5 人日** | 第 1–3 批后端已合入（步骤 1 零迁移可先行合入，与第 3 批网关卡片回调解耦） |
 
 ---
 
@@ -1509,28 +1482,29 @@ flowchart LR
 
 ---
 
-#### 第 4 批（开发前先过复核清单）：机器人快捷菜单与 Discord 右键「转入 `<品牌名>` 研判」（④）
+#### 第 4 批（复核清单已收口，可直接开发）：机器人快捷菜单与 Discord 右键「转入 `<品牌名>` 研判」（④）
 
-> [!IMPORTANT]
-> **开发前前置要求**：轮到第 4 批启动编码开发前，须先对照当时最新代码逐条复核并闭合下方「第 4 批开发前设计复核清单」（共 4 条）。
-
-- **第 4 批开发前设计复核清单（共 4 条）**：
-  1. **右键研判稳定入站事件 ID 与附件上传、运行准入共用同一解析结果（Codex r4 高，§2.6（2）第 2 步、§5.3）**：每次右键草稿提交由草稿标识派生稳定唯一的入站事件 `message_id`（支持对同一条 Discord 原消息多次发起研判而互不冲突）；在下载源消息附件前先登记入站事件，锁定并核验 `consume` 解析出的工作区 `resolved_workspace_id`、会话代数与投递模式，使附件上传位置与 `I-1` 运行准入严格使用同一解析结果，重启恢复时同步重验当前工作区访问权限。
-  2. **草稿弹窗提交期限与派发恢复期限分离及回退条件一致（Codex r4 中，§2.6（2）、§5.3、§5.4 第 4 批）**：分开管理弹窗提交有效期（限制 `draft -> pending_dispatch`）与提交后的派发恢复有效期；恢复任务扫描全部已提交的 `pending_dispatch` 记录（避免临近弹窗过期提交后网关重启导致记录漏扫滞留），先按 `request_key` 核对已有运行，再将超期未创建运行的记录收敛至 `terminal_failed`，确保与回退排水要求的 `pending_dispatch = 0` 条件严格一致，补测临近过期提交后重启与回退。
-  3. **Discord 有效权限位完整计算算法（Grok r4 中，§2.6（2）第 2 步）**：明确 `verifyAndFetchContextMenuSource` 的 Discord 权限计算规则：① 拥有 `ADMINISTRATOR`（`1 << 3`）直接视为具备所检权限；② 按服务器 `@everyone` 角色 → 成员所拥有的服务器角色按位或 → 频道 `@everyone` 覆盖（先清 `deny` 再加 `allow`） → 频道角色覆盖汇总（先清 `deny` 再加 `allow`，确保频道覆盖拒绝优先于角色允许） → 频道成员个人覆盖的顺序计算；③ 私有子区除具备父频道 `MANAGE_THREADS` 外仍以线程成员接口为准；补测「角色拥有查看权而频道覆盖拒绝」场景。
-  4. **从已有公告子区（`AnnouncementThread = 10`）发起公开研判的子区创建方式（Codex r4 中，§2.6（2）第 2 步、§6.2 第 4 批）**：现有 `createThreadDiscord` 无原消息分支固定提交 `type: 11`，而公告父频道（`GuildAnnouncement = 5`）建帖接口规则与普通文字频道存在差异；开发前单独规定公告频道的独立子区创建方式与降级策略，在真实 Discord 公告频道完成验证前，从已有公告子区发起右键研判时仅提供「发到我的机器人私聊」选项。
-- **主要改动文件**：
-  - **后端 Dalton 文件**：迁移脚本 `src/dalton/migrations/versions/d0YY_channel_context_menu_drafts.py`（**新增**，合入时顺接当时唯一 `head`）、`src/dalton/app/channels_router.py`（新增 `context-menu/prepare`、`context-menu/consume`、`context-menu/ack`）、`src/dalton/capabilities.py`、`src/dalton/settings.py`（`DALTON_CHANNEL_CONTEXT_MENU_ENABLED`）、`src/dalton/database/channel_gateway.py`。
-  - **网关与命令同步器**：`src/native-commands/manifest.ts` / `types.ts` / `discord-registrar.ts`（新增 `--revoke-context-menu`） / `feishu-registrar.ts`、飞书端 `monitor.ts`、Discord 端 `interactions.ts` / `interaction-response.ts` / `index.ts`、`src/orchestrator.ts`、`src/commands.ts`。
-- **测试覆盖**：
-  1. `CHAT_INPUT`（`type = 1`）与 `MESSAGE`（`type = 3`）复合键幂等同步、`get_brand_name()` 动态品牌替换与 32 字符截断；验证执行 `dalton-native-commands --revoke-context-menu` 定向撤销右键命令后，旧版网关仍正常处理原有 4 个斜杠命令；
-  2. 飞书 `application.bot.menu_v6` 四个单聊菜单项执行 `I-3` 命令，点「切换工作区」返回可交互切换卡片；Discord 无参 `/workspace` 返回下拉切换菜单；
-  3. **Discord 右键首次派发与重启恢复共用实时核验及复核清单专项测试**：
-     - 分别在首次 `MODAL_SUBMIT` 与 `consume` 后网关重启恢复两种路径下，模拟点击者失去源频道权限（含角色有查看权而频道覆盖拒绝）、被移出私有子区、机器人缺少 `READ_MESSAGE_HISTORY` 权限、以及原消息已被删除，验证两条路径调用同一实时检查函数，核验未通过或原消息已移除时立即标为 `terminal_failed` 并告知用户重新操作；
-     - 覆盖稳定入站事件 ID 多次研判同一消息、附件上传与运行准入锁定同一工作区、临近过期提交后重启收敛、从已有公开子区发起公开投递及关闭私信（`50007`）私密深链回退；
-     - 模拟回退排水期间关闭 `DALTON_CHANNEL_CONTEXT_MENU_ENABLED` 后提交已打开的右键 `Modal` 弹窗，验证新提交平稳引导至网页入口，已在途记录全部到达终态结案。
-- **上线验收标准**：
-  - 完成第 4 批复核清单收口后，飞书单聊菜单与 Discord `/workspace` 下拉菜单点选即生效；Discord 右键消息研判在首次提交与重启恢复下均通过实时权限核验与原消息重读后派发，支持有序排水回退；`bash scripts/dalton/check_hooks.sh --strict` 通过。
+- **开发前设计复核清单收口定案（共 4 条，均以复用存量机制简化落地）**：
+  1. **稳定入站号与附件、运行共用锁定解析结果（已收口：§2.6（2）第 2 步、§5.3）**：省去草稿表独立派发状态列与 `/context-menu/ack` 接口；`consume` 按锁序第 ② 行核销草稿时，在同一事务内生成唯一入站号 `ctx:<draft_nonce_hash[:32]>` 与 `request_key`，锁定目标 `(workspace_id, session_generation, thread_scope_key, external_thread_id, chat_address)` 直接写入 `dalton_channel_inbound_events`（支持同一原消息多次发起研判），附件上传与 `/messages` 固定读取该行，`I-1` 重放自动复核当前工作区写权限。
+  2. **弹窗提交期限与派发恢复期限分离及排水一致（已收口：§2.6（2）第 2–3 步、§5.3、§5.4）**：草稿表 `expires_at`（`15` 分钟）专门约束 `prepare -> consume` 弹窗提交；提交后直接复用 `/internal/recover`（`mode = "startup"`）扫描 `dalton_channel_inbound_events` 待处理的 `ctx:` 行，`I-1` 重放先按 `request_key` 反查 `conversation_responses` 已有运行回填接管，再将创建满 `30` 分钟仍停留在初始 `pending` 的 `ctx:` 行置为 `status = 'failed', fallback_pending = FALSE`，回退排水直接核对 `inbound_events` 在途 `ctx:` 行归零。
+  3. **Discord `BigInt` 有效权限位计算算法（已收口：§2.6（2）第 3 步）**：新增 `src/channels/discord/permissions.ts` 全部采用 `BigInt`（`1n << ...`）计算：`owner_id` 或服务器角色含 `ADMINISTRATOR`（`1n << 3n`）直接放行；其余依次叠加 `@everyone` 角色、成员角色按位或、频道 `@everyone` 覆盖、汇总后的频道角色覆盖（确保频道角色拒绝覆盖服务器角色允许）与成员个人覆盖，缺少 `VIEW_CHANNEL`（`1n << 10n`）时归零；私有子区（`12`）除群主、管理员或父频道 `MANAGE_THREADS`（`1n << 34n`）外均核查子区成员接口。
+  4. **公开建帖统一收窄至普通文字频道独立公开子区（已收口：§2.6（2）第 1、3 步、第九章）**：仅在已授权 `GuildText`（`0`）及其下属 `PublicThread`（`11`）开放公开投递，并统一在父频道以频道级独立公开子区方式调用 `createThreadDiscord`（`type = 11`）；公告频道（`5`）与公告子区（`10`）固定投递至机器人私聊，公告频道建公开子区归入第九章「留待排期」。
+- **表、迁移与能力开关（同时适配 Everflow 生产与核心安装 `standalone-core.md`）**：
+  - **表与迁移**：顺接当前迁移链头 **`d067`**（`d067_unattended_cash_fallback.py`）新增 `src/dalton/migrations/versions/d069_channel_context_menu_drafts.py`（`SET LOCAL lock_timeout = '5s'`，合入时按最新 `head` 顺接），创建 14 列单次弹窗令牌表 `dalton_channel_context_menu_drafts` 与局部索引 `idx_dalton_channel_ctx_drafts_expires`（§5.3）；存量 `dalton_channel_inbound_events` 零结构改动直接承载 `ctx:` 入站记录。
+  - **能力与配置开关**：快捷菜单复用既有 `I-3` 的 `CapabilityId.CHANNEL_GATEWAY` + 对应平台子能力（`CHANNEL_FEISHU` / `CHANNEL_DISCORD` / `CHANNEL_WEIXIN`，Core 形态默认关闭、显式开启即可用）；新增路由 `/api/v1/dalton/channels/internal/context-menu/prepare` 与 `/consume` 在 `DALTON_ROUTE_CAPABILITY_REGISTRY` 绑定 `(CapabilityId.CHANNEL_GATEWAY, CapabilityId.CHANNEL_DISCORD)`；`src/dalton/settings.py` 新增 `is_channel_context_menu_enabled()`（通过 `_parse_bool_env_or_channels_yaml("DALTON_CHANNEL_CONTEXT_MENU_ENABLED", "context_menu_enabled", default=True)` 读取，在 `dalton.yaml` 与 `dalton.core.yaml` 的 `channels` 段补齐 `context_menu_enabled: true`）；品牌文案在后端与命令同步器双端统一读取 `BRAND_NAME`（Core 默认 `Dalton`，Everflow 默认 `Everflow`）。全批改动均位于 `src/dalton/` 与 `integrations/dalton-channel-gateway/` 内，零新增上游 `DALTON-HOOK`。
+- **分步实施计划与独立验收方法（拆为 2 步，每步可独立代码审查与测试）**：
+  - **第 1 步：三端快捷菜单与 `/help` 指令（零数据库迁移，与第 3 批网关卡片回调解耦）**
+    1) `integrations/dalton-channel-gateway/src/commands.ts`：在 `/<工作区名>` 分支前新增 `/help` 指令解析，返回统一快捷指令说明。
+    2) `integrations/dalton-channel-gateway/src/channels/feishu/monitor.ts`、`src/channels/feishu/format.ts`、`src/native-commands/feishu-registrar.ts`：注册 `"application.bot.menu_v6"`（以 `menu:<event_id>` 调 `I-3`）与 `"card.action.trigger"`（专门消费 `dlt:ws:<id|home>` 按钮并调 `I-3` `workspace_switch` 回 Toast 轻提示），生成 `dalton:menu:workspace` Schema 2.0 切换卡片，并在命令同步输出附带菜单配置自检提示。
+    3) `integrations/dalton-channel-gateway/src/channels/discord/interactions.ts`、`src/channels/discord/interaction-response.ts`、`src/channels/discord/index.ts`：补齐 `MESSAGE_COMPONENT`（`type = 3`）解析、`@original` 响应 `components` 字段及 `DEFERRED_UPDATE_MESSAGE`（延迟更新原消息响应，`type = 6`），空参 `/workspace` 返回 `flags: 64` `StringSelect`（`dlt:ws:select`，最多 25 项），点选调 `I-3` `workspace_switch`。
+    4) `integrations/dalton-channel-gateway/src/orchestrator.ts`：接入 `/help` 回复（个人微信复用 `sendWeixinCommandHintViaPreflight`）及飞书/Discord 工作区切换编排。
+    - **第 1 步验收方法**：运行 `cd integrations/dalton-channel-gateway && npm test`（Vitest 覆盖：飞书 4 项 `menu_v6` 事件与 `dlt:ws:*` 卡片切换、Discord 空参 `/workspace` 下拉菜单与点选切换、三端 `/help` 优先命中且保留 `/<工作区名>` 切换）及 `bash scripts/dalton/check_hooks.sh --strict`。
+  - **第 2 步：Discord 右键「转入 `<品牌名>` 研判」全链路与 `--revoke-context-menu`（含 `d069` 迁移）**
+    1) `src/dalton/migrations/versions/d069_channel_context_menu_drafts.py`（**新增**）、`src/dalton/capabilities.py`、`src/dalton/settings.py`、`src/dalton/dalton.yaml`、`src/dalton/dalton.core.yaml`：落库 `dalton_channel_context_menu_drafts` 表，登记路由能力门禁与 `context_menu_enabled` 开关。
+    2) `src/dalton/app/channels_router.py`、`src/dalton/database/channel_gateway.py`：实现 `/internal/context-menu/prepare`（写 15 分钟草稿令牌，限定已授权 `GuildText = 0` 及其 `PublicThread = 11` 置 `allow_public_thread = True`）与 `/consume`（锁序第 ② 行核销草稿并原子插入 `dalton_channel_inbound_events` `ctx:` 行）；扩展 `I-1` 重放与 `recover_channel_state`（反查 `conversation_responses` 已有运行、将超 `30` 分钟仍停留在初始 `pending` 的 `ctx:` 行置 `failed` 并清理超期草稿）。
+    3) `integrations/dalton-channel-gateway/src/native-commands/{types.ts,config.ts,manifest.ts,discord-registrar.ts,cli.ts,cli-runner.ts}`：同步 `BRAND_NAME` 品牌名解析与 32 UTF-16 代码单元截断，声明 `type = 3` 右键命令，改为 `(name, commandType)` 复合键同步并实现 `--revoke-context-menu`。
+    4) `integrations/dalton-channel-gateway/src/channels/discord/{permissions.ts,interactions.ts,interaction-response.ts,threading.ts,index.ts}`、`src/backend-client.ts`、`src/orchestrator.ts`：新增 `permissions.ts` 实现 `BigInt` 权限计算，补齐 `data.type = 3`、`MODAL`（`type = 9`，`Label = 18` 包裹 `StringSelect = 3`）与 `MODAL_SUBMIT`（`type = 5`），保留频道详情 `permission_overwrites` 与 `recipients`，落地首次与重启恢复共用的 `verifyAndFetchContextMenuSource`、独立公开子区建帖、`I-7` 失败收尾及 `50007` 私信受限深链回退。
+    - **第 2 步验收方法**：运行 `uv run pytest tests/unit/dalton/ -v --tb=short`（通过 `test_core_capabilities_gate.py`、`test_deployment_credentials_env_inventory.py`，并覆盖同一原消息多次右键研判、附件上传与运行准入锁定同一 `workspace_id`、`14m59s` 临近弹窗过期提交后网关重启恢复、`30` 分钟派发超期收敛、关闭开关排水归零）、`cd integrations/dalton-channel-gateway && npm test`（覆盖 `(name, commandType)` 幂等同步与 `--revoke-context-menu`、服务器角色允许而频道角色覆盖拒绝的 `BigInt` 计算、私有子区移出成员、机器人缺 `READ_MESSAGE_HISTORY`、原消息删除、`50007` 回退）及 `bash scripts/dalton/check_hooks.sh --strict`。
 
 ---
 
@@ -1542,7 +1516,7 @@ flowchart LR
    - **已定方案**：话题内**仅话题发起人本人**（且消息携带实际话题标识 `thread_id` / 子区频道 ID）免 `@` 直接连续追问，并全程沿用触发轮锁定的 `canonical_scope_key`；第 1 批中，群内其他已绑定的内部成员或管理员在该话题内向机器人提问时，通过显式 `@机器人` 触发其本人会话（与现有群内 `@` 行为一致，仅传入当前消息内容，保证群友在话题楼内的人际讨论自然顺畅；自动附带话题首楼与被回复消息上下文归入 §1.4 后续演进事项）。
 
 2. **Discord 右键消息「转入 `<品牌名>` 研判」的默认回复去向（功能 ④）**
-   - **已定方案**：点击右键菜单后同步弹出轻量输入框（可填写补充研判问题，由 PostgreSQL 草稿记录源频道与目标消息标识）；当源消息位于已授权公开 Dalton 频道（或其公开子区）时提供投递位置选择项且**默认选中「发到我的机器人私聊」**（可选「在所属公开频道新建子区讨论」），其余频道与私有子区固定发往本人私聊；首次提交与重启恢复共用实时源权限核验、公开目的地权限核验与原消息实时重读，无法核验时终止派发并提示重新操作；回合创建后向点击者返回私密网页深链，私信受限时通过仅点击者可见响应提示网页查看入口。
+   - **已定方案**：点击右键菜单后同步弹出轻量输入框（可填写补充研判问题，由 PostgreSQL 单次弹窗令牌记录源频道与目标消息标识）；当源消息位于已授权普通文字频道（`GuildText = 0`）或其公开子区（`PublicThread = 11`）时提供投递位置选择项且**默认选中「发到我的机器人私聊」**（可选「在所属公开频道新建子区讨论」），公告频道、公告子区、私有子区及私聊固定发往本人私聊；首次提交与重启恢复共用实时源权限核验、公开目的地权限核验与原消息实时重读，核验失败时终止派发并提示重新操作；回合创建后向点击者返回私密网页深链，私信受限时通过仅点击者可见响应提示网页查看入口。
 
 3. **正式研报发布审批（`publish_approval` / `publish_report`）的确认终端（功能 ③）**
    - **已定方案**：全部正式研报发布审批固定归入 **L3（网页端确认）**。渠道卡片在私聊展示核验摘要、在群聊仅展示固定动作名称，并统一提供 `[前往网页端核对并确认]` 跳转按钮，审批人在浏览器内完整审阅数字核验明细、审稿意见与排版后完成发布确认。
@@ -1572,3 +1546,14 @@ flowchart LR
 2. **第 8 次投递尝试仍在途时的耗尽结案时机**（Codex B2，§3.3 / §3.5）：已在 §3.3 与 §3.5 明确 `RecoveryScanner` 对 `delivery_attempt >= 8` 的记录限定在 `status != 'in_flight'` 或单次尝试租约 `claim_lease_expires_at < NOW()` 已到期后再写入 `max_attempts_exceeded`。
 3. **后台运行显式失败原因的读取落点**（Codex B3，§3.5）：已在 §3.5（4）明确 `dalton_channel_inbound_events` 在 `raw_payload` 记录 `deliverables_links_terminal_error`，而无 `raw_payload` 列的 `dalton_channel_background_runs` 仅更新 `fallback_pending = FALSE`，失败原因直接从关联父键 `dalton_channel_deliveries.error_code` 读取。
 4. **源投递 `files_status` 终态失败项字段对齐**（Grok B1，§3.5 / §5.4）：已在 §5.4 `pending_link_recoveries` SQL 中按 §3.5 协议字段 `fs->>'status' = 'failed' AND COALESCE(fs->>'reason', '') IN ('not_allowed', 'max_attempts_exceeded', 'skipped_platform_disabled')` 统一判定。
+
+---
+
+## 九、留待排期
+
+以下生产低频边角与平台扩展项保持第 4 批范围精简，归入后续按需排期：
+
+1. **Discord 公告频道（`GuildAnnouncement = 5`）及公告子区（`AnnouncementThread = 10`）右键新建公开子区**：Discord 接口在公告父频道上要求先发普通引导消息再围绕该消息建子区（区别于普通文字频道的频道级独立公开子区 `type = 11`），且当前 Everflow 生产环境仅启用飞书与个人微信；第 4 批在公告频道与公告子区统一投递至机器人私聊，后续启用 Discord 公告频道场景后再单独扩展。
+2. **个人微信扫码连接欢迎语与序号式工作区切换**：腾讯 iLink 协议要求用户主动发出首条消息携带 `context_token` 后机器人方可回包（`verify_pending_weixin_account_first_message`），需待首条入站消息到达后才生成回包令牌；同时有状态序号切换在工作区增删排序变化时易错位，第 4 批统一采用 `/help` 指令指引与确定性的 `/<工作区名>`、`/workspace <名称>` 切换。
+3. **Discord 可写工作区超过 25 个时的分页切换菜单**：Discord 单个 `StringSelect` 上限为 25 个选项；超出最近活跃前 24 个可写工作区（加个人 `Home` 共 25 项）时，当前直接通过 `/workspace <名称>` 实时自动补全切换，后续有超大规模个人工作区需求时再增加翻页按钮。
+4. **Discord 右键选中的消息仅含转发快照或富媒体卡片且正文为空的富文本拼装**：当前重读原消息提取 `content` 正文与 `attachments` 附件；纯转发快照（`message_snapshots`）或第三方机器人 Embed（内嵌富文本卡片）字段提取留待启用 Discord 生产流量后按实际样本扩展。
