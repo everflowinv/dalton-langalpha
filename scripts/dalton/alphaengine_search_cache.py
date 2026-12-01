@@ -1783,7 +1783,10 @@ class AlphaEngineSearchCache:
             return True
         return False
 
-    def sync_usage_ledger_on_startup_sync(self, usage_file: Path | str | None) -> dict[str, Any]:
+    def sync_usage_ledger_on_startup_sync(
+        self,
+        usage_file: Path | str | None,
+    ) -> dict[str, Any]:
         """Import first-run JSON baseline and reconcile SQLite `ae_daily_usage` <-> `bridge-usage.json` (§6.5 (3) #3)."""
         self._assert_lock_held("sync_usage_ledger_on_startup_sync")
         if usage_file is None:
@@ -2252,8 +2255,45 @@ class AlphaEngineSearchCache:
     async def seal_and_checkpoint(self) -> dict[str, Any]:
         return await asyncio.to_thread(self.seal_and_checkpoint_sync)
 
-    def wal_recover_and_check_sync(self) -> dict[str, Any]:
-        """Open SQLite preserving WAL/SHM, run `PRAGMA quick_check(1)` and `PRAGMA wal_checkpoint(TRUNCATE)`."""
+    def quick_check_sync(self) -> dict[str, Any]:
+        """Run read-only `PRAGMA quick_check(1)` without holding the cache write lock."""
+        if not self.db_path.exists():
+            return {
+                "ok": True,
+                "quick_check": "ok",
+                "quick_check_ms": 0,
+            }
+        conn: sqlite3.Connection | None = None
+        t0 = time.monotonic()
+        try:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=5.0,
+                isolation_level=None,
+            )
+            conn.execute("PRAGMA query_only=ON;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            qc_row = conn.execute("PRAGMA quick_check(1);").fetchone()
+            quick_check_ms = int(round((time.monotonic() - t0) * 1000.0))
+            qc_val = (
+                str(qc_row[0]).strip().lower()
+                if qc_row and qc_row[0] is not None
+                else ""
+            )
+            return {
+                "ok": qc_val == "ok",
+                "quick_check": qc_val,
+                "quick_check_ms": quick_check_ms,
+            }
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    def wal_recover_and_check_sync(self, *, include_quick_check: bool = True) -> dict[str, Any]:
+        """Open SQLite preserving WAL/SHM, run optional `PRAGMA quick_check(1)` and `PRAGMA wal_checkpoint(TRUNCATE)`."""
         self._assert_lock_held("wal_recover_and_check_sync")
         self._begin_write_thread()
         try:
@@ -2262,21 +2302,32 @@ class AlphaEngineSearchCache:
                 conn: sqlite3.Connection | None = None
                 try:
                     conn = self._open_conn()
-                    qc_row = conn.execute("PRAGMA quick_check(1);").fetchone()
-                    qc_val = str(qc_row[0]).strip().lower() if qc_row and qc_row[0] is not None else ""
+                    if include_quick_check:
+                        t_qc0 = time.monotonic()
+                        qc_row = conn.execute("PRAGMA quick_check(1);").fetchone()
+                        quick_check_ms: int | None = int(round((time.monotonic() - t_qc0) * 1000.0))
+                        qc_val = str(qc_row[0]).strip().lower() if qc_row and qc_row[0] is not None else ""
+                    else:
+                        quick_check_ms = None
+                        qc_val = "deferred"
+                    t_ck0 = time.monotonic()
                     ck_row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                    wal_checkpoint_ms = int(round((time.monotonic() - t_ck0) * 1000.0))
                     busy = int(ck_row[0]) if ck_row and ck_row[0] is not None else 1
                     log_frames = int(ck_row[1]) if ck_row and len(ck_row) > 1 and ck_row[1] is not None else 0
                     ckpt_frames = int(ck_row[2]) if ck_row and len(ck_row) > 2 and ck_row[2] is not None else 0
-                    ok = qc_val == "ok" and busy == 0 and (log_frames <= 0 or ckpt_frames == log_frames)
+                    qc_ok = (qc_val == "ok") if include_quick_check else True
+                    ok = qc_ok and busy == 0 and (log_frames <= 0 or ckpt_frames == log_frames)
                     if not ok:
                         self._sealed = True
                     return {
                         "ok": ok,
                         "quick_check": qc_val,
+                        "quick_check_ms": quick_check_ms,
                         "wal_checkpoint_busy": busy,
                         "wal_checkpoint_log": log_frames,
                         "wal_checkpoint_checkpointed": ckpt_frames,
+                        "wal_checkpoint_ms": wal_checkpoint_ms,
                     }
                 finally:
                     if conn is not None:
@@ -2287,8 +2338,11 @@ class AlphaEngineSearchCache:
         finally:
             self._end_write_thread()
 
-    async def wal_recover_and_check(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self.wal_recover_and_check_sync)
+    async def wal_recover_and_check(self, *, include_quick_check: bool = True) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.wal_recover_and_check_sync,
+            include_quick_check=include_quick_check,
+        )
 
 
 class AlphaEngineSearchCircuitBreaker:
