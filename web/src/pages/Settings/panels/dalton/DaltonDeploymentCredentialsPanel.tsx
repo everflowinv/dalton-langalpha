@@ -148,6 +148,10 @@ const CHANNEL_STATUS_FEEDBACK_TOGGLE_KEYS: readonly string[] = [
 const GATEWAY_HINT_KEYS: ReadonlySet<string> = new Set([
   FEISHU_APP_ID_KEY,
   FEISHU_APP_SECRET_KEY,
+  DALTON_CAP_CHANNEL_GATEWAY_KEY,
+  DALTON_CAP_CHANNEL_FEISHU_KEY,
+  DALTON_CAP_CHANNEL_DISCORD_KEY,
+  DALTON_CAP_CHANNEL_WEIXIN_KEY,
   DALTON_DISCORD_BOT_TOKEN_KEY,
   DALTON_DISCORD_APPLICATION_ID_KEY,
   WEB_BASE_URL_KEY,
@@ -2091,7 +2095,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                   {GATEWAY_RESTART_COMMAND}
                 </pre>
                 <p className="text-[11px] text-[var(--color-text-tertiary)]">
-                  {t('settings:dalton.deploymentCredentials.gatewayRestartBannerContainerHint')}
+                  {t('settings:dalton.deploymentCredentials.gatewayRestartBannerDeploymentNote')}
                 </p>
               </div>
             </DaltonInlineNotice>

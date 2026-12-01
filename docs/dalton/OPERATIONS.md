@@ -222,9 +222,13 @@ docker compose -f docker-compose.yml -f docker-compose.dalton.yml exec -T \
 launchctl print gui/$(id -u)/com.dalton.researchdata-bridge | head -n 40
 ```
 
-> 安全提醒：在网页 **「设置 → 团队管理 → 集成凭据」** 修改飞书应用凭据（`DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET`）、Discord 机器人凭据或渠道网关开关后，需在确认无进行中推送时执行 `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway` 重启网关以拉取最新配置。
+> 安全提醒：在网页 **「设置 → 团队管理 → 集成凭据」** 修改飞书应用凭据（`DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET`）、Discord 机器人凭据、渠道能力开关或渠道网关运行期开关后，当网关已采用新版启动配置（`DALTON_FEISHU_CREDENTIAL_SOURCE=deployment`）时，需在确认无进行中推送后执行 `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway` 重启网关以拉取最新配置。
 >
-> 模板切换提醒：发布脚本不会自动改写现网已安装的 `~/Library/LaunchAgents/com.dalton.channel-gateway.plist`。新版模板（`scripts/dalton/launchd/com.dalton.channel-gateway.plist.template`）已移除 `DALTON_FEISHU_ENABLED`、`DALTON_DISCORD_ENABLED`、`DALTON_WEIXIN_ENABLED`、`WEB_BASE_URL` 与 `DALTON_COLLEAGUE_DISPATCH_ENABLED`，改由网关启动时从后端部署凭据拉取（`DALTON_FEISHU_CREDENTIAL_SOURCE=deployment`）。在用新版模板替换现网已有 plist 之前，请先在网页「设置 → 团队管理 → 集成凭据」确认上述开关与 `WEB_BASE_URL` 已保存，再更新 plist 并重启网关。
+> 模板切换步骤：发布脚本不会自动改写现网已安装的 `~/Library/LaunchAgents/com.dalton.channel-gateway.plist`。新版模板（`scripts/dalton/launchd/com.dalton.channel-gateway.plist.template`）已改为 `DALTON_FEISHU_CREDENTIAL_SOURCE=deployment` 并移除原有的 B5 开关与 `WEB_BASE_URL`。将现有宿主机切换至新版 plist 时，请严格按以下顺序操作：
+> 1. 先在网页 **「设置 → 团队管理 → 集成凭据」** 保存 5 个开关（`DALTON_FEISHU_ENABLED`、`DALTON_DISCORD_ENABLED`、`DALTON_WEIXIN_ENABLED`、`DALTON_COLLEAGUE_DISPATCH_ENABLED`、`DALTON_STATUS_FEEDBACK_ENABLED` 等）、`WEB_BASE_URL` 以及 Discord 机器人令牌（`DALTON_DISCORD_BOT_TOKEN`）；
+> 2. 从 `~/.config/dalton/channel-gateway.env` 删除飞书与 Discord 明文凭据行（`DALTON_FEISHU_APP_ID`、`DALTON_FEISHU_APP_SECRET`、`DALTON_DISCORD_BOT_TOKEN`，仅保留 `INTERNAL_SERVICE_TOKEN`；新版 `deployment` 启动配置遇到明文凭据会拒绝启动）；
+> 3. 使用 `launchctl bootout gui/$(id -u)/com.dalton.channel-gateway` 卸下旧服务，按新版模板更新 `~/Library/LaunchAgents/com.dalton.channel-gateway.plist` 后，执行 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dalton.channel-gateway.plist` 加载新 plist（`kickstart` 不会重新读取 plist 服务定义）；
+> 4. 查看网关启动日志（`~/Library/Logs/dalton-channel-gateway.out.log` 与 `.err.log`），确认已从后端拉取运行期凭据且各渠道适配器均已连接。
 
 ### 3.2 研究数据常驻服务
 

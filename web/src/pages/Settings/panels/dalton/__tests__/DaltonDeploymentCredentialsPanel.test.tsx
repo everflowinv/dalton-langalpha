@@ -2329,7 +2329,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         credential_group: null,
         pair_with: null,
         input_kind: 'boolean',
-        requires_restart: 'none',
+        requires_restart: 'gateway_hint',
         test_kind: null,
         batch: 3,
         configured: false,
@@ -2347,7 +2347,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         credential_group: null,
         pair_with: null,
         input_kind: 'boolean',
-        requires_restart: 'none',
+        requires_restart: 'gateway_hint',
         test_kind: null,
         batch: 3,
         configured: false,
@@ -2365,7 +2365,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         credential_group: null,
         pair_with: null,
         input_kind: 'boolean',
-        requires_restart: 'none',
+        requires_restart: 'gateway_hint',
         test_kind: null,
         batch: 3,
         configured: false,
@@ -2383,7 +2383,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         credential_group: null,
         pair_with: null,
         input_kind: 'boolean',
-        requires_restart: 'none',
+        requires_restart: 'gateway_hint',
         test_kind: null,
         batch: 3,
         configured: false,
@@ -2721,15 +2721,33 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
 
     const restartBanner = await screen.findByTestId('deployment-credentials-gateway-restart-banner');
     expect(restartBanner).toHaveTextContent('重启渠道网关');
+    expect(restartBanner).toHaveTextContent('DALTON_FEISHU_CREDENTIAL_SOURCE=deployment');
+    expect(restartBanner).not.toHaveTextContent('docker compose restart channel-gateway');
     expect(screen.getByTestId('gateway-restart-command')).toHaveTextContent(
       'launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway',
     );
 
-    // Dismissing the banner hides it
+    // Dismissing the banner hides it; toggling a channel capability switch shows it again
     fireEvent.click(screen.getByTestId('dismiss-gateway-restart-banner-btn'));
     expect(
       screen.queryByTestId('deployment-credentials-gateway-restart-banner'),
     ).not.toBeInTheDocument();
+
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 42,
+      changed: ['DALTON_CAP_CHANNEL_WEIXIN'],
+      pending_apply: false,
+      warnings: [],
+    });
+    const weixinCapSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_CHANNEL_WEIXIN')
+      .querySelector('button[role="switch"]');
+    expect(weixinCapSwitch).not.toBeNull();
+    fireEvent.click(weixinCapSwitch!);
+    expect(
+      await screen.findByTestId('deployment-credentials-gateway-restart-banner'),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('dismiss-gateway-restart-banner-btn'));
 
     // 2. Changing an already-saved DALTON_FEISHU_APP_ID triggers confirmation dialog
     fireEvent.change(screen.getByTestId('input-feishu-app-id'), {
@@ -2739,18 +2757,18 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     const confirmDialog = await screen.findByTestId('feishu-app-id-change-dialog');
     expect(confirmDialog).toHaveTextContent('重启渠道网关');
     expect(confirmDialog).toHaveTextContent('重新完成飞书授权与账号绑定');
-    expect(mocks.updateMock).toHaveBeenCalledTimes(1);
+    expect(mocks.updateMock).toHaveBeenCalledTimes(2);
 
     // Cancel aborts save
     fireEvent.click(screen.getByTestId('cancel-feishu-app-id-change-btn'));
     await waitFor(() => {
       expect(screen.queryByTestId('feishu-app-id-change-dialog')).not.toBeInTheDocument();
     });
-    expect(mocks.updateMock).toHaveBeenCalledTimes(1);
+    expect(mocks.updateMock).toHaveBeenCalledTimes(2);
 
     // Confirm submits save and shows gateway restart banner again
     mocks.updateMock.mockResolvedValueOnce({
-      revision: 42,
+      revision: 43,
       changed: ['DALTON_FEISHU_APP_ID'],
       pending_apply: false,
       warnings: [],
@@ -2759,7 +2777,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     await screen.findByTestId('feishu-app-id-change-dialog');
     fireEvent.click(screen.getByTestId('confirm-feishu-app-id-change-btn'));
     await waitFor(() => {
-      expect(mocks.updateMock).toHaveBeenCalledTimes(2);
+      expect(mocks.updateMock).toHaveBeenCalledTimes(3);
       expect(mocks.updateMock).toHaveBeenLastCalledWith({
         expected_revision: 40,
         values: { DALTON_FEISHU_APP_ID: 'cli_new_feishu_02' },

@@ -4008,6 +4008,13 @@ class TestBatch3Step3aDeploymentCredentials:
         ef_fields = {f["name"]: f for f in g_ef.json()["fields"]}
         for spec in dc_catalog.BATCH3_FIELD_SPECS:
             assert spec.name in ef_fields
+        for cap_key in (
+            "DALTON_CAP_CHANNEL_GATEWAY",
+            "DALTON_CAP_CHANNEL_FEISHU",
+            "DALTON_CAP_CHANNEL_DISCORD",
+            "DALTON_CAP_CHANNEL_WEIXIN",
+        ):
+            assert ef_fields[cap_key]["requires_restart"] == "gateway_hint"
         assert ef_fields["DALTON_STATUS_FEEDBACK_ENABLED"]["effective_value"] is True
         assert ef_fields["DALTON_FEISHU_ENABLED"]["effective_value"] is False
 
