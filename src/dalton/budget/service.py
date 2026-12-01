@@ -16,6 +16,7 @@ from psycopg.rows import dict_row
 
 from src.config.env import USD_TO_CREDITS_RATE
 from src.dalton.database.budget import (
+    _UNSET,
     acquire_budget_advisory_lock,
     delete_task_cap,
     fetch_budget_config,
@@ -41,13 +42,21 @@ from src.dalton.llm.notional_pricing import (
     resolve_notional_card,
 )
 from src.dalton.llm.overlay import load_overlay_data
-from src.dalton.settings import get_dalton_settings, is_dalton_budget_gate_enabled
+from src.dalton.settings import (
+    get_dalton_settings,
+    is_dalton_budget_gate_enabled,
+    is_unattended_cash_fallback_enabled,
+)
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
 
 
-def _local_day_bounds(tz_name: str, now_utc: datetime | None = None) -> tuple[date, datetime, datetime, int]:
+def _local_day_bounds(
+    tz_name: str,
+    now_utc: datetime | None = None,
+    budget_day: date | None = None,
+) -> tuple[date, datetime, datetime, int]:
     """Return `(budget_day, day_start_utc, day_end_utc, seconds_until_midnight)` in `tz_name`."""
     try:
         tz = ZoneInfo(tz_name)
@@ -56,7 +65,7 @@ def _local_day_bounds(tz_name: str, now_utc: datetime | None = None) -> tuple[da
 
     now = now_utc or datetime.now(timezone.utc)
     local_now = now.astimezone(tz)
-    b_day = local_now.date()
+    b_day = budget_day if budget_day is not None else local_now.date()
     local_start = datetime.combine(b_day, time.min, tzinfo=tz)
     local_end = datetime.combine(b_day + timedelta(days=1), time.min, tzinfo=tz)
     retry_after = max(1, int((local_end - local_now).total_seconds()))
@@ -463,6 +472,16 @@ def compute_provider_breakdown(
     return out
 
 
+def default_unattended_cash_daily_cap_usd(user_id: str) -> Decimal:
+    """Return deployment default unattended cash fallback daily cap USD for ``user_id``."""
+    from src.dalton.company_identity import is_company_system_user
+
+    settings = get_dalton_settings().budget
+    if is_company_system_user(user_id):
+        return Decimal(str(settings.company_unattended_cash_daily_cap_usd))
+    return Decimal(str(settings.unattended_cash_daily_cap_usd))
+
+
 async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
     """Read user budget config from DB, falling back to `dalton.yaml`.
 
@@ -471,7 +490,9 @@ async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
     """
     row = await fetch_budget_config(conn, user_id)
     settings = get_dalton_settings().budget
+    default_ucash_cap = default_unattended_cash_daily_cap_usd(user_id)
     if row is not None:
+        raw_ucash = row.get("unattended_cash_daily_cap_usd")
         return {
             "user_id": user_id,
             "daily_cap_usd": Decimal(str(row["daily_cap_usd"])),
@@ -483,6 +504,9 @@ async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
                     if settings.default_task_cap_usd is not None
                     else None
                 )
+            ),
+            "unattended_cash_daily_cap_usd": (
+                Decimal(str(raw_ucash)) if raw_ucash is not None else default_ucash_cap
             ),
             "timezone": str(row.get("timezone") or settings.timezone or "Asia/Shanghai"),
             "configured": True,
@@ -497,6 +521,7 @@ async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
                 if settings.default_task_cap_usd is not None
                 else None
             ),
+            "unattended_cash_daily_cap_usd": default_ucash_cap,
             "timezone": str(settings.timezone or "Asia/Shanghai"),
             "configured": True,
         }
@@ -509,6 +534,7 @@ async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
             if settings.default_task_cap_usd is not None
             else None
         ),
+        "unattended_cash_daily_cap_usd": default_ucash_cap,
         "timezone": str(settings.timezone or "Asia/Shanghai"),
         "configured": False,
     }
@@ -518,11 +544,12 @@ async def reconcile_and_summarize_day(
     conn: Any,
     user_id: str,
     now_utc: datetime | None = None,
+    budget_day: date | None = None,
 ) -> dict[str, Any]:
-    """Run lazy reconciliation inside caller's transaction and return full today summary."""
+    """Run lazy reconciliation inside caller's transaction and return full day summary."""
     cfg = await resolve_user_budget_config(conn, user_id)
     b_day, day_start_utc, day_end_utc, retry_after = _local_day_bounds(
-        cfg["timezone"], now_utc=now_utc
+        cfg["timezone"], now_utc=now_utc, budget_day=budget_day
     )
     await acquire_budget_advisory_lock(conn, user_id, b_day)
 
@@ -589,11 +616,15 @@ async def reconcile_and_summarize_day(
     settled_usd = Decimal("0")
     open_reserved_usd = Decimal("0")
     expired_conservative_usd = Decimal("0")
+    unattended_fallback_spent_usd = Decimal("0")
     runs_out: list[dict[str, Any]] = []
 
     for r in rows:
         state = str(r["state"])
         charge = Decimal(str(r["charge_usd"] or "0"))
+        is_ufb = bool(r.get("is_unattended_fallback"))
+        if is_ufb:
+            unattended_fallback_spent_usd += charge
         if state == "settled":
             settled_usd += charge
         elif state == "expired":
@@ -609,6 +640,7 @@ async def reconcile_and_summarize_day(
                     "thread_id": str(r["thread_id"]) if r.get("thread_id") else None,
                     "workspace_id": str(r["workspace_id"]) if r.get("workspace_id") else None,
                     "state": state,
+                    "is_unattended_fallback": is_ufb,
                     "reserved_usd": float(Decimal(str(r["reserved_usd"]))),
                     "observed_usd": float(Decimal(str(r["observed_usd"]))),
                     "charge_usd": float(charge),
@@ -619,6 +651,15 @@ async def reconcile_and_summarize_day(
     spent_usd = settled_usd + open_reserved_usd + expired_conservative_usd + unreserved_usd
     cap_usd = cfg["daily_cap_usd"]
     remaining_usd = max(Decimal("0"), cap_usd - spent_usd)
+    raw_ucash_cap = cfg.get("unattended_cash_daily_cap_usd")
+    unattended_cash_cap_usd = (
+        Decimal(str(raw_ucash_cap))
+        if raw_ucash_cap is not None
+        else default_unattended_cash_daily_cap_usd(user_id)
+    )
+    unattended_cash_remaining_usd = max(
+        Decimal("0"), unattended_cash_cap_usd - unattended_fallback_spent_usd
+    )
 
     return {
         "day": b_day.isoformat(),
@@ -631,6 +672,9 @@ async def reconcile_and_summarize_day(
             if cfg["default_task_cap_usd"] is not None
             else None
         ),
+        "unattended_cash_daily_cap_usd": float(unattended_cash_cap_usd),
+        "unattended_fallback_spent_usd": float(unattended_fallback_spent_usd),
+        "unattended_cash_remaining_usd": float(unattended_cash_remaining_usd),
         "settled_usd": float(settled_usd),
         "open_reserved_usd": float(open_reserved_usd),
         "expired_conservative_usd": float(expired_conservative_usd),
@@ -648,6 +692,9 @@ async def reconcile_and_summarize_day(
         "_raw_rows": rows,
         "_decimals": {
             "cap_usd": cap_usd,
+            "unattended_cash_cap_usd": unattended_cash_cap_usd,
+            "unattended_fallback_spent_usd": unattended_fallback_spent_usd,
+            "unattended_cash_remaining_usd": unattended_cash_remaining_usd,
             "settled_usd": settled_usd,
             "open_reserved_usd": open_reserved_usd,
             "expired_conservative_usd": expired_conservative_usd,
@@ -722,18 +769,114 @@ async def get_run_charge_usd(run_ref: str) -> Decimal | None:
             return max(reserved_usd, observed_usd, usage_usd)
 
 
-async def get_budget_settings(user_id: str) -> dict[str, Any]:
-    """Return `{daily_cap_usd, default_task_cap_usd, timezone, configured, budget_gate_enabled, task_caps: [...]}`."""
+async def get_run_actual_cash_usd(run_ref: str) -> Decimal | None:
+    """Return actual billed cash USD for ``run_ref`` (settling its reservation first if ready).
+
+    Unlike ``get_run_charge_usd`` (which returns the conservative reservation ceiling
+    for open/released rows), this helper never reports unconsumed ``reserved_usd`` as
+    actual spend in user-facing summaries.
+    """
+    rate = Decimal(str(USD_TO_CREDITS_RATE))
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT user_id, budget_day, state
+                    FROM dalton_budget_reservations
+                    WHERE run_ref = %s
+                    """,
+                    (run_ref,),
+                )
+                res_meta = await cur.fetchone()
+            if res_meta and str(res_meta.get("state") or "") in ("open", "released"):
+                res_uid = str(res_meta.get("user_id") or "").strip()
+                res_day = res_meta.get("budget_day")
+                if res_uid:
+                    if isinstance(res_day, date):
+                        await acquire_budget_advisory_lock(conn, res_uid, res_day)
+                    await reconcile_reservations_sql(conn, res_uid, rate)
+
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT
+                        r.state,
+                        r.settled_usd,
+                        r.settle_source,
+                        COUNT(cu.conversation_usage_id) AS usage_rows,
+                        COALESCE(
+                            SUM(dalton_cash_usd(cu.token_usage::jsonb, cu.total_credits, cu.infrastructure_credits, %s)),
+                            0
+                        ) AS usage_usd
+                    FROM dalton_budget_reservations r
+                    LEFT JOIN conversation_usages cu
+                        ON cu.conversation_response_id = r.run_ref
+                    WHERE r.run_ref = %s
+                    GROUP BY r.reservation_id
+                    """,
+                    (rate, run_ref),
+                )
+                row = await cur.fetchone()
+                if row is not None:
+                    state = str(row.get("state") or "")
+                    settle_source = str(row.get("settle_source") or "")
+                    settled_usd = (
+                        Decimal(str(row["settled_usd"]))
+                        if row.get("settled_usd") is not None
+                        else None
+                    )
+                    usage_rows = int(row.get("usage_rows") or 0)
+                    usage_usd = Decimal(str(row.get("usage_usd") or "0"))
+                    if state == "settled" and settle_source == "usage" and settled_usd is not None:
+                        return settled_usd
+                    if usage_rows > 0:
+                        return usage_usd
+                    return None
+
+                await cur.execute(
+                    """
+                    SELECT
+                        COUNT(conversation_usage_id) AS usage_rows,
+                        COALESCE(
+                            SUM(dalton_cash_usd(token_usage::jsonb, total_credits, infrastructure_credits, %s)),
+                            0
+                        ) AS usage_usd
+                    FROM conversation_usages
+                    WHERE conversation_response_id = %s
+                    """,
+                    (rate, run_ref),
+                )
+                u_row = await cur.fetchone()
+                if u_row and int(u_row.get("usage_rows") or 0) > 0:
+                    return Decimal(str(u_row.get("usage_usd") or "0"))
+                return None
+
+
+async def get_budget_settings(
+    user_id: str,
+    *,
+    include_company: bool = False,
+) -> dict[str, Any]:
+    """Return `{daily_cap_usd, default_task_cap_usd, unattended_cash_daily_cap_usd, timezone, configured, budget_gate_enabled, task_caps: [...]}`."""
+    from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
+
     async with get_db_connection() as conn:
         cfg = await resolve_user_budget_config(conn, user_id)
         tcaps = await list_task_caps(conn, user_id)
-        return {
+        company_ucash: float | None = None
+        if include_company:
+            company_cfg = await resolve_user_budget_config(conn, COMPANY_SYSTEM_USER_ID)
+            company_ucash = float(company_cfg["unattended_cash_daily_cap_usd"])
+        out: dict[str, Any] = {
             "daily_cap_usd": float(cfg["daily_cap_usd"]) if cfg["configured"] else None,
             "default_task_cap_usd": (
                 float(cfg["default_task_cap_usd"])
                 if cfg["default_task_cap_usd"] is not None
                 else None
             ),
+            "unattended_cash_daily_cap_usd": float(cfg["unattended_cash_daily_cap_usd"]),
+            "unattended_cash_fallback_enabled": bool(is_unattended_cash_fallback_enabled()),
             "timezone": cfg["timezone"],
             "configured": cfg["configured"],
             "budget_gate_enabled": bool(is_dalton_budget_gate_enabled()),
@@ -752,6 +895,33 @@ async def get_budget_settings(user_id: str) -> dict[str, Any]:
                 for r in tcaps
             ],
         }
+        if include_company:
+            out["company_unattended_cash_daily_cap_usd"] = company_ucash
+        return out
+
+
+async def update_unattended_cash_daily_cap(
+    subject_id: str,
+    cap_usd: float | Decimal | None,
+) -> dict[str, Any]:
+    """Update only ``unattended_cash_daily_cap_usd`` for ``subject_id`` (preserving other budget fields)."""
+    ucash_dec: Decimal | None
+    if cap_usd is None:
+        ucash_dec = None
+    else:
+        ucash_dec = Decimal(str(cap_usd))
+        if ucash_dec.is_nan() or ucash_dec.is_infinite() or ucash_dec < 0:
+            raise ValueError("unattended_cash_daily_cap_usd must be >= 0")
+    async with get_db_connection() as conn:
+        cfg = await resolve_user_budget_config(conn, subject_id)
+    await upsert_budget_config(
+        subject_id,
+        cfg["daily_cap_usd"],
+        cfg["default_task_cap_usd"],
+        cfg["timezone"],
+        unattended_cash_daily_cap_usd=ucash_dec,
+    )
+    return await get_budget_settings(subject_id)
 
 
 async def save_budget_settings(
@@ -760,7 +930,12 @@ async def save_budget_settings(
     daily_cap_usd: float | Decimal,
     default_task_cap_usd: float | Decimal | None = None,
     timezone_str: str = "Asia/Shanghai",
+    unattended_cash_daily_cap_usd: Any = _UNSET,
+    company_unattended_cash_daily_cap_usd: Any = _UNSET,
+    include_company: bool = False,
 ) -> dict[str, Any]:
+    from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
+
     # Validate timezone via ZoneInfo
     ZoneInfo(timezone_str)
     cap_dec = Decimal(str(daily_cap_usd))
@@ -774,8 +949,32 @@ async def save_budget_settings(
     if task_dec is not None and task_dec <= 0:
         raise ValueError("default_task_cap_usd must be > 0 when set")
 
-    await upsert_budget_config(user_id, cap_dec, task_dec, timezone_str)
-    return await get_budget_settings(user_id)
+    ucash_arg: Any = _UNSET
+    if unattended_cash_daily_cap_usd is not _UNSET:
+        if unattended_cash_daily_cap_usd is None:
+            ucash_arg = None
+        else:
+            ucash_dec = Decimal(str(unattended_cash_daily_cap_usd))
+            if ucash_dec.is_nan() or ucash_dec.is_infinite() or ucash_dec < 0:
+                raise ValueError("unattended_cash_daily_cap_usd must be >= 0")
+            ucash_arg = ucash_dec
+
+    await upsert_budget_config(
+        user_id,
+        cap_dec,
+        task_dec,
+        timezone_str,
+        unattended_cash_daily_cap_usd=ucash_arg,
+    )
+    if company_unattended_cash_daily_cap_usd is not _UNSET:
+        await update_unattended_cash_daily_cap(
+            COMPANY_SYSTEM_USER_ID,
+            company_unattended_cash_daily_cap_usd,
+        )
+    return await get_budget_settings(
+        user_id,
+        include_company=include_company or company_unattended_cash_daily_cap_usd is not _UNSET,
+    )
 
 
 async def put_scoped_task_cap(

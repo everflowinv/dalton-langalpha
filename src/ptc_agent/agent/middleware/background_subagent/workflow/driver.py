@@ -1947,6 +1947,7 @@ class WorkflowDriver:
                 quota_msg=err_text,
                 user_id=user_id,
                 excluded_models=excluded,
+                unattended_turn=bool((self.spec.base_configurable or {}).get("dalton_unattended_turn")),
             )
             return picked
         except Exception as exc:

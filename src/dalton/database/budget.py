@@ -33,11 +33,15 @@ async def acquire_budget_advisory_lock(conn: Any, user_id: str, budget_day: date
         await cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
 
 
+_UNSET = object()
+
+
 async def fetch_budget_config(conn: Any, user_id: str) -> dict[str, Any] | None:
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at
+            SELECT user_id, daily_cap_usd, default_task_cap_usd,
+                   unattended_cash_daily_cap_usd, timezone, updated_at
             FROM dalton_budget_config
             WHERE user_id = %s
             """,
@@ -51,22 +55,50 @@ async def upsert_budget_config(
     daily_cap_usd: Decimal,
     default_task_cap_usd: Decimal | None,
     timezone_str: str,
+    unattended_cash_daily_cap_usd: Any = _UNSET,
 ) -> dict[str, Any]:
     async with get_db_connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                """
-                INSERT INTO dalton_budget_config (user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at)
-                VALUES (%s, %s, %s, %s, NOW())
-                ON CONFLICT (user_id) DO UPDATE
-                SET daily_cap_usd = EXCLUDED.daily_cap_usd,
-                    default_task_cap_usd = EXCLUDED.default_task_cap_usd,
-                    timezone = EXCLUDED.timezone,
-                    updated_at = NOW()
-                RETURNING user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at
-                """,
-                (user_id, daily_cap_usd, default_task_cap_usd, timezone_str),
-            )
+            if unattended_cash_daily_cap_usd is _UNSET:
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_budget_config (user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at)
+                    VALUES (%s, %s, %s, %s, NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET daily_cap_usd = EXCLUDED.daily_cap_usd,
+                        default_task_cap_usd = EXCLUDED.default_task_cap_usd,
+                        timezone = EXCLUDED.timezone,
+                        updated_at = NOW()
+                    RETURNING user_id, daily_cap_usd, default_task_cap_usd,
+                              unattended_cash_daily_cap_usd, timezone, updated_at
+                    """,
+                    (user_id, daily_cap_usd, default_task_cap_usd, timezone_str),
+                )
+            else:
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_budget_config (
+                        user_id, daily_cap_usd, default_task_cap_usd,
+                        unattended_cash_daily_cap_usd, timezone, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET daily_cap_usd = EXCLUDED.daily_cap_usd,
+                        default_task_cap_usd = EXCLUDED.default_task_cap_usd,
+                        unattended_cash_daily_cap_usd = EXCLUDED.unattended_cash_daily_cap_usd,
+                        timezone = EXCLUDED.timezone,
+                        updated_at = NOW()
+                    RETURNING user_id, daily_cap_usd, default_task_cap_usd,
+                              unattended_cash_daily_cap_usd, timezone, updated_at
+                    """,
+                    (
+                        user_id,
+                        daily_cap_usd,
+                        default_task_cap_usd,
+                        unattended_cash_daily_cap_usd,
+                        timezone_str,
+                    ),
+                )
             row = await cur.fetchone()
             assert row is not None
             return dict(row)
@@ -172,20 +204,36 @@ async def release_reservation(
     conn: Any,
     run_ref: str,
     generation: int | None = None,
+    *,
+    clear_unattended_fallback: bool = False,
 ) -> int:
     """Mark an open reservation as released, gated on optional generation (G1.4 / R2-7)."""
     async with conn.cursor() as cur:
-        await cur.execute(
-            """
-            UPDATE dalton_budget_reservations
-            SET state = 'released',
-                released_at = NOW()
-            WHERE run_ref = %s
-              AND state = 'open'
-              AND (%s::int IS NULL OR generation = %s::int)
-            """,
-            (run_ref, generation, generation),
-        )
+        if clear_unattended_fallback:
+            await cur.execute(
+                """
+                UPDATE dalton_budget_reservations
+                SET state = 'released',
+                    released_at = NOW(),
+                    is_unattended_fallback = FALSE
+                WHERE run_ref = %s
+                  AND state = 'open'
+                  AND (%s::int IS NULL OR generation = %s::int)
+                """,
+                (run_ref, generation, generation),
+            )
+        else:
+            await cur.execute(
+                """
+                UPDATE dalton_budget_reservations
+                SET state = 'released',
+                    released_at = NOW()
+                WHERE run_ref = %s
+                  AND state = 'open'
+                  AND (%s::int IS NULL OR generation = %s::int)
+                """,
+                (run_ref, generation, generation),
+            )
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
@@ -572,6 +620,43 @@ async def reconcile_reservations_sql(
                   WHERE sr.parent_run_id = r.run_ref
                     AND (sr.usage_settled_at IS NULL OR sr.status = 'in_progress')
               )
+            """,
+            (rate, user_id),
+        )
+
+        # 1b. Settle released reservations that have no persisted `conversation_responses` row
+        # (e.g., pre-START abort / duplicate START loser / failed subagent admission release).
+        # Because no run row exists, charge actual observed/persisted usage (0 when unused)
+        # instead of leaving `reserved_usd` stuck against the daily cap.
+        await cur.execute(
+            """
+            WITH orphan_released AS (
+                SELECT
+                    r.reservation_id,
+                    COALESCE(
+                        SUM(dalton_cash_usd(cu.token_usage::jsonb, cu.total_credits, cu.infrastructure_credits, %s)),
+                        0
+                    ) AS usage_usd
+                FROM dalton_budget_reservations r
+                LEFT JOIN conversation_usages cu
+                    ON cu.conversation_response_id = r.run_ref
+                WHERE r.user_id = %s
+                  AND r.state = 'released'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM conversation_responses cr
+                      WHERE cr.conversation_response_id = r.run_ref
+                  )
+                GROUP BY r.reservation_id
+            )
+            UPDATE dalton_budget_reservations r
+            SET state = 'settled',
+                settled_at = NOW(),
+                settled_usd = GREATEST(r.observed_usd, orl.usage_usd),
+                settle_source = 'usage'
+            FROM orphan_released orl
+            WHERE r.reservation_id = orl.reservation_id
+              AND r.state = 'released'
             """,
             (rate, user_id),
         )
