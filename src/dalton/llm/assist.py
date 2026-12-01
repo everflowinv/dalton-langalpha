@@ -57,6 +57,7 @@ class AssistResult:
     status: str = "ok"
     usage: dict[str, Any] = field(default_factory=dict)
     error_kind: str | None = None
+    invocation_id: str | None = None
 
 
 def _validate_assist_candidate(role: str, candidate: str) -> str:
@@ -540,11 +541,25 @@ async def assist_json(
                 status=comp.status,
                 usage=dict(getattr(comp, "usage", None) or {}),
                 error_kind=getattr(comp, "error_kind", None),
+                invocation_id=getattr(comp, "invocation_id", None),
             )
 
         try:
             parsed = _parse_assist_payload(comp, schema)
         except _STRUCTURED_OUTPUT_ERRORS as parse_exc:
+            if bad_inv_id := getattr(comp, "invocation_id", None):
+                try:
+                    from src.dalton.database.llm_journal import mark_journal_response_non_replayable
+
+                    await mark_journal_response_non_replayable(
+                        bad_inv_id, reason=type(parse_exc).__name__
+                    )
+                except Exception as mark_exc:
+                    logger.debug(
+                        "[DaltonAssist] mark_journal_response_non_replayable failed for %s: %s",
+                        bad_inv_id,
+                        mark_exc,
+                    )
             # One repair send. A different system prompt and scope_ref make a new
             # journal invocation, so the cached bad JSON is not replayed. Past the
             # deadline nothing new may be sent. An upstream failure of the repair
@@ -651,6 +666,7 @@ async def assist_json(
             status="ok",
             usage=billed_usage,
             error_kind=getattr(comp, "error_kind", None),
+            invocation_id=getattr(comp, "invocation_id", None),
         )
     except Exception as exc:
         elapsed_ms = int((time.monotonic() - t0) * 1000)

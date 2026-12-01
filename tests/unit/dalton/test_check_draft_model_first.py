@@ -120,25 +120,78 @@ async def test_codex_r3_h1_unrelated_operands_never_verified_and_real_conflict_c
     assert res.contradicted[0]["reason"] == "source_conflict"
     assert not any(m["raw"] == "20%" for m in res.matches)
 
-    # Two periods of tax rate (17% and 15%) must never verify gross margin +200bp
+    # Two periods of tax rate (17% and 15%) must never verify gross margin +200bp;
+    # source actually shows gross margin only rose 50bp (30.0% -> 30.5%) -> conflict or uncertain, NEVER verified or missing
     thesis_tax = {
         "evidence": [
-            {"id": "E-TAX", "fact": "FY2024 有效税率 17%，FY2025 有效税率 15%。", "figures": []}
+            {
+                "id": "E-TAX",
+                "fact": "FY2024 有效税率 17%，FY2025 有效税率 15%；FY2024 毛利率 30.0%，FY2025 毛利率 30.5%，毛利率同比提升 50bp。",
+                "figures": [],
+            }
         ]
     }
     draft_bp = "## 盈利\n\nFY2025 毛利率同比提升 200bp [引用1]。\n\n## 引用\n[引用1]: evidence:E-TAX\n"
 
-    async def _judge_bp(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+    # Without LLM judge, tax rate 17% - 15% = 200bp is never auto-paired
+    res_bp_no_llm = await aaudit_draft(draft_bp, thesis_doc=thesis_tax, use_llm_judge=False, user_id="local-dev-user")
+    assert res_bp_no_llm.matched == 0
+
+    async def _judge_bp_conflict(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
         return AssistResult(
             ok=True,
-            data={"items": [{"id": f["id"], "verdict": "unverified", "explanation": "来源仅含有效税率，不含毛利率"} for f in payload["figures"]]},
+            data={
+                "items": [
+                    {
+                        "id": f["id"],
+                        "verdict": "contradicted",
+                        "matched_source_id": "E-TAX",
+                        "quote": "毛利率同比提升 50bp。",
+                        "quote_number_raw": "50bp",
+                        "direction": 1,
+                        "quote_direction": 1,
+                        "explanation": "来源毛利率同比提升 50bp，与 200bp 冲突",
+                    }
+                    for f in payload["figures"]
+                ]
+            },
             model="m",
         )
 
-    _make_stub_judge(monkeypatch, _judge_bp)
+    _make_stub_judge(monkeypatch, _judge_bp_conflict)
     res_bp = await aaudit_draft(draft_bp, thesis_doc=thesis_tax, use_llm_judge=True, user_id="local-dev-user")
     assert res_bp.matched == 0
-    assert len(res_bp.unverified) == 1
+    assert len(res_bp.contradicted) == 1
+    assert len(res_bp.unverified) == 0
+
+    # If model wrongly tries derived with mismatched arithmetic (30.5% - 30.0% = +50bp != 200bp) -> uncertain, NEVER verified
+    async def _judge_bp_bad_derived(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        return AssistResult(
+            ok=True,
+            data={
+                "items": [
+                    {
+                        "id": f["id"],
+                        "verdict": "derived",
+                        "quote_number_raw": None,
+                        "formula": "bp_diff",
+                        "operands": [
+                            {"source_id": "E-TAX", "quote": "FY2025 毛利率 30.5%", "quote_number_raw": "30.5%"},
+                            {"source_id": "E-TAX", "quote": "FY2024 毛利率 30.0%", "quote_number_raw": "30.0%"},
+                        ],
+                        "explanation": "毛利率变动",
+                    }
+                    for f in payload["figures"]
+                ]
+            },
+            model="m",
+        )
+
+    _make_stub_judge(monkeypatch, _judge_bp_bad_derived)
+    res_bp_unc = await aaudit_draft(draft_bp, thesis_doc=thesis_tax, use_llm_judge=True, user_id="local-dev-user")
+    assert res_bp_unc.matched == 0
+    assert len(res_bp_unc.uncertain) == 1
+    assert len(res_bp_unc.unverified) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -151,11 +204,12 @@ async def test_codex_r3_h2_cross_entity_and_cross_segment_never_verified(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """'FY2025 美团营收 100 亿元' citing '京东营收 100 亿元，美团营收 300 亿元' must report conflict,
-    never verified via JD's 100; '国内收入占比 40%' vs '海外收入占比 40%' must NOT verify."""
+    never verified via JD's 100; '国内收入占比 40%' vs '海外收入占比 40%，国内收入占比 60%' must report conflict
+    (and omitting quote_number_raw must become uncertain, NEVER verified or missing)."""
     thesis_doc = {
         "evidence": [
             {"id": "E-ENTITY", "period": "FY2025", "fact": "FY2025 京东营收 100 亿元，美团营收 300 亿元。", "figures": []},
-            {"id": "E-SEG", "period": "FY2025", "fact": "FY2025 海外收入占比为 40%。", "figures": []},
+            {"id": "E-SEG", "period": "FY2025", "fact": "FY2025 海外收入占比为 40%，国内收入占比为 60%。", "figures": []},
         ]
     }
     draft = (
@@ -181,18 +235,18 @@ async def test_codex_r3_h2_cross_entity_and_cross_segment_never_verified(
                 })
             else:
                 items.append({
-                    "id": f["id"], "verdict": "unverified",
-                    "explanation": "来源仅给出海外收入占比 40%，未提供国内收入占比",
+                    "id": f["id"], "verdict": "contradicted", "matched_source_id": "E-SEG",
+                    "quote": "国内收入占比为 60%。", "quote_number_raw": "60%",
+                    "explanation": "来源中国内收入占比为 60%（40% 为海外收入占比）",
                 })
         return AssistResult(ok=True, data={"items": items}, model="m")
 
     _make_stub_judge(monkeypatch, _judge)
     res = await aaudit_draft(draft, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
     assert res.matched == 0
-    assert len(res.contradicted) == 1
-    assert res.contradicted[0]["raw"] == "100 亿元"
-    assert len(res.unverified) == 1
-    assert res.unverified[0]["raw"] == "40%"
+    assert len(res.contradicted) == 2
+    assert {c["raw"] for c in res.contradicted} == {"100 亿元", "40%"}
+    assert len(res.unverified) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -205,11 +259,11 @@ async def test_codex_r3_h3_cross_period_and_no_growth_ok_bypass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """FY2025 营收 100 亿 vs 'FY2024 营收 100 亿、FY2025 营收 300 亿' must flag conflict;
-    '营收同比增长 15%' vs '净利润同比增长 15%' must NOT verify."""
+    '营收同比增长 15%' vs '净利润同比增长 15%，营收同比增长 25%' must flag conflict (NEVER verified or missing)."""
     thesis_doc = {
         "evidence": [
             {"id": "E-PER", "fact": "FY2024 营收 100 亿元，FY2025 营收 300 亿元。", "figures": []},
-            {"id": "E-GRW", "period": "FY2025", "fact": "FY2025 净利润同比增长 15%。", "figures": []},
+            {"id": "E-GRW", "period": "FY2025", "fact": "FY2025 净利润同比增长 15%，营收同比增长 25%。", "figures": []},
         ]
     }
     draft = (
@@ -232,18 +286,19 @@ async def test_codex_r3_h3_cross_period_and_no_growth_ok_bypass(
                 })
             else:
                 items.append({
-                    "id": f["id"], "verdict": "unverified",
-                    "explanation": "来源仅给出净利润同比增长 15%，无营收增速",
+                    "id": f["id"], "verdict": "contradicted", "matched_source_id": "E-GRW",
+                    "quote": "营收同比增长 25%。", "quote_number_raw": "25%",
+                    "direction": 1, "quote_direction": 1,
+                    "explanation": "来源中营收同比增长 25%（15% 为净利润增速）",
                 })
         return AssistResult(ok=True, data={"items": items}, model="m")
 
     _make_stub_judge(monkeypatch, _judge)
     res = await aaudit_draft(draft, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
     assert res.matched == 0
-    assert len(res.contradicted) == 1
-    assert res.contradicted[0]["raw"] == "100 亿元"
-    assert len(res.unverified) == 1
-    assert res.unverified[0]["raw"] == "15%"
+    assert len(res.contradicted) == 2
+    assert {c["raw"] for c in res.contradicted} == {"100 亿元", "15%"}
+    assert len(res.unverified) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -866,11 +921,12 @@ def test_read_model_cell_extracts_row_col_headers_and_sheet_unit_note() -> None:
 
 
 @pytest.mark.asyncio
-async def test_paragraph_cache_invalidation_by_cited_source_and_uncited_workspace(
+async def test_paragraph_cache_invalidation_by_participating_sources_and_draft_edit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Editing E-B invalidates ONLY the paragraph citing E-B (paragraph citing E-A hits cache);
-    editing any workspace source invalidates an uncited paragraph."""
+    """Paragraph cache hashes ALL candidate sources participating in judging:
+    1) Editing E-B (which participated as a candidate even for the paragraph citing E-A) invalidates ALL paragraphs;
+    2) Editing draft text in paragraph 2 while sources stay unchanged reuses cached paragraphs 1 & 3."""
     thesis_v1 = {
         "evidence": [
             {"id": "E-A", "period": "FY2025", "fact": "FY2025 营收 500 亿元。", "figures": []},
@@ -880,7 +936,7 @@ async def test_paragraph_cache_invalidation_by_cited_source_and_uncited_workspac
     thesis_v2 = {
         "evidence": [
             {"id": "E-A", "period": "FY2025", "fact": "FY2025 营收 500 亿元。", "figures": []},
-            {"id": "E-B", "period": "FY2025", "fact": "FY2025 净利润 90 亿元。", "figures": []},
+            {"id": "E-B", "period": "FY2025", "fact": "FY2025 净利润 300 亿元。", "figures": []},
         ]
     }
     draft = (
@@ -904,14 +960,14 @@ async def test_paragraph_cache_invalidation_by_cited_source_and_uncited_workspac
             elif f["raw"] == "80 亿元":
                 items.append({"id": f["id"], "verdict": "supported", "matched_source_id": "E-B", "quote": "FY2025 净利润 80 亿元。", "quote_number_raw": "80 亿元"})
             else:
-                items.append({"id": f["id"], "verdict": "unverified", "explanation": "无来源"})
+                items.append({"id": f["id"], "verdict": "unverified", "quote_number_raw": None, "explanation": "无来源"})
         return AssistResult(ok=True, data={"items": items}, model="m")
 
     _make_stub_judge(monkeypatch, _judge)
     r1 = await aaudit_draft(draft, thesis_doc=thesis_v1, use_llm_judge=True, user_id="local-dev-user")
     assert sorted(judged_rounds[0]) == ["40 亿元", "500 亿元", "80 亿元"]
 
-    # Update E-B only: paragraph 1 (citing E-A) MUST hit cache; paragraph 2 (citing E-B) & paragraph 3 (uncited) re-run
+    # 1. Updating E-B (which participated as a candidate in judging paragraph 1 too) MUST invalidate paragraph 1 too
     judged_rounds.clear()
     await aaudit_draft(
         draft,
@@ -921,8 +977,20 @@ async def test_paragraph_cache_invalidation_by_cited_source_and_uncited_workspac
         user_id="local-dev-user",
     )
     rejudged = sorted(raw for batch in judged_rounds for raw in batch)
-    assert "500 亿元" not in rejudged, f"Paragraph citing untouched E-A should hit cache: {rejudged}"
-    assert rejudged == ["40 亿元", "80 亿元"]
+    assert rejudged == ["40 亿元", "500 亿元", "80 亿元"], f"All paragraphs sharing modified candidate pool must re-run: {rejudged}"
+
+    # 2. Editing only the last paragraph in the draft while sources stay at thesis_v1 reuses cached paragraphs 1 & 2
+    judged_rounds.clear()
+    draft_edited = draft.replace("FY2025 资本开支 40 亿元。", "FY2025 资本开支修正为 40 亿元。")
+    await aaudit_draft(
+        draft_edited,
+        thesis_doc=thesis_v1,
+        use_llm_judge=True,
+        previous_paragraph_cache=r1.paragraph_cache,
+        user_id="local-dev-user",
+    )
+    rejudged_edit = sorted(raw for batch in judged_rounds for raw in batch)
+    assert rejudged_edit == ["40 亿元"], f"Only edited paragraph should re-run when sources are unchanged: {rejudged_edit}"
 
 
 def test_audit_md_hmac_tamper_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1036,3 +1104,595 @@ async def test_preserved_merged_broken_refs_and_top_20_cap() -> None:
     assert "引用失效（合并 1 条，共 2 个数字受影响；未核实：来源不可读）" in md
     assert "`evidence:E-MISSING-KEY`" in md
     assert "最多 20 条" in md
+
+
+# ---------------------------------------------------------------------------
+# Round 5 tightening: Codex R4 (6 High + 1 Medium) & Grok R4 (3 High + 2 Medium)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_whole_number_token_required_quote_number_raw_source_id_and_excel_cell_value() -> None:
+    """Codex R4 High #1 & Grok R4 High #1:
+    - quote_number_raw is required in schema, prompt, and mechanical verification;
+    - must match as a whole numeric token in the specified source_id (no truncation of -15% -> 15%,
+      1100 -> 100, 1,100 -> 100, 12.34 -> 12 / 34);
+    - unknown or empty source_id NEVER falls back to another candidate;
+    - Excel candidates read the cell's own value, NEVER a number in the row header."""
+    # Schema & prompt require quote_number_raw
+    assert "quote_number_raw" in audit_mod.JUDGE_SCHEMA["required"]
+    assert "quote_number_raw" in audit_mod.BATCH_JUDGE_SCHEMA["properties"]["items"]["items"]["required"]
+    assert "quote_number_raw" in audit_mod._JUDGE_INSTRUCTIONS
+
+    # 1. Truncating -15% -> 15% (both inside "-15%" quote and truncated "15%" quote) must NEVER verify
+    fig_pos15 = extract_figures("## 业绩\n\nFY2025 营收同比增长 15%。\n")[0]
+    cands_neg = [{"source_id": "E-NEG", "kind": "evidence", "text": "FY2025 营收变动 -15%。"}]
+    for bad_q in ("营收变动 -15%。", "15%"):
+        b_trunc, det_trunc = verify_llm_judge_verdict(
+            fig_pos15,
+            {"verdict": "supported", "matched_source_id": "E-NEG", "quote": bad_q, "quote_number_raw": "15%"},
+            cands_neg,
+        )
+        assert b_trunc == "uncertain", f"Truncating -15% to 15% ({bad_q!r}) must fail: {b_trunc}"
+        assert det_trunc["incomplete_reason"] == "verify_failed"
+
+    # Preserving explicit sign "-15%" keeps sign negative -> cannot verify positive +15%, confirms conflict
+    b_neg_sup, _ = verify_llm_judge_verdict(
+        fig_pos15,
+        {"verdict": "supported", "matched_source_id": "E-NEG", "quote": "FY2025 营收变动 -15%。", "quote_number_raw": "-15%"},
+        cands_neg,
+    )
+    assert b_neg_sup == "uncertain"
+    b_neg_con, _ = verify_llm_judge_verdict(
+        fig_pos15,
+        {"verdict": "contradicted", "matched_source_id": "E-NEG", "quote": "FY2025 营收变动 -15%。", "quote_number_raw": "-15%"},
+        cands_neg,
+    )
+    assert b_neg_con == "contradicted"
+
+    # 2. Truncating 1100 亿元 -> 100 亿元, 1,100 亿元 -> 100 亿元, 12.34 亿元 -> 12 / 34 must NEVER verify
+    fig_100 = extract_figures("## 业绩\n\nFY2025 营收 100 亿元。\n")[0]
+    for src_txt, q_txt in (
+        ("FY2025 营收 1100 亿元。", "FY2025 营收 1100 亿元。"),
+        ("FY2025 营收 1100 亿元。", "100 亿元"),
+        ("FY2025 营收 1,100 亿元。", "FY2025 营收 1,100 亿元。"),
+    ):
+        b_1100, _ = verify_llm_judge_verdict(
+            fig_100,
+            {"verdict": "supported", "matched_source_id": "E-BIG", "quote": q_txt, "quote_number_raw": "100 亿元"},
+            [{"source_id": "E-BIG", "kind": "evidence", "text": src_txt}],
+        )
+        assert b_1100 == "uncertain", f"Truncating {src_txt!r} -> '100 亿元' must fail"
+
+    fig_12 = extract_figures("## 业绩\n\nFY2025 利润 12 亿元。\n")[0]
+    b_dec, _ = verify_llm_judge_verdict(
+        fig_12,
+        {"verdict": "supported", "matched_source_id": "E-DEC", "quote": "FY2025 利润 12.34 亿元。", "quote_number_raw": "12"},
+        [{"source_id": "E-DEC", "kind": "evidence", "text": "FY2025 利润 12.34 亿元。"}],
+    )
+    assert b_dec == "uncertain"
+
+    # 3. Grok R4 High #1: missing/empty quote_number_raw on supported OR contradicted -> uncertain (never falls back to whole sentence)
+    cands_cross_per = [{"source_id": "E-CP", "kind": "evidence", "text": "FY2024 营收 100 亿元，FY2025 营收 300 亿元。"}]
+    cands_cross_ent = [{"source_id": "E-CE", "kind": "evidence", "text": "FY2025 京东营收 100 亿元，美团营收 300 亿元。"}]
+    for cands_pair, sid in ((cands_cross_per, "E-CP"), (cands_cross_ent, "E-CE")):
+        for v_kind in ("supported", "contradicted"):
+            b_empty, det_empty = verify_llm_judge_verdict(
+                fig_100,
+                {"verdict": v_kind, "matched_source_id": sid, "quote": cands_pair[0]["text"], "quote_number_raw": ""},
+                cands_pair,
+            )
+            assert b_empty == "uncertain", f"{v_kind} with empty quote_number_raw must be uncertain"
+            assert det_empty["incomplete_reason"] == "verify_failed"
+
+    # 4. Empty or unknown source_id NEVER falls back to arbitrary candidate (supported, contradicted, derived)
+    cands_real = [{"source_id": "E-REAL", "kind": "evidence", "text": "FY2025 营收 100 亿元，净利润 20 亿元。"}]
+    for bad_sid in ("", "E-UNKNOWN"):
+        b_sup, _ = verify_llm_judge_verdict(
+            fig_100,
+            {"verdict": "supported", "matched_source_id": bad_sid, "quote": "FY2025 营收 100 亿元", "quote_number_raw": "100 亿元"},
+            cands_real,
+        )
+        assert b_sup == "uncertain"
+        b_con, _ = verify_llm_judge_verdict(
+            fig_100,
+            {"verdict": "contradicted", "matched_source_id": bad_sid, "quote": "净利润 20 亿元", "quote_number_raw": "20 亿元"},
+            cands_real,
+        )
+        assert b_con == "uncertain"
+        fig_20p = extract_figures("## 盈利\n\nFY2025 净利率 20%。\n")[0]
+        b_der, _ = verify_llm_judge_verdict(
+            fig_20p,
+            {
+                "verdict": "derived",
+                "formula": "ratio",
+                "operands": [
+                    {"source_id": bad_sid, "quote": "净利润 20 亿元", "quote_number_raw": "20 亿元"},
+                    {"source_id": "E-REAL", "quote": "FY2025 营收 100 亿元", "quote_number_raw": "100 亿元"},
+                ],
+            },
+            cands_real,
+        )
+        assert b_der == "uncertain"
+
+    # 5. Codex R4 High #1: Excel candidate row header "12%" must NEVER verify draft "12%" when cell value is 10%
+    fig_12p = extract_figures("## 盈利\n\nFY2025 毛利率 12%。\n")[0]
+    fig_10p = extract_figures("## 盈利\n\nFY2025 毛利率 10%。\n")[0]
+    excel_cands = [
+        {
+            "source_id": "model/dcf.xlsx#IS!B5",
+            "ref": "model:model/dcf.xlsx#IS!B5",
+            "kind": "model",
+            "text": "model:model/dcf.xlsx#IS!B5 | 行头: 目标毛利率 12% | 列头: FY2025 | 数值: 10% (raw 0.1)",
+            "cell_value": 0.10,
+            "cell_unit": "pct",
+            "stored_as_ratio": True,
+        }
+    ]
+    b_hdr, _ = verify_llm_judge_verdict(
+        fig_12p,
+        {
+            "verdict": "supported",
+            "matched_source_id": "model/dcf.xlsx#IS!B5",
+            "quote": "行头: 目标毛利率 12%",
+            "quote_number_raw": "12%",
+        },
+        excel_cands,
+    )
+    assert b_hdr == "uncertain", "Excel row header number 12% must NEVER verify draft when cell value is 10%"
+
+    b_cell_con, _ = verify_llm_judge_verdict(
+        fig_12p,
+        {
+            "verdict": "contradicted",
+            "matched_source_id": "model/dcf.xlsx#IS!B5",
+            "quote": "数值: 10% (raw 0.1)",
+            "quote_number_raw": "10%",
+        },
+        excel_cands,
+    )
+    assert b_cell_con == "contradicted"
+
+    b_cell_ok, _ = verify_llm_judge_verdict(
+        fig_10p,
+        {
+            "verdict": "supported",
+            "matched_source_id": "model/dcf.xlsx#IS!B5",
+            "quote": "数值: 10% (raw 0.1)",
+            "quote_number_raw": "10%",
+        },
+        excel_cands,
+    )
+    assert b_cell_ok == "verified"
+
+
+def test_r5_direction_applied_to_range_endpoints_opposite_sign_before_tol_and_no_default_same_sign() -> None:
+    """Codex R4 High #2 & Grok R4 High #2:
+    - direction applies to BOTH ends of a range (下降 15–20% vs 增长 15–20%, 下降 8–12% vs 增长 8–12%);
+    - opposite signs fail BEFORE tolerance (+0.02% vs -0.02%);
+    - missing model direction infers from explicit sign or words (下降/减少/净流出);
+    - undetermined directional figure returns uncertain (never defaults to same sign)."""
+    # 1. Range direction: 下降 15–20% vs 增长 15–20% (with AND without explicit model direction)
+    fig_dec_rng = extract_figures("## 业绩\n\nFY2025 营收同比下降 15–20%。\n")[0]
+    cands_inc_rng = [{"source_id": "E-RNG", "kind": "evidence", "text": "FY2025 营收同比增长 15–20%。"}]
+    for dir_kwargs in ({"direction": -1, "quote_direction": 1}, {}):
+        b_sup, _ = verify_llm_judge_verdict(
+            fig_dec_rng,
+            {"verdict": "supported", "matched_source_id": "E-RNG", "quote": "FY2025 营收同比增长 15–20%。", "quote_number_raw": "15–20%", **dir_kwargs},
+            cands_inc_rng,
+        )
+        assert b_sup == "uncertain", f"Opposite-direction range must NEVER verify ({dir_kwargs})"
+        b_con, _ = verify_llm_judge_verdict(
+            fig_dec_rng,
+            {"verdict": "contradicted", "matched_source_id": "E-RNG", "quote": "FY2025 营收同比增长 15–20%。", "quote_number_raw": "15–20%", **dir_kwargs},
+            cands_inc_rng,
+        )
+        assert b_con == "contradicted", f"Opposite-direction range must confirm conflict ({dir_kwargs})"
+
+    # Grok R4 High #2: 下降 8–12% vs 增长 8–12%
+    fig_8_12 = extract_figures("## 业绩\n\nFY2025 营收下降 8–12%。\n")[0]
+    b_8_12, _ = verify_llm_judge_verdict(
+        fig_8_12,
+        {"verdict": "supported", "matched_source_id": "E-812", "quote": "FY2025 营收增长 8–12%。", "quote_number_raw": "8–12%", "direction": -1, "quote_direction": 1},
+        [{"source_id": "E-812", "kind": "evidence", "text": "FY2025 营收增长 8–12%。"}],
+    )
+    assert b_8_12 == "uncertain"
+
+    # Same-direction negative range verifies cleanly
+    b_same_neg_rng, _ = verify_llm_judge_verdict(
+        fig_dec_rng,
+        {"verdict": "supported", "matched_source_id": "E-DEC-RNG", "quote": "FY2025 营收同比下降 15–20%。", "quote_number_raw": "15–20%"},
+        [{"source_id": "E-DEC-RNG", "kind": "evidence", "text": "FY2025 营收同比下降 15–20%。"}],
+    )
+    assert b_same_neg_rng == "verified"
+
+    # 2. +0.02% vs -0.02% rejected BEFORE tolerance
+    fig_pos_small = extract_figures("## 利润率\n\nFY2025 利润率变动 +0.02%。\n")[0]
+    ok_tol, _, _ = values_within_tolerance(fig_pos_small, -0.02, "pct")
+    assert ok_tol is False
+    cands_neg_small = [{"source_id": "E-SM", "kind": "evidence", "text": "FY2025 利润率变动 -0.02%。"}]
+    assert verify_llm_judge_verdict(
+        fig_pos_small,
+        {"verdict": "supported", "matched_source_id": "E-SM", "quote": "FY2025 利润率变动 -0.02%。", "quote_number_raw": "-0.02%"},
+        cands_neg_small,
+    )[0] == "uncertain"
+    assert verify_llm_judge_verdict(
+        fig_pos_small,
+        {"verdict": "contradicted", "matched_source_id": "E-SM", "quote": "FY2025 利润率变动 -0.02%。", "quote_number_raw": "-0.02%"},
+        cands_neg_small,
+    )[0] == "contradicted"
+
+    # 3. Missing model direction: 同比下降 15% vs 同比增长 15% and 净流出 50 亿元 vs 净流入 50 亿元 NEVER verify
+    fig_dec15 = extract_figures("## 业绩\n\nFY2025 营收同比下降 15%。\n")[0]
+    assert verify_llm_judge_verdict(
+        fig_dec15,
+        {"verdict": "supported", "matched_source_id": "E-G15", "quote": "FY2025 营收同比增长 15%。", "quote_number_raw": "15%"},
+        [{"source_id": "E-G15", "kind": "evidence", "text": "FY2025 营收同比增长 15%。"}],
+    )[0] == "uncertain"
+
+    fig_outflow = extract_figures("## 现金流\n\nFY2025 经营现金流净流出 50 亿元。\n")[0]
+    assert verify_llm_judge_verdict(
+        fig_outflow,
+        {"verdict": "supported", "matched_source_id": "E-INF", "quote": "FY2025 经营现金流净流入 50 亿元。", "quote_number_raw": "50 亿元"},
+        [{"source_id": "E-INF", "kind": "evidence", "text": "FY2025 经营现金流净流入 50 亿元。"}],
+    )[0] == "uncertain"
+
+    # 4. Undetermined direction (同比 15% with no sign, no rise/fall word, and no model direction) -> uncertain (never defaults to same sign)
+    fig_ambig = extract_figures("## 业绩\n\nFY2025 营收同比 15%。\n")[0]
+    b_ambig, det_ambig = verify_llm_judge_verdict(
+        fig_ambig,
+        {"verdict": "supported", "matched_source_id": "E-AMB", "quote": "FY2025 营收同比 15%。", "quote_number_raw": "15%"},
+        [{"source_id": "E-AMB", "kind": "evidence", "text": "FY2025 营收同比 15%。"}],
+    )
+    assert b_ambig == "uncertain"
+    assert det_ambig["incomplete_reason"] == "verify_failed"
+
+    # 5. Same line with two identical "15%" gets distinct char_span and per-clause directions
+    same_line_figs = extract_figures("## 业绩\n\nFY2025 营收同比增长 15%，净利润同比下降 15%。\n")
+    assert len(same_line_figs) == 2
+    assert same_line_figs[0].location["char_start"] < same_line_figs[1].location["char_start"]
+    payload, _ = _build_judge_batch_payload([(0, same_line_figs[0], []), (1, same_line_figs[1], [])], section_title="业绩")
+    assert payload["figures"][0]["char_span"] != payload["figures"][1]["char_span"]
+    # Second "15%" (净利润同比下降 15%) must NOT verify against "+15%"
+    assert verify_llm_judge_verdict(
+        same_line_figs[1],
+        {"verdict": "supported", "matched_source_id": "E-POS", "quote": "FY2025 净利润 +15%。", "quote_number_raw": "+15%"},
+        [{"source_id": "E-POS", "kind": "evidence", "text": "FY2025 净利润 +15%。"}],
+    )[0] == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_r5_exempt_with_external_footnote_must_verify_and_catch_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R4 High #3 & Grok R4 High #3:
+    'WACC 10% [假设] [引用1]' citing an external source (12%) MUST NOT be silently exempted:
+    - exempt without quote/quote_number_raw -> uncertain (not exempt);
+    - exempt with quote pointing to 12% -> contradicted (same-dimension conflict);
+    - exempt with quote pointing to 10% -> exempt;
+    - uncited pure assumption -> still exempt."""
+    thesis_conflict = {"evidence": [{"id": "E-WACC", "fact": "财报附注披露折现率 WACC 为 12%。", "figures": []}]}
+    thesis_match = {"evidence": [{"id": "E-WACC", "fact": "财报附注披露折现率 WACC 为 10%。", "figures": []}]}
+    draft = "## 估值\n\nWACC 10% [假设] [引用1]。\n\n## 引用\n[引用1]: evidence:E-WACC\n"
+
+    # 1. Model returns exempt WITHOUT quote/quote_number_raw -> uncertain, NEVER exempt
+    async def _judge_bare_exempt(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        return AssistResult(
+            ok=True,
+            data={"items": [{"id": f["id"], "verdict": "exempt", "quote_number_raw": None, "explanation": "作者假设"} for f in payload["figures"]]},
+            model="m",
+        )
+
+    _make_stub_judge(monkeypatch, _judge_bare_exempt)
+    r_bare = await aaudit_draft(draft, thesis_doc=thesis_conflict, use_llm_judge=True, user_id="local-dev-user")
+    assert r_bare.exempt == 0
+    assert len(r_bare.uncertain) == 1
+
+    # 2. Model returns exempt WITH quote pointing to 12% -> contradicted (overrides exempt!)
+    async def _judge_exempt_with_12(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        return AssistResult(
+            ok=True,
+            data={
+                "items": [
+                    {
+                        "id": f["id"],
+                        "verdict": "exempt",
+                        "matched_source_id": "E-WACC",
+                        "quote": "财报附注披露折现率 WACC 为 12%。",
+                        "quote_number_raw": "12%",
+                        "explanation": "带假设标签",
+                    }
+                    for f in payload["figures"]
+                ]
+            },
+            model="m",
+        )
+
+    _make_stub_judge(monkeypatch, _judge_exempt_with_12)
+    r_con = await aaudit_draft(draft, thesis_doc=thesis_conflict, use_llm_judge=True, user_id="local-dev-user")
+    assert r_con.exempt == 0
+    assert len(r_con.contradicted) == 1
+    assert r_con.contradicted[0]["reason"] == "source_conflict"
+    assert r_con.passed is False
+
+    # 3. External source agrees (10%) and model cites it -> exempt passes
+    async def _judge_exempt_with_10(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        return AssistResult(
+            ok=True,
+            data={
+                "items": [
+                    {
+                        "id": f["id"],
+                        "verdict": "exempt",
+                        "matched_source_id": "E-WACC",
+                        "quote": "财报附注披露折现率 WACC 为 10%。",
+                        "quote_number_raw": "10%",
+                        "explanation": "与附注一致的作者假设",
+                    }
+                    for f in payload["figures"]
+                ]
+            },
+            model="m",
+        )
+
+    _make_stub_judge(monkeypatch, _judge_exempt_with_10)
+    r_ok = await aaudit_draft(draft, thesis_doc=thesis_match, use_llm_judge=True, user_id="local-dev-user")
+    assert r_ok.exempt == 1
+    assert r_ok.passed is True
+
+
+@pytest.mark.asyncio
+async def test_r5_recall_no_20_cap_and_dedup_by_snippet_not_source_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R4 High #4 & Grok R4 Medium #2:
+    1) >30 candidates are NOT truncated at 20 (all candidates recalled; batching slices by token budget);
+    2) Two figures recalling different snippets from the SAME long provenance source send BOTH snippets
+       in candidate_sources_pool (deduped by snippet, not by source_id), so neither becomes missing."""
+    # 1. 35 evidence records: uncited target beyond rank 20 is still recalled
+    fig_target = extract_figures("## 业绩\n\nFY2025 研发费用 42 亿元。\n")[0]
+    ev_many = [
+        {"id": f"E-PAD-{i:02d}", "period": "FY2025", "fact": f"FY2025 研发费用相关附注第 {i} 项为 {100 + i} 亿元。", "figures": []}
+        for i in range(34)
+    ]
+    ev_many.append({"id": "E-NEEDLE", "period": "FY2025", "fact": "补充披露：研发支出四十二亿（42 亿元）。", "figures": []})
+    cands_all = retrieve_candidate_sources(fig_target, thesis_doc={"evidence": ev_many})
+    assert len(cands_all) == 35
+    assert "E-NEEDLE" in [c["source_id"] for c in cands_all]
+
+    # 2. Same long source with two distant figures: BOTH snippets sent in batch pool & BOTH verify
+    filler = "无关财务附注说明文字。" * 250  # ~2500 chars separating the two figures
+    long_body = f"业绩摘要：FY2025 营业收入为 500 亿元。{filler}现金流附注：FY2025 自由现金流为 80 亿元。"
+    prov = {"P-LONG": {"body": long_body, "result_sha256": "sha-long"}}
+    draft = "## 财务\n\nFY2025 营业收入为 500 亿元。\nFY2025 自由现金流为 80 亿元。\n"
+
+    seen_pool_texts: list[str] = []
+
+    async def _judge_long(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        pool_entries = payload.get("candidate_sources_pool") or []
+        seen_pool_texts.extend(str(p.get("text") or "") for p in pool_entries)
+        items = []
+        for f in payload["figures"]:
+            if f["raw"] == "500 亿元":
+                assert any("500 亿元" in t for t in seen_pool_texts)
+                items.append({
+                    "id": f["id"], "verdict": "supported", "matched_source_id": "P-LONG",
+                    "quote": "FY2025 营业收入为 500 亿元。", "quote_number_raw": "500 亿元", "explanation": "ok",
+                })
+            else:
+                assert any("80 亿元" in t for t in seen_pool_texts), "Second snippet of long source was dropped!"
+                items.append({
+                    "id": f["id"], "verdict": "supported", "matched_source_id": "P-LONG",
+                    "quote": "FY2025 自由现金流为 80 亿元。", "quote_number_raw": "80 亿元", "explanation": "ok",
+                })
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    _make_stub_judge(monkeypatch, _judge_long)
+    res = await aaudit_draft(draft, provenance_records=prov, use_llm_judge=True, user_id="local-dev-user")
+    assert len(seen_pool_texts) == 2, f"Expected both snippets of P-LONG in pool, got {len(seen_pool_texts)}"
+    assert res.matched == 2
+    assert len(res.unverified) == 0
+
+
+@pytest.mark.asyncio
+async def test_r5_paragraph_cache_includes_all_section_cues_and_standalone_year_cue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R4 High #5 & Grok R4 Medium #1:
+    1) Standalone year cue '2024年。' -> '2025年。' invalidates downstream paragraph cache;
+    2) Section's first cue sentence '以下数字均为 FY2025。' is NEVER dropped after >4 intervening cue sentences."""
+    thesis_doc = {"evidence": [{"id": "E-Y", "fact": "FY2025 营收 100 亿元；FY2024 营收 80 亿元。", "figures": []}]}
+
+    # 1. Standalone year cue: "2024年。" -> "2025年。"
+    draft_2024 = "## 业绩\n\n2024年。\n\n当期营收 100 亿元 [引用1]。\n\n## 引用\n[引用1]: evidence:E-Y\n"
+    draft_2025 = "## 业绩\n\n2025年。\n\n当期营收 100 亿元 [引用1]。\n\n## 引用\n[引用1]: evidence:E-Y\n"
+
+    seen_ctx: list[str] = []
+
+    async def _judge_y(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        for f in payload["figures"]:
+            ctx = str(f.get("context_prefix") or "")
+            seen_ctx.append(ctx)
+            if "2024" in ctx:
+                items.append({
+                    "id": f["id"], "verdict": "contradicted", "matched_source_id": "E-Y",
+                    "quote": "FY2024 营收 80 亿元", "quote_number_raw": "80 亿元", "explanation": "2024 冲突",
+                })
+            else:
+                items.append({
+                    "id": f["id"], "verdict": "supported", "matched_source_id": "E-Y",
+                    "quote": "FY2025 营收 100 亿元", "quote_number_raw": "100 亿元", "explanation": "2025 匹配",
+                })
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    _make_stub_judge(monkeypatch, _judge_y)
+    r_24 = await aaudit_draft(draft_2024, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
+    assert len(r_24.contradicted) == 1
+    r_25 = await aaudit_draft(
+        draft_2025, thesis_doc=thesis_doc, use_llm_judge=True, previous_paragraph_cache=r_24.paragraph_cache, user_id="local-dev-user"
+    )
+    assert len(seen_ctx) == 2, "Standalone year cue change must invalidate downstream paragraph cache"
+    assert "2024年" in seen_ctx[0] and "2025年" in seen_ctx[1]
+    assert r_25.matched == 1
+
+    # 2. Grok R4 Medium #1: first cue sentence followed by 5 intervening period/currency cue sentences
+    intervening = "\n\n".join(
+        [
+            "本表货币单位为人民币。",
+            "参考口径为 Non-GAAP 经调整口径。",
+            "历史基准期涵盖 FY2022。",
+            "对比期包含 FY2023 通用会计准则。",
+            "港币汇率按期末人民币口径折算。",
+        ]
+    )
+    draft_long_25 = f"## 财务概览\n\n以下数字均为 FY2025。\n\n{intervening}\n\n当期营收 100 亿元 [引用1]。\n\n## 引用\n[引用1]: evidence:E-Y\n"
+    draft_long_24 = f"## 财务概览\n\n以下数字均为 FY2024。\n\n{intervening}\n\n当期营收 100 亿元 [引用1]。\n\n## 引用\n[引用1]: evidence:E-Y\n"
+
+    seen_ctx.clear()
+    r_l1 = await aaudit_draft(draft_long_25, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
+    assert r_l1.matched == 1
+    r_l2 = await aaudit_draft(
+        draft_long_24, thesis_doc=thesis_doc, use_llm_judge=True, previous_paragraph_cache=r_l1.paragraph_cache, user_id="local-dev-user"
+    )
+    assert len(seen_ctx) == 2, "Changing the first section cue after >4 intervening cues must invalidate cache"
+    assert "以下数字均为 FY2024。" in seen_ctx[1]
+    assert len(r_l2.contradicted) == 1
+
+
+@pytest.mark.asyncio
+async def test_r5_wrong_id_not_bound_and_bad_response_opted_out_of_journal_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R4 High #6:
+    1) Single-figure batch returning a wrong item ID is NOT bound to the sole figure (becomes missing_item);
+    2) Missing item / wrong ID / verify_failed calls mark_journal_response_non_replayable so upstream
+       dalton_llm_journal refuses to replay it (is_journal_response_replayable returns False);
+    3) If a replayed journal response fails verification, it marks non-replayable and retries once."""
+    from src.dalton.database.llm_journal import is_journal_response_replayable, mark_journal_response_non_replayable
+
+    # Upstream journal replay predicate rejects replayable=False while preserving row
+    assert is_journal_response_replayable({"kind": "json", "data": {"items": []}}) is True
+    assert is_journal_response_replayable({"kind": "json", "data": {"items": []}, "replayable": False}) is False
+
+    figs = extract_figures("## 业绩\n\nFY2025 营收 100 亿元。\n")
+    assert len(figs) == 1
+    cands = [{"source_id": "E-1", "kind": "evidence", "text": "FY2025 营收 100 亿元。"}]
+    batch_items = [(0, figs[0], cands)]
+
+    marked_invocations: list[tuple[str, str]] = []
+
+    async def _fake_mark(invocation_id: str, *, reason: str = "", conn: Any = None) -> bool:
+        marked_invocations.append((invocation_id, reason))
+        return True
+
+    monkeypatch.setattr(
+        audit_mod,
+        "mark_journal_response_non_replayable",
+        create_autospec(mark_journal_response_non_replayable, side_effect=_fake_mark),
+    )
+
+    # 1. Wrong ID in single-figure batch -> NOT bound -> missing_item + journal marked non-replayable
+    async def _judge_wrong_id(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        return AssistResult(
+            ok=True,
+            data={
+                "items": [
+                    {
+                        "id": "WRONG-999",
+                        "verdict": "supported",
+                        "matched_source_id": "E-1",
+                        "quote": "FY2025 营收 100 亿元。",
+                        "quote_number_raw": "100 亿元",
+                        "explanation": "wrong id",
+                    }
+                ]
+            },
+            model="m",
+            invocation_id="inv-wrong-id",
+        )
+
+    _make_stub_judge(monkeypatch, _judge_wrong_id)
+    res_wrong = await audit_mod.judge_figures_batch_with_llm(batch_items, section_title="业绩", user_id="local-dev-user")
+    assert res_wrong[0][0] == "uncertain"
+    assert res_wrong[0][1]["incomplete_reason"] == "missing_item"
+    assert marked_invocations == [("inv-wrong-id", "missing_item")]
+
+    # 2. Replayed response that fails mechanical verification -> marks non-replayable and retries once with fresh call
+    marked_invocations.clear()
+    call_count = 0
+
+    async def _judge_replayed_bad_then_good(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return AssistResult(
+                ok=True,
+                data={
+                    "items": [
+                        {
+                            "id": "J-001",
+                            "verdict": "supported",
+                            "matched_source_id": "E-1",
+                            "quote": "编造引文 999 亿元",
+                            "quote_number_raw": "999 亿元",
+                            "explanation": "stale bad replay",
+                        }
+                    ]
+                },
+                model="m",
+                replayed=True,
+                cached=True,
+                invocation_id="inv-stale-bad",
+            )
+        return AssistResult(
+            ok=True,
+            data={
+                "items": [
+                    {
+                        "id": "J-001",
+                        "verdict": "supported",
+                        "matched_source_id": "E-1",
+                        "quote": "FY2025 营收 100 亿元。",
+                        "quote_number_raw": "100 亿元",
+                        "explanation": "fresh ok",
+                    }
+                ]
+            },
+            model="m",
+            replayed=False,
+            invocation_id="inv-fresh-ok",
+        )
+
+    _make_stub_judge(monkeypatch, _judge_replayed_bad_then_good)
+    res_retry = await audit_mod.judge_figures_batch_with_llm(batch_items, section_title="业绩", user_id="local-dev-user")
+    assert call_count == 2
+    assert marked_invocations == [("inv-stale-bad", "verify_failed")]
+    assert res_retry[0][0] == "verified"
+
+    # 3. mark_journal_response_non_replayable updates response.replayable=false on state='done' without altering billing
+    executed_sql: list[tuple[str, Any]] = []
+
+    class _CurProto:
+        rowcount: int = 1
+        async def __aenter__(self) -> "_CurProto": ...
+        async def __aexit__(self, *args: Any) -> None: ...
+        async def execute(self, sql: str, params: Any = None) -> None: ...
+
+    class _ConnProto:
+        def cursor(self) -> _CurProto: ...
+
+    cur_mock = create_autospec(_CurProto, instance=True)
+    cur_mock.rowcount = 1
+    cur_mock.__aenter__.return_value = cur_mock
+    cur_mock.execute.side_effect = lambda sql, params=None: executed_sql.append((sql, params))
+    conn_mock = create_autospec(_ConnProto, instance=True)
+    conn_mock.cursor.return_value = cur_mock
+
+    ok_marked = await mark_journal_response_non_replayable("inv-123", reason="verify_failed", conn=conn_mock)
+    assert ok_marked is True
+    assert len(executed_sql) == 1
+    sql_txt, sql_params = executed_sql[0]
+    assert "'replayable', false" in sql_txt
+    assert "state = 'done'" in sql_txt
+    assert "cash_usd" not in sql_txt and "usage" not in sql_txt
+    assert sql_params == ("verify_failed", "inv-123")

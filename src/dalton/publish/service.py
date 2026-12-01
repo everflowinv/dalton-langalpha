@@ -30,6 +30,7 @@ from src.dalton.knowledge.render import render_published_index_md
 from src.dalton.knowledge.service import apply_update
 from src.dalton.publish.audit import (
     AuditBuildTimeout,
+    AuditResult,
     _is_timeout_uncertain_item,
     aaudit_draft,
     resolve_audit_config_fingerprint,
@@ -1958,23 +1959,54 @@ async def _run_publish_state_machine(
                     require_paragraph_cache_hmac=True,
                     deadline=audit_deadline,
                 )
-            except AuditBuildTimeout as e:
-                # A5 review: the request is already 'auditing'; without this
-                # settle the row would sit there forever. Same transition the
-                # not-passed audit takes, with the failure wording saved.
-                logger.error(
-                    "Audit build timed out for request %s: %s", req_id, e
+            except Exception as e:
+                # Design §7.3: audit execution failures (timeout / call error) degrade
+                # to "uncertain" and travel with the approval card to PM rather than
+                # being rejected as "unverified" (来源里没有).
+                err_msg = str(e).strip() or type(e).__name__
+                is_timeout = isinstance(
+                    e, (AuditBuildTimeout, HeavyComputeTimeout, TimeoutError)
+                ) or any(tok in err_msg.lower() for tok in ("超时", "timeout", "timed out", "deadline"))
+                inc_reason = "timeout" if is_timeout else "llm_error"
+                logger.warning(
+                    "Audit execution failed for request %s (%s); degrading to uncertain for PM: %s",
+                    req_id,
+                    inc_reason,
+                    err_msg,
                 )
-                await db_publications.transition(
-                    req_id, ("auditing",), "audit_failed", error=str(e)
-                )
-                return {
-                    "ok": False,
-                    "status": "audit_failed",
-                    "reused": False,
-                    "message": str(e),
+                unc_item = {
+                    "id": "AUDIT-ERR",
+                    "raw": "整稿核验未完成",
+                    "line": 0,
+                    "section": "",
+                    "metric": "",
+                    "period": "",
+                    "sentence": "",
+                    "reason": "uncertain",
+                    "hint": f"审计执行失败（{err_msg}）— 无法判断，交由 PM 决定",
+                    "candidates": [],
+                    "incomplete_reason": inc_reason,
                 }
-            audit.unrecalculated_model_warnings = unrecalc_warnings
+                audit = AuditResult(
+                    draft_sha256=hashlib.sha256(draft_text.encode("utf-8")).hexdigest(),
+                    figures=1,
+                    matched=0,
+                    exempt=0,
+                    unmatched=[],
+                    matches=[],
+                    contradicted=[],
+                    unverified=[],
+                    uncertain=[unc_item],
+                    incidental=[],
+                    outcomes=[],
+                    labeling_incomplete=True,
+                    labeling={
+                        "failed_batches": 1,
+                        "failed_batch_details": [err_msg],
+                        **({"timed_out_unjudged": 1} if is_timeout else {}),
+                    },
+                )
+            audit.unrecalculated_model_warnings = list(unrecalc_warnings or [])
             await backend.awrite_text(
                 audit_path, await asyncio.to_thread(render_audit_md, audit, draft_path=draft_path)
             )
@@ -1986,7 +2018,7 @@ async def _run_publish_state_machine(
                     para_cache_path, serialize_paragraph_cache(audit.paragraph_cache)
                 )
         else:
-            audit.unrecalculated_model_warnings = unrecalc_warnings
+            audit.unrecalculated_model_warnings = list(unrecalc_warnings or [])
             if unrecalc_warnings and any(
                 w not in (existing_audit_md or "") for w in unrecalc_warnings
             ):

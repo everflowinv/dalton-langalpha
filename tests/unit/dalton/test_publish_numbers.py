@@ -284,8 +284,22 @@ async def test_g31_llm_judge_reverification_and_uncertain_bucket_does_not_block(
     )
     assert bucket_2 == "uncertain"
 
-    # 3. Verbatim quote containing "$51.2B" and verbatim quote_metric_raw "ad revenue" -> verified!
+    # 3. Verbatim quote containing "$51.2B", quote_number_raw "$51.2B", and verbatim quote_metric_raw "ad revenue" -> verified!
     bucket_3, _ = verify_llm_judge_verdict(
+        fig,
+        {
+            "verdict": "supported",
+            "source_id": "evidence:E0001",
+            "quote_metric_raw": "ad revenue",
+            "quote": "ad revenue was $51.2B",
+            "quote_number_raw": "$51.2B",
+        },
+        cand,
+    )
+    assert bucket_3 == "verified"
+
+    # 3b. Missing quote_number_raw -> downgraded to uncertain
+    bucket_3b, _ = verify_llm_judge_verdict(
         fig,
         {
             "verdict": "supported",
@@ -295,7 +309,7 @@ async def test_g31_llm_judge_reverification_and_uncertain_bucket_does_not_block(
         },
         cand,
     )
-    assert bucket_3 == "verified"
+    assert bucket_3b == "uncertain"
 
     # 4. Contradicted verdict where quote is missing or unanchored -> downgraded to "uncertain"
     bucket_4a, _ = verify_llm_judge_verdict(
@@ -344,6 +358,7 @@ async def test_g31_llm_judge_reverification_and_uncertain_bucket_does_not_block(
             "source_id": "evidence:E0001",
             "quote_metric_raw": "ad revenue",
             "quote": "ad revenue was $51.2B",
+            "quote_number_raw": "$51.2B",
         },
         cand,
     )

@@ -915,7 +915,7 @@ def extract_figures(markdown_text: str) -> list[ExtractedFigure]:
                             raw=raw_tok, val=val, decimals=dec, unit=unit, scale=scale, currency=cur,
                             metric=_clean_metric_header(hdr_cell[s_st:s_en]), period=eff_p,
                             fn_list=_find_footnotes_for_span(hdr_cell, raw_end, start_pos=nm.start()),
-                            loc={"line": line_no, "table": True, "row": "", "col": _ANY_FOOTNOTE_REF_RE.sub("", hdr_cell).strip(" *"), "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": p_exp},
+                            loc={"line": line_no, "table": True, "row": "", "col": _ANY_FOOTNOTE_REF_RE.sub("", hdr_cell).strip(" *"), "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": p_exp, "char_start": nm.start(), "char_end": raw_end},
                             has_exp=has_exp,
                         )
                 i += 2
@@ -972,7 +972,7 @@ def extract_figures(markdown_text: str) -> list[ExtractedFigure]:
                             raw=raw_tok, val=val, decimals=dec, unit=unit, scale=scale, currency=cur,
                             metric=metric, period=eff_p,
                             fn_list=_find_footnotes_for_span(cell_text, raw_end, start_pos=sp_st) or row_fns or col_fns or table_shared_fns,
-                            loc={"line": line_no, "table": True, "row": eff_row_hdr, "col": col_header, "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": eff_p_exp},
+                            loc={"line": line_no, "table": True, "row": eff_row_hdr, "col": col_header, "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": eff_p_exp, "char_start": sp_st, "char_end": raw_end},
                             range_lo=r_lo, range_hi=r_hi, has_exp=has_exp,
                         )
                 i += 1
@@ -1009,11 +1009,12 @@ def extract_figures(markdown_text: str) -> list[ExtractedFigure]:
             if _is_bare_standalone_year(num_str, dec_str, cur_t, scale_t, unit_t, has_exp, nm2 is not None, cur, unit, scale):
                 continue
             eff_p, p_exp = _resolve_period_for_number_span(scan_line, line_periods, num_start=sp_st, num_end=sp_en, sent_start=s_st, sent_end=s_en, fallback_period=sec_period)
+            lead_ws = len(raw_line) - len(raw_line.lstrip())
             _emit_fig(
                 raw=raw_tok, val=val, decimals=dec, unit=unit, scale=scale, currency=cur,
                 metric="", period=eff_p,
                 fn_list=_find_footnotes_for_span(raw_line, raw_end, start_pos=sp_st),
-                loc={"line": line_no, "table": False, "row": None, "col": None, "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": p_exp},
+                loc={"line": line_no, "table": False, "row": None, "col": None, "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": p_exp, "char_start": max(0, sp_st - lead_ws), "char_end": max(0, raw_end - lead_ws)},
                 range_lo=r_lo, range_hi=r_hi, has_exp=has_exp,
                 exempt=is_bq, exempt_reason="blockquote_quote" if is_bq else None,
             )
@@ -1021,8 +1022,11 @@ def extract_figures(markdown_text: str) -> list[ExtractedFigure]:
     return figures
 
 
+_YEAR_CUE_RE = re.compile(r"(?:(?:19|20)\d{2}\s*年|(?<![\d.])(?:19|20)\d{2}(?![\d.]))")
+
+
 def _extract_context_cue_sentences(text: str) -> list[str]:
-    """Extract sentences declaring period, currency, or accounting-basis context from a paragraph."""
+    """Extract sentences declaring period, year, currency, or accounting-basis context from a paragraph."""
     cues: list[str] = []
     for raw_line in (text or "").splitlines():
         s = raw_line.strip()
@@ -1030,7 +1034,12 @@ def _extract_context_cue_sentences(text: str) -> list[str]:
             continue
         for part in re.split(r"(?<=[。！？!?；;])", s):
             sent = part.strip()
-            if sent and (_PERIOD_TOKEN_RE.search(sent) or _LTM_EXPR_RE.search(sent) or _CONTEXT_CUE_RE.search(sent)):
+            if sent and (
+                _PERIOD_TOKEN_RE.search(sent)
+                or _LTM_EXPR_RE.search(sent)
+                or _CONTEXT_CUE_RE.search(sent)
+                or _YEAR_CUE_RE.search(sent)
+            ):
                 if sent not in cues:
                     cues.append(sent)
     return cues
@@ -1082,7 +1091,7 @@ def compute_paragraph_blocks(markdown_text: str) -> tuple[list[ParagraphBlock], 
             else:
                 fn_map[fid] = "__DUP__" if raw_e == _DUPLICATE_CITATION_TARGET else "__MISSING__"
         sec_chain = " > ".join(h for _, h in heading_stack) or sec_title
-        ctx_prefix = "\n".join(p for p in ([sec_chain] if sec_chain else []) + [c for _, c in section_cues[-4:]] if p)
+        ctx_prefix = "\n".join(p for p in ([sec_chain] if sec_chain else []) + [c for _, c in section_cues] if p)
         h = hashlib.sha256(json.dumps({
             "section": sec_title, "section_chain": sec_chain, "section_period": sec_period,
             "context_prefix": ctx_prefix, "header": hdr, "text": text, "footnotes": fn_map,

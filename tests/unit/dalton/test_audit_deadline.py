@@ -31,7 +31,6 @@ def _install_simple_facts_judge(monkeypatch: pytest.MonkeyPatch) -> Any:
             cids = f.get("candidate_source_ids") or []
             matched_item = None
             raw_v = str(f.get("raw") or "")
-            num_tok = raw_v.split()[0].lstrip("$¥")
             for cid in cids:
                 src = pool.get(cid)
                 if not src:
@@ -40,8 +39,11 @@ def _install_simple_facts_judge(monkeypatch: pytest.MonkeyPatch) -> Any:
                 if raw_v and raw_v in txt:
                     matched_item = (cid, txt, raw_v)
                     break
-                if num_tok and num_tok in txt:
-                    matched_item = (cid, txt, num_tok)
+                for sf in extract_figures(txt):
+                    if sf.raw in txt and abs(sf.value - float(f.get("value") or 0.0)) <= 1e-6:
+                        matched_item = (cid, txt, sf.raw)
+                        break
+                if matched_item:
                     break
             if matched_item:
                 cid, txt, qraw = matched_item

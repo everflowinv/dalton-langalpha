@@ -276,17 +276,19 @@ def values_within_tolerance(
                 lo_b, hi_b = sorted((_to_base(float(fig_lo), fig.unit, fig.scale, fig.currency)[0], _to_base(float(fig_hi), fig.unit, fig.scale, fig.currency)[0]))
                 rm = 100.0 if is_pct_ratio else 1.0
                 s_lo_b, s_hi_b = sorted((_to_base(src_range[0] * rm, eff_u, eff_s, eff_c)[0], _to_base(src_range[1] * rm, eff_u, eff_s, eff_c)[0]))
+                if (lo_b * s_lo_b < 0) or (hi_b * s_hi_b < 0):
+                    return False, False, abs(fig_base - src_base)
                 if abs(lo_b - s_lo_b) <= tol_base * 1.0001 and abs(hi_b - s_hi_b) <= tol_base * 1.0001:
                     return True, False, 0.0
             return False, False, abs(fig_base - src_base)
         if src_range is not None:
             return False, False, abs(fig_base - src_base)
+        if fig_base * src_base < 0:
+            return False, False, abs(fig_base - src_base)
         if abs(fig_base - src_base) <= tol_base * 1.0001:
             return True, False, 0.0
         return False, False, abs(fig_base - src_base)
 
-    if fig.raw in ("翻倍", "翻一番") and src_dim == "pct" and abs(eff_v - 100.0) <= 0.5:
-        return True, False, 0.0
     if abs(fig.value - eff_v) <= max(0.05, ulp_half) * 1.0001:
         return False, True, abs(fig_base - src_base)
     return False, False, abs(fig_base - src_base)
@@ -950,8 +952,11 @@ def _extract_hit_window(body: str, fig: ExtractedFigure, *, window: int = 1000, 
     if not body or len(body) <= window:
         return body
     hit_span: tuple[int, int] | None = None
-    if fig.raw and (idx := body.find(fig.raw)) >= 0:
-        hit_span = (idx, idx + len(fig.raw))
+    if fig.raw:
+        if (wm := re.search(rf"(?<![0-9.+\-−]){re.escape(fig.raw)}(?![0-9.+\-−])", body)) is not None:
+            hit_span = (wm.start(), wm.end())
+        elif (idx := body.find(fig.raw)) >= 0:
+            hit_span = (idx, idx + len(fig.raw))
     if hit_span is None:
         sfs = source_cache.figures(body) if source_cache is not None else extract_figures(body)
         line_starts, offset = [], 0
@@ -1044,7 +1049,7 @@ def retrieve_candidate_sources(
     thesis_doc: dict[str, Any] | None = None, models_doc: dict[str, Any] | None = None,
     model_cells: dict[str, dict[str, Any]] | None = None, provenance_records: dict[str, dict[str, Any]] | None = None,
     facts_ledger: dict[str, dict[str, Any]] | None = None, metric_aliases: dict[str, list[str]] | None = None,
-    limit: int = 20, source_cache: SourceParseCache | None = None,
+    limit: int | None = None, source_cache: SourceParseCache | None = None,
     evidence_ref_bodies: dict[str, str] | None = None, draft_path: str = "",
 ) -> list[dict[str, Any]]:
     """Wide-recall candidate source snippets for model-first judging (explicit citation first, value equality last)."""
@@ -1111,7 +1116,7 @@ def retrieve_candidate_sources(
         if ref_snip:
             combined = f"{combined} | Ref({ref_path}): {ref_snip}".strip(" |")
         if combined:
-            _add(fn_hit, combined, per_hit, val_hit, raw_hit, {"source_id": eid, "ref": f"evidence:{eid}", "kind": "evidence", "source_identity": str((ev.get("source") or {}).get("identity") or ""), "text": combined})
+            _add(fn_hit, combined, per_hit, val_hit, raw_hit, {"source_id": eid, "ref": f"evidence:{eid}", "kind": "evidence", "source_identity": str((ev.get("source") or {}).get("identity") or ""), "text": combined, "is_cited": bool(fn_hit)})
 
     # 1b. thesis.json market_view.figures[]
     if mv_figs := (((thesis_doc or {}).get("market_view") or {}).get("figures") or []):
@@ -1129,7 +1134,7 @@ def retrieve_candidate_sources(
             mv_lines.append(f"{mvf.get('metric') or ''} ({mvf.get('period') or ''}): {mvf.get('value')} {mvf.get('unit') or ''}")
         if mv_lines:
             mv_text = "Market consensus figures: " + "; ".join(mv_lines)
-            _add(0, mv_text, per_hit, val_hit, 0, {"source_id": "thesis:market_view", "ref": "thesis:market_view", "kind": "prov", "text": mv_text})
+            _add(0, mv_text, per_hit, val_hit, 0, {"source_id": "thesis:market_view", "ref": "thesis:market_view", "kind": "prov", "text": mv_text, "is_cited": False})
 
     # 2. models.json + model_cells
     seen_models: set[str] = set()
@@ -1155,7 +1160,7 @@ def retrieve_candidate_sources(
             "source_id": norm_spec, "ref": f"model:{norm_spec}", "kind": "model", "text": c_text,
             "cell_value": float(c_info["value"]), "cell_unit": "pct" if s_ratio else cu,
             "cell_currency": None if s_ratio else c_cur, "stored_as_ratio": s_ratio,
-            "source_sha256": str(c_info.get("sha256") or ""),
+            "source_sha256": str(c_info.get("sha256") or ""), "is_cited": bool(fn_hit),
         })
 
     # 3. provenance_records
@@ -1167,8 +1172,9 @@ def retrieve_candidate_sources(
             continue
         val_hit, per_hit = _text_vp(body)
         p_text = _extract_hit_window(body, fig, window=1000, source_cache=cache)
-        _add(int(f"prov:{pid}" in fn_targets), p_text, per_hit, val_hit, int(bool(fig.raw and fig.raw in body)), {
-            "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": p_text, "source_sha256": str(prec.get("result_sha256") or ""),
+        fn_hit = int(f"prov:{pid}" in fn_targets)
+        _add(fn_hit, p_text, per_hit, val_hit, int(bool(fig.raw and fig.raw in body)), {
+            "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": p_text, "source_sha256": str(prec.get("result_sha256") or ""), "is_cited": bool(fn_hit),
         })
 
     # 4. facts_ledger
@@ -1186,12 +1192,12 @@ def retrieve_candidate_sources(
             except (TypeError, ValueError):
                 pass
         f_text = f"{frow.get('metric') or ''} ({fp}): {frow.get('value')} {frow.get('unit') or ''} (ref={frow.get('ref') or ''})"
-        _add(fn_hit, f_text, int(bool(fig_p and fp == fig_p)), val_hit, 0, {"source_id": fid, "ref": f"f:{fid}", "kind": "facts", "text": f_text})
+        _add(fn_hit, f_text, int(bool(fig_p and fp == fig_p)), val_hit, 0, {"source_id": fid, "ref": f"f:{fid}", "kind": "facts", "text": f_text, "is_cited": bool(fn_hit)})
 
     all_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    if len(all_entries) <= 30:
+    if limit is None:
         return [item[2] for item in all_entries]
-    cap = max(limit, 20)
+    cap = max(1, int(limit))
     selected = [item[2] for item in all_entries[:cap]]
     selected_ids = {str(s.get("source_id") or "") for s in selected}
     for key, _, entry in all_entries[cap:]:
