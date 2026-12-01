@@ -566,7 +566,7 @@ async def _user_can_manage_or_view_group_chat(
     return bool(row and row.get("has_inbound"))
 
 
-_TOPIC_SCOPE_ROOT_RE = re.compile(r":topic:([^:]+)$")
+_TOPIC_SCOPE_ROOT_RE = re.compile(r":topic:((?:ctx:)?[^:]+)$")
 _THREAD_SCOPE_ID_RE = re.compile(r":thread:([^:]+)$")
 
 
@@ -18304,6 +18304,9 @@ async def _recover_channel_state_once(
                         (enabled_platforms,),
                     )
 
+                if "discord" in enabled_platforms:
+                    await _reconcile_context_menu_inbound_on_startup_in_tx(cur)
+
                 # 7a-2: Lock active thread_watches (SKIP LOCKED, verifying Weixin 3a lock set)
                 if weixin_on:
                     if locked_aids:
@@ -18381,9 +18384,6 @@ async def _recover_channel_state_once(
                 # 7a-1b / 7a-2b / 7a-3: Fetch inbound_events, thread_watches, and lock
                 # background_runs (ORDER BY thread_id, run_id ASC FOR UPDATE SKIP LOCKED)
                 # STRICTLY BEFORE locking & mutating dalton_channel_deliveries (7a-4)!
-                if "discord" in enabled_platforms:
-                    await _reconcile_context_menu_inbound_on_startup_in_tx(cur)
-
                 enc_key: str | None = None
                 if weixin_on:
                     try:
@@ -19809,16 +19809,22 @@ async def _reconcile_ctx_inbound_replay_in_tx(
 
     await cur.execute(
         """
-        UPDATE dalton_channel_inbound_events
+        UPDATE dalton_channel_inbound_events ie
         SET status = 'failed',
             fallback_pending = FALSE,
-            raw_payload = COALESCE(raw_payload, '{}'::jsonb) || %s::jsonb,
+            raw_payload = COALESCE(ie.raw_payload, '{}'::jsonb) || %s::jsonb,
             updated_at = NOW()
-        WHERE platform = 'discord'
-          AND message_id = %s
-          AND status = 'pending'
-          AND run_id IS NULL
-          AND created_at <= NOW() - INTERVAL '30 minutes'
+        WHERE ie.platform = 'discord'
+          AND ie.message_id = %s
+          AND ie.status = 'pending'
+          AND ie.run_id IS NULL
+          AND ie.created_at <= NOW() - INTERVAL '30 minutes'
+          AND NOT EXISTS (
+              SELECT 1
+              FROM conversation_responses cr
+              WHERE ie.request_key IS NOT NULL
+                AND cr.request_key = ie.request_key
+          )
         RETURNING *
         """,
         (
@@ -19833,17 +19839,33 @@ async def _reconcile_ctx_inbound_replay_in_tx(
 
 
 async def _reconcile_context_menu_inbound_on_startup_in_tx(cur: Any) -> None:
-    """Backfill admitted runs and expire 30m-stale pending Discord ``ctx:`` rows on startup."""
+    """Backfill admitted runs and expire 30m-stale pending Discord ``ctx:`` rows in 7a-1 (SKIP LOCKED)."""
     await cur.execute(
         """
+        WITH locked AS (
+            SELECT ie.platform, ie.message_id
+            FROM dalton_channel_inbound_events ie
+            WHERE ie.platform = 'discord'
+              AND ie.message_id LIKE 'ctx:%%'
+              AND ie.status = 'pending'
+              AND ie.run_id IS NULL
+              AND ie.request_key IS NOT NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM conversation_responses cr
+                  WHERE cr.request_key = ie.request_key
+              )
+            ORDER BY ie.platform ASC, ie.message_id ASC
+            FOR UPDATE SKIP LOCKED
+        )
         UPDATE dalton_channel_inbound_events ie
         SET status = 'accepted',
             thread_id = cr.conversation_thread_id,
             run_id = cr.conversation_response_id::text,
             updated_at = NOW()
-        FROM conversation_responses cr
-        WHERE ie.platform = 'discord'
-          AND ie.message_id LIKE 'ctx:%%'
+        FROM locked l, conversation_responses cr
+        WHERE ie.platform = l.platform
+          AND ie.message_id = l.message_id
           AND ie.status = 'pending'
           AND ie.run_id IS NULL
           AND ie.request_key IS NOT NULL
@@ -19852,16 +19874,39 @@ async def _reconcile_context_menu_inbound_on_startup_in_tx(cur: Any) -> None:
     )
     await cur.execute(
         """
-        UPDATE dalton_channel_inbound_events
+        WITH locked AS (
+            SELECT ie.platform, ie.message_id
+            FROM dalton_channel_inbound_events ie
+            WHERE ie.platform = 'discord'
+              AND ie.message_id LIKE 'ctx:%%'
+              AND ie.status = 'pending'
+              AND ie.run_id IS NULL
+              AND ie.created_at <= NOW() - INTERVAL '30 minutes'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM conversation_responses cr
+                  WHERE ie.request_key IS NOT NULL
+                    AND cr.request_key = ie.request_key
+              )
+            ORDER BY ie.platform ASC, ie.message_id ASC
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE dalton_channel_inbound_events ie
         SET status = 'failed',
             fallback_pending = FALSE,
-            raw_payload = COALESCE(raw_payload, '{}'::jsonb) || %s::jsonb,
+            raw_payload = COALESCE(ie.raw_payload, '{}'::jsonb) || %s::jsonb,
             updated_at = NOW()
-        WHERE platform = 'discord'
-          AND message_id LIKE 'ctx:%%'
-          AND status = 'pending'
-          AND run_id IS NULL
-          AND created_at <= NOW() - INTERVAL '30 minutes'
+        FROM locked l
+        WHERE ie.platform = l.platform
+          AND ie.message_id = l.message_id
+          AND ie.status = 'pending'
+          AND ie.run_id IS NULL
+          AND NOT EXISTS (
+              SELECT 1
+              FROM conversation_responses cr
+              WHERE ie.request_key IS NOT NULL
+                AND cr.request_key = ie.request_key
+          )
         """,
         (Jsonb({"deny_reason": "context_menu_dispatch_expired"}),),
     )
@@ -20131,9 +20176,9 @@ async def consume_discord_context_menu_draft(
 ) -> dict[str, Any]:
     """Atomically consume a Discord context-menu draft and insert a locked ``ctx:`` inbound row.
 
-    Follows Lock Order ②:
-    ``0b-1 dalton_inbound`` -> ``0b-2 gateway_lease FOR SHARE`` -> ``[2 group advisory lock]``
-    -> ``6 chat_bindings / identities / session_generations`` -> ``7a inbound_events``
+    Follows the same ascending lock order as I-1:
+    ``0b gateway_lease FOR SHARE`` -> ``dalton_inbound advisory lock`` -> ``[2 group advisory lock]``
+    -> ``6 identities FOR SHARE / session_generations FOR UPDATE`` -> ``7a inbound_events``
     -> ``context_menu_drafts FOR UPDATE``.
     """
     from src.dalton.settings import get_brand_name, is_channel_context_menu_enabled
@@ -20213,17 +20258,16 @@ async def consume_discord_context_menu_draft(
             try:
                 async with owned_conn.transaction():
                     async with owned_conn.cursor(row_factory=dict_row) as cur:
-                        # Level 0b-1: per-message inbound advisory lock
-                        await cur.execute(
-                            "SELECT pg_advisory_xact_lock(hashtext(%s))",
-                            (f"dalton_inbound:discord:{inbound_message_id}",),
-                        )
-                        # Level 0b-2: gateway lease epoch fence (FOR SHARE)
+                        # Level 0b: gateway lease epoch fence (FOR SHARE) -> per-message inbound advisory lock (matches I-1)
                         await wx_db.verify_gateway_epoch_in_tx(
                             cur,
                             gateway_epoch,
                             required=require_gateway_epoch,
                             platform="discord",
+                        )
+                        await cur.execute(
+                            "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                            (f"dalton_inbound:discord:{inbound_message_id}",),
                         )
                         if not is_channel_context_menu_enabled():
                             raise _ContextMenuConsumeAborted(
@@ -20241,12 +20285,13 @@ async def consume_discord_context_menu_draft(
                                 cur, "discord", preview_dest_addr
                             )
 
-                        # Level 6: re-verify clicker identity, tier, public parent auth, session
+                        # Level 6: lock identity row FOR SHARE before session_generations to fence concurrent unbind
                         await cur.execute(
                             """
                             SELECT user_id
                             FROM dalton_channel_identities
                             WHERE platform = 'discord' AND platform_user_id = %s
+                            FOR SHARE
                             """,
                             (cleaned_puid,),
                         )
@@ -20567,10 +20612,10 @@ async def consume_discord_context_menu_draft(
                         await cur.execute(
                             """
                             UPDATE dalton_channel_context_menu_drafts
-                            SET consumed_at = NOW()
+                            SET consumed_at = clock_timestamp()
                             WHERE draft_nonce_hash = %s
                               AND consumed_at IS NULL
-                              AND expires_at > NOW()
+                              AND expires_at > clock_timestamp()
                             RETURNING consumed_at
                             """,
                             (draft_nonce_hash,),

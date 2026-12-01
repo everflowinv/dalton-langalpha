@@ -77,6 +77,9 @@ class _InMemoryContextMenuDB:
         self.inbound_events: dict[tuple[str, str], dict[str, Any]] = {}
         self.drafts: dict[str, dict[str, Any]] = {}
         self.conversation_responses: dict[str, dict[str, Any]] = {}
+        self.bot_topics: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self.deliveries: dict[str, dict[str, Any]] = {}
+        self.sql_log: list[str] = []
 
     def snapshot(self) -> dict[str, Any]:
         return copy.deepcopy(
@@ -127,6 +130,7 @@ class _FakeCursor:
 
     async def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> None:
         norm = " ".join(sql.split()).upper()
+        self.db.sql_log.append(norm)
         self._one = None
         self._all = []
         self.rowcount = 0
@@ -150,6 +154,40 @@ class _FakeCursor:
                 row = self.db.identities.get((str(plat), str(puid)))
                 self._one = dict(row) if row else None
                 return
+            if "WHERE USER_ID = %S AND PLATFORM = %S" in norm:
+                uid, plat = params
+                for (r_plat, r_puid), row in self.db.identities.items():
+                    if r_plat == str(plat) and str(row.get("user_id")) == str(uid):
+                        self._one = {"platform_user_id": r_puid, **row}
+                        return
+                return
+
+        # Bot topics (for I-6 reservation checks)
+        if "FROM DALTON_CHANNEL_BOT_TOPICS" in norm:
+            if "AND CANONICAL_SCOPE_KEY = %S" in norm:
+                plat, addr, scope = params
+                row = self.db.bot_topics.get((str(plat), str(addr), str(scope)))
+                self._one = dict(row) if row else None
+            return
+
+        if "INSERT INTO DALTON_CHANNEL_BOT_TOPICS" in norm:
+            plat, addr, scope, root_mid, init_uid, init_puid = params[:6]
+            key = (str(plat), str(addr), str(scope))
+            if key not in self.db.bot_topics:
+                self.db.bot_topics[key] = {
+                    "platform": str(plat),
+                    "chat_address": str(addr),
+                    "canonical_scope_key": str(scope),
+                    "external_topic_id": None,
+                    "root_message_id": str(root_mid),
+                    "first_reply_message_id": None,
+                    "initiator_dalton_user_id": str(init_uid),
+                    "initiator_platform_user_id": str(init_puid),
+                    "status": "pending",
+                }
+                self.rowcount = 1
+            self._one = dict(self.db.bot_topics[key])
+            return
 
         # Chat bindings & user settings
         if "FROM DALTON_CHANNEL_CHAT_BINDINGS" in norm:
@@ -261,7 +299,7 @@ class _FakeCursor:
             self._one = dict(row) if row else None
             return
 
-        if "UPDATE DALTON_CHANNEL_CONTEXT_MENU_DRAFTS SET CONSUMED_AT = NOW()" in norm:
+        if "UPDATE DALTON_CHANNEL_CONTEXT_MENU_DRAFTS SET CONSUMED_AT = CLOCK_TIMESTAMP()" in norm:
             (h,) = params
             row = self.db.drafts.get(str(h))
             if row and row["consumed_at"] is None and row["expires_at"] > self.db.now:
@@ -391,19 +429,25 @@ class _FakeCursor:
             return
 
         if (
-            "UPDATE DALTON_CHANNEL_INBOUND_EVENTS SET STATUS = 'FAILED', FALLBACK_PENDING = FALSE"
+            "UPDATE DALTON_CHANNEL_INBOUND_EVENTS IE SET STATUS = 'FAILED', FALLBACK_PENDING = FALSE"
             in norm
         ):
             cutoff = self.db.now - timedelta(minutes=30)
-            if "AND MESSAGE_ID = %S" in norm:
+            if "AND IE.MESSAGE_ID = %S" in norm:
                 patch_jb, msg_id = params
                 patch = _unwrap_jsonb(patch_jb)
                 row = self.db.inbound_events.get(("discord", str(msg_id)))
+                has_run = bool(
+                    row
+                    and row.get("request_key")
+                    and str(row["request_key"]) in self.db.conversation_responses
+                )
                 if (
                     row
                     and row["status"] == "pending"
                     and row.get("run_id") is None
                     and row["created_at"] <= cutoff
+                    and not has_run
                 ):
                     row["status"] = "failed"
                     row["fallback_pending"] = False
@@ -416,12 +460,17 @@ class _FakeCursor:
             patch = _unwrap_jsonb(patch_jb)
             count = 0
             for row in self.db.inbound_events.values():
+                has_run = bool(
+                    row.get("request_key")
+                    and str(row["request_key"]) in self.db.conversation_responses
+                )
                 if (
                     row["platform"] == "discord"
                     and row["message_id"].startswith("ctx:")
                     and row["status"] == "pending"
                     and row.get("run_id") is None
                     and row["created_at"] <= cutoff
+                    and not has_run
                 ):
                     row["status"] = "failed"
                     row["fallback_pending"] = False
@@ -432,6 +481,12 @@ class _FakeCursor:
             return
 
         if "FROM DALTON_CHANNEL_INBOUND_EVENTS" in norm:
+            if "WHERE PLATFORM = %S AND MESSAGE_ID = %S AND CHAT_ADDRESS = %S" in norm:
+                plat, msg_id, addr = params
+                row = self.db.inbound_events.get((str(plat), str(msg_id)))
+                if row and str(row.get("chat_address") or "") == str(addr):
+                    self._one = dict(row)
+                return
             if "WHERE PLATFORM = %S AND MESSAGE_ID = %S" in norm:
                 plat, msg_id = params
                 row = self.db.inbound_events.get((str(plat), str(msg_id)))
@@ -448,6 +503,30 @@ class _FakeCursor:
                     or r.get("command_effect_status") == "pending_cancel"
                 ]
                 return
+
+        if "INSERT INTO DALTON_CHANNEL_DELIVERIES" in norm:
+            dkey = str(params[0])
+            row = {
+                "delivery_key": dkey,
+                "status": "in_flight",
+                "delivery_attempt": 1,
+                "sent_chunks": [],
+                "files_status": [],
+                "confirmed_thread_address": None,
+            }
+            self.db.deliveries[dkey] = row
+            self._one = dict(row)
+            self.rowcount = 1
+            return
+
+        if "FROM DALTON_CHANNEL_DELIVERIES" in norm:
+            if "WHERE DELIVERY_KEY = %S" in norm:
+                (dkey,) = params
+                row = self.db.deliveries.get(str(dkey))
+                self._one = dict(row) if row else None
+            else:
+                self._all = []
+            return
 
         # Recovery queries returning empty sets for unrelated tables
         if any(
@@ -1130,3 +1209,276 @@ async def test_i1_replay_and_startup_recovery_backfill_expire_and_cleanup_drafts
     )
     assert replay_d_revoked["allowed"] is False
     assert replay_d_revoked["deny_reason"] == "workspace_write_denied"
+
+
+# ---------------------------------------------------------------------------
+# 6. Review closure: :topic:ctx: parsing & I-6 parent auth, NOT EXISTS guards,
+#    lock order (consume & startup recovery), identity FOR SHARE, clock_timestamp()
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_topic_scope_parser_recognizes_ctx_inbound_and_i6_rechecks_parent_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert (
+        cg_db._parse_topic_root_from_scope_key(f"chat:{GUILD_ID}/{TEXT_CH_ID}:topic:ctx:abcdef0123456789")
+        == "ctx:abcdef0123456789"
+    )
+    assert cg_db._parse_topic_root_from_scope_key("chat:oc_1:topic:om_12345") == "om_12345"
+    assert cg_db._parse_topic_root_from_scope_key("chat:1/2:topic:foo:bar") is None
+    assert cg_db._parse_topic_root_from_scope_key("chat:1/2:topic:ctx:") is None
+
+    _patch_common(monkeypatch, enabled=True)
+    db = _seed_base_db()
+    conn = db.make_conn()
+
+    p = await cg_db.prepare_discord_context_menu_draft(
+        clicker_platform_user_id=DISCORD_ALICE,
+        source_chat_type="group",
+        source_chat_address=f"discord:{GUILD_ID}/{TEXT_CH_ID}",
+        source_guild_id=GUILD_ID,
+        source_channel_id=TEXT_CH_ID,
+        source_channel_type=0,
+        target_message_id=MSG_ID,
+        conn=conn,
+    )
+    c = await cg_db.consume_discord_context_menu_draft(
+        draft_nonce=p["draft_nonce"],
+        clicker_platform_user_id=DISCORD_ALICE,
+        delivery_mode="public_thread",
+        question="检查父频道首次投递授权",
+        conn=conn,
+    )
+    assert c["ok"] is True
+
+    thread_id = "66666666-6666-4666-8666-666666666666"
+    run_id = "77777777-7777-4777-8777-777777777777"
+    src_row = {
+        "_source_table": "inbound_events",
+        "platform": "discord",
+        "dalton_user_id": USER_ALICE,
+        "target_address": c["chat_address"],
+        "thread_scope_key": c["thread_scope_key"],
+        "thread_id": thread_id,
+        "run_id": run_id,
+        "workspace_id": c["workspace_id"],
+        "session_generation": c["generation"],
+        "message_id": c["inbound_message_id"],
+        "raw_payload": {"platform_user_id": DISCORD_ALICE},
+    }
+    monkeypatch.setattr(
+        cg_db,
+        "_find_current_conversation_source",
+        create_autospec(cg_db._find_current_conversation_source, return_value=src_row),
+    )
+
+    # 1) Parent channel authorized -> I-6 allows and pre-reserves bot topic for :topic:ctx:<hash>
+    ok_claim = await cg_db.authorize_and_claim_delivery(
+        delivery_key="fallback:ctx-ok",
+        kind="fallback",
+        user_id=USER_ALICE,
+        thread_id=thread_id,
+        run_id=run_id,
+        platform="discord",
+        target=None,
+        has_non_empty_text=True,
+        total_chunks=1,
+        source_scope_key=c["thread_scope_key"],
+        source_generation=c["generation"],
+        activity_origin="replay",
+        conn=conn,
+    )
+    assert ok_claim["claim_status"] == "claimed"
+    assert ok_claim["root_message_id"] == c["inbound_message_id"]
+    assert ("discord", c["chat_address"], c["thread_scope_key"]) in db.bot_topics
+
+    # 2) Revoke parent channel binding -> I-6 re-verifies parent auth and denies first delivery
+    saved_binding = db.chat_bindings.pop(("discord", f"discord:{GUILD_ID}/{TEXT_CH_ID}"))
+    denied_unbind = await cg_db.authorize_and_claim_delivery(
+        delivery_key="fallback:ctx-unbind",
+        kind="fallback",
+        user_id=USER_ALICE,
+        thread_id=thread_id,
+        run_id=run_id,
+        platform="discord",
+        target=None,
+        has_non_empty_text=True,
+        total_chunks=1,
+        source_scope_key=c["thread_scope_key"],
+        source_generation=c["generation"],
+        activity_origin="replay",
+        conn=conn,
+    )
+    assert denied_unbind["claim_status"] == "denied"
+    assert denied_unbind["code"] == "not_allowed"
+    db.chat_bindings[("discord", f"discord:{GUILD_ID}/{TEXT_CH_ID}")] = saved_binding
+
+    # 3) Revoke user channel setting -> I-6 denies first delivery
+    db.user_settings[USER_ALICE] = {"apps": {"discord": {"chats": {}}}}
+    denied_setting = await cg_db.authorize_and_claim_delivery(
+        delivery_key="fallback:ctx-setting",
+        kind="fallback",
+        user_id=USER_ALICE,
+        thread_id=thread_id,
+        run_id=run_id,
+        platform="discord",
+        target=None,
+        has_non_empty_text=True,
+        total_chunks=1,
+        source_scope_key=c["thread_scope_key"],
+        source_generation=c["generation"],
+        activity_origin="replay",
+        conn=conn,
+    )
+    assert denied_setting["claim_status"] == "denied"
+    assert denied_setting["code"] == "not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_lock_order_identity_for_share_clock_timestamp_and_not_exists_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orig_verify = wx_db.verify_gateway_epoch_in_tx
+    _patch_common(monkeypatch, enabled=True)
+    db = _seed_base_db()
+    conn = db.make_conn()
+
+    # Track verify_gateway_epoch_in_tx inside db.sql_log to assert lock order vs advisory lock
+    async def _trace_epoch(
+        cur: Any,
+        gateway_epoch: int | None,
+        *,
+        required: bool = False,
+        platform: str | None = None,
+    ) -> None:
+        db.sql_log.append("__VERIFY_GATEWAY_EPOCH__")
+
+    monkeypatch.setattr(
+        wx_db,
+        "verify_gateway_epoch_in_tx",
+        create_autospec(orig_verify, side_effect=_trace_epoch),
+    )
+
+    p = await cg_db.prepare_discord_context_menu_draft(
+        clicker_platform_user_id=DISCORD_ALICE,
+        source_chat_type="group",
+        source_chat_address=f"discord:{GUILD_ID}/{TEXT_CH_ID}",
+        source_guild_id=GUILD_ID,
+        source_channel_id=TEXT_CH_ID,
+        source_channel_type=0,
+        target_message_id=MSG_ID,
+        conn=conn,
+    )
+    db.sql_log.clear()
+    c = await cg_db.consume_discord_context_menu_draft(
+        draft_nonce=p["draft_nonce"],
+        clicker_platform_user_id=DISCORD_ALICE,
+        delivery_mode="public_thread",
+        question="验证锁序与实时时钟",
+        gateway_epoch=1,
+        require_gateway_epoch=True,
+        conn=conn,
+    )
+    assert c["ok"] is True
+
+    # Fix 4: gateway lease FOR SHARE precedes per-message inbound advisory lock (matches I-1)
+    idx_epoch = db.sql_log.index("__VERIFY_GATEWAY_EPOCH__")
+    idx_adv_lock = next(i for i, s in enumerate(db.sql_log) if "PG_ADVISORY_XACT_LOCK" in s)
+    assert idx_epoch < idx_adv_lock
+
+    # Fix 5: identity row is locked FOR SHARE strictly before session_generations
+    idx_id_for_share = next(
+        i
+        for i, s in enumerate(db.sql_log)
+        if "FROM DALTON_CHANNEL_IDENTITIES" in s and "FOR SHARE" in s
+    )
+    idx_sess_gen = next(
+        i for i, s in enumerate(db.sql_log) if "DALTON_CHANNEL_SESSION_GENERATIONS" in s
+    )
+    assert idx_id_for_share < idx_sess_gen
+
+    # Fix 6: final draft consume UPDATE uses clock_timestamp()
+    assert any(
+        "UPDATE DALTON_CHANNEL_CONTEXT_MENU_DRAFTS SET CONSUMED_AT = CLOCK_TIMESTAMP()" in s
+        and "EXPIRES_AT > CLOCK_TIMESTAMP()" in s
+        for s in db.sql_log
+    )
+
+    # Fix 2 & Fix 3: startup recovery reconciles ctx: rows in 7a-1 (ORDER BY PK + SKIP LOCKED)
+    # strictly BEFORE locking thread_watches, and both expire UPDATEs guard with NOT EXISTS.
+    db.now = db.now + timedelta(minutes=35)
+    db.sql_log.clear()
+    await cg_db.recover_channel_state(
+        mode="startup",
+        gateway_epoch=1,
+        require_gateway_epoch=True,
+        conn=conn,
+    )
+    idx_ctx_backfill = next(
+        i
+        for i, s in enumerate(db.sql_log)
+        if "UPDATE DALTON_CHANNEL_INBOUND_EVENTS IE SET STATUS = 'ACCEPTED'" in s
+    )
+    idx_ctx_expire = next(
+        i
+        for i, s in enumerate(db.sql_log)
+        if "UPDATE DALTON_CHANNEL_INBOUND_EVENTS IE SET STATUS = 'FAILED', FALLBACK_PENDING = FALSE"
+        in s
+    )
+    idx_watches_lock = next(
+        i
+        for i, s in enumerate(db.sql_log)
+        if "FROM DALTON_CHANNEL_THREAD_WATCHES" in s and "FOR UPDATE SKIP LOCKED" in s
+    )
+    assert idx_ctx_backfill < idx_ctx_expire < idx_watches_lock
+    assert "ORDER BY IE.PLATFORM ASC, IE.MESSAGE_ID ASC FOR UPDATE SKIP LOCKED" in db.sql_log[idx_ctx_backfill]
+    assert "ORDER BY IE.PLATFORM ASC, IE.MESSAGE_ID ASC FOR UPDATE SKIP LOCKED" in db.sql_log[idx_ctx_expire]
+    assert "NOT EXISTS ( SELECT 1 FROM CONVERSATION_RESPONSES CR" in db.sql_log[idx_ctx_expire]
+
+    # Fix 2 (replay path): even if a run is admitted after the initial lookup, replay expire UPDATE
+    # uses NOT EXISTS on conversation_responses and never marks the admitted row as failed.
+    p2 = await cg_db.prepare_discord_context_menu_draft(
+        clicker_platform_user_id=DISCORD_ALICE,
+        source_chat_type="dm",
+        source_chat_address="discord:@me",
+        source_channel_id="999",
+        source_channel_type=1,
+        target_message_id=MSG_ID,
+        conn=conn,
+    )
+    c2 = await cg_db.consume_discord_context_menu_draft(
+        draft_nonce=p2["draft_nonce"],
+        clicker_platform_user_id=DISCORD_ALICE,
+        delivery_mode="dm",
+        conn=conn,
+    )
+    db.now = db.now + timedelta(minutes=35)
+    # Seed conversation_responses ONLY when the expire UPDATE runs (simulating concurrent admission)
+    race_cur = conn.cursor()
+    orig_exec = race_cur.execute
+
+    async def _racy_exec(sql: str, params: tuple[Any, ...] | list[Any] = ()) -> None:
+        norm = " ".join(sql.split()).upper()
+        if "UPDATE DALTON_CHANNEL_INBOUND_EVENTS IE SET STATUS = 'FAILED'" in norm:
+            db.conversation_responses[c2["request_key"]] = {
+                "conversation_thread_id": "11111111-2222-4333-8444-555555555555",
+                "conversation_response_id": "22222222-3333-4444-8555-666666666666",
+                "status": "in_progress",
+            }
+        await orig_exec(sql, params)
+
+    race_cur.execute = _racy_exec  # type: ignore[method-assign]
+    db.sql_log.clear()
+    updated_row, expired_flag = await cg_db._reconcile_ctx_inbound_replay_in_tx(
+        race_cur,
+        db.inbound_events[("discord", c2["inbound_message_id"])],
+    )
+    assert expired_flag is False
+    assert updated_row["status"] == "pending"
+    assert db.inbound_events[("discord", c2["inbound_message_id"])]["status"] == "pending"
+    assert any(
+        "UPDATE DALTON_CHANNEL_INBOUND_EVENTS IE SET STATUS = 'FAILED'" in s
+        and "NOT EXISTS ( SELECT 1 FROM CONVERSATION_RESPONSES CR" in s
+        for s in db.sql_log
+    )
