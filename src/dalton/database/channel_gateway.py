@@ -19768,6 +19768,22 @@ async def _reconcile_ctx_inbound_replay_in_tx(
     """
     req_key = existing.get("request_key")
     msg_id = str(existing.get("message_id") or "")
+    # The caller read the row without a row lock; startup recovery may have moved
+    # it since (failed or accepted). Lock and re-read it so the answer is current.
+    await cur.execute(
+        """
+        SELECT *
+        FROM dalton_channel_inbound_events
+        WHERE platform = 'discord' AND message_id = %s
+        FOR UPDATE
+        """,
+        (msg_id,),
+    )
+    current = await cur.fetchone()
+    if current is not None:
+        existing = dict(current)
+        if existing.get("status") != "pending" or existing.get("run_id") is not None:
+            return existing, existing.get("status") == "failed"
     if req_key:
         await cur.execute(
             """
