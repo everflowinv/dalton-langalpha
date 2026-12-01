@@ -20,26 +20,37 @@ const _REVIEW_OPEN_ITEMS_SCHEMA = {
 }
 
 function createReviewTracker(priorRounds) {
-  let total = Number.isInteger(priorRounds) && priorRounds >= 0 ? priorRounds : 0
+  const prior = Number.isInteger(priorRounds) && priorRounds >= 0 ? priorRounds : 0
+  let total = prior
   return {
     count: () => total,
     capReached: () => total >= MAX_REVIEW_ROUNDS,
+    needLang2BeforeReview: (rounds, forceFresh = false) =>
+      total >= MAX_REVIEW_ROUNDS - 1 &&
+      (Boolean(forceFresh) || rounds >= MAX_IN_RUN_REVISE_ROUNDS || total > prior),
     consume: (reply) => {
       if (!reply || typeof reply !== 'object') return reply
       if (Number.isInteger(reply.__review_rounds) && reply.__review_rounds >= 0) {
         total = reply.__review_rounds
-      } else if (reply.__replayed !== true) {
-        total += 1
       }
-      if ('__replayed' in reply || '__review_rounds' in reply) {
+      if ('__review_rounds' in reply) {
         const clean = { ...reply }
-        delete clean.__replayed
         delete clean.__review_rounds
         return clean
       }
       return reply
     },
   }
+}
+
+async function runPreReviewLang2(runLang2, shaOf, incomplete) {
+  const res = await runLang2()
+  const sha = res === null ? null : shaOf(res)
+  if (sha === null) {
+    incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
+    return null
+  }
+  return sha
 }
 
 function extractReviewOpenItems(review) {
@@ -97,12 +108,19 @@ async function writeReviewOpenItems({
       schema: _REVIEW_OPEN_ITEMS_SCHEMA,
     }
   )
-  return { items, written }
+  const saved = written !== null && Array.isArray(written.files) && written.files.length > 0
+  return { items, written, savedPath: saved ? openItemsPath : null }
 }
 
-function pmHandoffInstruction(openItemsPath, reviewRounds) {
+function pmHandoffInstruction(savedPath, reviewRounds) {
+  if (savedPath) {
+    return (
+      `终审已达上限（累计 ${reviewRounds}/${MAX_REVIEW_ROUNDS} 轮）仍未通过，已将剩余问题清单写入 ${savedPath} 并以交 PM 结束。` +
+      `不要再续跑，向用户报告剩余问题（读取 ${savedPath} 并附在汇报中）。`
+    )
+  }
   return (
-    `终审已达上限（累计 ${reviewRounds}/${MAX_REVIEW_ROUNDS} 轮）仍未通过，已将剩余问题清单写入 ${openItemsPath} 并以交 PM 结束。` +
-    `不要再续跑，向用户报告剩余问题（读取 ${openItemsPath} 并附在汇报中）。`
+    `终审已达上限（累计 ${reviewRounds}/${MAX_REVIEW_ROUNDS} 轮）仍未通过，剩余问题清单写入失败，已直接在返回值 open_items 中附带剩余问题并以交 PM 结束。` +
+    `不要再续跑，按返回值 open_items 向用户报告剩余问题。`
   )
 }

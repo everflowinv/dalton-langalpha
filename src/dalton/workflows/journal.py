@@ -217,13 +217,6 @@ def _norm_rel_path(path: Any) -> str:
     return norm
 
 
-def _is_underwriting_summary_artifact(path: Any) -> bool:
-    norm = _norm_rel_path(path)
-    return norm == "underwriting-summary.md" or norm.endswith(
-        "/underwriting-summary.md"
-    )
-
-
 def _is_report_reviewer_entry(
     entry: dict[str, Any], *, subagent_type: str | None = None
 ) -> bool:
@@ -430,58 +423,40 @@ class WorkflowJournal:
         return self.review_rounds
 
     async def ensure_review_rounds_loaded(self) -> int:
-        """Load prior cumulative review rounds once when resuming a previous run.
-
-        Checks `{journal_source}/status.json` and `progress_path` first, falling
-        back to counting completed `dalton-reviewer` entries in the resumed run's
-        journal so interrupted runs without `status.json` still preserve counts.
-        """
+        """Load prior cumulative review rounds once from ``progress_path`` on resume."""
         if self._review_rounds_loaded:
             return self.review_rounds
         self._review_rounds_loaded = True
-        if not self.journal_source:
+        if not self.journal_source or not self.progress_path:
             self.review_rounds = 0
             return 0
-
-        candidates: list[int] = []
-        for path, check_workflow in (
-            (f"{self.journal_source}/status.json", False),
-            (self.progress_path, True),
-        ):
-            if not path:
-                continue
-            try:
-                doc = await _read_json(self.backend, path)
-            except Exception:
-                doc = None
-            if not isinstance(doc, dict):
-                continue
-            if check_workflow:
-                wf = doc.get("workflow")
-                if wf is not None and wf != self.workflow:
-                    continue
+        try:
+            doc = await _read_json(self.backend, self.progress_path)
+        except Exception:
+            doc = None
+        if isinstance(doc, dict):
+            wf = doc.get("workflow")
             val = doc.get("review_rounds")
-            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-                candidates.append(val)
+            if (
+                (wf is None or wf == self.workflow)
+                and isinstance(val, int)
+                and not isinstance(val, bool)
+                and val >= 0
+            ):
+                self.review_rounds = val
+                return self.review_rounds
+        self.review_rounds = 0
+        return 0
 
-        if not candidates:
-            try:
-                index = await self._load_resume_index()
-            except Exception:
-                index = {}
-            counted = 0
-            for entries in index.values():
-                for entry in entries:
-                    if (
-                        isinstance(entry, dict)
-                        and entry.get("status") == "ok"
-                        and _is_report_reviewer_entry(entry)
-                    ):
-                        counted += 1
-            candidates.append(counted)
-
-        self.review_rounds = max(candidates) if candidates else 0
-        return self.review_rounds
+    async def load_prior_result(self) -> dict[str, Any] | None:
+        """Read the resumed run's final ``result.json`` when present."""
+        if not self.journal_source:
+            return None
+        try:
+            doc = await _read_json(self.backend, f"{self.journal_source}/result.json")
+        except Exception:
+            return None
+        return doc if isinstance(doc, dict) else None
 
     def note_phase(self, title: str) -> None:
         """Best-effort memory of where the run is; persisted at the next
@@ -658,56 +633,25 @@ class WorkflowJournal:
         return False
 
     @staticmethod
-    def _has_later_reunderwrite_pause(
-        entry: dict[str, Any],
-        index: dict[str, list[dict[str, Any]]],
-    ) -> bool:
-        """True when a later completed dispatch in the same source run paused for
-        ``needs_reunderwrite=True`` (so only underwriting-summary.md changed during
-        the pause while earlier completed review/revision steps remain valid)."""
-        entry_seq = entry.get("seq")
-        for entries in index.values():
-            for later in entries:
-                if later is entry or later.get("status") != "ok":
-                    continue
-                later_seq = later.get("seq")
-                if (
-                    isinstance(entry_seq, int)
-                    and isinstance(later_seq, int)
-                    and later_seq <= entry_seq
-                ):
-                    continue
-                later_res = later.get("result")
-                if (
-                    isinstance(later_res, dict)
-                    and later_res.get("needs_reunderwrite") is True
-                ):
-                    return True
-        return False
-
-    @staticmethod
-    def _is_reunderwrite_exempt_entry(
+    def _is_revise_report_review(
         entry: dict[str, Any],
         *,
         subagent_type: str | None = None,
     ) -> bool:
-        """Whether ``entry`` is a prior ``revise`` review or a prior completed
-        (``needs_reunderwrite=False``) revision step that ran before a later
-        ``needs_reunderwrite=True`` pause. ``pass``/``block`` reviews,
-        underwriting probes, and the pausing revision itself are never exempt."""
+        """Whether ``entry`` is a report reviewer dispatch whose verdict is ``revise``.
+
+        Only ``revise`` reviews may replay after a later completed dispatch in the
+        same source run updated ``review_draft``; ``pass`` and ``block`` reviews
+        always require an exact draft hash match.
+        """
         result = entry.get("result")
         if not isinstance(result, dict):
             return False
-        if _is_report_reviewer_entry(entry, subagent_type=subagent_type):
-            from src.dalton.publish.review import effective_review_verdict
+        if not _is_report_reviewer_entry(entry, subagent_type=subagent_type):
+            return False
+        from src.dalton.publish.review import effective_review_verdict
 
-            return effective_review_verdict(result) == "revise"
-        if (
-            result.get("needs_reunderwrite") is False
-            and "underwriting_version" in result
-        ):
-            return True
-        return False
+        return effective_review_verdict(result) == "revise"
 
     async def _artifacts_match_or_superseded(
         self,
@@ -715,8 +659,6 @@ class WorkflowJournal:
         artifacts: list[dict[str, Any]],
         current: dict[str, str | None],
         index: dict[str, list[dict[str, Any]]],
-        *,
-        ignore_underwriting_summary: bool = False,
     ) -> tuple[bool, str | None]:
         """Verify each recorded artifact matches disk directly, OR was updated
         in-place by a later completed dispatch in the same source run, OR
@@ -726,14 +668,7 @@ class WorkflowJournal:
 
         Returns ``(matched, migrated_model_sha256)``."""
         mismatched = [
-            a
-            for a in artifacts
-            if current.get(a["path"]) != a.get("sha256")
-            and not (
-                ignore_underwriting_summary
-                and _is_underwriting_summary_artifact(a.get("path"))
-                and current.get(a["path"]) is not None
-            )
+            a for a in artifacts if current.get(a["path"]) != a.get("sha256")
         ]
         if not mismatched:
             return True, None
@@ -777,7 +712,12 @@ class WorkflowJournal:
         return self._match_receipt_chain(receipt, unresolved, cm_path, current)
 
     async def find_replayable(
-        self, label: str, prompt: str, *, subagent_type: str | None = None
+        self,
+        label: str,
+        prompt: str,
+        *,
+        subagent_type: str | None = None,
+        check_files: bool = True,
     ) -> dict[str, Any] | None:
         """The journal entry a resume may replay, or None to dispatch.
 
@@ -813,17 +753,15 @@ class WorkflowJournal:
                 subagent_type == "dalton-model-reviewer"
                 or entry.get("subagent_type") == "dalton-model-reviewer"
             )
+            is_report_reviewer = False
             if is_model_reviewer:
                 if not isinstance(result, dict) or result.get("verdict") not in (
                     "pass",
                     "revise",
                 ):
                     continue
-            elif (
-                subagent_type == "dalton-reviewer"
-                or entry.get("review_draft")
-                or REVIEWER_LABEL_RE.search(str(entry.get("label") or ""))
-            ):
+            elif _is_report_reviewer_entry(entry, subagent_type=subagent_type):
+                is_report_reviewer = True
                 from src.dalton.publish.review import reviewer_reply_error
 
                 if reviewer_reply_error(result) is not None:
@@ -862,9 +800,6 @@ class WorkflowJournal:
             ):
                 continue
             artifacts = entry.get("artifacts") or []
-            reunderwrite_exempt = self._is_reunderwrite_exempt_entry(
-                entry, subagent_type=subagent_type
-            ) and self._has_later_reunderwrite_pause(entry, index)
             migrated_model_sha: str | None = None
             current_digests: dict[str, str | None] | None = None
             artifacts_drifted = False
@@ -881,7 +816,6 @@ class WorkflowJournal:
                     artifacts,
                     current_digests,
                     index,
-                    ignore_underwriting_summary=reunderwrite_exempt,
                 )
                 if not matched:
                     continue
@@ -904,10 +838,11 @@ class WorkflowJournal:
             # replaying it against a CHANGED draft would resurrect a review of
             # something that is no longer there — re-dispatch instead. A record
             # whose binding hash failed to compute (draft_sha256 None) never
-            # replays either (prompt review batch 1 round 3 #5). Only a prior
-            # ``revise`` review followed by a ``needs_reunderwrite=True`` pause
-            # in the same source run may replay when its draft was superseded by
-            # that source run's own later completed dispatch.
+            # replays either (prompt review batch 1 round 3 #5). A prior
+            # ``revise`` review may replay when its draft was updated in-place
+            # by a later completed dispatch in the same source run so resume
+            # continues from the latest valid review instead of burning a fresh
+            # round on round 1.
             review_draft = entry.get("review_draft")
             if review_draft:
                 recorded_sha = entry.get("draft_sha256")
@@ -917,7 +852,9 @@ class WorkflowJournal:
                 if not isinstance(recorded_sha, str):
                     continue
                 if current_sha != recorded_sha and not (
-                    reunderwrite_exempt
+                    self._is_revise_report_review(
+                        entry, subagent_type=subagent_type
+                    )
                     and self._path_superseded_in_index(
                         entry, str(review_draft), current_sha, index
                     )
@@ -929,9 +866,14 @@ class WorkflowJournal:
                     updated_result = {**updated_result, "run_id": self.run_id}
                 if migrated_model_sha and "model_sha256" in updated_result:
                     updated_result = {**updated_result, "model_sha256": migrated_model_sha}
-            refresh_artifacts = (
-                current_digests is not None
-                and (bool(migrated_model_sha) or artifacts_drifted)
+            refresh_artifacts = current_digests is not None and (
+                bool(migrated_model_sha)
+                or (
+                    artifacts_drifted
+                    and check_files
+                    and not is_model_reviewer
+                    and not is_report_reviewer
+                )
             )
             if updated_result is not result or refresh_artifacts:
                 updated_artifacts = (

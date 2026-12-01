@@ -1114,6 +1114,7 @@ class WorkflowDriver:
                     reviewer_meta = self._resolve_model_reviewer_meta()
                     modeling_enabled_stages = self._resolve_modeling_enabled_stages()
                     prior_review_rounds = await self._journal.ensure_review_rounds_loaded()
+                    prior_result = await self._journal.load_prior_result()
                     script_args = bind_script_run_context(
                         self.spec.script_args,
                         run_id=self.wf_task_id,
@@ -1127,6 +1128,7 @@ class WorkflowDriver:
                         model_reviewer_meta=reviewer_meta,
                         modeling_enabled_stages=modeling_enabled_stages,
                         prior_review_rounds=prior_review_rounds,
+                        prior_result=prior_result,
                     )
                     script_task = asyncio.create_task(
                         run_workflow_script(
@@ -1481,16 +1483,14 @@ class WorkflowDriver:
             except DispatchValidationError as error:
                 raise WorkflowHostError(str(error)) from error
 
-        # DALTON-HOOK(workflow-resume): ensure cumulative review round counter is
-        # initialized before any report reviewer dispatch (or replay).
-        if rec["subagent_type"] == "dalton-reviewer":
-            await self._journal.ensure_review_rounds_loaded()
-
         # DALTON-HOOK(workflow-resume): a dispatch this run is resuming from
         # the previous run's journal never reaches the dispatcher — the cap
         # below counts real children only, so a replayed run keeps its budget.
         replay_entry = await self._journal.find_replayable(
-            label, rec["prompt"], subagent_type=rec["subagent_type"]  # DALTON-HOOK(reviewer-contract)
+            label,
+            rec["prompt"],
+            subagent_type=rec["subagent_type"],  # DALTON-HOOK(reviewer-contract)
+            check_files=rec["check_files"],
         )
         if replay_entry is not None:
             self._last_child_error_by_label.pop(label, None)  # DALTON-HOOK(modeling-error-class)
@@ -1552,7 +1552,6 @@ class WorkflowDriver:
                 return engine_safe(
                     {
                         **replayed_res,
-                        "__replayed": True,
                         "__review_rounds": self._journal.review_rounds,
                     }
                 )
@@ -2380,7 +2379,6 @@ class WorkflowDriver:
             "status": status,
             "name": self.spec.meta.name,
             "dispatched_total": self._dispatched,
-            "review_rounds": self._journal.review_rounds,
             "error": error,
             "updated_at": time.time(),
         }

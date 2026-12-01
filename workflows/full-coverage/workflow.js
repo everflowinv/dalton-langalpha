@@ -444,20 +444,38 @@ const lang1Failed = memoOk && lang1Sha === null
 const reviewedMemoSha = lang1Sha || memoSha
 
 phase('独立审稿')
+const incomplete = []
 const reviewTracker = createReviewTracker(args.__prior_review_rounds)
 const openItemsPath = `${R}/review-open-items.md`
-const reviewRaw = !memoOk
+const priorBlocked = Boolean(args.__prior_result && args.__prior_result.blocked)
+const runLang2 = async () =>
+  await agent(
+    `对 ${memoPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${memoPath}", round=2)，读 ${memoPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${memoPath}", round=2) 对终稿复核（记录追加在同一 json），并跑 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 确认 0 FAIL。返回 ${memoPath} 最终 sha256。`,
+    { agentType: 'general-purpose', label: '语言审查 2', phase: '修订', schema: DRAFT_OUT }
+  )
+let lang2Sha = null
+let lang2Done = false
+let preReviewLang2Failed = false
+let initialReviewedSha = reviewedMemoSha
+if (memoOk && reviewTracker.needLang2BeforeReview(0, priorBlocked)) {
+  lang2Sha = await runPreReviewLang2(runLang2, shaOf, incomplete)
+  if (lang2Sha === null) preReviewLang2Failed = true
+  else {
+    lang2Done = true
+    initialReviewedSha = lang2Sha
+  }
+}
+const reviewRaw = !memoOk || preReviewLang2Failed
   ? null
   : await agent(
       `审阅 ${memoPath}（被审草稿 sha256：${
-        reviewedMemoSha || '未知'
+        initialReviewedSha || '未知'
       }；问题提纲 ${R}/questions.md，支线 ${R}/e*.md，底表 ${R}/facts.md，模型 ${modelPath}${
         modelCheckPath ? `，模型检查报告 ${modelCheckPath}` : ''
       }，全部只读，不修改任何文件）。先只凭摘要复述投资论点（立场、赔率、改判条件），并对 ${R}/questions.md 中自评为 C、D 档的问题重点核对，再按章节顺序（摘要 → 公司与商业模式 → 行业与竞争〔可并入上一节〕→ 业务质量 → 核心投资逻辑与争议 → 财务预测与估值 → 风险 → 管理层 → 跟踪 → 附录 → 引用）逐节检查：摘要（含投委会四问）、公司与商业模式、行业与竞争、业务质量（Good Business〔生意质量〕/ Good People〔管理与组织质量〕/ Good Price〔价格与赔率〕三项判断是否各自独立且有证据支撑，综合判断评级表与方向和行动是否一致）、核心投资逻辑与争议、财务预测与估值（估值三角、赔率卡与三层保护）、风险（含一年后亏损 30% 的事前推演是否写出了空方最强版本）、管理层、跟踪、附录、引用。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
       { agentType: 'dalton-reviewer', label: '独立审稿', phase: '独立审稿', schema: VERDICT, reviewDraft: memoPath }
     )
 
-const incomplete = []
 let review = reviewRaw
 if (review !== null && !completeReview(review)) {
   incomplete.push('审稿结果未覆盖 1–9 项检查，按审稿失败处理')
@@ -469,7 +487,7 @@ if (review !== null) {
 let fix = null
 let finalReview = review
 let rounds = 0
-let currentMemoSha = reviewedMemoSha
+let currentMemoSha = initialReviewedSha
 
 // 所有提前返回的出口都经过 finish：直接读取流水线与账本维护的终态。
 const finish = (extra = {}) => ({
@@ -487,7 +505,7 @@ const finish = (extra = {}) => ({
 })
 
 const handoffToPm = async (lastReview) => {
-  const { items, written } = await writeReviewOpenItems({
+  const { items, savedPath } = await writeReviewOpenItems({
     openItemsPath,
     workflowName: 'full-coverage',
     draftPath: memoPath,
@@ -495,8 +513,8 @@ const handoffToPm = async (lastReview) => {
     review: lastReview,
     phaseName: '修订',
   })
-  const instruction = pmHandoffInstruction(openItemsPath, reviewTracker.count())
-  if (written === null) {
+  const instruction = pmHandoffInstruction(savedPath, reviewTracker.count())
+  if (savedPath === null) {
     incomplete.push(`写入剩余问题清单 ${openItemsPath} 失败`)
   }
   incomplete.push(instruction)
@@ -506,7 +524,7 @@ const handoffToPm = async (lastReview) => {
     do_not_resume: true,
     review_done: lastReview !== null,
     review_verdict: lastReview && verdictOf(lastReview),
-    review_open_items: openItemsPath,
+    review_open_items: savedPath,
     open_items: items,
     next_action: '不要再续跑，向用户报告剩余问题',
     pm_instruction: instruction,
@@ -605,6 +623,12 @@ while (
     return finish()
   }
   currentMemoSha = fixedMemoSha
+  if (!lang2Done && reviewTracker.needLang2BeforeReview(rounds)) {
+    lang2Sha = await runPreReviewLang2(runLang2, shaOf, incomplete)
+    if (lang2Sha === null) return finish()
+    lang2Done = true
+    currentMemoSha = lang2Sha
+  }
   const reReviewRaw = await agent(
     `复审（第 ${rounds} 轮修订后）：审阅 ${memoPath}（被审草稿 sha256：${
       currentMemoSha
@@ -652,18 +676,12 @@ if (memoOk && reviewPassed && notesReview === null) {
 }
 
 const preLang2Sha = currentMemoSha
-const lang2 =
-  !memoOk || !reviewPassed
-    ? null
-    : await agent(
-        `对 ${memoPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${memoPath}", round=2)，读 ${memoPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${memoPath}", round=2) 对终稿复核（记录追加在同一 json），并跑 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 确认 0 FAIL。返回 ${memoPath} 最终 sha256。`,
-        { agentType: 'general-purpose', label: '语言审查 2', phase: '修订', schema: DRAFT_OUT }
-      )
-const lang2Sha = lang2 === null ? null : shaOf(lang2)
+const lang2 = !memoOk || !reviewPassed || lang2Done ? null : await runLang2()
+if (!lang2Done) lang2Sha = lang2 === null ? null : shaOf(lang2)
 if (memoOk && reviewPassed && lang2Sha === null) {
   incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
   reviewPassed = false
-} else if (memoOk && reviewPassed && lang2Sha !== preLang2Sha) {
+} else if (memoOk && reviewPassed && !lang2Done && lang2Sha !== preLang2Sha && !reviewTracker.capReached()) {
   currentMemoSha = lang2Sha
   const finalCheckRaw = await agent(
     `终稿审稿（语言修改后）：审阅 ${memoPath}（被审草稿 sha256：${lang2Sha}；模型 ${modelPath}；${W}/model/*.xlsx 只读不改）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决，validate_memo 仍 0 FAIL。按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,

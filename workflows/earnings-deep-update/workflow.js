@@ -167,10 +167,28 @@ const calibSha = shaOf(calib)
 if (calibSha !== null) currentSha = calibSha
 
 phase('审稿')
+const incomplete = []
 const reviewTracker = createReviewTracker(args.__prior_review_rounds)
 const openItemsPath = `${R}/review-open-items.md`
+const priorBlocked = Boolean(args.__prior_result && args.__prior_result.blocked)
+const runLang2 = async () =>
+  await agent(
+    `对 ${reportPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${reportPath}", round=2)，读 ${reportPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${reportPath}", round=2) 对终稿复核（记录追加在同一 json）。返回 ${reportPath} 最终 sha256。`,
+    { agentType: 'general-purpose', label: '语言审查 2', phase: '审稿', schema: DRAFT_OUT }
+  )
+let lang2Sha = null
+let lang2Done = false
+let preReviewLang2Failed = false
+if (calibSha !== null && reviewTracker.needLang2BeforeReview(0, priorBlocked)) {
+  lang2Sha = await runPreReviewLang2(runLang2, shaOf, incomplete)
+  if (lang2Sha === null) preReviewLang2Failed = true
+  else {
+    lang2Done = true
+    currentSha = lang2Sha
+  }
+}
 let review =
-  calibSha === null
+  calibSha === null || preReviewLang2Failed
     ? null
     : await agent(
         `审阅 ${reportPath}（被审草稿 sha256：${
@@ -179,7 +197,6 @@ let review =
         { agentType: 'dalton-reviewer', label: '审稿', phase: '审稿', schema: VERDICT, reviewDraft: reportPath }
       )
 
-const incomplete = []
 // 审稿结果未覆盖 1–9 项检查时按审稿失败处理（与发布审稿同一契约，fail-closed）。
 if (review !== null && !completeReview(review)) {
   incomplete.push('审稿结果未覆盖 1–9 项检查，按审稿失败处理')
@@ -209,7 +226,7 @@ const finish = (extra = {}) => ({
 })
 
 const handoffToPm = async (lastReview) => {
-  const { items, written } = await writeReviewOpenItems({
+  const { items, savedPath } = await writeReviewOpenItems({
     openItemsPath,
     workflowName: 'earnings-deep-update',
     draftPath: reportPath,
@@ -217,8 +234,8 @@ const handoffToPm = async (lastReview) => {
     review: lastReview,
     phaseName: '审稿',
   })
-  const instruction = pmHandoffInstruction(openItemsPath, reviewTracker.count())
-  if (written === null) {
+  const instruction = pmHandoffInstruction(savedPath, reviewTracker.count())
+  if (savedPath === null) {
     incomplete.push(`写入剩余问题清单 ${openItemsPath} 失败`)
   }
   incomplete.push(instruction)
@@ -228,7 +245,7 @@ const handoffToPm = async (lastReview) => {
     do_not_resume: true,
     review_done: lastReview !== null,
     review_verdict: lastReview && verdictOf(lastReview),
-    review_open_items: openItemsPath,
+    review_open_items: savedPath,
     open_items: items,
     next_action: '不要再续跑，向用户报告剩余问题',
     pm_instruction: instruction,
@@ -317,6 +334,12 @@ while (
     return finish()
   }
   currentSha = fixedSha
+  if (!lang2Done && reviewTracker.needLang2BeforeReview(rounds)) {
+    lang2Sha = await runPreReviewLang2(runLang2, shaOf, incomplete)
+    if (lang2Sha === null) return finish()
+    lang2Done = true
+    currentSha = lang2Sha
+  }
   const reReviewRaw = await agent(
     `复审（第 ${rounds} 轮修订后）：审阅 ${reportPath}（被审草稿 sha256：${
       currentSha
@@ -375,20 +398,15 @@ if (reportOk && reviewPassed && notesReview === null) {
   incomplete.push('笔记语言审查失败（校准/对账笔记未完成两轮语言审查）')
 }
 
-// 第 2 轮语言审查：终稿内容定稿（审稿修订循环结束）之后、提交最后一次审稿之前。
+// 第 2 轮语言审查：若前面未在最后一个可用审稿轮次前执行，则在通过后执行一次；
+// 改了稿且仍有审稿额度时补一次终稿审稿绑定终稿哈希，确保终审不超过 3 轮。
 const preLang2Sha = currentSha
-const lang2 =
-  !reportOk || !reviewPassed
-    ? null
-    : await agent(
-        `对 ${reportPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${reportPath}", round=2)，读 ${reportPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${reportPath}", round=2) 对终稿复核（记录追加在同一 json）。返回 ${reportPath} 最终 sha256。`,
-        { agentType: 'general-purpose', label: '语言审查 2', phase: '审稿', schema: DRAFT_OUT }
-      )
-const lang2Sha = lang2 === null ? null : shaOf(lang2)
+const lang2 = !reportOk || !reviewPassed || lang2Done ? null : await runLang2()
+if (!lang2Done) lang2Sha = lang2 === null ? null : shaOf(lang2)
 if (reportOk && reviewPassed && lang2Sha === null) {
   incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
   reviewPassed = false
-} else if (reportOk && reviewPassed && lang2Sha !== preLang2Sha) {
+} else if (reportOk && reviewPassed && !lang2Done && lang2Sha !== preLang2Sha && !reviewTracker.capReached()) {
   currentSha = lang2Sha
   const finalCheckRaw = await agent(
     `终稿审稿（语言修改后）：审阅 ${reportPath}（被审草稿 sha256：${lang2Sha}）及 ${R}/ 下的对账与校准文件${modelPath ? `、最终模型 ${modelPath}` : ''}（只读不改任何文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决。按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
