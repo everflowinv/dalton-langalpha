@@ -2004,10 +2004,7 @@ mark_backend_drain_restarting() {
   if [[ -n "$deadline_mono" ]]; then
     now_mono="$(drain_monotonic_now_s)"
     rem=$((deadline_mono - now_mono))
-    if [[ "$rem" -le 0 ]]; then
-      return 0
-    fi
-    if [[ "$rem" -lt "$pg_t" ]]; then
+    if [[ "$rem" -gt 0 && "$rem" -lt "$pg_t" ]]; then
       pg_t="$rem"
     fi
   fi
@@ -2028,10 +2025,7 @@ mark_backend_drain_restarting() {
   if [[ -n "$deadline_mono" ]]; then
     now_mono="$(drain_monotonic_now_s)"
     rem=$((deadline_mono - now_mono))
-    if [[ "$rem" -le 0 ]]; then
-      return 0
-    fi
-    if [[ "$rem" -lt "$cli_t" ]]; then
+    if [[ "$rem" -gt 0 && "$rem" -lt "$cli_t" ]]; then
       cli_t="$rem"
     fi
   fi
@@ -2305,7 +2299,7 @@ drain_backend_before_stop() {
   local summary_line="" item_lines="" last_summary="" last_items="" line=""
   local _tag="" idle="0" expired="0" draining="0" rem="-1"
   local conv="0" sub="0" claimed_auto="0" run_auto="0" due_auto="0" parked_auto="0" pend_auto="0" outbox_notif="0"
-  local display_rem=0 sleep_s=0
+  local display_rem=0 sleep_s=0 marked_restarting=0 before_mark=0 mark_elapsed=0
 
   while true; do
     now_mono="$(drain_monotonic_now_s)"
@@ -2318,7 +2312,10 @@ drain_backend_before_stop() {
       else
         warn "Backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with upgrade."
       fi
-      mark_backend_drain_restarting "$deadline_mono"
+      if [[ "$marked_restarting" != "1" ]]; then
+        mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
       return 0
     fi
 
@@ -2391,12 +2388,26 @@ for item in data.get("in_progress_items") or []:
         else
           warn "Backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with upgrade."
         fi
-        mark_backend_drain_restarting "$deadline_mono"
+        if [[ "$marked_restarting" != "1" ]]; then
+          mark_backend_drain_restarting "$deadline_mono"
+          marked_restarting=1
+        fi
         return 0
       fi
       sleep_s="$poll_s"
       if [[ "$sleep_s" -gt "$wall_rem" ]]; then
         sleep_s="$wall_rem"
+      fi
+      if [[ "$marked_restarting" != "1" && "$wall_rem" -le "$poll_s" ]]; then
+        mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+        now_mono="$(drain_monotonic_now_s)"
+        wall_rem=$((deadline_mono - now_mono))
+        if [[ "$wall_rem" -le 0 ]]; then
+          sleep_s=0
+        elif [[ "$sleep_s" -gt "$wall_rem" ]]; then
+          sleep_s="$wall_rem"
+        fi
       fi
       if [[ "$sleep_s" -gt 0 ]]; then
         sleep "$sleep_s"
@@ -2418,7 +2429,10 @@ for item in data.get("in_progress_items") or []:
     IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto outbox_notif <<<"$summary_line"
     if [[ "$idle" == "1" ]]; then
       ok "Backend drain idle (conversations=0, subagents=0, claimed_automations=0, running_automations=0, outbox_notifications=0, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding to stop services."
-      mark_backend_drain_restarting "$deadline_mono"
+      if [[ "$marked_restarting" != "1" ]]; then
+        mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
       return 0
     fi
 
@@ -2427,7 +2441,10 @@ for item in data.get("in_progress_items") or []:
     if [[ "$expired" == "1" || ( "$rem" -ge 0 && "$rem" -le 0 ) || "$wall_rem" -le 0 ]]; then
       warn "Backend drain deadline reached (${deadline_min}m) with in-progress work remaining (conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, outbox_notifications=${outbox_notif}, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with upgrade."
       print_interrupted_upgrade_items "$item_lines"
-      mark_backend_drain_restarting "$deadline_mono"
+      if [[ "$marked_restarting" != "1" ]]; then
+        mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
       return 0
     fi
 
@@ -2439,6 +2456,22 @@ for item in data.get("in_progress_items") or []:
     sleep_s="$poll_s"
     if [[ "$sleep_s" -gt "$display_rem" ]]; then
       sleep_s="$display_rem"
+    fi
+    if [[ "$marked_restarting" != "1" && "$display_rem" -le "$poll_s" ]]; then
+      before_mark="$now_mono"
+      mark_backend_drain_restarting "$deadline_mono"
+      marked_restarting=1
+      now_mono="$(drain_monotonic_now_s)"
+      wall_rem=$((deadline_mono - now_mono))
+      mark_elapsed=$((now_mono - before_mark))
+      if [[ "$mark_elapsed" -gt 0 ]]; then
+        sleep_s=$((sleep_s - mark_elapsed))
+      fi
+      if [[ "$wall_rem" -le 0 ]]; then
+        sleep_s=0
+      elif [[ "$sleep_s" -gt "$wall_rem" ]]; then
+        sleep_s="$wall_rem"
+      fi
     fi
     if [[ "$sleep_s" -gt 0 ]]; then
       sleep "$sleep_s"

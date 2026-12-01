@@ -8084,10 +8084,7 @@ _mark_backend_drain_restarting() {
   if [ -n "$deadline_mono" ]; then
     now_mono=$(_monotonic_now_s)
     rem=$(( deadline_mono - now_mono ))
-    if [ "$rem" -le 0 ]; then
-      return 0
-    fi
-    if [ "$rem" -lt "$pg_t" ]; then
+    if [ "$rem" -gt 0 ] && [ "$rem" -lt "$pg_t" ]; then
       pg_t="$rem"
     fi
   fi
@@ -8108,10 +8105,7 @@ _mark_backend_drain_restarting() {
   if [ -n "$deadline_mono" ]; then
     now_mono=$(_monotonic_now_s)
     rem=$(( deadline_mono - now_mono ))
-    if [ "$rem" -le 0 ]; then
-      return 0
-    fi
-    if [ "$rem" -lt "$cli_t" ]; then
+    if [ "$rem" -gt 0 ] && [ "$rem" -lt "$cli_t" ]; then
       cli_t="$rem"
     fi
   fi
@@ -8345,6 +8339,39 @@ _print_interrupted_work_items() {
 }
 
 _drain_backend_before_restart() {
+  local backend_container="${BACKEND_CONTAINER:-dalton-langalpha-backend-1}"
+  local probe_out="" probe_rc=1 probe_attempt=1
+  while [ "$probe_attempt" -le 3 ]; do
+    probe_rc=0
+    set +e
+    probe_out=$(_run_cmd_bounded_timeout 10 docker inspect -f '{{.State.Running}}' "$backend_container" 2>&1)
+    probe_rc=$?
+    set -e
+    probe_out="${probe_out%$'\r'}"
+    if [ "$probe_rc" -eq 0 ]; then
+      if [ "$probe_out" = "false" ]; then
+        echo "$(date '+%T') backend container ${backend_container} is not running; skipping drain and proceeding with start/recreate"
+        return 0
+      fi
+      break
+    fi
+    case "$probe_out" in
+      *"No such object"*|*"No such container"*|*"no such object"*|*"no such container"*)
+        echo "$(date '+%T') backend container ${backend_container} does not exist; skipping drain and proceeding with start/recreate"
+        return 0
+        ;;
+    esac
+    echo "WARN: failed to query backend container state before drain (attempt ${probe_attempt}/3, exit=${probe_rc}): ${probe_out}" >&2
+    if [ "$probe_attempt" -lt 3 ]; then
+      sleep 1
+    fi
+    probe_attempt=$(( probe_attempt + 1 ))
+  done
+  if [ "$probe_rc" -ne 0 ]; then
+    echo "ERROR: could not confirm whether backend container ${backend_container} is running after 3 attempts (last exit=${probe_rc}); aborting before restart" >&2
+    return 1
+  fi
+
   local deadline_min="${DRAIN_DEADLINE_MIN:-15}"
   local poll_s="${DRAIN_POLL_S:-30}"
   local target="" start_out="" start_rc=0 status_out="" status_rc=0 parsed="" parse_rc=0
@@ -8352,7 +8379,7 @@ _drain_backend_before_restart() {
   local _tag="" idle="0" expired="0" draining="0" rem="-1"
   local conv="0" sub="0" claimed_auto="0" run_auto="0" due_auto="0" parked_auto="0" pend_auto="0" outbox_notif="0"
   local start_mono=0 now_mono=0 deadline_mono=0 wall_rem=0 sleep_s=0 display_rem=0 cmd_timeout=15
-  local hb_ttl=120 start_attempt=1 start_ok=0
+  local hb_ttl=120 start_attempt=1 start_ok=0 marked_restarting=0 before_mark=0 mark_elapsed=0
   local reason="deploy ${TARGET:0:12}"
   if ! [[ "$deadline_min" =~ ^[1-9][0-9]*$ ]]; then
     echo "WARN: invalid DALTON_DRAIN_DEADLINE_MIN='${deadline_min}'; falling back to 15m" >&2
@@ -8430,7 +8457,10 @@ _drain_backend_before_restart() {
       else
         echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with restart"
       fi
-      _mark_backend_drain_restarting "$deadline_mono"
+      if [ "$marked_restarting" != "1" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
       return 0
     fi
 
@@ -8463,12 +8493,26 @@ _drain_backend_before_restart() {
         else
           echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with restart"
         fi
-        _mark_backend_drain_restarting "$deadline_mono"
+        if [ "$marked_restarting" != "1" ]; then
+          _mark_backend_drain_restarting "$deadline_mono"
+          marked_restarting=1
+        fi
         return 0
       fi
       sleep_s="$poll_s"
       if [ "$sleep_s" -gt "$wall_rem" ]; then
         sleep_s="$wall_rem"
+      fi
+      if [ "$marked_restarting" != "1" ] && [ "$wall_rem" -le "$poll_s" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+        now_mono=$(_monotonic_now_s)
+        wall_rem=$(( deadline_mono - now_mono ))
+        if [ "$wall_rem" -le 0 ]; then
+          sleep_s=0
+        elif [ "$sleep_s" -gt "$wall_rem" ]; then
+          sleep_s="$wall_rem"
+        fi
       fi
       if [ "$sleep_s" -gt 0 ]; then
         sleep "$sleep_s" &
@@ -8493,7 +8537,10 @@ _drain_backend_before_restart() {
     IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto outbox_notif <<<"$summary_line"
     if [ "$idle" = "1" ]; then
       echo "$(date '+%T') backend drain idle (conversations=0, subagents=0, claimed_automations=0, running_automations=0, outbox_notifications=0, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with restart"
-      _mark_backend_drain_restarting "$deadline_mono"
+      if [ "$marked_restarting" != "1" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
       return 0
     fi
 
@@ -8502,7 +8549,10 @@ _drain_backend_before_restart() {
     if [ "$expired" = "1" ] || { [ "$rem" -ge 0 ] && [ "$rem" -le 0 ]; } || [ "$wall_rem" -le 0 ]; then
       echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with in-progress work remaining (conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, outbox_notifications=${outbox_notif}, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with restart"
       _print_interrupted_work_items "$item_lines"
-      _mark_backend_drain_restarting "$deadline_mono"
+      if [ "$marked_restarting" != "1" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
       return 0
     fi
 
@@ -8514,6 +8564,22 @@ _drain_backend_before_restart() {
     sleep_s="$poll_s"
     if [ "$sleep_s" -gt "$display_rem" ]; then
       sleep_s="$display_rem"
+    fi
+    if [ "$marked_restarting" != "1" ] && [ "$display_rem" -le "$poll_s" ]; then
+      before_mark="$now_mono"
+      _mark_backend_drain_restarting "$deadline_mono"
+      marked_restarting=1
+      now_mono=$(_monotonic_now_s)
+      wall_rem=$(( deadline_mono - now_mono ))
+      mark_elapsed=$(( now_mono - before_mark ))
+      if [ "$mark_elapsed" -gt 0 ]; then
+        sleep_s=$(( sleep_s - mark_elapsed ))
+      fi
+      if [ "$wall_rem" -le 0 ]; then
+        sleep_s=0
+      elif [ "$sleep_s" -gt "$wall_rem" ]; then
+        sleep_s="$wall_rem"
+      fi
     fi
     if [ "$sleep_s" -gt 0 ]; then
       sleep "$sleep_s" &

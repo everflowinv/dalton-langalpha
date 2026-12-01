@@ -23,6 +23,7 @@ def _setup_drain_deploy_env(
     backend_stop_fails: bool = False,
     fallback_psql_responses: list[str] | None = None,
     bridge_mode: bool = False,
+    backend_running_probe: str = "true",
 ) -> dict[str, Path | str]:
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
@@ -192,6 +193,25 @@ exit 0
     (fake_bin / "docker").write_text(
         f"""#!/bin/bash
 {fail_restart_snippet}
+if [ "$1" = "inspect" ]; then
+  if echo "$*" | grep -q "State.Running"; then
+    echo "docker:inspect_running:$*" >> "{events_trace}"
+    if [ "{backend_running_probe}" = "true" ]; then
+      echo "true"
+      exit 0
+    elif [ "{backend_running_probe}" = "false" ]; then
+      echo "false"
+      exit 0
+    elif [ "{backend_running_probe}" = "missing" ]; then
+      echo "Error: No such object: dalton-langalpha-backend-1" >&2
+      exit 1
+    else
+      echo "Cannot connect to the Docker daemon" >&2
+      exit 124
+    fi
+  fi
+  exit 0
+fi
 if [ "$1" = "exec" ]; then
   if echo "$*" | grep -q "src.server.ops.drain"; then
     subcmd=""
@@ -617,6 +637,13 @@ TARGET="abcdef1234567890"
 DRAIN_DEADLINE_MIN=1
 DRAIN_POLL_S=1
 sleep() {{ :; }}
+_run_cmd_bounded_timeout() {{
+  if [[ "$*" == *"State.Running"* ]]; then
+    echo "true"
+    return 0
+  fi
+  return 0
+}}
 _monotonic_now_s() {{
   local t
   t=$(cat "{tick_file}")
@@ -675,6 +702,13 @@ DRAIN_POLL_S=1
 sleep() {{
   # Simulate sleep reaching exact budget deadline
   echo "65" > "{tick2}"
+}}
+_run_cmd_bounded_timeout() {{
+  if [[ "$*" == *"State.Running"* ]]; then
+    echo "true"
+    return 0
+  fi
+  return 0
 }}
 _monotonic_now_s() {{
   cat "{tick2}"
@@ -972,7 +1006,7 @@ exit 1
     assert "SELECT 'ITEM|outbox:'" in deploy_src
     assert "SELECT 'ITEM|outbox:'" in src
 
-    # Medium 1: exhausted monotonic budget skips mark-restarting in both deploy_main.sh and upgrade.sh
+    # R6 Codex Medium 1: exhausted monotonic budget still executes mark-restarting in both deploy_main.sh and upgrade.sh
     budget_trace = tmp_path / "budget_mark.trace"
     budget_trace.write_text("")
     budget_script = f"""
@@ -982,13 +1016,13 @@ source "{_DEPLOY_SCRIPT}"
 BACKEND_DRAIN_STARTED=1
 BACKEND_DRAIN_ID="deploy-budget-1"
 _monotonic_now_s() {{ echo 100; }}
-_run_cmd_bounded_timeout() {{ echo "pg_called" >> "{budget_trace}"; return 0; }}
-_backend_drain_cmd_timeout() {{ echo "cli_called" >> "{budget_trace}"; return 0; }}
+_run_cmd_bounded_timeout() {{ echo "pg_called:$1" >> "{budget_trace}"; echo "DALTON_DRAIN_RESTARTING"; return 0; }}
+_backend_drain_cmd_timeout() {{ echo "cli_called:$1" >> "{budget_trace}"; return 0; }}
 _mark_backend_drain_restarting 100
 """
     res_b1 = subprocess.run(["bash", "-c", budget_script], capture_output=True, text=True, check=False)
     assert res_b1.returncode == 0
-    assert budget_trace.read_text() == ""
+    assert budget_trace.read_text().splitlines() == ["pg_called:4"]
 
     budget_up_trace = tmp_path / "budget_up_mark.trace"
     budget_up_trace.write_text("")
@@ -997,14 +1031,14 @@ set -euo pipefail
 info() {{ :; }}; ok() {{ :; }}; warn() {{ :; }}; err() {{ echo "$*" >&2; }}
 MIG_DB_USER="postgres"; MIG_DB_NAME="postgres"
 BACKEND_DRAIN_STARTED=1; BACKEND_DRAIN_ID="upgrade-budget-1"; BACKEND_DRAIN_TARGET="default"
-compose_cmd_timeout() {{ echo "compose_called" >> "{budget_up_trace}"; return 0; }}
+compose_cmd_timeout() {{ echo "compose_called:$1" >> "{budget_up_trace}"; echo "DALTON_DRAIN_RESTARTING"; return 0; }}
 {helper_block}
 drain_monotonic_now_s() {{ echo 100; }}
 mark_backend_drain_restarting 100
 """
     res_b2 = subprocess.run(["bash", "-c", budget_up_script], capture_output=True, text=True, check=False)
     assert res_b2.returncode == 0
-    assert budget_up_trace.read_text() == ""
+    assert budget_up_trace.read_text().splitlines() == ["compose_called:4"]
 
     # High 5: upgrade.sh retries `compose ps` up to 3 times on non-zero exit and aborts instead of skipping drain
     ps_trace = tmp_path / "ps_fail.trace"
@@ -1030,3 +1064,215 @@ drain_backend_before_stop
     assert res_ps.returncode == 1
     assert ps_trace.read_text().splitlines() == ["ps_attempt", "ps_attempt", "ps_attempt"]
     assert "Could not confirm whether backend is running after 3 attempts" in res_ps.stderr
+
+
+def test_drain_full_deadline_marks_restarting_within_last_budget_in_both_scripts(
+    tmp_path: Path,
+) -> None:
+    """R6 Codex Medium 1: full deadline wait marks phase=restarting inside the final in-budget poll before restarting."""
+    # Case A: deploy_main.sh (deadline=1m=60s, poll=30s)
+    # t=0: start + poll1 (busy, rem=60) -> sleep 30 -> t=30
+    # t=30: poll2 (busy, rem=30 <= poll_s) -> mark-restarting inside budget (takes 2s -> t=32) -> sleep remaining 28s -> t=60
+    # t=60: loop top wall_rem=0 -> prints deadline reached + interrupted item, no extra status or duplicate mark-restarting
+    d_trace = tmp_path / "deploy_full.trace"
+    d_trace.write_text("")
+    d_clock = tmp_path / "deploy_full.clock"
+    d_clock.write_text("0\n")
+    deploy_runner = f"""
+set -uo pipefail
+DALTON_DEPLOY_LIB_ONLY=1
+source "{_DEPLOY_SCRIPT}"
+TARGET="abcdef1234567890"
+DRAIN_DEADLINE_MIN=1
+DRAIN_POLL_S=30
+_monotonic_now_s() {{ cat "{d_clock}"; }}
+sleep() {{
+  local s="${{1:-0}}" now
+  now=$(cat "{d_clock}")
+  echo "sleep:${{s}}@t=${{now}}" >> "{d_trace}"
+  echo $(( now + s )) > "{d_clock}"
+}}
+_run_cmd_bounded_timeout() {{
+  local t="$1"
+  shift
+  if [[ "$*" == *"State.Running"* ]]; then
+    echo "true"
+    return 0
+  fi
+  if [[ "$*" == *"DALTON_DRAIN_RESTARTING"* ]]; then
+    local now
+    now=$(cat "{d_clock}")
+    echo "pg:mark_restarting:t=${{now}}:timeout=${{t}}" >> "{d_trace}"
+    echo $(( now + 2 )) > "{d_clock}"
+    echo "DALTON_DRAIN_RESTARTING"
+    return 0
+  fi
+  return 0
+}}
+_backend_drain_cmd_timeout() {{
+  shift
+  local sub="$1" now rem
+  now=$(cat "{d_clock}")
+  echo "cmd:${{sub}}@t=${{now}}" >> "{d_trace}"
+  if [ "$sub" = "start" ]; then
+    echo '{{"draining": true}}'
+    return 0
+  elif [ "$sub" = "status" ]; then
+    rem=$(( 60 - now ))
+    printf '{{"draining":true,"expired":false,"remaining_seconds":%d,"in_progress_conversations":1,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"in_progress_outbox_notifications":0,"in_progress_items":[{{"kind":"conversation","user":"Alice","title":"Long Run","started_at":"2026-12-01T00:00:00Z"}}]}}\\n' "$rem"
+    return 0
+  fi
+  return 0
+}}
+_drain_backend_before_restart
+"""
+    res_d = subprocess.run(["bash", "-c", deploy_runner], capture_output=True, text=True, check=False)
+    assert res_d.returncode == 0, res_d.stdout + res_d.stderr
+    assert d_trace.read_text().splitlines() == [
+        "cmd:start@t=0",
+        "cmd:status@t=0",
+        "sleep:30@t=0",
+        "cmd:status@t=30",
+        "pg:mark_restarting:t=30:timeout=4",
+        "sleep:28@t=32",
+    ]
+    assert int(d_clock.read_text().strip()) == 60
+    assert "backend drain deadline reached (1m) with in-progress work remaining" in res_d.stdout
+    assert "interrupted [conversation] user=Alice title=Long Run" in res_d.stdout
+
+    # Case B: standalone upgrade.sh (same 1m=60s deadline, poll=30s)
+    upgrade_script = _REPO_ROOT / "scripts/standalone/upgrade.sh"
+    src = upgrade_script.read_text(encoding="utf-8")
+    helper_block = src[
+        src.index("sanitize_drain_token() {\n") : src.index("\nif ! drain_backend_before_stop; then\n")
+    ]
+    u_trace = tmp_path / "upgrade_full.trace"
+    u_trace.write_text("")
+    u_clock = tmp_path / "upgrade_full.clock"
+    u_clock.write_text("0\n")
+    upgrade_runner = f"""
+set -euo pipefail
+info() {{ echo "INFO: $*"; }}
+ok() {{ echo "OK: $*"; }}
+warn() {{ echo "WARN: $*"; }}
+err() {{ echo "ERR: $*" >&2; }}
+MIG_DB_USER="postgres"
+MIG_DB_NAME="postgres"
+BACKEND_DRAIN_STARTED=0
+BACKEND_DRAIN_ID=""
+BACKEND_DRAIN_TARGET="default"
+sleep() {{
+  local s="${{1:-0}}" now
+  now=$(cat "{u_clock}")
+  echo "sleep:${{s}}@t=${{now}}" >> "{u_trace}"
+  echo $(( now + s )) > "{u_clock}"
+}}
+compose_cmd_timeout() {{
+  local t="$1"
+  shift
+  if [[ "$1" == "ps" ]]; then
+    echo "backend"
+    return 0
+  fi
+  if [[ "$1" == "exec" ]]; then
+    local now rem
+    now=$(cat "{u_clock}")
+    if [[ "$*" == *"DALTON_DRAIN_RESTARTING"* ]]; then
+      echo "pg:mark_restarting:t=${{now}}:timeout=${{t}}" >> "{u_trace}"
+      echo $(( now + 2 )) > "{u_clock}"
+      echo "DALTON_DRAIN_RESTARTING"
+      return 0
+    fi
+    local subcmd=""
+    for tok in "$@"; do
+      case "$tok" in
+        start|status|stop|mark-restarting) subcmd="$tok"; break ;;
+      esac
+    done
+    echo "cmd:${{subcmd}}@t=${{now}}" >> "{u_trace}"
+    if [[ "$subcmd" == "start" ]]; then
+      echo '{{"draining": true}}'
+      return 0
+    elif [[ "$subcmd" == "status" ]]; then
+      rem=$(( 60 - now ))
+      printf '{{"draining":true,"expired":false,"remaining_seconds":%d,"in_progress_conversations":1,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"in_progress_outbox_notifications":0,"in_progress_items":[{{"kind":"conversation","user":"Bob","title":"Upgrade Long Run","started_at":"2026-12-01T00:00:00Z"}}]}}\\n' "$rem"
+      return 0
+    fi
+  fi
+  return 0
+}}
+{helper_block}
+drain_monotonic_now_s() {{ cat "{u_clock}"; }}
+DALTON_DRAIN_DEADLINE_MIN=1
+DALTON_DRAIN_POLL_S=30
+drain_backend_before_stop
+"""
+    res_u = subprocess.run(["bash", "-c", upgrade_runner], capture_output=True, text=True, check=False)
+    assert res_u.returncode == 0, res_u.stdout + res_u.stderr
+    assert u_trace.read_text().splitlines() == [
+        "cmd:start@t=0",
+        "cmd:status@t=0",
+        "sleep:30@t=0",
+        "cmd:status@t=30",
+        "pg:mark_restarting:t=30:timeout=4",
+        "sleep:28@t=32",
+    ]
+    assert int(u_clock.read_text().strip()) == 60
+    assert "Backend drain deadline reached (1m) with in-progress work remaining" in res_u.stdout
+    assert "interrupted [conversation] user=Bob title=Upgrade Long Run" in res_u.stdout
+
+
+def test_deploy_drain_skips_when_backend_stopped_or_missing_and_aborts_on_probe_error(
+    tmp_path: Path,
+) -> None:
+    """R6 Codex Medium 2: stopped/missing backend skips drain start and proceeds to restart/recreate; probe failure aborts."""
+    # Case A: backend container exists but is stopped (State.Running == false)
+    stopped_dir = tmp_path / "stopped"
+    stopped_dir.mkdir()
+    ctx_stopped = _setup_drain_deploy_env(
+        stopped_dir,
+        drain_statuses=[],
+        drain_start_rc=1,
+        backend_running_probe="false",
+    )
+    res_stopped = _run_deploy(ctx_stopped, stopped_dir)
+    assert res_stopped.returncode == 0, res_stopped.stdout + res_stopped.stderr
+    events_stopped = Path(ctx_stopped["events_trace"]).read_text().splitlines()
+    assert any(e.startswith("docker:inspect_running:") for e in events_stopped)
+    assert not any(e.startswith("drain:") for e in events_stopped)
+    assert not any(e.startswith("pg:drain_stop:") for e in events_stopped)
+    assert any(e.startswith("docker:restart:") for e in events_stopped)
+    assert "is not running; skipping drain and proceeding with start/recreate" in res_stopped.stdout
+
+    # Case B: backend container does not exist (No such object)
+    missing_dir = tmp_path / "missing"
+    missing_dir.mkdir()
+    ctx_missing = _setup_drain_deploy_env(
+        missing_dir,
+        drain_statuses=[],
+        drain_start_rc=1,
+        backend_running_probe="missing",
+    )
+    res_missing = _run_deploy(ctx_missing, missing_dir)
+    assert res_missing.returncode == 0, res_missing.stdout + res_missing.stderr
+    events_missing = Path(ctx_missing["events_trace"]).read_text().splitlines()
+    assert any(e.startswith("docker:inspect_running:") for e in events_missing)
+    assert not any(e.startswith("drain:") for e in events_missing)
+    assert any(e.startswith("docker:restart:") for e in events_missing)
+    assert "does not exist; skipping drain and proceeding with start/recreate" in res_missing.stdout
+
+    # Case C: docker inspect fails (daemon unreachable / timeout) -> retries 3 times and aborts without restarting
+    err_dir = tmp_path / "probe_err"
+    err_dir.mkdir()
+    ctx_err = _setup_drain_deploy_env(
+        err_dir,
+        drain_statuses=[],
+        backend_running_probe="error",
+    )
+    res_err = _run_deploy(ctx_err, err_dir)
+    assert res_err.returncode != 0
+    events_err = Path(ctx_err["events_trace"]).read_text().splitlines()
+    assert sum(1 for e in events_err if e.startswith("docker:inspect_running:")) == 3
+    assert not any(e.startswith("drain:") for e in events_err)
+    assert not any(e.startswith("docker:restart:") for e in events_err)
+    assert "could not confirm whether backend container" in res_err.stderr
