@@ -13,7 +13,7 @@
 #   DALTON_REMOTE_BUILD_DIR      Absolute working root directory on the remote builder
 #   DALTON_REMOTE_STAGING_DIR    Local staging directory on production external SSD
 #
-# Optional environment variables:
+# Optional environment variables (shell environment only; not read from .env):
 #   DALTON_REMOTE_BUILD_PLATFORM Expected Docker platform (default: linux/arm64)
 #   DALTON_PYPI_MIRROR           Forwarded to docker_build_backend.sh
 #   INSTALL_FULL_CHROMIUM        Forwarded to docker_build_backend.sh when set (default true in Dockerfile; set false for --only-shell)
@@ -309,61 +309,247 @@ _normalize_docker_platform() {
 
 _resolve_install_observability() {
   local env_file="$1"
-  "$PYTHON_BIN" -B - "$env_file" <<'PY'
-import os
-import re
+  if [ -n "$env_file" ] && [[ "$env_file" != /* ]]; then
+    env_file="$(pwd)/${env_file}"
+  fi
+
+  local -a compose_args=()
+  if [ -n "$PROJECT_NAME" ]; then
+    compose_args+=(-p "$PROJECT_NAME")
+  fi
+  if [ -n "$env_file" ] && [ -f "$env_file" ]; then
+    compose_args+=(--env-file "$env_file")
+  fi
+  compose_args+=(-f docker-compose.yml -f docker-compose.dalton.yml)
+
+  local rc_file="" compose_rc=0 py_rc=0 resolved=""
+  rc_file="$(mktemp "${TMPDIR:-/tmp}/dalton-obs-cfg-rc.XXXXXX")" || return 1
+  resolved="$(
+    {
+      _c_rc=0
+      (cd "$REPO_ROOT" && docker compose "${compose_args[@]}" config --format json 2>/dev/null) || _c_rc=$?
+      printf '%s\n' "$_c_rc" > "$rc_file"
+    } | "$PYTHON_BIN" -B -c '
+import json
 import sys
 
-env_path = sys.argv[1]
-file_vars: dict[str, str] = {}
-if os.path.isfile(env_path):
-    parsed = None
+raw = sys.stdin.read()
+if not raw.strip():
+    sys.exit(2)
+try:
+    cfg = json.loads(raw)
+except Exception:
+    sys.exit(3)
+
+services = cfg.get("services") if isinstance(cfg, dict) else None
+backend = services.get("backend") if isinstance(services, dict) else None
+build = backend.get("build") if isinstance(backend, dict) else None
+args = build.get("args") if isinstance(build, dict) else None
+val = None
+if isinstance(args, dict):
+    val = args.get("INSTALL_OBSERVABILITY")
+elif isinstance(args, list):
+    for item in args:
+        if isinstance(item, str) and item.startswith("INSTALL_OBSERVABILITY="):
+            val = item.split("=", 1)[1]
+
+if val is True or (isinstance(val, str) and val.strip() == "true"):
+    sys.stdout.write("true")
+else:
+    sys.stdout.write("false")
+'
+  )" || py_rc=$?
+  compose_rc="$(tr -d '[:space:]' < "$rc_file" 2>/dev/null || echo 1)"
+  rm -f "$rc_file"
+  if ! [[ "$compose_rc" =~ ^[0-9]+$ ]]; then
+    compose_rc=1
+  fi
+  if [ "$compose_rc" -ne 0 ]; then
+    echo "ERROR: docker compose config 解析 INSTALL_OBSERVABILITY 失败 (exit=${compose_rc})，已中止部署；可用 --local-build 在本机构建" >&2
+    return 1
+  fi
+  if [ "$py_rc" -ne 0 ] || { [ "$resolved" != "true" ] && [ "$resolved" != "false" ]; }; then
+    echo "ERROR: 无法从 docker compose config JSON 解析 backend.build.args.INSTALL_OBSERVABILITY，已中止部署；可用 --local-build 在本机构建" >&2
+    return 1
+  fi
+  printf '%s' "$resolved"
+}
+
+_verify_backend_archive_metadata() {
+  local archive_file="$1" expected_tag="$2" expected_id="$3"
+  local py_code=""
+  py_code="$(cat <<'PY'
+import hashlib
+import json
+import re
+import sys
+import tarfile
+
+expected_tag_raw, expected_id_raw = sys.argv[1], sys.argv[2]
+expected_id = expected_id_raw.strip().lower()
+
+def strip_dotslash(path: str) -> str:
+    s = path.strip()
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+def norm_tag(ref: str) -> str:
+    s = ref.strip()
+    if "/" in s:
+        first, rest = s.split("/", 1)
+        if first in ("docker.io", "index.docker.io"):
+            s = rest
+        if s.startswith("library/") and "/" not in s[len("library/"):]:
+            s = s[len("library/"):]
+    last_part = s.rsplit("/", 1)[-1]
+    if ":" not in last_part and "@" not in last_part:
+        s = f"{s}:latest"
+    return s
+
+expected_tag = norm_tag(expected_tag_raw)
+root_json_files: dict[str, tuple[str, bytes]] = {}
+small_json_blobs: dict[str, tuple[str, bytes]] = {}
+MAX_META_BYTES = 4 * 1024 * 1024
+
+try:
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tf:
+        for member in tf:
+            if not member.isfile():
+                continue
+            name = strip_dotslash(member.name)
+            is_root_json = ("/" not in name) and name.endswith(".json")
+            is_blob = name.startswith("blobs/sha256/")
+            if (is_root_json or is_blob) and member.size <= MAX_META_BYTES:
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    continue
+                data = extracted.read()
+                digest = hashlib.sha256(data).hexdigest()
+                if is_root_json:
+                    root_json_files[name] = (digest, data)
+                elif data.lstrip()[:1] in (b"{", b"["):
+                    small_json_blobs[name] = (digest, data)
+    # Drain any trailing tar padding bytes so upstream zstd -dc never hits SIGPIPE.
+    while sys.stdin.buffer.read(65536):
+        pass
+except Exception as exc:
+    print(f"ERROR: 无法读取后端镜像归档元数据: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if "manifest.json" not in root_json_files:
+    print("ERROR: 后端镜像归档缺少 manifest.json", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    manifest = json.loads(root_json_files["manifest.json"][1].decode("utf-8"))
+except Exception as exc:
+    print(f"ERROR: 后端镜像归档 manifest.json 解析失败: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(manifest, list) or len(manifest) != 1 or not isinstance(manifest[0], dict):
+    print(
+        f"ERROR: 后端镜像归档 manifest.json 必须仅包含单个候选镜像条目 (got {len(manifest) if isinstance(manifest, list) else type(manifest).__name__})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+entry = manifest[0]
+repo_tags = entry.get("RepoTags")
+if not isinstance(repo_tags, list) or len(repo_tags) != 1 or not isinstance(repo_tags[0], str):
+    print(f"ERROR: 后端镜像归档候选标签非法: RepoTags={repo_tags!r}", file=sys.stderr)
+    sys.exit(1)
+
+actual_tag = norm_tag(repo_tags[0])
+if actual_tag != expected_tag:
+    print(
+        f"ERROR: 后端镜像归档候选标签不一致: expected={expected_tag}, actual={actual_tag}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+config_ref = entry.get("Config")
+if not isinstance(config_ref, str) or not config_ref.strip():
+    print("ERROR: 后端镜像归档 manifest.json 缺少 Config 字段", file=sys.stderr)
+    sys.exit(1)
+
+config_path = strip_dotslash(config_ref)
+config_item = root_json_files.get(config_path) or small_json_blobs.get(config_path)
+if config_item is None:
+    print(f"ERROR: 后端镜像归档缺少配置对象: {config_path}", file=sys.stderr)
+    sys.exit(1)
+
+config_sha256, config_bytes = config_item
+try:
+    config_obj = json.loads(config_bytes.decode("utf-8"))
+    if not isinstance(config_obj, dict):
+        raise ValueError("config JSON is not an object")
+except Exception as exc:
+    print(f"ERROR: 后端镜像归档配置 JSON 非法 ({config_path}): {exc}", file=sys.stderr)
+    sys.exit(1)
+
+# If Config filename encodes a sha256 hex digest, verify it matches the actual file content hash.
+m_classic = re.fullmatch(r"([0-9a-fA-F]{64})\.json", config_path)
+m_oci = re.fullmatch(r"blobs/sha256/([0-9a-fA-F]{64})", config_path)
+named_hex = (m_classic.group(1) if m_classic else (m_oci.group(1) if m_oci else "")).lower()
+if named_hex and named_hex != config_sha256:
+    print(
+        f"ERROR: 后端镜像归档配置哈希与文件名不一致 ({config_path}): expected={named_hex}, actual={config_sha256}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+actual_config_id = f"sha256:{config_sha256}"
+valid_ids = {actual_config_id}
+
+# Support Docker 25+ OCI/containerd save archives where `docker image inspect {{.Id}}`
+# may equal the verified OCI index/manifest digest referencing the exact same config digest.
+def verify_oci_manifest_blob(digest_str: str) -> bool:
+    if not isinstance(digest_str, str) or not digest_str.startswith("sha256:"):
+        return False
+    hex_part = digest_str[len("sha256:"):].lower()
+    blob_item = small_json_blobs.get(f"blobs/sha256/{hex_part}")
+    if blob_item is None or blob_item[0] != hex_part:
+        return False
     try:
-        from dotenv import dotenv_values
-        parsed = dotenv_values(env_path, interpolate=False)
+        doc = json.loads(blob_item[1].decode("utf-8"))
     except Exception:
-        parsed = None
+        return False
+    if not isinstance(doc, dict):
+        return False
+    cfg_desc = doc.get("config")
+    if isinstance(cfg_desc, dict) and str(cfg_desc.get("digest", "")).lower() == actual_config_id:
+        valid_ids.add(f"sha256:{hex_part}")
+        return True
+    sub_manifests = doc.get("manifests")
+    if isinstance(sub_manifests, list):
+        matched_child = False
+        for sub in sub_manifests:
+            if isinstance(sub, dict) and verify_oci_manifest_blob(str(sub.get("digest", ""))):
+                matched_child = True
+        if matched_child:
+            valid_ids.add(f"sha256:{hex_part}")
+            return True
+    return False
 
-    if parsed is not None:
-        for k in ("INSTALL_OBSERVABILITY", "OTEL_EXPORTER_OTLP_ENDPOINT"):
-            v = parsed.get(k)
-            if v is not None:
-                file_vars[k] = str(v)
-    else:
-        with open(env_path, encoding="utf-8") as fh:
-            for raw in fh:
-                line = raw.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if line.startswith("export "):
-                    line = line[7:].lstrip()
-                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
-                if not m:
-                    continue
-                k, v = m.group(1), m.group(2).strip()
-                if k not in ("INSTALL_OBSERVABILITY", "OTEL_EXPORTER_OTLP_ENDPOINT"):
-                    continue
-                qm = re.match(r'^"([^"]*)"(?:\s*#.*)?$', v) or re.match(r"^'([^']*)'(?:\s*#.*)?$", v)
-                if qm:
-                    v = qm.group(1)
-                elif v.startswith("#"):
-                    v = ""
-                else:
-                    v = re.split(r"\s#", v, maxsplit=1)[0].rstrip()
-                file_vars[k] = v
+if "index.json" in root_json_files:
+    try:
+        idx_doc = json.loads(root_json_files["index.json"][1].decode("utf-8"))
+        idx_manifests = idx_doc.get("manifests") if isinstance(idx_doc, dict) else None
+        if isinstance(idx_manifests, list) and len(idx_manifests) == 1 and isinstance(idx_manifests[0], dict):
+            verify_oci_manifest_blob(str(idx_manifests[0].get("digest", "")))
+    except Exception:
+        pass
 
-def effective(name: str) -> str:
-    if name in os.environ:
-        return os.environ[name]
-    return file_vars.get(name, "")
-
-raw_install = effective("INSTALL_OBSERVABILITY")
-raw_otel = effective("OTEL_EXPORTER_OTLP_ENDPOINT")
-# Mirrors docker-compose.yml: ${INSTALL_OBSERVABILITY:-${OTEL_EXPORTER_OTLP_ENDPOINT:+true}}
-# and Dockerfile.dalton: [ "$INSTALL_OBSERVABILITY" = "true" ]
-enabled = (raw_install == "true") or (not raw_install and bool(raw_otel))
-sys.stdout.write("true" if enabled else "false")
+if expected_id not in valid_ids:
+    print(
+        f"ERROR: 后端镜像归档内镜像 ID 不一致 ({expected_tag}): expected={expected_id}, archive={sorted(valid_ids)}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 PY
+  )"
+  zstd -dc "$archive_file" | "$PYTHON_BIN" -B -c "$py_code" "$expected_tag" "$expected_id"
 }
 
 _extract_whitelisted_env() {
@@ -540,7 +726,16 @@ if [ "$NEED_BACKEND" -eq 1 ] && [ "$REMOTE_DOCKER_PLATFORM_NORM" != "$REMOTE_PLA
   exit 1
 fi
 
-# 2. Sync clean git tree for TARGET_SHA to remote builder via git bundle (no remote git credentials needed).
+# 2. Resolve effective backend build toggles on production via `docker compose config`
+#    (matches Compose .env interpolation rules; only boolean INSTALL_OBSERVABILITY is sent).
+PYPI_MIRROR_VAL="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}"
+FULL_CHROMIUM_VAL="${INSTALL_FULL_CHROMIUM:-}"
+INSTALL_OBSERVABILITY_VAL="false"
+if [ "$NEED_BACKEND" -eq 1 ]; then
+  INSTALL_OBSERVABILITY_VAL="$(_resolve_install_observability "$ENV_FILE")" || exit 1
+fi
+
+# 3. Sync clean git tree for TARGET_SHA to remote builder via git bundle (no remote git credentials needed).
 BUNDLE_FILE="${LOCAL_RUN_DIR}/repo.bundle"
 echo "[remote_build] Creating git bundle for ${SHORT_SHA}"
 _create_git_bundle_for_commit "$TARGET_SHA" "$BUNDLE_FILE" || {
@@ -554,14 +749,6 @@ if ! _rsync_with_retries "$BUNDLE_FILE" "${REMOTE_HOST}:${REMOTE_RUN_ABS}/repo.b
   exit 1
 fi
 rm -f "$BUNDLE_FILE"
-
-# 3. Resolve effective backend build toggles on production (only pass boolean INSTALL_OBSERVABILITY).
-PYPI_MIRROR_VAL="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}"
-FULL_CHROMIUM_VAL="${INSTALL_FULL_CHROMIUM:-}"
-INSTALL_OBSERVABILITY_VAL="false"
-if [ "$NEED_BACKEND" -eq 1 ]; then
-  INSTALL_OBSERVABILITY_VAL="$(_resolve_install_observability "$ENV_FILE")"
-fi
 
 REMOTE_SCRIPT="$(cat <<EOF
 set -euo pipefail
@@ -698,6 +885,12 @@ if [ "$NEED_BACKEND" -eq 1 ]; then
   EXPECTED_IMAGE_ID="$(tr -d '[:space:]' < "$BACKEND_ID_FILE")"
   if ! [[ "$EXPECTED_IMAGE_ID" =~ ^sha256:[0-9a-fA-F]{12,}$ ]]; then
     echo "ERROR: 镜像 ID 格式非法 (${EXPECTED_IMAGE_ID})，拒绝执行 docker load；可用 --local-build 在本机构建" >&2
+    exit 1
+  fi
+
+  echo "[remote_build] Verifying archive candidate tag & image ID before docker load (${BACKEND_TAG})"
+  if ! _verify_backend_archive_metadata "$BACKEND_ARCHIVE" "$BACKEND_TAG" "$EXPECTED_IMAGE_ID"; then
+    echo "ERROR: 后端镜像归档候选标签或镜像 ID 核对未通过，拒绝执行 docker load；已中止部署，可用 --local-build 在本机构建" >&2
     exit 1
   fi
 

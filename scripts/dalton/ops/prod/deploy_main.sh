@@ -1527,13 +1527,15 @@ _compose_has_crawler_strict() {
 }
 
 apply_backend() {
-  local out rc
+  local out="" rc=0
   if [ "$RECREATE" = "1" ]; then
     _populate_backend_compose_args || return 1
     save_container_logs "backend" "dalton-langalpha-backend-1"
-    out=$(docker compose "${BACKEND_COMPOSE_ARGS[@]}" up -d --no-deps backend 2>&1)
-    rc=$?
+    out=$(docker compose "${BACKEND_COMPOSE_ARGS[@]}" up -d --no-deps --no-build backend 2>&1) || rc=$?
     [ -n "$out" ] && printf '%s\n' "$out" | tail -2
+    if [ "$rc" -ne 0 ]; then
+      echo "ERROR: docker compose up --no-build backend 失败 (exit=${rc})；若本机缺少后端镜像，请先通过远程构建或 --local-build 生成镜像后再执行部署" >&2
+    fi
     return "$rc"
   fi
   docker restart dalton-langalpha-backend-1 >/dev/null
@@ -1611,9 +1613,12 @@ recreate_backend_and_crawler() {
   _verify_backend_crawler_compose_config "${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}" || return 1
   save_container_logs "backend" "dalton-langalpha-backend-1"
   save_container_logs "crawler" "dalton-langalpha-crawler-1"
-  out=$(docker compose "${BACKEND_COMPOSE_ARGS[@]}" up -d --no-deps --force-recreate backend crawler 2>&1) || rc=$?
+  out=$(docker compose "${BACKEND_COMPOSE_ARGS[@]}" up -d --no-deps --no-build --force-recreate backend crawler 2>&1) || rc=$?
   if [ -n "$out" ]; then
     printf '%s\n' "$out" | tail -3
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: docker compose up --no-build --force-recreate backend crawler 失败 (exit=${rc})；若本机缺少后端镜像，请先通过远程构建或 --local-build 生成镜像后再执行部署" >&2
   fi
   return "$rc"
 }

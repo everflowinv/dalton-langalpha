@@ -781,7 +781,7 @@ exit 0
     backend_up_idx = next(
         i
         for i, line in enumerate(trace_lines)
-        if "-f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps backend" in line
+        if "-f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --no-build backend" in line
     )
     crawler_logs_idx = trace_lines.index("docker:logs --timestamps dalton-langalpha-crawler-1")
     crawler_up_idx = next(

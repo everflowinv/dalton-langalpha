@@ -7,7 +7,10 @@ Covers:
     `VITE_*` public whitelist filtering (production secrets never sent to builder)
   - remote host unreachable (`ssh` fails) -> aborts cleanly without `docker load`, hints `--local-build`
   - archive SHA-256 mismatch -> aborts BEFORE `docker load` (never invokes `docker load`)
-  - loaded Docker image ID mismatch -> aborts after `docker load` and skips import check
+  - archive candidate tag / image ID mismatch -> aborts BEFORE `docker load` (never invokes `docker load`),
+    while post-load `docker image inspect` mismatch is still checked and skips import check
+  - `INSTALL_OBSERVABILITY` resolved via `docker compose config --format json` on prod (matches Compose
+    `.env` interpolation such as `INSTALL_OBSERVABILITY=${ENABLE_OTEL}`)
   - missing required env vars -> fails cleanly with no hardcoded host/dir defaults
 - `deploy_main.sh`:
   - default path calls `remote_build.sh` only for artifacts that need building (skips `--backend-tag`
@@ -15,10 +18,12 @@ Covers:
   - default path aborts on remote build failure without touching live services and prints
     `可用 --local-build 在本机构建`
   - `--local-build` skips `remote_build.sh` and runs the existing local build path
+  - `apply_backend` (`--recreate`) and `recreate_backend_and_crawler` pass `--no-build`
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -42,7 +47,11 @@ def _setup_remote_build_harness(
     *,
     ssh_unreachable: bool = False,
     corrupt_backend_archive: bool = False,
+    archive_wrong_image_id: bool = False,
+    archive_wrong_tag: bool = False,
+    archive_extra_latest_tag: bool = False,
     wrong_loaded_image_id: bool = False,
+    compose_config_fail: bool = False,
     remote_docker_info_platform: str = "linux/aarch64",
     remote_image_platform: str = "linux/arm64",
     extra_dotenv_lines: list[str] | None = None,
@@ -70,8 +79,22 @@ def _setup_remote_build_harness(
     local_docker_log = tmp_path / "local_docker.jsonl"
     rsync_log = tmp_path / "rsync.jsonl"
     ssh_log = tmp_path / "ssh.jsonl"
-    expected_image_id = "sha256:" + ("a" * 64)
-    loaded_image_id = ("sha256:" + ("b" * 64)) if wrong_loaded_image_id else expected_image_id
+    expected_config_bytes = json.dumps(
+        {"architecture": "arm64", "os": "linux", "config": {"Env": ["DALTON_TEST=1"]}},
+        sort_keys=True,
+    ).encode("utf-8")
+    expected_config_hex = hashlib.sha256(expected_config_bytes).hexdigest()
+    expected_image_id = f"sha256:{expected_config_hex}"
+
+    other_config_bytes = json.dumps(
+        {"architecture": "arm64", "os": "linux", "config": {"Env": ["DALTON_TEST=TAMPERED"]}},
+        sort_keys=True,
+    ).encode("utf-8")
+    other_config_hex = hashlib.sha256(other_config_bytes).hexdigest()
+
+    archive_config_bytes = other_config_bytes if archive_wrong_image_id else expected_config_bytes
+    archive_config_hex = other_config_hex if archive_wrong_image_id else expected_config_hex
+    loaded_image_id = f"sha256:{other_config_hex}" if wrong_loaded_image_id else expected_image_id
 
     shutil.copy2(_DOCKER_BUILD_SCRIPT, repo / "scripts/dalton/docker_build_backend.sh")
     shutil.copy2(_REMOTE_BUILD_SCRIPT, repo / "scripts/dalton/ops/prod/remote_build.sh")
@@ -172,10 +195,10 @@ sys.exit(1)
     )
     (remote_bin / "node").chmod(0o755)
 
-    # Fake remote docker: records compose build env/args, serves platform/id, writes tar payload on save.
+    # Fake remote docker: records compose build env/args, serves platform/id, writes real tar archive on save.
     (remote_bin / "docker").write_text(
         f"""#!/usr/bin/env python3
-import json, os, sys
+import io, json, os, sys, tarfile
 argv = sys.argv[1:]
 with open({str(remote_docker_log)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{
@@ -204,7 +227,27 @@ if argv[:2] == ["image", "inspect"]:
         print({expected_image_id!r})
     sys.exit(0)
 if argv[:1] == ["save"]:
-    sys.stdout.buffer.write(b"FAKE_DOCKER_IMAGE_ARCHIVE_PAYLOAD_V1")
+    saved_tag = argv[1] if len(argv) > 1 else "dalton-langalpha-backend:candidate-test"
+    if {archive_wrong_tag!r}:
+        repo_tags = ["dalton-langalpha-backend:wrong-candidate"]
+    elif {archive_extra_latest_tag!r}:
+        repo_tags = [saved_tag, "dalton-langalpha-backend:latest"]
+    else:
+        repo_tags = [saved_tag]
+    cfg_bytes = {archive_config_bytes!r}
+    cfg_name = {f"{archive_config_hex}.json"!r}
+    manifest_bytes = json.dumps([{{
+        "Config": cfg_name,
+        "RepoTags": repo_tags,
+        "Layers": [],
+    }}]).encode("utf-8")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, payload in ((cfg_name, cfg_bytes), ("manifest.json", manifest_bytes)):
+            ti = tarfile.TarInfo(name=name)
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+    sys.stdout.buffer.write(buf.getvalue())
     sys.exit(0)
 sys.exit(0)
 """,
@@ -212,13 +255,73 @@ sys.exit(0)
     )
     (remote_bin / "docker").chmod(0o755)
 
-    # Fake local docker: records load/inspect/run calls.
+    # Fake local docker: records compose config / load / inspect / run calls.
     (local_bin / "docker").write_text(
         f"""#!/usr/bin/env python3
-import json, sys
+import json, os, re, sys
 argv = sys.argv[1:]
 with open({str(local_docker_log)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"argv": argv}}) + "\\n")
+if argv[:1] == ["compose"] and "config" in argv:
+    if {compose_config_fail!r}:
+        sys.stderr.write("compose config simulated error\\n")
+        sys.exit(1)
+    env_file = ".env"
+    if "--env-file" in argv:
+        idx = argv.index("--env-file")
+        if idx + 1 < len(argv):
+            env_file = argv[idx + 1]
+    # Compose .env parsing with variable interpolation (shell env takes precedence over .env).
+    file_vars = {{}}
+    if os.path.isfile(env_file):
+        with open(env_file, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                single_quoted = False
+                if len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+                    v = v[1:-1]
+                    single_quoted = True
+                elif len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                    v = v[1:-1]
+                elif " #" in v:
+                    v = v.split(" #", 1)[0].rstrip()
+                if not single_quoted:
+                    def _sub(match):
+                        name = match.group(1)
+                        if name in os.environ:
+                            return os.environ[name]
+                        return file_vars.get(name, "")
+                    v = re.sub(r"\\$\\{{([A-Za-z_][A-Za-z0-9_]*)\\}}", _sub, v)
+                file_vars[k] = v
+    def _eff(name):
+        if name in os.environ:
+            return os.environ[name]
+        return file_vars.get(name, "")
+    raw_install = _eff("INSTALL_OBSERVABILITY")
+    raw_otel = _eff("OTEL_EXPORTER_OTLP_ENDPOINT")
+    # Mirrors docker-compose.yml: ${{INSTALL_OBSERVABILITY:-${{OTEL_EXPORTER_OTLP_ENDPOINT:+true}}}}
+    resolved_obs = raw_install if raw_install else ("true" if raw_otel else "")
+    print(json.dumps({{
+        "services": {{
+            "backend": {{
+                "build": {{
+                    "args": {{
+                        "INSTALL_OBSERVABILITY": resolved_obs,
+                    }}
+                }}
+            }}
+        }}
+    }}))
+    sys.exit(0)
 if argv[:1] == ["load"]:
     _ = sys.stdin.buffer.read()
     print("Loaded image: candidate")
@@ -391,12 +494,13 @@ def test_remote_build_happy_path_backend_frontend_gateway_and_vite_whitelist(tmp
     assert len(rsync_calls) >= 2
     assert all("--partial" in c["argv"] for c in rsync_calls)
 
-    # Local docker executed load -> image inspect -> run import check.
+    # Local docker executed compose config (INSTALL_OBSERVABILITY) -> load -> image inspect -> run import check.
     local_docker = _read_jsonl(Path(ctx["local_docker_log"]))
     verbs = [c["argv"][0] for c in local_docker]
-    assert verbs == ["load", "image", "run"]
-    assert tag in local_docker[2]["argv"]
-    assert "PYTHONPATH=/app/src" in local_docker[2]["argv"]
+    assert verbs == ["compose", "load", "image", "run"]
+    assert "config" in local_docker[0]["argv"] and "json" in local_docker[0]["argv"]
+    assert tag in local_docker[3]["argv"]
+    assert "PYTHONPATH=/app/src" in local_docker[3]["argv"]
 
     # Frontend & gateway artifacts extracted and complete.
     assert (fe_out / "index.html").is_file()
@@ -573,6 +677,11 @@ def test_remote_build_resolves_install_observability_boolean_on_prod(tmp_path: P
             ["INSTALL_OBSERVABILITY=false", f"OTEL_EXPORTER_OTLP_ENDPOINT={secret_otel_endpoint}"],
             "false",
         ),
+        (
+            "dotenv_interpolation_enable_otel",
+            ["ENABLE_OTEL=true", "INSTALL_OBSERVABILITY=${ENABLE_OTEL}"],
+            "true",
+        ),
         ("explicit_true", ["INSTALL_OBSERVABILITY=true"], "true"),
         ("default_false", [], "false"),
     ]
@@ -587,6 +696,7 @@ def test_remote_build_resolves_install_observability_boolean_on_prod(tmp_path: P
         env = os.environ.copy()
         env.pop("INSTALL_OBSERVABILITY", None)
         env.pop("OTEL_EXPORTER_OTLP_ENDPOINT", None)
+        env.pop("ENABLE_OTEL", None)
         env.update(
             {
                 "PATH": f"{ctx['local_bin']}:/usr/bin:/bin",
@@ -612,6 +722,10 @@ def test_remote_build_resolves_install_observability_boolean_on_prod(tmp_path: P
             check=False,
         )
         assert res.returncode == 0, f"{label}: {res.stdout}\n{res.stderr}"
+        local_docker = _read_jsonl(Path(ctx["local_docker_log"]))
+        compose_cfgs = [c for c in local_docker if c["argv"][:1] == ["compose"] and "config" in c["argv"]]
+        assert len(compose_cfgs) == 1, label
+        assert "--env-file" in compose_cfgs[0]["argv"], label
         remote_docker = _read_jsonl(Path(ctx["remote_docker_log"]))
         compose_builds = [c for c in remote_docker if c["argv"][:1] == ["compose"]]
         assert len(compose_builds) == 1, label
@@ -624,6 +738,42 @@ def test_remote_build_resolves_install_observability_boolean_on_prod(tmp_path: P
             for i in range(len(argv) - 1)
         ), f"{label}: {argv}"
         assert secret_otel_endpoint not in json.dumps(compose_builds[0]), label
+
+    # Failure in local `docker compose config` aborts cleanly before uploading or loading anything.
+    fail_dir = tmp_path / "compose_cfg_fail"
+    fail_dir.mkdir()
+    ctx_fail = _setup_remote_build_harness(fail_dir, compose_config_fail=True)
+    repo_f = Path(ctx_fail["repo"])
+    head_f = str(ctx_fail["head_sha"])
+    env_f = os.environ.copy()
+    env_f.update(
+        {
+            "PATH": f"{ctx_fail['local_bin']}:/usr/bin:/bin",
+            "DALTON_REPO_ROOT": str(repo_f),
+            "DALTON_REMOTE_BUILD_HOST": "fake-m4-builder",
+            "DALTON_REMOTE_BUILD_DIR": str(Path(ctx_fail["remote_home"]) / "dalton-remote-build"),
+            "DALTON_REMOTE_STAGING_DIR": str(ctx_fail["staging_dir"]),
+        }
+    )
+    res_f = subprocess.run(
+        [
+            "bash",
+            str(repo_f / "scripts/dalton/ops/prod/remote_build.sh"),
+            "--commit",
+            head_f,
+            "--backend-tag",
+            f"dalton-langalpha-backend:candidate-{head_f[:12]}",
+        ],
+        env=env_f,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_f.returncode != 0
+    assert "docker compose config 解析 INSTALL_OBSERVABILITY 失败" in res_f.stderr
+    assert "可用 --local-build 在本机构建" in res_f.stderr
+    assert _read_jsonl(Path(ctx_fail["rsync_log"])) == []
+    assert [c["argv"][0] for c in _read_jsonl(Path(ctx_fail["local_docker_log"]))] == ["compose"]
 
 
 def test_remote_build_aborts_when_remote_host_unreachable(tmp_path: Path) -> None:
@@ -701,44 +851,130 @@ def test_remote_build_aborts_without_docker_load_on_sha256_mismatch(tmp_path: Pa
     assert res.returncode != 0
     assert "SHA-256 校验不一致" in res.stderr
     assert "拒绝执行 docker load" in res.stderr
-    assert _read_jsonl(Path(ctx["local_docker_log"])) == []
+    local_verbs = [c["argv"][0] for c in _read_jsonl(Path(ctx["local_docker_log"]))]
+    assert "load" not in local_verbs
+    assert "image" not in local_verbs
+    assert "run" not in local_verbs
 
 
-def test_remote_build_aborts_on_image_id_mismatch_and_skips_import_check(tmp_path: Path) -> None:
-    ctx = _setup_remote_build_harness(tmp_path, wrong_loaded_image_id=True)
-    repo = Path(ctx["repo"])
-    head_sha = str(ctx["head_sha"])
-    tag = f"dalton-langalpha-backend:candidate-{head_sha[:12]}"
-
-    env = os.environ.copy()
-    env.update(
+def test_remote_build_aborts_before_docker_load_on_archive_id_or_tag_mismatch_and_keeps_post_load_inspect(
+    tmp_path: Path,
+) -> None:
+    # Case 1: archive config image ID does not match backend.image_id -> never invokes `docker load`.
+    c_id = tmp_path / "archive_id_mismatch"
+    c_id.mkdir()
+    ctx_id = _setup_remote_build_harness(c_id, archive_wrong_image_id=True)
+    repo_id = Path(ctx_id["repo"])
+    head_id = str(ctx_id["head_sha"])
+    tag_id = f"dalton-langalpha-backend:candidate-{head_id[:12]}"
+    env_id = os.environ.copy()
+    env_id.update(
         {
-            "PATH": f"{ctx['local_bin']}:/usr/bin:/bin",
-            "DALTON_REPO_ROOT": str(repo),
+            "PATH": f"{ctx_id['local_bin']}:/usr/bin:/bin",
+            "DALTON_REPO_ROOT": str(repo_id),
             "DALTON_REMOTE_BUILD_HOST": "fake-m4-builder",
-            "DALTON_REMOTE_BUILD_DIR": str(Path(ctx["remote_home"]) / "dalton-remote-build"),
-            "DALTON_REMOTE_STAGING_DIR": str(ctx["staging_dir"]),
+            "DALTON_REMOTE_BUILD_DIR": str(Path(ctx_id["remote_home"]) / "dalton-remote-build"),
+            "DALTON_REMOTE_STAGING_DIR": str(ctx_id["staging_dir"]),
         }
     )
-
-    res = subprocess.run(
+    res_id = subprocess.run(
         [
             "bash",
-            str(repo / "scripts/dalton/ops/prod/remote_build.sh"),
+            str(repo_id / "scripts/dalton/ops/prod/remote_build.sh"),
             "--commit",
-            head_sha,
+            head_id,
             "--backend-tag",
-            tag,
+            tag_id,
         ],
-        env=env,
+        env=env_id,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert res.returncode != 0
-    assert "镜像 ID 不一致" in res.stderr
-    local_docker = _read_jsonl(Path(ctx["local_docker_log"]))
-    assert [c["argv"][0] for c in local_docker] == ["load", "image"]
+    assert res_id.returncode != 0
+    assert "镜像 ID 不一致" in res_id.stderr
+    assert "拒绝执行 docker load" in res_id.stderr
+    local_verbs_id = [c["argv"][0] for c in _read_jsonl(Path(ctx_id["local_docker_log"]))]
+    assert "load" not in local_verbs_id
+    assert "image" not in local_verbs_id
+    assert "run" not in local_verbs_id
+
+    # Case 2: archive RepoTags mismatch or extra :latest tag -> never invokes `docker load`.
+    for label, flag_kwargs in (
+        ("wrong_tag", {"archive_wrong_tag": True}),
+        ("extra_latest_tag", {"archive_extra_latest_tag": True}),
+    ):
+        c_tag = tmp_path / label
+        c_tag.mkdir()
+        ctx_tag = _setup_remote_build_harness(c_tag, **flag_kwargs)
+        repo_tag = Path(ctx_tag["repo"])
+        head_tag = str(ctx_tag["head_sha"])
+        tag_t = f"dalton-langalpha-backend:candidate-{head_tag[:12]}"
+        env_tag = os.environ.copy()
+        env_tag.update(
+            {
+                "PATH": f"{ctx_tag['local_bin']}:/usr/bin:/bin",
+                "DALTON_REPO_ROOT": str(repo_tag),
+                "DALTON_REMOTE_BUILD_HOST": "fake-m4-builder",
+                "DALTON_REMOTE_BUILD_DIR": str(Path(ctx_tag["remote_home"]) / "dalton-remote-build"),
+                "DALTON_REMOTE_STAGING_DIR": str(ctx_tag["staging_dir"]),
+            }
+        )
+        res_tag = subprocess.run(
+            [
+                "bash",
+                str(repo_tag / "scripts/dalton/ops/prod/remote_build.sh"),
+                "--commit",
+                head_tag,
+                "--backend-tag",
+                tag_t,
+            ],
+            env=env_tag,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_tag.returncode != 0, label
+        assert "拒绝执行 docker load" in res_tag.stderr, label
+        local_verbs_tag = [c["argv"][0] for c in _read_jsonl(Path(ctx_tag["local_docker_log"]))]
+        assert "load" not in local_verbs_tag, label
+
+    # Case 3: archive matches expected ID, so docker load runs, then post-load inspect returns mismatch ->
+    # aborts and skips import check.
+    c_post = tmp_path / "post_load_inspect_mismatch"
+    c_post.mkdir()
+    ctx_post = _setup_remote_build_harness(c_post, wrong_loaded_image_id=True)
+    repo_post = Path(ctx_post["repo"])
+    head_post = str(ctx_post["head_sha"])
+    tag_post = f"dalton-langalpha-backend:candidate-{head_post[:12]}"
+    env_post = os.environ.copy()
+    env_post.update(
+        {
+            "PATH": f"{ctx_post['local_bin']}:/usr/bin:/bin",
+            "DALTON_REPO_ROOT": str(repo_post),
+            "DALTON_REMOTE_BUILD_HOST": "fake-m4-builder",
+            "DALTON_REMOTE_BUILD_DIR": str(Path(ctx_post["remote_home"]) / "dalton-remote-build"),
+            "DALTON_REMOTE_STAGING_DIR": str(ctx_post["staging_dir"]),
+        }
+    )
+    res_post = subprocess.run(
+        [
+            "bash",
+            str(repo_post / "scripts/dalton/ops/prod/remote_build.sh"),
+            "--commit",
+            head_post,
+            "--backend-tag",
+            tag_post,
+        ],
+        env=env_post,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_post.returncode != 0
+    assert "加载后的后端镜像 ID 不一致" in res_post.stderr
+    local_verbs_post = [c["argv"][0] for c in _read_jsonl(Path(ctx_post["local_docker_log"]))]
+    assert local_verbs_post == ["compose", "load", "image"]
 
 
 def test_remote_build_requires_env_vars_without_hardcoded_defaults(tmp_path: Path) -> None:
@@ -1066,3 +1302,62 @@ def test_deploy_main_local_build_flag_uses_local_path_and_skips_remote_build(tmp
     events = Path(ctx["events_trace"]).read_text(encoding="utf-8").splitlines()
     assert "frontend_build:start" in events
     assert any(e.startswith("docker:compose_build:") for e in events)
+
+
+def test_deploy_main_compose_up_uses_no_build_and_fails_with_hint_on_missing_image(tmp_path: Path) -> None:
+    deploy_script = _REPO_ROOT / "scripts/dalton/ops/prod/deploy_main.sh"
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    docker_trace = tmp_path / "docker_trace.log"
+    (fake_bin / "docker").write_text(
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{docker_trace}"
+if [ "$1" = "compose" ] && [[ "$*" == *" config --format json"* ]]; then
+  printf '{{"name":"dalton-langalpha","services":{{"backend":{{"image":"dalton-langalpha-backend:latest"}},"crawler":{{"image":"dalton-langalpha-backend:latest"}}}}}}\\n'
+  exit 0
+fi
+if [ "$1" = "compose" ] && [[ "$*" == *" up "* ]]; then
+  echo "no such image: dalton-langalpha-backend:latest (--no-build refused implicit build)" >&2
+  exit 1
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (fake_bin / "docker").chmod(0o755)
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(tmp_path),
+            "DALTON_CONTAINER_LOG_DIR": str(tmp_path / "container_logs"),
+        }
+    )
+
+    res_be = subprocess.run(
+        ["bash", "-c", f'DALTON_DEPLOY_LIB_ONLY=1 source "{deploy_script}" && RECREATE=1 && apply_backend'],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_be.returncode != 0
+    assert "--no-build" in res_be.stderr
+    assert "--local-build" in res_be.stderr
+
+    res_both = subprocess.run(
+        ["bash", "-c", f'DALTON_DEPLOY_LIB_ONLY=1 source "{deploy_script}" && recreate_backend_and_crawler'],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_both.returncode != 0
+    assert "--no-build" in res_both.stderr
+    assert "--local-build" in res_both.stderr
+
+    up_lines = [line for line in docker_trace.read_text(encoding="utf-8").splitlines() if " up " in line]
+    assert len(up_lines) == 2
+    assert "up -d --no-deps --no-build backend" in up_lines[0]
+    assert "up -d --no-deps --no-build --force-recreate backend crawler" in up_lines[1]

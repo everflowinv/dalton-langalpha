@@ -789,7 +789,7 @@ def test_image_rebuilt_for_python_and_chart_render_inputs_with_candidate_tag_and
         idx_promote = events.index(f"docker:tag:{candidate_tag}->dalton-langalpha-backend:latest")
         idx_fe_start = events.index("frontend_build:start")
         idx_recreate = events.index(
-            "docker:compose_up:compose -p dalton-langalpha -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --force-recreate backend crawler"
+            "docker:compose_up:compose -p dalton-langalpha -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --no-build --force-recreate backend crawler"
         )
 
         assert idx_tag_rb < idx_build < idx_run < idx_promote < idx_fe_start < idx_recreate, (
@@ -906,7 +906,7 @@ def test_revert_after_image_rebuild_restores_rollback_tag_and_recreates_with_sam
 
     idx_restore_tag = post_reset.index(f"docker:tag:{rollback_tag}->dalton-langalpha-backend:latest")
     idx_revert_recreate = post_reset.index(
-        "docker:compose_up:compose -p dalton-langalpha -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --force-recreate backend crawler"
+        "docker:compose_up:compose -p dalton-langalpha -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --no-build --force-recreate backend crawler"
     )
     assert idx_restore_tag < idx_revert_recreate, f"Unexpected post-reset order: {post_reset}"
     assert not any(e.startswith("docker:restart:") for e in post_reset)
