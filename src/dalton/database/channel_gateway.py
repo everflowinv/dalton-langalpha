@@ -20609,6 +20609,14 @@ async def consume_discord_context_menu_draft(
                                 }
                             )
 
+                        # The lease was checked before waiting on the inbound lock; recheck it
+                        # so a wait that outlasted it cannot consume the draft.
+                        if gateway_epoch is not None or require_gateway_epoch:
+                            await wx_db.recheck_gateway_epoch_in_tx(
+                                cur,
+                                gateway_epoch,
+                                required=require_gateway_epoch,
+                            )
                         await cur.execute(
                             """
                             UPDATE dalton_channel_context_menu_drafts
