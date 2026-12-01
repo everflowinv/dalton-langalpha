@@ -658,6 +658,7 @@ async def test_rereview_block_after_revision_reports_incomplete() -> None:
     result = await _run("initial-coverage", IC_PARAMS, host)
 
     assert result["ok"] is False
+    assert "修订引入事实错误" in result["blocked"]
     assert any(item.startswith("复审 block") for item in result["incomplete"])
     assert "修订 1" in host.labels()
 
@@ -3008,115 +3009,185 @@ async def test_full_existing_draft_with_stale_model_updates_affected_sections(
     assert "更新受影响的预测、估值、表格与全部 model: 引用" in host_b.prompts[labels_b.index("成稿")]
 
 
-# ------------------------------------------------- lane 153 r1: 2 in-run rounds & 3-round PM handoff
+# ------------------------------------------------- lane 153: shared review-loop controls & PM handoff
+
+_DEEP_NO_MODEL_PARAMS: dict[str, Any] = {
+    "ticker": "META",
+    "quarter": "FY26Q3",
+    "workspace_dir": ".",
+    "release_date": "2026-10-28",
+    "model_path": None,
+    "preview_predictions": None,
+}
+_BULLBEAR_PARAMS: dict[str, Any] = {
+    "ticker": "META",
+    "company": "Meta Platforms",
+    "workspace_dir": ".",
+    "as_of": "2026-10-23",
+}
+
+_REVIEW_LOOP_SPECS = [
+    (
+        "initial-coverage",
+        IC_PARAMS,
+        "审稿",
+        "复审 1",
+        "复审 2",
+        "./drafts/2026-10-23-initial-coverage.md",
+        "./research/2026-10-23-ic/review-open-items.md",
+        False,
+    ),
+    (
+        "earnings-deep-update",
+        _DEEP_NO_MODEL_PARAMS,
+        "审稿",
+        "复审 1",
+        "复审 2",
+        "./drafts/2026-10-28-deep-FY26Q3.md",
+        "./research/2026-10-28-deep-FY26Q3/review-open-items.md",
+        False,
+    ),
+    (
+        "full-coverage",
+        FC_PARAMS,
+        "独立审稿",
+        "复审 1",
+        "复审 2",
+        "./drafts/2026-10-23-memo.md",
+        "./research/2026-10-23-fc/review-open-items.md",
+        True,
+    ),
+    (
+        "bullbear-doc",
+        _BULLBEAR_PARAMS,
+        "META 审稿",
+        "META 复审 1",
+        "META 复审 2",
+        "./drafts/2026-10-23-bullbear.md",
+        "./research/2026-10-23-bullbear/review-open-items.md",
+        False,
+    ),
+    (
+        "topic-research",
+        TOPIC_PARAMS,
+        "独立审稿",
+        "复审 1",
+        "复审 2",
+        "./drafts/2026-10-23-topic-ai-capex.md",
+        "./research/2026-10-23-topic-ai-capex/review-open-items.md",
+        False,
+    ),
+]
+
+
+def _make_review_loop_host(
+    tmp_path: Path, workflow: str, needs_fc_host: bool, by_label: dict[str, Any]
+) -> ScriptedHost:
+    if needs_fc_host:
+        ws = tmp_path / f"{workflow}_ws"
+        ws.mkdir(exist_ok=True)
+        return _fc_host(ws, by_label=by_label, revise_modes={"修订 1": "keep", "修订 2": "keep"})
+    return ScriptedHost(by_label=by_label)
 
 
 @pytest.mark.asyncio
-async def test_initial_coverage_rereview_revise_without_reunderwrite_runs_second_round_in_same_run() -> None:
-    """When 复审 1 returns revise and needs_reunderwrite is false, initial-coverage
-    directly executes 修订 2 -> 语言审查 2 -> 复审 2 in the same run; even if
-    语言审查 2 edits the draft, 复审 2 (round 3) reviews the polished draft directly
-    and pass never triggers a 4th review (终稿审稿)."""
-    host = ScriptedHost(
-        by_label={
-            "审稿": {"verdict": "revise", "summary": "补证据", "must_fix": ["补 Q3 证据"]},
-            "修订 1": {
-                "files": [
-                    "./drafts/2026-10-23-initial-coverage.md",
-                    "./research/2026-10-23-ic/questions.md",
-                    "./research/2026-10-23-ic/underwriting-summary.md",
-                ],
-                "summary": "第 1 轮修订",
-                "sha256": "b" * 64,
-                "needs_reunderwrite": False,
-                "underwriting_version": 1,
-            },
-            "复审 1": {"verdict": "revise", "summary": "仍有细节未清", "must_fix": ["澄清利润率口径"]},
-            "修订 2": {
-                "files": [
-                    "./drafts/2026-10-23-initial-coverage.md",
-                    "./research/2026-10-23-ic/questions.md",
-                    "./research/2026-10-23-ic/underwriting-summary.md",
-                ],
-                "summary": "第 2 轮修订",
-                "sha256": "c" * 64,
-                "needs_reunderwrite": False,
-                "underwriting_version": 1,
-            },
-            "语言审查 2": {
-                "files": ["./drafts/2026-10-23-initial-coverage.md"],
-                "summary": "润色改字",
-                "sha256": "d" * 64,
-            },
-            "复审 2": {"verdict": "pass", "summary": "全部解决", "must_fix": []},
-        }
-    )
-    result = await _run("initial-coverage", IC_PARAMS, host)
+@pytest.mark.parametrize(
+    ("workflow", "params", "r1_label", "r2_label", "r3_label", "draft_path", "open_items_path", "needs_fc_host"),
+    _REVIEW_LOOP_SPECS,
+    ids=[spec[0] for spec in _REVIEW_LOOP_SPECS],
+)
+async def test_review_loop_three_revise_rounds_hands_off_to_pm(
+    tmp_path: Path,
+    workflow: str,
+    params: dict[str, Any],
+    r1_label: str,
+    r2_label: str,
+    r3_label: str,
+    draft_path: str,
+    open_items_path: str,
+    needs_fc_host: bool,
+) -> None:
+    """Across all 5 review-loop workflows, 3 consecutive revise rounds write
+    review-open-items.md from round 3's must_fix and end with PM handoff."""
+    by_label = {
+        r1_label: {"verdict": "revise", "summary": "r1", "must_fix": ["首轮项 A"]},
+        r2_label: {"verdict": "revise", "summary": "r2", "must_fix": ["次轮项 B"]},
+        r3_label: {
+            "verdict": "revise",
+            "summary": "r3 仍未过",
+            "must_fix": ["终轮未决项 1", "终轮未决项 2"],
+        },
+    }
+    host = _make_review_loop_host(tmp_path, workflow, needs_fc_host, by_label)
+    res = await _run(workflow, params, host)
 
-    assert result["ok"] is True, result["incomplete"]
-    assert result["revise_rounds"] == 2
-    assert result["review_rounds"] == 3
+    assert res["ok"] is False
+    assert res["handoff_to_pm"] is True
+    assert res["do_not_resume"] is True
+    assert res["review_rounds"] == 3
+    assert res["revise_rounds"] == 2
+    assert res["review_open_items"] == open_items_path
+    assert res["open_items"] == ["终轮未决项 1", "终轮未决项 2"]
+    assert "不要再续跑" in res["pm_instruction"]
+    assert "向用户报告剩余问题" in res["pm_instruction"]
+    assert "resume_hint" not in res
     labels = host.labels()
-    assert (
-        labels.index("审稿")
-        < labels.index("修订 1")
-        < labels.index("复审 1")
-        < labels.index("修订 2")
-        < labels.index("语言审查 2")
-        < labels.index("复审 2")
-    )
-    assert labels.count("语言审查 1") == 1
-    assert labels.count("语言审查 2") == 1
-    assert "终稿审稿" not in labels, "round-3 pass after 语言审查 2 must not trigger a 4th review"
-    assert ("d" * 64) in host.prompts[labels.index("复审 2")], "复审 2 must review the lang2 draft hash"
-    # Prompt rules: round 1 lists all must_fix; follow-ups only check prior must_fix & new edits
-    assert "一次列全所有 must_fix" in host.prompts[labels.index("审稿")]
-    assert "只核对上一轮 must_fix 是否全部解决" in host.prompts[labels.index("复审 1")]
-    assert "只核对上一轮 must_fix 是否全部解决" in host.prompts[labels.index("复审 2")]
-
-
-@pytest.mark.asyncio
-async def test_initial_coverage_round3_revise_writes_open_items_and_hands_off_to_pm() -> None:
-    """Round 3 review still not pass writes ${R}/review-open-items.md from the last
-    round's must_fix and ends with PM handoff telling the main agent not to resume."""
-    host = ScriptedHost(
-        by_label={
-            "审稿": {"verdict": "revise", "summary": "r1", "must_fix": ["项 A"]},
-            "复审 1": {"verdict": "revise", "summary": "r2", "must_fix": ["项 B"]},
-            "复审 2": {
-                "verdict": "revise",
-                "summary": "r3 仍未过",
-                "must_fix": ["补强分部加总校验", "核对退出倍数依据"],
-            },
-        }
-    )
-    result = await _run("initial-coverage", IC_PARAMS, host)
-
-    assert result["ok"] is False
-    assert result["handoff_to_pm"] is True
-    assert result["do_not_resume"] is True
-    assert result["review_rounds"] == 3
-    assert result["revise_rounds"] == 2
-    assert result["review_open_items"] == "./research/2026-10-23-ic/review-open-items.md"
-    assert result["open_items"] == ["补强分部加总校验", "核对退出倍数依据"]
-    assert "不要再续跑" in result["pm_instruction"]
-    assert "向用户报告剩余问题" in result["pm_instruction"]
-    assert "resume_hint" not in result
-    labels = host.labels()
+    assert labels.index("语言审查 2") < labels.index(r3_label)
     assert "审稿未决清单" in labels
     open_prompt = host.prompts[labels.index("审稿未决清单")]
-    assert "./research/2026-10-23-ic/review-open-items.md" in open_prompt
-    assert "补强分部加总校验" in open_prompt and "核对退出倍数依据" in open_prompt
-    assert labels.index("语言审查 2") < labels.index("复审 2")
+    assert open_items_path in open_prompt
+    assert "终轮未决项 1" in open_prompt and "终轮未决项 2" in open_prompt
+    assert "一次列全所有 must_fix" in host.prompts[labels.index(r1_label)]
+    assert "只核对上一轮 must_fix 是否全部解决" in host.prompts[labels.index(r2_label)]
     assert "笔记语言审查" not in labels
     assert "产物核验" not in labels
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow", "params", "r1_label", "r2_label", "r3_label", "draft_path", "_open_items_path", "needs_fc_host"),
+    _REVIEW_LOOP_SPECS,
+    ids=[spec[0] for spec in _REVIEW_LOOP_SPECS],
+)
+async def test_review_loop_lang2_before_round3_pass_no_fourth_review(
+    tmp_path: Path,
+    workflow: str,
+    params: dict[str, Any],
+    r1_label: str,
+    r2_label: str,
+    r3_label: str,
+    draft_path: str,
+    _open_items_path: str,
+    needs_fc_host: bool,
+) -> None:
+    """Across all 5 review-loop workflows, 语言审查 2 runs BEFORE the 3rd (last)
+    review round; even when 语言审查 2 edits the draft, round-3 pass binds directly
+    to the polished draft hash and never triggers a 4th review (终稿审稿)."""
+    lang2_sha = "9" * 64
+    by_label = {
+        r1_label: {"verdict": "revise", "summary": "需修订", "must_fix": ["补强核心论证"]},
+        r2_label: {"verdict": "revise", "summary": "仍有细节", "must_fix": ["核对关键口径"]},
+        "语言审查 2": {"files": [draft_path], "summary": "语言润色改动", "sha256": lang2_sha},
+        r3_label: {"verdict": "pass", "summary": "通过", "must_fix": []},
+    }
+    host = _make_review_loop_host(tmp_path, workflow, needs_fc_host, by_label)
+    res = await _run(workflow, params, host)
+
+    assert res["ok"] is True, res["incomplete"]
+    assert res["review_rounds"] == 3
+    assert res["revise_rounds"] == 2
+    labels = host.labels()
+    assert labels.index("语言审查 2") < labels.index(r3_label)
+    assert labels.count("语言审查 2") == 1
+    assert "终稿审稿" not in labels, "round-3 pass after 语言审查 2 must not trigger a 4th review"
+    assert lang2_sha in host.prompts[labels.index(r3_label)], "round-3 review must review the lang2 draft hash"
+
+
+@pytest.mark.asyncio
 async def test_initial_coverage_prior_review_rounds_read_back_caps_at_three() -> None:
-    """Resuming with __prior_review_rounds=2 hits the 3-round cap on the very first
-    fresh revise review; a replayed review (server keeps __review_rounds=1) does not double-count."""
-    # Case A: prior_review_rounds=2 -> fresh 审稿 is round 3 -> immediate PM handoff
+    """Resuming with __prior_review_rounds=2 runs 语言审查 2 before fresh round-3
+    审稿 and caps at 3; a replayed review (server keeps __review_rounds=1) does not double-count."""
+    # Case A: prior_review_rounds=2 -> 语言审查 2 runs before fresh round-3 审稿 -> PM handoff
     host_cap = ScriptedHost(
         by_label={"审稿": {"verdict": "revise", "summary": "第 3 轮仍未过", "must_fix": ["剩余项 Z"]}}
     )
@@ -3127,8 +3198,10 @@ async def test_initial_coverage_prior_review_rounds_read_back_caps_at_three() ->
     assert res_cap["handoff_to_pm"] is True
     assert res_cap["review_rounds"] == 3
     assert res_cap["revise_rounds"] == 0
-    assert "修订 1" not in host_cap.labels()
-    assert "审稿未决清单" in host_cap.labels()
+    labels_cap = host_cap.labels()
+    assert labels_cap.index("语言审查 2") < labels_cap.index("审稿")
+    assert "修订 1" not in labels_cap
+    assert "审稿未决清单" in labels_cap
 
     # Case B: prior_review_rounds=1 + replayed 审稿 (server reports __review_rounds=1) ->
     # stays at 1, runs 2 in-run rounds with 语言审查 2 before round 3 复审 2 to pass at 3
@@ -3151,181 +3224,6 @@ async def test_initial_coverage_prior_review_rounds_read_back_caps_at_three() ->
     assert res_replay["review_rounds"] == 3
     assert res_replay["revise_rounds"] == 2
     assert "终稿审稿" not in host_replay.labels()
-
-
-@pytest.mark.asyncio
-async def test_other_review_loop_workflows_cap_at_three_rounds_with_pm_handoff() -> None:
-    """earnings-deep-update, bullbear-doc, and topic-research enforce the same 3-round
-    cumulative review cap, write review-open-items.md, and end with PM handoff."""
-    revise = {"verdict": "revise", "summary": "仍有问题", "must_fix": ["修正核心口径"]}
-
-    # 1. earnings-deep-update (no model)
-    deep_params = {
-        "ticker": "META",
-        "quarter": "FY26Q3",
-        "workspace_dir": ".",
-        "release_date": "2026-10-28",
-        "model_path": None,
-        "preview_predictions": None,
-    }
-    deep_host = ScriptedHost(by_label={"审稿": revise, "复审 1": revise, "复审 2": revise})
-    deep_res = await _run("earnings-deep-update", deep_params, deep_host)
-    assert deep_res["ok"] is False
-    assert deep_res["handoff_to_pm"] is True
-    assert deep_res["do_not_resume"] is True
-    assert deep_res["review_rounds"] == 3
-    assert deep_res["revise_rounds"] == 2
-    assert deep_res["review_open_items"] == "./research/2026-10-28-deep-FY26Q3/review-open-items.md"
-    assert "不要再续跑" in deep_res["pm_instruction"]
-    assert "一次列全所有 must_fix" in deep_host.prompts[deep_host.labels().index("审稿")]
-    assert "审稿未决清单" in deep_host.labels()
-
-    # 2. earnings-deep-update with prior_review_rounds=2 -> stops on round 3 without 修订 1
-    deep_res_prior = await _run(
-        "earnings-deep-update",
-        {**deep_params, "__prior_review_rounds": 2},
-        ScriptedHost(by_label={"审稿": revise}),
-    )
-    assert deep_res_prior["handoff_to_pm"] is True
-    assert deep_res_prior["review_rounds"] == 3
-    assert deep_res_prior["revise_rounds"] == 0
-
-    # 3. bullbear-doc
-    bb_params = {
-        "ticker": "META",
-        "company": "Meta Platforms",
-        "workspace_dir": ".",
-        "as_of": "2026-10-23",
-    }
-    bb_host = ScriptedHost(
-        by_label={"META 审稿": revise, "META 复审 1": revise, "META 复审 2": revise}
-    )
-    bb_res = await _run("bullbear-doc", bb_params, bb_host)
-    assert bb_res["ok"] is False
-    assert bb_res["handoff_to_pm"] is True
-    assert bb_res["do_not_resume"] is True
-    assert bb_res["review_rounds"] == 3
-    assert bb_res["review_open_items"] == "./research/2026-10-23-bullbear/review-open-items.md"
-    assert "不要再续跑" in bb_res["pm_instruction"]
-    assert "审稿未决清单" in bb_host.labels()
-
-    # 4. topic-research
-    topic_host = ScriptedHost(
-        by_label={"独立审稿": revise, "复审 1": revise, "复审 2": revise}
-    )
-    topic_res = await _run("topic-research", TOPIC_PARAMS, topic_host)
-    assert topic_res["ok"] is False
-    assert topic_res["handoff_to_pm"] is True
-    assert topic_res["do_not_resume"] is True
-    assert topic_res["review_rounds"] == 3
-    assert topic_res["review_open_items"] == "./research/2026-10-23-topic-ai-capex/review-open-items.md"
-    assert "不要再续跑" in topic_res["pm_instruction"]
-    assert "审稿未决清单" in topic_host.labels()
-
-
-@pytest.mark.asyncio
-async def test_lang2_before_round3_pass_does_not_trigger_fourth_review_across_all_five_workflows(
-    tmp_path: Path,
-) -> None:
-    """Across all 5 review-loop workflows, 语言审查 2 runs BEFORE the 3rd (last)
-    available review round; even when 语言审查 2 edits the draft (changing its sha256),
-    round-3 pass binds directly to the polished draft and never triggers a 4th review."""
-    revise = {"verdict": "revise", "summary": "需修订", "must_fix": ["补强核心论证"]}
-    pass_v = {"verdict": "pass", "summary": "通过", "must_fix": []}
-    lang2_edit = {"files": ["draft.md"], "summary": "语言润色改动", "sha256": "9" * 64}
-
-    # 1. initial-coverage
-    ic_host = ScriptedHost(
-        by_label={
-            "审稿": revise,
-            "复审 1": revise,
-            "语言审查 2": {**lang2_edit, "files": ["./drafts/2026-10-23-initial-coverage.md"]},
-            "复审 2": pass_v,
-        }
-    )
-    ic_res = await _run("initial-coverage", IC_PARAMS, ic_host)
-    assert ic_res["ok"] is True, ic_res["incomplete"]
-    assert ic_res["review_rounds"] == 3
-    assert ic_host.labels().index("语言审查 2") < ic_host.labels().index("复审 2")
-    assert "终稿审稿" not in ic_host.labels()
-
-    # 2. earnings-deep-update (no model)
-    deep_params = {
-        "ticker": "META",
-        "quarter": "FY26Q3",
-        "workspace_dir": ".",
-        "release_date": "2026-10-28",
-        "model_path": None,
-        "preview_predictions": None,
-    }
-    deep_host = ScriptedHost(
-        by_label={
-            "审稿": revise,
-            "复审 1": revise,
-            "语言审查 2": {**lang2_edit, "files": ["./drafts/2026-10-28-deep-FY26Q3.md"]},
-            "复审 2": pass_v,
-        }
-    )
-    deep_res = await _run("earnings-deep-update", deep_params, deep_host)
-    assert deep_res["ok"] is True, deep_res["incomplete"]
-    assert deep_res["review_rounds"] == 3
-    assert deep_host.labels().index("语言审查 2") < deep_host.labels().index("复审 2")
-    assert "终稿审稿" not in deep_host.labels()
-
-    # 3. full-coverage
-    fc_ws = tmp_path / "fc_no_4th"
-    fc_ws.mkdir()
-    fc_host = _fc_host(
-        fc_ws,
-        by_label={
-            "独立审稿": revise,
-            "复审 1": revise,
-            "语言审查 2": {**lang2_edit, "files": ["./drafts/2026-10-23-memo.md"]},
-            "复审 2": pass_v,
-        },
-        revise_modes={"修订 1": "keep", "修订 2": "keep"},
-    )
-    fc_res = await _run("full-coverage", FC_PARAMS, fc_host)
-    assert fc_res["ok"] is True, fc_res["incomplete"]
-    assert fc_res["review_rounds"] == 3
-    assert fc_host.labels().index("语言审查 2") < fc_host.labels().index("复审 2")
-    assert "终稿审稿" not in fc_host.labels()
-
-    # 4. bullbear-doc
-    bb_params = {
-        "ticker": "META",
-        "company": "Meta Platforms",
-        "workspace_dir": ".",
-        "as_of": "2026-10-23",
-    }
-    bb_host = ScriptedHost(
-        by_label={
-            "META 审稿": revise,
-            "META 复审 1": revise,
-            "语言审查 2": {**lang2_edit, "files": ["./drafts/2026-10-23-bullbear.md"]},
-            "META 复审 2": pass_v,
-        }
-    )
-    bb_res = await _run("bullbear-doc", bb_params, bb_host)
-    assert bb_res["ok"] is True, bb_res["incomplete"]
-    assert bb_res["review_rounds"] == 3
-    assert bb_host.labels().index("语言审查 2") < bb_host.labels().index("META 复审 2")
-    assert "终稿审稿" not in bb_host.labels()
-
-    # 5. topic-research
-    topic_host = ScriptedHost(
-        by_label={
-            "独立审稿": revise,
-            "复审 1": revise,
-            "语言审查 2": {**lang2_edit, "files": ["./drafts/2026-10-23-topic-ai-capex.md"]},
-            "复审 2": pass_v,
-        }
-    )
-    topic_res = await _run("topic-research", TOPIC_PARAMS, topic_host)
-    assert topic_res["ok"] is True, topic_res["incomplete"]
-    assert topic_res["review_rounds"] == 3
-    assert topic_host.labels().index("语言审查 2") < topic_host.labels().index("复审 2")
-    assert "终稿审稿" not in topic_host.labels()
 
 
 @pytest.mark.asyncio

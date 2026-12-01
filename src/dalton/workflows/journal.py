@@ -449,14 +449,218 @@ class WorkflowJournal:
         return 0
 
     async def load_prior_result(self) -> dict[str, Any] | None:
-        """Read the resumed run's final ``result.json`` when present."""
+        """Read the resumed run's final ``result.json`` when present.
+
+        If the immediately resumed run died before writing ``result.json`` and
+        had not yet completed a report review, follow ``resume.json`` back along
+        the resume chain (bounded) to preserve an uncompleted ``reunderwrite_pause``.
+        """
         if not self.journal_source:
             return None
         try:
             doc = await _read_json(self.backend, f"{self.journal_source}/result.json")
         except Exception:
+            doc = None
+        if isinstance(doc, dict):
+            return doc
+
+        # Crashed run wrote no result.json: if it had not yet completed a report
+        # review, inherit an active reunderwrite_pause from its resume ancestor.
+        try:
+            index = await self._load_resume_index()
+        except Exception:
+            index = {}
+        from src.dalton.publish.review import reviewer_reply_error
+
+        has_completed_review = any(
+            entry.get("status") == "ok"
+            and _is_report_reviewer_entry(entry)
+            and reviewer_reply_error(entry.get("result")) is None
+            for entries in index.values()
+            for entry in entries
+        )
+        if has_completed_review:
             return None
-        return doc if isinstance(doc, dict) else None
+
+        cur_dir = self.journal_source
+        visited = {cur_dir}
+        for _ in range(5):
+            try:
+                marker = await _read_json(self.backend, f"{cur_dir}/resume.json")
+            except Exception:
+                break
+            prev_dir = (
+                str(marker.get("resumed_from") or "").strip()
+                if isinstance(marker, dict)
+                else ""
+            )
+            if not prev_dir or prev_dir in visited:
+                break
+            visited.add(prev_dir)
+            try:
+                prev_doc = await _read_json(self.backend, f"{prev_dir}/result.json")
+            except Exception:
+                prev_doc = None
+            if isinstance(prev_doc, dict):
+                pause = prev_doc.get("reunderwrite_pause")
+                if isinstance(pause, dict):
+                    return {"reunderwrite_pause": pause}
+                return None
+            cur_dir = prev_dir
+        return None
+
+    async def _attached_files_match(self, entry: dict[str, Any]) -> bool:
+        attached_meta = entry.get("attached_files")
+        if not isinstance(attached_meta, list) or not attached_meta:
+            return True
+        att_paths = [
+            str(a.get("path") or "").strip()
+            for a in attached_meta
+            if isinstance(a, dict) and str(a.get("path") or "").strip()
+        ]
+        if not att_paths:
+            return True
+        cur_att = await digest_paths(self.backend, att_paths)
+        for a in attached_meta:
+            if not isinstance(a, dict):
+                continue
+            ap = str(a.get("path") or "").strip()
+            if ap and cur_att.get(ap) != a.get("sha256"):
+                return False
+        return True
+
+    async def find_latest_review_for_draft(
+        self,
+        review_draft: str,
+        *,
+        current_sha: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the latest valid report-review journal entry matching ``review_draft``'s
+        current on-disk SHA-256 across all labels in the resumed run, or ``None``."""
+        if not self.journal_source or not review_draft:
+            return None
+        index = await self._load_resume_index()
+        sha = current_sha
+        if not isinstance(sha, str) or len(sha) != 64:
+            sha = (await digest_paths(self.backend, [str(review_draft)])).get(
+                str(review_draft)
+            )
+        if not isinstance(sha, str) or len(sha) != 64:
+            return None
+
+        target_norm = _norm_rel_path(review_draft)
+        candidates: list[dict[str, Any]] = []
+        for entries in index.values():
+            for entry in entries:
+                if (
+                    entry.get("status") != "ok"
+                    or entry.get("replayable") is not True
+                    or not _is_report_reviewer_entry(entry)
+                    or _norm_rel_path(entry.get("review_draft")) != target_norm
+                    or entry.get("draft_sha256") != sha
+                ):
+                    continue
+                candidates.append(entry)
+        if not candidates:
+            return None
+
+        candidates.sort(
+            key=lambda e: (
+                e.get("seq") if isinstance(e.get("seq"), int) else 0,
+                e.get("recorded_at") if isinstance(e.get("recorded_at"), (int, float)) else 0.0,
+            ),
+            reverse=True,
+        )
+        from src.dalton.publish.review import reviewer_reply_error
+
+        for entry in candidates:
+            result = entry.get("result")
+            if reviewer_reply_error(result) is not None:
+                continue
+            if not await self._attached_files_match(entry):
+                continue
+            artifacts = entry.get("artifacts") or []
+            if artifacts:
+                current_digests = await digest_paths(
+                    self.backend, [a["path"] for a in artifacts]
+                )
+                matched, _ = await self._artifacts_match_or_superseded(
+                    entry, artifacts, current_digests, index
+                )
+                if not matched:
+                    continue
+            return entry
+        return None
+
+    async def load_prior_draft_reviews(self) -> dict[str, dict[str, Any]]:
+        """Map each normalized draft path reviewed in the resumed run to its latest
+        valid review matching the draft's current on-disk SHA-256."""
+        if not self.journal_source:
+            return {}
+        try:
+            index = await self._load_resume_index()
+        except Exception:
+            return {}
+        draft_paths: dict[str, str] = {}
+        known_shas: dict[str, set[str]] = {}
+        latest_uw_seq = -1
+        latest_uw_ver: int | None = None
+        for entries in index.values():
+            for entry in entries:
+                if entry.get("status") != "ok":
+                    continue
+                rd = entry.get("review_draft")
+                if isinstance(rd, str) and rd.strip() and _is_report_reviewer_entry(entry):
+                    norm = _norm_rel_path(rd)
+                    draft_paths.setdefault(norm, rd.strip())
+                    dsha = entry.get("draft_sha256")
+                    if isinstance(dsha, str) and len(dsha) == 64:
+                        known_shas.setdefault(norm, set()).add(dsha)
+                for art in entry.get("artifacts") or ():
+                    if isinstance(art, dict):
+                        anorm = _norm_rel_path(art.get("path"))
+                        asha = art.get("sha256")
+                        if anorm and isinstance(asha, str) and len(asha) == 64:
+                            known_shas.setdefault(anorm, set()).add(asha)
+                res = entry.get("result")
+                if isinstance(res, dict):
+                    uv = res.get("underwriting_version")
+                    seq = entry.get("seq") if isinstance(entry.get("seq"), int) else 0
+                    if (
+                        isinstance(uv, int)
+                        and not isinstance(uv, bool)
+                        and uv >= 1
+                        and seq >= latest_uw_seq
+                    ):
+                        latest_uw_seq = seq
+                        latest_uw_ver = uv
+        if not draft_paths:
+            return {}
+        digests = await digest_paths(self.backend, list(draft_paths.values()))
+        from src.dalton.publish.review import effective_review_verdict
+
+        out: dict[str, dict[str, Any]] = {}
+        for norm, orig in draft_paths.items():
+            cur_sha = digests.get(orig)
+            if not isinstance(cur_sha, str) or len(cur_sha) != 64:
+                continue
+            entry = await self.find_latest_review_for_draft(orig, current_sha=cur_sha)
+            if entry is None:
+                continue
+            res = entry.get("result")
+            shas = set(known_shas.get(norm, set()))
+            shas.add(cur_sha)
+            info: dict[str, Any] = {
+                "draft_sha256": cur_sha,
+                "label": entry.get("label"),
+                "verdict": effective_review_verdict(res),
+                "review": res,
+                "known_shas": sorted(shas),
+            }
+            if latest_uw_ver is not None:
+                info["underwriting_version"] = latest_uw_ver
+            out[norm] = info
+        return out
 
     def note_phase(self, title: str) -> None:
         """Best-effort memory of where the run is; persisted at the next
@@ -718,6 +922,8 @@ class WorkflowJournal:
         *,
         subagent_type: str | None = None,
         check_files: bool = True,
+        review_draft: str | None = None,
+        resolved_review_draft_sha: str | None = None,
     ) -> dict[str, Any] | None:
         """The journal entry a resume may replay, or None to dispatch.
 
@@ -727,6 +933,15 @@ class WorkflowJournal:
         since forces the dispatch again rather than resurrecting stale work.
         """
         index = await self._load_resume_index()
+        # For report reviewer dispatches, first recognize the latest valid review
+        # bound to the current draft's on-disk SHA-256 across all labels so a
+        # resumed run never falls back to an older round's stale ``revise``.
+        if subagent_type == "dalton-reviewer" and review_draft:
+            latest = await self.find_latest_review_for_draft(
+                review_draft, current_sha=resolved_review_draft_sha
+            )
+            if latest is not None:
+                return latest
         expected_digests = {self.prompt_hash(prompt), prompt_digest(prompt)}
         for entry in index.get(label) or []:
             if (

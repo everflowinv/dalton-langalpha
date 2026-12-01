@@ -394,45 +394,35 @@ if (missingClusters.length)
   incomplete.push(`分簇取证失败（${missingClusters.join('、')}），缺口已传给写作并在报告中交代`)
 const reviewTracker = createReviewTracker(args.__prior_review_rounds)
 const openItemsPath = `${R}/review-open-items.md`
-const priorBlocked = Boolean(args.__prior_result && args.__prior_result.blocked)
 const runLang2 = async () =>
   await agent(
     `对 ${draftPath} 做第 2 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=2)，读 ${draftPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${draftPath}", round=2) 对终稿复核（记录追加在同一 json），并跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 确认仍通过。返回 ${draftPath} 最终 sha256。`,
     { agentType: 'general-purpose', label: '语言审查 2', phase: '独立审稿与修订', schema: DRAFT_OUT }
   )
-let lang2Sha = null
-let lang2Done = false
-let preReviewLang2Failed = false
 const draftSha = lang1Sha || draftSha0
 const draftOk = draft !== null && draftSha !== null
-let initialDraftSha = draftSha
-if (draftOk && reviewTracker.needLang2BeforeReview(0, priorBlocked)) {
-  lang2Sha = await runPreReviewLang2(runLang2, shaOf, incomplete)
-  if (lang2Sha === null) preReviewLang2Failed = true
-  else {
-    lang2Done = true
-    initialDraftSha = lang2Sha
-  }
-}
-const reviewRaw =
-  !draftOk || preReviewLang2Failed
-    ? null
-    : await agent(
-        `审阅 ${draftPath}（被审草稿 sha256：${
-          initialDraftSha || '未知'
-        }）及 ${R}/number-audit.md、${R}/cross-check.md（只读不改文件）。检查：无据断言、逻辑漏洞、盲点、来源偏差、矛盾是否保留原话、低置信度占比是否异常（<15% 提示注水）、对覆盖公司的驱动变量传导是否具体。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block，pass=可发布、block=不得发布；items 逐项覆盖 1–9 项检查）。`,
-        { agentType: 'dalton-reviewer', label: '独立审稿', phase: '独立审稿与修订', schema: VERDICT, reviewDraft: draftPath }
-      )
-
-// 审稿结果未覆盖 1–9 项检查时按审稿失败处理（与发布审稿同一契约，fail-closed）。
-let review = reviewRaw
-if (review !== null && !completeReview(review)) {
-  incomplete.push('审稿结果未覆盖 1–9 项检查，按审稿失败处理')
-  review = null
-}
-if (review !== null) {
-  review = reviewTracker.consume(review)
-}
+const reviewEntry = await enterReviewLoop({
+  argsObj: args,
+  draftPath,
+  draftOk,
+  initialSha: draftSha,
+  reviewTracker,
+  runLang2,
+  runInitialReview: (sha) =>
+    agent(
+      `审阅 ${draftPath}（被审草稿 sha256：${
+        sha || '未知'
+      }）及 ${R}/number-audit.md、${R}/cross-check.md（只读不改文件）。检查：无据断言、逻辑漏洞、盲点、来源偏差、矛盾是否保留原话、低置信度占比是否异常（<15% 提示注水）、对覆盖公司的驱动变量传导是否具体。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（verdict ∈ pass/revise/block，pass=可发布、block=不得发布；items 逐项覆盖 1–9 项检查）。`,
+      { agentType: 'dalton-reviewer', label: '独立审稿', phase: '独立审稿与修订', schema: VERDICT, reviewDraft: draftPath }
+    ),
+  completeReviewFn: completeReview,
+  verdictOfFn: verdictOf,
+  shaOfFn: shaOf,
+  incomplete,
+})
+let review = reviewEntry.review
+let lang2Sha = reviewEntry.lang2Sha
+let lang2Done = reviewEntry.lang2Done
 
 const handoffToPm = async (lastReview, currentRounds) => {
   const { items, savedPath } = await writeReviewOpenItems({
@@ -490,8 +480,8 @@ if (review && verdictOf(review) === 'block') {
 // 知识层草案与是否修订无关：pass 路径也要生成。
 let fix = null
 let finalReview = review
-let rounds = 0
-let currentDraftSha = initialDraftSha
+let rounds = reviewEntry.rounds
+let currentDraftSha = reviewEntry.currentSha
 let reviewPassed = review !== null && verdictOf(review) === 'pass'
 while (
   finalReview &&
@@ -514,7 +504,7 @@ while (
     break
   }
   currentDraftSha = fixedSha
-  if (!lang2Done && reviewTracker.needLang2BeforeReview(rounds)) {
+  if (!lang2Done && reviewTracker.needLang2BeforeFreshReview()) {
     lang2Sha = await runPreReviewLang2(runLang2, shaOf, incomplete)
     if (lang2Sha === null) break
     lang2Done = true
@@ -537,12 +527,24 @@ while (
     break
   }
   const reReview = reviewTracker.consume(reReviewRaw)
+  currentDraftSha = reviewTracker.lastDraftSha() || currentDraftSha
   if (verdictOf(reReview) === 'block') {
     if (reviewTracker.capReached()) {
       return await handoffToPm(reReview, rounds)
     }
     incomplete.push(`复审 block：${reReview.summary || '存在不可修订级问题'}`)
-    break
+    return {
+      ok: false,
+      blocked: reReview.summary || '复审 block',
+      draft: draftPath,
+      number_audit: audit && `${R}/number-audit.md`,
+      review_rounds: reviewTracker.count(),
+      revise_rounds: rounds,
+      missing_clusters: missingClusterIds,
+      incomplete,
+      resume_hint:
+        '修订报告后用启动时的同一组参数 + resume=<.progress.json 里的 run_id> 重跑：label、prompt 哈希与产物哈希一致的已完派发（取证支线等）会直接复用，成稿及之后的阶段重新派发',
+    }
   }
   finalReview = reReview
 }
