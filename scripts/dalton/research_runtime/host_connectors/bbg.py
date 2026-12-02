@@ -8,6 +8,7 @@ credentials to sandboxes.
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -101,7 +102,14 @@ class BbgConnector:
         now_utc_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.data_root = Path(data_root).expanduser().resolve()
-        self.csv_path = self.data_root / "temp" / "bbg_data_latest.csv"
+        # The daily BBG pull writes into the data-task workspace; deployments point the
+        # connector at it with DALTON_BBG_CSV_PATH (falls back to the research home copy).
+        override = (os.environ.get("DALTON_BBG_CSV_PATH") or "").strip()
+        self.csv_path = (
+            Path(override).expanduser()
+            if override
+            else self.data_root / "temp" / "bbg_data_latest.csv"
+        )
         self._now_utc_fn = now_utc_fn or (lambda: datetime.now(timezone.utc))
         self._cache: tuple[int, int, list[Any]] | None = None
 

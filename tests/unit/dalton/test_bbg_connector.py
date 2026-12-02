@@ -747,3 +747,14 @@ async def test_bbg_all_na_series_marked_no_data_and_unavailable_in_health(
     bbg_row = next(r for r in res_na if r["source_id"] == "bbg")
     assert bbg_row["status"] == "unavailable"
     assert "无有效观测值" in (bbg_row["error_type"] or "")
+
+
+def test_bbg_csv_path_override_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """DALTON_BBG_CSV_PATH points the connector at the data-task copy of the BBG export."""
+    from scripts.dalton.research_runtime.host_connectors.bbg import BbgConnector
+
+    custom = tmp_path / "elsewhere" / "bbg_data_latest.csv"
+    monkeypatch.setenv("DALTON_BBG_CSV_PATH", str(custom))
+    assert BbgConnector(data_root=tmp_path).csv_path == custom
+    monkeypatch.delenv("DALTON_BBG_CSV_PATH")
+    assert BbgConnector(data_root=tmp_path).csv_path == tmp_path.resolve() / "temp" / "bbg_data_latest.csv"
