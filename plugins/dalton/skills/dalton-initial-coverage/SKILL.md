@@ -128,7 +128,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - 已调用 `dalton_coverage_tracking(action="enable", source="coverage_finish")` 并检查确认自动跟踪已开启（返回状态为 `"enabled"`，或因 `paused_by_user=true` 保持用户手动关闭状态）。
 
 6. **汇报与可选发布**
-   - 确认报告末尾合并为单一 `## 引用` 节，每个 `[引用N]` 都能在表里找到（形如 `[引用1]: evidence:E-20261023-01 （法定财报｜Meta Platforms｜FY2025 10-K｜2026-02-01｜accession 0001326801-26-000012）` 或 `[引用3]: model:model/META-model-v01.xlsx!DCF!C12 （本方模型｜DCF 估值页核心假设）`），且终稿已通过 `check_draft(draft_path="drafts/<D>-initial-coverage.md")`。
+   - 确认报告末尾合并为单一 `## 引用` 节，每个 `[引用N]` 都能在表里找到（形如 `[引用1]: evidence:E-20261023-01 （法定财报｜Meta Platforms｜FY2025 10-K｜2026-02-01｜accession 0001326801-26-000012）` 或 `[引用3]: model:model/META-model-v01.xlsx!DCF!C12 （本方模型｜DCF 估值页核心假设）`），且终稿已完成 `check_draft(draft_path="drafts/<D>-initial-coverage.md")` 数字核验。
    - 向 PM 汇报核心判断（≤3 句）、三情景赔率卡要点（`no_view` 时改报缺口、重启条件与复核日期）、主要多空分歧与估值分解结论、初始建议、研究议程及自动跟踪状态。
    - 初次覆盖默认保留为草稿（初筛稿按原流程正常完成与提交，不受 `review-ready` 门槛限制）；若 PM 明确要求正式发布，直接走原有 `publish_report` 规则调用 `publish_report(draft_path="drafts/<D>-initial-coverage.md", title="...", kind="initial_coverage", slug="...")`（正文写明初筛边界与缺口）。
 

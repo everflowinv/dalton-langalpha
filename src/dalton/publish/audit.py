@@ -305,7 +305,7 @@ def format_audit_status(audit: "AuditResult") -> str:
     if audit.timed_out_count > 0:
         return (
             f"⚠️ 无冲突，但 {len(audit.uncertain)} 个数字（{share}）未能判断"
-            f"（其中 {audit.timed_out_count} 个因超时未能判断；建议为无脚注的数字补上 [引用N] 脚注、拆分报告后重试），"
+            f"（其中 {audit.timed_out_count} 个因超时未能判断；建议为缺少引用的数字在句末补上 [引用N] 并在文末 ## 引用 列出对应来源、拆分报告后重试），"
             "待 PM 决定"
         )
     return (
@@ -421,7 +421,7 @@ def format_audit_summary_from_dict(
         else:
             unc_part = f"（另有因超时未能判断 {timed_out_cnt}，不计入以上四项）"
         timeout_note = (
-            "；超时未能判断的数字，建议为无脚注的数字补上 [引用N] 脚注、拆分报告后重试，"
+            "；超时未能判断的数字，建议为缺少引用的数字在句末补上 [引用N] 并在文末 ## 引用 列出对应来源、拆分报告后重试，"
             "或调大 publish.audit_total_timeout_s"
         )
     else:
@@ -2175,7 +2175,7 @@ def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
     if audit.timed_out_count > 0:
         lines.extend(
             [
-                f"> ⚠️ **有 {audit.timed_out_count} 个数字因超时未能判断：建议为无脚注的数字补上 `[引用N]` 脚注、拆分报告后重试，或调大 `publish.audit_total_timeout_s`**",
+                f"> ⚠️ **有 {audit.timed_out_count} 个数字因超时未能判断：建议为缺少引用的数字在句末补上 `[引用N]` 并在文末 `## 引用` 列出对应来源、拆分报告后重试，或调大 `publish.audit_total_timeout_s`**",
                 "",
             ]
         )
@@ -2210,7 +2210,7 @@ def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
             elif cand_only:
                 cand_str = cand_only
             else:
-                cand_str = hint_str or "补充脚注来源"
+                cand_str = hint_str or "补充句末 [引用N] 与文末 ## 引用 来源"
             lines.append(
                 f"| **{item['id']}** | L{item['line']} | `{item['raw']}` | {item.get('metric') or '—'} "
                 f"| {item.get('period') or '—'} | `{r_code}` ({r_zh}) | {cand_str} |"

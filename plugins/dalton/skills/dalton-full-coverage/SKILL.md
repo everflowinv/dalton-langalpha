@@ -107,8 +107,8 @@ Workflow 返回后，主智能体按以下 6 步完成收尾（完成契约在�
 ### 第 3 步：开启自动跟踪（`dalton_coverage_tracking`）
 - 调用 `dalton_coverage_tracking(action="enable", source="coverage_finish")` 开启（或补齐）该公司的标准自动跟踪任务（`watch`、`delta`、`move-up`、`move-down`）。若用户之前手动关闭过（带 `paused_by_user` 标记），`source="coverage_finish"` 会自动保持关闭状态，不重新打开。
 
-### 第 4 步：`check_draft` 预检与 `publish_report` 正式发布
-1. 确认报告末尾 `## 引用` 表存在且正文中每个 `[引用N]` 都能在表里找到（指向 `f:`、`evidence:`、`model:` 或 `prov:`），调用 `check_draft(draft_path="drafts/<D>-memo.md")` 查看数字核验反馈（生成 `drafts/<D>-memo.audit.md`），修复所有未匹配或无来源的数字。
+### 第 4 步：数字核验（`check_draft`）与正式发布（`publish_report`）
+1. 确认报告末尾 `## 引用` 表存在且正文中每个 `[引用N]` 都能在表里找到（指向 `f:`、`evidence:`、`model:` 或 `prov:`），调用 `check_draft(draft_path="drafts/<D>-memo.md")` 执行数字核验（生成 `drafts/<D>-memo.audit.md`），修复所有未核实（`unverified`）或冲突（`contradicted`）的数字。
 2. 调用 `publish_report` 发起正式发布：
    ```json
    {
