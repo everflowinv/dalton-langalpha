@@ -278,7 +278,8 @@ class FederatedResearchConnector:
             }
         prefix = doc_str.split(":", 1)[0]
         if prefix == "image":
-            _status_code, res = self.wiki_store.read_image(
+            _status_code, res = await asyncio.to_thread(
+                self.wiki_store.read_image,
                 doc_str,
                 active_caps=active_caps,
                 allowed_sources=allowed_sources,

@@ -1568,7 +1568,8 @@ async def finalize_task_run(
                 if started_at:
                     writeback["run_started_at"] = started_at
                 writeback["run_id"] = str(claimed.run_id)
-            outbox_payload = capture_delivery_writeback_snapshot(
+            outbox_payload = await asyncio.to_thread(
+                capture_delivery_writeback_snapshot,
                 outbox_payload,
                 workspace=paths.backend_data_root,
                 run_dir=paths.backend_run_artifacts_dir(claimed.run_id),
@@ -4778,7 +4779,8 @@ async def _complete_confirmed_delivery_writeback(
     paths = path_map or build_path_map()
     mapped = _coerce_outbox_payload(db_outbox_payload)
     try:
-        mirror_targets = apply_confirmed_delivery_writeback(
+        mirror_targets = await asyncio.to_thread(
+            apply_confirmed_delivery_writeback,
             mapped,
             paths.backend_data_root,
             "dispatched",

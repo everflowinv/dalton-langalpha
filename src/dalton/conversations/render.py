@@ -1182,7 +1182,11 @@ async def _atomic_fenced_publish_on_backend(
                 md_bytes=md_bytes,
             )
         try:
-            staged_final = Path(stage_path).read_bytes() if stage_path is not None else md_bytes
+            staged_final = (
+                await asyncio.to_thread(Path(stage_path).read_bytes)
+                if stage_path is not None
+                else md_bytes
+            )
             await _publish_final_bytes_to_sandbox(
                 backend,
                 target_path=target_path,

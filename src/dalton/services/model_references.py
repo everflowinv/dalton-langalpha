@@ -12,6 +12,7 @@ which pydantic's `DaltonConfig` drops but `resolve_assist_model` still reads.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -275,7 +276,7 @@ async def plugin_subagent_refs() -> dict[str, list[str]]:
     """
     refs: dict[str, list[str]] = {}
     try:
-        _bundled_agent_model_refs(refs)
+        await asyncio.to_thread(_bundled_agent_model_refs, refs)
     except ReferenceSourceUnavailable:
         raise
     except Exception as exc:

@@ -1597,7 +1597,7 @@ async def wait_asr_archive_finished(
             summary_raw = b""
             if proc.summary_path is not None and proc.summary_path.is_file():
                 try:
-                    summary_raw = proc.summary_path.read_bytes()
+                    summary_raw = await asyncio.to_thread(proc.summary_path.read_bytes)
                 except OSError:
                     summary_raw = b""
             terminate_asr_archive_process(proc)
