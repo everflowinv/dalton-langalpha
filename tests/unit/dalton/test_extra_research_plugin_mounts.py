@@ -1745,7 +1745,7 @@ def register(registry: Any, config: Any) -> None:
 
         # Dataclass connector loaded and registered in sys.modules; failed connector completely rolled back.
         assert rt.loaded_extra_plugin_connectors == ["dc-notes"]
-        assert "dalton_extra_plugin_connector_a_dc_notes_dc_notes" in _sys.modules
+        assert any(k.startswith("dalton_extra_plugin_connector_a_dc_notes_dc_notes_") for k in _sys.modules)
         assert "dalton_extra_plugin_connector_b_boom_notes_boom_notes" not in _sys.modules
         assert "dc-notes" in rt.registry.connectors
         assert "boom-notes" not in rt.registry.connectors

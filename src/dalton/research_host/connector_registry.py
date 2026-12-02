@@ -9,6 +9,7 @@ self-contained and free of external host-only modules.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import hashlib
 import importlib
 import importlib.util
 import inspect
@@ -400,7 +401,8 @@ def load_extra_plugin_connectors(
         if entry_path is None or not entry_path.is_file():
             continue
         mod_slug = re.sub(r"[^A-Za-z0-9_]", "_", f"{spec.dir_name}_{rc.route_id}")
-        mod_name = f"dalton_extra_plugin_connector_{mod_slug}"
+        mod_digest = hashlib.sha256(str(entry_path.resolve()).encode("utf-8")).hexdigest()[:10]
+        mod_name = f"dalton_extra_plugin_connector_{mod_slug}_{mod_digest}"
         had_prev_mod = mod_name in sys.modules
         prev_mod = sys.modules.get(mod_name)
         try:
