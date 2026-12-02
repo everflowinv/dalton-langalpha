@@ -548,7 +548,10 @@ async def _copy(
             await _download(cloud_runtime, listing_path, listing_file, _LISTING_CAP)
         finally:
             await cloud_runtime.exec(f"rm -f {listing_path}", timeout=30)
-        listed, unreadable = parse_listing(listing_file.read_bytes())
+        # DALTON-HOOK(event-loop-offload): offload up to 32 MiB listing read/parse off the event loop
+        listed, unreadable = await asyncio.to_thread(
+            lambda: parse_listing(listing_file.read_bytes())
+        )
         pick = pick_files(listed, handed_back)
         seeded = pick.chosen.get(_SEEDED)
         if seeded and await _is_seeded(cloud_runtime, cloud_dir, seeded[0]):

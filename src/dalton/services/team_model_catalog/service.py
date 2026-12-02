@@ -383,7 +383,7 @@ async def collect_classified_model_references(
     # ③a bundled plugin .md agents (hard block)
     bundled_raw: dict[str, list[str]] = {}
     try:
-        model_references._bundled_agent_model_refs(bundled_raw)
+        await asyncio.to_thread(model_references._bundled_agent_model_refs, bundled_raw)
     except ReferenceSourceUnavailable:
         raise
     except Exception as exc:
