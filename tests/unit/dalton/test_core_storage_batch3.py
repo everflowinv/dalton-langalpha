@@ -431,15 +431,71 @@ def test_env_core_example_and_init_sh_default_to_builtin_main_bucket(tmp_path: P
     assert parsed["STORAGE_ADDRESSING_STYLE"] == "path"
     assert parsed["DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL"] == "http://minio:9000"
     assert parsed["DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME"] == "chat-uploads"
-    # Main credentials stay empty in .env so switching to external S3 never leaks MINIO_ROOT_*
-    assert parsed.get("STORAGE_ACCESS_KEY_ID", "") == ""
-    assert parsed.get("STORAGE_SECRET_ACCESS_KEY", "") == ""
+    # Built-in MinIO main bucket mirrors MINIO_ROOT_* into .env (like chat auxiliary bucket)
+    # so `docker compose exec backend ...` and one-off admin commands have credentials directly.
     assert parsed["MINIO_ROOT_USER"] != ""
     assert parsed["MINIO_ROOT_PASSWORD"] != ""
+    assert parsed["STORAGE_ACCESS_KEY_ID"] == parsed["MINIO_ROOT_USER"]
+    assert parsed["STORAGE_SECRET_ACCESS_KEY"] == parsed["MINIO_ROOT_PASSWORD"]
+    assert parsed["DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID"] == parsed["MINIO_ROOT_USER"]
+    assert parsed["DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY"] == parsed["MINIO_ROOT_PASSWORD"]
+
+
+def test_init_sh_builtin_main_storage_creds_fill_and_preserve(tmp_path: Path) -> None:
+    # 1. Existing .env with STORAGE_ENDPOINT_URL unset defaults to built-in MinIO and fills creds
+    inst_unset, env = _stage_init_workspace(tmp_path, "builtin-unset-ep")
+    (inst_unset / ".env").write_text(
+        "DOMAIN=localhost\n"
+        "MINIO_ROOT_USER=root-ak-unset\n"
+        "MINIO_ROOT_PASSWORD=root-sk-unset\n",
+        encoding="utf-8",
+    )
+    res_unset = _run_init(inst_unset, env)
+    assert res_unset.returncode == 0, f"stdout={res_unset.stdout}\nstderr={res_unset.stderr}"
+    parsed_unset = _parse_env_lines(inst_unset / ".env")
+    assert parsed_unset["STORAGE_ENDPOINT_URL"] == "http://minio:9000"
+    assert parsed_unset["STORAGE_ACCESS_KEY_ID"] == "root-ak-unset"
+    assert parsed_unset["STORAGE_SECRET_ACCESS_KEY"] == "root-sk-unset"
+
+    # 2. Built-in MinIO with uppercase + trailing slash normalizes to http://minio:9000 and fills empty creds
+    inst_norm, _ = _stage_init_workspace(tmp_path, "builtin-norm-ep")
+    (inst_norm / ".env").write_text(
+        "DOMAIN=localhost\n"
+        "STORAGE_PROVIDER=s3\n"
+        "STORAGE_ENDPOINT_URL=HTTP://MINIO:9000/\n"
+        "MINIO_ROOT_USER=root-ak-norm\n"
+        "MINIO_ROOT_PASSWORD=root-sk-norm\n"
+        "STORAGE_ACCESS_KEY_ID=\n"
+        "STORAGE_SECRET_ACCESS_KEY=\n",
+        encoding="utf-8",
+    )
+    res_norm = _run_init(inst_norm, env)
+    assert res_norm.returncode == 0, f"stdout={res_norm.stdout}\nstderr={res_norm.stderr}"
+    parsed_norm = _parse_env_lines(inst_norm / ".env")
+    assert parsed_norm["STORAGE_ACCESS_KEY_ID"] == "root-ak-norm"
+    assert parsed_norm["STORAGE_SECRET_ACCESS_KEY"] == "root-sk-norm"
+
+    # 3. Built-in MinIO with existing custom creds preserves them without overwriting (including partial)
+    inst_custom, _ = _stage_init_workspace(tmp_path, "builtin-custom-creds")
+    (inst_custom / ".env").write_text(
+        "DOMAIN=localhost\n"
+        "STORAGE_PROVIDER=s3\n"
+        "STORAGE_ENDPOINT_URL=http://minio:9000\n"
+        "MINIO_ROOT_USER=root-ak-custom\n"
+        "MINIO_ROOT_PASSWORD=root-sk-custom\n"
+        "STORAGE_ACCESS_KEY_ID=svc-custom-ak\n"
+        "STORAGE_SECRET_ACCESS_KEY=\n",
+        encoding="utf-8",
+    )
+    res_custom = _run_init(inst_custom, env)
+    assert res_custom.returncode == 0, f"stdout={res_custom.stdout}\nstderr={res_custom.stderr}"
+    parsed_custom = _parse_env_lines(inst_custom / ".env")
+    assert parsed_custom["STORAGE_ACCESS_KEY_ID"] == "svc-custom-ak"
+    assert parsed_custom["STORAGE_SECRET_ACCESS_KEY"] == "root-sk-custom"
 
 
 def test_init_sh_accepts_storage_provider_none_and_external_s3_main_bucket(tmp_path: Path) -> None:
-    # 1. STORAGE_PROVIDER=none stays inline-only without error
+    # 1. STORAGE_PROVIDER=none stays inline-only without error and does not fill main bucket creds
     inst_none, env = _stage_init_workspace(tmp_path, "provider-none")
     (inst_none / ".env").write_text(
         "DOMAIN=localhost\nSTORAGE_PROVIDER=none\n",
@@ -449,6 +505,8 @@ def test_init_sh_accepts_storage_provider_none_and_external_s3_main_bucket(tmp_p
     assert res_none.returncode == 0, f"stdout={res_none.stdout}\nstderr={res_none.stderr}"
     parsed_none = _parse_env_lines(inst_none / ".env")
     assert parsed_none["STORAGE_PROVIDER"] == "none"
+    assert parsed_none.get("STORAGE_ACCESS_KEY_ID", "") == ""
+    assert parsed_none.get("STORAGE_SECRET_ACCESS_KEY", "") == ""
 
     # 2. External S3 main bucket + built-in auxiliary bucket with explicit credentials succeeds
     inst_ext, _ = _stage_init_workspace(tmp_path, "external-main")

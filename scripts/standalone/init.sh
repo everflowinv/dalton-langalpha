@@ -1420,12 +1420,25 @@ main() {
     read -r -a generated <<< "$added_str"
   fi
 
-  # Mirror MinIO root credentials into DALTON_CHAT_UPLOAD_STORAGE_* when unset.
+  # Mirror MinIO root credentials into DALTON_CHAT_UPLOAD_STORAGE_* when unset,
+  # and into STORAGE_ACCESS_KEY_ID / STORAGE_SECRET_ACCESS_KEY when the main
+  # bucket uses built-in MinIO (STORAGE_PROVIDER != none and STORAGE_ENDPOINT_URL
+  # unset or http://minio:9000) so `docker compose exec backend ...` and one-off
+  # admin commands have main bucket credentials without going through the entrypoint.
   local minio_user minio_pass
   minio_user="$(get_env_value "MINIO_ROOT_USER")"
   minio_pass="$(get_env_value "MINIO_ROOT_PASSWORD")"
   set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID" "$minio_user" || true
   set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY" "$minio_pass" || true
+  if [[ "$effective_storage_provider" != "none" ]]; then
+    local raw_main_ep norm_main_ep
+    raw_main_ep="$(get_env_value_any "STORAGE_ENDPOINT_URL")"
+    norm_main_ep="$(normalize_storage_endpoint "${raw_main_ep:-http://minio:9000}")"
+    if [[ "$norm_main_ep" == "http://minio:9000" ]]; then
+      set_env_if_empty "STORAGE_ACCESS_KEY_ID" "$minio_user" || true
+      set_env_if_empty "STORAGE_SECRET_ACCESS_KEY" "$minio_pass" || true
+    fi
+  fi
 
   if (( ${#generated[@]} > 0 )); then
     ok "Generated secrets (${#generated[@]}): ${generated[*]} (values stored in ${ENV_FILE}, mode $(get_file_mode "$ENV_FILE"))"

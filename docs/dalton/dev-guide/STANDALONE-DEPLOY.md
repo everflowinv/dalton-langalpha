@@ -421,7 +421,7 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
 
 独立核心版通过 `.env` 中的标准 `STORAGE_*` 变量管理主存储，支持以下三种配置：
 
-1. **内置 MinIO 双桶（默认）**：执行 `scripts/standalone/init.sh` 后自动启用内置 MinIO 主桶 `dalton-storage`（存放工作区文件、网盘、发布产物、备忘录、技能包与用户头像）与内置辅桶 `chat-uploads`（存放聊天大文件）。凭据自动复用 `.env` 中的 `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`，内置 MinIO 内存上限默认 `1g`（可用 `DALTON_MINIO_MEM_LIMIT` 调整）。
+1. **内置 MinIO 双桶（默认）**：执行 `scripts/standalone/init.sh` 后自动启用内置 MinIO 主桶 `dalton-storage`（存放工作区文件、网盘、发布产物、备忘录、技能包与用户头像）与内置辅桶 `chat-uploads`（存放聊天大文件）。内置主桶凭据（`STORAGE_ACCESS_KEY_ID` / `STORAGE_SECRET_ACCESS_KEY`）由 `init.sh` 自动填写为 `.env` 中的 `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`（与聊天辅桶一致；老安装执行 `upgrade.sh` 时亦自动补齐空值），内置 MinIO 内存上限默认 `1g`（可用 `DALTON_MINIO_MEM_LIMIT` 调整）。
 2. **保持全内联模式（首次启动前配置）**：在首次启动服务前将 `.env` 设为：
    ```dotenv
    STORAGE_PROVIDER=none
@@ -723,7 +723,7 @@ bash scripts/standalone/pg_incremental_restore.sh --work-dir /opt/dalton --targe
 1. 先在临时目录解压并校验新版本发行包（不修改部署目录）；
 2. 调用**旧版** `scripts/standalone/backup.sh` 完成全量在线备份（若从早期 Batch 1 / `#480` 首次升级且旧目录尚无 `backup.sh`，则自动调用新发行包内的 `backup.sh` 备份旧栈）；
 3. 为旧版 `backend`、`edge`、`crawler` 镜像打上 `pre-upgrade-<时间戳>` 标签，并将旧版发行文件与原始 `.env`（权限 `0600`）快照保存到 `.upgrade-backup/<时间戳>/`；
-4. 替换部署目录中的发行文件（保留 `.env`、`backups/`、`.upgrade-backup/`、`.restore-backup/`、`deploy/standalone/certs/` 与 `deploy/standalone/extra/`），按需释放带 `# generated-by: dalton-init-default` 标记（或经 `--unlock-web-settings` 显式指定）的 4 项网页可管默认项并提前保存 `0600` 权限备份 `.upgrade-backup/.env.pre-unlock-<时间戳>`，自动补齐缺失令牌（改名前的旧配置键原样保留，结束时提示如何改名），构建新镜像、执行 `migrate` 与 `minio-init`（从旧版全内联核心安装升级时，自动以 `MINIO_ROOT_*` 创建并配置默认主桶 `dalton-storage`，历史内联文件照常可读，后续新写入自动进入主桶）、滚动替换 `backend`（等待 `/health` 通过）、`crawler` 与 `edge`，最后执行一次普通 `docker compose -p <项目名> -f <文件>... --env-file .env up -d` 收敛全部服务，并完成健康探测与双链版本核验。
+4. 替换部署目录中的发行文件（保留 `.env`、`backups/`、`.upgrade-backup/`、`.restore-backup/`、`deploy/standalone/certs/` 与 `deploy/standalone/extra/`），按需释放带 `# generated-by: dalton-init-default` 标记（或经 `--unlock-web-settings` 显式指定）的 4 项网页可管默认项并提前保存 `0600` 权限备份 `.upgrade-backup/.env.pre-unlock-<时间戳>`，自动补齐缺失令牌与内置主桶空凭据（改名前的旧配置键原样保留，结束时提示如何改名），构建新镜像、执行 `migrate` 与 `minio-init`（从旧版全内联核心安装升级时，自动以 `MINIO_ROOT_*` 创建并配置默认主桶 `dalton-storage`，历史内联文件照常可读，后续新写入自动进入主桶）、滚动替换 `backend`（等待 `/health` 通过）、`crawler` 与 `edge`，最后执行一次普通 `docker compose -p <项目名> -f <文件>... --env-file .env up -d` 收敛全部服务，并完成健康探测与双链版本核验。
 
 #### 从 `#480`（Batch 1）首次升级与 Redis 7.4 → Valkey 8 卷迁移
 

@@ -1516,6 +1516,180 @@ resolve_compose_env_var() {
   fi
 }
 
+# Backfill STORAGE_ACCESS_KEY_ID / STORAGE_SECRET_ACCESS_KEY from MINIO_ROOT_*
+# in .env when upgrading an installation whose main bucket uses built-in MinIO
+# (STORAGE_PROVIDER != none and STORAGE_ENDPOINT_URL unset or http://minio:9000).
+# Only fills missing or empty keys; never overwrites existing non-empty values
+# and never writes credentials for external S3 endpoints or STORAGE_PROVIDER=none.
+ensure_builtin_main_storage_creds() {
+  local env_path="$1"
+  if [[ -z "$env_path" || ! -f "$env_path" ]]; then
+    return 0
+  fi
+  python3 - "$env_path" <<'PY'
+from __future__ import annotations
+
+import os
+import re
+import stat
+import sys
+
+env_path = sys.argv[1]
+line_re = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*[=:])(.*)$")
+
+
+def _scan_quoted_close(text: str, start: int, quote_char: str) -> int:
+    if quote_char == "'":
+        return text.find("'", start)
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == '"':
+            return i
+        i += 1
+    return -1
+
+
+def _parse_single_line_val(raw_rhs: str) -> tuple[str, str | None]:
+    rest = raw_rhs.lstrip(" \t")
+    if not rest:
+        return "", None
+    if rest[0] in ("'", '"'):
+        q = rest[0]
+        close_idx = _scan_quoted_close(rest, 1, q)
+        if close_idx < 0:
+            return rest[1:], q
+        inner = rest[1:close_idx]
+        if q == '"':
+            out: list[str] = []
+            i = 0
+            while i < len(inner):
+                if inner[i] == "\\" and i + 1 < len(inner):
+                    nxt = inner[i + 1]
+                    esc = {'"': '"', "\\": "\\", "n": "\n", "r": "\r", "t": "\t", "$": "$"}
+                    out.append(esc.get(nxt, "\\" + nxt))
+                    i += 2
+                    continue
+                out.append(inner[i])
+                i += 1
+            return "".join(out), None
+        return inner, None
+    if rest.startswith("#"):
+        return "", None
+    val = re.split(r"[ \t]+#", rest, maxsplit=1)[0].strip()
+    return val, None
+
+
+def _format_env_val(val: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9._:/@+-]+", val):
+        return val
+    if "'" not in val and "\n" not in val and "\r" not in val:
+        return f"'{val}'"
+    escaped = (
+        val.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "$$")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+    return f'"{escaped}"'
+
+
+with open(env_path, encoding="utf-8") as fh:
+    lines = fh.readlines()
+
+existing: dict[str, tuple[int, str]] = {}
+in_quote: str | None = None
+for idx, raw in enumerate(lines):
+    body = raw.rstrip("\r\n")
+    if in_quote is not None:
+        if _scan_quoted_close(body, 0, in_quote) >= 0:
+            in_quote = None
+        continue
+    stripped = body.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    m = line_re.match(body)
+    if not m:
+        continue
+    key = m.group(2)
+    val, opened = _parse_single_line_val(m.group(4))
+    if opened is not None:
+        in_quote = opened
+        existing[key] = (idx, val or "<multiline>")
+    else:
+        existing[key] = (idx, val)
+
+provider = existing.get("STORAGE_PROVIDER", (-1, ""))[1].strip().lower()
+if provider == "none":
+    sys.exit(0)
+
+raw_ep = existing.get("STORAGE_ENDPOINT_URL", (-1, ""))[1].strip()
+norm_ep = (raw_ep or "http://minio:9000").strip().rstrip("/").lower()
+if norm_ep != "http://minio:9000":
+    sys.exit(0)
+
+minio_user = existing.get("MINIO_ROOT_USER", (-1, ""))[1].strip()
+minio_pass = existing.get("MINIO_ROOT_PASSWORD", (-1, ""))[1].strip()
+
+targets = [
+    ("STORAGE_ACCESS_KEY_ID", minio_user),
+    ("STORAGE_SECRET_ACCESS_KEY", minio_pass),
+]
+
+added_keys: list[str] = []
+for key, fallback_val in targets:
+    if not fallback_val:
+        continue
+    cur_idx, cur_val = existing.get(key, (-1, ""))
+    if cur_val.strip():
+        continue
+    new_line = f"{key}={_format_env_val(fallback_val)}\n"
+    if cur_idx >= 0:
+        lines[cur_idx] = new_line
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] = lines[-1] + "\n"
+        lines.append(new_line)
+    added_keys.append(key)
+
+if added_keys:
+    st_info = os.stat(env_path)
+    orig_mode = stat.S_IMODE(st_info.st_mode)
+    orig_gid = st_info.st_gid
+    target_mode = 0o600 if (orig_mode & 0o027) else orig_mode
+    tmp_path = f"{env_path}.tmp-storage-creds-{os.getpid()}"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.writelines(lines)
+            out.flush()
+            os.fsync(out.fileno())
+        group_preserved = False
+        try:
+            os.chown(tmp_path, -1, orig_gid)
+            group_preserved = os.stat(tmp_path).st_gid == orig_gid
+        except OSError:
+            group_preserved = False
+        if not group_preserved:
+            target_mode = 0o600
+        os.chmod(tmp_path, target_mode)
+        os.replace(tmp_path, env_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+print(" ".join(added_keys))
+PY
+}
+
 ENV_UNLOCK_ATTEMPTED=1
 set +e
 unlocked_web_keys="$(unlock_web_settings_env "$ENV_FILE" "$ENV_PRE_UNLOCK_FILE" "$UNLOCK_WEB_SETTINGS")"
@@ -1565,6 +1739,14 @@ else
   if [[ -n "$added_rh_tokens" ]]; then
     ENV_MODIFIED=1
     ok "Generated missing research-host token(s) in ${ENV_FILE}: ${added_rh_tokens} (existing values preserved)."
+  fi
+  added_storage_creds="$(ensure_builtin_main_storage_creds "$ENV_FILE")"
+  if [[ -n "$added_storage_creds" ]]; then
+    ENV_MODIFIED=1
+    ok "Backfilled built-in MinIO main storage credential(s) in ${ENV_FILE}: ${added_storage_creds} (existing values preserved)."
+  fi
+  if [[ "$ENV_MODIFIED" -eq 1 ]]; then
+    refresh_env_unset_args
   fi
 fi
 # Former setting names are left as they are: the backend accepts them with a warning,
