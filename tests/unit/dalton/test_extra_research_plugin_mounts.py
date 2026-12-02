@@ -322,6 +322,10 @@ class TestExtraPluginEnablementAndCapabilities:
 
         # 2. Everflow with research-host enabled: plugin defaults on and updates fingerprint.
         monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+        # Research-host-only built-ins (e.g. bbg) also turn on with the host URL; compare plugin effects against this.
+        monkeypatch.delenv("DALTON_EXTRA_PLUGINS_DIR")
+        host_baseline_fp = capabilities_fingerprint()
+        monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
         assert is_bundled_plugin_enabled_by_capability("acme-notes") is True
         assert is_mcp_server_enabled_by_capability("dalton_acme_notes") is True
         assert is_research_source_enabled("acme-notes") is True
@@ -343,7 +347,7 @@ class TestExtraPluginEnablementAndCapabilities:
         assert is_mcp_server_enabled_by_capability("dalton_acme_notes") is False
         assert is_research_source_enabled("acme-notes") is False
         assert is_research_host_connector_enabled_by_cutover("acme-notes") is False
-        assert capabilities_fingerprint() == baseline_fp
+        assert capabilities_fingerprint() == host_baseline_fp
 
         # 4. Cutover conflict forces fail-closed even when enabled_env=1.
         monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")

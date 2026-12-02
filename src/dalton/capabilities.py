@@ -1345,6 +1345,7 @@ BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES: frozenset[str] = frozenset(
         "tmtb",
         "funda-ai",
         "federated",
+        "bbg",
     }
 )
 
