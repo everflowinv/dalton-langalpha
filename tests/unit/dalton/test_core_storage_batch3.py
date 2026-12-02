@@ -22,12 +22,15 @@ Step 2:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec
@@ -1745,3 +1748,376 @@ def test_step4_b6_storage_scenario_helpers_and_deploy_doc(tmp_path: Path) -> Non
     assert "STORAGE_KEY_PREFIX=staging/" in doc
     assert "当前 `STORAGE_KEY_PREFIX` 前缀下为空" in doc
     assert 'docker cp "$C:$SRC"' not in doc
+
+
+def _run_hermetic_restore_with_asr_archive(
+    tmp_path: Path,
+    *,
+    case_name: str,
+    asr_archive_bytes: bytes,
+    services_lines: list[str],
+    stream_services_slowly: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run the real ``scripts/standalone/restore.sh`` against a hermetic fake docker."""
+    case_root = tmp_path / case_name
+    work_dir = case_root / "work"
+    backup_dir = case_root / "backup"
+    fake_bin = case_root / "fake_bin"
+    events_log = case_root / "docker_events.log"
+    work_dir.mkdir(parents=True)
+    backup_dir.mkdir(parents=True)
+    fake_bin.mkdir(parents=True)
+
+    reset_sql_rel = Path("scripts/dalton/sql/personal_integrations_restore_reset.sql")
+    (work_dir / reset_sql_rel).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / reset_sql_rel, work_dir / reset_sql_rel)
+    (work_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (work_dir / "docker-compose.core.yml").write_text("services: {}\n", encoding="utf-8")
+    project_name = f"dalton_asr_guard_{case_name}"
+    (work_dir / ".env").write_text(
+        "\n".join(
+            [
+                f"COMPOSE_PROJECT_NAME={project_name}",
+                "DB_HOST=postgres",
+                "DB_USER=postgres",
+                "DB_PASSWORD=postgres",
+                "DB_NAME=postgres",
+                "DOMAIN=localhost",
+                "DALTON_TLS_MODE=loopback",
+                "DALTON_EDGE_PORT=8088",
+                "STORAGE_PROVIDER=s3",
+                "STORAGE_ENDPOINT_URL=http://minio:9000",
+                "STORAGE_BUCKET_NAME=dalton-storage",
+                "STORAGE_ACCESS_KEY_ID=minioadmin",
+                "STORAGE_SECRET_ACCESS_KEY=minioadmin",
+                "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL=http://minio:9000",
+                "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME=chat-uploads",
+                "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID=minioadmin",
+                "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY=minioadmin",
+                "MINIO_ROOT_USER=minioadmin",
+                "MINIO_ROOT_PASSWORD=minioadmin",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(work_dir / ".env", 0o600)
+
+    # Build minimal valid backup directory with SHA256SUMS + manifest.json + asr-jobs.tar.gz
+    (backup_dir / "postgres.dump").write_bytes(b"PGDMP-FAKE-DUMP")
+    minio_manifest = {
+        "primary_bucket": "chat-uploads",
+        "primary_key_prefix": "",
+        "targets": {
+            "general": {"bucket": "dalton-storage", "key_prefix": ""},
+            "chat_upload": {"bucket": "chat-uploads", "key_prefix": ""},
+        },
+        "bucket_count": 2,
+        "object_count": 0,
+        "total_bytes": 0,
+        "objects": [],
+    }
+    minio_buf = io.BytesIO()
+    with tarfile.open(fileobj=minio_buf, mode="w:gz") as tf:
+        raw = json.dumps(minio_manifest).encode("utf-8")
+        ti = tarfile.TarInfo(name="_minio_manifest.json")
+        ti.size = len(raw)
+        tf.addfile(ti, io.BytesIO(raw))
+    (backup_dir / "minio-objects.tar.gz").write_bytes(minio_buf.getvalue())
+
+    caddy_buf = io.BytesIO()
+    with tarfile.open(fileobj=caddy_buf, mode="w:gz") as tf:
+        raw = b"fake-caddy"
+        ti = tarfile.TarInfo(name="caddy.txt")
+        ti.size = len(raw)
+        tf.addfile(ti, io.BytesIO(raw))
+    (backup_dir / "caddy-data.tar.gz").write_bytes(caddy_buf.getvalue())
+
+    (backup_dir / "asr-jobs.tar.gz").write_bytes(asr_archive_bytes)
+
+    manifest_payload = {
+        "schema_version": 1,
+        "backup_name": f"dalton-backup-{case_name}",
+        "database": {"name": "postgres", "toc_entries": 1},
+        "minio": {
+            "bucket": "chat-uploads",
+            "bucket_count": 2,
+            "object_count": 0,
+            "total_bytes": 0,
+        },
+        "caddy": {"file_count": 1},
+    }
+    (backup_dir / "manifest.json").write_text(
+        json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8"
+    )
+    sha_lines: list[str] = []
+    for fname in (
+        "postgres.dump",
+        "minio-objects.tar.gz",
+        "asr-jobs.tar.gz",
+        "caddy-data.tar.gz",
+        "manifest.json",
+    ):
+        digest = hashlib.sha256((backup_dir / fname).read_bytes()).hexdigest()
+        sha_lines.append(f"{digest}  {fname}")
+    (backup_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys, time
+
+args = sys.argv[1:]
+if not args or args[0] != "compose":
+    sys.exit(0)
+
+i = 1
+profiles = []
+while i < len(args):
+    if args[i] in ("-p", "-f", "--env-file", "--project-directory"):
+        i += 2
+    elif args[i] == "--profile":
+        profiles.append(args[i + 1])
+        i += 2
+    else:
+        break
+sub = args[i] if i < len(args) else ""
+rest = args[i + 1 :]
+joined = " ".join(rest)
+
+def log_event(ev: str) -> None:
+    with open({str(events_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(ev + "\\n")
+
+if sub == "config":
+    if "--services" in rest:
+        svcs = {services_lines!r}
+        for s in svcs:
+            sys.stdout.write(s + "\\n")
+            sys.stdout.flush()
+            if {stream_services_slowly!r}:
+                time.sleep(0.01)
+        sys.exit(0)
+    if "--format" in rest and "json" in rest:
+        cfg = {{
+            "services": {{
+                "backend": {{
+                    "environment": {{
+                        "STORAGE_PROVIDER": "s3",
+                        "STORAGE_ENDPOINT_URL": "http://minio:9000",
+                        "STORAGE_BUCKET_NAME": "dalton-storage",
+                        "STORAGE_ACCESS_KEY_ID": "minioadmin",
+                        "STORAGE_SECRET_ACCESS_KEY": "minioadmin",
+                        "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+                        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+                        "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID": "minioadmin",
+                        "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY": "minioadmin",
+                        "MINIO_ROOT_USER": "minioadmin",
+                        "MINIO_ROOT_PASSWORD": "minioadmin",
+                    }}
+                }}
+            }},
+            "volumes": {{"dalton-asr-jobs": {{"name": "{project_name}_dalton-asr-jobs"}}}},
+        }}
+        sys.stdout.write(json.dumps(cfg))
+        sys.exit(0)
+    sys.exit(0)
+
+if sub == "ps":
+    sys.stdout.write("postgres\\nredis\\nminio\\nbackend\\nedge\\n")
+    sys.exit(0)
+
+if sub == "up":
+    log_event("up:" + " ".join(rest))
+    sys.exit(0)
+
+if sub in ("build", "stop"):
+    sys.exit(0)
+
+if sub == "port":
+    sys.stdout.write("127.0.0.1:8088\\n")
+    sys.exit(0)
+
+if sub == "exec":
+    if "pg_restore" in rest:
+        if "--list" in rest:
+            sys.stdout.write("1; 0 0 TABLE public users postgres\\n")
+        sys.exit(0)
+    if "pg_isready" in rest:
+        sys.exit(0)
+    if "postgres" in rest and "psql" in joined:
+        if "is_superuser" in joined or "rolsuper" in joined:
+            sys.stdout.write("on\\n")
+        elif "pg_database" in joined:
+            sys.stdout.write("postgres\\n")
+        elif "pg_class" in joined:
+            sys.stdout.write("0\\t0\\t0\\n")
+        elif "to_regclass" in joined:
+            sys.stdout.write("\\n")
+        elif "uploading" in joined:
+            sys.stdout.write("0\\n")
+        elif "alembic_version_dalton" in joined:
+            sys.stdout.write("d069\\n")
+        elif "alembic_version" in joined:
+            sys.stdout.write("148\\n")
+        sys.exit(0)
+    sys.exit(0)
+
+if sub == "run":
+    if "transcription" in rest:
+        log_event("run:transcription")
+        sys.exit(0)
+    if "backend" in rest and "consistent_backup.py" in joined:
+        log_event("run:reconcile:" + joined)
+        sys.stdout.write(json.dumps({{"ok": True}}) + "\\n")
+        sys.exit(0)
+    if "backend" in rest and "EMPTY" in joined:
+        sys.stdout.write("EMPTY\\n")
+        sys.exit(0)
+    sys.exit(0)
+
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    fake_curl.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+    }
+    proc = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts/standalone/restore.sh"),
+            "--work-dir",
+            str(work_dir),
+            "--backup-dir",
+            str(backup_dir),
+            "--skip-edge-build",
+            "--skip-caddy",
+            "--skip-wiki",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    events = events_log.read_text(encoding="utf-8").splitlines() if events_log.is_file() else []
+    return proc, events
+
+
+def test_restore_asr_jobs_guard_skips_empty_or_dir_only_and_refuses_nonempty_or_corrupt(
+    tmp_path: Path,
+) -> None:
+    """When Compose has no transcription service, restore.sh skips empty / directory-only
+    asr-jobs.tar.gz archives, but refuses archives with actual job files or corrupt payloads."""
+    # 1. Truly empty tar.gz (as produced by archive_terminal_asr_jobs on a default core install)
+    empty_buf = io.BytesIO()
+    with tarfile.open(fileobj=empty_buf, mode="w:gz"):
+        pass
+    proc_empty, events_empty = _run_hermetic_restore_with_asr_archive(
+        tmp_path,
+        case_name="empty",
+        asr_archive_bytes=empty_buf.getvalue(),
+        services_lines=["postgres", "redis", "minio", "backend", "edge"],
+    )
+    assert proc_empty.returncode == 0, (
+        f"Empty asr-jobs.tar.gz must be skipped when transcription is absent:\n"
+        f"STDOUT:\n{proc_empty.stdout}\nSTDERR:\n{proc_empty.stderr}"
+    )
+    assert "Skipping empty asr-jobs.tar.gz" in proc_empty.stdout
+    assert "up:-d" in events_empty
+
+    # 2. Directory-entries-only tar.gz (no files)
+    dirs_buf = io.BytesIO()
+    with tarfile.open(fileobj=dirs_buf, mode="w:gz") as tf:
+        for dname in (".", "./", "job-dir-only/"):
+            ti = tarfile.TarInfo(dname)
+            ti.type = tarfile.DIRTYPE
+            tf.addfile(ti)
+    proc_dirs, events_dirs = _run_hermetic_restore_with_asr_archive(
+        tmp_path,
+        case_name="dirs_only",
+        asr_archive_bytes=dirs_buf.getvalue(),
+        services_lines=["postgres", "redis", "minio", "backend", "edge"],
+    )
+    assert proc_dirs.returncode == 0, (
+        f"Directory-only asr-jobs.tar.gz must be skipped when transcription is absent:\n"
+        f"STDOUT:\n{proc_dirs.stdout}\nSTDERR:\n{proc_dirs.stderr}"
+    )
+    assert "Skipping empty asr-jobs.tar.gz" in proc_dirs.stdout
+    assert "up:-d" in events_dirs
+
+    # 3. Archive containing an actual transcription job file -> MUST refuse before starting services
+    job_buf = io.BytesIO()
+    with tarfile.open(fileobj=job_buf, mode="w:gz") as tf:
+        payload = b'{"job_id": "job-1", "status": "succeeded"}\n'
+        ti = tarfile.TarInfo("job-1/state.json")
+        ti.size = len(payload)
+        tf.addfile(ti, io.BytesIO(payload))
+    proc_job, events_job = _run_hermetic_restore_with_asr_archive(
+        tmp_path,
+        case_name="with_job",
+        asr_archive_bytes=job_buf.getvalue(),
+        services_lines=["postgres", "redis", "minio", "backend", "edge"],
+    )
+    assert proc_job.returncode != 0, "Non-empty asr-jobs.tar.gz MUST be refused without transcription service"
+    assert (
+        "Backup includes asr-jobs.tar.gz, but transcription service is not defined in Compose; refusing to start services."
+        in proc_job.stderr
+    )
+    assert "up:-d" not in events_job
+
+    # 4. Corrupt / unreadable asr-jobs.tar.gz -> MUST fail closed and refuse
+    proc_corrupt, events_corrupt = _run_hermetic_restore_with_asr_archive(
+        tmp_path,
+        case_name="corrupt",
+        asr_archive_bytes=b"not-a-valid-gzip-tar",
+        services_lines=["postgres", "redis", "minio", "backend", "edge"],
+    )
+    assert proc_corrupt.returncode != 0, "Corrupt asr-jobs.tar.gz MUST fail closed"
+    assert (
+        "Backup includes asr-jobs.tar.gz, but transcription service is not defined in Compose; refusing to start services."
+        in proc_corrupt.stderr
+    )
+    assert "up:-d" not in events_corrupt
+
+
+def test_restore_asr_jobs_detects_transcription_without_pipefail_sigpipe(
+    tmp_path: Path,
+) -> None:
+    """Streaming `compose config --services` output with trailing services after `transcription`
+    must not fail under `set -euo pipefail` via grep -q SIGPIPE."""
+    job_buf = io.BytesIO()
+    with tarfile.open(fileobj=job_buf, mode="w:gz") as tf:
+        payload = b'{"job_id": "job-2", "status": "succeeded"}\n'
+        ti = tarfile.TarInfo("job-2/state.json")
+        ti.size = len(payload)
+        tf.addfile(ti, io.BytesIO(payload))
+    proc, events = _run_hermetic_restore_with_asr_archive(
+        tmp_path,
+        case_name="transcription_sigpipe",
+        asr_archive_bytes=job_buf.getvalue(),
+        services_lines=[
+            "postgres",
+            "redis",
+            "minio",
+            "backend",
+            "transcription",
+            "minio-s3",
+            "research-host",
+            "edge",
+        ],
+        stream_services_slowly=True,
+    )
+    assert proc.returncode == 0, (
+        f"restore.sh must detect transcription without SIGPIPE pipefail false-negative:\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "run:transcription" in events
+    assert "up:-d" in events

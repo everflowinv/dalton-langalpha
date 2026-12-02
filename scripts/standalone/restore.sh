@@ -1726,7 +1726,8 @@ ok "Database '${CFG_DB_NAME}' migrated to current heads."
 # auto-resumed by `recover_incomplete_jobs`.
 RESTORE_HAS_TRANSCRIPTION=0
 RESTORE_ASR_VOLUME="${COMPOSE_PROJECT}_dalton-asr-jobs"
-if compose_cmd --profile transcription config --services 2>/dev/null | grep -qx "transcription"; then
+RESTORE_TRANSCRIPTION_SERVICES="$(compose_cmd --profile transcription config --services 2>/dev/null || true)"
+if grep -qx "transcription" <<< "$RESTORE_TRANSCRIPTION_SERVICES"; then
   RESTORE_HAS_TRANSCRIPTION=1
   RESTORE_ASR_CFG_JSON="$(compose_cmd --profile transcription config --format json 2>/dev/null || true)"
   if [[ -n "$RESTORE_ASR_CFG_JSON" ]]; then
@@ -1759,8 +1760,26 @@ print(str(vol.get("name") or ""))
     ok "Cleared /var/lib/dalton/asr_jobs volume."
   fi
 elif [[ -f "${BACKUP_DIR}/asr-jobs.tar.gz" ]]; then
-  err "Backup includes asr-jobs.tar.gz, but transcription service is not defined in Compose; refusing to start services."
-  exit 1
+  set +e
+  python3 - "${BACKUP_DIR}/asr-jobs.tar.gz" <<'PY'
+import sys, tarfile
+
+try:
+    with tarfile.open(sys.argv[1], "r:gz") as tf:
+        has_files = any(not m.isdir() for m in tf)
+except Exception as exc:
+    print(f"ERROR: Failed to inspect {sys.argv[1]}: {exc}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if has_files else 1)
+PY
+  ASR_ARCHIVE_HAS_FILES_RC=$?
+  set -e
+  if [[ "$ASR_ARCHIVE_HAS_FILES_RC" -eq 1 ]]; then
+    info "Skipping empty asr-jobs.tar.gz (no transcription job files in archive and transcription service is not defined in Compose)."
+  else
+    err "Backup includes asr-jobs.tar.gz, but transcription service is not defined in Compose; refusing to start services."
+    exit 1
+  fi
 fi
 
 # Converge restored inflight uploads and non-terminal transcription jobs BEFORE verification
