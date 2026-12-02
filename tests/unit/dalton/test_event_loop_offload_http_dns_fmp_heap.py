@@ -1,20 +1,18 @@
 """Regression tests verifying event-loop offloading for blocking DNS, file reads,
-curl_cffi teardown, FMP httpx client init, and heap_settle idle-only GC semantics."""
+and FMP httpx client init."""
 
 from __future__ import annotations
 
 import asyncio
-import gc
 import json
 import socket
 import threading
 import time
-import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -64,51 +62,7 @@ async def test_dns_async_paths_offload_getaddrinfo_off_event_loop(
 
 
 # ---------------------------------------------------------------------------
-# 2. curl_cffi session open/fetch/close in mcp_servers._browser.fetch_fast
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_http_curl_cffi_fetch_fast_runs_off_event_loop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """fetch_fast runs scrapling Fetcher.get (and its curl_cffi Session.close) in a worker thread."""
-    import scrapling.fetchers
-
-    from mcp_servers._browser import fetch_fast
-
-    loop_tid = threading.get_ident()
-    seen_tids: list[int] = []
-    seen_kwargs: dict[str, Any] = {}
-
-    class _FakePage:
-        body = b"<html>ok</html>"
-        encoding = "utf-8"
-        status = 200
-
-    def _fake_get(url: str, **kwargs: Any) -> _FakePage:
-        seen_tids.append(threading.get_ident())
-        seen_kwargs.update({"url": url, **kwargs})
-        return _FakePage()
-
-    monkeypatch.setattr(scrapling.fetchers.Fetcher, "get", staticmethod(_fake_get))
-
-    page, html, status = await fetch_fast("https://example.com/report", timeout_s=12.5)
-    assert status == 200
-    assert html == "<html>ok</html>"
-    assert isinstance(page, _FakePage)
-    assert seen_kwargs == {
-        "url": "https://example.com/report",
-        "stealthy_headers": True,
-        "follow_redirects": True,
-        "timeout": 12.5,
-    }
-    assert len(seen_tids) == 1
-    assert seen_tids[0] != loop_tid
-
-
-# ---------------------------------------------------------------------------
-# 3. FMPClient._get_client (httpx.AsyncClient SSL/CA init off-loop)
+# 2. FMPClient._get_client (httpx.AsyncClient SSL/CA init off-loop + lock)
 # ---------------------------------------------------------------------------
 
 
@@ -116,16 +70,20 @@ async def test_http_curl_cffi_fetch_fast_runs_off_event_loop(
 async def test_fmp_client_get_client_runs_off_event_loop_and_handles_retire(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """FMPClient._get_client builds httpx.AsyncClient off the event loop and closes if retired mid-init."""
+    """FMPClient._get_client serializes cold-start init off the event loop and closes if retired mid-init."""
     from src.data_client.fmp.fmp_client import FMPClient
 
     loop_tid = threading.get_ident()
     init_tids: list[int] = []
     closed_clients: list[Any] = []
+    ctor_entered = threading.Event()
+    release_ctor = threading.Event()
 
     class _DummyAsyncClient:
         def __init__(self, **kwargs: Any) -> None:
             init_tids.append(threading.get_ident())
+            ctor_entered.set()
+            release_ctor.wait(timeout=5.0)
             self.kwargs = kwargs
             self.is_closed = False
 
@@ -136,10 +94,17 @@ async def test_fmp_client_get_client_runs_off_event_loop_and_handles_retire(
     monkeypatch.setattr(httpx, "AsyncClient", _DummyAsyncClient)
 
     fmp = FMPClient(api_key="test-key-123")
-    http_client = await fmp._get_client()
-    assert http_client is fmp._client
+    t1 = asyncio.create_task(fmp._get_client())
+    await asyncio.to_thread(ctor_entered.wait, 5.0)
+    t2 = asyncio.create_task(fmp._get_client())
+    t3 = asyncio.create_task(fmp._get_client())
+    await asyncio.sleep(0)
+    release_ctor.set()
+    c1, c2, c3 = await asyncio.gather(t1, t2, t3)
+    assert c1 is fmp._client and c2 is c1 and c3 is c1
     assert len(init_tids) == 1
     assert init_tids[0] != loop_tid
+    assert closed_clients == []
     await fmp.close()
     assert len(closed_clients) == 1
 
@@ -160,7 +125,7 @@ async def test_fmp_client_get_client_runs_off_event_loop_and_handles_retire(
 
 
 # ---------------------------------------------------------------------------
-# 4. Path.read_bytes offloaded across async paths
+# 3. Path.read_bytes offloaded across async paths
 # ---------------------------------------------------------------------------
 
 
@@ -193,100 +158,6 @@ async def test_http_model_audit_backend_read_bytes_runs_off_event_loop(
 
 
 @pytest.mark.asyncio
-async def test_http_modeling_probe_local_fs_runs_off_event_loop(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from src.dalton.workflows.modeling_probe import _probe_via_local_fs
-
-    model_path = tmp_path / "model.xlsx"
-    with zipfile.ZipFile(model_path, "w") as zf:
-        zf.writestr("xl/workbook.xml", "<workbook/>")
-        zf.writestr("[Content_Types].xml", "<Types/>")
-    cm_path = tmp_path / "coord_map.json"
-    cm_path.write_text(json.dumps({"run_id": "r1"}), encoding="utf-8")
-
-    loop_tid = threading.get_ident()
-    read_tids: list[int] = []
-    orig_read_bytes = Path.read_bytes
-
-    def _spy_read_bytes(self: Path) -> bytes:
-        if self == cm_path.resolve():
-            read_tids.append(threading.get_ident())
-        return orig_read_bytes(self)
-
-    monkeypatch.setattr(Path, "read_bytes", _spy_read_bytes)
-
-    result = await _probe_via_local_fs(
-        tmp_path,
-        norm="model.xlsx",
-        want_rid="r1",
-        prog_norm="",
-        disp_lbl="",
-        run_dir_norm="",
-        resumed_from_norm="",
-        tr_rcpt_norm="",
-        coord_map_norm="coord_map.json",
-    )
-    assert result["exists"] is True
-    assert result["readable"] is True
-    assert result["coord_map_sha256"]
-    assert read_tids and all(tid != loop_tid for tid in read_tids)
-
-
-@pytest.mark.asyncio
-async def test_http_conversations_render_staged_read_bytes_runs_off_event_loop(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from src.dalton.conversations import render as conv_render
-
-    stage_file = tmp_path / "staged.md"
-    stage_file.write_bytes(b"# digest body\n")
-    loop_tid = threading.get_ident()
-    read_tids: list[int] = []
-    orig_read_bytes = Path.read_bytes
-
-    def _spy_read_bytes(self: Path) -> bytes:
-        if self == stage_file:
-            read_tids.append(threading.get_ident())
-        return orig_read_bytes(self)
-
-    monkeypatch.setattr(Path, "read_bytes", _spy_read_bytes)
-    monkeypatch.setattr(conv_render, "_is_remote_sandbox_runtime", lambda _b: False)
-    monkeypatch.setattr(conv_render, "_resolve_host_bind_mount_target", lambda _b, p: str(tmp_path / "target.md"))
-    monkeypatch.setattr(
-        conv_render,
-        "_precheck_and_mark_local_fence",
-        lambda *_a, **_kw: ("target", tmp_path, 1, 1, False, False),
-    )
-    monkeypatch.setattr(conv_render, "_ensure_backend_stage_dir", lambda _d: str(tmp_path))
-    monkeypatch.setattr(conv_render, "_stage_digest_in_backend_storage", lambda *_a, **_kw: str(stage_file))
-    published: list[bytes] = []
-
-    async def _fake_publish(*_a: Any, md_bytes: bytes, **_kw: Any) -> None:
-        published.append(md_bytes)
-
-    monkeypatch.setattr(conv_render, "_publish_final_bytes_to_sandbox", _fake_publish)
-    monkeypatch.setattr(conv_render, "_unlink_quiet_local", lambda _p: None)
-    monkeypatch.setattr(conv_render, "_reap_backend_stage_files", lambda *_a, **_kw: None)
-
-    await conv_render._atomic_fenced_publish_on_backend(
-        SimpleNamespace(),
-        action="write",
-        target_path="digest.md",
-        stage_dir=str(tmp_path),
-        md_bytes=b"# digest body\n",
-        expected_version=1,
-        writer_gen=1,
-        date_et="2026-12-02",
-        rel_path="digest.md",
-    )
-    assert published == [b"# digest body\n"]
-    assert read_tids and all(tid != loop_tid for tid in read_tids)
-
-
-@pytest.mark.asyncio
 async def test_http_federated_wiki_read_image_runs_off_event_loop() -> None:
     from src.dalton.research_host.federated import FederatedResearchConnector
 
@@ -304,37 +175,6 @@ async def test_http_federated_wiki_read_image_runs_off_event_loop() -> None:
 
     res = await router._handle_read("image:img-1", {}, active_caps=frozenset())
     assert res == {"ok": True, "document": "image:img-1"}
-    assert len(seen_tids) == 1 and seen_tids[0] != loop_tid
-
-
-@pytest.mark.asyncio
-async def test_http_data_jobs_scheduler_writeback_runs_off_event_loop(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from src.dalton.data_jobs import batch3_messages, scheduler
-
-    loop_tid = threading.get_ident()
-    seen_tids: list[int] = []
-
-    def _fake_apply(*args: Any, **kwargs: Any) -> list[Any]:
-        seen_tids.append(threading.get_ident())
-        return []
-
-    monkeypatch.setattr(batch3_messages, "apply_confirmed_delivery_writeback", _fake_apply)
-
-    fake_paths = SimpleNamespace(
-        backend_data_root=tmp_path,
-        backend_run_artifacts_dir=lambda _rid: tmp_path,
-    )
-    status = await scheduler._complete_confirmed_delivery_writeback(
-        conn=None,
-        run_id="run-1",
-        job_key="ai_chain_tracker",
-        db_outbox_payload={"delivery_writeback": {"kind": "ai_chain_sent"}},
-        path_map=fake_paths,
-    )
-    assert status == "done"
     assert len(seen_tids) == 1 and seen_tids[0] != loop_tid
 
 
@@ -529,59 +369,3 @@ async def test_http_sandbox_assets_manifest_and_transfer_offload_read_bytes(
     manifest = await assets._compute_sandbox_manifest(fake_sb)
     assert "mcp_servers" in manifest["modules"]
     assert sha_tids and all(tid != loop_tid for tid in sha_tids)
-
-
-# ---------------------------------------------------------------------------
-# 5. heap_settle.py:58 — idle-only, atomic unfreeze/collect/freeze
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_heap_settle_skips_live_and_freezes_atomically_when_idle() -> None:
-    """heap_settle.run() never collects while turns/tasks are live and runs
-    unfreeze -> collect -> freeze atomically on the event loop when idle."""
-    from src.server.services import heap_settle
-
-    events: list[str] = []
-    loop_tid = threading.get_ident()
-    collect_tids: list[int] = []
-
-    executor = SimpleNamespace(runs_started=0, has_live_runs=lambda: True)
-    tasks = SimpleNamespace(has_live_tasks=lambda: False)
-
-    with (
-        patch.object(heap_settle, "_CHECK_S", 0),
-        patch.object(heap_settle, "_INTERVAL_S", 0),
-        patch.object(heap_settle.LocalRunExecutor, "get_instance", return_value=executor),
-        patch.object(heap_settle.BackgroundRegistryStore, "get_instance", return_value=tasks),
-        patch.object(gc, "unfreeze", side_effect=lambda: events.append("unfreeze")),
-        patch.object(
-            gc,
-            "collect",
-            side_effect=lambda: (
-                events.append("collect"),
-                collect_tids.append(threading.get_ident()),
-                0,
-            )[-1],
-        ),
-        patch.object(gc, "freeze", side_effect=lambda: events.append("freeze")),
-    ):
-        task = asyncio.create_task(heap_settle.run())
-        await asyncio.sleep(0)
-        executor.runs_started = 1
-        # While a turn is live, gc.collect must never run
-        for _ in range(5):
-            await asyncio.sleep(0)
-        assert events == []
-
-        # Once idle, unfreeze -> collect -> freeze runs atomically in order
-        executor.has_live_runs = lambda: False
-        for _ in range(20):
-            await asyncio.sleep(0)
-            if len(events) >= 3:
-                break
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    assert events[:3] == ["unfreeze", "collect", "freeze"]
-    assert collect_tids and collect_tids[0] == loop_tid

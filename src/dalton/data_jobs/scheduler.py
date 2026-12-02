@@ -4779,8 +4779,7 @@ async def _complete_confirmed_delivery_writeback(
     paths = path_map or build_path_map()
     mapped = _coerce_outbox_payload(db_outbox_payload)
     try:
-        mirror_targets = await asyncio.to_thread(
-            apply_confirmed_delivery_writeback,
+        mirror_targets = apply_confirmed_delivery_writeback(
             mapped,
             paths.backend_data_root,
             "dispatched",

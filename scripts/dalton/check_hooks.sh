@@ -663,10 +663,9 @@ ALLOWED_HOOKS=(
   # collapsible Paused subgroup with unified header/group counts, search + running
   # filter, in-group Load more, company row status glyphs, and company-only view switcher.
   "automations-ux"
-  # Lane 180: offload event-loop-blocking sync I/O and teardown calls
-  # (curl_cffi one-off session close in mcp_servers/_browser.py, httpx.AsyncClient
-  # SSL/CA init in fmp_client.py, and Path.read_bytes in assets.py,
-  # home_handback_transfer.py, transfer.py) via asyncio.to_thread.
+  # Lane 180: offload short event-loop-blocking sync I/O calls
+  # (httpx.AsyncClient SSL/CA init in fmp_client.py, and Path.read_bytes in
+  # assets.py, home_handback_transfer.py, transfer.py) via asyncio.to_thread.
   "event-loop-offload"
 )
 

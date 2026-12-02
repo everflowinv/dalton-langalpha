@@ -66,22 +66,14 @@ def url_block_reason(url: str) -> str | None:
     return None
 
 
-def _fetch_fast_sync(url: str, timeout_s: float) -> tuple[Any, str, int]:
-    # DALTON-HOOK(event-loop-offload): curl_cffi AsyncSession.close() invokes
-    # lib.curl_multi_cleanup / lib.curl_easy_cleanup synchronously on the event
-    # loop thread; run the one-off Fetcher session in a worker thread instead.
-    from scrapling.fetchers import Fetcher
+async def fetch_fast(url: str, *, timeout_s: float) -> tuple[Any, str, int]:
+    """HTTP-only fetch via curl_cffi — no browser, so no teardown to shield."""
+    from scrapling.fetchers import AsyncFetcher
 
-    page = Fetcher.get(
+    page = await AsyncFetcher.get(
         url, stealthy_headers=True, follow_redirects=True, timeout=timeout_s
     )
     return page, _page_html(page), page.status
-
-
-async def fetch_fast(url: str, *, timeout_s: float) -> tuple[Any, str, int]:
-    """HTTP-only fetch via curl_cffi — no browser, so no teardown to shield."""
-    # DALTON-HOOK(event-loop-offload): offload curl_cffi session open/fetch/close off the event loop
-    return await asyncio.to_thread(_fetch_fast_sync, url, timeout_s)
 
 
 def make_session(

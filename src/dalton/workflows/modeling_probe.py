@@ -8,7 +8,6 @@ cause an already-written candidate workbook on disk to be discarded.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import os
@@ -648,7 +647,7 @@ print(json.dumps({
 """.strip()
 
 
-def _probe_via_local_fs_sync(
+async def _probe_via_local_fs(
     workspace_root: Path,
     *,
     norm: str,
@@ -1096,47 +1095,6 @@ def _probe_via_local_fs_sync(
         "ledger_final_model_sha256": ledger_final_model_sha256,
         "ledger_error": ledger_error,
     }
-
-
-async def _probe_via_local_fs(
-    workspace_root: Path,
-    *,
-    norm: str,
-    want_rid: str,
-    prog_norm: str,
-    disp_lbl: str,
-    run_dir_norm: str,
-    resumed_from_norm: str,
-    tr_rcpt_norm: str,
-    coord_map_norm: str = "",
-    prior_model_sha256: str = "",
-    prior_coord_map_sha256: str = "",
-    prior_receipt_run_id: str = "",
-    ledger_norm: str = "",
-    expected_model_sha256: str = "",
-    expected_final_status: str = "",
-    remaining_issues_norm: str = "",
-) -> dict[str, Any]:
-    """Run local-filesystem candidate probing off the event loop."""
-    return await asyncio.to_thread(
-        _probe_via_local_fs_sync,
-        workspace_root,
-        norm=norm,
-        want_rid=want_rid,
-        prog_norm=prog_norm,
-        disp_lbl=disp_lbl,
-        run_dir_norm=run_dir_norm,
-        resumed_from_norm=resumed_from_norm,
-        tr_rcpt_norm=tr_rcpt_norm,
-        coord_map_norm=coord_map_norm,
-        prior_model_sha256=prior_model_sha256,
-        prior_coord_map_sha256=prior_coord_map_sha256,
-        prior_receipt_run_id=prior_receipt_run_id,
-        ledger_norm=ledger_norm,
-        expected_model_sha256=expected_model_sha256,
-        expected_final_status=expected_final_status,
-        remaining_issues_norm=remaining_issues_norm,
-    )
 
 
 async def _run_modeling_helper_action(
