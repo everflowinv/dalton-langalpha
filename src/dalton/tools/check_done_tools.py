@@ -1671,8 +1671,9 @@ async def _find_manual_review_pass(
     if status == "missing" or text is None:
         return False, (
             f"手动降级路径没有审稿记录 {sidecar}；下一步：派 dalton-reviewer 审最终稿，"
-            "把它返回的 JSON（verdict/summary/items 覆盖 1–9 项/must_fix/nice_to_have，"
-            "审稿人不回填哈希）保存到该路径，并把送审的这份最终稿的 sha256 写入 "
+            "原样保存它返回的 JSON（含 verdict〔pass 通过 / revise 需修订 / block 不得发布〕/"
+            "summary/items 覆盖 1–9 项/must_fix〔必改项〕/nice_to_have〔可选改进项〕，"
+            "若有 files 随回复保存，审稿人不回填哈希）到该路径，并把送审的这份最终稿的 sha256 写入 "
             "draft_sha256 字段"
         )
     try:
@@ -4503,8 +4504,11 @@ async def _check_published_or_awaiting(
     return [
         (
             f"既没有 published/ 副本 {published}，也没有本工作区 draft_path={draft} 的 "
-            "awaiting_pm 发布请求；下一步：调用 publish_report 提交发布，或按其返回处理"
-            "（audit_failed / review_revise 修稿重提），不得汇报发布完成。"
+            "awaiting_pm 发布请求；下一步：调用 publish_report 提交发布，或按其返回文字处理"
+            "（数字核验没过时按返回的核验摘要与 .audit.md 反馈修正后重提；"
+            "独立审稿需修订、返回 requested revisions: … 及必改内容时按列出的必改项修订后重提；"
+            "独立审稿结论为 block（不得发布）时停止发布、草稿留在 drafts/ 并向 PM 说明（待人工处理后再重新提交，不传 request_id）；"
+            "提示缺少独立审稿时草稿留在 drafts/ 并汇报未完成），不得汇报发布完成。"
         )
     ]
 

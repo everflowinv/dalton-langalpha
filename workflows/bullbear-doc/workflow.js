@@ -59,6 +59,7 @@ const VERDICT = {
     verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
     summary: { type: 'string', minLength: 1 },
     must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
+    nice_to_have: { type: 'array', items: { type: 'string' } },
     // items 元素的键（check/result/reason/lines）由 dalton-reviewer 的提示词契约约束，
     // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
     items: { type: 'array', items: { type: 'object' } },
@@ -341,9 +342,9 @@ const loop = await runReviewLoop({
   onEnterLoop: () => phase('修订'),
   runRevision: async (r, lastRev, sha) => {
     const res = await agent(
-      `先核对 ${W}/drafts/${D}-bullbear.md 的 sha256 是否仍为 ${sha || '当前记录值'}（不一致说明审稿后被改动，先标注再修订）。然后按审稿意见做第 ${r} 轮修订 ${W}/drafts/${D}-bullbear.md：P0 全改，P1 能改就改，不新增未核实数字；修完再跑 python ${S}/scripts/bb_check.py ${W}/drafts/${D}-bullbear.md 确认 0 WARN。审稿意见如下：\n${JSON.stringify(
+      `先核对 ${W}/drafts/${D}-bullbear.md 的 sha256 是否仍为 ${sha || '当前记录值'}（不一致说明审稿后被改动，先标注再修订）。然后按审稿意见做第 ${r} 轮修订 ${W}/drafts/${D}-bullbear.md：\`must_fix\`（必改项）全改，\`nice_to_have\`（可选改进项）能改就改，不新增未核实数字；修完再跑 python ${S}/scripts/bb_check.py ${W}/drafts/${D}-bullbear.md 确认 0 WARN。审稿意见如下：\n${JSON.stringify(
         lastRev
-      )}\n返回改动清单与剩余 P1。`,
+      )}\n返回改动清单与剩余 \`nice_to_have\`。`,
       { agentType: 'general-purpose', label: `${T} 修订 ${r}`, phase: '修订', schema: FIXED_SCHEMA }
     )
     const fixedSha = res === null ? null : shaOf(res)

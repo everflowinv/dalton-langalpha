@@ -52,6 +52,7 @@ const VERDICT = {
     verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
     summary: { type: 'string', minLength: 1 },
     must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
+    nice_to_have: { type: 'array', items: { type: 'string' } },
     // items 元素的键（check/result/reason/lines）由 dalton-reviewer 的提示词契约约束，
     // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
     items: { type: 'array', items: { type: 'object' } },
@@ -444,7 +445,7 @@ const loop = await runReviewLoop({
     agent(
       `审阅 ${draftPath}（被审草稿 sha256：${
         sha || '未知'
-      }）及 ${R}/number-audit.md、${R}/cross-check.md（只读不改文件）。检查：无据断言、逻辑漏洞、盲点、来源偏差、矛盾是否保留原话、低置信度占比是否异常（<15% 提示注水）、对覆盖公司的驱动变量传导是否具体。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；verdict ∈ pass/revise/block，pass=可发布、block=不得发布；items 逐项覆盖 1–9 项检查）。`,
+      }）及 ${R}/number-audit.md、${R}/cross-check.md（只读不改文件）。检查：无据断言、逻辑漏洞、盲点、来源偏差、矛盾是否保留原话、低置信度占比是否异常（<15% 提示注水）、对覆盖公司的驱动变量传导是否具体。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；verdict ∈ pass/revise/block〔pass=审稿通过；revise=需修订；block=不得发布〕；items 逐项覆盖 1–9 项检查）。`,
       { agentType: 'dalton-reviewer', label: '独立审稿', phase: '独立审稿与修订', schema: VERDICT, reviewDraft: draftPath }
     ),
   onInitialBlock: (rev) => ({
@@ -461,7 +462,7 @@ const loop = await runReviewLoop({
     const res = await agent(
       `${base} 阶段 7 修订（第 ${r} 轮）：先核对 ${draftPath} 的 sha256 是否与审稿前（${
         sha || '当前记录值'
-      }）一致；把 ${R}/number-audit.md 的核验表并入报告（FAIL 项修成正值并标【更正】），按审稿意见修复全部 P0，跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 到通过。审稿意见：\n${JSON.stringify(
+      }）一致；把 ${R}/number-audit.md 的核验表并入报告（FAIL 项修成正值并标【更正】），按审稿意见修复全部 \`must_fix\`（必改项），跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 到通过。审稿意见：\n${JSON.stringify(
         lastRev
       )}`,
       { agentType: 'general-purpose', label: `修订 ${r}`, phase: '独立审稿与修订', schema: DRAFT_OUT }

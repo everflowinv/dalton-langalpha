@@ -38,6 +38,7 @@ const VERDICT = {
     verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
     summary: { type: 'string', minLength: 1 },
     must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
+    nice_to_have: { type: 'array', items: { type: 'string' } },
     // items 元素的键（check/result/reason/lines）由 dalton-reviewer 的提示词契约约束，
     // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
     items: { type: 'array', items: { type: 'object' } },
@@ -546,7 +547,7 @@ const runRevision = async (rounds, finalReview, currentMemoSha) => {
       currentMemoSha || '当前记录值'
     }）一致；按审稿意见${reportsClause}做第 ${rounds} 轮备忘录修订（当前最终模型为 ${modelPath}${
       modelSha ? `，sha256：${modelSha}` : ''
-    }，已由共享改模入口完成检查与元数据同步，此处不再改写 .xlsx，仅核对备忘录全部 model: 引用与数字已与 ${modelPath} 一致并更新 ${memoModelMeta}）。P0 全改，修订后通读全文，同一缺口、同一限定、同一改判条件只保留最合适的一处；跑 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 到 0 FAIL。审稿意见：\n${JSON.stringify(
+    }，已由共享改模入口完成检查与元数据同步，此处不再改写 .xlsx，仅核对备忘录全部 model: 引用与数字已与 ${modelPath} 一致并更新 ${memoModelMeta}）。\`must_fix\`（必改项）全改，修订后通读全文，同一缺口、同一限定、同一改判条件只保留最合适的一处；跑 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 到 0 FAIL。审稿意见：\n${JSON.stringify(
       finalReview
     )}`,
     { agentType: 'general-purpose', label: `修订 ${rounds}`, phase: '修订', schema: DRAFT_OUT }

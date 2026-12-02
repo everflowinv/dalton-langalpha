@@ -7,7 +7,7 @@
 const MAX_IN_RUN_REVISE_ROUNDS = 2
 const MAX_REVIEW_ROUNDS = 3
 const REVIEW_ROUND1_RULE =
-  '首轮审稿请一次列全所有 must_fix；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
+  '首轮审稿请一次列全所有 must_fix（必改项）；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
 const REVIEW_FOLLOWUP_RULE =
   '本轮复审只核对上一轮 must_fix 是否全部解决，并仅对新改动处提出新问题（不对未改动旧段落重新发散新增 must_fix）。'
 
