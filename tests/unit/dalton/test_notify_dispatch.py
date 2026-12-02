@@ -3248,3 +3248,100 @@ def test_section_parsing_preserves_original_aliases_and_only_renames_card_displa
     ]
     assert any(b.startswith("**下一步关注**\n关注下季财报指引。") for b in md_blocks)
     assert not any(b.startswith("**下一步验证**\n") for b in md_blocks)
+
+
+def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
+    """metadata.dalton_kind takes precedence over task name regex; legacy name regex stays as fallback."""
+    from src.dalton.autonomy.schedule import infer_dalton_kind_from_name
+
+    # Renamed task with explicit metadata.dalton_kind classifies via dalton_kind (no name guess).
+    c_renamed = classify_automation_for_notify(
+        {
+            "name": "custom-nvda-q3-flash",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
+        }
+    )
+    assert c_renamed is not None
+    assert c_renamed.category == "earnings_t0"
+    assert c_renamed.scope == "NVDA"
+
+    # When metadata.dalton_kind disagrees with legacy name pattern, dalton_kind wins.
+    c_override = classify_automation_for_notify(
+        {
+            "name": "dalton-googl-earn-2026q1-t0",
+            "metadata": {"dalton_kind": "earnings_tp1", "ticker": "GOOGL"},
+        }
+    )
+    assert c_override is not None
+    assert c_override.category == "earnings_tp1"
+    assert c_override.scope == "GOOGL"
+
+    # Tagged automation is classified by dalton_kind even if its name matches legacy exclusion regex.
+    c_tagged_watch_name = classify_automation_for_notify(
+        {
+            "name": "dalton-nvda-watch",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
+        }
+    )
+    assert c_tagged_watch_name is not None
+    assert c_tagged_watch_name.category == "earnings_t0"
+    assert c_tagged_watch_name.scope == "NVDA"
+
+    # Legacy untagged automation still respects name exclusion.
+    assert classify_automation_for_notify({"name": "dalton-nvda-watch", "metadata": {}}) is None
+
+    # Excluded or unrecognized dalton_kind never falls through to legacy name regexes.
+    assert (
+        classify_automation_for_notify(
+            {
+                "name": "dalton-googl-earn-2026q1-t0",
+                "metadata": {"dalton_kind": "company_watch"},
+            }
+        )
+        is None
+    )
+    assert (
+        classify_automation_for_notify(
+            {
+                "name": "dalton-googl-earn-2026q1-t0",
+                "metadata": {"dalton_kind": "unrecognized_kind"},
+            }
+        )
+        is None
+    )
+
+    # Ticker falls back to name slug (including hyphenated tickers like BRK-B) when metadata.ticker is absent.
+    c_no_ticker = classify_automation_for_notify(
+        {
+            "name": "dalton-tsla-move-up",
+            "metadata": {"dalton_kind": "price_move"},
+        }
+    )
+    assert c_no_ticker is not None
+    assert c_no_ticker.category == "price_move"
+    assert c_no_ticker.scope == "TSLA"
+
+    c_brk_b = classify_automation_for_notify(
+        {
+            "name": "dalton-brk-b-earn-fy26q3-t0",
+            "metadata": {"dalton_kind": "earnings_t0"},
+        }
+    )
+    assert c_brk_b is not None
+    assert c_brk_b.category == "earnings_t0"
+    assert c_brk_b.scope == "BRK-B"
+
+    # Schedule-side inference stamps canonical dalton_kind for unambiguous managed dalton-* tasks only.
+    assert infer_dalton_kind_from_name("dalton-nvda-earn-26q3-tm3") == "earnings_tm3"
+    assert infer_dalton_kind_from_name("dalton-nvda-earn-26q3-t0") == "earnings_t0"
+    assert infer_dalton_kind_from_name("dalton-nvda-earn-26q3-tp1") == "earnings_tp1"
+    assert infer_dalton_kind_from_name("dalton-brk-b-earn-fy26q3-t0") == "earnings_t0"
+    assert infer_dalton_kind_from_name("dalton-brk-b-move-up") == "price_move"
+    assert infer_dalton_kind_from_name("dalton-tsla-move-up") == "price_move"
+    assert infer_dalton_kind_from_name("dalton-earnings-calendar") == "calendar"
+    assert infer_dalton_kind_from_name("dalton-director-weekly") == "director_weekly"
+    assert infer_dalton_kind_from_name("dalton-sector-ai-agenda") == "sector_watch"
+    assert infer_dalton_kind_from_name("dalton-sector-ai-delta") == "sector_delta"
+    assert infer_dalton_kind_from_name("dalton-my-portfolio-watch") is None
+    assert infer_dalton_kind_from_name("dalton-nvda-watch") is None
+    assert infer_dalton_kind_from_name("dalton-nvda-delta") is None

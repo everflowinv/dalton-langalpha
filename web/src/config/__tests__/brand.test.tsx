@@ -75,31 +75,42 @@ afterEach(async () => {
 });
 
 describe('brand configuration (VITE_BRAND_NAME & VITE_BRAND_MARK)', () => {
-  it('defaults BRAND_NAME to LangAlpha and BRAND_MARK to langalpha when env vars are unset', async () => {
+  it('defaults BRAND_NAME to LangAlpha, BRAND_MARK to langalpha, and isDaltonBuild to false when env vars are unset', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', '');
     vi.stubEnv('VITE_BRAND_NAME', '');
     vi.stubEnv('VITE_BRAND_MARK', '');
+    vi.stubEnv('VITE_DALTON_UI', '');
     vi.resetModules();
 
-    const { BRAND_NAME, BRAND_MARK, faviconHref } = await import('@/config/brand');
+    const { BRAND_NAME, BRAND_MARK, isDaltonBuild, isCoreProfileBuild, faviconHref } =
+      await import('@/config/brand');
     expect(BRAND_NAME).toBe('LangAlpha');
     expect(BRAND_MARK).toBe('langalpha');
+    expect(isDaltonBuild).toBe(false);
+    expect(isCoreProfileBuild).toBe(false);
     expect(faviconHref('light')).toBe('/logo-favicon.svg');
     expect(faviconHref('dark')).toBe('/logo-favicon-dark.svg');
   });
 
   it('resolves BRAND_NAME to Everflow and BRAND_MARK to everflow when configured', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
     vi.stubEnv('VITE_BRAND_NAME', 'Everflow');
     vi.stubEnv('VITE_BRAND_MARK', 'everflow');
     vi.resetModules();
 
-    const { BRAND_NAME, BRAND_MARK, faviconHref } = await import('@/config/brand');
+    const { DALTON_PROFILE, isCoreProfileBuild, BRAND_NAME, BRAND_MARK, isDaltonBuild, faviconHref } =
+      await import('@/config/brand');
+    expect(DALTON_PROFILE).toBe('everflow');
+    expect(isCoreProfileBuild).toBe(false);
     expect(BRAND_NAME).toBe('Everflow');
     expect(BRAND_MARK).toBe('everflow');
+    expect(isDaltonBuild).toBe(true);
     expect(faviconHref('light')).toBe('/everflow/favicon.svg');
     expect(faviconHref('dark')).toBe('/everflow/favicon-dark.svg');
   });
 
   it('renders original images, alt text, and 60x60 LogoIcon when both env vars are unset', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', '');
     vi.stubEnv('VITE_BRAND_NAME', '');
     vi.stubEnv('VITE_BRAND_MARK', '');
     vi.resetModules();

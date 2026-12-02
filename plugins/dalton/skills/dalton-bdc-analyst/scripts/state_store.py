@@ -15,16 +15,20 @@ SKILL_DIR = Path(__file__).resolve().parents[1]
 SEED_ARCHIVE = SKILL_DIR / "data" / "seed.tar.gz"
 STATE_SUBDIR = Path("state") / "dalton-bdc-analyst"
 DEFAULT_EDGAR_IDENTITY = "DaltonResearch sec-contact@example.com"
+SEC_IDENTITY_ENV_KEYS: tuple[str, ...] = (
+    "SEC_USER_AGENT",
+    "EDGAR_IDENTITY",
+    "DALTON_SEC_USER_AGENT",
+    "DALTON_DATA_TASK_SEC_USER_AGENT",
+)
 
 
 def resolve_sec_identity() -> tuple[str, str]:
-    """Resolve SEC EDGAR identity: SEC_USER_AGENT -> EDGAR_IDENTITY -> default."""
-    sec_ua = os.getenv("SEC_USER_AGENT", "").strip()
-    if sec_ua:
-        return sec_ua, "SEC_USER_AGENT"
-    edgar_id = os.getenv("EDGAR_IDENTITY", "").strip()
-    if edgar_id:
-        return edgar_id, "EDGAR_IDENTITY"
+    """Resolve SEC EDGAR identity using the same env precedence as ``src.dalton.sec_identity``."""
+    for key in SEC_IDENTITY_ENV_KEYS:
+        val = os.getenv(key, "").strip()
+        if val and not (val.startswith("${") and val.endswith("}")):
+            return val, key
     return DEFAULT_EDGAR_IDENTITY, "default"
 
 

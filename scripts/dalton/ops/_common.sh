@@ -33,6 +33,55 @@ resolve_python_bin() {
     fi
 }
 
+_expand_env_path() {
+    local raw="$1"
+    if [[ -z "${raw}" ]]; then
+        printf '%s' ""
+        return 0
+    fi
+    # Expand leading ${HOME}, $HOME, or ~ (e.g. single-quoted env entries).
+    case "${raw}" in
+        '${HOME}') raw="${HOME}" ;;
+        '${HOME}/'*) raw="${HOME}/${raw#'${HOME}/'}" ;;
+        '$HOME') raw="${HOME}" ;;
+        '$HOME/'*) raw="${HOME}/${raw#'$HOME/'}" ;;
+        "~") raw="${HOME}" ;;
+        "~/"*) raw="${HOME}/${raw#"~/"}" ;;
+    esac
+    printf '%s' "${raw}"
+}
+
+_expand_home_prefixed_vars_from_file() {
+    local env_file="$1"
+    local line var val expanded
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "${line}" in
+            ""|"#"*) continue ;;
+            export[[:space:]]*)
+                line="${line#export}"
+                line="${line#"${line%%[![:space:]]*}"}"
+                ;;
+        esac
+        case "${line}" in
+            *=*)
+                var="${line%%=*}"
+                case "${var}" in
+                    ""|[0-9]*|*[!A-Za-z0-9_]*) continue ;;
+                esac
+                val="${!var-}"
+                case "${val}" in
+                    '${HOME}'|'${HOME}/'*|'$HOME'|'$HOME/'*|'~'|'~/'*)
+                        expanded="$(_expand_env_path "${val}")"
+                        printf -v "${var}" '%s' "${expanded}"
+                        export "${var}"
+                        ;;
+                esac
+                ;;
+        esac
+    done < "${env_file}"
+}
+
 init_default_alert_paths() {
     DALTON_OFFSITE_BACKUP_LOG_FILE="${DALTON_OFFSITE_BACKUP_LOG_FILE:-${HOME}/Library/Logs/dalton-offsite-backup.log}"
     DALTON_BACKUP_ALERTS_FILE="${DALTON_BACKUP_ALERTS_FILE:-}"
@@ -47,7 +96,8 @@ init_default_alert_paths
 load_offsite_backup_env() {
     { set +x; set +v; } 2>/dev/null
     init_default_alert_paths
-    local env_file="${DALTON_OFFSITE_BACKUP_ENV_FILE:-${HOME}/.config/dalton/offsite-backup.env}"
+    local env_file
+    env_file="$(_expand_env_path "${DALTON_OFFSITE_BACKUP_ENV_FILE:-${HOME}/.config/dalton/offsite-backup.env}")"
     if [[ -L "${env_file}" ]]; then
         fail_with_alert "INVALID_ENV_FILE" "offsite-backup env file must not be a symlink: ${env_file}"
     fi
@@ -65,6 +115,7 @@ load_offsite_backup_env() {
         # shellcheck disable=SC1090
         source "${env_file}" || fail_with_alert "ENV_LOAD_FAILED" "Failed to load offsite-backup env file: ${env_file}"
         set +a
+        _expand_home_prefixed_vars_from_file "${env_file}"
     fi
     init_default_alert_paths
 }

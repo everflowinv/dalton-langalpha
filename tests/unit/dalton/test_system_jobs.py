@@ -834,7 +834,12 @@ async def test_company_run_now_requires_enabled_and_aliases_rejected(
     monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://host.docker.internal:8960/mcp")
     assert settings_mod.get_dalton_bridge_base_url() == "http://host.docker.internal:8960"
     monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8960/mcp/legacy-token-xyz")
-    assert settings_mod.get_dalton_bridge_base_url() == "http://127.0.0.1:8960"
+    expected_loopback_host = (
+        (settings_mod.HOST_IP or "host.docker.internal")
+        if os.path.exists("/.dockerenv")
+        else "127.0.0.1"
+    )
+    assert settings_mod.get_dalton_bridge_base_url() == f"http://{expected_loopback_host}:8960"
     assert settings_mod.get_dalton_bridge_token() == "legacy-token-xyz"
 
     # Item 15: `_trigger_automation_row_async` does NOT fall back when trigger_automation fails with a post-creation RuntimeError
