@@ -2637,10 +2637,10 @@ def _verdict_payoff_assessment(
 
 # Personal-card-only headlines when verdict is NO_CHANGE but payoff_assessment.changed=true.
 PERSONAL_CARD_PAYOFF_TITLE_ZH: dict[str, str] = {
-    "price_crossed_band": "维持原看法，股价越过目标价参考线或计划建仓区间",
+    "price_crossed_band": "维持原看法，股价到了事先定好的关键价位",
     "scenario_revised": "维持原看法，三档目标价假设已重算",
     "expectations_migrated": "维持原看法，卖方一致预期或买方预期明显变化",
-    "catalyst_expired": "维持原看法，关键催化事件已兑现或过期",
+    "catalyst_expired": "维持原看法，催化事件已兑现、落空或过期",
     "protection_failed": "维持原看法，下行保护条件失效",
 }
 

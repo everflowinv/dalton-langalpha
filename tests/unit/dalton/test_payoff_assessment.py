@@ -212,7 +212,7 @@ async def test_price_move_no_change_with_moved_odds_is_pushed_with_payoff_title(
     post_fn.assert_called_once()
     message_text = post_fn.call_args.args[1]
     card = post_fn.call_args.kwargs["card"]
-    expected = "META · 维持原看法，股价越过目标价参考线或计划建仓区间"
+    expected = "META · 维持原看法，股价到了事先定好的关键价位"
     assert message_text.splitlines()[0] == expected
     assert card["header"]["title"]["content"] == expected
 
@@ -257,11 +257,11 @@ def test_title_override_only_replaces_the_headline() -> None:
         final_text="## 结论\n价格跌破价带下沿。\n",
         thread_id="th-1",
         frontend_base_url="https://dalton.example.com",
-        title_override="维持原看法，股价越过目标价参考线或计划建仓区间",
+        title_override="维持原看法，股价到了事先定好的关键价位",
     )
     assert (
         message.splitlines()[0]
-        == "META · 维持原看法，股价越过目标价参考线或计划建仓区间"
+        == "META · 维持原看法，股价到了事先定好的关键价位"
     )
     assert "结论：维持原看法" in message
     assert "NO_CHANGE" not in message
@@ -271,11 +271,11 @@ def test_title_override_only_replaces_the_headline() -> None:
         final_text=None,
         thread_id="th-1",
         frontend_base_url="https://dalton.example.com",
-        title_override="维持原看法，股价越过目标价参考线或计划建仓区间",
+        title_override="维持原看法，股价到了事先定好的关键价位",
     )
     assert (
         card["header"]["title"]["content"]
-        == "META · 维持原看法，股价越过目标价参考线或计划建仓区间"
+        == "META · 维持原看法，股价到了事先定好的关键价位"
     )
     # Without the override the default headline stays exactly as before.
     default_card = build_feishu_notify_card(
@@ -810,7 +810,7 @@ async def test_price_move_unlock_reads_only_this_workspaces_verdict() -> None:
     assert pushed_own is True
     stubs["post_fn"].assert_called_once()
     assert (
-        "维持原看法，股价越过目标价参考线或计划建仓区间"
+        "维持原看法，股价到了事先定好的关键价位"
         in stubs["post_fn"].call_args.args[1].splitlines()[0]
     )
     # The unlock scoped the lookup to the price_move trigger, same as the gate.
@@ -873,7 +873,7 @@ async def test_price_move_unlock_ignores_later_other_trigger_verdict_of_same_run
     assert pushed is True
     stubs["post_fn"].assert_called_once()
     assert (
-        "维持原看法，股价越过目标价参考线或计划建仓区间"
+        "维持原看法，股价到了事先定好的关键价位"
         in stubs["post_fn"].call_args.args[1].splitlines()[0]
     )
 
@@ -969,7 +969,7 @@ def test_payoff_change_title_uses_accurate_reason_specific_headlines() -> None:
 
     assert (
         _payoff_change_title({"changed": True, "reason": "price_crossed_band"})
-        == "维持原看法，股价越过目标价参考线或计划建仓区间"
+        == "维持原看法，股价到了事先定好的关键价位"
     )
     assert (
         _payoff_change_title({"changed": True, "reason": "scenario_revised"})
@@ -981,7 +981,7 @@ def test_payoff_change_title_uses_accurate_reason_specific_headlines() -> None:
     )
     assert (
         _payoff_change_title({"changed": True, "reason": "catalyst_expired"})
-        == "维持原看法，关键催化事件已兑现或过期"
+        == "维持原看法，催化事件已兑现、落空或过期"
     )
     assert (
         _payoff_change_title({"changed": True, "reason": "protection_failed"})

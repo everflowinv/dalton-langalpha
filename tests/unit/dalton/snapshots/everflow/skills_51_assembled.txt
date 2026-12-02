@@ -12028,15 +12028,15 @@ description: "Dalton 基金投研方法论总纲：规定覆盖阶段问题、�
    - **研究术语、状态与异动原因对照（只用于个人卡片；各技能直接引用本表，不另写一套）**：
      | 原内部词 / 代码 | 个人卡片直白中文 | 准确度要求 |
      |---|---|---|
-     | 三情景 / 三情景价带 | 悲观 / 基准 / 乐观三档目标价 | 三档各有目标价区间，中点与上下限各有含义；写清具体越过哪条线（如「涨过基准情景估值中点 10.29 美元」「跌破悲观情景目标价下沿」），不笼统写「越过估值区间」 |
+     | 三情景 / 三情景价带 | 悲观 / 基准 / 乐观三档目标价 | 三档各有目标价区间，中点与上下限各有含义；写清具体越过哪条价带端点（如「涨过基准情景上沿 X 美元」「跌破悲观情景目标价下沿」），不笼统写「越过估值区间」 |
      | 买点价带 | 买入价格区间 / 计划建仓区间 | 保留区间含义与多空适用口径，不缩成单点「买入价位」 |
      | 含息 / 含现金预期回报 | 预期回报（含分红） / 按当前价算的预期回报（含分红及未计入股数的净回购） | 按原文实际口径写，不把未计入股数的净回购缩成仅剩分红 |
      | 赔率 / 赔率卡 | 当前价格下的盈亏比（预期回报与所需胜率） | 按实际变化说明预期回报、达到目标所需的胜率或下行风险，不一律简写为「回报空间」 |
      | 三层保护 | 下行保护（生存、价值、路径风险） | 按实际触及的保护层写清，不笼统只写「安全垫」 |
      | `Conviction call` | 高确信推荐 | 正文只写中文，不夹带英文 `Conviction call` |
      | `T-3 / T0 / T+1`、`BMO / AMC`、`Core / Watch`、`Street`、`bogey` | 财报前瞻 / 财报快讯 / 财报深度点评、盘前 / 盘后、核心池 / 跟踪池、卖方一致预期、买方预期门槛 | 不直接留内部排期代号或未解释英文缩写；必须保留的专业术语首次出现时用括号简短解释 |
-     | 财报日历状态（`pending` / `confirmed` / `reported` / `already_reported`） | `pending` 日期待确认、`confirmed` 日期已确认、`reported` 业绩已发布、`already_reported` 本期已发布且下季日期未公布 | 四态分清，不把「日期已确认」与「业绩已发布」混写 |
-     | 异动「维持原看法但盈亏比或保护条件变化」（`NO_CHANGE` 且 `payoff_assessment.changed=true`） | 按主因写清：`price_crossed_band` 股价越过具体目标价参考线或计划建仓区间；`scenario_revised` 三档目标价假设已重算；`expectations_migrated` 卖方一致预期或买方预期明显变化；`catalyst_expired` 关键催化事件已兑现或过期；`protection_failed` 下行保护条件失效 | 各自按实际原因表述，不把预期变化、催化过期、保护失效都套成「回报空间变了」 |
+     | 财报日历状态（`confirmed` / `pending` / `not_announced` / `reported` / `already_reported` / `scan_failed`） | `confirmed` 日期已确认、`pending`（带候选日期）日期待确认、`not_announced`（或无候选日期的 `pending`）公司尚未公布日期、`reported` 业绩已发布、`already_reported` 本期已发布且下季日期未公布、`scan_failed` 这次没查到，下次再试 | 各态分清：`pending` 只有带候选日期时才写「日期待确认」，没有候选日期按「公司尚未公布日期」写；不把「日期已确认」与「业绩已发布」混写，也不把 `scan_failed` 写成尚未公布 |
+     | 异动「维持原看法但盈亏比或保护条件变化」（`NO_CHANGE` 且 `payoff_assessment.changed=true`） | 按主因写清：`price_crossed_band` 股价越过具体目标价端点或进入计划建仓区间；`scenario_revised` 三档目标价假设已重算；`expectations_migrated` 卖方一致预期或买方预期明显变化；`catalyst_expired` 催化事件已兑现、落空或过期；`protection_failed` 下行保护条件失效 | 各自按实际原因表述，不把预期变化、催化过期、保护失效都套成「回报空间变了」 |
 3. **两轮语言审查后原样回复**：对本轮写入的推送稿依次调用 `check_language(draft_path=..., round=1)`、按 `.language.md` 清单修改、再调用 `check_language(draft_path=..., round=2)`（若第 2 轮后仍有改动，再跑一次 `round=2` 使记录绑定终稿哈希）；**最后一条回复的正文必须与定稿后的推送稿文件内容逐字相同**。`dalton_check_done` 会检查推送稿是本轮写的、且审完两轮语言审查。
 4. **同一文件"写入 → 审查 → 提交"必须串行**：不要把对同一文件的 `Write`/`Edit` 与 `check_language` / `check_draft` 放在同一批并行调用里。审查读到的必须是落盘后的内容；同一文件（含 `.agents/user/automations/*.json`）也不要两路并行编辑——先写完、再审查、按审查结果改、最后提交，每一步等上一步的返回。
 
@@ -12196,7 +12196,7 @@ verdict（上文五词结论）描述的是论点本身的变化，动作要看 
 | `NO_CHANGE` / `NEW_THESIS` | 与持仓立场无关：按事件本身处理（`NEW_THESIS` 重建支柱后重新表态） | 同左 |
 
 - 表中的动作是**研究倾向，不是自动动作**：仓位动词的可用性仍受输入门槛约束（缺持仓信息时只禁仓位动作、不禁方向判断，见 `dalton-conventions/SKILL.md` §2「判断与行动口径」），实际执行由 PM 决定。
-- **论点强化之后必须重算价格吸引力**：基本面虽按预期方向兑现，但若股价涨幅（或空头下的跌幅）已超出基本面改善幅度，必须如实写出“论点强化、赔率下降”（对照 §3 的已计价〔priced-in〕审视；个人推送卡片写成“原看法增强，但当前价格下的盈亏比收窄”）；禁止只写原判断得到更多证据支持而不评估当前价格下的预期回报、所需胜率或下行风险。
+- **论点强化之后必须重算价格吸引力**：基本面虽按预期方向兑现，但若股价涨幅（或空头下的跌幅）已超出基本面改善幅度，研究报告正文必须如实写出“论点强化、赔率下降”（对照 §3 的已计价〔priced-in〕审视），禁止只写论点强化而不评估当前价格下的赔率；推送到个人的卡片写成“原看法增强，但当前价格下的盈亏比收窄”，禁止只写原判断得到更多证据支持而不评估当前价格下的预期回报、所需胜率或下行风险。
 
 ---
 
@@ -12236,7 +12236,7 @@ verdict（上文五词结论）描述的是论点本身的变化，动作要看 
 - **拒绝噪音与刷存在感**：每日/每周例行扫描时，如果某家公司只有例行公关稿、无新意的卖方重复研报或正常市场随波波动（结论为 `NO_CHANGE` 且无新增高质量证据），**在静默日志中记账即可，不向 PM 推送废话日报**。
 - **推送门槛**：只有当出现改变 Debate 天平的新证据、关键 KPI 触及预警阈值、重要专家/管理层新口径或显著个股 Alpha 异动时，才生成正式简报。
 - **无论是否推送，报告正文必须单独回答“赔率变了没有”**：写明这次事件之后当前价格下的赔率是变好、变差、没变还是尚未评估（缺历史比较基准时），以及原因。正文对照上一版三情景（`Bear`（悲观）/ `Base`（基准）/ `Bull`（乐观））价带与所需胜率。比较依据缺失时，正文写「尚未评估」，不要写成赔率没变。`dalton-stock-move` 与 `dalton-thesis-delta` 的每条 `verdict` 必须把这一判断写进 `payoff_assessment`：比较依据缺失时填 `{"comparable": false, "changed": false, "reason": "none"}`；比过之后赔率没变填 `{"changed": false, "reason": "none"}`，预期收益或所需概率有变化时用 `expected_return_delta`、`required_probability_delta` 写明差额。若仅因股价在原价带内波动产生差额、未触发下列五种情形之一，则 `changed` 仍填 `false`、`reason` 仍填 `"none"`。变了填 `{"changed": true, "reason": "<枚举值>"}`，`reason` 从 `"price_crossed_band"`（我们的三情景假设未改，单纯股价越过上一版三情景或买点价带）、`"scenario_revised"`（我们重算并调整了三情景的 EPS（每股收益）或估值倍数假设）、`"expectations_migrated"`（我们的三情景假设未改，但 Street consensus（卖方一致预期）或买方 bogey（买方预期门槛）明显移动）、`"catalyst_expired"`（支撑催化剂已兑现、落空或过期）、`"protection_failed"`（生存、价值或路径任一下行保护条件失效）中按主因选一个；其他技能暂只在正文回答，不写该字段。
-- **`NO_CHANGE` 但赔率变了，仍要推送（`dalton-stock-move`）**：价格触发异动归因中，若股价越过三情景或买点价带，或三情景假设、市场预期、催化剂、下行保护的变化改变了当前价格下的赔率，即使论点没变（`verdict` 为 `"NO_CHANGE"`、且 `payoff_assessment.changed` 为 `true`），仍必须向 PM 推送：按 `dalton-stock-move` 第 7 步写入推送稿并完成两轮 `check_language`。个人推送卡片的写法与用词遵守 `dalton-conventions/SKILL.md` §8（只用于个人卡片）：`## 结论` 首句按 §8 写明「维持原看法」及具体变化原因（例如「维持原看法。股价涨过基准情景估值中点 10.29 美元，按当前价算的预期回报明显收窄。」；不新增原文没有的操作或仓位建议，通知卡片标题由系统按原因自动生成）。
+- **`NO_CHANGE` 但赔率变了，仍要推送（`dalton-stock-move`）**：价格触发异动归因中，若股价越过三情景或买点价带，或三情景假设、市场预期、催化剂、下行保护的变化改变了当前价格下的赔率，即使论点没变（`verdict` 为 `"NO_CHANGE"`、且 `payoff_assessment.changed` 为 `true`），仍必须向 PM 推送：按 `dalton-stock-move` 第 7 步写入推送稿并完成两轮 `check_language`。个人推送卡片的写法与用词遵守 `dalton-conventions/SKILL.md` §8（只用于个人卡片）：`## 结论` 首句按 §8 写明「维持原看法」及具体变化原因（例如「维持原看法。股价涨过基准情景上沿 X 美元，按当前价算的预期回报明显收窄。」；不新增原文没有的操作或仓位建议，通知卡片标题由系统按原因自动生成）。
 - **禁止为了触发推送而改写五词结论**：`verdict` 只按论点本身的实际变化填写（见 §1 的动作表），赔率变化只写进 `payoff_assessment`。把 `"NO_CHANGE"` 改写成 `"THESIS_STRENGTHENED"` 等论点变化枚举来换取推送，属于造假，一律禁止。
 
 ---
@@ -13758,7 +13758,7 @@ python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json
 
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
 
-- **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将总结推送正文写入 Home 工作区下的 `research/push/<YYYY-MM-DD>-earnings-calendar.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同。个人推送卡片（只用于个人卡片）遵守 `dalton-conventions/SKILL.md` §8：`## 结论` 一两句话说清「近期有哪些重点公司发布财报、有哪些日期新确认或改期」（不新增原文没有的操作建议），状态按 §8 对照写全（`pending` 日期待确认、`confirmed` 日期已确认、`reported` 业绩已发布、`already_reported` 本期已发布且下季日期未公布），其余代号替换与数字精简按 §8 执行，公司明细放 `## 要点`，未落库或扫描失败在 `## 来源` 简要交代。
+- **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将总结推送正文写入 Home 工作区下的 `research/push/<YYYY-MM-DD>-earnings-calendar.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同。个人推送卡片（只用于个人卡片）遵守 `dalton-conventions/SKILL.md` §8：`## 结论` 一两句话说清「近期有哪些重点公司发布财报、有哪些日期新确认或改期」（不新增原文没有的操作建议），状态按 §8 对照表写全，其余代号替换与数字精简按 §8 执行，公司明细放 `## 要点`，未落库或扫描失败在 `## 来源` 简要交代。
 - 向 PM 汇报“完成”前，必须在 Home 调用 `dalton_check_done(workflow="dalton-earnings-calendar", params={"as_of": "<YYYY-MM-DD>"})`。完成前会检查：
   1. 本轮扫描文件 `dalton/research/earnings-scan-<YYYY-MM-DD>.jsonl` 必须已写入且非空，且每条带日期的记录要么已官方确认（`status` 为 `"confirmed"`），要么标为“待确认”（`status` 为 `"pending"`，且 `confidence` 为 `"estimated"` 或 `notes` 含“待确认”），或属于本期已发布、下季未公布（`status` 为 `"already_reported"`）；
   2. 台账 `dalton/earnings-calendar.json` 中每个带日期的条目要么已官方确认（`status` 为 `"confirmed"` 且 `date_status="confirmed"`），要么标为“待确认”（`status` 为 `"pending"` 且 `date_status="estimated"`），且本轮已调用 `dalton_publish_earnings_calendar` 发布服务端镜像、调用 `dalton_resolve_signals` 关闭本周日历唤醒信号；
@@ -14172,7 +14172,7 @@ Workflow 结束后（或独立模式完成后），由当前主智能体读取 `
 - **本条只约束 `aggregate_status`（支柱合成状态），不约束 `stance`（方向）和 `conviction`（确信度）**：支柱状态与 `house_view`（本方观点）的方向、确信度属于两个层面；支柱走弱时，`stance` 与 `conviction` 按 `dalton-conventions` §1 的决策推导独立评估（价格可能已跌到赔率转好的位置），不得机械联动下调。
 - **合成对齐公式与 `aggregate_override`**：严格遵循 `.agents/skills/dalton-knowledge/SKILL.md` §3.1 的统一优先级与抵消规则，不另起口径。
 - **事件五词终判映射**：
-  - JSON（`knowledge-revision.json` 与 `verdict`）填 `NO_CHANGE`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`、`NEW_THESIS`；报告正文和推送正文只写中文（无变化、强化、削弱、证伪、新论点）。
+  - JSON（`knowledge-revision.json` 与 `verdict`）填 `NO_CHANGE`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`、`NEW_THESIS`；研究报告正文只写中文（无变化、强化、削弱、证伪、新论点）；发给 PM 的个人推送卡片正文统一按 `.agents/skills/dalton-conventions/SKILL.md` §8 对照表书写。
   - 凡判 `THESIS_BROKEN` 或核心支柱进入 `impaired` / `broken`，必须触发 PM 升级通知与 `pm_handoffs`。
 
 ### 4. 股价反应必须先分解再作旁证
