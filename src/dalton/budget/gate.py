@@ -56,6 +56,7 @@ def build_local_run_gate(
     is_unattended_fallback: bool = False,
     initial_verdict: Any = None,
     dormant_until_cash_fallback: bool = False,
+    unattended_fallback_model: Optional[str] = None,
 ) -> Optional[CreditGateState]:
     """Construct a `CreditGateState` bound to `LOCAL_PORT` (P0.8 §2)."""
     if not user_id:
@@ -68,6 +69,11 @@ def build_local_run_gate(
         is_byok=is_byok,
         is_unattended_fallback=bool(is_unattended_fallback),
         dormant_until_cash_fallback=bool(dormant_until_cash_fallback and not is_unattended_fallback),
+        unattended_fallback_model=(
+            str(unattended_fallback_model).strip() or None
+            if unattended_fallback_model
+            else None
+        ),
     )
     if initial_verdict is not None:
         lease._record(initial_verdict)

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -27,11 +28,12 @@ from src.dalton.company_identity import is_company_system_user
 from src.dalton.llm.unattended_fallback import (
     _policy_allows_model,
     _resolve_model_display_name,
+    build_quota_cooldown_key,
 )
 from src.dalton.settings import (
     get_dalton_channel_gateway_url,
     get_internal_service_token,
-    get_unattended_cash_fallback_model,
+    get_unattended_cash_fallback_models,
     is_unattended_cash_fallback_enabled,
 )
 from src.ptc_agent.agent.middleware.credit_gate import LeaseVerdict
@@ -43,26 +45,25 @@ DAILY_ADMIN_NOTICE_KEY_PREFIX = "notice:ucash_daily:"
 _DAILY_NOTICE_TIMEOUT_S = 5.0
 
 
-def resolve_unattended_cash_fallback_model() -> str:
-    """Return the configured unattended cash fallback model key from Dalton YAML config."""
-    return get_unattended_cash_fallback_model()
+def _get_model_config(model_config: Any = None) -> Any:
+    if model_config is not None:
+        return model_config
+    from src.llms.llm import LLM as LLMFactory
+
+    return LLMFactory.get_model_config()
 
 
 def resolve_unattended_cash_fallback_provider(
-    model_name: str | None = None,
+    model_name: str,
     *,
     model_config: Any = None,
 ) -> str:
-    """Resolve the provider ID for the cash fallback model from the model catalog."""
-    target = str(model_name or resolve_unattended_cash_fallback_model() or "").strip()
+    """Resolve the provider ID for ``model_name`` from the model catalog."""
+    target = str(model_name or "").strip()
     if not target:
         return ""
     try:
-        mc = model_config
-        if mc is None:
-            from src.llms.llm import LLM as LLMFactory
-
-            mc = LLMFactory.get_model_config()
+        mc = _get_model_config(model_config)
         entry = mc.get_model_config(target) if mc is not None else None
         if isinstance(entry, Mapping):
             provider = str(entry.get("provider") or "").strip()
@@ -73,12 +74,177 @@ def resolve_unattended_cash_fallback_provider(
     return ""
 
 
-UNATTENDED_CASH_FALLBACK_MODEL = resolve_unattended_cash_fallback_model()
+def is_cash_catalog_model(
+    model_name: str,
+    *,
+    model_config: Any = None,
+) -> bool:
+    """Return True iff ``model_name`` is a catalog pay-as-you-go API model (not subscription/OAuth/coding plan)."""
+    mk = str(model_name or "").strip()
+    if not mk:
+        return False
+    try:
+        from src.dalton.services.team_model_catalog.billing import resolve_model_billing
+        from src.llms.claude_code import is_claude_code_model
+
+        if is_claude_code_model(mk):
+            return False
+        mc = _get_model_config(model_config)
+        entry = mc.get_model_config(mk) if mc is not None else None
+        if not isinstance(entry, Mapping):
+            return False
+        provider = str(entry.get("provider") or "").strip()
+        if not provider:
+            return False
+        get_pinfo = getattr(mc, "get_provider_info", None)
+        if callable(get_pinfo):
+            pinfo = get_pinfo(provider) or {}
+            if (
+                isinstance(pinfo, Mapping)
+                and str(pinfo.get("access_type") or "").strip().lower()
+                in ("oauth", "coding_plan")
+            ):
+                return False
+        return resolve_model_billing(model_key=mk, provider=provider, model_config=mc) == "cash"
+    except Exception:
+        return False
+
+
+def _is_provider_disabled(
+    provider: str,
+    *,
+    model_config: Any = None,
+) -> bool:
+    """Check whether ``provider`` (or its parent) is disabled via the runtime kill switch."""
+    prov = str(provider or "").strip()
+    if not prov:
+        return True
+    try:
+        from src.dalton.llm.providers import (
+            ProviderDisabledError,
+            ensure_provider_enabled,
+        )
+
+        parent_provider: str | None = None
+        if model_config is not None:
+            get_parent = getattr(model_config, "get_parent_provider", None)
+            if callable(get_parent):
+                raw_parent = get_parent(prov)
+                if isinstance(raw_parent, str) and raw_parent.strip():
+                    parent_provider = raw_parent.strip()
+            if not parent_provider:
+                get_pinfo = getattr(model_config, "get_provider_info", None)
+                if callable(get_pinfo):
+                    pinfo = get_pinfo(prov)
+                    if isinstance(pinfo, Mapping):
+                        raw_p = pinfo.get("parent_provider")
+                        if isinstance(raw_p, str) and raw_p.strip():
+                            parent_provider = raw_p.strip()
+        ensure_provider_enabled(prov, parent_provider=parent_provider)
+        return False
+    except ProviderDisabledError:
+        return True
+    except Exception:
+        logger.debug(
+            "[UNATTENDED_CASH_FALLBACK] Provider disabled check failed for provider=%s; treating as unavailable",
+            prov,
+            exc_info=True,
+        )
+        return True
+
+
+def resolve_cash_fallback_candidates(
+    *,
+    model_pref: Mapping[str, Any] | None = None,
+    model_config: Any = None,
+    configured_models: Sequence[str] | None = None,
+) -> list[str]:
+    """Return ordered candidate cash models for unattended fallback.
+
+    Order:
+    1. If ``autonomy.unattended_cash_fallback_models`` (or ``configured_models``) is non-empty,
+       use ONLY that ordered list (filtered to catalog cash models).
+    2. Otherwise: cash models from the turn owner's effective fallback chain (saved
+       ``fallback_models`` when present, else deployment ``llm.fallback``) in order,
+       followed by remaining visible catalog cash models in catalog order.
+    """
+    try:
+        mc = _get_model_config(model_config)
+    except Exception:
+        return []
+    if mc is None:
+        return []
+
+    raw_configured = (
+        list(configured_models)
+        if configured_models is not None
+        else get_unattended_cash_fallback_models()
+    )
+    explicit: list[str] = []
+    seen: set[str] = set()
+    for item in raw_configured:
+        if not isinstance(item, str):
+            continue
+        m = item.strip()
+        if m and m not in seen:
+            seen.add(m)
+            explicit.append(m)
+    if explicit:
+        return [m for m in explicit if is_cash_catalog_model(m, model_config=mc)]
+
+    ordered: list[str] = []
+    seen.clear()
+
+    saved_fallback = (
+        model_pref.get("fallback_models") if isinstance(model_pref, Mapping) else None
+    )
+    if saved_fallback is not None:
+        raw_chain: Sequence[Any] = (
+            saved_fallback if isinstance(saved_fallback, (list, tuple)) else ()
+        )
+    else:
+        try:
+            from src.server.services.llm.config import deployment_llm
+
+            llm_cfg = deployment_llm()
+            raw_chain = (
+                list(llm_cfg.fallback)
+                if llm_cfg is not None and getattr(llm_cfg, "fallback", None)
+                else ()
+            )
+        except Exception:
+            raw_chain = ()
+
+    for item in raw_chain:
+        if not isinstance(item, str):
+            continue
+        m = item.strip()
+        if not m or m in seen:
+            continue
+        if is_cash_catalog_model(m, model_config=mc):
+            seen.add(m)
+            ordered.append(m)
+
+    llm_cfg_map = getattr(mc, "llm_config", None)
+    if isinstance(llm_cfg_map, Mapping):
+        for key, entry in llm_cfg_map.items():
+            if not isinstance(key, str) or not isinstance(entry, Mapping):
+                continue
+            m = key.strip()
+            if not m or m in seen:
+                continue
+            if entry.get("visible") is False:
+                continue
+            if is_cash_catalog_model(m, model_config=mc):
+                seen.add(m)
+                ordered.append(m)
+
+    return ordered
 
 
 @dataclass(frozen=True)
 class CashFallbackAdmission:
-    """Outcome of attempting to reserve cash fallback onto the configured cash model."""
+    """Outcome of selecting a cash fallback model and reserving cash budget."""
 
     status: Literal[
         "disabled",
@@ -86,9 +252,10 @@ class CashFallbackAdmission:
         "policy_denied",
         "budget_exhausted",
         "error",
+        "eligible",
         "admitted",
     ]
-    model_name: str = field(default_factory=resolve_unattended_cash_fallback_model)
+    model_name: str = ""
     verdict: LeaseVerdict | None = None
     subject_id: str = ""
     run_id: str | None = None
@@ -103,8 +270,8 @@ class CashFallbackAdmission:
 def unattended_cash_fallback_display_name(
     model_name: str | None = None,
 ) -> str:
-    """Return human-readable display name for the cash fallback model."""
-    target = str(model_name or resolve_unattended_cash_fallback_model() or "").strip()
+    """Return human-readable display name for the selected cash fallback model."""
+    target = str(model_name or "").strip()
     if not target:
         return ""
     shown = _resolve_model_display_name(target)
@@ -135,9 +302,10 @@ def format_daily_admin_cash_fallback_notice(
     clean_task = str(task_label or "").strip()
     task_part = f"{subject_prefix}（{clean_task}）" if clean_task else subject_prefix
     cap_dec = Decimal(str(cap_usd))
+    model_part = f"按量模型 {display_name}" if display_name else "按量模型"
     return (
-        f"【现金保底提醒】全部 $0 订阅冷却中，{task_part}今日已启用按量模型 "
-        f"{display_name}（今日保底上限 ${cap_dec:.2f}）。该主体今日仅提醒此 1 次。"
+        f"【现金保底提醒】全部 $0 订阅冷却中，{task_part}今日已启用{model_part}"
+        f"（今日保底上限 ${cap_dec:.2f}）。该主体今日仅提醒此 1 次。"
     )
 
 
@@ -148,43 +316,118 @@ def format_cash_fallback_summary_line(
 ) -> str:
     """Format the first-line summary/delivery notice for cash fallback runs."""
     display_name = unattended_cash_fallback_display_name(model_name)
+    model_part = f"按量模型 {display_name} " if display_name else "按量模型"
     if charge_usd is not None:
         amount = Decimal(str(charge_usd))
         return (
-            f"（注：订阅模型均在冷却，本次由按量模型 {display_name} 完成，"
+            f"（注：订阅模型均在冷却，本次由{model_part}完成，"
             f"花费 ${amount:.2f}）"
         )
-    return f"（注：订阅模型均在冷却，本次由按量模型 {display_name} 完成）"
+    return f"（注：订阅模型均在冷却，本次由{model_part}完成）"
 
 
-async def has_deepseek_cash_credentials(
+async def is_cash_model_in_cooldown(
     user_id: str,
+    model_name: str,
+    *,
+    provider: str,
+    allow_platform_fallback: bool = True,
+    now: datetime | None = None,
+) -> bool:
+    """Return True when ``model_name`` has an active Redis cooldown record.
+
+    Reuses ``build_quota_cooldown_key`` (``unattended_fallback.py``) and the same
+    Redis expiry check as ``inspect_subscription_availability`` (failing open if
+    Redis is unavailable).
+    """
+    mk = str(model_name or "").strip()
+    prov = str(provider or "").strip()
+    if not mk or not prov:
+        return False
+
+    now_ts = (now or datetime.now(timezone.utc)).timestamp()
+    keys: list[str] = []
+    if user_id:
+        user_key = build_quota_cooldown_key(
+            user_id=user_id,
+            model_name=mk,
+            provider=prov,
+            is_custom=False,
+        )
+        if user_key:
+            keys.append(user_key)
+    if allow_platform_fallback and str(user_id) != "platform":
+        plat_key = build_quota_cooldown_key(
+            user_id="platform",
+            model_name=mk,
+            provider=prov,
+            is_custom=False,
+        )
+        if plat_key and plat_key not in keys:
+            keys.append(plat_key)
+    if not keys:
+        return False
+
+    try:
+        from src.utils.cache.redis_cache import get_cache_client
+
+        cache = get_cache_client()
+    except Exception:
+        return False
+
+    for key in keys:
+        try:
+            data = await cache.get(key)
+        except Exception:
+            logger.debug(
+                "[UNATTENDED_CASH_FALLBACK] Redis cooldown probe unavailable for key=%s; failing open",
+                key,
+            )
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        expires_at_raw = data.get("expires_at")
+        if isinstance(expires_at_raw, (int, float)) and float(expires_at_raw) <= now_ts:
+            continue
+        return True
+    return False
+
+
+async def has_cash_model_credentials(
+    user_id: str,
+    model_name: str,
     *,
     allow_platform_fallback: bool = True,
     allow_byok: bool = True,
+    model_config: Any = None,
+    _byok_cache: dict[str, Any] | None = None,
 ) -> bool:
-    """Return True iff an admissible credential (BYOK or deployment key) is configured for the cash fallback model.
+    """Return True iff an admissible credential (BYOK or deployment key) is configured for ``model_name``.
 
-    Checked BEFORE calling ``LOCAL_PORT.acquire`` so core installations without
-    configured cash-model credentials — or subagent turns disallowed from using the
-    deployment key by the same-payer rule — skip cash fallback cleanly without reserving budget.
+    Checked BEFORE calling ``LOCAL_PORT.acquire`` so installations without configured
+    credentials for a candidate — or subagent turns disallowed from using the deployment
+    key by the same-payer rule — skip unavailable models cleanly without reserving budget.
     """
     try:
-        from src.llms.llm import LLM as LLMFactory
         from src.server.services.llm.byok import walk_byok_candidates
         from src.server.services.llm.config import deployment_key
 
-        target_model = resolve_unattended_cash_fallback_model()
+        target_model = str(model_name or "").strip()
         if not target_model:
             return False
-        mc = LLMFactory.get_model_config()
-        if mc.get_model_config(target_model) is None:
+        mc = _get_model_config(model_config)
+        if mc is None or mc.get_model_config(target_model) is None:
             return False
         provider = resolve_unattended_cash_fallback_provider(target_model, model_config=mc)
         if not provider:
             return False
         if allow_byok:
-            byok_cfg, _ = await walk_byok_candidates(user_id, provider, mc)
+            walk_kwargs: dict[str, Any] = {}
+            if _byok_cache is not None:
+                walk_kwargs["_byok_cache"] = _byok_cache
+            byok_cfg, _ = await walk_byok_candidates(
+                user_id, provider, mc, **walk_kwargs
+            )
             if byok_cfg and byok_cfg.get("api_key"):
                 return True
         if allow_platform_fallback and deployment_key(provider):
@@ -192,11 +435,94 @@ async def has_deepseek_cash_credentials(
         return False
     except Exception:
         logger.debug(
-            "[UNATTENDED_CASH_FALLBACK] Credential probe failed for user=%s",
+            "[UNATTENDED_CASH_FALLBACK] Credential probe failed for user=%s model=%s",
             user_id,
+            model_name,
             exc_info=True,
         )
         return False
+
+
+async def resolve_cash_fallback_allow_byok(
+    user_id: str,
+    is_byok: bool | None,
+    *,
+    policy: Any = None,
+) -> bool:
+    """Resolve effective BYOK allowance matching ``resolve_llm_config``."""
+    from src.server.services.account import own_access, require_policy
+
+    if is_byok is False:
+        return False
+
+    eff_policy = policy
+    if eff_policy is None:
+        try:
+            eff_policy = await require_policy(user_id)
+        except Exception:
+            eff_policy = None
+
+    if is_byok is None:
+        try:
+            own = await own_access(user_id, sign_ins=False, policy=eff_policy)
+            if eff_policy is None:
+                eff_policy = getattr(own, "policy", None)
+            resolved = bool(own.api_keys)
+        except Exception:
+            logger.debug(
+                "[UNATTENDED_CASH_FALLBACK] own_access probe failed for user=%s; disallowing BYOK",
+                user_id,
+                exc_info=True,
+            )
+            return False
+    else:
+        resolved = bool(is_byok)
+
+    if eff_policy is not None and callable(getattr(eff_policy, "byok", None)):
+        return bool(eff_policy.byok(resolved))
+    return resolved
+
+
+async def _probe_cash_model_credentials(
+    credential_check_fn: Any,
+    cred_user: str,
+    model_name: str,
+    *,
+    allow_platform_fallback: bool,
+    allow_byok: bool,
+    model_config: Any,
+    byok_cache: dict[str, Any],
+) -> bool:
+    fn = credential_check_fn if credential_check_fn is not None else has_cash_model_credentials
+    return bool(
+        await fn(
+            cred_user,
+            model_name,
+            allow_platform_fallback=allow_platform_fallback,
+            allow_byok=allow_byok,
+            model_config=model_config,
+            _byok_cache=byok_cache,
+        )
+    )
+
+
+async def _probe_cash_model_cooldown(
+    cooldown_check_fn: Any,
+    cred_user: str,
+    model_name: str,
+    *,
+    provider: str,
+    allow_platform_fallback: bool,
+) -> bool:
+    fn = cooldown_check_fn if cooldown_check_fn is not None else is_cash_model_in_cooldown
+    return bool(
+        await fn(
+            cred_user,
+            model_name,
+            provider=provider,
+            allow_platform_fallback=allow_platform_fallback,
+        )
+    )
 
 
 def build_cash_budget_exhausted_http_exception(
@@ -227,15 +553,19 @@ async def check_unattended_cash_fallback_eligibility(
     run_id: str | None,
     policy: Any = None,
     model_pref: Mapping[str, Any] | None = None,
+    selected_model: str | None = None,
+    excluded_models: Sequence[str] | set[str] | frozenset[str] | None = None,
     credential_check_fn: Any = None,
+    cooldown_check_fn: Any = None,
     require_policy_fn: Any = None,
     allow_platform_fallback: bool = True,
     allow_byok: bool = True,
-) -> CashFallbackAdmission | None:
-    """Run non-mutating eligibility checks (switch, provider, DeepSeek credentials, policy).
+    model_config: Any = None,
+) -> CashFallbackAdmission:
+    """Select the first available cash model and verify non-mutating eligibility.
 
-    Returns a non-admitted ``CashFallbackAdmission`` if ineligible, or ``None`` when
-    eligible to proceed to synchronous lease reservation.
+    Returns ``CashFallbackAdmission(status="eligible", model_name=...)`` when eligible
+    to proceed to synchronous lease reservation, or a non-eligible status otherwise.
     """
     if not is_unattended_cash_fallback_enabled():
         return CashFallbackAdmission(status="disabled", subject_id=subject_id, run_id=run_id)
@@ -250,67 +580,33 @@ async def check_unattended_cash_fallback_eligibility(
             reason="missing_subject_or_run_id",
         )
 
-    target_model = resolve_unattended_cash_fallback_model()
-    if not target_model:
-        return CashFallbackAdmission(
-            status="policy_denied",
-            model_name="",
-            subject_id=subj,
-            run_id=run_id,
-            reason="cash_fallback_model_unconfigured",
-        )
-
-    # 1. Provider kill switch / role policy / org policy check
-    try:
-        from src.dalton.settings import get_dalton_settings
-
-        disabled_providers = set(get_dalton_settings().models.disabled_providers or ())
-        target_provider = resolve_unattended_cash_fallback_provider(target_model)
-        if target_provider and target_provider in disabled_providers:
-            return CashFallbackAdmission(
-                status="policy_denied",
-                model_name=target_model,
-                subject_id=subj,
-                run_id=run_id,
-                reason="provider_disabled",
-            )
-    except Exception:
-        pass
-
-    # 2. Check cash-model credentials BEFORE touching budget reservation (design §4.2)
+    forced_model = str(selected_model or "").strip()
     if not allow_platform_fallback and not allow_byok:
         return CashFallbackAdmission(
             status="no_credentials",
-            model_name=target_model,
+            model_name=forced_model,
             subject_id=subj,
             run_id=run_id,
-            reason="deepseek_credentials_missing",
-        )
-    if credential_check_fn is not None:
-        try:
-            has_cred = await credential_check_fn(
-                cred_user,
-                allow_platform_fallback=allow_platform_fallback,
-                allow_byok=allow_byok,
-            )
-        except TypeError:
-            has_cred = await credential_check_fn(cred_user)
-    else:
-        has_cred = await has_deepseek_cash_credentials(
-            cred_user,
-            allow_platform_fallback=allow_platform_fallback,
-            allow_byok=allow_byok,
-        )
-    if not has_cred:
-        return CashFallbackAdmission(
-            status="no_credentials",
-            model_name=target_model,
-            subject_id=subj,
-            run_id=run_id,
-            reason="deepseek_credentials_missing",
+            reason=(
+                "cash_model_credentials_missing"
+                if forced_model
+                else "no_cash_model_available"
+            ),
         )
 
-    # 3. Check org policy if available
+    try:
+        mc = _get_model_config(model_config)
+    except Exception:
+        mc = None
+    if mc is None:
+        return CashFallbackAdmission(
+            status="no_credentials",
+            model_name=forced_model,
+            subject_id=subj,
+            run_id=run_id,
+            reason="no_cash_model_available",
+        )
+
     effective_policy = policy
     if effective_policy is None:
         try:
@@ -322,23 +618,158 @@ async def check_unattended_cash_fallback_eligibility(
                 effective_policy = await require_policy(cred_user)
         except Exception:
             effective_policy = None
-    if effective_policy is not None:
-        allowed_ok, policy_reason = _policy_allows_model(
-            effective_policy,
-            target_model,
-            "cash",
-            model_pref=model_pref,
-            ignore_custom_models=True,
+
+    eff_allow_byok = bool(allow_byok)
+    if (
+        eff_allow_byok
+        and effective_policy is not None
+        and callable(getattr(effective_policy, "byok", None))
+    ):
+        eff_allow_byok = bool(effective_policy.byok(eff_allow_byok))
+    if not allow_platform_fallback and not eff_allow_byok:
+        return CashFallbackAdmission(
+            status="no_credentials",
+            model_name=forced_model,
+            subject_id=subj,
+            run_id=run_id,
+            reason=(
+                "cash_model_credentials_missing"
+                if forced_model
+                else "no_cash_model_available"
+            ),
         )
-        if not allowed_ok:
+
+    byok_cache: dict[str, Any] = {}
+
+    if forced_model:
+        if not is_cash_catalog_model(forced_model, model_config=mc):
             return CashFallbackAdmission(
-                status="policy_denied",
-                model_name=target_model,
+                status="no_credentials",
+                model_name=forced_model,
                 subject_id=subj,
                 run_id=run_id,
-                reason=policy_reason or "policy_denied",
+                reason="no_cash_model_available",
             )
-    return None
+        target_provider = resolve_unattended_cash_fallback_provider(
+            forced_model, model_config=mc
+        )
+        if not target_provider or _is_provider_disabled(
+            target_provider, model_config=mc
+        ):
+            return CashFallbackAdmission(
+                status="policy_denied",
+                model_name=forced_model,
+                subject_id=subj,
+                run_id=run_id,
+                reason="provider_disabled",
+            )
+        has_cred = await _probe_cash_model_credentials(
+            credential_check_fn,
+            cred_user,
+            forced_model,
+            allow_platform_fallback=allow_platform_fallback,
+            allow_byok=eff_allow_byok,
+            model_config=mc,
+            byok_cache=byok_cache,
+        )
+        if not has_cred:
+            return CashFallbackAdmission(
+                status="no_credentials",
+                model_name=forced_model,
+                subject_id=subj,
+                run_id=run_id,
+                reason="cash_model_credentials_missing",
+            )
+        if effective_policy is not None:
+            allowed_ok, policy_reason = _policy_allows_model(
+                effective_policy,
+                forced_model,
+                "cash",
+                model_pref=model_pref,
+                ignore_custom_models=True,
+            )
+            if not allowed_ok:
+                return CashFallbackAdmission(
+                    status="policy_denied",
+                    model_name=forced_model,
+                    subject_id=subj,
+                    run_id=run_id,
+                    reason=policy_reason or "policy_denied",
+                )
+        return CashFallbackAdmission(
+            status="eligible",
+            model_name=forced_model,
+            subject_id=subj,
+            run_id=run_id,
+        )
+
+    eff_pref: Mapping[str, Any] | None = model_pref
+    if eff_pref is None and not get_unattended_cash_fallback_models():
+        try:
+            from src.server.services.llm import user_models
+
+            loaded = await user_models.get_model_preference(cred_user)
+            eff_pref = loaded if isinstance(loaded, Mapping) else {}
+        except Exception:
+            eff_pref = {}
+
+    excluded = {
+        str(m).strip() for m in (excluded_models or ()) if str(m).strip()
+    }
+    candidates = resolve_cash_fallback_candidates(
+        model_pref=eff_pref,
+        model_config=mc,
+    )
+    for cand in candidates:
+        if cand in excluded:
+            continue
+        provider = resolve_unattended_cash_fallback_provider(cand, model_config=mc)
+        if not provider or _is_provider_disabled(provider, model_config=mc):
+            continue
+        if effective_policy is not None:
+            allowed_ok, _ = _policy_allows_model(
+                effective_policy,
+                cand,
+                "cash",
+                model_pref=eff_pref,
+                ignore_custom_models=True,
+            )
+            if not allowed_ok:
+                continue
+        has_cred = await _probe_cash_model_credentials(
+            credential_check_fn,
+            cred_user,
+            cand,
+            allow_platform_fallback=allow_platform_fallback,
+            allow_byok=eff_allow_byok,
+            model_config=mc,
+            byok_cache=byok_cache,
+        )
+        if not has_cred:
+            continue
+        in_cooldown = await _probe_cash_model_cooldown(
+            cooldown_check_fn,
+            cred_user,
+            cand,
+            provider=provider,
+            allow_platform_fallback=allow_platform_fallback,
+        )
+        if in_cooldown:
+            continue
+        return CashFallbackAdmission(
+            status="eligible",
+            model_name=cand,
+            subject_id=subj,
+            run_id=run_id,
+        )
+
+    return CashFallbackAdmission(
+        status="no_credentials",
+        model_name="",
+        subject_id=subj,
+        run_id=run_id,
+        reason="no_cash_model_available",
+    )
 
 
 async def reserve_unattended_cash_fallback(
@@ -349,31 +780,40 @@ async def reserve_unattended_cash_fallback(
     spent_credits: float = 0.0,
     policy: Any = None,
     model_pref: Mapping[str, Any] | None = None,
+    selected_model: str | None = None,
+    excluded_models: Sequence[str] | set[str] | frozenset[str] | None = None,
     port: Any = None,
     credential_check_fn: Any = None,
+    cooldown_check_fn: Any = None,
     require_policy_fn: Any = None,
     conn: Any = None,
     allow_platform_fallback: bool = True,
     allow_byok: bool = True,
+    model_config: Any = None,
 ) -> CashFallbackAdmission:
-    """Check switch, DeepSeek credentials, policy, and synchronously reserve cash budget."""
-    denied = await check_unattended_cash_fallback_eligibility(
+    """Select an available cash fallback model, check policy/cooldown/credentials, and reserve cash budget."""
+    check = await check_unattended_cash_fallback_eligibility(
         subject_id=subject_id,
         user_id=user_id,
         run_id=run_id,
         policy=policy,
         model_pref=model_pref,
+        selected_model=selected_model,
+        excluded_models=excluded_models,
         credential_check_fn=credential_check_fn,
+        cooldown_check_fn=cooldown_check_fn,
         require_policy_fn=require_policy_fn,
         allow_platform_fallback=allow_platform_fallback,
         allow_byok=allow_byok,
+        model_config=model_config,
     )
-    if denied is not None:
-        return denied
+    if check.status != "eligible" or not check.model_name:
+        return check
 
+    target_model = check.model_name
     subj = str(subject_id or user_id or "").strip()
 
-    # 4. Synchronous lease reservation under PostgreSQL advisory lock
+    # Synchronous lease reservation under PostgreSQL advisory lock
     eff_port = port if port is not None else LOCAL_PORT
     acquire_kwargs: dict[str, Any] = {"is_unattended_fallback": True}
     if conn is not None:
@@ -389,6 +829,7 @@ async def reserve_unattended_cash_fallback(
     if verdict is None:
         return CashFallbackAdmission(
             status="error",
+            model_name=target_model,
             subject_id=subj,
             run_id=run_id,
             reason="budget_acquire_unavailable",
@@ -397,6 +838,7 @@ async def reserve_unattended_cash_fallback(
         quota = verdict.quota if isinstance(verdict.quota, Mapping) else {}
         return CashFallbackAdmission(
             status="budget_exhausted",
+            model_name=target_model,
             verdict=verdict,
             subject_id=subj,
             run_id=run_id,
@@ -404,7 +846,6 @@ async def reserve_unattended_cash_fallback(
             message=str(quota.get("message") or ""),
         )
 
-    target_model = resolve_unattended_cash_fallback_model()
     return CashFallbackAdmission(
         status="admitted",
         model_name=target_model,
@@ -426,12 +867,13 @@ def build_unattended_cash_fallback_record(
     model_name: str | None = None,
 ) -> dict[str, Any]:
     """Build run metadata payload stored under ``subscription_fallback`` for cash fallback."""
-    eff_model = str(model_name or resolve_unattended_cash_fallback_model() or "").strip()
+    eff_model = str(model_name or "").strip()
     rec: dict[str, Any] = {
         "scope": "unattended_cash_fallback",
         "cash_fallback": True,
         "original_model": str(original_model or "当前订阅模型").strip(),
         "fallback_model": eff_model,
+        "model_name": eff_model,
         "provider": provider,
         "reason": reason or notice_kind,
         "notice_kind": notice_kind,

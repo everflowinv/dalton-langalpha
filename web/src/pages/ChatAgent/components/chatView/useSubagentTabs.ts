@@ -19,7 +19,7 @@ import {
   type SubagentDataLike,
   type SubagentHistoryLike,
 } from '../../session/subagents/resolveSubagentTelemetry';
-import { latestRun, taskRunFromWire } from '../../session/subagents/taskRuns'; // DALTON-HOOK(subagent-actual-model)
+import { taskRunFromWire } from '../../session/subagents/taskRuns';
 import {
   resolveWorkflowRun as resolveWorkflowRunPure,
   type WorkflowRunState,
@@ -134,9 +134,6 @@ export function useSubagentTabs({
         // Only the live stream stamps a display id; a card opened from history
         // has none, and its id still names the task.
         const taskId = taskIdFromAgentId(id);
-        // DALTON-HOOK(subagent-actual-model): read latest run's confirmed final model for SubagentStatusBar.
-        const latestTaskRun = latestRun(getTaskRuns?.(id) ?? []);
-        const cardFinalModel = sd?.finalModel as import('@/types/chat').RunModel | undefined;
         return {
           id,
           name: sd?.displayId || (taskId ? `Task-${taskId}` : t('chat.worker')),
@@ -157,7 +154,8 @@ export function useSubagentTabs({
           isMainAgent: false,
           ownerTaskId: sd?.ownerTaskId,
           workflowRun: sd?.workflowRun,
-          finalModel: latestTaskRun?.finalModel ?? cardFinalModel,
+          // DALTON-HOOK(subagent-actual-model): workflow child drill-in fallback when getTaskRuns has no entry.
+          finalModel: sd?.finalModel as import('@/types/chat').RunModel | undefined,
         };
       })
       .reverse();
@@ -172,7 +170,7 @@ export function useSubagentTabs({
       subagentAgents: visible.slice(0, maxSubagents),
       excessSubagents: visible.slice(maxSubagents),
     };
-  }, [cards, hiddenAgentIds, t, getTaskRuns]);
+  }, [cards, hiddenAgentIds, t]);
 
   // Per-subagent telemetry resolver consumed by MessageList. Maps a message
   // segment's `subagentId` (a toolCallId) through `resolveSubagentIdToAgentId`

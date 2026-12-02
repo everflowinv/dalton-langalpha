@@ -644,7 +644,8 @@ ALLOWED_HOOKS=(
   "backend-drain"
   # Subagent actual model display: track last actually-executed model on subagent runs
   # (including pre-dispatch and mid-run fallback), pass through ledger/SSE/workflow frames,
-  # and show consistent catalog display name badges on subagent result surfaces.
+  # and layer minimal hooks onto upstream #923 (useRunModelLook, RunModelPart, SubagentStatusBar,
+  # delegatedWork/statusRows) plus DetailPanel and workflow child rows.
   "subagent-actual-model"
   # Lane 152: compile-only preflight line numbers and compact terminal workflow
   # run summaries.

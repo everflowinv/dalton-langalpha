@@ -144,7 +144,7 @@ autonomy:
     max_days: 30
   vendor_quota_alert_ratio: 0.8
   unattended_cash_fallback_enabled: false
-  unattended_cash_fallback_model: "deepseek-flash"
+  unattended_cash_fallback_models: []
 
 conversations:
   # OpenClaw 已于 2026-11-19 退役，会话导出与自动抽卡已永久停用：这里的卡片归档（42842 张，

@@ -5,12 +5,13 @@ import { Loader } from '@/components/ui/loader';
 import iconRobo from '../../../assets/img/icon-robo.png';
 import iconRoboSing from '../../../assets/img/icon-robo-sing.png';
 import { isImeComposing } from '@/lib/ime';
+import { ModelMark } from '@/components/model/ModelMark';
+import { cn } from '@/lib/utils';
+import type { RunModel } from '@/types/chat';
 import Markdown from './Markdown';
+import { useRunModelLook } from './messageList/runModelLook';
 import { deriveSubagentStatus } from '../session/subagents/subagentStatus';
 import { SubagentStatusIcon } from './taskStatusUi';
-import { RunModelPart } from './messageList/RunModelPart'; // DALTON-HOOK(subagent-actual-model)
-import { resolveSubagentModelValue } from '../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
-import type { RunModel } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
 import './NavigationPanel.css';
 
 interface AgentMessage {
@@ -30,15 +31,71 @@ interface Agent {
   currentTool?: string;
   toolCalls?: number;
   messages?: AgentMessage[];
-  // DALTON-HOOK(subagent-actual-model): confirmed final model used by this subagent run.
-  finalModel?: RunModel;
   [key: string]: unknown;
 }
 
 interface SubagentStatusBarProps {
   agent: Agent | null;
+  /** The model the task's latest run went out on, once known. */
+  model?: RunModel;
   /** Shows the instruction pending, sends it, and takes it back if the send fails. */
   onSendInstruction?: (text: string) => Promise<void>;
+}
+
+const AVATAR_BOX = 'w-10 h-10 rounded-lg flex items-center justify-center shrink-0';
+
+/** The robot, singing on the accent's wash while the task runs. */
+function RobotAvatar({ active, terminal }: { active: boolean; terminal: boolean }): React.ReactElement {
+  const { t } = useTranslation();
+  return (
+    <div className={AVATAR_BOX} style={{ backgroundColor: active ? 'var(--color-accent-soft)' : 'var(--color-border-muted)' }}>
+      <img src={terminal ? iconRobo : iconRoboSing} alt={t('chat.subagentBar.avatarAlt')} className="h-5 w-5 subagent-avatar-glyph" />
+    </div>
+  );
+}
+
+/** The maker's mark of the model the task runs on, on a neutral box: the
+ *  accent's wash under a maker's own colors reads as a muddy brown, and the
+ *  status beside it already says the task runs. A model we ship no art for
+ *  keeps the robot. */
+function ModelAvatar({ model, active, terminal }: { model: RunModel; active: boolean; terminal: boolean }): React.ReactElement {
+  const { provider, marked, hasCatalogName } = useRunModelLook(model);
+  // DALTON-HOOK(subagent-actual-model): keep robot when model has no catalog display name.
+  if (!marked || !hasCatalogName) return <RobotAvatar active={active} terminal={terminal} />;
+  return (
+    <div className={AVATAR_BOX} style={{ backgroundColor: 'var(--color-border-muted)' }}>
+      <ModelMark provider={provider} className="h-5 w-5" />
+    </div>
+  );
+}
+
+/** The model beside the role, without the brand word the avatar's mark
+ *  stands for, and its effort in quieter ink. It is cut before the task's
+ *  name is. On a narrow bar (`@container`, below `sm`) it gives way as a run
+ *  row's model does: to the avatar's mark where there is one, and otherwise
+ *  to its name alone, since the robot names no model. A screen reader, which
+ *  skips the mark, hears the full name either way. */
+function ModelName({ model }: { model: RunModel }): React.ReactElement | null {
+  const { shown, effort, marked, spoken, hasCatalogName } = useRunModelLook(model);
+  // DALTON-HOOK(subagent-actual-model): omit label when no catalog display name exists.
+  if (!hasCatalogName) return null;
+  return (
+    <>
+      <span
+        aria-hidden
+        data-testid="subagent-bar-model"
+        title={spoken}
+        className={cn(
+          'flex min-w-0 shrink-[8] items-center gap-1 overflow-hidden text-xs whitespace-nowrap',
+          marked && '@max-sm:hidden',
+        )}
+      >
+        <span className="min-w-0 truncate" style={{ color: 'var(--color-text-secondary)' }}>{shown}</span>
+        {effort && <span className="shrink-0 @max-sm:hidden" style={{ color: 'var(--color-text-tertiary)' }}>{effort}</span>}
+      </span>
+      <span className="sr-only">{spoken}</span>
+    </>
+  );
 }
 
 /**
@@ -48,7 +105,7 @@ interface SubagentStatusBarProps {
  * Shows agent avatar, name, description, status, and current tool.
  * Includes an expandable input for sending instructions to running subagents.
  */
-function SubagentStatusBar({ agent, onSendInstruction }: SubagentStatusBarProps): React.ReactElement | null {
+function SubagentStatusBar({ agent, model, onSendInstruction }: SubagentStatusBarProps): React.ReactElement | null {
   const { t } = useTranslation();
   const [inputOpen, setInputOpen] = useState(false);
   const [inputValue, setInputValue] = useState('');
@@ -157,24 +214,13 @@ function SubagentStatusBar({ agent, onSendInstruction }: SubagentStatusBarProps)
         }}
       >
         {/* Agent avatar */}
-        <div
-          className="w-10 h-10 rounded-lg flex items-center justify-center shrink-0"
-          style={{
-            backgroundColor: isActive && !isCompleted
-              ? 'var(--color-accent-soft)'
-              : 'var(--color-border-muted)',
-          }}
-        >
-          <img
-            src={isTerminal ? iconRobo : iconRoboSing}
-            alt={t('chat.subagentBar.avatarAlt')}
-            className="h-5 w-5 subagent-avatar-glyph"
-          />
-        </div>
+        {model
+          ? <ModelAvatar model={model} active={isActive && !isCompleted} terminal={isTerminal} />
+          : <RobotAvatar active={isActive && !isCompleted} terminal={isTerminal} />}
 
         {/* Info */}
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
+        <div className="@container flex-1 min-w-0">
+          <div className="flex items-center gap-2">
             <span className="text-sm font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
               {agent.name}
             </span>
@@ -187,18 +233,7 @@ function SubagentStatusBar({ agent, onSendInstruction }: SubagentStatusBarProps)
             >
               {agent.type}
             </span>
-            {/* DALTON-HOOK(subagent-actual-model): reuse RunModelPart for confirmed final model. */}
-            {(() => {
-              const resolvedModel = resolveSubagentModelValue(agent.finalModel);
-              return resolvedModel ? (
-                <RunModelPart
-                  model={resolvedModel}
-                  withDot={false}
-                  requireDisplayName
-                  className="text-xs text-(--color-text-tertiary)"
-                />
-              ) : null;
-            })()}
+            {model && <ModelName model={model} />}
           </div>
           {agent.description && (
             <div

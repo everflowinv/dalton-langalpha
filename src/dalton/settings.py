@@ -165,7 +165,7 @@ class DaltonAutonomyConfig(BaseModel):
     backoff: DaltonBackoffConfig = Field(default_factory=DaltonBackoffConfig)
     vendor_quota_alert_ratio: float = Field(default=0.8, gt=0, le=1.0)
     unattended_cash_fallback_enabled: bool = False
-    unattended_cash_fallback_model: str = ""
+    unattended_cash_fallback_models: list[str] = Field(default_factory=list)
     est_cost_by_kind: dict[str, float] = Field(
         default_factory=lambda: {
             "initial_coverage": 4.50,
@@ -2565,11 +2565,19 @@ def is_unattended_cash_fallback_enabled() -> bool:
     )
 
 
-def get_unattended_cash_fallback_model() -> str:
-    """Return configured unattended cash fallback model from ``dalton.yaml`` / ``dalton.core.yaml``."""
-    return str(
-        getattr(get_dalton_config().autonomy, "unattended_cash_fallback_model", "") or ""
-    ).strip()
+def get_unattended_cash_fallback_models() -> list[str]:
+    """Return configured ordered unattended cash fallback models from ``dalton.yaml`` / ``dalton.core.yaml``."""
+    raw = getattr(get_dalton_config().autonomy, "unattended_cash_fallback_models", None) or ()
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        model = item.strip()
+        if model and model not in seen:
+            seen.add(model)
+            ordered.append(model)
+    return ordered
 
 
 def is_channel_quota_fallback_enabled(*, platform: str | None = None) -> bool:

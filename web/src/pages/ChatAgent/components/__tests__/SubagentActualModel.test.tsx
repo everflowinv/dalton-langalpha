@@ -5,12 +5,14 @@
  */
 import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, within, fireEvent } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router';
 import { queryKeys } from '@/lib/queryKeys';
 import type { ModelsResponse } from '@/api/model';
 import type { RunModel } from '@/types/chat';
+import { RouteLeaveGuardContext } from '../../contexts/RouteLeaveGuardContext';
 
 vi.mock('../Markdown', () => ({
   default: ({ content }: { content: string }) => <span>{content}</span>,
@@ -20,6 +22,7 @@ vi.mock('../Markdown', () => ({
 vi.mock('@/hooks/useIsMobile', () => ({ useIsMobile: () => false }));
 
 import SubagentStatusBar from '../SubagentStatusBar';
+import StatusPanel from '../StatusPanel';
 import ToolCallDetailView from '../ToolCallDetailView';
 import WorkflowRunCard from '../WorkflowRunCard';
 import {
@@ -28,8 +31,14 @@ import {
   type WorkflowRunState,
 } from '../../session/subagents/workflowRunState';
 import { putTaskRun, taskRunFromWire, type TaskRunIndex } from '../../session/subagents/taskRuns';
-import { resolveSubagentModelValue } from '../../utils/runModel';
+import { resolveSubagentDisplayModel, resolveSubagentModelValue } from '../../utils/runModel';
 import { describeMember } from '../messageList/subagentRun/model';
+import { SubagentRow } from '../messageList/subagentRun/SubagentRow';
+import { taskRoster } from '../chatView/delegatedWork';
+import { ComposerTray } from '../chatView/ComposerTray';
+import { ThreadCommandsContext } from '../commands/threadCommandsContext';
+import { ThreadStatusContext, threadWork, type ThreadStatus } from '../chatView/threadStatus';
+import type { TrayContents } from '../chatView/useTrayContents';
 
 function makeQueryClientWithCatalog(): QueryClient {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -43,6 +52,10 @@ function makeQueryClientWithCatalog(): QueryClient {
         display_name: 'GPT-5.4 Fallback',
         provider: 'openai',
       },
+      'claude-opus-5-5-code': {
+        display_name: 'Claude Opus 5.5',
+        provider: 'claude-code',
+      },
     } as ModelsResponse['model_metadata'],
     provider_catalog: [],
   };
@@ -55,7 +68,7 @@ function renderWithCatalog(ui: React.ReactElement) {
   return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
 }
 
-describe('SubagentStatusBar — final model label via RunModelPart', () => {
+describe('SubagentStatusBar — model display via upstream ModelAvatar / ModelName', () => {
   const baseAgent = {
     name: 'Task-k7Xm2p',
     type: 'research',
@@ -64,16 +77,14 @@ describe('SubagentStatusBar — final model label via RunModelPart', () => {
     messages: [],
   };
 
-  it('shows the catalog display name and effort when finalModel is present', () => {
+  it('shows the catalog display name and effort when model is present', () => {
     renderWithCatalog(
       <SubagentStatusBar
-        agent={{
-          ...baseAgent,
-          finalModel: { id: 'gpt-5.4-fallback', provider: 'openai', effort: 'high' },
-        }}
+        agent={baseAgent}
+        model={{ id: 'gpt-5.4-fallback', provider: 'openai', effort: 'high' }}
       />,
     );
-    const label = screen.getByTestId('run-model');
+    const label = screen.getByTestId('subagent-bar-model');
     expect(within(label).getByText('5.4 Fallback')).toBeInTheDocument();
     expect(within(label).getByText('High')).toBeInTheDocument();
     expect(label).toHaveAttribute('title', expect.stringContaining('GPT-5.4 Fallback'));
@@ -83,36 +94,33 @@ describe('SubagentStatusBar — final model label via RunModelPart', () => {
   it('uses runtime displayName for hidden models absent from frontend catalog', () => {
     renderWithCatalog(
       <SubagentStatusBar
-        agent={{
-          ...baseAgent,
-          finalModel: {
-            id: 'internal-hidden-v2',
-            provider: 'openai',
-            displayName: 'Team Hidden Model',
-          },
+        agent={baseAgent}
+        model={{
+          id: 'internal-hidden-v2',
+          provider: 'openai',
+          displayName: 'Team Hidden Model',
         }}
       />,
     );
-    const label = screen.getByTestId('run-model');
+    const label = screen.getByTestId('subagent-bar-model');
     expect(label).toHaveTextContent('Team Hidden Model');
     expect(label).not.toHaveTextContent('internal-hidden-v2');
   });
 
-  it('omits the label when no catalog display name is known (never synthesizes from internal key)', () => {
+  it('omits the label and keeps robot avatar when no catalog display name is known', () => {
     renderWithCatalog(
       <SubagentStatusBar
-        agent={{
-          ...baseAgent,
-          finalModel: { id: 'internal-hidden-no-name', provider: 'openai' },
-        }}
+        agent={baseAgent}
+        model={{ id: 'internal-hidden-no-name', provider: 'openai' }}
       />,
     );
-    expect(screen.queryByTestId('run-model')).toBeNull();
+    expect(screen.queryByTestId('subagent-bar-model')).toBeNull();
+    expect(screen.getByRole('img')).toHaveClass('subagent-avatar-glyph');
   });
 
-  it('renders no model label when finalModel is absent (old record or cancelled before call)', () => {
+  it('renders no model label when model is absent (old record or cancelled before call)', () => {
     renderWithCatalog(<SubagentStatusBar agent={baseAgent} />);
-    expect(screen.queryByTestId('run-model')).toBeNull();
+    expect(screen.queryByTestId('subagent-bar-model')).toBeNull();
   });
 });
 
@@ -267,7 +275,7 @@ describe('resolveSubagentModelValue, taskRunFromWire & describeMember', () => {
     });
   });
 
-  it('describeMember hides admission model when stopped before any model call and shows finalModel when answered', () => {
+  it('describeMember falls back to admission model when finalModel is absent and prefers finalModel when answered', () => {
     const t = ((k: string) => k) as unknown as (key: string) => string;
     const member = {
       subagentId: 'tc-1',
@@ -277,21 +285,21 @@ describe('resolveSubagentModelValue, taskRunFromWire & describeMember', () => {
         prompt: 'Research task',
         type: 'research',
         action: 'init',
-        status: 'cancelled',
+        status: 'completed',
       },
     };
-    const cancelledBeforeCall = describeMember(
+    const admissionOnly = describeMember(
       member,
       {
-        toolCalls: 0,
-        tokenUsage: { input: 0, output: 0, total: 0 },
+        toolCalls: 1,
+        tokenUsage: { input: 10, output: 5, total: 15 },
         model: { id: 'claude-sonnet-4-6-team', provider: 'anthropic' },
       },
       { pausing: false, t },
     );
-    expect(cancelledBeforeCall?.model).toBeUndefined();
+    expect(admissionOnly?.model).toEqual({ id: 'claude-sonnet-4-6-team', provider: 'anthropic' });
 
-    const cancelledAfterSwitch = describeMember(
+    const switchedAfterFallback = describeMember(
       member,
       {
         toolCalls: 1,
@@ -301,7 +309,168 @@ describe('resolveSubagentModelValue, taskRunFromWire & describeMember', () => {
       },
       { pausing: false, t },
     );
-    expect(cancelledAfterSwitch?.model).toEqual({ id: 'gpt-5.4-fallback' });
-    expect(cancelledAfterSwitch?.model?.provider).toBeUndefined();
+    expect(switchedAfterFallback?.model).toEqual({ id: 'gpt-5.4-fallback' });
+    expect(switchedAfterFallback?.model?.provider).toBeUndefined();
+  });
+
+  it('taskRoster prefers finalModel on settled tasks, falls back to admission model when finalModel is absent, and uses admission model while running', () => {
+    const admission = { id: 'claude-sonnet-4-6-team', provider: 'anthropic' };
+    const fallback = { id: 'gpt-5.4-fallback', provider: 'openai', effort: 'high' };
+    const rows = taskRoster({
+      cards: {},
+      history: {
+        'task:live': { description: 'Running', status: 'running', messages: [], lastActivityMs: 300 },
+        'task:switched': { description: 'Switched', status: 'completed', messages: [], lastActivityMs: 200 },
+        'task:admissionOnly': { description: 'Admission only', status: 'completed', messages: [], lastActivityMs: 100 },
+      },
+      messages: [],
+      turnStarts: [],
+      workRunning: true,
+      runsOf: (id) => {
+        if (id === 'task:live') return [{ taskId: id, startedAtMs: 300, model: admission }];
+        if (id === 'task:switched') return [{ taskId: id, startedAtMs: 200, finishedAtMs: 250, model: admission, finalModel: fallback }];
+        if (id === 'task:admissionOnly') return [{ taskId: id, startedAtMs: 100, finishedAtMs: 110, model: admission }];
+        return [];
+      },
+    });
+    const byId = Object.fromEntries(rows.map((r) => [r.id, r.model]));
+    expect(byId['task:live']).toEqual(admission);
+    expect(byId['task:switched']).toEqual(fallback);
+    expect(byId['task:admissionOnly']).toEqual(admission);
+  });
+
+  it('displays admission model on all four surfaces for a completed subagent without final_model (e.g. Claude Code)', () => {
+    const admission: RunModel = {
+      id: 'claude-opus-5-5-code',
+      provider: 'claude-code',
+      effort: 'high',
+    };
+    const completedRun = {
+      taskId: 'task:cc1',
+      startedAtMs: 1_000,
+      finishedAtMs: 5_000,
+      model: admission,
+    };
+
+    // 1. Main chat inline (describeMember -> SubagentRow)
+    const t = ((k: string) => k) as unknown as (key: string) => string;
+    const inlineView = describeMember(
+      {
+        subagentId: 'task:cc1',
+        task: {
+          subagentId: 'task:cc1',
+          description: 'Audit filings',
+          prompt: 'Audit filings',
+          type: 'research',
+          action: 'init',
+          status: 'completed',
+        },
+      },
+      {
+        toolCalls: 2,
+        tokenUsage: { input: 100, output: 50, total: 150 },
+        startedAtMs: 1_000,
+        finishedAtMs: 5_000,
+        model: admission,
+      },
+      { pausing: false, t },
+    );
+    expect(inlineView?.model).toEqual(admission);
+    const inlineRender = renderWithCatalog(<SubagentRow view={inlineView!} now={6_000} />);
+    const inlineModel = within(inlineRender.container).getByTestId('run-model');
+    expect(within(inlineModel).getByText('Opus 5.5')).toBeInTheDocument();
+    expect(within(inlineModel).getByText('High')).toBeInTheDocument();
+    inlineRender.unmount();
+
+    // 2. Subagent status bar (resolveSubagentDisplayModel -> SubagentStatusBar)
+    const statusBarModel = resolveSubagentDisplayModel(completedRun);
+    expect(statusBarModel).toEqual(admission);
+    const barRender = renderWithCatalog(
+      <SubagentStatusBar
+        agent={{
+          name: 'Task-cc1',
+          type: 'research',
+          description: 'Audit filings',
+          status: 'completed',
+          messages: [],
+        }}
+        model={statusBarModel}
+      />,
+    );
+    const barModel = within(barRender.container).getByTestId('subagent-bar-model');
+    expect(within(barModel).getByText('Opus 5.5')).toBeInTheDocument();
+    expect(within(barModel).getByText('High')).toBeInTheDocument();
+    barRender.unmount();
+
+    // Build shared roster + ThreadStatus for Status panel and Tray
+    const rows = taskRoster({
+      cards: {},
+      history: {
+        'task:cc1': { description: 'Audit filings', type: 'research', status: 'completed', messages: [], lastActivityMs: 5_000 },
+        'task:cc2': { description: 'Check comps', type: 'research', status: 'completed', messages: [], lastActivityMs: 4_000 },
+      },
+      messages: [],
+      turnStarts: [],
+      workRunning: false,
+      runsOf: (id) => (id === 'task:cc1' || id === 'task:cc2' ? [{ ...completedRun, taskId: id }] : []),
+    });
+    expect(rows.map((r) => r.model)).toEqual([admission, admission]);
+
+    const contents: TrayContents = {
+      plan: null,
+      watch: null,
+      wakeups: null,
+      commands: null,
+      tasks: { rows, unnamedRunning: false },
+      analysts: null,
+      reportBack: null,
+    };
+    const status: ThreadStatus = {
+      contents,
+      work: threadWork(contents, false),
+      latestPlan: null,
+      allWakeups: null,
+      focus: null,
+      from: { threadId: 't-1', workspaceId: 'w-1' },
+      threadId: 't-1',
+      onOpenTask: vi.fn(),
+      onOpenCommand: vi.fn(),
+      onJumpToLatest: vi.fn(),
+      onOpenStatus: vi.fn(),
+    };
+
+    const wrapStatus = (ui: React.ReactElement) => {
+      const qc = makeQueryClientWithCatalog();
+      return render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/chat/t/t-1']}>
+            <RouteLeaveGuardContext value={(go) => go()}>
+              <ThreadCommandsContext value="t-1">
+                <ThreadStatusContext value={status}>{ui}</ThreadStatusContext>
+              </ThreadCommandsContext>
+            </RouteLeaveGuardContext>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    };
+
+    // 3. Status panel (Done section -> TaskRow -> RunModelPart)
+    const panelRender = wrapStatus(<StatusPanel />);
+    const panelModels = within(panelRender.container).getAllByTestId('run-model');
+    expect(panelModels).toHaveLength(2);
+    expect(within(panelModels[0]).getByText('Opus 5.5')).toBeInTheDocument();
+    expect(within(panelModels[0]).getByText('High')).toBeInTheDocument();
+    panelRender.unmount();
+
+    // 4. Tray (TasksChip popover -> TaskRow -> RunModelPart)
+    const trayRender = wrapStatus(
+      <ComposerTray phase="open" trayRef={{ current: null }} dockRef={{ current: null }} onSettled={() => undefined} />,
+    );
+    fireEvent.click(within(trayRender.container).getByRole('button', { name: /2/ }));
+    const trayModels = screen.getAllByTestId('run-model');
+    expect(trayModels).toHaveLength(2);
+    expect(within(trayModels[0]).getByText('Opus 5.5')).toBeInTheDocument();
+    expect(within(trayModels[0]).getByText('High')).toBeInTheDocument();
+    trayRender.unmount();
   });
 });

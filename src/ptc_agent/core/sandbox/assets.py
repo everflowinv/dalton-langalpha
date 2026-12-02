@@ -239,13 +239,17 @@ def _compute_tool_schema_hash(sandbox: "PTCSandbox") -> str:
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
+from ptc_agent.core.tool_generator import _sandbox_research_host_headers  # noqa: E402  DALTON-HOOK(standalone-core)
+
+
 def _compute_builtin_remote_config_hash(sandbox: "PTCSandbox") -> str:
     """Hash what a remote built-in's generated entry carries, never its headers.
 
     A built-in reached by URL ships no server file and its tools can be
     unchanged, so nothing else moves when its URL or ``auth`` is edited, and a
-    warm sandbox would keep dialing the old endpoint. Headers stay out: they are
-    host-side discovery credentials the entry never carries. Returns "" when
+    warm sandbox would keep dialing the old endpoint. Headers stay out (they are
+    host-side discovery credentials), except a digest of the research host's
+    sandbox read-only token, the one header the entry carries. Returns "" when
     there are none, so a stdio-only workspace's manifest is unchanged.
     """
     parts = [
@@ -255,6 +259,18 @@ def _compute_builtin_remote_config_hash(sandbox: "PTCSandbox") -> str:
                 "transport": server.transport,
                 "url": server.url or "",
                 "auth": getattr(server, "auth", None),
+                # DALTON-HOOK(standalone-core): digest only the headers that ship to
+                # the sandbox, so a research-host token rotation refreshes overlays.
+                **(
+                    {
+                        "headers_sha256": hashlib.sha256(
+                            json.dumps(_shipped, sort_keys=True).encode("utf-8")
+                        ).hexdigest()
+                    }
+                    if getattr(server, "auth", None) != "data_token"
+                    and (_shipped := _sandbox_research_host_headers(getattr(server, "headers", None)))
+                    else {}
+                ),
             },
             sort_keys=True,
         )
