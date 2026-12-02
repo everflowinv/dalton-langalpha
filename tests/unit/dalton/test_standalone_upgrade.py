@@ -6830,3 +6830,104 @@ def test_standalone_upgrade_backfills_builtin_main_storage_creds_only_when_empty
     assert res6.returncode == 1
     assert "Backfilled built-in MinIO main storage credential(s)" in res6.stdout
     assert env6.read_bytes() == orig6
+
+
+def test_standalone_upgrade_rejects_external_asr_endpoint_before_modifying_anything(
+    tmp_path: Path,
+) -> None:
+    """upgrade.sh reuses the init.sh ASR endpoint check before backup/stop/migrate:
+    - Non-builtin DALTON_ASR_STORAGE_ENDPOINT_URL exits non-zero immediately without
+      creating backups, modifying .env/files, stopping services, or running migrate.
+    - Empty or built-in http://minio:9000 (case/trailing-slash normalized) proceeds.
+    """
+    # 1. External ASR endpoint -> immediate exit, zero side effects
+    rej_dir = tmp_path / "reject-external-asr"
+    rej_dir.mkdir()
+    w_rej, r_rej, fb_rej, trace_rej = _make_fake_env(
+        rej_dir,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        drain_counts=("0",),
+    )
+    env_rej = w_rej / ".env"
+    with env_rej.open("a", encoding="utf-8") as fh:
+        fh.write("DALTON_ASR_STORAGE_ENDPOINT_URL=https://s3.external.example\n")
+    env_rej.chmod(0o600)
+    orig_env_bytes = env_rej.read_bytes()
+    orig_marker = (w_rej / "release_marker.txt").read_text(encoding="utf-8")
+    backup_out = rej_dir / "custom-backups"
+
+    res_rej = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(w_rej),
+            "--release-dir",
+            str(r_rej),
+            "--backup-dir",
+            str(backup_out),
+            "--skip-build",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{fb_rej}:/usr/bin:/bin",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_rej.returncode == 2, f"stdout:\n{res_rej.stdout}\nstderr:\n{res_rej.stderr}"
+    assert "DALTON_ASR_STORAGE_ENDPOINT_URL" in res_rej.stderr
+    assert "http://minio:9000" in res_rej.stderr
+    assert not trace_rej.exists(), f"docker was invoked unexpectedly: {trace_rej.read_text()}"
+    assert not backup_out.exists()
+    assert not (w_rej / ".upgrade-backup").exists()
+    assert env_rej.read_bytes() == orig_env_bytes
+    assert (w_rej / "release_marker.txt").read_text(encoding="utf-8") == orig_marker
+
+    # 2. Built-in ASR endpoint (uppercase + trailing slash) -> accepted
+    ok_dir = tmp_path / "accept-builtin-asr"
+    ok_dir.mkdir()
+    w_ok, r_ok, fb_ok, _trace_ok = _make_fake_env(
+        ok_dir,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        drain_counts=("0",),
+    )
+    env_ok = w_ok / ".env"
+    with env_ok.open("a", encoding="utf-8") as fh:
+        fh.write(
+            "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+            "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+            "DALTON_ASR_STORAGE_ENDPOINT_URL=HTTP://MINIO:9000/\n"
+        )
+    env_ok.chmod(0o600)
+    res_ok = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(w_ok),
+            "--release-dir",
+            str(r_ok),
+            "--skip-build",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{fb_ok}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+            "DALTON_POST_UPGRADE_HEALTH_RETRIES": "1",
+            "DALTON_POST_UPGRADE_HEALTH_SLEEP_S": "0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}"

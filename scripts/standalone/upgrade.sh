@@ -266,6 +266,9 @@ if [[ "$DB_HOST" != "postgres" ]]; then
   exit 1
 fi
 
+ASR_STORAGE_ENDPOINT_URL="$(read_env_file_var "$ENV_FILE" "DALTON_ASR_STORAGE_ENDPOINT_URL" "")"
+standalone_validate_asr_storage_endpoint "$ASR_STORAGE_ENDPOINT_URL" || exit $?
+
 if [[ "$PROJECT_NAME_EXPLICIT" -eq 1 ]]; then
   standalone_load_compose_env "$WORK_DIR" "$ENV_FILE" "$PROJECT_NAME_ARG" "$COMPOSE_FILES_RAW"
 else
@@ -475,6 +478,7 @@ print_rollback_steps() {
     printf "        First manually check current Alembic versions and schema objects, and compare with %s/manifest.json:\n" "${PRE_UPGRADE_BACKUP:-<pre-upgrade-backup>}" >&2
     printf "          %s\n" "$(fmt_cmd docker compose "${COMPOSE_PRINT_ARGS[@]}" exec -T postgres psql -U "${MIG_DB_USER:-postgres}" -d "${MIG_DB_NAME:-postgres}" -Atqc "SELECT 'upstream=' || version_num FROM alembic_version UNION ALL SELECT 'dalton=' || version_num FROM alembic_version_dalton;")" >&2
     printf "        - If both versions match manifest.json and no partial DDL broke the old code: only restore release files & image tags and run '%s' (do NOT touch data).\n" "$(fmt_cmd docker compose "${COMPOSE_PRINT_ARGS[@]}" up -d)" >&2
+    printf "          If the new backend already wrote files to the main bucket, stop writes first and run '%s' with the new backend; when main-bucket references exist, run backfill_workspace_file_blobs.py --reverse --apply and re-check before switching back.\n" "$(fmt_cmd docker compose "${COMPOSE_PRINT_ARGS[@]}" exec -T backend uv run --no-sync python -m src.dalton.storage_refs check --strict)" >&2
     printf "        - If either version or schema changed incompatibly: restore release files & image tags, then follow %s.\n\n" "$MANUAL_OVERWRITE_REF" >&2
   else
     printf "  NOTE: Failure occurred BEFORE database migrations started. Do NOT wipe volumes or restore data\n" >&2

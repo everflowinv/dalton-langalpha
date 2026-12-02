@@ -326,7 +326,7 @@ DALTON_OPERATOR_LLM_ENDPOINTS=https://llm-gateway.corp.internal/v1
 
 #### 第 1 步：准备专有对象存储与服务凭据
 
-在 `.env` 中生成独立管理凭据与票据签名密钥，并配置转写专用对象存储（以下示例复用内置 MinIO，也可替换为任意兼容 S3 的私有存储桶）：
+在 `.env` 中生成独立管理凭据与票据签名密钥，并配置转写专用对象存储（转写桶使用内置 MinIO，`DALTON_ASR_STORAGE_ENDPOINT_URL` 留空或填 `http://minio:9000`）：
 
 ```bash
 # 生成独立管理凭据与票据签名密钥
@@ -342,10 +342,10 @@ DALTON_TRANSCRIPTION_SERVICE_URL=http://transcription:8965
 DALTON_TRANSCRIPTION_TOKEN=<随机32字节十六进制>
 DALTON_TRANSCRIPTION_TICKET_SECRET=<随机32字节十六进制>
 
-# 转写专用对象存储（私有桶；复用内置 MinIO 时填写与 MINIO_ROOT_USER / MINIO_ROOT_PASSWORD 一致的凭据）
+# 转写专用对象存储（私有桶，使用内置 MinIO，凭据与 MINIO_ROOT_USER / MINIO_ROOT_PASSWORD 一致）
 DALTON_ASR_STORAGE_ENDPOINT_URL=http://minio:9000
-# 对外签名地址（供 sandbox-net 中的沙箱直传分片）：复用内置 MinIO 时设为 http://minio-s3:9000；
-# 使用外部 S3 时设为沙箱可达的外部 S3 端点（兼容旧别名 DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL）
+# 对外签名地址（供 sandbox-net 中的沙箱直传分片，使用内置 MinIO 代理 http://minio-s3:9000；
+# 兼容旧别名 DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL）
 DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT=http://minio-s3:9000
 DALTON_ASR_STORAGE_BUCKET_NAME=transcriptions
 DALTON_ASR_STORAGE_ACCESS_KEY_ID=<对象存储 Access Key>
@@ -366,14 +366,14 @@ DALTON_WHISPER_MODEL=whisper-1
 
 #### 第 2 步：初始化私有转写存储桶并启动服务
 
-复用内置 MinIO 时，运行一次 `minio-init` 即可幂等创建私有桶 `transcriptions` 并清空匿名策略；使用外部 S3 时，请提前在云控制台创建同名的私有存储桶并授予 `DALTON_ASR_STORAGE_ACCESS_KEY_ID` 读写权限（此时只需启动 `transcription` 服务即可）。随后携带 `--profile transcription` 启动转写服务并重建 `backend` 使新 `.env` 生效：
+运行一次 `minio-init` 幂等创建私有桶 `transcriptions` 并清空匿名策略，随后携带 `--profile transcription` 启动 `transcription` 与 `minio-s3` 服务并重建 `backend` 使新 `.env` 生效：
 
 ```bash
 cd /opt/dalton
-# 1. 初始化私有转写存储桶（复用内置 MinIO 时执行）
+# 1. 初始化私有转写存储桶
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env run --rm minio-init
 
-# 2. 启动 transcription 服务（复用内置 MinIO 时同时启动 minio-s3 代理）并重建 backend
+# 2. 启动 transcription 与 minio-s3 服务并重建 backend
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription up -d transcription minio-s3
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env up -d --no-deps backend
 ```
@@ -427,7 +427,7 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
    STORAGE_PROVIDER=none
    ```
    随后启动服务，`minio-init` 仅初始化 `chat-uploads`，工作区文件写入 PostgreSQL `workspace_files` 内联列。
-3. **外部 S3 兼容主桶 + 内置 MinIO 辅桶**：支持将主桶指向外部 S3 兼容服务（AWS S3、Cloudflare R2、外部 MinIO 或阿里云 OSS 的 S3 兼容端点），辅桶 `chat-uploads`（以及启用转写时的辅桶）继续使用内置 `http://minio:9000`。先在外部平台建好独立私有主桶（桶名与 `chat-uploads` 区分，推荐开启桶版本控制并按需配置生命周期规则），再在 `.env` 中写入：
+3. **外部 S3 兼容主桶 + 内置 MinIO 辅桶（首次启动前配置）**：支持将主桶指向外部 S3 兼容服务（AWS S3、Cloudflare R2、外部 MinIO 或阿里云 OSS 的 S3 兼容端点），辅桶 `chat-uploads`（以及启用转写时的辅桶）继续使用内置 `http://minio:9000`。先在外部平台建好独立私有主桶（桶名与 `chat-uploads` 区分，推荐开启桶版本控制并按需配置生命周期规则），再在 `.env` 中写入：
    ```dotenv
    STORAGE_PROVIDER=s3
    STORAGE_ENDPOINT_URL=https://s3.example.com
@@ -440,14 +440,20 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
    # 可选：多人或环境共用外部桶时用相对路径前缀隔离，例如 staging/
    STORAGE_KEY_PREFIX=staging/
    ```
-   写完后运行一次 `minio-init`（仅初始化内置辅桶并跳过外部主桶）并重建 `backend` 与 `edge`：
+   以上示例适用于首次启动前配置外部主桶或 `STORAGE_KEY_PREFIX`；写完后运行一次 `minio-init`（仅初始化内置辅桶并跳过外部主桶）并重建 `backend` 与 `edge`：
    ```bash
    docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env run --rm minio-init
    docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env up -d --no-deps backend edge
    ```
+   已有数据的实例如需更换外部主桶或修改 `STORAGE_KEY_PREFIX`，先停写、迁移对象并核对能读出，再切换配置并重建 `backend` 与 `edge`。
 
-> **停用已有数据的主桶前核验**：主桶写入过对象后，如需切回 `STORAGE_PROVIDER=none`，先执行回迁（`backfill_workspace_file_blobs.py --reverse --apply`），再运行以下核验确认零主桶对象引用（退出码 `0`）后再改 `.env` 并重建 `backend`：
+> **停用已有数据的主桶前核验**：主桶写入过对象后，如需切回 `STORAGE_PROVIDER=none`，先停写并在 `backend` 容器内依次执行回迁与核验，确认零主桶对象引用（退出码 `0`）后再改 `.env` 并重建 `backend`：
 > ```bash
+> # 1. 将主桶中的工作区文件回迁至 PostgreSQL 内联列
+> docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env exec -T backend \
+>   uv run --no-sync python scripts/ops/backfill_workspace_file_blobs.py --reverse --apply
+>
+> # 2. 核验确认零主桶对象引用（退出码 0）
 > docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env exec -T backend \
 >   uv run --no-sync python -m src.dalton.storage_refs check --strict
 > ```
@@ -464,7 +470,7 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
 
 1. PostgreSQL 逻辑备份 `postgres.dump`（单一事务快照，包含上游与 Dalton 两条迁移链，以及 `workspace_files` 元数据与对象指针；在 `STORAGE_PROVIDER=none` 模式下包含内联文件内容）；
 2. 对象存储归档 `minio-objects.tar.gz`（默认同时归档内置主桶 `dalton-storage` 中的工作区文件/网盘/产物/技能/头像与内置辅桶 `chat-uploads` 中的聊天附件；采用「外部 S3 兼容主桶 + 内置 MinIO 辅桶」拓扑时，分别按两端凭据与前缀归档两桶对象。流式读写并计算逐对象 SHA-256，保留 `ContentType` 与 `targets` 元数据；外部主桶开启版本控制时按切面固定 `VersionId` 拉取，未开启版本控制时在持有 GC 咨询锁期间完成拉取并输出告警）；
-3. 启用 `--profile transcription` 时，按同一快照终态作业打包 `asr-jobs.tar.gz`；
+3. 每次备份都包含 `asr-jobs.tar.gz`（打包转写作业卷中的终态作业，没有作业时为空；目标没有转写服务且归档为空时恢复会跳过，归档含作业文件或损坏时恢复会中止启动）；
 4. Caddy 证书与内部 CA 数据归档 `caddy-data.tar.gz`；
 5. `.env` 密钥文件：传入 `--env-passphrase-file` 时使用 OpenSSL AES-256-CBC + PBKDF2（参数写入 `manifest.json`，整体完整性由 `SHA256SUMS` 校验）加密生成 `env.enc`。
 
@@ -629,7 +635,7 @@ v1 的 `scripts/standalone/restore.sh` **只恢复到空的目标实例**（不�
    # 回环 HTTP 模式（启用 HTTPS 时额外加上 -f deploy/standalone/docker-compose.tls.yml）
    docker compose -p "$PROJECT" -f docker-compose.yml -f docker-compose.core.yml --env-file .env down -v
    ```
-   若实例接入了外部 S3 兼容主桶，在执行 `down -v` 清理本机卷之后，同步清空外部主桶当前 `STORAGE_KEY_PREFIX` 前缀下的对象（保留同桶其他前缀与同账号其他桶的对象），再继续第 4 步。
+   若实例接入了外部 S3 兼容主桶，在执行 `down -v` 清理本机卷之后，同步清空外部主桶对应前缀下的对象，再继续第 4 步。清理前先核对清理用的端点、桶名、前缀与第 4 步最终恢复用的一致（传入 `--replace-env` 时，以备份 `env.enc` 中最终生效的配置为准），并确认清理范围已有备份；空前缀表示清理整桶，填写前缀时保留同桶其他前缀与同账号其他桶的对象。
 
 4. **使用 `restore.sh`（显式指定 `--project-name "$PROJECT"`）恢复到这个空实例**：
    ```bash
@@ -830,7 +836,7 @@ bash /tmp/dalton-core-new/scripts/standalone/upgrade.sh \
 - **快照已创建、部署已被修改且迁移之后失败或升级后回退（已确认至少一条迁移链版本已变化，即 `MIGRATION_STATE="migrated"`）**：
   - **情形 A：上游链已推进（含“上游迁移成功、Dalton 迁移如 `d049` 随后失败”的半程失败，或“两条迁移链均成功”）**：即使新版尚未产生业务写入，也须执行完整恢复（仅回退 Dalton 迁移会遗留上游已提交的表结构变更）：先执行 `cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env` 从同一升级快照还原 `.env`，再使用 `rsync -a --delete`（带上述排除项）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/` 并恢复 `pre-upgrade-<时间戳>` 镜像标签，最后按上文 §6.2「在已有实例上覆盖恢复（含升级迁移后回滚）」的人工步骤执行全量备份恢复（先核验升级前备份，确认本项目卷清单后 `down -v`，再用 `bash <部署目录>/scripts/standalone/restore.sh --work-dir <部署目录> --skip-edge-build ...` 恢复到空实例）；
   - **情形 B：可明确确认上游链未变化（`alembic_version` 与升级前及旧版 head 完全一致）、仅推进了可逆 Dalton 迁移（如 `d046 -> d049`）且新版尚未产生业务写入**：停止 `channel-gateway`（若启用）、`backend`、`crawler` 后，先按需导出新增审计表，再在维护容器执行 `alembic -c src/dalton/alembic.ini downgrade d046`；核对双链版本与旧版完全一致后，依次执行 `cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env` 从同一升级快照还原 `.env`，使用 `rsync -a --delete`（带上述排除项）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`，通过 `docker tag <镜像>:pre-upgrade-<时间戳> <镜像>:local` 恢复旧镜像并执行 `docker compose ... up -d`，即可无损回到与升级前逐行一致的状态；若新版已产生业务写入，则按情形 A 依次以部署目录绝对路径还原 `.env`、旧发行文件与旧镜像后使用 `restore.sh` 从升级前备份恢复；
-- **快照已创建、部署已被修改且迁移状态不确定（`migrate` 已启动后，迁移前或迁移后未能读到两条链的版本号，或者两条链版本号均未变化）**：由于部分上游迁移会在 `autocommit_block()` 前提交 DDL，版本号未变化仍可能存在表结构改动；仅当可明确确认本次升级无需运行任何上游迁移（`PRE_MIGRATE_UP` 已等于新包上游 `head`）、仅尝试执行了纯事务性 Dalton 迁移（如 `d049`）且失败后完整回滚、双链版本号与升级前完全一致时，直接依次以部署目录绝对路径从同一升级快照还原 `.env`（`cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env`）、将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`、恢复 `pre-upgrade-<时间戳>` 镜像并重新 `up -d`；其余所有情况一律维持 `MIGRATION_STATE="unknown"`，先人工查询当前 `alembic_version` / `alembic_version_dalton` 及表结构并与升级前备份的 `manifest.json` 核对，确认表结构兼容时依次以绝对路径从同一升级快照还原 `.env`、旧发行文件与旧镜像并 `up -d`，存在表结构差异时依次还原 `.env`、旧发行文件与旧镜像后按 §6.2 人工步骤执行 `restore.sh` 恢复；
+- **快照已创建、部署已被修改且迁移状态不确定（`migrate` 已启动后，迁移前或迁移后未能读到两条链的版本号，或者两条链版本号均未变化）**：由于部分上游迁移会在 `autocommit_block()` 前提交 DDL，版本号未变化仍可能存在表结构改动；仅当可明确确认本次升级无需运行任何上游迁移（`PRE_MIGRATE_UP` 已等于新包上游 `head`）、仅尝试执行了纯事务性 Dalton 迁移（如 `d049`）且失败后完整回滚、双链版本号与升级前完全一致时，直接依次以部署目录绝对路径从同一升级快照还原 `.env`（`cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env`）、将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`、恢复 `pre-upgrade-<时间戳>` 镜像并重新 `up -d`；其余所有情况一律维持 `MIGRATION_STATE="unknown"`，先人工查询当前 `alembic_version` / `alembic_version_dalton` 及表结构并与升级前备份的 `manifest.json` 核对，确认表结构兼容时依次以绝对路径从同一升级快照还原 `.env`、旧发行文件与旧镜像并 `up -d`（若新版后端已经往主桶写过文件，回到旧版之前先停写，用新版 `backend` 执行 `uv run --no-sync python -m src.dalton.storage_refs check --strict`；存在主桶引用时，先按 §5.6 执行 `backfill_workspace_file_blobs.py --reverse --apply` 回迁并复核通过，再还原 `.env`、旧发行文件与旧镜像并切回旧栈），存在表结构差异时依次还原 `.env`、旧发行文件与旧镜像后按 §6.2 人工步骤执行 `restore.sh` 恢复；
 - **升级后人工回退时补回已解锁的 `.env` 项**：升级成功完成后若需人工回退至旧版本，文件快照还原会保留当前 `.env`。如需恢复升级期间自动释放或经 `--unlock-web-settings` 解除锁定的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE`，先查看升级前自动保存的 `0600` 备份 `<部署目录>/.upgrade-backup/.env.pre-unlock-<时间戳>`（或升级前备份目录），将对应条目补回 `<部署目录>/.env`（或直接整份拷回原 `.env` 并保持 `chmod 600`）；补回 `BRAND_NAME`、`SANDBOX_PROVIDER`、`DALTON_TIMEZONE` 后重建 `backend` 容器即可生效，补回 `VITE_BRAND_NAME` 时需先重新构建 `edge` 镜像再 `up -d`：
   ```bash
   # 查看升级前保留的 4 项原值

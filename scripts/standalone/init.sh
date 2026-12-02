@@ -984,10 +984,7 @@ write_edge_tls_bind() {
 }
 
 normalize_storage_endpoint() {
-  local raw="$1"
-  printf '%s' "$raw" \
-    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's:/*$::' \
-    | tr '[:upper:]' '[:lower:]'
+  standalone_normalize_storage_endpoint "$@"
 }
 
 validate_core_storage_config() {
@@ -1053,7 +1050,7 @@ except ValueError as exc:
     fi
   fi
 
-  local raw_chat_ep norm_chat_ep raw_asr_ep norm_asr_ep
+  local raw_chat_ep norm_chat_ep raw_asr_ep
   raw_chat_ep="$(get_env_value_any "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL")"
   if [[ -n "$raw_chat_ep" ]]; then
     norm_chat_ep="$(normalize_storage_endpoint "$raw_chat_ep")"
@@ -1064,13 +1061,7 @@ except ValueError as exc:
   fi
 
   raw_asr_ep="$(get_env_value_any "DALTON_ASR_STORAGE_ENDPOINT_URL")"
-  if [[ -n "$raw_asr_ep" ]]; then
-    norm_asr_ep="$(normalize_storage_endpoint "$raw_asr_ep")"
-    if [[ "$norm_asr_ep" != "http://minio:9000" ]]; then
-      err "核心安装辅桶仅支持内置 MinIO（http://minio:9000），当前 DALTON_ASR_STORAGE_ENDPOINT_URL='${raw_asr_ep}'；请改回 http://minio:9000。"
-      exit 2
-    fi
-  fi
+  standalone_validate_asr_storage_endpoint "$raw_asr_ep" || exit $?
 
   if [[ "$storage_provider" != "none" ]]; then
     local eff_main_bucket eff_chat_bucket eff_asr_bucket
