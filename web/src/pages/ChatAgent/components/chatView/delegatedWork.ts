@@ -12,7 +12,7 @@ import {
 } from '../../session/subagents/subagentStatus';
 import type { ReportBackOwedThread } from '../../utils/api';
 import { latestRun, type TaskRun } from '../../session/subagents/taskRuns';
-import { resolveSubagentModelValue } from '../../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
+import { resolveSubagentDisplayModel } from '../../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 import { preapprovedCardOf } from '../../utils/preapprovedCards';
 import { taskIdFromAgentId } from '../../utils/agentId';
 import { isReportKind } from '../messageList/messagePredicates';
@@ -194,14 +194,13 @@ export function taskRoster({
   for (const [id, draft] of drafts) {
     const running = workRunning && !isTerminalStatus(draft.status);
     if (!staysOnRoster(running, draft.lastActivityMs, turnStarts)) continue;
-    // DALTON-HOOK(subagent-actual-model): show confirmed final model on settled tasks; admission model stands in only while running.
-    const latest = latestRun(runsOf(id));
     rows.push({
       id,
       name: draft.name,
       description: draft.description,
       type: draft.type,
-      model: resolveSubagentModelValue(latest?.finalModel, running ? latest?.model : undefined),
+      // DALTON-HOOK(subagent-actual-model): prefer confirmed finalModel, falling back to upstream admission model when absent.
+      model: resolveSubagentDisplayModel(latestRun(runsOf(id))),
       isMainAgent: false,
       status: draft.status,
       running,

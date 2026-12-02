@@ -44,6 +44,7 @@ export function parseFinalModel(value: unknown, fallbackKey?: unknown): RunModel
 }
 
 // DALTON-HOOK(subagent-actual-model): single model-selection helper shared across all subagent surfaces.
+// Prefers confirmed finalModel; falls back to upstream admission model when finalModel was not recorded.
 export function resolveSubagentModelValue(
   finalModel: RunModel | string | null | undefined,
   fallbackModel?: RunModel | null,
@@ -69,4 +70,17 @@ export function resolveSubagentModelValue(
     ...(fallbackModel.effort ? { effort: fallbackModel.effort } : {}),
     ...(fallbackModel.displayName ? { displayName: fallbackModel.displayName } : {}),
   };
+}
+
+// DALTON-HOOK(subagent-actual-model): shared run/telemetry display-model selector reused across all subagent surfaces.
+// Prefers confirmed finalModel (or an explicit fallback such as workflow child drill-in), falling back to upstream
+// admission model when finalModel was not recorded (e.g. live runs or Claude Code CLI subagents).
+export function resolveSubagentDisplayModel(
+  source: { finalModel?: RunModel | string | null; model?: RunModel | null } | null | undefined,
+  extraFinalModel?: RunModel | string | null,
+): RunModel | undefined {
+  return resolveSubagentModelValue(
+    source?.finalModel ?? extraFinalModel,
+    source?.model,
+  );
 }

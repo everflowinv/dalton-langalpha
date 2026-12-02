@@ -88,7 +88,7 @@ import WorkflowRunDetail from './WorkflowRunDetail';
 import { WORKFLOW_TASK_TYPE } from '../session/subagents/workflowRunState';
 import { deriveSubagentStatus, isTerminalStatus } from '../session/subagents/subagentStatus';
 import { threadPath } from '../utils/chatRoutes';
-import { resolveSubagentModelValue } from '../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
+import { resolveSubagentDisplayModel } from '../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 import { ChatBreadcrumb } from './chatView/ChatBreadcrumb';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { useChatTrail } from './chatView/useChatTrail';
@@ -1215,9 +1215,9 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   // Right-panel controller (chatView/useRightPanel).
   const { data: chatComputer } = useComputer(workspaceRecord?.computer_id ?? null);
   const browserOn = useFeatureEnabled(BROWSER_FEATURE);
-  // DALTON-HOOK(subagent-actual-model): surface each task's confirmed final model in DetailPanel.
+  // DALTON-HOOK(subagent-actual-model): surface each task's actual model (preferring finalModel, falling back to admission model) in DetailPanel.
   const resolveSubagentModel = useCallback(
-    (toolCallId: string) => resolveSubagentModelValue(resolveSubagentTelemetry(toolCallId)?.finalModel),
+    (toolCallId: string) => resolveSubagentDisplayModel(resolveSubagentTelemetry(toolCallId)),
     [resolveSubagentTelemetry],
   );
   const {
@@ -2408,15 +2408,8 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                   // the run detail above is their whole surface.
                   <SubagentStatusBar
                     agent={activeAgent}
-                    // DALTON-HOOK(subagent-actual-model): show confirmed final model on settled tasks (and workflow child drill-in); admission model stands in only while live.
-                    model={(() => {
-                      const run = latestRun(getTaskRuns(activeAgent.id));
-                      const live = !isTerminalStatus(deriveSubagentStatus(activeAgent));
-                      return resolveSubagentModelValue(
-                        run?.finalModel ?? activeAgent.finalModel,
-                        live ? run?.model : undefined,
-                      );
-                    })()}
+                    // DALTON-HOOK(subagent-actual-model): prefer confirmed finalModel (or workflow child drill-in), falling back to upstream admission model when absent.
+                    model={resolveSubagentDisplayModel(latestRun(getTaskRuns(activeAgent.id)), activeAgent.finalModel)}
                     onSendInstruction={handleSubagentInstruction}
                   />
                 ) : null}

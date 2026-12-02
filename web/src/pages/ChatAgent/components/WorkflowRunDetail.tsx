@@ -210,6 +210,7 @@ function PhaseGroup({
             child.status !== 'running' && child.status !== 'ok' && !!child.error;
           const childModel = resolveSubagentModelValue(
             child.finalModel ?? telemetry?.finalModel,
+            telemetry?.model,
           ); // DALTON-HOOK(subagent-actual-model)
           return (
             <React.Fragment key={child.seq}>
