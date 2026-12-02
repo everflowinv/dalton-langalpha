@@ -698,6 +698,14 @@ def cache_compiled_catalog(compiled: CompiledCatalog) -> None:
         refresh_catalog_llm_secret_env_names(compiled.model_config.flat_providers)
     except Exception:
         pass
+    try:
+        from src.dalton.deployment_credentials.catalog import (
+            refresh_catalog_llm_specs_cache,
+        )
+
+        refresh_catalog_llm_specs_cache(compiled.model_config)
+    except Exception:
+        pass
 
 
 def invalidate_compiled_catalog_cache() -> None:
@@ -723,6 +731,14 @@ def invalidate_compiled_catalog_cache() -> None:
         from src.dalton.services.team_model_catalog.service import clear_price_source_cache
 
         clear_price_source_cache()
+    except Exception:
+        pass
+    try:
+        from src.dalton.deployment_credentials.catalog import (
+            invalidate_catalog_llm_specs_cache,
+        )
+
+        invalidate_catalog_llm_specs_cache()
     except Exception:
         pass
 

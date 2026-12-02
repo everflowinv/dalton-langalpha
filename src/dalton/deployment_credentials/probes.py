@@ -236,6 +236,14 @@ def _resolve_probe_target_spec(
     profile: DeploymentProfile,
 ) -> DaltonDeploymentFieldSpec:
     """Enforce shared ``DEFAULT_MAX_BATCH`` and known-target allowlist on probes (§2.1, §3.1)."""
+    if (
+        dc_catalog.DEFAULT_MAX_BATCH < 4
+        and isinstance(target, str)
+        and target.endswith("_llm")
+    ):
+        raise DeploymentSettingValidationError(
+            [{"setting_name": "_unknown", "reason": "unknown_setting"}]
+        )
     group_spec = get_credential_group_spec(target)
     if group_spec is None or group_spec.batch > dc_catalog.DEFAULT_MAX_BATCH:
         raise DeploymentSettingValidationError(
@@ -1649,11 +1657,10 @@ async def probe_llm_provider(
             detail_code="invalid_format",
         )
 
-    from src.llms.llm import LLM
     from src.server.services.llm.egress import EndpointRefused
     from src.server.services.llm.provider_models.wire import build_list_request
 
-    mc = LLM.get_model_config()
+    mc = dc_catalog.get_in_memory_model_config()
     info = dict((mc.flat_providers or {}).get(provider_slug) or {})
     manifest_base = str(info.get("base_url") or "").strip() or None
     if provider_slug == "openrouter":

@@ -1554,6 +1554,11 @@ SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = (
 )
 
 
+def get_server_only_credential_env_names() -> frozenset[str]:
+    """Return the current full server-only secret env-name set shared by sandbox rejection and redaction."""
+    return SERVER_ONLY_CREDENTIAL_ENV_NAMES
+
+
 def get_catalog_llm_secret_env_names() -> tuple[str, ...]:
     """Return the cached full LLM secret env-key tuple (zero DB or ``LLM.get_model_config`` I/O)."""
     return _catalog_llm_secret_env_names
@@ -1618,15 +1623,27 @@ def is_server_only_credential_env_name(name: str) -> bool:
     return False
 
 
+_HOST_INFRA_SUBSTRING_MIN16_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "AUTOMATION_WEBHOOK_SECRET",
+        "SENTRY_DSN",
+        "LANGSMITH_API_KEY",
+        "BYOK_ENCRYPTION_KEY",
+        "JWT_SIGNING_SECRET",
+        "BOOTSTRAP_SETUP_TOKEN",
+    }
+)
+
+
 def managed_secret_token_values() -> tuple[str, ...]:
     """Non-empty values of the management tokens and server-only secrets that must never leak.
 
     Includes ``DALTON_BRIDGE_ADMIN_TOKEN``, ``INTERNAL_SERVICE_TOKEN``,
     ``DALTON_TRANSCRIPTION_TICKET_SECRET``, ``DALTON_TRANSCRIPTION_TOKEN``,
-    ``DALTON_RESEARCH_ADMIN_TOKEN``, active Batch 1 deployment credential secrets
-    meeting ``MIN_REDACT_SECRET_LEN`` (environment, saved snapshot, and Vault fallback
-    via ``active_deployment_secret_values``), and remaining configured values in
-    ``SERVER_ONLY_CREDENTIAL_ENV_NAMES`` meeting ``SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN``
+    ``DALTON_RESEARCH_ADMIN_TOKEN``, active deployment credential secrets
+    meeting ``MIN_REDACT_SECRET_LEN`` (environment, startup snapshot, and saved snapshot
+    via ``active_deployment_secret_values``), and remaining configured host-infrastructure
+    values in ``SERVER_ONLY_CREDENTIAL_ENV_NAMES`` meeting ``SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN``
     so short values stay out of substring filters.
     """
     values: list[str] = []
@@ -1645,8 +1662,13 @@ def managed_secret_token_values() -> tuple[str, ...]:
         from src.dalton.deployment_credentials.snapshot import active_deployment_secret_values
         from src.server.utils.secret_redactor import MIN_REDACT_SECRET_LEN
 
-        for _name, raw in active_deployment_secret_values():
-            if raw and len(raw) >= MIN_REDACT_SECRET_LEN and raw not in seen:
+        for name, raw in active_deployment_secret_values():
+            min_len = (
+                SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN
+                if name in _HOST_INFRA_SUBSTRING_MIN16_ENV_NAMES
+                else MIN_REDACT_SECRET_LEN
+            )
+            if raw and len(raw) >= min_len and raw not in seen:
                 seen.add(raw)
                 values.append(raw)
     except Exception:

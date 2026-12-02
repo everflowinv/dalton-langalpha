@@ -959,26 +959,21 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
 
 
 def active_deployment_secret_values() -> tuple[tuple[str, str], ...]:
-    """Return ``(env_name, value)`` pairs for active pure-backend deployment secrets (for redaction).
+    """Return ``(env_name, value)`` pairs for all active known server-only secrets (for redaction).
 
-    Includes process environment, startup snapshot (if initialized), active saved
-    snapshot rows, and dynamic ``FIRECRAWL_API_KEY_k`` slots (including ``k > 16``).
+    Shares the single authoritative ``SERVER_ONLY_CREDENTIAL_ENV_NAMES`` set with sandbox
+    rejection (covering all static/refreshed catalog LLM keys and server-only secrets such
+    as ``AUTOMATION_WEBHOOK_SECRET``), plus dynamic ``FIRECRAWL_API_KEY_k`` slots (including
+    ``k > 16``) across process environment, startup snapshot, and active saved snapshot rows.
     Deliberately excludes ``FMP_API_KEY`` per §2.3 / §3.2.
     """
-    from src.dalton.deployment_credentials.catalog import (
-        DEPLOYMENT_SECRET_ENV_NAMES,
-        all_catalog_llm_secret_env_names,
-    )
+    from src.dalton.settings import get_server_only_credential_env_names
 
     snap = get_active_snapshot()
     at_start = setup_env._at_start or _EMPTY_MAPPING
 
-    names: list[str] = list(DEPLOYMENT_SECRET_ENV_NAMES)
+    names: list[str] = sorted(get_server_only_credential_env_names())
     seen_names: set[str] = set(names)
-    for llm_secret in all_catalog_llm_secret_env_names():
-        if llm_secret not in seen_names:
-            seen_names.add(llm_secret)
-            names.append(llm_secret)
     for mapping in (os.environ, at_start, snap.values):
         for key in mapping:
             if is_firecrawl_pool_key(key) and key not in seen_names:

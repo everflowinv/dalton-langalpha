@@ -220,9 +220,11 @@ def apply_dalton_effective_overrides(
                 raw_env = at_start.get(key)
                 values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
 
-    # 4. General group env lock (static + dynamic *_llm groups): if any lock key is set in
-    #    at_start, ignore DB rows for all members of that group.
-    for group_name, spec in iter_credential_group_specs().items():
+    # 4. General group env lock (static + dynamic *_llm groups when Batch 4+ is open):
+    #    if any lock key is set in at_start, ignore DB rows for all members of that group.
+    for group_name, spec in iter_credential_group_specs(
+        max_batch=dc_catalog.DEFAULT_MAX_BATCH
+    ).items():
         if group_name in ("firecrawl_keys", "sec_identity", "apns"):
             continue
         if any(
@@ -250,7 +252,9 @@ def apply_dalton_effective_overrides(
             else:
                 env_view[k] = v
 
-        groups_by_name = iter_credential_group_specs()
+        groups_by_name = iter_credential_group_specs(
+            max_batch=dc_catalog.DEFAULT_MAX_BATCH
+        )
         for field_spec in get_field_specs(
             max_batch=dc_catalog.DEFAULT_MAX_BATCH,
             include_inactive_llm=True,

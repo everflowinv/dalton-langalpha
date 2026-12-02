@@ -21,6 +21,7 @@ from src.dalton.capabilities import (
 )
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.settings import (
+    SERVER_ONLY_CREDENTIAL_ENV_NAMES,
     STATIC_CATALOG_LLM_SECRET_ENV_NAMES,
     _is_valid_llm_env_key,
     get_catalog_llm_secret_env_names,
@@ -301,29 +302,11 @@ BATCH4_ENV_LOCK_ALIASES: tuple[str, ...] = (
 
 BATCH4_LLM_SECRET_ENV_NAMES: tuple[str, ...] = STATIC_CATALOG_LLM_SECRET_ENV_NAMES
 
-# Pure backend-only deployment secrets included in sandbox/log redaction (§2.3, §3.2).
-# FMP_API_KEY is deliberately excluded here so sandbox visibility and value-filtering
-# match current .env behavior; it still uses secret=True for zero-echo admin APIs.
-DEPLOYMENT_SECRET_ENV_NAMES: tuple[str, ...] = (
-    GOOGLE_OAUTH_CLIENT_SECRET_KEY,
-    FEISHU_APP_SECRET_KEY,
-    FEISHU_ENCRYPT_KEY,
-    FEISHU_VERIFICATION_TOKEN_KEY,
-    TAVILY_API_KEY,
-    SERPER_API_KEY,
-    EXA_API_KEY,
-    BOCHA_API_KEY,
-    PARALLEL_API_KEY,
-    *FIRECRAWL_WEB_POOL_KEYS,
-    DAYTONA_API_KEY,
-    E2B_API_KEY,
-    PLUGIN_MARKETPLACE_TOKEN_KEY,
-    APNS_PRIVATE_KEY_KEY,
-    DALTON_DISCORD_BOT_TOKEN_KEY,
-    *BATCH4_LLM_SECRET_ENV_NAMES,
-    DALTON_EMBEDDING_API_KEY,
-    DALTON_WHISPER_API_KEY,
-    GOOGLE_API_KEY,
+# Single shared full known server-only secret set (derived from
+# ``src.dalton.settings.SERVER_ONLY_CREDENTIAL_ENV_NAMES`` plus Firecrawl pool slots 2..16).
+# FMP_API_KEY stays excluded per §2.3 / §3.2.
+DEPLOYMENT_SECRET_ENV_NAMES: tuple[str, ...] = tuple(
+    sorted(SERVER_ONLY_CREDENTIAL_ENV_NAMES | frozenset(FIRECRAWL_WEB_POOL_KEYS))
 )
 
 
@@ -1687,32 +1670,124 @@ def _build_llm_group_spec(spec: DaltonDeploymentFieldSpec) -> CredentialGroupSpe
     )
 
 
-def iter_all_catalog_llm_field_specs() -> tuple[DaltonDeploymentFieldSpec, ...]:
-    """Derive field specs for all eligible deployment LLM providers in ``ModelConfig``.
+@dataclass(frozen=True)
+class _CatalogLlmSpecsCache:
+    """Process-local cache of derived LLM field/group specs keyed by in-memory ``ModelConfig``."""
 
-    Reads ``LLM.get_model_config().flat_providers`` (keeping upstream ``providers.json``
-    and ``models.json`` strictly read-only), skipping non-API/coding-plan, ``catalog_defined``,
-    ``platform``, gateway route sub-providers (``connection_of(p) != p``), and duplicate
-    ``env_key`` entries. Includes zero-visible-model providers so secret isolation, DB snapshot
-    reads, and ``422 owner_disabled`` validation recognize the full catalog.
+    model_config: Any
+    field_specs: tuple[DaltonDeploymentFieldSpec, ...]
+    group_specs: Mapping[str, CredentialGroupSpec]
+    group_field_specs: Mapping[str, DaltonDeploymentFieldSpec]
+
+
+_catalog_llm_specs_cache: _CatalogLlmSpecsCache | None = None
+
+
+def _is_llm_get_model_config_overridden(llm_cls: Any) -> bool:
+    """Return True when a test replaced ``LLM.get_model_config`` with a custom stub/mock."""
+    method = getattr(llm_cls, "get_model_config", None)
+    func = getattr(method, "__func__", None)
+    if func is None:
+        return True
+    return (
+        getattr(func, "__module__", None) != "src.llms.llm"
+        or getattr(func, "__qualname__", None) != "LLM.get_model_config"
+    )
+
+
+def get_in_memory_model_config() -> Any:
+    """Return the worker's in-memory ``ModelConfig`` with zero DB connections or PG queries.
+
+    Uses the process-local compiled catalog cache (updated on prewarm and every
+    ``cache_compiled_catalog`` refresh), falling back to a DB-free local manifest
+    compilation (``allow_db=False``). Only invokes ``LLM.get_model_config()`` when
+    a unit test explicitly monkeypatched it or enabled a disk-overlay test hook.
     """
+    from src.dalton.llm.overlay import (
+        _has_disk_overlay_test_override,
+        _in_upstream_raw_manifest_test,
+    )
+    from src.dalton.services.team_model_catalog.compiled import (
+        get_cached_compiled_catalog_no_io,
+        get_compiled_catalog_sync,
+    )
     from src.llms.llm import LLM
 
-    mc = LLM.get_model_config()
-    flat = mc.flat_providers or {}
+    if (
+        _is_llm_get_model_config_overridden(LLM)
+        or _in_upstream_raw_manifest_test()
+        or _has_disk_overlay_test_override()
+    ):
+        return LLM.get_model_config()
+
+    cached = get_cached_compiled_catalog_no_io()
+    if cached is not None and cached.model_config is not None:
+        return cached.model_config
+    if LLM._model_config is not None:
+        return LLM._model_config
+    return get_compiled_catalog_sync(allow_db=False).model_config
+
+
+def _derive_llm_specs_cache(model_config: Any) -> _CatalogLlmSpecsCache:
+    flat = getattr(model_config, "flat_providers", None) or {}
     specs: list[DaltonDeploymentFieldSpec] = []
+    group_specs: dict[str, CredentialGroupSpec] = {}
+    group_field_specs: dict[str, DaltonDeploymentFieldSpec] = {}
     seen_env_keys: set[str] = set()
     for provider_id, info in flat.items():
         if not _is_eligible_llm_provider_info(info):
             continue
-        if mc.connection_of(provider_id) != provider_id:
+        if model_config.connection_of(provider_id) != provider_id:
             continue
         env_key = str(info["env_key"])
         if env_key in seen_env_keys:
             continue
         seen_env_keys.add(env_key)
-        specs.append(_build_llm_field_spec(provider_id, info))
-    return tuple(specs)
+        spec = _build_llm_field_spec(provider_id, info)
+        specs.append(spec)
+        if spec.credential_group and spec.credential_group not in group_specs:
+            group_specs[spec.credential_group] = _build_llm_group_spec(spec)
+            group_field_specs[spec.credential_group] = spec
+    return _CatalogLlmSpecsCache(
+        model_config=model_config,
+        field_specs=tuple(specs),
+        group_specs=MappingProxyType(group_specs),
+        group_field_specs=MappingProxyType(group_field_specs),
+    )
+
+
+def refresh_catalog_llm_specs_cache(model_config: Any) -> _CatalogLlmSpecsCache:
+    """Recompute and cache derived LLM field/group specs when the in-memory catalog refreshes."""
+    global _catalog_llm_specs_cache
+    cache = _derive_llm_specs_cache(model_config)
+    _catalog_llm_specs_cache = cache
+    return cache
+
+
+def invalidate_catalog_llm_specs_cache() -> None:
+    """Clear the process-local derived LLM field/group specs cache."""
+    global _catalog_llm_specs_cache
+    _catalog_llm_specs_cache = None
+
+
+def _get_catalog_llm_specs_cache() -> _CatalogLlmSpecsCache:
+    mc = get_in_memory_model_config()
+    cached = _catalog_llm_specs_cache
+    if cached is not None and cached.model_config is mc:
+        return cached
+    return refresh_catalog_llm_specs_cache(mc)
+
+
+def iter_all_catalog_llm_field_specs() -> tuple[DaltonDeploymentFieldSpec, ...]:
+    """Derive and cache field specs for eligible LLM providers from the in-memory ``ModelConfig``.
+
+    Reads the worker's in-memory compiled model catalog (never opening a DB connection
+    or querying PostgreSQL; updated when the catalog refreshes), skipping non-API/coding-plan,
+    ``catalog_defined``, ``platform``, gateway route sub-providers (``connection_of(p) != p``),
+    and duplicate ``env_key`` entries. Includes zero-visible-model providers so DB snapshot
+    reads and ``422 owner_disabled`` validation recognize the full catalog.
+    """
+    return _get_catalog_llm_specs_cache().field_specs
 
 
 def _is_llm_provider_active(
@@ -1721,9 +1796,7 @@ def _is_llm_provider_active(
     *,
     profile: DeploymentProfile,
 ) -> bool:
-    from src.llms.llm import LLM
-
-    mc = LLM.get_model_config()
+    mc = get_in_memory_model_config()
     flat = mc.flat_providers or {}
     info = flat.get(provider_id)
     if not _is_eligible_llm_provider_info(info):
@@ -1881,9 +1954,9 @@ def resolve_llm_probe_target(target: str) -> tuple[str, str] | None:
     """Resolve a dynamic ``*_llm`` probe target to ``(provider_slug, api_key_env_name)``."""
     if not isinstance(target, str) or not target.endswith("_llm"):
         return None
-    for spec in iter_all_catalog_llm_field_specs():
-        if spec.test_kind == target:
-            return (spec.provider, spec.name)
+    spec = _get_catalog_llm_specs_cache().group_field_specs.get(target)
+    if spec is not None and spec.test_kind == target:
+        return (spec.provider, spec.name)
     return None
 
 
@@ -2021,24 +2094,36 @@ def extra_snapshot_env_names() -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def iter_credential_group_specs() -> dict[str, CredentialGroupSpec]:
-    """Return all static and dynamically derived ``*_llm`` credential group specs."""
-    groups = dict(CREDENTIAL_GROUP_SPECS)
-    for spec in iter_all_catalog_llm_field_specs():
-        if spec.credential_group and spec.credential_group not in groups:
-            groups[spec.credential_group] = _build_llm_group_spec(spec)
+def iter_credential_group_specs(
+    *,
+    max_batch: int | None = None,
+) -> dict[str, CredentialGroupSpec]:
+    """Return static and (when ``max_batch >= 4`` or omitted) cached dynamic ``*_llm`` group specs."""
+    if max_batch is None:
+        groups = dict(CREDENTIAL_GROUP_SPECS)
+        for group_name, spec in _get_catalog_llm_specs_cache().group_specs.items():
+            if group_name not in groups:
+                groups[group_name] = spec
+        return groups
+    groups = {
+        group_name: spec
+        for group_name, spec in CREDENTIAL_GROUP_SPECS.items()
+        if spec.batch <= max_batch
+    }
+    if max_batch >= 4:
+        for group_name, spec in _get_catalog_llm_specs_cache().group_specs.items():
+            if group_name not in groups:
+                groups[group_name] = spec
     return groups
 
 
 def get_credential_group_spec(group: str) -> CredentialGroupSpec | None:
-    """Return the group specification for ``group`` (static or dynamic ``*_llm``), or ``None``."""
+    """Return the group specification for ``group`` (static or cached dynamic ``*_llm``), or ``None``."""
     static = CREDENTIAL_GROUP_SPECS.get(group)
     if static is not None:
         return static
     if isinstance(group, str) and group.endswith("_llm"):
-        for spec in iter_all_catalog_llm_field_specs():
-            if spec.credential_group == group:
-                return _build_llm_group_spec(spec)
+        return _get_catalog_llm_specs_cache().group_specs.get(group)
     return None
 
 
@@ -2062,12 +2147,16 @@ def group_for_key(name: str) -> str | None:
     """Return the ``credential_group`` owning ``name``, or ``None`` for standalone keys."""
     if is_firecrawl_pool_key(name):
         return "firecrawl_keys"
-    for group_name, spec in iter_credential_group_specs().items():
+    for group_name, spec in CREDENTIAL_GROUP_SPECS.items():
         if name in spec.keys or name in spec.lock_keys:
             return group_name
     for field in _ACTIVE_FIELD_SPECS:
         if field.name == name:
             return field.credential_group
+    if DEFAULT_MAX_BATCH >= 4:
+        for group_name, spec in _get_catalog_llm_specs_cache().group_specs.items():
+            if name in spec.keys or name in spec.lock_keys:
+                return group_name
     return None
 
 

@@ -37,6 +37,7 @@ from src.dalton.deployment_credentials.catalog import (
     APNS_PRIVATE_KEY_KEY,
     APNS_TEAM_ID_KEY,
     BRAND_NAME_KEY,
+    CREDENTIAL_GROUP_SPECS,
     DALTON_ASSIST_FALLBACK_MODEL_KEY,
     DALTON_CAP_CHANNEL_DISCORD_KEY,
     DALTON_CAP_CHANNEL_FEISHU_KEY,
@@ -85,10 +86,10 @@ from src.dalton.deployment_credentials.catalog import (
     firecrawl_slot_key,
     get_credential_group_spec,
     get_field_spec,
+    get_in_memory_model_config,
     is_field_owner_enabled,
     is_firecrawl_pool_key,
     is_owner_filter_active,
-    iter_credential_group_specs,
     parse_firecrawl_slot,
     writable_field_names,
 )
@@ -378,14 +379,13 @@ def _validate_apns_private_key_pem(pem_text: str) -> bool:
 def _validate_assist_fallback_models(raw: str) -> tuple[str | None, str | None]:
     """Validate comma-separated assist fallback models against non-contributor catalog entries."""
     from src.dalton.llm.role_policy import is_forbidden_for_roles
-    from src.llms.llm import LLM
 
     items = [m.strip() for m in raw.split(",") if m.strip()]
     if not items:
         return None, None
 
     try:
-        catalog_models = LLM.get_model_config().llm_config
+        catalog_models = get_in_memory_model_config().llm_config
     except Exception:
         catalog_models = {}
 
@@ -409,7 +409,7 @@ def _drop_incomplete_failed_groups(
     """Strip entire ``pair_required=True`` groups when any member key failed decryption."""
     if not failed_names:
         return
-    for group_name, group_spec in iter_credential_group_specs().items():
+    for group_name, group_spec in CREDENTIAL_GROUP_SPECS.items():
         if not group_spec.pair_required:
             continue
         if failed_names & set(group_spec.keys):
@@ -629,8 +629,13 @@ def _build_merged_env_for_validation(
     # Reuse alias-normalized env values for alias-bearing groups (e.g. GOOGLE_API_KEY ->
     # GEMINI_API_KEY, DALTON_TRANSCRIPTION_ENABLED -> DALTON_CAP_TRANSCRIPTION) so
     # transactional validation infers the exact same provider/flags as runtime.
+    alias_groups: tuple[str, ...] = (
+        ("gemini_llm", "transcription")
+        if dc_catalog.DEFAULT_MAX_BATCH >= 4
+        else ("transcription",)
+    )
     alias_env_values: dict[str, str] = {}
-    for alias_group in ("gemini_llm", "transcription"):
+    for alias_group in alias_groups:
         if locked_env_key_for_group(alias_group, at_start) is not None:
             alias_env_values.update(read_group_raw_values_from_env(alias_group, at_start))
     for key in (
@@ -1163,10 +1168,14 @@ async def write_settings(
                 merged_env = _build_merged_env_for_validation(merged_rows, at_start)
 
                 # Colleague dispatch prerequisite capability validation (§2.3):
-                # Explicitly enabling DALTON_COLLEAGUE_DISPATCH_ENABLED while COLLEAGUE_SHARING
-                # is disabled returns 422 prerequisite_capability_disabled. Turning off
-                # DALTON_CAP_COLLEAGUE_SHARING alone is permitted and retains the DB row.
-                if DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY in normalized:
+                # Keeping DALTON_COLLEAGUE_DISPATCH_ENABLED active while COLLEAGUE_SHARING
+                # is disabled (whether enabling dispatch or disabling sharing alone) returns
+                # 422 prerequisite_capability_disabled.
+                colleague_keys_touched = {
+                    DALTON_CAP_COLLEAGUE_SHARING_KEY,
+                    DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+                } & set(normalized.keys())
+                if colleague_keys_touched:
                     raw_dispatch = merged_env.get(DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY)
                     if raw_dispatch is not None:
                         dispatch_on = raw_dispatch.strip().lower() in ("1", "true", "yes")

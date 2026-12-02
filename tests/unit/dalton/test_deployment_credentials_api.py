@@ -6309,6 +6309,7 @@ class TestStep4cPrimeOwnerGating:
         monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
         key_specs.cache_clear()
 
         legacy_google_key = "AIza-compat-google-alias-0001"
@@ -6342,4 +6343,291 @@ class TestStep4cPrimeOwnerGating:
         assert eff_reenabled.get("GOOGLE_API_KEY") == legacy_google_key
         setup_env.export({})
         assert os.environ.get("GOOGLE_API_KEY") == legacy_google_key
+
+    def test_batch3_get_put_and_export_do_not_call_get_model_config(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Under default Batch 3, GET / PUT / export never call LLM.get_model_config or touch the model catalog."""
+        from src.dalton.database import team_model_catalog as tmc_db
+        from src.dalton.deployment_credentials import router as dc_router
+        from src.llms.llm import LLM
+
+        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+        key_specs.cache_clear()
+
+        def _forbid(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Batch 3 request/export path must not touch LLM.get_model_config()")
+
+        monkeypatch.setattr(LLM, "get_model_config", _forbid)
+        monkeypatch.setattr(dc_catalog, "get_in_memory_model_config", _forbid)
+        monkeypatch.setattr(tmc_db, "get_catalog_head_sync", _forbid)
+
+        fake_db = _FakeEncryptedStore(revision=1, rows={"TAVILY_API_KEY": "tvly-batch3-no-mc-0001"})
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+
+        async def _no_counts() -> dict[str, int]:
+            return {"daytona": 0, "e2b": 0}
+
+        monkeypatch.setattr(dc_router, "read_existing_cloud_computer_counts", _no_counts)
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+
+        client = _make_client()
+
+        # 1. GET succeeds without touching model catalog.
+        r_get = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert r_get.status_code == 200
+        assert any(f["name"] == "TAVILY_API_KEY" for f in r_get.json()["fields"])
+
+        # 2. PUT succeeds without touching model catalog.
+        r_put = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 1,
+                "values": {"TAVILY_API_KEY": "tvly-batch3-no-mc-0002"},
+            },
+        )
+        assert r_put.status_code == 200
+        assert r_put.json()["revision"] == 2
+
+        # 3. Runtime effective_values() and export() succeed without touching model catalog.
+        eff = setup_env.effective_values(fake_db.rows)
+        assert eff.get("TAVILY_API_KEY") == "tvly-batch3-no-mc-0002"
+        setup_env.export(fake_db.rows)
+
+        # 4. Probing a Batch 4 LLM target in Batch 3 rejects with 422 without touching model catalog.
+        r_probe = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "openai_llm", "values": {"OPENAI_API_KEY": "sk-test-0001"}},
+        )
+        assert r_probe.status_code == 422
+
+    def test_batch4_uses_in_memory_cached_catalog_without_db_and_updates_on_refresh(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Batch 4 derives and caches LLM specs from the in-memory catalog with zero DB I/O and refreshes on catalog update."""
+        import copy
+        import psycopg
+
+        from src.dalton.database import team_model_catalog as tmc_db
+        from src.dalton.deployment_credentials import router as dc_router
+        from src.dalton.services.team_model_catalog import compiled as tmc_compiled
+        from src.llms.llm import ModelConfig
+
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+        key_specs.cache_clear()
+
+        def _forbid_db(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Batch 4 request/export path must not open a DB connection or query catalog")
+
+        monkeypatch.setattr(tmc_db, "get_catalog_head_sync", _forbid_db)
+        monkeypatch.setattr(tmc_db, "get_catalog_row_sync", _forbid_db)
+        monkeypatch.setattr(psycopg, "connect", _forbid_db)
+
+        fake_db = _FakeEncryptedStore(revision=1, rows={})
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+
+        async def _no_counts() -> dict[str, int]:
+            return {"daytona": 0, "e2b": 0}
+
+        monkeypatch.setattr(dc_router, "read_existing_cloud_computer_counts", _no_counts)
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+
+        client = _make_client()
+
+        try:
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+
+            # 1. GET, PUT, effective_values all succeed with zero DB connections/queries and reuse cached tuple.
+            r_get = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert r_get.status_code == 200
+            specs_a = dc_catalog.iter_all_catalog_llm_field_specs()
+            specs_b = dc_catalog.iter_all_catalog_llm_field_specs()
+            assert specs_a is specs_b
+
+            r_put = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={
+                    "expected_revision": 1,
+                    "values": {"OPENAI_API_KEY": "sk-openai-cached-no-db-0001"},
+                },
+            )
+            assert r_put.status_code == 200
+            eff = setup_env.effective_values(fake_db.rows)
+            assert eff.get("OPENAI_API_KEY") == "sk-openai-cached-no-db-0001"
+
+            # 2. Refreshing the in-memory compiled catalog updates cached LLM field specs immediately.
+            base_compiled = tmc_compiled.get_compiled_catalog_sync(allow_db=False)
+            new_manifest = copy.deepcopy(base_compiled.model_config.manifest)
+            new_manifest.setdefault("provider_config", {})["acme_llm"] = {
+                "display_name": "Acme LLM",
+                "sdk": "openai",
+                "access_type": "api_key",
+                "env_key": "ACME_LLM_API_KEY",
+                "base_url": "https://api.acme-llm.example.com/v1",
+            }
+            new_llm_config = {
+                **base_compiled.model_config.llm_config,
+                "acme-model-1": {"provider": "acme_llm", "visible": True},
+            }
+            refreshed_mc = ModelConfig.from_compiled(
+                llm_config=new_llm_config,
+                manifest=new_manifest,
+                overlay_stamp=f"{base_compiled.overlay_stamp}|rev:99",
+                catalog_revision=99,
+            )
+            refreshed_compiled = tmc_compiled.CompiledCatalog(
+                revision=99,
+                payload_sha256="test-refresh-sha",
+                overlay_stamp=base_compiled.overlay_stamp,
+                oauth_sync_enabled=base_compiled.oauth_sync_enabled,
+                legacy_sync_import_status=base_compiled.legacy_sync_import_status,
+                legacy_retired_fingerprint=base_compiled.legacy_retired_fingerprint,
+                model_config=refreshed_mc,
+                dalton_meta=base_compiled.dalton_meta,
+                notional_price_index=base_compiled.notional_price_index,
+                task_costs=base_compiled.task_costs,
+                antigravity_series=base_compiled.antigravity_series,
+                provider_variants=base_compiled.provider_variants,
+                variant_bound_urls=base_compiled.variant_bound_urls,
+                factory_retired_keys=base_compiled.factory_retired_keys,
+                readonly_legacy_retired_keys=base_compiled.readonly_legacy_retired_keys,
+                team_retired_keys=base_compiled.team_retired_keys,
+                curated_setup=base_compiled.curated_setup,
+                payload=base_compiled.payload,
+                factory_model_keys=base_compiled.factory_model_keys,
+                from_db=True,
+            )
+            tmc_compiled.cache_compiled_catalog(refreshed_compiled)
+
+            refreshed_specs = dc_catalog.iter_all_catalog_llm_field_specs()
+            assert refreshed_specs is not specs_a
+            assert any(s.name == "ACME_LLM_API_KEY" for s in refreshed_specs)
+
+            r_get_refreshed = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert r_get_refreshed.status_code == 200
+            assert any(f["name"] == "ACME_LLM_API_KEY" for f in r_get_refreshed.json()["fields"])
+        finally:
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+
+    def test_disabling_colleague_sharing_alone_while_dispatch_enabled_returns_422(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Batch 2 write contract: turning off COLLEAGUE_SHARING alone while dispatch is active returns 422."""
+        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        key_specs.cache_clear()
+
+        fake_db = _FakeEncryptedStore(
+            revision=1,
+            rows={"DALTON_COLLEAGUE_DISPATCH_ENABLED": "true"},
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+
+        client = _make_client()
+
+        # 1. Disabling COLLEAGUE_SHARING alone while colleague dispatch is active -> 422.
+        r_bad = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 1,
+                "values": {"DALTON_CAP_COLLEAGUE_SHARING": "false"},
+            },
+        )
+        assert r_bad.status_code == 422
+        assert r_bad.json()["errors"] == [
+            {
+                "setting_name": "DALTON_COLLEAGUE_DISPATCH_ENABLED",
+                "reason": "prerequisite_capability_disabled",
+            }
+        ]
+        assert fake_db.revision == 1
+        assert "DALTON_CAP_COLLEAGUE_SHARING" not in fake_db.rows
+
+        # 2. Disabling both COLLEAGUE_SHARING and colleague dispatch together -> 200.
+        r_ok = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 1,
+                "values": {
+                    "DALTON_CAP_COLLEAGUE_SHARING": "false",
+                    "DALTON_COLLEAGUE_DISPATCH_ENABLED": "false",
+                },
+            },
+        )
+        assert r_ok.status_code == 200
+        assert fake_db.rows["DALTON_CAP_COLLEAGUE_SHARING"] == "false"
+        assert fake_db.rows["DALTON_COLLEAGUE_DISPATCH_ENABLED"] == "false"
+
+    def test_file_preview_redaction_shares_full_server_only_secret_set_with_sandbox(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """File preview SecretRedactor redacts AUTOMATION_WEBHOOK_SECRET and all SERVER_ONLY_CREDENTIAL_ENV_NAMES."""
+        # Single source of truth: DEPLOYMENT_SECRET_ENV_NAMES covers the full sandbox-rejected set.
+        assert set(dalton_settings.SERVER_ONLY_CREDENTIAL_ENV_NAMES).issubset(
+            set(dc_catalog.DEPLOYMENT_SECRET_ENV_NAMES)
+        )
+        assert "AUTOMATION_WEBHOOK_SECRET" in dalton_settings.SERVER_ONLY_CREDENTIAL_ENV_NAMES
+        assert "AUTOMATION_WEBHOOK_SECRET" in dc_catalog.DEPLOYMENT_SECRET_ENV_NAMES
+
+        webhook_val = "whsec-test-automation-webhook-0001"
+        byok_val = "byok-test-encryption-key-0002"
+        monkeypatch.setenv("AUTOMATION_WEBHOOK_SECRET", webhook_val)
+        monkeypatch.setenv("BYOK_ENCRYPTION_KEY", byok_val)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, {}))
+
+        redactor = SecretRedactor()
+        redacted = redactor.redact(f"hook={webhook_val} enc={byok_val}")
+        assert redacted == "hook=[REDACTED:AUTOMATION_WEBHOOK_SECRET] enc=[REDACTED:BYOK_ENCRYPTION_KEY]"
+        assert webhook_val not in redacted
+        assert byok_val not in redacted
+
 
