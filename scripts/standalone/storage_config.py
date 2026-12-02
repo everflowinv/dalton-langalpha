@@ -30,6 +30,20 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.dalton.pg_config import PgConfigConflictError, resolve_pg_config
 
+try:
+    from src.dalton.storage_bucket_rules import normalize_storage_key_prefix
+except ImportError:
+    def normalize_storage_key_prefix(raw: str | None) -> str:
+        """Fallback copy of ``src/utils/storage/key_prefix.py:_load_key_prefix`` when ``src`` is not staged."""
+        cleaned = ("" if raw is None else str(raw)).strip()
+        if not cleaned:
+            return ""
+        if cleaned.startswith("/") or ".." in cleaned.split("/"):
+            raise ValueError(
+                f"STORAGE_KEY_PREFIX {cleaned!r} must be a relative path such as 'staging/'"
+            )
+        return cleaned if cleaned.endswith("/") else f"{cleaned}/"
+
 BUILTIN_MINIO_ENDPOINT = "http://minio:9000"
 CORE_DEFAULT_MAIN_BUCKET = "dalton-storage"
 CORE_ALLOWED_PROVIDERS = frozenset({"s3", "none"})
@@ -105,27 +119,11 @@ def _norm_prefix(raw: str | None) -> str:
 
 
 def validate_storage_key_prefix(raw: str | None) -> str | None:
-    """Reject STORAGE_KEY_PREFIX containing leading/trailing slashes, consecutive slashes, or empty segments."""
-    cleaned = (raw or "").strip()
-    if not cleaned:
-        return None
-    segments = cleaned.split("/")
-    if (
-        cleaned.startswith("/")
-        or cleaned.endswith("/")
-        or "//" in cleaned
-        or any(not seg.strip() for seg in segments)
-    ):
-        suggested = "/".join(seg.strip() for seg in segments if seg.strip())
-        if suggested:
-            return (
-                f"STORAGE_KEY_PREFIX={raw!r} 写法不规范（不能包含首尾斜杠、连续斜杠或空段）；"
-                f"请改写成 STORAGE_KEY_PREFIX={suggested}（例如 prod）。"
-            )
-        return (
-            f"STORAGE_KEY_PREFIX={raw!r} 写法不规范（不能包含首尾斜杠、连续斜杠或空段）；"
-            "不使用前缀请留空，否则请改写成例如 STORAGE_KEY_PREFIX=prod。"
-        )
+    """Validate ``STORAGE_KEY_PREFIX`` using runtime ``src/utils/storage/key_prefix.py`` rules."""
+    try:
+        normalize_storage_key_prefix(raw)
+    except ValueError as exc:
+        return str(exc)
     return None
 
 
@@ -374,11 +372,11 @@ def resolve_effective_storage(
             f"当前 STORAGE_PROVIDER={raw_provider!r}；请改设为 STORAGE_PROVIDER=s3 或 STORAGE_PROVIDER=none。"
         )
 
-    prefix_err = validate_storage_key_prefix(env_map.get("STORAGE_KEY_PREFIX"))
-    if prefix_err:
-        config_errors.append(prefix_err)
-
-    general_prefix = _norm_prefix(env_map.get("STORAGE_KEY_PREFIX"))
+    general_prefix = ""
+    try:
+        general_prefix = normalize_storage_key_prefix(env_map.get("STORAGE_KEY_PREFIX"))
+    except ValueError as exc:
+        config_errors.append(str(exc))
     general_target: dict[str, Any] | None = None
     if raw_provider == "s3":
         if "STORAGE_BUCKET_NAME" in env_map and not _strip(env_map.get("STORAGE_BUCKET_NAME")):
@@ -567,9 +565,17 @@ def _extract_backup_targets(
         for name, entry in raw_targets.items():
             if not isinstance(entry, dict):
                 continue
+            raw_kp = str(entry.get("key_prefix") or "")
+            if str(name) == "general":
+                try:
+                    norm_kp = normalize_storage_key_prefix(raw_kp)
+                except ValueError:
+                    norm_kp = raw_kp.strip()
+            else:
+                norm_kp = _norm_prefix(raw_kp)
             rec: dict[str, str] = {
                 "bucket": _strip(str(entry.get("bucket") or "")),
-                "key_prefix": _norm_prefix(str(entry.get("key_prefix") or "")),
+                "key_prefix": norm_kp,
             }
             if "endpoint" in entry:
                 rec["endpoint"] = _norm_ep(str(entry.get("endpoint") or ""))
@@ -1056,9 +1062,24 @@ def _cmd_verify_backup_refs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_key_prefix(args: argparse.Namespace) -> int:
+    try:
+        normalized = normalize_storage_key_prefix(args.value)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if normalized:
+        print(normalized)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Standalone Core effective object storage config helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_kp = sub.add_parser("check-key-prefix")
+    p_kp.add_argument("--value", default="")
+    p_kp.set_defaults(func=_cmd_check_key_prefix)
 
     p_check = sub.add_parser("check-env")
     p_check.add_argument("--env-file", default="")

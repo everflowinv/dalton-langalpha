@@ -979,7 +979,7 @@ def test_standalone_storage_config_handles_core_overlay_defaults_and_rejections(
     assert cfg_hybrid["hybrid_or_single_service_ok"] is True
     assert cfg_hybrid["targets"]["general"]["endpoint"] == "https://acct.r2.cloudflarestorage.com"
     assert cfg_hybrid["targets"]["general"]["bucket"] == "corp-r2-main"
-    assert cfg_hybrid["targets"]["general"]["key_prefix"] == "prod"
+    assert cfg_hybrid["targets"]["general"]["key_prefix"] == "prod/"
     assert cfg_hybrid["targets"]["chat_upload"]["endpoint"] == "http://minio:9000"
 
     # 5. CLI check-env rejects oss, S3_* aliases, explicit empty STORAGE_BUCKET_NAME="",
@@ -1026,36 +1026,137 @@ def test_standalone_storage_config_handles_core_overlay_defaults_and_rejections(
 
 
 @pytest.mark.parametrize(
-    ("bad_prefix", "expected_fix"),
+    ("raw_prefix", "expected_normalized"),
     [
-        ("prod//", "STORAGE_KEY_PREFIX=prod"),
-        ("/prod", "STORAGE_KEY_PREFIX=prod"),
-        ("prod/", "STORAGE_KEY_PREFIX=prod"),
-        ("/prod/", "STORAGE_KEY_PREFIX=prod"),
-        ("prod//sub", "STORAGE_KEY_PREFIX=prod/sub"),
-        ("prod/ /sub", "STORAGE_KEY_PREFIX=prod/sub"),
-        ("/", "STORAGE_KEY_PREFIX=prod"),
+        ("", ""),
+        ("   ", ""),
+        ("prod", "prod/"),
+        ("staging/", "staging/"),
+        ("prod//", "prod//"),
+        ("a/b", "a/b/"),
+        ("a//b/", "a//b/"),
     ],
 )
-def test_malformed_storage_key_prefix_rejected_at_all_entry_points(
+def test_valid_storage_key_prefix_matches_runtime_at_all_entry_points(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_prefix: str,
+    expected_normalized: str,
+) -> None:
+    """Round 4 narrow fix item #2: init.sh, minio_init.py, and storage_config.py all follow
+    runtime ``src/utils/storage/key_prefix.py:_load_key_prefix`` identically, accepting
+    ``staging/`` and ``prod//`` without folding slashes."""
+    from scripts.standalone import storage_config as standalone_sc
+    from src.utils.storage import key_prefix as runtime_kp
+
+    monkeypatch.setenv("STORAGE_KEY_PREFIX", raw_prefix)
+    assert runtime_kp._load_key_prefix() == expected_normalized
+    assert standalone_sc.normalize_storage_key_prefix(raw_prefix) == expected_normalized
+
+    # 1. init.sh (with runtime key_prefix.py staged)
+    inst, env = _stage_init_workspace(tmp_path, f"ok-prefix-{abs(hash(raw_prefix)) % 100000}")
+    kp_dst = inst / "src/utils/storage/key_prefix.py"
+    kp_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / "src/utils/storage/key_prefix.py", kp_dst)
+    (inst / ".env").write_text(
+        f'DOMAIN=localhost\nSTORAGE_PROVIDER=s3\nSTORAGE_KEY_PREFIX="{raw_prefix}"\n',
+        encoding="utf-8",
+    )
+    res_init = _run_init(inst, env)
+    assert res_init.returncode == 0, f"init.sh rejected valid prefix {raw_prefix!r}: {res_init.stderr}"
+
+    # 2. minio_init.py (passes validation and applies exact runtime prefix to main bucket rules)
+    minio_init = _load_minio_init_module()
+    for var in (
+        "S3_BUCKET_NAME",
+        "S3_ENDPOINT_URL",
+        "DALTON_ASR_STORAGE_BUCKET_NAME",
+        "DALTON_ASR_STORAGE_ENDPOINT_URL",
+        "DALTON_CHAT_UPLOAD_STORAGE_KEY_PREFIX",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("MINIO_ROOT_USER", "minio-admin")
+    monkeypatch.setenv("MINIO_ROOT_PASSWORD", "minio-secret")
+    monkeypatch.setenv("STORAGE_PROVIDER", "s3")
+    monkeypatch.setenv("STORAGE_BUCKET_NAME", "dalton-storage")
+    monkeypatch.setenv("STORAGE_ENDPOINT_URL", "http://minio:9000")
+    monkeypatch.setenv("STORAGE_KEY_PREFIX", raw_prefix)
+    fake_s3, state = _make_autospec_s3_client()
+    boto_mock = create_autospec(boto3.session.Session().client, return_value=fake_s3)
+    monkeypatch.setattr(minio_init.boto3, "client", boto_mock)
+    assert minio_init.main() == 0
+    main_policy = json.loads(state["policy"]["dalton-storage"])
+    assert main_policy["Statement"][0]["Resource"] == [
+        f"arn:aws:s3:::dalton-storage/{expected_normalized}avatars/*"
+    ]
+
+    # 3. storage_config.py check-env
+    env_p = tmp_path / f"ok-prefix-{abs(hash(raw_prefix)) % 100000}.env"
+    env_p.write_text(
+        "MINIO_ROOT_USER=ak\nMINIO_ROOT_PASSWORD=sk\n"
+        f'STORAGE_PROVIDER=s3\nSTORAGE_KEY_PREFIX="{raw_prefix}"\n',
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            os.environ.get("PYTHON", str(REPO_ROOT / ".venv/bin/python")),
+            str(REPO_ROOT / "scripts/standalone/storage_config.py"),
+            "check-env",
+            "--env-file",
+            str(env_p),
+            "--work-dir",
+            str(REPO_ROOT),
+            "--caller",
+            "test",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"check-env rejected valid prefix {raw_prefix!r}: {proc.stderr}"
+    parsed = json.loads(proc.stdout)
+    assert parsed["targets"]["general"]["key_prefix"] == expected_normalized
+
+
+@pytest.mark.parametrize("bad_prefix", ["/prod", "/prod/", "/", "../staging", "a/../b", ".."])
+def test_runtime_invalid_storage_key_prefix_rejected_at_all_entry_points(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     bad_prefix: str,
-    expected_fix: str,
 ) -> None:
-    """Round 3 narrow fix item #3: malformed STORAGE_KEY_PREFIX (leading/trailing slash,
-    consecutive slashes, or empty segments) is rejected at init.sh, minio-init, and
-    storage_config.py check-env with a concrete fix suggestion."""
-    # 1. init.sh
+    """Round 4 narrow fix item #2: only runtime-invalid prefixes (leading '/' or '..' segment)
+    are rejected at init.sh, minio-init, and storage_config.py check-env, matching
+    ``src/utils/storage/key_prefix.py:_load_key_prefix``."""
+    from src.utils.storage import key_prefix as runtime_kp
+
+    monkeypatch.setenv("STORAGE_KEY_PREFIX", bad_prefix)
+    with pytest.raises(ValueError, match="must be a relative path"):
+        runtime_kp._load_key_prefix()
+
+    # 1a. init.sh with repo key_prefix.py present
     inst, env = _stage_init_workspace(tmp_path, f"bad-prefix-{abs(hash(bad_prefix)) % 100000}")
+    kp_dst = inst / "src/utils/storage/key_prefix.py"
+    kp_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / "src/utils/storage/key_prefix.py", kp_dst)
     (inst / ".env").write_text(
         f'DOMAIN=localhost\nSTORAGE_PROVIDER=s3\nSTORAGE_KEY_PREFIX="{bad_prefix}"\n',
         encoding="utf-8",
     )
     res_init = _run_init(inst, env)
     assert res_init.returncode != 0, f"init.sh accepted {bad_prefix!r}"
-    assert expected_fix in res_init.stderr, f"init.sh stderr={res_init.stderr!r}"
+    assert "must be a relative path" in res_init.stderr
+
+    # 1b. init.sh minimal staging (bash fallback)
+    inst_min, env_min = _stage_init_workspace(tmp_path, f"bad-prefix-min-{abs(hash(bad_prefix)) % 100000}")
+    (inst_min / ".env").write_text(
+        f'DOMAIN=localhost\nSTORAGE_PROVIDER=s3\nSTORAGE_KEY_PREFIX="{bad_prefix}"\n',
+        encoding="utf-8",
+    )
+    res_min = _run_init(inst_min, env_min)
+    assert res_min.returncode != 0, f"init.sh (minimal) accepted {bad_prefix!r}"
+    assert "must be a relative path" in res_min.stderr
 
     # 2. minio_init.py (rejected before connecting to MinIO)
     minio_init = _load_minio_init_module()
@@ -1078,7 +1179,7 @@ def test_malformed_storage_key_prefix_rejected_at_all_entry_points(
     monkeypatch.setattr(minio_init.boto3, "client", boto_mock)
     assert minio_init.main() == 1
     boto_mock.assert_not_called()
-    assert expected_fix in capsys.readouterr().err
+    assert "must be a relative path" in capsys.readouterr().err
 
     # 3. storage_config.py check-env
     env_p = tmp_path / f"prefix-{abs(hash(bad_prefix)) % 100000}.env"
@@ -1104,7 +1205,154 @@ def test_malformed_storage_key_prefix_rejected_at_all_entry_points(
         check=False,
     )
     assert proc.returncode == 1
-    assert expected_fix in proc.stderr
+    assert "must be a relative path" in proc.stderr
+
+
+def test_double_slash_prefix_preserved_across_backup_compare_restore_and_reconcile() -> None:
+    """Round 4 narrow fix item #2: ``prod//`` is never folded into ``prod/`` across backup,
+    compare-backup, external emptiness check, and storage_refs reconcile."""
+    from scripts.standalone import consistent_backup as standalone_cb
+    from scripts.standalone import storage_config as standalone_sc
+    from src.dalton import consistent_backup as dalton_cb
+    from src.dalton import storage_refs
+
+    base_env = {
+        "MINIO_ROOT_USER": "minio-ak",
+        "MINIO_ROOT_PASSWORD": "minio-sk",
+        "STORAGE_PROVIDER": "s3",
+        "STORAGE_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+        "STORAGE_BUCKET_NAME": "corp-r2-main",
+        "STORAGE_ACCESS_KEY_ID": "r2-ak",
+        "STORAGE_SECRET_ACCESS_KEY": "r2-sk",
+        "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+    }
+
+    # 1. Backup spec & manifest preserve "prod//" verbatim
+    env_dbl = {**base_env, "STORAGE_KEY_PREFIX": "prod//"}
+    specs = standalone_cb.resolve_standalone_bucket_specs(
+        env=env_dbl,
+        client_factory=lambda **_kw: object(),
+    )
+    main_spec = next(s for s in specs if "main" in s.roles)
+    assert main_spec.key_prefix == "prod//"
+    mf_extra = standalone_cb._standalone_manifest_extra(specs, env_dbl)
+    assert mf_extra["targets"]["general"]["key_prefix"] == "prod//"
+
+    # 2. list_all_object_versions / list_all_current_objects pass Prefix="prod//" (not "prod/")
+    seen_prefixes: list[str] = []
+
+    class _PrefixProbeS3:
+        def head_bucket(self, **_kw: Any) -> dict[str, Any]:
+            return {}
+
+        def list_object_versions(self, **kw: Any) -> dict[str, Any]:
+            seen_prefixes.append(str(kw.get("Prefix") or ""))
+            return {"Versions": [], "DeleteMarkers": [], "IsTruncated": False}
+
+        def list_objects_v2(self, **kw: Any) -> dict[str, Any]:
+            seen_prefixes.append(str(kw.get("Prefix") or ""))
+            return {"Contents": [], "IsTruncated": False}
+
+    probe = _PrefixProbeS3()
+    dalton_cb.list_all_object_versions(probe, "corp-r2-main", prefix="prod//")
+    dalton_cb.list_all_current_objects(probe, "corp-r2-main", prefix="prod//")
+    ext_cfg = standalone_cb.resolve_external_main_storage_config(env_dbl)
+    assert ext_cfg is not None and ext_cfg["key_prefix"] == "prod//"
+    ok, _ = standalone_cb.check_external_main_bucket_empty(
+        probe,
+        bucket="corp-r2-main",
+        key_prefix=ext_cfg["key_prefix"],
+    )
+    assert ok is True
+    assert seen_prefixes == ["prod//", "prod//", "prod//"]
+
+    # 3. compare-backup rejects prod/ -> prod// mismatch, accepts prod <-> prod/ and prod// <-> prod//
+    cfg_dbl = standalone_sc.resolve_effective_storage(env_dbl, REPO_ROOT, apply_compose_defaults=True)
+    cfg_single = standalone_sc.resolve_effective_storage(
+        {**base_env, "STORAGE_KEY_PREFIX": "prod"}, REPO_ROOT, apply_compose_defaults=True
+    )
+    cfg_single_slash = standalone_sc.resolve_effective_storage(
+        {**base_env, "STORAGE_KEY_PREFIX": "prod/"}, REPO_ROOT, apply_compose_defaults=True
+    )
+    manifest_single = {
+        "targets": {
+            "general": {
+                "endpoint": "https://acct.r2.cloudflarestorage.com",
+                "bucket": "corp-r2-main",
+                "key_prefix": "prod/",
+            },
+            "chat_upload": {
+                "endpoint": "http://minio:9000",
+                "bucket": "chat-uploads",
+                "key_prefix": "",
+            },
+        }
+    }
+    manifest_legacy_no_slash = {
+        "targets": {
+            "general": {
+                "endpoint": "https://acct.r2.cloudflarestorage.com",
+                "bucket": "corp-r2-main",
+                "key_prefix": "prod",
+            },
+            "chat_upload": {
+                "endpoint": "http://minio:9000",
+                "bucket": "chat-uploads",
+                "key_prefix": "",
+            },
+        }
+    }
+    manifest_dbl = {
+        "targets": {
+            "general": {
+                "endpoint": "https://acct.r2.cloudflarestorage.com",
+                "bucket": "corp-r2-main",
+                "key_prefix": "prod//",
+            },
+            "chat_upload": {
+                "endpoint": "http://minio:9000",
+                "bucket": "chat-uploads",
+                "key_prefix": "",
+            },
+        }
+    }
+    mismatches_single_to_dbl = standalone_sc.compare_backup_with_target(cfg_dbl, manifest_single, None)
+    assert any("general key_prefix mismatch" in m and "'prod/'" in m and "'prod//'" in m for m in mismatches_single_to_dbl)
+    mismatches_dbl_to_single = standalone_sc.compare_backup_with_target(cfg_single, manifest_dbl, None)
+    assert any("general key_prefix mismatch" in m and "'prod//'" in m and "'prod/'" in m for m in mismatches_dbl_to_single)
+    assert standalone_sc.compare_backup_with_target(cfg_dbl, manifest_dbl, None) == []
+    assert standalone_sc.compare_backup_with_target(cfg_single, manifest_single, None) == []
+    assert standalone_sc.compare_backup_with_target(cfg_single_slash, manifest_legacy_no_slash, None) == []
+
+    # 4. storage_refs reconcile resolves "prod//" and maps logical keys to "prod//blobs/..."
+    targets_dbl = storage_refs.resolve_bucket_targets_from_env(env_dbl)
+    assert targets_dbl["main"] == ("corp-r2-main", "prod//")
+    assert storage_refs._apply_bucket_prefix("blobs/u1/abc", targets_dbl["main"][1]) == "prod//blobs/u1/abc"
+    inv = storage_refs.SnapshotRefInventory(
+        references=[
+            storage_refs.ObjectReference(
+                consumer="workspace_file_blobs",
+                bucket_role="main",
+                row_id="u1:abc",
+                object_key="blobs/u1/abc",
+                expected_sha256="a" * 64,
+                expected_size=5,
+            ),
+        ]
+    )
+    rep_wrong = storage_refs.reconcile_inventory_against_manifest(
+        inv,
+        [{"bucket": "corp-r2-main", "key": "prod/blobs/u1/abc", "size": 5, "archived_sha256": "a" * 64}],
+        bucket_targets=targets_dbl,
+    )
+    assert not rep_wrong.ok
+    rep_right = storage_refs.reconcile_inventory_against_manifest(
+        inv,
+        [{"bucket": "corp-r2-main", "key": "prod//blobs/u1/abc", "size": 5, "archived_sha256": "a" * 64}],
+        bucket_targets=targets_dbl,
+    )
+    assert rep_right.ok
 
 
 def test_compare_backup_and_one_off_ops_apply_builtin_chat_credential_fallback(

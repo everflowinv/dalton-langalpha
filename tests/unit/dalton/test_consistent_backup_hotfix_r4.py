@@ -1091,7 +1091,7 @@ def test_r4_standalone_core_hybrid_external_main_with_builtin_aux_allowed(
         client_factory=factory_spy,
     )
     assert {(s.bucket, s.roles, s.endpoint, s.key_prefix) for s in specs} == {
-        ("corp-r2-main", ("main",), "https://acct.r2.cloudflarestorage.com", "prod"),
+        ("corp-r2-main", ("main",), "https://acct.r2.cloudflarestorage.com", "prod/"),
         ("chat-uploads", ("chat_upload",), "http://minio:9000", ""),
         ("transcriptions", ("asr",), "http://minio:9000", "asr"),
     }
@@ -1106,7 +1106,7 @@ def test_r4_standalone_core_hybrid_external_main_with_builtin_aux_allowed(
         "general": {
             "endpoint": "https://acct.r2.cloudflarestorage.com",
             "bucket": "corp-r2-main",
-            "key_prefix": "prod",
+            "key_prefix": "prod/",
         },
         "chat_upload": {
             "endpoint": "http://minio:9000",

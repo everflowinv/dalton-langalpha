@@ -57,6 +57,7 @@ from src.dalton.storage_bucket_rules import (
     TRANSCRIPTION_AUDIO_EXPIRE_DAYS,
     is_key_covered_by_transcription_audio_expire_rule,
     managed_transcription_audio_expire_prefix,
+    normalize_storage_key_prefix,
 )
 from src.dalton.storage_keys import storage_user_id
 from src.server.database.pool import get_db_connection, open_session_connection
@@ -111,10 +112,10 @@ def _escape_ere(literal: str) -> str:
 
 def _normalize_storage_key_prefix(env: Mapping[str, str] | None = None) -> str:
     em = os.environ if env is None else env
-    raw = (em.get("STORAGE_KEY_PREFIX") or "").strip()
-    if not raw or raw.startswith("/") or ".." in raw.split("/"):
+    try:
+        return normalize_storage_key_prefix(em.get("STORAGE_KEY_PREFIX"))
+    except ValueError:
         return ""
-    return raw if raw.endswith("/") else f"{raw}/"
 
 
 def site_avatar_url_rules(
@@ -2230,10 +2231,10 @@ def parse_skill_content_hash(content_hash: str | None) -> str:
 
 def _apply_bucket_prefix(object_key: str, key_prefix: str) -> str:
     cleaned_key = str(object_key or "").strip().lstrip("/")
-    cleaned_prefix = str(key_prefix or "").strip().strip("/")
+    cleaned_prefix = str(key_prefix or "").strip()
     if not cleaned_prefix:
         return cleaned_key
-    prefix_slash = f"{cleaned_prefix}/"
+    prefix_slash = cleaned_prefix if cleaned_prefix.endswith("/") else f"{cleaned_prefix}/"
     if cleaned_key.startswith(prefix_slash):
         return cleaned_key
     return f"{prefix_slash}{cleaned_key}"
@@ -5296,7 +5297,7 @@ def resolve_bucket_targets_from_env(
     cfg = resolve_storage_config(env=em)
     targets: dict[str, tuple[str, str]] = {}
     if cfg.is_storage_enabled and cfg.bucket_name:
-        main_prefix = _normalize_storage_key_prefix(em).rstrip("/")
+        main_prefix = normalize_storage_key_prefix(em.get("STORAGE_KEY_PREFIX"))
         targets["main"] = (cfg.bucket_name, main_prefix)
 
     asr_bucket = (em.get("DALTON_ASR_STORAGE_BUCKET_NAME") or "").strip()
@@ -5565,7 +5566,7 @@ def main(argv: list[str] | None = None) -> int:
 
             targets = resolve_bucket_targets_from_env()
             if args.main_bucket:
-                targets["main"] = (args.main_bucket, args.main_prefix.strip("/"))
+                targets["main"] = (args.main_bucket, normalize_storage_key_prefix(args.main_prefix))
             if args.aux_bucket:
                 targets["asr"] = (args.aux_bucket, args.aux_prefix.strip("/"))
                 targets["chat_upload"] = (args.aux_bucket, args.aux_prefix.strip("/"))

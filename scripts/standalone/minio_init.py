@@ -43,6 +43,7 @@ try:
         apply_bucket_rules,
         merge_lifecycle_rules,
         normalize_key_prefix,
+        normalize_storage_key_prefix,
         verify_lifecycle_rules,
     )
 except ImportError:
@@ -55,10 +56,9 @@ except ImportError:
         apply_bucket_rules,
         merge_lifecycle_rules,
         normalize_key_prefix,
+        normalize_storage_key_prefix,
         verify_lifecycle_rules,
     )
-
-from scripts.standalone.storage_config import validate_storage_key_prefix
 
 BUILTIN_MINIO_ENDPOINT = "http://minio:9000"
 CORE_DEFAULT_MAIN_BUCKET = "dalton-storage"
@@ -359,9 +359,10 @@ def main() -> int:
         return 1
 
     # 3. Validate main-storage provider, key prefix, bucket name, and endpoint topology.
-    prefix_err = validate_storage_key_prefix(os.getenv("STORAGE_KEY_PREFIX"))
-    if prefix_err:
-        print(f"[minio-init] ERROR: {prefix_err}", file=sys.stderr)
+    try:
+        storage_key_prefix = normalize_storage_key_prefix(os.getenv("STORAGE_KEY_PREFIX"))
+    except ValueError as exc:
+        print(f"[minio-init] ERROR: {exc}", file=sys.stderr)
         return 1
 
     raw_provider = (os.getenv("STORAGE_PROVIDER") or "").strip()
@@ -519,7 +520,7 @@ def main() -> int:
                 client,
                 bucket=storage_bucket,
                 role=ROLE_MAIN,
-                key_prefix=os.getenv("STORAGE_KEY_PREFIX", ""),
+                key_prefix=storage_key_prefix,
                 endpoint=storage_endpoint,
                 uploads_expire_days=uploads_expire_days,
             )

@@ -41,11 +41,14 @@ Merge policy:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 ROLE_MAIN = "main"
@@ -105,9 +108,83 @@ def normalize_role(role: str) -> str:
     return norm
 
 
+_KEY_PREFIX_LOCK = threading.Lock()
+_KEY_PREFIX_LOCAL = threading.local()
+_RUNTIME_LOAD_KEY_PREFIX: Callable[[], str] | None = None
+_RUNTIME_KEY_PREFIX_LOADED = False
+
+
+class _KeyPrefixEnvProxy:
+    """Thread-local ``os.getenv`` proxy for invoking runtime ``key_prefix._load_key_prefix``."""
+
+    @staticmethod
+    def getenv(key: str, default: str = "") -> str:
+        if key == "STORAGE_KEY_PREFIX":
+            val = getattr(_KEY_PREFIX_LOCAL, "raw", None)
+            return "" if val is None else val
+        return os.getenv(key, default)
+
+
+def _get_runtime_load_key_prefix() -> Callable[[], str] | None:
+    """Load ``_load_key_prefix`` directly from ``src/utils/storage/key_prefix.py`` without importing ``src.utils.storage``."""
+    global _RUNTIME_LOAD_KEY_PREFIX, _RUNTIME_KEY_PREFIX_LOADED
+    if _RUNTIME_KEY_PREFIX_LOADED:
+        return _RUNTIME_LOAD_KEY_PREFIX
+    with _KEY_PREFIX_LOCK:
+        if _RUNTIME_KEY_PREFIX_LOADED:
+            return _RUNTIME_LOAD_KEY_PREFIX
+        kp_path = Path(__file__).resolve().parents[2] / "src" / "utils" / "storage" / "key_prefix.py"
+        if kp_path.is_file():
+            spec = importlib.util.spec_from_file_location("_dalton_runtime_key_prefix", kp_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                prev = os.environ.pop("STORAGE_KEY_PREFIX", None)
+                try:
+                    spec.loader.exec_module(mod)
+                finally:
+                    if prev is not None:
+                        os.environ["STORAGE_KEY_PREFIX"] = prev
+                fn = getattr(mod, "_load_key_prefix", None)
+                if callable(fn):
+                    setattr(mod, "os", _KeyPrefixEnvProxy)
+                    _RUNTIME_LOAD_KEY_PREFIX = fn
+        _RUNTIME_KEY_PREFIX_LOADED = True
+        return _RUNTIME_LOAD_KEY_PREFIX
+
+
+def normalize_storage_key_prefix(raw: str | None) -> str:
+    """Validate and normalize ``STORAGE_KEY_PREFIX`` identically to ``src/utils/storage/key_prefix.py``.
+
+    Calls ``src/utils/storage/key_prefix.py:_load_key_prefix`` directly when present:
+    rejects only a leading ``/`` or a ``..`` path segment, appends ``/`` if not already
+    slash-terminated, and preserves all other characters verbatim (including ``staging/``
+    and ``prod//``).
+    """
+    fn = _get_runtime_load_key_prefix()
+    if fn is not None:
+        _KEY_PREFIX_LOCAL.raw = "" if raw is None else str(raw)
+        try:
+            return str(fn())
+        finally:
+            _KEY_PREFIX_LOCAL.raw = None
+    cleaned = ("" if raw is None else str(raw)).strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("/") or ".." in cleaned.split("/"):
+        raise ValueError(
+            f"STORAGE_KEY_PREFIX {cleaned!r} must be a relative path such as 'staging/'"
+        )
+    return cleaned if cleaned.endswith("/") else f"{cleaned}/"
+
+
 def normalize_key_prefix(raw_prefix: str | None) -> str:
-    cleaned = (raw_prefix or "").strip().strip("/")
-    return f"{cleaned}/" if cleaned else ""
+    cleaned = (raw_prefix or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("/") or ".." in cleaned.split("/"):
+        cleaned = cleaned.strip("/")
+        return f"{cleaned}/" if cleaned else ""
+    return cleaned if cleaned.endswith("/") else f"{cleaned}/"
 
 
 def managed_transcription_audio_expire_prefix(key_prefix: str = "") -> str:

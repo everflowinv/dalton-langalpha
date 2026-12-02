@@ -45,7 +45,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from src.dalton.storage_bucket_rules import ROLE_MAIN, ROLE_SECONDARY
+from src.dalton.storage_bucket_rules import (
+    ROLE_MAIN,
+    ROLE_SECONDARY,
+    normalize_storage_key_prefix,
+)
 from src.dalton.storage_config import resolve as resolve_storage_config
 from src.dalton.storage_refs import (
     STRICT_MAIN_BUCKET_NAME,
@@ -459,7 +463,7 @@ def validate_env_storage_topology(
             BucketArchiveSpec(
                 bucket=cfg.bucket_name.strip(),
                 roles=("main",),
-                key_prefix=(em.get("STORAGE_KEY_PREFIX") or "").strip().strip("/"),
+                key_prefix=normalize_storage_key_prefix(em.get("STORAGE_KEY_PREFIX")),
                 endpoint=main_ep,
             )
         )
@@ -707,7 +711,7 @@ def resolve_runtime_bucket_specs(
         default_style = "path" if ep else "virtual"
         raw_style = (em.get("STORAGE_ADDRESSING_STYLE") or default_style).strip().lower()
         style = raw_style if raw_style in _VALID_ADDRESSING_STYLES else default_style
-        prefix = (em.get("STORAGE_KEY_PREFIX") or "").strip().strip("/")
+        prefix = normalize_storage_key_prefix(em.get("STORAGE_KEY_PREFIX"))
         if ep and (not ak or not sk):
             checked_hint = (
                 "STORAGE_*, S3_*, AWS_*"
@@ -1233,9 +1237,9 @@ def list_all_object_versions(
     versions: list[dict[str, Any]] = []
     delete_markers: list[dict[str, Any]] = []
     kwargs: dict[str, Any] = {"Bucket": bucket}
-    clean_prefix = prefix.strip().strip("/")
+    clean_prefix = prefix.strip()
     if clean_prefix:
-        kwargs["Prefix"] = f"{clean_prefix}/"
+        kwargs["Prefix"] = clean_prefix if clean_prefix.endswith("/") else f"{clean_prefix}/"
 
     while True:
         if deadline is not None:
@@ -1271,9 +1275,9 @@ def list_all_current_objects(
     """Paginate ``list_objects_v2`` for an unversioned external bucket."""
     items: list[dict[str, Any]] = []
     kwargs: dict[str, Any] = {"Bucket": bucket}
-    clean_prefix = prefix.strip().strip("/")
+    clean_prefix = prefix.strip()
     if clean_prefix:
-        kwargs["Prefix"] = f"{clean_prefix}/"
+        kwargs["Prefix"] = clean_prefix if clean_prefix.endswith("/") else f"{clean_prefix}/"
 
     while True:
         if deadline is not None:
@@ -2650,7 +2654,7 @@ async def run_consistent_backup(
             snap_keys_for_bucket: set[str] = set()
             strict_keys_for_bucket: set[str] = set()
             for role in spec.roles:
-                bucket_targets[role] = (spec.bucket, spec.key_prefix.strip("/"))
+                bucket_targets[role] = (spec.bucket, spec.key_prefix)
                 for logical_key in keys_by_role.get(role, ()):
                     snap_keys_for_bucket.add(_apply_bucket_prefix(logical_key, spec.key_prefix))
                 for logical_key in strict_keys_by_role.get(role, ()):

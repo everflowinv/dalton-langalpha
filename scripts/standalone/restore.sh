@@ -1397,16 +1397,15 @@ ext_client = None
 ext_bucket = ext_main["bucket"] if ext_main is not None else ""
 ext_prefix = ext_main["key_prefix"] if ext_main is not None else ""
 if ext_main is not None and ext_bucket in source_buckets and ext_prefix:
-    required_prefix = f"{ext_prefix}/"
     out_of_prefix = sorted(
         k
         for (b, k) in manifest_by_pair
-        if b == ext_bucket and (not k.startswith(required_prefix) or len(k) == len(required_prefix))
+        if b == ext_bucket and not k.startswith(ext_prefix)
     )
     if out_of_prefix:
         print(
             f"ERROR: Manifest contains {len(out_of_prefix)} object key(s) for external main bucket "
-            f"{ext_bucket!r} outside target prefix {required_prefix!r} (sample={out_of_prefix[:10]}); "
+            f"{ext_bucket!r} outside target prefix {ext_prefix!r} (sample={out_of_prefix[:10]}); "
             "refusing to write any objects.",
             file=sys.stderr,
         )
@@ -1571,11 +1570,11 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
             ext_client is not None
             and bucket == ext_bucket
             and ext_prefix
-            and (not key.startswith(f"{ext_prefix}/") or len(key) == len(ext_prefix) + 1)
+            and not key.startswith(ext_prefix)
         ):
             print(
                 f"ERROR: Archive object {(bucket, key)!r} is outside external main target prefix "
-                f"{ext_prefix + '/'!r}",
+                f"{ext_prefix!r}",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -1606,7 +1605,7 @@ for b in sorted(source_buckets):
     b_client = clients_by_bucket[b]
     pag_kwargs: dict[str, object] = {"Bucket": b}
     if ext_client is not None and b == ext_bucket and ext_prefix:
-        pag_kwargs["Prefix"] = f"{ext_prefix}/"
+        pag_kwargs["Prefix"] = ext_prefix
     for page in b_client.get_paginator("list_objects_v2").paginate(**pag_kwargs):  # type: ignore[attr-defined]
         for entry in page.get("Contents") or []:
             k = str(entry.get("Key") or "")

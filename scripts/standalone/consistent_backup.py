@@ -33,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.dalton.pg_config import PgConfigConflictError, resolve_pg_config, resolve_pg_dsn
+from src.dalton.storage_bucket_rules import normalize_storage_key_prefix
 
 if TYPE_CHECKING:
     from src.dalton.consistent_backup import BucketArchiveSpec, PgDumpProcess
@@ -206,7 +207,7 @@ def resolve_external_main_storage_config(
     return {
         "endpoint": endpoint if raw_ep else "",
         "bucket": bucket,
-        "key_prefix": (em.get("STORAGE_KEY_PREFIX") or "").strip().strip("/"),
+        "key_prefix": normalize_storage_key_prefix(em.get("STORAGE_KEY_PREFIX")),
         "access_key": (em.get("STORAGE_ACCESS_KEY_ID") or "").strip(),
         "secret_key": (em.get("STORAGE_SECRET_ACCESS_KEY") or "").strip(),
         "region": region,
@@ -230,7 +231,7 @@ def check_external_main_bucket_empty(
     from botocore.exceptions import ClientError
 
     clean_bucket = bucket.strip()
-    norm_prefix = key_prefix.strip().strip("/")
+    norm_prefix = normalize_storage_key_prefix(key_prefix)
     try:
         s3_client.head_bucket(Bucket=clean_bucket)
     except ClientError as exc:
@@ -248,11 +249,11 @@ def check_external_main_bucket_empty(
 
     list_kwargs: dict[str, Any] = {"Bucket": clean_bucket, "MaxKeys": 1}
     if norm_prefix:
-        list_kwargs["Prefix"] = f"{norm_prefix}/"
+        list_kwargs["Prefix"] = norm_prefix
     resp = s3_client.list_objects_v2(**list_kwargs) or {}
     contents = [item for item in (resp.get("Contents") or []) if item.get("Key")]
     if contents:
-        scope = f"prefix {norm_prefix + '/'!r}" if norm_prefix else "bucket root"
+        scope = f"prefix {norm_prefix!r}" if norm_prefix else "bucket root"
         return (
             False,
             f"external main bucket {clean_bucket!r} ({scope}) is not empty",

@@ -1019,25 +1019,37 @@ validate_core_storage_config() {
     exit 2
   fi
 
-  local raw_key_prefix trimmed_key_prefix
+  local raw_key_prefix
   raw_key_prefix="$(get_env_value_any "STORAGE_KEY_PREFIX")"
-  trimmed_key_prefix="$(printf '%s' "$raw_key_prefix" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  if [[ -n "$trimmed_key_prefix" ]]; then
-    local prefix_bad=0
-    if [[ "$trimmed_key_prefix" == /* || "$trimmed_key_prefix" == */ || "$trimmed_key_prefix" == *"//"* ]]; then
-      prefix_bad=1
-    elif printf '%s' "$trimmed_key_prefix" | awk -F'/' '{ for (i = 1; i <= NF; i++) { s = $i; gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); if (s == "") exit 0 } exit 1 }'; then
-      prefix_bad=1
-    fi
-    if (( prefix_bad == 1 )); then
-      local suggested_prefix
-      suggested_prefix="$(printf '%s' "$trimmed_key_prefix" | awk -F'/' '{ out = ""; for (i = 1; i <= NF; i++) { s = $i; gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); if (s != "") out = (out == "" ? s : out "/" s) } print out }')"
-      if [[ -n "$suggested_prefix" ]]; then
-        err "STORAGE_KEY_PREFIX='${raw_key_prefix}' 写法不规范（不能包含首尾斜杠、连续斜杠或空段）；请改写成 STORAGE_KEY_PREFIX=${suggested_prefix}（例如 prod）。"
-      else
-        err "STORAGE_KEY_PREFIX='${raw_key_prefix}' 写法不规范（不能包含首尾斜杠、连续斜杠或空段）；不使用前缀请留空，否则请改写成例如 STORAGE_KEY_PREFIX=prod。"
+  if [[ -n "${raw_key_prefix//[[:space:]]/}" ]]; then
+    local kp_err=""
+    if command -v python3 >/dev/null 2>&1 && [[ -f "${REPO_ROOT}/src/utils/storage/key_prefix.py" ]]; then
+      if ! kp_err="$(STORAGE_KEY_PREFIX="$raw_key_prefix" python3 -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("_key_prefix_check", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+try:
+    spec.loader.exec_module(mod)
+except ValueError as exc:
+    print(exc, file=sys.stderr)
+    sys.exit(1)
+' "${REPO_ROOT}/src/utils/storage/key_prefix.py" 2>&1)"; then
+        err "$kp_err"
+        exit 2
       fi
-      exit 2
+    elif command -v python3 >/dev/null 2>&1 && [[ -f "${SCRIPT_DIR}/storage_config.py" ]]; then
+      if ! kp_err="$(python3 "${SCRIPT_DIR}/storage_config.py" check-key-prefix --value="$raw_key_prefix" 2>&1)"; then
+        err "$kp_err"
+        exit 2
+      fi
+    else
+      # Exact fallback matching src/utils/storage/key_prefix.py:_load_key_prefix
+      local trimmed_key_prefix
+      trimmed_key_prefix="$(printf '%s' "$raw_key_prefix" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      if [[ "$trimmed_key_prefix" == /* ]] || printf '%s' "$trimmed_key_prefix" | awk -F'/' '{ for (i = 1; i <= NF; i++) if ($i == "..") exit 0; exit 1 }'; then
+        err "STORAGE_KEY_PREFIX '${trimmed_key_prefix}' must be a relative path such as 'staging/'"
+        exit 2
+      fi
     fi
   fi
 

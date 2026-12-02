@@ -6616,3 +6616,198 @@ class TestSandboxNetworkAndInitScript:
             check=True,
         )
         assert sh_probe.stdout == "minio-admin:minio-secret"
+
+    def test_step3_r4_restore_sh_minio_restore_py_executes_via_real_bash_prefix_guard_and_placeholder(
+        self, tmp_path: Path
+    ) -> None:
+        """Round 4 narrow fix items #1 & #3:
+        Execute the actual ``MINIO_RESTORE_PY`` assignment from ``scripts/standalone/restore.sh``
+        through real ``bash`` (never bypassing Bash quoting by extracting Python source):
+        1. Confirms Bash quoting produces valid Python (no SyntaxError) and rejects out-of-prefix
+           keys (both ``other-app/keep.txt`` under ``prod`` and ``prod/blobs/u1/a`` under ``prod//``)
+           before creating any S3 client or performing any write.
+        2. Confirms a directory placeholder object whose key equals the target prefix itself
+           (e.g. ``prod/``) is treated as inside the prefix and restored + verified cleanly.
+        """
+        import hashlib
+        import io
+        import json
+        import subprocess
+        import sys
+        import tarfile as _tarfile
+
+        restore_sh = REPO_ROOT / "scripts/standalone/restore.sh"
+        lines = restore_sh.read_text(encoding="utf-8").splitlines()
+        start_idx = next(i for i, ln in enumerate(lines) if ln.strip() == "MINIO_RESTORE_PY='")
+        end_idx = next(
+            i for i in range(start_idx + 1, len(lines)) if lines[i] == "'"
+        )
+        bash_assign_block = "\n".join(lines[start_idx : end_idx + 1])
+
+        def _build_stream(objects: list[tuple[str, str, bytes, str]]) -> bytes:
+            manifest_items = []
+            tar_entries: list[tuple[str, bytes]] = []
+            buckets: set[str] = set()
+            for bucket, key, payload, content_type in objects:
+                buckets.add(bucket)
+                sha = hashlib.sha256(payload).hexdigest()
+                manifest_items.append(
+                    {
+                        "bucket": bucket,
+                        "key": key,
+                        "size": len(payload),
+                        "sha256": sha,
+                        "archived_sha256": sha,
+                        "content_type": content_type,
+                    }
+                )
+                tar_entries.append((f"objects/{bucket}/{key}", payload))
+            mf_bytes = json.dumps(
+                {"version": 2, "buckets": sorted(buckets), "objects": manifest_items}
+            ).encode("utf-8")
+            tar_buf = io.BytesIO()
+            with _tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+                ti_mf = _tarfile.TarInfo(name="_minio_manifest.json")
+                ti_mf.size = len(mf_bytes)
+                tf.addfile(ti_mf, io.BytesIO(mf_bytes))
+                for name, payload in tar_entries:
+                    ti = _tarfile.TarInfo(name=name)
+                    ti.size = len(payload)
+                    tf.addfile(ti, io.BytesIO(payload))
+            return f"{len(mf_bytes)}\n".encode("ascii") + mf_bytes + tar_buf.getvalue()
+
+        # Lightweight fake boto3 stub on PYTHONPATH so the real subprocess bash -> python -c
+        # records every S3 client creation and object write to a state file without touching network.
+        stub_dir = tmp_path / "py_stubs"
+        stub_dir.mkdir()
+        (stub_dir / "boto3.py").write_text(
+            "import json, os\n"
+            "from pathlib import Path\n"
+            "\n"
+            "STATE_FILE = Path(os.environ['FAKE_S3_STATE_FILE'])\n"
+            "STATE = {'clients': [], 'objects': {}}\n"
+            "def _flush():\n"
+            "    STATE_FILE.write_text(json.dumps(STATE), encoding='utf-8')\n"
+            "\n"
+            "class _Body:\n"
+            "    def __init__(self, data: bytes): self._data = data\n"
+            "    def iter_chunks(self, chunk_size=1024):\n"
+            "        for i in range(0, len(self._data), chunk_size):\n"
+            "            yield self._data[i:i+chunk_size]\n"
+            "    def close(self): pass\n"
+            "\n"
+            "class _Paginator:\n"
+            "    def __init__(self, store): self._store = store\n"
+            "    def paginate(self, Bucket, Prefix=''):\n"
+            "        items = [\n"
+            "            {'Key': k}\n"
+            "            for k in sorted(self._store.get(Bucket, {}))\n"
+            "            if not Prefix or k.startswith(Prefix)\n"
+            "        ]\n"
+            "        yield {'Contents': items}\n"
+            "\n"
+            "class _Client:\n"
+            "    def __init__(self, endpoint):\n"
+            "        self._endpoint = endpoint\n"
+            "    def head_bucket(self, Bucket): return {}\n"
+            "    def delete_bucket_policy(self, Bucket): return {}\n"
+            "    def put_object(self, Bucket, Key, Body, ContentType='application/octet-stream'):\n"
+            "        STATE['objects'].setdefault(Bucket, {})[Key] = {\n"
+            "            'hex': Body.hex(), 'content_type': ContentType\n"
+            "        }\n"
+            "        _flush()\n"
+            "        return {}\n"
+            "    def get_paginator(self, name):\n"
+            "        assert name == 'list_objects_v2'\n"
+            "        return _Paginator(STATE['objects'])\n"
+            "    def get_object(self, Bucket, Key):\n"
+            "        rec = STATE['objects'][Bucket][Key]\n"
+            "        return {'Body': _Body(bytes.fromhex(rec['hex'])), 'ContentType': rec['content_type']}\n"
+            "\n"
+            "def client(service, **kwargs):\n"
+            "    STATE['clients'].append(str(kwargs.get('endpoint_url') or ''))\n"
+            "    _flush()\n"
+            "    return _Client(str(kwargs.get('endpoint_url') or ''))\n",
+            encoding="utf-8",
+        )
+
+        def _run_via_bash(prefix_val: str, stream_bytes: bytes, state_name: str) -> tuple[subprocess.CompletedProcess[bytes], dict]:
+            state_file = tmp_path / f"{state_name}.json"
+            bash_driver = tmp_path / f"run_{state_name}.sh"
+            bash_driver.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f"{bash_assign_block}\n"
+                f'exec "{sys.executable}" -c "$MINIO_RESTORE_PY"\n',
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "PYTHONPATH": f"{stub_dir}:{REPO_ROOT}",
+                "FAKE_S3_STATE_FILE": str(state_file),
+                "MINIO_ROOT_USER": "minio-admin",
+                "MINIO_ROOT_PASSWORD": "minio-secret",
+                "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+                "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+                "STORAGE_PROVIDER": "s3",
+                "STORAGE_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+                "STORAGE_BUCKET_NAME": "corp-r2-main",
+                "STORAGE_KEY_PREFIX": prefix_val,
+                "STORAGE_ACCESS_KEY_ID": "r2-ak",
+                "STORAGE_SECRET_ACCESS_KEY": "r2-sk",
+            }
+            proc = subprocess.run(
+                ["bash", str(bash_driver)],
+                input=stream_bytes,
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {"clients": [], "objects": {}}
+            return proc, state
+
+        # Case 1a: Out-of-prefix key rejected via real Bash before any S3 client creation or write
+        bad_stream = _build_stream(
+            [
+                ("chat-uploads", "chat-uploads/ws1/u1/doc.txt", b"chat-ok", "text/plain"),
+                ("corp-r2-main", "other-app/keep.txt", b"evil", "text/plain"),
+            ]
+        )
+        proc_bad, state_bad = _run_via_bash("prod", bad_stream, "bad_prod")
+        assert proc_bad.returncode == 1
+        err_bad = proc_bad.stderr.decode("utf-8", errors="replace")
+        assert "SyntaxError" not in err_bad
+        assert "outside target prefix 'prod/'" in err_bad
+        assert "other-app/keep.txt" in err_bad
+        assert state_bad["clients"] == []
+        assert state_bad["objects"] == {}
+
+        # Case 1b: Single-slash key rejected when target prefix is "prod//"
+        bad_dbl_stream = _build_stream(
+            [
+                ("corp-r2-main", "prod/blobs/u1/abc", b"wrong-prefix", "application/octet-stream"),
+            ]
+        )
+        proc_dbl_bad, state_dbl_bad = _run_via_bash("prod//", bad_dbl_stream, "bad_prod_dbl")
+        assert proc_dbl_bad.returncode == 1
+        err_dbl_bad = proc_dbl_bad.stderr.decode("utf-8", errors="replace")
+        assert "SyntaxError" not in err_dbl_bad
+        assert "outside target prefix 'prod//'" in err_dbl_bad
+        assert state_dbl_bad["clients"] == []
+
+        # Case 2: Prefix directory placeholder object ("prod/") accepted as in-prefix & restored cleanly
+        placeholder_stream = _build_stream(
+            [
+                ("chat-uploads", "chat-uploads/ws1/u1/doc.txt", b"chat-ok", "text/plain"),
+                ("corp-r2-main", "prod/", b"", "application/x-directory"),
+                ("corp-r2-main", "prod/blobs/u1/abc", b"blob-data", "application/octet-stream"),
+            ]
+        )
+        proc_ok, state_ok = _run_via_bash("prod", placeholder_stream, "ok_placeholder")
+        assert proc_ok.returncode == 0, (
+            f"placeholder restore failed: rc={proc_ok.returncode}, "
+            f"stderr={proc_ok.stderr.decode('utf-8', errors='replace')}"
+        )
+        assert sorted(state_ok["objects"]["corp-r2-main"].keys()) == ["prod/", "prod/blobs/u1/abc"]
+        assert state_ok["objects"]["corp-r2-main"]["prod/"]["hex"] == ""
+        assert bytes.fromhex(state_ok["objects"]["corp-r2-main"]["prod/blobs/u1/abc"]["hex"]) == b"blob-data"
