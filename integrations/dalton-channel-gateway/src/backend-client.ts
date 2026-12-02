@@ -1504,6 +1504,28 @@ export function isValidWeixinAccountsReconcileResponse(
   return true;
 }
 
+export interface UploadWorkspaceFileStreamParams {
+  userId: string;
+  workspaceId: string;
+  workspacePath: string;
+  filename: string;
+  platform: ChannelPlatform;
+  stream: ReadableStream<Uint8Array>;
+  mimeType: string;
+  contentLength?: number;
+  signal?: AbortSignal;
+  weixinContext?: WorkspaceUploadWeixinContext;
+}
+
+export interface UploadWorkspaceFileStreamResult {
+  workspace_id: string;
+  path: string;
+  size: number;
+  sha256: string;
+  filename?: string;
+  stored_in_blob?: boolean;
+}
+
 export interface BackendClient {
   // Gateway epoch fencing
   setGatewayEpoch?(epoch: number | null): void;
@@ -1699,6 +1721,10 @@ export interface BackendClient {
     signal?: AbortSignal,
     weixinContext?: WorkspaceUploadWeixinContext,
   ): Promise<void>;
+
+  uploadWorkspaceFileStream?(
+    params: UploadWorkspaceFileStreamParams,
+  ): Promise<UploadWorkspaceFileStreamResult>;
 
   downloadWorkspaceFile(
     userId: string,
@@ -3074,6 +3100,79 @@ export class HttpBackendClient implements BackendClient {
       }
       throw new Error(`uploadWorkspaceFile failed (${resp.status}): ${errText}`);
     }
+  }
+
+  async uploadWorkspaceFileStream(
+    params: UploadWorkspaceFileStreamParams,
+  ): Promise<UploadWorkspaceFileStreamResult> {
+    const url = new URL(
+      `${this.baseUrl}/api/v1/dalton/channels/internal/attachments/upload`,
+    );
+    url.searchParams.set("workspace_id", params.workspaceId);
+    url.searchParams.set("path", params.workspacePath);
+    url.searchParams.set("filename", params.filename);
+    url.searchParams.set("platform", params.platform);
+
+    const extraHeaders: Record<string, string> = {
+      "Content-Type": params.mimeType || "application/octet-stream",
+    };
+    if (
+      typeof params.contentLength === "number" &&
+      Number.isFinite(params.contentLength) &&
+      params.contentLength >= 0
+    ) {
+      extraHeaders["Content-Length"] = String(Math.floor(params.contentLength));
+    }
+    if (params.weixinContext) {
+      if (params.weixinContext.weixinAccountId?.trim()) {
+        extraHeaders["X-Weixin-Account-Id"] =
+          params.weixinContext.weixinAccountId.trim();
+      }
+      if (params.weixinContext.weixinBotId?.trim()) {
+        extraHeaders["X-Weixin-Bot-Id"] =
+          params.weixinContext.weixinBotId.trim();
+      }
+      if (
+        typeof params.weixinContext.weixinBotGeneration === "number" &&
+        Number.isInteger(params.weixinContext.weixinBotGeneration)
+      ) {
+        extraHeaders["X-Weixin-Bot-Generation"] = String(
+          params.weixinContext.weixinBotGeneration,
+        );
+      }
+    }
+
+    const requestInit: RequestInit & { duplex: "half" } = {
+      method: "PUT",
+      headers: this.headers(
+        params.userId,
+        extraHeaders,
+        Boolean(params.weixinContext),
+      ),
+      body: params.stream as unknown as BodyInit,
+      duplex: "half",
+      ...(params.signal ? { signal: params.signal } : {}),
+    };
+    const resp = await this.fetchImpl(url, requestInit);
+    if (!resp.ok) {
+      const errText = await resp.text();
+      const parsedErr = (() => {
+        try {
+          return errText ? JSON.parse(errText) : null;
+        } catch {
+          return { message: errText };
+        }
+      })();
+      if (params.weixinContext && resp.status === 409 && parsedErr) {
+        this.checkStaleGatewayEpoch(resp.status, parsedErr, url.pathname);
+      }
+      throw new BackendHttpError(
+        `uploadWorkspaceFileStream failed (${resp.status}): ${errText}`,
+        resp.status,
+        parsedErr,
+      );
+    }
+    return (await resp.json()) as UploadWorkspaceFileStreamResult;
   }
 
   async downloadWorkspaceFile(

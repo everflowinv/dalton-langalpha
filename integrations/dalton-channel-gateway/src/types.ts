@@ -87,10 +87,68 @@ export const ACTIVE_WAKEUP_STATES: ReadonlySet<string> = new Set([
 // Attachment & Text Limits (§1.2.1, §1.2.7, §1.3.1, `src/tools/messaging/tools.py:42`)
 // ---------------------------------------------------------------------------
 
-export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024; // 20 MB per file
+const ATTACHMENT_MIB = 1024 * 1024;
+
+export interface ChannelAttachmentLimits {
+  inboundFileBytes: number;
+  inboundTotalBytes: number;
+  outboundFileBytes: number;
+  outboundImageBytes: number;
+  outboundTotalBytes: number;
+  inboundFileLabel: string;
+  inboundTotalLabel: string;
+}
+
+export const CHANNEL_ATTACHMENT_LIMITS: Readonly<
+  Record<ChannelPlatform, ChannelAttachmentLimits>
+> = {
+  feishu: {
+    inboundFileBytes: 100 * ATTACHMENT_MIB,
+    inboundTotalBytes: 200 * ATTACHMENT_MIB,
+    outboundFileBytes: 30 * ATTACHMENT_MIB,
+    outboundImageBytes: 10 * ATTACHMENT_MIB,
+    outboundTotalBytes: 90 * ATTACHMENT_MIB,
+    inboundFileLabel: "100 MB",
+    inboundTotalLabel: "200 MB",
+  },
+  discord: {
+    inboundFileBytes: 100 * ATTACHMENT_MIB,
+    inboundTotalBytes: 200 * ATTACHMENT_MIB,
+    outboundFileBytes: 10 * ATTACHMENT_MIB,
+    outboundImageBytes: 10 * ATTACHMENT_MIB,
+    outboundTotalBytes: 30 * ATTACHMENT_MIB,
+    inboundFileLabel: "100 MiB",
+    inboundTotalLabel: "200 MiB",
+  },
+  weixin: {
+    inboundFileBytes: 20 * ATTACHMENT_MIB,
+    inboundTotalBytes: 50 * ATTACHMENT_MIB,
+    outboundFileBytes: 20 * ATTACHMENT_MIB,
+    outboundImageBytes: 10 * ATTACHMENT_MIB,
+    outboundTotalBytes: 50 * ATTACHMENT_MIB,
+    inboundFileLabel: "20 MiB",
+    inboundTotalLabel: "50 MiB",
+  },
+};
+
+export function getChannelAttachmentLimits(
+  platform: ChannelPlatform,
+): ChannelAttachmentLimits {
+  return CHANNEL_ATTACHMENT_LIMITS[platform];
+}
+
+export function formatAttachmentSizeLimit(bytes: number): string {
+  const mib = bytes / ATTACHMENT_MIB;
+  if (Number.isInteger(mib) && mib >= 1) {
+    return `${mib} MB`;
+  }
+  return `${Math.max(1, Math.round(mib * 10) / 10)} MB`;
+}
+
+export const MAX_ATTACHMENT_BYTES = 20 * ATTACHMENT_MIB; // Legacy 20 MB per-file default
 export const MAX_ATTACHMENT_COUNT = 10; // up to 10 files
-export const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50 MB total
-export const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB inline image_url limit
+export const MAX_TOTAL_ATTACHMENT_BYTES = 50 * ATTACHMENT_MIB; // Legacy 50 MB total default
+export const MAX_INLINE_IMAGE_BYTES = 5 * ATTACHMENT_MIB; // 5 MB inline image_url limit
 export const MAX_SEND_TEXT_CHARS = 32_000;
 export const MAX_AUTOMATION_FINAL_TEXT_CHARS = 20_000; // Matches `src/server/services/automation_delivery.py:74`
 
