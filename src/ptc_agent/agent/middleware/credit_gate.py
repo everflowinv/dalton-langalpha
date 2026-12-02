@@ -212,6 +212,8 @@ class CreditLease(_GateLoop):
     is_unattended_fallback: bool = False
     # DALTON-HOOK(budget-gate): when DALTON_BUDGET_GATE is off on an unattended turn, stay dormant until cash fallback activates
     dormant_until_cash_fallback: bool = False
+    # DALTON-HOOK(budget-gate): cash fallback model selected at turn admission (reused by subagents)
+    unattended_fallback_model: Optional[str] = None
     ceiling_credits: float = 0.0
     denial: Optional[dict] = None
     # The service's own version of this reservation, echoed back on release so
@@ -269,13 +271,19 @@ class CreditLease(_GateLoop):
                 self.port.release(self.recorded_as, self.run_ref, generation)
             )
 
+    # DALTON-HOOK(budget-gate): activate unattended cash fallback and record selected cash model on shared lease
     async def activate_unattended_fallback(
-        self, verdict: Optional[LeaseVerdict]
+        self,
+        verdict: Optional[LeaseVerdict],
+        *,
+        model_name: Optional[str] = None,
     ) -> None:
         """Activate unattended cash fallback on this shared lease (including dormant leases)."""
         async with self._lock:
             self.is_unattended_fallback = True
             self.dormant_until_cash_fallback = False
+            if model_name and not self.unattended_fallback_model:
+                self.unattended_fallback_model = model_name
             self._record(verdict)
             if self._members and not self._closed:
                 self._start_refresher()

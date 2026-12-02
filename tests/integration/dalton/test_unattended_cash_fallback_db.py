@@ -854,7 +854,8 @@ async def test_summary_uses_actual_usage_not_reserved_and_detects_subagent_only_
             exec_row={"automation_execution_id": exec_id, "delivery": {}},
         )
         assert notice is not None
-        assert "DeepSeek-V4.1-Flash" in notice
+        # Subagent-only fallback records no turn-level selected model; the notice names the class, not a guessed model.
+        assert "按量模型完成" in notice
         assert "$0.06" in notice
         assert "$1.00" not in notice
 

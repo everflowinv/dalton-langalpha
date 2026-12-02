@@ -786,6 +786,7 @@ async def astream_ptc_workflow(
                             str(_fb_exec_id), conn=conn
                         )
                     if _has_pending_ucash:
+                        # DALTON-HOOK(budget-gate): reserve cash budget for pre-selected model inside START txn
                         from fastapi import HTTPException as _HTTPException
 
                         from src.dalton.llm.unattended_cash_fallback import (
@@ -798,6 +799,8 @@ async def astream_ptc_workflow(
                             user_id=str(_pending_ucash.get("user_id") or user_id),
                             run_id=run_id,
                             model_pref=_pending_ucash.get("model_pref"),
+                            selected_model=_pending_ucash.get("model_name"),
+                            allow_byok=bool(_pending_ucash.get("allow_byok", True)),
                             conn=conn,
                         )
                         if admission.status == "budget_exhausted" and admission.verdict is not None:
@@ -813,6 +816,8 @@ async def astream_ptc_workflow(
                             )
                         _pending_ucash["verdict"] = admission.verdict
                         _pending_ucash["pending"] = False
+                        if admission.model_name:
+                            _pending_ucash["model_name"] = admission.model_name
                     # DALTON-HOOK(colleague-access): atomically stamp pending_outbound_confirm on workspace before START commits
                     if _is_cross_user_analyst and workspace_id:
                         from src.dalton.colleague_outbound_guard import (
@@ -986,9 +991,17 @@ async def astream_ptc_workflow(
             and _is_unattended_for_subagents
             and not _local_gate_enabled_fn()
         )
+        # DALTON-HOOK(budget-gate): propagate selected cash fallback model to credit gate and daily admin notice
+        _ucash_selected_model = (
+            (str(_ucash_dict.get("model_name") or "").strip() if _ucash_dict is not None else "")
+            or (str(_fb_meta.get("fallback_model") or "").strip() if isinstance(_fb_meta, dict) else "")
+            or (effective_model or "")
+        )
         _ucash_gate_kwargs: dict[str, Any] = {}
         if _is_ucash_turn:
             _ucash_gate_kwargs["is_unattended_fallback"] = True
+            if _ucash_selected_model:
+                _ucash_gate_kwargs["unattended_fallback_model"] = _ucash_selected_model
             if _ucash_dict is not None and _ucash_dict.get("verdict") is not None:
                 _ucash_gate_kwargs["initial_verdict"] = _ucash_dict.get("verdict")
         elif _dormant_ucash_gate:
@@ -1003,10 +1016,10 @@ async def astream_ptc_workflow(
             sender=user_id,
             **_ucash_gate_kwargs,
         )
+        # DALTON-HOOK(budget-gate): notify primary admin once per day with selected cash fallback model
         if _is_ucash_turn:
             from src.dalton.llm.unattended_cash_fallback import (
                 maybe_send_daily_admin_cash_fallback_notice,
-                resolve_unattended_cash_fallback_model,
             )
 
             _ucash_task_label = (
@@ -1017,7 +1030,7 @@ async def astream_ptc_workflow(
             asyncio.create_task(
                 maybe_send_daily_admin_cash_fallback_notice(
                     subject_id=identity.recorded_as,
-                    model_name=effective_model or resolve_unattended_cash_fallback_model(),
+                    model_name=_ucash_selected_model,
                     task_label=_ucash_task_label,
                     thread_id=thread_id,
                     run_id=run_id,
@@ -1711,6 +1724,12 @@ async def astream_ptc_workflow(
                 **(
                     {"channel_quota_fallback": _channel_quota_fallback}
                     if _channel_quota_fallback is not None
+                    else {}
+                ),
+                # DALTON-HOOK(budget-gate): pass credit_gate to finalization so subagent-activated cash fallback model is persisted on the run
+                **(
+                    {"credit_gate": credit_gate}
+                    if credit_gate is not None
                     else {}
                 ),
             },
