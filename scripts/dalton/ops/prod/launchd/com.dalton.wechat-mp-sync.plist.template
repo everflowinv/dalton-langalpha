@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent template for daily WeChat Official Account incremental sync
+  (14:00 US Eastern / 03:00 Asia/Shanghai).
+  Install to ~/Library/LaunchAgents/com.dalton.wechat-mp-sync.plist:
+    1. Replace __PYTHON_BIN__, __REPO__, __HOME__, and __LOG_DIR__ with host paths.
+    2. Load with: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dalton.wechat-mp-sync.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.dalton.wechat-mp-sync</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON_BIN__</string>
+        <string>__REPO__/scripts/dalton/ops/prod/run_wechat_mp_sync.py</string>
+        <string>--json</string>
+        <string>sync</string>
+        <string>--drain-images</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__REPO__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>DALTON_RESEARCH_HOST_ENV_FILE</key>
+        <string>__HOME__/.config/dalton/research-host.env</string>
+        <key>DALTON_CHANNEL_GATEWAY_ENV_FILE</key>
+        <string>__HOME__/.config/dalton/channel-gateway.env</string>
+        <key>DALTON_WECHAT_MP_ACCOUNTS_FILE</key>
+        <string>__HOME__/.config/dalton/wechat-mp-accounts.json</string>
+        <key>DALTON_EXTRA_PLUGINS_DIR</key>
+        <string>__REPO__/scripts/dalton/research_runtime/extra_plugins</string>
+    </dict>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>14</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/dalton-wechat-mp-sync.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/dalton-wechat-mp-sync.err.log</string>
+</dict>
+</plist>

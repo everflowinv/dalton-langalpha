@@ -801,6 +801,11 @@ def _serialize_extra_plugin_specs_for_fingerprint(specs: Iterable[Any]) -> str:
                     if dm is not None
                     else None
                 ),
+                **(
+                    {"image_source": True, "image_source_id": str(getattr(spec, "image_source_id", "") or "")}
+                    if rc is None and getattr(spec, "image_source", False) and getattr(spec, "image_source_id", "")
+                    else {}
+                ),
             }
         )
     return json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -1942,11 +1947,20 @@ def extra_image_source_ids(
     environ: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
     """Return image source IDs declared by enabled extra plugins with ``image_source: true``."""
+    reserved = (
+        BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES
+        | BATCH4_HOST_CONNECTOR_ROUTES
+        | frozenset(BRIDGE_ROUTE_CAPABILITY_MAP.keys())
+    )
     ids: set[str] = set()
     for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ):
         rc = spec.research_connector
         if rc is not None and rc.image_source and rc.route_id:
             ids.add(rc.route_id)
+        elif getattr(spec, "image_source", False):
+            src_id = str(getattr(spec, "image_source_id", "") or "").strip().lower()
+            if src_id and src_id not in reserved:
+                ids.add(src_id)
     return frozenset(ids)
 
 

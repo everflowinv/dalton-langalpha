@@ -122,7 +122,7 @@ export const meta = {
 const MAX_IN_RUN_REVISE_ROUNDS = 2
 const MAX_REVIEW_ROUNDS = 3
 const REVIEW_ROUND1_RULE =
-  '首轮审稿请一次列全所有 must_fix；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
+  '首轮审稿请一次列全所有 must_fix（必改项）；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
 const REVIEW_FOLLOWUP_RULE =
   '本轮复审只核对上一轮 must_fix 是否全部解决，并仅对新改动处提出新问题（不对未改动旧段落重新发散新增 must_fix）。'
 
@@ -527,6 +527,7 @@ const VERDICT = {
     verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
     summary: { type: 'string', minLength: 1 },
     must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
+    nice_to_have: { type: 'array', items: { type: 'string' } },
     // items 元素的键（check/result/reason/lines）由 dalton-reviewer 的提示词契约约束，
     // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
     items: { type: 'array', items: { type: 'object' } },
@@ -809,9 +810,9 @@ const loop = await runReviewLoop({
   onEnterLoop: () => phase('修订'),
   runRevision: async (r, lastRev, sha) => {
     const res = await agent(
-      `先核对 ${W}/drafts/${D}-bullbear.md 的 sha256 是否仍为 ${sha || '当前记录值'}（不一致说明审稿后被改动，先标注再修订）。然后按审稿意见做第 ${r} 轮修订 ${W}/drafts/${D}-bullbear.md：P0 全改，P1 能改就改，不新增未核实数字；修完再跑 python ${S}/scripts/bb_check.py ${W}/drafts/${D}-bullbear.md 确认 0 WARN。审稿意见如下：\n${JSON.stringify(
+      `先核对 ${W}/drafts/${D}-bullbear.md 的 sha256 是否仍为 ${sha || '当前记录值'}（不一致说明审稿后被改动，先标注再修订）。然后按审稿意见做第 ${r} 轮修订 ${W}/drafts/${D}-bullbear.md：\`must_fix\`（必改项）全改，\`nice_to_have\`（可选改进项）能改就改，不新增未核实数字；修完再跑 python ${S}/scripts/bb_check.py ${W}/drafts/${D}-bullbear.md 确认 0 WARN。审稿意见如下：\n${JSON.stringify(
         lastRev
-      )}\n返回改动清单与剩余 P1。`,
+      )}\n返回改动清单与剩余 \`nice_to_have\`。`,
       { agentType: 'general-purpose', label: `${T} 修订 ${r}`, phase: '修订', schema: FIXED_SCHEMA }
     )
     const fixedSha = res === null ? null : shaOf(res)
@@ -7992,7 +7993,7 @@ async function reviseModelForReport(ctx) {
 const MAX_IN_RUN_REVISE_ROUNDS = 2
 const MAX_REVIEW_ROUNDS = 3
 const REVIEW_ROUND1_RULE =
-  '首轮审稿请一次列全所有 must_fix；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
+  '首轮审稿请一次列全所有 must_fix（必改项）；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
 const REVIEW_FOLLOWUP_RULE =
   '本轮复审只核对上一轮 must_fix 是否全部解决，并仅对新改动处提出新问题（不对未改动旧段落重新发散新增 must_fix）。'
 
@@ -8368,6 +8369,7 @@ const VERDICT = {
     verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
     summary: { type: 'string', minLength: 1 },
     must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
+    nice_to_have: { type: 'array', items: { type: 'string' } },
     // items 元素的键（check/result/reason/lines）由 dalton-reviewer 的提示词契约约束，
     // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
     items: { type: 'array', items: { type: 'object' } },
@@ -12381,7 +12383,7 @@ async function reviseModelForReport(ctx) {
 const MAX_IN_RUN_REVISE_ROUNDS = 2
 const MAX_REVIEW_ROUNDS = 3
 const REVIEW_ROUND1_RULE =
-  '首轮审稿请一次列全所有 must_fix；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
+  '首轮审稿请一次列全所有 must_fix（必改项）；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
 const REVIEW_FOLLOWUP_RULE =
   '本轮复审只核对上一轮 must_fix 是否全部解决，并仅对新改动处提出新问题（不对未改动旧段落重新发散新增 must_fix）。'
 
@@ -12763,6 +12765,7 @@ const VERDICT = {
     verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
     summary: { type: 'string', minLength: 1 },
     must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
+    nice_to_have: { type: 'array', items: { type: 'string' } },
     // items 元素的键（check/result/reason/lines）由 dalton-reviewer 的提示词契约约束，
     // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
     items: { type: 'array', items: { type: 'object' } },
@@ -13271,7 +13274,7 @@ const runRevision = async (rounds, finalReview, currentMemoSha) => {
       currentMemoSha || '当前记录值'
     }）一致；按审稿意见${reportsClause}做第 ${rounds} 轮备忘录修订（当前最终模型为 ${modelPath}${
       modelSha ? `，sha256：${modelSha}` : ''
-    }，已由共享改模入口完成检查与元数据同步，此处不再改写 .xlsx，仅核对备忘录全部 model: 引用与数字已与 ${modelPath} 一致并更新 ${memoModelMeta}）。P0 全改，修订后通读全文，同一缺口、同一限定、同一改判条件只保留最合适的一处；跑 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 到 0 FAIL。审稿意见：\n${JSON.stringify(
+    }，已由共享改模入口完成检查与元数据同步，此处不再改写 .xlsx，仅核对备忘录全部 model: 引用与数字已与 ${modelPath} 一致并更新 ${memoModelMeta}）。\`must_fix\`（必改项）全改，修订后通读全文，同一缺口、同一限定、同一改判条件只保留最合适的一处；跑 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 到 0 FAIL。审稿意见：\n${JSON.stringify(
       finalReview
     )}`,
     { agentType: 'general-purpose', label: `修订 ${rounds}`, phase: '修订', schema: DRAFT_OUT }
@@ -13615,7 +13618,7 @@ export const meta = {
 const MAX_IN_RUN_REVISE_ROUNDS = 2
 const MAX_REVIEW_ROUNDS = 3
 const REVIEW_ROUND1_RULE =
-  '首轮审稿请一次列全所有 must_fix；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
+  '首轮审稿请一次列全所有 must_fix（必改项）；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
 const REVIEW_FOLLOWUP_RULE =
   '本轮复审只核对上一轮 must_fix 是否全部解决，并仅对新改动处提出新问题（不对未改动旧段落重新发散新增 must_fix）。'
 
@@ -13994,6 +13997,7 @@ const VERDICT = {
     verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
     summary: { type: 'string', minLength: 1 },
     must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
+    nice_to_have: { type: 'array', items: { type: 'string' } },
     // items 元素的键（check/result/reason/lines）由 dalton-reviewer 的提示词契约约束，
     // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
     items: { type: 'array', items: { type: 'object' } },
@@ -14871,7 +14875,7 @@ export const meta = {
 const MAX_IN_RUN_REVISE_ROUNDS = 2
 const MAX_REVIEW_ROUNDS = 3
 const REVIEW_ROUND1_RULE =
-  '首轮审稿请一次列全所有 must_fix；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
+  '首轮审稿请一次列全所有 must_fix（必改项）；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
 const REVIEW_FOLLOWUP_RULE =
   '本轮复审只核对上一轮 must_fix 是否全部解决，并仅对新改动处提出新问题（不对未改动旧段落重新发散新增 must_fix）。'
 
@@ -15269,6 +15273,7 @@ const VERDICT = {
     verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
     summary: { type: 'string', minLength: 1 },
     must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
+    nice_to_have: { type: 'array', items: { type: 'string' } },
     // items 元素的键（check/result/reason/lines）由 dalton-reviewer 的提示词契约约束，
     // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
     items: { type: 'array', items: { type: 'object' } },
@@ -15584,7 +15589,7 @@ if (cross && Array.isArray(cross.gaps) && cross.gaps.length > 0) {
 phase('写作与数字核验')
 const draftPath = `${W}/drafts/${dateTag}-topic-${topicSlug}.md`
 const draft = await agent(
-  `${base} 阶段 4 写作：按 ${S}/templates/topic.md 综合 ${R}/ 下全部材料写专题报告到 ${draftPath}（含逐条置信度标签、“对覆盖公司的含义”表、情景推演、信息缺口与局限、数字核验表占位、Sources）${
+  `${base} 阶段 4 写作：按 ${S}/templates/topic.md 综合 ${R}/ 下全部材料写专题报告到 ${draftPath}（含逐条置信度标签、“对覆盖公司的含义”表、情景推演、信息缺口与局限、数字核验表占位、## 引用）${
     missingClusters.length ? `。缺失簇：${missingClusters.join('、')}，对应内容在“信息缺口与局限”写明缺什么与已尝试路径` : ''
   }。跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 到通过，返回成稿路径与 sha256。`,
   { agentType: 'general-purpose', label: '专题写作', phase: '写作与数字核验', schema: DRAFT_OUT }
@@ -15660,7 +15665,7 @@ const loop = await runReviewLoop({
     agent(
       `审阅 ${draftPath}（被审草稿 sha256：${
         sha || '未知'
-      }）及 ${R}/number-audit.md、${R}/cross-check.md（只读不改文件）。检查：无据断言、逻辑漏洞、盲点、来源偏差、矛盾是否保留原话、低置信度占比是否异常（<15% 提示注水）、对覆盖公司的驱动变量传导是否具体。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；verdict ∈ pass/revise/block，pass=可发布、block=不得发布；items 逐项覆盖 1–9 项检查）。`,
+      }）及 ${R}/number-audit.md、${R}/cross-check.md（只读不改文件）。检查：无据断言、逻辑漏洞、盲点、来源偏差、矛盾是否保留原话、低置信度占比是否异常（<15% 提示注水）、对覆盖公司的驱动变量传导是否具体。${REVIEW_ROUND1_RULE}按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；verdict ∈ pass/revise/block〔pass=审稿通过；revise=需修订；block=不得发布〕；items 逐项覆盖 1–9 项检查）。`,
       { agentType: 'dalton-reviewer', label: '独立审稿', phase: '独立审稿与修订', schema: VERDICT, reviewDraft: draftPath }
     ),
   onInitialBlock: (rev) => ({
@@ -15677,7 +15682,7 @@ const loop = await runReviewLoop({
     const res = await agent(
       `${base} 阶段 7 修订（第 ${r} 轮）：先核对 ${draftPath} 的 sha256 是否与审稿前（${
         sha || '当前记录值'
-      }）一致；把 ${R}/number-audit.md 的核验表并入报告（FAIL 项修成正值并标【更正】），按审稿意见修复全部 P0，跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 到通过。审稿意见：\n${JSON.stringify(
+      }）一致；把 ${R}/number-audit.md 的核验表并入报告（FAIL 项修成正值并标【更正】），按审稿意见修复全部 \`must_fix\`（必改项），跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 到通过。审稿意见：\n${JSON.stringify(
         lastRev
       )}`,
       { agentType: 'general-purpose', label: `修订 ${r}`, phase: '独立审稿与修订', schema: DRAFT_OUT }

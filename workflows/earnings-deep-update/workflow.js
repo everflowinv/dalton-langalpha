@@ -31,6 +31,7 @@ const VERDICT = {
     verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
     summary: { type: 'string', minLength: 1 },
     must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
+    nice_to_have: { type: 'array', items: { type: 'string' } },
     // items 元素的键（check/result/reason/lines）由 dalton-reviewer 的提示词契约约束，
     // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
     items: { type: 'array', items: { type: 'object' } },

@@ -942,11 +942,18 @@ async def _backend_read_bytes(backend: Any, rel_path: str) -> bytes | None:
         ws_dir = getattr(backend, "workspace_dir", None)
         if isinstance(ws_dir, (str, Path)) and str(ws_dir).strip():
             local_p = Path(ws_dir) / norm
-            if local_p.is_file():
+
+            def _read_local_bytes(path: Path) -> bytes | None:
+                if not path.is_file():
+                    return None
                 try:
-                    return local_p.read_bytes()
+                    return path.read_bytes()
                 except OSError:
-                    pass
+                    return None
+
+            raw_local = await asyncio.to_thread(_read_local_bytes, local_p)
+            if raw_local is not None:
+                return raw_local
     return None
 
 

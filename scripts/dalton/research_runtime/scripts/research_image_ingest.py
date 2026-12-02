@@ -12,11 +12,44 @@ import socket
 import ssl
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 
 from research_images import MAX_BYTES,atomic_json,sha,now
+
+
+_MCP_TRANSPORT_ERRORS=(http.client.HTTPException,urllib.error.URLError,TimeoutError,OSError)
+_MCP_HTTP_AUTH_RE=re.compile(
+    r'(?:(?:http|status(?:[_\s-]?code)?|e_upstream_http)[_\s:=/-]*(?:401|403)\b|\b(?:401|403)\s+(?:unauthorized|forbidden)\b)',
+    re.IGNORECASE,
+)
+
+
+class MCPUpstreamError(RuntimeError):
+    """Raised when local AlphaEngine MCP returns HTTP 401/403, auth failure, or transport error."""
+    def __init__(self,code):
+        super().__init__(code)
+        self.code=code
+
+
+def _classify_mcp_tool_error(text):
+    raw=str(text or '').strip()
+    low=raw.lower()
+    if 'E_MODULE_PAGE_REQUIRED' in raw or 'no_module_page' in low:
+        return 'E_MODULE_PAGE_REQUIRED'
+    if (
+        'E_AUTH_REQUIRED' in raw
+        or raw in ('401','403')
+        or bool(_MCP_HTTP_AUTH_RE.search(raw))
+        or any(k in low for k in ('token_expired','login_required','not_logged_in','unauthorized','cookie expired'))
+        or any(k in raw for k in ('登录失效','请先登录','未登录','会话已过期','cookie已过期'))
+    ):
+        return 'E_AUTH_REQUIRED'
+    if 'E_MCP_UNREACHABLE' in raw:
+        return 'E_MCP_UNREACHABLE'
+    return None
 
 
 class Images(HTMLParser):
@@ -108,9 +141,20 @@ def download_image(url):
 
 def mcp(name,args):
     req=urllib.request.Request('http://127.0.0.1:8950/mcp',data=json.dumps({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':name,'arguments':args}}).encode(),headers={'Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=35) as res:d=json.load(res)
+    try:
+        with urllib.request.urlopen(req,timeout=35) as res:d=json.load(res)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401,403):raise MCPUpstreamError('E_AUTH_REQUIRED') from exc
+        raise MCPUpstreamError('E_MCP_UNREACHABLE') from exc
+    except _MCP_TRANSPORT_ERRORS as exc:
+        raise MCPUpstreamError('E_MCP_UNREACHABLE') from exc
     r=d.get('result',{})
-    if r.get('isError') or 'error' in d:raise RuntimeError('alphaengine_source_unavailable')
+    if r.get('isError') or 'error' in d:
+        content=r.get('content') or []
+        text=content[0].get('text','') if content and isinstance(content[0],dict) else ''
+        code=_classify_mcp_tool_error(text)
+        if code:raise MCPUpstreamError(code)
+        raise RuntimeError('alphaengine_source_unavailable')
     return r.get('structuredContent') or json.loads(r['content'][0]['text'])
 
 
@@ -384,15 +428,16 @@ def _is_feishu_queue_job(job):
     return False
 
 
-def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=None,legacy_gmail_only=False):
+def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=None,legacy_gmail_only=False,max_jobs=None):
     if not 1<=seconds<=600 or not 1<=max_images<=500:raise ValueError('invalid_worker_limits')
+    if max_jobs is not None and not 1<=max_jobs<=500:raise ValueError('invalid_worker_limits')
     import fcntl
     store.home.mkdir(parents=True,exist_ok=True,mode=0o700)
     lock=(store.home/'worker.lock').open('w')
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:
         lock.close();return {'ok':True,'status':'pending','reason':'另一个图片 worker 正在处理，队列保留'}
-    deadline=time.monotonic()+seconds;processed=0;indexed=0;skipped=0;errors=0;paused=0;jobs=[]
+    deadline=time.monotonic()+seconds;processed=0;indexed=0;skipped=0;errors=0;paused=0;jobs=[];upstream_error=None
     try:
         # New mail arrivals precede historical EML backfill, so history cannot
         # hold up the image evidence needed for the next market digest.
@@ -409,7 +454,7 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
             queue_entries.sort(key=lambda pair:(pair[1] not in ('feishu','gmail'),pair[0].stat().st_mtime))
         files=[pair[0] for pair in queue_entries]
         for file in files:
-            if time.monotonic()>=deadline or processed>=max_images:break
+            if time.monotonic()>=deadline or processed>=max_images or (max_jobs is not None and len(jobs)>=max_jobs):break
             job=json.loads(file.read_text())
             if legacy_gmail_only and _is_feishu_queue_job(job):continue
             if (source and source!=job['source']) or job['status']=='complete':continue
@@ -447,6 +492,16 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
                 # A size/time cap or channel pause is not a failed attempt; preserve retry budget (§7.4).
                 if had_channel_pause or any(i['locator'] not in job['results'] for i in job.get('items',[])):
                     job['attempts']=max(0,job['attempts']-1)
+            except MCPUpstreamError as exc:
+                # Preserve retry budget on MCP auth/transport failures and stop remaining jobs.
+                job['attempts']=max(0,job['attempts']-1)
+                job['status']='pending'
+                job['error']=exc.code
+                errors+=1
+                upstream_error=exc.code
+                job['updated_at']=now();atomic_json(file,job)
+                jobs.append({'source':job['source'],'doc_key':job['doc_key'],'status':job['status'],'error':exc.code})
+                break
             except Exception as exc:job['status']='pending';job['error']=type(exc).__name__;errors+=1
             job['updated_at']=now();atomic_json(file,job)
             jobs.append({'source':job['source'],'doc_key':job['doc_key'],'status':job['status']})
@@ -456,8 +511,10 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
             if legacy_gmail_only and _is_feishu_queue_job(j):continue
             if (not source or j['source']==source) and j['status']!='complete':
                 remaining.append(j['key'])
-        out={'ok':True,'status':'partial' if remaining else 'ok','indexed':indexed,'skipped':skipped,
+        out={'ok':upstream_error is None,'status':'partial' if remaining else 'ok','indexed':indexed,'skipped':skipped,
              'errors':errors,'pending_jobs':len(remaining),'jobs':jobs,'ocr_calls':0}
+        if upstream_error is not None:
+            out['error']=upstream_error
         if not legacy_gmail_only and (proxy_ctx is not None or paused > 0):
             out['paused']=paused
         return out

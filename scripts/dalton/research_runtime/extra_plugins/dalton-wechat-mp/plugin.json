@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-wechat-mp",
+  "version": "0.1.0",
+  "description": "WeChat Official Account research archive sync plugin (commercial).",
+  "author": { "name": "Dalton" },
+  "license": "Proprietary",
+  "extensions": {
+    "ai.dalton": {
+      "enabled_env": "DALTON_PLUGIN_WECHAT_MP_ENABLED",
+      "everflow_default": true,
+      "image_source": true,
+      "image_source_id": "wechat-mp"
+    }
+  }
+}
