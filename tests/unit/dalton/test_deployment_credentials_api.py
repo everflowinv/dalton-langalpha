@@ -4386,3 +4386,752 @@ class TestBatch3Step3aDeploymentCredentials:
                 "bot_token": "",
                 "application_id": "",
             }
+
+
+class TestBatch4Step4cDeploymentCredentials:
+    """Step 4c contract tests: DEFAULT_MAX_BATCH=3 gate, 40 B6 fields + 4 compat aliases,
+    secret isolation sets, profile scoping (5 Whisper items CORE-only, transcription cap both),
+    store.py validation (egress policy, embedding, Whisper isolation, transcription prereqs),
+    and probes.py (llm_provider, embedding, whisper_asr) with zero secret echo/logging."""
+
+    def _patch_probe_client(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        method: str = "get",
+        response: Any = None,
+        side_effect: Any = None,
+    ) -> Any:
+        import httpx
+
+        mock_client = create_autospec(httpx.AsyncClient, instance=True)
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = False
+        target_fn = getattr(mock_client, method)
+        if side_effect is not None:
+            target_fn.side_effect = side_effect
+        else:
+            target_fn.return_value = response
+        monkeypatch.setattr(
+            dc_probes,
+            "create_probe_http_client",
+            create_autospec(_ORIG_CREATE_PROBE_HTTP_CLIENT, return_value=mock_client),
+        )
+        return mock_client
+
+    def _patch_public_dns(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import ipaddress
+        import socket
+
+        def _fake_getaddrinfo(host: str, port: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+            cleaned = str(host).strip("[]")
+            try:
+                ip = str(ipaddress.ip_address(cleaned))
+            except ValueError:
+                ip = "93.184.216.34"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, int(port or 443)))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+    def test_default_max_batch_stays_3_gates_batch4_and_expands_secret_isolation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.dalton import settings as dalton_settings
+
+        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        assert len(dc_catalog.BATCH4_FIELD_SPECS) == 40
+        assert len(dc_catalog.BATCH4_LLM_SECRET_ENV_NAMES) == 22
+
+        # All 25 Batch 4 backend secrets are in both DEPLOYMENT_SECRET_ENV_NAMES
+        # and SERVER_ONLY_CREDENTIAL_ENV_NAMES, while FMP_API_KEY remains excluded.
+        expected_b4_secrets = (
+            *dc_catalog.BATCH4_LLM_SECRET_ENV_NAMES,
+            "DALTON_EMBEDDING_API_KEY",
+            "DALTON_WHISPER_API_KEY",
+            "GOOGLE_API_KEY",
+        )
+        for name in expected_b4_secrets:
+            assert name in dc_catalog.DEPLOYMENT_SECRET_ENV_NAMES, name
+            assert name in dalton_settings.SERVER_ONLY_CREDENTIAL_ENV_NAMES, name
+            assert dalton_settings.is_server_only_credential_env_name(name), name
+        assert "FMP_API_KEY" not in dc_catalog.DEPLOYMENT_SECRET_ENV_NAMES
+        assert "FMP_API_KEY" not in dalton_settings.SERVER_ONLY_CREDENTIAL_ENV_NAMES
+
+        # While DEFAULT_MAX_BATCH == 3, GET / PUT / POST /test hide and reject Batch 4.
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        key_specs.cache_clear()
+        fake_db = _FakeEncryptedStore(revision=0)
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        g = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g.status_code == 200
+        names = {f["name"] for f in g.json()["fields"]}
+        b4_names = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS}
+        assert names.isdisjoint(b4_names)
+
+        put_res = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"OPENAI_API_KEY": "sk-gated-secret-0001"},
+            },
+        )
+        assert put_res.status_code == 422
+        assert put_res.json()["errors"] == [
+            {"setting_name": "_unknown", "reason": "unknown_setting"}
+        ]
+        assert "sk-gated-secret-0001" not in put_res.text
+
+        for target in ("openai_llm", "embedding", "whisper_asr"):
+            probe_res = client.post(
+                f"{ENDPOINT}/test",
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"target": target},
+            )
+            assert probe_res.status_code == 422
+            assert probe_res.json()["errors"] == [
+                {"setting_name": "_unknown", "reason": "unknown_setting"}
+            ]
+
+    def test_batch4_profile_visibility_and_four_env_lock_aliases(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
+        key_specs.cache_clear()
+        fake_db = _FakeEncryptedStore(revision=0)
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        whisper_keys = {
+            "DALTON_WHISPER_API_BASE_URL",
+            "DALTON_WHISPER_API_KEY",
+            "DALTON_WHISPER_MODEL",
+            "DALTON_WHISPER_RESPONSE_FORMAT",
+            "DALTON_WHISPER_ALLOW_NO_AUTH",
+        }
+        all_b4_keys = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS}
+
+        # Everflow exposes 35 Batch 4 fields (including DALTON_CAP_TRANSCRIPTION), hides 5 Whisper keys.
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        g_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_ef.status_code == 200
+        ef_fields = {f["name"]: f for f in g_ef.json()["fields"] if f["batch"] == 4}
+        assert set(ef_fields.keys()) == all_b4_keys - whisper_keys
+        assert "DALTON_CAP_TRANSCRIPTION" in ef_fields
+        assert ef_fields.keys().isdisjoint(whisper_keys)
+
+        # Everflow rejects Whisper write and probe.
+        r_ef_put = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"expected_revision": 0, "values": {"DALTON_WHISPER_MODEL": "whisper-1"}},
+        )
+        assert r_ef_put.status_code == 422
+        r_ef_probe = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "whisper_asr"},
+        )
+        assert r_ef_probe.status_code == 422
+
+        # Core exposes all 40 Batch 4 fields with transcription_hint on the 5 Whisper fields.
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setattr(
+            setup_env,
+            "_at_start",
+            {
+                "ANTHROPIC_API_URL": "https://anthropic-proxy.example.com",
+                "OPENAI_API_BASE": "https://openai-proxy.example.com/v1",
+                "GOOGLE_API_KEY": "google-legacy-key-0001",
+                "DALTON_TRANSCRIPTION_ENABLED": "true",
+            },
+        )
+        g_core = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_core.status_code == 200
+        core_fields = {f["name"]: f for f in g_core.json()["fields"] if f["batch"] == 4}
+        assert set(core_fields.keys()) == all_b4_keys
+        for wk in whisper_keys:
+            assert core_fields[wk]["requires_restart"] == "transcription_hint"
+
+        # All 4 compatibility env-lock aliases lock their corresponding groups/fields as env readonly.
+        assert core_fields["ANTHROPIC_API_KEY"]["source"] == "env"
+        assert core_fields["ANTHROPIC_API_KEY"]["readonly"] is True
+        assert core_fields["ANTHROPIC_API_KEY"]["locked_by_env_key"] == "ANTHROPIC_API_URL"
+        assert core_fields["OPENAI_API_KEY"]["source"] == "env"
+        assert core_fields["OPENAI_API_KEY"]["locked_by_env_key"] == "OPENAI_API_BASE"
+        assert core_fields["GEMINI_API_KEY"]["source"] == "env"
+        assert core_fields["GEMINI_API_KEY"]["locked_by_env_key"] == "GOOGLE_API_KEY"
+        assert core_fields["DALTON_CAP_TRANSCRIPTION"]["source"] == "env"
+        assert core_fields["DALTON_CAP_TRANSCRIPTION"]["readonly"] is True
+        assert (
+            core_fields["DALTON_CAP_TRANSCRIPTION"]["locked_by_env_key"]
+            == "DALTON_TRANSCRIPTION_ENABLED"
+        )
+
+        # Attempting PUT on any alias-locked field returns 409 env_locked.
+        for key, val in (
+            ("ANTHROPIC_API_KEY", "sk-ant-new-0001"),
+            ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            ("GEMINI_API_KEY", "AIza-new-0001"),
+            ("DALTON_CAP_TRANSCRIPTION", "false"),
+        ):
+            r_lock = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"expected_revision": 0, "values": {key: val}},
+            )
+            assert r_lock.status_code == 409
+            assert r_lock.json()["code"] == "env_locked"
+            assert r_lock.json()["setting_name"] == key
+
+    def test_batch4_store_validation_egress_embedding_whisper_and_transcription_prereqs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._patch_public_dns(monkeypatch)
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
+        monkeypatch.delenv("DALTON_TRANSCRIPTION_TOKEN", raising=False)
+        monkeypatch.delenv("DALTON_ASR_STORAGE_ENDPOINT_URL", raising=False)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        key_specs.cache_clear()
+        fake_db = _FakeEncryptedStore(
+            revision=0,
+            rows={"OPENAI_API_KEY": "sk-saved-openai-not-real-0001"},
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # 1. Invalid URL formats (userinfo, query string) rejected with 422 and zero echo.
+        r_bad_url = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "OPENAI_BASE_URL": "https://user:pass@proxy.example.com/v1",
+                    "ANTHROPIC_BASE_URL": "https://proxy.example.com/v1?secret=1",
+                },
+            },
+        )
+        assert r_bad_url.status_code == 422
+        errs = {e["setting_name"]: e["reason"] for e in r_bad_url.json()["errors"]}
+        assert errs == {
+            "OPENAI_BASE_URL": "url_contains_userinfo",
+            "ANTHROPIC_BASE_URL": "invalid_base_url",
+        }
+        assert "user:pass" not in r_bad_url.text
+        assert "secret=1" not in r_bad_url.text
+
+        # 2. Core local auth blocks private/metadata custom base URLs via egress_policy.
+        r_egress = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "OPENAI_BASE_URL": "http://127.0.0.1:8080/v1",
+                    "DALTON_EMBEDDING_BASE_URL": "http://169.254.169.254/v1",
+                },
+            },
+        )
+        assert r_egress.status_code == 422
+        egress_errs = {e["setting_name"]: e["reason"] for e in r_egress.json()["errors"]}
+        assert egress_errs == {
+            "OPENAI_BASE_URL": "egress_blocked",
+            "DALTON_EMBEDDING_BASE_URL": "egress_blocked",
+        }
+
+        # 3. Embedding range/provider/task_type checks.
+        r_emb_bad = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "DALTON_EMBEDDING_PROVIDER": "cohere",
+                    "DALTON_EMBEDDING_DIMENSIONS": "4001",
+                    "DALTON_EMBED_MAX_CONCURRENCY": "17",
+                },
+            },
+        )
+        assert r_emb_bad.status_code == 422
+        emb_errs = {e["setting_name"]: e["reason"] for e in r_emb_bad.json()["errors"]}
+        assert emb_errs == {
+            "DALTON_EMBEDDING_PROVIDER": "invalid_embedding_provider",
+            "DALTON_EMBEDDING_DIMENSIONS": "invalid_number_range",
+            "DALTON_EMBED_MAX_CONCURRENCY": "invalid_number_range",
+        }
+
+        r_gem_tt = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "DALTON_EMBEDDING_PROVIDER": "gemini",
+                    "DALTON_EMBEDDING_TASK_TYPE_DOC": "BOGUS_TASK",
+                },
+            },
+        )
+        assert r_gem_tt.status_code == 422
+        assert r_gem_tt.json()["errors"] == [
+            {
+                "setting_name": "DALTON_EMBEDDING_TASK_TYPE_DOC",
+                "reason": "invalid_embedding_task_type",
+            }
+        ]
+
+        # 4. Whisper isolation: allow_no_auth requires base_url; custom base_url requires dedicated key.
+        r_wh_no_url = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"DALTON_WHISPER_ALLOW_NO_AUTH": "true"},
+            },
+        )
+        assert r_wh_no_url.status_code == 422
+        assert r_wh_no_url.json()["errors"] == [
+            {
+                "setting_name": "DALTON_WHISPER_API_BASE_URL",
+                "reason": "whisper_base_url_required_for_no_auth",
+            }
+        ]
+
+        r_wh_custom_no_key = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"DALTON_WHISPER_API_BASE_URL": "https://whisper.example.com/v1"},
+            },
+        )
+        assert r_wh_custom_no_key.status_code == 422
+        assert r_wh_custom_no_key.json()["errors"] == [
+            {
+                "setting_name": "DALTON_WHISPER_API_KEY",
+                "reason": "whisper_api_key_required_for_custom_endpoint",
+            }
+        ]
+
+        # 5. Enabling DALTON_CAP_TRANSCRIPTION requires storage + DALTON_TRANSCRIPTION_TOKEN.
+        r_tr_missing = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"DALTON_CAP_TRANSCRIPTION": "true"},
+            },
+        )
+        assert r_tr_missing.status_code == 422
+        assert r_tr_missing.json()["errors"] == [
+            {
+                "setting_name": "DALTON_CAP_TRANSCRIPTION",
+                "reason": "transcription_prerequisites_missing",
+            }
+        ]
+
+        # 6. Once operator allowlist + transcription prereqs are set, valid Batch 4 save succeeds.
+        monkeypatch.setenv("DALTON_OPERATOR_LLM_ENDPOINTS", "http://127.0.0.1:8080/v1")
+        monkeypatch.setenv("DALTON_TRANSCRIPTION_TOKEN", "tr-tok-0001")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://minio:9000")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "asr")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "minio")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_SECRET_ACCESS_KEY", "minio-secret")
+
+        r_ok = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "OPENAI_BASE_URL": "http://127.0.0.1:8080/v1/",
+                    "DEEPSEEK_API_KEY": "sk-ds-secret-not-real-0001",
+                    "DALTON_EMBEDDING_PROVIDER": "openai",
+                    "DALTON_EMBEDDING_DIMENSIONS": "1536",
+                    "DALTON_EMBED_MAX_CONCURRENCY": "4",
+                    "DALTON_WHISPER_API_BASE_URL": "https://whisper.example.com/v1/",
+                    "DALTON_WHISPER_API_KEY": "wh-secret-not-real-0002",
+                    "DALTON_CAP_TRANSCRIPTION": "true",
+                },
+            },
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["revision"] == 1
+        assert fake_db.rows["OPENAI_BASE_URL"] == "http://127.0.0.1:8080/v1"
+        assert fake_db.rows["DALTON_WHISPER_API_BASE_URL"] == "https://whisper.example.com/v1"
+        assert "sk-ds-secret-not-real-0001" not in r_ok.text
+        assert "wh-secret-not-real-0002" not in r_ok.text
+
+    def test_batch4_llm_provider_probes_verdicts_headers_and_egress(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import httpx
+
+        self._patch_public_dns(monkeypatch)
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        key_specs.cache_clear()
+        fake_db = _FakeEncryptedStore(
+            revision=3,
+            rows={"DEEPSEEK_API_KEY": "sk-ds-saved-not-real-0003"},
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # 1. OpenRouter probes GET /key (not public /models) with Bearer header.
+        mock_or = self._patch_probe_client(
+            monkeypatch, response=httpx.Response(200, json={"data": {"limit": 10}})
+        )
+        r_or = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "openrouter_llm",
+                "values": {"OPENROUTER_API_KEY": "sk-or-draft-not-real-0001"},
+            },
+        )
+        assert r_or.status_code == 200
+        assert r_or.json()["verdict"] == "valid"
+        assert mock_or.get.call_args.args[0] == "https://openrouter.ai/api/v1/key"
+        assert (
+            mock_or.get.call_args.kwargs["headers"]["Authorization"]
+            == "Bearer sk-or-draft-not-real-0001"
+        )
+        assert "sk-or-draft-not-real-0001" not in r_or.text
+
+        # 2. Anthropic probes /v1/models with x-api-key header.
+        mock_ant = self._patch_probe_client(
+            monkeypatch, response=httpx.Response(200, json={"data": []})
+        )
+        r_ant = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "anthropic_llm",
+                "values": {
+                    "ANTHROPIC_API_KEY": "sk-ant-draft-not-real-0002",
+                    "ANTHROPIC_BASE_URL": None,
+                },
+            },
+        )
+        assert r_ant.status_code == 200
+        assert r_ant.json()["verdict"] == "valid"
+        assert mock_ant.get.call_args.args[0].startswith("https://api.anthropic.com/v1/models")
+        assert mock_ant.get.call_args.kwargs["headers"]["x-api-key"] == "sk-ant-draft-not-real-0002"
+
+        # 3. Gemini 400 with "API key not valid" classifies as invalid_credentials, never echoes key.
+        self._patch_probe_client(
+            monkeypatch,
+            response=httpx.Response(400, json={"error": {"message": "API key not valid"}}),
+        )
+        with caplog.at_level("INFO", logger="src.dalton.deployment_credentials.probes"):
+            r_gem = client.post(
+                f"{ENDPOINT}/test",
+                headers={"Authorization": "Bearer local-jwt"},
+                json={
+                    "target": "gemini_llm",
+                    "values": {"GEMINI_API_KEY": "AIza-bad-secret-not-real-0003"},
+                },
+            )
+        assert r_gem.status_code == 200
+        assert r_gem.json()["verdict"] == "invalid_credentials"
+        assert "AIza-bad-secret-not-real-0003" not in r_gem.text
+        assert "AIza-bad-secret-not-real-0003" not in caplog.text
+
+        # 4. Saved DeepSeek key requires expected_revision and uses manifest models_url.
+        r_ds_norev = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "deepseek_llm"},
+        )
+        assert r_ds_norev.status_code == 409
+        assert r_ds_norev.json()["code"] == "revision_conflict"
+
+        mock_ds = self._patch_probe_client(
+            monkeypatch, response=httpx.Response(200, json={"data": []})
+        )
+        r_ds = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "deepseek_llm", "expected_revision": 3},
+        )
+        assert r_ds.status_code == 200
+        assert r_ds.json()["verdict"] == "valid"
+        assert mock_ds.get.call_args.args[0] == "https://api.deepseek.com/models"
+        assert "sk-ds-saved-not-real-0003" not in r_ds.text
+
+        # 5. Private custom OPENAI_BASE_URL blocked by egress policy without outbound request.
+        mock_blocked = self._patch_probe_client(
+            monkeypatch, response=httpx.Response(200, json={"data": []})
+        )
+        r_blocked = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "openai_llm",
+                "values": {
+                    "OPENAI_API_KEY": "sk-oai-draft-not-real-0004",
+                    "OPENAI_BASE_URL": "http://127.0.0.1:9001/v1",
+                },
+            },
+        )
+        assert r_blocked.status_code == 200
+        assert r_blocked.json()["verdict"] == "format_invalid"
+        assert r_blocked.json()["detail_code"] == "egress_blocked"
+        mock_blocked.get.assert_not_awaited()
+
+        # 6. 429 and timeout verdicts.
+        self._patch_probe_client(monkeypatch, response=httpx.Response(429))
+        r_429 = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "deepseek_llm", "expected_revision": 3},
+        )
+        assert r_429.status_code == 200
+        assert r_429.json()["verdict"] == "rate_limited"
+
+        self._patch_probe_client(monkeypatch, side_effect=httpx.ConnectTimeout("timeout"))
+        r_to = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "deepseek_llm", "expected_revision": 3},
+        )
+        assert r_to.status_code == 200
+        assert r_to.json()["verdict"] == "network_error"
+        assert r_to.json()["detail_code"] == "network_timeout"
+
+    def test_batch4_embedding_probe_openai_and_gemini(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+
+        self._patch_public_dns(monkeypatch)
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        key_specs.cache_clear()
+        fake_db = _FakeEncryptedStore(
+            revision=4,
+            rows={"GEMINI_API_KEY": "AIza-saved-embed-not-real-0004"},
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # 1. OpenAI embedding probe succeeds with matching dimensions.
+        mock_oai = self._patch_probe_client(
+            monkeypatch,
+            method="post",
+            response=httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.1] * 8}]}),
+        )
+        r_oai = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "embedding",
+                "values": {
+                    "DALTON_EMBEDDING_PROVIDER": "openai",
+                    "DALTON_EMBEDDING_DIMENSIONS": "8",
+                    "DALTON_EMBEDDING_API_KEY": "sk-emb-draft-not-real-0001",
+                },
+            },
+        )
+        assert r_oai.status_code == 200
+        assert r_oai.json() == {
+            "ok": True,
+            "network_reachable": True,
+            "credentials_valid": True,
+            "verdict": "valid",
+            "detail_code": "embedding_verified",
+        }
+        assert mock_oai.post.call_args.args[0] == "https://api.openai.com/v1/embeddings"
+        assert (
+            mock_oai.post.call_args.kwargs["headers"]["Authorization"]
+            == "Bearer sk-emb-draft-not-real-0001"
+        )
+        assert "sk-emb-draft-not-real-0001" not in r_oai.text
+
+        # 2. Dimension mismatch -> format_invalid / embedding_dimension_mismatch.
+        self._patch_probe_client(
+            monkeypatch,
+            method="post",
+            response=httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.1] * 4}]}),
+        )
+        r_dim = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "embedding",
+                "values": {
+                    "DALTON_EMBEDDING_PROVIDER": "openai",
+                    "DALTON_EMBEDDING_DIMENSIONS": "8",
+                    "DALTON_EMBEDDING_API_KEY": "sk-emb-draft-not-real-0001",
+                },
+            },
+        )
+        assert r_dim.status_code == 200
+        assert r_dim.json()["verdict"] == "format_invalid"
+        assert r_dim.json()["detail_code"] == "embedding_dimension_mismatch"
+
+        # 3. Gemini embedding falls back to saved GEMINI_API_KEY on matching expected_revision.
+        mock_gem = self._patch_probe_client(
+            monkeypatch,
+            method="post",
+            response=httpx.Response(200, json={"embedding": {"values": [0.2] * 16}}),
+        )
+        r_gem = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "embedding",
+                "expected_revision": 4,
+                "values": {
+                    "DALTON_EMBEDDING_PROVIDER": "gemini",
+                    "DALTON_EMBEDDING_DIMENSIONS": "16",
+                },
+            },
+        )
+        assert r_gem.status_code == 200
+        assert r_gem.json()["verdict"] == "valid"
+        assert (
+            mock_gem.post.call_args.args[0]
+            == "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:embedContent"
+        )
+        assert (
+            mock_gem.post.call_args.kwargs["headers"]["x-goog-api-key"]
+            == "AIza-saved-embed-not-real-0004"
+        )
+        assert "AIza-saved-embed-not-real-0004" not in r_gem.text
+
+    def test_batch4_whisper_asr_probe_key_isolation_and_no_auth(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+
+        self._patch_public_dns(monkeypatch)
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        key_specs.cache_clear()
+        fake_db = _FakeEncryptedStore(
+            revision=5,
+            rows={"OPENAI_API_KEY": "sk-saved-openai-whisper-fallback-0005"},
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # 1. Official api.openai.com falls back to saved OPENAI_API_KEY on matching revision.
+        mock_oai = self._patch_probe_client(
+            monkeypatch, response=httpx.Response(200, json={"data": []})
+        )
+        r_oai = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "whisper_asr", "expected_revision": 5},
+        )
+        assert r_oai.status_code == 200
+        assert r_oai.json()["verdict"] == "valid"
+        assert mock_oai.get.call_args.args[0] == "https://api.openai.com/v1/models"
+        assert (
+            mock_oai.get.call_args.kwargs["headers"]["Authorization"]
+            == "Bearer sk-saved-openai-whisper-fallback-0005"
+        )
+        assert "sk-saved-openai-whisper-fallback-0005" not in r_oai.text
+
+        # 2. Custom host NEVER falls back to OPENAI_API_KEY -> format_invalid with zero outbound call.
+        mock_unused = self._patch_probe_client(
+            monkeypatch, response=httpx.Response(200, json={"data": []})
+        )
+        r_custom_no_key = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "whisper_asr",
+                "expected_revision": 5,
+                "values": {
+                    "DALTON_WHISPER_API_BASE_URL": "https://whisper.example.com/v1",
+                },
+            },
+        )
+        assert r_custom_no_key.status_code == 200
+        assert r_custom_no_key.json()["verdict"] == "format_invalid"
+        assert (
+            r_custom_no_key.json()["detail_code"]
+            == "whisper_api_key_required_for_custom_endpoint"
+        )
+        mock_unused.get.assert_not_awaited()
+
+        # 3. allow_no_auth=true + custom URL omits Authorization header completely.
+        mock_no_auth = self._patch_probe_client(
+            monkeypatch, response=httpx.Response(200, json={"data": []})
+        )
+        r_no_auth = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "whisper_asr",
+                "values": {
+                    "DALTON_WHISPER_API_BASE_URL": "https://whisper.example.com/v1",
+                    "DALTON_WHISPER_ALLOW_NO_AUTH": True,
+                },
+            },
+        )
+        assert r_no_auth.status_code == 200
+        assert r_no_auth.json()["verdict"] == "valid"
+        assert mock_no_auth.get.call_args.args[0] == "https://whisper.example.com/v1/models"
+        assert "Authorization" not in mock_no_auth.get.call_args.kwargs["headers"]
+
+        # 4. Private IP blocked by egress_policy without outbound request.
+        mock_priv = self._patch_probe_client(
+            monkeypatch, response=httpx.Response(200, json={"data": []})
+        )
+        r_priv = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "whisper_asr",
+                "values": {
+                    "DALTON_WHISPER_API_BASE_URL": "http://127.0.0.1:9002/v1",
+                    "DALTON_WHISPER_ALLOW_NO_AUTH": True,
+                },
+            },
+        )
+        assert r_priv.status_code == 200
+        assert r_priv.json()["verdict"] == "format_invalid"
+        assert r_priv.json()["detail_code"] == "egress_blocked"
+        mock_priv.get.assert_not_awaited()
+
+        # 5. 401 -> invalid_credentials / whisper_invalid_credentials.
+        self._patch_probe_client(monkeypatch, response=httpx.Response(401))
+        r_401 = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "whisper_asr",
+                "values": {
+                    "DALTON_WHISPER_API_BASE_URL": "https://whisper.example.com/v1",
+                    "DALTON_WHISPER_API_KEY": "wh-bad-key-not-real-0006",
+                },
+            },
+        )
+        assert r_401.status_code == 200
+        assert r_401.json()["verdict"] == "invalid_credentials"
+        assert r_401.json()["detail_code"] == "whisper_invalid_credentials"
+        assert "wh-bad-key-not-real-0006" not in r_401.text

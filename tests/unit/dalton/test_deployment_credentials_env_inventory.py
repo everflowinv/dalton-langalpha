@@ -20,6 +20,9 @@ from src.dalton.deployment_credentials.catalog import (
     BATCH1_FIELD_SPECS,
     BATCH2_FIELD_SPECS,
     BATCH3_FIELD_SPECS,
+    BATCH4_ENV_LOCK_ALIASES,
+    BATCH4_FIELD_SPECS,
+    CREDENTIAL_GROUP_SPECS,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -166,6 +169,7 @@ def _parse_design_inventory() -> dict[str, set[str]]:
         "B1": set(_TABLE_KEY_RE.findall(doc[idx_b1:idx_b2])),
         "B2_B4": set(_TABLE_KEY_RE.findall(doc[idx_b2:idx_b5])),
         "B5": set(_TABLE_KEY_RE.findall(doc[idx_b5:idx_b6])),
+        "B6": set(_TABLE_KEY_RE.findall(doc[idx_b6:idx_c])),
         "C": set(_TABLE_KEY_RE.findall(doc[idx_c:idx_d])),
         "D": set(_TABLE_KEY_RE.findall(doc[idx_d:idx_16])),
         "exempt_16": set(_INLINE_TOKEN_RE.findall(doc[idx_16:idx_17])),
@@ -410,6 +414,33 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
         f"Batch 3 catalog + 2 kept Weixin URLs differ from §1.3 B5: "
         f"extra={sorted((b3_catalog_names | b5_env_kept) - inv['B5'])}, "
         f"missing={sorted(inv['B5'] - (b3_catalog_names | b5_env_kept))}"
+    )
+
+    b4_catalog_names = {spec.name for spec in BATCH4_FIELD_SPECS}
+    assert len(b4_catalog_names) == 40
+    b4_aliases = set(BATCH4_ENV_LOCK_ALIASES)
+    assert b4_aliases == {
+        "ANTHROPIC_API_URL",
+        "OPENAI_API_BASE",
+        "GOOGLE_API_KEY",
+        "DALTON_TRANSCRIPTION_ENABLED",
+    }
+    assert b4_catalog_names & b4_aliases == set()
+    b4_group_lock_keys = {
+        key
+        for grp in CREDENTIAL_GROUP_SPECS.values()
+        if grp.batch == 4
+        for key in grp.lock_keys
+    }
+    assert b4_aliases.issubset(b4_group_lock_keys), (
+        f"Batch 4 aliases missing from batch-4 group lock_keys: "
+        f"{sorted(b4_aliases - b4_group_lock_keys)}"
+    )
+    assert len(inv["B6"]) == 44
+    assert b4_catalog_names | b4_aliases == inv["B6"], (
+        f"Batch 4 catalog + 4 compat aliases differ from §1.3 B6: "
+        f"extra={sorted((b4_catalog_names | b4_aliases) - inv['B6'])}, "
+        f"missing={sorted(inv['B6'] - (b4_catalog_names | b4_aliases))}"
     )
 
 

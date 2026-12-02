@@ -32,6 +32,7 @@ from psycopg.errors import ExternalRoutineInvocationException
 from src.dalton.capabilities import CapabilityId, effective_capabilities
 from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.catalog import (
+    ANTHROPIC_BASE_URL_KEY,
     APNS_BUNDLE_IDS_KEY,
     APNS_KEY_ID_KEY,
     APNS_PRIVATE_KEY_KEY,
@@ -44,20 +45,39 @@ from src.dalton.deployment_credentials.catalog import (
     DALTON_CAP_CHANNEL_GATEWAY_KEY,
     DALTON_CAP_CHANNEL_WEIXIN_KEY,
     DALTON_CAP_COLLEAGUE_SHARING_KEY,
+    DALTON_CAP_CONVERSATION_ARCHIVE_KEY,
+    DALTON_CAP_TRANSCRIPTION_KEY,
     DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
     DALTON_DISABLED_PROVIDERS_KEY,
     DALTON_DISCORD_APPLICATION_ID_KEY,
     DALTON_DISCORD_BOT_TOKEN_KEY,
+    DALTON_EMBED_MAX_CONCURRENCY_KEY,
+    DALTON_EMBEDDING_API_KEY,
+    DALTON_EMBEDDING_API_MODEL_KEY,
+    DALTON_EMBEDDING_BASE_URL_KEY,
+    DALTON_EMBEDDING_DIMENSIONS_KEY,
+    DALTON_EMBEDDING_MODEL_KEY,
+    DALTON_EMBEDDING_PROVIDER_KEY,
+    DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
+    DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
     DALTON_INVITE_EMAIL_DOMAIN_KEY,
     DALTON_TIMEZONE_KEY,
     DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY,
+    DALTON_WHISPER_ALLOW_NO_AUTH_KEY,
+    DALTON_WHISPER_API_BASE_URL_KEY,
+    DALTON_WHISPER_API_KEY,
+    DALTON_WHISPER_MODEL_KEY,
+    DALTON_WHISPER_RESPONSE_FORMAT_KEY,
     DAYTONA_API_KEY,
     E2B_API_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
     FEISHU_SEND_CARD_TIMEOUT_S_KEY,
     FIRECRAWL_API_KEY,
+    GEMINI_API_KEY,
     MAX_FIRECRAWL_WEB_POOL_SIZE,
+    OPENAI_API_KEY,
+    OPENAI_BASE_URL_KEY,
     PLUGIN_MARKETPLACE_TOKEN_KEY,
     PLUGIN_MARKETPLACE_URL_KEY,
     SANDBOX_PROVIDER_KEY,
@@ -100,6 +120,14 @@ _CLOUD_SANDBOX_KEY_BY_PROVIDER: dict[str, str] = {
 }
 _CLOUD_SANDBOX_PROVIDERS = frozenset(_CLOUD_SANDBOX_KEY_BY_PROVIDER.keys())
 _VALID_SANDBOX_PROVIDERS = frozenset({"docker", "daytona", "e2b"})
+_BATCH4_EGRESS_BASE_URL_KEYS: frozenset[str] = frozenset(
+    {
+        ANTHROPIC_BASE_URL_KEY,
+        OPENAI_BASE_URL_KEY,
+        DALTON_EMBEDDING_BASE_URL_KEY,
+        DALTON_WHISPER_API_BASE_URL_KEY,
+    }
+)
 
 _DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
@@ -287,6 +315,45 @@ def validate_web_base_url(raw_url: str) -> tuple[str | None, str | None]:
     if parts.query or parts.fragment or "?" in stripped or "#" in stripped:
         return None, "invalid_web_base_url"
     return stripped.rstrip("/"), None
+
+
+def validate_endpoint_base_url(raw_url: str) -> tuple[str | None, str | None]:
+    """Validate an LLM / embedding / Whisper custom base URL via ``egress_policy.canonicalize_endpoint``.
+
+    Rejects userinfo, query strings, fragments, control characters, traversal markers, and
+    non-http(s) schemes. Never echoes raw input in error reasons.
+    """
+    from src.dalton.llm.egress_policy import canonicalize_endpoint
+
+    stripped = raw_url.strip()
+    if not stripped:
+        return None, None
+    if len(stripped) > _MAX_VALUE_LENGTH:
+        return None, "value_too_long"
+    if any(ch.isspace() or ch == "\x00" for ch in stripped) or not stripped.isprintable():
+        return None, "non_printable"
+    try:
+        parts = urlsplit(stripped)
+    except ValueError:
+        return None, "invalid_base_url"
+    if parts.username is not None or parts.password is not None:
+        return None, "url_contains_userinfo"
+    if parts.query or parts.fragment or "?" in stripped or "#" in stripped:
+        return None, "invalid_base_url"
+    if canonicalize_endpoint(stripped) is None:
+        return None, "invalid_base_url"
+    return stripped.rstrip("/"), None
+
+
+def is_official_openai_whisper_base_url(url: str | None) -> bool:
+    """Return True only when ``url`` is empty (default) or targets official ``https://api.openai.com``."""
+    from src.dalton.llm.egress_policy import canonicalize_endpoint
+
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return True
+    parsed = canonicalize_endpoint(cleaned)
+    return parsed is not None and parsed[0] == "https" and parsed[1] == "api.openai.com"
 
 
 def _validate_apns_private_key_pem(pem_text: str) -> bool:
@@ -562,6 +629,26 @@ def _build_merged_env_for_validation(
         FEISHU_APP_SECRET_KEY,
         DALTON_DISCORD_BOT_TOKEN_KEY,
         DALTON_DISCORD_APPLICATION_ID_KEY,
+        OPENAI_API_KEY,
+        OPENAI_BASE_URL_KEY,
+        ANTHROPIC_BASE_URL_KEY,
+        GEMINI_API_KEY,
+        DALTON_CAP_CONVERSATION_ARCHIVE_KEY,
+        DALTON_EMBEDDING_PROVIDER_KEY,
+        DALTON_EMBEDDING_MODEL_KEY,
+        DALTON_EMBEDDING_API_MODEL_KEY,
+        DALTON_EMBEDDING_DIMENSIONS_KEY,
+        DALTON_EMBEDDING_BASE_URL_KEY,
+        DALTON_EMBEDDING_API_KEY,
+        DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
+        DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
+        DALTON_EMBED_MAX_CONCURRENCY_KEY,
+        DALTON_CAP_TRANSCRIPTION_KEY,
+        DALTON_WHISPER_API_BASE_URL_KEY,
+        DALTON_WHISPER_API_KEY,
+        DALTON_WHISPER_MODEL_KEY,
+        DALTON_WHISPER_RESPONSE_FORMAT_KEY,
+        DALTON_WHISPER_ALLOW_NO_AUTH_KEY,
     ):
         if setup_env.set_outside_app(key):
             eff[key] = at_start.get(key)
@@ -672,6 +759,43 @@ def _normalize_single_value(
 
     if name == WEB_BASE_URL_KEY:
         return validate_web_base_url(stripped)
+
+    if name in _BATCH4_EGRESS_BASE_URL_KEYS:
+        return validate_endpoint_base_url(stripped)
+
+    if name == DALTON_EMBEDDING_PROVIDER_KEY:
+        from src.dalton.embeddings.config import SUPPORTED_EMBEDDING_PROVIDERS
+
+        lowered = stripped.lower()
+        if lowered not in SUPPORTED_EMBEDDING_PROVIDERS:
+            return None, "invalid_embedding_provider"
+        return lowered, None
+
+    if name == DALTON_EMBEDDING_DIMENSIONS_KEY:
+        from src.dalton.embeddings.config import MAX_EMBEDDING_DIMENSIONS
+
+        if not _INT_DIGITS_RE.fullmatch(stripped):
+            return None, "invalid_number_range"
+        dims = int(stripped)
+        if dims < 1 or dims > MAX_EMBEDDING_DIMENSIONS:
+            return None, "invalid_number_range"
+        return str(dims), None
+
+    if name == DALTON_EMBED_MAX_CONCURRENCY_KEY:
+        from src.dalton.embeddings.client import MAX_DIRECT_CONCURRENCY_UPPER_BOUND
+
+        if not _INT_DIGITS_RE.fullmatch(stripped):
+            return None, "invalid_number_range"
+        concurrency = int(stripped)
+        if concurrency < 1 or concurrency > MAX_DIRECT_CONCURRENCY_UPPER_BOUND:
+            return None, "invalid_number_range"
+        return str(concurrency), None
+
+    if name in (DALTON_EMBEDDING_TASK_TYPE_DOC_KEY, DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY):
+        cleaned_tt, tt_invalid = _validate_credential_value(stripped)
+        if tt_invalid or cleaned_tt is None:
+            return None, "invalid_embedding_task_type"
+        return cleaned_tt.upper(), None
 
     if name == PLUGIN_MARKETPLACE_URL_KEY:
         return validate_marketplace_url(stripped)
@@ -1277,6 +1401,140 @@ async def write_settings(
 
                     if channel_cap_errors:
                         raise DeploymentSettingValidationError(channel_cap_errors)
+
+                # Batch 4 custom base URL egress policy check (§2.3, §5.4.1).
+                egress_url_keys = sorted(
+                    key
+                    for key in _BATCH4_EGRESS_BASE_URL_KEYS
+                    if normalized.get(key)
+                )
+                if egress_url_keys:
+                    from src.dalton.llm.egress_policy import (
+                        check_core_endpoint_refusal,
+                        is_core_llm_egress_enforced,
+                    )
+
+                    if is_core_llm_egress_enforced():
+                        egress_errors: list[dict[str, str]] = []
+                        for url_key in egress_url_keys:
+                            refusal, _addr_cls = await check_core_endpoint_refusal(
+                                str(normalized[url_key]),
+                                require_resolution=False,
+                            )
+                            if refusal is not None:
+                                egress_errors.append(
+                                    {
+                                        "setting_name": url_key,
+                                        "reason": "egress_blocked",
+                                    }
+                                )
+                        if egress_errors:
+                            raise DeploymentSettingValidationError(egress_errors)
+
+                # Batch 4 embedding cross-field validation (§2.3): validate merged config
+                # (including Gemini task_type compatibility) without echoing raw values.
+                if "embedding" in touched_groups:
+                    from src.dalton.embeddings.config import (
+                        EmbeddingConfigError,
+                        resolve_embedding_config,
+                        validate_embedding_task_type,
+                    )
+
+                    at_start = setup_env._snapshot()
+                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
+                    try:
+                        resolve_embedding_config(profile=active_profile, environ=merged_env)
+                    except EmbeddingConfigError:
+                        emb_errors: list[dict[str, str]] = []
+                        eff_prov = (
+                            merged_env.get(DALTON_EMBEDDING_PROVIDER_KEY)
+                            or ("gemini" if active_profile is DeploymentProfile.EVERFLOW else "openai")
+                        ).strip().lower()
+                        for tt_key in (
+                            DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
+                            DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
+                        ):
+                            raw_tt = merged_env.get(tt_key)
+                            if raw_tt:
+                                try:
+                                    validate_embedding_task_type(
+                                        raw_tt, provider=eff_prov, source=tt_key
+                                    )
+                                except EmbeddingConfigError:
+                                    emb_errors.append(
+                                        {
+                                            "setting_name": tt_key,
+                                            "reason": "invalid_embedding_task_type",
+                                        }
+                                    )
+                        if not emb_errors:
+                            emb_errors.append(
+                                {
+                                    "setting_name": DALTON_EMBEDDING_PROVIDER_KEY,
+                                    "reason": "invalid_embedding_config",
+                                }
+                            )
+                        raise DeploymentSettingValidationError(emb_errors)
+
+                # Batch 4 Whisper ASR cross-field isolation rules (§2.3, §5.4.1, §7 #4):
+                # 1. allow_no_auth=true requires an explicit DALTON_WHISPER_API_BASE_URL.
+                # 2. Custom non-api.openai.com endpoint with allow_no_auth=false requires
+                #    dedicated DALTON_WHISPER_API_KEY (never falls back to OPENAI_API_KEY).
+                if "whisper_asr" in touched_groups:
+                    eff_whisper_base = (
+                        merged_rows.get(DALTON_WHISPER_API_BASE_URL_KEY) or ""
+                    ).strip()
+                    eff_whisper_key = (
+                        merged_rows.get(DALTON_WHISPER_API_KEY) or ""
+                    ).strip()
+                    eff_whisper_no_auth = (
+                        merged_rows.get(DALTON_WHISPER_ALLOW_NO_AUTH_KEY) or ""
+                    ).strip().lower() == "true"
+                    if eff_whisper_no_auth and not eff_whisper_base:
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_WHISPER_API_BASE_URL_KEY,
+                                    "reason": "whisper_base_url_required_for_no_auth",
+                                }
+                            ]
+                        )
+                    if (
+                        eff_whisper_base
+                        and not is_official_openai_whisper_base_url(eff_whisper_base)
+                        and not eff_whisper_no_auth
+                        and not eff_whisper_key
+                    ):
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_WHISPER_API_KEY,
+                                    "reason": "whisper_api_key_required_for_custom_endpoint",
+                                }
+                            ]
+                        )
+
+                # Batch 4 transcription enable prerequisite check (§1.3 B6, §2.3, §5.4.1):
+                # Enabling DALTON_CAP_TRANSCRIPTION="true" requires transcription object
+                # storage and DALTON_TRANSCRIPTION_TOKEN to be configured in the environment.
+                if normalized.get(DALTON_CAP_TRANSCRIPTION_KEY) == "true":
+                    from src.dalton.settings import get_dalton_transcription_token
+                    from src.dalton.transcription_storage import (
+                        is_transcription_storage_configured,
+                    )
+
+                    if (
+                        not is_transcription_storage_configured()
+                        or not get_dalton_transcription_token()
+                    ):
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_CAP_TRANSCRIPTION_KEY,
+                                    "reason": "transcription_prerequisites_missing",
+                                }
+                            ]
+                        )
 
                 # Resolve Firecrawl key pool mutations inside the locked transaction (§2.3).
                 pool_writes: list[tuple[str, str | None, bool]] = []
