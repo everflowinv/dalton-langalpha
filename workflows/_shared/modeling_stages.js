@@ -1755,6 +1755,8 @@ async function runModelingPipeline(ctx) {
       run_id: runId,
     })
   }
+  let candidatePath = null
+  try {
   const thresholdArg = consensusThresholds
     ? ` --thresholds '${typeof consensusThresholds === 'string' ? consensusThresholds : JSON.stringify(consensusThresholds)}'`
     : ''
@@ -1778,7 +1780,7 @@ async function runModelingPipeline(ctx) {
     phase: p2,
     schema: _MODEL_STAGE2A_SCHEMA,
   })
-  let candidatePath = null
+  candidatePath = null
   let modelSha = null
   let verifiedPair = null
   // 无论子任务是否回传成功，更新 candidatePath 之前一律按预绑路径与本轮 run_id（或经日志复用的续跑链）确定性核验盘上可读性、哈希与发布回执
@@ -2563,8 +2565,6 @@ async function runModelingPipeline(ctx) {
       })
     }
     modelSha = finalLedgerCheck.model_sha256 || modelSha
-    // 交付前清理发布回执 temp_files 列出的 model/.<TICKER>-pre-openpyxl-*.xlsx 临时文件（只删回执中列出且仍存在的）
-    await _mCleanupReceiptTempFiles(candidatePath, W, runId)
   }
 
   return {
@@ -2588,6 +2588,15 @@ async function runModelingPipeline(ctx) {
     review_mode: reviewerMeta && reviewerMeta.review_mode ? reviewerMeta.review_mode : null,
     review_note: reviewerMeta && reviewerMeta.review_note ? reviewerMeta.review_note : null,
     failure_reason: null,
+  }
+  } finally {
+    // 无论成功发布还是失败退出，统一清理本次发布回执 temp_files 中列出的临时文件并回写回执
+    const cleanupTargets = []
+    if (candidatePath) cleanupTargets.push(candidatePath)
+    if (plannedCandPath && plannedCandPath !== candidatePath) cleanupTargets.push(plannedCandPath)
+    for (const target of cleanupTargets) {
+      await _mCleanupReceiptTempFiles(target, W, runId)
+    }
   }
 }
 
@@ -2732,6 +2741,8 @@ async function reviseModelForReport(ctx) {
       '报告联动改模下一版本输出路径绑定失败'
     )
   }
+  let nextPath = null
+  try {
   const revOutArg = ` --out "${plannedNextPath}"`
   const revRunIdArg = serverRun.runId
     ? ` --run-id "${serverRun.runId}"`
@@ -2760,7 +2771,7 @@ async function reviseModelForReport(ctx) {
 
   // 父流程始终先按预绑路径 plannedNextPath 与本轮 run_id 独立实测盘上可读性、发布记录与 SHA-256，再判断是否发生改动；
   // 绝不信任子任务回传的旧路径或自报哈希，也绝不把其他运行发布的文件认作本轮新候选。
-  let nextPath = null
+  nextPath = null
   let nextSha = null
   const diskProbe = await _mProbeCandidateOnDisk(
     plannedNextPath,
@@ -3376,7 +3387,6 @@ async function reviseModelForReport(ctx) {
       }
     }
     nextSha = revLedgerCheck.model_sha256 || nextSha
-    await _mCleanupReceiptTempFiles(nextPath, W, runId)
   } else {
     nextSha = nextSha || revChkSha
   }
@@ -3393,5 +3403,13 @@ async function reviseModelForReport(ctx) {
     failedStages,
     remainingIssuesPath: rem,
     runId,
+  }
+  } finally {
+    const cleanupTargets = []
+    if (nextPath) cleanupTargets.push(nextPath)
+    if (plannedNextPath && plannedNextPath !== nextPath) cleanupTargets.push(plannedNextPath)
+    for (const target of cleanupTargets) {
+      await _mCleanupReceiptTempFiles(target, W, runId)
+    }
   }
 }

@@ -607,6 +607,16 @@ def write_consensus_snapshot(
                 return False
 
             all_layouts = detected if layout_mode == "existing_table" else [layout]
+            c_basis = consensus_data.get("basis") if isinstance(consensus_data.get("basis"), dict) else {}
+
+            def _row_lookup_key(raw_metric: str, *, segment: str | None = None, share_basis: str | None = None) -> str:
+                stripped = re.sub(r"[（(]\s*(?:每\s*ADS|每股)\s*[）)]\s*$", "", str(raw_metric or "").strip(), flags=re.IGNORECASE).strip()
+                base_k = _normalize_metric_key(stripped or raw_metric, segment=segment)
+                if _is_eps_metric(base_k, raw_metric):
+                    sb = share_basis or _detect_explicit_share_basis_text(raw_metric)
+                    if sb in ("ads", "ordinary"):
+                        return f"{base_k}::{sb}"
+                return base_k
 
             # Build existing (period, metric_key) -> (layout, row_index) lookup across ALL detected tables
             # so repeated snapshot writes update existing rows in place even after an isolated block was opened.
@@ -619,7 +629,10 @@ def write_consensus_snapshot(
                     p_val = str(ws.cell(r, lp_col).value or "").strip()
                     m_val = str(ws.cell(r, lm_col).value or "").strip()
                     if p_val and m_val:
-                        row_lookup[(p_val.upper(), _normalize_metric_key(m_val))] = (lay, r)
+                        rk = _row_lookup_key(m_val)
+                        row_lookup[(p_val.upper(), rk)] = (lay, r)
+                        if "::" not in rk:
+                            row_lookup.setdefault((p_val.upper(), _normalize_metric_key(m_val)), (lay, r))
 
             # Pre-validate append rows: if any prospective append row collides with existing formulas/content
             # (e.g. a summary row right below the table carrying House/Diff formulas), open an isolated zone!
@@ -648,7 +661,15 @@ def write_consensus_snapshot(
                     else metric_label
                 )
                 mkey = _normalize_metric_key(metric_label, segment=segment_label)
-                found_entry = row_lookup.get((period.upper(), mkey))
+                eps_sb: str | None = None
+                if _is_eps_metric(mkey, metric_label):
+                    eps_sb, eps_unit_zh = _detect_eps_share_basis(metric_label, item, c_basis, {})
+                    if eps_unit_zh:
+                        display_metric = _format_eps_metric_with_unit(display_metric, eps_unit_zh)
+                lookup_mkey = _row_lookup_key(display_metric, segment=segment_label, share_basis=eps_sb)
+                found_entry = row_lookup.get((period.upper(), lookup_mkey))
+                if found_entry is None and lookup_mkey != mkey:
+                    found_entry = row_lookup.get((period.upper(), mkey))
                 active_lay = found_entry[0] if found_entry is not None else layout
                 row_idx: int | None = found_entry[1] if found_entry is not None else None
                 use_isolated = False
@@ -664,7 +685,7 @@ def write_consensus_snapshot(
 
                 if use_isolated:
                     active_lay = _ensure_isolated_append()
-                    row_idx = isolated_lookup.get((period.upper(), mkey))
+                    row_idx = isolated_lookup.get((period.upper(), lookup_mkey))
 
                 ap_col, am_col, ah_col, ac_col, ad_col, as_col, adt_col, arat_col = _layout_cols(active_lay)
                 is_new_row = False
@@ -700,9 +721,9 @@ def write_consensus_snapshot(
                         touched_coords.append(dc_ref)
                         touched_formula_coords.append(dc_ref)
                     if use_isolated:
-                        isolated_lookup[(period.upper(), mkey)] = row_idx
+                        isolated_lookup[(period.upper(), lookup_mkey)] = row_idx
                     else:
-                        row_lookup[(period.upper(), mkey)] = (active_lay, row_idx)
+                        row_lookup[(period.upper(), lookup_mkey)] = (active_lay, row_idx)
 
                 cons_coord = f"{get_column_letter(ac_col)}{row_idx}"
                 snap_cell = ws.cell(row_idx, ac_col, float(cons_val))
@@ -936,6 +957,12 @@ def write_consensus_snapshot(
                     if not final_trs or final_trs[-1] != tr_item:
                         final_trs.append(tr_item)
                     committed_rcpt_doc["transitions"] = final_trs
+                    if ws_root is not None and isinstance(committed_rcpt_doc.get("temp_files"), list):
+                        live_temps = model_edit._filter_existing_temp_files(ws_root, committed_rcpt_doc.get("temp_files"))
+                        if live_temps:
+                            committed_rcpt_doc["temp_files"] = live_temps
+                        else:
+                            committed_rcpt_doc.pop("temp_files", None)
 
         os.replace(editing_copy, mpath)
         # Atomically persist coord_map.json BEFORE committing publish receipt so
@@ -1182,7 +1209,7 @@ _EPS_ADS_RE = re.compile(
     re.IGNORECASE,
 )
 _EPS_ORDINARY_RE = re.compile(
-    r"(?:per[\s_-]*(?:ordinary[\s_-]*|common[\s_-]*)?share|\bordinary\b|每普通股|每\s*普通股|每股(?!(?:\s*ads)))",
+    r"(?:per[\s_-]*(?:ordinary[\s_-]*|common[\s_-]*)?share|\bordinary\b|每普通股|每\s*普通股|每股(?!(?:\s*ads|收益|盈利)))",
     re.IGNORECASE,
 )
 
@@ -1279,9 +1306,9 @@ def _format_eps_metric_with_unit(metric_lbl: str, unit_zh: str) -> str:
     low = clean.lower()
     if unit_zh == "每 ADS" and ("每 ads" in low or "每ads" in low):
         return clean
-    if unit_zh == "每股" and ("每股" in clean and "每股收益" not in clean.replace("（每股）", "").replace("(每股)", "")):
-        return clean
     if f"（{unit_zh}）" in clean or f"({unit_zh})" in clean:
+        return clean
+    if unit_zh == "每股" and ("每普通股" in clean or "每 普通股" in clean):
         return clean
     return f"{clean}（{unit_zh}）"
 
