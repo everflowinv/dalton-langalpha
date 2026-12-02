@@ -10,7 +10,8 @@
 #
 # Secret-sourcing contract:
 #   Every secret/credential key (BYOK_ENCRYPTION_KEY, DB_PASSWORD, REDIS_PASSWORD,
-#   MINIO_ROOT_USER, MINIO_ROOT_PASSWORD, DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID,
+#   MINIO_ROOT_USER, MINIO_ROOT_PASSWORD, STORAGE_ACCESS_KEY_ID,
+#   STORAGE_SECRET_ACCESS_KEY, DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID,
 #   DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY, DALTON_CHAT_UPLOAD_SIGNING_SECRET,
 #   INTERNAL_SERVICE_TOKEN, JWT_SIGNING_SECRET, BOOTSTRAP_SETUP_TOKEN,
 #   EGRESS_RELAY_SECRET) is supplied exclusively by `env_file: .env` across all
@@ -99,8 +100,8 @@ services:
       - --
     command: ["server", "/data", "--console-address", ":9001"]
     restart: unless-stopped
-    mem_limit: ${DALTON_MINIO_MEM_LIMIT:-512m}
-    memswap_limit: ${DALTON_MINIO_MEM_LIMIT:-512m}
+    mem_limit: ${DALTON_MINIO_MEM_LIMIT:-1g}
+    memswap_limit: ${DALTON_MINIO_MEM_LIMIT:-1g}
     environment:
       MINIO_API_STALE_UPLOADS_EXPIRY: ${MINIO_API_STALE_UPLOADS_EXPIRY:-24h}
       MINIO_API_STALE_UPLOADS_CLEANUP_INTERVAL: ${MINIO_API_STALE_UPLOADS_CLEANUP_INTERVAL:-6h}
@@ -125,11 +126,16 @@ services:
       minio:
         condition: service_healthy
     env_file: .env
-    # Storage credentials (MINIO_ROOT_* / DALTON_CHAT_UPLOAD_STORAGE_*_KEY*) come
-    # exclusively from `env_file: .env`; minio_init.py applies its own defaults/fallbacks.
+    # Storage credentials (MINIO_ROOT_* / STORAGE_*_KEY* / DALTON_CHAT_UPLOAD_STORAGE_*_KEY*)
+    # come exclusively from `env_file: .env`; minio_init.py applies its own defaults/fallbacks.
     environment:
       # ptc_agent lives under src/; set it explicitly instead of relying on the venv .pth.
       PYTHONPATH: /app/src
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-s3}
+      STORAGE_ENDPOINT_URL: ${STORAGE_ENDPOINT_URL:-http://minio:9000}
+      STORAGE_BUCKET_NAME: ${STORAGE_BUCKET_NAME:-dalton-storage}
+      STORAGE_REGION: ${STORAGE_REGION:-us-east-1}
+      STORAGE_ADDRESSING_STYLE: ${STORAGE_ADDRESSING_STYLE:-path}
       DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL: ${DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL:-http://minio:9000}
       DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME: ${DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME:-chat-uploads}
       DALTON_CHAT_UPLOAD_STORAGE_REGION: ${DALTON_CHAT_UPLOAD_STORAGE_REGION:-us-east-1}
@@ -190,6 +196,12 @@ services:
         export DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY="$${DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY:-$${MINIO_ROOT_PASSWORD:-}}"
         export PUBLIC_APP_URL="$${PUBLIC_APP_URL:-http://127.0.0.1:$${DALTON_EDGE_PORT:-8088}}"
         export SERVER_BASE_URL="$${SERVER_BASE_URL:-http://127.0.0.1:$${DALTON_EDGE_PORT:-8088}}"
+        _storage_ep="$$(printf '%s' "$${STORAGE_ENDPOINT_URL:-}" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$$//' -e 's:/*$$::')"
+        if [ "$${_storage_ep}" = "http://minio:9000" ]; then
+          export STORAGE_ACCESS_KEY_ID="$${STORAGE_ACCESS_KEY_ID:-$${MINIO_ROOT_USER:-}}"
+          export STORAGE_SECRET_ACCESS_KEY="$${STORAGE_SECRET_ACCESS_KEY:-$${MINIO_ROOT_PASSWORD:-}}"
+          export STORAGE_PUBLIC_URL_BASE="$${STORAGE_PUBLIC_URL_BASE:-$${PUBLIC_APP_URL%/}/storage}"
+        fi
         exec uv run --no-sync python server.py --host 0.0.0.0 --port 8000 --workers "$${BACKEND_WORKERS:-2}"
     oom_score_adj: -500
     shm_size: "1gb"
@@ -212,6 +224,11 @@ services:
       # SANDBOX_PROVIDER comes from .env (if explicitly set), web deployment_settings, or agent_config.core.yaml ("docker").
       SANDBOX_DOCKER_NETWORK: ${SANDBOX_DOCKER_NETWORK:-${COMPOSE_PROJECT_NAME:-dalton-core}_sandbox}
       DALTON_BACKEND_VAR_DIR: /app/var/dalton
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-s3}
+      STORAGE_ENDPOINT_URL: ${STORAGE_ENDPOINT_URL:-http://minio:9000}
+      STORAGE_BUCKET_NAME: ${STORAGE_BUCKET_NAME:-dalton-storage}
+      STORAGE_REGION: ${STORAGE_REGION:-us-east-1}
+      STORAGE_ADDRESSING_STYLE: ${STORAGE_ADDRESSING_STYLE:-path}
       DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL: ${DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL:-http://minio:9000}
       DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME: ${DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME:-chat-uploads}
       DALTON_CHAT_UPLOAD_STORAGE_REGION: ${DALTON_CHAT_UPLOAD_STORAGE_REGION:-us-east-1}

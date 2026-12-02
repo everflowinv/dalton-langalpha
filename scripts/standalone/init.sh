@@ -983,6 +983,92 @@ write_edge_tls_bind() {
   fi
 }
 
+normalize_storage_endpoint() {
+  local raw="$1"
+  printf '%s' "$raw" \
+    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's:/*$::' \
+    | tr '[:upper:]' '[:lower:]'
+}
+
+validate_core_storage_config() {
+  local legacy_bucket_cnt legacy_ep_cnt
+  legacy_bucket_cnt="$(count_env_key_assignments "S3_BUCKET_NAME")"
+  legacy_ep_cnt="$(count_env_key_assignments "S3_ENDPOINT_URL")"
+  if (( legacy_bucket_cnt > 0 )); then
+    err "核心安装 .env 请改用标准变量 STORAGE_BUCKET_NAME 替代旧别名 S3_BUCKET_NAME（关闭主存储请设 STORAGE_PROVIDER=none 并移除 S3_BUCKET_NAME）。"
+    exit 2
+  fi
+  if (( legacy_ep_cnt > 0 )); then
+    err "核心安装 .env 请改用标准变量 STORAGE_ENDPOINT_URL 替代旧别名 S3_ENDPOINT_URL（关闭主存储请设 STORAGE_PROVIDER=none 并移除 S3_ENDPOINT_URL）。"
+    exit 2
+  fi
+
+  local raw_provider storage_provider
+  raw_provider="$(get_env_value_any "STORAGE_PROVIDER")"
+  storage_provider="$(printf '%s' "$raw_provider" | tr '[:upper:]' '[:lower:]')"
+  if [[ -n "$storage_provider" && "$storage_provider" != "s3" && "$storage_provider" != "none" ]]; then
+    err "核心安装的主存储请用 S3 兼容服务（内置 MinIO 或外部 S3），当前 STORAGE_PROVIDER='${raw_provider}'；请改设为 STORAGE_PROVIDER=s3 或 STORAGE_PROVIDER=none。"
+    exit 2
+  fi
+
+  local bucket_cnt raw_bucket
+  bucket_cnt="$(count_env_key_assignments "STORAGE_BUCKET_NAME")"
+  raw_bucket="$(get_env_value_any "STORAGE_BUCKET_NAME")"
+  if (( bucket_cnt > 0 )) && [[ -z "$raw_bucket" ]]; then
+    err "核心安装 .env 检测到空串 STORAGE_BUCKET_NAME；关闭主存储请设 STORAGE_PROVIDER=none 并移除该空赋值，启用主存储请填写非空 STORAGE_BUCKET_NAME（默认 dalton-storage）。"
+    exit 2
+  fi
+
+  local raw_chat_ep norm_chat_ep raw_asr_ep norm_asr_ep
+  raw_chat_ep="$(get_env_value_any "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL")"
+  if [[ -n "$raw_chat_ep" ]]; then
+    norm_chat_ep="$(normalize_storage_endpoint "$raw_chat_ep")"
+    if [[ "$norm_chat_ep" != "http://minio:9000" ]]; then
+      err "核心安装辅桶仅支持内置 MinIO（http://minio:9000），当前 DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL='${raw_chat_ep}'；请改回 http://minio:9000。"
+      exit 2
+    fi
+  fi
+
+  raw_asr_ep="$(get_env_value_any "DALTON_ASR_STORAGE_ENDPOINT_URL")"
+  if [[ -n "$raw_asr_ep" ]]; then
+    norm_asr_ep="$(normalize_storage_endpoint "$raw_asr_ep")"
+    if [[ "$norm_asr_ep" != "http://minio:9000" ]]; then
+      err "核心安装辅桶仅支持内置 MinIO（http://minio:9000），当前 DALTON_ASR_STORAGE_ENDPOINT_URL='${raw_asr_ep}'；请改回 http://minio:9000。"
+      exit 2
+    fi
+  fi
+
+  if [[ "$storage_provider" != "none" ]]; then
+    local eff_main_bucket eff_chat_bucket eff_asr_bucket
+    eff_main_bucket="${raw_bucket:-dalton-storage}"
+    eff_chat_bucket="$(get_env_value_any "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME")"
+    eff_chat_bucket="${eff_chat_bucket:-chat-uploads}"
+    eff_asr_bucket="$(get_env_value_any "DALTON_ASR_STORAGE_BUCKET_NAME")"
+
+    if [[ "$eff_main_bucket" == "$eff_chat_bucket" ]]; then
+      err "主桶 STORAGE_BUCKET_NAME='${eff_main_bucket}' 与聊天辅桶 DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME='${eff_chat_bucket}' 同名；请为主桶和辅桶配置不同桶名（默认主桶 dalton-storage、辅桶 chat-uploads）。"
+      exit 2
+    fi
+    if [[ -n "$eff_asr_bucket" && "$eff_main_bucket" == "$eff_asr_bucket" ]]; then
+      err "主桶 STORAGE_BUCKET_NAME='${eff_main_bucket}' 与转写辅桶 DALTON_ASR_STORAGE_BUCKET_NAME='${eff_asr_bucket}' 同名；请为主桶和辅桶配置不同桶名（默认主桶 dalton-storage、转写桶 transcriptions）。"
+      exit 2
+    fi
+
+    local raw_storage_ep norm_storage_ep
+    raw_storage_ep="$(get_env_value_any "STORAGE_ENDPOINT_URL")"
+    norm_storage_ep="$(normalize_storage_endpoint "${raw_storage_ep:-http://minio:9000}")"
+    if [[ "$norm_storage_ep" != "http://minio:9000" ]]; then
+      local ext_ak ext_sk
+      ext_ak="$(get_env_value_any "STORAGE_ACCESS_KEY_ID")"
+      ext_sk="$(get_env_value_any "STORAGE_SECRET_ACCESS_KEY")"
+      if [[ -z "$ext_ak" || -z "$ext_sk" ]]; then
+        err "主桶指向外部 S3 兼容端点 '${raw_storage_ep}' 时，请在 .env 显式填写 STORAGE_ACCESS_KEY_ID 与 STORAGE_SECRET_ACCESS_KEY；改用内置 MinIO 请设 STORAGE_ENDPOINT_URL=http://minio:9000。"
+        exit 2
+      fi
+    fi
+  fi
+}
+
 main() {
   if [[ -n "$TLS_MODE_ARG" ]]; then
     validate_tls_mode "$TLS_MODE_ARG" "--tls-mode"
@@ -1022,6 +1108,8 @@ main() {
   else
     info "Updating existing ${ENV_FILE} (existing permissions and secrets will be preserved)"
   fi
+
+  validate_core_storage_config
 
   # Resolve target domain
   local existing_domain domain domain_changed=0
@@ -1139,6 +1227,15 @@ main() {
   set_env_if_empty "DALTON_CORE_INTERNAL_SUBNET" "$DEFAULT_CORE_INTERNAL_SUBNET" "$INIT_DEFAULT_MARKER" || true
   remove_env_key "DALTON_TRUSTED_PROXIES"
   set_env_if_empty "DALTON_TRUSTED_PROXY_HOPS" "1" "$INIT_DEFAULT_MARKER" || true
+  local effective_storage_provider
+  effective_storage_provider="$(printf '%s' "$(get_env_value_any "STORAGE_PROVIDER")" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$effective_storage_provider" != "none" ]]; then
+    set_env_if_empty "STORAGE_PROVIDER" "s3" "$INIT_DEFAULT_MARKER" || true
+    set_env_if_empty "STORAGE_ENDPOINT_URL" "http://minio:9000" "$INIT_DEFAULT_MARKER" || true
+    set_env_if_empty "STORAGE_BUCKET_NAME" "dalton-storage" "$INIT_DEFAULT_MARKER" || true
+    set_env_if_empty "STORAGE_REGION" "us-east-1" "$INIT_DEFAULT_MARKER" || true
+    set_env_if_empty "STORAGE_ADDRESSING_STYLE" "path" "$INIT_DEFAULT_MARKER" || true
+  fi
   set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL" "http://minio:9000" "$INIT_DEFAULT_MARKER" || true
   set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME" "chat-uploads" "$INIT_DEFAULT_MARKER" || true
   set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_REGION" "us-east-1" "$INIT_DEFAULT_MARKER" || true

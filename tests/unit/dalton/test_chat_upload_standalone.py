@@ -1326,20 +1326,56 @@ class TestSandboxNetworkAndInitScript:
         class _S3ClientProto:
             def head_bucket(self, *, Bucket: str) -> dict[str, Any]: ...
             def create_bucket(self, **kwargs: Any) -> dict[str, Any]: ...
+            def get_bucket_policy(self, *, Bucket: str) -> dict[str, Any]: ...
             def delete_bucket_policy(self, *, Bucket: str) -> dict[str, Any]: ...
+            def get_bucket_versioning(self, *, Bucket: str) -> dict[str, Any]: ...
+            def put_bucket_versioning(self, *, Bucket: str, VersioningConfiguration: dict[str, Any]) -> dict[str, Any]: ...
+            def get_bucket_lifecycle_configuration(self, *, Bucket: str) -> dict[str, Any]: ...
+            def put_bucket_lifecycle_configuration(self, *, Bucket: str, LifecycleConfiguration: dict[str, Any]) -> dict[str, Any]: ...
 
         # 1. NoSuchBucketPolicy -> exit 0
         s3_no_policy = create_autospec(_S3ClientProto, instance=True)
+        ver_state: dict[str, str] = {}
+        lc_state: dict[str, list[dict[str, Any]]] = {}
+        s3_no_policy.get_bucket_policy.side_effect = ClientError(
+            {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
+            "GetBucketPolicy",
+        )
         s3_no_policy.delete_bucket_policy.side_effect = ClientError(
             {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
             "DeleteBucketPolicy",
+        )
+        s3_no_policy.get_bucket_versioning.side_effect = (
+            lambda *, Bucket: {"Status": ver_state[Bucket]} if Bucket in ver_state else {}
+        )
+        s3_no_policy.put_bucket_versioning.side_effect = (
+            lambda *, Bucket, VersioningConfiguration: ver_state.__setitem__(
+                Bucket, VersioningConfiguration["Status"]
+            )
+            or {}
+        )
+        s3_no_policy.get_bucket_lifecycle_configuration.side_effect = (
+            lambda *, Bucket: {"Rules": list(lc_state[Bucket])}
+            if Bucket in lc_state
+            else (_ for _ in ()).throw(
+                ClientError(
+                    {"Error": {"Code": "NoSuchLifecycleConfiguration", "Message": "none"}},
+                    "GetBucketLifecycleConfiguration",
+                )
+            )
+        )
+        s3_no_policy.put_bucket_lifecycle_configuration.side_effect = (
+            lambda *, Bucket, LifecycleConfiguration: lc_state.__setitem__(
+                Bucket, list(LifecycleConfiguration.get("Rules", []))
+            )
+            or {}
         )
         mock_boto_ok = create_autospec(boto3.client, return_value=s3_no_policy)
         with patch.object(boto3, "client", mock_boto_ok):
             assert minio_init.main() == 0
 
-        # 2. Other policy errors (AccessDenied, MethodNotAllowed, 404) -> exit non-zero
-        for err_code in ("AccessDenied", "MethodNotAllowed", "NotImplemented", "404"):
+        # 2. Policy errors outside the benign set (AccessDenied, InternalError) -> exit non-zero
+        for err_code in ("AccessDenied", "InternalError"):
             s3_fail = create_autospec(_S3ClientProto, instance=True)
             s3_fail.delete_bucket_policy.side_effect = ClientError(
                 {"Error": {"Code": err_code, "Message": "failed"}},

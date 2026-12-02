@@ -1,17 +1,29 @@
 #!/usr/bin/env python3
-"""Idempotent one-shot bucket initialization for Standalone Core MinIO.
+"""Idempotent one-shot bucket initialization for Standalone Core built-in MinIO.
 
-Creates the configured chat-uploads bucket if missing and clears any public
-bucket policy so objects remain strictly private behind the backend API and
-short-lived HMAC sandbox download relay.
+Applies unified bucket policy, versioning (Enabled), and per-role lifecycle rules
+via ``src.dalton.storage_bucket_rules.apply_bucket_rules``:
+- Built-in auxiliary buckets (``chat-uploads`` and optional transcription bucket)
+  receive ``ROLE_SECONDARY`` (strictly private, versioning Enabled, 7-day
+  ``<prefix>transcriptions/`` expiration, 30-day noncurrent expiration, and
+  expired delete-marker cleanup).
+- Built-in enabled main bucket (default ``dalton-storage``) receives ``ROLE_MAIN``
+  (anonymous ``s3:GetObject`` on current versions of ``<prefix>avatars/*`` only,
+  versioning Enabled, 2-day ``<prefix>uploads/`` expiration, 30-day noncurrent
+  expiration, and expired delete-marker cleanup).
+- External S3-compatible main buckets are skipped with an informational notice so
+  bucket policy, versioning, and lifecycle remain managed on the external service.
+- Unsupported Standalone Core layouts (``STORAGE_PROVIDER=oss``, legacy aliases
+  ``S3_BUCKET_NAME`` / ``S3_ENDPOINT_URL``, empty ``STORAGE_BUCKET_NAME=""``,
+  external auxiliary buckets, or main/auxiliary bucket name collisions) fail fast.
 """
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import sys
+from urllib.parse import urlsplit, urlunsplit
 
 import boto3
 from botocore.config import Config
@@ -23,28 +35,32 @@ if str(_REPO_ROOT) not in sys.path:
 
 try:
     from src.dalton.storage_bucket_rules import (
+        BucketRuleError,
         BucketRuleVerificationError,
         ROLE_MAIN,
         ROLE_SECONDARY,
         RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE,
-        build_bucket_policy,
+        apply_bucket_rules,
         merge_lifecycle_rules,
         normalize_key_prefix,
-        verify_bucket_policy,
         verify_lifecycle_rules,
     )
 except ImportError:
     from dalton.storage_bucket_rules import (  # type: ignore[no-redef]
+        BucketRuleError,
         BucketRuleVerificationError,
         ROLE_MAIN,
         ROLE_SECONDARY,
         RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE,
-        build_bucket_policy,
+        apply_bucket_rules,
         merge_lifecycle_rules,
         normalize_key_prefix,
-        verify_bucket_policy,
         verify_lifecycle_rules,
     )
+
+BUILTIN_MINIO_ENDPOINT = "http://minio:9000"
+CORE_DEFAULT_MAIN_BUCKET = "dalton-storage"
+CORE_ALLOWED_PROVIDERS = frozenset({"s3", "none"})
 
 
 def _env(primary: str, *fallbacks: str, default: str = "") -> str:
@@ -53,6 +69,28 @@ def _env(primary: str, *fallbacks: str, default: str = "") -> str:
         if val:
             return val
     return default
+
+
+def _normalize_endpoint(url: str | None) -> str:
+    raw = (url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    try:
+        has_scheme = "://" in raw
+        parts = urlsplit(raw if has_scheme else f"//{raw}")
+        if parts.hostname is not None:
+            host = parts.hostname.lower()
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = parts.port
+            netloc = f"{host}:{port}" if port is not None else host
+            path = parts.path.rstrip("/") if not (parts.query or parts.fragment) else parts.path
+            if has_scheme:
+                return urlunsplit((parts.scheme.lower(), netloc, path, parts.query, parts.fragment))
+            return urlunsplit(("", netloc, path, parts.query, parts.fragment)).lstrip("/")
+    except Exception:
+        pass
+    return raw.lower()
 
 
 def _format_sdk_error(exc: BaseException, *, operation: str) -> str:
@@ -76,7 +114,7 @@ def _format_sdk_error(exc: BaseException, *, operation: str) -> str:
     return ", ".join(parts)
 
 
-def _ensure_private_bucket(
+def _ensure_bucket_exists(
     client: object,
     *,
     bucket: str,
@@ -85,7 +123,8 @@ def _ensure_private_bucket(
 ) -> int:
     try:
         client.head_bucket(Bucket=bucket)  # type: ignore[attr-defined]
-        print(f"[minio-init] Bucket '{bucket}' already exists.", flush=True)
+        print(f"[minio-init] Bucket '{bucket}' already exists at {endpoint}.", flush=True)
+        return 0
     except ClientError as exc:
         code = str(exc.response.get("Error", {}).get("Code", ""))
         status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) or 0)
@@ -102,14 +141,14 @@ def _ensure_private_bucket(
                     file=sys.stderr,
                 )
                 return 1
-            print(f"[minio-init] Created bucket '{bucket}'.", flush=True)
-        else:
-            print(
-                f"[minio-init] ERROR checking bucket '{bucket}': "
-                f"{_format_sdk_error(exc, operation='HeadBucket')}",
-                file=sys.stderr,
-            )
-            return 1
+            print(f"[minio-init] Created bucket '{bucket}' at {endpoint}.", flush=True)
+            return 0
+        print(
+            f"[minio-init] ERROR checking bucket '{bucket}': "
+            f"{_format_sdk_error(exc, operation='HeadBucket')}",
+            file=sys.stderr,
+        )
+        return 1
     except Exception as exc:
         print(
             f"[minio-init] ERROR checking bucket '{bucket}': "
@@ -118,88 +157,43 @@ def _ensure_private_bucket(
         )
         return 1
 
-    # Ensure no anonymous public policy is attached.
-    try:
-        client.delete_bucket_policy(Bucket=bucket)  # type: ignore[attr-defined]
-    except ClientError as exc:
-        code = str(exc.response.get("Error", {}).get("Code", ""))
-        if code != "NoSuchBucketPolicy":
-            print(
-                f"[minio-init] ERROR clearing bucket policy on '{bucket}': "
-                f"{_format_sdk_error(exc, operation='DeleteBucketPolicy')}",
-                file=sys.stderr,
-            )
-            return 1
-    except Exception as exc:
-        print(
-            f"[minio-init] ERROR clearing bucket policy on '{bucket}': "
-            f"{_format_sdk_error(exc, operation='DeleteBucketPolicy')}",
-            file=sys.stderr,
-        )
-        return 1
 
-    try:
-        client.head_bucket(Bucket=bucket)  # type: ignore[attr-defined]
-    except Exception as exc:
-        print(
-            f"[minio-init] ERROR verifying bucket '{bucket}': "
-            f"{_format_sdk_error(exc, operation='HeadBucket')}",
-            file=sys.stderr,
-        )
-        return 1
-    print(f"[minio-init] Verified private bucket '{bucket}' at {endpoint}.", flush=True)
-    return 0
-
-
-def _ensure_main_avatars_policy(
+def _apply_managed_bucket_rules(
     client: object,
     *,
     bucket: str,
+    role: str,
     key_prefix: str,
     endpoint: str,
+    uploads_expire_days: int = 2,
 ) -> int:
-    """Grant anonymous s3:GetObject ONLY on current versions of ``<prefix>avatars/*``."""
-    prefix = normalize_key_prefix(key_prefix)
-    policy_doc = build_bucket_policy(bucket=bucket, role=ROLE_MAIN, key_prefix=prefix)
-    assert policy_doc is not None
+    """Apply and read-back verify policy, versioning, and lifecycle rules for ``role``."""
     try:
-        client.put_bucket_policy(  # type: ignore[attr-defined]
-            Bucket=bucket,
-            Policy=json.dumps(policy_doc, separators=(",", ":")),
+        res = apply_bucket_rules(
+            client,
+            bucket=bucket,
+            role=role,
+            key_prefix=key_prefix,
+            uploads_expire_days=uploads_expire_days,
         )
-    except Exception as exc:
+    except BucketRuleError as exc:
         print(
-            f"[minio-init] ERROR setting avatars read-only policy on '{bucket}': "
-            f"{_format_sdk_error(exc, operation='PutBucketPolicy')}",
+            f"[minio-init] ERROR applying {role} rules on '{bucket}': {exc}",
             file=sys.stderr,
         )
         return 1
-
-    try:
-        resp = client.get_bucket_policy(Bucket=bucket)  # type: ignore[attr-defined]
     except Exception as exc:
         print(
-            f"[minio-init] ERROR verifying avatars read-only policy on '{bucket}': "
-            f"{_format_sdk_error(exc, operation='GetBucketPolicy')}",
+            f"[minio-init] ERROR applying {role} rules on '{bucket}': "
+            f"{_format_sdk_error(exc, operation='ApplyBucketRules')}",
             file=sys.stderr,
         )
         return 1
-
-    if isinstance(resp, dict):
-        raw = resp.get("Policy")
-        actual = json.loads(raw) if isinstance(raw, str) and raw else (raw if isinstance(raw, dict) else None)
-        try:
-            verify_bucket_policy(actual, bucket=bucket, role=ROLE_MAIN, key_prefix=prefix)
-        except BucketRuleVerificationError as exc:
-            print(
-                f"[minio-init] ERROR avatars policy verification failed on '{bucket}': {exc}",
-                file=sys.stderr,
-            )
-            return 1
 
     print(
-        f"[minio-init] Verified avatars read-only policy on main bucket '{bucket}' "
-        f"(prefix='{prefix}') at {endpoint}.",
+        f"[minio-init] Verified {res.role} rules on bucket '{res.bucket}' "
+        f"(prefix='{res.key_prefix}', versioning={res.versioning_status}, "
+        f"rules={','.join(res.managed_rule_ids)}) at {endpoint}.",
         flush=True,
     )
     return 0
@@ -295,47 +289,125 @@ def _ensure_secondary_lifecycle(
     return 0
 
 
-def _resolve_main_storage_bucket() -> str:
-    if "STORAGE_BUCKET_NAME" in os.environ:
-        return (os.environ.get("STORAGE_BUCKET_NAME") or "").strip()
-    return (os.environ.get("S3_BUCKET_NAME") or "").strip()
-
-
 def main() -> int:
-    endpoint = _env(
-        "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL",
-        "STORAGE_ENDPOINT_URL",
-        default="http://minio:9000",
-    ).rstrip("/")
-    bucket = _env(
-        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME",
-        "STORAGE_BUCKET_NAME",
-        default="chat-uploads",
-    )
-    access_key = _env(
-        "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID",
-        "MINIO_ROOT_USER",
-        "STORAGE_ACCESS_KEY_ID",
-    )
-    secret_key = _env(
-        "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY",
-        "MINIO_ROOT_PASSWORD",
-        "STORAGE_SECRET_ACCESS_KEY",
-    )
-    region = _env(
-        "DALTON_CHAT_UPLOAD_STORAGE_REGION",
-        "STORAGE_REGION",
-        default="us-east-1",
-    )
-    addressing_style = _env(
-        "DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE",
-        "STORAGE_ADDRESSING_STYLE",
-        default="path",
-    ).lower()
+    # 1. Reject deprecated S3_* aliases in Standalone Core.
+    for legacy_key, std_key in (
+        ("S3_BUCKET_NAME", "STORAGE_BUCKET_NAME"),
+        ("S3_ENDPOINT_URL", "STORAGE_ENDPOINT_URL"),
+    ):
+        if legacy_key in os.environ:
+            print(
+                f"[minio-init] ERROR: 核心安装请改用标准变量 {std_key} 替代旧别名 {legacy_key}"
+                f"（关闭主存储请设 STORAGE_PROVIDER=none 并移除 {legacy_key}）。",
+                file=sys.stderr,
+            )
+            return 1
 
-    if not bucket:
-        print("[minio-init] ERROR: bucket name is empty.", file=sys.stderr)
+    # 2. Validate auxiliary endpoints stay on built-in MinIO (http://minio:9000).
+    raw_chat_ep = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL") or "").strip()
+    endpoint = _normalize_endpoint(raw_chat_ep or BUILTIN_MINIO_ENDPOINT)
+    if endpoint != BUILTIN_MINIO_ENDPOINT:
+        print(
+            "[minio-init] ERROR: 核心安装辅桶仅支持内置 MinIO（http://minio:9000），"
+            f"当前 DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL='{raw_chat_ep}'；请改回 http://minio:9000。",
+            file=sys.stderr,
+        )
         return 1
+
+    chat_bucket = _env("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME", default="chat-uploads")
+    if not chat_bucket:
+        print("[minio-init] ERROR: chat upload bucket name is empty.", file=sys.stderr)
+        return 1
+
+    asr_bucket = _env("DALTON_ASR_STORAGE_BUCKET_NAME")
+    raw_asr_ep = (os.getenv("DALTON_ASR_STORAGE_ENDPOINT_URL") or "").strip()
+    asr_endpoint = _normalize_endpoint(raw_asr_ep or BUILTIN_MINIO_ENDPOINT)
+    if (asr_bucket or raw_asr_ep) and asr_endpoint != BUILTIN_MINIO_ENDPOINT:
+        print(
+            "[minio-init] ERROR: 核心安装辅桶仅支持内置 MinIO（http://minio:9000），"
+            f"当前 DALTON_ASR_STORAGE_ENDPOINT_URL='{raw_asr_ep}'；请改回 http://minio:9000。",
+            file=sys.stderr,
+        )
+        return 1
+
+    # 3. Validate main-storage provider, bucket name, and endpoint topology.
+    raw_provider = (os.getenv("STORAGE_PROVIDER") or "").strip()
+    storage_provider = raw_provider.lower()
+    if storage_provider and storage_provider not in CORE_ALLOWED_PROVIDERS:
+        print(
+            "[minio-init] ERROR: 核心安装的主存储请用 S3 兼容服务（内置 MinIO 或外部 S3），"
+            f"当前 STORAGE_PROVIDER='{raw_provider}'；请改设为 STORAGE_PROVIDER=s3 或 STORAGE_PROVIDER=none。",
+            file=sys.stderr,
+        )
+        return 1
+
+    storage_bucket = ""
+    if storage_provider != "none":
+        if "STORAGE_BUCKET_NAME" in os.environ:
+            storage_bucket = (os.environ.get("STORAGE_BUCKET_NAME") or "").strip()
+            if not storage_bucket:
+                print(
+                    "[minio-init] ERROR: 核心安装检测到空串 STORAGE_BUCKET_NAME；"
+                    "关闭主存储请设 STORAGE_PROVIDER=none 并移除该空赋值，"
+                    "启用主存储请填写非空 STORAGE_BUCKET_NAME（默认 dalton-storage）。",
+                    file=sys.stderr,
+                )
+                return 1
+        elif storage_provider == "s3":
+            storage_bucket = CORE_DEFAULT_MAIN_BUCKET
+
+    storage_endpoint = BUILTIN_MINIO_ENDPOINT
+    main_is_builtin = True
+    if storage_bucket:
+        if storage_bucket == chat_bucket:
+            print(
+                f"[minio-init] ERROR: 主桶 STORAGE_BUCKET_NAME='{storage_bucket}' 与聊天辅桶 "
+                f"DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME='{chat_bucket}' 同名；请为主桶和辅桶配置不同桶名"
+                "（默认主桶 dalton-storage、辅桶 chat-uploads）。",
+                file=sys.stderr,
+            )
+            return 1
+        if asr_bucket and storage_bucket == asr_bucket:
+            print(
+                f"[minio-init] ERROR: 主桶 STORAGE_BUCKET_NAME='{storage_bucket}' 与转写辅桶 "
+                f"DALTON_ASR_STORAGE_BUCKET_NAME='{asr_bucket}' 同名；请为主桶和辅桶配置不同桶名"
+                "（默认主桶 dalton-storage、转写桶 transcriptions）。",
+                file=sys.stderr,
+            )
+            return 1
+        raw_storage_ep = (os.getenv("STORAGE_ENDPOINT_URL") or "").strip()
+        storage_endpoint = _normalize_endpoint(raw_storage_ep or BUILTIN_MINIO_ENDPOINT)
+        main_is_builtin = storage_endpoint == BUILTIN_MINIO_ENDPOINT
+
+    uploads_expire_days = 2
+    if storage_bucket and main_is_builtin:
+        raw_days = (os.getenv("DALTON_UPLOADS_EXPIRE_DAYS") or "").strip()
+        if raw_days:
+            try:
+                uploads_expire_days = int(raw_days)
+            except ValueError:
+                print(
+                    f"[minio-init] ERROR: DALTON_UPLOADS_EXPIRE_DAYS='{raw_days}' must be 1 or 2.",
+                    file=sys.stderr,
+                )
+                return 1
+
+    # 4. Build S3 client strictly for built-in MinIO (never fall back to external main credentials).
+    if main_is_builtin:
+        access_key = _env(
+            "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID",
+            "MINIO_ROOT_USER",
+            "STORAGE_ACCESS_KEY_ID",
+        )
+        secret_key = _env(
+            "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY",
+            "MINIO_ROOT_PASSWORD",
+            "STORAGE_SECRET_ACCESS_KEY",
+        )
+    else:
+        access_key = _env("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID", "MINIO_ROOT_USER")
+        secret_key = _env("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY", "MINIO_ROOT_PASSWORD")
+
     if not access_key or not secret_key:
         print(
             "[minio-init] ERROR: MinIO credentials are missing "
@@ -343,6 +415,9 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    region = _env("DALTON_CHAT_UPLOAD_STORAGE_REGION", default="us-east-1")
+    addressing_style = _env("DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE", default="path").lower()
 
     client = boto3.client(
         "s3",
@@ -359,68 +434,91 @@ def main() -> int:
         ),
     )
 
-    initialized: set[tuple[str, str]] = set()
+    initialized_buckets: set[str] = set()
+    applied_secondary: set[tuple[str, str]] = set()
 
-    rc = _ensure_private_bucket(client, bucket=bucket, region=region, endpoint=endpoint)
+    # 5. Built-in chat-uploads auxiliary bucket -> ROLE_SECONDARY.
+    rc = _ensure_bucket_exists(client, bucket=chat_bucket, region=region, endpoint=endpoint)
     if rc != 0:
         return rc
-    initialized.add((endpoint, bucket))
+    initialized_buckets.add(chat_bucket)
 
-    # Optional general main-storage bucket initialization when STORAGE_BUCKET_NAME
-    # (or S3_BUCKET_NAME) is set on the same MinIO endpoint. Keep all prefixes private
-    # except current-version anonymous s3:GetObject on <STORAGE_KEY_PREFIX>avatars/*.
-    storage_provider = (os.getenv("STORAGE_PROVIDER") or "").strip().lower()
-    storage_bucket = _resolve_main_storage_bucket() if storage_provider != "none" else ""
-    main_bucket_on_endpoint = ""
-    if storage_bucket:
-        storage_endpoint = _env(
-            "STORAGE_ENDPOINT_URL", "S3_ENDPOINT_URL", default=endpoint
-        ).rstrip("/")
-        if storage_endpoint == endpoint:
-            main_bucket_on_endpoint = storage_bucket
-            if (storage_endpoint, storage_bucket) not in initialized:
-                storage_region = _env("STORAGE_REGION", "S3_REGION", default=region)
-                rc = _ensure_private_bucket(
-                    client,
-                    bucket=storage_bucket,
-                    region=storage_region,
-                    endpoint=storage_endpoint,
-                )
-                if rc != 0:
-                    return rc
-                initialized.add((storage_endpoint, storage_bucket))
-            rc = _ensure_main_avatars_policy(
+    chat_prefix = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_KEY_PREFIX") or "").strip()
+    rc = _apply_managed_bucket_rules(
+        client,
+        bucket=chat_bucket,
+        role=ROLE_SECONDARY,
+        key_prefix=chat_prefix,
+        endpoint=endpoint,
+    )
+    if rc != 0:
+        return rc
+    applied_secondary.add((chat_bucket, normalize_key_prefix(chat_prefix)))
+
+    # 6. Main bucket -> ROLE_MAIN on built-in MinIO, or skip when disabled / external.
+    if storage_provider == "none":
+        print(
+            "[minio-init] STORAGE_PROVIDER=none; skipping main bucket initialization.",
+            flush=True,
+        )
+    elif storage_bucket:
+        if not main_is_builtin:
+            print(
+                f"[minio-init] Main bucket '{storage_bucket}' uses external S3 endpoint "
+                f"'{storage_endpoint}'; skipping bucket creation and rule application "
+                "(manage bucket policy, versioning, and lifecycle on the external S3 service).",
+                flush=True,
+            )
+        else:
+            storage_region = _env("STORAGE_REGION", default=region)
+            rc = _ensure_bucket_exists(
                 client,
                 bucket=storage_bucket,
-                key_prefix=os.getenv("STORAGE_KEY_PREFIX", ""),
+                region=storage_region,
                 endpoint=storage_endpoint,
             )
             if rc != 0:
                 return rc
+            initialized_buckets.add(storage_bucket)
 
-    # Optional transcription bucket initialization when DALTON_ASR_STORAGE_BUCKET_NAME is set
-    # against the same MinIO endpoint (keeps default Core behavior unchanged when unset).
-    asr_bucket = _env("DALTON_ASR_STORAGE_BUCKET_NAME")
+            rc = _apply_managed_bucket_rules(
+                client,
+                bucket=storage_bucket,
+                role=ROLE_MAIN,
+                key_prefix=os.getenv("STORAGE_KEY_PREFIX", ""),
+                endpoint=storage_endpoint,
+                uploads_expire_days=uploads_expire_days,
+            )
+            if rc != 0:
+                return rc
+
+    # 7. Optional built-in transcription auxiliary bucket -> ROLE_SECONDARY.
     if asr_bucket:
-        asr_endpoint = _env("DALTON_ASR_STORAGE_ENDPOINT_URL", default=endpoint).rstrip("/")
-        if asr_endpoint == endpoint:
-            if (asr_endpoint, asr_bucket) not in initialized:
-                asr_region = _env("DALTON_ASR_STORAGE_REGION", default=region)
-                rc = _ensure_private_bucket(
-                    client, bucket=asr_bucket, region=asr_region, endpoint=asr_endpoint
-                )
-                if rc != 0:
-                    return rc
-                initialized.add((asr_endpoint, asr_bucket))
-            if asr_bucket != main_bucket_on_endpoint:
-                rc = _ensure_secondary_lifecycle(
-                    client,
-                    bucket=asr_bucket,
-                    key_prefix=os.getenv("DALTON_ASR_STORAGE_KEY_PREFIX", ""),
-                    endpoint=asr_endpoint,
-                )
-                if rc != 0:
-                    return rc
+        if asr_bucket not in initialized_buckets:
+            asr_region = _env("DALTON_ASR_STORAGE_REGION", default=region)
+            rc = _ensure_bucket_exists(
+                client,
+                bucket=asr_bucket,
+                region=asr_region,
+                endpoint=asr_endpoint,
+            )
+            if rc != 0:
+                return rc
+            initialized_buckets.add(asr_bucket)
+
+        asr_prefix = (os.getenv("DALTON_ASR_STORAGE_KEY_PREFIX") or "").strip()
+        asr_key = (asr_bucket, normalize_key_prefix(asr_prefix))
+        if asr_key not in applied_secondary:
+            rc = _apply_managed_bucket_rules(
+                client,
+                bucket=asr_bucket,
+                role=ROLE_SECONDARY,
+                key_prefix=asr_prefix,
+                endpoint=asr_endpoint,
+            )
+            if rc != 0:
+                return rc
+            applied_secondary.add(asr_key)
 
     return 0
 

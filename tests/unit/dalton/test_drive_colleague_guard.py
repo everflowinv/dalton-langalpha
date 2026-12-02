@@ -613,14 +613,55 @@ def _load_minio_init_module():
     return mod
 
 
+def _make_stateful_minio_s3(s3_spec):
+    fake = create_autospec(s3_spec)
+    ver_state = {}
+    lc_state = {}
+
+    def _get_lc(*, Bucket, **_kw):
+        if Bucket not in lc_state:
+            raise ClientError(
+                {"Error": {"Code": "NoSuchLifecycleConfiguration", "Message": "none"}},
+                "GetBucketLifecycleConfiguration",
+            )
+        return {"Rules": list(lc_state[Bucket])}
+
+    fake.get_bucket_policy.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
+        "GetBucketPolicy",
+    )
+    fake.delete_bucket_policy.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
+        "DeleteBucketPolicy",
+    )
+    fake.get_bucket_versioning.side_effect = (
+        lambda *, Bucket, **_kw: {"Status": ver_state[Bucket]} if Bucket in ver_state else {}
+    )
+    fake.put_bucket_versioning.side_effect = (
+        lambda *, Bucket, VersioningConfiguration, **_kw: ver_state.__setitem__(
+            Bucket, VersioningConfiguration["Status"]
+        )
+        or {}
+    )
+    fake.get_bucket_lifecycle_configuration.side_effect = _get_lc
+    fake.put_bucket_lifecycle_configuration.side_effect = (
+        lambda *, Bucket, LifecycleConfiguration, **_kw: lc_state.__setitem__(
+            Bucket, list(LifecycleConfiguration.get("Rules", []))
+        )
+        or {}
+    )
+    return fake, ver_state, lc_state
+
+
 def test_minio_init_skips_lifecycle_writes_and_keeps_policy_error_semantics(monkeypatch):
-    """Standalone MinIO init does not write lifecycle rules and fails on policy errors other than NoSuchBucketPolicy."""
+    """Standalone MinIO init applies unified secondary rules on NoSuchBucketPolicy and fails on policy errors like AccessDenied."""
     minio_init = _load_minio_init_module()
 
     monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "http://minio:9000")
     monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME", "chat-uploads")
     monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID", "ak")
     monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY", "sk")
+    monkeypatch.delenv("STORAGE_PROVIDER", raising=False)
     monkeypatch.delenv("STORAGE_BUCKET_NAME", raising=False)
     monkeypatch.delenv("DALTON_ASR_STORAGE_BUCKET_NAME", raising=False)
 
@@ -632,22 +673,22 @@ def test_minio_init_skips_lifecycle_writes_and_keeps_policy_error_semantics(monk
         region_name="us-east-1",
     )
 
-    # 1. NoSuchBucketPolicy -> exit 0, and lifecycle APIs are never touched.
-    fake_ok = create_autospec(s3_spec)
-    fake_ok.delete_bucket_policy.side_effect = ClientError(
-        {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
-        "DeleteBucketPolicy",
-    )
+    # 1. NoSuchBucketPolicy -> exit 0, versioning Enabled, secondary lifecycle rules written.
+    fake_ok, ver_state, lc_state = _make_stateful_minio_s3(s3_spec)
     monkeypatch.setattr(
         minio_init.boto3,
         "client",
         create_autospec(boto3.session.Session().client, return_value=fake_ok),
     )
     assert minio_init.main() == 0
-    fake_ok.get_bucket_lifecycle_configuration.assert_not_called()
-    fake_ok.put_bucket_lifecycle_configuration.assert_not_called()
+    assert ver_state["chat-uploads"] == "Enabled"
+    assert {r["ID"] for r in lc_state["chat-uploads"]} == {
+        "dalton-transcription-audio-expire",
+        "dalton-noncurrent-expire",
+        "dalton-expired-delete-marker",
+    }
 
-    # 2. Other policy errors (e.g., AccessDenied) still fail with exit 1.
+    # 2. Other policy errors (e.g., AccessDenied) still fail with exit 1 before writing lifecycle.
     fake_fail = create_autospec(s3_spec)
     fake_fail.delete_bucket_policy.side_effect = ClientError(
         {"Error": {"Code": "AccessDenied", "Message": "denied"}},
@@ -663,7 +704,7 @@ def test_minio_init_skips_lifecycle_writes_and_keeps_policy_error_semantics(monk
 
 
 def test_minio_init_dedups_asr_bucket_by_endpoint_and_bucket_name(monkeypatch):
-    """ASR bucket deduplication keys on (endpoint, bucket), not bucket name alone."""
+    """External main bucket is skipped while built-in ASR bucket is initialized; main/aux same bucket name is rejected."""
     minio_init = _load_minio_init_module()
 
     s3_spec = boto3.client(
@@ -674,8 +715,8 @@ def test_minio_init_dedups_asr_bucket_by_endpoint_and_bucket_name(monkeypatch):
         region_name="us-east-1",
     )
 
-    # Case 1: STORAGE_BUCKET_NAME is on external S3 while ASR uses the same bucket name on local MinIO.
-    fake_s3 = create_autospec(s3_spec)
+    # Case 1: STORAGE_BUCKET_NAME is on external S3 while ASR uses a distinct bucket on local MinIO.
+    fake_s3, _ver, _lc = _make_stateful_minio_s3(s3_spec)
     monkeypatch.setattr(
         minio_init.boto3,
         "client",
@@ -685,29 +726,35 @@ def test_minio_init_dedups_asr_bucket_by_endpoint_and_bucket_name(monkeypatch):
     monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME", "chat-uploads")
     monkeypatch.setenv("MINIO_ROOT_USER", "ak")
     monkeypatch.setenv("MINIO_ROOT_PASSWORD", "sk")
+    monkeypatch.setenv("STORAGE_PROVIDER", "s3")
     monkeypatch.setenv("STORAGE_ENDPOINT_URL", "https://s3.external.example")
-    monkeypatch.setenv("STORAGE_BUCKET_NAME", "shared-media")
+    monkeypatch.setenv("STORAGE_BUCKET_NAME", "external-main")
     monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://minio:9000")
-    monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "shared-media")
+    monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "transcriptions")
 
     assert minio_init.main() == 0
     cleared = [call.kwargs["Bucket"] for call in fake_s3.delete_bucket_policy.call_args_list]
-    assert cleared == ["chat-uploads", "shared-media"]
+    assert cleared == ["chat-uploads", "transcriptions"]
 
-    # Case 2: Both STORAGE_BUCKET_NAME and ASR point to the same local MinIO endpoint and bucket -> init once.
-    fake_s3_same = create_autospec(s3_spec)
+    # Case 2: Main bucket and ASR sharing the same bucket name is rejected.
+    monkeypatch.setenv("STORAGE_BUCKET_NAME", "transcriptions")
+    assert minio_init.main() == 1
+
+    # Case 3: ASR sharing chat-uploads on built-in MinIO with same prefix initializes once.
+    fake_s3_same, _ver2, _lc2 = _make_stateful_minio_s3(s3_spec)
     monkeypatch.setattr(
         minio_init.boto3,
         "client",
         create_autospec(boto3.session.Session().client, return_value=fake_s3_same),
     )
-    monkeypatch.setenv("STORAGE_ENDPOINT_URL", "http://minio:9000")
-
+    monkeypatch.setenv("STORAGE_BUCKET_NAME", "external-main")
+    monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "chat-uploads")
+    monkeypatch.delenv("DALTON_ASR_STORAGE_KEY_PREFIX", raising=False)
     assert minio_init.main() == 0
     cleared_same = [
         call.kwargs["Bucket"] for call in fake_s3_same.delete_bucket_policy.call_args_list
     ]
-    assert cleared_same == ["chat-uploads", "shared-media"]
+    assert cleared_same == ["chat-uploads"]
 
 
 def test_langalpha_doc_drive_guide_leads_with_the_administrators_switch():
