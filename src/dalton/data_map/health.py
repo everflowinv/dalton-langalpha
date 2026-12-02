@@ -894,7 +894,15 @@ async def _run_single_probe(
                 if latest_raw is None:
                     latest_raw = extract_latest_date(outcome)
                 latest_date = str(latest_raw).strip()[:32] if latest_raw else None
-                for k in ("total_cards", "min_date", "count", "window_days"):
+                for k in (
+                    "total_cards",
+                    "min_date",
+                    "count",
+                    "window_days",
+                    "stale",
+                    "stale_days",
+                    "warnings",
+                ):
                     if k in outcome and outcome[k] is not None:
                         detail[k] = outcome[k]
             _record_public_stdio_probe_sample(source_id, ok=True)
@@ -956,6 +964,7 @@ async def _execute_probes(
     research_host_caller: Callable[..., Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, set[str]]:
     from src.dalton.capabilities import (
+        RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP,
         CapabilityId,
         effective_capabilities,
         is_batch4_connectors_enabled,
@@ -1028,6 +1037,35 @@ async def _execute_probes(
                     and is_bridge_route_enabled(rid_s, capabilities=active_caps)
                 ):
                     routes_to_probe.append((rid_s, str(entry.get("category") or "research").strip()))
+        # Supplement with enabled research-host-only connectors (e.g., `bbg`) in `b3b_steady`
+        # so both health probing and the cached data map share the merged catalog.
+        seen_probe_ids = {rid for rid, _cat in routes_to_probe}
+        for rid_s in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
+            if (
+                rid_s not in seen_probe_ids
+                and rid_s not in handoff_routes
+                and is_research_source_enabled(rid_s, capabilities=active_caps)
+            ):
+                entry = yaml_routes.get(rid_s)
+                cat = (
+                    str(entry.get("category") or "macro").strip()
+                    if isinstance(entry, Mapping)
+                    else "macro"
+                )
+                routes_to_probe.append((rid_s, cat))
+                seen_probe_ids.add(rid_s)
+                if catalog_routes is not None:
+                    catalog_routes.append(
+                        {
+                            "id": rid_s,
+                            "category": cat,
+                            "title": (
+                                str(entry.get("title") or rid_s).strip()
+                                if isinstance(entry, Mapping)
+                                else rid_s
+                            ),
+                        }
+                    )
     elif b4_active:
         # Batch 4 cutover active (`b4_forwarding` / `b4_discord_only`): do NOT call legacy `:8960`
         # `catalog()`; probe every enabled route declared in `sources.yaml` via its dedicated target.
@@ -1216,6 +1254,16 @@ async def _execute_probes(
                         )
                         if not isinstance(items, list) or not items:
                             raise RuntimeError("空结果")
+                    elif r_id == "bbg":
+                        bbg_status = str(res.get("status") or "").strip().lower()
+                        if bbg_status in ("source_missing", "invalid_source"):
+                            bbg_warnings = res.get("warnings")
+                            first_warn = (
+                                str(bbg_warnings[0]).strip()
+                                if isinstance(bbg_warnings, list) and bbg_warnings
+                                else bbg_status
+                            )
+                            raise RuntimeError(first_warn or bbg_status)
                 return res
 
             adopted_expanded = False
@@ -1250,6 +1298,20 @@ async def _execute_probes(
                         (d for d in dates if _DATE_PREFIX_RE.fullmatch(d)), default=None
                     )
                     return {"latest_date": latest}
+                if r_id == "bbg":
+                    bbg_outcome: dict[str, Any] = {
+                        "latest_date": res.get("as_of") or extract_latest_date(res)
+                    }
+                    if res.get("stale") is True:
+                        bbg_outcome["stale"] = True
+                        if res.get("stale_days") is not None:
+                            bbg_outcome["stale_days"] = res.get("stale_days")
+                    bbg_warnings = res.get("warnings")
+                    if isinstance(bbg_warnings, list) and bbg_warnings:
+                        bbg_outcome["warnings"] = [
+                            str(w) for w in bbg_warnings if str(w).strip()
+                        ]
+                    return bbg_outcome
             outcome: dict[str, Any] = {"latest_date": extract_latest_date(res)}
             if r_windowed and adopted_expanded:
                 outcome["window_days"] = PROBE_WINDOW_DAYS_EXPANDED

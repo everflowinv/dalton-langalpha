@@ -1956,7 +1956,6 @@ BRIDGE_ROUTE_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyT
         "estimates": CapabilityId.ESTIMATES,
         "cn-hk": CapabilityId.CN_HK,
         "market-regime": CapabilityId.DATA_JOBS,
-        "bbg": CapabilityId.BBG,
         "xueqiu": CapabilityId.COMMUNITY_SOURCES,
         "employee": CapabilityId.COMMUNITY_SOURCES,
         "last30days": CapabilityId.COMMUNITY_SOURCES,
@@ -1964,6 +1963,14 @@ BRIDGE_ROUTE_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyT
         "sec": CORE_CAPABILITY,
         "fred": CORE_CAPABILITY,
         "treasury": CORE_CAPABILITY,
+    }
+)
+
+# Routes that exist ONLY on `dalton-research-host` (never served by the legacy
+# `researchdata` bridge); inactive whenever research-host connectors are disabled.
+RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyType(
+    {
+        "bbg": CapabilityId.BBG,
     }
 )
 
@@ -1976,6 +1983,12 @@ def is_research_source_enabled(
     """Return True iff the given research connector/source capability is enabled (independent of legacy bridge)."""
     active = effective_capabilities() if capabilities is None else capabilities
     cleaned = str(source_id or "").strip()
+    if cleaned in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
+        if not is_batch3_connectors_enabled():
+            return False
+        return is_capability_requirement_satisfied(
+            RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP[cleaned], active
+        )
     if cleaned not in BRIDGE_ROUTE_CAPABILITY_MAP:
         return False
     return is_capability_requirement_satisfied(BRIDGE_ROUTE_CAPABILITY_MAP[cleaned], active)
@@ -1987,10 +2000,13 @@ def is_bridge_route_enabled(
     capabilities: frozenset[CapabilityId] | None = None,
 ) -> bool:
     """Return True iff ``researchdata_bridge`` and the route's own capability are enabled."""
+    cleaned = str(route_id or "").strip()
+    if cleaned in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
+        return False
     active = effective_capabilities() if capabilities is None else capabilities
     if CapabilityId.RESEARCHDATA_BRIDGE not in active:
         return False
-    req = BRIDGE_ROUTE_CAPABILITY_MAP.get(str(route_id or "").strip())
+    req = BRIDGE_ROUTE_CAPABILITY_MAP.get(cleaned)
     if req is not None:
         return is_capability_requirement_satisfied(req, active)
     return True

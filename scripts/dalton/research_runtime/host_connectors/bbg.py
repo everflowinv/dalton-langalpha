@@ -9,11 +9,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import re
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from scripts.dalton.research_runtime import bbg_csv as _bbg_csv
 from src.dalton.capabilities import CapabilityId
@@ -99,13 +98,11 @@ class BbgConnector:
         self,
         *,
         data_root: Path | str,
-        reference_date_fn: Callable[[], date] | None = None,
+        now_utc_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.data_root = Path(data_root).expanduser().resolve()
         self.csv_path = self.data_root / "temp" / "bbg_data_latest.csv"
-        self._reference_date_fn = reference_date_fn or (
-            lambda: max(date.today(), datetime.now(ZoneInfo("Asia/Shanghai")).date())
-        )
+        self._now_utc_fn = now_utc_fn or (lambda: datetime.now(timezone.utc))
         self._cache: tuple[int, int, list[Any]] | None = None
 
     def list_tools(self) -> list[dict[str, Any]]:
@@ -201,17 +198,24 @@ class BbgConnector:
         latest_dates = [s.latest_date for s in parsed if s.latest_date]
         as_of = max(latest_dates) if latest_dates else None
 
-        ref_date = self._reference_date_fn()
-        file_stale = max(0, (ref_date - mtime_utc.date()).days)
-        data_stale = (
-            max(0, (ref_date - date.fromisoformat(as_of)).days) if as_of is not None else None
+        now_utc = self._now_utc_fn()
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+        else:
+            now_utc = now_utc.astimezone(timezone.utc)
+        file_age = max(timedelta(0), now_utc - mtime_utc)
+        file_stale_days = file_age.days
+        file_stale = file_age > timedelta(days=BBG_STALE_DAYS)
+        data_stale_days = (
+            max(0, (now_utc.date() - date.fromisoformat(as_of)).days) if as_of is not None else None
         )
-        stale_days_val = max(d for d in (file_stale, data_stale) if d is not None)
-        stale = stale_days_val > BBG_STALE_DAYS
+        data_stale = data_stale_days is not None and data_stale_days > BBG_STALE_DAYS
+        stale_days_val = max(d for d in (file_stale_days, data_stale_days) if d is not None)
+        stale = file_stale or data_stale
         warnings: list[str] = []
         if stale:
             warnings.append(
-                f"彭博数据已超过 {BBG_STALE_DAYS} 天未更新（最新日期：{as_of or '未知'}，落后 {stale_days_val} 天）"
+                f"彭博数据已超过 {BBG_STALE_DAYS} 天未更新（文件更新：{updated_at}，最新观测：{as_of or '未知'}，落后 {stale_days_val} 天）"
             )
         return {
             "missing": False,
@@ -340,7 +344,7 @@ class BbgConnector:
         series_payload: list[dict[str, Any]] = []
         sources: list[dict[str, Any]] = []
         for s, pts in matched:
-            latest_d = pts[-1][0] if pts else s.latest_date
+            latest_d = pts[-1][0] if pts else None
             first_d = pts[0][0] if pts else None
             entry: dict[str, Any] = {
                 "code": s.code,

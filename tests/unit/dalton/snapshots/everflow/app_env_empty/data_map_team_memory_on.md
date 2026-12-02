@@ -1,7 +1,7 @@
 ## Dalton 数据地图
 ### 1. 直接工具与对话归档
 - `conversation_search`(团队对话归档|未体检):团队过往事实、预测、假设、观点、问题、决定、待办卡片及原话，查既有看法并对比变化。
-- 归档统计：未统计。
+  - 归档统计：未统计（仅在团队记忆开启时可用 `conversation_search` 查 fact/estimate/model_assumption/opinion/question/decision/todo 卡片）。
 - `WebSearch`(全网新闻|未体检):公开媒体报道、突发新闻与监管动态，查盘前盘后催化与公开事件。
 - `market_quotes`(行情与K线|未体检|`get_quote/get_daily_prices/get_market_overview`):美/港/A股及指数报价与日K；期货/大宗(NQ=F、ES=F、CL=F、GC=F)、^TNX与VIX(延迟15分)；extended_hours=True含美股盘外分时。
 - `company_options_screener`(公司与期权选股|未体检|`get_company_overview/get_options_chain/screen_stocks`):公司基本面快照、美股期权链及选股，用于公司画像与期权波动。
@@ -22,7 +22,6 @@
 - `fred`[macro/FRED宏观|未体检]:美国通胀/就业/GDP/利率序列，查宏观与折现率。(series+start+end必填)
 - `treasury`[macro/TGA与联邦债务|未体检]:财政部TGA余额与联邦债务，查流动性；收益率走fred。(operation=treasury, dataset=tga|debt)
 - `market-regime`[macro/市场状态与拥挤度|未体检]:大盘过热/超卖、顶部底部阶段、拥挤度、两融杠杆；回答大盘和仓位问题时先读(operation=snapshot|us_topbottom|crowding|cn_leverage)
-- `bbg`[macro/彭博数据|未体检]:彭博终端导出、只读
 - `xueqiu`[community/雪球讨论|未体检]:港A股与中概散户及KOL观点。(posts/post/comments/search/user,pages≤3)
 - `employee`[community/员工评论|未体检]:员工侧情绪与组织变化。(blind/summary免费;付费须allow_paid=True)
 - `last30days`[community/跨平台社区情绪|未体检]:跨平台与StockTwits/Polymarket情绪。(query+days≤30)

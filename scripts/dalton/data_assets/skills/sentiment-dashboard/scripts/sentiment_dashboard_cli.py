@@ -719,8 +719,6 @@ def parse_bbg(path: Path) -> dict[str, Any]:
         by_pair.setdefault((item.code, item.field), item)
 
     mom_item = next((s for s in parsed_series if s.code == "GSCBHMOM Index"), None)
-    if mom_item is None:
-        mom_item = next((s for s in parsed_series if re.fullmatch(r"RSI \d+D", s.field)), None)
     ah_rsi_item = next(
         (s for s in parsed_series if s.code == "HSAHP Index" and s.field != "Last Price"),
         None,

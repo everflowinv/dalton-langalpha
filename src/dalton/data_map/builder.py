@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from src.dalton.capabilities import (
+    RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP,
     CapabilityId,
     effective_capabilities,
     has_any_research_connector_capability,
@@ -301,6 +302,8 @@ def merge_catalog_routes(
         return []
 
     def _route_enabled(rid: str) -> bool:
+        if rid in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
+            return is_research_source_enabled(rid, capabilities=active_caps)
         if bridge_on and not b4_active:
             return is_bridge_route_enabled(rid, capabilities=active_caps)
         return is_research_source_enabled(rid, capabilities=active_caps)

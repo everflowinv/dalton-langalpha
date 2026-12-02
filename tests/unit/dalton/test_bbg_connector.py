@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 import types
@@ -23,8 +23,10 @@ from src.dalton.capabilities import (
     CapabilityId,
     effective_capabilities,
     has_capability,
+    is_bridge_route_enabled,
     is_bundled_plugin_enabled_by_capability,
     is_mcp_server_enabled_by_capability,
+    is_research_source_enabled,
 )
 from src.dalton.data_map import builder as data_map_builder
 from src.dalton.data_map import health as data_map_health
@@ -143,7 +145,7 @@ def test_bbg_list_and_get_series_with_duplicate_columns_and_csv_format(
 
     client = _make_host_client(tmp_path)
     bbg_conn = client.app.state.runtime.registry.connectors["bbg"]
-    bbg_conn._reference_date_fn = lambda: date(2026, 12, 2)
+    bbg_conn._now_utc_fn = lambda: datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
 
     # 1. tools/list exposes only read-only list_series & get_series
     tl_resp = client.post(
@@ -255,7 +257,7 @@ def test_bbg_dedup_headers_and_shared_parser_with_sentiment_dashboard(
     # Connector reads `.1` headers cleanly
     client = _make_host_client(tmp_path)
     bbg_conn = client.app.state.runtime.registry.connectors["bbg"]
-    bbg_conn._reference_date_fn = lambda: date(2026, 12, 2)
+    bbg_conn._now_utc_fn = lambda: datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
     payload = _parse_mcp_payload(_rpc_call(client, "list_series"))
     assert [(s["code"], s["field"]) for s in payload["series"]] == [
         ("GSPUCYDE Index", "Last Price"),
@@ -321,14 +323,25 @@ def test_bbg_dedup_headers_and_shared_parser_with_sentiment_dashboard(
     assert parsed["as_of"] == "2026-12-01"
     assert float(parsed["cyc_price"].iloc[-1]) == pytest.approx(1.12)
     assert float(parsed["cyc_rsi"].iloc[-1]) == pytest.approx(53.2)
+    # Missing `GSCBHMOM Index` must leave `momentum_rsi` empty (never steal GSPUCYDE's RSI 14D)
+    assert parsed["momentum_rsi"].empty
+    assert parsed["mom_period"] is None
     assert float(parsed["ah_price"].iloc[-1]) == pytest.approx(140.5)
     assert float(parsed["ah_rsi"].iloc[-1]) == pytest.approx(49.8)
+
+    # When `GSCBHMOM Index` IS present, `parse_bbg` reads its paired RSI column and period
+    full_csv_path = tmp_path / "temp" / "bbg_full.csv"
+    full_csv_path.write_text(SAMPLE_BBG_CSV, encoding="utf-8")
+    parsed_full = cli_mod.parse_bbg(full_csv_path)
+    assert parsed_full["ok"] is True
+    assert parsed_full["mom_period"] == 30
+    assert float(parsed_full["momentum_rsi"].iloc[-1]) == pytest.approx(63.1)
 
 
 def test_bbg_missing_and_stale_file_return_with_warnings(tmp_path: Path) -> None:
     client = _make_host_client(tmp_path)
     bbg_conn = client.app.state.runtime.registry.connectors["bbg"]
-    bbg_conn._reference_date_fn = lambda: date(2026, 12, 10)
+    bbg_conn._now_utc_fn = lambda: datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
 
     # 1. Missing CSV returns ok=True with warning and no host path leak
     miss_list = _parse_mcp_payload(_rpc_call(client, "list_series"))
@@ -402,28 +415,40 @@ def test_bbg_core_default_off_everflow_default_on_plugin_and_data_map(
     _clean_env(monkeypatch, app_env="core")
     assert has_capability(CapabilityId.BBG) is False
     assert CapabilityId.BBG not in effective_capabilities()
+    assert is_bridge_route_enabled("bbg") is False
+    assert is_research_source_enabled("bbg") is False
     assert is_mcp_server_enabled_by_capability("dalton_bbg") is False
     assert is_bundled_plugin_enabled_by_capability("dalton-bbg") is False
     core_md = data_map_builder.render_static_data_map_markdown(team_memory_enabled=False)
     assert "`bbg`" not in core_md
     assert "彭博" not in core_md
 
-    # 2. Everflow profile: CapabilityId.BBG defaults on; data map marks "彭博终端导出、只读"
+    # 2. Everflow WITHOUT DALTON_RESEARCH_HOST_URL: research-host connectors disabled ->
+    #    data map, route checks, MCP server, and plugin all exclude `bbg`.
     _clean_env(monkeypatch, app_env="dalton")
     assert has_capability(CapabilityId.BBG) is True
     assert "dalton-bbg" in EXTRA_ONLY_BUNDLED_PLUGINS
     assert BUNDLED_PLUGIN_CAPABILITY_MAP["dalton-bbg"] is CapabilityId.BBG
     assert MCP_SERVER_CAPABILITY_MAP["dalton_bbg"] is CapabilityId.BBG
-    ef_md = data_map_builder.render_static_data_map_markdown(team_memory_enabled=False)
-    assert "`bbg`" in ef_md
-    assert "彭博终端导出、只读" in ef_md
+    assert is_bridge_route_enabled("bbg") is False
+    assert is_research_source_enabled("bbg") is False
+    assert is_mcp_server_enabled_by_capability("dalton_bbg") is False
+    assert is_bundled_plugin_enabled_by_capability("dalton-bbg") is False
+    ef_no_host_md = data_map_builder.render_static_data_map_markdown(team_memory_enabled=False)
+    assert "`bbg`" not in ef_no_host_md
+    assert "彭博" not in ef_no_host_md
 
-    # 3. With DALTON_RESEARCH_HOST_URL + DALTON_EXTRA_PLUGINS_DIR, plugin loads dalton_bbg with readonly token
+    # 3. With DALTON_RESEARCH_HOST_URL + DALTON_EXTRA_PLUGINS_DIR, plugin loads dalton_bbg with
+    #    readonly token and data map lists compact `bbg` entry via `dalton_bbg`.
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
     monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "readonly-token-xyz")
     monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+    assert is_bridge_route_enabled("bbg") is False
+    assert is_research_source_enabled("bbg") is True
     assert is_mcp_server_enabled_by_capability("dalton_bbg") is True
     assert is_bundled_plugin_enabled_by_capability("dalton-bbg") is True
+    ef_with_host_md = data_map_builder.render_static_data_map_markdown(team_memory_enabled=False)
+    assert "- `bbg`[macro/彭博|未体检|`dalton_bbg`]:终端导出只读" in ef_with_host_md
     assert data_map_health.resolve_route_probe_target("bbg") == "research_host"
     assert data_map_health.resolve_research_host_probe_call(
         "bbg", {"route": "bbg", "operation": "list_series"}
@@ -436,3 +461,175 @@ def test_bbg_core_default_off_everflow_default_on_plugin_and_data_map(
     assert mcp_doc["mcpServers"]["dalton_bbg"]["headers"] == {
         "Authorization": "Bearer ${DALTON_RESEARCH_HOST_TOKEN}"
     }
+
+
+def test_bbg_utc_staleness_boundary_and_empty_window_dates(tmp_path: Path) -> None:
+    csv_path = tmp_path / "temp" / "bbg_data_latest.csv"
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    # Latest observation is Thursday 2026-11-26; file updated Friday 06:00 HKT == Thu 22:00 UTC.
+    csv_text = "\n".join(
+        [
+            "GSPUCYDE Index,Last Price",
+            "2026-11-25,1.08",
+            "2026-11-26,1.10",
+            "",
+        ]
+    )
+    csv_path.write_text(csv_text, encoding="utf-8")
+    mtime_dt = datetime(2026, 11, 26, 22, 0, 0, tzinfo=timezone.utc)
+    os.utime(csv_path, (mtime_dt.timestamp(), mtime_dt.timestamp()))
+
+    client = _make_host_client(tmp_path)
+    bbg_conn = client.app.state.runtime.registry.connectors["bbg"]
+
+    # Exactly 4 days later (Tue 06:00 HKT == Mon 22:00 UTC): NOT stale
+    bbg_conn._now_utc_fn = lambda: datetime(2026, 11, 30, 22, 0, 0, tzinfo=timezone.utc)
+    at_4d = _parse_mcp_payload(_rpc_call(client, "list_series"))
+    assert at_4d["stale"] is False
+    assert at_4d["stale_days"] == 4
+    assert at_4d["warnings"] == []
+
+    # 4 days + 1 second later: stale
+    bbg_conn._now_utc_fn = lambda: datetime(2026, 11, 30, 22, 0, 1, tzinfo=timezone.utc)
+    over_4d = _parse_mcp_payload(_rpc_call(client, "list_series"))
+    assert over_4d["stale"] is True
+    assert any("超过 4 天" in w for w in over_4d["warnings"])
+
+    # Empty date window returns null series dates and empty source as_of, while file-level as_of stays populated
+    empty_win = _parse_mcp_payload(
+        _rpc_call(
+            client,
+            "get_series",
+            {"codes": ["GSPUCYDE"], "start": "2026-01-01", "end": "2026-01-31"},
+        )
+    )
+    assert empty_win["ok"] is True
+    assert empty_win["status"] == "ok"
+    assert empty_win["as_of"] == "2026-11-26"
+    assert empty_win["series_count"] == 1
+    assert empty_win["series"][0]["count"] == 0
+    assert empty_win["series"][0]["first_date"] is None
+    assert empty_win["series"][0]["latest_date"] is None
+    assert empty_win["series"][0]["points"] == []
+    assert empty_win["_sources"][0]["as_of"] == ""
+
+
+@pytest.mark.asyncio
+async def test_bbg_health_check_b3b_steady_and_status_recording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _fake_bridge(tool_name: str, args: dict[str, Any], *, timeout_s: float = 15.0) -> dict[str, Any]:
+        del args, timeout_s
+        if tool_name == "catalog":
+            # Legacy bridge catalog never lists `bbg`
+            return {"routes": [{"id": "fred", "category": "macro"}]}
+        return {"ok": True, "data": [{"date": "2026-12-01", "value": 4.2}]}
+
+    async def _noop_probe(**_kwargs: Any) -> dict[str, Any]:
+        return {"latest_date": "2026-12-01"}
+
+    # 1. Without DALTON_RESEARCH_HOST_URL, `bbg` is NOT probed and NOT added to catalog_routes
+    _clean_env(monkeypatch, app_env="dalton")
+    rh_calls: list[tuple[str, str]] = []
+
+    async def _rh_spy(conn_id: str, op_name: str, args: dict[str, Any], *, timeout_s: float = 15.0) -> dict[str, Any]:
+        del args, timeout_s
+        rh_calls.append((conn_id, op_name))
+        return {"ok": True, "status": "ok", "as_of": "2026-12-01", "stale": False, "warnings": []}
+
+    results_off, cat_off, _ = await data_map_health._execute_probes(
+        clamped_timeout=5.0,
+        clamped_concurrency=4,
+        call_bridge=_fake_bridge,
+        probe_web=_noop_probe,
+        probe_x=_noop_probe,
+        probe_market=_noop_probe,
+        probe_sec_filings=None,
+        probe_conv=_noop_probe,
+        research_host_caller=_rh_spy,
+    )
+    assert all(r["source_id"] != "bbg" for r in results_off)
+    assert cat_off is not None and all(r["id"] != "bbg" for r in cat_off)
+    assert rh_calls == []
+
+    # 2. Under b3b_steady (DALTON_RESEARCH_HOST_URL set), `bbg` IS supplemented & probed
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
+
+    for bad_status, warn_text in (
+        ("source_missing", "彭博数据文件不存在（bbg_data_latest.csv）"),
+        ("invalid_source", "彭博数据文件解析失败（ValueError）"),
+    ):
+        async def _rh_bad(
+            conn_id: str,
+            op_name: str,
+            args: dict[str, Any],
+            *,
+            timeout_s: float = 15.0,
+            _st: str = bad_status,
+            _w: str = warn_text,
+        ) -> dict[str, Any]:
+            del conn_id, op_name, args, timeout_s
+            return {
+                "ok": True,
+                "status": _st,
+                "as_of": None,
+                "stale": True,
+                "stale_days": None,
+                "warnings": [_w],
+            }
+
+        res_bad, cat_bad, _ = await data_map_health._execute_probes(
+            clamped_timeout=5.0,
+            clamped_concurrency=4,
+            call_bridge=_fake_bridge,
+            probe_web=_noop_probe,
+            probe_x=_noop_probe,
+            probe_market=_noop_probe,
+            probe_sec_filings=None,
+            probe_conv=_noop_probe,
+            research_host_caller=_rh_bad,
+        )
+        assert cat_bad is not None and any(r["id"] == "bbg" for r in cat_bad)
+        bbg_row = next(r for r in res_bad if r["source_id"] == "bbg")
+        assert bbg_row["status"] == "unavailable"
+        assert warn_text[:10] in (bbg_row["error_type"] or "")
+
+    # 3. Stale but readable BBG -> status="available", latest_date preserved, stale warning kept in detail
+    stale_warning = "彭博数据已超过 4 天未更新（文件更新：2026-11-24T12:00:00Z，最新观测：2026-11-24，落后 8 天）"
+
+    async def _rh_stale(
+        conn_id: str,
+        op_name: str,
+        args: dict[str, Any],
+        *,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        del args, timeout_s
+        assert (conn_id, op_name) == ("bbg", "list_series")
+        return {
+            "ok": True,
+            "status": "ok",
+            "as_of": "2026-11-24",
+            "stale": True,
+            "stale_days": 8,
+            "warnings": [stale_warning],
+        }
+
+    res_stale, cat_stale, _ = await data_map_health._execute_probes(
+        clamped_timeout=5.0,
+        clamped_concurrency=4,
+        call_bridge=_fake_bridge,
+        probe_web=_noop_probe,
+        probe_x=_noop_probe,
+        probe_market=_noop_probe,
+        probe_sec_filings=None,
+        probe_conv=_noop_probe,
+        research_host_caller=_rh_stale,
+    )
+    assert cat_stale is not None and any(r["id"] == "bbg" for r in cat_stale)
+    bbg_stale_row = next(r for r in res_stale if r["source_id"] == "bbg")
+    assert bbg_stale_row["status"] == "available"
+    assert bbg_stale_row["latest_date"] == "2026-11-24"
+    assert bbg_stale_row["detail"]["stale"] is True
+    assert bbg_stale_row["detail"]["stale_days"] == 8
+    assert bbg_stale_row["detail"]["warnings"] == [stale_warning]

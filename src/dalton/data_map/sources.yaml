@@ -104,9 +104,9 @@ catalog_routes:
   bbg:
     capability: bbg
     category: macro
-    title: 彭博数据
+    title: 彭博
     rules: ""
-    description: "彭博终端导出、只读"
+    description: "终端导出只读"
   xueqiu:
     capability: community_sources
     category: community

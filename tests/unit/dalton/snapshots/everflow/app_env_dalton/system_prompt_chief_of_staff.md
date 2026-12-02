@@ -217,7 +217,7 @@ Routing:
 
 ### 2. 研究库与金融/宏观/社区路由（经 `ExecuteCode` 调用 `researchdata` 的 `research`、`finance`、`macro` 或 `community`）
 - `all`[research/跨库初筛|未体检]:四库+卖方/专家联搜，不确定资料在哪时初筛。
-- `alphaengine`[research/卖方研报|可用]:文档、机构/个人会议、录制状态、词典。
+- `alphaengine`[research/卖方研报|可用]:文档、机构/个人会议、录制状态、词典。(search_library后get_document)
 - `guidepoint`[research/专家访谈|可用]:供应链/渠道/竞品专家访谈，查产业景气与格局。(匿名引职务,原话≤20词)
 - `transcript`[research/业绩会转写|未体检]:财报电话会与回访，清单定位后另读正文，核对管理层原话、指引与Q&A。(all不含,须单调)
 - `company-wiki`[research/公司资料库|未体检]:已入库公司笔记与行业沉淀，调取标的背景。(只读;params.company=TICKER)
@@ -230,7 +230,6 @@ Routing:
 - `fred`[macro/FRED宏观|未体检]:美国通胀/就业/GDP/利率序列，查宏观与折现率。(series+start+end必填)
 - `treasury`[macro/TGA与联邦债务|未体检]:财政部TGA余额与联邦债务，查流动性；收益率走fred。(operation=treasury, dataset=tga|debt)
 - `market-regime`[macro/市场状态与拥挤度|未体检]:大盘过热/超卖、顶部底部阶段、拥挤度、两融杠杆；回答大盘和仓位问题时先读(operation=snapshot|us_topbottom|crowding|cn_leverage)
-- `bbg`[macro/彭博数据|未体检]:彭博终端导出、只读
 - `xueqiu`[community/雪球讨论|未体检]:港A股与中概散户及KOL观点。(posts/post/comments/search/user,pages≤3)
 - `employee`[community/员工评论|未体检]:员工侧情绪与组织变化。(blind/summary免费;付费须allow_paid=True)
 - `last30days`[community/跨平台社区情绪|未体检]:跨平台与StockTwits/Polymarket情绪。(query+days≤30)
