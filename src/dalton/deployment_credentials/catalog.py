@@ -169,11 +169,7 @@ DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY = "DALTON_WEIXIN_STATUS_FEEDBACK_ENABL
 
 # ── Batch 4 key names (B6: fallback LLMs, embeddings, and transcription/Whisper) ──
 ANTHROPIC_API_KEY = "ANTHROPIC_API_KEY"
-ANTHROPIC_BASE_URL_KEY = "ANTHROPIC_BASE_URL"
-ANTHROPIC_API_URL_KEY = "ANTHROPIC_API_URL"  # compat env-lock alias for anthropic_llm
 OPENAI_API_KEY = "OPENAI_API_KEY"
-OPENAI_BASE_URL_KEY = "OPENAI_BASE_URL"
-OPENAI_API_BASE_KEY = "OPENAI_API_BASE"  # compat env-lock alias for openai_llm
 GEMINI_API_KEY = "GEMINI_API_KEY"
 GOOGLE_API_KEY = "GOOGLE_API_KEY"  # compat env-lock alias for gemini_llm
 DEEPSEEK_API_KEY = "DEEPSEEK_API_KEY"
@@ -216,8 +212,6 @@ DALTON_WHISPER_RESPONSE_FORMAT_KEY = "DALTON_WHISPER_RESPONSE_FORMAT"
 DALTON_WHISPER_ALLOW_NO_AUTH_KEY = "DALTON_WHISPER_ALLOW_NO_AUTH"
 
 BATCH4_ENV_LOCK_ALIASES: tuple[str, ...] = (
-    ANTHROPIC_API_URL_KEY,
-    OPENAI_API_BASE_KEY,
     GOOGLE_API_KEY,
     DALTON_TRANSCRIPTION_ENABLED_KEY,
 )
@@ -436,26 +430,16 @@ CREDENTIAL_GROUP_SPECS: dict[str, CredentialGroupSpec] = {
     # Batch 4 (B6): Fallback LLM providers (22 groups), embedding, transcription cap, Whisper ASR
     "anthropic_llm": CredentialGroupSpec(
         group="anthropic_llm",
-        keys=(ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL_KEY),
+        keys=(ANTHROPIC_API_KEY,),
         pair_required=False,
         vault_fallback=False,
-        env_lock_keys=(
-            ANTHROPIC_API_KEY,
-            ANTHROPIC_BASE_URL_KEY,
-            ANTHROPIC_API_URL_KEY,
-        ),
         batch=4,
     ),
     "openai_llm": CredentialGroupSpec(
         group="openai_llm",
-        keys=(OPENAI_API_KEY, OPENAI_BASE_URL_KEY),
+        keys=(OPENAI_API_KEY,),
         pair_required=False,
         vault_fallback=False,
-        env_lock_keys=(
-            OPENAI_API_KEY,
-            OPENAI_BASE_URL_KEY,
-            OPENAI_API_BASE_KEY,
-        ),
         batch=4,
     ),
     "gemini_llm": CredentialGroupSpec(
@@ -1406,7 +1390,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
 )
 
 BATCH4_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
-    # B6: Deployment fallback LLM API keys & base URLs (24 open fields, ALL_PROFILES)
+    # B6: Deployment fallback LLM API keys (22 open fields, ALL_PROFILES)
     DaltonDeploymentFieldSpec(
         name=ANTHROPIC_API_KEY,
         group="llm",
@@ -1416,24 +1400,7 @@ BATCH4_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         label_en="Anthropic API Key",
         secret=True,
         credential_group="anthropic_llm",
-        pair_with=ANTHROPIC_BASE_URL_KEY,
         input_kind="secret",
-        profiles=ALL_PROFILES,
-        requires_restart="none",
-        test_kind="anthropic_llm",
-        batch=4,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=ANTHROPIC_BASE_URL_KEY,
-        group="llm",
-        provider="anthropic",
-        section="llm_embedding_asr",
-        label_zh="Anthropic 基础端点覆盖地址",
-        label_en="Anthropic Base URL Override",
-        secret=False,
-        credential_group="anthropic_llm",
-        pair_with=ANTHROPIC_API_KEY,
-        input_kind="url",
         profiles=ALL_PROFILES,
         requires_restart="none",
         test_kind="anthropic_llm",
@@ -1448,24 +1415,7 @@ BATCH4_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         label_en="OpenAI API Key",
         secret=True,
         credential_group="openai_llm",
-        pair_with=OPENAI_BASE_URL_KEY,
         input_kind="secret",
-        profiles=ALL_PROFILES,
-        requires_restart="none",
-        test_kind="openai_llm",
-        batch=4,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=OPENAI_BASE_URL_KEY,
-        group="llm",
-        provider="openai",
-        section="llm_embedding_asr",
-        label_zh="OpenAI 基础端点覆盖地址",
-        label_en="OpenAI Base URL Override",
-        secret=False,
-        credential_group="openai_llm",
-        pair_with=OPENAI_API_KEY,
-        input_kind="url",
         profiles=ALL_PROFILES,
         requires_restart="none",
         test_kind="openai_llm",

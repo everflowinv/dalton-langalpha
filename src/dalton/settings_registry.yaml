@@ -1794,21 +1794,9 @@ settings:
     cos: excluded:admin_session_only
     profiles: [everflow, core]
 
-  - key: deployment_settings.ANTHROPIC_BASE_URL
-    stored_in: deployment_settings（name = 'ANTHROPIC_BASE_URL'，pgcrypto 加密）
-    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Anthropic 基础端点覆盖地址
-    cos: excluded:admin_session_only
-    profiles: [everflow, core]
-
   - key: deployment_settings.OPENAI_API_KEY
     stored_in: deployment_settings（name = 'OPENAI_API_KEY'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ OpenAI 官方 API 密钥
-    cos: excluded:admin_session_only
-    profiles: [everflow, core]
-
-  - key: deployment_settings.OPENAI_BASE_URL
-    stored_in: deployment_settings（name = 'OPENAI_BASE_URL'，pgcrypto 加密）
-    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ OpenAI 基础端点覆盖地址
     cos: excluded:admin_session_only
     profiles: [everflow, core]
 

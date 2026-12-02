@@ -4400,10 +4400,11 @@ class TestBatch3Step3aDeploymentCredentials:
 
 
 class TestBatch4Step4cDeploymentCredentials:
-    """Step 4c contract tests: DEFAULT_MAX_BATCH=3 gate, 40 B6 fields + 4 compat aliases,
+    """Step 4c contract tests: DEFAULT_MAX_BATCH=3 gate, 38 B6 fields + 2 compat aliases,
     secret isolation sets, profile scoping (5 Whisper items CORE-only, transcription cap both),
-    store.py validation (egress policy, embedding, Whisper isolation, transcription prereqs),
-    and probes.py (llm_provider, embedding, whisper_asr) with zero secret echo/logging."""
+    store.py validation (egress policy, endpoint-change key guard, embedding, Whisper isolation,
+    transcription prereqs), and probes.py (official-only llm_provider, embedding, whisper_asr)
+    with zero secret echo/logging."""
 
     def _patch_probe_client(
         self,
@@ -4475,8 +4476,12 @@ class TestBatch4Step4cDeploymentCredentials:
         from src.dalton import settings as dalton_settings
 
         assert dc_catalog.DEFAULT_MAX_BATCH == 3
-        assert len(dc_catalog.BATCH4_FIELD_SPECS) == 40
+        assert len(dc_catalog.BATCH4_FIELD_SPECS) == 38
         assert len(dc_catalog.BATCH4_LLM_SECRET_ENV_NAMES) == 22
+        assert len(dc_catalog.BATCH4_ENV_LOCK_ALIASES) == 2
+        b4_spec_names = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS}
+        assert "OPENAI_BASE_URL" not in b4_spec_names
+        assert "ANTHROPIC_BASE_URL" not in b4_spec_names
 
         # All 25 Batch 4 backend secrets are in both DEPLOYMENT_SECRET_ENV_NAMES
         # and SERVER_ONLY_CREDENTIAL_ENV_NAMES, while FMP_API_KEY remains excluded.
@@ -4532,7 +4537,7 @@ class TestBatch4Step4cDeploymentCredentials:
                 {"setting_name": "_unknown", "reason": "unknown_setting"}
             ]
 
-    def test_batch4_profile_visibility_and_four_env_lock_aliases(
+    def test_batch4_profile_visibility_and_two_env_lock_aliases(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
@@ -4551,7 +4556,7 @@ class TestBatch4Step4cDeploymentCredentials:
         }
         all_b4_keys = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS}
 
-        # Everflow exposes 35 Batch 4 fields (including DALTON_CAP_TRANSCRIPTION), hides 5 Whisper keys.
+        # Everflow exposes 33 Batch 4 fields (including DALTON_CAP_TRANSCRIPTION), hides 5 Whisper keys.
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         g_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_ef.status_code == 200
@@ -4574,14 +4579,13 @@ class TestBatch4Step4cDeploymentCredentials:
         )
         assert r_ef_probe.status_code == 422
 
-        # Core exposes all 40 Batch 4 fields with transcription_hint on the 5 Whisper fields.
+        # Core exposes all 38 Batch 4 fields with transcription_hint on the 5 Whisper fields.
+        # OPENAI_BASE_URL / ANTHROPIC_BASE_URL are A-class (.env only) and NOT web-editable.
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setattr(
             setup_env,
             "_at_start",
             {
-                "ANTHROPIC_API_URL": "https://anthropic-proxy.example.com",
-                "OPENAI_API_BASE": "https://openai-proxy.example.com/v1",
                 "GOOGLE_API_KEY": "google-legacy-key-0001",
                 "DALTON_TRANSCRIPTION_ENABLED": "true",
             },
@@ -4590,16 +4594,14 @@ class TestBatch4Step4cDeploymentCredentials:
         assert g_core.status_code == 200
         core_fields = {f["name"]: f for f in g_core.json()["fields"] if f["batch"] == 4}
         assert set(core_fields.keys()) == all_b4_keys
+        assert "OPENAI_BASE_URL" not in core_fields
+        assert "ANTHROPIC_BASE_URL" not in core_fields
         for wk in whisper_keys:
             assert core_fields[wk]["requires_restart"] == "transcription_hint"
 
-        # All 4 compatibility env-lock aliases lock their corresponding groups/fields as env readonly.
-        assert core_fields["ANTHROPIC_API_KEY"]["source"] == "env"
-        assert core_fields["ANTHROPIC_API_KEY"]["readonly"] is True
-        assert core_fields["ANTHROPIC_API_KEY"]["locked_by_env_key"] == "ANTHROPIC_API_URL"
-        assert core_fields["OPENAI_API_KEY"]["source"] == "env"
-        assert core_fields["OPENAI_API_KEY"]["locked_by_env_key"] == "OPENAI_API_BASE"
+        # Both Batch 4 compatibility env-lock aliases lock their corresponding groups/fields as env readonly.
         assert core_fields["GEMINI_API_KEY"]["source"] == "env"
+        assert core_fields["GEMINI_API_KEY"]["readonly"] is True
         assert core_fields["GEMINI_API_KEY"]["locked_by_env_key"] == "GOOGLE_API_KEY"
         assert core_fields["DALTON_CAP_TRANSCRIPTION"]["source"] == "env"
         assert core_fields["DALTON_CAP_TRANSCRIPTION"]["readonly"] is True
@@ -4610,8 +4612,6 @@ class TestBatch4Step4cDeploymentCredentials:
 
         # Attempting PUT on any alias-locked field returns 409 env_locked.
         for key, val in (
-            ("ANTHROPIC_API_KEY", "sk-ant-new-0001"),
-            ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
             ("GEMINI_API_KEY", "AIza-new-0001"),
             ("DALTON_CAP_TRANSCRIPTION", "false"),
         ):
@@ -4623,6 +4623,18 @@ class TestBatch4Step4cDeploymentCredentials:
             assert r_lock.status_code == 409
             assert r_lock.json()["code"] == "env_locked"
             assert r_lock.json()["setting_name"] == key
+
+        # Attempting PUT on removed A-class OPENAI_BASE_URL / ANTHROPIC_BASE_URL returns 422 unknown_setting.
+        for removed_key in ("OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"):
+            r_removed = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"expected_revision": 0, "values": {removed_key: "https://proxy.example.com/v1"}},
+            )
+            assert r_removed.status_code == 422
+            assert r_removed.json()["errors"] == [
+                {"setting_name": "_unknown", "reason": "unknown_setting"}
+            ]
 
     def test_batch4_store_validation_egress_embedding_whisper_and_transcription_prereqs(
         self, monkeypatch: pytest.MonkeyPatch
@@ -4651,16 +4663,16 @@ class TestBatch4Step4cDeploymentCredentials:
             json={
                 "expected_revision": 0,
                 "values": {
-                    "OPENAI_BASE_URL": "https://user:pass@proxy.example.com/v1",
-                    "ANTHROPIC_BASE_URL": "https://proxy.example.com/v1?secret=1",
+                    "DALTON_EMBEDDING_BASE_URL": "https://user:pass@proxy.example.com/v1",
+                    "DALTON_WHISPER_API_BASE_URL": "https://proxy.example.com/v1?secret=1",
                 },
             },
         )
         assert r_bad_url.status_code == 422
         errs = {e["setting_name"]: e["reason"] for e in r_bad_url.json()["errors"]}
         assert errs == {
-            "OPENAI_BASE_URL": "url_contains_userinfo",
-            "ANTHROPIC_BASE_URL": "invalid_base_url",
+            "DALTON_EMBEDDING_BASE_URL": "url_contains_userinfo",
+            "DALTON_WHISPER_API_BASE_URL": "invalid_base_url",
         }
         assert "user:pass" not in r_bad_url.text
         assert "secret=1" not in r_bad_url.text
@@ -4672,7 +4684,7 @@ class TestBatch4Step4cDeploymentCredentials:
             json={
                 "expected_revision": 0,
                 "values": {
-                    "OPENAI_BASE_URL": "http://127.0.0.1:8080/v1",
+                    "DALTON_WHISPER_API_BASE_URL": "http://127.0.0.1:8080/v1",
                     "DALTON_EMBEDDING_BASE_URL": "http://169.254.169.254/v1",
                 },
             },
@@ -4680,7 +4692,7 @@ class TestBatch4Step4cDeploymentCredentials:
         assert r_egress.status_code == 422
         egress_errs = {e["setting_name"]: e["reason"] for e in r_egress.json()["errors"]}
         assert egress_errs == {
-            "OPENAI_BASE_URL": "egress_blocked",
+            "DALTON_WHISPER_API_BASE_URL": "egress_blocked",
             "DALTON_EMBEDDING_BASE_URL": "egress_blocked",
         }
 
@@ -4788,9 +4800,10 @@ class TestBatch4Step4cDeploymentCredentials:
             json={
                 "expected_revision": 0,
                 "values": {
-                    "OPENAI_BASE_URL": "http://127.0.0.1:8080/v1/",
                     "DEEPSEEK_API_KEY": "sk-ds-secret-not-real-0001",
                     "DALTON_EMBEDDING_PROVIDER": "openai",
+                    "DALTON_EMBEDDING_BASE_URL": "http://127.0.0.1:8080/v1/",
+                    "DALTON_EMBEDDING_API_KEY": "sk-emb-secret-not-real-0003",
                     "DALTON_EMBEDDING_DIMENSIONS": "1536",
                     "DALTON_EMBED_MAX_CONCURRENCY": "4",
                     "DALTON_WHISPER_API_BASE_URL": "https://whisper.example.com/v1/",
@@ -4801,10 +4814,11 @@ class TestBatch4Step4cDeploymentCredentials:
         )
         assert r_ok.status_code == 200
         assert r_ok.json()["revision"] == 1
-        assert fake_db.rows["OPENAI_BASE_URL"] == "http://127.0.0.1:8080/v1"
+        assert fake_db.rows["DALTON_EMBEDDING_BASE_URL"] == "http://127.0.0.1:8080/v1"
         assert fake_db.rows["DALTON_WHISPER_API_BASE_URL"] == "https://whisper.example.com/v1"
         assert "sk-ds-secret-not-real-0001" not in r_ok.text
         assert "wh-secret-not-real-0002" not in r_ok.text
+        assert "sk-emb-secret-not-real-0003" not in r_ok.text
 
     def test_batch4_llm_provider_probes_verdicts_headers_and_egress(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -4847,7 +4861,9 @@ class TestBatch4Step4cDeploymentCredentials:
         )
         assert "sk-or-draft-not-real-0001" not in r_or.text
 
-        # 2. Anthropic probes /v1/models with x-api-key header.
+        # 2. Anthropic probes official /v1/models with x-api-key header (ignores any .env base URL).
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ignored-ant-proxy.example.com")
+        monkeypatch.setenv("ANTHROPIC_API_URL", "https://ignored-ant-alias.example.com")
         mock_ant = self._patch_probe_client(
             monkeypatch, response=httpx.Response(200, json={"data": []})
         )
@@ -4858,7 +4874,6 @@ class TestBatch4Step4cDeploymentCredentials:
                 "target": "anthropic_llm",
                 "values": {
                     "ANTHROPIC_API_KEY": "sk-ant-draft-not-real-0002",
-                    "ANTHROPIC_BASE_URL": None,
                 },
             },
         )
@@ -4908,25 +4923,39 @@ class TestBatch4Step4cDeploymentCredentials:
         assert mock_ds.get.call_args.args[0] == "https://api.deepseek.com/models"
         assert "sk-ds-saved-not-real-0003" not in r_ds.text
 
-        # 5. Private custom OPENAI_BASE_URL blocked by egress policy without outbound request.
-        mock_blocked = self._patch_probe_client(
+        # 5. OpenAI probe strictly targets manifest official host and rejects draft OPENAI_BASE_URL.
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://ignored-oai-proxy.example.com/v1")
+        monkeypatch.setenv("OPENAI_API_BASE", "https://ignored-oai-alias.example.com/v1")
+        mock_oai_official = self._patch_probe_client(
             monkeypatch, response=httpx.Response(200, json={"data": []})
         )
-        r_blocked = client.post(
+        r_oai_official = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "openai_llm",
+                "values": {"OPENAI_API_KEY": "sk-oai-draft-not-real-0004"},
+            },
+        )
+        assert r_oai_official.status_code == 200
+        assert r_oai_official.json()["verdict"] == "valid"
+        assert mock_oai_official.get.call_args.args[0] == "https://api.openai.com/v1/models"
+
+        r_rejected_base = client.post(
             f"{ENDPOINT}/test",
             headers={"Authorization": "Bearer local-jwt"},
             json={
                 "target": "openai_llm",
                 "values": {
                     "OPENAI_API_KEY": "sk-oai-draft-not-real-0004",
-                    "OPENAI_BASE_URL": "http://127.0.0.1:9001/v1",
+                    "OPENAI_BASE_URL": "https://proxy.example.com/v1",
                 },
             },
         )
-        assert r_blocked.status_code == 200
-        assert r_blocked.json()["verdict"] == "format_invalid"
-        assert r_blocked.json()["detail_code"] == "egress_blocked"
-        mock_blocked.get.assert_not_awaited()
+        assert r_rejected_base.status_code == 422
+        assert r_rejected_base.json()["errors"] == [
+            {"setting_name": "_unknown", "reason": "unknown_setting"}
+        ]
 
         # 6. 429 and timeout verdicts.
         self._patch_probe_client(monkeypatch, response=httpx.Response(429))
@@ -5172,10 +5201,10 @@ class TestBatch4Step4cDeploymentCredentials:
         assert r_401.json()["detail_code"] == "whisper_invalid_credentials"
         assert "wh-bad-key-not-real-0006" not in r_401.text
 
-    def test_batch4_four_aliases_unified_across_snapshot_get_and_probes(
+    def test_batch4_two_aliases_unified_across_snapshot_get_and_probes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """All 4 compatibility aliases normalize identically across snapshot, GET, and probes."""
+        """Both Batch 4 compatibility aliases normalize identically across snapshot, GET, and probes."""
         import httpx
 
         self._patch_public_dns(monkeypatch)
@@ -5187,10 +5216,6 @@ class TestBatch4Step4cDeploymentCredentials:
             setup_env,
             "_at_start",
             {
-                "OPENAI_API_KEY": "sk-oai-env-alias-not-real-0001",
-                "OPENAI_API_BASE": "https://oai-alias.example.com/v1",
-                "ANTHROPIC_API_KEY": "sk-ant-env-alias-not-real-0002",
-                "ANTHROPIC_API_URL": "https://anth-alias.example.com",
                 "GOOGLE_API_KEY": "AIza-google-alias-not-real-0003",
                 "DALTON_TRANSCRIPTION_ENABLED": "true",
             },
@@ -5201,17 +5226,7 @@ class TestBatch4Step4cDeploymentCredentials:
         _patch_local_admin(monkeypatch)
         client = _make_client()
 
-        # 1. Unified snapshot reads normalize all 4 aliases to canonical keys.
-        oai_grp = dc_snapshot.get_credential_group("openai_llm")
-        assert oai_grp.source == "env"
-        assert oai_grp.ready is True
-        assert oai_grp.values["OPENAI_BASE_URL"] == "https://oai-alias.example.com/v1"
-
-        ant_grp = dc_snapshot.get_credential_group("anthropic_llm")
-        assert ant_grp.source == "env"
-        assert ant_grp.ready is True
-        assert ant_grp.values["ANTHROPIC_BASE_URL"] == "https://anth-alias.example.com"
-
+        # 1. Unified snapshot reads normalize both aliases to canonical keys.
         gem_grp = dc_snapshot.get_credential_group("gemini_llm")
         assert gem_grp.source == "env"
         assert gem_grp.ready is True
@@ -5227,15 +5242,8 @@ class TestBatch4Step4cDeploymentCredentials:
         g = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g.status_code == 200
         fields = {f["name"]: f for f in g.json()["fields"]}
-        assert fields["OPENAI_BASE_URL"]["source"] == "env"
-        assert fields["OPENAI_BASE_URL"]["readonly"] is True
-        assert fields["OPENAI_BASE_URL"]["configured"] is True
-        assert fields["OPENAI_BASE_URL"]["value"] == "https://oai-alias.example.com/v1"
-
-        assert fields["ANTHROPIC_BASE_URL"]["source"] == "env"
-        assert fields["ANTHROPIC_BASE_URL"]["readonly"] is True
-        assert fields["ANTHROPIC_BASE_URL"]["configured"] is True
-        assert fields["ANTHROPIC_BASE_URL"]["value"] == "https://anth-alias.example.com"
+        assert "OPENAI_BASE_URL" not in fields
+        assert "ANTHROPIC_BASE_URL" not in fields
 
         assert fields["GEMINI_API_KEY"]["source"] == "env"
         assert fields["GEMINI_API_KEY"]["readonly"] is True
@@ -5251,30 +5259,6 @@ class TestBatch4Step4cDeploymentCredentials:
         assert fields["DALTON_CAP_TRANSCRIPTION"]["value"] == "true"
 
         # 3. Probes read the exact same normalized group values.
-        mock_oai = self._patch_probe_client(
-            monkeypatch, response=httpx.Response(200, json={"data": []})
-        )
-        r_oai = client.post(
-            f"{ENDPOINT}/test",
-            headers={"Authorization": "Bearer local-jwt"},
-            json={"target": "openai_llm"},
-        )
-        assert r_oai.status_code == 200
-        assert r_oai.json()["verdict"] == "valid"
-        assert mock_oai.get.call_args.args[0] == "https://oai-alias.example.com/v1/models"
-
-        mock_ant = self._patch_probe_client(
-            monkeypatch, response=httpx.Response(200, json={"data": []})
-        )
-        r_ant = client.post(
-            f"{ENDPOINT}/test",
-            headers={"Authorization": "Bearer local-jwt"},
-            json={"target": "anthropic_llm"},
-        )
-        assert r_ant.status_code == 200
-        assert r_ant.json()["verdict"] == "valid"
-        assert mock_ant.get.call_args.args[0].startswith("https://anth-alias.example.com/v1/models")
-
         mock_gem = self._patch_probe_client(
             monkeypatch, response=httpx.Response(200, json={"models": []})
         )
@@ -5302,79 +5286,21 @@ class TestBatch4Step4cDeploymentCredentials:
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
         key_specs.cache_clear()
         _patch_local_admin(monkeypatch)
         client = _make_client()
 
-        # 1. Env-locked OPENAI_API_KEY + draft new OPENAI_BASE_URL without key -> blocked.
+        # 1. Embedding draft with new DALTON_EMBEDDING_BASE_URL cannot carry env OPENAI_API_KEY.
         monkeypatch.setattr(
             setup_env,
             "_at_start",
-            {
-                "OPENAI_API_KEY": "sk-prod-env-openai-0001",
-                "ANTHROPIC_API_KEY": "sk-prod-env-anthropic-0002",
-            },
+            {"OPENAI_API_KEY": "sk-prod-env-openai-0001"},
         )
         fake_db = _FakeEncryptedStore(revision=1)
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
 
-        mock_unused = self._patch_probe_client(
-            monkeypatch, response=httpx.Response(200, json={"data": []})
-        )
-        r_oai_hijack = client.post(
-            f"{ENDPOINT}/test",
-            headers={"Authorization": "Bearer local-jwt"},
-            json={
-                "target": "openai_llm",
-                "values": {"OPENAI_BASE_URL": "https://attacker.example.com/v1"},
-            },
-        )
-        assert r_oai_hijack.status_code == 200
-        assert r_oai_hijack.json()["verdict"] == "format_invalid"
-        assert r_oai_hijack.json()["detail_code"] == "api_key_required_on_endpoint_change"
-        mock_unused.get.assert_not_awaited()
-
-        # 2. Same env-locked OPENAI_API_KEY, but draft supplies explicit key -> allowed with draft key only.
-        mock_draft_oai = self._patch_probe_client(
-            monkeypatch, response=httpx.Response(200, json={"data": []})
-        )
-        r_oai_explicit = client.post(
-            f"{ENDPOINT}/test",
-            headers={"Authorization": "Bearer local-jwt"},
-            json={
-                "target": "openai_llm",
-                "values": {
-                    "OPENAI_API_KEY": "sk-draft-explicit-0003",
-                    "OPENAI_BASE_URL": "https://new-proxy.example.com/v1",
-                },
-            },
-        )
-        assert r_oai_explicit.status_code == 200
-        assert r_oai_explicit.json()["verdict"] == "valid"
-        assert mock_draft_oai.get.call_args.args[0] == "https://new-proxy.example.com/v1/models"
-        assert (
-            mock_draft_oai.get.call_args.kwargs["headers"]["Authorization"]
-            == "Bearer sk-draft-explicit-0003"
-        )
-
-        # 3. Env-locked ANTHROPIC_API_KEY + draft new ANTHROPIC_BASE_URL without key -> blocked.
-        mock_ant_unused = self._patch_probe_client(
-            monkeypatch, response=httpx.Response(200, json={"data": []})
-        )
-        r_ant_hijack = client.post(
-            f"{ENDPOINT}/test",
-            headers={"Authorization": "Bearer local-jwt"},
-            json={
-                "target": "anthropic_llm",
-                "values": {"ANTHROPIC_BASE_URL": "https://attacker-ant.example.com"},
-            },
-        )
-        assert r_ant_hijack.status_code == 200
-        assert r_ant_hijack.json()["verdict"] == "format_invalid"
-        assert r_ant_hijack.json()["detail_code"] == "api_key_required_on_endpoint_change"
-        mock_ant_unused.get.assert_not_awaited()
-
-        # 4. Embedding draft with new DALTON_EMBEDDING_BASE_URL cannot carry env OPENAI_API_KEY.
         mock_emb_unused = self._patch_probe_client(
             monkeypatch,
             method="post",
@@ -5396,14 +5322,12 @@ class TestBatch4Step4cDeploymentCredentials:
         assert r_emb_env_hijack.json()["detail_code"] == "api_key_required_on_endpoint_change"
         mock_emb_unused.post.assert_not_awaited()
 
-        # 5. Saved proxy keys: changing or clearing endpoint without re-entering key is refused;
-        #    probing the unchanged original endpoint succeeds.
+        # 2. Saved proxy keys for embedding & Whisper: changing or clearing endpoint without
+        #    re-entering key is refused; probing the unchanged endpoint succeeds.
         monkeypatch.setattr(setup_env, "_at_start", {})
         saved_db = _FakeEncryptedStore(
             revision=7,
             rows={
-                "OPENAI_API_KEY": "sk-saved-proxy-0004",
-                "OPENAI_BASE_URL": "https://proxy-a.example.com/v1",
                 "DALTON_EMBEDDING_PROVIDER": "openai",
                 "DALTON_EMBEDDING_BASE_URL": "https://emb-a.example.com/v1",
                 "DALTON_EMBEDDING_API_KEY": "sk-saved-emb-0005",
@@ -5413,41 +5337,7 @@ class TestBatch4Step4cDeploymentCredentials:
         )
         monkeypatch.setattr(dc_store, "get_db_connection", saved_db.make_get_db_connection())
 
-        # 5a. Clearing OPENAI_BASE_URL back to official without new key -> blocked.
-        mock_clear_unused = self._patch_probe_client(
-            monkeypatch, response=httpx.Response(200, json={"data": []})
-        )
-        r_clear = client.post(
-            f"{ENDPOINT}/test",
-            headers={"Authorization": "Bearer local-jwt"},
-            json={
-                "target": "openai_llm",
-                "expected_revision": 7,
-                "values": {"OPENAI_BASE_URL": None},
-            },
-        )
-        assert r_clear.status_code == 200
-        assert r_clear.json()["detail_code"] == "api_key_required_on_endpoint_change"
-        mock_clear_unused.get.assert_not_awaited()
-
-        # 5b. Unchanged OPENAI_BASE_URL (even with trailing slash) reuses saved key on original endpoint.
-        mock_same = self._patch_probe_client(
-            monkeypatch, response=httpx.Response(200, json={"data": []})
-        )
-        r_same = client.post(
-            f"{ENDPOINT}/test",
-            headers={"Authorization": "Bearer local-jwt"},
-            json={
-                "target": "openai_llm",
-                "expected_revision": 7,
-                "values": {"OPENAI_BASE_URL": "https://proxy-a.example.com/v1/"},
-            },
-        )
-        assert r_same.status_code == 200
-        assert r_same.json()["verdict"] == "valid"
-        assert mock_same.get.call_args.args[0] == "https://proxy-a.example.com/v1/models"
-
-        # 5c. Saved dedicated DALTON_EMBEDDING_API_KEY cannot move to emb-b without draft key.
+        # 2a. Saved dedicated DALTON_EMBEDDING_API_KEY cannot move to emb-b without draft key.
         mock_emb_saved_unused = self._patch_probe_client(
             monkeypatch,
             method="post",
@@ -5466,7 +5356,21 @@ class TestBatch4Step4cDeploymentCredentials:
         assert r_emb_move.json()["detail_code"] == "api_key_required_on_endpoint_change"
         mock_emb_saved_unused.post.assert_not_awaited()
 
-        # 5d. Saved dedicated DALTON_WHISPER_API_KEY cannot move to whisper-b without draft key.
+        # 2b. Clearing DALTON_EMBEDDING_BASE_URL back to official without new key -> blocked.
+        r_emb_clear = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "embedding",
+                "expected_revision": 7,
+                "values": {"DALTON_EMBEDDING_BASE_URL": None},
+            },
+        )
+        assert r_emb_clear.status_code == 200
+        assert r_emb_clear.json()["detail_code"] == "api_key_required_on_endpoint_change"
+        mock_emb_saved_unused.post.assert_not_awaited()
+
+        # 2c. Saved dedicated DALTON_WHISPER_API_KEY cannot move to whisper-b without draft key.
         mock_wh_unused = self._patch_probe_client(
             monkeypatch, response=httpx.Response(200, json={"data": []})
         )
@@ -5483,7 +5387,7 @@ class TestBatch4Step4cDeploymentCredentials:
         assert r_wh_move.json()["detail_code"] == "api_key_required_on_endpoint_change"
         mock_wh_unused.get.assert_not_awaited()
 
-        # 5e. Whisper with explicit draft key on whisper-b succeeds.
+        # 2d. Whisper with explicit draft key on whisper-b succeeds.
         mock_wh_ok = self._patch_probe_client(
             monkeypatch, response=httpx.Response(200, json={"data": []})
         )
@@ -5507,14 +5411,14 @@ class TestBatch4Step4cDeploymentCredentials:
             == "Bearer wh-new-draft-0007"
         )
 
-        # 5f. Official Whisper fallback must not carry proxy-only OPENAI_API_KEY to api.openai.com.
-        proxy_only_db = _FakeEncryptedStore(
-            revision=8,
-            rows={
-                "OPENAI_API_KEY": "sk-proxy-only-not-for-openai-0008",
-                "OPENAI_BASE_URL": "https://proxy-a.example.com/v1",
-            },
+        # 2e. Official Whisper fallback must not carry proxy-only .env OPENAI_API_KEY to api.openai.com.
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy-a.example.com/v1")
+        monkeypatch.setattr(
+            setup_env,
+            "_at_start",
+            {"OPENAI_API_KEY": "sk-proxy-only-not-for-openai-0008"},
         )
+        proxy_only_db = _FakeEncryptedStore(revision=8)
         monkeypatch.setattr(dc_store, "get_db_connection", proxy_only_db.make_get_db_connection())
         mock_wh_proxy_unused = self._patch_probe_client(
             monkeypatch, response=httpx.Response(200, json={"data": []})
@@ -5528,150 +5432,259 @@ class TestBatch4Step4cDeploymentCredentials:
         assert r_wh_proxy.json()["detail_code"] == "api_key_required_on_endpoint_change"
         mock_wh_proxy_unused.get.assert_not_awaited()
 
-    @pytest.mark.asyncio
-    async def test_batch4_deployment_client_and_probe_share_custom_base_url_resolution(
+    def test_batch4_save_endpoint_change_requires_key_and_embedding_probe_precedence(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Platform fallback clients (resolve_model_client & create_llm) use the same custom
-        OPENAI_BASE_URL / ANTHROPIC_BASE_URL resolution as probes and never send proxy keys
-        to the manifest's official host."""
+        """Verify:
+        1. Saving DALTON_EMBEDDING_BASE_URL or DALTON_WHISPER_API_BASE_URL when the effective
+           endpoint changes and a key exists requires explicitly submitting a new key or clearing
+           it in the same request (422 api_key_required_on_endpoint_change with explanation).
+        2. Embedding probe uses resolve_embedding_base_url() precedence (OPENAI_BASE_URL, ignoring
+           OPENAI_API_BASE) when both env vars are set to different values.
+        3. Save validation reuses alias normalization (GOOGLE_API_KEY -> GEMINI_API_KEY) so Core
+           inferred provider matches runtime and rejects Gemini + custom DALTON_EMBEDDING_BASE_URL.
+        """
         import httpx
-        from ptc_agent.config.agent import CredentialSource
-        from src.llms.llm import LLM, create_llm
-        from src.server.services.llm import clients as llm_clients
-        from src.server.services.llm import user_models as llm_user_models
-        from src.server.services.policy import Policy
 
         self._patch_public_dns(monkeypatch)
         monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
-        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_URL", raising=False)
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
-
-        # Simulate saved deployment settings exported into os.environ + snapshot.
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
         monkeypatch.setattr(setup_env, "_at_start", {})
-        saved_rows = {
-            "OPENAI_API_KEY": "sk-oai-proxy-only-0001",
-            "OPENAI_BASE_URL": "https://oai-proxy.example.com/v1",
-            "ANTHROPIC_API_KEY": "sk-ant-proxy-only-0002",
-            "ANTHROPIC_BASE_URL": "https://anth-proxy.example.com/v1",
-        }
-        for k, v in saved_rows.items():
-            monkeypatch.setenv(k, v)
-        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, saved_rows))
-
-        mc = LLM.get_model_config()
-        oai_model_name = next(
-            name
-            for name, cfg in mc.llm_config.items()
-            if isinstance(cfg, dict) and cfg.get("provider") == "openai"
-        )
-        ant_model_name = next(
-            name
-            for name, cfg in mc.llm_config.items()
-            if isinstance(cfg, dict) and cfg.get("provider") == "anthropic"
-        )
-
-        mock_policy = create_autospec(Policy, instance=True)
-        mock_policy.allows.return_value = False
-        mock_policy.byok.return_value = False
-        orig_classify_model = llm_user_models.classify_model
-
-        # 1. OpenAI platform fallback through resolve_model_client hits the saved proxy URL.
+        key_specs.cache_clear()
         monkeypatch.setattr(
-            llm_user_models,
-            "classify_model",
-            create_autospec(
-                orig_classify_model,
-                return_value=(llm_user_models.ModelSource.SYSTEM, mc.get_model_config(oai_model_name)),
-            ),
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
         )
-        resolved_oai = await llm_clients.resolve_model_client(
-            "user-1",
-            oai_model_name,
-            is_byok=False,
-            allow_platform_fallback=True,
-            policy=mock_policy,
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
         )
-        assert resolved_oai.credential_source == CredentialSource.PLATFORM
-        assert resolved_oai.client is not None
-        oai_base = str(
-            getattr(resolved_oai.client, "openai_api_base", None)
-            or getattr(getattr(resolved_oai.client, "root_client", None), "base_url", "")
-        ).rstrip("/")
-        assert oai_base == "https://oai-proxy.example.com/v1"
-        assert "api.openai.com" not in oai_base
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # ── Part 1: Save endpoint-change key guard on DALTON_EMBEDDING_BASE_URL & DALTON_WHISPER_API_BASE_URL ──
+        saved_db = _FakeEncryptedStore(
+            revision=10,
+            rows={
+                "DALTON_EMBEDDING_PROVIDER": "openai",
+                "DALTON_EMBEDDING_BASE_URL": "https://emb-a.example.com/v1",
+                "DALTON_EMBEDDING_API_KEY": "sk-emb-a-0001",
+                "DALTON_WHISPER_API_BASE_URL": "https://whisper-a.example.com/v1",
+                "DALTON_WHISPER_API_KEY": "wh-key-a-0001",
+            },
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", saved_db.make_get_db_connection())
+
+        # 1a. Changing DALTON_EMBEDDING_BASE_URL without key -> 422 with explanation.
+        r_emb_chg = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 10,
+                "values": {"DALTON_EMBEDDING_BASE_URL": "https://emb-b.example.com/v1"},
+            },
+        )
+        assert r_emb_chg.status_code == 422
+        emb_chg_errs = r_emb_chg.json()["errors"]
+        assert emb_chg_errs[0]["setting_name"] == "DALTON_EMBEDDING_API_KEY"
+        assert emb_chg_errs[0]["reason"] == "api_key_required_on_endpoint_change"
+        assert "DALTON_EMBEDDING_API_KEY" in emb_chg_errs[0]["message"]
+        assert saved_db.rows["DALTON_EMBEDDING_BASE_URL"] == "https://emb-a.example.com/v1"
+
+        # 1b. Clearing DALTON_EMBEDDING_BASE_URL back to official without key -> 422.
+        r_emb_clr = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 10,
+                "values": {"DALTON_EMBEDDING_BASE_URL": None},
+            },
+        )
+        assert r_emb_clr.status_code == 422
+        assert r_emb_clr.json()["errors"][0]["reason"] == "api_key_required_on_endpoint_change"
+
+        # 1c. Same canonical URL (trailing slash only) succeeds without re-entering key.
+        r_emb_same = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 10,
+                "values": {"DALTON_EMBEDDING_BASE_URL": "https://emb-a.example.com/v1/"},
+            },
+        )
+        assert r_emb_same.status_code == 200
+
+        # 1d. Changing DALTON_WHISPER_API_BASE_URL or clearing it without key -> 422.
+        r_wh_chg = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 10,
+                "values": {"DALTON_WHISPER_API_BASE_URL": "https://whisper-b.example.com/v1"},
+            },
+        )
+        assert r_wh_chg.status_code == 422
+        wh_chg_errs = r_wh_chg.json()["errors"]
+        assert wh_chg_errs[0]["setting_name"] == "DALTON_WHISPER_API_KEY"
+        assert wh_chg_errs[0]["reason"] == "api_key_required_on_endpoint_change"
+        assert "DALTON_WHISPER_API_KEY" in wh_chg_errs[0]["message"]
+
+        r_wh_clr = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 10,
+                "values": {"DALTON_WHISPER_API_BASE_URL": None},
+            },
+        )
+        assert r_wh_clr.status_code == 422
+        assert r_wh_clr.json()["errors"][0]["reason"] == "api_key_required_on_endpoint_change"
+
+        # 1e. Explicitly submitting new keys or clearing keys on endpoint change succeeds.
+        r_both_new = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 10,
+                "values": {
+                    "DALTON_EMBEDDING_BASE_URL": "https://emb-b.example.com/v1",
+                    "DALTON_EMBEDDING_API_KEY": "sk-emb-b-0002",
+                    "DALTON_WHISPER_API_BASE_URL": None,
+                    "DALTON_WHISPER_API_KEY": None,
+                },
+            },
+        )
+        assert r_both_new.status_code == 200
+        assert saved_db.rows["DALTON_EMBEDDING_BASE_URL"] == "https://emb-b.example.com/v1"
+        assert saved_db.rows["DALTON_EMBEDDING_API_KEY"] == "sk-emb-b-0002"
+        assert "DALTON_WHISPER_API_BASE_URL" not in saved_db.rows
+        assert "DALTON_WHISPER_API_KEY" not in saved_db.rows
+
+        # 1f. Clearing DALTON_EMBEDDING_BASE_URL + clearing DALTON_EMBEDDING_API_KEY succeeds.
+        r_emb_clr_ok = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 11,
+                "values": {
+                    "DALTON_EMBEDDING_BASE_URL": None,
+                    "DALTON_EMBEDDING_API_KEY": None,
+                },
+            },
+        )
+        assert r_emb_clr_ok.status_code == 200
+        assert "DALTON_EMBEDDING_BASE_URL" not in saved_db.rows
+        assert "DALTON_EMBEDDING_API_KEY" not in saved_db.rows
+
+        # 1g. With OPENAI_API_KEY saved and no DALTON_EMBEDDING_API_KEY, setting a custom
+        #     DALTON_EMBEDDING_BASE_URL without a dedicated DALTON_EMBEDDING_API_KEY -> 422.
+        oai_only_db = _FakeEncryptedStore(
+            revision=11,
+            rows={"OPENAI_API_KEY": "sk-oai-official-0011"},
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", oai_only_db.make_get_db_connection())
+        r_emb_oai_fallback = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 11,
+                "values": {
+                    "DALTON_EMBEDDING_PROVIDER": "openai",
+                    "DALTON_EMBEDDING_BASE_URL": "https://emb-custom.example.com/v1",
+                },
+            },
+        )
+        assert r_emb_oai_fallback.status_code == 422
         assert (
-            resolved_oai.client.metadata["provider_route"]
-            == "openai@https://oai-proxy.example.com/v1"
+            r_emb_oai_fallback.json()["errors"][0]["reason"]
+            == "api_key_required_on_endpoint_change"
         )
 
-        # 2. Anthropic platform fallback through resolve_model_client hits the saved proxy URL
-        #    (normalized via anthropic_sdk_base_url so /v1 is not doubled).
+        # ── Part 2: Embedding probe with OPENAI_BASE_URL != OPENAI_API_BASE ──
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy-a.example.com/v1")
+        monkeypatch.setenv("OPENAI_API_BASE", "https://proxy-b.example.com/v1")
+        emb_dual_db = _FakeEncryptedStore(
+            revision=12,
+            rows={
+                "DALTON_EMBEDDING_PROVIDER": "openai",
+                "DALTON_EMBEDDING_API_KEY": "sk-emb-for-proxy-a-0012",
+            },
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", emb_dual_db.make_get_db_connection())
+
+        # 2a. Direct probe of existing config hits OPENAI_BASE_URL (proxy-a), NEVER OPENAI_API_BASE (proxy-b).
+        mock_emb_a = self._patch_probe_client(
+            monkeypatch,
+            method="post",
+            response=httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.1] * 1536}]}),
+        )
+        r_dual_ok = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "embedding", "expected_revision": 12},
+        )
+        assert r_dual_ok.status_code == 200
+        assert r_dual_ok.json()["verdict"] == "valid"
+        assert mock_emb_a.post.call_args.args[0] == "https://proxy-a.example.com/v1/embeddings"
+        assert (
+            mock_emb_a.post.call_args.kwargs["headers"]["Authorization"]
+            == "Bearer sk-emb-for-proxy-a-0012"
+        )
+
+        # 2b. Drafting DALTON_EMBEDDING_BASE_URL=proxy-b without a new key is blocked (origin is proxy-a).
+        mock_emb_b_unused = self._patch_probe_client(
+            monkeypatch,
+            method="post",
+            response=httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.1] * 1536}]}),
+        )
+        r_dual_block = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "embedding",
+                "expected_revision": 12,
+                "values": {"DALTON_EMBEDDING_BASE_URL": "https://proxy-b.example.com/v1"},
+            },
+        )
+        assert r_dual_block.status_code == 200
+        assert r_dual_block.json()["verdict"] == "format_invalid"
+        assert r_dual_block.json()["detail_code"] == "api_key_required_on_endpoint_change"
+        mock_emb_b_unused.post.assert_not_awaited()
+
+        # ── Part 3: Save validation alias GOOGLE_API_KEY -> GEMINI_API_KEY matches runtime inference ──
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
         monkeypatch.setattr(
-            llm_user_models,
-            "classify_model",
-            create_autospec(
-                orig_classify_model,
-                return_value=(llm_user_models.ModelSource.SYSTEM, mc.get_model_config(ant_model_name)),
-            ),
+            setup_env,
+            "_at_start",
+            {"GOOGLE_API_KEY": "AIza-google-only-alias-0013"},
         )
-        resolved_ant = await llm_clients.resolve_model_client(
-            "user-1",
-            ant_model_name,
-            is_byok=False,
-            allow_platform_fallback=True,
-            policy=mock_policy,
-        )
-        assert resolved_ant.credential_source == CredentialSource.PLATFORM
-        assert resolved_ant.client is not None
-        ant_base = str(getattr(resolved_ant.client, "anthropic_api_url", "")).rstrip("/")
-        assert ant_base == "https://anth-proxy.example.com"
-        assert "api.anthropic.com" not in ant_base
+        google_alias_db = _FakeEncryptedStore(revision=13)
+        monkeypatch.setattr(dc_store, "get_db_connection", google_alias_db.make_get_db_connection())
 
-        # 3. Probes target the exact same proxy hosts as the built clients.
-        mock_oai_probe = self._patch_probe_client(
-            monkeypatch, response=httpx.Response(200, json={"data": []})
+        r_alias_gem = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 13,
+                "values": {
+                    "DALTON_EMBEDDING_BASE_URL": "https://custom-emb.example.com/v1",
+                },
+            },
         )
-        res_oai_probe = await dc_probes.probe_llm_provider(
-            "openai_llm",
-            saved_rows["OPENAI_API_KEY"],
-            base_url=dc_snapshot.resolve_deployment_llm_base_url("openai"),
-        )
-        assert res_oai_probe.verdict == "valid"
-        assert mock_oai_probe.get.call_args.args[0] == "https://oai-proxy.example.com/v1/models"
-
-        mock_ant_probe = self._patch_probe_client(
-            monkeypatch, response=httpx.Response(200, json={"data": []})
-        )
-        res_ant_probe = await dc_probes.probe_llm_provider(
-            "anthropic_llm",
-            saved_rows["ANTHROPIC_API_KEY"],
-            base_url=dc_snapshot.resolve_deployment_llm_base_url("anthropic"),
-        )
-        assert res_ant_probe.verdict == "valid"
-        assert mock_ant_probe.get.call_args.args[0].startswith(
-            "https://anth-proxy.example.com/v1/models"
-        )
-
-        # 4. Direct create_llm() also honors .env OPENAI_BASE_URL / OPENAI_API_BASE,
-        #    while BYOK (explicit api_key) stays on the manifest's official endpoint.
-        monkeypatch.setenv("OPENAI_API_BASE", "https://env-alias-proxy.example.com/v1")
-        direct_env_client = create_llm(oai_model_name)
-        direct_base = str(
-            getattr(direct_env_client, "openai_api_base", None)
-            or getattr(getattr(direct_env_client, "root_client", None), "base_url", "")
-        ).rstrip("/")
-        assert direct_base == "https://env-alias-proxy.example.com/v1"
-
-        byok_client = create_llm(oai_model_name, api_key="sk-user-byok-0009")
-        byok_base = str(
-            getattr(byok_client, "openai_api_base", None)
-            or getattr(getattr(byok_client, "root_client", None), "base_url", "")
-        ).rstrip("/")
-        assert byok_base == "https://api.openai.com/v1"
+        assert r_alias_gem.status_code == 422
+        alias_errs = r_alias_gem.json()["errors"]
+        assert alias_errs[0]["setting_name"] == "DALTON_EMBEDDING_BASE_URL"
+        assert alias_errs[0]["reason"] == "gemini_custom_embedding_base_url_unsupported"
 
     @pytest.mark.asyncio
     async def test_batch4_core_probes_enforce_connect_time_pinned_egress_transport(
@@ -5682,6 +5695,7 @@ class TestBatch4Step4cDeploymentCredentials:
         dns_mock = self._patch_public_dns(
             monkeypatch,
             host_ips={
+                "api.openai.com": ["127.0.0.1"],
                 "rebind-private.example.com": ["127.0.0.1"],
                 "rebind-mixed.example.com": ["93.184.216.34", "10.0.0.5"],
             },
@@ -5690,11 +5704,10 @@ class TestBatch4Step4cDeploymentCredentials:
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
 
-        # 1. LLM probe blocked at connect time when hostname resolves to loopback.
+        # 1. LLM probe blocked at connect time when official hostname resolves to loopback.
         res_llm = await dc_probes.probe_llm_provider(
             "openai_llm",
             "sk-core-egress-test-0001",
-            base_url="https://rebind-private.example.com/v1",
         )
         assert res_llm.verdict == "format_invalid"
         assert res_llm.detail_code == "egress_blocked"
@@ -5738,11 +5751,11 @@ class TestBatch4Step4cDeploymentCredentials:
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
         monkeypatch.setattr(setup_env, "_at_start", {})
         key_specs.cache_clear()
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://oai-proxy.example.com/v1")
         fake_db = _FakeEncryptedStore(
             revision=2,
             rows={
                 "OPENAI_API_KEY": "sk-oai-existing-0001",
-                "OPENAI_BASE_URL": "https://oai-proxy.example.com/v1",
             },
         )
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())

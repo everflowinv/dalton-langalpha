@@ -22,8 +22,6 @@ from urllib.parse import urlsplit
 
 from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.catalog import (
-    ANTHROPIC_API_URL_KEY,
-    ANTHROPIC_BASE_URL_KEY,
     APNS_BUNDLE_IDS_KEY,
     APNS_KEY_ID_KEY,
     APNS_PRIVATE_KEY_KEY,
@@ -48,8 +46,6 @@ from src.dalton.deployment_credentials.catalog import (
     GEMINI_API_KEY,
     GOOGLE_API_KEY,
     MAX_FIRECRAWL_WEB_POOL_SIZE,
-    OPENAI_API_BASE_KEY,
-    OPENAI_BASE_URL_KEY,
     PLUGIN_MARKETPLACE_TOKEN_KEY,
     PLUGIN_MARKETPLACE_URL_KEY,
     SEC_IDENTITY_ENV_KEYS,
@@ -543,12 +539,10 @@ def read_group_raw_values_from_env(
     group_name: str,
     at_start: Mapping[str, str],
 ) -> dict[str, str]:
-    """Read trimmed startup-env values for ``group_name``, normalizing all compatibility aliases.
+    """Read trimmed startup-env values for ``group_name``, normalizing compatibility aliases.
 
-    Precedence matches runtime SDKs, ``src/llms/endpoints.py``, and ``src/dalton/capabilities.py``:
+    Precedence matches runtime SDKs and ``src/dalton/capabilities.py``:
     - ``sec_identity``: 4-key SEC compatibility chain
-    - ``openai_llm``: ``OPENAI_API_BASE`` overrides ``OPENAI_BASE_URL``
-    - ``anthropic_llm``: ``ANTHROPIC_API_URL`` overrides ``ANTHROPIC_BASE_URL``
     - ``gemini_llm``: ``GEMINI_API_KEY`` overrides ``GOOGLE_API_KEY``
     - ``transcription``: ``DALTON_CAP_TRANSCRIPTION`` overrides ``DALTON_TRANSCRIPTION_ENABLED``
     """
@@ -565,15 +559,7 @@ def read_group_raw_values_from_env(
         if val:
             raw_vals[key] = val
 
-    if group_name == "openai_llm":
-        api_base = _non_empty_trimmed(at_start, OPENAI_API_BASE_KEY)
-        if api_base:
-            raw_vals[OPENAI_BASE_URL_KEY] = api_base
-    elif group_name == "anthropic_llm":
-        api_url = _non_empty_trimmed(at_start, ANTHROPIC_API_URL_KEY)
-        if api_url:
-            raw_vals[ANTHROPIC_BASE_URL_KEY] = api_url
-    elif group_name == "gemini_llm" and GEMINI_API_KEY not in raw_vals:
+    if group_name == "gemini_llm" and GEMINI_API_KEY not in raw_vals:
         google_key = _non_empty_trimmed(at_start, GOOGLE_API_KEY)
         if google_key:
             raw_vals[GEMINI_API_KEY] = google_key
@@ -657,64 +643,6 @@ def resolve_credential_group_state(
         values=_EMPTY_MAPPING,
         raw_values=_EMPTY_MAPPING,
     )
-
-
-def resolve_deployment_llm_base_url(
-    provider_slug: str,
-    *,
-    manifest_base_url: str | None = None,
-    base_url_override: str | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> str | None:
-    """Resolve the effective base URL for a deployment-level LLM provider (client & probe).
-
-    Shared single source of truth between deployment fallback client construction
-    (``src/server/services/llm/clients.py`` / ``src/llms/llm.py``) and credential probes
-    (``src/dalton/deployment_credentials/probes.py``) so custom ``OPENAI_BASE_URL`` /
-    ``OPENAI_API_BASE`` and ``ANTHROPIC_BASE_URL`` / ``ANTHROPIC_API_URL`` overrides
-    are honored consistently and never send proxy-only keys to the manifest's official host.
-    """
-    explicit = str(base_url_override or "").strip()
-    if explicit:
-        return explicit
-
-    slug = str(provider_slug or "").strip().lower()
-    env_override = ""
-    if slug == "openai":
-        if environ is not None:
-            env_override = (
-                _non_empty_trimmed(environ, OPENAI_API_BASE_KEY)
-                or _non_empty_trimmed(environ, OPENAI_BASE_URL_KEY)
-            )
-        else:
-            env_override = (
-                _non_empty_trimmed(os.environ, OPENAI_API_BASE_KEY)
-                or _non_empty_trimmed(os.environ, OPENAI_BASE_URL_KEY)
-            )
-            if not env_override and is_dalton_enabled() and setup_env._at_start is not None:
-                env_override = get_credential_group("openai_llm").values.get(
-                    OPENAI_BASE_URL_KEY, ""
-                )
-    elif slug == "anthropic":
-        if environ is not None:
-            env_override = (
-                _non_empty_trimmed(environ, ANTHROPIC_API_URL_KEY)
-                or _non_empty_trimmed(environ, ANTHROPIC_BASE_URL_KEY)
-            )
-        else:
-            env_override = (
-                _non_empty_trimmed(os.environ, ANTHROPIC_API_URL_KEY)
-                or _non_empty_trimmed(os.environ, ANTHROPIC_BASE_URL_KEY)
-            )
-            if not env_override and is_dalton_enabled() and setup_env._at_start is not None:
-                env_override = get_credential_group("anthropic_llm").values.get(
-                    ANTHROPIC_BASE_URL_KEY, ""
-                )
-
-    if env_override:
-        return env_override
-    manifest_clean = str(manifest_base_url or "").strip()
-    return manifest_clean or None
 
 
 def _evaluate_non_vault_source(
@@ -1105,7 +1033,6 @@ __all__ = [
     "reset_active_snapshot_for_test",
     "resolve_credential_group",
     "resolve_credential_group_state",
-    "resolve_deployment_llm_base_url",
     "resolve_feishu_app_credentials",
     "resolve_firecrawl_key_pool",
     "resolve_fmp_api_key",

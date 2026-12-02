@@ -417,11 +417,9 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     )
 
     b4_catalog_names = {spec.name for spec in BATCH4_FIELD_SPECS}
-    assert len(b4_catalog_names) == 40
+    assert len(b4_catalog_names) == 38
     b4_aliases = set(BATCH4_ENV_LOCK_ALIASES)
     assert b4_aliases == {
-        "ANTHROPIC_API_URL",
-        "OPENAI_API_BASE",
         "GOOGLE_API_KEY",
         "DALTON_TRANSCRIPTION_ENABLED",
     }
@@ -436,9 +434,9 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
         f"Batch 4 aliases missing from batch-4 group lock_keys: "
         f"{sorted(b4_aliases - b4_group_lock_keys)}"
     )
-    assert len(inv["B6"]) == 44
+    assert len(inv["B6"]) == 40
     assert b4_catalog_names | b4_aliases == inv["B6"], (
-        f"Batch 4 catalog + 4 compat aliases differ from §1.3 B6: "
+        f"Batch 4 catalog + 2 compat aliases differ from §1.3 B6: "
         f"extra={sorted((b4_catalog_names | b4_aliases) - inv['B6'])}, "
         f"missing={sorted(inv['B6'] - (b4_catalog_names | b4_aliases))}"
     )

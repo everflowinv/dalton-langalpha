@@ -27,7 +27,6 @@ import httpx2
 from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.catalog import (
     ANTHROPIC_API_KEY,
-    ANTHROPIC_BASE_URL_KEY,
     CEREBRAS_API_KEY,
     DALTON_DISCORD_APPLICATION_ID_KEY,
     DALTON_DISCORD_BOT_TOKEN_KEY,
@@ -58,7 +57,6 @@ from src.dalton.deployment_credentials.catalog import (
     MOONSHOT_CN_CODING_API_KEY,
     MOONSHOT_CODING_API_KEY,
     OPENAI_API_KEY,
-    OPENAI_BASE_URL_KEY,
     OPENCODE_API_KEY,
     OPENROUTER_API_KEY,
     PLUGIN_MARKETPLACE_TOKEN_KEY,
@@ -77,7 +75,6 @@ from src.dalton.deployment_credentials.snapshot import (
     _validate_credential_value,
     marketplace_url_host,
     resolve_credential_group_state,
-    resolve_deployment_llm_base_url,
     resolve_firecrawl_key_pool,
     validate_discord_application_id_value,
     validate_discord_bot_token_value,
@@ -86,6 +83,7 @@ from src.dalton.deployment_credentials.store import (
     _MAX_VALUE_LENGTH,
     DeploymentSettingConflictError,
     DeploymentSettingValidationError,
+    canonical_endpoint_for_compare,
     is_official_openai_whisper_base_url,
     read_settings_snapshot,
     validate_endpoint_base_url,
@@ -180,42 +178,40 @@ _VENDOR_KEY_PROBE_MAP: dict[str, str] = {
     "e2b": "E2B_API_KEY",
 }
 
-# Batch 4 LLM provider targets -> (manifest provider slug, API key env name, optional base URL env name).
-_LLM_PROBE_PROVIDER_MAP: dict[str, tuple[str, str, str | None]] = {
-    "anthropic_llm": ("anthropic", ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL_KEY),
-    "openai_llm": ("openai", OPENAI_API_KEY, OPENAI_BASE_URL_KEY),
-    "gemini_llm": ("gemini", GEMINI_API_KEY, None),
-    "deepseek_llm": ("deepseek", DEEPSEEK_API_KEY, None),
-    "xai_llm": ("xai", XAI_API_KEY, None),
-    "z_ai_llm": ("z-ai", ZAI_API_KEY, None),
-    "z_ai_coding_llm": ("z-ai-coding", ZAI_CODING_API_KEY, None),
-    "z_ai_cn_llm": ("z-ai-cn", ZAI_CN_API_KEY, None),
-    "z_ai_cn_coding_llm": ("z-ai-cn-coding", ZAI_CN_CODING_API_KEY, None),
-    "minimax_llm": ("minimax", MINIMAX_API_KEY, None),
-    "minimax_coding_llm": ("minimax-coding", MINIMAX_CODING_API_KEY, None),
-    "minimax_cn_coding_llm": ("minimax-cn-coding", MINIMAX_CN_CODING_API_KEY, None),
-    "moonshot_llm": ("moonshot", MOONSHOT_API_KEY, None),
-    "moonshot_coding_llm": ("moonshot-coding", MOONSHOT_CODING_API_KEY, None),
-    "moonshot_cn_coding_llm": ("moonshot-cn-coding", MOONSHOT_CN_CODING_API_KEY, None),
-    "dashscope_llm": ("dashscope", DASHSCOPE_API_KEY, None),
-    "dashscope_intl_llm": ("dashscope-intl", DASHSCOPE_API_KEY_INT, None),
-    "volcengine_llm": ("volcengine", VOLCENGINE_API_KEY, None),
-    "openrouter_llm": ("openrouter", OPENROUTER_API_KEY, None),
-    "opencode_go_llm": ("opencode-go", OPENCODE_API_KEY, None),
-    "groq_llm": ("groq", GROQ_API_KEY, None),
-    "cerebras_llm": ("cerebras", CEREBRAS_API_KEY, None),
+# Batch 4 LLM provider targets -> (manifest provider slug, API key env name).
+# All deployment LLM probes strictly target the manifest's official endpoint.
+_LLM_PROBE_PROVIDER_MAP: dict[str, tuple[str, str]] = {
+    "anthropic_llm": ("anthropic", ANTHROPIC_API_KEY),
+    "openai_llm": ("openai", OPENAI_API_KEY),
+    "gemini_llm": ("gemini", GEMINI_API_KEY),
+    "deepseek_llm": ("deepseek", DEEPSEEK_API_KEY),
+    "xai_llm": ("xai", XAI_API_KEY),
+    "z_ai_llm": ("z-ai", ZAI_API_KEY),
+    "z_ai_coding_llm": ("z-ai-coding", ZAI_CODING_API_KEY),
+    "z_ai_cn_llm": ("z-ai-cn", ZAI_CN_API_KEY),
+    "z_ai_cn_coding_llm": ("z-ai-cn-coding", ZAI_CN_CODING_API_KEY),
+    "minimax_llm": ("minimax", MINIMAX_API_KEY),
+    "minimax_coding_llm": ("minimax-coding", MINIMAX_CODING_API_KEY),
+    "minimax_cn_coding_llm": ("minimax-cn-coding", MINIMAX_CN_CODING_API_KEY),
+    "moonshot_llm": ("moonshot", MOONSHOT_API_KEY),
+    "moonshot_coding_llm": ("moonshot-coding", MOONSHOT_CODING_API_KEY),
+    "moonshot_cn_coding_llm": ("moonshot-cn-coding", MOONSHOT_CN_CODING_API_KEY),
+    "dashscope_llm": ("dashscope", DASHSCOPE_API_KEY),
+    "dashscope_intl_llm": ("dashscope-intl", DASHSCOPE_API_KEY_INT),
+    "volcengine_llm": ("volcengine", VOLCENGINE_API_KEY),
+    "openrouter_llm": ("openrouter", OPENROUTER_API_KEY),
+    "opencode_go_llm": ("opencode-go", OPENCODE_API_KEY),
+    "groq_llm": ("groq", GROQ_API_KEY),
+    "cerebras_llm": ("cerebras", CEREBRAS_API_KEY),
 }
 
 _BATCH4_BASE_URL_DRAFT_KEYS: frozenset[str] = frozenset(
     {
-        ANTHROPIC_BASE_URL_KEY,
-        OPENAI_BASE_URL_KEY,
         DALTON_EMBEDDING_BASE_URL_KEY,
         DALTON_WHISPER_API_BASE_URL_KEY,
     }
 )
 GEMINI_EMBED_API_BASE = "https://generativelanguage.googleapis.com"
-_ANTHROPIC_OFFICIAL_API_BASE = "https://api.anthropic.com"
 GEMINI_CUSTOM_EMBEDDING_BASE_URL_MESSAGE = (
     "Custom DALTON_EMBEDDING_BASE_URL is not supported with the Gemini embedding provider; "
     "switch DALTON_EMBEDDING_PROVIDER to 'openai' for OpenAI-compatible endpoints."
@@ -258,28 +254,6 @@ def create_probe_http_client(
     if transport is not None:
         kwargs["transport"] = transport
     return httpx.AsyncClient(**kwargs)
-
-
-def _canonical_endpoint_for_compare(
-    url: str | None,
-    *,
-    default_url: str | None = None,
-    strip_anthropic_v1: bool = False,
-) -> str:
-    """Normalize an endpoint URL for draft-vs-existing equality checks."""
-    from src.dalton.llm.egress_policy import canonical_url_key
-
-    raw = str(url or "").strip() or str(default_url or "").strip()
-    if not raw:
-        return ""
-    if strip_anthropic_v1:
-        from src.llms.endpoints import anthropic_sdk_base_url
-
-        raw = str(anthropic_sdk_base_url(raw) or raw).strip()
-    canonical = canonical_url_key(raw)
-    if canonical is not None:
-        return canonical
-    return raw.rstrip("/")
 
 
 async def _prepare_core_probe_transport(
@@ -1719,12 +1693,12 @@ async def probe_llm_provider(
     target: ProbeTarget,
     api_key: str,
     *,
-    base_url: str | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> ProbeResult:
     """Run one lightweight official model-list (or OpenRouter ``/key``) probe for an LLM API key (§3.2).
 
-    Never logs or echoes the API key, response body, or full custom URL.
+    Always targets the official provider endpoint defined in the model manifest.
+    Never logs or echoes the API key or response body.
     """
     entry = _LLM_PROBE_PROVIDER_MAP.get(target)
     if entry is None:
@@ -1735,7 +1709,7 @@ async def probe_llm_provider(
             verdict="format_invalid",
             detail_code="unsupported_probe",
         )
-    provider_slug, _key_env, _base_env = entry
+    provider_slug, _key_env = entry
 
     cleaned_key, key_invalid = _validate_credential_value(api_key)
     if key_invalid or not cleaned_key:
@@ -1747,39 +1721,22 @@ async def probe_llm_provider(
             detail_code="invalid_format",
         )
 
-    validated_base: str | None = None
-    if base_url is not None and str(base_url).strip():
-        validated_base, url_err = validate_endpoint_base_url(str(base_url))
-        if url_err is not None or validated_base is None:
-            return ProbeResult(
-                ok=False,
-                network_reachable=False,
-                credentials_valid=None,
-                verdict="format_invalid",
-                detail_code=url_err or "invalid_base_url",
-            )
-
     from src.llms.llm import LLM
     from src.server.services.llm.egress import EndpointRefused
     from src.server.services.llm.provider_models.wire import build_list_request
 
     mc = LLM.get_model_config()
     info = dict((mc.flat_providers or {}).get(provider_slug) or {})
-    resolved_base = resolve_deployment_llm_base_url(
-        provider_slug,
-        manifest_base_url=info.get("base_url"),
-        base_url_override=validated_base,
-        environ={},
-    )
+    manifest_base = str(info.get("base_url") or "").strip() or None
     if provider_slug == "openrouter":
-        or_base = (resolved_base or "https://openrouter.ai/api/v1").rstrip("/")
+        or_base = (manifest_base or "https://openrouter.ai/api/v1").rstrip("/")
         req_url = f"{or_base}/key"
         headers: dict[str, str] = {
             "Authorization": f"Bearer {cleaned_key}",
             "Accept": "application/json",
         }
     else:
-        list_req = build_list_request(info, api_key=cleaned_key, base_url=resolved_base)
+        list_req = build_list_request(info, api_key=cleaned_key, base_url=manifest_base)
         req_url = list_req.url
         headers = {**list_req.headers, "Accept": "application/json"}
 
@@ -1860,7 +1817,7 @@ async def _run_llm_provider_probe(
     expected_revision: int | None,
     http_client: httpx.AsyncClient | None,
 ) -> ProbeResult:
-    provider_slug, key_env, base_env = _LLM_PROBE_PROVIDER_MAP[target]
+    _provider_slug, key_env = _LLM_PROBE_PROVIDER_MAP[target]
     if key_env in cleared_keys:
         return ProbeResult(
             ok=False,
@@ -1870,19 +1827,16 @@ async def _run_llm_provider_probe(
             detail_code="incomplete_credential_group",
         )
 
-    all_draft_supplied = key_env in cleaned_draft and (
-        base_env is None or base_env in cleaned_draft or base_env in cleared_keys
-    )
-    if all_draft_supplied:
-        existing: dict[str, str] = {}
+    if key_env in cleaned_draft:
+        eff_key = cleaned_draft[key_env]
     else:
         existing = await _resolve_existing_group_values(
             target,
             expected_revision=expected_revision,
             require_revision_on_saved=True,
         )
+        eff_key = existing.get(key_env, "")
 
-    eff_key = cleaned_draft.get(key_env, existing.get(key_env, ""))
     if not eff_key:
         return ProbeResult(
             ok=False,
@@ -1892,65 +1846,9 @@ async def _run_llm_provider_probe(
             detail_code="incomplete_credential_group",
         )
 
-    eff_base: str | None = None
-    if base_env is not None:
-        from src.llms.llm import LLM
-
-        mc = LLM.get_model_config()
-        manifest_base = ((mc.flat_providers or {}).get(provider_slug) or {}).get("base_url")
-        official_default = (
-            _ANTHROPIC_OFFICIAL_API_BASE
-            if provider_slug == "anthropic" and not manifest_base
-            else manifest_base
-        )
-        existing_effective_base = resolve_deployment_llm_base_url(
-            provider_slug,
-            manifest_base_url=manifest_base,
-            environ=existing,
-        )
-        if base_env in cleared_keys:
-            eff_base = None
-            target_effective_base = resolve_deployment_llm_base_url(
-                provider_slug,
-                manifest_base_url=manifest_base,
-                base_url_override=None,
-                environ={},
-            )
-        elif base_env in cleaned_draft:
-            eff_base = cleaned_draft[base_env]
-            target_effective_base = resolve_deployment_llm_base_url(
-                provider_slug,
-                manifest_base_url=manifest_base,
-                base_url_override=eff_base,
-                environ={},
-            )
-        else:
-            eff_base = existing.get(base_env) or None
-            target_effective_base = existing_effective_base
-
-        if key_env not in cleaned_draft and (base_env in cleaned_draft or base_env in cleared_keys):
-            is_anth = provider_slug == "anthropic"
-            if _canonical_endpoint_for_compare(
-                target_effective_base,
-                default_url=official_default,
-                strip_anthropic_v1=is_anth,
-            ) != _canonical_endpoint_for_compare(
-                existing_effective_base,
-                default_url=official_default,
-                strip_anthropic_v1=is_anth,
-            ):
-                return ProbeResult(
-                    ok=False,
-                    network_reachable=False,
-                    credentials_valid=None,
-                    verdict="format_invalid",
-                    detail_code="api_key_required_on_endpoint_change",
-                )
-
     return await probe_llm_provider(
         target,
         eff_key,
-        base_url=eff_base,
         http_client=http_client,
     )
 
@@ -2224,18 +2122,14 @@ async def _run_embedding_probe(
     http_client: httpx.AsyncClient | None,
 ) -> ProbeResult:
     from src.dalton.embeddings.config import (
-        DEFAULT_OPENAI_BASE_URL,
         EmbeddingConfigError,
+        resolve_embedding_base_url,
         resolve_embedding_config,
     )
 
     groups: list[str] = ["embedding"]
-    if (
-        DALTON_EMBEDDING_API_KEY not in cleaned_draft
-        or DALTON_EMBEDDING_BASE_URL_KEY not in cleaned_draft
-    ):
-        groups.append("openai_llm")
     if DALTON_EMBEDDING_API_KEY not in cleaned_draft:
+        groups.append("openai_llm")
         groups.append("gemini_llm")
     existing_env, eff_env = await _collect_single_snapshot_env(
         tuple(groups),
@@ -2243,6 +2137,18 @@ async def _run_embedding_probe(
         cleared_keys,
         expected_revision=expected_revision,
     )
+
+    # Carry A-class .env OPENAI_BASE_URL (if set) into both existing_env and eff_env
+    # so resolve_embedding_config / resolve_embedding_base_url follow actual runtime
+    # request precedence (DALTON_EMBEDDING_BASE_URL > OPENAI_BASE_URL > default;
+    # OPENAI_API_BASE is never read by embedding runtime requests).
+    at_start = setup_env._snapshot()
+    env_openai_base = str(
+        at_start.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
+    ).strip()
+    if env_openai_base:
+        existing_env.setdefault("OPENAI_BASE_URL", env_openai_base)
+        eff_env.setdefault("OPENAI_BASE_URL", env_openai_base)
 
     # Enforce Gemini + custom embedding base URL refusal and endpoint-key binding
     # before making any outbound call so saved/env keys can never be sent to a new URL.
@@ -2272,7 +2178,7 @@ async def _run_embedding_probe(
         target_endpoint = (
             GEMINI_EMBED_API_BASE
             if eff_cfg.provider == "gemini"
-            else (eff_cfg.base_url or DEFAULT_OPENAI_BASE_URL)
+            else resolve_embedding_base_url("openai", environ=eff_env)
         )
         key_origin_endpoint: str | None = None
         if str(eff_env.get(DALTON_EMBEDDING_API_KEY) or "").strip():
@@ -2281,26 +2187,22 @@ async def _run_embedding_probe(
                 key_origin_endpoint = (
                     GEMINI_EMBED_API_BASE
                     if existing_cfg.provider == "gemini"
-                    else (existing_cfg.base_url or DEFAULT_OPENAI_BASE_URL)
+                    else resolve_embedding_base_url("openai", environ=existing_env)
                 )
             except EmbeddingConfigError:
-                key_origin_endpoint = (
-                    str(
-                        existing_env.get(DALTON_EMBEDDING_BASE_URL_KEY)
-                        or existing_env.get(OPENAI_BASE_URL_KEY)
-                        or DEFAULT_OPENAI_BASE_URL
-                    ).strip()
-                )
+                key_origin_endpoint = resolve_embedding_base_url("openai", environ=existing_env)
         elif eff_cfg.provider == "openai" and str(eff_env.get(OPENAI_API_KEY) or "").strip():
-            key_origin_endpoint = (
-                str(existing_env.get(OPENAI_BASE_URL_KEY) or DEFAULT_OPENAI_BASE_URL).strip()
+            key_origin_endpoint = resolve_embedding_base_url(
+                "openai",
+                environ=existing_env,
+                include_embedding_override=False,
             )
         elif eff_cfg.provider == "gemini" and str(eff_env.get(GEMINI_API_KEY) or "").strip():
             key_origin_endpoint = GEMINI_EMBED_API_BASE
 
-        if key_origin_endpoint is not None and _canonical_endpoint_for_compare(
+        if key_origin_endpoint is not None and canonical_endpoint_for_compare(
             target_endpoint
-        ) != _canonical_endpoint_for_compare(key_origin_endpoint):
+        ) != canonical_endpoint_for_compare(key_origin_endpoint):
             return ProbeResult(
                 ok=False,
                 network_reachable=False,
@@ -2515,7 +2417,7 @@ async def _run_whisper_asr_probe(
                 existing_env.get(DALTON_WHISPER_API_BASE_URL_KEY)
                 or DEFAULT_WHISPER_API_BASE_URL
             )
-            if _canonical_endpoint_for_compare(target_base) != _canonical_endpoint_for_compare(
+            if canonical_endpoint_for_compare(target_base) != canonical_endpoint_for_compare(
                 origin_base
             ):
                 return ProbeResult(
@@ -2526,10 +2428,16 @@ async def _run_whisper_asr_probe(
                     detail_code="api_key_required_on_endpoint_change",
                 )
         elif eff_openai_key and is_official_openai_whisper_base_url(target_base):
-            origin_base = (
-                existing_env.get(OPENAI_BASE_URL_KEY) or DEFAULT_WHISPER_API_BASE_URL
-            )
-            if _canonical_endpoint_for_compare(target_base) != _canonical_endpoint_for_compare(
+            at_start = setup_env._snapshot()
+            env_openai_base = str(
+                at_start.get("OPENAI_API_BASE")
+                or os.environ.get("OPENAI_API_BASE")
+                or at_start.get("OPENAI_BASE_URL")
+                or os.environ.get("OPENAI_BASE_URL")
+                or ""
+            ).strip()
+            origin_base = env_openai_base or DEFAULT_WHISPER_API_BASE_URL
+            if canonical_endpoint_for_compare(target_base) != canonical_endpoint_for_compare(
                 origin_base
             ):
                 return ProbeResult(
