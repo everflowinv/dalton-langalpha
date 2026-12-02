@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "lookback_days": 7,
+  "overlap_days": 2,
+  "max_daily_reads_per_account": 10,
+  "max_daily_reads_total": 40,
+  "backfill_months": 6,
+  "backfill_max_reads_per_run": 100,
+  "accounts": [
+    {
+      "name": "本分阿卓",
+      "institution_id": "INST_SOCIAL_E125F9FA",
+      "enabled": true
+    },
+    {
+      "name": "401K-景交所",
+      "institution_id": "INST_SOCIAL_972029CE",
+      "enabled": true
+    },
+    {
+      "name": "404K",
+      "institution_id": "INST_SOCIAL_07E02F40",
+      "enabled": true
+    },
+    {
+      "name": "2030FY",
+      "institution_id": "INST_SOCIAL_93711A3C",
+      "enabled": true
+    },
+    {
+      "name": "午夜巴黎 v",
+      "institution_id": "INST_SOCIAL_C3B9A8B9",
+      "enabled": true
+    },
+    {
+      "name": "180K",
+      "institution_id": "INST_7DE35A1B",
+      "enabled": true
+    },
+    {
+      "name": "梓豪谈芯",
+      "institution_id": "INST_SOCIAL_69B8255A",
+      "enabled": true
+    },
+    {
+      "name": "方伟看十年",
+      "institution_id": "INST_SOCIAL_E02568BD",
+      "enabled": true
+    },
+    {
+      "name": "思想钢印",
+      "institution_id": "INST_SOCIAL_8E9D7E2D",
+      "enabled": true
+    },
+    {
+      "name": "zartbot",
+      "institution_id": "INST_SOCIAL_3009E69C",
+      "enabled": true
+    },
+    {
+      "name": "培风客",
+      "institution_id": "INST_SOCIAL_6EAFBE2D",
+      "enabled": true
+    },
+    {
+      "name": "范德依彪",
+      "institution_id": null,
+      "enabled": true
+    },
+    {
+      "name": "智堡Mikko",
+      "institution_id": "INST_SOCIAL_109E2C49",
+      "enabled": true
+    },
+    {
+      "name": "海外对冲",
+      "institution_id": "INST_SOCIAL_71D42EB9",
+      "enabled": true
+    },
+    {
+      "name": "多德村民丙的复利笔记",
+      "institution_id": "INST_SOCIAL_CF1C7A40",
+      "enabled": true
+    },
+    {
+      "name": "投资聚义厅",
+      "institution_id": "INST_SOCIAL_1E0C9424",
+      "enabled": true
+    },
+    {
+      "name": "海外独角兽",
+      "institution_id": "INST_7188A20C",
+      "enabled": true
+    },
+    {
+      "name": "中环菠萝包",
+      "institution_id": null,
+      "enabled": true
+    },
+    {
+      "name": "越学习越发达",
+      "institution_id": "INST_SOCIAL_0029593B",
+      "enabled": true
+    }
+  ]
+}
