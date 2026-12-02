@@ -1933,6 +1933,9 @@ def compute_consensus_diff(
             or (sheet_rats.get(norm_rat_key) if norm_rat_key != rat_key else None)
             or ""
         ).strip()
+        # The auto-written basis note ("口径不同：…") is not an analyst rationale.
+        if rationale.startswith("口径不同："):
+            rationale = ""
         missing_rat = bool(exceeds and not rationale)
         if exceeds:
             exceeds_count += 1
