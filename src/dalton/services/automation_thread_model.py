@@ -1214,6 +1214,7 @@ async def resolve_turn_config_with_automation_inheritance(
     payer_user_id: str | None = None,
     run_id: str | None = None,
     defer_cash_reservation: bool = False,
+    is_byok: bool | None = None,
     resolve: Callable[..., Awaitable[Any]],
     flagged_subscription: tuple[Any, str | None] | None = None,
     on_fallback: Callable[[dict[str, Any]], None] | None = None,
@@ -1456,47 +1457,74 @@ async def resolve_turn_config_with_automation_inheritance(
             build_unattended_cash_fallback_record,
             check_unattended_cash_fallback_eligibility,
             reserve_unattended_cash_fallback,
-            resolve_unattended_cash_fallback_model,
+            resolve_cash_fallback_allow_byok,
         )
 
-        cash_model = resolve_unattended_cash_fallback_model()
-        if not cash_model:
-            return None
-
+        cash_allow_byok = await resolve_cash_fallback_allow_byok(user_id, is_byok)
+        failed_candidates: list[str] = []
         verdict = None
-        if defer_cash_reservation:
-            ineligible = await check_unattended_cash_fallback_eligibility(
-                subject_id=eff_payer_id,
-                user_id=user_id,
-                run_id=run_id,
-                model_pref=model_pref,
-            )
-            if ineligible is not None:
-                return None
-        else:
-            admission = await reserve_unattended_cash_fallback(
-                subject_id=eff_payer_id,
-                user_id=user_id,
-                run_id=run_id,
-                model_pref=model_pref,
-            )
-            if admission.status == "budget_exhausted" and admission.verdict is not None:
-                raise build_cash_budget_exhausted_http_exception(admission.verdict)
-            if not admission.admitted or admission.verdict is None:
-                return None
-            verdict = admission.verdict
+        cash_model = ""
+        cfg = None
+        while True:
+            verdict = None
+            if defer_cash_reservation:
+                check = await check_unattended_cash_fallback_eligibility(
+                    subject_id=eff_payer_id,
+                    user_id=user_id,
+                    run_id=run_id,
+                    model_pref=model_pref,
+                    allow_byok=cash_allow_byok,
+                    excluded_models=failed_candidates or None,
+                )
+                if check.status != "eligible" or not check.model_name:
+                    return None
+                cash_model = check.model_name
+            else:
+                admission = await reserve_unattended_cash_fallback(
+                    subject_id=eff_payer_id,
+                    user_id=user_id,
+                    run_id=run_id,
+                    model_pref=model_pref,
+                    allow_byok=cash_allow_byok,
+                    excluded_models=failed_candidates or None,
+                )
+                if admission.status == "budget_exhausted" and admission.verdict is not None:
+                    raise build_cash_budget_exhausted_http_exception(admission.verdict)
+                if (
+                    not admission.admitted
+                    or admission.verdict is None
+                    or not admission.model_name
+                ):
+                    return None
+                verdict = admission.verdict
+                cash_model = admission.model_name
 
-        try:
-            cfg = await _resolve_unattended_candidate(cash_model)
-            if getattr(cfg, "llm_client", None) is None:
-                builder = getattr(cfg, "get_llm_client", None)
-                if not callable(builder) or builder() is None:
-                    raise RuntimeError("cash fallback client unavailable")
-        except Exception:
-            if verdict is not None:
-                await LOCAL_PORT.release(eff_payer_id, str(run_id), verdict.generation)
-            return None
+            if cash_model in failed_candidates:
+                if verdict is not None:
+                    await LOCAL_PORT.release(eff_payer_id, str(run_id), verdict.generation)
+                return None
 
+            try:
+                cfg = await _resolve_unattended_candidate(cash_model)
+                if getattr(cfg, "llm_client", None) is None:
+                    builder = getattr(cfg, "get_llm_client", None)
+                    if not callable(builder) or builder() is None:
+                        raise RuntimeError("cash fallback client unavailable")
+                break
+            except Exception as exc:
+                if verdict is not None:
+                    await LOCAL_PORT.release(eff_payer_id, str(run_id), verdict.generation)
+                logger.warning(
+                    "[AUTOMATION_THREAD_MODEL] Cash fallback candidate %r failed to build (%s); trying next",
+                    cash_model,
+                    type(exc).__name__,
+                )
+                failed_candidates.append(cash_model)
+                continue
+
+        resolved_cash_model = (
+            getattr(getattr(cfg, "llm", None), "name", None) or cash_model
+        )
         try:
             setattr(
                 cfg,
@@ -1504,9 +1532,11 @@ async def resolve_turn_config_with_automation_inheritance(
                 {
                     "pending": bool(defer_cash_reservation and verdict is None),
                     "verdict": verdict,
+                    "model_name": resolved_cash_model,
                     "subject_id": eff_payer_id,
                     "user_id": user_id,
                     "run_id": str(run_id),
+                    "allow_byok": cash_allow_byok,
                     "model_pref": dict(model_pref) if isinstance(model_pref, Mapping) else None,
                 },
             )
@@ -1530,8 +1560,7 @@ async def resolve_turn_config_with_automation_inheritance(
             subject_id=eff_payer_id,
             execution_id=exec_id,
             task_label=task_label,
-            model_name=getattr(getattr(cfg, "llm", None), "name", None)
-            or cash_model,
+            model_name=resolved_cash_model,
         )
         if on_fallback is not None:
             on_fallback(record)

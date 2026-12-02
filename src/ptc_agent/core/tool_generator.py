@@ -727,6 +727,14 @@ except ImportError:
                 # A built-in's headers are host credentials for discovery and
                 # never ship; the client brings the sandbox's own token instead.
                 entry["auth"] = server.auth
+            elif server.headers:  # DALTON-HOOK(standalone-core)
+                # Only the research host's sandbox read-only token ships: it is the
+                # credential `/mcp/<connector>` is designed to accept from sandboxes.
+                # Any other built-in header (vendor API keys, bridge tokens) stays a
+                # host-side discovery credential, as upstream intends.
+                ships = _sandbox_research_host_headers(server.headers)
+                if ships:
+                    entry["headers"] = ships
             if server.call_timeout_s:  # DALTON-HOOK(mcp-call-timeout)
                 entry["call_timeout_s"] = float(server.call_timeout_s)
             return entry
@@ -971,3 +979,19 @@ MCP_CLIENT_CODEGEN_VERSION = "{}.{}".format(
         (client_runtime_source() + _emission_probe_text()).encode("utf-8")
     ).hexdigest()[:12],
 )
+
+
+def _sandbox_research_host_headers(headers: Any) -> dict[str, str]:  # DALTON-HOOK(standalone-core)
+    """Headers whose value is the research host sandbox read-only token, else empty."""
+    import os
+
+    token = (os.environ.get("DALTON_RESEARCH_HOST_TOKEN") or "").strip()
+    placeholder = "${DALTON_RESEARCH_HOST_TOKEN}"
+    shipped: dict[str, str] = {}
+    for key, value in dict(headers or {}).items():
+        text = str(value or "").strip()
+        bearer = text[7:].strip() if text.lower().startswith("bearer ") else text
+        if token and bearer in (placeholder, token):
+            # Resolved here: sandboxes do not carry this variable in their env.
+            shipped[str(key)] = f"Bearer {token}"
+    return shipped

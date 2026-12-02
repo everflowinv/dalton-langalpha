@@ -419,6 +419,7 @@ def build_run_credit_gate(
     is_unattended_fallback: bool = False,  # DALTON-HOOK(budget-gate)
     initial_verdict: Any = None,  # DALTON-HOOK(budget-gate)
     dormant_until_cash_fallback: bool = False,  # DALTON-HOOK(budget-gate)
+    unattended_fallback_model: Optional[str] = None,  # DALTON-HOOK(budget-gate)
 ) -> Optional[CreditGateState]:
     """The main lane's gate state, or None when platform gating is inactive.
 
@@ -449,6 +450,7 @@ def build_run_credit_gate(
             is_unattended_fallback=is_unattended_fallback,
             initial_verdict=initial_verdict,
             dormant_until_cash_fallback=False,
+            unattended_fallback_model=unattended_fallback_model,
         )
     if recorded_as and platform_client.platform_gating_active():
         return CreditGateState(

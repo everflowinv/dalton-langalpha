@@ -60,7 +60,7 @@ autonomy:
   enabled: true
   timezone: "UTC"
   unattended_cash_fallback_enabled: false
-  unattended_cash_fallback_model: "deepseek-flash"
+  unattended_cash_fallback_models: []
 
 conversations:
   enabled: false

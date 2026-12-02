@@ -301,6 +301,18 @@ async def assemble_finalize_artifacts(
         metadata.pop("persisted_channel_fallback_notice", None)
         metadata.pop("persisted_channel_fallback_model", None)
 
+    # DALTON-HOOK(budget-gate): persist selected cash fallback model from shared lease when a subagent activated cash fallback, and drop the gate ref from executor metadata
+    _ucash_gate = metadata.pop("credit_gate", None)
+    _ucash_lease = getattr(_ucash_gate, "lease", None) if _ucash_gate is not None else None
+    if _ucash_lease is not None and getattr(_ucash_lease, "is_unattended_fallback", False):
+        _ucash_model = str(getattr(_ucash_lease, "unattended_fallback_model", "") or "").strip()
+        if _ucash_model:
+            # Kept on the executor metadata too, so a re-entered finalize (cancel path) still has it.
+            metadata["persisted_unattended_cash_fallback_model"] = _ucash_model
+    _ucash_model = str(metadata.get("persisted_unattended_cash_fallback_model") or "").strip()
+    if _ucash_model:
+        persist_metadata["unattended_cash_fallback_model"] = _ucash_model
+
     return RunOutcome(
         status=status,
         interrupt_reason=interrupt_reason,

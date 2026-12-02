@@ -1,13 +1,9 @@
 import React from 'react';
-import { useTranslation } from 'react-i18next';
 import { ModelMark } from '@/components/model/ModelMark';
-import { getModelDisplayName } from '@/components/ui/chat-input.helpers';
-import { useModelMetadata } from '@/hooks/useModelName';
-import { effortLabelFor } from '@/lib/effortLabels';
-import { llmProviderArt, nameBesideMark } from '@/lib/providerArt';
 import { cn } from '@/lib/utils';
 import type { RunModel } from '@/types/chat';
 import { RunPart } from './runCard';
+import { useRunModelLook } from './runModelLook';
 
 /**
  * What a run went out on, as a part of its second line: the provider's mark,
@@ -28,6 +24,7 @@ export function RunModelPart({
   model,
   id,
   yields = false,
+  // DALTON-HOOK(subagent-actual-model): standalone reuse (DetailPanel, WorkflowChildRow) and strict catalog naming.
   withDot = true,
   requireDisplayName = false,
   className,
@@ -36,33 +33,20 @@ export function RunModelPart({
   model: RunModel;
   id?: string;
   yields?: boolean;
-  // DALTON-HOOK(subagent-actual-model): allow standalone reuse without leading dot and strict catalog naming.
   withDot?: boolean;
   requireDisplayName?: boolean;
   className?: string;
   style?: React.CSSProperties;
 }): React.ReactElement | null {
-  const { t } = useTranslation();
-  const metadata = useModelMetadata();
-  // DALTON-HOOK(subagent-actual-model): prefer runtime-known catalog display name
-  // (covers hidden team models absent from GET /api/v1/models), then live catalog metadata;
-  // when requireDisplayName is set, omit the label instead of synthesizing from internal key.
-  const catalogName = model.displayName?.trim() || metadata?.[model.id]?.display_name?.trim() || '';
-  const name = requireDisplayName ? catalogName : (catalogName || getModelDisplayName(model.id, metadata));
-  if (!name) return null;
-  // The mark the model menu draws for this model: the catalog's own provider
-  // (a Claude Code row's is Claude Code's, not the API's), else the run's.
-  const provider = metadata?.[model.id]?.provider ?? (model.provider || undefined);
-  const { shown } = nameBesideMark(name, provider);
-  const effort = effortLabelFor(t, model.effort ?? null);
-  const marked = !!(provider && llmProviderArt(provider));
+  const { provider, shown, effort, marked, spoken, hasCatalogName } = useRunModelLook(model);
+  // DALTON-HOOK(subagent-actual-model): omit label when no catalog display name exists.
+  if (requireDisplayName && !hasCatalogName) return null;
   const cut = yields && !marked;
-  const fullLabel = effort ? t('chat.runModel.withEffort', { model: name, effort }) : name;
   const badge = (
     <span
       aria-hidden
       data-testid="run-model"
-      title={fullLabel}
+      title={spoken}
       className={cn(
         'inline-flex items-center gap-1 whitespace-nowrap',
         // Far more eager to shrink than the workspace before it.
@@ -82,10 +66,9 @@ export function RunModelPart({
   );
   return (
     <>
+      {/* DALTON-HOOK(subagent-actual-model): allow standalone badge without RunPart leading dot. */}
       {withDot ? <RunPart>{badge}</RunPart> : badge}
-      <span id={id} className="sr-only">
-        {fullLabel}
-      </span>
+      <span id={id} className="sr-only">{spoken}</span>
     </>
   );
 }
