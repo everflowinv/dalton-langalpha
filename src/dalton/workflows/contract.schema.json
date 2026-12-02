@@ -256,7 +256,7 @@
         "manual_sidecar": {
           "type": "string",
           "minLength": 1,
-          "description": "手动降级路径（workflow.enabled=false，本线程无 workflow run 目录）时由主智能体保存的审稿 JSON 路径模板，内容为审稿完整 JSON（含 files、verdict、summary、items、must_fix、nice_to_have）并由主智能体写入 draft_sha256（或其数组，取最后一条）；dalton_check_done 传 params.manual=true 时据此核对审稿。"
+          "description": "手动降级路径（workflow.enabled=false，本线程无 workflow run 目录）时由主智能体保存的审稿 JSON 路径模板，原样保存审稿回复 JSON（含 verdict、summary、items、must_fix、nice_to_have；若有 files 随回复保存）并由主智能体写入 draft_sha256（或其数组，取最后一条）；dalton_check_done 传 params.manual=true 时据此核对审稿。"
         }
       }
     },

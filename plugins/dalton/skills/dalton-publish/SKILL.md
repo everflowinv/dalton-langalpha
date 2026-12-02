@@ -52,7 +52,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 仅当草稿定稿且 `check_draft` 通过后调用：
 1. **数字核验**：仍有未核实数字时返回 `audit_failed`，按 `.audit.md` 修正后重新调用。
-2. **独立审稿（`dalton-reviewer`）**：服务端自动选择与作者不同模型家族的审稿人，按 `dalton-reviewer` 规范逐项覆盖 1–9 项检查并输出审稿结论（`verdict` 三值：`pass`〔通过，进入 PM 审批〕、`revise`〔需修订〕、`block`〔不得发布〕）。结论为 `revise` 时返回 `review_revise`，按 `must_fix`（必改项）修改草稿后再次调用（`nice_to_have`〔可选改进项〕可酌情采纳）；结论为 `block` 时同样停在 `review_revise` 状态，属于事实错误、数字对不上或结论缺乏证据支撑等常规修订解决不了的问题，停止发布并向 PM 汇报等待人工处理；审稿服务不可用时返回 `review_unavailable`，草稿保留在 `drafts/`，并在 `agenda.json` 登记 `pm_handoffs`。
+2. **独立审稿（`dalton-reviewer`）**：服务端自动选择与作者不同模型家族的审稿人，按 `dalton-reviewer` 规范逐项覆盖 1–9 项检查并输出审稿结论（`verdict` 三值：`pass`〔通过，进入 PM 审批〕、`revise`〔需修订〕、`block`〔不得发布〕）。结论为 `revise` 时返回 `review_revise`，按 `must_fix`（必改项）修改草稿后再次调用（`nice_to_have`〔可选改进项〕可酌情采纳）；结论为 `block` 时同样停在 `review_revise` 状态，属于事实错误、数字对不上或结论缺乏证据支撑等常规修订解决不了的问题，停止发布、向 PM 说明，等人工处理后再不带 `request_id` 重新提交；审稿服务不可用时返回 `review_unavailable`，草稿保留在 `drafts/`，并在 `agenda.json` 登记 `pm_handoffs`。
 3. **PM 审批**：
    - 在交互线程中弹出审批卡（`ToolApprovalCard`）；
    - 在自动任务（unattended）运行中不弹 interrupt，状态停在 `awaiting_pm` 并写入 `agenda.pm_handoffs`，待 PM 在交互线程中指示批准时传入 `request_id` 完成发布。
@@ -62,4 +62,4 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 - 汇报“发布完成”或“已提交、停在 `awaiting_pm`”之前，必须调用 `dalton_check_done(workflow="dalton-publish", params={"draft_path": "<本稿草稿路径，如 drafts/2026-10-23-call-META.md>", "slug": "<本稿 slug，如 call-META>", "as_of": "<发布日期 YYYY-MM-DD>"})`。`draft_path` 按草稿实际路径传（草稿名通常带日期前缀），`slug` 只用来拼归档路径 `published/<as_of>-<slug>.md`，两者不要混用。
 - 契约要求：`draft_path` 指向的草稿及 `check_draft` 生成的侧车（同目录同名，后缀换成 `.annotated.md`、`.audit.md`），且侧车记录的草稿哈希与当前稿一致；`<draft_path>.language.json` 含第 1、2 轮语言审查且最后一条第 2 轮的哈希与当前稿一致；发布状态二选一——`published/<as_of>-<slug>.md` 已归档，或本工作区有该草稿（`draft_path`，相对/`./`/工作区内绝对路径均可）的 `awaiting_pm` 发布请求。
-- `done=false` 时按 `missing` 先补齐再查：侧车缺失就对当前稿重跑 `check_draft`；**侧车记录的草稿哈希与当前稿不一致（check_draft 用的是旧草稿）必须对最终稿重跑 `check_draft`**；语言审查缺轮次就按第 2 节补跑 `check_language`（第 2 轮哈希对不上就对终稿再跑一次 round=2 复核）；既无归档也无 `awaiting_pm` 请求就按第 3 节调用 `publish_report` 并处理其返回（`audit_failed` 及结论为 `revise` 的 `review_revise` 修稿重提；结论为 `block` 或 `review_unavailable` 时草稿留在 `drafts/`，汇报“未完成”并说明原因）；补不了的缺项只能汇报“未完成”并列出缺项与原因，不得汇报“完成”。
+- `done=false` 时按 `missing` 先补齐再查：侧车缺失就对当前稿重跑 `check_draft`；**侧车记录的草稿哈希与当前稿不一致（check_draft 用的是旧草稿）必须对最终稿重跑 `check_draft`**；语言审查缺轮次就按第 2 节补跑 `check_language`（第 2 轮哈希对不上就对终稿再跑一次 round=2 复核）；既无归档也无 `awaiting_pm` 请求就按第 3 节调用 `publish_report` 并处理其返回（`audit_failed` 按工具返回的核验反馈修正后重提，结论为 `revise` 的 `review_revise` 按 `must_fix` 修订后重提；结论为 `block` 时停止发布、草稿留在 `drafts/` 并向 PM 说明，等人工处理后再不带 `request_id` 重新提交，汇报“未完成”；`review_unavailable` 时草稿留在 `drafts/`，汇报“未完成”并说明原因）；补不了的缺项只能汇报“未完成”并列出缺项与原因，不得汇报“完成”。
