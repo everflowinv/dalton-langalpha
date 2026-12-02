@@ -1,13 +1,9 @@
 import React from 'react';
-import { useTranslation } from 'react-i18next';
 import { ModelMark } from '@/components/model/ModelMark';
-import { getModelDisplayName } from '@/components/ui/chat-input.helpers';
-import { useModelMetadata } from '@/hooks/useModelName';
-import { effortLabelFor } from '@/lib/effortLabels';
-import { llmProviderArt, nameBesideMark } from '@/lib/providerArt';
 import { cn } from '@/lib/utils';
 import type { RunModel } from '@/types/chat';
 import { RunPart } from './runCard';
+import { useRunModelLook } from './runModelLook';
 
 /**
  * What a run went out on, as a part of its second line: the provider's mark,
@@ -28,64 +24,35 @@ export function RunModelPart({
   model,
   id,
   yields = false,
-  withDot = true,
-  requireDisplayName = false,
-  className,
-  style,
 }: {
   model: RunModel;
   id?: string;
   yields?: boolean;
-  // DALTON-HOOK(subagent-actual-model): allow standalone reuse without leading dot and strict catalog naming.
-  withDot?: boolean;
-  requireDisplayName?: boolean;
-  className?: string;
-  style?: React.CSSProperties;
-}): React.ReactElement | null {
-  const { t } = useTranslation();
-  const metadata = useModelMetadata();
-  // DALTON-HOOK(subagent-actual-model): prefer runtime-known catalog display name
-  // (covers hidden team models absent from GET /api/v1/models), then live catalog metadata;
-  // when requireDisplayName is set, omit the label instead of synthesizing from internal key.
-  const catalogName = model.displayName?.trim() || metadata?.[model.id]?.display_name?.trim() || '';
-  const name = requireDisplayName ? catalogName : (catalogName || getModelDisplayName(model.id, metadata));
-  if (!name) return null;
-  // The mark the model menu draws for this model: the catalog's own provider
-  // (a Claude Code row's is Claude Code's, not the API's), else the run's.
-  const provider = metadata?.[model.id]?.provider ?? (model.provider || undefined);
-  const { shown } = nameBesideMark(name, provider);
-  const effort = effortLabelFor(t, model.effort ?? null);
-  const marked = !!(provider && llmProviderArt(provider));
+}): React.ReactElement {
+  const { provider, shown, effort, marked, spoken } = useRunModelLook(model);
   const cut = yields && !marked;
-  const fullLabel = effort ? t('chat.runModel.withEffort', { model: name, effort }) : name;
-  const badge = (
-    <span
-      aria-hidden
-      data-testid="run-model"
-      title={fullLabel}
-      className={cn(
-        'inline-flex items-center gap-1 whitespace-nowrap',
-        // Far more eager to shrink than the workspace before it.
-        cut ? 'min-w-0 shrink-[8]' : 'shrink-0',
-        className,
-      )}
-      style={style}
-    >
-      <ModelMark provider={provider} className="h-3 w-3" />
-      <span className={cn('inline-flex min-w-0 items-center gap-1', yields && marked && '@max-sm:hidden')}>
-        <span className={cn(cut && 'min-w-0 truncate')}>{shown}</span>
-        {effort && (
-          <span className={cn('shrink-0 text-(--color-text-tertiary)', yields && '@max-sm:hidden')}>{effort}</span>
-        )}
-      </span>
-    </span>
-  );
   return (
     <>
-      {withDot ? <RunPart>{badge}</RunPart> : badge}
-      <span id={id} className="sr-only">
-        {fullLabel}
-      </span>
+      <RunPart>
+        <span
+          aria-hidden
+          data-testid="run-model"
+          className={cn(
+            'inline-flex items-center gap-1 whitespace-nowrap',
+            // Far more eager to shrink than the workspace before it.
+            cut ? 'min-w-0 shrink-[8]' : 'shrink-0',
+          )}
+        >
+          <ModelMark provider={provider} className="h-3 w-3" />
+          <span className={cn('inline-flex min-w-0 items-center gap-1', yields && marked && '@max-sm:hidden')}>
+            <span className={cn(cut && 'min-w-0 truncate')}>{shown}</span>
+            {effort && (
+              <span className={cn('shrink-0 text-(--color-text-tertiary)', yields && '@max-sm:hidden')}>{effort}</span>
+            )}
+          </span>
+        </span>
+      </RunPart>
+      <span id={id} className="sr-only">{spoken}</span>
     </>
   );
 }
