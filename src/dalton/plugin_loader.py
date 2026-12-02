@@ -7,7 +7,7 @@ limited to thin single-line ``DALTON-HOOK(standalone-core)`` delegation calls.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
 import logging
@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import re
 from typing import Any
+
+import yaml
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,7 @@ class ExtraPluginDaltonSpec:
     mcp_servers: tuple[str, ...] = ()
     research_connector: ExtraResearchConnectorSpec | None = None
     data_map: ExtraDataMapSpec | None = None
+    server_name_conflict: bool = False
 
 
 @lru_cache(maxsize=1)
@@ -81,6 +84,91 @@ def builtin_bundled_mcp_server_names() -> frozenset[str]:
             for srv_key in mcp_doc["mcpServers"]:
                 if isinstance(srv_key, str) and srv_key.strip():
                     names.add(srv_key.strip())
+    return frozenset(names)
+
+
+def _find_agent_config_path(environ: Mapping[str, str] | None = None) -> Path | None:
+    """Locate ``agent_config.yaml`` following ``ptc_agent.config.file_utils`` search order."""
+    env = os.environ if environ is None else environ
+    env_path = str(env.get("PTC_CONFIG_FILE") or "").strip()
+    if env_path:
+        candidate = Path(env_path).expanduser()
+        if candidate.is_file():
+            return candidate
+
+    cwd = Path.cwd()
+    search_dirs: list[Path] = [cwd]
+    for parent in (cwd, *cwd.parents):
+        if (parent / ".git").exists() or (parent / "pyproject.toml").is_file():
+            if parent not in search_dirs:
+                search_dirs.append(parent)
+            break
+    repo_root = Path(__file__).resolve().parents[2]
+    if repo_root not in search_dirs:
+        search_dirs.append(repo_root)
+    home_dir = Path.home() / ".ptc-agent"
+    if home_dir not in search_dirs:
+        search_dirs.append(home_dir)
+
+    for directory in search_dirs:
+        candidate = directory / "agent_config.yaml"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _extract_configured_mcp_server_names(doc: Any) -> set[str]:
+    if not isinstance(doc, Mapping):
+        return set()
+    mcp_section = doc.get("mcp")
+    if not isinstance(mcp_section, Mapping):
+        return set()
+    servers = mcp_section.get("servers")
+    if not isinstance(servers, Sequence) or isinstance(servers, (str, bytes, bytearray)):
+        return set()
+    names: set[str] = set()
+    for entry in servers:
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        has_command = bool(str(entry.get("command") or "").strip())
+        has_url = bool(str(entry.get("url") or "").strip())
+        if has_command or has_url:
+            names.add(name)
+    return names
+
+
+def agent_config_mcp_server_names(environ: Mapping[str, str] | None = None) -> frozenset[str]:
+    """Return MCP server names explicitly configured (with command/url) in ``agent_config*.yaml``."""
+    base_path = _find_agent_config_path(environ)
+    if base_path is None:
+        return frozenset()
+    env = os.environ if environ is None else environ
+    paths: list[Path] = [base_path]
+    try:
+        from src.dalton.profile import resolve_yaml_overlay_env
+
+        overlay_env = resolve_yaml_overlay_env(
+            app_env=env.get("APP_ENV", "") if environ is not None else None,
+            dalton_profile=env.get("DALTON_PROFILE", "") if environ is not None else None,
+        )
+    except Exception:
+        overlay_env = ""
+    if overlay_env:
+        overlay_path = base_path.with_name(f"{base_path.stem}.{overlay_env}{base_path.suffix}")
+        if overlay_path.is_file():
+            paths.append(overlay_path)
+
+    names: set[str] = set()
+    for path in paths:
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            logger.warning("Cannot read agent_config %s while checking MCP server names: %s", path, exc)
+            continue
+        names.update(_extract_configured_mcp_server_names(loaded))
     return frozenset(names)
 
 
@@ -238,8 +326,6 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
     if mcp_doc and isinstance(mcp_doc.get("mcpServers"), Mapping):
         for srv_key in mcp_doc["mcpServers"]:
             _add_server(srv_key)
-    if rc_spec is not None and rc_spec.server_name:
-        _add_server(rc_spec.server_name)
 
     trusted_servers: list[str] = []
     for srv in raw_trusted_servers:
@@ -247,7 +333,7 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
             trusted_servers.append(srv)
         else:
             logger.warning(
-                "Extra plugin %r declared trusted_provenance_servers entry %r not in its mcp.json or research_connector.server_name; ignoring.",
+                "Extra plugin %r declared trusted_provenance_servers entry %r not in its mcp.json; ignoring.",
                 plugin_name,
                 srv,
             )
@@ -273,11 +359,38 @@ def load_extra_plugin_dalton_specs(
     dirs = iter_extra_plugin_dirs(environ)
     if not dirs:
         return ()
+    from src.dalton.capabilities import MCP_SERVER_CAPABILITY_MAP
+
+    claimed_servers: set[str] = (
+        set(MCP_SERVER_CAPABILITY_MAP.keys())
+        | set(builtin_bundled_mcp_server_names())
+        | set(agent_config_mcp_server_names(environ))
+    )
     specs: list[ExtraPluginDaltonSpec] = []
     for plugin_dir in dirs:
         spec = _parse_extra_plugin_spec(plugin_dir)
-        if spec is not None:
-            specs.append(spec)
+        if spec is None:
+            mcp_doc = _read_json_object(plugin_dir / "mcp.json")
+            if mcp_doc and isinstance(mcp_doc.get("mcpServers"), Mapping):
+                for srv_key in mcp_doc["mcpServers"]:
+                    if isinstance(srv_key, str) and srv_key.strip():
+                        claimed_servers.add(srv_key.strip())
+            continue
+        rc = spec.research_connector
+        rc_server = rc.server_name if rc is not None else ""
+        if rc_server and rc_server in claimed_servers:
+            logger.warning(
+                "Extra plugin %r declared research_connector.server_name %r which conflicts "
+                "with a built-in, agent_config, or earlier plugin MCP server; treating plugin as disabled.",
+                spec.plugin_name,
+                rc_server,
+            )
+            spec = replace(spec, server_name_conflict=True)
+        else:
+            claimed_servers.update(spec.mcp_servers)
+            if rc_server:
+                claimed_servers.add(rc_server)
+        specs.append(spec)
     return tuple(specs)
 
 
@@ -312,10 +425,12 @@ def find_extra_plugin_by_mcp_server(
     cleaned = str(server_name or "").strip()
     if not cleaned:
         return None
+    if cleaned in builtin_bundled_mcp_server_names() or cleaned in agent_config_mcp_server_names(environ):
+        return None
     for spec in load_extra_plugin_dalton_specs(environ):
+        if spec.server_name_conflict:
+            continue
         if cleaned in spec.mcp_servers:
-            return spec
-        if spec.research_connector is not None and spec.research_connector.server_name == cleaned:
             return spec
     return None
 

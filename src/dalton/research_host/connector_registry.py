@@ -14,6 +14,7 @@ import importlib.util
 import inspect
 import logging
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
 
@@ -105,6 +106,10 @@ class ConnectorRegistry:
 
     def register_connector(self, connector: ResearchConnector) -> None:
         norm_route = str(connector.route_id or "").strip().lower()
+        if not norm_route:
+            raise ValueError("Connector route_id must be non-empty")
+        if norm_route in self.connectors:
+            raise ValueError(f"Connector route {norm_route!r} is already registered")
         self.connectors[norm_route] = connector
 
     def register_ingest(self, name: str, capability: CapabilityId, handler: IngestHandler) -> None:
@@ -124,6 +129,23 @@ class ConnectorRegistry:
         provenance_identity: str = "internal_note",
     ) -> None:
         norm_source_id = str(source_id or "").strip().lower()
+        if not norm_source_id:
+            raise ValueError("Federated source_id must be non-empty")
+        if (
+            norm_source_id in self.federated_sources
+            or norm_source_id in self.federated_search_legs
+            or (list_fn is not None and norm_source_id in self.federated_list_legs)
+        ):
+            raise ValueError(f"Federated source {norm_source_id!r} is already registered")
+        cleaned_prefixes = tuple(prefixes)
+        for pref in cleaned_prefixes:
+            existing_owner = self.prefix_to_source.get(pref)
+            if existing_owner is not None and existing_owner != norm_source_id:
+                raise ValueError(
+                    f"Document prefix {pref!r} is already registered to source {existing_owner!r}"
+                )
+            if pref in self.prefix_read_handlers and existing_owner != norm_source_id:
+                raise ValueError(f"Document prefix {pref!r} already has a registered read handler")
         eff_fuse_local = (not top_level_block) if fuse_local is None else bool(fuse_local)
         spec = FederatedSourceSpec(
             source_id=norm_source_id,
@@ -131,7 +153,7 @@ class ConnectorRegistry:
             search_fn=search_fn,
             list_fn=list_fn,
             allowed_params=frozenset(allowed_params),
-            prefixes=tuple(prefixes),
+            prefixes=cleaned_prefixes,
             top_level_block=bool(top_level_block),
             fuse_local=eff_fuse_local,
             provenance_identity=str(provenance_identity or "internal_note"),
@@ -154,9 +176,17 @@ class ConnectorRegistry:
         *,
         source_id: str | None = None,
     ) -> None:
+        norm_sid = str(source_id).strip().lower() if source_id else None
+        if prefix in self.prefix_read_handlers:
+            raise ValueError(f"Prefix read handler for {prefix!r} is already registered")
+        existing_owner = self.prefix_to_source.get(prefix)
+        if existing_owner is not None and (norm_sid is None or existing_owner != norm_sid):
+            raise ValueError(
+                f"Document prefix {prefix!r} is already registered to source {existing_owner!r}"
+            )
         self.prefix_read_handlers[prefix] = (capability, handler)
-        if source_id:
-            self.prefix_to_source[prefix] = str(source_id).strip().lower()
+        if norm_sid:
+            self.prefix_to_source[prefix] = norm_sid
 
     def register_health_probe(self, name: str, probe: Callable[[], dict[str, Any]]) -> None:
         self.health_probes[name] = probe
@@ -245,6 +275,102 @@ def load_extra_connector_modules(
     return loaded
 
 
+def _find_registry_conflicts(
+    target: ConnectorRegistry,
+    staged: ConnectorRegistry,
+    *,
+    reserved_routes: frozenset[str],
+) -> list[str]:
+    """Return conflict descriptions if ``staged`` would overwrite built-in or existing keys in ``target``."""
+    conflicts: list[str] = []
+
+    for raw_route in staged.connectors:
+        norm_route = str(raw_route or "").strip().lower()
+        if not norm_route or norm_route in reserved_routes or norm_route in target.connectors:
+            conflicts.append(f"route:{norm_route or raw_route}")
+
+    existing_sources = (
+        set(target.federated_sources.keys())
+        | set(target.federated_search_legs.keys())
+        | set(target.federated_list_legs.keys())
+    )
+    staged_sources = (
+        set(staged.federated_sources.keys())
+        | set(staged.federated_search_legs.keys())
+        | set(staged.federated_list_legs.keys())
+    )
+    for raw_src in sorted(staged_sources):
+        norm_src = str(raw_src or "").strip().lower()
+        if not norm_src or norm_src in reserved_routes or norm_src in existing_sources:
+            conflicts.append(f"federated_source:{norm_src or raw_src}")
+
+    existing_prefixes: set[str] = (
+        set(target.prefix_read_handlers.keys())
+        | set(target.prefix_to_source.keys())
+        | {"image"}
+    )
+    for spec in target.federated_sources.values():
+        existing_prefixes.update(spec.prefixes)
+    existing_prefixes_lower = {str(p).strip().rstrip(":").lower() for p in existing_prefixes}
+
+    staged_prefixes: set[str] = set(staged.prefix_read_handlers.keys()) | set(staged.prefix_to_source.keys())
+    for spec in staged.federated_sources.values():
+        staged_prefixes.update(spec.prefixes)
+    for raw_pref in sorted(staged_prefixes):
+        norm_pref = str(raw_pref or "").strip().rstrip(":").lower()
+        if not norm_pref or raw_pref in existing_prefixes or norm_pref in existing_prefixes_lower:
+            conflicts.append(f"prefix:{raw_pref}")
+
+    for attr, label in (
+        ("ingest_handlers", "ingest"),
+        ("federated_aliases", "federated_alias"),
+        ("health_probes", "health_probe"),
+        ("health_fields", "health_field"),
+        ("lock_handoff_handlers", "lock_handoff"),
+        ("lock_prepare_handoff_handlers", "lock_prepare_handoff"),
+        ("internal_routes", "internal_route"),
+    ):
+        target_map = getattr(target, attr)
+        staged_map = getattr(staged, attr)
+        for key in staged_map:
+            if key in target_map:
+                conflicts.append(f"{label}:{key}")
+
+    return conflicts
+
+
+def _commit_staged_registry(target: ConnectorRegistry, staged: ConnectorRegistry) -> None:
+    """Atomically apply a validated staging registry into ``target``."""
+    for raw_route, conn in staged.connectors.items():
+        target.connectors[str(raw_route).strip().lower()] = conn
+    target.ingest_handlers.update(staged.ingest_handlers)
+    for raw_src, spec in staged.federated_sources.items():
+        target.federated_sources[str(raw_src).strip().lower()] = spec
+    for raw_src, leg in staged.federated_search_legs.items():
+        target.federated_search_legs[str(raw_src).strip().lower()] = leg
+    for raw_src, leg in staged.federated_list_legs.items():
+        target.federated_list_legs[str(raw_src).strip().lower()] = leg
+    target.federated_aliases.update(staged.federated_aliases)
+    target.prefix_read_handlers.update(staged.prefix_read_handlers)
+    for pref, src_id in staged.prefix_to_source.items():
+        target.prefix_to_source[pref] = str(src_id).strip().lower()
+    for secret in staged.caller_admin_secrets:
+        target.register_caller_admin_secret(secret)
+    target.health_probes.update(staged.health_probes)
+    target.health_fields.update(staged.health_fields)
+    target.lock_handoff_handlers.update(staged.lock_handoff_handlers)
+    target.lock_prepare_handoff_handlers.update(staged.lock_prepare_handoff_handlers)
+    target.internal_routes.update(staged.internal_routes)
+    target.shutdown_hooks.extend(staged.shutdown_hooks)
+
+
+def _restore_sys_module(mod_name: str, *, had_prev_mod: bool, prev_mod: Any) -> None:
+    if had_prev_mod:
+        sys.modules[mod_name] = prev_mod
+    else:
+        sys.modules.pop(mod_name, None)
+
+
 def load_extra_plugin_connectors(
     registry: ConnectorRegistry,
     *,
@@ -271,15 +397,19 @@ def load_extra_plugin_connectors(
             continue
         mod_slug = re.sub(r"[^A-Za-z0-9_]", "_", f"{spec.dir_name}_{rc.route_id}")
         mod_name = f"dalton_extra_plugin_connector_{mod_slug}"
+        had_prev_mod = mod_name in sys.modules
+        prev_mod = sys.modules.get(mod_name)
         try:
             mod_spec = importlib.util.spec_from_file_location(mod_name, entry_path)
             if mod_spec is None or mod_spec.loader is None:
                 logger.warning("Cannot load extra plugin connector module from %s", entry_path)
                 continue
             mod = importlib.util.module_from_spec(mod_spec)
+            sys.modules[mod_name] = mod
             mod_spec.loader.exec_module(mod)
             register_fn = getattr(mod, "register", None)
             if not callable(register_fn):
+                _restore_sys_module(mod_name, had_prev_mod=had_prev_mod, prev_mod=prev_mod)
                 logger.warning(
                     "Extra plugin connector %s does not define callable register(registry, config); skipping.",
                     entry_path,
@@ -290,15 +420,33 @@ def load_extra_plugin_connectors(
                 accepts_caps = "active_caps" in sig.parameters
             except (TypeError, ValueError):
                 accepts_caps = False
+            staging = ConnectorRegistry()
             if accepts_caps:
-                register_fn(registry, config, active_caps=active_caps)
+                register_fn(staging, config, active_caps=active_caps)
             else:
-                register_fn(registry, config)
+                register_fn(staging, config)
+            conflicts = _find_registry_conflicts(
+                registry,
+                staging,
+                reserved_routes=reserved_routes,
+            )
+            if conflicts:
+                _restore_sys_module(mod_name, had_prev_mod=had_prev_mod, prev_mod=prev_mod)
+                logger.warning(
+                    "Extra plugin connector %r (%s) attempted to overwrite existing/reserved registry keys (%s); "
+                    "rejecting registration and treating plugin as disabled.",
+                    rc.route_id,
+                    entry_path,
+                    ", ".join(conflicts),
+                )
+                continue
+            _commit_staged_registry(registry, staging)
             loaded.append(rc.route_id)
             logger.info("Loaded extra plugin research-host connector: %s (%s)", rc.route_id, entry_path)
         except Exception:
+            _restore_sys_module(mod_name, had_prev_mod=had_prev_mod, prev_mod=prev_mod)
             logger.exception(
-                "Failed to load extra plugin connector %r from %s; leaving route unregistered.",
+                "Failed to load extra plugin connector %r from %s; rolled back staged entries and left route unregistered.",
                 rc.route_id,
                 entry_path,
             )

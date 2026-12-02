@@ -1676,12 +1676,27 @@ def is_extra_plugin_enabled(
     if not dalton_on:
         return False
 
+    if getattr(spec, "server_name_conflict", False):
+        return False
+
     rc = getattr(spec, "research_connector", None)
     if rc is not None:
         if rc.route_id in BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES or rc.route_id in BATCH4_HOST_CONNECTOR_ROUTES:
             return False
         if rc.entrypoint is None or not rc.entrypoint.is_file():
             return False
+        if rc.server_name:
+            from src.dalton.plugin_loader import (
+                agent_config_mcp_server_names,
+                builtin_bundled_mcp_server_names,
+            )
+
+            if (
+                rc.server_name in MCP_SERVER_CAPABILITY_MAP
+                or rc.server_name in builtin_bundled_mcp_server_names()
+                or rc.server_name in agent_config_mcp_server_names(environ)
+            ):
+                return False
 
     if spec.connector_tier == "research_host":
         cutover_state = resolve_connector_cutover_state(profile=profile, environ=environ)
@@ -1742,14 +1757,19 @@ def extra_trusted_provenance_servers(
     environ: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
     """Return trusted provenance MCP server names owned by enabled extra plugins."""
-    from src.dalton.plugin_loader import builtin_bundled_mcp_server_names
+    from src.dalton.plugin_loader import (
+        agent_config_mcp_server_names,
+        builtin_bundled_mcp_server_names,
+    )
 
-    claimed: set[str] = set(MCP_SERVER_CAPABILITY_MAP.keys()) | set(builtin_bundled_mcp_server_names())
+    claimed: set[str] = (
+        set(MCP_SERVER_CAPABILITY_MAP.keys())
+        | set(builtin_bundled_mcp_server_names())
+        | set(agent_config_mcp_server_names(environ))
+    )
     servers: set[str] = set()
     for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ):
         owned: set[str] = set(spec.mcp_servers)
-        if spec.research_connector is not None and spec.research_connector.server_name:
-            owned.add(spec.research_connector.server_name)
         for srv in spec.trusted_provenance_servers:
             if srv not in owned:
                 logger.warning(
@@ -1760,7 +1780,7 @@ def extra_trusted_provenance_servers(
                 continue
             if srv in claimed:
                 logger.warning(
-                    "Extra plugin %r declared trusted_provenance_servers entry %r already claimed by a built-in or earlier plugin; ignoring.",
+                    "Extra plugin %r declared trusted_provenance_servers entry %r already claimed by a built-in, agent_config, or earlier plugin; ignoring.",
                     spec.plugin_name,
                     srv,
                 )
