@@ -111,8 +111,13 @@ def expand_declared_sources(
     body, or malformed/truncated JSON.
     """
     try:
-        if not server or server not in _ALLOWED_SERVERS:
+        if not server:
             return []
+        if server not in _ALLOWED_SERVERS:
+            from src.dalton.capabilities import extra_trusted_provenance_servers
+
+            if server not in extra_trusted_provenance_servers():
+                return []
         if not body or not isinstance(body, str):
             return []
 

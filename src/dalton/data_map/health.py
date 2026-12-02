@@ -72,6 +72,7 @@ _DATA_DATE_KEYS: tuple[str, ...] = (
     "datetime",
     "timestamp",
 )
+_EXTRA_PLUGIN_DATA_DATE_KEYS: tuple[str, ...] = ("publish_date",)
 
 BRIDGE_COMMUNITY_ROUTES: frozenset[str] = frozenset(
     {"xueqiu", "employee", "last30days", "x-timeline"}
@@ -129,15 +130,20 @@ def sanitize_health_text(value: Any, *, max_len: int = 120) -> str:
     return text[:max_len]
 
 
-def extract_latest_date(payload: Any) -> str | None:
+def extract_latest_date(
+    payload: Any,
+    *,
+    extra_keys: Sequence[str] = (),
+) -> str | None:
     """Extract the most recent data-intrinsic `YYYY-MM-DD` date from a response payload, or None."""
     candidates: list[str] = []
+    date_keys = (*_DATA_DATE_KEYS, *extra_keys) if extra_keys else _DATA_DATE_KEYS
 
     def _visit(obj: Any, depth: int = 0) -> None:
         if depth > 6 or obj is None:
             return
         if isinstance(obj, Mapping):
-            for key in _DATA_DATE_KEYS:
+            for key in date_keys:
                 val = obj.get(key)
                 if isinstance(val, str):
                     m = _DATE_PREFIX_RE.search(val)
@@ -471,6 +477,21 @@ def build_route_probe_spec(
         )
 
     tool_name = cat if cat in ("research", "finance", "macro", "news", "community") else "research"
+    from src.dalton.capabilities import is_extra_plugin_enabled
+    from src.dalton.plugin_loader import find_extra_plugin_by_route_id
+
+    extra_spec = find_extra_plugin_by_route_id(rid)
+    if (
+        extra_spec is not None
+        and extra_spec.research_connector is not None
+        and is_extra_plugin_enabled(extra_spec)
+    ):
+        probe_op = extra_spec.research_connector.probe_operation or "list"
+        if probe_op == "list":
+            return tool_name, {"route": rid, "operation": "list", "limit": 1}
+        if probe_op == "search":
+            return tool_name, {"route": rid, "operation": "search", "query": "NVDA", "limit": 1}
+        return tool_name, {"route": rid, "operation": probe_op}
     return tool_name, {"route": rid, "operation": "search", "query": "NVDA", "limit": 1}
 
 
@@ -531,6 +552,13 @@ def resolve_research_host_probe_call(
         return "community", "last30days", no_route_op
     if rid == "x-timeline":
         return "community", "x_timeline", no_route
+    from src.dalton.plugin_loader import find_extra_plugin_by_route_id
+
+    extra_spec = find_extra_plugin_by_route_id(rid)
+    if extra_spec is not None and extra_spec.research_connector is not None:
+        conn_id = extra_spec.research_connector.route_id or rid
+        default_op = extra_spec.research_connector.probe_operation or "list"
+        return conn_id, (op_name or default_op), no_route_op
     return rid, (op_name or "list"), no_route_op
 
 
@@ -547,6 +575,7 @@ def resolve_route_probe_target(route_id: str) -> str:
     from src.dalton.capabilities import (
         is_batch3_connectors_enabled,
         is_batch4_connectors_enabled,
+        is_extra_plugin_enabled,
     )
 
     rid = str(route_id or "").strip()
@@ -558,7 +587,16 @@ def resolve_route_probe_target(route_id: str) -> str:
         return "dalton_macro"
     if rid == "sec":
         return "dalton_sec"
-    if rid in BATCH4_RESEARCH_HOST_CONNECTOR_ROUTES and is_batch4_connectors_enabled():
+    if rid in BATCH4_RESEARCH_HOST_CONNECTOR_ROUTES:
+        return "research_host" if is_batch4_connectors_enabled() else "bridge"
+    from src.dalton.plugin_loader import find_extra_plugin_by_route_id
+
+    extra_spec = find_extra_plugin_by_route_id(rid)
+    if (
+        extra_spec is not None
+        and extra_spec.connector_tier == "research_host"
+        and is_extra_plugin_enabled(extra_spec)
+    ):
         return "research_host"
     return "bridge"
 
@@ -1055,6 +1093,32 @@ async def _execute_probes(
                 if is_research_source_enabled(rid, capabilities=active_caps):
                     routes_to_probe.append((rid, "research"))
 
+    from src.dalton.capabilities import extra_research_connector_specs
+    from src.dalton.settings import get_dalton_research_host_base_url as _get_rh_base_url
+
+    extra_plugin_route_ids: set[str] = set()
+    can_probe_extra_rh = (
+        bridge_enabled
+        or b4_active
+        or research_host_caller is not None
+        or bool(_get_rh_base_url())
+    )
+    if can_probe_extra_rh:
+        scheduled_ids = {rid for rid, _cat in routes_to_probe}
+        for extra_spec in extra_research_connector_specs():
+            if extra_spec.connector_tier != "research_host":
+                continue
+            rc = extra_spec.research_connector
+            if rc is None:
+                continue
+            extra_rid = extra_spec.data_map.id if extra_spec.data_map is not None else rc.route_id
+            extra_cat = extra_spec.data_map.category if extra_spec.data_map is not None else "research"
+            if extra_rid:
+                extra_plugin_route_ids.add(extra_rid)
+            if extra_rid and extra_rid not in handoff_routes and extra_rid not in scheduled_ids:
+                scheduled_ids.add(extra_rid)
+                routes_to_probe.append((extra_rid, extra_cat))
+
     # 2. Schedule all probes with bounded concurrency and per-item timeout <= 60s
     tasks: list[asyncio.Task[dict[str, Any]]] = []
     all_route_requested = False
@@ -1216,15 +1280,18 @@ async def _execute_probes(
                 return res
 
             adopted_expanded = False
+            date_extra_keys = (
+                _EXTRA_PLUGIN_DATA_DATE_KEYS if r_id in extra_plugin_route_ids else ()
+            )
             try:
                 res = await _attempt(PROBE_WINDOW_DAYS_DEFAULT)
             except (asyncio.TimeoutError, httpx.TimeoutException):
                 # A timeout means the route is slow, not that the window is empty.
                 raise
             else:
-                if r_windowed and extract_latest_date(res) is None:
+                if r_windowed and extract_latest_date(res, extra_keys=date_extra_keys) is None:
                     widened = await _attempt(PROBE_WINDOW_DAYS_EXPANDED)
-                    if extract_latest_date(widened) is not None:
+                    if extract_latest_date(widened, extra_keys=date_extra_keys) is not None:
                         res = widened
                         adopted_expanded = True
 
@@ -1247,7 +1314,9 @@ async def _execute_probes(
                         (d for d in dates if _DATE_PREFIX_RE.fullmatch(d)), default=None
                     )
                     return {"latest_date": latest}
-            outcome: dict[str, Any] = {"latest_date": extract_latest_date(res)}
+            outcome: dict[str, Any] = {
+                "latest_date": extract_latest_date(res, extra_keys=date_extra_keys)
+            }
             if r_windowed and adopted_expanded:
                 outcome["window_days"] = PROBE_WINDOW_DAYS_EXPANDED
             return outcome
@@ -1335,8 +1404,15 @@ def _aggregate_all_route_row(probe_results: list[dict[str, Any]]) -> dict[str, A
         for r in probe_results
         if isinstance(r, Mapping) and r.get("source_id")
     }
-    # `all` fans out to the local libraries plus AlphaEngine and Guidepoint.
-    sources = (*LOCAL_LIBRARY_SUBROUTES, "alphaengine", "guidepoint")
+    # `all` fans out to the local libraries plus AlphaEngine and Guidepoint (and enabled extra plugins).
+    from src.dalton.capabilities import extra_data_map_specs
+
+    extra_all_ids = tuple(
+        spec.data_map.id
+        for spec in extra_data_map_specs()
+        if spec.data_map is not None and spec.data_map.include_in_all
+    )
+    sources = (*LOCAL_LIBRARY_SUBROUTES, "alphaengine", "guidepoint", *extra_all_ids)
     sub_rows = [rows_by_id[sub] for sub in sources if isinstance(rows_by_id.get(sub), Mapping)]
     missing = [sub for sub in sources if not isinstance(rows_by_id.get(sub), Mapping)]
     if not sub_rows:

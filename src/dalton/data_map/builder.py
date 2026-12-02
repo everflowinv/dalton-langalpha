@@ -230,6 +230,13 @@ def _format_all_route_copy(
     enabled, and narrows the wording to enabled sub-sources when only a subset
     of capabilities is active.
     """
+    from src.dalton.capabilities import extra_data_map_specs
+
+    extra_all_dms = [
+        spec.data_map
+        for spec in extra_data_map_specs()
+        if spec.data_map is not None and spec.data_map.include_in_all
+    ]
     full_all_caps = (
         CapabilityId.COMPANY_WIKI,
         CapabilityId.SALES_NOTES,
@@ -241,6 +248,20 @@ def _format_all_route_copy(
     if all(cap in active_caps for cap in full_all_caps):
         rules = _normalize_rules_text(yaml_entry.get("rules"))
         desc = str(yaml_entry.get("description") or "").strip() or "未写说明"
+        if not extra_all_dms:
+            return rules, desc
+        extra_ids = "+".join(dm.id for dm in extra_all_dms)
+        extra_titles = "/".join(dm.title or dm.id for dm in extra_all_dms)
+        if ",不含transcript" in rules:
+            rules = rules.replace(",不含transcript", f"+{extra_ids},不含transcript", 1)
+        elif rules:
+            rules = f"{rules}+{extra_ids}"
+        else:
+            rules = extra_ids
+        if "联搜" in desc:
+            desc = desc.replace("联搜", f"/{extra_titles}联搜", 1)
+        else:
+            desc = f"{desc}（含{extra_titles}）"
         return rules, desc
 
     rule_parts: list[str] = []
@@ -265,6 +286,9 @@ def _format_all_route_copy(
     if CapabilityId.GUIDEPOINT in active_caps:
         rule_parts.append("GP")
         desc_parts.append("专家访谈")
+    for dm in extra_all_dms:
+        rule_parts.append(dm.id)
+        desc_parts.append(dm.title or dm.id)
 
     if not rule_parts:
         return "仅覆盖当前已启用的桥接子源", "跨已启用研究子源联搜，不确定资料在哪时初筛。"
@@ -294,10 +318,22 @@ def merge_catalog_routes(
     """
     active_caps = effective_capabilities() if capabilities is None else capabilities
     from src.dalton.capabilities import is_batch4_connectors_enabled
+    from src.dalton.capabilities import extra_data_map_specs
 
     bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
     b4_active = is_batch4_connectors_enabled()
-    if not bridge_on and not has_any_research_connector_capability(active_caps):
+    extra_dm_specs = extra_data_map_specs()
+    extra_by_id = {
+        spec.data_map.id: spec
+        for spec in extra_dm_specs
+        if spec.data_map is not None
+    }
+    extra_all_ids = frozenset(
+        spec.data_map.id
+        for spec in extra_dm_specs
+        if spec.data_map is not None and spec.data_map.include_in_all
+    )
+    if not bridge_on and not has_any_research_connector_capability(active_caps) and not extra_dm_specs:
         return []
 
     def _route_enabled(rid: str) -> bool:
@@ -342,13 +378,17 @@ def merge_catalog_routes(
             if not _route_enabled(route_id):
                 continue
             yaml_entry = yaml_routes.get(route_id)
-            if isinstance(yaml_entry, Mapping) and not _capabilities_satisfied(
-                yaml_entry.get("capability"),
-                active_caps,
-                any_requirement=yaml_entry.get("any_capability"),
+            if isinstance(yaml_entry, Mapping) and not (
+                _capabilities_satisfied(
+                    yaml_entry.get("capability"),
+                    active_caps,
+                    any_requirement=yaml_entry.get("any_capability"),
+                )
+                or (route_id == "all" and bool(extra_all_ids))
             ):
                 continue
             seen_ids.add(route_id)
+            extra_spec = extra_by_id.get(route_id)
             if isinstance(yaml_entry, Mapping):
                 category = str(
                     raw_route.get("category") or yaml_entry.get("category") or "research"
@@ -364,32 +404,66 @@ def merge_catalog_routes(
                     yaml_rules = _normalize_rules_text(yaml_entry.get("rules"))
                     desc = str(yaml_entry.get("description") or "").strip() or "未写说明"
                 rules_text = yaml_rules or cat_rules
+                server_name = ""
+            elif extra_spec is not None and extra_spec.data_map is not None:
+                dm = extra_spec.data_map
+                category = str(raw_route.get("category") or dm.category or "research").strip()
+                title = str(dm.title or raw_route.get("title") or route_id).strip()
+                call_hint = ""
+                rules_text = _normalize_rules_text(dm.rules) or _normalize_rules_text(raw_route.get("rules"))[:60]
+                desc = dm.description or "未写说明"
+                server_name = (
+                    extra_spec.research_connector.server_name
+                    if extra_spec.research_connector is not None
+                    else ""
+                )
             else:
                 category = str(raw_route.get("category") or "research").strip()
                 title = str(raw_route.get("title") or route_id).strip()
                 call_hint = f'{category}(route="{route_id}", ...)'
                 rules_text = _normalize_rules_text(raw_route.get("rules"))[:60]
                 desc = "未写说明"
-            merged.append(
-                {
-                    "id": route_id,
-                    "category": category,
-                    "title": title,
-                    "call": call_hint,
-                    "rules": rules_text,
-                    "description": desc,
-                }
-            )
+                server_name = ""
+            item_row: dict[str, Any] = {
+                "id": route_id,
+                "category": category,
+                "title": title,
+                "call": call_hint,
+                "rules": rules_text,
+                "description": desc,
+            }
+            if server_name:
+                item_row["server_name"] = server_name
+            merged.append(item_row)
+        for spec in extra_dm_specs:
+            dm = spec.data_map
+            if dm is None or dm.id in seen_ids or dm.id in effective_handoff:
+                continue
+            seen_ids.add(dm.id)
+            row: dict[str, Any] = {
+                "id": dm.id,
+                "category": dm.category,
+                "title": dm.title or dm.id,
+                "call": "",
+                "rules": _normalize_rules_text(dm.rules),
+                "description": dm.description or "未写说明",
+            }
+            if spec.research_connector is not None and spec.research_connector.server_name:
+                row["server_name"] = spec.research_connector.server_name
+            merged.append(row)
         if not bridge_on:
-            _all_subsource_ids = frozenset(
-                {
-                    "company-wiki",
-                    "sales-notes",
-                    "tmtb",
-                    "funda-ai",
-                    "guidepoint",
-                    "alphaengine",
-                }
+            _all_subsource_ids = (
+                frozenset(
+                    {
+                        "company-wiki",
+                        "sales-notes",
+                        "tmtb",
+                        "funda-ai",
+                        "guidepoint",
+                        "alphaengine",
+                    }
+                )
+                | extra_all_ids
             )
             if not any(item["id"] in _all_subsource_ids for item in merged):
                 merged = [item for item in merged if item["id"] != "all"]
@@ -400,10 +474,13 @@ def merge_catalog_routes(
                 continue
             if not _route_enabled(rid):
                 continue
-            if not _capabilities_satisfied(
-                raw_entry.get("capability"),
-                active_caps,
-                any_requirement=raw_entry.get("any_capability"),
+            if not (
+                _capabilities_satisfied(
+                    raw_entry.get("capability"),
+                    active_caps,
+                    any_requirement=raw_entry.get("any_capability"),
+                )
+                or (rid == "all" and bool(extra_all_ids))
             ):
                 continue
             seen_ids.add(rid)
@@ -422,6 +499,22 @@ def merge_catalog_routes(
                     "description": desc_text,
                 }
             )
+        for spec in extra_dm_specs:
+            dm = spec.data_map
+            if dm is None or dm.id in seen_ids or dm.id in effective_handoff:
+                continue
+            seen_ids.add(dm.id)
+            row = {
+                "id": dm.id,
+                "category": dm.category,
+                "title": dm.title or dm.id,
+                "call": "",
+                "rules": _normalize_rules_text(dm.rules),
+                "description": dm.description or "未写说明",
+            }
+            if spec.research_connector is not None and spec.research_connector.server_name:
+                row["server_name"] = spec.research_connector.server_name
+            merged.append(row)
 
     return merged
 
@@ -580,13 +673,14 @@ def _build_data_map_lines(
             title = r["title"]
             rules_text = r["rules"]
             desc = r["description"]
+            declared_server = str(r.get("server_name") or "").strip()
             st_label = format_health_status(health_lookup.get(rid) or health_lookup.get(f"researchdata:{rid}"))
             rules_part = f"({rules_text})" if rules_text else ""
             if b4_active:
-                entry_name = b4_route_entry_map.get(rid, rid)
+                entry_name = declared_server or b4_route_entry_map.get(rid, rid)
                 lines.append(f"- `{rid}`[{cat}/{title}|{st_label}|`{entry_name}`]:{desc}{rules_part}")
             elif b3_active:
-                entry_name = b3_route_entry_map.get(rid, "researchdata")
+                entry_name = declared_server or b3_route_entry_map.get(rid, "researchdata")
                 lines.append(f"- `{rid}`[{cat}/{title}|{st_label}|`{entry_name}`]:{desc}{rules_part}")
             else:
                 lines.append(f"- `{rid}`[{cat}/{title}|{st_label}]:{desc}{rules_part}")

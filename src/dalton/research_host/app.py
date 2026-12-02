@@ -40,6 +40,7 @@ from src.dalton.research_host.auth import (
 from src.dalton.research_host.connector_registry import (
     ConnectorRegistry,
     load_extra_connector_modules,
+    load_extra_plugin_connectors,
 )
 from src.dalton.research_host.federated import (
     DEFAULT_FANOUT_GRACE_S,
@@ -190,6 +191,7 @@ class ResearchHostRuntime:
         self._expired_wiki_pause_leases: dict[int, str | None] = {}
         self.wiki_writes_in_flight: int = 0
         self.loaded_extra_modules: list[str] = []
+        self.loaded_extra_plugin_connectors: list[str] = []
 
         # Register built-in open-source `company-wiki` connector & ingest handler
         wiki_conn = CompanyWikiConnector(self.wiki_store)
@@ -261,11 +263,20 @@ class ResearchHostRuntime:
                 config=config,
                 active_caps=self.current_capabilities(),
             )
+        self.loaded_extra_plugin_connectors = load_extra_plugin_connectors(
+            self.registry,
+            config=config,
+            active_caps=self.current_capabilities(),
+            profile=config.profile,
+            environ=self._effective_env(),
+        )
 
         self.federated_connector = FederatedResearchConnector(
             self.registry,
             self.wiki_store,
             fanout_grace_s=config.fanout_grace_s,
+            profile=config.profile,
+            environ=self._effective_env(),
         )
         self.registry.register_connector(self.federated_connector)
 
@@ -343,13 +354,14 @@ class ResearchHostRuntime:
         )
 
     def _connector_enabled(self, route_id: str, active_caps: frozenset[CapabilityId]) -> bool:
+        route_key = str(route_id or "").strip().lower()
         if not is_research_host_connector_enabled_by_cutover(
-            route_id,
+            route_key,
             profile=self.config.profile,
             environ=self._effective_env(),
         ):
             return False
-        conn = self.registry.connectors.get(route_id)
+        conn = self.registry.connectors.get(route_key)
         if conn is None:
             return False
         if not conn.required_capabilities:
@@ -919,7 +931,8 @@ def create_app(
                         "error": f"Connector '{connector_id}' is not enabled in cutover state '{cutover_state.value}'.",
                     },
                 )
-            connector = rt.registry.connectors.get(connector_id)
+            connector_key = str(connector_id or "").strip().lower()
+            connector = rt.registry.connectors.get(connector_key)
             if connector is None:
                 return JSONResponse(
                     status_code=403,
@@ -930,7 +943,7 @@ def create_app(
                         "error": f"Connector '{connector_id}' is not enabled on this research host.",
                     },
                 )
-            if not rt._connector_enabled(connector_id, active_caps):
+            if not rt._connector_enabled(connector_key, active_caps):
                 return JSONResponse(
                     status_code=403,
                     content={
