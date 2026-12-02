@@ -143,17 +143,21 @@ def apply_dalton_effective_overrides(
     rows: Mapping[str, str],
     at_start: Mapping[str, str],
 ) -> dict[str, str | None]:
-    """Apply Dalton group-level env locks and whole-pool rules to ``effective_values``."""
+    """Apply Dalton group-level env locks, whole-pool rules, and owner filtering to ``effective_values``."""
     if not is_dalton_enabled():
         return values
 
+    from src.dalton.deployment_credentials import catalog as dc_catalog
     from src.dalton.deployment_credentials.catalog import (
         APNS_ENV_LOCK_KEYS,
         CREDENTIAL_GROUP_SPECS,
         FIRECRAWL_WEB_POOL_KEYS,
         SEC_IDENTITY_ENV_KEYS,
         SEC_USER_AGENT_KEY,
+        get_field_specs,
+        is_field_owner_enabled,
         is_firecrawl_pool_key,
+        iter_credential_group_specs,
     )
     from src.dalton.sec_identity import DEFAULT_SEC_USER_AGENT
 
@@ -215,8 +219,9 @@ def apply_dalton_effective_overrides(
                 raw_env = at_start.get(key)
                 values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
 
-    # 4. General group env lock: if any key in a group is set in at_start, ignore DB rows for all members.
-    for group_name, spec in CREDENTIAL_GROUP_SPECS.items():
+    # 4. General group env lock (static + dynamic *_llm groups): if any lock key is set in
+    #    at_start, ignore DB rows for all members of that group.
+    for group_name, spec in iter_credential_group_specs().items():
         if group_name in ("firecrawl_keys", "sec_identity", "apns"):
             continue
         if any(
@@ -227,6 +232,35 @@ def apply_dalton_effective_overrides(
                 if key in values:
                     raw_env = at_start.get(key)
                     values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
+
+    # 5. Owner-enablement filtering (§2.1): pause runtime export of fields whose owning
+    #    capability, plugin, web provider, or LLM provider is currently disabled while
+    #    keeping persisted DB rows and sandbox/log redaction intact.
+    env_view = dict(os.environ)
+    for k, v in at_start.items():
+        if isinstance(v, str) and v.strip():
+            env_view[k] = v
+    for k, v in values.items():
+        if v is None:
+            env_view.pop(k, None)
+        else:
+            env_view[k] = v
+
+    for field_spec in get_field_specs(
+        max_batch=dc_catalog.DEFAULT_MAX_BATCH,
+        include_inactive_llm=True,
+    ):
+        if is_field_owner_enabled(field_spec.owner, env_view):
+            continue
+        if (
+            field_spec.input_kind == "secret_list"
+            and field_spec.credential_group == "firecrawl_keys"
+        ):
+            for slot_key in FIRECRAWL_WEB_POOL_KEYS:
+                if slot_key in values:
+                    values[slot_key] = None
+        elif field_spec.name in values:
+            values[field_spec.name] = None
 
     return values
 

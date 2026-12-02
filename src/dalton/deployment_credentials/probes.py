@@ -26,8 +26,6 @@ import httpx2
 
 from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.catalog import (
-    ANTHROPIC_API_KEY,
-    CEREBRAS_API_KEY,
     DALTON_DISCORD_APPLICATION_ID_KEY,
     DALTON_DISCORD_BOT_TOKEN_KEY,
     DALTON_EMBED_MAX_CONCURRENCY_KEY,
@@ -40,36 +38,24 @@ from src.dalton.deployment_credentials.catalog import (
     DALTON_WHISPER_ALLOW_NO_AUTH_KEY,
     DALTON_WHISPER_API_BASE_URL_KEY,
     DALTON_WHISPER_API_KEY,
-    DASHSCOPE_API_KEY,
-    DASHSCOPE_API_KEY_INT,
-    DEEPSEEK_API_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
     FIRECRAWL_API_KEY,
     GEMINI_API_KEY,
     GOOGLE_OAUTH_CLIENT_ID_KEY,
     GOOGLE_OAUTH_CLIENT_SECRET_KEY,
-    GROQ_API_KEY,
-    MINIMAX_API_KEY,
-    MINIMAX_CN_CODING_API_KEY,
-    MINIMAX_CODING_API_KEY,
-    MOONSHOT_API_KEY,
-    MOONSHOT_CN_CODING_API_KEY,
-    MOONSHOT_CODING_API_KEY,
     OPENAI_API_KEY,
-    OPENCODE_API_KEY,
-    OPENROUTER_API_KEY,
     PLUGIN_MARKETPLACE_TOKEN_KEY,
     PLUGIN_MARKETPLACE_URL_KEY,
-    VOLCENGINE_API_KEY,
-    XAI_API_KEY,
-    ZAI_API_KEY,
-    ZAI_CN_API_KEY,
-    ZAI_CN_CODING_API_KEY,
-    ZAI_CODING_API_KEY,
+    DaltonDeploymentFieldSpec,
+    PlatformOwner,
+    PluginOwner,
+    WebProviderOwner,
     get_credential_group_spec,
     get_field_specs,
     group_keys,
+    is_field_owner_enabled,
+    resolve_llm_probe_target,
 )
 from src.dalton.deployment_credentials.snapshot import (
     _validate_credential_value,
@@ -83,6 +69,7 @@ from src.dalton.deployment_credentials.store import (
     _MAX_VALUE_LENGTH,
     DeploymentSettingConflictError,
     DeploymentSettingValidationError,
+    _build_merged_env_for_validation,
     canonical_endpoint_for_compare,
     is_official_openai_whisper_base_url,
     read_settings_snapshot,
@@ -115,45 +102,7 @@ PROBE_TIMEOUT_SECONDS = 8.0
 PROBE_TOTAL_TIMEOUT_SECONDS = 10.0
 _MARKETPLACE_PROBE_MAX_BYTES = 1024 * 1024
 
-ProbeTarget = Literal[
-    "google_oauth",
-    "feishu_app",
-    "fmp",
-    "tavily",
-    "serper",
-    "exa",
-    "bocha",
-    "parallel",
-    "firecrawl_keys",
-    "daytona",
-    "e2b",
-    "plugin_marketplace",
-    "discord_bot",
-    "anthropic_llm",
-    "openai_llm",
-    "gemini_llm",
-    "deepseek_llm",
-    "xai_llm",
-    "z_ai_llm",
-    "z_ai_coding_llm",
-    "z_ai_cn_llm",
-    "z_ai_cn_coding_llm",
-    "minimax_llm",
-    "minimax_coding_llm",
-    "minimax_cn_coding_llm",
-    "moonshot_llm",
-    "moonshot_coding_llm",
-    "moonshot_cn_coding_llm",
-    "dashscope_llm",
-    "dashscope_intl_llm",
-    "volcengine_llm",
-    "openrouter_llm",
-    "opencode_go_llm",
-    "groq_llm",
-    "cerebras_llm",
-    "embedding",
-    "whisper_asr",
-]
+ProbeTarget = str
 ProbeVerdict = Literal[
     "valid",
     "invalid_credentials",
@@ -176,33 +125,6 @@ _VENDOR_KEY_PROBE_MAP: dict[str, str] = {
     "firecrawl_keys": "FIRECRAWL_API_KEY",
     "daytona": "DAYTONA_API_KEY",
     "e2b": "E2B_API_KEY",
-}
-
-# Batch 4 LLM provider targets -> (manifest provider slug, API key env name).
-# All deployment LLM probes strictly target the manifest's official endpoint.
-_LLM_PROBE_PROVIDER_MAP: dict[str, tuple[str, str]] = {
-    "anthropic_llm": ("anthropic", ANTHROPIC_API_KEY),
-    "openai_llm": ("openai", OPENAI_API_KEY),
-    "gemini_llm": ("gemini", GEMINI_API_KEY),
-    "deepseek_llm": ("deepseek", DEEPSEEK_API_KEY),
-    "xai_llm": ("xai", XAI_API_KEY),
-    "z_ai_llm": ("z-ai", ZAI_API_KEY),
-    "z_ai_coding_llm": ("z-ai-coding", ZAI_CODING_API_KEY),
-    "z_ai_cn_llm": ("z-ai-cn", ZAI_CN_API_KEY),
-    "z_ai_cn_coding_llm": ("z-ai-cn-coding", ZAI_CN_CODING_API_KEY),
-    "minimax_llm": ("minimax", MINIMAX_API_KEY),
-    "minimax_coding_llm": ("minimax-coding", MINIMAX_CODING_API_KEY),
-    "minimax_cn_coding_llm": ("minimax-cn-coding", MINIMAX_CN_CODING_API_KEY),
-    "moonshot_llm": ("moonshot", MOONSHOT_API_KEY),
-    "moonshot_coding_llm": ("moonshot-coding", MOONSHOT_CODING_API_KEY),
-    "moonshot_cn_coding_llm": ("moonshot-cn-coding", MOONSHOT_CN_CODING_API_KEY),
-    "dashscope_llm": ("dashscope", DASHSCOPE_API_KEY),
-    "dashscope_intl_llm": ("dashscope-intl", DASHSCOPE_API_KEY_INT),
-    "volcengine_llm": ("volcengine", VOLCENGINE_API_KEY),
-    "openrouter_llm": ("openrouter", OPENROUTER_API_KEY),
-    "opencode_go_llm": ("opencode-go", OPENCODE_API_KEY),
-    "groq_llm": ("groq", GROQ_API_KEY),
-    "cerebras_llm": ("cerebras", CEREBRAS_API_KEY),
 }
 
 _BATCH4_BASE_URL_DRAFT_KEYS: frozenset[str] = frozenset(
@@ -314,24 +236,45 @@ async def _prepare_core_probe_transport(
     return core_http_transport(saved_team_endpoints=saved_team), None
 
 
-def _assert_probe_target_allowed(
+def _resolve_probe_target_spec(
     target: ProbeTarget,
     profile: DeploymentProfile,
-) -> None:
-    """Enforce shared ``DEFAULT_MAX_BATCH`` and ``profile`` visibility gates on probes (§2.1, §3.1)."""
+) -> DaltonDeploymentFieldSpec:
+    """Enforce shared ``DEFAULT_MAX_BATCH`` and known-target allowlist on probes (§2.1, §3.1)."""
     group_spec = get_credential_group_spec(target)
     if group_spec is None or group_spec.batch > dc_catalog.DEFAULT_MAX_BATCH:
         raise DeploymentSettingValidationError(
             [{"setting_name": "_unknown", "reason": "unknown_setting"}]
         )
-    visible_targets = {
-        spec.test_kind
-        for spec in get_field_specs(profile=profile)
-        if spec.test_kind is not None
-    }
-    if target not in visible_targets:
+    for spec in get_field_specs(profile=profile, include_inactive_llm=True):
+        if spec.test_kind == target:
+            return spec
+    raise DeploymentSettingValidationError(
+        [{"setting_name": "_unknown", "reason": "unknown_setting"}]
+    )
+
+
+async def _assert_probe_owner_enabled(
+    target_spec: DaltonDeploymentFieldSpec,
+    profile: DeploymentProfile,
+) -> None:
+    """Verify ``target_spec.owner`` is currently enabled before probing (§2.1)."""
+    owner = target_spec.owner
+    if (
+        (isinstance(owner, PlatformOwner) and owner.predicate is None)
+        or isinstance(owner, (PluginOwner, WebProviderOwner))
+    ):
+        env_view: Mapping[str, str] = os.environ
+    else:
+        at_start = setup_env._snapshot()
+        try:
+            _rev, saved_rows = await read_settings_snapshot()
+        except Exception:
+            saved_rows = {}
+        env_view = _build_merged_env_for_validation(saved_rows, at_start)
+    if not is_field_owner_enabled(owner, env_view, profile=profile):
         raise DeploymentSettingValidationError(
-            [{"setting_name": "_unknown", "reason": "unknown_setting"}]
+            [{"setting_name": target_spec.name, "reason": "owner_disabled"}]
         )
 
 
@@ -1700,7 +1643,7 @@ async def probe_llm_provider(
     Always targets the official provider endpoint defined in the model manifest.
     Never logs or echoes the API key or response body.
     """
-    entry = _LLM_PROBE_PROVIDER_MAP.get(target)
+    entry = resolve_llm_probe_target(target)
     if entry is None:
         return ProbeResult(
             ok=False,
@@ -1817,7 +1760,16 @@ async def _run_llm_provider_probe(
     expected_revision: int | None,
     http_client: httpx.AsyncClient | None,
 ) -> ProbeResult:
-    _provider_slug, key_env = _LLM_PROBE_PROVIDER_MAP[target]
+    llm_entry = resolve_llm_probe_target(target)
+    if llm_entry is None:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="unsupported_probe",
+        )
+    _provider_slug, key_env = llm_entry
     if key_env in cleared_keys:
         return ProbeResult(
             ok=False,
@@ -2474,7 +2426,7 @@ async def run_credential_probe(
     (``PROBE_TOTAL_TIMEOUT_SECONDS``).
     """
     active_profile = resolve_profile() if profile is None else profile
-    _assert_probe_target_allowed(target, active_profile)
+    target_spec = _resolve_probe_target_spec(target, active_profile)
 
     cleaned_draft, cleared_keys, format_error = _validate_draft_values(
         target, draft_values or {}
@@ -2488,6 +2440,8 @@ async def run_credential_probe(
 
     try:
         async with asyncio.timeout(PROBE_TOTAL_TIMEOUT_SECONDS):
+            await _assert_probe_owner_enabled(target_spec, active_profile)
+
             if target == "firecrawl_keys":
                 return await _run_firecrawl_probe(
                     cleaned_draft,
@@ -2514,7 +2468,7 @@ async def run_credential_probe(
                     http_client=http_client,
                 )
 
-            if target in _LLM_PROBE_PROVIDER_MAP:
+            if resolve_llm_probe_target(target) is not None:
                 return await _run_llm_provider_probe(
                     target,
                     cleaned_draft,

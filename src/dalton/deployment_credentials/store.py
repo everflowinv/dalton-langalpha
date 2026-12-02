@@ -37,7 +37,6 @@ from src.dalton.deployment_credentials.catalog import (
     APNS_PRIVATE_KEY_KEY,
     APNS_TEAM_ID_KEY,
     BRAND_NAME_KEY,
-    CREDENTIAL_GROUP_SPECS,
     DALTON_ASSIST_FALLBACK_MODEL_KEY,
     DALTON_CAP_CHANNEL_DISCORD_KEY,
     DALTON_CAP_CHANNEL_FEISHU_KEY,
@@ -86,7 +85,9 @@ from src.dalton.deployment_credentials.catalog import (
     firecrawl_slot_key,
     get_credential_group_spec,
     get_field_spec,
+    is_field_owner_enabled,
     is_firecrawl_pool_key,
+    iter_credential_group_specs,
     parse_firecrawl_slot,
     writable_field_names,
 )
@@ -413,7 +414,7 @@ def _drop_incomplete_failed_groups(
     """Strip entire ``pair_required=True`` groups when any member key failed decryption."""
     if not failed_names:
         return
-    for group_name, group_spec in CREDENTIAL_GROUP_SPECS.items():
+    for group_name, group_spec in iter_credential_group_specs().items():
         if not group_spec.pair_required:
             continue
         if failed_names & set(group_spec.keys):
@@ -640,6 +641,7 @@ def _build_merged_env_for_validation(
     for key in (
         DAYTONA_API_KEY,
         E2B_API_KEY,
+        DALTON_DISABLED_PROVIDERS_KEY,
         DALTON_CAP_COLLEAGUE_SHARING_KEY,
         DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
         DALTON_CAP_CHANNEL_GATEWAY_KEY,
@@ -915,7 +917,7 @@ def _validate_and_normalize_changes(
     profile: DeploymentProfile,
 ) -> dict[str, str | None]:
     """Validate allowlist and field values without ever including raw values or unknown keys in errors."""
-    allowed = writable_field_names(profile=profile)
+    allowed = writable_field_names(profile=profile, include_inactive_llm=True)
     errors: list[dict[str, str]] = []
     normalized: dict[str, str | None] = {}
 
@@ -931,7 +933,7 @@ def _validate_and_normalize_changes(
         if name not in allowed:
             errors.append({"setting_name": "_unknown", "reason": "unknown_setting"})
             continue
-        spec = get_field_spec(name, profile=profile)
+        spec = get_field_spec(name, profile=profile, include_inactive_llm=True)
         if spec is None:
             errors.append({"setting_name": "_unknown", "reason": "unknown_setting"})
             continue
@@ -1101,7 +1103,7 @@ async def write_settings(
     def _assert_not_env_locked() -> None:
         at_start = setup_env._snapshot()
         for name in normalized:
-            spec = get_field_spec(name, profile=active_profile)
+            spec = get_field_spec(name, profile=active_profile, include_inactive_llm=True)
             if spec is not None and spec.credential_group:
                 if locked_env_key_for_group(spec.credential_group, at_start) is not None:
                     raise DeploymentSettingConflictError("env_locked", setting_name=name)
@@ -1159,10 +1161,130 @@ async def write_settings(
                     conn, cur, sorted(existing_names)
                 )
 
+                # Build merged DB rows & candidate env snapshot for owner and cross-setting checks.
+                merged_rows = dict(existing_values)
+                for key, val in normalized.items():
+                    if val is None:
+                        merged_rows.pop(key, None)
+                    else:
+                        merged_rows[key] = val
+
+                at_start = setup_env._snapshot()
+                merged_env = _build_merged_env_for_validation(merged_rows, at_start)
+
+                # Colleague dispatch prerequisite capability validation (§2.3):
+                # Explicitly enabling DALTON_COLLEAGUE_DISPATCH_ENABLED while COLLEAGUE_SHARING
+                # is disabled returns 422 prerequisite_capability_disabled. Turning off
+                # DALTON_CAP_COLLEAGUE_SHARING alone is permitted and retains the DB row.
+                if DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY in normalized:
+                    raw_dispatch = merged_env.get(DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY)
+                    if raw_dispatch is not None:
+                        dispatch_on = raw_dispatch.strip().lower() in ("1", "true", "yes")
+                    else:
+                        from src.dalton.settings import get_profile_dalton_config
+
+                        dispatch_on = get_profile_dalton_config(
+                            active_profile
+                        ).colleague_dispatch.enabled
+                    if dispatch_on:
+                        caps = effective_capabilities(
+                            profile=active_profile, environ=merged_env
+                        )
+                        if CapabilityId.COLLEAGUE_SHARING not in caps:
+                            raise DeploymentSettingValidationError(
+                                [
+                                    {
+                                        "setting_name": DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+                                        "reason": "prerequisite_capability_disabled",
+                                    }
+                                ]
+                            )
+
+                # Channel sub-capability explicit enable parent-gateway prerequisite check (§2.3):
+                if (
+                    normalized.get(DALTON_CAP_CHANNEL_FEISHU_KEY) == "true"
+                    or normalized.get(DALTON_CAP_CHANNEL_DISCORD_KEY) == "true"
+                ):
+                    caps = effective_capabilities(
+                        profile=active_profile, environ=merged_env
+                    )
+                    if CapabilityId.CHANNEL_GATEWAY not in caps:
+                        parent_cap_errors: list[dict[str, str]] = []
+                        if normalized.get(DALTON_CAP_CHANNEL_FEISHU_KEY) == "true":
+                            parent_cap_errors.append(
+                                {
+                                    "setting_name": DALTON_CAP_CHANNEL_FEISHU_KEY,
+                                    "reason": "prerequisite_capability_disabled",
+                                }
+                            )
+                        if normalized.get(DALTON_CAP_CHANNEL_DISCORD_KEY) == "true":
+                            parent_cap_errors.append(
+                                {
+                                    "setting_name": DALTON_CAP_CHANNEL_DISCORD_KEY,
+                                    "reason": "prerequisite_capability_disabled",
+                                }
+                            )
+                        raise DeploymentSettingValidationError(parent_cap_errors)
+
+                # Batch 4 transcription enable prerequisite check (§1.3 B6, §2.3, §5.4.1):
+                # Enabling DALTON_CAP_TRANSCRIPTION="true" requires transcription object
+                # storage and DALTON_TRANSCRIPTION_TOKEN to be configured in the environment.
+                if normalized.get(DALTON_CAP_TRANSCRIPTION_KEY) == "true":
+                    from src.dalton.settings import get_dalton_transcription_token
+                    from src.dalton.transcription_storage import (
+                        is_transcription_storage_configured,
+                    )
+
+                    if (
+                        not is_transcription_storage_configured()
+                        or not get_dalton_transcription_token()
+                    ):
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_CAP_TRANSCRIPTION_KEY,
+                                    "reason": "transcription_prerequisites_missing",
+                                }
+                            ]
+                        )
+
+                # Unified owner-enablement check against merged draft env (§2.1):
+                # Allows enabling a capability switch and filling its subordinate credentials
+                # in the same PUT request; rejects fields whose owner remains disabled (422 owner_disabled).
+                owner_errors: list[dict[str, str]] = []
+                for name in normalized:
+                    spec = get_field_spec(
+                        name, profile=active_profile, include_inactive_llm=True
+                    )
+                    if spec is not None and not is_field_owner_enabled(
+                        spec.owner, merged_env, profile=active_profile
+                    ):
+                        owner_errors.append(
+                            {
+                                "setting_name": name,
+                                "reason": "owner_disabled",
+                            }
+                        )
+                if firecrawl_pool_ops is not None:
+                    fc_spec = get_field_spec(FIRECRAWL_API_KEY, profile=active_profile)
+                    if fc_spec is not None and not is_field_owner_enabled(
+                        fc_spec.owner, merged_env, profile=active_profile
+                    ):
+                        owner_errors.append(
+                            {
+                                "setting_name": FIRECRAWL_API_KEY,
+                                "reason": "owner_disabled",
+                            }
+                        )
+                if owner_errors:
+                    raise DeploymentSettingValidationError(owner_errors)
+
                 # Group completeness check for every touched pair_required=True group.
                 touched_groups: set[str] = set()
                 for name in normalized:
-                    spec = get_field_spec(name, profile=active_profile)
+                    spec = get_field_spec(
+                        name, profile=active_profile, include_inactive_llm=True
+                    )
                     if spec is not None and spec.credential_group:
                         touched_groups.add(spec.credential_group)
 
@@ -1272,14 +1394,6 @@ async def write_settings(
                             ]
                         )
 
-                # Build merged DB rows for cross-setting validations.
-                merged_rows = dict(existing_values)
-                for key, val in normalized.items():
-                    if val is None:
-                        merged_rows.pop(key, None)
-                    else:
-                        merged_rows[key] = val
-
                 # Cloud sandbox provider key completeness & existing-instance rotation confirmation (§2.3).
                 sandbox_keys_touched = {
                     SANDBOX_PROVIDER_KEY,
@@ -1289,8 +1403,6 @@ async def write_settings(
                 if sandbox_keys_touched:
                     from ptc_agent.config.file_utils import load_agent_config
 
-                    at_start = setup_env._snapshot()
-                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
                     agent_cfg = load_agent_config()
                     missing_cloud_errors = _missing_cloud_provider_key_errors(
                         merged_env, config_data=agent_cfg
@@ -1316,109 +1428,56 @@ async def write_settings(
                                     affected_computers=counts[kind],
                                 )
 
-                # Colleague dispatch prerequisite capability validation (§2.3).
-                colleague_keys_touched = {
-                    DALTON_CAP_COLLEAGUE_SHARING_KEY,
-                    DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
-                } & set(normalized.keys())
-                if colleague_keys_touched:
-                    at_start = setup_env._snapshot()
-                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
-                    raw_dispatch = merged_env.get(DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY)
-                    if raw_dispatch is not None:
-                        dispatch_on = raw_dispatch.strip().lower() in ("1", "true", "yes")
-                    else:
-                        from src.dalton.settings import get_profile_dalton_config
-
-                        dispatch_on = get_profile_dalton_config(
-                            active_profile
-                        ).colleague_dispatch.enabled
-                    if dispatch_on:
-                        caps = effective_capabilities(
-                            profile=active_profile, environ=merged_env
-                        )
-                        if CapabilityId.COLLEAGUE_SHARING not in caps:
-                            raise DeploymentSettingValidationError(
-                                [
-                                    {
-                                        "setting_name": DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
-                                        "reason": "prerequisite_capability_disabled",
-                                    }
-                                ]
-                            )
-
-                # Channel sub-capability explicit enable prerequisite checks (§2.3, §5.3.1):
+                # Channel sub-capability explicit enable credential readiness checks (§2.3, §5.3.1):
                 # Writing DALTON_CAP_CHANNEL_FEISHU="true" or DALTON_CAP_CHANNEL_DISCORD="true"
-                # requires parent CHANNEL_GATEWAY plus ready feishu_app / discord_bot credentials.
+                # requires ready feishu_app / discord_bot credentials (parent gateway already checked above).
                 if (
                     normalized.get(DALTON_CAP_CHANNEL_FEISHU_KEY) == "true"
                     or normalized.get(DALTON_CAP_CHANNEL_DISCORD_KEY) == "true"
                 ):
-                    at_start = setup_env._snapshot()
-                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
-                    caps = effective_capabilities(
-                        profile=active_profile, environ=merged_env
-                    )
-                    gateway_cap_enabled = CapabilityId.CHANNEL_GATEWAY in caps
                     channel_cap_errors: list[dict[str, str]] = []
 
                     if normalized.get(DALTON_CAP_CHANNEL_FEISHU_KEY) == "true":
-                        if not gateway_cap_enabled:
+                        feishu_src = (
+                            at_start
+                            if locked_env_key_for_group("feishu_app", at_start) is not None
+                            else merged_rows
+                        )
+                        feishu_ready, _ = _evaluate_group_from_mapping(
+                            (FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY),
+                            feishu_src,
+                            pair_required=True,
+                        )
+                        if not feishu_ready:
                             channel_cap_errors.append(
                                 {
                                     "setting_name": DALTON_CAP_CHANNEL_FEISHU_KEY,
-                                    "reason": "prerequisite_capability_disabled",
+                                    "reason": "channel_credentials_required",
                                 }
                             )
-                        else:
-                            feishu_src = (
-                                at_start
-                                if locked_env_key_for_group("feishu_app", at_start) is not None
-                                else merged_rows
-                            )
-                            feishu_ready, _ = _evaluate_group_from_mapping(
-                                (FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY),
-                                feishu_src,
-                                pair_required=True,
-                            )
-                            if not feishu_ready:
-                                channel_cap_errors.append(
-                                    {
-                                        "setting_name": DALTON_CAP_CHANNEL_FEISHU_KEY,
-                                        "reason": "channel_credentials_required",
-                                    }
-                                )
 
                     if normalized.get(DALTON_CAP_CHANNEL_DISCORD_KEY) == "true":
-                        if not gateway_cap_enabled:
+                        discord_src = (
+                            at_start
+                            if locked_env_key_for_group("discord_bot", at_start) is not None
+                            else merged_rows
+                        )
+                        discord_ready, _ = _evaluate_group_from_mapping(
+                            (
+                                DALTON_DISCORD_BOT_TOKEN_KEY,
+                                DALTON_DISCORD_APPLICATION_ID_KEY,
+                            ),
+                            discord_src,
+                            pair_required=False,
+                            required_keys=(DALTON_DISCORD_BOT_TOKEN_KEY,),
+                        )
+                        if not discord_ready:
                             channel_cap_errors.append(
                                 {
                                     "setting_name": DALTON_CAP_CHANNEL_DISCORD_KEY,
-                                    "reason": "prerequisite_capability_disabled",
+                                    "reason": "channel_credentials_required",
                                 }
                             )
-                        else:
-                            discord_src = (
-                                at_start
-                                if locked_env_key_for_group("discord_bot", at_start) is not None
-                                else merged_rows
-                            )
-                            discord_ready, _ = _evaluate_group_from_mapping(
-                                (
-                                    DALTON_DISCORD_BOT_TOKEN_KEY,
-                                    DALTON_DISCORD_APPLICATION_ID_KEY,
-                                ),
-                                discord_src,
-                                pair_required=False,
-                                required_keys=(DALTON_DISCORD_BOT_TOKEN_KEY,),
-                            )
-                            if not discord_ready:
-                                channel_cap_errors.append(
-                                    {
-                                        "setting_name": DALTON_CAP_CHANNEL_DISCORD_KEY,
-                                        "reason": "channel_credentials_required",
-                                    }
-                                )
 
                     if channel_cap_errors:
                         raise DeploymentSettingValidationError(channel_cap_errors)
@@ -1724,28 +1783,6 @@ async def write_settings(
                             ]
                         )
 
-                # Batch 4 transcription enable prerequisite check (§1.3 B6, §2.3, §5.4.1):
-                # Enabling DALTON_CAP_TRANSCRIPTION="true" requires transcription object
-                # storage and DALTON_TRANSCRIPTION_TOKEN to be configured in the environment.
-                if normalized.get(DALTON_CAP_TRANSCRIPTION_KEY) == "true":
-                    from src.dalton.settings import get_dalton_transcription_token
-                    from src.dalton.transcription_storage import (
-                        is_transcription_storage_configured,
-                    )
-
-                    if (
-                        not is_transcription_storage_configured()
-                        or not get_dalton_transcription_token()
-                    ):
-                        raise DeploymentSettingValidationError(
-                            [
-                                {
-                                    "setting_name": DALTON_CAP_TRANSCRIPTION_KEY,
-                                    "reason": "transcription_prerequisites_missing",
-                                }
-                            ]
-                        )
-
                 # Resolve Firecrawl key pool mutations inside the locked transaction (§2.3).
                 pool_writes: list[tuple[str, str | None, bool]] = []
                 if firecrawl_pool_ops is not None:
@@ -1821,7 +1858,9 @@ async def write_settings(
                         audit_entries.append((name, action, prev_source, fingerprint))
 
                 for name, new_val in normalized.items():
-                    spec = get_field_spec(name, profile=active_profile)
+                    spec = get_field_spec(
+                        name, profile=active_profile, include_inactive_llm=True
+                    )
                     assert spec is not None
                     await _apply_row(name, new_val, spec.secret)
 

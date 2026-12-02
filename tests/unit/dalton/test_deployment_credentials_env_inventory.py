@@ -23,6 +23,9 @@ from src.dalton.deployment_credentials.catalog import (
     BATCH4_ENV_LOCK_ALIASES,
     BATCH4_FIELD_SPECS,
     CREDENTIAL_GROUP_SPECS,
+    iter_active_llm_field_specs,
+    iter_all_catalog_llm_field_specs,
+    iter_credential_group_specs,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -416,7 +419,20 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
         f"missing={sorted(inv['B5'] - (b3_catalog_names | b5_env_kept))}"
     )
 
-    b4_catalog_names = {spec.name for spec in BATCH4_FIELD_SPECS}
+    # Step 4c': Batch 4 static specs hold the 16 non-LLM fields (archive toggle + 9 embedding +
+    # transcription toggle + 5 whisper), while the 22 LLM keys are derived dynamically from
+    # read-only providers.json + native_overlay.json (13 active in the default catalog).
+    b4_static_names = {spec.name for spec in BATCH4_FIELD_SPECS}
+    assert len(b4_static_names) == 16
+    assert not any(k.endswith("_llm") for k in CREDENTIAL_GROUP_SPECS)
+
+    all_llm_specs = iter_all_catalog_llm_field_specs()
+    b4_llm_names = {spec.name for spec in all_llm_specs}
+    assert len(b4_llm_names) == 22
+    assert len(iter_active_llm_field_specs(env_view={})) == 13
+    assert b4_static_names & b4_llm_names == set()
+
+    b4_catalog_names = b4_static_names | b4_llm_names
     assert len(b4_catalog_names) == 38
     b4_aliases = set(BATCH4_ENV_LOCK_ALIASES)
     assert b4_aliases == {
@@ -426,7 +442,7 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     assert b4_catalog_names & b4_aliases == set()
     b4_group_lock_keys = {
         key
-        for grp in CREDENTIAL_GROUP_SPECS.values()
+        for grp in iter_credential_group_specs().values()
         if grp.batch == 4
         for key in grp.lock_keys
     }

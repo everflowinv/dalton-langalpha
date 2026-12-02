@@ -965,13 +965,20 @@ def active_deployment_secret_values() -> tuple[tuple[str, str], ...]:
     snapshot rows, and dynamic ``FIRECRAWL_API_KEY_k`` slots (including ``k > 16``).
     Deliberately excludes ``FMP_API_KEY`` per §2.3 / §3.2.
     """
-    from src.dalton.deployment_credentials.catalog import DEPLOYMENT_SECRET_ENV_NAMES
+    from src.dalton.deployment_credentials.catalog import (
+        DEPLOYMENT_SECRET_ENV_NAMES,
+        all_catalog_llm_secret_env_names,
+    )
 
     snap = get_active_snapshot()
     at_start = setup_env._at_start or _EMPTY_MAPPING
 
     names: list[str] = list(DEPLOYMENT_SECRET_ENV_NAMES)
     seen_names: set[str] = set(names)
+    for llm_secret in all_catalog_llm_secret_env_names():
+        if llm_secret not in seen_names:
+            seen_names.add(llm_secret)
+            names.append(llm_secret)
     for mapping in (os.environ, at_start, snap.values):
         for key in mapping:
             if is_firecrawl_pool_key(key) and key not in seen_names:

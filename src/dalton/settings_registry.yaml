@@ -1612,7 +1612,7 @@ settings:
     stored_in: deployment_settings（name = 'DALTON_INVITE_EMAIL_DOMAIN'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 本地账号默认内部邮箱域名后缀
     cos: excluded:admin_session_only
-    profiles: [core]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_DISABLED_PROVIDERS
     stored_in: deployment_settings（name = 'DALTON_DISABLED_PROVIDERS'，pgcrypto 加密）
@@ -1690,103 +1690,103 @@ settings:
     stored_in: deployment_settings（name = 'DALTON_CAP_CHANNEL_GATEWAY'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 消息渠道网关总能力开关
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_CAP_CHANNEL_FEISHU
     stored_in: deployment_settings（name = 'DALTON_CAP_CHANNEL_FEISHU'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 飞书机器人与卡片通知能力开关
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_CAP_CHANNEL_DISCORD
     stored_in: deployment_settings（name = 'DALTON_CAP_CHANNEL_DISCORD'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Discord 机器人频道与私信能力开关
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_CAP_CHANNEL_WEIXIN
     stored_in: deployment_settings（name = 'DALTON_CAP_CHANNEL_WEIXIN'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 微信机器人能力开关
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_NOTIFY_VIA_GATEWAY
     stored_in: deployment_settings（name = 'DALTON_NOTIFY_VIA_GATEWAY'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 通知统一经由渠道网关投递
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.FEISHU_SEND_CARD_TIMEOUT_S
     stored_in: deployment_settings（name = 'FEISHU_SEND_CARD_TIMEOUT_S'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 飞书消息卡片发送超时（秒）
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS
     stored_in: deployment_settings（name = 'DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 微信同时在线绑定账号上限
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_DISCORD_BOT_TOKEN
     stored_in: deployment_settings（name = 'DALTON_DISCORD_BOT_TOKEN'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Discord 机器人令牌（Bot Token）
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_DISCORD_APPLICATION_ID
     stored_in: deployment_settings（name = 'DALTON_DISCORD_APPLICATION_ID'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Discord 应用 ID（Application ID，选填）
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.WEB_BASE_URL
     stored_in: deployment_settings（name = 'WEB_BASE_URL'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 渠道消息卡片前端跳转根地址
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_FEISHU_ENABLED
     stored_in: deployment_settings（name = 'DALTON_FEISHU_ENABLED'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 网关启用飞书机器人适配器
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_DISCORD_ENABLED
     stored_in: deployment_settings（name = 'DALTON_DISCORD_ENABLED'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 网关启用 Discord 机器人适配器
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_WEIXIN_ENABLED
     stored_in: deployment_settings（name = 'DALTON_WEIXIN_ENABLED'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 网关启用微信机器人适配器
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_STATUS_FEEDBACK_ENABLED
     stored_in: deployment_settings（name = 'DALTON_STATUS_FEEDBACK_ENABLED'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 渠道对话进度反馈总开关
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_FEISHU_STATUS_FEEDBACK_ENABLED
     stored_in: deployment_settings（name = 'DALTON_FEISHU_STATUS_FEEDBACK_ENABLED'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 飞书对话进度反馈子开关
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_DISCORD_STATUS_FEEDBACK_ENABLED
     stored_in: deployment_settings（name = 'DALTON_DISCORD_STATUS_FEEDBACK_ENABLED'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Discord 对话进度反馈子开关
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED
     stored_in: deployment_settings（name = 'DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 微信对话进度反馈子开关
     cos: excluded:admin_session_only
-    profiles: [everflow]
+    profiles: [everflow, core]
 
   - key: deployment_settings.ANTHROPIC_API_KEY
     stored_in: deployment_settings（name = 'ANTHROPIC_API_KEY'，pgcrypto 加密）
@@ -1984,31 +1984,31 @@ settings:
     stored_in: deployment_settings（name = 'DALTON_WHISPER_API_BASE_URL'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Whisper 语音识别接口根地址
     cos: excluded:admin_session_only
-    profiles: [core]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_WHISPER_API_KEY
     stored_in: deployment_settings（name = 'DALTON_WHISPER_API_KEY'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Whisper 语音识别专用 API 密钥
     cos: excluded:admin_session_only
-    profiles: [core]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_WHISPER_MODEL
     stored_in: deployment_settings（name = 'DALTON_WHISPER_MODEL'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Whisper 转写模型名称
     cos: excluded:admin_session_only
-    profiles: [core]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_WHISPER_RESPONSE_FORMAT
     stored_in: deployment_settings（name = 'DALTON_WHISPER_RESPONSE_FORMAT'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Whisper 接口返回格式
     cos: excluded:admin_session_only
-    profiles: [core]
+    profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_WHISPER_ALLOW_NO_AUTH
     stored_in: deployment_settings（name = 'DALTON_WHISPER_ALLOW_NO_AUTH'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 允许授信自建免鉴权 Whisper 端点
     cos: excluded:admin_session_only
-    profiles: [core]
+    profiles: [everflow, core]
 
   - key: integration.preferences
     stored_in: dalton_user_integrations（primary_calendar_id / tracker_calendar_id / allow_create_draft / allow_send_mail）

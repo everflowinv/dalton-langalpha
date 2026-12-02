@@ -2979,6 +2979,7 @@ def test_workspace_computer_and_deployment_settings_are_registered():
         BATCH4_FIELD_SPECS,
         FIRECRAWL_API_KEY,
         is_firecrawl_pool_key,
+        iter_all_catalog_llm_field_specs,
     )
 
     catalog.key_specs.cache_clear()
@@ -2991,6 +2992,7 @@ def test_workspace_computer_and_deployment_settings_are_registered():
         *(spec.name for spec in BATCH2_FIELD_SPECS),
         *(spec.name for spec in BATCH3_FIELD_SPECS),
         *(spec.name for spec in BATCH4_FIELD_SPECS),
+        *(spec.name for spec in iter_all_catalog_llm_field_specs()),
     ):
         # Dynamic Firecrawl pool slots (FIRECRAWL_API_KEY_2..16) are managed under
         # the single FIRECRAWL_API_KEY key-pool entry in settings_registry.yaml.
@@ -3012,19 +3014,23 @@ def test_deployment_credentials_catalog_matches_settings_registry():
         BATCH2_FIELD_SPECS,
         BATCH3_FIELD_SPECS,
         BATCH4_FIELD_SPECS,
+        iter_all_catalog_llm_field_specs,
     )
 
     entries_by_key = {str(item["key"]): item for item in _load_registry()}
+    llm_specs = iter_all_catalog_llm_field_specs()
     all_specs = (
         *BATCH1_FIELD_SPECS,
         *BATCH2_FIELD_SPECS,
         *BATCH3_FIELD_SPECS,
         *BATCH4_FIELD_SPECS,
+        *llm_specs,
     )
     assert len(BATCH1_FIELD_SPECS) == 6
     assert len(BATCH2_FIELD_SPECS) == 26
     assert len(BATCH3_FIELD_SPECS) == 17
-    assert len(BATCH4_FIELD_SPECS) == 38
+    assert len(BATCH4_FIELD_SPECS) == 16
+    assert len(llm_specs) == 22
 
     for spec in all_specs:
         reg_key = f"deployment_settings.{spec.name}"

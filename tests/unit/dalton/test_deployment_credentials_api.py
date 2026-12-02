@@ -262,7 +262,35 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
         "DALTON_ARTIFACT_PUBLISHING_ENABLED",
         "DALTON_COLLEAGUE_DISPATCH_ENABLED",
         "DALTON_CAP_COLLEAGUE_SHARING",
+        "DALTON_CAP_CONVERSATION_ARCHIVE",
+        "DALTON_CAP_TRANSCRIPTION",
+        "DALTON_TRANSCRIPTION_ENABLED",
+        "DALTON_CAP_CHANNEL_GATEWAY",
+        "DALTON_CAP_CHANNEL_FEISHU",
+        "DALTON_CAP_CHANNEL_DISCORD",
+        "DALTON_CAP_CHANNEL_WEIXIN",
+        "DALTON_CAP_GOOGLE_CALENDAR",
+        "DALTON_CAP_FEISHU_CALENDAR",
+        "DALTON_CAP_FEISHU_MAIL",
+        "DALTON_CAP_GOOGLE_GMAIL",
+        "DALTON_CAP_RESEARCHDATA_BRIDGE",
+        "CHANNEL_GATEWAY_URL",
+        "DALTON_AUTH_MODE",
+        "DALTON_ASR_WORKER_MODE",
+        "DALTON_ASR_WORKER_FACTORY",
+        "DALTON_TRANSCRIPTION_TOKEN",
+        "DALTON_ASR_STORAGE_ENDPOINT_URL",
+        "DALTON_ASR_STORAGE_BUCKET_NAME",
+        "DALTON_ASR_STORAGE_ACCESS_KEY_ID",
+        "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY",
+        "DALTON_OPERATOR_LLM_ENDPOINTS",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_URL",
         "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
         "PLUGIN_MARKETPLACE_URL",
         "PLUGIN_MARKETPLACE_TOKEN",
         "APNS_KEY_ID",
@@ -448,8 +476,10 @@ class TestReadWriteValidationAndConflicts:
             assert data0["google_redirect_uri_eligible"] is True
             assert data0["google_redirect_uri_reason"] is None
             assert len([f for f in data0["fields"] if f["batch"] == 1]) == 6
-            # Everflow with DEFAULT_MAX_BATCH == 3: 6 B1 + 25 B2 (excluding Core-only invite domain) + 17 B3 = 48
-            assert len(data0["fields"]) == 48
+            # Everflow with DEFAULT_MAX_BATCH == 3 and DALTON_AUTH_MODE=local (via _patch_local_admin):
+            # 6 B1 + 26 B2 (includes DALTON_INVITE_EMAIL_DOMAIN under local auth) + 17 B3 = 49
+            assert len(data0["fields"]) == 49
+            assert all(f["owner_enabled"] is True and isinstance(f["owner"], dict) for f in data0["fields"])
 
             # Write all 6 B1 credentials in one atomic request
             put1 = client.put(
@@ -1717,9 +1747,16 @@ class TestBatch2DeploymentCredentials:
         field_names = {f["name"] for f in body["fields"]}
 
         if max_batch == 1:
-            assert len(field_names) == 6
-            assert "FMP_API_KEY" not in field_names
-            assert "BRAND_NAME" not in field_names
+            # Core default capabilities disable Google/Feishu integrations, so B1 fields hide until enabled.
+            assert len(field_names) == 0
+            monkeypatch.setenv("DALTON_CAP_GOOGLE_CALENDAR", "true")
+            monkeypatch.setenv("DALTON_CAP_FEISHU_CALENDAR", "true")
+            res_enabled = client.get(ENDPOINT)
+            assert res_enabled.status_code == 200
+            enabled_names = {f["name"] for f in res_enabled.json()["fields"]}
+            assert len(enabled_names) == 6
+            assert "FMP_API_KEY" not in enabled_names
+            assert "BRAND_NAME" not in enabled_names
             # Writing a Batch 2 field is rejected when DEFAULT_MAX_BATCH == 1
             put_res = client.put(
                 ENDPOINT,
@@ -1733,17 +1770,34 @@ class TestBatch2DeploymentCredentials:
             )
             assert probe_res.status_code == 422
         else:
-            # Core profile exposes 6 B1 + 26 B2 = 32 fields
-            assert len(field_names) == 32
+            # Core default capabilities: 0 B1 (Google/Feishu off) + 25 B2 (COLLEAGUE_SHARING off hides dispatch)
+            assert len(field_names) == 25
             assert "FMP_API_KEY" in field_names
             assert "DALTON_INVITE_EMAIL_DOMAIN" in field_names
+            assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in field_names
 
-            # Everflow profile hides core-only DALTON_INVITE_EMAIL_DOMAIN (31 fields)
+            # Everflow profile (supabase auth) hides DALTON_INVITE_EMAIL_DOMAIN, enables B1 + colleague dispatch (31 fields)
             monkeypatch.setenv("DALTON_PROFILE", "everflow")
-            res_ef = client.get(ENDPOINT)
+            monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+            monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-admin-1")
+
+            class _SupaUser:
+                def __init__(self, uid: str) -> None:
+                    self.user_id = uid
+
+            monkeypatch.setattr(
+                dc_auth,
+                "verify_dalton_bearer",
+                create_autospec(
+                    dalton_auth.verify_dalton_bearer,
+                    return_value=_SupaUser("pm-admin-1"),
+                ),
+            )
+            res_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer supa-jwt"})
             assert res_ef.status_code == 200
             ef_names = {f["name"] for f in res_ef.json()["fields"]}
             assert "DALTON_INVITE_EMAIL_DOMAIN" not in ef_names
+            assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" in ef_names
             assert len(ef_names) == 31
 
             # Rollback 2 -> 1 silences persisted Batch 2 rows in read_settings_snapshot() too
@@ -3356,10 +3410,13 @@ class TestBatch2DeploymentCredentials:
                 by_name["DALTON_CAP_COLLEAGUE_SHARING"]["effective_value"]
                 is has_capability(CapabilityId.COLLEAGUE_SHARING)
             )
-            assert (
-                by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"]
-                is dalton_settings.is_colleague_dispatch_enabled()
-            )
+            if has_capability(CapabilityId.COLLEAGUE_SHARING):
+                assert (
+                    by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"]
+                    is dalton_settings.is_colleague_dispatch_enabled()
+                )
+            else:
+                assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in by_name
             assert (
                 by_name["DALTON_BUDGET_GATE"]["effective_value"]
                 is dalton_settings.is_budget_gate_enabled()
@@ -3379,7 +3436,7 @@ class TestBatch2DeploymentCredentials:
         assert core_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["source"] == "unset"
         assert core_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["effective_value"] is True
         assert core_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["effective_value"] is False
-        assert core_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"] is False
+        assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in core_by_name
         assert core_by_name["DALTON_BUDGET_GATE"]["effective_value"] is False
 
         # 2. Everflow profile defaults (all unset)
@@ -4470,16 +4527,28 @@ class TestBatch4Step4cDeploymentCredentials:
         monkeypatch.setattr(socket, "getaddrinfo", dns_mock)
         return dns_mock
 
+    @staticmethod
+    def _enable_core_asr_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://minio:9000")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "asr")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "minio")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_SECRET_ACCESS_KEY", "minio-secret")
+
     def test_default_max_batch_stays_3_gates_batch4_and_expands_secret_isolation(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from src.dalton import settings as dalton_settings
 
         assert dc_catalog.DEFAULT_MAX_BATCH == 3
-        assert len(dc_catalog.BATCH4_FIELD_SPECS) == 38
+        assert len(dc_catalog.BATCH4_FIELD_SPECS) == 16
+        all_llm_specs = dc_catalog.iter_all_catalog_llm_field_specs()
+        active_llm_specs = dc_catalog.iter_active_llm_field_specs(env_view={})
+        assert len(all_llm_specs) == 22
+        assert len(active_llm_specs) == 13
         assert len(dc_catalog.BATCH4_LLM_SECRET_ENV_NAMES) == 22
         assert len(dc_catalog.BATCH4_ENV_LOCK_ALIASES) == 2
-        b4_spec_names = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS}
+        b4_spec_names = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS} | {s.name for s in all_llm_specs}
+        assert len(b4_spec_names) == 38
         assert "OPENAI_BASE_URL" not in b4_spec_names
         assert "ANTHROPIC_BASE_URL" not in b4_spec_names
 
@@ -4509,8 +4578,7 @@ class TestBatch4Step4cDeploymentCredentials:
         g = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g.status_code == 200
         names = {f["name"] for f in g.json()["fields"]}
-        b4_names = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS}
-        assert names.isdisjoint(b4_names)
+        assert names.isdisjoint(b4_spec_names)
 
         put_res = client.put(
             ENDPOINT,
@@ -4554,33 +4622,53 @@ class TestBatch4Step4cDeploymentCredentials:
             "DALTON_WHISPER_RESPONSE_FORMAT",
             "DALTON_WHISPER_ALLOW_NO_AUTH",
         }
-        all_b4_keys = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS}
+        embedding_keys = {
+            "DALTON_EMBEDDING_PROVIDER",
+            "DALTON_EMBEDDING_MODEL",
+            "DALTON_EMBEDDING_API_MODEL",
+            "DALTON_EMBEDDING_API_KEY",
+            "DALTON_EMBEDDING_BASE_URL",
+            "DALTON_EMBEDDING_DIMENSIONS",
+            "DALTON_EMBEDDING_TASK_TYPE_DOC",
+            "DALTON_EMBEDDING_TASK_TYPE_QUERY",
+            "DALTON_EMBED_MAX_CONCURRENCY",
+        }
+        active_llm_keys = {s.name for s in dc_catalog.iter_active_llm_field_specs(env_view={})}
+        static_b4_keys = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS}
 
-        # Everflow exposes 33 Batch 4 fields (including DALTON_CAP_TRANSCRIPTION), hides 5 Whisper keys.
+        # Everflow exposes 13 active LLM + 2 switches + 9 embedding (CONVERSATION_ARCHIVE on) = 24 fields;
+        # hides 5 Whisper keys (TRANSCRIPTION off + RESEARCHDATA_BRIDGE on) and 9 zero-model LLM keys.
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         g_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_ef.status_code == 200
         ef_fields = {f["name"]: f for f in g_ef.json()["fields"] if f["batch"] == 4}
-        assert set(ef_fields.keys()) == all_b4_keys - whisper_keys
+        assert set(ef_fields.keys()) == (static_b4_keys - whisper_keys) | active_llm_keys
         assert "DALTON_CAP_TRANSCRIPTION" in ef_fields
         assert ef_fields.keys().isdisjoint(whisper_keys)
 
-        # Everflow rejects Whisper write and probe.
+        # Everflow rejects Whisper write and probe with 422 owner_disabled.
         r_ef_put = client.put(
             ENDPOINT,
             headers={"Authorization": "Bearer local-jwt"},
             json={"expected_revision": 0, "values": {"DALTON_WHISPER_MODEL": "whisper-1"}},
         )
         assert r_ef_put.status_code == 422
+        assert r_ef_put.json()["errors"] == [
+            {"setting_name": "DALTON_WHISPER_MODEL", "reason": "owner_disabled"}
+        ]
         r_ef_probe = client.post(
             f"{ENDPOINT}/test",
             headers={"Authorization": "Bearer local-jwt"},
             json={"target": "whisper_asr"},
         )
         assert r_ef_probe.status_code == 422
+        assert r_ef_probe.json()["errors"] == [
+            {"setting_name": "DALTON_WHISPER_API_BASE_URL", "reason": "owner_disabled"}
+        ]
 
-        # Core exposes all 38 Batch 4 fields with transcription_hint on the 5 Whisper fields.
-        # OPENAI_BASE_URL / ANTHROPIC_BASE_URL are A-class (.env only) and NOT web-editable.
+        # Core with TRANSCRIPTION enabled (and CONVERSATION_ARCHIVE still off) exposes 5 Whisper + 13 active LLM + 2 switches,
+        # hiding 9 embedding keys until CONVERSATION_ARCHIVE is enabled.
+        self._enable_core_asr_storage(monkeypatch)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setattr(
             setup_env,
@@ -4590,10 +4678,22 @@ class TestBatch4Step4cDeploymentCredentials:
                 "DALTON_TRANSCRIPTION_ENABLED": "true",
             },
         )
+        g_core_no_archive = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_core_no_archive.status_code == 200
+        core_no_archive_fields = {
+            f["name"]: f for f in g_core_no_archive.json()["fields"] if f["batch"] == 4
+        }
+        assert set(core_no_archive_fields.keys()) == (static_b4_keys - embedding_keys) | active_llm_keys
+
+        # Enabling CONVERSATION_ARCHIVE exposes all 16 static Batch 4 + 13 active LLM fields = 29 fields.
+        fake_db.rows["DALTON_CAP_CONVERSATION_ARCHIVE"] = "true"
+        fake_db.updated_at["DALTON_CAP_CONVERSATION_ARCHIVE"] = datetime(
+            2026, 11, 26, 12, 0, tzinfo=UTC
+        )
         g_core = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_core.status_code == 200
         core_fields = {f["name"]: f for f in g_core.json()["fields"] if f["batch"] == 4}
-        assert set(core_fields.keys()) == all_b4_keys
+        assert set(core_fields.keys()) == static_b4_keys | active_llm_keys
         assert "OPENAI_BASE_URL" not in core_fields
         assert "ANTHROPIC_BASE_URL" not in core_fields
         for wk in whisper_keys:
@@ -4645,12 +4745,16 @@ class TestBatch4Step4cDeploymentCredentials:
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
         monkeypatch.delenv("DALTON_TRANSCRIPTION_TOKEN", raising=False)
-        monkeypatch.delenv("DALTON_ASR_STORAGE_ENDPOINT_URL", raising=False)
+        self._enable_core_asr_storage(monkeypatch)
         monkeypatch.setattr(setup_env, "_at_start", {})
         key_specs.cache_clear()
         fake_db = _FakeEncryptedStore(
             revision=0,
-            rows={"OPENAI_API_KEY": "sk-saved-openai-not-real-0001"},
+            rows={
+                "OPENAI_API_KEY": "sk-saved-openai-not-real-0001",
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
+                "DALTON_CAP_TRANSCRIPTION": "true",
+            },
         )
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
         _patch_local_admin(monkeypatch)
@@ -4770,6 +4874,8 @@ class TestBatch4Step4cDeploymentCredentials:
         ]
 
         # 5. Enabling DALTON_CAP_TRANSCRIPTION requires storage + DALTON_TRANSCRIPTION_TOKEN.
+        fake_db.rows.pop("DALTON_CAP_TRANSCRIPTION", None)
+        monkeypatch.delenv("DALTON_ASR_STORAGE_ENDPOINT_URL", raising=False)
         r_tr_missing = client.put(
             ENDPOINT,
             headers={"Authorization": "Bearer local-jwt"},
@@ -4840,7 +4946,33 @@ class TestBatch4Step4cDeploymentCredentials:
         _patch_local_admin(monkeypatch)
         client = _make_client()
 
-        # 1. OpenRouter probes GET /key (not public /models) with Bearer header.
+        # 1. OpenRouter is inactive by default (0 visible models -> 422 owner_disabled);
+        #    once a visible OpenRouter model exists in ModelConfig, it probes GET /key with Bearer header.
+        r_or_disabled = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "openrouter_llm",
+                "values": {"OPENROUTER_API_KEY": "sk-or-draft-not-real-0001"},
+            },
+        )
+        assert r_or_disabled.status_code == 422
+        assert r_or_disabled.json()["errors"] == [
+            {"setting_name": "OPENROUTER_API_KEY", "reason": "owner_disabled"}
+        ]
+
+        from src.llms.llm import LLM, ModelConfig
+
+        base_mc = LLM.get_model_config()
+        or_mc = ModelConfig.from_compiled(
+            llm_config={
+                **base_mc.llm_config,
+                "openrouter/test-visible": {"provider": "openrouter", "visible": True},
+            },
+            manifest=base_mc.manifest,
+        )
+        monkeypatch.setattr(LLM, "get_model_config", classmethod(lambda cls: or_mc))
+
         mock_or = self._patch_probe_client(
             monkeypatch, response=httpx.Response(200, json={"data": {"limit": 10}})
         )
@@ -4991,7 +5123,10 @@ class TestBatch4Step4cDeploymentCredentials:
         key_specs.cache_clear()
         fake_db = _FakeEncryptedStore(
             revision=4,
-            rows={"GEMINI_API_KEY": "AIza-saved-embed-not-real-0004"},
+            rows={
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
+                "GEMINI_API_KEY": "AIza-saved-embed-not-real-0004",
+            },
         )
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
         _patch_local_admin(monkeypatch)
@@ -5088,6 +5223,7 @@ class TestBatch4Step4cDeploymentCredentials:
         import httpx
 
         self._patch_public_dns(monkeypatch)
+        self._enable_core_asr_storage(monkeypatch)
         monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
@@ -5096,7 +5232,10 @@ class TestBatch4Step4cDeploymentCredentials:
         key_specs.cache_clear()
         fake_db = _FakeEncryptedStore(
             revision=5,
-            rows={"OPENAI_API_KEY": "sk-saved-openai-whisper-fallback-0005"},
+            rows={
+                "DALTON_CAP_TRANSCRIPTION": "true",
+                "OPENAI_API_KEY": "sk-saved-openai-whisper-fallback-0005",
+            },
         )
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
         _patch_local_admin(monkeypatch)
@@ -5282,6 +5421,7 @@ class TestBatch4Step4cDeploymentCredentials:
         import httpx
 
         self._patch_public_dns(monkeypatch)
+        self._enable_core_asr_storage(monkeypatch)
         monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
@@ -5296,7 +5436,10 @@ class TestBatch4Step4cDeploymentCredentials:
         monkeypatch.setattr(
             setup_env,
             "_at_start",
-            {"OPENAI_API_KEY": "sk-prod-env-openai-0001"},
+            {
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
+                "OPENAI_API_KEY": "sk-prod-env-openai-0001",
+            },
         )
         fake_db = _FakeEncryptedStore(revision=1)
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
@@ -5328,6 +5471,8 @@ class TestBatch4Step4cDeploymentCredentials:
         saved_db = _FakeEncryptedStore(
             revision=7,
             rows={
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
+                "DALTON_CAP_TRANSCRIPTION": "true",
                 "DALTON_EMBEDDING_PROVIDER": "openai",
                 "DALTON_EMBEDDING_BASE_URL": "https://emb-a.example.com/v1",
                 "DALTON_EMBEDDING_API_KEY": "sk-saved-emb-0005",
@@ -5416,7 +5561,10 @@ class TestBatch4Step4cDeploymentCredentials:
         monkeypatch.setattr(
             setup_env,
             "_at_start",
-            {"OPENAI_API_KEY": "sk-proxy-only-not-for-openai-0008"},
+            {
+                "DALTON_CAP_TRANSCRIPTION": "true",
+                "OPENAI_API_KEY": "sk-proxy-only-not-for-openai-0008",
+            },
         )
         proxy_only_db = _FakeEncryptedStore(revision=8)
         monkeypatch.setattr(dc_store, "get_db_connection", proxy_only_db.make_get_db_connection())
@@ -5447,6 +5595,7 @@ class TestBatch4Step4cDeploymentCredentials:
         import httpx
 
         self._patch_public_dns(monkeypatch)
+        self._enable_core_asr_storage(monkeypatch)
         monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
@@ -5472,6 +5621,8 @@ class TestBatch4Step4cDeploymentCredentials:
         saved_db = _FakeEncryptedStore(
             revision=10,
             rows={
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
+                "DALTON_CAP_TRANSCRIPTION": "true",
                 "DALTON_EMBEDDING_PROVIDER": "openai",
                 "DALTON_EMBEDDING_BASE_URL": "https://emb-a.example.com/v1",
                 "DALTON_EMBEDDING_API_KEY": "sk-emb-a-0001",
@@ -5586,7 +5737,10 @@ class TestBatch4Step4cDeploymentCredentials:
         #     DALTON_EMBEDDING_BASE_URL without a dedicated DALTON_EMBEDDING_API_KEY -> 422.
         oai_only_db = _FakeEncryptedStore(
             revision=11,
-            rows={"OPENAI_API_KEY": "sk-oai-official-0011"},
+            rows={
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
+                "OPENAI_API_KEY": "sk-oai-official-0011",
+            },
         )
         monkeypatch.setattr(dc_store, "get_db_connection", oai_only_db.make_get_db_connection())
         r_emb_oai_fallback = client.put(
@@ -5612,6 +5766,7 @@ class TestBatch4Step4cDeploymentCredentials:
         emb_dual_db = _FakeEncryptedStore(
             revision=12,
             rows={
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
                 "DALTON_EMBEDDING_PROVIDER": "openai",
                 "DALTON_EMBEDDING_API_KEY": "sk-emb-for-proxy-a-0012",
             },
@@ -5668,7 +5823,10 @@ class TestBatch4Step4cDeploymentCredentials:
             "_at_start",
             {"GOOGLE_API_KEY": "AIza-google-only-alias-0013"},
         )
-        google_alias_db = _FakeEncryptedStore(revision=13)
+        google_alias_db = _FakeEncryptedStore(
+            revision=13,
+            rows={"DALTON_CAP_CONVERSATION_ARCHIVE": "true"},
+        )
         monkeypatch.setattr(dc_store, "get_db_connection", google_alias_db.make_get_db_connection())
 
         r_alias_gem = client.put(
@@ -5755,6 +5913,7 @@ class TestBatch4Step4cDeploymentCredentials:
         fake_db = _FakeEncryptedStore(
             revision=2,
             rows={
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
                 "OPENAI_API_KEY": "sk-oai-existing-0001",
             },
         )
@@ -5834,6 +5993,7 @@ class TestBatch4Step4cDeploymentCredentials:
         locked_db = _FakeEncryptedStore(
             revision=5,
             rows={
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
                 "DALTON_EMBEDDING_PROVIDER": "openai",
                 "DALTON_EMBEDDING_MODEL": "text-embedding-3-small",
                 "DALTON_EMBEDDING_DIMENSIONS": "1536",
@@ -5880,3 +6040,272 @@ class TestBatch4Step4cDeploymentCredentials:
         )
         assert r_dim_match.status_code == 200
         assert locked_db.rows["DALTON_EMBEDDING_API_KEY"] == "sk-emb-rotated-0009"
+
+
+class TestStep4cPrimeOwnerGating:
+    """Step 4c': owner declarations, single-request enable-and-fill, runtime pause, and dynamic LLM derivation."""
+
+    def test_single_request_enable_and_fill_and_owner_disabled_422(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.setenv("CHANNEL_GATEWAY_URL", "https://gw.example.com")
+        monkeypatch.setenv("DALTON_TRANSCRIPTION_TOKEN", "tr-token-0001")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://minio:9000")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "asr")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "minio")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_SECRET_ACCESS_KEY", "minio-secret")
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        key_specs.cache_clear()
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+        fake_db = _FakeEncryptedStore(revision=0)
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # 1. Core default hides embedding, whisper, and disabled channel sub-capabilities;
+        #    CHANNEL_GATEWAY_URL exposes channel gateway + channel switches (shared logic across profiles).
+        g0 = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g0.status_code == 200
+        by_name0 = {f["name"]: f for f in g0.json()["fields"]}
+        assert "DALTON_CAP_CONVERSATION_ARCHIVE" in by_name0
+        assert by_name0["DALTON_CAP_CONVERSATION_ARCHIVE"]["owner"] == {"kind": "platform"}
+        assert by_name0["DALTON_CAP_CONVERSATION_ARCHIVE"]["owner_enabled"] is True
+        assert "DALTON_EMBEDDING_API_KEY" not in by_name0
+        assert "DALTON_WHISPER_API_KEY" not in by_name0
+        assert "DALTON_CAP_CHANNEL_GATEWAY" in by_name0
+        assert by_name0["DALTON_CAP_CHANNEL_GATEWAY"]["owner"] == {
+            "kind": "platform",
+            "predicate": "channel_gateway_topology",
+        }
+        assert "DALTON_DISCORD_BOT_TOKEN" not in by_name0
+
+        # 2. Submitting fields whose owner remains disabled returns 422 owner_disabled.
+        r_disabled = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "DALTON_EMBEDDING_API_KEY": "sk-emb-blocked-0001",
+                    "DALTON_WHISPER_API_KEY": "wh-blocked-0001",
+                },
+            },
+        )
+        assert r_disabled.status_code == 422
+        assert {e["setting_name"]: e["reason"] for e in r_disabled.json()["errors"]} == {
+            "DALTON_EMBEDDING_API_KEY": "owner_disabled",
+            "DALTON_WHISPER_API_KEY": "owner_disabled",
+        }
+        assert "sk-emb-blocked-0001" not in r_disabled.text
+        assert "wh-blocked-0001" not in r_disabled.text
+
+        # 3. Single PUT request enables switches AND fills subordinate credentials atomically.
+        r_enable = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
+                    "DALTON_EMBEDDING_API_KEY": "sk-emb-enabled-0001",
+                    "DALTON_CAP_TRANSCRIPTION": "true",
+                    "DALTON_WHISPER_API_KEY": "wh-enabled-0001",
+                    "DALTON_CAP_CHANNEL_DISCORD": "true",
+                    "DALTON_DISCORD_BOT_TOKEN": "disc-token-not-real-0001",
+                },
+            },
+        )
+        assert r_enable.status_code == 200
+        assert r_enable.json()["revision"] == 1
+        assert fake_db.rows["DALTON_EMBEDDING_API_KEY"] == "sk-emb-enabled-0001"
+        assert fake_db.rows["DALTON_WHISPER_API_KEY"] == "wh-enabled-0001"
+        assert fake_db.rows["DALTON_DISCORD_BOT_TOKEN"] == "disc-token-not-real-0001"
+
+        # 4. GET now shows those subordinate fields with serialized CapabilityOwner metadata.
+        g1 = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g1.status_code == 200
+        by_name1 = {f["name"]: f for f in g1.json()["fields"]}
+        assert by_name1["DALTON_EMBEDDING_API_KEY"]["owner"] == {
+            "kind": "capability",
+            "capabilities": ["conversation_archive"],
+        }
+        assert by_name1["DALTON_EMBEDDING_API_KEY"]["owner_enabled"] is True
+        assert by_name1["DALTON_WHISPER_API_KEY"]["owner"] == {
+            "kind": "capability",
+            "capabilities": ["transcription"],
+            "predicate": "whisper_worker",
+        }
+        assert by_name1["DALTON_DISCORD_BOT_TOKEN"]["owner"] == {
+            "kind": "capability",
+            "capabilities": ["channel_discord"],
+        }
+
+    def test_disabling_capability_retains_db_row_pauses_runtime_export_and_keeps_redaction(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        key_specs.cache_clear()
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+        emb_secret = "sk-emb-retained-secret-0009"
+        fake_db = _FakeEncryptedStore(
+            revision=2,
+            rows={
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "true",
+                "DALTON_EMBEDDING_API_KEY": emb_secret,
+            },
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # While capability is ON: effective_values exports DALTON_EMBEDDING_API_KEY.
+        eff_on = setup_env.effective_values(fake_db.rows)
+        assert eff_on["DALTON_EMBEDDING_API_KEY"] == emb_secret
+
+        # Turn capability OFF: saved DB row is preserved, GET hides it, effective_values pauses export.
+        r_off = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 2,
+                "values": {"DALTON_CAP_CONVERSATION_ARCHIVE": "false"},
+            },
+        )
+        assert r_off.status_code == 200
+        assert fake_db.rows["DALTON_EMBEDDING_API_KEY"] == emb_secret
+
+        g_off = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_off.status_code == 200
+        assert "DALTON_EMBEDDING_API_KEY" not in {f["name"] for f in g_off.json()["fields"]}
+
+        eff_off = setup_env.effective_values(fake_db.rows)
+        assert eff_off["DALTON_EMBEDDING_API_KEY"] is None
+
+        # Redaction & server-only sandbox isolation still cover the secret even while paused.
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(3, fake_db.rows))
+        assert ("DALTON_EMBEDDING_API_KEY", emb_secret) in dc_snapshot.active_deployment_secret_values()
+        assert "DALTON_EMBEDDING_API_KEY" in dc_catalog.DEPLOYMENT_SECRET_ENV_NAMES
+        assert dalton_settings.is_server_only_credential_env_name("DALTON_EMBEDDING_API_KEY")
+
+        # Turn capability back ON: runtime export resumes from the preserved DB row.
+        r_on = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 3,
+                "values": {"DALTON_CAP_CONVERSATION_ARCHIVE": "true"},
+            },
+        )
+        assert r_on.status_code == 200
+        assert setup_env.effective_values(fake_db.rows)["DALTON_EMBEDDING_API_KEY"] == emb_secret
+
+    def test_dynamic_llm_derivation_disabled_providers_and_everflow_whisper_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        key_specs.cache_clear()
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+        ds_secret = "sk-deepseek-dynamic-0007"
+        fake_db = _FakeEncryptedStore(
+            revision=1,
+            rows={
+                "DALTON_DISABLED_PROVIDERS": "deepseek",
+                "DEEPSEEK_API_KEY": ds_secret,
+            },
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # 1. Disabled LLM provider is hidden from GET, paused in effective_values, and rejected with 422 owner_disabled.
+        g_dis = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_dis.status_code == 200
+        dis_names = {f["name"] for f in g_dis.json()["fields"]}
+        assert "DEEPSEEK_API_KEY" not in dis_names
+        assert "OPENROUTER_API_KEY" not in dis_names
+        assert setup_env.effective_values(fake_db.rows)["DEEPSEEK_API_KEY"] is None
+
+        r_dis_put = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"expected_revision": 1, "values": {"DEEPSEEK_API_KEY": "sk-ds-new-0002"}},
+        )
+        assert r_dis_put.status_code == 422
+        assert r_dis_put.json()["errors"] == [
+            {"setting_name": "DEEPSEEK_API_KEY", "reason": "owner_disabled"}
+        ]
+
+        # 2. Removing deepseek from DALTON_DISABLED_PROVIDERS and updating DEEPSEEK_API_KEY in one PUT succeeds.
+        r_re_enable = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 1,
+                "values": {
+                    "DALTON_DISABLED_PROVIDERS": None,
+                    "DEEPSEEK_API_KEY": "sk-ds-reenabled-0003",
+                },
+            },
+        )
+        assert r_re_enable.status_code == 200
+        assert fake_db.rows["DEEPSEEK_API_KEY"] == "sk-ds-reenabled-0003"
+        assert setup_env.effective_values(fake_db.rows)["DEEPSEEK_API_KEY"] == "sk-ds-reenabled-0003"
+
+        # 3. Shared owner logic across profiles: Everflow exposes Whisper when TRANSCRIPTION + whisper mode are enabled.
+        monkeypatch.setenv("DALTON_ASR_WORKER_MODE", "whisper")
+        monkeypatch.setenv("DALTON_TRANSCRIPTION_TOKEN", "tr-token-ef-0001")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://minio:9000")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "asr")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "minio")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_SECRET_ACCESS_KEY", "minio-secret")
+        r_ef_tr = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 2,
+                "values": {"DALTON_CAP_TRANSCRIPTION": "true"},
+            },
+        )
+        assert r_ef_tr.status_code == 200
+        g_ef_wh = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_ef_wh.status_code == 200
+        ef_wh_names = {f["name"] for f in g_ef_wh.json()["fields"]}
+        assert "DALTON_WHISPER_API_KEY" in ef_wh_names
+        assert "DALTON_WHISPER_MODEL" in ef_wh_names
+

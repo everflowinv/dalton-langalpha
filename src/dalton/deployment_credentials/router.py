@@ -29,6 +29,7 @@ from src.dalton.deployment_credentials.catalog import (
     PLUGIN_MARKETPLACE_URL_KEY,
     DaltonDeploymentFieldSpec,
     get_field_specs,
+    serialize_field_owner,
 )
 from src.dalton.deployment_credentials.probes import ProbeTarget, run_credential_probe
 from src.dalton.deployment_credentials.redirect_uri import google_redirect_uri_eligible
@@ -95,7 +96,13 @@ _REQUEST_MODEL_FIELDS: frozenset[str] = frozenset(
 def _sanitize_request_validation_error(exc: RequestValidationError) -> list[dict[str, str]]:
     """Convert Pydantic/FastAPI validation errors to enum reasons with allowlisted field names only."""
     allowed_names = (
-        {spec.name for spec in get_field_specs(profile=resolve_profile())}
+        {
+            spec.name
+            for spec in get_field_specs(
+                profile=resolve_profile(),
+                include_inactive_llm=True,
+            )
+        }
         | _REQUEST_MODEL_FIELDS
     )
     sanitized: list[dict[str, str]] = []
@@ -231,6 +238,7 @@ def _resolve_field_view(
     saved_rows: Mapping[str, str],
     updated_at_map: Mapping[str, datetime],
     profile: DeploymentProfile,
+    owner_enabled: bool = True,
 ) -> dict[str, Any]:
     """Build the redacted API view for one deployment setting field."""
     at_start = setup_env._snapshot()
@@ -266,6 +274,8 @@ def _resolve_field_view(
             "requires_restart": spec.requires_restart,
             "test_kind": spec.test_kind,
             "batch": spec.batch,
+            "owner": serialize_field_owner(spec.owner),
+            "owner_enabled": owner_enabled,
             "configured": pool.slot_count > 0,
             "source": pool.source,
             "readonly": pool.readonly,
@@ -343,6 +353,8 @@ def _resolve_field_view(
         "requires_restart": spec.requires_restart,
         "test_kind": spec.test_kind,
         "batch": spec.batch,
+        "owner": serialize_field_owner(spec.owner),
+        "owner_enabled": owner_enabled,
         "configured": configured,
         "source": source,
         "readonly": readonly,
@@ -382,8 +394,13 @@ async def get_deployment_settings_endpoint(
             saved_rows=saved_rows,
             updated_at_map=updated_at_map,
             profile=profile,
+            owner_enabled=True,
         )
-        for spec in get_field_specs(profile=profile)
+        for spec in get_field_specs(
+            profile=profile,
+            env_view=current_env,
+            only_enabled=True,
+        )
     ]
 
     public_url = get_dalton_public_app_url()
