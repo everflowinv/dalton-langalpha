@@ -2231,6 +2231,29 @@ def format_alert_line(
     return f"{ts} [{clean_level}] [{clean_source}] [{clean_code}] {clean_msg}"
 
 
+def expand_home_prefixed_env_value(raw: str) -> str:
+    """Expand leading ``${HOME}``, ``$HOME``, or ``~`` in an env value."""
+    home = os.environ.get("HOME") or str(Path.home())
+    if raw == "${HOME}":
+        return home
+    if raw.startswith("${HOME}/"):
+        return home + raw[len("${HOME}") :]
+    if raw == "$HOME":
+        return home
+    if raw.startswith("$HOME/"):
+        return home + raw[len("$HOME") :]
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return home + raw[1:]
+    return raw
+
+
+def expand_env_path(raw: str) -> Path:
+    """Expand leading ``${HOME}``, ``$HOME``, or ``~`` in a path string."""
+    return Path(expand_home_prefixed_env_value(raw.strip()))
+
+
 def _read_env_var_from_file(env_file: Path, key: str) -> str | None:
     if not env_file.is_file() or env_file.is_symlink():
         return None
@@ -2248,8 +2271,16 @@ def _read_env_var_from_file(env_file: Path, key: str) -> str | None:
         if k.strip() != key:
             continue
         cleaned, _ = _strip_quotes_and_comment(v)
-        return cleaned
+        return expand_home_prefixed_env_value(cleaned)
     return None
+
+
+def read_env_path_from_file(env_file: Path, key: str) -> Path | None:
+    """Read a path-valued env entry from ``env_file`` and expand leading ``${HOME}`` / ``$HOME`` / ``~``."""
+    raw = _read_env_var_from_file(env_file, key)
+    if not raw or not raw.strip():
+        return None
+    return expand_env_path(raw)
 
 
 def _looks_like_json_config_file(path: Path) -> bool:
@@ -2282,16 +2313,18 @@ def resolve_alerts_target(
         Path.home() / "Library" / "Logs" / "dalton-offsite-backup-alerts.log"
     )
     if backup_alerts_file and backup_alerts_file.strip():
-        return Path(os.path.expanduser(backup_alerts_file.strip())), None
+        return expand_env_path(backup_alerts_file), None
 
+    candidate: Path | None = None
     candidate_raw = (ops_alerts_file or "").strip()
-    if not candidate_raw and channel_gateway_env_file is not None:
-        candidate_raw = _read_env_var_from_file(
-            channel_gateway_env_file, "DALTON_OPS_ALERTS_FILE"
-        ) or ""
-
     if candidate_raw:
-        candidate = Path(os.path.expanduser(candidate_raw))
+        candidate = expand_env_path(candidate_raw)
+    elif channel_gateway_env_file is not None:
+        candidate = read_env_path_from_file(
+            channel_gateway_env_file, "DALTON_OPS_ALERTS_FILE"
+        )
+
+    if candidate is not None:
         if _looks_like_json_config_file(candidate):
             return (
                 fallback,
@@ -2848,8 +2881,8 @@ def _cmd_select_prune_names(args: argparse.Namespace) -> int:
 
 
 def _cmd_emit_alert(args: argparse.Namespace) -> int:
-    gw_env = Path(args.gateway_env_file) if args.gateway_env_file else None
-    default_file = Path(args.default_file) if args.default_file else None
+    gw_env = expand_env_path(args.gateway_env_file) if args.gateway_env_file else None
+    default_file = expand_env_path(args.default_file) if args.default_file else None
     target, warning = append_alert(
         level=args.level,
         source=args.source,

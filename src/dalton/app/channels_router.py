@@ -1025,6 +1025,39 @@ async def internal_topics_lookup_endpoint(
         return _handle_structured_http_error(exc)
 
 
+@channels_router.put(
+    "/internal/attachments/upload",
+    response_model=None,
+)
+async def internal_attachments_upload_endpoint(
+    request: Request,
+    x_user_id: ServiceUserId,
+    workspace_id: str = Query(..., min_length=1),
+    path: str = Query(..., min_length=1),
+    platform: str = Query(..., min_length=1),
+    filename: str | None = Query(default=None),
+    prior_bytes: int = Query(default=0, ge=0),
+) -> Any:
+    """Stream an inbound channel attachment into main object storage and the workspace sandbox."""
+    from src.dalton.channel_attachments import upload_channel_attachment_stream
+    from src.dalton.company_identity import reject_company_system_auth
+
+    try:
+        reject_company_system_auth(x_user_id)
+        require_channel_platform_capability(platform)
+        return await upload_channel_attachment_stream(
+            request=request,
+            x_user_id=x_user_id,
+            workspace_id=workspace_id,
+            path=path,
+            platform=platform,
+            filename=filename,
+            prior_bytes=prior_bytes,
+        )
+    except HTTPException as exc:
+        return _handle_structured_http_error(exc)
+
+
 @channels_router.get(
     "/internal/deliverables/download",
     dependencies=[Depends(require_channel_service_token)],

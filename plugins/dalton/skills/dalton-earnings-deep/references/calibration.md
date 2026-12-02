@@ -68,7 +68,7 @@
 - **本条只约束 `aggregate_status`（支柱合成状态），不约束 `stance`（方向）和 `conviction`（确信度）**：支柱状态与 `house_view`（本方观点）的方向、确信度属于两个层面；支柱走弱时，`stance` 与 `conviction` 按 `dalton-conventions` §1 的决策推导独立评估（价格可能已跌到赔率转好的位置），不得机械联动下调。
 - **合成对齐公式与 `aggregate_override`**：严格遵循 `.agents/skills/dalton-knowledge/SKILL.md` §3.1 的统一优先级与抵消规则，不另起口径。
 - **事件五词终判映射**：
-  - JSON（`knowledge-revision.json` 与 `verdict`）填 `NO_CHANGE`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`、`NEW_THESIS`；报告正文和推送正文只写中文（无变化、强化、削弱、证伪、新论点）。
+  - JSON（`knowledge-revision.json` 与 `verdict`）填 `NO_CHANGE`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`、`NEW_THESIS`；研究报告正文只写中文（无变化、强化、削弱、证伪、新论点）；发给 PM 的个人推送卡片正文统一按 `.agents/skills/dalton-conventions/SKILL.md` §8 对照表书写。
   - 凡判 `THESIS_BROKEN` 或核心支柱进入 `impaired` / `broken`，必须触发 PM 升级通知与 `pm_handoffs`。
 
 ### 4. 股价反应必须先分解再作旁证

@@ -980,13 +980,38 @@ async def test_dismiss_that_does_not_land(client, status_now, expected):
 
 @pytest.mark.asyncio
 async def test_dismiss_on_another_users_automation_writes_nothing(client):
-    with patch(HANDLER_DB) as db, patch(HANDLER_EXEC_DB) as execs:
+    # DALTON-HOOK(automations-ux): confirm another user's personal task stays 404 and skips company dismiss
+    from src.dalton.database import company_data_tasks as company_data_db
+    from src.dalton.services import company_task_read
+
+    owner_identity = create_autospec(
+        company_data_db.get_automation_owner_identity,
+        return_value={
+            "automation_id": AUTO_ID,
+            "user_id": "someone-else",
+            "scope": "personal",
+            "workspace_id": None,
+            "deleted_at": None,
+        },
+    )
+    company_dismiss = create_autospec(
+        company_task_read.dismiss_company_agent_execution
+    )
+    with (
+        patch(HANDLER_DB) as db,
+        patch(HANDLER_EXEC_DB) as execs,
+        patch.object(company_data_db, "get_automation_owner_identity", owner_identity),
+        patch.object(
+            company_task_read, "dismiss_company_agent_execution", company_dismiss
+        ),
+    ):
         db.get_automation = AsyncMock(return_value=None)
         execs.dismiss_execution = AsyncMock()
         resp = await client.post(DISMISS_URL)
 
     assert resp.status_code == 404
     execs.dismiss_execution.assert_not_awaited()
+    company_dismiss.assert_not_awaited()  # DALTON-HOOK(automations-ux): other users' tasks never fall through to the company branch
 
 
 # ---------------------------------------------------------------------------

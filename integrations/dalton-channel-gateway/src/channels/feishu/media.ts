@@ -15,8 +15,12 @@
 
 import path from "node:path";
 import type * as Lark from "@larksuiteoapi/node-sdk";
-import { readStreamWithLimit, SafeFetchError } from "../../shared/safe-fetch.js";
-import { MAX_ATTACHMENT_BYTES } from "../../types.js";
+import {
+  createBoundedByteStream,
+  readStreamWithLimit,
+  SafeFetchError,
+} from "../../shared/safe-fetch.js";
+import { CHANNEL_ATTACHMENT_LIMITS, MAX_ATTACHMENT_BYTES } from "../../types.js";
 import { ChannelDeliveryError } from "../adapter.js";
 import {
   classifyFeishuDeliveryError,
@@ -26,8 +30,12 @@ import {
   toFeishuMessageSendResult,
 } from "./send.js";
 
-export const FEISHU_MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
-export const FEISHU_MAX_FILE_UPLOAD_BYTES = MAX_ATTACHMENT_BYTES; // 20 MB
+export const FEISHU_MAX_INBOUND_BYTES =
+  CHANNEL_ATTACHMENT_LIMITS.feishu.inboundFileBytes; // 100 MB
+export const FEISHU_MAX_IMAGE_UPLOAD_BYTES =
+  CHANNEL_ATTACHMENT_LIMITS.feishu.outboundImageBytes; // 10 MB
+export const FEISHU_MAX_FILE_UPLOAD_BYTES =
+  CHANNEL_ATTACHMENT_LIMITS.feishu.outboundFileBytes; // 30 MB
 
 export type FeishuUploadFileType =
   | "opus"
@@ -230,6 +238,7 @@ async function readFeishuResourceResponseBuffer(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        { limitBytes: maxBytes },
       );
     }
     return { buffer: response };
@@ -239,6 +248,7 @@ async function readFeishuResourceResponseBuffer(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        { limitBytes: maxBytes },
       );
     }
     return { buffer: Buffer.from(response) };
@@ -268,6 +278,7 @@ async function readFeishuResourceResponseBuffer(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        { limitBytes: maxBytes },
       );
     }
     return { buffer: response.data, contentType, fileName };
@@ -277,6 +288,7 @@ async function readFeishuResourceResponseBuffer(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        { limitBytes: maxBytes },
       );
     }
     return { buffer: Buffer.from(response.data), contentType, fileName };
@@ -320,9 +332,261 @@ function isFeishuHttpStatus(err: unknown, status: number): boolean {
   );
 }
 
+function readHeaderContentLength(headers: unknown): number | undefined {
+  if (!isRecord(headers)) {
+    return undefined;
+  }
+  const entry = Object.entries(headers).find(
+    ([k]) => k.toLowerCase() === "content-length",
+  );
+  const raw =
+    typeof entry?.[1] === "string"
+      ? entry[1]
+      : typeof entry?.[1] === "number"
+        ? String(entry[1])
+        : Array.isArray(entry?.[1]) && entry[1].length > 0
+          ? String(entry[1][0])
+          : undefined;
+  if (!raw) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function destroyStreamBestEffort(stream: unknown): void {
+  if (!stream || typeof stream !== "object") {
+    return;
+  }
+  const web = stream as { cancel?: () => Promise<unknown> };
+  if (typeof web.cancel === "function") {
+    void web.cancel().catch(() => undefined);
+  }
+  const nodeStream = stream as { destroy?: () => void };
+  if (typeof nodeStream.destroy === "function") {
+    try {
+      nodeStream.destroy();
+    } catch {
+      // Ignore destroy errors
+    }
+  }
+}
+
+function extractFeishuResourceResponseStream(
+  response: unknown,
+  maxBytes: number,
+  signal?: AbortSignal,
+): {
+  buffer?: Buffer;
+  stream?: ReadableStream<Uint8Array>;
+  sizeBytes?: number;
+  contentType?: string;
+  fileName?: string;
+} {
+  const bufferMaxBytes = Math.min(maxBytes, MAX_ATTACHMENT_BYTES);
+  if (Buffer.isBuffer(response)) {
+    if (response.byteLength > bufferMaxBytes) {
+      throw new SafeFetchError(
+        "size_exceeded",
+        `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
+        { limitBytes: bufferMaxBytes },
+      );
+    }
+    return { buffer: response, sizeBytes: response.byteLength };
+  }
+  if (response instanceof ArrayBuffer) {
+    if (response.byteLength > bufferMaxBytes) {
+      throw new SafeFetchError(
+        "size_exceeded",
+        `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
+        { limitBytes: bufferMaxBytes },
+      );
+    }
+    const buf = Buffer.from(response);
+    return { buffer: buf, sizeBytes: buf.byteLength };
+  }
+  if (!isRecord(response)) {
+    throw new Error("Feishu messageResource.get returned unexpected response");
+  }
+
+  const headers = isRecord(response.headers) ? response.headers : undefined;
+  const contentTypeEntry = headers
+    ? Object.entries(headers).find(
+        ([k]) => k.toLowerCase() === "content-type",
+      )
+    : undefined;
+  const contentType =
+    typeof contentTypeEntry?.[1] === "string"
+      ? contentTypeEntry[1]
+      : typeof response.contentType === "string"
+        ? response.contentType
+        : undefined;
+  const fileName =
+    readHeaderFileName(headers) ??
+    (typeof response.fileName === "string" ? response.fileName : undefined);
+  const contentLength = readHeaderContentLength(headers);
+
+  if (Buffer.isBuffer(response.data)) {
+    if (response.data.byteLength > bufferMaxBytes) {
+      throw new SafeFetchError(
+        "size_exceeded",
+        `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
+        { limitBytes: bufferMaxBytes },
+      );
+    }
+    return {
+      buffer: response.data,
+      sizeBytes: response.data.byteLength,
+      contentType,
+      fileName,
+    };
+  }
+  if (response.data instanceof ArrayBuffer) {
+    if (response.data.byteLength > bufferMaxBytes) {
+      throw new SafeFetchError(
+        "size_exceeded",
+        `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
+        { limitBytes: bufferMaxBytes },
+      );
+    }
+    const buf = Buffer.from(response.data);
+    return { buffer: buf, sizeBytes: buf.byteLength, contentType, fileName };
+  }
+
+  let rawStream: AsyncIterable<unknown> | ReadableStream<Uint8Array> | undefined;
+  if (typeof response.getReadableStream === "function") {
+    rawStream = (
+      response.getReadableStream as () =>
+        | AsyncIterable<unknown>
+        | ReadableStream<Uint8Array>
+    )();
+  } else if (
+    typeof response.writeFile === "function" &&
+    isRecord(response.data) &&
+    Symbol.asyncIterator in response.data
+  ) {
+    rawStream = response.data as unknown as AsyncIterable<unknown>;
+  } else if (Symbol.asyncIterator in response) {
+    rawStream = response as unknown as AsyncIterable<unknown>;
+  }
+
+  if (rawStream) {
+    if (contentLength !== undefined && contentLength > maxBytes) {
+      destroyStreamBestEffort(rawStream);
+      throw new SafeFetchError(
+        "size_exceeded",
+        `Feishu attachment Content-Length (${contentLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        { limitBytes: maxBytes },
+      );
+    }
+    const bounded = createBoundedByteStream(rawStream, {
+      maxBytes,
+      contentLength,
+      signal,
+    });
+    return {
+      stream: bounded,
+      sizeBytes: contentLength,
+      contentType,
+      fileName,
+    };
+  }
+
+  throw new Error(
+    "Feishu messageResource.get response does not provide a readable buffer or stream",
+  );
+}
+
+async function fetchFeishuMessageResourceRaw(
+  client: Lark.Client,
+  params: {
+    messageId: string;
+    fileKey: string;
+    type: "image" | "file";
+  },
+): Promise<unknown> {
+  try {
+    return await client.im.messageResource.get({
+      path: {
+        message_id: params.messageId,
+        file_key: params.fileKey,
+      },
+      params: {
+        type: params.type,
+      },
+    });
+  } catch (err) {
+    if (params.type === "file" && isFeishuHttpStatus(err, 502)) {
+      try {
+        return await client.im.messageResource.get({
+          path: {
+            message_id: params.messageId,
+            file_key: params.fileKey,
+          },
+          params: {
+            type: "media" as unknown as "file",
+          },
+        });
+      } catch {
+        throw err;
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Streams an inbound Feishu message attachment (`image` or `file`) with a
+ * bounded byte stream (default 100 MB) without buffering the full payload in
+ * memory. Preserves the HTTP 502 fallback from `type: "file"` to `type: "media"`.
+ */
+export async function downloadMessageResourceStreamFeishu(
+  client: Lark.Client,
+  params: {
+    messageId: string;
+    fileKey: string;
+    type: "image" | "file";
+    maxBytes?: number;
+    originalFilename?: string;
+    originalMimeType?: string;
+    signal?: AbortSignal;
+  },
+): Promise<{
+  buffer?: Buffer;
+  stream?: ReadableStream<Uint8Array>;
+  sizeBytes?: number;
+  filename: string;
+  mimeType: string;
+}> {
+  const maxBytes = Math.min(
+    FEISHU_MAX_INBOUND_BYTES,
+    Math.max(1, params.maxBytes ?? FEISHU_MAX_INBOUND_BYTES),
+  );
+  const response = await fetchFeishuMessageResourceRaw(client, params);
+  const { buffer, stream, sizeBytes, contentType, fileName } =
+    extractFeishuResourceResponseStream(response, maxBytes, params.signal);
+
+  const defaultExt = params.type === "image" ? ".png" : ".bin";
+  const resolvedFilename = sanitizeFileNameForUpload(
+    fileName || params.originalFilename || `${params.fileKey}${defaultExt}`,
+  );
+  const resolvedMimeType =
+    contentType ||
+    params.originalMimeType ||
+    (params.type === "image" ? "image/png" : "application/octet-stream");
+
+  return {
+    ...(buffer ? { buffer } : {}),
+    ...(stream ? { stream } : {}),
+    ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+    filename: resolvedFilename,
+    mimeType: resolvedMimeType,
+  };
+}
+
 /**
  * Downloads an inbound Feishu message attachment (`image` or `file`) into an
- * in-memory `Buffer` while enforcing `maxBytes` (default 20 MB).
+ * in-memory `Buffer` while enforcing `maxBytes` (default 100 MB).
  * Retries once with `type: "media"` when `type: "file"` fails with HTTP 502
  * (`reply-delivery-result-iCCrdxE1.mjs:2673-2681`).
  */
@@ -342,41 +606,11 @@ export async function downloadMessageResourceFeishu(
   mimeType: string;
 }> {
   const maxBytes = Math.min(
-    FEISHU_MAX_FILE_UPLOAD_BYTES,
-    Math.max(1, params.maxBytes ?? FEISHU_MAX_FILE_UPLOAD_BYTES),
+    MAX_ATTACHMENT_BYTES,
+    Math.max(1, params.maxBytes ?? MAX_ATTACHMENT_BYTES),
   );
 
-  let response: unknown;
-  try {
-    response = await client.im.messageResource.get({
-      path: {
-        message_id: params.messageId,
-        file_key: params.fileKey,
-      },
-      params: {
-        type: params.type,
-      },
-    });
-  } catch (err) {
-    if (params.type === "file" && isFeishuHttpStatus(err, 502)) {
-      try {
-        response = await client.im.messageResource.get({
-          path: {
-            message_id: params.messageId,
-            file_key: params.fileKey,
-          },
-          params: {
-            type: "media" as unknown as "file",
-          },
-        });
-      } catch {
-        throw err;
-      }
-    } else {
-      throw err;
-    }
-  }
-
+  const response = await fetchFeishuMessageResourceRaw(client, params);
   const { buffer, contentType, fileName } =
     await readFeishuResourceResponseBuffer(response, maxBytes);
 
@@ -509,6 +743,7 @@ export async function sendMediaFeishu(
   params: {
     to: string;
     buffer: Buffer;
+    filePath?: string;
     fileName: string;
     mimeType?: string;
     replyToMessageId?: string | null;
@@ -518,7 +753,7 @@ export async function sendMediaFeishu(
 ): Promise<FeishuMessageSendResult> {
   if (params.buffer.byteLength > FEISHU_MAX_FILE_UPLOAD_BYTES) {
     throw new ChannelDeliveryError(
-      `Feishu outbound attachment "${params.fileName}" exceeds maximum 20 MB limit (${params.buffer.byteLength} bytes)`,
+      `Feishu outbound attachment "${params.fileName}" exceeds maximum ${Math.round(FEISHU_MAX_FILE_UPLOAD_BYTES / (1024 * 1024))} MB limit (${params.buffer.byteLength} bytes)`,
       { outcome: "failed", code: "not_allowed" },
     );
   }

@@ -107,8 +107,9 @@ export const skipRun = (automationId: string, executionId: string): Promise<ApiR
 
 /** Acknowledge a failed run, which takes its automation out of Needs
  *  attention until a newer run fails. */
-export const dismissRun = (automationId: string, executionId: string): Promise<ApiResponse<Automation>> =>
-  api.post(`/api/v1/automations/${automationId}/executions/${executionId}/dismiss`);
+// DALTON-HOOK(automations-ux): encode data:<job_key> ids and return AutomationRead for company tasks
+export const dismissRun = (automationId: string, executionId: string): Promise<ApiResponse<AutomationRead>> =>
+  api.post(automationItemPath(automationId, `/executions/${encodeURIComponent(executionId)}/dismiss`));
 
 /** The chats each linked app offers an automation, and where its bare entry
  *  lands now. An automation in no workspace asks with none. */

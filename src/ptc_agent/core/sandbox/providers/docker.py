@@ -1015,6 +1015,30 @@ def _read_source(source: bytes | str) -> bytes:
     return source
 
 
+# DALTON-HOOK(channel-attachment-streaming): avoid copying each chunk into BytesIO when building put_archive tar
+class _MemoryViewReader:
+    """Zero-copy read-only fileobj over bytes-like data for ``tarfile.addfile``."""
+
+    __slots__ = ("_view", "_pos")
+
+    def __init__(self, data: bytes) -> None:
+        self._view = memoryview(data)
+        self._pos = 0
+
+    def read(self, size: int = -1) -> memoryview:
+        end = (
+            len(self._view)
+            if size is None or size < 0
+            else min(len(self._view), self._pos + size)
+        )
+        chunk = self._view[self._pos : end]
+        self._pos = end
+        return chunk
+
+    def close(self) -> None:
+        self._view.release()
+
+
 def _upload_tar(entries: Sequence[tuple[bytes, str]], uid: int, gid: int) -> bytes:
     """A ``put_archive`` tar of ``(content, absolute path)`` stamped with now.
 
@@ -1032,7 +1056,12 @@ def _upload_tar(entries: Sequence[tuple[bytes, str]], uid: int, gid: int) -> byt
             info.mode = 0o644
             info.uid, info.gid = uid, gid
             info.mtime = now
-            tar.addfile(info, io.BytesIO(data))
+            # DALTON-HOOK(channel-attachment-streaming): stream directly from memoryview without BytesIO copy
+            reader = _MemoryViewReader(data)
+            try:
+                tar.addfile(info, reader)
+            finally:
+                reader.close()
     return buf.getvalue()
 
 

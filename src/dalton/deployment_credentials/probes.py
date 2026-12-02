@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -27,21 +28,40 @@ from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.catalog import (
     DALTON_DISCORD_APPLICATION_ID_KEY,
     DALTON_DISCORD_BOT_TOKEN_KEY,
+    DALTON_EMBED_MAX_CONCURRENCY_KEY,
+    DALTON_EMBEDDING_API_KEY,
+    DALTON_EMBEDDING_BASE_URL_KEY,
+    DALTON_EMBEDDING_DIMENSIONS_KEY,
+    DALTON_EMBEDDING_PROVIDER_KEY,
+    DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
+    DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
+    DALTON_WHISPER_ALLOW_NO_AUTH_KEY,
+    DALTON_WHISPER_API_BASE_URL_KEY,
+    DALTON_WHISPER_API_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
     FIRECRAWL_API_KEY,
+    GEMINI_API_KEY,
     GOOGLE_OAUTH_CLIENT_ID_KEY,
     GOOGLE_OAUTH_CLIENT_SECRET_KEY,
+    OPENAI_API_KEY,
     PLUGIN_MARKETPLACE_TOKEN_KEY,
     PLUGIN_MARKETPLACE_URL_KEY,
+    DaltonDeploymentFieldSpec,
+    PlatformOwner,
+    PluginOwner,
+    WebProviderOwner,
     get_credential_group_spec,
     get_field_specs,
     group_keys,
-    group_lock_keys,
+    is_field_owner_enabled,
+    is_owner_filter_active,
+    resolve_llm_probe_target,
 )
 from src.dalton.deployment_credentials.snapshot import (
     _validate_credential_value,
     marketplace_url_host,
+    resolve_credential_group_state,
     resolve_firecrawl_key_pool,
     validate_discord_application_id_value,
     validate_discord_bot_token_value,
@@ -50,7 +70,11 @@ from src.dalton.deployment_credentials.store import (
     _MAX_VALUE_LENGTH,
     DeploymentSettingConflictError,
     DeploymentSettingValidationError,
+    _build_merged_env_for_validation,
+    canonical_endpoint_for_compare,
+    is_official_openai_whisper_base_url,
     read_settings_snapshot,
+    validate_endpoint_base_url,
     validate_marketplace_url,
     validate_marketplace_url_and_token,
 )
@@ -79,21 +103,7 @@ PROBE_TIMEOUT_SECONDS = 8.0
 PROBE_TOTAL_TIMEOUT_SECONDS = 10.0
 _MARKETPLACE_PROBE_MAX_BYTES = 1024 * 1024
 
-ProbeTarget = Literal[
-    "google_oauth",
-    "feishu_app",
-    "fmp",
-    "tavily",
-    "serper",
-    "exa",
-    "bocha",
-    "parallel",
-    "firecrawl_keys",
-    "daytona",
-    "e2b",
-    "plugin_marketplace",
-    "discord_bot",
-]
+ProbeTarget = str
 ProbeVerdict = Literal[
     "valid",
     "invalid_credentials",
@@ -118,6 +128,12 @@ _VENDOR_KEY_PROBE_MAP: dict[str, str] = {
     "e2b": "E2B_API_KEY",
 }
 
+GEMINI_EMBED_API_BASE = "https://generativelanguage.googleapis.com"
+GEMINI_CUSTOM_EMBEDDING_BASE_URL_MESSAGE = (
+    "Custom DALTON_EMBEDDING_BASE_URL is not supported with the Gemini embedding provider; "
+    "switch DALTON_EMBEDDING_PROVIDER to 'openai' for OpenAI-compatible endpoints."
+)
+
 
 @dataclass(frozen=True)
 class ProbeResult:
@@ -128,43 +144,142 @@ class ProbeResult:
     credentials_valid: bool | None
     verdict: ProbeVerdict
     detail_code: str
+    message: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "ok": self.ok,
             "network_reachable": self.network_reachable,
             "credentials_valid": self.credentials_valid,
             "verdict": self.verdict,
             "detail_code": self.detail_code,
         }
+        if self.message is not None:
+            payload["message"] = self.message
+        return payload
 
 
-def create_probe_http_client() -> httpx.AsyncClient:
-    """Build the default outbound HTTP client for fixed official vendor probes."""
-    return httpx.AsyncClient(
-        timeout=PROBE_TIMEOUT_SECONDS,
-        follow_redirects=False,
+def create_probe_http_client(
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> httpx.AsyncClient:
+    """Build the default outbound HTTP client for probes (optionally pinned via ``transport``)."""
+    kwargs: dict[str, Any] = {
+        "timeout": PROBE_TIMEOUT_SECONDS,
+        "follow_redirects": False,
+    }
+    if transport is not None:
+        kwargs["transport"] = transport
+    return httpx.AsyncClient(**kwargs)
+
+
+async def _prepare_core_probe_transport(
+    url: str,
+    *,
+    target: str,
+) -> tuple[httpx.AsyncBaseTransport | None, ProbeResult | None]:
+    """Build connect-time pinned transport for Core probes via ``core_http_transport``.
+
+    Avoids pre-check DNS + unpinned reconnect TOCTOU:
+    - Performs only non-DNS URL/literal-host refusal before client creation.
+    - Returns a pinned ``core_http_transport`` that resolves DNS once at TCP connect
+      time, validates the resolved address class, and dials only the validated IP.
+    """
+    from src.dalton.llm.egress_policy import (
+        _is_literal_private_host,
+        canonicalize_endpoint,
+        get_saved_team_endpoints,
+        ip_policy_for_request_url,
+        is_core_llm_egress_enforced,
     )
+    from src.server.services.llm.egress import core_http_transport
+
+    if not is_core_llm_egress_enforced():
+        return None, None
+
+    parsed = canonicalize_endpoint(url)
+    if parsed is None:
+        logger.info(
+            "Deployment credential probe blocked target=%s host=%s",
+            target,
+            marketplace_url_host(url),
+        )
+        return None, ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="egress_blocked",
+        )
+
+    saved_team = await get_saved_team_endpoints()
+    policy = ip_policy_for_request_url(url, saved_team_endpoints=saved_team)
+    if policy == "public" and _is_literal_private_host(parsed[1]):
+        logger.info(
+            "Deployment credential probe blocked target=%s host=%s",
+            target,
+            marketplace_url_host(url),
+        )
+        return None, ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="egress_blocked",
+        )
+
+    return core_http_transport(saved_team_endpoints=saved_team), None
 
 
-def _assert_probe_target_allowed(
+def _resolve_probe_target_spec(
     target: ProbeTarget,
     profile: DeploymentProfile,
-) -> None:
-    """Enforce shared ``DEFAULT_MAX_BATCH`` and ``profile`` visibility gates on probes (§2.1, §3.1)."""
+) -> DaltonDeploymentFieldSpec:
+    """Enforce shared ``DEFAULT_MAX_BATCH`` and known-target allowlist on probes (§2.1, §3.1)."""
+    if (
+        dc_catalog.DEFAULT_MAX_BATCH < 4
+        and isinstance(target, str)
+        and target.endswith("_llm")
+    ):
+        raise DeploymentSettingValidationError(
+            [{"setting_name": "_unknown", "reason": "unknown_setting"}]
+        )
     group_spec = get_credential_group_spec(target)
     if group_spec is None or group_spec.batch > dc_catalog.DEFAULT_MAX_BATCH:
         raise DeploymentSettingValidationError(
             [{"setting_name": "_unknown", "reason": "unknown_setting"}]
         )
-    visible_targets = {
-        spec.test_kind
-        for spec in get_field_specs(profile=profile)
-        if spec.test_kind is not None
-    }
-    if target not in visible_targets:
+    for spec in get_field_specs(profile=profile, include_inactive_llm=True):
+        if spec.test_kind == target:
+            return spec
+    raise DeploymentSettingValidationError(
+        [{"setting_name": "_unknown", "reason": "unknown_setting"}]
+    )
+
+
+async def _assert_probe_owner_enabled(
+    target_spec: DaltonDeploymentFieldSpec,
+    profile: DeploymentProfile,
+) -> None:
+    """Verify ``target_spec.owner`` is currently enabled before probing (Batch 4+, §2.1)."""
+    if not is_owner_filter_active(target_spec):
+        return
+    owner = target_spec.owner
+    if (
+        (isinstance(owner, PlatformOwner) and owner.predicate is None)
+        or isinstance(owner, (PluginOwner, WebProviderOwner))
+    ):
+        env_view: Mapping[str, str] = os.environ
+    else:
+        at_start = setup_env._snapshot()
+        try:
+            _rev, saved_rows = await read_settings_snapshot()
+        except Exception:
+            saved_rows = {}
+        env_view = _build_merged_env_for_validation(saved_rows, at_start)
+    if not is_field_owner_enabled(owner, env_view, profile=profile):
         raise DeploymentSettingValidationError(
-            [{"setting_name": "_unknown", "reason": "unknown_setting"}]
+            [{"setting_name": target_spec.name, "reason": "owner_disabled"}]
         )
 
 
@@ -176,30 +291,39 @@ async def _resolve_existing_group_values(
 ) -> dict[str, str]:
     """Resolve current effective values for ``target`` using ``env > saved > unset`` precedence.
 
-    Enforces ``expected_revision`` against a single ``read_settings_snapshot()`` read
+    Delegates alias normalization and env-lock detection to ``resolve_credential_group_state``
+    and enforces ``expected_revision`` against a single ``read_settings_snapshot()`` read
     when saved rows are consulted.
     """
-    keys = group_keys(target)
-    lock_keys = group_lock_keys(target)
     at_start = setup_env._snapshot()
-    if any(setup_env.set_outside_app(k) for k in lock_keys):
-        return {
-            k: str(at_start[k]).strip()
-            for k in keys
-            if isinstance(at_start.get(k), str) and at_start[k].strip()
-        }
+    env_state = resolve_credential_group_state(
+        target,
+        at_start=at_start,
+        saved_rows={},
+        revision=0,
+        honor_batch_gate=False,
+    )
+    if env_state.source == "env":
+        return dict(env_state.raw_values)
 
     current_revision, saved_rows = await read_settings_snapshot()
     if expected_revision is not None and expected_revision != current_revision:
         raise DeploymentSettingConflictError(
             "revision_conflict", current_revision=current_revision
         )
-    if any(k in saved_rows for k in keys):
+    saved_state = resolve_credential_group_state(
+        target,
+        at_start=at_start,
+        saved_rows=saved_rows,
+        revision=current_revision,
+        honor_batch_gate=False,
+    )
+    if saved_state.source == "saved":
         if require_revision_on_saved and expected_revision is None:
             raise DeploymentSettingConflictError(
                 "revision_conflict", current_revision=current_revision
             )
-        return {k: saved_rows[k] for k in keys if k in saved_rows}
+        return dict(saved_state.raw_values)
 
     return {}
 
@@ -230,6 +354,25 @@ def _validate_draft_values(
         if raw is None:
             cleared_keys.add(key)
             continue
+        if key == DALTON_WHISPER_ALLOW_NO_AUTH_KEY:
+            if isinstance(raw, bool):
+                cleaned_draft[key] = "true" if raw else "false"
+                continue
+            if isinstance(raw, str):
+                cleaned_bool = raw.strip().lower()
+                if not cleaned_bool:
+                    cleared_keys.add(key)
+                    continue
+                if cleaned_bool in ("true", "false"):
+                    cleaned_draft[key] = cleaned_bool
+                    continue
+            return {}, set(), ProbeResult(
+                ok=False,
+                network_reachable=False,
+                credentials_valid=None,
+                verdict="format_invalid",
+                detail_code="invalid_format",
+            )
         if not isinstance(raw, str):
             return {}, set(), ProbeResult(
                 ok=False,
@@ -261,6 +404,60 @@ def _validate_draft_values(
                     detail_code=url_err or "invalid_marketplace_url",
                 )
             cleaned_draft[key] = validated_url
+            continue
+        if key == DALTON_EMBEDDING_PROVIDER_KEY:
+            from src.dalton.embeddings.config import SUPPORTED_EMBEDDING_PROVIDERS
+
+            lowered_prov = stripped.lower()
+            if lowered_prov not in SUPPORTED_EMBEDDING_PROVIDERS:
+                return {}, set(), ProbeResult(
+                    ok=False,
+                    network_reachable=False,
+                    credentials_valid=None,
+                    verdict="format_invalid",
+                    detail_code="invalid_embedding_provider",
+                )
+            cleaned_draft[key] = lowered_prov
+            continue
+        if key == DALTON_EMBEDDING_DIMENSIONS_KEY:
+            from src.dalton.embeddings.config import MAX_EMBEDDING_DIMENSIONS
+
+            if not stripped.isdigit() or not (1 <= int(stripped) <= MAX_EMBEDDING_DIMENSIONS):
+                return {}, set(), ProbeResult(
+                    ok=False,
+                    network_reachable=False,
+                    credentials_valid=None,
+                    verdict="format_invalid",
+                    detail_code="invalid_number_range",
+                )
+            cleaned_draft[key] = str(int(stripped))
+            continue
+        if key == DALTON_EMBED_MAX_CONCURRENCY_KEY:
+            from src.dalton.embeddings.client import MAX_DIRECT_CONCURRENCY_UPPER_BOUND
+
+            if not stripped.isdigit() or not (
+                1 <= int(stripped) <= MAX_DIRECT_CONCURRENCY_UPPER_BOUND
+            ):
+                return {}, set(), ProbeResult(
+                    ok=False,
+                    network_reachable=False,
+                    credentials_valid=None,
+                    verdict="format_invalid",
+                    detail_code="invalid_number_range",
+                )
+            cleaned_draft[key] = str(int(stripped))
+            continue
+        if key in (DALTON_EMBEDDING_TASK_TYPE_DOC_KEY, DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY):
+            cleaned_tt, tt_invalid = _validate_credential_value(stripped)
+            if tt_invalid or cleaned_tt is None:
+                return {}, set(), ProbeResult(
+                    ok=False,
+                    network_reachable=False,
+                    credentials_valid=None,
+                    verdict="format_invalid",
+                    detail_code="invalid_embedding_task_type",
+                )
+            cleaned_draft[key] = cleaned_tt.upper()
             continue
         if key == DALTON_DISCORD_BOT_TOKEN_KEY:
             cleaned_tok, tok_invalid = validate_discord_bot_token_value(raw)
@@ -1359,6 +1556,841 @@ async def _run_marketplace_probe(
     )
 
 
+def _response_mentions_bad_api_key(response: httpx.Response) -> bool:
+    """Bounded inspection for 400 responses that indicate an invalid API key (e.g. xAI / Gemini)."""
+    try:
+        snippet = (response.text or "")[:4096].lower()
+    except Exception:
+        return False
+    return any(
+        marker in snippet
+        for marker in ("api key", "api_key", "invalid_api_key", "authentication")
+    )
+
+
+def _classify_http_probe_response(
+    response: httpx.Response,
+    *,
+    verified_code: str,
+    invalid_code: str,
+    treat_400_key_error_as_invalid: bool = False,
+) -> ProbeResult:
+    status = response.status_code
+    if status < 300:
+        return ProbeResult(
+            ok=True,
+            network_reachable=True,
+            credentials_valid=True,
+            verdict="valid",
+            detail_code=verified_code,
+        )
+    if status in (401, 403):
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code=invalid_code,
+        )
+    if status == 400 and treat_400_key_error_as_invalid and _response_mentions_bad_api_key(response):
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code=invalid_code,
+        )
+    if status in (402, 429):
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="rate_limited",
+            detail_code="rate_limited",
+        )
+    if status >= 500:
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code=f"upstream_http_{status}",
+        )
+    return ProbeResult(
+        ok=False,
+        network_reachable=True,
+        credentials_valid=False,
+        verdict="invalid_credentials",
+        detail_code=f"http_{status}",
+    )
+
+
+async def probe_llm_provider(
+    target: ProbeTarget,
+    api_key: str,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> ProbeResult:
+    """Run one lightweight official model-list (or OpenRouter ``/key``) probe for an LLM API key (§3.2).
+
+    Always targets the official provider endpoint defined in the model manifest.
+    Never logs or echoes the API key or response body.
+    """
+    entry = resolve_llm_probe_target(target)
+    if entry is None:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="unsupported_probe",
+        )
+    provider_slug, _key_env = entry
+
+    cleaned_key, key_invalid = _validate_credential_value(api_key)
+    if key_invalid or not cleaned_key:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="invalid_format",
+        )
+
+    from src.server.services.llm.egress import EndpointRefused
+    from src.server.services.llm.provider_models.wire import build_list_request
+
+    mc = dc_catalog.get_in_memory_model_config()
+    info = dict((mc.flat_providers or {}).get(provider_slug) or {})
+    manifest_base = str(info.get("base_url") or "").strip() or None
+    if provider_slug == "openrouter":
+        or_base = (manifest_base or "https://openrouter.ai/api/v1").rstrip("/")
+        req_url = f"{or_base}/key"
+        headers: dict[str, str] = {
+            "Authorization": f"Bearer {cleaned_key}",
+            "Accept": "application/json",
+        }
+    else:
+        list_req = build_list_request(info, api_key=cleaned_key, base_url=manifest_base)
+        req_url = list_req.url
+        headers = {**list_req.headers, "Accept": "application/json"}
+
+    probe_transport, egress_err = await _prepare_core_probe_transport(req_url, target=target)
+    if egress_err is not None:
+        return egress_err
+
+    try:
+        async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
+            if http_client is not None:
+                response = await http_client.get(req_url, headers=headers)
+            elif probe_transport is not None:
+                async with create_probe_http_client(transport=probe_transport) as owned_client:
+                    response = await owned_client.get(req_url, headers=headers)
+            else:
+                async with create_probe_http_client() as owned_client:
+                    response = await owned_client.get(req_url, headers=headers)
+    except EndpointRefused:
+        logger.info(
+            "Deployment credential probe blocked target=%s host=%s",
+            target,
+            marketplace_url_host(req_url),
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="egress_blocked",
+        )
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        logger.info(
+            "Deployment credential probe failed target=%s error=%s",
+            target,
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_timeout",
+        )
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        logger.info(
+            "Deployment credential probe failed target=%s error=%s",
+            target,
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_error",
+        )
+
+    result = _classify_http_probe_response(
+        response,
+        verified_code="llm_verified",
+        invalid_code="llm_invalid_credentials",
+        treat_400_key_error_as_invalid=True,
+    )
+    logger.info(
+        "Deployment credential probe finished target=%s verdict=%s detail_code=%s",
+        target,
+        result.verdict,
+        result.detail_code,
+    )
+    return result
+
+
+async def _run_llm_provider_probe(
+    target: ProbeTarget,
+    cleaned_draft: Mapping[str, str],
+    cleared_keys: set[str],
+    *,
+    expected_revision: int | None,
+    http_client: httpx.AsyncClient | None,
+) -> ProbeResult:
+    llm_entry = resolve_llm_probe_target(target)
+    if llm_entry is None:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="unsupported_probe",
+        )
+    _provider_slug, key_env = llm_entry
+    if key_env in cleared_keys:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="incomplete_credential_group",
+        )
+
+    if key_env in cleaned_draft:
+        eff_key = cleaned_draft[key_env]
+    else:
+        existing = await _resolve_existing_group_values(
+            target,
+            expected_revision=expected_revision,
+            require_revision_on_saved=True,
+        )
+        eff_key = existing.get(key_env, "")
+
+    if not eff_key:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="incomplete_credential_group",
+        )
+
+    return await probe_llm_provider(
+        target,
+        eff_key,
+        http_client=http_client,
+    )
+
+
+async def probe_embedding(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> ProbeResult:
+    """Run one lightweight single-text embedding probe via ``resolve_embedding_config()`` (§3.2).
+
+    Sends keys in HTTP headers only, uses ``follow_redirects=False``, and never logs keys.
+    """
+    from src.dalton.embeddings.config import (
+        DEFAULT_OPENAI_BASE_URL,
+        EmbeddingConfigError,
+        resolve_embedding_api_key,
+        resolve_embedding_config,
+    )
+    from src.server.services.llm.egress import EndpointRefused
+
+    active_profile = resolve_profile() if profile is None else profile
+    eff_source_env = os.environ if environ is None else environ
+    try:
+        cfg = resolve_embedding_config(profile=active_profile, environ=environ)
+    except EmbeddingConfigError:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="invalid_embedding_config",
+        )
+
+    explicit_emb_base = str(eff_source_env.get(DALTON_EMBEDDING_BASE_URL_KEY) or "").strip()
+    if cfg.provider == "gemini" and explicit_emb_base:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="gemini_custom_embedding_base_url_unsupported",
+            message=GEMINI_CUSTOM_EMBEDDING_BASE_URL_MESSAGE,
+        )
+
+    api_key = resolve_embedding_api_key(cfg.provider, environ=environ)
+    cleaned_key, key_invalid = _validate_credential_value(api_key)
+    if key_invalid:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="invalid_format",
+        )
+    if not cleaned_key:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="incomplete_credential_group",
+        )
+
+    if cfg.provider == "openai":
+        raw_base = (cfg.base_url or DEFAULT_OPENAI_BASE_URL).strip()
+        validated_base, url_err = validate_endpoint_base_url(raw_base)
+        if url_err is not None or validated_base is None:
+            return ProbeResult(
+                ok=False,
+                network_reachable=False,
+                credentials_valid=None,
+                verdict="format_invalid",
+                detail_code=url_err or "invalid_base_url",
+            )
+        endpoint = f"{validated_base}/embeddings"
+        payload: dict[str, Any] = {"model": cfg.api_model_name, "input": ["ping"]}
+        if cfg.api_model_name.startswith("text-embedding-3"):
+            payload["dimensions"] = int(cfg.dimensions)
+        headers = {
+            "Authorization": f"Bearer {cleaned_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+    elif cfg.provider == "gemini":
+        model_slug = quote(cfg.api_model_name, safe="")
+        endpoint = f"{GEMINI_EMBED_API_BASE}/v1beta/models/{model_slug}:embedContent"
+        payload = {
+            "content": {"parts": [{"text": "ping"}]},
+            "taskType": cfg.task_type_query,
+        }
+        if cfg.dimensions != 3072:
+            payload["outputDimensionality"] = int(cfg.dimensions)
+        headers = {
+            "x-goog-api-key": cleaned_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+    else:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="invalid_embedding_provider",
+        )
+
+    probe_transport, egress_err = await _prepare_core_probe_transport(
+        endpoint, target="embedding"
+    )
+    if egress_err is not None:
+        return egress_err
+
+    try:
+        async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
+            if http_client is not None:
+                response = await http_client.post(endpoint, json=payload, headers=headers)
+            elif probe_transport is not None:
+                async with create_probe_http_client(transport=probe_transport) as owned_client:
+                    response = await owned_client.post(endpoint, json=payload, headers=headers)
+            else:
+                async with create_probe_http_client() as owned_client:
+                    response = await owned_client.post(endpoint, json=payload, headers=headers)
+    except EndpointRefused:
+        logger.info(
+            "Deployment credential probe blocked target=embedding host=%s",
+            marketplace_url_host(endpoint),
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="egress_blocked",
+        )
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        logger.info(
+            "Deployment credential probe failed target=embedding error=%s",
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_timeout",
+        )
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        logger.info(
+            "Deployment credential probe failed target=embedding error=%s",
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_error",
+        )
+
+    if response.status_code < 300:
+        vec: list[Any] | None = None
+        try:
+            parsed = response.json()
+            if isinstance(parsed, Mapping):
+                if cfg.provider == "openai":
+                    data = parsed.get("data")
+                    if isinstance(data, list) and data and isinstance(data[0], Mapping):
+                        raw_vec = data[0].get("embedding")
+                        if isinstance(raw_vec, list):
+                            vec = raw_vec
+                else:
+                    emb = parsed.get("embedding")
+                    if isinstance(emb, Mapping) and isinstance(emb.get("values"), list):
+                        vec = emb["values"]
+        except ValueError:
+            vec = None
+
+        if vec is None:
+            result = ProbeResult(
+                ok=False,
+                network_reachable=True,
+                credentials_valid=False,
+                verdict="invalid_credentials",
+                detail_code="embedding_invalid_response",
+            )
+        elif len(vec) != cfg.dimensions:
+            result = ProbeResult(
+                ok=False,
+                network_reachable=True,
+                credentials_valid=True,
+                verdict="format_invalid",
+                detail_code="embedding_dimension_mismatch",
+            )
+        else:
+            result = ProbeResult(
+                ok=True,
+                network_reachable=True,
+                credentials_valid=True,
+                verdict="valid",
+                detail_code="embedding_verified",
+            )
+    else:
+        result = _classify_http_probe_response(
+            response,
+            verified_code="embedding_verified",
+            invalid_code="embedding_invalid_credentials",
+            treat_400_key_error_as_invalid=True,
+        )
+
+    logger.info(
+        "Deployment credential probe finished target=embedding verdict=%s detail_code=%s",
+        result.verdict,
+        result.detail_code,
+    )
+    return result
+
+
+async def _collect_single_snapshot_env(
+    groups: tuple[str, ...],
+    cleaned_draft: Mapping[str, str],
+    cleared_keys: set[str],
+    *,
+    expected_revision: int | None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build single-revision ``(existing_env, eff_env)`` across ``groups`` (``env > saved > unset``)."""
+    at_start = setup_env._snapshot()
+    current_revision, saved_rows = await read_settings_snapshot()
+    if expected_revision is not None and expected_revision != current_revision:
+        raise DeploymentSettingConflictError(
+            "revision_conflict", current_revision=current_revision
+        )
+
+    existing_env: dict[str, str] = {}
+    used_saved = False
+    for grp in groups:
+        state = resolve_credential_group_state(
+            grp,
+            at_start=at_start,
+            saved_rows=saved_rows,
+            revision=current_revision,
+            honor_batch_gate=False,
+        )
+        if state.source == "env":
+            existing_env.update(state.raw_values)
+        elif state.source == "saved":
+            for k, val in state.raw_values.items():
+                existing_env[k] = val
+                if k not in cleaned_draft and k not in cleared_keys:
+                    used_saved = True
+
+    if used_saved and expected_revision is None:
+        raise DeploymentSettingConflictError(
+            "revision_conflict", current_revision=current_revision
+        )
+
+    eff_env = dict(existing_env)
+    for k in cleared_keys:
+        eff_env.pop(k, None)
+    eff_env.update(cleaned_draft)
+    return existing_env, eff_env
+
+
+async def _run_embedding_probe(
+    cleaned_draft: Mapping[str, str],
+    cleared_keys: set[str],
+    *,
+    profile: DeploymentProfile,
+    expected_revision: int | None,
+    http_client: httpx.AsyncClient | None,
+) -> ProbeResult:
+    from src.dalton.embeddings.config import (
+        EmbeddingConfigError,
+        resolve_embedding_base_url,
+        resolve_embedding_config,
+    )
+
+    groups: list[str] = ["embedding"]
+    if DALTON_EMBEDDING_API_KEY not in cleaned_draft:
+        groups.append("openai_llm")
+        groups.append("gemini_llm")
+    existing_env, eff_env = await _collect_single_snapshot_env(
+        tuple(groups),
+        cleaned_draft,
+        cleared_keys,
+        expected_revision=expected_revision,
+    )
+
+    # Carry A-class .env endpoint overrides (DALTON_EMBEDDING_BASE_URL, OPENAI_BASE_URL)
+    # into both existing_env and eff_env so resolve_embedding_config / resolve_embedding_base_url
+    # follow actual runtime request precedence (DALTON_EMBEDDING_BASE_URL > OPENAI_BASE_URL >
+    # default; OPENAI_API_BASE is never read by embedding runtime requests).
+    at_start = setup_env._snapshot()
+    for env_url_key in (DALTON_EMBEDDING_BASE_URL_KEY, "OPENAI_BASE_URL"):
+        env_url_val = str(
+            at_start.get(env_url_key) or os.environ.get(env_url_key) or ""
+        ).strip()
+        if env_url_val:
+            existing_env.setdefault(env_url_key, env_url_val)
+            eff_env.setdefault(env_url_key, env_url_val)
+
+    # Enforce Gemini + custom embedding base URL refusal and endpoint-key binding
+    # before making any outbound call so saved/env keys can never be sent to a new URL.
+    try:
+        eff_cfg = resolve_embedding_config(profile=profile, environ=eff_env)
+    except EmbeddingConfigError:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="invalid_embedding_config",
+        )
+
+    explicit_emb_base = str(eff_env.get(DALTON_EMBEDDING_BASE_URL_KEY) or "").strip()
+    if eff_cfg.provider == "gemini" and explicit_emb_base:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="gemini_custom_embedding_base_url_unsupported",
+            message=GEMINI_CUSTOM_EMBEDDING_BASE_URL_MESSAGE,
+        )
+
+    if DALTON_EMBEDDING_API_KEY not in cleaned_draft:
+        target_endpoint = (
+            GEMINI_EMBED_API_BASE
+            if eff_cfg.provider == "gemini"
+            else resolve_embedding_base_url("openai", environ=eff_env)
+        )
+        key_origin_endpoint: str | None = None
+        if str(eff_env.get(DALTON_EMBEDDING_API_KEY) or "").strip():
+            try:
+                existing_cfg = resolve_embedding_config(profile=profile, environ=existing_env)
+                key_origin_endpoint = (
+                    GEMINI_EMBED_API_BASE
+                    if existing_cfg.provider == "gemini"
+                    else resolve_embedding_base_url("openai", environ=existing_env)
+                )
+            except EmbeddingConfigError:
+                key_origin_endpoint = resolve_embedding_base_url("openai", environ=existing_env)
+        elif eff_cfg.provider == "openai" and str(eff_env.get(OPENAI_API_KEY) or "").strip():
+            key_origin_endpoint = resolve_embedding_base_url(
+                "openai",
+                environ=existing_env,
+                include_embedding_override=False,
+            )
+        elif eff_cfg.provider == "gemini" and str(eff_env.get(GEMINI_API_KEY) or "").strip():
+            key_origin_endpoint = GEMINI_EMBED_API_BASE
+
+        if key_origin_endpoint is not None and canonical_endpoint_for_compare(
+            target_endpoint
+        ) != canonical_endpoint_for_compare(key_origin_endpoint):
+            return ProbeResult(
+                ok=False,
+                network_reachable=False,
+                credentials_valid=None,
+                verdict="format_invalid",
+                detail_code="api_key_required_on_endpoint_change",
+            )
+
+    return await probe_embedding(
+        profile=profile,
+        environ=eff_env,
+        http_client=http_client,
+    )
+
+
+async def probe_whisper_asr(
+    *,
+    api_base_url: str | None = None,
+    api_key: str | None = None,
+    allow_no_auth: bool = False,
+    openai_api_key: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> ProbeResult:
+    """Run one lightweight ``GET {base}/models`` probe for Core Whisper ASR (§3.2, §5.4.1, §7 #4).
+
+    - When ``allow_no_auth`` is True: requires explicit ``api_base_url`` and omits ``Authorization``.
+    - Falls back to ``openai_api_key`` ONLY when effective host is official ``https://api.openai.com``.
+    - Validates custom endpoints with ``egress_policy`` and never logs keys or full URLs.
+    """
+    from src.dalton.transcription_service.whisper_worker import DEFAULT_WHISPER_API_BASE_URL
+
+    raw_base = str(api_base_url or "").strip()
+    if allow_no_auth:
+        if not raw_base:
+            return ProbeResult(
+                ok=False,
+                network_reachable=False,
+                credentials_valid=None,
+                verdict="format_invalid",
+                detail_code="whisper_base_url_required_for_no_auth",
+            )
+        eff_base_raw = raw_base
+        eff_key = ""
+    else:
+        eff_base_raw = raw_base or DEFAULT_WHISPER_API_BASE_URL
+        cleaned_explicit, explicit_invalid = _validate_credential_value(api_key)
+        if explicit_invalid:
+            return ProbeResult(
+                ok=False,
+                network_reachable=False,
+                credentials_valid=None,
+                verdict="format_invalid",
+                detail_code="invalid_format",
+            )
+        if is_official_openai_whisper_base_url(eff_base_raw):
+            cleaned_fallback, _ = _validate_credential_value(openai_api_key)
+            eff_key = cleaned_explicit or cleaned_fallback or ""
+            if not eff_key:
+                return ProbeResult(
+                    ok=False,
+                    network_reachable=False,
+                    credentials_valid=None,
+                    verdict="format_invalid",
+                    detail_code="incomplete_credential_group",
+                )
+        else:
+            eff_key = cleaned_explicit or ""
+            if not eff_key:
+                return ProbeResult(
+                    ok=False,
+                    network_reachable=False,
+                    credentials_valid=None,
+                    verdict="format_invalid",
+                    detail_code="whisper_api_key_required_for_custom_endpoint",
+                )
+
+    validated_base, url_err = validate_endpoint_base_url(eff_base_raw)
+    if url_err is not None or validated_base is None:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code=url_err or "invalid_base_url",
+        )
+
+    endpoint = f"{validated_base}/models"
+    host_label = marketplace_url_host(endpoint)
+
+    from src.server.services.llm.egress import EndpointRefused
+
+    probe_transport, egress_err = await _prepare_core_probe_transport(
+        endpoint, target="whisper_asr"
+    )
+    if egress_err is not None:
+        return egress_err
+
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if not allow_no_auth and eff_key:
+        headers["Authorization"] = f"Bearer {eff_key}"
+
+    try:
+        async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
+            if http_client is not None:
+                response = await http_client.get(endpoint, headers=headers)
+            elif probe_transport is not None:
+                async with create_probe_http_client(transport=probe_transport) as owned_client:
+                    response = await owned_client.get(endpoint, headers=headers)
+            else:
+                async with create_probe_http_client() as owned_client:
+                    response = await owned_client.get(endpoint, headers=headers)
+    except EndpointRefused:
+        logger.info(
+            "Deployment credential probe blocked target=whisper_asr host=%s",
+            host_label,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="egress_blocked",
+        )
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        logger.info(
+            "Deployment credential probe failed target=whisper_asr host=%s error=%s",
+            host_label,
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_timeout",
+        )
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        logger.info(
+            "Deployment credential probe failed target=whisper_asr host=%s error=%s",
+            host_label,
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_error",
+        )
+
+    result = _classify_http_probe_response(
+        response,
+        verified_code="whisper_verified",
+        invalid_code="whisper_invalid_credentials",
+    )
+    logger.info(
+        "Deployment credential probe finished target=whisper_asr host=%s verdict=%s detail_code=%s",
+        host_label,
+        result.verdict,
+        result.detail_code,
+    )
+    return result
+
+
+async def _run_whisper_asr_probe(
+    cleaned_draft: Mapping[str, str],
+    cleared_keys: set[str],
+    *,
+    expected_revision: int | None,
+    http_client: httpx.AsyncClient | None,
+) -> ProbeResult:
+    from src.dalton.transcription_service.whisper_worker import DEFAULT_WHISPER_API_BASE_URL
+
+    # DALTON_WHISPER_API_BASE_URL is an A-class .env variable (never accepted from probe draft).
+    at_start = setup_env._snapshot()
+    env_whisper_base = str(
+        at_start.get(DALTON_WHISPER_API_BASE_URL_KEY)
+        or os.environ.get(DALTON_WHISPER_API_BASE_URL_KEY)
+        or ""
+    ).strip()
+
+    # Fast path when the draft explicitly specifies allow_no_auth=true (zero DB reads needed).
+    if cleaned_draft.get(DALTON_WHISPER_ALLOW_NO_AUTH_KEY) == "true":
+        return await probe_whisper_asr(
+            api_base_url=env_whisper_base or None,
+            api_key=None,
+            allow_no_auth=True,
+            openai_api_key=None,
+            http_client=http_client,
+        )
+
+    groups: tuple[str, ...] = (
+        ("whisper_asr",)
+        if DALTON_WHISPER_API_KEY in cleaned_draft
+        else ("whisper_asr", "openai_llm")
+    )
+    _existing_env, eff_env = await _collect_single_snapshot_env(
+        groups,
+        cleaned_draft,
+        cleared_keys,
+        expected_revision=expected_revision,
+    )
+    eff_base = env_whisper_base
+    eff_key = eff_env.get(DALTON_WHISPER_API_KEY, "")
+    eff_no_auth = eff_env.get(DALTON_WHISPER_ALLOW_NO_AUTH_KEY, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    eff_openai_key = eff_env.get(OPENAI_API_KEY, "")
+
+    if not eff_no_auth and DALTON_WHISPER_API_KEY not in cleaned_draft and not eff_key:
+        target_base = eff_base or DEFAULT_WHISPER_API_BASE_URL
+        if eff_openai_key and is_official_openai_whisper_base_url(target_base):
+            env_openai_base = str(
+                at_start.get("OPENAI_API_BASE")
+                or os.environ.get("OPENAI_API_BASE")
+                or at_start.get("OPENAI_BASE_URL")
+                or os.environ.get("OPENAI_BASE_URL")
+                or ""
+            ).strip()
+            origin_base = env_openai_base or DEFAULT_WHISPER_API_BASE_URL
+            if canonical_endpoint_for_compare(target_base) != canonical_endpoint_for_compare(
+                origin_base
+            ):
+                return ProbeResult(
+                    ok=False,
+                    network_reachable=False,
+                    credentials_valid=None,
+                    verdict="format_invalid",
+                    detail_code="api_key_required_on_endpoint_change",
+                )
+
+    return await probe_whisper_asr(
+        api_base_url=eff_base or None,
+        api_key=eff_key or None,
+        allow_no_auth=eff_no_auth,
+        openai_api_key=eff_openai_key or None,
+        http_client=http_client,
+    )
+
+
 async def run_credential_probe(
     target: ProbeTarget,
     draft_values: Mapping[str, Any] | None = None,
@@ -1376,7 +2408,7 @@ async def run_credential_probe(
     (``PROBE_TOTAL_TIMEOUT_SECONDS``).
     """
     active_profile = resolve_profile() if profile is None else profile
-    _assert_probe_target_allowed(target, active_profile)
+    target_spec = _resolve_probe_target_spec(target, active_profile)
 
     cleaned_draft, cleared_keys, format_error = _validate_draft_values(
         target, draft_values or {}
@@ -1390,6 +2422,8 @@ async def run_credential_probe(
 
     try:
         async with asyncio.timeout(PROBE_TOTAL_TIMEOUT_SECONDS):
+            await _assert_probe_owner_enabled(target_spec, active_profile)
+
             if target == "firecrawl_keys":
                 return await _run_firecrawl_probe(
                     cleaned_draft,
@@ -1410,6 +2444,32 @@ async def run_credential_probe(
 
             if target == "discord_bot":
                 return await _run_discord_bot_probe(
+                    cleaned_draft,
+                    cleared_keys,
+                    expected_revision=expected_revision,
+                    http_client=http_client,
+                )
+
+            if resolve_llm_probe_target(target) is not None:
+                return await _run_llm_provider_probe(
+                    target,
+                    cleaned_draft,
+                    cleared_keys,
+                    expected_revision=expected_revision,
+                    http_client=http_client,
+                )
+
+            if target == "embedding":
+                return await _run_embedding_probe(
+                    cleaned_draft,
+                    cleared_keys,
+                    profile=active_profile,
+                    expected_revision=expected_revision,
+                    http_client=http_client,
+                )
+
+            if target == "whisper_asr":
+                return await _run_whisper_asr_probe(
                     cleaned_draft,
                     cleared_keys,
                     expected_revision=expected_revision,
@@ -1502,6 +2562,7 @@ async def run_credential_probe(
 __all__ = [
     "DISCORD_OAUTH_APPLICATION_ME_ENDPOINT",
     "FEISHU_TENANT_TOKEN_ENDPOINT",
+    "GEMINI_EMBED_API_BASE",
     "GOOGLE_PROBE_INVALID_CODE",
     "GOOGLE_TOKEN_ENDPOINT",
     "PROBE_TIMEOUT_SECONDS",
@@ -1511,9 +2572,12 @@ __all__ = [
     "ProbeVerdict",
     "create_probe_http_client",
     "probe_discord_bot",
+    "probe_embedding",
     "probe_feishu_app",
     "probe_google_oauth",
+    "probe_llm_provider",
     "probe_plugin_marketplace",
     "probe_vendor_key",
+    "probe_whisper_asr",
     "run_credential_probe",
 ]

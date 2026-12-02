@@ -242,6 +242,66 @@ def publish_receipt_path(model_path: str | Path) -> Path:
     return mp.with_name(f".{mp.stem}.publish-receipt.json")
 
 
+def _filter_existing_temp_files(
+    ws_root: Path,
+    raw_temps: list[Any] | tuple[Any, ...] | None,
+) -> list[str]:
+    """Return deduplicated ``temp_files`` entries that still exist on disk (without following symlinks)."""
+    if not raw_temps:
+        return []
+    kept: list[str] = []
+    seen: set[str] = set()
+    for raw_t in raw_temps:
+        raw_p = raw_t.get("path") if isinstance(raw_t, dict) else raw_t
+        if not isinstance(raw_p, str):
+            continue
+        p_str = raw_p.strip()
+        if not p_str or "\x00" in p_str or p_str in seen:
+            continue
+        cand_raw = Path(p_str)
+        if ".." in cand_raw.parts:
+            continue
+        orig_path = cand_raw if cand_raw.is_absolute() else (ws_root / cand_raw)
+        if os.path.lexists(orig_path):
+            seen.add(p_str)
+            kept.append(p_str)
+    return kept
+
+
+def _prune_receipt_temp_files_on_disk(
+    rcpt: Path,
+    ws_root: Path,
+) -> list[str]:
+    """Rewrite publish receipt ``temp_files`` atomically so it lists ONLY files still on disk."""
+    try:
+        rcpt_st = os.lstat(rcpt)
+    except OSError:
+        return []
+    if stat.S_ISLNK(rcpt_st.st_mode) or not stat.S_ISREG(rcpt_st.st_mode):
+        return []
+    try:
+        rdoc = json.loads(rcpt.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(rdoc, dict):
+        return []
+    raw_temps = rdoc.get("temp_files")
+    if not isinstance(raw_temps, list):
+        return []
+    remaining = _filter_existing_temp_files(ws_root, raw_temps)
+    if remaining == raw_temps and remaining:
+        return remaining
+    updated = dict(rdoc)
+    if remaining:
+        updated["temp_files"] = remaining
+    else:
+        updated.pop("temp_files", None)
+    tmp = rcpt.with_name(f".{rcpt.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.prune.tmp")
+    tmp.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, rcpt)
+    return remaining
+
+
 def _write_publish_receipt(
     *,
     model_path: Path,
@@ -298,8 +358,9 @@ def _write_publish_receipt(
         for t in temp_files:
             if str(t).strip():
                 merged_temps.append(str(t).strip())
-    if merged_temps:
-        doc["temp_files"] = list(dict.fromkeys(merged_temps))
+    existing_temps = _filter_existing_temp_files(ws_root, merged_temps)
+    if existing_temps:
+        doc["temp_files"] = existing_temps
     tmp = rcpt.with_name(f".{rcpt.name}.{edit_uid}.tmp")
     tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, rcpt)
@@ -1515,6 +1576,62 @@ def apply_edit_plan(
     progress_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute P0 controlled edit plan and return structured result with ``coord_map``."""
+    cleanup_state: dict[str, Any] = {"auto_donor": None, "editing_tmp": None, "published_receipt": False}
+    try:
+        return _apply_edit_plan_core(
+            baseline_path=baseline_path,
+            ticker=ticker,
+            plan=plan,
+            output_path=output_path,
+            workspace_dir=workspace_dir,
+            fingerprint=fingerprint,
+            coord_map_out=coord_map_out,
+            donor_out=donor_out,
+            spec_out=spec_out,
+            expected_baseline_sha256=expected_baseline_sha256,
+            skip_recalc=skip_recalc,
+            recalc_timeout=recalc_timeout,
+            recalc_mod_override=recalc_mod_override,
+            mode=mode,
+            in_place=in_place,
+            prior_coord_map=prior_coord_map,
+            run_id=run_id,
+            progress_path=progress_path,
+            _cleanup_state=cleanup_state,
+        )
+    except BaseException:
+        ed_tmp = cleanup_state.get("editing_tmp")
+        if isinstance(ed_tmp, Path):
+            ed_tmp.unlink(missing_ok=True)
+        auto_donor = cleanup_state.get("auto_donor")
+        if isinstance(auto_donor, Path) and not cleanup_state.get("published_receipt"):
+            auto_donor.unlink(missing_ok=True)
+        raise
+
+
+def _apply_edit_plan_core(
+    *,
+    baseline_path: str | Path,
+    ticker: str,
+    plan: dict[str, Any],
+    output_path: str | Path | None = None,
+    workspace_dir: str | Path | None = None,
+    fingerprint: dict[str, Any] | None = None,
+    coord_map_out: str | Path | None = None,
+    donor_out: str | Path | None = None,
+    spec_out: str | Path | None = None,
+    expected_baseline_sha256: str | None = None,
+    skip_recalc: bool = False,
+    recalc_timeout: int = 120,
+    recalc_mod_override: Any | None = None,
+    mode: str = "auto",
+    in_place: bool = False,
+    prior_coord_map: dict[str, Any] | None = None,
+    run_id: str | None = None,
+    progress_path: str | Path | None = None,
+    _cleanup_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Core implementation of ``apply_edit_plan``."""
     base_raw = Path(baseline_path).expanduser()
     if in_place and base_raw.is_symlink():
         raise ValueError(f"Refusing --in-place edit on symlink baseline workbook: {base_raw}")
@@ -1637,6 +1754,8 @@ def apply_edit_plan(
     )
     donor_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(base, donor_path)
+    if _cleanup_state is not None and not donor_out:
+        _cleanup_state["auto_donor"] = donor_path
 
     # Step 1: Structural ops via insert.py --preserve-calcpr (preserves all OOXML <v> caches!)
     if ops:
@@ -1728,6 +1847,8 @@ def apply_edit_plan(
     # Step 2: Controlled openpyxl edits on per-edit isolated staging copy (bound to run_id + pid + uuid)
     editing_tmp = cand.with_name(f".{cand.stem}.{edit_uid}.editing.tmp.xlsx")
     shutil.copyfile(donor_path, editing_tmp)
+    if _cleanup_state is not None:
+        _cleanup_state["editing_tmp"] = editing_tmp
 
     touched_cells: dict[str, set[str]] = defaultdict(set)
     touched_formulas: dict[str, set[str]] = defaultdict(set)
@@ -2036,6 +2157,9 @@ def apply_edit_plan(
         coord_map_sha256=pre_recalc_cm_sha,
         temp_files=pre_cm_temps,
     )
+    if _cleanup_state is not None:
+        _cleanup_state["published_receipt"] = True
+        _cleanup_state["editing_tmp"] = None
 
     # Track the latest committed (workbook, coord_map) pair so EVERY subsequent swap —
     # including first save-as (in_place=False) recalc, skip-recalc, template calcPr, and
@@ -2389,7 +2513,8 @@ def cleanup_receipt_temp_files(
         except OSError:
             pass
 
-    return {"status": "ok", "cleaned": sorted(set(cleaned))}
+    remaining_temps = _prune_receipt_temp_files_on_disk(rcpt, ws)
+    return {"status": "ok", "cleaned": sorted(set(cleaned)), "remaining_temp_files": remaining_temps}
 
 
 def cleanup_round_artifacts(
@@ -2632,6 +2757,9 @@ def cleanup_round_artifacts(
         rcpt_p = publish_receipt_path(sc).resolve()
         if rcpt_p != publish_receipt_path(final_p).resolve():
             _unlink_safe(rcpt_p)
+
+    if final_rdoc is not None:
+        _prune_receipt_temp_files_on_disk(publish_receipt_path(final_p), ws)
 
     return {"status": "ok", "cleaned": sorted(set(cleaned))}
 

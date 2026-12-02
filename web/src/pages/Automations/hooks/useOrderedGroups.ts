@@ -22,6 +22,9 @@ function sortGroup(group: AutomationGroup, list: Automation[]): Automation[] {
       );
     case 'watching':
       return [...list].sort((a, b) => stopped(a) - stopped(b) || byName(a, b));
+    // DALTON-HOOK(automations-ux): paused subgroup sorts by name
+    case 'paused':
+      return [...list].sort(byName);
     default:
       return [...list].sort((a, b) => lastRunMs(b) - lastRunMs(a) || byName(a, b));
   }

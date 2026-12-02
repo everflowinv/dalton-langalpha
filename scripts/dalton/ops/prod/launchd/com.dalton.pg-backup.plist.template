@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  LaunchAgent template for daily Dalton consistent backup set (03:00 local time).
+  LaunchAgent template for weekly Dalton consistent backup set (Sunday 13:00 America/New_York).
   Install to ~/Library/LaunchAgents/com.dalton.pg-backup.plist:
     1. Replace __REPO__, __HOME__, and __LOG_DIR__ with the host paths.
     2. Load with: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dalton.pg-backup.plist
@@ -34,8 +34,10 @@
     </dict>
     <key>StartCalendarInterval</key>
     <dict>
+        <key>Weekday</key>
+        <integer>0</integer>
         <key>Hour</key>
-        <integer>3</integer>
+        <integer>13</integer>
         <key>Minute</key>
         <integer>0</integer>
     </dict>

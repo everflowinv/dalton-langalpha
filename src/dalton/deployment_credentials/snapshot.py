@@ -27,6 +27,7 @@ from src.dalton.deployment_credentials.catalog import (
     APNS_PRIVATE_KEY_KEY,
     APNS_PRIVATE_KEY_PATH_KEY,
     APNS_TEAM_ID_KEY,
+    DALTON_CAP_TRANSCRIPTION_KEY,
     DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
     DALTON_DISCORD_APPLICATION_ID_KEY,
     DALTON_DISCORD_BOT_TOKEN_KEY,
@@ -35,12 +36,15 @@ from src.dalton.deployment_credentials.catalog import (
     DALTON_FEISHU_ENABLED_KEY,
     DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY,
     DALTON_STATUS_FEEDBACK_ENABLED_KEY,
+    DALTON_TRANSCRIPTION_ENABLED_KEY,
     DALTON_WEIXIN_ENABLED_KEY,
     DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
     FIRECRAWL_API_KEY,
     FMP_API_KEY,
+    GEMINI_API_KEY,
+    GOOGLE_API_KEY,
     MAX_FIRECRAWL_WEB_POOL_SIZE,
     PLUGIN_MARKETPLACE_TOKEN_KEY,
     PLUGIN_MARKETPLACE_URL_KEY,
@@ -90,6 +94,24 @@ class CredentialGroupResult:
     revision: int
     ready: bool
     values: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class CredentialGroupResolution:
+    """Unified single-source group resolution shared by snapshot, admin GET, and probes.
+
+    Carries both validated ``values`` (empty when a paired/required group is incomplete)
+    and alias-normalized ``raw_values`` (for admin GET field display and probe draft merging),
+    plus ``locked_env_key`` identifying the startup env variable locking the group.
+    """
+
+    group: str
+    source: CredentialSource
+    locked_env_key: str | None
+    revision: int
+    ready: bool
+    values: Mapping[str, str]
+    raw_values: Mapping[str, str]
 
 
 @dataclass(frozen=True)
@@ -513,6 +535,116 @@ def inspect_feishu_app_incomplete(source: Literal["env", "saved"]) -> tuple[str,
     )
 
 
+def read_group_raw_values_from_env(
+    group_name: str,
+    at_start: Mapping[str, str],
+) -> dict[str, str]:
+    """Read trimmed startup-env values for ``group_name``, normalizing compatibility aliases.
+
+    Precedence matches runtime SDKs and ``src/dalton/capabilities.py``:
+    - ``sec_identity``: 4-key SEC compatibility chain
+    - ``gemini_llm``: ``GEMINI_API_KEY`` overrides ``GOOGLE_API_KEY``
+    - ``transcription``: ``DALTON_CAP_TRANSCRIPTION`` overrides ``DALTON_TRANSCRIPTION_ENABLED``
+    """
+    spec = get_credential_group_spec(group_name)
+    if spec is None:
+        return {}
+    if group_name == "sec_identity":
+        _ready, sec_vals = _evaluate_sec_identity_from_env(at_start)
+        return dict(sec_vals)
+
+    raw_vals: dict[str, str] = {}
+    for key in spec.keys:
+        val = _non_empty_trimmed(at_start, key)
+        if val:
+            raw_vals[key] = val
+
+    if group_name == "gemini_llm" and GEMINI_API_KEY not in raw_vals:
+        google_key = _non_empty_trimmed(at_start, GOOGLE_API_KEY)
+        if google_key:
+            raw_vals[GEMINI_API_KEY] = google_key
+    elif group_name == "transcription" and DALTON_CAP_TRANSCRIPTION_KEY not in raw_vals:
+        legacy_tx = _non_empty_trimmed(at_start, DALTON_TRANSCRIPTION_ENABLED_KEY)
+        if legacy_tx:
+            raw_vals[DALTON_CAP_TRANSCRIPTION_KEY] = legacy_tx
+
+    return raw_vals
+
+
+def resolve_credential_group_state(
+    group_name: str,
+    *,
+    at_start: Mapping[str, str],
+    saved_rows: Mapping[str, str],
+    revision: int = 0,
+    honor_batch_gate: bool = True,
+) -> CredentialGroupResolution:
+    """Resolve one credential group from ``at_start`` and ``saved_rows`` using ``env > saved > unset``.
+
+    Single source of truth for alias normalization, env-lock detection, and source precedence
+    shared by ``get_credential_group``, the admin GET router, and credential probes.
+    """
+    spec = get_credential_group_spec(group_name)
+    if spec is None:
+        raise ValueError(f"Unknown credential group: {group_name!r}")
+
+    required_keys: tuple[str, ...] = (
+        (DALTON_DISCORD_BOT_TOKEN_KEY,) if group_name == "discord_bot" else ()
+    )
+    locked_key = locked_env_key_for_group(group_name, at_start)
+    if locked_key is not None:
+        raw_env = read_group_raw_values_from_env(group_name, at_start)
+        if group_name == "sec_identity":
+            ready, values = _evaluate_sec_identity_from_env(at_start)
+        elif group_name == "apns":
+            ready, values = _evaluate_apns_from_env(at_start)
+        else:
+            ready, values = _evaluate_group_from_mapping(
+                spec.keys,
+                raw_env,
+                pair_required=spec.pair_required,
+                required_keys=required_keys,
+            )
+        return CredentialGroupResolution(
+            group=group_name,
+            source="env",
+            locked_env_key=locked_key,
+            revision=revision,
+            ready=ready,
+            values=values,
+            raw_values=MappingProxyType(raw_env),
+        )
+
+    batch_allowed = (not honor_batch_gate) or (spec.batch <= dc_catalog.DEFAULT_MAX_BATCH)
+    if batch_allowed and any(key in saved_rows for key in spec.keys):
+        raw_saved = {key: saved_rows[key] for key in spec.keys if key in saved_rows}
+        ready, values = _evaluate_group_from_mapping(
+            spec.keys,
+            raw_saved,
+            pair_required=spec.pair_required,
+            required_keys=required_keys,
+        )
+        return CredentialGroupResolution(
+            group=group_name,
+            source="saved",
+            locked_env_key=None,
+            revision=revision,
+            ready=ready,
+            values=values,
+            raw_values=MappingProxyType(raw_saved),
+        )
+
+    return CredentialGroupResolution(
+        group=group_name,
+        source="unset",
+        locked_env_key=None,
+        revision=revision,
+        ready=False,
+        values=_EMPTY_MAPPING,
+        raw_values=_EMPTY_MAPPING,
+    )
+
+
 def _evaluate_non_vault_source(
     group_name: str,
     keys: tuple[str, ...],
@@ -524,51 +656,23 @@ def _evaluate_non_vault_source(
     group_batch: int = 1,
 ) -> CredentialGroupResult | None:
     """Resolve ``env`` or ``saved`` source for a group; return ``None`` when neither owns it."""
-    eff_lock_keys = lock_keys or keys
-    required_keys: tuple[str, ...] = (
-        (DALTON_DISCORD_BOT_TOKEN_KEY,) if group_name == "discord_bot" else ()
+    _ = (keys, pair_required, lock_keys, group_batch)
+    resolved = resolve_credential_group_state(
+        group_name,
+        at_start=at_start,
+        saved_rows=snap.values,
+        revision=snap.revision,
+        honor_batch_gate=True,
     )
-    env_locked = (
-        locked_env_key_for_group(group_name, at_start) is not None
-        if group_name == "sec_identity"
-        else any(_non_empty_trimmed(at_start, key) for key in eff_lock_keys)
+    if resolved.source == "unset":
+        return None
+    return CredentialGroupResult(
+        group=resolved.group,
+        source=resolved.source,
+        revision=resolved.revision,
+        ready=resolved.ready,
+        values=resolved.values,
     )
-    if env_locked:
-        if group_name == "sec_identity":
-            ready, values = _evaluate_sec_identity_from_env(at_start)
-        elif group_name == "apns":
-            ready, values = _evaluate_apns_from_env(at_start)
-        else:
-            ready, values = _evaluate_group_from_mapping(
-                keys,
-                at_start,
-                pair_required=pair_required,
-                required_keys=required_keys,
-            )
-        return CredentialGroupResult(
-            group=group_name,
-            source="env",
-            revision=snap.revision,
-            ready=ready,
-            values=values,
-        )
-    if group_batch <= dc_catalog.DEFAULT_MAX_BATCH and any(
-        key in snap.values for key in keys
-    ):
-        ready, values = _evaluate_group_from_mapping(
-            keys,
-            snap.values,
-            pair_required=pair_required,
-            required_keys=required_keys,
-        )
-        return CredentialGroupResult(
-            group=group_name,
-            source="saved",
-            revision=snap.revision,
-            ready=ready,
-            values=values,
-        )
-    return None
 
 
 def get_credential_group(group_name: str) -> CredentialGroupResult:
@@ -855,18 +959,20 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
 
 
 def active_deployment_secret_values() -> tuple[tuple[str, str], ...]:
-    """Return ``(env_name, value)`` pairs for active pure-backend deployment secrets (for redaction).
+    """Return ``(env_name, value)`` pairs for all active known server-only secrets (for redaction).
 
-    Includes process environment, startup snapshot (if initialized), active saved
-    snapshot rows, and dynamic ``FIRECRAWL_API_KEY_k`` slots (including ``k > 16``).
+    Shares the single authoritative ``SERVER_ONLY_CREDENTIAL_ENV_NAMES`` set with sandbox
+    rejection (covering all static/refreshed catalog LLM keys and server-only secrets such
+    as ``AUTOMATION_WEBHOOK_SECRET``), plus dynamic ``FIRECRAWL_API_KEY_k`` slots (including
+    ``k > 16``) across process environment, startup snapshot, and active saved snapshot rows.
     Deliberately excludes ``FMP_API_KEY`` per §2.3 / §3.2.
     """
-    from src.dalton.deployment_credentials.catalog import DEPLOYMENT_SECRET_ENV_NAMES
+    from src.dalton.settings import get_server_only_credential_env_names
 
     snap = get_active_snapshot()
     at_start = setup_env._at_start or _EMPTY_MAPPING
 
-    names: list[str] = list(DEPLOYMENT_SECRET_ENV_NAMES)
+    names: list[str] = sorted(get_server_only_credential_env_names())
     seen_names: set[str] = set(names)
     for mapping in (os.environ, at_start, snap.values):
         for key in mapping:
@@ -905,6 +1011,7 @@ def redact_deployment_secrets(text: str) -> str:
 
 
 __all__ = [
+    "CredentialGroupResolution",
     "CredentialGroupResult",
     "CredentialSnapshot",
     "CredentialSource",
@@ -923,9 +1030,11 @@ __all__ = [
     "inspect_feishu_app_incomplete",
     "locked_env_key_for_group",
     "marketplace_url_host",
+    "read_group_raw_values_from_env",
     "redact_deployment_secrets",
     "reset_active_snapshot_for_test",
     "resolve_credential_group",
+    "resolve_credential_group_state",
     "resolve_feishu_app_credentials",
     "resolve_firecrawl_key_pool",
     "resolve_fmp_api_key",

@@ -579,6 +579,17 @@ def has_capability(
     return cap_id in active
 
 
+def is_ops_jobs_enabled(
+    *,
+    capabilities: frozenset[CapabilityId] | None = None,
+) -> bool:
+    """Return True when read-only ops jobs (status and prompt hints) are enabled.
+
+    Follows ``CapabilityId.DATA_JOBS`` (Everflow defaults on, Core defaults off).
+    """
+    return has_capability(CapabilityId.DATA_JOBS, capabilities=capabilities)
+
+
 PERSONAL_INTEGRATION_CAPABILITIES: tuple[CapabilityId, ...] = (
     CapabilityId.GOOGLE_CALENDAR,
     CapabilityId.FEISHU_CALENDAR,
@@ -752,7 +763,11 @@ def capabilities_fingerprint(
 def get_capabilities_payload() -> dict[str, Any]:
     """Build the read-only ``GET /api/v1/dalton/capabilities`` response payload."""
     from src.config.env import LANGALPHA_DATA_ENABLED
-    from src.dalton.settings import get_brand_name, is_artifact_publishing_enabled
+    from src.dalton.settings import (
+        get_brand_name,
+        is_artifact_publishing_enabled,
+        is_dalton_enabled,
+    )
 
     profile = resolve_profile()
     caps = effective_capabilities(profile=profile)
@@ -771,6 +786,8 @@ def get_capabilities_payload() -> dict[str, Any]:
         "market_enabled": True,
         # File and chart comments share the publishing switch; the UI hides them when off.
         "artifact_comments": bool(is_artifact_publishing_enabled()),
+        # Completed-run delivery-failure dismiss is backed by Dalton's execution delivery hook.
+        "delivery_dismiss_supported": bool(is_dalton_enabled()),
     }
 
 
@@ -2078,6 +2095,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("public_og.py", "get_public_og_meta"): CORE_CAPABILITY,
         # --- router.py ---
         ("router.py", "get_capabilities_endpoint"): CORE_CAPABILITY,
+        ("router.py", "update_company_automation_notify_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("router.py", "get_openclaw_health_endpoint"): CORE_CAPABILITY,
         ("router.py", "get_maintenance_admission_status_endpoint"): CORE_CAPABILITY,
         ("router.py", "probe_maintenance_admission_endpoint"): CORE_CAPABILITY,
@@ -2187,6 +2205,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("channels_router.py", "internal_deliveries_verify_dm_recipient_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_deliveries_progress_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_topics_lookup_endpoint"): CapabilityId.CHANNEL_GATEWAY,
+        ("channels_router.py", "internal_attachments_upload_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_deliverables_download_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_snapshots_status_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_snapshots_download_endpoint"): CapabilityId.CHANNEL_GATEWAY,

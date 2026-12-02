@@ -11,8 +11,19 @@ import Automations from '../Automations';
 const mobile = vi.hoisted(() => ({ on: false }));
 const auth = vi.hoisted(() => ({ userId: 'user-1' }));
 const home = vi.hoisted(() => ({ getHomeWorkspace: vi.fn() }));
+const caps = vi.hoisted(() => ({ deliveryDismissSupported: true }));
 
 vi.mock('@/hooks/useIsMobile', () => ({ useIsMobile: () => mobile.on }));
+vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
+  return {
+    ...actual,
+    useCapabilities: (opts?: { enabled?: boolean }) => ({
+      ...actual.useCapabilities(opts),
+      deliveryDismissSupported: caps.deliveryDismissSupported,
+    }),
+  };
+});
 vi.mock('@/hooks/useHomeTimezone', () => ({ useHomeTimezone: () => 'America/New_York' }));
 vi.mock('@/hooks/useWorkspaces', () => ({
   useWorkspaces: () => ({ data: { workspaces: [] }, isPending: false, isLoading: false }),
@@ -44,6 +55,7 @@ vi.mock('../utils/api', async (importOriginal) => {
     updateCompanyScript: vi.fn(),
     pauseAutomation: vi.fn(),
     createAutomation: vi.fn(),
+    dismissRun: vi.fn(),
     listAutomationHistory: vi.fn(),
   };
 });
@@ -153,6 +165,7 @@ function inspector(name: string) {
 beforeEach(() => {
   mobile.on = false;
   auth.userId = 'user-1';
+  caps.deliveryDismissSupported = true;
   localStorage.clear();
   home.getHomeWorkspace.mockResolvedValue(HOME_ROW);
   vi.mocked(api.listAutomations).mockResolvedValue({ data: { automations: [], total: 0 } } as never);
@@ -166,6 +179,7 @@ beforeEach(() => {
   vi.mocked(api.updateCompanyScript).mockResolvedValue({ data: {} } as never);
   vi.mocked(api.pauseAutomation).mockResolvedValue({ data: {} } as never);
   vi.mocked(api.createAutomation).mockResolvedValue({ data: {} } as never);
+  vi.mocked(api.dismissRun).mockResolvedValue({ data: {} } as never);
   vi.mocked(api.listAutomationHistory).mockResolvedValue({
     data: {
       automation_id: 'none',
@@ -187,8 +201,9 @@ afterEach(() => {
 });
 
 describe('three manage groups', () => {
-  it('pages each group on its own past 100 items', async () => {
+  it('loads more within each group past 100 items', async () => {
     vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.status === 'attention' || params?.includeDeleted) return emptyPage();
       const scope = params?.scope;
       const offset = params?.offset ?? 0;
       if (scope !== 'company' && scope !== 'personal') return emptyPage();
@@ -204,27 +219,28 @@ describe('three manage groups', () => {
     expect((await screen.findAllByText('company 0')).length).toBeGreaterThan(0);
     expect(screen.getAllByText('personal 0').length).toBeGreaterThan(0);
 
-    const companyNext = () =>
-      screen.getByRole('button', { name: `${label('automation:nextPage')} ${label('automation:groupCompany')}` });
-    fireEvent.click(companyNext());
+    const companyRegion = () => screen.getByRole('region', { name: label('automation:groupCompany') });
+    const personalRegion = () => screen.getByRole('region', { name: label('automation:groupMine') });
+
+    fireEvent.click(within(companyRegion()).getByRole('button', { name: new RegExp(label('automation:loadMoreRemaining', { count: 100 }).replace(/[()]/g, '\\$&')) }));
     expect((await screen.findAllByText('company 50')).length).toBeGreaterThan(0);
-    fireEvent.click(companyNext());
+    // Earlier rows stay appended.
+    expect(screen.getAllByText('company 0').length).toBeGreaterThan(0);
+    fireEvent.click(within(companyRegion()).getByRole('button', { name: new RegExp(label('automation:loadMoreRemaining', { count: 50 }).replace(/[()]/g, '\\$&')) }));
     expect((await screen.findAllByText('company 100')).length).toBeGreaterThan(0);
-    await waitFor(() => expect(screen.queryAllByText('company 0')).toHaveLength(0));
+    expect(screen.getAllByText('company 0').length).toBeGreaterThan(0);
     expect(screen.getAllByText('personal 0').length).toBeGreaterThan(0);
-    expect(companyNext()).toBeDisabled();
+    expect(within(companyRegion()).queryByRole('button', { name: /Load more|加载更多/ })).not.toBeInTheDocument();
     expect(api.listAutomationReads).toHaveBeenCalledWith({ scope: 'company', limit: 50, offset: 100 });
     expect(api.listAutomationReads).toHaveBeenCalledWith({ scope: 'personal', limit: 50, offset: 0 });
 
-    const personalNext = () =>
-      screen.getByRole('button', { name: `${label('automation:nextPage')} ${label('automation:groupMine')}` });
-    fireEvent.click(personalNext());
+    fireEvent.click(within(personalRegion()).getByRole('button', { name: new RegExp(label('automation:loadMoreRemaining', { count: 100 }).replace(/[()]/g, '\\$&')) }));
     expect((await screen.findAllByText('personal 50')).length).toBeGreaterThan(0);
-    fireEvent.click(personalNext());
+    fireEvent.click(within(personalRegion()).getByRole('button', { name: new RegExp(label('automation:loadMoreRemaining', { count: 50 }).replace(/[()]/g, '\\$&')) }));
     expect((await screen.findAllByText('personal 100')).length).toBeGreaterThan(0);
-    expect(screen.queryAllByText('personal 0')).toHaveLength(0);
+    expect(screen.getAllByText('personal 0').length).toBeGreaterThan(0);
     expect(screen.getAllByText('company 100').length).toBeGreaterThan(0);
-    expect(personalNext()).toBeDisabled();
+    expect(within(personalRegion()).queryByRole('button', { name: /Load more|加载更多/ })).not.toBeInTheDocument();
     expect(api.listAutomationReads).toHaveBeenCalledWith({ scope: 'personal', limit: 50, offset: 100 });
   });
 
@@ -516,7 +532,8 @@ describe('a company script save', () => {
     expect(sat).toHaveAttribute('aria-pressed', 'true');
 
     companyRefused = true;
-    fireEvent.click(screen.getByRole('button', { name: `${label('automation:nextPage')} ${label('automation:groupCompany')}` }));
+    const companyRegion = screen.getByRole('region', { name: label('automation:groupCompany') });
+    fireEvent.click(within(companyRegion).getByRole('button', { name: /Load more|加载更多/ }));
 
     expect(await screen.findByText(label('automation:detailForbidden'))).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole('region', { name: label('automation:groupCompany') })).not.toBeInTheDocument());
@@ -691,7 +708,8 @@ describe('cached reads and independent pages', () => {
     await waitFor(() => expect(inspector('Close prices').getByRole('button', { name: label('automation:edit') })).toBeEnabled());
     fireEvent.click(inspector('Close prices').getByRole('button', { name: label('automation:edit') }));
     fireEvent.click(await screen.findByRole('button', { name: label('automation:daySat') }));
-    fireEvent.click(screen.getByRole('button', { name: `${label('automation:nextPage')} ${label('automation:groupResearch')}` }));
+    const researchRegion = screen.getByRole('region', { name: label('automation:groupResearch') });
+    fireEvent.click(within(researchRegion).getByRole('button', { name: /Load more|加载更多/ }));
     await waitFor(() => expect(finishPage).toBeDefined());
     expect(screen.getByRole('button', { name: label('automation:daySat') })).toHaveAttribute('aria-pressed', 'true');
     await act(async () => {
@@ -701,49 +719,42 @@ describe('cached reads and independent pages', () => {
     expect(screen.getByRole('button', { name: /Research second/ })).toBeInTheDocument();
   });
 
-  it('asks before paging away from the open company draft', async () => {
+  it('keeps the open company draft intact when loading more in the same group', async () => {
     const task = script({ automation_id: 'data:prices', name: 'Close prices' });
     const second = script({ automation_id: 'data:next', name: 'Second company' });
-    let pageTwo = false;
     vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.status === 'attention' || params?.includeDeleted) return emptyPage();
       if (params?.scope !== 'company') return emptyPage();
       if (params.offset === 50) {
-        pageTwo = true;
         return { data: { automations: [second], total: 51 } } as never;
       }
       return { data: { automations: [task], total: 51 } } as never;
     });
     vi.mocked(api.getAutomationRead).mockImplementation(async (id) => ({ data: id === second.automation_id ? second : task }) as never);
     renderAt('/automations?view=manage');
-    const nextName = `${label('automation:nextPage')} ${label('automation:groupCompany')}`;
     await waitFor(() => expect(inspector('Close prices').getByRole('button', { name: label('automation:edit') })).toBeEnabled());
     fireEvent.click(inspector('Close prices').getByRole('button', { name: label('automation:edit') }));
     fireEvent.click(await screen.findByRole('button', { name: label('automation:daySat') }));
-    fireEvent.click(screen.getByRole('button', { name: nextName }));
-    const dialog = await screen.findByRole('dialog');
-    expect(screen.getByRole('button', { name: label('automation:daySat'), hidden: true })).toHaveAttribute('aria-pressed', 'true');
-    expect(pageTwo).toBe(false);
-    fireEvent.click(within(dialog).getByRole('button', { name: label('common.cancel') }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-    expect(screen.getByRole('button', { name: label('automation:daySat') })).toHaveAttribute('aria-pressed', 'true');
-    expect(pageTwo).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: nextName }));
-    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: label('automation:discardDraft') }));
+    const companyRegion = screen.getByRole('region', { name: label('automation:groupCompany') });
+    fireEvent.click(within(companyRegion).getByRole('button', { name: /Load more|加载更多/ }));
     expect(await screen.findByRole('button', { name: /Second company/ })).toBeInTheDocument();
-    await waitFor(() => expect(screen.queryByRole('button', { name: label('automation:daySat') })).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: /Close prices/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: label('automation:daySat') })).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('returns to an existing page when the final page becomes empty', async () => {
+  it('keeps loaded first-page rows when a later page shrinks away on invalidation', async () => {
     let reduced = false;
     const remaining = agent({ automation_id: 'personal-0', name: 'Remaining personal', scope: 'personal' });
     const last = agent({ automation_id: 'personal-50', name: 'Last personal', scope: 'personal' });
     vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.status === 'attention' || params?.includeDeleted) return emptyPage();
       if (params?.scope !== 'personal') return emptyPage();
       return { data: { automations: params.offset === 50 ? (reduced ? [] : [last]) : [remaining], total: reduced ? 50 : 51 } } as never;
     });
     vi.mocked(api.getAutomationRead).mockImplementation(async (id) => ({ data: id === last.automation_id ? last : remaining }) as never);
     const { queryClient } = renderAt('/automations?view=manage');
-    fireEvent.click(await screen.findByRole('button', { name: `${label('automation:nextPage')} ${label('automation:groupMine')}` }));
+    const personalRegion = await screen.findByRole('region', { name: label('automation:groupMine') });
+    fireEvent.click(within(personalRegion).getByRole('button', { name: /Load more|加载更多/ }));
     await screen.findByRole('button', { name: /Last personal/ });
     await act(async () => {
       reduced = true;
@@ -946,21 +957,25 @@ describe('cached reads and independent pages', () => {
     expect(vi.mocked(api.updateAutomation).mock.calls[1][1]).not.toHaveProperty('config_version');
   });
 
-  it('keeps previous-page navigation after the next page fails', async () => {
+  it('keeps loaded rows and allows retrying when loading more fails', async () => {
+    let failSecond = true;
     vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.status === 'attention' || params?.includeDeleted) return emptyPage();
       if (params?.scope !== 'research_tracking') return emptyPage();
-      if (params.offset === 50) throw httpError(503, 'unavailable');
+      if (params.offset === 50) {
+        if (failSecond) throw httpError(503, 'unavailable');
+        return { data: { automations: [agent({ automation_id: 'research-second', name: 'Research second', scope: 'research_tracking' })], total: 76 } } as never;
+      }
       return { data: { automations: [agent({ automation_id: 'research-first', name: 'Research first', scope: 'research_tracking' })], total: 76 } } as never;
     });
     renderAt('/automations?view=manage');
-    const research = () => screen.getByRole('region', { name: label('automation:groupResearch') });
-    fireEvent.click(await screen.findByRole('button', { name: `${label('automation:nextPage')} ${label('automation:groupResearch')}` }));
-    await waitFor(() => expect(within(research()).getByText(label('automation:scopeLoadFailed'))).toBeInTheDocument());
-    expect(within(research()).getByRole('button', { name: `${label('automation:prevPage')} ${label('automation:groupResearch')}` })).toBeEnabled();
-    expect(within(research()).getByRole('button', { name: `${label('automation:nextPage')} ${label('automation:groupResearch')}` })).toBeDisabled();
-    expect(within(research()).queryByText(/Page /)).not.toBeInTheDocument();
-    fireEvent.click(within(research()).getByRole('button', { name: `${label('automation:prevPage')} ${label('automation:groupResearch')}` }));
-    expect(await within(research()).findByRole('button', { name: /Research first/ })).toBeInTheDocument();
+    const research = await screen.findByRole('region', { name: label('automation:groupResearch') });
+    fireEvent.click(within(research).getByRole('button', { name: /Load more|加载更多/ }));
+    const retryBtn = await within(research).findByRole('button', { name: new RegExp(label('automation:loadMoreFailed').replace(/\./g, '\\.')) });
+    expect(within(research).getByRole('button', { name: /Research first/ })).toBeInTheDocument();
+    failSecond = false;
+    fireEvent.click(retryBtn);
+    expect(await within(research).findByRole('button', { name: /Research second/ })).toBeInTheDocument();
   });
 });
 
@@ -1027,5 +1042,545 @@ describe('the feed and a personal task', () => {
       return node as HTMLElement;
     });
     expect(within(sheet).getByRole('heading', { level: 2, name: 'Phone desk' })).toBeInTheDocument();
+  });
+});
+
+describe('Step 2 UX: pinned Needs attention, search, running filter, paused counts, and company visibility', () => {
+  const NEXT = '2026-12-03T13:00:00Z';
+
+  function failedDeliveryRun(automationId: string) {
+    return {
+      automation_execution_id: `exec-${automationId}`,
+      automation_id: automationId,
+      status: 'completed' as const,
+      conversation_thread_id: null,
+      scheduled_at: '2026-12-02T08:00:00Z',
+      started_at: '2026-12-02T08:00:01Z',
+      completed_at: '2026-12-02T08:01:00Z',
+      error_message: null,
+      skip_reason: null,
+      failure_reason: null,
+      delivery_result: null,
+      delivery_summary: {
+        status: 'failed' as const,
+        total_targets: 1,
+        sent_count: 0,
+        failed_count: 1,
+        retrying_count: 0,
+        failure_code: 'target_failed',
+        failure_reason: 'Gateway unreachable',
+      },
+      created_at: '2026-12-02T08:00:00Z',
+      excerpt: 'Morning summary ready.',
+      dismissed_at: null,
+    };
+  }
+
+  it('keeps pinned Needs attention visible across >50 items when loading more and deduplicates below', async () => {
+    const page1Active = agent({
+      automation_id: 'me-1',
+      name: 'Daily macro brief',
+      scope: 'personal',
+      next_run_at: NEXT,
+    });
+    const page1DeliveryFailed = agent({
+      automation_id: 'me-df',
+      name: 'Morning digest',
+      scope: 'personal',
+      next_run_at: NEXT,
+      last_execution: failedDeliveryRun('me-df'),
+    });
+    const page2Failed = agent({
+      automation_id: 'me-55',
+      name: 'MSFT earnings watch',
+      scope: 'personal',
+      status: 'disabled',
+      disable_reason: 'provider_auth',
+      next_run_at: null,
+    });
+    const page2Active = agent({
+      automation_id: 'me-51',
+      name: 'AAPL weekly check',
+      scope: 'personal',
+      next_run_at: NEXT,
+    });
+    const unconfirmedCompany = agent({
+      automation_id: 'co-warn',
+      name: 'AI sector pulse',
+      scope: 'company',
+      next_run_at: NEXT,
+      report_delivery_warning: 'Missing report_profile targets',
+    });
+
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted) return emptyPage();
+      if (params?.status === 'attention') {
+        if (params.scope === 'personal') {
+          return { data: { automations: [page1DeliveryFailed, page2Failed], total: 2 } } as never;
+        }
+        if (params.scope === 'company') {
+          return { data: { automations: [unconfirmedCompany], total: 1 } } as never;
+        }
+        return emptyPage();
+      }
+      if (params?.scope === 'personal') {
+        if (params.offset === 50) {
+          return { data: { automations: [page2Active, page2Failed], total: 64 } } as never;
+        }
+        return { data: { automations: [page1Active, page1DeliveryFailed], total: 64 } } as never;
+      }
+      if (params?.scope === 'company') {
+        return { data: { automations: [unconfirmedCompany], total: 1 } } as never;
+      }
+      return emptyPage();
+    });
+
+    renderAt('/automations?view=manage');
+
+    const attentionRegion = await screen.findByRole('region', { name: label('automation:groupAttention') });
+    // All 3 attention items (page 1 delivery failed, page 2 disabled, company unconfirmed) are pinned at top immediately.
+    expect(within(attentionRegion).getByRole('button', { name: /Morning digest/ })).toBeInTheDocument();
+    expect(within(attentionRegion).getByText(label('automation:deliveryStatusFailed'))).toBeInTheDocument();
+    expect(within(attentionRegion).getByRole('button', { name: /MSFT earnings watch/ })).toBeInTheDocument();
+    expect(within(attentionRegion).getByRole('button', { name: /AI sector pulse/ })).toBeInTheDocument();
+    expect(within(attentionRegion).getByText(label('automation:stateDeliveryUnconfirmed'))).toBeInTheDocument();
+
+    // Deduplicated from regular personal & company scopes below.
+    const personalRegion = screen.getByRole('region', { name: label('automation:groupMine') });
+    expect(within(personalRegion).getByRole('button', { name: /Daily macro brief/ })).toBeInTheDocument();
+    expect(within(personalRegion).queryByRole('button', { name: /Morning digest/ })).not.toBeInTheDocument();
+
+    // Load page 2 (>50 items) via in-group Load more (remaining 14).
+    const loadMoreBtn = within(personalRegion).getByRole('button', {
+      name: new RegExp(label('automation:loadMoreRemaining', { count: 14 }).replace(/[()]/g, '\\$&')),
+    });
+    fireEvent.click(loadMoreBtn);
+    expect(await within(personalRegion).findByRole('button', { name: /AAPL weekly check/ })).toBeInTheDocument();
+
+    // Pinned Needs attention still holds all 3 items at the top and page-2 failed item is not duplicated below.
+    const attentionAfter = screen.getByRole('region', { name: label('automation:groupAttention') });
+    expect(within(attentionAfter).getByRole('button', { name: /Morning digest/ })).toBeInTheDocument();
+    expect(within(attentionAfter).getByRole('button', { name: /MSFT earnings watch/ })).toBeInTheDocument();
+    expect(within(personalRegion).queryByRole('button', { name: /MSFT earnings watch/ })).not.toBeInTheDocument();
+  });
+
+  it('filters instantly by name or ticker and toggles the Running filter pill', async () => {
+    const runningTask = agent({
+      automation_id: 'me-run',
+      name: 'NVDA earnings flash',
+      scope: 'personal',
+      next_run_at: NEXT,
+      trigger_type: 'price',
+      trigger_config: {
+        symbol: 'NVDA',
+        conditions: [{ type: 'price_above', value: 150 }],
+        retrigger: { mode: 'one_shot' },
+      },
+      status: 'executing',
+    });
+    const idleTask = agent({
+      automation_id: 'me-idle',
+      name: 'Weekly portfolio review',
+      scope: 'personal',
+      next_run_at: NEXT,
+    });
+    const companyTask = agent({
+      automation_id: 'co-1',
+      name: 'Semiconductor supply tracker',
+      scope: 'company',
+      next_run_at: NEXT,
+    });
+
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted || params?.status === 'attention') return emptyPage();
+      if (params?.scope === 'personal') return { data: { automations: [runningTask, idleTask], total: 2 } } as never;
+      if (params?.scope === 'company') return { data: { automations: [companyTask], total: 1 } } as never;
+      return emptyPage();
+    });
+
+    renderAt('/automations?view=manage');
+    await screen.findByRole('button', { name: /NVDA earnings flash/ });
+
+    const searchInput = screen.getByRole('searchbox', { name: label('automation:searchPlaceholder') });
+    fireEvent.change(searchInput, { target: { value: 'nvda' } });
+
+    expect(screen.getByRole('button', { name: /NVDA earnings flash/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Weekly portfolio review/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Semiconductor supply tracker/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: label('automation:clearSearch') }));
+    expect(screen.getByRole('button', { name: /Weekly portfolio review/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Semiconductor supply tracker/ })).toBeInTheDocument();
+
+    const runningPill = screen.getByRole('button', {
+      name: new RegExp(`^${label('automation:filterRunning')}\\s*\\d*$`),
+    });
+    expect(runningPill).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(runningPill);
+    expect(runningPill).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: /NVDA earnings flash/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Weekly portfolio review/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Semiconductor supply tracker/ })).not.toBeInTheDocument();
+  });
+
+  it('folds paused tasks over 3 into a collapsible subgroup and matches header census counts', async () => {
+    const active1 = agent({ automation_id: 'a-1', name: 'Active one', scope: 'personal', next_run_at: NEXT });
+    const active2 = agent({ automation_id: 'a-2', name: 'Active two', scope: 'personal', next_run_at: NEXT });
+    const pausedTasks = [1, 2, 3, 4].map((n) =>
+      agent({ automation_id: `p-${n}`, name: `Paused task ${n}`, scope: 'personal', status: 'paused', next_run_at: NEXT }),
+    );
+    const failedDelivery = agent({
+      automation_id: 'df-1',
+      name: 'Failed push task',
+      scope: 'personal',
+      next_run_at: NEXT,
+      last_execution: failedDeliveryRun('df-1'),
+    });
+
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted) return emptyPage();
+      if (params?.status === 'attention') {
+        return params.scope === 'personal'
+          ? ({ data: { automations: [failedDelivery], total: 1 } } as never)
+          : emptyPage();
+      }
+      if (params?.scope === 'personal') {
+        return { data: { automations: [active1, active2, ...pausedTasks, failedDelivery], total: 7 } } as never;
+      }
+      return emptyPage();
+    });
+
+    renderAt('/automations?view=manage');
+
+    const personalRegion = await screen.findByRole('region', { name: label('automation:groupMine') });
+    const attentionRegion = screen.getByRole('region', { name: label('automation:groupAttention') });
+
+    // Pinned attention has 1 item.
+    expect(within(attentionRegion).getByRole('heading', { level: 2 }).textContent).toContain('1');
+
+    // Scheduled subgroup has 2 active items (paused items are NOT mixed into Scheduled).
+    const scheduledGroup = personalRegion.querySelector('[data-group="scheduled"]') as HTMLElement;
+    expect(scheduledGroup).toBeTruthy();
+    expect(within(scheduledGroup).getByRole('heading', { level: 2 }).textContent).toContain('2');
+
+    // Paused subgroup has 4 items and starts folded (>3).
+    const pausedToggle = within(personalRegion).getByRole('button', {
+      name: new RegExp(`${label('automation:groupPaused')}.*4`),
+    });
+    expect(pausedToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(within(personalRegion).queryByRole('button', { name: /Paused task 1/ })).not.toBeInTheDocument();
+
+    // Expanding shows paused tasks.
+    fireEvent.click(pausedToggle);
+    expect(pausedToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(within(personalRegion).getByRole('button', { name: /Paused task 1/ })).toBeInTheDocument();
+
+    // Header census matches every group count: 2 scheduled · 4 paused · 1 needs attention.
+    const header = screen.getByRole('banner');
+    expect(header.textContent).toContain(label('automation:censusScheduled', { count: 2 }));
+    expect(header.textContent).toContain(label('automation:censusPaused', { count: 4 }));
+    expect(header.textContent).toContain(label('automation:censusAttention', { count: 1 }));
+  });
+
+  it('shows the Feed/Manage switcher for members who only have company tasks', async () => {
+    const coTask = script({ automation_id: 'data:macro', name: 'Macro pull' });
+    vi.mocked(api.listAutomations).mockResolvedValue({ data: { automations: [], total: 0 } } as never);
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted || params?.status === 'attention') return emptyPage();
+      if (params?.scope === 'company') return { data: { automations: [coTask], total: 1 } } as never;
+      return emptyPage();
+    });
+
+    renderAt('/automations');
+
+    // Default feed view still keeps the Feed/Manage switcher when company tasks exist.
+    const manageTab = await screen.findByRole('button', { name: label('automation:viewManage') });
+    expect(screen.getByRole('button', { name: label('automation:viewFeed') })).toBeInTheDocument();
+    fireEvent.click(manageTab);
+    expect(await screen.findByRole('button', { name: /Macro pull/ })).toBeInTheDocument();
+  });
+
+  it('renders status glyphs on company task rows and pins failed company scripts to Needs attention', async () => {
+    const pausedScript = script({
+      automation_id: 'data:paused-job',
+      name: 'Paused data feed',
+      paused_by_user: true,
+      status: 'paused',
+    });
+    const failedScript = script({
+      automation_id: 'data:broken-job',
+      name: 'Broken data feed',
+      last_execution: {
+        ...scriptRun('data:broken-job'),
+        status: 'failed',
+      },
+    });
+    const pausedCompanyAgent = agent({
+      automation_id: 'co-paused',
+      name: 'Paused desk agent',
+      scope: 'company',
+      status: 'paused',
+    });
+
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted) return emptyPage();
+      if (params?.status === 'attention') {
+        return params.scope === 'company'
+          ? ({ data: { automations: [failedScript], total: 1 } } as never)
+          : emptyPage();
+      }
+      if (params?.scope === 'company') {
+        return { data: { automations: [pausedScript, failedScript, pausedCompanyAgent], total: 3 } } as never;
+      }
+      return emptyPage();
+    });
+
+    renderAt('/automations?view=manage');
+
+    const attentionRegion = await screen.findByRole('region', { name: label('automation:groupAttention') });
+    const failedRow = within(attentionRegion).getByRole('button', { name: /Broken data feed/ });
+    expect(failedRow.querySelector('svg')).toBeTruthy();
+
+    const companyRegion = screen.getByRole('region', { name: label('automation:groupCompany') });
+    const pausedScriptRow = within(companyRegion).getByRole('button', { name: /Paused data feed/ });
+    expect(pausedScriptRow.querySelector('svg')).toBeTruthy();
+    const pausedAgentRow = within(companyRegion).getByRole('button', { name: /Paused desk agent/ });
+    expect(pausedAgentRow.querySelector('svg')).toBeTruthy();
+  });
+
+  it('keeps a report_profile task with route_warning pinned when reopening the page', async () => {
+    const savedWithRouteWarning = agent({
+      automation_id: 'rp-1',
+      name: 'AI Finance Daily',
+      scope: 'personal',
+      next_run_at: NEXT,
+      metadata: {
+        report_profile: {
+          profile: 'ai-finance-daily',
+          report_targets: ['feishu:chat:oc_group1'],
+          failure_targets: [],
+        },
+      },
+      route_warning: '已写入 report_profile，但当前通知资格或路由仍拦截部分目标',
+    });
+
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted) return emptyPage();
+      if (params?.scope === 'personal') {
+        return { data: { automations: [savedWithRouteWarning], total: 1 } } as never;
+      }
+      return emptyPage();
+    });
+
+    const first = renderAt('/automations?view=manage');
+    const attn1 = await screen.findByRole('region', { name: label('automation:groupAttention') });
+    expect(within(attn1).getByRole('button', { name: /AI Finance Daily/ })).toBeInTheDocument();
+    first.unmount();
+
+    // Reopen page fresh: route_warning recomputed on list/attention keeps it pinned.
+    renderAt('/automations?view=manage');
+    const attn2 = await screen.findByRole('region', { name: label('automation:groupAttention') });
+    expect(within(attn2).getByRole('button', { name: /AI Finance Daily/ })).toBeInTheDocument();
+    expect(within(attn2).getByText(label('automation:stateDeliveryUnconfirmed'))).toBeInTheDocument();
+  });
+
+  it('renders unpaginated pinned Needs attention using real counts and displays 300-item truncation notice', async () => {
+    const attn1 = agent({
+      automation_id: 'attn-1',
+      name: 'Broken task 1',
+      scope: 'personal',
+      status: 'disabled',
+      disable_reason: 'max_failures',
+    });
+    const attn2 = agent({
+      automation_id: 'attn-2',
+      name: 'Broken task 2',
+      scope: 'personal',
+      status: 'disabled',
+      disable_reason: 'max_failures',
+    });
+    const active = agent({
+      automation_id: 'ok-1',
+      name: 'Healthy task 1',
+      scope: 'personal',
+      next_run_at: NEXT,
+    });
+
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted) return emptyPage();
+      if (params?.scope === 'personal' && params?.status === 'attention') {
+        return { data: { automations: [attn1, attn2], total: 2, truncated: true } } as never;
+      }
+      if (params?.scope === 'personal') {
+        return { data: { automations: [active, attn1], total: 70 } } as never;
+      }
+      return emptyPage();
+    });
+
+    renderAt('/automations?view=manage');
+
+    const attentionRegion = await screen.findByRole('region', { name: label('automation:groupAttention') });
+    // Pinned heading, header census, and regular scope heading all use the real filtered attention count (2).
+    expect(within(attentionRegion).getByRole('heading', { level: 2 }).textContent).toContain('2');
+    expect(screen.getByRole('banner').textContent).toContain(label('automation:censusAttention', { count: 2 }));
+    const personalRegion = screen.getByRole('region', { name: label('automation:groupMine') });
+    expect(within(personalRegion).getByRole('heading', { level: 2, name: new RegExp(label('automation:groupMine')) }).textContent).toContain('68');
+
+    // No pagination / load-more button inside Needs attention; shows 300-item truncation notice at bottom.
+    expect(within(attentionRegion).queryByRole('button', { name: /加载更多|Load more/ })).not.toBeInTheDocument();
+    expect(within(attentionRegion).getByText(label('automation:attentionTruncated', { limit: 300 }))).toBeInTheDocument();
+    expect(within(attentionRegion).getByRole('button', { name: /Broken task 1/ })).toBeInTheDocument();
+    expect(within(attentionRegion).getByRole('button', { name: /Broken task 2/ })).toBeInTheDocument();
+  });
+
+  it('offers Dismiss for company agents and scripts, and hides delivery-failed Dismiss on Core when unsupported', async () => {
+    const failedCompanyAgent = agent({
+      automation_id: 'co-fail-agent',
+      name: 'Company macro agent',
+      scope: 'company',
+      last_execution: failedDeliveryRun('co-fail-agent'),
+    });
+    const failedCompanyScript = script({
+      automation_id: 'data:co-fail-script',
+      name: 'Company price script',
+      last_execution: {
+        ...scriptRun('data:co-fail-script'),
+        status: 'failed',
+      },
+    });
+    const personalDeliveryFail = agent({
+      automation_id: 'me-df-core',
+      name: 'Personal delivery task',
+      scope: 'personal',
+      last_execution: failedDeliveryRun('me-df-core'),
+    });
+
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted) return emptyPage();
+      if (params?.scope === 'company') {
+        return { data: { automations: [failedCompanyAgent, failedCompanyScript], total: 2 } } as never;
+      }
+      if (params?.scope === 'personal') {
+        return { data: { automations: [personalDeliveryFail], total: 1 } } as never;
+      }
+      return emptyPage();
+    });
+    vi.mocked(api.getAutomationRead).mockImplementation(async (id: string) => {
+      const found = [failedCompanyAgent, failedCompanyScript, personalDeliveryFail].find((t) => t.automation_id === id);
+      if (!found) throw httpError(404, 'missing');
+      return { data: found } as never;
+    });
+
+    const first = renderAt('/automations?view=manage&id=co-fail-agent');
+    const agentPane = await waitFor(() => inspector('Company macro agent'));
+    const dismissAgentBtn = await waitFor(() => agentPane.getByRole('button', { name: label('automation:dismiss') }));
+    fireEvent.click(dismissAgentBtn);
+    await waitFor(() => expect(api.dismissRun).toHaveBeenCalledWith('co-fail-agent', 'exec-co-fail-agent'));
+
+    fireEvent.click(screen.getByRole('button', { name: /Company price script/ }));
+    const scriptPane = await waitFor(() => inspector('Company price script'));
+    const dismissScriptBtn = await waitFor(() => scriptPane.getByRole('button', { name: label('automation:dismiss') }));
+    fireEvent.click(dismissScriptBtn);
+    await waitFor(() => expect(api.dismissRun).toHaveBeenCalledWith('data:co-fail-script', 'run-1'));
+    first.unmount();
+
+    // Core deployment without delivery dismiss support: hide Dismiss on completed delivery-failed run.
+    caps.deliveryDismissSupported = false;
+    renderAt('/automations?view=manage&id=me-df-core');
+    const corePane = await waitFor(() => inspector('Personal delivery task'));
+    await waitFor(() => expect(corePane.getByRole('button', { name: label('automation:edit') })).toBeInTheDocument());
+    expect(corePane.queryByRole('button', { name: label('automation:dismiss') })).not.toBeInTheDocument();
+  });
+
+  it('shows loaded-count search hint when more pages remain, unifies dismissed-disabled counts, and pins mobile toolbar', async () => {
+    const active = agent({ automation_id: 'me-ok', name: 'Active desk', scope: 'personal', next_run_at: NEXT });
+    const paused = agent({ automation_id: 'me-paused', name: 'Paused desk', scope: 'personal', status: 'paused', next_run_at: NEXT });
+    const dismissedOff = agent({
+      automation_id: 'me-off',
+      name: 'Dismissed off desk',
+      scope: 'personal',
+      status: 'disabled',
+      last_execution: {
+        ...failedDeliveryRun('me-off'),
+        status: 'failed',
+        dismissed_at: '2026-12-02T09:00:00Z',
+      },
+    });
+    const attentionOne = agent({
+      automation_id: 'me-attn',
+      name: 'Attention desk',
+      scope: 'personal',
+      status: 'disabled',
+    });
+
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted) return emptyPage();
+      if (params?.scope === 'personal' && params?.status === 'attention') {
+        return { data: { automations: [attentionOne], total: 1 } } as never;
+      }
+      if (params?.scope === 'personal') {
+        return { data: { automations: [active, paused, dismissedOff, attentionOne], total: 64 } } as never;
+      }
+      return emptyPage();
+    });
+
+    mobile.on = true;
+    renderAt('/automations?view=manage');
+
+    const personalRegion = await screen.findByRole('region', { name: label('automation:groupMine') });
+    // Group header shows regular total (64 - 1 pinned = 63).
+    expect(within(personalRegion).getByRole('heading', { level: 2, name: new RegExp(label('automation:groupMine')) }).textContent).toContain('63');
+
+    // Dismissed disabled task joins Paused subgroup (2 paused total) and header census (2 paused, 0 off).
+    const header = screen.getByRole('banner');
+    expect(header.textContent).toContain(label('automation:censusPaused', { count: 2 }));
+    expect(header.textContent).not.toContain(label('automation:censusOff', { count: 1 }));
+    const pausedGroup = personalRegion.querySelector('[data-group="paused"]') as HTMLElement;
+    expect(pausedGroup).toBeTruthy();
+    expect(pausedGroup.textContent).toContain('2');
+
+    // Mobile keeps pinned toolbar + Needs attention outside the independently scrolling scopes container.
+    const mobileRoot = document.querySelector('.automations-manage-mobile') as HTMLElement;
+    expect(mobileRoot).toBeTruthy();
+    expect(mobileRoot.classList.contains('has-form')).toBe(false);
+    const pinnedContainer = mobileRoot.querySelector('.automations-scopes-pinned') as HTMLElement;
+    const scrollContainer = mobileRoot.querySelector('.automations-scopes-scroll') as HTMLElement;
+    expect(pinnedContainer).toBeTruthy();
+    expect(scrollContainer).toBeTruthy();
+    expect(pinnedContainer.contains(screen.getByRole('region', { name: label('automation:groupAttention') }))).toBe(true);
+    expect(scrollContainer.contains(personalRegion)).toBe(true);
+
+    // Searching while more pages exist shows the loaded-count hint.
+    const searchInput = screen.getByRole('searchbox', { name: label('automation:searchPlaceholder') });
+    fireEvent.change(searchInput, { target: { value: 'nonexistent-ticker' } });
+    expect(screen.getByRole('status').textContent).toContain(label('automation:searchLoadedHint', { count: 4 }));
+  });
+
+  it('binds list scroll memory to the inner scopes scroller across Feed and Manage switches', async () => {
+    const active = agent({ automation_id: 'me-scroll', name: 'Scrollable desk', scope: 'personal', next_run_at: NEXT });
+    vi.mocked(api.listAutomations).mockResolvedValue({ data: { automations: [active], total: 1 } } as never);
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted || params?.status === 'attention') return emptyPage();
+      if (params?.scope === 'personal') return { data: { automations: [active], total: 1 } } as never;
+      return emptyPage();
+    });
+
+    renderAt('/automations?view=manage');
+    await screen.findByRole('button', { name: /Scrollable desk/ });
+
+    const innerScroller = document.querySelector('.automations-scopes-scroll') as HTMLDivElement;
+    expect(innerScroller).toBeTruthy();
+    innerScroller.scrollTop = 180;
+    fireEvent.scroll(innerScroller);
+
+    // Switch to Feed and back to Manage.
+    fireEvent.click(screen.getByRole('button', { name: label('automation:viewFeed') }));
+    await waitFor(() => expect(document.querySelector('.automations-scopes-scroll')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: label('automation:viewManage') }));
+
+    await screen.findByRole('button', { name: /Scrollable desk/ });
+    const restoredScroller = document.querySelector('.automations-scopes-scroll') as HTMLDivElement;
+    expect(restoredScroller).toBeTruthy();
+    expect(restoredScroller.scrollTop).toBe(180);
   });
 });

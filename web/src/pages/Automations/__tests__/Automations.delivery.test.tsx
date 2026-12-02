@@ -316,7 +316,7 @@ describe('a delivery record that lands after the run ends', () => {
   });
 });
 
-// DALTON-HOOK(dalton-notify): per-task Feishu/Discord notify switches on Automations page
+// DALTON-HOOK(dalton-notify): per-task notification controls live in the detail inspector (list rows stay read-only)
 describe('per-task Feishu/Discord notify switches on Automations page', () => {
   const PUSHABLE_EARN: Automation = {
     ...AUTOMATION,
@@ -345,30 +345,36 @@ describe('per-task Feishu/Discord notify switches on Automations page', () => {
     return renderWithProviders(<Automations />, { route: '/automations?view=manage' });
   }
 
-  it('shows 推送 switch (default on) only for pushable tasks and grays it out with hint when master switch is off', async () => {
+  it('keeps list rows read-only and shows disabled switch with master-off hint in inspector', async () => {
     renderManageWithNotifyTasks();
 
     const earnSwitch = await screen.findByRole('switch', {
-      name: '推送 dalton-googl-earn-2026q1-t0',
+      name: /dalton-googl-earn-2026q1-t0/,
     });
+    // Switch lives inside the inspector article, never inside the left list nav
+    expect(earnSwitch.closest('article')).toBeInTheDocument();
+    expect(earnSwitch.closest('nav')).toBeNull();
     expect(earnSwitch).toHaveAttribute('aria-checked', 'true');
     expect(earnSwitch).toBeDisabled();
-    expect(screen.getByText('在设置里打开推送总开关')).toBeInTheDocument();
-
-    // Non-pushable watch task does not render a switch
-    expect(
-      screen.queryByRole('switch', { name: '推送 dalton-googl-watch' }),
-    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('automation-notify-master-off-reason')).toBeInTheDocument();
 
     fireEvent.click(earnSwitch);
     expect(prefMocks.mutateAsync).not.toHaveBeenCalled();
+
+    // Selecting the excluded watch task shows patrol reason and no switch
+    fireEvent.click(screen.getByRole('button', { name: /dalton-googl-watch/ }));
+    await waitFor(() => {
+      expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+      expect(screen.getByTestId('automation-notify-section')).toBeInTheDocument();
+    });
   });
 
-  // DALTON-HOOK(dalton-notify): verify toggling per-task switch submits only changed key and reads back override
-  it('saves only the single changed task key and reads back per-task override when master switch 推送总开关 is enabled', async () => {
+  // DALTON-HOOK(dalton-notify): verify toggling per-task switch in inspector submits only changed key and reads back override
+  it('saves only the single changed task key and reads back per-task override when master switch is enabled', async () => {
     prefMocks.preferences = {
       model_preference: {
         dalton_notify_enabled: true,
+        dalton_notify_targets: ['feishu:user:ou_me_1'],
         dalton_notify_overrides: {
           'dalton-nvda-earn-2026q1-tp1': false,
         },
@@ -378,11 +384,11 @@ describe('per-task Feishu/Discord notify switches on Automations page', () => {
     const { unmount } = renderManageWithNotifyTasks();
 
     const earnSwitch = await screen.findByRole('switch', {
-      name: '推送 dalton-googl-earn-2026q1-t0',
+      name: /dalton-googl-earn-2026q1-t0/,
     });
     expect(earnSwitch).not.toBeDisabled();
     expect(earnSwitch).toHaveAttribute('aria-checked', 'true');
-    expect(screen.queryByText('在设置里打开推送总开关')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('automation-notify-master-off-reason')).not.toBeInTheDocument();
 
     fireEvent.click(earnSwitch);
     await waitFor(() => {
@@ -398,8 +404,9 @@ describe('per-task Feishu/Discord notify switches on Automations page', () => {
 
     unmount();
     renderManageWithNotifyTasks();
+    // DALTON-HOOK(dalton-notify): verify inspector notify switch persists override after remount
     const remountedSwitch = await screen.findByRole('switch', {
-      name: '推送 dalton-googl-earn-2026q1-t0',
+      name: /dalton-googl-earn-2026q1-t0/,
     });
     expect(remountedSwitch).toHaveAttribute('aria-checked', 'false');
     // Sibling override remains intact after deep merge

@@ -567,7 +567,9 @@ async def _authorize_run_and_target_in_tx(
                r.log_tail,
                d.job_key AS def_job_key,
                d.enabled AS task_enabled,
-               d.notify_enabled AS task_notify_enabled
+               d.notify_enabled AS task_notify_enabled,
+               d.notify_storage_mode AS task_notify_storage_mode,
+               d.notify_routes AS task_notify_routes
         FROM dalton_data_task_runs r
         LEFT JOIN dalton_data_task_defs d
           ON d.job_key = r.job_key
@@ -651,7 +653,19 @@ async def _authorize_run_and_target_in_tx(
             deny_message="Data-task owner account is not configured.",
         )
 
-    automation = build_data_task_notify_automation(job_key)
+    raw_task_routes = run_row.get("task_notify_routes")
+    automation = build_data_task_notify_automation(
+        job_key,
+        notify_storage_mode=(
+            str(run_row.get("task_notify_storage_mode") or "").strip() or None
+        ),
+        notify_enabled=bool(run_row.get("task_notify_enabled")),
+        notify_routes=(
+            list(raw_task_routes)
+            if isinstance(raw_task_routes, (list, tuple))
+            else None
+        ),
+    )
     allowed_prefs, skip_reason, effective_targets = await evaluate_user_notify_eligibility(
         owner_user_id,
         automation,

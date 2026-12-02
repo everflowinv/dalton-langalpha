@@ -20,6 +20,12 @@ from src.dalton.deployment_credentials.catalog import (
     BATCH1_FIELD_SPECS,
     BATCH2_FIELD_SPECS,
     BATCH3_FIELD_SPECS,
+    BATCH4_ENV_LOCK_ALIASES,
+    BATCH4_FIELD_SPECS,
+    CREDENTIAL_GROUP_SPECS,
+    iter_active_llm_field_specs,
+    iter_all_catalog_llm_field_specs,
+    iter_credential_group_specs,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -166,6 +172,7 @@ def _parse_design_inventory() -> dict[str, set[str]]:
         "B1": set(_TABLE_KEY_RE.findall(doc[idx_b1:idx_b2])),
         "B2_B4": set(_TABLE_KEY_RE.findall(doc[idx_b2:idx_b5])),
         "B5": set(_TABLE_KEY_RE.findall(doc[idx_b5:idx_b6])),
+        "B6": set(_TABLE_KEY_RE.findall(doc[idx_b6:idx_c])),
         "C": set(_TABLE_KEY_RE.findall(doc[idx_c:idx_d])),
         "D": set(_TABLE_KEY_RE.findall(doc[idx_d:idx_16])),
         "exempt_16": set(_INLINE_TOKEN_RE.findall(doc[idx_16:idx_17])),
@@ -377,18 +384,18 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_total = sum(len(inv[c]) for c in categories)
     assert baseline_total == 460, f"Expected 460 baseline env keys across A/B/C/D, got {baseline_total}"
 
-    # §1.7 incremental ledger: 29 standalone A6 + 170 ops C3 + 44 src/gateway/plugin additions (+DALTON_PENDING_FINALIZE_FLUSH_INTERVAL_MS, lane 160) = 243
+    # §1.7 incremental ledger: 29 standalone A6 + 173 ops C3 (+3 incremental-backup deploy keys, lane 174) + 44 src/gateway/plugin additions (+DALTON_PENDING_FINALIZE_FLUSH_INTERVAL_MS, lane 160) = 246
     assert len(inv["1_7_2_a6"]) == 29, f"Expected 29 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
-    assert len(inv["1_7_2_c3"]) == 170, f"Expected 170 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
+    assert len(inv["1_7_2_c3"]) == 173, f"Expected 173 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
     assert len(inv["1_7_3"]) == 44, f"Expected 44 §1.7.3 src/gateway/plugin keys, got {len(inv['1_7_3'])}"
     assert inv["1_7_2_a6"] & inv["1_7_2_c3"] == set()
     assert (inv["1_7_2_a6"] | inv["1_7_2_c3"]) & inv["1_7_3"] == set()
-    assert len(inv["1_7"]) == 243, f"Expected 243 §1.7 archived keys, got {len(inv['1_7'])}"
+    assert len(inv["1_7"]) == 246, f"Expected 246 §1.7 archived keys, got {len(inv['1_7'])}"
 
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 703
+    assert len(baseline_all | inv["1_7"]) == 706
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 6
@@ -410,6 +417,48 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
         f"Batch 3 catalog + 2 kept Weixin URLs differ from §1.3 B5: "
         f"extra={sorted((b3_catalog_names | b5_env_kept) - inv['B5'])}, "
         f"missing={sorted(inv['B5'] - (b3_catalog_names | b5_env_kept))}"
+    )
+
+    # Step 4c': Batch 4 static specs hold the 14 non-LLM fields (archive toggle + 8 embedding +
+    # transcription toggle + 4 whisper; DALTON_EMBEDDING_BASE_URL and DALTON_WHISPER_API_BASE_URL
+    # stay in A6 .env), while the 22 LLM keys are derived dynamically from read-only
+    # providers.json + native_overlay.json (13 active in the default catalog).
+    b4_static_names = {spec.name for spec in BATCH4_FIELD_SPECS}
+    assert len(b4_static_names) == 14
+    assert "DALTON_EMBEDDING_BASE_URL" not in b4_static_names
+    assert "DALTON_WHISPER_API_BASE_URL" not in b4_static_names
+    assert {"DALTON_EMBEDDING_BASE_URL", "DALTON_WHISPER_API_BASE_URL"}.issubset(inv["A"])
+    assert not any(k.endswith("_llm") for k in CREDENTIAL_GROUP_SPECS)
+
+    all_llm_specs = iter_all_catalog_llm_field_specs()
+    b4_llm_names = {spec.name for spec in all_llm_specs}
+    assert len(b4_llm_names) == 22
+    assert len(iter_active_llm_field_specs(env_view={})) == 13
+    assert b4_static_names & b4_llm_names == set()
+
+    b4_catalog_names = b4_static_names | b4_llm_names
+    assert len(b4_catalog_names) == 36
+    b4_aliases = set(BATCH4_ENV_LOCK_ALIASES)
+    assert b4_aliases == {
+        "GOOGLE_API_KEY",
+        "DALTON_TRANSCRIPTION_ENABLED",
+    }
+    assert b4_catalog_names & b4_aliases == set()
+    b4_group_lock_keys = {
+        key
+        for grp in iter_credential_group_specs().values()
+        if grp.batch == 4
+        for key in grp.lock_keys
+    }
+    assert b4_aliases.issubset(b4_group_lock_keys), (
+        f"Batch 4 aliases missing from batch-4 group lock_keys: "
+        f"{sorted(b4_aliases - b4_group_lock_keys)}"
+    )
+    assert len(inv["B6"]) == 38
+    assert b4_catalog_names | b4_aliases == inv["B6"], (
+        f"Batch 4 catalog + 2 compat aliases differ from §1.3 B6: "
+        f"extra={sorted((b4_catalog_names | b4_aliases) - inv['B6'])}, "
+        f"missing={sorted(inv['B6'] - (b4_catalog_names | b4_aliases))}"
     )
 
 
