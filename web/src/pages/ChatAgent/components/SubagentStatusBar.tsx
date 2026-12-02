@@ -59,8 +59,9 @@ function RobotAvatar({ active, terminal }: { active: boolean; terminal: boolean 
  *  status beside it already says the task runs. A model we ship no art for
  *  keeps the robot. */
 function ModelAvatar({ model, active, terminal }: { model: RunModel; active: boolean; terminal: boolean }): React.ReactElement {
-  const { provider, marked } = useRunModelLook(model);
-  if (!marked) return <RobotAvatar active={active} terminal={terminal} />;
+  const { provider, marked, hasCatalogName } = useRunModelLook(model);
+  // DALTON-HOOK(subagent-actual-model): keep robot when model has no catalog display name.
+  if (!marked || !hasCatalogName) return <RobotAvatar active={active} terminal={terminal} />;
   return (
     <div className={AVATAR_BOX} style={{ backgroundColor: 'var(--color-border-muted)' }}>
       <ModelMark provider={provider} className="h-5 w-5" />
@@ -74,13 +75,16 @@ function ModelAvatar({ model, active, terminal }: { model: RunModel; active: boo
  *  row's model does: to the avatar's mark where there is one, and otherwise
  *  to its name alone, since the robot names no model. A screen reader, which
  *  skips the mark, hears the full name either way. */
-function ModelName({ model }: { model: RunModel }): React.ReactElement {
-  const { shown, effort, marked, spoken } = useRunModelLook(model);
+function ModelName({ model }: { model: RunModel }): React.ReactElement | null {
+  const { shown, effort, marked, spoken, hasCatalogName } = useRunModelLook(model);
+  // DALTON-HOOK(subagent-actual-model): omit label when no catalog display name exists.
+  if (!hasCatalogName) return null;
   return (
     <>
       <span
         aria-hidden
         data-testid="subagent-bar-model"
+        title={spoken}
         className={cn(
           'flex min-w-0 shrink-[8] items-center gap-1 overflow-hidden text-xs whitespace-nowrap',
           marked && '@max-sm:hidden',

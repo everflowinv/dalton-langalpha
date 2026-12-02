@@ -30,6 +30,7 @@ import {
 import { putTaskRun, taskRunFromWire, type TaskRunIndex } from '../../session/subagents/taskRuns';
 import { resolveSubagentModelValue } from '../../utils/runModel';
 import { describeMember } from '../messageList/subagentRun/model';
+import { taskRoster } from '../chatView/delegatedWork';
 
 function makeQueryClientWithCatalog(): QueryClient {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -55,7 +56,7 @@ function renderWithCatalog(ui: React.ReactElement) {
   return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
 }
 
-describe('SubagentStatusBar — final model label via RunModelPart', () => {
+describe('SubagentStatusBar — model display via upstream ModelAvatar / ModelName', () => {
   const baseAgent = {
     name: 'Task-k7Xm2p',
     type: 'research',
@@ -64,16 +65,14 @@ describe('SubagentStatusBar — final model label via RunModelPart', () => {
     messages: [],
   };
 
-  it('shows the catalog display name and effort when finalModel is present', () => {
+  it('shows the catalog display name and effort when model is present', () => {
     renderWithCatalog(
       <SubagentStatusBar
-        agent={{
-          ...baseAgent,
-          finalModel: { id: 'gpt-5.4-fallback', provider: 'openai', effort: 'high' },
-        }}
+        agent={baseAgent}
+        model={{ id: 'gpt-5.4-fallback', provider: 'openai', effort: 'high' }}
       />,
     );
-    const label = screen.getByTestId('run-model');
+    const label = screen.getByTestId('subagent-bar-model');
     expect(within(label).getByText('5.4 Fallback')).toBeInTheDocument();
     expect(within(label).getByText('High')).toBeInTheDocument();
     expect(label).toHaveAttribute('title', expect.stringContaining('GPT-5.4 Fallback'));
@@ -83,36 +82,33 @@ describe('SubagentStatusBar — final model label via RunModelPart', () => {
   it('uses runtime displayName for hidden models absent from frontend catalog', () => {
     renderWithCatalog(
       <SubagentStatusBar
-        agent={{
-          ...baseAgent,
-          finalModel: {
-            id: 'internal-hidden-v2',
-            provider: 'openai',
-            displayName: 'Team Hidden Model',
-          },
+        agent={baseAgent}
+        model={{
+          id: 'internal-hidden-v2',
+          provider: 'openai',
+          displayName: 'Team Hidden Model',
         }}
       />,
     );
-    const label = screen.getByTestId('run-model');
+    const label = screen.getByTestId('subagent-bar-model');
     expect(label).toHaveTextContent('Team Hidden Model');
     expect(label).not.toHaveTextContent('internal-hidden-v2');
   });
 
-  it('omits the label when no catalog display name is known (never synthesizes from internal key)', () => {
+  it('omits the label and keeps robot avatar when no catalog display name is known', () => {
     renderWithCatalog(
       <SubagentStatusBar
-        agent={{
-          ...baseAgent,
-          finalModel: { id: 'internal-hidden-no-name', provider: 'openai' },
-        }}
+        agent={baseAgent}
+        model={{ id: 'internal-hidden-no-name', provider: 'openai' }}
       />,
     );
-    expect(screen.queryByTestId('run-model')).toBeNull();
+    expect(screen.queryByTestId('subagent-bar-model')).toBeNull();
+    expect(screen.getByRole('img')).toHaveClass('subagent-avatar-glyph');
   });
 
-  it('renders no model label when finalModel is absent (old record or cancelled before call)', () => {
+  it('renders no model label when model is absent (old record or cancelled before call)', () => {
     renderWithCatalog(<SubagentStatusBar agent={baseAgent} />);
-    expect(screen.queryByTestId('run-model')).toBeNull();
+    expect(screen.queryByTestId('subagent-bar-model')).toBeNull();
   });
 });
 
@@ -303,5 +299,31 @@ describe('resolveSubagentModelValue, taskRunFromWire & describeMember', () => {
     );
     expect(cancelledAfterSwitch?.model).toEqual({ id: 'gpt-5.4-fallback' });
     expect(cancelledAfterSwitch?.model?.provider).toBeUndefined();
+  });
+
+  it('taskRoster prefers finalModel on settled tasks, hides unexecuted admission model, and uses admission model while running', () => {
+    const admission = { id: 'claude-sonnet-4-6-team', provider: 'anthropic' };
+    const fallback = { id: 'gpt-5.4-fallback', provider: 'openai', effort: 'high' };
+    const rows = taskRoster({
+      cards: {},
+      history: {
+        'task:live': { description: 'Running', status: 'running', messages: [], lastActivityMs: 300 },
+        'task:switched': { description: 'Switched', status: 'completed', messages: [], lastActivityMs: 200 },
+        'task:cancelled': { description: 'Cancelled', status: 'cancelled', messages: [], lastActivityMs: 100 },
+      },
+      messages: [],
+      turnStarts: [],
+      workRunning: true,
+      runsOf: (id) => {
+        if (id === 'task:live') return [{ taskId: id, startedAtMs: 300, model: admission }];
+        if (id === 'task:switched') return [{ taskId: id, startedAtMs: 200, finishedAtMs: 250, model: admission, finalModel: fallback }];
+        if (id === 'task:cancelled') return [{ taskId: id, startedAtMs: 100, finishedAtMs: 110, model: admission }];
+        return [];
+      },
+    });
+    const byId = Object.fromEntries(rows.map((r) => [r.id, r.model]));
+    expect(byId['task:live']).toEqual(admission);
+    expect(byId['task:switched']).toEqual(fallback);
+    expect(byId['task:cancelled']).toBeUndefined();
   });
 });

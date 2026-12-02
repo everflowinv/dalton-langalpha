@@ -12,6 +12,7 @@ import {
 } from '../../session/subagents/subagentStatus';
 import type { ReportBackOwedThread } from '../../utils/api';
 import { latestRun, type TaskRun } from '../../session/subagents/taskRuns';
+import { resolveSubagentModelValue } from '../../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 import { preapprovedCardOf } from '../../utils/preapprovedCards';
 import { taskIdFromAgentId } from '../../utils/agentId';
 import { isReportKind } from '../messageList/messagePredicates';
@@ -193,12 +194,14 @@ export function taskRoster({
   for (const [id, draft] of drafts) {
     const running = workRunning && !isTerminalStatus(draft.status);
     if (!staysOnRoster(running, draft.lastActivityMs, turnStarts)) continue;
+    // DALTON-HOOK(subagent-actual-model): show confirmed final model on settled tasks; admission model stands in only while running.
+    const latest = latestRun(runsOf(id));
     rows.push({
       id,
       name: draft.name,
       description: draft.description,
       type: draft.type,
-      model: latestRun(runsOf(id))?.model,
+      model: resolveSubagentModelValue(latest?.finalModel, running ? latest?.model : undefined),
       isMainAgent: false,
       status: draft.status,
       running,
@@ -210,7 +213,8 @@ export function taskRoster({
 }
 
 function sameRunModel(a: RunModel | undefined, b: RunModel | undefined): boolean {
-  return a?.id === b?.id && a?.provider === b?.provider && a?.effort === b?.effort;
+  // DALTON-HOOK(subagent-actual-model): compare displayName alongside id/provider/effort.
+  return a?.id === b?.id && a?.provider === b?.provider && a?.effort === b?.effort && a?.displayName === b?.displayName;
 }
 
 export function rosterTasksEqual(a: readonly RosterTask[], b: readonly RosterTask[]): boolean {

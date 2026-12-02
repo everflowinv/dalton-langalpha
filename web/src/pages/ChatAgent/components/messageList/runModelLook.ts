@@ -11,22 +11,28 @@ import type { RunModel } from '@/types/chat';
  *  the brand word that mark stands for, its effort, and all of it as a screen
  *  reader hears it. */
 export function useRunModelLook(model: RunModel): {
-  provider: string;
+  // DALTON-HOOK(subagent-actual-model): provider may be omitted on final_model; expose whether a catalog display name exists.
+  provider: string | undefined;
   shown: string;
   effort: string | null;
   marked: boolean;
   spoken: string;
+  hasCatalogName: boolean;
 } {
   const { t } = useTranslation();
   const metadata = useModelMetadata();
-  const name = getModelDisplayName(model.id, metadata);
-  const provider = metadata?.[model.id]?.provider ?? model.provider;
+  // DALTON-HOOK(subagent-actual-model): prefer runtime-known catalog displayName (covers hidden models
+  // absent from GET /api/v1/models), then live catalog metadata; fall back to getModelDisplayName when allowed.
+  const catalogName = model.displayName?.trim() || metadata?.[model.id]?.display_name?.trim() || '';
+  const name = catalogName || getModelDisplayName(model.id, metadata);
+  const provider = metadata?.[model.id]?.provider ?? (model.provider || undefined);
   const effort = effortLabelFor(t, model.effort ?? null);
   return {
     provider,
     shown: nameBesideMark(name, provider).shown,
     effort,
-    marked: !!llmProviderArt(provider),
+    marked: !!(provider && llmProviderArt(provider)),
     spoken: effort ? t('chat.runModel.withEffort', { model: name, effort }) : name,
+    hasCatalogName: !!catalogName,
   };
 }

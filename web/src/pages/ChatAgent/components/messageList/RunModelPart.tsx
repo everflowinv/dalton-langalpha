@@ -24,34 +24,50 @@ export function RunModelPart({
   model,
   id,
   yields = false,
+  // DALTON-HOOK(subagent-actual-model): standalone reuse (DetailPanel, WorkflowChildRow) and strict catalog naming.
+  withDot = true,
+  requireDisplayName = false,
+  className,
+  style,
 }: {
   model: RunModel;
   id?: string;
   yields?: boolean;
-}): React.ReactElement {
-  const { provider, shown, effort, marked, spoken } = useRunModelLook(model);
+  withDot?: boolean;
+  requireDisplayName?: boolean;
+  className?: string;
+  style?: React.CSSProperties;
+}): React.ReactElement | null {
+  const { provider, shown, effort, marked, spoken, hasCatalogName } = useRunModelLook(model);
+  // DALTON-HOOK(subagent-actual-model): omit label when no catalog display name exists.
+  if (requireDisplayName && !hasCatalogName) return null;
   const cut = yields && !marked;
+  const badge = (
+    <span
+      aria-hidden
+      data-testid="run-model"
+      title={spoken}
+      className={cn(
+        'inline-flex items-center gap-1 whitespace-nowrap',
+        // Far more eager to shrink than the workspace before it.
+        cut ? 'min-w-0 shrink-[8]' : 'shrink-0',
+        className,
+      )}
+      style={style}
+    >
+      <ModelMark provider={provider} className="h-3 w-3" />
+      <span className={cn('inline-flex min-w-0 items-center gap-1', yields && marked && '@max-sm:hidden')}>
+        <span className={cn(cut && 'min-w-0 truncate')}>{shown}</span>
+        {effort && (
+          <span className={cn('shrink-0 text-(--color-text-tertiary)', yields && '@max-sm:hidden')}>{effort}</span>
+        )}
+      </span>
+    </span>
+  );
   return (
     <>
-      <RunPart>
-        <span
-          aria-hidden
-          data-testid="run-model"
-          className={cn(
-            'inline-flex items-center gap-1 whitespace-nowrap',
-            // Far more eager to shrink than the workspace before it.
-            cut ? 'min-w-0 shrink-[8]' : 'shrink-0',
-          )}
-        >
-          <ModelMark provider={provider} className="h-3 w-3" />
-          <span className={cn('inline-flex min-w-0 items-center gap-1', yields && marked && '@max-sm:hidden')}>
-            <span className={cn(cut && 'min-w-0 truncate')}>{shown}</span>
-            {effort && (
-              <span className={cn('shrink-0 text-(--color-text-tertiary)', yields && '@max-sm:hidden')}>{effort}</span>
-            )}
-          </span>
-        </span>
-      </RunPart>
+      {/* DALTON-HOOK(subagent-actual-model): allow standalone badge without RunPart leading dot. */}
+      {withDot ? <RunPart>{badge}</RunPart> : badge}
       <span id={id} className="sr-only">{spoken}</span>
     </>
   );

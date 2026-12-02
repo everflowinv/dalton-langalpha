@@ -2408,7 +2408,15 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                   // the run detail above is their whole surface.
                   <SubagentStatusBar
                     agent={activeAgent}
-                    model={latestRun(getTaskRuns(activeAgent.id))?.model}
+                    // DALTON-HOOK(subagent-actual-model): show confirmed final model on settled tasks (and workflow child drill-in); admission model stands in only while live.
+                    model={(() => {
+                      const run = latestRun(getTaskRuns(activeAgent.id));
+                      const live = !isTerminalStatus(deriveSubagentStatus(activeAgent));
+                      return resolveSubagentModelValue(
+                        run?.finalModel ?? activeAgent.finalModel,
+                        live ? run?.model : undefined,
+                      );
+                    })()}
                     onSendInstruction={handleSubagentInstruction}
                   />
                 ) : null}

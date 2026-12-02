@@ -88,7 +88,8 @@ function WorkRow({ icon, title, tooltip, kind, model, status, startedAt, clock, 
           </span>
           <span className="flex min-w-0 items-center gap-1.5 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
             <span className="truncate">{kind}</span>
-            {model && <RunModelPart model={model} yields />}
+            {/* DALTON-HOOK(subagent-actual-model): omit label when no catalog display name exists. */}
+            {model && <RunModelPart model={model} yields requireDisplayName />}
             {status === 'running' && clock && (
               <RunPart>
                 <ElapsedClock startedAt={startedAt} className="shrink-0 text-[0.6875rem] text-(--color-text-quaternary)" />
