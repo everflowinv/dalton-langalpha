@@ -1671,7 +1671,8 @@ async def _find_manual_review_pass(
     if status == "missing" or text is None:
         return False, (
             f"手动降级路径没有审稿记录 {sidecar}；下一步：派 dalton-reviewer 审最终稿，"
-            "把它返回的 JSON（verdict/summary/items 覆盖 1–9 项/must_fix/nice_to_have，"
+            "把它返回的 JSON（files〔检查文件列表〕/verdict〔pass 通过 / revise 需修订 / block 不得发布〕/"
+            "summary/items 覆盖 1–9 项/must_fix〔必改项〕/nice_to_have〔可选改进项〕，"
             "审稿人不回填哈希）保存到该路径，并把送审的这份最终稿的 sha256 写入 "
             "draft_sha256 字段"
         )

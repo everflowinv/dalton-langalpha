@@ -441,7 +441,7 @@ def load_agent_body(agent_name: str = "dalton-reviewer") -> str:
     if not path.exists():
         return (
             "你是基金的独立审稿人。只读审稿，输出严格 JSON"
-            "（verdict: pass|revise|block, summary, items 覆盖 1–9 项检查, must_fix, nice_to_have）。"
+            "（files, verdict: pass|revise|block, summary, items 覆盖 1–9 项检查, must_fix, nice_to_have）。"
         )
     from src.dalton.content_assembly import read_assembled_text
 
