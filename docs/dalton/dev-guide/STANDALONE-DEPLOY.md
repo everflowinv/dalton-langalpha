@@ -440,7 +440,7 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
    # 可选：多人或环境共用外部桶时用相对路径前缀隔离，例如 staging/
    STORAGE_KEY_PREFIX=staging/
    ```
-   以上示例适用于首次启动前配置外部主桶或 `STORAGE_KEY_PREFIX`；写完后运行一次 `minio-init`（仅初始化内置辅桶并跳过外部主桶）并重建 `backend` 与 `edge`：
+   以上示例适用于首次启动前配置外部主桶或 `STORAGE_KEY_PREFIX`。全新实例写完后按上文安装步骤正常启动全栈；实例已在运行但还没有业务数据时，运行一次 `minio-init`（仅初始化内置辅桶并跳过外部主桶）并重建 `backend` 与 `edge`：
    ```bash
    docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env run --rm minio-init
    docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env up -d --no-deps backend edge
@@ -470,7 +470,7 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
 
 1. PostgreSQL 逻辑备份 `postgres.dump`（单一事务快照，包含上游与 Dalton 两条迁移链，以及 `workspace_files` 元数据与对象指针；在 `STORAGE_PROVIDER=none` 模式下包含内联文件内容）；
 2. 对象存储归档 `minio-objects.tar.gz`（默认同时归档内置主桶 `dalton-storage` 中的工作区文件/网盘/产物/技能/头像与内置辅桶 `chat-uploads` 中的聊天附件；采用「外部 S3 兼容主桶 + 内置 MinIO 辅桶」拓扑时，分别按两端凭据与前缀归档两桶对象。流式读写并计算逐对象 SHA-256，保留 `ContentType` 与 `targets` 元数据；外部主桶开启版本控制时按切面固定 `VersionId` 拉取，未开启版本控制时在持有 GC 咨询锁期间完成拉取并输出告警）；
-3. 每次备份都包含 `asr-jobs.tar.gz`（打包转写作业卷中的终态作业，没有作业时为空；目标没有转写服务且归档为空时恢复会跳过，归档含作业文件或损坏时恢复会中止启动）；
+3. 每次备份都包含 `asr-jobs.tar.gz`（打包转写作业卷中的终态作业和已有的用量日志 `asr_usage.jsonl`，两者都没有时为空）。恢复时：目标定义了转写服务，归档解压到转写卷后继续启动；目标没有转写服务，归档为空则跳过，归档有内容则中止启动；归档损坏时两种目标都会中止启动；
 4. Caddy 证书与内部 CA 数据归档 `caddy-data.tar.gz`；
 5. `.env` 密钥文件：传入 `--env-passphrase-file` 时使用 OpenSSL AES-256-CBC + PBKDF2（参数写入 `manifest.json`，整体完整性由 `SHA256SUMS` 校验）加密生成 `env.enc`。
 
@@ -837,6 +837,7 @@ bash /tmp/dalton-core-new/scripts/standalone/upgrade.sh \
   - **情形 A：上游链已推进（含“上游迁移成功、Dalton 迁移如 `d049` 随后失败”的半程失败，或“两条迁移链均成功”）**：即使新版尚未产生业务写入，也须执行完整恢复（仅回退 Dalton 迁移会遗留上游已提交的表结构变更）：先执行 `cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env` 从同一升级快照还原 `.env`，再使用 `rsync -a --delete`（带上述排除项）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/` 并恢复 `pre-upgrade-<时间戳>` 镜像标签，最后按上文 §6.2「在已有实例上覆盖恢复（含升级迁移后回滚）」的人工步骤执行全量备份恢复（先核验升级前备份，确认本项目卷清单后 `down -v`，再用 `bash <部署目录>/scripts/standalone/restore.sh --work-dir <部署目录> --skip-edge-build ...` 恢复到空实例）；
   - **情形 B：可明确确认上游链未变化（`alembic_version` 与升级前及旧版 head 完全一致）、仅推进了可逆 Dalton 迁移（如 `d046 -> d049`）且新版尚未产生业务写入**：停止 `channel-gateway`（若启用）、`backend`、`crawler` 后，先按需导出新增审计表，再在维护容器执行 `alembic -c src/dalton/alembic.ini downgrade d046`；核对双链版本与旧版完全一致后，依次执行 `cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env` 从同一升级快照还原 `.env`，使用 `rsync -a --delete`（带上述排除项）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`，通过 `docker tag <镜像>:pre-upgrade-<时间戳> <镜像>:local` 恢复旧镜像并执行 `docker compose ... up -d`，即可无损回到与升级前逐行一致的状态；若新版已产生业务写入，则按情形 A 依次以部署目录绝对路径还原 `.env`、旧发行文件与旧镜像后使用 `restore.sh` 从升级前备份恢复；
 - **快照已创建、部署已被修改且迁移状态不确定（`migrate` 已启动后，迁移前或迁移后未能读到两条链的版本号，或者两条链版本号均未变化）**：由于部分上游迁移会在 `autocommit_block()` 前提交 DDL，版本号未变化仍可能存在表结构改动；仅当可明确确认本次升级无需运行任何上游迁移（`PRE_MIGRATE_UP` 已等于新包上游 `head`）、仅尝试执行了纯事务性 Dalton 迁移（如 `d049`）且失败后完整回滚、双链版本号与升级前完全一致时，直接依次以部署目录绝对路径从同一升级快照还原 `.env`（`cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env`）、将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`、恢复 `pre-upgrade-<时间戳>` 镜像并重新 `up -d`；其余所有情况一律维持 `MIGRATION_STATE="unknown"`，先人工查询当前 `alembic_version` / `alembic_version_dalton` 及表结构并与升级前备份的 `manifest.json` 核对，确认表结构兼容时依次以绝对路径从同一升级快照还原 `.env`、旧发行文件与旧镜像并 `up -d`（若新版后端已经往主桶写过文件，回到旧版之前先停写，用新版 `backend` 执行 `uv run --no-sync python -m src.dalton.storage_refs check --strict`；存在主桶引用时，先按 §5.6 执行 `backfill_workspace_file_blobs.py --reverse --apply` 回迁并复核通过，再还原 `.env`、旧发行文件与旧镜像并切回旧栈），存在表结构差异时依次还原 `.env`、旧发行文件与旧镜像后按 §6.2 人工步骤执行 `restore.sh` 恢复；
+- **保留现有数据回到旧版前（适用于以上所有保留数据库的回退）**：先停写，在还原 `.env`、旧发行文件和旧镜像之前，用新版 `backend` 执行 `uv run --no-sync python -m src.dalton.storage_refs check --strict`。退出码为 `0` 时直接回退；存在主桶对象引用时，先按 §5.6 执行 `backfill_workspace_file_blobs.py --reverse --apply` 回迁再复核。回迁后只剩 `workspace_file_blobs` 登记行导致复核非零时，保持主桶可用，等正常清理（GC）完成后再复核，通过后再回退；
 - **升级后人工回退时补回已解锁的 `.env` 项**：升级成功完成后若需人工回退至旧版本，文件快照还原会保留当前 `.env`。如需恢复升级期间自动释放或经 `--unlock-web-settings` 解除锁定的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE`，先查看升级前自动保存的 `0600` 备份 `<部署目录>/.upgrade-backup/.env.pre-unlock-<时间戳>`（或升级前备份目录），将对应条目补回 `<部署目录>/.env`（或直接整份拷回原 `.env` 并保持 `chmod 600`）；补回 `BRAND_NAME`、`SANDBOX_PROVIDER`、`DALTON_TIMEZONE` 后重建 `backend` 容器即可生效，补回 `VITE_BRAND_NAME` 时需先重新构建 `edge` 镜像再 `up -d`：
   ```bash
   # 查看升级前保留的 4 项原值
