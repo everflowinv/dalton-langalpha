@@ -3216,6 +3216,44 @@ export class ChannelGatewayOrchestrator {
         };
       };
 
+      const applyBackendUploadCaps = (
+        uploadRes:
+          | { stored_in_blob?: boolean; max_total_bytes?: number }
+          | null
+          | undefined,
+      ): void => {
+        if (uploadRes?.stored_in_blob === false) {
+          effectiveInboundFileBytes = Math.min(
+            effectiveInboundFileBytes,
+            MAX_ATTACHMENT_BYTES,
+          );
+          effectiveInboundFileLabel = formatAttachmentSizeLimit(
+            effectiveInboundFileBytes,
+          );
+          const legacyTotalCap =
+            typeof uploadRes.max_total_bytes === "number" &&
+            uploadRes.max_total_bytes > 0
+              ? uploadRes.max_total_bytes
+              : MAX_TOTAL_ATTACHMENT_BYTES;
+          effectiveInboundTotalBytes = Math.min(
+            effectiveInboundTotalBytes,
+            legacyTotalCap,
+          );
+          effectiveInboundTotalLabel = formatAttachmentSizeLimit(
+            effectiveInboundTotalBytes,
+          );
+        } else if (
+          typeof uploadRes?.max_total_bytes === "number" &&
+          uploadRes.max_total_bytes > 0 &&
+          uploadRes.max_total_bytes < effectiveInboundTotalBytes
+        ) {
+          effectiveInboundTotalBytes = uploadRes.max_total_bytes;
+          effectiveInboundTotalLabel = formatAttachmentSizeLimit(
+            effectiveInboundTotalBytes,
+          );
+        }
+      };
+
       const uploaded: UploadedAttachmentRecord[] = [...alreadyUploaded];
       let totalBytes = uploaded.reduce(
         (sum, record) => sum + record.size_bytes,
@@ -3265,9 +3303,13 @@ export class ChannelGatewayOrchestrator {
           }
           const safeErr = findSafeFetchError(err);
           if (safeErr?.code === "size_exceeded") {
+            const actualLimitLabel =
+              safeErr.limitBytes !== undefined
+                ? formatAttachmentSizeLimit(safeErr.limitBytes)
+                : effectiveInboundFileLabel;
             return {
               ok: false,
-              errorMessage: `Attachment "${desc.filename}" exceeds the ${effectiveInboundFileLabel} per-file limit.`,
+              errorMessage: `Attachment "${desc.filename}" exceeds the ${actualLimitLabel} per-file limit.`,
             };
           }
           throw err;
@@ -3414,36 +3456,7 @@ export class ChannelGatewayOrchestrator {
               typeof uploadRes?.size === "number" && Number.isFinite(uploadRes.size)
                 ? uploadRes.size
                 : streamedBytes;
-            if (uploadRes?.stored_in_blob === false) {
-              effectiveInboundFileBytes = Math.min(
-                effectiveInboundFileBytes,
-                MAX_ATTACHMENT_BYTES,
-              );
-              effectiveInboundFileLabel = formatAttachmentSizeLimit(
-                effectiveInboundFileBytes,
-              );
-              const legacyTotalCap =
-                typeof uploadRes.max_total_bytes === "number" &&
-                uploadRes.max_total_bytes > 0
-                  ? uploadRes.max_total_bytes
-                  : MAX_TOTAL_ATTACHMENT_BYTES;
-              effectiveInboundTotalBytes = Math.min(
-                effectiveInboundTotalBytes,
-                legacyTotalCap,
-              );
-              effectiveInboundTotalLabel = formatAttachmentSizeLimit(
-                effectiveInboundTotalBytes,
-              );
-            } else if (
-              typeof uploadRes?.max_total_bytes === "number" &&
-              uploadRes.max_total_bytes > 0 &&
-              uploadRes.max_total_bytes < effectiveInboundTotalBytes
-            ) {
-              effectiveInboundTotalBytes = uploadRes.max_total_bytes;
-              effectiveInboundTotalLabel = formatAttachmentSizeLimit(
-                effectiveInboundTotalBytes,
-              );
-            }
+            applyBackendUploadCaps(uploadRes);
           } catch (uploadErr) {
             inlineChunks = null;
             if (
@@ -3484,9 +3497,13 @@ export class ChannelGatewayOrchestrator {
                   errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
                 };
               }
+              const actualLimitLabel =
+                safeErr.limitBytes !== undefined
+                  ? formatAttachmentSizeLimit(safeErr.limitBytes)
+                  : effectiveInboundFileLabel;
               return {
                 ok: false,
-                errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${effectiveInboundFileLabel} per-file limit.`,
+                errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${actualLimitLabel} per-file limit.`,
               };
             }
             if (
@@ -3557,9 +3574,13 @@ export class ChannelGatewayOrchestrator {
                     errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
                   };
                 }
+                const actualLimitLabel =
+                  safeErr.limitBytes !== undefined
+                    ? formatAttachmentSizeLimit(safeErr.limitBytes)
+                    : bufferFileLimitLabel;
                 return {
                   ok: false,
-                  errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${bufferFileLimitLabel} per-file limit.`,
+                  errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${actualLimitLabel} per-file limit.`,
                 };
               }
               throw streamErr;
@@ -3579,7 +3600,10 @@ export class ChannelGatewayOrchestrator {
               errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
             };
           }
-          totalBytes += byteLength;
+
+          const canPutFeishuBuffer =
+            event.platform === "feishu" &&
+            typeof this.backend.uploadWorkspaceFileStream === "function";
 
           if (weixinTaskController) {
             await assertWeixinAttachmentTaskActive("workspace_write");
@@ -3642,6 +3666,53 @@ export class ChannelGatewayOrchestrator {
               throw uploadErr;
             }
             await assertWeixinAttachmentTaskActive("post_upload");
+          } else if (canPutFeishuBuffer) {
+            const bufferStream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                if (contentBuffer.byteLength > 0) {
+                  controller.enqueue(
+                    new Uint8Array(
+                      contentBuffer.buffer,
+                      contentBuffer.byteOffset,
+                      contentBuffer.byteLength,
+                    ),
+                  );
+                }
+                controller.close();
+              },
+            });
+            try {
+              const uploadRes = await this.backend.uploadWorkspaceFileStream!({
+                userId,
+                workspaceId: targetWorkspaceId,
+                workspacePath,
+                filename: safeFilename,
+                platform: event.platform,
+                stream: bufferStream,
+                mimeType,
+                contentLength: byteLength,
+                priorBytes: totalBytes,
+              });
+              applyBackendUploadCaps(uploadRes);
+            } catch (uploadErr) {
+              if (
+                uploadErr instanceof BackendHttpError &&
+                uploadErr.status === 413
+              ) {
+                const { code, limitLabel } = extractBackend413Info(uploadErr);
+                if (code === "attachment_total_too_large") {
+                  return {
+                    ok: false,
+                    errorMessage: `Total attachment size exceeds the ${limitLabel} per-message limit.`,
+                  };
+                }
+                return {
+                  ok: false,
+                  errorMessage: `Attachment "${downloaded.filename}" exceeds the ${limitLabel} per-file limit.`,
+                };
+              }
+              throw uploadErr;
+            }
           } else {
             try {
               await this.backend.uploadWorkspaceFile(
@@ -3672,6 +3743,7 @@ export class ChannelGatewayOrchestrator {
               throw uploadErr;
             }
           }
+          totalBytes += byteLength;
 
           if (
             INLINE_IMAGE_MIME_TYPES.has(mimeType) &&

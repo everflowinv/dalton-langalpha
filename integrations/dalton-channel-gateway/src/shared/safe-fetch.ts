@@ -30,6 +30,11 @@ export async function defaultResolveHostIps(
   return records.map((r) => r.address);
 }
 
+export interface SafeFetchErrorOptions extends ErrorOptions {
+  /** Effective byte cap that triggered a ``size_exceeded`` failure, when applicable. */
+  limitBytes?: number;
+}
+
 export class SafeFetchError extends Error {
   readonly code:
     | "invalid_url"
@@ -38,15 +43,23 @@ export class SafeFetchError extends Error {
     | "size_exceeded"
     | "http_error"
     | "timeout";
+  readonly limitBytes?: number;
 
   constructor(
     code: SafeFetchError["code"],
     message: string,
-    options?: ErrorOptions,
+    options?: SafeFetchErrorOptions,
   ) {
     super(message, options);
     this.name = "SafeFetchError";
     this.code = code;
+    if (
+      typeof options?.limitBytes === "number" &&
+      Number.isFinite(options.limitBytes) &&
+      options.limitBytes > 0
+    ) {
+      this.limitBytes = options.limitBytes;
+    }
   }
 }
 
@@ -413,6 +426,7 @@ export function createBoundedByteStream(
             throw new SafeFetchError(
               "size_exceeded",
               `Attachment exceeds maximum allowed size of ${maxBytes} bytes`,
+              { limitBytes: maxBytes },
             );
           }
           options.onChunk?.(chunk, totalBytes);
@@ -607,6 +621,7 @@ export async function readStreamWithLimit(
         throw new SafeFetchError(
           "size_exceeded",
           `Attachment exceeds maximum allowed size of ${maxBytes} bytes`,
+          { limitBytes: maxBytes },
         );
       }
       chunks.push(buf);
@@ -1153,6 +1168,7 @@ export async function safeFetchBuffer(
           throw new SafeFetchError(
             "size_exceeded",
             `Attachment Content-Length (${contentLength}) exceeds maximum allowed size of ${maxBytes} bytes`,
+            { limitBytes: maxBytes },
           );
         }
         if (
@@ -1180,6 +1196,7 @@ export async function safeFetchBuffer(
       throw new SafeFetchError(
         "size_exceeded",
         `Attachment size (${buffer.byteLength}) exceeds maximum allowed size of ${maxBytes} bytes`,
+        { limitBytes: maxBytes },
       );
     }
     if (
@@ -1383,6 +1400,7 @@ export async function safeFetchStream(
           throw new SafeFetchError(
             "size_exceeded",
             `Attachment Content-Length (${contentLength}) exceeds maximum allowed size of ${maxBytes} bytes`,
+            { limitBytes: maxBytes },
           );
         }
         if (

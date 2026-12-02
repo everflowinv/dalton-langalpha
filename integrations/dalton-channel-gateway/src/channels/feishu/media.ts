@@ -238,6 +238,7 @@ async function readFeishuResourceResponseBuffer(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        { limitBytes: maxBytes },
       );
     }
     return { buffer: response };
@@ -247,6 +248,7 @@ async function readFeishuResourceResponseBuffer(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        { limitBytes: maxBytes },
       );
     }
     return { buffer: Buffer.from(response) };
@@ -276,6 +278,7 @@ async function readFeishuResourceResponseBuffer(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        { limitBytes: maxBytes },
       );
     }
     return { buffer: response.data, contentType, fileName };
@@ -285,6 +288,7 @@ async function readFeishuResourceResponseBuffer(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        { limitBytes: maxBytes },
       );
     }
     return { buffer: Buffer.from(response.data), contentType, fileName };
@@ -385,6 +389,7 @@ function extractFeishuResourceResponseStream(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
+        { limitBytes: bufferMaxBytes },
       );
     }
     return { buffer: response, sizeBytes: response.byteLength };
@@ -394,6 +399,7 @@ function extractFeishuResourceResponseStream(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
+        { limitBytes: bufferMaxBytes },
       );
     }
     const buf = Buffer.from(response);
@@ -425,6 +431,7 @@ function extractFeishuResourceResponseStream(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
+        { limitBytes: bufferMaxBytes },
       );
     }
     return {
@@ -439,6 +446,7 @@ function extractFeishuResourceResponseStream(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
+        { limitBytes: bufferMaxBytes },
       );
     }
     const buf = Buffer.from(response.data);
@@ -468,6 +476,7 @@ function extractFeishuResourceResponseStream(
       throw new SafeFetchError(
         "size_exceeded",
         `Feishu attachment Content-Length (${contentLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        { limitBytes: maxBytes },
       );
     }
     const bounded = createBoundedByteStream(rawStream, {

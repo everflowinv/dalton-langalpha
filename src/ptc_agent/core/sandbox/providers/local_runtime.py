@@ -470,7 +470,9 @@ def _write_atomic(path: str, data: bytes, mode: int | None = None) -> None:
     ``umask go-w`` does.
     """
     parent, name = posixpath.split(path)
-    tmp = posixpath.join(parent, f".{name}.la-{uuid.uuid4().hex[:8]}")
+    # DALTON-HOOK(channel-attachment-streaming): keep .wsfiles-* staging temp files under the root .wsfiles- backup exclusion prefix
+    prefix = "" if name.startswith(".wsfiles-") else "."
+    tmp = posixpath.join(parent, f"{prefix}{name}.la-{uuid.uuid4().hex[:8]}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     kept = None if mode is not None else _existing_mode(path)
     create_mode = mode if mode is not None else 0o644

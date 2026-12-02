@@ -653,6 +653,10 @@ ALLOWED_HOOKS=(
   # Lane 157: deterministic YAML nesting depth cap on the iterative event scan in
   # user_skills/validate.py so deep frontmatter fails uniformly across recursion limits.
   "frontmatter-depth"
+  # Lane 166: keep SSH/local .wsfiles-* staging temp files under root .wsfiles- exclusion
+  # prefix (_ssh_transport.py, local_runtime.py) and avoid extra BytesIO copy in Docker
+  # _upload_tar (docker.py).
+  "channel-attachment-streaming"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

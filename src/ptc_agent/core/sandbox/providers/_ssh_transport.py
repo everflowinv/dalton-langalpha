@@ -850,7 +850,9 @@ async def run_framed(
 def temp_sibling(path: str) -> str:
     """A hidden name beside *path*, so a rename onto it stays on one filesystem."""
     parent, name = posixpath.split(path)
-    return posixpath.join(parent, f".{name}.la-{uuid.uuid4().hex[:8]}")
+    # DALTON-HOOK(channel-attachment-streaming): keep .wsfiles-* staging temp files under the root .wsfiles- backup exclusion prefix
+    prefix = "" if name.startswith(".wsfiles-") else "."
+    return posixpath.join(parent, f"{prefix}{name}.la-{uuid.uuid4().hex[:8]}")
 
 
 async def write_atomic(

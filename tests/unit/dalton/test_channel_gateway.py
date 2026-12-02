@@ -10982,11 +10982,17 @@ async def test_channel_attachment_chunked_sandbox_real_bytes_and_retry_from_scra
     assert res["size"] == len(payload)
     assert res["sha256"] == expected_sha
 
-    # Final published file holds exact bytes; no staging/part files remain anywhere.
+    # Final published file holds exact bytes; no staging/part/lease files remain anywhere
+    # (only the permanent `.wsfiles-sweep.lock` flock file may exist, and must be unlocked).
     final_file = tmp_path / "uploads" / "feishu" / "om_real" / "verified.bin"
     assert final_file.is_file()
     assert final_file.read_bytes() == payload
-    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".wsfiles-")] == []
+    remaining_wsfiles = [
+        p.name
+        for p in tmp_path.iterdir()
+        if p.name.startswith(".wsfiles-") and p.name != ".wsfiles-sweep.lock"
+    ]
+    assert remaining_wsfiles == []
     assert list((tmp_path / "uploads").rglob(".dalton-*")) == []
 
     # Attempt 1 failed on UNSAFE append -> cleaned stage/part -> Attempt 2 succeeded cleanly.
@@ -11537,4 +11543,249 @@ def test_channel_attachment_route_capability_and_auth_gating(
     assert r_413.status_code == 413
     assert r_413.json()["code"] == "attachment_too_large"
     assert r_413.json()["max_bytes"] == 20 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_channel_attachment_cancel_during_upload_part_waits_for_thread_before_budget_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling during upload_part awaits the worker thread before releasing ByteBudget and aborting."""
+    import threading
+    from src.dalton import channel_attachments as ca_mod
+
+    mib = 1024 * 1024
+    reusable_chunk = b"K" * mib
+    sandbox, _ = _make_attachment_sandbox_stub()
+    _patch_attachment_workspace(monkeypatch, ca_mod, sandbox)
+
+    budget = ca_mod._get_attachment_byte_budget()
+    part_entered = threading.Event()
+    allow_part_exit = threading.Event()
+    part_exited = threading.Event()
+    events: list[str] = []
+
+    def _open_mp(key: str, *, content_type: str) -> str:
+        return "mp-cancel-thread"
+
+    def _upload_part(
+        key: str,
+        upload_id: str,
+        *,
+        part_number: int,
+        data: bytes,
+        content_md5: str,
+    ) -> str:
+        events.append("upload_part_enter")
+        part_entered.set()
+        assert allow_part_exit.wait(timeout=5.0)
+        events.append("upload_part_exit")
+        part_exited.set()
+        return f'"e-{part_number}"'
+
+    def _abort_mp(key: str, upload_id: str) -> bool:
+        events.append("abort_multipart")
+        return True
+
+    _patch_storage_autospec(
+        monkeypatch,
+        ca_mod,
+        {
+            "is_storage_enabled": lambda: True,
+            "multipart_enabled": lambda: True,
+            "open_multipart_upload": _open_mp,
+            "upload_part": _upload_part,
+            "abort_multipart_upload": _abort_mp,
+        },
+    )
+
+    async def _stream_10mb():
+        for _ in range(10):
+            yield reusable_chunk
+
+    task = asyncio.create_task(
+        ca_mod.upload_channel_attachment_stream(
+            request=_StreamingStubRequest(_stream_10mb),  # type: ignore[arg-type]
+            x_user_id="user-attach-1",
+            workspace_id="ws-attach-1",
+            path="uploads/feishu/om_cancel_thread/big.bin",
+            platform="feishu",
+        )
+    )
+
+    # Wait until the worker thread is actively inside storage.upload_part.
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while not part_entered.is_set() and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+    assert part_entered.is_set()
+    assert budget._bytes == ca_mod.STREAM_INGEST_PEAK_BYTES
+
+    # Cancel while upload_part is still blocked in its thread.
+    task.cancel()
+    await asyncio.sleep(0.08)
+
+    # Budget MUST remain held and abort MUST NOT run until the worker thread exits.
+    assert not task.done()
+    assert not part_exited.is_set()
+    assert budget._bytes == ca_mod.STREAM_INGEST_PEAK_BYTES
+    assert "abort_multipart" not in events
+
+    # Unblock the worker thread; task finishes cancellation after thread exit + abort.
+    allow_part_exit.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5.0)
+
+    assert part_exited.is_set()
+    assert events == ["upload_part_enter", "upload_part_exit", "abort_multipart"]
+    assert budget._bytes == 0
+    assert budget._files == 0
+
+
+def test_ssh_and_local_temp_siblings_preserve_wsfiles_backup_exclusion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SSH and local atomic temp siblings for .wsfiles-* staging stay under root .wsfiles- exclusion."""
+    import os
+    import posixpath
+    from ptc_agent.core.sandbox import wsfiles_transfer_runtime as wtr
+    from ptc_agent.core.sandbox.providers import _ssh_transport, local_runtime
+    from src.server.services.persistence.transfer import exclusion_spec
+
+    # SSH temp_sibling
+    ssh_stage_tmp = _ssh_transport.temp_sibling("/work/.wsfiles-relay-att-part-1234")
+    ssh_stage_name = posixpath.basename(ssh_stage_tmp)
+    assert ssh_stage_name.startswith(".wsfiles-relay-att-part-1234.la-")
+    assert not ssh_stage_name.startswith("..")
+
+    ssh_normal_tmp = _ssh_transport.temp_sibling("/work/report.pdf")
+    assert posixpath.basename(ssh_normal_tmp).startswith(".report.pdf.la-")
+
+    # Local _write_atomic captures the exact temp filename created beside the target
+    created_tmps: list[str] = []
+    real_open = os.open
+
+    def _spy_open(path: Any, flags: int, mode: int = 0o777):
+        created_tmps.append(str(path))
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(local_runtime.os, "open", _spy_open)
+    target = tmp_path / ".wsfiles-relay-att-part-abcd"
+    local_runtime._write_atomic(str(target), b"chunk-bytes")
+    assert target.read_bytes() == b"chunk-bytes"
+    assert len(created_tmps) == 1
+    local_tmp_name = Path(created_tmps[0]).name
+    assert local_tmp_name.startswith(".wsfiles-relay-att-part-abcd.la-")
+    assert not local_tmp_name.startswith("..")
+
+    # Verify _Exclusions skips both SSH and local temp filenames at workspace root
+    filt = wtr._Exclusions(exclusion_spec(max_file_bytes=None))
+    probe = tmp_path / local_tmp_name
+    probe.write_bytes(b"in-flight")
+    with os.scandir(tmp_path) as entries:
+        by_name = {e.name: e for e in entries}
+    assert filt.kind(by_name[local_tmp_name], local_tmp_name, at_root=True) is None
+
+
+@pytest.mark.asyncio
+async def test_sandbox_staging_sweep_lock_blocks_cross_process_orphan_sweep(
+    tmp_path: Path,
+) -> None:
+    """sandbox_staging_sweep_lock holds .wsfiles-sweep.lock LOCK_SH so another process's orphan sweep waits."""
+    import os
+    import subprocess
+    import sys
+    from src.dalton.services.relay_staging_guard import sandbox_staging_sweep_lock
+
+    sandbox, _ = _make_attachment_sandbox_stub(real_work_dir=tmp_path)
+    stage_file = tmp_path / ".wsfiles-relay-att-live"
+    part_tmp = tmp_path / ".wsfiles-relay-att-part-live.la-12345678"
+    published_target = tmp_path / "uploads" / "feishu" / "m1" / "done.bin"
+    published_target.parent.mkdir(parents=True, exist_ok=True)
+
+    sweep_script = (
+        "import sys\n"
+        "from ptc_agent.core.sandbox import wsfiles_transfer_runtime as wtr\n"
+        "wtr._sweep_orphan_staging(sys.argv[1], [], sweep_orphans=True)\n"
+    )
+    sweeper: subprocess.Popen[str] | None = None
+    try:
+        async with sandbox_staging_sweep_lock(sandbox, str(tmp_path), ttl_s=30):
+            stage_file.write_bytes(b"active-stage-payload")
+            part_tmp.write_bytes(b"active-part-chunk")
+
+            sweeper = subprocess.Popen(
+                [sys.executable, "-c", sweep_script, str(tmp_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            await asyncio.sleep(0.2)
+
+            # Another worker's orphan sweep MUST block on .wsfiles-sweep.lock and NOT unlink staging files.
+            assert sweeper.poll() is None
+            assert stage_file.exists()
+            assert part_tmp.exists()
+
+            # Simulate atomic publish before releasing the sweep lock.
+            os.replace(stage_file, published_target)
+
+        # Once released, the blocked sweeper proceeds, completes, and cleans up the leftover part_tmp.
+        rc = await asyncio.to_thread(sweeper.wait, 5.0)
+        assert rc == 0, sweeper.stderr.read() if sweeper.stderr else ""
+        assert published_target.read_bytes() == b"active-stage-payload"
+        assert not part_tmp.exists()
+        assert not any(
+            p.name.startswith(".wsfiles-tlock-") for p in tmp_path.iterdir()
+        )
+    finally:
+        if sweeper is not None and sweeper.poll() is None:
+            sweeper.kill()
+            sweeper.wait(timeout=2.0)
+
+
+def test_docker_upload_tar_uses_zero_copy_reader_without_bytesio_chunk_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """docker._upload_tar builds a valid PAX tar without copying chunk data into io.BytesIO(data)."""
+    import io
+    import tarfile
+    from ptc_agent.core.sandbox.providers import docker as docker_mod
+
+    bytesio_args: list[tuple[Any, ...]] = []
+    real_bytesio = io.BytesIO
+
+    def _spy_bytesio(*args: Any, **kwargs: Any):
+        bytesio_args.append(args)
+        return real_bytesio(*args, **kwargs)
+
+    monkeypatch.setattr(docker_mod.io, "BytesIO", _spy_bytesio)
+
+    payload_bytes = b"A" * (128 * 1024 + 37)
+    payload_ba = bytearray(b"B" * (64 * 1024 + 19))
+    raw_tar = docker_mod._upload_tar(
+        [
+            (payload_bytes, "/workspace/a.bin"),
+            (payload_ba, "/workspace/b.bin"),  # type: ignore[list-item]
+        ],
+        uid=1000,
+        gid=1001,
+    )
+
+    # Only the output tar buffer io.BytesIO() is constructed (zero positional args); never BytesIO(data).
+    assert bytesio_args == [()]
+
+    with tarfile.open(fileobj=real_bytesio(raw_tar), mode="r") as tar:
+        m_a = tar.getmember("workspace/a.bin")
+        assert m_a.size == len(payload_bytes)
+        assert m_a.uid == 1000
+        assert m_a.gid == 1001
+        assert m_a.mode == 0o644
+        assert m_a.mtime > 0
+        f_a = tar.extractfile(m_a)
+        assert f_a is not None and f_a.read() == payload_bytes
+
+        m_b = tar.getmember("workspace/b.bin")
+        assert m_b.size == len(payload_ba)
+        f_b = tar.extractfile(m_b)
+        assert f_b is not None and f_b.read() == bytes(payload_ba)
 
