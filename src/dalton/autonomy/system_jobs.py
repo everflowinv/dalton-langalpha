@@ -1915,12 +1915,21 @@ async def rollback_data_task_config(
                 current_enabled=old_enabled,
                 target_enabled=restored_enabled,
             )
-            restored_routes = [
-                str(x).strip()
-                for x in (target_snapshot.get("notify_routes") or [])
-                if isinstance(x, str) and str(x).strip()
-            ]
-            if "notify_enabled" in target_snapshot:
+            raw_target_routes = target_snapshot.get("notify_routes")
+            restored_routes: list[str] | None = (
+                [
+                    str(x).strip()
+                    for x in raw_target_routes
+                    if isinstance(x, str) and str(x).strip()
+                ]
+                if isinstance(raw_target_routes, list)
+                else None
+            )
+            has_target_notify_enabled = (
+                "notify_enabled" in target_snapshot
+                and target_snapshot.get("notify_enabled") is not None
+            )
+            if has_target_notify_enabled:
                 restored_notify_enabled = bool(target_snapshot.get("notify_enabled"))
             else:
                 restored_notify_enabled = bool(def_row.get("notify_enabled"))
@@ -1935,49 +1944,51 @@ async def rollback_data_task_config(
                 if isinstance(locked_prefs, Mapping)
                 else None
             )
-            active_snap = active_entry.get("snapshot")
             if storage_mode == "task_row":
-                raw_row_routes = def_row.get("notify_routes") or []
-                old_routes = [
-                    str(x).strip()
-                    for x in raw_row_routes
-                    if isinstance(x, str) and str(x).strip()
-                ] if isinstance(raw_row_routes, list) else []
-                current_routes_for_wx = old_routes
-            else:
-                current_routes_for_wx = stored_routes_map.get(target, [])
-                if target in stored_routes_map:
-                    old_routes = stored_routes_map[target]
-                elif isinstance(active_snap, Mapping) and isinstance(
-                    active_snap.get("notify_routes"), list
-                ):
-                    old_routes = [
+                raw_row_routes = def_row.get("notify_routes")
+                old_routes: list[str] | None = (
+                    [
                         str(x).strip()
-                        for x in active_snap["notify_routes"]
+                        for x in raw_row_routes
                         if isinstance(x, str) and str(x).strip()
                     ]
-                else:
-                    old_routes = []
+                    if isinstance(raw_row_routes, list)
+                    else None
+                )
+                current_routes_for_wx = old_routes or []
+            else:
+                old_routes = (
+                    stored_routes_map[target] if target in stored_routes_map else None
+                )
+                current_routes_for_wx = old_routes or []
 
-            await _validate_data_task_weixin_route_change(
-                actor_uid=actor_uid,
-                pm_user_id=pm_user_id,
-                old_routes=current_routes_for_wx,
-                new_routes=restored_routes,
-                conn=conn,
-            )
+            if restored_routes is not None:
+                await _validate_data_task_weixin_route_change(
+                    actor_uid=actor_uid,
+                    pm_user_id=pm_user_id,
+                    old_routes=current_routes_for_wx,
+                    new_routes=restored_routes,
+                    conn=conn,
+                )
 
             old_notify_enabled = bool(def_row.get("notify_enabled"))
+            routes_changed = (
+                restored_routes is not None and restored_routes != old_routes
+            )
             if (
                 restored_notify_enabled != old_notify_enabled
-                or restored_routes != old_routes
+                or routes_changed
             ) and actor_tier != "admin":
                 raise PermissionError("仅管理员可回退公司公共数据任务的推送设置")
 
             rollback_changes: dict[str, Any] = {
                 "enabled": {"old": old_enabled, "new": restored_enabled},
-                "notify_routes": {"old": old_routes, "new": restored_routes},
             }
+            if restored_routes is not None:
+                rollback_changes["notify_routes"] = {
+                    "old": old_routes,
+                    "new": restored_routes,
+                }
             if old_cron != restored_cron or "cron_expr" in target_snapshot:
                 rollback_changes["cron_expr"] = {
                     "old": old_cron,
@@ -1991,7 +2002,7 @@ async def rollback_data_task_config(
 
             if (
                 old_notify_enabled != restored_notify_enabled
-                or "notify_enabled" in target_snapshot
+                or has_target_notify_enabled
             ):
                 rollback_changes["notify_enabled"] = {
                     "old": old_notify_enabled,
@@ -2007,7 +2018,7 @@ async def rollback_data_task_config(
             }
             if (
                 storage_mode == "task_row"
-                or "notify_enabled" in target_snapshot
+                or has_target_notify_enabled
                 or old_notify_enabled != restored_notify_enabled
             ):
                 rollback_snapshot["notify_enabled"] = restored_notify_enabled
@@ -2062,16 +2073,27 @@ async def rollback_data_task_config(
                 )
 
             if storage_mode == "task_row":
-                await cur.execute(
-                    """
-                    UPDATE dalton_data_task_defs
-                    SET notify_enabled = %s,
-                        notify_routes = %s,
-                        updated_at = NOW()
-                    WHERE job_key = %s
-                    """,
-                    (restored_notify_enabled, Jsonb(restored_routes), target),
-                )
+                if restored_routes is not None:
+                    await cur.execute(
+                        """
+                        UPDATE dalton_data_task_defs
+                        SET notify_enabled = %s,
+                            notify_routes = %s,
+                            updated_at = NOW()
+                        WHERE job_key = %s
+                        """,
+                        (restored_notify_enabled, Jsonb(restored_routes), target),
+                    )
+                elif restored_notify_enabled != old_notify_enabled:
+                    await cur.execute(
+                        """
+                        UPDATE dalton_data_task_defs
+                        SET notify_enabled = %s,
+                            updated_at = NOW()
+                        WHERE job_key = %s
+                        """,
+                        (restored_notify_enabled, target),
+                    )
             elif restored_notify_enabled != old_notify_enabled:
                 await cur.execute(
                     """
@@ -2083,7 +2105,7 @@ async def rollback_data_task_config(
                     (restored_notify_enabled, target),
                 )
 
-        if storage_mode != "task_row":
+        if storage_mode != "task_row" and restored_routes is not None:
             await _write_pm_data_task_notify_route_in_tx(
                 conn,
                 pm_user_id=pm_user_id,
@@ -2093,7 +2115,11 @@ async def rollback_data_task_config(
         job_entry = await _fetch_single_data_system_job(
             target,
             conn=conn,
-            pm_routes_override=None if storage_mode == "task_row" else restored_routes,
+            pm_routes_override=(
+                None
+                if storage_mode == "task_row" or restored_routes is None
+                else restored_routes
+            ),
         )
 
     await invalidate_user_prefs_cache(pm_user_id)

@@ -944,3 +944,532 @@ async def test_feishu_heading_only_text_skips_with_empty_content(
     assert mark_fn.await_args.kwargs["status"] == "skipped"
     assert mark_fn.await_args.kwargs["reason"] == "empty_content"
     assert mark_fn.await_args.kwargs["error_code"] == "empty_content"
+
+
+@pytest.mark.asyncio
+async def test_company_report_submit_uses_locked_task_row_notify_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 3 #1: real submit_automation_report preserves task-row notify fields via lock_report_execution."""
+    import json
+
+    monkeypatch.setenv("DALTON_ENABLED", "1")
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "1")
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "1")
+    monkeypatch.setattr("src.dalton.settings.is_coverage_units_enabled", lambda: False)
+    monkeypatch.setattr(
+        "src.dalton.database.channel_gateway.get_user_tier",
+        AsyncMock(return_value="admin"),
+    )
+    monkeypatch.setattr(
+        "src.dalton.database.channel_gateway._verify_group_target_deliverable",
+        AsyncMock(return_value=(True, None, "公司报告群")),
+    )
+
+    auto_id = str(uuid4())
+    exec_id = str(uuid4())
+    ws_id = str(uuid4())
+    th_id = str(uuid4())
+    rn_id = str(uuid4())
+    target_group = "feishu:chat:oc_company_report_grp"
+    report_profile = {
+        "profile": "ai-finance-daily",
+        "report_targets": [target_group],
+        "failure_targets": [],
+    }
+    automation_row = {
+        "automation_id": auto_id,
+        "user_id": COMPANY_SYSTEM_USER_ID,
+        "workspace_id": ws_id,
+        "name": "AI 行业日报",
+        "metadata": {"report_profile": report_profile},
+        "delivery_config": {},
+        "scope": "company",
+        "notify_storage_mode": "task_row",
+        "notify_enabled": True,
+        "notify_routes": [target_group],
+    }
+    execution_row = {
+        "automation_execution_id": exec_id,
+        "automation_id": auto_id,
+        "status": "running",
+        "conversation_thread_id": th_id,
+        "conversation_response_id": rn_id,
+        "coverage_unit_id": None,
+        "coverage_unit_version": None,
+        "execution_delivery": None,
+        "execution_delivery_result": None,
+    }
+    stored_rows: list[dict[str, Any]] = []
+
+    class _FakeReportCur:
+        def __init__(self) -> None:
+            self._one: Any = None
+            self._rows: list[dict[str, Any]] = []
+
+        async def __aenter__(self) -> _FakeReportCur:
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            norm = " ".join(sql.split())
+            self._one = None
+            self._rows = []
+            if "pg_advisory_xact_lock" in norm:
+                return
+            if "SELECT automation_id::text AS automation_id FROM automation_executions" in norm:
+                self._one = {"automation_id": auto_id}
+            elif "FROM automations" in norm and "FOR UPDATE" in norm:
+                self._one = dict(automation_row)
+            elif "FROM automation_executions" in norm and "FOR UPDATE" in norm:
+                self._one = dict(execution_row)
+            elif "INSERT INTO dalton_notify_deliveries" in norm:
+                did, eid, aid, uid, ch, tgt, pjson = params
+                stored_rows.append(
+                    {
+                        "delivery_id": str(did),
+                        "execution_id": str(eid),
+                        "automation_id": str(aid),
+                        "user_id": str(uid),
+                        "channel": str(ch),
+                        "target": str(tgt),
+                        "status": "pending",
+                        "attempt_count": 0,
+                        "error_code": None,
+                        "payload_json": json.loads(pjson),
+                    }
+                )
+            elif "FROM dalton_notify_deliveries" in norm and "payload_json->>'report_run_id' <>" in norm:
+                self._one = None
+            elif "FROM dalton_notify_deliveries" in norm:
+                self._rows = list(stored_rows)
+
+        async def fetchone(self) -> Any:
+            return self._one
+
+        async def fetchall(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _FakeReportConn:
+        def cursor(self, **_kw: Any) -> _FakeReportCur:
+            return _FakeReportCur()
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+    @asynccontextmanager
+    async def _fake_conn(_conn: Any = None):
+        yield _FakeReportConn()
+
+    monkeypatch.setattr(reports_db, "get_db_connection", _fake_conn)
+
+    sample_card = {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True},
+        "header": {"title": {"tag": "plain_text", "content": "AI 日报"}},
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": "**核心结论**\n算力需求持续超预期。"}
+            ]
+        },
+    }
+
+    # Company system account has NO legacy preference routes/targets and prefs switch OFF:
+    # real submit_automation_report must still authorize using the locked task row's notify config.
+    resolve_enabled = AsyncMock(return_value=False)
+    resolve_routes = AsyncMock(return_value={})
+    res = await reports_db.submit_automation_report(
+        user_id=COMPANY_SYSTEM_USER_ID,
+        workspace_id=ws_id,
+        thread_id=th_id,
+        run_id=rn_id,
+        automation_id=auto_id,
+        execution_id=exec_id,
+        report_run_id="ai-finance-daily:2026-12-02",
+        material="yes",
+        cards=[sample_card],
+        resolve_enabled_fn=resolve_enabled,
+        resolve_overrides_fn=AsyncMock(return_value={}),
+        resolve_targets_fn=AsyncMock(return_value=[]),
+        resolve_routes_fn=resolve_routes,
+        is_admin_fn=AsyncMock(return_value=True),
+    )
+
+    assert res["ok"] is True, res
+    assert res["created"] is True
+    assert res["targets"] == [target_group]
+    assert len(stored_rows) == 1
+    assert stored_rows[0]["target"] == target_group
+    resolve_enabled.assert_not_awaited()
+    resolve_routes.assert_not_awaited()
+
+    # Flipping notify_enabled=False on the locked task row rejects a new submit via task-row config
+    stored_rows.clear()
+    automation_row["notify_enabled"] = False
+    res_off = await reports_db.submit_automation_report(
+        user_id=COMPANY_SYSTEM_USER_ID,
+        workspace_id=ws_id,
+        thread_id=th_id,
+        run_id=rn_id,
+        automation_id=auto_id,
+        execution_id=exec_id,
+        report_run_id="ai-finance-daily:2026-12-03",
+        material="yes",
+        cards=[sample_card],
+        resolve_enabled_fn=AsyncMock(return_value=True),
+        resolve_overrides_fn=AsyncMock(return_value={}),
+        resolve_targets_fn=AsyncMock(return_value=[]),
+        resolve_routes_fn=AsyncMock(return_value={f"automation:{auto_id}": [target_group]}),
+        is_admin_fn=AsyncMock(return_value=True),
+    )
+    assert res_off["ok"] is False
+    assert res_off["code"] == "toggle_off"
+    assert stored_rows == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_script_schedule_edit_then_notify_off_then_rollback_preserves_group_a(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 3 #2: legacy script schedule edit (null routes) -> notify off -> rollback restores switch without wiping group A."""
+    from src.dalton.autonomy import system_jobs as system_jobs_mod
+    from src.dalton.services import company_script_writes as script_writes
+    from src.server.models.automation import CompanyScriptUpdate
+    from tests.unit.dalton.test_system_jobs import (
+        USER_ID,
+        _InMemoryAutomationsStore,
+        _InMemoryDataTaskStore,
+        _wire_store,
+    )
+
+    store = _InMemoryAutomationsStore()
+    _wire_store(monkeypatch, store)
+    data_store = _InMemoryDataTaskStore()
+    data_store.wire(monkeypatch, {USER_ID: "admin", "internal-a": "internal"})
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "_call_host_bridge",
+        AsyncMock(return_value=(200, {"ok": True, "jobs": []})),
+    )
+    job_key = next(iter(system_jobs_mod._get_data_tasks_manifest_map()))
+
+    data_store.defs[job_key] = {
+        "job_key": job_key,
+        "enabled": True,
+        "paused_by_user": False,
+        "notify_enabled": True,
+        "notify_routes": None,
+        "notify_storage_mode": "legacy",
+        "migration_state": {},
+        "config_version": 1,
+        "active_version": 1,
+        "cron_expr": "0 8 * * *",
+        "timezone": "Asia/Shanghai",
+        "deleted_at": None,
+        "consecutive_failures": 0,
+        "updated_by": USER_ID,
+        "updated_at": "2026-11-08T00:00:00+00:00",
+        "audit_history": [
+            {
+                "version": 1,
+                "prev_version": None,
+                "action": "seed",
+                "snapshot": {
+                    "enabled": True,
+                    "notify_routes": [],
+                    "cron_expr": "0 8 * * *",
+                    "timezone": "Asia/Shanghai",
+                },
+            }
+        ],
+    }
+    data_store.user_model_prefs[USER_ID]["dalton_notify_routes"] = {
+        f"data:{job_key}": ["feishu:chat:oc_group_a"]
+    }
+
+    async def _fake_lock_script(jk: str, *, conn: Any = None) -> dict[str, Any] | None:
+        _ = conn
+        row = data_store.defs.get(jk)
+        return dict(row) if row is not None else None
+
+    async def _fake_update_locked_script(
+        jk: str,
+        *,
+        enabled: bool,
+        paused_by_user: bool,
+        cron_expr: str,
+        timezone: str,
+        config_version: int,
+        active_version: int,
+        updated_by: str,
+        audit_history: list[dict[str, Any]],
+        expected_config_version: int,
+        conn: Any = None,
+    ) -> bool:
+        _ = conn
+        row = data_store.defs[jk]
+        if int(row["config_version"]) != int(expected_config_version):
+            return False
+        row["enabled"] = bool(enabled)
+        row["paused_by_user"] = bool(paused_by_user)
+        row["cron_expr"] = cron_expr
+        row["timezone"] = timezone
+        row["config_version"] = int(config_version)
+        row["active_version"] = int(active_version)
+        row["updated_by"] = updated_by
+        row["audit_history"] = [dict(x) for x in audit_history]
+        return True
+
+    class _CompatCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.rowcount = 1
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            q = " ".join(sql.split())
+            if (
+                q.startswith("UPDATE dalton_data_task_defs")
+                and "SET notify_enabled = %s, config_version = %s" in q
+            ):
+                new_en, new_ver, new_act, upd_by, hist, jk, cur_ver = params
+                row = data_store.defs[str(jk)]
+                if int(row["config_version"]) == int(cur_ver):
+                    row["notify_enabled"] = bool(new_en)
+                    row["config_version"] = int(new_ver)
+                    row["active_version"] = int(new_act)
+                    row["updated_by"] = upd_by
+                    row["audit_history"] = [dict(x) for x in getattr(hist, "obj", hist)]
+                    self.rowcount = 1
+                else:
+                    self.rowcount = 0
+                return
+            await self._inner.execute(sql, params)
+            self.rowcount = getattr(self._inner, "rowcount", 1)
+
+        async def fetchone(self) -> Any:
+            return await self._inner.fetchone()
+
+        async def fetchall(self) -> Any:
+            return await self._inner.fetchall()
+
+    class _CompatConn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def transaction(self) -> Any:
+            return self._inner.transaction()
+
+        @asynccontextmanager
+        async def cursor(self, row_factory: Any = None):
+            async with self._inner.cursor(row_factory=row_factory) as cur:
+                yield _CompatCursor(cur)
+
+    @asynccontextmanager
+    async def _compat_connect(conn: Any = None):
+        _ = conn
+        yield _CompatConn(data_store.conn)
+
+    monkeypatch.setattr("src.server.database.pool.get_db_connection", _compat_connect)
+    monkeypatch.setattr(
+        "src.dalton.database.company_data_tasks.get_db_connection",
+        _compat_connect,
+    )
+    monkeypatch.setattr(
+        "src.dalton.database.company_data_tasks.lock_script_def_for_update",
+        _fake_lock_script,
+    )
+    monkeypatch.setattr(
+        "src.dalton.database.company_data_tasks.update_locked_script_def",
+        _fake_update_locked_script,
+    )
+    monkeypatch.setattr(
+        "src.dalton.database.company_data_tasks.cancel_queued_script_runs",
+        AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(
+        script_writes,
+        "require_company_scope_read_access",
+        AsyncMock(),
+    )
+    monkeypatch.setattr(
+        script_writes,
+        "get_script_automation",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "src.server.database.user.invalidate_user_prefs_cache",
+        AsyncMock(),
+    )
+
+    admin_principal = Principal(user_id=USER_ID, auth="jwt", computer_id=None)
+
+    # Step 1: Schedule change (v1 -> v2) writes notify_routes=None, notify_enabled=True
+    await script_writes.update_company_script(
+        admin_principal,
+        job_key,
+        CompanyScriptUpdate.model_validate(
+            {"cron_expression": "30 9 * * *", "expected_config_version": 1}
+        ),
+    )
+    assert data_store.defs[job_key]["config_version"] == 2
+    assert data_store.defs[job_key]["audit_history"][-1]["snapshot"]["notify_routes"] is None
+    assert data_store.defs[job_key]["audit_history"][-1]["snapshot"]["notify_enabled"] is True
+
+    # Step 2: Turn off notify (v2 -> v3)
+    u3 = await company_svc.update_company_automation_notify(
+        admin_principal,
+        f"data:{job_key}",
+        notify_enabled=False,
+        expected_config_version=2,
+    )
+    assert u3["config_version"] == 3
+    assert data_store.defs[job_key]["notify_enabled"] is False
+
+    # Step 3: Rollback v3 -> v2 (schedule-change version with null notify_routes)
+    rb = await system_jobs_mod.rollback_data_task_config(USER_ID, job_key)
+    assert rb["ok"] is True
+    assert rb["restored_from_version"] == 2
+    assert data_store.defs[job_key]["notify_enabled"] is True
+    assert data_store.user_model_prefs[USER_ID]["dalton_notify_routes"][f"data:{job_key}"] == [
+        "feishu:chat:oc_group_a"
+    ]
+    assert rb["job"]["notify_routes"] == ["feishu:chat:oc_group_a"]
+
+    # Group A still receives notifications
+    allowed, _, targets = await notify_dispatch.evaluate_user_notify_eligibility(
+        USER_ID,
+        data_scheduler.build_data_task_notify_automation(job_key),
+        resolve_enabled_fn=AsyncMock(return_value=True),
+        resolve_overrides_fn=AsyncMock(return_value={}),
+        resolve_targets_fn=AsyncMock(return_value=[]),
+        resolve_routes_fn=AsyncMock(
+            return_value=dict(data_store.user_model_prefs[USER_ID]["dalton_notify_routes"])
+        ),
+        is_admin_fn=AsyncMock(return_value=True),
+    )
+    assert allowed is True
+    assert targets == ["feishu:chat:oc_group_a"]
+
+    # Bonus check: inherited legacy route (absent key in PM prefs) vs explicit [] in seed snapshot:
+    # internal member must NOT be allowed to roll back into explicit [] and truncate inherited routes;
+    # admin rolling back to seed without notify_enabled keeps current notify_enabled.
+    del data_store.user_model_prefs[USER_ID]["dalton_notify_routes"][f"data:{job_key}"]
+    data_store.defs[job_key]["notify_enabled"] = False
+    with pytest.raises(PermissionError, match="管理员"):
+        await system_jobs_mod.rollback_data_task_config("internal-a", job_key)
+    assert f"data:{job_key}" not in data_store.user_model_prefs[USER_ID]["dalton_notify_routes"]
+
+    rb_seed = await system_jobs_mod.rollback_data_task_config(USER_ID, job_key)
+    assert rb_seed["restored_from_version"] == 1
+    assert data_store.defs[job_key]["notify_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_price_move_verdict_without_summary_still_delivers_all_channels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 3 #3: price_move with THESIS_STRENGTHENED and empty summary delivers to Feishu, Discord, and Weixin."""
+    monkeypatch.setenv("DALTON_ENABLED", "1")
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "1")
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "1")
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "1")
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_WEIXIN", "1")
+    monkeypatch.setattr(notify_dispatch, "notify_via_gateway_enabled", lambda: False)
+    monkeypatch.setattr(
+        "src.dalton.services.personal_integration_guard.is_thread_personal_private",
+        AsyncMock(return_value=False),
+    )
+
+    feishu_tgt = "feishu:chat:oc_pm_alert"
+    discord_tgt = "discord:user:123456789012345678"
+    weixin_tgt = "weixin:user:wx_pm_001"
+
+    dispatched: list[tuple[list[str], str, dict[str, Any] | None]] = []
+    gateway_payloads: dict[str, dict[str, Any]] = {}
+
+    class _ClaimRes(tuple):
+        delivery_id: str
+
+        def __new__(cls, claimed: bool, attempt: int, delivery_id: str) -> _ClaimRes:
+            obj = super().__new__(cls, (claimed, attempt))
+            obj.delivery_id = delivery_id
+            return obj
+
+    async def _fake_claim_with_attempt(
+        _eid: str,
+        _ch: str,
+        tgt: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        **_kwargs: Any,
+    ) -> _ClaimRes:
+        did = f"deliv-{tgt}"
+        gateway_payloads[did] = dict(payload or {})
+        return _ClaimRes(True, 1, did)
+
+    async def _fake_post(
+        targets: list[str],
+        text: str,
+        *,
+        card: dict[str, Any] | None = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        dispatched.append((list(targets), text, card))
+        return {"ok": True, "results": [{"target": t, "ok": True} for t in targets]}
+
+    async def _fake_gateway_post(
+        delivery_id: str,
+        *,
+        target: str = "",
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        rec = gateway_payloads.get(delivery_id, {})
+        dispatched.append(([target], str(rec.get("text") or ""), rec.get("card")))
+        return {"ok": True, "results": [{"target": target, "ok": True}]}
+
+    monkeypatch.setattr(
+        notify_dispatch,
+        "claim_target_delivery_with_attempt",
+        _fake_claim_with_attempt,
+    )
+    monkeypatch.setattr(
+        notify_dispatch,
+        "post_automation_gateway_notify",
+        _fake_gateway_post,
+    )
+
+    mark_fn = AsyncMock()
+    sent = await notify_dispatch.on_automation_settled(
+        automation={
+            "automation_id": str(uuid4()),
+            "user_id": "owner-1",
+            "name": "NVDA · 价格异动",
+            "trigger_type": "price_move",
+            "scope": "company",
+            "notify_storage_mode": "task_row",
+            "notify_enabled": True,
+            "notify_routes": [feishu_tgt, discord_tgt, weixin_tgt],
+            "metadata": {"dalton_category": "price_move"},
+        },
+        execution_id="exec-price-move-verdict-only",
+        final_text="",
+        get_verdict_fn=AsyncMock(return_value={"word": "THESIS_STRENGTHENED"}),
+        claim_target_fn=AsyncMock(return_value=True),
+        mark_target_fn=mark_fn,
+        post_notify_fn=_fake_post,
+    )
+
+    assert sent is True
+    sent_targets = [t for batch, _, _ in dispatched for t in batch]
+    assert set(sent_targets) == {feishu_tgt, discord_tgt, weixin_tgt}
+    for _, text, card in dispatched:
+        assert "结论：论点加强" in text
+        assert card is not None
+        assert "结论：论点加强" in card["header"]["subtitle"]["content"]
+    for call in mark_fn.await_args_list:
+        assert call.kwargs.get("reason") != "empty_content"

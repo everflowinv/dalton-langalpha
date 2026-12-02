@@ -7183,7 +7183,8 @@ async def on_automation_settled(
                     return False
 
         resolved_frontend_url = frontend_url_fn()
-        has_feishu_body = bool(
+        has_verdict_body = bool(verdict_label_zh(verdict_word))
+        has_feishu_body = has_verdict_body or bool(
             extract_card_sections(
                 final_text,
                 classification=classification,
@@ -7192,7 +7193,7 @@ async def on_automation_settled(
                 public_base=resolved_frontend_url,
             )
         )
-        has_text_body = bool(
+        has_text_body = has_verdict_body or bool(
             extract_summary_lines(
                 final_text,
                 min_lines=3,

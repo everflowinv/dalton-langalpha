@@ -1744,6 +1744,10 @@ async def lock_report_execution(
         "name": automation.get("name"),
         "metadata": automation.get("metadata"),
         "delivery_config": automation.get("delivery_config"),
+        "scope": automation.get("scope"),
+        "notify_storage_mode": automation.get("notify_storage_mode"),
+        "notify_enabled": automation.get("notify_enabled"),
+        "notify_routes": automation.get("notify_routes"),
         "execution_delivery": (
             execution.get("execution_delivery")
             if "execution_delivery" in execution
