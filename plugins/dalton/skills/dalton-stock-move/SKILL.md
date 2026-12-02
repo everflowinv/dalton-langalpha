@@ -16,7 +16,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 - **硬性门槛**：量化脚本 `move_quant.py` 必须成功且 `data_ok=true` 才能下结论；若最新日线/盘外分钟线未出或数据缺失，立即停止归因并写明原因，严禁凭训练记忆补全。
 - **全部定性线索带出处**：每条新闻、社媒讨论、filing、卖方观点、专家访谈必须带日期、链接或 `doc_id`，且核对发布时间在检索窗口内。
-- **价格触发自动任务的不打扰原则（Beta No-Push Rule）**：当由价格触发自动任务（`dalton-<t>-move-up.json` / `dalton-<t>-move-down.json`）唤醒，且量化判定为 `sector_beta`、同时新闻/X/公告/卖方确认无个股层面事件时，只用 `knowledge_append_verdict` 写一条 `NO_CHANGE`（`progress="none"`，仍必填 `payoff_assessment`），**不向 PM 推送通知**——唯一例外是收尾三问判定赔率变了（`payoff_assessment.changed=true`，典型如板块普跌使股价越过三情景或买点价带）：此时按下方第 7 步写入推送稿、完成两轮 `check_language`，并以推送稿全文作为最后回复。
+- **价格触发自动任务的不打扰原则（Beta No-Push Rule）**：当由价格触发自动任务（`dalton-<t>-move-up.json` / `dalton-<t>-move-down.json`）唤醒，且量化判定为 `sector_beta`、同时新闻/X/公告/卖方确认无个股层面事件时，只用 `knowledge_append_verdict` 写一条 `NO_CHANGE`（`progress="none"`，仍必填 `payoff_assessment`），**不向 PM 推送通知**——唯一例外是收尾三问判定赔率变了（`payoff_assessment.changed=true`，典型如板块普跌使股价越过我们给的估值区间或买入价位）：此时按下方第 7 步写入推送稿、完成两轮 `check_language`，并以推送稿全文作为最后回复。
 
 ---
 
@@ -285,8 +285,8 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
 3. **价格触发推送纪律（只看最终 `verdict` 与 `payoff_assessment`，归因分类不影响）**：
    - 先确定上面第 1 点写入的最终五词 `verdict` 与 `payoff_assessment.changed`：
    - **若最终 `verdict` 为 `NO_CHANGE` 且 `payoff_assessment.changed` 不是 `true`**：**不向 PM 推送消息**，也不写推送稿、不跑语言审查（无论归因分类是 `sector_beta`、`stock_specific` 还是 `mixed`）。
-   - **若最终 `verdict` 为 `NO_CHANGE` 但 `payoff_assessment.changed=true`**：论点没变、赔率变了，仍须向 PM 推送。按 `.agents/skills/dalton-conventions/SKILL.md` §8 把本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`；推送稿 `## 结论` 首句写明"论点未变、赔率变了：<具体原因，如股价跌破三情景 Bear 价带下沿>"，最后回复与该推送稿逐字相同。
-   - **若最终 `verdict` 不是 `NO_CHANGE`**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`，最后回复与该推送稿逐字相同。
+   - **若最终 `verdict` 为 `NO_CHANGE` 但 `payoff_assessment.changed=true`**：基本面看法维持、但当前回报空间变了，仍须向 PM 推送。按 `.agents/skills/dalton-conventions/SKILL.md` §8 把本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`。推送卡片面向 PM 快速阅读：`## 结论` 首句用直白中文说清「发生了什么、对我们的看法有什么影响、要不要动作」，如“基本面看法维持，但当前回报空间变了：股价跌破我们给的悲观估值区间，按当前价算的预期回报（含分红）明显扩大，建议重新评估买入机会”；不用「三情景 / 买点价带 / 情景下沿 / 含息预期回报 / 赔率」等内部术语，少用否定句，结论段关键数字保留 2–3 个（其余放 `## 要点`），最后回复与该推送稿逐字相同。
+   - **若最终 `verdict` 不是 `NO_CHANGE`**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`。推送卡片面向 PM 快速阅读：`## 结论` 一句话说清「发生了什么、对我们的看法有什么影响、要不要动作」，不用「三情景 / 买点价带 / 含息预期回报 / 赔率」等内部术语，少用否定句，结论段关键数字保留 2–3 个（其余放 `## 要点`），最后回复与该推送稿逐字相同。
 
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
 

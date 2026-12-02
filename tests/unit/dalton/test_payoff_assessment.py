@@ -143,7 +143,7 @@ def test_verdicts_md_renders_payoff_and_tolerates_legacy_rows() -> None:
         _verdict(payoff_assessment={"changed": True, "reason": "price_crossed_band"})
     )
     out = render_verdicts_md([moved, unchanged, legacy], ticker="META")
-    assert "赔率变了：股价越过三情景或买点价带" in out
+    assert "赔率变了：股价越过我们的估值区间或买入价位" in out
     assert "赔率未变" in out
     assert "—（未评估）" in out
     assert out.count("| 结论 ID |") == 1  # one table, all rows in it
@@ -212,7 +212,7 @@ async def test_price_move_no_change_with_moved_odds_is_pushed_with_payoff_title(
     post_fn.assert_called_once()
     message_text = post_fn.call_args.args[1]
     card = post_fn.call_args.kwargs["card"]
-    expected = "META · 论点未变、赔率变了：股价越过三情景或买点价带"
+    expected = "META · 基本面看法维持，回报空间变了：股价越过我们的估值区间或买入价位"
     assert message_text.splitlines()[0] == expected
     assert card["header"]["title"]["content"] == expected
 
@@ -257,12 +257,13 @@ def test_title_override_only_replaces_the_headline() -> None:
         final_text="## 结论\n价格跌破价带下沿。\n",
         thread_id="th-1",
         frontend_base_url="https://dalton.example.com",
-        title_override="论点未变、赔率变了：股价越过三情景或买点价带",
+        title_override="基本面看法维持，回报空间变了：股价越过我们的估值区间或买入价位",
     )
     assert (
-        message.splitlines()[0] == "META · 论点未变、赔率变了：股价越过三情景或买点价带"
+        message.splitlines()[0]
+        == "META · 基本面看法维持，回报空间变了：股价越过我们的估值区间或买入价位"
     )
-    assert "结论：论点不变" in message
+    assert "结论：维持原看法" in message
     assert "NO_CHANGE" not in message
     card = build_feishu_notify_card(
         classification_move,
@@ -270,17 +271,17 @@ def test_title_override_only_replaces_the_headline() -> None:
         final_text=None,
         thread_id="th-1",
         frontend_base_url="https://dalton.example.com",
-        title_override="论点未变、赔率变了：股价越过三情景或买点价带",
+        title_override="基本面看法维持，回报空间变了：股价越过我们的估值区间或买入价位",
     )
     assert (
         card["header"]["title"]["content"]
-        == "META · 论点未变、赔率变了：股价越过三情景或买点价带"
+        == "META · 基本面看法维持，回报空间变了：股价越过我们的估值区间或买入价位"
     )
     # Without the override the default headline stays exactly as before.
     default_card = build_feishu_notify_card(
         classification_move, verdict_word="THESIS_WEAKENED"
     )
-    assert default_card["header"]["title"]["content"] == "META · 重大股价异动"
+    assert default_card["header"]["title"]["content"] == "META · 股价异动"
 
 
 @pytest.mark.asyncio
@@ -809,7 +810,8 @@ async def test_price_move_unlock_reads_only_this_workspaces_verdict() -> None:
     assert pushed_own is True
     stubs["post_fn"].assert_called_once()
     assert (
-        "论点未变、赔率变了" in stubs["post_fn"].call_args.args[1].splitlines()[0]
+        "基本面看法维持，回报空间变了"
+        in stubs["post_fn"].call_args.args[1].splitlines()[0]
     )
     # The unlock scoped the lookup to the price_move trigger, same as the gate.
     assert verdict_fn.call_args.kwargs.get("trigger_kind") == "price_move"
@@ -871,7 +873,8 @@ async def test_price_move_unlock_ignores_later_other_trigger_verdict_of_same_run
     assert pushed is True
     stubs["post_fn"].assert_called_once()
     assert (
-        "论点未变、赔率变了" in stubs["post_fn"].call_args.args[1].splitlines()[0]
+        "基本面看法维持，回报空间变了"
+        in stubs["post_fn"].call_args.args[1].splitlines()[0]
     )
 
 

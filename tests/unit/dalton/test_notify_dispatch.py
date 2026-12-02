@@ -81,27 +81,27 @@ async def test_classify_automation_four_categories_and_watch_delta_excluded() ->
     )
     assert c_t0 is not None
     assert c_t0.category == "earnings_t0"
-    assert c_t0.label_zh == "财报 T0 快讯"
+    assert c_t0.label_zh == "财报快讯"
     assert c_t0.scope == "GOOGL"
     assert c_t0.requires_non_no_change_verdict is False
 
     c_tp1 = classify_automation_for_notify({"name": "dalton-nvda-earn-2026q1-tp1"})
     assert c_tp1 is not None
     assert c_tp1.category == "earnings_tp1"
-    assert c_tp1.label_zh == "财报 T+1 深度"
+    assert c_tp1.label_zh == "财报深度点评"
     assert c_tp1.scope == "NVDA"
 
     c_move = classify_automation_for_notify({"name": "dalton-tsla-move-down"})
     assert c_move is not None
     assert c_move.category == "price_move"
-    assert c_move.label_zh == "重大股价异动"
+    assert c_move.label_zh == "股价异动"
     assert c_move.scope == "TSLA"
     assert c_move.requires_non_no_change_verdict is True
 
     c_tm3 = classify_automation_for_notify({"name": "dalton-msft-earn-2026q2-tm3"})
     assert c_tm3 is not None
     assert c_tm3.category == "earnings_tm3"
-    assert c_tm3.label_zh == "财报 T-3 前瞻"
+    assert c_tm3.label_zh == "财报前瞻"
     assert c_tm3.scope == "MSFT"
 
     c_weekly = classify_automation_for_notify({"name": "dalton-director-weekly"})
@@ -1202,8 +1202,8 @@ def test_format_notify_message_and_frontend_url_resolution(
         max_summary_chars=120,
     )
     lines_with_link = msg_with_link.splitlines()
-    assert lines_with_link[0] == "GOOGL · 财报 T0 快讯"
-    assert lines_with_link[1] == "结论：论点加强"
+    assert lines_with_link[0] == "GOOGL · 财报快讯"
+    assert lines_with_link[1] == "结论：原看法增强"
     assert lines_with_link[-1] == "https://dalton.example.com/chat/t/thread-789"
 
     msg_without_link = format_notify_message(
@@ -1570,7 +1570,7 @@ def test_feishu_card_schema_2_0_real_sentences_truncation_and_behaviors_button()
     )
 
     sections = extract_card_sections(structured_md, classification=c_earn)
-    assert [s[0] for s in sections] == ["结论", "要点", "下一步验证", "来源"]
+    assert [s[0] for s in sections] == ["结论", "要点", "下一步关注", "来源"]
     for _, sec_body in sections:
         assert len(sec_body) <= 320
     assert sum(len(s[1]) for s in sections) <= 3000
@@ -1590,7 +1590,7 @@ def test_feishu_card_schema_2_0_real_sentences_truncation_and_behaviors_button()
     assert "url" not in btn_el
     assert btn_el == {
         "tag": "button",
-        "text": {"tag": "plain_text", "content": "在 Dalton 中打开"},
+        "text": {"tag": "plain_text", "content": "查看完整内容"},
         "type": "primary",
         "behaviors": [
             {
@@ -1630,7 +1630,7 @@ def test_feishu_card_schema_2_0_real_sentences_truncation_and_behaviors_button()
     assert card_only_header_and_btn["body"]["elements"] == [
         {
             "tag": "button",
-            "text": {"tag": "plain_text", "content": "在 Dalton 中打开"},
+            "text": {"tag": "plain_text", "content": "查看完整内容"},
             "type": "primary",
             "behaviors": [
                 {
@@ -2110,7 +2110,7 @@ def test_card_section_sentence_boundary_truncation_and_half_sentence_omission() 
     )
     sec_map = dict(sections)
     assert list(sec_map.keys()) == ["结论", "要点"]
-    assert "下一步验证" not in sec_map
+    assert "下一步关注" not in sec_map
 
     concl = sec_map["结论"]
     assert len(concl) <= 50

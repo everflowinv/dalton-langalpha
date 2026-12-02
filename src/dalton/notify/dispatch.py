@@ -339,19 +339,19 @@ def classify_automation_for_notify(
         if stage == "t0":
             return NotifyClassification(
                 category="earnings_t0",
-                label_zh="财报 T0 快讯",
+                label_zh="财报快讯",
                 scope=ticker,
             )
         if stage == "tp1":
             return NotifyClassification(
                 category="earnings_tp1",
-                label_zh="财报 T+1 深度",
+                label_zh="财报深度点评",
                 scope=ticker,
             )
         if stage == "tm3":
             return NotifyClassification(
                 category="earnings_tm3",
-                label_zh="财报 T-3 前瞻",
+                label_zh="财报前瞻",
                 scope=ticker,
             )
 
@@ -360,7 +360,7 @@ def classify_automation_for_notify(
         ticker = _resolve_ticker_label(automation, m_move.group("ticker"))
         return NotifyClassification(
             category="price_move",
-            label_zh="重大股价异动",
+            label_zh="股价异动",
             scope=ticker,
             requires_non_no_change_verdict=True,
         )
@@ -417,15 +417,15 @@ def classify_automation_for_notify(
     if isinstance(meta, Mapping):
         ticker = _resolve_ticker_label(automation, "Home")
         if kind == "earnings_t0":
-            return NotifyClassification("earnings_t0", "财报 T0 快讯", ticker)
+            return NotifyClassification("earnings_t0", "财报快讯", ticker)
         if kind == "earnings_tp1":
-            return NotifyClassification("earnings_tp1", "财报 T+1 深度", ticker)
+            return NotifyClassification("earnings_tp1", "财报深度点评", ticker)
         if kind == "earnings_tm3":
-            return NotifyClassification("earnings_tm3", "财报 T-3 前瞻", ticker)
+            return NotifyClassification("earnings_tm3", "财报前瞻", ticker)
         if kind == "price_move":
             return NotifyClassification(
                 "price_move",
-                "重大股价异动",
+                "股价异动",
                 ticker,
                 requires_non_no_change_verdict=True,
             )
@@ -2173,12 +2173,20 @@ def extract_summary_lines(
 
 
 VERDICT_WORD_LABEL_ZH: dict[str, str] = {
-    "NO_CHANGE": "论点不变",
-    "THESIS_STRENGTHENED": "论点加强",
-    "THESIS_WEAKENED": "论点削弱",
-    "THESIS_BROKEN": "论点失效",
-    "NEW_THESIS": "新论点",
+    "NO_CHANGE": "维持原看法",
+    "THESIS_STRENGTHENED": "原看法增强",
+    "THESIS_WEAKENED": "原看法削弱",
+    "THESIS_BROKEN": "原看法失效",
+    "NEW_THESIS": "形成新看法",
 }
+
+
+def _display_scope(scope: str) -> str:
+    """Render internal workspace scope names in plain Chinese for card titles."""
+    cleaned = (scope or "").strip()
+    if cleaned.lower() == "home":
+        return "全组合"
+    return cleaned
 
 
 def verdict_label_zh(verdict_word: str | None) -> str:
@@ -2199,10 +2207,11 @@ def format_notify_message(
     title_override: str | None = None,
 ) -> str:
     """Format the Chinese plain-text notification message (used for Discord DMs)."""
+    display_scope = _display_scope(classification.scope)
     headline = (
-        f"{classification.scope} · {title_override}"
+        f"{display_scope} · {title_override}"
         if title_override
-        else f"{classification.scope} · {classification.label_zh}"
+        else f"{display_scope} · {classification.label_zh}"
     )
     lines: list[str] = [headline]
 
@@ -2252,8 +2261,16 @@ def _normalize_card_section_name(raw_heading: str) -> str | None:
         return "结论"
     if cleaned in ("要点", "核心要点", "关键变化"):
         return "要点"
-    if cleaned in ("下一步", "下一步验证", "后续验证", "待验证", "下一步观察"):
-        return "下一步验证"
+    if cleaned in (
+        "下一步",
+        "下一步关注",
+        "接下来看什么",
+        "下一步验证",
+        "后续验证",
+        "待验证",
+        "下一步观察",
+    ):
+        return "下一步关注"
     if cleaned in ("来源", "信源", "数据源", "信源与数据口径"):
         return "来源"
     return None
@@ -2315,7 +2332,7 @@ def extract_card_sections(
         else:
             pre_heading_lines.append(raw_line)
 
-    canonical_order = ("结论", "要点", "下一步验证", "来源")
+    canonical_order = ("结论", "要点", "下一步关注", "来源")
     if buckets:
         if any(ln.strip() for ln in pre_heading_lines):
             buckets["结论"] = [*pre_heading_lines, "", *buckets.get("结论", [])]
@@ -2371,10 +2388,11 @@ def build_feishu_notify_card(
         f"{ts_label} · 结论：{cleaned_word}" if cleaned_word else ts_label
     )
     tag_text, tag_color = map_category_to_business_tag(classification.category)
+    display_scope = _display_scope(classification.scope)
     headline = (
-        f"{classification.scope} · {title_override}"
+        f"{display_scope} · {title_override}"
         if title_override
-        else f"{classification.scope} · {classification.label_zh}"
+        else f"{display_scope} · {classification.label_zh}"
     )
 
     header: dict[str, Any] = {
@@ -2445,7 +2463,7 @@ def build_feishu_notify_card(
         elements.append(
             {
                 "tag": "button",
-                "text": {"tag": "plain_text", "content": "在 Dalton 中打开"},
+                "text": {"tag": "plain_text", "content": "查看完整内容"},
                 "type": "primary",
                 "behaviors": [{"type": "open_url", "default_url": target_url}],
             }
@@ -2617,7 +2635,11 @@ def _payoff_change_title(payoff: Mapping[str, Any] | None) -> str:
     if payoff is not None:
         reason = str(payoff.get("reason") or "")
     reason_zh = PAYOFF_REASON_ZH.get(reason)
-    return f"论点未变、赔率变了：{reason_zh}" if reason_zh else "论点未变、赔率变了"
+    return (
+        f"基本面看法维持，回报空间变了：{reason_zh}"
+        if reason_zh
+        else "基本面看法维持，回报空间变了"
+    )
 
 
 def _notify_route_keys(automation: Mapping[str, Any] | None) -> list[str]:

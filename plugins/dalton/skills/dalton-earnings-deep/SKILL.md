@@ -119,7 +119,7 @@ Workflow 结束后（或独立模式完成后），由当前主智能体读取 `
 3. **草稿核验（`check_draft`）与推送稿审查**：
    - 末尾合并为单一 `## 引用` 节：确认报告末尾的 `## 引用` 表存在且每个 `[引用N]` 都能在表里找到（每行一条写出核验目标与括号内来源说明，形如 `[引用1]: evidence:E-20261023-01 （法定财报｜SEC 10-Q｜3Q26 季报｜2026-10-28｜accession ...）` 或 `[引用6]: model:model/<TICKER>-model-v<NN>.xlsx!<估值页>!C12 （本方模型｜远期 EPS，`<估值页>` 填实际工作表名）`）；
    - 调用 `check_draft` 生成数字核验报告 `drafts/<D>-deep-<quarter>.audit.md`；
-   - **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将推送正文写入 `research/push/<D>-earnings-deep-<quarter>.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同。
+   - **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将推送正文写入 `research/push/<D>-earnings-deep-<quarter>.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同。推送卡片面向 PM 快速阅读：`## 结论` 一句话说清「深度复盘的核心变化、对我们的看法和估值有什么影响、要不要动作」，少用否定句，不写 `T+1` 等内部代号和未附中文的英文缩写，把「三情景 / 买点价带 / 含息预期回报 / 赔率」换成「我们给的估值区间 / 我们设的买入价位 / 按当前价算的预期回报（含分红）/ 回报空间」，结论段关键数字保留 2–3 个，其余放 `## 要点`。
 4. **汇报完成前必须过完成契约（`dalton_check_done`）**：
    - 调用 `dalton_check_done(workflow="earnings-deep-update", run_id=<有模型取 research/<D>-deep-<quarter>/.progress.json 里的 run_id；无模型取 research/<D>-deep-<quarter>/.progress.no-model.json 里的 run_id>, params={"ticker": "<TICKER>", "quarter": "<quarter>", "workspace_dir": "<当前工作区路径>", "release_date": "<D>", "model_path": "<模型路径或 null>"})`（与启动时的参数一致；有模型时 `model_path` 传实际路径如 `"model/META-model-v01.xlsx"`，没有模型时传 `null`）；
    - 走手动降级路径（`workflow.enabled` 已关闭、没有 run）时不传 `run_id`，调用 `dalton_check_done(workflow="earnings-deep-update", params={"ticker": "<TICKER>", "quarter": "<quarter>", "workspace_dir": "<当前工作区路径>", "release_date": "<D>", "model_path": "<模型路径或 null>", "manual": true})`（有模型时 `model_path` 传实际路径，没有模型时传 `null`），审稿结论按 `research/<D>-deep-<quarter>/review.json` 核对；
