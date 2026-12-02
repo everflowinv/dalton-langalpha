@@ -1160,23 +1160,28 @@ async def try_dismiss_delivery_failed_execution(
     """Allow dismissing a completed agent execution whose message delivery failed."""
     if not is_dalton_enabled():
         return False
-    async with get_db_connection() as conn:
-        async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                """
-                SELECT
-                    automation_execution_id,
-                    automation_id,
-                    status,
-                    completed_at,
-                    delivery_result
-                FROM automation_executions
-                WHERE automation_execution_id = %s AND automation_id = %s
-                  AND status = 'completed'
-                """,
-                (execution_id, automation_id),
-            )
-            row = await cur.fetchone()
+    try:
+        async with get_db_connection() as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT
+                        automation_execution_id,
+                        automation_id,
+                        status,
+                        completed_at,
+                        delivery_result
+                    FROM automation_executions
+                    WHERE automation_execution_id = %s AND automation_id = %s
+                      AND status = 'completed'
+                    """,
+                    (execution_id, automation_id),
+                )
+                row = await cur.fetchone()
+    except RuntimeError as exc:
+        if "pool is not open" in str(exc).lower():
+            return False
+        raise
     if not row:
         return False
     probe = dict(row)

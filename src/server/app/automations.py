@@ -1068,8 +1068,17 @@ async def dismiss_execution(
         str(parsed.agent_id), str(execution_id), user_id
     )
     if not automation:
-        from src.dalton.services.company_task_read import dismiss_company_agent_execution
+        from src.dalton.database import company_data_tasks as company_data_db
+        from src.dalton.services.company_task_read import (
+            dismiss_company_agent_execution,
+            is_shared_company_agent,
+        )
 
+        identity = await company_data_db.get_automation_owner_identity(
+            str(parsed.agent_id)
+        )
+        if not is_shared_company_agent(identity):
+            raise_not_found("Automation")
         return await dismiss_company_agent_execution(
             principal, str(parsed.agent_id), str(execution_id)
         )
