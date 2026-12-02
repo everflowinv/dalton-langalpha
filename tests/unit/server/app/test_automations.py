@@ -1011,7 +1011,7 @@ async def test_dismiss_on_another_users_automation_writes_nothing(client):
 
     assert resp.status_code == 404
     execs.dismiss_execution.assert_not_awaited()
-    company_dismiss.assert_not_awaited()
+    company_dismiss.assert_not_awaited()  # DALTON-HOOK(automations-ux): other users' tasks never fall through to the company branch
 
 
 # ---------------------------------------------------------------------------
