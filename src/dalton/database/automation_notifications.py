@@ -186,6 +186,16 @@ def _automation_view(row: Mapping[str, Any], payload: Mapping[str, Any]) -> dict
     user_id = str(row.get("user_id") or "").strip()
     if user_id:
         view["user_id"] = user_id
+    if row.get("automation_scope") is not None:
+        view["scope"] = str(row.get("automation_scope") or "").strip()
+    if row.get("automation_notify_storage_mode") is not None:
+        view["notify_storage_mode"] = str(
+            row.get("automation_notify_storage_mode") or ""
+        ).strip()
+    if "automation_notify_enabled" in row:
+        view["notify_enabled"] = row.get("automation_notify_enabled")
+    if "automation_notify_routes" in row:
+        view["notify_routes"] = row.get("automation_notify_routes")
     return view
 
 
@@ -210,7 +220,11 @@ async def _load_delivery_row(cur: Any, delivery_id: str) -> dict[str, Any] | Non
                ae.conversation_thread_id::text AS conversation_thread_id,
                ae.delivery AS execution_delivery,
                ae.delivery_result AS execution_delivery_result,
-               a.workspace_id::text AS workspace_id
+               a.workspace_id::text AS workspace_id,
+               a.scope AS automation_scope,
+               a.notify_storage_mode AS automation_notify_storage_mode,
+               a.notify_enabled AS automation_notify_enabled,
+               a.notify_routes AS automation_notify_routes
         FROM dalton_notify_deliveries d
         LEFT JOIN automation_executions ae
           ON ae.automation_execution_id = CASE

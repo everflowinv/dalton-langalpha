@@ -2513,12 +2513,16 @@ async def test_resolve_and_populate_automation_notify_state_custom_routed_and_bu
     custom_id = str(uuid4())
     custom_auto = {"automation_id": custom_id, "name": "Morning Macro Digest"}
 
-    # Unrouted -> (None, False, None); explicit empty route [] -> still ("custom", True, "default")
+    # Unrouted personal custom task defaults to ("custom", False, "default") so detail pane shows the toggle off;
+    # explicit empty route [] -> ("custom", True, "default")
     assert resolve_automation_notify_state(custom_auto, {}, {}) == (
-        None,
+        "custom",
         False,
-        None,
+        "default",
     )
+    assert resolve_automation_notify_state(
+        custom_auto, {f"automation:{custom_id}": True}, {}
+    ) == ("custom", True, "task")
     assert resolve_automation_notify_state(
         custom_auto, {}, {f"automation:{custom_id}": []}
     ) == ("custom", True, "default")
@@ -2622,6 +2626,142 @@ async def test_resolve_and_populate_automation_notify_state_custom_routed_and_bu
         "target_removed",
         [],
     )
+
+
+@pytest.mark.asyncio
+async def test_unrouted_personal_custom_task_populates_custom_default_off_and_excludes_patrols() -> None:
+    """New personal custom tasks without routes return category='custom', effective=False,
+    while the 4 background patrol patterns stay excluded (None, False, None)."""
+    from src.dalton.notify.dispatch import (
+        evaluate_user_notify_eligibility,
+        resolve_dalton_notify_routes,
+    )
+
+    for patrol_name in (
+        "dalton-nvda-watch",
+        "dalton-nvda-delta",
+        "dalton-director-daily",
+        "dalton-data-health",
+    ):
+        assert resolve_automation_notify_state(
+            {"automation_id": str(uuid4()), "name": patrol_name}, {}, {}
+        ) == (None, False, None)
+
+    now = datetime.now(UTC)
+    new_custom_id = str(uuid4())
+    resp_new = AutomationResponse.model_validate(
+        {
+            "automation_id": new_custom_id,
+            "user_id": "u-1",
+            "name": "My Daily Portfolio Check",
+            "trigger_type": "cron",
+            "cron_expression": "0 8 * * 1-5",
+            "timezone": "Asia/Shanghai",
+            "instruction": "Summarize portfolio moves.",
+            "thread_strategy": "new",
+            "status": "active",
+            "max_failures": 3,
+            "failure_count": 0,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    await populate_automation_notify_state(
+        "u-1",
+        [resp_new],
+        resolve_overrides_fn=create_autospec(
+            resolve_dalton_notify_overrides, return_value={}
+        ),
+        resolve_routes_fn=create_autospec(
+            resolve_dalton_notify_routes, return_value={}
+        ),
+    )
+    assert resp_new.dalton_notify_category == "custom"
+    assert resp_new.dalton_notify_effective is False
+    assert resp_new.dalton_notify_source == "default"
+    assert resp_new.dalton_notify_route_targets == []
+
+    # Even if toggled on without a route, delivery stays gated until a route is saved.
+    allowed, reason, targets = await evaluate_user_notify_eligibility(
+        "u-1",
+        {"automation_id": new_custom_id, "name": "My Daily Portfolio Check"},
+        resolve_enabled_fn=create_autospec(
+            resolve_dalton_notify_enabled, return_value=True
+        ),
+        resolve_overrides_fn=create_autospec(
+            resolve_dalton_notify_overrides,
+            return_value={f"automation:{new_custom_id}": True},
+        ),
+        resolve_targets_fn=create_autospec(
+            resolve_dalton_notify_targets,
+            return_value=["feishu:user:ou_me_1"],
+        ),
+        resolve_routes_fn=create_autospec(
+            resolve_dalton_notify_routes, return_value={}
+        ),
+        is_admin_fn=create_autospec(
+            resolve_dalton_notify_enabled, return_value=False
+        ),
+    )
+    assert (allowed, reason, targets) == (False, "toggle_off", [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_body", [None, "", "   \n\t  "])
+async def test_on_automation_settled_skips_empty_body_and_marks_skipped(
+    empty_body: str | None,
+) -> None:
+    """When a completed run produces no body text, skip push and record skipped/empty_content."""
+    from src.dalton.notify.dispatch import resolve_dalton_notify_routes
+
+    claim_fn = create_autospec(claim_target_delivery, return_value=True)
+    mark_fn = create_autospec(mark_target_delivery, return_value=True)
+    post_fn = create_autospec(
+        post_bridge_notify,
+        return_value={"ok": True, "results": [{"target": "feishu:user:ou_1", "ok": True}]},
+    )
+
+    pushed = await on_automation_settled(
+        automation={
+            "automation_id": str(uuid4()),
+            "name": "dalton-googl-earn-2026q1-t0",
+            "user_id": "u-1",
+        },
+        execution_id="exec-empty-body",
+        thread_id="th-empty-body",
+        final_text=empty_body,
+        resolve_enabled_fn=create_autospec(
+            resolve_dalton_notify_enabled, return_value=True
+        ),
+        resolve_overrides_fn=create_autospec(
+            resolve_dalton_notify_overrides, return_value={}
+        ),
+        resolve_targets_fn=create_autospec(
+            resolve_dalton_notify_targets, return_value=["feishu:user:ou_1"]
+        ),
+        resolve_routes_fn=create_autospec(
+            resolve_dalton_notify_routes, return_value={}
+        ),
+        is_admin_fn=create_autospec(
+            resolve_dalton_notify_enabled, return_value=False
+        ),
+        get_verdict_fn=create_autospec(get_verdict_for_execution, return_value=None),
+        claim_target_fn=claim_fn,
+        mark_target_fn=mark_fn,
+        post_notify_fn=post_fn,
+        frontend_url_fn=create_autospec(
+            get_dalton_frontend_url, return_value="https://dalton.example.com"
+        ),
+    )
+
+    assert pushed is False
+    post_fn.assert_not_called()
+    claim_fn.assert_awaited_once()
+    mark_fn.assert_awaited_once()
+    assert mark_fn.await_args.kwargs["status"] == "skipped"
+    assert mark_fn.await_args.kwargs["error_code"] == "empty_content"
+    assert mark_fn.await_args.kwargs["reason"] == "empty_content"
+    assert mark_fn.await_args.kwargs["expected_status"] == "pending"
 
 
 

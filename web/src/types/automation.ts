@@ -201,6 +201,9 @@ export interface Automation {
   dalton_notify_effective?: boolean | null;
   dalton_notify_source?: string | null;
   dalton_notify_route_targets?: string[] | null;
+  // DALTON-HOOK(automations-ux): report delivery and route confirmation warnings returned by backend
+  report_delivery_warning?: string | null;
+  route_warning?: string | null;
 }
 
 // DALTON-HOOK(report-delivery): structured metadata.report_profile shape & one-time confirmation credential
@@ -322,6 +325,8 @@ export interface ScriptExecutionRead {
   triggered_by_user_id: string | null;
   log_tail: string | null;
   trigger_source: string | null;
+  // DALTON-HOOK(automations-ux): viewer-scoped dismissal timestamp for company script runs
+  dismissed_at?: string | null;
 }
 
 /** A company manifest script. Agent fields (instruction, trigger, user,
@@ -373,11 +378,13 @@ export interface ScriptAutomationRunRead extends ScriptExecutionRead {
 /** One row of the shared run page. */
 export type AutomationRunRead = AgentAutomationRunRead | ScriptAutomationRunRead;
 
-/** `{automations, total}` from `GET /api/v1/automations`. */
+/** `{automations, total, truncated?}` from `GET /api/v1/automations`. */
 export interface AutomationReadList {
   automations: AutomationRead[];
   /** Server total for the filter, not `automations.length`. */
   total: number;
+  /** True when an unpaginated `status=attention` read hit the server hard cap. */
+  truncated?: boolean;
 }
 
 /** `{executions, has_more}` from the feed and from one task's run page. */

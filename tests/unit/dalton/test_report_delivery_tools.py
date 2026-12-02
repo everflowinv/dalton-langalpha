@@ -1567,7 +1567,11 @@ async def test_admin_notify_throttles_within_10_minutes_sends_per_target_and_dis
         "populate_automation_notify_state",
         create_autospec(notify_dispatch.populate_automation_notify_state, return_value=None),
     )
-    dismiss_resp = await automations_app.dismiss_execution(UUID(_AUTO_UUID), UUID(_EXEC_UUID), _OWNER)
+    from src.server.dependencies.principal import Principal
+
+    dismiss_resp = await automations_app.dismiss_execution(
+        _AUTO_UUID, UUID(_EXEC_UUID), Principal(user_id=_OWNER, auth="session")
+    )
     assert dismiss_resp.report_delivery_warning is None
 
 

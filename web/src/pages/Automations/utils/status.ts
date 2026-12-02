@@ -43,16 +43,30 @@ export function isAutomationRunning(a: Automation): boolean {
   return a.status === 'executing' || (!!a.last_execution && isRunLive(a.last_execution.status));
 }
 
-export type AutomationGroup = 'attention' | 'scheduled' | 'watching' | 'finished';
+export type AutomationGroup = 'attention' | 'scheduled' | 'watching' | 'paused' | 'finished'; // DALTON-HOOK(automations-ux)
 
-export const GROUP_ORDER: readonly AutomationGroup[] = ['attention', 'scheduled', 'watching', 'finished'];
+export const GROUP_ORDER: readonly AutomationGroup[] = ['attention', 'scheduled', 'watching', 'paused', 'finished']; // DALTON-HOOK(automations-ux)
 
 export const GROUP_LABEL_KEY: Record<AutomationGroup, string> = {
   attention: 'automation:groupAttention',
   scheduled: 'automation:groupScheduled',
   watching: 'automation:groupWatching',
+  paused: 'automation:groupPaused', // DALTON-HOOK(automations-ux)
   finished: 'automation:groupFinished',
 };
+
+// DALTON-HOOK(automations-ux): completed runs with failed delivery and unconfirmed outbound warnings enter Needs attention
+export function isDeliveryFailedRun(
+  run: Pick<AutomationExecution, 'status' | 'delivery_summary' | 'delivery_result' | 'completed_at'>,
+): boolean {
+  if (run.status !== 'completed') return false;
+  const summary = resolveExecutionDelivery(run);
+  return summary?.status === 'failed' || summary?.status === 'partial_failed';
+}
+
+export function hasDeliveryWarning(a: Automation): boolean {
+  return Boolean(a.report_delivery_warning?.trim() || a.route_warning?.trim());
+}
 
 /**
  * Disabled means the server switched it off, after too many failures or a key
@@ -63,10 +77,19 @@ export const GROUP_LABEL_KEY: Record<AutomationGroup, string> = {
  * run, so a newer run that fails is not dismissed and asks again.
  */
 export function needsAttention(a: Automation): boolean {
-  if (a.last_execution?.dismissed_at) return false;
-  if (a.status === 'disabled') return true;
   if (a.status === 'paused') return false;
-  return !isAutomationRunning(a) && !!a.last_execution && isRunFailed(a.last_execution.status);
+  const dismissed = Boolean(a.last_execution?.dismissed_at);
+  if (!dismissed) {
+    if (a.status === 'disabled') return true;
+    if (!isAutomationRunning(a) && !!a.last_execution) {
+      if (isRunFailed(a.last_execution.status)) return true;
+      // DALTON-HOOK(automations-ux): completed runs with failed message delivery need attention until dismissed
+      if (isDeliveryFailedRun(a.last_execution)) return true;
+    }
+  }
+  // DALTON-HOOK(automations-ux): unconfirmed report delivery / route warnings enter Needs attention
+  if (!isAutomationRunning(a) && hasDeliveryWarning(a)) return true;
+  return false;
 }
 
 /**
@@ -77,13 +100,30 @@ export function needsAttention(a: Automation): boolean {
  * ends, and the reader gets the choice any failed run gets, another try, or a
  * pause while there is still one to pause.
  */
-export type AttentionKind = 'key_rejected' | 'switched_off' | 'usage_limit' | 'claude_plan' | 'plan_limit' | 'failed';
+export type AttentionKind =
+  | 'key_rejected'
+  | 'switched_off'
+  | 'usage_limit'
+  | 'claude_plan'
+  | 'plan_limit'
+  | 'failed'
+  | 'delivery_failed' // DALTON-HOOK(automations-ux)
+  | 'delivery_unconfirmed'; // DALTON-HOOK(automations-ux)
 
 export function attentionKind(a: Automation): AttentionKind | null {
   if (!needsAttention(a)) return null;
-  if (a.status === 'disabled') return isKeyRejected(a) ? 'key_rejected' : 'switched_off';
-  const reason = a.last_execution?.failure_reason;
-  return reason === 'usage_limit' || reason === 'claude_plan' || reason === 'plan_limit' ? reason : 'failed';
+  const dismissed = Boolean(a.last_execution?.dismissed_at);
+  if (!dismissed) {
+    if (a.status === 'disabled') return isKeyRejected(a) ? 'key_rejected' : 'switched_off';
+    if (a.last_execution && isRunFailed(a.last_execution.status)) {
+      const reason = a.last_execution.failure_reason;
+      return reason === 'usage_limit' || reason === 'claude_plan' || reason === 'plan_limit' ? reason : 'failed';
+    }
+    // DALTON-HOOK(automations-ux): completed run whose message delivery failed
+    if (a.last_execution && isDeliveryFailedRun(a.last_execution)) return 'delivery_failed';
+  }
+  if (hasDeliveryWarning(a)) return 'delivery_unconfirmed';
+  return 'failed';
 }
 
 function isKeyRejected(a: Automation): boolean {
@@ -135,21 +175,24 @@ export function automationCensus(automations: readonly Automation[]): Automation
   const census: AutomationCensus = { running: 0, attention: 0, scheduled: 0, watching: 0, paused: 0, off: 0, finished: 0 };
   for (const a of automations) {
     if (isAutomationRunning(a)) census.running += 1;
-    if (needsAttention(a)) census.attention += 1;
-    else if (isUpcoming(a)) census.scheduled += 1;
-    else if (isWatching(a)) census.watching += 1;
-    else if (a.status === 'paused') census.paused += 1;
-    else if (a.status === 'disabled') census.off += 1;
-    else if (hasEnded(a)) census.finished += 1;
+    // DALTON-HOOK(automations-ux): classify header census via automationGroup so top bar, group headings, and Paused subgroup agree
+    const group = automationGroup(a);
+    if (group === 'attention') census.attention += 1;
+    else if (group === 'scheduled') census.scheduled += 1;
+    else if (group === 'watching') census.watching += 1;
+    else if (group === 'paused') census.paused += 1;
+    else if (group === 'finished') census.finished += 1;
   }
   return census;
 }
 
-/** The manage list's grouping, by kind: a paused cron stays under Scheduled
- *  there, since it is still a schedule. What runs next is isUpcoming. */
+/** The manage list's grouping, by kind and state: paused and dismissed-off
+ *  tasks sit in their own collapsible subgroup so group counts match the header census. */
 export function automationGroup(a: Automation): AutomationGroup {
   if (needsAttention(a)) return 'attention';
   if (hasEnded(a)) return 'finished';
+  // DALTON-HOOK(automations-ux): separate paused/off tasks from active scheduled/watching groups
+  if (!isAutomationRunning(a) && (a.status === 'paused' || a.status === 'disabled')) return 'paused';
   return a.trigger_type === 'price' ? 'watching' : 'scheduled';
 }
 
@@ -196,6 +239,9 @@ const STATE_UI: Record<AutomationState, StatusUi> = {
   claude_plan: { labelKey: 'automation:stateClaudePlan', Icon: AlertCircle, color: DANGER, danger: true },
   plan_limit: { labelKey: 'automation:statePlanLimit', Icon: AlertCircle, color: DANGER, danger: true },
   failed: { labelKey: 'automation:stateLastRunFailed', Icon: AlertCircle, color: DANGER, danger: true },
+  // DALTON-HOOK(automations-ux): status UI for delivery failure and unconfirmed outbound targets
+  delivery_failed: { labelKey: 'automation:deliveryStatusFailed', Icon: AlertTriangle, color: DANGER, danger: true },
+  delivery_unconfirmed: { labelKey: 'automation:stateDeliveryUnconfirmed', Icon: AlertTriangle, color: DANGER, danger: true },
   paused: { labelKey: 'automation:statePaused', Icon: Pause, color: 'var(--color-text-tertiary)' },
   off: { labelKey: 'automation:stateDisabled', Icon: Pause, color: 'var(--color-text-tertiary)' },
   finished: { labelKey: 'automation:stateFinished', Icon: null, color: 'var(--color-text-tertiary)' },
@@ -227,17 +273,32 @@ export interface AutomationActions {
   canDismiss: boolean;
 }
 
-export function automationActions(a: Automation): AutomationActions {
+export interface AutomationActionOptions {
+  // DALTON-HOOK(automations-ux): gate completed-run delivery-failure dismiss on server support
+  allowDeliveryDismiss?: boolean;
+}
+
+export function automationActions(
+  a: Automation,
+  options?: AutomationActionOptions,
+): AutomationActions {
   const state = automationState(a);
   const canRun = a.status !== 'disabled';
   const runBusy = state === 'waiting' || state === 'running';
+  const allowDeliveryDismiss = options?.allowDeliveryDismiss ?? true;
   return {
     canPause: a.status === 'active' && (a.trigger_type !== 'once' || !!a.next_run_at),
     canResume: a.status === 'paused' || a.status === 'disabled',
     canRun,
     runBusy,
     remedy: !canRun ? 'resume' : runBusy ? null : 'retry',
-    canDismiss: needsAttention(a) && !!a.last_execution && isRunFailed(a.last_execution.status),
+    // DALTON-HOOK(automations-ux): allow dismissing completed delivery-failed runs only when supported by the server
+    canDismiss:
+      needsAttention(a) &&
+      !!a.last_execution &&
+      !a.last_execution.dismissed_at &&
+      (isRunFailed(a.last_execution.status) ||
+        (allowDeliveryDismiss && isDeliveryFailedRun(a.last_execution))),
   };
 }
 
@@ -290,7 +351,15 @@ export type RowTrailing =
 
 export function rowTrailing(a: Automation, group: AutomationGroup): RowTrailing {
   const state = automationState(a);
-  if (state === 'waiting' || state === 'running' || state === 'paused' || state === 'off') {
+  // DALTON-HOOK(automations-ux): surface delivery_failed and delivery_unconfirmed state labels at row end
+  if (
+    state === 'waiting' ||
+    state === 'running' ||
+    state === 'paused' ||
+    state === 'off' ||
+    state === 'delivery_failed' ||
+    state === 'delivery_unconfirmed'
+  ) {
     return { kind: 'state', labelKey: STATE_UI[state].labelKey };
   }
   if (group === 'scheduled' && a.next_run_at) return { kind: 'next', at: a.next_run_at };

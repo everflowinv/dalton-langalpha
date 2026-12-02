@@ -5,6 +5,8 @@ import { HeaderButton } from '@/components/mcp/McpPrimitives';
 import { ErrorLink } from '@/components/ui/error-banner';
 import { useLocale } from '@/hooks/useLocale';
 import { useNow } from '@/hooks/useNow';
+// DALTON-HOOK(automations-ux): gate completed delivery-failure dismiss on server capability
+import { useCapabilities } from '@/hooks/useCapabilities';
 import { relativeTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import type { Automation } from '@/types/automation';
@@ -168,12 +170,15 @@ function AttentionRow({
   onOpen: () => void;
 }) {
   const { t } = useTranslation();
+  const { deliveryDismissSupported = false } = useCapabilities(); // DALTON-HOOK(automations-ux)
   const locale = useLocale();
   const now = useNow();
   const openThread = useOpenThread();
   const kind = attentionKind(a);
   const ui = automationStatusUi(a);
-  const { canPause, canDismiss, remedy } = automationActions(a);
+  const { canPause, canDismiss, remedy } = automationActions(a, {
+    allowDeliveryDismiss: deliveryDismissSupported,
+  });
   const last = a.last_execution;
 
   const links = attentionLinks(a);
@@ -194,6 +199,15 @@ function AttentionRow({
       // holds the pause.
       quoted = !!last?.error_message;
       reason = last?.error_message || t(ui.labelKey);
+      break;
+    // DALTON-HOOK(automations-ux): surface delivery failure and unconfirmed outbound target reasons in the feed rail
+    case 'delivery_failed':
+      quoted = !!last?.delivery_summary?.failure_reason;
+      reason = last?.delivery_summary?.failure_reason || t('automation:deliveryStatusFailed');
+      break;
+    case 'delivery_unconfirmed':
+      quoted = !!(a.report_delivery_warning || a.route_warning);
+      reason = a.report_delivery_warning || a.route_warning || t('automation:deliveryUnconfirmedReason');
       break;
     default:
       reason = t('automation:lastRunFailedAgo', { when: relativeTime(last?.completed_at, locale, now) });

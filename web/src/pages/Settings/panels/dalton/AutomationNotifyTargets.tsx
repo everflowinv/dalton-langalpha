@@ -359,12 +359,21 @@ export function AutomationNotifyTargets({
         {checked && <Check className="h-3 w-3 text-white" />}
       </span>
       <span className="flex min-w-0 flex-col">
-        <span style={{ color: 'var(--color-text-primary)' }}>{title}</span>
-        <span className="font-mono text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
+        <span className="truncate" title={title} style={{ color: 'var(--color-text-primary)' }}>{title}</span>
+        <span className="truncate font-mono text-[11px]" title={sub} style={{ color: 'var(--color-text-tertiary)' }}>
           {sub}
         </span>
       </span>
     </button>
+  );
+
+  const selectionLabel = notifyTargetsSelectionLabel(
+    selectedPersonal,
+    selectedGroupTargets,
+    effectiveLabels,
+    groupName,
+    t('dalton.notify.targetsNone'),
+    '仅个人目标',
   );
 
   return (
@@ -377,18 +386,12 @@ export function AutomationNotifyTargets({
           <button
             type="button"
             aria-label={`推送目标 ${automation.name}`}
-            className="inline-flex items-center gap-0.5 text-xs"
+            title={selectionLabel}
+            className="inline-flex max-w-[200px] items-center gap-0.5 text-xs"
             style={{ color: 'var(--color-text-secondary)' }}
           >
-            {notifyTargetsSelectionLabel(
-              selectedPersonal,
-              selectedGroupTargets,
-              effectiveLabels,
-              groupName,
-              t('dalton.notify.targetsNone'),
-              '仅个人目标',
-            )}
-            <ChevronDown className="h-3 w-3" />
+            <span className="truncate">{selectionLabel}</span>
+            <ChevronDown className="h-3 w-3 shrink-0" />
           </button>
         </PopoverTrigger>
         <PopoverContent align="end" className="w-64 p-1.5">

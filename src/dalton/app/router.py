@@ -3653,6 +3653,38 @@ async def issue_report_delivery_confirmation_endpoint(
     }
 
 
+class CompanyAutomationNotifyUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    notify_enabled: bool | None = None
+    notify_routes: list[str] | None = None
+    expected_config_version: int | None = None
+
+
+@router.patch(
+    "/company-automations/{automation_id}/notify",
+    dependencies=[Depends(require_capability_dep(CapabilityId.CHANNEL_GATEWAY))],
+)
+@handle_api_exceptions("update company automation notify", logger)
+async def update_company_automation_notify_endpoint(
+    automation_id: str,
+    body: CompanyAutomationNotifyUpdateRequest,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    require_capability(CapabilityId.CHANNEL_GATEWAY)
+    from src.dalton.services.company_automations import (
+        update_company_automation_notify,
+    )
+
+    return await update_company_automation_notify(
+        principal,
+        automation_id,
+        notify_enabled=body.notify_enabled,
+        notify_routes=body.notify_routes,
+        expected_config_version=body.expected_config_version,
+    )
+
+
 @router.post(
     "/notify/test",
     dependencies=[Depends(require_capability_dep(CapabilityId.CHANNEL_GATEWAY))],

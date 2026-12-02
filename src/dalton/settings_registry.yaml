@@ -493,6 +493,12 @@ settings:
     cos: excluded:服务端外联安全策略元数据，由凭据管理接口维护
     profiles: [core]
 
+  - key: user_preferences.other_preference.dalton_company_dismissed_executions
+    stored_in: user_preferences.other_preference.dalton_company_dismissed_executions
+    web_entry: 自动化页公司任务置顶提醒忽略记录（按查看者与执行记录维护）
+    cos: excluded:自动化页按查看者记录的公司任务异常忽略时间戳，由忽略接口维护
+    profiles: [everflow, core]
+
   - key: user_preferences.other_preference.theme
     stored_in: user_preferences.other_preference.theme
     web_entry: 设置 → 通用与外观 → 主题（浅色/深色/跟随系统）

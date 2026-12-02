@@ -141,6 +141,8 @@ export interface CapabilitiesApiResponse {
   market_enabled?: boolean;
   /** Whether file and chart comments are on (`dalton.artifact_publishing`). */
   artifact_comments?: boolean;
+  /** Whether completed-run delivery failures can be dismissed on the server. */
+  delivery_dismiss_supported?: boolean;
 }
 
 export async function fetchDaltonCapabilities(): Promise<CapabilitiesApiResponse> {
@@ -160,6 +162,8 @@ export interface UseCapabilitiesResult {
   marketEnabled?: boolean;
   /** Whether file and chart comments are on for this deployment (`dalton.artifact_publishing`). */
   artifactCommentsEnabled: boolean;
+  /** Whether the server supports dismissing completed runs whose delivery failed. */
+  deliveryDismissSupported?: boolean;
   /**
    * True only during initial load of a Core profile build so Core UI can render
    * a lightweight placeholder while avoiding any flash of proprietary cards.
@@ -220,6 +224,10 @@ export function useCapabilities(options: { enabled?: boolean } = {}): UseCapabil
   const artifactCommentsEnabled = isLoaded
     ? query.data.artifact_comments !== false
     : !isCoreProfileBuild;
+  // Only offer delivery-failure dismiss when the server confirms support (or Everflow default).
+  const deliveryDismissSupported = isLoaded
+    ? query.data.delivery_dismiss_supported === true
+    : !isCoreProfileBuild;
 
   const hasCapability = useMemo(
     () => (required: CapabilityRequirement) => hasRequiredCapability(capabilities, required),
@@ -235,6 +243,7 @@ export function useCapabilities(options: { enabled?: boolean } = {}): UseCapabil
     tickerLogosEnabled,
     marketEnabled,
     artifactCommentsEnabled,
+    deliveryDismissSupported,
     isLoading,
     isLoaded,
     isCoreBuild: isCoreProfileBuild,

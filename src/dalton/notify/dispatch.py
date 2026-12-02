@@ -473,10 +473,14 @@ def resolve_automation_notify_state(
     4. Bare category key ``category`` -> ``source="category"``
     5. Default ``True`` -> ``source="default"``
 
-    Custom automations (no inherent category, not excluded) return ``category="custom"``
-    whenever ``routes`` has an explicit list entry (including ``[]``) under
-    ``automation:<automation_id>``, with switch state governed by
-    ``overrides["automation:<automation_id>"]``.
+    Custom automations (no inherent category, not excluded) return ``category="custom"``:
+    - An explicit boolean override under ``overrides["automation:<automation_id>"]``
+      resolves with ``source="task"``.
+    - With an explicit list entry (including ``[]``) under
+      ``routes["automation:<automation_id>"]``, defaults to ``True`` (``source="default"``).
+    - Without a route entry, defaults to ``False`` (``source="default"``) so new
+      personal custom tasks surface the detail-pane toggle in the off state until
+      enabled and routed.
     """
     if not isinstance(automation, Mapping) or is_excluded_automation_for_notify(
         automation
@@ -495,20 +499,21 @@ def resolve_automation_notify_state(
                         return (cat, val, "task")
                 return (cat, True, "default")
     if classification is None:
-        if (
-            not custom_key
-            or not isinstance(routes, Mapping)
-            or custom_key not in routes
-        ):
+        name = str(automation.get("name") or "").strip()
+        if not name and not custom_key:
             return (None, False, None)
-        routed = routes.get(custom_key)
-        if not isinstance(routed, Sequence) or isinstance(routed, (str, bytes)):
-            return (None, False, None)
-        if isinstance(overrides, Mapping) and custom_key in overrides:
+        if custom_key and isinstance(overrides, Mapping) and custom_key in overrides:
             val = overrides[custom_key]
             if isinstance(val, bool):
                 return ("custom", val, "task")
-        return ("custom", True, "default")
+        routed = (
+            routes.get(custom_key)
+            if custom_key and isinstance(routes, Mapping) and custom_key in routes
+            else None
+        )
+        if isinstance(routed, Sequence) and not isinstance(routed, (str, bytes)):
+            return ("custom", True, "default")
+        return ("custom", False, "default")
     if isinstance(overrides, Mapping):
         name = str(automation.get("name") or "").strip()
         if classification.category == "data_task":
@@ -2771,6 +2776,17 @@ async def _default_notify_admin(user_id: str | None, *, conn: Any = None) -> boo
     )
 
 
+def _is_task_row_notify_automation(automation: Mapping[str, Any] | None) -> bool:
+    """Return True when delivery config lives on the task row instead of user preferences."""
+    if not isinstance(automation, Mapping):
+        return False
+    mode = str(automation.get("notify_storage_mode") or "").strip().lower()
+    if mode == "task_row":
+        return True
+    scope = str(automation.get("scope") or "").strip().lower()
+    return scope == "company"
+
+
 async def evaluate_user_notify_eligibility(
     user_id: str | None,
     automation: Mapping[str, Any] | None,
@@ -2801,10 +2817,6 @@ async def evaluate_user_notify_eligibility(
     only; with one, the personal intersection plus (for an internal/admin owner)
     the route's group entries. An empty result skips as ``target_removed``.
     """
-    cleaned_uid = str(user_id or "").strip()
-    if not cleaned_uid:
-        return (False, "toggle_off", [])
-
     if is_excluded_automation_for_notify(automation):
         return (False, "toggle_off", [])
 
@@ -2818,6 +2830,44 @@ async def evaluate_user_notify_eligibility(
             str(automation.get("name") or "").strip() if isinstance(automation, Mapping) else "",
         )
         return (False, "held_delivery_configured", [])
+
+    if _is_task_row_notify_automation(automation):
+        assert isinstance(automation, Mapping)
+        raw_enabled = automation.get("notify_enabled")
+        task_enabled = bool(True if raw_enabled is None else raw_enabled)
+        if not task_enabled:
+            return (False, "toggle_off", [])
+        raw_routes = automation.get("notify_routes")
+        effective_targets: list[str] = []
+        seen_targets: set[str] = set()
+        if isinstance(raw_routes, (list, tuple)):
+            for raw_t in raw_routes:
+                if not isinstance(raw_t, str) or not raw_t.strip():
+                    continue
+                cleaned_t = _split_target_channel(raw_t)[1]
+                if not cleaned_t or cleaned_t in seen_targets:
+                    continue
+                if include_chat_targets is False and _is_group_notify_target(cleaned_t):
+                    continue
+                seen_targets.add(cleaned_t)
+                effective_targets.append(cleaned_t)
+        if not effective_targets:
+            return (False, "target_removed", [])
+        if target is not None:
+            cleaned_target = _split_target_channel(target)[1]
+            if cleaned_target not in effective_targets:
+                if (
+                    allow_personal_dm_redirect
+                    and _is_personal_dm_notify_target(cleaned_target)
+                    and any(_is_group_notify_target(t) for t in effective_targets)
+                ):
+                    return (True, None, effective_targets)
+                return (False, "target_removed", effective_targets)
+        return (True, None, effective_targets)
+
+    cleaned_uid = str(user_id or "").strip()
+    if not cleaned_uid:
+        return (False, "toggle_off", [])
 
     pref_kwargs: dict[str, Any] = {}
     if conn is not None:
@@ -4388,12 +4438,21 @@ def _reconstruct_automation_from_delivery_row(
         job_key = raw_data_key[5:].strip()
         if job_key:
             data_key = f"data:{job_key}"
-            return {
+            data_auto: dict[str, Any] = {
                 "automation_id": data_key,
                 "name": data_key,
                 "route_key": data_key,
                 "metadata": {"dalton_kind": "data_task"},
             }
+            if row.get("data_task_notify_storage_mode") is not None:
+                data_auto["notify_storage_mode"] = str(
+                    row.get("data_task_notify_storage_mode") or ""
+                ).strip()
+            if "data_task_notify_enabled" in row:
+                data_auto["notify_enabled"] = row.get("data_task_notify_enabled")
+            if "data_task_notify_routes" in row:
+                data_auto["notify_routes"] = row.get("data_task_notify_routes")
+            return data_auto
     raw_meta = row.get("automation_metadata")
     meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
     if not meta and payload.get("category") and payload.get("category") != "custom":
@@ -4411,6 +4470,16 @@ def _reconstruct_automation_from_delivery_row(
         ).strip()
         if ws_val:
             reconstructed["workspace_id"] = ws_val
+        if row.get("automation_scope") is not None:
+            reconstructed["scope"] = str(row.get("automation_scope") or "").strip()
+        if row.get("automation_notify_storage_mode") is not None:
+            reconstructed["notify_storage_mode"] = str(
+                row.get("automation_notify_storage_mode") or ""
+            ).strip()
+        if "automation_notify_enabled" in row:
+            reconstructed["notify_enabled"] = row.get("automation_notify_enabled")
+        if "automation_notify_routes" in row:
+            reconstructed["notify_routes"] = row.get("automation_notify_routes")
         return reconstructed
     return None
 
@@ -4533,7 +4602,7 @@ async def _fetch_data_task_def_notify_state(job_key: str) -> dict[str, Any] | No
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     """
-                    SELECT enabled, notify_enabled
+                    SELECT enabled, notify_enabled, notify_storage_mode, notify_routes
                     FROM dalton_data_task_defs
                     WHERE job_key = %s
                     """,
@@ -4968,11 +5037,17 @@ async def retry_failed_notify_deliveries(
                            a.metadata AS automation_metadata,
                            a.workspace_id::text AS automation_workspace_id,
                            a.user_id AS automation_user_id,
+                           a.scope AS automation_scope,
+                           a.notify_storage_mode AS automation_notify_storage_mode,
+                           a.notify_enabled AS automation_notify_enabled,
+                           a.notify_routes AS automation_notify_routes,
                            ae.delivery AS execution_delivery,
                            ae.delivery_result AS execution_delivery_result,
                            -- DALTON-HOOK(data-jobs): join dalton_data_task_defs to check task/notify enabled on retry
                            dt.enabled AS data_task_enabled,
-                           dt.notify_enabled AS data_task_notify_enabled
+                           dt.notify_enabled AS data_task_notify_enabled,
+                           dt.notify_storage_mode AS data_task_notify_storage_mode,
+                           dt.notify_routes AS data_task_notify_routes
                     FROM dalton_notify_deliveries d
                     LEFT JOIN automations a
                       ON a.automation_id::text = d.automation_id
@@ -5289,6 +5364,19 @@ async def retry_failed_notify_deliveries(
                         if isinstance(dt_row, Mapping):
                             dt_enabled = dt_row.get("enabled")
                             dt_notify_enabled = dt_row.get("notify_enabled")
+                            if isinstance(automation_info, dict):
+                                if dt_row.get("notify_storage_mode") is not None:
+                                    automation_info["notify_storage_mode"] = str(
+                                        dt_row.get("notify_storage_mode") or ""
+                                    ).strip()
+                                if "notify_enabled" in dt_row:
+                                    automation_info["notify_enabled"] = dt_row.get(
+                                        "notify_enabled"
+                                    )
+                                if "notify_routes" in dt_row:
+                                    automation_info["notify_routes"] = dt_row.get(
+                                        "notify_routes"
+                                    )
                     if (
                         dt_enabled is False
                         or dt_notify_enabled is False
@@ -7095,6 +7183,109 @@ async def on_automation_settled(
                     return False
 
         resolved_frontend_url = frontend_url_fn()
+        has_verdict_body = bool(verdict_label_zh(verdict_word))
+        has_feishu_body = has_verdict_body or bool(
+            extract_card_sections(
+                final_text,
+                classification=classification,
+                thread_id=thread_id,
+                workspace_id=ws_id_notify or None,
+                public_base=resolved_frontend_url,
+            )
+        )
+        has_text_body = has_verdict_body or bool(
+            extract_summary_lines(
+                final_text,
+                min_lines=3,
+                max_lines=6,
+                thread_id=thread_id,
+                workspace_id=ws_id_notify or None,
+                public_base=resolved_frontend_url,
+            )
+        )
+        active_targets = dm_targets if is_personal_private_thread else targets
+        deliverable_targets: list[str] = []
+        empty_targets: list[str] = []
+        for tgt in active_targets:
+            ch, _ = _split_target_channel(tgt)
+            has_channel_body = has_feishu_body if ch == "feishu" else has_text_body
+            if has_channel_body:
+                deliverable_targets.append(tgt)
+            else:
+                empty_targets.append(tgt)
+        if empty_targets:
+            logger.info(
+                "[DALTON_NOTIFY] Skipping notify for execution_id=%s targets=%d: empty_content",
+                execution_id,
+                len(empty_targets),
+            )
+            if claim_execution_fn is None:
+                skip_via_gateway = (
+                    notify_via_gateway_enabled()
+                    and _post_notify_is_bridge(post_notify_fn)
+                )
+                skip_auto_id = (
+                    str(automation.get("automation_id") or "").strip() or None
+                )
+                skip_payload_base: dict[str, Any] = {
+                    "automation_name": str(automation.get("name") or "").strip(),
+                    "category": classification.category,
+                    "source": "automation_completion",
+                    "skip_reason": "empty_content",
+                }
+                if thread_id and str(thread_id).strip():
+                    skip_payload_base["thread_id"] = str(thread_id).strip()
+                if ws_id_notify:
+                    skip_payload_base["workspace_id"] = ws_id_notify
+                for tgt in empty_targets:
+                    ch, cleaned_tgt = _split_target_channel(tgt)
+                    target_via_gateway = cleaned_tgt.startswith("weixin:") or skip_via_gateway
+                    skip_payload = {
+                        **skip_payload_base,
+                        "transport": "gateway" if target_via_gateway else "bridge",
+                    }
+                    if target_via_gateway:
+                        claim_res = await claim_target_delivery_with_attempt(
+                            execution_id,
+                            ch,
+                            cleaned_tgt,
+                            user_id=user_id,
+                            automation_id=skip_auto_id,
+                            payload=skip_payload,
+                        )
+                        claimed_skip = bool(claim_res[0])
+                    else:
+                        claimed_skip = bool(
+                            await claim_target_fn(
+                                execution_id,
+                                ch,
+                                cleaned_tgt,
+                                user_id=user_id,
+                                automation_id=skip_auto_id,
+                                payload=skip_payload,
+                            )
+                        )
+                    if claimed_skip:
+                        pending_targets.append((ch, cleaned_tgt))
+                        await _invoke_mark_delivery(
+                            mark_target_fn,
+                            execution_id,
+                            ch,
+                            cleaned_tgt,
+                            status="skipped",
+                            reason="empty_content",
+                            error_code="empty_content",
+                            expected_status="pending",
+                        )
+                        if (ch, cleaned_tgt) in pending_targets:
+                            pending_targets.remove((ch, cleaned_tgt))
+        if not deliverable_targets:
+            return False
+        if is_personal_private_thread:
+            dm_targets = deliverable_targets
+        else:
+            targets = deliverable_targets
+
         message_text = format_notify_message(
             classification,
             verdict_word=verdict_word or None,

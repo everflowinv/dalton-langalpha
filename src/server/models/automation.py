@@ -1003,6 +1003,8 @@ class ScriptExecutionResponse(BaseModel):
     triggered_by_user_id: Optional[str] = None
     log_tail: Optional[str] = None
     trigger_source: Optional[str] = None
+    # DALTON-HOOK(automations-ux): viewer-scoped dismissal timestamp for company script runs
+    dismissed_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 
@@ -1049,6 +1051,8 @@ class AutomationsListResponse(BaseModel):
 
     automations: List[AutomationReadResponse]
     total: int
+    # DALTON-HOOK(automations-ux): true when an unpaginated status=attention read hits the hard cap
+    truncated: bool = False
 
 
 class AutomationRunResponse(AutomationExecutionResponse):

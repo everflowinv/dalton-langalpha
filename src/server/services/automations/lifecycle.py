@@ -2049,9 +2049,21 @@ async def dismiss_execution(
     if not await auto_db.get_automation(automation_id, user_id):
         return None
     if not await exec_db.dismiss_execution(execution_id, automation_id=automation_id):
-        if await exec_db.get_execution_status(
+        status = await exec_db.get_execution_status(
             execution_id, automation_id=automation_id
-        ) is None:
+        )
+        if status is None:
             raise_not_found("Execution")
+        # DALTON-HOOK(automations-ux): allow dismissing a completed execution whose message delivery failed
+        if status == "completed":
+            from src.dalton.services.execution_delivery_status import (
+                try_dismiss_delivery_failed_execution,
+            )
+
+            if await try_dismiss_delivery_failed_execution(
+                automation_id=automation_id,
+                execution_id=execution_id,
+            ):
+                return await auto_db.get_automation(automation_id, user_id)
         raise ValueError("Only a failed run can be dismissed")
     return await auto_db.get_automation(automation_id, user_id)

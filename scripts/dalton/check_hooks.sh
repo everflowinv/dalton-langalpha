@@ -658,6 +658,11 @@ ALLOWED_HOOKS=(
   # prefix (_ssh_transport.py, local_runtime.py) and avoid extra BytesIO copy in Docker
   # _upload_tar (docker.py).
   "channel-attachment-streaming"
+  # Lane 168: Automations page UX step 2 — pinned cross-scope Needs attention
+  # (including delivery_failed and report/route warnings), delivery-failed dismiss,
+  # collapsible Paused subgroup with unified header/group counts, search + running
+  # filter, in-group Load more, company row status glyphs, and company-only view switcher.
+  "automations-ux"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)
