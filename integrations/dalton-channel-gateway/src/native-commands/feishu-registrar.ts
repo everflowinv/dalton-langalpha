@@ -21,6 +21,7 @@ import {
   DALTON_NATIVE_COMMANDS,
   diffFeishuSlashCommand,
   encodeCommandIdPathSegment,
+  FEISHU_BOT_MENU_CHECK_NOTE,
   FEISHU_CLIENT_CACHE_NOTE,
   FEISHU_SLASH_COMMAND_BASE_PATH,
   type FeishuRemoteSlashCommandItem,
@@ -617,6 +618,7 @@ export async function syncFeishuNativeCommands(
         preservedCommands,
         notes: [
           "当前为预览模式（未携带 --apply），未执行任何创建或修改请求。",
+          FEISHU_BOT_MENU_CHECK_NOTE,
         ],
       });
     }
@@ -667,7 +669,7 @@ export async function syncFeishuNativeCommands(
 
         const confirmedId = verifyFeishuWriteResponsePayload({
           body,
-          action: item.action,
+          action: item.action === "create" ? "create" : "update",
           expectedRemoteId: item.remoteId,
           spec,
         });
@@ -743,7 +745,7 @@ export async function syncFeishuNativeCommands(
         try {
           const freshItems = await listAllRemoteCommands();
           const freshIndexed = indexRemoteFeishuCommands(freshItems, redact);
-          const freshMatch = freshIndexed.matchedByName.get(item.name);
+          const freshMatch = freshIndexed.matchedByName.get(spec.name);
           if (freshMatch) {
             const postDiff = diffFeishuSlashCommand(freshMatch.raw, spec);
             if (!postDiff.needsUpdate) {
@@ -818,7 +820,9 @@ export async function syncFeishuNativeCommands(
       }
     }
 
-    const notes = wroteAny ? [FEISHU_CLIENT_CACHE_NOTE] : [];
+    const notes = wroteAny
+      ? [FEISHU_CLIENT_CACHE_NOTE, FEISHU_BOT_MENU_CHECK_NOTE]
+      : [FEISHU_BOT_MENU_CHECK_NOTE];
     logger.info("Feishu native command sync applied", {
       createdCount: outcomes.filter((o) => o.status === "created").length,
       updatedCount: outcomes.filter((o) => o.status === "updated").length,

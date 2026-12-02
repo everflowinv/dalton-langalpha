@@ -3394,7 +3394,10 @@ async def dalton_notify_discord_channel_verify_endpoint(
             "detail": err or "Discord channel target must be a guild text channel.",
         }
 
-    token = os.environ.get("DALTON_DISCORD_BOT_TOKEN", "").strip()
+    from src.dalton.deployment_credentials import get_credential_group
+
+    discord_group = get_credential_group("discord_bot")
+    token = discord_group.values.get("DALTON_DISCORD_BOT_TOKEN", "").strip()
     if not token:
         return {
             "ok": True,

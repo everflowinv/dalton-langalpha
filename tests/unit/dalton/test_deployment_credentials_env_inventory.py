@@ -16,7 +16,11 @@ import ast
 import re
 from pathlib import Path
 
-from src.dalton.deployment_credentials.catalog import BATCH1_FIELD_SPECS, BATCH2_FIELD_SPECS
+from src.dalton.deployment_credentials.catalog import (
+    BATCH1_FIELD_SPECS,
+    BATCH2_FIELD_SPECS,
+    BATCH3_FIELD_SPECS,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DESIGN_DOC = REPO_ROOT / "docs" / "dalton" / "features" / "deployment-credentials.md"
@@ -139,6 +143,7 @@ def _parse_design_inventory() -> dict[str, set[str]]:
     idx_b1 = doc.index("#### B1. ")
     idx_b2 = doc.index("#### B2. ")
     idx_b5 = doc.index("#### B5. ")
+    idx_b6 = doc.index("#### B6. ")
 
     sec_172 = doc[idx_172:idx_173]
     idx_172_c3 = sec_172.index("2. **Everflow")
@@ -160,6 +165,7 @@ def _parse_design_inventory() -> dict[str, set[str]]:
         "B": set(_TABLE_KEY_RE.findall(doc[idx_b:idx_c])),
         "B1": set(_TABLE_KEY_RE.findall(doc[idx_b1:idx_b2])),
         "B2_B4": set(_TABLE_KEY_RE.findall(doc[idx_b2:idx_b5])),
+        "B5": set(_TABLE_KEY_RE.findall(doc[idx_b5:idx_b6])),
         "C": set(_TABLE_KEY_RE.findall(doc[idx_c:idx_d])),
         "D": set(_TABLE_KEY_RE.findall(doc[idx_d:idx_16])),
         "exempt_16": set(_INLINE_TOKEN_RE.findall(doc[idx_16:idx_17])),
@@ -341,6 +347,25 @@ def _scan_shell_env_keys() -> tuple[set[str], set[str]]:
     return standalone_env_keys, override_keys
 
 
+def _scan_channel_gateway_env_keys() -> dict[str, list[str]]:
+    """Scan ``integrations/dalton-channel-gateway/src/**/*.ts`` for ``env.<KEY>`` / ``mergedEnv.<KEY>`` reads."""
+    found: dict[str, list[str]] = {}
+    gw_src = REPO_ROOT / "integrations" / "dalton-channel-gateway" / "src"
+    if not gw_src.is_dir():
+        return found
+    pattern = re.compile(r"\b(?:process\.env|mergedEnv|env)\.([A-Z][A-Z0-9_]{2,})\b")
+    for ts_path in sorted(gw_src.rglob("*.ts")):
+        if not ts_path.is_file():
+            continue
+        rel = str(ts_path.relative_to(REPO_ROOT))
+        text = ts_path.read_text(encoding="utf-8", errors="ignore")
+        for match in pattern.finditer(text):
+            key = match.group(1)
+            if _ENV_NAME_RE.match(key) and key not in _POSIX_AND_TOOL_VARS:
+                found.setdefault(key, []).append(rel)
+    return found
+
+
 def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields() -> None:
     inv = _parse_design_inventory()
     categories = ("A", "B", "C", "D")
@@ -352,18 +377,18 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_total = sum(len(inv[c]) for c in categories)
     assert baseline_total == 460, f"Expected 460 baseline env keys across A/B/C/D, got {baseline_total}"
 
-    # §1.7 incremental ledger: 29 standalone A6 (+7 pg incremental backup/restore, lane 141; +2 DALTON_DRAIN_DEADLINE_MIN, DALTON_DRAIN_POLL_S, lane 142) + 170 ops C3 (+1 DALTON_PG_BASEBACKUP_DETAIL_LOG + 7 export_ops_status.py keys, lane 141; +8 batch-4 cutover/rollback keys, lane 119; +1 backend health wait, D11; +12 remote build keys, lane 150) + 43 src/plugin additions (+DALTON_DRAIN_TARGET, lane 142; +DALTON_UNATTENDED_CASH_FALLBACK_ENABLED, lane 148) = 242
+    # §1.7 incremental ledger: 29 standalone A6 + 170 ops C3 + 44 src/gateway/plugin additions (+DALTON_PENDING_FINALIZE_FLUSH_INTERVAL_MS, lane 160) = 243
     assert len(inv["1_7_2_a6"]) == 29, f"Expected 29 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
     assert len(inv["1_7_2_c3"]) == 170, f"Expected 170 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
-    assert len(inv["1_7_3"]) == 43, f"Expected 43 §1.7.3 src/plugin keys, got {len(inv['1_7_3'])}"
+    assert len(inv["1_7_3"]) == 44, f"Expected 44 §1.7.3 src/gateway/plugin keys, got {len(inv['1_7_3'])}"
     assert inv["1_7_2_a6"] & inv["1_7_2_c3"] == set()
     assert (inv["1_7_2_a6"] | inv["1_7_2_c3"]) & inv["1_7_3"] == set()
-    assert len(inv["1_7"]) == 242, f"Expected 242 §1.7 archived keys, got {len(inv['1_7'])}"
+    assert len(inv["1_7"]) == 243, f"Expected 243 §1.7 archived keys, got {len(inv['1_7'])}"
 
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 702
+    assert len(baseline_all | inv["1_7"]) == 703
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 6
@@ -375,6 +400,16 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     assert len(b2_catalog_names) == 26
     assert b2_catalog_names.issubset(inv["B2_B4"]), (
         f"Batch 2 catalog keys missing from §1.3 B2-B4: {sorted(b2_catalog_names - inv['B2_B4'])}"
+    )
+
+    b3_catalog_names = {spec.name for spec in BATCH3_FIELD_SPECS}
+    assert len(b3_catalog_names) == 17
+    b5_env_kept = frozenset({"DALTON_WEIXIN_API_BASE_URL", "DALTON_WEIXIN_CDN_BASE_URL"})
+    assert len(inv["B5"]) == 19
+    assert b3_catalog_names | b5_env_kept == inv["B5"], (
+        f"Batch 3 catalog + 2 kept Weixin URLs differ from §1.3 B5: "
+        f"extra={sorted((b3_catalog_names | b5_env_kept) - inv['B5'])}, "
+        f"missing={sorted(inv['B5'] - (b3_catalog_names | b5_env_kept))}"
     )
 
 
@@ -426,4 +461,13 @@ def test_source_and_shell_env_reads_are_reconciled_with_design_inventory() -> No
     assert missing_script_py == [], (
         "Unclassified scripts/ Python env keys (add to §1/§1.6/§1.7/§7): "
         + ", ".join(f"{k} ({script_py_keys[k][0]})" for k in missing_script_py)
+    )
+
+    # 6. Channel gateway TypeScript env reads (100% in §1.2-§1.7)
+    gw_keys = _scan_channel_gateway_env_keys()
+    assert len(gw_keys) >= 20
+    missing_gw = sorted(k for k in gw_keys if not _is_in_inventory(k, inv))
+    assert missing_gw == [], (
+        "Unclassified channel-gateway src/ env keys (add to §1/§1.6/§1.7/§7): "
+        + ", ".join(f"{k} ({gw_keys[k][0]})" for k in missing_gw)
     )

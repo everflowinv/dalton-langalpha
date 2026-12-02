@@ -10,6 +10,7 @@ import {
   DALTON_FEISHU_APP_SECRET_ENV,
   loadDiscordNativeCommandCredentials,
   loadFeishuNativeCommandCredentials,
+  resolveNativeCommandBrandName,
   validateDiscordSnowflake,
 } from "./config.js";
 import { syncDiscordNativeCommands } from "./discord-registrar.js";
@@ -33,23 +34,25 @@ export interface ParsedNativeCommandsCliArgs {
   readonly platform?: NativeCommandPlatform;
   readonly mode: "preview" | "apply";
   readonly discordScope: DiscordRegistrationScope;
+  readonly revokeContextMenu: boolean;
   readonly json: boolean;
 }
 
 export const NATIVE_COMMANDS_CLI_HELP = `用法:
-  dalton-native-commands --platform <feishu|discord> [--apply] [--guild-id <ID>] [--json]
+  dalton-native-commands --platform <feishu|discord> [--apply] [--guild-id <ID>] [--revoke-context-menu] [--json]
 
 说明:
-  管理 Dalton 渠道网关的固定原生命令菜单（main、workspace、new、stop）。
+  管理 Dalton 渠道网关的固定原生命令菜单（main、workspace、new、stop，以及 Discord 消息右键「转入 <品牌名> 研判」）。
   默认仅读取平台当前命令并输出不含凭据的创建/修改/无需修改预览；
   仅当显式传入 --apply 时才向平台写入变更。
 
 选项:
   -p, --platform <feishu|discord>  目标平台（必填，也可作为首个位置参数传入）
-      --apply                      执行创建/修改写入（默认关闭，仅预览）
+      --apply                      执行创建/修改/撤销写入（默认关闭，仅预览）
       --dry-run, --preview         显式指定只读预览模式（不可与 --apply 同时使用）
       --scope <global|guild>       Discord 注册范围；默认为 global（同时支持服务器与机器人私聊）
       --guild-id <SNOWFLAKE>       Discord 指定测试服务器 ID（隐含 --scope guild）
+      --revoke-context-menu        Discord 定向撤销远端消息右键命令 (type=3)，保留 CHAT_INPUT 斜杠命令
       --json                       以 JSON 格式输出结果
   -h, --help                       显示帮助信息并退出
 
@@ -60,6 +63,7 @@ export const NATIVE_COMMANDS_CLI_HELP = `用法:
   Discord:
     DALTON_DISCORD_BOT_TOKEN       Discord 机器人 Token
     DALTON_DISCORD_APPLICATION_ID  Discord 应用 ID（执行前通过 /oauth2/applications/@me 校验）
+    BRAND_NAME / DALTON_PROFILE    品牌名解析（默认 core=Dalton，其余=Everflow）
 
 退出码:
   0  预览完成或变更已确认生效
@@ -90,6 +94,7 @@ export function parseNativeCommandsCliArgs(
   let sawPreview = false;
   let explicitScope: "global" | "guild" | undefined;
   let rawGuildId: string | undefined;
+  let revokeContextMenu = false;
   let json = false;
 
   const consumeValue = (
@@ -132,6 +137,10 @@ export function parseNativeCommandsCliArgs(
     }
     if (token === "--json") {
       json = true;
+      continue;
+    }
+    if (token === "--revoke-context-menu") {
+      revokeContextMenu = true;
       continue;
     }
 
@@ -225,6 +234,7 @@ export function parseNativeCommandsCliArgs(
       help: true,
       mode: "preview",
       discordScope: { kind: "global" },
+      revokeContextMenu: false,
       json,
     };
   }
@@ -262,11 +272,18 @@ export function parseNativeCommandsCliArgs(
         "飞书斜杠命令按当前应用注册，不支持 --scope 或 --guild-id 参数。",
       );
     }
+    if (revokeContextMenu) {
+      throw new NativeCommandRegistrationError(
+        "usage_error",
+        "--revoke-context-menu 仅适用于 Discord 平台。",
+      );
+    }
     return {
       help: false,
       platform,
       mode: sawApply ? "apply" : "preview",
       discordScope: { kind: "global" },
+      revokeContextMenu: false,
       json,
     };
   }
@@ -302,6 +319,7 @@ export function parseNativeCommandsCliArgs(
     platform,
     mode: sawApply ? "apply" : "preview",
     discordScope,
+    revokeContextMenu,
     json,
   };
 }
@@ -309,17 +327,25 @@ export function parseNativeCommandsCliArgs(
 const ACTION_LABELS = {
   create: "创建",
   update: "修改",
+  delete: "撤销",
   unchanged: "无需修改",
 } as const;
 
 const OUTCOME_LABELS = {
   created: "已创建",
   updated: "已修改",
+  deleted: "已撤销",
   unchanged: "无需修改",
   failed: "失败",
   unconfirmed: "未确认",
   skipped: "已跳过",
 } as const;
+
+function formatCommandDisplayName(name: string, commandType?: number): string {
+  return commandType !== undefined && commandType !== 1
+    ? `${name} (type=${commandType})`
+    : `/${name}`;
+}
 
 export function formatNativeCommandSyncResult(
   result: NativeCommandSyncResult,
@@ -346,7 +372,9 @@ export function formatNativeCommandSyncResult(
         item.action !== "unchanged" && item.changedFields.length > 0
           ? ` — 字段: ${item.changedFields.join(", ")}`
           : "";
-      lines.push(`  [${label}] /${item.name}${idPart}${fieldsPart}`);
+      lines.push(
+        `  [${label}] ${formatCommandDisplayName(item.name, item.commandType)}${idPart}${fieldsPart}`,
+      );
     }
   } else {
     lines.push("命令执行结果:");
@@ -364,7 +392,7 @@ export function formatNativeCommandSyncResult(
             ? ` — 字段: ${outcome.changedFields.join(", ")}`
             : "";
       lines.push(
-        `  [${label}] /${outcome.name}${idPart}${verifiedPart}${detailPart}`,
+        `  [${label}] ${formatCommandDisplayName(outcome.name, outcome.commandType)}${idPart}${verifiedPart}${detailPart}`,
       );
     }
   }
@@ -468,6 +496,8 @@ export async function runNativeCommandsCli(
         botToken: creds.botToken,
         applicationId: creds.applicationId,
         scope: parsed.discordScope,
+        brandName: resolveNativeCommandBrandName(env),
+        revokeContextMenu: parsed.revokeContextMenu,
         mode: parsed.mode,
         logger: effectiveLogger,
         testApiOrigin: options.testApiOrigin,

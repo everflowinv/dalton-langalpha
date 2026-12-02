@@ -1,7 +1,11 @@
-import { loadSecureGatewayEnvFile } from "./vault-credentials.js";
+import type { SubsystemLogger } from "./shared/logger.js";
+import {
+  type LoadedDeploymentRuntimeCredentials,
+  loadSecureGatewayEnvFile,
+} from "./vault-credentials.js";
 
 export type GatewayStartupMode = "incoming" | "outgoing";
-export type FeishuCredentialSource = "vault" | "env";
+export type FeishuCredentialSource = "vault" | "env" | "deployment";
 
 export const DEFAULT_PENDING_FINALIZE_FLUSH_INTERVAL_MS = 30_000;
 
@@ -23,7 +27,7 @@ export interface GatewayConfig {
   port: number;
   /** Startup mode: `"incoming"` (default) or `"outgoing"` (notification-only, no inbound listeners/Weixin/startup recovery). */
   mode?: GatewayStartupMode;
-  /** Explicit Feishu credential source: `"vault"` (production startup from primary admin Vault) or `"env"`. */
+  /** Explicit credential source: `"deployment"` (backend runtime-credentials), `"vault"` (legacy startup fetch), or `"env"` (default). */
   feishuCredentialSource?: FeishuCredentialSource;
   /** Shared `INTERNAL_SERVICE_TOKEN` (length >= 32, §1.1). */
   serviceToken: string;
@@ -88,10 +92,11 @@ export function loadConfig(
   if (
     explicitCredSourceRaw !== "" &&
     explicitCredSourceRaw !== "vault" &&
-    explicitCredSourceRaw !== "env"
+    explicitCredSourceRaw !== "env" &&
+    explicitCredSourceRaw !== "deployment"
   ) {
     throw new Error(
-      `Invalid DALTON_FEISHU_CREDENTIAL_SOURCE "${explicitCredSourceRaw}". Expected "vault" or "env".`,
+      `Invalid DALTON_FEISHU_CREDENTIAL_SOURCE "${explicitCredSourceRaw}". Expected "vault", "env", or "deployment".`,
     );
   }
 
@@ -99,6 +104,8 @@ export function loadConfig(
   const fileValues = envFilePath
     ? loadSecureGatewayEnvFile(envFilePath, {
         forbidPlaintextFeishuCredentials: explicitCredSourceRaw === "vault",
+        forbidPlaintextChannelCredentials:
+          explicitCredSourceRaw === "deployment",
       })
     : {};
 
@@ -110,13 +117,22 @@ export function loadConfig(
   if (
     mergedCredSourceRaw !== "" &&
     mergedCredSourceRaw !== "vault" &&
-    mergedCredSourceRaw !== "env"
+    mergedCredSourceRaw !== "env" &&
+    mergedCredSourceRaw !== "deployment"
   ) {
     throw new Error(
-      `Invalid DALTON_FEISHU_CREDENTIAL_SOURCE "${mergedCredSourceRaw}". Expected "vault" or "env".`,
+      `Invalid DALTON_FEISHU_CREDENTIAL_SOURCE "${mergedCredSourceRaw}". Expected "vault", "env", or "deployment".`,
     );
   }
   if (
+    mergedCredSourceRaw === "deployment" &&
+    explicitCredSourceRaw !== "deployment" &&
+    envFilePath
+  ) {
+    loadSecureGatewayEnvFile(envFilePath, {
+      forbidPlaintextChannelCredentials: true,
+    });
+  } else if (
     mergedCredSourceRaw === "vault" &&
     explicitCredSourceRaw !== "vault" &&
     envFilePath
@@ -172,16 +188,11 @@ export function loadConfig(
   const discordBotToken = (mergedEnv.DALTON_DISCORD_BOT_TOKEN ?? "").trim();
 
   const feishuCredentialSource: FeishuCredentialSource =
-    mergedCredSourceRaw === "vault"
-      ? "vault"
-      : mergedCredSourceRaw === "env"
-        ? "env"
-        : mode === "outgoing" &&
-            !rawEnvFeishuAppId &&
-            !rawEnvFeishuAppSecret &&
-            parseBool(mergedEnv.DALTON_FEISHU_ENABLED, false)
-          ? "vault"
-          : "env";
+    mergedCredSourceRaw === "deployment"
+      ? "deployment"
+      : mergedCredSourceRaw === "vault"
+        ? "vault"
+        : "env";
 
   // In `"vault"` mode, environment Feishu credentials are strictly ignored so failed Vault loads never fall back to env.
   const feishuAppId =
@@ -277,6 +288,166 @@ export function loadConfig(
         )
           .trim()
           .replace(/\/+$/, ""),
+      },
+    },
+  };
+}
+
+function hasExplicitEnvValue(env: NodeJS.ProcessEnv, key: string): boolean {
+  const raw = env[key];
+  return typeof raw === "string" && raw.trim() !== "";
+}
+
+/**
+ * Overlay backend startup runtime credentials onto a `"deployment"` mode gateway config
+ * while preserving explicit gateway process environment variable overrides.
+ */
+export function applyDeploymentRuntimeCredentials<
+  T extends GatewayConfig & {
+    mode: GatewayStartupMode;
+    feishuCredentialSource: FeishuCredentialSource;
+    statusFeedback: StatusFeedbackConfig;
+  },
+>(
+  config: T,
+  runtime: LoadedDeploymentRuntimeCredentials,
+  explicitEnv: NodeJS.ProcessEnv = {},
+  logger?: SubsystemLogger,
+): T {
+  const hasExplicitFeishuId = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_FEISHU_APP_ID",
+  );
+  const hasExplicitFeishuSecret = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_FEISHU_APP_SECRET",
+  );
+  const hasCompleteExplicitFeishuPair =
+    hasExplicitFeishuId && hasExplicitFeishuSecret;
+  if (hasExplicitFeishuId !== hasExplicitFeishuSecret) {
+    logger?.warn(
+      "Ignoring partial Feishu process-env credential override; using fetched runtime credentials",
+      {
+        presentKey: hasExplicitFeishuId
+          ? "DALTON_FEISHU_APP_ID"
+          : "DALTON_FEISHU_APP_SECRET",
+        missingKey: hasExplicitFeishuId
+          ? "DALTON_FEISHU_APP_SECRET"
+          : "DALTON_FEISHU_APP_ID",
+      },
+    );
+  }
+
+  const hasExplicitDiscordToken = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_DISCORD_BOT_TOKEN",
+  );
+  const hasExplicitDiscordAppId = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_DISCORD_APPLICATION_ID",
+  );
+  const hasCompleteExplicitDiscordPair =
+    hasExplicitDiscordToken && hasExplicitDiscordAppId;
+  if (hasExplicitDiscordToken !== hasExplicitDiscordAppId) {
+    logger?.warn(
+      "Ignoring partial Discord process-env credential override; using fetched runtime credentials",
+      {
+        presentKey: hasExplicitDiscordToken
+          ? "DALTON_DISCORD_BOT_TOKEN"
+          : "DALTON_DISCORD_APPLICATION_ID",
+        missingKey: hasExplicitDiscordToken
+          ? "DALTON_DISCORD_APPLICATION_ID"
+          : "DALTON_DISCORD_BOT_TOKEN",
+      },
+    );
+  }
+
+  const webBaseUrl =
+    !hasExplicitEnvValue(explicitEnv, "WEB_BASE_URL") && runtime.webBaseUrl
+      ? runtime.webBaseUrl
+      : config.webBaseUrl;
+
+  const colleagueDispatchEnabled = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_COLLEAGUE_DISPATCH_ENABLED",
+  )
+    ? config.colleagueDispatchEnabled
+    : runtime.colleagueDispatchEnabled;
+
+  const statusFeedback: StatusFeedbackConfig = {
+    enabled: hasExplicitEnvValue(explicitEnv, "DALTON_STATUS_FEEDBACK_ENABLED")
+      ? config.statusFeedback.enabled
+      : runtime.statusFeedback.enabled,
+    platforms: {
+      feishu: hasExplicitEnvValue(
+        explicitEnv,
+        "DALTON_FEISHU_STATUS_FEEDBACK_ENABLED",
+      )
+        ? config.statusFeedback.platforms.feishu
+        : runtime.statusFeedback.platforms.feishu,
+      discord: hasExplicitEnvValue(
+        explicitEnv,
+        "DALTON_DISCORD_STATUS_FEEDBACK_ENABLED",
+      )
+        ? config.statusFeedback.platforms.discord
+        : runtime.statusFeedback.platforms.discord,
+      weixin: hasExplicitEnvValue(
+        explicitEnv,
+        "DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED",
+      )
+        ? config.statusFeedback.platforms.weixin
+        : runtime.statusFeedback.platforms.weixin,
+    },
+  };
+
+  const feishuEnabled = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_FEISHU_ENABLED",
+  )
+    ? config.channels.feishu.enabled
+    : runtime.feishu.enabled;
+
+  const discordEnabled = hasExplicitEnvValue(
+    explicitEnv,
+    "DALTON_DISCORD_ENABLED",
+  )
+    ? config.channels.discord.enabled
+    : runtime.discord.enabled;
+
+  const weixinEnabled =
+    config.mode === "outgoing"
+      ? false
+      : hasExplicitEnvValue(explicitEnv, "DALTON_WEIXIN_ENABLED")
+        ? config.channels.weixin.enabled
+        : runtime.weixin.enabled;
+
+  return {
+    ...config,
+    webBaseUrl,
+    colleagueDispatchEnabled,
+    statusFeedback,
+    channels: {
+      feishu: {
+        enabled: feishuEnabled,
+        appId: hasCompleteExplicitFeishuPair
+          ? config.channels.feishu.appId
+          : runtime.feishu.appId,
+        appSecret: hasCompleteExplicitFeishuPair
+          ? config.channels.feishu.appSecret
+          : runtime.feishu.appSecret,
+      },
+      discord: {
+        enabled: discordEnabled,
+        botToken: hasCompleteExplicitDiscordPair
+          ? config.channels.discord.botToken
+          : runtime.discord.botToken,
+        applicationId: hasCompleteExplicitDiscordPair
+          ? config.channels.discord.applicationId
+          : runtime.discord.applicationId,
+      },
+      weixin: {
+        ...config.channels.weixin,
+        enabled: weixinEnabled,
       },
     },
   };

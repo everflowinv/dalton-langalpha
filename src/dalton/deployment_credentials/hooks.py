@@ -32,7 +32,6 @@ from src.dalton.deployment_credentials.snapshot import (
     get_credential_group,
     get_marketplace_credentials,
     mark_applied_revision,
-    preload_feishu_vault_pair,
     set_active_snapshot,
 )
 from src.dalton.deployment_credentials.store import read_settings_snapshot
@@ -55,12 +54,10 @@ class DaltonReadState:
 
     revision: int
     rows: dict[str, str]
-    feishu_vault_pair: Mapping[str, str] | None
-    feishu_vault_error: bool
 
 
 async def read_dalton_snapshot_state() -> DaltonReadState | None:
-    """Read ``(revision, rows)`` and preload Feishu Vault when Dalton mode is enabled.
+    """Read ``(revision, rows)`` when Dalton mode is enabled.
 
     Returns ``None`` when Dalton is disabled so upstream OSS deployments follow
     their original ``read_deployment_settings()`` path unchanged.
@@ -68,12 +65,9 @@ async def read_dalton_snapshot_state() -> DaltonReadState | None:
     if not is_dalton_enabled():
         return None
     revision, rows = await read_settings_snapshot()
-    vault_pair, vault_error = await preload_feishu_vault_pair(rows)
     return DaltonReadState(
         revision=revision,
         rows=rows,
-        feishu_vault_pair=vault_pair,
-        feishu_vault_error=vault_error,
     )
 
 
@@ -85,8 +79,6 @@ def commit_dalton_snapshot(state: DaltonReadState | None) -> None:
         build_snapshot(
             state.revision,
             state.rows,
-            feishu_vault_pair=state.feishu_vault_pair,
-            feishu_vault_error=state.feishu_vault_error,
         )
     )
 

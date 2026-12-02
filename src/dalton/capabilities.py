@@ -2174,6 +2174,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("router.py", "global_search_endpoint"): CORE_CAPABILITY,
         # --- channels_router.py ---
         ("channels_router.py", "internal_gateway_lease_acquire_endpoint"): CapabilityId.CHANNEL_GATEWAY,
+        ("channels_router.py", "internal_channel_runtime_credentials_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_gateway_lease_heartbeat_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_gateway_lease_release_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_inbound_register_and_resolve_endpoint"): CapabilityId.CHANNEL_GATEWAY,
@@ -2226,6 +2227,14 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("channels_router.py", "internal_weixin_login_session_patch_endpoint"): (
             CapabilityId.CHANNEL_GATEWAY,
             CapabilityId.CHANNEL_WEIXIN,
+        ),
+        ("channels_router.py", "internal_context_menu_prepare_endpoint"): (
+            CapabilityId.CHANNEL_GATEWAY,
+            CapabilityId.CHANNEL_DISCORD,
+        ),
+        ("channels_router.py", "internal_context_menu_consume_endpoint"): (
+            CapabilityId.CHANNEL_GATEWAY,
+            CapabilityId.CHANNEL_DISCORD,
         ),
         ("channels_router.py", "web_create_bind_code_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "web_get_bindings_endpoint"): CapabilityId.CHANNEL_GATEWAY,

@@ -24,14 +24,15 @@ export type DiscordRegistrationScope =
   | { readonly kind: "global" }
   | { readonly kind: "guild"; readonly guildId: string };
 
-export type NativeCommandActionKind = "create" | "update" | "unchanged";
+export type NativeCommandActionKind = "create" | "update" | "unchanged" | "delete";
 
 export interface PlannedCommandChange {
-  readonly name: NativeCommandName;
+  readonly name: string;
+  readonly commandType?: number;
   readonly action: NativeCommandActionKind;
   readonly remoteId?: string;
   readonly changedFields: readonly string[];
-  readonly requestMethod?: "POST" | "PATCH";
+  readonly requestMethod?: "POST" | "PATCH" | "DELETE";
   readonly requestPath?: string;
   readonly requestBody?: Record<string, unknown>;
 }
@@ -45,13 +46,15 @@ export interface PreservedRemoteCommand {
 export type AppliedCommandStatus =
   | "created"
   | "updated"
+  | "deleted"
   | "unchanged"
   | "failed"
   | "unconfirmed"
   | "skipped";
 
 export interface AppliedCommandOutcome {
-  readonly name: NativeCommandName;
+  readonly name: string;
+  readonly commandType?: number;
   readonly status: AppliedCommandStatus;
   readonly remoteId?: string;
   readonly changedFields: readonly string[];

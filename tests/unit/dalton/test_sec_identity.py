@@ -372,8 +372,6 @@ async def test_sec_identity_placeholder_cleanup_across_snapshot_sync_refresh_and
         return dict(db_rows), dc_hooks.DaltonReadState(
             revision=1 if not db_rows else 2,
             rows=dict(db_rows),
-            feishu_vault_pair=None,
-            feishu_vault_error=False,
         )
 
     monkeypatch.setattr(setup_apply, "_read_rows", _fake_read_rows)

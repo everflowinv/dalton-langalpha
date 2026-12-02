@@ -8,7 +8,10 @@
  * or deleting unrelated commands.
  */
 
-import { validateDiscordSnowflake } from "./config.js";
+import {
+  resolveNativeCommandBrandName,
+  validateDiscordSnowflake,
+} from "./config.js";
 import {
   AmbiguousMutationError,
   BoundedHttpClient,
@@ -19,13 +22,14 @@ import {
 } from "./http.js";
 import {
   buildDiscordCreatePayload,
-  DALTON_NATIVE_COMMAND_MAP,
-  DALTON_NATIVE_COMMANDS,
+  buildDiscordManagedCommands,
   diffDiscordApplicationCommand,
   DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT,
+  DISCORD_APPLICATION_COMMAND_TYPE_MESSAGE,
+  discordCommandCompositeKey,
+  type DiscordManagedCommandDefinition,
   type DiscordRemoteApplicationCommand,
   encodeCommandIdPathSegment,
-  isManagedNativeCommandName,
 } from "./manifest.js";
 import {
   createSecretAwareLogger,
@@ -38,8 +42,6 @@ import {
   type AppliedCommandOutcome,
   type CommonRegistrationRuntimeOptions,
   type DiscordRegistrationScope,
-  type NativeCommandDefinition,
-  type NativeCommandName,
   NativeCommandRegistrationError,
   type NativeCommandSyncResult,
   type PlannedCommandChange,
@@ -57,6 +59,10 @@ export interface DiscordNativeCommandSyncOptions
   readonly applicationId: string;
   /** Defaults to `{ kind: "global" }` so both Guild and Bot DM contexts are registered. */
   readonly scope?: DiscordRegistrationScope;
+  /** Brand name used for the Discord message context menu command (`转入 <品牌名> 研判`). */
+  readonly brandName?: string;
+  /** When true, revokes remote Discord message context menu commands (`type = 3`) while preserving `CHAT_INPUT` commands. */
+  readonly revokeContextMenu?: boolean;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -64,21 +70,37 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 interface IndexedDiscordCommands {
-  readonly matchedByName: Map<
-    NativeCommandName,
-    { id: string; raw: DiscordRemoteApplicationCommand }
+  readonly matchedByKey: Map<
+    string,
+    { id: string; name: string; commandType: number; raw: DiscordRemoteApplicationCommand }
   >;
+  readonly remoteMessageContextCommands: Array<{
+    id: string;
+    name: string;
+    commandType: typeof DISCORD_APPLICATION_COMMAND_TYPE_MESSAGE;
+    raw: DiscordRemoteApplicationCommand;
+  }>;
   readonly preservedCommands: PreservedRemoteCommand[];
+}
+
+function formatDiscordCommandLabel(name: string, commandType: number): string {
+  return commandType === DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT
+    ? `/${name}`
+    : `${name} (type=${commandType})`;
 }
 
 function indexRemoteDiscordCommands(
   items: readonly DiscordRemoteApplicationCommand[],
+  managedByKey: ReadonlyMap<string, DiscordManagedCommandDefinition>,
+  revokeContextMenu: boolean,
   redact: (text: string) => string,
 ): IndexedDiscordCommands {
-  const matchedByName = new Map<
-    NativeCommandName,
-    { id: string; raw: DiscordRemoteApplicationCommand }
+  const matchedByKey = new Map<
+    string,
+    { id: string; name: string; commandType: number; raw: DiscordRemoteApplicationCommand }
   >();
+  const remoteMessageContextCommands: IndexedDiscordCommands["remoteMessageContextCommands"] =
+    [];
   const preservedCommands: PreservedRemoteCommand[] = [];
 
   for (const item of items) {
@@ -112,10 +134,35 @@ function indexRemoteDiscordCommands(
       );
     }
 
-    if (
-      cmdType !== DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT ||
-      !isManagedNativeCommandName(rawName)
-    ) {
+    if (revokeContextMenu) {
+      if (cmdType === DISCORD_APPLICATION_COMMAND_TYPE_MESSAGE) {
+        encodeCommandIdPathSegment(
+          item.id,
+          `Discord MESSAGE 命令 "${safeName}"`,
+        );
+        const cleanId = (item.id as string).trim();
+        remoteMessageContextCommands.push({
+          id: cleanId,
+          name: rawName,
+          commandType: DISCORD_APPLICATION_COMMAND_TYPE_MESSAGE,
+          raw: item,
+        });
+      } else {
+        const remoteId =
+          typeof item.id === "string" && item.id.trim().length > 0
+            ? redact(item.id.trim())
+            : undefined;
+        preservedCommands.push({
+          name: safeName,
+          remoteId,
+          commandType: cmdType,
+        });
+      }
+      continue;
+    }
+
+    const compositeKey = discordCommandCompositeKey(rawName, cmdType);
+    if (!managedByKey.has(compositeKey)) {
       const remoteId =
         typeof item.id === "string" && item.id.trim().length > 0
           ? redact(item.id.trim())
@@ -128,49 +175,56 @@ function indexRemoteDiscordCommands(
       continue;
     }
 
-    if (matchedByName.has(rawName)) {
+    if (matchedByKey.has(compositeKey)) {
+      const typeLabel =
+        cmdType === DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT
+          ? "CHAT_INPUT"
+          : `type=${cmdType}`;
       throw new NativeCommandRegistrationError(
         "duplicate_remote_command",
-        `Discord 存在重复的同名同类型 (CHAT_INPUT) 命令 "/${rawName}"，已拒绝写入以避免歧义。`,
+        `Discord 存在重复的同名同类型 (${typeLabel}) 命令 "${formatDiscordCommandLabel(rawName, cmdType)}"，已拒绝写入以避免歧义。`,
         { platform: "discord" },
       );
     }
 
     encodeCommandIdPathSegment(
       item.id,
-      `Discord CHAT_INPUT 命令 "/${rawName}"`,
+      `Discord 命令 "${formatDiscordCommandLabel(rawName, cmdType)}"`,
     );
     const cleanId = (item.id as string).trim();
-    matchedByName.set(rawName, { id: cleanId, raw: item });
+    matchedByKey.set(compositeKey, {
+      id: cleanId,
+      name: rawName,
+      commandType: cmdType,
+      raw: item,
+    });
   }
 
-  return { matchedByName, preservedCommands };
+  return { matchedByKey, remoteMessageContextCommands, preservedCommands };
 }
 
 function verifyDiscordWriteResponsePayload(params: {
   rawData: unknown;
   action: "create" | "update";
   expectedRemoteId?: string;
-  spec: NativeCommandDefinition;
+  spec: DiscordManagedCommandDefinition;
   scope: DiscordRegistrationScope;
 }): string {
   const { rawData, action, expectedRemoteId, spec, scope } = params;
   const actionVerb = action === "create" ? "创建" : "更新";
+  const label = formatDiscordCommandLabel(spec.name, spec.commandType);
 
   if (!isPlainRecord(rawData)) {
     throw new AmbiguousMutationError(
-      `${actionVerb} /${spec.name} 未返回对象结构的应用命令响应`,
+      `${actionVerb} ${label} 未返回对象结构的应用命令响应`,
     );
   }
 
   try {
-    encodeCommandIdPathSegment(
-      rawData.id,
-      `Discord CHAT_INPUT 命令 "/${spec.name}"`,
-    );
+    encodeCommandIdPathSegment(rawData.id, `Discord 命令 "${label}"`);
   } catch {
     throw new AmbiguousMutationError(
-      `${actionVerb} /${spec.name} 响应缺少有效命令 id`,
+      `${actionVerb} ${label} 响应缺少有效命令 id`,
     );
   }
 
@@ -181,22 +235,23 @@ function verifyDiscordWriteResponsePayload(params: {
     returnedId !== expectedRemoteId
   ) {
     throw new AmbiguousMutationError(
-      `更新 /${spec.name} 响应的命令 id 与目标命令不一致`,
+      `更新 ${label} 响应的命令 id 与目标命令不一致`,
     );
   }
 
   if (typeof rawData.name !== "string" || rawData.name.trim() !== spec.name) {
     throw new AmbiguousMutationError(
-      `${actionVerb} /${spec.name} 响应缺少匹配的命令名称`,
+      `${actionVerb} ${label} 响应缺少匹配的命令名称`,
     );
   }
 
-  if (
-    rawData.type !== undefined &&
-    rawData.type !== DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT
-  ) {
+  const returnedType =
+    rawData.type === undefined
+      ? DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT
+      : rawData.type;
+  if (returnedType !== spec.commandType) {
     throw new AmbiguousMutationError(
-      `${actionVerb} /${spec.name} 响应的命令类型与 CHAT_INPUT 不符`,
+      `${actionVerb} ${label} 响应的命令类型与期望 (type=${spec.commandType}) 不符`,
     );
   }
 
@@ -207,7 +262,7 @@ function verifyDiscordWriteResponsePayload(params: {
   );
   if (respDiff.needsUpdate) {
     throw new AmbiguousMutationError(
-      `${actionVerb} /${spec.name} 响应未确认目标字段已更新（差异字段: ${respDiff.changedFields.join(", ")}）`,
+      `${actionVerb} ${label} 响应未确认目标字段已更新（差异字段: ${respDiff.changedFields.join(", ")}）`,
     );
   }
 
@@ -479,62 +534,116 @@ export async function syncDiscordNativeCommands(
         },
       });
 
-    // 2. Read current commands and index by `(name, type === CHAT_INPUT)`.
+    const brandName = (options.brandName ?? resolveNativeCommandBrandName()).trim() || "Everflow";
+    const revokeContextMenu = options.revokeContextMenu === true;
+    const managedSpecs = buildDiscordManagedCommands(brandName);
+    const managedByKey = new Map<string, DiscordManagedCommandDefinition>(
+      managedSpecs.map((spec) => [
+        discordCommandCompositeKey(spec.name, spec.commandType),
+        spec,
+      ]),
+    );
+
+    // 2. Read current commands and index by `(name, commandType)` composite key.
     const remoteItems = await listAllRemoteCommands();
-    const { matchedByName, preservedCommands } = indexRemoteDiscordCommands(
+    const {
+      matchedByKey,
+      remoteMessageContextCommands,
+      preservedCommands,
+    } = indexRemoteDiscordCommands(
       remoteItems,
+      managedByKey,
+      revokeContextMenu,
       redact,
     );
 
-    // 3. Build targeted `POST` / `PATCH` plan (never `PUT` bulk overwrite or `DELETE`).
-    const plan: PlannedCommandChange[] = DALTON_NATIVE_COMMANDS.map((spec) => {
-      const existing = matchedByName.get(spec.name);
-      if (!existing) {
-        const createBody = buildDiscordCreatePayload(spec, scope);
-        return {
-          name: spec.name,
-          action: "create",
-          changedFields: Object.keys(createBody),
-          requestMethod: "POST",
-          requestPath: commandsBasePath,
-          requestBody: createBody,
-        };
-      }
+    // 3. Build targeted `POST` / `PATCH` (or `DELETE` for `--revoke-context-menu`) plan.
+    const plan: PlannedCommandChange[] = revokeContextMenu
+      ? remoteMessageContextCommands.map((cmd) => {
+          const encodedId = encodeCommandIdPathSegment(
+            cmd.id,
+            `Discord MESSAGE 命令 "${cmd.name}"`,
+          );
+          return {
+            name: cmd.name,
+            commandType: DISCORD_APPLICATION_COMMAND_TYPE_MESSAGE,
+            action: "delete",
+            remoteId: cmd.id,
+            changedFields: ["delete"],
+            requestMethod: "DELETE",
+            requestPath: `${commandsBasePath}/${encodedId}`,
+          };
+        })
+      : managedSpecs.map((spec) => {
+          const compositeKey = discordCommandCompositeKey(
+            spec.name,
+            spec.commandType,
+          );
+          const existing = matchedByKey.get(compositeKey);
+          if (!existing) {
+            const createBody = buildDiscordCreatePayload(spec, scope);
+            return {
+              name: spec.name,
+              commandType: spec.commandType,
+              action: "create",
+              changedFields: Object.keys(createBody),
+              requestMethod: "POST",
+              requestPath: commandsBasePath,
+              requestBody: createBody,
+            };
+          }
 
-      const diff = diffDiscordApplicationCommand(existing.raw, spec, scope);
-      if (!diff.needsUpdate || !diff.patchBody) {
-        return {
-          name: spec.name,
-          action: "unchanged",
-          remoteId: existing.id,
-          changedFields: [],
-        };
-      }
+          const diff = diffDiscordApplicationCommand(existing.raw, spec, scope);
+          if (!diff.needsUpdate || !diff.patchBody) {
+            return {
+              name: spec.name,
+              commandType: spec.commandType,
+              action: "unchanged",
+              remoteId: existing.id,
+              changedFields: [],
+            };
+          }
 
-      const encodedId = encodeCommandIdPathSegment(
-        existing.id,
-        `Discord CHAT_INPUT 命令 "/${spec.name}"`,
-      );
-      return {
-        name: spec.name,
-        action: "update",
-        remoteId: existing.id,
-        changedFields: diff.changedFields,
-        requestMethod: "PATCH",
-        requestPath: `${commandsBasePath}/${encodedId}`,
-        requestBody: diff.patchBody,
-      };
-    });
+          const encodedId = encodeCommandIdPathSegment(
+            existing.id,
+            `Discord 命令 "${formatDiscordCommandLabel(spec.name, spec.commandType)}"`,
+          );
+          return {
+            name: spec.name,
+            commandType: spec.commandType,
+            action: "update",
+            remoteId: existing.id,
+            changedFields: diff.changedFields,
+            requestMethod: "PATCH",
+            requestPath: `${commandsBasePath}/${encodedId}`,
+            requestBody: diff.patchBody,
+          };
+        });
 
     if (mode === "preview") {
       logger.info("Discord native command preview completed", {
         applicationId,
         scope: scopeLabel,
+        revokeContextMenu,
         createCount: plan.filter((p) => p.action === "create").length,
         updateCount: plan.filter((p) => p.action === "update").length,
+        deleteCount: plan.filter((p) => p.action === "delete").length,
         unchangedCount: plan.filter((p) => p.action === "unchanged").length,
         preservedCount: preservedCommands.length,
       });
+      const previewNotes = revokeContextMenu
+        ? [
+            "当前为预览模式（未携带 --apply），未执行任何撤销请求。",
+            plan.length === 0
+              ? "远端未发现待撤销的 Discord 消息右键命令 (type=3)；已保留全部 CHAT_INPUT 斜杠命令。"
+              : `将仅撤销 ${plan.length} 个 Discord 消息右键命令 (type=3)，保留全部 CHAT_INPUT 斜杠命令。`,
+          ]
+        : [
+            "当前为预览模式（未携带 --apply），未执行任何创建或修改请求。",
+            scope.kind === "global"
+              ? "全局命令显式启用服务器频道 (GUILD=0) 与机器人私聊 (BOT_DM=1) 上下文。"
+              : `当前仅针对测试服务器 (${scope.guildId}) 预览，不包含机器人私聊全局菜单。`,
+          ];
       return finalizeResult({
         ok: true,
         status: "preview",
@@ -545,30 +654,30 @@ export async function syncDiscordNativeCommands(
         applicationName,
         plan,
         preservedCommands,
-        notes: [
-          "当前为预览模式（未携带 --apply），未执行任何创建或修改请求。",
-          scope.kind === "global"
-            ? "全局命令显式启用服务器频道 (GUILD=0) 与机器人私聊 (BOT_DM=1) 上下文。"
-            : `当前仅针对测试服务器 (${scope.guildId}) 预览，不包含机器人私聊全局菜单。`,
-        ],
+        notes: previewNotes,
       });
     }
 
-    // 4. Execute targeted creates/updates with post-disconnect state verification
+    // 4. Execute targeted creates/updates/deletes with post-disconnect state verification
     //    and partial-outcome preservation on explicit failures.
     const outcomes: AppliedCommandOutcome[] = [];
     let wroteAny = false;
 
     for (let i = 0; i < plan.length; i += 1) {
       const item = plan[i]!;
+      const itemType =
+        item.commandType ?? DISCORD_APPLICATION_COMMAND_TYPE_CHAT_INPUT;
+      const itemLabel = formatDiscordCommandLabel(item.name, itemType);
+
       if (
         item.action === "unchanged" ||
         !item.requestMethod ||
         !item.requestPath ||
-        !item.requestBody
+        (item.action !== "delete" && !item.requestBody)
       ) {
         outcomes.push({
           name: item.name,
+          commandType: itemType,
           status: "unchanged",
           remoteId: item.remoteId,
           changedFields: [],
@@ -576,7 +685,159 @@ export async function syncDiscordNativeCommands(
         continue;
       }
 
-      const spec = DALTON_NATIVE_COMMAND_MAP.get(item.name)!;
+      if (item.action === "delete") {
+        try {
+          const delResp = await httpClient.requestJson({
+            method: "DELETE",
+            path: item.requestPath,
+            headers: authHeaders,
+            isMutation: true,
+          });
+          if (delResp.status !== 404) {
+            throwForDiscordErrorResponse({
+              resp: delResp,
+              scope,
+              operationLabel: `撤销 Discord 右键命令 ${itemLabel}`,
+              redact,
+            });
+          }
+          outcomes.push({
+            name: item.name,
+            commandType: itemType,
+            status: "deleted",
+            remoteId: item.remoteId,
+            changedFields: item.changedFields,
+          });
+          wroteAny = true;
+        } catch (err) {
+          if (!(err instanceof AmbiguousMutationError)) {
+            const regErr = sanitizeRegistrationError(
+              err,
+              activeSecrets,
+              "discord",
+            );
+            outcomes.push({
+              name: item.name,
+              commandType: itemType,
+              status: "failed",
+              remoteId: item.remoteId,
+              changedFields: item.changedFields,
+              errorCode: regErr.code,
+              failureReason: regErr.message,
+            });
+            for (let rest = i + 1; rest < plan.length; rest += 1) {
+              const remaining = plan[rest]!;
+              outcomes.push({
+                name: remaining.name,
+                commandType: remaining.commandType,
+                status:
+                  remaining.action === "unchanged" ? "unchanged" : "skipped",
+                remoteId: remaining.remoteId,
+                changedFields: remaining.changedFields,
+              });
+            }
+            const errorMessage = `撤销 Discord 命令 "${itemLabel}" 执行失败（${regErr.message}）；后续未执行命令已跳过。`;
+            logger.error(errorMessage, {
+              command: item.name,
+              scope: scopeLabel,
+              code: regErr.code,
+            });
+            return finalizeResult({
+              ok: false,
+              status: "failed",
+              platform: "discord",
+              mode: "apply",
+              scopeLabel,
+              applicationId,
+              applicationName,
+              plan,
+              outcomes,
+              preservedCommands,
+              notes: [],
+              errorCode: regErr.code,
+              errorMessage,
+            });
+          }
+
+          const safeReason = redact(err.reason);
+          let deletedVerified = false;
+          let unconfirmedDetail: string | undefined;
+          try {
+            const freshItems = await listAllRemoteCommands();
+            const stillPresent = freshItems.some(
+              (r) =>
+                typeof r.id === "string" &&
+                r.id.trim() === item.remoteId,
+            );
+            if (!stillPresent) {
+              deletedVerified = true;
+            } else {
+              unconfirmedDetail = `写后回查发现 "${itemLabel}" 仍存在于远端命令列表`;
+            }
+          } catch (verifyErr) {
+            const verifyMsg = redact(
+              verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
+            );
+            unconfirmedDetail = `写后状态回查失败: ${verifyMsg}`;
+          }
+
+          if (deletedVerified) {
+            outcomes.push({
+              name: item.name,
+              commandType: itemType,
+              status: "deleted",
+              remoteId: item.remoteId,
+              changedFields: item.changedFields,
+              verifiedAfterDisconnect: true,
+            });
+            wroteAny = true;
+            continue;
+          }
+
+          const fullUnconfirmedReason = `${safeReason}；${unconfirmedDetail ?? "无法确认撤销最终状态"}`;
+          outcomes.push({
+            name: item.name,
+            commandType: itemType,
+            status: "unconfirmed",
+            remoteId: item.remoteId,
+            changedFields: item.changedFields,
+            errorCode: "unconfirmed_write",
+            unconfirmedReason: fullUnconfirmedReason,
+          });
+          for (let rest = i + 1; rest < plan.length; rest += 1) {
+            const remaining = plan[rest]!;
+            outcomes.push({
+              name: remaining.name,
+              commandType: remaining.commandType,
+              status:
+                remaining.action === "unchanged" ? "unchanged" : "skipped",
+              remoteId: remaining.remoteId,
+              changedFields: remaining.changedFields,
+            });
+          }
+          const errorMessage = `撤销 Discord 命令 "${itemLabel}" 结果未确认（${fullUnconfirmedReason}）。`;
+          logger.error(errorMessage);
+          return finalizeResult({
+            ok: false,
+            status: "unconfirmed",
+            platform: "discord",
+            mode: "apply",
+            scopeLabel,
+            applicationId,
+            applicationName,
+            plan,
+            outcomes,
+            preservedCommands,
+            notes: [],
+            errorCode: "unconfirmed_write",
+            errorMessage,
+          });
+        }
+        continue;
+      }
+
+      const compositeKey = discordCommandCompositeKey(item.name, itemType);
+      const spec = managedByKey.get(compositeKey)!;
 
       try {
         const writeResp = await httpClient.requestJson({
@@ -593,7 +854,7 @@ export async function syncDiscordNativeCommands(
         throwForDiscordErrorResponse({
           resp: writeResp,
           scope,
-          operationLabel: `${item.action === "create" ? "创建" : "更新"} Discord 命令 /${item.name}`,
+          operationLabel: `${item.action === "create" ? "创建" : "更新"} Discord 命令 ${itemLabel}`,
           redact,
         });
 
@@ -607,6 +868,7 @@ export async function syncDiscordNativeCommands(
 
         outcomes.push({
           name: item.name,
+          commandType: itemType,
           status: item.action === "create" ? "created" : "updated",
           remoteId: returnedId,
           changedFields: item.changedFields,
@@ -621,6 +883,7 @@ export async function syncDiscordNativeCommands(
           );
           outcomes.push({
             name: item.name,
+            commandType: itemType,
             status: "failed",
             remoteId: item.remoteId,
             changedFields: item.changedFields,
@@ -631,6 +894,7 @@ export async function syncDiscordNativeCommands(
             const remaining = plan[rest]!;
             outcomes.push({
               name: remaining.name,
+              commandType: remaining.commandType,
               status:
                 remaining.action === "unchanged" ? "unchanged" : "skipped",
               remoteId: remaining.remoteId,
@@ -639,8 +903,8 @@ export async function syncDiscordNativeCommands(
           }
 
           const errorMessage = wroteAny
-            ? `Discord 命令 "/${item.name}" 执行失败（${regErr.message}）。此前已完成的命令变更已保留，后续未执行命令已跳过。`
-            : `Discord 命令 "/${item.name}" 执行失败（${regErr.message}）；后续未执行命令已跳过。`;
+            ? `Discord 命令 "${itemLabel}" 执行失败（${regErr.message}）。此前已完成的命令变更已保留，后续未执行命令已跳过。`
+            : `Discord 命令 "${itemLabel}" 执行失败（${regErr.message}）；后续未执行命令已跳过。`;
           logger.error(errorMessage, {
             command: item.name,
             scope: scopeLabel,
@@ -668,6 +932,7 @@ export async function syncDiscordNativeCommands(
           "Discord write response ambiguous or lost; reading live command list to verify state",
           {
             command: item.name,
+            commandType: itemType,
             action: item.action,
             scope: scopeLabel,
             reason: safeReason,
@@ -679,8 +944,13 @@ export async function syncDiscordNativeCommands(
 
         try {
           const freshItems = await listAllRemoteCommands();
-          const freshIndexed = indexRemoteDiscordCommands(freshItems, redact);
-          const freshMatch = freshIndexed.matchedByName.get(item.name);
+          const freshIndexed = indexRemoteDiscordCommands(
+            freshItems,
+            managedByKey,
+            false,
+            redact,
+          );
+          const freshMatch = freshIndexed.matchedByKey.get(compositeKey);
           if (freshMatch) {
             const postDiff = diffDiscordApplicationCommand(
               freshMatch.raw,
@@ -690,10 +960,10 @@ export async function syncDiscordNativeCommands(
             if (!postDiff.needsUpdate) {
               verifiedId = freshMatch.id;
             } else {
-              unconfirmedDetail = `写后回查发现 "/${item.name}" 服务端字段仍未更新（差异字段: ${postDiff.changedFields.join(", ")}）`;
+              unconfirmedDetail = `写后回查发现 "${itemLabel}" 服务端字段仍未更新（差异字段: ${postDiff.changedFields.join(", ")}）`;
             }
           } else {
-            unconfirmedDetail = `写后回查未在服务端命令列表中找到 "/${item.name}"`;
+            unconfirmedDetail = `写后回查未在服务端命令列表中找到 "${itemLabel}"`;
           }
         } catch (verifyErr) {
           const verifyMsg = redact(
@@ -707,12 +977,14 @@ export async function syncDiscordNativeCommands(
             "Discord command state verified via live list after ambiguous write response",
             {
               command: item.name,
+              commandType: itemType,
               commandId: verifiedId,
               scope: scopeLabel,
             },
           );
           outcomes.push({
             name: item.name,
+            commandType: itemType,
             status: item.action === "create" ? "created" : "updated",
             remoteId: verifiedId,
             changedFields: item.changedFields,
@@ -725,6 +997,7 @@ export async function syncDiscordNativeCommands(
         const fullUnconfirmedReason = `${safeReason}；${unconfirmedDetail ?? "无法确认平台最终状态"}`;
         outcomes.push({
           name: item.name,
+          commandType: itemType,
           status: "unconfirmed",
           remoteId: item.remoteId,
           changedFields: item.changedFields,
@@ -735,6 +1008,7 @@ export async function syncDiscordNativeCommands(
           const remaining = plan[rest]!;
           outcomes.push({
             name: remaining.name,
+            commandType: remaining.commandType,
             status:
               remaining.action === "unchanged" ? "unchanged" : "skipped",
             remoteId: remaining.remoteId,
@@ -742,7 +1016,7 @@ export async function syncDiscordNativeCommands(
           });
         }
 
-        const errorMessage = `Discord 命令 "/${item.name}" 写入结果未确认（${fullUnconfirmedReason}）。为避免盲目重复创建，已停止后续写入；可重新执行预览或 --apply 进行幂等核对。`;
+        const errorMessage = `Discord 命令 "${itemLabel}" 写入结果未确认（${fullUnconfirmedReason}）。为避免盲目重复创建，已停止后续写入；可重新执行预览或 --apply 进行幂等核对。`;
         logger.error(errorMessage);
         return finalizeResult({
           ok: false,
@@ -762,8 +1036,13 @@ export async function syncDiscordNativeCommands(
       }
     }
 
-    const notes =
-      scope.kind === "global"
+    const notes = revokeContextMenu
+      ? [
+          outcomes.length === 0
+            ? "远端未发现待撤销的 Discord 消息右键命令 (type=3)；已保留全部 CHAT_INPUT 斜杠命令。"
+            : `已撤销 ${outcomes.filter((o) => o.status === "deleted").length} 个 Discord 消息右键命令 (type=3)，并保留全部 CHAT_INPUT 斜杠命令。`,
+        ]
+      : scope.kind === "global"
         ? [
             "全局命令已同步，支持服务器频道 (GUILD=0) 与机器人私聊 (BOT_DM=1)。",
           ]
@@ -774,8 +1053,10 @@ export async function syncDiscordNativeCommands(
     logger.info("Discord native command sync applied", {
       applicationId,
       scope: scopeLabel,
+      revokeContextMenu,
       createdCount: outcomes.filter((o) => o.status === "created").length,
       updatedCount: outcomes.filter((o) => o.status === "updated").length,
+      deletedCount: outcomes.filter((o) => o.status === "deleted").length,
       unchangedCount: outcomes.filter((o) => o.status === "unchanged").length,
       preservedCount: preservedCommands.length,
     });

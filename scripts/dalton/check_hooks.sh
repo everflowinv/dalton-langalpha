@@ -650,6 +650,9 @@ ALLOWED_HOOKS=(
   # run summaries.
   "workflow-script-preflight"
   "workflow-run-summary"
+  # Lane 157: deterministic YAML nesting depth cap on the iterative event scan in
+  # user_skills/validate.py so deep frontmatter fails uniformly across recursion limits.
+  "frontmatter-depth"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

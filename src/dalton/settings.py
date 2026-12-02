@@ -680,6 +680,32 @@ def resolve_runtime_boolean_setting(
         if cap_id is not None:
             return cap_id in effective_capabilities(profile=profile, environ=env)
 
+    if name == "DALTON_NOTIFY_VIA_GATEWAY":
+        from src.dalton.capabilities import CapabilityId, effective_capabilities
+
+        if CapabilityId.CHANNEL_GATEWAY not in effective_capabilities(
+            profile=profile, environ=env
+        ):
+            return False
+        raw_notify = env.get(name)
+        return raw_notify is not None and raw_notify.strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
+    if name in (
+        "DALTON_STATUS_FEEDBACK_ENABLED",
+        "DALTON_FEISHU_STATUS_FEEDBACK_ENABLED",
+        "DALTON_DISCORD_STATUS_FEEDBACK_ENABLED",
+        "DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED",
+    ):
+        raw_fb = env.get(name)
+        if raw_fb is None or not raw_fb.strip():
+            return True
+        return raw_fb.strip().lower() in ("1", "true", "yes", "on")
+
     raw = env.get(name)
     if input_kind == "boolean_one":
         return raw is not None and raw.strip() == "1"
@@ -2375,6 +2401,15 @@ def is_channel_bt2_link_recovery_enabled() -> bool:
     return _parse_bool_env_or_channels_yaml(
         "DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED",
         "bt2_link_recovery_enabled",
+        default=True,
+    )
+
+
+def is_channel_context_menu_enabled() -> bool:
+    """Switch for Discord message context menu research handoff (``DALTON_CHANNEL_CONTEXT_MENU_ENABLED``)."""
+    return _parse_bool_env_or_channels_yaml(
+        "DALTON_CHANNEL_CONTEXT_MENU_ENABLED",
+        "context_menu_enabled",
         default=True,
     )
 

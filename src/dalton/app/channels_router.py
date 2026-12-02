@@ -32,12 +32,14 @@ from src.dalton.database.channel_gateway import (
     SUPPORTED_PLATFORMS,
     authorize_and_claim_delivery,
     consume_bind_code_or_unbind,
+    consume_discord_context_menu_draft,
     create_bind_code,
     execute_session_command,
     finish_automation_run,
     get_channel_internal_state,
     list_finishing_automation_runs,
     lookup_bot_topic,
+    prepare_discord_context_menu_draft,
     reconcile_steer,
     recover_channel_state,
     register_and_resolve_inbound,
@@ -499,6 +501,29 @@ class InterruptRuntimeConfigRequest(BaseModel):
     interactive_actions_enabled: bool | None = None
     interrupt_ledger_enabled: bool | None = None
     bt2_link_recovery_enabled: bool | None = None
+
+
+class ContextMenuPrepareRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    clicker_platform_user_id: str
+    source_chat_type: str = "dm"
+    source_chat_address: str = "discord:@me"
+    source_guild_id: str | None = None
+    source_channel_id: str
+    source_channel_type: int | None = None
+    source_parent_channel_id: str | None = None
+    source_parent_channel_type: int | None = None
+    target_message_id: str
+
+
+class ContextMenuConsumeRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    draft_nonce: str
+    clicker_platform_user_id: str
+    delivery_mode: str = "dm"
+    question: str | None = None
 
 
 class InboundProgressRequest(BaseModel):
@@ -1977,6 +2002,70 @@ async def internal_interrupt_runtime_config_endpoint(
         return _handle_structured_http_error(exc)
 
 
+# ---------------------------------------------------------------------------
+# Channel Phase 2 Batch 4: Discord Message Context Menu (prepare / consume)
+# ---------------------------------------------------------------------------
+
+
+@channels_router.post(
+    "/internal/context-menu/prepare",
+    dependencies=[
+        Depends(require_capability_dep(CapabilityId.CHANNEL_DISCORD)),
+        Depends(require_channel_service_token),
+    ],
+)
+async def internal_context_menu_prepare_endpoint(
+    body: ContextMenuPrepareRequest,
+    request: Request,
+) -> Any:
+    """Issue a 15-minute single-use Modal draft token for Discord message context menu."""
+    _resolve_optional_internal_user_id(request)
+    try:
+        epoch = _parse_gateway_epoch(request, required=True)
+        return await prepare_discord_context_menu_draft(
+            clicker_platform_user_id=body.clicker_platform_user_id,
+            source_chat_type=body.source_chat_type,
+            source_chat_address=body.source_chat_address,
+            source_guild_id=body.source_guild_id,
+            source_channel_id=body.source_channel_id,
+            source_channel_type=body.source_channel_type,
+            source_parent_channel_id=body.source_parent_channel_id,
+            source_parent_channel_type=body.source_parent_channel_type,
+            target_message_id=body.target_message_id,
+            gateway_epoch=epoch,
+            require_gateway_epoch=True,
+        )
+    except HTTPException as exc:
+        return _handle_structured_http_error(exc)
+
+
+@channels_router.post(
+    "/internal/context-menu/consume",
+    dependencies=[
+        Depends(require_capability_dep(CapabilityId.CHANNEL_DISCORD)),
+        Depends(require_channel_service_token),
+    ],
+)
+async def internal_context_menu_consume_endpoint(
+    body: ContextMenuConsumeRequest,
+    request: Request,
+) -> Any:
+    """Atomically consume a Discord context-menu draft and insert a locked ``ctx:`` inbound row."""
+    _resolve_optional_internal_user_id(request)
+    try:
+        epoch = _parse_gateway_epoch(request, required=True)
+        return await consume_discord_context_menu_draft(
+            draft_nonce=body.draft_nonce,
+            clicker_platform_user_id=body.clicker_platform_user_id,
+            delivery_mode=body.delivery_mode,
+            question=body.question,
+            gateway_epoch=epoch,
+            require_gateway_epoch=True,
+        )
+    except HTTPException as exc:
+        return _handle_structured_http_error(exc)
+
+
 @channels_router.post(
     "/internal/automation-runs",
     dependencies=[Depends(require_channel_service_token)],
@@ -2691,3 +2780,64 @@ async def web_weixin_admin_delete_user_weixin_endpoint(
         return res
     except HTTPException as exc:
         return _handle_structured_http_error(exc)
+
+
+_RUNTIME_CREDENTIALS_NO_STORE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+}
+
+
+class ChannelRuntimeCredentialsRequest(BaseModel):
+    """Empty body schema rejecting caller-supplied fields on startup runtime-credentials fetch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+@channels_router.post(
+    "/internal/runtime-credentials",
+    dependencies=[Depends(require_channel_service_token)],
+)
+async def internal_channel_runtime_credentials_endpoint(
+    request: Request,
+    _body: ChannelRuntimeCredentialsRequest | None = Body(default=None),
+) -> JSONResponse:
+    """Return startup channel credentials and runtime switches from the active deployment snapshot."""
+    if request.query_params:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "code": "invalid_request",
+                "message": "Query parameters are not permitted.",
+            },
+            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+        )
+    if request.headers.get("x-user-id") is not None:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "code": "invalid_request",
+                "message": "Caller user identity override is not permitted.",
+            },
+            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+        )
+
+    from src.dalton.deployment_credentials import build_channel_gateway_runtime_credentials
+    from src.dalton.settings import get_dalton_settings
+
+    if not get_dalton_settings().enabled:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "code": "dalton_disabled",
+                "message": "Dalton mode is disabled.",
+            },
+            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+        )
+
+    payload = build_channel_gateway_runtime_credentials()
+    return JSONResponse(
+        status_code=200,
+        content=payload,
+        headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+    )

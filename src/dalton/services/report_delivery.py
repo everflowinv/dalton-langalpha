@@ -53,9 +53,9 @@ from src.dalton.notify.dispatch import (
     evaluate_user_notify_eligibility,
     send_dalton_gateway_notice,
 )
+from src.dalton.deployment_credentials import resolve_feishu_app_credentials
 from src.dalton.services.channel_vault_credentials import (
     ChannelVaultCredentialError,
-    load_dedicated_feishu_vault_credentials,
 )
 from src.dalton.services.company_automations import (
     AutomationVersionConflictError,
@@ -619,6 +619,13 @@ async def _get_feishu_tenant_token(
     return token, None, None
 
 
+async def _resolve_feishu_app_credentials_dict() -> dict[str, str]:
+    result = await resolve_feishu_app_credentials()
+    if not result.ready:
+        return {}
+    return dict(result.values)
+
+
 async def _verify_feishu_chat_member_detailed(
     chat_id: str,
     open_id: str,
@@ -639,11 +646,11 @@ async def _verify_feishu_chat_member_detailed(
     if not _FEISHU_USER_ID_RE.fullmatch(cleaned_open_id):
         return False, "missing_bound_feishu_open_id", "未绑定飞书账号（open_id 缺失），无法核对群成员资格"
 
-    creds_fn = get_credentials_fn or load_dedicated_feishu_vault_credentials
+    creds_fn = get_credentials_fn or _resolve_feishu_app_credentials_dict
     try:
         creds = await creds_fn()
     except ChannelVaultCredentialError as exc:
-        logger.warning("[REPORT_DELIVERY] Feishu Vault credentials unavailable: %s", exc.code)
+        logger.warning("[REPORT_DELIVERY] Feishu credentials unavailable: %s", exc.code)
         return False, "check_unavailable", "飞书应用凭据暂不可用，无法核对群成员资格"
     except Exception:
         logger.warning("[REPORT_DELIVERY] Feishu credentials lookup failed", exc_info=True)

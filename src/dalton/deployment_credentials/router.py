@@ -39,7 +39,6 @@ from src.dalton.deployment_credentials.snapshot import (
     _evaluate_sec_identity_from_env,
     get_applied_revision,
     locked_env_key_for_group,
-    preload_feishu_vault_pair,
     resolve_firecrawl_key_pool,
 )
 from src.dalton.deployment_credentials.store import (
@@ -233,8 +232,6 @@ def _resolve_field_view(
     revision: int,
     saved_rows: Mapping[str, str],
     updated_at_map: Mapping[str, datetime],
-    feishu_vault_pair: Mapping[str, str] | None,
-    feishu_vault_error: bool,
     profile: DeploymentProfile,
 ) -> dict[str, Any]:
     """Build the redacted API view for one deployment setting field."""
@@ -297,13 +294,6 @@ def _resolve_field_view(
             source = "env"
         elif any(k in saved_rows for k in members):
             source = "saved"
-        elif spec.credential_group == "feishu_app":
-            if feishu_vault_error:
-                source = "vault_error"
-            elif feishu_vault_pair is not None:
-                source = "vault_readonly"
-            else:
-                source = "unset"
         else:
             source = "unset"
     else:
@@ -315,7 +305,7 @@ def _resolve_field_view(
         else:
             source = "unset"
 
-    readonly = source in ("env", "vault_readonly", "vault_error")
+    readonly = source == "env"
 
     effective_val: str | None = None
     if source == "env":
@@ -327,8 +317,6 @@ def _resolve_field_view(
             effective_val = raw.strip() if isinstance(raw, str) and raw.strip() else None
     elif source == "saved":
         effective_val = saved_rows.get(spec.name)
-    elif source == "vault_readonly":
-        effective_val = (feishu_vault_pair or {}).get(spec.name)
 
     value_error: str | None = None
     if spec.name == PLUGIN_MARKETPLACE_URL_KEY and effective_val:
@@ -341,8 +329,6 @@ def _resolve_field_view(
 
     if spec.input_kind in ("boolean", "boolean_one") and source == "saved":
         configured = spec.name in saved_rows
-    elif source == "vault_error":
-        configured = False
     elif value_error is not None:
         configured = True
     else:
@@ -373,10 +359,8 @@ def _resolve_field_view(
     if value_error is not None:
         entry["value_error"] = value_error
     if not spec.secret:
-        # Vault error hides empty/unknown App ID; invalid marketplace URL hides raw value.
-        entry["value"] = (
-            None if (source == "vault_error" or value_error is not None) else effective_val
-        )
+        # Invalid marketplace URL hides raw value.
+        entry["value"] = None if value_error is not None else effective_val
     if spec.input_kind in ("boolean", "boolean_one"):
         entry["effective_value"] = resolve_runtime_boolean_setting(
             spec.name,
@@ -394,7 +378,6 @@ async def get_deployment_settings_endpoint(
     _ = user_id
     profile = resolve_profile()
     revision, saved_rows, updated_at_map = await read_settings_snapshot_detailed()
-    feishu_vault_pair, feishu_vault_error = await preload_feishu_vault_pair(saved_rows)
     at_start = setup_env._snapshot()
     current_env = _build_merged_env_for_validation(saved_rows, at_start)
 
@@ -404,8 +387,6 @@ async def get_deployment_settings_endpoint(
             revision=revision,
             saved_rows=saved_rows,
             updated_at_map=updated_at_map,
-            feishu_vault_pair=feishu_vault_pair,
-            feishu_vault_error=feishu_vault_error,
             profile=profile,
         )
         for spec in get_field_specs(profile=profile)
