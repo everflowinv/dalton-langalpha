@@ -1938,24 +1938,30 @@ async def release_parked_execution(execution_id: str) -> bool:
     wait, as it would had it waited in process.
     """
     async with get_db_connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(f"""
-                UPDATE automation_executions e
-                SET status = 'pending', heartbeat_at = NOW(),
-                    conversation_thread_id = NULL
-                WHERE e.automation_execution_id = %(execution_id)s
-                  -- DALTON-HOOK(company-automations): refuse release if parent was soft-deleted
-                  AND EXISTS (
-                      SELECT 1 FROM automations a
-                      WHERE a.automation_id = e.automation_id
-                        AND a.deleted_at IS NULL
-                  )
-                  AND {_PARKED.format(e="e")}
-                  AND NOT {_SUPERSEDED}
-                  AND NOT COALESCE({_EXPIRED}, false)
-                  AND ({_REACHABLE} OR {_STAND_IN})
-            """, {"execution_id": execution_id})
-            return cur.rowcount == 1
+        # DALTON-HOOK(backend-drain): serialize parked-execution release against drain start in one transaction
+        from src.server.database.backend_drain import is_draining_in_txn
+
+        async with conn.transaction():
+            if await is_draining_in_txn(conn):
+                return False
+            async with conn.cursor() as cur:
+                await cur.execute(f"""
+                    UPDATE automation_executions e
+                    SET status = 'pending', heartbeat_at = NOW(),
+                        conversation_thread_id = NULL
+                    WHERE e.automation_execution_id = %(execution_id)s
+                      -- DALTON-HOOK(company-automations): refuse release if parent was soft-deleted
+                      AND EXISTS (
+                          SELECT 1 FROM automations a
+                          WHERE a.automation_id = e.automation_id
+                            AND a.deleted_at IS NULL
+                      )
+                      AND {_PARKED.format(e="e")}
+                      AND NOT {_SUPERSEDED}
+                      AND NOT COALESCE({_EXPIRED}, false)
+                      AND ({_REACHABLE} OR {_STAND_IN})
+                """, {"execution_id": execution_id})
+                return cur.rowcount == 1
 
 
 async def hand_off_execution(

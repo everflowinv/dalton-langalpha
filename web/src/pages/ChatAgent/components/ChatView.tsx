@@ -88,6 +88,7 @@ import WorkflowRunDetail from './WorkflowRunDetail';
 import { WORKFLOW_TASK_TYPE } from '../session/subagents/workflowRunState';
 import { deriveSubagentStatus, isTerminalStatus } from '../session/subagents/subagentStatus';
 import { threadPath } from '../utils/chatRoutes';
+import { resolveSubagentModelValue } from '../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 import { ChatBreadcrumb } from './chatView/ChatBreadcrumb';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { useChatTrail } from './chatView/useChatTrail';
@@ -248,7 +249,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     ? null
     : (identity.status === 'ready' && !identity.isConfirming ? identity.tier : 'unknown');
   // DALTON-HOOK(mobile-web): gate WorkspaceSharingModal entry when either colleague_sharing or conversation_archive is enabled
-  const { hasCapability } = useCapabilities();
+  const { hasCapability, isLoaded: capabilitiesLoaded } = useCapabilities();
   const workspaceSharingEntryReady =
     hasCapability('colleague_sharing') || hasCapability('conversation_archive');
   // DALTON-HOOK(colleague-dispatch): current user for thread ownership check
@@ -971,8 +972,13 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   }, [isCompacting, isLoading, handleStop, stableStopCompaction]);
 
   const panelChart = usePanelChart(chatInputRef);
+  // DALTON-HOOK(skills-registry): send dalton-market-watch when upstream research skills are hidden
+  const marketWatchSkillName =
+    (isDaltonBuild || capabilitiesLoaded) && !hasCapability('upstream_research_skills')
+      ? 'dalton-market-watch'
+      : 'market-watch';
   const pageSendParts = useStableHandler((marketWatch: boolean | null | undefined, present: Record<string, unknown>[]) =>
-    hostSendParts(!!marketWatch && marketWatchEnabled, present, panelChart.viewsForSend()));
+    hostSendParts(!!marketWatch && marketWatchEnabled, present, panelChart.viewsForSend(), marketWatchSkillName));
 
   // Wrapper: converts ChatInput's send into handleSendMessage(message,
   // additionalContext, attachmentMeta), the send itself the draft it gives back.
@@ -1208,6 +1214,11 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   // Right-panel controller (chatView/useRightPanel).
   const { data: chatComputer } = useComputer(workspaceRecord?.computer_id ?? null);
   const browserOn = useFeatureEnabled(BROWSER_FEATURE);
+  // DALTON-HOOK(subagent-actual-model): surface each task's confirmed final model in DetailPanel.
+  const resolveSubagentModel = useCallback(
+    (toolCallId: string) => resolveSubagentModelValue(resolveSubagentTelemetry(toolCallId)?.finalModel),
+    [resolveSubagentTelemetry],
+  );
   const {
     panelTarget,
     handleTargetHandled,
@@ -1265,6 +1276,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     // DALTON-HOOK(workspace-sharing-settings): suppress preview sandbox startup for colleagues (ro and rw)
     readOnly: teamReadOnly.isColleague,
     isColleague: teamReadOnly.isColleague,
+    resolveSubagentModel,
   });
   // A reader without a Drive sees its links as text.
   const driveOn = useFeatureEnabled('drive');

@@ -4,10 +4,13 @@ Single source of truth for which optional Everflow / host-coupled capabilities
 are active in the current deployment:
 
 - ``DeploymentProfile.EVERFLOW``: all capabilities default on, except
-  ``transcription`` which preserves its existing default-off semantics
-  (requires ``DALTON_TRANSCRIPTION_ENABLED`` or ``DALTON_CAP_TRANSCRIPTION``
-  plus configured ``DALTON_ASR_STORAGE_*``).
-- ``DeploymentProfile.CORE``: all optional capabilities default off.
+  ``transcription`` (requires ``DALTON_TRANSCRIPTION_ENABLED`` or
+  ``DALTON_CAP_TRANSCRIPTION`` plus configured ``DALTON_ASR_STORAGE_*``) and
+  ``upstream_research_skills`` (hidden by default in Everflow production;
+  Dalton's own research skills replace ``langalpha-research`` and upstream
+  ``onboarding``).
+- ``DeploymentProfile.CORE``: optional proprietary capabilities default off;
+  ``company_wiki`` and ``upstream_research_skills`` default on.
 
 Evaluation is a pure function with **no mutable module-level cache**, so
 multi-worker processes (``--workers N``) and unit tests that mutate env vars
@@ -116,6 +119,7 @@ class CapabilityId(StrEnum):
     FEISHU_CALENDAR = "feishu_calendar"  # 个人飞书日历 OAuth 连接与对话工具
     FEISHU_MAIL = "feishu_mail"  # 个人飞书邮箱 OAuth 连接与对话工具
     GOOGLE_GMAIL = "google_gmail"  # 个人 Gmail OAuth 连接与对话工具
+    UPSTREAM_RESEARCH_SKILLS = "upstream_research_skills"  # 上游 langalpha-research 技能包与上游 onboarding（Core 默认开，Everflow 默认关）
 
 
 @dataclass(frozen=True)
@@ -339,6 +343,14 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         everflow_default=True,
         core_default=False,
         yaml_keys=("capabilities.google_gmail",),
+    ),
+    CapabilitySpec(
+        id=CapabilityId.UPSTREAM_RESEARCH_SKILLS,
+        description="上游 langalpha-research 研究技能包与上游 onboarding（独立核心安装默认开启，Everflow 生产默认关闭）",
+        depends_on=(),
+        everflow_default=False,
+        core_default=True,
+        yaml_keys=("capabilities.upstream_research_skills",),
     ),
 )
 
@@ -1112,7 +1124,7 @@ BUNDLED_PLUGIN_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProx
         "firecrawl": CORE_CAPABILITY,
         "langalpha-deliverables": CORE_CAPABILITY,
         "langalpha-market-data": CORE_CAPABILITY,
-        "langalpha-research": CORE_CAPABILITY,
+        "langalpha-research": CapabilityId.UPSTREAM_RESEARCH_SKILLS,
         "langalpha-service": CORE_CAPABILITY,
         "yfinance": CORE_CAPABILITY,
     }
@@ -1723,6 +1735,32 @@ def is_mcp_server_enabled_by_capability(
     return is_capability_requirement_satisfied(req, active)
 
 
+def is_upstream_research_skills_enabled(
+    *,
+    capabilities: frozenset[CapabilityId] | None = None,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when the upstream ``langalpha-research`` bundle (and upstream ``onboarding``) is active.
+
+    - Pure upstream OSS (``DALTON_ENABLED=false``): always True so upstream defaults stay intact
+      regardless of whether the caller passes ``capabilities=effective_capabilities()`` or ``None``.
+    - Standalone Core (``DALTON_PROFILE=core``): defaults True.
+    - Everflow (``DALTON_PROFILE=everflow``): defaults False (overridable via ``DALTON_CAP_UPSTREAM_RESEARCH_SKILLS``).
+    """
+    from src.dalton.settings import is_dalton_enabled
+
+    if environ is not None and "DALTON_ENABLED" in environ:
+        if environ["DALTON_ENABLED"].strip().lower() not in ("1", "true", "yes"):
+            return True
+    elif not is_dalton_enabled():
+        return True
+    if capabilities is not None:
+        return CapabilityId.UPSTREAM_RESEARCH_SKILLS in capabilities
+    active = effective_capabilities(profile=profile, environ=environ)
+    return CapabilityId.UPSTREAM_RESEARCH_SKILLS in active
+
+
 def is_bundled_plugin_enabled_by_capability(
     bundle_name: str | None,
     *,
@@ -1777,6 +1815,12 @@ def is_bundled_plugin_enabled_by_capability(
         req = BUNDLED_PLUGIN_CAPABILITY_MAP.get(normalized)
     if req is None:
         return True
+    if req is CapabilityId.UPSTREAM_RESEARCH_SKILLS:
+        return is_upstream_research_skills_enabled(
+            capabilities=capabilities,
+            profile=profile,
+            environ=environ,
+        )
     active = (
         effective_capabilities(profile=profile, environ=environ)
         if capabilities is None
@@ -2130,6 +2174,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("router.py", "global_search_endpoint"): CORE_CAPABILITY,
         # --- channels_router.py ---
         ("channels_router.py", "internal_gateway_lease_acquire_endpoint"): CapabilityId.CHANNEL_GATEWAY,
+        ("channels_router.py", "internal_channel_runtime_credentials_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_gateway_lease_heartbeat_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_gateway_lease_release_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_inbound_register_and_resolve_endpoint"): CapabilityId.CHANNEL_GATEWAY,
@@ -2182,6 +2227,14 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("channels_router.py", "internal_weixin_login_session_patch_endpoint"): (
             CapabilityId.CHANNEL_GATEWAY,
             CapabilityId.CHANNEL_WEIXIN,
+        ),
+        ("channels_router.py", "internal_context_menu_prepare_endpoint"): (
+            CapabilityId.CHANNEL_GATEWAY,
+            CapabilityId.CHANNEL_DISCORD,
+        ),
+        ("channels_router.py", "internal_context_menu_consume_endpoint"): (
+            CapabilityId.CHANNEL_GATEWAY,
+            CapabilityId.CHANNEL_DISCORD,
         ),
         ("channels_router.py", "web_create_bind_code_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "web_get_bindings_endpoint"): CapabilityId.CHANNEL_GATEWAY,

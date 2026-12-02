@@ -154,6 +154,7 @@ class _Terminal:
     summary: str = ""
     result_preview: str | None = None
     error: str | None = None
+    error_code: str | None = None
 
 
 @dataclass(kw_only=True)
@@ -194,6 +195,9 @@ class _ChildRun:
     # DALTON-HOOK(subagent-cross-family-reviewer): actual effective model name
     # that executed this child (reflects any pre-dispatch/runtime fallback or override).
     actual_model: str | None = None
+    # DALTON-HOOK(subagent-actual-model): confirmed final executed model record
+    # (None when no model call ever completed on this child).
+    final_model: dict[str, Any] | None = None
 
     @property
     def duration_s(self) -> float:
@@ -223,6 +227,8 @@ class _ChildRun:
             "partial_artifacts": list(self.partial_artifacts),
             # DALTON-HOOK(workflow-attach-files): metadata for injected attachments.
             **({"attached_files": list(self.attached_files)} if self.attached_files else {}),
+            # DALTON-HOOK(subagent-actual-model): persist confirmed final executed model on child record.
+            **({"final_model": self.final_model} if self.final_model else {}),
             "error": error,
             "truncated": self.truncated,
             "full_result_ref": {"task_id": task_id} if task_id else None,
@@ -802,6 +808,9 @@ class WorkflowDriver:
         self._modeling_writer_model_unknown: bool = False
         self._latest_model_reviewer_meta: dict[str, Any] | None = None
         self._latest_review_attached_files: list[dict[str, Any]] = []
+        # DALTON-HOOK(workflow-run-summary): compact per-step metrics written
+        # on terminal state to .agents/workflow-runs/<thread>/<run_id>.json.
+        self._step_summaries: list[dict[str, Any]] = []
 
     @staticmethod
     def _is_modeling_writer_dispatch(
@@ -850,7 +859,57 @@ class WorkflowDriver:
             stages.append("review")
         return stages
 
+    @staticmethod
+    def _final_child_model(task: BackgroundTask | None) -> dict[str, Any] | None:
+        # DALTON-HOOK(subagent-actual-model): shared confirmed final model reader
+        # for both normal child_done and cancelled child_done. Returns None when no
+        # model call ever completed on this child (never falls back to runs_on).
+        if task is None:
+            return None
+        raw_model = getattr(task, "actual_model", None)
+        raw_key = getattr(task, "actual_model_key", None)
+        key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+        if key is None and isinstance(raw_model, dict) and isinstance(raw_model.get("id"), str):
+            key = raw_model["id"].strip() or None
+        if key is None:
+            return None
+        provider: str | None = None
+        effort: str | None = None
+        display_name: str | None = None
+        if isinstance(raw_model, dict) and str(raw_model.get("id") or "").strip() == key:
+            if isinstance(raw_model.get("provider"), str) and raw_model["provider"].strip():
+                provider = raw_model["provider"].strip()
+            if isinstance(raw_model.get("effort"), str) and raw_model["effort"].strip():
+                effort = raw_model["effort"].strip()
+            if isinstance(raw_model.get("display_name"), str) and raw_model["display_name"].strip():
+                display_name = raw_model["display_name"].strip()
+        if provider is None or display_name is None:
+            try:
+                from src.llms.llm import LLM
+
+                entry = LLM.get_model_config().get_model_config(key) or {}
+                if provider is None and isinstance(entry.get("provider"), str) and entry["provider"].strip():
+                    provider = entry["provider"].strip()
+                if display_name is None and isinstance(entry.get("display_name"), str) and entry["display_name"].strip():
+                    display_name = entry["display_name"].strip()
+            except Exception:
+                pass
+        result: dict[str, Any] = {"id": key}
+        if provider:
+            result["provider"] = provider
+        if effort:
+            result["effort"] = effort
+        if display_name:
+            result["display_name"] = display_name
+        return result
+
     def _actual_child_model(self, subagent_type: str, task: BackgroundTask | None) -> str | None:
+        # DALTON-HOOK(subagent-actual-model): prefer the last model that actually
+        # answered a step inside the child (captures mid-run resilience fallback).
+        if task is not None:
+            executed = getattr(task, "actual_model_key", None)
+            if isinstance(executed, str) and executed.strip():
+                return executed.strip()
         # DALTON-HOOK(subagent-cross-family-reviewer): read the actual executed model
         # (including any pre-dispatch/runtime fallback or override) for a child task.
         runs_on = getattr(task, "runs_on", None) if task is not None else None
@@ -1102,7 +1161,7 @@ class WorkflowDriver:
                         lock_busy_error = str(lock_err)
 
                 if lock_busy_error is not None:
-                    terminal = _Terminal(error=lock_busy_error)
+                    terminal = _Terminal(error=lock_busy_error, error_code="lock_busy")
                 else:
                     # DALTON-HOOK(modeling-lock): start lease heartbeat, bind
                     # server run identity and workspace root, and run the script inside a task that
@@ -1160,7 +1219,10 @@ class WorkflowDriver:
                             except BaseException:
                                 pass
                     if self._modeling_lock_lost_error is not None:
-                        terminal = _Terminal(error=self._modeling_lock_lost_error)
+                        terminal = _Terminal(
+                            error=self._modeling_lock_lost_error,
+                            error_code="lock_lost",
+                        )
                     else:
                         assert outcome is not None
                         # Terminal bookkeeping runs outside the deadline — a run that
@@ -1176,11 +1238,17 @@ class WorkflowDriver:
                     raise
                 asyncio.current_task().uncancel()
                 error = await self._shielded(
-                    self._fail(f"Run timed out after {caps.run_timeout}s")
+                    self._fail(
+                        f"Run timed out after {caps.run_timeout}s",
+                        error_code="timeout",
+                    )
                 )
                 raise WorkflowRunError(error) from None
             except TimeoutError:
-                terminal = _Terminal(error=f"Run timed out after {caps.run_timeout}s")
+                terminal = _Terminal(
+                    error=f"Run timed out after {caps.run_timeout}s",
+                    error_code="timeout",
+                )
             except Exception as error:
                 logger.error(
                     "Workflow driver crashed",
@@ -1188,12 +1256,14 @@ class WorkflowDriver:
                     error=str(error),
                     exc_info=True,
                 )
-                terminal = _Terminal(error=str(error))
+                terminal = _Terminal(error=str(error), error_code="driver_error")
 
             if terminal.error is None:
                 await self._finalize("completed", result_preview=terminal.result_preview)
                 return terminal.summary
-            raise WorkflowRunError(await self._fail(terminal.error))
+            raise WorkflowRunError(
+                await self._fail(terminal.error, error_code=terminal.error_code)
+            )
         finally:
             # DALTON-HOOK(modeling-lock): safety net heartbeat stop & release if
             # an exception escaped before _finalize ran.
@@ -1209,7 +1279,9 @@ class WorkflowDriver:
         self.spec.run_task.keep_straggler(work)
         return await asyncio.shield(work)
 
-    async def _fail(self, raw_error: str) -> str:
+    async def _fail(
+        self, raw_error: str, *, error_code: str | None = None
+    ) -> str:
         # Scrubbed and clipped once, here, because every delivery below shares
         # this string: the ledger row, the task result TaskOutput reads back,
         # and the reason the children are told. Terminal bookkeeping reaches
@@ -1222,7 +1294,7 @@ class WorkflowDriver:
             sanitize_error_text(raw_error), _RECORD_ERROR_BYTES
         )[0]
         await self._cancel_children(reason=error)
-        await self._finalize("failed", error=error)
+        await self._finalize("failed", error=error, error_code=error_code)
         return error
 
     async def _finish_outcome(self, outcome: WorkflowOutcome) -> _Terminal:
@@ -1238,7 +1310,19 @@ class WorkflowDriver:
             # The failure mode rides the message the run card shows: a CPU
             # timeout and a script error are different problems, and "failed"
             # alone cannot tell the agent which one it hit.
-            return _Terminal(error=f"Workflow {outcome.status}: {outcome.error}")
+            outcome_error_code = (
+                "timeout"
+                if outcome.status == "cpu_timeout"
+                else (
+                    "out_of_memory"
+                    if outcome.status == "out_of_memory"
+                    else "script_error"
+                )
+            )
+            return _Terminal(
+                error=f"Workflow {outcome.status}: {outcome.error}",
+                error_code=outcome_error_code,
+            )
 
         result_json = json.dumps(outcome.result, ensure_ascii=False, default=str)
         wrote_full = await self._write_json("result.json", outcome.result)
@@ -1255,7 +1339,8 @@ class WorkflowDriver:
                     f"Result is {len(result_json)} bytes and was truncated for "
                     f"display, but {self.base_rel}/result.json could not be "
                     f"written — the full result would be unrecoverable"
-                )
+                ),
+                error_code="driver_error",
             )
         # Named only where it is load bearing, and only because it is known to
         # exist: past the guard above, a truncated display always has its full
@@ -1483,7 +1568,10 @@ class WorkflowDriver:
         # the previous run's journal never reaches the dispatcher — the cap
         # below counts real children only, so a replayed run keeps its budget.
         replay_entry = await self._journal.find_replayable(
-            label, rec["prompt"], subagent_type=rec["subagent_type"]  # DALTON-HOOK(reviewer-contract)
+            label,
+            rec["prompt"],
+            subagent_type=rec["subagent_type"],  # DALTON-HOOK(reviewer-contract)
+            check_files=rec["check_files"],
         )
         if replay_entry is not None:
             self._last_child_error_by_label.pop(label, None)  # DALTON-HOOK(modeling-error-class)
@@ -1541,6 +1629,20 @@ class WorkflowDriver:
             await self._journal.record_replay(
                 replay_entry, seq=seq, label=label, phase=phase
             )
+            # DALTON-HOOK(workflow-run-summary): record replayed step summary.
+            from src.dalton.workflows.run_summary import build_step_summary
+
+            self._step_summaries.append(
+                build_step_summary(
+                    label=rec["label"],
+                    step_index=len(self._step_summaries) + 1,
+                    status="replayed",
+                    duration_s=0.0,
+                    retries=0,
+                    parsed=replayed_res,
+                    subagent_type=rec["subagent_type"],
+                )
+            )
             return engine_safe(replayed_res)
 
         # DALTON-HOOK(workflow-journal): the replay lookup above awaits, so
@@ -1596,6 +1698,57 @@ class WorkflowDriver:
                         eff_modeling_for_review
                     )
 
+        # DALTON-HOOK(workflow-run-summary): track logical step metrics across
+        # initial dispatch and any quota / schema retries.
+        from src.dalton.workflows.run_summary import (
+            build_step_summary,
+            format_step_label,
+        )
+
+        step_index = len(self._step_summaries) + 1
+        summary_label = format_step_label(rec["label"], step_index=step_index)
+        step_started_at = time.time()
+        step_retries = 0
+        step_rec: dict[str, Any] = {
+            "label": summary_label,
+            "status": "running",
+            "duration_s": 0.0,
+            "retries": 0,
+            "_started_at": step_started_at,
+        }
+        self._step_summaries.append(step_rec)
+
+        def _mark_step_retrying() -> None:
+            step_rec.clear()
+            step_rec.update(
+                {
+                    "label": summary_label,
+                    "status": "running",
+                    "duration_s": 0.0,
+                    "retries": step_retries,
+                    "_started_at": step_started_at,
+                }
+            )
+
+        def _sync_step_summary(completed: _ChildRun) -> None:
+            elapsed = (
+                completed.ended_at - step_started_at
+                if completed.ended_at
+                else completed.duration_s
+            )
+            step_rec.clear()
+            step_rec.update(
+                build_step_summary(
+                    label=summary_label,
+                    step_index=step_index,
+                    status=completed.status,
+                    duration_s=elapsed,
+                    retries=step_retries,
+                    parsed=completed.parsed,
+                    subagent_type=rec["subagent_type"],
+                )
+            )
+
         active_model_override: Any = initial_model_override
         child = await self._dispatch_child(
             seq=seq,
@@ -1608,6 +1761,7 @@ class WorkflowDriver:
             model_override=active_model_override,
             allow_quota_fallback=True,
         )
+        _sync_step_summary(child)
         if child.quota_fallback_used and getattr(child.task, "runs_on", None) is not None:
             active_model_override = child.task.runs_on
 
@@ -1631,6 +1785,8 @@ class WorkflowDriver:
                 )
                 self._dispatched += 1
                 self._journal.dispatched = self._dispatched
+                step_retries += 1
+                _mark_step_retrying()
                 active_model_override = retry_model
                 child = await self._dispatch_child(
                     seq=self._next_seq(),
@@ -1644,6 +1800,7 @@ class WorkflowDriver:
                     allow_quota_fallback=False,
                 )
                 child.quota_fallback_used = True
+                _sync_step_summary(child)
 
         # DALTON-HOOK(subagent-cross-family-reviewer): record writer attempts even
         # on timeout/partial so subsequent disk-verified candidate adoption binds
@@ -1709,6 +1866,8 @@ class WorkflowDriver:
             raise WorkflowHostError(str(error)) from error
         self._dispatched += 1
         self._journal.dispatched = self._dispatched
+        step_retries += 1
+        _mark_step_retrying()
         # Grok R2 #6 fix: keep the already-selected $0 pool model (`active_model_override`)
         # on schema retry instead of reverting to the cooled-down initial model.
         retry = await self._dispatch_child(
@@ -1722,6 +1881,7 @@ class WorkflowDriver:
             model_override=active_model_override,
             allow_quota_fallback=not child.quota_fallback_used,
         )
+        _sync_step_summary(retry)
         _record_child_model_binding(retry)
         # DALTON-HOOK(workflow-journal): the retry inherits the partial gate
         # too — a redispatch whose artifacts are still missing still hands
@@ -1787,6 +1947,7 @@ class WorkflowDriver:
                 quota_msg=err_text,
                 user_id=user_id,
                 excluded_models=excluded,
+                unattended_turn=bool((self.spec.base_configurable or {}).get("dalton_unattended_turn")),
             )
             return picked
         except Exception as exc:
@@ -1921,6 +2082,12 @@ class WorkflowDriver:
                     "started_at": run.started_at,
                 }
                 await self._await_child(run)
+                # DALTON-HOOK(subagent-actual-model): refresh actual_model after child finishes
+                # so mid-run ModelResilienceMiddleware fallback is reflected in child_done and record.
+                run.actual_model = (
+                    self._actual_child_model(rec["subagent_type"], run.task)
+                    or run.actual_model
+                )
                 # Read-only accrual at child completion: the turn collector
                 # later snapshots-and-clears per_call_records when it bills,
                 # so this must run first (and must never clear them itself).
@@ -1993,6 +2160,8 @@ class WorkflowDriver:
                 run.content, self.spec.caps.max_result_bytes
             )
         self._inflight.pop(seq, None)
+        # DALTON-HOOK(subagent-actual-model): resolve confirmed final executed model once.
+        run.final_model = self._final_child_model(run.task)
         await self._emitter.emit(
             "child_done",
             seq=seq,
@@ -2003,6 +2172,7 @@ class WorkflowDriver:
             error=run.error,
             tokens_used=run.tokens_used,
             tokens_spent=self._tokens_spent,
+            final_model=run.final_model,
         )
         await self._write_json(f"children/{seq:03d}.json", run.to_record())
         # DALTON-HOOK(modeling-error-class): record non-ok child error with
@@ -2274,6 +2444,8 @@ class WorkflowDriver:
         if rec is None:
             return
         task = rec["task"]
+        # DALTON-HOOK(subagent-actual-model): share final executed model lookup with normal completion.
+        final_model = self._final_child_model(task)
         await self._emitter.emit(
             "child_done",
             terminal=True,
@@ -2285,6 +2457,7 @@ class WorkflowDriver:
             error=None,
             tokens_used=self._accrue_tokens(task),
             tokens_spent=self._tokens_spent,
+            final_model=final_model,
         )
 
     async def _cancel_children(self, *, reason: str) -> int:
@@ -2311,7 +2484,9 @@ class WorkflowDriver:
     async def _on_cancelled(self) -> None:
         try:
             await self._cancel_children(reason="Workflow cancelled")
-            await self._finalize("cancelled", error="Workflow cancelled")
+            await self._finalize(
+                "cancelled", error="Workflow cancelled", error_code="cancelled"
+            )
         except Exception:
             logger.warning(
                 "Workflow cancel cleanup failed",
@@ -2324,6 +2499,7 @@ class WorkflowDriver:
         status: WorkflowRunStatus,
         *,
         error: str | None = None,
+        error_code: str | None = None,
         result_preview: str | None = None,
     ) -> None:
         """Emit completion and write terminal status.
@@ -2346,15 +2522,39 @@ class WorkflowDriver:
                 else None
             ),
         )
+        ended_at = time.time()
         payload = {
             "run_id": self.wf_task_id,
             "status": status,
             "name": self.spec.meta.name,
             "dispatched_total": self._dispatched,
             "error": error,
-            "updated_at": time.time(),
+            "updated_at": ended_at,
         }
         await self._write_json("status.json", payload)
+        # DALTON-HOOK(workflow-run-summary): write compact terminal run summary
+        # to normally-synced .agents/workflow-runs/<thread>/<run_id>.json.
+        try:
+            from src.dalton.workflows.run_summary import write_workflow_run_summary
+
+            await write_workflow_run_summary(
+                self.spec.backend,
+                short_thread_id=self.spec.short_thread_id,
+                run_id=self.wf_task_id,
+                workflow_name=self.spec.meta.name,
+                status=status,
+                started_at=self._started_at,
+                ended_at=ended_at,
+                error=error,
+                error_code=error_code,
+                steps=self._step_summaries,
+            )
+        except Exception:
+            logger.debug(
+                "Failed to write compact workflow run summary",
+                wf_task_id=self.wf_task_id,
+                exc_info=True,
+            )
         # DALTON-HOOK(workflow-journal): the terminal progress write is what
         # retires the marker the launching skill resumes from.
         # DALTON-HOOK(modeling-lock): skip touching shared progress when this

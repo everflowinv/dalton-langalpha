@@ -42,13 +42,12 @@
 
 对工作区 `thesis.md` 的每个支柱做财报后校准，规则就是本节以下各条。
 
-### 1. 第一步：盈利质量拆解（Evidence-Quality Parse，防假 Beat）
-在将当季业绩作为任何支柱的证据之前，必须先拆解表面 Beat/Miss 的来源：
-- 区分是来自**核心业务量（Volume）、价格（Price）、产品结构（Mix）、经常性运营效率**，还是来自**有效税率下降、股票回购缩减分母、外汇顺风、一次性非经营收益或 KPI 定义修改**。
-- **硬约束**：若当季 EPS Beat 完全由低税率、回购或一次性项目贡献，而核心收入与经营利润未超预期，则**所有经营性 Thesis 支柱必须维持 `untested`（或按实际经营表现判 `neutral`/`weakening`），严禁判为 `confirming`**。
+### 1. 第一步：盈利质量拆解与 EPS 质量触发筛查（防假 Beat）
+在将当季业绩作为任何支柱的证据之前，必须先做 **EPS 质量筛查**，逐项检查以下触发条件：1）EPS 超预期幅度显著大于收入或经营利润超预期幅度；2）一致预期口径（GAAP / Non-GAAP）与报告口径不清或不一致；3）有效税率大幅偏离指引或历史常态；4）股票回购缩减分母、外汇顺风、一次性非经营收益或 KPI 定义修改贡献主要超预期。若命中任一项且可量化，须在正文中展开五行经常性 EPS 桥（缺少拆解证据时写明缺项）；**全部未命中时，直接写“未发现实质盈利质量触发项”**。
+- **硬约束**：若当季 EPS Beat 完全由低税率、回购或一次性项目贡献，该次 EPS 超预期本身不得用作任何经营性 Thesis 支柱的 `confirming` 证据；各支柱仍按各自对应的经营指标与阈值独立判断。
 
 ### 1b. 会计与披露红旗、管理层可信度
-- **会计与披露红旗**：出现下列任何一项，就降低它所涉及支柱的证据质量，并在 agenda 里建一条带日期的跟进事项：KPI 定义或披露口径变化、non-GAAP 调整占盈利的比例扩大、收入确认方式变化、应收或存货增长快于收入、现金转化明显偏离报告盈利、资本化费用突增、分部重述、审计师或 CFO 离任、关联交易、反复出现的"一次性"费用。
+- **会计与披露红旗**：出现下列任何一项（新出现或较已登记状态实质恶化），在写入知识层证据台账时：新证据直接按较低 `quality`（`"medium"` 或 `"low"`）入账；重评已有证据条目时遵循台账只追加原则（不原位修改历史条目），追加一条带 `supersedes` 指向原条目 ID（如 `E-YYYYMMDD-NN`）且降低 `quality` 的新条目，并在 `agenda` 里建一条带日期的跟进事项：KPI 定义或披露口径变化、non-GAAP 调整占盈利的比例扩大、收入确认方式变化、应收或存货增长快于收入、现金转化明显偏离报告盈利、资本化费用突增、分部重述、审计师或 CFO 离任、关联交易、反复出现的"一次性"费用。
 - **管理层可信度**：管理层的表述只有在量化、与上季说法一致、讲清机制、并坦白说明哪里没做好时才算有分量；含糊的乐观、改了口径的 KPI、选择性披露都不算。校准时写明本季属于哪一种。
 
 ### 2. 支柱信号词与状态词（JSON 填闭集枚举，正文写知识层渲染中文）
@@ -67,17 +66,14 @@
 
 ### 3. 整体 Thesis 状态对齐规则（反漂移合成）
 - **本条只约束 `aggregate_status`（支柱合成状态），不约束 `stance`（方向）和 `conviction`（确信度）**：支柱状态与 `house_view`（本方观点）的方向、确信度属于两个层面；支柱走弱时，`stance` 与 `conviction` 按 `dalton-conventions` §1 的决策推导独立评估（价格可能已跌到赔率转好的位置），不得机械联动下调。
-- 整体状态由**核心支柱（`priority: "core"`）**决定：
-  - 若有 **1 个核心支柱处于 `impaired`**，整体状态不得优于 `watch`（除非写出有明确量化证据支撑的抵消理由）；
-  - 若有 **≥2 个核心支柱处于 `impaired`**，整体状态必须设为 `impaired`；
-  - 若有**任一核心支柱处于 `broken` 或 `changed`**，整体状态必须同步设为 `broken` 或 `changed`。
+- **合成对齐公式与 `aggregate_override`**：严格遵循 `.agents/skills/dalton-knowledge/SKILL.md` §3.1 的统一优先级与抵消规则，不另起口径。
 - **事件五词终判映射**：
   - JSON（`knowledge-revision.json` 与 `verdict`）填 `NO_CHANGE`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`、`NEW_THESIS`；报告正文和推送正文只写中文（无变化、强化、削弱、证伪、新论点）。
   - 凡判 `THESIS_BROKEN` 或核心支柱进入 `impaired` / `broken`，必须触发 PM 升级通知与 `pm_handoffs`。
 
 ### 4. 股价反应必须先分解再作旁证
 - **严禁拿财报后股价涨跌直接代替基本面信号**（例如股价涨了就说 thesis 强化、股价跌了就说 thesis 削弱）。
-- 引用股价变动前，必须先结合 `price_reaction.py` 的相对表现（剔除大盘 `SPY/QQQ` 与板块 ETF beta），将个股超额波动归因于：盈利预测修正（EPS revision）、估值倍数重估、财报前买方持仓拥挤度或流动性因素。无法归因的股价异动只能列为待查问题。
+- 引用股价变动前，必须先结合 `price_reaction.py` 的相对表现（剔除大盘 `SPY/QQQ` 与板块 ETF beta），将个股超额波动归因于：盈利预测修正（EPS revision）、估值倍数重估、财报前买方持仓拥挤度（若本次对账选定的 `preview_predictions` 所在目录中存在对应财季且时点匹配的前瞻 `positioning.json`，直接读取其流通股与空头基线；缺失或财季不匹配时记为持仓证据缺口）或流动性因素。无法归因的股价异动只能列为待查问题。
 
 ### 5. 五种漂移模式（Drift Patterns）强制逐条排查
 每次财报后校准必须逐条给出 **`有` / `无`** 判断并附一句解释：
@@ -102,7 +98,7 @@
 
 ## 四、知识层修订草案结构（`knowledge-revision.json`）
 
-阶段 3 生成的 `research/<D>-deep-<quarter>/knowledge-revision.json` 供启动 skill 的主智能体读取并调用 `knowledge_update` 与 `knowledge_append_verdict`：
+阶段 3 生成的 `research/<D>-deep-<quarter>/knowledge-revision.json` 供启动 skill 的主智能体读取并调用 `knowledge_update` 与 `knowledge_append_verdict`（议程的按 ID 结案、改期与下季新增验证项统一写入顶层 `agenda_ops` 随 `knowledge_append_verdict` 落库，工作流与手动路径共用同一规范）：
 
 ```json
 {

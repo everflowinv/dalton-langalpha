@@ -673,3 +673,9 @@ web/src/pages/ChatAgent/components/messageList/__tests__/deliverablePhaseFold.te
 web/src/pages/ChatAgent/session/stream/__tests__/messageDiscardedMismatch.test.ts
 # sync15a r2 #2: Top page tabs toggle surfaced under General > Display (DALTON-HOOK(settings-reorg)).
 web/src/pages/Settings/panels/__tests__/AppearancePanel.pageTabs.test.tsx
+# Backend drain mode (d066): shared Postgres drain state layer and ops CLI.
+src/server/database/backend_drain.py
+src/server/ops/
+tests/unit/dalton/test_backend_drain.py
+tests/unit/dalton/test_deploy_main_drain.py
+tests/integration/dalton/test_backend_drain_db.py

@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import logging
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -37,21 +39,30 @@ from src.dalton.deployment_credentials.catalog import (
     BRAND_NAME_KEY,
     CREDENTIAL_GROUP_SPECS,
     DALTON_ASSIST_FALLBACK_MODEL_KEY,
+    DALTON_CAP_CHANNEL_DISCORD_KEY,
+    DALTON_CAP_CHANNEL_FEISHU_KEY,
+    DALTON_CAP_CHANNEL_GATEWAY_KEY,
+    DALTON_CAP_CHANNEL_WEIXIN_KEY,
     DALTON_CAP_COLLEAGUE_SHARING_KEY,
     DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
     DALTON_DISABLED_PROVIDERS_KEY,
+    DALTON_DISCORD_APPLICATION_ID_KEY,
+    DALTON_DISCORD_BOT_TOKEN_KEY,
     DALTON_INVITE_EMAIL_DOMAIN_KEY,
     DALTON_TIMEZONE_KEY,
+    DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY,
     DAYTONA_API_KEY,
     E2B_API_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
+    FEISHU_SEND_CARD_TIMEOUT_S_KEY,
     FIRECRAWL_API_KEY,
     MAX_FIRECRAWL_WEB_POOL_SIZE,
     PLUGIN_MARKETPLACE_TOKEN_KEY,
     PLUGIN_MARKETPLACE_URL_KEY,
     SANDBOX_PROVIDER_KEY,
     SEC_USER_AGENT_KEY,
+    WEB_BASE_URL_KEY,
     DaltonDeploymentFieldSpec,
     allowed_db_setting_names,
     firecrawl_slot_key,
@@ -62,12 +73,14 @@ from src.dalton.deployment_credentials.catalog import (
     writable_field_names,
 )
 from src.dalton.deployment_credentials.snapshot import (
+    _evaluate_group_from_mapping,
     _validate_credential_value,
     get_applied_revision,
     locked_env_key_for_group,
     mark_applied_revision,
-    query_feishu_vault_pair_strict,
     resolve_firecrawl_key_pool,
+    validate_discord_application_id_value,
+    validate_discord_bot_token_value,
 )
 from src.dalton.deployment_credentials.worker_status import aggregate_worker_applied_state
 from src.dalton.profile import DeploymentProfile, resolve_profile
@@ -81,7 +94,6 @@ logger = logging.getLogger(__name__)
 _MAX_VALUE_LENGTH = 4096
 _MAX_BRAND_NAME_LENGTH = 80
 _ADVISORY_LOCK_KEY = "dalton_deployment_settings"
-_FEISHU_APP_KEY_SET = frozenset({FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY})
 _CLOUD_SANDBOX_KEY_BY_PROVIDER: dict[str, str] = {
     "daytona": DAYTONA_API_KEY,
     "e2b": E2B_API_KEY,
@@ -95,6 +107,7 @@ _DOMAIN_RE = re.compile(
 _PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _APNS_ID_RE = re.compile(r"^[A-Za-z0-9]{10}$")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+_INT_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 
 class DeploymentSettingValidationError(ValueError):
@@ -106,7 +119,7 @@ class DeploymentSettingValidationError(ValueError):
 
 
 class DeploymentSettingConflictError(RuntimeError):
-    """Structured 409 conflict error (``revision_conflict`` / ``env_locked`` / ``feishu_bot_readonly_in_batch1`` / ``cloud_computers_reconnect_at_risk``)."""
+    """Structured 409 conflict error (``revision_conflict`` / ``env_locked`` / ``cloud_computers_reconnect_at_risk``)."""
 
     def __init__(
         self,
@@ -239,6 +252,41 @@ def validate_marketplace_url_and_token(
             return None, PLUGIN_MARKETPLACE_TOKEN_KEY, "token_requires_github_repo"
 
     return validated_url, None, None
+
+
+def validate_web_base_url(raw_url: str) -> tuple[str | None, str | None]:
+    """Validate ``WEB_BASE_URL`` as an ``http://`` or ``https://`` base URL without userinfo/query/fragment."""
+    stripped = raw_url.strip()
+    if not stripped:
+        return None, None
+    if len(stripped) > _MAX_VALUE_LENGTH:
+        return None, "value_too_long"
+    if any(ch.isspace() or ch == "\x00" for ch in stripped) or not stripped.isprintable():
+        return None, "non_printable"
+    try:
+        parts = urlsplit(stripped)
+    except ValueError:
+        return None, "invalid_web_base_url"
+    if parts.username is not None or parts.password is not None:
+        return None, "url_contains_userinfo"
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None, "invalid_web_base_url"
+    host = parts.hostname.lower()
+    if host != "localhost":
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if not _is_valid_dns_hostname(host):
+                return None, "invalid_web_base_url"
+    try:
+        port = parts.port
+    except ValueError:
+        return None, "invalid_web_base_url"
+    if port is not None and not (1 <= port <= 65535):
+        return None, "invalid_web_base_url"
+    if parts.query or parts.fragment or "?" in stripped or "#" in stripped:
+        return None, "invalid_web_base_url"
+    return stripped.rstrip("/"), None
 
 
 def _validate_apns_private_key_pem(pem_text: str) -> bool:
@@ -506,6 +554,14 @@ def _build_merged_env_for_validation(
         E2B_API_KEY,
         DALTON_CAP_COLLEAGUE_SHARING_KEY,
         DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+        DALTON_CAP_CHANNEL_GATEWAY_KEY,
+        DALTON_CAP_CHANNEL_FEISHU_KEY,
+        DALTON_CAP_CHANNEL_DISCORD_KEY,
+        DALTON_CAP_CHANNEL_WEIXIN_KEY,
+        FEISHU_APP_ID_KEY,
+        FEISHU_APP_SECRET_KEY,
+        DALTON_DISCORD_BOT_TOKEN_KEY,
+        DALTON_DISCORD_APPLICATION_ID_KEY,
     ):
         if setup_env.set_outside_app(key):
             eff[key] = at_start.get(key)
@@ -569,12 +625,53 @@ def _normalize_single_value(
     if name == SEC_USER_AGENT_KEY:
         return validate_sec_user_agent_value(raw)
 
+    if name == DALTON_DISCORD_BOT_TOKEN_KEY:
+        if raw.lstrip().lower().startswith("bot "):
+            return None, "invalid_discord_bot_token"
+        stripped_tok = raw.strip()
+        if not stripped_tok:
+            return None, None
+        if len(stripped_tok) > _MAX_VALUE_LENGTH:
+            return None, "value_too_long"
+        cleaned_tok, tok_invalid = validate_discord_bot_token_value(raw)
+        if tok_invalid or cleaned_tok is None:
+            return None, "invalid_discord_bot_token"
+        return cleaned_tok, None
+
     stripped = raw.strip()
     if not stripped:
         return None, None
 
     if len(stripped) > _MAX_VALUE_LENGTH:
         return None, "value_too_long"
+
+    if name == DALTON_DISCORD_APPLICATION_ID_KEY:
+        cleaned_app_id, app_id_invalid = validate_discord_application_id_value(stripped)
+        if app_id_invalid or cleaned_app_id is None:
+            return None, "invalid_discord_application_id"
+        return cleaned_app_id, None
+
+    if name == FEISHU_SEND_CARD_TIMEOUT_S_KEY:
+        if any(ch.isspace() or ch == "\x00" for ch in stripped) or not stripped.isprintable():
+            return None, "invalid_number_range"
+        try:
+            timeout_val = float(stripped)
+        except ValueError:
+            return None, "invalid_number_range"
+        if not math.isfinite(timeout_val) or timeout_val < 1.0 or timeout_val > 300.0:
+            return None, "invalid_number_range"
+        return stripped, None
+
+    if name == DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY:
+        if not _INT_DIGITS_RE.fullmatch(stripped):
+            return None, "invalid_number_range"
+        max_accounts = int(stripped)
+        if max_accounts < 1 or max_accounts > 5000:
+            return None, "invalid_number_range"
+        return str(max_accounts), None
+
+    if name == WEB_BASE_URL_KEY:
+        return validate_web_base_url(stripped)
 
     if name == PLUGIN_MARKETPLACE_URL_KEY:
         return validate_marketplace_url(stripped)
@@ -917,17 +1014,6 @@ async def write_settings(
                     conn, cur, sorted(existing_names)
                 )
 
-                # Batch 1 Feishu Vault read-only protection (only when touching feishu_app
-                # and neither env nor DB currently holds feishu_app keys).
-                touched_feishu_app = _FEISHU_APP_KEY_SET & set(normalized.keys())
-                if touched_feishu_app and not (existing_names & _FEISHU_APP_KEY_SET):
-                    vault_pair, vault_error, _err = await query_feishu_vault_pair_strict()
-                    if vault_pair is not None or vault_error:
-                        raise DeploymentSettingConflictError(
-                            "feishu_bot_readonly_in_batch1",
-                            setting_name=sorted(touched_feishu_app)[0],
-                        )
-
                 # Group completeness check for every touched pair_required=True group.
                 touched_groups: set[str] = set()
                 for name in normalized:
@@ -962,6 +1048,28 @@ async def write_settings(
                             )
                 if group_errors:
                     raise DeploymentSettingValidationError(group_errors)
+
+                # Discord bot group: optional Application ID cannot be saved without a Bot Token (§2.3).
+                if "discord_bot" in touched_groups:
+                    eff_bot_token = (
+                        normalized[DALTON_DISCORD_BOT_TOKEN_KEY]
+                        if DALTON_DISCORD_BOT_TOKEN_KEY in normalized
+                        else existing_values.get(DALTON_DISCORD_BOT_TOKEN_KEY)
+                    )
+                    eff_app_id = (
+                        normalized[DALTON_DISCORD_APPLICATION_ID_KEY]
+                        if DALTON_DISCORD_APPLICATION_ID_KEY in normalized
+                        else existing_values.get(DALTON_DISCORD_APPLICATION_ID_KEY)
+                    )
+                    if eff_app_id and not eff_bot_token:
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_DISCORD_BOT_TOKEN_KEY,
+                                    "reason": "incomplete_credential_group",
+                                }
+                            ]
+                        )
 
                 # Plugin marketplace cross-key rules (§2.3):
                 # 1. Token without URL is forbidden.
@@ -1093,6 +1201,82 @@ async def write_settings(
                                     }
                                 ]
                             )
+
+                # Channel sub-capability explicit enable prerequisite checks (§2.3, §5.3.1):
+                # Writing DALTON_CAP_CHANNEL_FEISHU="true" or DALTON_CAP_CHANNEL_DISCORD="true"
+                # requires parent CHANNEL_GATEWAY plus ready feishu_app / discord_bot credentials.
+                if (
+                    normalized.get(DALTON_CAP_CHANNEL_FEISHU_KEY) == "true"
+                    or normalized.get(DALTON_CAP_CHANNEL_DISCORD_KEY) == "true"
+                ):
+                    at_start = setup_env._snapshot()
+                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
+                    caps = effective_capabilities(
+                        profile=active_profile, environ=merged_env
+                    )
+                    gateway_cap_enabled = CapabilityId.CHANNEL_GATEWAY in caps
+                    channel_cap_errors: list[dict[str, str]] = []
+
+                    if normalized.get(DALTON_CAP_CHANNEL_FEISHU_KEY) == "true":
+                        if not gateway_cap_enabled:
+                            channel_cap_errors.append(
+                                {
+                                    "setting_name": DALTON_CAP_CHANNEL_FEISHU_KEY,
+                                    "reason": "prerequisite_capability_disabled",
+                                }
+                            )
+                        else:
+                            feishu_src = (
+                                at_start
+                                if locked_env_key_for_group("feishu_app", at_start) is not None
+                                else merged_rows
+                            )
+                            feishu_ready, _ = _evaluate_group_from_mapping(
+                                (FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY),
+                                feishu_src,
+                                pair_required=True,
+                            )
+                            if not feishu_ready:
+                                channel_cap_errors.append(
+                                    {
+                                        "setting_name": DALTON_CAP_CHANNEL_FEISHU_KEY,
+                                        "reason": "channel_credentials_required",
+                                    }
+                                )
+
+                    if normalized.get(DALTON_CAP_CHANNEL_DISCORD_KEY) == "true":
+                        if not gateway_cap_enabled:
+                            channel_cap_errors.append(
+                                {
+                                    "setting_name": DALTON_CAP_CHANNEL_DISCORD_KEY,
+                                    "reason": "prerequisite_capability_disabled",
+                                }
+                            )
+                        else:
+                            discord_src = (
+                                at_start
+                                if locked_env_key_for_group("discord_bot", at_start) is not None
+                                else merged_rows
+                            )
+                            discord_ready, _ = _evaluate_group_from_mapping(
+                                (
+                                    DALTON_DISCORD_BOT_TOKEN_KEY,
+                                    DALTON_DISCORD_APPLICATION_ID_KEY,
+                                ),
+                                discord_src,
+                                pair_required=False,
+                                required_keys=(DALTON_DISCORD_BOT_TOKEN_KEY,),
+                            )
+                            if not discord_ready:
+                                channel_cap_errors.append(
+                                    {
+                                        "setting_name": DALTON_CAP_CHANNEL_DISCORD_KEY,
+                                        "reason": "channel_credentials_required",
+                                    }
+                                )
+
+                    if channel_cap_errors:
+                        raise DeploymentSettingValidationError(channel_cap_errors)
 
                 # Resolve Firecrawl key pool mutations inside the locked transaction (§2.3).
                 pool_writes: list[tuple[str, str | None, bool]] = []

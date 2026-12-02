@@ -13,6 +13,7 @@ import {
   type WeixinChannelAdapterOptions,
 } from "./channels/weixin/index.js";
 import {
+  applyDeploymentRuntimeCredentials,
   type FeishuCredentialSource,
   type GatewayConfig,
   type GatewayStartupMode,
@@ -26,6 +27,7 @@ import {
 import type { ChannelPlatform } from "./types.js";
 import {
   loadFeishuCredentialsFromVault,
+  loadRuntimeCredentialsFromDeployment,
   VaultBootstrapError,
 } from "./vault-credentials.js";
 
@@ -160,7 +162,7 @@ export async function prepareGatewayRuntime(
     ? { ...env, DALTON_GATEWAY_MODE: cliMode }
     : env;
 
-  const config = loadConfig(effectiveEnv);
+  let config = loadConfig(effectiveEnv);
   if (!config.serviceToken || config.serviceToken.length < 32) {
     throw new Error(
       "INTERNAL_SERVICE_TOKEN must be set and at least 32 characters long.",
@@ -171,7 +173,41 @@ export async function prepareGatewayRuntime(
     | { appId: string; appSecret: string }
     | undefined;
 
-  if (
+  if (config.feishuCredentialSource === "deployment") {
+    try {
+      const runtimeCreds = await loadRuntimeCredentialsFromDeployment({
+        backendUrl: config.backendUrl,
+        serviceToken: config.serviceToken,
+        fetchImpl: options.fetchImpl,
+        timeoutMs: options.vaultTimeoutMs,
+        logger,
+      });
+      config = applyDeploymentRuntimeCredentials(
+        config,
+        runtimeCreds,
+        effectiveEnv,
+        logger,
+      );
+    } catch (err) {
+      if (err instanceof VaultBootstrapError) {
+        logger.error(
+          "Failed to bootstrap startup runtime credentials from Dalton backend",
+          {
+            code: err.code,
+            ...(err.missing.length > 0 ? { missing: [...err.missing] } : {}),
+          },
+        );
+      } else {
+        logger.error(
+          "Failed to bootstrap startup runtime credentials from Dalton backend",
+          {
+            code: "vault_unavailable",
+          },
+        );
+      }
+      throw err;
+    }
+  } else if (
     config.channels.feishu.enabled &&
     config.feishuCredentialSource === "vault"
   ) {

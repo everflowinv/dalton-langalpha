@@ -66,6 +66,8 @@ class BudgetSettingsUpdateRequest(BaseModel):
     daily_cap_usd: float = Field(..., ge=0.0)
     default_task_cap_usd: float | None = Field(default=None, gt=0.0)
     timezone: str = Field(default="Asia/Shanghai")
+    unattended_cash_daily_cap_usd: float | None = Field(default=None, ge=0.0)
+    company_unattended_cash_daily_cap_usd: float | None = Field(default=None, ge=0.0)
 
 
 class TaskCapUpdateRequest(BaseModel):
@@ -812,7 +814,13 @@ async def get_available_models_endpoint(
 @handle_api_exceptions("get dalton budget settings", logger)
 async def get_budget_endpoint(user_id: CurrentUserId) -> dict[str, Any]:
     _require_dalton_enabled()
-    return await get_budget_settings(user_id)
+    from src.dalton.access_tiers import is_admin_user
+    from src.dalton.settings import is_dalton_auth_enabled
+
+    caller_is_admin = (
+        await is_admin_user(user_id) if is_dalton_auth_enabled() else True
+    )
+    return await get_budget_settings(user_id, include_company=caller_is_admin)
 
 
 @router.put("/budget")
@@ -822,13 +830,40 @@ async def update_budget_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
     _require_dalton_enabled()
+    from src.dalton.access_tiers import is_admin_user
+    from src.dalton.database.budget import _UNSET
+    from src.dalton.settings import is_dalton_auth_enabled
+
+    caller_is_admin = (
+        await is_admin_user(user_id) if is_dalton_auth_enabled() else True
+    )
+    fields_set = body.model_fields_set
+    ucash_arg: Any = (
+        body.unattended_cash_daily_cap_usd
+        if "unattended_cash_daily_cap_usd" in fields_set
+        else _UNSET
+    )
+    company_ucash_arg: Any = _UNSET
+    if "company_unattended_cash_daily_cap_usd" in fields_set:
+        if not caller_is_admin:
+            raise HTTPException(
+                status_code=403,
+                detail="仅管理员可修改公司主体现金保底每日上限",
+            )
+        company_ucash_arg = body.company_unattended_cash_daily_cap_usd
+
     try:
         return await save_budget_settings(
             user_id,
             daily_cap_usd=body.daily_cap_usd,
             default_task_cap_usd=body.default_task_cap_usd,
             timezone_str=body.timezone,
+            unattended_cash_daily_cap_usd=ucash_arg,
+            company_unattended_cash_daily_cap_usd=company_ucash_arg,
+            include_company=caller_is_admin,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3359,7 +3394,10 @@ async def dalton_notify_discord_channel_verify_endpoint(
             "detail": err or "Discord channel target must be a guild text channel.",
         }
 
-    token = os.environ.get("DALTON_DISCORD_BOT_TOKEN", "").strip()
+    from src.dalton.deployment_credentials import get_credential_group
+
+    discord_group = get_credential_group("discord_bot")
+    token = discord_group.values.get("DALTON_DISCORD_BOT_TOKEN", "").strip()
     if not token:
         return {
             "ok": True,

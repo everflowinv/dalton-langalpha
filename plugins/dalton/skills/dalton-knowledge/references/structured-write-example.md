@@ -438,9 +438,14 @@
         }
       },
       "fact": "2026 年二季度广告展示量同比增长 10%，平均广告单价同比增长 10%，核心应用营业利润率达 50%。",
+      "prior_expectation": "预计 2Q26 广告单价同比增速在 7%–8%",
+      "market_expectation": {"text": "卖方一致预期 2Q26 广告单价同比增速约 6.5%", "vintage": "2026-07-28"},
+      "interpretation": "AI 推荐转化率提升对单价的拉动超出预期，变现效率继续强化",
       "pillar_ids": ["P1"],
       "signal": "confirming",
-      "quality": "high"
+      "quality": "high",
+      "impact": "支持将 FY2027 广告单价增速假设维持在 8%–9.5% 区间",
+      "follow_up": "3Q26 财报继续跟踪北美与欧洲单价增速拆分"
     },
     {
       "id": "E-20261018-02",

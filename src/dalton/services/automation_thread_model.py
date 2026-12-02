@@ -1212,6 +1212,8 @@ async def resolve_turn_config_with_automation_inheritance(
     retry_of_run_id: str | None = None,
     retry_source_execution_id: str | None = None,
     payer_user_id: str | None = None,
+    run_id: str | None = None,
+    defer_cash_reservation: bool = False,
     resolve: Callable[..., Awaitable[Any]],
     flagged_subscription: tuple[Any, str | None] | None = None,
     on_fallback: Callable[[dict[str, Any]], None] | None = None,
@@ -1331,26 +1333,35 @@ async def resolve_turn_config_with_automation_inheritance(
         resolve_unattended_fallback_chain,
         route_fingerprint_to_dict,
     )
-    from src.dalton.settings import is_unattended_quota_fallback_enabled
+    from src.dalton.settings import (
+        is_unattended_cash_fallback_enabled,
+        is_unattended_quota_fallback_enabled,
+    )
 
     eff_payer_id = payer_user_id or user_id
-    unattended_quota_on = (
-        is_unattended_quota_fallback_enabled()
-        and not retry_of_run_id
+    is_unattended_eligible_turn = (
+        not retry_of_run_id
         and not getattr(request, "hitl_response", None)
         and is_unattended_turn(
             request,
             from_service=from_service,
         )
     )
+    unattended_quota_on = (
+        is_unattended_quota_fallback_enabled() and is_unattended_eligible_turn
+    )
+    unattended_cash_on = (
+        is_unattended_cash_fallback_enabled() and is_unattended_eligible_turn
+    )
+    unattended_any_on = unattended_quota_on or unattended_cash_on
     channel_platform = resolve_eligible_channel_quota_fallback_platform(
         request,
         service_token_verified=service_token_verified,
         retry_of_run_id=retry_of_run_id,
-        unattended_eligible=unattended_quota_on,
+        unattended_eligible=unattended_any_on,
     )
     channel_quota_on = channel_platform is not None
-    quota_fallback_on = unattended_quota_on or channel_quota_on
+    quota_fallback_on = unattended_any_on or channel_quota_on
 
     # Once a continuation is linked to an automation execution, its model and
     # reasoning effort come solely from the execution snapshot — ignoring
@@ -1428,6 +1439,103 @@ async def resolve_turn_config_with_automation_inheritance(
                 else cached_channel_prefs
             )
         return _cached_default_pref_for_probe
+
+    async def _try_unattended_cash_fallback(
+        *,
+        original_model: str | None,
+        provider: str | None,
+        reason: str | None,
+        notice_kind: str,
+        model_pref: Mapping[str, Any] | None = None,
+    ) -> Any | None:
+        if not unattended_cash_on or channel_quota_on:
+            return None
+        from src.dalton.budget.port import LOCAL_PORT
+        from src.dalton.llm.unattended_cash_fallback import (
+            build_cash_budget_exhausted_http_exception,
+            build_unattended_cash_fallback_record,
+            check_unattended_cash_fallback_eligibility,
+            reserve_unattended_cash_fallback,
+            resolve_unattended_cash_fallback_model,
+        )
+
+        cash_model = resolve_unattended_cash_fallback_model()
+        if not cash_model:
+            return None
+
+        verdict = None
+        if defer_cash_reservation:
+            ineligible = await check_unattended_cash_fallback_eligibility(
+                subject_id=eff_payer_id,
+                user_id=user_id,
+                run_id=run_id,
+                model_pref=model_pref,
+            )
+            if ineligible is not None:
+                return None
+        else:
+            admission = await reserve_unattended_cash_fallback(
+                subject_id=eff_payer_id,
+                user_id=user_id,
+                run_id=run_id,
+                model_pref=model_pref,
+            )
+            if admission.status == "budget_exhausted" and admission.verdict is not None:
+                raise build_cash_budget_exhausted_http_exception(admission.verdict)
+            if not admission.admitted or admission.verdict is None:
+                return None
+            verdict = admission.verdict
+
+        try:
+            cfg = await _resolve_unattended_candidate(cash_model)
+            if getattr(cfg, "llm_client", None) is None:
+                builder = getattr(cfg, "get_llm_client", None)
+                if not callable(builder) or builder() is None:
+                    raise RuntimeError("cash fallback client unavailable")
+        except Exception:
+            if verdict is not None:
+                await LOCAL_PORT.release(eff_payer_id, str(run_id), verdict.generation)
+            return None
+
+        try:
+            setattr(
+                cfg,
+                "_dalton_unattended_cash_fallback",
+                {
+                    "pending": bool(defer_cash_reservation and verdict is None),
+                    "verdict": verdict,
+                    "subject_id": eff_payer_id,
+                    "user_id": user_id,
+                    "run_id": str(run_id),
+                    "model_pref": dict(model_pref) if isinstance(model_pref, Mapping) else None,
+                },
+            )
+        except Exception:
+            pass
+        exec_id = (
+            str(target_exec["automation_execution_id"])
+            if target_exec and target_exec.get("automation_execution_id")
+            else None
+        )
+        task_label = (
+            str(target_exec.get("automation_name") or "").strip() or None
+            if isinstance(target_exec, Mapping)
+            else None
+        )
+        record = build_unattended_cash_fallback_record(
+            original_model=original_model,
+            provider=provider,
+            reason=reason,
+            notice_kind=notice_kind,
+            subject_id=eff_payer_id,
+            execution_id=exec_id,
+            task_label=task_label,
+            model_name=getattr(getattr(cfg, "llm", None), "name", None)
+            or cash_model,
+        )
+        if on_fallback is not None:
+            on_fallback(record)
+        return cfg
 
     # Pre-dispatch structured cooldown check when unattended or channel quota fallback is enabled.
     async def _try_pre_dispatch_cooldown_fallback(probe_model: str | None) -> Any | None:
@@ -1538,7 +1646,19 @@ async def resolve_turn_config_with_automation_inheritance(
                 prefs_map=default_pref_for_probe,
                 initial_rec=record,
             )
-        return None
+        # All $0 subscription candidates unavailable -> attempt cash fallback when enabled.
+        kind = (
+            "oauth_auth_unavailable"
+            if primary_avail.kind == "auth_unavailable"
+            else "subscription_quota_exhausted"
+        )
+        return await _try_unattended_cash_fallback(
+            original_model=probe_model,
+            provider=primary_avail.provider,
+            reason=primary_avail.refusal_code or kind,
+            notice_kind=kind,
+            model_pref=default_pref_for_probe,
+        )
 
     if quota_fallback_on and flagged_subscription is None:
         default_pref_for_probe = await _get_default_pref_for_probe()
@@ -1584,23 +1704,36 @@ async def resolve_turn_config_with_automation_inheritance(
             if failed_subject is not None
             else (original_model or thread_model.effective_default_model(default_pref_map))
         )
-        cfg, record = await resolve_with_subscription_fallback(
-            user_id=user_id,
-            prefs=pref_map,
-            original_model=orig,
-            failed_provider=failed_provider,
-            reason=reason,
-            resolve_candidate=(
-                _resolve_unattended_candidate if quota_fallback_on else _effective_resolve
-            ),
-            exc_to_raise=exc_to_raise,
-            model_resolves_fn=model_resolves,
-            failed_subject=failed_subject,
-            ignore_custom_models=inherited_system_only,
-            unattended_gate=quota_fallback_on,
-            payer_user_id=eff_payer_id,
-            channel_platform=channel_platform if channel_quota_on else None,
-        )
+        try:
+            cfg, record = await resolve_with_subscription_fallback(
+                user_id=user_id,
+                prefs=pref_map,
+                original_model=orig,
+                failed_provider=failed_provider,
+                reason=reason,
+                resolve_candidate=(
+                    _resolve_unattended_candidate if quota_fallback_on else _effective_resolve
+                ),
+                exc_to_raise=exc_to_raise,
+                model_resolves_fn=model_resolves,
+                failed_subject=failed_subject,
+                ignore_custom_models=inherited_system_only,
+                unattended_gate=quota_fallback_on,
+                payer_user_id=eff_payer_id,
+                channel_platform=channel_platform if channel_quota_on else None,
+            )
+        except BaseException as fb_exc:
+            if fb_exc is exc_to_raise and unattended_cash_on and not channel_quota_on:
+                cash_cfg = await _try_unattended_cash_fallback(
+                    original_model=orig or failed_subject,
+                    provider=failed_provider,
+                    reason=reason,
+                    notice_kind="oauth_auth_unavailable",
+                    model_pref=default_pref_map,
+                )
+                if cash_cfg is not None:
+                    return cash_cfg
+            raise
         if target_exec and target_exec.get("automation_execution_id"):
             record = {
                 **record,
@@ -1697,7 +1830,7 @@ async def resolve_turn_config_with_automation_inheritance(
                             f"({exc.detail.get('type')}); this turn runs the account default"
                         )
                         default_probe_model: str | None = None
-                        if unattended_quota_on:  # account-default probe is lane 136 unattended-only; channel turns keep main's order
+                        if unattended_any_on:  # account-default probe is lane 136 unattended-only; channel turns keep main's order
                             default_pref_for_probe = await _get_default_pref_for_probe()
                             default_probe_model = thread_model.effective_default_model(
                                 default_pref_for_probe
@@ -1728,7 +1861,7 @@ async def resolve_turn_config_with_automation_inheritance(
                                     reason=default_detail.get("type"),
                                     exc_to_raise=default_exc,
                                 )
-                        if unattended_quota_on:  # account-default probe is lane 136 unattended-only; channel turns keep main's order
+                        if unattended_any_on:  # account-default probe is lane 136 unattended-only; channel turns keep main's order
                             resolved_default_model = (
                                 (default_captured[-1] if default_captured else None)
                                 or getattr(getattr(default_cfg, "llm", None), "name", None)

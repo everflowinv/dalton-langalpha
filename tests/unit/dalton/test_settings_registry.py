@@ -2975,6 +2975,7 @@ def test_workspace_computer_and_deployment_settings_are_registered():
     from src.dalton.deployment_credentials.catalog import (
         BATCH1_FIELD_SPECS,
         BATCH2_FIELD_SPECS,
+        BATCH3_FIELD_SPECS,
         FIRECRAWL_API_KEY,
         is_firecrawl_pool_key,
     )
@@ -2987,6 +2988,7 @@ def test_workspace_computer_and_deployment_settings_are_registered():
         *(spec.name for spec in catalog.key_specs()),
         *(spec.name for spec in BATCH1_FIELD_SPECS),
         *(spec.name for spec in BATCH2_FIELD_SPECS),
+        *(spec.name for spec in BATCH3_FIELD_SPECS),
     ):
         # Dynamic Firecrawl pool slots (FIRECRAWL_API_KEY_2..16) are managed under
         # the single FIRECRAWL_API_KEY key-pool entry in settings_registry.yaml.
@@ -3000,18 +3002,20 @@ def test_workspace_computer_and_deployment_settings_are_registered():
 
 
 def test_deployment_credentials_catalog_matches_settings_registry():
-    """Verify every Batch 1 & Batch 2 DaltonDeploymentFieldSpec aligns with
+    """Verify every Batch 1, Batch 2, and Batch 3 DaltonDeploymentFieldSpec aligns with
     settings_registry.yaml (key, /settings?tab=deploymentCredentials web_entry,
-    cos: excluded:admin_session_only, and exact DeploymentProfile set) (§5.2.3, §5.2.4)."""
+    cos: excluded:admin_session_only, and exact DeploymentProfile set) (§5.2.3, §5.3.2)."""
     from src.dalton.deployment_credentials.catalog import (
         BATCH1_FIELD_SPECS,
         BATCH2_FIELD_SPECS,
+        BATCH3_FIELD_SPECS,
     )
 
     entries_by_key = {str(item["key"]): item for item in _load_registry()}
-    all_specs = (*BATCH1_FIELD_SPECS, *BATCH2_FIELD_SPECS)
+    all_specs = (*BATCH1_FIELD_SPECS, *BATCH2_FIELD_SPECS, *BATCH3_FIELD_SPECS)
     assert len(BATCH1_FIELD_SPECS) == 6
     assert len(BATCH2_FIELD_SPECS) == 26
+    assert len(BATCH3_FIELD_SPECS) == 17
 
     for spec in all_specs:
         reg_key = f"deployment_settings.{spec.name}"

@@ -67,13 +67,66 @@ def _model(row: dict[str, Any]) -> RunModel | None:
     }
 
 
+def _final_model(row: dict[str, Any]) -> dict[str, Any] | None:  # DALTON-HOOK(subagent-actual-model)
+    """The confirmed final executed model recorded on terminal finalize, or None
+    when no model call ever completed (e.g. cancelled while queued or old row).
+
+    Never falls back to admission's ``model`` or ``actual_model_key``. Enriches
+    missing provider / display_name from the full runtime catalog (including
+    hidden models not returned by ``/api/v1/models``).
+    """
+    raw_model = row.get("final_model")
+    raw_key = row.get("final_model_key")
+    key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+    if key is None and isinstance(raw_model, dict) and isinstance(raw_model.get("id"), str):
+        cand = raw_model["id"].strip()
+        key = cand or None
+    if key is None:
+        return None
+
+    provider: str | None = None
+    effort: str | None = None
+    display_name: str | None = None
+    if isinstance(raw_model, dict) and str(raw_model.get("id") or "").strip() == key:
+        if isinstance(raw_model.get("provider"), str) and raw_model["provider"].strip():
+            provider = raw_model["provider"].strip()
+        if isinstance(raw_model.get("effort"), str) and raw_model["effort"].strip():
+            effort = raw_model["effort"].strip()
+        if isinstance(raw_model.get("display_name"), str) and raw_model["display_name"].strip():
+            display_name = raw_model["display_name"].strip()
+
+    if provider is None or display_name is None:
+        try:
+            from src.llms.llm import LLM
+
+            entry = LLM.get_model_config().get_model_config(key) or {}
+            if provider is None and isinstance(entry.get("provider"), str) and entry["provider"].strip():
+                provider = entry["provider"].strip()
+            if display_name is None and isinstance(entry.get("display_name"), str) and entry["display_name"].strip():
+                display_name = entry["display_name"].strip()
+        except Exception:
+            pass
+
+    result: dict[str, Any] = {"id": key}
+    if provider:
+        result["provider"] = provider
+    if effort:
+        result["effort"] = effort
+    if display_name:
+        result["display_name"] = display_name
+    return result
+
+
 def _telemetry(row: dict[str, Any]) -> dict[str, Any]:
     """A run's bounds and model, from its ledger row: no finish while it
     runs, no model for a row that recorded none."""
+    # DALTON-HOOK(subagent-actual-model): expose confirmed final_model alongside admission model.
+    final_model = _final_model(row)
     return {
         "started_ms": epoch_ms(row.get("started_at")),
         "finished_ms": epoch_ms(row.get("finalized_at")),
         "model": _model(row),
+        **({"final_model": final_model, "final_model_key": final_model["id"]} if final_model else {}),
     }
 
 
@@ -267,7 +320,8 @@ def stamp_task_artifact_data(
     detail = details[task_id]
     payload = {**(data.get("payload") or {}), "status": detail["status"]}
     run = run_telemetry(detail, _artifact_run_id(data)) or {}
-    for key in ("started_ms", "finished_ms", "model"):
+    # DALTON-HOOK(subagent-actual-model): stamp confirmed final_model alongside model.
+    for key in ("started_ms", "finished_ms", "model", "final_model", "final_model_key"):
         if run.get(key) is not None:
             payload[key] = run[key]
     if not status_only:

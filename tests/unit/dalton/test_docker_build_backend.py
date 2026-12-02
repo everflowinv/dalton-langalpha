@@ -151,20 +151,25 @@ def test_dockerfile_dalton_compose_and_dockerignore_configs() -> None:
     assert re.search(
         r'if \[ -n "\$DALTON_PYPI_MIRROR" \]; then.*?'
         r"uv export --frozen --no-dev \$extras --no-emit-workspace --no-emit-local.*?"
-        r'uv pip install --python /app/\.venv/bin/python --require-hashes --only-binary :all: --no-deps --default-index "\$DALTON_PYPI_MIRROR" -r /tmp/requirements\.wheels\.txt.*?'
+        r'uv pip install --no-cache --python /app/\.venv/bin/python --require-hashes --only-binary :all: --no-deps --default-index "\$DALTON_PYPI_MIRROR" -r /tmp/requirements\.wheels\.txt.*?'
         r"rm -f /tmp/requirements\.lock\.txt /tmp/requirements\.wheels\.txt.*?"
-        r"&& uv sync --frozen --no-dev \$extras;\s*\\\s*"
+        r"&& uv sync --no-cache --frozen --no-dev \$extras;\s*\\\s*"
         r"else\s*\\\s*"
-        r"uv sync --frozen --no-dev \$extras;\s*\\\s*"
+        r"uv sync --no-cache --frozen --no-dev \$extras;\s*\\\s*"
         r"fi",
         dalton_df,
         re.DOTALL,
     ), "scripts/dalton/Dockerfile.dalton mirror/default uv sync branches did not match expected structure"
-    assert 'uv sync --frozen --no-dev $extras --default-index' not in dalton_df
+    assert "uv sync --no-cache --frozen --no-dev $extras --default-index" not in dalton_df
+    assert "rm -rf /root/.cache/uv" in dalton_df
 
     assert "uv run --no-sync" not in dalton_df
-    assert "retry uv run patchright install --with-deps chromium;" in dalton_df
-    assert "retry uv run scrapling install;" in dalton_df
+    assert "ARG INSTALL_FULL_CHROMIUM=true" in dalton_df
+    assert "retry uv run --no-cache patchright install --with-deps --only-shell chromium;" in dalton_df
+    assert "retry uv run --no-cache playwright install --with-deps --only-shell chromium;" in dalton_df
+    assert "retry uv run --no-cache patchright install --with-deps chromium;" in dalton_df
+    assert "retry uv run --no-cache scrapling install;" in dalton_df
+    assert "rm -rf /var/lib/apt/lists/* /root/.cache/uv;" in dalton_df
     assert '[ "$attempt" -ge 3 ]' in dalton_df
 
     # Everflow compose overlay blanks all six proxy build args and forwards DALTON_PYPI_MIRROR.
@@ -223,10 +228,13 @@ def test_browser_install_layer_matches_upstream_without_no_sync() -> None:
         for m in re.finditer(r"retry\s+(uv run [^;\n]+)", dalton_blocks[0])
     ]
     assert dalton_cmds == [
-        "uv run patchright install --with-deps chromium",
-        "uv run scrapling install",
+        "uv run --no-cache patchright install --with-deps --only-shell chromium",
+        "uv run --no-cache playwright install --with-deps --only-shell chromium",
+        "uv run --no-cache patchright install --with-deps chromium",
+        "uv run --no-cache scrapling install",
     ]
     assert "--no-sync" not in dalton_blocks[0]
+    assert "rm -rf /var/lib/apt/lists/* /root/.cache/uv" in dalton_blocks[0]
 
 
 def test_dockerfile_run_blocks_pass_posix_sh_syntax_check() -> None:
@@ -479,6 +487,26 @@ def test_docker_build_backend_supports_empty_mirror_override_and_up_mode(tmp_pat
         "--no-build",
         "backend",
     ]
+
+
+def test_docker_build_backend_forwards_install_full_chromium_and_observability_when_set(tmp_path: Path) -> None:
+    proc, calls = _run_build_script_with_stub_docker(
+        tmp_path,
+        ["--build-only"],
+        extra_env={"INSTALL_FULL_CHROMIUM": "false", "INSTALL_OBSERVABILITY": "true"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(calls) == 1
+    argv = calls[0]["argv"]
+    assert isinstance(argv, list)
+    assert any(
+        argv[i] == "--build-arg" and argv[i + 1] == "INSTALL_FULL_CHROMIUM=false"
+        for i in range(len(argv) - 1)
+    )
+    assert any(
+        argv[i] == "--build-arg" and argv[i + 1] == "INSTALL_OBSERVABILITY=true"
+        for i in range(len(argv) - 1)
+    )
 
 
 def test_deploy_main_invokes_backend_build_without_proxies_and_with_everflow_mirror() -> None:

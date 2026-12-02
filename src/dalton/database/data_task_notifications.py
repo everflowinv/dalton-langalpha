@@ -12,7 +12,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import logging
-import os
 import re
 import time
 from typing import Any, Literal
@@ -151,7 +150,10 @@ async def lookup_discord_guild_text_channel(
     ``checkTargetLive`` before every send. When the backend has no token, this
     returns ``(True, None, None)`` so authorization is not failed closed ahead of that check.
     """
-    token = os.environ.get("DALTON_DISCORD_BOT_TOKEN", "").strip()
+    from src.dalton.deployment_credentials import get_credential_group
+
+    discord_group = get_credential_group("discord_bot")
+    token = discord_group.values.get("DALTON_DISCORD_BOT_TOKEN", "").strip()
     if not token:
         return True, None, None
     cleaned_id = str(channel_id or "").strip()

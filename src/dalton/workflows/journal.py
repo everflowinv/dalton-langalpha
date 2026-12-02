@@ -210,6 +210,13 @@ def _is_model_ledger_artifact(path: str) -> bool:
     )
 
 
+def _norm_rel_path(path: Any) -> str:
+    norm = str(path or "").strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
 async def artifact_records(
     backend: Any, result: Any
 ) -> list[dict[str, Any]] | None:
@@ -548,7 +555,9 @@ class WorkflowJournal:
         ``model_edit.py apply --in-place``.
 
         Returns ``(matched, migrated_model_sha256)``."""
-        mismatched = [a for a in artifacts if current.get(a["path"]) != a.get("sha256")]
+        mismatched = [
+            a for a in artifacts if current.get(a["path"]) != a.get("sha256")
+        ]
         if not mismatched:
             return True, None
         if any(current.get(a["path"]) is None for a in mismatched):
@@ -559,6 +568,7 @@ class WorkflowJournal:
         for a in mismatched:
             path = a["path"]
             cur_sha = current.get(path)
+            target_norm = _norm_rel_path(path)
             superseded = False
             for entries in index.values():
                 for later in entries:
@@ -572,7 +582,10 @@ class WorkflowJournal:
                     ):
                         continue
                     for la in later.get("artifacts") or ():
-                        if la.get("path") == path and la.get("sha256") == cur_sha:
+                        if (
+                            _norm_rel_path(la.get("path")) == target_norm
+                            and la.get("sha256") == cur_sha
+                        ):
                             superseded = True
                             break
                     if superseded:
@@ -612,7 +625,12 @@ class WorkflowJournal:
         return self._match_receipt_chain(receipt, unresolved, cm_path, current)
 
     async def find_replayable(
-        self, label: str, prompt: str, *, subagent_type: str | None = None
+        self,
+        label: str,
+        prompt: str,
+        *,
+        subagent_type: str | None = None,
+        check_files: bool = True,
     ) -> dict[str, Any] | None:
         """The journal entry a resume may replay, or None to dispatch.
 
@@ -648,6 +666,7 @@ class WorkflowJournal:
                 subagent_type == "dalton-model-reviewer"
                 or entry.get("subagent_type") == "dalton-model-reviewer"
             )
+            is_report_reviewer = False
             if is_model_reviewer:
                 if not isinstance(result, dict) or result.get("verdict") not in (
                     "pass",
@@ -659,6 +678,7 @@ class WorkflowJournal:
                 or entry.get("review_draft")
                 or REVIEWER_LABEL_RE.search(str(entry.get("label") or ""))
             ):
+                is_report_reviewer = True
                 from src.dalton.publish.review import reviewer_reply_error
 
                 if reviewer_reply_error(result) is not None:
@@ -699,15 +719,32 @@ class WorkflowJournal:
             artifacts = entry.get("artifacts") or []
             migrated_model_sha: str | None = None
             current_digests: dict[str, str | None] | None = None
+            artifacts_drifted = False
+            allow_superseded = (
+                check_files and not is_model_reviewer and not is_report_reviewer
+            )
             if artifacts:
                 current_digests = await digest_paths(
                     self.backend, [a["path"] for a in artifacts]
                 )
-                matched, migrated_model_sha = await self._artifacts_match_or_superseded(
-                    entry, artifacts, current_digests, index
+                artifacts_drifted = any(
+                    not isinstance(a.get("sha256"), str)
+                    or current_digests.get(a["path"]) != a.get("sha256")
+                    for a in artifacts
                 )
-                if not matched:
-                    continue
+                if artifacts_drifted:
+                    if not allow_superseded:
+                        continue
+                    matched, migrated_model_sha = (
+                        await self._artifacts_match_or_superseded(
+                            entry,
+                            artifacts,
+                            current_digests,
+                            index,
+                        )
+                    )
+                    if not matched:
+                        continue
                 # A terminal model verification ledger is bound to a specific run_id:
                 # never replay a prior run's ledger entry on resume so the stage re-runs
                 # and re-binds model-verification.json to THIS run's run_id.
@@ -742,13 +779,16 @@ class WorkflowJournal:
                     updated_result = {**updated_result, "run_id": self.run_id}
                 if migrated_model_sha and "model_sha256" in updated_result:
                     updated_result = {**updated_result, "model_sha256": migrated_model_sha}
-            if updated_result is not result or (migrated_model_sha and current_digests is not None):
+            refresh_artifacts = current_digests is not None and (
+                bool(migrated_model_sha) or (artifacts_drifted and allow_superseded)
+            )
+            if updated_result is not result or refresh_artifacts:
                 updated_artifacts = (
                     [
                         {**a, "sha256": current_digests.get(a["path"]) or a.get("sha256")}
                         for a in artifacts
                     ]
-                    if migrated_model_sha and current_digests is not None
+                    if refresh_artifacts and current_digests is not None
                     else artifacts
                 )
                 return {**entry, "result": updated_result, "artifacts": updated_artifacts}

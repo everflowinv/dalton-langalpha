@@ -188,7 +188,12 @@ def evaluate_capability_expr(
                         f"{loc}: unknown capability {cap_name!r} in DALTON_CAP expression {expr!r} "
                         f"(valid: {_VALID_CAPABILITY_VALUES})"
                     ) from exc
-                present = cap in active_caps
+                if cap is CapabilityId.UPSTREAM_RESEARCH_SKILLS:
+                    from src.dalton.capabilities import is_upstream_research_skills_enabled
+
+                    present = is_upstream_research_skills_enabled(capabilities=active_caps)
+                else:
+                    present = cap in active_caps
             if negate:
                 present = not present
             if not present:

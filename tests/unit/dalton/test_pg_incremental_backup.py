@@ -62,6 +62,15 @@ ops_mod = _load_module("export_ops_status_pg_incr_test", OPS_EXPORTER_PATH)
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
 
 
+@pytest.fixture(autouse=True)
+def _isolate_pg_basebackup_detail_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Redirect DALTON_PG_BASEBACKUP_DETAIL_LOG into tmp_path for every test in this module."""
+    monkeypatch.setenv(
+        "DALTON_PG_BASEBACKUP_DETAIL_LOG",
+        str(tmp_path / "pg-basebackup-detail.log"),
+    )
+
+
 def _make_record(
     base_dir: Path,
     *,
@@ -2060,6 +2069,8 @@ def test_shell_entrypoints_help_and_stubbed_end_to_end(tmp_path: Path) -> None:
     stub_log = tmp_path / "docker_stub.log"
     _write_docker_stub(bin_dir, base_dir, restore_root, stub_log)
 
+    detail_log = tmp_path / "pg-basebackup-detail.log"
+
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["DALTON_BACKUP_LOAD_ENV"] = "0"
@@ -2069,6 +2080,7 @@ def test_shell_entrypoints_help_and_stubbed_end_to_end(tmp_path: Path) -> None:
     env["DALTON_PG_BASE_BACKUP_DIR"] = str(base_dir)
     env["DALTON_PG_BASE_RESTORE_DIR"] = str(restore_root)
     env["DALTON_PG_BASE_MIN_FREE_GB"] = "0"
+    env["DALTON_PG_BASEBACKUP_DETAIL_LOG"] = str(detail_log)
 
     # Missing compose project MUST fail on BOTH backup and restore entrypoints
     r_miss_bak = subprocess.run(
@@ -2118,6 +2130,8 @@ def test_shell_entrypoints_help_and_stubbed_end_to_end(tmp_path: Path) -> None:
     )
     assert r_vfail.returncode != 0
     assert [r.backup_id for r in pg_lib.load_backup_records(base_dir)] == [full_id]
+    assert detail_log.is_file()
+    assert "checksum mismatch injected by test" in detail_log.read_text(encoding="utf-8")
 
     # Prod backup (with real verify-mount + strict stub checking -X stream and exact parent manifest)
     incr_env = {**env, "STUB_REQUIRE_INCREMENTAL": "1"}
@@ -2219,6 +2233,7 @@ def test_prod_verify_mount_rejects_off_mount_backup_root_and_cross_device_stagin
             "DALTON_EXTERNAL_MOUNT_ROOT": "/dev",
             "DALTON_PG_BASE_BACKUP_DIR": str(tmp_path / "off-dev-pg-base"),
             "DALTON_PG_BASE_RESTORE_DIR": "/dev/null-restore",
+            "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "off-dev-detail.log"),
         }
         r_bak_off = subprocess.run(
             ["bash", str(PROD_BACKUP_SH)], env=env_off, capture_output=True, text=True, check=False
@@ -2245,6 +2260,7 @@ def test_prod_verify_mount_rejects_off_mount_backup_root_and_cross_device_stagin
             "DALTON_EXTERNAL_MOUNT_ROOT": str(mount_root),
             "DALTON_PG_BASE_BACKUP_DIR": str(cross_base),
             "DALTON_PG_BASE_RESTORE_DIR": str(cross_restore),
+            "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "cross-staging-detail.log"),
         }
         r_bak_cross = subprocess.run(
             ["bash", str(PROD_BACKUP_SH)], env=env_cross, capture_output=True, text=True, check=False
@@ -2659,3 +2675,55 @@ def test_pg_basebackup_launchd_plist_template_valid_and_staggered(tmp_path: Path
     old_sched = old_parsed["StartCalendarInterval"]
     assert (sched["Hour"], sched["Minute"]) != (old_sched["Hour"], old_sched["Minute"])
     assert (sched["Hour"], sched["Minute"]) == (4, 30)
+
+
+def test_prod_backup_test_guard_rejects_production_library_logs_path(tmp_path: Path) -> None:
+    """During pytest runs, pg_incremental_backup.sh must fail immediately if DETAIL_LOG resolves under ~/Library/Logs/."""
+    base_env = {
+        **dict(os.environ),
+        "DALTON_BACKUP_LOAD_ENV": "0",
+        "DALTON_REPO_PYTHON": sys.executable,
+        "DALTON_EXTERNAL_MOUNT_ROOT": str(_find_mount_root(tmp_path)),
+        "DALTON_PG_BASE_BACKUP_DIR": str(tmp_path / "pg-base"),
+        "DALTON_PG_BASE_RESTORE_DIR": str(tmp_path / "pg-restore"),
+    }
+    base_env.pop("DALTON_PG_BASEBACKUP_DETAIL_LOG", None)
+    assert base_env.get("PYTEST_CURRENT_TEST"), "pytest must set PYTEST_CURRENT_TEST for this guard"
+
+    # 1. Default unset env -> resolves to ~/Library/Logs/dalton-pg-basebackup-detail.log -> rejected
+    r_default = subprocess.run(
+        ["bash", str(PROD_BACKUP_SH)],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_default.returncode == 1
+    assert "test_log_guard" in r_default.stderr
+
+    # 2. Explicit tilde path under ~/Library/Logs -> rejected
+    r_tilde = subprocess.run(
+        ["bash", str(PROD_BACKUP_SH)],
+        env={**base_env, "DALTON_PG_BASEBACKUP_DETAIL_LOG": "~/Library/Logs/custom-test.log"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_tilde.returncode == 1
+    assert "test_log_guard" in r_tilde.stderr
+
+    # 3. Traversal path resolving under ~/Library/Logs -> rejected
+    home_logs_trav = f"{os.path.expanduser('~')}/Library/Logs/sub/../escaped.log"
+    r_trav = subprocess.run(
+        ["bash", str(PROD_BACKUP_SH)],
+        env={**base_env, "DALTON_PG_BASEBACKUP_DETAIL_LOG": home_logs_trav},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_trav.returncode == 1
+    assert "test_log_guard" in r_trav.stderr
+
+    # 4. Runbook documents DALTON_PG_BASEBACKUP_DETAIL_LOG override
+    runbook_text = (REPO_ROOT / "scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md").read_text(encoding="utf-8")
+    assert "DALTON_PG_BASEBACKUP_DETAIL_LOG" in runbook_text

@@ -1348,21 +1348,19 @@ async def test_controlled_backend_and_gateway_reads_keep_feishu_credentials_inta
         "DALTON_FEISHU_APP_SECRET": _FAKE_FEISHU_SECRET,
     }
 
-    # 3. Internal gateway compatibility endpoint POST .../feishu-credentials stays intact.
+    # 3. Internal gateway compatibility endpoint POST .../feishu-credentials serves saved deployment credentials.
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "test-internal-svc-token-not-real-0001")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "true")
-    monkeypatch.setattr(
-        dc_snapshot,
-        "load_dedicated_feishu_vault_credentials",
-        create_autospec(
-            cvc_mod.load_dedicated_feishu_vault_credentials,
-            return_value={
+    dc_snapshot.set_active_snapshot(
+        dc_snapshot.build_snapshot(
+            1,
+            {
                 "DALTON_FEISHU_APP_ID": _FAKE_FEISHU_ID,
                 "DALTON_FEISHU_APP_SECRET": _FAKE_FEISHU_SECRET,
             },
-        ),
+        )
     )
 
     app = FastAPI()
@@ -1400,7 +1398,7 @@ async def test_controlled_backend_and_gateway_reads_keep_feishu_credentials_inta
         "oc_group_1",
         "ou_member_1",
         get_credentials_fn=create_autospec(
-            rd_svc.load_dedicated_feishu_vault_credentials,
+            rd_svc._resolve_feishu_app_credentials_dict,
             return_value=loaded,
         ),
         http_client_factory=lambda **_kw: client_mock,

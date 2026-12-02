@@ -88,7 +88,8 @@ export function SubagentRow({
         <span className={RUN_DETAIL}>
           <SubagentRowStatus id={statusId} kind={view.kind} rawStatus={view.rawStatus} />
           {/* Before the detail, so it holds still while the detail changes. */}
-          {model && <RunModelPart id={modelId} model={model} />}
+          {/* DALTON-HOOK(subagent-actual-model): omit label when no catalog display name exists. */}
+          {model && <RunModelPart id={modelId} model={model} requireDisplayName />}
           {/* Each new step crossfades in place and, while the run works,
               shimmers as a running tool call's title does. It does not rise as
               the status line's does: on a row's small second line, with

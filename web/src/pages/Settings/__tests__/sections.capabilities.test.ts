@@ -347,8 +347,16 @@ describe('Settings sections & search capability gating', () => {
     };
     const feishuCredText = settingSearchText(credEntry!, tZh, feishuCtx).toLowerCase();
     expect(feishuCredText).toContain('飞书');
+    expect(feishuCredText).toContain('飞书机器人');
     expect(feishuCredText).toContain('feishu');
+    expect(feishuCredText).toContain('渠道网关');
     expect(feishuCredText).not.toContain('discord');
     expect(feishuCredText).not.toContain('微信');
+
+    // Everflow (channel_gateway enabled) matches channel, gateway, Discord, Feishu bot, and WeChat terms
+    const efCredText = settingSearchText(credEntry!, tZh, everflowAdminCtx).toLowerCase();
+    for (const term of ['渠道', '渠道网关', 'discord', '飞书机器人', '微信']) {
+      expect(efCredText).toContain(term);
+    }
   });
 });

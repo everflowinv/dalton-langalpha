@@ -10,7 +10,7 @@
 # JSON config check via stdin & force-recreate), build web/releases/<build-id>/ & gateway,
 # restart services, verify /health & /version.json, then clear pending image state and verify removal.
 # 首次上线本版脚本时，目标提交不应同时改动镜像构建输入。
-# Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
+# Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
 # --reuse-backup-minutes N: reuse ' ok ' dump <= N min old when both migration chains match
 #             TARGET heads; otherwise take a fresh backup.
 # --recreate: recreate backend/crawler containers with explicit Compose files after config check.
@@ -44,7 +44,7 @@ BRIDGE_PLIST_FILE="${DALTON_BRIDGE_PLIST_FILE:-${LAUNCH_AGENTS_DIR}/com.dalton.r
 RESEARCH_HOST_PLIST_FILE="${DALTON_RESEARCH_HOST_PLIST_FILE:-${LAUNCH_AGENTS_DIR}/com.dalton.research-host.plist}"
 RESEARCH_HOST_ENV_FILE="${DALTON_RESEARCH_HOST_ENV_FILE:-${HOME:-/tmp}/.config/dalton/research-host.env}"
 BRIDGE_PORT="${DALTON_BRIDGE_PORT:-8960}"
-BRIDGE_WAIT_TIMEOUT="${DALTON_BRIDGE_WAIT_TIMEOUT:-120}"
+BRIDGE_WAIT_TIMEOUT="${DALTON_BRIDGE_WAIT_TIMEOUT:-300}"
 BRIDGE_HEALTH_REQUEST_TIMEOUT="${DALTON_BRIDGE_HEALTH_REQUEST_TIMEOUT:-35}"
 BRIDGE_POLL_INTERVAL="${DALTON_BRIDGE_POLL_INTERVAL:-1}"
 ALPHAENGINE_MCP_PORT="${DALTON_ALPHAENGINE_MCP_PORT:-8950}"
@@ -61,15 +61,32 @@ BACKEND_IMAGE_REPO="${DALTON_BACKEND_IMAGE_REPO:-dalton-langalpha-backend}"
 BACKEND_IMAGE_TAG="${DALTON_BACKEND_IMAGE_TAG:-latest}"
 BACKEND_IMAGE_BUILD_SCRIPT="${DALTON_BACKEND_IMAGE_BUILD_SCRIPT:-scripts/dalton/docker_build_backend.sh}"
 BACKEND_IMAGE_BUILD_TIMEOUT="${DALTON_BACKEND_IMAGE_BUILD_TIMEOUT:-2700}"
+REMOTE_BUILD_TIMEOUT="${DALTON_REMOTE_BUILD_TIMEOUT:-5400}"
 BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT="${DALTON_BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT:-120}"
 BACKEND_IMAGE_IMPORT_CHECK_CODE='import uvloop, uvicorn, src.dalton.crawl_service, src.dalton.crawl_service.__main__, src.dalton.download_ticket, src.server.http_protocol, src.server.app'
 CONTAINER_LOG_DIR="${DALTON_CONTAINER_LOG_DIR:-${HOME:-/tmp}/Library/Logs/Dalton/containers}"
 CONTAINER_LOG_RETENTION_DAYS=14
-BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
+BACKEND_CONTAINER="${DALTON_BACKEND_CONTAINER:-dalton-langalpha-backend-1}"
+DRAIN_DEADLINE_MIN="${DALTON_DRAIN_DEADLINE_MIN:-15}"
+DRAIN_POLL_S="${DALTON_DRAIN_POLL_S:-30}"
+DRAIN_TARGET="${DALTON_DRAIN_TARGET:-default}"
+BACKEND_DRAIN_STARTED=0
+BACKEND_DRAIN_ID=""
+LOCAL_BUILD="${DALTON_LOCAL_BUILD:-0}"; BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; WAIT_FULL_IDLE=0; EXPECT=""; REUSE_BACKUP_MIN=""
+
+_resolve_remote_build_script() {
+  if [ -n "${DALTON_REMOTE_BUILD_SCRIPT:-}" ]; then
+    printf '%s' "$DALTON_REMOTE_BUILD_SCRIPT"
+  elif [ -f "${REPO_ROOT}/scripts/dalton/ops/prod/remote_build.sh" ]; then
+    printf '%s' "${REPO_ROOT}/scripts/dalton/ops/prod/remote_build.sh"
+  else
+    printf '%s' "${SCRIPT_DIR}/remote_build.sh"
+  fi
+}
 
 usage() {
   cat <<'EOF'
-Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
+Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [--recreate] [--wait-full-idle] [--expect-migration dNNN] [--reuse-backup-minutes N]
   Waits for backend idle, reads pre-deploy DB revisions, fetches origin once and pins
   TARGET=origin/dalton/main, verifies HEAD is an ancestor of TARGET and migration directories
   are clean (ignoring __pycache__/ and *.pyc), re-checks migration directories and heads right
@@ -106,10 +123,14 @@ Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--e
   after backend health passes, and records the deployed tree hash in .deploy-deployed-tree
   whenever integrations/dalton-channel-gateway/ differs from .deploy-deployed-tree or
   PRE_FF..TARGET changes integrations/dalton-channel-gateway/ or --gateway is given.
+  --local-build             Build backend image (when needed), frontend/help, and gateway locally on this machine
+                            instead of using the default remote builder (scripts/dalton/ops/prod/remote_build.sh).
   --reuse-backup-minutes N  Reuse last ' ok ' dump <= N min old when DB revisions match TARGET heads, or (migrating
                             deploy) when the dump itself was taken at the database's current migration heads.
   --expect-migration dNNN   Verify post-deploy dalton migration starts with dNNN.
   --recreate                Recreate backend/crawler containers using explicit Compose files after config check.
+  --wait-full-idle          Use legacy wait_backend_idle.sh full-idle waiting before backup and restart instead of
+                            bounded Postgres backend drain mode (default deadline: DALTON_DRAIN_DEADLINE_MIN=15 min).
   --bridge                  Update com.dalton.research-host (pin expected Guidepoint ownership + drain + kickstart
                             with confirmed new-PID check + /healthz matching pinned owner/lock/standby for both
                             research_host_8951 and legacy_proxy_8943), com.dalton.alphaengine-mcp (:8950, when
@@ -129,10 +150,12 @@ EOF
 parse_deploy_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
+      --local-build) LOCAL_BUILD=1;;
       --bridge) BRIDGE=1;;
       --research-host) RESEARCH_HOST=1;;
       --gateway) GATEWAY=1;;
       --recreate) RECREATE=1;;
+      --wait-full-idle) WAIT_FULL_IDLE=1;;
       --expect-migration)
         if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
           echo "ERROR: --expect-migration requires a revision argument (e.g. dNNN)" >&2
@@ -1513,13 +1536,15 @@ _compose_has_crawler_strict() {
 }
 
 apply_backend() {
-  local out rc
+  local out="" rc=0
   if [ "$RECREATE" = "1" ]; then
     _populate_backend_compose_args || return 1
     save_container_logs "backend" "dalton-langalpha-backend-1"
-    out=$(docker compose "${BACKEND_COMPOSE_ARGS[@]}" up -d --no-deps backend 2>&1)
-    rc=$?
+    out=$(docker compose "${BACKEND_COMPOSE_ARGS[@]}" up -d --no-deps --no-build backend 2>&1) || rc=$?
     [ -n "$out" ] && printf '%s\n' "$out" | tail -2
+    if [ "$rc" -ne 0 ]; then
+      echo "ERROR: docker compose up --no-build backend 失败 (exit=${rc})；若本机缺少后端镜像，请先通过远程构建或 --local-build 生成镜像后再执行部署" >&2
+    fi
     return "$rc"
   fi
   docker restart dalton-langalpha-backend-1 >/dev/null
@@ -1597,9 +1622,12 @@ recreate_backend_and_crawler() {
   _verify_backend_crawler_compose_config "${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}" || return 1
   save_container_logs "backend" "dalton-langalpha-backend-1"
   save_container_logs "crawler" "dalton-langalpha-crawler-1"
-  out=$(docker compose "${BACKEND_COMPOSE_ARGS[@]}" up -d --no-deps --force-recreate backend crawler 2>&1) || rc=$?
+  out=$(docker compose "${BACKEND_COMPOSE_ARGS[@]}" up -d --no-deps --no-build --force-recreate backend crawler 2>&1) || rc=$?
   if [ -n "$out" ]; then
     printf '%s\n' "$out" | tail -3
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: docker compose up --no-build --force-recreate backend crawler 失败 (exit=${rc})；若本机缺少后端镜像，请先通过远程构建或 --local-build 生成镜像后再执行部署" >&2
   fi
   return "$rc"
 }
@@ -1687,11 +1715,10 @@ _cleanup_import_check_container() {
   return 1
 }
 
-_rebuild_backend_image_if_needed() {
+# Prepare backend image rebuild state & rollback tag when inputs changed.
+# Returns: 0 = rebuild needed & prepared, 2 = inputs unchanged (skip), 1 = error.
+_prepare_backend_image_rebuild() {
   local diff_rc=0 eff_pre_ff="" eff_target="" short_pre_ff="" short_target="" image_ref=""
-  local build_out_file="" build_rc=0 out="" check_out_file="" check_rc=0 check_out=""
-  local candidate_override_file="" import_container_name="" cleanup_rc=0 promote_rc=0 deferred_sig="" actual_latest_id=""
-  local -a build_args=()
 
   _backend_image_inputs_changed "${PRE_FF:-}" HEAD || diff_rc=$?
   if [ "$diff_rc" -eq 2 ]; then
@@ -1701,7 +1728,7 @@ _rebuild_backend_image_if_needed() {
   if [ "$diff_rc" -eq 1 ]; then
     IMAGE_REBUILD_NEEDED=0
     IMAGE_REBUILT=0
-    return 0
+    return 2
   fi
 
   IMAGE_REBUILD_NEEDED=1
@@ -1741,38 +1768,16 @@ _rebuild_backend_image_if_needed() {
     echo "ERROR: failed to write pending backend image state file $(_pending_backend_image_state_file)" >&2
     return 1
   fi
-  build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-img-build.XXXXXX") || {
-    echo "ERROR: failed to create temp output file for backend image build" >&2
-    return 1
-  }
-  build_args=(--build-only --tag "$IMAGE_CANDIDATE_TAG")
-  if [ -n "$BACKEND_COMPOSE_PROJECT" ]; then
-    build_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
-  fi
-  echo "$(date '+%T') rebuilding backend candidate image ${IMAGE_CANDIDATE_TAG} sequentially via ${BACKEND_IMAGE_BUILD_SCRIPT} (timeout=${BACKEND_IMAGE_BUILD_TIMEOUT}s)"
-  _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_BUILD_TIMEOUT" 0 "$build_out_file" \
-    env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
-    DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}" \
-    bash "$BACKEND_IMAGE_BUILD_SCRIPT" "${build_args[@]}" || build_rc=$?
-  out=$(cat "$build_out_file" 2>/dev/null || true)
-  rm -f "$build_out_file"
-  if [ "$build_rc" -eq 124 ]; then
-    echo "ERROR: backend image build timed out after ${BACKEND_IMAGE_BUILD_TIMEOUT}s (${IMAGE_CANDIDATE_TAG})" >&2
-    if [ -n "$out" ]; then
-      printf '%s\n' "$out" | tail -20 >&2
-    fi
-    return 1
-  fi
-  if [ "$build_rc" -ne 0 ]; then
-    echo "ERROR: backend image build failed (exit=${build_rc}):" >&2
-    if [ -n "$out" ]; then
-      printf '%s\n' "$out" | tail -20 >&2
-    fi
-    return 1
-  fi
-  if [ -n "$out" ]; then
-    printf '%s\n' "$out" | tail -5
-  fi
+  return 0
+}
+
+# Verify candidate backend image imports inside a named Compose container, then promote to :latest.
+_verify_and_promote_backend_candidate() {
+  local eff_pre_ff="${PRE_FF:-}" eff_target="" image_ref="${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"
+  local check_out_file="" check_rc=0 check_out=""
+  local candidate_override_file="" import_container_name="" cleanup_rc=0 promote_rc=0 deferred_sig="" actual_latest_id=""
+
+  eff_target=$(git rev-parse HEAD 2>/dev/null || printf '%s' "${TARGET:-}")
   if ! _write_pending_backend_image_state "$eff_pre_ff" "$eff_target" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "$IMAGE_BUILD_STARTED_AT" "checking"; then
     echo "ERROR: failed to update pending backend image state file to checking" >&2
     return 1
@@ -1869,6 +1874,170 @@ _rebuild_backend_image_if_needed() {
     return 1
   fi
   echo "backend image rebuilt and import check ok (${IMAGE_CANDIDATE_TAG} -> ${image_ref}, rollback=${IMAGE_ROLLBACK_TAG})"
+  return 0
+}
+
+_rebuild_backend_image_if_needed() {
+  local prep_rc=0 build_out_file="" build_rc=0 out=""
+  local -a build_args=()
+
+  _prepare_backend_image_rebuild || prep_rc=$?
+  if [ "$prep_rc" -eq 2 ]; then
+    return 0
+  fi
+  if [ "$prep_rc" -ne 0 ]; then
+    return 1
+  fi
+
+  build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-img-build.XXXXXX") || {
+    echo "ERROR: failed to create temp output file for backend image build" >&2
+    return 1
+  }
+  build_args=(--build-only --tag "$IMAGE_CANDIDATE_TAG")
+  if [ -n "$BACKEND_COMPOSE_PROJECT" ]; then
+    build_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
+  fi
+  echo "$(date '+%T') rebuilding backend candidate image ${IMAGE_CANDIDATE_TAG} sequentially via ${BACKEND_IMAGE_BUILD_SCRIPT} (timeout=${BACKEND_IMAGE_BUILD_TIMEOUT}s)"
+  _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_BUILD_TIMEOUT" 0 "$build_out_file" \
+    env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
+    DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}" \
+    bash "$BACKEND_IMAGE_BUILD_SCRIPT" "${build_args[@]}" || build_rc=$?
+  out=$(cat "$build_out_file" 2>/dev/null || true)
+  rm -f "$build_out_file"
+  if [ "$build_rc" -eq 124 ]; then
+    echo "ERROR: backend image build timed out after ${BACKEND_IMAGE_BUILD_TIMEOUT}s (${IMAGE_CANDIDATE_TAG})" >&2
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | tail -20 >&2
+    fi
+    return 1
+  fi
+  if [ "$build_rc" -ne 0 ]; then
+    echo "ERROR: backend image build failed (exit=${build_rc}):" >&2
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | tail -20 >&2
+    fi
+    return 1
+  fi
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | tail -5
+  fi
+  _verify_and_promote_backend_candidate
+}
+
+# Run remote_build.sh for a pinned commit and verify pulled artifacts locally.
+# Does not touch git HEAD, :latest, live containers, web/releases/current, or gateway .deploy-current.
+# On failure, cleans up newly created frontend/gateway staging directories and prints --local-build hint.
+_run_remote_build_and_verify() {
+  local target_commit="$1"
+  local rel_dir="" short_target="" remote_script="" remote_out_file="" remote_rc=0 remote_out=""
+  local gw_dir="" gw_rel_id="" rel_tree=""
+  local -a remote_args=()
+
+  rel_dir=$(_frontend_releases_dir)
+  short_target="${target_commit:0:12}"
+  short_target="${short_target:-deploy}"
+  NEW_FRONTEND_RELEASE_ID="${short_target}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  ACTIVE_FRONTEND_RELEASE_DIR="${rel_dir}/${NEW_FRONTEND_RELEASE_ID}"
+  if [ -e "$ACTIVE_FRONTEND_RELEASE_DIR" ] || [ -L "$ACTIVE_FRONTEND_RELEASE_DIR" ]; then
+    echo "ERROR: frontend release directory already exists: ${ACTIVE_FRONTEND_RELEASE_DIR}; 可用 --local-build 在本机构建" >&2
+    ACTIVE_FRONTEND_RELEASE_DIR=""
+    return 1
+  fi
+
+  remote_args=(
+    --commit "$target_commit"
+    --frontend-out-dir "$ACTIVE_FRONTEND_RELEASE_DIR"
+    --frontend-release-id "$NEW_FRONTEND_RELEASE_ID"
+  )
+  if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
+    _populate_backend_compose_args || {
+      cleanup_frontend_staging || true
+      return 1
+    }
+    remote_args+=(--backend-tag "$IMAGE_CANDIDATE_TAG" --skip-import-check)
+    if [ -n "${BACKEND_COMPOSE_PROJECT:-}" ]; then
+      remote_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
+    fi
+  fi
+  if [ "${DEPLOY_GATEWAY:-0}" = "1" ]; then
+    gw_dir=$(_gateway_dir)
+    rm -rf "${gw_dir}/.deploy-staging" 2>/dev/null || true
+    GATEWAY_RELEASE_SEQ=$(( ${GATEWAY_RELEASE_SEQ:-0} + 1 ))
+    gw_rel_id="rel-$(date -u +%Y%m%dT%H%M%SZ)-$$-${GATEWAY_RELEASE_SEQ}"
+    ACTIVE_GATEWAY_STAGING_DIR="${gw_dir}/.deploy-releases/${gw_rel_id}"
+    STAGED_GATEWAY_RELEASE_ID="$gw_rel_id"
+    remote_args+=(--gateway-out-dir "$ACTIVE_GATEWAY_STAGING_DIR")
+  fi
+
+  remote_script=$(_resolve_remote_build_script)
+  if [ ! -f "$remote_script" ]; then
+    echo "ERROR: 远程构建脚本不存在 (${remote_script})，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+    cleanup_frontend_staging || true
+    cleanup_gateway_staging || true
+    return 1
+  fi
+
+  remote_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-remote-build.XXXXXX") || {
+    echo "ERROR: failed to create temp output file for remote build; 可用 --local-build 在本机构建" >&2
+    cleanup_frontend_staging || true
+    cleanup_gateway_staging || true
+    return 1
+  }
+  echo "$(date '+%T') running remote build via ${remote_script} (commit=${short_target}, backend_image=${IMAGE_REBUILD_NEEDED:-0}, frontend=1, gateway=${DEPLOY_GATEWAY:-0}, timeout=${REMOTE_BUILD_TIMEOUT}s)"
+  _run_cmd_in_pgid_with_timeout "$REMOTE_BUILD_TIMEOUT" 0 "$remote_out_file" \
+    env DALTON_REPO_ROOT="$REPO_ROOT" \
+    DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}" \
+    bash "$remote_script" "${remote_args[@]}" || remote_rc=$?
+  remote_out=$(cat "$remote_out_file" 2>/dev/null || true)
+  rm -f "$remote_out_file"
+  if [ "$remote_rc" -ne 0 ]; then
+    if [ "$remote_rc" -eq 124 ]; then
+      echo "ERROR: 远程构建超时 (${REMOTE_BUILD_TIMEOUT}s)，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+    else
+      echo "ERROR: 远程构建失败 (exit=${remote_rc})，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+    fi
+    [ -n "$remote_out" ] && printf '%s\n' "$remote_out" | tail -20 >&2
+    cleanup_frontend_staging || true
+    cleanup_gateway_staging || true
+    return 1
+  fi
+  [ -n "$remote_out" ] && printf '%s\n' "$remote_out" | tail -10
+
+  if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
+    if ! _get_docker_image_id "$IMAGE_CANDIDATE_TAG" >/dev/null; then
+      echo "ERROR: 远程构建完成后本机未找到候选镜像 ${IMAGE_CANDIDATE_TAG}，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+      cleanup_frontend_staging || true
+      cleanup_gateway_staging || true
+      return 1
+    fi
+  fi
+  if ! _is_servable_frontend_release_dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
+    echo "ERROR: 远程构建拉回的前端静态包不完整 (${ACTIVE_FRONTEND_RELEASE_DIR})，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+    cleanup_frontend_staging || true
+    cleanup_gateway_staging || true
+    return 1
+  fi
+  if [ "${DEPLOY_GATEWAY:-0}" = "1" ]; then
+    rel_tree="${TARGET_GATEWAY_TREE:-}"
+    if [ -z "$rel_tree" ]; then
+      rel_tree=$(git rev-parse "${target_commit}:integrations/dalton-channel-gateway" 2>/dev/null || true)
+    fi
+    if [ -n "$rel_tree" ]; then
+      if ! printf '%s\n' "$rel_tree" > "${ACTIVE_GATEWAY_STAGING_DIR}/.deploy-tree"; then
+        echo "ERROR: failed to write release tree hash to ${ACTIVE_GATEWAY_STAGING_DIR}/.deploy-tree; 可用 --local-build 在本机构建" >&2
+        cleanup_frontend_staging || true
+        cleanup_gateway_staging || true
+        return 1
+      fi
+    fi
+    if ! verify_gateway_release_import "$ACTIVE_GATEWAY_STAGING_DIR"; then
+      echo "ERROR: 远程构建拉回的渠道网关产物在本机 Node 导入校验失败，已中止部署（生产检出与线上服务未改动）；可用 --local-build 在本机构建" >&2
+      cleanup_frontend_staging || true
+      cleanup_gateway_staging || true
+      return 1
+    fi
+  fi
+  REMOTE_BUILD_DONE=1
   return 0
 }
 
@@ -3145,6 +3314,9 @@ _on_deploy_interrupt_signal() {
       echo "     DALTON_REPO_ROOT=\"${REPO_ROOT}\" DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && undrain_research_host'" >&2
       echo "     curl -fsS -m5 http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz" >&2
     fi
+  fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    _stop_backend_drain || true
   fi
   if [ "${IMAGE_REBUILT:-0}" = "1" ] && [ "${BACKEND_TOUCHED:-0}" = "0" ] && [ "${CRAWLER_TOUCHED:-0}" = "0" ] && [ "${IMAGE_ROLLBACK_TAG_CREATED:-0}" = "1" ]; then
     echo "WARN: deploy interrupted by SIG${sig} after backend image promotion (before container recreate); restoring ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG} and preserving pending image state" >&2
@@ -5560,8 +5732,11 @@ wait_research_host_health() {
 wait_bridge_health() {
   local timeout="${1:-$BRIDGE_WAIT_TIMEOUT}"
   local req_max="${BRIDGE_HEALTH_REQUEST_TIMEOUT:-35}"
-  local ok=0 deadline=0 now=0 remaining=0 max_time=0 sleep_s=0 body="" rc=0
-  deadline=$(( $(date +%s) + timeout ))
+  local progress_interval=30
+  local ok=0 start_ts=0 deadline=0 next_progress=0 now=0 elapsed=0 remaining=0 max_time=0 sleep_s=0 body="" rc=0
+  start_ts=$(date +%s)
+  deadline=$(( start_ts + timeout ))
+  next_progress=$(( start_ts + progress_interval ))
   while :; do
     now=$(date +%s)
     remaining=$(( deadline - now ))
@@ -5585,6 +5760,13 @@ wait_bridge_health() {
     remaining=$(( deadline - now ))
     if [ "$remaining" -le 0 ]; then
       break
+    fi
+    if [ "$now" -ge "$next_progress" ]; then
+      elapsed=$(( now - start_ts ))
+      echo "bridge health: still waiting (${elapsed}s/${timeout}s elapsed, ${remaining}s remaining)"
+      while [ "$next_progress" -le "$now" ]; do
+        next_progress=$(( next_progress + progress_interval ))
+      done
     fi
     sleep_s="${BRIDGE_POLL_INTERVAL}"
     if [ "$sleep_s" -gt 0 ] 2>/dev/null; then
@@ -5909,6 +6091,7 @@ ROLLBACK_IN_PROGRESS=0
 DEPLOY_BACKUP_STATUS="${DEPLOY_BACKUP_STATUS:-}"
 DEPLOY_TARGET_HEADS="${DEPLOY_TARGET_HEADS:-}"
 DEPLOY_FF_DONE="${DEPLOY_FF_DONE:-0}"
+REMOTE_BUILD_DONE="${REMOTE_BUILD_DONE:-0}"
 DEPLOY_LOCK_OWNED=0
 _ENSURED_LOCAL_LOCK=0
 ACTIVE_REEXEC_CHILD_PID=""
@@ -6259,6 +6442,9 @@ revert_deploy() {
       failed_steps+=("research_host_undrain")
     fi
   fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    _stop_backend_drain || true
+  fi
 
   # If the backend image was promoted to :latest before any container was touched (e.g.
   # frontend build or pre-restart check failed), restore :latest from the rollback tag before
@@ -6547,6 +6733,12 @@ revert_deploy() {
       echo "POST-REVERT CHECK: public edge check FAILED"
       post_ok=0
       failed_steps+=("public_edge_check")
+    fi
+  fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    if ! _stop_backend_drain; then
+      post_ok=0
+      failed_steps+=("backend_drain_stop")
     fi
   fi
   if [ "$post_ok" = "1" ]; then
@@ -7800,6 +7992,13 @@ _write_deploy_reexec_state() {
     printf 'TARGET_GATEWAY_TREE=%s\n' "${TARGET_GATEWAY_TREE:-}"
     printf 'PRE_FF_GATEWAY_TREE=%s\n' "${PRE_FF_GATEWAY_TREE:-}"
     printf 'DEPLOY_GATEWAY=%s\n' "${DEPLOY_GATEWAY:-0}"
+    if [ "${REMOTE_BUILD_DONE:-0}" = "1" ]; then
+      printf 'REMOTE_BUILD_DONE=1\n'
+      printf 'NEW_FRONTEND_RELEASE_ID=%s\n' "${NEW_FRONTEND_RELEASE_ID:-}"
+      printf 'ACTIVE_FRONTEND_RELEASE_DIR=%s\n' "${ACTIVE_FRONTEND_RELEASE_DIR:-}"
+      printf 'ACTIVE_GATEWAY_STAGING_DIR=%s\n' "${ACTIVE_GATEWAY_STAGING_DIR:-}"
+      printf 'STAGED_GATEWAY_RELEASE_ID=%s\n' "${STAGED_GATEWAY_RELEASE_ID:-}"
+    fi
   } > "$state_file"
 }
 
@@ -7835,6 +8034,11 @@ _load_deploy_reexec_state() {
       TARGET_GATEWAY_TREE) TARGET_GATEWAY_TREE="$val" ;;
       PRE_FF_GATEWAY_TREE) PRE_FF_GATEWAY_TREE="$val" ;;
       DEPLOY_GATEWAY) DEPLOY_GATEWAY="$val" ;;
+      REMOTE_BUILD_DONE) REMOTE_BUILD_DONE="$val" ;;
+      NEW_FRONTEND_RELEASE_ID) NEW_FRONTEND_RELEASE_ID="$val" ;;
+      ACTIVE_FRONTEND_RELEASE_DIR) ACTIVE_FRONTEND_RELEASE_DIR="$val" ;;
+      ACTIVE_GATEWAY_STAGING_DIR) ACTIVE_GATEWAY_STAGING_DIR="$val" ;;
+      STAGED_GATEWAY_RELEASE_ID) STAGED_GATEWAY_RELEASE_ID="$val" ;;
       *)
         echo "ERROR: unknown key in re-exec state file: ${key}" >&2
         return 1
@@ -7934,6 +8138,641 @@ _pre_restart_busy() {
   [ "$(docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -Atc "$total_sql")" != "0" ]
 }
 
+_sanitize_drain_token() {
+  local val="${1:-}" fallback="${2:-}"
+  if [[ "$val" =~ ^[A-Za-z0-9_.:-]+$ ]]; then
+    printf '%s' "$val"
+  else
+    printf '%s' "$fallback"
+  fi
+}
+
+_monotonic_now_s() {
+  local py=""
+  if py=$(_resolve_deploy_python 2>/dev/null); then
+    "$py" -B -c 'import time; print(int(time.monotonic()))' 2>/dev/null && return 0
+  fi
+  date +%s
+}
+
+_run_cmd_bounded_timeout() {
+  local secs="${1:-15}" py=""
+  shift
+  if ! [[ "$secs" =~ ^[1-9][0-9]*$ ]]; then
+    secs=15
+  fi
+  if py=$(_resolve_deploy_python 2>/dev/null); then
+    "$py" -B -c '
+import os
+import signal
+import subprocess
+import sys
+
+timeout_s = float(sys.argv[1])
+cmd = sys.argv[2:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+
+def _kill_pg() -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+def _on_sig(signum, _frame) -> None:
+    _kill_pg()
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, _on_sig)
+signal.signal(signal.SIGINT, _on_sig)
+try:
+    sys.exit(proc.wait(timeout=timeout_s))
+except subprocess.TimeoutExpired:
+    _kill_pg()
+    sys.exit(124)
+' "$secs" "$@"
+    return $?
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+    return $?
+  fi
+  "$@"
+}
+
+_backend_drain_cmd() {
+  docker exec "${BACKEND_CONTAINER:-dalton-langalpha-backend-1}" /app/.venv/bin/python -m src.server.ops.drain "$@"
+}
+
+_backend_drain_cmd_timeout() {
+  local secs="${1:-15}"
+  shift
+  _run_cmd_bounded_timeout "$secs" docker exec "${BACKEND_CONTAINER:-dalton-langalpha-backend-1}" /app/.venv/bin/python -m src.server.ops.drain "$@"
+}
+
+_stop_backend_drain_via_postgres() {
+  local target="$1" drain_id="$2" timeout_s="${3:-10}"
+  local safe_target="" safe_id="" where_clause="" sql="" out="" rc=0
+  safe_target=$(_sanitize_drain_token "$target" "default")
+  safe_id=$(_sanitize_drain_token "$drain_id" "")
+  where_clause="target = '${safe_target}' AND draining = TRUE"
+  if [ -n "$safe_id" ]; then
+    where_clause="${where_clause} AND (drain_id IS NULL OR drain_id = '${safe_id}')"
+  fi
+  sql="BEGIN; SET LOCAL statement_timeout = '8000'; SET LOCAL lock_timeout = '5000'; SELECT pg_advisory_xact_lock(hashtext('dalton_backend_drain:${safe_target}')); UPDATE dalton_backend_drain SET draining = FALSE, drain_id = NULL, phase = 'draining', started_at = NULL, deadline_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL, heartbeat_ttl_seconds = NULL, initiator = NULL, reason = NULL, updated_at = NOW() WHERE ${where_clause}; COMMIT; SELECT 'DALTON_DRAIN_STOPPED';"
+  set +e
+  out=$(_run_cmd_bounded_timeout "$timeout_s" docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc "$sql" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] && grep -qx 'DALTON_DRAIN_STOPPED' <<<"$out"; then
+    return 0
+  fi
+  if grep -qiE 'relation "dalton_backend_drain" does not exist|42P01' <<<"$out"; then
+    return 0
+  fi
+  printf '%s' "$out"
+  return 1
+}
+
+_drain_id_is_active_in_postgres() {
+  local target="$1" drain_id="$2" timeout_s="${3:-5}"
+  local safe_target="" safe_id="" sql="" out="" rc=0
+  safe_target=$(_sanitize_drain_token "$target" "default")
+  safe_id=$(_sanitize_drain_token "$drain_id" "")
+  [ -n "$safe_id" ] || return 1
+  sql="SET statement_timeout = '3000'; SELECT 'DALTON_DRAIN_ACTIVE' FROM dalton_backend_drain WHERE target = '${safe_target}' AND draining = TRUE AND drain_id = '${safe_id}' LIMIT 1;"
+  set +e
+  out=$(_run_cmd_bounded_timeout "$timeout_s" docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc "$sql" 2>/dev/null)
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] && grep -qx 'DALTON_DRAIN_ACTIVE' <<<"$out"
+}
+
+_mark_backend_drain_restarting() {
+  if [ "${BACKEND_DRAIN_STARTED:-0}" != "1" ]; then
+    return 0
+  fi
+  local deadline_mono="${1:-}" now_mono=0 rem=0 pg_t=4 cli_t=4
+  local target="" safe_id="" where_clause="" sql="" out="" rc=0
+  if [ -n "$deadline_mono" ]; then
+    now_mono=$(_monotonic_now_s)
+    rem=$(( deadline_mono - now_mono ))
+    if [ "$rem" -gt 0 ] && [ "$rem" -lt "$pg_t" ]; then
+      pg_t="$rem"
+    fi
+  fi
+  target=$(_sanitize_drain_token "${DRAIN_TARGET:-default}" "default")
+  safe_id=$(_sanitize_drain_token "${BACKEND_DRAIN_ID:-}" "")
+  where_clause="target = '${target}' AND draining = TRUE"
+  if [ -n "$safe_id" ]; then
+    where_clause="${where_clause} AND (drain_id IS NULL OR drain_id = '${safe_id}')"
+  fi
+  sql="BEGIN; SET LOCAL statement_timeout = '3000'; SET LOCAL lock_timeout = '2000'; SELECT pg_advisory_xact_lock(hashtext('dalton_backend_drain:${target}')); UPDATE dalton_backend_drain SET phase = 'restarting', heartbeat_at = NOW(), updated_at = NOW() WHERE ${where_clause}; COMMIT; SELECT 'DALTON_DRAIN_RESTARTING';"
+  set +e
+  out=$(_run_cmd_bounded_timeout "$pg_t" docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc "$sql" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] && grep -qx 'DALTON_DRAIN_RESTARTING' <<<"$out"; then
+    return 0
+  fi
+  if [ -n "$deadline_mono" ]; then
+    now_mono=$(_monotonic_now_s)
+    rem=$(( deadline_mono - now_mono ))
+    if [ "$rem" -gt 0 ] && [ "$rem" -lt "$cli_t" ]; then
+      cli_t="$rem"
+    fi
+  fi
+  local cli_inner_t=$(( cli_t > 1 ? cli_t - 1 : 1 ))
+  local -a cli_args=(mark-restarting --target "$target" --timeout-seconds "$cli_inner_t")
+  if [ -n "$safe_id" ]; then
+    cli_args+=(--drain-id "$safe_id")
+  fi
+  set +e
+  out=$(_backend_drain_cmd_timeout "$cli_t" "${cli_args[@]}" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+    echo "WARN: failed to mark backend drain phase=restarting (exit=${rc}): ${out}" >&2
+  fi
+  return 0
+}
+
+_stop_backend_drain() {
+  local target="" safe_id="" attempt=1 pg_out="" pg_rc=0 stop_out="" stop_rc=0
+  target=$(_sanitize_drain_token "${DRAIN_TARGET:-default}" "default")
+  safe_id=$(_sanitize_drain_token "${BACKEND_DRAIN_ID:-}" "")
+  local -a cli_args=(stop --target "$target" --timeout-seconds 8)
+  if [ -n "$safe_id" ]; then
+    cli_args+=(--drain-id "$safe_id")
+  fi
+
+  while [ "$attempt" -le 3 ]; do
+    pg_rc=0
+    pg_out=$(_stop_backend_drain_via_postgres "$target" "$safe_id" 10) || pg_rc=$?
+    if [ "$pg_rc" -eq 0 ]; then
+      BACKEND_DRAIN_STARTED=0
+      echo "$(date '+%T') backend drain stopped (target=${target}, drain_id=${safe_id:-none}, via=postgres)"
+      return 0
+    fi
+    stop_rc=0
+    set +e
+    stop_out=$(_backend_drain_cmd_timeout 10 "${cli_args[@]}" 2>&1)
+    stop_rc=$?
+    set -e
+    if [ "$stop_rc" -eq 0 ] && grep -q '"draining"' <<<"$stop_out"; then
+      BACKEND_DRAIN_STARTED=0
+      echo "$(date '+%T') backend drain stopped (target=${target}, drain_id=${safe_id:-none}, via=backend_cli)"
+      return 0
+    fi
+    if [ "$stop_rc" -eq 3 ]; then
+      BACKEND_DRAIN_STARTED=0
+      return 0
+    fi
+    echo "WARN: backend drain stop attempt ${attempt}/3 failed (pg_rc=${pg_rc}: ${pg_out:-none}; cli_rc=${stop_rc}: ${stop_out:-none})" >&2
+    if [ "$attempt" -lt 3 ]; then
+      sleep 1
+    fi
+    attempt=$(( attempt + 1 ))
+  done
+  echo "ERROR: failed to clear backend drain mode after 3 attempts (target=${target}, drain_id=${safe_id:-none}); clear manually with: docker exec ${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1} psql -U postgres -d postgres -c \"UPDATE dalton_backend_drain SET draining = FALSE, drain_id = NULL, phase = 'draining', updated_at = NOW() WHERE target = '${target}';\"" >&2
+  return 1
+}
+
+_on_deploy_exit() {
+  local rc=$?
+  if [ -n "${ACTIVE_REEXEC_CHILD_PID:-}" ]; then
+    return "$rc"
+  fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    _stop_backend_drain || true
+  fi
+  return "$rc"
+}
+
+_parse_backend_drain_status_stdin() {
+  local py=""
+  py=$(_resolve_deploy_python) || return 1
+  "$py" -B -c '
+import json
+import sys
+
+raw = sys.stdin.read().strip()
+if not raw:
+    sys.exit(1)
+try:
+    data = json.loads(raw)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+required = (
+    "in_progress_conversations",
+    "in_progress_subagents",
+    "running_automations",
+    "pending_automations",
+)
+if not all(k in data for k in required):
+    sys.exit(1)
+conv = int(data["in_progress_conversations"])
+sub = int(data["in_progress_subagents"])
+claimed_auto = int(data.get("claimed_pending_automations") or 0)
+run_auto = int(data["running_automations"])
+active_auto = int(data["active_automations"]) if "active_automations" in data else (claimed_auto + run_auto)
+due_auto = int(data.get("due_automations") or 0)
+parked_auto = int(data.get("parked_automations") or 0)
+pend_auto = int(data["pending_automations"])
+outbox_notif = int(data.get("in_progress_outbox_notifications") or 0)
+idle = 1 if (conv == 0 and sub == 0 and active_auto == 0 and outbox_notif == 0) else 0
+expired = 1 if data.get("expired") else 0
+draining = 1 if data.get("draining") else 0
+rem_raw = data.get("remaining_seconds")
+rem = int(rem_raw) if isinstance(rem_raw, (int, float)) and not isinstance(rem_raw, bool) else -1
+print(f"SUMMARY|{idle}|{expired}|{draining}|{rem}|{conv}|{sub}|{claimed_auto}|{run_auto}|{due_auto}|{parked_auto}|{pend_auto}|{outbox_notif}")
+
+def clean(val) -> str:
+    return str(val if val is not None else "").replace("|", "/").replace("\n", " ").replace("\r", " ").strip()
+
+for item in data.get("in_progress_items") or []:
+    if not isinstance(item, dict):
+        continue
+    kind = clean(item.get("kind") or "work")
+    status = clean(item.get("status") or "")
+    if kind == "automation" and status:
+        kind = f"{kind}:{status}"
+    user = clean(item.get("user") or "unknown")
+    title = clean(item.get("title") or "(untitled)")
+    started = clean(item.get("started_at") or "unknown")
+    print(f"ITEM|{kind}|{user}|{title}|{started}")
+'
+}
+
+_fallback_readonly_drain_wait() {
+  local deadline_mono="$1" poll_s="$2" deadline_min="$3"
+  local busy_threads_sql="" sql="" out="" rc=0 line=""
+  local now_mono=0 wall_rem=0 cmd_timeout=15 sleep_s=0
+  local last_counts="unknown" last_items="" cur_items="" counts_line=""
+  local _tag="" conv="0" sub="0" claimed="0" running="0" outbox_n="0" total="0"
+  if ! busy_threads_sql="$(_load_backend_busy_threads_sql 2>/dev/null)"; then
+    busy_threads_sql="SELECT 0"
+  fi
+  sql="SET statement_timeout = '8000'; SELECT 'COUNTS|' || (${busy_threads_sql}) || '|' || (SELECT count(*) FROM subagent_runs WHERE status='in_progress') || '|' || (SELECT count(*) FROM automation_executions WHERE status='pending') || '|' || (SELECT count(*) FROM automation_executions WHERE status='running') || '|' || (SELECT count(*) FROM hook_outbox WHERE hook_type IN ('wakeup','market_target') AND status='claimed' AND lease_expires_at > NOW()) UNION ALL SELECT 'ITEM|conversation|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(ct.title,''),'(untitled)'),'|','/') || '|' || COALESCE(to_char(ct.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM conversation_threads ct LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE ct.current_status = 'in_progress' UNION ALL SELECT 'ITEM|subagent|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(st.description,''),NULLIF(ct.title,''),sr.task_id),'|','/') || '|' || COALESCE(to_char(sr.started_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM subagent_runs sr LEFT JOIN subagent_tasks st ON st.thread_id = sr.thread_id AND st.task_id = sr.task_id LEFT JOIN conversation_threads ct ON ct.conversation_thread_id = sr.thread_id LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE sr.status = 'in_progress' UNION ALL SELECT 'ITEM|automation:' || ae.status || '|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),a.user_id,'unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(a.name,''),ae.automation_id::text),'|','/') || '|' || COALESCE(to_char(COALESCE(ae.started_at,ae.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM automation_executions ae JOIN automations a ON a.automation_id = ae.automation_id LEFT JOIN users u ON u.user_id = a.user_id WHERE ae.status IN ('pending','running') UNION ALL SELECT 'ITEM|outbox:' || COALESCE(o.hook_type,'notification') || '|' || replace(COALESCE(NULLIF(u.name,''),NULLIF(u.email,''),ct.user_id,w.user_id,o.payload->>'user_id','unknown'),'|','/') || '|' || replace(COALESCE(NULLIF(ct.title,''),o.hook_type,'(untitled)'),'|','/') || '|' || COALESCE(to_char(o.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'unknown') FROM hook_outbox o LEFT JOIN conversation_threads ct ON ct.conversation_thread_id = o.conversation_thread_id LEFT JOIN workspaces w ON w.workspace_id = ct.workspace_id LEFT JOIN users u ON u.user_id = COALESCE(ct.user_id, w.user_id) WHERE o.hook_type IN ('wakeup','market_target') AND o.status = 'claimed' AND o.lease_expires_at > NOW();"
+
+  while :; do
+    now_mono=$(_monotonic_now_s)
+    wall_rem=$(( deadline_mono - now_mono ))
+    if [ "$wall_rem" -le 0 ]; then
+      echo "$(date '+%T') backend drain deadline reached (${deadline_min}m, fallback readonly mode) with work remaining (${last_counts}); proceeding with restart"
+      _print_interrupted_work_items "$last_items"
+      return 0
+    fi
+    cmd_timeout=15
+    if [ "$wall_rem" -lt "$cmd_timeout" ]; then
+      cmd_timeout="$wall_rem"
+    fi
+    set +e
+    out=$(_run_cmd_bounded_timeout "$cmd_timeout" docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -At -c "$sql" 2>/dev/null)
+    rc=$?
+    set -e
+    counts_line=""
+    cur_items=""
+    if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+      while IFS= read -r line; do
+        case "$line" in
+          COUNTS\|*) counts_line="$line" ;;
+          ITEM\|*) cur_items="${cur_items:+${cur_items}$'\n'}${line}" ;;
+        esac
+      done <<<"$out"
+      if [ -n "$counts_line" ] && [[ "$counts_line" =~ ^COUNTS\|[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+$ ]]; then
+        IFS='|' read -r _tag conv sub claimed running outbox_n <<<"$counts_line"
+        total=$(( conv + sub + claimed + running + outbox_n ))
+        last_counts="conversations=${conv}, subagents=${sub}, claimed_automations=${claimed}, running_automations=${running}, outbox_notifications=${outbox_n}"
+        last_items="$cur_items"
+        if [ "$total" -eq 0 ]; then
+          echo "$(date '+%T') backend fallback idle (${last_counts}); proceeding with restart"
+          return 0
+        fi
+      else
+        local last_raw=""
+        last_raw=$(printf '%s\n' "$out" | tail -1)
+        if [[ "$last_raw" =~ ^[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+$ ]]; then
+          IFS='|' read -r conv sub claimed running <<<"$last_raw"
+          total=$(( conv + sub + claimed + running ))
+          last_counts="conversations=${conv}, subagents=${sub}, claimed_automations=${claimed}, running_automations=${running}"
+          last_items="$cur_items"
+          if [ "$total" -eq 0 ]; then
+            echo "$(date '+%T') backend fallback idle (${last_counts}); proceeding with restart"
+            return 0
+          fi
+        elif [[ "$last_raw" =~ ^[0-9]+$ ]]; then
+          total="$last_raw"
+          last_counts="busy_total=${total}"
+          last_items="$cur_items"
+          if [ "$total" -eq 0 ]; then
+            echo "$(date '+%T') backend fallback idle (${last_counts}); proceeding with restart"
+            return 0
+          fi
+        else
+          echo "WARN: backend fallback readonly idle query returned invalid output; treating as busy until deadline" >&2
+        fi
+      fi
+    else
+      echo "WARN: backend fallback readonly idle query failed (rc=${rc}); treating as busy until deadline" >&2
+    fi
+
+    now_mono=$(_monotonic_now_s)
+    wall_rem=$(( deadline_mono - now_mono ))
+    if [ "$wall_rem" -le 0 ]; then
+      echo "$(date '+%T') backend drain deadline reached (${deadline_min}m, fallback readonly mode) with work remaining (${last_counts}); proceeding with restart"
+      _print_interrupted_work_items "$last_items"
+      return 0
+    fi
+
+    echo "$(date '+%T') backend fallback waiting for idle: ${last_counts} (remaining=${wall_rem}s)"
+    sleep_s="$poll_s"
+    if [ "$sleep_s" -gt "$wall_rem" ]; then
+      sleep_s="$wall_rem"
+    fi
+    if [ "$sleep_s" -gt 0 ]; then
+      sleep "$sleep_s" &
+      ACTIVE_SLEEP_PID=$!
+      wait "$ACTIVE_SLEEP_PID" 2>/dev/null || true
+      ACTIVE_SLEEP_PID=""
+    fi
+  done
+}
+
+_print_interrupted_work_items() {
+  local item_lines="${1:-}" line="" _tag="" _ikind="" _iuser="" _ititle="" _istart=""
+  [ -n "$item_lines" ] || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    IFS='|' read -r _tag _ikind _iuser _ititle _istart <<<"$line"
+    echo "  interrupted [${_ikind}] user=${_iuser} title=${_ititle} started_at=${_istart}"
+  done <<<"$item_lines"
+}
+
+_drain_backend_before_restart() {
+  local backend_container="${BACKEND_CONTAINER:-dalton-langalpha-backend-1}"
+  local probe_out="" probe_rc=1 probe_attempt=1
+  while [ "$probe_attempt" -le 3 ]; do
+    probe_rc=0
+    set +e
+    probe_out=$(_run_cmd_bounded_timeout 10 docker inspect -f '{{.State.Running}}' "$backend_container" 2>&1)
+    probe_rc=$?
+    set -e
+    probe_out="${probe_out%$'\r'}"
+    if [ "$probe_rc" -eq 0 ]; then
+      if [ "$probe_out" = "false" ]; then
+        echo "$(date '+%T') backend container ${backend_container} is not running; skipping drain and proceeding with start/recreate"
+        return 0
+      fi
+      break
+    fi
+    case "$probe_out" in
+      *"No such object"*|*"No such container"*|*"no such object"*|*"no such container"*)
+        echo "$(date '+%T') backend container ${backend_container} does not exist; skipping drain and proceeding with start/recreate"
+        return 0
+        ;;
+    esac
+    echo "WARN: failed to query backend container state before drain (attempt ${probe_attempt}/3, exit=${probe_rc}): ${probe_out}" >&2
+    if [ "$probe_attempt" -lt 3 ]; then
+      sleep 1
+    fi
+    probe_attempt=$(( probe_attempt + 1 ))
+  done
+  if [ "$probe_rc" -ne 0 ]; then
+    echo "ERROR: could not confirm whether backend container ${backend_container} is running after 3 attempts (last exit=${probe_rc}); aborting before restart" >&2
+    return 1
+  fi
+
+  local deadline_min="${DRAIN_DEADLINE_MIN:-15}"
+  local poll_s="${DRAIN_POLL_S:-30}"
+  local target="" start_out="" start_rc=0 status_out="" status_rc=0 parsed="" parse_rc=0
+  local summary_line="" item_lines="" last_summary="" last_items="" line=""
+  local _tag="" idle="0" expired="0" draining="0" rem="-1"
+  local conv="0" sub="0" claimed_auto="0" run_auto="0" due_auto="0" parked_auto="0" pend_auto="0" outbox_notif="0"
+  local start_mono=0 now_mono=0 deadline_mono=0 wall_rem=0 sleep_s=0 display_rem=0 cmd_timeout=15
+  local hb_ttl=120 start_attempt=1 start_ok=0 marked_restarting=0 before_mark=0 mark_elapsed=0
+  local reason="deploy ${TARGET:0:12}"
+  if ! [[ "$deadline_min" =~ ^[1-9][0-9]*$ ]]; then
+    echo "WARN: invalid DALTON_DRAIN_DEADLINE_MIN='${deadline_min}'; falling back to 15m" >&2
+    deadline_min=15
+  fi
+  if ! [[ "$poll_s" =~ ^[1-9][0-9]*$ ]]; then
+    echo "WARN: invalid DALTON_DRAIN_POLL_S='${poll_s}'; falling back to 30s" >&2
+    poll_s=30
+  fi
+  hb_ttl=$(( poll_s * 3 ))
+  if [ "$hb_ttl" -lt 120 ]; then
+    hb_ttl=120
+  fi
+  target=$(_sanitize_drain_token "${DRAIN_TARGET:-default}" "default")
+  # Arm drain_id and cleanup flag BEFORE issuing `drain start` so timeout/SIGINT
+  # after a committed write still runs id-scoped cleanup on exit/interrupt.
+  BACKEND_DRAIN_ID="deploy-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  BACKEND_DRAIN_STARTED=1
+  start_mono=$(_monotonic_now_s)
+  deadline_mono=$(( start_mono + deadline_min * 60 ))
+
+  while [ "$start_attempt" -le 3 ]; do
+    now_mono=$(_monotonic_now_s)
+    wall_rem=$(( deadline_mono - now_mono ))
+    if [ "$wall_rem" -le 0 ]; then
+      break
+    fi
+    cmd_timeout=15
+    if [ "$wall_rem" -lt "$cmd_timeout" ]; then
+      cmd_timeout="$wall_rem"
+    fi
+    start_rc=0
+    set +e
+    start_out=$(_backend_drain_cmd_timeout "$cmd_timeout" start --target "$target" --deadline-minutes "$deadline_min" --heartbeat-ttl-seconds "$hb_ttl" --drain-id "$BACKEND_DRAIN_ID" --reason "$reason" --initiator "deploy_main.sh" --timeout-seconds "$cmd_timeout" 2>&1)
+    start_rc=$?
+    set -e
+    if [ "$start_rc" -eq 0 ]; then
+      start_ok=1
+      echo "$(date '+%T') backend drain started (target=${target}, drain_id=${BACKEND_DRAIN_ID}, deadline=${deadline_min}m, poll=${poll_s}s, hb_ttl=${hb_ttl}s, reason=${reason})"
+      break
+    elif [ "$start_rc" -eq 3 ] || printf '%s' "$start_out" | grep -q "No module named"; then
+      BACKEND_DRAIN_STARTED=0
+      echo "WARN: backend drain table/module not ready yet (first rollout); falling back to bounded readonly idle wait" >&2
+      _fallback_readonly_drain_wait "$deadline_mono" "$poll_s" "$deadline_min"
+      return 0
+    fi
+    # Check if the write actually committed in Postgres before timing out
+    if _drain_id_is_active_in_postgres "$target" "$BACKEND_DRAIN_ID" 4; then
+      start_ok=1
+      echo "$(date '+%T') backend drain confirmed active in postgres after start rc=${start_rc} (target=${target}, drain_id=${BACKEND_DRAIN_ID})"
+      break
+    fi
+    echo "WARN: backend drain start attempt ${start_attempt}/3 failed (exit=${start_rc}): ${start_out}" >&2
+    if [ "$start_attempt" -lt 3 ]; then
+      sleep 1
+    fi
+    start_attempt=$(( start_attempt + 1 ))
+  done
+
+  if [ "$start_ok" != "1" ]; then
+    echo "ERROR: failed to start backend drain mode after retries; refusing to restart without pausing claims" >&2
+    _stop_backend_drain || true
+    return 1
+  fi
+
+  while :; do
+    now_mono=$(_monotonic_now_s)
+    wall_rem=$(( deadline_mono - now_mono ))
+    if [ "$wall_rem" -le 0 ]; then
+      # Budget exhausted: do not issue an extra status query; use last known summary/items
+      if [ -n "$last_summary" ]; then
+        IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto outbox_notif <<<"$last_summary"
+        echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with in-progress work remaining (conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, outbox_notifications=${outbox_notif}, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with restart"
+        _print_interrupted_work_items "$last_items"
+      else
+        echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with restart"
+      fi
+      if [ "$marked_restarting" != "1" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
+      return 0
+    fi
+
+    cmd_timeout=15
+    if [ "$wall_rem" -lt "$cmd_timeout" ]; then
+      cmd_timeout="$wall_rem"
+    fi
+
+    status_rc=0
+    set +e
+    status_out=$(_backend_drain_cmd_timeout "$cmd_timeout" status --target "$target" --heartbeat-drain-id "$BACKEND_DRAIN_ID" --timeout-seconds "$cmd_timeout" 2>/dev/null)
+    status_rc=$?
+    set -e
+    parse_rc=1
+    parsed=""
+    if [ "$status_rc" -eq 0 ] && [ -n "$status_out" ]; then
+      parse_rc=0
+      parsed=$(printf '%s' "$status_out" | _parse_backend_drain_status_stdin 2>/dev/null) || parse_rc=$?
+    fi
+
+    if [ "$status_rc" -ne 0 ] || [ "$parse_rc" -ne 0 ] || [ -z "$parsed" ]; then
+      now_mono=$(_monotonic_now_s)
+      wall_rem=$(( deadline_mono - now_mono ))
+      echo "WARN: backend drain status unavailable or invalid (status_rc=${status_rc}, parse_rc=${parse_rc}); treating as busy (remaining=${wall_rem}s)" >&2
+      if [ "$wall_rem" -le 0 ]; then
+        if [ -n "$last_summary" ]; then
+          IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto outbox_notif <<<"$last_summary"
+          echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with status unreadable on final check (last known: conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, outbox_notifications=${outbox_notif}, pending_automations=${pend_auto}); proceeding with restart"
+          _print_interrupted_work_items "$last_items"
+        else
+          echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with restart"
+        fi
+        if [ "$marked_restarting" != "1" ]; then
+          _mark_backend_drain_restarting "$deadline_mono"
+          marked_restarting=1
+        fi
+        return 0
+      fi
+      sleep_s="$poll_s"
+      if [ "$sleep_s" -gt "$wall_rem" ]; then
+        sleep_s="$wall_rem"
+      fi
+      if [ "$marked_restarting" != "1" ] && [ "$wall_rem" -le "$poll_s" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+        now_mono=$(_monotonic_now_s)
+        wall_rem=$(( deadline_mono - now_mono ))
+        if [ "$wall_rem" -le 0 ]; then
+          sleep_s=0
+        elif [ "$sleep_s" -gt "$wall_rem" ]; then
+          sleep_s="$wall_rem"
+        fi
+      fi
+      if [ "$sleep_s" -gt 0 ]; then
+        sleep "$sleep_s" &
+        ACTIVE_SLEEP_PID=$!
+        wait "$ACTIVE_SLEEP_PID" 2>/dev/null || true
+        ACTIVE_SLEEP_PID=""
+      fi
+      continue
+    fi
+
+    summary_line=""
+    item_lines=""
+    while IFS= read -r line; do
+      case "$line" in
+        SUMMARY\|*) summary_line="$line" ;;
+        ITEM\|*) item_lines="${item_lines:+${item_lines}$'\n'}${line}" ;;
+      esac
+    done <<<"$parsed"
+    last_summary="$summary_line"
+    last_items="$item_lines"
+
+    IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto outbox_notif <<<"$summary_line"
+    if [ "$idle" = "1" ]; then
+      echo "$(date '+%T') backend drain idle (conversations=0, subagents=0, claimed_automations=0, running_automations=0, outbox_notifications=0, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with restart"
+      if [ "$marked_restarting" != "1" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
+      return 0
+    fi
+
+    now_mono=$(_monotonic_now_s)
+    wall_rem=$(( deadline_mono - now_mono ))
+    if [ "$expired" = "1" ] || { [ "$rem" -ge 0 ] && [ "$rem" -le 0 ]; } || [ "$wall_rem" -le 0 ]; then
+      echo "$(date '+%T') backend drain deadline reached (${deadline_min}m) with in-progress work remaining (conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, outbox_notifications=${outbox_notif}, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with restart"
+      _print_interrupted_work_items "$item_lines"
+      if [ "$marked_restarting" != "1" ]; then
+        _mark_backend_drain_restarting "$deadline_mono"
+        marked_restarting=1
+      fi
+      return 0
+    fi
+
+    display_rem="$wall_rem"
+    if [ "$rem" -gt 0 ] && [ "$rem" -lt "$display_rem" ]; then
+      display_rem="$rem"
+    fi
+    echo "$(date '+%T') backend draining: conversations=${conv} subagents=${sub} claimed_automations=${claimed_auto} running_automations=${run_auto} outbox_notifications=${outbox_notif} due_automations=${due_auto} parked_automations=${parked_auto} pending_automations=${pend_auto} (remaining=${display_rem}s)"
+    sleep_s="$poll_s"
+    if [ "$sleep_s" -gt "$display_rem" ]; then
+      sleep_s="$display_rem"
+    fi
+    if [ "$marked_restarting" != "1" ] && [ "$display_rem" -le "$poll_s" ]; then
+      before_mark="$now_mono"
+      _mark_backend_drain_restarting "$deadline_mono"
+      marked_restarting=1
+      now_mono=$(_monotonic_now_s)
+      wall_rem=$(( deadline_mono - now_mono ))
+      mark_elapsed=$(( now_mono - before_mark ))
+      if [ "$mark_elapsed" -gt 0 ]; then
+        sleep_s=$(( sleep_s - mark_elapsed ))
+      fi
+      if [ "$wall_rem" -le 0 ]; then
+        sleep_s=0
+      elif [ "$sleep_s" -gt "$wall_rem" ]; then
+        sleep_s="$wall_rem"
+      fi
+    fi
+    if [ "$sleep_s" -gt 0 ]; then
+      sleep "$sleep_s" &
+      ACTIVE_SLEEP_PID=$!
+      wait "$ACTIVE_SLEEP_PID" 2>/dev/null || true
+      ACTIVE_SLEEP_PID=""
+    fi
+  done
+}
+
 _stop_on_reexec_handshake_failure() {
   local msg="${1:-re-exec handshake failed}" cur_head="" cur_dalton_rev="" cur_upstream_rev=""
   echo "ERROR: ${msg}; stopping without executing target deploy_main.sh (services and frontend untouched)" >&2
@@ -7971,7 +8810,11 @@ run_deploy_main() {
   STAGED_GATEWAY_RELEASE_ID=""
   ACTIVE_REEXEC_CHILD_PID=""
   ACTIVE_REEXEC_TMP_DIR=""
+  BACKEND_DRAIN_STARTED=0
+  BACKEND_DRAIN_ID=""
   DEPLOY_LOCK_OWNED=0
+  REMOTE_BUILD_DONE=0
+  trap '_on_deploy_exit' EXIT
   trap '_on_deploy_interrupt_signal INT' INT
   trap '_on_deploy_interrupt_signal TERM' TERM
 
@@ -8061,7 +8904,9 @@ run_deploy_main() {
     DEPLOY_BACKUP_STATUS=""
     DEPLOY_TARGET_HEADS=""
     DEPLOY_FF_DONE=0
-    bash "$WAIT_IDLE_SCRIPT" || { echo "still busy, abort"; release_deploy_lock || true; exit 1; }
+    if [ "$WAIT_FULL_IDLE" = "1" ]; then
+      bash "$WAIT_IDLE_SCRIPT" || { echo "still busy, abort"; release_deploy_lock || true; exit 1; }
+    fi
     PRE_FF_DALTON_REV=$(get_dalton_alembic_version || true)
     PRE_FF_UPSTREAM_REV=$(get_upstream_alembic_version || true)
     echo "pre-deploy migrations: dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}"
@@ -8374,23 +9219,7 @@ run_deploy_main() {
         DEPLOY_GATEWAY=1
       fi
     fi
-    if [ "$DEPLOY_GATEWAY" = "1" ]; then
-      if ! _write_gateway_pending "${TARGET_GATEWAY_TREE:-pending}"; then
-        echo "ERROR: failed to write gateway pending marker to $(_gateway_pending_file): aborting before fast-forward (backend not restarted)" >&2
-        release_deploy_lock || true
-        exit 1
-      fi
-      if [ -z "$PREV_DEPLOYED_GATEWAY_TREE" ] && [ -n "$PRE_FF_GATEWAY_TREE" ] && [ "$PRE_FF_GATEWAY_TREE" != "$TARGET_GATEWAY_TREE" ]; then
-        if ! _write_gateway_deployed_tree "$PRE_FF_GATEWAY_TREE"; then
-          echo "ERROR: failed to write pre-deploy gateway tree hash to $(_gateway_deployed_tree_file): aborting before fast-forward (backend not restarted)" >&2
-          release_deploy_lock || true
-          exit 1
-        fi
-        PREV_DEPLOYED_GATEWAY_TREE="$PRE_FF_GATEWAY_TREE"
-      fi
-    fi
-    # Determine whether backend image rebuild is needed BEFORE fast-forwarding so we persist the
-    # state file (PRE_FF, TARGET, candidate tag, rollback tag, started time) ahead of git merge.
+    # Determine whether backend image rebuild is needed BEFORE remote build and fast-forward.
     local img_diff_rc=0 _pre_ff_short="" _target_short=""
     _backend_image_inputs_changed "$PRE_FF" "$TARGET" || img_diff_rc=$?
     if [ "$img_diff_rc" -eq 2 ]; then
@@ -8410,14 +9239,49 @@ run_deploy_main() {
       IMAGE_CANDIDATE_TAG="${BACKEND_IMAGE_REPO}:candidate-${_target_short}"
       IMAGE_ROLLBACK_TAG="${BACKEND_IMAGE_REPO}:rollback-${_pre_ff_short}"
       IMAGE_BUILD_STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    fi
+    # Default path: run remote build & artifact verification for the pinned TARGET BEFORE
+    # fast-forwarding the production checkout. On failure, abort directly so neither the
+    # production working tree nor live services are touched.
+    if [ "${LOCAL_BUILD:-0}" != "1" ]; then
+      if ! _run_remote_build_and_verify "$TARGET"; then
+        release_deploy_lock || true
+        trap - INT TERM
+        exit 1
+      fi
+    fi
+    if [ "$DEPLOY_GATEWAY" = "1" ]; then
+      if ! _write_gateway_pending "${TARGET_GATEWAY_TREE:-pending}"; then
+        echo "ERROR: failed to write gateway pending marker to $(_gateway_pending_file): aborting before fast-forward (backend not restarted)" >&2
+        cleanup_frontend_staging || true
+        cleanup_gateway_staging || true
+        release_deploy_lock || true
+        exit 1
+      fi
+      if [ -z "$PREV_DEPLOYED_GATEWAY_TREE" ] && [ -n "$PRE_FF_GATEWAY_TREE" ] && [ "$PRE_FF_GATEWAY_TREE" != "$TARGET_GATEWAY_TREE" ]; then
+        if ! _write_gateway_deployed_tree "$PRE_FF_GATEWAY_TREE"; then
+          echo "ERROR: failed to write pre-deploy gateway tree hash to $(_gateway_deployed_tree_file): aborting before fast-forward (backend not restarted)" >&2
+          cleanup_frontend_staging || true
+          cleanup_gateway_staging || true
+          release_deploy_lock || true
+          exit 1
+        fi
+        PREV_DEPLOYED_GATEWAY_TREE="$PRE_FF_GATEWAY_TREE"
+      fi
+    fi
+    if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
       if ! _write_pending_backend_image_state "$PRE_FF" "$TARGET" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "$IMAGE_BUILD_STARTED_AT" "pre_ff"; then
         echo "ERROR: failed to write pending backend image state file $(_pending_backend_image_state_file): aborting before fast-forward (backend not restarted)" >&2
+        cleanup_frontend_staging || true
+        cleanup_gateway_staging || true
         release_deploy_lock || true
         exit 1
       fi
     fi
     if ! git merge -q --ff-only "$TARGET"; then
       echo "ff failed, abort"
+      cleanup_frontend_staging || true
+      cleanup_gateway_staging || true
       if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && [ "$(git rev-parse HEAD 2>/dev/null || true)" = "$PRE_FF" ]; then
         _clear_pending_backend_image_state || echo "WARN: failed to clear pre_ff pending image state file $(_pending_backend_image_state_file)" >&2
       fi
@@ -8623,68 +9487,115 @@ run_deploy_main() {
       echo "research-host (com.dalton.research-host) is not loaded in launchd; skipping self-test and restart"
     fi
   fi
-  # Rebuild dalton-langalpha-backend:candidate-<TARGET[:12]> sequentially when Python/Dockerfile/chart-render
-  # build inputs changed (or pending image state exists), verify imports, then promote to :latest,
-  # BEFORE frontend/gateway build, migrations, or restarting any service.
-  if ! _rebuild_backend_image_if_needed; then
-    if [ "${IMAGE_PROMOTING_REACHED:-0}" = "1" ]; then
-      echo "ERROR: backend image promotion failed after entering promoting stage: preserving pending image state file" >&2
-      IMAGE_PRE_CONTAINER_FAILURE=0
-    elif [ "${IMAGE_IMPORT_CLEANUP_UNCERTAIN:-0}" = "1" ]; then
-      echo "ERROR: backend image import check container cleanup could not be confirmed (${ACTIVE_IMPORT_CHECK_CONTAINER:-unknown}): preserving pending image state file" >&2
-      IMAGE_PRE_CONTAINER_FAILURE=0
-    else
-      echo "ERROR: backend image rebuild or import check failed: reverting (backend not restarted)" >&2
-      IMAGE_PRE_CONTAINER_FAILURE=1
-    fi
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
-  fi
-  # The build does not install: keep web/node_modules on the lockfile (sync5 changed it).
-  (cd web && pnpm install --frozen-lockfile) >/dev/null 2>&1 || { echo "pnpm install failed: reverting"; revert_deploy; release_deploy_lock || true; exit 1; }
   rel_dir=$(_frontend_releases_dir)
-  short_target="${TARGET:0:12}"
-  short_target="${short_target:-deploy}"
-  NEW_FRONTEND_RELEASE_ID="${short_target}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  ACTIVE_FRONTEND_RELEASE_DIR="${rel_dir}/${NEW_FRONTEND_RELEASE_ID}"
-  if [ -e "$ACTIVE_FRONTEND_RELEASE_DIR" ] || [ -L "$ACTIVE_FRONTEND_RELEASE_DIR" ]; then
-    echo "ERROR: frontend release directory already exists: ${ACTIVE_FRONTEND_RELEASE_DIR}: reverting (backend not restarted)" >&2
-    ACTIVE_FRONTEND_RELEASE_DIR=""
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
-  fi
-  local build_out_file=""
-  build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-fe-build.XXXXXX") || {
-    echo "ERROR: failed to create temp output file for frontend build: reverting (backend not restarted)" >&2
-    cleanup_frontend_staging || true
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
-  }
-  ACTIVE_STEP_OUT_FILE="$build_out_file"
-  build_rc=0
-  if _spawn_in_new_pgid "$build_out_file" bash scripts/dalton/build_frontend_prod.sh --require-supabase --out-dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
-    wait "$ACTIVE_STEP_CHILD_PID" || build_rc=$?
-    ACTIVE_STEP_CHILD_PID=""
-    ACTIVE_STEP_PGID=""
+
+  if [ "${LOCAL_BUILD:-0}" = "1" ]; then
+    # Local build fallback (--local-build): rebuild backend image (if inputs changed),
+    # frontend/help bundle, and channel gateway (if changed) directly on this host.
+    short_target="${TARGET:0:12}"
+    short_target="${short_target:-deploy}"
+    NEW_FRONTEND_RELEASE_ID="${short_target}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    ACTIVE_FRONTEND_RELEASE_DIR="${rel_dir}/${NEW_FRONTEND_RELEASE_ID}"
+    if [ -e "$ACTIVE_FRONTEND_RELEASE_DIR" ] || [ -L "$ACTIVE_FRONTEND_RELEASE_DIR" ]; then
+      echo "ERROR: frontend release directory already exists: ${ACTIVE_FRONTEND_RELEASE_DIR}: reverting (backend not restarted)" >&2
+      ACTIVE_FRONTEND_RELEASE_DIR=""
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+    if ! _rebuild_backend_image_if_needed; then
+      if [ "${IMAGE_PROMOTING_REACHED:-0}" = "1" ]; then
+        echo "ERROR: backend image promotion failed after entering promoting stage: preserving pending image state file" >&2
+        IMAGE_PRE_CONTAINER_FAILURE=0
+      elif [ "${IMAGE_IMPORT_CLEANUP_UNCERTAIN:-0}" = "1" ]; then
+        echo "ERROR: backend image import check container cleanup could not be confirmed (${ACTIVE_IMPORT_CHECK_CONTAINER:-unknown}): preserving pending image state file" >&2
+        IMAGE_PRE_CONTAINER_FAILURE=0
+      else
+        echo "ERROR: backend image rebuild or import check failed: reverting (backend not restarted)" >&2
+        IMAGE_PRE_CONTAINER_FAILURE=1
+      fi
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+    # The build does not install: keep web/node_modules on the lockfile (sync5 changed it).
+    (cd web && pnpm install --frozen-lockfile) >/dev/null 2>&1 || { echo "pnpm install failed: reverting"; revert_deploy; release_deploy_lock || true; exit 1; }
+    local build_out_file=""
+    build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-fe-build.XXXXXX") || {
+      echo "ERROR: failed to create temp output file for frontend build: reverting (backend not restarted)" >&2
+      cleanup_frontend_staging || true
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    }
+    ACTIVE_STEP_OUT_FILE="$build_out_file"
+    build_rc=0
+    if _spawn_in_new_pgid "$build_out_file" bash scripts/dalton/build_frontend_prod.sh --require-supabase --out-dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
+      wait "$ACTIVE_STEP_CHILD_PID" || build_rc=$?
+      ACTIVE_STEP_CHILD_PID=""
+      ACTIVE_STEP_PGID=""
+    else
+      build_rc=1
+    fi
+    out=$(cat "$build_out_file" 2>/dev/null || true)
+    rm -f "$build_out_file"
+    ACTIVE_STEP_OUT_FILE=""
+    printf '%s\n' "$out" | grep -E "VITE_DALTON_AUTH=|OK:|ERROR|OVER BUDGET" || true
+    # Here-string, not a pipe: under pipefail, grep -q stopping early on a long build log
+    # SIGPIPEs printf and reads as a failed build (2026-11-17, #380 deploy).
+    if [ "$build_rc" -ne 0 ] || ! grep -q "OK: Production bundle" <<<"$out" \
+       || ! _is_servable_frontend_release_dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
+      echo "frontend build failed: cleaning staging and reverting (backend not restarted)"
+      cleanup_frontend_staging || true
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
   else
-    build_rc=1
-  fi
-  out=$(cat "$build_out_file" 2>/dev/null || true)
-  rm -f "$build_out_file"
-  ACTIVE_STEP_OUT_FILE=""
-  printf '%s\n' "$out" | grep -E "VITE_DALTON_AUTH=|OK:|ERROR|OVER BUDGET" || true
-  # Here-string, not a pipe: under pipefail, grep -q stopping early on a long build log
-  # SIGPIPEs printf and reads as a failed build (2026-11-17, #380 deploy).
-  if [ "$build_rc" -ne 0 ] || ! grep -q "OK: Production bundle" <<<"$out" \
-     || ! _is_servable_frontend_release_dir "$ACTIVE_FRONTEND_RELEASE_DIR"; then
-    echo "frontend build failed: cleaning staging and reverting (backend not restarted)"
-    cleanup_frontend_staging || true
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
+    # Default path: remote build already ran & verified artifacts before fast-forward.
+    # If resumed from an older pre-ff script (REMOTE_BUILD_DONE != 1), run it here as fallback.
+    local prep_rc=0 eff_target=""
+    _prepare_backend_image_rebuild || prep_rc=$?
+    if [ "$prep_rc" -eq 1 ]; then
+      echo "ERROR: backend image rebuild preparation failed: reverting (backend not restarted)" >&2
+      IMAGE_PRE_CONTAINER_FAILURE=1
+      cleanup_frontend_staging || true
+      cleanup_gateway_staging || true
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+    if [ "${REMOTE_BUILD_DONE:-0}" != "1" ]; then
+      eff_target=$(git rev-parse HEAD 2>/dev/null || printf '%s' "${TARGET:-}")
+      if ! _run_remote_build_and_verify "$eff_target"; then
+        [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && IMAGE_PRE_CONTAINER_FAILURE=1
+        [ "$DEPLOY_GATEWAY" = "1" ] && GATEWAY_BUILD_FAILED=1
+        cleanup_frontend_staging || true
+        cleanup_gateway_staging || true
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      fi
+    fi
+    if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ]; then
+      if ! _verify_and_promote_backend_candidate; then
+        if [ "${IMAGE_PROMOTING_REACHED:-0}" = "1" ]; then
+          echo "ERROR: backend image promotion failed after entering promoting stage: preserving pending image state file" >&2
+          IMAGE_PRE_CONTAINER_FAILURE=0
+        elif [ "${IMAGE_IMPORT_CLEANUP_UNCERTAIN:-0}" = "1" ]; then
+          echo "ERROR: backend image import check container cleanup could not be confirmed (${ACTIVE_IMPORT_CHECK_CONTAINER:-unknown}): preserving pending image state file" >&2
+          IMAGE_PRE_CONTAINER_FAILURE=0
+        else
+          echo "ERROR: backend image import check failed after remote build: reverting (backend not restarted)" >&2
+          IMAGE_PRE_CONTAINER_FAILURE=1
+        fi
+        cleanup_frontend_staging || true
+        cleanup_gateway_staging || true
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      fi
+    fi
   fi
   if ! _finalize_frontend_version_manifest "$ACTIVE_FRONTEND_RELEASE_DIR" "$NEW_FRONTEND_RELEASE_ID" 0; then
     echo "ERROR: failed to finalize frontend version.json manifest: reverting (backend not restarted)" >&2
@@ -8709,7 +9620,7 @@ run_deploy_main() {
       exit 1
     fi
   fi
-  if [ "$DEPLOY_GATEWAY" = "1" ]; then
+  if [ "$DEPLOY_GATEWAY" = "1" ] && [ "${LOCAL_BUILD:-0}" = "1" ]; then
     echo "$(date '+%T') building channel gateway in staging"
     if ! build_gateway_staging; then
       GATEWAY_BUILD_FAILED=1
@@ -8719,19 +9630,22 @@ run_deploy_main() {
       exit 1
     fi
   fi
-  # Re-check right before the restart: the backup and build take minutes, and a turn
-  # started in that gap would be cut off (2026-10-28: a new EDU turn died this way).
-  # Uses the exact same thread-busy SQL file (backend_busy_threads.sql) + subagent_runs check as wait_backend_idle.sh.
-  local pre_restart_busy_sql="" combined_busy_sql=""
-  if ! pre_restart_busy_sql="$(_pre_restart_busy_sql)"; then
-    echo "ERROR: failed to load backend_busy_threads.sql: reverting (backend not restarted)" >&2
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
+  # Legacy --wait-full-idle mode re-checks full idle before migration/bridge checks.
+  # Default backend drain mode runs after migration, env, --bridge, and compose checks,
+  # immediately before backend restart so interrupted-work reporting is fresh and
+  # pre-restart check failures never enter drain mode unnecessarily.
+  if [ "$WAIT_FULL_IDLE" = "1" ]; then
+    local pre_restart_busy_sql="" combined_busy_sql=""
+    if ! pre_restart_busy_sql="$(_pre_restart_busy_sql)"; then
+      echo "ERROR: failed to load backend_busy_threads.sql: reverting (backend not restarted)" >&2
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+    combined_busy_sql="SELECT (${pre_restart_busy_sql}) + (SELECT count(*) FROM subagent_runs WHERE status='in_progress')"
+    busy() { [ "$(docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -Atc "$combined_busy_sql")" != "0" ]; }
+    while busy; do echo "$(date '+%T') work started during backup/build; waiting for idle again"; bash "$WAIT_IDLE_SCRIPT" || { echo "still busy: reverting (backend not restarted)"; revert_deploy; release_deploy_lock || true; exit 1; }; done
   fi
-  combined_busy_sql="SELECT (${pre_restart_busy_sql}) + (SELECT count(*) FROM subagent_runs WHERE status='in_progress')"
-  busy() { [ "$(docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -Atc "$combined_busy_sql")" != "0" ]; }
-  while busy; do echo "$(date '+%T') work started during backup/build; waiting for idle again"; bash "$WAIT_IDLE_SCRIPT" || { echo "still busy: reverting (backend not restarted)"; revert_deploy; release_deploy_lock || true; exit 1; }; done
 
   if ! check_clean_migration_dirs; then
     echo "ERROR: pre-restart migration directory check failed (migration directories changed after pre-backup check): reverting (backend not restarted)" >&2
@@ -8860,8 +9774,9 @@ run_deploy_main() {
       fi
       launchctl list | grep researchdata-bridge || true
     fi
-    if [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ]; then
-      # Re-check backend idle AFTER research-host & researchdata-bridge are ready and BEFORE touching backend.
+    if [ "$WAIT_FULL_IDLE" = "1" ] && { [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ]; }; then
+      # Re-check backend idle AFTER research-host & researchdata-bridge are ready and BEFORE touching backend
+      # (legacy --wait-full-idle mode only; in drain mode backend drain is already active).
       while busy; do
         echo "$(date '+%T') work started during research-host/bridge restart; waiting for idle again"
         bash "$WAIT_IDLE_SCRIPT" || {
@@ -8874,6 +9789,7 @@ run_deploy_main() {
     fi
   fi
 
+  local _crawler_svc_rc=0
   if [ "$IMAGE_REBUILT" = "1" ]; then
     if ! _verify_backend_crawler_compose_config "${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"; then
       echo "ERROR: compose config verification failed before backend/crawler recreate: reverting (backend not restarted)" >&2
@@ -8881,17 +9797,7 @@ run_deploy_main() {
       release_deploy_lock || true
       exit 1
     fi
-    BACKEND_TOUCHED=1
-    CRAWLER_TOUCHED=1
-    echo "$(date '+%T') image rebuilt; force-recreating backend and crawler containers"
-    if ! recreate_backend_and_crawler; then
-      echo "ERROR: backend/crawler container recreate after image rebuild failed: reverting"
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
-    fi
   else
-    local _crawler_svc_rc=0
     _compose_has_crawler_strict || _crawler_svc_rc=$?
     if [ "$_crawler_svc_rc" -eq 2 ]; then
       echo "ERROR: compose config --services failed before restarting backend/crawler: reverting (backend not restarted)" >&2
@@ -8907,6 +9813,31 @@ run_deploy_main() {
         exit 1
       fi
     fi
+  fi
+
+  # Default backend drain runs right before touching backend containers (after migration,
+  # env, --bridge, and compose checks) so no new automatic work starts and the
+  # interrupted-work summary reflects live state at restart time.
+  if [ "$WAIT_FULL_IDLE" != "1" ]; then
+    if ! _drain_backend_before_restart; then
+      echo "ERROR: backend drain failed to start: reverting (backend not restarted)" >&2
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+  fi
+
+  if [ "$IMAGE_REBUILT" = "1" ]; then
+    BACKEND_TOUCHED=1
+    CRAWLER_TOUCHED=1
+    echo "$(date '+%T') image rebuilt; force-recreating backend and crawler containers"
+    if ! recreate_backend_and_crawler; then
+      echo "ERROR: backend/crawler container recreate after image rebuild failed: reverting"
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+  else
     BACKEND_TOUCHED=1
     if ! apply_backend; then
       echo "ERROR: backend restart/recreate failed: reverting"
@@ -8967,6 +9898,9 @@ run_deploy_main() {
     revert_deploy
     release_deploy_lock || true
     exit 1
+  fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    _stop_backend_drain || true
   fi
   cur=$(docker exec dalton-langalpha-backend-1 sh -c "cd /app && uv run alembic -c src/dalton/alembic.ini current 2>/dev/null" | tail -1 || true); echo "dalton migration: $cur"
   [ -n "$EXPECT" ] && { case "$cur" in "$EXPECT"*) echo "migration ok";; *) echo "MIGRATION MISMATCH (expected $EXPECT)";; esac; }
@@ -9078,9 +10012,12 @@ run_deploy_main() {
       echo "ERROR: 服务已发布、状态清理未完成 — 全部服务健康与公网检查均已通过，但无法确认删除状态文件 $(_pending_backend_image_state_file)；请检查目录权限后手工删除该文件再进行下次部署。" >&2
     fi
   fi
+  if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
+    _stop_backend_drain || true
+  fi
   _format_deploy_record "$(git rev-parse HEAD 2>/dev/null || echo unknown)"
   release_deploy_lock || true
-  trap - INT TERM
+  trap - EXIT INT TERM
   if [ "$_state_cleanup_failed" = "1" ]; then
     exit 1
   fi

@@ -654,15 +654,24 @@ def list_skills() -> list[dict[str, Any]]:
 
 
 # DALTON-HOOK(skills-registry)
-from .dalton_registry import DALTON_SKILL_DEFINITIONS, SUPERSEDED_UPSTREAM_SKILLS  # noqa: E402
+from src.dalton.capabilities import is_upstream_research_skills_enabled  # noqa: E402
+
+from .dalton_registry import (  # noqa: E402
+    DALTON_SKILL_DEFINITIONS,
+    SUPERSEDED_UPSTREAM_SKILLS,
+    UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS,
+)
 
 SKILL_REGISTRY.update(DALTON_SKILL_DEFINITIONS)
-# DALTON-HOOK(skills-registry): switch off the upstream task skills a Dalton
-# skill supersedes (see dalton_registry.SUPERSEDED_UPSTREAM_SKILLS) with the
-# deployment kill switch, so they drop out of every accessor: listings, slash
-# commands and saved aliases, explicit additional_context requests (the per-build
-# registry resolves through _is_enabled), and the sandbox sync. The names stay
-# in the catalog, so discovery never brings their directories back as user skills.
+# DALTON-HOOK(skills-registry): stack two kill switches on upstream skills so
+# hidden skills drop out of every accessor (listings, slash commands, explicit
+# additional_context requests, and sandbox sync) while staying in the catalog
+# so filesystem discovery never re-adds them as user skills:
+# 1. `SUPERSEDED_UPSTREAM_SKILLS` (9 upstream task skills replaced by Dalton
+#    workflows) stay unconditionally off in both Core and Everflow.
+# 2. `UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS` (the remaining 12 research
+#    skills + upstream `onboarding`) follow `CapabilityId.UPSTREAM_RESEARCH_SKILLS`
+#    (Core default on, Everflow default off).
 import dataclasses as _dataclasses  # noqa: E402
 
 
@@ -673,6 +682,14 @@ def _superseded_gate() -> bool:
 for _superseded in SUPERSEDED_UPSTREAM_SKILLS:
     if _superseded in SKILL_REGISTRY:
         SKILL_REGISTRY[_superseded] = _dataclasses.replace(
-            SKILL_REGISTRY[_superseded], system_gate=_superseded_gate
+            SKILL_REGISTRY[_superseded],
+            system_gate=_superseded_gate,
+        )
+
+for _gated_upstream in UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS:
+    if _gated_upstream in SKILL_REGISTRY:
+        SKILL_REGISTRY[_gated_upstream] = _dataclasses.replace(
+            SKILL_REGISTRY[_gated_upstream],
+            system_gate=is_upstream_research_skills_enabled,
         )
 

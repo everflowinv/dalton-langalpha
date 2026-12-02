@@ -57,6 +57,8 @@ class DaltonBudgetDefaults(BaseModel):
 
     default_daily_cap_usd: float | None = None
     default_task_cap_usd: float | None = None
+    unattended_cash_daily_cap_usd: float = Field(default=2.00, ge=0)
+    company_unattended_cash_daily_cap_usd: float = Field(default=10.00, ge=0)
     reserve_chunk_usd: float = Field(default=1.00, gt=0)
     admission_floor_usd: float = Field(default=0.25, ge=0)
     lease_ttl_seconds: int = Field(default=300, ge=30)
@@ -163,6 +165,8 @@ class DaltonAutonomyConfig(BaseModel):
     data_health_timeout_s: float = Field(default=600.0, gt=0)
     backoff: DaltonBackoffConfig = Field(default_factory=DaltonBackoffConfig)
     vendor_quota_alert_ratio: float = Field(default=0.8, gt=0, le=1.0)
+    unattended_cash_fallback_enabled: bool = False
+    unattended_cash_fallback_model: str = ""
     est_cost_by_kind: dict[str, float] = Field(
         default_factory=lambda: {
             "initial_coverage": 4.50,
@@ -676,6 +680,32 @@ def resolve_runtime_boolean_setting(
             cap_id = None
         if cap_id is not None:
             return cap_id in effective_capabilities(profile=profile, environ=env)
+
+    if name == "DALTON_NOTIFY_VIA_GATEWAY":
+        from src.dalton.capabilities import CapabilityId, effective_capabilities
+
+        if CapabilityId.CHANNEL_GATEWAY not in effective_capabilities(
+            profile=profile, environ=env
+        ):
+            return False
+        raw_notify = env.get(name)
+        return raw_notify is not None and raw_notify.strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
+    if name in (
+        "DALTON_STATUS_FEEDBACK_ENABLED",
+        "DALTON_FEISHU_STATUS_FEEDBACK_ENABLED",
+        "DALTON_DISCORD_STATUS_FEEDBACK_ENABLED",
+        "DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED",
+    ):
+        raw_fb = env.get(name)
+        if raw_fb is None or not raw_fb.strip():
+            return True
+        return raw_fb.strip().lower() in ("1", "true", "yes", "on")
 
     raw = env.get(name)
     if input_kind == "boolean_one":
@@ -2376,6 +2406,15 @@ def is_channel_bt2_link_recovery_enabled() -> bool:
     )
 
 
+def is_channel_context_menu_enabled() -> bool:
+    """Switch for Discord message context menu research handoff (``DALTON_CHANNEL_CONTEXT_MENU_ENABLED``)."""
+    return _parse_bool_env_or_channels_yaml(
+        "DALTON_CHANNEL_CONTEXT_MENU_ENABLED",
+        "context_menu_enabled",
+        default=True,
+    )
+
+
 def is_redis_diagnostics_enabled() -> bool:
     """Runtime switch for Redis write-timeout diagnostics & sampling (``DALTON_REDIS_DIAG_ENABLED``).
 
@@ -2511,6 +2550,27 @@ def is_unattended_quota_fallback_enabled() -> bool:
         "unattended_quota_fallback_enabled",
         default=False,
     )
+
+
+def is_unattended_cash_fallback_enabled() -> bool:
+    """Switch for unattended-turn cash model fallback (default ``False``).
+
+    Reads ``DALTON_UNATTENDED_CASH_FALLBACK_ENABLED`` -> YAML
+    ``autonomy.unattended_cash_fallback_enabled`` -> ``False``.
+    """
+    return _parse_bool_env_or_section_yaml(
+        "DALTON_UNATTENDED_CASH_FALLBACK_ENABLED",
+        "autonomy",
+        "unattended_cash_fallback_enabled",
+        default=False,
+    )
+
+
+def get_unattended_cash_fallback_model() -> str:
+    """Return configured unattended cash fallback model from ``dalton.yaml`` / ``dalton.core.yaml``."""
+    return str(
+        getattr(get_dalton_config().autonomy, "unattended_cash_fallback_model", "") or ""
+    ).strip()
 
 
 def is_channel_quota_fallback_enabled(*, platform: str | None = None) -> bool:

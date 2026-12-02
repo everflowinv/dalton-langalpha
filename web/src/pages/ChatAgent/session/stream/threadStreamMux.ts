@@ -23,7 +23,7 @@ import { openThreadMuxStream } from '../../utils/api';
 import { RECONNECT_BACKLOG_CAP_MS } from './lifecycle';
 import { taskIdFromAgentId } from '../../utils/agentId';
 import type { TaskRunFacts } from '../subagents/taskRuns';
-import { parseRunModel } from '../../utils/runModel';
+import { parseFinalModel, parseRunModel } from '../../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 
 type SSEEventObj = Record<string, unknown>;
 
@@ -354,9 +354,19 @@ export class ThreadStreamMux {
     const ftype = typeof frame.type === 'string' ? frame.type : 'message_chunk';
     if (ftype === 'run_end') {
       chan.cursor = entryId;
-      const p = frame.payload as { outcome?: unknown; finished?: unknown } | null;
+      const p = frame.payload as {
+        outcome?: unknown;
+        finished?: unknown;
+        final_model?: unknown;
+        final_model_key?: unknown;
+      } | null;
       if (p && typeof p.outcome === 'string') chan.outcome = p.outcome;
       if (p && typeof p.finished === 'number') chan.finishedAt = p.finished;
+      // DALTON-HOOK(subagent-actual-model): record confirmed final executed model on run_end.
+      const finalModel = parseFinalModel(p?.final_model, p?.final_model_key);
+      if (finalModel) {
+        this.reportRun(chan, { finalModel });
+      }
       return; // closure is delivered via the chan_close that follows
     }
     if (ftype === 'lane_open') {

@@ -71,7 +71,20 @@ def _make_fake_docker(
 echo "docker:$*" >> "{trace}"
 case "$1" in
   exec)
-    if echo "$*" | grep -q "alembic_version_dalton"; then
+    if echo "$*" | grep -q "src.server.ops.drain"; then
+      if echo "$*" | grep -q " status"; then
+        echo '{{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}}'
+      else
+        echo '{{"draining":true}}'
+      fi
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_STOPPED"; then
+      echo "DALTON_DRAIN_STOPPED"
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_RESTARTING"; then
+      echo "DALTON_DRAIN_RESTARTING"
+      exit 0
+    elif echo "$*" | grep -q "alembic_version_dalton"; then
       n=$(( $(cat "{attempt_file}") + 1 ))
       echo "$n" > "{attempt_file}"
       if [ "{sleep_dalton_s}" != "0" ]; then
@@ -421,7 +434,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{wait_idle}"
-run_deploy_main
+run_deploy_main --local-build
 """
     res = subprocess.run(
         ["bash", "-c", script],
@@ -781,7 +794,7 @@ exit 0
     backend_up_idx = next(
         i
         for i, line in enumerate(trace_lines)
-        if "-f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps backend" in line
+        if "-f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --no-build backend" in line
     )
     crawler_logs_idx = trace_lines.index("docker:logs --timestamps dalton-langalpha-crawler-1")
     crawler_up_idx = next(
@@ -1025,7 +1038,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{wait_idle}"
-run_deploy_main
+run_deploy_main --local-build
 """
     res = subprocess.run(
         ["bash", "-c", script],
@@ -1150,7 +1163,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{wait_idle}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --local-build --reuse-backup-minutes 60
 """
     res = subprocess.run(
         ["bash", "-c", script],

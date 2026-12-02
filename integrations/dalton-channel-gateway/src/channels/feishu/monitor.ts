@@ -135,7 +135,97 @@ export interface MonitorFeishuWebSocketHandle {
   eventDispatcher: Lark.EventDispatcher;
   isConnected(): boolean;
   dispatchRawEvent(rawPayload: unknown): Promise<void>;
+  dispatchRawBotMenuEvent(rawPayload: unknown): Promise<void>;
   stop(): Promise<void>;
+}
+
+export const FEISHU_BOT_MENU_KEY_COMMANDS: Readonly<Record<string, string>> = {
+  "dalton:menu:main": "/main",
+  "dalton:menu:workspace": "/workspace",
+  "dalton:menu:new": "/new",
+  "dalton:menu:stop": "/stop",
+};
+
+/**
+ * Parses a Feishu `application.bot.menu_v6` custom menu click payload into a
+ * synthetic DM `InboundChannelEvent` carrying idempotent `messageId = menu:<event_id>`.
+ */
+export function parseFeishuBotMenuEvent(
+  rawPayload: unknown,
+): InboundChannelEvent | null {
+  if (!isRecord(rawPayload)) {
+    return null;
+  }
+  const headerObj = isRecord(rawPayload.header) ? rawPayload.header : undefined;
+  const eventObj = isRecord(rawPayload.event) ? rawPayload.event : rawPayload;
+  const rawEventKey =
+    typeof eventObj.event_key === "string"
+      ? eventObj.event_key.trim()
+      : typeof rawPayload.event_key === "string"
+        ? rawPayload.event_key.trim()
+        : "";
+  const commandText = FEISHU_BOT_MENU_KEY_COMMANDS[rawEventKey];
+  if (!commandText) {
+    return null;
+  }
+
+  const operatorObj = isRecord(eventObj.operator) ? eventObj.operator : undefined;
+  const operatorIdObj = isRecord(operatorObj?.operator_id)
+    ? operatorObj.operator_id
+    : undefined;
+  const operatorOpenId =
+    typeof operatorIdObj?.open_id === "string"
+      ? operatorIdObj.open_id.trim()
+      : "";
+  if (!operatorOpenId) {
+    return null;
+  }
+
+  const eventId =
+    (typeof rawPayload.event_id === "string" && rawPayload.event_id.trim()) ||
+    (typeof headerObj?.event_id === "string" && headerObj.event_id.trim()) ||
+    (typeof eventObj.event_id === "string" && eventObj.event_id.trim()) ||
+    (typeof rawPayload.uuid === "string" && rawPayload.uuid.trim()) ||
+    "";
+  if (!eventId) {
+    return null;
+  }
+
+  const tenantKey =
+    (typeof rawPayload.tenant_key === "string" && rawPayload.tenant_key.trim()) ||
+    (typeof headerObj?.tenant_key === "string" && headerObj.tenant_key.trim()) ||
+    undefined;
+  const operatorName =
+    typeof operatorObj?.operator_name === "string" &&
+    operatorObj.operator_name.trim()
+      ? operatorObj.operator_name.trim()
+      : undefined;
+  const rawTimestamp = eventObj.timestamp ?? rawPayload.timestamp;
+  const timestamp =
+    typeof rawTimestamp === "number" || typeof rawTimestamp === "string"
+      ? rawTimestamp
+      : undefined;
+
+  return {
+    platform: "feishu",
+    platformUserId: operatorOpenId,
+    ...(operatorName ? { platformUsername: operatorName } : {}),
+    ...(tenantKey ? { platformTenantKey: tenantKey } : {}),
+    chatType: "dm",
+    chatAddress: "feishu:@me",
+    chatId: "",
+    threadScopeKey: `dm:${operatorOpenId}`,
+    messageId: `menu:${eventId}`,
+    text: commandText,
+    commandText,
+    rawPayload: {
+      feishu_menu_event: true,
+      event_id: eventId,
+      event_key: rawEventKey,
+      operator_open_id: operatorOpenId,
+      ...(timestamp !== undefined ? { timestamp } : {}),
+    },
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -319,9 +409,43 @@ export async function monitorWebSocket(
     });
   };
 
+  const dispatchRawBotMenuEvent = async (rawPayload: unknown): Promise<void> => {
+    const parsed = parseFeishuBotMenuEvent(rawPayload);
+    if (!parsed) {
+      logger.debug("Ignoring unrecognized or incomplete Feishu bot menu event");
+      return;
+    }
+    const accountScope = options.creds.accountId?.trim() || "default";
+    const dedupeKey = `feishu:${accountScope}:${parsed.messageId}`;
+    if (dedupe.peek(dedupeKey)) {
+      logger.debug("Skipping duplicate Feishu bot menu event", { dedupeKey });
+      return;
+    }
+    await queue.enqueue(parsed.threadScopeKey, async () => {
+      if (dedupe.peek(dedupeKey)) {
+        return;
+      }
+      try {
+        await options.onEvent(parsed);
+        dedupe.record(dedupeKey);
+      } catch (err) {
+        dedupe.delete(dedupeKey);
+        logger.error("Feishu bot menu handler error", {
+          messageId: parsed.messageId,
+          threadScopeKey: parsed.threadScopeKey,
+          error: err,
+        });
+        throw err;
+      }
+    });
+  };
+
   eventDispatcher.register({
     "im.message.receive_v1": async (data: unknown) => {
       await dispatchRawEvent(data);
+    },
+    "application.bot.menu_v6": async (data: unknown) => {
+      await dispatchRawBotMenuEvent(data);
     },
     "auth.user_access_token.revoked_v4": async (data: unknown) => {
       if (options.onTokenRevoked) {
@@ -349,6 +473,7 @@ export async function monitorWebSocket(
       return wsConnected;
     },
     dispatchRawEvent,
+    dispatchRawBotMenuEvent,
     stop: async () => {
       stopped = true;
       wsConnected = false;
@@ -978,6 +1103,45 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     });
   }
 
+  /**
+   * Dispatches a raw `application.bot.menu_v6` event payload through the
+   * adapter's deduplication, parsing, and per-user DM sequential queue pipeline.
+   */
+  async receiveRawBotMenuEvent(rawPayload: unknown): Promise<void> {
+    if (this.monitorHandle) {
+      await this.monitorHandle.dispatchRawBotMenuEvent(rawPayload);
+      return;
+    }
+    const parsed = parseFeishuBotMenuEvent(rawPayload);
+    if (!parsed) {
+      this.logger.debug("Ignoring unrecognized or incomplete Feishu bot menu event");
+      return;
+    }
+    const dedupeKey = `feishu:default:${parsed.messageId}`;
+    if (this.dedupe.peek(dedupeKey)) {
+      return;
+    }
+    await this.queue.enqueue(parsed.threadScopeKey, async () => {
+      if (this.dedupe.peek(dedupeKey)) {
+        return;
+      }
+      try {
+        for (const handler of this.handlers) {
+          await handler(parsed);
+        }
+        this.dedupe.record(dedupeKey);
+      } catch (err) {
+        this.dedupe.delete(dedupeKey);
+        this.logger.error("Feishu bot menu handler error", {
+          messageId: parsed.messageId,
+          threadScopeKey: parsed.threadScopeKey,
+          error: err,
+        });
+        throw err;
+      }
+    });
+  }
+
   splitTextChunks(text: string): string[] {
     if (!text) {
       return [];
@@ -1009,7 +1173,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     context: ProcessingFeedbackContext,
   ): ProcessingFeedbackHandle | null {
     const messageId = context.event.messageId.trim();
-    if (!messageId) {
+    if (!messageId || messageId.startsWith("menu:")) {
       return null;
     }
 

@@ -1926,14 +1926,11 @@ describe("§7.2 #3 — Startup Recovery & Weixin Slash Commands", () => {
     }
   });
 
-  it("does not parse removed /help or collect commands as special session commands on any platform", () => {
-    // Removed /help and collection-mode words are no longer special commands on Weixin, Feishu, or Discord
+  it("parses /help as unified help command while keeping removed collect commands as workspace shortcuts", () => {
     for (const plat of ["weixin", "feishu", "discord", undefined] as const) {
-      expect(parseSlashCommand("/help", "dm", plat)).toMatchObject({
-        kind: "session",
-        cmd: "workspace_switch",
-        targetKind: "shortcut_name",
-        workspaceQuery: "help",
+      expect(parseSlashCommand("/help", "dm", plat)).toEqual({
+        kind: "help",
+        canonicalCommand: "/help",
       });
       expect(parseSlashCommand("/collect", "dm", plat)).toMatchObject({
         kind: "session",
@@ -5046,13 +5043,11 @@ describe("Round 6 Fixes (Codex R5 + Grok R5)", () => {
 
       await monitor.start();
 
-      expect(h.backend.sessionCommand).toHaveBeenCalledTimes(1);
-      const sentCmd = vi.mocked(h.backend.sessionCommand).mock.calls[0]![0];
-      expect(sentCmd.cmd).toBe("workspace_switch");
-      expect(sentCmd.workspace_query).toBe("help");
-      expect(["workspace_list", "workspace_switch", "new", "stop"]).toContain(
-        sentCmd.cmd,
-      );
+      // Phase 2 Batch 4 Step 1: `/help` is handled via `sendWeixinCommandHintViaPreflight`
+      // (I-1 register-and-resolve + I-6 preflight-send), NEVER via I-3 `cmd='help'`.
+      expect(h.backend.sessionCommand).not.toHaveBeenCalled();
+      expect(h.backend.registerAndResolveInbound).toHaveBeenCalledTimes(1);
+      expect(h.weixinAdapter.sentTexts.some((t) => t.text.includes("/main") && t.text.includes("/workspace"))).toBe(true);
       expect(committedCursors).toContain("cursor_after_help");
       expect(h.backend.updateWeixinAccountCursor).toHaveBeenCalledWith(
         "00000000-0000-4000-8000-000000000001",

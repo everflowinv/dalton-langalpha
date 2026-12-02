@@ -22,7 +22,7 @@ Global lock order across transactions (strictly ascending, zero exceptions, §2.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -81,6 +81,13 @@ BIND_CODE_TTL_SECONDS = 600
 SESSION_INACTIVITY_TIMEOUT = timedelta(hours=6)
 CHIEF_OF_STAFF_DISPLAY_NAME = "Chief of Staff"
 USER_SETTINGS_PKEY_CONSTRAINT = "dalton_channel_user_settings_pkey"
+DISCORD_CHANNEL_TYPE_GUILD_TEXT = 0
+DISCORD_CHANNEL_TYPE_PUBLIC_THREAD = 11
+CONTEXT_MENU_DRAFT_TTL_MINUTES = 15
+CONTEXT_MENU_PENDING_EXPIRE_MINUTES = 30
+CONTEXT_MENU_MESSAGE_ID_PREFIX = "ctx:"
+CONTEXT_MENU_RAW_KIND = "discord_context_menu"
+CONTEXT_MENU_MAX_QUESTION_CHARS = 4000
 _TX_RETRY_MAX_ATTEMPTS = 3
 _TX_RETRY_BACKOFF_MIN_SECONDS = 0.02
 _TX_RETRY_BACKOFF_MAX_SECONDS = 0.10
@@ -366,6 +373,36 @@ def default_app_settings(platform: str) -> dict[str, Any]:
     }
 
 
+def is_proactive_target_allowed_in_settings(
+    apps_cfg: Mapping[str, Any] | None,
+    platform: str,
+    target_address: str,
+) -> tuple[bool, str | None]:
+    """Check ``agent_messages.enabled`` and ``agent_messages.allowed`` for a proactive target.
+
+    When ``apps_cfg`` is ``None`` (no ``dalton_channel_user_settings`` row for the user),
+    falls back to ``default_app_settings(platform)`` to match Scenario C of
+    ``claim_channel_delivery`` and ``verify_delivery_target_live``.
+    """
+    cleaned_plat = str(platform or "").strip().lower()
+    cleaned_target = str(target_address or "").strip()
+    app_cfg = (
+        apps_cfg.get(cleaned_plat)
+        if apps_cfg is not None
+        else default_app_settings(cleaned_plat)
+    )
+    if not isinstance(app_cfg, dict):
+        return False, "Channel settings not configured for this platform."
+    agent_msgs = app_cfg.get("agent_messages") or {}
+    if not bool(agent_msgs.get("enabled")):
+        return False, "Proactive agent messages are disabled for this platform."
+    allowed_list = list(agent_msgs.get("allowed") or [])
+    group_check_addr = _normalize_topic_chat_address(cleaned_plat, cleaned_target)
+    if cleaned_target not in allowed_list and group_check_addr not in allowed_list:
+        return False, f"Target {cleaned_target!r} is not in agent_messages.allowed."
+    return True, None
+
+
 def bump_version_str(version: str | None) -> str:
     """Increment string version `'v1'` -> `'v2'`."""
     raw = str(version or "v1").strip()
@@ -529,7 +566,7 @@ async def _user_can_manage_or_view_group_chat(
     return bool(row and row.get("has_inbound"))
 
 
-_TOPIC_SCOPE_ROOT_RE = re.compile(r":topic:([^:]+)$")
+_TOPIC_SCOPE_ROOT_RE = re.compile(r":topic:((?:ctx:)?[^:]+)$")
 _THREAD_SCOPE_ID_RE = re.compile(r":thread:([^:]+)$")
 
 
@@ -3752,6 +3789,41 @@ async def _register_and_resolve_inbound_once(
                     )
                     existing = dict(await cur.fetchone())
                     existing_payload = existing.get("raw_payload")
+
+                    # Phase 2 Batch 4: Discord context-menu (`ctx:`) replay reconciliation:
+                    # (1) backfill an already-admitted run from `conversation_responses` by
+                    # `request_key`, then (2) expire rows still in initial `pending` after 30m.
+                    if cleaned_platform == "discord" and cleaned_msg_id.startswith(
+                        CONTEXT_MENU_MESSAGE_ID_PREFIX
+                    ):
+                        ctx_expired = False
+                        if existing.get("status") == "pending" and not existing.get("run_id"):
+                            existing, ctx_expired = await _reconcile_ctx_inbound_replay_in_tx(
+                                cur, existing
+                            )
+                        else:
+                            # Expired by startup recovery before this replay read it:
+                            # answer as the reconcile path does.
+                            prior_payload = existing.get("raw_payload")
+                            ctx_expired = (
+                                existing.get("status") == "failed"
+                                and isinstance(prior_payload, dict)
+                                and prior_payload.get("deny_reason") == "context_menu_dispatch_expired"
+                            )
+                        existing_payload = existing.get("raw_payload")
+                        if ctx_expired:
+                            ctx_gen_val = existing.get("session_generation")
+                            if ctx_gen_val is not None:
+                                ctx_gen_val = int(ctx_gen_val)
+                            return _serialize_inbound_row(
+                                existing,
+                                existing_status="failed",
+                                linked=bool(existing.get("dalton_user_id")),
+                                allowed=False,
+                                deny_reason="context_menu_dispatch_expired",
+                                generation=ctx_gen_val,
+                            )
+
                     if existing.get("status") == "pending" and (
                         is_invalid_inbound
                         or _payload_marks_invalid_inbound(existing_payload)
@@ -11671,7 +11743,7 @@ async def authorize_and_claim_delivery(
                     ("deliverables:", "deliverables-links:")
                 )
                 is_non_body_key = is_deliverables_key or cleaned_key.startswith(
-                    "notice:model_fallback:"
+                    ("notice:model_fallback:", "notice:ucash_daily:")
                 )
                 effective_has_non_empty_text = (
                     False if is_non_body_key else bool(has_non_empty_text)
@@ -12504,40 +12576,27 @@ async def authorize_and_claim_delivery(
                         (resolved_user_id,),
                     )
                     us_row = await cur.fetchone()
+                    apps_cfg = (us_row.get("apps") or {}) if us_row else None
+                    proactive_ok, proactive_err = is_proactive_target_allowed_in_settings(
+                        apps_cfg,
+                        resolved_platform,
+                        resolved_target_address,
+                    )
+                    if not proactive_ok:
+                        return {
+                            "claim_status": "denied",
+                            "status": "failed",
+                            "code": "not_allowed",
+                            "message": proactive_err or "Proactive agent messages are not allowed.",
+                        }
                     app_cfg = (
-                        (us_row.get("apps") or {}).get(resolved_platform)
-                        if us_row
+                        apps_cfg.get(resolved_platform)
+                        if apps_cfg is not None
                         else default_app_settings(resolved_platform)
                     )
-                    if not isinstance(app_cfg, dict):
-                        return {
-                            "claim_status": "denied",
-                            "status": "failed",
-                            "code": "not_allowed",
-                            "message": "Channel settings not configured for this platform.",
-                        }
-                    agent_msgs = app_cfg.get("agent_messages") or {}
-                    if not bool(agent_msgs.get("enabled")):
-                        return {
-                            "claim_status": "denied",
-                            "status": "failed",
-                            "code": "not_allowed",
-                            "message": "Proactive agent messages are disabled for this platform.",
-                        }
-                    allowed_list = list(agent_msgs.get("allowed") or [])
                     group_check_addr = _normalize_topic_chat_address(
                         resolved_platform, resolved_target_address
                     )
-                    if (
-                        resolved_target_address not in allowed_list
-                        and group_check_addr not in allowed_list
-                    ):
-                        return {
-                            "claim_status": "denied",
-                            "status": "failed",
-                            "code": "not_allowed",
-                            "message": f"Target {resolved_target_address!r} is not in agent_messages.allowed.",
-                        }
 
                     if not is_dm:
                         chats_cfg = app_cfg.get("chats") or {}
@@ -18253,6 +18312,9 @@ async def _recover_channel_state_once(
                         (enabled_platforms,),
                     )
 
+                if "discord" in enabled_platforms:
+                    await _reconcile_context_menu_inbound_on_startup_in_tx(cur)
+
                 # 7a-2: Lock active thread_watches (SKIP LOCKED, verifying Weixin 3a lock set)
                 if weixin_on:
                     if locked_aids:
@@ -18556,6 +18618,9 @@ async def _recover_channel_state_once(
                 ) = await _fetch_recovery_interrupt_and_bt2_work_in_tx(
                     cur, enabled_platforms=enabled_platforms
                 )
+
+                if "discord" in enabled_platforms:
+                    await _cleanup_expired_context_menu_drafts_in_tx(cur)
 
                 from src.dalton.settings import (
                     is_failure_notice_enabled,
@@ -19035,6 +19100,8 @@ async def _resolve_verified_automation_run_id(
 async def _load_finishing_automation_runs_in_tx(
     cur: Any,
     owned_conn: Any,
+    *,
+    settled_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Load and enrich all `dalton_channel_automation_runs` rows currently in `status = 'finishing'`."""
     from src.dalton.settings import (
@@ -19049,8 +19116,10 @@ async def _load_finishing_automation_runs_in_tx(
         """
         SELECT * FROM dalton_channel_automation_runs
         WHERE status = 'finishing'
+          AND (NOT %s OR updated_at < NOW() - INTERVAL '2 minutes')
         ORDER BY created_at ASC
-        """
+        """,
+        (settled_only,),
     )
     automation_runs = [dict(r) for r in await cur.fetchall()]
     for auto_row in automation_runs:
@@ -19142,7 +19211,7 @@ async def list_finishing_automation_runs(
                         required=require_gateway_epoch,
                     )
                 automation_runs = await _load_finishing_automation_runs_in_tx(
-                    cur, owned_conn
+                    cur, owned_conn, settled_only=True
                 )
                 return {
                     "automation_runs": _json_safe_rows(automation_runs),
@@ -19677,4 +19746,969 @@ async def get_channel_delivery_status(
         return None
     status = str(row.get("status") or "").strip().lower()
     return status or None
+
+
+# ---------------------------------------------------------------------------
+# Channel Phase 2 Batch 4: Discord Message Context Menu Drafts & ctx: Recovery
+# ---------------------------------------------------------------------------
+
+
+class _ContextMenuConsumeAborted(Exception):
+    """Internal rollback signal so failed draft consumption leaves zero inbound writes."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        super().__init__(str(result.get("deny_reason") or "context_menu_consume_aborted"))
+        self.result = result
+
+
+async def _reconcile_ctx_inbound_replay_in_tx(
+    cur: Any,
+    existing: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Reconcile a pending Discord ``ctx:`` inbound row during I-1 replay.
+
+    1) Look up ``conversation_responses`` by ``request_key`` first; if a run was
+       already created before crash, backfill ``(thread_id, run_id, status='accepted')``.
+    2) Otherwise, if the row is still in initial ``pending`` after 30 minutes,
+       mark ``status = 'failed', fallback_pending = FALSE``.
+
+    Returns ``(updated_row, expired_to_failed)``.
+    """
+    msg_id = str(existing.get("message_id") or "")
+    # The caller read the row without a row lock; startup recovery may have moved
+    # it since (failed or accepted). Lock and re-read it so the answer is current.
+    await cur.execute(
+        """
+        SELECT *
+        FROM dalton_channel_inbound_events
+        WHERE platform = %s AND message_id = %s
+        FOR UPDATE
+        """,
+        ("discord", msg_id),
+    )
+    current = await cur.fetchone()
+    if current is not None:
+        existing = dict(current)
+        if existing.get("status") != "pending" or existing.get("run_id") is not None:
+            return existing, existing.get("status") == "failed"
+    req_key = existing.get("request_key")
+    if req_key:
+        await cur.execute(
+            """
+            SELECT conversation_thread_id, conversation_response_id, status
+            FROM conversation_responses
+            WHERE request_key = %s
+            LIMIT 1
+            """,
+            (req_key,),
+        )
+        cr_row = await cur.fetchone()
+        if (
+            cr_row
+            and cr_row.get("conversation_thread_id") is not None
+            and cr_row.get("conversation_response_id") is not None
+        ):
+            await cur.execute(
+                """
+                UPDATE dalton_channel_inbound_events
+                SET status = 'accepted',
+                    thread_id = %s,
+                    run_id = %s,
+                    updated_at = NOW()
+                WHERE platform = 'discord'
+                  AND message_id = %s
+                  AND status = 'pending'
+                  AND run_id IS NULL
+                RETURNING *
+                """,
+                (
+                    cr_row["conversation_thread_id"],
+                    str(cr_row["conversation_response_id"]),
+                    msg_id,
+                ),
+            )
+            backfilled = await cur.fetchone()
+            if backfilled:
+                return dict(backfilled), False
+
+    await cur.execute(
+        """
+        UPDATE dalton_channel_inbound_events ie
+        SET status = 'failed',
+            fallback_pending = FALSE,
+            raw_payload = COALESCE(ie.raw_payload, '{}'::jsonb) || %s::jsonb,
+            updated_at = NOW()
+        WHERE ie.platform = 'discord'
+          AND ie.message_id = %s
+          AND ie.status = 'pending'
+          AND ie.run_id IS NULL
+          AND ie.created_at <= NOW() - INTERVAL '30 minutes'
+          AND NOT EXISTS (
+              SELECT 1
+              FROM conversation_responses cr
+              WHERE ie.request_key IS NOT NULL
+                AND cr.request_key = ie.request_key
+          )
+        RETURNING *
+        """,
+        (
+            Jsonb({"deny_reason": "context_menu_dispatch_expired"}),
+            msg_id,
+        ),
+    )
+    expired = await cur.fetchone()
+    if expired:
+        return dict(expired), True
+    return existing, False
+
+
+async def _reconcile_context_menu_inbound_on_startup_in_tx(cur: Any) -> None:
+    """Backfill admitted runs and expire 30m-stale pending Discord ``ctx:`` rows in 7a-1 (SKIP LOCKED)."""
+    await cur.execute(
+        """
+        WITH locked AS (
+            SELECT ie.platform, ie.message_id
+            FROM dalton_channel_inbound_events ie
+            WHERE ie.platform = 'discord'
+              AND ie.message_id LIKE 'ctx:%%'
+              AND ie.status = 'pending'
+              AND ie.run_id IS NULL
+              AND ie.request_key IS NOT NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM conversation_responses cr
+                  WHERE cr.request_key = ie.request_key
+              )
+            ORDER BY ie.platform ASC, ie.message_id ASC
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE dalton_channel_inbound_events ie
+        SET status = 'accepted',
+            thread_id = cr.conversation_thread_id,
+            run_id = cr.conversation_response_id::text,
+            updated_at = NOW()
+        FROM locked l, conversation_responses cr
+        WHERE ie.platform = l.platform
+          AND ie.message_id = l.message_id
+          AND ie.status = 'pending'
+          AND ie.run_id IS NULL
+          AND ie.request_key IS NOT NULL
+          AND cr.request_key = ie.request_key
+        """
+    )
+    await cur.execute(
+        """
+        WITH locked AS (
+            SELECT ie.platform, ie.message_id
+            FROM dalton_channel_inbound_events ie
+            WHERE ie.platform = 'discord'
+              AND ie.message_id LIKE 'ctx:%%'
+              AND ie.status = 'pending'
+              AND ie.run_id IS NULL
+              AND ie.created_at <= NOW() - INTERVAL '30 minutes'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM conversation_responses cr
+                  WHERE ie.request_key IS NOT NULL
+                    AND cr.request_key = ie.request_key
+              )
+            ORDER BY ie.platform ASC, ie.message_id ASC
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE dalton_channel_inbound_events ie
+        SET status = 'failed',
+            fallback_pending = FALSE,
+            raw_payload = COALESCE(ie.raw_payload, '{}'::jsonb) || %s::jsonb,
+            updated_at = NOW()
+        FROM locked l
+        WHERE ie.platform = l.platform
+          AND ie.message_id = l.message_id
+          AND ie.status = 'pending'
+          AND ie.run_id IS NULL
+          AND NOT EXISTS (
+              SELECT 1
+              FROM conversation_responses cr
+              WHERE ie.request_key IS NOT NULL
+                AND cr.request_key = ie.request_key
+          )
+        """,
+        (Jsonb({"deny_reason": "context_menu_dispatch_expired"}),),
+    )
+
+
+async def _cleanup_expired_context_menu_drafts_in_tx(cur: Any) -> int:
+    """Delete a bounded batch of expired unconsumed context-menu drafts without blocking consume."""
+    await cur.execute(
+        """
+        DELETE FROM dalton_channel_context_menu_drafts
+        WHERE draft_nonce_hash IN (
+            SELECT draft_nonce_hash
+            FROM dalton_channel_context_menu_drafts
+            WHERE consumed_at IS NULL
+              AND expires_at < NOW()
+            ORDER BY expires_at ASC
+            LIMIT 200
+            FOR UPDATE SKIP LOCKED
+        )
+        """
+    )
+    return int(cur.rowcount or 0)
+
+
+def _resolve_discord_public_parent_for_context_menu(
+    *,
+    source_chat_type: str,
+    source_guild_id: str | None,
+    source_channel_id: str,
+    source_channel_type: int | None,
+    source_parent_channel_id: str | None,
+    source_parent_channel_type: int | None,
+) -> tuple[str | None, str | None]:
+    """Return ``(dest_channel_id, public_parent_chat_address)`` if eligible for public thread.
+
+    Public thread creation is allowed ONLY in regular ``GuildText`` (type 0) channels
+    or ``PublicThread`` (type 11) threads whose parent channel is ``GuildText`` (type 0).
+    Announcement channels (5), announcement threads (10), private threads (12),
+    forums (15), media channels (16), and DMs always return ``(None, None)``.
+    """
+    if source_chat_type != "group" or not source_guild_id:
+        return None, None
+    if source_channel_type == DISCORD_CHANNEL_TYPE_GUILD_TEXT:
+        dest_ch = source_channel_id
+        return dest_ch, f"discord:{source_guild_id}/{dest_ch}"
+    if (
+        source_channel_type == DISCORD_CHANNEL_TYPE_PUBLIC_THREAD
+        and source_parent_channel_id
+        and source_parent_channel_id != source_channel_id
+        and source_parent_channel_type == DISCORD_CHANNEL_TYPE_GUILD_TEXT
+    ):
+        dest_ch = source_parent_channel_id
+        return dest_ch, f"discord:{source_guild_id}/{dest_ch}"
+    return None, None
+
+
+async def prepare_discord_context_menu_draft(
+    *,
+    clicker_platform_user_id: str,
+    source_chat_type: str,
+    source_chat_address: str,
+    source_guild_id: str | None = None,
+    source_channel_id: str,
+    source_channel_type: int | None = None,
+    source_parent_channel_id: str | None = None,
+    source_parent_channel_type: int | None = None,
+    target_message_id: str,
+    gateway_epoch: int | None = None,
+    require_gateway_epoch: bool = False,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """Register a 15-minute single-use Modal draft token for Discord message context menu."""
+    from src.dalton.settings import get_brand_name, is_channel_context_menu_enabled
+
+    require_channel_platform_capability("discord")
+    brand_name = get_brand_name()
+    if not is_channel_context_menu_enabled():
+        return {
+            "ok": False,
+            "allowed": False,
+            "deny_reason": "context_menu_disabled",
+            "brand_name": brand_name,
+        }
+
+    cleaned_puid = str(clicker_platform_user_id or "").strip()
+    cleaned_chat_type = str(source_chat_type or "").strip().lower()
+    cleaned_channel_id = str(source_channel_id or "").strip()
+    cleaned_target_msg_id = str(target_message_id or "").strip()
+    cleaned_guild_id = str(source_guild_id or "").strip() or None
+    cleaned_parent_id = str(source_parent_channel_id or "").strip() or None
+
+    if (
+        not cleaned_puid
+        or cleaned_chat_type not in ("dm", "group")
+        or not cleaned_channel_id
+        or not cleaned_target_msg_id
+        or (cleaned_chat_type == "group" and not cleaned_guild_id)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "invalid_context_menu_request",
+                "message": "Invalid Discord context-menu prepare request parameters.",
+            },
+        )
+
+    if cleaned_chat_type == "dm":
+        cleaned_source_addr = "discord:@me"
+    else:
+        raw_addr = str(source_chat_address or "").strip()
+        fallback_channel_id = (
+            cleaned_parent_id
+            if source_channel_type == DISCORD_CHANNEL_TYPE_PUBLIC_THREAD
+            and cleaned_parent_id
+            else cleaned_channel_id
+        )
+        cleaned_source_addr = (
+            _normalize_topic_chat_address("discord", raw_addr)
+            if raw_addr
+            else f"discord:{cleaned_guild_id}/{fallback_channel_id}"
+        )
+
+    async def _once(attempt_conn: Any) -> dict[str, Any]:
+        async with get_db_connection(attempt_conn) as owned_conn:
+            async with owned_conn.transaction():
+                async with owned_conn.cursor(row_factory=dict_row) as cur:
+                    await wx_db.verify_gateway_epoch_in_tx(
+                        cur,
+                        gateway_epoch,
+                        required=require_gateway_epoch,
+                        platform="discord",
+                    )
+                    await cur.execute(
+                        """
+                        SELECT user_id
+                        FROM dalton_channel_identities
+                        WHERE platform = 'discord' AND platform_user_id = %s
+                        """,
+                        (cleaned_puid,),
+                    )
+                    identity = await cur.fetchone()
+                    if not identity or not identity.get("user_id"):
+                        return {
+                            "ok": False,
+                            "linked": False,
+                            "allowed": False,
+                            "deny_reason": "not_linked",
+                            "brand_name": brand_name,
+                        }
+
+                    dalton_user_id = str(identity["user_id"])
+                    reject_company_system_auth(dalton_user_id)
+                    user_tier = await get_user_tier(dalton_user_id, conn=owned_conn)
+
+                    if cleaned_chat_type == "group" and user_tier == "external":
+                        return {
+                            "ok": False,
+                            "linked": True,
+                            "allowed": False,
+                            "deny_reason": "external_member_group_forbidden",
+                            "user_tier": user_tier,
+                            "brand_name": brand_name,
+                        }
+
+                    allow_public_thread = False
+                    _, public_parent_addr = _resolve_discord_public_parent_for_context_menu(
+                        source_chat_type=cleaned_chat_type,
+                        source_guild_id=cleaned_guild_id,
+                        source_channel_id=cleaned_channel_id,
+                        source_channel_type=source_channel_type,
+                        source_parent_channel_id=cleaned_parent_id,
+                        source_parent_channel_type=source_parent_channel_type,
+                    )
+                    if public_parent_addr:
+                        group_ok, _, _ = await _verify_group_target_deliverable(
+                            cur,
+                            user_id=dalton_user_id,
+                            user_tier=user_tier,
+                            platform="discord",
+                            chat_address=public_parent_addr,
+                            conn=owned_conn,
+                        )
+                        allow_public_thread = bool(group_ok)
+                        if allow_public_thread:
+                            cleaned_addr_for_row = public_parent_addr
+                        else:
+                            cleaned_addr_for_row = cleaned_source_addr
+                    else:
+                        cleaned_addr_for_row = cleaned_source_addr
+
+                    draft_nonce = secrets.token_hex(16)
+                    draft_nonce_hash = hashlib.sha256(
+                        draft_nonce.encode("utf-8")
+                    ).hexdigest()
+
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_channel_context_menu_drafts (
+                            draft_nonce_hash,
+                            platform,
+                            dalton_user_id,
+                            clicker_platform_user_id,
+                            source_chat_type,
+                            source_chat_address,
+                            source_guild_id,
+                            source_channel_id,
+                            source_channel_type,
+                            source_parent_channel_id,
+                            target_message_id,
+                            allow_public_thread,
+                            expires_at
+                        )
+                        VALUES (
+                            %s, 'discord', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            NOW() + INTERVAL '15 minutes'
+                        )
+                        RETURNING expires_at
+                        """,
+                        (
+                            draft_nonce_hash,
+                            dalton_user_id,
+                            cleaned_puid,
+                            cleaned_chat_type,
+                            cleaned_addr_for_row,
+                            cleaned_guild_id,
+                            cleaned_channel_id,
+                            source_channel_type,
+                            cleaned_parent_id,
+                            cleaned_target_msg_id,
+                            allow_public_thread,
+                        ),
+                    )
+                    inserted = await cur.fetchone()
+                    expires_at = inserted.get("expires_at") if inserted else None
+                    return {
+                        "ok": True,
+                        "linked": True,
+                        "allowed": True,
+                        "dalton_user_id": dalton_user_id,
+                        "user_tier": user_tier,
+                        "draft_nonce": draft_nonce,
+                        "allow_public_thread": allow_public_thread,
+                        "brand_name": brand_name,
+                        "expires_at": (
+                            expires_at.isoformat()
+                            if expires_at is not None and hasattr(expires_at, "isoformat")
+                            else None
+                        ),
+                    }
+
+    return await _run_tx_with_retry(
+        "prepare_discord_context_menu_draft",
+        conn,
+        _once,
+    )
+
+
+async def consume_discord_context_menu_draft(
+    *,
+    draft_nonce: str,
+    clicker_platform_user_id: str,
+    delivery_mode: str = "dm",
+    question: str | None = None,
+    gateway_epoch: int | None = None,
+    require_gateway_epoch: bool = False,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """Atomically consume a Discord context-menu draft and insert a locked ``ctx:`` inbound row.
+
+    Follows the same ascending lock order as I-1:
+    ``0b gateway_lease FOR SHARE`` -> ``dalton_inbound advisory lock`` -> ``[2 group advisory lock]``
+    -> ``6 identities FOR SHARE / session_generations FOR UPDATE`` -> ``7a inbound_events``
+    -> ``context_menu_drafts FOR UPDATE``.
+    """
+    from src.dalton.settings import get_brand_name, is_channel_context_menu_enabled
+
+    require_channel_platform_capability("discord")
+    brand_name = get_brand_name()
+    if not is_channel_context_menu_enabled():
+        return {
+            "ok": False,
+            "allowed": False,
+            "deny_reason": "context_menu_disabled",
+            "brand_name": brand_name,
+        }
+
+    cleaned_nonce = str(draft_nonce or "").strip()
+    cleaned_puid = str(clicker_platform_user_id or "").strip()
+    cleaned_mode = str(delivery_mode or "dm").strip().lower()
+    cleaned_question = str(question or "").strip()[:CONTEXT_MENU_MAX_QUESTION_CHARS]
+
+    if not cleaned_nonce or not cleaned_puid or cleaned_mode not in ("dm", "public_thread"):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "invalid_context_menu_consume_request",
+                "message": "Invalid Discord context-menu consume request parameters.",
+            },
+        )
+
+    draft_nonce_hash = hashlib.sha256(cleaned_nonce.encode("utf-8")).hexdigest()
+    inbound_message_id = f"{CONTEXT_MENU_MESSAGE_ID_PREFIX}{draft_nonce_hash[:32]}"
+    request_key = str(
+        uuid5(DALTON_CHANNEL_NAMESPACE, f"discord:{inbound_message_id}")
+    )
+
+    async def _once(attempt_conn: Any) -> dict[str, Any]:
+        # Pre-read draft outside the write transaction to know whether a Level 2
+        # group advisory lock is required (strict ascending Lock Order ②).
+        async with get_db_connection(attempt_conn) as owned_conn:
+            async with owned_conn.cursor(row_factory=dict_row) as preview_cur:
+                await preview_cur.execute(
+                    """
+                    SELECT *
+                    FROM dalton_channel_context_menu_drafts
+                    WHERE draft_nonce_hash = %s
+                    """,
+                    (draft_nonce_hash,),
+                )
+                preview_row = await preview_cur.fetchone()
+            if not preview_row:
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "deny_reason": "draft_not_found",
+                    "brand_name": brand_name,
+                }
+            preview_draft = dict(preview_row)
+            preview_guild_id = str(preview_draft.get("source_guild_id") or "").strip() or None
+            preview_parent_id = (
+                str(preview_draft.get("source_parent_channel_id") or "").strip() or None
+            )
+            preview_channel_id = str(preview_draft.get("source_channel_id") or "").strip()
+            preview_channel_type = preview_draft.get("source_channel_type")
+            if preview_channel_type == DISCORD_CHANNEL_TYPE_GUILD_TEXT:
+                preview_dest_channel_id = preview_channel_id
+            elif preview_channel_type == DISCORD_CHANNEL_TYPE_PUBLIC_THREAD:
+                preview_dest_channel_id = preview_parent_id
+            else:
+                preview_dest_channel_id = None
+            preview_dest_addr = (
+                f"discord:{preview_guild_id}/{preview_dest_channel_id}"
+                if cleaned_mode == "public_thread"
+                and preview_guild_id
+                and preview_dest_channel_id
+                else None
+            )
+
+            try:
+                async with owned_conn.transaction():
+                    async with owned_conn.cursor(row_factory=dict_row) as cur:
+                        # Level 0b: gateway lease epoch fence (FOR SHARE) -> per-message inbound advisory lock (matches I-1)
+                        await wx_db.verify_gateway_epoch_in_tx(
+                            cur,
+                            gateway_epoch,
+                            required=require_gateway_epoch,
+                            platform="discord",
+                        )
+                        await cur.execute(
+                            "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                            (f"dalton_inbound:discord:{inbound_message_id}",),
+                        )
+                        if not is_channel_context_menu_enabled():
+                            raise _ContextMenuConsumeAborted(
+                                {
+                                    "ok": False,
+                                    "allowed": False,
+                                    "deny_reason": "context_menu_disabled",
+                                    "brand_name": brand_name,
+                                }
+                            )
+
+                        # Level 2: group advisory lock when targeting public thread
+                        if cleaned_mode == "public_thread" and preview_dest_addr:
+                            await _acquire_group_chat_lock(
+                                cur, "discord", preview_dest_addr
+                            )
+
+                        # Level 6: lock identity row FOR SHARE before session_generations to fence concurrent unbind
+                        await cur.execute(
+                            """
+                            SELECT user_id
+                            FROM dalton_channel_identities
+                            WHERE platform = 'discord' AND platform_user_id = %s
+                            FOR SHARE
+                            """,
+                            (cleaned_puid,),
+                        )
+                        identity = await cur.fetchone()
+                        if not identity or not identity.get("user_id"):
+                            raise _ContextMenuConsumeAborted(
+                                {
+                                    "ok": False,
+                                    "linked": False,
+                                    "allowed": False,
+                                    "deny_reason": "not_linked",
+                                    "brand_name": brand_name,
+                                }
+                            )
+
+                        dalton_user_id = str(identity["user_id"])
+                        reject_company_system_auth(dalton_user_id)
+                        user_tier = await get_user_tier(dalton_user_id, conn=owned_conn)
+
+                        if (
+                            str(preview_draft.get("source_chat_type") or "").lower()
+                            == "group"
+                            and user_tier == "external"
+                        ):
+                            raise _ContextMenuConsumeAborted(
+                                {
+                                    "ok": False,
+                                    "linked": True,
+                                    "allowed": False,
+                                    "deny_reason": "external_member_group_forbidden",
+                                    "user_tier": user_tier,
+                                    "brand_name": brand_name,
+                                }
+                            )
+
+                        if cleaned_mode == "public_thread":
+                            if (
+                                not bool(preview_draft.get("allow_public_thread"))
+                                or user_tier == "external"
+                                or not preview_dest_addr
+                            ):
+                                raise _ContextMenuConsumeAborted(
+                                    {
+                                        "ok": False,
+                                        "linked": True,
+                                        "allowed": False,
+                                        "deny_reason": "public_thread_not_allowed",
+                                        "user_tier": user_tier,
+                                        "brand_name": brand_name,
+                                    }
+                                )
+                            group_ok, _, _ = await _verify_group_target_deliverable(
+                                cur,
+                                user_id=dalton_user_id,
+                                user_tier=user_tier,
+                                platform="discord",
+                                chat_address=preview_dest_addr,
+                                conn=owned_conn,
+                            )
+                            if not group_ok:
+                                raise _ContextMenuConsumeAborted(
+                                    {
+                                        "ok": False,
+                                        "linked": True,
+                                        "allowed": False,
+                                        "deny_reason": "public_thread_not_allowed",
+                                        "user_tier": user_tier,
+                                        "brand_name": brand_name,
+                                    }
+                                )
+                            target_chat_type = "group"
+                            target_chat_address = preview_dest_addr
+                            target_scope_key = (
+                                f"chat:{preview_guild_id}/{preview_dest_channel_id}"
+                                f":topic:{inbound_message_id}"
+                            )
+                        else:
+                            target_chat_type = "dm"
+                            target_chat_address = "discord:@me"
+                            target_scope_key = f"dm:{cleaned_puid}"
+
+                        gen_row, inserted_new, db_now = (
+                            await _lock_or_create_session_row(
+                                cur,
+                                platform="discord",
+                                scope_key=target_scope_key,
+                                dalton_user_id=dalton_user_id,
+                            )
+                        )
+                        generation = int(gen_row["generation"])
+                        override_ws_id = (
+                            str(gen_row["override_workspace_id"])
+                            if gen_row.get("override_workspace_id")
+                            else None
+                        )
+                        pending_interrupt = gen_row.get("pending_interrupt")
+                        selection_init_at = gen_row.get("selection_initialized_at")
+                        last_activity_at = gen_row.get("last_conversation_activity_at")
+
+                        if selection_init_at is None:
+                            if not inserted_new and (
+                                override_ws_id is not None
+                                or target_chat_type == "group"
+                            ):
+                                generation += 1
+                                pending_interrupt = None
+                            override_ws_id = None
+                        elif _is_session_expired(last_activity_at, db_now):
+                            if override_ws_id is not None:
+                                override_ws_id = None
+                                generation += 1
+                                pending_interrupt = None
+
+                        home_ws_id = get_home_workspace_id(dalton_user_id)
+                        target_ws_id: str | None = None
+                        workspace_status: str | None = None
+                        workspace_owner_id: str = dalton_user_id
+
+                        if override_ws_id:
+                            ok_ws, _, ws_row = await _verify_workspace_write_permission(
+                                cur, override_ws_id, dalton_user_id, conn=owned_conn
+                            )
+                            if ok_ws and ws_row is not None:
+                                target_ws_id = str(ws_row["workspace_id"])
+                                workspace_status = ws_row.get("status")
+                                workspace_owner_id = str(
+                                    ws_row.get("user_id") or dalton_user_id
+                                )
+                            else:
+                                # Lost write access on current workspace -> fallback to Home
+                                override_ws_id = None
+                                generation += 1
+                                pending_interrupt = None
+
+                        if target_ws_id is None:
+                            target_ws_id = home_ws_id
+                            home_row = await _fetch_workspace_row(cur, home_ws_id)
+                            workspace_status = (
+                                home_row.get("status") if home_row else None
+                            )
+                            workspace_owner_id = (
+                                str(home_row["user_id"])
+                                if home_row
+                                else dalton_user_id
+                            )
+
+                        await cur.execute(
+                            """
+                            UPDATE dalton_channel_session_generations
+                            SET generation = %s,
+                                override_workspace_id = %s,
+                                pending_interrupt = %s,
+                                selection_initialized_at = COALESCE(selection_initialized_at, %s),
+                                last_conversation_activity_at = %s,
+                                updated_at = %s
+                            WHERE platform = 'discord'
+                              AND scope_key = %s
+                              AND dalton_user_id = %s
+                            """,
+                            (
+                                generation,
+                                override_ws_id,
+                                Jsonb(pending_interrupt)
+                                if pending_interrupt is not None
+                                else None,
+                                db_now,
+                                db_now,
+                                db_now,
+                                target_scope_key,
+                                dalton_user_id,
+                            ),
+                        )
+
+                        external_thread_id = format_external_thread_id(
+                            "discord",
+                            target_scope_key,
+                            dalton_user_id,
+                            generation,
+                            target_chat_type,
+                        )
+                        raw_payload_dict: dict[str, Any] = {
+                            "kind": CONTEXT_MENU_RAW_KIND,
+                            "platform_user_id": cleaned_puid,
+                            "generation": generation,
+                            "delivery_mode": cleaned_mode,
+                            "source_chat_type": preview_draft["source_chat_type"],
+                            "source_chat_address": preview_draft["source_chat_address"],
+                            "source_guild_id": preview_draft.get("source_guild_id"),
+                            "source_channel_id": preview_draft["source_channel_id"],
+                            "source_channel_type": preview_draft.get(
+                                "source_channel_type"
+                            ),
+                            "source_parent_channel_id": preview_draft.get(
+                                "source_parent_channel_id"
+                            ),
+                            "dest_channel_id": (
+                                preview_dest_channel_id
+                                if cleaned_mode == "public_thread"
+                                else None
+                            ),
+                            "target_message_id": preview_draft["target_message_id"],
+                            "question": cleaned_question,
+                        }
+
+                        # Level 7a: insert locked `ctx:` inbound row
+                        await cur.execute(
+                            """
+                            INSERT INTO dalton_channel_inbound_events (
+                                platform, message_id, request_key, dalton_user_id,
+                                chat_type, chat_address, thread_scope_key,
+                                workspace_id, external_thread_id, session_generation,
+                                status, fallback_pending, raw_payload, event_kind
+                            )
+                            VALUES (
+                                'discord', %s, %s, %s,
+                                %s, %s, %s,
+                                %s, %s, %s,
+                                'pending', FALSE, %s, 'message'
+                            )
+                            ON CONFLICT (platform, message_id) DO NOTHING
+                            RETURNING *
+                            """,
+                            (
+                                inbound_message_id,
+                                request_key,
+                                dalton_user_id,
+                                target_chat_type,
+                                target_chat_address,
+                                target_scope_key,
+                                target_ws_id,
+                                external_thread_id,
+                                generation,
+                                Jsonb(raw_payload_dict),
+                            ),
+                        )
+                        inserted_inbound = await cur.fetchone()
+                        if not inserted_inbound:
+                            raise _ContextMenuConsumeAborted(
+                                {
+                                    "ok": False,
+                                    "linked": True,
+                                    "allowed": False,
+                                    "deny_reason": "draft_already_consumed",
+                                    "brand_name": brand_name,
+                                }
+                            )
+
+                        # Lock and atomically consume the draft row (strict Lock Order ②)
+                        await cur.execute(
+                            """
+                            SELECT *
+                            FROM dalton_channel_context_menu_drafts
+                            WHERE draft_nonce_hash = %s
+                            FOR UPDATE
+                            """,
+                            (draft_nonce_hash,),
+                        )
+                        locked_draft_row = await cur.fetchone()
+                        if not locked_draft_row:
+                            raise _ContextMenuConsumeAborted(
+                                {
+                                    "ok": False,
+                                    "allowed": False,
+                                    "deny_reason": "draft_not_found",
+                                    "brand_name": brand_name,
+                                }
+                            )
+                        locked_draft = dict(locked_draft_row)
+                        if (
+                            str(locked_draft.get("clicker_platform_user_id") or "")
+                            != cleaned_puid
+                            or str(locked_draft.get("dalton_user_id") or "")
+                            != dalton_user_id
+                        ):
+                            raise _ContextMenuConsumeAborted(
+                                {
+                                    "ok": False,
+                                    "linked": True,
+                                    "allowed": False,
+                                    "deny_reason": "clicker_mismatch",
+                                    "brand_name": brand_name,
+                                }
+                            )
+                        if locked_draft.get("consumed_at") is not None:
+                            raise _ContextMenuConsumeAborted(
+                                {
+                                    "ok": False,
+                                    "linked": True,
+                                    "allowed": False,
+                                    "deny_reason": "draft_already_consumed",
+                                    "brand_name": brand_name,
+                                }
+                            )
+                        draft_expires_at = locked_draft.get("expires_at")
+                        if draft_expires_at is not None and draft_expires_at <= db_now:
+                            raise _ContextMenuConsumeAborted(
+                                {
+                                    "ok": False,
+                                    "linked": True,
+                                    "allowed": False,
+                                    "deny_reason": "draft_expired",
+                                    "brand_name": brand_name,
+                                }
+                            )
+                        if cleaned_mode == "public_thread" and not bool(
+                            locked_draft.get("allow_public_thread")
+                        ):
+                            raise _ContextMenuConsumeAborted(
+                                {
+                                    "ok": False,
+                                    "linked": True,
+                                    "allowed": False,
+                                    "deny_reason": "public_thread_not_allowed",
+                                    "brand_name": brand_name,
+                                }
+                            )
+
+                        # The lease was checked before waiting on the inbound lock; recheck it
+                        # so a wait that outlasted it cannot consume the draft.
+                        if gateway_epoch is not None or require_gateway_epoch:
+                            await wx_db.recheck_gateway_epoch_in_tx(
+                                cur,
+                                gateway_epoch,
+                                required=require_gateway_epoch,
+                            )
+                        await cur.execute(
+                            """
+                            UPDATE dalton_channel_context_menu_drafts
+                            SET consumed_at = clock_timestamp()
+                            WHERE draft_nonce_hash = %s
+                              AND consumed_at IS NULL
+                              AND expires_at > clock_timestamp()
+                            RETURNING consumed_at
+                            """,
+                            (draft_nonce_hash,),
+                        )
+                        consumed_row = await cur.fetchone()
+                        if not consumed_row:
+                            raise _ContextMenuConsumeAborted(
+                                {
+                                    "ok": False,
+                                    "linked": True,
+                                    "allowed": False,
+                                    "deny_reason": "draft_expired",
+                                    "brand_name": brand_name,
+                                }
+                            )
+
+                        return {
+                            "ok": True,
+                            "linked": True,
+                            "allowed": True,
+                            "dalton_user_id": dalton_user_id,
+                            "user_tier": user_tier,
+                            "inbound_message_id": inbound_message_id,
+                            "request_key": request_key,
+                            "workspace_id": target_ws_id,
+                            "workspace_status": workspace_status,
+                            "workspace_owner_id": workspace_owner_id,
+                            "home_workspace_id": home_ws_id,
+                            "generation": generation,
+                            "session_generation": generation,
+                            "chat_type": target_chat_type,
+                            "chat_address": target_chat_address,
+                            "thread_scope_key": target_scope_key,
+                            "external_thread_id": external_thread_id,
+                            "delivery_mode": cleaned_mode,
+                            "source_chat_type": locked_draft["source_chat_type"],
+                            "source_chat_address": locked_draft["source_chat_address"],
+                            "source_guild_id": locked_draft.get("source_guild_id"),
+                            "source_channel_id": locked_draft["source_channel_id"],
+                            "source_channel_type": locked_draft.get(
+                                "source_channel_type"
+                            ),
+                            "source_parent_channel_id": locked_draft.get(
+                                "source_parent_channel_id"
+                            ),
+                            "dest_channel_id": (
+                                preview_dest_channel_id
+                                if cleaned_mode == "public_thread"
+                                else None
+                            ),
+                            "target_message_id": locked_draft["target_message_id"],
+                            "question": cleaned_question,
+                            "brand_name": brand_name,
+                        }
+            except _ContextMenuConsumeAborted as abort:
+                return abort.result
+
+    return await _run_tx_with_retry(
+        "consume_discord_context_menu_draft",
+        conn,
+        _once,
+    )
+
 

@@ -21,7 +21,6 @@ from src.dalton.database.data_task_notifications import (
 )
 from src.dalton.deployment_credentials import resolve_feishu_app_credentials
 from src.dalton.deployment_credentials.snapshot import (
-    consume_last_feishu_vault_error,
     inspect_feishu_app_incomplete,
 )
 from src.dalton.services.channel_vault_credentials import (
@@ -113,32 +112,11 @@ async def internal_dedicated_feishu_vault_credentials_endpoint(
                 },
                 headers=_NO_STORE_HEADERS,
             )
-        vault_err = consume_last_feishu_vault_error()
-        if vault_err is not None:
-            return JSONResponse(
-                status_code=vault_err.status_code,
-                content={
-                    "code": vault_err.code,
-                    "message": vault_err.message,
-                    "missing": list(vault_err.missing),
-                },
-                headers=_NO_STORE_HEADERS,
-            )
-        if result.source == "vault_error":
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "code": "vault_unavailable",
-                    "message": "Dedicated Feishu Vault lookup failed.",
-                    "missing": [],
-                },
-                headers=_NO_STORE_HEADERS,
-            )
         return JSONResponse(
             status_code=503,
             content={
                 "code": "vault_credentials_missing",
-                "message": "Dedicated Feishu Vault credentials missing or empty.",
+                "message": "Dedicated Feishu credentials are not configured.",
                 "missing": list(DEDICATED_FEISHU_VAULT_KEYS),
             },
             headers=_NO_STORE_HEADERS,

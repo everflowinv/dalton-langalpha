@@ -238,7 +238,10 @@ async def dispatch_background_subagent(
                 resolve_subagent_quota_fallback,
             )
 
-            if not is_quota_fallback_eligible(quota_reason, quota_msg):
+            unattended_turn = bool((base_configurable or {}).get("dalton_unattended_turn"))
+            if not is_quota_fallback_eligible(
+                quota_reason, quota_msg, unattended_turn=unattended_turn
+            ):
                 raise SpawnError(quota_msg)
 
             model_name_for = getattr(mw, "model_name_for", None)
@@ -255,6 +258,8 @@ async def dispatch_background_subagent(
                 cooldown_reason=quota_reason,
                 user_id=user_id,
                 subscription_pool_only=eff_pool_only,
+                unattended_turn=unattended_turn,
+                run_id=run_id,
             )
             if fallback_tm is not None:
                 subagent_graph = graph_on(subagent_type, fallback_tm)

@@ -16,5 +16,12 @@
     "methodology",
     "equity-research",
     "onboarding"
-  ]
+  ],
+  "extensions": {
+    "ai.langalpha": {
+      "skills": {
+        "dalton-portfolio-diagnosis": { "needs_own_data": true }
+      }
+    }
+  }
 }

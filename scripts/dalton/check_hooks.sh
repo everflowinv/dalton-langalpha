@@ -638,6 +638,21 @@ ALLOWED_HOOKS=(
   "workflow-attach-files"
   "toolless-reviewer"
   "subagent-cross-family-reviewer"
+  # Backend drain mode (d066): Postgres-backed drain state read by AutomationScheduler
+  # (skip claiming new executions and parked dispatches while draining) and auto-clearing
+  # expired drain rows on FastAPI lifespan startup.
+  "backend-drain"
+  # Subagent actual model display: track last actually-executed model on subagent runs
+  # (including pre-dispatch and mid-run fallback), pass through ledger/SSE/workflow frames,
+  # and show consistent catalog display name badges on subagent result surfaces.
+  "subagent-actual-model"
+  # Lane 152: compile-only preflight line numbers and compact terminal workflow
+  # run summaries.
+  "workflow-script-preflight"
+  "workflow-run-summary"
+  # Lane 157: deterministic YAML nesting depth cap on the iterative event scan in
+  # user_skills/validate.py so deep frontmatter fails uniformly across recursion limits.
+  "frontmatter-depth"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

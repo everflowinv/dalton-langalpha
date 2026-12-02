@@ -25,6 +25,8 @@ import httpx2
 
 from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.catalog import (
+    DALTON_DISCORD_APPLICATION_ID_KEY,
+    DALTON_DISCORD_BOT_TOKEN_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
     FIRECRAWL_API_KEY,
@@ -40,8 +42,9 @@ from src.dalton.deployment_credentials.catalog import (
 from src.dalton.deployment_credentials.snapshot import (
     _validate_credential_value,
     marketplace_url_host,
-    query_feishu_vault_pair_strict,
     resolve_firecrawl_key_pool,
+    validate_discord_application_id_value,
+    validate_discord_bot_token_value,
 )
 from src.dalton.deployment_credentials.store import (
     _MAX_VALUE_LENGTH,
@@ -68,6 +71,9 @@ GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 FEISHU_TENANT_TOKEN_ENDPOINT = (
     "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
 )
+DISCORD_OAUTH_APPLICATION_ME_ENDPOINT = (
+    "https://discord.com/api/v10/oauth2/applications/@me"
+)
 GOOGLE_PROBE_INVALID_CODE = "dalton_probe_invalid_code"
 PROBE_TIMEOUT_SECONDS = 8.0
 PROBE_TOTAL_TIMEOUT_SECONDS = 10.0
@@ -86,6 +92,7 @@ ProbeTarget = Literal[
     "daytona",
     "e2b",
     "plugin_marketplace",
+    "discord_bot",
 ]
 ProbeVerdict = Literal[
     "valid",
@@ -166,24 +173,21 @@ async def _resolve_existing_group_values(
     *,
     expected_revision: int | None = None,
     require_revision_on_saved: bool = False,
-) -> tuple[dict[str, str], bool]:
-    """Resolve current effective values for ``target`` using §2.3 single-source precedence.
+) -> dict[str, str]:
+    """Resolve current effective values for ``target`` using ``env > saved > unset`` precedence.
 
-    Returns ``(values_dict, vault_error)``. Enforces ``expected_revision`` against a
-    single ``read_settings_snapshot()`` read when saved rows are consulted.
+    Enforces ``expected_revision`` against a single ``read_settings_snapshot()`` read
+    when saved rows are consulted.
     """
     keys = group_keys(target)
     lock_keys = group_lock_keys(target)
     at_start = setup_env._snapshot()
     if any(setup_env.set_outside_app(k) for k in lock_keys):
-        return (
-            {
-                k: str(at_start[k]).strip()
-                for k in keys
-                if isinstance(at_start.get(k), str) and at_start[k].strip()
-            },
-            False,
-        )
+        return {
+            k: str(at_start[k]).strip()
+            for k in keys
+            if isinstance(at_start.get(k), str) and at_start[k].strip()
+        }
 
     current_revision, saved_rows = await read_settings_snapshot()
     if expected_revision is not None and expected_revision != current_revision:
@@ -195,16 +199,9 @@ async def _resolve_existing_group_values(
             raise DeploymentSettingConflictError(
                 "revision_conflict", current_revision=current_revision
             )
-        return ({k: saved_rows[k] for k in keys if k in saved_rows}, False)
+        return {k: saved_rows[k] for k in keys if k in saved_rows}
 
-    if target == "feishu_app":
-        vault_pair, vault_error, _err = await query_feishu_vault_pair_strict()
-        if vault_error:
-            return {}, True
-        if vault_pair is not None:
-            return ({k: vault_pair[k] for k in keys if k in vault_pair}, False)
-
-    return {}, False
+    return {}
 
 
 def _validate_draft_values(
@@ -264,6 +261,30 @@ def _validate_draft_values(
                     detail_code=url_err or "invalid_marketplace_url",
                 )
             cleaned_draft[key] = validated_url
+            continue
+        if key == DALTON_DISCORD_BOT_TOKEN_KEY:
+            cleaned_tok, tok_invalid = validate_discord_bot_token_value(raw)
+            if tok_invalid or cleaned_tok is None:
+                return {}, set(), ProbeResult(
+                    ok=False,
+                    network_reachable=False,
+                    credentials_valid=None,
+                    verdict="format_invalid",
+                    detail_code="invalid_discord_bot_token",
+                )
+            cleaned_draft[key] = cleaned_tok
+            continue
+        if key == DALTON_DISCORD_APPLICATION_ID_KEY:
+            cleaned_app_id, app_id_invalid = validate_discord_application_id_value(stripped)
+            if app_id_invalid or cleaned_app_id is None:
+                return {}, set(), ProbeResult(
+                    ok=False,
+                    network_reachable=False,
+                    credentials_valid=None,
+                    verdict="format_invalid",
+                    detail_code="invalid_discord_application_id",
+                )
+            cleaned_draft[key] = cleaned_app_id
             continue
         cleaned, is_invalid = _validate_credential_value(stripped)
         if is_invalid or cleaned is None:
@@ -976,6 +997,209 @@ async def probe_plugin_marketplace(
     return result
 
 
+async def probe_discord_bot(
+    bot_token: str,
+    application_id: str | None = None,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> ProbeResult:
+    """Verify Discord bot token (and optional Application ID) via ``/oauth2/applications/@me`` (§3.2)."""
+    cleaned_tok, tok_invalid = validate_discord_bot_token_value(bot_token)
+    if tok_invalid or not cleaned_tok:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="invalid_discord_bot_token",
+        )
+    cleaned_app_id: str | None = None
+    if application_id is not None and application_id.strip():
+        cleaned_app_id, app_id_invalid = validate_discord_application_id_value(application_id)
+        if app_id_invalid or not cleaned_app_id:
+            return ProbeResult(
+                ok=False,
+                network_reachable=False,
+                credentials_valid=None,
+                verdict="format_invalid",
+                detail_code="invalid_discord_application_id",
+            )
+
+    headers = {
+        "Authorization": f"Bot {cleaned_tok}",
+        "Accept": "application/json",
+    }
+    try:
+        async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
+            if http_client is not None:
+                response = await http_client.get(
+                    DISCORD_OAUTH_APPLICATION_ME_ENDPOINT,
+                    headers=headers,
+                )
+            else:
+                async with create_probe_http_client() as owned_client:
+                    response = await owned_client.get(
+                        DISCORD_OAUTH_APPLICATION_ME_ENDPOINT,
+                        headers=headers,
+                    )
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        logger.info(
+            "Deployment credential probe failed target=discord_bot error=%s",
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_timeout",
+        )
+    except httpx.HTTPError as exc:
+        logger.info(
+            "Deployment credential probe failed target=discord_bot error=%s",
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_error",
+        )
+
+    status_code = response.status_code
+    if status_code == 429:
+        result = ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="rate_limited",
+            detail_code="rate_limited",
+        )
+    elif status_code in (401, 403):
+        result = ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code="discord_invalid_token",
+        )
+    elif status_code >= 500:
+        result = ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code=f"upstream_http_{status_code}",
+        )
+    elif status_code == 200:
+        remote_id = ""
+        try:
+            payload = response.json()
+            if isinstance(payload, Mapping):
+                raw_id = payload.get("id")
+                if raw_id is not None:
+                    remote_id = str(raw_id).strip()
+            payload = None
+        except ValueError:
+            remote_id = ""
+
+        if not remote_id:
+            result = ProbeResult(
+                ok=False,
+                network_reachable=True,
+                credentials_valid=False,
+                verdict="invalid_credentials",
+                detail_code="discord_invalid_response",
+            )
+        elif cleaned_app_id is not None and remote_id != cleaned_app_id:
+            result = ProbeResult(
+                ok=False,
+                network_reachable=True,
+                credentials_valid=False,
+                verdict="invalid_credentials",
+                detail_code="discord_app_id_mismatch",
+            )
+        else:
+            result = ProbeResult(
+                ok=True,
+                network_reachable=True,
+                credentials_valid=True,
+                verdict="valid",
+                detail_code="discord_verified",
+            )
+    else:
+        result = ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code=f"http_{status_code}",
+        )
+
+    logger.info(
+        "Deployment credential probe finished target=discord_bot verdict=%s detail_code=%s",
+        result.verdict,
+        result.detail_code,
+    )
+    return result
+
+
+async def _run_discord_bot_probe(
+    cleaned_draft: Mapping[str, str],
+    cleared_keys: set[str],
+    *,
+    expected_revision: int | None,
+    http_client: httpx.AsyncClient | None,
+) -> ProbeResult:
+    if DALTON_DISCORD_BOT_TOKEN_KEY in cleared_keys:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="incomplete_credential_group",
+        )
+
+    all_draft_supplied = DALTON_DISCORD_BOT_TOKEN_KEY in cleaned_draft and (
+        DALTON_DISCORD_APPLICATION_ID_KEY in cleaned_draft
+        or DALTON_DISCORD_APPLICATION_ID_KEY in cleared_keys
+    )
+    if all_draft_supplied:
+        existing: dict[str, str] = {}
+    else:
+        existing = await _resolve_existing_group_values(
+            "discord_bot",
+            expected_revision=expected_revision,
+            require_revision_on_saved=True,
+        )
+
+    eff_token = cleaned_draft.get(
+        DALTON_DISCORD_BOT_TOKEN_KEY,
+        existing.get(DALTON_DISCORD_BOT_TOKEN_KEY, ""),
+    )
+    if DALTON_DISCORD_APPLICATION_ID_KEY in cleared_keys:
+        eff_app_id = ""
+    elif DALTON_DISCORD_APPLICATION_ID_KEY in cleaned_draft:
+        eff_app_id = cleaned_draft[DALTON_DISCORD_APPLICATION_ID_KEY]
+    else:
+        eff_app_id = existing.get(DALTON_DISCORD_APPLICATION_ID_KEY, "")
+
+    if not eff_token:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="incomplete_credential_group",
+        )
+    return await probe_discord_bot(
+        eff_token,
+        eff_app_id or None,
+        http_client=http_client,
+    )
+
+
 async def _run_firecrawl_probe(
     cleaned_draft: Mapping[str, str],
     cleared_keys: set[str],
@@ -1090,7 +1314,7 @@ async def _run_marketplace_probe(
     # Always inspect current effective/saved marketplace config so complete-draft URL
     # rebinds still enforce the same ``confirm_url_rebind`` check as ``PUT`` when a
     # private token is already stored.
-    existing, _vault_err = await _resolve_existing_group_values(
+    existing = await _resolve_existing_group_values(
         "plugin_marketplace",
         expected_revision=expected_revision,
         require_revision_on_saved=not all_draft_supplied,
@@ -1184,6 +1408,14 @@ async def run_credential_probe(
                     http_client=http_client,
                 )
 
+            if target == "discord_bot":
+                return await _run_discord_bot_probe(
+                    cleaned_draft,
+                    cleared_keys,
+                    expected_revision=expected_revision,
+                    http_client=http_client,
+                )
+
             keys = group_keys(target)
             if cleared_keys:
                 return ProbeResult(
@@ -1197,19 +1429,11 @@ async def run_credential_probe(
             if all(k in cleaned_draft for k in keys):
                 effective = dict(cleaned_draft)
             else:
-                existing, vault_error = await _resolve_existing_group_values(
+                existing = await _resolve_existing_group_values(
                     target,
                     expected_revision=expected_revision,
                     require_revision_on_saved=require_rev,
                 )
-                if vault_error and not cleaned_draft:
-                    return ProbeResult(
-                        ok=False,
-                        network_reachable=False,
-                        credentials_valid=None,
-                        verdict="format_invalid",
-                        detail_code="vault_error",
-                    )
                 effective = dict(existing)
                 effective.update(cleaned_draft)
 
@@ -1276,6 +1500,7 @@ async def run_credential_probe(
 
 
 __all__ = [
+    "DISCORD_OAUTH_APPLICATION_ME_ENDPOINT",
     "FEISHU_TENANT_TOKEN_ENDPOINT",
     "GOOGLE_PROBE_INVALID_CODE",
     "GOOGLE_TOKEN_ENDPOINT",
@@ -1285,6 +1510,7 @@ __all__ = [
     "ProbeTarget",
     "ProbeVerdict",
     "create_probe_http_client",
+    "probe_discord_bot",
     "probe_feishu_app",
     "probe_google_oauth",
     "probe_plugin_marketplace",

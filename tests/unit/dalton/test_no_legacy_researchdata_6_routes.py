@@ -1074,7 +1074,9 @@ async function runCase(label, args) {
       return { files };
     }
     if (opts && (opts.label === '独立审稿' || opts.label === '终稿审稿')) {
-      return { verdict: 'pass', summary: 'ok', items: [1,2,3,4,5,6,7,8,9].map((c) => ({ check: c, result: 'pass' })) };
+      const mFiles = prompt.match(/必须声明实际检查的全部文件\\s*`(\\[[^\\]]*\\])`/);
+      const files = mFiles ? JSON.parse(mFiles[1]) : [];
+      return { files, verdict: 'pass', summary: 'ok', items: [1,2,3,4,5,6,7,8,9].map((c) => ({ check: c, result: 'pass' })) };
     }
     return { files: ['ok.md'], summary: 'ok', sha256: sha };
   };

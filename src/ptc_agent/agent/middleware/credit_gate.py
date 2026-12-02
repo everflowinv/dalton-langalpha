@@ -208,6 +208,10 @@ class CreditLease(_GateLoop):
     # quota service's rule, and admission already asks it the same question.
     # Dropping it is what let a lease answer a turn admission had allowed.
     is_byok: bool = False
+    # DALTON-HOOK(budget-gate): unattended cash fallback runs terminate via CreditStopError instead of HITL interrupt
+    is_unattended_fallback: bool = False
+    # DALTON-HOOK(budget-gate): when DALTON_BUDGET_GATE is off on an unattended turn, stay dormant until cash fallback activates
+    dormant_until_cash_fallback: bool = False
     ceiling_credits: float = 0.0
     denial: Optional[dict] = None
     # The service's own version of this reservation, echoed back on release so
@@ -226,6 +230,7 @@ class CreditLease(_GateLoop):
     # arrival with the departure is what leaves a lease closed with members in
     # it, or open with none.
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _renew_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     # -- membership --------------------------------------------------------
 
@@ -244,8 +249,14 @@ class CreditLease(_GateLoop):
             if member in self._members:
                 self._members.discard(member)
                 self._retired_credits += member.spend()
-            if self._members or not await self._stop_refresher():
+            if self._members:
                 return
+            if self.dormant_until_cash_fallback and not self.is_unattended_fallback:
+                self._closed = True
+                return
+            if not await self._stop_refresher():
+                return
+            self._lease_deadline = 0.0
             generation = self.grant_generation
         # Outside the lock: a release is a network call, and nothing here ever
         # makes a lane wait on the network. A lane joining while this is in
@@ -257,6 +268,28 @@ class CreditLease(_GateLoop):
             await asyncio.shield(
                 self.port.release(self.recorded_as, self.run_ref, generation)
             )
+
+    async def activate_unattended_fallback(
+        self, verdict: Optional[LeaseVerdict]
+    ) -> None:
+        """Activate unattended cash fallback on this shared lease (including dormant leases)."""
+        async with self._lock:
+            self.is_unattended_fallback = True
+            self.dormant_until_cash_fallback = False
+            self._record(verdict)
+            if self._members and not self._closed:
+                self._start_refresher()
+
+    async def ensure_covered(self, spent: float) -> None:
+        """Synchronously renew before a paid model call when spend has reached the granted ceiling."""
+        async with self._renew_lock:
+            cur_spent = max(spent, self.spend())
+            if self.denial is not None:
+                return
+            if cur_spent < self.ceiling_credits and self.ceiling_credits > 0.0:
+                return
+            verdict = await self._acquire(cur_spent)
+            self._record(verdict)
 
     def spend(self) -> float:
         """The whole turn's platform spend: every live lane plus everything
@@ -323,6 +356,16 @@ class CreditLease(_GateLoop):
 
     async def _acquire(self, spent: float) -> Optional[LeaseVerdict]:
         try:
+            # DALTON-HOOK(budget-gate): forward unattended fallback flag on renewals
+            if self.is_unattended_fallback:
+                return await self.port.acquire(
+                    self.recorded_as,
+                    self.run_ref,
+                    spent,
+                    self.rate_multiplier(),
+                    self.is_byok,
+                    is_unattended_fallback=True,
+                )
             return await self.port.acquire(
                 self.recorded_as,
                 self.run_ref,
@@ -343,6 +386,8 @@ class CreditLease(_GateLoop):
     def _start_refresher(self) -> None:
         """Idempotent: every lane joins, the first one starts the loop. Call
         under the lock."""
+        if self.dormant_until_cash_fallback and not self.is_unattended_fallback:
+            return
         if self._refresher is None and not self._closed:
             self._refresher = asyncio.create_task(
                 self._refresh_loop(), name=f"credit-lease-{self.run_ref[:8]}"
@@ -356,14 +401,16 @@ class CreditLease(_GateLoop):
         # the task before the poll loop starts — and a dead refresher never
         # comes back, because ``start`` sees a non-None task and returns. The
         # turn would run to completion with no ceiling and no denial.
-        try:
-            self._record(await self._acquire(self.spend()))
-        except Exception:
-            logger.warning(
-                "[CreditGate] lease priming acquire failed for %s",
-                self.run_ref,
-                exc_info=True,
-            )
+        # DALTON-HOOK(budget-gate): skip redundant priming acquire when lease was already pre-acquired synchronously
+        if self._lease_deadline <= 0.0:
+            try:
+                self._record(await self._acquire(self.spend()))
+            except Exception:
+                logger.warning(
+                    "[CreditGate] lease priming acquire failed for %s",
+                    self.run_ref,
+                    exc_info=True,
+                )
         await self._poll_forever(self._tick, f"lease {self.run_ref}")
 
     async def _tick(self) -> None:
@@ -451,7 +498,13 @@ class CreditGateState(_GateLoop):
         try:
             credits = 0.0
             if self.tracker is not None:
-                credits += self.tracker.platform_usd_total() * USD_TO_CREDITS_RATE
+                # DALTON-HOOK(budget-gate): accumulate settlement-equivalent cash USD (platform + BYOK, excluding OAuth) on unattended cash fallback leases
+                if self.lease.is_unattended_fallback and callable(
+                    getattr(self.tracker, "cash_usd_total", None)
+                ):
+                    credits += self.tracker.cash_usd_total() * USD_TO_CREDITS_RATE
+                else:
+                    credits += self.tracker.platform_usd_total() * USD_TO_CREDITS_RATE
             if self.tool_tracker is not None:
                 usage = self.tool_tracker.get_summary()
                 if usage:
@@ -521,6 +574,8 @@ class CreditGateState(_GateLoop):
         )
 
     async def _flush_if_due(self) -> None:
+        if self.lease.dormant_until_cash_fallback and not self.lease.is_unattended_fallback:
+            return
         now = time.monotonic()
         credits = self.spend()
         if credits <= self._last_flushed_credits:
@@ -585,8 +640,12 @@ class CreditGateState(_GateLoop):
         step best-effort and cancellation-safe."""
         if not await self._stop_refresher():
             return
-        with contextlib.suppress(BaseException):
-            await asyncio.shield(self._flush_heartbeat(self.spend()))
+        if not (
+            self.lease.dormant_until_cash_fallback
+            and not self.lease.is_unattended_fallback
+        ):
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(self._flush_heartbeat(self.spend()))
         with contextlib.suppress(BaseException):
             await asyncio.shield(self.lease.leave(self))
 
@@ -681,15 +740,32 @@ class CreditGateMiddleware(AgentMiddleware):
         gate = current_credit_gate.get()
         if gate is None:
             return None
-        await refuse_ended_account()
         lease = gate.lease
+        if lease.dormant_until_cash_fallback and not lease.is_unattended_fallback:
+            return None
+        await refuse_ended_account()
         # One family-spend read per boundary, reused by the stop decision,
         # the log line, and (via recheck) the next acquire.
         spent = lease.spend()
+        # DALTON-HOOK(budget-gate): on unattended cash fallback leases, synchronously verify/renew
+        # once cumulative cash spend reaches the granted ceiling so no paid call fires past the cap
+        # while waiting for the background refresher tick.
+        if (
+            lease.is_unattended_fallback
+            and lease.denial is None
+            and (spent >= lease.ceiling_credits or lease.ceiling_credits <= 0.0)
+        ):
+            await lease.ensure_covered(spent)
+            spent = lease.spend()
         if not lease.should_stop(spent):
             return None
-        if gate.kind == "task":
-            denial = lease.denial or {}
+        denial = lease.denial or {}
+        # DALTON-HOOK(budget-gate): unattended cash fallback runs raise CreditStopError cleanly instead of HITL interrupt()
+        if (
+            gate.kind == "task"
+            or lease.is_unattended_fallback
+            or denial.get("is_unattended_fallback")
+        ):
             raise CreditStopError(denial.get("message") or DEFAULT_STOP_MESSAGE)
         # Main run: pause at a clean checkpoint. Nothing here re-checks on the
         # way back — a resume arrives as a new POST with its own lease, and

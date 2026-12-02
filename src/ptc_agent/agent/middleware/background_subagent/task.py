@@ -299,6 +299,11 @@ class BackgroundTask:
     kill's seal (``cancelled``), a normally completed task is NOT sealed —
     its trailing frames must land. Cleared when a resumed round resets."""
 
+    # DALTON-HOOK(subagent-actual-model): last model that actually answered a
+    # call in this round (reflects mid-run ModelResilienceMiddleware fallback).
+    actual_model_key: str | None = None
+    actual_model: dict[str, Any] | None = None
+
     def adopt_writer_outcome(self, writer: asyncio.Task) -> Any:
         """Settle this task from its finished writer, and return the result.
 

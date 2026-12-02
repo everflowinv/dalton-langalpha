@@ -51,6 +51,7 @@ DEFAULT_MAX_TOP_PAGES = 25
 DEFAULT_MAX_BACKFILL_PAGES = 25
 DEFAULT_SHADOW_SCAN_TIMEOUT_SECONDS = 120.0
 DEFAULT_MAX_EXPIRED_PAGE_TOKEN_RETRIES = 3
+SHADOW_COMPARE_RULES_VERSION = 2
 
 # Feishu cursor/page_token expiration codes (plus generic invalid page_token detection)
 _EXPIRED_PAGE_TOKEN_CODES: frozenset[int] = frozenset({1230005, 1230010, 99992402})
@@ -145,7 +146,8 @@ def ensure_batch_commit_table(conn: sqlite3.Connection) -> None:
             execution_id TEXT NOT NULL DEFAULT '',
             date_str TEXT NOT NULL DEFAULT '',
             period TEXT NOT NULL DEFAULT '',
-            committed_at TEXT NOT NULL
+            committed_at TEXT NOT NULL,
+            snapshot_published INTEGER NOT NULL DEFAULT 1
         )
         """
     )
@@ -157,6 +159,10 @@ def ensure_batch_commit_table(conn: sqlite3.Connection) -> None:
         if commit_cols and "execution_id" not in commit_cols:
             conn.execute(
                 "ALTER TABLE email_batch_commits ADD COLUMN execution_id TEXT NOT NULL DEFAULT ''"
+            )
+        if commit_cols and "snapshot_published" not in commit_cols:
+            conn.execute(
+                "ALTER TABLE email_batch_commits ADD COLUMN snapshot_published INTEGER NOT NULL DEFAULT 1"
             )
     except sqlite3.Error:
         pass
@@ -182,15 +188,17 @@ def record_batch_commit(
     execution_id: str = "",
     date_str: str = "",
     period: str = "",
+    snapshot_published: bool | int = True,
     commit: bool = True,
 ) -> None:
     """Persist the single durable batch commit record in ``email_batch_commits``."""
+    pub_flag = 1 if snapshot_published else 0
     conn.execute(
         """
         INSERT INTO email_batch_commits (
             batch_id, ingest_backend, bound_provider_account_id,
-            bound_auth_epoch, execution_id, date_str, period, committed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            bound_auth_epoch, execution_id, date_str, period, committed_at, snapshot_published
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(batch_id) DO UPDATE SET
             ingest_backend = excluded.ingest_backend,
             bound_provider_account_id = excluded.bound_provider_account_id,
@@ -198,7 +206,8 @@ def record_batch_commit(
             execution_id = excluded.execution_id,
             date_str = excluded.date_str,
             period = excluded.period,
-            committed_at = excluded.committed_at
+            committed_at = excluded.committed_at,
+            snapshot_published = MAX(email_batch_commits.snapshot_published, excluded.snapshot_published)
         """,
         (
             str(batch_id),
@@ -209,7 +218,27 @@ def record_batch_commit(
             str(date_str or ""),
             str(period or ""),
             utc_now_iso(),
+            pub_flag,
         ),
+    )
+    if commit:
+        conn.commit()
+
+
+def mark_batch_snapshot_published(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    *,
+    commit: bool = True,
+) -> None:
+    """Mark a committed batch's formal snapshot as published so its dedupe rows take effect."""
+    bid = str(batch_id or "").strip()
+    if not bid:
+        return
+    ensure_batch_commit_table(conn)
+    conn.execute(
+        "UPDATE email_batch_commits SET snapshot_published = 1 WHERE batch_id = ?",
+        (bid,),
     )
     if commit:
         conn.commit()
@@ -230,27 +259,17 @@ def get_batch_commit(
         }
         if not cols:
             return None
-        has_exec = "execution_id" in cols
-        if has_exec:
-            row = conn.execute(
-                """
-                SELECT batch_id, ingest_backend, bound_provider_account_id,
-                       bound_auth_epoch, execution_id, date_str, period, committed_at
-                FROM email_batch_commits
-                WHERE batch_id = ?
-                """,
-                (bid,),
-            ).fetchone()
-        else:
-            row = conn.execute(
-                """
-                SELECT batch_id, ingest_backend, bound_provider_account_id,
-                       bound_auth_epoch, '' AS execution_id, date_str, period, committed_at
-                FROM email_batch_commits
-                WHERE batch_id = ?
-                """,
-                (bid,),
-            ).fetchone()
+        exec_expr = "execution_id" if "execution_id" in cols else "'' AS execution_id"
+        pub_expr = "snapshot_published" if "snapshot_published" in cols else "1 AS snapshot_published"
+        row = conn.execute(
+            f"""
+            SELECT batch_id, ingest_backend, bound_provider_account_id,
+                   bound_auth_epoch, {exec_expr}, date_str, period, committed_at, {pub_expr}
+            FROM email_batch_commits
+            WHERE batch_id = ?
+            """,
+            (bid,),
+        ).fetchone()
     except sqlite3.Error:
         return None
     if row is None:
@@ -264,7 +283,35 @@ def get_batch_commit(
         "date_str": str(row[5] or ""),
         "period": str(row[6] or ""),
         "committed_at": str(row[7] or ""),
+        "snapshot_published": bool(row[8]),
     }
+
+
+def is_dedupe_batch_published(
+    conn: sqlite3.Connection,
+    batch_id: str | None,
+    *,
+    source_channel: str = "",
+    unpublished_batch_ids: Sequence[str] | set[str] | frozenset[str] = (),
+) -> bool:
+    """Return True iff a dedupe row is eligible to suppress cross-channel ingest/relabel.
+
+    Rows tagged with a ``batch_id`` take effect ONLY when:
+      1. ``batch_id`` is NOT in ``unpublished_batch_ids`` (surviving unpromoted candidate), AND
+      2. ``email_batch_commits`` contains ``batch_id`` with ``snapshot_published == True``.
+    Legacy rows without ``batch_id`` (e.g. historical ``legacy_gws_backfill``) stay effective.
+    """
+    _ = source_channel
+    bid = str(batch_id or "").strip()
+    if not bid:
+        return True
+    unpub = {str(b).strip() for b in (unpublished_batch_ids or ()) if str(b).strip()}
+    if bid in unpub:
+        return False
+    rec = get_batch_commit(conn, bid)
+    if rec is None:
+        return False
+    return bool(rec.get("snapshot_published"))
 
 
 def ensure_dedupe_table(conn: sqlite3.Connection) -> None:
@@ -358,24 +405,36 @@ def record_ingested_dedupe(
 ) -> None:
     if commit:
         ensure_dedupe_table(conn)
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO ingested_mail_dedupe (
-            dedupe_key, gmail_email_id, rfc_message_id, body_sha256,
-            source_channel, source_msg_id, ingested_at, batch_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            dedupe_key,
-            gmail_email_id,
-            rfc_message_id,
-            body_sha256,
-            source_channel,
-            source_msg_id,
-            utc_now_iso(),
-            str(batch_id or "").strip(),
-        ),
+    clean_bid = str(batch_id or "").strip()
+    vals = (
+        gmail_email_id,
+        rfc_message_id,
+        body_sha256,
+        source_channel,
+        source_msg_id,
+        utc_now_iso(),
+        clean_bid,
     )
+    row = conn.execute(
+        "SELECT batch_id, source_channel FROM ingested_mail_dedupe WHERE dedupe_key = ?",
+        (dedupe_key,),
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO ingested_mail_dedupe (dedupe_key, gmail_email_id, rfc_message_id, "
+            "body_sha256, source_channel, source_msg_id, ingested_at, batch_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (dedupe_key, *vals),
+        )
+    elif str(row[0] or "").strip() and not is_dedupe_batch_published(
+        conn, str(row[0]), source_channel=str(row[1] or "")
+    ):
+        conn.execute(
+            "UPDATE ingested_mail_dedupe SET gmail_email_id = ?, rfc_message_id = ?, "
+            "body_sha256 = ?, source_channel = ?, source_msg_id = ?, ingested_at = ?, "
+            "batch_id = ? WHERE dedupe_key = ?",
+            (*vals, dedupe_key),
+        )
     if commit:
         conn.commit()
 
@@ -1730,19 +1789,32 @@ def classify_feishu_mail(
 # ---------------------------------------------------------------------------
 
 
-def _extract_list_items(page: Mapping[str, Any]) -> tuple[list[str], str | None, bool]:
+def _extract_list_items(
+    page: Mapping[str, Any],
+) -> tuple[list[str], str | None, bool, bool]:
+    """Parse a Feishu list_messages page non-strictly.
+
+    Returns ``(msg_ids, next_token, has_more, pagination_incomplete)``:
+    - An empty/non-mapping response cannot prove the scan completed.
+    - Claiming ``has_more=True`` without a usable continuation token leaves the scan incomplete.
+    """
+    if not isinstance(page, Mapping) or not page:
+        return [], None, False, True
     raw_items = page.get("items") or []
     msg_ids: list[str] = []
-    for item in raw_items:
-        if isinstance(item, str) and item.strip():
-            msg_ids.append(item.strip())
-        elif isinstance(item, Mapping):
-            mid = str(item.get("message_id") or item.get("id") or "").strip()
-            if mid:
-                msg_ids.append(mid)
+    if isinstance(raw_items, (list, tuple)):
+        for item in raw_items:
+            if isinstance(item, str) and item.strip():
+                msg_ids.append(item.strip())
+            elif isinstance(item, Mapping):
+                mid = str(item.get("message_id") or item.get("id") or "").strip()
+                if mid:
+                    msg_ids.append(mid)
     next_token = str(page.get("page_token") or "").strip() or None
-    has_more = bool(page.get("has_more")) and bool(next_token)
-    return msg_ids, next_token, has_more
+    claimed_more = bool(page.get("has_more"))
+    missing_token = claimed_more and not next_token
+    has_more = claimed_more and bool(next_token)
+    return msg_ids, next_token, has_more, missing_token
 
 
 def scan_mailbox_folder(
@@ -1825,7 +1897,7 @@ def scan_mailbox_folder(
                 page_token=page_tok,
             )
             _check_deadline()
-            if page.get("_expired_page_token"):
+            if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 expired_retries += 1
                 if expired_retries > expired_token_limit:
                     raise RuntimeError("expired_page_token_retries_exhausted")
@@ -1833,7 +1905,7 @@ def scan_mailbox_folder(
                 continue
             expired_retries = 0
             top_pages_used += 1
-            msg_ids, next_tok, has_more = _extract_list_items(page)
+            msg_ids, next_tok, has_more, page_incomplete = _extract_list_items(page)
             last_next_tok = next_tok
             last_has_more = has_more
 
@@ -1851,6 +1923,9 @@ def scan_mailbox_folder(
                     if msg_ts < floor_ms:
                         reached_floor = True
 
+            if page_incomplete:
+                more_unfetched = True
+                break
             if reached_floor or not has_more:
                 reached_floor = True
                 break
@@ -1878,7 +1953,7 @@ def scan_mailbox_folder(
             backfill_floor_ms = floor_ms if backfill_tok else None
             top_resume_tok = None
             top_floor_ms = None
-            more_unfetched = bool(backfill_tok)
+            more_unfetched = more_unfetched or bool(backfill_tok)
             ledger.upsert_cursor(
                 mailbox_key,
                 folder_id,
@@ -1915,7 +1990,7 @@ def scan_mailbox_folder(
                 page_token=page_tok,
             )
             _check_deadline()
-            if page.get("_expired_page_token"):
+            if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 expired_retries += 1
                 if expired_retries > expired_token_limit:
                     raise RuntimeError("expired_page_token_retries_exhausted")
@@ -1925,7 +2000,7 @@ def scan_mailbox_folder(
                 continue
             expired_retries = 0
             top_pages_used += 1
-            msg_ids, next_tok, has_more = _extract_list_items(page)
+            msg_ids, next_tok, has_more, page_incomplete = _extract_list_items(page)
             last_next_tok = next_tok
             last_has_more = has_more
 
@@ -1949,6 +2024,9 @@ def scan_mailbox_folder(
                     if msg_ts < top_floor_ms:
                         top_reached_junction = True
 
+            if page_incomplete:
+                more_unfetched = True
+                break
             if top_reached_junction or not has_more:
                 top_reached_junction = True
                 break
@@ -1987,7 +2065,7 @@ def scan_mailbox_folder(
                             page_token=fresh_tok,
                         )
                         _check_deadline()
-                        if fpage.get("_expired_page_token"):
+                        if isinstance(fpage, Mapping) and fpage.get("_expired_page_token"):
                             fresh_expired_retries += 1
                             if fresh_expired_retries > expired_token_limit:
                                 raise RuntimeError("expired_page_token_retries_exhausted")
@@ -1995,7 +2073,7 @@ def scan_mailbox_folder(
                             continue
                         fresh_expired_retries = 0
                         top_pages_used += 1
-                        f_ids, f_next, f_more = _extract_list_items(fpage)
+                        f_ids, f_next, f_more, f_incomplete = _extract_list_items(fpage)
                         fresh_last_tok = f_next
                         fresh_has_more = f_more
                         for mid in f_ids:
@@ -2018,6 +2096,9 @@ def scan_mailbox_folder(
                                     fresh_max = msg_ts
                                 if msg_ts < fresh_floor_ms:
                                     fresh_reached = True
+                        if f_incomplete:
+                            more_unfetched = True
+                            break
                         if fresh_reached or not f_more:
                             fresh_reached = True
                             break
@@ -2032,7 +2113,7 @@ def scan_mailbox_folder(
                         top_resume_tok = fresh_last_tok if fresh_has_more else None
                         top_floor_ms = fresh_floor_ms if top_resume_tok else None
                         candidate_wm_ms = fresh_max
-                        more_unfetched = bool(top_resume_tok)
+                        more_unfetched = more_unfetched or bool(top_resume_tok)
                 else:
                     # Zero top-page budget left to sweep from page 1 this shift:
                     # preserve uncovered state explicitly even if backfill also finishes this shift!
@@ -2084,7 +2165,7 @@ def scan_mailbox_folder(
                 page_token=None if (fast_forward_mode and page_tok == "__FAST_FORWARD_START__") else page_tok,
             )
             _check_deadline()
-            if page.get("_expired_page_token"):
+            if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 bf_expired_retries += 1
                 if bf_expired_retries > expired_token_limit:
                     raise RuntimeError("expired_page_token_retries_exhausted")
@@ -2094,7 +2175,7 @@ def scan_mailbox_folder(
                 continue
             bf_expired_retries = 0
             backfill_pages_used += 1
-            msg_ids, next_tok, has_more = _extract_list_items(page)
+            msg_ids, next_tok, has_more, page_incomplete = _extract_list_items(page)
 
             for mid in msg_ids:
                 _check_deadline()
@@ -2109,6 +2190,9 @@ def scan_mailbox_folder(
                 if msg_ts is not None and msg_ts < effective_floor:
                     bf_reached_floor = True
 
+            if page_incomplete:
+                more_unfetched = True
+                break
             if bf_reached_floor or not has_more:
                 bf_reached_floor = True
                 backfill_tok = None
@@ -2426,8 +2510,9 @@ def build_shadow_compare_report(
     ``all_green`` requires ALL of:
       1. Both shadow and production scans completed without pagination truncation;
       2. Zero detail fetch failures on both shadow and production paths;
-      3. Zero production-only messages, zero body-hash diffs, zero image-count diffs,
-         and zero source-type routing diffs between matched messages.
+      3. Strict 1-to-1 pairing on unique IDs with zero duplicate conflicts, zero production-only
+         messages, zero feishu-only messages, zero body-hash diffs, zero image-count diffs,
+         and zero source-type routing diffs.
     """
     prod_list = list(prod_items)
     prod_by_rfc: dict[str, list[int]] = {}
@@ -2440,10 +2525,12 @@ def build_shadow_compare_report(
         elif bsha:
             prod_no_rfc_by_sha.setdefault(bsha, []).append(idx)
 
-    # Deduplicate shadow items by (mailbox_key, feishu_message_id) before 1-to-1 pairing so a
-    # single Feishu message returned across multiple folders can never offset two Gmail messages.
+    # Fold duplicate shadow items by (mailbox_key, feishu_message_id) ONLY when all 4 comparison
+    # fields match identically; any field conflict records `shadow_duplicate_message_conflict` and
+    # fails the shift. Each unique ID participates at most once in pairing.
     deduped_shadow_items: list[Mapping[str, Any]] = []
-    seen_shadow_keys: set[tuple[str, str]] = set()
+    seen_shadow_fps: dict[tuple[str, str], tuple[str, str, str, int]] = {}
+    shadow_duplicate_conflicts: list[dict[str, Any]] = []
     shadow_missing_message_id = False
     for s in shadow_items:
         s_mb = str(s.get("mailbox_key") or "").strip()
@@ -2452,9 +2539,21 @@ def build_shadow_compare_report(
             shadow_missing_message_id = True
         else:
             skey = (s_mb, s_mid)
-            if skey in seen_shadow_keys:
+            fp = (
+                str(s.get("body_sha256") or ""),
+                normalize_rfc_message_id(str(s.get("rfc_message_id") or "")),
+                str(s.get("source_type") or "").strip(),
+                int(s.get("image_count") or 0),
+            )
+            prev_fp = seen_shadow_fps.get(skey)
+            if prev_fp is not None:
+                if fp != prev_fp:
+                    _fp_dict = lambda t: {"body_sha256": t[0], "rfc_message_id": t[1], "source_type": t[2], "image_count": t[3]}
+                    shadow_duplicate_conflicts.append(
+                        {"mailbox_key": s_mb, "feishu_message_id": s_mid, "first": _fp_dict(prev_fp), "conflict": _fp_dict(fp)}
+                    )
                 continue
-            seen_shadow_keys.add(skey)
+            seen_shadow_fps[skey] = fp
         deduped_shadow_items.append(s)
 
     matched_by_rfc = 0
@@ -2465,7 +2564,7 @@ def build_shadow_compare_report(
     source_type_diffs: list[dict[str, Any]] = []
     feishu_only: list[dict[str, Any]] = []
     # Track matched production items 1-to-1 by entry index (each Gmail message ID is distinct),
-    # so one Feishu message can never offset two Gmail messages.
+    # so one Feishu message can never offset two Gmail messages and vice versa.
     matched_prod_indices: set[int] = set()
     pending_no_rfc_by_sha: dict[str, list[Mapping[str, Any]]] = {}
 
@@ -2480,7 +2579,21 @@ def build_shadow_compare_report(
         if s_rfc and s_rfc in prod_by_rfc:
             rfc_candidates = prod_by_rfc[s_rfc]
             unmatched_rfc = [idx for idx in rfc_candidates if idx not in matched_prod_indices]
-            matched_idx = unmatched_rfc[0] if unmatched_rfc else rfc_candidates[0]
+            if not unmatched_rfc:
+                feishu_only.append(
+                    {
+                        "mailbox_key": s_mb,
+                        "feishu_message_id": s_mid,
+                        "source_type": s_src,
+                        "dedupe_key": str(s.get("dedupe_key") or ""),
+                        "rfc_message_id": s_rfc,
+                        "internal_date_ms": int(s.get("internal_date_ms") or 0),
+                        "image_count": s_img,
+                        "reason": "rfc_candidates_exhausted",
+                    }
+                )
+                continue
+            matched_idx = unmatched_rfc[0]
             p = prod_list[matched_idx]
             matched_by_rfc += 1
             matched_prod_indices.add(matched_idx)
@@ -2725,6 +2838,8 @@ def build_shadow_compare_report(
     failure_reasons: list[str] = []
     if shadow_missing_message_id:
         failure_reasons.append("shadow_item_missing_message_id")
+    if shadow_duplicate_conflicts:
+        failure_reasons.append("shadow_duplicate_message_conflict")
     if not shadow_cov_present:
         failure_reasons.append("shadow_coverage_missing")
     elif shadow_more_unfetched:
@@ -2739,6 +2854,8 @@ def build_shadow_compare_report(
         failure_reasons.append("prod_read_failed")
     if prod_only:
         failure_reasons.append("prod_only_messages")
+    if feishu_only:
+        failure_reasons.append("feishu_only_messages")
     if body_hash_diff_samples:
         failure_reasons.append("body_hash_diff")
     if image_count_diffs:
@@ -2749,6 +2866,7 @@ def build_shadow_compare_report(
     all_green = not failure_reasons
     return {
         "schema": 2,
+        "rules_version": SHADOW_COMPARE_RULES_VERSION,
         "date": date_str,
         "period": period,
         "ingest_backend": ingest_backend,
@@ -2761,6 +2879,7 @@ def build_shadow_compare_report(
         "body_hash_diff_samples": body_hash_diff_samples,
         "image_count_diffs": image_count_diffs,
         "source_type_diffs": source_type_diffs,
+        "shadow_duplicate_conflicts": shadow_duplicate_conflicts,
         "feishu_only_messages": feishu_only,
         "prod_only_messages": prod_only,
         "shadow_coverage": {
@@ -2789,13 +2908,20 @@ def build_shadow_compare_report(
     }
 
 
-def is_shadow_report_eligible_green(report: Mapping[str, Any]) -> bool:
+def is_shadow_report_eligible_green(
+    report: Mapping[str, Any],
+    *,
+    required_rules_version: int = SHADOW_COMPARE_RULES_VERSION,
+) -> bool:
     """Return True iff a persisted shadow report represents a finalized, complete, all-green shift.
 
-    Requires BOTH coverage paths to carry ``explicit is True`` (legacy reports missing
-    ``explicit`` do NOT count) AND ``shift_succeeded is True`` (reports written before the
-    shift ultimately succeeded do NOT count).
+    Requires BOTH coverage paths to carry ``explicit is True``, ``shift_succeeded is True``,
+    zero unmatched items on either side, zero duplicate conflicts, AND
+    ``rules_version >= required_rules_version``.
     """
+    rv = report.get("rules_version")
+    if isinstance(rv, bool) or not isinstance(rv, int) or rv < int(required_rules_version):
+        return False
     if report.get("all_green") is not True:
         return False
     if report.get("shift_succeeded") is not True:
@@ -2814,7 +2940,12 @@ def is_shadow_report_eligible_green(report: Mapping[str, Any]) -> bool:
         return False
     if p_cov.get("explicit") is not True or p_cov.get("truncated") or p_cov.get("incomplete"):
         return False
-    if report.get("prod_only_messages") or report.get("body_hash_diff_samples"):
+    if (
+        report.get("prod_only_messages")
+        or report.get("feishu_only_messages")
+        or report.get("body_hash_diff_samples")
+        or report.get("shadow_duplicate_conflicts")
+    ):
         return False
     if report.get("image_count_diffs") or report.get("source_type_diffs"):
         return False
@@ -3021,6 +3152,176 @@ def _normalize_execution_outcomes(
     return by_shift, by_exec_id, all_records, has_structured
 
 
+def candidate_emails_covered_by_formal(
+    cand_doc: Mapping[str, Any] | None,
+    formal_doc: Mapping[str, Any] | None,
+) -> bool:
+    """Return True iff every email in ``cand_doc`` is present by non-empty ID in ``formal_doc``."""
+    if not isinstance(cand_doc, Mapping) or not isinstance(formal_doc, Mapping):
+        return False
+    cand_emails, formal_emails = cand_doc.get("emails"), formal_doc.get("emails")
+    if not isinstance(cand_emails, list) or not isinstance(formal_emails, list):
+        return False
+    formal_ids = {
+        e["id"].strip() for e in formal_emails
+        if isinstance(e, Mapping) and isinstance(e.get("id"), str) and e["id"].strip()
+    }
+    return all(
+        isinstance(e, Mapping) and isinstance(e.get("id"), str) and e["id"].strip() in formal_ids
+        for e in cand_emails
+    )
+
+
+def merge_missing_emails_into_formal(
+    base_doc: Mapping[str, Any] | None,
+    donor_docs: Sequence[Mapping[str, Any] | None],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Merge emails from ``donor_docs`` missing in ``base_doc``; return ``(doc, changed)``."""
+    if not isinstance(base_doc, Mapping):
+        return None, False
+    base_emails = base_doc.get("emails")
+    if not isinstance(base_emails, list):
+        return dict(base_doc), False
+    seen = {
+        e["id"].strip() for e in base_emails
+        if isinstance(e, Mapping) and isinstance(e.get("id"), str) and e["id"].strip()
+    }
+    extra: list[Any] = []
+    for donor in donor_docs:
+        if not isinstance(donor, Mapping) or not isinstance(donor.get("emails"), list):
+            continue
+        for e in donor["emails"]:
+            if isinstance(e, Mapping) and isinstance(e.get("id"), str) and e["id"].strip():
+                eid = e["id"].strip()
+                if eid not in seen:
+                    seen.add(eid)
+                    extra.append(e)
+    if not extra:
+        return dict(base_doc), False
+    merged_emails = list(base_emails) + extra
+    merged = {
+        **base_doc,
+        "emails": merged_emails,
+        "count": len(merged_emails),
+        "priority_count": sum(1 for e in merged_emails if isinstance(e, Mapping) and e.get("is_priority")),
+    }
+    return merged, True
+
+
+def shadow_verdicts_dir(data_root: Path) -> Path:
+    return mail_ingest_state_dir(data_root) / "shadow_verdicts"
+
+
+def write_shadow_execution_verdict_to_dir(
+    verdict_dir: Path,
+    *,
+    execution_id: str,
+    verdict: str,
+    ok: bool,
+    all_green: bool,
+    report_written: bool,
+    reason: str | None = None,
+    all_green_reasons: Sequence[str] = (),
+    period: str = "",
+    date_str: str = "",
+    ingest_backend: str = "",
+    report_sha256: str = "",
+    rules_version: int = SHADOW_COMPARE_RULES_VERSION,
+) -> Path:
+    eid = str(execution_id or "").strip()
+    if not eid:
+        raise ValueError("execution_id is required to write shadow verdict")
+    safe_eid = re.sub(r"[^A-Za-z0-9_.-]+", "_", eid)[:64]
+    verdict_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(verdict_dir, 0o700)
+    out = verdict_dir / f"verdict_{safe_eid}.json"
+    clean_reasons = list(dict.fromkeys(str(r or "").strip()[:200] for r in (all_green_reasons or ()) if str(r or "").strip()))
+    clean_reason = str(reason or "").strip()[:200] or None
+    if clean_reason and clean_reason not in clean_reasons:
+        clean_reasons.insert(0, clean_reason)
+    payload = {
+        "schema": 1,
+        "rules_version": int(rules_version),
+        "execution_id": eid,
+        "period": str(period or "").strip().upper(),
+        "date": str(date_str or "").strip(),
+        "ingest_backend": str(ingest_backend or "").strip(),
+        "verdict": str(verdict or "unconfirmed").strip(),
+        "ok": bool(ok),
+        "all_green": bool(all_green),
+        "report_written": bool(report_written),
+        "reason": clean_reason,
+        "all_green_reasons": clean_reasons,
+        "report_sha256": str(report_sha256 or "").strip(),
+        "recorded_at": utc_now_iso(),
+    }
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, out)
+    return out
+
+
+def write_shadow_execution_verdict(data_root: Path, **kwargs: Any) -> Path:
+    return write_shadow_execution_verdict_to_dir(shadow_verdicts_dir(data_root), **kwargs)
+
+
+def read_shadow_verdict_from_dir(verdict_dir: Path, execution_id: str) -> tuple[dict[str, Any] | None, str]:
+    eid = str(execution_id or "").strip()
+    if not eid:
+        return None, "missing"
+    path = verdict_dir / f"verdict_{re.sub(r'[^A-Za-z0-9_.-]+', '_', eid)[:64]}.json"
+    try:
+        if path.is_symlink():
+            return None, "corrupt"
+        if not path.exists():
+            return None, "missing"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None, "corrupt"
+    return (doc, "ok") if isinstance(doc, dict) else (None, "corrupt")
+
+
+def _verify_execution_verdict(
+    execution_id: str,
+    *,
+    verdict_dir: Path,
+    report_sha256: str,
+    min_rules_version: int,
+) -> list[str]:
+    """Verify the single authoritative verdict in ``verdict_dir`` matches ``report_sha256``."""
+    eid = str(execution_id or "").strip()
+    if not eid:
+        return []
+    reasons: list[str] = []
+    add = lambda r: reasons.append(s) if (s := str(r or "").strip()) and s not in reasons else None
+    vdoc, vstatus = read_shadow_verdict_from_dir(verdict_dir, eid)
+    if vstatus == "missing":
+        add("shadow_verdict_missing")
+        return reasons
+    if vstatus != "ok" or vdoc is None:
+        add("shadow_verdict_corrupt")
+        return reasons
+    if str(vdoc.get("execution_id") or "").strip() != eid:
+        add("shadow_verdict_execution_id_mismatch")
+    rv = vdoc.get("rules_version")
+    if isinstance(rv, bool) or not isinstance(rv, int) or rv < int(min_rules_version):
+        add("shadow_rules_version_outdated")
+    v_verdict = str(vdoc.get("verdict") or "").strip().lower()
+    if v_verdict != "green" or vdoc.get("ok") is not True or vdoc.get("all_green") is not True or vdoc.get("report_written") is not True:
+        add(str(vdoc.get("reason") or "").strip() or f"shadow_verdict_{v_verdict or 'unconfirmed'}")
+        for item in (vdoc.get("all_green_reasons") if isinstance(vdoc.get("all_green_reasons"), list) else ()):
+            add(item)
+    else:
+        v_sha = str(vdoc.get("report_sha256") or "").strip()
+        if not v_sha or not report_sha256 or v_sha != report_sha256:
+            add("shadow_verdict_report_mismatch")
+    return reasons
+
+
 def count_consecutive_green_shadow_shifts(
     data_root: Path,
     *,
@@ -3031,32 +3332,30 @@ def count_consecutive_green_shadow_shifts(
     holiday_dates: set[str] | frozenset[str] | Sequence[str] | None = None,
     execution_outcomes: Mapping[tuple[str, str], Any] | Sequence[Mapping[str, Any]] | None = None,
     ingest_backend: str | None = None,
+    min_rules_version: int = SHADOW_COMPARE_RULES_VERSION,
 ) -> dict[str, Any]:
     """Count trailing consecutive finalized all-green shifts in ``shadow_reports/`` (§7.2(3)).
 
     Evaluates continuity against each exact scheduled cron occurrence (``automation_id`` +
     ``scheduled_at`` fire timestamp from cron expression + IANA timezone via ``schedules`` +
-    ``as_of``, or explicit ``expected_shifts``), and verifies each report's terminal execution
-    status by ``execution_id`` when ``execution_outcomes`` is supplied.
-    - Manual executions on the same day with a different ``scheduled_at`` cannot backfill a
-      missed scheduled cron shift.
-    - Off-days not matched by the cron (or in ``holiday_dates``) do NOT count as missing.
-    - A missing report on the latest expected shift breaks the streak (``consecutive_green=0``).
-    - Only reports written after final shift success (``shift_succeeded is True``) with both
-      coverage paths explicitly confirmed (``explicit is True``) count; legacy reports missing
-      fields do NOT count.
+    ``as_of``, or explicit ``expected_shifts``), verifies each report's terminal execution
+    status and latest shadow execution verdict by ``execution_id``, and counts ONLY reports
+    produced under ``rules_version >= min_rules_version``.
     """
     rep_dir = mail_ingest_state_dir(data_root) / "shadow_reports"
+    verdict_dir = shadow_verdicts_dir(data_root)
     period_order = {"AM": 0, "PM": 1}
     reports_by_shift: dict[tuple[str, str], list[dict[str, Any]]] = {}
     reports_by_exec_id: dict[str, dict[str, Any]] = {}
+    report_sha_by_doc_id: dict[int, str] = {}
     valid_keys: list[tuple[str, str]] = []
     corrupt_count = 0
 
     if rep_dir.is_dir():
         for path in sorted(rep_dir.glob("shadow_*.json")):
             try:
-                doc = json.loads(path.read_text(encoding="utf-8"))
+                raw_bytes = path.read_bytes()
+                doc = json.loads(raw_bytes.decode("utf-8"))
             except Exception:
                 corrupt_count += 1
                 continue
@@ -3074,6 +3373,7 @@ def count_consecutive_green_shadow_shifts(
                 corrupt_count += 1
                 continue
             key = (d_str, p_str)
+            report_sha_by_doc_id[id(doc)] = hashlib.sha256(raw_bytes).hexdigest()
             reports_by_shift.setdefault(key, []).append(doc)
             doc_eid = str(doc.get("execution_id") or "").strip()
             if doc_eid:
@@ -3122,6 +3422,7 @@ def count_consecutive_green_shadow_shifts(
         return {
             "consecutive_green": 0,
             "required": int(required),
+            "rules_version": int(min_rules_version),
             "ingest_backend": str(ingest_backend or "").strip(),
             "corrupt_reports": corrupt_count,
             "ready_for_cutover": False,
@@ -3358,12 +3659,30 @@ def count_consecutive_green_shadow_shifts(
                 }
             )
             continue
-        eligible = is_shadow_report_eligible_green(doc)
+        doc_eid_for_verdict = str(doc.get("execution_id") or "").strip()
+        verdict_reasons = _verify_execution_verdict(
+            doc_eid_for_verdict,
+            verdict_dir=verdict_dir,
+            report_sha256=report_sha_by_doc_id.get(id(doc), ""),
+            min_rules_version=min_rules_version,
+        )
+        rv = doc.get("rules_version")
+        rules_outdated = isinstance(rv, bool) or not isinstance(rv, int) or rv < int(min_rules_version)
+        eligible = (
+            (not verdict_reasons)
+            and (not rules_outdated)
+            and is_shadow_report_eligible_green(doc, required_rules_version=min_rules_version)
+        )
         if eligible:
             streak += 1
         else:
             streak = 0
         reasons = list(doc.get("all_green_reasons") or [])
+        if rules_outdated and "shadow_rules_version_outdated" not in reasons:
+            reasons.insert(0, "shadow_rules_version_outdated")
+        for vr in verdict_reasons:
+            if vr not in reasons:
+                reasons.insert(0, vr)
         if not eligible and not reasons:
             if doc.get("shift_succeeded") is not True:
                 reasons.append("shift_not_succeeded")
@@ -3373,13 +3692,14 @@ def count_consecutive_green_shadow_shifts(
             {
                 **_entry_base(occ),
                 "eligible_green": eligible,
-                "all_green": bool(doc.get("all_green")),
+                "all_green": bool(doc.get("all_green")) and not verdict_reasons and not rules_outdated,
                 "reasons": reasons,
             }
         )
     return {
         "consecutive_green": streak,
         "required": int(required),
+        "rules_version": int(min_rules_version),
         "ingest_backend": target_backend,
         "corrupt_reports": corrupt_count,
         "ready_for_cutover": streak >= int(required),

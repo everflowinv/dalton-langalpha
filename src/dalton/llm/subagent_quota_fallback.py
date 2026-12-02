@@ -18,6 +18,7 @@ from typing import Any
 import structlog
 
 from ptc_agent.config.agent import TaskAsk, TaskModel, TaskModelRefused
+from src.dalton.llm.unattended_fallback import QUOTA_OR_AUTH_REASONS
 from src.dalton.workflows.modeling_probe import classify_workflow_error
 from src.llms.model_identity import api_model_id, catalog_model
 
@@ -26,7 +27,8 @@ logger = structlog.get_logger(__name__)
 # Structured Redis refusal reasons that represent explicit quota / balance
 # exhaustion and therefore qualify for pre-dispatch model fallback. Ordinary
 # ``rate_limited`` throttling and subscription entitlement ``plan_excludes``
-# are intentionally excluded.
+# are intentionally excluded unless unattended cash fallback is explicitly
+# enabled on a confirmed unattended turn.
 QUOTA_FALLBACK_REASONS: frozenset[str] = frozenset(
     {
         "out_of_credit",
@@ -36,13 +38,30 @@ QUOTA_FALLBACK_REASONS: frozenset[str] = frozenset(
 )
 
 
+def _is_unattended_cash_active(unattended_turn: bool = False) -> bool:
+    """Return True iff the cash fallback switch is ON and the turn is confirmed unattended."""
+    from ptc_agent.agent.middleware.credit_gate import current_credit_gate
+    from src.dalton.settings import is_unattended_cash_fallback_enabled
+
+    if not is_unattended_cash_fallback_enabled():
+        return False
+    if unattended_turn:
+        return True
+    gate = current_credit_gate.get()
+    return bool(gate is not None and getattr(gate.lease, "is_unattended_fallback", False))
+
+
 def is_quota_fallback_eligible(
     reason: str | None,
     quota_msg: str | None = None,
+    *,
+    unattended_turn: bool = False,
 ) -> bool:
-    """Return True iff the cooldown represents explicit quota/balance exhaustion."""
+    """Return True iff the cooldown qualifies for pre-dispatch subagent fallback."""
+    extended_unattended = _is_unattended_cash_active(unattended_turn)
+    allowed_reasons = QUOTA_OR_AUTH_REASONS if extended_unattended else QUOTA_FALLBACK_REASONS
     if isinstance(reason, str) and reason.strip():
-        return reason.strip().lower() in QUOTA_FALLBACK_REASONS
+        return reason.strip().lower() in allowed_reasons
     text = str(quota_msg or "").strip()
     if not text:
         return False
@@ -51,10 +70,18 @@ def is_quota_fallback_eligible(
         "请求频率限制" in text
         or "rate_limited" in low
         or "rate limit" in low
-        or "plan_excludes" in low
-        or "不在当前订阅" in text
     ):
         return False
+    if not extended_unattended and (
+        "plan_excludes" in low or "不在当前订阅" in text
+    ):
+        return False
+    if extended_unattended and (
+        "plan_excludes" in low
+        or "不在当前订阅" in text
+        or "invalid_key" in low
+    ):
+        return True
     return classify_workflow_error(None, text) == "quota_exhausted"
 
 
@@ -107,6 +134,216 @@ def _candidate_names_and_clients(
     return ordered_names, clients_by_name
 
 
+async def _release_failed_subagent_cash_reservation(
+    port: Any,
+    subject_id: str,
+    run_id: str,
+    generation: int | None,
+    *,
+    clear_unattended_fallback: bool,
+) -> None:
+    """Release a subagent cash fallback reservation when model resolution fails or is refused."""
+    from src.dalton.budget.port import LOCAL_PORT
+
+    eff_port = port if port is not None else LOCAL_PORT
+    release_fn = getattr(eff_port, "release", None)
+    if not callable(release_fn):
+        return
+    try:
+        if clear_unattended_fallback:
+            try:
+                await release_fn(
+                    subject_id,
+                    run_id,
+                    generation,
+                    clear_unattended_fallback=True,
+                )
+                return
+            except TypeError:
+                pass
+        await release_fn(subject_id, run_id, generation)
+    except Exception as exc:
+        logger.warning(
+            "[SubagentQuotaFallback] Failed releasing unused cash fallback reservation",
+            subject_id=subject_id,
+            run_id=run_id,
+            generation=generation,
+            error=str(exc),
+        )
+
+
+async def _try_subagent_cash_fallback(
+    mw: Any,
+    subagent_type: str,
+    *,
+    user_id: str | None,
+    unattended_turn: bool,
+    quota_msg: str,
+    run_id: str | None = None,
+    subject_id: str | None = None,
+    port: Any = None,
+    credential_check_fn: Any = None,
+) -> tuple[TaskModel | None, str | None]:
+    """Attempt cash fallback to ``deepseek-flash`` for an unattended turn's subagent.
+
+    Returns ``(TaskModel, None)`` on success, ``(None, budget_exhausted_msg)`` when
+    the daily cash cap rejects the switch, or ``(None, None)`` when cash fallback is
+    not applicable / has no credentials (so the caller keeps the original error).
+    """
+    from ptc_agent.agent.middleware.credit_gate import current_credit_gate
+    from src.dalton.llm.unattended_cash_fallback import (
+        maybe_send_daily_admin_cash_fallback_notice,
+        reserve_unattended_cash_fallback,
+        resolve_unattended_cash_fallback_model,
+    )
+
+    if not _is_unattended_cash_active(unattended_turn):
+        return None, None
+
+    cash_model = resolve_unattended_cash_fallback_model()
+    if not cash_model:
+        return None, None
+
+    gate = current_credit_gate.get()
+    was_already_unattended = bool(
+        gate is not None and getattr(gate.lease, "is_unattended_fallback", False)
+    )
+
+    eff_run_id = (
+        str(run_id or "").strip()
+        or (str(gate.lease.run_ref) if gate is not None else "")
+    )
+    eff_subject = (
+        str(subject_id or "").strip()
+        or (str(gate.lease.recorded_as) if gate is not None else "")
+        or str(user_id or "").strip()
+    )
+    eff_user = str(user_id or eff_subject).strip()
+    if not eff_run_id or not eff_subject:
+        return None, None
+
+    task_models = getattr(mw, "task_models", None)
+    allow_platform_fallback = True
+    allow_byok = True
+    tm_policy: Any = None
+    if task_models is not None:
+        tm_config = getattr(task_models, "_config", None)
+        if tm_config is not None:
+            from src.server.services.llm.clients import is_own_key_turn
+
+            allow_platform_fallback = not is_own_key_turn(tm_config)
+        tm_is_byok = getattr(task_models, "_is_byok", None)
+        raw_policy = getattr(task_models, "_policy", None)
+        if raw_policy is not None:
+            from src.server.services.policy import Policy
+
+            if isinstance(raw_policy, Policy):
+                tm_policy = raw_policy
+        if isinstance(tm_is_byok, bool):
+            allow_byok = (
+                bool(tm_policy.byok(tm_is_byok))
+                if tm_policy is not None
+                else tm_is_byok
+            )
+    if not allow_platform_fallback and not allow_byok:
+        return None, None
+
+    spent_credits = float(gate.lease.spend()) if gate is not None else 0.0
+    admission = await reserve_unattended_cash_fallback(
+        subject_id=eff_subject,
+        user_id=eff_user,
+        run_id=eff_run_id,
+        spent_credits=spent_credits,
+        policy=tm_policy,
+        port=port,
+        credential_check_fn=credential_check_fn,
+        allow_platform_fallback=allow_platform_fallback,
+        allow_byok=allow_byok,
+    )
+    if admission.status == "budget_exhausted":
+        msg = admission.message or f"{quota_msg}（无人值守现金保底每日上限已用完）"
+        return None, msg
+    if not admission.admitted or admission.verdict is None:
+        return None, None
+
+    cash_model = admission.model_name or cash_model
+    picked: TaskModel | None = None
+    if task_models is not None and callable(getattr(task_models, "resolve", None)):
+        try:
+            resolved = await task_models.resolve(
+                TaskAsk(model=cash_model), subagent_type
+            )
+            if resolved is not None and not isinstance(resolved, TaskModelRefused):
+                picked = resolved
+        except Exception as exc:
+            logger.warning(
+                "[SubagentQuotaFallback] Cash fallback model resolution raised",
+                subagent_type=subagent_type,
+                model=cash_model,
+                error=str(exc),
+            )
+            if not was_already_unattended:
+                await _release_failed_subagent_cash_reservation(
+                    port,
+                    eff_subject,
+                    eff_run_id,
+                    admission.verdict.generation,
+                    clear_unattended_fallback=True,
+                )
+            elif gate is not None:
+                gate.lease._record(admission.verdict)
+            return None, None
+    else:
+        _, clients_by_name = _candidate_names_and_clients(mw, "")
+        cand_client = clients_by_name.get(cash_model)
+        if cand_client is not None:
+            picked = TaskModel(
+                name=cash_model,
+                display_name=cash_model,
+                client=cand_client,
+                guidance=None,
+                model=None,
+            )
+
+    if picked is None:
+        if not was_already_unattended:
+            await _release_failed_subagent_cash_reservation(
+                port,
+                eff_subject,
+                eff_run_id,
+                admission.verdict.generation,
+                clear_unattended_fallback=True,
+            )
+        elif gate is not None:
+            gate.lease._record(admission.verdict)
+        return None, None
+
+    if gate is not None:
+        activate_fn = getattr(gate.lease, "activate_unattended_fallback", None)
+        if callable(activate_fn):
+            await activate_fn(admission.verdict)
+        else:
+            gate.lease.is_unattended_fallback = True
+            gate.lease._record(admission.verdict)
+
+    try:
+        await maybe_send_daily_admin_cash_fallback_notice(
+            subject_id=eff_subject,
+            model_name=picked.name or cash_model,
+            run_id=eff_run_id,
+        )
+    except Exception:
+        pass
+
+    logger.warning(
+        "[SubagentQuotaFallback] Switching unattended subagent to cash fallback model",
+        subagent_type=subagent_type,
+        to_model=picked.name,
+        subject_id=eff_subject,
+    )
+    return picked, None
+
+
 async def resolve_subscription_pool_fallback(
     mw: Any,
     subagent_type: str,
@@ -120,6 +357,11 @@ async def resolve_subscription_pool_fallback(
     allowed_pool: Sequence[str] | None = None,
     availability_fn: Any = None,
     acquire_fn: Any = None,
+    unattended_turn: bool = False,
+    run_id: str | None = None,
+    subject_id: str | None = None,
+    budget_port: Any = None,
+    cash_credential_check_fn: Any = None,
 ) -> tuple[TaskModel | None, str]:
     """Select the next usable model from the authorized ``$0`` subscription pool.
 
@@ -178,6 +420,21 @@ async def resolve_subscription_pool_fallback(
                 ordered.append(cand)
         pool_candidates = ordered
     if not pool_candidates:
+        cash_tm, cash_err = await _try_subagent_cash_fallback(
+            mw,
+            subagent_type,
+            user_id=user_id,
+            unattended_turn=unattended_turn,
+            quota_msg=quota_msg,
+            run_id=run_id,
+            subject_id=subject_id,
+            port=budget_port,
+            credential_check_fn=cash_credential_check_fn,
+        )
+        if cash_tm is not None:
+            return cash_tm, ""
+        if cash_err:
+            return None, cash_err
         return None, f"{quota_msg}（已授权 $0 订阅池无其他可用模型）" if quota_msg else "已授权 $0 订阅池无其他可用模型"
 
     _, clients_by_name = _candidate_names_and_clients(mw, failed_name)
@@ -380,6 +637,22 @@ async def resolve_subscription_pool_fallback(
         )
         return picked, ""
 
+    cash_tm, cash_err = await _try_subagent_cash_fallback(
+        mw,
+        subagent_type,
+        user_id=user_id,
+        unattended_turn=unattended_turn,
+        quota_msg=quota_msg,
+        run_id=run_id,
+        subject_id=subject_id,
+        port=budget_port,
+        credential_check_fn=cash_credential_check_fn,
+    )
+    if cash_tm is not None:
+        return cash_tm, ""
+    if cash_err:
+        return None, cash_err
+
     detail_str = "、".join(tried_details[:6])
     suffix = (
         f"（已尝试 $0 订阅池 {detail_str}，均不可用或处于额度冷却）"
@@ -403,6 +676,11 @@ async def resolve_subagent_quota_fallback(
     allowed_pool: Sequence[str] | None = None,
     availability_fn: Any = None,
     acquire_fn: Any = None,
+    unattended_turn: bool = False,
+    run_id: str | None = None,
+    subject_id: str | None = None,
+    budget_port: Any = None,
+    cash_credential_check_fn: Any = None,
 ) -> tuple[TaskModel | None, str]:
     """Find the first non-cooled-down fallback ``TaskModel`` for a subagent dispatch.
 
@@ -416,13 +694,18 @@ async def resolve_subagent_quota_fallback(
     """
     from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
 
-    if not is_quota_fallback_eligible(cooldown_reason, quota_msg):
+    unattended_cash_active = _is_unattended_cash_active(unattended_turn)
+    if not is_quota_fallback_eligible(
+        cooldown_reason,
+        quota_msg,
+        unattended_turn=unattended_turn,
+    ):
         return None, quota_msg
 
     failed_name = _client_model_name(failed_client, failed_model_name)
     candidates, clients_by_name = _candidate_names_and_clients(mw, failed_name)
 
-    if subscription_pool_only:
+    if subscription_pool_only or unattended_cash_active:
         return await resolve_subscription_pool_fallback(
             mw,
             subagent_type,
@@ -434,6 +717,11 @@ async def resolve_subagent_quota_fallback(
             allowed_pool=allowed_pool,
             availability_fn=availability_fn,
             acquire_fn=acquire_fn,
+            unattended_turn=unattended_turn,
+            run_id=run_id,
+            subject_id=subject_id,
+            budget_port=budget_port,
+            cash_credential_check_fn=cash_credential_check_fn,
         )
 
     task_models = getattr(mw, "task_models", None)
@@ -506,6 +794,11 @@ async def resolve_subagent_quota_fallback(
             quota_msg=quota_msg,
             user_id=user_id,
             excluded_models=candidates,
+            unattended_turn=unattended_turn,
+            run_id=run_id,
+            subject_id=subject_id,
+            budget_port=budget_port,
+            cash_credential_check_fn=cash_credential_check_fn,
         )
         if pool_tm is not None:
             return pool_tm, ""

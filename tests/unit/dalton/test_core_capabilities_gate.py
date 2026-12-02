@@ -266,13 +266,14 @@ class TestCapabilityRegistry:
         app_env: str,
         dalton_profile: str | None,
     ) -> None:
-        # Batch 3 (§6.4): open-source `company_wiki` is enabled by default in Core;
+        # Standalone Core enables `company_wiki` and `upstream_research_skills` by default;
         # every other optional/proprietary capability defaults off.
         _clean_cap_env(monkeypatch, app_env=app_env, dalton_profile=dalton_profile)
         caps = effective_capabilities()
-        assert caps == frozenset({CapabilityId.COMPANY_WIKI})
+        expected_core = frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.UPSTREAM_RESEARCH_SKILLS})
+        assert caps == expected_core
         for cap in CapabilityId:
-            expected = cap is CapabilityId.COMPANY_WIKI
+            expected = cap in expected_core
             assert has_capability(cap) is expected
 
     @pytest.mark.parametrize("app_env", ["dalton", ""])
@@ -283,9 +284,13 @@ class TestCapabilityRegistry:
     ) -> None:
         _clean_cap_env(monkeypatch, app_env=app_env)
         caps = effective_capabilities()
-        expected = frozenset(CapabilityId) - {CapabilityId.TRANSCRIPTION}
+        expected = frozenset(CapabilityId) - {
+            CapabilityId.TRANSCRIPTION,
+            CapabilityId.UPSTREAM_RESEARCH_SKILLS,
+        }
         assert caps == expected
         assert has_capability(CapabilityId.TRANSCRIPTION) is False
+        assert has_capability(CapabilityId.UPSTREAM_RESEARCH_SKILLS) is False
         assert has_capability(CapabilityId.PROBLEM_REPORTS) is True
         assert has_capability(CapabilityId.RESEARCHDATA_BRIDGE) is True
         assert has_capability(CapabilityId.CHANNEL_GATEWAY) is True
@@ -358,7 +363,7 @@ class TestCapabilityRegistry:
 
         # In Everflow process, asking for explicit CORE must NOT inherit Everflow's conversations/data_jobs
         explicit_core = effective_capabilities(profile=DeploymentProfile.CORE)
-        assert explicit_core == true_core_caps == frozenset({CapabilityId.COMPANY_WIKI})
+        assert explicit_core == true_core_caps == frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.UPSTREAM_RESEARCH_SKILLS})
         assert capabilities_fingerprint(explicit_core) == true_core_fp
 
         # In Core process, asking for explicit EVERFLOW must read Everflow's conversations/data_jobs
@@ -400,7 +405,7 @@ class TestCapabilityRegistry:
                 return_value=True,
             ),
         )
-        assert effective_capabilities() == frozenset({CapabilityId.COMPANY_WIKI})
+        assert effective_capabilities() == frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.UPSTREAM_RESEARCH_SKILLS})
 
         # Batch 3 + Batch 4: decoupled research connector capabilities run without RESEARCHDATA_BRIDGE
         for cap in decoupled_research_caps:
@@ -416,7 +421,9 @@ class TestCapabilityRegistry:
         # its own switch + dedicated ASR storage.
         monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
         caps_transcription_only = effective_capabilities()
-        assert caps_transcription_only == frozenset({CapabilityId.TRANSCRIPTION, CapabilityId.COMPANY_WIKI})
+        assert caps_transcription_only == frozenset(
+            {CapabilityId.TRANSCRIPTION, CapabilityId.COMPANY_WIKI, CapabilityId.UPSTREAM_RESEARCH_SKILLS}
+        )
 
         monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
         caps = effective_capabilities()
@@ -1139,7 +1146,7 @@ class TestDaltonRoutesRegistrationGate:
         assert resp.status_code == 200
         body = resp.json()
         assert body["profile"] == "core"
-        assert body["capabilities"] == ["company_wiki"]
+        assert body["capabilities"] == ["company_wiki", "upstream_research_skills"]
         assert body["brand_name"] == "Dalton"
         assert body["brand"] == {"name": "Dalton"}
         assert body["fingerprint"] == capabilities_fingerprint()
@@ -2740,12 +2747,12 @@ class TestBatch3BackendTextAndSkillGates:
         _clean_cap_env(monkeypatch, app_env="core")
         core_caps = effective_capabilities()
 
-        # All 30 Core-visible Dalton skills assemble cleanly with 0 proprietary hits
+        # All 39 Core-visible Dalton skills assemble cleanly with 0 proprietary hits
         core_skills = sorted(
             name for name in dr_mod.DALTON_SKILL_DEFINITIONS
             if dr_mod.is_dalton_skill_enabled(name)
         )
-        assert len(core_skills) == 30
+        assert len(core_skills) == 39
         assert "dalton-13f-tracker" not in core_skills
         assert "dalton-bullbear-tracker" not in core_skills
 
@@ -2906,18 +2913,13 @@ class TestDeploymentCredentialsReadContract:
             get_feishu_event_credentials,
             resolve_credential_group,
         )
-        from src.dalton.deployment_credentials import snapshot as snap_mod
         from src.dalton.deployment_credentials.snapshot import build_snapshot, set_active_snapshot
 
-        # Single-sided saved + full Vault pair -> locks to saved, ready=False, never falls back to Vault
+        # Single-sided saved -> locks to saved, ready=False
         set_active_snapshot(
             build_snapshot(
                 2,
                 {"DALTON_FEISHU_APP_ID": "saved-app-only"},
-                feishu_vault_pair={
-                    "DALTON_FEISHU_APP_ID": "vault-app-id",
-                    "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-vault-03",
-                },
             )
         )
         locked = get_credential_group("feishu_app")
@@ -2930,22 +2932,18 @@ class TestDeploymentCredentialsReadContract:
         assert resolved_locked.source == "saved"
         assert resolved_locked.ready is False
 
-        # Neither env nor saved -> Vault fallback (sync reads slot, async resolves live & updates slot)
+        # Neither env nor saved -> unset (Vault fallback removed in Step 3a after d068)
         set_active_snapshot(
             build_snapshot(
                 3,
                 {"DALTON_FEISHU_VERIFICATION_TOKEN": "test-secret-not-real-evt-04"},
-                feishu_vault_pair={
-                    "DALTON_FEISHU_APP_ID": "vault-old-id",
-                    "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-old-05",
-                },
             )
         )
         sync_v = get_credential_group("feishu_app")
-        assert sync_v.source == "vault_readonly"
-        assert sync_v.ready is True
-        assert sync_v.values["DALTON_FEISHU_APP_ID"] == "vault-old-id"
-        assert feishu_app_ready() is True
+        assert sync_v.source == "unset"
+        assert sync_v.ready is False
+        assert dict(sync_v.values) == {}
+        assert feishu_app_ready() is False
 
         # feishu_event is independent and ready with single key
         evt = get_feishu_event_credentials()
@@ -2956,43 +2954,10 @@ class TestDeploymentCredentialsReadContract:
             "DALTON_FEISHU_VERIFICATION_TOKEN": "test-secret-not-real-evt-04",
         }
 
-        # Async resolve_credential_group("feishu_app") queries Vault live and updates active snapshot
-        orig_query_vault = snap_mod.query_feishu_vault_pair_strict
-        monkeypatch.setattr(
-            snap_mod,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                orig_query_vault,
-                return_value=(
-                    {
-                        "DALTON_FEISHU_APP_ID": "vault-new-id",
-                        "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-new-06",
-                    },
-                    False,
-                    None,
-                ),
-            ),
-        )
         live_v = await resolve_credential_group("feishu_app")
-        assert live_v.source == "vault_readonly"
-        assert live_v.ready is True
-        assert live_v.values["DALTON_FEISHU_APP_ID"] == "vault-new-id"
-        assert get_credential_group("feishu_app").values["DALTON_FEISHU_APP_ID"] == "vault-new-id"
-
-        # Vault error maps to source="vault_error", ready=False, empty values
-        monkeypatch.setattr(
-            snap_mod,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                orig_query_vault,
-                return_value=(None, True, None),
-            ),
-        )
-        err_v = await resolve_credential_group("feishu_app")
-        assert err_v.source == "vault_error"
-        assert err_v.ready is False
-        assert dict(err_v.values) == {}
-        assert feishu_app_ready() is False
+        assert live_v.source == "unset"
+        assert live_v.ready is False
+        assert dict(live_v.values) == {}
 
     def test_tristate_explicit_false_overrides_everflow_default_and_legacy_env(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3016,7 +2981,6 @@ class TestDeploymentCredentialsReadContract:
             google_oauth_ready,
             resolve_credential_group,
         )
-        from src.dalton.deployment_credentials import snapshot as snap_mod
         from src.dalton.integrations.constants import (
             FEISHU_INTEGRATION_EVENTS_PATH,
             GOOGLE_OAUTH_CALLBACK_PATH,
@@ -3036,14 +3000,6 @@ class TestDeploymentCredentialsReadContract:
         assert _param_names(build_feishu_integration_events_url) == []
 
         monkeypatch.setenv("PUBLIC_APP_URL", "https://research.example.com")
-        monkeypatch.setattr(
-            snap_mod,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                snap_mod.query_feishu_vault_pair_strict,
-                return_value=(None, False, None),
-            ),
-        )
 
         g_res = get_credential_group(group_name="google_oauth")
         assert g_res.group == "google_oauth"
@@ -3063,350 +3019,6 @@ class TestDeploymentCredentialsReadContract:
             build_feishu_integration_events_url()
             == f"https://research.example.com{FEISHU_INTEGRATION_EVENTS_PATH}"
         )
-
-    @pytest.mark.asyncio
-    async def test_resolve_credential_group_reevaluates_when_snapshot_changes_during_vault_await(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from src.dalton.deployment_credentials import resolve_credential_group
-        from src.dalton.deployment_credentials import snapshot as snap_mod
-        from src.dalton.deployment_credentials.snapshot import (
-            build_snapshot,
-            get_active_snapshot,
-            set_active_snapshot,
-            update_active_snapshot_vault,
-        )
-
-        initial_snap = build_snapshot(3, {}, feishu_vault_pair=None, feishu_vault_error=False)
-        set_active_snapshot(initial_snap)
-
-        async def _swap_snapshot_during_vault_query():
-            # Simulate a concurrent refresh saving feishu_app (revision + 1) while awaiting Vault.
-            set_active_snapshot(
-                build_snapshot(
-                    4,
-                    {
-                        "DALTON_FEISHU_APP_ID": "saved-fresh-app-id",
-                        "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-fresh-07",
-                    },
-                    feishu_vault_pair=None,
-                    feishu_vault_error=False,
-                )
-            )
-            return (
-                {
-                    "DALTON_FEISHU_APP_ID": "vault-stale-app-id",
-                    "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-stale-08",
-                },
-                False,
-                None,
-            )
-
-        monkeypatch.setattr(
-            snap_mod,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                snap_mod.query_feishu_vault_pair_strict,
-                side_effect=_swap_snapshot_during_vault_query,
-            ),
-        )
-
-        res = await resolve_credential_group(group_name="feishu_app")
-        assert res.source == "saved"
-        assert res.revision == 4
-        assert res.ready is True
-        assert res.values["DALTON_FEISHU_APP_ID"] == "saved-fresh-app-id"
-        # New snapshot's Vault slot must remain untouched.
-        current = get_active_snapshot()
-        assert current.revision == 4
-        assert current.feishu_vault_pair is None
-        assert current.feishu_vault_error is False
-        assert (
-            update_active_snapshot_vault(
-                {"DALTON_FEISHU_APP_ID": "late", "DALTON_FEISHU_APP_SECRET": "late-secret"},
-                feishu_vault_error=False,
-                expected=initial_snap,
-            )
-            is None
-        )
-        assert get_active_snapshot() is current
-
-    @pytest.mark.asyncio
-    async def test_resolve_credential_group_concurrent_vault_rotation_returns_new_value_and_rejects_older_slot_write(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from src.dalton.deployment_credentials import (
-            get_credential_group,
-            resolve_credential_group,
-        )
-        from src.dalton.deployment_credentials import snapshot as snap_mod
-        from src.dalton.deployment_credentials.snapshot import (
-            build_snapshot,
-            get_active_snapshot,
-            set_active_snapshot,
-            update_active_snapshot_vault,
-        )
-
-        old_secret = "test-secret-not-real-vault-old-r301"
-        new_secret = "test-secret-not-real-vault-new-r302"
-
-        s0 = build_snapshot(3, {}, feishu_vault_pair=None, feishu_vault_error=False)
-        set_active_snapshot(s0)
-
-        first_entered = asyncio.Event()
-        both_started = asyncio.Event()
-        release_second = asyncio.Event()
-        call_count = 0
-
-        async def _vault_query_sequence():
-            nonlocal call_count
-            call_count += 1
-            idx = call_count
-            if idx == 1:
-                first_entered.set()
-                await both_started.wait()
-                # First request finishes first with pre-rotation secret.
-                return (
-                    {
-                        "DALTON_FEISHU_APP_ID": "cli_vault_old_r3",
-                        "DALTON_FEISHU_APP_SECRET": old_secret,
-                    },
-                    False,
-                    None,
-                )
-            if idx == 2:
-                # Signal that both concurrent requests started from the same snapshot S0.
-                both_started.set()
-                await release_second.wait()
-                # Vault rotated before second request finishes; its initial query sees rotated value.
-                return (
-                    {
-                        "DALTON_FEISHU_APP_ID": "cli_vault_new_r3",
-                        "DALTON_FEISHU_APP_SECRET": new_secret,
-                    },
-                    False,
-                    None,
-                )
-            # Re-query triggered because snapshot changed while second request awaited.
-            return (
-                {
-                    "DALTON_FEISHU_APP_ID": "cli_vault_new_r3",
-                    "DALTON_FEISHU_APP_SECRET": new_secret,
-                },
-                False,
-                None,
-            )
-
-        monkeypatch.setattr(
-            snap_mod,
-            "query_feishu_vault_pair_strict",
-            create_autospec(
-                snap_mod.query_feishu_vault_pair_strict,
-                side_effect=_vault_query_sequence,
-            ),
-        )
-
-        task_a = asyncio.create_task(resolve_credential_group(group_name="feishu_app"))
-        await first_entered.wait()
-        task_b = asyncio.create_task(resolve_credential_group(group_name="feishu_app"))
-
-        res_a = await task_a
-        assert res_a.source == "vault_readonly"
-        assert res_a.values["DALTON_FEISHU_APP_ID"] == "cli_vault_old_r3"
-        assert res_a.values["DALTON_FEISHU_APP_SECRET"] == old_secret
-        s1 = get_active_snapshot()
-        assert s1.version > s0.version
-
-        # Now let task_b return after snapshot moved to s1.
-        release_second.set()
-        res_b = await task_b
-        assert res_b.source == "vault_readonly"
-        assert res_b.ready is True
-        assert res_b.values["DALTON_FEISHU_APP_ID"] == "cli_vault_new_r3"
-        assert res_b.values["DALTON_FEISHU_APP_SECRET"] == new_secret
-        assert call_count == 3
-
-        # Active snapshot slot now holds the rotated new secret, and older versions cannot overwrite it.
-        s2 = get_active_snapshot()
-        assert s2.version > s1.version
-        active_group = get_credential_group("feishu_app")
-        assert active_group.source == "vault_readonly"
-        assert active_group.values["DALTON_FEISHU_APP_SECRET"] == new_secret
-
-        assert (
-            update_active_snapshot_vault(
-                {
-                    "DALTON_FEISHU_APP_ID": "cli_stale_overwrite",
-                    "DALTON_FEISHU_APP_SECRET": old_secret,
-                },
-                feishu_vault_error=False,
-                expected=s0,
-            )
-            is None
-        )
-        assert (
-            update_active_snapshot_vault(
-                {
-                    "DALTON_FEISHU_APP_ID": "cli_stale_overwrite",
-                    "DALTON_FEISHU_APP_SECRET": old_secret,
-                },
-                feishu_vault_error=False,
-                expected=s1,
-            )
-            is None
-        )
-        assert get_active_snapshot() is s2
-
-        # Same-or-newer snapshot version is accepted.
-        updated_s3 = update_active_snapshot_vault(
-            {
-                "DALTON_FEISHU_APP_ID": "cli_vault_newest_r3",
-                "DALTON_FEISHU_APP_SECRET": new_secret,
-            },
-            feishu_vault_error=False,
-            expected=s2,
-        )
-        assert updated_s3 is not None
-        assert updated_s3.version > s2.version
-        assert get_active_snapshot() is updated_s3
-
-    @pytest.mark.asyncio
-    async def test_resolve_credential_group_second_query_rotation_and_requery_cap_uses_current_snapshot(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        import logging
-
-        from src.dalton.deployment_credentials import resolve_credential_group
-        from src.dalton.deployment_credentials import snapshot as snap_mod
-        from src.dalton.deployment_credentials.snapshot import (
-            build_snapshot,
-            get_active_snapshot,
-            set_active_snapshot,
-        )
-
-        old_secret = "test-secret-not-real-r4-old-0001"
-        rotated_secret = "test-secret-not-real-r4-rot-0002"
-        newest_secret = "test-secret-not-real-r4-new-0003"
-        saved_secret = "test-secret-not-real-r4-sav-0004"
-
-        old_pair = {
-            "DALTON_FEISHU_APP_ID": "cli_r4_old",
-            "DALTON_FEISHU_APP_SECRET": old_secret,
-        }
-        rotated_pair = {
-            "DALTON_FEISHU_APP_ID": "cli_r4_rotated",
-            "DALTON_FEISHU_APP_SECRET": rotated_secret,
-        }
-        newest_pair = {
-            "DALTON_FEISHU_APP_ID": "cli_r4_newest",
-            "DALTON_FEISHU_APP_SECRET": newest_secret,
-        }
-        saved_pair = {
-            "DALTON_FEISHU_APP_ID": "cli_r4_saved",
-            "DALTON_FEISHU_APP_SECRET": saved_secret,
-        }
-        orig_query = snap_mod.query_feishu_vault_pair_strict
-
-        with caplog.at_level(logging.DEBUG):
-            # Case A: Snapshot advances during both query 1 and query 2 (rotation on 2nd query);
-            # query 3 (2nd re-query) succeeds against the rotated snapshot.
-            set_active_snapshot(build_snapshot(10, {}))
-            calls_a = 0
-
-            async def _query_rotates_during_second():
-                nonlocal calls_a
-                calls_a += 1
-                if calls_a == 1:
-                    set_active_snapshot(build_snapshot(11, {}, feishu_vault_pair=old_pair))
-                    return old_pair, False, None
-                if calls_a == 2:
-                    set_active_snapshot(build_snapshot(12, {}, feishu_vault_pair=rotated_pair))
-                    return old_pair, False, None
-                return rotated_pair, False, None
-
-            monkeypatch.setattr(
-                snap_mod,
-                "query_feishu_vault_pair_strict",
-                create_autospec(
-                    orig_query,
-                    side_effect=_query_rotates_during_second,
-                ),
-            )
-            res_a = await resolve_credential_group(group_name="feishu_app")
-            assert calls_a == 3
-            assert res_a.source == "vault_readonly"
-            assert res_a.ready is True
-            assert res_a.revision == 12
-            assert dict(res_a.values) == rotated_pair
-
-            # Case B: Snapshot keeps advancing across all 3 queries (initial + 2 re-queries);
-            # slot write is rejected and result + revision come strictly from the current snapshot.
-            set_active_snapshot(build_snapshot(20, {}))
-            calls_b = 0
-
-            async def _query_always_stale_vs_current():
-                nonlocal calls_b
-                calls_b += 1
-                if calls_b == 1:
-                    set_active_snapshot(build_snapshot(21, {}, feishu_vault_pair=old_pair))
-                elif calls_b == 2:
-                    set_active_snapshot(build_snapshot(22, {}, feishu_vault_pair=rotated_pair))
-                else:
-                    set_active_snapshot(build_snapshot(23, {}, feishu_vault_pair=newest_pair))
-                return old_pair, False, None
-
-            monkeypatch.setattr(
-                snap_mod,
-                "query_feishu_vault_pair_strict",
-                create_autospec(
-                    orig_query,
-                    side_effect=_query_always_stale_vs_current,
-                ),
-            )
-            res_b = await resolve_credential_group(group_name="feishu_app")
-            assert calls_b == 3
-            assert res_b.source == "vault_readonly"
-            assert res_b.ready is True
-            assert res_b.revision == 23
-            assert dict(res_b.values) == newest_pair
-            assert get_active_snapshot().revision == 23
-            assert dict(get_active_snapshot().feishu_vault_pair or {}) == newest_pair
-
-            # Case C: Source switches to saved during the final allowed re-query;
-            # result + revision come strictly from the current saved snapshot.
-            set_active_snapshot(build_snapshot(30, {}))
-            calls_c = 0
-
-            async def _query_switches_to_saved_on_final():
-                nonlocal calls_c
-                calls_c += 1
-                if calls_c == 1:
-                    set_active_snapshot(build_snapshot(31, {}, feishu_vault_pair=old_pair))
-                elif calls_c == 2:
-                    set_active_snapshot(build_snapshot(32, {}, feishu_vault_pair=rotated_pair))
-                else:
-                    set_active_snapshot(build_snapshot(33, saved_pair))
-                return old_pair, False, None
-
-            monkeypatch.setattr(
-                snap_mod,
-                "query_feishu_vault_pair_strict",
-                create_autospec(
-                    orig_query,
-                    side_effect=_query_switches_to_saved_on_final,
-                ),
-            )
-            res_c = await resolve_credential_group(group_name="feishu_app")
-            assert calls_c == 3
-            assert res_c.source == "saved"
-            assert res_c.ready is True
-            assert res_c.revision == 33
-            assert dict(res_c.values) == saved_pair
-
-        for secret in (old_secret, rotated_secret, newest_secret, saved_secret):
-            assert secret not in caplog.text
 
     def test_feishu_event_group_ready_with_at_least_one_valid_key_when_sibling_invalid(
         self,
@@ -3444,3 +3056,506 @@ class TestDeploymentCredentialsReadContract:
         assert app_res.source == "saved"
         assert app_res.ready is False
         assert dict(app_res.values) == {}
+
+
+class TestUpstreamResearchSkillsGate:
+    """Verify `langalpha-research` bundle and upstream `onboarding` hiding under Everflow."""
+
+    _RETAINED_DALTON_SKILLS = (
+        "dalton-comps-analysis",
+        "dalton-idea-generation",
+        "dalton-competitive-analysis",
+        "dalton-check-model",
+        "dalton-check-deck",
+        "dalton-impact-analysis",
+        "dalton-company-profile",
+        "dalton-portfolio-diagnosis",
+        "dalton-market-watch",
+    )
+
+    @pytest.mark.asyncio
+    async def test_everflow_hides_upstream_research_bundle_and_onboarding_while_keeping_service_and_dalton(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ptc_agent.agent.middleware.skills.dalton_registry import (
+            UPSTREAM_RESEARCH_BUNDLE_SKILLS,
+            UPSTREAM_RESEARCH_GATED_SKILLS,
+        )
+        from ptc_agent.agent.middleware.skills.registry import (
+            get_command_to_skill_map,
+            get_skill,
+            get_skill_registry,
+            list_skills,
+            skills_outside_sandbox,
+        )
+        from ptc_agent.config.plugins import bundled_skill_dirs, bundles
+        from src.dalton.capabilities import (
+            is_bundled_plugin_enabled_by_capability,
+            is_upstream_research_skills_enabled,
+        )
+        from src.server.services.plugins.bundled import list_bundled
+
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        assert is_upstream_research_skills_enabled() is False
+        assert is_bundled_plugin_enabled_by_capability("langalpha-research") is False
+        assert is_bundled_plugin_enabled_by_capability("langalpha-service") is True
+        assert is_bundled_plugin_enabled_by_capability("langalpha-deliverables") is True
+        assert is_bundled_plugin_enabled_by_capability("dalton") is True
+
+        bundle_names = {b.name for b in bundles()}
+        assert "langalpha_research" not in bundle_names
+        assert {"langalpha_service", "langalpha_deliverables", "dalton"}.issubset(bundle_names)
+        bundled_items = await list_bundled()
+        assert "langalpha-research" not in {item.name for item in bundled_items}
+        assert all("langalpha_research" not in str(d) for d in bundled_skill_dirs())
+
+        listed_names = {s["name"] for s in list_skills()}
+        active_registry = get_skill_registry()
+        cmd_map = get_command_to_skill_map()
+        outside = skills_outside_sandbox()
+
+        for hidden_name in UPSTREAM_RESEARCH_GATED_SKILLS:
+            assert get_skill(hidden_name) is None, hidden_name
+            assert hidden_name not in active_registry, hidden_name
+            assert hidden_name not in listed_names, hidden_name
+            assert hidden_name not in cmd_map.values(), hidden_name
+            assert hidden_name in outside, hidden_name
+        assert "onboarding" in UPSTREAM_RESEARCH_GATED_SKILLS
+        assert len(UPSTREAM_RESEARCH_BUNDLE_SKILLS) == 21
+
+        # Non-research upstream bundles (service, deliverables) stay active
+        for kept_upstream in ("run-workflow", "langalpha-doc", "order-execution", "xlsx", "pdf"):
+            assert get_skill(kept_upstream) is not None, kept_upstream
+            assert kept_upstream not in outside, kept_upstream
+
+        # All 8 unflagged retained dalton-* skills stay active and synced to sandbox;
+        # dalton-market-watch follows the market_watch feature flag (Product Decision 1b).
+        for dalton_name in self._RETAINED_DALTON_SKILLS:
+            if dalton_name == "dalton-market-watch":
+                assert dalton_name in get_skill_registry(feature_resolver=lambda key: True)
+                continue
+            assert get_skill(dalton_name) is not None, dalton_name
+            assert dalton_name in listed_names, dalton_name
+            assert dalton_name not in outside, dalton_name
+
+    def test_core_and_explicit_override_enable_upstream_research_skills(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ptc_agent.agent.middleware.skills.dalton_registry import (
+            SUPERSEDED_UPSTREAM_SKILLS,
+            UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS,
+        )
+        from ptc_agent.agent.middleware.skills.registry import (
+            get_command_to_skill_map,
+            get_skill,
+            get_skill_registry,
+            list_skills,
+            skills_outside_sandbox,
+        )
+        from ptc_agent.config.plugins import bundles
+        from src.dalton.capabilities import (
+            effective_capabilities,
+            is_bundled_plugin_enabled_by_capability,
+            is_upstream_research_skills_enabled,
+        )
+
+        _clean_cap_env(monkeypatch, app_env="core")
+        assert is_upstream_research_skills_enabled() is True
+        assert "langalpha_research" in {b.name for b in bundles()}
+
+        core_listed = {s["name"] for s in list_skills()}
+        core_registry = get_skill_registry()
+        core_cmds = get_command_to_skill_map()
+        core_outside = skills_outside_sandbox()
+
+        # Decision 1: all 9 SUPERSEDED_UPSTREAM_SKILLS stay hidden in Core too
+        assert len(SUPERSEDED_UPSTREAM_SKILLS) == 9
+        for sup_name in SUPERSEDED_UPSTREAM_SKILLS:
+            assert get_skill(sup_name) is None, sup_name
+            assert sup_name not in core_registry, sup_name
+            assert sup_name not in core_listed, sup_name
+            assert sup_name not in core_cmds.values(), sup_name
+            assert sup_name in core_outside, sup_name
+
+        # Non-superseded 12 research skills + onboarding stay enabled in Core
+        assert len(UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS) == 13
+        for kept_name in UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS:
+            if kept_name == "market-watch":
+                assert kept_name in get_skill_registry(feature_resolver=lambda k: True)
+                continue
+            assert get_skill(kept_name) is not None, kept_name
+            if kept_name != "onboarding":
+                assert kept_name in core_listed, kept_name
+                assert kept_name not in core_outside, kept_name
+
+        # Explicit override re-enables the 12+1 under Everflow, still hiding the 9 superseded
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
+        assert is_upstream_research_skills_enabled() is True
+        assert "langalpha_research" in {b.name for b in bundles()}
+        assert get_skill("comps-analysis") is not None
+        assert get_skill("onboarding") is not None
+        for sup_name in SUPERSEDED_UPSTREAM_SKILLS:
+            assert get_skill(sup_name) is None, sup_name
+
+        # Pure OSS (DALTON_ENABLED=false): direct call, explicit effective_capabilities(),
+        # bundle loader, and registry all agree upstream research skills stay enabled
+        from ptc_agent.config.plugins import bundled_skill_dirs
+
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        monkeypatch.setenv("DALTON_ENABLED", "false")
+        oss_caps = effective_capabilities()
+        assert oss_caps == frozenset()
+        assert is_upstream_research_skills_enabled() is True
+        assert is_upstream_research_skills_enabled(capabilities=oss_caps) is True
+        assert is_bundled_plugin_enabled_by_capability("langalpha-research") is True
+        assert is_bundled_plugin_enabled_by_capability("langalpha-research", capabilities=oss_caps) is True
+        assert "langalpha_research" in {b.name for b in bundles()}
+        assert any(d.parent.name == "langalpha_research" for d in bundled_skill_dirs())
+        assert get_skill("comps-analysis") is not None
+        assert get_skill("onboarding") is not None
+        # Core explicit override disabling upstream_research_skills hides the 12+1
+        _clean_cap_env(monkeypatch, app_env="core")
+        monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "false")
+        assert is_upstream_research_skills_enabled() is False
+        assert "langalpha_research" not in {b.name for b in bundles()}
+        assert not any(d.parent.name == "langalpha_research" for d in bundled_skill_dirs())
+        assert get_skill("comps-analysis") is None
+        assert get_skill("onboarding") is None
+        assert "onboarding" in skills_outside_sandbox()
+
+    def test_dalton_market_watch_injects_body_and_instruction_in_everflow(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import ptc_agent.agent.middleware.skills.registry as reg_mod
+        from ptc_agent.agent.middleware.skills.content import SkillRequest, build_skill_content
+
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        monkeypatch.setattr(reg_mod, "is_feature_enabled_system", lambda key: key == "market_watch")
+
+        instruction = (
+            "Market watch mode is on for this message. If the central tickers are not yet "
+            "registered, register them with watch_market."
+        )
+        # Upstream market-watch is blocked in Everflow
+        assert build_skill_content([SkillRequest("market-watch", instruction)]) is None
+        # Dalton replacement loads cleanly and carries the watch instruction
+        loaded = build_skill_content([SkillRequest("dalton-market-watch", instruction)])
+        assert loaded is not None
+        assert loaded.loaded_skill_names == ["dalton-market-watch"]
+        assert f"[Instruction: {instruction}]" in loaded.content
+        assert "dalton-conventions" in loaded.content
+
+    @pytest.mark.asyncio
+    async def test_sandbox_sync_excludes_hidden_and_prunes_platform_lock_while_keeping_others(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        import os
+        import subprocess
+        from types import SimpleNamespace
+
+        from ptc_agent.agent.middleware.skills.lock import LOCK_FILE_VERSION
+        from ptc_agent.config.plugins import bundled_skill_dirs
+        from ptc_agent.core.paths import SandboxLayout
+        from ptc_agent.core.sandbox.assets import (
+            _collect_local_skill_names,
+            _prune_remote_skills,
+            _upload_skills,
+        )
+        from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+
+        _clean_cap_env(monkeypatch, app_env="dalton")
+
+        # 1. Fresh sandbox sync: local skill set excludes hidden upstream research skills & onboarding
+        local_names = await _collect_local_skill_names(
+            [str(d) for d in bundled_skill_dirs()],
+            disabled=frozenset(),
+        )
+        assert "comps-analysis" not in local_names
+        assert "research-conventions" not in local_names
+        assert "onboarding" not in local_names
+        assert "dalton-comps-analysis" in local_names
+        assert "dalton-conventions" in local_names
+
+        def _make_shell_sandbox(work_dir: Path) -> tuple[Any, Path]:
+            skills_dir = Path(SandboxLayout(str(work_dir)).skills)
+            skills_dir.mkdir(parents=True, exist_ok=True)
+            sandbox = create_autospec(PTCSandbox, instance=True)
+            sandbox._work_dir = str(work_dir)
+            sandbox.layout = SandboxLayout(str(work_dir))
+            sandbox.mcp_registry = None
+
+            class _LocalRuntime:
+                async def upload_file(self, content: bytes, dest_path: str) -> None:
+                    dest = Path(dest_path)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(content)
+
+                async def exec(
+                    self,
+                    command: str,
+                    *args: Any,
+                    env: dict[str, str] | None = None,
+                    **kwargs: Any,
+                ) -> Any:
+                    proc = subprocess.run(
+                        command,
+                        shell=True,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        env={**os.environ, **(env or {})},
+                    )
+                    return SimpleNamespace(
+                        stdout=proc.stdout, stderr=proc.stderr, exit_code=proc.returncode
+                    )
+
+            sandbox.runtime = _LocalRuntime()
+
+            async def _als_directory(path: str) -> list[dict[str, Any]]:
+                base = Path(path)
+                if not base.is_dir():
+                    return []
+                return [
+                    {"name": p.name, "is_dir": p.is_dir(), "path": str(p)}
+                    for p in sorted(base.iterdir())
+                    if not p.name.startswith(".")
+                ]
+
+            async def _runtime_call(fn: Any, *args: Any, retry_policy: Any = None, **kwargs: Any) -> Any:
+                return await fn(*args, **kwargs)
+
+            sandbox.als_directory.side_effect = _als_directory
+            sandbox._runtime_call.side_effect = _runtime_call
+            return sandbox, skills_dir
+
+        # 2. Missing or unreadable/empty lock (None / {}) -> all hidden skill dirs preserved untouched
+        sandbox_a, skills_a = _make_shell_sandbox(tmp_path / "case_no_lock")
+        for name in ("comps-analysis", "onboarding"):
+            (skills_a / name).mkdir()
+            (skills_a / name / "SKILL.md").write_text(f"---\nname: {name}\n---\n", encoding="utf-8")
+
+        for unreadable_lock in (None, {}):
+            failed_a = await _prune_remote_skills(
+                sandbox_a,
+                local_names,
+                existing_lock=unreadable_lock,
+            )
+            assert failed_a == set()
+        assert (skills_a / "comps-analysis" / "SKILL.md").is_file()
+        assert (skills_a / "onboarding" / "SKILL.md").is_file()
+
+        # 3. Lock present:
+        #    - comps-analysis: owner=platform -> deleted and lock entry dropped on sync
+        #    - onboarding: missing from lock -> preserved untouched
+        #    - research-conventions: owner=user -> preserved untouched (and lock entry kept)
+        #    - market-watch: workspace-linked -> preserved untouched (and lock entry kept)
+        sandbox_b, skills_b = _make_shell_sandbox(tmp_path / "case_with_lock")
+        for name in ("comps-analysis", "onboarding", "research-conventions", "market-watch"):
+            (skills_b / name).mkdir()
+            (skills_b / name / "SKILL.md").write_text(f"---\nname: {name}\n---\n", encoding="utf-8")
+        lock_b = {
+            "comps-analysis": {"owner": "platform", "source": "platform", "sourceType": "platform"},
+            "research-conventions": {"owner": "user", "source": "user/repo", "sourceType": "github"},
+            "market-watch": {
+                "owner": "user",
+                "source": "workspace",
+                "sourceType": "local",
+                "sync": {"linkedSkillId": "ws-skill-1"},
+            },
+        }
+        (skills_b / "skills-lock.json").write_text(
+            json.dumps({"version": LOCK_FILE_VERSION, "skills": lock_b}),
+            encoding="utf-8",
+        )
+        failed_b = await _prune_remote_skills(
+            sandbox_b,
+            local_names,
+            existing_lock=lock_b,
+        )
+        assert failed_b == set()
+        assert not (skills_b / "comps-analysis").exists()
+        assert (skills_b / "onboarding" / "SKILL.md").is_file()
+        assert (skills_b / "research-conventions" / "SKILL.md").is_file()
+        assert (skills_b / "market-watch" / "SKILL.md").is_file()
+
+        # Following upload merges lock so pruned platform hidden skill entry is removed
+        local_root = tmp_path / "local_skills"
+        (local_root / "dalton-conventions").mkdir(parents=True)
+        (local_root / "dalton-conventions" / "SKILL.md").write_text(
+            "---\nname: dalton-conventions\ndescription: core\n---\nBody.\n",
+            encoding="utf-8",
+        )
+        mini_manifest = {
+            "files": {"dalton-conventions/SKILL.md": "abc"},
+            "skills": {
+                "dalton-conventions": {
+                    "lock_entry": {
+                        "name": "dalton-conventions",
+                        "owner": "platform",
+                        "source": "platform",
+                        "sourceType": "platform",
+                    }
+                }
+            },
+        }
+        merged_lock, collisions = await _upload_skills(
+            sandbox_b,
+            [str(local_root)],
+            manifest=mini_manifest,
+            existing_lock=lock_b,
+            failed_prunes=failed_b,
+        )
+        assert collisions == set()
+        assert merged_lock is not None
+        updated_lock = json.loads((skills_b / "skills-lock.json").read_text(encoding="utf-8"))["skills"]
+        assert "comps-analysis" not in updated_lock
+        assert "dalton-conventions" in updated_lock
+        assert "research-conventions" in updated_lock
+        assert "market-watch" in updated_lock
+
+    def test_shared_upstream_skills_render_capability_aware_cross_references(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from src.dalton.content_assembly import read_assembled_text
+
+        xlsx_path = REPO_ROOT / "plugins/langalpha_deliverables/skills/xlsx/SKILL.md"
+        order_path = REPO_ROOT / "plugins/langalpha_service/skills/order-execution/SKILL.md"
+
+        # Everflow (upstream_research_skills off): routes to Dalton skills, no hidden upstream refs
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        ef_xlsx = read_assembled_text(xlsx_path)
+        ef_order = read_assembled_text(order_path)
+        assert "DALTON-HOOK" not in ef_xlsx and "DALTON_CAP" not in ef_xlsx
+        assert "DALTON-HOOK" not in ef_order and "DALTON_CAP" not in ef_order
+        assert "dalton-model" in ef_xlsx and "dalton-comps-analysis" in ef_xlsx
+        assert "`dcf-model`" not in ef_xlsx and "`3-statements`" not in ef_xlsx and "`comps-analysis`" not in ef_xlsx
+        assert "`dalton-market-watch`" in ef_order
+        assert "`dalton-thesis-delta`" in ef_order and "`dalton-agenda`" in ef_order
+        assert "`market-watch`" not in ef_order and "`thesis-tracker`" not in ef_order
+
+        # Core (upstream_research_skills on): preserves available upstream model & watch refs
+        _clean_cap_env(monkeypatch, app_env="core")
+        core_xlsx = read_assembled_text(xlsx_path)
+        core_order = read_assembled_text(order_path)
+        assert "`dcf-model`" in core_xlsx and "`3-statements`" in core_xlsx and "`comps-analysis`" in core_xlsx
+        assert "`market-watch`" in core_order
+
+        # Pure OSS (DALTON_ENABLED=false): also preserves upstream refs
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        monkeypatch.setenv("DALTON_ENABLED", "false")
+        oss_xlsx = read_assembled_text(xlsx_path)
+        oss_order = read_assembled_text(order_path)
+        assert "`dcf-model`" in oss_xlsx and "`3-statements`" in oss_xlsx and "`comps-analysis`" in oss_xlsx
+        assert "`market-watch`" in oss_order and "`thesis-tracker`" not in oss_order
+        assert "`dalton-thesis-delta`" in oss_order and "`dalton-agenda`" in oss_order
+
+    @pytest.mark.asyncio
+    async def test_sandbox_sync_continues_when_hidden_skill_prune_fails(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        from unittest.mock import patch
+
+        import ptc_agent.core.sandbox.assets as assets_mod
+        from ptc_agent.config.core import (
+            CoreConfig,
+            DaytonaConfig,
+            FilesystemConfig,
+            LoggingConfig,
+            MCPConfig,
+            SandboxConfig,
+            SecurityConfig,
+        )
+        from ptc_agent.core.project_context import ProjectContext
+        from ptc_agent.core.sandbox.migration import CURRENT_LAYOUT_VERSION
+        from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+        from ptc_agent.core.sandbox.runtime import SandboxRuntime
+        from tests.unit.core.sandbox.fake_provider import fake_provider
+
+        _clean_cap_env(monkeypatch, app_env="dalton")
+
+        config = CoreConfig(
+            sandbox=SandboxConfig(daytona=DaytonaConfig(api_key="test-key")),
+            security=SecurityConfig(),
+            mcp=MCPConfig(servers=[]),
+            logging=LoggingConfig(),
+            filesystem=FilesystemConfig(),
+        )
+        with patch(
+            "ptc_agent.core.sandbox.ptc_sandbox.create_provider",
+            return_value=fake_provider(),
+        ):
+            sandbox = PTCSandbox(config=config)
+        sandbox._work_dir = "/home/workspace"
+        sandbox.mcp_registry = (
+            create_autospec(sandbox.mcp_registry, instance=True)
+            if sandbox.mcp_registry is not None
+            else type("Reg", (), {})()
+        )
+        sandbox._compute_tool_schema_hash = lambda: "schema"
+        runtime = create_autospec(SandboxRuntime, instance=True)
+        runtime.working_dir = "/home/workspace"
+        sandbox.runtime = runtime
+        sandbox._wait_ready = create_autospec(sandbox._wait_ready, return_value=None)
+        sandbox.ensure_sandbox_ready = create_autospec(sandbox.ensure_sandbox_ready, return_value=None)
+        sandbox._prune_disabled_tool_modules = create_autospec(sandbox._prune_disabled_tool_modules, return_value=None)
+        sandbox._read_unified_manifest = create_autospec(sandbox._read_unified_manifest, return_value=None)
+        sandbox._install_tool_modules = create_autospec(sandbox._install_tool_modules, return_value=None)
+        sandbox._start_internal_mcp_servers = create_autospec(sandbox._start_internal_mcp_servers, return_value=None)
+        sandbox._write_unified_manifest = create_autospec(sandbox._write_unified_manifest, return_value=None)
+        sandbox._cleanup_legacy_manifests = create_autospec(sandbox._cleanup_legacy_manifests, return_value=None)
+        sandbox._upload_mcp_server_files_impl = create_autospec(sandbox._upload_mcp_server_files_impl, return_value=set())
+        sandbox._prune_mcp_server_files = create_autospec(sandbox._prune_mcp_server_files, return_value=None)
+        sandbox._upload_internal_packages = create_autospec(sandbox._upload_internal_packages, return_value=None)
+        sandbox._download_skills_lock = create_autospec(
+            sandbox._download_skills_lock,
+            return_value={"comps-analysis": {"owner": "platform", "sourceType": "platform"}},
+        )
+        sandbox._upload_skills = create_autospec(sandbox._upload_skills, return_value=({}, set()))
+
+        skill_dir = tmp_path / "skills" / "dalton-conventions"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: dalton-conventions\n---\nBody.\n")
+        project = ProjectContext("ws-1", "acme-ab12")
+
+        # Attempt 1: prune fails on a hidden skill -> sync continues without raising,
+        # writes manifest with prune_failures folded in so next sync retries, and
+        # passes failed_prunes to _upload_skills so lock ownership is retained.
+        sandbox._prune_remote_skills = create_autospec(
+            sandbox._prune_remote_skills, return_value={"comps-analysis"}
+        )
+        run_migrations = create_autospec(
+            assets_mod.run_layout_migrations, return_value=CURRENT_LAYOUT_VERSION
+        )
+        with patch("ptc_agent.core.sandbox.assets.run_layout_migrations", run_migrations):
+            result = await sandbox.sync_sandbox_assets(
+                reusing_sandbox=True,
+                project=project,
+                skill_dirs=[str(tmp_path / "skills")],
+            )
+        assert "skills" in result.refreshed_modules
+        sandbox._write_unified_manifest.assert_awaited_once()
+        written_manifest = sandbox._write_unified_manifest.await_args.args[0]
+        assert written_manifest["modules"]["skills"]["prune_failures"] == ["comps-analysis"]
+        assert sandbox._upload_skills.await_args.kwargs["failed_prunes"] == {"comps-analysis"}
+
+        # Attempt 2: prune succeeds on retry -> manifest is written cleanly without prune_failures
+        sandbox._write_unified_manifest.reset_mock()
+        sandbox._prune_remote_skills.return_value = set()
+        with patch("ptc_agent.core.sandbox.assets.run_layout_migrations", run_migrations):
+            await sandbox.sync_sandbox_assets(
+                reusing_sandbox=True,
+                project=project,
+                skill_dirs=[str(tmp_path / "skills")],
+            )
+        sandbox._write_unified_manifest.assert_awaited_once()
+        retry_manifest = sandbox._write_unified_manifest.await_args.args[0]
+        assert "prune_failures" not in retry_manifest["modules"]["skills"]

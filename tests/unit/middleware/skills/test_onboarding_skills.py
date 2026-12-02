@@ -54,6 +54,12 @@ FIRST_TASK = (
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 
 
+@pytest.fixture(autouse=True)
+def _enable_upstream_research_skills(monkeypatch):
+    # DALTON-HOOK(skills-registry): exercise upstream onboarding & portfolio-diagnosis when enabled
+    monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
+
+
 def _body(shipped_skill_md) -> str:
     return shipped_skill_md("onboarding").read_text(encoding="utf-8")
 

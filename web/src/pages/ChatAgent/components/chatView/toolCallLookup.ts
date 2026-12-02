@@ -1,5 +1,5 @@
 import { useCallback } from 'react';
-import type { ProvenanceRecord, SubagentTaskRecord } from '@/types/chat';
+import type { ProvenanceRecord, RunModel, SubagentTaskRecord } from '@/types/chat'; // DALTON-HOOK(subagent-actual-model)
 import type { ToolCallLike } from '../../utils/fileRefResolver';
 import type { ToolCallProcessRecord } from '../ToolCallDetailView';
 
@@ -16,9 +16,18 @@ export interface TranscriptMessage {
   provenanceRecords?: Record<string, ProvenanceRecord>;
 }
 
-// A spawn's record with its task's outcome on it, one copy per record and
-// status: a reader comparing reads then sees a change only when there is one.
-const withTaskStatus = new WeakMap<ToolCallProcessRecord, { status: string | null; proc: ToolCallProcessRecord }>();
+// A spawn's record with its task's outcome (and actual model) on it, one copy
+// per record, status, and model key: a reader comparing reads then sees a change
+// only when there is one.
+const withTaskStatus = new WeakMap<
+  ToolCallProcessRecord,
+  { status: string | null; modelKey: string; proc: ToolCallProcessRecord }
+>();
+
+function modelCacheKey(model: RunModel | undefined): string { // DALTON-HOOK(subagent-actual-model)
+  if (!model) return '';
+  return `${model.id}|${model.provider ?? ''}|${model.effort ?? ''}|${model.displayName ?? ''}`;
+}
 
 /**
  * A tool call's record as a transcript holds it now, so a surface that shows
@@ -29,7 +38,11 @@ const withTaskStatus = new WeakMap<ToolCallProcessRecord, { status: string | nul
  * task it started does; the outcome the detail view reports lives on the
  * message's task record and rides along as `_subagentStatus`.
  */
-function findToolCallProcess(messages: readonly TranscriptMessage[], toolCallId: string): ToolCallProcessRecord | undefined {
+function findToolCallProcess(
+  messages: readonly TranscriptMessage[],
+  toolCallId: string,
+  resolveSubagentModel?: (toolCallId: string) => RunModel | undefined, // DALTON-HOOK(subagent-actual-model)
+): ToolCallProcessRecord | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     const proc = msg.toolCallProcesses?.[toolCallId] as ToolCallProcessRecord | undefined;
@@ -37,10 +50,16 @@ function findToolCallProcess(messages: readonly TranscriptMessage[], toolCallId:
     const task = msg.subagentTasks?.[toolCallId];
     if (!task) return proc;
     const status = task.status || null;
+    const subagentModel = resolveSubagentModel?.(toolCallId);
+    const modelKey = modelCacheKey(subagentModel);
     const kept = withTaskStatus.get(proc);
-    if (kept && kept.status === status) return kept.proc;
-    const next = { ...proc, _subagentStatus: status };
-    withTaskStatus.set(proc, { status, proc: next });
+    if (kept && kept.status === status && kept.modelKey === modelKey) return kept.proc;
+    const next: ToolCallProcessRecord = {
+      ...proc,
+      _subagentStatus: status,
+      ...(subagentModel ? { _subagentModel: subagentModel } : {}),
+    };
+    withTaskStatus.set(proc, { status, modelKey, proc: next });
     return next;
   }
   return undefined;
@@ -50,11 +69,12 @@ export function findInTranscripts(
   messages: readonly TranscriptMessage[],
   subagentTranscripts: readonly (readonly TranscriptMessage[])[],
   toolCallId: string,
+  resolveSubagentModel?: (toolCallId: string) => RunModel | undefined, // DALTON-HOOK(subagent-actual-model)
 ): ToolCallProcessRecord | undefined {
-  const own = findToolCallProcess(messages, toolCallId);
+  const own = findToolCallProcess(messages, toolCallId, resolveSubagentModel);
   if (own) return own;
   for (const transcript of subagentTranscripts) {
-    const proc = findToolCallProcess(transcript, toolCallId);
+    const proc = findToolCallProcess(transcript, toolCallId, resolveSubagentModel);
     if (proc) return proc;
   }
   return undefined;
@@ -73,9 +93,10 @@ export const NO_TRANSCRIPTS: readonly (readonly TranscriptMessage[])[] = [];
 export function useToolCallLookup(
   messages: readonly TranscriptMessage[],
   subagentTranscripts: readonly (readonly TranscriptMessage[])[] = NO_TRANSCRIPTS,
+  resolveSubagentModel?: (toolCallId: string) => RunModel | undefined, // DALTON-HOOK(subagent-actual-model)
 ): (toolCallId: string) => ToolCallProcessRecord | undefined {
   return useCallback(
-    (toolCallId: string) => findInTranscripts(messages, subagentTranscripts, toolCallId),
-    [messages, subagentTranscripts],
+    (toolCallId: string) => findInTranscripts(messages, subagentTranscripts, toolCallId, resolveSubagentModel),
+    [messages, subagentTranscripts, resolveSubagentModel],
   );
 }

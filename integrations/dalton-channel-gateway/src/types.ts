@@ -280,7 +280,12 @@ export interface NativeCommandResponder {
   readonly receivedAtMs: number;
   readonly expiresAtMs: number;
   isExpired(): boolean;
-  sendPrivateReply(text: string): Promise<{
+  sendPrivateReply(
+    text: string,
+    options?: {
+      components?: Array<Record<string, unknown>>;
+    },
+  ): Promise<{
     outcome: NativeInteractionReplyOutcome;
     status?: number;
     discordCode?: number;
@@ -342,9 +347,104 @@ export interface NativeAutocompleteInteractionEvent {
   responder: NativeAutocompleteResponder;
 }
 
+export interface NativeComponentInteractionEvent {
+  kind: "message_component";
+  platform: "discord";
+  interactionId: string;
+  requestKey: string;
+  applicationId: string;
+  customId: string;
+  componentType: number;
+  values: string[];
+  platformUserId: string;
+  platformUsername?: string;
+  chatType: "dm" | "group";
+  chatAddress: string;
+  chatId: string;
+  chatName?: string;
+  threadScopeKey: string;
+  rawPayload: Record<string, unknown>;
+  responder: NativeCommandResponder;
+}
+
+export interface NativeMessageContextCommandResponder {
+  readonly receivedAtMs: number;
+  readonly deadlineMs: number;
+  respondModal(modal: {
+    title: string;
+    custom_id: string;
+    components: Array<Record<string, unknown>>;
+  }): Promise<{
+    outcome: NativeInteractionAckOutcome;
+    status?: number;
+    discordCode?: number;
+    retryAfterMs?: number;
+    reason?: string;
+  }>;
+  respondEphemeralMessage(text: string): Promise<{
+    outcome: NativeInteractionAckOutcome;
+    status?: number;
+    discordCode?: number;
+    retryAfterMs?: number;
+    reason?: string;
+  }>;
+}
+
+export interface NativeMessageContextCommandInteractionEvent {
+  kind: "message_context_command";
+  platform: "discord";
+  interactionId: string;
+  applicationId: string;
+  commandName: string;
+  targetMessageId: string;
+  platformUserId: string;
+  platformUsername?: string;
+  chatType: "dm" | "group";
+  chatAddress: string;
+  chatId: string;
+  chatName?: string;
+  guildId?: string;
+  channelId: string;
+  channelType?: number;
+  parentId?: string;
+  parentChannelType?: number;
+  isThread: boolean;
+  threadScopeKey: string;
+  rawPayload: Record<string, unknown>;
+  responder: NativeMessageContextCommandResponder;
+}
+
+export interface NativeModalSubmitInteractionEvent {
+  kind: "modal_submit";
+  platform: "discord";
+  interactionId: string;
+  requestKey: string;
+  applicationId: string;
+  customId: string;
+  draftNonce: string;
+  question: string;
+  deliveryMode: "dm" | "public_thread";
+  platformUserId: string;
+  platformUsername?: string;
+  chatType: "dm" | "group";
+  chatAddress: string;
+  chatId: string;
+  chatName?: string;
+  guildId?: string;
+  channelId: string;
+  parentId?: string;
+  isThread: boolean;
+  threadScopeKey: string;
+  rawPayload: Record<string, unknown>;
+  responder: NativeCommandResponder;
+}
+
 export type NativeInteractionEvent =
   | NativeCommandInteractionEvent
-  | NativeAutocompleteInteractionEvent;
+  | NativeAutocompleteInteractionEvent
+  | NativeComponentInteractionEvent
+  | NativeMessageContextCommandInteractionEvent
+  | NativeModalSubmitInteractionEvent;
 
 // ---------------------------------------------------------------------------
 // `/agent/*` Request & Response Shapes (§1.2.1 ~ §1.2.7)
@@ -416,6 +516,7 @@ export interface AgentSendResponse {
   duplicate: boolean;
   message: string;
   files: AgentSendFileOutcome[];
+  error_detail?: string | null;
   channel_fallback_notice_delivered?: boolean;
 }
 
