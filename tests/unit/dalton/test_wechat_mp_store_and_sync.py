@@ -1304,8 +1304,8 @@ def test_error_sanitization_same_day_failure_dedup_and_mid_read_disconnect(tmp_p
     last_sync_raw = (store.home / "last_sync.json").read_text(encoding="utf-8")
     assert "supersecret" not in last_sync_raw and "LEAK_ME_NOT" not in last_sync_raw
     assert "supersecret" not in (store.get_sync_states()["INST_Z"]["last_error"] or "")
-    assert r1["account_errors"]["INST_Z"] == ["ae_leak: E_OTHER"]
-    assert r2["account_errors"]["INST_Z"] == ["ae_leak: E_OTHER"]
+    assert r1["account_errors"]["INST_Z"] == [{"doc_id": "ae_leak", "error": "E_OTHER"}]
+    assert r2["account_errors"]["INST_Z"] == [{"doc_id": "ae_leak", "error": "E_OTHER"}]
 
     # Also verify embed error sanitization
     store.capture(
@@ -1765,3 +1765,494 @@ def test_mcp_call_transport_and_http_auth_mapping(monkeypatch: pytest.MonkeyPatc
     # Non-JSON response -> E_MCP_INVALID_RESPONSE
     with pytest.raises(sync_mod.AlphaEngineError, match="^E_MCP_INVALID_RESPONSE$"):
         _run_with(_FakeResp(b"not-json"))
+
+
+def test_attribution_fallback_by_name_and_unattributed_blocks_month_completion(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [
+            {"name": "本分阿卓", "institution_id": "INST_A", "enabled": True},
+            {"name": "午夜巴黎 v", "institution_id": "INST_P", "enabled": True},
+        ],
+    )
+
+    # 1. Daily sync: missing institution_id matches institution_name/sources (strip spaces, ignore case);
+    #    unmatched item is counted in unattributed_count.
+    store_sync = store_mod.Store(root=tmp_path / "sync", code_root=CODE_ROOT)
+
+    def sync_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            return {
+                "results": [
+                    {
+                        "doc_id": "d_by_sources",
+                        "title": "按 sources 匹配",
+                        "publish_time": "2026-12-01 09:00:00",
+                        "sources": [" 本分阿卓 "],
+                    },
+                    {
+                        "doc_id": "d_by_inst_name",
+                        "title": "按 institution_name 匹配",
+                        "publish_time": "2026-12-02 09:00:00",
+                        "institution_name": "午夜巴黎V",
+                    },
+                    {
+                        "doc_id": "d_unknown",
+                        "title": "未知来源",
+                        "publish_time": "2026-12-02 10:00:00",
+                        "sources": ["神秘未知号"],
+                    },
+                ],
+                "has_more": False,
+                "cursor": None,
+            }
+        if name == "get_document":
+            return {"text": f"Body {args['doc_id']}", "next_offset": None, "complete": True, "metadata": {}}
+        raise AssertionError(name)
+
+    res_sync = sync_mod.run_sync(
+        store=store_sync,
+        accounts_path=acc_file,
+        today="2026-12-02",
+        mcp_fn=sync_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=False,
+    )
+    assert res_sync["ok"] is True
+    assert res_sync["found"] == 2
+    assert res_sync["captured_new"] == 2
+    assert res_sync["unattributed_count"] == 1
+    with store_sync.connect() as conn:
+        rows = {
+            r["ae_doc_id"]: (r["institution_id"], r["account_name"])
+            for r in conn.execute("SELECT ae_doc_id, institution_id, account_name FROM documents").fetchall()
+        }
+    assert rows["d_by_sources"] == ("INST_A", "本分阿卓")
+    assert rows["d_by_inst_name"] == ("INST_P", "午夜巴黎 v")
+
+    # 2. Backfill: month with unattributed search result logs warning and is NOT marked completed.
+    store_bf = store_mod.Store(root=tmp_path / "bf", code_root=CODE_ROOT)
+
+    def bf_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            d_from = args["date_from"]
+            if d_from.startswith("2026-10"):
+                return {
+                    "results": [
+                        {
+                            "doc_id": "bf_oct_ok",
+                            "title": "Oct OK",
+                            "publish_time": "2026-10-10 09:00:00",
+                            "sources": ["本分阿卓"],
+                        },
+                        {
+                            "doc_id": "bf_oct_unattr",
+                            "title": "Oct Unattributed",
+                            "publish_time": "2026-10-11 09:00:00",
+                            "sources": ["对不上的号"],
+                        },
+                    ],
+                    "has_more": False,
+                    "cursor": None,
+                }
+            if d_from.startswith("2026-11"):
+                return {
+                    "results": [
+                        {
+                            "doc_id": "bf_nov_ok",
+                            "title": "Nov OK",
+                            "publish_time": "2026-11-10 09:00:00",
+                            "sources": ["午夜巴黎V"],
+                        }
+                    ],
+                    "has_more": False,
+                    "cursor": None,
+                }
+            return {"results": [], "has_more": False, "cursor": None}
+        if name == "get_document":
+            return {"text": f"BF {args['doc_id']}", "next_offset": None, "complete": True, "metadata": {}}
+        raise AssertionError(name)
+
+    with caplog.at_level("WARNING"):
+        res_bf = sync_mod.run_backfill(
+            store=store_bf,
+            accounts_path=acc_file,
+            since="2026-10-01",
+            today="2026-11-30",
+            mcp_fn=bf_mcp,
+            embed_fn=_fake_embed,
+            enqueue_images=False,
+        )
+    assert res_bf["unattributed_count"] == 1
+    assert res_bf["captured_new"] == 2
+    assert res_bf["status"] == "in_progress"
+    completed = res_bf["backfill_state"]["completed_months"]
+    assert "2026-10" not in completed
+    assert completed["2026-11"] == ["INST_A", "INST_P"]
+    assert any("2026-10" in rec.message and "unattributed" in rec.message for rec in caplog.records)
+
+
+def test_persistent_no_access_exit_vs_quota_stop(tmp_path: Path) -> None:
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [{"name": "本分阿卓", "institution_id": "INST_A", "enabled": True}],
+    )
+
+    # 1. Daily sync: 2 consecutive runs with 无查看权限 (without quota wording) marks no_access & unblocks next doc
+    store_sync = store_mod.Store(root=tmp_path / "sync", code_root=CODE_ROOT)
+    sync_calls: list[str] = []
+    alerts: list[dict[str, Any]] = []
+
+    def no_access_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            return {
+                "results": [
+                    {"doc_id": "doc_locked", "title": "无权限篇", "publish_time": "2026-12-01 09:00:00", "institution_id": ["INST_A"]},
+                    {"doc_id": "doc_after", "title": "后续正常篇", "publish_time": "2026-12-02 09:00:00", "institution_id": ["INST_A"]},
+                ],
+                "has_more": False,
+                "cursor": None,
+            }
+        if name == "get_document":
+            sync_calls.append(args["doc_id"])
+            if args["doc_id"] == "doc_locked":
+                raise sync_mod.AlphaEngineError("无查看权限，请联系管理员开通")
+            return {"text": "正常文章正文", "next_offset": None, "complete": True, "metadata": {}}
+        raise AssertionError(name)
+
+    r1 = sync_mod.run_sync(
+        store=store_sync,
+        accounts_path=acc_file,
+        today="2026-12-02",
+        mcp_fn=no_access_mcp,
+        embed_fn=_fake_embed,
+        alert_sender=lambda p: (alerts.append(p), True)[1],
+    )
+    assert r1["ok"] is True
+    assert r1["quota_hit"] is False
+    assert r1["no_access_count"] == 0
+    assert r1["captured_new"] == 0
+    assert sync_calls == ["doc_locked"]
+    assert alerts == []
+    assert store_sync.status()["documents"] == 0
+
+    r2 = sync_mod.run_sync(
+        store=store_sync,
+        accounts_path=acc_file,
+        today="2026-12-02",
+        mcp_fn=no_access_mcp,
+        embed_fn=_fake_embed,
+        alert_sender=lambda p: (alerts.append(p), True)[1],
+    )
+    assert r2["ok"] is True
+    assert r2["no_access_count"] == 1
+    assert r2["captured_new"] == 1
+    assert sync_calls == ["doc_locked", "doc_locked", "doc_after"]
+    assert alerts == []
+    st = store_sync.status()
+    assert st["no_access_documents"] == 1
+    assert st["indexed_documents"] == 1
+    # doc_locked was NOT enqueued for images
+    queue_files = list((store_sync.root / "state" / "research-images" / "queue").glob("*.json"))
+    assert len(queue_files) == 1
+    assert json.loads(queue_files[0].read_text(encoding="utf-8"))["doc_key"] == "alphaengine:doc_after"
+
+    # Run 3: doc_locked is already recorded as no_access -> skipped with 0 reads
+    sync_calls.clear()
+    r3 = sync_mod.run_sync(
+        store=store_sync,
+        accounts_path=acc_file,
+        today="2026-12-02",
+        mcp_fn=no_access_mcp,
+        embed_fn=_fake_embed,
+    )
+    assert sync_calls == []
+    assert r3["reads_used"] == 0
+
+    # 2. Backfill: 2nd run marks no_access, reads subsequent article, and completes the month
+    store_bf = store_mod.Store(root=tmp_path / "bf", code_root=CODE_ROOT)
+    bf_r1 = sync_mod.run_backfill(
+        store=store_bf,
+        accounts_path=acc_file,
+        since="2026-12-01",
+        today="2026-12-02",
+        mcp_fn=no_access_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=False,
+    )
+    assert bf_r1["status"] == "in_progress"
+    assert bf_r1["no_access_count"] == 0
+    assert "2026-12" not in bf_r1["backfill_state"]["completed_months"]
+
+    bf_r2 = sync_mod.run_backfill(
+        store=store_bf,
+        accounts_path=acc_file,
+        since="2026-12-01",
+        today="2026-12-02",
+        mcp_fn=no_access_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=False,
+    )
+    assert bf_r2["status"] == "completed"
+    assert bf_r2["no_access_count"] == 1
+    assert bf_r2["captured_new"] == 1
+    assert bf_r2["backfill_state"]["completed_months"]["2026-12"] == ["INST_A"]
+
+    # 3. Quota wording ("无查看权限或额度已达上限") still stops for the day and NEVER marks no_access
+    store_q = store_mod.Store(root=tmp_path / "quota", code_root=CODE_ROOT)
+
+    def quota_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            return {
+                "results": [
+                    {"doc_id": "doc_q", "title": "额度停", "publish_time": "2026-12-02 09:00:00", "institution_id": ["INST_A"]},
+                ],
+                "has_more": False,
+                "cursor": None,
+            }
+        raise sync_mod.AlphaEngineError("无查看权限或额度已达上限")
+
+    for _ in range(2):
+        rq = sync_mod.run_sync(
+            store=store_q,
+            accounts_path=acc_file,
+            today="2026-12-02",
+            mcp_fn=quota_mcp,
+            embed_fn=_fake_embed,
+            enqueue_images=False,
+        )
+        assert rq["quota_hit"] is True
+        assert rq["no_access_count"] == 0
+    assert store_q.status()["no_access_documents"] == 0
+
+
+def test_image_worker_mcp_auth_and_transport_error_halts_preserves_attempts_and_alerts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripts_dir = str(CODE_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import research_image_ingest
+    import research_images
+
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [{"name": "本分阿卓", "institution_id": "INST_A", "enabled": True}],
+    )
+
+    def empty_mcp(name: str, _args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        return {"results": [], "has_more": False, "cursor": None}
+
+    for label, exc_factory, expected_code, expected_alert_code in (
+        (
+            "http401",
+            lambda: urllib.error.HTTPError("http://127.0.0.1:8950/mcp", 401, "Unauthorized", {}, None),
+            "E_AUTH_REQUIRED",
+            "alphaengine_login_required",
+        ),
+        (
+            "transport",
+            lambda: http.client.IncompleteRead(b"cut"),
+            "E_MCP_UNREACHABLE",
+            "backup_failed",
+        ),
+    ):
+        case_root = tmp_path / label
+        store = store_mod.Store(root=case_root, code_root=CODE_ROOT)
+        store.ensure_schema()
+        for k in ("img_a", "img_b"):
+            research_images.enqueue(
+                "wechat-mp",
+                f"alphaengine:{k}",
+                "tmtb",
+                {"doc_id": k},
+                {"title": k, "date": "2026-12-02"},
+                root=case_root,
+            )
+
+        attempted_docs: list[str] = []
+
+        def fake_discover(
+            job: dict[str, Any], _store: Any, _attempted: list[str] = attempted_docs
+        ) -> list[dict[str, Any]]:
+            _attempted.append(job["doc_key"])
+            # Go through real research_image_ingest.mcp() to verify HTTP 401 / transport classification
+            research_image_ingest.mcp("download_document", {"doc_id": job["payload"]["doc_id"]})
+            return []
+
+        def failing_urlopen(_req: Any, timeout: int = 35, _factory: Any = exc_factory) -> Any:
+            _ = timeout
+            raise _factory()
+
+        monkeypatch.setattr(research_image_ingest, "discover", fake_discover)
+        monkeypatch.setattr(research_image_ingest.urllib.request, "urlopen", failing_urlopen)
+
+        img_store = research_images.ImageStore(root=case_root, code_root=CODE_ROOT)
+        alerts: list[dict[str, Any]] = []
+
+        res = sync_mod.run_sync(
+            store=store,
+            accounts_path=acc_file,
+            today="2026-12-02",
+            mcp_fn=empty_mcp,
+            embed_fn=_fake_embed,
+            alert_sender=lambda p, _alerts=alerts: (_alerts.append(p), True)[1],
+            drain_images=True,
+            image_drainer=lambda mj, _img_store=img_store: research_image_ingest.process(
+                _img_store, source="wechat-mp", seconds=30, max_images=48, max_jobs=mj
+            ),
+        )
+        # Worker stopped after the 1st job and returned whitelisted error code
+        assert len(attempted_docs) == 1
+        assert res["image_drain"]["ok"] is False
+        assert res["image_drain"]["error"] == expected_code
+        # Sync side treated it as alphaengine_unavailable and sent ops alert
+        assert res["ok"] is False
+        assert res["status"] == "alphaengine_unavailable"
+        assert res["error"] == expected_code
+        assert len(alerts) == 1
+        assert alerts[0]["code"] == expected_alert_code
+        if expected_code == "E_MCP_UNREACHABLE":
+            assert "E_MCP_UNREACHABLE" in (alerts[0].get("detail") or "")
+
+        # Failed job did NOT increment attempts -> automatically retried after recovery!
+        queue_jobs = [
+            json.loads(qf.read_text(encoding="utf-8"))
+            for qf in (case_root / "state" / "research-images" / "queue").glob("*.json")
+        ]
+        assert all(j["attempts"] == 0 for j in queue_jobs)
+        errored = [j for j in queue_jobs if j.get("error") == expected_code]
+        assert len(errored) == 1
+
+        # Recovery: normal drain without retry=True picks up both jobs and completes them
+        monkeypatch.setattr(research_image_ingest, "discover", lambda _job, _store: [])
+        recovered = research_image_ingest.process(img_store, source="wechat-mp", seconds=30, max_images=48, max_jobs=10)
+        assert recovered["ok"] is True
+        assert recovered["pending_jobs"] == 0
+        assert len(recovered["jobs"]) == 2
+
+
+def test_pagination_has_more_without_cursor_not_exhausted(tmp_path: Path) -> None:
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [{"name": "本分阿卓", "institution_id": "INST_A", "enabled": True}],
+    )
+
+    def broken_page_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            return {
+                "results": [
+                    {
+                        "doc_id": "doc_p1",
+                        "title": "缺游标页",
+                        "publish_time": "2026-11-15 09:00:00",
+                        "institution_id": ["INST_A"],
+                    }
+                ],
+                "has_more": True,
+                "cursor": None,
+            }
+        if name == "get_document":
+            return {"text": "正文", "next_offset": None, "complete": True, "metadata": {}}
+        raise AssertionError(name)
+
+    # Daily sync reports list_exhausted=False
+    store_s = store_mod.Store(root=tmp_path / "sync", code_root=CODE_ROOT)
+    rs = sync_mod.run_sync(
+        store=store_s,
+        accounts_path=acc_file,
+        today="2026-11-20",
+        mcp_fn=broken_page_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=False,
+    )
+    assert rs["list_exhausted"] is False
+    assert rs["captured_new"] == 1
+
+    # Backfill does NOT mark month completed when has_more=True and cursor is missing
+    store_b = store_mod.Store(root=tmp_path / "bf", code_root=CODE_ROOT)
+    rb = sync_mod.run_backfill(
+        store=store_b,
+        accounts_path=acc_file,
+        since="2026-11-01",
+        today="2026-11-20",
+        mcp_fn=broken_page_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=False,
+    )
+    assert rb["list_exhausted"] is False
+    assert rb["status"] == "in_progress"
+    assert "2026-11" not in rb["backfill_state"]["completed_months"]
+
+
+def test_account_errors_structured_doc_id_cannot_bypass_whitelist(tmp_path: Path) -> None:
+    store = store_mod.Store(root=tmp_path, code_root=CODE_ROOT)
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [{"name": "zartbot", "institution_id": "INST_Z", "enabled": True}],
+    )
+    tricky_doc_id = "bad_doc: E_FAKE_INJECTED: token=SECRET123"
+    alerts: list[dict[str, Any]] = []
+
+    def tricky_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            return {
+                "results": [
+                    {
+                        "doc_id": tricky_doc_id,
+                        "title": "Tricky",
+                        "publish_time": args["date_to"] + " 09:00:00",
+                        "institution_id": ["INST_Z"],
+                    }
+                ],
+                "has_more": False,
+                "cursor": None,
+            }
+        raise sync_mod.AlphaEngineError("unexpected parser crash")
+
+    r1 = sync_mod.run_sync(
+        store=store,
+        accounts_path=acc_file,
+        today="2026-12-01",
+        mcp_fn=tricky_mcp,
+        embed_fn=_fake_embed,
+        alert_sender=lambda p: (alerts.append(p), True)[1],
+        enqueue_images=False,
+    )
+    assert r1["account_errors"]["INST_Z"] == [{"doc_id": tricky_doc_id, "error": "E_OTHER"}]
+    assert store.get_sync_states()["INST_Z"]["last_error"] == "E_OTHER"
+
+    r2 = sync_mod.run_sync(
+        store=store,
+        accounts_path=acc_file,
+        today="2026-12-02",
+        mcp_fn=tricky_mcp,
+        embed_fn=_fake_embed,
+        alert_sender=lambda p: (alerts.append(p), True)[1],
+        enqueue_images=False,
+    )
+    assert r2["account_errors"]["INST_Z"] == [{"doc_id": tricky_doc_id, "error": "E_OTHER"}]
+    assert store.get_sync_states()["INST_Z"]["last_error"] == "E_OTHER"
+    assert len(alerts) == 1
+    detail = alerts[0].get("detail") or ""
+    assert "E_OTHER" in detail
+    assert "E_FAKE_INJECTED" not in detail
+    assert "SECRET123" not in detail

@@ -9,6 +9,7 @@ import http.client
 import importlib.util
 import inspect
 import json
+import logging
 import os
 import re
 import sys
@@ -22,6 +23,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 _PLUGIN_DIR = Path(__file__).resolve().parent
+logger = logging.getLogger(__name__)
 
 
 def _load_store_module() -> Any:
@@ -152,9 +154,22 @@ def is_quota_error(msg: str) -> bool:
     return (
         "E_QUOTA_EXCEEDED" in text
         or "额度" in text
-        or "无查看权限" in text
         or "quota_exceeded" in lowered
         or "quota exhausted" in lowered
+    )
+
+
+def is_no_access_error(msg: str) -> bool:
+    text = str(msg or "")
+    if is_quota_error(text):
+        return False
+    return (
+        "E_NO_ACCESS" in text
+        or "无查看权限" in text
+        or "没有查看权限" in text
+        or "无权限查看" in text
+        or "暂无查看权限" in text
+        or "无访问权限" in text
     )
 
 
@@ -177,6 +192,7 @@ _HTTP_AUTH_STATUS_RE = re.compile(
 ALLOWED_ERROR_CODES: frozenset[str] = frozenset(
     {
         "E_QUOTA_EXCEEDED",
+        "E_NO_ACCESS",
         "E_MCP_UNREACHABLE",
         "E_AUTH_REQUIRED",
         "E_MODULE_PAGE_REQUIRED",
@@ -243,6 +259,8 @@ def classify_error_code(exc_or_msg: Any) -> str:
     text = str(exc_or_msg or "").strip()
     if is_quota_error(text):
         return "E_QUOTA_EXCEEDED"
+    if is_no_access_error(text):
+        return "E_NO_ACCESS"
     if is_module_page_error(text):
         return "E_MODULE_PAGE_REQUIRED"
     if is_auth_error(text):
@@ -362,6 +380,26 @@ def check_auth_ready(mcp_fn: Callable[[str, dict[str, Any]], dict[str, Any]]) ->
     if safe_status == "unreachable":
         return False, safe_status, "E_MCP_UNREACHABLE"
     return False, safe_status, "E_OTHER"
+
+
+def _unavail_status_for_code(err_code: str) -> str:
+    if err_code == "E_MODULE_PAGE_REQUIRED":
+        return "no_module_page"
+    if err_code == "E_MCP_UNREACHABLE":
+        return "unreachable"
+    return "auth_error"
+
+
+def _extract_image_drain_unavailable_error(drain_res: dict[str, Any] | None) -> str | None:
+    if not isinstance(drain_res, dict):
+        return None
+    raw_err = drain_res.get("error")
+    if not raw_err:
+        return None
+    err_code = classify_error_code(raw_err)
+    if err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
+        return err_code
+    return None
 
 
 def _emit_alphaengine_unavailable_alert(
@@ -648,7 +686,13 @@ def list_batched_articles(
     """Single batched search_library query across institution_ids, paging by cursor until has_more=false."""
     source_ids = list(id_to_account.keys())
     if not source_ids:
-        return {"items": [], "pages_fetched": 0, "exhausted": True}
+        return {"items": [], "pages_fetched": 0, "exhausted": True, "unattributed_count": 0}
+
+    name_to_inst_ids: dict[str, list[str]] = {}
+    for iid, acc in id_to_account.items():
+        norm = normalize_account_name(acc.get("name", ""))
+        if norm:
+            name_to_inst_ids.setdefault(norm, []).append(iid)
 
     items: list[dict[str, Any]] = []
     seen_doc_ids: set[str] = set()
@@ -656,6 +700,7 @@ def list_batched_articles(
     seen_cursors: set[str] = set()
     pages_fetched = 0
     exhausted = False
+    unattributed_count = 0
 
     for _ in range(max_pages):
         args: dict[str, Any] = {
@@ -686,7 +731,16 @@ def list_batched_articles(
 
             item_inst_ids = _as_str_list(raw_item.get("institution_id"))
             matched_inst_id = next((iid for iid in item_inst_ids if iid in id_to_account), None)
+            if matched_inst_id is None and not item_inst_ids:
+                cand_names = _as_str_list(raw_item.get("institution_name")) + _as_str_list(raw_item.get("sources"))
+                for cand in cand_names:
+                    cands = name_to_inst_ids.get(normalize_account_name(cand))
+                    if cands and len(cands) == 1:
+                        matched_inst_id = cands[0]
+                        break
             if matched_inst_id is None:
+                seen_doc_ids.add(doc_id)
+                unattributed_count += 1
                 continue
 
             seen_doc_ids.add(doc_id)
@@ -705,8 +759,11 @@ def list_batched_articles(
 
         has_more = bool(res.get("has_more"))
         next_cursor = res.get("cursor")
-        if not has_more or not next_cursor:
+        if not has_more:
             exhausted = True
+            break
+        if not next_cursor:
+            exhausted = False
             break
         cursor_sig = json.dumps(next_cursor, sort_keys=True, ensure_ascii=False)
         if cursor_sig in seen_cursors:
@@ -715,7 +772,12 @@ def list_batched_articles(
         seen_cursors.add(cursor_sig)
         cursor = next_cursor
 
-    return {"items": items, "pages_fetched": pages_fetched, "exhausted": exhausted}
+    return {
+        "items": items,
+        "pages_fetched": pages_fetched,
+        "exhausted": exhausted,
+        "unattributed_count": unattributed_count,
+    }
 
 
 def fetch_full_document(
@@ -858,8 +920,8 @@ def _enqueue_and_drain_images(
 
     try:
         drain_res = _call_image_drainer(image_drainer, store.code_root, max_jobs)
-    except Exception:
-        drain_res = {"ok": False, "status": "partial", "error": "E_OTHER"}
+    except Exception as exc:
+        drain_res = {"ok": False, "status": "partial", "error": classify_error_code(exc)}
 
     if isinstance(drain_res, dict):
         drain_res = {**drain_res, "max_jobs": max_jobs, "discovery_reads": planned_discoveries}
@@ -1048,6 +1110,7 @@ def _run_sync_locked(
     listed: list[dict[str, Any]] = []
     pages_fetched = 0
     list_exhausted = True
+    unattributed_count = 0
     if not quota_hit and id_to_account:
         try:
             list_res = list_batched_articles(
@@ -1060,6 +1123,14 @@ def _run_sync_locked(
             listed = list_res["items"]
             pages_fetched = list_res["pages_fetched"]
             list_exhausted = bool(list_res["exhausted"])
+            unattributed_count = int(list_res.get("unattributed_count", 0))
+            if unattributed_count > 0:
+                logger.warning(
+                    "wechat-mp sync window %s..%s had %d unattributed search results",
+                    batch_date_from,
+                    today_str,
+                    unattributed_count,
+                )
         except AlphaEngineError as exc:
             err_code = classify_error_code(exc)
             if err_code == "E_QUOTA_EXCEEDED":
@@ -1137,8 +1208,9 @@ def _run_sync_locked(
     captured_new = 0
     body_deduped = 0
     no_body_count = 0
+    no_access_count = 0
     deferred_by_account: dict[str, list[dict[str, Any]]] = {}
-    account_errors: dict[str, list[str]] = {}
+    account_errors: dict[str, list[dict[str, str]]] = {}
     max_read_pub_at: dict[str, str] = {}
     max_seen_pub_at: dict[str, str] = {}
     disconnected = False
@@ -1173,19 +1245,31 @@ def _run_sync_locked(
                 quota_hit = True
                 deferred_by_account.setdefault(iid, []).append(item)
                 continue
+            if err_code == "E_NO_ACCESS":
+                strikes = store.record_doc_no_access(item["doc_id"])
+                if strikes >= 2:
+                    store.mark_no_access(
+                        ae_doc_id=item["doc_id"],
+                        institution_id=iid,
+                        account_name=item["account_name"],
+                        title=item["title"],
+                        publish_date=item["publish_date"],
+                        published_at=item["publish_time"] or None,
+                        source_url=_extract_source_url({}, item["raw_item"]),
+                    )
+                    no_access_count += 1
+                    continue
+                for rem in unread[idx:]:
+                    deferred_by_account.setdefault(rem["institution_id"], []).append(rem)
+                break
             if err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
                 disconnected = True
                 disconnect_error_code = err_code
-                unavail_status = (
-                    "no_module_page"
-                    if err_code == "E_MODULE_PAGE_REQUIRED"
-                    else ("unreachable" if err_code == "E_MCP_UNREACHABLE" else "auth_error")
-                )
                 alerts.append(
                     _emit_alphaengine_unavailable_alert(
                         store,
                         mode_label="公众号同步",
-                        auth_status=unavail_status,
+                        auth_status=_unavail_status_for_code(err_code),
                         err_code=err_code,
                         today=today_str,
                         alert_sender=alert_sender,
@@ -1194,10 +1278,12 @@ def _run_sync_locked(
                 for rem in unread[idx:]:
                     deferred_by_account.setdefault(rem["institution_id"], []).append(rem)
                 break
-            account_errors.setdefault(iid, []).append(f"{item['doc_id']}: {err_code}")
+            store.clear_doc_no_access(item["doc_id"])
+            account_errors.setdefault(iid, []).append({"doc_id": item["doc_id"], "error": err_code})
             deferred_by_account.setdefault(iid, []).append(item)
             continue
 
+        store.clear_doc_no_access(item["doc_id"])
         raw_record["search_item"] = item["raw_item"]
         cap = store.capture(
             ae_doc_id=item["doc_id"],
@@ -1230,7 +1316,7 @@ def _run_sync_locked(
             errs = account_errors.get(iid) or []
             deferred = deferred_by_account.get(iid) or []
             if errs:
-                err_code = errs[0].split(": ", 1)[-1]
+                err_code = classify_error_code(errs[0].get("error"))
                 fails = store.record_account_failure(
                     iid,
                     name,
@@ -1284,6 +1370,20 @@ def _run_sync_locked(
             image_enqueuer=image_enqueuer,
             image_drainer=image_drainer,
         )
+        img_unavail_err = _extract_image_drain_unavailable_error(image_drain_res)
+        if img_unavail_err:
+            disconnected = True
+            disconnect_error_code = img_unavail_err
+            alerts.append(
+                _emit_alphaengine_unavailable_alert(
+                    store,
+                    mode_label="公众号同步",
+                    auth_status=_unavail_status_for_code(img_unavail_err),
+                    err_code=img_unavail_err,
+                    today=today_str,
+                    alert_sender=alert_sender,
+                )
+            )
 
     deferred_total = sum(len(v) for v in deferred_by_account.values())
     final_usage = store.get_daily_usage(today_str)
@@ -1295,12 +1395,14 @@ def _run_sync_locked(
         "pages_fetched": pages_fetched,
         "list_exhausted": list_exhausted,
         "found": len(listed),
+        "unattributed_count": unattributed_count,
         "already_known": already_known,
         "reads_used": total_reads,
         "reads_by_account": per_account_reads,
         "daily_reads_total": final_usage["total"],
         "captured_new": captured_new,
         "no_body_count": no_body_count,
+        "no_access_count": no_access_count,
         "body_deduped": body_deduped,
         "deferred_count": deferred_total,
         "quota_hit": quota_hit,
@@ -1468,6 +1570,36 @@ def _run_backfill_locked(
             image_enqueuer=image_enqueuer,
             image_drainer=image_drainer,
         )
+        img_alerts: list[dict[str, Any]] = []
+        img_unavail_err = _extract_image_drain_unavailable_error(image_drain_res)
+        if img_unavail_err:
+            img_alerts.append(
+                _emit_alphaengine_unavailable_alert(
+                    store,
+                    mode_label="公众号补库",
+                    auth_status=_unavail_status_for_code(img_unavail_err),
+                    err_code=img_unavail_err,
+                    today=today_str,
+                    alert_sender=alert_sender,
+                )
+            )
+            return {
+                "ok": False,
+                "mode": "backfill",
+                "status": "alphaengine_unavailable",
+                "error": img_unavail_err,
+                "since": effective_since,
+                "read_limit": read_limit,
+                "reads_used": img_reads,
+                "text_reads_used": 0,
+                "image_reads_used": img_reads,
+                "captured_new": 0,
+                "alerts": img_alerts,
+                "backfill_state": state,
+                "embedding": embed_res,
+                "image_enqueue": image_enqueue_res,
+                "image_drain": image_drain_res,
+            }
         return {
             "ok": bool(embed_res.get("ok", True)),
             "mode": "backfill",
@@ -1565,16 +1697,19 @@ def _run_backfill_locked(
     captured_new = 0
     body_deduped = 0
     no_body_count = 0
+    no_access_count = 0
     pages_fetched = 0
     found_total = 0
+    unattributed_count = 0
     all_lists_exhausted = True
     failures: list[dict[str, str]] = []
     disconnected = False
     disconnect_error_code: str | None = None
+    no_access_paused = False
     months_processed: list[str] = []
 
     for month_key, win_from, win_to, missing_ids in pending_slices:
-        if quota_hit or disconnected or reads_used >= read_limit:
+        if quota_hit or disconnected or no_access_paused or reads_used >= read_limit:
             break
         month_id_to_account = {iid: id_to_account[iid] for iid in missing_ids}
         try:
@@ -1593,16 +1728,11 @@ def _run_backfill_locked(
             if err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
                 disconnected = True
                 disconnect_error_code = err_code
-                unavail_status = (
-                    "no_module_page"
-                    if err_code == "E_MODULE_PAGE_REQUIRED"
-                    else ("unreachable" if err_code == "E_MCP_UNREACHABLE" else "auth_error")
-                )
                 alerts.append(
                     _emit_alphaengine_unavailable_alert(
                         store,
                         mode_label="公众号补库",
-                        auth_status=unavail_status,
+                        auth_status=_unavail_status_for_code(err_code),
                         err_code=err_code,
                         today=today_str,
                         alert_sender=alert_sender,
@@ -1616,6 +1746,14 @@ def _run_backfill_locked(
         pages_fetched += list_res["pages_fetched"]
         found_total += len(month_items)
         month_exhausted = bool(list_res["exhausted"])
+        month_unattributed = int(list_res.get("unattributed_count", 0))
+        unattributed_count += month_unattributed
+        if month_unattributed > 0:
+            logger.warning(
+                "wechat-mp backfill month %s has %d unattributed search results; keeping month incomplete",
+                month_key,
+                month_unattributed,
+            )
         if not month_exhausted:
             all_lists_exhausted = False
 
@@ -1625,7 +1763,7 @@ def _run_backfill_locked(
         month_had_failure = False
         month_had_unprocessed = False
         for item in unread:
-            if quota_hit or disconnected or reads_used >= read_limit:
+            if quota_hit or disconnected or no_access_paused or reads_used >= read_limit:
                 month_had_unprocessed = True
                 break
 
@@ -1642,19 +1780,32 @@ def _run_backfill_locked(
                     quota_hit = True
                     month_had_unprocessed = True
                     break
+                if err_code == "E_NO_ACCESS":
+                    strikes = store.record_doc_no_access(item["doc_id"])
+                    if strikes >= 2:
+                        store.mark_no_access(
+                            ae_doc_id=item["doc_id"],
+                            institution_id=iid,
+                            account_name=item["account_name"],
+                            title=item["title"],
+                            publish_date=item["publish_date"],
+                            published_at=item["publish_time"] or None,
+                            source_url=_extract_source_url({}, item["raw_item"]),
+                        )
+                        existing_ids.add(item["doc_id"])
+                        no_access_count += 1
+                        continue
+                    month_had_unprocessed = True
+                    no_access_paused = True
+                    break
                 if err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
                     disconnected = True
                     disconnect_error_code = err_code
-                    unavail_status = (
-                        "no_module_page"
-                        if err_code == "E_MODULE_PAGE_REQUIRED"
-                        else ("unreachable" if err_code == "E_MCP_UNREACHABLE" else "auth_error")
-                    )
                     alerts.append(
                         _emit_alphaengine_unavailable_alert(
                             store,
                             mode_label="公众号补库",
-                            auth_status=unavail_status,
+                            auth_status=_unavail_status_for_code(err_code),
                             err_code=err_code,
                             today=today_str,
                             alert_sender=alert_sender,
@@ -1662,10 +1813,12 @@ def _run_backfill_locked(
                     )
                     month_had_unprocessed = True
                     break
+                store.clear_doc_no_access(item["doc_id"])
                 failures.append({"doc_id": item["doc_id"], "account": item["account_name"], "error": err_code})
                 month_had_failure = True
                 continue
 
+            store.clear_doc_no_access(item["doc_id"])
             raw_record["search_item"] = item["raw_item"]
             cap = store.capture(
                 ae_doc_id=item["doc_id"],
@@ -1690,6 +1843,7 @@ def _run_backfill_locked(
 
         month_done = (
             month_exhausted
+            and month_unattributed == 0
             and not quota_hit
             and not disconnected
             and not month_had_failure
@@ -1750,6 +1904,20 @@ def _run_backfill_locked(
         if reserved_img > 0:
             new_state = _build_state(reads_used)
             atomic_write_json(_backfill_state_path(store), new_state)
+        img_unavail_err = _extract_image_drain_unavailable_error(image_drain_res)
+        if img_unavail_err:
+            disconnected = True
+            disconnect_error_code = img_unavail_err
+            alerts.append(
+                _emit_alphaengine_unavailable_alert(
+                    store,
+                    mode_label="公众号补库",
+                    auth_status=_unavail_status_for_code(img_unavail_err),
+                    err_code=img_unavail_err,
+                    today=today_str,
+                    alert_sender=alert_sender,
+                )
+            )
 
     out: dict[str, Any] = {
         "ok": (not disconnected) and (not failures) and bool(embed_res.get("ok", True)),
@@ -1762,11 +1930,13 @@ def _run_backfill_locked(
         "pages_fetched": pages_fetched,
         "list_exhausted": all_lists_exhausted,
         "found": found_total,
+        "unattributed_count": unattributed_count,
         "reads_used": reads_used,
         "text_reads_used": text_reads_used,
         "image_reads_used": image_reads_used,
         "captured_new": captured_new,
         "no_body_count": no_body_count,
+        "no_access_count": no_access_count,
         "body_deduped": body_deduped,
         "quota_hit": quota_hit,
         "failures": failures,

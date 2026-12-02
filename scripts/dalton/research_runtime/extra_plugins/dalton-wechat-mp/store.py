@@ -273,6 +273,12 @@ class Store:
               updated_at TEXT NOT NULL,
               PRIMARY KEY (usage_date, scope)
             );
+
+            CREATE TABLE IF NOT EXISTS doc_access_failures (
+              ae_doc_id TEXT PRIMARY KEY,
+              consecutive_count INTEGER NOT NULL DEFAULT 0,
+              updated_at TEXT NOT NULL
+            );
             """
         )
         doc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
@@ -523,6 +529,109 @@ class Store:
             "image_enqueue_status": final_img_status,
             "raw_path": doc_row["raw_path"] or raw_rel_path,
             "image_job": image_job,
+        }
+
+    def record_doc_no_access(self, ae_doc_id: str) -> int:
+        """Increment and return consecutive no-access count for a document."""
+        doc_id_str = str(ae_doc_id or "").strip()
+        if not doc_id_str:
+            return 0
+        ts = now_iso()
+        with self._write_immediate_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO doc_access_failures(ae_doc_id, consecutive_count, updated_at)
+                VALUES(?, 1, ?)
+                ON CONFLICT(ae_doc_id) DO UPDATE SET
+                  consecutive_count = consecutive_count + 1,
+                  updated_at = excluded.updated_at
+                """,
+                (doc_id_str, ts),
+            )
+            row = conn.execute(
+                "SELECT consecutive_count FROM doc_access_failures WHERE ae_doc_id = ?",
+                (doc_id_str,),
+            ).fetchone()
+            return int(row["consecutive_count"]) if row else 1
+
+    def clear_doc_no_access(self, ae_doc_id: str) -> None:
+        """Clear consecutive no-access streak for a document."""
+        doc_id_str = str(ae_doc_id or "").strip()
+        if not doc_id_str or not self.db.exists():
+            return
+        with self._write_immediate_tx() as conn:
+            conn.execute("DELETE FROM doc_access_failures WHERE ae_doc_id = ?", (doc_id_str,))
+
+    def mark_no_access(
+        self,
+        *,
+        ae_doc_id: str,
+        institution_id: str,
+        account_name: str,
+        title: str,
+        publish_date: str,
+        published_at: str | None = None,
+        source_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a persistently inaccessible article with status='no_access' so future runs skip it."""
+        doc_id_str = str(ae_doc_id or "").strip()
+        if not doc_id_str:
+            raise ValueError("empty_ae_doc_id")
+        ae_alias = f"{AE_PREFIX}{doc_id_str}"
+        with self._write_immediate_tx() as conn:
+            ae_row = conn.execute(
+                "SELECT doc_id FROM aliases WHERE alias_key = ?",
+                (ae_alias,),
+            ).fetchone()
+            if ae_row is not None:
+                did = int(ae_row["doc_id"])
+                reused = True
+            else:
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO documents(
+                          ae_doc_id, institution_id, account_name, title,
+                          published_at, publish_date, source_url, content_sha256,
+                          body, raw_path, status, image_enqueue_status, created_at
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, '', '', NULL, 'no_access', 'skipped', ?)
+                        """,
+                        (
+                            doc_id_str,
+                            str(institution_id or "").strip(),
+                            str(account_name or "").strip(),
+                            str(title or "").strip() or doc_id_str,
+                            published_at,
+                            str(publish_date or "").strip(),
+                            source_url,
+                            now_iso(),
+                        ),
+                    )
+                    did = int(cur.lastrowid)
+                    conn.execute("INSERT OR IGNORE INTO aliases(alias_key, doc_id) VALUES(?, ?)", (ae_alias, did))
+                    reused = False
+                except sqlite3.IntegrityError:
+                    existing = conn.execute(
+                        "SELECT id FROM documents WHERE ae_doc_id = ?",
+                        (doc_id_str,),
+                    ).fetchone()
+                    if existing is None:
+                        raise
+                    did = int(existing["id"])
+                    conn.execute("INSERT OR IGNORE INTO aliases(alias_key, doc_id) VALUES(?, ?)", (ae_alias, did))
+                    reused = True
+            conn.execute("DELETE FROM doc_access_failures WHERE ae_doc_id = ?", (doc_id_str,))
+            doc_row = conn.execute(
+                "SELECT ae_doc_id, status FROM documents WHERE id = ?",
+                (did,),
+            ).fetchone()
+        return {
+            "ok": True,
+            "doc_id_int": did,
+            "document_id": f"{DOC_PREFIX}{doc_row['ae_doc_id']}",
+            "ae_doc_id": doc_id_str,
+            "reused": reused,
+            "status": str(doc_row["status"]),
         }
 
     def enqueue_pending_images(
@@ -908,6 +1017,7 @@ class Store:
                 "indexed_documents": 0,
                 "pending_documents": 0,
                 "no_body_documents": 0,
+                "no_access_documents": 0,
                 "pending_image_enqueues": 0,
                 "chunks": 0,
                 "aliases": 0,
@@ -917,13 +1027,14 @@ class Store:
                 "dimensions": DIMS,
             }
         with self.connect(write=False) as conn:
-            docs, indexed, pending, no_body, pending_img, earliest, latest = conn.execute(
+            docs, indexed, pending, no_body, no_access, pending_img, earliest, latest = conn.execute(
                 """
                 SELECT
                   COUNT(*),
                   SUM(status = 'indexed'),
                   SUM(status = 'pending_embed'),
                   SUM(status = 'no_body'),
+                  SUM(status = 'no_access'),
                   SUM(image_enqueue_status = 'pending'),
                   MIN(publish_date),
                   MAX(publish_date)
@@ -938,6 +1049,7 @@ class Store:
             "indexed_documents": int(indexed or 0),
             "pending_documents": int(pending or 0),
             "no_body_documents": int(no_body or 0),
+            "no_access_documents": int(no_access or 0),
             "pending_image_enqueues": int(pending_img or 0),
             "chunks": int(chunks or 0),
             "aliases": int(aliases or 0),
