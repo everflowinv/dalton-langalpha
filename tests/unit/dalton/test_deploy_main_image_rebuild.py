@@ -294,6 +294,22 @@ exec /bin/date "$@"
     backup_log = tmp_path / "pg-backup.log"
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     backup_log.write_text(f"{now_str} ok  16G /backups/prev.dump\n")
+    basebackup_log = tmp_path / "pg-basebackup.log"
+    incr_script = tmp_path / "pg_incremental_backup.sh"
+    incr_dir = tmp_path / "pg-base/incr-rebuild-deploy"
+    incr_meta = tmp_path / "pg-base/meta"
+    incr_script.write_text(
+        f"""#!/bin/bash
+set -euo pipefail
+mkdir -p "{incr_dir}" "{incr_meta}"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{incr_dir}/backup_manifest"
+_msha="$(shasum -a 256 "{incr_dir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"incr-rebuild-deploy","kind":"incremental","tag":"deploy","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta}/incr-rebuild-deploy.json"
+echo "{now_str} ok  32.0M {incr_dir} id=incr-rebuild-deploy kind=incremental tag=deploy verified=true"
+""",
+        encoding="utf-8",
+    )
+    incr_script.chmod(0o755)
 
     crawler_check_count = tmp_path / "crawler_check.count"
     crawler_check_count.write_text("0")
@@ -671,6 +687,8 @@ exit 99
         "v2": v2,
         "fake_bin": fake_bin,
         "backup_log": backup_log,
+        "basebackup_log": basebackup_log,
+        "incr_script": incr_script,
         "lock_file": lock_file,
         "pending_state_file": lock_file.parent / "deploy_pending_image.state",
         "events_trace": events_trace,
@@ -690,6 +708,9 @@ def _deploy_env_dict(ctx: dict[str, Path | str], tmp_path: Path, extra_env: dict
         "TMPDIR": str(tmp_path),
         "DALTON_REPO_ROOT": str(repo),
         "DALTON_PG_BACKUP_LOG": str(ctx["backup_log"]),
+        "DALTON_PG_BASEBACKUP_LOG": str(ctx["basebackup_log"]),
+        "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "pg-basebackup-detail.log"),
+        "DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(ctx["incr_script"]),
         "DALTON_DEPLOY_LOCK_FILE": str(ctx["lock_file"]),
         "DALTON_ALEMBIC_QUERY_RETRY_DELAY_S": "0",
     }

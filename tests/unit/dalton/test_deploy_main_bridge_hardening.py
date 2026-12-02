@@ -398,6 +398,22 @@ exec /bin/date "$@"
     backup_log = tmp_path / "pg-backup.log"
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     backup_log.write_text(f"{now_str} ok  16G /backups/prev.dump\n")
+    basebackup_log = tmp_path / "pg-basebackup.log"
+    incr_script = tmp_path / "pg_incremental_backup.sh"
+    incr_dir = tmp_path / "pg-base/incr-bridge-deploy"
+    incr_meta = tmp_path / "pg-base/meta"
+    incr_script.write_text(
+        f"""#!/bin/bash
+set -euo pipefail
+mkdir -p "{incr_dir}" "{incr_meta}"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{incr_dir}/backup_manifest"
+_msha="$(shasum -a 256 "{incr_dir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"incr-bridge-deploy","kind":"incremental","tag":"deploy","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta}/incr-bridge-deploy.json"
+echo "{now_str} ok  32.0M {incr_dir} id=incr-bridge-deploy kind=incremental tag=deploy verified=true"
+""",
+        encoding="utf-8",
+    )
+    incr_script.chmod(0o755)
 
     # Track forward vs revert phase via kickstart count & drain state
     host_ks_count = tmp_path / "host_ks.count"
@@ -844,6 +860,8 @@ exit 0
         "v2": v2,
         "fake_bin": fake_bin,
         "backup_log": backup_log,
+        "basebackup_log": basebackup_log,
+        "incr_script": incr_script,
         "lock_file": tmp_path / "locks/deploy_main.lock",
         "events_trace": events_trace,
         "uv_trace": uv_trace,
@@ -871,6 +889,9 @@ def _run_deploy(
         "TMPDIR": str(tmp_path),
         "DALTON_REPO_ROOT": str(repo),
         "DALTON_PG_BACKUP_LOG": str(ctx["backup_log"]),
+        "DALTON_PG_BASEBACKUP_LOG": str(ctx["basebackup_log"]),
+        "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "pg-basebackup-detail.log"),
+        "DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(ctx["incr_script"]),
         "DALTON_DEPLOY_LOCK_FILE": str(ctx["lock_file"]),
         "DALTON_LAUNCH_AGENTS_DIR": str(ctx["launch_agents_dir"]),
         "DALTON_RESEARCH_HOST_ENV_FILE": str(ctx["host_env_file"]),
@@ -1156,6 +1177,9 @@ def test_research_host_signal_during_drain_undrains_without_kickstart(tmp_path: 
         "TMPDIR": str(tmp_path),
         "DALTON_REPO_ROOT": str(repo),
         "DALTON_PG_BACKUP_LOG": str(ctx["backup_log"]),
+        "DALTON_PG_BASEBACKUP_LOG": str(ctx["basebackup_log"]),
+        "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "pg-basebackup-detail.log"),
+        "DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(ctx["incr_script"]),
         "DALTON_DEPLOY_LOCK_FILE": str(ctx["lock_file"]),
         "DALTON_LAUNCH_AGENTS_DIR": str(ctx["launch_agents_dir"]),
         "DALTON_RESEARCH_HOST_ENV_FILE": str(ctx["host_env_file"]),
@@ -2342,6 +2366,9 @@ def test_full_deploy_under_bash_x_never_leaks_compose_or_launchctl_tokens(tmp_pa
         "TMPDIR": str(tmp_path),
         "DALTON_REPO_ROOT": str(repo),
         "DALTON_PG_BACKUP_LOG": str(ctx["backup_log"]),
+        "DALTON_PG_BASEBACKUP_LOG": str(ctx["basebackup_log"]),
+        "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "pg-basebackup-detail.log"),
+        "DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(ctx["incr_script"]),
         "DALTON_DEPLOY_LOCK_FILE": str(ctx["lock_file"]),
         "DALTON_LAUNCH_AGENTS_DIR": str(ctx["launch_agents_dir"]),
         "DALTON_RESEARCH_HOST_ENV_FILE": str(ctx["host_env_file"]),

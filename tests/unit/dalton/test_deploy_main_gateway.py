@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import signal
@@ -174,6 +176,45 @@ exit 0
     backup_log = tmp_path / "pg-backup.log"
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     backup_log.write_text(f"{now_str} ok  16G /backups/recent.dump\n")
+    basebackup_dir = tmp_path / "pg-base"
+    phys_id = "incr-20261202-gw-recent"
+    phys_dir = basebackup_dir / phys_id
+    phys_meta = basebackup_dir / "meta"
+    phys_dir.mkdir(parents=True, exist_ok=True)
+    phys_meta.mkdir(parents=True, exist_ok=True)
+    man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2}\n'
+    (phys_dir / "backup_manifest").write_bytes(man_bytes)
+    (phys_meta / f"{phys_id}.json").write_text(
+        json.dumps(
+            {
+                "backup_id": phys_id,
+                "kind": "incremental",
+                "tag": "scheduled",
+                "verified": True,
+                "manifest_sha256": hashlib.sha256(man_bytes).hexdigest(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    basebackup_log = tmp_path / "pg-basebackup.log"
+    basebackup_log.write_text(
+        f"{now_str} ok  32.0M {phys_dir} id={phys_id} kind=incremental tag=scheduled verified=true\n",
+        encoding="utf-8",
+    )
+    incr_script = tmp_path / "pg_incremental_backup.sh"
+    incr_dir = basebackup_dir / "incr-gw-fresh"
+    incr_script.write_text(
+        f"""#!/bin/bash
+set -euo pipefail
+mkdir -p "{incr_dir}" "{phys_meta}"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{incr_dir}/backup_manifest"
+_msha="$(shasum -a 256 "{incr_dir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"incr-gw-fresh","kind":"incremental","tag":"deploy","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{phys_meta}/incr-gw-fresh.json"
+echo "{now_str} ok  32.0M {incr_dir} id=incr-gw-fresh kind=incremental tag=deploy verified=true"
+""",
+        encoding="utf-8",
+    )
+    incr_script.chmod(0o755)
 
     wait_idle_calls = tmp_path / "wait_idle.calls"
     wait_idle_calls.write_text("0")
@@ -478,6 +519,8 @@ exec "{real_git}" "$@"
         "v2_gw_tree": v2_gw_tree,
         "fake_bin": fake_bin,
         "backup_log": backup_log,
+        "basebackup_log": basebackup_log,
+        "incr_script": incr_script,
         "wait_idle": wait_idle,
         "events_trace": events_trace,
         "env_file": env_file,
@@ -508,6 +551,9 @@ run_deploy_main --local-build {args}
             "HOME": str(tmp_path),
             "DALTON_REPO_ROOT": str(ctx["repo"]),
             "DALTON_PG_BACKUP_LOG": str(ctx["backup_log"]),
+            "DALTON_PG_BASEBACKUP_LOG": str(ctx["basebackup_log"]),
+            "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "pg-basebackup-detail.log"),
+            "DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(ctx["incr_script"]),
             "DALTON_ALEMBIC_QUERY_RETRY_DELAY_S": "0",
             "DALTON_GATEWAY_WAIT_TIMEOUT": gateway_timeout,
             "DALTON_GATEWAY_POLL_INTERVAL": gateway_poll,
@@ -1386,6 +1432,9 @@ run_deploy_main --local-build --wait-full-idle --reuse-backup-minutes 60
             "HOME": str(tmp_path),
             "DALTON_REPO_ROOT": str(ctx["repo"]),
             "DALTON_PG_BACKUP_LOG": str(ctx["backup_log"]),
+            "DALTON_PG_BASEBACKUP_LOG": str(ctx["basebackup_log"]),
+            "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "pg-basebackup-detail.log"),
+            "DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(ctx["incr_script"]),
             "DALTON_ALEMBIC_QUERY_RETRY_DELAY_S": "0",
         },
         stdout=subprocess.PIPE,
@@ -1930,6 +1979,9 @@ run_deploy_main --local-build --wait-full-idle --reuse-backup-minutes 60
             "HOME": str(tmp_path),
             "DALTON_REPO_ROOT": str(ctx["repo"]),
             "DALTON_PG_BACKUP_LOG": str(ctx["backup_log"]),
+            "DALTON_PG_BASEBACKUP_LOG": str(ctx["basebackup_log"]),
+            "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "pg-basebackup-detail.log"),
+            "DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(ctx["incr_script"]),
             "DALTON_ALEMBIC_QUERY_RETRY_DELAY_S": "0",
         },
         stdout=subprocess.PIPE,
