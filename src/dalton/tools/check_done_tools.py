@@ -4507,7 +4507,7 @@ async def _check_published_or_awaiting(
             "awaiting_pm 发布请求；下一步：调用 publish_report 提交发布，或按其返回文字处理"
             "（数字核验没过时按返回的核验摘要与 .audit.md 反馈修正后重提；"
             "独立审稿需修订、返回 requested revisions: … 及必改内容时按列出的必改项修订后重提；"
-            "独立审稿被阻断、返回阻断说明提示结论为 block 时停止发布、草稿留在 drafts/ 并向 PM 说明，等人工处理后再不带 request_id 重新提交；"
+            "独立审稿结论为 block（不得发布）时停止发布、草稿留在 drafts/ 并向 PM 说明（待人工处理后再重新提交，不传 request_id）；"
             "提示缺少独立审稿时草稿留在 drafts/ 并汇报未完成），不得汇报发布完成。"
         )
     ]
