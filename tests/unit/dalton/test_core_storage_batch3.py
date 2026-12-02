@@ -1478,3 +1478,212 @@ def test_compare_backup_and_one_off_ops_apply_builtin_chat_credential_fallback(
         ("transcriptions", ("asr",)),
     }
     assert all(c["access_key"] == "minio-admin" and c["secret_key"] == "minio-secret" for c in captured_clients)
+
+
+# ---------------------------------------------------------------------------
+# Step 4: upgrade.sh ENV_UNSET_ARGS refresh, DEPLOY doc, and b6 scenario helpers
+# ---------------------------------------------------------------------------
+
+
+def test_step4_upgrade_refreshes_env_unset_args_for_newly_added_storage_vars(tmp_path: Path) -> None:
+    """Upgrading from a pre-Batch-3 compose file without STORAGE_* must isolate new compose vars from shell env."""
+    work_dir = tmp_path / "work"
+    release_dir = tmp_path / "release"
+    fake_bin = tmp_path / "bin"
+    for d in (work_dir, release_dir, fake_bin):
+        d.mkdir(parents=True)
+
+    (work_dir / ".env").write_text(
+        "\n".join(
+            [
+                "DB_HOST=postgres",
+                "DB_USER=postgres",
+                "DB_NAME=postgres",
+                "DOMAIN=localhost",
+                "DALTON_TLS_MODE=loopback",
+                "DALTON_EDGE_PORT=8088",
+                "DALTON_BACKEND_IMAGE=dalton-core-backend:local",
+                "DALTON_EDGE_IMAGE=dalton-core-edge:local",
+                "MINIO_ROOT_USER=root-ak",
+                "MINIO_ROOT_PASSWORD=root-sk",
+                "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME=chat-uploads",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for d, has_storage in ((work_dir, False), (release_dir, True)):
+        (d / "scripts/standalone").mkdir(parents=True, exist_ok=True)
+        (d / "deploy/standalone").mkdir(parents=True, exist_ok=True)
+        (d / "migrations/versions").mkdir(parents=True, exist_ok=True)
+        (d / "src/dalton/migrations/versions").mkdir(parents=True, exist_ok=True)
+        (d / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+        if has_storage:
+            (d / "docker-compose.core.yml").write_text(
+                "services:\n"
+                "  minio-init:\n"
+                "    environment:\n"
+                "      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-s3}\n"
+                "      STORAGE_BUCKET_NAME: ${STORAGE_BUCKET_NAME-dalton-storage}\n",
+                encoding="utf-8",
+            )
+        else:
+            (d / "docker-compose.core.yml").write_text(
+                "services:\n"
+                "  minio-init:\n"
+                "    environment:\n"
+                "      DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME: ${DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME:-chat-uploads}\n",
+                encoding="utf-8",
+            )
+        (d / "scripts/standalone/migrate.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        (d / "scripts/standalone/restore.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        (d / "deploy/standalone/Caddyfile").write_text(":80 {}\n", encoding="utf-8")
+        backup_sh = d / "scripts/standalone/backup.sh"
+        backup_sh.write_text(
+            "#!/bin/bash\n"
+            "set -euo pipefail\n"
+            'out_dir=""\n'
+            'while [[ $# -gt 0 ]]; do\n'
+            '  case "$1" in\n'
+            '    --output-dir) out_dir="$2"; shift 2 ;;\n'
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            'bdir="${out_dir}/backup-pre"\n'
+            'mkdir -p "$bdir"\n'
+            "printf 'Backup directory : %s\\n' \"$bdir\"\n",
+            encoding="utf-8",
+        )
+        backup_sh.chmod(0o755)
+        (d / "migrations/versions/148_base.py").write_text(
+            'revision = "148"\ndown_revision = None\n', encoding="utf-8"
+        )
+        (d / "src/dalton/migrations/versions/d069_base.py").write_text(
+            'revision = "d069"\ndown_revision = None\n', encoding="utf-8"
+        )
+
+    env_capture = tmp_path / "minio_init_env.txt"
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        f"""#!/bin/bash
+set -euo pipefail
+if [[ "${{1:-}}" == "tag" ]]; then exit 0; fi
+if [[ "${{1:-}}" == "compose" ]]; then
+  shift
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -p|-f|--env-file|--project-directory) shift 2 ;;
+      *) break ;;
+    esac
+  done
+  sub="${{1:-}}"
+  shift || true
+  case "$sub" in
+    config) printf 'postgres\\nredis\\nbackend\\ncrawler\\nedge\\n'; exit 0 ;;
+    images) echo "img1234"; exit 0 ;;
+    stop|build|up) exit 0 ;;
+    ps) printf 'postgres\\nredis\\nbackend\\ncrawler\\nedge\\n'; exit 0 ;;
+    run)
+      for arg in "$@"; do
+        if [[ "$arg" == "minio-init" ]]; then
+          printf 'STORAGE_PROVIDER=%s\\nSTORAGE_BUCKET_NAME=%s\\n' "${{STORAGE_PROVIDER-<UNSET>}}" "${{STORAGE_BUCKET_NAME-<UNSET>}}" > "{env_capture}"
+          exit 0
+        fi
+      done
+      exit 0
+      ;;
+    exec)
+      cmd_str="$*"
+      if [[ "$cmd_str" == *"src.server.ops.drain"* ]]; then exit 3; fi
+      if [[ "$cmd_str" == *"pg_stat_activity"* ]]; then echo "0"; exit 0; fi
+      if [[ "$cmd_str" == *"alembic_version_dalton"* ]]; then echo "d069"; exit 0; fi
+      if [[ "$cmd_str" == *"alembic_version"* ]]; then echo "148"; exit 0; fi
+      if [[ "$cmd_str" == *"COUNTS|"* ]]; then echo "COUNTS|0|0|0|0|0"; exit 0; fi
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    fake_curl.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "STORAGE_PROVIDER": "none",
+        "STORAGE_BUCKET_NAME": "poison-shell-bucket",
+        "DALTON_POST_UPGRADE_HEALTH_RETRIES": "1",
+        "DALTON_POST_UPGRADE_HEALTH_SLEEP_S": "0",
+    }
+    proc = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts/standalone/upgrade.sh"),
+            "--work-dir",
+            str(work_dir),
+            "--release-dir",
+            str(release_dir),
+            "--skip-build",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"upgrade.sh failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    captured = env_capture.read_text(encoding="utf-8")
+    assert "STORAGE_PROVIDER=<UNSET>" in captured, f"Shell STORAGE_PROVIDER leaked into minio-init: {captured!r}"
+    assert "STORAGE_BUCKET_NAME=<UNSET>" in captured, f"Shell STORAGE_BUCKET_NAME leaked into minio-init: {captured!r}"
+
+
+def test_step4_b6_storage_scenario_helpers_and_deploy_doc(tmp_path: Path) -> None:
+    """Offline check for b6 Batch 3 storage scenario helpers and STANDALONE-DEPLOY.md updates."""
+    spec = importlib.util.spec_from_file_location(
+        "b6_step4_check_mod", REPO_ROOT / "tests/standalone/checks/b6_tls_backup_upgrade.py"
+    )
+    assert spec is not None and spec.loader is not None
+    b6 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b6)
+
+    # 1. CLI parser handles default (CI), each scenario independently, and all-storage
+    assert b6._parse_cli_args([]).scenario == ""
+    for name in ("dual-bucket", "inline-upgrade", "external-main", "all-storage"):
+        parsed = b6._parse_cli_args(["--scenario", name])
+        assert parsed.scenario == name
+    assert b6.STORAGE_SCENARIO_PREFIX == "dalton-b6s4-"
+
+    # 2. Legacy compose downgrade helper cleanly transforms the real docker-compose.core.yml
+    staged_compose = tmp_path / "docker-compose.core.yml"
+    shutil.copy2(REPO_ROOT / "docker-compose.core.yml", staged_compose)
+    b6._make_legacy_inline_compose_core(staged_compose)
+    downgraded = staged_compose.read_text(encoding="utf-8")
+    assert "${DALTON_MINIO_MEM_LIMIT:-512m}" in downgraded
+    assert "${STORAGE_PROVIDER:-s3}" not in downgraded
+    assert "${STORAGE_BUCKET_NAME-dalton-storage}" not in downgraded
+    assert "_storage_ep=" not in downgraded
+
+    # 3. _remove_env_keys strips STORAGE_* while preserving MINIO_ROOT_* and chat upload settings
+    stripped = b6._remove_env_keys(
+        "MINIO_ROOT_USER=ak\nSTORAGE_PROVIDER=s3\nSTORAGE_BUCKET_NAME=dalton-storage\n"
+        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME=chat-uploads\n",
+        b6._LEGACY_STRIP_STORAGE_KEYS,
+    )
+    assert stripped.splitlines() == [
+        "MINIO_ROOT_USER=ak",
+        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME=chat-uploads",
+    ]
+
+    # 4. STANDALONE-DEPLOY.md reflects default dalton-storage, STORAGE_PROVIDER=none, external S3 + staging/,
+    #    prefix-only empty restore, and removal of obsolete docker cp workaround
+    doc = (REPO_ROOT / "docs/dalton/dev-guide/STANDALONE-DEPLOY.md").read_text(encoding="utf-8")
+    assert "dalton-storage" in doc
+    assert "STORAGE_PROVIDER=none" in doc
+    assert "STORAGE_KEY_PREFIX=staging/" in doc
+    assert "当前 `STORAGE_KEY_PREFIX` 前缀下为空" in doc
+    assert 'docker cp "$C:$SRC"' not in doc

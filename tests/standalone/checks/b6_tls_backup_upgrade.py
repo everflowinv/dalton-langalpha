@@ -45,6 +45,7 @@ Verifies on a running Standalone Core (`auth: oss`) stack:
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import http.client
 import importlib
@@ -1522,6 +1523,7 @@ _RESTORE_STAGE_FILES: tuple[str, ...] = (
     "src/__init__.py",
     "src/dalton/__init__.py",
     "src/dalton/pg_config.py",
+    "src/dalton/storage_bucket_rules.py",
     "scripts/dalton/sql/personal_integrations_restore_reset.sql",
 )
 
@@ -2788,8 +2790,1878 @@ def check_upgrade_same_version(
     log("6/6 OK (same-version upgrade backed up first, tagged & snapshotted, replaced services, and preserved replay).")
 
 
-def main() -> int:
+# =============================================================================
+# Batch 3 Step 4: Independent real-stack storage regression scenarios
+# (dual-bucket backup/restore, legacy inline -> main-bucket upgrade, and
+# external unversioned S3 main bucket + built-in auxiliary bucket backup/restore).
+# Each scenario uses a unique `STORAGE_SCENARIO_PREFIX`-prefixed project/container/
+# volume/network name and cleans up only resources it created.
+# =============================================================================
+
+STORAGE_SCENARIO_PREFIX = "dalton-b6s4-"
+STORAGE_SCENARIO_NAMES: tuple[str, ...] = (
+    "dual-bucket",
+    "inline-upgrade",
+    "external-main",
+)
+STORAGE_DB_COUNT_TABLES: tuple[str, ...] = (
+    "users",
+    "workspaces",
+    "workspace_files",
+    "workspace_file_blobs",
+    "dalton_chat_file_uploads",
+    "alembic_version",
+    "alembic_version_dalton",
+)
+_CLEAN_SHELL_ENV_EXACT: frozenset[str] = frozenset(
+    {
+        "APP_ENV",
+        "DOMAIN",
+        "HOST_MODE",
+        "PUBLIC_APP_URL",
+        "SERVER_BASE_URL",
+        "SERVER_SANDBOX_URL",
+        "AUTH_USER_ID",
+        "BYOK_ENCRYPTION_KEY",
+        "INTERNAL_SERVICE_TOKEN",
+        "JWT_SIGNING_SECRET",
+        "BOOTSTRAP_SETUP_TOKEN",
+        "EGRESS_RELAY_SECRET",
+        "DATABASE_URL",
+        "REDIS_URL",
+        _lib.OWNER_SECRET_ENV_KEY,
+    }
+)
+_CLEAN_SHELL_ENV_PREFIXES: tuple[str, ...] = (
+    "COMPOSE_",
+    "DALTON_",
+    "STORAGE_",
+    "S3_",
+    "DB_",
+    "POSTGRES_",
+    "REDIS_",
+    "MINIO_",
+    "SANDBOX_",
+    "VITE_",
+)
+_LEGACY_STRIP_STORAGE_KEYS: frozenset[str] = frozenset(
+    {
+        "STORAGE_PROVIDER",
+        "STORAGE_ENDPOINT_URL",
+        "STORAGE_BUCKET_NAME",
+        "STORAGE_ACCESS_KEY_ID",
+        "STORAGE_SECRET_ACCESS_KEY",
+        "STORAGE_REGION",
+        "STORAGE_ADDRESSING_STYLE",
+        "STORAGE_KEY_PREFIX",
+        "STORAGE_PUBLIC_URL_BASE",
+    }
+)
+
+
+def _find_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _pick_unused_subnet() -> str:
+    used_subnets: set[str] = set()
+    proc = subprocess.run(
+        ["docker", "network", "ls", "-q"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode == 0:
+        net_ids = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        if net_ids:
+            insp = subprocess.run(
+                ["docker", "network", "inspect", *net_ids],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            if insp.returncode == 0:
+                try:
+                    for net in json.loads(insp.stdout):
+                        for cfg in ((net.get("IPAM") or {}).get("Config") or []):
+                            sub = str(cfg.get("Subnet") or "").strip()
+                            if sub:
+                                used_subnets.add(sub)
+                except json.JSONDecodeError:
+                    pass
+    for octet in range(220, 249):
+        cand = f"172.31.{octet}.0/24"
+        if cand not in used_subnets:
+            return cand
+    raise RuntimeError(f"No unused 172.31.220-248.0/24 subnet available (used={sorted(used_subnets)})")
+
+
+def _clean_compose_shell_env() -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _CLEAN_SHELL_ENV_EXACT or any(k.startswith(p) for p in _CLEAN_SHELL_ENV_PREFIXES):
+            continue
+        cleaned[k] = v
+    return cleaned
+
+
+def _remove_env_keys(raw_env: str, keys: frozenset[str] | set[str]) -> str:
+    out: list[str] = []
+    for line in raw_env.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            key_part = stripped.removeprefix("export ").strip()
+            for sep in ("=", ":"):
+                if sep in key_part:
+                    k = key_part.split(sep, 1)[0].strip()
+                    if k in keys:
+                        break
+            else:
+                out.append(line)
+            continue
+        out.append(line)
+    return "".join(out)
+
+
+def _resolve_minio_image(repo_root: Path) -> str:
+    from_env = (os.environ.get("DALTON_MINIO_IMAGE") or "").strip()
+    if from_env:
+        return from_env
+    compose_text = (repo_root / "docker-compose.core.yml").read_text(encoding="utf-8")
+    match = re.search(r"\$\{DALTON_MINIO_IMAGE:-([^}]+)\}", compose_text)
+    if match:
+        return match.group(1).strip()
+    return "cgr.dev/chainguard/minio@sha256:e70b2b1e74d79457f808710483bd726ff364529ca30736eaa15a6ab547d3a5a7"
+
+
+def _stage_full_release_tree(src_repo: Path, dst_dir: Path) -> None:
+    """Copy a clean standalone release working tree for real `upgrade.sh` builds."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    excludes = (
+        ".git",
+        ".venv",
+        ".agy",
+        ".env",
+        "backups",
+        "ci-artifacts",
+        ".upgrade-backup",
+        ".restore-backup",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "node_modules",
+        "web/node_modules",
+        "web/dist",
+        "web/.vite",
+    )
+    if shutil.which("rsync"):
+        cmd = ["rsync", "-a"]
+        for ex in excludes:
+            cmd.extend(["--exclude", ex])
+        cmd.extend([f"{src_repo}/", f"{dst_dir}/"])
+        _run_cmd(cmd, cwd=src_repo, timeout=180)
+        return
+
+    tar_cmd = ["tar", "-cf", "-"]
+    for ex in excludes:
+        tar_cmd.extend(["--exclude", f"./{ex}", "--exclude", ex])
+    tar_cmd.append(".")
+    p1 = subprocess.Popen(tar_cmd, cwd=str(src_repo), stdout=subprocess.PIPE)
+    assert p1.stdout is not None
+    p2 = subprocess.Popen(["tar", "-xf", "-", "-C", str(dst_dir)], stdin=p1.stdout)
+    p1.stdout.close()
+    rc2 = p2.wait(timeout=180)
+    rc1 = p1.wait(timeout=180)
+    if rc1 != 0 or rc2 != 0:
+        raise RuntimeError(f"Failed staging release tree via tar (rc1={rc1}, rc2={rc2})")
+
+
+def _make_legacy_inline_compose_core(compose_core_path: Path) -> None:
+    """Rewrite a staged `docker-compose.core.yml` to simulate a pre-Batch-3 full-inline stack."""
+    text = compose_core_path.read_text(encoding="utf-8")
+    removed_mem = text.count("${DALTON_MINIO_MEM_LIMIT:-1g}")
+    assert removed_mem == 2, f"Expected 2 MinIO 1g mem_limit lines, found {removed_mem}"
+    text = text.replace("${DALTON_MINIO_MEM_LIMIT:-1g}", "${DALTON_MINIO_MEM_LIMIT:-512m}")
+
+    storage_env_block = (
+        "      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-s3}\n"
+        "      STORAGE_ENDPOINT_URL: ${STORAGE_ENDPOINT_URL:-http://minio:9000}\n"
+        "      STORAGE_BUCKET_NAME: ${STORAGE_BUCKET_NAME-dalton-storage}\n"
+        "      STORAGE_REGION: ${STORAGE_REGION:-us-east-1}\n"
+        "      STORAGE_ADDRESSING_STYLE: ${STORAGE_ADDRESSING_STYLE:-path}\n"
+    )
+    storage_blocks = text.count(storage_env_block)
+    assert storage_blocks == 2, (
+        f"Expected 2 STORAGE_* env blocks (minio-init + backend), found {storage_blocks}"
+    )
+    text = text.replace(storage_env_block, "")
+
+    fallback_pattern = re.compile(
+        r'        _storage_ep=.*?\n'
+        r'        if \[ "\$\$\{_storage_ep\}" = "http://minio:9000" \]; then\n'
+        r'          export STORAGE_ACCESS_KEY_ID=.*?\n'
+        r'          export STORAGE_SECRET_ACCESS_KEY=.*?\n'
+        r'          export STORAGE_PUBLIC_URL_BASE=.*?\n'
+        r'        fi\n',
+        re.DOTALL,
+    )
+    text, n_fallback = fallback_pattern.subn("", text)
+    assert n_fallback == 1, (
+        f"Expected 1 built-in MinIO backend fallback block, found {n_fallback}"
+    )
+    compose_core_path.write_text(text, encoding="utf-8")
+
+
+def _docker_image_exists(image_ref: str) -> bool:
+    proc = subprocess.run(
+        ["docker", "image", "inspect", image_ref],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    return proc.returncode == 0
+
+
+def _ensure_base_images(
+    repo_root: Path,
+    *,
+    force_build: bool = False,
+) -> None:
+    required = ("dalton-core-backend:local", "dalton-core-edge:local", "dalton-postgres:18-pgvector")
+    missing = [img for img in required if not _docker_image_exists(img)]
+    if not force_build and not missing:
+        return
+    log(
+        f"Building standalone core base images ({'forced' if force_build else f'missing={missing}'})..."
+    )
+    with tempfile.TemporaryDirectory(prefix="b6s4-build-") as build_tmp:
+        build_env = Path(build_tmp) / ".env"
+        build_env.write_text(
+            "APP_ENV=core\nDALTON_PROFILE=core\nDALTON_AUTH_MODE=oss\n"
+            "DALTON_ALLOW_DEV_OSS_AUTH=1\nHOST_MODE=oss\nVITE_DALTON_AUTH=\n"
+            "DB_PASSWORD=build-placeholder\nREDIS_PASSWORD=build-placeholder\n"
+            "MINIO_ROOT_USER=build-placeholder\nMINIO_ROOT_PASSWORD=build-placeholder\n",
+            encoding="utf-8",
+        )
+        os.chmod(build_env, 0o600)
+        _run_cmd(
+            [
+                "docker",
+                "compose",
+                "-p",
+                f"{STORAGE_SCENARIO_PREFIX}imgbuild",
+                "--project-directory",
+                str(repo_root),
+                "-f",
+                str(repo_root / "docker-compose.yml"),
+                "-f",
+                str(repo_root / "docker-compose.core.yml"),
+                "--env-file",
+                str(build_env),
+                "build",
+                "--build-arg",
+                "INSTALL_BROWSER_CRAWLER=false",
+                "postgres",
+                "backend",
+                "edge",
+            ],
+            cwd=repo_root,
+            env=_clean_compose_shell_env(),
+            timeout=900,
+        )
+
+
+def _build_compose_cmd(
+    project_name: str,
+    work_dir: Path,
+    compose_files: list[Path],
+    env_file: Path,
+) -> list[str]:
+    cmd = [
+        "docker",
+        "compose",
+        "-p",
+        project_name,
+        "--project-directory",
+        str(work_dir),
+    ]
+    for cf in compose_files:
+        cmd.extend(["-f", str(cf)])
+    cmd.extend(["--env-file", str(env_file)])
+    return cmd
+
+
+def _wait_for_backend_health(
+    compose_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    timeout: float = 120.0,
+) -> None:
+    deadline = time.monotonic() + timeout
+    last_err = "no response"
+    while time.monotonic() < deadline:
+        proc = subprocess.run(
+            [*compose_cmd, "exec", "-T", "backend", "curl", "-sf", "http://127.0.0.1:8000/health"],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            return
+        last_err = (proc.stderr or proc.stdout or "")[-300:]
+        time.sleep(2.0)
+    raise TimeoutError(f"backend /health not ready within {timeout}s (last: {last_err})")
+
+
+def _wait_for_minio_container_ready(container_name: str, *, timeout: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout
+    last_err = "no response"
+    probe = (
+        "exec 3<>/dev/tcp/127.0.0.1/9000 && "
+        "printf 'GET /minio/health/live HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && "
+        "read -r line <&3 && [[ \"$line\" == *\" 200 \"* ]]"
+    )
+    while time.monotonic() < deadline:
+        proc = subprocess.run(
+            ["docker", "exec", container_name, "bash", "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            return
+        last_err = (proc.stderr or proc.stdout or "")[-300:]
+        time.sleep(1.0)
+    raise TimeoutError(f"MinIO container {container_name} not ready within {timeout}s (last: {last_err})")
+
+
+def _in_backend_python(
+    compose_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    code: str,
+    *,
+    extra_env: dict[str, str] | None = None,
+    timeout: float = 90.0,
+) -> str:
+    exec_args = ["exec", "-T"]
+    for k, v in (extra_env or {}).items():
+        exec_args.extend(["-e", f"{k}={v}"])
+    exec_args.extend(["backend", "uv", "run", "--no-sync", "python", "-c", code])
+    proc = _run_cmd(
+        [*compose_cmd, *exec_args],
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+    )
+    return proc.stdout.strip()
+
+
+def _psql_query_cmd(
+    compose_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    db_user: str,
+    db_name: str,
+    sql: str,
+) -> str:
+    proc = _run_cmd(
+        [
+            *compose_cmd,
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-U",
+            db_user,
+            "-d",
+            db_name,
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-Atqc",
+            sql,
+        ],
+        cwd=cwd,
+        env=env,
+        timeout=30,
+    )
+    return proc.stdout.strip()
+
+
+def _snapshot_storage_db_counts(
+    compose_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    db_user: str,
+    db_name: str,
+) -> dict[str, int]:
+    return {
+        table: int(
+            _psql_query_cmd(compose_cmd, cwd, env, db_user, db_name, f"SELECT COUNT(*) FROM {table};")
+        )
+        for table in STORAGE_DB_COUNT_TABLES
+    }
+
+
+def _seed_scenario_user_and_workspace(
+    edge_url: str,
+    owner_headers: dict[str, str],
+    compose_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    db_user: str,
+    db_name: str,
+    ws_name: str,
+) -> str:
+    _psql_query_cmd(
+        compose_cmd,
+        cwd,
+        env,
+        db_user,
+        db_name,
+        (
+            f"INSERT INTO users (user_id, email, name) "
+            f"VALUES ('{LOCAL_DEV_USER}', 'local-dev@localhost.test', 'Local Dev User') "
+            f"ON CONFLICT (user_id) DO NOTHING;"
+        ),
+    )
+    ws_resp = _lib.http_request(
+        "POST",
+        f"{edge_url}/api/v1/workspaces",
+        headers=owner_headers,
+        json_body={"name": ws_name},
+    )
+    assert ws_resp.status == 201, f"Create workspace failed: {ws_resp.status} {ws_resp.text}"
+    return str(ws_resp.json()["workspace_id"])
+
+
+def _upload_scenario_chat_attachment(
+    edge_url: str,
+    owner_headers: dict[str, str],
+    compose_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    db_user: str,
+    db_name: str,
+    workspace_id: str,
+    filename: str,
+    payload: bytes,
+) -> dict[str, str]:
+    sha = hashlib.sha256(payload).hexdigest()
+    init_resp = _lib.http_request(
+        "POST",
+        f"{edge_url}/api/v1/dalton/chat-uploads",
+        headers=owner_headers,
+        json_body={
+            "workspace_id": workspace_id,
+            "filename": filename,
+            "size_bytes": len(payload),
+            "mime_type": "text/plain",
+            "sha256": sha,
+        },
+    )
+    assert init_resp.status == 200, f"Initiate chat upload failed: {init_resp.status} {init_resp.text}"
+    upload_id = str(init_resp.json()["upload_id"])
+
+    part_headers = dict(owner_headers)
+    part_headers["Content-Type"] = "text/plain"
+    part_headers["X-Part-Sha256"] = sha
+    part_resp = _lib.http_request(
+        "PUT",
+        f"{edge_url}/api/v1/dalton/chat-uploads/{upload_id}/parts/1",
+        headers=part_headers,
+        data=payload,
+    )
+    assert part_resp.status == 200, f"Upload chat part failed: {part_resp.status} {part_resp.text}"
+
+    comp_resp = _lib.http_request(
+        "POST",
+        f"{edge_url}/api/v1/dalton/chat-uploads/{upload_id}/complete",
+        headers=owner_headers,
+        json_body={"sha256": sha},
+    )
+    assert comp_resp.status == 200, f"Complete chat upload failed: {comp_resp.status} {comp_resp.text}"
+
+    object_key = _psql_query_cmd(
+        compose_cmd,
+        cwd,
+        env,
+        db_user,
+        db_name,
+        f"SELECT object_key FROM dalton_chat_file_uploads WHERE upload_id = '{upload_id}';",
+    )
+    assert object_key, f"Missing object_key for upload {upload_id}"
+    return {"upload_id": upload_id, "object_key": object_key, "sha256": sha}
+
+
+def _write_workspace_file_in_backend(
+    compose_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    workspace_id: str,
+    user_id: str,
+    file_path: str,
+    content_text: str,
+    mode: str,
+) -> dict[str, Any]:
+    """Write a workspace file in `blob` or `inline` mode via production persistence functions."""
+    code = """
+import asyncio, hashlib, json, os
+from src.dalton.storage_config import resolve as resolve_storage
+from src.server.database.blob_keys import blob_key
+from src.server.database.pool import get_or_create_pool
+from src.server.database.workspace_file import bulk_upsert_files, get_file
+from src.server.database.workspace_file_blobs import store_blob
+from src.server.services.persistence.resolve import resolve_file_bytes
+from src.utils.storage import is_storage_enabled
+
+ws_id = os.environ["B6_WS_ID"]
+uid = os.environ["B6_USER_ID"]
+fpath = os.environ["B6_FILE_PATH"]
+text = os.environ["B6_CONTENT_TEXT"]
+mode = os.environ["B6_WRITE_MODE"]
+data = text.encode("utf-8")
+sha = hashlib.sha256(data).hexdigest()
+
+async def _run():
+    pool = get_or_create_pool()
+    await pool.open()
+    try:
+        enabled = is_storage_enabled()
+        cfg = resolve_storage()
+        if mode == "blob":
+            assert enabled, f"Expected main storage enabled for blob write, cfg={cfg}"
+            await store_blob(uid, sha, data)
+            row = {
+                "file_path": fpath,
+                "file_name": fpath.rsplit("/", 1)[-1],
+                "file_size": len(data),
+                "content_hash": sha,
+                "content_text": None,
+                "content_binary": None,
+                "blob_sha256": sha,
+                "pack_sha256": None,
+                "pack_offset": None,
+                "mime_type": "text/plain",
+                "is_binary": False,
+                "permissions": "0644",
+                "sandbox_modified_at": None,
+                "kind": "file",
+                "symlink_target": None,
+            }
+        elif mode == "inline":
+            assert not enabled, f"Expected main storage disabled for inline write, cfg={cfg}"
+            row = {
+                "file_path": fpath,
+                "file_name": fpath.rsplit("/", 1)[-1],
+                "file_size": len(data),
+                "content_hash": sha,
+                "content_text": text,
+                "content_binary": None,
+                "blob_sha256": None,
+                "pack_sha256": None,
+                "pack_offset": None,
+                "mime_type": "text/plain",
+                "is_binary": False,
+                "permissions": "0644",
+                "sandbox_modified_at": None,
+                "kind": "file",
+                "symlink_target": None,
+            }
+        else:
+            raise ValueError(f"Unknown mode: {mode}")
+        written = await bulk_upsert_files(ws_id, [row])
+        assert written == 1, f"Expected 1 row written, got {written}"
+        rec = await get_file(ws_id, fpath, include_content=True)
+        assert rec is not None, f"Row not found after write: {fpath}"
+        got = await resolve_file_bytes(rec, user_id=uid)
+        assert got == data, "Readback bytes mismatch immediately after write"
+        print(json.dumps({
+            "sha256": sha,
+            "size": len(data),
+            "blob_key": blob_key(uid, sha),
+            "is_storage_enabled": enabled,
+            "bucket_name": cfg.bucket_name,
+            "endpoint_url": cfg.endpoint_url,
+            "blob_sha256": rec.get("blob_sha256"),
+            "has_inline_text": rec.get("content_text") is not None,
+        }))
+    finally:
+        await pool.close()
+
+asyncio.run(_run())
+"""
+    out = _in_backend_python(
+        compose_cmd,
+        cwd,
+        env,
+        code,
+        extra_env={
+            "B6_WS_ID": workspace_id,
+            "B6_USER_ID": user_id,
+            "B6_FILE_PATH": file_path,
+            "B6_CONTENT_TEXT": content_text,
+            "B6_WRITE_MODE": mode,
+        },
+    )
+    return json.loads(out.splitlines()[-1])
+
+
+def _read_workspace_file_in_backend(
+    compose_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    workspace_id: str,
+    user_id: str,
+    file_path: str,
+) -> dict[str, Any]:
+    """Read a workspace file via the production read ladder (`get_file` + `resolve_file_bytes`)."""
+    code = """
+import asyncio, hashlib, json, os
+from src.dalton.storage_config import resolve as resolve_storage
+from src.server.database.pool import get_or_create_pool
+from src.server.database.workspace_file import get_file
+from src.server.services.persistence.resolve import resolve_file_bytes
+from src.utils.storage import is_storage_enabled
+
+ws_id = os.environ["B6_WS_ID"]
+uid = os.environ["B6_USER_ID"]
+fpath = os.environ["B6_FILE_PATH"]
+
+async def _run():
+    pool = get_or_create_pool()
+    await pool.open()
+    try:
+        rec = await get_file(ws_id, fpath, include_content=True)
+        assert rec is not None, f"Workspace file not found: {fpath}"
+        raw = await resolve_file_bytes(rec, user_id=uid)
+        assert raw is not None, f"resolve_file_bytes returned None for {fpath}"
+        cfg = resolve_storage()
+        print(json.dumps({
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "size": len(raw),
+            "text": raw.decode("utf-8", errors="replace"),
+            "blob_sha256": rec.get("blob_sha256"),
+            "has_inline_text": rec.get("content_text") is not None,
+            "is_storage_enabled": is_storage_enabled(),
+            "bucket_name": cfg.bucket_name,
+            "endpoint_url": cfg.endpoint_url,
+        }))
+    finally:
+        await pool.close()
+
+asyncio.run(_run())
+"""
+    out = _in_backend_python(
+        compose_cmd,
+        cwd,
+        env,
+        code,
+        extra_env={
+            "B6_WS_ID": workspace_id,
+            "B6_USER_ID": user_id,
+            "B6_FILE_PATH": file_path,
+        },
+    )
+    return json.loads(out.splitlines()[-1])
+
+
+def _inspect_s3_bucket_in_backend(
+    compose_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    bucket: str,
+    prefix: str = "",
+    endpoint_url: str | None = None,
+    access_key: str | None = None,
+    secret_key: str | None = None,
+) -> dict[str, Any]:
+    """Return bucket metadata (versioning, lifecycle IDs, policy, objects with sha256/ct)."""
+    code = """
+import hashlib, json, os, boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+def _e(*ks, d=""):
+    for k in ks:
+        v = (os.getenv(k) or "").strip()
+        if v:
+            return v
+    return d
+
+ep = (os.getenv("B6_S3_ENDPOINT") or "").strip() or _e("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", d="http://minio:9000")
+ak = (os.getenv("B6_S3_AK") or "").strip() or _e("MINIO_ROOT_USER", "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID")
+sk = (os.getenv("B6_S3_SK") or "").strip() or _e("MINIO_ROOT_PASSWORD", "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY")
+bucket = os.environ["B6_S3_BUCKET"]
+prefix = os.getenv("B6_S3_PREFIX") or ""
+
+c = boto3.client(
+    "s3",
+    endpoint_url=ep,
+    aws_access_key_id=ak,
+    aws_secret_access_key=sk,
+    region_name="us-east-1",
+    config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+)
+buckets = sorted(b["Name"] for b in (c.list_buckets().get("Buckets") or []) if b.get("Name"))
+result = {"all_buckets": buckets, "exists": bucket in buckets}
+if bucket in buckets:
+    ver = c.get_bucket_versioning(Bucket=bucket)
+    result["versioning"] = ver.get("Status") or ""
+    try:
+        lc = c.get_bucket_lifecycle_configuration(Bucket=bucket)
+        result["lifecycle_ids"] = sorted(
+            str(r.get("ID") or "") for r in (lc.get("Rules") or []) if r.get("ID")
+        )
+    except ClientError:
+        result["lifecycle_ids"] = []
+    try:
+        pol = c.get_bucket_policy(Bucket=bucket)
+        result["policy"] = pol.get("Policy") or ""
+    except ClientError:
+        result["policy"] = ""
+    objs = {}
+    kwargs = {"Bucket": bucket}
+    if prefix:
+        kwargs["Prefix"] = prefix
+    for page in c.get_paginator("list_objects_v2").paginate(**kwargs):
+        for entry in page.get("Contents") or []:
+            key = entry["Key"]
+            if key == ".dalton-restore.json":
+                continue
+            resp = c.get_object(Bucket=bucket, Key=key)
+            h = hashlib.sha256()
+            size = 0
+            for ch in resp["Body"].iter_chunks(chunk_size=1024 * 1024):
+                if ch:
+                    h.update(ch)
+                    size += len(ch)
+            resp["Body"].close()
+            objs[key] = {
+                "sha256": h.hexdigest(),
+                "size": size,
+                "content_type": resp.get("ContentType") or "",
+            }
+    result["objects"] = objs
+print(json.dumps(result))
+"""
+    extra: dict[str, str] = {"B6_S3_BUCKET": bucket, "B6_S3_PREFIX": prefix}
+    if endpoint_url:
+        extra["B6_S3_ENDPOINT"] = endpoint_url
+    if access_key:
+        extra["B6_S3_AK"] = access_key
+    if secret_key:
+        extra["B6_S3_SK"] = secret_key
+    out = _in_backend_python(compose_cmd, cwd, env, code, extra_env=extra)
+    return json.loads(out.splitlines()[-1])
+
+
+def _run_ext_s3_helper(
+    network_name: str,
+    endpoint_url: str,
+    access_key: str,
+    secret_key: str,
+    code: str,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    """Run a one-shot boto3 snippet against the simulated external MinIO container (no leftover container)."""
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        network_name,
+        "--entrypoint",
+        "/usr/bin/tini",
+        "-e",
+        f"B6_EXT_EP={endpoint_url}",
+        "-e",
+        f"B6_EXT_AK={access_key}",
+        "-e",
+        f"B6_EXT_SK={secret_key}",
+    ]
+    for k, v in (extra_env or {}).items():
+        cmd.extend(["-e", f"{k}={v}"])
+    cmd.extend(
+        [
+            "dalton-core-backend:local",
+            "-s",
+            "--",
+            "uv",
+            "run",
+            "--no-sync",
+            "python",
+            "-c",
+            code,
+        ]
+    )
+    proc = _run_cmd(cmd, cwd=Path.cwd(), timeout=60)
+    return proc.stdout.strip()
+
+
+def _read_minio_manifest_from_backup(backup_dir: Path) -> dict[str, Any]:
+    tar_path = backup_dir / "minio-objects.tar.gz"
+    assert tar_path.is_file(), f"Missing {tar_path}"
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            if member.name.lstrip("./") == "_minio_manifest.json":
+                fp = tf.extractfile(member)
+                assert fp is not None
+                return json.loads(fp.read().decode("utf-8"))
+    raise AssertionError(f"_minio_manifest.json not found in {tar_path}")
+
+
+def _teardown_compose_project(
+    compose_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    project_name: str,
+) -> None:
+    """Stop and remove ONLY containers, networks, and volumes belonging to `project_name`."""
+    assert project_name.startswith(STORAGE_SCENARIO_PREFIX), (
+        f"Refusing to tear down project without prefix {STORAGE_SCENARIO_PREFIX!r}: {project_name!r}"
+    )
+    subprocess.run(
+        [*compose_cmd, "down", "-v", "--remove-orphans"],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+    vols_proc = subprocess.run(
+        [
+            "docker",
+            "volume",
+            "ls",
+            "-q",
+            "--filter",
+            f"label=com.docker.compose.project={project_name}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    for vol in (v.strip() for v in (vols_proc.stdout or "").splitlines() if v.strip()):
+        if vol.startswith(f"{project_name}_"):
+            subprocess.run(
+                ["docker", "volume", "rm", "-f", vol],
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+
+
+def run_scenario_dual_bucket_backup_restore(
+    repo_root: Path,
+    *,
+    force_build: bool = False,
+) -> None:
+    """Scenario 1: Default dual-bucket install -> backup -> wipe -> restore -> verify DB + both buckets."""
+    run_id = f"{os.getpid()}-{secrets.token_hex(3)}"
+    project_name = f"{STORAGE_SCENARIO_PREFIX}dual-{run_id}"
+    edge_port = _find_free_loopback_port()
+    subnet = _pick_unused_subnet()
+    owner_secret = secrets.token_hex(32)
+    owner_headers = _lib.oss_owner_headers(owner_secret=owner_secret)
+    shell_env = _clean_compose_shell_env()
+
+    log(f"[scenario:dual-bucket] Starting (project={project_name}, port={edge_port}, subnet={subnet})...")
+    _ensure_base_images(repo_root, force_build=force_build)
+
+    with tempfile.TemporaryDirectory(prefix="b6s4-dual-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        work_dir = tmp_root / "work"
+        backups_root = tmp_root / "backups"
+        passphrase_file = tmp_root / "backup.pass"
+        passphrase_file.write_text(f"b6s4-dual-pass-{secrets.token_hex(16)}\n", encoding="utf-8")
+        os.chmod(passphrase_file, 0o600)
+
+        _prepare_clean_restore_dir(repo_root, work_dir)
+        _run_cmd(
+            [
+                "bash",
+                str(work_dir / "scripts" / "standalone" / "init.sh"),
+                "--non-interactive",
+                "--skip-sandbox-build",
+                "--domain",
+                "localhost",
+            ],
+            cwd=work_dir,
+            env=shell_env,
+            timeout=90,
+        )
+        env_file = work_dir / ".env"
+        init_env = _lib.load_env_file(env_file)
+        assert init_env.get("STORAGE_PROVIDER") == "s3", f"Expected default STORAGE_PROVIDER=s3, got {init_env.get('STORAGE_PROVIDER')!r}"
+        assert init_env.get("STORAGE_BUCKET_NAME") == "dalton-storage", (
+            f"Expected default STORAGE_BUCKET_NAME=dalton-storage, got {init_env.get('STORAGE_BUCKET_NAME')!r}"
+        )
+        assert init_env.get("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME") == "chat-uploads", (
+            f"Expected default chat bucket chat-uploads, got {init_env.get('DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME')!r}"
+        )
+
+        env_file.write_text(
+            _rewrite_env_keys(
+                env_file.read_text(encoding="utf-8"),
+                {
+                    "COMPOSE_PROJECT_NAME": project_name,
+                    "SANDBOX_DOCKER_NETWORK": f"{project_name}_sandbox",
+                    "DALTON_CORE_INTERNAL_SUBNET": subnet,
+                    "DALTON_EDGE_PORT": str(edge_port),
+                    "PUBLIC_APP_URL": f"http://127.0.0.1:{edge_port}",
+                    "SERVER_BASE_URL": f"http://127.0.0.1:{edge_port}",
+                    "DALTON_AUTH_MODE": "oss",
+                    "DALTON_ALLOW_DEV_OSS_AUTH": "1",
+                    "HOST_MODE": "oss",
+                    _lib.OWNER_SECRET_ENV_KEY: owner_secret,
+                },
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(env_file, 0o600)
+        cfg_env = _lib.load_env_file(env_file)
+        db_user = cfg_env.get("DB_USER") or "postgres"
+        db_name = cfg_env.get("DB_NAME") or "postgres"
+
+        compose_files = [
+            work_dir / "docker-compose.yml",
+            work_dir / "docker-compose.core.yml",
+        ]
+        compose_files_str = ":".join(str(p) for p in compose_files)
+        compose_cmd = _build_compose_cmd(project_name, work_dir, compose_files, env_file)
+        edge_url = f"http://127.0.0.1:{edge_port}"
+
+        try:
+            _run_cmd([*compose_cmd, "up", "-d"], cwd=work_dir, env=shell_env, timeout=240)
+            _wait_for_backend_health(compose_cmd, work_dir, shell_env, timeout=120.0)
+            _lib.wait_for_http_ready(f"{edge_url}/api/v1/auth/cli", timeout=60.0)
+
+            # Verify both buckets and managed rules created by minio-init
+            main_info = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="dalton-storage")
+            aux_info = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="chat-uploads")
+            assert main_info["exists"] and main_info["versioning"] == "Enabled", (
+                f"Expected versioned dalton-storage, got {main_info}"
+            )
+            assert "avatars/*" in main_info["policy"], f"Expected avatars/* policy on dalton-storage, got {main_info['policy']!r}"
+            assert aux_info["exists"] and aux_info["versioning"] == "Enabled", (
+                f"Expected versioned chat-uploads, got {aux_info}"
+            )
+            assert not aux_info["policy"], f"Expected private chat-uploads policy, got {aux_info['policy']!r}"
+
+            # Seed workspace file in main bucket + chat upload in auxiliary bucket
+            ws_id = _seed_scenario_user_and_workspace(
+                edge_url, owner_headers, compose_cmd, work_dir, shell_env, db_user, db_name, "b6s4-dual-ws"
+            )
+            ws_text = "DALTON_B6S4_DUAL_MAIN_BUCKET_PAYLOAD\n" * 64
+            ws_meta = _write_workspace_file_in_backend(
+                compose_cmd,
+                work_dir,
+                shell_env,
+                workspace_id=ws_id,
+                user_id=LOCAL_DEV_USER,
+                file_path="reports/dual_bucket_sentinel.txt",
+                content_text=ws_text,
+                mode="blob",
+            )
+            assert ws_meta["bucket_name"] == "dalton-storage" and ws_meta["blob_sha256"] == ws_meta["sha256"]
+
+            chat_payload = b"DALTON_B6S4_DUAL_AUX_CHAT_UPLOAD\n" * 64
+            chat_meta = _upload_scenario_chat_attachment(
+                edge_url,
+                owner_headers,
+                compose_cmd,
+                work_dir,
+                shell_env,
+                db_user,
+                db_name,
+                ws_id,
+                "dual_aux_sentinel.txt",
+                chat_payload,
+            )
+
+            orig_counts = _snapshot_storage_db_counts(compose_cmd, work_dir, shell_env, db_user, db_name)
+            orig_main = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="dalton-storage")["objects"]
+            orig_aux = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="chat-uploads")["objects"]
+            assert ws_meta["blob_key"] in orig_main, f"Main blob missing from dalton-storage: {orig_main}"
+            assert chat_meta["object_key"] in orig_aux, f"Chat upload missing from chat-uploads: {orig_aux}"
+
+            # Backup
+            _run_cmd(
+                [
+                    "bash",
+                    str(work_dir / "scripts" / "standalone" / "backup.sh"),
+                    "--work-dir",
+                    str(work_dir),
+                    "--output-dir",
+                    str(backups_root),
+                    "--retain",
+                    "2",
+                    "--env-passphrase-file",
+                    str(passphrase_file),
+                    "--compose-files",
+                    compose_files_str,
+                    "--project-name",
+                    project_name,
+                ],
+                cwd=work_dir,
+                env=shell_env,
+                timeout=300,
+            )
+            backup_dirs = sorted(p for p in backups_root.glob("dalton-backup-*") if p.is_dir())
+            assert len(backup_dirs) == 1, f"Expected 1 backup dir, got {backup_dirs}"
+            backup_dir = backup_dirs[0]
+            minio_manifest = _read_minio_manifest_from_backup(backup_dir)
+            targets = minio_manifest.get("targets") or {}
+            assert (targets.get("general") or {}).get("bucket") == "dalton-storage", (
+                f"Backup manifest missing general dalton-storage target: {targets}"
+            )
+            assert (targets.get("chat_upload") or {}).get("bucket") == "chat-uploads", (
+                f"Backup manifest missing chat_upload chat-uploads target: {targets}"
+            )
+
+            # Wipe containers and volumes for this scenario's project only
+            _teardown_compose_project(compose_cmd, work_dir, shell_env, project_name)
+
+            # Restore into the now-empty instance
+            _run_cmd(
+                [
+                    "bash",
+                    str(work_dir / "scripts" / "standalone" / "restore.sh"),
+                    "--work-dir",
+                    str(work_dir),
+                    "--backup-dir",
+                    str(backup_dir),
+                    "--compose-files",
+                    compose_files_str,
+                    "--project-name",
+                    project_name,
+                    "--env-passphrase-file",
+                    str(passphrase_file),
+                    "--replace-env",
+                    "--skip-edge-build",
+                ],
+                cwd=work_dir,
+                env=shell_env,
+                timeout=360,
+            )
+            _wait_for_backend_health(compose_cmd, work_dir, shell_env, timeout=120.0)
+            _lib.wait_for_http_ready(f"{edge_url}/api/v1/auth/cli", timeout=60.0)
+
+            # Verify DB counts, main bucket objects, auxiliary bucket objects, and read ladder
+            restored_counts = _snapshot_storage_db_counts(compose_cmd, work_dir, shell_env, db_user, db_name)
+            assert restored_counts == orig_counts, (
+                f"DB counts mismatch after dual-bucket restore: {restored_counts} != {orig_counts}"
+            )
+            restored_main = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="dalton-storage")["objects"]
+            restored_aux = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="chat-uploads")["objects"]
+            assert restored_main == orig_main, (
+                f"Main bucket objects mismatch after restore:\n  orig={orig_main}\n  restored={restored_main}"
+            )
+            assert restored_aux == orig_aux, (
+                f"Auxiliary bucket objects mismatch after restore:\n  orig={orig_aux}\n  restored={restored_aux}"
+            )
+            readback = _read_workspace_file_in_backend(
+                compose_cmd,
+                work_dir,
+                shell_env,
+                workspace_id=ws_id,
+                user_id=LOCAL_DEV_USER,
+                file_path="reports/dual_bucket_sentinel.txt",
+            )
+            assert readback["sha256"] == ws_meta["sha256"] and readback["blob_sha256"] == ws_meta["sha256"], (
+                f"Restored workspace file readback mismatch: {readback}"
+            )
+            log(
+                f"[scenario:dual-bucket] PASS (main={len(restored_main)} obj, aux={len(restored_aux)} obj, "
+                f"db={restored_counts})."
+            )
+        finally:
+            _teardown_compose_project(compose_cmd, work_dir, shell_env, project_name)
+
+
+def run_scenario_inline_upgrade_to_main_bucket(
+    repo_root: Path,
+    *,
+    release_tar: Path | None = None,
+    force_build: bool = False,
+) -> None:
+    """Scenario 2: Legacy full-inline install upgrades in-place via `upgrade.sh` -> old inline readable, new writes go to main bucket."""
+    run_id = f"{os.getpid()}-{secrets.token_hex(3)}"
+    project_name = f"{STORAGE_SCENARIO_PREFIX}upg-{run_id}"
+    edge_port = _find_free_loopback_port()
+    subnet = _pick_unused_subnet()
+    owner_secret = secrets.token_hex(32)
+    owner_headers = _lib.oss_owner_headers(owner_secret=owner_secret)
+    shell_env = _clean_compose_shell_env()
+
+    backend_repo = f"{STORAGE_SCENARIO_PREFIX}upg-backend-{run_id}"
+    edge_repo = f"{STORAGE_SCENARIO_PREFIX}upg-edge-{run_id}"
+    scenario_backend_img = f"{backend_repo}:local"
+    scenario_edge_img = f"{edge_repo}:local"
+
+    log(f"[scenario:inline-upgrade] Starting (project={project_name}, port={edge_port}, subnet={subnet})...")
+    _ensure_base_images(repo_root, force_build=force_build)
+
+    existing_crawler_tags = set(
+        subprocess.check_output(
+            ["docker", "images", "dalton-core-crawler", "--format", "{{.Repository}}:{{.Tag}}"],
+            text=True,
+            timeout=30,
+        ).splitlines()
+    )
+    _run_cmd(["docker", "tag", "dalton-core-backend:local", scenario_backend_img], cwd=repo_root, timeout=30)
+    _run_cmd(["docker", "tag", "dalton-core-edge:local", scenario_edge_img], cwd=repo_root, timeout=30)
+
+    compose_cmd: list[str] = []
+    work_dir_ref: Path | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="b6s4-upg-") as tmpdir:
+            tmp_root = Path(tmpdir)
+            new_release_dir = tmp_root / "new-release"
+            work_dir = tmp_root / "work"
+            work_dir_ref = work_dir
+            upgrade_backups = tmp_root / "upgrade-backups"
+
+            if release_tar is not None:
+                _extract_release_tar_into(release_tar, new_release_dir)
+            else:
+                _stage_full_release_tree(repo_root, new_release_dir)
+
+            # Copy new_release_dir into work_dir and downgrade its compose file + .env to pre-Batch-3 full-inline
+            shutil.copytree(new_release_dir, work_dir)
+            _make_legacy_inline_compose_core(work_dir / "docker-compose.core.yml")
+
+            _run_cmd(
+                [
+                    "bash",
+                    str(work_dir / "scripts" / "standalone" / "init.sh"),
+                    "--non-interactive",
+                    "--skip-sandbox-build",
+                    "--domain",
+                    "localhost",
+                ],
+                cwd=work_dir,
+                env=shell_env,
+                timeout=90,
+            )
+            env_file = work_dir / ".env"
+            legacy_env_text = _remove_env_keys(
+                env_file.read_text(encoding="utf-8"),
+                _LEGACY_STRIP_STORAGE_KEYS,
+            )
+            legacy_env_text = _rewrite_env_keys(
+                legacy_env_text,
+                {
+                    "COMPOSE_PROJECT_NAME": project_name,
+                    "SANDBOX_DOCKER_NETWORK": f"{project_name}_sandbox",
+                    "DALTON_CORE_INTERNAL_SUBNET": subnet,
+                    "DALTON_EDGE_PORT": str(edge_port),
+                    "PUBLIC_APP_URL": f"http://127.0.0.1:{edge_port}",
+                    "SERVER_BASE_URL": f"http://127.0.0.1:{edge_port}",
+                    "DALTON_BACKEND_IMAGE": scenario_backend_img,
+                    "DALTON_EDGE_IMAGE": scenario_edge_img,
+                    "DALTON_AUTH_MODE": "oss",
+                    "DALTON_ALLOW_DEV_OSS_AUTH": "1",
+                    "HOST_MODE": "oss",
+                    _lib.OWNER_SECRET_ENV_KEY: owner_secret,
+                },
+            )
+            env_file.write_text(legacy_env_text, encoding="utf-8")
+            os.chmod(env_file, 0o600)
+            cfg_env = _lib.load_env_file(env_file)
+            db_user = cfg_env.get("DB_USER") or "postgres"
+            db_name = cfg_env.get("DB_NAME") or "postgres"
+            assert not any(k in cfg_env for k in _LEGACY_STRIP_STORAGE_KEYS), (
+                f"Legacy .env must omit STORAGE_* keys, found: {[k for k in _LEGACY_STRIP_STORAGE_KEYS if k in cfg_env]}"
+            )
+
+            compose_files = [
+                work_dir / "docker-compose.yml",
+                work_dir / "docker-compose.core.yml",
+            ]
+            compose_files_str = ":".join(str(p) for p in compose_files)
+            compose_cmd = _build_compose_cmd(project_name, work_dir, compose_files, env_file)
+            edge_url = f"http://127.0.0.1:{edge_port}"
+
+            # Start legacy full-inline stack
+            _run_cmd([*compose_cmd, "up", "-d"], cwd=work_dir, env=shell_env, timeout=240)
+            _wait_for_backend_health(compose_cmd, work_dir, shell_env, timeout=120.0)
+            _lib.wait_for_http_ready(f"{edge_url}/api/v1/auth/cli", timeout=60.0)
+
+            pre_main = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="dalton-storage")
+            assert not pre_main["exists"], (
+                f"Legacy inline install should not have dalton-storage before upgrade: {pre_main}"
+            )
+            pre_aux = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="chat-uploads")
+            assert pre_aux["exists"], f"Legacy inline install missing chat-uploads: {pre_aux}"
+
+            # Seed pre-upgrade inline workspace file + chat upload
+            ws_id = _seed_scenario_user_and_workspace(
+                edge_url, owner_headers, compose_cmd, work_dir, shell_env, db_user, db_name, "b6s4-upg-ws"
+            )
+            old_inline_text = "DALTON_B6S4_LEGACY_INLINE_FILE_BEFORE_UPGRADE\n" * 40
+            old_inline_meta = _write_workspace_file_in_backend(
+                compose_cmd,
+                work_dir,
+                shell_env,
+                workspace_id=ws_id,
+                user_id=LOCAL_DEV_USER,
+                file_path="legacy/inline_before_upgrade.txt",
+                content_text=old_inline_text,
+                mode="inline",
+            )
+            assert not old_inline_meta["is_storage_enabled"]
+            assert old_inline_meta["has_inline_text"] and old_inline_meta["blob_sha256"] is None
+
+            chat_payload = b"DALTON_B6S4_LEGACY_CHAT_UPLOAD_BEFORE_UPGRADE\n" * 32
+            chat_meta = _upload_scenario_chat_attachment(
+                edge_url,
+                owner_headers,
+                compose_cmd,
+                work_dir,
+                shell_env,
+                db_user,
+                db_name,
+                ws_id,
+                "legacy_chat_upload.txt",
+                chat_payload,
+            )
+
+            # Run in-place upgrade from the new release, with poisoned shell STORAGE_* env vars
+            # to verify upgrade.sh refreshes ENV_UNSET_ARGS after replacing compose files.
+            upgrade_env = dict(shell_env)
+            upgrade_env["STORAGE_PROVIDER"] = "none"
+            upgrade_env["STORAGE_BUCKET_NAME"] = "poison-shell-bucket-must-not-shadow"
+            upgrade_cmd = [
+                "bash",
+                str(new_release_dir / "scripts" / "standalone" / "upgrade.sh"),
+                "--work-dir",
+                str(work_dir),
+                "--backup-dir",
+                str(upgrade_backups),
+                "--compose-files",
+                compose_files_str,
+                "--project-name",
+                project_name,
+                "--build-arg",
+                "INSTALL_BROWSER_CRAWLER=false",
+            ]
+            if release_tar is not None:
+                upgrade_cmd.extend(["--release-tar", str(release_tar)])
+            else:
+                upgrade_cmd.extend(["--release-dir", str(new_release_dir)])
+
+            _run_cmd(upgrade_cmd, cwd=new_release_dir, env=upgrade_env, timeout=900)
+
+            # Verify pre-upgrade backup captured old inline stack (chat_upload only, no general bucket)
+            pre_backups = sorted(p for p in upgrade_backups.glob("dalton-backup-*") if p.is_dir())
+            assert len(pre_backups) == 1, f"Expected 1 pre-upgrade backup, got {pre_backups}"
+            pre_manifest = _read_minio_manifest_from_backup(pre_backups[0])
+            pre_targets = pre_manifest.get("targets") or {}
+            assert "general" not in pre_targets, (
+                f"Pre-upgrade backup from legacy inline stack should not include general bucket: {pre_targets}"
+            )
+            assert (pre_targets.get("chat_upload") or {}).get("bucket") == "chat-uploads", (
+                f"Pre-upgrade backup missing chat-uploads target: {pre_targets}"
+            )
+
+            # Verify post-upgrade: dalton-storage created with ROLE_MAIN rules, chat upload intact
+            _wait_for_backend_health(compose_cmd, work_dir, shell_env, timeout=120.0)
+            _lib.wait_for_http_ready(f"{edge_url}/api/v1/auth/cli", timeout=60.0)
+
+            post_main = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="dalton-storage")
+            assert post_main["exists"] and post_main["versioning"] == "Enabled", (
+                f"Expected upgrade minio-init to create versioned dalton-storage: {post_main}"
+            )
+            assert "avatars/*" in post_main["policy"], (
+                f"Expected avatars/* policy on upgraded dalton-storage: {post_main['policy']!r}"
+            )
+            post_aux = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="chat-uploads")
+            assert chat_meta["object_key"] in post_aux["objects"], (
+                f"Pre-upgrade chat upload missing after upgrade: {post_aux['objects']}"
+            )
+            assert post_aux["objects"][chat_meta["object_key"]]["sha256"] == chat_meta["sha256"]
+
+            # 1) Old inline file remains readable through the production read ladder
+            old_readback = _read_workspace_file_in_backend(
+                compose_cmd,
+                work_dir,
+                shell_env,
+                workspace_id=ws_id,
+                user_id=LOCAL_DEV_USER,
+                file_path="legacy/inline_before_upgrade.txt",
+            )
+            assert old_readback["is_storage_enabled"] and old_readback["bucket_name"] == "dalton-storage", (
+                f"Expected upgraded backend to enable dalton-storage: {old_readback}"
+            )
+            assert old_readback["sha256"] == old_inline_meta["sha256"] and old_readback["has_inline_text"], (
+                f"Old inline file readback mismatch after upgrade: {old_readback}"
+            )
+
+            # 2) New workspace file writes into dalton-storage main bucket and reads back identically
+            new_blob_text = "DALTON_B6S4_NEW_MAIN_BUCKET_FILE_AFTER_UPGRADE\n" * 40
+            new_blob_meta = _write_workspace_file_in_backend(
+                compose_cmd,
+                work_dir,
+                shell_env,
+                workspace_id=ws_id,
+                user_id=LOCAL_DEV_USER,
+                file_path="upgraded/main_bucket_after_upgrade.txt",
+                content_text=new_blob_text,
+                mode="blob",
+            )
+            assert new_blob_meta["blob_sha256"] == new_blob_meta["sha256"] and not new_blob_meta["has_inline_text"]
+            post_main_objs = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="dalton-storage")["objects"]
+            assert new_blob_meta["blob_key"] in post_main_objs, (
+                f"New post-upgrade file blob not found in dalton-storage: {post_main_objs}"
+            )
+            assert post_main_objs[new_blob_meta["blob_key"]]["sha256"] == new_blob_meta["sha256"]
+
+            log(
+                "[scenario:inline-upgrade] PASS (legacy inline file readable, minio-init created "
+                "dalton-storage, new writes stored in main bucket, pre-upgrade chat upload intact)."
+            )
+    finally:
+        if compose_cmd and work_dir_ref is not None:
+            _teardown_compose_project(compose_cmd, work_dir_ref, shell_env, project_name)
+        # Clean up ONLY image tags created by this scenario
+        for repo in (backend_repo, edge_repo):
+            tags_proc = subprocess.run(
+                ["docker", "images", repo, "--format", "{{.Repository}}:{{.Tag}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            for tag in (t.strip() for t in (tags_proc.stdout or "").splitlines() if t.strip()):
+                if tag.startswith(STORAGE_SCENARIO_PREFIX):
+                    subprocess.run(["docker", "rmi", "-f", tag], capture_output=True, check=False, timeout=30)
+        after_crawler_tags = set(
+            subprocess.check_output(
+                ["docker", "images", "dalton-core-crawler", "--format", "{{.Repository}}:{{.Tag}}"],
+                text=True,
+                timeout=30,
+            ).splitlines()
+        )
+        for new_tag in sorted(after_crawler_tags - existing_crawler_tags):
+            if ":pre-upgrade-" in new_tag:
+                subprocess.run(["docker", "rmi", "-f", new_tag], capture_output=True, check=False, timeout=30)
+
+
+def run_scenario_external_unversioned_main_backup_restore(
+    repo_root: Path,
+    *,
+    force_build: bool = False,
+) -> None:
+    """Scenario 3: External unversioned S3 main bucket (2nd MinIO container) + built-in aux -> backup -> clear prefix -> restore -> other prefix intact."""
+    run_id = f"{os.getpid()}-{secrets.token_hex(3)}"
+    project_name = f"{STORAGE_SCENARIO_PREFIX}ext-{run_id}"
+    ext_container = f"{STORAGE_SCENARIO_PREFIX}extminio-{run_id}"
+    ext_volume = f"{STORAGE_SCENARIO_PREFIX}extminio-vol-{run_id}"
+    ext_network = f"{STORAGE_SCENARIO_PREFIX}extnet-{run_id}"
+    ext_bucket = "ext-main-bucket"
+    ext_prefix = "staging/"
+    other_prefix_key = "other-env/keep-me.txt"
+    other_prefix_payload = b"DALTON_B6S4_OTHER_PREFIX_DO_NOT_TOUCH\n" * 32
+    other_prefix_sha = hashlib.sha256(other_prefix_payload).hexdigest()
+
+    edge_port = _find_free_loopback_port()
+    subnet = _pick_unused_subnet()
+    owner_secret = secrets.token_hex(32)
+    owner_headers = _lib.oss_owner_headers(owner_secret=owner_secret)
+    ext_ak = f"extak{secrets.token_hex(8)}"
+    ext_sk = f"extsk{secrets.token_hex(16)}"
+    shell_env = _clean_compose_shell_env()
+    minio_image = _resolve_minio_image(repo_root)
+
+    log(
+        f"[scenario:external-main] Starting (project={project_name}, ext_container={ext_container}, "
+        f"port={edge_port}, subnet={subnet}, prefix={ext_prefix!r})..."
+    )
+    _ensure_base_images(repo_root, force_build=force_build)
+
+    compose_cmd: list[str] = []
+    work_dir_ref: Path | None = None
+    try:
+        # 1. Start independent second MinIO container simulating an external unversioned S3 service
+        _run_cmd(["docker", "network", "create", ext_network], cwd=repo_root, timeout=30)
+        _run_cmd(["docker", "volume", "create", ext_volume], cwd=repo_root, timeout=30)
+        _run_cmd(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                ext_container,
+                "--network",
+                ext_network,
+                "--network-alias",
+                "ext-s3",
+                "-v",
+                f"{ext_volume}:/data",
+                "-e",
+                f"MINIO_ROOT_USER={ext_ak}",
+                "-e",
+                f"MINIO_ROOT_PASSWORD={ext_sk}",
+                minio_image,
+                "server",
+                "/data",
+            ],
+            cwd=repo_root,
+            timeout=120,
+        )
+        _wait_for_minio_container_ready(ext_container, timeout=60.0)
+
+        # Pre-create unversioned external bucket and seed an object under another prefix (`other-env/`)
+        _run_ext_s3_helper(
+            ext_network,
+            "http://ext-s3:9000",
+            ext_ak,
+            ext_sk,
+            """
+import os, boto3
+from botocore.config import Config
+c = boto3.client(
+    "s3",
+    endpoint_url=os.environ["B6_EXT_EP"],
+    aws_access_key_id=os.environ["B6_EXT_AK"],
+    aws_secret_access_key=os.environ["B6_EXT_SK"],
+    region_name="us-east-1",
+    config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+)
+bucket = os.environ["B6_EXT_BUCKET"]
+c.create_bucket(Bucket=bucket)
+c.put_object(
+    Bucket=bucket,
+    Key=os.environ["B6_OTHER_KEY"],
+    Body=os.environ["B6_OTHER_BODY"].encode("utf-8"),
+    ContentType="text/plain",
+)
+ver = c.get_bucket_versioning(Bucket=bucket)
+assert not ver.get("Status"), f"Expected unversioned external bucket, got {ver}"
+""",
+            extra_env={
+                "B6_EXT_BUCKET": ext_bucket,
+                "B6_OTHER_KEY": other_prefix_key,
+                "B6_OTHER_BODY": other_prefix_payload.decode("utf-8"),
+            },
+        )
+
+        with tempfile.TemporaryDirectory(prefix="b6s4-ext-") as tmpdir:
+            tmp_root = Path(tmpdir)
+            work_dir = tmp_root / "work"
+            work_dir_ref = work_dir
+            backups_root = tmp_root / "backups"
+            passphrase_file = tmp_root / "backup.pass"
+            passphrase_file.write_text(f"b6s4-ext-pass-{secrets.token_hex(16)}\n", encoding="utf-8")
+            os.chmod(passphrase_file, 0o600)
+
+            _prepare_clean_restore_dir(repo_root, work_dir)
+            ext_overlay = work_dir / "docker-compose.ext-s3.yml"
+            ext_overlay.write_text(
+                "services:\n"
+                "  backend:\n"
+                "    networks:\n"
+                "      - core_internal\n"
+                "      - sandbox-net\n"
+                "      - ext_s3_net\n"
+                "  minio-init:\n"
+                "    networks:\n"
+                "      - core_internal\n"
+                "      - ext_s3_net\n"
+                "networks:\n"
+                "  ext_s3_net:\n"
+                "    external: true\n"
+                f"    name: {ext_network}\n",
+                encoding="utf-8",
+            )
+
+            _run_cmd(
+                [
+                    "bash",
+                    str(work_dir / "scripts" / "standalone" / "init.sh"),
+                    "--non-interactive",
+                    "--skip-sandbox-build",
+                    "--domain",
+                    "localhost",
+                ],
+                cwd=work_dir,
+                env=shell_env,
+                timeout=90,
+            )
+            env_file = work_dir / ".env"
+            env_file.write_text(
+                _rewrite_env_keys(
+                    env_file.read_text(encoding="utf-8"),
+                    {
+                        "COMPOSE_PROJECT_NAME": project_name,
+                        "SANDBOX_DOCKER_NETWORK": f"{project_name}_sandbox",
+                        "DALTON_CORE_INTERNAL_SUBNET": subnet,
+                        "DALTON_EDGE_PORT": str(edge_port),
+                        "PUBLIC_APP_URL": f"http://127.0.0.1:{edge_port}",
+                        "SERVER_BASE_URL": f"http://127.0.0.1:{edge_port}",
+                        "STORAGE_PROVIDER": "s3",
+                        "STORAGE_ENDPOINT_URL": "http://ext-s3:9000",
+                        "STORAGE_BUCKET_NAME": ext_bucket,
+                        "STORAGE_ACCESS_KEY_ID": ext_ak,
+                        "STORAGE_SECRET_ACCESS_KEY": ext_sk,
+                        "STORAGE_REGION": "us-east-1",
+                        "STORAGE_ADDRESSING_STYLE": "path",
+                        "STORAGE_KEY_PREFIX": ext_prefix,
+                        "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+                        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+                        "DALTON_AUTH_MODE": "oss",
+                        "DALTON_ALLOW_DEV_OSS_AUTH": "1",
+                        "HOST_MODE": "oss",
+                        _lib.OWNER_SECRET_ENV_KEY: owner_secret,
+                    },
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(env_file, 0o600)
+            cfg_env = _lib.load_env_file(env_file)
+            db_user = cfg_env.get("DB_USER") or "postgres"
+            db_name = cfg_env.get("DB_NAME") or "postgres"
+
+            compose_files = [
+                work_dir / "docker-compose.yml",
+                work_dir / "docker-compose.core.yml",
+                ext_overlay,
+            ]
+            compose_files_str = ":".join(str(p) for p in compose_files)
+            compose_cmd = _build_compose_cmd(project_name, work_dir, compose_files, env_file)
+            edge_url = f"http://127.0.0.1:{edge_port}"
+
+            # 2. Start hybrid stack and confirm minio-init skipped external main bucket (kept unversioned)
+            _run_cmd([*compose_cmd, "up", "-d"], cwd=work_dir, env=shell_env, timeout=240)
+            _wait_for_backend_health(compose_cmd, work_dir, shell_env, timeout=120.0)
+            _lib.wait_for_http_ready(f"{edge_url}/api/v1/auth/cli", timeout=60.0)
+
+            ext_pre = _inspect_s3_bucket_in_backend(
+                compose_cmd,
+                work_dir,
+                shell_env,
+                bucket=ext_bucket,
+                endpoint_url="http://ext-s3:9000",
+                access_key=ext_ak,
+                secret_key=ext_sk,
+            )
+            assert ext_pre["exists"] and not ext_pre["versioning"], (
+                f"Expected external bucket to stay unversioned after minio-init: {ext_pre}"
+            )
+            builtin_main = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="dalton-storage")
+            assert not builtin_main["exists"], (
+                f"Built-in MinIO should not create dalton-storage when external main is configured: {builtin_main}"
+            )
+
+            # 3. Seed workspace file in external main bucket (under staging/) + chat upload in built-in aux bucket
+            ws_id = _seed_scenario_user_and_workspace(
+                edge_url, owner_headers, compose_cmd, work_dir, shell_env, db_user, db_name, "b6s4-ext-ws"
+            )
+            ws_text = "DALTON_B6S4_EXTERNAL_UNVERSIONED_MAIN_PAYLOAD\n" * 64
+            ws_meta = _write_workspace_file_in_backend(
+                compose_cmd,
+                work_dir,
+                shell_env,
+                workspace_id=ws_id,
+                user_id=LOCAL_DEV_USER,
+                file_path="external/unversioned_main.txt",
+                content_text=ws_text,
+                mode="blob",
+            )
+            assert ws_meta["bucket_name"] == ext_bucket and ws_meta["endpoint_url"] == "http://ext-s3:9000"
+            expected_prefixed_key = f"{ext_prefix}{ws_meta['blob_key']}"
+
+            chat_payload = b"DALTON_B6S4_HYBRID_BUILTIN_AUX_CHAT\n" * 64
+            chat_meta = _upload_scenario_chat_attachment(
+                edge_url,
+                owner_headers,
+                compose_cmd,
+                work_dir,
+                shell_env,
+                db_user,
+                db_name,
+                ws_id,
+                "hybrid_aux_sentinel.txt",
+                chat_payload,
+            )
+
+            orig_counts = _snapshot_storage_db_counts(compose_cmd, work_dir, shell_env, db_user, db_name)
+            orig_ext_prefix_objs = _inspect_s3_bucket_in_backend(
+                compose_cmd,
+                work_dir,
+                shell_env,
+                bucket=ext_bucket,
+                prefix=ext_prefix,
+                endpoint_url="http://ext-s3:9000",
+                access_key=ext_ak,
+                secret_key=ext_sk,
+            )["objects"]
+            orig_aux_objs = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="chat-uploads")["objects"]
+            assert expected_prefixed_key in orig_ext_prefix_objs, (
+                f"Expected {expected_prefixed_key!r} under external bucket prefix {ext_prefix!r}: {orig_ext_prefix_objs}"
+            )
+            assert chat_meta["object_key"] in orig_aux_objs
+
+            # 4. Run backup.sh (external unversioned main + built-in aux)
+            _run_cmd(
+                [
+                    "bash",
+                    str(work_dir / "scripts" / "standalone" / "backup.sh"),
+                    "--work-dir",
+                    str(work_dir),
+                    "--output-dir",
+                    str(backups_root),
+                    "--retain",
+                    "2",
+                    "--env-passphrase-file",
+                    str(passphrase_file),
+                    "--compose-files",
+                    compose_files_str,
+                    "--project-name",
+                    project_name,
+                ],
+                cwd=work_dir,
+                env=shell_env,
+                timeout=300,
+            )
+            backup_dirs = sorted(p for p in backups_root.glob("dalton-backup-*") if p.is_dir())
+            assert len(backup_dirs) == 1, f"Expected 1 backup dir, got {backup_dirs}"
+            backup_dir = backup_dirs[0]
+            minio_manifest = _read_minio_manifest_from_backup(backup_dir)
+            targets = minio_manifest.get("targets") or {}
+            assert (targets.get("general") or {}).get("bucket") == ext_bucket
+            assert (targets.get("general") or {}).get("key_prefix") == ext_prefix
+            assert (targets.get("chat_upload") or {}).get("bucket") == "chat-uploads"
+            archived_keys = {(o["bucket"], o["key"]) for o in (minio_manifest.get("objects") or [])}
+            assert (ext_bucket, expected_prefixed_key) in archived_keys
+            assert (ext_bucket, other_prefix_key) not in archived_keys, (
+                f"Backup must not include objects outside prefix {ext_prefix!r}: {archived_keys}"
+            )
+
+            # 5. Wipe local compose stack (PG + built-in MinIO), verify restore refuses while staging/ is non-empty
+            _teardown_compose_project(compose_cmd, work_dir, shell_env, project_name)
+
+            nonempty_proc = _run_cmd(
+                [
+                    "bash",
+                    str(work_dir / "scripts" / "standalone" / "restore.sh"),
+                    "--work-dir",
+                    str(work_dir),
+                    "--backup-dir",
+                    str(backup_dir),
+                    "--compose-files",
+                    compose_files_str,
+                    "--project-name",
+                    project_name,
+                    "--env-passphrase-file",
+                    str(passphrase_file),
+                    "--replace-env",
+                    "--skip-edge-build",
+                ],
+                cwd=work_dir,
+                env=shell_env,
+                check=False,
+                timeout=180,
+            )
+            assert nonempty_proc.returncode != 0, (
+                "restore.sh must refuse when external main bucket target prefix is not empty!"
+            )
+            assert "NOT empty" in (nonempty_proc.stderr or ""), (
+                f"Expected non-empty prefix refusal message, got:\n{(nonempty_proc.stderr or '')[-800:]}"
+            )
+            # Clean any containers started during preflight before clearing prefix
+            _teardown_compose_project(compose_cmd, work_dir, shell_env, project_name)
+
+            # 6. Clear ONLY `staging/` prefix in external bucket (keeping `other-env/keep-me.txt` untouched)
+            _run_ext_s3_helper(
+                ext_network,
+                "http://ext-s3:9000",
+                ext_ak,
+                ext_sk,
+                """
+import os, boto3
+from botocore.config import Config
+c = boto3.client(
+    "s3",
+    endpoint_url=os.environ["B6_EXT_EP"],
+    aws_access_key_id=os.environ["B6_EXT_AK"],
+    aws_secret_access_key=os.environ["B6_EXT_SK"],
+    region_name="us-east-1",
+    config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+)
+bucket = os.environ["B6_EXT_BUCKET"]
+prefix = os.environ["B6_EXT_PREFIX"]
+for page in c.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+    for entry in page.get("Contents") or []:
+        c.delete_object(Bucket=bucket, Key=entry["Key"])
+""",
+                extra_env={"B6_EXT_BUCKET": ext_bucket, "B6_EXT_PREFIX": ext_prefix},
+            )
+
+            # 7. Restore: succeeds even with `other-env/keep-me.txt` present in the same external bucket
+            _run_cmd(
+                [
+                    "bash",
+                    str(work_dir / "scripts" / "standalone" / "restore.sh"),
+                    "--work-dir",
+                    str(work_dir),
+                    "--backup-dir",
+                    str(backup_dir),
+                    "--compose-files",
+                    compose_files_str,
+                    "--project-name",
+                    project_name,
+                    "--env-passphrase-file",
+                    str(passphrase_file),
+                    "--replace-env",
+                    "--skip-edge-build",
+                ],
+                cwd=work_dir,
+                env=shell_env,
+                timeout=360,
+            )
+            _wait_for_backend_health(compose_cmd, work_dir, shell_env, timeout=120.0)
+            _lib.wait_for_http_ready(f"{edge_url}/api/v1/auth/cli", timeout=60.0)
+
+            # 8. Verify DB, staging/ objects, chat-uploads objects, AND other-env/keep-me.txt untouched
+            restored_counts = _snapshot_storage_db_counts(compose_cmd, work_dir, shell_env, db_user, db_name)
+            assert restored_counts == orig_counts, (
+                f"DB counts mismatch after hybrid restore: {restored_counts} != {orig_counts}"
+            )
+            restored_ext_all = _inspect_s3_bucket_in_backend(
+                compose_cmd,
+                work_dir,
+                shell_env,
+                bucket=ext_bucket,
+                endpoint_url="http://ext-s3:9000",
+                access_key=ext_ak,
+                secret_key=ext_sk,
+            )["objects"]
+            restored_ext_prefix = {k: v for k, v in restored_ext_all.items() if k.startswith(ext_prefix)}
+            assert restored_ext_prefix == orig_ext_prefix_objs, (
+                f"External prefix objects mismatch:\n  orig={orig_ext_prefix_objs}\n  restored={restored_ext_prefix}"
+            )
+            assert other_prefix_key in restored_ext_all, (
+                f"Other-prefix object {other_prefix_key!r} disappeared during restore: {restored_ext_all}"
+            )
+            assert restored_ext_all[other_prefix_key]["sha256"] == other_prefix_sha, (
+                f"Other-prefix object SHA-256 changed: {restored_ext_all[other_prefix_key]}"
+            )
+
+            restored_aux_objs = _inspect_s3_bucket_in_backend(compose_cmd, work_dir, shell_env, bucket="chat-uploads")["objects"]
+            assert restored_aux_objs == orig_aux_objs, (
+                f"Built-in aux bucket mismatch:\n  orig={orig_aux_objs}\n  restored={restored_aux_objs}"
+            )
+            readback = _read_workspace_file_in_backend(
+                compose_cmd,
+                work_dir,
+                shell_env,
+                workspace_id=ws_id,
+                user_id=LOCAL_DEV_USER,
+                file_path="external/unversioned_main.txt",
+            )
+            assert readback["sha256"] == ws_meta["sha256"] and readback["bucket_name"] == ext_bucket, (
+                f"Restored external-main workspace file readback mismatch: {readback}"
+            )
+            log(
+                f"[scenario:external-main] PASS (prefix={ext_prefix!r} restored={len(restored_ext_prefix)} obj, "
+                f"other-prefix={other_prefix_key!r} intact, aux={len(restored_aux_objs)} obj)."
+            )
+    finally:
+        if compose_cmd and work_dir_ref is not None:
+            _teardown_compose_project(compose_cmd, work_dir_ref, shell_env, project_name)
+        subprocess.run(["docker", "rm", "-f", ext_container], capture_output=True, check=False, timeout=30)
+        subprocess.run(["docker", "volume", "rm", "-f", ext_volume], capture_output=True, check=False, timeout=30)
+        subprocess.run(["docker", "network", "rm", ext_network], capture_output=True, check=False, timeout=30)
+
+
+def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Standalone Core Batch 6 acceptance checks and Batch 3 storage real-stack scenarios."
+    )
+    parser.add_argument(
+        "--scenario",
+        choices=(*STORAGE_SCENARIO_NAMES, "all-storage"),
+        default="",
+        help=(
+            "Run an independent real-stack storage scenario "
+            "(dual-bucket | inline-upgrade | external-main | all-storage). "
+            "Omit to run the default CI Batch 6 suite."
+        ),
+    )
+    parser.add_argument(
+        "--work-dir",
+        default="",
+        help="Repository / release root directory (default: repo root for --scenario mode).",
+    )
+    parser.add_argument(
+        "--release-tar",
+        default="",
+        help="Optional packaged release tarball for --scenario inline-upgrade.",
+    )
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="Force rebuilding local standalone core images before running --scenario.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
+    args = _parse_cli_args(argv)
+    if args.scenario:
+        repo_root = (
+            Path(args.work_dir).resolve()
+            if args.work_dir
+            else Path(__file__).resolve().parents[3]
+        )
+        raw_tar = args.release_tar or os.environ.get("STANDALONE_RELEASE_TAR", "").strip()
+        release_tar = Path(raw_tar).resolve() if raw_tar else None
+        if release_tar is not None:
+            assert release_tar.is_file(), f"Release tarball not found: {release_tar}"
+
+        selected = (
+            STORAGE_SCENARIO_NAMES
+            if args.scenario == "all-storage"
+            else (args.scenario,)
+        )
+        for name in selected:
+            if name == "dual-bucket":
+                run_scenario_dual_bucket_backup_restore(repo_root, force_build=args.build)
+            elif name == "inline-upgrade":
+                run_scenario_inline_upgrade_to_main_bucket(
+                    repo_root,
+                    release_tar=release_tar,
+                    force_build=args.build,
+                )
+            elif name == "external-main":
+                run_scenario_external_unversioned_main_backup_restore(
+                    repo_root,
+                    force_build=args.build,
+                )
+        elapsed = time.monotonic() - t0
+        log(f"STORAGE SCENARIO(S) PASSED ({', '.join(selected)}) in {elapsed:.1f}s.")
+        return 0
+
     ctx = _lib.ComposeContext.from_environment()
     env_file = ctx.work_dir / ".env"
     original_env_bytes = env_file.read_bytes()

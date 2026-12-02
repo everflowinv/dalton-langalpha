@@ -282,11 +282,16 @@ fi
 BACKUP_OUTPUT_DIR="$(cd "$BACKUP_OUTPUT_DIR" && pwd)"
 
 # Unset .env keys, compose-interpolated keys, and COMPOSE_*/DB_* variables so
-# shell exports never shadow .env (ensuring migrate and psql share the same DB_NAME).
+# shell exports never shadow .env (ensuring migrate, minio-init, backend, and psql
+# share the same .env and compose defaults). Re-invoked after Step 3 replaces
+# compose files so newly introduced compose variables (e.g. STORAGE_*) are also
+# isolated from host shell exports.
 ENV_UNSET_ARGS=()
-while IFS= read -r env_key; do
-  [[ -n "$env_key" ]] && ENV_UNSET_ARGS+=(-u "$env_key")
-done < <(python3 - "$ENV_FILE" "${NORMALIZED_COMPOSE_FILES[@]}" <<'PY'
+refresh_env_unset_args() {
+  ENV_UNSET_ARGS=()
+  while IFS= read -r env_key; do
+    [[ -n "$env_key" ]] && ENV_UNSET_ARGS+=(-u "$env_key")
+  done < <(python3 - "$ENV_FILE" "${NORMALIZED_COMPOSE_FILES[@]}" <<'PY'
 import re, sys
 
 env_path = sys.argv[1]
@@ -331,7 +336,9 @@ for cf in compose_files:
             seen.add(key)
             print(key)
 PY
-)
+  )
+}
+refresh_env_unset_args
 
 compose_cmd() {
   env "${ENV_UNSET_ARGS[@]}" docker compose -p "$PROJECT_NAME" "${COMPOSE_FILE_ARGS[@]}" --env-file "$ENV_FILE" --project-directory "$WORK_DIR" "$@"
@@ -795,6 +802,10 @@ if [[ "$RELEASE_SRC" != "$WORK_DIR" ]]; then
 else
   info "Release directory is already ${WORK_DIR}; continuing in place."
 fi
+
+# Refresh ENV_UNSET_ARGS so newly added variables in the updated compose files
+# (such as STORAGE_* and DALTON_MINIO_MEM_LIMIT) cannot be shadowed by host shell env.
+refresh_env_unset_args
 
 # Reload the target release's env_tokens.sh after release files are applied so
 # token backfill, rename migration, and legacy-key detection use the new rules.
