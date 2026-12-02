@@ -124,7 +124,7 @@ Workflow 返回后，主智能体按以下 6 步完成收尾（完成契约在�
    }
    ```
    - **注意**：`attachments` 同时附带本次最终模型文件（`role: "model"`，取 workflow 返回的 `model` 字段或 `model/` 下最新版本）和数字底表 `research/<D>-fc/facts.md`（`role: "facts"`，作为发布核验的对账基准）；其余支线文件与草稿审稿意见留在 `research/`，不进发布包。复用同一基准日（`as_of`）已有备忘录前，先核对正文引用的模型路径及哈希与本次最终模型一致；若模型已更新，按新模型同步更新受影响的预测、估值与引用并重审后再调用 `publish_report`。
-   - 若数字核验退回（`audit_failed`），按工具返回的核验反馈修正后再调 `publish_report`；若服务端独立审稿返回 `review_revise` 且结论为 `revise`（需修订），按 `must_fix` 逐条修订后再调 `publish_report`，直至进入 PM 审批卡（`awaiting_pm`）；若结论为 `block`（不得发布），停止发布、留在草稿状态并向 PM 说明原因，等人工处理后再不带 `request_id` 重新提交。
+   - 按 `publish_report` 返回的文字处理：若提示数字核验没过（返回核验摘要及 `.audit.md` 修复提示），按核验反馈修正后再调 `publish_report`；若独立审稿提示需修订（返回 `requested revisions: …` 及必改内容），按列出的必改项逐条修订后再调 `publish_report`，直至进入 PM 审批卡（`awaiting_pm`）；若返回阻断说明（提示结论为 `block`、存在阻断性问题），停止发布、留在草稿状态并向 PM 说明原因，等人工处理后再不带 `request_id` 重新提交。
 
 ### 第 5 步：汇报完成前必须过完成契约（`dalton_check_done`）
 

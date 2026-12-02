@@ -16265,7 +16265,7 @@ Workflow 返回后，主智能体按以下 6 步完成收尾（完成契约在�
    }
    ```
    - **注意**：`attachments` 同时附带本次最终模型文件（`role: "model"`，取 workflow 返回的 `model` 字段或 `model/` 下最新版本）和数字底表 `research/<D>-fc/facts.md`（`role: "facts"`，作为发布核验的对账基准）；其余支线文件与草稿审稿意见留在 `research/`，不进发布包。复用同一基准日（`as_of`）已有备忘录前，先核对正文引用的模型路径及哈希与本次最终模型一致；若模型已更新，按新模型同步更新受影响的预测、估值与引用并重审后再调用 `publish_report`。
-   - 若数字核验退回（`audit_failed`），按工具返回的核验反馈修正后再调 `publish_report`；若服务端独立审稿返回 `review_revise` 且结论为 `revise`（需修订），按 `must_fix` 逐条修订后再调 `publish_report`，直至进入 PM 审批卡（`awaiting_pm`）；若结论为 `block`（不得发布），停止发布、留在草稿状态并向 PM 说明原因，等人工处理后再不带 `request_id` 重新提交。
+   - 按 `publish_report` 返回的文字处理：若提示数字核验没过（返回核验摘要及 `.audit.md` 修复提示），按核验反馈修正后再调 `publish_report`；若独立审稿提示需修订（返回 `requested revisions: …` 及必改内容），按列出的必改项逐条修订后再调 `publish_report`，直至进入 PM 审批卡（`awaiting_pm`）；若返回阻断说明（提示结论为 `block`、存在阻断性问题），停止发布、留在草稿状态并向 PM 说明原因，等人工处理后再不带 `request_id` 重新提交。
 
 ### 第 5 步：汇报完成前必须过完成契约（`dalton_check_done`）
 
@@ -27868,7 +27868,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 1. **Phase 5 数字核验表（产出 `research/<D>-topic-<slug>/number-audit.md`）**：将正文中所有核心财务/行业数字与 SEC 原始文件或行情源逐一核对，输出核验记录至 `research/<D>-topic-<slug>/number-audit.md`，并在报告末尾填写 `## 数字核验表`（指标｜报告数值｜原始来源｜核验状态 `PASS`/`FAIL`）。存在任何 `FAIL` 不得送审。
 2. **Phase 6 独立审稿（`dalton-reviewer`，产出 `research/<D>-topic-<slug>/review.json` 与 `knowledge-revision.json`）**：
    - 将草稿、`validate_topic.py` 输出与 `number-audit.md` 交给 `dalton-reviewer` 审阅（含核查“`## 引用` 表存在且每个 `[引用N]` 都能在表里找到”；手动路径下先计算被审草稿的 `sha256` 写进审稿提示词，审稿人不回填任何哈希，将返回的 JSON 原样保存（含 `verdict` / `summary` / `items` 逐项覆盖 1–9 项检查 / `must_fix` / `nice_to_have`，若有 `files` 随回复保存）到 `research/<D>-topic-<slug>/review.json`，并把这个被审草稿的 `sha256` 写入其 `draft_sha256` 字段；改稿后必须重新计算哈希、重新审稿并覆盖该文件）。
-   - 审稿结论统一为 `pass`（通过，可发布）/ `revise`（需修订）/ `block`（不得发布）三值：返回 `revise` 时按 `must_fix`（必改项）补证据或修订后复审（单次运行最多 2 轮修订→复审、终审封顶 3 轮；第 3 轮仍未通过时写 `research/<D>-topic-<slug>/review-open-items.md` 并以交 PM 结束，主智能体**不要再续跑**，向用户报告剩余问题）；返回 `block` 时停下并向 PM 汇报原因与缺口，暂缓发起发布。
+   - 审稿结论统一为 `pass`（审稿通过）/ `revise`（需修订）/ `block`（不得发布）三值：返回 `pass` 后能否正式发布仍按第 7 节归档步骤（完成契约通过、PM 要求正式发布后再 `check_draft` 与 `publish_report`）；返回 `revise` 时按 `must_fix`（必改项）补证据或修订后复审（单次运行最多 2 轮修订→复审、终审封顶 3 轮；第 3 轮仍未通过时写 `research/<D>-topic-<slug>/review-open-items.md` 并以交 PM 结束，主智能体**不要再续跑**，向用户报告剩余问题）；返回 `block` 时停下并向 PM 汇报原因与缺口，暂缓发起发布。
    - 审稿通过后，汇总对当前公司及关联覆盖公司的知识层更新建议，生成 `research/<D>-topic-<slug>/knowledge-revision.json`。
 
 ---
