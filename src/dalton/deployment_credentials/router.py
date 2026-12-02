@@ -29,6 +29,7 @@ from src.dalton.deployment_credentials.catalog import (
     PLUGIN_MARKETPLACE_URL_KEY,
     DaltonDeploymentFieldSpec,
     get_field_specs,
+    is_field_owner_enabled,
     serialize_field_owner,
 )
 from src.dalton.deployment_credentials.probes import ProbeTarget, run_credential_probe
@@ -394,7 +395,9 @@ async def get_deployment_settings_endpoint(
             saved_rows=saved_rows,
             updated_at_map=updated_at_map,
             profile=profile,
-            owner_enabled=True,
+            owner_enabled=is_field_owner_enabled(
+                spec.owner, current_env, profile=profile
+            ),
         )
         for spec in get_field_specs(
             profile=profile,

@@ -692,6 +692,12 @@ def cache_compiled_catalog(compiled: CompiledCatalog) -> None:
             _COMPILED_BY_REVISION.popitem(last=False)
         if compiled.from_db and compiled.revision > _HIGHEST_PREWARMED_REVISION:
             _HIGHEST_PREWARMED_REVISION = compiled.revision
+    try:
+        from src.dalton.settings import refresh_catalog_llm_secret_env_names
+
+        refresh_catalog_llm_secret_env_names(compiled.model_config.flat_providers)
+    except Exception:
+        pass
 
 
 def invalidate_compiled_catalog_cache() -> None:
@@ -736,6 +742,12 @@ def reset_catalog_caches_for_tests() -> None:
         _snap_mod._ACTIVE_CATALOG_SNAPSHOT.set(None)
         _snap_mod._ACTIVE_RESUME_VERIFY_TARGET.set(None)
         _snap_mod._ACTIVE_VERIFIED_RESUME_VARIANT_BINDING.set(None)
+    except Exception:
+        pass
+    try:
+        from src.dalton.settings import reset_catalog_llm_secret_env_names_for_test
+
+        reset_catalog_llm_secret_env_names_for_test()
     except Exception:
         pass
 

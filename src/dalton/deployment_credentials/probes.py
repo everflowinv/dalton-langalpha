@@ -55,6 +55,7 @@ from src.dalton.deployment_credentials.catalog import (
     get_field_specs,
     group_keys,
     is_field_owner_enabled,
+    is_owner_filter_active,
     resolve_llm_probe_target,
 )
 from src.dalton.deployment_credentials.snapshot import (
@@ -127,12 +128,6 @@ _VENDOR_KEY_PROBE_MAP: dict[str, str] = {
     "e2b": "E2B_API_KEY",
 }
 
-_BATCH4_BASE_URL_DRAFT_KEYS: frozenset[str] = frozenset(
-    {
-        DALTON_EMBEDDING_BASE_URL_KEY,
-        DALTON_WHISPER_API_BASE_URL_KEY,
-    }
-)
 GEMINI_EMBED_API_BASE = "https://generativelanguage.googleapis.com"
 GEMINI_CUSTOM_EMBEDDING_BASE_URL_MESSAGE = (
     "Custom DALTON_EMBEDDING_BASE_URL is not supported with the Gemini embedding provider; "
@@ -258,7 +253,9 @@ async def _assert_probe_owner_enabled(
     target_spec: DaltonDeploymentFieldSpec,
     profile: DeploymentProfile,
 ) -> None:
-    """Verify ``target_spec.owner`` is currently enabled before probing (§2.1)."""
+    """Verify ``target_spec.owner`` is currently enabled before probing (Batch 4+, §2.1)."""
+    if not is_owner_filter_active(target_spec):
+        return
     owner = target_spec.owner
     if (
         (isinstance(owner, PlatformOwner) and owner.predicate is None)
@@ -397,18 +394,6 @@ def _validate_draft_values(
                     credentials_valid=None,
                     verdict="format_invalid",
                     detail_code=url_err or "invalid_marketplace_url",
-                )
-            cleaned_draft[key] = validated_url
-            continue
-        if key in _BATCH4_BASE_URL_DRAFT_KEYS:
-            validated_url, url_err = validate_endpoint_base_url(stripped)
-            if url_err is not None or validated_url is None:
-                return {}, set(), ProbeResult(
-                    ok=False,
-                    network_reachable=False,
-                    credentials_valid=None,
-                    verdict="format_invalid",
-                    detail_code=url_err or "invalid_base_url",
                 )
             cleaned_draft[key] = validated_url
             continue
@@ -2090,17 +2075,18 @@ async def _run_embedding_probe(
         expected_revision=expected_revision,
     )
 
-    # Carry A-class .env OPENAI_BASE_URL (if set) into both existing_env and eff_env
-    # so resolve_embedding_config / resolve_embedding_base_url follow actual runtime
-    # request precedence (DALTON_EMBEDDING_BASE_URL > OPENAI_BASE_URL > default;
-    # OPENAI_API_BASE is never read by embedding runtime requests).
+    # Carry A-class .env endpoint overrides (DALTON_EMBEDDING_BASE_URL, OPENAI_BASE_URL)
+    # into both existing_env and eff_env so resolve_embedding_config / resolve_embedding_base_url
+    # follow actual runtime request precedence (DALTON_EMBEDDING_BASE_URL > OPENAI_BASE_URL >
+    # default; OPENAI_API_BASE is never read by embedding runtime requests).
     at_start = setup_env._snapshot()
-    env_openai_base = str(
-        at_start.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
-    ).strip()
-    if env_openai_base:
-        existing_env.setdefault("OPENAI_BASE_URL", env_openai_base)
-        eff_env.setdefault("OPENAI_BASE_URL", env_openai_base)
+    for env_url_key in (DALTON_EMBEDDING_BASE_URL_KEY, "OPENAI_BASE_URL"):
+        env_url_val = str(
+            at_start.get(env_url_key) or os.environ.get(env_url_key) or ""
+        ).strip()
+        if env_url_val:
+            existing_env.setdefault(env_url_key, env_url_val)
+            eff_env.setdefault(env_url_key, env_url_val)
 
     # Enforce Gemini + custom embedding base URL refusal and endpoint-key binding
     # before making any outbound call so saved/env keys can never be sent to a new URL.
@@ -2328,13 +2314,18 @@ async def _run_whisper_asr_probe(
 ) -> ProbeResult:
     from src.dalton.transcription_service.whisper_worker import DEFAULT_WHISPER_API_BASE_URL
 
-    # Fast path when the draft explicitly specifies allow_no_auth=true + base_url (zero DB reads needed).
-    if (
-        cleaned_draft.get(DALTON_WHISPER_ALLOW_NO_AUTH_KEY) == "true"
-        and DALTON_WHISPER_API_BASE_URL_KEY in cleaned_draft
-    ):
+    # DALTON_WHISPER_API_BASE_URL is an A-class .env variable (never accepted from probe draft).
+    at_start = setup_env._snapshot()
+    env_whisper_base = str(
+        at_start.get(DALTON_WHISPER_API_BASE_URL_KEY)
+        or os.environ.get(DALTON_WHISPER_API_BASE_URL_KEY)
+        or ""
+    ).strip()
+
+    # Fast path when the draft explicitly specifies allow_no_auth=true (zero DB reads needed).
+    if cleaned_draft.get(DALTON_WHISPER_ALLOW_NO_AUTH_KEY) == "true":
         return await probe_whisper_asr(
-            api_base_url=cleaned_draft[DALTON_WHISPER_API_BASE_URL_KEY],
+            api_base_url=env_whisper_base or None,
             api_key=None,
             allow_no_auth=True,
             openai_api_key=None,
@@ -2346,13 +2337,13 @@ async def _run_whisper_asr_probe(
         if DALTON_WHISPER_API_KEY in cleaned_draft
         else ("whisper_asr", "openai_llm")
     )
-    existing_env, eff_env = await _collect_single_snapshot_env(
+    _existing_env, eff_env = await _collect_single_snapshot_env(
         groups,
         cleaned_draft,
         cleared_keys,
         expected_revision=expected_revision,
     )
-    eff_base = eff_env.get(DALTON_WHISPER_API_BASE_URL_KEY, "")
+    eff_base = env_whisper_base
     eff_key = eff_env.get(DALTON_WHISPER_API_KEY, "")
     eff_no_auth = eff_env.get(DALTON_WHISPER_ALLOW_NO_AUTH_KEY, "").strip().lower() in (
         "1",
@@ -2362,25 +2353,9 @@ async def _run_whisper_asr_probe(
     )
     eff_openai_key = eff_env.get(OPENAI_API_KEY, "")
 
-    if not eff_no_auth and DALTON_WHISPER_API_KEY not in cleaned_draft:
+    if not eff_no_auth and DALTON_WHISPER_API_KEY not in cleaned_draft and not eff_key:
         target_base = eff_base or DEFAULT_WHISPER_API_BASE_URL
-        if eff_key:
-            origin_base = (
-                existing_env.get(DALTON_WHISPER_API_BASE_URL_KEY)
-                or DEFAULT_WHISPER_API_BASE_URL
-            )
-            if canonical_endpoint_for_compare(target_base) != canonical_endpoint_for_compare(
-                origin_base
-            ):
-                return ProbeResult(
-                    ok=False,
-                    network_reachable=False,
-                    credentials_valid=None,
-                    verdict="format_invalid",
-                    detail_code="api_key_required_on_endpoint_change",
-                )
-        elif eff_openai_key and is_official_openai_whisper_base_url(target_base):
-            at_start = setup_env._snapshot()
+        if eff_openai_key and is_official_openai_whisper_base_url(target_base):
             env_openai_base = str(
                 at_start.get("OPENAI_API_BASE")
                 or os.environ.get("OPENAI_API_BASE")

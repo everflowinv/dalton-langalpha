@@ -87,6 +87,7 @@ from src.dalton.deployment_credentials.catalog import (
     get_field_spec,
     is_field_owner_enabled,
     is_firecrawl_pool_key,
+    is_owner_filter_active,
     iter_credential_group_specs,
     parse_firecrawl_slot,
     writable_field_names,
@@ -120,12 +121,6 @@ _CLOUD_SANDBOX_KEY_BY_PROVIDER: dict[str, str] = {
 }
 _CLOUD_SANDBOX_PROVIDERS = frozenset(_CLOUD_SANDBOX_KEY_BY_PROVIDER.keys())
 _VALID_SANDBOX_PROVIDERS = frozenset({"docker", "daytona", "e2b"})
-_BATCH4_EGRESS_BASE_URL_KEYS: frozenset[str] = frozenset(
-    {
-        DALTON_EMBEDDING_BASE_URL_KEY,
-        DALTON_WHISPER_API_BASE_URL_KEY,
-    }
-)
 
 _DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
@@ -659,13 +654,11 @@ def _build_merged_env_for_validation(
         DALTON_EMBEDDING_MODEL_KEY,
         DALTON_EMBEDDING_API_MODEL_KEY,
         DALTON_EMBEDDING_DIMENSIONS_KEY,
-        DALTON_EMBEDDING_BASE_URL_KEY,
         DALTON_EMBEDDING_API_KEY,
         DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
         DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
         DALTON_EMBED_MAX_CONCURRENCY_KEY,
         DALTON_CAP_TRANSCRIPTION_KEY,
-        DALTON_WHISPER_API_BASE_URL_KEY,
         DALTON_WHISPER_API_KEY,
         DALTON_WHISPER_MODEL_KEY,
         DALTON_WHISPER_RESPONSE_FORMAT_KEY,
@@ -782,9 +775,6 @@ def _normalize_single_value(
 
     if name == WEB_BASE_URL_KEY:
         return validate_web_base_url(stripped)
-
-    if name in _BATCH4_EGRESS_BASE_URL_KEYS:
-        return validate_endpoint_base_url(stripped)
 
     if name == DALTON_EMBEDDING_PROVIDER_KEY:
         from src.dalton.embeddings.config import SUPPORTED_EMBEDDING_PROVIDERS
@@ -1249,6 +1239,7 @@ async def write_settings(
                         )
 
                 # Unified owner-enablement check against merged draft env (§2.1):
+                # Enforced for Batch 4+ fields (Batches 1–3 wait for Step 4d UI wiring).
                 # Allows enabling a capability switch and filling its subordinate credentials
                 # in the same PUT request; rejects fields whose owner remains disabled (422 owner_disabled).
                 owner_errors: list[dict[str, str]] = []
@@ -1256,8 +1247,12 @@ async def write_settings(
                     spec = get_field_spec(
                         name, profile=active_profile, include_inactive_llm=True
                     )
-                    if spec is not None and not is_field_owner_enabled(
-                        spec.owner, merged_env, profile=active_profile
+                    if (
+                        spec is not None
+                        and is_owner_filter_active(spec)
+                        and not is_field_owner_enabled(
+                            spec.owner, merged_env, profile=active_profile
+                        )
                     ):
                         owner_errors.append(
                             {
@@ -1267,8 +1262,12 @@ async def write_settings(
                         )
                 if firecrawl_pool_ops is not None:
                     fc_spec = get_field_spec(FIRECRAWL_API_KEY, profile=active_profile)
-                    if fc_spec is not None and not is_field_owner_enabled(
-                        fc_spec.owner, merged_env, profile=active_profile
+                    if (
+                        fc_spec is not None
+                        and is_owner_filter_active(fc_spec)
+                        and not is_field_owner_enabled(
+                            fc_spec.owner, merged_env, profile=active_profile
+                        )
                     ):
                         owner_errors.append(
                             {
@@ -1482,35 +1481,6 @@ async def write_settings(
                     if channel_cap_errors:
                         raise DeploymentSettingValidationError(channel_cap_errors)
 
-                # Batch 4 custom base URL egress policy check (§2.3, §5.4.1).
-                egress_url_keys = sorted(
-                    key
-                    for key in _BATCH4_EGRESS_BASE_URL_KEYS
-                    if normalized.get(key)
-                )
-                if egress_url_keys:
-                    from src.dalton.llm.egress_policy import (
-                        check_core_endpoint_refusal,
-                        is_core_llm_egress_enforced,
-                    )
-
-                    if is_core_llm_egress_enforced():
-                        egress_errors: list[dict[str, str]] = []
-                        for url_key in egress_url_keys:
-                            refusal, _addr_cls = await check_core_endpoint_refusal(
-                                str(normalized[url_key]),
-                                require_resolution=False,
-                            )
-                            if refusal is not None:
-                                egress_errors.append(
-                                    {
-                                        "setting_name": url_key,
-                                        "reason": "egress_blocked",
-                                    }
-                                )
-                        if egress_errors:
-                            raise DeploymentSettingValidationError(egress_errors)
-
                 # Batch 4 embedding cross-field validation (§2.3): validate merged config
                 # (including Gemini task_type compatibility, Gemini + custom base URL refusal,
                 # and locked vector-index metadata/dimension checks) without echoing raw values.
@@ -1575,22 +1545,23 @@ async def write_settings(
                         raise DeploymentSettingValidationError(
                             [
                                 {
-                                    "setting_name": DALTON_EMBEDDING_BASE_URL_KEY,
+                                    "setting_name": DALTON_EMBEDDING_PROVIDER_KEY,
                                     "reason": "gemini_custom_embedding_base_url_unsupported",
                                     "message": (
-                                        "Custom DALTON_EMBEDDING_BASE_URL is not supported with "
-                                        "the Gemini embedding provider; switch "
-                                        "DALTON_EMBEDDING_PROVIDER to 'openai' for "
-                                        "OpenAI-compatible endpoints."
+                                        "Custom DALTON_EMBEDDING_BASE_URL in .env is not supported "
+                                        "with the Gemini embedding provider; keep "
+                                        "DALTON_EMBEDDING_PROVIDER='openai' for OpenAI-compatible "
+                                        "endpoints or clear DALTON_EMBEDDING_BASE_URL in .env."
                                     ),
                                 }
                             ]
                         )
 
-                    # Endpoint-change key guard: if the effective embedding base URL changes
-                    # while an embedding key already exists, require explicitly submitting a
-                    # new DALTON_EMBEDDING_API_KEY or clearing it in the same request (and
-                    # prevent silently carrying OPENAI_API_KEY to a different custom host).
+                    # Endpoint-change key guard: if the effective embedding endpoint changes
+                    # (for example switching provider) while an embedding key already exists,
+                    # require explicitly submitting a new DALTON_EMBEDDING_API_KEY or clearing
+                    # it in the same request (and prevent silently carrying OPENAI_API_KEY to a
+                    # different custom .env host).
                     try:
                         old_emb_cfg = resolve_embedding_config(
                             profile=active_profile, environ=existing_env
@@ -1613,49 +1584,48 @@ async def write_settings(
                     ) != canonical_endpoint_for_compare(new_emb_endpoint)
                     old_emb_key = str(existing_values.get(DALTON_EMBEDDING_API_KEY) or "").strip()
                     eff_emb_key = str(merged_rows.get(DALTON_EMBEDDING_API_KEY) or "").strip()
-                    if emb_endpoint_changed:
-                        if old_emb_key and DALTON_EMBEDDING_API_KEY not in normalized:
+                    if emb_endpoint_changed and old_emb_key and DALTON_EMBEDDING_API_KEY not in normalized:
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_EMBEDDING_API_KEY,
+                                    "reason": "api_key_required_on_endpoint_change",
+                                    "message": (
+                                        "Changing the embedding endpoint while "
+                                        "DALTON_EMBEDDING_API_KEY is configured requires "
+                                        "explicitly submitting a new DALTON_EMBEDDING_API_KEY "
+                                        "or clearing it in the same request."
+                                    ),
+                                }
+                            ]
+                        )
+                    if (
+                        eff_emb_cfg.provider == "openai"
+                        and not eff_emb_key
+                        and str(merged_env.get(OPENAI_API_KEY) or "").strip()
+                    ):
+                        openai_origin_base = resolve_embedding_base_url(
+                            "openai",
+                            environ=existing_env,
+                            include_embedding_override=False,
+                        )
+                        if canonical_endpoint_for_compare(
+                            new_emb_endpoint
+                        ) != canonical_endpoint_for_compare(openai_origin_base):
                             raise DeploymentSettingValidationError(
                                 [
                                     {
                                         "setting_name": DALTON_EMBEDDING_API_KEY,
                                         "reason": "api_key_required_on_endpoint_change",
                                         "message": (
-                                            "Changing DALTON_EMBEDDING_BASE_URL while "
-                                            "DALTON_EMBEDDING_API_KEY is configured requires "
-                                            "explicitly submitting a new DALTON_EMBEDDING_API_KEY "
-                                            "or clearing it in the same request."
+                                            "Using a custom DALTON_EMBEDDING_BASE_URL while "
+                                            "OPENAI_API_KEY is configured requires "
+                                            "explicitly submitting a dedicated "
+                                            "DALTON_EMBEDDING_API_KEY for the new endpoint."
                                         ),
                                     }
                                 ]
                             )
-                        if (
-                            eff_emb_cfg.provider == "openai"
-                            and not eff_emb_key
-                            and str(merged_env.get(OPENAI_API_KEY) or "").strip()
-                        ):
-                            openai_origin_base = resolve_embedding_base_url(
-                                "openai",
-                                environ=existing_env,
-                                include_embedding_override=False,
-                            )
-                            if canonical_endpoint_for_compare(
-                                new_emb_endpoint
-                            ) != canonical_endpoint_for_compare(openai_origin_base):
-                                raise DeploymentSettingValidationError(
-                                    [
-                                        {
-                                            "setting_name": DALTON_EMBEDDING_API_KEY,
-                                            "reason": "api_key_required_on_endpoint_change",
-                                            "message": (
-                                                "Changing DALTON_EMBEDDING_BASE_URL while "
-                                                "OPENAI_API_KEY is configured requires "
-                                                "explicitly submitting a dedicated "
-                                                "DALTON_EMBEDDING_API_KEY for the new endpoint."
-                                            ),
-                                        }
-                                    ]
-                                )
 
                     locked_meta = None
                     try:
@@ -1713,16 +1683,13 @@ async def write_settings(
                             )
 
                 # Batch 4 Whisper ASR cross-field isolation rules (§2.3, §5.4.1, §7 #4):
-                # 1. allow_no_auth=true requires an explicit DALTON_WHISPER_API_BASE_URL.
+                # DALTON_WHISPER_API_BASE_URL is managed in A-class .env (read via merged_env):
+                # 1. allow_no_auth=true requires an explicit DALTON_WHISPER_API_BASE_URL in .env.
                 # 2. Custom non-api.openai.com endpoint with allow_no_auth=false requires
                 #    dedicated DALTON_WHISPER_API_KEY (never falls back to OPENAI_API_KEY).
                 if "whisper_asr" in touched_groups:
-                    from src.dalton.transcription_service.whisper_worker import (
-                        DEFAULT_WHISPER_API_BASE_URL,
-                    )
-
                     eff_whisper_base = (
-                        merged_rows.get(DALTON_WHISPER_API_BASE_URL_KEY) or ""
+                        merged_env.get(DALTON_WHISPER_API_BASE_URL_KEY) or ""
                     ).strip()
                     eff_whisper_key = (
                         merged_rows.get(DALTON_WHISPER_API_KEY) or ""
@@ -1731,39 +1698,11 @@ async def write_settings(
                         merged_rows.get(DALTON_WHISPER_ALLOW_NO_AUTH_KEY) or ""
                     ).strip().lower() == "true"
 
-                    old_whisper_base = (
-                        (existing_values.get(DALTON_WHISPER_API_BASE_URL_KEY) or "").strip()
-                        or DEFAULT_WHISPER_API_BASE_URL
-                    )
-                    new_whisper_base = eff_whisper_base or DEFAULT_WHISPER_API_BASE_URL
-                    old_whisper_key = (
-                        existing_values.get(DALTON_WHISPER_API_KEY) or ""
-                    ).strip()
-                    if (
-                        old_whisper_key
-                        and canonical_endpoint_for_compare(old_whisper_base)
-                        != canonical_endpoint_for_compare(new_whisper_base)
-                        and DALTON_WHISPER_API_KEY not in normalized
-                    ):
-                        raise DeploymentSettingValidationError(
-                            [
-                                {
-                                    "setting_name": DALTON_WHISPER_API_KEY,
-                                    "reason": "api_key_required_on_endpoint_change",
-                                    "message": (
-                                        "Changing DALTON_WHISPER_API_BASE_URL while "
-                                        "DALTON_WHISPER_API_KEY is configured requires "
-                                        "explicitly submitting a new DALTON_WHISPER_API_KEY "
-                                        "or clearing it in the same request."
-                                    ),
-                                }
-                            ]
-                        )
                     if eff_whisper_no_auth and not eff_whisper_base:
                         raise DeploymentSettingValidationError(
                             [
                                 {
-                                    "setting_name": DALTON_WHISPER_API_BASE_URL_KEY,
+                                    "setting_name": DALTON_WHISPER_ALLOW_NO_AUTH_KEY,
                                     "reason": "whisper_base_url_required_for_no_auth",
                                 }
                             ]

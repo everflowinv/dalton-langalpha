@@ -419,11 +419,15 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
         f"missing={sorted(inv['B5'] - (b3_catalog_names | b5_env_kept))}"
     )
 
-    # Step 4c': Batch 4 static specs hold the 16 non-LLM fields (archive toggle + 9 embedding +
-    # transcription toggle + 5 whisper), while the 22 LLM keys are derived dynamically from
-    # read-only providers.json + native_overlay.json (13 active in the default catalog).
+    # Step 4c': Batch 4 static specs hold the 14 non-LLM fields (archive toggle + 8 embedding +
+    # transcription toggle + 4 whisper; DALTON_EMBEDDING_BASE_URL and DALTON_WHISPER_API_BASE_URL
+    # stay in A6 .env), while the 22 LLM keys are derived dynamically from read-only
+    # providers.json + native_overlay.json (13 active in the default catalog).
     b4_static_names = {spec.name for spec in BATCH4_FIELD_SPECS}
-    assert len(b4_static_names) == 16
+    assert len(b4_static_names) == 14
+    assert "DALTON_EMBEDDING_BASE_URL" not in b4_static_names
+    assert "DALTON_WHISPER_API_BASE_URL" not in b4_static_names
+    assert {"DALTON_EMBEDDING_BASE_URL", "DALTON_WHISPER_API_BASE_URL"}.issubset(inv["A"])
     assert not any(k.endswith("_llm") for k in CREDENTIAL_GROUP_SPECS)
 
     all_llm_specs = iter_all_catalog_llm_field_specs()
@@ -433,7 +437,7 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     assert b4_static_names & b4_llm_names == set()
 
     b4_catalog_names = b4_static_names | b4_llm_names
-    assert len(b4_catalog_names) == 38
+    assert len(b4_catalog_names) == 36
     b4_aliases = set(BATCH4_ENV_LOCK_ALIASES)
     assert b4_aliases == {
         "GOOGLE_API_KEY",
@@ -450,7 +454,7 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
         f"Batch 4 aliases missing from batch-4 group lock_keys: "
         f"{sorted(b4_aliases - b4_group_lock_keys)}"
     )
-    assert len(inv["B6"]) == 40
+    assert len(inv["B6"]) == 38
     assert b4_catalog_names | b4_aliases == inv["B6"], (
         f"Batch 4 catalog + 2 compat aliases differ from §1.3 B6: "
         f"extra={sorted((b4_catalog_names | b4_aliases) - inv['B6'])}, "

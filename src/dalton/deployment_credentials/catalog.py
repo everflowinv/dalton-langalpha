@@ -7,12 +7,10 @@ projection of ``KeySpec(name, group, provider)``.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -22,6 +20,11 @@ from src.dalton.capabilities import (
     effective_capabilities,
 )
 from src.dalton.profile import DeploymentProfile, resolve_profile
+from src.dalton.settings import (
+    STATIC_CATALOG_LLM_SECRET_ENV_NAMES,
+    _is_valid_llm_env_key,
+    get_catalog_llm_secret_env_names,
+)
 
 if TYPE_CHECKING:
     from src.server.services.setup_settings.catalog import KeySpec
@@ -52,8 +55,20 @@ BatchNumber = Literal[1, 2, 3, 4]
 #: Step 3b opens Batch 3 by setting this to ``3``.
 DEFAULT_MAX_BATCH: BatchNumber = 3
 
+#: Minimum batch number for which declarative ``owner`` filtering is enforced on
+#: GET / PUT / ``/test`` / runtime ``effective_values``. Batches 1–3 keep their
+#: ``owner`` annotations for metadata and upcoming Step 4d UI collapse/expand
+#: wiring, while preserving main-branch profile visibility and export until Step 4d.
+OWNER_FILTER_MIN_BATCH: BatchNumber = 4
+
 ALL_PROFILES: frozenset[DeploymentProfile] = frozenset(
     {DeploymentProfile.CORE, DeploymentProfile.EVERFLOW}
+)
+CORE_ONLY_PROFILES: frozenset[DeploymentProfile] = frozenset(
+    {DeploymentProfile.CORE}
+)
+EVERFLOW_ONLY_PROFILES: frozenset[DeploymentProfile] = frozenset(
+    {DeploymentProfile.EVERFLOW}
 )
 
 PlatformPredicate = Literal["local_auth", "channel_gateway_topology"]
@@ -257,13 +272,13 @@ _LLM_PROVIDER_ENV_LOCK_ALIASES: Mapping[str, tuple[str, ...]] = MappingProxyType
     {"gemini": (GOOGLE_API_KEY,)}
 )
 _LLM_ACCESS_TYPES: frozenset[str] = frozenset({"api_key", "coding_plan"})
-_UPPER_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
 DALTON_CAP_CONVERSATION_ARCHIVE_KEY = "DALTON_CAP_CONVERSATION_ARCHIVE"
 DALTON_EMBEDDING_PROVIDER_KEY = "DALTON_EMBEDDING_PROVIDER"
 DALTON_EMBEDDING_MODEL_KEY = "DALTON_EMBEDDING_MODEL"
 DALTON_EMBEDDING_API_MODEL_KEY = "DALTON_EMBEDDING_API_MODEL"
 DALTON_EMBEDDING_DIMENSIONS_KEY = "DALTON_EMBEDDING_DIMENSIONS"
+# A-class .env-only endpoint overrides (not web-editable or probe draft keys).
 DALTON_EMBEDDING_BASE_URL_KEY = "DALTON_EMBEDDING_BASE_URL"
 DALTON_EMBEDDING_API_KEY = "DALTON_EMBEDDING_API_KEY"
 DALTON_EMBEDDING_TASK_TYPE_DOC_KEY = "DALTON_EMBEDDING_TASK_TYPE_DOC"
@@ -272,6 +287,7 @@ DALTON_EMBED_MAX_CONCURRENCY_KEY = "DALTON_EMBED_MAX_CONCURRENCY"
 
 DALTON_CAP_TRANSCRIPTION_KEY = "DALTON_CAP_TRANSCRIPTION"
 DALTON_TRANSCRIPTION_ENABLED_KEY = "DALTON_TRANSCRIPTION_ENABLED"  # compat env-lock alias
+# A-class .env-only endpoint override (not a web-editable or probe draft key).
 DALTON_WHISPER_API_BASE_URL_KEY = "DALTON_WHISPER_API_BASE_URL"
 DALTON_WHISPER_API_KEY = "DALTON_WHISPER_API_KEY"
 DALTON_WHISPER_MODEL_KEY = "DALTON_WHISPER_MODEL"
@@ -283,88 +299,7 @@ BATCH4_ENV_LOCK_ALIASES: tuple[str, ...] = (
     DALTON_TRANSCRIPTION_ENABLED_KEY,
 )
 
-
-def _is_valid_llm_env_key(raw: Any) -> bool:
-    return isinstance(raw, str) and bool(_UPPER_ENV_KEY_RE.fullmatch(raw))
-
-
-def _read_static_manifest_llm_env_keys() -> tuple[str, ...]:
-    """Read all eligible LLM API key env names from read-only ``providers.json`` + ``native_overlay.json``.
-
-    Used at module import time to populate ``DEPLOYMENT_SECRET_ENV_NAMES`` and
-    ``BATCH4_LLM_SECRET_ENV_NAMES`` with zero hardcoded provider lists and without
-    triggering heavy LLM SDK imports.
-    """
-    repo_src = Path(__file__).resolve().parents[2]
-    providers_path = repo_src / "llms" / "manifest" / "providers.json"
-    overlay_path = repo_src / "dalton" / "llm" / "native_overlay.json"
-
-    ordered: list[str] = []
-    seen: set[str] = set()
-
-    def _add(env_key: Any) -> None:
-        if _is_valid_llm_env_key(env_key) and env_key not in seen:
-            seen.add(env_key)
-            ordered.append(env_key)
-
-    def _scan_provider_config(provider_config: Any) -> None:
-        if not isinstance(provider_config, Mapping):
-            return
-        for _group_key, cfg in provider_config.items():
-            if not isinstance(cfg, Mapping):
-                continue
-            base_at = cfg.get("access_type")
-            base_env = cfg.get("env_key")
-            base_plat = bool(cfg.get("platform"))
-            base_cat_def = bool(cfg.get("catalog_defined"))
-            if (
-                base_at in _LLM_ACCESS_TYPES
-                and not base_plat
-                and not base_cat_def
-            ):
-                _add(base_env)
-            variants = cfg.get("variants")
-            if isinstance(variants, Mapping):
-                for _vkey, overrides in variants.items():
-                    if not isinstance(overrides, Mapping):
-                        continue
-                    if overrides.get("catalog_defined") or overrides.get("platform"):
-                        continue
-                    v_at = overrides.get("access_type", base_at)
-                    v_env = overrides.get("env_key", base_env)
-                    if v_at in _LLM_ACCESS_TYPES:
-                        _add(v_env)
-
-    try:
-        manifest = json.loads(providers_path.read_text(encoding="utf-8"))
-        _scan_provider_config(manifest.get("provider_config"))
-    except Exception:
-        pass
-
-    try:
-        overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
-        providers_block = overlay.get("providers")
-        if isinstance(providers_block, Mapping):
-            _scan_provider_config(providers_block.get("provider_config"))
-            prov_variants = providers_block.get("provider_variants")
-            if isinstance(prov_variants, Mapping):
-                for _group_key, variants_map in prov_variants.items():
-                    if not isinstance(variants_map, Mapping):
-                        continue
-                    for _vkey, overrides in variants_map.items():
-                        if not isinstance(overrides, Mapping):
-                            continue
-                        if overrides.get("catalog_defined") or overrides.get("platform"):
-                            continue
-                        if overrides.get("access_type") in _LLM_ACCESS_TYPES:
-                            _add(overrides.get("env_key"))
-    except Exception:
-        pass
-
-    return tuple(ordered)
-
-
-BATCH4_LLM_SECRET_ENV_NAMES: tuple[str, ...] = _read_static_manifest_llm_env_keys()
+BATCH4_LLM_SECRET_ENV_NAMES: tuple[str, ...] = STATIC_CATALOG_LLM_SECRET_ENV_NAMES
 
 # Pure backend-only deployment secrets included in sandbox/log redaction (§2.3, §3.2).
 # FMP_API_KEY is deliberately excluded here so sandbox visibility and value-filtering
@@ -562,7 +497,6 @@ CREDENTIAL_GROUP_SPECS: dict[str, CredentialGroupSpec] = {
             DALTON_EMBEDDING_MODEL_KEY,
             DALTON_EMBEDDING_API_MODEL_KEY,
             DALTON_EMBEDDING_DIMENSIONS_KEY,
-            DALTON_EMBEDDING_BASE_URL_KEY,
             DALTON_EMBEDDING_API_KEY,
             DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
             DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
@@ -586,7 +520,6 @@ CREDENTIAL_GROUP_SPECS: dict[str, CredentialGroupSpec] = {
     "whisper_asr": CredentialGroupSpec(
         group="whisper_asr",
         keys=(
-            DALTON_WHISPER_API_BASE_URL_KEY,
             DALTON_WHISPER_API_KEY,
             DALTON_WHISPER_MODEL_KEY,
             DALTON_WHISPER_RESPONSE_FORMAT_KEY,
@@ -948,7 +881,7 @@ BATCH2_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="text",
         owner=_LOCAL_AUTH_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=CORE_ONLY_PROFILES,
         requires_restart="none",
         test_kind=None,
         batch=2,
@@ -1140,7 +1073,7 @@ BATCH2_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
 )
 
 BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
-    # B5: Channel capability tri-state toggles (4 open fields, owner-gated across profiles)
+    # B5: Channel capability tri-state toggles (4 open fields; EVERFLOW_ONLY_PROFILES until Step 4d UI wiring)
     DaltonDeploymentFieldSpec(
         name=DALTON_CAP_CHANNEL_GATEWAY_KEY,
         group="channels",
@@ -1152,7 +1085,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_TOPOLOGY_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1168,7 +1101,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1184,7 +1117,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1200,7 +1133,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1217,7 +1150,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="none",
         test_kind=None,
         batch=3,
@@ -1233,7 +1166,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="text",
         owner=_CHANNEL_FEISHU_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="none",
         test_kind=None,
         batch=3,
@@ -1249,7 +1182,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="text",
         owner=_CHANNEL_WEIXIN_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="none",
         test_kind=None,
         batch=3,
@@ -1267,7 +1200,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         pair_with=DALTON_DISCORD_APPLICATION_ID_KEY,
         input_kind="secret",
         owner=_CHANNEL_DISCORD_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind="discord_bot",
         batch=3,
@@ -1284,7 +1217,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         pair_with=DALTON_DISCORD_BOT_TOKEN_KEY,
         input_kind="text",
         owner=_CHANNEL_DISCORD_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind="discord_bot",
         batch=3,
@@ -1301,7 +1234,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="url",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1317,7 +1250,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_FEISHU_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1333,7 +1266,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_DISCORD_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1349,7 +1282,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_WEIXIN_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1365,7 +1298,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1381,7 +1314,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_FEISHU_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1397,7 +1330,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_DISCORD_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
@@ -1413,18 +1346,19 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_WEIXIN_OWNER,
-        profiles=ALL_PROFILES,
+        profiles=EVERFLOW_ONLY_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
         batch=3,
     ),
 )
 
-# B6 static fields: conversation archive toggle + 9 embedding params +
-# transcription toggle + 5 Whisper ASR params (16 static fields).
+# B6 static fields: conversation archive toggle + 8 embedding params +
+# transcription toggle + 4 Whisper ASR params (14 static fields).
+# DALTON_EMBEDDING_BASE_URL and DALTON_WHISPER_API_BASE_URL remain A-class .env variables.
 # LLM provider API keys are derived dynamically via ``iter_active_llm_field_specs()``.
 BATCH4_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
-    # B6: Conversation archive & embedding settings (10 open fields, ALL_PROFILES)
+    # B6: Conversation archive & embedding settings (9 open fields, ALL_PROFILES)
     DaltonDeploymentFieldSpec(
         name=DALTON_CAP_CONVERSATION_ARCHIVE_KEY,
         group="embedding",
@@ -1499,22 +1433,6 @@ BATCH4_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         secret=False,
         credential_group="embedding",
         input_kind="text",
-        owner=_CONVERSATION_ARCHIVE_OWNER,
-        profiles=ALL_PROFILES,
-        requires_restart="none",
-        test_kind="embedding",
-        batch=4,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=DALTON_EMBEDDING_BASE_URL_KEY,
-        group="embedding",
-        provider="embedding",
-        section="llm_embedding_asr",
-        label_zh="自定义向量嵌入接口根地址",
-        label_en="Custom Embedding Base URL",
-        secret=False,
-        credential_group="embedding",
-        input_kind="url",
         owner=_CONVERSATION_ARCHIVE_OWNER,
         profiles=ALL_PROFILES,
         requires_restart="none",
@@ -1600,22 +1518,6 @@ BATCH4_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         profiles=ALL_PROFILES,
         requires_restart="none",
         test_kind=None,
-        batch=4,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=DALTON_WHISPER_API_BASE_URL_KEY,
-        group="transcription",
-        provider="whisper",
-        section="llm_embedding_asr",
-        label_zh="Whisper 语音识别接口根地址",
-        label_en="Whisper API Base URL",
-        secret=False,
-        credential_group="whisper_asr",
-        input_kind="url",
-        owner=_WHISPER_WORKER_OWNER,
-        profiles=ALL_PROFILES,
-        requires_restart="transcription_hint",
-        test_kind="whisper_asr",
         batch=4,
     ),
     DaltonDeploymentFieldSpec(
@@ -1952,6 +1854,11 @@ def is_field_owner_enabled(
     raise TypeError(f"Unsupported CredentialOwner: {owner!r}")
 
 
+def is_owner_filter_active(spec: DaltonDeploymentFieldSpec) -> bool:
+    """Return True when declarative ``owner`` filtering is enforced for ``spec.batch``."""
+    return spec.batch >= OWNER_FILTER_MIN_BATCH
+
+
 def iter_active_llm_field_specs(
     env_view: Mapping[str, str] | None = None,
     *,
@@ -1966,17 +1873,8 @@ def iter_active_llm_field_specs(
 
 
 def all_catalog_llm_secret_env_names() -> tuple[str, ...]:
-    """Return all known LLM API key env names (static manifest + live ``ModelConfig``) for redaction."""
-    ordered: list[str] = list(BATCH4_LLM_SECRET_ENV_NAMES)
-    seen: set[str] = set(ordered)
-    try:
-        for spec in iter_all_catalog_llm_field_specs():
-            if spec.name not in seen:
-                seen.add(spec.name)
-                ordered.append(spec.name)
-    except Exception:
-        pass
-    return tuple(ordered)
+    """Return the cached full LLM API key env-name tuple (zero DB or ``LLM.get_model_config`` I/O)."""
+    return get_catalog_llm_secret_env_names()
 
 
 def resolve_llm_probe_target(target: str) -> tuple[str, str] | None:
@@ -2028,7 +1926,8 @@ def get_field_specs(
         specs = [
             s
             for s in specs
-            if is_field_owner_enabled(s.owner, env_view, profile=profile)
+            if not is_owner_filter_active(s)
+            or is_field_owner_enabled(s.owner, env_view, profile=profile)
         ]
     return tuple(specs)
 
