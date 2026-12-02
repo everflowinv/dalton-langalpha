@@ -1,19 +1,13 @@
-"""Regression tests for lane 167 PDD modeling v2 acceptance fixes (items 1-3)."""
+"""Sandbox MCP clients carry the research host read-only token, and only that header."""
 
 from __future__ import annotations
 
 import ast
 import json
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-MODEL_SCRIPTS_DIR = REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-model" / "scripts"
-if str(MODEL_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(MODEL_SCRIPTS_DIR))
 
 
 

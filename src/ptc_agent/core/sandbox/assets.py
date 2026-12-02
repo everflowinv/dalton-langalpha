@@ -247,8 +247,9 @@ def _compute_builtin_remote_config_hash(sandbox: "PTCSandbox") -> str:
 
     A built-in reached by URL ships no server file and its tools can be
     unchanged, so nothing else moves when its URL or ``auth`` is edited, and a
-    warm sandbox would keep dialing the old endpoint. Headers stay out: they are
-    host-side discovery credentials the entry never carries. Returns "" when
+    warm sandbox would keep dialing the old endpoint. Headers stay out (they are
+    host-side discovery credentials), except a digest of the research host's
+    sandbox read-only token, the one header the entry carries. Returns "" when
     there are none, so a stdio-only workspace's manifest is unchanged.
     """
     parts = [
