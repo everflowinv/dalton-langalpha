@@ -101,6 +101,7 @@ class CapabilityId(StrEnum):
     SALES_NOTES = "sales_notes"  # 销售笔记检索与入库（独立研究连接器）
     TMTB = "tmtb"  # TMT 总结库（独立研究连接器）
     FUNDA_AI = "funda_ai"  # FUNDA AI 研究库（独立研究连接器）
+    BBG = "bbg"  # 彭博终端导出只读数据序列（独立研究连接器）
     ESTIMATES = "estimates"  # 卖方一致预期与隐含估值快照（独立研究连接器）
     CN_HK = "cn_hk"  # 港 A 股公告、问答与备用行情（独立研究连接器）
     COMMUNITY_SOURCES = "community_sources"  # 社区来源：雪球、员工评论、last30days、X 时间线
@@ -197,6 +198,14 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         everflow_default=True,
         core_default=False,
         yaml_keys=("capabilities.funda_ai",),
+    ),
+    CapabilitySpec(
+        id=CapabilityId.BBG,
+        description="彭博终端导出只读数据序列（独立研究连接器）",
+        depends_on=(),
+        everflow_default=True,
+        core_default=False,
+        yaml_keys=("capabilities.bbg",),
     ),
     CapabilitySpec(
         id=CapabilityId.ESTIMATES,
@@ -442,6 +451,7 @@ def effective_capabilities(
     dalton_enabled: bool | None = None,
     transcription_storage_configured: bool | None = None,
     host_platform: str | None = None,
+    research_host_configured: bool | None = None,
 ) -> frozenset[CapabilityId]:
     """Compute the active capability set as a pure function (no module-level mutable cache).
 
@@ -565,6 +575,15 @@ def effective_capabilities(
         )
         if not storage_ok:
             raw_state[CapabilityId.TRANSCRIPTION] = False
+
+    if raw_state[CapabilityId.BBG]:
+        research_host_ok = (
+            is_batch3_connectors_enabled(profile=active_profile, environ=env)
+            if research_host_configured is None
+            else bool(research_host_configured)
+        )
+        if not research_host_ok:
+            raw_state[CapabilityId.BBG] = False
 
     return frozenset(cap for cap, enabled in raw_state.items() if enabled)
 
@@ -1098,6 +1117,7 @@ EXTRA_ONLY_BUNDLED_PLUGINS: frozenset[str] = frozenset(
         "dalton-sales-notes",
         "dalton-tmtb",
         "dalton-funda-ai",
+        "dalton-bbg",
         "dalton-alphaengine",
         "dalton-office",
         "dalton-estimates",
@@ -1141,6 +1161,7 @@ MCP_SERVER_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyTyp
         "dalton_sales_notes": CapabilityId.SALES_NOTES,
         "dalton_tmtb": CapabilityId.TMTB,
         "dalton_funda_ai": CapabilityId.FUNDA_AI,
+        "dalton_bbg": CapabilityId.BBG,
         "dalton_alphaengine": CapabilityId.ALPHAENGINE,
         "dalton_office": CapabilityId.FUND_AUTOMATIONS,
         "dalton_estimates": CapabilityId.ESTIMATES,
@@ -1179,6 +1200,7 @@ BUNDLED_PLUGIN_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProx
         "dalton-sales-notes": CapabilityId.SALES_NOTES,
         "dalton-tmtb": CapabilityId.TMTB,
         "dalton-funda-ai": CapabilityId.FUNDA_AI,
+        "dalton-bbg": CapabilityId.BBG,
         "dalton-alphaengine": CapabilityId.ALPHAENGINE,
         "dalton-office": CapabilityId.FUND_AUTOMATIONS,
         "dalton-estimates": CapabilityId.ESTIMATES,
@@ -1209,6 +1231,7 @@ BATCH3_CONNECTOR_MCP_SERVERS: frozenset[str] = frozenset(
         "dalton_sales_notes",
         "dalton_tmtb",
         "dalton_funda_ai",
+        "dalton_bbg",
     }
 )
 
@@ -1221,6 +1244,7 @@ BATCH3_CONNECTOR_BUNDLED_PLUGINS: frozenset[str] = frozenset(
         "dalton-sales-notes",
         "dalton-tmtb",
         "dalton-funda-ai",
+        "dalton-bbg",
     }
 )
 
@@ -2333,6 +2357,14 @@ BRIDGE_ROUTE_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyT
     }
 )
 
+# Routes that exist ONLY on `dalton-research-host` (never served by the legacy
+# `researchdata` bridge); inactive whenever research-host connectors are disabled.
+RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyType(
+    {
+        "bbg": CapabilityId.BBG,
+    }
+)
+
 
 def is_research_source_enabled(
     source_id: str,
@@ -2344,6 +2376,12 @@ def is_research_source_enabled(
     """Return True iff the given research connector/source capability is enabled (independent of legacy bridge)."""
     active = effective_capabilities(profile=profile, environ=environ) if capabilities is None else capabilities
     cleaned = str(source_id or "").strip().lower()
+    if cleaned in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
+        if not is_batch3_connectors_enabled():
+            return False
+        return is_capability_requirement_satisfied(
+            RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP[cleaned], active
+        )
     if cleaned not in BRIDGE_ROUTE_CAPABILITY_MAP:
         from src.dalton.plugin_loader import find_extra_plugin_by_route_id
 
@@ -2364,10 +2402,12 @@ def is_bridge_route_enabled(
     capabilities: frozenset[CapabilityId] | None = None,
 ) -> bool:
     """Return True iff ``researchdata_bridge`` and the route's own capability are enabled."""
+    cleaned = str(route_id or "").strip().lower()
+    if cleaned in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
+        return False
     active = effective_capabilities() if capabilities is None else capabilities
     if CapabilityId.RESEARCHDATA_BRIDGE not in active:
         return False
-    cleaned = str(route_id or "").strip().lower()
     req = BRIDGE_ROUTE_CAPABILITY_MAP.get(cleaned)
     if req is not None:
         return is_capability_requirement_satisfied(req, active)

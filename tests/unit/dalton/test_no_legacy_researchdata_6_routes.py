@@ -1710,7 +1710,7 @@ async def test_data_map_health_probe_dispatches_to_research_host_after_cutover(
     )
 
     rh_routes = {r for r, _, _ in rh_calls}
-    assert rh_routes == {"guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai"}
+    assert rh_routes == {"guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai", "bbg"}
     # Verify `route` and `operation` were stripped before hitting research-host
     for r_id, op_name, args in rh_calls:
         assert "route" not in args

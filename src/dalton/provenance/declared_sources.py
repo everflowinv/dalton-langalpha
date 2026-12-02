@@ -21,6 +21,7 @@ _ALLOWED_SERVERS: frozenset[str] = frozenset(
         "dalton_sales_notes",
         "dalton_tmtb",
         "dalton_funda_ai",
+        "dalton_bbg",
         "dalton_alphaengine",
         "dalton_office",
         "dalton_estimates",
