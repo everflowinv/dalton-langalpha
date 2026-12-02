@@ -3,7 +3,6 @@ and FMP httpx client init."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import socket
 import threading
@@ -14,7 +13,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 
 
@@ -59,69 +57,6 @@ async def test_dns_async_paths_offload_getaddrinfo_off_event_loop(
         "egress.example.test",
     ]
     assert all(tid != loop_tid for _, tid in observed)
-
-
-# ---------------------------------------------------------------------------
-# 2. FMPClient._get_client (httpx.AsyncClient SSL/CA init off-loop + lock)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_fmp_client_get_client_runs_off_event_loop_and_handles_retire(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """FMPClient._get_client serializes cold-start init off the event loop and closes if retired mid-init."""
-    from src.data_client.fmp.fmp_client import FMPClient
-
-    loop_tid = threading.get_ident()
-    init_tids: list[int] = []
-    closed_clients: list[Any] = []
-    ctor_entered = threading.Event()
-    release_ctor = threading.Event()
-
-    class _DummyAsyncClient:
-        def __init__(self, **kwargs: Any) -> None:
-            init_tids.append(threading.get_ident())
-            ctor_entered.set()
-            release_ctor.wait(timeout=5.0)
-            self.kwargs = kwargs
-            self.is_closed = False
-
-        async def aclose(self) -> None:
-            self.is_closed = True
-            closed_clients.append(self)
-
-    monkeypatch.setattr(httpx, "AsyncClient", _DummyAsyncClient)
-
-    fmp = FMPClient(api_key="test-key-123")
-    t1 = asyncio.create_task(fmp._get_client())
-    await asyncio.to_thread(ctor_entered.wait, 5.0)
-    t2 = asyncio.create_task(fmp._get_client())
-    t3 = asyncio.create_task(fmp._get_client())
-    await asyncio.sleep(0)
-    release_ctor.set()
-    c1, c2, c3 = await asyncio.gather(t1, t2, t3)
-    assert c1 is fmp._client and c2 is c1 and c3 is c1
-    assert len(init_tids) == 1
-    assert init_tids[0] != loop_tid
-    assert closed_clients == []
-    await fmp.close()
-    assert len(closed_clients) == 1
-
-    # Retired while constructing client with no in-flight calls -> closed immediately, not stored
-    init_tids.clear()
-    closed_clients.clear()
-    fmp2 = FMPClient(api_key="test-key-456")
-
-    def _retiring_ctor(**kwargs: Any) -> _DummyAsyncClient:
-        fmp2._retired = True
-        return _DummyAsyncClient(**kwargs)
-
-    monkeypatch.setattr(httpx, "AsyncClient", _retiring_ctor)
-    orphan = await fmp2._get_client()
-    assert orphan.is_closed is True
-    assert fmp2._client is None
-    assert len(init_tids) == 1 and init_tids[0] != loop_tid
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +107,8 @@ async def test_http_federated_wiki_read_image_runs_off_event_loop() -> None:
     router = FederatedResearchConnector.__new__(FederatedResearchConnector)
     router.wiki_store = _FakeWikiStore()
     router.registry = SimpleNamespace()
+    router._profile = None
+    router._environ = None
 
     res = await router._handle_read("image:img-1", {}, active_caps=frozenset())
     assert res == {"ok": True, "document": "image:img-1"}

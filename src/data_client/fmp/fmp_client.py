@@ -405,8 +405,6 @@ class FMPClient:
         self.cache_ttl = cache_ttl
         self._event_hooks = event_hooks
         self._client: Optional[httpx.AsyncClient] = None
-        # DALTON-HOOK(event-loop-offload): serialize concurrent first-time httpx.AsyncClient init
-        self._client_lock = asyncio.Lock()
         self._cache: OrderedDict[str, Any] = OrderedDict()
         self._cache_timestamps: Dict[str, datetime] = {}
         self._in_flight = 0
@@ -428,20 +426,12 @@ class FMPClient:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            # DALTON-HOOK(event-loop-offload): serialize and offload sync SSL context / CA bundle loading during httpx.AsyncClient init
-            async with self._client_lock:
-                if self._client is None or self._client.is_closed:
-                    client = await asyncio.to_thread(
-                        httpx.AsyncClient,
-                        http2=True,
-                        timeout=30.0,
-                        limits=httpx.Limits(max_keepalive_connections=10),
-                        event_hooks=self._event_hooks,
-                    )
-                    if self._retired and not self._in_flight:
-                        await client.aclose()
-                        return client
-                    self._client = client
+            self._client = httpx.AsyncClient(
+                http2=True,
+                timeout=30.0,
+                limits=httpx.Limits(max_keepalive_connections=10),
+                event_hooks=self._event_hooks,
+            )
         return self._client
 
     async def close(self):
