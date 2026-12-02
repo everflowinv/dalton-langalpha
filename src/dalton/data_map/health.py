@@ -1256,7 +1256,13 @@ async def _execute_probes(
                             raise RuntimeError("空结果")
                     elif r_id == "bbg":
                         bbg_status = str(res.get("status") or "").strip().lower()
-                        if bbg_status in ("source_missing", "invalid_source"):
+                        if bbg_status in (
+                            "source_missing",
+                            "invalid_source",
+                            "unavailable",
+                            "empty",
+                            "no_data",
+                        ):
                             bbg_warnings = res.get("warnings")
                             first_warn = (
                                 str(bbg_warnings[0]).strip()

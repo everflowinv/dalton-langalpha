@@ -450,6 +450,7 @@ def effective_capabilities(
     dalton_enabled: bool | None = None,
     transcription_storage_configured: bool | None = None,
     host_platform: str | None = None,
+    research_host_configured: bool | None = None,
 ) -> frozenset[CapabilityId]:
     """Compute the active capability set as a pure function (no module-level mutable cache).
 
@@ -573,6 +574,15 @@ def effective_capabilities(
         )
         if not storage_ok:
             raw_state[CapabilityId.TRANSCRIPTION] = False
+
+    if raw_state[CapabilityId.BBG]:
+        research_host_ok = (
+            is_batch3_connectors_enabled(profile=active_profile, environ=env)
+            if research_host_configured is None
+            else bool(research_host_configured)
+        )
+        if not research_host_ok:
+            raw_state[CapabilityId.BBG] = False
 
     return frozenset(cap for cap, enabled in raw_state.items() if enabled)
 

@@ -236,14 +236,25 @@ class BbgConnector:
                 "first_date": s.first_date,
                 "latest_date": s.latest_date,
                 "count": s.count,
+                "has_data": s.count > 0,
+                "status": "ok" if s.count > 0 else "no_data",
             }
             for s in snap["series"]
         ]
-        status = (
-            "source_missing"
-            if snap.get("missing")
-            else ("invalid_source" if snap.get("parse_error") else ("ok" if items else "empty"))
-        )
+        available_count = sum(1 for s in snap["series"] if s.count > 0)
+        warnings = list(snap["warnings"])
+        if snap.get("missing"):
+            status = "source_missing"
+        elif snap.get("parse_error"):
+            status = "invalid_source"
+        elif available_count > 0:
+            status = "ok"
+        else:
+            status = "unavailable"
+            warnings.insert(
+                0,
+                "彭博数据文件所有序列均无有效观测值" if items else "彭博数据文件无可用序列",
+            )
         return {
             "ok": True,
             "status": status,
@@ -255,8 +266,9 @@ class BbgConnector:
             "stale_days": snap["stale_days"],
             "stale": snap["stale"],
             "series_count": len(items),
+            "available_series_count": available_count,
             "series": items,
-            "warnings": list(snap["warnings"]),
+            "warnings": warnings,
             "_sources": [_make_list_source(snap["as_of"])],
         }
 

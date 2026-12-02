@@ -22,6 +22,7 @@ from src.dalton.capabilities import (
     MCP_SERVER_CAPABILITY_MAP,
     CapabilityId,
     effective_capabilities,
+    get_capabilities_payload,
     has_capability,
     is_bridge_route_enabled,
     is_bundled_plugin_enabled_by_capability,
@@ -415,6 +416,7 @@ def test_bbg_core_default_off_everflow_default_on_plugin_and_data_map(
     _clean_env(monkeypatch, app_env="core")
     assert has_capability(CapabilityId.BBG) is False
     assert CapabilityId.BBG not in effective_capabilities()
+    assert "bbg" not in get_capabilities_payload()["capabilities"]
     assert is_bridge_route_enabled("bbg") is False
     assert is_research_source_enabled("bbg") is False
     assert is_mcp_server_enabled_by_capability("dalton_bbg") is False
@@ -424,9 +426,12 @@ def test_bbg_core_default_off_everflow_default_on_plugin_and_data_map(
     assert "彭博" not in core_md
 
     # 2. Everflow WITHOUT DALTON_RESEARCH_HOST_URL: research-host connectors disabled ->
-    #    data map, route checks, MCP server, and plugin all exclude `bbg`.
+    #    capabilities endpoint, has_capability(BBG), data map, route checks, MCP server,
+    #    and plugin all exclude `bbg`.
     _clean_env(monkeypatch, app_env="dalton")
-    assert has_capability(CapabilityId.BBG) is True
+    assert has_capability(CapabilityId.BBG) is False
+    assert CapabilityId.BBG not in effective_capabilities()
+    assert "bbg" not in get_capabilities_payload()["capabilities"]
     assert "dalton-bbg" in EXTRA_ONLY_BUNDLED_PLUGINS
     assert BUNDLED_PLUGIN_CAPABILITY_MAP["dalton-bbg"] is CapabilityId.BBG
     assert MCP_SERVER_CAPABILITY_MAP["dalton_bbg"] is CapabilityId.BBG
@@ -438,11 +443,13 @@ def test_bbg_core_default_off_everflow_default_on_plugin_and_data_map(
     assert "`bbg`" not in ef_no_host_md
     assert "彭博" not in ef_no_host_md
 
-    # 3. With DALTON_RESEARCH_HOST_URL + DALTON_EXTRA_PLUGINS_DIR, plugin loads dalton_bbg with
-    #    readonly token and data map lists compact `bbg` entry via `dalton_bbg`.
+    # 3. With DALTON_RESEARCH_HOST_URL + DALTON_EXTRA_PLUGINS_DIR, capabilities endpoint exposes
+    #    `bbg`, plugin loads dalton_bbg with readonly token, and data map lists compact `bbg` entry.
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
     monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "readonly-token-xyz")
     monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+    assert has_capability(CapabilityId.BBG) is True
+    assert "bbg" in get_capabilities_payload()["capabilities"]
     assert is_bridge_route_enabled("bbg") is False
     assert is_research_source_enabled("bbg") is True
     assert is_mcp_server_enabled_by_capability("dalton_bbg") is True
@@ -633,3 +640,110 @@ async def test_bbg_health_check_b3b_steady_and_status_recording(
     assert bbg_stale_row["detail"]["stale"] is True
     assert bbg_stale_row["detail"]["stale_days"] == 8
     assert bbg_stale_row["detail"]["warnings"] == [stale_warning]
+
+
+@pytest.mark.asyncio
+async def test_bbg_all_na_series_marked_no_data_and_unavailable_in_health(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    csv_path = tmp_path / "temp" / "bbg_data_latest.csv"
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    now_dt = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Mixed CSV: one series has valid data, another has only `#N/A Connection` (0 observations)
+    mixed_csv = "\n".join(
+        [
+            "GSPUCYDE Index,Last Price,,HSAHP Index,RSI 30D",
+            "Date,PX_LAST,,Date,RSI_30D",
+            "2026-12-01,1.12,,2026-12-01,#N/A Connection",
+            "2026-12-02,1.15,,#N/A Connection,#N/A N/A",
+            "",
+        ]
+    )
+    csv_path.write_text(mixed_csv, encoding="utf-8")
+    os.utime(csv_path, (now_dt.timestamp(), now_dt.timestamp()))
+
+    client = _make_host_client(tmp_path)
+    bbg_conn = client.app.state.runtime.registry.connectors["bbg"]
+    bbg_conn._now_utc_fn = lambda: now_dt
+
+    mixed_payload = _parse_mcp_payload(_rpc_call(client, "list_series"))
+    assert mixed_payload["ok"] is True
+    assert mixed_payload["status"] == "ok"
+    assert mixed_payload["series_count"] == 2
+    assert mixed_payload["available_series_count"] == 1
+    assert mixed_payload["series"][0]["code"] == "GSPUCYDE Index"
+    assert mixed_payload["series"][0]["count"] == 2
+    assert mixed_payload["series"][0]["has_data"] is True
+    assert mixed_payload["series"][0]["status"] == "ok"
+    assert mixed_payload["series"][1]["code"] == "HSAHP Index"
+    assert mixed_payload["series"][1]["count"] == 0
+    assert mixed_payload["series"][1]["first_date"] is None
+    assert mixed_payload["series"][1]["latest_date"] is None
+    assert mixed_payload["series"][1]["has_data"] is False
+    assert mixed_payload["series"][1]["status"] == "no_data"
+
+    # 2. All series have `#N/A ...` (zero observations across every header pair) ->
+    #    each series is `no_data`, overall `list_series` is `unavailable`, and health check marks `unavailable`.
+    all_na_csv = "\n".join(
+        [
+            "GSPUCYDE Index,Last Price,,HSAHP Index,RSI 30D",
+            "Date,PX_LAST,,Date,RSI_30D",
+            "2026-12-01,#N/A Connection,,#N/A Connection,#N/A N/A",
+            "2026-12-02,#N/A Requesting Data...,,#N/A Invalid Security,#N/A Field Not Applicable",
+            "",
+        ]
+    )
+    csv_path.write_text(all_na_csv, encoding="utf-8")
+    os.utime(csv_path, (now_dt.timestamp() + 1, now_dt.timestamp() + 1))
+
+    all_na_payload = _parse_mcp_payload(_rpc_call(client, "list_series"))
+    assert all_na_payload["ok"] is True
+    assert all_na_payload["status"] == "unavailable"
+    assert all_na_payload["series_count"] == 2
+    assert all_na_payload["available_series_count"] == 0
+    assert all(s["count"] == 0 and s["has_data"] is False and s["status"] == "no_data" for s in all_na_payload["series"])
+    assert any("无有效观测值" in w for w in all_na_payload["warnings"])
+
+    _clean_env(monkeypatch, app_env="dalton")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
+
+    async def _fake_bridge(tool_name: str, args: dict[str, Any], *, timeout_s: float = 15.0) -> dict[str, Any]:
+        del args, timeout_s
+        if tool_name == "catalog":
+            return {"routes": [{"id": "fred", "category": "macro"}]}
+        return {"ok": True, "data": [{"date": "2026-12-01", "value": 4.2}]}
+
+    async def _noop_probe(**_kwargs: Any) -> dict[str, Any]:
+        return {"latest_date": "2026-12-01"}
+
+    async def _rh_real_bbg(
+        conn_id: str,
+        op_name: str,
+        args: dict[str, Any],
+        *,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        del timeout_s
+        assert (conn_id, op_name) == ("bbg", "list_series")
+        return await bbg_conn.call_tool(
+            op_name,
+            args,
+            active_caps=frozenset({CapabilityId.BBG}),
+        )
+
+    res_na, _cat_na, _ = await data_map_health._execute_probes(
+        clamped_timeout=5.0,
+        clamped_concurrency=4,
+        call_bridge=_fake_bridge,
+        probe_web=_noop_probe,
+        probe_x=_noop_probe,
+        probe_market=_noop_probe,
+        probe_sec_filings=None,
+        probe_conv=_noop_probe,
+        research_host_caller=_rh_real_bbg,
+    )
+    bbg_row = next(r for r in res_na if r["source_id"] == "bbg")
+    assert bbg_row["status"] == "unavailable"
+    assert "无有效观测值" in (bbg_row["error_type"] or "")

@@ -318,7 +318,11 @@ class ResearchHostRuntime:
     def current_capabilities(self) -> frozenset[CapabilityId]:
         if callable(self._capabilities_provider):
             return frozenset(self._capabilities_provider())
-        return effective_capabilities(profile=self.config.profile, environ=self._effective_env())
+        return effective_capabilities(
+            profile=self.config.profile,
+            environ=self._effective_env(),
+            research_host_configured=True,
+        )
 
     def current_cutover_state(self) -> ConnectorCutoverState:
         try:

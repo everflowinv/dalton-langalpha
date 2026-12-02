@@ -134,7 +134,11 @@ def register(
         return
 
     caps = (
-        effective_capabilities(profile=cfg_profile, environ=cfg_env)
+        effective_capabilities(
+            profile=cfg_profile,
+            environ=cfg_env,
+            research_host_configured=True,
+        )
         if active_caps is None
         else frozenset(active_caps)
     )
