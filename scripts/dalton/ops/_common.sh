@@ -33,13 +33,33 @@ resolve_python_bin() {
     fi
 }
 
+_expand_env_path() {
+    local raw="$1"
+    if [[ -z "${raw}" ]]; then
+        printf '%s' ""
+        return 0
+    fi
+    # Expand literal ${HOME}, leading $HOME/, and leading ~ (e.g. single-quoted env entries).
+    raw="${raw//\$\{HOME\}/${HOME}}"
+    case "${raw}" in
+        '$HOME') raw="${HOME}" ;;
+        '$HOME/'*) raw="${HOME}/${raw#'$HOME/'}" ;;
+    esac
+    case "${raw}" in
+        "~") raw="${HOME}" ;;
+        "~/"*) raw="${HOME}/${raw#"~/"}" ;;
+    esac
+    printf '%s' "${raw}"
+}
+
 init_default_alert_paths() {
-    DALTON_OFFSITE_BACKUP_LOG_FILE="${DALTON_OFFSITE_BACKUP_LOG_FILE:-${HOME}/Library/Logs/dalton-offsite-backup.log}"
-    DALTON_BACKUP_ALERTS_FILE="${DALTON_BACKUP_ALERTS_FILE:-}"
-    DALTON_CHANNEL_GATEWAY_ENV_FILE="${DALTON_CHANNEL_GATEWAY_ENV_FILE:-${HOME}/.config/dalton/channel-gateway.env}"
+    DALTON_OFFSITE_BACKUP_LOG_FILE="$(_expand_env_path "${DALTON_OFFSITE_BACKUP_LOG_FILE:-${HOME}/Library/Logs/dalton-offsite-backup.log}")"
+    DALTON_BACKUP_ALERTS_FILE="$(_expand_env_path "${DALTON_BACKUP_ALERTS_FILE:-}")"
+    DALTON_OPS_ALERTS_FILE="$(_expand_env_path "${DALTON_OPS_ALERTS_FILE:-}")"
+    DALTON_CHANNEL_GATEWAY_ENV_FILE="$(_expand_env_path "${DALTON_CHANNEL_GATEWAY_ENV_FILE:-${HOME}/.config/dalton/channel-gateway.env}")"
     DALTON_CHANNEL_GATEWAY_URL="${DALTON_CHANNEL_GATEWAY_URL:-http://127.0.0.1:8962}"
     INTERNAL_SERVICE_TOKEN="${INTERNAL_SERVICE_TOKEN:-}"
-    DALTON_BACKUP_KEY_FILE="${DALTON_BACKUP_KEY_FILE:-${HOME}/.config/dalton/backup.key}"
+    DALTON_BACKUP_KEY_FILE="$(_expand_env_path "${DALTON_BACKUP_KEY_FILE:-${HOME}/.config/dalton/backup.key}")"
 }
 
 init_default_alert_paths
@@ -47,7 +67,8 @@ init_default_alert_paths
 load_offsite_backup_env() {
     { set +x; set +v; } 2>/dev/null
     init_default_alert_paths
-    local env_file="${DALTON_OFFSITE_BACKUP_ENV_FILE:-${HOME}/.config/dalton/offsite-backup.env}"
+    local env_file
+    env_file="$(_expand_env_path "${DALTON_OFFSITE_BACKUP_ENV_FILE:-${HOME}/.config/dalton/offsite-backup.env}")"
     if [[ -L "${env_file}" ]]; then
         fail_with_alert "INVALID_ENV_FILE" "offsite-backup env file must not be a symlink: ${env_file}"
     fi

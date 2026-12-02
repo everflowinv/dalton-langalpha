@@ -3048,3 +3048,64 @@ async def test_completion_notify_card_strips_numeric_and_ticker_inline_code_but_
         else post_fn.await_args.args[2]
     )
     assert sent_card == card
+
+
+def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
+    """metadata.dalton_kind takes precedence over task name regex; legacy name regex stays as fallback."""
+    from src.dalton.autonomy.schedule import infer_dalton_kind_from_name
+
+    # Renamed task with explicit metadata.dalton_kind classifies via dalton_kind (no name guess).
+    c_renamed = classify_automation_for_notify(
+        {
+            "name": "custom-nvda-q3-flash",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
+        }
+    )
+    assert c_renamed is not None
+    assert c_renamed.category == "earnings_t0"
+    assert c_renamed.scope == "NVDA"
+
+    # When metadata.dalton_kind disagrees with legacy name pattern, dalton_kind wins.
+    c_override = classify_automation_for_notify(
+        {
+            "name": "dalton-googl-earn-2026q1-t0",
+            "metadata": {"dalton_kind": "earnings_tp1", "ticker": "GOOGL"},
+        }
+    )
+    assert c_override is not None
+    assert c_override.category == "earnings_tp1"
+    assert c_override.scope == "GOOGL"
+
+    # Excluded dalton_kind returns None even if name looks like a pushable task.
+    assert (
+        classify_automation_for_notify(
+            {
+                "name": "dalton-googl-earn-2026q1-t0",
+                "metadata": {"dalton_kind": "company_watch"},
+            }
+        )
+        is None
+    )
+
+    # Ticker falls back to name slug when metadata.dalton_kind is present without metadata.ticker.
+    c_no_ticker = classify_automation_for_notify(
+        {
+            "name": "dalton-tsla-move-up",
+            "metadata": {"dalton_kind": "price_move"},
+        }
+    )
+    assert c_no_ticker is not None
+    assert c_no_ticker.category == "price_move"
+    assert c_no_ticker.scope == "TSLA"
+
+    # Schedule-side inference stamps canonical dalton_kind for managed dalton-* tasks.
+    assert infer_dalton_kind_from_name("dalton-nvda-earn-26q3-tm3") == "earnings_tm3"
+    assert infer_dalton_kind_from_name("dalton-nvda-earn-26q3-t0") == "earnings_t0"
+    assert infer_dalton_kind_from_name("dalton-nvda-earn-26q3-tp1") == "earnings_tp1"
+    assert infer_dalton_kind_from_name("dalton-tsla-move-up") == "price_move"
+    assert infer_dalton_kind_from_name("dalton-earnings-calendar") == "calendar"
+    assert infer_dalton_kind_from_name("dalton-director-weekly") == "director_weekly"
+    assert infer_dalton_kind_from_name("dalton-nvda-watch") == "company_watch"
+    assert infer_dalton_kind_from_name("dalton-nvda-delta") == "weekly_delta"
+    assert infer_dalton_kind_from_name("dalton-sector-ai-agenda") == "sector_watch"
+    assert infer_dalton_kind_from_name("dalton-sector-ai-delta") == "sector_delta"

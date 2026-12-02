@@ -75,31 +75,40 @@ afterEach(async () => {
 });
 
 describe('brand configuration (VITE_BRAND_NAME & VITE_BRAND_MARK)', () => {
-  it('defaults BRAND_NAME to LangAlpha and BRAND_MARK to langalpha when env vars are unset', async () => {
+  it('defaults DALTON_PROFILE to core, BRAND_NAME to Dalton, and BRAND_MARK to langalpha when env vars are unset', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', '');
     vi.stubEnv('VITE_BRAND_NAME', '');
     vi.stubEnv('VITE_BRAND_MARK', '');
     vi.resetModules();
 
-    const { BRAND_NAME, BRAND_MARK, faviconHref } = await import('@/config/brand');
-    expect(BRAND_NAME).toBe('LangAlpha');
+    const { DALTON_PROFILE, isCoreProfileBuild, BRAND_NAME, BRAND_MARK, faviconHref } =
+      await import('@/config/brand');
+    expect(DALTON_PROFILE).toBe('core');
+    expect(isCoreProfileBuild).toBe(true);
+    expect(BRAND_NAME).toBe('Dalton');
     expect(BRAND_MARK).toBe('langalpha');
     expect(faviconHref('light')).toBe('/logo-favicon.svg');
     expect(faviconHref('dark')).toBe('/logo-favicon-dark.svg');
   });
 
   it('resolves BRAND_NAME to Everflow and BRAND_MARK to everflow when configured', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
     vi.stubEnv('VITE_BRAND_NAME', 'Everflow');
     vi.stubEnv('VITE_BRAND_MARK', 'everflow');
     vi.resetModules();
 
-    const { BRAND_NAME, BRAND_MARK, faviconHref } = await import('@/config/brand');
+    const { DALTON_PROFILE, isCoreProfileBuild, BRAND_NAME, BRAND_MARK, faviconHref } =
+      await import('@/config/brand');
+    expect(DALTON_PROFILE).toBe('everflow');
+    expect(isCoreProfileBuild).toBe(false);
     expect(BRAND_NAME).toBe('Everflow');
     expect(BRAND_MARK).toBe('everflow');
     expect(faviconHref('light')).toBe('/everflow/favicon.svg');
     expect(faviconHref('dark')).toBe('/everflow/favicon-dark.svg');
   });
 
-  it('renders original images, alt text, and 60x60 LogoIcon when both env vars are unset', async () => {
+  it('renders neutral Dalton brand, original images, and 60x60 LogoIcon when env vars are unset', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', '');
     vi.stubEnv('VITE_BRAND_NAME', '');
     vi.stubEnv('VITE_BRAND_MARK', '');
     vi.resetModules();
@@ -129,8 +138,8 @@ describe('brand configuration (VITE_BRAND_NAME & VITE_BRAND_MARK)', () => {
       </QueryClientProvider>,
     );
 
-    expect(container.querySelector('.sidebar-wordmark')?.textContent).toBe('LangAlpha');
-    expect(container.querySelector('.share-topbar-brand')?.textContent).toBe('LangAlpha');
+    expect(container.querySelector('.sidebar-wordmark')?.textContent).toBe('Dalton');
+    expect(container.querySelector('.share-topbar-brand')?.textContent).toBe('Dalton');
 
     const sidebarImg = container.querySelector('.sidebar-brand img') as HTMLImageElement | null;
     expect(sidebarImg).toBeTruthy();
@@ -141,11 +150,11 @@ describe('brand configuration (VITE_BRAND_NAME & VITE_BRAND_MARK)', () => {
     const langAlphaImgs = screen.getAllByAltText('LangAlpha') as HTMLImageElement[];
     expect(langAlphaImgs).toHaveLength(1);
     expect(langAlphaImgs[0].classList.contains('h-8')).toBe(true);
-    expect(container.querySelector('.wizard-topbar')?.textContent).toContain('LangAlpha');
+    expect(container.querySelector('.wizard-topbar')?.textContent).toContain('Dalton');
 
     const loginSvg = container.querySelector('svg.login-page__logo-icon');
     expect(loginSvg?.getAttribute('viewBox')).toBe('0 0 60 60');
-    expect(container.querySelector('.login-page__title')?.textContent).toBe('LangAlpha');
+    expect(container.querySelector('.login-page__title')?.textContent).toBe('Dalton');
   });
 
   it('renders Everflow in AppSidebar, ShareTopBar, SetupWizard, and ShareUnavailable when configured', async () => {
@@ -199,7 +208,7 @@ describe('brand configuration (VITE_BRAND_NAME & VITE_BRAND_MARK)', () => {
         <LegalDefault />
       </MemoryRouter>,
     );
-    expect(screen.getAllByText('← Back to LangAlpha')).toHaveLength(1);
+    expect(screen.getAllByText('← Back to Dalton')).toHaveLength(1);
     unmount();
 
     vi.stubEnv('VITE_BRAND_NAME', 'Everflow');
@@ -225,12 +234,12 @@ describe('brand configuration (VITE_BRAND_NAME & VITE_BRAND_MARK)', () => {
     const { default: i18nDefault, initI18n: initDefault } = await import('@/i18n');
     await initDefault(catalogs);
     await i18nDefault.changeLanguage('en-US');
-    expect(i18nDefault.t('workspace.welcomeTitle')).toBe('Welcome to LangAlpha');
-    expect(i18nDefault.t('shareLink.goToLangAlpha')).toBe('Go to LangAlpha');
+    expect(i18nDefault.t('workspace.welcomeTitle')).toBe('Welcome to Dalton');
+    expect(i18nDefault.t('shareLink.goToLangAlpha')).toBe('Go to Dalton');
 
     await i18nDefault.changeLanguage('zh-CN');
-    expect(i18nDefault.t('workspace.welcomeTitle')).toBe('欢迎使用 LangAlpha');
-    expect(i18nDefault.t('shareLink.goToLangAlpha')).toBe('前往 LangAlpha');
+    expect(i18nDefault.t('workspace.welcomeTitle')).toBe('欢迎使用 Dalton');
+    expect(i18nDefault.t('shareLink.goToLangAlpha')).toBe('前往 Dalton');
 
     vi.stubEnv('VITE_BRAND_NAME', 'Everflow');
     vi.resetModules();
@@ -254,7 +263,7 @@ describe('brand configuration (VITE_BRAND_NAME & VITE_BRAND_MARK)', () => {
     vi.resetModules();
 
     const neutralCore = await import('@/config/brand');
-    expect(neutralCore.BRAND_NAME).toBe('LangAlpha');
+    expect(neutralCore.BRAND_NAME).toBe('Dalton');
     expect(neutralCore.BRAND_MARK).toBe('langalpha');
     expect(neutralCore.isDaltonBuild).toBe(true);
 

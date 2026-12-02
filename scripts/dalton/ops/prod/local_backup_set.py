@@ -281,25 +281,31 @@ def emit_missing_referenced_alert(
 ) -> Path:
     """Emit one ops alert line via ``backup_lib.append_alert`` for tolerated missing objects."""
     em = os.environ if env is None else env
-    backup_alerts_file = (em.get("DALTON_BACKUP_ALERTS_FILE") or "").strip() or None
+    backup_alerts_raw = (em.get("DALTON_BACKUP_ALERTS_FILE") or "").strip()
+    backup_alerts_file: str | None = (
+        str(backup_lib.expand_env_path(backup_alerts_raw)) if backup_alerts_raw else None
+    )
     if not backup_alerts_file:
         offsite_env_raw = (
             em.get("DALTON_OFFSITE_BACKUP_ENV_FILE")
             or str(Path.home() / ".config" / "dalton" / "offsite-backup.env")
         ).strip()
         if offsite_env_raw:
-            from_file = backup_lib._read_env_var_from_file(
-                Path(os.path.expanduser(offsite_env_raw)),
+            from_file = backup_lib.read_env_path_from_file(
+                backup_lib.expand_env_path(offsite_env_raw),
                 "DALTON_BACKUP_ALERTS_FILE",
             )
-            if from_file:
-                backup_alerts_file = from_file
-    ops_alerts_file = (em.get("DALTON_OPS_ALERTS_FILE") or "").strip() or None
+            if from_file is not None:
+                backup_alerts_file = str(from_file)
+    ops_alerts_raw = (em.get("DALTON_OPS_ALERTS_FILE") or "").strip()
+    ops_alerts_file: str | None = (
+        str(backup_lib.expand_env_path(ops_alerts_raw)) if ops_alerts_raw else None
+    )
     gw_env_raw = (
         em.get("DALTON_CHANNEL_GATEWAY_ENV_FILE")
         or str(Path.home() / ".config" / "dalton" / "channel-gateway.env")
     ).strip()
-    gw_env_path = Path(os.path.expanduser(gw_env_raw)) if gw_env_raw else None
+    gw_env_path = backup_lib.expand_env_path(gw_env_raw) if gw_env_raw else None
     target, warn_msg = append_alert_fn(
         level="WARN",
         source="local_backup_set",

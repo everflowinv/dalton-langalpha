@@ -102,7 +102,6 @@ class PromptLoader:
             has_any_research_connector_capability,
             is_batch4_connectors_enabled,
         )
-        from src.dalton.profile import DeploymentProfile, resolve_profile
         from src.dalton.settings import (
             get_brand_name,
             get_dalton_settings,
@@ -144,7 +143,7 @@ class PromptLoader:
         )
         context.setdefault(
             "ops_jobs_enabled",
-            is_dalton_enabled() and resolve_profile() is DeploymentProfile.EVERFLOW,
+            dalton_on and (CapabilityId.DATA_JOBS in active_caps),
         )
         context.setdefault(
             "data_jobs_enabled",

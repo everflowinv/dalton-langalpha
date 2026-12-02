@@ -2,12 +2,12 @@ export type BrandMarkKind = 'langalpha' | 'everflow';
 export type DaltonProfile = 'core' | 'everflow';
 
 /**
- * Resolved from the `VITE_DALTON_PROFILE` build-time env var (defaults to `'everflow'`).
+ * Resolved from the `VITE_DALTON_PROFILE` build-time env var (defaults to `'core'`).
  */
 export const DALTON_PROFILE: DaltonProfile =
-  (import.meta.env.VITE_DALTON_PROFILE as string | undefined)?.trim().toLowerCase() === 'core'
-    ? 'core'
-    : 'everflow';
+  (import.meta.env.VITE_DALTON_PROFILE as string | undefined)?.trim().toLowerCase() === 'everflow'
+    ? 'everflow'
+    : 'core';
 
 export const isCoreProfileBuild: boolean = DALTON_PROFILE === 'core';
 

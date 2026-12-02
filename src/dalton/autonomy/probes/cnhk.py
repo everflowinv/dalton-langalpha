@@ -236,9 +236,12 @@ def _resolve_cnhk_probe_transport() -> tuple[str, str, str]:
         bridge_url = get_dalton_researchdata_url()
     if not bridge_url:
         token = os.environ.get("DALTON_BRIDGE_TOKEN") or ""
-        port = os.environ.get("DALTON_BRIDGE_PORT") or "8960"
         if token:
-            bridge_url = f"http://127.0.0.1:{port}/mcp/{token}"
+            from src.dalton.settings import get_dalton_bridge_base_url
+
+            base_url = get_dalton_bridge_base_url().rstrip("/")
+            if base_url:
+                bridge_url = f"{base_url}/mcp/{token}"
     if not bridge_url:
         return "disabled", "", ""
     return "bridge", bridge_url, ""
