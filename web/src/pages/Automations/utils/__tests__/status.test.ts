@@ -85,8 +85,8 @@ describe('automation state', () => {
     ['cron', 'active', 'waiting', 'scheduled', 'stateWaiting', false, true, false],
     ['cron', 'active', 'failed', 'attention', 'stateLastRunFailed', true, true, false],
     ['cron', 'active', 'skipped', 'scheduled', 'stateScheduled', false, true, false],
-    // A pause is the person's answer to a failure, and keeps its group.
-    ['cron', 'paused', 'failed', 'scheduled', 'statePaused', false, false, false],
+    // DALTON-HOOK(automations-ux): paused tasks move to the collapsible paused subgroup
+    ['cron', 'paused', 'failed', 'paused', 'statePaused', false, false, false],
     ['cron', 'disabled', 'failed', 'attention', 'stateDisabled', true, false, false],
     ['once', 'active', null, 'scheduled', 'stateScheduled', false, true, false],
     // Ended, but its report never came: a retry is still owed.
@@ -99,7 +99,7 @@ describe('automation state', () => {
     ['price', 'executing', 'failed', 'watching', 'stateRunning', false, false, true],
     // A price automation reads `executing` while its run waits; the run decides.
     ['price', 'executing', 'waiting', 'watching', 'stateWaiting', false, false, true],
-    ['price', 'paused', null, 'watching', 'statePaused', false, false, false],
+    ['price', 'paused', null, 'paused', 'statePaused', false, false, false],
   ];
 
   it.each(cases)('%s %s, last %s', (trigger, status, last, group, label, attention, upcoming, watching) => {
@@ -283,9 +283,10 @@ describe('a dismissed run', () => {
     const paused = automation('cron', 'paused', null);
     expect(automationState(a)).toBe('off');
     expect(automationStatusUi(a)).toEqual({ ...automationStatusUi(paused), labelKey: 'automation:stateDisabled' });
-    expect(automationGroup(a)).toBe('scheduled');
-    expect(automationGroup(dismissed(automation('price', 'disabled', 'failed')))).toBe('watching');
-    expect(rowTrailing(a, 'scheduled')).toEqual({ kind: 'state', labelKey: 'automation:stateDisabled' });
+    // DALTON-HOOK(automations-ux): dismissed-off tasks sit in the collapsible paused subgroup
+    expect(automationGroup(a)).toBe('paused');
+    expect(automationGroup(dismissed(automation('price', 'disabled', 'failed')))).toBe('paused');
+    expect(rowTrailing(a, 'paused')).toEqual({ kind: 'state', labelKey: 'automation:stateDisabled' });
     expect(automationActions(a)).toMatchObject({ canResume: true, canDismiss: false });
     expect(automationCensus([a, paused])).toEqual({ running: 0, attention: 0, scheduled: 0, watching: 0, paused: 1, off: 1, finished: 0 });
   });
@@ -324,5 +325,79 @@ describe('rowTrailing', () => {
       kind: 'last',
       at: '2026-09-25T13:02:00Z',
     });
+  });
+});
+
+// DALTON-HOOK(automations-ux): completed delivery failures and outbound warnings enter Needs attention
+describe('delivery failures and outbound confirmation warnings', () => {
+  it('treats completed runs with failed or partial_failed delivery as Needs attention until dismissed', () => {
+    for (const dStatus of ['failed', 'partial_failed'] as const) {
+      const a: Automation = {
+        ...automation('cron', 'active', 'completed'),
+        last_execution: run('completed', {
+          delivery_summary: {
+            status: dStatus,
+            total_targets: 2,
+            sent_count: dStatus === 'partial_failed' ? 1 : 0,
+            failed_count: dStatus === 'partial_failed' ? 1 : 2,
+            retrying_count: 0,
+          },
+        }),
+      };
+      expect(needsAttention(a)).toBe(true);
+      expect(attentionKind(a)).toBe('delivery_failed');
+      expect(automationGroup(a)).toBe('attention');
+      expect(automationStatusUi(a).labelKey).toBe('automation:deliveryStatusFailed');
+      expect(rowTrailing(a, 'attention')).toEqual({ kind: 'state', labelKey: 'automation:deliveryStatusFailed' });
+      expect(automationActions(a).canDismiss).toBe(true);
+      expect(automationCensus([a])).toMatchObject({ attention: 1, scheduled: 0 });
+
+      const dismissedItem: Automation = {
+        ...a,
+        last_execution: { ...a.last_execution!, dismissed_at: '2026-09-25T14:00:00Z' },
+      };
+      expect(needsAttention(dismissedItem)).toBe(false);
+      expect(automationGroup(dismissedItem)).toBe('scheduled');
+      expect(automationActions(dismissedItem).canDismiss).toBe(false);
+    }
+  });
+
+  it('does not flag retrying or delivered completed runs as Needs attention', () => {
+    for (const dStatus of ['retrying', 'delivered'] as const) {
+      const a: Automation = {
+        ...automation('cron', 'active', 'completed'),
+        last_execution: run('completed', {
+          delivery_summary: {
+            status: dStatus,
+            total_targets: 1,
+            sent_count: dStatus === 'delivered' ? 1 : 0,
+            failed_count: 0,
+            retrying_count: dStatus === 'retrying' ? 1 : 0,
+          },
+        }),
+      };
+      expect(needsAttention(a)).toBe(false);
+      expect(automationGroup(a)).toBe('scheduled');
+    }
+  });
+
+  it('places automations with report_delivery_warning or route_warning in Needs attention', () => {
+    const withReportWarning: Automation = {
+      ...automation('cron', 'active', 'completed'),
+      report_delivery_warning: 'Missing report_profile targets',
+    };
+    const withRouteWarning: Automation = {
+      ...automation('cron', 'active', null),
+      route_warning: 'Notify route pending confirmation',
+    };
+    for (const item of [withReportWarning, withRouteWarning]) {
+      expect(needsAttention(item)).toBe(true);
+      expect(attentionKind(item)).toBe('delivery_unconfirmed');
+      expect(automationGroup(item)).toBe('attention');
+      expect(rowTrailing(item, 'attention')).toEqual({ kind: 'state', labelKey: 'automation:stateDeliveryUnconfirmed' });
+    }
+    const pausedWarn: Automation = { ...withReportWarning, status: 'paused' };
+    expect(needsAttention(pausedWarn)).toBe(false);
+    expect(automationGroup(pausedWarn)).toBe('paused');
   });
 });

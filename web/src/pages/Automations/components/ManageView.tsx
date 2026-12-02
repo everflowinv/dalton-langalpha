@@ -7,6 +7,7 @@ import { MobileBottomSheet } from '@/components/ui/mobile-bottom-sheet';
 import { ListSkeleton } from '@/components/mcp/McpPrimitives';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useScrollMemory } from '@/lib/scrollMemory';
+import type { AutomationRead } from '@/types/automation'; // DALTON-HOOK(automations-ux)
 import { useScrollReveal } from '../hooks/useScrollReveal';
 import type { WatchedReading } from '../hooks/useWatchedReadings';
 import { PANE_CROSSFADE } from '../utils/motion';
@@ -42,6 +43,8 @@ export type ManageSelection =
 // DALTON-HOOK(company-automations): scope groups, the current detail version, and permission callbacks for the open task.
 interface ManageViewProps {
   pages: ScopePage[];
+  // DALTON-HOOK(automations-ux): cross-scope pinned Needs attention items independent of pagination
+  attentionTasks?: AutomationRead[];
   readings: Map<string, WatchedReading>;
   selection: ManageSelection;
   /** Company writes use the open detail's version, never a list row's. */
@@ -66,6 +69,7 @@ interface ManageViewProps {
  */
 export default function ManageView({
   pages,
+  attentionTasks = [],
   readings,
   selection,
   writeVersion,
@@ -168,11 +172,14 @@ export default function ManageView({
   const list = (
     <ManageScopes
       pages={pages}
+      // DALTON-HOOK(automations-ux): pass pinned attention tasks and scroll-reveal handler
+      attentionTasks={attentionTasks}
       readings={readings}
       selectedId={form ? null : selection.kind === 'chosen' || (!isMobile && selection.kind === 'first') ? selection.task.automation_id : null}
       onSelect={(id) => onSelect(id)}
       keyboardNav={!isMobile && !form}
       activeScope={activeScope}
+      onScopesScroll={!isMobile ? revealListScroll : undefined}
     />
   );
 

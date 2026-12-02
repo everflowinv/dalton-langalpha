@@ -292,6 +292,29 @@ def _adapt_data_task_to_automation_response(
     )
 
 
+def script_needs_attention(item: ScriptAutomationResponse) -> bool:
+    """True when a company data script is disabled or its latest run or delivery failed."""
+    if item.paused_by_user or item.status == "paused":
+        return False
+    last = item.last_execution
+    if last is not None and last.status in ("running", "pending"):
+        return False
+    if item.status == "disabled" or not item.enabled:
+        return True
+    if last is not None:
+        if last.status in ("failed", "timed_out", "timeout"):
+            return True
+        summary = getattr(last, "delivery_summary", None)
+        d_status = (
+            summary.get("status")
+            if isinstance(summary, Mapping)
+            else getattr(summary, "status", None)
+        )
+        if d_status in ("failed", "partial_failed"):
+            return True
+    return False
+
+
 async def list_company_automations(
     principal: Principal,
     *,
@@ -301,10 +324,19 @@ async def list_company_automations(
     include_deleted: bool = False,
 ) -> AutomationsListResponse:
     """Merge company agents and manifest scripts, then sort and page once."""
+    from src.dalton.services.company_automations import (
+        agent_needs_attention,
+        populate_report_delivery_warnings,
+    )
+    from src.dalton.services.execution_delivery_status import (
+        enrich_automations_with_delivery_summary,
+    )
+
     await require_company_scope_read_access(principal)
     keys = await _require_complete_manifest()
+    attention_mode = status == "attention" and not include_deleted
     agent_rows = await company_data_db.list_company_agent_rows(
-        status=status,
+        status=None if attention_mode else status,
         include_deleted=include_deleted,
     )
     def_rows = await company_data_db.list_active_manifest_def_rows(
@@ -320,7 +352,7 @@ async def list_company_automations(
     ]
     for def_row in def_rows:
         _require_def_fields(def_row)
-        if not script_matches_list_status(
+        if not attention_mode and not script_matches_list_status(
             status,
             enabled=bool(def_row["enabled"]),
             paused_by_user=bool(def_row["paused_by_user"]),
@@ -336,13 +368,29 @@ async def list_company_automations(
                 notify_source=source,
             )
         )
+    if attention_mode:
+        await enrich_automations_with_delivery_summary(items)
+        populate_report_delivery_warnings(items)
+        items = [
+            item
+            for item in items
+            if (
+                script_needs_attention(item)
+                if isinstance(item, ScriptAutomationResponse)
+                else agent_needs_attention(item)
+            )
+        ]
+        ordered = sorted(items, key=company_catalog_sort_key)
+        page_items = ordered[offset : offset + limit]
+        return AutomationsListResponse(
+            automations=page_items,
+            total=len(ordered),
+        )
     ordered = sorted(items, key=company_catalog_sort_key)
     page_items = ordered[offset : offset + limit]
-    from src.dalton.services.execution_delivery_status import (
-        enrich_automations_with_delivery_summary,
-    )
-
     await enrich_automations_with_delivery_summary(page_items)
+    if not include_deleted:
+        populate_report_delivery_warnings(page_items)
     return AutomationsListResponse(
         automations=page_items,
         total=len(ordered),

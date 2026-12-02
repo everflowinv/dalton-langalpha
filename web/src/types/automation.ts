@@ -201,6 +201,9 @@ export interface Automation {
   dalton_notify_effective?: boolean | null;
   dalton_notify_source?: string | null;
   dalton_notify_route_targets?: string[] | null;
+  // DALTON-HOOK(automations-ux): report delivery and route confirmation warnings returned by backend
+  report_delivery_warning?: string | null;
+  route_warning?: string | null;
 }
 
 // DALTON-HOOK(report-delivery): structured metadata.report_profile shape & one-time confirmation credential

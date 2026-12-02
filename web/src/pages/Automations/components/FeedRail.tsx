@@ -195,6 +195,15 @@ function AttentionRow({
       quoted = !!last?.error_message;
       reason = last?.error_message || t(ui.labelKey);
       break;
+    // DALTON-HOOK(automations-ux): surface delivery failure and unconfirmed outbound target reasons in the feed rail
+    case 'delivery_failed':
+      quoted = !!last?.delivery_summary?.failure_reason;
+      reason = last?.delivery_summary?.failure_reason || t('automation:deliveryStatusFailed');
+      break;
+    case 'delivery_unconfirmed':
+      quoted = !!(a.report_delivery_warning || a.route_warning);
+      reason = a.report_delivery_warning || a.route_warning || t('automation:deliveryUnconfirmedReason');
+      break;
     default:
       reason = t('automation:lastRunFailedAgo', { when: relativeTime(last?.completed_at, locale, now) });
   }

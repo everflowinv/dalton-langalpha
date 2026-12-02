@@ -26,6 +26,8 @@ import './AutomationList.css';
  *  the list: a pile of one-time runs that already happened should not push
  *  the live ones below the fold. */
 const FOLD_FINISHED_OVER = 3;
+// DALTON-HOOK(automations-ux): fold Paused subgroup when longer than 3 items beside active groups
+const FOLD_PAUSED_OVER = 3;
 
 interface AutomationListProps {
   groups: OrderedGroup[];
@@ -34,9 +36,18 @@ interface AutomationListProps {
   onSelect: (id: string) => void;
   /** ↑/↓ step through the list, from a row or with nothing focused. */
   keyboardNav?: boolean;
+  // DALTON-HOOK(automations-ux): expand folded subgroups when search or filter is active
+  expandFolded?: boolean;
 }
 
-export function AutomationList({ groups, readings, selectedId, onSelect, keyboardNav = false }: AutomationListProps) {
+export function AutomationList({
+  groups,
+  readings,
+  selectedId,
+  onSelect,
+  keyboardNav = false,
+  expandFolded = false,
+}: AutomationListProps) {
   const { t } = useTranslation();
   const locale = useLocale();
   const now = useNow();
@@ -45,9 +56,14 @@ export function AutomationList({ groups, readings, selectedId, onSelect, keyboar
   const [finishedOpen, setFinishedOpen] = useState(
     () => !finished || finished.items.length <= FOLD_FINISHED_OVER || groups.length === 1,
   );
-  // Alone on the list the finished group has no fold control, so it has to
+  // DALTON-HOOK(automations-ux): collapsible Paused subgroup (auto-folded over 3 items until toggled or searching)
+  const paused = groups.find((g) => g.group === 'paused');
+  const [pausedToggle, setPausedToggle] = useState<boolean | null>(null);
+  const pausedOpen = pausedToggle ?? (!paused || paused.items.length <= FOLD_PAUSED_OVER || groups.length === 1);
+  // Alone on the list a folded group has no fold control, so it has to
   // show whatever the state was when the other groups were still there.
-  const showFinished = finishedOpen || groups.length === 1;
+  const showFinished = expandFolded || finishedOpen || groups.length === 1;
+  const showPaused = expandFolded || pausedOpen || groups.length === 1;
 
   const navRef = useRef<HTMLElement>(null);
   const prefetch = usePrefetchExecutions();
@@ -57,8 +73,13 @@ export function AutomationList({ groups, readings, selectedId, onSelect, keyboar
   const [viaKeys, setViaKeys] = useState(false);
 
   const order = useMemo(
-    () => groups.flatMap(({ group, items }) => (group !== 'finished' || showFinished ? items.map((a) => a.automation_id) : [])),
-    [groups, showFinished],
+    () =>
+      groups.flatMap(({ group, items }) => {
+        if (group === 'finished' && !showFinished) return [];
+        if (group === 'paused' && !showPaused) return [];
+        return items.map((a) => a.automation_id);
+      }),
+    [groups, showFinished, showPaused],
   );
 
   // The rows either side of the selection are where the next step lands, so
@@ -129,16 +150,19 @@ export function AutomationList({ groups, readings, selectedId, onSelect, keyboar
       onKeyDown={keyboardNav ? onArrow : undefined}
     >
       {groups.map(({ group, items }) => {
-        const foldable = group === 'finished' && groups.length > 1;
-        const open = group !== 'finished' || showFinished;
+        // DALTON-HOOK(automations-ux): both Paused and Finished subgroups are collapsible beside other groups
+        const foldable = (group === 'finished' || group === 'paused') && groups.length > 1;
+        const open = group === 'finished' ? showFinished : group === 'paused' ? showPaused : true;
+        const onToggleFold =
+          group === 'paused' ? () => setPausedToggle(!pausedOpen) : () => setFinishedOpen((v) => !v);
         return (
-          <div key={group} className="automations-list-group">
+          <div key={group} className="automations-list-group" data-group={group}>
             {foldable ? (
               <button
                 type="button"
                 className="automations-kicker automations-list-heading automations-list-fold"
                 aria-expanded={open}
-                onClick={() => setFinishedOpen((v) => !v)}
+                onClick={onToggleFold}
               >
                 <ChevronRight className={cn('h-3 w-3 transition-transform', open && 'rotate-90')} />
                 {t(GROUP_LABEL_KEY[group])}

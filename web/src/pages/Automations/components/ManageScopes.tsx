@@ -1,29 +1,53 @@
-// DALTON-HOOK(company-automations): three scope lists. Grouping follows the request scope.
-import React, { useEffect, useRef } from 'react';
+// DALTON-HOOK(company-automations): three scope lists with pinned Needs attention, search, running filter, and in-group load more.
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { AlertTriangle, ChevronRight, Search, X } from 'lucide-react';
 import { ListSkeleton } from '@/components/mcp/McpPrimitives';
 import { useHomeTimezone } from '@/hooks/useHomeTimezone';
 import { useLocale } from '@/hooks/useLocale';
-import type { AutomationRead } from '@/types/automation';
+import { useNow } from '@/hooks/useNow';
+import { relativeTime } from '@/lib/format';
+import { cn } from '@/lib/utils';
+import type { Automation, AutomationRead } from '@/types/automation';
 import type { WatchedReading } from '../hooks/useWatchedReadings';
 import { useOrderedGroups } from '../hooks/useOrderedGroups';
+import { distanceLabel } from '../utils/price';
 import { scheduleLine } from '../utils/schedule';
-import { asAutomations, isScriptTask, scriptStatusLabelKey } from '../utils/taskKind';
+import {
+  automationGroup,
+  automationStatusUi,
+  GROUP_LABEL_KEY,
+  rowTrailing,
+} from '../utils/status';
+import {
+  asAutomations,
+  isScriptPaused,
+  isScriptTask,
+  scriptStatusLabelKey,
+  scriptStatusUi,
+  taskIsLive,
+  taskMatchesSearch,
+} from '../utils/taskKind';
 import { formatDateTimeShort } from '../utils/time';
 import { AutomationList } from './AutomationList';
+import { StatusGlyph } from './StatusMark';
 
 export const MANAGE_PAGE_SIZE = 50;
+const FOLD_COMPANY_PAUSED_OVER = 3;
 
 export interface ScopePage {
   scope: 'company' | 'personal' | 'research_tracking';
   titleKey: string;
   tasks: AutomationRead[];
   total: number;
-  offset: number;
+  hasMore: boolean;
+  remaining: number;
   isLoading: boolean;
+  isLoadingMore: boolean;
+  isLoadMoreError: boolean;
   isForbidden: boolean;
   isError: boolean;
-  onOffset: (offset: number) => void;
+  onLoadMore: () => void;
   /** Deleted rows in this group. Zero until the recycle query settles. */
   recycleCount: number;
   /** False while the recycle count is still loading. */
@@ -35,21 +59,94 @@ export interface ScopePage {
 
 interface ManageScopesProps {
   pages: ScopePage[];
+  /** Cross-scope tasks needing attention, fetched independently of scope pagination. */
+  attentionTasks?: AutomationRead[];
   readings: Map<string, WatchedReading>;
   selectedId: string | null;
   onSelect: (id: string) => void;
   keyboardNav?: boolean;
   /** The group named by `?scope=`. Null when the URL does not name one. */
   activeScope?: ScopePage['scope'] | null;
+  /** Optional scroll listener for desktop scroll-reveal styling on the scopes scroller. */
+  onScopesScroll?: React.UIEventHandler<HTMLDivElement>;
 }
 
-export function ManageScopes({ pages, readings, selectedId, onSelect, keyboardNav = false, activeScope = null }: ManageScopesProps) {
+const EMPTY_ATTENTION: AutomationRead[] = [];
+
+export function ManageScopes({
+  pages,
+  attentionTasks = EMPTY_ATTENTION,
+  readings,
+  selectedId,
+  onSelect,
+  keyboardNav = false,
+  activeScope = null,
+  onScopesScroll,
+}: ManageScopesProps) {
   const { t } = useTranslation();
   const navRef = useRef<HTMLDivElement>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [runningOnly, setRunningOnly] = useState(false);
+
+  const trimmedQuery = searchQuery.trim();
+  const hasFilter = trimmedQuery.length > 0 || runningOnly;
+
+  const attentionIds = useMemo(
+    () => new Set(attentionTasks.map((task) => task.automation_id)),
+    [attentionTasks],
+  );
+
+  const visibleAttention = useMemo(
+    () =>
+      attentionTasks.filter(
+        (task) => (!runningOnly || taskIsLive(task)) && taskMatchesSearch(task, trimmedQuery),
+      ),
+    [attentionTasks, runningOnly, trimmedQuery],
+  );
+
+  const runningCount = useMemo(() => {
+    const seen = new Set<string>();
+    let count = 0;
+    const countList = (list: readonly AutomationRead[]) => {
+      for (const task of list) {
+        if (seen.has(task.automation_id)) continue;
+        seen.add(task.automation_id);
+        if (taskIsLive(task)) count += 1;
+      }
+    };
+    countList(attentionTasks);
+    for (const page of pages) {
+      if (!page.showingDeleted && !page.isForbidden) countList(page.tasks);
+    }
+    return count;
+  }, [attentionTasks, pages]);
+
+  const filterScopeTasks = (page: ScopePage | undefined): AutomationRead[] => {
+    if (!page) return [];
+    if (page.showingDeleted) {
+      return trimmedQuery ? page.tasks.filter((task) => taskMatchesSearch(task, trimmedQuery)) : page.tasks;
+    }
+    return page.tasks.filter((task) => {
+      if (attentionIds.has(task.automation_id)) return false;
+      if (runningOnly && !taskIsLive(task)) return false;
+      return taskMatchesSearch(task, trimmedQuery);
+    });
+  };
+
   const personal = pages.find((page) => page.scope === 'personal');
   const research = pages.find((page) => page.scope === 'research_tracking');
-  const personalGroups = useOrderedGroups(asAutomations(personal?.tasks ?? []));
-  const researchGroups = useOrderedGroups(asAutomations(research?.tasks ?? []));
+  const personalFiltered = useMemo(
+    () => filterScopeTasks(personal),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [personal?.tasks, personal?.showingDeleted, attentionIds, runningOnly, trimmedQuery],
+  );
+  const researchFiltered = useMemo(
+    () => filterScopeTasks(research),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [research?.tasks, research?.showingDeleted, attentionIds, runningOnly, trimmedQuery],
+  );
+  const personalGroups = useOrderedGroups(asAutomations(personalFiltered));
+  const researchGroups = useOrderedGroups(asAutomations(researchFiltered));
   const groupsFor = (scope: ScopePage['scope']) => (scope === 'personal' ? personalGroups : researchGroups);
 
   useEffect(() => {
@@ -82,63 +179,237 @@ export function ManageScopes({ pages, readings, selectedId, onSelect, keyboardNa
 
   return (
     <div ref={navRef} className="automations-scopes" aria-label={t('automation:automations')}>
-      {pages.map((page) => (
-        <section
-          key={page.scope}
-          className="automations-scope"
-          data-scope={page.scope}
-          aria-label={t(page.titleKey)}
-          aria-current={page.scope === activeScope ? 'true' : undefined}
-        >
-          <h2 className="automations-kicker automations-list-heading">
-            {t(page.titleKey)}
-            {!page.isForbidden && !page.isLoading && page.total > 0 && (
-              <span className="automations-list-count">{page.total}</span>
+      <div className="automations-scopes-pinned">
+        <div className="automations-list-toolbar">
+          <div className="automations-search-box">
+            <Search className="automations-search-icon" aria-hidden="true" />
+            <input
+              type="search"
+              className="automations-search-input"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder={t('automation:searchPlaceholder')}
+              aria-label={t('automation:searchPlaceholder')}
+            />
+            {searchQuery.length > 0 && (
+              <button
+                type="button"
+                className="automations-search-clear"
+                aria-label={t('automation:clearSearch')}
+                onClick={() => setSearchQuery('')}
+              >
+                <X className="h-3 w-3" />
+              </button>
             )}
-          </h2>
-          {page.isForbidden ? (
-            <p className="automations-quiet-note">
-              {t(page.scope === 'company' ? 'automation:companyUnavailable' : 'automation:detailForbidden')}
-            </p>
-          ) : page.isLoading ? (
-            <ListSkeleton rows={3} />
-          ) : page.isError ? (
-            <p className="automations-quiet-note">{t('automation:scopeLoadFailed')}</p>
-          ) : page.tasks.length === 0 ? (
-            <p className="automations-quiet-note">
-              {t(page.showingDeleted ? 'automation:recycleEmpty' : 'automation:scopeEmpty')}
-            </p>
-          ) : page.showingDeleted ? (
-            <DeletedRows tasks={page.tasks} selectedId={selectedId} onSelect={onSelect} />
-          ) : page.scope === 'company' ? (
-            <CompanyRows tasks={page.tasks} selectedId={selectedId} onSelect={onSelect} />
-          ) : (
-            <>
-              <AutomationList
-                groups={groupsFor(page.scope)}
-                readings={readings}
-                selectedId={selectedId}
-                onSelect={onSelect}
-              />
-              <CompanyRows tasks={page.tasks.filter(isScriptTask)} selectedId={selectedId} onSelect={onSelect} />
-            </>
-          )}
-          {(showFullPager(page) || showReturnPager(page)) && <ScopePager page={page} showCount={showFullPager(page)} />}
-          {!page.isForbidden && (
-            <button
-              type="button"
-              className="automation-link automations-recycle-toggle"
-              aria-pressed={page.recycleOpen}
-              onClick={page.onToggleRecycle}
+          </div>
+          <button
+            type="button"
+            className={cn('automations-filter-pill', runningOnly && 'is-active')}
+            aria-pressed={runningOnly}
+            onClick={() => setRunningOnly((value) => !value)}
+          >
+            <span>{t('automation:filterRunning')}</span>
+            {runningCount > 0 && <span className="automations-filter-pill-count">{runningCount}</span>}
+          </button>
+        </div>
+
+        {visibleAttention.length > 0 && (
+          <section
+            className="automations-attention-pinned"
+            data-section="attention"
+            aria-label={t('automation:groupAttention')}
+          >
+            <h2 className="automations-kicker automations-list-heading automations-attention-heading">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--color-icon-danger)' }} aria-hidden="true" />
+              <span>{t('automation:groupAttention')}</span>
+              <span className="automations-list-count">{visibleAttention.length}</span>
+            </h2>
+            <AttentionPinnedRows
+              tasks={visibleAttention}
+              readings={readings}
+              selectedId={selectedId}
+              onSelect={onSelect}
+            />
+          </section>
+        )}
+      </div>
+
+      <div className="automations-scopes-scroll automations-scroller" onScroll={onScopesScroll}>
+        {pages.map((page) => {
+          const filteredTasks =
+            page.scope === 'personal'
+              ? personalFiltered
+              : page.scope === 'research_tracking'
+                ? researchFiltered
+                : filterScopeTasks(page);
+          const headingCount = hasFilter ? filteredTasks.length : page.total;
+          const allPinnedToAttention =
+            !page.showingDeleted && !hasFilter && page.tasks.length > 0 && filteredTasks.length === 0;
+          return (
+            <section
+              key={page.scope}
+              className="automations-scope"
+              data-scope={page.scope}
+              aria-label={t(page.titleKey)}
+              aria-current={page.scope === activeScope ? 'true' : undefined}
             >
-              {page.recycleReady
-                ? t('automation:recycleBin', { total: page.recycleCount })
-                : t('automation:recycleBinPending')}
-            </button>
-          )}
-        </section>
-      ))}
+              <h2 className="automations-kicker automations-list-heading">
+                {t(page.titleKey)}
+                {!page.isForbidden && !page.isLoading && headingCount > 0 && (
+                  <span className="automations-list-count">{headingCount}</span>
+                )}
+              </h2>
+              {page.isForbidden ? (
+                <p className="automations-quiet-note">
+                  {t(page.scope === 'company' ? 'automation:companyUnavailable' : 'automation:detailForbidden')}
+                </p>
+              ) : page.isLoading ? (
+                <ListSkeleton rows={3} />
+              ) : page.isError ? (
+                <p className="automations-quiet-note">{t('automation:scopeLoadFailed')}</p>
+              ) : page.tasks.length === 0 ? (
+                <p className="automations-quiet-note">
+                  {t(page.showingDeleted ? 'automation:recycleEmpty' : 'automation:scopeEmpty')}
+                </p>
+              ) : filteredTasks.length === 0 ? (
+                <p className="automations-quiet-note">
+                  {t(allPinnedToAttention ? 'automation:scopeAllInAttention' : 'automation:searchEmpty')}
+                </p>
+              ) : page.showingDeleted ? (
+                <DeletedRows tasks={filteredTasks} selectedId={selectedId} onSelect={onSelect} />
+              ) : page.scope === 'company' ? (
+                <CompanyRows
+                  tasks={filteredTasks}
+                  readings={readings}
+                  selectedId={selectedId}
+                  onSelect={onSelect}
+                  expandFolded={hasFilter}
+                />
+              ) : (
+                <>
+                  <AutomationList
+                    groups={groupsFor(page.scope)}
+                    readings={readings}
+                    selectedId={selectedId}
+                    onSelect={onSelect}
+                    expandFolded={hasFilter}
+                  />
+                  <CompanyRows
+                    tasks={filteredTasks.filter(isScriptTask)}
+                    readings={readings}
+                    selectedId={selectedId}
+                    onSelect={onSelect}
+                    expandFolded={hasFilter}
+                  />
+                </>
+              )}
+              {showLoadMore(page) && <ScopeLoadMore page={page} />}
+              {!page.isForbidden && (
+                <button
+                  type="button"
+                  className="automation-link automations-recycle-toggle"
+                  aria-pressed={page.recycleOpen}
+                  onClick={page.onToggleRecycle}
+                >
+                  {page.recycleReady
+                    ? t('automation:recycleBin', { total: page.recycleCount })
+                    : t('automation:recycleBinPending')}
+                </button>
+              )}
+            </section>
+          );
+        })}
+      </div>
     </div>
+  );
+}
+
+function formatAgentTrailing(
+  task: Automation,
+  readings: Map<string, WatchedReading>,
+  t: ReturnType<typeof useTranslation>['t'],
+  locale: string,
+  now: number,
+): string {
+  const group = automationGroup(task);
+  const row = rowTrailing(task, group);
+  if (!row) return '';
+  switch (row.kind) {
+    case 'state':
+      return t(row.labelKey);
+    case 'reading':
+      return distanceLabel(readings.get(task.automation_id)?.reading ?? null, t, locale);
+    default:
+      return relativeTime(row.at, locale, now);
+  }
+}
+
+function AttentionPinnedRows({
+  tasks,
+  readings,
+  selectedId,
+  onSelect,
+}: {
+  tasks: AutomationRead[];
+  readings: Map<string, WatchedReading>;
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+}) {
+  const { t } = useTranslation();
+  const locale = useLocale();
+  const now = useNow();
+  const homeZone = useHomeTimezone();
+  return (
+    <>
+      {tasks.map((task) => {
+        const selected = task.automation_id === selectedId;
+        if (isScriptTask(task)) {
+          const ui = scriptStatusUi(task);
+          return (
+            <button
+              key={task.automation_id}
+              type="button"
+              className="automations-list-row"
+              data-id={task.automation_id}
+              aria-current={selected ? 'true' : undefined}
+              onClick={() => onSelect(task.automation_id)}
+            >
+              <span className="automations-list-glyph">
+                <StatusGlyph ui={ui} label={t(ui.labelKey)} size={14} />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="automations-list-name">{task.name}</span>
+                <span className="automation-mono automations-list-sub">
+                  {t('automation:taskScript')} · {task.cron_expression}
+                </span>
+              </span>
+              <span className="automation-mono automations-list-trailing">{t(ui.labelKey)}</span>
+            </button>
+          );
+        }
+        const ui = automationStatusUi(task);
+        const trailingText = formatAgentTrailing(task, readings, t, locale, now) || t(ui.labelKey);
+        return (
+          <button
+            key={task.automation_id}
+            type="button"
+            className="automations-list-row"
+            data-id={task.automation_id}
+            aria-current={selected ? 'true' : undefined}
+            onClick={() => onSelect(task.automation_id)}
+          >
+            <span className="automations-list-glyph">
+              <StatusGlyph ui={ui} label={t(ui.labelKey)} size={14} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="automations-list-name">{task.name}</span>
+              <span className="automation-mono automations-list-sub">{scheduleLine(task, t, homeZone, locale)}</span>
+            </span>
+            <span className="automation-mono automations-list-trailing">{trailingText}</span>
+          </button>
+        );
+      })}
+    </>
   );
 }
 
@@ -179,102 +450,173 @@ function DeletedRows({
   );
 }
 
-function CompanyRows({
-  tasks,
-  selectedId,
+function isCompanyPausedRow(task: AutomationRead): boolean {
+  if (isScriptTask(task)) return isScriptPaused(task);
+  return automationGroup(task) === 'paused';
+}
+
+function CompanyTaskRow({
+  task,
+  readings,
+  selected,
   onSelect,
 }: {
-  tasks: AutomationRead[];
-  selectedId: string | null;
+  task: AutomationRead;
+  readings: Map<string, WatchedReading>;
+  selected: boolean;
   onSelect: (id: string) => void;
 }) {
   const { t } = useTranslation();
   const locale = useLocale();
+  const now = useNow();
   const homeZone = useHomeTimezone();
+
+  if (isScriptTask(task)) {
+    const ui = scriptStatusUi(task);
+    const statusKey = scriptStatusLabelKey(task);
+    const trailing = ui.danger || ui.live || isScriptPaused(task) ? t(ui.labelKey) : statusKey ? t(statusKey) : task.status;
+    return (
+      <button
+        type="button"
+        className="automations-list-row"
+        data-id={task.automation_id}
+        aria-current={selected ? 'true' : undefined}
+        onClick={() => onSelect(task.automation_id)}
+      >
+        <span className="automations-list-glyph">
+          <StatusGlyph ui={ui} label={t(ui.labelKey)} size={14} />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="automations-list-name">{task.name}</span>
+          <span className="automation-mono automations-list-sub">
+            {t('automation:taskScript')} · {task.cron_expression}
+          </span>
+        </span>
+        <span className="automation-mono automations-list-trailing">{trailing}</span>
+      </button>
+    );
+  }
+
+  const ui = automationStatusUi(task);
+  const trailing = formatAgentTrailing(task, readings, t, locale, now);
+  return (
+    <button
+      type="button"
+      className="automations-list-row"
+      data-id={task.automation_id}
+      aria-current={selected ? 'true' : undefined}
+      onClick={() => onSelect(task.automation_id)}
+    >
+      <span className="automations-list-glyph">
+        <StatusGlyph ui={ui} label={t(ui.labelKey)} size={14} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="automations-list-name">{task.name}</span>
+        <span className="automation-mono automations-list-sub">
+          {t('automation:taskAgent')} · {scheduleLine(task, t, homeZone, locale)}
+        </span>
+      </span>
+      {trailing && <span className="automation-mono automations-list-trailing">{trailing}</span>}
+    </button>
+  );
+}
+
+function CompanyRows({
+  tasks,
+  readings,
+  selectedId,
+  onSelect,
+  expandFolded = false,
+}: {
+  tasks: AutomationRead[];
+  readings: Map<string, WatchedReading>;
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+  expandFolded?: boolean;
+}) {
+  const { t } = useTranslation();
+  const [pausedToggle, setPausedToggle] = useState<boolean | null>(null);
   if (tasks.length === 0) return null;
+
+  const activeRows: AutomationRead[] = [];
+  const pausedRows: AutomationRead[] = [];
+  for (const task of tasks) {
+    if (isCompanyPausedRow(task)) pausedRows.push(task);
+    else activeRows.push(task);
+  }
+
+  const foldable = pausedRows.length > 0 && activeRows.length > 0;
+  const pausedOpen = pausedToggle ?? (pausedRows.length <= FOLD_COMPANY_PAUSED_OVER || !foldable);
+  const showPaused = expandFolded || pausedOpen || !foldable;
+
   return (
     <>
-      {tasks.map((task) => {
-        const selected = task.automation_id === selectedId;
-        if (isScriptTask(task)) {
-          const statusKey = scriptStatusLabelKey(task);
-          return (
+      {activeRows.map((task) => (
+        <CompanyTaskRow
+          key={task.automation_id}
+          task={task}
+          readings={readings}
+          selected={task.automation_id === selectedId}
+          onSelect={onSelect}
+        />
+      ))}
+      {pausedRows.length > 0 && (
+        <div className="automations-list-group" data-group="paused">
+          {foldable ? (
             <button
-              key={task.automation_id}
               type="button"
-              className="automations-list-row"
-              data-id={task.automation_id}
-              aria-current={selected ? 'true' : undefined}
-              onClick={() => onSelect(task.automation_id)}
+              className="automations-kicker automations-list-heading automations-list-fold"
+              aria-expanded={showPaused}
+              onClick={() => setPausedToggle(!pausedOpen)}
             >
-              <span className="min-w-0 flex-1">
-                <span className="automations-list-name">{task.name}</span>
-                <span className="automation-mono automations-list-sub">
-                  {t('automation:taskScript')} · {task.cron_expression}
-                </span>
-              </span>
-              <span className="automation-mono automations-list-trailing">{statusKey ? t(statusKey) : task.status}</span>
+              <ChevronRight className={cn('h-3 w-3 transition-transform', showPaused && 'rotate-90')} />
+              {t(GROUP_LABEL_KEY.paused)}
+              <span className="automations-list-count">{pausedRows.length}</span>
             </button>
-          );
-        }
-        return (
-          <button
-            key={task.automation_id}
-            type="button"
-            className="automations-list-row"
-            data-id={task.automation_id}
-            aria-current={selected ? 'true' : undefined}
-            onClick={() => onSelect(task.automation_id)}
-          >
-            <span className="min-w-0 flex-1">
-              <span className="automations-list-name">{task.name}</span>
-              <span className="automation-mono automations-list-sub">
-                {t('automation:taskAgent')} · {scheduleLine(task, t, homeZone, locale)}
-              </span>
-            </span>
-          </button>
-        );
-      })}
+          ) : (
+            <h2 className="automations-kicker automations-list-heading">
+              {t(GROUP_LABEL_KEY.paused)}
+              <span className="automations-list-count">{pausedRows.length}</span>
+            </h2>
+          )}
+          {showPaused &&
+            pausedRows.map((task) => (
+              <CompanyTaskRow
+                key={task.automation_id}
+                task={task}
+                readings={readings}
+                selected={task.automation_id === selectedId}
+                onSelect={onSelect}
+              />
+            ))}
+        </div>
+      )}
     </>
   );
 }
 
-function showFullPager(page: ScopePage): boolean {
-  return !page.isForbidden && !page.isLoading && !page.isError && page.total > MANAGE_PAGE_SIZE;
+function showLoadMore(page: ScopePage): boolean {
+  return !page.isForbidden && !page.isLoading && !page.isError && page.hasMore;
 }
 
-/** Previous stays available when a later page is loading or failed and its total is not known yet. */
-function showReturnPager(page: ScopePage): boolean {
-  return !page.isForbidden && page.offset > 0 && (page.isLoading || page.isError);
-}
-
-function ScopePager({ page, showCount }: { page: ScopePage; showCount: boolean }) {
+function ScopeLoadMore({ page }: { page: ScopePage }) {
   const { t } = useTranslation();
-  const pages = Math.max(1, Math.ceil(page.total / MANAGE_PAGE_SIZE));
-  const current = Math.floor(page.offset / MANAGE_PAGE_SIZE) + 1;
   const group = t(page.titleKey);
+  const labelText = page.isLoadingMore
+    ? t('automation:loadingMore')
+    : page.isLoadMoreError
+      ? t('automation:loadMoreFailed')
+      : t('automation:loadMoreRemaining', { count: page.remaining });
   return (
     <div className="automations-scope-pager">
       <button
         type="button"
-        className="automation-link"
-        disabled={page.offset <= 0}
-        aria-label={`${t('automation:prevPage')} ${group}`}
-        onClick={() => page.onOffset(Math.max(0, page.offset - MANAGE_PAGE_SIZE))}
+        className="automation-link automations-load-more"
+        disabled={page.isLoadingMore}
+        aria-label={`${labelText} ${group}`}
+        onClick={page.onLoadMore}
       >
-        {t('automation:prevPage')}
-      </button>
-      {showCount && (
-        <span className="automation-mono automations-scope-page">{t('automation:pageOf', { page: current, pages })}</span>
-      )}
-      <button
-        type="button"
-        className="automation-link"
-        disabled={!showCount || page.offset + MANAGE_PAGE_SIZE >= page.total}
-        aria-label={`${t('automation:nextPage')} ${group}`}
-        onClick={() => page.onOffset(page.offset + MANAGE_PAGE_SIZE)}
-      >
-        {t('automation:nextPage')}
+        {labelText}
       </button>
     </div>
   );

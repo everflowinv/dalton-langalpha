@@ -241,6 +241,57 @@ async def list_automations_for_scope_db(
             return [dict(r) for r in rows], total
 
 
+async def list_scope_attention_candidates_db(
+    *,
+    scope: AutomationScope,
+    caller_user_id: str,
+    computer_id: str | None = None,
+    conn: Any = None,
+) -> list[dict[str, Any]]:
+    """Read non-deleted, non-paused rows for a user scope so attention filtering works across pages."""
+    from src.server.database.automation import (
+        AUTOMATION_COLUMNS,
+        _last_execution_computer_params,
+        _last_execution_join,
+    )
+
+    where_parts: list[str] = [
+        "automations.deleted_at IS NULL",
+        "automations.status <> 'paused'",
+        "automations.user_id = %s",
+        "automations.scope = %s",
+    ]
+    params: list[Any] = [caller_user_id, scope]
+    if computer_id is not None:
+        where_parts.append(
+            "automations.workspace_id <> %s::uuid AND EXISTS (SELECT 1 FROM workspaces w"
+            " WHERE w.workspace_id = automations.workspace_id"
+            " AND w.computer_id = %s::uuid)"
+        )
+        params.extend([get_home_workspace_id(caller_user_id), computer_id])
+
+    where_clause = " AND ".join(where_parts)
+    reach_params: tuple[Any, ...] = (
+        _last_execution_computer_params(caller_user_id, computer_id)
+        if computer_id is not None
+        else ()
+    )
+    async with get_db_connection(conn) as db_conn:
+        async with db_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                SELECT {AUTOMATION_COLUMNS}, le.last_execution
+                FROM automations
+                {_last_execution_join("automations", computer_id=computer_id)}
+                WHERE {where_clause}
+                ORDER BY automations.created_at DESC, automations.automation_id DESC
+                """,
+                (*reach_params, *params),
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+
 async def get_automation_history_row(
     automation_id: str,
     *,

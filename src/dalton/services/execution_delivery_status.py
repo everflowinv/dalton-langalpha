@@ -1150,3 +1150,54 @@ def format_execution_delivery_note(
         return "任务已完成，系统正在重试投递" if lang == "zh" else "finished · retrying delivery"
 
     return None
+
+
+async def try_dismiss_delivery_failed_execution(
+    *,
+    automation_id: str,
+    execution_id: str,
+) -> bool:
+    """Allow dismissing a completed agent execution whose message delivery failed."""
+    if not is_dalton_enabled():
+        return False
+    async with get_db_connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT
+                    automation_execution_id,
+                    automation_id,
+                    status,
+                    completed_at,
+                    delivery_result
+                FROM automation_executions
+                WHERE automation_execution_id = %s AND automation_id = %s
+                  AND status = 'completed'
+                """,
+                (execution_id, automation_id),
+            )
+            row = await cur.fetchone()
+    if not row:
+        return False
+    probe = dict(row)
+    await enrich_executions_with_delivery_summary([probe])
+    summary = probe.get("delivery_summary")
+    d_status = (
+        summary.get("status")
+        if isinstance(summary, Mapping)
+        else getattr(summary, "status", None)
+    )
+    if d_status not in ("failed", "partial_failed"):
+        return False
+    async with get_db_connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE automation_executions
+                SET dismissed_at = COALESCE(dismissed_at, NOW())
+                WHERE automation_execution_id = %s AND automation_id = %s
+                  AND status = 'completed'
+                """,
+                (execution_id, automation_id),
+            )
+            return cur.rowcount > 0

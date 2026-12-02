@@ -1,8 +1,21 @@
 // DALTON-HOOK(company-automations): scope and engine decide which actions a task offers.
+import { AlertCircle, AlertTriangle, Clock, Pause } from 'lucide-react';
 import { apiErrorStatus } from '@/api/errors';
 import type { Automation, AutomationRead, ScriptAutomationRead } from '@/types/automation';
+import {
+  automationCensus,
+  isAutomationRunning,
+  isAutomationWaiting,
+  needsAttention,
+  type AutomationCensus,
+  type StatusUi,
+} from './status';
 
 export type ManageTask = Automation | AutomationRead;
+
+const DANGER_COLOR = 'var(--color-icon-danger)';
+const ACCENT_COLOR = 'var(--color-accent-primary)';
+const MUTED_COLOR = 'var(--color-text-tertiary)';
 
 export function isForbiddenError(error: unknown): boolean {
   return apiErrorStatus(error) === 403;
@@ -44,6 +57,103 @@ export function scriptStatusLabelKey(task: ScriptAutomationRead): string | null 
   if (task.status === 'disabled' || task.enabled === false) return 'automation:stateDisabled';
   if (task.status === 'active' || task.enabled) return 'automation:statusActive';
   return null;
+}
+
+export function isScriptRunning(task: ScriptAutomationRead): boolean {
+  const status = task.last_execution?.status;
+  return status === 'running' || status === 'pending';
+}
+
+export function isScriptWaiting(task: ScriptAutomationRead): boolean {
+  return task.last_execution?.status === 'waiting';
+}
+
+export function isScriptPaused(task: ScriptAutomationRead): boolean {
+  return task.paused_by_user || task.status === 'paused';
+}
+
+function isScriptRunFailed(task: ScriptAutomationRead): boolean {
+  const status = task.last_execution?.status;
+  return status === 'failed' || status === 'timed_out' || status === 'timeout';
+}
+
+function isScriptDeliveryFailed(task: ScriptAutomationRead): boolean {
+  const dStatus = task.last_execution?.delivery_summary?.status;
+  return dStatus === 'failed' || dStatus === 'partial_failed';
+}
+
+export function scriptNeedsAttention(task: ScriptAutomationRead): boolean {
+  if (isScriptPaused(task) || isScriptRunning(task)) return false;
+  if (task.status === 'disabled' || task.enabled === false) return true;
+  if (isScriptRunFailed(task)) return true;
+  if (isScriptDeliveryFailed(task)) return true;
+  return false;
+}
+
+/** Status glyph and label for a company data script row. */
+export function scriptStatusUi(task: ScriptAutomationRead): StatusUi {
+  if (isScriptWaiting(task)) {
+    return { labelKey: 'automation:stateWaiting', Icon: Clock, color: ACCENT_COLOR };
+  }
+  if (isScriptRunning(task)) {
+    return { labelKey: 'automation:stateRunning', Icon: null, live: true, color: ACCENT_COLOR };
+  }
+  if (isScriptPaused(task)) {
+    return { labelKey: 'automation:statePaused', Icon: Pause, color: MUTED_COLOR };
+  }
+  if (task.status === 'disabled' || task.enabled === false) {
+    return { labelKey: 'automation:stateDisabled', Icon: AlertCircle, color: DANGER_COLOR, danger: true };
+  }
+  if (isScriptRunFailed(task)) {
+    return { labelKey: 'automation:stateLastRunFailed', Icon: AlertCircle, color: DANGER_COLOR, danger: true };
+  }
+  if (isScriptDeliveryFailed(task)) {
+    return { labelKey: 'automation:deliveryStatusFailed', Icon: AlertTriangle, color: DANGER_COLOR, danger: true };
+  }
+  return { labelKey: 'automation:statusActive', Icon: null, color: MUTED_COLOR };
+}
+
+export function taskNeedsAttention(task: ManageTask): boolean {
+  return isScriptTask(task) ? scriptNeedsAttention(task) : needsAttention(task);
+}
+
+/** Running or waiting tasks shown when the "运行中" filter pill is active. */
+export function taskIsLive(task: ManageTask): boolean {
+  if (isScriptTask(task)) return isScriptRunning(task) || isScriptWaiting(task);
+  return isAutomationRunning(task) || isAutomationWaiting(task);
+}
+
+/** Instant client-side search across task name, ticker symbol, description, and script id. */
+export function taskMatchesSearch(task: ManageTask, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  if (task.name.toLowerCase().includes(q)) return true;
+  if (task.automation_id.toLowerCase().includes(q)) return true;
+  if (!isScriptTask(task)) {
+    const symbol = task.trigger_config?.symbol;
+    if (symbol && symbol.toLowerCase().includes(q)) return true;
+    if (task.description && task.description.toLowerCase().includes(q)) return true;
+  }
+  return false;
+}
+
+/** Unified census across agent and script tasks, aligned with left-rail groups. */
+export function manageTaskCensus(tasks: readonly ManageTask[]): AutomationCensus {
+  const agents: Automation[] = [];
+  const scripts: ScriptAutomationRead[] = [];
+  for (const task of tasks) {
+    if (isScriptTask(task)) scripts.push(task);
+    else agents.push(task);
+  }
+  const census = automationCensus(agents);
+  for (const script of scripts) {
+    if (isScriptRunning(script)) census.running += 1;
+    if (scriptNeedsAttention(script)) census.attention += 1;
+    else if (isScriptPaused(script)) census.paused += 1;
+    else if (script.status === 'disabled' || script.enabled === false) census.off += 1;
+    else census.scheduled += 1;
+  }
+  return census;
 }
 
 /** Translation key for a known run status. Unknown words are shown unchanged. */

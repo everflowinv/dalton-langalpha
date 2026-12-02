@@ -145,6 +145,7 @@
   "groupAttention": "需要处理",
   "groupScheduled": "已排期",
   "groupWatching": "监控中",
+  "groupPaused": "已暂停",
   "groupFinished": "已结束",
   "stateRunning": "运行中",
   "stateWaiting": "等待中",
@@ -154,6 +155,8 @@
   "stateUsageLimit": "已达用量上限",
   "stateClaudePlan": "Claude 套餐已达限额",
   "statePlanLimit": "套餐已达限额",
+  "stateDeliveryUnconfirmed": "外发待确认",
+  "deliveryUnconfirmedReason": "外发接收对象待确认，请在编辑页核对。",
   "statePaused": "已暂停",
   "stateFinished": "已结束",
   "stateWatching": "监控中",
@@ -393,5 +396,14 @@
   "reportDeliveryTextInheritedNote": "沿用报告卡片目标",
   "reportDeliveryTextDisabled": "不发送纯文本",
   "reportDeliveryConfirmCreate": "确认并创建",
-  "reportDeliveryConfirmSave": "确认并保存"
+  "reportDeliveryConfirmSave": "确认并保存",
+  "searchPlaceholder": "搜索名称或代码…",
+  "clearSearch": "清空搜索",
+  "filterRunning": "运行中",
+  "loadMoreRemaining_one": "加载更多（剩余 {{count}} 个）",
+  "loadMoreRemaining_other": "加载更多（剩余 {{count}} 个）",
+  "loadingMore": "正在加载…",
+  "loadMoreFailed": "加载失败，点击重试",
+  "searchEmpty": "当前筛选下暂无匹配任务",
+  "scopeAllInAttention": "该组任务已置顶至「需要处理」"
 }

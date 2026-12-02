@@ -790,6 +790,57 @@ async def require_company_scope_read_access(principal: Principal) -> None:
         raise HTTPException(status_code=403, detail="Forbidden")
 
 
+def agent_needs_attention(item: Any) -> bool:
+    """Mirror frontend ``needsAttention`` for cross-page ``status=attention`` reads."""
+    if getattr(item, "status", None) == "paused":
+        return False
+    last = getattr(item, "last_execution", None)
+    last_status = getattr(last, "status", None) if last is not None else None
+    is_running = getattr(item, "status", None) == "executing" or last_status in ("running", "pending")
+    if is_running:
+        return False
+    dismissed = bool(getattr(last, "dismissed_at", None)) if last is not None else False
+    if not dismissed:
+        if getattr(item, "status", None) == "disabled":
+            return True
+        if last is not None:
+            if last_status in ("failed", "timeout"):
+                return True
+            if last_status == "completed":
+                summary = getattr(last, "delivery_summary", None)
+                d_status = (
+                    summary.get("status")
+                    if isinstance(summary, Mapping)
+                    else getattr(summary, "status", None)
+                )
+                if d_status in ("failed", "partial_failed"):
+                    return True
+    report_warn = str(getattr(item, "report_delivery_warning", None) or "").strip()
+    route_warn = str(getattr(item, "route_warning", None) or "").strip()
+    return bool(report_warn or route_warn)
+
+
+def populate_report_delivery_warnings(items: Sequence[Any]) -> None:
+    """Attach pure-Python missing ``report_profile`` warnings to agent items when Dalton is enabled."""
+    from src.dalton.settings import is_dalton_enabled
+
+    if not is_dalton_enabled():
+        return
+    from src.dalton.services.report_delivery import build_missing_report_profile_warning
+
+    for item in items:
+        if getattr(item, "engine_kind", "agent") != "agent":
+            continue
+        if getattr(item, "report_delivery_warning", None):
+            continue
+        warning = build_missing_report_profile_warning(
+            getattr(item, "instruction", None),
+            getattr(item, "metadata", None),
+        )
+        if warning:
+            item.report_delivery_warning = warning
+
+
 async def list_automations_for_scope(
     principal: Principal,
     *,
@@ -801,6 +852,9 @@ async def list_automations_for_scope(
 ):
     """Read-only scoped automation listing enforcing company/computer boundaries."""
     from src.dalton.notify.dispatch import populate_automation_notify_state
+    from src.dalton.services.execution_delivery_status import (
+        enrich_automations_with_delivery_summary,
+    )
     from src.server.models.automation import AutomationResponse, AutomationsListResponse
 
     if scope not in AUTOMATION_SCOPES:
@@ -818,6 +872,22 @@ async def list_automations_for_scope(
             include_deleted=include_deleted,
         )
 
+    if status == "attention" and not include_deleted:
+        rows = await company_auto_db.list_scope_attention_candidates_db(
+            scope=scope,
+            caller_user_id=principal.user_id,
+            computer_id=principal.computer_id,
+        )
+        items = [AutomationResponse.model_validate(r) for r in rows]
+        await populate_automation_notify_state(principal.user_id, items)
+        await enrich_automations_with_delivery_summary(items)
+        populate_report_delivery_warnings(items)
+        filtered = [item for item in items if agent_needs_attention(item)]
+        return AutomationsListResponse(
+            automations=filtered[offset : offset + limit],
+            total=len(filtered),
+        )
+
     rows, total = await company_auto_db.list_automations_for_scope_db(
         scope=scope,
         caller_user_id=principal.user_id,
@@ -829,11 +899,9 @@ async def list_automations_for_scope(
     )
     items = [AutomationResponse.model_validate(r) for r in rows]
     await populate_automation_notify_state(principal.user_id, items)
-    from src.dalton.services.execution_delivery_status import (
-        enrich_automations_with_delivery_summary,
-    )
-
     await enrich_automations_with_delivery_summary(items)
+    if not include_deleted:
+        populate_report_delivery_warnings(items)
     return AutomationsListResponse(automations=items, total=total)
 
 

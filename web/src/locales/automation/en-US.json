@@ -145,6 +145,7 @@
   "groupAttention": "Needs attention",
   "groupScheduled": "Scheduled",
   "groupWatching": "Watching",
+  "groupPaused": "Paused",
   "groupFinished": "Finished",
   "stateRunning": "Running",
   "stateWaiting": "Waiting",
@@ -154,6 +155,8 @@
   "stateUsageLimit": "Usage limit reached",
   "stateClaudePlan": "Claude plan limit reached",
   "statePlanLimit": "Plan limit reached",
+  "stateDeliveryUnconfirmed": "Delivery needs confirmation",
+  "deliveryUnconfirmedReason": "Outbound delivery targets need confirmation. Review in Edit.",
   "statePaused": "Paused",
   "stateFinished": "Finished",
   "stateWatching": "Watching",
@@ -396,5 +399,14 @@
   "reportDeliveryTextInheritedNote": "inherits report card targets",
   "reportDeliveryTextDisabled": "Do not send plain text",
   "reportDeliveryConfirmCreate": "Confirm & create",
-  "reportDeliveryConfirmSave": "Confirm & save"
+  "reportDeliveryConfirmSave": "Confirm & save",
+  "searchPlaceholder": "Search name or ticker…",
+  "clearSearch": "Clear search",
+  "filterRunning": "Running",
+  "loadMoreRemaining_one": "Load more ({{count}} remaining)",
+  "loadMoreRemaining_other": "Load more ({{count}} remaining)",
+  "loadingMore": "Loading…",
+  "loadMoreFailed": "Could not load more. Click to retry.",
+  "searchEmpty": "No matching automations",
+  "scopeAllInAttention": "All tasks here are pinned under Needs attention"
 }
