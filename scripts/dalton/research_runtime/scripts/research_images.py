@@ -315,11 +315,12 @@ def enqueue(source,doc_key,kind,payload,metadata,root=None):
     return {'job':key,'status':'queued'}
 
 
-def drain(source=None,seconds=120,max_images=48,proxy_ctx=None,legacy_gmail_only=False):
+def drain(source=None,seconds=120,max_images=48,proxy_ctx=None,legacy_gmail_only=False,max_jobs=None):
     """Called by existing ingestion CLIs; worker has Pillow/PyMuPDF in wiki venv."""
     import subprocess
     args=['bash',str(CODE_ROOT/'scripts/research_images.sh'),'process','--seconds',str(seconds),'--max-images',str(max_images)]
     if source:args+=['--source',source]
+    if max_jobs is not None:args+=['--max-jobs',str(int(max_jobs))]
     if legacy_gmail_only:args.append('--legacy-gmail-only')
     stdin_text=None
     if not legacy_gmail_only and isinstance(proxy_ctx,dict) and proxy_ctx.get('uds_socket_path') and proxy_ctx.get('session_secret'):
@@ -336,7 +337,7 @@ def drain(source=None,seconds=120,max_images=48,proxy_ctx=None,legacy_gmail_only
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest='command',required=True)
-    p=sub.add_parser('process');p.add_argument('--source',choices=allowed_sources());p.add_argument('--seconds',type=int,default=120);p.add_argument('--max-images',type=int,default=48);p.add_argument('--retry',action='store_true');p.add_argument('--proxy-stdin',action='store_true');p.add_argument('--legacy-gmail-only',action='store_true')
+    p=sub.add_parser('process');p.add_argument('--source',choices=allowed_sources());p.add_argument('--seconds',type=int,default=120);p.add_argument('--max-images',type=int,default=48);p.add_argument('--max-jobs',type=int,default=None);p.add_argument('--retry',action='store_true');p.add_argument('--proxy-stdin',action='store_true');p.add_argument('--legacy-gmail-only',action='store_true')
     for name in ('read','describe'):
         p=sub.add_parser(name);p.add_argument('--document',required=True)
     sub.add_parser('status')
@@ -358,6 +359,7 @@ def main():
                 a.retry,
                 proxy_ctx=proxy_ctx,
                 legacy_gmail_only=bool(getattr(a,'legacy_gmail_only',False)),
+                max_jobs=getattr(a,'max_jobs',None),
             )
         elif a.command=='read':result=store.read(a.document)
         elif a.command=='describe':result=store.describe(a.document)
