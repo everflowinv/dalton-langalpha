@@ -109,6 +109,30 @@ exit 0
     backup_log = tmp_path / "pg-backup.log"
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     backup_log.write_text(f"{now_str} ok  16G /backups/recent.dump\n")
+    basebackup_log = tmp_path / "pg-basebackup.log"
+    basebackup_dir = tmp_path / "pg-base"
+    incr_script = tmp_path / "pg_incremental_backup.sh"
+    full_id = "full-20261202-drain-root"
+    full_bdir = basebackup_dir / full_id
+    incr_id = "incr-20261202-drain-deploy"
+    incr_bdir = basebackup_dir / incr_id
+    incr_meta_dir = basebackup_dir / "meta"
+    incr_script.write_text(
+        f"""#!/bin/bash
+set -euo pipefail
+echo "pg_incremental_backup:$*" >> "{events_trace}"
+mkdir -p "{full_bdir}" "{incr_bdir}" "{incr_meta_dir}"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"{full_id}"}}\\n' > "{full_bdir}/backup_manifest"
+_fsha="$(shasum -a 256 "{full_bdir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"{full_id}","kind":"full","tag":"weekly","chain_full_id":"{full_id}","parent_id":null,"verified":true,"manifest_sha256":"%s"}}\\n' "$_fsha" > "{incr_meta_dir}/{full_id}.json"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"{incr_id}"}}\\n' > "{incr_bdir}/backup_manifest"
+_msha="$(shasum -a 256 "{incr_bdir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"{incr_id}","kind":"incremental","tag":"deploy","chain_full_id":"{full_id}","parent_id":"{full_id}","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta_dir}/{incr_id}.json"
+echo "$(date '+%F %T') ok  32.0M {incr_bdir} id={incr_id} kind=incremental tag=deploy verified=true"
+""",
+        encoding="utf-8",
+    )
+    incr_script.chmod(0o755)
 
     wait_idle = tmp_path / "wait_idle.sh"
     wait_idle.write_text(
@@ -342,6 +366,8 @@ exit 0
         "v2": v2,
         "fake_bin": fake_bin,
         "backup_log": backup_log,
+        "basebackup_log": basebackup_log,
+        "incr_script": incr_script,
         "wait_idle": wait_idle,
         "events_trace": events_trace,
     }
@@ -368,6 +394,9 @@ run_deploy_main --local-build {args}
         "HOME": str(tmp_path),
         "DALTON_REPO_ROOT": str(ctx["repo"]),
         "DALTON_PG_BACKUP_LOG": str(ctx["backup_log"]),
+        "DALTON_PG_BASEBACKUP_LOG": str(ctx["basebackup_log"]),
+        "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "pg-basebackup-detail.log"),
+        "DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(ctx["incr_script"]),
         "DALTON_DEPLOY_BACKUP_POLL_S": "0",
         "DALTON_ALEMBIC_QUERY_RETRY_DELAY_S": "0",
         "DALTON_DRAIN_DEADLINE_MIN": "15",
@@ -415,7 +444,7 @@ def test_deploy_drain_mode_proceeds_immediately_when_idle_after_backup_and_build
 
     events = Path(ctx["events_trace"]).read_text().splitlines()
     assert "wait_backend_idle" not in events
-    idx_backup = next(i for i, e in enumerate(events) if e.startswith("launchctl:kickstart"))
+    idx_backup = next(i for i, e in enumerate(events) if e.startswith("pg_incremental_backup:"))
     idx_fe = events.index("frontend_build")
     idx_drain_start = next(i for i, e in enumerate(events) if e.startswith("drain:start:"))
     idx_drain_status = next(i for i, e in enumerate(events) if e.startswith("drain:status:"))

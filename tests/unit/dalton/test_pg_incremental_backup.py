@@ -2674,7 +2674,18 @@ def test_pg_basebackup_launchd_plist_template_valid_and_staggered(tmp_path: Path
     )
     old_sched = old_parsed["StartCalendarInterval"]
     assert (sched["Hour"], sched["Minute"]) != (old_sched["Hour"], old_sched["Minute"])
-    assert (sched["Hour"], sched["Minute"]) == (4, 30)
+    assert sched == {"Hour": 12, "Minute": 45}
+    assert old_sched == {"Weekday": 0, "Hour": 13, "Minute": 0}
+
+    data_backup_plist = plistlib.loads(
+        (REPO_ROOT / "scripts/dalton/ops/launchd/com.dalton.data-backup.plist.template").read_bytes()
+    )
+    assert data_backup_plist["StartCalendarInterval"] == {"Weekday": 0, "Hour": 14, "Minute": 0}
+
+    db_offsite_plist = plistlib.loads(
+        (REPO_ROOT / "scripts/dalton/ops/launchd/com.dalton.db-offsite.plist.template").read_bytes()
+    )
+    assert db_offsite_plist["StartCalendarInterval"] == {"Weekday": 0, "Hour": 14, "Minute": 30}
 
 
 def test_prod_backup_test_guard_rejects_production_library_logs_path(tmp_path: Path) -> None:

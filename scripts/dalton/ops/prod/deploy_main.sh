@@ -11,8 +11,9 @@
 # restart services, verify /health & /version.json, then clear pending image state and verify removal.
 # 首次上线本版脚本时，目标提交不应同时改动镜像构建输入。
 # Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
-# --reuse-backup-minutes N: reuse ' ok ' dump <= N min old when both migration chains match
-#             TARGET heads; otherwise take a fresh backup.
+# --reuse-backup-minutes N: reuse latest verified physical backup (incremental/full) <= N min old
+#             when both migration chains match TARGET heads; otherwise take a fresh incremental
+#             physical backup (aborting with ops alert on failure; no com.dalton.pg-backup fallback).
 # --recreate: recreate backend/crawler containers with explicit Compose files after config check.
 # --bridge:   update com.dalton.research-host (:8951: -B --self-test, pin Guidepoint owner, drain,
 #             kickstart + new-PID check, :8951/healthz matching pinned owner), com.dalton.alphaengine-mcp
@@ -84,6 +85,38 @@ _resolve_remote_build_script() {
   fi
 }
 
+_resolve_pg_incremental_backup_script() {
+  if [ -n "${DALTON_PG_INCREMENTAL_BACKUP_SCRIPT:-}" ]; then
+    printf '%s' "$DALTON_PG_INCREMENTAL_BACKUP_SCRIPT"
+  elif [ -f "${REPO_ROOT}/scripts/dalton/ops/prod/pg_incremental_backup.sh" ]; then
+    printf '%s' "${REPO_ROOT}/scripts/dalton/ops/prod/pg_incremental_backup.sh"
+  elif [ -z "${DALTON_REPO_ROOT:-}" ] && [ -f "${SCRIPT_DIR}/pg_incremental_backup.sh" ]; then
+    printf '%s' "${SCRIPT_DIR}/pg_incremental_backup.sh"
+  fi
+}
+
+_resolve_pg_incremental_lib() {
+  if [ -n "${DALTON_PG_INCREMENTAL_LIB:-}" ]; then
+    printf '%s' "$DALTON_PG_INCREMENTAL_LIB"
+  elif [ -f "${REPO_ROOT}/scripts/standalone/pg_incremental_lib.py" ]; then
+    printf '%s' "${REPO_ROOT}/scripts/standalone/pg_incremental_lib.py"
+  elif [ -f "${SCRIPT_DIR}/../../../../scripts/standalone/pg_incremental_lib.py" ]; then
+    printf '%s' "${SCRIPT_DIR}/../../../../scripts/standalone/pg_incremental_lib.py"
+  fi
+}
+
+_resolve_deploy_backup_root() {
+  if [ -n "${DEPLOY_BACKUP_PATH:-}" ]; then
+    dirname "$DEPLOY_BACKUP_PATH"
+  elif [ -n "${DALTON_PG_BASE_BACKUP_DIR:-}" ]; then
+    printf '%s\n' "$DALTON_PG_BASE_BACKUP_DIR"
+  elif [ -n "${DALTON_BACKUP_ROOT:-}" ]; then
+    printf '%s\n' "${DALTON_BACKUP_ROOT}/pg-base"
+  else
+    printf '%s\n' "${DALTON_EXTERNAL_MOUNT_ROOT:-/Volumes/EveSSD}/Dalton/backups/pg-base"
+  fi
+}
+
 usage() {
   cat <<'EOF'
 Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [--recreate] [--wait-full-idle] [--expect-migration dNNN] [--reuse-backup-minutes N]
@@ -125,8 +158,10 @@ Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [
   PRE_FF..TARGET changes integrations/dalton-channel-gateway/ or --gateway is given.
   --local-build             Build backend image (when needed), frontend/help, and gateway locally on this machine
                             instead of using the default remote builder (scripts/dalton/ops/prod/remote_build.sh).
-  --reuse-backup-minutes N  Reuse last ' ok ' dump <= N min old when DB revisions match TARGET heads, or (migrating
-                            deploy) when the dump itself was taken at the database's current migration heads.
+  --reuse-backup-minutes N  Reuse latest verified ' ok ' physical backup (incremental or full) <= N min old when DB
+                            revisions match TARGET heads. Full logical dumps are no longer used as deploy restore
+                            points. Otherwise takes a fresh incremental physical backup (aborts deploy with an ops
+                            alert on failure; does not fall back to com.dalton.pg-backup).
   --expect-migration dNNN   Verify post-deploy dalton migration starts with dNNN.
   --recreate                Recreate backend/crawler containers using explicit Compose files after config check.
   --wait-full-idle          Use legacy wait_backend_idle.sh full-idle waiting before backup and restart instead of
@@ -5863,7 +5898,31 @@ _format_deploy_record() {
   if [ -n "$extra" ]; then
     rec="${rec}, ${extra}"
   fi
+  if [ -n "${DEPLOY_BACKUP_KIND:-}" ]; then
+    rec="${rec}, backup_kind=${DEPLOY_BACKUP_KIND}"
+  fi
+  if [ -n "${DEPLOY_BACKUP_ID:-}" ]; then
+    rec="${rec}, backup_id=${DEPLOY_BACKUP_ID}"
+  fi
+  if [ -n "${DEPLOY_BACKUP_PATH:-}" ]; then
+    rec="${rec}, backup_path=${DEPLOY_BACKUP_PATH}"
+  fi
   printf '%s\n' "$rec"
+}
+
+_print_backup_restore_hint() {
+  if [ "${DEPLOY_BACKUP_KIND:-}" = "incremental" ] || [ "${DEPLOY_BACKUP_KIND:-}" = "full" ]; then
+    local kind_label="增量物理备份" backup_root=""
+    [ "${DEPLOY_BACKUP_KIND:-}" = "full" ] && kind_label="全量物理备份"
+    backup_root=$(_resolve_deploy_backup_root)
+    echo "  本次部署还原点（${kind_label}，仅含 PostgreSQL 数据库）: kind=${DEPLOY_BACKUP_KIND}, id=${DEPLOY_BACKUP_ID:-未知}, path=${DEPLOY_BACKUP_PATH:-未知}"
+    echo "  物理备份恢复/隔离核查用法（与 scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md 对齐）："
+    if [ -n "${DEPLOY_BACKUP_ID:-}" ]; then
+      echo "     bash scripts/dalton/ops/prod/pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID} --backup-dir \"${backup_root}\"   # 隔离合成并启动临时容器核查（核查完按末尾 Cleanup 命令清理；演练自动清理可加 --cleanup）"
+    else
+      echo "     （未记录部署前物理还原点 ID；请先核对备份目录 ${backup_root} 中可用的物理还原点后再执行 pg_incremental_restore.sh）"
+    fi
+  fi
 }
 
 _print_research_services_revert_manual_instructions() {
@@ -6089,6 +6148,9 @@ FIRST_ROLLOUT_ROLLBACK_PRE_FF=""
 DEFERRED_SIGNAL=""
 ROLLBACK_IN_PROGRESS=0
 DEPLOY_BACKUP_STATUS="${DEPLOY_BACKUP_STATUS:-}"
+DEPLOY_BACKUP_KIND="${DEPLOY_BACKUP_KIND:-}"
+DEPLOY_BACKUP_ID="${DEPLOY_BACKUP_ID:-}"
+DEPLOY_BACKUP_PATH="${DEPLOY_BACKUP_PATH:-}"
 DEPLOY_TARGET_HEADS="${DEPLOY_TARGET_HEADS:-}"
 DEPLOY_FF_DONE="${DEPLOY_FF_DONE:-0}"
 REMOTE_BUILD_DONE="${REMOTE_BUILD_DONE:-0}"
@@ -6186,6 +6248,7 @@ _print_manual_revert_instructions() {
     echo "AUTO-REVERT ABORTED — 原因：${reason}脚本不执行 git reset、不降级、不停服务，保持当前代码（HEAD=${cur_head}）与各服务现状。"
   fi
   _format_deploy_record "$cur_head" "gateway_revert_state=${GATEWAY_REVERT_STATE:-not_switched}, gateway_revert_health_ok=${GATEWAY_REVERT_HEALTH_OK:-0}"
+  _print_backup_restore_hint
   if [ "${RESEARCH_HOST_UNDRAIN_STATE:-none}" = "ok" ]; then
     echo "  研究宿主状态: 重启前已发起排空，已自动发送 drain=false 并确认 :${RESEARCH_HOST_PORT}/healthz 恢复接单。"
   elif [ "${RESEARCH_HOST_UNDRAIN_STATE:-none}" = "already_active" ]; then
@@ -6239,13 +6302,23 @@ _print_manual_revert_instructions() {
   echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT count(*) FROM pg_stat_activity WHERE datname='postgres' AND state <> 'idle' AND pid <> pg_backend_pid()\"   # 应为 0（原后端的迁移会话已结束）；不为 0 就等待后再查"
   echo "4. 【方案 B】核实数据库目标：生产后端使用 compose 内 postgres 服务的 postgres 库。下面输出的 DB_HOST 不是 postgres、或 DB_NAME 不是 postgres（或未显示）时，本说明的版本读取、备份与降级命令都不适用，停下来人工处理："
   echo "     docker compose config backend | grep -E 'DB_(HOST|PORT|NAME)'"
-  echo "5. 【方案 B】备份并确认完成，然后在后端已停的状态下读取实际版本："
-  echo "     launchctl kickstart gui/\$(id -u)/com.dalton.pg-backup"
-  echo "     tail -n 3 ~/Library/Logs/dalton-pg-backup.log   # 等末行出现新的 ' ok ' 记录，且其时间晚于第 3 步停写之后才继续（早于停写开始的备份不算）"
+  local backup_root=""
+  backup_root=$(_resolve_deploy_backup_root)
+  echo "5. 【方案 B】在后端已停的状态下取停写后的当前库快照（tag=pre-revert），以本次命令退出码为 0 且标准输出里的 'ok ... verified=true' 为准并记下其 id= 值（pre-revert 是停写后的当前库快照，勿与部署前还原点混淆），再读取当前实际版本："
+  echo "     bash scripts/dalton/ops/prod/pg_incremental_backup.sh --incremental --tag pre-revert   # 停写后的当前库快照（以本次标准输出 ok ... verified=true 为准并记下其 ID，退出非 0 即停止）"
   echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version_dalton\""
   echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version\""
-  if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ]; then
-    echo "   部署前版本未能读取：用部署前的备份（本次部署开始时生成的那份 dump）核实两条链的版本后再决定降级目标；不要仅凭 git 文件推断。"
+  if [ -n "${DEPLOY_BACKUP_ID:-}" ]; then
+    echo "   如需在隔离容器内核查或恢复到部署前状态，请使用部署前的 ${DEPLOY_BACKUP_ID}（用于恢复到部署前；pre-revert 是停写后的当前库快照；详见 scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md）："
+    echo "     bash scripts/dalton/ops/prod/pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID} --backup-dir \"${backup_root}\""
+    if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ]; then
+      echo "   部署前版本未能读取：用部署前的备份 ${DEPLOY_BACKUP_ID}（上方 pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID} --backup-dir \"${backup_root}\" 启临时容器）核实两条链的版本后再决定降级目标；不要仅凭 git 文件推断。"
+    fi
+  else
+    echo "   注意：本次部署未记录部署前物理还原点 ID（无可用的部署前物理恢复命令）；如需处理停写后的当前库快照，请按 scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md 使用上方 pre-revert 标准输出记录的 ID。"
+    if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ]; then
+      echo "   部署前版本未能读取且未记录部署前物理还原点 ID：请先在备份目录 ${backup_root} 中人工核实部署前的备份并启临时容器确认两条链版本后再决定降级目标；不要仅凭 git 文件推断。"
+    fi
   fi
   echo "6. 【方案 B】仅对读数高于部署前版本且决定回退迁移的链执行降级（在维护容器里用当前新代码的迁移文件；后端已停，不用 docker exec）。"
   echo "   降级会执行沿途每个迁移的 downgrade()，可能删除新版本已写入的表或列：先逐个阅读这些 downgrade()，需要保留的数据先导出，再执行："
@@ -6774,323 +6847,330 @@ revert_deploy() {
       _print_research_services_revert_manual_instructions "$cur_head" "${failed_steps[*]}" "$research_host_restart_skipped" "$bridge_restart_skipped" "$research_host_undrain_failed"
     else
       _format_deploy_record "$cur_head"
+      _print_backup_restore_hint
     fi
     return 1
   fi
 }
 
-# Last backup-log line if it is an ' ok ' dump/backup-set at most $2 minutes old (relative to $3,
-# epoch seconds); prints nothing and returns 1 otherwise.
-# Accepts both legacy ("YYYY-mm-dd HH:MM:SS ok  <size> <path>") and consistent backup-set
-# ("YYYY-mm-dd HH:MM:SS ok  <size> <path> set=<id>") formats.
 # Print "dalton=<rev> upstream=<rev>" read from the alembic version tables inside a pg_dump
 # custom-format file (streamed into the postgres container, which has pg_restore; the small
 # alembic tables sort early, so this reads only the start of the file).
 _dump_migration_heads() {
   local dump="$1" out="" dalton="" upstream=""
   [ -f "$dump" ] || return 1
-  out=$(docker exec -i dalton-langalpha-postgres-1 sh -c 'pg_restore -a -t alembic_version_dalton -f - 2>/dev/null' < "$dump" | awk '/^COPY public\.alembic_version_dalton /{f=1;next} f&&/^\\\./{exit} f{print $1}' | head -1) || return 1
+  out=$(docker exec -i dalton-langalpha-postgres-1 sh -c 'pg_restore -a -t alembic_version_dalton -f - 2>/dev/null' < "$dump" | awk '/^COPY public\.alembic_version_dalton /{f=1;next} f&&/^\\\./{f=0;next} f&&!done{print $1;done=1}') || return 1
   dalton="$out"
-  out=$(docker exec -i dalton-langalpha-postgres-1 sh -c 'pg_restore -a -t alembic_version -f - 2>/dev/null' < "$dump" | awk '/^COPY public\.alembic_version /{f=1;next} f&&/^\\\./{exit} f{print $1}' | head -1) || return 1
+  out=$(docker exec -i dalton-langalpha-postgres-1 sh -c 'pg_restore -a -t alembic_version -f - 2>/dev/null' < "$dump" | awk '/^COPY public\.alembic_version /{f=1;next} f&&/^\\\./{f=0;next} f&&!done{print $1;done=1}') || return 1
   upstream="$out"
   [ -n "$dalton" ] && [ -n "$upstream" ] || return 1
   printf 'dalton=%s upstream=%s\n' "$dalton" "$upstream"
 }
 
+_backup_line_epoch() {
+  local line="$1" d="" t="" ts=""
+  read -r d t _ <<<"$line"
+  ts="${d} ${t}"
+  date -j -f '%Y-%m-%d %H:%M:%S' "$ts" +%s 2>/dev/null || date -d "$ts" +%s 2>/dev/null
+}
+
+# Latest ' ok ' backup-log line (ignoring trailing blank, stderr, progress, or fail lines)
+# at most $2 minutes old relative to $3 (epoch seconds); prints nothing and returns 1 otherwise.
+# Accepts legacy ("YYYY-mm-dd HH:MM:SS ok  <size> <path>"), consistent backup-set
+# ("... set=<id>"), and incremental physical backup ("... id=<id> kind=... verified=true").
 recent_ok_backup() {
-  local log="$1" max_min="$2" now="$3" line ts epoch
-  line=$(tail -1 "$log" 2>/dev/null) || return 1
-  case "$line" in *" ok "*) ;; *) return 1;; esac
-  ts="${line:0:19}"
-  epoch=$(date -j -f '%Y-%m-%d %H:%M:%S' "$ts" +%s 2>/dev/null || date -d "$ts" +%s 2>/dev/null) || return 1
+  local log="$1" max_min="$2" now="$3" line epoch
+  [ -f "$log" ] && [ -r "$log" ] || return 1
+  line=$(awk '
+    {
+      sub(/\r$/, "")
+      sub(/^[[:space:]]+/, "")
+      if ($0 ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+[0-9]{2}:[0-9]{2}:[0-9]{2}[[:space:]]+ok([[:space:]]|$)/) {
+        last = $0
+      }
+    }
+    END { if (last != "") print last }
+  ' "$log" 2>/dev/null) || return 1
+  [ -n "$line" ] || return 1
+  epoch=$(_backup_line_epoch "$line") || return 1
   [ -n "$epoch" ] && [ "$epoch" -le "$now" ] && [ $(( now - epoch )) -le $(( max_min * 60 )) ] || return 1
   printf '%s\n' "$line"
 }
 
-# True when a dalton-pg-backup.log line represents a completed backup result (ok or failure),
-# ignoring intermediate progress lines prefixed with "[backup]".
-_is_terminal_pg_backup_line() {
-  local line="$1"
-  [ -n "$line" ] || return 1
-  case "$line" in
-    "[backup]"*) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
-# True when launchd reports com.dalton.pg-backup is actively running (has an active PID / state = running).
-# Pipes launchctl print directly into awk so full output is never stored in a shell variable.
-_pg_backup_job_running() {
-  local running=""
-  running=$( { launchctl print "gui/$(id -u)/com.dalton.pg-backup" 2>/dev/null || true; } | awk '/^[[:space:]]*(state = running|pid = [0-9]+)/ { print "1"; exit }' )
-  [ "$running" = "1" ]
-}
-
-# Find the terminal dalton-pg-backup.log line matching a waited-on backup ID (set=<id>).
-# When wait_id is non-empty, ONLY a terminal line with exact token "set=<wait_id>" matches
-# (never falls back to lines without set= or with another set=). When wait_id is empty,
-# falls back to the latest terminal line strictly after $3.
-_find_completed_backup_for_wait() {
-  local log_file="$1" wait_id="$2" before_line="$3"
-  [ -f "$log_file" ] || return 1
-  local found=""
-  if [ -n "$wait_id" ]; then
-    found=$(awk -v target="set=${wait_id}" '
-      !/^\[backup\]/ {
-        for (i = 1; i <= NF; i++) {
-          if ($i == target) {
-            last = $0
-            break
-          }
-        }
-      }
-      END { if (last != "") print last }
-    ' "$log_file" 2>/dev/null || true)
-    if [ -n "$found" ] && [ "$found" != "$before_line" ] && _is_terminal_pg_backup_line "$found"; then
-      printf '%s\n' "$found"
-      return 0
-    fi
-    return 1
-  fi
-  local candidate=""
-  if [ -n "$before_line" ]; then
-    local last_before_ln=""
-    last_before_ln=$(grep -n -F -x -- "$before_line" "$log_file" 2>/dev/null | tail -1 | cut -d: -f1 || true)
-    if [ -n "$last_before_ln" ]; then
-      candidate=$(tail -n "+$((last_before_ln + 1))" "$log_file" 2>/dev/null | grep -v '^\[backup\]' | tail -1 || true)
-    else
-      candidate=$(grep -v '^\[backup\]' "$log_file" 2>/dev/null | tail -1 || true)
-    fi
-  else
-    candidate=$(grep -v '^\[backup\]' "$log_file" 2>/dev/null | tail -1 || true)
-  fi
-  [ -n "$candidate" ] || return 1
-  if [ "$candidate" = "$before_line" ]; then
-    return 1
-  fi
-  if ! _is_terminal_pg_backup_line "$candidate"; then
-    return 1
-  fi
-  printf '%s\n' "$candidate"
-  return 0
-}
-
-# Verify that a completed consistent backup-set log line ("... ok <size> <dump_path> set=<id>")
-# has its backup-set metadata AND every referenced artifact (PG dump, object manifest + pool
-# objects, and ASR archive when recorded) intact on disk with matching SHA-256 digests.
-# Legacy mock lines without "set=<id>" pass unless DALTON_DEPLOY_VERIFY_LEGACY_DUMP_FILE=1.
-_verify_completed_backup_artifact() {
-  local line="$1"
-  [ -n "$line" ] || return 1
-  local set_id="" dump_path=""
-  case "$line" in
-    *" set="*)
-      set_id="${line##* set=}"
-      set_id="${set_id%%[[:space:]]*}"
-      ;;
-  esac
-  # Log format: YYYY-mm-dd HH:MM:SS ok <size> <dump_path> [set=<id>]
-  dump_path="$(printf '%s\n' "$line" | awk '{print $5}')"
-  if [ -n "$set_id" ]; then
-    if [ -z "$dump_path" ] || [ ! -f "$dump_path" ] || [ ! -s "$dump_path" ]; then
-      echo "backup: verified dump file missing or empty for set=${set_id} (path=${dump_path:-<empty>})" >&2
-      return 1
-    fi
-    local parent_dir="" backups_root="" set_json="" py=""
-    parent_dir="$(dirname "$dump_path")"
-    backups_root="$(dirname "$parent_dir")"
-    set_json="${backups_root}/sets/backup-set-${set_id}.json"
-    if [ ! -f "$set_json" ] || [ ! -s "$set_json" ]; then
-      echo "backup: backup-set metadata missing or empty for set=${set_id} (${set_json})" >&2
-      return 1
-    fi
-    py=$(_resolve_deploy_python) || return 1
-    "$py" - "$set_id" "$dump_path" "$set_json" "$backups_root" <<'PY'
-import hashlib
-import json
-import os
+# Print all ' ok ' backup-log lines within $2 minutes of $3 (epoch seconds), ordered newest first.
+_recent_ok_backups_newest_first() {
+  local log="$1" max_min="$2" now="$3" py=""
+  [ -f "$log" ] && [ -r "$log" ] || return 1
+  py=$(_resolve_deploy_python) || return 1
+  "$py" - "$log" "$max_min" "$now" <<'PY'
+import datetime as dt
 import re
+import sys
+
+log_path, max_min_raw, now_raw = sys.argv[1:4]
+max_min = int(max_min_raw)
+now = int(now_raw)
+pat = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+ok(?:\s|$)")
+cands = []
+with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+    for idx, raw in enumerate(fh):
+        line = raw.rstrip("\r\n").lstrip()
+        m = pat.match(line)
+        if not m:
+            continue
+        try:
+            epoch = int(dt.datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S").timestamp())
+        except ValueError:
+            continue
+        if epoch <= now and (now - epoch) <= max_min * 60:
+            cands.append((epoch, idx, line))
+if not cands:
+    sys.exit(1)
+cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+for _epoch, _idx, line in cands:
+    print(line)
+PY
+}
+
+_record_backup_from_line() {
+  local line="$1" kind_hint="${2:-incremental}" tok="" parsed_id="" parsed_kind="" parsed_path=""
+  parsed_path=$(awk '{print $5}' <<<"$line")
+  for tok in $line; do
+    case "$tok" in
+      id=*) [ -z "$parsed_id" ] && parsed_id="${tok#id=}" ;;
+      set=*) [ -z "$parsed_id" ] && parsed_id="${tok#set=}" ;;
+      kind=*) parsed_kind="${tok#kind=}" ;;
+    esac
+  done
+  DEPLOY_BACKUP_KIND="${parsed_kind:-$kind_hint}"
+  DEPLOY_BACKUP_ID="$parsed_id"
+  DEPLOY_BACKUP_PATH="$parsed_path"
+}
+
+# Verify an incremental/full physical backup summary line emitted by pg_incremental_backup.sh:
+#   "YYYY-mm-dd HH:MM:SS ok  <size> <backup_path> id=<id> kind=<full|incremental> tag=<tag> verified=true"
+# Reuses pg_incremental_lib.validate_backup_chain so full root, intermediate incrementals,
+# meta/<id>.json, and every manifest_sha256 in the chain are validated.
+_verify_incremental_backup_artifact() {
+  local line="$1" tok="" backup_id="" backup_kind="" backup_path="" verified="" base_dir="" meta_dir="" meta_file="" py="" incr_lib=""
+  [ -n "$line" ] || return 1
+  backup_path=$(awk '{print $5}' <<<"$line")
+  for tok in $line; do
+    case "$tok" in
+      id=*) backup_id="${tok#id=}" ;;
+      kind=*) backup_kind="${tok#kind=}" ;;
+      verified=*) verified="${tok#verified=}" ;;
+    esac
+  done
+  if [ "$verified" != "true" ]; then
+    echo "backup: physical backup summary not marked verified=true" >&2
+    return 1
+  fi
+  if [ "$backup_kind" != "incremental" ] && [ "$backup_kind" != "full" ]; then
+    echo "backup: physical backup summary missing valid kind (expected full or incremental)" >&2
+    return 1
+  fi
+  if [ -z "$backup_id" ] || [ -z "$backup_path" ]; then
+    echo "backup: physical backup summary missing id or path" >&2
+    return 1
+  fi
+  if [ ! -d "$backup_path" ] || [ -L "$backup_path" ] || [ ! -s "${backup_path}/backup_manifest" ] || [ -L "${backup_path}/backup_manifest" ]; then
+    echo "backup: physical backup directory or backup_manifest missing (${backup_path})" >&2
+    return 1
+  fi
+  base_dir="$(dirname "$backup_path")"
+  meta_dir="${base_dir}/meta"
+  meta_file="${meta_dir}/${backup_id}.json"
+  if [ ! -d "$meta_dir" ] || [ -L "$meta_dir" ]; then
+    echo "backup: physical backup metadata directory missing (${meta_dir})" >&2
+    return 1
+  fi
+  if [ ! -f "$meta_file" ] || [ -L "$meta_file" ] || [ ! -s "$meta_file" ]; then
+    echo "backup: physical backup metadata missing (${meta_file})" >&2
+    return 1
+  fi
+  incr_lib=$(_resolve_pg_incremental_lib)
+  if [ -z "$incr_lib" ] || [ ! -f "$incr_lib" ]; then
+    echo "backup: pg_incremental_lib.py not found for chain verification" >&2
+    return 1
+  fi
+  py=$(_resolve_deploy_python) || return 1
+  "$py" - "$backup_id" "$backup_kind" "$backup_path" "$meta_file" "$incr_lib" <<'PY'
+import importlib.util
+import json
 import sys
 from pathlib import Path
 
-set_id, log_dump_path, set_json_path, backups_root = sys.argv[1:5]
-hex64_re = re.compile(r"^[0-9a-f]{64}$")
+backup_id, backup_kind, backup_path_raw, meta_file_raw, incr_lib_raw = sys.argv[1:6]
+backup_path = Path(backup_path_raw)
+base_dir = backup_path.parent
+meta_path = Path(meta_file_raw)
 
-def fail(msg: str) -> None:
-    print(f"backup: {msg}", file=sys.stderr)
+if backup_path.name != backup_id:
+    print(
+        f"backup: physical backup directory name mismatch ({backup_path.name} != {backup_id})",
+        file=sys.stderr,
+    )
     sys.exit(1)
 
-def sha256_and_size(path: Path) -> tuple[str, int]:
-    h = hashlib.sha256()
-    total = 0
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            h.update(chunk)
-    return h.hexdigest(), total
+spec = importlib.util.spec_from_file_location("_deploy_pg_incremental_lib", incr_lib_raw)
+if spec is None or spec.loader is None:
+    print(f"backup: failed to load pg_incremental_lib from {incr_lib_raw}", file=sys.stderr)
+    sys.exit(1)
+lib = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = lib
+spec.loader.exec_module(lib)
 
 try:
-    meta = json.loads(Path(set_json_path).read_text(encoding="utf-8"))
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
 except Exception as exc:
-    fail(f"failed reading backup-set metadata {set_json_path}: {exc}")
-
+    print(f"backup: failed reading physical backup metadata {meta_path}: {exc}", file=sys.stderr)
+    sys.exit(1)
 if not isinstance(meta, dict):
-    fail(f"invalid backup-set metadata structure in {set_json_path}")
-if str(meta.get("backup_set_id") or "").strip() != set_id:
-    fail(
-        f"backup-set id mismatch in {set_json_path}: "
-        f"got={meta.get('backup_set_id')!r}, expected={set_id!r}"
+    print(f"backup: invalid physical backup metadata structure in {meta_path}", file=sys.stderr)
+    sys.exit(1)
+if str(meta.get("backup_id") or "").strip() != backup_id:
+    print(f"backup: physical backup_id mismatch in {meta_path}", file=sys.stderr)
+    sys.exit(1)
+meta_kind = str(meta.get("kind") or "").strip().lower()
+if meta_kind != backup_kind:
+    print(f"backup: physical backup kind mismatch in {meta_path} ({meta_kind} != {backup_kind})", file=sys.stderr)
+    sys.exit(1)
+if meta.get("verified") is not True:
+    print(f"backup: physical backup {backup_id} is not marked verified=true in metadata", file=sys.stderr)
+    sys.exit(1)
+expected_sha = str(meta.get("manifest_sha256") or "").strip().lower()
+if not expected_sha:
+    print(f"backup: physical backup {backup_id} missing manifest_sha256 in {meta_path}", file=sys.stderr)
+    sys.exit(1)
+actual_sha = lib.compute_file_sha256(backup_path / "backup_manifest")
+if actual_sha != expected_sha:
+    print(
+        f"backup: physical backup {backup_id} manifest SHA-256 mismatch "
+        f"(actual={actual_sha}, expected={expected_sha})",
+        file=sys.stderr,
     )
-if meta.get("reconcile_ok") is not True:
-    fail(f"backup-set {set_id} is not marked reconcile_ok=true")
+    sys.exit(1)
 
-# 1. Verify PostgreSQL dump exists, matches log path, size, and SHA-256.
-meta_dump_raw = str(meta.get("dump_path") or "").strip()
-meta_dump_sha = str(meta.get("dump_sha256") or "").strip().lower()
-if not meta_dump_raw:
-    fail(f"backup-set {set_id} metadata missing dump_path")
-if not hex64_re.fullmatch(meta_dump_sha):
-    fail(f"backup-set {set_id} metadata missing valid dump_sha256")
-meta_dump = Path(meta_dump_raw)
-if not meta_dump.is_file() or meta_dump.is_symlink():
-    fail(f"backup-set {set_id} dump file missing: {meta_dump}")
-if os.path.realpath(str(meta_dump)) != os.path.realpath(log_dump_path):
-    fail(
-        f"backup-set {set_id} dump_path mismatch: "
-        f"metadata={meta_dump}, log={log_dump_path}"
-    )
-actual_dump_sha, actual_dump_size = sha256_and_size(meta_dump)
-if actual_dump_size <= 0:
-    fail(f"backup-set {set_id} dump file is empty: {meta_dump}")
-if meta.get("dump_size_bytes") is not None and actual_dump_size != int(meta["dump_size_bytes"]):
-    fail(
-        f"backup-set {set_id} dump size mismatch: "
-        f"actual={actual_dump_size}, expected={meta['dump_size_bytes']}"
-    )
-if actual_dump_sha != meta_dump_sha:
-    fail(
-        f"backup-set {set_id} dump SHA-256 mismatch: "
-        f"actual={actual_dump_sha}, expected={meta_dump_sha}"
-    )
-
-# 2. Verify object manifest exists, optional manifest_sha256 matches, and every
-#    referenced mirror-pool object exists with matching size and archived_sha256.
-manifest_raw = str(meta.get("manifest_path") or "").strip()
-if not manifest_raw:
-    fail(f"backup-set {set_id} metadata missing manifest_path")
-manifest_path = Path(manifest_raw)
-if not manifest_path.is_file() or manifest_path.is_symlink():
-    fail(f"backup-set {set_id} object manifest missing: {manifest_path}")
-meta_manifest_sha = str(meta.get("manifest_sha256") or "").strip().lower()
-if meta_manifest_sha:
-    if not hex64_re.fullmatch(meta_manifest_sha):
-        fail(f"backup-set {set_id} metadata has invalid manifest_sha256")
-    actual_manifest_sha, _ = sha256_and_size(manifest_path)
-    if actual_manifest_sha != meta_manifest_sha:
-        fail(
-            f"backup-set {set_id} object manifest SHA-256 mismatch: "
-            f"actual={actual_manifest_sha}, expected={meta_manifest_sha}"
-        )
 try:
-    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    target = lib.BackupRecord.from_dict(meta)
+    records = lib.load_backup_records(base_dir)
+    lib.validate_backup_chain(records, target, base_dir=base_dir)
 except Exception as exc:
-    fail(f"backup-set {set_id} failed reading object manifest {manifest_path}: {exc}")
-if not isinstance(manifest_data, dict) or not isinstance(manifest_data.get("objects"), list):
-    fail(f"backup-set {set_id} object manifest {manifest_path} missing valid 'objects' list")
-objects = manifest_data["objects"]
-if meta.get("object_count") is not None and len(objects) != int(meta["object_count"]):
-    fail(
-        f"backup-set {set_id} object_count mismatch: "
-        f"manifest={len(objects)}, metadata={meta['object_count']}"
-    )
-pool_dir = Path(backups_root) / "minio-mirror" / "objects"
-verified_pool: dict[str, int] = {}
-seen_pairs: set[tuple[str, str]] = set()
-for obj in objects:
-    if not isinstance(obj, dict):
-        fail(f"backup-set {set_id} manifest contains non-object entry")
-    bkt = str(obj.get("bucket") or "")
-    key = str(obj.get("key") or "").lstrip("/")
-    if not bkt or not key:
-        fail(f"backup-set {set_id} manifest entry missing bucket/key")
-    pair = (bkt, key)
-    if pair in seen_pairs:
-        fail(f"backup-set {set_id} manifest contains duplicate object {bkt}/{key}")
-    seen_pairs.add(pair)
-    sha = str(obj.get("archived_sha256") or "").strip().lower()
-    if not hex64_re.fullmatch(sha):
-        fail(f"backup-set {set_id} manifest entry {bkt}/{key} missing valid archived_sha256")
-    raw_sz = obj.get("size")
-    if raw_sz is None or int(raw_sz) < 0:
-        fail(f"backup-set {set_id} manifest entry {bkt}/{key} missing valid size")
-    exp_sz = int(raw_sz)
-    if sha in verified_pool:
-        if verified_pool[sha] != exp_sz:
-            fail(f"backup-set {set_id} mirror object size mismatch for {bkt}/{key}")
-        continue
-    obj_path = pool_dir / sha[:2] / sha
-    if not obj_path.is_file() or obj_path.is_symlink():
-        fail(f"backup-set {set_id} mirror object missing for {bkt}/{key}: {obj_path}")
-    got_sha, got_sz = sha256_and_size(obj_path)
-    if got_sha != sha:
-        fail(
-            f"backup-set {set_id} mirror object SHA-256 mismatch for {bkt}/{key}: "
-            f"actual={got_sha}, expected={sha}"
-        )
-    if got_sz != exp_sz:
-        fail(
-            f"backup-set {set_id} mirror object size mismatch for {bkt}/{key}: "
-            f"actual={got_sz}, expected={exp_sz}"
-        )
-    verified_pool[sha] = got_sz
-
-# 3. Verify ASR jobs archive when recorded in metadata.
-asr_raw = str(meta.get("asr_archive_path") or "").strip()
-asr_sha = str(meta.get("asr_archive_sha256") or "").strip().lower()
-asr_size = meta.get("asr_archive_size_bytes")
-if asr_raw or asr_sha or asr_size is not None:
-    if not asr_raw:
-        fail(f"backup-set {set_id} metadata has ASR digest/size but missing asr_archive_path")
-    if not hex64_re.fullmatch(asr_sha):
-        fail(f"backup-set {set_id} metadata missing valid asr_archive_sha256")
-    asr_path = Path(asr_raw)
-    if not asr_path.is_file() or asr_path.is_symlink():
-        fail(f"backup-set {set_id} ASR archive missing: {asr_path}")
-    actual_asr_sha, actual_asr_size = sha256_and_size(asr_path)
-    if asr_size is not None and actual_asr_size != int(asr_size):
-        fail(
-            f"backup-set {set_id} ASR archive size mismatch: "
-            f"actual={actual_asr_size}, expected={asr_size}"
-        )
-    if actual_asr_sha != asr_sha:
-        fail(
-            f"backup-set {set_id} ASR archive SHA-256 mismatch: "
-            f"actual={actual_asr_sha}, expected={asr_sha}"
-        )
+    print(f"backup: physical backup {backup_id} chain verification failed: {exc}", file=sys.stderr)
+    sys.exit(1)
 PY
-    return $?
-  elif [ "${DALTON_DEPLOY_VERIFY_LEGACY_DUMP_FILE:-0}" = "1" ]; then
-    if [ -z "$dump_path" ] || [ ! -s "$dump_path" ]; then
-      echo "backup: dump file missing or empty (path=${dump_path:-<empty>})" >&2
-      return 1
-    fi
-  fi
-  return 0
+  return $?
 }
 
-_write_deploy_backup_wait_state() {
-  local state_file="$1" wait_id="$2" wait_head="$3" wait_target="$4" wait_before="$5"
-  mkdir -p "$(dirname "$state_file")" 2>/dev/null || true
-  local tmp_file="${state_file}.tmp.$$"
-  {
-    printf 'WAIT_BACKUP_ID=%s\n' "$wait_id"
-    printf 'WAIT_PRE_FF=%s\n' "$wait_head"
-    printf 'WAIT_TARGET=%s\n' "$wait_target"
-    printf 'WAIT_BEFORE_LINE=%s\n' "$wait_before"
-  } > "$tmp_file" && mv -f "$tmp_file" "$state_file"
+# Send a best-effort ops alert through the local channel gateway's /internal/ops-alerts
+# (same loopback transport and code="backup_failed" used by watchdog.sh / _common.sh).
+_emit_deploy_backup_failed_alert() {
+  local _xtrace_was_on=0
+  case "$-" in
+    *x*) _xtrace_was_on=1; set +x ;;
+  esac
+  local reason="${1:-unknown}" token="" alert_url="" payload="" py="" http_code="000"
+  token="${INTERNAL_SERVICE_TOKEN:-}"
+  if [ -z "$token" ]; then
+    token=$(_read_gateway_service_token 2>/dev/null || true)
+  fi
+  if [ -z "$token" ]; then
+    echo "WARN: backup ops-alert skipped (INTERNAL_SERVICE_TOKEN unavailable in env or ${GATEWAY_ENV_FILE})" >&2
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  fi
+  if [ -n "${DALTON_OPS_ALERTS_URL:-}" ]; then
+    alert_url="${DALTON_OPS_ALERTS_URL}"
+  elif [ -n "${DALTON_CHANNEL_GATEWAY_URL:-}" ]; then
+    alert_url="${DALTON_CHANNEL_GATEWAY_URL%/}/internal/ops-alerts"
+  else
+    alert_url="http://127.0.0.1:${GATEWAY_PORT:-8962}/internal/ops-alerts"
+  fi
+  py=$(_resolve_deploy_python 2>/dev/null || true)
+  if [ -n "$py" ]; then
+    payload=$("$py" - "$reason" <<'PY'
+import json
+import re
+import sys
+
+raw = f"deploy_main: incremental backup failed - {sys.argv[1]}"
+cleaned = re.sub(r"[\r\n\t]+", " ", raw)
+cleaned = re.sub(r"[\x00-\x1f\x7f]", "", cleaned).strip()[:300]
+print(json.dumps({"code": "backup_failed", "detail": cleaned}, ensure_ascii=False))
+PY
+    ) || payload=""
+  fi
+  if [ -z "$payload" ]; then
+    payload='{"code":"backup_failed","detail":"deploy_main: incremental backup failed"}'
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    http_code=$(curl -q -sS --max-time 5 --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
+      -H "Content-Type: application/json" \
+      -H @- \
+      -d "$payload" \
+      "$alert_url" <<<"X-Service-Token: ${token}" 2>/dev/null || echo 000)
+  fi
+  token=""
+  if [ "$http_code" = "200" ]; then
+    echo "backup: ops-alert sent (code=backup_failed, http=${http_code})" >&2
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 0
+  fi
+  echo "WARN: backup ops-alert failed (code=backup_failed, http=${http_code}, url=${alert_url})" >&2
+  [ "$_xtrace_was_on" = "1" ] && set -x
+  return 1
+}
+
+_run_predeploy_incremental_backup() {
+  local basebackup_log="${1:-}" incr_script="" out_file="" rc=0 summary_line="" last_line="" err_line="" verify_err=""
+  incr_script=$(_resolve_pg_incremental_backup_script)
+  if [ -z "$incr_script" ] || [ ! -f "$incr_script" ]; then
+    err_line="incremental physical backup script not found (${incr_script:-unset})"
+    echo "ERROR: backup: ${err_line}; aborting deploy (production untouched)" >&2
+    _emit_deploy_backup_failed_alert "$err_line" || true
+    return 1
+  fi
+  echo "backup: taking incremental physical backup (${incr_script} --incremental --tag deploy)"
+  if ! out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-deploy-incr-backup.XXXXXX"); then
+    err_line="failed to create temp output file for incremental physical backup"
+    echo "ERROR: backup: ${err_line}; aborting deploy (production untouched)" >&2
+    _emit_deploy_backup_failed_alert "$err_line" || true
+    return 1
+  fi
+  bash "$incr_script" --incremental --tag deploy >"$out_file" 2>&1 || rc=$?
+  summary_line=$(awk '
+    {
+      sub(/\r$/, "")
+      sub(/^[[:space:]]+/, "")
+      if ($0 ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+[0-9]{2}:[0-9]{2}:[0-9]{2}[[:space:]]+ok([[:space:]]|$)/) {
+        last = $0
+      }
+    }
+    END { if (last != "") print last }
+  ' "$out_file" 2>/dev/null || true)
+  last_line=$(awk 'NF { line = $0 } END { print line }' "$out_file" 2>/dev/null || true)
+  rm -f "$out_file" 2>/dev/null || true
+  if [ "$rc" -ne 0 ] || [ -z "$summary_line" ]; then
+    err_line="${last_line:-rc=${rc}}"
+    echo "ERROR: backup: incremental physical backup failed (${err_line}); aborting deploy (production untouched)" >&2
+    _emit_deploy_backup_failed_alert "${err_line}" || true
+    return 1
+  fi
+  if ! verify_err=$(_verify_incremental_backup_artifact "$summary_line" 2>&1); then
+    err_line=$(printf '%s\n' "$verify_err" | tr '\n' ' ' | sed -e 's/[[:space:]]*$//')
+    echo "ERROR: backup: incremental physical backup verification failed (${err_line:-unknown}); aborting deploy (production untouched)" >&2
+    _emit_deploy_backup_failed_alert "verification failed: ${err_line:-unknown}" || true
+    return 1
+  fi
+  DEPLOY_BACKUP_STATUS="fresh"
+  _record_backup_from_line "$summary_line" "incremental"
+  if [ -n "$basebackup_log" ] && { [ -z "${PYTEST_CURRENT_TEST:-}" ] || [ -n "${DALTON_PG_BASEBACKUP_LOG:-}" ]; }; then
+    mkdir -p "$(dirname "$basebackup_log")" 2>/dev/null || true
+    printf '%s\n' "$summary_line" >> "$basebackup_log" 2>/dev/null || true
+  fi
+  echo "backup: $summary_line"
+  return 0
 }
 
 # Prefer repo .venv/bin/python; fall back to python3 on PATH when absent.
@@ -7987,6 +8067,15 @@ _write_deploy_reexec_state() {
     printf 'PRE_FF_UPSTREAM_REV=%s\n' "${PRE_FF_UPSTREAM_REV:-}"
     printf 'DEPLOY_TARGET_HEADS=%s\n' "${DEPLOY_TARGET_HEADS:-}"
     printf 'DEPLOY_BACKUP_STATUS=%s\n' "${DEPLOY_BACKUP_STATUS:-}"
+    if [ -n "${DEPLOY_BACKUP_KIND:-}" ]; then
+      printf 'DEPLOY_BACKUP_KIND=%s\n' "${DEPLOY_BACKUP_KIND}"
+    fi
+    if [ -n "${DEPLOY_BACKUP_ID:-}" ]; then
+      printf 'DEPLOY_BACKUP_ID=%s\n' "${DEPLOY_BACKUP_ID}"
+    fi
+    if [ -n "${DEPLOY_BACKUP_PATH:-}" ]; then
+      printf 'DEPLOY_BACKUP_PATH=%s\n' "${DEPLOY_BACKUP_PATH}"
+    fi
     printf 'HAD_PREEXISTING_GATEWAY_PENDING=%s\n' "${HAD_PREEXISTING_GATEWAY_PENDING:-0}"
     printf 'PREV_DEPLOYED_GATEWAY_TREE=%s\n' "${PREV_DEPLOYED_GATEWAY_TREE:-}"
     printf 'TARGET_GATEWAY_TREE=%s\n' "${TARGET_GATEWAY_TREE:-}"
@@ -8029,6 +8118,9 @@ _load_deploy_reexec_state() {
       PRE_FF_UPSTREAM_REV) PRE_FF_UPSTREAM_REV="$val" ;;
       DEPLOY_TARGET_HEADS) DEPLOY_TARGET_HEADS="$val" ;;
       DEPLOY_BACKUP_STATUS) DEPLOY_BACKUP_STATUS="$val" ;;
+      DEPLOY_BACKUP_KIND) DEPLOY_BACKUP_KIND="$val" ;;
+      DEPLOY_BACKUP_ID) DEPLOY_BACKUP_ID="$val" ;;
+      DEPLOY_BACKUP_PATH) DEPLOY_BACKUP_PATH="$val" ;;
       HAD_PREEXISTING_GATEWAY_PENDING) HAD_PREEXISTING_GATEWAY_PENDING="$val" ;;
       PREV_DEPLOYED_GATEWAY_TREE) PREV_DEPLOYED_GATEWAY_TREE="$val" ;;
       TARGET_GATEWAY_TREE) TARGET_GATEWAY_TREE="$val" ;;
@@ -8818,9 +8910,14 @@ run_deploy_main() {
   trap '_on_deploy_interrupt_signal INT' INT
   trap '_on_deploy_interrupt_signal TERM' TERM
 
+  local BASEBACKUP_LOG="${DALTON_PG_BASEBACKUP_LOG:-$HOME/Library/Logs/dalton-pg-basebackup.log}"
   if [ -n "${DALTON_DEPLOY_REEXECED:-}" ] && [ -n "${DALTON_DEPLOY_STATE_FILE:-}" ]; then
     _verify_inherited_deploy_lock || exit 1
     _check_connectors_cutover_guard || { release_deploy_lock || true; exit 1; }
+    DEPLOY_BACKUP_STATUS=""
+    DEPLOY_BACKUP_KIND=""
+    DEPLOY_BACKUP_ID=""
+    DEPLOY_BACKUP_PATH=""
     _load_deploy_reexec_state "$DALTON_DEPLOY_STATE_FILE" || exit 1
     if [ "$DALTON_DEPLOY_REEXECED" != "$TARGET" ]; then
       echo "ERROR: DALTON_DEPLOY_REEXECED (${DALTON_DEPLOY_REEXECED}) does not match state TARGET (${TARGET})" >&2
@@ -8867,6 +8964,14 @@ run_deploy_main() {
     GATEWAY_SWITCH_RESTORE_FAILED=0
     ACTUAL_RESTORED_GATEWAY_TREE=""
     echo "$(date '+%T') resumed re-executed deploy script for ${TARGET} (protocol=${DEPLOY_RESUME_PROTOCOL}, PRE_FF=${PRE_FF}, backup=${DEPLOY_BACKUP_STATUS:-done})"
+    if [ -z "${DEPLOY_BACKUP_ID:-}" ]; then
+      echo "$(date '+%T') backup: resumed deploy state has no physical backup id (first-time switch from legacy script); taking pre-deploy incremental physical backup before restart/migrations"
+      if ! _run_predeploy_incremental_backup "$BASEBACKUP_LOG" || [ -z "${DEPLOY_BACKUP_ID:-}" ]; then
+        echo "ERROR: backup: no physical restore point ID obtained on resumed deploy; aborting before restart/migrations (production untouched)" >&2
+        release_deploy_lock || true
+        exit 1
+      fi
+    fi
   else
     _acquire_deploy_lock || exit 1
     if ! _check_connectors_cutover_guard; then
@@ -8902,6 +9007,9 @@ run_deploy_main() {
     cleanup_old_container_logs
     TARGET=""
     DEPLOY_BACKUP_STATUS=""
+    DEPLOY_BACKUP_KIND=""
+    DEPLOY_BACKUP_ID=""
+    DEPLOY_BACKUP_PATH=""
     DEPLOY_TARGET_HEADS=""
     DEPLOY_FF_DONE=0
     if [ "$WAIT_FULL_IDLE" = "1" ]; then
@@ -8938,207 +9046,39 @@ run_deploy_main() {
     check_clean_migration_dirs || { release_deploy_lock || true; exit 1; }
     target_heads=$(target_migration_heads "$TARGET") || { echo "ERROR: failed to resolve unique migration heads for target ${TARGET}, abort" >&2; release_deploy_lock || true; exit 1; }
     echo "target migration heads: ${target_heads}"
-    LOG="${DALTON_PG_BACKUP_LOG:-$HOME/Library/Logs/dalton-pg-backup.log}"; before=$(tail -1 "$LOG" 2>/dev/null)
-    local cur_head_for_backup=""
-    cur_head_for_backup=$(git rev-parse HEAD 2>/dev/null || true)
-    local backup_wait_state_file="${DALTON_DEPLOY_BACKUP_WAIT_STATE_FILE:-$HOME/Library/Logs/.dalton-deploy-backup-wait.state}"
-    local backup_next_id_file="${DALTON_PG_BACKUP_NEXT_ID_FILE:-$HOME/Library/Logs/.dalton-pg-backup.next-set-id}"
-    local backup_active_id_file="${DALTON_PG_BACKUP_ACTIVE_ID_FILE:-$HOME/Library/Logs/.dalton-pg-backup.active-set-id}"
-    local tracked_wait_id="" tracked_wait_head="" tracked_wait_target="" tracked_wait_before=""
-    local resumed_completed_backup="" resuming_active_wait=0
-    if [ -f "$backup_wait_state_file" ] && [ ! -L "$backup_wait_state_file" ]; then
-      while IFS= read -r _wline; do
-        case "$_wline" in
-          WAIT_BACKUP_ID=*) tracked_wait_id="${_wline#WAIT_BACKUP_ID=}" ;;
-          WAIT_PRE_FF=*) tracked_wait_head="${_wline#WAIT_PRE_FF=}" ;;
-          WAIT_TARGET=*) tracked_wait_target="${_wline#WAIT_TARGET=}" ;;
-          WAIT_BEFORE_LINE=*) tracked_wait_before="${_wline#WAIT_BEFORE_LINE=}" ;;
-        esac
-      done < "$backup_wait_state_file"
-      if [ -n "$tracked_wait_head" ] && [ "$tracked_wait_head" = "$cur_head_for_backup" ]; then
-        local tracked_done_line=""
-        if tracked_done_line=$(_find_completed_backup_for_wait "$LOG" "$tracked_wait_id" "$tracked_wait_before"); then
-          case "$tracked_done_line" in
-            *" ok "*)
-              if _verify_completed_backup_artifact "$tracked_done_line"; then
-                resumed_completed_backup="$tracked_done_line"
-              else
-                echo "backup: tracked completed backup (id=${tracked_wait_id:-tracked}) artifact is no longer available; taking a fresh backup"
-                rm -f "$backup_wait_state_file" 2>/dev/null || true
-                tracked_wait_id=""
-                tracked_wait_before=""
-              fi
-              ;;
-            *)
-              rm -f "$backup_wait_state_file" 2>/dev/null || true
-              tracked_wait_id=""
-              tracked_wait_before=""
-              ;;
-          esac
-        elif _pg_backup_job_running; then
-          resuming_active_wait=1
-        else
-          rm -f "$backup_wait_state_file" 2>/dev/null || true
-          tracked_wait_id=""
-          tracked_wait_before=""
-        fi
-      else
-        rm -f "$backup_wait_state_file" 2>/dev/null || true
-        tracked_wait_id=""
-        tracked_wait_before=""
-      fi
-    fi
-
     reused=""
+    local reused_kind=""
     local reuse_verify_failed=0
-    local reuse_mode=""
-    if [ -z "$resumed_completed_backup" ] && [ "$resuming_active_wait" -eq 0 ] && [ -n "$REUSE_BACKUP_MIN" ]; then
-      if no_pending_migrations "$TARGET"; then
-        reuse_mode="no_migrations"
-      elif [ -n "${PRE_FF_DALTON_REV:-}" ] && [ -n "${PRE_FF_UPSTREAM_REV:-}" ]; then
-        # A migrating deploy may reuse a recent dump only when the dump itself was taken at
-        # the database's current migration heads (e.g. a retry after a deploy that reverted
-        # before migrating). The dump is then still the exact pre-migration restore point.
-        reuse_mode="dump_at_current_heads"
-      fi
-    fi
-    if [ -n "$reuse_mode" ]; then
-      reused=$(recent_ok_backup "$LOG" "$REUSE_BACKUP_MIN" "$(date +%s)") || reused=""
-      if [ -n "$reused" ] && [ "$reuse_mode" = "dump_at_current_heads" ]; then
-        local dump_heads="" reused_dump=""
-        reused_dump=$(printf '%s\n' "$reused" | awk '{for (i=1;i<=NF;i++) if ($i ~ /\.dump$/) {print $i; exit}}')
-        if [ -n "$reused_dump" ] && dump_heads=$(_dump_migration_heads "$reused_dump"); then
-          if [ "$dump_heads" != "dalton=${PRE_FF_DALTON_REV} upstream=${PRE_FF_UPSTREAM_REV}" ]; then
-            echo "backup: cannot reuse candidate backup (dump taken at ${dump_heads:-unknown heads}, database now at dalton=${PRE_FF_DALTON_REV} upstream=${PRE_FF_UPSTREAM_REV}); taking a fresh one"
-            reused=""
-          fi
-        else
-          echo "backup: cannot reuse candidate backup (migration heads inside the dump unreadable); taking a fresh one"
-          reused=""
-        fi
-      fi
-      if [ -n "$reused" ]; then
-        local reuse_verify_err=""
-        if ! reuse_verify_err=$(_verify_completed_backup_artifact "$reused" 2>&1); then
+    if [ -n "$REUSE_BACKUP_MIN" ] && no_pending_migrations "$TARGET"; then
+      local reuse_now="" cand_phys="" reuse_verify_err="" reuse_reason=""
+      reuse_now=$(date +%s)
+      while IFS= read -r cand_phys; do
+        [ -n "$cand_phys" ] || continue
+        if ! reuse_verify_err=$(_verify_incremental_backup_artifact "$cand_phys" 2>&1); then
           reuse_verify_failed=1
-          local reuse_reason=""
           reuse_reason=$(printf '%s\n' "$reuse_verify_err" | tr '\n' ' ' | sed -e 's/[[:space:]]*$//')
-          echo "backup: cannot reuse candidate backup (artifact verification failed: ${reuse_reason:-unknown}); taking a fresh one"
-          reused=""
-        fi
-      fi
-    fi
-    if [ -n "$resumed_completed_backup" ]; then
-      DEPLOY_BACKUP_STATUS="fresh"
-      rm -f "$backup_wait_state_file" 2>/dev/null || true
-      echo "backup: resuming completed deploy backup (id=${tracked_wait_id:-tracked}): $resumed_completed_backup"
-    elif [ -n "$reused" ]; then
-      DEPLOY_BACKUP_STATUS="reused"
-      if [ "$reuse_mode" = "dump_at_current_heads" ]; then
-        echo "backup: reusing (dump taken at the current migration heads, within ${REUSE_BACKUP_MIN} min): $reused"
-      else
-        echo "backup: reusing (no migrations to deploy, dump within ${REUSE_BACKUP_MIN} min): $reused"
-      fi
-    else
-      if [ -n "$REUSE_BACKUP_MIN" ] && [ "$reuse_verify_failed" -eq 0 ]; then
-        echo "backup: cannot reuse (migrations to deploy or no ok dump within ${REUSE_BACKUP_MIN} min); taking a fresh one"
-      fi
-      local backup_tag_file="${DALTON_PG_BACKUP_TAG_FILE:-$HOME/Library/Logs/.dalton-pg-backup.next-tag}"
-      # Default wait covers lock phase (2h) + mirror phase (4h) + reconcile/publish margin (1h) = 7h (25200s).
-      local _lock_wait_t="${DALTON_BACKUP_LOCK_TIMEOUT_S:-7200}"
-      local _mirror_wait_t="${DALTON_BACKUP_MIRROR_TIMEOUT_S:-14400}"
-      local _default_backup_wait_s=25200
-      if [[ "$_lock_wait_t" =~ ^[0-9]+$ ]] && [[ "$_mirror_wait_t" =~ ^[0-9]+$ ]]; then
-        _default_backup_wait_s=$(( _lock_wait_t + _mirror_wait_t + 3600 ))
-      fi
-      local backup_wait_s="${DALTON_DEPLOY_BACKUP_WAIT_S:-${_default_backup_wait_s}}"
-      local backup_poll_s="${DALTON_DEPLOY_BACKUP_POLL_S:-5}"
-      local backup_polls=1
-      if [ "$backup_poll_s" -gt 0 ] 2>/dev/null; then
-        backup_polls=$(( (backup_wait_s + backup_poll_s - 1) / backup_poll_s ))
-      fi
-      [ "$backup_polls" -lt 1 ] && backup_polls=1
-
-      local wait_backup_id=""
-      local wait_before_line="$before"
-      if [ "$resuming_active_wait" -eq 1 ]; then
-        wait_backup_id="$tracked_wait_id"
-        wait_before_line="$tracked_wait_before"
-        echo "backup: com.dalton.pg-backup is already running (resuming tracked wait id=${wait_backup_id:-unknown}); waiting without re-triggering"
-      elif _pg_backup_job_running; then
-        if [ -f "$backup_active_id_file" ] && [ ! -L "$backup_active_id_file" ]; then
-          wait_backup_id="$(tr -d '[:space:]' < "$backup_active_id_file" 2>/dev/null || true)"
-        fi
-        _write_deploy_backup_wait_state "$backup_wait_state_file" "$wait_backup_id" "$cur_head_for_backup" "$TARGET" "$wait_before_line"
-        echo "backup: com.dalton.pg-backup is already running (id=${wait_backup_id:-active}); waiting for it instead of triggering a duplicate run"
-      else
-        wait_backup_id="$(date +%Y%m%d-%H%M%S)-deploy-$$"
-        mkdir -p "$(dirname "$backup_tag_file")" "$(dirname "$backup_next_id_file")" 2>/dev/null || true
-        printf 'deploy\n' > "$backup_tag_file" 2>/dev/null || true
-        printf '%s\n' "$wait_backup_id" > "$backup_next_id_file" 2>/dev/null || true
-        _write_deploy_backup_wait_state "$backup_wait_state_file" "$wait_backup_id" "$cur_head_for_backup" "$TARGET" "$wait_before_line"
-        launchctl kickstart "gui/$(id -u)/com.dalton.pg-backup"
-      fi
-
-      local backup_done=0
-      local matched_bak_line=""
-      for i in $(seq 1 "$backup_polls"); do
-        if matched_bak_line=$(_find_completed_backup_for_wait "$LOG" "$wait_backup_id" "$wait_before_line"); then
-          backup_done=1
+          echo "backup: cannot reuse candidate physical backup (artifact verification failed: ${reuse_reason:-unknown}); checking older candidates"
+        else
+          reused="$cand_phys"
           break
         fi
-        sleep "$backup_poll_s"
-      done  # default 7h (25200s): covers 2h lock phase + 4h object mirror + 1h reconcile/publish
-      if [ "$backup_done" -eq 1 ]; then
-        after="$matched_bak_line"
-        echo "backup: $after"
-        rm -f "$backup_wait_state_file" 2>/dev/null || true
-        case "$after" in
-          *" ok "*)
-            if [ "$after" = "$wait_before_line" ]; then
-              echo "no fresh backup, abort"; release_deploy_lock || true; exit 1
-            fi
-            if ! _verify_completed_backup_artifact "$after"; then
-              echo "backup artifact unavailable, abort"; release_deploy_lock || true; exit 1
-            fi
-            ;;
-          *)
-            echo "backup failed, abort"; release_deploy_lock || true; exit 1
-            ;;
-        esac
-        DEPLOY_BACKUP_STATUS="fresh"
-      elif _pg_backup_job_running; then
-        # Refresh tracked active ID if backup.sh published one after kickstart, and KEEP state file for retry.
-        if [ -z "$wait_backup_id" ] && [ -f "$backup_active_id_file" ] && [ ! -L "$backup_active_id_file" ]; then
-          wait_backup_id="$(tr -d '[:space:]' < "$backup_active_id_file" 2>/dev/null || true)"
-          _write_deploy_backup_wait_state "$backup_wait_state_file" "$wait_backup_id" "$cur_head_for_backup" "$TARGET" "$wait_before_line"
-        fi
-        echo "backup: still running after ${backup_wait_s}s wait (id=${wait_backup_id:-active}; not failed; leaving running job intact and deferring deploy without re-triggering)"
+      done < <(_recent_ok_backups_newest_first "$BASEBACKUP_LOG" "$REUSE_BACKUP_MIN" "$reuse_now" || true)
+      if [ -z "$reused" ] && [ "$reuse_verify_failed" -eq 1 ]; then
+        echo "backup: no verified physical backup within ${REUSE_BACKUP_MIN} min passed verification; taking a fresh incremental physical backup"
+      fi
+    fi
+    if [ -n "$reused" ]; then
+      DEPLOY_BACKUP_STATUS="reused"
+      _record_backup_from_line "$reused" "incremental"
+      reused_kind="${DEPLOY_BACKUP_KIND:-incremental}"
+      echo "backup: reusing (no migrations to deploy, ${reused_kind} physical backup within ${REUSE_BACKUP_MIN} min): $reused"
+    else
+      if [ -n "$REUSE_BACKUP_MIN" ] && [ "$reuse_verify_failed" -eq 0 ]; then
+        echo "backup: cannot reuse (migrations to deploy or no verified physical backup within ${REUSE_BACKUP_MIN} min); taking a fresh incremental physical backup"
+      fi
+      if ! _run_predeploy_incremental_backup "$BASEBACKUP_LOG"; then
         release_deploy_lock || true
-        exit 75
-      else
-        rm -f "$backup_tag_file" "$backup_next_id_file" "$backup_wait_state_file" 2>/dev/null || true
-        if ! matched_bak_line=$(_find_completed_backup_for_wait "$LOG" "$wait_backup_id" "$wait_before_line"); then
-          echo "backup: no matching terminal record found for id=${wait_backup_id:-unknown} (last log line: $(tail -1 "$LOG" 2>/dev/null || true)); abort"
-          release_deploy_lock || true
-          exit 1
-        fi
-        after="$matched_bak_line"
-        echo "backup: $after"
-        case "$after" in
-          *" ok "*)
-            if [ "$after" = "$wait_before_line" ]; then
-              echo "no fresh backup, abort"; release_deploy_lock || true; exit 1
-            fi
-            if ! _verify_completed_backup_artifact "$after"; then
-              echo "backup artifact unavailable, abort"; release_deploy_lock || true; exit 1
-            fi
-            DEPLOY_BACKUP_STATUS="fresh"
-            ;;
-          *)
-            echo "backup failed, abort"; release_deploy_lock || true; exit 1
-            ;;
-        esac
+        exit 1
       fi
     fi
     # ff and staged builds only after the idle wait and backup, right before the restart, so the new
