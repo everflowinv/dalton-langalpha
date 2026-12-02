@@ -285,8 +285,8 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
 3. **价格触发推送纪律（只看最终 `verdict` 与 `payoff_assessment`，归因分类不影响）**：
    - 先确定上面第 1 点写入的最终五词 `verdict` 与 `payoff_assessment.changed`：
    - **若最终 `verdict` 为 `NO_CHANGE` 且 `payoff_assessment.changed` 不是 `true`**：**不向 PM 推送消息**，也不写推送稿、不跑语言审查（无论归因分类是 `sector_beta`、`stock_specific` 还是 `mixed`）。
-   - **若最终 `verdict` 为 `NO_CHANGE` 但 `payoff_assessment.changed=true`**：看法未变但当前价格下的盈亏比或保护条件发生变化，仍须向 PM 推送。按 `.agents/skills/dalton-conventions/SKILL.md` §8 把本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`。个人推送卡片（只用于个人卡片）遵守 §8 对照表：`## 结论` 首句用直白中文说清「发生了什么、对我们看法的影响」，写明「维持原看法」及具体原因（例如「维持原看法。股价跌破悲观情景目标价下沿。」；不新增原文没有的操作建议或仓位判断，研究里已有行动分类时按原规则转述），结论段关键数字保留 2–3 个（其余放 `## 要点`），最后回复与该推送稿逐字相同。
-   - **若最终 `verdict` 不是 `NO_CHANGE`**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`。个人推送卡片（只用于个人卡片）遵守 §8 对照表：`## 结论` 一两句话说清「发生了什么、对我们看法的影响」（不新增原文没有的操作建议或仓位判断，研究里已有行动分类时按原规则转述），结论段关键数字保留 2–3 个（其余放 `## 要点`），最后回复与该推送稿逐字相同。
+   - **若最终 `verdict` 为 `NO_CHANGE` 但 `payoff_assessment.changed=true`**：看法未变但当前价格下的盈亏比或保护条件发生变化，仍须向 PM 推送。按 `.agents/skills/dalton-conventions/SKILL.md` §8 把本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`。个人推送卡片按该节对照表写作：`## 结论` 首句用直白中文说清「发生了什么、对我们看法的影响」，写明「维持原看法」及具体原因（例如「维持原看法。股价跌破悲观情景目标价下沿。」；不新增原文没有的操作建议或仓位判断，研究里已有行动分类时按原规则转述），结论段关键数字保留 2–3 个（其余放 `## 要点`），最后回复与该推送稿逐字相同。
+   - **若最终 `verdict` 不是 `NO_CHANGE`**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`。个人推送卡片按该节对照表写作：`## 结论` 一两句话说清「发生了什么、对我们看法的影响」（不新增原文没有的操作建议或仓位判断，研究里已有行动分类时按原规则转述），结论段关键数字保留 2–3 个（其余放 `## 要点`），最后回复与该推送稿逐字相同。
 
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
 
