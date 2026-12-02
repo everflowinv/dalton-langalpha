@@ -63,6 +63,8 @@ class ExtraPluginDaltonSpec:
     mcp_servers: tuple[str, ...] = ()
     research_connector: ExtraResearchConnectorSpec | None = None
     data_map: ExtraDataMapSpec | None = None
+    image_source: bool = False
+    image_source_id: str = ""
     server_name_conflict: bool = False
 
 
@@ -338,6 +340,11 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
                 srv,
             )
 
+    top_image_source = bool(dalton_ext.get("image_source", False))
+    image_source_id = str(
+        dalton_ext.get("image_source_id") or (rc_spec.route_id if rc_spec is not None else "")
+    ).strip().lower()
+
     return ExtraPluginDaltonSpec(
         plugin_name=plugin_name,
         dir_name=plugin_dir.name,
@@ -349,6 +356,8 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
         mcp_servers=tuple(mcp_names),
         research_connector=rc_spec,
         data_map=dm_spec,
+        image_source=top_image_source,
+        image_source_id=image_source_id,
     )
 
 
