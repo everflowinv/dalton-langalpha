@@ -128,6 +128,7 @@ export interface SendFileOptions {
   path: string;
   filename: string;
   content: Buffer;
+  filePath?: string;
   mimeType: string;
   threadScopeKey?: string | null;
   deliveryKey?: string | null;
@@ -200,6 +201,8 @@ export interface SendCardResult {
 
 export interface DownloadedAttachment {
   content: Buffer;
+  stream?: ReadableStream<Uint8Array>;
+  sizeBytes?: number;
   filename: string;
   mimeType: string;
 }

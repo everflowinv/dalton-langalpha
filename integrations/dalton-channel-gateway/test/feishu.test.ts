@@ -37,12 +37,17 @@ import {
   parseFeishuDirectConversationId,
   parseFeishuInboundEvent,
   parseFeishuTargetId,
+  downloadMessageResourceStreamFeishu,
   resolveDaltonOutboundTarget,
   resolveFeishuMessageDedupeKey,
   resolveReceiveIdType,
   shouldUseFeishuCard,
   withinCardTableLimit,
 } from "../src/channels/feishu/index.js";
+import {
+  BackendHttpError,
+  HttpBackendClient,
+} from "../src/backend-client.js";
 import { loadConfig } from "../src/config.js";
 import { buildConfiguredAdapters } from "../src/main.js";
 import { createMemoryDedupe } from "../src/shared/dedupe.js";
@@ -52,11 +57,13 @@ import {
   redactCredentialString,
 } from "../src/shared/logger.js";
 import {
+  createBoundedByteStream,
   isAllowedAttachmentHostname,
   isBlockedHostnameOrIp,
   readStreamWithLimit,
   SafeFetchError,
   safeFetchBuffer,
+  safeFetchStream,
 } from "../src/shared/safe-fetch.js";
 import {
   chunkTextForOutbound,
@@ -64,7 +71,11 @@ import {
 } from "../src/shared/text.js";
 import { downloadWorkspaceFileToBuffer } from "../src/shared/workspace-download.js";
 import { uploadAttachmentToWorkspace } from "../src/shared/workspace-upload.js";
-import type { InboundChannelEvent } from "../src/types.js";
+import {
+  CHANNEL_ATTACHMENT_LIMITS,
+  getChannelAttachmentLimits,
+  type InboundChannelEvent,
+} from "../src/types.js";
 import { makeInboundRequestKey } from "../src/uuid.js";
 import {
   createTestHarness,
@@ -3574,22 +3585,62 @@ describe("Feishu inbound event parsing, deduplication & sequential queue", () =>
     });
     const h = createTestHarness();
     try {
+      h.backend.uploadWorkspaceFileStream = vi.fn(async (params) => {
+        let size = 0;
+        const reader = params.stream.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+        }
+        return {
+          workspace_id: params.workspaceId,
+          path: params.workspacePath,
+          size,
+          sha256: "0".repeat(64),
+          filename: params.filename,
+          stored_in_blob: true,
+        };
+      });
+      const oneMiBChunk = Buffer.alloc(1024 * 1024, 7);
       const { client, calls } = createFakeLarkClient({
         onMessageResourceGet: async () => {
-          const bytes = Buffer.alloc(21 * 1024 * 1024, 7);
           const headers = { "content-type": "application/pdf" };
-          if (responseType === "rawBuffer") return bytes;
+          if (responseType === "rawBuffer") {
+            const buf = Buffer.alloc(1);
+            Object.defineProperty(buf, "byteLength", {
+              value: 101 * 1024 * 1024,
+            });
+            return buf;
+          }
           if (responseType === "rawArrayBuffer") {
-            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+            const ab = new ArrayBuffer(1);
+            Object.defineProperty(ab, "byteLength", {
+              value: 101 * 1024 * 1024,
+            });
+            return ab;
           }
-          if (responseType === "buffer") return { data: bytes, headers };
+          if (responseType === "buffer") {
+            const buf = Buffer.alloc(1);
+            Object.defineProperty(buf, "byteLength", {
+              value: 101 * 1024 * 1024,
+            });
+            return { data: buf, headers };
+          }
           if (responseType === "arrayBuffer") {
-            return { data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), headers };
+            const ab = new ArrayBuffer(1);
+            Object.defineProperty(ab, "byteLength", {
+              value: 101 * 1024 * 1024,
+            });
+            return { data: ab, headers };
           }
-          const stream = new PassThrough();
-          stream.end(bytes);
+          async function* oversizedStream() {
+            for (let i = 0; i < 105; i += 1) {
+              yield oneMiBChunk;
+            }
+          }
           return {
-            getReadableStream: () => stream,
+            getReadableStream: () => oversizedStream(),
             headers,
           };
         },
@@ -3627,9 +3678,10 @@ describe("Feishu inbound event parsing, deduplication & sequential queue", () =>
           (u) => u.message_id === MESSAGE_ID && u.status === "failed",
         ),
       ).toBe(true);
+      const expectedLimitLabel = responseType === "stream" ? "100 MB" : "20 MB";
       expect(
         h.feishuAdapter.sentTexts.some((t) =>
-          t.text.includes("exceeds the 20 MB per-file limit"),
+          t.text.includes(`exceeds the ${expectedLimitLabel} per-file limit`),
         ),
       ).toBe(true);
 
@@ -7137,5 +7189,923 @@ describe("Feishu Schema 2.0 card normalization and 200621 fallback", () => {
     expect(md).toContain("&lt;font color='red'&gt;红&lt;/font&gt;");
     expect(md).toContain("`\\<ANT\\>`");
     expect(md).not.toContain("`&lt;ANT&gt;`");
+  });
+});
+
+describe("Channel attachment limits and Feishu streaming inbound (Step 1)", () => {
+  const BOT_OPEN_ID = "ou_bot_channel_limits";
+
+  it("defines per-channel inbound and outbound attachment limits", () => {
+    const MIB = 1024 * 1024;
+    expect(CHANNEL_ATTACHMENT_LIMITS.feishu).toMatchObject({
+      inboundFileBytes: 100 * MIB,
+      inboundTotalBytes: 200 * MIB,
+      outboundFileBytes: 30 * MIB,
+      outboundImageBytes: 10 * MIB,
+      outboundTotalBytes: 90 * MIB,
+    });
+    expect(CHANNEL_ATTACHMENT_LIMITS.discord).toMatchObject({
+      inboundFileBytes: 20 * MIB,
+      inboundTotalBytes: 50 * MIB,
+      outboundFileBytes: 10 * MIB,
+      outboundImageBytes: 10 * MIB,
+      outboundTotalBytes: 30 * MIB,
+      inboundFileLabel: "20 MB",
+      inboundTotalLabel: "50 MB",
+    });
+    expect(CHANNEL_ATTACHMENT_LIMITS.weixin).toMatchObject({
+      inboundFileBytes: 20 * MIB,
+      inboundTotalBytes: 50 * MIB,
+      outboundFileBytes: 20 * MIB,
+      outboundImageBytes: 10 * MIB,
+      outboundTotalBytes: 50 * MIB,
+      inboundFileLabel: "20 MB",
+      inboundTotalLabel: "50 MB",
+    });
+    expect(getChannelAttachmentLimits("feishu").inboundFileLabel).toBe("100 MB");
+  });
+
+  it("enforces 20 MiB cap when Feishu messageResource.get returns Buffer while allowing 25 MiB streams", async () => {
+    const MIB = 1024 * 1024;
+    const fake21MiB = Buffer.alloc(1);
+    Object.defineProperty(fake21MiB, "byteLength", { value: 21 * MIB });
+
+    const { client: bufClient } = createFakeLarkClient({
+      onMessageResourceGet: async () => ({
+        data: fake21MiB,
+        headers: { "content-type": "application/pdf" },
+      }),
+    });
+
+    await expect(
+      downloadMessageResourceStreamFeishu(bufClient, {
+        messageId: "om_buf_21m",
+        fileKey: "file_buf_21m",
+        type: "file",
+      }),
+    ).rejects.toMatchObject({
+      name: "SafeFetchError",
+      code: "size_exceeded",
+    });
+
+    const oneMiB = Buffer.alloc(MIB, 0x42);
+    const { client: streamClient } = createFakeLarkClient({
+      onMessageResourceGet: async () => {
+        async function* stream25MiB() {
+          for (let i = 0; i < 25; i += 1) {
+            yield oneMiB;
+          }
+        }
+        return {
+          getReadableStream: () => stream25MiB(),
+          headers: {
+            "content-type": "application/pdf",
+            "content-length": String(25 * MIB),
+          },
+        };
+      },
+    });
+    const streamed = await downloadMessageResourceStreamFeishu(streamClient, {
+      messageId: "om_stream_25m",
+      fileKey: "file_stream_25m",
+      type: "file",
+    });
+    expect(streamed.stream).toBeDefined();
+    expect(streamed.sizeBytes).toBe(25 * MIB);
+    let total = 0;
+    const reader = streamed.stream!.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+    }
+    expect(total).toBe(25 * MIB);
+  });
+
+  it("restores legacy 50 MB Feishu per-message total limit when backend reports stored_in_blob=false (STORAGE_PROVIDER=none)", async () => {
+    const MIB = 1024 * 1024;
+    const oneMiB = Buffer.alloc(MIB, 0x61);
+    const seenPriorBytes: number[] = [];
+
+    const h = createTestHarness();
+    try {
+      h.backend.uploadWorkspaceFileStream = vi.fn(async (params) => {
+        seenPriorBytes.push(params.priorBytes ?? 0);
+        let total = 0;
+        const reader = params.stream.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+        }
+        return {
+          workspace_id: params.workspaceId,
+          path: params.workspacePath,
+          size: total,
+          sha256: "d".repeat(64),
+          filename: params.filename,
+          stored_in_blob: false,
+          max_total_bytes: 50 * MIB,
+        };
+      });
+
+      const { client } = createFakeLarkClient({
+        onMessageResourceGet: async () => {
+          async function* stream19MiB() {
+            for (let i = 0; i < 19; i += 1) {
+              yield oneMiB;
+            }
+          }
+          return {
+            getReadableStream: () => stream19MiB(),
+            headers: {
+              "content-type": "application/pdf",
+              "content-length": String(19 * MIB),
+            },
+          };
+        },
+      });
+
+      const realAdapter = new FeishuChannelAdapter({
+        appId: "cli_none_total",
+        appSecret: "sec_none_total",
+        botOpenId: BOT_OPEN_ID,
+        client,
+      });
+      realAdapter.onInboundEvent(async (ev) => {
+        await h.app.orchestrator.handleInboundEvent(ev);
+      });
+      h.feishuAdapter.setDownloadAttachmentDelegate((descriptor, event) =>
+        realAdapter.downloadAttachment(descriptor, event),
+      );
+
+      await realAdapter.receiveRawEvent({
+        sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+        message: {
+          message_id: "om_none_3x19mb",
+          chat_id: "oc_dm_1",
+          chat_type: "p2p",
+          message_type: "post",
+          content: JSON.stringify({
+            content: [[{ tag: "text", text: "三个附件" }]],
+            files: [
+              { file_key: "f1", file_name: "a.pdf", is_folder: false },
+              { file_key: "f2", file_name: "b.pdf", is_folder: false },
+              { file_key: "f3", file_name: "c.pdf", is_folder: false },
+            ],
+          }),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 100));
+
+      // First two 19 MiB attachments upload (total 38 MiB); 3rd 19 MiB is rejected under legacy 50 MB total cap
+      expect(seenPriorBytes).toEqual([0, 19 * MIB]);
+      expect(h.backend.appendCalls).toHaveLength(0);
+      expect(
+        h.feishuAdapter.sentTexts.some((t) =>
+          t.text.includes("Total attachment size exceeds the 50 MB per-message limit."),
+        ),
+      ).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("pre-checks Discord inbound attachments against Step 1 effective 20 MB limit before downloading", async () => {
+    const MIB = 1024 * 1024;
+    const h = createTestHarness();
+    try {
+      const downloadSpy = vi.spyOn(h.discordAdapter, "downloadAttachment");
+      await h.app.orchestrator.handleInboundEvent({
+        platform: "discord",
+        messageId: "dc_msg_25mb",
+        platformUserId: "discord_user_1",
+        chatType: "dm",
+        chatAddress: "discord:@me",
+        chatId: "dm_dc_1",
+        threadScopeKey: "dm:discord_user_1",
+        text: "check this",
+        attachments: [
+          {
+            id: "att_25mb",
+            filename: "large-discord.pdf",
+            mimeType: "application/pdf",
+            sizeBytes: 25 * MIB,
+          },
+        ],
+        rawPayload: {},
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(downloadSpy).not.toHaveBeenCalled();
+      expect(
+        h.discordAdapter.sentTexts.some((t) =>
+          t.text.includes('Attachment "large-discord.pdf" exceeds the 20 MB per-file limit.'),
+        ),
+      ).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("streams a 99 MB Feishu inbound attachment end-to-end without buffering the full file in memory", async () => {
+    const MIB = 1024 * 1024;
+    const CHUNKS = 99;
+    const reusableChunk = Buffer.alloc(MIB, 0x5a);
+    let chunksYielded = 0;
+
+    const h = createTestHarness();
+    try {
+      const streamStats = {
+        calls: 0,
+        chunkCount: 0,
+        maxChunkBytes: 0,
+        totalBytes: 0,
+        workspacePath: "",
+        platform: "",
+      };
+
+      h.backend.uploadWorkspaceFileStream = vi.fn(async (params) => {
+        streamStats.calls += 1;
+        streamStats.workspacePath = params.workspacePath;
+        streamStats.platform = params.platform;
+        const reader = params.stream.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          streamStats.chunkCount += 1;
+          streamStats.maxChunkBytes = Math.max(
+            streamStats.maxChunkBytes,
+            value.byteLength,
+          );
+          streamStats.totalBytes += value.byteLength;
+        }
+        return {
+          workspace_id: params.workspaceId,
+          path: params.workspacePath,
+          size: streamStats.totalBytes,
+          sha256: "a".repeat(64),
+          filename: params.filename,
+          stored_in_blob: true,
+        };
+      });
+
+      const { client } = createFakeLarkClient({
+        onMessageResourceGet: async () => {
+          async function* stream99MiB() {
+            for (let i = 0; i < CHUNKS; i += 1) {
+              chunksYielded += 1;
+              yield reusableChunk;
+            }
+          }
+          return {
+            getReadableStream: () => stream99MiB(),
+            headers: {
+              "content-type": "application/pdf",
+              "content-length": String(CHUNKS * MIB),
+            },
+          };
+        },
+      });
+
+      const realAdapter = new FeishuChannelAdapter({
+        appId: "cli_stream_99",
+        appSecret: "sec_stream_99",
+        botOpenId: BOT_OPEN_ID,
+        client,
+      });
+      realAdapter.onInboundEvent(async (ev) => {
+        await h.app.orchestrator.handleInboundEvent(ev);
+      });
+      h.feishuAdapter.setDownloadAttachmentDelegate((descriptor, event) =>
+        realAdapter.downloadAttachment(descriptor, event),
+      );
+
+      await realAdapter.receiveRawEvent({
+        sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+        message: {
+          message_id: "om_stream_99mb_1",
+          chat_id: "oc_dm_1",
+          chat_type: "p2p",
+          message_type: "file",
+          content: JSON.stringify({
+            file_key: "file_99mb",
+            file_name: "annual-pack.pdf",
+          }),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(chunksYielded).toBe(CHUNKS);
+      expect(streamStats.calls).toBe(1);
+      expect(streamStats.platform).toBe("feishu");
+      expect(streamStats.workspacePath).toBe(
+        "uploads/feishu/om_stream_99mb_1/annual-pack.pdf",
+      );
+      expect(streamStats.chunkCount).toBe(CHUNKS);
+      expect(streamStats.maxChunkBytes).toBe(MIB);
+      expect(streamStats.totalBytes).toBe(CHUNKS * MIB);
+      expect(h.backend.uploadWorkspaceFile).not.toHaveBeenCalled();
+
+      const progress = h.backend.progressUpdates.find(
+        (u) =>
+          u.message_id === "om_stream_99mb_1" &&
+          (u.uploaded_attachments?.length ?? 0) === 1,
+      );
+      expect(progress?.uploaded_attachments?.[0]).toMatchObject({
+        filename: "annual-pack.pdf",
+        workspace_path: "uploads/feishu/om_stream_99mb_1/annual-pack.pdf",
+        size_bytes: CHUNKS * MIB,
+      });
+      expect(progress?.uploaded_attachments?.[0]?.data_url).toBeUndefined();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("stops streaming early at 101 MB and reports a clear 100 MB error to the Feishu user", async () => {
+    const MIB = 1024 * 1024;
+    const reusableChunk = Buffer.alloc(MIB, 0x33);
+    let chunksProduced = 0;
+
+    const h = createTestHarness();
+    try {
+      h.backend.uploadWorkspaceFileStream = vi.fn(async (params) => {
+        const reader = params.stream.getReader();
+        while (true) {
+          const { done } = await reader.read();
+          if (done) break;
+        }
+        return {
+          workspace_id: params.workspaceId,
+          path: params.workspacePath,
+          size: 0,
+          sha256: "0".repeat(64),
+        };
+      });
+
+      const { client } = createFakeLarkClient({
+        onMessageResourceGet: async () => {
+          async function* stream120MiB() {
+            for (let i = 0; i < 120; i += 1) {
+              chunksProduced += 1;
+              yield reusableChunk;
+            }
+          }
+          return {
+            getReadableStream: () => stream120MiB(),
+            headers: { "content-type": "application/pdf" },
+          };
+        },
+      });
+
+      const realAdapter = new FeishuChannelAdapter({
+        appId: "cli_stream_101",
+        appSecret: "sec_stream_101",
+        botOpenId: BOT_OPEN_ID,
+        client,
+      });
+      realAdapter.onInboundEvent(async (ev) => {
+        await h.app.orchestrator.handleInboundEvent(ev);
+      });
+      h.feishuAdapter.setDownloadAttachmentDelegate((descriptor, event) =>
+        realAdapter.downloadAttachment(descriptor, event),
+      );
+
+      await realAdapter.receiveRawEvent({
+        sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+        message: {
+          message_id: "om_stream_101mb_1",
+          chat_id: "oc_dm_1",
+          chat_type: "p2p",
+          message_type: "file",
+          content: JSON.stringify({
+            file_key: "file_101mb",
+            file_name: "too-big.pdf",
+          }),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(chunksProduced).toBe(101);
+      expect(h.backend.appendCalls).toHaveLength(0);
+      expect(
+        h.backend.progressUpdates.some(
+          (u) => u.message_id === "om_stream_101mb_1" && u.status === "failed",
+        ),
+      ).toBe(true);
+      expect(
+        h.feishuAdapter.sentTexts.some(
+          (t) =>
+            t.text.includes("too-big.pdf") &&
+            t.text.includes("exceeds the 100 MB per-file limit"),
+        ),
+      ).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("keeps inline data_url for <= 5 MB streamed images and drops side-buffer for > 5 MB images", async () => {
+    const MIB = 1024 * 1024;
+    const h = createTestHarness();
+    try {
+      h.backend.uploadWorkspaceFileStream = vi.fn(async (params) => {
+        let total = 0;
+        const reader = params.stream.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+        }
+        return {
+          workspace_id: params.workspaceId,
+          path: params.workspacePath,
+          size: total,
+          sha256: "b".repeat(64),
+          filename: params.filename,
+          stored_in_blob: true,
+        };
+      });
+
+      const smallPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+      const oneMiB = Buffer.alloc(MIB, 0x11);
+      const { client } = createFakeLarkClient({
+        onMessageResourceGet: async (call) => {
+          if (call.path.file_key === "img_small") {
+            async function* smallStream() {
+              yield smallPng;
+            }
+            return {
+              getReadableStream: () => smallStream(),
+              headers: { "content-type": "image/png" },
+            };
+          }
+          async function* largeImgStream() {
+            for (let i = 0; i < 6; i += 1) {
+              yield oneMiB;
+            }
+          }
+          return {
+            getReadableStream: () => largeImgStream(),
+            headers: { "content-type": "image/png" },
+          };
+        },
+      });
+
+      const realAdapter = new FeishuChannelAdapter({
+        appId: "cli_img",
+        appSecret: "sec_img",
+        botOpenId: BOT_OPEN_ID,
+        client,
+      });
+      realAdapter.onInboundEvent(async (ev) => {
+        await h.app.orchestrator.handleInboundEvent(ev);
+      });
+      h.feishuAdapter.setDownloadAttachmentDelegate((descriptor, event) =>
+        realAdapter.downloadAttachment(descriptor, event),
+      );
+
+      await realAdapter.receiveRawEvent({
+        sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+        message: {
+          message_id: "om_img_small_1",
+          chat_id: "oc_dm_1",
+          chat_type: "p2p",
+          message_type: "image",
+          content: JSON.stringify({ image_key: "img_small" }),
+        },
+      });
+      await realAdapter.receiveRawEvent({
+        sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+        message: {
+          message_id: "om_img_large_1",
+          chat_id: "oc_dm_1",
+          chat_type: "p2p",
+          message_type: "image",
+          content: JSON.stringify({ image_key: "img_large" }),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      const smallProgress = h.backend.progressUpdates.find(
+        (u) =>
+          u.message_id === "om_img_small_1" &&
+          (u.uploaded_attachments?.length ?? 0) === 1,
+      );
+      expect(smallProgress?.uploaded_attachments?.[0]?.data_url).toBe(
+        `data:image/png;base64,${smallPng.toString("base64")}`,
+      );
+
+      const largeProgress = h.backend.progressUpdates.find(
+        (u) =>
+          u.message_id === "om_img_large_1" &&
+          (u.uploaded_attachments?.length ?? 0) === 1,
+      );
+      expect(largeProgress?.uploaded_attachments?.[0]?.size_bytes).toBe(
+        6 * MIB,
+      );
+      expect(largeProgress?.uploaded_attachments?.[0]?.data_url).toBeUndefined();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("surfaces backend HTTP 413 legacy 20 MB limit when main object storage is disabled", async () => {
+    const MIB = 1024 * 1024;
+    const reusableChunk = Buffer.alloc(MIB, 0x22);
+    const h = createTestHarness();
+    try {
+      h.backend.uploadWorkspaceFileStream = vi.fn(async (params) => {
+        await params.stream.cancel().catch(() => undefined);
+        throw new BackendHttpError(
+          "uploadWorkspaceFileStream failed (413)",
+          413,
+          {
+            code: "attachment_too_large",
+            max_bytes: 20 * MIB,
+            message: "Attachment exceeds the 20 MB per-file limit.",
+          },
+        );
+      });
+
+      const { client } = createFakeLarkClient({
+        onMessageResourceGet: async () => {
+          async function* stream25MiB() {
+            for (let i = 0; i < 25; i += 1) {
+              yield reusableChunk;
+            }
+          }
+          return {
+            getReadableStream: () => stream25MiB(),
+            headers: {
+              "content-type": "application/pdf",
+              "content-length": String(25 * MIB),
+            },
+          };
+        },
+      });
+
+      const realAdapter = new FeishuChannelAdapter({
+        appId: "cli_no_storage",
+        appSecret: "sec_no_storage",
+        botOpenId: BOT_OPEN_ID,
+        client,
+      });
+      realAdapter.onInboundEvent(async (ev) => {
+        await h.app.orchestrator.handleInboundEvent(ev);
+      });
+      h.feishuAdapter.setDownloadAttachmentDelegate((descriptor, event) =>
+        realAdapter.downloadAttachment(descriptor, event),
+      );
+
+      await realAdapter.receiveRawEvent({
+        sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+        message: {
+          message_id: "om_no_storage_25mb",
+          chat_id: "oc_dm_1",
+          chat_type: "p2p",
+          message_type: "file",
+          content: JSON.stringify({
+            file_key: "file_25mb",
+            file_name: "deck.pdf",
+          }),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(
+        h.backend.progressUpdates.some(
+          (u) => u.message_id === "om_no_storage_25mb" && u.status === "failed",
+        ),
+      ).toBe(true);
+      expect(
+        h.feishuAdapter.sentTexts.some(
+          (t) =>
+            t.text.includes("deck.pdf") &&
+            t.text.includes("exceeds the 20 MB per-file limit"),
+        ),
+      ).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("HttpBackendClient.uploadWorkspaceFileStream sends streaming PUT with duplex=half and safeFetchStream enforces maxBytes", async () => {
+    let capturedUrl = "";
+    let capturedInit: (RequestInit & { duplex?: string }) | undefined;
+    let streamedChunks = 0;
+    let streamedTotal = 0;
+
+    const fakeFetch = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        capturedUrl = String(input);
+        capturedInit = init as RequestInit & { duplex?: string };
+        const body = init?.body as ReadableStream<Uint8Array>;
+        const reader = body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          streamedChunks += 1;
+          streamedTotal += value.byteLength;
+        }
+        return new Response(
+          JSON.stringify({
+            workspace_id: WORKSPACE_ID,
+            path: "uploads/feishu/m1/big.bin",
+            size: streamedTotal,
+            sha256: "c".repeat(64),
+            filename: "big.bin",
+            stored_in_blob: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    const client = new HttpBackendClient({
+      baseUrl: "http://127.0.0.1:8000",
+      serviceToken: "tok_stream_test",
+      fetchImpl: fakeFetch as unknown as typeof fetch,
+    });
+
+    async function* chunks() {
+      yield Buffer.from("chunk-1-");
+      yield Buffer.from("chunk-2");
+    }
+    const res = await client.uploadWorkspaceFileStream({
+      userId: USER_ID,
+      workspaceId: WORKSPACE_ID,
+      workspacePath: "uploads/feishu/m1/big.bin",
+      filename: "big.bin",
+      platform: "feishu",
+      stream: createBoundedByteStream(chunks(), { maxBytes: 1024 }),
+      mimeType: "application/octet-stream",
+      contentLength: 15,
+    });
+
+    expect(capturedUrl).toContain(
+      "/api/v1/dalton/channels/internal/attachments/upload",
+    );
+    expect(capturedUrl).toContain("platform=feishu");
+    expect(capturedInit?.method).toBe("PUT");
+    expect(capturedInit?.duplex).toBe("half");
+    expect(streamedChunks).toBe(2);
+    expect(streamedTotal).toBe(15);
+    expect(res.size).toBe(15);
+
+    const streamRes = await safeFetchStream("https://cdn.example.com/a.bin", {
+      allowedDomains: ["cdn.example.com"],
+      maxBytes: 10,
+      fetchImpl: (async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              ctrl.enqueue(new Uint8Array(6));
+              ctrl.enqueue(new Uint8Array(6));
+              ctrl.close();
+            },
+          }),
+          { status: 200 },
+        )) as unknown as typeof fetch,
+    });
+    const reader = streamRes.stream.getReader();
+    const first = await reader.read();
+    expect(first.value?.byteLength).toBe(6);
+    await expect(reader.read()).rejects.toMatchObject({
+      name: "SafeFetchError",
+      code: "size_exceeded",
+      limitBytes: 10,
+    });
+  });
+
+  it("routes Feishu Buffer attachments via PUT with priorBytes and enforces 50 MB legacy total cap across all-Buffer and mixed messages", async () => {
+    const MIB = 1024 * 1024;
+    const nineteenMiB = Buffer.alloc(19 * MIB, 0x44);
+
+    // 1. All-Buffer Feishu message (3 x 19 MiB = 57 MiB) with STORAGE_PROVIDER=none
+    const h = createTestHarness();
+    try {
+      const seenPriorBytes: number[] = [];
+      h.backend.uploadWorkspaceFileStream = vi.fn(async (params) => {
+        seenPriorBytes.push(params.priorBytes ?? 0);
+        let size = 0;
+        const reader = params.stream.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+        }
+        return {
+          workspace_id: params.workspaceId,
+          path: params.workspacePath,
+          size,
+          sha256: "d".repeat(64),
+          filename: params.filename,
+          stored_in_blob: false,
+          max_total_bytes: 50 * MIB,
+        };
+      });
+
+      const { client } = createFakeLarkClient({
+        onMessageResourceGet: async () => ({
+          data: nineteenMiB,
+          headers: { "content-type": "application/octet-stream" },
+        }),
+      });
+      const realAdapter = new FeishuChannelAdapter({
+        appId: "cli_buf_put",
+        appSecret: "sec_buf_put",
+        botOpenId: BOT_OPEN_ID,
+        client,
+      });
+      h.feishuAdapter.setDownloadAttachmentDelegate((descriptor, event) =>
+        realAdapter.downloadAttachment(descriptor, event),
+      );
+
+      await h.app.orchestrator.handleInboundEvent({
+        platform: "feishu",
+        messageId: "om_buf_total_57mb",
+        chatId: "oc_dm_1",
+        chatType: "dm",
+        chatAddress: "feishu:@me",
+        threadScopeKey: "dm:ou_alice",
+        platformUserId: "ou_alice",
+        text: "three buffered files",
+        attachments: [
+          {
+            id: "file_buf_1",
+            filename: "part1.bin",
+            mimeType: "application/octet-stream",
+          },
+          {
+            id: "file_buf_2",
+            filename: "part2.bin",
+            mimeType: "application/octet-stream",
+          },
+          {
+            id: "file_buf_3",
+            filename: "part3.bin",
+            mimeType: "application/octet-stream",
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(h.backend.uploadWorkspaceFile).not.toHaveBeenCalled();
+      expect(seenPriorBytes).toEqual([0, 19 * MIB]);
+      expect(
+        h.feishuAdapter.sentTexts.some((t) =>
+          t.text.includes("Total attachment size exceeds the 50 MB per-message limit"),
+        ),
+      ).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+
+    // 2. Mixed Stream + Buffer Feishu message (19 MiB stream + 19 MiB Buffer + 19 MiB Buffer)
+    const h2 = createTestHarness();
+    try {
+      const seenPriorBytes: number[] = [];
+      h2.backend.uploadWorkspaceFileStream = vi.fn(async (params) => {
+        seenPriorBytes.push(params.priorBytes ?? 0);
+        let size = 0;
+        const reader = params.stream.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+        }
+        return {
+          workspace_id: params.workspaceId,
+          path: params.workspacePath,
+          size,
+          sha256: "e".repeat(64),
+          filename: params.filename,
+          stored_in_blob: false,
+          max_total_bytes: 50 * MIB,
+        };
+      });
+
+      const { client } = createFakeLarkClient({
+        onMessageResourceGet: async (call) => {
+          if (call.path.file_key === "file_mix_1") {
+            async function* stream19() {
+              yield nineteenMiB;
+            }
+            return {
+              getReadableStream: () => stream19(),
+              headers: {
+                "content-type": "application/octet-stream",
+                "content-length": String(19 * MIB),
+              },
+            };
+          }
+          return {
+            data: nineteenMiB,
+            headers: { "content-type": "application/octet-stream" },
+          };
+        },
+      });
+      const realAdapter = new FeishuChannelAdapter({
+        appId: "cli_mix_put",
+        appSecret: "sec_mix_put",
+        botOpenId: BOT_OPEN_ID,
+        client,
+      });
+      h2.feishuAdapter.setDownloadAttachmentDelegate((descriptor, event) =>
+        realAdapter.downloadAttachment(descriptor, event),
+      );
+
+      await h2.app.orchestrator.handleInboundEvent({
+        platform: "feishu",
+        messageId: "om_mix_total_57mb",
+        chatId: "oc_dm_1",
+        chatType: "dm",
+        chatAddress: "feishu:@me",
+        threadScopeKey: "dm:ou_alice",
+        platformUserId: "ou_alice",
+        text: "mixed stream and buffer files",
+        attachments: [
+          {
+            id: "file_mix_1",
+            filename: "s1.bin",
+            mimeType: "application/octet-stream",
+          },
+          {
+            id: "file_mix_2",
+            filename: "b2.bin",
+            mimeType: "application/octet-stream",
+          },
+          {
+            id: "file_mix_3",
+            filename: "b3.bin",
+            mimeType: "application/octet-stream",
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(h2.backend.uploadWorkspaceFile).not.toHaveBeenCalled();
+      expect(seenPriorBytes).toEqual([0, 19 * MIB]);
+      expect(
+        h2.feishuAdapter.sentTexts.some((t) =>
+          t.text.includes("Total attachment size exceeds the 50 MB per-message limit"),
+        ),
+      ).toBe(true);
+    } finally {
+      await h2.cleanup();
+    }
+  });
+
+  it("reports the actual 20 MB limit when Feishu SDK returns a 21 MB Buffer", async () => {
+    const MIB = 1024 * 1024;
+    const h = createTestHarness();
+    try {
+      const { client } = createFakeLarkClient({
+        onMessageResourceGet: async () => ({
+          data: Buffer.alloc(21 * MIB, 0x55),
+          headers: { "content-type": "application/pdf" },
+        }),
+      });
+      const realAdapter = new FeishuChannelAdapter({
+        appId: "cli_buf_21mb",
+        appSecret: "sec_buf_21mb",
+        botOpenId: BOT_OPEN_ID,
+        client,
+      });
+      realAdapter.onInboundEvent(async (ev) => {
+        await h.app.orchestrator.handleInboundEvent(ev);
+      });
+      h.feishuAdapter.setDownloadAttachmentDelegate((descriptor, event) =>
+        realAdapter.downloadAttachment(descriptor, event),
+      );
+
+      await realAdapter.receiveRawEvent({
+        sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+        message: {
+          message_id: "om_buf_21mb_reject",
+          chat_id: "oc_dm_1",
+          chat_type: "p2p",
+          message_type: "file",
+          content: JSON.stringify({
+            file_key: "file_buf_21mb",
+            file_name: "buffered-report.pdf",
+          }),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(
+        h.feishuAdapter.sentTexts.some(
+          (t) =>
+            t.text.includes("buffered-report.pdf") &&
+            t.text.includes("exceeds the 20 MB per-file limit") &&
+            !t.text.includes("100 MB"),
+        ),
+      ).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
   });
 });

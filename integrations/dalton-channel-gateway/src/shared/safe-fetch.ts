@@ -1,11 +1,8 @@
 /**
- * Safe in-memory attachment download with domain allowlist, timeout, and 20 MB cap.
+ * Safe attachment download with domain allowlist, timeout, and configurable byte cap.
  *
  * Adapted from OpenClaw media fetch helpers (`.agy/ref_openclaw_channels/feishu/dist/.setup/reply-delivery-result-iCCrdxE1.mjs:1709-1899`,
  * MIT, © OpenClaw contributors) for Design §4.1 (`src/shared/safe-fetch.ts`).
- *
- * Design invariant: Gateway never writes media attachments to local disk; all
- * payloads are buffered in memory up to `MAX_ATTACHMENT_BYTES` (20 MB).
  */
 
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -33,6 +30,11 @@ export async function defaultResolveHostIps(
   return records.map((r) => r.address);
 }
 
+export interface SafeFetchErrorOptions extends ErrorOptions {
+  /** Effective byte cap that triggered a ``size_exceeded`` failure, when applicable. */
+  limitBytes?: number;
+}
+
 export class SafeFetchError extends Error {
   readonly code:
     | "invalid_url"
@@ -41,15 +43,23 @@ export class SafeFetchError extends Error {
     | "size_exceeded"
     | "http_error"
     | "timeout";
+  readonly limitBytes?: number;
 
   constructor(
     code: SafeFetchError["code"],
     message: string,
-    options?: ErrorOptions,
+    options?: SafeFetchErrorOptions,
   ) {
     super(message, options);
     this.name = "SafeFetchError";
     this.code = code;
+    if (
+      typeof options?.limitBytes === "number" &&
+      Number.isFinite(options.limitBytes) &&
+      options.limitBytes > 0
+    ) {
+      this.limitBytes = options.limitBytes;
+    }
   }
 }
 
@@ -204,6 +214,244 @@ export interface ReadStreamWithLimitOptions {
   signal?: AbortSignal;
 }
 
+export interface BoundedByteStreamOptions extends ReadStreamWithLimitOptions {
+  contentLength?: number;
+  expectedExactBytes?: number;
+  onChunk?: (chunk: Uint8Array, totalBytes: number) => void;
+  onComplete?: (totalBytes: number) => void;
+  onClose?: () => void;
+}
+
+function toUint8ArrayChunk(chunk: unknown): Uint8Array {
+  if (chunk instanceof Uint8Array) {
+    return chunk;
+  }
+  if (chunk instanceof ArrayBuffer) {
+    return new Uint8Array(chunk);
+  }
+  if (typeof chunk === "string") {
+    return Buffer.from(chunk);
+  }
+  throw new TypeError(`Unsupported stream chunk type: ${typeof chunk}`);
+}
+
+/**
+ * Wraps an AsyncIterable or ReadableStream in a backpressured Web
+ * `ReadableStream<Uint8Array>` enforcing `maxBytes`, per-chunk idle timeout,
+ * and cancellation without accumulating the full payload in memory.
+ */
+export function createBoundedByteStream(
+  source: AsyncIterable<unknown> | ReadableStream<Uint8Array>,
+  options: BoundedByteStreamOptions = {},
+): ReadableStream<Uint8Array> {
+  const maxBytes = Math.max(1, options.maxBytes ?? MAX_ATTACHMENT_BYTES);
+  const chunkIdleTimeoutMs =
+    options.chunkIdleTimeoutMs ?? DEFAULT_CHUNK_IDLE_TIMEOUT_MS;
+  const isWebReadable =
+    typeof (source as ReadableStream<Uint8Array>).getReader === "function";
+
+  let readNext: () => Promise<IteratorResult<unknown>>;
+  let cancelSource: () => Promise<void>;
+  let releaseSource: () => Promise<void>;
+
+  if (isWebReadable) {
+    const reader = (source as ReadableStream<Uint8Array>).getReader();
+    readNext = () => reader.read();
+    cancelSource = async () => {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore cancellation errors on aborted/errored streams
+      }
+    };
+    releaseSource = async () => {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore lock release errors
+      }
+    };
+  } else {
+    const iterator = (source as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+    readNext = () => iterator.next();
+    cancelSource = async () => {
+      try {
+        const destroyable = source as { destroy?: () => void };
+        if (typeof destroyable.destroy === "function") {
+          destroyable.destroy();
+        }
+      } catch {
+        // Ignore destroy errors
+      }
+      try {
+        if (typeof iterator.return === "function") {
+          await Promise.race([
+            iterator.return(),
+            new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 50);
+              timer.unref?.();
+            }),
+          ]);
+        }
+      } catch {
+        // Ignore iterator closure errors
+      }
+    };
+    releaseSource = async () => {
+      try {
+        if (typeof iterator.return === "function") {
+          await iterator.return();
+        }
+      } catch {
+        // Ignore iterator closure errors
+      }
+    };
+  }
+
+  let totalBytes = 0;
+  let cancelled = false;
+  let closed = false;
+  let abortedBySignal = Boolean(options.signal?.aborted);
+
+  const safeCancel = async (): Promise<void> => {
+    if (cancelled) {
+      return;
+    }
+    cancelled = true;
+    await cancelSource();
+  };
+
+  const cleanup = async (shouldCancel: boolean): Promise<void> => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    if (options.signal) {
+      options.signal.removeEventListener("abort", onAbort);
+    }
+    if (shouldCancel) {
+      await safeCancel();
+    }
+    await releaseSource();
+    options.onClose?.();
+  };
+
+  const onAbort = (): void => {
+    abortedBySignal = true;
+    void safeCancel();
+  };
+  if (options.signal && !options.signal.aborted) {
+    options.signal.addEventListener("abort", onAbort);
+  }
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        while (true) {
+          if (options.signal?.aborted || abortedBySignal) {
+            await cleanup(true);
+            throw new SafeFetchError("timeout", "Attachment stream aborted");
+          }
+
+          let idleTimer: ReturnType<typeof setTimeout> | undefined;
+          const nextPromise = readNext();
+          nextPromise.catch(() => undefined);
+
+          let timedOut = false;
+          const raced =
+            chunkIdleTimeoutMs > 0
+              ? await Promise.race([
+                  nextPromise,
+                  new Promise<never>((_, reject) => {
+                    idleTimer = setTimeout(() => {
+                      timedOut = true;
+                      reject(
+                        new SafeFetchError(
+                          "timeout",
+                          `Attachment download stalled: no data received for ${chunkIdleTimeoutMs}ms`,
+                        ),
+                      );
+                    }, chunkIdleTimeoutMs);
+                  }),
+                ]).finally(() => {
+                  if (idleTimer !== undefined) {
+                    clearTimeout(idleTimer);
+                  }
+                })
+              : await nextPromise;
+
+          if (timedOut) {
+            await cleanup(true);
+          }
+
+          if (options.signal?.aborted || abortedBySignal) {
+            await cleanup(true);
+            throw new SafeFetchError("timeout", "Attachment stream aborted");
+          }
+
+          if (raced.done) {
+            if (
+              options.contentLength !== undefined &&
+              totalBytes !== options.contentLength
+            ) {
+              await cleanup(false);
+              throw new SafeFetchError(
+                "size_exceeded",
+                `Attachment actual size (${totalBytes}) does not match Content-Length (${options.contentLength})`,
+              );
+            }
+            if (
+              options.expectedExactBytes !== undefined &&
+              totalBytes !== options.expectedExactBytes
+            ) {
+              await cleanup(false);
+              throw new SafeFetchError(
+                "size_exceeded",
+                `Attachment actual size (${totalBytes}) does not match declared size (${options.expectedExactBytes})`,
+              );
+            }
+            await cleanup(false);
+            options.onComplete?.(totalBytes);
+            controller.close();
+            return;
+          }
+
+          const chunk = toUint8ArrayChunk(raced.value);
+          if (chunk.byteLength === 0) {
+            continue;
+          }
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            await cleanup(true);
+            throw new SafeFetchError(
+              "size_exceeded",
+              `Attachment exceeds maximum allowed size of ${maxBytes} bytes`,
+              { limitBytes: maxBytes },
+            );
+          }
+          options.onChunk?.(chunk, totalBytes);
+          controller.enqueue(chunk);
+          return;
+        }
+      } catch (err) {
+        await cleanup(true);
+        if (options.signal?.aborted || abortedBySignal) {
+          if (err instanceof SafeFetchError && err.code === "timeout") {
+            throw err;
+          }
+          throw new SafeFetchError("timeout", "Attachment stream aborted", {
+            cause: err,
+          });
+        }
+        throw err;
+      }
+    },
+    async cancel() {
+      await cleanup(true);
+    },
+  });
+}
+
 function toBufferChunk(chunk: unknown): Buffer {
   if (Buffer.isBuffer(chunk)) {
     return chunk;
@@ -229,10 +477,7 @@ export async function readStreamWithLimit(
   stream: AsyncIterable<unknown> | ReadableStream<Uint8Array>,
   options: ReadStreamWithLimitOptions = {},
 ): Promise<Buffer> {
-  const maxBytes = Math.min(
-    MAX_CIPHERTEXT_ATTACHMENT_BYTES,
-    Math.max(1, options.maxBytes ?? MAX_ATTACHMENT_BYTES),
-  );
+  const maxBytes = Math.max(1, options.maxBytes ?? MAX_ATTACHMENT_BYTES);
   const chunkIdleTimeoutMs =
     options.chunkIdleTimeoutMs ?? DEFAULT_CHUNK_IDLE_TIMEOUT_MS;
 
@@ -376,6 +621,7 @@ export async function readStreamWithLimit(
         throw new SafeFetchError(
           "size_exceeded",
           `Attachment exceeds maximum allowed size of ${maxBytes} bytes`,
+          { limitBytes: maxBytes },
         );
       }
       chunks.push(buf);
@@ -445,6 +691,16 @@ export interface SafeFetchResult {
   contentDisposition: string | null;
   status: number;
   headers: Headers;
+}
+
+export interface SafeFetchStreamResult {
+  stream: ReadableStream<Uint8Array>;
+  contentType: string | null;
+  contentDisposition: string | null;
+  contentLength: number | undefined;
+  status: number;
+  headers: Headers;
+  abort: () => void;
 }
 
 const SENSITIVE_REDIRECT_HEADER_NAMES = new Set([
@@ -709,9 +965,9 @@ export async function safeFetchResponse(
         continue;
       }
 
-      const maxBytes = Math.min(
-        MAX_CIPHERTEXT_ATTACHMENT_BYTES,
-        Math.max(1, options.maxBytes ?? MAX_CIPHERTEXT_ATTACHMENT_BYTES),
+      const maxBytes = Math.max(
+        1,
+        options.maxBytes ?? MAX_CIPHERTEXT_ATTACHMENT_BYTES,
       );
       let payload: Buffer;
       try {
@@ -782,10 +1038,7 @@ export async function safeFetchBuffer(
     checkResolvedIps: options.checkResolvedIps,
   });
 
-  const maxBytes = Math.min(
-    MAX_CIPHERTEXT_ATTACHMENT_BYTES,
-    Math.max(1, options.maxBytes ?? MAX_ATTACHMENT_BYTES),
-  );
+  const maxBytes = Math.max(1, options.maxBytes ?? MAX_ATTACHMENT_BYTES);
   if (
     options.declaredSizeBytes !== undefined &&
     Number.isFinite(options.declaredSizeBytes) &&
@@ -915,6 +1168,7 @@ export async function safeFetchBuffer(
           throw new SafeFetchError(
             "size_exceeded",
             `Attachment Content-Length (${contentLength}) exceeds maximum allowed size of ${maxBytes} bytes`,
+            { limitBytes: maxBytes },
           );
         }
         if (
@@ -942,6 +1196,7 @@ export async function safeFetchBuffer(
       throw new SafeFetchError(
         "size_exceeded",
         `Attachment size (${buffer.byteLength}) exceeds maximum allowed size of ${maxBytes} bytes`,
+        { limitBytes: maxBytes },
       );
     }
     if (
@@ -975,5 +1230,222 @@ export async function safeFetchBuffer(
       clearTimeout(timer);
     }
     options.signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+/**
+ * Streaming counterpart to `safeFetchBuffer`: performs SSRF/DNS/redirect and
+ * Content-Length checks, then returns a backpressured `ReadableStream<Uint8Array>`
+ * capped at `options.maxBytes` without buffering the entire payload in memory.
+ */
+export async function safeFetchStream(
+  rawUrl: string | URL,
+  options: SafeFetchOptions = {},
+): Promise<SafeFetchStreamResult> {
+  let currentUrl: URL;
+  try {
+    currentUrl =
+      typeof rawUrl === "string"
+        ? new URL(rawUrl)
+        : new URL(rawUrl.toString());
+  } catch (error) {
+    throw new SafeFetchError("invalid_url", "Invalid attachment URL", {
+      cause: error,
+    });
+  }
+
+  await validateSafeTargetUrlWithDns(currentUrl, {
+    allowedDomains: options.allowedDomains,
+    allowedProtocols: options.allowedProtocols,
+    requireHttps: options.requireHttps,
+    isRedirect: false,
+    resolveHostIps: options.resolveHostIps,
+    checkResolvedIps: options.checkResolvedIps,
+  });
+
+  const maxBytes = Math.max(1, options.maxBytes ?? MAX_ATTACHMENT_BYTES);
+  if (
+    options.declaredSizeBytes !== undefined &&
+    Number.isFinite(options.declaredSizeBytes) &&
+    options.declaredSizeBytes > maxBytes
+  ) {
+    throw new SafeFetchError(
+      "size_exceeded",
+      `Declared attachment size (${options.declaredSizeBytes}) exceeds maximum allowed size of ${maxBytes} bytes`,
+    );
+  }
+
+  const initialOrigin = currentUrl.origin;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_SAFE_FETCH_TIMEOUT_MS;
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+
+  const controller = new AbortController();
+  const onParentAbort = (): void => controller.abort();
+  if (options.signal?.aborted) {
+    controller.abort();
+  } else {
+    options.signal?.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : undefined;
+
+  const clearTimers = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    options.signal?.removeEventListener("abort", onParentAbort);
+  };
+
+  try {
+    let response: Response;
+    let redirectHops = 0;
+
+    while (true) {
+      if (controller.signal.aborted) {
+        throw new SafeFetchError(
+          "timeout",
+          `Attachment download timed out after ${timeoutMs}ms`,
+        );
+      }
+      const effectiveHeaders = stripSensitiveHeadersOnCrossOrigin(
+        options.headers,
+        initialOrigin,
+        currentUrl.origin,
+      );
+      try {
+        const requestInit: RequestInit & { dispatcher?: unknown } = {
+          method: "GET",
+          headers: effectiveHeaders,
+          redirect: "manual",
+          signal: controller.signal,
+          ...(options.dispatcher !== undefined
+            ? { dispatcher: options.dispatcher }
+            : {}),
+        };
+        response = await fetchFn(currentUrl.toString(), requestInit);
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new SafeFetchError(
+            "timeout",
+            `Attachment download timed out after ${timeoutMs}ms`,
+            { cause: error },
+          );
+        }
+        throw error;
+      }
+
+      if (response.status >= 300 && response.status < 400) {
+        const locationHeader = response.headers.get("location")?.trim();
+        await cancelResponseBody(response);
+
+        if (!locationHeader) {
+          throw new SafeFetchError(
+            "http_error",
+            `Redirect response HTTP ${response.status} is missing Location header`,
+          );
+        }
+
+        if (redirectHops >= MAX_SAFE_FETCH_REDIRECTS) {
+          throw new SafeFetchError(
+            "http_error",
+            `Attachment download exceeded maximum redirect hops (${MAX_SAFE_FETCH_REDIRECTS})`,
+          );
+        }
+
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(locationHeader, currentUrl);
+        } catch (error) {
+          throw new SafeFetchError(
+            "invalid_url",
+            "Invalid redirect Location URL",
+            { cause: error },
+          );
+        }
+
+        await validateSafeTargetUrlWithDns(nextUrl, {
+          allowedDomains: options.allowedDomains,
+          allowedProtocols: options.allowedProtocols,
+          requireHttps: options.requireHttps,
+          isRedirect: true,
+          resolveHostIps: options.resolveHostIps,
+          checkResolvedIps: options.checkResolvedIps,
+        });
+        currentUrl = nextUrl;
+        redirectHops += 1;
+        continue;
+      }
+
+      break;
+    }
+
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      throw new SafeFetchError(
+        "http_error",
+        `Attachment download failed with HTTP ${response.status}`,
+      );
+    }
+
+    const contentLengthHeader = response.headers.get("content-length");
+    let contentLengthValue: number | undefined;
+    if (contentLengthHeader) {
+      const contentLength = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(contentLength) && contentLength >= 0) {
+        contentLengthValue = contentLength;
+        if (contentLength > maxBytes) {
+          await cancelResponseBody(response);
+          throw new SafeFetchError(
+            "size_exceeded",
+            `Attachment Content-Length (${contentLength}) exceeds maximum allowed size of ${maxBytes} bytes`,
+            { limitBytes: maxBytes },
+          );
+        }
+        if (
+          options.expectedExactBytes !== undefined &&
+          contentLength !== options.expectedExactBytes
+        ) {
+          await cancelResponseBody(response);
+          throw new SafeFetchError(
+            "size_exceeded",
+            `Attachment Content-Length (${contentLength}) does not match expected size (${options.expectedExactBytes})`,
+          );
+        }
+      }
+    }
+
+    const rawBody =
+      response.body ??
+      new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.close();
+        },
+      });
+    const stream = createBoundedByteStream(rawBody, {
+      maxBytes,
+      chunkIdleTimeoutMs: options.chunkIdleTimeoutMs,
+      signal: controller.signal,
+      contentLength: contentLengthValue,
+      expectedExactBytes: options.expectedExactBytes,
+      onClose: clearTimers,
+    });
+
+    return {
+      stream,
+      contentType: response.headers.get("content-type"),
+      contentDisposition: response.headers.get("content-disposition"),
+      contentLength: contentLengthValue,
+      status: response.status,
+      headers: response.headers,
+      abort: () => {
+        clearTimers();
+        controller.abort();
+      },
+    };
+  } catch (err) {
+    clearTimers();
+    throw err;
   }
 }
