@@ -28,10 +28,12 @@
     </dict>
     <key>StartCalendarInterval</key>
     <dict>
+        <key>Weekday</key>
+        <integer>0</integer>
         <key>Hour</key>
-        <integer>3</integer>
+        <integer>14</integer>
         <key>Minute</key>
-        <integer>40</integer>
+        <integer>30</integer>
     </dict>
     <key>StandardOutPath</key>
     <string>__HOME__/Library/Logs/dalton-db-offsite.out.log</string>

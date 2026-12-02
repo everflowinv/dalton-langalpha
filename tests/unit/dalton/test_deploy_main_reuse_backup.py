@@ -95,11 +95,30 @@ exit 0
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     backup_log.write_text(f"{now_str} ok  16G /backups/recent.dump\n")
     basebackup_dir = tmp_path / "pg-base"
+    recent_full_id = "full-20261201-090000Z-weekly"
+    recent_full_dir = basebackup_dir / recent_full_id
     recent_phys_id = "incr-20261202-090000Z-scheduled"
     recent_phys_dir = basebackup_dir / recent_phys_id
     recent_meta_dir = basebackup_dir / "meta"
+    recent_full_dir.mkdir(parents=True, exist_ok=True)
     recent_phys_dir.mkdir(parents=True, exist_ok=True)
     recent_meta_dir.mkdir(parents=True, exist_ok=True)
+    recent_full_manifest = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"full-20261201-090000Z-weekly"}\n'
+    (recent_full_dir / "backup_manifest").write_bytes(recent_full_manifest)
+    (recent_meta_dir / f"{recent_full_id}.json").write_text(
+        json.dumps(
+            {
+                "backup_id": recent_full_id,
+                "kind": "full",
+                "tag": "weekly",
+                "chain_full_id": recent_full_id,
+                "parent_id": None,
+                "verified": True,
+                "manifest_sha256": hashlib.sha256(recent_full_manifest).hexdigest(),
+            }
+        ),
+        encoding="utf-8",
+    )
     recent_manifest = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"incr-20261202-090000Z-scheduled"}\n'
     (recent_phys_dir / "backup_manifest").write_bytes(recent_manifest)
     (recent_meta_dir / f"{recent_phys_id}.json").write_text(
@@ -108,6 +127,8 @@ exit 0
                 "backup_id": recent_phys_id,
                 "kind": "incremental",
                 "tag": "scheduled",
+                "chain_full_id": recent_full_id,
+                "parent_id": recent_full_id,
                 "verified": True,
                 "manifest_sha256": hashlib.sha256(recent_manifest).hexdigest(),
             }
@@ -1333,10 +1354,12 @@ def _write_fake_incremental_script(
     trace_file: Path,
     *,
     backup_id: str = "incr-20261202-153000Z-deploy",
+    full_id: str = "full-20261201-090000Z-weekly",
     fail_rc: int = 0,
     corrupt_manifest: bool = False,
 ) -> Path:
     script_path.parent.mkdir(parents=True, exist_ok=True)
+    fdir = base_dir / full_id
     bdir = base_dir / backup_id
     meta_dir = base_dir / "meta"
     script_path.write_text(
@@ -1347,13 +1370,16 @@ if [ "{fail_rc}" -ne 0 ]; then
   echo "$(date '+%F %T') fail rc={fail_rc} mode=incremental tag=deploy simulated incremental failure"
   exit "{fail_rc}"
 fi
-mkdir -p "{bdir}" "{meta_dir}"
+mkdir -p "{fdir}" "{bdir}" "{meta_dir}"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"{full_id}"}}\\n' > "{fdir}/backup_manifest"
+_fsha="$(shasum -a 256 "{fdir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"{full_id}","kind":"full","tag":"weekly","chain_full_id":"{full_id}","parent_id":null,"verified":true,"manifest_sha256":"%s"}}\\n' "$_fsha" > "{meta_dir}/{full_id}.json"
 printf '{{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"{backup_id}"}}\\n' > "{bdir}/backup_manifest"
 _msha="$(shasum -a 256 "{bdir}/backup_manifest" | awk '{{print $1}}')"
 if [ "{1 if corrupt_manifest else 0}" = "1" ]; then
   _msha="0000000000000000000000000000000000000000000000000000000000000000"
 fi
-printf '{{"backup_id":"{backup_id}","kind":"incremental","tag":"deploy","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{meta_dir}/{backup_id}.json"
+printf '{{"backup_id":"{backup_id}","kind":"incremental","tag":"deploy","chain_full_id":"{full_id}","parent_id":"{full_id}","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{meta_dir}/{backup_id}.json"
 echo "$(date '+%F %T') ok  32.0M {bdir} id={backup_id} kind=incremental tag=deploy verified=true"
 """,
         encoding="utf-8",
@@ -1450,11 +1476,30 @@ def test_run_deploy_main_reuse_backup_only_reuses_verified_physical_backups_and_
     subprocess.run(["git", "-C", str(seed2), "push", "-q", "origin", "dalton/main"], check=True)
 
     base_dir2 = c2 / "pg-base-2"
+    full_id2 = "full-20261201-093000Z-weekly"
+    full_dir2 = base_dir2 / full_id2
     incr_id2 = "incr-20261202-093000Z-scheduled"
     incr_dir2 = base_dir2 / incr_id2
     meta_dir2 = base_dir2 / "meta"
+    full_dir2.mkdir(parents=True)
     incr_dir2.mkdir(parents=True)
     meta_dir2.mkdir(parents=True)
+    full_manifest2 = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"full-20261201-093000Z-weekly"}\n'
+    (full_dir2 / "backup_manifest").write_bytes(full_manifest2)
+    (meta_dir2 / f"{full_id2}.json").write_text(
+        json.dumps(
+            {
+                "backup_id": full_id2,
+                "kind": "full",
+                "tag": "weekly",
+                "chain_full_id": full_id2,
+                "parent_id": None,
+                "verified": True,
+                "manifest_sha256": hashlib.sha256(full_manifest2).hexdigest(),
+            }
+        ),
+        encoding="utf-8",
+    )
     manifest_bytes2 = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"incr-20261202-093000Z-scheduled"}\n'
     (incr_dir2 / "backup_manifest").write_bytes(manifest_bytes2)
     (meta_dir2 / f"{incr_id2}.json").write_text(
@@ -1463,6 +1508,8 @@ def test_run_deploy_main_reuse_backup_only_reuses_verified_physical_backups_and_
                 "backup_id": incr_id2,
                 "kind": "incremental",
                 "tag": "scheduled",
+                "chain_full_id": full_id2,
+                "parent_id": full_id2,
                 "verified": True,
                 "manifest_sha256": hashlib.sha256(manifest_bytes2).hexdigest(),
             }
@@ -1515,6 +1562,8 @@ def test_run_deploy_main_reuse_backup_only_reuses_verified_physical_backups_and_
                 "backup_id": full_id3,
                 "kind": "full",
                 "tag": "weekly",
+                "chain_full_id": full_id3,
+                "parent_id": None,
                 "verified": True,
                 "manifest_sha256": hashlib.sha256(manifest_bytes3).hexdigest(),
             }
@@ -1716,12 +1765,29 @@ def test_rollback_hints_and_usage_reflect_physical_backup_only(
     assert "AUTO-REVERT ABORTED" in res.stdout
     assert f"backup_kind=incremental, backup_id={incr_id}, backup_path={incr_dir}" in res.stdout
     assert "bash scripts/dalton/ops/prod/pg_incremental_backup.sh --incremental --tag pre-revert" in res.stdout
-    assert "dalton-pg-basebackup.log" in res.stdout
-    assert f"bash scripts/dalton/ops/prod/pg_incremental_restore.sh --target {incr_id}" in res.stdout
+    assert "verified=true" in res.stdout
+    assert "tail -n 3 ~/Library/Logs/dalton-pg-basebackup.log" not in res.stdout
+    assert "停写后的当前库快照" in res.stdout
+    assert "恢复到部署前" in res.stdout
+    assert f'bash scripts/dalton/ops/prod/pg_incremental_restore.sh --target {incr_id} --backup-dir "{base_dir}"' in res.stdout
+    assert "--target <backup_id>" not in res.stdout
     assert "scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md" in res.stdout
     assert "com.dalton.pg-backup" not in res.stdout
     assert "完整逻辑导出" not in res.stdout
     assert not Path(ctx["launchctl_trace"]).exists()
+
+    # Manual revert instructions with empty DEPLOY_BACKUP_ID must NOT print <backup_id> placeholder
+    no_id_res = _run(
+        f'REPO_ROOT="{ctx["repo"]}"; PRE_FF="{ctx["v1"]}"; TARGET="{ctx["v1"]}"; '
+        f'DEPLOY_BACKUP_ID=""; DEPLOY_BACKUP_PATH=""; PRE_FF_DALTON_REV=""; PRE_FF_UPSTREAM_REV=""; '
+        f'get_dalton_alembic_version() {{ return 1; }}; get_upstream_alembic_version() {{ return 1; }}; '
+        f'_print_manual_revert_instructions "测试原因" "{ctx["v1"]}" "" ""',
+        cwd=Path(ctx["repo"]),
+    )
+    assert no_id_res.returncode == 0, no_id_res.stderr
+    assert "<backup_id>" not in no_id_res.stdout
+    assert "未记录部署前物理还原点 ID" in no_id_res.stdout
+    assert "tail -n 3 ~/Library/Logs/dalton-pg-basebackup.log" not in no_id_res.stdout
 
 
 def test_dump_migration_heads_succeeds_under_pipefail_without_sigpipe(tmp_path: Path) -> None:
@@ -1764,3 +1830,334 @@ exit 0
     )
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip() == "dalton=d069 upstream=156"
+
+
+def _write_physical_backup_node(
+    base_dir: Path,
+    *,
+    backup_id: str,
+    kind: str,
+    chain_full_id: str,
+    parent_id: str | None,
+    manifest_bytes: bytes | None = None,
+    manifest_sha256: str | None = None,
+    verified: bool = True,
+) -> Path:
+    bdir = base_dir / backup_id
+    meta_dir = base_dir / "meta"
+    bdir.mkdir(parents=True, exist_ok=True)
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    raw = manifest_bytes if manifest_bytes is not None else (
+        f'{{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"{backup_id}"}}\n'.encode("utf-8")
+    )
+    (bdir / "backup_manifest").write_bytes(raw)
+    sha = hashlib.sha256(raw).hexdigest() if manifest_sha256 is None else manifest_sha256
+    (meta_dir / f"{backup_id}.json").write_text(
+        json.dumps(
+            {
+                "backup_id": backup_id,
+                "kind": kind,
+                "tag": "scheduled",
+                "chain_full_id": chain_full_id,
+                "parent_id": parent_id,
+                "verified": verified,
+                "manifest_sha256": sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return bdir
+
+
+def test_verify_incremental_backup_artifact_validates_full_chain_parent_and_meta_dir(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    base_dir = tmp_path / "pg-base"
+    full_id = "full-20261201-010000Z-weekly"
+    incr1_id = "incr-20261202-010000Z-scheduled"
+    incr2_id = "incr-20261202-060000Z-scheduled"
+
+    full_dir = _write_physical_backup_node(
+        base_dir, backup_id=full_id, kind="full", chain_full_id=full_id, parent_id=None
+    )
+    _write_physical_backup_node(
+        base_dir, backup_id=incr1_id, kind="incremental", chain_full_id=full_id, parent_id=full_id
+    )
+    incr2_dir = _write_physical_backup_node(
+        base_dir, backup_id=incr2_id, kind="incremental", chain_full_id=full_id, parent_id=incr1_id
+    )
+    ok_line = f"2026-12-02 06:00:00 ok  32.0M {incr2_dir} id={incr2_id} kind=incremental tag=scheduled verified=true"
+
+    # 1. Complete chain full -> incr1 -> incr2 passes
+    r_ok = _run(f'REPO_ROOT="{_REPO_ROOT}"; _verify_incremental_backup_artifact "{ok_line}"')
+    assert r_ok.returncode == 0, r_ok.stderr
+
+    # 2. Missing manifest_sha256 in metadata fails
+    meta_incr2 = base_dir / "meta" / f"{incr2_id}.json"
+    orig_meta2 = meta_incr2.read_text(encoding="utf-8")
+    meta2_no_sha = json.loads(orig_meta2)
+    meta2_no_sha["manifest_sha256"] = ""
+    meta_incr2.write_text(json.dumps(meta2_no_sha), encoding="utf-8")
+    r_no_sha = _run(f'REPO_ROOT="{_REPO_ROOT}"; _verify_incremental_backup_artifact "{ok_line}"')
+    assert r_no_sha.returncode != 0
+    assert "manifest_sha256" in r_no_sha.stderr
+    meta_incr2.write_text(orig_meta2, encoding="utf-8")
+
+    # 3. Missing intermediate incremental metadata fails
+    meta_incr1 = base_dir / "meta" / f"{incr1_id}.json"
+    orig_meta1 = meta_incr1.read_text(encoding="utf-8")
+    meta_incr1.unlink()
+    r_mid_missing = _run(f'REPO_ROOT="{_REPO_ROOT}"; _verify_incremental_backup_artifact "{ok_line}"')
+    assert r_mid_missing.returncode != 0
+    assert "chain verification failed" in r_mid_missing.stderr
+    meta_incr1.write_text(orig_meta1, encoding="utf-8")
+
+    # 4. Missing parent full backup directory fails
+    shutil.rmtree(full_dir)
+    r_parent_dir_missing = _run(f'REPO_ROOT="{_REPO_ROOT}"; _verify_incremental_backup_artifact "{ok_line}"')
+    assert r_parent_dir_missing.returncode != 0
+    assert "chain verification failed" in r_parent_dir_missing.stderr
+
+    # 5. Missing meta/ directory entirely fails
+    shutil.rmtree(base_dir / "meta")
+    r_meta_dir_missing = _run(f'REPO_ROOT="{_REPO_ROOT}"; _verify_incremental_backup_artifact "{ok_line}"')
+    assert r_meta_dir_missing.returncode != 0
+    assert "metadata directory missing" in r_meta_dir_missing.stderr
+
+
+def test_reuse_backup_picks_newest_valid_candidate_in_window_before_fresh_backup(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    ts_older = (datetime.now() - timedelta(minutes=90)).strftime("%Y-%m-%d %H:%M:%S")
+    ts_newer = (datetime.now() - timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
+
+    # Case A: Newest ok entry in window has a broken parent chain, older full in window is intact ->
+    # picks the older valid full backup without taking a fresh incremental backup.
+    c1 = tmp_path / "fallback_to_older_valid"
+    c1.mkdir()
+    ctx1 = _setup_deploy_env(c1)
+    seed1 = Path(ctx1["seed"])
+    (seed1 / "app.py").write_text("v2-code-only\n")
+    subprocess.run(["git", "-C", str(seed1), "commit", "-qam", "v2"], check=True)
+    subprocess.run(["git", "-C", str(seed1), "push", "-q", "origin", "dalton/main"], check=True)
+
+    bdir1 = c1 / "pg-base-candidates"
+    good_full_id = "full-20261202-090000Z-weekly"
+    good_full_dir = _write_physical_backup_node(
+        bdir1, backup_id=good_full_id, kind="full", chain_full_id=good_full_id, parent_id=None
+    )
+    missing_full_id = "full-20261201-090000Z-deleted"
+    broken_incr_id = "incr-20261202-101000Z-scheduled"
+    broken_incr_dir = _write_physical_backup_node(
+        bdir1,
+        backup_id=broken_incr_id,
+        kind="incremental",
+        chain_full_id=missing_full_id,
+        parent_id=missing_full_id,
+    )
+    log1 = c1 / "basebackup-candidates.log"
+    log1.write_text(
+        f"{ts_older} ok  4.0G {good_full_dir} id={good_full_id} kind=full tag=weekly verified=true\n"
+        f"{ts_newer} ok  32.0M {broken_incr_dir} id={broken_incr_id} kind=incremental tag=scheduled verified=true\n",
+        encoding="utf-8",
+    )
+
+    res1 = _run_deploy(
+        ctx1,
+        c1,
+        args="--reuse-backup-minutes 240",
+        extra_env={"DALTON_PG_BASEBACKUP_LOG": str(log1)},
+    )
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    assert "artifact verification failed:" in res1.stdout
+    assert f"backup: reusing (no migrations to deploy, full physical backup within 240 min):" in res1.stdout
+    assert f"backup_kind=full, backup_id={good_full_id}, backup_path={good_full_dir}" in res1.stdout
+    assert not Path(ctx1["incr_trace"]).exists()
+
+    # Case B: All candidates in window fail verification -> takes a fresh incremental physical backup.
+    shutil.rmtree(good_full_dir)
+    c2 = tmp_path / "all_candidates_invalid"
+    c2.mkdir()
+    ctx2 = _setup_deploy_env(c2)
+    seed2 = Path(ctx2["seed"])
+    (seed2 / "app.py").write_text("v2-code-only\n")
+    subprocess.run(["git", "-C", str(seed2), "commit", "-qam", "v2"], check=True)
+    subprocess.run(["git", "-C", str(seed2), "push", "-q", "origin", "dalton/main"], check=True)
+
+    res2 = _run_deploy(
+        ctx2,
+        c2,
+        args="--reuse-backup-minutes 240",
+        extra_env={"DALTON_PG_BASEBACKUP_LOG": str(log1)},
+    )
+    assert res2.returncode == 0, res2.stdout + res2.stderr
+    assert "backup: reusing (" not in res2.stdout
+    assert "taking a fresh incremental physical backup" in res2.stdout
+    assert Path(ctx2["incr_trace"]).read_text(encoding="utf-8").splitlines() == ["--incremental --tag deploy"]
+
+
+def test_resumed_deploy_without_backup_id_takes_physical_backup_or_aborts_before_restart(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    def _run_resumed_case(case_dir: Path, *, backup_fail_rc: int) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+        case_dir.mkdir()
+        ctx = _setup_deploy_env(case_dir)
+        seed = Path(ctx["seed"])
+        repo = Path(ctx["repo"])
+        v1 = str(ctx["v1"])
+
+        (seed / "src/dalton/migrations/versions/d041_switch.py").write_text(
+            "revision = 'd041'\ndown_revision = 'd040'\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "v2 migration"], check=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "dalton/main"], check=True)
+        v2 = subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True).strip()
+        # Old script already fast-forwarded working tree to TARGET before re-exec
+        subprocess.run(["git", "-C", str(repo), "pull", "-q", "--ff-only"], check=True)
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == v2
+
+        events_trace = case_dir / "events.trace"
+        (Path(ctx["fake_bin"]) / "docker").write_text(
+            f"""#!/bin/bash
+echo "docker:$*" >> "{events_trace}"
+case "$1" in
+  exec)
+    if echo "$*" | grep -q "src.server.ops.drain"; then
+      if echo "$*" | grep -q " status"; then
+        echo '{{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}}'
+      else
+        echo '{{"draining":true}}'
+      fi
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_STOPPED"; then
+      echo "DALTON_DRAIN_STOPPED"
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_RESTARTING"; then
+      echo "DALTON_DRAIN_RESTARTING"
+      exit 0
+    elif echo "$*" | grep -q "alembic_version_dalton"; then
+      echo "d041"
+      exit 0
+    elif echo "$*" | grep -q "alembic_version"; then
+      echo "146"
+      exit 0
+    fi
+    ;;
+esac
+exit 0
+""",
+            encoding="utf-8",
+        )
+        (Path(ctx["fake_bin"]) / "docker").chmod(0o755)
+
+        incr_trace = case_dir / "resumed_incr.trace"
+        incr_script = case_dir / "resumed_incr_backup.sh"
+        incr_id = "incr-20261202-resumed-switch"
+        _write_fake_incremental_script(
+            incr_script,
+            case_dir / "pg-base-resumed",
+            incr_trace,
+            backup_id=incr_id,
+            fail_rc=backup_fail_rc,
+        )
+        # Also record backup invocation order into events_trace
+        orig_incr = incr_script.read_text(encoding="utf-8")
+        incr_script.write_text(
+            orig_incr.replace(
+                f'echo "$*" >> "{incr_trace}"',
+                f'echo "$*" >> "{incr_trace}"\necho "backup:$*" >> "{events_trace}"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        incr_script.chmod(0o755)
+
+        # Legacy protocol-2 state file WITHOUT DEPLOY_BACKUP_ID / DEPLOY_BACKUP_KIND / DEPLOY_BACKUP_PATH
+        state_file = case_dir / "legacy_state.env"
+        state_file.write_text(
+            "DEPLOY_RESUME_PROTOCOL=2\n"
+            "DEPLOY_FF_DONE=1\n"
+            f"PRE_FF={v1}\n"
+            f"TARGET={v2}\n"
+            "PRE_FF_DALTON_REV=d040\n"
+            "PRE_FF_UPSTREAM_REV=146\n"
+            "DEPLOY_TARGET_HEADS=d041 146\n"
+            "DEPLOY_BACKUP_STATUS=fresh\n"
+            "HAD_PREEXISTING_GATEWAY_PENDING=0\n"
+            "PREV_DEPLOYED_GATEWAY_TREE=\n"
+            "TARGET_GATEWAY_TREE=\n"
+            "PRE_FF_GATEWAY_TREE=\n"
+            "DEPLOY_GATEWAY=0\n",
+            encoding="utf-8",
+        )
+        lock_file = case_dir / "deploy.lock"
+        lock_file.write_text("", encoding="utf-8")
+
+        helper = (
+            "import fcntl, json, os, subprocess, sys\n"
+            "lock_file, script, args_json = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "os.ftruncate(fd, 0)\n"
+            "os.lseek(fd, 0, os.SEEK_SET)\n"
+            "os.write(fd, f'pid={os.getpid()} started=2026-12-02T00:00:00Z\\n'.encode())\n"
+            "os.dup2(fd, 9)\n"
+            "os.set_inheritable(9, True)\n"
+            "env = dict(os.environ)\n"
+            "env['DALTON_DEPLOY_LOCK_HELD_FD'] = '9'\n"
+            "env['DALTON_DEPLOY_LOCK_OWNER_PID'] = str(os.getpid())\n"
+            "res = subprocess.run(['bash', script, *json.loads(args_json)], env=env, pass_fds=(9,))\n"
+            "sys.exit(res.returncode)\n"
+        )
+        env = {
+            "PATH": f"{ctx['fake_bin']}:/bin:/usr/bin",
+            "HOME": str(case_dir),
+            "DALTON_REPO_ROOT": str(repo),
+            "DALTON_DEPLOY_LOCK_FILE": str(lock_file),
+            "DALTON_DEPLOY_REEXECED": v2,
+            "DALTON_DEPLOY_STATE_FILE": str(state_file),
+            "DALTON_PG_BASEBACKUP_LOG": str(case_dir / "resumed-basebackup.log"),
+            "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(case_dir / "resumed-detail.log"),
+            "DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(incr_script),
+            "DALTON_WAIT_IDLE_SCRIPT": str(ctx["wait_idle"]),
+            "DALTON_ALEMBIC_QUERY_RETRY_DELAY_S": "0",
+        }
+        res = subprocess.run(
+            [sys.executable, "-c", helper, str(lock_file), str(_DEPLOY_SCRIPT), json.dumps(["--local-build"])],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res, incr_trace, events_trace
+
+    # Case A: Legacy resumed state lacks DEPLOY_BACKUP_ID -> takes physical backup BEFORE backend restart
+    res_ok, trace_ok, events_ok = _run_resumed_case(tmp_path / "resumed_ok", backup_fail_rc=0)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert trace_ok.read_text(encoding="utf-8").splitlines() == ["--incremental --tag deploy"]
+    assert "backup_kind=incremental, backup_id=incr-20261202-resumed-switch" in res_ok.stdout
+    ev_lines_ok = events_ok.read_text(encoding="utf-8").splitlines()
+    backup_idx = next(i for i, line in enumerate(ev_lines_ok) if line.startswith("backup:"))
+    restart_indices = [
+        i for i, line in enumerate(ev_lines_ok)
+        if "restart dalton-langalpha-backend-1" in line or "compose up" in line
+    ]
+    assert restart_indices and backup_idx < min(restart_indices)
+
+    # Case B: Physical backup fails on resumed deploy -> aborts before restart/migrations, no <backup_id>
+    res_fail, trace_fail, events_fail = _run_resumed_case(tmp_path / "resumed_fail", backup_fail_rc=1)
+    assert res_fail.returncode != 0
+    assert trace_fail.read_text(encoding="utf-8").splitlines() == ["--incremental --tag deploy"]
+    assert "no physical restore point ID obtained on resumed deploy" in res_fail.stderr
+    assert "<backup_id>" not in res_fail.stdout
+    assert "<backup_id>" not in res_fail.stderr
+    ev_text_fail = events_fail.read_text(encoding="utf-8") if events_fail.exists() else ""
+    assert "restart dalton-langalpha-backend-1" not in ev_text_fail
+    assert "compose up" not in ev_text_fail

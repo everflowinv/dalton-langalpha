@@ -95,6 +95,28 @@ _resolve_pg_incremental_backup_script() {
   fi
 }
 
+_resolve_pg_incremental_lib() {
+  if [ -n "${DALTON_PG_INCREMENTAL_LIB:-}" ]; then
+    printf '%s' "$DALTON_PG_INCREMENTAL_LIB"
+  elif [ -f "${REPO_ROOT}/scripts/standalone/pg_incremental_lib.py" ]; then
+    printf '%s' "${REPO_ROOT}/scripts/standalone/pg_incremental_lib.py"
+  elif [ -f "${SCRIPT_DIR}/../../../../scripts/standalone/pg_incremental_lib.py" ]; then
+    printf '%s' "${SCRIPT_DIR}/../../../../scripts/standalone/pg_incremental_lib.py"
+  fi
+}
+
+_resolve_deploy_backup_root() {
+  if [ -n "${DEPLOY_BACKUP_PATH:-}" ]; then
+    dirname "$DEPLOY_BACKUP_PATH"
+  elif [ -n "${DALTON_PG_BASE_BACKUP_DIR:-}" ]; then
+    printf '%s\n' "$DALTON_PG_BASE_BACKUP_DIR"
+  elif [ -n "${DALTON_BACKUP_ROOT:-}" ]; then
+    printf '%s\n' "${DALTON_BACKUP_ROOT}/pg-base"
+  else
+    printf '%s\n' "${DALTON_EXTERNAL_MOUNT_ROOT:-/Volumes/EveSSD}/Dalton/backups/pg-base"
+  fi
+}
+
 usage() {
   cat <<'EOF'
 Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [--recreate] [--wait-full-idle] [--expect-migration dNNN] [--reuse-backup-minutes N]
@@ -5890,14 +5912,15 @@ _format_deploy_record() {
 
 _print_backup_restore_hint() {
   if [ "${DEPLOY_BACKUP_KIND:-}" = "incremental" ] || [ "${DEPLOY_BACKUP_KIND:-}" = "full" ]; then
-    local kind_label="增量物理备份"
+    local kind_label="增量物理备份" backup_root=""
     [ "${DEPLOY_BACKUP_KIND:-}" = "full" ] && kind_label="全量物理备份"
+    backup_root=$(_resolve_deploy_backup_root)
     echo "  本次部署还原点（${kind_label}，仅含 PostgreSQL 数据库）: kind=${DEPLOY_BACKUP_KIND}, id=${DEPLOY_BACKUP_ID:-未知}, path=${DEPLOY_BACKUP_PATH:-未知}"
     echo "  物理备份恢复/隔离核查用法（与 scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md 对齐）："
     if [ -n "${DEPLOY_BACKUP_ID:-}" ]; then
-      echo "     bash scripts/dalton/ops/prod/pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID}   # 隔离合成并启动临时容器核查（核查完按末尾 Cleanup 命令清理；演练自动清理可加 --cleanup）"
+      echo "     bash scripts/dalton/ops/prod/pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID} --backup-dir \"${backup_root}\"   # 隔离合成并启动临时容器核查（核查完按末尾 Cleanup 命令清理；演练自动清理可加 --cleanup）"
     else
-      echo "     bash scripts/dalton/ops/prod/pg_incremental_restore.sh   # 隔离合成至最新还原点并启动临时容器（演练自动清理可加 --cleanup）"
+      echo "     （未记录部署前物理还原点 ID；请先核对备份目录 ${backup_root} 中可用的物理还原点后再执行 pg_incremental_restore.sh）"
     fi
   fi
 }
@@ -6279,15 +6302,23 @@ _print_manual_revert_instructions() {
   echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT count(*) FROM pg_stat_activity WHERE datname='postgres' AND state <> 'idle' AND pid <> pg_backend_pid()\"   # 应为 0（原后端的迁移会话已结束）；不为 0 就等待后再查"
   echo "4. 【方案 B】核实数据库目标：生产后端使用 compose 内 postgres 服务的 postgres 库。下面输出的 DB_HOST 不是 postgres、或 DB_NAME 不是 postgres（或未显示）时，本说明的版本读取、备份与降级命令都不适用，停下来人工处理："
   echo "     docker compose config backend | grep -E 'DB_(HOST|PORT|NAME)'"
-  echo "5. 【方案 B】取增量物理还原点并确认输出 ' ok '（verified=true），然后在后端已停的状态下读取实际版本："
-  echo "     bash scripts/dalton/ops/prod/pg_incremental_backup.sh --incremental --tag pre-revert   # 增量物理还原点（确认输出 ok 且 verified=true 后再继续；时间须晚于第 3 步停写）"
-  echo "     tail -n 3 ~/Library/Logs/dalton-pg-basebackup.log   # 查看物理备份记录（确认最新 ' ok ' 晚于第 3 步停写）"
+  local backup_root=""
+  backup_root=$(_resolve_deploy_backup_root)
+  echo "5. 【方案 B】在后端已停的状态下取停写后的当前库快照（tag=pre-revert），以本次命令退出码为 0 且标准输出里的 'ok ... verified=true' 为准并记下其 id= 值（pre-revert 是停写后的当前库快照，勿与部署前还原点混淆），再读取当前实际版本："
+  echo "     bash scripts/dalton/ops/prod/pg_incremental_backup.sh --incremental --tag pre-revert   # 停写后的当前库快照（以本次标准输出 ok ... verified=true 为准并记下其 ID，退出非 0 即停止）"
   echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version_dalton\""
   echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version\""
-  echo "   如需在隔离容器内核查或从本次物理还原点恢复数据库（详见 scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md）："
-  echo "     bash scripts/dalton/ops/prod/pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID:-<backup_id>}"
-  if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ]; then
-    echo "   部署前版本未能读取：用部署前的备份（上方 pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID:-<backup_id>} 启临时容器）核实两条链的版本后再决定降级目标；不要仅凭 git 文件推断。"
+  if [ -n "${DEPLOY_BACKUP_ID:-}" ]; then
+    echo "   如需在隔离容器内核查或恢复到部署前状态，请使用部署前的 ${DEPLOY_BACKUP_ID}（用于恢复到部署前；pre-revert 是停写后的当前库快照；详见 scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md）："
+    echo "     bash scripts/dalton/ops/prod/pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID} --backup-dir \"${backup_root}\""
+    if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ]; then
+      echo "   部署前版本未能读取：用部署前的备份 ${DEPLOY_BACKUP_ID}（上方 pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID} --backup-dir \"${backup_root}\" 启临时容器）核实两条链的版本后再决定降级目标；不要仅凭 git 文件推断。"
+    fi
+  else
+    echo "   注意：本次部署未记录部署前物理还原点 ID（无可用的部署前物理恢复命令）；如需处理停写后的当前库快照，请按 scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md 使用上方 pre-revert 标准输出记录的 ID。"
+    if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ]; then
+      echo "   部署前版本未能读取且未记录部署前物理还原点 ID：请先在备份目录 ${backup_root} 中人工核实部署前的备份并启临时容器确认两条链版本后再决定降级目标；不要仅凭 git 文件推断。"
+    fi
   fi
   echo "6. 【方案 B】仅对读数高于部署前版本且决定回退迁移的链执行降级（在维护容器里用当前新代码的迁移文件；后端已停，不用 docker exec）。"
   echo "   降级会执行沿途每个迁移的 downgrade()，可能删除新版本已写入的表或列：先逐个阅读这些 downgrade()，需要保留的数据先导出，再执行："
@@ -6866,6 +6897,41 @@ recent_ok_backup() {
   printf '%s\n' "$line"
 }
 
+# Print all ' ok ' backup-log lines within $2 minutes of $3 (epoch seconds), ordered newest first.
+_recent_ok_backups_newest_first() {
+  local log="$1" max_min="$2" now="$3" py=""
+  [ -f "$log" ] && [ -r "$log" ] || return 1
+  py=$(_resolve_deploy_python) || return 1
+  "$py" - "$log" "$max_min" "$now" <<'PY'
+import datetime as dt
+import re
+import sys
+
+log_path, max_min_raw, now_raw = sys.argv[1:4]
+max_min = int(max_min_raw)
+now = int(now_raw)
+pat = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+ok(?:\s|$)")
+cands = []
+with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+    for idx, raw in enumerate(fh):
+        line = raw.rstrip("\r\n").lstrip()
+        m = pat.match(line)
+        if not m:
+            continue
+        try:
+            epoch = int(dt.datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S").timestamp())
+        except ValueError:
+            continue
+        if epoch <= now and (now - epoch) <= max_min * 60:
+            cands.append((epoch, idx, line))
+if not cands:
+    sys.exit(1)
+cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+for _epoch, _idx, line in cands:
+    print(line)
+PY
+}
+
 _record_backup_from_line() {
   local line="$1" kind_hint="${2:-incremental}" tok="" parsed_id="" parsed_kind="" parsed_path=""
   parsed_path=$(awk '{print $5}' <<<"$line")
@@ -6883,8 +6949,10 @@ _record_backup_from_line() {
 
 # Verify an incremental/full physical backup summary line emitted by pg_incremental_backup.sh:
 #   "YYYY-mm-dd HH:MM:SS ok  <size> <backup_path> id=<id> kind=<full|incremental> tag=<tag> verified=true"
+# Reuses pg_incremental_lib.validate_backup_chain so full root, intermediate incrementals,
+# meta/<id>.json, and every manifest_sha256 in the chain are validated.
 _verify_incremental_backup_artifact() {
-  local line="$1" tok="" backup_id="" backup_kind="" backup_path="" verified="" meta_dir="" meta_file="" py=""
+  local line="$1" tok="" backup_id="" backup_kind="" backup_path="" verified="" base_dir="" meta_dir="" meta_file="" py="" incr_lib=""
   [ -n "$line" ] || return 1
   backup_path=$(awk '{print $5}' <<<"$line")
   for tok in $line; do
@@ -6910,22 +6978,49 @@ _verify_incremental_backup_artifact() {
     echo "backup: physical backup directory or backup_manifest missing (${backup_path})" >&2
     return 1
   fi
-  meta_dir="$(dirname "$backup_path")/meta"
+  base_dir="$(dirname "$backup_path")"
+  meta_dir="${base_dir}/meta"
   meta_file="${meta_dir}/${backup_id}.json"
-  if [ -d "$meta_dir" ]; then
-    if [ ! -f "$meta_file" ] || [ -L "$meta_file" ] || [ ! -s "$meta_file" ]; then
-      echo "backup: physical backup metadata missing (${meta_file})" >&2
-      return 1
-    fi
-    py=$(_resolve_deploy_python) || return 1
-    "$py" - "$backup_id" "$backup_kind" "$backup_path" "$meta_file" <<'PY'
-import hashlib
+  if [ ! -d "$meta_dir" ] || [ -L "$meta_dir" ]; then
+    echo "backup: physical backup metadata directory missing (${meta_dir})" >&2
+    return 1
+  fi
+  if [ ! -f "$meta_file" ] || [ -L "$meta_file" ] || [ ! -s "$meta_file" ]; then
+    echo "backup: physical backup metadata missing (${meta_file})" >&2
+    return 1
+  fi
+  incr_lib=$(_resolve_pg_incremental_lib)
+  if [ -z "$incr_lib" ] || [ ! -f "$incr_lib" ]; then
+    echo "backup: pg_incremental_lib.py not found for chain verification" >&2
+    return 1
+  fi
+  py=$(_resolve_deploy_python) || return 1
+  "$py" - "$backup_id" "$backup_kind" "$backup_path" "$meta_file" "$incr_lib" <<'PY'
+import importlib.util
 import json
 import sys
 from pathlib import Path
 
-backup_id, backup_kind, backup_path_raw, meta_file_raw = sys.argv[1:5]
+backup_id, backup_kind, backup_path_raw, meta_file_raw, incr_lib_raw = sys.argv[1:6]
+backup_path = Path(backup_path_raw)
+base_dir = backup_path.parent
 meta_path = Path(meta_file_raw)
+
+if backup_path.name != backup_id:
+    print(
+        f"backup: physical backup directory name mismatch ({backup_path.name} != {backup_id})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+spec = importlib.util.spec_from_file_location("_deploy_pg_incremental_lib", incr_lib_raw)
+if spec is None or spec.loader is None:
+    print(f"backup: failed to load pg_incremental_lib from {incr_lib_raw}", file=sys.stderr)
+    sys.exit(1)
+lib = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = lib
+spec.loader.exec_module(lib)
+
 try:
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
 except Exception as exc:
@@ -6937,31 +7032,35 @@ if not isinstance(meta, dict):
 if str(meta.get("backup_id") or "").strip() != backup_id:
     print(f"backup: physical backup_id mismatch in {meta_path}", file=sys.stderr)
     sys.exit(1)
-meta_kind = str(meta.get("kind") or "").strip()
-if meta_kind and meta_kind != backup_kind:
+meta_kind = str(meta.get("kind") or "").strip().lower()
+if meta_kind != backup_kind:
     print(f"backup: physical backup kind mismatch in {meta_path} ({meta_kind} != {backup_kind})", file=sys.stderr)
     sys.exit(1)
 if meta.get("verified") is not True:
     print(f"backup: physical backup {backup_id} is not marked verified=true in metadata", file=sys.stderr)
     sys.exit(1)
 expected_sha = str(meta.get("manifest_sha256") or "").strip().lower()
-if expected_sha:
-    h = hashlib.sha256()
-    with (Path(backup_path_raw) / "backup_manifest").open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    actual_sha = h.hexdigest()
-    if actual_sha != expected_sha:
-        print(
-            f"backup: physical backup {backup_id} manifest SHA-256 mismatch "
-            f"(actual={actual_sha}, expected={expected_sha})",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+if not expected_sha:
+    print(f"backup: physical backup {backup_id} missing manifest_sha256 in {meta_path}", file=sys.stderr)
+    sys.exit(1)
+actual_sha = lib.compute_file_sha256(backup_path / "backup_manifest")
+if actual_sha != expected_sha:
+    print(
+        f"backup: physical backup {backup_id} manifest SHA-256 mismatch "
+        f"(actual={actual_sha}, expected={expected_sha})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+try:
+    target = lib.BackupRecord.from_dict(meta)
+    records = lib.load_backup_records(base_dir)
+    lib.validate_backup_chain(records, target, base_dir=base_dir)
+except Exception as exc:
+    print(f"backup: physical backup {backup_id} chain verification failed: {exc}", file=sys.stderr)
+    sys.exit(1)
 PY
-    return $?
-  fi
-  return 0
+  return $?
 }
 
 # Send a best-effort ops alert through the local channel gateway's /internal/ops-alerts
@@ -8811,9 +8910,14 @@ run_deploy_main() {
   trap '_on_deploy_interrupt_signal INT' INT
   trap '_on_deploy_interrupt_signal TERM' TERM
 
+  local BASEBACKUP_LOG="${DALTON_PG_BASEBACKUP_LOG:-$HOME/Library/Logs/dalton-pg-basebackup.log}"
   if [ -n "${DALTON_DEPLOY_REEXECED:-}" ] && [ -n "${DALTON_DEPLOY_STATE_FILE:-}" ]; then
     _verify_inherited_deploy_lock || exit 1
     _check_connectors_cutover_guard || { release_deploy_lock || true; exit 1; }
+    DEPLOY_BACKUP_STATUS=""
+    DEPLOY_BACKUP_KIND=""
+    DEPLOY_BACKUP_ID=""
+    DEPLOY_BACKUP_PATH=""
     _load_deploy_reexec_state "$DALTON_DEPLOY_STATE_FILE" || exit 1
     if [ "$DALTON_DEPLOY_REEXECED" != "$TARGET" ]; then
       echo "ERROR: DALTON_DEPLOY_REEXECED (${DALTON_DEPLOY_REEXECED}) does not match state TARGET (${TARGET})" >&2
@@ -8860,6 +8964,14 @@ run_deploy_main() {
     GATEWAY_SWITCH_RESTORE_FAILED=0
     ACTUAL_RESTORED_GATEWAY_TREE=""
     echo "$(date '+%T') resumed re-executed deploy script for ${TARGET} (protocol=${DEPLOY_RESUME_PROTOCOL}, PRE_FF=${PRE_FF}, backup=${DEPLOY_BACKUP_STATUS:-done})"
+    if [ -z "${DEPLOY_BACKUP_ID:-}" ]; then
+      echo "$(date '+%T') backup: resumed deploy state has no physical backup id (first-time switch from legacy script); taking pre-deploy incremental physical backup before restart/migrations"
+      if ! _run_predeploy_incremental_backup "$BASEBACKUP_LOG" || [ -z "${DEPLOY_BACKUP_ID:-}" ]; then
+        echo "ERROR: backup: no physical restore point ID obtained on resumed deploy; aborting before restart/migrations (production untouched)" >&2
+        release_deploy_lock || true
+        exit 1
+      fi
+    fi
   else
     _acquire_deploy_lock || exit 1
     if ! _check_connectors_cutover_guard; then
@@ -8934,23 +9046,25 @@ run_deploy_main() {
     check_clean_migration_dirs || { release_deploy_lock || true; exit 1; }
     target_heads=$(target_migration_heads "$TARGET") || { echo "ERROR: failed to resolve unique migration heads for target ${TARGET}, abort" >&2; release_deploy_lock || true; exit 1; }
     echo "target migration heads: ${target_heads}"
-    local BASEBACKUP_LOG="${DALTON_PG_BASEBACKUP_LOG:-$HOME/Library/Logs/dalton-pg-basebackup.log}"
     reused=""
     local reused_kind=""
     local reuse_verify_failed=0
     if [ -n "$REUSE_BACKUP_MIN" ] && no_pending_migrations "$TARGET"; then
-      local reuse_now="" reused_phys="" reuse_verify_err="" reuse_reason=""
+      local reuse_now="" cand_phys="" reuse_verify_err="" reuse_reason=""
       reuse_now=$(date +%s)
-      reused_phys=$(recent_ok_backup "$BASEBACKUP_LOG" "$REUSE_BACKUP_MIN" "$reuse_now") || reused_phys=""
-      if [ -n "$reused_phys" ]; then
-        if ! reuse_verify_err=$(_verify_incremental_backup_artifact "$reused_phys" 2>&1); then
+      while IFS= read -r cand_phys; do
+        [ -n "$cand_phys" ] || continue
+        if ! reuse_verify_err=$(_verify_incremental_backup_artifact "$cand_phys" 2>&1); then
           reuse_verify_failed=1
           reuse_reason=$(printf '%s\n' "$reuse_verify_err" | tr '\n' ' ' | sed -e 's/[[:space:]]*$//')
-          echo "backup: cannot reuse candidate physical backup (artifact verification failed: ${reuse_reason:-unknown}); taking a fresh incremental physical backup"
-          reused_phys=""
+          echo "backup: cannot reuse candidate physical backup (artifact verification failed: ${reuse_reason:-unknown}); checking older candidates"
         else
-          reused="$reused_phys"
+          reused="$cand_phys"
+          break
         fi
+      done < <(_recent_ok_backups_newest_first "$BASEBACKUP_LOG" "$REUSE_BACKUP_MIN" "$reuse_now" || true)
+      if [ -z "$reused" ] && [ "$reuse_verify_failed" -eq 1 ]; then
+        echo "backup: no verified physical backup within ${REUSE_BACKUP_MIN} min passed verification; taking a fresh incremental physical backup"
       fi
     fi
     if [ -n "$reused" ]; then

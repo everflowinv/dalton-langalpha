@@ -5350,13 +5350,32 @@ def test_r5_deploy_main_wait_requires_exact_set_id_and_verifies_complete_backup_
     from tests.unit.dalton.test_deploy_main_reuse_backup import _run, _run_deploy, _setup_deploy_env
 
     # 1. _verify_incremental_backup_artifact validates verified=true, kind=incremental|full,
-    #    backup_manifest existence, metadata JSON, and manifest_sha256 digest.
+    #    backup_manifest existence, metadata JSON, manifest_sha256 digest, and full parent chain.
     phys_root = tmp_path / "phys-base"
+    full_id = "full-20261201-120000Z-weekly"
+    full_dir = phys_root / full_id
     bid = "incr-20261202-120000Z-deploy"
     bdir = phys_root / bid
     meta_dir = phys_root / "meta"
+    full_dir.mkdir(parents=True)
     bdir.mkdir(parents=True)
     meta_dir.mkdir(parents=True)
+    full_man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"full-20261201-120000Z-weekly"}\n'
+    (full_dir / "backup_manifest").write_bytes(full_man_bytes)
+    (meta_dir / f"{full_id}.json").write_text(
+        json.dumps(
+            {
+                "backup_id": full_id,
+                "kind": "full",
+                "tag": "weekly",
+                "chain_full_id": full_id,
+                "parent_id": None,
+                "verified": True,
+                "manifest_sha256": _sha(full_man_bytes),
+            }
+        ),
+        encoding="utf-8",
+    )
     man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"incr-20261202-120000Z-deploy"}\n'
     (bdir / "backup_manifest").write_bytes(man_bytes)
     meta_file = meta_dir / f"{bid}.json"
@@ -5366,6 +5385,8 @@ def test_r5_deploy_main_wait_requires_exact_set_id_and_verifies_complete_backup_
                 "backup_id": bid,
                 "kind": "incremental",
                 "tag": "deploy",
+                "chain_full_id": full_id,
+                "parent_id": full_id,
                 "verified": True,
                 "manifest_sha256": _sha(man_bytes),
             }
@@ -5696,13 +5717,32 @@ def test_r7_deploy_main_reuse_backup_verifies_artifact_and_re_backs_up_on_corrup
     incremental physical backup (never falling back to com.dalton.pg-backup)."""
     from tests.unit.dalton.test_deploy_main_reuse_backup import _run_deploy, _setup_deploy_env
 
-    # Build a complete verified physical backup on disk.
+    # Build a complete verified physical backup chain (full -> incr) on disk.
     phys_root = tmp_path / "reuse-phys"
+    full_id = "full-20261201-reuse-root"
+    full_dir = phys_root / full_id
     bid = "incr-20261202-reuse-1"
     bdir = phys_root / bid
     meta_dir = phys_root / "meta"
+    full_dir.mkdir(parents=True)
     bdir.mkdir(parents=True)
     meta_dir.mkdir(parents=True)
+    full_man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"full-20261201-reuse-root"}\n'
+    (full_dir / "backup_manifest").write_bytes(full_man_bytes)
+    (meta_dir / f"{full_id}.json").write_text(
+        json.dumps(
+            {
+                "backup_id": full_id,
+                "kind": "full",
+                "tag": "weekly",
+                "chain_full_id": full_id,
+                "parent_id": None,
+                "verified": True,
+                "manifest_sha256": _sha(full_man_bytes),
+            }
+        ),
+        encoding="utf-8",
+    )
     man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"incr-20261202-reuse-1"}\n'
     (bdir / "backup_manifest").write_bytes(man_bytes)
     meta_file = meta_dir / f"{bid}.json"
@@ -5712,6 +5752,8 @@ def test_r7_deploy_main_reuse_backup_verifies_artifact_and_re_backs_up_on_corrup
                 "backup_id": bid,
                 "kind": "incremental",
                 "tag": "scheduled",
+                "chain_full_id": full_id,
+                "parent_id": full_id,
                 "verified": True,
                 "manifest_sha256": _sha(man_bytes),
             }

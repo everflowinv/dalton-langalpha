@@ -177,12 +177,31 @@ exit 0
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     backup_log.write_text(f"{now_str} ok  16G /backups/recent.dump\n")
     basebackup_dir = tmp_path / "pg-base"
+    full_id = "full-20261202-gw-root"
+    full_dir = basebackup_dir / full_id
     phys_id = "incr-20261202-gw-recent"
     phys_dir = basebackup_dir / phys_id
     phys_meta = basebackup_dir / "meta"
+    full_dir.mkdir(parents=True, exist_ok=True)
     phys_dir.mkdir(parents=True, exist_ok=True)
     phys_meta.mkdir(parents=True, exist_ok=True)
-    man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2}\n'
+    full_man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2,"System-Identifier":"100001"}\n'
+    (full_dir / "backup_manifest").write_bytes(full_man_bytes)
+    (phys_meta / f"{full_id}.json").write_text(
+        json.dumps(
+            {
+                "backup_id": full_id,
+                "kind": "full",
+                "tag": "weekly",
+                "chain_full_id": full_id,
+                "parent_id": None,
+                "verified": True,
+                "manifest_sha256": hashlib.sha256(full_man_bytes).hexdigest(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2,"System-Identifier":"100001"}\n'
     (phys_dir / "backup_manifest").write_bytes(man_bytes)
     (phys_meta / f"{phys_id}.json").write_text(
         json.dumps(
@@ -190,6 +209,8 @@ exit 0
                 "backup_id": phys_id,
                 "kind": "incremental",
                 "tag": "scheduled",
+                "chain_full_id": full_id,
+                "parent_id": full_id,
                 "verified": True,
                 "manifest_sha256": hashlib.sha256(man_bytes).hexdigest(),
             }
@@ -207,9 +228,9 @@ exit 0
         f"""#!/bin/bash
 set -euo pipefail
 mkdir -p "{incr_dir}" "{phys_meta}"
-printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{incr_dir}/backup_manifest"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2,"System-Identifier":"100001"}}\\n' > "{incr_dir}/backup_manifest"
 _msha="$(shasum -a 256 "{incr_dir}/backup_manifest" | awk '{{print $1}}')"
-printf '{{"backup_id":"incr-gw-fresh","kind":"incremental","tag":"deploy","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{phys_meta}/incr-gw-fresh.json"
+printf '{{"backup_id":"incr-gw-fresh","kind":"incremental","tag":"deploy","chain_full_id":"{full_id}","parent_id":"{full_id}","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{phys_meta}/incr-gw-fresh.json"
 echo "{now_str} ok  32.0M {incr_dir} id=incr-gw-fresh kind=incremental tag=deploy verified=true"
 """,
         encoding="utf-8",
@@ -586,7 +607,7 @@ def test_usage_gitignore_and_parse_args_support_gateway_flag() -> None:
     assert ".deploy-current" in res.stdout
     assert ".deploy-deployed-tree" in res.stdout
 
-    header = "\n".join(_DEPLOY_SCRIPT.read_text(encoding="utf-8").splitlines()[:25])
+    header = "\n".join(_DEPLOY_SCRIPT.read_text(encoding="utf-8").splitlines()[:30])
     assert "--gateway" in header
     assert ".deploy-releases/" in header
     assert ".deploy-current" in header

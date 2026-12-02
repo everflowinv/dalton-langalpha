@@ -112,6 +112,8 @@ exit 0
     basebackup_log = tmp_path / "pg-basebackup.log"
     basebackup_dir = tmp_path / "pg-base"
     incr_script = tmp_path / "pg_incremental_backup.sh"
+    full_id = "full-20261202-drain-root"
+    full_bdir = basebackup_dir / full_id
     incr_id = "incr-20261202-drain-deploy"
     incr_bdir = basebackup_dir / incr_id
     incr_meta_dir = basebackup_dir / "meta"
@@ -119,10 +121,13 @@ exit 0
         f"""#!/bin/bash
 set -euo pipefail
 echo "pg_incremental_backup:$*" >> "{events_trace}"
-mkdir -p "{incr_bdir}" "{incr_meta_dir}"
+mkdir -p "{full_bdir}" "{incr_bdir}" "{incr_meta_dir}"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"{full_id}"}}\\n' > "{full_bdir}/backup_manifest"
+_fsha="$(shasum -a 256 "{full_bdir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"{full_id}","kind":"full","tag":"weekly","chain_full_id":"{full_id}","parent_id":null,"verified":true,"manifest_sha256":"%s"}}\\n' "$_fsha" > "{incr_meta_dir}/{full_id}.json"
 printf '{{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"{incr_id}"}}\\n' > "{incr_bdir}/backup_manifest"
 _msha="$(shasum -a 256 "{incr_bdir}/backup_manifest" | awk '{{print $1}}')"
-printf '{{"backup_id":"{incr_id}","kind":"incremental","tag":"deploy","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta_dir}/{incr_id}.json"
+printf '{{"backup_id":"{incr_id}","kind":"incremental","tag":"deploy","chain_full_id":"{full_id}","parent_id":"{full_id}","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta_dir}/{incr_id}.json"
 echo "$(date '+%F %T') ok  32.0M {incr_bdir} id={incr_id} kind=incremental tag=deploy verified=true"
 """,
         encoding="utf-8",

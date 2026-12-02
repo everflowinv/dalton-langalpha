@@ -358,6 +358,11 @@ def _setup_strict_deploy_env(
         _REPO_ROOT / "scripts/dalton/ops/prod/backend_busy_threads.sql",
         seed / "scripts/dalton/ops/prod/backend_busy_threads.sql",
     )
+    (seed / "scripts/standalone").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        _REPO_ROOT / "scripts/standalone/pg_incremental_lib.py",
+        seed / "scripts/standalone/pg_incremental_lib.py",
+    )
     wait_barrier_code = ""
     if wait_idle_barrier is not None:
         w_ready, w_go = wait_idle_barrier
@@ -554,16 +559,20 @@ exit 99
     basebackup_log = tmp_path / "pg-basebackup.log"
     incr_trace = tmp_path / "incr.trace"
     incr_script = tmp_path / "pg_incremental_backup.sh"
+    full_dir = tmp_path / "pg-base/full-hardening-root"
     incr_dir = tmp_path / "pg-base/incr-hardening-deploy"
     incr_meta = tmp_path / "pg-base/meta"
     incr_script.write_text(
         f"""#!/bin/bash
 set -euo pipefail
 echo "$*" >> "{incr_trace}"
-mkdir -p "{incr_dir}" "{incr_meta}"
+mkdir -p "{full_dir}" "{incr_dir}" "{incr_meta}"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{full_dir}/backup_manifest"
+_fsha="$(shasum -a 256 "{full_dir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"full-hardening-root","kind":"full","tag":"weekly","chain_full_id":"full-hardening-root","parent_id":null,"verified":true,"manifest_sha256":"%s"}}\\n' "$_fsha" > "{incr_meta}/full-hardening-root.json"
 printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{incr_dir}/backup_manifest"
 _msha="$(shasum -a 256 "{incr_dir}/backup_manifest" | awk '{{print $1}}')"
-printf '{{"backup_id":"incr-hardening-deploy","kind":"incremental","tag":"deploy","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta}/incr-hardening-deploy.json"
+printf '{{"backup_id":"incr-hardening-deploy","kind":"incremental","tag":"deploy","chain_full_id":"full-hardening-root","parent_id":"full-hardening-root","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta}/incr-hardening-deploy.json"
 echo "{now_str} ok  32.0M {incr_dir} id=incr-hardening-deploy kind=incremental tag=deploy verified=true"
 """,
         encoding="utf-8",

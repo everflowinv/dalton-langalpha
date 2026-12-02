@@ -163,6 +163,11 @@ def _setup_image_deploy_env(
         _REPO_ROOT / "scripts/dalton/ops/prod/backend_busy_threads.sql",
         seed / "scripts/dalton/ops/prod/backend_busy_threads.sql",
     )
+    (seed / "scripts/standalone").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        _REPO_ROOT / "scripts/standalone/pg_incremental_lib.py",
+        seed / "scripts/standalone/pg_incremental_lib.py",
+    )
     (seed / "scripts/dalton/ops/prod/wait_backend_idle.sh").write_text(
         f'#!/bin/bash\necho "wait_backend_idle:run" >> "{events_trace}"\nexit 0\n'
     )
@@ -296,15 +301,19 @@ exec /bin/date "$@"
     backup_log.write_text(f"{now_str} ok  16G /backups/prev.dump\n")
     basebackup_log = tmp_path / "pg-basebackup.log"
     incr_script = tmp_path / "pg_incremental_backup.sh"
+    full_dir = tmp_path / "pg-base/full-rebuild-root"
     incr_dir = tmp_path / "pg-base/incr-rebuild-deploy"
     incr_meta = tmp_path / "pg-base/meta"
     incr_script.write_text(
         f"""#!/bin/bash
 set -euo pipefail
-mkdir -p "{incr_dir}" "{incr_meta}"
+mkdir -p "{full_dir}" "{incr_dir}" "{incr_meta}"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{full_dir}/backup_manifest"
+_fsha="$(shasum -a 256 "{full_dir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"full-rebuild-root","kind":"full","tag":"weekly","chain_full_id":"full-rebuild-root","parent_id":null,"verified":true,"manifest_sha256":"%s"}}\\n' "$_fsha" > "{incr_meta}/full-rebuild-root.json"
 printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{incr_dir}/backup_manifest"
 _msha="$(shasum -a 256 "{incr_dir}/backup_manifest" | awk '{{print $1}}')"
-printf '{{"backup_id":"incr-rebuild-deploy","kind":"incremental","tag":"deploy","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta}/incr-rebuild-deploy.json"
+printf '{{"backup_id":"incr-rebuild-deploy","kind":"incremental","tag":"deploy","chain_full_id":"full-rebuild-root","parent_id":"full-rebuild-root","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta}/incr-rebuild-deploy.json"
 echo "{now_str} ok  32.0M {incr_dir} id=incr-rebuild-deploy kind=incremental tag=deploy verified=true"
 """,
         encoding="utf-8",

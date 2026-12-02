@@ -396,15 +396,19 @@ exit 0
     backup_log.write_text("2026-11-20 00:00:00 ok prev\n")
     basebackup_log = tmp_path / "pg-basebackup.log"
     incr_script = tmp_path / "pg_incremental_backup.sh"
+    full_dir = tmp_path / "pg-base/full-unreadable-root"
     incr_dir = tmp_path / "pg-base/incr-unreadable-1"
     incr_meta = tmp_path / "pg-base/meta"
     incr_script.write_text(
         f"""#!/bin/bash
 set -euo pipefail
-mkdir -p "{incr_dir}" "{incr_meta}"
+mkdir -p "{full_dir}" "{incr_dir}" "{incr_meta}"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{full_dir}/backup_manifest"
+_fsha="$(shasum -a 256 "{full_dir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"full-unreadable-root","kind":"full","tag":"weekly","chain_full_id":"full-unreadable-root","parent_id":null,"verified":true,"manifest_sha256":"%s"}}\\n' "$_fsha" > "{incr_meta}/full-unreadable-root.json"
 printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{incr_dir}/backup_manifest"
 _msha="$(shasum -a 256 "{incr_dir}/backup_manifest" | awk '{{print $1}}')"
-printf '{{"backup_id":"incr-unreadable-1","kind":"incremental","tag":"deploy","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta}/incr-unreadable-1.json"
+printf '{{"backup_id":"incr-unreadable-1","kind":"incremental","tag":"deploy","chain_full_id":"full-unreadable-root","parent_id":"full-unreadable-root","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta}/incr-unreadable-1.json"
 echo "2026-11-20 00:01:00 ok  32.0M {incr_dir} id=incr-unreadable-1 kind=incremental tag=deploy verified=true"
 """,
         encoding="utf-8",
@@ -687,7 +691,10 @@ def test_revert_deploy_aborts_without_reset_when_backend_touched_with_migration(
     assert "docker compose config backend" in out1
     assert "SELECT version_num FROM alembic_version_dalton" in out1
     assert "SELECT version_num FROM alembic_version" in out1
-    assert "dalton-pg-basebackup.log" in out1
+    assert "pg_incremental_backup.sh --incremental --tag pre-revert" in out1
+    assert "verified=true" in out1
+    assert "tail -n 3 ~/Library/Logs/dalton-pg-basebackup.log" not in out1
+    assert "--target <backup_id>" not in out1
     assert "com.dalton.monitor-feeds" in out1
     assert "com.dalton.researchdata-bridge" in out1
     assert "com.dalton.channel-gateway" in out1
@@ -1009,15 +1016,19 @@ exit 0
     backup_log.write_text("2026-11-20 00:00:00 ok prev\n")
     basebackup_log = tmp_path / "pg-basebackup-logs.log"
     incr_script = tmp_path / "pg_incremental_backup_logs.sh"
+    full_dir = tmp_path / "pg-base-logs/full-logs-root"
     incr_dir = tmp_path / "pg-base-logs/incr-logs-1"
     incr_meta = tmp_path / "pg-base-logs/meta"
     incr_script.write_text(
         f"""#!/bin/bash
 set -euo pipefail
-mkdir -p "{incr_dir}" "{incr_meta}"
+mkdir -p "{full_dir}" "{incr_dir}" "{incr_meta}"
+printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{full_dir}/backup_manifest"
+_fsha="$(shasum -a 256 "{full_dir}/backup_manifest" | awk '{{print $1}}')"
+printf '{{"backup_id":"full-logs-root","kind":"full","tag":"weekly","chain_full_id":"full-logs-root","parent_id":null,"verified":true,"manifest_sha256":"%s"}}\\n' "$_fsha" > "{incr_meta}/full-logs-root.json"
 printf '{{"PostgreSQL-Backup-Manifest-Version":2}}\\n' > "{incr_dir}/backup_manifest"
 _msha="$(shasum -a 256 "{incr_dir}/backup_manifest" | awk '{{print $1}}')"
-printf '{{"backup_id":"incr-logs-1","kind":"incremental","tag":"deploy","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta}/incr-logs-1.json"
+printf '{{"backup_id":"incr-logs-1","kind":"incremental","tag":"deploy","chain_full_id":"full-logs-root","parent_id":"full-logs-root","verified":true,"manifest_sha256":"%s"}}\\n' "$_msha" > "{incr_meta}/incr-logs-1.json"
 echo "2026-11-20 00:01:00 ok  32.0M {incr_dir} id=incr-logs-1 kind=incremental tag=deploy verified=true"
 """,
         encoding="utf-8",
@@ -1188,15 +1199,24 @@ exit 0
     backup_log.write_text(f"{now_str} ok  16G /backups/recent.dump\n")
     import hashlib
     basebackup_dir = tmp_path / "pg-base-reuse"
+    full_id = "full-20261202-reuse-root"
+    full_dir = basebackup_dir / full_id
     phys_id = "incr-20261202-reuse-revert"
     phys_dir = basebackup_dir / phys_id
     phys_meta = basebackup_dir / "meta"
+    full_dir.mkdir(parents=True, exist_ok=True)
     phys_dir.mkdir(parents=True, exist_ok=True)
     phys_meta.mkdir(parents=True, exist_ok=True)
+    full_man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2}\n'
+    (full_dir / "backup_manifest").write_bytes(full_man_bytes)
+    (phys_meta / f"{full_id}.json").write_text(
+        f'{{"backup_id":"{full_id}","kind":"full","tag":"weekly","chain_full_id":"{full_id}","parent_id":null,"verified":true,"manifest_sha256":"{hashlib.sha256(full_man_bytes).hexdigest()}"}}\n',
+        encoding="utf-8",
+    )
     man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2}\n'
     (phys_dir / "backup_manifest").write_bytes(man_bytes)
     (phys_meta / f"{phys_id}.json").write_text(
-        f'{{"backup_id":"{phys_id}","kind":"incremental","tag":"scheduled","verified":true,"manifest_sha256":"{hashlib.sha256(man_bytes).hexdigest()}"}}\n',
+        f'{{"backup_id":"{phys_id}","kind":"incremental","tag":"scheduled","chain_full_id":"{full_id}","parent_id":"{full_id}","verified":true,"manifest_sha256":"{hashlib.sha256(man_bytes).hexdigest()}"}}\n',
         encoding="utf-8",
     )
     basebackup_log = tmp_path / "pg-basebackup-reuse.log"
