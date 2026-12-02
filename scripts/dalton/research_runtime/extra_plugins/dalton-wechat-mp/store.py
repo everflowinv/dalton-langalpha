@@ -13,7 +13,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,41 @@ CHUNK_OVERLAP = 150
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])\s*")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_failure_dates(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            items = parsed if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            items = []
+    else:
+        items = []
+    cleaned = sorted({str(x).strip() for x in items if isinstance(x, str) and _DATE_RE.fullmatch(x.strip())})
+    return cleaned[-30:]
+
+
+def compute_consecutive_failure_days(failure_dates: list[str], reference_date: str | None = None) -> int:
+    """Count trailing adjacent Shanghai calendar days in failure_dates."""
+    dates = _parse_failure_dates(failure_dates)
+    if not dates:
+        return 0
+    date_set = set(dates)
+    if reference_date and _DATE_RE.fullmatch(reference_date):
+        if reference_date not in date_set:
+            return 0
+        cur = datetime.strptime(reference_date, "%Y-%m-%d").date()
+    else:
+        cur = datetime.strptime(dates[-1], "%Y-%m-%d").date()
+    streak = 0
+    while cur.strftime("%Y-%m-%d") in date_set:
+        streak += 1
+        cur -= timedelta(days=1)
+    return streak
 
 
 def resolve_research_roots(default_code_root: Path = _DEFAULT_CODE_ROOT) -> tuple[Path, Path]:
@@ -224,11 +259,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS sync_state (
               institution_id TEXT PRIMARY KEY,
               account_name TEXT NOT NULL,
-              last_covered_date TEXT,
               last_seen_publish_at TEXT,
-              query_start_date TEXT,
+              failure_dates TEXT NOT NULL DEFAULT '[]',
               consecutive_failures INTEGER NOT NULL DEFAULT 0,
-              last_failure_date TEXT,
               last_error TEXT,
               updated_at TEXT NOT NULL
             );
@@ -246,10 +279,8 @@ class Store:
         if "image_enqueue_status" not in doc_cols:
             conn.execute("ALTER TABLE documents ADD COLUMN image_enqueue_status TEXT NOT NULL DEFAULT 'skipped'")
         sync_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(sync_state)").fetchall()}
-        if "query_start_date" not in sync_cols:
-            conn.execute("ALTER TABLE sync_state ADD COLUMN query_start_date TEXT")
-        if "last_failure_date" not in sync_cols:
-            conn.execute("ALTER TABLE sync_state ADD COLUMN last_failure_date TEXT")
+        if "failure_dates" not in sync_cols:
+            conn.execute("ALTER TABLE sync_state ADD COLUMN failure_dates TEXT NOT NULL DEFAULT '[]'")
 
     @contextlib.contextmanager
     def connect(self, write: bool = False):
@@ -748,42 +779,42 @@ class Store:
         if not self.db.exists():
             return {}
         with self.connect(write=False) as conn:
-            rows = conn.execute("SELECT * FROM sync_state").fetchall()
-            return {str(r["institution_id"]): dict(r) for r in rows}
+            rows = conn.execute(
+                """
+                SELECT institution_id, account_name, last_seen_publish_at,
+                       failure_dates, consecutive_failures, last_error, updated_at
+                FROM sync_state
+                """
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                item = dict(r)
+                dates = _parse_failure_dates(item.get("failure_dates"))
+                item["failure_dates"] = dates
+                item["consecutive_failures"] = compute_consecutive_failure_days(dates)
+                out[str(r["institution_id"])] = item
+            return out
 
     def update_sync_state(
         self,
         institution_id: str,
         account_name: str,
         *,
-        last_covered_date: str | None = None,
         last_seen_publish_at: str | None = None,
-        query_start_date: str | None = None,
-        clear_query_start: bool = False,
         reset_failures: bool = True,
         last_error: str | None = None,
     ) -> None:
         with self._write_immediate_tx() as conn:
             existing = conn.execute(
                 """
-                SELECT last_covered_date, last_seen_publish_at, query_start_date,
-                       consecutive_failures, last_failure_date, last_error
+                SELECT last_seen_publish_at, failure_dates, last_error
                 FROM sync_state WHERE institution_id = ?
                 """,
                 (institution_id,),
             ).fetchone()
-            prev_covered = existing["last_covered_date"] if existing else None
             prev_seen = existing["last_seen_publish_at"] if existing else None
-            prev_qstart = existing["query_start_date"] if existing else None
-            prev_fail = int(existing["consecutive_failures"]) if existing else 0
-            prev_fail_date = existing["last_failure_date"] if existing else None
+            prev_dates = _parse_failure_dates(existing["failure_dates"]) if existing else []
             prev_err = existing["last_error"] if existing else None
-
-            new_covered = last_covered_date
-            if prev_covered and new_covered and new_covered < prev_covered:
-                new_covered = prev_covered
-            elif new_covered is None:
-                new_covered = prev_covered
 
             new_seen = last_seen_publish_at
             if prev_seen and new_seen and new_seen < prev_seen:
@@ -791,35 +822,33 @@ class Store:
             elif new_seen is None:
                 new_seen = prev_seen
 
-            if clear_query_start:
-                new_qstart = None
-            elif query_start_date:
-                new_qstart = min(prev_qstart, query_start_date) if prev_qstart else query_start_date
-            else:
-                new_qstart = prev_qstart
-
-            failures = 0 if reset_failures else prev_fail
-            fail_date = None if reset_failures else prev_fail_date
+            new_dates = [] if reset_failures else prev_dates
+            failures = 0 if reset_failures else compute_consecutive_failure_days(new_dates)
             err = None if reset_failures else (last_error if last_error is not None else prev_err)
 
             conn.execute(
                 """
                 INSERT INTO sync_state(
-                  institution_id, account_name, last_covered_date,
-                  last_seen_publish_at, query_start_date,
-                  consecutive_failures, last_failure_date, last_error, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  institution_id, account_name, last_seen_publish_at,
+                  failure_dates, consecutive_failures, last_error, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(institution_id) DO UPDATE SET
                   account_name = excluded.account_name,
-                  last_covered_date = excluded.last_covered_date,
                   last_seen_publish_at = excluded.last_seen_publish_at,
-                  query_start_date = excluded.query_start_date,
+                  failure_dates = excluded.failure_dates,
                   consecutive_failures = excluded.consecutive_failures,
-                  last_failure_date = excluded.last_failure_date,
                   last_error = excluded.last_error,
                   updated_at = excluded.updated_at
                 """,
-                (institution_id, account_name, new_covered, new_seen, new_qstart, failures, fail_date, err, now_iso()),
+                (
+                    institution_id,
+                    account_name,
+                    new_seen,
+                    json.dumps(new_dates, ensure_ascii=False),
+                    failures,
+                    err,
+                    now_iso(),
+                ),
             )
 
     def record_account_failure(
@@ -828,71 +857,44 @@ class Store:
         account_name: str,
         error_code: str,
         *,
-        failure_date: str | None = None,
-        last_covered_date: str | None = None,
-        query_start_date: str | None = None,
+        failure_date: str,
     ) -> int:
-        safe_err = re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(error_code or "E_ERROR"))[:80]
+        safe_err = re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(error_code or "E_OTHER"))[:80]
+        day_str = str(failure_date or "").strip()
+        if not _DATE_RE.fullmatch(day_str):
+            raise ValueError("invalid_failure_date")
         with self._write_immediate_tx() as conn:
             existing = conn.execute(
                 """
-                SELECT last_covered_date, last_seen_publish_at, query_start_date,
-                       consecutive_failures, last_failure_date
+                SELECT last_seen_publish_at, failure_dates
                 FROM sync_state WHERE institution_id = ?
                 """,
                 (institution_id,),
             ).fetchone()
-            prev_covered = existing["last_covered_date"] if existing else None
             prev_seen = existing["last_seen_publish_at"] if existing else None
-            prev_qstart = existing["query_start_date"] if existing else None
-            prev_fail = int(existing["consecutive_failures"]) if existing else 0
-            prev_fail_date = existing["last_failure_date"] if existing else None
-
-            if failure_date:
-                if prev_fail_date == failure_date:
-                    failures = max(1, prev_fail)
-                else:
-                    failures = prev_fail + 1
-                new_fail_date = failure_date
-            else:
-                failures = prev_fail + 1
-                new_fail_date = prev_fail_date
-
-            new_covered = last_covered_date
-            if prev_covered and new_covered and new_covered < prev_covered:
-                new_covered = prev_covered
-            elif new_covered is None:
-                new_covered = prev_covered
-
-            if query_start_date:
-                new_qstart = min(prev_qstart, query_start_date) if prev_qstart else query_start_date
-            else:
-                new_qstart = prev_qstart
+            prev_dates = _parse_failure_dates(existing["failure_dates"]) if existing else []
+            new_dates = _parse_failure_dates([*prev_dates, day_str])
+            failures = compute_consecutive_failure_days(new_dates, reference_date=day_str)
 
             conn.execute(
                 """
                 INSERT INTO sync_state(
-                  institution_id, account_name, last_covered_date,
-                  last_seen_publish_at, query_start_date,
-                  consecutive_failures, last_failure_date, last_error, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  institution_id, account_name, last_seen_publish_at,
+                  failure_dates, consecutive_failures, last_error, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(institution_id) DO UPDATE SET
                   account_name = excluded.account_name,
-                  last_covered_date = excluded.last_covered_date,
-                  query_start_date = excluded.query_start_date,
+                  failure_dates = excluded.failure_dates,
                   consecutive_failures = excluded.consecutive_failures,
-                  last_failure_date = excluded.last_failure_date,
                   last_error = excluded.last_error,
                   updated_at = excluded.updated_at
                 """,
                 (
                     institution_id,
                     account_name,
-                    new_covered,
                     prev_seen,
-                    new_qstart,
+                    json.dumps(new_dates, ensure_ascii=False),
                     failures,
-                    new_fail_date,
                     safe_err,
                     now_iso(),
                 ),

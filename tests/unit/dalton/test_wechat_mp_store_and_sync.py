@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import sys
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -41,8 +45,7 @@ def _fake_embed(texts: list[str]) -> list[list[float]]:
 def _write_accounts(path: Path, accounts: list[dict[str, Any]], **extra: Any) -> Path:
     payload = {
         "schema_version": 1,
-        "lookback_days": 7,
-        "overlap_days": 2,
+        "lookback_days": 14,
         "max_daily_reads_per_account": 10,
         "max_daily_reads_total": 40,
         "backfill_months": 6,
@@ -126,16 +129,16 @@ def test_batched_pagination_attribution_and_multipage_get_document(tmp_path: Pat
                             "institution_name": "180K",
                         },
                         {
-                            # Older than batch window (today=2026-12-02, lookback=7 -> 2026-11-25) -> stops pagination
+                            # Older than 14-day window (today=2026-12-02 -> 2026-11-18) -> skipped
                             "doc_id": "doc_too_old",
                             "title": "太旧文章",
-                            "publish_time": "2026-11-20 10:00:00",
+                            "publish_time": "2026-11-10 10:00:00",
                             "institution_id": ["INST_A"],
                             "institution_name": ["本分阿卓"],
                         },
                     ],
-                    "has_more": True,
-                    "cursor": "page_3_should_not_fetch",
+                    "has_more": False,
+                    "cursor": None,
                 }
             raise AssertionError(f"unexpected cursor: {cursor}")
         if name == "get_document":
@@ -382,7 +385,7 @@ def test_daily_caps_per_account_and_total_and_next_day_catchup(tmp_path: Path) -
     all_items: list[dict[str, Any]] = []
     for i in range(5):
         for j in range(12):
-            day = f"2026-11-{19 + j:02d}"
+            day = f"2026-11-{20 + j:02d}" if j < 11 else "2026-12-01"
             all_items.append(
                 {
                     "doc_id": f"doc_{i}_{j:02d}",
@@ -393,6 +396,7 @@ def test_daily_caps_per_account_and_total_and_next_day_catchup(tmp_path: Path) -
             )
     # Newest first as returned by AlphaEngine
     all_items.sort(key=lambda x: (x["publish_time"], x["doc_id"]), reverse=True)
+    seen_windows: list[tuple[str, str]] = []
 
     def fake_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "auth_status":
@@ -400,6 +404,8 @@ def test_daily_caps_per_account_and_total_and_next_day_catchup(tmp_path: Path) -
         if name == "search_library":
             d_from = args["date_from"]
             d_to = args["date_to"]
+            if args.get("cursor") is None:
+                seen_windows.append((d_from, d_to))
             filtered = [it for it in all_items if d_from <= it["publish_time"][:10] <= d_to]
             offset = int(args.get("cursor") or 0)
             page = filtered[offset : offset + args["limit"]]
@@ -409,23 +415,25 @@ def test_daily_caps_per_account_and_total_and_next_day_catchup(tmp_path: Path) -
             return {"text": f"Unique body for {args['doc_id']}", "next_offset": None, "complete": True, "metadata": {}}
         raise AssertionError(name)
 
-    # Day 1: capped at 40 total, max 10 per account
+    # Day 1 (2026-12-02): fixed 14-day window [2026-11-18, 2026-12-02], capped at 40 total, max 10 per account
     res1 = sync_mod.run_sync(
         store=store,
         accounts_path=acc_file,
         today="2026-12-02",
-        date_from="2026-11-18",
         mcp_fn=fake_mcp,
         embed_fn=_fake_embed,
     )
     assert res1["reads_used"] == 40
     assert res1["deferred_count"] == 20
     assert all(cnt <= 10 for cnt in res1["reads_by_account"].values())
-    # Accounts with deferred items must NOT advance last_covered_date to 2026-12-02
+    assert seen_windows[0] == ("2026-11-18", "2026-12-02")
+    # Coverage-date state machine removed: sync_state has no last_covered_date or query_start_date
     states = store.get_sync_states()
-    assert any((st["last_covered_date"] or "") < "2026-12-02" for st in states.values())
+    for st in states.values():
+        assert "last_covered_date" not in st
+        assert "query_start_date" not in st
 
-    # Day 2: automatically catches up remaining 20 articles
+    # Day 2 (2026-12-03): fixed 14-day window [2026-11-19, 2026-12-03], skips 40 known & reads remaining 20
     res2 = sync_mod.run_sync(
         store=store,
         accounts_path=acc_file,
@@ -433,10 +441,11 @@ def test_daily_caps_per_account_and_total_and_next_day_catchup(tmp_path: Path) -
         mcp_fn=fake_mcp,
         embed_fn=_fake_embed,
     )
+    assert seen_windows[1] == ("2026-11-19", "2026-12-03")
+    assert res2["already_known"] == 40
     assert res2["reads_used"] == 20
     assert res2["deferred_count"] == 0
     assert store.status()["documents"] == 60
-    assert all(st["last_covered_date"] == "2026-12-03" for st in store.get_sync_states().values())
 
 
 def test_backfill_6_month_clamp_100_cap_resumable_and_auto_stop(tmp_path: Path) -> None:
@@ -761,7 +770,7 @@ def test_shared_sync_lock_and_integrity_error_handled_as_existing(tmp_path: Path
     assert second["doc_id_int"] == first["doc_id_int"]
 
 
-def test_pagination_empty_page_max_pages_and_non_sliding_first_run(tmp_path: Path) -> None:
+def test_14_day_window_cursor_pagination_and_next_day_resume(tmp_path: Path) -> None:
     store = store_mod.Store(root=tmp_path, code_root=CODE_ROOT)
     acc_file = _write_accounts(
         tmp_path / "accounts.json",
@@ -771,7 +780,7 @@ def test_pagination_empty_page_max_pages_and_non_sliding_first_run(tmp_path: Pat
         ],
     )
 
-    # 1. Empty page with has_more=True continues to cursor page; hitting max_pages sets exhausted=False
+    # 1. Empty page or out-of-window item with has_more=True keeps paging until has_more=False (or max_pages)
     calls: list[Any] = []
 
     def paged_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -780,7 +789,18 @@ def test_pagination_empty_page_max_pages_and_non_sliding_first_run(tmp_path: Pat
         if name == "search_library":
             calls.append(args.get("cursor"))
             if args.get("cursor") is None:
-                return {"results": [], "has_more": True, "cursor": "p2"}
+                return {
+                    "results": [
+                        {
+                            "doc_id": "out_of_window",
+                            "title": "Out Of Window",
+                            "publish_time": "2026-10-01 09:00:00",
+                            "institution_id": ["INST_A"],
+                        }
+                    ],
+                    "has_more": True,
+                    "cursor": "p2",
+                }
             if args.get("cursor") == "p2":
                 return {
                     "results": [
@@ -810,17 +830,13 @@ def test_pagination_empty_page_max_pages_and_non_sliding_first_run(tmp_path: Pat
     )
     assert calls == [None, "p2"]
     assert r_partial["list_exhausted"] is False
-    # Neither account advances last_covered_date when list is not exhausted; first-run start preserved
-    states = store.get_sync_states()
-    assert states["INST_A"]["last_covered_date"] is None
-    assert states["INST_A"]["query_start_date"] == "2026-11-25"
-    assert states["INST_B"]["last_covered_date"] is None
-    assert states["INST_B"]["query_start_date"] == "2026-11-25"
+    assert r_partial["captured_new"] == 1
+    assert r_partial["window"] == ["2026-11-18", "2026-12-02"]
 
-    # 2. Next day (2026-12-03): query start must NOT slide to 2026-11-26; it resumes from 2026-11-25
-    # Also test first-run deferral when another account consumes total cap
+    # 2. Unread article within 14-day window deferred by cap on Day 1 is naturally caught up on Day 2
     store2 = store_mod.Store(root=tmp_path / "s2", code_root=CODE_ROOT)
     seen_windows: list[tuple[str, str]] = []
+    fetched_ids: list[str] = []
 
     def cap_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "auth_status":
@@ -844,6 +860,7 @@ def test_pagination_empty_page_max_pages_and_non_sliding_first_run(tmp_path: Pat
             filtered = [it for it in items if args["date_from"] <= it["publish_time"][:10] <= args["date_to"]]
             return {"results": filtered, "has_more": False, "cursor": None}
         if name == "get_document":
+            fetched_ids.append(args["doc_id"])
             return {"text": f"Body {args['doc_id']}", "next_offset": None, "complete": True, "metadata": {}}
         raise AssertionError(name)
 
@@ -858,11 +875,10 @@ def test_pagination_empty_page_max_pages_and_non_sliding_first_run(tmp_path: Pat
     )
     assert r1["reads_used"] == 1
     assert r1["deferred_count"] == 1
-    st_b = store2.get_sync_states()["INST_B"]
-    assert st_b["last_covered_date"] == "2026-11-24"
-    assert st_b["query_start_date"] == "2026-11-25"
+    assert fetched_ids == ["a_old"]
+    assert seen_windows[0] == ("2026-11-18", "2026-12-02")
 
-    # Next day 2026-12-03: default 7-day window would have been 2026-11-26, but saved progress catches 2026-11-25!
+    # Day 2 (2026-12-03): fixed 14-day window [2026-11-19, 2026-12-03] skips a_old via alias and reads b_old
     r2 = sync_mod.run_sync(
         store=store2,
         accounts_path=acc_file,
@@ -872,31 +888,34 @@ def test_pagination_empty_page_max_pages_and_non_sliding_first_run(tmp_path: Pat
         embed_fn=_fake_embed,
         enqueue_images=False,
     )
-    assert seen_windows[1][0] <= "2026-11-25"
+    assert seen_windows[1] == ("2026-11-19", "2026-12-03")
+    assert r2["already_known"] == 1
     assert r2["captured_new"] == 1
+    assert fetched_ids == ["a_old", "b_old"]
     assert store2.status()["documents"] == 2
-    assert store2.get_sync_states()["INST_B"]["last_covered_date"] == "2026-12-03"
 
 
-def test_backfill_oldest_first_per_account_completion_and_max_reads_clamp(tmp_path: Path) -> None:
+def test_backfill_monthly_slices_and_newly_resolved_account(tmp_path: Path) -> None:
     store = store_mod.Store(root=tmp_path, code_root=CODE_ROOT)
     acc_file = _write_accounts(
         tmp_path / "accounts.json",
         [{"name": "AccA", "institution_id": "INST_A", "enabled": True}],
     )
-    # Out-of-order rank_date: Oct 1 ranked before Nov 1
     catalog = [
-        {"doc_id": "a_oct", "title": "Oct", "publish_time": "2026-10-01 09:00:00", "institution_id": ["INST_A"]},
-        {"doc_id": "a_nov", "title": "Nov", "publish_time": "2026-11-01 09:00:00", "institution_id": ["INST_A"]},
         {"doc_id": "a_sep", "title": "Sep", "publish_time": "2026-09-01 09:00:00", "institution_id": ["INST_A"]},
+        {"doc_id": "a_oct_1", "title": "Oct1", "publish_time": "2026-10-01 09:00:00", "institution_id": ["INST_A"]},
+        {"doc_id": "a_oct_2", "title": "Oct2", "publish_time": "2026-10-15 09:00:00", "institution_id": ["INST_A"]},
+        {"doc_id": "a_nov", "title": "Nov", "publish_time": "2026-11-01 09:00:00", "institution_id": ["INST_A"]},
         {"doc_id": "b_aug", "title": "B Aug", "publish_time": "2026-08-15 09:00:00", "institution_id": ["INST_B"]},
     ]
     fetched_order: list[str] = []
+    search_calls: list[dict[str, Any]] = []
 
     def fake_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "auth_status":
             return {"status": "ready"}
         if name == "search_library":
+            search_calls.append(dict(args))
             sids = set(args.get("source_ids") or [])
             d_from, d_to = args["date_from"], args["date_to"]
             filtered = [
@@ -910,7 +929,8 @@ def test_backfill_oldest_first_per_account_completion_and_max_reads_clamp(tmp_pa
             return {"text": f"Backfill {args['doc_id']}", "next_offset": None, "complete": True, "metadata": {}}
         raise AssertionError(name)
 
-    # Run 1 with max_reads=2 reads oldest two (Sep, Oct), leaves Nov for Run 2 (even on next calendar day!)
+    # Run 1 (max_reads=2): slices natural months oldest-first (2026-06..2026-12).
+    # Completes 2026-06, 2026-07, 2026-08, 2026-09 (reads a_sep), then hits cap mid-2026-10 (reads a_oct_1 only).
     r1 = sync_mod.run_backfill(
         store=store,
         accounts_path=acc_file,
@@ -920,11 +940,23 @@ def test_backfill_oldest_first_per_account_completion_and_max_reads_clamp(tmp_pa
         embed_fn=_fake_embed,
         enqueue_images=False,
     )
-    assert fetched_order == ["a_sep", "a_oct"]
+    assert fetched_order == ["a_sep", "a_oct_1"]
     assert r1["status"] == "in_progress"
-    assert r1["backfill_state"]["accounts"]["INST_A"]["cursor_date_from"] == "2026-11-01"
+    completed_r1 = r1["backfill_state"]["completed_months"]
+    assert completed_r1["2026-06"] == ["INST_A"]
+    assert completed_r1["2026-09"] == ["INST_A"]
+    # 2026-10 still had a_oct_2 unread, so it MUST NOT be marked completed!
+    assert "2026-10" not in completed_r1
+    assert [(c["date_from"], c["date_to"]) for c in search_calls] == [
+        ("2026-06-02", "2026-06-30"),
+        ("2026-07-01", "2026-07-31"),
+        ("2026-08-01", "2026-08-31"),
+        ("2026-09-01", "2026-09-30"),
+        ("2026-10-01", "2026-10-31"),
+    ]
 
-    # Run 2 on next day (2026-12-03) keeps checkpoint and reads Nov, completing INST_A
+    # Run 2: skips already completed 2026-06..2026-09, resumes 2026-10 (skips a_oct_1 via alias), finishes 2026-10..2026-12.
+    search_calls.clear()
     r2 = sync_mod.run_backfill(
         store=store,
         accounts_path=acc_file,
@@ -935,11 +967,17 @@ def test_backfill_oldest_first_per_account_completion_and_max_reads_clamp(tmp_pa
         enqueue_images=False,
     )
     assert r2["read_limit"] == 100
-    assert fetched_order == ["a_sep", "a_oct", "a_nov"]
+    assert fetched_order == ["a_sep", "a_oct_1", "a_oct_2", "a_nov"]
     assert r2["status"] == "completed"
-    assert r2["backfill_state"]["accounts"]["INST_A"]["status"] == "completed"
+    assert [(c["date_from"], c["date_to"]) for c in search_calls] == [
+        ("2026-10-01", "2026-10-31"),
+        ("2026-11-01", "2026-11-30"),
+        ("2026-12-01", "2026-12-03"),
+    ]
+    for m in ("2026-06", "2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"):
+        assert r2["backfill_state"]["completed_months"][m] == ["INST_A"]
 
-    # Now add newly resolved INST_B -> backfill resumes for INST_B only!
+    # Add newly resolved INST_B -> re-queries completed months ONLY for INST_B (never INST_A!)
     _write_accounts(
         acc_file,
         [
@@ -948,6 +986,7 @@ def test_backfill_oldest_first_per_account_completion_and_max_reads_clamp(tmp_pa
         ],
     )
     fetched_order.clear()
+    search_calls.clear()
     r3 = sync_mod.run_backfill(
         store=store,
         accounts_path=acc_file,
@@ -958,7 +997,8 @@ def test_backfill_oldest_first_per_account_completion_and_max_reads_clamp(tmp_pa
     )
     assert fetched_order == ["b_aug"]
     assert r3["status"] == "completed"
-    assert r3["backfill_state"]["accounts"]["INST_B"]["status"] == "completed"
+    assert all(c["source_ids"] == ["INST_B"] for c in search_calls)
+    assert r3["backfill_state"]["completed_months"]["2026-08"] == ["INST_A", "INST_B"]
 
 
 def test_daily_usage_persistence_same_day_and_first_page_counting(tmp_path: Path) -> None:
@@ -1264,8 +1304,8 @@ def test_error_sanitization_same_day_failure_dedup_and_mid_read_disconnect(tmp_p
     last_sync_raw = (store.home / "last_sync.json").read_text(encoding="utf-8")
     assert "supersecret" not in last_sync_raw and "LEAK_ME_NOT" not in last_sync_raw
     assert "supersecret" not in (store.get_sync_states()["INST_Z"]["last_error"] or "")
-    assert r1["account_errors"]["INST_Z"] == ["ae_leak: E_MCP_TOOL_ERROR"]
-    assert r2["account_errors"]["INST_Z"] == ["ae_leak: E_MCP_TOOL_ERROR"]
+    assert r1["account_errors"]["INST_Z"] == ["ae_leak: E_OTHER"]
+    assert r2["account_errors"]["INST_Z"] == ["ae_leak: E_OTHER"]
 
     # Also verify embed error sanitization
     store.capture(
@@ -1282,7 +1322,7 @@ def test_error_sanitization_same_day_failure_dedup_and_mid_read_disconnect(tmp_p
     assert emb["error"] == "E_EMBED_FAILED:RuntimeError"
     assert "LEAK_ME_NOT" not in emb["error"]
 
-    # 2. Mid-read disconnect / auth expiry immediately alerts, stops loop, and preserves unread progress
+    # 2. Mid-read disconnect / auth expiry immediately alerts and stops loop
     store3 = store_mod.Store(root=tmp_path / "s3", code_root=CODE_ROOT)
     alerts.clear()
     fetched: list[str] = []
@@ -1318,9 +1358,410 @@ def test_error_sanitization_same_day_failure_dedup_and_mid_read_disconnect(tmp_p
     )
     assert rd["ok"] is False
     assert rd["status"] == "alphaengine_unavailable"
+    assert rd["error"] == "E_MCP_UNREACHABLE"
     assert fetched == ["d1", "d2"]  # stopped immediately without trying d3
-    assert rd["deferred_count"] == 2  # d2 and d3 preserved as unread
+    assert rd["deferred_count"] == 2  # d2 and d3 left unread
     assert len(alerts) == 1
     assert "LEAK_ME_NOT" not in (alerts[0].get("detail") or "")
     assert store3.status()["indexed_documents"] == 1  # d1 was still embedded
-    assert store3.get_sync_states()["INST_Z"]["last_covered_date"] == "2026-12-01"
+
+
+def test_quota_includes_images_and_stops_at_cap_for_sync_and_backfill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripts_dir = str(CODE_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import research_image_ingest
+    import research_images
+
+    # 1. Daily sync at 39/40 with 2 undiscovered image jobs -> pre-deducts 1 (40/40) BEFORE worker runs,
+    #    passes max_jobs=1, real process() only discovers 1 job even when 0 images are found, never hits 41.
+    store = store_mod.Store(root=tmp_path / "daily", code_root=CODE_ROOT)
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [{"name": "本分阿卓", "institution_id": "INST_A", "enabled": True}],
+    )
+    store.ensure_schema()
+    store.record_daily_read("2026-12-02", institution_id="INST_A", count=39)
+    for k in ("img_q1", "img_q2"):
+        research_images.enqueue(
+            "wechat-mp",
+            f"alphaengine:{k}",
+            "tmtb",
+            {"doc_id": k},
+            {"title": k, "date": "2026-12-02"},
+            root=store.root,
+        )
+
+    discovered_docs: list[str] = []
+    usage_seen_during_worker: list[int] = []
+
+    def fake_discover_zero_imgs(job: dict[str, Any], _store: Any) -> list[dict[str, Any]]:
+        usage_seen_during_worker.append(store.get_daily_usage("2026-12-02")["total"])
+        discovered_docs.append(job["doc_key"])
+        return []  # 0 images: max_images would NOT stop this, only max_jobs stops it!
+
+    monkeypatch.setattr(research_image_ingest, "discover", fake_discover_zero_imgs)
+    img_store = research_images.ImageStore(root=store.root, code_root=CODE_ROOT)
+    passed_max_jobs: list[int] = []
+
+    def bounded_drainer(max_jobs: int) -> dict[str, Any]:
+        passed_max_jobs.append(max_jobs)
+        return research_image_ingest.process(img_store, source="wechat-mp", seconds=30, max_images=48, max_jobs=max_jobs)
+
+    def empty_mcp(name: str, _args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        return {"results": [], "has_more": False, "cursor": None}
+
+    r1 = sync_mod.run_sync(
+        store=store,
+        accounts_path=acc_file,
+        today="2026-12-02",
+        max_total=40,
+        mcp_fn=empty_mcp,
+        embed_fn=_fake_embed,
+        drain_images=True,
+        image_drainer=bounded_drainer,
+    )
+    assert passed_max_jobs == [1]
+    assert usage_seen_during_worker == [40]  # pre-deducted BEFORE worker fetched HTML!
+    assert len(discovered_docs) == 1  # only 1 of 2 jobs processed
+    assert r1["daily_reads_total"] == 40
+    assert r1["image_drain"]["max_jobs"] == 1
+    assert r1["image_drain"]["discovery_reads"] == 1
+
+    # Second sync same day (40/40): remaining quota is 0 -> worker NOT called at all
+    r2 = sync_mod.run_sync(
+        store=store,
+        accounts_path=acc_file,
+        today="2026-12-02",
+        max_total=40,
+        mcp_fn=empty_mcp,
+        embed_fn=_fake_embed,
+        drain_images=True,
+        image_drainer=bounded_drainer,
+    )
+    assert passed_max_jobs == [1]  # not invoked again
+    assert r2["image_drain"]["reason"] == "quota_exhausted"
+    assert r2["daily_reads_total"] == 40
+
+    # 2. Backfill cap includes BOTH text reads and image reads; stops at cap and does NOT starve daily sync!
+    bf_store = store_mod.Store(root=tmp_path / "bf", code_root=CODE_ROOT)
+    bf_catalog = [
+        {"doc_id": "bf_1", "title": "BF1", "publish_time": "2026-11-01 09:00:00", "institution_id": ["INST_A"]},
+        {"doc_id": "bf_2", "title": "BF2", "publish_time": "2026-11-02 09:00:00", "institution_id": ["INST_A"]},
+    ]
+
+    def bf_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            d_from, d_to = args["date_from"], args["date_to"]
+            filtered = [it for it in bf_catalog if d_from <= it["publish_time"][:10] <= d_to]
+            return {"results": filtered, "has_more": False, "cursor": None}
+        if name == "get_document":
+            return {"text": f"Body {args['doc_id']}", "next_offset": None, "complete": True, "metadata": {}}
+        raise AssertionError(name)
+
+    bf_drainer_calls: list[int] = []
+    # max_reads=3: reads 2 text articles (enqueuing 2 image jobs), leaving remaining_quota=1 for image worker
+    rb = sync_mod.run_backfill(
+        store=bf_store,
+        accounts_path=acc_file,
+        since="2026-11-01",
+        today="2026-11-30",
+        max_reads=3,
+        mcp_fn=bf_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=True,
+        drain_images=True,
+        image_drainer=lambda mj: (bf_drainer_calls.append(mj), {"ok": True, "status": "ok"})[1],
+    )
+    assert rb["text_reads_used"] == 2
+    assert rb["image_reads_used"] == 1
+    assert rb["reads_used"] == 3
+    assert bf_drainer_calls == [1]
+    # Backfill reads did NOT pollute daily sync's Shanghai-date ledger
+    assert bf_store.get_daily_usage("2026-11-30")["total"] == 0
+
+    # Backfill hitting text cap (max_reads=2 with 2 text articles): remaining_quota=0 -> image worker NOT called
+    bf_store2 = store_mod.Store(root=tmp_path / "bf2", code_root=CODE_ROOT)
+    bf_drainer_calls2: list[int] = []
+    rb2 = sync_mod.run_backfill(
+        store=bf_store2,
+        accounts_path=acc_file,
+        since="2026-11-01",
+        today="2026-11-30",
+        max_reads=2,
+        mcp_fn=bf_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=True,
+        drain_images=True,
+        image_drainer=lambda mj: (bf_drainer_calls2.append(mj), {"ok": True, "status": "ok"})[1],
+    )
+    assert rb2["reads_used"] == 2
+    assert rb2["image_reads_used"] == 0
+    assert bf_drainer_calls2 == []
+    assert rb2["image_drain"]["reason"] == "quota_exhausted"
+
+
+def test_transport_errors_http_401_whitelist_and_adjacent_failure_days(tmp_path: Path) -> None:
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [{"name": "zartbot", "institution_id": "INST_Z", "enabled": True}],
+    )
+
+    # 1. Whitelist enforcement for unknown error codes and unknown auth statuses
+    assert sync_mod.classify_error_code("E_CUSTOM_SECRET_LEAK: something") == "E_OTHER"
+    assert sync_mod.classify_error_code(http.client.IncompleteRead(b"part")) == "E_MCP_UNREACHABLE"
+    assert sync_mod.classify_error_code(ConnectionResetError("reset")) == "E_MCP_UNREACHABLE"
+    assert sync_mod.classify_error_code(TimeoutError("timed out")) == "E_MCP_UNREACHABLE"
+    assert sync_mod.classify_error_code("E_UPSTREAM_HTTP: 401") == "E_AUTH_REQUIRED"
+    assert sync_mod.classify_error_code("HTTP 403") == "E_AUTH_REQUIRED"
+    assert sync_mod.classify_auth_status("WEIRD_SECRET_TOKEN_STATE") == "unknown"
+    ok_auth, status_auth, err_auth = sync_mod.check_auth_ready(lambda _n, _a: {"status": "WEIRD_SECRET_TOKEN_STATE"})
+    assert (ok_auth, status_auth, err_auth) == (False, "unknown", "E_OTHER")
+
+    # 2. IncompleteRead mid-read -> E_MCP_UNREACHABLE, immediate alert & stop (sync)
+    store_ir = store_mod.Store(root=tmp_path / "ir", code_root=CODE_ROOT)
+    ir_alerts: list[dict[str, Any]] = []
+    ir_fetched: list[str] = []
+
+    def incomplete_read_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            return {
+                "results": [
+                    {"doc_id": "d1", "title": "D1", "publish_time": "2026-12-01 09:00:00", "institution_id": ["INST_Z"]},
+                    {"doc_id": "d2", "title": "D2", "publish_time": "2026-12-02 09:00:00", "institution_id": ["INST_Z"]},
+                ],
+                "has_more": False,
+                "cursor": None,
+            }
+        ir_fetched.append(args["doc_id"])
+        raise http.client.IncompleteRead(b"partial_chunk")
+
+    r_ir = sync_mod.run_sync(
+        store=store_ir,
+        accounts_path=acc_file,
+        today="2026-12-02",
+        mcp_fn=incomplete_read_mcp,
+        embed_fn=_fake_embed,
+        alert_sender=lambda p: (ir_alerts.append(p), True)[1],
+        enqueue_images=False,
+    )
+    assert r_ir["ok"] is False
+    assert r_ir["status"] == "alphaengine_unavailable"
+    assert r_ir["error"] == "E_MCP_UNREACHABLE"
+    assert ir_fetched == ["d1"]  # stopped immediately without trying d2
+    assert len(ir_alerts) == 1
+    assert "E_MCP_UNREACHABLE" in (ir_alerts[0].get("detail") or "")
+
+    # 3. Upstream HTTP 401 (both HTTPError 401 and E_UPSTREAM_HTTP: 401 without login keywords) -> login alert & stop
+    for exc_factory in (
+        lambda: urllib.error.HTTPError("http://127.0.0.1:8950/mcp", 401, "Unauthorized", {}, None),
+        lambda: sync_mod.AlphaEngineError("E_UPSTREAM_HTTP: 401"),
+        lambda: sync_mod.AlphaEngineError("HTTP 403"),
+    ):
+        store_401 = store_mod.Store(root=tmp_path / f"auth_{id(exc_factory)}", code_root=CODE_ROOT)
+        auth_alerts: list[dict[str, Any]] = []
+        auth_fetched: list[str] = []
+
+        def auth_fail_mcp(name: str, args: dict[str, Any], _factory=exc_factory) -> dict[str, Any]:
+            if name == "auth_status":
+                return {"status": "ready"}
+            if name == "search_library":
+                return {
+                    "results": [
+                        {"doc_id": "a1", "title": "A1", "publish_time": "2026-12-01 09:00:00", "institution_id": ["INST_Z"]},
+                        {"doc_id": "a2", "title": "A2", "publish_time": "2026-12-02 09:00:00", "institution_id": ["INST_Z"]},
+                    ],
+                    "has_more": False,
+                    "cursor": None,
+                }
+            auth_fetched.append(args["doc_id"])
+            raise _factory()
+
+        r_401 = sync_mod.run_sync(
+            store=store_401,
+            accounts_path=acc_file,
+            today="2026-12-02",
+            mcp_fn=auth_fail_mcp,
+            embed_fn=_fake_embed,
+            alert_sender=lambda p: (auth_alerts.append(p), True)[1],
+            enqueue_images=False,
+        )
+        assert r_401["ok"] is False
+        assert r_401["status"] == "alphaengine_unavailable"
+        assert r_401["error"] == "E_AUTH_REQUIRED"
+        assert auth_fetched == ["a1"]  # stopped immediately
+        assert auth_alerts == [{"code": "alphaengine_login_required"}]
+
+    # 4. Consecutive failures ONLY count adjacent Shanghai calendar days (and same-day deferral preserves failure_dates)
+    store_cf = store_mod.Store(root=tmp_path / "cf", code_root=CODE_ROOT)
+    cf_alerts: list[dict[str, Any]] = []
+
+    def err_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            return {
+                "results": [
+                    {"doc_id": "bad_doc", "title": "Bad", "publish_time": args["date_to"] + " 09:00:00", "institution_id": ["INST_Z"]}
+                ],
+                "has_more": False,
+                "cursor": None,
+            }
+        raise sync_mod.AlphaEngineError("E_MCP_TOOL_ERROR")
+
+    # Day 1 (2026-12-01): fails -> failure_dates=['2026-12-01'], streak=1, no alert
+    sync_mod.run_sync(
+        store=store_cf,
+        accounts_path=acc_file,
+        today="2026-12-01",
+        max_total=1,
+        mcp_fn=err_mcp,
+        embed_fn=_fake_embed,
+        alert_sender=lambda p: (cf_alerts.append(p), True)[1],
+        enqueue_images=False,
+    )
+    assert store_cf.get_sync_states()["INST_Z"]["failure_dates"] == ["2026-12-01"]
+    assert store_cf.get_sync_states()["INST_Z"]["consecutive_failures"] == 1
+    assert cf_alerts == []
+
+    # Day 2 (2026-12-02) skipped; Day 3 (2026-12-03) fails -> NOT adjacent -> streak=1, NO alert!
+    sync_mod.run_sync(
+        store=store_cf,
+        accounts_path=acc_file,
+        today="2026-12-03",
+        max_total=1,
+        mcp_fn=err_mcp,
+        embed_fn=_fake_embed,
+        alert_sender=lambda p: (cf_alerts.append(p), True)[1],
+        enqueue_images=False,
+    )
+    assert store_cf.get_sync_states()["INST_Z"]["failure_dates"] == ["2026-12-01", "2026-12-03"]
+    assert store_cf.get_sync_states()["INST_Z"]["consecutive_failures"] == 1
+    assert cf_alerts == []
+
+    # Same-day retry on 2026-12-03 hits daily cap (1/1) -> defers only, MUST NOT clear 2026-12-03 failure!
+    sync_mod.run_sync(
+        store=store_cf,
+        accounts_path=acc_file,
+        today="2026-12-03",
+        max_total=1,
+        mcp_fn=err_mcp,
+        embed_fn=_fake_embed,
+        alert_sender=lambda p: (cf_alerts.append(p), True)[1],
+        enqueue_images=False,
+    )
+    assert store_cf.get_sync_states()["INST_Z"]["failure_dates"] == ["2026-12-01", "2026-12-03"]
+    assert cf_alerts == []
+
+    # Day 4 (2026-12-04): adjacent to 2026-12-03 -> streak=2 -> ALERTS!
+    sync_mod.run_sync(
+        store=store_cf,
+        accounts_path=acc_file,
+        today="2026-12-04",
+        max_total=1,
+        mcp_fn=err_mcp,
+        embed_fn=_fake_embed,
+        alert_sender=lambda p: (cf_alerts.append(p), True)[1],
+        enqueue_images=False,
+    )
+    assert store_cf.get_sync_states()["INST_Z"]["failure_dates"] == ["2026-12-01", "2026-12-03", "2026-12-04"]
+    assert store_cf.get_sync_states()["INST_Z"]["consecutive_failures"] == 2
+    assert len(cf_alerts) == 1
+    assert "zartbot" in cf_alerts[0]["detail"]
+
+
+def test_subprocess_image_worker_starts_without_pyyaml(tmp_path: Path) -> None:
+    # Block `yaml` import in a real subprocess to mirror the company-wiki venv without PyYAML.
+    blocker_dir = tmp_path / "no_yaml"
+    blocker_dir.mkdir(parents=True, exist_ok=True)
+    (blocker_dir / "yaml.py").write_text("raise ModuleNotFoundError(\"No module named 'yaml'\")\n", encoding="utf-8")
+
+    env = dict(os.environ)
+    env["DALTON_EXTRA_PLUGINS_DIR"] = str(CODE_ROOT / "extra_plugins")
+    env["DALTON_RESEARCH_CODE"] = str(CODE_ROOT)
+    env["DALTON_RESEARCH_HOME"] = str(tmp_path / "research_home")
+    env["APP_ENV"] = "everflow"
+    env.pop("DALTON_PROFILE", None)
+    env.pop("DALTON_PLUGIN_WECHAT_MP_ENABLED", None)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{blocker_dir}{os.pathsep}{existing_pp}" if existing_pp else str(blocker_dir)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(CODE_ROOT / "scripts" / "research_images.py"),
+            "process",
+            "--source",
+            "wechat-mp",
+            "--seconds",
+            "15",
+            "--max-jobs",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["status"] == "ok"
+    assert payload["pending_jobs"] == 0
+
+
+def test_mcp_call_transport_and_http_auth_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeResp:
+        def __init__(self, payload: bytes | Exception):
+            self._payload = payload
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def read(self, *_args: Any) -> bytes:
+            if isinstance(self._payload, Exception):
+                raise self._payload
+            return self._payload
+
+    def _run_with(effect: Any) -> None:
+        class _Opener:
+            def open(self, _req: Any, timeout: int = 10) -> Any:
+                _ = timeout
+                if isinstance(effect, Exception):
+                    raise effect
+                return effect
+
+        monkeypatch.setattr(sync_mod.urllib.request, "build_opener", lambda *_a, **_kw: _Opener())
+        sync_mod.mcp_call("get_document", {"doc_id": "x"}, retry_delays=())
+
+    # IncompleteRead during resp.read() -> E_MCP_UNREACHABLE
+    with pytest.raises(sync_mod.AlphaEngineError, match="^E_MCP_UNREACHABLE$"):
+        _run_with(_FakeResp(http.client.IncompleteRead(b"truncated")))
+
+    # ConnectionResetError & TimeoutError -> E_MCP_UNREACHABLE
+    with pytest.raises(sync_mod.AlphaEngineError, match="^E_MCP_UNREACHABLE$"):
+        _run_with(ConnectionResetError("reset by peer"))
+    with pytest.raises(sync_mod.AlphaEngineError, match="^E_MCP_UNREACHABLE$"):
+        _run_with(TimeoutError("read timed out"))
+
+    # HTTP 401 and 403 -> E_AUTH_REQUIRED
+    for code in (401, 403):
+        with pytest.raises(sync_mod.AlphaEngineError, match="^E_AUTH_REQUIRED$"):
+            _run_with(urllib.error.HTTPError("http://127.0.0.1:8950/mcp", code, "Auth", {}, None))
+
+    # Non-JSON response -> E_MCP_INVALID_RESPONSE
+    with pytest.raises(sync_mod.AlphaEngineError, match="^E_MCP_INVALID_RESPONSE$"):
+        _run_with(_FakeResp(b"not-json"))

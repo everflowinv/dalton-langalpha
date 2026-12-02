@@ -16,8 +16,6 @@ from pathlib import Path
 import re
 from typing import Any
 
-import yaml
-
 logger = logging.getLogger(__name__)
 
 DALTON_EXTENSION_NAMESPACE = "ai.dalton"
@@ -146,6 +144,11 @@ def agent_config_mcp_server_names(environ: Mapping[str, str] | None = None) -> f
     """Return MCP server names explicitly configured (with command/url) in ``agent_config*.yaml``."""
     base_path = _find_agent_config_path(environ)
     if base_path is None:
+        return frozenset()
+    try:
+        import yaml
+    except ImportError:
+        logger.debug("PyYAML unavailable while reading agent_config MCP server names; skipping YAML check.")
         return frozenset()
     env = os.environ if environ is None else environ
     paths: list[Path] = [base_path]

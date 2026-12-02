@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import http.client
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -47,8 +49,7 @@ DEFAULT_GATEWAY_ENV_FILE = Path.home() / ".config" / "dalton" / "channel-gateway
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
-DEFAULT_LOOKBACK_DAYS = 7
-DEFAULT_OVERLAP_DAYS = 2
+DEFAULT_LOOKBACK_DAYS = 14
 DEFAULT_MAX_DAILY_PER_ACCOUNT = 10
 DEFAULT_MAX_DAILY_TOTAL = 40
 DEFAULT_BACKFILL_MONTHS = 6
@@ -85,6 +86,27 @@ def subtract_months(date_str: str, months: int) -> str:
 def shift_date(date_str: str, days: int) -> str:
     dt = datetime.strptime(date_str, "%Y-%m-%d").date()
     return (dt + timedelta(days=days)).strftime("%Y-%m-%d")
+
+
+def slice_months(date_from: str, date_to: str) -> list[tuple[str, str, str]]:
+    """Split [date_from, date_to] into natural calendar month windows (YYYY-MM, win_from, win_to)."""
+    start_dt = datetime.strptime(date_from, "%Y-%m-%d").date()
+    end_dt = datetime.strptime(date_to, "%Y-%m-%d").date()
+    if start_dt > end_dt:
+        return []
+    slices: list[tuple[str, str, str]] = []
+    year, month = start_dt.year, start_dt.month
+    while (year, month) <= (end_dt.year, end_dt.month):
+        last_day = calendar.monthrange(year, month)[1]
+        m_start = max(start_dt, date(year, month, 1))
+        m_end = min(end_dt, date(year, month, last_day))
+        slices.append((f"{year:04d}-{month:02d}", m_start.strftime("%Y-%m-%d"), m_end.strftime("%Y-%m-%d")))
+        if month == 12:
+            year += 1
+            month = 1
+        else:
+            month += 1
+    return slices
 
 
 def resolve_mcp_url() -> str:
@@ -146,12 +168,51 @@ def is_module_page_error(msg: str) -> bool:
     return "E_MODULE_PAGE_REQUIRED" in text or "no_module_page" in lowered
 
 
+_TRANSPORT_ERRORS = (http.client.HTTPException, urllib.error.URLError, TimeoutError, OSError)
+_HTTP_AUTH_STATUS_RE = re.compile(
+    r"(?:(?:http|status(?:[_\s-]?code)?|e_upstream_http)[_\s:=/-]*(?:401|403)\b|\b(?:401|403)\s+(?:unauthorized|forbidden)\b)",
+    re.IGNORECASE,
+)
+
+ALLOWED_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "E_QUOTA_EXCEEDED",
+        "E_MCP_UNREACHABLE",
+        "E_AUTH_REQUIRED",
+        "E_MODULE_PAGE_REQUIRED",
+        "E_MCP_RPC_ERROR",
+        "E_MCP_TOOL_ERROR",
+        "E_MCP_INVALID_RESPONSE",
+        "E_VERSION_CHANGED",
+        "E_BAD_OFFSET",
+        "E_TOO_LONG",
+        "E_OTHER",
+    }
+)
+
+ALLOWED_AUTH_STATUSES: frozenset[str] = frozenset(
+    {
+        "ready",
+        "not_logged_in",
+        "login_required",
+        "token_expired",
+        "cookie_expired",
+        "no_module_page",
+        "unreachable",
+        "auth_error",
+        "unknown",
+    }
+)
+
+
 def is_auth_error(msg: str) -> bool:
     text = str(msg or "")
     lowered = text.lower()
     return (
         is_module_page_error(text)
         or "E_AUTH_REQUIRED" in text
+        or text.strip() in ("401", "403")
+        or bool(_HTTP_AUTH_STATUS_RE.search(text))
         or "token_expired" in lowered
         or "login_required" in lowered
         or "not_logged_in" in lowered
@@ -165,13 +226,21 @@ def is_auth_error(msg: str) -> bool:
     )
 
 
-_FIXED_ERR_CODE_RE = re.compile(r"^(E_[A-Z0-9_]+(?::http_\d{3})?)")
-_SAFE_STATUS_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+def classify_auth_status(raw_status: Any) -> str:
+    """Return a whitelisted auth status string, mapping unknown values to 'unknown'."""
+    cleaned = str(raw_status or "").strip().lower()
+    return cleaned if cleaned in ALLOWED_AUTH_STATUSES else "unknown"
 
 
 def classify_error_code(exc_or_msg: Any) -> str:
-    """Map an exception or MCP error string to a fixed safe error code (never raw URLs or SDK bodies)."""
-    text = str(exc_or_msg or "")
+    """Map an exception or MCP error string to a fixed whitelisted error code (else E_OTHER)."""
+    if isinstance(exc_or_msg, urllib.error.HTTPError):
+        if exc_or_msg.code in (401, 403):
+            return "E_AUTH_REQUIRED"
+        return "E_MCP_UNREACHABLE"
+    if isinstance(exc_or_msg, _TRANSPORT_ERRORS):
+        return "E_MCP_UNREACHABLE"
+    text = str(exc_or_msg or "").strip()
     if is_quota_error(text):
         return "E_QUOTA_EXCEEDED"
     if is_module_page_error(text):
@@ -179,14 +248,31 @@ def classify_error_code(exc_or_msg: Any) -> str:
     if is_auth_error(text):
         return "E_AUTH_REQUIRED"
     if is_unreachable_error(text):
-        m = re.search(r"E_MCP_UNREACHABLE(?::http_\d{3})?", text)
-        return m.group(0) if m else "E_MCP_UNREACHABLE"
-    m = _FIXED_ERR_CODE_RE.match(text.strip())
-    if m:
-        return m.group(1)
-    if isinstance(exc_or_msg, BaseException) and not isinstance(exc_or_msg, AlphaEngineError):
-        return f"E_ERROR:{type(exc_or_msg).__name__}"
-    return "E_MCP_TOOL_ERROR"
+        return "E_MCP_UNREACHABLE"
+    head = text.split(":", 1)[0].strip()
+    if head in ALLOWED_ERROR_CODES:
+        return head
+    return "E_OTHER"
+
+
+def _invoke_mcp(
+    mcp_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
+    name: str,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        res = mcp_fn(name, arguments)
+    except AlphaEngineError:
+        raise
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise AlphaEngineError("E_AUTH_REQUIRED") from exc
+        raise AlphaEngineError("E_MCP_UNREACHABLE") from exc
+    except _TRANSPORT_ERRORS as exc:
+        raise AlphaEngineError("E_MCP_UNREACHABLE") from exc
+    if not isinstance(res, dict):
+        raise AlphaEngineError("E_MCP_INVALID_RESPONSE")
+    return res
 
 
 def mcp_call(
@@ -216,21 +302,29 @@ def mcp_call(
                 payload = json.load(resp)
             break
         except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise AlphaEngineError("E_AUTH_REQUIRED") from exc
             if 500 <= exc.code < 600 and attempt < len(retry_delays):
                 time.sleep(retry_delays[attempt])
                 continue
-            raise AlphaEngineError(f"E_MCP_UNREACHABLE:http_{exc.code}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise AlphaEngineError("E_MCP_UNREACHABLE") from exc
+        except _TRANSPORT_ERRORS as exc:
             if attempt < len(retry_delays):
                 time.sleep(retry_delays[attempt])
                 continue
             raise AlphaEngineError("E_MCP_UNREACHABLE") from exc
+        except json.JSONDecodeError as exc:
+            raise AlphaEngineError("E_MCP_INVALID_RESPONSE") from exc
     else:
         raise AlphaEngineError("E_MCP_UNREACHABLE")
 
+    if not isinstance(payload, dict):
+        raise AlphaEngineError("E_MCP_INVALID_RESPONSE")
     if "error" in payload:
         raise AlphaEngineError("E_MCP_RPC_ERROR")
     result = payload.get("result", {})
+    if not isinstance(result, dict):
+        raise AlphaEngineError("E_MCP_INVALID_RESPONSE")
     if result.get("isError"):
         content = result.get("content") or []
         text = content[0].get("text", "MCP tool error") if content and isinstance(content[0], dict) else "MCP tool error"
@@ -240,18 +334,34 @@ def mcp_call(
         return structured
     content = result.get("content") or []
     if content and isinstance(content[0], dict) and "text" in content[0]:
-        return json.loads(content[0]["text"])
+        try:
+            parsed = json.loads(content[0]["text"])
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise AlphaEngineError("E_MCP_INVALID_RESPONSE") from exc
+        return parsed if isinstance(parsed, dict) else {}
     return {}
 
 
 def check_auth_ready(mcp_fn: Callable[[str, dict[str, Any]], dict[str, Any]]) -> tuple[bool, str, str | None]:
     try:
-        status_doc = mcp_fn("auth_status", {})
+        status_doc = _invoke_mcp(mcp_fn, "auth_status", {})
     except AlphaEngineError as exc:
-        return False, "unreachable", classify_error_code(exc)
-    raw_status = str(status_doc.get("status") or "unknown").strip()
-    safe_status = raw_status if _SAFE_STATUS_RE.fullmatch(raw_status) else "unknown"
-    return safe_status == "ready", safe_status, None if safe_status == "ready" else f"E_AUTH_STATUS:{safe_status}"
+        err_code = classify_error_code(exc)
+        if err_code == "E_AUTH_REQUIRED":
+            return False, "auth_error", err_code
+        if err_code == "E_MODULE_PAGE_REQUIRED":
+            return False, "no_module_page", err_code
+        return False, "unreachable", err_code
+    safe_status = classify_auth_status(status_doc.get("status"))
+    if safe_status == "ready":
+        return True, "ready", None
+    if safe_status == "no_module_page":
+        return False, safe_status, "E_MODULE_PAGE_REQUIRED"
+    if safe_status in ("not_logged_in", "login_required", "token_expired", "cookie_expired", "auth_error"):
+        return False, safe_status, "E_AUTH_REQUIRED"
+    if safe_status == "unreachable":
+        return False, safe_status, "E_MCP_UNREACHABLE"
+    return False, safe_status, "E_OTHER"
 
 
 def _emit_alphaengine_unavailable_alert(
@@ -263,8 +373,9 @@ def _emit_alphaengine_unavailable_alert(
     today: str,
     alert_sender: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
+    safe_status = classify_auth_status(auth_status)
     safe_code = classify_error_code(err_code) if err_code else "E_MCP_UNREACHABLE"
-    if auth_status == "no_module_page" or safe_code == "E_MODULE_PAGE_REQUIRED":
+    if safe_status == "no_module_page" or safe_code == "E_MODULE_PAGE_REQUIRED":
         return emit_daily_ops_alert(
             store,
             alert_key="alphaengine_unavailable",
@@ -272,7 +383,7 @@ def _emit_alphaengine_unavailable_alert(
             today=today,
             alert_sender=alert_sender,
         )
-    if auth_status == "unreachable" or safe_code.startswith("E_MCP_UNREACHABLE"):
+    if safe_status == "unreachable" or safe_code == "E_MCP_UNREACHABLE":
         return emit_daily_ops_alert(
             store,
             alert_key="alphaengine_unavailable",
@@ -459,16 +570,20 @@ def resolve_missing_accounts(
             break
 
         try:
-            res = mcp_fn(
+            res = _invoke_mcp(
+                mcp_fn,
                 "search_library",
                 {"document_categories": ["news"], "query": name, "limit": 20},
             )
         except AlphaEngineError as exc:
-            if is_quota_error(str(exc)):
+            err_code = classify_error_code(exc)
+            if err_code == "E_QUOTA_EXCEEDED":
                 quota_hit = True
                 break
+            if err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
+                raise AlphaEngineError(err_code) from exc
             unresolved.append(
-                {"name": name, "reason": "search_error", "error": classify_error_code(exc), "candidates": []}
+                {"name": name, "reason": "search_error", "error": err_code, "candidates": []}
             )
             continue
 
@@ -529,17 +644,14 @@ def list_batched_articles(
     date_from: str,
     date_to: str,
     max_pages: int = 50,
-    existing_ids: set[str] | None = None,
-    stop_after_unread: int | None = None,
 ) -> dict[str, Any]:
-    """Single batched search_library query across all known institution_ids with cursor pagination."""
+    """Single batched search_library query across institution_ids, paging by cursor until has_more=false."""
     source_ids = list(id_to_account.keys())
     if not source_ids:
         return {"items": [], "pages_fetched": 0, "exhausted": True}
 
     items: list[dict[str, Any]] = []
     seen_doc_ids: set[str] = set()
-    unread_count = 0
     cursor: Any = None
     seen_cursors: set[str] = set()
     pages_fetched = 0
@@ -557,19 +669,15 @@ def list_batched_articles(
         if cursor is not None:
             args["cursor"] = cursor
 
-        res = mcp_fn("search_library", args)
+        res = _invoke_mcp(mcp_fn, "search_library", args)
         pages_fetched += 1
         raw_results = res.get("results") or []
 
-        reached_before_window = False
         for raw_item in raw_results:
             if not isinstance(raw_item, dict):
                 continue
             pub_date = extract_publish_date(raw_item)
-            if pub_date and pub_date < date_from:
-                reached_before_window = True
-                continue
-            if pub_date and pub_date > date_to:
+            if pub_date and (pub_date < date_from or pub_date > date_to):
                 continue
 
             doc_id = str(raw_item.get("doc_id") or raw_item.get("id") or "").strip()
@@ -583,25 +691,17 @@ def list_batched_articles(
 
             seen_doc_ids.add(doc_id)
             account = id_to_account[matched_inst_id]
-            attributed = {
-                "doc_id": doc_id,
-                "institution_id": matched_inst_id,
-                "account_name": str(account["name"]),
-                "title": str(raw_item.get("title") or doc_id).strip(),
-                "publish_date": pub_date or date_to,
-                "publish_time": extract_publish_at(raw_item),
-                "raw_item": raw_item,
-            }
-            items.append(attributed)
-            if existing_ids is None or doc_id not in existing_ids:
-                unread_count += 1
-
-        if reached_before_window:
-            exhausted = True
-            break
-        if stop_after_unread is not None and unread_count >= stop_after_unread:
-            exhausted = False
-            break
+            items.append(
+                {
+                    "doc_id": doc_id,
+                    "institution_id": matched_inst_id,
+                    "account_name": str(account["name"]),
+                    "title": str(raw_item.get("title") or doc_id).strip(),
+                    "publish_date": pub_date or date_to,
+                    "publish_time": extract_publish_at(raw_item),
+                    "raw_item": raw_item,
+                }
+            )
 
         has_more = bool(res.get("has_more"))
         next_cursor = res.get("cursor")
@@ -621,8 +721,6 @@ def list_batched_articles(
 def fetch_full_document(
     mcp_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
     doc_id: str,
-    *,
-    on_first_page: Callable[[], None] | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """Fetch complete plain-text body via get_document(doc_id, max_chars=30000) paging by next_offset."""
     parts: list[str] = []
@@ -630,14 +728,9 @@ def fetch_full_document(
     offset = 0
     sha: str | None = None
     last_meta: dict[str, Any] = {}
-    counted_first_page = False
 
     for _ in range(MAX_DOC_PAGES):
-        res = mcp_fn("get_document", {"doc_id": doc_id, "offset": offset, "max_chars": GET_DOC_MAX_CHARS})
-        if not counted_first_page:
-            counted_first_page = True
-            if on_first_page is not None:
-                on_first_page()
+        res = _invoke_mcp(mcp_fn, "get_document", {"doc_id": doc_id, "offset": offset, "max_chars": GET_DOC_MAX_CHARS})
         pages.append(res)
         page_sha = res.get("content_sha256")
         if sha and page_sha and page_sha != sha:
@@ -683,22 +776,23 @@ def _extract_source_url(meta: dict[str, Any], raw_item: dict[str, Any]) -> str |
     return None
 
 
-def _default_image_drain(code_root: Path) -> dict[str, Any]:
+def _default_image_drain(code_root: Path, *, max_jobs: int) -> dict[str, Any]:
     scripts_dir = str(code_root / "scripts")
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     from research_images import drain
 
-    return drain(SOURCE_ID)
+    return drain(SOURCE_ID, max_jobs=max_jobs)
 
 
 def _list_pending_image_jobs(root: Path, source: str = SOURCE_ID) -> list[dict[str, Any]]:
     queue_dir = Path(root) / "state" / "research-images" / "queue"
     if not queue_dir.is_dir():
         return []
-    pending: list[dict[str, Any]] = []
-    for qfile in sorted(queue_dir.glob("*.json")):
+    entries: list[tuple[float, str, dict[str, Any]]] = []
+    for qfile in queue_dir.glob("*.json"):
         try:
+            mtime = qfile.stat().st_mtime
             job = json.loads(qfile.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
@@ -710,101 +804,66 @@ def _list_pending_image_jobs(root: Path, source: str = SOURCE_ID) -> list[dict[s
             continue
         if int(job.get("attempts", 0)) >= 3:
             continue
-        pending.append(job)
-    return pending
+        entries.append((mtime, qfile.name, job))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in entries]
 
 
-def _count_newly_discovered_image_jobs(
-    root: Path,
-    undiscovered_before: dict[str, tuple[int, str]],
-    drain_res: Any,
-) -> int:
-    """Count how many previously undiscovered queue jobs performed upstream HTML discovery during drain."""
-    if not undiscovered_before:
-        return 0
-    queue_dir = Path(root) / "state" / "research-images" / "queue"
-    discovered = 0
-    for key, (prev_attempts, _doc_key) in undiscovered_before.items():
-        qfile = queue_dir / f"{key}.json"
-        if not qfile.is_file():
-            continue
-        try:
-            after = json.loads(qfile.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(after, dict):
-            continue
-        if "items" in after or after.get("status") == "complete" or int(after.get("attempts", 0)) > prev_attempts:
-            discovered += 1
-    if discovered > 0:
-        return discovered
-    if isinstance(drain_res, dict):
-        if isinstance(drain_res.get("discovery_reads"), int):
-            return max(0, int(drain_res["discovery_reads"]))
-        undiscovered_doc_keys = {doc_key for _att, doc_key in undiscovered_before.values()}
-        jobs_list = drain_res.get("jobs")
-        if isinstance(jobs_list, list):
-            return sum(
-                1
-                for j in jobs_list
-                if isinstance(j, dict) and j.get("source") == SOURCE_ID and j.get("doc_key") in undiscovered_doc_keys
-            )
-    return 0
+def _call_image_drainer(
+    image_drainer: Callable[..., dict[str, Any]] | None,
+    code_root: Path,
+    max_jobs: int,
+) -> dict[str, Any]:
+    if image_drainer is None:
+        return _default_image_drain(code_root, max_jobs=max_jobs)
+    params = list(inspect.signature(image_drainer).parameters.values())
+    if params:
+        return image_drainer(max_jobs)
+    return image_drainer()
 
 
 def _enqueue_and_drain_images(
     store: Store,
     *,
-    today_str: str,
     enqueue_images: bool,
     drain_images: bool,
     quota_hit: bool,
-    daily_total_cap: int | None,
+    remaining_quota: int,
+    reserve_reads: Callable[[int], None],
     image_enqueuer: Callable[..., dict[str, Any] | None] | None,
-    image_drainer: Callable[[], dict[str, Any]] | None,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Idempotently retry pending image enqueues, optionally drain backlog, and count HTML reads."""
+    image_drainer: Callable[..., dict[str, Any]] | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, int]:
+    """Retry pending image enqueues, reserve quota before HTML discovery, and bound worker by remaining_quota."""
     enqueue_res: dict[str, Any] = {"enqueued": 0, "failed": 0, "remaining_pending": 0}
     if enqueue_images:
-        max_to_enqueue: int | None = None
-        if drain_images and daily_total_cap is not None:
-            existing_pending = _list_pending_image_jobs(store.root, SOURCE_ID)
-            existing_undiscovered = sum(1 for j in existing_pending if "items" not in j)
-            used_today = store.get_daily_usage(today_str)["total"]
-            remaining_quota = max(0, daily_total_cap - used_today)
-            max_to_enqueue = max(0, remaining_quota - existing_undiscovered)
-        enqueue_res = store.enqueue_pending_images(max_jobs=max_to_enqueue, image_enqueuer=image_enqueuer)
+        enqueue_res = store.enqueue_pending_images(image_enqueuer=image_enqueuer)
 
     if not drain_images:
-        return enqueue_res, None
+        return enqueue_res, None, 0
 
     pending_before = _list_pending_image_jobs(store.root, SOURCE_ID)
     if not pending_before:
-        return enqueue_res, None
+        return enqueue_res, None, 0
     if quota_hit:
-        return enqueue_res, {"ok": True, "status": "pending", "reason": "upstream_quota_hit"}
+        return enqueue_res, {"ok": True, "status": "pending", "reason": "upstream_quota_hit"}, 0
 
-    undiscovered_before: dict[str, tuple[int, str]] = {
-        str(j["key"]): (int(j.get("attempts", 0)), str(j.get("doc_key") or ""))
-        for j in pending_before
-        if "items" not in j and j.get("key")
-    }
-    if daily_total_cap is not None and undiscovered_before:
-        used_today = store.get_daily_usage(today_str)["total"]
-        if used_today >= daily_total_cap:
-            return enqueue_res, {"ok": True, "status": "pending", "reason": "daily_quota_exhausted"}
+    budget = max(0, int(remaining_quota))
+    if budget <= 0:
+        return enqueue_res, {"ok": True, "status": "pending", "reason": "quota_exhausted"}, 0
+
+    max_jobs = min(budget, len(pending_before))
+    planned_discoveries = sum(1 for j in pending_before[:max_jobs] if "items" not in j)
+    if planned_discoveries > 0:
+        reserve_reads(planned_discoveries)
 
     try:
-        drain_res = image_drainer() if image_drainer is not None else _default_image_drain(store.code_root)
-    except Exception as exc:
-        drain_res = {"ok": False, "status": "partial", "error": f"E_IMAGE_DRAIN:{type(exc).__name__}"}
+        drain_res = _call_image_drainer(image_drainer, store.code_root, max_jobs)
+    except Exception:
+        drain_res = {"ok": False, "status": "partial", "error": "E_OTHER"}
 
-    discovered_reads = _count_newly_discovered_image_jobs(store.root, undiscovered_before, drain_res)
-    if discovered_reads > 0:
-        store.record_daily_read(today_str, count=discovered_reads, is_image_discover=True)
     if isinstance(drain_res, dict):
-        drain_res = {**drain_res, "discovery_reads": discovered_reads}
-    return enqueue_res, drain_res
+        drain_res = {**drain_res, "max_jobs": max_jobs, "discovery_reads": planned_discoveries}
+    return enqueue_res, drain_res, planned_discoveries
 
 
 def _format_unresolved_detail(unresolved: list[dict[str, Any]]) -> str:
@@ -841,7 +900,7 @@ def run_sync(
     enqueue_images: bool = True,
     image_enqueuer: Callable[..., dict[str, Any] | None] | None = None,
     drain_images: bool = False,
-    image_drainer: Callable[[], dict[str, Any]] | None = None,
+    image_drainer: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run daily incremental sync across all enabled accounts."""
     mcp = mcp_fn if mcp_fn is not None else mcp_call
@@ -892,7 +951,7 @@ def _run_sync_locked(
     enqueue_images: bool,
     image_enqueuer: Callable[..., dict[str, Any] | None] | None,
     drain_images: bool,
-    image_drainer: Callable[[], dict[str, Any]] | None,
+    image_drainer: Callable[..., dict[str, Any]] | None,
 ) -> dict[str, Any]:
     alerts: list[dict[str, Any]] = []
     ready, auth_status, auth_err = check_auth_ready(mcp)
@@ -919,7 +978,35 @@ def _run_sync_locked(
         }
 
     # 1. Resolve any accounts missing institution_id
-    res_info = resolve_missing_accounts(cfg, cfg_path, mcp)
+    try:
+        res_info = resolve_missing_accounts(cfg, cfg_path, mcp)
+    except AlphaEngineError as exc:
+        err_code = classify_error_code(exc)
+        unavail_status = (
+            "no_module_page"
+            if err_code == "E_MODULE_PAGE_REQUIRED"
+            else ("unreachable" if err_code == "E_MCP_UNREACHABLE" else "auth_error")
+        )
+        alerts.append(
+            _emit_alphaengine_unavailable_alert(
+                store,
+                mode_label="公众号同步",
+                auth_status=unavail_status,
+                err_code=err_code,
+                today=today_str,
+                alert_sender=alert_sender,
+            )
+        )
+        embed_res = store.index_pending(embed=embed_fn)
+        return {
+            "ok": False,
+            "mode": "sync",
+            "status": "alphaengine_unavailable",
+            "error": err_code,
+            "alerts": alerts,
+            "embedding": embed_res,
+        }
+
     if res_info["unresolved"]:
         alerts.append(
             emit_daily_ops_alert(
@@ -940,7 +1027,6 @@ def _run_sync_locked(
     id_to_account = {str(acc["institution_id"]).strip(): acc for acc in known_accounts}
 
     lookback_days = int(cfg.get("lookback_days") or DEFAULT_LOOKBACK_DAYS)
-    overlap_days = int(cfg.get("overlap_days") or DEFAULT_OVERLAP_DAYS)
     per_account_default = max(
         1,
         int(max_per_account)
@@ -954,24 +1040,10 @@ def _run_sync_locked(
         else int(cfg.get("max_daily_reads_total") or DEFAULT_MAX_DAILY_TOTAL),
     )
 
-    # 2. Compute batched window [batch_date_from, today_str] using persisted progress (no sliding drop)
-    sync_states = store.get_sync_states()
-    default_start = shift_date(today_str, -lookback_days)
-    account_query_starts: dict[str, str] = {}
-    for iid in id_to_account:
-        if date_from:
-            account_query_starts[iid] = date_from
-            continue
-        st = sync_states.get(iid)
-        candidates: list[str] = []
-        if st and st.get("last_covered_date"):
-            candidates.append(shift_date(str(st["last_covered_date"]), -overlap_days))
-        if st and st.get("query_start_date"):
-            candidates.append(str(st["query_start_date"]))
-        account_query_starts[iid] = min(candidates) if candidates else default_start
-    batch_date_from = date_from or (min(account_query_starts.values()) if account_query_starts else default_start)
+    # 2. Fixed 14-day rolling window [today - lookback_days, today]
+    batch_date_from = date_from or shift_date(today_str, -lookback_days)
 
-    # 3. Single batched search_library query
+    # 3. Single batched search_library query across all known IDs until has_more=false
     quota_hit = bool(res_info["quota_hit"])
     listed: list[dict[str, Any]] = []
     pages_fetched = 0
@@ -989,15 +1061,14 @@ def _run_sync_locked(
             pages_fetched = list_res["pages_fetched"]
             list_exhausted = bool(list_res["exhausted"])
         except AlphaEngineError as exc:
-            msg = str(exc)
             err_code = classify_error_code(exc)
-            if is_quota_error(msg):
+            if err_code == "E_QUOTA_EXCEEDED":
                 quota_hit = True
-            elif is_unreachable_error(msg) or is_auth_error(msg):
+            elif err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
                 unavail_status = (
                     "no_module_page"
-                    if is_module_page_error(msg)
-                    else ("unreachable" if is_unreachable_error(msg) else "auth_error")
+                    if err_code == "E_MODULE_PAGE_REQUIRED"
+                    else ("unreachable" if err_code == "E_MCP_UNREACHABLE" else "auth_error")
                 )
                 alerts.append(
                     _emit_alphaengine_unavailable_alert(
@@ -1026,7 +1097,6 @@ def _run_sync_locked(
                         str(acc["name"]),
                         err_code,
                         failure_date=today_str,
-                        query_start_date=account_query_starts[iid],
                     )
                     if fails >= 2:
                         failing_names.append(f"{acc['name']}({fails}天:{err_code})")
@@ -1055,7 +1125,7 @@ def _run_sync_locked(
     existing_ids = store.existing_ae_doc_ids()
     unread = [item for item in listed if item["doc_id"] not in existing_ids]
     already_known = len(listed) - len(unread)
-    # Process oldest-to-newest so hitting a daily cap never skips older articles.
+    # Process oldest-to-newest so hitting a daily cap naturally resumes next day within 14-day window.
     unread.sort(key=lambda x: (x["publish_date"], x["publish_time"], x["doc_id"]))
 
     usage_today = store.get_daily_usage(today_str)
@@ -1088,30 +1158,28 @@ def _run_sync_locked(
             deferred_by_account.setdefault(iid, []).append(item)
             continue
 
-        def _count_first_page(_iid: str = iid) -> None:
-            nonlocal total_reads, used_total_today
-            store.record_daily_read(today_str, institution_id=_iid, count=1)
-            total_reads += 1
-            used_total_today += 1
-            per_account_reads[_iid] = per_account_reads.get(_iid, 0) + 1
-            used_by_account_today[_iid] = used_by_account_today.get(_iid, 0) + 1
+        # Deduct quota BEFORE actually fetching full text from upstream.
+        store.record_daily_read(today_str, institution_id=iid, count=1)
+        total_reads += 1
+        used_total_today += 1
+        per_account_reads[iid] = per_account_reads.get(iid, 0) + 1
+        used_by_account_today[iid] = used_by_account_today.get(iid, 0) + 1
 
         try:
-            text, meta, raw_record = fetch_full_document(mcp, item["doc_id"], on_first_page=_count_first_page)
+            text, meta, raw_record = fetch_full_document(mcp, item["doc_id"])
         except AlphaEngineError as exc:
-            msg = str(exc)
             err_code = classify_error_code(exc)
-            if is_quota_error(msg):
+            if err_code == "E_QUOTA_EXCEEDED":
                 quota_hit = True
                 deferred_by_account.setdefault(iid, []).append(item)
                 continue
-            if is_unreachable_error(msg) or is_auth_error(msg):
+            if err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
                 disconnected = True
                 disconnect_error_code = err_code
                 unavail_status = (
                     "no_module_page"
-                    if is_module_page_error(msg)
-                    else ("unreachable" if is_unreachable_error(msg) else "auth_error")
+                    if err_code == "E_MODULE_PAGE_REQUIRED"
+                    else ("unreachable" if err_code == "E_MCP_UNREACHABLE" else "auth_error")
                 )
                 alerts.append(
                     _emit_alphaengine_unavailable_alert(
@@ -1142,7 +1210,6 @@ def _run_sync_locked(
             source_url=_extract_source_url(meta, item["raw_item"]),
             raw_payload=raw_record,
             enqueue_images=enqueue_images,
-            defer_image_enqueue=drain_images,
             image_enqueuer=image_enqueuer,
         )
         if cap["reused"]:
@@ -1155,77 +1222,35 @@ def _run_sync_locked(
         if pub and (iid not in max_read_pub_at or pub > max_read_pub_at[iid]):
             max_read_pub_at[iid] = pub
 
-    # 5. Update sync_state per account & check consecutive failing days >= 2
+    # 5. Update per-account failure_dates (adjacent Shanghai calendar days >= 2 alerts)
     failing_alert_items: list[str] = []
     if not (quota_hit and not listed):
         for iid, acc in id_to_account.items():
             name = str(acc["name"])
-            acc_start = account_query_starts[iid]
             errs = account_errors.get(iid) or []
             deferred = deferred_by_account.get(iid) or []
-            if not list_exhausted:
-                if errs:
-                    err_code = errs[0].split(": ", 1)[-1]
-                    fails = store.record_account_failure(
-                        iid,
-                        name,
-                        err_code,
-                        failure_date=today_str,
-                        last_covered_date=None,
-                        query_start_date=acc_start,
-                    )
-                    if fails >= 2:
-                        failing_alert_items.append(f"{name}({fails}天:{err_code})")
-                else:
-                    store.update_sync_state(
-                        iid,
-                        name,
-                        last_covered_date=None,
-                        last_seen_publish_at=max_read_pub_at.get(iid),
-                        query_start_date=acc_start,
-                        reset_failures=not disconnected,
-                    )
-            elif errs:
-                earliest_unprocessed = min(d["publish_date"] for d in deferred) if deferred else None
-                safe_covered = shift_date(earliest_unprocessed, -1) if earliest_unprocessed else None
+            if errs:
                 err_code = errs[0].split(": ", 1)[-1]
                 fails = store.record_account_failure(
                     iid,
                     name,
                     err_code,
                     failure_date=today_str,
-                    last_covered_date=safe_covered,
-                    query_start_date=acc_start,
                 )
                 if fails >= 2:
                     failing_alert_items.append(f"{name}({fails}天:{err_code})")
-            elif deferred:
-                earliest_deferred = min(d["publish_date"] for d in deferred)
-                safe_covered = shift_date(earliest_deferred, -1)
+            elif disconnected or deferred or quota_hit or not list_exhausted:
                 store.update_sync_state(
                     iid,
                     name,
-                    last_covered_date=safe_covered,
                     last_seen_publish_at=max_read_pub_at.get(iid),
-                    query_start_date=acc_start,
-                    reset_failures=not disconnected,
-                )
-            elif disconnected:
-                store.update_sync_state(
-                    iid,
-                    name,
-                    last_covered_date=None,
-                    last_seen_publish_at=max_read_pub_at.get(iid),
-                    query_start_date=acc_start,
                     reset_failures=False,
                 )
             else:
                 store.update_sync_state(
                     iid,
                     name,
-                    last_covered_date=today_str,
                     last_seen_publish_at=max_seen_pub_at.get(iid),
-                    clear_query_start=True,
                     reset_failures=True,
                 )
 
@@ -1244,17 +1269,18 @@ def _run_sync_locked(
     # 6. Stage 2: embed pending docs (always runs even if quota_hit or disconnected)
     embed_res = store.index_pending(embed=embed_fn)
 
-    # 7. Idempotent retry of pending image enqueues + optional image drain (with daily 40-read accounting)
+    # 7. Retry pending image enqueues + drain at most remaining daily quota jobs (pre-deducted)
     image_enqueue_res: dict[str, Any] = {"enqueued": 0, "failed": 0, "remaining_pending": 0}
     image_drain_res: dict[str, Any] | None = None
     if not disconnected:
-        image_enqueue_res, image_drain_res = _enqueue_and_drain_images(
+        remaining_daily = max(0, total_cap - store.get_daily_usage(today_str)["total"])
+        image_enqueue_res, image_drain_res, _ = _enqueue_and_drain_images(
             store,
-            today_str=today_str,
             enqueue_images=enqueue_images,
             drain_images=drain_images,
             quota_hit=quota_hit,
-            daily_total_cap=total_cap,
+            remaining_quota=remaining_daily,
+            reserve_reads=lambda n: store.record_daily_read(today_str, count=n, is_image_discover=True),
             image_enqueuer=image_enqueuer,
             image_drainer=image_drainer,
         )
@@ -1309,14 +1335,18 @@ def _load_backfill_state(store: Store) -> dict[str, Any]:
         return {}
 
 
-def _is_account_backfill_completed(acc_state: dict[str, Any] | None, effective_since: str) -> bool:
-    if not isinstance(acc_state, dict):
-        return False
-    return (
-        acc_state.get("status") == "completed"
-        and bool(acc_state.get("since"))
-        and str(acc_state["since"]) <= effective_since
-    )
+def _pending_month_slices(
+    slices: list[tuple[str, str, str]],
+    known_ids: list[str],
+    completed_months: dict[str, list[str]],
+) -> list[tuple[str, str, str, list[str]]]:
+    pending: list[tuple[str, str, str, list[str]]] = []
+    for month_key, win_from, win_to in slices:
+        done_set = set(completed_months.get(month_key, []))
+        missing = [iid for iid in known_ids if iid not in done_set]
+        if missing:
+            pending.append((month_key, win_from, win_to, missing))
+    return pending
 
 
 def run_backfill(
@@ -1334,9 +1364,9 @@ def run_backfill(
     enqueue_images: bool = True,
     image_enqueuer: Callable[..., dict[str, Any] | None] | None = None,
     drain_images: bool = False,
-    image_drainer: Callable[[], dict[str, Any]] | None = None,
+    image_drainer: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Resumable nightly backfill bounded to last 6 months and 100 reads/run; auto-stops per account."""
+    """Resumable nightly backfill sliced by calendar month (max 6 months, max 100 reads/run incl. images)."""
     mcp = mcp_fn if mcp_fn is not None else mcp_call
     today_str = shanghai_today(today)
     cfg_path, cfg = load_accounts_config(accounts_path)
@@ -1385,7 +1415,7 @@ def _run_backfill_locked(
     enqueue_images: bool,
     image_enqueuer: Callable[..., dict[str, Any] | None] | None,
     drain_images: bool,
-    image_drainer: Callable[[], dict[str, Any]] | None,
+    image_drainer: Callable[..., dict[str, Any]] | None,
 ) -> dict[str, Any]:
     backfill_months = int(cfg.get("backfill_months") or DEFAULT_BACKFILL_MONTHS)
     raw_limit = (
@@ -1402,12 +1432,14 @@ def _run_backfill_locked(
     else:
         effective_since = min_since
 
+    month_slices = slice_months(effective_since, today_str)
     state = {} if reset else _load_backfill_state(store)
-    accounts_state: dict[str, dict[str, Any]] = (
-        {str(k): dict(v) for k, v in state.get("accounts", {}).items() if isinstance(v, dict)}
-        if not reset and isinstance(state.get("accounts"), dict)
-        else {}
-    )
+    raw_completed = state.get("completed_months") if not reset and isinstance(state.get("completed_months"), dict) else {}
+    completed_months: dict[str, list[str]] = {
+        str(month_key): sorted({str(iid).strip() for iid in iids if str(iid or "").strip()})
+        for month_key, iids in raw_completed.items()
+        if isinstance(iids, list)
+    }
 
     known_accounts = [
         acc
@@ -1415,20 +1447,24 @@ def _run_backfill_locked(
         if acc.get("enabled", True) and str(acc.get("institution_id") or "").strip()
     ]
     id_to_account = {str(acc["institution_id"]).strip(): acc for acc in known_accounts}
-    pending_ids = [
-        iid for iid in id_to_account if not _is_account_backfill_completed(accounts_state.get(iid), effective_since)
-    ]
+    pending_slices = _pending_month_slices(month_slices, list(id_to_account.keys()), completed_months)
 
-    # Auto-stop once every known enabled account has completed backfill covering effective_since.
-    if id_to_account and not pending_ids:
+    # Auto-stop once every known enabled account has completed every month slice.
+    if id_to_account and not pending_slices:
         embed_res = store.index_pending(embed=embed_fn)
-        image_enqueue_res, image_drain_res = _enqueue_and_drain_images(
+        img_reads = 0
+
+        def _reserve_completed_img(n: int) -> None:
+            nonlocal img_reads
+            img_reads += n
+
+        image_enqueue_res, image_drain_res, _ = _enqueue_and_drain_images(
             store,
-            today_str=today_str,
             enqueue_images=enqueue_images,
             drain_images=drain_images,
             quota_hit=False,
-            daily_total_cap=None,
+            remaining_quota=read_limit,
+            reserve_reads=_reserve_completed_img,
             image_enqueuer=image_enqueuer,
             image_drainer=image_drainer,
         )
@@ -1437,7 +1473,10 @@ def _run_backfill_locked(
             "mode": "backfill",
             "status": "already_completed",
             "since": effective_since,
-            "reads_used": 0,
+            "read_limit": read_limit,
+            "reads_used": img_reads,
+            "text_reads_used": 0,
+            "image_reads_used": img_reads,
             "captured_new": 0,
             "backfill_state": state,
             "embedding": embed_res,
@@ -1469,7 +1508,35 @@ def _run_backfill_locked(
             "embedding": embed_res,
         }
 
-    res_info = resolve_missing_accounts(cfg, cfg_path, mcp)
+    try:
+        res_info = resolve_missing_accounts(cfg, cfg_path, mcp)
+    except AlphaEngineError as exc:
+        err_code = classify_error_code(exc)
+        unavail_status = (
+            "no_module_page"
+            if err_code == "E_MODULE_PAGE_REQUIRED"
+            else ("unreachable" if err_code == "E_MCP_UNREACHABLE" else "auth_error")
+        )
+        alerts.append(
+            _emit_alphaengine_unavailable_alert(
+                store,
+                mode_label="公众号补库",
+                auth_status=unavail_status,
+                err_code=err_code,
+                today=today_str,
+                alert_sender=alert_sender,
+            )
+        )
+        embed_res = store.index_pending(embed=embed_fn)
+        return {
+            "ok": False,
+            "mode": "backfill",
+            "status": "alphaengine_unavailable",
+            "error": err_code,
+            "alerts": alerts,
+            "embedding": embed_res,
+        }
+
     if res_info["unresolved"]:
         alerts.append(
             emit_daily_ops_alert(
@@ -1488,152 +1555,48 @@ def _run_backfill_locked(
         if acc.get("enabled", True) and str(acc.get("institution_id") or "").strip()
     ]
     id_to_account = {str(acc["institution_id"]).strip(): acc for acc in known_accounts}
-    pending_ids = [
-        iid for iid in id_to_account if not _is_account_backfill_completed(accounts_state.get(iid), effective_since)
-    ]
-    pending_id_to_account = {iid: id_to_account[iid] for iid in pending_ids}
-
-    # Build per-account backfill windows and oldest-to-newest resume cursors.
-    acc_windows: dict[str, dict[str, str]] = {}
-    for iid in pending_ids:
-        prev = accounts_state.get(iid) or {}
-        if (
-            not reset
-            and prev.get("status") == "in_progress"
-            and prev.get("since")
-            and prev.get("window_to")
-        ):
-            acc_since = str(prev["since"])
-            acc_window_to = str(prev["window_to"])
-            acc_cursor = str(prev.get("cursor_date_from") or acc_since)
-            if since and effective_since < acc_since:
-                acc_since = effective_since
-                acc_cursor = effective_since
-        else:
-            acc_since = effective_since
-            acc_window_to = today_str
-            acc_cursor = effective_since
-        acc_windows[iid] = {
-            "since": acc_since,
-            "window_to": acc_window_to,
-            "cursor_date_from": acc_cursor,
-        }
-
-    query_from = min((w["cursor_date_from"] for w in acc_windows.values()), default=effective_since)
-    query_to = max((w["window_to"] for w in acc_windows.values()), default=today_str)
+    pending_slices = _pending_month_slices(month_slices, list(id_to_account.keys()), completed_months)
 
     existing_ids = store.existing_ae_doc_ids()
     quota_hit = bool(res_info["quota_hit"])
-    listed: list[dict[str, Any]] = []
+    reads_used = 0
+    text_reads_used = 0
+    image_reads_used = 0
+    captured_new = 0
+    body_deduped = 0
+    no_body_count = 0
     pages_fetched = 0
-    list_exhausted = True
+    found_total = 0
+    all_lists_exhausted = True
+    failures: list[dict[str, str]] = []
+    disconnected = False
+    disconnect_error_code: str | None = None
+    months_processed: list[str] = []
 
-    if not quota_hit and pending_id_to_account:
+    for month_key, win_from, win_to, missing_ids in pending_slices:
+        if quota_hit or disconnected or reads_used >= read_limit:
+            break
+        month_id_to_account = {iid: id_to_account[iid] for iid in missing_ids}
         try:
             list_res = list_batched_articles(
                 mcp,
-                id_to_account=pending_id_to_account,
-                date_from=query_from,
-                date_to=query_to,
+                id_to_account=month_id_to_account,
+                date_from=win_from,
+                date_to=win_to,
                 max_pages=max_pages,
-                existing_ids=existing_ids,
             )
-            listed = list_res["items"]
-            pages_fetched = list_res["pages_fetched"]
-            list_exhausted = bool(list_res["exhausted"])
         except AlphaEngineError as exc:
-            msg = str(exc)
             err_code = classify_error_code(exc)
-            if is_quota_error(msg):
+            if err_code == "E_QUOTA_EXCEEDED":
                 quota_hit = True
-            elif is_unreachable_error(msg) or is_auth_error(msg):
-                unavail_status = (
-                    "no_module_page"
-                    if is_module_page_error(msg)
-                    else ("unreachable" if is_unreachable_error(msg) else "auth_error")
-                )
-                alerts.append(
-                    _emit_alphaengine_unavailable_alert(
-                        store,
-                        mode_label="公众号补库",
-                        auth_status=unavail_status,
-                        err_code=err_code,
-                        today=today_str,
-                        alert_sender=alert_sender,
-                    )
-                )
-                embed_res = store.index_pending(embed=embed_fn)
-                return {
-                    "ok": False,
-                    "mode": "backfill",
-                    "status": "alphaengine_unavailable",
-                    "error": err_code,
-                    "alerts": alerts,
-                    "embedding": embed_res,
-                }
-            else:
-                embed_res = store.index_pending(embed=embed_fn)
-                return {
-                    "ok": False,
-                    "mode": "backfill",
-                    "status": "search_failed",
-                    "error": err_code,
-                    "alerts": alerts,
-                    "embedding": embed_res,
-                }
-
-    # Filter to each pending account's [cursor_date_from, window_to], then sort oldest-to-newest.
-    unread: list[dict[str, Any]] = []
-    for item in listed:
-        iid = item["institution_id"]
-        if iid not in acc_windows or item["doc_id"] in existing_ids:
-            continue
-        w = acc_windows[iid]
-        pdate = item["publish_date"]
-        if pdate and (pdate < w["cursor_date_from"] or pdate > w["window_to"]):
-            continue
-        unread.append(item)
-    unread.sort(key=lambda x: (x["publish_date"], x["publish_time"], x["doc_id"]))
-
-    reads_used = 0
-    reads_by_account: dict[str, int] = {}
-    captured_new = 0
-    captured_by_account: dict[str, int] = {}
-    body_deduped = 0
-    no_body_count = 0
-    failures: list[dict[str, str]] = []
-    failed_accounts: set[str] = set()
-    unprocessed_by_account: dict[str, list[dict[str, Any]]] = {}
-    disconnected = False
-    disconnect_error_code: str | None = None
-
-    for idx, item in enumerate(unread):
-        iid = item["institution_id"]
-        if quota_hit or reads_used >= read_limit:
-            unprocessed_by_account.setdefault(iid, []).append(item)
-            continue
-
-        def _count_first_page(_iid: str = iid) -> None:
-            nonlocal reads_used
-            reads_used += 1
-            reads_by_account[_iid] = reads_by_account.get(_iid, 0) + 1
-
-        try:
-            text, meta, raw_record = fetch_full_document(mcp, item["doc_id"], on_first_page=_count_first_page)
-        except AlphaEngineError as exc:
-            msg = str(exc)
-            err_code = classify_error_code(exc)
-            if is_quota_error(msg):
-                quota_hit = True
-                unprocessed_by_account.setdefault(iid, []).append(item)
-                continue
-            if is_unreachable_error(msg) or is_auth_error(msg):
+                break
+            if err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
                 disconnected = True
                 disconnect_error_code = err_code
                 unavail_status = (
                     "no_module_page"
-                    if is_module_page_error(msg)
-                    else ("unreachable" if is_unreachable_error(msg) else "auth_error")
+                    if err_code == "E_MODULE_PAGE_REQUIRED"
+                    else ("unreachable" if err_code == "E_MCP_UNREACHABLE" else "auth_error")
                 )
                 alerts.append(
                     _emit_alphaengine_unavailable_alert(
@@ -1645,96 +1608,121 @@ def _run_backfill_locked(
                         alert_sender=alert_sender,
                     )
                 )
-                for rem in unread[idx:]:
-                    unprocessed_by_account.setdefault(rem["institution_id"], []).append(rem)
                 break
-            failures.append({"doc_id": item["doc_id"], "account": item["account_name"], "error": err_code})
-            failed_accounts.add(iid)
-            unprocessed_by_account.setdefault(iid, []).append(item)
+            failures.append({"month": month_key, "error": err_code})
             continue
 
-        raw_record["search_item"] = item["raw_item"]
-        cap = store.capture(
-            ae_doc_id=item["doc_id"],
-            institution_id=iid,
-            account_name=item["account_name"],
-            title=item["title"],
-            body=text,
-            publish_date=item["publish_date"],
-            published_at=item["publish_time"] or None,
-            source_url=_extract_source_url(meta, item["raw_item"]),
-            raw_payload=raw_record,
-            enqueue_images=enqueue_images,
-            image_enqueuer=image_enqueuer,
-        )
-        if cap["reused"]:
-            body_deduped += 1
-        else:
-            captured_new += 1
-            captured_by_account[iid] = captured_by_account.get(iid, 0) + 1
-            if cap.get("no_body"):
-                no_body_count += 1
+        month_items = list_res["items"]
+        pages_fetched += list_res["pages_fetched"]
+        found_total += len(month_items)
+        month_exhausted = bool(list_res["exhausted"])
+        if not month_exhausted:
+            all_lists_exhausted = False
 
-    # Update per-account backfill progress and completion state.
-    ts = now_iso()
-    for iid in pending_ids:
-        acc = id_to_account[iid]
-        prev = accounts_state.get(iid) or {}
-        w = acc_windows[iid]
-        unproc = unprocessed_by_account.get(iid) or []
-        acc_done = (
-            list_exhausted
+        unread = [item for item in month_items if item["doc_id"] not in existing_ids]
+        unread.sort(key=lambda x: (x["publish_date"], x["publish_time"], x["doc_id"]))
+
+        month_had_failure = False
+        month_had_unprocessed = False
+        for item in unread:
+            if quota_hit or disconnected or reads_used >= read_limit:
+                month_had_unprocessed = True
+                break
+
+            # Deduct quota BEFORE actually fetching full text from upstream.
+            reads_used += 1
+            text_reads_used += 1
+            iid = item["institution_id"]
+
+            try:
+                text, meta, raw_record = fetch_full_document(mcp, item["doc_id"])
+            except AlphaEngineError as exc:
+                err_code = classify_error_code(exc)
+                if err_code == "E_QUOTA_EXCEEDED":
+                    quota_hit = True
+                    month_had_unprocessed = True
+                    break
+                if err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
+                    disconnected = True
+                    disconnect_error_code = err_code
+                    unavail_status = (
+                        "no_module_page"
+                        if err_code == "E_MODULE_PAGE_REQUIRED"
+                        else ("unreachable" if err_code == "E_MCP_UNREACHABLE" else "auth_error")
+                    )
+                    alerts.append(
+                        _emit_alphaengine_unavailable_alert(
+                            store,
+                            mode_label="公众号补库",
+                            auth_status=unavail_status,
+                            err_code=err_code,
+                            today=today_str,
+                            alert_sender=alert_sender,
+                        )
+                    )
+                    month_had_unprocessed = True
+                    break
+                failures.append({"doc_id": item["doc_id"], "account": item["account_name"], "error": err_code})
+                month_had_failure = True
+                continue
+
+            raw_record["search_item"] = item["raw_item"]
+            cap = store.capture(
+                ae_doc_id=item["doc_id"],
+                institution_id=iid,
+                account_name=item["account_name"],
+                title=item["title"],
+                body=text,
+                publish_date=item["publish_date"],
+                published_at=item["publish_time"] or None,
+                source_url=_extract_source_url(meta, item["raw_item"]),
+                raw_payload=raw_record,
+                enqueue_images=enqueue_images,
+                image_enqueuer=image_enqueuer,
+            )
+            existing_ids.add(item["doc_id"])
+            if cap["reused"]:
+                body_deduped += 1
+            else:
+                captured_new += 1
+                if cap.get("no_body"):
+                    no_body_count += 1
+
+        month_done = (
+            month_exhausted
             and not quota_hit
             and not disconnected
-            and (iid not in failed_accounts)
-            and not unproc
+            and not month_had_failure
+            and not month_had_unprocessed
         )
-        if acc_done:
-            next_cursor = w["window_to"]
-            acc_status = "completed"
-            store.update_sync_state(
-                iid,
-                str(acc["name"]),
-                last_covered_date=w["window_to"],
-                clear_query_start=True,
-                reset_failures=True,
-            )
-        else:
-            acc_status = "in_progress"
-            if not list_exhausted:
-                next_cursor = w["cursor_date_from"]
-            elif unproc:
-                next_cursor = min(u["publish_date"] for u in unproc)
-            else:
-                next_cursor = w["cursor_date_from"]
+        if month_done:
+            prev_done = set(completed_months.get(month_key, []))
+            completed_months[month_key] = sorted(prev_done | set(missing_ids))
+        months_processed.append(month_key)
 
-        accounts_state[iid] = {
-            "account_name": str(acc["name"]),
-            "since": w["since"],
-            "window_to": w["window_to"],
-            "cursor_date_from": next_cursor,
-            "status": acc_status,
-            "reads": int(prev.get("reads", 0) if not reset else 0) + reads_by_account.get(iid, 0),
-            "captured": int(prev.get("captured", 0) if not reset else 0) + captured_by_account.get(iid, 0),
-            "completed_at": ts if acc_done else None,
+    all_completed = bool(id_to_account) and not _pending_month_slices(
+        month_slices, list(id_to_account.keys()), completed_months
+    )
+    overall_status = "completed" if all_completed else "in_progress"
+    ts = now_iso()
+    prev_total_reads = int(state.get("total_reads", 0) if not reset else 0)
+    prev_total_captured = int(state.get("total_captured", 0) if not reset else 0)
+    prev_runs = int(state.get("runs", 0) if not reset else 0)
+
+    def _build_state(total_run_reads: int) -> dict[str, Any]:
+        return {
+            "version": 3,
+            "since": effective_since,
+            "status": overall_status,
+            "completed_months": completed_months,
+            "total_reads": prev_total_reads + total_run_reads,
+            "total_captured": prev_total_captured + captured_new,
+            "runs": prev_runs + 1,
+            "completed_at": ts if all_completed else None,
             "updated_at": ts,
         }
 
-    all_completed = bool(id_to_account) and all(
-        _is_account_backfill_completed(accounts_state.get(iid), effective_since) for iid in id_to_account
-    )
-    overall_status = "completed" if all_completed else "in_progress"
-    new_state = {
-        "version": 2,
-        "since": effective_since,
-        "status": overall_status,
-        "accounts": accounts_state,
-        "total_reads": int(state.get("total_reads", 0) if not reset else 0) + reads_used,
-        "total_captured": int(state.get("total_captured", 0) if not reset else 0) + captured_new,
-        "runs": int(state.get("runs", 0) if not reset else 0) + 1,
-        "completed_at": ts if all_completed else None,
-        "updated_at": ts,
-    }
+    new_state = _build_state(reads_used)
     atomic_write_json(_backfill_state_path(store), new_state)
 
     embed_res = store.index_pending(embed=embed_fn)
@@ -1742,28 +1730,41 @@ def _run_backfill_locked(
     image_enqueue_res: dict[str, Any] = {"enqueued": 0, "failed": 0, "remaining_pending": 0}
     image_drain_res: dict[str, Any] | None = None
     if not disconnected:
-        image_enqueue_res, image_drain_res = _enqueue_and_drain_images(
+        remaining_backfill = max(0, read_limit - reads_used)
+
+        def _reserve_backfill_img(n: int) -> None:
+            nonlocal reads_used, image_reads_used
+            reads_used += n
+            image_reads_used += n
+
+        image_enqueue_res, image_drain_res, reserved_img = _enqueue_and_drain_images(
             store,
-            today_str=today_str,
             enqueue_images=enqueue_images,
             drain_images=drain_images,
             quota_hit=quota_hit,
-            daily_total_cap=None,
+            remaining_quota=remaining_backfill,
+            reserve_reads=_reserve_backfill_img,
             image_enqueuer=image_enqueuer,
             image_drainer=image_drainer,
         )
+        if reserved_img > 0:
+            new_state = _build_state(reads_used)
+            atomic_write_json(_backfill_state_path(store), new_state)
 
     out: dict[str, Any] = {
         "ok": (not disconnected) and (not failures) and bool(embed_res.get("ok", True)),
         "mode": "backfill",
         "status": "alphaengine_unavailable" if disconnected else overall_status,
         "since": effective_since,
-        "window": [query_from, query_to],
+        "window": [effective_since, today_str],
+        "months_processed": months_processed,
         "read_limit": read_limit,
         "pages_fetched": pages_fetched,
-        "list_exhausted": list_exhausted,
-        "found": len(listed),
+        "list_exhausted": all_lists_exhausted,
+        "found": found_total,
         "reads_used": reads_used,
+        "text_reads_used": text_reads_used,
+        "image_reads_used": image_reads_used,
         "captured_new": captured_new,
         "no_body_count": no_body_count,
         "body_deduped": body_deduped,

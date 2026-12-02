@@ -1,7 +1,6 @@
 {
   "schema_version": 1,
-  "lookback_days": 7,
-  "overlap_days": 2,
+  "lookback_days": 14,
   "max_daily_reads_per_account": 10,
   "max_daily_reads_total": 40,
   "backfill_months": 6,

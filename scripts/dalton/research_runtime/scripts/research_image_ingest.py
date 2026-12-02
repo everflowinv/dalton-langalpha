@@ -384,8 +384,9 @@ def _is_feishu_queue_job(job):
     return False
 
 
-def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=None,legacy_gmail_only=False):
+def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=None,legacy_gmail_only=False,max_jobs=None):
     if not 1<=seconds<=600 or not 1<=max_images<=500:raise ValueError('invalid_worker_limits')
+    if max_jobs is not None and not 1<=max_jobs<=500:raise ValueError('invalid_worker_limits')
     import fcntl
     store.home.mkdir(parents=True,exist_ok=True,mode=0o700)
     lock=(store.home/'worker.lock').open('w')
@@ -409,7 +410,7 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
             queue_entries.sort(key=lambda pair:(pair[1] not in ('feishu','gmail'),pair[0].stat().st_mtime))
         files=[pair[0] for pair in queue_entries]
         for file in files:
-            if time.monotonic()>=deadline or processed>=max_images:break
+            if time.monotonic()>=deadline or processed>=max_images or (max_jobs is not None and len(jobs)>=max_jobs):break
             job=json.loads(file.read_text())
             if legacy_gmail_only and _is_feishu_queue_job(job):continue
             if (source and source!=job['source']) or job['status']=='complete':continue
