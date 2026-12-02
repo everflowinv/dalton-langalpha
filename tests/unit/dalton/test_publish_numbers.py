@@ -98,24 +98,24 @@ def test_extract_figures_exclusions_and_exemptions() -> None:
     non_exempt = [f for f in figs if not f.exempt]
     exempt = [f for f in figs if f.exempt]
 
-    # Blockquote ($15B) is structurally exempt; prose illustrative (500 亿美元〔示意〕) is extracted for model judgment
-    assert len(exempt) == 1
-    assert any("15B" in f.raw for f in exempt)
+    # Blockquotes ($15B) and prose illustrative (500 亿美元〔示意〕) are extracted as non-exempt for model judgment
+    assert len(exempt) == 0
 
     # Structural / format tokens (2026-10-15, 10-Q, 8-K, P1, D2, K1.1) must NOT be in non_exempt;
-    # numbers inside ## 免责声明 (100) and prose assumptions (500 亿美元) are extracted for model judgment.
+    # numbers inside blockquotes ($15B), ## 免责声明 (100), and prose assumptions (500 亿美元) are extracted for model judgment.
     raw_tokens = [f.raw for f in non_exempt]
     assert "$59.4bn" in raw_tokens
     assert "27%" in raw_tokens
     assert "$850" in raw_tokens
     assert "$34.05" in raw_tokens
+    assert "$15B" in raw_tokens
     assert "500 亿美元" in raw_tokens
     assert "60.8" in raw_tokens
     assert "63.4" in raw_tokens
     assert "24.3" in raw_tokens
     assert "25.0" in raw_tokens
     assert "100" in raw_tokens
-    assert len(non_exempt) == 10
+    assert len(non_exempt) == 11
 
 
 
@@ -4486,14 +4486,14 @@ def test_hit_window_falls_back_to_an_equal_value_written_differently() -> None:
 
 
 def test_hit_window_picks_the_matched_occurrence_not_the_first() -> None:
-    """The same raw appears first in an exempt quote and again much later: the
+    """The same raw appears first in a masked inline code span and again much later: the
     window must centre on the occurrence the matcher chose."""
     from src.dalton.publish.match import _extract_hit_window
     from src.dalton.publish.numbers import extract_figures
 
     fig = extract_figures("Adjusted EBITDA 为 9.14 亿美元。\n")[0]
     body = (
-        "> 管理层原话：we expect $914 million next year.\n"
+        "管理层原话：`we expect $914 million next year.`\n"
         + ("背景资料。" * 400)
         + "\nSECOND-HIT Adjusted EBITDA was $914 million in the quarter.\n"
         + ("其他内容。" * 400)
@@ -4504,19 +4504,17 @@ def test_hit_window_picks_the_matched_occurrence_not_the_first() -> None:
     assert "SECOND-HIT" in window
 
 
-@pytest.mark.parametrize("newline", ["\n", "\r", " "])
+@pytest.mark.parametrize("newline", ["\n", "\r", "\u2028"])
 def test_hit_window_line_starts_follow_the_extractors_line_breaks(newline: str) -> None:
     from src.dalton.publish.match import _extract_hit_window
     from src.dalton.publish.numbers import extract_figures
 
     fig = extract_figures("Adjusted EBITDA 为 9.14 亿美元。\n")[0]
     body = (
-        "> 管理层原话：we expect $914 million next year." + newline
+        "管理层原话：`we expect $914 million next year.`" + newline
         + ("背景资料。" * 400) + newline
         + "SECOND-HIT Adjusted EBITDA was $914 million in the quarter." + newline
         + ("其他内容。" * 400)
     )
-
-    assert "SECOND-HIT" in _extract_hit_window(body, fig, window=200)
 
     assert "SECOND-HIT" in _extract_hit_window(body, fig, window=200)
