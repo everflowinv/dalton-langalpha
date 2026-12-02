@@ -630,6 +630,32 @@ export async function verifyDaltonDiscordChannel(
   return data;
 }
 
+export interface CompanyAutomationNotifyUpdatePayload {
+  notify_enabled?: boolean;
+  notify_routes?: string[];
+  expected_config_version?: number;
+}
+
+export interface CompanyAutomationNotifyUpdateResponse {
+  ok: boolean;
+  automation_id: string;
+  dalton_notify_effective: boolean;
+  dalton_notify_route_targets: string[];
+  config_version: number;
+}
+
+/** Admin-only update of notification switch or target routes on a company task. */
+export async function updateCompanyAutomationNotify(
+  automationId: string,
+  payload: CompanyAutomationNotifyUpdatePayload,
+): Promise<CompanyAutomationNotifyUpdateResponse> {
+  const { data } = await api.patch<CompanyAutomationNotifyUpdateResponse>(
+    `/api/v1/dalton/company-automations/${encodeURIComponent(automationId)}/notify`,
+    payload,
+  );
+  return data;
+}
+
 export interface DaltonChannelChatConfig {
   workspace_id: string | null;
   name?: string | null;

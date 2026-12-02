@@ -1009,3 +1009,352 @@ async def get_automation_modification_history(
 
 
 _resolve_effective_once_run_at = company_auto_db._resolve_effective_once_run_at
+
+
+async def update_company_automation_notify(
+    principal: Principal,
+    automation_id: str,
+    *,
+    notify_enabled: bool | None = None,
+    notify_routes: Sequence[str] | None = None,
+    expected_config_version: int | None = None,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """Admin-only update of ``notify_enabled`` / ``notify_routes`` on a company agent or script."""
+    from datetime import UTC, datetime
+
+    from psycopg.rows import dict_row
+    from psycopg.types.json import Jsonb
+
+    from src.dalton.access_tiers import get_primary_admin_user_id, get_user_tier
+    from src.dalton.database import company_data_tasks as company_data_db
+    from src.dalton.llm.model_prefs import is_valid_dalton_notify_target
+    from src.dalton.services.company_agent_writes import assert_locked_company_agent
+    from src.dalton.services.company_script_writes import (
+        _assert_migration_writable,
+        _require_manifest_job,
+        _script_history_or_refuse,
+    )
+    from src.dalton.services.company_task_read import (
+        ALLOWED_SCRIPT_SNAPSHOT_FIELDS,
+        InvalidAutomationId,
+        parse_automation_read_id,
+    )
+    from src.server.database.automation import AUTOMATION_COLUMNS
+    from src.server.database.pool import get_db_connection
+    from src.server.database.user import invalidate_user_prefs_cache
+
+    if principal.computer_id is not None or is_company_system_user(principal.user_id):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if await get_user_tier(principal.user_id) != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="仅管理员可修改公司公共任务的推送设置",
+        )
+    if notify_enabled is None and notify_routes is None:
+        raise HTTPException(
+            status_code=400,
+            detail="请提供需要更新的推送开关或接收目标",
+        )
+
+    cleaned_routes: list[str] | None = None
+    if notify_routes is not None:
+        seen: set[str] = set()
+        cleaned_routes = []
+        for raw_t in notify_routes:
+            if not isinstance(raw_t, str):
+                raise HTTPException(status_code=400, detail="推送目标格式无效")
+            tgt = raw_t.strip()
+            if not tgt:
+                continue
+            if not is_valid_dalton_notify_target(tgt):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"不支持的推送目标格式：{tgt}",
+                )
+            if tgt not in seen:
+                seen.add(tgt)
+                cleaned_routes.append(tgt)
+        if len(cleaned_routes) > 20:
+            raise HTTPException(status_code=400, detail="单个任务最多配置 20 个推送目标")
+
+    if expected_config_version is not None:
+        validated_ver = validate_expected_config_version(
+            expected_config_version, provided=True
+        )
+        if validated_ver is None:
+            raise HTTPException(
+                status_code=400,
+                detail="expected_config_version must be a positive integer",
+            )
+    else:
+        validated_ver = None
+
+    try:
+        parsed = parse_automation_read_id(automation_id)
+    except InvalidAutomationId as exc:
+        raise HTTPException(status_code=422, detail="Invalid automation id") from exc
+
+    actor_uid = str(principal.user_id).strip()
+
+    if parsed.kind == "script":
+        job_key = str(parsed.job_key)
+        _require_manifest_job(job_key)
+        pm_to_invalidate: str | None = None
+        async with get_db_connection(conn) as db_conn, db_conn.transaction():
+            locked = await company_data_db.lock_script_def_for_update(
+                job_key, conn=db_conn
+            )
+            if locked is None or locked.get("deleted_at") is not None:
+                raise HTTPException(status_code=404, detail="Automation not found")
+            _assert_migration_writable(locked.get("migration_state"))
+            history = _script_history_or_refuse(locked)
+            current_ver = int(locked["config_version"])
+            if validated_ver is not None and current_ver != validated_ver:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "config_version conflict: "
+                        f"expected {validated_ver}, found {current_ver}"
+                    ),
+                )
+            storage_mode = str(locked.get("notify_storage_mode") or "legacy").strip()
+            old_enabled = bool(locked.get("notify_enabled"))
+            new_enabled = old_enabled if notify_enabled is None else bool(notify_enabled)
+            raw_old_routes = locked.get("notify_routes")
+            old_routes = (
+                [
+                    str(t).strip()
+                    for t in raw_old_routes
+                    if isinstance(t, str) and str(t).strip()
+                ]
+                if isinstance(raw_old_routes, list)
+                else []
+            )
+            if storage_mode == "legacy":
+                from src.dalton.autonomy.system_jobs import (
+                    _read_pm_data_notify_routes_map,
+                    _write_pm_data_task_notify_route_in_tx,
+                )
+
+                pm_routes_map = await _read_pm_data_notify_routes_map(conn=db_conn)
+                if job_key in pm_routes_map:
+                    old_routes = list(pm_routes_map[job_key])
+                new_routes = old_routes if cleaned_routes is None else list(cleaned_routes)
+                if cleaned_routes is not None and new_routes != old_routes:
+                    pm_uid = await get_primary_admin_user_id()
+                    if not pm_uid:
+                        raise HTTPException(
+                            status_code=500,
+                            detail="未配置管理员账号，无法更新数据任务推送目标",
+                        )
+                    await _write_pm_data_task_notify_route_in_tx(
+                        db_conn,
+                        pm_user_id=pm_uid,
+                        job_key=job_key,
+                        notify_routes=new_routes,
+                    )
+                    pm_to_invalidate = pm_uid
+            else:
+                new_routes = old_routes if cleaned_routes is None else list(cleaned_routes)
+
+            changes: dict[str, dict[str, Any]] = {}
+            if new_enabled != old_enabled:
+                changes["notify_enabled"] = {"old": old_enabled, "new": new_enabled}
+            if new_routes != old_routes:
+                changes["notify_routes"] = {"old": old_routes, "new": new_routes}
+
+            if not changes:
+                return {
+                    "ok": True,
+                    "automation_id": f"data:{job_key}",
+                    "dalton_notify_effective": new_enabled,
+                    "dalton_notify_route_targets": new_routes,
+                    "config_version": current_ver,
+                }
+
+            new_ver = current_ver + 1
+            snap_values = {
+                "enabled": bool(locked["enabled"]),
+                "paused_by_user": bool(locked["paused_by_user"]),
+                "notify_routes": list(new_routes) if storage_mode == "task_row" else raw_old_routes,
+                "cron_expr": str(locked["cron_expr"]).strip(),
+                "timezone": str(locked["timezone"]).strip(),
+                "notify_enabled": new_enabled,
+                "notify_storage_mode": locked.get("notify_storage_mode"),
+            }
+            entry = {
+                "version": new_ver,
+                "prev_version": int(locked["active_version"]),
+                "actor_user_id": actor_uid,
+                "changed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "action": "update",
+                "changes": changes,
+                "snapshot": {
+                    k: snap_values[k] for k in ALLOWED_SCRIPT_SNAPSHOT_FIELDS
+                },
+            }
+            async with db_conn.cursor() as cur:
+                if storage_mode == "task_row":
+                    await cur.execute(
+                        """
+                        UPDATE dalton_data_task_defs
+                        SET notify_enabled = %s,
+                            notify_routes = %s,
+                            config_version = %s,
+                            active_version = %s,
+                            updated_by = %s,
+                            audit_history = %s,
+                            updated_at = NOW()
+                        WHERE job_key = %s AND config_version = %s
+                        """,
+                        (
+                            new_enabled,
+                            Jsonb(new_routes),
+                            new_ver,
+                            new_ver,
+                            actor_uid,
+                            Jsonb([*history, entry]),
+                            job_key,
+                            current_ver,
+                        ),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        UPDATE dalton_data_task_defs
+                        SET notify_enabled = %s,
+                            config_version = %s,
+                            active_version = %s,
+                            updated_by = %s,
+                            audit_history = %s,
+                            updated_at = NOW()
+                        WHERE job_key = %s AND config_version = %s
+                        """,
+                        (
+                            new_enabled,
+                            new_ver,
+                            new_ver,
+                            actor_uid,
+                            Jsonb([*history, entry]),
+                            job_key,
+                            current_ver,
+                        ),
+                    )
+                if cur.rowcount != 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"config_version conflict: expected {current_ver}",
+                    )
+        if pm_to_invalidate:
+            try:
+                await invalidate_user_prefs_cache(pm_to_invalidate)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "automation_id": f"data:{job_key}",
+            "dalton_notify_effective": new_enabled,
+            "dalton_notify_route_targets": new_routes,
+            "config_version": new_ver,
+        }
+
+    agent_id = str(parsed.agent_id)
+    async with get_db_connection(conn) as db_conn, db_conn.transaction():
+        async with db_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                SELECT {AUTOMATION_COLUMNS}, audit_history
+                FROM automations
+                WHERE automation_id = %s::uuid
+                FOR UPDATE
+                """,
+                (agent_id,),
+            )
+            locked_row = await cur.fetchone()
+        if not locked_row:
+            raise HTTPException(status_code=404, detail="Automation not found")
+        assert_locked_company_agent(locked_row)
+
+        old_enabled = bool(
+            True
+            if locked_row.get("notify_enabled") is None
+            else locked_row.get("notify_enabled")
+        )
+        raw_old_routes = locked_row.get("notify_routes")
+        old_routes = (
+            [
+                str(t).strip()
+                for t in raw_old_routes
+                if isinstance(t, str) and str(t).strip()
+            ]
+            if isinstance(raw_old_routes, list)
+            else []
+        )
+        new_enabled = old_enabled if notify_enabled is None else bool(notify_enabled)
+        new_routes = old_routes if cleaned_routes is None else list(cleaned_routes)
+
+        try:
+            hist_cols, skipped = await company_auto_db.build_update_history_columns(
+                locked_row,
+                update_fields={
+                    "notify_enabled": new_enabled,
+                    "notify_routes": new_routes,
+                },
+                actor_user_id=actor_uid,
+                action="update",
+                expected_config_version=validated_ver,
+                skip_if_unchanged=True,
+                conn=db_conn,
+            )
+        except AutomationVersionConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        current_ver = int(locked_row.get("config_version") or 1)
+        if skipped:
+            return {
+                "ok": True,
+                "automation_id": agent_id,
+                "dalton_notify_effective": new_enabled,
+                "dalton_notify_route_targets": new_routes,
+                "config_version": current_ver,
+            }
+
+        new_ver = int(hist_cols["config_version"])
+        async with db_conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE automations
+                SET notify_enabled = %s,
+                    notify_routes = %s,
+                    config_version = %s,
+                    active_version = %s,
+                    updated_by = %s,
+                    audit_history = %s,
+                    updated_at = NOW()
+                WHERE automation_id = %s::uuid
+                  AND config_version = %s
+                """,
+                (
+                    new_enabled,
+                    Jsonb(new_routes),
+                    new_ver,
+                    int(hist_cols["active_version"]),
+                    actor_uid,
+                    Jsonb(hist_cols["audit_history"]),
+                    agent_id,
+                    current_ver,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"config_version conflict: expected {current_ver}",
+                )
+    return {
+        "ok": True,
+        "automation_id": agent_id,
+        "dalton_notify_effective": new_enabled,
+        "dalton_notify_route_targets": new_routes,
+        "config_version": new_ver,
+    }

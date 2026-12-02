@@ -16,6 +16,8 @@ import { scriptDeliveryPollMs } from '../utils/polling';
 import { formatDateTimeShort } from '../utils/time';
 import { isCompanyTask, isDeletedTask, isForbiddenError, runStatusKey, scriptCanDismiss, scriptStatusLabelKey } from '../utils/taskKind'; // DALTON-HOOK(automations-ux)
 import { DeletedMeta, ModificationHistory, RecordTabs, RollbackDialog } from './ModificationHistory';
+// DALTON-HOOK(dalton-notify): render per-script push notification settings in detail inspector
+import { AutomationNotifySection } from '@/components/dalton/AutomationNotifySection';
 import './AutomationInspector.css';
 
 interface ScriptInspectorProps {
@@ -181,6 +183,9 @@ export default function ScriptInspector({ script, runId, configVersion, onEdit, 
         </HeaderButton>
       </div>
       )}
+
+      {/* DALTON-HOOK(dalton-notify): per-script notification switch, targets, and content description */}
+      <AutomationNotifySection automation={script} expectedConfigVersion={configVersion} />
 
       <section className="automation-inspector-section">
         <RecordTabs value={history.recordTab} onChange={history.setRecordTab} />

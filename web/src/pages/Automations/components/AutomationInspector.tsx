@@ -43,6 +43,8 @@ import { formatDateTimeShort, formatDuration } from '../utils/time';
 import { PriceMeter } from './PriceMeter';
 import { RunReport } from './RunReport';
 import { StatusGlyph } from './StatusMark';
+// DALTON-HOOK(dalton-notify): render per-automation push notification settings in detail inspector
+import { AutomationNotifySection } from '@/components/dalton/AutomationNotifySection';
 import './AutomationInspector.css';
 
 /** Past this an instruction starts folded: it is what the agent was told
@@ -302,6 +304,9 @@ export default function AutomationInspector({
           <p className="automations-quiet-note">{t('automation:noRunsForThis')}</p>
         )}
       </section>
+
+      {/* DALTON-HOOK(dalton-notify): per-automation notification switch, targets, and content description */}
+      <AutomationNotifySection automation={a} expectedConfigVersion={expectedConfigVersion} />
 
       <section className="automation-inspector-section">
         <h3 className="automations-kicker">{t('automation:instruction')}</h3>

@@ -473,10 +473,14 @@ def resolve_automation_notify_state(
     4. Bare category key ``category`` -> ``source="category"``
     5. Default ``True`` -> ``source="default"``
 
-    Custom automations (no inherent category, not excluded) return ``category="custom"``
-    whenever ``routes`` has an explicit list entry (including ``[]``) under
-    ``automation:<automation_id>``, with switch state governed by
-    ``overrides["automation:<automation_id>"]``.
+    Custom automations (no inherent category, not excluded) return ``category="custom"``:
+    - An explicit boolean override under ``overrides["automation:<automation_id>"]``
+      resolves with ``source="task"``.
+    - With an explicit list entry (including ``[]``) under
+      ``routes["automation:<automation_id>"]``, defaults to ``True`` (``source="default"``).
+    - Without a route entry, defaults to ``False`` (``source="default"``) so new
+      personal custom tasks surface the detail-pane toggle in the off state until
+      enabled and routed.
     """
     if not isinstance(automation, Mapping) or is_excluded_automation_for_notify(
         automation
@@ -495,20 +499,21 @@ def resolve_automation_notify_state(
                         return (cat, val, "task")
                 return (cat, True, "default")
     if classification is None:
-        if (
-            not custom_key
-            or not isinstance(routes, Mapping)
-            or custom_key not in routes
-        ):
+        name = str(automation.get("name") or "").strip()
+        if not name and not custom_key:
             return (None, False, None)
-        routed = routes.get(custom_key)
-        if not isinstance(routed, Sequence) or isinstance(routed, (str, bytes)):
-            return (None, False, None)
-        if isinstance(overrides, Mapping) and custom_key in overrides:
+        if custom_key and isinstance(overrides, Mapping) and custom_key in overrides:
             val = overrides[custom_key]
             if isinstance(val, bool):
                 return ("custom", val, "task")
-        return ("custom", True, "default")
+        routed = (
+            routes.get(custom_key)
+            if custom_key and isinstance(routes, Mapping) and custom_key in routes
+            else None
+        )
+        if isinstance(routed, Sequence) and not isinstance(routed, (str, bytes)):
+            return ("custom", True, "default")
+        return ("custom", False, "default")
     if isinstance(overrides, Mapping):
         name = str(automation.get("name") or "").strip()
         if classification.category == "data_task":
@@ -7095,6 +7100,91 @@ async def on_automation_settled(
                     return False
 
         resolved_frontend_url = frontend_url_fn()
+        has_body_content = bool(
+            extract_card_sections(
+                final_text,
+                classification=classification,
+                thread_id=thread_id,
+                workspace_id=ws_id_notify or None,
+                public_base=resolved_frontend_url,
+            )
+            or extract_summary_lines(
+                final_text,
+                min_lines=3,
+                max_lines=6,
+                thread_id=thread_id,
+                workspace_id=ws_id_notify or None,
+                public_base=resolved_frontend_url,
+            )
+        )
+        if not has_body_content:
+            logger.info(
+                "[DALTON_NOTIFY] Skipping notify for execution_id=%s: empty_content",
+                execution_id,
+            )
+            if claim_execution_fn is None:
+                skip_targets = dm_targets if is_personal_private_thread else targets
+                skip_via_gateway = (
+                    notify_via_gateway_enabled()
+                    and _post_notify_is_bridge(post_notify_fn)
+                )
+                skip_auto_id = (
+                    str(automation.get("automation_id") or "").strip() or None
+                )
+                skip_payload_base: dict[str, Any] = {
+                    "automation_name": str(automation.get("name") or "").strip(),
+                    "category": classification.category,
+                    "source": "automation_completion",
+                    "skip_reason": "empty_content",
+                }
+                if thread_id and str(thread_id).strip():
+                    skip_payload_base["thread_id"] = str(thread_id).strip()
+                if ws_id_notify:
+                    skip_payload_base["workspace_id"] = ws_id_notify
+                for tgt in skip_targets:
+                    ch, cleaned_tgt = _split_target_channel(tgt)
+                    target_via_gateway = cleaned_tgt.startswith("weixin:") or skip_via_gateway
+                    skip_payload = {
+                        **skip_payload_base,
+                        "transport": "gateway" if target_via_gateway else "bridge",
+                    }
+                    if target_via_gateway:
+                        claim_res = await claim_target_delivery_with_attempt(
+                            execution_id,
+                            ch,
+                            cleaned_tgt,
+                            user_id=user_id,
+                            automation_id=skip_auto_id,
+                            payload=skip_payload,
+                        )
+                        claimed_skip = bool(claim_res[0])
+                    else:
+                        claimed_skip = bool(
+                            await claim_target_fn(
+                                execution_id,
+                                ch,
+                                cleaned_tgt,
+                                user_id=user_id,
+                                automation_id=skip_auto_id,
+                                payload=skip_payload,
+                            )
+                        )
+                    if claimed_skip:
+                        pending_targets.append((ch, cleaned_tgt))
+                        await _invoke_mark_delivery(
+                            mark_target_fn,
+                            execution_id,
+                            ch,
+                            cleaned_tgt,
+                            status="skipped",
+                            reason="empty_content",
+                            error_code="empty_content",
+                            expected_status="pending",
+                        )
+                        if (ch, cleaned_tgt) in pending_targets:
+                            pending_targets.remove((ch, cleaned_tgt))
+            return False
+
         message_text = format_notify_message(
             classification,
             verdict_word=verdict_word or None,
