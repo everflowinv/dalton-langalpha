@@ -101,6 +101,12 @@ catalog_routes:
     title: 市场状态与拥挤度
     rules: "operation=snapshot|us_topbottom|crowding|cn_leverage"
     description: "大盘过热/超卖、顶部底部阶段、拥挤度、两融杠杆；回答大盘和仓位问题时先读"
+  bbg:
+    capability: bbg
+    category: macro
+    title: 彭博数据
+    rules: ""
+    description: "彭博终端导出、只读"
   xueqiu:
     capability: community_sources
     category: community

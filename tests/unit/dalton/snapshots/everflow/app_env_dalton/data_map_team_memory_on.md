@@ -23,6 +23,7 @@
 - `fred`[macro/FRED宏观|未体检]:美国通胀/就业/GDP/利率序列，查宏观与折现率。(series+start+end必填)
 - `treasury`[macro/TGA与联邦债务|未体检]:财政部TGA余额与联邦债务，查流动性；收益率走fred。(operation=treasury, dataset=tga|debt)
 - `market-regime`[macro/市场状态与拥挤度|未体检]:大盘过热/超卖、顶部底部阶段、拥挤度、两融杠杆；回答大盘和仓位问题时先读(operation=snapshot|us_topbottom|crowding|cn_leverage)
+- `bbg`[macro/彭博数据|未体检]:彭博终端导出、只读
 - `xueqiu`[community/雪球讨论|未体检]:港A股与中概散户及KOL观点。(posts/post/comments/search/user,pages≤3)
 - `employee`[community/员工评论|未体检]:员工侧情绪与组织变化。(blind/summary免费;付费须allow_paid=True)
 - `last30days`[community/跨平台社区情绪|未体检]:跨平台与StockTwits/Polymarket情绪。(query+days≤30)

@@ -538,6 +538,7 @@ def _build_data_map_lines(
             "sales-notes": "dalton_sales_notes",
             "tmtb": "dalton_tmtb",
             "funda-ai": "dalton_funda_ai",
+            "bbg": "dalton_bbg",
             "all": "dalton_research_all",
         }
         b4_route_entry_map: dict[str, str] = {

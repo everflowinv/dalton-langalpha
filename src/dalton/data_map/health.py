@@ -425,6 +425,8 @@ def build_route_probe_spec(
         )
     if rid == "market-regime":
         return "macro", {"route": "market-regime", "operation": "snapshot"}
+    if rid == "bbg":
+        return "macro", {"route": "bbg", "operation": "list_series"}
     if rid == "xueqiu":
         return (
             "community",
@@ -481,6 +483,7 @@ RESEARCH_HOST_CONNECTOR_ROUTES: frozenset[str] = frozenset(
         "sales-notes",
         "tmtb",
         "funda-ai",
+        "bbg",
     }
 )
 

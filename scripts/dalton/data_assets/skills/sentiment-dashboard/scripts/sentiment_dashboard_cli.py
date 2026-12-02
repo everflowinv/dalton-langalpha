@@ -6,9 +6,12 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import html
+import importlib
+import importlib.util
 import io
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -43,6 +46,33 @@ from jepq_signal import (
     save_jepq_light,
     validate_jepq,
 )
+def _load_shared_bbg_csv() -> Any:
+    cached = sys.modules.get("dalton_bbg_csv_shared")
+    if cached is not None:
+        return cached
+    candidates: list[Path] = []
+    env_code = str(os.environ.get("DALTON_RESEARCH_CODE") or "").strip()
+    if env_code:
+        candidates.append(Path(env_code).expanduser() / "bbg_csv.py")
+    for base in (Path(__file__).resolve().parent, Path(sys.executable).parent):
+        for anc in (base, *base.parents):
+            candidates.append(anc / "research_runtime" / "bbg_csv.py")
+            candidates.append(anc / "scripts" / "dalton" / "research_runtime" / "bbg_csv.py")
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("dalton_bbg_csv_shared", cand)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["dalton_bbg_csv_shared"] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    return importlib.import_module("scripts.dalton.research_runtime.bbg_csv")
+
+
+_bbg_csv = _load_shared_bbg_csv()
+BBG_STALE_DAYS: int = int(_bbg_csv.BBG_STALE_DAYS)
+BbgSeries = _bbg_csv.BbgSeries
+parse_bbg_csv = _bbg_csv.parse_bbg_csv
 from dashboard_copy import (
     UI_COPY,
     display_asset_name,
@@ -672,9 +702,6 @@ def table(headers: list[str], rows: list[list[str]], classes: str = "") -> str:
     return f'<div class="table-wrap {classes}"><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table></div>'
 
 
-BBG_STALE_DAYS = 4
-
-
 def stale_days(as_of: str) -> int | None:
     """外部投喂数据落后今天几个日历日；日期解析不出来返回 None。"""
     try:
@@ -686,41 +713,41 @@ def stale_days(as_of: str) -> int | None:
 def parse_bbg(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"ok": False, "error": "BBG CSV不存在"}
-    df = pd.read_csv(path)
+    parsed_series = parse_bbg_csv(path)
+    by_pair: dict[tuple[str, str], BbgSeries] = {}
+    for item in parsed_series:
+        by_pair.setdefault((item.code, item.field), item)
 
-    def paired(date_col: str, value_col: str) -> pd.Series:
-        dates = pd.to_datetime(df[date_col], errors="coerce", format="mixed")
-        values = pd.to_numeric(df[value_col], errors="coerce")
-        out = pd.Series(values.to_numpy(), index=dates).dropna()
-        return out[~out.index.isna()].sort_index()
-
-    mom_value_col = next((c for c in df.columns if re.fullmatch(r"RSI \d+D", str(c))), None)
-    # The first exact RSI column belongs to GSPUCYDE; momentum is the next un-suffixed RSI column.
-    if "GSCBHMOM Index" in df.columns:
-        pos = list(df.columns).index("GSCBHMOM Index")
-        mom_value_col = str(df.columns[pos + 1])
-    ah_rsi_col = "RSI 30D.1"
-    if "HSAHP Index.1" in df.columns:
-        pos = list(df.columns).index("HSAHP Index.1")
-        ah_rsi_col = str(df.columns[pos + 1])
-    period_match = re.search(r"(\d+)D", mom_value_col or "")
+    mom_item = next((s for s in parsed_series if s.code == "GSCBHMOM Index"), None)
+    if mom_item is None:
+        mom_item = next((s for s in parsed_series if re.fullmatch(r"RSI \d+D", s.field)), None)
+    ah_rsi_item = next(
+        (s for s in parsed_series if s.code == "HSAHP Index" and s.field != "Last Price"),
+        None,
+    )
+    period_match = re.search(r"(\d+)D", mom_item.field if mom_item is not None else "")
     mom_period = int(period_match.group(1)) if period_match else None
-    out: dict[str, Any] = {"ok": True, "path": str(path), "mom_period": mom_period}
-    specs = {
-        "cyc_price": ("GSPUCYDE Index", "Last Price"),
-        "cyc_rsi": ("GSPUCYDE Index.1", "RSI 14D"),
-        "momentum_rsi": ("GSCBHMOM Index", mom_value_col),
-        "qqq_vol_1m": ("QQQ US Equity", "1M vol"),
-        "qqq_vol_3m": ("QQQ US Equity.1", "3M vol"),
-        "ah_price": ("HSAHP Index", "Last Price.1"),
-        "ah_rsi": ("HSAHP Index.1", ah_rsi_col),
+
+    def _to_series(item: BbgSeries | None) -> pd.Series:
+        if item is None or not item.points:
+            return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+        dates = pd.to_datetime([d for d, _ in item.points])
+        values = [v for _, v in item.points]
+        return pd.Series(values, index=dates, dtype=float)
+
+    selected: dict[str, BbgSeries | None] = {
+        "cyc_price": by_pair.get(("GSPUCYDE Index", "Last Price")),
+        "cyc_rsi": by_pair.get(("GSPUCYDE Index", "RSI 14D")),
+        "momentum_rsi": mom_item,
+        "qqq_vol_1m": by_pair.get(("QQQ US Equity", "1M vol")),
+        "qqq_vol_3m": by_pair.get(("QQQ US Equity", "3M vol")),
+        "ah_price": by_pair.get(("HSAHP Index", "Last Price")),
+        "ah_rsi": ah_rsi_item,
     }
-    for key, pair in specs.items():
-        try:
-            out[key] = paired(*pair)
-        except Exception:
-            out[key] = pd.Series(dtype=float)
-    series_as_of = {k: (series_last_obs(out.get(k))[1] or "") for k in specs}
+    out: dict[str, Any] = {"ok": True, "path": str(path), "mom_period": mom_period}
+    for key, item in selected.items():
+        out[key] = _to_series(item)
+    series_as_of = {k: (series_last_obs(out.get(k))[1] or "") for k in selected}
     us_keys = ("cyc_price", "cyc_rsi", "momentum_rsi", "qqq_vol_1m", "qqq_vol_3m")
     us_dates = [series_as_of[k] for k in us_keys if series_as_of.get(k)]
     ah_dates = [series_as_of[k] for k in ("ah_price", "ah_rsi") if series_as_of.get(k)]
