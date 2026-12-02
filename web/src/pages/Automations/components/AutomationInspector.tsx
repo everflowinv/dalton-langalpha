@@ -3,6 +3,8 @@ import React, { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, ArrowUpRight, Clock, EyeOff, Pause, Pencil, Play, RotateCcw, Trash2, Undo2, Zap } from 'lucide-react'; // DALTON-HOOK(execution-delivery-status)
 import { HeaderButton, ListSkeleton } from '@/components/mcp/McpPrimitives';
+// DALTON-HOOK(automations-ux): check server delivery-dismiss capability before showing Dismiss on completed delivery failures
+import { useCapabilities } from '@/hooks/useCapabilities';
 import { useLocale } from '@/hooks/useLocale';
 import { useModelName } from '@/hooks/useModelName';
 import { useNow } from '@/hooks/useNow';
@@ -94,6 +96,7 @@ export default function AutomationInspector({
   onRestored,
 }: AutomationInspectorProps) {
   const { t } = useTranslation();
+  const { deliveryDismissSupported = false } = useCapabilities(); // DALTON-HOOK(automations-ux)
   const locale = useLocale();
   const modelName = useModelName();
   const now = useNow();
@@ -120,7 +123,10 @@ export default function AutomationInspector({
 
   // DALTON-HOOK(company-automations): a company pause sends the open detail's config_version and stays off until it is known.
   const ui = automationStatusUi(a);
-  const { canPause, canResume, canRun, runBusy, canDismiss } = automationActions(a);
+  // DALTON-HOOK(automations-ux): gate completed delivery-failure dismiss on server support
+  const { canPause, canResume, canRun, runBusy, canDismiss } = automationActions(a, {
+    allowDeliveryDismiss: deliveryDismissSupported,
+  });
   const versionReady = !requireVersion || expectedConfigVersion != null;
   const pauseTarget = () =>
     requireVersion && expectedConfigVersion != null

@@ -36,8 +36,9 @@ interface AutomationListProps {
   onSelect: (id: string) => void;
   /** ↑/↓ step through the list, from a row or with nothing focused. */
   keyboardNav?: boolean;
-  // DALTON-HOOK(automations-ux): expand folded subgroups when search or filter is active
+  // DALTON-HOOK(automations-ux): expand folded subgroups and pause adjacent prefetch when search or filter is active
   expandFolded?: boolean;
+  skipPrefetch?: boolean;
 }
 
 export function AutomationList({
@@ -47,6 +48,7 @@ export function AutomationList({
   onSelect,
   keyboardNav = false,
   expandFolded = false,
+  skipPrefetch = false,
 }: AutomationListProps) {
   const { t } = useTranslation();
   const locale = useLocale();
@@ -56,14 +58,15 @@ export function AutomationList({
   const [finishedOpen, setFinishedOpen] = useState(
     () => !finished || finished.items.length <= FOLD_FINISHED_OVER || groups.length === 1,
   );
-  // DALTON-HOOK(automations-ux): collapsible Paused subgroup (auto-folded over 3 items until toggled or searching)
+  // DALTON-HOOK(automations-ux): collapsible Paused subgroup (auto-folded over 3 items even when alone in a group)
   const paused = groups.find((g) => g.group === 'paused');
   const [pausedToggle, setPausedToggle] = useState<boolean | null>(null);
-  const pausedOpen = pausedToggle ?? (!paused || paused.items.length <= FOLD_PAUSED_OVER || groups.length === 1);
+  const pausedFoldable = !!paused && (paused.items.length > FOLD_PAUSED_OVER || groups.length > 1);
+  const pausedOpen = pausedToggle ?? (!paused || paused.items.length <= FOLD_PAUSED_OVER);
   // Alone on the list a folded group has no fold control, so it has to
   // show whatever the state was when the other groups were still there.
   const showFinished = expandFolded || finishedOpen || groups.length === 1;
-  const showPaused = expandFolded || pausedOpen || groups.length === 1;
+  const showPaused = expandFolded || pausedOpen || !pausedFoldable;
 
   const navRef = useRef<HTMLElement>(null);
   const prefetch = usePrefetchExecutions();
@@ -85,10 +88,12 @@ export function AutomationList({
   // The rows either side of the selection are where the next step lands, so
   // their runs are fetched ahead and the pane arrives whole.
   useEffect(() => {
+    // DALTON-HOOK(automations-ux): pause adjacent-row execution prefetch while filtering
+    if (skipPrefetch) return;
     const i = selectedId ? order.indexOf(selectedId) : -1;
     if (i < 0) return;
     for (const id of [order[i - 1], order[i + 1]]) if (id) prefetch(id);
-  }, [selectedId, order, prefetch]);
+  }, [selectedId, order, prefetch, skipPrefetch]);
 
   const step = useCallback(
     (delta: 1 | -1) => {
@@ -150,8 +155,10 @@ export function AutomationList({
       onKeyDown={keyboardNav ? onArrow : undefined}
     >
       {groups.map(({ group, items }) => {
-        // DALTON-HOOK(automations-ux): both Paused and Finished subgroups are collapsible beside other groups
-        const foldable = (group === 'finished' || group === 'paused') && groups.length > 1;
+        // DALTON-HOOK(automations-ux): Paused subgroup stays collapsible when over 3 items even if alone in its group
+        const foldable =
+          (group === 'finished' && groups.length > 1) ||
+          (group === 'paused' && pausedFoldable);
         const open = group === 'finished' ? showFinished : group === 'paused' ? showPaused : true;
         const onToggleFold =
           group === 'paused' ? () => setPausedToggle(!pausedOpen) : () => setFinishedOpen((v) => !v);

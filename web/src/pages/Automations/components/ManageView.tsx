@@ -7,6 +7,7 @@ import { MobileBottomSheet } from '@/components/ui/mobile-bottom-sheet';
 import { ListSkeleton } from '@/components/mcp/McpPrimitives';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useScrollMemory } from '@/lib/scrollMemory';
+import { cn } from '@/lib/utils'; // DALTON-HOOK(automations-ux)
 import type { AutomationRead } from '@/types/automation'; // DALTON-HOOK(automations-ux)
 import { useScrollReveal } from '../hooks/useScrollReveal';
 import type { WatchedReading } from '../hooks/useWatchedReadings';
@@ -14,7 +15,7 @@ import { PANE_CROSSFADE } from '../utils/motion';
 import { configVersionOf, isCompanyTask, isDeletedTask, isScriptTask, type ManageTask } from '../utils/taskKind';
 import AutomationInlineForm, { type AutomationInlineFormProps } from './AutomationInlineForm';
 import AutomationInspector from './AutomationInspector';
-import { ManageScopes, type ScopePage } from './ManageScopes';
+import { ManageScopes, type AttentionPinnedMeta, type ScopePage } from './ManageScopes'; // DALTON-HOOK(automations-ux)
 import ScriptInspector from './ScriptInspector';
 import ScriptScheduleForm, { type ScriptScheduleFormProps } from './ScriptScheduleForm';
 import './ManageView.css';
@@ -43,8 +44,9 @@ export type ManageSelection =
 // DALTON-HOOK(company-automations): scope groups, the current detail version, and permission callbacks for the open task.
 interface ManageViewProps {
   pages: ScopePage[];
-  // DALTON-HOOK(automations-ux): cross-scope pinned Needs attention items independent of pagination
+  // DALTON-HOOK(automations-ux): cross-scope pinned Needs attention items and pagination state
   attentionTasks?: AutomationRead[];
+  attentionMeta?: AttentionPinnedMeta;
   readings: Map<string, WatchedReading>;
   selection: ManageSelection;
   /** Company writes use the open detail's version, never a list row's. */
@@ -70,6 +72,7 @@ interface ManageViewProps {
 export default function ManageView({
   pages,
   attentionTasks = [],
+  attentionMeta,
   readings,
   selection,
   writeVersion,
@@ -131,10 +134,10 @@ export default function ManageView({
         onOpenRun={(run) => onOpenRun(shown.automation_id, run)}
         onEdit={onEdit}
         onDelete={onDelete}
-        // DALTON-HOOK(company-automations): company agents can edit, pause, and move to the recycle bin. Run, dismiss, and skip stay off.
+        // DALTON-HOOK(company-automations): company agents can edit, pause, dismiss for viewer, and move to the recycle bin. Run and skip stay off.
         allowRun={!company && !deleted}
         allowDelete={!deleted}
-        allowDismiss={!company && !deleted}
+        allowDismiss={!deleted}
         allowSkip={!company && !deleted}
         requireVersion={company}
         expectedConfigVersion={deleted ? shownVersion : writeVersion}
@@ -172,22 +175,24 @@ export default function ManageView({
   const list = (
     <ManageScopes
       pages={pages}
-      // DALTON-HOOK(automations-ux): pass pinned attention tasks and scroll-reveal handler
+      // DALTON-HOOK(automations-ux): pass pinned attention tasks, pagination meta, and scroll-reveal handler
       attentionTasks={attentionTasks}
+      attentionMeta={attentionMeta}
       readings={readings}
       selectedId={form ? null : selection.kind === 'chosen' || (!isMobile && selection.kind === 'first') ? selection.task.automation_id : null}
       onSelect={(id) => onSelect(id)}
       keyboardNav={!isMobile && !form}
       activeScope={activeScope}
-      onScopesScroll={!isMobile ? revealListScroll : undefined}
+      onScopesScroll={revealListScroll}
     />
   );
 
   // DALTON-HOOK(company-automations): a phone opens the chosen task in a sheet. The stand-in stays on the list.
+  // DALTON-HOOK(automations-ux): mobile keeps search and Needs attention pinned above an independently scrolling scope list when no form is open.
   if (isMobile) {
     const sheetOpen = !form && (selection.kind === 'chosen' || selection.kind === 'missing' || selection.kind === 'forbidden');
     return (
-      <div ref={paneRef} className="automations-manage-mobile">
+      <div ref={paneRef} className={cn('automations-manage-mobile', formPane && 'has-form')}>
         {formPane}
         {list}
         <MobileBottomSheet open={sheetOpen} onClose={() => onSelect(null)} height="88vh">

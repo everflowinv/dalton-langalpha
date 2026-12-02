@@ -1,8 +1,9 @@
 // DALTON-HOOK(company-automations): a company script has schedule controls and no agent actions.
 import React, { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Pause, Pencil, Play, RotateCcw, Trash2, Undo2 } from 'lucide-react';
+import { EyeOff, Pause, Pencil, Play, RotateCcw, Trash2, Undo2 } from 'lucide-react'; // DALTON-HOOK(automations-ux)
 import { HeaderButton, ListSkeleton } from '@/components/mcp/McpPrimitives';
+import { useCapabilities } from '@/hooks/useCapabilities'; // DALTON-HOOK(automations-ux)
 import { useLocale } from '@/hooks/useLocale';
 import { formatTimezoneName } from '@/lib/format'; // DALTON-HOOK(ui-unify)
 import type { ScriptAutomationRead } from '@/types/automation';
@@ -13,7 +14,7 @@ import { cronToHuman } from '../utils/cron'; // DALTON-HOOK(ui-unify)
 import { formatDeliveryFailureReason } from '../utils/delivery';
 import { scriptDeliveryPollMs } from '../utils/polling';
 import { formatDateTimeShort } from '../utils/time';
-import { isCompanyTask, isDeletedTask, isForbiddenError, runStatusKey, scriptStatusLabelKey } from '../utils/taskKind';
+import { isCompanyTask, isDeletedTask, isForbiddenError, runStatusKey, scriptCanDismiss, scriptStatusLabelKey } from '../utils/taskKind'; // DALTON-HOOK(automations-ux)
 import { DeletedMeta, ModificationHistory, RecordTabs, RollbackDialog } from './ModificationHistory';
 import './AutomationInspector.css';
 
@@ -32,8 +33,9 @@ interface ScriptInspectorProps {
 
 export default function ScriptInspector({ script, runId, configVersion, onEdit, onDelete, onRunsForbidden, onRestored }: ScriptInspectorProps) {
   const { t } = useTranslation();
+  const { deliveryDismissSupported = false } = useCapabilities();
   const locale = useLocale();
-  const { pause, resume, busy } = useAutomationMutations();
+  const { pause, resume, dismiss, busy } = useAutomationMutations();
   const deleted = isDeletedTask(script);
   const history = useModificationHistory(script, isCompanyTask(script), onRunsForbidden, onRestored);
   const runs = useAutomationExecutionReads(script.automation_id, {
@@ -51,6 +53,7 @@ export default function ScriptInspector({ script, runId, configVersion, onEdit, 
   const versionReady = configVersion != null;
   const canPause = script.enabled && !script.paused_by_user;
   const canResume = !script.enabled || script.paused_by_user;
+  const canDismiss = scriptCanDismiss(script, { allowDeliveryDismiss: deliveryDismissSupported });
   const target = () => (configVersion == null ? null : { id: script.automation_id, expectedConfigVersion: configVersion });
   const executions = runs.data?.executions ?? [];
   const opened = runId ? executions.find((run) => run.automation_execution_id === runId) ?? null : null;
@@ -136,6 +139,22 @@ export default function ScriptInspector({ script, runId, configVersion, onEdit, 
             }}
           >
             {t('automation:resume')}
+          </HeaderButton>
+        )}
+        {canDismiss && script.last_execution && (
+          <HeaderButton
+            variant="secondary"
+            icon={EyeOff}
+            disabled={busy}
+            title={t('automation:dismissHint')}
+            onClick={() =>
+              dismiss.mutate({
+                automationId: script.automation_id,
+                executionId: script.last_execution!.automation_execution_id,
+              })
+            }
+          >
+            {t('automation:dismiss')}
           </HeaderButton>
         )}
         <HeaderButton variant="secondary" icon={Pencil} disabled={!versionReady} onClick={() => onEdit(script)}>

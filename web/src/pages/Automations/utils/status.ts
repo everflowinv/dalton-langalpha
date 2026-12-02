@@ -175,12 +175,13 @@ export function automationCensus(automations: readonly Automation[]): Automation
   const census: AutomationCensus = { running: 0, attention: 0, scheduled: 0, watching: 0, paused: 0, off: 0, finished: 0 };
   for (const a of automations) {
     if (isAutomationRunning(a)) census.running += 1;
-    if (needsAttention(a)) census.attention += 1;
-    else if (isUpcoming(a)) census.scheduled += 1;
-    else if (isWatching(a)) census.watching += 1;
-    else if (a.status === 'paused') census.paused += 1;
-    else if (a.status === 'disabled') census.off += 1;
-    else if (hasEnded(a)) census.finished += 1;
+    // DALTON-HOOK(automations-ux): classify header census via automationGroup so top bar, group headings, and Paused subgroup agree
+    const group = automationGroup(a);
+    if (group === 'attention') census.attention += 1;
+    else if (group === 'scheduled') census.scheduled += 1;
+    else if (group === 'watching') census.watching += 1;
+    else if (group === 'paused') census.paused += 1;
+    else if (group === 'finished') census.finished += 1;
   }
   return census;
 }
@@ -272,22 +273,32 @@ export interface AutomationActions {
   canDismiss: boolean;
 }
 
-export function automationActions(a: Automation): AutomationActions {
+export interface AutomationActionOptions {
+  // DALTON-HOOK(automations-ux): gate completed-run delivery-failure dismiss on server support
+  allowDeliveryDismiss?: boolean;
+}
+
+export function automationActions(
+  a: Automation,
+  options?: AutomationActionOptions,
+): AutomationActions {
   const state = automationState(a);
   const canRun = a.status !== 'disabled';
   const runBusy = state === 'waiting' || state === 'running';
+  const allowDeliveryDismiss = options?.allowDeliveryDismiss ?? true;
   return {
     canPause: a.status === 'active' && (a.trigger_type !== 'once' || !!a.next_run_at),
     canResume: a.status === 'paused' || a.status === 'disabled',
     canRun,
     runBusy,
     remedy: !canRun ? 'resume' : runBusy ? null : 'retry',
-    // DALTON-HOOK(automations-ux): allow dismissing completed runs whose message delivery failed
+    // DALTON-HOOK(automations-ux): allow dismissing completed delivery-failed runs only when supported by the server
     canDismiss:
       needsAttention(a) &&
       !!a.last_execution &&
       !a.last_execution.dismissed_at &&
-      (isRunFailed(a.last_execution.status) || isDeliveryFailedRun(a.last_execution)),
+      (isRunFailed(a.last_execution.status) ||
+        (allowDeliveryDismiss && isDeliveryFailedRun(a.last_execution))),
   };
 }
 

@@ -34,16 +34,27 @@
   container: automations-pane / inline-size;
 }
 
+/* DALTON-HOOK(automations-ux): mobile keeps toolbar and Needs attention pinned above independently scrolling scope groups. */
 .automations-manage-mobile {
+  display: flex;
+  flex-direction: column;
   height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.automations-manage-mobile.has-form {
+  display: block;
   overflow-y: auto;
   padding-bottom: 40px;
 }
 
 /* DALTON-HOOK(automations-ux): pinned search, running filter pill, Needs attention area, and in-group load more. */
-.automations-manage-list .automations-scopes {
+.automations-manage-list .automations-scopes,
+.automations-manage-mobile:not(.has-form) .automations-scopes {
   display: flex;
   flex-direction: column;
+  flex: 1;
   height: 100%;
   min-height: 0;
 }
@@ -52,12 +63,23 @@
   flex-shrink: 0;
 }
 
-.automations-manage-list .automations-scopes-scroll {
+.automations-manage-list .automations-scopes-scroll,
+.automations-manage-mobile:not(.has-form) .automations-scopes-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding-top: 4px;
   padding-bottom: 40px;
+}
+
+.automations-manage-mobile .automations-attention-pinned {
+  max-height: 32vh;
+}
+
+.automations-search-hint {
+  margin: -4px 0 8px;
+  font-size: 0.75rem;
+  color: var(--color-text-tertiary);
 }
 
 .automations-list-toolbar {

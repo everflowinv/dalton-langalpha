@@ -25,6 +25,7 @@ import {
   isScriptTask,
   scriptStatusLabelKey,
   scriptStatusUi,
+  taskGroup,
   taskIsLive,
   taskMatchesSearch,
 } from '../utils/taskKind';
@@ -33,13 +34,26 @@ import { AutomationList } from './AutomationList';
 import { StatusGlyph } from './StatusMark';
 
 export const MANAGE_PAGE_SIZE = 50;
+export const ATTENTION_PAGE_SIZE = 50;
 const FOLD_COMPANY_PAUSED_OVER = 3;
+
+export interface AttentionPinnedMeta {
+  /** Authoritative server total across visible scopes. */
+  total: number;
+  hasMore: boolean;
+  remaining: number;
+  isLoadingMore: boolean;
+  isLoadMoreError: boolean;
+  onLoadMore: () => void;
+}
 
 export interface ScopePage {
   scope: 'company' | 'personal' | 'research_tracking';
   titleKey: string;
   tasks: AutomationRead[];
   total: number;
+  /** Server-reported Needs attention count for this scope so the regular heading excludes pinned items. */
+  attentionTotal?: number;
   hasMore: boolean;
   remaining: number;
   isLoading: boolean;
@@ -61,13 +75,15 @@ interface ManageScopesProps {
   pages: ScopePage[];
   /** Cross-scope tasks needing attention, fetched independently of scope pagination. */
   attentionTasks?: AutomationRead[];
+  /** Server total and progressive load-more state for the pinned Needs attention section. */
+  attentionMeta?: AttentionPinnedMeta;
   readings: Map<string, WatchedReading>;
   selectedId: string | null;
   onSelect: (id: string) => void;
   keyboardNav?: boolean;
   /** The group named by `?scope=`. Null when the URL does not name one. */
   activeScope?: ScopePage['scope'] | null;
-  /** Optional scroll listener for desktop scroll-reveal styling on the scopes scroller. */
+  /** Optional scroll listener for scroll-reveal styling on the scopes scroller. */
   onScopesScroll?: React.UIEventHandler<HTMLDivElement>;
 }
 
@@ -76,6 +92,7 @@ const EMPTY_ATTENTION: AutomationRead[] = [];
 export function ManageScopes({
   pages,
   attentionTasks = EMPTY_ATTENTION,
+  attentionMeta,
   readings,
   selectedId,
   onSelect,
@@ -124,6 +141,7 @@ export function ManageScopes({
   const filterScopeTasks = (page: ScopePage | undefined): AutomationRead[] => {
     if (!page) return [];
     if (page.showingDeleted) {
+      if (runningOnly) return [];
       return trimmedQuery ? page.tasks.filter((task) => taskMatchesSearch(task, trimmedQuery)) : page.tasks;
     }
     return page.tasks.filter((task) => {
@@ -132,6 +150,22 @@ export function ManageScopes({
       return taskMatchesSearch(task, trimmedQuery);
     });
   };
+
+  const { loadedForSearch, hasUnloadedForSearch } = useMemo(() => {
+    const seen = new Set<string>();
+    let hasMore = Boolean(attentionMeta?.hasMore);
+    for (const task of attentionTasks) seen.add(task.automation_id);
+    for (const page of pages) {
+      if (page.isForbidden) continue;
+      if (page.hasMore) hasMore = true;
+      for (const task of page.tasks) seen.add(task.automation_id);
+    }
+    return { loadedForSearch: seen.size, hasUnloadedForSearch: hasMore };
+  }, [attentionMeta?.hasMore, attentionTasks, pages]);
+
+  const attentionHeadingCount = hasFilter
+    ? visibleAttention.length
+    : Math.max(attentionTasks.length, attentionMeta?.total ?? attentionTasks.length);
 
   const personal = pages.find((page) => page.scope === 'personal');
   const research = pages.find((page) => page.scope === 'research_tracking');
@@ -213,7 +247,13 @@ export function ManageScopes({
           </button>
         </div>
 
-        {visibleAttention.length > 0 && (
+        {hasFilter && hasUnloadedForSearch && (
+          <p className="automations-search-hint" role="status">
+            {t('automation:searchLoadedHint', { count: loadedForSearch })}
+          </p>
+        )}
+
+        {(visibleAttention.length > 0 || (!hasFilter && Boolean(attentionMeta?.hasMore))) && (
           <section
             className="automations-attention-pinned"
             data-section="attention"
@@ -222,7 +262,7 @@ export function ManageScopes({
             <h2 className="automations-kicker automations-list-heading automations-attention-heading">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--color-icon-danger)' }} aria-hidden="true" />
               <span>{t('automation:groupAttention')}</span>
-              <span className="automations-list-count">{visibleAttention.length}</span>
+              <span className="automations-list-count">{attentionHeadingCount}</span>
             </h2>
             <AttentionPinnedRows
               tasks={visibleAttention}
@@ -230,6 +270,7 @@ export function ManageScopes({
               selectedId={selectedId}
               onSelect={onSelect}
             />
+            {attentionMeta?.hasMore && <AttentionLoadMore meta={attentionMeta} />}
           </section>
         )}
       </div>
@@ -242,9 +283,22 @@ export function ManageScopes({
               : page.scope === 'research_tracking'
                 ? researchFiltered
                 : filterScopeTasks(page);
-          const headingCount = hasFilter ? filteredTasks.length : page.total;
+          const regularTotal = page.showingDeleted
+            ? page.total
+            : Math.max(filteredTasks.length, page.total - (page.attentionTotal ?? 0));
+          const headingCount = hasFilter ? filteredTasks.length : regularTotal;
           const allPinnedToAttention =
-            !page.showingDeleted && !hasFilter && page.tasks.length > 0 && filteredTasks.length === 0;
+            !page.showingDeleted &&
+            !hasFilter &&
+            !page.hasMore &&
+            page.tasks.length > 0 &&
+            filteredTasks.length === 0;
+          const pagePinnedToAttention =
+            !page.showingDeleted &&
+            !hasFilter &&
+            page.hasMore &&
+            page.tasks.length > 0 &&
+            filteredTasks.length === 0;
           return (
             <section
               key={page.scope}
@@ -273,7 +327,13 @@ export function ManageScopes({
                 </p>
               ) : filteredTasks.length === 0 ? (
                 <p className="automations-quiet-note">
-                  {t(allPinnedToAttention ? 'automation:scopeAllInAttention' : 'automation:searchEmpty')}
+                  {t(
+                    allPinnedToAttention
+                      ? 'automation:scopeAllInAttention'
+                      : pagePinnedToAttention
+                        ? 'automation:scopePageInAttention'
+                        : 'automation:searchEmpty',
+                  )}
                 </p>
               ) : page.showingDeleted ? (
                 <DeletedRows tasks={filteredTasks} selectedId={selectedId} onSelect={onSelect} />
@@ -293,6 +353,7 @@ export function ManageScopes({
                     selectedId={selectedId}
                     onSelect={onSelect}
                     expandFolded={hasFilter}
+                    skipPrefetch={hasFilter}
                   />
                   <CompanyRows
                     tasks={filteredTasks.filter(isScriptTask)}
@@ -451,8 +512,7 @@ function DeletedRows({
 }
 
 function isCompanyPausedRow(task: AutomationRead): boolean {
-  if (isScriptTask(task)) return isScriptPaused(task);
-  return automationGroup(task) === 'paused';
+  return taskGroup(task) === 'paused';
 }
 
 function CompanyTaskRow({
@@ -545,8 +605,9 @@ function CompanyRows({
     else activeRows.push(task);
   }
 
-  const foldable = pausedRows.length > 0 && activeRows.length > 0;
-  const pausedOpen = pausedToggle ?? (pausedRows.length <= FOLD_COMPANY_PAUSED_OVER || !foldable);
+  const foldable =
+    pausedRows.length > 0 && (pausedRows.length > FOLD_COMPANY_PAUSED_OVER || activeRows.length > 0);
+  const pausedOpen = pausedToggle ?? pausedRows.length <= FOLD_COMPANY_PAUSED_OVER;
   const showPaused = expandFolded || pausedOpen || !foldable;
 
   return (
@@ -592,6 +653,29 @@ function CompanyRows({
         </div>
       )}
     </>
+  );
+}
+
+function AttentionLoadMore({ meta }: { meta: AttentionPinnedMeta }) {
+  const { t } = useTranslation();
+  const group = t('automation:groupAttention');
+  const labelText = meta.isLoadingMore
+    ? t('automation:loadingMore')
+    : meta.isLoadMoreError
+      ? t('automation:loadMoreFailed')
+      : t('automation:loadMoreRemaining', { count: meta.remaining });
+  return (
+    <div className="automations-scope-pager">
+      <button
+        type="button"
+        className="automation-link automations-load-more"
+        disabled={meta.isLoadingMore}
+        aria-label={`${labelText} ${group}`}
+        onClick={meta.onLoadMore}
+      >
+        {labelText}
+      </button>
+    </div>
   );
 }
 

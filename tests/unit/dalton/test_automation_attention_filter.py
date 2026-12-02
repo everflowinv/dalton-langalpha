@@ -1,15 +1,25 @@
-"""Unit tests for cross-page ``status=attention`` filtering and delivery-failed run dismissal."""
+"""Unit tests for cross-page ``status=attention`` filtering, route_warning recomputation, and dismiss alignment."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from typing import Any
+from unittest.mock import AsyncMock, create_autospec
 from uuid import NAMESPACE_DNS, uuid5
 
 import pytest
+from fastapi import HTTPException
 
-from src.dalton.services import company_automations, company_task_read, execution_delivery_status
+from src.dalton import capabilities as dalton_capabilities
+from src.dalton.database import company_automations as company_auto_db
+from src.dalton.database import company_data_tasks as company_data_db
+from src.dalton.services import (
+    company_automations,
+    company_task_read,
+    execution_delivery_status,
+    report_delivery,
+)
 from src.server.models.automation import (
     AutomationExecutionResponse,
     AutomationResponse,
@@ -81,6 +91,44 @@ def _agent_response(
     )
 
 
+def _agent_row(
+    key: str,
+    *,
+    user_id: str = "user-1",
+    scope: str = "personal",
+    status: str = "active",
+    instruction: str = "Check markets",
+    metadata: dict[str, Any] | None = None,
+    notify_storage_mode: str = "legacy",
+    notify_enabled: bool | None = None,
+    notify_routes: list[str] | None = None,
+    last_execution: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "automation_id": _uid(f"auto-{key}"),
+        "user_id": user_id,
+        "name": f"Task {key}",
+        "trigger_type": "cron",
+        "cron_expression": "0 9 * * 1-5",
+        "timezone": "America/New_York",
+        "instruction": instruction,
+        "thread_strategy": "new",
+        "status": status,
+        "max_failures": 3,
+        "failure_count": 0,
+        "created_at": NOW,
+        "updated_at": NOW,
+        "scope": scope,
+        "metadata": metadata,
+        "notify_storage_mode": notify_storage_mode,
+        "notify_enabled": notify_enabled,
+        "notify_routes": notify_routes,
+        "config_version": 1,
+        "active_version": 1,
+        "last_execution": last_execution,
+    }
+
+
 def _script_response(
     job_key: str,
     *,
@@ -88,6 +136,7 @@ def _script_response(
     paused_by_user: bool = False,
     last_status: str | None = "succeeded",
     delivery_status: str | None = None,
+    dismissed_at: datetime | None = None,
 ) -> ScriptAutomationResponse:
     last_exec = None
     if last_status is not None:
@@ -109,6 +158,7 @@ def _script_response(
             scheduled_at=NOW,
             created_at=NOW,
             delivery_summary=summary,
+            dismissed_at=dismissed_at,
         )
     return ScriptAutomationResponse(
         automation_id=f"data:{job_key}",
@@ -160,7 +210,7 @@ def test_agent_needs_attention_covers_delivery_failed_and_warnings() -> None:
     )
 
 
-def test_script_needs_attention_covers_failed_disabled_and_delivery_failed() -> None:
+def test_script_needs_attention_respects_viewer_dismissal() -> None:
     assert not company_task_read.script_needs_attention(_script_response("ok"))
     assert not company_task_read.script_needs_attention(
         _script_response("paused", paused_by_user=True, last_status="failed")
@@ -174,65 +224,430 @@ def test_script_needs_attention_covers_failed_disabled_and_delivery_failed() -> 
     assert company_task_read.script_needs_attention(
         _script_response("delivery-fail", last_status="succeeded", delivery_status="failed")
     )
+    assert not company_task_read.script_needs_attention(
+        _script_response("failed-dismissed", last_status="failed", dismissed_at=NOW)
+    )
+    assert not company_task_read.script_needs_attention(
+        _script_response(
+            "delivery-dismissed",
+            last_status="succeeded",
+            delivery_status="failed",
+            dismissed_at=NOW,
+        )
+    )
 
 
 @pytest.mark.asyncio
-async def test_list_automations_for_scope_attention_filters_across_pages(
+async def test_route_warning_recomputed_consistently_on_list_and_attention_reopen(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    healthy = _agent_response("healthy-1", last_status="completed", delivery_status="delivered")
-    delivery_failed = _agent_response("df-55", last_status="completed", delivery_status="failed")
-    disabled_row = _agent_response("dis-60", status="disabled", last_status="failed")
-
-    candidates = [
-        {
-            "automation_id": item.automation_id,
-            "user_id": item.user_id,
-            "name": item.name,
-            "trigger_type": item.trigger_type,
-            "cron_expression": item.cron_expression,
-            "timezone": item.timezone,
-            "instruction": item.instruction,
-            "thread_strategy": item.thread_strategy,
-            "status": item.status,
-            "max_failures": item.max_failures,
-            "failure_count": item.failure_count,
-            "created_at": item.created_at,
-            "updated_at": item.updated_at,
-            "scope": "personal",
-            "last_execution": item.last_execution.model_dump() if item.last_execution else None,
+    """Saving a valid report_profile with unsynced route keeps route_warning pinned on reopen."""
+    profile_meta = {
+        "report_profile": {
+            "profile": "ai-finance-daily",
+            "report_targets": ["feishu:chat:oc_research_group"],
+            "failure_targets": [],
         }
-        for item in (healthy, delivery_failed, disabled_row)
-    ]
+    }
+    saved_row = _agent_row(
+        "report-unsynced",
+        scope="personal",
+        instruction="Run dalton-ai-finance-daily report.",
+        metadata=profile_meta,
+    )
 
+    list_regular_mock = create_autospec(
+        company_auto_db.list_automations_for_scope_db,
+        return_value=([saved_row], 1),
+    )
+    list_attention_mock = create_autospec(
+        company_auto_db.list_scope_attention_candidates_db,
+        return_value=([saved_row], 1),
+    )
+    monkeypatch.setattr(company_auto_db, "list_automations_for_scope_db", list_regular_mock)
+    monkeypatch.setattr(company_auto_db, "list_scope_attention_candidates_db", list_attention_mock)
+    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
+    monkeypatch.setattr("src.dalton.notify.dispatch.populate_automation_notify_state", AsyncMock(return_value=None))
+    monkeypatch.setattr(report_delivery, "resolve_dalton_notify_enabled", AsyncMock(return_value=True))
     monkeypatch.setattr(
-        company_automations.company_auto_db,
-        "list_scope_attention_candidates_db",
-        AsyncMock(return_value=candidates),
+        "src.dalton.llm.model_prefs.resolve_dalton_notify_enabled",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(report_delivery, "resolve_dalton_notify_overrides", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        report_delivery,
+        "resolve_dalton_notify_targets",
+        AsyncMock(return_value=["feishu:user:ou_self"]),
+    )
+    # Route missing the group target that report_profile expects.
+    monkeypatch.setattr(report_delivery, "resolve_dalton_notify_routes", AsyncMock(return_value={}))
+    monkeypatch.setattr("src.dalton.access_tiers.is_internal_or_admin", AsyncMock(return_value=True))
+
+    principal = SimpleNamespace(user_id="user-1", computer_id=None)
+
+    regular_resp = await company_automations.list_automations_for_scope(
+        principal,  # type: ignore[arg-type]
+        scope="personal",
+        status=None,
+        limit=50,
+        offset=0,
+    )
+    attention_resp = await company_automations.list_automations_for_scope(
+        principal,  # type: ignore[arg-type]
+        scope="personal",
+        status="attention",
+        limit=50,
+        offset=0,
+    )
+
+    assert len(regular_resp.automations) == 1
+    assert regular_resp.automations[0].route_warning
+    assert "feishu:chat:oc_research_group" in regular_resp.automations[0].route_warning
+
+    assert attention_resp.total == 1
+    assert len(attention_resp.automations) == 1
+    assert attention_resp.automations[0].route_warning == regular_resp.automations[0].route_warning
+
+
+@pytest.mark.asyncio
+async def test_scope_attention_enriches_delivery_from_real_notify_ledger_and_bounds_sql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real enrichment turns failed notify ledger rows into Needs attention; SQL carries predicates and LIMIT."""
+    aid = _uid("auto-df-ledger")
+    eid = _uid("exec-df-ledger")
+    old_ts = NOW - timedelta(hours=25)
+    raw_row = _agent_row(
+        "df-ledger",
+        last_execution={
+            "automation_execution_id": eid,
+            "automation_id": aid,
+            "status": "completed",
+            "scheduled_at": old_ts,
+            "started_at": old_ts,
+            "completed_at": old_ts,
+            "created_at": old_ts,
+            "delivery_result": None,
+            "dismissed_at": None,
+        },
+    )
+    raw_row["automation_id"] = aid
+
+    executed_sqls: list[tuple[str, Any]] = []
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self._call = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def execute(self, sql: str, params=None):
+            executed_sqls.append((sql, params))
+            self._call += 1
+
+        async def fetchone(self):
+            return {"cnt": 1}
+
+        async def fetchall(self):
+            return [raw_row]
+
+    class _FakeConn:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def cursor(self, **_kwargs):
+            return _FakeCursor()
+
+    monkeypatch.setattr(company_auto_db, "get_db_connection", lambda _conn=None: _FakeConn())
+    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
+    monkeypatch.setattr("src.dalton.settings.is_failure_notice_enabled", lambda: False)
+    monkeypatch.setattr(execution_delivery_status, "is_dalton_enabled", lambda: True)
+    monkeypatch.setattr(
+        "src.dalton.llm.model_prefs.resolve_dalton_notify_enabled",
+        AsyncMock(return_value=False),
     )
     monkeypatch.setattr(
         "src.dalton.notify.dispatch.populate_automation_notify_state",
         AsyncMock(return_value=None),
     )
-    monkeypatch.setattr(
-        "src.dalton.services.execution_delivery_status.enrich_automations_with_delivery_summary",
-        AsyncMock(return_value=None),
+    # Feed real summarize_execution_delivery with a failed notify ledger row (no pre-baked delivery_summary).
+    load_notify_mock = create_autospec(
+        execution_delivery_status.load_execution_notify_rows,
+        return_value={
+            eid.lower(): [
+                {
+                    "delivery_id": _uid("del-1"),
+                    "execution_id": eid,
+                    "automation_id": aid,
+                    "channel": "feishu",
+                    "target": "feishu:chat:oc_group1",
+                    "status": "failed",
+                    "attempt_count": 3,
+                    "error_code": "attempts_exhausted",
+                    "payload_json": {"source": "automation_completion"},
+                    "created_at": old_ts,
+                    "updated_at": old_ts,
+                }
+            ]
+        },
     )
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
+    monkeypatch.setattr(
+        execution_delivery_status,
+        "load_execution_notify_rows",
+        load_notify_mock,
+    )
 
     principal = SimpleNamespace(user_id="user-1", computer_id=None)
     resp = await company_automations.list_automations_for_scope(
         principal,  # type: ignore[arg-type]
         scope="personal",
         status="attention",
-        limit=100,
+        limit=50,
         offset=0,
     )
-    assert resp.total == 2
-    assert [str(item.automation_id) for item in resp.automations] == [
-        str(delivery_failed.automation_id),
-        str(disabled_row.automation_id),
-    ]
+
+    assert resp.total == 1
+    assert [str(item.automation_id) for item in resp.automations] == [aid]
+    assert resp.automations[0].last_execution is not None
+    assert resp.automations[0].last_execution.delivery_summary is not None
+    assert resp.automations[0].last_execution.delivery_summary.status == "failed"
+
+    # Verify SQL filtered in DB by status/delivery/warning and bounded with LIMIT.
+    assert len(executed_sqls) == 2
+    select_sql = executed_sqls[1][0]
+    assert "LIMIT %s" in select_sql
+    assert "dalton_notify_deliveries" in select_sql
+    assert "automations.status = 'disabled'" in select_sql
+
+
+@pytest.mark.asyncio
+async def test_company_attention_uses_bounded_db_queries_not_full_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Company status=attention queries bounded attention candidates instead of full catalog reads."""
+    monkeypatch.setattr(company_task_read, "require_company_scope_read_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(company_task_read, "_require_complete_manifest", AsyncMock(return_value=["prices"]))
+    monkeypatch.setattr(
+        company_data_db,
+        "load_viewer_company_dismissals",
+        create_autospec(company_data_db.load_viewer_company_dismissals, return_value={}),
+    )
+
+    full_agents_mock = create_autospec(company_data_db.list_company_agent_rows)
+    full_defs_mock = create_autospec(company_data_db.list_active_manifest_def_rows)
+    full_runs_mock = create_autospec(company_data_db.list_latest_script_runs)
+    enrich_mock = create_autospec(execution_delivery_status.enrich_automations_with_delivery_summary)
+    monkeypatch.setattr(company_data_db, "list_company_agent_rows", full_agents_mock)
+    monkeypatch.setattr(company_data_db, "list_active_manifest_def_rows", full_defs_mock)
+    monkeypatch.setattr(company_data_db, "list_latest_script_runs", full_runs_mock)
+    monkeypatch.setattr(
+        execution_delivery_status,
+        "enrich_automations_with_delivery_summary",
+        enrich_mock,
+    )
+
+    attn_agents_mock = create_autospec(
+        company_data_db.list_company_attention_agent_rows,
+        return_value=([], 0),
+    )
+    attn_scripts_mock = create_autospec(
+        company_data_db.list_company_attention_script_rows,
+        return_value=([], 0),
+    )
+    monkeypatch.setattr(company_data_db, "list_company_attention_agent_rows", attn_agents_mock)
+    monkeypatch.setattr(company_data_db, "list_company_attention_script_rows", attn_scripts_mock)
+    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
+
+    principal = SimpleNamespace(user_id="internal-1", computer_id=None)
+    resp = await company_task_read.list_company_automations(
+        principal,  # type: ignore[arg-type]
+        status="attention",
+        limit=50,
+        offset=0,
+    )
+
+    assert resp.total == 0
+    assert resp.automations == []
+    attn_agents_mock.assert_awaited_once()
+    attn_scripts_mock.assert_awaited_once()
+    full_agents_mock.assert_not_called()
+    full_defs_mock.assert_not_called()
+    full_runs_mock.assert_not_called()
+    enrich_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_company_agent_and_script_viewer_scoped_dismiss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Internal viewers can dismiss failed/delivery-failed company agents and scripts for themselves."""
+    from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
+
+    aid = _uid("auto-co-dismiss")
+    eid = _uid("exec-co-dismiss")
+    run_id = _uid("run-co-script-dismiss")
+    co_row = _agent_row(
+        "co-dismiss",
+        user_id=COMPANY_SYSTEM_USER_ID,
+        scope="company",
+        notify_storage_mode="task_row",
+        notify_enabled=True,
+        notify_routes=["feishu:chat:oc_team"],
+        last_execution={
+            "automation_execution_id": eid,
+            "automation_id": aid,
+            "status": "failed",
+            "scheduled_at": NOW,
+            "started_at": NOW,
+            "completed_at": NOW,
+            "created_at": NOW,
+            "delivery_result": None,
+            "dismissed_at": None,
+        },
+    )
+    co_row["automation_id"] = aid
+
+    recorded: dict[tuple[str, str], str] = {}
+
+    async def _record(user_id: str, execution_id: str, **_kwargs) -> str:
+        ts = NOW.isoformat()
+        recorded[(user_id, execution_id.lower())] = ts
+        return ts
+
+    async def _load(user_id: str, **_kwargs) -> dict[str, str]:
+        return {k_eid: ts for (k_uid, k_eid), ts in recorded.items() if k_uid == user_id}
+
+    monkeypatch.setattr(company_task_read, "require_company_scope_read_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(company_data_db, "get_company_agent_detail", AsyncMock(return_value=co_row))
+    monkeypatch.setattr(
+        company_data_db,
+        "get_company_agent_execution_by_id",
+        AsyncMock(return_value={"automation_execution_id": eid, "automation_id": aid, "status": "failed"}),
+    )
+    monkeypatch.setattr(company_data_db, "record_viewer_company_dismissal", _record)
+    monkeypatch.setattr(company_data_db, "load_viewer_company_dismissals", _load)
+    monkeypatch.setattr(execution_delivery_status, "enrich_automations_with_delivery_summary", AsyncMock(return_value=None))
+    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
+
+    viewer = SimpleNamespace(user_id="member-1", computer_id=None)
+    agent_resp = await company_task_read.dismiss_company_agent_execution(
+        viewer,  # type: ignore[arg-type]
+        aid,
+        eid,
+    )
+    assert agent_resp.last_execution is not None
+    assert agent_resp.last_execution.dismissed_at is not None
+    assert not company_automations.agent_needs_attention(agent_resp)
+
+    # Company script dismiss
+    monkeypatch.setattr(company_task_read, "_require_known_manifest_key", lambda _k: None)
+    monkeypatch.setattr(
+        company_data_db,
+        "get_script_def_row",
+        AsyncMock(
+            return_value={
+                "job_key": "prices",
+                "title": "Close prices",
+                "cron_expr": "0 8 * * 1-5",
+                "timezone": "Asia/Shanghai",
+                "enabled": True,
+                "paused_by_user": False,
+                "notify_enabled": True,
+                "notify_routes": ["feishu:chat:oc_team"],
+                "notify_storage_mode": "task_row",
+                "config_version": 1,
+                "active_version": 1,
+                "updated_by": "admin-1",
+                "updated_at": NOW,
+                "migration_state": None,
+                "deleted_at": None,
+                "deleted_by": None,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        company_data_db,
+        "get_script_run_by_id",
+        AsyncMock(return_value={"run_id": run_id, "job_key": "prices", "status": "failed"}),
+    )
+    monkeypatch.setattr(
+        company_data_db,
+        "list_latest_script_runs",
+        AsyncMock(
+            return_value={
+                "prices": {
+                    "run_id": run_id,
+                    "job_key": "prices",
+                    "status": "failed",
+                    "scheduled_slot_utc": NOW,
+                    "started_at": NOW,
+                    "completed_at": NOW,
+                    "created_at": NOW,
+                    "exit_code": 1,
+                    "failure_reason": "boom",
+                    "notify_status": None,
+                    "triggered_by_user_id": None,
+                    "log_tail": None,
+                    "trigger_source": "cron",
+                }
+            }
+        ),
+    )
+
+    script_resp = await company_task_read.dismiss_company_script_execution(
+        viewer,  # type: ignore[arg-type]
+        "prices",
+        run_id,
+    )
+    assert script_resp.last_execution is not None
+    assert script_resp.last_execution.dismissed_at is not None
+    assert not company_task_read.script_needs_attention(script_resp)
+
+    # Healthy script run cannot be dismissed (raises ValueError -> HTTP 409).
+    monkeypatch.setattr(
+        company_data_db,
+        "get_script_run_by_id",
+        AsyncMock(return_value={"run_id": run_id, "job_key": "prices", "status": "succeeded"}),
+    )
+    with pytest.raises(ValueError, match="Only a failed run can be dismissed"):
+        await company_task_read.dismiss_company_script_execution(
+            viewer,  # type: ignore[arg-type]
+            "prices",
+            run_id,
+        )
+
+    # External member is refused with 403.
+    monkeypatch.setattr(
+        company_task_read,
+        "require_company_scope_read_access",
+        AsyncMock(side_effect=HTTPException(status_code=403, detail="Forbidden")),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await company_task_read.dismiss_company_script_execution(
+            viewer,  # type: ignore[arg-type]
+            "prices",
+            run_id,
+        )
+    assert exc_info.value.status_code == 403
+
+
+def test_capabilities_exposes_delivery_dismiss_support_matching_dalton_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
+    payload_core = dalton_capabilities.get_capabilities_payload()
+    assert payload_core["delivery_dismiss_supported"] is False
+
+    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
+    payload_dalton = dalton_capabilities.get_capabilities_payload()
+    assert payload_dalton["delivery_dismiss_supported"] is True
 
 
 @pytest.mark.asyncio
@@ -301,7 +716,6 @@ async def test_try_dismiss_delivery_failed_execution(
     assert dismissed is True
     assert any("UPDATE automation_executions" in sql for sql in update_cur.executed)
 
-    # Delivered completed run is not dismissable.
     select_cur2 = _FakeCursor(
         row={
             "automation_execution_id": "exec-2",

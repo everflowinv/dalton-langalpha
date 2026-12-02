@@ -3,11 +3,12 @@ import { AlertCircle, AlertTriangle, Clock, Pause } from 'lucide-react';
 import { apiErrorStatus } from '@/api/errors';
 import type { Automation, AutomationRead, ScriptAutomationRead } from '@/types/automation';
 import {
-  automationCensus,
+  automationGroup,
   isAutomationRunning,
-  isAutomationWaiting,
   needsAttention,
+  type AutomationActionOptions,
   type AutomationCensus,
+  type AutomationGroup,
   type StatusUi,
 } from './status';
 
@@ -61,7 +62,7 @@ export function scriptStatusLabelKey(task: ScriptAutomationRead): string | null 
 
 export function isScriptRunning(task: ScriptAutomationRead): boolean {
   const status = task.last_execution?.status;
-  return status === 'running' || status === 'pending';
+  return status === 'running' || status === 'pending' || status === 'starting' || status === 'queued';
 }
 
 export function isScriptWaiting(task: ScriptAutomationRead): boolean {
@@ -84,10 +85,22 @@ function isScriptDeliveryFailed(task: ScriptAutomationRead): boolean {
 
 export function scriptNeedsAttention(task: ScriptAutomationRead): boolean {
   if (isScriptPaused(task) || isScriptRunning(task)) return false;
+  if (task.last_execution?.dismissed_at) return false;
   if (task.status === 'disabled' || task.enabled === false) return true;
   if (isScriptRunFailed(task)) return true;
   if (isScriptDeliveryFailed(task)) return true;
   return false;
+}
+
+export function scriptCanDismiss(
+  task: ScriptAutomationRead,
+  options?: AutomationActionOptions,
+): boolean {
+  const allowDeliveryDismiss = options?.allowDeliveryDismiss ?? true;
+  if (!scriptNeedsAttention(task) || !task.last_execution || task.last_execution.dismissed_at) {
+    return false;
+  }
+  return isScriptRunFailed(task) || (allowDeliveryDismiss && isScriptDeliveryFailed(task));
 }
 
 /** Status glyph and label for a company data script row. */
@@ -101,13 +114,16 @@ export function scriptStatusUi(task: ScriptAutomationRead): StatusUi {
   if (isScriptPaused(task)) {
     return { labelKey: 'automation:statePaused', Icon: Pause, color: MUTED_COLOR };
   }
+  const dismissed = Boolean(task.last_execution?.dismissed_at);
   if (task.status === 'disabled' || task.enabled === false) {
-    return { labelKey: 'automation:stateDisabled', Icon: AlertCircle, color: DANGER_COLOR, danger: true };
+    return dismissed
+      ? { labelKey: 'automation:stateDisabled', Icon: Pause, color: MUTED_COLOR }
+      : { labelKey: 'automation:stateDisabled', Icon: AlertCircle, color: DANGER_COLOR, danger: true };
   }
-  if (isScriptRunFailed(task)) {
+  if (!dismissed && isScriptRunFailed(task)) {
     return { labelKey: 'automation:stateLastRunFailed', Icon: AlertCircle, color: DANGER_COLOR, danger: true };
   }
-  if (isScriptDeliveryFailed(task)) {
+  if (!dismissed && isScriptDeliveryFailed(task)) {
     return { labelKey: 'automation:deliveryStatusFailed', Icon: AlertTriangle, color: DANGER_COLOR, danger: true };
   }
   return { labelKey: 'automation:statusActive', Icon: null, color: MUTED_COLOR };
@@ -117,10 +133,19 @@ export function taskNeedsAttention(task: ManageTask): boolean {
   return isScriptTask(task) ? scriptNeedsAttention(task) : needsAttention(task);
 }
 
-/** Running or waiting tasks shown when the "运行中" filter pill is active. */
+/** Single grouping function shared by top bar census, scope headers, and Paused subgroups. */
+export function taskGroup(task: ManageTask): AutomationGroup {
+  if (!isScriptTask(task)) return automationGroup(task);
+  if (scriptNeedsAttention(task)) return 'attention';
+  if (!isScriptRunning(task) && (isScriptPaused(task) || task.status === 'disabled' || task.enabled === false)) {
+    return 'paused';
+  }
+  return 'scheduled';
+}
+
+/** Running tasks counted in top bar and matched by the "运行中" filter pill. */
 export function taskIsLive(task: ManageTask): boolean {
-  if (isScriptTask(task)) return isScriptRunning(task) || isScriptWaiting(task);
-  return isAutomationRunning(task) || isAutomationWaiting(task);
+  return isScriptTask(task) ? isScriptRunning(task) : isAutomationRunning(task);
 }
 
 /** Instant client-side search across task name, ticker symbol, description, and script id. */
@@ -137,21 +162,23 @@ export function taskMatchesSearch(task: ManageTask, rawQuery: string): boolean {
   return false;
 }
 
-/** Unified census across agent and script tasks, aligned with left-rail groups. */
-export function manageTaskCensus(tasks: readonly ManageTask[]): AutomationCensus {
-  const agents: Automation[] = [];
-  const scripts: ScriptAutomationRead[] = [];
+/** Unified census across agent and script tasks, derived directly from `taskGroup` and `taskIsLive`. */
+export function manageTaskCensus(
+  tasks: readonly ManageTask[],
+  options?: { attentionTotalOverride?: number },
+): AutomationCensus {
+  const census: AutomationCensus = { running: 0, attention: 0, scheduled: 0, watching: 0, paused: 0, off: 0, finished: 0 };
   for (const task of tasks) {
-    if (isScriptTask(task)) scripts.push(task);
-    else agents.push(task);
+    if (taskIsLive(task)) census.running += 1;
+    const group = taskGroup(task);
+    if (group === 'attention') census.attention += 1;
+    else if (group === 'scheduled') census.scheduled += 1;
+    else if (group === 'watching') census.watching += 1;
+    else if (group === 'paused') census.paused += 1;
+    else if (group === 'finished') census.finished += 1;
   }
-  const census = automationCensus(agents);
-  for (const script of scripts) {
-    if (isScriptRunning(script)) census.running += 1;
-    if (scriptNeedsAttention(script)) census.attention += 1;
-    else if (isScriptPaused(script)) census.paused += 1;
-    else if (script.status === 'disabled' || script.enabled === false) census.off += 1;
-    else census.scheduled += 1;
+  if (options?.attentionTotalOverride != null) {
+    census.attention = Math.max(census.attention, options.attentionTotalOverride);
   }
   return census;
 }

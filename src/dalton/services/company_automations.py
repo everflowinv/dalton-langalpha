@@ -841,6 +841,18 @@ def populate_report_delivery_warnings(items: Sequence[Any]) -> None:
             item.report_delivery_warning = warning
 
 
+async def populate_report_and_route_warnings(items: Sequence[Any]) -> None:
+    """Attach both missing ``report_profile`` warnings and recomputed ``route_warning`` on read paths."""
+    from src.dalton.settings import is_dalton_enabled
+
+    if not items or not is_dalton_enabled():
+        return
+    populate_report_delivery_warnings(items)
+    from src.dalton.services.report_delivery import populate_route_warnings
+
+    await populate_route_warnings(items)
+
+
 async def list_automations_for_scope(
     principal: Principal,
     *,
@@ -855,6 +867,7 @@ async def list_automations_for_scope(
     from src.dalton.services.execution_delivery_status import (
         enrich_automations_with_delivery_summary,
     )
+    from src.dalton.settings import is_dalton_enabled
     from src.server.models.automation import AutomationResponse, AutomationsListResponse
 
     if scope not in AUTOMATION_SCOPES:
@@ -873,19 +886,48 @@ async def list_automations_for_scope(
         )
 
     if status == "attention" and not include_deleted:
-        rows = await company_auto_db.list_scope_attention_candidates_db(
+        dalton_enabled = is_dalton_enabled()
+        include_route_candidates = False
+        report_skill_regex: str | None = None
+        if dalton_enabled:
+            from src.dalton.llm.model_prefs import resolve_dalton_notify_enabled
+            from src.dalton.services.report_delivery import report_skill_sql_regex
+
+            report_skill_regex = report_skill_sql_regex()
+            try:
+                include_route_candidates = await resolve_dalton_notify_enabled(principal.user_id)
+            except Exception:
+                include_route_candidates = False
+
+        sql_limit = min(
+            max(offset + limit + 50, 100),
+            company_auto_db.ATTENTION_CANDIDATE_MAX_LIMIT,
+        )
+        rows, candidate_total = await company_auto_db.list_scope_attention_candidates_db(
             scope=scope,
             caller_user_id=principal.user_id,
             computer_id=principal.computer_id,
+            limit=sql_limit,
+            include_dalton=dalton_enabled,
+            include_route_warning_candidates=include_route_candidates,
+            report_skill_regex=report_skill_regex,
         )
+        if not rows:
+            return AutomationsListResponse(automations=[], total=0)
         items = [AutomationResponse.model_validate(r) for r in rows]
         await populate_automation_notify_state(principal.user_id, items)
         await enrich_automations_with_delivery_summary(items)
-        populate_report_delivery_warnings(items)
+        await populate_report_and_route_warnings(items)
         filtered = [item for item in items if agent_needs_attention(item)]
+        dropped = len(items) - len(filtered)
+        total = (
+            len(filtered)
+            if len(rows) < sql_limit
+            else max(len(filtered), candidate_total - dropped)
+        )
         return AutomationsListResponse(
             automations=filtered[offset : offset + limit],
-            total=len(filtered),
+            total=total,
         )
 
     rows, total = await company_auto_db.list_automations_for_scope_db(
@@ -901,7 +943,7 @@ async def list_automations_for_scope(
     await populate_automation_notify_state(principal.user_id, items)
     await enrich_automations_with_delivery_summary(items)
     if not include_deleted:
-        populate_report_delivery_warnings(items)
+        await populate_report_and_route_warnings(items)
     return AutomationsListResponse(automations=items, total=total)
 
 

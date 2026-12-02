@@ -752,7 +752,11 @@ def capabilities_fingerprint(
 def get_capabilities_payload() -> dict[str, Any]:
     """Build the read-only ``GET /api/v1/dalton/capabilities`` response payload."""
     from src.config.env import LANGALPHA_DATA_ENABLED
-    from src.dalton.settings import get_brand_name, is_artifact_publishing_enabled
+    from src.dalton.settings import (
+        get_brand_name,
+        is_artifact_publishing_enabled,
+        is_dalton_enabled,
+    )
 
     profile = resolve_profile()
     caps = effective_capabilities(profile=profile)
@@ -771,6 +775,8 @@ def get_capabilities_payload() -> dict[str, Any]:
         "market_enabled": True,
         # File and chart comments share the publishing switch; the UI hides them when off.
         "artifact_comments": bool(is_artifact_publishing_enabled()),
+        # Completed-run delivery-failure dismiss is backed by Dalton's execution delivery hook.
+        "delivery_dismiss_supported": bool(is_dalton_enabled()),
     }
 
 

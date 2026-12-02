@@ -325,6 +325,8 @@ export interface ScriptExecutionRead {
   triggered_by_user_id: string | null;
   log_tail: string | null;
   trigger_source: string | null;
+  // DALTON-HOOK(automations-ux): viewer-scoped dismissal timestamp for company script runs
+  dismissed_at?: string | null;
 }
 
 /** A company manifest script. Agent fields (instruction, trigger, user,

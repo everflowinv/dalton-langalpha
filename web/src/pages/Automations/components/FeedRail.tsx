@@ -5,6 +5,8 @@ import { HeaderButton } from '@/components/mcp/McpPrimitives';
 import { ErrorLink } from '@/components/ui/error-banner';
 import { useLocale } from '@/hooks/useLocale';
 import { useNow } from '@/hooks/useNow';
+// DALTON-HOOK(automations-ux): gate completed delivery-failure dismiss on server capability
+import { useCapabilities } from '@/hooks/useCapabilities';
 import { relativeTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import type { Automation } from '@/types/automation';
@@ -168,12 +170,15 @@ function AttentionRow({
   onOpen: () => void;
 }) {
   const { t } = useTranslation();
+  const { deliveryDismissSupported = false } = useCapabilities(); // DALTON-HOOK(automations-ux)
   const locale = useLocale();
   const now = useNow();
   const openThread = useOpenThread();
   const kind = attentionKind(a);
   const ui = automationStatusUi(a);
-  const { canPause, canDismiss, remedy } = automationActions(a);
+  const { canPause, canDismiss, remedy } = automationActions(a, {
+    allowDeliveryDismiss: deliveryDismissSupported,
+  });
   const last = a.last_execution;
 
   const links = attentionLinks(a);

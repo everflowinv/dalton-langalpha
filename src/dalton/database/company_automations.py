@@ -241,23 +241,164 @@ async def list_automations_for_scope_db(
             return [dict(r) for r in rows], total
 
 
+ATTENTION_CANDIDATE_MAX_LIMIT = 500
+
+
+def build_agent_attention_sql_predicate(
+    *,
+    include_dalton: bool,
+    include_route_warning_candidates: bool,
+    report_skill_regex: str | None = None,
+    company_route_check: bool = False,
+    dismissed_execution_ids: list[str] | None = None,
+) -> tuple[str, list[Any]]:
+    """Build SQL WHERE fragment matching agent rows that may need attention.
+
+    Covers disabled (including provider_auth / max_failures), failed/timeout latest run,
+    completed run with delivery failure signals (delivery_result or dalton_notify_deliveries),
+    missing report_profile, and route_warning candidates.
+    """
+    params: list[Any] = []
+    cleaned_dismissed = [
+        str(eid).strip().lower()
+        for eid in (dismissed_execution_ids or [])
+        if str(eid or "").strip()
+    ]
+    if cleaned_dismissed:
+        not_dismissed_sql = (
+            "(le.last_execution IS NULL OR ("
+            "le.last_execution->>'dismissed_at' IS NULL"
+            " AND NOT (LOWER(COALESCE(le.last_execution->>'automation_execution_id', '')) = ANY(%s))"
+            "))"
+        )
+    else:
+        not_dismissed_sql = (
+            "(le.last_execution IS NULL OR le.last_execution->>'dismissed_at' IS NULL)"
+        )
+
+    def _append_dismissed_param() -> None:
+        if cleaned_dismissed:
+            params.append(cleaned_dismissed)
+
+    or_parts: list[str] = []
+
+    # 1. Disabled (covers provider_auth and max_failures) and not dismissed.
+    or_parts.append(f"(automations.status = 'disabled' AND {not_dismissed_sql})")
+    _append_dismissed_param()
+
+    # 2. Failed or timed out latest run, not dismissed.
+    or_parts.append(
+        f"(le.last_execution IS NOT NULL"
+        f" AND le.last_execution->>'status' IN ('failed', 'timeout')"
+        f" AND {not_dismissed_sql})"
+    )
+    _append_dismissed_param()
+
+    # 3. Completed latest run with failed upstream delivery_result attempt, not dismissed.
+    or_parts.append(
+        f"(le.last_execution IS NOT NULL"
+        f" AND le.last_execution->>'status' = 'completed'"
+        f" AND {not_dismissed_sql}"
+        f" AND jsonb_typeof(le.last_execution->'delivery_result') = 'array'"
+        f" AND EXISTS ("
+        f"   SELECT 1 FROM jsonb_array_elements(le.last_execution->'delivery_result') AS dr"
+        f"   WHERE dr->>'success' = 'false'"
+        f" ))"
+    )
+    _append_dismissed_param()
+
+    if include_dalton:
+        # 4. Completed latest run with failed/pending Dalton notify delivery row, not dismissed.
+        or_parts.append(
+            f"(le.last_execution IS NOT NULL"
+            f" AND le.last_execution->>'status' = 'completed'"
+            f" AND {not_dismissed_sql}"
+            f" AND EXISTS ("
+            f"   SELECT 1 FROM dalton_notify_deliveries dnd"
+            f"   WHERE dnd.execution_id = le.last_execution->>'automation_execution_id'"
+            f"     AND dnd.status IN ('failed', 'pending')"
+            f"     AND COALESCE(dnd.payload_json->>'source', '') <> 'automation_report_failure_alert'"
+            f" ))"
+        )
+        _append_dismissed_param()
+
+        # 5. Report-skill instruction lacking a valid report_profile.
+        if report_skill_regex:
+            or_parts.append(
+                "(automations.instruction ~* %s"
+                " AND ("
+                "   automations.metadata IS NULL"
+                "   OR NOT (automations.metadata ? 'report_profile')"
+                "   OR jsonb_typeof(automations.metadata->'report_profile') <> 'object'"
+                "   OR NOT (automations.metadata->'report_profile' ? 'profile')"
+                " ))"
+            )
+            params.append(report_skill_regex)
+
+        # 6. Outbound route_warning candidates on tasks carrying report_profile.
+        if include_route_warning_candidates:
+            if company_route_check:
+                or_parts.append(
+                    "(automations.metadata IS NOT NULL"
+                    " AND jsonb_typeof(automations.metadata->'report_profile') = 'object'"
+                    " AND ("
+                    "   automations.notify_enabled = FALSE"
+                    "   OR automations.notify_routes IS NULL"
+                    "   OR EXISTS ("
+                    "     SELECT 1 FROM jsonb_array_elements_text("
+                    "       CASE WHEN jsonb_typeof(automations.metadata->'report_profile'->'report_targets') = 'array'"
+                    "            THEN automations.metadata->'report_profile'->'report_targets' ELSE '[]'::jsonb END"
+                    "       || CASE WHEN jsonb_typeof(automations.metadata->'report_profile'->'text_targets') = 'array'"
+                    "               THEN automations.metadata->'report_profile'->'text_targets' ELSE '[]'::jsonb END"
+                    "       || CASE WHEN jsonb_typeof(automations.metadata->'report_profile'->'failure_targets') = 'array'"
+                    "               THEN automations.metadata->'report_profile'->'failure_targets' ELSE '[]'::jsonb END"
+                    "     ) AS rt(target)"
+                    "     WHERE BTRIM(rt.target) <> ''"
+                    "       AND NOT (COALESCE(automations.notify_routes, '[]'::jsonb) @> to_jsonb(BTRIM(rt.target)))"
+                    "   )"
+                    " ))"
+                )
+            else:
+                or_parts.append(
+                    "(automations.metadata IS NOT NULL"
+                    " AND jsonb_typeof(automations.metadata->'report_profile') = 'object')"
+                )
+
+    base_sql = (
+        "automations.status <> 'paused'"
+        " AND automations.status <> 'executing'"
+        " AND (le.last_execution IS NULL OR COALESCE(le.last_execution->>'status', '') NOT IN ('running', 'pending'))"
+        f" AND ({' OR '.join(or_parts)})"
+    )
+    return base_sql, params
+
+
 async def list_scope_attention_candidates_db(
     *,
     scope: AutomationScope,
     caller_user_id: str,
     computer_id: str | None = None,
+    limit: int = 100,
+    include_dalton: bool = True,
+    include_route_warning_candidates: bool = False,
+    report_skill_regex: str | None = None,
     conn: Any = None,
-) -> list[dict[str, Any]]:
-    """Read non-deleted, non-paused rows for a user scope so attention filtering works across pages."""
+) -> tuple[list[dict[str, Any]], int]:
+    """Read bounded DB-filtered attention candidates and total candidate count for a user scope."""
     from src.server.database.automation import (
         AUTOMATION_COLUMNS,
         _last_execution_computer_params,
         _last_execution_join,
     )
 
+    safe_limit = max(1, min(int(limit), ATTENTION_CANDIDATE_MAX_LIMIT))
+    attention_sql, attention_params = build_agent_attention_sql_predicate(
+        include_dalton=include_dalton,
+        include_route_warning_candidates=include_route_warning_candidates,
+        report_skill_regex=report_skill_regex,
+    )
     where_parts: list[str] = [
         "automations.deleted_at IS NULL",
-        "automations.status <> 'paused'",
         "automations.user_id = %s",
         "automations.scope = %s",
     ]
@@ -269,8 +410,11 @@ async def list_scope_attention_candidates_db(
             " AND w.computer_id = %s::uuid)"
         )
         params.extend([get_home_workspace_id(caller_user_id), computer_id])
+    where_parts.append(attention_sql)
+    params.extend(attention_params)
 
     where_clause = " AND ".join(where_parts)
+    join_sql = _last_execution_join("automations", computer_id=computer_id)
     reach_params: tuple[Any, ...] = (
         _last_execution_computer_params(caller_user_id, computer_id)
         if computer_id is not None
@@ -280,16 +424,31 @@ async def list_scope_attention_candidates_db(
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 f"""
-                SELECT {AUTOMATION_COLUMNS}, le.last_execution
+                SELECT COUNT(*) AS cnt
                 FROM automations
-                {_last_execution_join("automations", computer_id=computer_id)}
+                {join_sql}
                 WHERE {where_clause}
-                ORDER BY automations.created_at DESC, automations.automation_id DESC
                 """,
                 (*reach_params, *params),
             )
+            count_row = await cur.fetchone()
+            total = int((count_row or {}).get("cnt", 0))
+            if total == 0:
+                return [], 0
+
+            await cur.execute(
+                f"""
+                SELECT {AUTOMATION_COLUMNS}, le.last_execution
+                FROM automations
+                {join_sql}
+                WHERE {where_clause}
+                ORDER BY automations.created_at DESC, automations.automation_id DESC
+                LIMIT %s
+                """,
+                (*reach_params, *params, safe_limit),
+            )
             rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+            return [dict(r) for r in rows], total
 
 
 async def get_automation_history_row(

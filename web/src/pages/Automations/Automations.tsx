@@ -31,13 +31,13 @@ import ConfirmDeleteDialog from './components/ConfirmDeleteDialog';
 import FeedView, { FeedSkeleton } from './components/FeedView';
 import { useLastShape } from '@/lib/lastShape';
 import ManageView, { type FormHost, type ManageSelection } from './components/ManageView';
-import { MANAGE_PAGE_SIZE, type ScopePage } from './components/ManageScopes';
+import { ATTENTION_PAGE_SIZE, MANAGE_PAGE_SIZE, type AttentionPinnedMeta, type ScopePage } from './components/ManageScopes';
 import type { ScriptSchedulePatch } from './components/ScriptScheduleForm';
 import Starters from './components/Starters';
 import { useAutomations } from './hooks/useAutomations';
 import { useAutomationMutations } from './hooks/useAutomationMutations';
-// DALTON-HOOK(automations-ux): progressive load-more per scope plus cross-scope attention reads
-import { useAutomationRead, useAutomationReadInfiniteList, useAutomationReadList } from './hooks/useAutomationReads';
+// DALTON-HOOK(automations-ux): progressive load-more per scope plus paginated cross-scope attention reads
+import { useAutomationRead, useAutomationReadInfiniteList } from './hooks/useAutomationReads';
 import { useOrderedGroups } from './hooks/useOrderedGroups';
 import { recentRunsQuery } from './hooks/useRecentRuns';
 import { useWatchedReadings } from './hooks/useWatchedReadings';
@@ -295,26 +295,23 @@ export default function Automations() {
     limit: MANAGE_PAGE_SIZE,
     enabled: manageOn,
   });
-  // DALTON-HOOK(automations-ux): fetch Needs attention items across all visible scopes independently of pagination.
-  const companyAttention = useAutomationReadList({
+  // DALTON-HOOK(automations-ux): fetch Needs attention items across all visible scopes with server-backed pagination.
+  const companyAttention = useAutomationReadInfiniteList({
     scope: 'company',
     status: 'attention',
-    limit: 100,
-    offset: 0,
+    limit: ATTENTION_PAGE_SIZE,
     enabled: companyReadsOn && !isForbiddenError(companyQuery.error),
   });
-  const personalAttention = useAutomationReadList({
+  const personalAttention = useAutomationReadInfiniteList({
     scope: 'personal',
     status: 'attention',
-    limit: 100,
-    offset: 0,
+    limit: ATTENTION_PAGE_SIZE,
     enabled: manageOn && !isForbiddenError(personalQuery.error),
   });
-  const researchAttention = useAutomationReadList({
+  const researchAttention = useAutomationReadInfiniteList({
     scope: 'research_tracking',
     status: 'attention',
-    limit: 100,
-    offset: 0,
+    limit: ATTENTION_PAGE_SIZE,
     enabled: manageOn && !isForbiddenError(researchQuery.error),
   });
   // Recycle counts for groups this caller can see are requested with the live lists, before a bin is opened.
@@ -359,9 +356,9 @@ export default function Automations() {
         merged.push(task);
       }
     };
-    if (!hideCompany) append(companyAttention.data?.automations);
-    if (!personalForbidden) append(personalAttention.data?.automations);
-    if (!researchForbidden) append(researchAttention.data?.automations);
+    if (!hideCompany) append(companyAttention.tasks);
+    if (!personalForbidden) append(personalAttention.tasks);
+    if (!researchForbidden) append(researchAttention.tasks);
     append(companyTasks);
     append(personalTasks);
     append(researchTasks);
@@ -370,13 +367,54 @@ export default function Automations() {
     hideCompany,
     personalForbidden,
     researchForbidden,
-    companyAttention.data,
-    personalAttention.data,
-    researchAttention.data,
+    companyAttention.tasks,
+    personalAttention.tasks,
+    researchAttention.tasks,
     companyTasks,
     personalTasks,
     researchTasks,
   ]);
+  const companyAttentionCount = hideCompany
+    ? 0
+    : Math.max(companyAttention.total, companyTasks.filter(taskNeedsAttention).length);
+  const personalAttentionCount = personalForbidden
+    ? 0
+    : Math.max(personalAttention.total, personalTasks.filter(taskNeedsAttention).length);
+  const researchAttentionCount = researchForbidden
+    ? 0
+    : Math.max(researchAttention.total, researchTasks.filter(taskNeedsAttention).length);
+  const attentionServerTotal = companyAttentionCount + personalAttentionCount + researchAttentionCount;
+  const attentionTotal = Math.max(attentionTasks.length, attentionServerTotal);
+  const attentionHasMore =
+    (!hideCompany && companyAttention.hasNextPage) ||
+    (!personalForbidden && personalAttention.hasNextPage) ||
+    (!researchForbidden && researchAttention.hasNextPage);
+  const attentionRemaining = attentionHasMore
+    ? Math.max(
+        1,
+        (!hideCompany ? companyAttention.remaining : 0) +
+          (!personalForbidden ? personalAttention.remaining : 0) +
+          (!researchForbidden ? researchAttention.remaining : 0),
+      )
+    : 0;
+  const attentionMeta: AttentionPinnedMeta = {
+    total: attentionTotal,
+    hasMore: attentionHasMore,
+    remaining: attentionRemaining,
+    isLoadingMore:
+      (!hideCompany && companyAttention.isFetchingNextPage) ||
+      (!personalForbidden && personalAttention.isFetchingNextPage) ||
+      (!researchForbidden && researchAttention.isFetchingNextPage),
+    isLoadMoreError:
+      (!hideCompany && companyAttention.isFetchNextPageError) ||
+      (!personalForbidden && personalAttention.isFetchNextPageError) ||
+      (!researchForbidden && researchAttention.isFetchNextPageError),
+    onLoadMore: () => {
+      if (!hideCompany && companyAttention.hasNextPage) companyAttention.fetchNextPage();
+      if (!personalForbidden && personalAttention.hasNextPage) personalAttention.fetchNextPage();
+      if (!researchForbidden && researchAttention.hasNextPage) researchAttention.fetchNextPage();
+    },
+  };
   const hasCompanyTasks = !hideCompany && companyQuery.total > 0;
   // While the tier is loading, company is not settled, so the page stays on its skeleton.
   const companyListSettled = callerTierPending
@@ -402,7 +440,10 @@ export default function Automations() {
     }
     return all;
   }, [attentionTasks, companyTasks, personalTasks, researchTasks]);
-  const manageCensus = useMemo(() => manageTaskCensus(uniqueLiveTasks), [uniqueLiveTasks]);
+  const manageCensus = useMemo(
+    () => manageTaskCensus(uniqueLiveTasks, { attentionTotalOverride: attentionTotal }),
+    [uniqueLiveTasks, attentionTotal],
+  );
   const pool = useMemo(() => {
     const deletedRows = (open: boolean, rows: readonly ManageTask[]) => (open ? rows : []);
     return [
@@ -925,6 +966,7 @@ export default function Automations() {
     liveQuery: ReturnType<typeof useAutomationReadInfiniteList>,
     forbidden: boolean,
     deletedQuery: ReturnType<typeof useAutomationReadInfiniteList>,
+    scopeAttentionTotal: number,
   ): ScopePage => {
     const open = recycleOpen[scope] && !forbidden;
     const query = open ? deletedQuery : liveQuery;
@@ -935,6 +977,7 @@ export default function Automations() {
       titleKey,
       tasks: retained ? tasks : [],
       total: retained ? query.total : 0,
+      attentionTotal: open ? 0 : scopeAttentionTotal,
       hasMore: retained && query.hasNextPage,
       remaining: retained ? query.remaining : 0,
       isLoading: !forbidden && !retained && (query.isLoading || (query.isFetching && !query.isSuccess)),
@@ -942,6 +985,7 @@ export default function Automations() {
       isLoadMoreError: !forbidden && retained && query.isFetchNextPageError,
       isForbidden: forbidden,
       isError: !forbidden && query.isError && !retained,
+      // DALTON-HOOK(automations-ux): progressive in-group load-more callback and per-scope attention count
       onLoadMore: () => query.fetchNextPage(),
       recycleCount: !forbidden && deletedQuery.isSuccess ? deletedQuery.total : 0,
       recycleReady: !forbidden && deletedQuery.isSuccess,
@@ -952,9 +996,33 @@ export default function Automations() {
   };
 
   const pages: ScopePage[] = [
-    scopePage('company', 'automation:groupCompany', companyTasks, companyQuery, companyForbidden, companyDeleted),
-    scopePage('personal', 'automation:groupMine', personalTasks, personalQuery, personalForbidden, personalDeleted),
-    scopePage('research_tracking', 'automation:groupResearch', researchTasks, researchQuery, researchForbidden, researchDeleted),
+    scopePage(
+      'company',
+      'automation:groupCompany',
+      companyTasks,
+      companyQuery,
+      companyForbidden,
+      companyDeleted,
+      companyAttentionCount,
+    ),
+    scopePage(
+      'personal',
+      'automation:groupMine',
+      personalTasks,
+      personalQuery,
+      personalForbidden,
+      personalDeleted,
+      personalAttentionCount,
+    ),
+    scopePage(
+      'research_tracking',
+      'automation:groupResearch',
+      researchTasks,
+      researchQuery,
+      researchForbidden,
+      researchDeleted,
+      researchAttentionCount,
+    ),
   ].filter((page) => page.scope !== 'company' || !hideCompany);
 
   const visibleCount = companyTasks.length + personalTasks.length + researchTasks.length + attentionTasks.length;
@@ -1037,12 +1105,13 @@ export default function Automations() {
       </div>
     );
   } else {
-    // DALTON-HOOK(automations-ux): pass pinned attention tasks alongside progressive scope pages.
+    // DALTON-HOOK(automations-ux): pass pinned attention tasks and pagination meta alongside progressive scope pages.
     body = (
       <div className="automations-frame automations-frame-fill">
         <ManageView
           pages={pages}
           attentionTasks={attentionTasks}
+          attentionMeta={attentionMeta}
           readings={readings}
           selection={selection}
           writeVersion={writeVersion}

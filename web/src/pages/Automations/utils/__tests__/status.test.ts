@@ -283,12 +283,12 @@ describe('a dismissed run', () => {
     const paused = automation('cron', 'paused', null);
     expect(automationState(a)).toBe('off');
     expect(automationStatusUi(a)).toEqual({ ...automationStatusUi(paused), labelKey: 'automation:stateDisabled' });
-    // DALTON-HOOK(automations-ux): dismissed-off tasks sit in the collapsible paused subgroup
+    // DALTON-HOOK(automations-ux): dismissed-off tasks sit in the collapsible paused subgroup and share the paused census bucket
     expect(automationGroup(a)).toBe('paused');
     expect(automationGroup(dismissed(automation('price', 'disabled', 'failed')))).toBe('paused');
     expect(rowTrailing(a, 'paused')).toEqual({ kind: 'state', labelKey: 'automation:stateDisabled' });
     expect(automationActions(a)).toMatchObject({ canResume: true, canDismiss: false });
-    expect(automationCensus([a, paused])).toEqual({ running: 0, attention: 0, scheduled: 0, watching: 0, paused: 1, off: 1, finished: 0 });
+    expect(automationCensus([a, paused])).toEqual({ running: 0, attention: 0, scheduled: 0, watching: 0, paused: 2, off: 0, finished: 0 });
   });
 
   it('keeps the way back to a rejected key once dismissed', () => {
@@ -350,6 +350,7 @@ describe('delivery failures and outbound confirmation warnings', () => {
       expect(automationStatusUi(a).labelKey).toBe('automation:deliveryStatusFailed');
       expect(rowTrailing(a, 'attention')).toEqual({ kind: 'state', labelKey: 'automation:deliveryStatusFailed' });
       expect(automationActions(a).canDismiss).toBe(true);
+      expect(automationActions(a, { allowDeliveryDismiss: false }).canDismiss).toBe(false);
       expect(automationCensus([a])).toMatchObject({ attention: 1, scheduled: 0 });
 
       const dismissedItem: Automation = {

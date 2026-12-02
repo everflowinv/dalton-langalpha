@@ -298,6 +298,13 @@ async def list_automations(
 
     await populate_automation_notify_state(user_id, items)
     await enrich_automations_with_delivery_summary(items)
+    # DALTON-HOOK(automations-ux): attach report_profile and recomputed route warnings on unscoped reads
+    if not include_deleted:
+        from src.dalton.services.company_automations import (
+            populate_report_and_route_warnings,
+        )
+
+        await populate_report_and_route_warnings(items)
     return AutomationsListResponse(
         automations=items,
         total=total,
@@ -521,13 +528,23 @@ async def get_automation(
 
         await populate_automation_notify_state(principal.user_id, [resp])
         await enrich_automations_with_delivery_summary([resp])
+        # DALTON-HOOK(automations-ux): attach report_profile and recomputed route warnings on detail read
+        from src.dalton.services.company_automations import (
+            populate_report_and_route_warnings,
+        )
+
+        await populate_report_and_route_warnings([resp])
         return resp
     from src.dalton.database import company_data_tasks as company_data_db
     from src.dalton.services.company_automations import (
         apply_company_notify_representation,
+        populate_report_and_route_warnings,
         require_company_scope_read_access,
     )
-    from src.dalton.services.company_task_read import scrub_company_agent_row
+    from src.dalton.services.company_task_read import (
+        apply_viewer_company_dismissals,
+        scrub_company_agent_row,
+    )
     from src.dalton.services.execution_delivery_status import (
         enrich_automations_with_delivery_summary,
     )
@@ -540,8 +557,12 @@ async def get_automation(
         raise_not_found("Automation")
     company_resp = AutomationResponse.model_validate(scrub_company_agent_row(company_row))
     apply_company_notify_representation(company_resp, company_row)
+    # DALTON-HOOK(automations-ux): apply viewer-scoped company dismissal and recomputed route warnings
+    dismissals = await company_data_db.load_viewer_company_dismissals(principal.user_id)
+    apply_viewer_company_dismissals([company_resp], dismissals)
     # DALTON-HOOK(execution-delivery-status): attach delivery_summary to company agent detail last_execution
     await enrich_automations_with_delivery_summary([company_resp])
+    await populate_report_and_route_warnings([company_resp])
     return company_resp
 
 
@@ -1023,22 +1044,35 @@ async def skip_execution(
     return result
 
 
+# DALTON-HOOK(automations-ux): support viewer-scoped dismiss for company agents and data scripts
 @router.post(
     "/automations/{automation_id}/executions/{execution_id}/dismiss",
-    response_model=AutomationResponse,
+    response_model=AutomationReadResponse,
 )
 @handle_api_exceptions("dismiss execution", logger, conflict_on_value_error=True)
 async def dismiss_execution(
-    automation_id: UUID,
+    automation_id: str,
     execution_id: UUID,
-    user_id: WorkspaceWriteUserId,
+    principal: WorkspaceWritePrincipal,
 ):
     """Take a failed run out of Needs attention until another run fails."""
+    parsed = _parse_read_id(automation_id)
+    if parsed.kind == "script":
+        from src.dalton.services.company_task_read import dismiss_company_script_execution
+
+        return await dismiss_company_script_execution(
+            principal, str(parsed.job_key), str(execution_id)
+        )
+    user_id = principal.user_id
     automation = await handler.dismiss_execution(
-        str(automation_id), str(execution_id), user_id
+        str(parsed.agent_id), str(execution_id), user_id
     )
     if not automation:
-        raise_not_found("Automation")
+        from src.dalton.services.company_task_read import dismiss_company_agent_execution
+
+        return await dismiss_company_agent_execution(
+            principal, str(parsed.agent_id), str(execution_id)
+        )
     resp = AutomationResponse.model_validate(automation)
     # DALTON-HOOK(dalton-notify): populate user-specific notify effective value and source
     from src.dalton.notify.dispatch import populate_automation_notify_state
