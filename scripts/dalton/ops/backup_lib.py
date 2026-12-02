@@ -2231,9 +2231,27 @@ def format_alert_line(
     return f"{ts} [{clean_level}] [{clean_source}] [{clean_code}] {clean_msg}"
 
 
+def expand_home_prefixed_env_value(raw: str) -> str:
+    """Expand leading ``${HOME}``, ``$HOME``, or ``~`` in an env value."""
+    home = os.environ.get("HOME") or str(Path.home())
+    if raw == "${HOME}":
+        return home
+    if raw.startswith("${HOME}/"):
+        return home + raw[len("${HOME}") :]
+    if raw == "$HOME":
+        return home
+    if raw.startswith("$HOME/"):
+        return home + raw[len("$HOME") :]
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return home + raw[1:]
+    return raw
+
+
 def expand_env_path(raw: str) -> Path:
-    """Expand shell-style environment variables (e.g. ``${HOME}``) and ``~`` in a path string."""
-    return Path(os.path.expanduser(os.path.expandvars(raw.strip())))
+    """Expand leading ``${HOME}``, ``$HOME``, or ``~`` in a path string."""
+    return Path(expand_home_prefixed_env_value(raw.strip()))
 
 
 def _read_env_var_from_file(env_file: Path, key: str) -> str | None:
@@ -2253,12 +2271,12 @@ def _read_env_var_from_file(env_file: Path, key: str) -> str | None:
         if k.strip() != key:
             continue
         cleaned, _ = _strip_quotes_and_comment(v)
-        return cleaned
+        return expand_home_prefixed_env_value(cleaned)
     return None
 
 
 def read_env_path_from_file(env_file: Path, key: str) -> Path | None:
-    """Read a path-valued env entry from ``env_file`` and expand ``${VAR}`` / ``~``."""
+    """Read a path-valued env entry from ``env_file`` and expand leading ``${HOME}`` / ``$HOME`` / ``~``."""
     raw = _read_env_var_from_file(env_file, key)
     if not raw or not raw.strip():
         return None

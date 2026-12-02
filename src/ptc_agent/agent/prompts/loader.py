@@ -101,6 +101,7 @@ class PromptLoader:
             effective_capabilities,
             has_any_research_connector_capability,
             is_batch4_connectors_enabled,
+            is_ops_jobs_enabled,
         )
         from src.dalton.settings import (
             get_brand_name,
@@ -143,7 +144,7 @@ class PromptLoader:
         )
         context.setdefault(
             "ops_jobs_enabled",
-            dalton_on and (CapabilityId.DATA_JOBS in active_caps),
+            dalton_on and is_ops_jobs_enabled(capabilities=active_caps),
         )
         context.setdefault(
             "data_jobs_enabled",

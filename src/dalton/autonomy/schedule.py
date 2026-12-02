@@ -27,17 +27,22 @@ logger = logging.getLogger(__name__)
 
 DALTON_NAME_RE = re.compile(r"^dalton-[a-z0-9][a-z0-9._-]{1,62}$")
 _SCHEDULE_EARN_RE = re.compile(
-    r"^dalton-[a-z0-9.]+-earn-[a-z0-9._-]+-(?P<stage>t0|tp1|tm3)$",
+    r"^dalton-[a-z0-9][a-z0-9._-]{0,19}-earn-[a-z0-9._-]+-(?P<stage>t0|tp1|tm3)$",
     re.IGNORECASE,
 )
 _SCHEDULE_MOVE_RE = re.compile(
-    r"^dalton-[a-z0-9.]+-move-(?:up|down)$",
+    r"^dalton-[a-z0-9][a-z0-9._-]{0,19}-move-(?:up|down)$",
     re.IGNORECASE,
 )
 
 
 def infer_dalton_kind_from_name(name: str) -> str | None:
-    """Infer canonical ``metadata.dalton_kind`` for managed ``dalton-*`` automations."""
+    """Infer canonical ``metadata.dalton_kind`` for unambiguous managed ``dalton-*`` automations.
+
+    Broad ``-watch`` / ``-delta`` suffixes are intentionally excluded because
+    ``build_company_watch_specs`` stamps ``company_watch`` / ``weekly_delta``
+    explicitly and user personal tasks may also end with ``-watch`` / ``-delta``.
+    """
     cleaned = str(name or "").strip().lower()
     if not cleaned:
         return None
@@ -58,10 +63,6 @@ def infer_dalton_kind_from_name(name: str) -> str | None:
         return "director_weekly"
     if cleaned == "dalton-data-health":
         return "data_health"
-    if cleaned.startswith("dalton-") and cleaned.endswith("-watch"):
-        return "company_watch"
-    if cleaned.startswith("dalton-") and cleaned.endswith("-delta"):
-        return "weekly_delta"
     return None
 
 DELTA_TIMEZONE = "Asia/Shanghai"
@@ -2069,10 +2070,6 @@ async def schedule_dalton_automation_helper(
                 else {}
             )
             merged_meta = {**existing_meta, **meta}
-            if not str(merged_meta.get("dalton_kind") or "").strip():
-                inferred_kind = infer_dalton_kind_from_name(resolved_name)
-                if inferred_kind:
-                    merged_meta["dalton_kind"] = inferred_kind
             try:
                 _assert_replaced_by_tracker_preserved(existing_meta, merged_meta)
             except HTTPException as exc:

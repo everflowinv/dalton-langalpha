@@ -574,8 +574,9 @@ def _append_or_replace_ops_job(
 async def _fetch_ops_jobs() -> list[dict[str, Any]]:
     """Build the ``ops`` scope read-only job entries.
 
-    - In ``DeploymentProfile.CORE``, always returns ``[]``.
-    - In ``DeploymentProfile.EVERFLOW``:
+    Gated on ``is_ops_jobs_enabled()`` (Everflow defaults on, Core defaults off):
+    - When disabled, always returns ``[]``.
+    - When enabled:
       * When ``DALTON_OPS_JOBS_VIA_BRIDGE=true`` (emergency rollback), queries
         the host bridge ``GET /jobs/ops`` (returning ``[]`` if bridge capability is off).
       * Otherwise (default), reads ``var/dalton/ops_jobs_status.json`` exported by
@@ -584,10 +585,9 @@ async def _fetch_ops_jobs() -> list[dict[str, Any]]:
       * Appends ``ops-monitor-publish`` directly from the backend's existing
         PostgreSQL connection (no extra DSN config required).
     """
-    from src.dalton.capabilities import CapabilityId, has_capability
-    from src.dalton.profile import DeploymentProfile, resolve_profile
+    from src.dalton.capabilities import CapabilityId, has_capability, is_ops_jobs_enabled
 
-    if resolve_profile() is not DeploymentProfile.EVERFLOW:
+    if not is_ops_jobs_enabled():
         return []
 
     by_key = _default_ops_jobs_map()

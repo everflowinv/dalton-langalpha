@@ -2008,9 +2008,36 @@ def get_dalton_transcription_service_url(host: str | None = None) -> str:
     return default_url.rstrip("/")
 
 
+def rewrite_loopback_url_for_container(raw_url: str, *, host: str | None = None) -> str:
+    """Expand ``{HOST_IP}`` and rewrite loopback hosts to the container's host gateway inside Docker."""
+    from urllib.parse import urlparse, urlunparse
+
+    in_docker = os.path.exists("/.dockerenv")
+    resolved_host = host or HOST_IP or ("host.docker.internal" if in_docker else "127.0.0.1")
+    expanded = str(raw_url or "").strip().replace("{HOST_IP}", resolved_host).rstrip("/")
+    if not expanded or host is not None or not in_docker:
+        return expanded
+    parsed = urlparse(expanded)
+    if (
+        parsed.scheme
+        and parsed.hostname
+        and parsed.hostname.lower() in ("127.0.0.1", "localhost", "::1")
+    ):
+        target_host = HOST_IP or "host.docker.internal"
+        host_part = (
+            f"[{target_host}]"
+            if ":" in target_host and not target_host.startswith("[")
+            else target_host
+        )
+        netloc = f"{host_part}:{parsed.port}" if parsed.port else host_part
+        return urlunparse(
+            (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+        ).rstrip("/")
+    return expanded
+
+
 def get_dalton_bridge_base_url(host: str | None = None) -> str:
     """Return the host bridge base URL (e.g. ``http://127.0.0.1:8960``), or ``""`` when bridge capability is off."""
-    from urllib.parse import urlparse, urlunparse
     from src.dalton.capabilities import CapabilityId, has_capability
 
     if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
@@ -2018,35 +2045,13 @@ def get_dalton_bridge_base_url(host: str | None = None) -> str:
     in_docker = os.path.exists("/.dockerenv")
     resolved_host = host or HOST_IP or ("host.docker.internal" if in_docker else "127.0.0.1")
 
-    def _rewrite_loopback_if_docker(raw_url: str) -> str:
-        expanded = raw_url.replace("{HOST_IP}", resolved_host).rstrip("/")
-        if host is not None or not in_docker:
-            return expanded
-        parsed = urlparse(expanded)
-        if (
-            parsed.scheme
-            and parsed.hostname
-            and parsed.hostname.lower() in ("127.0.0.1", "localhost", "::1")
-        ):
-            target_host = HOST_IP or "host.docker.internal"
-            host_part = (
-                f"[{target_host}]"
-                if ":" in target_host and not target_host.startswith("[")
-                else target_host
-            )
-            netloc = f"{host_part}:{parsed.port}" if parsed.port else host_part
-            return urlunparse(
-                (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
-            ).rstrip("/")
-        return expanded
-
     explicit = os.getenv("DALTON_BRIDGE_URL", "").strip()
     if explicit:
-        return _rewrite_loopback_if_docker(explicit)
+        return rewrite_loopback_url_for_container(explicit, host=host)
     rd_url = get_dalton_researchdata_url()
     origin = _extract_bridge_origin_from_url(rd_url, host_override=host)
     if origin:
-        return _rewrite_loopback_if_docker(origin)
+        return rewrite_loopback_url_for_container(origin, host=host)
     port = os.getenv("DALTON_BRIDGE_PORT", "8960").strip() or "8960"
     return f"http://{resolved_host}:{port}"
 

@@ -579,6 +579,17 @@ def has_capability(
     return cap_id in active
 
 
+def is_ops_jobs_enabled(
+    *,
+    capabilities: frozenset[CapabilityId] | None = None,
+) -> bool:
+    """Return True when read-only ops jobs (status and prompt hints) are enabled.
+
+    Follows ``CapabilityId.DATA_JOBS`` (Everflow defaults on, Core defaults off).
+    """
+    return has_capability(CapabilityId.DATA_JOBS, capabilities=capabilities)
+
+
 PERSONAL_INTEGRATION_CAPABILITIES: tuple[CapabilityId, ...] = (
     CapabilityId.GOOGLE_CALENDAR,
     CapabilityId.FEISHU_CALENDAR,

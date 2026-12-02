@@ -1838,4 +1838,114 @@ async def test_round11_pause_resume_by_automation_id_enforces_workspace_and_uses
     fx["mock_update"].assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_schedule_brk_b_earnings_tags_and_classifies_for_notify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hyphenated tickers like BRK-B get dalton_kind on create and classify for default push."""
+    from src.dalton.notify.dispatch import classify_automation_for_notify
+
+    ws_id = "00000000-0000-0000-0000-000000000172"
+    ctx = _install_fake_automation_store(
+        monkeypatch,
+        workspace_id=ws_id,
+        user_id="user-1",
+        ticker="BRK-B",
+    )
+    res = await schedule_dalton_automation_helper(
+        "dalton-brk-b-earn-fy26q3-t0",
+        {
+            "name": "dalton-brk-b-earn-fy26q3-t0",
+            "trigger_type": "once",
+            "next_run_at": "2026-11-02T20:30:00Z",
+            "timezone": "America/New_York",
+            "instruction": "BRK-B FY26Q3 财报快评",
+            "description": "BRK-B FY26Q3 T0",
+            "workspace_id": ws_id,
+            "ticker": "BRK-B",
+        },
+        user_id="user-1",
+        workspace_id=ws_id,
+        ticker="BRK-B",
+        role="chief_of_staff",
+        action="upsert",
+    )
+    assert res["ok"] is True
+    created = next(r for r in ctx["store"] if r["name"] == "dalton-brk-b-earn-fy26q3-t0")
+    assert created["metadata"].get("dalton_kind") == "earnings_t0"
+
+    classified = classify_automation_for_notify(created)
+    assert classified is not None
+    assert classified.category == "earnings_t0"
+    assert classified.scope == "BRK-B"
+
+
+@pytest.mark.asyncio
+async def test_schedule_update_personal_watch_task_stays_personal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Editing or creating a personal task ending with -watch must not stamp company_watch or leave personal scope."""
+    from src.dalton.autonomy.classification import classify_automation_scope
+
+    ws_id = "00000000-0000-0000-0000-000000000173"
+    existing_row = {
+        "automation_id": "auto-personal-watch",
+        "user_id": "user-1",
+        "name": "dalton-my-portfolio-watch",
+        "trigger_type": "cron",
+        "cron_expression": "0 9 * * 1-5",
+        "timezone": "Asia/Shanghai",
+        "instruction": "check my portfolio",
+        "description": "old desc",
+        "workspace_id": ws_id,
+        "status": "active",
+        "scope": "personal",
+        "metadata": {},
+    }
+    ctx = _install_fake_automation_store(
+        monkeypatch,
+        workspace_id=ws_id,
+        user_id="user-1",
+        ticker="Personal Notes",
+        initial_rows=[existing_row],
+    )
+    res_upd = await schedule_dalton_automation_helper(
+        "dalton-my-portfolio-watch",
+        {
+            "name": "dalton-my-portfolio-watch",
+            "description": "updated desc",
+            "workspace_id": ws_id,
+        },
+        user_id="user-1",
+        workspace_id=ws_id,
+        role="chief_of_staff",
+        action="upsert",
+    )
+    assert res_upd["ok"] is True
+    updated = next(r for r in ctx["store"] if r["automation_id"] == "auto-personal-watch")
+    assert "dalton_kind" not in updated["metadata"]
+    assert classify_automation_scope(updated) == "personal"
+
+    res_new = await schedule_dalton_automation_helper(
+        "dalton-another-list-watch",
+        {
+            "name": "dalton-another-list-watch",
+            "trigger_type": "cron",
+            "cron_expression": "0 10 * * 1-5",
+            "timezone": "Asia/Shanghai",
+            "instruction": "check another list",
+            "workspace_id": ws_id,
+        },
+        user_id="user-1",
+        workspace_id=ws_id,
+        role="chief_of_staff",
+        action="upsert",
+    )
+    assert res_new["ok"] is True
+    created = next(r for r in ctx["store"] if r["name"] == "dalton-another-list-watch")
+    assert "dalton_kind" not in created["metadata"]
+    assert classify_automation_scope(created) == "personal"
+
+
+
 

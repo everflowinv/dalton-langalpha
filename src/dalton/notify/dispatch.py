@@ -228,11 +228,11 @@ async def sync_terminal_undelivered_execution(
         return False
 
 _EARN_AUTO_RE = re.compile(
-    r"^dalton-(?P<ticker>[a-z0-9.]+)-earn-(?P<period>[a-z0-9._-]+)-(?P<stage>t0|tp1|tm3)$",
+    r"^dalton-(?P<ticker>[a-z0-9][a-z0-9._-]{0,19})-earn-(?P<period>[a-z0-9._-]+)-(?P<stage>t0|tp1|tm3)$",
     re.IGNORECASE,
 )
 _MOVE_AUTO_RE = re.compile(
-    r"^dalton-(?P<ticker>[a-z0-9.]+)-move-(?P<direction>up|down)$",
+    r"^dalton-(?P<ticker>[a-z0-9][a-z0-9._-]{0,19})-move-(?P<direction>up|down)$",
     re.IGNORECASE,
 )
 _EXCLUDED_AUTO_RE = re.compile(
@@ -374,9 +374,6 @@ def classify_automation_for_notify(
     name = str(automation.get("name") or "").strip()
     lowered_name = name.lower()
 
-    if is_excluded_automation_for_notify(lowered_name):
-        return None
-
     meta = automation.get("metadata")
     route_key = str(automation.get("route_key") or "").strip()
     lowered_route_key = route_key.lower()
@@ -386,7 +383,7 @@ def classify_automation_for_notify(
         else ""
     )
 
-    # 1. Prefer explicit metadata.dalton_kind stamped when the task was created.
+    # 1. Classify strictly by explicit metadata.dalton_kind when present.
     if kind:
         if kind in _EXCLUDED_DALTON_KINDS:
             return None
@@ -425,8 +422,12 @@ def classify_automation_for_notify(
             return NotifyClassification("director_weekly", "每周复盘", "Home")
         if kind in ("calendar", "earnings_calendar"):
             return NotifyClassification("earnings_calendar", "财报日历周报", "Home")
+        return None
 
-    # 2. Fallback for legacy automations without metadata.dalton_kind: infer from name / route_key.
+    # 2. Fallback for legacy automations without metadata.dalton_kind:
+    #    apply name exclusion and name / route_key regexes only when untagged.
+    if is_excluded_automation_for_notify(lowered_name):
+        return None
     m_earn = _EARN_AUTO_RE.match(lowered_name)
     if m_earn:
         ticker = _resolve_ticker_label(automation, m_earn.group("ticker"))
