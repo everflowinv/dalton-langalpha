@@ -8,9 +8,12 @@ self-contained and free of external host-only modules.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import importlib
+import importlib.util
 import inspect
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
 
@@ -101,7 +104,8 @@ class ConnectorRegistry:
     shutdown_hooks: list[Callable[[], Awaitable[None] | None]] = field(default_factory=list)
 
     def register_connector(self, connector: ResearchConnector) -> None:
-        self.connectors[connector.route_id] = connector
+        norm_route = str(connector.route_id or "").strip().lower()
+        self.connectors[norm_route] = connector
 
     def register_ingest(self, name: str, capability: CapabilityId, handler: IngestHandler) -> None:
         self.ingest_handlers[name] = (capability, handler)
@@ -119,9 +123,10 @@ class ConnectorRegistry:
         fuse_local: bool | None = None,
         provenance_identity: str = "internal_note",
     ) -> None:
+        norm_source_id = str(source_id or "").strip().lower()
         eff_fuse_local = (not top_level_block) if fuse_local is None else bool(fuse_local)
         spec = FederatedSourceSpec(
-            source_id=source_id,
+            source_id=norm_source_id,
             capability=capability,
             search_fn=search_fn,
             list_fn=list_fn,
@@ -131,12 +136,12 @@ class ConnectorRegistry:
             fuse_local=eff_fuse_local,
             provenance_identity=str(provenance_identity or "internal_note"),
         )
-        self.federated_sources[source_id] = spec
-        self.federated_search_legs[source_id] = (capability, search_fn)
+        self.federated_sources[norm_source_id] = spec
+        self.federated_search_legs[norm_source_id] = (capability, search_fn)
         if list_fn is not None:
-            self.federated_list_legs[source_id] = (capability, list_fn)
+            self.federated_list_legs[norm_source_id] = (capability, list_fn)
         for pref in spec.prefixes:
-            self.prefix_to_source[pref] = source_id
+            self.prefix_to_source[pref] = norm_source_id
 
     def register_federated_alias(self, alias_name: str, source_ids: tuple[str, ...]) -> None:
         self.federated_aliases[alias_name] = tuple(source_ids)
@@ -151,7 +156,7 @@ class ConnectorRegistry:
     ) -> None:
         self.prefix_read_handlers[prefix] = (capability, handler)
         if source_id:
-            self.prefix_to_source[prefix] = source_id
+            self.prefix_to_source[prefix] = str(source_id).strip().lower()
 
     def register_health_probe(self, name: str, probe: Callable[[], dict[str, Any]]) -> None:
         self.health_probes[name] = probe
@@ -237,4 +242,64 @@ def load_extra_connector_modules(
             register_fn(registry, config)
         loaded.append(mod_name)
         logger.info("Loaded research-host connector module: %s", mod_name)
+    return loaded
+
+
+def load_extra_plugin_connectors(
+    registry: ConnectorRegistry,
+    *,
+    config: Any,
+    active_caps: frozenset[CapabilityId] | None = None,
+    profile: Any = None,
+    environ: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Bind ``connector.py`` -> ``register(registry, config)`` for enabled extra research plugins."""
+    from src.dalton.capabilities import (
+        BATCH4_HOST_CONNECTOR_ROUTES,
+        BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES,
+        extra_research_connector_specs,
+    )
+
+    reserved_routes = BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES | BATCH4_HOST_CONNECTOR_ROUTES
+    loaded: list[str] = []
+    for spec in extra_research_connector_specs(profile=profile, environ=environ):
+        rc = spec.research_connector
+        if rc is None or not rc.route_id or rc.route_id in reserved_routes:
+            continue
+        entry_path = rc.entrypoint
+        if entry_path is None or not entry_path.is_file():
+            continue
+        mod_slug = re.sub(r"[^A-Za-z0-9_]", "_", f"{spec.dir_name}_{rc.route_id}")
+        mod_name = f"dalton_extra_plugin_connector_{mod_slug}"
+        try:
+            mod_spec = importlib.util.spec_from_file_location(mod_name, entry_path)
+            if mod_spec is None or mod_spec.loader is None:
+                logger.warning("Cannot load extra plugin connector module from %s", entry_path)
+                continue
+            mod = importlib.util.module_from_spec(mod_spec)
+            mod_spec.loader.exec_module(mod)
+            register_fn = getattr(mod, "register", None)
+            if not callable(register_fn):
+                logger.warning(
+                    "Extra plugin connector %s does not define callable register(registry, config); skipping.",
+                    entry_path,
+                )
+                continue
+            try:
+                sig = inspect.signature(register_fn)
+                accepts_caps = "active_caps" in sig.parameters
+            except (TypeError, ValueError):
+                accepts_caps = False
+            if accepts_caps:
+                register_fn(registry, config, active_caps=active_caps)
+            else:
+                register_fn(registry, config)
+            loaded.append(rc.route_id)
+            logger.info("Loaded extra plugin research-host connector: %s (%s)", rc.route_id, entry_path)
+        except Exception:
+            logger.exception(
+                "Failed to load extra plugin connector %r from %s; leaving route unregistered.",
+                rc.route_id,
+                entry_path,
+            )
     return loaded

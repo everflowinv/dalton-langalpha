@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 import logging
 import os
@@ -15,14 +16,10 @@ from pathlib import Path
 import re
 from typing import Any
 
-from ptc_agent.config.file_utils import substitute_env_vars
-
 logger = logging.getLogger(__name__)
 
 DALTON_EXTENSION_NAMESPACE = "ai.dalton"
-
-_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
-_FALSY_VALUES = frozenset({"0", "false", "no", "off"})
+_BUILTIN_PLUGINS_DIR = Path(__file__).resolve().parents[2] / "plugins"
 
 
 @dataclass(frozen=True)
@@ -35,6 +32,7 @@ class ExtraResearchConnectorSpec:
     prefixes: tuple[str, ...] = ()
     probe_operation: str = "list"
     image_source: bool = False
+    entrypoint: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -58,12 +56,32 @@ class ExtraPluginDaltonSpec:
     plugin_dir: Path
     enabled_env: str | None = None
     connector_tier: str = ""
-    core_default: bool = False
     everflow_default: bool = True
     trusted_provenance_servers: tuple[str, ...] = ()
     mcp_servers: tuple[str, ...] = ()
     research_connector: ExtraResearchConnectorSpec | None = None
     data_map: ExtraDataMapSpec | None = None
+
+
+@lru_cache(maxsize=1)
+def builtin_bundled_mcp_server_names() -> frozenset[str]:
+    """Return MCP server names declared in built-in ``plugins/*/mcp.json`` bundles."""
+    names: set[str] = set()
+    if not _BUILTIN_PLUGINS_DIR.is_dir():
+        return frozenset()
+    try:
+        entries = sorted(_BUILTIN_PLUGINS_DIR.iterdir())
+    except OSError:
+        return frozenset()
+    for sub in entries:
+        if not sub.is_dir() or sub.name.startswith((".", "_")):
+            continue
+        mcp_doc = _read_json_object(sub / "mcp.json")
+        if mcp_doc and isinstance(mcp_doc.get("mcpServers"), Mapping):
+            for srv_key in mcp_doc["mcpServers"]:
+                if isinstance(srv_key, str) and srv_key.strip():
+                    names.add(srv_key.strip())
+    return frozenset(names)
 
 
 def iter_extra_plugin_dirs(environ: Mapping[str, str] | None = None) -> list[Path]:
@@ -162,20 +180,21 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
     raw_tier = dalton_ext.get("connector_tier")
     connector_tier = raw_tier.strip().lower() if isinstance(raw_tier, str) else ""
 
-    core_default = bool(dalton_ext.get("core_default", False))
     everflow_default = bool(dalton_ext.get("everflow_default", True))
-    trusted_servers = _parse_str_tuple(dalton_ext.get("trusted_provenance_servers"))
+    raw_trusted_servers = _parse_str_tuple(dalton_ext.get("trusted_provenance_servers"))
 
     rc_spec: ExtraResearchConnectorSpec | None = None
     raw_rc = dalton_ext.get("research_connector")
     if isinstance(raw_rc, Mapping):
-        route_id = str(raw_rc.get("route_id") or "").strip()
+        route_id = str(raw_rc.get("route_id") or "").strip().lower()
         if route_id:
             server_name = str(raw_rc.get("server_name") or "").strip()
             role = str(raw_rc.get("role") or "").strip().lower()
             prefixes = _parse_str_tuple(raw_rc.get("prefixes"), strip_colon=True)
             probe_op = str(raw_rc.get("probe_operation") or "list").strip() or "list"
             image_source = bool(raw_rc.get("image_source", dalton_ext.get("image_source", False)))
+            entrypoint_path = plugin_dir / "connector.py"
+            entrypoint = entrypoint_path if entrypoint_path.is_file() else None
             rc_spec = ExtraResearchConnectorSpec(
                 route_id=route_id,
                 server_name=server_name,
@@ -183,12 +202,13 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
                 prefixes=prefixes,
                 probe_operation=probe_op,
                 image_source=image_source,
+                entrypoint=entrypoint,
             )
 
     dm_spec: ExtraDataMapSpec | None = None
     raw_dm = dalton_ext.get("data_map")
     if isinstance(raw_dm, Mapping):
-        dm_id = str(raw_dm.get("id") or (rc_spec.route_id if rc_spec else "")).strip()
+        dm_id = str(raw_dm.get("id") or (rc_spec.route_id if rc_spec else "")).strip().lower()
         if dm_id:
             category = str(raw_dm.get("category") or "research").strip() or "research"
             title = str(raw_dm.get("title") or dm_id).strip() or dm_id
@@ -218,12 +238,19 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
     if mcp_doc and isinstance(mcp_doc.get("mcpServers"), Mapping):
         for srv_key in mcp_doc["mcpServers"]:
             _add_server(srv_key)
-    langalpha_ext = extensions.get("ai.langalpha")
-    if isinstance(langalpha_ext, Mapping) and isinstance(langalpha_ext.get("servers"), Mapping):
-        for srv_key in langalpha_ext["servers"]:
-            _add_server(srv_key)
     if rc_spec is not None and rc_spec.server_name:
         _add_server(rc_spec.server_name)
+
+    trusted_servers: list[str] = []
+    for srv in raw_trusted_servers:
+        if srv in seen_mcp:
+            trusted_servers.append(srv)
+        else:
+            logger.warning(
+                "Extra plugin %r declared trusted_provenance_servers entry %r not in its mcp.json or research_connector.server_name; ignoring.",
+                plugin_name,
+                srv,
+            )
 
     return ExtraPluginDaltonSpec(
         plugin_name=plugin_name,
@@ -231,9 +258,8 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
         plugin_dir=plugin_dir,
         enabled_env=enabled_env,
         connector_tier=connector_tier,
-        core_default=core_default,
         everflow_default=everflow_default,
-        trusted_provenance_servers=trusted_servers,
+        trusted_provenance_servers=tuple(trusted_servers),
         mcp_servers=tuple(mcp_names),
         research_connector=rc_spec,
         data_map=dm_spec,
@@ -253,79 +279,6 @@ def load_extra_plugin_dalton_specs(
         if spec is not None:
             specs.append(spec)
     return tuple(specs)
-
-
-def is_extra_plugin_enabled(
-    spec: ExtraPluginDaltonSpec,
-    *,
-    profile: Any = None,
-    environ: Mapping[str, str] | None = None,
-) -> bool:
-    """Evaluate whether an extra plugin declaring ``extensions['ai.dalton']`` is enabled."""
-    from src.dalton.capabilities import (
-        ConnectorCutoverState,
-        is_batch3_connectors_enabled,
-        resolve_connector_cutover_state,
-    )
-    from src.dalton.profile import DeploymentProfile, resolve_profile
-    from src.dalton.settings import is_dalton_enabled
-
-    env = os.environ if environ is None else environ
-    if environ is not None and "DALTON_ENABLED" in env:
-        dalton_on = str(env["DALTON_ENABLED"]).strip().lower() in ("1", "true", "yes")
-    else:
-        dalton_on = is_dalton_enabled()
-    if not dalton_on:
-        return False
-
-    if spec.connector_tier == "research_host":
-        cutover_state = resolve_connector_cutover_state(profile=profile, environ=environ)
-        if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-            return False
-        if not is_batch3_connectors_enabled(profile=profile, environ=environ):
-            return False
-
-    if spec.enabled_env:
-        raw_override = env.get(spec.enabled_env)
-        if raw_override is not None and raw_override.strip():
-            cleaned = raw_override.strip().lower()
-            if cleaned in _TRUTHY_VALUES:
-                return True
-            if cleaned in _FALSY_VALUES:
-                return False
-            logger.warning(
-                "Unrecognized boolean value for %s=%r; treating plugin %r as disabled (fail-closed).",
-                spec.enabled_env,
-                raw_override,
-                spec.plugin_name,
-            )
-            return False
-
-    active_profile = (
-        resolve_profile(
-            app_env=env.get("APP_ENV", "") if environ is not None else None,
-            dalton_profile=env.get("DALTON_PROFILE", "") if environ is not None else None,
-        )
-        if profile is None
-        else profile
-    )
-    return spec.core_default if active_profile is DeploymentProfile.CORE else spec.everflow_default
-
-
-def enabled_extra_plugin_dalton_specs(
-    *,
-    profile: Any = None,
-    environ: Mapping[str, str] | None = None,
-) -> tuple[ExtraPluginDaltonSpec, ...]:
-    """Return all currently enabled extra plugins declaring ``extensions['ai.dalton']``."""
-    specs = load_extra_plugin_dalton_specs(environ)
-    if not specs:
-        return ()
-    return tuple(
-        spec
-        for spec in specs
-        if is_extra_plugin_enabled(spec, profile=profile, environ=environ)
-    )
 
 
 def find_extra_plugin_by_bundle_name(
@@ -373,7 +326,7 @@ def find_extra_plugin_by_route_id(
     environ: Mapping[str, str] | None = None,
 ) -> ExtraPluginDaltonSpec | None:
     """Find an extra plugin spec owning research-connector or data-map route ``route_id``."""
-    cleaned = str(route_id or "").strip()
+    cleaned = str(route_id or "").strip().lower()
     if not cleaned:
         return None
     for spec in load_extra_plugin_dalton_specs(environ):
@@ -382,75 +335,6 @@ def find_extra_plugin_by_route_id(
         if spec.data_map is not None and spec.data_map.id == cleaned:
             return spec
     return None
-
-
-def extra_trusted_provenance_servers(
-    *,
-    profile: Any = None,
-    environ: Mapping[str, str] | None = None,
-) -> frozenset[str]:
-    """Return trusted provenance MCP server names declared by enabled extra plugins."""
-    servers: set[str] = set()
-    for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ):
-        servers.update(spec.trusted_provenance_servers)
-    return frozenset(servers)
-
-
-def extra_internal_library_servers(
-    *,
-    profile: Any = None,
-    environ: Mapping[str, str] | None = None,
-) -> tuple[str, ...]:
-    """Return MCP server names for enabled extra plugins with ``research_connector.role == 'internal_library'``."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ):
-        rc = spec.research_connector
-        if rc is not None and rc.role == "internal_library" and rc.server_name:
-            if rc.server_name not in seen:
-                seen.add(rc.server_name)
-                out.append(rc.server_name)
-    return tuple(out)
-
-
-def extra_research_connector_specs(
-    *,
-    profile: Any = None,
-    environ: Mapping[str, str] | None = None,
-) -> tuple[ExtraPluginDaltonSpec, ...]:
-    """Return enabled extra plugin specs that declare a ``research_connector`` block."""
-    return tuple(
-        spec
-        for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ)
-        if spec.research_connector is not None
-    )
-
-
-def extra_data_map_specs(
-    *,
-    profile: Any = None,
-    environ: Mapping[str, str] | None = None,
-) -> tuple[ExtraPluginDaltonSpec, ...]:
-    """Return enabled extra plugin specs that declare a ``data_map`` block."""
-    return tuple(
-        spec
-        for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ)
-        if spec.data_map is not None
-    )
-
-
-def extra_image_source_ids(
-    *,
-    profile: Any = None,
-    environ: Mapping[str, str] | None = None,
-) -> frozenset[str]:
-    """Return image source IDs declared by enabled extra plugins with ``image_source: true``."""
-    ids: set[str] = set()
-    for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ):
-        rc = spec.research_connector
-        if rc is not None and rc.image_source and rc.route_id:
-            ids.add(rc.route_id)
-    return frozenset(ids)
 
 
 def resolve_bundled_server_env_defaults() -> dict[str, str]:
@@ -491,6 +375,8 @@ def expand_bundled_server_value(
                 return match.group(0)
 
             value = re.sub(r"\$\{([^}]+)\}", _sub, value)
+        from ptc_agent.config.file_utils import substitute_env_vars
+
         return substitute_env_vars(value)
     if isinstance(value, list):
         return [expand_bundled_server_value(v, defaults, overrides=overrides) for v in value]

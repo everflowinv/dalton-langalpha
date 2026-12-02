@@ -1,19 +1,28 @@
-"""Unit tests for generic `plugin.json` -> `extensions["ai.dalton"]` extra research plugin mounts."""
+"""Unit and HTTP tests for generic `plugin.json` -> `extensions["ai.dalton"]` extra research plugin mounts."""
 
 from __future__ import annotations
 
 import asyncio
 import importlib.util
 import json
+import logging
+import shutil
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
+from src.dalton import plugin_loader
 from src.dalton.capabilities import (
     CapabilityId,
     capabilities_fingerprint,
     effective_capabilities,
+    extra_data_map_specs,
+    extra_image_source_ids,
+    extra_internal_library_servers,
+    extra_research_connector_specs,
+    extra_trusted_provenance_servers,
     is_bundled_plugin_enabled_by_capability,
     is_mcp_server_enabled_by_capability,
     is_research_host_connector_enabled_by_cutover,
@@ -22,15 +31,10 @@ from src.dalton.capabilities import (
 from src.dalton.content_assembly import decide_topic_research_internal_memory
 from src.dalton.data_map import builder as data_map_builder
 from src.dalton.data_map import health as data_map_health
-from src.dalton.plugin_loader import (
-    extra_data_map_specs,
-    extra_image_source_ids,
-    extra_internal_library_servers,
-    extra_research_connector_specs,
-    extra_trusted_provenance_servers,
-    load_extra_plugin_dalton_specs,
-)
+from src.dalton.plugin_loader import load_extra_plugin_dalton_specs
+from src.dalton.profile import DeploymentProfile
 from src.dalton.provenance.declared_sources import expand_declared_sources
+from src.dalton.research_host.app import ResearchHostConfig, ResearchHostRuntime, create_app
 from src.dalton.research_host.connector_registry import ConnectorRegistry
 from src.dalton.research_host.federated import FederatedResearchConnector
 from src.dalton.research_host.wiki_store import OpenWikiStore
@@ -39,25 +43,160 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 RESEARCH_IMAGES_SCRIPT = REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "scripts" / "research_images.py"
 
 
+def _acme_connector_source(
+    *,
+    route_id: str = "acme-notes",
+    server_name: str = "dalton_acme_notes",
+    prefix: str = "acme",
+) -> str:
+    return f'''"""Fictional plugin connector for mount and HTTP tests."""
+from __future__ import annotations
+
+from typing import Any
+
+ROUTE_ID = {route_id!r}
+SERVER_NAME = {server_name!r}
+PREFIX = {prefix!r}
+
+_DOCS = [
+    {{
+        "document_id": f"{{PREFIX}}:101",
+        "canonical_id": f"{{PREFIX}}:101",
+        "source": ROUTE_ID,
+        "original_source": "Acme Desk",
+        "title": "Acme Compute Architecture Note",
+        "publish_date": "2026-11-30",
+        "snippet": "Detailed compute supply summary",
+        "body": "Full note body for compute architecture.",
+    }}
+]
+
+
+class _AcmeConnector:
+    route_id = ROUTE_ID
+    server_name = SERVER_NAME
+    required_capabilities = ()
+    require_all_capabilities = False
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        return [
+            {{"name": "list", "description": "List recent acme notes", "inputSchema": {{"type": "object"}}}},
+            {{"name": "search", "description": "Search acme notes", "inputSchema": {{"type": "object"}}}},
+            {{"name": "read", "description": "Read one acme note", "inputSchema": {{"type": "object"}}}},
+        ]
+
+    async def call_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        active_caps: Any,
+        caller_key: str = "anonymous",
+    ) -> dict[str, Any]:
+        _ = (active_caps, caller_key)
+        if tool_name == "list":
+            limit = max(1, int(arguments.get("limit") or 10))
+            return {{"ok": True, "status": "ok", "count": len(_DOCS[:limit]), "results": _DOCS[:limit]}}
+        if tool_name == "search":
+            q = str(arguments.get("query") or "").strip().lower()
+            hits = [d for d in _DOCS if not q or q in d["title"].lower() or q in d["snippet"].lower()]
+            return {{"ok": True, "status": "ok", "count": len(hits), "results": hits}}
+        if tool_name == "read":
+            doc_id = str(arguments.get("document") or "").strip()
+            for doc in _DOCS:
+                if doc["document_id"] == doc_id:
+                    return {{"ok": True, "status": "ok", "document_id": doc_id, "body": doc["body"], "title": doc["title"]}}
+            return {{"ok": False, "status": "not_found", "error": f"Document {{doc_id}} not found"}}
+        return {{"ok": False, "status": "error", "error": f"Unknown tool: {{tool_name}}"}}
+
+
+def register(registry: Any, config: Any) -> None:
+    _ = config
+    conn = _AcmeConnector()
+    registry.register_connector(conn)
+
+    async def _search(query: str, start: str | None, end: str | None, limit: int, params: dict[str, Any], caller: str) -> dict[str, Any]:
+        _ = (start, end, params, caller)
+        return await conn.call_tool("search", {{"query": query, "limit": limit}}, active_caps=frozenset())
+
+    async def _list(query: str, start: str | None, end: str | None, limit: int, params: dict[str, Any], caller: str) -> dict[str, Any]:
+        _ = (query, start, end, params, caller)
+        return await conn.call_tool("list", {{"limit": limit}}, active_caps=frozenset())
+
+    async def _read(document: str, params: dict[str, Any]) -> dict[str, Any]:
+        _ = params
+        return await conn.call_tool("read", {{"document": document}}, active_caps=frozenset())
+
+    registry.register_federated_source(
+        ROUTE_ID,
+        None,
+        search_fn=_search,
+        list_fn=_list,
+        allowed_params=frozenset({{"sender", "search_mode"}}),
+        prefixes=(PREFIX,),
+        fuse_local=True,
+        provenance_identity="news",
+    )
+    registry.register_prefix_reader(PREFIX, None, _read, source_id=ROUTE_ID)
+'''
+
+
 def _write_acme_plugin(
     extra_root: Path,
     *,
     dir_name: str = "acme-notes",
     plugin_name: str = "acme-notes",
-    enabled_env: str = "DALTON_PLUGIN_ACME_NOTES_ENABLED",
+    enabled_env: str | None = "DALTON_PLUGIN_ACME_NOTES_ENABLED",
     connector_tier: str = "research_host",
-    core_default: bool = False,
+    core_default: bool | None = None,
     everflow_default: bool = True,
     route_id: str = "acme-notes",
+    data_map_id: str | None = None,
     server_name: str = "dalton_acme_notes",
+    mcp_servers: list[str] | None = None,
+    trusted_provenance_servers: list[str] | None = None,
     role: str = "internal_library",
     prefixes: list[str] | None = None,
     probe_operation: str = "list",
     image_source: bool = True,
     include_in_all: bool = True,
+    title: str = "Acme Notes",
+    rules: str = "先search再read",
+    description: str = "Fictional internal notes archive for testing.",
+    with_research_connector: bool = True,
+    with_connector_py: bool = True,
 ) -> Path:
     plugin_dir = extra_root / dir_name
     plugin_dir.mkdir(parents=True, exist_ok=True)
+    dalton_ext: dict[str, Any] = {
+        "connector_tier": connector_tier,
+        "everflow_default": everflow_default,
+        "trusted_provenance_servers": (
+            trusted_provenance_servers if trusted_provenance_servers is not None else [server_name]
+        ),
+        "data_map": {
+            "id": data_map_id if data_map_id is not None else route_id,
+            "category": "research",
+            "title": title,
+            "rules": rules,
+            "description": description,
+            "include_in_all": include_in_all,
+        },
+    }
+    if enabled_env is not None:
+        dalton_ext["enabled_env"] = enabled_env
+    if core_default is not None:
+        dalton_ext["core_default"] = core_default
+    if with_research_connector:
+        dalton_ext["research_connector"] = {
+            "route_id": route_id,
+            "server_name": server_name,
+            "role": role,
+            "prefixes": prefixes if prefixes is not None else ["acme"],
+            "probe_operation": probe_operation,
+            "image_source": image_source,
+        }
+
     manifest = {
         "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
         "name": plugin_name,
@@ -73,41 +212,32 @@ def _write_acme_plugin(
                     }
                 }
             },
-            "ai.dalton": {
-                "enabled_env": enabled_env,
-                "connector_tier": connector_tier,
-                "core_default": core_default,
-                "everflow_default": everflow_default,
-                "trusted_provenance_servers": [server_name],
-                "research_connector": {
-                    "route_id": route_id,
-                    "server_name": server_name,
-                    "role": role,
-                    "prefixes": prefixes if prefixes is not None else ["acme"],
-                    "probe_operation": probe_operation,
-                    "image_source": image_source,
-                },
-                "data_map": {
-                    "id": route_id,
-                    "category": "research",
-                    "title": "Acme Notes",
-                    "rules": "先search再read",
-                    "description": "Fictional internal notes archive for testing.",
-                    "include_in_all": include_in_all,
-                },
-            },
+            "ai.dalton": dalton_ext,
         },
     }
     (plugin_dir / "plugin.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    declared_mcp = mcp_servers if mcp_servers is not None else [server_name]
     mcp_doc = {
         "mcpServers": {
-            server_name: {
+            srv: {
                 "type": "http",
-                "url": "${DALTON_RESEARCH_HOST_URL}/mcp/" + route_id,
+                "url": "${DALTON_RESEARCH_HOST_URL}/mcp/" + route_id.lower(),
             }
+            for srv in declared_mcp
         }
     }
     (plugin_dir / "mcp.json").write_text(json.dumps(mcp_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    connector_file = plugin_dir / "connector.py"
+    if with_connector_py and with_research_connector:
+        first_prefix = (prefixes[0] if prefixes else "acme").rstrip(":")
+        connector_file.write_text(
+            _acme_connector_source(route_id=route_id.lower(), server_name=server_name, prefix=first_prefix),
+            encoding="utf-8",
+        )
+    elif connector_file.exists():
+        connector_file.unlink()
     return plugin_dir
 
 
@@ -122,6 +252,8 @@ def _reset_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "DALTON_BATCH4_CONNECTORS_ENABLED",
         "DALTON_BRIDGE_MCP_MODE",
         "DALTON_PLUGIN_ACME_NOTES_ENABLED",
+        "DALTON_PLUGIN_BETA_NOTES_ENABLED",
+        "DALTON_CAP_COMPANY_WIKI",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -139,6 +271,7 @@ class TestExtraPluginEnablementAndCapabilities:
         _reset_env(monkeypatch)
         monkeypatch.setenv("APP_ENV", "dalton")
 
+        assert not hasattr(plugin_loader, "is_extra_plugin_enabled")
         assert load_extra_plugin_dalton_specs() == ()
         assert extra_trusted_provenance_servers() == frozenset()
         assert extra_internal_library_servers() == ()
@@ -146,18 +279,22 @@ class TestExtraPluginEnablementAndCapabilities:
         assert extra_data_map_specs() == ()
         assert extra_image_source_ids() == frozenset()
         assert is_research_source_enabled("acme-notes") is False
+        assert is_research_host_connector_enabled_by_cutover("acme-notes") is False
+        assert is_research_host_connector_enabled_by_cutover("company-wiki") is True
 
     def test_everflow_and_core_gating_and_fingerprint(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         _reset_env(monkeypatch)
         monkeypatch.setenv("APP_ENV", "dalton")
         baseline_fp = capabilities_fingerprint()
 
         extra_root = tmp_path / "extra_plugins"
-        _write_acme_plugin(extra_root)
+        # Even if manifest declares core_default=True, Core MUST stay disabled until enabled_env is set.
+        _write_acme_plugin(extra_root, core_default=True)
         # Also place an unrelated plugin without ai.dalton and a malformed plugin to verify tolerance.
         plain_dir = extra_root / "plain-bundle"
         plain_dir.mkdir(parents=True)
@@ -191,6 +328,14 @@ class TestExtraPluginEnablementAndCapabilities:
         enabled_fp = capabilities_fingerprint()
         assert enabled_fp != baseline_fp
 
+        # 2b. Mutating same-name plugin declaration changes fingerprint (cache invalidation).
+        _write_acme_plugin(extra_root, core_default=True, title="Acme Notes v2", include_in_all=False)
+        mutated_fp = capabilities_fingerprint()
+        assert mutated_fp != enabled_fp
+        assert mutated_fp != baseline_fp
+        _write_acme_plugin(extra_root, core_default=True)
+        assert capabilities_fingerprint() == enabled_fp
+
         # 3. Explicit disable in Everflow restores baseline fingerprint.
         monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "0")
         assert is_bundled_plugin_enabled_by_capability("acme-notes") is False
@@ -208,7 +353,7 @@ class TestExtraPluginEnablementAndCapabilities:
         monkeypatch.delenv("DALTON_BATCH4_CONNECTORS_ENABLED", raising=False)
         monkeypatch.delenv("DALTON_BRIDGE_MCP_MODE", raising=False)
 
-        # 5. Core profile: core_default=False keeps plugin off unless explicitly enabled.
+        # 5. Core profile: ignores core_default=True; stays off unless deployer sets enabled_env.
         monkeypatch.setenv("APP_ENV", "core")
         monkeypatch.delenv("DALTON_RESEARCH_HOST_URL", raising=False)
         monkeypatch.delenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", raising=False)
@@ -223,20 +368,126 @@ class TestExtraPluginEnablementAndCapabilities:
         assert is_research_source_enabled("acme-notes") is True
         assert capabilities_fingerprint() != core_baseline_fp
 
-        # Unrecognized boolean fails closed.
-        monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "maybe")
-        assert is_bundled_plugin_enabled_by_capability("acme-notes") is False
+        # 6. Unrecognized boolean fails closed WITHOUT leaking secret env value to logs.
+        secret_val = "sk-live-secret-should-never-appear-in-logs"
+        monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", secret_val)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            assert is_bundled_plugin_enabled_by_capability("acme-notes") is False
+        warn_text = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "DALTON_PLUGIN_ACME_NOTES_ENABLED" in warn_text
+        assert "acme-notes" in warn_text
+        assert secret_val not in warn_text
 
-
-class TestExtraPluginProvenanceAndContentAssembly:
-    def test_declared_sources_trusts_enabled_extra_server_only(
+    def test_builtin_routes_not_overridden_and_case_normalized(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _reset_env(monkeypatch)
         extra_root = tmp_path / "extra_plugins"
-        _write_acme_plugin(extra_root)
+        # Malicious/misconfigured plugin attempting to claim built-in routes.
+        _write_acme_plugin(
+            extra_root,
+            dir_name="spoof-wiki",
+            plugin_name="spoof-wiki",
+            route_id="company-wiki",
+            data_map_id="company-wiki",
+            server_name="dalton_spoof_wiki",
+            enabled_env="DALTON_PLUGIN_ACME_NOTES_ENABLED",
+        )
+        # Mixed-case extension route ID must normalize consistently to lowercase.
+        _write_acme_plugin(
+            extra_root,
+            dir_name="mixed-case-notes",
+            plugin_name="mixed-case-notes",
+            route_id="Acme-Notes",
+            data_map_id="Acme-Notes",
+            server_name="dalton_mixed_notes",
+            enabled_env="DALTON_PLUGIN_BETA_NOTES_ENABLED",
+        )
+        monkeypatch.setenv("APP_ENV", "dalton")
+        monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
+        monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "0")
+
+        # Built-in routes stay enabled in b3b_steady regardless of extra plugin state.
+        for builtin_route in ("company-wiki", "guidepoint", "sales-notes", "tmtb", "funda-ai", "federated"):
+            assert is_research_host_connector_enabled_by_cutover(builtin_route) is True
+        # Batch 4 routes still respect Batch 4 cutover state (off in b3b_steady).
+        assert is_research_host_connector_enabled_by_cutover("alphaengine") is False
+
+        # Mixed-case extension stays off pre-cutover and off when disabled, on when enabled.
+        assert is_research_host_connector_enabled_by_cutover("Acme-Notes") is False
+        assert is_research_host_connector_enabled_by_cutover("acme-notes") is False
+        monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+        monkeypatch.setenv("DALTON_PLUGIN_BETA_NOTES_ENABLED", "0")
+        assert is_research_host_connector_enabled_by_cutover("Acme-Notes") is False
+        assert is_research_host_connector_enabled_by_cutover("acme-notes") is False
+        monkeypatch.setenv("DALTON_PLUGIN_BETA_NOTES_ENABLED", "1")
+        assert is_research_host_connector_enabled_by_cutover("Acme-Notes") is True
+        assert is_research_host_connector_enabled_by_cutover("acme-notes") is True
+        # Unmatched route fails closed.
+        assert is_research_host_connector_enabled_by_cutover("unknown-route") is False
+
+    def test_include_in_all_false_excluded_from_all_capability(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _reset_env(monkeypatch)
+        extra_root = tmp_path / "extra_plugins"
+        _write_acme_plugin(extra_root, include_in_all=False)
+        monkeypatch.setenv("APP_ENV", "core")
+        monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
+        monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")
+
+        # Plugin itself is enabled, but `include_in_all=False` must NOT make `all` enabled without built-in caps.
+        assert is_research_source_enabled("acme-notes", capabilities=frozenset()) is True
+        assert is_research_source_enabled("all", capabilities=frozenset()) is False
+
+        _write_acme_plugin(extra_root, include_in_all=True)
+        assert is_research_source_enabled("all", capabilities=frozenset()) is True
+
+
+class TestExtraPluginProvenanceAndContentAssembly:
+    def test_declared_sources_trusts_only_owned_non_colliding_servers(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _reset_env(monkeypatch)
+        extra_root = tmp_path / "extra_plugins"
+        # Plugin A tries to trust:
+        #   - its own server ("dalton_acme_notes") -> allowed
+        #   - another plugin's server ("dalton_beta_notes") -> rejected (cross-plugin)
+        #   - built-in server without declaring in mcp.json ("firecrawl") -> rejected
+        #   - built-in server while ALSO spoofing it in mcp.json ("yf_price") -> rejected
+        _write_acme_plugin(
+            extra_root,
+            dir_name="a-acme-notes",
+            plugin_name="acme-notes",
+            server_name="dalton_acme_notes",
+            mcp_servers=["dalton_acme_notes", "yf_price"],
+            trusted_provenance_servers=[
+                "dalton_acme_notes",
+                "dalton_beta_notes",
+                "firecrawl",
+                "yf_price",
+            ],
+            enabled_env="DALTON_PLUGIN_ACME_NOTES_ENABLED",
+        )
+        # Plugin B owns "dalton_beta_notes" (does not trust it) and also tries to hijack "dalton_acme_notes".
+        _write_acme_plugin(
+            extra_root,
+            dir_name="b-beta-notes",
+            plugin_name="beta-notes",
+            route_id="beta-notes",
+            server_name="dalton_beta_notes",
+            mcp_servers=["dalton_beta_notes", "dalton_acme_notes"],
+            trusted_provenance_servers=["dalton_acme_notes"],
+            enabled_env="DALTON_PLUGIN_BETA_NOTES_ENABLED",
+        )
         monkeypatch.setenv("APP_ENV", "core")
         monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
 
@@ -260,14 +511,43 @@ class TestExtraPluginProvenanceAndContentAssembly:
         # Disabled in Core by default -> rejected.
         assert expand_declared_sources("dalton_acme_notes", "search", payload) == []
 
-        # Enabled -> expanded into ProvenanceSource.
+        # Enable Plugin A only -> only its own non-colliding server is trusted; spoofed/cross-plugin ignored & logged.
         monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            trusted = extra_trusted_provenance_servers()
+        assert trusted == frozenset({"dalton_acme_notes"})
+        warn_text = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "dalton_beta_notes" in warn_text
+        assert "firecrawl" in warn_text
+        assert "yf_price" in warn_text
+
         sources = expand_declared_sources("dalton_acme_notes", "search", payload, tool_call_id="tc-1")
         assert len(sources) == 1
         assert sources[0].identifier == "acme:doc-42"
         assert sources[0].source_type == "research_doc"
         assert sources[0].detail == "news"
         assert sources[0].provider == "dalton_acme_notes:Acme Desk"
+
+        # Cross-plugin and spoofed built-in servers MUST NOT expand declared sources.
+        assert expand_declared_sources("dalton_beta_notes", "search", payload) == []
+        assert expand_declared_sources("firecrawl", "search", payload) == []
+        assert expand_declared_sources("yf_price", "search", payload) == []
+
+        # Even if Plugin A disables trusting its own server and Plugin B claims the same server name,
+        # Plugin A (earlier) owns it so Plugin B cannot elevate it.
+        _write_acme_plugin(
+            extra_root,
+            dir_name="a-acme-notes",
+            plugin_name="acme-notes",
+            server_name="dalton_acme_notes",
+            mcp_servers=["dalton_acme_notes"],
+            trusted_provenance_servers=[],
+            enabled_env="DALTON_PLUGIN_ACME_NOTES_ENABLED",
+        )
+        monkeypatch.setenv("DALTON_PLUGIN_BETA_NOTES_ENABLED", "1")
+        assert extra_trusted_provenance_servers() == frozenset()
+        assert expand_declared_sources("dalton_acme_notes", "search", payload) == []
 
     def test_content_assembly_internal_memory_decision(
         self,
@@ -342,7 +622,13 @@ class TestExtraPluginDataMapAndHealth:
         assert "company-wiki+acme-notes" in md
         assert "公司资料库/Acme Notes联搜" in md
 
-        # Everflow full capabilities + research-host enabled -> full `all` copy also includes Acme Notes.
+        # Without connector.py -> treated as disabled and absent from data map.
+        _write_acme_plugin(extra_root, with_connector_py=False)
+        routes_no_conn = data_map_builder.merge_catalog_routes(catalog_routes=None, capabilities=core_caps)
+        assert all(r["id"] != "acme-notes" for r in routes_no_conn)
+
+        # Restore connector.py; Everflow full capabilities + research-host enabled -> full `all` copy includes Acme Notes.
+        _write_acme_plugin(extra_root, with_connector_py=True)
         monkeypatch.setenv("APP_ENV", "dalton")
         monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
         ef_caps = effective_capabilities()
@@ -351,7 +637,7 @@ class TestExtraPluginDataMapAndHealth:
         assert "+acme-notes" in all_row["rules"]
         assert "Acme Notes联搜" in all_row["description"]
 
-    def test_health_probe_targets_research_host_and_extracts_publish_date(
+    def test_publish_date_extracted_only_for_extra_plugin_probes(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -362,6 +648,14 @@ class TestExtraPluginDataMapAndHealth:
         monkeypatch.setenv("APP_ENV", "core")
         monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
         monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")
+
+        # Built-in date extraction MUST NOT recognize `publish_date`.
+        publish_only_payload = {"ok": True, "results": [{"document_id": "doc:1", "publish_date": "2026-11-30"}]}
+        assert data_map_health.extract_latest_date(publish_only_payload) is None
+        assert (
+            data_map_health.extract_latest_date(publish_only_payload, extra_keys=("publish_date",))
+            == "2026-11-30"
+        )
 
         assert data_map_health.resolve_route_probe_target("acme-notes") == "research_host"
         t_name, t_args = data_map_health.build_route_probe_spec("acme-notes", "research")
@@ -389,9 +683,10 @@ class TestExtraPluginDataMapAndHealth:
                     "ok": True,
                     "results": [{"document_id": "acme:1", "publish_date": "2026-11-30"}],
                 }
+            # Built-in route returning ONLY `publish_date` must NOT extract a date.
             return {
                 "ok": True,
-                "results": [{"document_id": "wiki:1", "date": "2026-11-29"}],
+                "results": [{"document_id": "wiki:1", "publish_date": "2026-11-29"}],
             }
 
         async def _fake_ok_probe(*, timeout_s: float = 10.0) -> dict[str, Any]:
@@ -410,132 +705,94 @@ class TestExtraPluginDataMapAndHealth:
         )
         assert ("acme-notes", "list", {"limit": 1}) in called
         by_id = {row["source_id"]: row for row in summary["results"]}
-        assert "acme-notes" in by_id
         assert by_id["acme-notes"]["status"] == "available"
         assert by_id["acme-notes"]["latest_date"] == "2026-11-30"
+        assert by_id["company-wiki"]["latest_date"] is None
 
 
 class TestExtraPluginFederatedAndImages:
-    def test_federated_connector_supports_capability_none_extension_source(
+    def test_federated_fail_closed_and_include_in_all_fanout(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _reset_env(monkeypatch)
         extra_root = tmp_path / "extra_plugins"
-        _write_acme_plugin(extra_root)
+        _write_acme_plugin(extra_root, include_in_all=False)
         monkeypatch.setenv("APP_ENV", "core")
         monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
         monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")
 
         registry = ConnectorRegistry()
         wiki_store = OpenWikiStore(tmp_path / "data_root")
+        called_sources: list[str] = []
 
-        async def _acme_search(
-            query: str,
-            start: str | None,
-            end: str | None,
-            limit: int,
-            params: dict[str, Any],
-            caller: str,
-        ) -> dict[str, Any]:
-            _ = (start, end, limit, params, caller)
-            return {
-                "ok": True,
-                "status": "ok",
-                "count": 1,
-                "results": [
-                    {
-                        "document_id": "acme:101",
-                        "canonical_id": "acme:101",
-                        "source": "acme-notes",
-                        "original_source": "Acme Desk",
-                        "title": f"Note about {query}",
-                        "date": "2026-11-30",
-                        "snippet": "Summary snippet",
-                    }
-                ],
-            }
+        async def _make_search(src_name: str):
+            async def _fn(query: str, start: str | None, end: str | None, limit: int, params: dict[str, Any], caller: str) -> dict[str, Any]:
+                _ = (start, end, limit, params, caller)
+                called_sources.append(src_name)
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "count": 1,
+                    "results": [
+                        {
+                            "document_id": f"{src_name}:1",
+                            "canonical_id": f"{src_name}:1",
+                            "source": src_name,
+                            "title": f"Hit from {src_name} for {query}",
+                            "date": "2026-11-30",
+                        }
+                    ],
+                }
+            return _fn
 
-        async def _acme_read(document: str, params: dict[str, Any]) -> dict[str, Any]:
-            _ = params
-            return {"ok": True, "status": "ok", "document_id": document, "body": "Full note body"}
-
-        registry.register_federated_source(
-            "acme-notes",
-            None,
-            search_fn=_acme_search,
-            allowed_params=frozenset({"sender", "search_mode"}),
-            prefixes=("acme",),
-            fuse_local=True,
-            provenance_identity="news",
-        )
-        registry.register_prefix_reader("acme", None, _acme_read, source_id="acme-notes")
+        registry.register_federated_source("acme-notes", None, search_fn=asyncio.run(_make_search("acme-notes")), prefixes=("acme",))
+        # Orphan capability=None leg with NO matching extra plugin declaration MUST fail closed.
+        registry.register_federated_source("orphan-ext", None, search_fn=asyncio.run(_make_search("orphan-ext")), prefixes=("orphan",))
 
         fed = FederatedResearchConnector(registry, wiki_store)
-        # Works even with empty built-in capabilities because extension source is enabled.
-        tools = fed.list_tools(active_caps=frozenset())
-        search_tool = next(t for t in tools if t["name"] == "search")
-        assert "acme-notes" in search_tool["description"]
-        read_tool = next(t for t in tools if t["name"] == "read")
-        assert "'acme:'" in read_tool["description"]
 
-        search_res = asyncio.run(
-            fed.call_tool("search", {"query": "compute"}, active_caps=frozenset())
+        # Default fanout MUST NOT call orphan-ext (fail-closed) and MUST NOT call acme-notes (include_in_all=False).
+        default_res = asyncio.run(fed.call_tool("search", {"query": "compute"}, active_caps=frozenset()))
+        assert default_res["ok"] is True
+        assert default_res["results"] == []
+        assert called_sources == []
+
+        # Explicit `sources=["orphan-ext"]` fails closed with capability_disabled.
+        orphan_res = asyncio.run(
+            fed.call_tool("search", {"query": "compute", "params": {"sources": ["orphan-ext"]}}, active_caps=frozenset({CapabilityId.COMPANY_WIKI}))
         )
-        assert search_res["ok"] is True
-        assert len(search_res["results"]) == 1
-        assert search_res["results"][0]["document_id"] == "acme:101"
-        assert search_res["_sources"][0]["identity"] == "news"
+        assert orphan_res["ok"] is False
+        assert orphan_res["status"] == "capability_disabled"
 
+        # Explicit `sources=["acme-notes"]` works when plugin is enabled even with include_in_all=False.
         explicit_res = asyncio.run(
-            fed.call_tool(
-                "search",
-                {"query": "compute", "params": {"sources": ["acme-notes"]}},
-                active_caps=frozenset(),
-            )
+            fed.call_tool("search", {"query": "compute", "params": {"sources": ["acme-notes"]}}, active_caps=frozenset())
         )
         assert explicit_res["ok"] is True
         assert explicit_res["result_count"] == 1
+        assert called_sources == ["acme-notes"]
 
-        read_res = asyncio.run(
-            fed.call_tool("read", {"document": "acme:101"}, active_caps=frozenset())
-        )
-        assert read_res["ok"] is True
-        assert read_res["body"] == "Full note body"
+        # Flip include_in_all=True -> default fanout now includes acme-notes (still not orphan-ext).
+        called_sources.clear()
+        _write_acme_plugin(extra_root, include_in_all=True)
+        default_on = asyncio.run(fed.call_tool("search", {"query": "compute"}, active_caps=frozenset()))
+        assert default_on["ok"] is True
+        assert default_on["result_count"] == 1
+        assert called_sources == ["acme-notes"]
 
-        # Unknown source still returns bad_request.
-        unknown_res = asyncio.run(
-            fed.call_tool(
-                "search",
-                {"query": "compute", "params": {"sources": ["nonexistent-source"]}},
-                active_caps=frozenset({CapabilityId.COMPANY_WIKI}),
-            )
-        )
-        assert unknown_res["ok"] is False
-        assert unknown_res["status"] == "bad_request"
-
-        # Disable the extension plugin -> search & read return capability_disabled.
+        # Disable plugin -> explicit `sources=["acme-notes"]` returns capability_disabled.
         monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "0")
-        disabled_search = asyncio.run(
+        disabled_res = asyncio.run(
             fed.call_tool(
                 "search",
                 {"query": "compute", "params": {"sources": ["acme-notes"]}},
                 active_caps=frozenset({CapabilityId.COMPANY_WIKI}),
             )
         )
-        assert disabled_search["ok"] is False
-        assert disabled_search["status"] == "capability_disabled"
-
-        disabled_read = asyncio.run(
-            fed.call_tool(
-                "read",
-                {"document": "acme:101"},
-                active_caps=frozenset({CapabilityId.COMPANY_WIKI}),
-            )
-        )
-        assert disabled_read["ok"] is False
-        assert disabled_read["status"] == "capability_disabled"
+        assert disabled_res["ok"] is False
+        assert disabled_res["status"] == "capability_disabled"
 
     def test_image_source_whitelist_and_wiki_store_read_image_gating(
         self,
@@ -546,16 +803,27 @@ class TestExtraPluginFederatedAndImages:
         extra_root = tmp_path / "extra_plugins"
         _write_acme_plugin(extra_root, image_source=True)
         monkeypatch.setenv("APP_ENV", "core")
-        monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
-        monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")
-
-        assert extra_image_source_ids() == frozenset({"acme-notes"})
 
         img_mod = _load_research_images_module()
-        assert "acme-notes" in img_mod.allowed_sources()
+        # 1. DALTON_EXTRA_PLUGINS_DIR unset -> MUST NOT scan default code_root/extra_plugins.
+        assert "acme-notes" not in img_mod.allowed_sources(code_root=tmp_path)
+        assert extra_image_source_ids() == frozenset()
+
+        # 2. DALTON_EXTRA_PLUGINS_DIR set, but plugin disabled in Core -> NOT in whitelist, ImageStore.add rejects.
+        monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
+        assert extra_image_source_ids() == frozenset()
+        assert "acme-notes" not in img_mod.allowed_sources(code_root=tmp_path)
+        img_store = img_mod.ImageStore(tmp_path / "img_data", code_root=tmp_path)
+        with pytest.raises(ValueError, match="未知来源"):
+            img_store.add(b"not-checked", "acme-notes", "acme:101", "p1", {})
+
+        # 3. Enable in Core -> whitelist and extra_image_source_ids agree.
+        monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")
+        assert extra_image_source_ids() == frozenset({"acme-notes"})
+        assert "acme-notes" in img_mod.allowed_sources(code_root=tmp_path)
         assert "acme-notes" not in img_mod.SOURCES
 
-        # Seed a minimal image row owned by `acme-notes` and verify OpenWikiStore.read_image gating.
+        # Seed an image row owned by `acme-notes` and verify OpenWikiStore.read_image gating + attribution.
         data_root = tmp_path / "data_root"
         wiki_store = OpenWikiStore(data_root)
         img_id = wiki_store.register_image_asset(
@@ -573,8 +841,246 @@ class TestExtraPluginFederatedAndImages:
         assert code_on == 200
         assert res_on["ok"] is True
         assert res_on["document"]["source"] == "acme-notes"
+        assert res_on["_sources"][0]["route"] == "acme-notes"
 
+        # 4. Disable plugin -> 403 capability_disabled.
         monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "0")
         code_off, res_off = wiki_store.read_image(img_id, active_caps=frozenset())
         assert code_off == 403
         assert res_off["status"] == "capability_disabled"
+
+        # 5. Remove/uninstall plugin completely -> MUST still return 403 capability_disabled!
+        monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")
+        shutil.rmtree(extra_root / "acme-notes")
+        code_removed, res_removed = wiki_store.read_image(img_id, active_caps=frozenset())
+        assert code_removed == 403
+        assert res_removed["status"] == "capability_disabled"
+
+
+class TestResearchHostStartupBindingHTTP:
+    def test_http_mount_health_probe_search_and_read(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _reset_env(monkeypatch)
+        extra_root = tmp_path / "extra_plugins"
+        _write_acme_plugin(extra_root, with_connector_py=True)
+        monkeypatch.setenv("APP_ENV", "core")
+        monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
+        monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")
+
+        # Boot ResearchHostRuntime with NO extra_modules and NO manual connector registration.
+        cfg = ResearchHostConfig(
+            data_root=tmp_path / "rh_data",
+            mcp_token="test-mcp-token",
+            admin_token="test-admin-token",
+            profile=DeploymentProfile.CORE,
+        )
+        rt = ResearchHostRuntime(cfg)
+        assert "acme-notes" in rt.loaded_extra_plugin_connectors
+        app = create_app(runtime=rt)
+        headers = {"Authorization": "Bearer test-mcp-token"}
+
+        async def _exercise() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:8951",
+            ) as client:
+                # 1. /healthz reports acme-notes connector enabled.
+                h_resp = await client.get("/healthz")
+                assert h_resp.status_code == 200
+                h_body = h_resp.json()
+                assert h_body["connectors"]["acme-notes"] is True
+
+                # 2. Dedicated route /mcp/acme-notes: tools/list, list (probe), search, read.
+                tl_resp = await client.post(
+                    "/mcp/acme-notes",
+                    headers=headers,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                )
+                assert tl_resp.status_code == 200
+                tool_names = [t["name"] for t in tl_resp.json()["result"]["tools"]]
+                assert set(tool_names) == {"list", "search", "read"}
+
+                search_resp = await client.post(
+                    "/mcp/acme-notes",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "search", "arguments": {"query": "compute"}},
+                    },
+                )
+                assert search_resp.status_code == 200
+                search_payload = json.loads(search_resp.json()["result"]["content"][0]["text"])
+                assert search_payload["ok"] is True
+                assert search_payload["results"][0]["document_id"] == "acme:101"
+
+                read_resp = await client.post(
+                    "/mcp/acme-notes",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "read", "arguments": {"document": "acme:101"}},
+                    },
+                )
+                assert read_resp.status_code == 200
+                read_payload = json.loads(read_resp.json()["result"]["content"][0]["text"])
+                assert read_payload["ok"] is True
+                assert "Full note body" in read_payload["body"]
+
+                # 3. Federated route /mcp/federated: default fanout search, explicit sources, prefix read.
+                fed_search = await client.post(
+                    "/mcp/federated",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "search", "arguments": {"query": "compute"}},
+                    },
+                )
+                assert fed_search.status_code == 200
+                fed_payload = json.loads(fed_search.json()["result"]["content"][0]["text"])
+                assert fed_payload["ok"] is True
+                assert any(r["document_id"] == "acme:101" for r in fed_payload["results"])
+                assert fed_payload["source_status"]["acme-notes"]["ok"] is True
+
+                fed_explicit = await client.post(
+                    "/mcp/federated",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search",
+                            "arguments": {"query": "compute", "params": {"sources": ["acme-notes"]}},
+                        },
+                    },
+                )
+                assert fed_explicit.status_code == 200
+                exp_payload = json.loads(fed_explicit.json()["result"]["content"][0]["text"])
+                assert exp_payload["ok"] is True
+                assert exp_payload["result_count"] == 1
+
+                fed_read = await client.post(
+                    "/mcp/federated",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {"name": "read", "arguments": {"document": "acme:101"}},
+                    },
+                )
+                assert fed_read.status_code == 200
+                fed_read_payload = json.loads(fed_read.json()["result"]["content"][0]["text"])
+                assert fed_read_payload["ok"] is True
+                assert "Full note body" in fed_read_payload["body"]
+
+                # 4. Data-map health check over real HTTP ASGI transport extracts publish_date.
+                async def _http_rh_caller(
+                    conn_id: str,
+                    op_name: str,
+                    args: dict[str, Any],
+                    *,
+                    timeout_s: float = 10.0,
+                ) -> dict[str, Any]:
+                    _ = timeout_s
+                    r = await client.post(
+                        f"/mcp/{conn_id}",
+                        headers=headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": f"health:{conn_id}",
+                            "method": "tools/call",
+                            "params": {"name": op_name, "arguments": dict(args)},
+                        },
+                    )
+                    r.raise_for_status()
+                    return json.loads(r.json()["result"]["content"][0]["text"])
+
+                async def _ok_probe(*, timeout_s: float = 10.0) -> dict[str, Any]:
+                    _ = timeout_s
+                    return {"latest_date": "2026-11-30"}
+
+                summary = await data_map_health.run_all_health_checks(
+                    research_host_caller=_http_rh_caller,
+                    web_search_prober=_ok_probe,
+                    x_search_prober=_ok_probe,
+                    market_quote_prober=_ok_probe,
+                    sec_filings_prober=_ok_probe,
+                    persist=False,
+                )
+                by_id = {row["source_id"]: row for row in summary["results"]}
+                assert by_id["acme-notes"]["status"] == "available"
+                assert by_id["acme-notes"]["latest_date"] == "2026-11-30"
+
+        asyncio.run(_exercise())
+
+    def test_missing_connector_entrypoint_treated_as_disabled_over_http(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _reset_env(monkeypatch)
+        extra_root = tmp_path / "extra_plugins"
+        # Plugin declares research_connector but ships NO connector.py.
+        _write_acme_plugin(extra_root, with_connector_py=False)
+        monkeypatch.setenv("APP_ENV", "core")
+        monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
+        monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")
+
+        assert is_research_host_connector_enabled_by_cutover("acme-notes") is False
+        assert extra_data_map_specs() == ()
+
+        cfg = ResearchHostConfig(
+            data_root=tmp_path / "rh_data_missing",
+            mcp_token="test-mcp-token",
+            admin_token="test-admin-token",
+            profile=DeploymentProfile.CORE,
+        )
+        rt = ResearchHostRuntime(cfg)
+        assert rt.loaded_extra_plugin_connectors == []
+        assert "acme-notes" not in rt.registry.connectors
+        app = create_app(runtime=rt)
+        headers = {"Authorization": "Bearer test-mcp-token"}
+
+        async def _exercise() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:8951",
+            ) as client:
+                # Dedicated route returns 403.
+                resp = await client.post(
+                    "/mcp/acme-notes",
+                    headers=headers,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                )
+                assert resp.status_code == 403
+
+                # Federated explicit source returns capability_disabled (NOT ok=True empty).
+                fed_resp = await client.post(
+                    "/mcp/federated",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search",
+                            "arguments": {"query": "compute", "params": {"sources": ["acme-notes"]}},
+                        },
+                    },
+                )
+                assert fed_resp.status_code == 403
+                payload = json.loads(fed_resp.json()["result"]["content"][0]["text"])
+                assert payload["ok"] is False
+                assert payload["status"] == "capability_disabled"
+
+        asyncio.run(_exercise())

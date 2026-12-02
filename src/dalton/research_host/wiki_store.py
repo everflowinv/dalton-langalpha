@@ -795,6 +795,8 @@ class OpenWikiStore:
         *,
         active_caps: frozenset[CapabilityId] | None = None,
         allowed_sources: set[str] | None = None,
+        profile: Any = None,
+        environ: Any = None,
     ) -> tuple[int, dict[str, Any]]:
         """Read `image:<id>` after verifying the owning source's capability is enabled."""
         m = _IMAGE_DOC_ID_RE.fullmatch(str(document or "").strip())
@@ -820,15 +822,18 @@ class OpenWikiStore:
             return 404, {"ok": False, "status": "not_found", "error": f"Image {document} not found"}
 
         owner_source = str(row["source"] or "").strip()
-        if allowed_sources is not None and owner_source not in allowed_sources:
-            return 403, {
-                "ok": False,
-                "status": "capability_disabled",
-                "error_code": "capability_disabled",
-                "error": f"Image {document} belongs to source '{owner_source}', which is not enabled or not allowed.",
-            }
+        owner_source_norm = owner_source.lower()
+        if allowed_sources is not None:
+            normalized_allowed = {str(s).strip().lower() for s in allowed_sources}
+            if owner_source_norm not in normalized_allowed:
+                return 403, {
+                    "ok": False,
+                    "status": "capability_disabled",
+                    "error_code": "capability_disabled",
+                    "error": f"Image {document} belongs to source '{owner_source}', which is not enabled or not allowed.",
+                }
         if active_caps is not None:
-            req_cap = _IMAGE_SOURCE_CAPABILITY.get(owner_source)
+            req_cap = _IMAGE_SOURCE_CAPABILITY.get(owner_source_norm)
             if req_cap is not None and req_cap not in active_caps:
                 return 403, {
                     "ok": False,
@@ -837,15 +842,17 @@ class OpenWikiStore:
                     "error": f"Capability '{req_cap.value}' is disabled for image {document}.",
                 }
             if req_cap is None:
-                from src.dalton.plugin_loader import find_extra_plugin_by_route_id, is_extra_plugin_enabled
+                from src.dalton.capabilities import extra_image_source_ids
 
-                extra_spec = find_extra_plugin_by_route_id(owner_source)
-                if extra_spec is not None and not is_extra_plugin_enabled(extra_spec):
+                if owner_source_norm not in extra_image_source_ids(
+                    profile=profile,
+                    environ=environ,
+                ):
                     return 403, {
                         "ok": False,
                         "status": "capability_disabled",
                         "error_code": "capability_disabled",
-                        "error": f"Plugin for source '{owner_source}' is disabled for image {document}.",
+                        "error": f"Plugin for source '{owner_source}' is disabled or unavailable for image {document}.",
                     }
 
         assets_root = (self.images_dir / "assets").resolve()
@@ -891,8 +898,12 @@ class OpenWikiStore:
             "private": True,
             "note": "请查看返回的原图／预览再引用具体数字；embedding 不提供 OCR 或数值保证。",
         }
+        src_entry = _make_wiki_source(doc)
+        if owner_source_norm not in _IMAGE_SOURCE_CAPABILITY:
+            src_entry["route"] = owner_source_norm or owner_source
+            src_entry["provider"] = f"dalton_research_all:{owner_source_norm or owner_source}"
         return 200, {
-            "_sources": [_make_wiki_source(doc)],
+            "_sources": [src_entry],
             "ok": True,
             "status": "ok",
             "document": doc,

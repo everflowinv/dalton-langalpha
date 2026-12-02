@@ -230,7 +230,7 @@ def _format_all_route_copy(
     enabled, and narrows the wording to enabled sub-sources when only a subset
     of capabilities is active.
     """
-    from src.dalton.plugin_loader import extra_data_map_specs
+    from src.dalton.capabilities import extra_data_map_specs
 
     extra_all_dms = [
         spec.data_map
@@ -318,7 +318,7 @@ def merge_catalog_routes(
     """
     active_caps = effective_capabilities() if capabilities is None else capabilities
     from src.dalton.capabilities import is_batch4_connectors_enabled
-    from src.dalton.plugin_loader import extra_data_map_specs
+    from src.dalton.capabilities import extra_data_map_specs
 
     bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
     b4_active = is_batch4_connectors_enabled()

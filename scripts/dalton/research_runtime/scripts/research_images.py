@@ -38,48 +38,27 @@ MAX_BYTES=20*1024*1024
 
 
 def _extra_image_sources(code_root=None):
-    raw_extra=os.environ.get('DALTON_EXTRA_PLUGINS_DIR','').strip()
-    roots=[]
-    if raw_extra:
-        for part in raw_extra.split(os.pathsep):
-            cleaned=part.strip()
-            if cleaned:
-                roots.append(Path(cleaned).expanduser())
-    else:
-        default_dir=(Path(code_root) if code_root is not None else CODE_ROOT)/'extra_plugins'
-        if default_dir.is_dir():
-            roots.append(default_dir)
-    out=[]
-    seen=set(SOURCES)
-    for root in roots:
-        if not root.is_dir():continue
-        try:entries=sorted(root.iterdir())
-        except OSError:continue
-        for sub in entries:
-            if not sub.is_dir() or sub.name.startswith(('.','_')):continue
-            manifest_path=sub/'plugin.json'
-            if not manifest_path.is_file():continue
-            try:manifest=json.loads(manifest_path.read_text(encoding='utf-8'))
-            except Exception:continue
-            if not isinstance(manifest,dict):continue
-            ext=manifest.get('extensions')
-            if not isinstance(ext,dict):continue
-            dalton_ext=ext.get('ai.dalton')
-            if not isinstance(dalton_ext,dict):continue
-            rc=dalton_ext.get('research_connector')
-            rc_dict=rc if isinstance(rc,dict) else {}
-            if not bool(rc_dict.get('image_source',dalton_ext.get('image_source',False))):continue
-            dm=dalton_ext.get('data_map')
-            dm_dict=dm if isinstance(dm,dict) else {}
-            sid=str(rc_dict.get('route_id') or dm_dict.get('id') or '').strip()
-            if sid and sid not in seen:
-                seen.add(sid);out.append(sid)
-    return tuple(out)
+    _ = code_root
+    if not os.environ.get('DALTON_EXTRA_PLUGINS_DIR', '').strip():
+        return ()
+    try:
+        from src.dalton.capabilities import extra_image_source_ids
+    except ImportError:
+        repo_root = Path(__file__).resolve().parents[4]
+        if not (repo_root / 'src' / 'dalton' / 'capabilities.py').is_file():
+            return ()
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        try:
+            from src.dalton.capabilities import extra_image_source_ids
+        except ImportError:
+            return ()
+    return tuple(sorted(s for s in extra_image_source_ids() if s not in SOURCES))
 
 
 def allowed_sources(code_root=None):
-    extra=_extra_image_sources(code_root)
-    return SOURCES+extra if extra else SOURCES
+    extra = _extra_image_sources(code_root)
+    return SOURCES + extra if extra else SOURCES
 
 
 def now():return datetime.now(timezone.utc).isoformat()
@@ -178,6 +157,7 @@ class ImageStore:
         return {'sha':digest,'preview':out.getvalue(),'width':w,'height':h}
 
     def add(self,data,source,doc_key,locator,metadata):
+        source=str(source or '').strip().lower()
         if source not in allowed_sources(self.code_root):raise ValueError('未知来源')
         saved=self.save(data)
         if 'skipped' in saved:return saved

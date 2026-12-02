@@ -172,7 +172,7 @@ def evaluate_capability_expr(
                     # Static fallback when MCP tool discovery is unavailable:
                     # `dalton_research_all` is available when commercial research libraries are active
                     # (and absent in wiki-only standalone Core).
-                    from src.dalton.plugin_loader import extra_internal_library_servers
+                    from src.dalton.capabilities import extra_internal_library_servers
 
                     present = any(
                         c in active_caps
@@ -1049,7 +1049,7 @@ def assemble_text(
             base_caps,
             discovered_servers,
         )
-        from src.dalton.plugin_loader import extra_internal_library_servers
+        from src.dalton.capabilities import extra_internal_library_servers
 
         has_any_research_cap = any(
             cap in base_caps for cap in _DEDICATED_RESEARCH_SERVER_CAPS.values()
@@ -1151,7 +1151,7 @@ def decide_topic_research_internal_memory(
     discovery_status: str = "ok",
 ) -> dict[str, Any]:
     """Decide whether `topic-research` runs internal-memory retrieval from server-discovered tools."""
-    from src.dalton.plugin_loader import extra_internal_library_servers
+    from src.dalton.capabilities import extra_internal_library_servers
 
     active_direct_servers = [
         srv for srv, cap in _DEDICATED_RESEARCH_SERVER_CAPS.items() if cap in active_caps

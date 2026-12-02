@@ -114,7 +114,7 @@ def expand_declared_sources(
         if not server:
             return []
         if server not in _ALLOWED_SERVERS:
-            from src.dalton.plugin_loader import extra_trusted_provenance_servers
+            from src.dalton.capabilities import extra_trusted_provenance_servers
 
             if server not in extra_trusted_provenance_servers():
                 return []
