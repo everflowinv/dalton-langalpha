@@ -858,14 +858,39 @@ async def resolve_model_client(
     # Platform fallback — only for SYSTEM-catalog models. Reached when OAuth and
     # BYOK both miss.
     if allow_platform_fallback and source == ModelSource.SYSTEM:
-        from src.llms.llm import MissingProviderKeyError, create_llm
+        from src.llms.llm import LLM as LLMFactory, MissingProviderKeyError, create_llm
+        # DALTON-HOOK(deployment-credentials): share deployment base URL resolution
+        # with credential probes so proxy-only keys never hit the manifest's official host.
+        from src.dalton.deployment_credentials.snapshot import (
+            resolve_deployment_llm_base_url,
+        )
+        from src.dalton.llm.egress_policy import is_core_llm_egress_enforced
+
+        provider_slug = str(entry.get("provider") or "")
+        manifest_base_url = (
+            LLMFactory.get_model_config().get_provider_info(provider_slug).get("base_url")
+            if provider_slug
+            else None
+        )
+        deployment_base_url = resolve_deployment_llm_base_url(
+            provider_slug,
+            manifest_base_url=manifest_base_url,
+        )
+        has_deployment_override = deployment_base_url != manifest_base_url
+        base_url_kwargs = {"base_url": deployment_base_url} if has_deployment_override else {}
+        egress_base_url = (
+            deployment_base_url
+            if has_deployment_override and is_core_llm_egress_enforced()
+            else None
+        )
 
         try:
             client = create_llm(
                 model_name, reasoning_effort=reasoning_effort, cache_key=cache_key,
                 **_tier_kwargs(service_tier, entry.get("provider")),
+                **base_url_kwargs,
                 # DALTON-HOOK(standalone-core): enforce no-redirect pinned transport on all model requests in core local auth
-                **await _egress_kwargs(model_name, None),
+                **await _egress_kwargs(model_name, egress_base_url),
             )
         except MissingProviderKeyError as exc:
             # Built eagerly only because an effort was asked for. Without a

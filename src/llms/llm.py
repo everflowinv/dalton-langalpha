@@ -845,6 +845,23 @@ class LLM:
         # Apply base_url override (sentinel distinguishes "not set" from "set to None")
         if base_url_override is not _UNSET:
             self.base_url = base_url_override
+        elif (
+            self.api_key_override is None
+            and not spec.own_provider
+            and self.provider_info.get("access_type") != "oauth"
+            and self.provider_info.get("catalog_defined") is not True
+        ):
+            # DALTON-HOOK(deployment-credentials): share deployment base URL resolution
+            # with clients.py and credential probes so direct create_llm() calls also
+            # honor OPENAI_BASE_URL/OPENAI_API_BASE and ANTHROPIC_BASE_URL/ANTHROPIC_API_URL.
+            from src.dalton.deployment_credentials.snapshot import (
+                resolve_deployment_llm_base_url,
+            )
+
+            self.base_url = resolve_deployment_llm_base_url(
+                self.provider,
+                manifest_base_url=self.base_url,
+            )
 
         # A provider the manifest no longer lists (a custom model saved on a
         # removed provider) has no endpoint of its own. Built anyway, the client

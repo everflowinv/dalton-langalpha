@@ -27,18 +27,16 @@ from src.dalton.deployment_credentials.auth import AdminSessionUserId
 from src.dalton.deployment_credentials.catalog import (
     MAX_FIRECRAWL_WEB_POOL_SIZE,
     PLUGIN_MARKETPLACE_URL_KEY,
-    SEC_USER_AGENT_KEY,
     DaltonDeploymentFieldSpec,
     get_field_specs,
-    group_keys,
 )
 from src.dalton.deployment_credentials.probes import ProbeTarget, run_credential_probe
 from src.dalton.deployment_credentials.redirect_uri import google_redirect_uri_eligible
 from src.dalton.deployment_credentials.snapshot import (
     CredentialSource,
-    _evaluate_sec_identity_from_env,
     get_applied_revision,
     locked_env_key_for_group,
+    resolve_credential_group_state,
     resolve_firecrawl_key_pool,
 )
 from src.dalton.deployment_credentials.store import (
@@ -287,36 +285,32 @@ def _resolve_field_view(
 
     source: CredentialSource
     locked_key = None
+    effective_val: str | None = None
     if spec.credential_group:
-        locked_key = locked_env_key_for_group(spec.credential_group, at_start)
-        members = group_keys(spec.credential_group)
-        if locked_key is not None:
-            source = "env"
-        elif any(k in saved_rows for k in members):
-            source = "saved"
-        else:
-            source = "unset"
+        group_state = resolve_credential_group_state(
+            spec.credential_group,
+            at_start=at_start,
+            saved_rows=saved_rows,
+            revision=revision,
+            honor_batch_gate=False,
+        )
+        source = group_state.source
+        locked_key = group_state.locked_env_key
+        if source in ("env", "saved"):
+            effective_val = group_state.raw_values.get(spec.name)
     else:
         if setup_env.set_outside_app(spec.name):
             source = "env"
             locked_key = spec.name
+            raw = at_start.get(spec.name)
+            effective_val = raw.strip() if isinstance(raw, str) and raw.strip() else None
         elif spec.name in saved_rows:
             source = "saved"
+            effective_val = saved_rows.get(spec.name)
         else:
             source = "unset"
 
     readonly = source == "env"
-
-    effective_val: str | None = None
-    if source == "env":
-        if spec.name == SEC_USER_AGENT_KEY:
-            _ready, sec_vals = _evaluate_sec_identity_from_env(at_start)
-            effective_val = sec_vals.get(SEC_USER_AGENT_KEY)
-        else:
-            raw = at_start.get(spec.name)
-            effective_val = raw.strip() if isinstance(raw, str) and raw.strip() else None
-    elif source == "saved":
-        effective_val = saved_rows.get(spec.name)
 
     value_error: str | None = None
     if spec.name == PLUGIN_MARKETPLACE_URL_KEY and effective_val:

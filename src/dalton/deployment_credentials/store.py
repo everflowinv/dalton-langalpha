@@ -1432,18 +1432,28 @@ async def write_settings(
                             raise DeploymentSettingValidationError(egress_errors)
 
                 # Batch 4 embedding cross-field validation (§2.3): validate merged config
-                # (including Gemini task_type compatibility) without echoing raw values.
+                # (including Gemini task_type compatibility, Gemini + custom base URL refusal,
+                # and locked vector-index metadata/dimension checks) without echoing raw values.
                 if "embedding" in touched_groups:
                     from src.dalton.embeddings.config import (
                         EmbeddingConfigError,
                         resolve_embedding_config,
                         validate_embedding_task_type,
                     )
+                    from src.dalton.embeddings.metadata import (
+                        EmbeddingDimensionMismatchError,
+                        EmbeddingMetadataMismatchError,
+                        get_embedding_metadata,
+                        is_metadata_db_unavailable_error,
+                        validate_embedding_metadata_match,
+                    )
 
                     at_start = setup_env._snapshot()
                     merged_env = _build_merged_env_for_validation(merged_rows, at_start)
                     try:
-                        resolve_embedding_config(profile=active_profile, environ=merged_env)
+                        eff_emb_cfg = resolve_embedding_config(
+                            profile=active_profile, environ=merged_env
+                        )
                     except EmbeddingConfigError:
                         emb_errors: list[dict[str, str]] = []
                         eff_prov = (
@@ -1475,6 +1485,80 @@ async def write_settings(
                                 }
                             )
                         raise DeploymentSettingValidationError(emb_errors)
+
+                    explicit_emb_base = str(
+                        merged_env.get(DALTON_EMBEDDING_BASE_URL_KEY) or ""
+                    ).strip()
+                    if eff_emb_cfg.provider == "gemini" and explicit_emb_base:
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_EMBEDDING_BASE_URL_KEY,
+                                    "reason": "gemini_custom_embedding_base_url_unsupported",
+                                    "message": (
+                                        "Custom DALTON_EMBEDDING_BASE_URL is not supported with "
+                                        "the Gemini embedding provider; switch "
+                                        "DALTON_EMBEDDING_PROVIDER to 'openai' for "
+                                        "OpenAI-compatible endpoints."
+                                    ),
+                                }
+                            ]
+                        )
+
+                    locked_meta = None
+                    try:
+                        async with conn.transaction():
+                            locked_meta = await get_embedding_metadata(conn=conn)
+                    except Exception as exc:
+                        if not is_metadata_db_unavailable_error(exc):
+                            raise
+
+                    if locked_meta is not None:
+                        try:
+                            validate_embedding_metadata_match(eff_emb_cfg, locked_meta)
+                        except EmbeddingDimensionMismatchError:
+                            raise DeploymentSettingValidationError(
+                                [
+                                    {
+                                        "setting_name": DALTON_EMBEDDING_DIMENSIONS_KEY,
+                                        "reason": "embedding_dimension_mismatch",
+                                        "message": (
+                                            f"Configured embedding dimensions "
+                                            f"({eff_emb_cfg.dimensions}) do not match the "
+                                            f"locked vector index ({locked_meta.dimensions}); "
+                                            f"keep {locked_meta.dimensions} or reindex before "
+                                            "changing dimensions."
+                                        ),
+                                    }
+                                ]
+                            )
+                        except EmbeddingMetadataMismatchError:
+                            mismatch_setting = DALTON_EMBEDDING_PROVIDER_KEY
+                            if eff_emb_cfg.provider != locked_meta.provider:
+                                mismatch_setting = DALTON_EMBEDDING_PROVIDER_KEY
+                            elif eff_emb_cfg.model_label != locked_meta.model_label:
+                                mismatch_setting = DALTON_EMBEDDING_MODEL_KEY
+                            elif eff_emb_cfg.api_model_name != locked_meta.api_model_name:
+                                mismatch_setting = DALTON_EMBEDDING_API_MODEL_KEY
+                            elif eff_emb_cfg.task_type_doc != locked_meta.task_type_doc:
+                                mismatch_setting = DALTON_EMBEDDING_TASK_TYPE_DOC_KEY
+                            elif eff_emb_cfg.task_type_query != locked_meta.task_type_query:
+                                mismatch_setting = DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY
+                            raise DeploymentSettingValidationError(
+                                [
+                                    {
+                                        "setting_name": mismatch_setting,
+                                        "reason": "embedding_metadata_mismatch",
+                                        "message": (
+                                            "Embedding configuration conflicts with the locked "
+                                            f"vector index (provider={locked_meta.provider}, "
+                                            f"model={locked_meta.model_label}, "
+                                            f"dimensions={locked_meta.dimensions}); "
+                                            "align with the locked index or reindex first."
+                                        ),
+                                    }
+                                ]
+                            )
 
                 # Batch 4 Whisper ASR cross-field isolation rules (§2.3, §5.4.1, §7 #4):
                 # 1. allow_no_auth=true requires an explicit DALTON_WHISPER_API_BASE_URL.
