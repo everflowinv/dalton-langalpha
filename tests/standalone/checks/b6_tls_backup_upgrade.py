@@ -3636,9 +3636,16 @@ def _teardown_compose_project(
     assert project_name.startswith(STORAGE_SCENARIO_PREFIX), (
         f"Refusing to tear down project without prefix {STORAGE_SCENARIO_PREFIX!r}: {project_name!r}"
     )
+    # The upgrade scenario can replace its work dir; fall back to tearing the
+    # project down by name, which needs no compose files.
+    cmd = (
+        [*compose_cmd, "down", "-v", "--remove-orphans"]
+        if cwd.is_dir()
+        else ["docker", "compose", "-p", project_name, "down", "-v", "--remove-orphans"]
+    )
     subprocess.run(
-        [*compose_cmd, "down", "-v", "--remove-orphans"],
-        cwd=str(cwd),
+        cmd,
+        cwd=str(cwd) if cwd.is_dir() else str(Path.home()),
         env=env,
         capture_output=True,
         check=False,
