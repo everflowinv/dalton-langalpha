@@ -1454,9 +1454,9 @@ settings:
 
   - key: deployment_settings.DEEPSEEK_API_KEY
     stored_in: deployment_settings（name = 'DEEPSEEK_API_KEY'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 网络搜索密钥
-    cos: excluded:部署级第三方 API 密钥，由管理员在服务器设置页配置
-    profiles: [core]
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ DeepSeek 官方模型推理密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: deployment_settings.FIRECRAWL_API_KEY
     stored_in: deployment_settings（name = 'FIRECRAWL_API_KEY' 及动态池 'FIRECRAWL_API_KEY_2..16'，pgcrypto 加密）
@@ -1787,6 +1787,216 @@ settings:
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 微信对话进度反馈子开关
     cos: excluded:admin_session_only
     profiles: [everflow]
+
+  - key: deployment_settings.ANTHROPIC_API_KEY
+    stored_in: deployment_settings（name = 'ANTHROPIC_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Anthropic（Claude）官方 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.OPENAI_API_KEY
+    stored_in: deployment_settings（name = 'OPENAI_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ OpenAI 官方 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.GEMINI_API_KEY
+    stored_in: deployment_settings（name = 'GEMINI_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Google Gemini API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.XAI_API_KEY
+    stored_in: deployment_settings（name = 'XAI_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ xAI（Grok）官方 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.ZAI_API_KEY
+    stored_in: deployment_settings（name = 'ZAI_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 智谱 Z.ai 海外标准 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.ZAI_CODING_API_KEY
+    stored_in: deployment_settings（name = 'ZAI_CODING_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 智谱海外 Coding 套餐密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.ZAI_CN_API_KEY
+    stored_in: deployment_settings（name = 'ZAI_CN_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 智谱国内版（bigmodel.cn）API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.ZAI_CN_CODING_API_KEY
+    stored_in: deployment_settings（name = 'ZAI_CN_CODING_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 智谱国内版 Coding 套餐密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.MINIMAX_API_KEY
+    stored_in: deployment_settings（name = 'MINIMAX_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ MiniMax 标准推理 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.MINIMAX_CODING_API_KEY
+    stored_in: deployment_settings（name = 'MINIMAX_CODING_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ MiniMax 海外 Coding 套餐密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.MINIMAX_CN_CODING_API_KEY
+    stored_in: deployment_settings（name = 'MINIMAX_CN_CODING_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ MiniMax 国内 Coding 套餐密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.MOONSHOT_API_KEY
+    stored_in: deployment_settings（name = 'MOONSHOT_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 月之暗面（Kimi）标准 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.MOONSHOT_CODING_API_KEY
+    stored_in: deployment_settings（name = 'MOONSHOT_CODING_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Kimi 海外 Coding 套餐密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.MOONSHOT_CN_CODING_API_KEY
+    stored_in: deployment_settings（name = 'MOONSHOT_CN_CODING_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Kimi 国内 Coding 套餐密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DASHSCOPE_API_KEY
+    stored_in: deployment_settings（name = 'DASHSCOPE_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 阿里云百炼（Qwen 国内站）API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DASHSCOPE_API_KEY_INT
+    stored_in: deployment_settings（name = 'DASHSCOPE_API_KEY_INT'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 阿里云百炼（国际站）API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.VOLCENGINE_API_KEY
+    stored_in: deployment_settings（name = 'VOLCENGINE_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 火山方舟（豆包大模型）API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.OPENROUTER_API_KEY
+    stored_in: deployment_settings（name = 'OPENROUTER_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ OpenRouter 聚合路由 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.OPENCODE_API_KEY
+    stored_in: deployment_settings（name = 'OPENCODE_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ OpenCode Go 推理服务 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.GROQ_API_KEY
+    stored_in: deployment_settings（name = 'GROQ_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Groq 高速推理云 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.CEREBRAS_API_KEY
+    stored_in: deployment_settings（name = 'CEREBRAS_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Cerebras 高速推理云 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_CAP_CONVERSATION_ARCHIVE
+    stored_in: deployment_settings（name = 'DALTON_CAP_CONVERSATION_ARCHIVE'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 历史对话语义归档与检索能力开关
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_EMBEDDING_PROVIDER
+    stored_in: deployment_settings（name = 'DALTON_EMBEDDING_PROVIDER'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 向量嵌入服务提供商
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_EMBEDDING_MODEL
+    stored_in: deployment_settings（name = 'DALTON_EMBEDDING_MODEL'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 向量嵌入模型逻辑名称
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_EMBEDDING_API_MODEL
+    stored_in: deployment_settings（name = 'DALTON_EMBEDDING_API_MODEL'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 向量嵌入上游 API 模型覆盖名
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_EMBEDDING_DIMENSIONS
+    stored_in: deployment_settings（name = 'DALTON_EMBEDDING_DIMENSIONS'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 向量维度大小（1–4000）
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_EMBEDDING_API_KEY
+    stored_in: deployment_settings（name = 'DALTON_EMBEDDING_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 向量嵌入服务专用 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_EMBEDDING_TASK_TYPE_DOC
+    stored_in: deployment_settings（name = 'DALTON_EMBEDDING_TASK_TYPE_DOC'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 文档入库向量 task_type 参数
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_EMBEDDING_TASK_TYPE_QUERY
+    stored_in: deployment_settings（name = 'DALTON_EMBEDDING_TASK_TYPE_QUERY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 检索查询向量 task_type 参数
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_EMBED_MAX_CONCURRENCY
+    stored_in: deployment_settings（name = 'DALTON_EMBED_MAX_CONCURRENCY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 向量嵌入单进程最大并发数（1–16）
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_CAP_TRANSCRIPTION
+    stored_in: deployment_settings（name = 'DALTON_CAP_TRANSCRIPTION'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 音视频会议录音转写能力总开关
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_WHISPER_API_KEY
+    stored_in: deployment_settings（name = 'DALTON_WHISPER_API_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Whisper 语音识别专用 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_WHISPER_MODEL
+    stored_in: deployment_settings（name = 'DALTON_WHISPER_MODEL'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Whisper 转写模型名称
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_WHISPER_RESPONSE_FORMAT
+    stored_in: deployment_settings（name = 'DALTON_WHISPER_RESPONSE_FORMAT'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Whisper 接口返回格式
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_WHISPER_ALLOW_NO_AUTH
+    stored_in: deployment_settings（name = 'DALTON_WHISPER_ALLOW_NO_AUTH'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 允许授信自建免鉴权 Whisper 端点
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: integration.preferences
     stored_in: dalton_user_integrations（primary_calendar_id / tracker_calendar_id / allow_create_draft / allow_send_mail）

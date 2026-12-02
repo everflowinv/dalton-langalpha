@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -1430,10 +1431,100 @@ def get_dalton_transcription_ticket_hmac_key() -> bytes | None:
     ).digest()
 
 
-SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
+_LLM_SECRET_ACCESS_TYPES: frozenset[str] = frozenset({"api_key", "coding_plan"})
+_UPPER_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def _is_valid_llm_env_key(raw: Any) -> bool:
+    return isinstance(raw, str) and bool(_UPPER_ENV_KEY_RE.fullmatch(raw))
+
+
+def _read_static_manifest_llm_env_keys() -> tuple[str, ...]:
+    """Read all eligible LLM API key env names once from read-only manifests.
+
+    Scans ``src/llms/manifest/providers.json`` and ``src/dalton/llm/native_overlay.json``
+    without importing heavy LLM SDKs or querying PostgreSQL.
+    """
+    repo_src = Path(__file__).resolve().parents[1]
+    providers_path = repo_src / "llms" / "manifest" / "providers.json"
+    overlay_path = repo_src / "dalton" / "llm" / "native_overlay.json"
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(env_key: Any) -> None:
+        if _is_valid_llm_env_key(env_key) and env_key not in seen:
+            seen.add(env_key)
+            ordered.append(env_key)
+
+    def _scan_provider_config(provider_config: Any) -> None:
+        if not isinstance(provider_config, Mapping):
+            return
+        for _group_key, cfg in provider_config.items():
+            if not isinstance(cfg, Mapping):
+                continue
+            base_at = cfg.get("access_type")
+            base_env = cfg.get("env_key")
+            base_plat = bool(cfg.get("platform"))
+            base_cat_def = bool(cfg.get("catalog_defined"))
+            if (
+                base_at in _LLM_SECRET_ACCESS_TYPES
+                and not base_plat
+                and not base_cat_def
+            ):
+                _add(base_env)
+            variants = cfg.get("variants")
+            if isinstance(variants, Mapping):
+                for _vkey, overrides in variants.items():
+                    if not isinstance(overrides, Mapping):
+                        continue
+                    if overrides.get("catalog_defined") or overrides.get("platform"):
+                        continue
+                    v_at = overrides.get("access_type", base_at)
+                    v_env = overrides.get("env_key", base_env)
+                    if v_at in _LLM_SECRET_ACCESS_TYPES:
+                        _add(v_env)
+
+    try:
+        manifest = json.loads(providers_path.read_text(encoding="utf-8"))
+        _scan_provider_config(manifest.get("provider_config"))
+    except Exception:
+        pass
+
+    try:
+        overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
+        providers_block = overlay.get("providers")
+        if isinstance(providers_block, Mapping):
+            _scan_provider_config(providers_block.get("provider_config"))
+            prov_variants = providers_block.get("provider_variants")
+            if isinstance(prov_variants, Mapping):
+                for _group_key, variants_map in prov_variants.items():
+                    if not isinstance(variants_map, Mapping):
+                        continue
+                    for _vkey, overrides in variants_map.items():
+                        if not isinstance(overrides, Mapping):
+                            continue
+                        if overrides.get("catalog_defined") or overrides.get("platform"):
+                            continue
+                        if overrides.get("access_type") in _LLM_SECRET_ACCESS_TYPES:
+                            _add(overrides.get("env_key"))
+    except Exception:
+        pass
+
+    return tuple(ordered)
+
+
+# Computed once at startup from read-only manifests; updated in memory on catalog refresh.
+STATIC_CATALOG_LLM_SECRET_ENV_NAMES: tuple[str, ...] = _read_static_manifest_llm_env_keys()
+_catalog_llm_secret_env_names: tuple[str, ...] = STATIC_CATALOG_LLM_SECRET_ENV_NAMES
+
+_BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
     {
         "INTERNAL_SERVICE_TOKEN",
         "DALTON_BRIDGE_ADMIN_TOKEN",
+        "DALTON_TRANSCRIPTION_TICKET_SECRET",
+        "DALTON_TRANSCRIPTION_TOKEN",
+        "DALTON_RESEARCH_ADMIN_TOKEN",
         "DALTON_GOOGLE_OAUTH_CLIENT_SECRET",
         "DALTON_FEISHU_APP_SECRET",
         "DALTON_FEISHU_ENCRYPT_KEY",
@@ -1447,6 +1538,9 @@ SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
         "DAYTONA_API_KEY",
         "E2B_API_KEY",
         "DALTON_DISCORD_BOT_TOKEN",
+        "GOOGLE_API_KEY",
+        "DALTON_EMBEDDING_API_KEY",
+        "DALTON_WHISPER_API_KEY",
         "AUTOMATION_WEBHOOK_SECRET",
         "PLUGIN_MARKETPLACE_TOKEN",
         "APNS_PRIVATE_KEY",
@@ -1457,6 +1551,63 @@ SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
         "BOOTSTRAP_SETUP_TOKEN",
     }
 )
+
+SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = (
+    _BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES | frozenset(_catalog_llm_secret_env_names)
+)
+
+
+def get_server_only_credential_env_names() -> frozenset[str]:
+    """Return the current full server-only secret env-name set shared by sandbox rejection and redaction."""
+    return SERVER_ONLY_CREDENTIAL_ENV_NAMES
+
+
+def get_catalog_llm_secret_env_names() -> tuple[str, ...]:
+    """Return the cached full LLM secret env-key tuple (zero DB or ``LLM.get_model_config`` I/O)."""
+    return _catalog_llm_secret_env_names
+
+
+def refresh_catalog_llm_secret_env_names(
+    flat_providers: Mapping[str, Any] | None,
+) -> tuple[str, ...]:
+    """Update the in-memory full secret set when the compiled model catalog refreshes.
+
+    Always preserves all keys from ``STATIC_CATALOG_LLM_SECRET_ENV_NAMES`` so hidden
+    or disabled providers remain covered by redaction and sandbox isolation.
+    """
+    global _catalog_llm_secret_env_names, SERVER_ONLY_CREDENTIAL_ENV_NAMES
+
+    ordered: list[str] = list(STATIC_CATALOG_LLM_SECRET_ENV_NAMES)
+    seen: set[str] = set(ordered)
+    if isinstance(flat_providers, Mapping):
+        for info in flat_providers.values():
+            if not isinstance(info, Mapping):
+                continue
+            if info.get("access_type") not in _LLM_SECRET_ACCESS_TYPES:
+                continue
+            if info.get("platform") or info.get("catalog_defined"):
+                continue
+            env_key = info.get("env_key")
+            if _is_valid_llm_env_key(env_key) and env_key not in seen:
+                seen.add(env_key)
+                ordered.append(str(env_key))
+
+    updated = tuple(ordered)
+    _catalog_llm_secret_env_names = updated
+    SERVER_ONLY_CREDENTIAL_ENV_NAMES = _BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES | frozenset(
+        updated
+    )
+    return updated
+
+
+def reset_catalog_llm_secret_env_names_for_test() -> None:
+    """Restore the cached LLM secret env-key set back to the startup static manifest snapshot."""
+    global _catalog_llm_secret_env_names, SERVER_ONLY_CREDENTIAL_ENV_NAMES
+    _catalog_llm_secret_env_names = STATIC_CATALOG_LLM_SECRET_ENV_NAMES
+    SERVER_ONLY_CREDENTIAL_ENV_NAMES = _BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES | frozenset(
+        STATIC_CATALOG_LLM_SECRET_ENV_NAMES
+    )
+
 
 SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN: int = 16
 
@@ -1475,15 +1626,27 @@ def is_server_only_credential_env_name(name: str) -> bool:
     return False
 
 
+_HOST_INFRA_SUBSTRING_MIN16_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "AUTOMATION_WEBHOOK_SECRET",
+        "SENTRY_DSN",
+        "LANGSMITH_API_KEY",
+        "BYOK_ENCRYPTION_KEY",
+        "JWT_SIGNING_SECRET",
+        "BOOTSTRAP_SETUP_TOKEN",
+    }
+)
+
+
 def managed_secret_token_values() -> tuple[str, ...]:
     """Non-empty values of the management tokens and server-only secrets that must never leak.
 
     Includes ``DALTON_BRIDGE_ADMIN_TOKEN``, ``INTERNAL_SERVICE_TOKEN``,
     ``DALTON_TRANSCRIPTION_TICKET_SECRET``, ``DALTON_TRANSCRIPTION_TOKEN``,
-    ``DALTON_RESEARCH_ADMIN_TOKEN``, active Batch 1 deployment credential secrets
-    meeting ``MIN_REDACT_SECRET_LEN`` (environment, saved snapshot, and Vault fallback
-    via ``active_deployment_secret_values``), and remaining configured values in
-    ``SERVER_ONLY_CREDENTIAL_ENV_NAMES`` meeting ``SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN``
+    ``DALTON_RESEARCH_ADMIN_TOKEN``, active deployment credential secrets
+    meeting ``MIN_REDACT_SECRET_LEN`` (environment, startup snapshot, and saved snapshot
+    via ``active_deployment_secret_values``), and remaining configured host-infrastructure
+    values in ``SERVER_ONLY_CREDENTIAL_ENV_NAMES`` meeting ``SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN``
     so short values stay out of substring filters.
     """
     values: list[str] = []
@@ -1502,8 +1665,13 @@ def managed_secret_token_values() -> tuple[str, ...]:
         from src.dalton.deployment_credentials.snapshot import active_deployment_secret_values
         from src.server.utils.secret_redactor import MIN_REDACT_SECRET_LEN
 
-        for _name, raw in active_deployment_secret_values():
-            if raw and len(raw) >= MIN_REDACT_SECRET_LEN and raw not in seen:
+        for name, raw in active_deployment_secret_values():
+            min_len = (
+                SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN
+                if name in _HOST_INFRA_SUBSTRING_MIN16_ENV_NAMES
+                else MIN_REDACT_SECRET_LEN
+            )
+            if raw and len(raw) >= min_len and raw not in seen:
                 seen.add(raw)
                 values.append(raw)
     except Exception:

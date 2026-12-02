@@ -44,20 +44,38 @@ from src.dalton.deployment_credentials.catalog import (
     DALTON_CAP_CHANNEL_GATEWAY_KEY,
     DALTON_CAP_CHANNEL_WEIXIN_KEY,
     DALTON_CAP_COLLEAGUE_SHARING_KEY,
+    DALTON_CAP_CONVERSATION_ARCHIVE_KEY,
+    DALTON_CAP_TRANSCRIPTION_KEY,
     DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
     DALTON_DISABLED_PROVIDERS_KEY,
     DALTON_DISCORD_APPLICATION_ID_KEY,
     DALTON_DISCORD_BOT_TOKEN_KEY,
+    DALTON_EMBED_MAX_CONCURRENCY_KEY,
+    DALTON_EMBEDDING_API_KEY,
+    DALTON_EMBEDDING_API_MODEL_KEY,
+    DALTON_EMBEDDING_BASE_URL_KEY,
+    DALTON_EMBEDDING_DIMENSIONS_KEY,
+    DALTON_EMBEDDING_MODEL_KEY,
+    DALTON_EMBEDDING_PROVIDER_KEY,
+    DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
+    DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
     DALTON_INVITE_EMAIL_DOMAIN_KEY,
     DALTON_TIMEZONE_KEY,
     DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY,
+    DALTON_WHISPER_ALLOW_NO_AUTH_KEY,
+    DALTON_WHISPER_API_BASE_URL_KEY,
+    DALTON_WHISPER_API_KEY,
+    DALTON_WHISPER_MODEL_KEY,
+    DALTON_WHISPER_RESPONSE_FORMAT_KEY,
     DAYTONA_API_KEY,
     E2B_API_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
     FEISHU_SEND_CARD_TIMEOUT_S_KEY,
     FIRECRAWL_API_KEY,
+    GEMINI_API_KEY,
     MAX_FIRECRAWL_WEB_POOL_SIZE,
+    OPENAI_API_KEY,
     PLUGIN_MARKETPLACE_TOKEN_KEY,
     PLUGIN_MARKETPLACE_URL_KEY,
     SANDBOX_PROVIDER_KEY,
@@ -68,7 +86,10 @@ from src.dalton.deployment_credentials.catalog import (
     firecrawl_slot_key,
     get_credential_group_spec,
     get_field_spec,
+    get_in_memory_model_config,
+    is_field_owner_enabled,
     is_firecrawl_pool_key,
+    is_owner_filter_active,
     parse_firecrawl_slot,
     writable_field_names,
 )
@@ -78,6 +99,7 @@ from src.dalton.deployment_credentials.snapshot import (
     get_applied_revision,
     locked_env_key_for_group,
     mark_applied_revision,
+    read_group_raw_values_from_env,
     resolve_firecrawl_key_pool,
     validate_discord_application_id_value,
     validate_discord_bot_token_value,
@@ -289,6 +311,62 @@ def validate_web_base_url(raw_url: str) -> tuple[str | None, str | None]:
     return stripped.rstrip("/"), None
 
 
+def validate_endpoint_base_url(raw_url: str) -> tuple[str | None, str | None]:
+    """Validate an LLM / embedding / Whisper custom base URL via ``egress_policy.canonicalize_endpoint``.
+
+    Rejects userinfo, query strings, fragments, control characters, traversal markers, and
+    non-http(s) schemes. Never echoes raw input in error reasons.
+    """
+    from src.dalton.llm.egress_policy import canonicalize_endpoint
+
+    stripped = raw_url.strip()
+    if not stripped:
+        return None, None
+    if len(stripped) > _MAX_VALUE_LENGTH:
+        return None, "value_too_long"
+    if any(ch.isspace() or ch == "\x00" for ch in stripped) or not stripped.isprintable():
+        return None, "non_printable"
+    try:
+        parts = urlsplit(stripped)
+    except ValueError:
+        return None, "invalid_base_url"
+    if parts.username is not None or parts.password is not None:
+        return None, "url_contains_userinfo"
+    if parts.query or parts.fragment or "?" in stripped or "#" in stripped:
+        return None, "invalid_base_url"
+    if canonicalize_endpoint(stripped) is None:
+        return None, "invalid_base_url"
+    return stripped.rstrip("/"), None
+
+
+def is_official_openai_whisper_base_url(url: str | None) -> bool:
+    """Return True only when ``url`` is empty (default) or targets official ``https://api.openai.com``."""
+    from src.dalton.llm.egress_policy import canonicalize_endpoint
+
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return True
+    parsed = canonicalize_endpoint(cleaned)
+    return parsed is not None and parsed[0] == "https" and parsed[1] == "api.openai.com"
+
+
+def canonical_endpoint_for_compare(
+    url: str | None,
+    *,
+    default_url: str | None = None,
+) -> str:
+    """Normalize an endpoint URL for before/after equality checks (shared by store & probes)."""
+    from src.dalton.llm.egress_policy import canonical_url_key
+
+    raw = str(url or "").strip() or str(default_url or "").strip()
+    if not raw:
+        return ""
+    canonical = canonical_url_key(raw)
+    if canonical is not None:
+        return canonical
+    return raw.rstrip("/")
+
+
 def _validate_apns_private_key_pem(pem_text: str) -> bool:
     """Validate in-memory that ``pem_text`` is a valid ECDSA P-256 private key PEM."""
     try:
@@ -301,14 +379,13 @@ def _validate_apns_private_key_pem(pem_text: str) -> bool:
 def _validate_assist_fallback_models(raw: str) -> tuple[str | None, str | None]:
     """Validate comma-separated assist fallback models against non-contributor catalog entries."""
     from src.dalton.llm.role_policy import is_forbidden_for_roles
-    from src.llms.llm import LLM
 
     items = [m.strip() for m in raw.split(",") if m.strip()]
     if not items:
         return None, None
 
     try:
-        catalog_models = LLM.get_model_config().llm_config
+        catalog_models = get_in_memory_model_config().llm_config
     except Exception:
         catalog_models = {}
 
@@ -549,9 +626,22 @@ def _build_merged_env_for_validation(
             eff[SANDBOX_PROVIDER_KEY] = merged_rows[SANDBOX_PROVIDER_KEY]
         else:
             eff[SANDBOX_PROVIDER_KEY] = at_start.get(SANDBOX_PROVIDER_KEY) or None
+    # Reuse alias-normalized env values for alias-bearing groups (e.g. GOOGLE_API_KEY ->
+    # GEMINI_API_KEY, DALTON_TRANSCRIPTION_ENABLED -> DALTON_CAP_TRANSCRIPTION) so
+    # transactional validation infers the exact same provider/flags as runtime.
+    alias_groups: tuple[str, ...] = (
+        ("gemini_llm", "transcription")
+        if dc_catalog.DEFAULT_MAX_BATCH >= 4
+        else ("transcription",)
+    )
+    alias_env_values: dict[str, str] = {}
+    for alias_group in alias_groups:
+        if locked_env_key_for_group(alias_group, at_start) is not None:
+            alias_env_values.update(read_group_raw_values_from_env(alias_group, at_start))
     for key in (
         DAYTONA_API_KEY,
         E2B_API_KEY,
+        DALTON_DISABLED_PROVIDERS_KEY,
         DALTON_CAP_COLLEAGUE_SHARING_KEY,
         DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
         DALTON_CAP_CHANNEL_GATEWAY_KEY,
@@ -562,8 +652,26 @@ def _build_merged_env_for_validation(
         FEISHU_APP_SECRET_KEY,
         DALTON_DISCORD_BOT_TOKEN_KEY,
         DALTON_DISCORD_APPLICATION_ID_KEY,
+        OPENAI_API_KEY,
+        GEMINI_API_KEY,
+        DALTON_CAP_CONVERSATION_ARCHIVE_KEY,
+        DALTON_EMBEDDING_PROVIDER_KEY,
+        DALTON_EMBEDDING_MODEL_KEY,
+        DALTON_EMBEDDING_API_MODEL_KEY,
+        DALTON_EMBEDDING_DIMENSIONS_KEY,
+        DALTON_EMBEDDING_API_KEY,
+        DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
+        DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
+        DALTON_EMBED_MAX_CONCURRENCY_KEY,
+        DALTON_CAP_TRANSCRIPTION_KEY,
+        DALTON_WHISPER_API_KEY,
+        DALTON_WHISPER_MODEL_KEY,
+        DALTON_WHISPER_RESPONSE_FORMAT_KEY,
+        DALTON_WHISPER_ALLOW_NO_AUTH_KEY,
     ):
-        if setup_env.set_outside_app(key):
+        if key in alias_env_values:
+            eff[key] = alias_env_values[key]
+        elif setup_env.set_outside_app(key):
             eff[key] = at_start.get(key)
         elif key in merged_rows:
             eff[key] = merged_rows[key]
@@ -673,6 +781,40 @@ def _normalize_single_value(
     if name == WEB_BASE_URL_KEY:
         return validate_web_base_url(stripped)
 
+    if name == DALTON_EMBEDDING_PROVIDER_KEY:
+        from src.dalton.embeddings.config import SUPPORTED_EMBEDDING_PROVIDERS
+
+        lowered = stripped.lower()
+        if lowered not in SUPPORTED_EMBEDDING_PROVIDERS:
+            return None, "invalid_embedding_provider"
+        return lowered, None
+
+    if name == DALTON_EMBEDDING_DIMENSIONS_KEY:
+        from src.dalton.embeddings.config import MAX_EMBEDDING_DIMENSIONS
+
+        if not _INT_DIGITS_RE.fullmatch(stripped):
+            return None, "invalid_number_range"
+        dims = int(stripped)
+        if dims < 1 or dims > MAX_EMBEDDING_DIMENSIONS:
+            return None, "invalid_number_range"
+        return str(dims), None
+
+    if name == DALTON_EMBED_MAX_CONCURRENCY_KEY:
+        from src.dalton.embeddings.client import MAX_DIRECT_CONCURRENCY_UPPER_BOUND
+
+        if not _INT_DIGITS_RE.fullmatch(stripped):
+            return None, "invalid_number_range"
+        concurrency = int(stripped)
+        if concurrency < 1 or concurrency > MAX_DIRECT_CONCURRENCY_UPPER_BOUND:
+            return None, "invalid_number_range"
+        return str(concurrency), None
+
+    if name in (DALTON_EMBEDDING_TASK_TYPE_DOC_KEY, DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY):
+        cleaned_tt, tt_invalid = _validate_credential_value(stripped)
+        if tt_invalid or cleaned_tt is None:
+            return None, "invalid_embedding_task_type"
+        return cleaned_tt.upper(), None
+
     if name == PLUGIN_MARKETPLACE_URL_KEY:
         return validate_marketplace_url(stripped)
 
@@ -770,7 +912,7 @@ def _validate_and_normalize_changes(
     profile: DeploymentProfile,
 ) -> dict[str, str | None]:
     """Validate allowlist and field values without ever including raw values or unknown keys in errors."""
-    allowed = writable_field_names(profile=profile)
+    allowed = writable_field_names(profile=profile, include_inactive_llm=True)
     errors: list[dict[str, str]] = []
     normalized: dict[str, str | None] = {}
 
@@ -786,7 +928,7 @@ def _validate_and_normalize_changes(
         if name not in allowed:
             errors.append({"setting_name": "_unknown", "reason": "unknown_setting"})
             continue
-        spec = get_field_spec(name, profile=profile)
+        spec = get_field_spec(name, profile=profile, include_inactive_llm=True)
         if spec is None:
             errors.append({"setting_name": "_unknown", "reason": "unknown_setting"})
             continue
@@ -956,7 +1098,7 @@ async def write_settings(
     def _assert_not_env_locked() -> None:
         at_start = setup_env._snapshot()
         for name in normalized:
-            spec = get_field_spec(name, profile=active_profile)
+            spec = get_field_spec(name, profile=active_profile, include_inactive_llm=True)
             if spec is not None and spec.credential_group:
                 if locked_env_key_for_group(spec.credential_group, at_start) is not None:
                     raise DeploymentSettingConflictError("env_locked", setting_name=name)
@@ -1014,10 +1156,143 @@ async def write_settings(
                     conn, cur, sorted(existing_names)
                 )
 
+                # Build merged DB rows & candidate env snapshot for owner and cross-setting checks.
+                merged_rows = dict(existing_values)
+                for key, val in normalized.items():
+                    if val is None:
+                        merged_rows.pop(key, None)
+                    else:
+                        merged_rows[key] = val
+
+                at_start = setup_env._snapshot()
+                merged_env = _build_merged_env_for_validation(merged_rows, at_start)
+
+                # Colleague dispatch prerequisite capability validation (§2.3):
+                # Keeping DALTON_COLLEAGUE_DISPATCH_ENABLED active while COLLEAGUE_SHARING
+                # is disabled (whether enabling dispatch or disabling sharing alone) returns
+                # 422 prerequisite_capability_disabled.
+                colleague_keys_touched = {
+                    DALTON_CAP_COLLEAGUE_SHARING_KEY,
+                    DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+                } & set(normalized.keys())
+                if colleague_keys_touched:
+                    raw_dispatch = merged_env.get(DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY)
+                    if raw_dispatch is not None:
+                        dispatch_on = raw_dispatch.strip().lower() in ("1", "true", "yes")
+                    else:
+                        from src.dalton.settings import get_profile_dalton_config
+
+                        dispatch_on = get_profile_dalton_config(
+                            active_profile
+                        ).colleague_dispatch.enabled
+                    if dispatch_on:
+                        caps = effective_capabilities(
+                            profile=active_profile, environ=merged_env
+                        )
+                        if CapabilityId.COLLEAGUE_SHARING not in caps:
+                            raise DeploymentSettingValidationError(
+                                [
+                                    {
+                                        "setting_name": DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+                                        "reason": "prerequisite_capability_disabled",
+                                    }
+                                ]
+                            )
+
+                # Channel sub-capability explicit enable parent-gateway prerequisite check (§2.3):
+                if (
+                    normalized.get(DALTON_CAP_CHANNEL_FEISHU_KEY) == "true"
+                    or normalized.get(DALTON_CAP_CHANNEL_DISCORD_KEY) == "true"
+                ):
+                    caps = effective_capabilities(
+                        profile=active_profile, environ=merged_env
+                    )
+                    if CapabilityId.CHANNEL_GATEWAY not in caps:
+                        parent_cap_errors: list[dict[str, str]] = []
+                        if normalized.get(DALTON_CAP_CHANNEL_FEISHU_KEY) == "true":
+                            parent_cap_errors.append(
+                                {
+                                    "setting_name": DALTON_CAP_CHANNEL_FEISHU_KEY,
+                                    "reason": "prerequisite_capability_disabled",
+                                }
+                            )
+                        if normalized.get(DALTON_CAP_CHANNEL_DISCORD_KEY) == "true":
+                            parent_cap_errors.append(
+                                {
+                                    "setting_name": DALTON_CAP_CHANNEL_DISCORD_KEY,
+                                    "reason": "prerequisite_capability_disabled",
+                                }
+                            )
+                        raise DeploymentSettingValidationError(parent_cap_errors)
+
+                # Batch 4 transcription enable prerequisite check (§1.3 B6, §2.3, §5.4.1):
+                # Enabling DALTON_CAP_TRANSCRIPTION="true" requires transcription object
+                # storage and DALTON_TRANSCRIPTION_TOKEN to be configured in the environment.
+                if normalized.get(DALTON_CAP_TRANSCRIPTION_KEY) == "true":
+                    from src.dalton.settings import get_dalton_transcription_token
+                    from src.dalton.transcription_storage import (
+                        is_transcription_storage_configured,
+                    )
+
+                    if (
+                        not is_transcription_storage_configured()
+                        or not get_dalton_transcription_token()
+                    ):
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_CAP_TRANSCRIPTION_KEY,
+                                    "reason": "transcription_prerequisites_missing",
+                                }
+                            ]
+                        )
+
+                # Unified owner-enablement check against merged draft env (§2.1):
+                # Enforced for Batch 4+ fields (Batches 1–3 wait for Step 4d UI wiring).
+                # Allows enabling a capability switch and filling its subordinate credentials
+                # in the same PUT request; rejects fields whose owner remains disabled (422 owner_disabled).
+                owner_errors: list[dict[str, str]] = []
+                for name in normalized:
+                    spec = get_field_spec(
+                        name, profile=active_profile, include_inactive_llm=True
+                    )
+                    if (
+                        spec is not None
+                        and is_owner_filter_active(spec)
+                        and not is_field_owner_enabled(
+                            spec.owner, merged_env, profile=active_profile
+                        )
+                    ):
+                        owner_errors.append(
+                            {
+                                "setting_name": name,
+                                "reason": "owner_disabled",
+                            }
+                        )
+                if firecrawl_pool_ops is not None:
+                    fc_spec = get_field_spec(FIRECRAWL_API_KEY, profile=active_profile)
+                    if (
+                        fc_spec is not None
+                        and is_owner_filter_active(fc_spec)
+                        and not is_field_owner_enabled(
+                            fc_spec.owner, merged_env, profile=active_profile
+                        )
+                    ):
+                        owner_errors.append(
+                            {
+                                "setting_name": FIRECRAWL_API_KEY,
+                                "reason": "owner_disabled",
+                            }
+                        )
+                if owner_errors:
+                    raise DeploymentSettingValidationError(owner_errors)
+
                 # Group completeness check for every touched pair_required=True group.
                 touched_groups: set[str] = set()
                 for name in normalized:
-                    spec = get_field_spec(name, profile=active_profile)
+                    spec = get_field_spec(
+                        name, profile=active_profile, include_inactive_llm=True
+                    )
                     if spec is not None and spec.credential_group:
                         touched_groups.add(spec.credential_group)
 
@@ -1127,14 +1402,6 @@ async def write_settings(
                             ]
                         )
 
-                # Build merged DB rows for cross-setting validations.
-                merged_rows = dict(existing_values)
-                for key, val in normalized.items():
-                    if val is None:
-                        merged_rows.pop(key, None)
-                    else:
-                        merged_rows[key] = val
-
                 # Cloud sandbox provider key completeness & existing-instance rotation confirmation (§2.3).
                 sandbox_keys_touched = {
                     SANDBOX_PROVIDER_KEY,
@@ -1144,8 +1411,6 @@ async def write_settings(
                 if sandbox_keys_touched:
                     from ptc_agent.config.file_utils import load_agent_config
 
-                    at_start = setup_env._snapshot()
-                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
                     agent_cfg = load_agent_config()
                     missing_cloud_errors = _missing_cloud_provider_key_errors(
                         merged_env, config_data=agent_cfg
@@ -1171,112 +1436,300 @@ async def write_settings(
                                     affected_computers=counts[kind],
                                 )
 
-                # Colleague dispatch prerequisite capability validation (§2.3).
-                colleague_keys_touched = {
-                    DALTON_CAP_COLLEAGUE_SHARING_KEY,
-                    DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
-                } & set(normalized.keys())
-                if colleague_keys_touched:
-                    at_start = setup_env._snapshot()
-                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
-                    raw_dispatch = merged_env.get(DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY)
-                    if raw_dispatch is not None:
-                        dispatch_on = raw_dispatch.strip().lower() in ("1", "true", "yes")
-                    else:
-                        from src.dalton.settings import get_profile_dalton_config
-
-                        dispatch_on = get_profile_dalton_config(
-                            active_profile
-                        ).colleague_dispatch.enabled
-                    if dispatch_on:
-                        caps = effective_capabilities(
-                            profile=active_profile, environ=merged_env
-                        )
-                        if CapabilityId.COLLEAGUE_SHARING not in caps:
-                            raise DeploymentSettingValidationError(
-                                [
-                                    {
-                                        "setting_name": DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
-                                        "reason": "prerequisite_capability_disabled",
-                                    }
-                                ]
-                            )
-
-                # Channel sub-capability explicit enable prerequisite checks (§2.3, §5.3.1):
+                # Channel sub-capability explicit enable credential readiness checks (§2.3, §5.3.1):
                 # Writing DALTON_CAP_CHANNEL_FEISHU="true" or DALTON_CAP_CHANNEL_DISCORD="true"
-                # requires parent CHANNEL_GATEWAY plus ready feishu_app / discord_bot credentials.
+                # requires ready feishu_app / discord_bot credentials (parent gateway already checked above).
                 if (
                     normalized.get(DALTON_CAP_CHANNEL_FEISHU_KEY) == "true"
                     or normalized.get(DALTON_CAP_CHANNEL_DISCORD_KEY) == "true"
                 ):
-                    at_start = setup_env._snapshot()
-                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
-                    caps = effective_capabilities(
-                        profile=active_profile, environ=merged_env
-                    )
-                    gateway_cap_enabled = CapabilityId.CHANNEL_GATEWAY in caps
                     channel_cap_errors: list[dict[str, str]] = []
 
                     if normalized.get(DALTON_CAP_CHANNEL_FEISHU_KEY) == "true":
-                        if not gateway_cap_enabled:
+                        feishu_src = (
+                            at_start
+                            if locked_env_key_for_group("feishu_app", at_start) is not None
+                            else merged_rows
+                        )
+                        feishu_ready, _ = _evaluate_group_from_mapping(
+                            (FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY),
+                            feishu_src,
+                            pair_required=True,
+                        )
+                        if not feishu_ready:
                             channel_cap_errors.append(
                                 {
                                     "setting_name": DALTON_CAP_CHANNEL_FEISHU_KEY,
-                                    "reason": "prerequisite_capability_disabled",
+                                    "reason": "channel_credentials_required",
                                 }
                             )
-                        else:
-                            feishu_src = (
-                                at_start
-                                if locked_env_key_for_group("feishu_app", at_start) is not None
-                                else merged_rows
-                            )
-                            feishu_ready, _ = _evaluate_group_from_mapping(
-                                (FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY),
-                                feishu_src,
-                                pair_required=True,
-                            )
-                            if not feishu_ready:
-                                channel_cap_errors.append(
-                                    {
-                                        "setting_name": DALTON_CAP_CHANNEL_FEISHU_KEY,
-                                        "reason": "channel_credentials_required",
-                                    }
-                                )
 
                     if normalized.get(DALTON_CAP_CHANNEL_DISCORD_KEY) == "true":
-                        if not gateway_cap_enabled:
+                        discord_src = (
+                            at_start
+                            if locked_env_key_for_group("discord_bot", at_start) is not None
+                            else merged_rows
+                        )
+                        discord_ready, _ = _evaluate_group_from_mapping(
+                            (
+                                DALTON_DISCORD_BOT_TOKEN_KEY,
+                                DALTON_DISCORD_APPLICATION_ID_KEY,
+                            ),
+                            discord_src,
+                            pair_required=False,
+                            required_keys=(DALTON_DISCORD_BOT_TOKEN_KEY,),
+                        )
+                        if not discord_ready:
                             channel_cap_errors.append(
                                 {
                                     "setting_name": DALTON_CAP_CHANNEL_DISCORD_KEY,
-                                    "reason": "prerequisite_capability_disabled",
+                                    "reason": "channel_credentials_required",
                                 }
                             )
-                        else:
-                            discord_src = (
-                                at_start
-                                if locked_env_key_for_group("discord_bot", at_start) is not None
-                                else merged_rows
-                            )
-                            discord_ready, _ = _evaluate_group_from_mapping(
-                                (
-                                    DALTON_DISCORD_BOT_TOKEN_KEY,
-                                    DALTON_DISCORD_APPLICATION_ID_KEY,
-                                ),
-                                discord_src,
-                                pair_required=False,
-                                required_keys=(DALTON_DISCORD_BOT_TOKEN_KEY,),
-                            )
-                            if not discord_ready:
-                                channel_cap_errors.append(
-                                    {
-                                        "setting_name": DALTON_CAP_CHANNEL_DISCORD_KEY,
-                                        "reason": "channel_credentials_required",
-                                    }
-                                )
 
                     if channel_cap_errors:
                         raise DeploymentSettingValidationError(channel_cap_errors)
+
+                # Batch 4 embedding cross-field validation (§2.3): validate merged config
+                # (including Gemini task_type compatibility, Gemini + custom base URL refusal,
+                # and locked vector-index metadata/dimension checks) without echoing raw values.
+                if "embedding" in touched_groups:
+                    from src.dalton.embeddings.config import (
+                        EmbeddingConfigError,
+                        resolve_embedding_base_url,
+                        resolve_embedding_config,
+                        validate_embedding_task_type,
+                    )
+                    from src.dalton.embeddings.metadata import (
+                        EmbeddingDimensionMismatchError,
+                        EmbeddingMetadataMismatchError,
+                        get_embedding_metadata,
+                        is_metadata_db_unavailable_error,
+                        validate_embedding_metadata_match,
+                    )
+
+                    at_start = setup_env._snapshot()
+                    existing_env = _build_merged_env_for_validation(existing_values, at_start)
+                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
+                    try:
+                        eff_emb_cfg = resolve_embedding_config(
+                            profile=active_profile, environ=merged_env
+                        )
+                    except EmbeddingConfigError:
+                        emb_errors: list[dict[str, str]] = []
+                        eff_prov = (
+                            merged_env.get(DALTON_EMBEDDING_PROVIDER_KEY)
+                            or ("gemini" if active_profile is DeploymentProfile.EVERFLOW else "openai")
+                        ).strip().lower()
+                        for tt_key in (
+                            DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
+                            DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
+                        ):
+                            raw_tt = merged_env.get(tt_key)
+                            if raw_tt:
+                                try:
+                                    validate_embedding_task_type(
+                                        raw_tt, provider=eff_prov, source=tt_key
+                                    )
+                                except EmbeddingConfigError:
+                                    emb_errors.append(
+                                        {
+                                            "setting_name": tt_key,
+                                            "reason": "invalid_embedding_task_type",
+                                        }
+                                    )
+                        if not emb_errors:
+                            emb_errors.append(
+                                {
+                                    "setting_name": DALTON_EMBEDDING_PROVIDER_KEY,
+                                    "reason": "invalid_embedding_config",
+                                }
+                            )
+                        raise DeploymentSettingValidationError(emb_errors)
+
+                    explicit_emb_base = str(
+                        merged_env.get(DALTON_EMBEDDING_BASE_URL_KEY) or ""
+                    ).strip()
+                    if eff_emb_cfg.provider == "gemini" and explicit_emb_base:
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_EMBEDDING_PROVIDER_KEY,
+                                    "reason": "gemini_custom_embedding_base_url_unsupported",
+                                    "message": (
+                                        "Custom DALTON_EMBEDDING_BASE_URL in .env is not supported "
+                                        "with the Gemini embedding provider; keep "
+                                        "DALTON_EMBEDDING_PROVIDER='openai' for OpenAI-compatible "
+                                        "endpoints or clear DALTON_EMBEDDING_BASE_URL in .env."
+                                    ),
+                                }
+                            ]
+                        )
+
+                    # Endpoint-change key guard: if the effective embedding endpoint changes
+                    # (for example switching provider) while an embedding key already exists,
+                    # require explicitly submitting a new DALTON_EMBEDDING_API_KEY or clearing
+                    # it in the same request (and prevent silently carrying OPENAI_API_KEY to a
+                    # different custom .env host).
+                    try:
+                        old_emb_cfg = resolve_embedding_config(
+                            profile=active_profile, environ=existing_env
+                        )
+                        old_emb_provider = old_emb_cfg.provider
+                    except EmbeddingConfigError:
+                        old_emb_provider = eff_emb_cfg.provider
+                    old_emb_endpoint = (
+                        "gemini://default"
+                        if old_emb_provider == "gemini"
+                        else resolve_embedding_base_url("openai", environ=existing_env)
+                    )
+                    new_emb_endpoint = (
+                        "gemini://default"
+                        if eff_emb_cfg.provider == "gemini"
+                        else resolve_embedding_base_url("openai", environ=merged_env)
+                    )
+                    emb_endpoint_changed = canonical_endpoint_for_compare(
+                        old_emb_endpoint
+                    ) != canonical_endpoint_for_compare(new_emb_endpoint)
+                    old_emb_key = str(existing_values.get(DALTON_EMBEDDING_API_KEY) or "").strip()
+                    eff_emb_key = str(merged_rows.get(DALTON_EMBEDDING_API_KEY) or "").strip()
+                    if emb_endpoint_changed and old_emb_key and DALTON_EMBEDDING_API_KEY not in normalized:
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_EMBEDDING_API_KEY,
+                                    "reason": "api_key_required_on_endpoint_change",
+                                    "message": (
+                                        "Changing the embedding endpoint while "
+                                        "DALTON_EMBEDDING_API_KEY is configured requires "
+                                        "explicitly submitting a new DALTON_EMBEDDING_API_KEY "
+                                        "or clearing it in the same request."
+                                    ),
+                                }
+                            ]
+                        )
+                    if (
+                        eff_emb_cfg.provider == "openai"
+                        and not eff_emb_key
+                        and str(merged_env.get(OPENAI_API_KEY) or "").strip()
+                    ):
+                        openai_origin_base = resolve_embedding_base_url(
+                            "openai",
+                            environ=existing_env,
+                            include_embedding_override=False,
+                        )
+                        if canonical_endpoint_for_compare(
+                            new_emb_endpoint
+                        ) != canonical_endpoint_for_compare(openai_origin_base):
+                            raise DeploymentSettingValidationError(
+                                [
+                                    {
+                                        "setting_name": DALTON_EMBEDDING_API_KEY,
+                                        "reason": "api_key_required_on_endpoint_change",
+                                        "message": (
+                                            "Using a custom DALTON_EMBEDDING_BASE_URL while "
+                                            "OPENAI_API_KEY is configured requires "
+                                            "explicitly submitting a dedicated "
+                                            "DALTON_EMBEDDING_API_KEY for the new endpoint."
+                                        ),
+                                    }
+                                ]
+                            )
+
+                    locked_meta = None
+                    try:
+                        async with conn.transaction():
+                            locked_meta = await get_embedding_metadata(conn=conn)
+                    except Exception as exc:
+                        if not is_metadata_db_unavailable_error(exc):
+                            raise
+
+                    if locked_meta is not None:
+                        try:
+                            validate_embedding_metadata_match(eff_emb_cfg, locked_meta)
+                        except EmbeddingDimensionMismatchError:
+                            raise DeploymentSettingValidationError(
+                                [
+                                    {
+                                        "setting_name": DALTON_EMBEDDING_DIMENSIONS_KEY,
+                                        "reason": "embedding_dimension_mismatch",
+                                        "message": (
+                                            f"Configured embedding dimensions "
+                                            f"({eff_emb_cfg.dimensions}) do not match the "
+                                            f"locked vector index ({locked_meta.dimensions}); "
+                                            f"keep {locked_meta.dimensions} or reindex before "
+                                            "changing dimensions."
+                                        ),
+                                    }
+                                ]
+                            )
+                        except EmbeddingMetadataMismatchError:
+                            mismatch_setting = DALTON_EMBEDDING_PROVIDER_KEY
+                            if eff_emb_cfg.provider != locked_meta.provider:
+                                mismatch_setting = DALTON_EMBEDDING_PROVIDER_KEY
+                            elif eff_emb_cfg.model_label != locked_meta.model_label:
+                                mismatch_setting = DALTON_EMBEDDING_MODEL_KEY
+                            elif eff_emb_cfg.api_model_name != locked_meta.api_model_name:
+                                mismatch_setting = DALTON_EMBEDDING_API_MODEL_KEY
+                            elif eff_emb_cfg.task_type_doc != locked_meta.task_type_doc:
+                                mismatch_setting = DALTON_EMBEDDING_TASK_TYPE_DOC_KEY
+                            elif eff_emb_cfg.task_type_query != locked_meta.task_type_query:
+                                mismatch_setting = DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY
+                            raise DeploymentSettingValidationError(
+                                [
+                                    {
+                                        "setting_name": mismatch_setting,
+                                        "reason": "embedding_metadata_mismatch",
+                                        "message": (
+                                            "Embedding configuration conflicts with the locked "
+                                            f"vector index (provider={locked_meta.provider}, "
+                                            f"model={locked_meta.model_label}, "
+                                            f"dimensions={locked_meta.dimensions}); "
+                                            "align with the locked index or reindex first."
+                                        ),
+                                    }
+                                ]
+                            )
+
+                # Batch 4 Whisper ASR cross-field isolation rules (§2.3, §5.4.1, §7 #4):
+                # DALTON_WHISPER_API_BASE_URL is managed in A-class .env (read via merged_env):
+                # 1. allow_no_auth=true requires an explicit DALTON_WHISPER_API_BASE_URL in .env.
+                # 2. Custom non-api.openai.com endpoint with allow_no_auth=false requires
+                #    dedicated DALTON_WHISPER_API_KEY (never falls back to OPENAI_API_KEY).
+                if "whisper_asr" in touched_groups:
+                    eff_whisper_base = (
+                        merged_env.get(DALTON_WHISPER_API_BASE_URL_KEY) or ""
+                    ).strip()
+                    eff_whisper_key = (
+                        merged_rows.get(DALTON_WHISPER_API_KEY) or ""
+                    ).strip()
+                    eff_whisper_no_auth = (
+                        merged_rows.get(DALTON_WHISPER_ALLOW_NO_AUTH_KEY) or ""
+                    ).strip().lower() == "true"
+
+                    if eff_whisper_no_auth and not eff_whisper_base:
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_WHISPER_ALLOW_NO_AUTH_KEY,
+                                    "reason": "whisper_base_url_required_for_no_auth",
+                                }
+                            ]
+                        )
+                    if (
+                        eff_whisper_base
+                        and not is_official_openai_whisper_base_url(eff_whisper_base)
+                        and not eff_whisper_no_auth
+                        and not eff_whisper_key
+                    ):
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_WHISPER_API_KEY,
+                                    "reason": "whisper_api_key_required_for_custom_endpoint",
+                                }
+                            ]
+                        )
 
                 # Resolve Firecrawl key pool mutations inside the locked transaction (§2.3).
                 pool_writes: list[tuple[str, str | None, bool]] = []
@@ -1353,7 +1806,9 @@ async def write_settings(
                         audit_entries.append((name, action, prev_source, fingerprint))
 
                 for name, new_val in normalized.items():
-                    spec = get_field_spec(name, profile=active_profile)
+                    spec = get_field_spec(
+                        name, profile=active_profile, include_inactive_llm=True
+                    )
                     assert spec is not None
                     await _apply_row(name, new_val, spec.secret)
 

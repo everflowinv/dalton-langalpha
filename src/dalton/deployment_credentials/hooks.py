@@ -143,17 +143,22 @@ def apply_dalton_effective_overrides(
     rows: Mapping[str, str],
     at_start: Mapping[str, str],
 ) -> dict[str, str | None]:
-    """Apply Dalton group-level env locks and whole-pool rules to ``effective_values``."""
+    """Apply Dalton group-level env locks, whole-pool rules, and owner filtering to ``effective_values``."""
     if not is_dalton_enabled():
         return values
 
+    from src.dalton.deployment_credentials import catalog as dc_catalog
     from src.dalton.deployment_credentials.catalog import (
         APNS_ENV_LOCK_KEYS,
         CREDENTIAL_GROUP_SPECS,
         FIRECRAWL_WEB_POOL_KEYS,
         SEC_IDENTITY_ENV_KEYS,
         SEC_USER_AGENT_KEY,
+        get_field_specs,
+        is_field_owner_enabled,
         is_firecrawl_pool_key,
+        is_owner_filter_active,
+        iter_credential_group_specs,
     )
     from src.dalton.sec_identity import DEFAULT_SEC_USER_AGENT
 
@@ -215,8 +220,11 @@ def apply_dalton_effective_overrides(
                 raw_env = at_start.get(key)
                 values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
 
-    # 4. General group env lock: if any key in a group is set in at_start, ignore DB rows for all members.
-    for group_name, spec in CREDENTIAL_GROUP_SPECS.items():
+    # 4. General group env lock (static + dynamic *_llm groups when Batch 4+ is open):
+    #    if any lock key is set in at_start, ignore DB rows for all members of that group.
+    for group_name, spec in iter_credential_group_specs(
+        max_batch=dc_catalog.DEFAULT_MAX_BATCH
+    ).items():
         if group_name in ("firecrawl_keys", "sec_identity", "apns"):
             continue
         if any(
@@ -227,6 +235,65 @@ def apply_dalton_effective_overrides(
                 if key in values:
                     raw_env = at_start.get(key)
                     values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
+
+    # 5. Owner-enablement filtering (§2.1): pause runtime export of Batch 4+ fields
+    #    (and their compat env-lock aliases such as GOOGLE_API_KEY) whose owning
+    #    capability or LLM provider is currently disabled while keeping persisted DB
+    #    rows, startup snapshot, and sandbox/log redaction intact. Batches 1–3 retain
+    #    main-branch export behavior until Step 4d wires UI collapse/expand.
+    if dc_catalog.DEFAULT_MAX_BATCH >= dc_catalog.OWNER_FILTER_MIN_BATCH:
+        env_view = dict(os.environ)
+        for k, v in at_start.items():
+            if isinstance(v, str) and v.strip():
+                env_view[k] = v
+        for k, v in values.items():
+            if v is None:
+                env_view.pop(k, None)
+            else:
+                env_view[k] = v
+
+        groups_by_name = iter_credential_group_specs(
+            max_batch=dc_catalog.DEFAULT_MAX_BATCH
+        )
+        for field_spec in get_field_specs(
+            max_batch=dc_catalog.DEFAULT_MAX_BATCH,
+            include_inactive_llm=True,
+        ):
+            if not is_owner_filter_active(field_spec):
+                continue
+            owner_enabled = is_field_owner_enabled(field_spec.owner, env_view)
+            alias_keys: tuple[str, ...] = ()
+            if field_spec.credential_group:
+                grp_spec = groups_by_name.get(field_spec.credential_group)
+                if grp_spec is not None:
+                    alias_keys = tuple(
+                        k for k in grp_spec.lock_keys if k not in grp_spec.keys
+                    )
+            if owner_enabled:
+                for alias_key in alias_keys:
+                    raw_alias = at_start.get(alias_key)
+                    if isinstance(raw_alias, str) and raw_alias.strip():
+                        values[alias_key] = raw_alias
+                continue
+            if (
+                field_spec.input_kind == "secret_list"
+                and field_spec.credential_group == "firecrawl_keys"
+            ):
+                for slot_key in FIRECRAWL_WEB_POOL_KEYS:
+                    if slot_key in values:
+                        values[slot_key] = None
+            elif field_spec.name in values:
+                values[field_spec.name] = None
+            for alias_key in alias_keys:
+                if (
+                    alias_key in values
+                    or alias_key in os.environ
+                    or (
+                        isinstance(at_start.get(alias_key), str)
+                        and at_start[alias_key].strip()
+                    )
+                ):
+                    values[alias_key] = None
 
     return values
 
