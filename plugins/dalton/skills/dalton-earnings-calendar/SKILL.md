@@ -212,7 +212,7 @@ python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json
 
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
 
-- **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将总结推送正文写入 Home 工作区下的 `research/push/<YYYY-MM-DD>-earnings-calendar.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同。
+- **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将总结推送正文写入 Home 工作区下的 `research/push/<YYYY-MM-DD>-earnings-calendar.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同。个人推送卡片按该节要求写作：`## 结论` 一两句话说清「近期有哪些重点公司发布财报、有哪些日期新确认或改期」（不新增原文没有的操作建议），状态按对照表写全，其余代号替换与数字精简一并遵循，公司明细放 `## 要点`，未落库或扫描失败在 `## 来源` 简要交代。
 - 向 PM 汇报“完成”前，必须在 Home 调用 `dalton_check_done(workflow="dalton-earnings-calendar", params={"as_of": "<YYYY-MM-DD>"})`。完成前会检查：
   1. 本轮扫描文件 `dalton/research/earnings-scan-<YYYY-MM-DD>.jsonl` 必须已写入且非空，且每条带日期的记录要么已官方确认（`status` 为 `"confirmed"`），要么标为“待确认”（`status` 为 `"pending"`，且 `confidence` 为 `"estimated"` 或 `notes` 含“待确认”），或属于本期已发布、下季未公布（`status` 为 `"already_reported"`）；
   2. 台账 `dalton/earnings-calendar.json` 中每个带日期的条目要么已官方确认（`status` 为 `"confirmed"` 且 `date_status="confirmed"`），要么标为“待确认”（`status` 为 `"pending"` 且 `date_status="estimated"`），且本轮已调用 `dalton_publish_earnings_calendar` 发布服务端镜像、调用 `dalton_resolve_signals` 关闭本周日历唤醒信号；

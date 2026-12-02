@@ -264,7 +264,7 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
        - `"protection_failed"`：三层下行保护（生存层融资/现金流、价值层实际股本缩减/资产托底、路径层借券/逼空）中的任一条件失效，扩大了下行风险敞口。
      - **论点与赔率分开如实填写**：论点没变但赔率变了时，`verdict` 仍填 `"NO_CHANGE"`、`payoff_assessment.changed` 填 `true`——既不得为了触发推送而把 `verdict` 改写成 `"THESIS_STRENGTHENED"` / `"THESIS_WEAKENED"` 等，也不得为了与 `"NO_CHANGE"` 表面一致而把已变化的赔率写成 `"changed": false`。
    - **线性还是切换（报告正文必答）**：这次是沿着旧叙事线性演进，还是叙事 / 倍数 regime（市场给这类资产的定价规则）可能在切换？答"可能在切换"时，必须点名是**哪一个触发器**（哪份披露、哪个数字、哪类持仓变化）、**指向哪个方向**（升级 / 降级），以及**需要什么证据来确认**；检查方法见 `.agents/skills/dalton-conventions/references/nonlinear.md`。
-   - **事件结论五词**：`verdict.verdict` JSON 字段从 `NO_CHANGE`（无变化）、`THESIS_STRENGTHENED`（强化）、`THESIS_WEAKENED`（削弱）、`THESIS_BROKEN`（证伪）、`NEW_THESIS`（新论点）中选定一个；归因笔记与推送正文用中文（“无变化 / 强化 / 削弱 / 证伪 / 新论点”）及一句话理由表述，涉及支柱或分歧时写出内容，不写英文枚举或 `P1`、`D1` 编号。
+   - **事件结论五词**：`verdict.verdict` JSON 字段从 `NO_CHANGE`（无变化）、`THESIS_STRENGTHENED`（强化）、`THESIS_WEAKENED`（削弱）、`THESIS_BROKEN`（证伪）、`NEW_THESIS`（新论点）中选定一个；归因笔记用中文（“无变化 / 强化 / 削弱 / 证伪 / 新论点”）、个人推送卡片统一按 `.agents/skills/dalton-conventions/SKILL.md` §8 对照表（“维持原看法 / 原看法增强 / 原看法削弱 / 原看法失效 / 形成新看法”）及一句话理由表述，涉及支柱或分歧时写出内容，不写英文枚举或 `P1`、`D1` 编号。
    - **下一项验证**：接下来观察什么指标或事件、什么时间见分晓。
 2. **说“证据不足 / 原因暂缺”之前的必查清单校验**：
    - 在给出“证据不足”或“原因暂缺”之前，必须在内部逐项对照必查清单核对相关来源是否查全：①第 0 步量化分解与竞争解释是否每条都有判定；②一手公告与 Filing（第 1 步）；③事件窗口内的新闻、同业联动与市场状态快照（第 2 步）；④<!-- DALTON_CAP:sales_notes|tmtb|research_all --><!-- DALTON_CAP:tmtb -->TMTB（`dalton_tmtb.read`）<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,sales_notes -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->Sales Notes（`dalton_sales_notes.read`）<!-- /DALTON_CAP --><!-- DALTON_CAP:!tmtb,!sales_notes,research_all -->跨库研究连接器（`dalton_research_all.read`）<!-- /DALTON_CAP -->全文与卖方/专家<!-- DALTON_CAP_ELSE -->公开卖方点评与机构报道全文<!-- /DALTON_CAP -->（第 2 步）；⑤社媒与社区讨论 X / 雪球（第 3 步）；⑥目标时段盘外分钟线、隔夜宏观 `BZ=F`/`CL=F`/`^TNX`/`DX-Y.NYB`/`^VIX` 30 分钟时间线及同组/ETF/期货 `NQ=F`、`ES=F` 对比（第 0、4 步）。只要有任一相关来源尚未核查，先补查该来源，禁止在未查完前直接下“证据不足”结论。**只有尚不能完成归因，或某渠道缺口会改变归因结论、确信度或行动时，才在报告正文相关判断处用一句话说明缺口影响（必要时附补查动作），文末不再重复；其余检索失败的渠道只在归因报告文末 `## 附注`（推送稿在 `## 来源`）用一句话记一笔（渠道失败不得写成“没有新研报”），不在报告正文或对话里解释为什么没做与结论无关的检查**（如已确认板块普涨时，不写“专家库本轮未检索，因为结论不依赖它”）。
@@ -285,8 +285,8 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
 3. **价格触发推送纪律（只看最终 `verdict` 与 `payoff_assessment`，归因分类不影响）**：
    - 先确定上面第 1 点写入的最终五词 `verdict` 与 `payoff_assessment.changed`：
    - **若最终 `verdict` 为 `NO_CHANGE` 且 `payoff_assessment.changed` 不是 `true`**：**不向 PM 推送消息**，也不写推送稿、不跑语言审查（无论归因分类是 `sector_beta`、`stock_specific` 还是 `mixed`）。
-   - **若最终 `verdict` 为 `NO_CHANGE` 但 `payoff_assessment.changed=true`**：论点没变、赔率变了，仍须向 PM 推送。按 `.agents/skills/dalton-conventions/SKILL.md` §8 把本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`；推送稿 `## 结论` 首句写明"论点未变、赔率变了：<具体原因，如股价跌破三情景 Bear 价带下沿>"，最后回复与该推送稿逐字相同。
-   - **若最终 `verdict` 不是 `NO_CHANGE`**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`，最后回复与该推送稿逐字相同。
+   - **若最终 `verdict` 为 `NO_CHANGE` 但 `payoff_assessment.changed=true`**：看法未变但当前价格下的盈亏比或保护条件发生变化，仍须向 PM 推送。按 `.agents/skills/dalton-conventions/SKILL.md` §8 把本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`。个人推送卡片按该节对照表写作：`## 结论` 首句用直白中文说清「发生了什么、对我们看法的影响」，写明「维持原看法」及具体原因（例如「维持原看法。股价跌破悲观情景目标价下沿。」；不新增原文没有的操作建议或仓位判断，研究里已有行动分类时按原规则转述），结论段关键数字保留 2–3 个（其余放 `## 要点`），最后回复与该推送稿逐字相同。
+   - **若最终 `verdict` 不是 `NO_CHANGE`**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将本轮推送正文写入 `research/push/<异动日 YYYY-MM-DD>-stock-move.md`（同日上涨、下跌各跑一次时，后一次重写该文件并重新审两轮）并完成两轮 `check_language`。个人推送卡片按该节对照表写作：`## 结论` 一两句话说清「发生了什么、对我们看法的影响」（不新增原文没有的操作建议或仓位判断，研究里已有行动分类时按原规则转述），结论段关键数字保留 2–3 个（其余放 `## 要点`），最后回复与该推送稿逐字相同。
 
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
 

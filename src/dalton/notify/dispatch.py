@@ -27,7 +27,6 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
 from src.dalton.database.verdicts import get_verdict_for_execution
-from src.dalton.knowledge.render import PAYOFF_REASON_ZH
 from src.dalton.llm.model_prefs import (
     resolve_dalton_notify_enabled,
     resolve_dalton_notify_overrides,
@@ -339,19 +338,19 @@ def classify_automation_for_notify(
         if stage == "t0":
             return NotifyClassification(
                 category="earnings_t0",
-                label_zh="财报 T0 快讯",
+                label_zh="财报快讯",
                 scope=ticker,
             )
         if stage == "tp1":
             return NotifyClassification(
                 category="earnings_tp1",
-                label_zh="财报 T+1 深度",
+                label_zh="财报深度点评",
                 scope=ticker,
             )
         if stage == "tm3":
             return NotifyClassification(
                 category="earnings_tm3",
-                label_zh="财报 T-3 前瞻",
+                label_zh="财报前瞻",
                 scope=ticker,
             )
 
@@ -360,7 +359,7 @@ def classify_automation_for_notify(
         ticker = _resolve_ticker_label(automation, m_move.group("ticker"))
         return NotifyClassification(
             category="price_move",
-            label_zh="重大股价异动",
+            label_zh="股价异动",
             scope=ticker,
             requires_non_no_change_verdict=True,
         )
@@ -417,15 +416,15 @@ def classify_automation_for_notify(
     if isinstance(meta, Mapping):
         ticker = _resolve_ticker_label(automation, "Home")
         if kind == "earnings_t0":
-            return NotifyClassification("earnings_t0", "财报 T0 快讯", ticker)
+            return NotifyClassification("earnings_t0", "财报快讯", ticker)
         if kind == "earnings_tp1":
-            return NotifyClassification("earnings_tp1", "财报 T+1 深度", ticker)
+            return NotifyClassification("earnings_tp1", "财报深度点评", ticker)
         if kind == "earnings_tm3":
-            return NotifyClassification("earnings_tm3", "财报 T-3 前瞻", ticker)
+            return NotifyClassification("earnings_tm3", "财报前瞻", ticker)
         if kind == "price_move":
             return NotifyClassification(
                 "price_move",
-                "重大股价异动",
+                "股价异动",
                 ticker,
                 requires_non_no_change_verdict=True,
             )
@@ -2178,12 +2177,28 @@ def extract_summary_lines(
 
 
 VERDICT_WORD_LABEL_ZH: dict[str, str] = {
-    "NO_CHANGE": "论点不变",
-    "THESIS_STRENGTHENED": "论点加强",
-    "THESIS_WEAKENED": "论点削弱",
-    "THESIS_BROKEN": "论点失效",
-    "NEW_THESIS": "新论点",
+    "NO_CHANGE": "维持原看法",
+    "THESIS_STRENGTHENED": "原看法增强",
+    "THESIS_WEAKENED": "原看法削弱",
+    "THESIS_BROKEN": "原看法失效",
+    "NEW_THESIS": "形成新看法",
 }
+
+
+PORTFOLIO_SCOPE_CATEGORIES: frozenset[str] = frozenset(
+    {"director_weekly", "earnings_calendar"}
+)
+
+
+def _display_scope(classification: NotifyClassification) -> str:
+    """Render ``Home`` as ``全组合`` only for portfolio-wide review tasks."""
+    cleaned = (classification.scope or "").strip()
+    if (
+        classification.category in PORTFOLIO_SCOPE_CATEGORIES
+        and cleaned.lower() == "home"
+    ):
+        return "全组合"
+    return cleaned
 
 
 def verdict_label_zh(verdict_word: str | None) -> str:
@@ -2204,10 +2219,11 @@ def format_notify_message(
     title_override: str | None = None,
 ) -> str:
     """Format the Chinese plain-text notification message (used for Discord DMs)."""
+    display_scope = _display_scope(classification)
     headline = (
-        f"{classification.scope} · {title_override}"
+        f"{display_scope} · {title_override}"
         if title_override
-        else f"{classification.scope} · {classification.label_zh}"
+        else f"{display_scope} · {classification.label_zh}"
     )
     lines: list[str] = [headline]
 
@@ -2352,6 +2368,12 @@ def extract_card_sections(
     return result
 
 
+# Personal-card-only display titles for card body sections (input parsing stays unchanged).
+CARD_SECTION_DISPLAY_TITLE_ZH: dict[str, str] = {
+    "下一步验证": "下一步关注",
+}
+
+
 def build_feishu_notify_card(
     classification: NotifyClassification,
     *,
@@ -2376,10 +2398,11 @@ def build_feishu_notify_card(
         f"{ts_label} · 结论：{cleaned_word}" if cleaned_word else ts_label
     )
     tag_text, tag_color = map_category_to_business_tag(classification.category)
+    display_scope = _display_scope(classification)
     headline = (
-        f"{classification.scope} · {title_override}"
+        f"{display_scope} · {title_override}"
         if title_override
-        else f"{classification.scope} · {classification.label_zh}"
+        else f"{display_scope} · {classification.label_zh}"
     )
 
     header: dict[str, Any] = {
@@ -2430,10 +2453,11 @@ def build_feishu_notify_card(
         else:
             if elements and elements[-1].get("tag") != "hr":
                 elements.append({"tag": "hr"})
+            display_title = CARD_SECTION_DISPLAY_TITLE_ZH.get(sec_title, sec_title)
             elements.append(
                 {
                     "tag": "markdown",
-                    "content": f"**{sec_title}**\n{sec_body}",
+                    "content": f"**{display_title}**\n{sec_body}",
                 }
             )
 
@@ -2450,7 +2474,7 @@ def build_feishu_notify_card(
         elements.append(
             {
                 "tag": "button",
-                "text": {"tag": "plain_text", "content": "在 Dalton 中打开"},
+                "text": {"tag": "plain_text", "content": "查看完整内容"},
                 "type": "primary",
                 "behaviors": [{"type": "open_url", "default_url": target_url}],
             }
@@ -2616,13 +2640,24 @@ def _verdict_payoff_assessment(
     return payoff if isinstance(payoff, Mapping) else None
 
 
+# Personal-card-only headlines when verdict is NO_CHANGE but payoff_assessment.changed=true.
+PERSONAL_CARD_PAYOFF_TITLE_ZH: dict[str, str] = {
+    "price_crossed_band": "维持原看法，股价到了事先定好的关键价位",
+    "scenario_revised": "维持原看法，三档目标价假设已重算",
+    "expectations_migrated": "维持原看法，卖方一致预期或买方预期明显变化",
+    "catalyst_expired": "维持原看法，催化事件已兑现、落空或过期",
+    "protection_failed": "维持原看法，下行保护条件失效",
+}
+
+
 def _payoff_change_title(payoff: Mapping[str, Any] | None) -> str:
-    """The payoff-change headline: thesis intact, odds moved, reason in Chinese."""
+    """The personal-card payoff-change headline, keyed accurately by reason."""
     reason = ""
     if payoff is not None:
         reason = str(payoff.get("reason") or "")
-    reason_zh = PAYOFF_REASON_ZH.get(reason)
-    return f"论点未变、赔率变了：{reason_zh}" if reason_zh else "论点未变、赔率变了"
+    return PERSONAL_CARD_PAYOFF_TITLE_ZH.get(
+        reason, "维持原看法，当前价格下的盈亏比变化"
+    )
 
 
 def _notify_route_keys(automation: Mapping[str, Any] | None) -> list[str]:

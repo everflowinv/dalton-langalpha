@@ -81,27 +81,27 @@ async def test_classify_automation_four_categories_and_watch_delta_excluded() ->
     )
     assert c_t0 is not None
     assert c_t0.category == "earnings_t0"
-    assert c_t0.label_zh == "财报 T0 快讯"
+    assert c_t0.label_zh == "财报快讯"
     assert c_t0.scope == "GOOGL"
     assert c_t0.requires_non_no_change_verdict is False
 
     c_tp1 = classify_automation_for_notify({"name": "dalton-nvda-earn-2026q1-tp1"})
     assert c_tp1 is not None
     assert c_tp1.category == "earnings_tp1"
-    assert c_tp1.label_zh == "财报 T+1 深度"
+    assert c_tp1.label_zh == "财报深度点评"
     assert c_tp1.scope == "NVDA"
 
     c_move = classify_automation_for_notify({"name": "dalton-tsla-move-down"})
     assert c_move is not None
     assert c_move.category == "price_move"
-    assert c_move.label_zh == "重大股价异动"
+    assert c_move.label_zh == "股价异动"
     assert c_move.scope == "TSLA"
     assert c_move.requires_non_no_change_verdict is True
 
     c_tm3 = classify_automation_for_notify({"name": "dalton-msft-earn-2026q2-tm3"})
     assert c_tm3 is not None
     assert c_tm3.category == "earnings_tm3"
-    assert c_tm3.label_zh == "财报 T-3 前瞻"
+    assert c_tm3.label_zh == "财报前瞻"
     assert c_tm3.scope == "MSFT"
 
     c_weekly = classify_automation_for_notify({"name": "dalton-director-weekly"})
@@ -1202,8 +1202,8 @@ def test_format_notify_message_and_frontend_url_resolution(
         max_summary_chars=120,
     )
     lines_with_link = msg_with_link.splitlines()
-    assert lines_with_link[0] == "GOOGL · 财报 T0 快讯"
-    assert lines_with_link[1] == "结论：论点加强"
+    assert lines_with_link[0] == "GOOGL · 财报快讯"
+    assert lines_with_link[1] == "结论：原看法增强"
     assert lines_with_link[-1] == "https://dalton.example.com/chat/t/thread-789"
 
     msg_without_link = format_notify_message(
@@ -1586,11 +1586,16 @@ def test_feishu_card_schema_2_0_real_sentences_truncation_and_behaviors_button()
     )
     assert card_with_btn["schema"] == "2.0"
     elements = card_with_btn["body"]["elements"]
+    markdown_contents = [
+        el["content"] for el in elements if el.get("tag") == "markdown"
+    ]
+    assert any(c.startswith("**下一步关注**\n") for c in markdown_contents)
+    assert not any(c.startswith("**下一步验证**\n") for c in markdown_contents)
     btn_el = elements[-1]
     assert "url" not in btn_el
     assert btn_el == {
         "tag": "button",
-        "text": {"tag": "plain_text", "content": "在 Dalton 中打开"},
+        "text": {"tag": "plain_text", "content": "查看完整内容"},
         "type": "primary",
         "behaviors": [
             {
@@ -1630,7 +1635,7 @@ def test_feishu_card_schema_2_0_real_sentences_truncation_and_behaviors_button()
     assert card_only_header_and_btn["body"]["elements"] == [
         {
             "tag": "button",
-            "text": {"tag": "plain_text", "content": "在 Dalton 中打开"},
+            "text": {"tag": "plain_text", "content": "查看完整内容"},
             "type": "primary",
             "behaviors": [
                 {
@@ -3188,3 +3193,58 @@ async def test_completion_notify_card_strips_numeric_and_ticker_inline_code_but_
         else post_fn.await_args.args[2]
     )
     assert sent_card == card
+
+
+def test_display_scope_only_maps_home_for_portfolio_review_categories() -> None:
+    """Only portfolio-wide review tasks display Home as 全组合; custom and single-stock keep original."""
+    from src.dalton.notify.dispatch import NotifyClassification
+
+    weekly = NotifyClassification("director_weekly", "每周复盘", "Home")
+    calendar = NotifyClassification("earnings_calendar", "财报日历周报", "Home")
+    custom_home = NotifyClassification("custom", "定时任务", "Home")
+    single_fallback = NotifyClassification("earnings_t0", "财报快讯", "Home")
+    single_ticker = NotifyClassification("earnings_t0", "财报快讯", "TME")
+
+    assert build_feishu_notify_card(weekly)["header"]["title"]["content"] == "全组合 · 每周复盘"
+    assert (
+        build_feishu_notify_card(calendar)["header"]["title"]["content"]
+        == "全组合 · 财报日历周报"
+    )
+    assert (
+        build_feishu_notify_card(custom_home)["header"]["title"]["content"]
+        == "Home · 定时任务"
+    )
+    assert (
+        build_feishu_notify_card(single_fallback)["header"]["title"]["content"]
+        == "Home · 财报快讯"
+    )
+    assert (
+        build_feishu_notify_card(single_ticker)["header"]["title"]["content"]
+        == "TME · 财报快讯"
+    )
+    assert format_notify_message(weekly).splitlines()[0] == "全组合 · 每周复盘"
+    assert format_notify_message(custom_home).splitlines()[0] == "Home · 定时任务"
+
+
+def test_section_parsing_preserves_original_aliases_and_only_renames_card_display() -> None:
+    """No new input heading aliases (e.g. 接下来看什么 stays in previous section); card displays 下一步关注."""
+    md = (
+        "## 结论\n核心结论。\n\n"
+        "## 接下来看什么\n继续留在结论正文中。\n\n"
+        "## 下一步验证\n关注下季财报指引。\n"
+    )
+    sections = extract_card_sections(md)
+    assert [s[0] for s in sections] == ["结论", "下一步验证"]
+    assert "## 接下来看什么" in sections[0][1]
+    assert "继续留在结论正文中。" in sections[0][1]
+
+    c_move = classify_automation_for_notify({"name": "dalton-tme-move-up"})
+    assert c_move is not None
+    card = build_feishu_notify_card(c_move, verdict_word="NO_CHANGE", final_text=md)
+    md_blocks = [
+        el["content"]
+        for el in card["body"]["elements"]
+        if el.get("tag") == "markdown"
+    ]
+    assert any(b.startswith("**下一步关注**\n关注下季财报指引。") for b in md_blocks)
+    assert not any(b.startswith("**下一步验证**\n") for b in md_blocks)
