@@ -2,7 +2,7 @@
 
 本手册用于在 Everflow 生产 Mac（PostgreSQL 18.6 容器 `dalton-langalpha-postgres-1`，镜像 `dalton-postgres:18-pgvector`，数据卷 `langalpha-postgresql-data`）上启用每周全量 + 每天增量的物理备份。
 
-> **能力定位**：增量物理备份**仅包含 PostgreSQL 数据库**，用于部署前快速还原点与快速数据库恢复；**整机灾难恢复**以现有的「数据库 + 对象存储」一致性备份集为准（每日 `03:00` 照常运行）。
+> **能力定位**：增量物理备份**仅包含 PostgreSQL 数据库**，用于部署前快速还原点与快速数据库恢复；**整机灾难恢复**以现有的「数据库 + 对象存储」一致性备份集为准（每周日 `13:00` 美东运行）。
 
 架构特点：
 - **容器模式 + Colima 外置盘直挂**：在 D11 停机窗口内为 Colima 配置 `/Volumes/EveSSD/Dalton/backups` 可写挂载后，备份与恢复均在工具容器中运行（`pg_basebackup` 加入 `dalton-langalpha-postgres-1` 容器网络经回环 `127.0.0.1:5432` 拉取并直接写入挂载的外置盘目录，恢复容器直接绑定挂载外置盘合成目录），无需宿主机 PostgreSQL 客户端，也无需向容器卷复制数据。
@@ -12,7 +12,7 @@
   - 生产入口每次运行均先将路径解析为绝对真实路径并强制核验 `/Volumes/EveSSD` 已挂载且备份根、`.staging` 与恢复根处于同一外置盘设备；
   - 备份前核验 `pg_tablespace` 仅含 `pg_default` / `pg_global`，备份前后核对 `system_identifier` 一致，经 `pg_verifybackup` 校验通过并记录 `manifest_sha256` 摘要后原子发布；
   - 全量保留 **2 份**（约两周），每份增量保留至其所属全量被清理为止；每次备份先执行过期清理（仅删除整条明确过期且依赖完整的旧链，元数据缺失或损坏时保护所在链的父增量与全量并告警），再按「本次备份预估大小 × 1.2」检查剩余空间（全量按上一份全量估、增量按上一份增量估、无历史时按数据库大小估）。
-- **并行与平滑切换**：现有每日 `pg_dump`（`com.dalton.pg-backup`，每天 `03:00`）与 `deploy_main.sh` 保持原样并行运行，待恢复演练通过且连续 2 周增量稳定后，再于后续轮次将每日 `pg_dump` 调整为每周一次并接入 `deploy_main.sh`。
+- **现行安排（2026-12-02 起）**：一致性逻辑备份（`com.dalton.pg-backup`）每周日 `13:00` 美东；`deploy_main.sh` 部署前只做增量物理备份，失败即中止部署。
 
 ---
 
@@ -28,7 +28,7 @@
    ```
    **空间估算（含外置盘上现有每日 `pg_dump`）**：
    - **增量物理备份（`pg-base/`，保留 2 份全量及所属增量）**：以当前约 32 GB 生产库估算，2 份全量约占 **64 GB**；每周执行第 3 份全量期间（发布后立即清理最旧 1 份全量）叠加 1.2× 空间预检峰值约需 **39 GB** 临时余量；两周增量与部署前 `deploy` 标签约 **5–15 GB**；执行恢复演练时 `pg-restore/` 临时占用约 **35–40 GB**（演练带 `--cleanup` 即刻回收）。`pg-base/` 稳态约 **75–85 GB**、周全量峰值约 **110–120 GB**。
-   - **现有每日 `pg_dump` 一致性备份集（`pg/`、`sets/` 与对象存储镜像池，每日 `03:00` 照常运行）**：32 GB 库单份压缩 `-Fc` 逻辑备份约 **6–10 GB**，按现行默认保留（14 份每日 + 8 份每周 + 5 份部署 + 对象存储镜像池）合计通常占用 **150–280 GB**（以上方 `du -sh` 实测为准）。
+   - **现有每日 `pg_dump` 一致性备份集（`pg/`、`sets/` 与对象存储镜像池，每周日 `13:00` 美东运行）**：32 GB 库单份压缩 `-Fc` 逻辑备份约 **6–10 GB**，按现行默认保留（14 份每日 + 8 份每周 + 5 份部署 + 对象存储镜像池）合计通常占用 **150–280 GB**（以上方 `du -sh` 实测为准）。
    - **合计建议**：在既有 `pg_dump` 备份集占用的基础上，确保 `/Volumes/EveSSD` 当前仍保留 **≥ 120–150 GB 可用空间**（后续将 `com.dalton.pg-backup` 调整为每周一次后，整盘占用将显著下降）。每次增量备份均先清理已过期的完整旧链，再按「本次预估大小 × 1.2」核验空间。
 
 2. **备份当前 Colima 配置，并用 `$HOME` 展开的绝对路径为 `mounts` 追加外置盘可写挂载（保留已有挂载条目）**：
@@ -215,9 +215,9 @@ ls -la /Volumes/EveSSD/Dalton/backups/pg-base/meta/
 
 ---
 
-## 4. 安装并加载 launchd 定时任务（每天 04:30 美东）
+## 4. 安装并加载 launchd 定时任务（每天 12:45 美东，北京凌晨）
 
-1. **由模板生成 plist（与 `com.dalton.pg-backup` 03:00 和 `com.dalton.db-offsite` 03:40 错开）**：
+1. **由模板生成 plist（与 `com.dalton.pg-backup` 周日 13:00 和 `com.dalton.db-offsite` 周日 14:30 错开）**：
    ```bash
    REPO_DIR="$HOME/Projects/dalton-langalpha"
    LOG_DIR="$HOME/Library/Logs"
@@ -253,7 +253,7 @@ rm -f ~/Library/LaunchAgents/com.dalton.pg-basebackup.plist
 
 ---
 
-## 5. 日常部署前手动增量备份
+## 5. 部署前增量备份（`deploy_main.sh` 自动执行；以下为手动方式）
 
 每次部署前，由运维手动执行一次带 `deploy` 标签的增量物理备份（通常几分钟内完成）：
 
@@ -268,7 +268,7 @@ bash scripts/dalton/ops/prod/pg_incremental_backup.sh --incremental --tag deploy
 
 ## 6. 现有 `pg_dump` 并行运行与切换节奏
 
-- **当前阶段**：保留现有每日 `com.dalton.pg-backup`（`03:00` 逻辑备份）与 `deploy_main.sh` 原流程，与新增量物理备份并行运行。
+- **已完成（2026-12-02）**：部署前备份已切换为增量物理备份（失败即中止部署）；`com.dalton.pg-backup` 逻辑一致性备份改为每周日 `13:00` 美东。
 - **切换条件**：在生产环境完成一次真实恢复演练验证，并且增量物理备份连续 **2 周**每天校验通过、零超期告警后，进入下一阶段：
   1. 将 `com.dalton.pg-backup`（逻辑 `pg_dump`）调整为每周运行一次作为跨大版本逻辑兜底；
   2. 将 `deploy_main.sh` 的部署前备份切换为调用 `pg_incremental_backup.sh --incremental --tag deploy`。
