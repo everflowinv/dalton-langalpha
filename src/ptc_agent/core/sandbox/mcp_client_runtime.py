@@ -438,7 +438,15 @@ def _resolve_http(cfg, *, discovery=False):
             return os.environ.get(match.group(1), match.group(0))
 
         url = _re.sub(r"\$\{([^}]+)\}", _env_sub, cfg.url)
-        headers = dict(_bearer_headers()) if cfg.data_token else {}
+        if cfg.data_token:
+            headers = dict(_bearer_headers())
+        elif cfg.headers:  # DALTON-HOOK(standalone-core)
+            headers = {
+                k: _re.sub(r"\$\{([^}]+)\}", _env_sub, str(v))
+                for k, v in cfg.headers.items()
+            }
+        else:
+            headers = {}
         # DALTON-HOOK(alphaengine-cache): X-Dalton-* caller headers are no longer
         # read from the current process env inside _resolve_http; callers pass
         # per-request identity explicitly into _http_tools_call so a persistent
