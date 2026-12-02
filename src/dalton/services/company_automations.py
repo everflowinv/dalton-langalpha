@@ -1131,6 +1131,7 @@ async def update_company_automation_notify(
                 if isinstance(raw_old_routes, list)
                 else []
             )
+            routes_inherited = False
             if storage_mode == "legacy":
                 from src.dalton.autonomy.system_jobs import (
                     _read_pm_data_notify_routes_map,
@@ -1140,6 +1141,9 @@ async def update_company_automation_notify(
                 pm_routes_map = await _read_pm_data_notify_routes_map(conn=db_conn)
                 if job_key in pm_routes_map:
                     old_routes = list(pm_routes_map[job_key])
+                elif cleaned_routes is None:
+                    # Inherited (data_task/default) routes: keep the snapshot as "inherit" (None), not [].
+                    routes_inherited = True
                 new_routes = old_routes if cleaned_routes is None else list(cleaned_routes)
                 if cleaned_routes is not None and new_routes != old_routes:
                     pm_uid = await get_primary_admin_user_id()
@@ -1177,7 +1181,7 @@ async def update_company_automation_notify(
             snap_values = {
                 "enabled": bool(locked["enabled"]),
                 "paused_by_user": bool(locked["paused_by_user"]),
-                "notify_routes": list(new_routes),
+                "notify_routes": None if routes_inherited else list(new_routes),
                 "cron_expr": str(locked["cron_expr"]).strip(),
                 "timezone": str(locked["timezone"]).strip(),
                 "notify_enabled": new_enabled,

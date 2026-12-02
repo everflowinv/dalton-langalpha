@@ -2898,6 +2898,16 @@ async def toggle_system_job(
                         ]
                     else:
                         old_routes = []
+                    # No stored data:<job> route and no explicit list in the active snapshot means the
+                    # job inherits data_task/default routes; keep that as None in the new snapshot.
+                    routes_inherited = (
+                        target not in stored_routes_map
+                        and normalized_routes_local is None
+                        and not (
+                            isinstance(active_snap, Mapping)
+                            and isinstance(active_snap.get("notify_routes"), list)
+                        )
+                    )
 
                     new_enabled = (
                         bool(enabled) if enabled is not None else old_enabled
@@ -2950,7 +2960,7 @@ async def toggle_system_job(
                         "changes": changes,
                         "snapshot": {
                             "enabled": new_enabled,
-                            "notify_routes": new_routes,
+                            "notify_routes": None if routes_inherited else new_routes,
                             "cron_expr": new_cron,
                             "timezone": new_tz,
                         },
