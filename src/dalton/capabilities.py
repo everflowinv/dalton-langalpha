@@ -1650,6 +1650,46 @@ def resolve_bridge_mcp_mode(
     return "conflict"
 
 
+_EXTRA_PLUGIN_REGISTRATION_CONFLICTS: dict[Path, tuple[str, ...]] = {}
+
+
+def _canonical_extra_plugin_dir(plugin_dir: Path | str) -> Path:
+    path = Path(plugin_dir).expanduser()
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def mark_extra_plugin_registration_conflict(
+    plugin_dir: Path | str,
+    conflicts: Iterable[str] = (),
+) -> None:
+    """Record an extra plugin rejected during research-host connector registration."""
+    _EXTRA_PLUGIN_REGISTRATION_CONFLICTS[_canonical_extra_plugin_dir(plugin_dir)] = tuple(
+        str(item) for item in conflicts if str(item)
+    )
+
+
+def clear_extra_plugin_registration_conflicts(
+    plugin_dirs: Iterable[Path | str] | None = None,
+) -> None:
+    """Clear recorded research-host registration conflicts for ``plugin_dirs`` (or all if ``None``)."""
+    if plugin_dirs is None:
+        _EXTRA_PLUGIN_REGISTRATION_CONFLICTS.clear()
+        return
+    for plugin_dir in plugin_dirs:
+        _EXTRA_PLUGIN_REGISTRATION_CONFLICTS.pop(_canonical_extra_plugin_dir(plugin_dir), None)
+
+
+def is_extra_plugin_registration_conflicted(spec: Any) -> bool:
+    """Return True if ``spec`` was rejected during research-host connector registration."""
+    plugin_dir = getattr(spec, "plugin_dir", None)
+    if plugin_dir is None:
+        return False
+    return _canonical_extra_plugin_dir(plugin_dir) in _EXTRA_PLUGIN_REGISTRATION_CONFLICTS
+
+
 def is_extra_plugin_enabled(
     spec: Any,
     *,
@@ -1677,6 +1717,9 @@ def is_extra_plugin_enabled(
         return False
 
     if getattr(spec, "server_name_conflict", False):
+        return False
+
+    if is_extra_plugin_registration_conflicted(spec):
         return False
 
     rc = getattr(spec, "research_connector", None)

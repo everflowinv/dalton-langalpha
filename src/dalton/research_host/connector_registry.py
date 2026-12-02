@@ -180,7 +180,7 @@ class ConnectorRegistry:
         if prefix in self.prefix_read_handlers:
             raise ValueError(f"Prefix read handler for {prefix!r} is already registered")
         existing_owner = self.prefix_to_source.get(prefix)
-        if existing_owner is not None and (norm_sid is None or existing_owner != norm_sid):
+        if existing_owner is not None and norm_sid is not None and existing_owner != norm_sid:
             raise ValueError(
                 f"Document prefix {prefix!r} is already registered to source {existing_owner!r}"
             )
@@ -383,9 +383,13 @@ def load_extra_plugin_connectors(
     from src.dalton.capabilities import (
         BATCH4_HOST_CONNECTOR_ROUTES,
         BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES,
+        clear_extra_plugin_registration_conflicts,
         extra_research_connector_specs,
+        mark_extra_plugin_registration_conflict,
     )
+    from src.dalton.plugin_loader import iter_extra_plugin_dirs
 
+    clear_extra_plugin_registration_conflicts(iter_extra_plugin_dirs(environ))
     reserved_routes = BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES | BATCH4_HOST_CONNECTOR_ROUTES
     loaded: list[str] = []
     for spec in extra_research_connector_specs(profile=profile, environ=environ):
@@ -402,6 +406,7 @@ def load_extra_plugin_connectors(
         try:
             mod_spec = importlib.util.spec_from_file_location(mod_name, entry_path)
             if mod_spec is None or mod_spec.loader is None:
+                mark_extra_plugin_registration_conflict(spec.plugin_dir, ("load_error",))
                 logger.warning("Cannot load extra plugin connector module from %s", entry_path)
                 continue
             mod = importlib.util.module_from_spec(mod_spec)
@@ -410,6 +415,7 @@ def load_extra_plugin_connectors(
             register_fn = getattr(mod, "register", None)
             if not callable(register_fn):
                 _restore_sys_module(mod_name, had_prev_mod=had_prev_mod, prev_mod=prev_mod)
+                mark_extra_plugin_registration_conflict(spec.plugin_dir, ("missing_register",))
                 logger.warning(
                     "Extra plugin connector %s does not define callable register(registry, config); skipping.",
                     entry_path,
@@ -432,6 +438,7 @@ def load_extra_plugin_connectors(
             )
             if conflicts:
                 _restore_sys_module(mod_name, had_prev_mod=had_prev_mod, prev_mod=prev_mod)
+                mark_extra_plugin_registration_conflict(spec.plugin_dir, conflicts)
                 logger.warning(
                     "Extra plugin connector %r (%s) attempted to overwrite existing/reserved registry keys (%s); "
                     "rejecting registration and treating plugin as disabled.",
@@ -443,8 +450,9 @@ def load_extra_plugin_connectors(
             _commit_staged_registry(registry, staging)
             loaded.append(rc.route_id)
             logger.info("Loaded extra plugin research-host connector: %s (%s)", rc.route_id, entry_path)
-        except Exception:
+        except Exception as exc:
             _restore_sys_module(mod_name, had_prev_mod=had_prev_mod, prev_mod=prev_mod)
+            mark_extra_plugin_registration_conflict(spec.plugin_dir, (f"exception:{type(exc).__name__}",))
             logger.exception(
                 "Failed to load extra plugin connector %r from %s; rolled back staged entries and left route unregistered.",
                 rc.route_id,
