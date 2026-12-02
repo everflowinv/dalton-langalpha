@@ -378,11 +378,13 @@ export interface ScriptAutomationRunRead extends ScriptExecutionRead {
 /** One row of the shared run page. */
 export type AutomationRunRead = AgentAutomationRunRead | ScriptAutomationRunRead;
 
-/** `{automations, total}` from `GET /api/v1/automations`. */
+/** `{automations, total, truncated?}` from `GET /api/v1/automations`. */
 export interface AutomationReadList {
   automations: AutomationRead[];
   /** Server total for the filter, not `automations.length`. */
   total: number;
+  /** True when an unpaginated `status=attention` read hit the server hard cap. */
+  truncated?: boolean;
 }
 
 /** `{executions, has_more}` from the feed and from one task's run page. */

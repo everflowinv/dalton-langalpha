@@ -1384,32 +1384,35 @@ describe('Step 2 UX: pinned Needs attention, search, running filter, paused coun
     expect(within(attn2).getByText(label('automation:stateDeliveryUnconfirmed'))).toBeInTheDocument();
   });
 
-  it('loads more inside pinned Needs attention using server total when exceeding first page', async () => {
-    const attnPage1 = agent({
+  it('renders unpaginated pinned Needs attention using real counts and displays 300-item truncation notice', async () => {
+    const attn1 = agent({
       automation_id: 'attn-1',
       name: 'Broken task 1',
       scope: 'personal',
       status: 'disabled',
       disable_reason: 'max_failures',
     });
-    const attnPage2 = agent({
-      automation_id: 'attn-51',
-      name: 'Broken task 51',
+    const attn2 = agent({
+      automation_id: 'attn-2',
+      name: 'Broken task 2',
       scope: 'personal',
       status: 'disabled',
       disable_reason: 'max_failures',
+    });
+    const active = agent({
+      automation_id: 'ok-1',
+      name: 'Healthy task 1',
+      scope: 'personal',
+      next_run_at: NEXT,
     });
 
     vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
       if (params?.includeDeleted) return emptyPage();
       if (params?.scope === 'personal' && params?.status === 'attention') {
-        if (params.offset === 50) {
-          return { data: { automations: [attnPage2], total: 65 } } as never;
-        }
-        return { data: { automations: [attnPage1], total: 65 } } as never;
+        return { data: { automations: [attn1, attn2], total: 2, truncated: true } } as never;
       }
       if (params?.scope === 'personal') {
-        return { data: { automations: [attnPage1], total: 70 } } as never;
+        return { data: { automations: [active, attn1], total: 70 } } as never;
       }
       return emptyPage();
     });
@@ -1417,23 +1420,17 @@ describe('Step 2 UX: pinned Needs attention, search, running filter, paused coun
     renderAt('/automations?view=manage');
 
     const attentionRegion = await screen.findByRole('region', { name: label('automation:groupAttention') });
-    // Heading and header census both use authoritative server total 65.
-    expect(within(attentionRegion).getByRole('heading', { level: 2 }).textContent).toContain('65');
-    expect(screen.getByRole('banner').textContent).toContain(label('automation:censusAttention', { count: 65 }));
+    // Pinned heading, header census, and regular scope heading all use the real filtered attention count (2).
+    expect(within(attentionRegion).getByRole('heading', { level: 2 }).textContent).toContain('2');
+    expect(screen.getByRole('banner').textContent).toContain(label('automation:censusAttention', { count: 2 }));
+    const personalRegion = screen.getByRole('region', { name: label('automation:groupMine') });
+    expect(within(personalRegion).getByRole('heading', { level: 2, name: new RegExp(label('automation:groupMine')) }).textContent).toContain('68');
 
-    const loadMoreAttn = within(attentionRegion).getByRole('button', {
-      name: new RegExp(label('automation:loadMoreRemaining', { count: 15 }).replace(/[()]/g, '\\$&')),
-    });
-    fireEvent.click(loadMoreAttn);
-
-    expect(await within(attentionRegion).findByRole('button', { name: /Broken task 51/ })).toBeInTheDocument();
+    // No pagination / load-more button inside Needs attention; shows 300-item truncation notice at bottom.
+    expect(within(attentionRegion).queryByRole('button', { name: /加载更多|Load more/ })).not.toBeInTheDocument();
+    expect(within(attentionRegion).getByText(label('automation:attentionTruncated', { limit: 300 }))).toBeInTheDocument();
     expect(within(attentionRegion).getByRole('button', { name: /Broken task 1/ })).toBeInTheDocument();
-    expect(api.listAutomationReads).toHaveBeenCalledWith({
-      scope: 'personal',
-      status: 'attention',
-      limit: 50,
-      offset: 50,
-    });
+    expect(within(attentionRegion).getByRole('button', { name: /Broken task 2/ })).toBeInTheDocument();
   });
 
   it('offers Dismiss for company agents and scripts, and hides delivery-failed Dismiss on Core when unsupported', async () => {
@@ -1557,5 +1554,33 @@ describe('Step 2 UX: pinned Needs attention, search, running filter, paused coun
     const searchInput = screen.getByRole('searchbox', { name: label('automation:searchPlaceholder') });
     fireEvent.change(searchInput, { target: { value: 'nonexistent-ticker' } });
     expect(screen.getByRole('status').textContent).toContain(label('automation:searchLoadedHint', { count: 4 }));
+  });
+
+  it('binds list scroll memory to the inner scopes scroller across Feed and Manage switches', async () => {
+    const active = agent({ automation_id: 'me-scroll', name: 'Scrollable desk', scope: 'personal', next_run_at: NEXT });
+    vi.mocked(api.listAutomations).mockResolvedValue({ data: { automations: [active], total: 1 } } as never);
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted || params?.status === 'attention') return emptyPage();
+      if (params?.scope === 'personal') return { data: { automations: [active], total: 1 } } as never;
+      return emptyPage();
+    });
+
+    renderAt('/automations?view=manage');
+    await screen.findByRole('button', { name: /Scrollable desk/ });
+
+    const innerScroller = document.querySelector('.automations-scopes-scroll') as HTMLDivElement;
+    expect(innerScroller).toBeTruthy();
+    innerScroller.scrollTop = 180;
+    fireEvent.scroll(innerScroller);
+
+    // Switch to Feed and back to Manage.
+    fireEvent.click(screen.getByRole('button', { name: label('automation:viewFeed') }));
+    await waitFor(() => expect(document.querySelector('.automations-scopes-scroll')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: label('automation:viewManage') }));
+
+    await screen.findByRole('button', { name: /Scrollable desk/ });
+    const restoredScroller = document.querySelector('.automations-scopes-scroll') as HTMLDivElement;
+    expect(restoredScroller).toBeTruthy();
+    expect(restoredScroller.scrollTop).toBe(180);
   });
 });

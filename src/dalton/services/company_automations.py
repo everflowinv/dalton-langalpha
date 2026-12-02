@@ -796,7 +796,11 @@ def agent_needs_attention(item: Any) -> bool:
         return False
     last = getattr(item, "last_execution", None)
     last_status = getattr(last, "status", None) if last is not None else None
-    is_running = getattr(item, "status", None) == "executing" or last_status in ("running", "pending")
+    is_waiting = last_status == "waiting"
+    is_running = (not is_waiting) and (
+        getattr(item, "status", None) == "executing"
+        or last_status in ("running", "pending")
+    )
     if is_running:
         return False
     dismissed = bool(getattr(last, "dismissed_at", None)) if last is not None else False
@@ -899,35 +903,28 @@ async def list_automations_for_scope(
             except Exception:
                 include_route_candidates = False
 
-        sql_limit = min(
-            max(offset + limit + 50, 100),
-            company_auto_db.ATTENTION_CANDIDATE_MAX_LIMIT,
-        )
-        rows, candidate_total = await company_auto_db.list_scope_attention_candidates_db(
+        rows = await company_auto_db.list_scope_attention_candidates_db(
             scope=scope,
             caller_user_id=principal.user_id,
             computer_id=principal.computer_id,
-            limit=sql_limit,
             include_dalton=dalton_enabled,
             include_route_warning_candidates=include_route_candidates,
             report_skill_regex=report_skill_regex,
         )
         if not rows:
-            return AutomationsListResponse(automations=[], total=0)
+            return AutomationsListResponse(automations=[], total=0, truncated=False)
         items = [AutomationResponse.model_validate(r) for r in rows]
         await populate_automation_notify_state(principal.user_id, items)
         await enrich_automations_with_delivery_summary(items)
         await populate_report_and_route_warnings(items)
         filtered = [item for item in items if agent_needs_attention(item)]
-        dropped = len(items) - len(filtered)
-        total = (
-            len(filtered)
-            if len(rows) < sql_limit
-            else max(len(filtered), candidate_total - dropped)
-        )
+        cap = company_auto_db.ATTENTION_MAX_RESULTS
+        truncated = len(filtered) > cap
+        result = filtered[:cap]
         return AutomationsListResponse(
-            automations=filtered[offset : offset + limit],
-            total=total,
+            automations=result,
+            total=len(result),
+            truncated=truncated,
         )
 
     rows, total = await company_auto_db.list_automations_for_scope_db(

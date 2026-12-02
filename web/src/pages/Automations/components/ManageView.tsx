@@ -15,7 +15,7 @@ import { PANE_CROSSFADE } from '../utils/motion';
 import { configVersionOf, isCompanyTask, isDeletedTask, isScriptTask, type ManageTask } from '../utils/taskKind';
 import AutomationInlineForm, { type AutomationInlineFormProps } from './AutomationInlineForm';
 import AutomationInspector from './AutomationInspector';
-import { ManageScopes, type AttentionPinnedMeta, type ScopePage } from './ManageScopes'; // DALTON-HOOK(automations-ux)
+import { ManageScopes, type ScopePage } from './ManageScopes'; // DALTON-HOOK(automations-ux)
 import ScriptInspector from './ScriptInspector';
 import ScriptScheduleForm, { type ScriptScheduleFormProps } from './ScriptScheduleForm';
 import './ManageView.css';
@@ -44,9 +44,9 @@ export type ManageSelection =
 // DALTON-HOOK(company-automations): scope groups, the current detail version, and permission callbacks for the open task.
 interface ManageViewProps {
   pages: ScopePage[];
-  // DALTON-HOOK(automations-ux): cross-scope pinned Needs attention items and pagination state
+  // DALTON-HOOK(automations-ux): cross-scope pinned Needs attention items and cap indicator
   attentionTasks?: AutomationRead[];
-  attentionMeta?: AttentionPinnedMeta;
+  attentionTruncated?: boolean;
   readings: Map<string, WatchedReading>;
   selection: ManageSelection;
   /** Company writes use the open detail's version, never a list row's. */
@@ -72,7 +72,7 @@ interface ManageViewProps {
 export default function ManageView({
   pages,
   attentionTasks = [],
-  attentionMeta,
+  attentionTruncated = false,
   readings,
   selection,
   writeVersion,
@@ -175,14 +175,15 @@ export default function ManageView({
   const list = (
     <ManageScopes
       pages={pages}
-      // DALTON-HOOK(automations-ux): pass pinned attention tasks, pagination meta, and scroll-reveal handler
+      // DALTON-HOOK(automations-ux): pass pinned attention tasks, cap flag, and inner scroller ref/listener
       attentionTasks={attentionTasks}
-      attentionMeta={attentionMeta}
+      attentionTruncated={attentionTruncated}
       readings={readings}
       selectedId={form ? null : selection.kind === 'chosen' || (!isMobile && selection.kind === 'first') ? selection.task.automation_id : null}
       onSelect={(id) => onSelect(id)}
       keyboardNav={!isMobile && !form}
       activeScope={activeScope}
+      scopesScrollRef={listRef}
       onScopesScroll={revealListScroll}
     />
   );
@@ -205,10 +206,8 @@ export default function ManageView({
   return (
     <div className="automations-manage">
       <motion.div
-        ref={listRef}
         layoutScroll
-        className="automations-manage-list automations-scroller"
-        onScroll={revealListScroll}
+        className="automations-manage-list"
       >
         {list}
       </motion.div>

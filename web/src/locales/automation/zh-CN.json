@@ -407,5 +407,6 @@
   "searchEmpty": "当前筛选下暂无匹配任务",
   "searchLoadedHint": "已加载 {{count}} 条，加载更多以继续搜索",
   "scopeAllInAttention": "该组任务已置顶至「需要处理」",
-  "scopePageInAttention": "当前页任务已置顶，可加载更多查看其余任务"
+  "scopePageInAttention": "当前页任务已置顶，可加载更多查看其余任务",
+  "attentionTruncated": "只显示前 {{limit}} 条"
 }

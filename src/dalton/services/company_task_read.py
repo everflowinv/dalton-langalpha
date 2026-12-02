@@ -349,7 +349,7 @@ async def list_company_automations(
     include_deleted: bool = False,
 ) -> AutomationsListResponse:
     """Merge company agents and manifest scripts, then sort and page once."""
-    from src.dalton.database.company_automations import ATTENTION_CANDIDATE_MAX_LIMIT
+    from src.dalton.database.company_automations import ATTENTION_MAX_RESULTS
     from src.dalton.services.company_automations import (
         agent_needs_attention,
         populate_report_and_route_warnings,
@@ -376,22 +376,19 @@ async def list_company_automations(
 
             report_skill_regex = report_skill_sql_regex()
 
-        sql_limit = min(max(offset + limit + 50, 100), ATTENTION_CANDIDATE_MAX_LIMIT)
         dismissed_ids = list(dismissals.keys())
-        agent_rows, agent_cand_total = await company_data_db.list_company_attention_agent_rows(
+        agent_rows = await company_data_db.list_company_attention_agent_rows(
             dismissed_execution_ids=dismissed_ids,
             include_dalton=dalton_enabled,
             report_skill_regex=report_skill_regex,
-            limit=sql_limit,
         )
-        script_rows, script_cand_total = await company_data_db.list_company_attention_script_rows(
+        script_rows = await company_data_db.list_company_attention_script_rows(
             keys,
             dismissed_execution_ids=dismissed_ids,
             include_dalton=dalton_enabled,
-            limit=sql_limit,
         )
         if not agent_rows and not script_rows:
-            return AutomationsListResponse(automations=[], total=0)
+            return AutomationsListResponse(automations=[], total=0, truncated=False)
 
         route_map = await _legacy_routes_by_job(script_rows) if script_rows else {}
         items: list[AutomationResponse | ScriptAutomationResponse] = [
@@ -423,16 +420,12 @@ async def list_company_automations(
             )
         ]
         ordered = sorted(filtered, key=company_catalog_sort_key)
-        hit_cap = len(agent_rows) >= sql_limit or len(script_rows) >= sql_limit
-        dropped = len(items) - len(ordered)
-        total = (
-            max(len(ordered), agent_cand_total + script_cand_total - dropped)
-            if hit_cap
-            else len(ordered)
-        )
+        truncated = len(ordered) > ATTENTION_MAX_RESULTS
+        result = ordered[:ATTENTION_MAX_RESULTS]
         return AutomationsListResponse(
-            automations=ordered[offset : offset + limit],
-            total=total,
+            automations=result,
+            total=len(result),
+            truncated=truncated,
         )
 
     agent_rows = await company_data_db.list_company_agent_rows(

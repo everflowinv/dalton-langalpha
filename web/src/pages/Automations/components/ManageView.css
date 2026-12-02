@@ -193,6 +193,11 @@
   color: var(--color-text-primary);
 }
 
+.automations-attention-truncated {
+  margin-top: 6px;
+  padding-left: 8px;
+}
+
 .automations-scope {
   margin-bottom: 20px;
 }

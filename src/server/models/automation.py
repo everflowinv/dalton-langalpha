@@ -1051,6 +1051,8 @@ class AutomationsListResponse(BaseModel):
 
     automations: List[AutomationReadResponse]
     total: int
+    # DALTON-HOOK(automations-ux): true when an unpaginated status=attention read hits the hard cap
+    truncated: bool = False
 
 
 class AutomationRunResponse(AutomationExecutionResponse):

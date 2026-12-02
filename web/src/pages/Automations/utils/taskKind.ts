@@ -163,10 +163,7 @@ export function taskMatchesSearch(task: ManageTask, rawQuery: string): boolean {
 }
 
 /** Unified census across agent and script tasks, derived directly from `taskGroup` and `taskIsLive`. */
-export function manageTaskCensus(
-  tasks: readonly ManageTask[],
-  options?: { attentionTotalOverride?: number },
-): AutomationCensus {
+export function manageTaskCensus(tasks: readonly ManageTask[]): AutomationCensus {
   const census: AutomationCensus = { running: 0, attention: 0, scheduled: 0, watching: 0, paused: 0, off: 0, finished: 0 };
   for (const task of tasks) {
     if (taskIsLive(task)) census.running += 1;
@@ -176,9 +173,6 @@ export function manageTaskCensus(
     else if (group === 'watching') census.watching += 1;
     else if (group === 'paused') census.paused += 1;
     else if (group === 'finished') census.finished += 1;
-  }
-  if (options?.attentionTotalOverride != null) {
-    census.attention = Math.max(census.attention, options.attentionTotalOverride);
   }
   return census;
 }

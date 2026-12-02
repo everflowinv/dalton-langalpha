@@ -34,26 +34,16 @@ import { AutomationList } from './AutomationList';
 import { StatusGlyph } from './StatusMark';
 
 export const MANAGE_PAGE_SIZE = 50;
-export const ATTENTION_PAGE_SIZE = 50;
+export const ATTENTION_MAX_ITEMS = 300;
 const FOLD_COMPANY_PAUSED_OVER = 3;
-
-export interface AttentionPinnedMeta {
-  /** Authoritative server total across visible scopes. */
-  total: number;
-  hasMore: boolean;
-  remaining: number;
-  isLoadingMore: boolean;
-  isLoadMoreError: boolean;
-  onLoadMore: () => void;
-}
 
 export interface ScopePage {
   scope: 'company' | 'personal' | 'research_tracking';
   titleKey: string;
   tasks: AutomationRead[];
   total: number;
-  /** Server-reported Needs attention count for this scope so the regular heading excludes pinned items. */
-  attentionTotal?: number;
+  /** Real pinned Needs attention count for this scope so the regular heading excludes pinned items. */
+  attentionCount?: number;
   hasMore: boolean;
   remaining: number;
   isLoading: boolean;
@@ -73,16 +63,18 @@ export interface ScopePage {
 
 interface ManageScopesProps {
   pages: ScopePage[];
-  /** Cross-scope tasks needing attention, fetched independently of scope pagination. */
+  /** Cross-scope tasks needing attention, fetched unpaginated with a 300-item hard cap. */
   attentionTasks?: AutomationRead[];
-  /** Server total and progressive load-more state for the pinned Needs attention section. */
-  attentionMeta?: AttentionPinnedMeta;
+  /** True when the server truncated any scope's Needs attention result at the 300-item cap. */
+  attentionTruncated?: boolean;
   readings: Map<string, WatchedReading>;
   selectedId: string | null;
   onSelect: (id: string) => void;
   keyboardNav?: boolean;
   /** The group named by `?scope=`. Null when the URL does not name one. */
   activeScope?: ScopePage['scope'] | null;
+  /** Ref attached to the inner scrolling container for scroll-position memory. */
+  scopesScrollRef?: React.RefObject<HTMLDivElement | null>;
   /** Optional scroll listener for scroll-reveal styling on the scopes scroller. */
   onScopesScroll?: React.UIEventHandler<HTMLDivElement>;
 }
@@ -92,12 +84,13 @@ const EMPTY_ATTENTION: AutomationRead[] = [];
 export function ManageScopes({
   pages,
   attentionTasks = EMPTY_ATTENTION,
-  attentionMeta,
+  attentionTruncated = false,
   readings,
   selectedId,
   onSelect,
   keyboardNav = false,
   activeScope = null,
+  scopesScrollRef,
   onScopesScroll,
 }: ManageScopesProps) {
   const { t } = useTranslation();
@@ -153,7 +146,7 @@ export function ManageScopes({
 
   const { loadedForSearch, hasUnloadedForSearch } = useMemo(() => {
     const seen = new Set<string>();
-    let hasMore = Boolean(attentionMeta?.hasMore);
+    let hasMore = false;
     for (const task of attentionTasks) seen.add(task.automation_id);
     for (const page of pages) {
       if (page.isForbidden) continue;
@@ -161,11 +154,9 @@ export function ManageScopes({
       for (const task of page.tasks) seen.add(task.automation_id);
     }
     return { loadedForSearch: seen.size, hasUnloadedForSearch: hasMore };
-  }, [attentionMeta?.hasMore, attentionTasks, pages]);
+  }, [attentionTasks, pages]);
 
-  const attentionHeadingCount = hasFilter
-    ? visibleAttention.length
-    : Math.max(attentionTasks.length, attentionMeta?.total ?? attentionTasks.length);
+  const attentionHeadingCount = hasFilter ? visibleAttention.length : attentionTasks.length;
 
   const personal = pages.find((page) => page.scope === 'personal');
   const research = pages.find((page) => page.scope === 'research_tracking');
@@ -253,7 +244,7 @@ export function ManageScopes({
           </p>
         )}
 
-        {(visibleAttention.length > 0 || (!hasFilter && Boolean(attentionMeta?.hasMore))) && (
+        {visibleAttention.length > 0 && (
           <section
             className="automations-attention-pinned"
             data-section="attention"
@@ -270,12 +261,16 @@ export function ManageScopes({
               selectedId={selectedId}
               onSelect={onSelect}
             />
-            {attentionMeta?.hasMore && <AttentionLoadMore meta={attentionMeta} />}
+            {attentionTruncated && (
+              <p className="automations-quiet-note automations-attention-truncated">
+                {t('automation:attentionTruncated', { limit: ATTENTION_MAX_ITEMS })}
+              </p>
+            )}
           </section>
         )}
       </div>
 
-      <div className="automations-scopes-scroll automations-scroller" onScroll={onScopesScroll}>
+      <div ref={scopesScrollRef} className="automations-scopes-scroll automations-scroller" onScroll={onScopesScroll}>
         {pages.map((page) => {
           const filteredTasks =
             page.scope === 'personal'
@@ -285,7 +280,7 @@ export function ManageScopes({
                 : filterScopeTasks(page);
           const regularTotal = page.showingDeleted
             ? page.total
-            : Math.max(filteredTasks.length, page.total - (page.attentionTotal ?? 0));
+            : Math.max(filteredTasks.length, page.total - (page.attentionCount ?? 0));
           const headingCount = hasFilter ? filteredTasks.length : regularTotal;
           const allPinnedToAttention =
             !page.showingDeleted &&
@@ -653,29 +648,6 @@ function CompanyRows({
         </div>
       )}
     </>
-  );
-}
-
-function AttentionLoadMore({ meta }: { meta: AttentionPinnedMeta }) {
-  const { t } = useTranslation();
-  const group = t('automation:groupAttention');
-  const labelText = meta.isLoadingMore
-    ? t('automation:loadingMore')
-    : meta.isLoadMoreError
-      ? t('automation:loadMoreFailed')
-      : t('automation:loadMoreRemaining', { count: meta.remaining });
-  return (
-    <div className="automations-scope-pager">
-      <button
-        type="button"
-        className="automation-link automations-load-more"
-        disabled={meta.isLoadingMore}
-        aria-label={`${labelText} ${group}`}
-        onClick={meta.onLoadMore}
-      >
-        {labelText}
-      </button>
-    </div>
   );
 }
 

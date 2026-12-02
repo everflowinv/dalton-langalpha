@@ -410,5 +410,6 @@
   "searchEmpty": "No matching automations",
   "searchLoadedHint": "Loaded {{count}} items — load more to search the rest",
   "scopeAllInAttention": "All tasks here are pinned under Needs attention",
-  "scopePageInAttention": "Items on this page are in Needs attention — load more to see the rest"
+  "scopePageInAttention": "Items on this page are in Needs attention — load more to see the rest",
+  "attentionTruncated": "Showing first {{limit}} items"
 }

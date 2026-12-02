@@ -208,6 +208,13 @@ def test_agent_needs_attention_covers_delivery_failed_and_warnings() -> None:
     assert not company_automations.agent_needs_attention(
         _agent_response("a8", status="executing", last_status="failed")
     )
+    # Waiting price automation (status=executing, last_execution.status=waiting) mirrors frontend needsAttention.
+    assert company_automations.agent_needs_attention(
+        _agent_response("a9", status="executing", last_status="waiting", route_warning="Route pending")
+    )
+    assert not company_automations.agent_needs_attention(
+        _agent_response("a10", status="executing", last_status="waiting")
+    )
 
 
 def test_script_needs_attention_respects_viewer_dismissal() -> None:
@@ -262,7 +269,7 @@ async def test_route_warning_recomputed_consistently_on_list_and_attention_reope
     )
     list_attention_mock = create_autospec(
         company_auto_db.list_scope_attention_candidates_db,
-        return_value=([saved_row], 1),
+        return_value=[saved_row],
     )
     monkeypatch.setattr(company_auto_db, "list_automations_for_scope_db", list_regular_mock)
     monkeypatch.setattr(company_auto_db, "list_scope_attention_candidates_db", list_attention_mock)
@@ -305,6 +312,7 @@ async def test_route_warning_recomputed_consistently_on_list_and_attention_reope
     assert "feishu:chat:oc_research_group" in regular_resp.automations[0].route_warning
 
     assert attention_resp.total == 1
+    assert attention_resp.truncated is False
     assert len(attention_resp.automations) == 1
     assert attention_resp.automations[0].route_warning == regular_resp.automations[0].route_warning
 
@@ -419,12 +427,13 @@ async def test_scope_attention_enriches_delivery_from_real_notify_ledger_and_bou
     assert resp.automations[0].last_execution.delivery_summary is not None
     assert resp.automations[0].last_execution.delivery_summary.status == "failed"
 
-    # Verify SQL filtered in DB by status/delivery/warning and bounded with LIMIT.
-    assert len(executed_sqls) == 2
-    select_sql = executed_sqls[1][0]
-    assert "LIMIT %s" in select_sql
+    # Verify SQL filtered in DB by status/delivery/warning without truncating candidates via LIMIT.
+    assert len(executed_sqls) == 1
+    select_sql = executed_sqls[0][0]
+    assert "LIMIT %s" not in select_sql
     assert "dalton_notify_deliveries" in select_sql
     assert "automations.status = 'disabled'" in select_sql
+    assert "COALESCE(le.last_execution->>'status', '') = 'waiting'" in select_sql
 
 
 @pytest.mark.asyncio
@@ -455,11 +464,11 @@ async def test_company_attention_uses_bounded_db_queries_not_full_catalog(
 
     attn_agents_mock = create_autospec(
         company_data_db.list_company_attention_agent_rows,
-        return_value=([], 0),
+        return_value=[],
     )
     attn_scripts_mock = create_autospec(
         company_data_db.list_company_attention_script_rows,
-        return_value=([], 0),
+        return_value=[],
     )
     monkeypatch.setattr(company_data_db, "list_company_attention_agent_rows", attn_agents_mock)
     monkeypatch.setattr(company_data_db, "list_company_attention_script_rows", attn_scripts_mock)
@@ -474,6 +483,7 @@ async def test_company_attention_uses_bounded_db_queries_not_full_catalog(
     )
 
     assert resp.total == 0
+    assert resp.truncated is False
     assert resp.automations == []
     attn_agents_mock.assert_awaited_once()
     attn_scripts_mock.assert_awaited_once()
@@ -743,3 +753,277 @@ async def test_try_dismiss_delivery_failed_execution(
         )
         is False
     )
+
+
+@pytest.mark.asyncio
+async def test_attention_returns_older_failure_behind_101_healthy_report_profile_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """101 newer healthy report_profile tasks must not hide an older failed task; total=1."""
+    healthy_meta = {
+        "report_profile": {
+            "profile": "ai-finance-daily",
+            "report_targets": ["feishu:user:ou_self"],
+            "failure_targets": [],
+        }
+    }
+    healthy_rows: list[dict[str, Any]] = []
+    for idx in range(101):
+        row = _agent_row(
+            f"healthy-rp-{idx}",
+            scope="personal",
+            instruction="Run dalton-ai-finance-daily report.",
+            metadata=healthy_meta,
+        )
+        row["created_at"] = NOW - timedelta(minutes=idx)
+        row["updated_at"] = NOW - timedelta(minutes=idx)
+        healthy_rows.append(row)
+
+    failed_aid = _uid("auto-older-failed")
+    failed_eid = _uid("exec-older-failed")
+    older_ts = NOW - timedelta(days=5)
+    older_failed_row = _agent_row(
+        "older-failed",
+        scope="personal",
+        last_execution={
+            "automation_execution_id": failed_eid,
+            "automation_id": failed_aid,
+            "status": "failed",
+            "scheduled_at": older_ts,
+            "started_at": older_ts,
+            "completed_at": older_ts,
+            "created_at": older_ts,
+            "delivery_result": None,
+            "dismissed_at": None,
+        },
+    )
+    older_failed_row["automation_id"] = failed_aid
+    older_failed_row["created_at"] = older_ts
+    older_failed_row["updated_at"] = older_ts
+
+    all_candidates = [*healthy_rows, older_failed_row]
+
+    class _FakeCursor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def execute(self, sql: str, _params=None):
+            assert "LIMIT %s" not in sql
+
+        async def fetchall(self):
+            return all_candidates
+
+    class _FakeConn:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def cursor(self, **_kwargs):
+            return _FakeCursor()
+
+    monkeypatch.setattr(company_auto_db, "get_db_connection", lambda _conn=None: _FakeConn())
+    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
+    monkeypatch.setattr(execution_delivery_status, "is_dalton_enabled", lambda: False)
+    monkeypatch.setattr(
+        "src.dalton.notify.dispatch.populate_automation_notify_state",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(report_delivery, "resolve_dalton_notify_enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "src.dalton.llm.model_prefs.resolve_dalton_notify_enabled",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(report_delivery, "resolve_dalton_notify_overrides", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        report_delivery,
+        "resolve_dalton_notify_targets",
+        AsyncMock(return_value=["feishu:user:ou_self"]),
+    )
+    monkeypatch.setattr(
+        report_delivery,
+        "resolve_dalton_notify_routes",
+        AsyncMock(
+            return_value={
+                f"automation:{row['automation_id']}": ["feishu:user:ou_self"]
+                for row in healthy_rows
+            }
+        ),
+    )
+    monkeypatch.setattr("src.dalton.access_tiers.is_internal_or_admin", AsyncMock(return_value=True))
+
+    principal = SimpleNamespace(user_id="user-1", computer_id=None)
+    resp = await company_automations.list_automations_for_scope(
+        principal,  # type: ignore[arg-type]
+        scope="personal",
+        status="attention",
+        limit=50,
+        offset=0,
+    )
+
+    assert resp.total == 1
+    assert resp.truncated is False
+    assert [str(item.automation_id) for item in resp.automations] == [failed_aid]
+
+
+@pytest.mark.asyncio
+async def test_attention_hard_cap_300_sets_truncated_for_scope_and_company(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exceeding 300 real attention items returns first 300, total=300, truncated=True."""
+    disabled_rows = [
+        _agent_row(f"cap-{idx}", scope="personal", status="disabled")
+        for idx in range(305)
+    ]
+    monkeypatch.setattr(
+        company_auto_db,
+        "list_scope_attention_candidates_db",
+        create_autospec(company_auto_db.list_scope_attention_candidates_db, return_value=disabled_rows),
+    )
+    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
+    monkeypatch.setattr(
+        "src.dalton.notify.dispatch.populate_automation_notify_state",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        execution_delivery_status,
+        "enrich_automations_with_delivery_summary",
+        AsyncMock(return_value=None),
+    )
+
+    principal = SimpleNamespace(user_id="user-1", computer_id=None)
+    resp = await company_automations.list_automations_for_scope(
+        principal,  # type: ignore[arg-type]
+        scope="personal",
+        status="attention",
+        limit=50,
+        offset=0,
+    )
+    assert len(resp.automations) == 300
+    assert resp.total == 300
+    assert resp.truncated is True
+
+    # Company scope applies the same 300-item hard cap.
+    from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
+
+    company_rows = [
+        _agent_row(
+            f"co-cap-{idx}",
+            user_id=COMPANY_SYSTEM_USER_ID,
+            scope="company",
+            status="disabled",
+            notify_storage_mode="task_row",
+            notify_enabled=True,
+            notify_routes=[],
+        )
+        for idx in range(305)
+    ]
+    monkeypatch.setattr(company_task_read, "require_company_scope_read_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(company_task_read, "_require_complete_manifest", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        company_data_db,
+        "load_viewer_company_dismissals",
+        create_autospec(company_data_db.load_viewer_company_dismissals, return_value={}),
+    )
+    monkeypatch.setattr(
+        company_data_db,
+        "list_company_attention_agent_rows",
+        create_autospec(company_data_db.list_company_attention_agent_rows, return_value=company_rows),
+    )
+    monkeypatch.setattr(
+        company_data_db,
+        "list_company_attention_script_rows",
+        create_autospec(company_data_db.list_company_attention_script_rows, return_value=[]),
+    )
+
+    co_resp = await company_task_read.list_company_automations(
+        principal,  # type: ignore[arg-type]
+        status="attention",
+        limit=50,
+        offset=0,
+    )
+    assert len(co_resp.automations) == 300
+    assert co_resp.total == 300
+    assert co_resp.truncated is True
+
+
+@pytest.mark.asyncio
+async def test_waiting_price_task_with_route_warning_enters_attention_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A triggered price task in executing+waiting with route_warning enters attention candidates."""
+    sql_predicate, _params = company_auto_db.build_agent_attention_sql_predicate(
+        include_dalton=True,
+        include_route_warning_candidates=True,
+    )
+    assert "COALESCE(le.last_execution->>'status', '') = 'waiting'" in sql_predicate
+    assert "automations.status <> 'executing'" in sql_predicate
+
+    aid = _uid("auto-waiting-price")
+    eid = _uid("exec-waiting-price")
+    waiting_row = _agent_row(
+        "waiting-price",
+        scope="personal",
+        status="executing",
+        instruction="Run dalton-ai-finance-daily report.",
+        metadata={
+            "report_profile": {
+                "profile": "ai-finance-daily",
+                "report_targets": ["feishu:chat:oc_missing_route"],
+                "failure_targets": [],
+            }
+        },
+        last_execution={
+            "automation_execution_id": eid,
+            "automation_id": aid,
+            "status": "waiting",
+            "scheduled_at": NOW,
+            "started_at": NOW,
+            "completed_at": None,
+            "created_at": NOW,
+            "delivery_result": None,
+            "dismissed_at": None,
+        },
+    )
+    waiting_row["automation_id"] = aid
+    waiting_row["trigger_type"] = "price"
+    waiting_row["cron_expression"] = None
+
+    monkeypatch.setattr(
+        company_auto_db,
+        "list_scope_attention_candidates_db",
+        create_autospec(company_auto_db.list_scope_attention_candidates_db, return_value=[waiting_row]),
+    )
+    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
+    monkeypatch.setattr(execution_delivery_status, "is_dalton_enabled", lambda: False)
+    monkeypatch.setattr(
+        "src.dalton.notify.dispatch.populate_automation_notify_state",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(report_delivery, "resolve_dalton_notify_enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "src.dalton.llm.model_prefs.resolve_dalton_notify_enabled",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(report_delivery, "resolve_dalton_notify_overrides", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        report_delivery,
+        "resolve_dalton_notify_targets",
+        AsyncMock(return_value=["feishu:user:ou_self"]),
+    )
+    monkeypatch.setattr(report_delivery, "resolve_dalton_notify_routes", AsyncMock(return_value={}))
+    monkeypatch.setattr("src.dalton.access_tiers.is_internal_or_admin", AsyncMock(return_value=True))
+
+    principal = SimpleNamespace(user_id="user-1", computer_id=None)
+    resp = await company_automations.list_automations_for_scope(
+        principal,  # type: ignore[arg-type]
+        scope="personal",
+        status="attention",
+    )
+    assert resp.total == 1
+    assert [str(item.automation_id) for item in resp.automations] == [aid]
+    assert resp.automations[0].route_warning

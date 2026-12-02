@@ -99,17 +99,12 @@ async def list_company_attention_agent_rows(
     dismissed_execution_ids: list[str] | None = None,
     include_dalton: bool = True,
     report_skill_regex: str | None = None,
-    limit: int = 100,
     conn: Any = None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Return bounded DB-filtered company agent rows that may need attention, plus candidate total."""
-    from src.dalton.database.company_automations import (
-        ATTENTION_CANDIDATE_MAX_LIMIT,
-        build_agent_attention_sql_predicate,
-    )
+) -> list[dict[str, Any]]:
+    """Return all DB-filtered company agent rows that may need attention."""
+    from src.dalton.database.company_automations import build_agent_attention_sql_predicate
     from src.server.database.automation import AUTOMATION_COLUMNS, _last_execution_join
 
-    safe_limit = max(1, min(int(limit), ATTENTION_CANDIDATE_MAX_LIMIT))
     attention_sql, attention_params = build_agent_attention_sql_predicate(
         include_dalton=include_dalton,
         include_route_warning_candidates=include_dalton,
@@ -129,30 +124,16 @@ async def list_company_attention_agent_rows(
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 f"""
-                SELECT COUNT(*) AS cnt
-                FROM automations
-                {join_sql}
-                WHERE {where_clause}
-                """,
-                tuple(params),
-            )
-            count_row = await cur.fetchone()
-            total = int((count_row or {}).get("cnt", 0))
-            if total == 0:
-                return [], 0
-            await cur.execute(
-                f"""
                 SELECT {AUTOMATION_COLUMNS}, le.last_execution
                 FROM automations
                 {join_sql}
                 WHERE {where_clause}
                 ORDER BY automations.updated_at DESC, automations.automation_id ASC
-                LIMIT %s
                 """,
-                (*params, safe_limit),
+                tuple(params),
             )
             rows = await cur.fetchall()
-    return [dict(row) for row in rows], total
+    return [dict(row) for row in rows]
 
 
 async def list_company_attention_script_rows(
@@ -160,15 +141,11 @@ async def list_company_attention_script_rows(
     *,
     dismissed_execution_ids: list[str] | None = None,
     include_dalton: bool = True,
-    limit: int = 100,
     conn: Any = None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Return bounded DB-filtered company script definitions with their latest run that may need attention."""
-    from src.dalton.database.company_automations import ATTENTION_CANDIDATE_MAX_LIMIT
-
+) -> list[dict[str, Any]]:
+    """Return all DB-filtered company script definitions with their latest run that may need attention."""
     if not job_keys:
-        return [], 0
-    safe_limit = max(1, min(int(limit), ATTENTION_CANDIDATE_MAX_LIMIT))
+        return []
     cleaned_dismissed = [
         str(eid).strip().lower()
         for eid in (dismissed_execution_ids or [])
@@ -253,19 +230,6 @@ async def list_company_attention_script_rows(
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 f"""
-                SELECT COUNT(*) AS cnt
-                FROM dalton_data_task_defs d
-                {lateral_sql}
-                WHERE {where_clause}
-                """,
-                tuple(params),
-            )
-            count_row = await cur.fetchone()
-            total = int((count_row or {}).get("cnt", 0))
-            if total == 0:
-                return [], 0
-            await cur.execute(
-                f"""
                 SELECT
                     d.job_key,
                     d.title,
@@ -305,12 +269,11 @@ async def list_company_attention_script_rows(
                 {lateral_sql}
                 WHERE {where_clause}
                 ORDER BY d.updated_at DESC, d.job_key ASC
-                LIMIT %s
                 """,
-                (*params, safe_limit),
+                tuple(params),
             )
             rows = await cur.fetchall()
-    return [dict(row) for row in rows], total
+    return [dict(row) for row in rows]
 
 
 async def get_company_agent_execution_by_id(

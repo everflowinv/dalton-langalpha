@@ -241,7 +241,7 @@ async def list_automations_for_scope_db(
             return [dict(r) for r in rows], total
 
 
-ATTENTION_CANDIDATE_MAX_LIMIT = 500
+ATTENTION_MAX_RESULTS = 300
 
 
 def build_agent_attention_sql_predicate(
@@ -364,10 +364,14 @@ def build_agent_attention_sql_predicate(
                     " AND jsonb_typeof(automations.metadata->'report_profile') = 'object')"
                 )
 
+    not_running_sql = (
+        "(COALESCE(le.last_execution->>'status', '') = 'waiting'"
+        " OR (automations.status <> 'executing'"
+        " AND COALESCE(le.last_execution->>'status', '') NOT IN ('running', 'pending')))"
+    )
     base_sql = (
         "automations.status <> 'paused'"
-        " AND automations.status <> 'executing'"
-        " AND (le.last_execution IS NULL OR COALESCE(le.last_execution->>'status', '') NOT IN ('running', 'pending'))"
+        f" AND {not_running_sql}"
         f" AND ({' OR '.join(or_parts)})"
     )
     return base_sql, params
@@ -378,20 +382,18 @@ async def list_scope_attention_candidates_db(
     scope: AutomationScope,
     caller_user_id: str,
     computer_id: str | None = None,
-    limit: int = 100,
     include_dalton: bool = True,
     include_route_warning_candidates: bool = False,
     report_skill_regex: str | None = None,
     conn: Any = None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Read bounded DB-filtered attention candidates and total candidate count for a user scope."""
+) -> list[dict[str, Any]]:
+    """Read all DB-filtered attention candidates for a user scope."""
     from src.server.database.automation import (
         AUTOMATION_COLUMNS,
         _last_execution_computer_params,
         _last_execution_join,
     )
 
-    safe_limit = max(1, min(int(limit), ATTENTION_CANDIDATE_MAX_LIMIT))
     attention_sql, attention_params = build_agent_attention_sql_predicate(
         include_dalton=include_dalton,
         include_route_warning_candidates=include_route_warning_candidates,
@@ -424,31 +426,16 @@ async def list_scope_attention_candidates_db(
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 f"""
-                SELECT COUNT(*) AS cnt
-                FROM automations
-                {join_sql}
-                WHERE {where_clause}
-                """,
-                (*reach_params, *params),
-            )
-            count_row = await cur.fetchone()
-            total = int((count_row or {}).get("cnt", 0))
-            if total == 0:
-                return [], 0
-
-            await cur.execute(
-                f"""
                 SELECT {AUTOMATION_COLUMNS}, le.last_execution
                 FROM automations
                 {join_sql}
                 WHERE {where_clause}
                 ORDER BY automations.created_at DESC, automations.automation_id DESC
-                LIMIT %s
                 """,
-                (*reach_params, *params, safe_limit),
+                (*reach_params, *params),
             )
             rows = await cur.fetchall()
-            return [dict(r) for r in rows], total
+            return [dict(r) for r in rows]
 
 
 async def get_automation_history_row(
