@@ -1069,12 +1069,13 @@ def test_real_image_worker_entry_accepts_wechat_mp_without_research_connector(
     monkeypatch.setenv("DALTON_RESEARCH_CODE", str(CODE_ROOT))
     monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
     monkeypatch.setenv("APP_ENV", "everflow")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
     monkeypatch.delenv("DALTON_PROFILE", raising=False)
     monkeypatch.delenv("DALTON_PLUGIN_WECHAT_MP_ENABLED", raising=False)
 
-    # 1. Plugin declares image_source without research_connector
+    # 1. Plugin declares both image_source and research_connector
     assert "wechat-mp" in extra_image_source_ids()
-    assert all(spec.plugin_name != "dalton-wechat-mp" for spec in extra_research_connector_specs())
+    assert any(spec.plugin_name == "dalton-wechat-mp" for spec in extra_research_connector_specs())
 
     # 2. Enqueue a real wechat-mp image job and run the real research_images.py main() worker entrypoint
     scripts_dir = str(CODE_ROOT / "scripts")
@@ -1690,6 +1691,7 @@ def test_subprocess_image_worker_starts_without_pyyaml(tmp_path: Path) -> None:
     env["DALTON_RESEARCH_CODE"] = str(CODE_ROOT)
     env["DALTON_RESEARCH_HOME"] = str(tmp_path / "research_home")
     env["APP_ENV"] = "everflow"
+    env["DALTON_RESEARCH_HOST_URL"] = "http://127.0.0.1:8951"
     env.pop("DALTON_PROFILE", None)
     env.pop("DALTON_PLUGIN_WECHAT_MP_ENABLED", None)
     existing_pp = env.get("PYTHONPATH", "")
