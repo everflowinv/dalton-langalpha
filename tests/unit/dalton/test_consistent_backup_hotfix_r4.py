@@ -1021,3 +1021,185 @@ def test_r4_storage_refs_and_minio_init_do_not_leak_raw_sdk_exception_text(
     assert "500" in err_ce
     assert "req-500-abc" in err_ce
     assert secret_msg not in err_ce
+
+
+# ---------------------------------------------------------------------------
+# 5. Batch 3 Step 3: Standalone Core hybrid topology (external S3 main + built-in aux)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_standalone_core_hybrid_external_main_with_builtin_aux_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Standalone Core allows external S3 main + built-in http://minio:9000 aux buckets
+    (distinct names) while Everflow default keeps allow_external_main_with_builtin_aux=False
+    and both continue rejecting external aux, same bucket names, and ambiguous spellings."""
+    from scripts.standalone import consistent_backup as standalone_cb
+
+    hybrid_env = {
+        "STORAGE_PROVIDER": "s3",
+        "STORAGE_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+        "STORAGE_BUCKET_NAME": "corp-r2-main",
+        "STORAGE_KEY_PREFIX": "prod",
+        "STORAGE_ACCESS_KEY_ID": "r2-ak",
+        "STORAGE_SECRET_ACCESS_KEY": "r2-sk",
+        "STORAGE_REGION": "auto",
+        "STORAGE_ADDRESSING_STYLE": "virtual",
+        "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+        "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID": "chat-ak",
+        "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY": "chat-sk",
+        "DALTON_ASR_STORAGE_ENDPOINT_URL": "http://minio:9000",
+        "DALTON_ASR_STORAGE_BUCKET_NAME": "transcriptions",
+        "DALTON_ASR_STORAGE_KEY_PREFIX": "asr",
+        "MINIO_ROOT_USER": "minio-ak",
+        "MINIO_ROOT_PASSWORD": "minio-sk",
+    }
+
+    # 1. Everflow default (allow_external_main_with_builtin_aux=False) STILL rejects hybrid
+    with pytest.raises(
+        consistent_backup.UnsupportedStorageTopologyError,
+        match="当前备份不支持该存储布局",
+    ):
+        consistent_backup.validate_env_storage_topology(env=hybrid_env)
+
+    # 2. Core hybrid flag allows external main + built-in aux and builds distinct clients per endpoint
+    consistent_backup.validate_env_storage_topology(
+        env=hybrid_env,
+        allow_external_main_with_builtin_aux=True,
+    )
+    created_clients: list[dict[str, Any]] = []
+
+    def _recording_factory(**kw: Any) -> Any:
+        created_clients.append(dict(kw))
+        return _make_autospec_s3_client(
+            versioning_by_bucket={
+                "corp-r2-main": False,
+                "chat-uploads": True,
+                "transcriptions": True,
+            }
+        )
+
+    factory_spy = create_autospec(
+        consistent_backup.build_backup_s3_client,
+        side_effect=_recording_factory,
+    )
+    specs = standalone_cb.resolve_standalone_bucket_specs(
+        env=hybrid_env,
+        client_factory=factory_spy,
+    )
+    assert {(s.bucket, s.roles, s.endpoint, s.key_prefix) for s in specs} == {
+        ("corp-r2-main", ("main",), "https://acct.r2.cloudflarestorage.com", "prod"),
+        ("chat-uploads", ("chat_upload",), "http://minio:9000", ""),
+        ("transcriptions", ("asr",), "http://minio:9000", "asr"),
+    }
+    client_by_ep = {(c["endpoint_url"], c["access_key"]) for c in created_clients}
+    assert ("https://acct.r2.cloudflarestorage.com", "r2-ak") in client_by_ep
+    assert ("http://minio:9000", "chat-ak") in client_by_ep
+    assert ("http://minio:9000", "minio-ak") in client_by_ep
+
+    # Manifest targets capture each bucket's actual endpoint, bucket, and key_prefix
+    manifest_extra = standalone_cb._standalone_manifest_extra(specs, hybrid_env)
+    assert manifest_extra["targets"] == {
+        "general": {
+            "endpoint": "https://acct.r2.cloudflarestorage.com",
+            "bucket": "corp-r2-main",
+            "key_prefix": "prod",
+        },
+        "chat_upload": {
+            "endpoint": "http://minio:9000",
+            "bucket": "chat-uploads",
+            "key_prefix": "",
+        },
+        "asr": {
+            "endpoint": "http://minio:9000",
+            "bucket": "transcriptions",
+            "key_prefix": "asr",
+        },
+    }
+
+    # 3. External main NEVER falls back to MINIO_ROOT_* credentials when STORAGE_* keys are absent
+    missing_ext_creds = {
+        k: v
+        for k, v in hybrid_env.items()
+        if k not in ("STORAGE_ACCESS_KEY_ID", "STORAGE_SECRET_ACCESS_KEY")
+    }
+    with pytest.raises(consistent_backup.ConsistentBackupError, match="credentials are missing"):
+        standalone_cb.resolve_standalone_bucket_specs(
+            env=missing_ext_creds,
+            client_factory=factory_spy,
+        )
+
+    # 4. Hybrid mode STILL rejects external aux, main/aux same bucket name, and ambiguous MinIO host/port
+    for bad_env in (
+        {
+            **hybrid_env,
+            "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "https://ext-aux.example",
+        },
+        {
+            **hybrid_env,
+            "STORAGE_BUCKET_NAME": "chat-uploads",
+        },
+        {
+            **hybrid_env,
+            "STORAGE_ENDPOINT_URL": "http://minio:80",
+        },
+    ):
+        with pytest.raises(
+            consistent_backup.UnsupportedStorageTopologyError,
+            match="当前备份不支持该存储布局",
+        ):
+            standalone_cb.resolve_standalone_bucket_specs(
+                env=bad_env,
+                client_factory=factory_spy,
+            )
+
+    # 5. storage_refs reconcile passes with --allow-external-main-with-builtin-aux and rejects without it
+    mf_path = tmp_path / "hybrid-manifest.json"
+    mf_path.write_text(
+        json.dumps({"version": 2, "objects": []}),
+        encoding="utf-8",
+    )
+    refs_path = tmp_path / "hybrid-refs.json"
+    refs_path.write_text(
+        json.dumps(storage_refs.SnapshotRefInventory().to_dict()),
+        encoding="utf-8",
+    )
+    for k, v in hybrid_env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(
+        storage_refs,
+        "_build_target_s3_clients_for_reconcile",
+        create_autospec(
+            storage_refs._build_target_s3_clients_for_reconcile,
+            return_value={},
+        ),
+    )
+    rc_strict = storage_refs.main(
+        [
+            "reconcile",
+            "--manifest",
+            str(mf_path),
+            "--refs-json",
+            str(refs_path),
+            "--verify-target-buckets",
+        ]
+    )
+    assert rc_strict == storage_refs.EXIT_CHECK_FAILED
+    assert "当前备份不支持该存储布局" in capsys.readouterr().err
+
+    rc_hybrid = storage_refs.main(
+        [
+            "reconcile",
+            "--manifest",
+            str(mf_path),
+            "--refs-json",
+            str(refs_path),
+            "--verify-target-buckets",
+            "--allow-external-main-with-builtin-aux",
+        ]
+    )
+    assert rc_hybrid == storage_refs.EXIT_CLEAN
+    assert json.loads(capsys.readouterr().out)["ok"] is True

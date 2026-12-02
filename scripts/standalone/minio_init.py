@@ -71,6 +71,32 @@ def _env(primary: str, *fallbacks: str, default: str = "") -> str:
     return default
 
 
+def _resolve_builtin_minio_credentials(*, allow_storage_fallback: bool) -> tuple[str, str]:
+    """Return the highest-priority complete (access_key, secret_key) pair for built-in MinIO.
+
+    Prefers the complete ``MINIO_ROOT_USER`` / ``MINIO_ROOT_PASSWORD`` admin pair so
+    bucket creation and rule application succeed even when dedicated chat upload
+    credentials are scoped solely to ``chat-uploads``. Falls back to the complete
+    ``DALTON_CHAT_UPLOAD_STORAGE_*`` pair, and (only when main storage also targets
+    built-in MinIO) the complete ``STORAGE_*`` pair.
+    """
+    candidates = [
+        ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"),
+        (
+            "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID",
+            "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY",
+        ),
+    ]
+    if allow_storage_fallback:
+        candidates.append(("STORAGE_ACCESS_KEY_ID", "STORAGE_SECRET_ACCESS_KEY"))
+    for ak_key, sk_key in candidates:
+        ak = (os.getenv(ak_key) or "").strip()
+        sk = (os.getenv(sk_key) or "").strip()
+        if ak and sk:
+            return ak, sk
+    return "", ""
+
+
 def _normalize_endpoint(url: str | None) -> str:
     raw = (url or "").strip().rstrip("/")
     if not raw:
@@ -378,6 +404,17 @@ def main() -> int:
         raw_storage_ep = (os.getenv("STORAGE_ENDPOINT_URL") or "").strip()
         storage_endpoint = _normalize_endpoint(raw_storage_ep or BUILTIN_MINIO_ENDPOINT)
         main_is_builtin = storage_endpoint == BUILTIN_MINIO_ENDPOINT
+        if not main_is_builtin:
+            ext_ak = (os.getenv("STORAGE_ACCESS_KEY_ID") or "").strip()
+            ext_sk = (os.getenv("STORAGE_SECRET_ACCESS_KEY") or "").strip()
+            if not ext_ak or not ext_sk:
+                print(
+                    f"[minio-init] ERROR: 主桶指向外部 S3 兼容端点 '{raw_storage_ep}' 时，"
+                    "请在 .env 显式填写 STORAGE_ACCESS_KEY_ID 与 STORAGE_SECRET_ACCESS_KEY；"
+                    "改用内置 MinIO 请设 STORAGE_ENDPOINT_URL=http://minio:9000。",
+                    file=sys.stderr,
+                )
+                return 1
 
     uploads_expire_days = 2
     if storage_bucket and main_is_builtin:
@@ -392,21 +429,11 @@ def main() -> int:
                 )
                 return 1
 
-    # 4. Build S3 client strictly for built-in MinIO (never fall back to external main credentials).
-    if main_is_builtin:
-        access_key = _env(
-            "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID",
-            "MINIO_ROOT_USER",
-            "STORAGE_ACCESS_KEY_ID",
-        )
-        secret_key = _env(
-            "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY",
-            "MINIO_ROOT_PASSWORD",
-            "STORAGE_SECRET_ACCESS_KEY",
-        )
-    else:
-        access_key = _env("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID", "MINIO_ROOT_USER")
-        secret_key = _env("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY", "MINIO_ROOT_PASSWORD")
+    # 4. Build S3 client strictly for built-in MinIO (prefer complete MINIO_ROOT_* admin pair;
+    #    never fall back to external main credentials).
+    access_key, secret_key = _resolve_builtin_minio_credentials(
+        allow_storage_fallback=main_is_builtin
+    )
 
     if not access_key or not secret_key:
         print(

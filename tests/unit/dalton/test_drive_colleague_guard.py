@@ -729,6 +729,8 @@ def test_minio_init_dedups_asr_bucket_by_endpoint_and_bucket_name(monkeypatch):
     monkeypatch.setenv("STORAGE_PROVIDER", "s3")
     monkeypatch.setenv("STORAGE_ENDPOINT_URL", "https://s3.external.example")
     monkeypatch.setenv("STORAGE_BUCKET_NAME", "external-main")
+    monkeypatch.setenv("STORAGE_ACCESS_KEY_ID", "ext-ak")
+    monkeypatch.setenv("STORAGE_SECRET_ACCESS_KEY", "ext-sk")
     monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://minio:9000")
     monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "transcriptions")
 

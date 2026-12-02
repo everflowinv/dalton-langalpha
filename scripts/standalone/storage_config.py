@@ -30,6 +30,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.dalton.pg_config import PgConfigConflictError, resolve_pg_config
 
+BUILTIN_MINIO_ENDPOINT = "http://minio:9000"
+CORE_DEFAULT_MAIN_BUCKET = "dalton-storage"
+CORE_ALLOWED_PROVIDERS = frozenset({"s3", "none"})
+
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*([=:])(.*)$")
 _COPY_HEADER_RE = re.compile(
     r"^\s*COPY\s+(?:(?:\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_$]*)\.)?"
@@ -131,8 +135,34 @@ def parse_compose_service_env(compose_json_path: Path, service_name: str = "back
     return env_map
 
 
+def _endpoint_canonical_host_port(ep: str) -> tuple[str, str, int | None, str]:
+    """Return ``(scheme, host, effective_port, path)`` for detecting default-port ambiguity."""
+    if not ep:
+        return ("", "", None, "")
+    try:
+        has_scheme = "://" in ep
+        parts = urlsplit(ep if has_scheme else f"//{ep}")
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+        if port is None:
+            if scheme == "http":
+                port = 80
+            elif scheme == "https":
+                port = 443
+        path = parts.path.rstrip("/")
+        return (scheme, host, port, path)
+    except Exception:
+        return ("", ep.lower(), None, "")
+
+
 def _extract_yaml_storage_provider_file(yaml_path: Path) -> str | None:
-    """Read `storage.provider` from a YAML file without requiring PyYAML."""
+    """Read `storage.provider` from a YAML file without requiring PyYAML.
+
+    Returns ``None`` when the key is absent, ``""`` when explicitly set to an
+    empty string / null (e.g. ``agent_config.core.yaml`` delegating to env), or
+    the lowercased non-empty provider name.
+    """
     if not yaml_path.is_file():
         return None
     try:
@@ -147,10 +177,11 @@ def _extract_yaml_storage_provider_file(yaml_path: Path) -> str | None:
             data = None
         if isinstance(data, dict):
             storage = data.get("storage")
-            if isinstance(storage, dict):
+            if isinstance(storage, dict) and "provider" in storage:
                 val = storage.get("provider")
-                if val is not None and str(val).strip() != "":
-                    return str(val).strip().lower()
+                if val is None:
+                    return ""
+                return str(val).strip().lower()
         return None
 
     in_storage = False
@@ -175,9 +206,9 @@ def _extract_yaml_storage_provider_file(yaml_path: Path) -> str | None:
                         val = val[1:end]
                 else:
                     val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
-                if val and val.lower() not in ("null", "~"):
-                    return val.lower()
-                return None
+                if not val or val.lower() in ("null", "~"):
+                    return ""
+                return val.lower()
     return None
 
 
@@ -276,50 +307,87 @@ def resolve_effective_storage(
         elif asr_target is not None:
             chat_target = dict(asr_target)
 
-    # 3. General storage (`src/utils/storage/__init__.py`)
+    # 3. General storage (`src/dalton/storage_config.py` + Standalone Core rules)
+    config_errors: list[str] = []
+    for legacy_key, std_key in (
+        ("S3_BUCKET_NAME", "STORAGE_BUCKET_NAME"),
+        ("S3_ENDPOINT_URL", "STORAGE_ENDPOINT_URL"),
+    ):
+        if legacy_key in env_map:
+            config_errors.append(
+                f"核心安装请改用标准变量 {std_key} 替代旧别名 {legacy_key}"
+                f"（关闭主存储请设 STORAGE_PROVIDER=none 并移除 {legacy_key}）。"
+            )
+
     yaml_provider, yaml_found = resolve_yaml_storage_provider(work_dir, env_map)
     env_storage_provider = _strip(env_map.get("STORAGE_PROVIDER")).lower()
-    if yaml_found:
-        raw_provider = yaml_provider if yaml_provider else (env_storage_provider or "none")
+    if env_storage_provider == "none":
+        raw_provider = "none"
+    elif env_storage_provider and env_storage_provider not in CORE_ALLOWED_PROVIDERS:
+        raw_provider = env_storage_provider
+    elif yaml_found:
+        if yaml_provider:
+            raw_provider = yaml_provider
+        elif env_storage_provider:
+            raw_provider = env_storage_provider
+        elif apply_compose_defaults:
+            raw_provider = "s3"
+        else:
+            raw_provider = "none"
     else:
         raw_provider = env_storage_provider if env_storage_provider else missing_yaml_default_provider
 
+    if raw_provider and raw_provider not in CORE_ALLOWED_PROVIDERS:
+        config_errors.append(
+            "核心安装的主存储请用 S3 兼容服务（内置 MinIO 或外部 S3），"
+            f"当前 STORAGE_PROVIDER={raw_provider!r}；请改设为 STORAGE_PROVIDER=s3 或 STORAGE_PROVIDER=none。"
+        )
+
     general_prefix = _norm_prefix(env_map.get("STORAGE_KEY_PREFIX"))
     general_target: dict[str, Any] | None = None
-    if raw_provider == "none":
-        general_target = None
-    elif raw_provider == "oss":
-        oss_bucket = _strip(env_map.get("OSS_BUCKET_NAME"))
-        if oss_bucket:
-            oss_ep = _norm_ep(env_map.get("OSS_ENDPOINT"))
-            oss_region = _strip(env_map.get("OSS_REGION")).lower()
-            oss_id = oss_ep or (f"default-oss:{oss_region}" if oss_region else "default-oss")
-            general_target = {
-                "service_type": "oss",
-                "service_id": f"oss:{oss_id}",
-                "endpoint": oss_ep,
-                "bucket": oss_bucket,
-                "key_prefix": general_prefix,
-                "provider": "oss",
-            }
-    else:
-        s3_bucket = _strip(env_map.get("STORAGE_BUCKET_NAME")) or _strip(env_map.get("S3_BUCKET_NAME"))
-        if s3_bucket:
-            s3_ep = _norm_ep(env_map.get("STORAGE_ENDPOINT_URL") or env_map.get("S3_ENDPOINT_URL"))
-            s3_region = (
-                _strip(env_map.get("STORAGE_REGION"))
-                or _strip(env_map.get("S3_REGION"))
-                or "us-east-1"
-            ).lower()
-            service_id = f"s3:{s3_ep}" if s3_ep else f"s3:aws-s3-default:{s3_region}"
-            general_target = {
-                "service_type": "s3",
-                "service_id": service_id,
-                "endpoint": s3_ep,
-                "bucket": s3_bucket,
-                "key_prefix": general_prefix,
-                "provider": raw_provider,
-            }
+    if raw_provider == "s3":
+        if "STORAGE_BUCKET_NAME" in env_map and not _strip(env_map.get("STORAGE_BUCKET_NAME")):
+            config_errors.append(
+                "核心安装检测到空串 STORAGE_BUCKET_NAME；"
+                "关闭主存储请设 STORAGE_PROVIDER=none 并移除该空赋值，"
+                "启用主存储请填写非空 STORAGE_BUCKET_NAME（默认 dalton-storage）。"
+            )
+        else:
+            s3_bucket = _strip(env_map.get("STORAGE_BUCKET_NAME"))
+            has_storage_context = bool(
+                (minio_user and minio_pass)
+                or env_storage_provider
+                or _strip(env_map.get("STORAGE_ENDPOINT_URL"))
+                or _strip(env_map.get("STORAGE_ACCESS_KEY_ID"))
+                or raw_chat_ep
+                or raw_chat_bucket
+                or asr_target is not None
+            )
+            if not s3_bucket and apply_compose_defaults and has_storage_context:
+                s3_bucket = CORE_DEFAULT_MAIN_BUCKET
+            if s3_bucket:
+                s3_ep = _norm_ep(env_map.get("STORAGE_ENDPOINT_URL"))
+                if not s3_ep and apply_compose_defaults:
+                    s3_ep = BUILTIN_MINIO_ENDPOINT
+                s3_region = (_strip(env_map.get("STORAGE_REGION")) or "us-east-1").lower()
+                service_id = f"s3:{s3_ep}" if s3_ep else f"s3:aws-s3-default:{s3_region}"
+                general_target = {
+                    "service_type": "s3",
+                    "service_id": service_id,
+                    "endpoint": s3_ep,
+                    "bucket": s3_bucket,
+                    "key_prefix": general_prefix,
+                    "provider": raw_provider,
+                }
+                if s3_ep != BUILTIN_MINIO_ENDPOINT:
+                    ext_ak = _strip(env_map.get("STORAGE_ACCESS_KEY_ID"))
+                    ext_sk = _strip(env_map.get("STORAGE_SECRET_ACCESS_KEY"))
+                    if not ext_ak or not ext_sk:
+                        config_errors.append(
+                            f"主桶指向外部 S3 兼容端点 {s3_ep or '<aws-default>'!r} 时，"
+                            "请在 .env 显式填写 STORAGE_ACCESS_KEY_ID 与 STORAGE_SECRET_ACCESS_KEY；"
+                            f"改用内置 MinIO 请设 STORAGE_ENDPOINT_URL={BUILTIN_MINIO_ENDPOINT}。"
+                        )
 
     targets: dict[str, dict[str, Any]] = {}
     if chat_target is not None:
@@ -330,14 +398,6 @@ def resolve_effective_storage(
         targets["general"] = general_target
 
     distinct_services = sorted({t["service_id"] for t in targets.values()})
-    conflicts: list[str] = []
-    if len(distinct_services) > 1:
-        details = ", ".join(
-            f"{name}={t['service_id']} (bucket={t.get('bucket') or '<unset>'})"
-            for name, t in targets.items()
-        )
-        conflicts.append(details)
-
     topology_conflicts: list[str] = []
     general_bucket = str(targets.get("general", {}).get("bucket") or "").strip()
     if general_bucket:
@@ -361,6 +421,62 @@ def resolve_effective_storage(
                 f"同名桶 {b_name!r} 配置在多个端点 ({', '.join(sorted(sids))})"
             )
 
+    aux_targets = [targets[name] for name in ("chat_upload", "asr") if name in targets]
+    external_aux_names: list[str] = []
+    for aux_name in ("chat_upload", "asr"):
+        if aux_name in targets:
+            aux_ep = _norm_ep(str(targets[aux_name].get("endpoint") or ""))
+            if aux_ep != BUILTIN_MINIO_ENDPOINT:
+                external_aux_names.append(aux_name)
+                topology_conflicts.append(
+                    f"核心安装辅桶（{aux_name}）仅支持内置 MinIO（{BUILTIN_MINIO_ENDPOINT}），"
+                    f"当前端点为 {aux_ep or '<unset>'!r}"
+                )
+
+    all_target_eps = {
+        _norm_ep(str(t.get("endpoint") or ""))
+        for t in targets.values()
+        if _norm_ep(str(t.get("endpoint") or ""))
+    }
+    canonical_to_raw: dict[tuple[str, str, int | None, str], set[str]] = {}
+    for ep in all_target_eps:
+        canonical_to_raw.setdefault(_endpoint_canonical_host_port(ep), set()).add(ep)
+    for raws in canonical_to_raw.values():
+        if len(raws) > 1:
+            topology_conflicts.append(
+                f"检测到同主机端口写法不一致的端点 ({', '.join(sorted(raws))})"
+            )
+
+    builtin_host = _endpoint_canonical_host_port(BUILTIN_MINIO_ENDPOINT)[1]
+    if aux_targets and general_target is not None:
+        gen_ep = _norm_ep(str(general_target.get("endpoint") or ""))
+        if gen_ep and gen_ep != BUILTIN_MINIO_ENDPOINT:
+            if _endpoint_canonical_host_port(gen_ep)[1] == builtin_host:
+                topology_conflicts.append(
+                    f"主桶端点 ({gen_ep}) 与内置 MinIO 辅桶端点 ({BUILTIN_MINIO_ENDPOINT}) "
+                    "同主机但端口或路径写法存在歧义"
+                )
+
+    all_aux_builtin = all(
+        _norm_ep(str(t.get("endpoint") or "")) == BUILTIN_MINIO_ENDPOINT for t in aux_targets
+    )
+    hybrid_layout_ok = (
+        len(distinct_services) <= 1
+        or (
+            general_target is not None
+            and general_target.get("service_type") == "s3"
+            and all_aux_builtin
+            and not topology_conflicts
+        )
+    )
+    conflicts: list[str] = []
+    if len(distinct_services) > 1 and not hybrid_layout_ok:
+        details = ", ".join(
+            f"{name}={t['service_id']} (bucket={t.get('bucket') or '<unset>'})"
+            for name, t in targets.items()
+        )
+        conflicts.append(details)
+
     primary_bucket = ""
     primary_key_prefix = ""
     if "chat_upload" in targets:
@@ -378,8 +494,10 @@ def resolve_effective_storage(
         "effective_general_provider": raw_provider,
         "service_ids": distinct_services,
         "single_service_ok": len(distinct_services) <= 1,
+        "hybrid_or_single_service_ok": hybrid_layout_ok,
         "conflicts": conflicts,
-        "topology_ok": len(distinct_services) <= 1 and not topology_conflicts,
+        "config_errors": config_errors,
+        "topology_ok": hybrid_layout_ok and not topology_conflicts and not config_errors,
         "topology_conflicts": topology_conflicts,
         "primary_bucket": primary_bucket,
         "primary_key_prefix": primary_key_prefix,
@@ -489,6 +607,12 @@ def compare_backup_with_target(
         b = backup_targets.get(name)
         t = target_targets.get(name)
         if b is None and t is not None:
+            if name == "general":
+                # Decision A (§8 #2): an older inline-only backup (no `general` main bucket)
+                # restoring into a newer stack with main storage enabled is allowed directly;
+                # historical inline rows remain readable via the read ladder and new writes
+                # go to the configured main bucket.
+                continue
             mismatches.append(
                 f"{name}: backup had no {name} object storage, but {source_label} configures "
                 f"endpoint={t.get('endpoint')!r}, bucket={t.get('bucket')!r}, key_prefix={t.get('key_prefix')!r}"
@@ -664,32 +788,52 @@ def _resolve_from_args(args: argparse.Namespace) -> tuple[dict[str, Any], str, d
     return env_ref_cfg, "target .env", None
 
 
+def _merged_config_errors(
+    cfg: dict[str, Any],
+    ref_env_cfg: dict[str, Any] | None,
+) -> list[str]:
+    seen: list[str] = []
+    for src in (cfg, ref_env_cfg):
+        if not isinstance(src, dict):
+            continue
+        for item in src.get("config_errors") or []:
+            if item not in seen:
+                seen.append(item)
+    return seen
+
+
 def _cmd_check_env(args: argparse.Namespace) -> int:
     prefix = f"[{args.caller}] " if args.caller else ""
     try:
-        cfg, _source_label, _ref_cfg = _resolve_from_args(args)
+        cfg, source_label, ref_env_cfg = _resolve_from_args(args)
     except Exception as exc:
         print(f"{prefix}ERROR: Failed to resolve effective storage configuration: {exc}", file=sys.stderr)
         return 1
 
-    if not cfg["single_service_ok"]:
+    config_errors = _merged_config_errors(cfg, ref_env_cfg)
+    if config_errors:
+        for item in config_errors:
+            print(f"{prefix}ERROR: ({source_label}) {item}", file=sys.stderr)
+        return 1
+
+    if not cfg.get("hybrid_or_single_service_ok", cfg["single_service_ok"]):
         print(
-            f"{prefix}ERROR: 当前备份不支持该存储布局：Multiple object storage services detected: {'; '.join(cfg['conflicts'])}",
+            f"{prefix}ERROR: 当前备份不支持该存储布局 ({source_label})：Multiple object storage services detected: {'; '.join(cfg['conflicts'])}",
             file=sys.stderr,
         )
         print(
-            f"{prefix}ERROR: v1 only supports a single object storage service; configure all application buckets on the same storage service.",
+            f"{prefix}ERROR: v1 only supports a single object storage service (or external S3 main + built-in {BUILTIN_MINIO_ENDPOINT} auxiliary buckets); configure auxiliary buckets on {BUILTIN_MINIO_ENDPOINT}.",
             file=sys.stderr,
         )
         return 1
 
     if not cfg.get("topology_ok", True):
         print(
-            f"{prefix}ERROR: 当前备份不支持该存储布局：{'; '.join(cfg.get('topology_conflicts') or [])}",
+            f"{prefix}ERROR: 当前备份不支持该存储布局 ({source_label})：{'; '.join(cfg.get('topology_conflicts') or [])}",
             file=sys.stderr,
         )
         print(
-            f"{prefix}ERROR: 仅支持单一 MinIO 端点且主桶与辅桶名称不同的存储布局。",
+            f"{prefix}ERROR: 仅支持全内置 MinIO（{BUILTIN_MINIO_ENDPOINT}）或外部 S3 兼容主桶 + 内置 MinIO 辅桶且主辅桶名称不同的存储布局。",
             file=sys.stderr,
         )
         return 1
@@ -717,6 +861,12 @@ def _cmd_compare_backup(args: argparse.Namespace) -> int:
         cfg, source_label, ref_env_cfg = _resolve_from_args(args)
     except Exception as exc:
         print(f"{prefix}ERROR: Failed to resolve effective storage configuration: {exc}", file=sys.stderr)
+        return 1
+
+    config_errors = _merged_config_errors(cfg, ref_env_cfg)
+    if config_errors:
+        for item in config_errors:
+            print(f"{prefix}ERROR: {item}", file=sys.stderr)
         return 1
 
     minio_manifest: dict[str, Any] | None = None
@@ -783,7 +933,8 @@ def configured_minio_init_buckets(env_map: Mapping[str, str] | None = None) -> l
     if chat_bucket:
         buckets.add(chat_bucket)
 
-    storage_bucket = _first("STORAGE_BUCKET_NAME", "S3_BUCKET_NAME")
+    storage_provider = _strip(em.get("STORAGE_PROVIDER")).lower()
+    storage_bucket = "" if storage_provider == "none" else _first("STORAGE_BUCKET_NAME", "S3_BUCKET_NAME")
     if storage_bucket:
         storage_ep = _norm_ep(
             _first("STORAGE_ENDPOINT_URL", "S3_ENDPOINT_URL", default=primary_ep)

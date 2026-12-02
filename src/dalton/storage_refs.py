@@ -3899,6 +3899,7 @@ def _build_target_s3_clients_for_reconcile(
     manifest_objects: Sequence[Mapping[str, Any]],
     env: Mapping[str, str] | None = None,
     rewrite_container_minio: bool = False,
+    allow_external_main_with_builtin_aux: bool = False,
 ) -> dict[str, Any]:
     """Resolve S3 clients by bucket name for querying restore target buckets."""
     from src.dalton.consistent_backup import resolve_runtime_bucket_specs
@@ -3907,6 +3908,7 @@ def _build_target_s3_clients_for_reconcile(
         env=env,
         apply_core_defaults=False,
         rewrite_container_minio=rewrite_container_minio,
+        allow_external_main_with_builtin_aux=allow_external_main_with_builtin_aux,
     )
     clients_by_bucket: dict[str, Any] = {}
     clients_by_role: dict[str, Any] = {}
@@ -5502,6 +5504,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Rewrite container-internal MinIO hostnames (minio/minio-s3) to host loopback when querying target buckets.",
     )
+    reconcile_p.add_argument(
+        "--allow-external-main-with-builtin-aux",
+        action="store_true",
+        help="Allow Standalone Core hybrid layout (external S3 main bucket + built-in http://minio:9000 aux buckets).",
+    )
 
     args = parser.parse_args(argv)
     if args.command == "check":
@@ -5539,9 +5546,11 @@ def main(argv: list[str] | None = None) -> int:
                 validate_env_storage_topology,
             )
 
+            allow_hybrid = bool(args.allow_external_main_with_builtin_aux)
             validate_env_storage_topology(
                 os.environ,
                 rewrite_container_minio=bool(args.rewrite_container_minio),
+                allow_external_main_with_builtin_aux=allow_hybrid,
             )
 
             manifest_path = Path(args.manifest)
@@ -5619,6 +5628,7 @@ def main(argv: list[str] | None = None) -> int:
                     manifest_objects=objects,
                     env=os.environ,
                     rewrite_container_minio=bool(args.rewrite_container_minio),
+                    allow_external_main_with_builtin_aux=allow_hybrid,
                 )
 
             report = reconcile_inventory_against_manifest(

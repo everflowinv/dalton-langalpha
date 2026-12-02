@@ -312,7 +312,7 @@ def test_compose_core_storage_defaults_and_secret_sourcing() -> None:
     expected_storage_env = {
         "STORAGE_PROVIDER": "${STORAGE_PROVIDER:-s3}",
         "STORAGE_ENDPOINT_URL": "${STORAGE_ENDPOINT_URL:-http://minio:9000}",
-        "STORAGE_BUCKET_NAME": "${STORAGE_BUCKET_NAME:-dalton-storage}",
+        "STORAGE_BUCKET_NAME": "${STORAGE_BUCKET_NAME-dalton-storage}",
         "STORAGE_REGION": "${STORAGE_REGION:-us-east-1}",
         "STORAGE_ADDRESSING_STYLE": "${STORAGE_ADDRESSING_STYLE:-path}",
     }
@@ -728,6 +728,25 @@ def test_minio_init_skips_external_main_bucket_and_initializes_builtin_aux_only(
             },
             "不同桶名",
         ),
+        (
+            "external-main-missing-creds",
+            {
+                "STORAGE_PROVIDER": "s3",
+                "STORAGE_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+                "STORAGE_BUCKET_NAME": "corp-r2-main",
+            },
+            "STORAGE_ACCESS_KEY_ID",
+        ),
+        (
+            "external-main-missing-secret",
+            {
+                "STORAGE_PROVIDER": "s3",
+                "STORAGE_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+                "STORAGE_BUCKET_NAME": "corp-r2-main",
+                "STORAGE_ACCESS_KEY_ID": "r2-ak-only",
+            },
+            "STORAGE_SECRET_ACCESS_KEY",
+        ),
     ],
 )
 def test_minio_init_rejects_unsupported_configurations_before_connecting(
@@ -745,6 +764,8 @@ def test_minio_init_rejects_unsupported_configurations_before_connecting(
     monkeypatch.delenv("STORAGE_PROVIDER", raising=False)
     monkeypatch.delenv("STORAGE_ENDPOINT_URL", raising=False)
     monkeypatch.delenv("STORAGE_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("STORAGE_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("STORAGE_SECRET_ACCESS_KEY", raising=False)
     monkeypatch.delenv("S3_BUCKET_NAME", raising=False)
     monkeypatch.delenv("S3_ENDPOINT_URL", raising=False)
     monkeypatch.delenv("DALTON_ASR_STORAGE_BUCKET_NAME", raising=False)
@@ -782,3 +803,223 @@ def test_minio_init_sanitizes_raw_sdk_exceptions_in_apply_rules(
     err = capsys.readouterr().err
     assert "ResponseParserError" in err
     assert secret_body not in err
+
+
+# ---------------------------------------------------------------------------
+# Round 2 fixes: upgrade admin credentials, explicit empty bucket, Step 3 config
+# ---------------------------------------------------------------------------
+
+
+def test_minio_init_upgrade_uses_complete_minio_root_pair_when_chat_creds_scoped_to_chat_uploads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex High #1: Old Core .env has no STORAGE_* and chat credentials scoped ONLY to
+    chat-uploads. During upgrade.sh (`compose run --rm minio-init`), minio_init MUST prefer
+    the complete MINIO_ROOT_* admin pair to create default dalton-storage while chat runtime
+    keeps its dedicated chat credentials."""
+    minio_init = _load_minio_init_module()
+
+    # Old .env had no STORAGE_*; new docker-compose.core.yml injects STORAGE_* defaults.
+    monkeypatch.setenv("MINIO_ROOT_USER", "minio-admin")
+    monkeypatch.setenv("MINIO_ROOT_PASSWORD", "minio-admin-secret")
+    monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "http://minio:9000")
+    monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME", "chat-uploads")
+    monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID", "chat-only-ak")
+    monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY", "chat-only-sk")
+    monkeypatch.setenv("STORAGE_PROVIDER", "s3")
+    monkeypatch.setenv("STORAGE_ENDPOINT_URL", "http://minio:9000")
+    monkeypatch.setenv("STORAGE_BUCKET_NAME", "dalton-storage")
+    monkeypatch.delenv("STORAGE_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("STORAGE_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("DALTON_ASR_STORAGE_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("S3_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("S3_ENDPOINT_URL", raising=False)
+
+    fake_s3, state = _make_autospec_s3_client(buckets={"chat-uploads"})
+    orig_head = fake_s3.head_bucket.side_effect
+    orig_create = fake_s3.create_bucket.side_effect
+    seen_creds: list[tuple[str, str]] = []
+
+    def _client_factory(*args: Any, **kwargs: Any) -> Any:
+        ak = str(kwargs.get("aws_access_key_id") or "")
+        sk = str(kwargs.get("aws_secret_access_key") or "")
+        seen_creds.append((ak, sk))
+
+        def _scoped_head(*, Bucket: str, **kw: Any) -> dict[str, Any]:
+            if ak == "chat-only-ak" and Bucket != "chat-uploads":
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Access Denied"}},
+                    "HeadBucket",
+                )
+            return orig_head(Bucket=Bucket, **kw)
+
+        def _scoped_create(*, Bucket: str, **kw: Any) -> dict[str, Any]:
+            if ak == "chat-only-ak" and Bucket != "chat-uploads":
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Access Denied"}},
+                    "CreateBucket",
+                )
+            return orig_create(Bucket=Bucket, **kw)
+
+        fake_s3.head_bucket.side_effect = _scoped_head
+        fake_s3.create_bucket.side_effect = _scoped_create
+        return fake_s3
+
+    boto_mock = create_autospec(boto3.session.Session().client, side_effect=_client_factory)
+    monkeypatch.setattr(minio_init.boto3, "client", boto_mock)
+
+    assert minio_init.main() == 0
+    assert seen_creds == [("minio-admin", "minio-admin-secret")]
+    assert "dalton-storage" in state["created_buckets"]
+    assert state["versioning"]["dalton-storage"] == "Enabled"
+    assert state["versioning"]["chat-uploads"] == "Enabled"
+    sbr.verify_lifecycle_rules(
+        state["lifecycle"]["dalton-storage"], role=sbr.ROLE_MAIN, key_prefix=""
+    )
+
+    # Chat upload runtime STILL keeps its dedicated chat-only credentials (not MINIO_ROOT_*).
+    compose = _load_compose_core()
+    cmd = compose["services"]["backend"]["command"]
+    prefix_script = cmd[2].replace("$$", "$").split("exec uv run", 1)[0]
+    probe = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            prefix_script
+            + '\nprintf "CHAT_AK=%s\\nCHAT_SK=%s\\nMAIN_AK=%s\\nMAIN_SK=%s\\n" '
+            '"${DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID:-}" '
+            '"${DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY:-}" '
+            '"${STORAGE_ACCESS_KEY_ID:-}" "${STORAGE_SECRET_ACCESS_KEY:-}"\n',
+        ],
+        env={
+            "PATH": os.environ["PATH"],
+            "MINIO_ROOT_USER": "minio-admin",
+            "MINIO_ROOT_PASSWORD": "minio-admin-secret",
+            "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID": "chat-only-ak",
+            "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY": "chat-only-sk",
+            "STORAGE_ENDPOINT_URL": "http://minio:9000",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    env_out = dict(line.split("=", 1) for line in probe.stdout.strip().splitlines())
+    assert env_out == {
+        "CHAT_AK": "chat-only-ak",
+        "CHAT_SK": "chat-only-sk",
+        "MAIN_AK": "minio-admin",
+        "MAIN_SK": "minio-admin-secret",
+    }
+
+    # Incomplete MINIO_ROOT_* (missing password) falls back cleanly to complete chat pair (never mixes pairs).
+    monkeypatch.setenv("MINIO_ROOT_PASSWORD", "")
+    assert minio_init._resolve_builtin_minio_credentials(allow_storage_fallback=True) == (
+        "chat-only-ak",
+        "chat-only-sk",
+    )
+
+
+def test_standalone_storage_config_handles_core_overlay_defaults_and_rejections(
+    tmp_path: Path,
+) -> None:
+    """Step 3: scripts/standalone/storage_config.py recognizes agent_config.core.yaml's
+    empty provider, applies dalton-storage default with apply_compose_defaults=True, allows
+    external S3 main + built-in aux, and rejects oss / S3_* / empty bucket / external aux."""
+    from scripts.standalone import storage_config as standalone_sc
+
+    work = tmp_path / "core-work"
+    work.mkdir()
+    (work / "agent_config.yaml").write_text('storage:\n  provider: "s3"\n', encoding="utf-8")
+    (work / "agent_config.core.yaml").write_text('storage:\n  provider: ""\n', encoding="utf-8")
+
+    # 1. Core YAML overlay `provider: ""` overrides base `"s3"` and delegates to env
+    prov, found = standalone_sc.resolve_yaml_storage_provider(work, {"APP_ENV": "core"})
+    assert found is True
+    assert prov == ""
+
+    # 2. Old Core .env without STORAGE_* + apply_compose_defaults=True -> defaults dalton-storage
+    cfg_default = standalone_sc.resolve_effective_storage(
+        {"MINIO_ROOT_USER": "ak", "MINIO_ROOT_PASSWORD": "sk"},
+        work,
+        apply_compose_defaults=True,
+    )
+    assert cfg_default["topology_ok"] is True
+    assert cfg_default["targets"]["general"]["bucket"] == "dalton-storage"
+    assert cfg_default["targets"]["general"]["endpoint"] == "http://minio:9000"
+    assert cfg_default["targets"]["chat_upload"]["bucket"] == "chat-uploads"
+
+    # 3. STORAGE_PROVIDER=none disables general target cleanly
+    cfg_none = standalone_sc.resolve_effective_storage(
+        {"MINIO_ROOT_USER": "ak", "MINIO_ROOT_PASSWORD": "sk", "STORAGE_PROVIDER": "none"},
+        work,
+        apply_compose_defaults=True,
+    )
+    assert cfg_none["topology_ok"] is True
+    assert "general" not in cfg_none["targets"]
+    assert cfg_none["targets"]["chat_upload"]["bucket"] == "chat-uploads"
+
+    # 4. Hybrid topology (external S3 main + built-in aux) is allowed
+    cfg_hybrid = standalone_sc.resolve_effective_storage(
+        {
+            "MINIO_ROOT_USER": "minio-ak",
+            "MINIO_ROOT_PASSWORD": "minio-sk",
+            "STORAGE_PROVIDER": "s3",
+            "STORAGE_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+            "STORAGE_BUCKET_NAME": "corp-r2-main",
+            "STORAGE_KEY_PREFIX": "prod",
+            "STORAGE_ACCESS_KEY_ID": "r2-ak",
+            "STORAGE_SECRET_ACCESS_KEY": "r2-sk",
+            "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+            "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+        },
+        work,
+        apply_compose_defaults=True,
+    )
+    assert cfg_hybrid["topology_ok"] is True
+    assert cfg_hybrid["hybrid_or_single_service_ok"] is True
+    assert cfg_hybrid["targets"]["general"]["endpoint"] == "https://acct.r2.cloudflarestorage.com"
+    assert cfg_hybrid["targets"]["general"]["bucket"] == "corp-r2-main"
+    assert cfg_hybrid["targets"]["general"]["key_prefix"] == "prod"
+    assert cfg_hybrid["targets"]["chat_upload"]["endpoint"] == "http://minio:9000"
+
+    # 5. CLI check-env rejects oss, S3_* aliases, explicit empty STORAGE_BUCKET_NAME="",
+    #    external aux, and external main missing credentials
+    for bad_name, env_body, expect_text in (
+        ("oss", "STORAGE_PROVIDER=oss\nOSS_BUCKET_NAME=b\n", "S3 兼容服务"),
+        ("s3-bucket-alias", "S3_BUCKET_NAME=old-b\n", "STORAGE_BUCKET_NAME"),
+        ("s3-ep-alias", "S3_ENDPOINT_URL=http://minio:9000\n", "STORAGE_ENDPOINT_URL"),
+        ("empty-bucket", 'STORAGE_PROVIDER=s3\nSTORAGE_BUCKET_NAME=""\n', "STORAGE_PROVIDER=none"),
+        (
+            "external-aux",
+            "MINIO_ROOT_USER=ak\nMINIO_ROOT_PASSWORD=sk\n"
+            "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL=https://ext.s3.example\n",
+            "http://minio:9000",
+        ),
+        (
+            "ext-main-no-creds",
+            "MINIO_ROOT_USER=ak\nMINIO_ROOT_PASSWORD=sk\n"
+            "STORAGE_PROVIDER=s3\nSTORAGE_ENDPOINT_URL=https://ext.s3.example\n"
+            "STORAGE_BUCKET_NAME=corp-main\n",
+            "STORAGE_ACCESS_KEY_ID",
+        ),
+    ):
+        env_p = tmp_path / f"bad-{bad_name}.env"
+        env_p.write_text(env_body, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                os.environ.get("PYTHON", str(REPO_ROOT / ".venv/bin/python")),
+                str(REPO_ROOT / "scripts/standalone/storage_config.py"),
+                "check-env",
+                "--env-file",
+                str(env_p),
+                "--work-dir",
+                str(work),
+                "--caller",
+                "test",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1, f"{bad_name}: unexpectedly succeeded"
+        assert expect_text in proc.stderr, f"{bad_name}: stderr={proc.stderr!r}"
