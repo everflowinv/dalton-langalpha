@@ -1393,6 +1393,25 @@ if not source_buckets:
     primary = str(manifest.get("primary_bucket") or "").strip() or "chat-uploads"
     source_buckets.add(primary)
 
+ext_client = None
+ext_bucket = ext_main["bucket"] if ext_main is not None else ""
+ext_prefix = ext_main["key_prefix"] if ext_main is not None else ""
+if ext_main is not None and ext_bucket in source_buckets and ext_prefix:
+    required_prefix = f"{ext_prefix}/"
+    out_of_prefix = sorted(
+        k
+        for (b, k) in manifest_by_pair
+        if b == ext_bucket and (not k.startswith(required_prefix) or len(k) == len(required_prefix))
+    )
+    if out_of_prefix:
+        print(
+            f"ERROR: Manifest contains {len(out_of_prefix)} object key(s) for external main bucket "
+            f"{ext_bucket!r} outside target prefix {required_prefix!r} (sample={out_of_prefix[:10]}); "
+            "refusing to write any objects.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
 builtin_client = boto3.client(
     "s3",
     endpoint_url=endpoint,
@@ -1408,9 +1427,6 @@ builtin_client = boto3.client(
     ),
 )
 
-ext_client = None
-ext_bucket = ext_main["bucket"] if ext_main is not None else ""
-ext_prefix = ext_main["key_prefix"] if ext_main is not None else ""
 if ext_main is not None and ext_bucket in source_buckets:
     if not ext_main["access_key"] or not ext_main["secret_key"]:
         print(
@@ -1550,6 +1566,18 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
             sys.exit(1)
         if (bucket, key) in uploaded_pairs:
             print(f"ERROR: Archive contains duplicate object {(bucket, key)!r}", file=sys.stderr)
+            sys.exit(1)
+        if (
+            ext_client is not None
+            and bucket == ext_bucket
+            and ext_prefix
+            and (not key.startswith(f"{ext_prefix}/") or len(key) == len(ext_prefix) + 1)
+        ):
+            print(
+                f"ERROR: Archive object {(bucket, key)!r} is outside external main target prefix "
+                f"{ext_prefix + '/'!r}",
+                file=sys.stderr,
+            )
             sys.exit(1)
         meta = manifest_by_pair[(bucket, key)]
         content_type = (
@@ -1870,21 +1898,20 @@ try:
 except Exception:
     pass
 
-dedicated_ok = all(
-    (os.getenv(k) or "").strip()
-    for k in (
-        "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL",
-        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME",
-        "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID",
-        "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY",
-    )
-)
+raw_chat_ep = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL") or "").strip().rstrip("/")
+raw_chat_bucket = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME") or "").strip()
+raw_chat_ak = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID") or "").strip()
+raw_chat_sk = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY") or "").strip()
+if raw_chat_ep.lower() == "http://minio:9000":
+    raw_chat_ak = raw_chat_ak or (os.getenv("MINIO_ROOT_USER") or "").strip()
+    raw_chat_sk = raw_chat_sk or (os.getenv("MINIO_ROOT_PASSWORD") or "").strip()
+dedicated_ok = bool(raw_chat_ep and raw_chat_bucket and raw_chat_ak and raw_chat_sk)
 if dedicated_ok:
-    endpoint = _env("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL").rstrip("/")
-    bucket = _env("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME")
+    endpoint = raw_chat_ep
+    bucket = raw_chat_bucket
     prefix = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_KEY_PREFIX") or "").strip().strip("/")
-    access_key = _env("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID")
-    secret_key = _env("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY")
+    access_key = raw_chat_ak
+    secret_key = raw_chat_sk
     region = _env("DALTON_CHAT_UPLOAD_STORAGE_REGION", "DALTON_ASR_STORAGE_REGION", default="us-east-1")
     addressing_style = _env("DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE", "DALTON_ASR_STORAGE_ADDRESSING_STYLE", default="path").lower()
 else:
@@ -2004,7 +2031,7 @@ else:
       REFS_RECONCILE_CLI_ARGS+=(--asr-dir /var/lib/dalton/asr_jobs)
     fi
     if ! compose_cmd "${REFS_RECONCILE_RUN_ARGS[@]}" backend /bin/sh -c \
-        'set -e; tmp_mf="$(mktemp /tmp/dalton-restore-manifest.XXXXXX.json)"; trap "rm -f \"$tmp_mf\"" EXIT; cat > "$tmp_mf"; uv run --no-sync python -m src.dalton.storage_refs reconcile --manifest "$tmp_mf" "$@"' \
+        'set -e; _chat_ep="$(printf "%s" "${DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL:-}" | tr "[:upper:]" "[:lower:]" | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s:/*$::")"; if [ "$_chat_ep" = "http://minio:9000" ]; then export DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID="${DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID:-${MINIO_ROOT_USER:-}}"; export DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY="${DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY:-${MINIO_ROOT_PASSWORD:-}}"; fi; tmp_mf="$(mktemp /tmp/dalton-restore-manifest.XXXXXX.json)"; trap "rm -f \"$tmp_mf\"" EXIT; cat > "$tmp_mf"; uv run --no-sync python -m src.dalton.storage_refs reconcile --manifest "$tmp_mf" "$@"' \
         -- "${REFS_RECONCILE_CLI_ARGS[@]}" < "$MINIO_MANIFEST_TMP"; then
       err "Post-restore full-consumer storage_refs reconciliation failed; refusing to start services."
       exit 1

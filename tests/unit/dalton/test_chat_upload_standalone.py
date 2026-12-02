@@ -6431,3 +6431,188 @@ class TestSandboxNetworkAndInitScript:
         assert ext_objs["corp-r2-main"]["other-app/keep.txt"] == (b"keep-me", "text/plain")
         ext_restore_cli.create_bucket.assert_not_called()
         ext_restore_cli.delete_bucket_policy.assert_not_called()
+
+    def test_step3_r3_external_restore_rejects_out_of_prefix_key_before_any_s3_write_and_builtin_chat_fallback(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Round 3 narrow fix items #2 & #4:
+        1. External main restore validates every external manifest key sits under STORAGE_KEY_PREFIX
+           BEFORE the very first S3 write (zero put_object/create_multipart_upload/create_bucket calls),
+           leaving existing unrelated keys (e.g. other-app/keep.txt) completely untouched.
+        2. MISSING_CHECK_PY and storage_refs reconcile one-off container fallback empty built-in
+           chat credentials to MINIO_ROOT_* identically to backend.
+        """
+        import hashlib
+        import io
+        import json
+        import re
+        import subprocess
+        import sys
+        import tarfile as _tarfile
+        from unittest.mock import create_autospec
+
+        import boto3
+
+        restore_src = (REPO_ROOT / "scripts/standalone/restore.sh").read_text(encoding="utf-8")
+        m_restore = re.search(r"MINIO_RESTORE_PY='\n(.*?)\n'\n", restore_src, flags=re.DOTALL)
+        assert m_restore is not None
+        restore_py_src = m_restore.group(1)
+
+        s3_template = boto3.client(
+            "s3",
+            region_name="us-east-1",
+            aws_access_key_id="k",
+            aws_secret_access_key="s",
+        )
+        builtin_cli = create_autospec(s3_template, instance=True)
+        ext_cli = create_autospec(s3_template, instance=True)
+        ext_existing = {"other-app/keep.txt": b"original-untouched"}
+
+        def _fake_boto(service: str, **kwargs: object) -> object:
+            assert service == "s3"
+            if kwargs.get("endpoint_url") == "https://acct.r2.cloudflarestorage.com":
+                return ext_cli
+            return builtin_cli
+
+        chat_bytes = b"chat-payload"
+        evil_bytes = b"overwrite-attempt"
+        manifest_obj = {
+            "version": 2,
+            "buckets": ["chat-uploads", "corp-r2-main"],
+            "objects": [
+                {
+                    "bucket": "chat-uploads",
+                    "key": "chat-uploads/ws1/u1/doc.txt",
+                    "size": len(chat_bytes),
+                    "sha256": hashlib.sha256(chat_bytes).hexdigest(),
+                    "archived_sha256": hashlib.sha256(chat_bytes).hexdigest(),
+                    "content_type": "text/plain",
+                },
+                {
+                    "bucket": "corp-r2-main",
+                    "key": "other-app/keep.txt",
+                    "size": len(evil_bytes),
+                    "sha256": hashlib.sha256(evil_bytes).hexdigest(),
+                    "archived_sha256": hashlib.sha256(evil_bytes).hexdigest(),
+                    "content_type": "text/plain",
+                },
+            ],
+        }
+        mf_bytes = json.dumps(manifest_obj).encode("utf-8")
+        tar_buf = io.BytesIO()
+        with _tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            for name, payload in (
+                ("_minio_manifest.json", mf_bytes),
+                ("objects/chat-uploads/chat-uploads/ws1/u1/doc.txt", chat_bytes),
+                ("objects/corp-r2-main/other-app/keep.txt", evil_bytes),
+            ):
+                ti = _tarfile.TarInfo(name=name)
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+        stream_payload = f"{len(mf_bytes)}\n".encode("ascii") + mf_bytes + tar_buf.getvalue()
+
+        monkeypatch.setenv("MINIO_ROOT_USER", "minio-admin")
+        monkeypatch.setenv("MINIO_ROOT_PASSWORD", "minio-secret")
+        monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "http://minio:9000")
+        monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME", "chat-uploads")
+        monkeypatch.setenv("STORAGE_PROVIDER", "s3")
+        monkeypatch.setenv("STORAGE_ENDPOINT_URL", "https://acct.r2.cloudflarestorage.com")
+        monkeypatch.setenv("STORAGE_BUCKET_NAME", "corp-r2-main")
+        monkeypatch.setenv("STORAGE_KEY_PREFIX", "prod")
+        monkeypatch.setenv("STORAGE_ACCESS_KEY_ID", "r2-ak")
+        monkeypatch.setenv("STORAGE_SECRET_ACCESS_KEY", "r2-sk")
+        monkeypatch.setattr(
+            boto3,
+            "client",
+            create_autospec(boto3.session.Session().client, side_effect=_fake_boto),
+        )
+
+        class _FakeStdin:
+            def __init__(self, data: bytes) -> None:
+                self.buffer = io.BytesIO(data)
+
+        monkeypatch.setattr(sys, "stdin", _FakeStdin(stream_payload))
+        with pytest.raises(SystemExit) as exc_info:
+            exec(compile(restore_py_src, "restore.sh:MINIO_RESTORE_PY", "exec"), {"__name__": "__main__"})
+        assert exc_info.value.code == 1
+        err_text = capsys.readouterr().err
+        assert "outside target prefix 'prod/'" in err_text
+        assert "other-app/keep.txt" in err_text
+        # Zero S3 writes occurred on either client
+        ext_cli.put_object.assert_not_called()
+        ext_cli.create_multipart_upload.assert_not_called()
+        builtin_cli.put_object.assert_not_called()
+        builtin_cli.create_bucket.assert_not_called()
+        builtin_cli.delete_bucket_policy.assert_not_called()
+        assert ext_existing["other-app/keep.txt"] == b"original-untouched"
+
+        # 2. MISSING_CHECK_PY falls back to MINIO_ROOT_* for built-in http://minio:9000 chat-uploads
+        #    instead of falling into STORAGE_BUCKET_NAME=dalton-storage.
+        m_missing = re.search(r"MISSING_CHECK_PY='\n(.*?)\n'\n", restore_src, flags=re.DOTALL)
+        assert m_missing is not None
+        missing_py_src = m_missing.group(1)
+
+        seen_head_calls: list[tuple[str, str]] = []
+        seen_client_creds: list[tuple[str, str, str]] = []
+        check_cli = create_autospec(s3_template, instance=True)
+        check_cli.head_object.side_effect = lambda **kw: seen_head_calls.append(
+            (str(kw["Bucket"]), str(kw["Key"]))
+        )
+
+        def _capture_boto(service: str, **kwargs: object) -> object:
+            assert service == "s3"
+            seen_client_creds.append(
+                (
+                    str(kwargs.get("endpoint_url") or ""),
+                    str(kwargs.get("aws_access_key_id") or ""),
+                    str(kwargs.get("aws_secret_access_key") or ""),
+                )
+            )
+            return check_cli
+
+        monkeypatch.delenv("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID", raising=False)
+        monkeypatch.delenv("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY", raising=False)
+        monkeypatch.delenv("DALTON_ASR_STORAGE_BUCKET_NAME", raising=False)
+        monkeypatch.delenv("DALTON_ASR_STORAGE_ENDPOINT_URL", raising=False)
+        monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "http://minio:9000")
+        monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME", "chat-uploads")
+        monkeypatch.setenv("STORAGE_BUCKET_NAME", "dalton-storage")
+        monkeypatch.setenv("MINIO_ROOT_USER", "minio-admin")
+        monkeypatch.setenv("MINIO_ROOT_PASSWORD", "minio-secret")
+        monkeypatch.setattr(
+            boto3,
+            "client",
+            create_autospec(boto3.session.Session().client, side_effect=_capture_boto),
+        )
+        monkeypatch.setattr(sys, "stdin", io.StringIO("chat_upload\tup-1\tchat-uploads/ws1/up-1/a.pdf\n"))
+        monkeypatch.setattr(sys, "argv", ["missing_check", "0", "[]"])
+        exec(compile(missing_py_src, "restore.sh:MISSING_CHECK_PY", "exec"), {"__name__": "__main__"})
+        assert seen_client_creds == [("http://minio:9000", "minio-admin", "minio-secret")]
+        assert seen_head_calls == [("chat-uploads", "chat-uploads/ws1/up-1/a.pdf")]
+
+        # 3. storage_refs reconcile one-off shell preamble exports built-in chat credentials
+        m_reconcile = re.search(
+            r'compose_cmd "\$\{REFS_RECONCILE_RUN_ARGS\[@\]\}" backend /bin/sh -c \\\n\s+\'(.*?)\' \\',
+            restore_src,
+            flags=re.DOTALL,
+        )
+        assert m_reconcile is not None
+        sh_prefix = m_reconcile.group(1).split("tmp_mf=", 1)[0]
+        sh_probe = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                sh_prefix
+                + 'printf "%s:%s" "${DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID:-}" "${DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY:-}"',
+            ],
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+                "MINIO_ROOT_USER": "minio-admin",
+                "MINIO_ROOT_PASSWORD": "minio-secret",
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert sh_probe.stdout == "minio-admin:minio-secret"

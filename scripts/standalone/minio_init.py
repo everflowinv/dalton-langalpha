@@ -58,6 +58,8 @@ except ImportError:
         verify_lifecycle_rules,
     )
 
+from scripts.standalone.storage_config import validate_storage_key_prefix
+
 BUILTIN_MINIO_ENDPOINT = "http://minio:9000"
 CORE_DEFAULT_MAIN_BUCKET = "dalton-storage"
 CORE_ALLOWED_PROVIDERS = frozenset({"s3", "none"})
@@ -356,7 +358,12 @@ def main() -> int:
         )
         return 1
 
-    # 3. Validate main-storage provider, bucket name, and endpoint topology.
+    # 3. Validate main-storage provider, key prefix, bucket name, and endpoint topology.
+    prefix_err = validate_storage_key_prefix(os.getenv("STORAGE_KEY_PREFIX"))
+    if prefix_err:
+        print(f"[minio-init] ERROR: {prefix_err}", file=sys.stderr)
+        return 1
+
     raw_provider = (os.getenv("STORAGE_PROVIDER") or "").strip()
     storage_provider = raw_provider.lower()
     if storage_provider and storage_provider not in CORE_ALLOWED_PROVIDERS:

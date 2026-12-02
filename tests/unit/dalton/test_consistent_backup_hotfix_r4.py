@@ -1203,3 +1203,91 @@ def test_r4_standalone_core_hybrid_external_main_with_builtin_aux_allowed(
     )
     assert rc_hybrid == storage_refs.EXIT_CLEAN
     assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_r3_narrow_fix_unset_aux_endpoint_topology_and_versioning_not_implemented(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Round 3 narrow fix items #1 & #5:
+    - Unset/default auxiliary bucket endpoint is treated as built-in MinIO in hybrid topology.
+    - GetBucketVersioning returning NotImplemented / HTTP 501 is treated as unversioned with WARNING,
+      while other S3 errors still fail closed with ConsistentBackupError.
+    """
+    from botocore.exceptions import ClientError
+
+    # 1. Unset aux endpoint (endpoint="") is accepted in hybrid mode (alone or paired with external main)
+    consistent_backup.validate_storage_topology(
+        [
+            consistent_backup.BucketArchiveSpec(
+                bucket="chat-uploads",
+                roles=("asr", "chat_upload"),
+                endpoint="",
+            )
+        ],
+        allow_external_main_with_builtin_aux=True,
+    )
+    consistent_backup.validate_storage_topology(
+        [
+            consistent_backup.BucketArchiveSpec(
+                bucket="corp-r2-main",
+                roles=("main",),
+                endpoint="https://acct.r2.cloudflarestorage.com",
+            ),
+            consistent_backup.BucketArchiveSpec(
+                bucket="chat-uploads",
+                roles=("chat_upload",),
+                endpoint="",
+            ),
+        ],
+        allow_external_main_with_builtin_aux=True,
+    )
+    # Explicit external aux endpoint is still rejected
+    with pytest.raises(
+        consistent_backup.UnsupportedStorageTopologyError,
+        match="外置辅桶端点",
+    ):
+        consistent_backup.validate_storage_topology(
+            [
+                consistent_backup.BucketArchiveSpec(
+                    bucket="chat-uploads",
+                    roles=("chat_upload",),
+                    endpoint="https://ext-aux.example",
+                )
+            ],
+            allow_external_main_with_builtin_aux=True,
+        )
+
+    # 5. GetBucketVersioning NotImplemented / 501 / NotImplementedError -> False + WARNING
+    s3_not_impl = create_autospec(_S3ClientContract, instance=True)
+    s3_not_impl.get_bucket_versioning.side_effect = ClientError(
+        {
+            "Error": {"Code": "NotImplemented", "Message": "Versioning not implemented"},
+            "ResponseMetadata": {"HTTPStatusCode": 501},
+        },
+        "GetBucketVersioning",
+    )
+    with caplog.at_level("WARNING", logger=consistent_backup.logger.name):
+        assert consistent_backup.detect_bucket_versioning(s3_not_impl, "corp-r2-main") is False
+    assert any(
+        rec.levelname == "WARNING" and "corp-r2-main" in rec.message and "NotImplemented" in rec.message
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    s3_py_not_impl = create_autospec(_S3ClientContract, instance=True)
+    s3_py_not_impl.get_bucket_versioning.side_effect = NotImplementedError("unsupported")
+    with caplog.at_level("WARNING", logger=consistent_backup.logger.name):
+        assert consistent_backup.detect_bucket_versioning(s3_py_not_impl, "corp-oss-main") is False
+    assert any(rec.levelname == "WARNING" and "corp-oss-main" in rec.message for rec in caplog.records)
+
+    # Other errors (AccessDenied / transient 503) still fail closed
+    s3_denied = create_autospec(_S3ClientContract, instance=True)
+    s3_denied.get_bucket_versioning.side_effect = ClientError(
+        {
+            "Error": {"Code": "AccessDenied", "Message": "Access Denied"},
+            "ResponseMetadata": {"HTTPStatusCode": 403},
+        },
+        "GetBucketVersioning",
+    )
+    with pytest.raises(consistent_backup.ConsistentBackupError, match="Failed probing bucket versioning"):
+        consistent_backup.detect_bucket_versioning(s3_denied, "corp-r2-main")

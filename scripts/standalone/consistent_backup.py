@@ -23,7 +23,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
@@ -260,6 +260,22 @@ def check_external_main_bucket_empty(
     return True, ""
 
 
+def apply_builtin_chat_upload_credential_fallback(
+    env: MutableMapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Mirror backend's built-in MinIO chat-upload credential fallback in one-off ops containers."""
+    target = os.environ if env is None else env
+    chat_ep = _norm_ep(target.get("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL") or "")
+    if chat_ep == BUILTIN_MINIO_ENDPOINT:
+        minio_user = (target.get("MINIO_ROOT_USER") or "").strip()
+        minio_pass = (target.get("MINIO_ROOT_PASSWORD") or "").strip()
+        if not (target.get("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID") or "").strip() and minio_user:
+            target["DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID"] = minio_user
+        if not (target.get("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY") or "").strip() and minio_pass:
+            target["DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY"] = minio_pass
+    return dict(target)
+
+
 def resolve_standalone_bucket_specs(
     env: Mapping[str, str] | None = None,
     *,
@@ -277,9 +293,11 @@ def resolve_standalone_bucket_specs(
         resolve_runtime_bucket_specs,
     )
 
+    eff_env = dict(os.environ if env is None else env)
+    apply_builtin_chat_upload_credential_fallback(eff_env)
     factory = build_backup_s3_client if client_factory is None else client_factory
     return resolve_runtime_bucket_specs(
-        env=env,
+        env=eff_env,
         apply_core_defaults=False,
         rewrite_container_minio=False,
         allow_external_main_with_builtin_aux=True,
@@ -678,6 +696,7 @@ def _cmd_resolve_pg_config(args: argparse.Namespace) -> int:
 def _cmd_reconcile_restored(args: argparse.Namespace) -> int:
     from src.dalton import consistent_backup
 
+    apply_builtin_chat_upload_credential_fallback(os.environ)
     return int(
         consistent_backup.main(
             [
@@ -694,6 +713,7 @@ def _cmd_reconcile_restored(args: argparse.Namespace) -> int:
 def _cmd_reconcile_refs(args: argparse.Namespace) -> int:
     from src.dalton import storage_refs
 
+    apply_builtin_chat_upload_credential_fallback(os.environ)
     extra = list(args.extra)
     if "--allow-external-main-with-builtin-aux" not in extra:
         extra.append("--allow-external-main-with-builtin-aux")

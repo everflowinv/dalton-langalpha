@@ -1023,3 +1023,210 @@ def test_standalone_storage_config_handles_core_overlay_defaults_and_rejections(
         )
         assert proc.returncode == 1, f"{bad_name}: unexpectedly succeeded"
         assert expect_text in proc.stderr, f"{bad_name}: stderr={proc.stderr!r}"
+
+
+@pytest.mark.parametrize(
+    ("bad_prefix", "expected_fix"),
+    [
+        ("prod//", "STORAGE_KEY_PREFIX=prod"),
+        ("/prod", "STORAGE_KEY_PREFIX=prod"),
+        ("prod/", "STORAGE_KEY_PREFIX=prod"),
+        ("/prod/", "STORAGE_KEY_PREFIX=prod"),
+        ("prod//sub", "STORAGE_KEY_PREFIX=prod/sub"),
+        ("prod/ /sub", "STORAGE_KEY_PREFIX=prod/sub"),
+        ("/", "STORAGE_KEY_PREFIX=prod"),
+    ],
+)
+def test_malformed_storage_key_prefix_rejected_at_all_entry_points(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bad_prefix: str,
+    expected_fix: str,
+) -> None:
+    """Round 3 narrow fix item #3: malformed STORAGE_KEY_PREFIX (leading/trailing slash,
+    consecutive slashes, or empty segments) is rejected at init.sh, minio-init, and
+    storage_config.py check-env with a concrete fix suggestion."""
+    # 1. init.sh
+    inst, env = _stage_init_workspace(tmp_path, f"bad-prefix-{abs(hash(bad_prefix)) % 100000}")
+    (inst / ".env").write_text(
+        f'DOMAIN=localhost\nSTORAGE_PROVIDER=s3\nSTORAGE_KEY_PREFIX="{bad_prefix}"\n',
+        encoding="utf-8",
+    )
+    res_init = _run_init(inst, env)
+    assert res_init.returncode != 0, f"init.sh accepted {bad_prefix!r}"
+    assert expected_fix in res_init.stderr, f"init.sh stderr={res_init.stderr!r}"
+
+    # 2. minio_init.py (rejected before connecting to MinIO)
+    minio_init = _load_minio_init_module()
+    for var in (
+        "S3_BUCKET_NAME",
+        "S3_ENDPOINT_URL",
+        "DALTON_ASR_STORAGE_BUCKET_NAME",
+        "DALTON_ASR_STORAGE_ENDPOINT_URL",
+        "STORAGE_ENDPOINT_URL",
+        "STORAGE_BUCKET_NAME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("MINIO_ROOT_USER", "minio-admin")
+    monkeypatch.setenv("MINIO_ROOT_PASSWORD", "minio-secret")
+    monkeypatch.setenv("STORAGE_PROVIDER", "s3")
+    monkeypatch.setenv("STORAGE_BUCKET_NAME", "dalton-storage")
+    monkeypatch.setenv("STORAGE_ENDPOINT_URL", "http://minio:9000")
+    monkeypatch.setenv("STORAGE_KEY_PREFIX", bad_prefix)
+    boto_mock = create_autospec(boto3.session.Session().client)
+    monkeypatch.setattr(minio_init.boto3, "client", boto_mock)
+    assert minio_init.main() == 1
+    boto_mock.assert_not_called()
+    assert expected_fix in capsys.readouterr().err
+
+    # 3. storage_config.py check-env
+    env_p = tmp_path / f"prefix-{abs(hash(bad_prefix)) % 100000}.env"
+    env_p.write_text(
+        "MINIO_ROOT_USER=ak\nMINIO_ROOT_PASSWORD=sk\n"
+        f'STORAGE_PROVIDER=s3\nSTORAGE_KEY_PREFIX="{bad_prefix}"\n',
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            os.environ.get("PYTHON", str(REPO_ROOT / ".venv/bin/python")),
+            str(REPO_ROOT / "scripts/standalone/storage_config.py"),
+            "check-env",
+            "--env-file",
+            str(env_p),
+            "--work-dir",
+            str(REPO_ROOT),
+            "--caller",
+            "test",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert expected_fix in proc.stderr
+
+
+def test_compare_backup_and_one_off_ops_apply_builtin_chat_credential_fallback(
+    tmp_path: Path,
+) -> None:
+    """Round 3 narrow fix item #4: when target only sets MINIO_ROOT_* and leaves chat
+    upload keys empty (no ASR), compare-backup via Compose config JSON and one-off ops
+    helpers resolve chat_upload via built-in credential fallback identically to backend."""
+    from scripts.standalone import consistent_backup as standalone_cb
+    from scripts.standalone import storage_config as standalone_sc
+
+    compose_json = tmp_path / "compose-config.json"
+    compose_json.write_text(
+        json.dumps(
+            {
+                "services": {
+                    "backend": {
+                        "environment": {
+                            "APP_ENV": "core",
+                            "MINIO_ROOT_USER": "minio-admin",
+                            "MINIO_ROOT_PASSWORD": "minio-secret",
+                            "STORAGE_PROVIDER": "s3",
+                            "STORAGE_ENDPOINT_URL": "http://minio:9000",
+                            "STORAGE_BUCKET_NAME": "dalton-storage",
+                            "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+                            "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+                            "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID": "",
+                            "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY": "",
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    old_inline_manifest = tmp_path / "minio-manifest.json"
+    old_inline_manifest.write_text(
+        json.dumps(
+            {
+                "primary_bucket": "chat-uploads",
+                "primary_key_prefix": "",
+                "targets": {
+                    "chat_upload": {
+                        "endpoint": "http://minio:9000",
+                        "bucket": "chat-uploads",
+                        "key_prefix": "",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. compare-backup succeeds (does NOT report chat_upload as unconfigured)
+    proc = subprocess.run(
+        [
+            os.environ.get("PYTHON", str(REPO_ROOT / ".venv/bin/python")),
+            str(REPO_ROOT / "scripts/standalone/storage_config.py"),
+            "compare-backup",
+            "--compose-config-json",
+            str(compose_json),
+            "--service",
+            "backend",
+            "--work-dir",
+            str(REPO_ROOT),
+            "--minio-manifest",
+            str(old_inline_manifest),
+            "--caller",
+            "restore",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+
+    # 2. Direct resolve_effective_storage(..., apply_compose_defaults=False) resolves chat_upload
+    #    ONLY for built-in http://minio:9000, not for external endpoints.
+    cfg_builtin = standalone_sc.resolve_effective_storage(
+        {
+            "MINIO_ROOT_USER": "minio-admin",
+            "MINIO_ROOT_PASSWORD": "minio-secret",
+            "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+            "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+        },
+        REPO_ROOT,
+        apply_compose_defaults=False,
+    )
+    assert cfg_builtin["targets"]["chat_upload"]["bucket"] == "chat-uploads"
+    assert cfg_builtin["targets"]["chat_upload"]["endpoint"] == "http://minio:9000"
+
+    cfg_no_creds = standalone_sc.resolve_effective_storage(
+        {
+            "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+            "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+        },
+        REPO_ROOT,
+        apply_compose_defaults=False,
+    )
+    assert "chat_upload" not in cfg_no_creds["targets"]
+
+    # 3. One-off ops helper resolves chat_upload bucket even when ASR is also configured
+    env_with_asr = {
+        "MINIO_ROOT_USER": "minio-admin",
+        "MINIO_ROOT_PASSWORD": "minio-secret",
+        "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+        "DALTON_ASR_STORAGE_ENDPOINT_URL": "http://minio:9000",
+        "DALTON_ASR_STORAGE_BUCKET_NAME": "transcriptions",
+    }
+    captured_clients: list[dict[str, Any]] = []
+
+    def _rec_factory(**kw: Any) -> Any:
+        captured_clients.append(dict(kw))
+        return object()
+
+    specs = standalone_cb.resolve_standalone_bucket_specs(
+        env=env_with_asr,
+        client_factory=_rec_factory,
+    )
+    assert {(s.bucket, s.roles) for s in specs} == {
+        ("chat-uploads", ("chat_upload",)),
+        ("transcriptions", ("asr",)),
+    }
+    assert all(c["access_key"] == "minio-admin" and c["secret_key"] == "minio-secret" for c in captured_clients)

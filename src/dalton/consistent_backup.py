@@ -353,9 +353,16 @@ def validate_storage_topology(
     for sp in active:
         b = sp.bucket.strip()
         ep = _spec_endpoint_identity(sp)
+        roles = {str(r).strip().lower() for r in sp.roles}
+        if (
+            allow_external_main_with_builtin_aux
+            and not ep
+            and (roles & {"asr", "chat_upload"})
+            and "main" not in roles
+        ):
+            ep = builtin_ep
         all_endpoints.add(ep)
         endpoints_by_bucket.setdefault(b, set()).add(ep)
-        roles = {str(r).strip().lower() for r in sp.roles}
         if "main" in roles:
             main_buckets.add(b)
             main_endpoints.add(ep)
@@ -397,7 +404,7 @@ def validate_storage_topology(
         )
 
     if allow_external_main_with_builtin_aux:
-        external_aux_eps = sorted(ep for ep in aux_endpoints if ep != builtin_ep)
+        external_aux_eps = sorted(ep for ep in aux_endpoints if ep and ep != builtin_ep)
         if external_aux_eps:
             ep_list = ", ".join(ep or "<default>" for ep in external_aux_eps)
             raise UnsupportedStorageTopologyError(
@@ -1161,15 +1168,53 @@ def _parse_last_modified(val: Any) -> float:
     return 0.0
 
 
+_VERSIONING_NOT_IMPLEMENTED_CODES: frozenset[str] = frozenset(
+    {"NotImplemented", "NotSupported", "UnsupportedOperation", "501"}
+)
+
+
+def _versioning_not_implemented_details(exc: BaseException) -> tuple[str, int] | None:
+    """Return ``(code, http_status)`` when ``exc`` indicates GetBucketVersioning is unimplemented."""
+    if isinstance(exc, NotImplementedError):
+        return (type(exc).__name__, 501)
+    resp = getattr(exc, "response", None)
+    if not isinstance(resp, Mapping):
+        return None
+    err = resp.get("Error")
+    code = str(err.get("Code") or "").strip() if isinstance(err, Mapping) else ""
+    meta = resp.get("ResponseMetadata")
+    raw_status = meta.get("HTTPStatusCode") if isinstance(meta, Mapping) else None
+    try:
+        http_status = int(raw_status or 0)
+    except (TypeError, ValueError):
+        http_status = 0
+    if code in _VERSIONING_NOT_IMPLEMENTED_CODES or http_status == 501:
+        return (code or "NotImplemented", http_status or 501)
+    return None
+
+
 def detect_bucket_versioning(s3_client: Any, bucket: str) -> bool:
     """Return True when S3 ``get_bucket_versioning`` reports ``Status == 'Enabled'``.
 
-    Fails closed on any S3/network error rather than misclassifying a versioned bucket
-    as unversioned.
+    Treats explicit "not implemented" responses (e.g. ``NotImplemented`` / HTTP 501)
+    as unversioned with a WARNING; fails closed on all other S3/network errors rather
+    than misclassifying a versioned bucket as unversioned.
     """
     try:
         resp = s3_client.get_bucket_versioning(Bucket=bucket)
     except Exception as exc:
+        not_impl = _versioning_not_implemented_details(exc)
+        if not_impl is not None:
+            code, http_status = not_impl
+            logger.warning(
+                "GetBucketVersioning is not implemented for bucket %r "
+                "(type=%s, code=%s, http_status=%s); treating bucket as unversioned.",
+                bucket,
+                type(exc).__name__,
+                code,
+                http_status,
+            )
+            return False
         raise ConsistentBackupError(
             f"Failed probing bucket versioning for {bucket!r} ({type(exc).__name__}): {exc}"
         ) from exc

@@ -104,6 +104,31 @@ def _norm_prefix(raw: str | None) -> str:
     return (raw or "").strip().strip("/")
 
 
+def validate_storage_key_prefix(raw: str | None) -> str | None:
+    """Reject STORAGE_KEY_PREFIX containing leading/trailing slashes, consecutive slashes, or empty segments."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    segments = cleaned.split("/")
+    if (
+        cleaned.startswith("/")
+        or cleaned.endswith("/")
+        or "//" in cleaned
+        or any(not seg.strip() for seg in segments)
+    ):
+        suggested = "/".join(seg.strip() for seg in segments if seg.strip())
+        if suggested:
+            return (
+                f"STORAGE_KEY_PREFIX={raw!r} 写法不规范（不能包含首尾斜杠、连续斜杠或空段）；"
+                f"请改写成 STORAGE_KEY_PREFIX={suggested}（例如 prod）。"
+            )
+        return (
+            f"STORAGE_KEY_PREFIX={raw!r} 写法不规范（不能包含首尾斜杠、连续斜杠或空段）；"
+            "不使用前缀请留空，否则请改写成例如 STORAGE_KEY_PREFIX=prod。"
+        )
+    return None
+
+
 def parse_compose_service_env(compose_json_path: Path, service_name: str = "backend") -> dict[str, str]:
     """Extract effective environment variables for ``service_name`` from ``docker compose config --format json``."""
     data = json.loads(compose_json_path.read_text(encoding="utf-8"))
@@ -294,7 +319,13 @@ def resolve_effective_storage(
         elif asr_target is not None:
             chat_target = dict(asr_target)
     else:
-        has_dedicated = bool(raw_chat_ep and raw_chat_bucket and raw_chat_ak and raw_chat_sk)
+        if raw_chat_ep == BUILTIN_MINIO_ENDPOINT:
+            eff_chat_ak = raw_chat_ak or minio_user
+            eff_chat_sk = raw_chat_sk or minio_pass
+        else:
+            eff_chat_ak = raw_chat_ak
+            eff_chat_sk = raw_chat_sk
+        has_dedicated = bool(raw_chat_ep and raw_chat_bucket and eff_chat_ak and eff_chat_sk)
         if has_dedicated:
             chat_prefix = _norm_prefix(env_map.get("DALTON_CHAT_UPLOAD_STORAGE_KEY_PREFIX"))
             chat_target = {
@@ -342,6 +373,10 @@ def resolve_effective_storage(
             "核心安装的主存储请用 S3 兼容服务（内置 MinIO 或外部 S3），"
             f"当前 STORAGE_PROVIDER={raw_provider!r}；请改设为 STORAGE_PROVIDER=s3 或 STORAGE_PROVIDER=none。"
         )
+
+    prefix_err = validate_storage_key_prefix(env_map.get("STORAGE_KEY_PREFIX"))
+    if prefix_err:
+        config_errors.append(prefix_err)
 
     general_prefix = _norm_prefix(env_map.get("STORAGE_KEY_PREFIX"))
     general_target: dict[str, Any] | None = None
