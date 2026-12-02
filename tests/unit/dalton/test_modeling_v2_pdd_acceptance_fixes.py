@@ -203,6 +203,250 @@ def test_item2_chinese_eps_label_with_ads_basis_and_snapshot_row_labels(
     assert "EPS（每 ADS）" in sanity_md
 
 
-# ---------------------------------------------------------------------------
-# Item 3: research-host /mcp/federated & /mcp/estimates Bearer token in sandbox
-# ---------------------------------------------------------------------------
+def test_item2_existing_unlabeled_sheet_basis_matching_and_diff_guard(
+    tmp_path: Path,
+) -> None:
+    """R2 #1: Existing unlabeled EPS rows never get blindly overwritten by a mismatched basis;
+    matched rows get explicit unit labels, ADS & ordinary occupy separate rows, and diff is
+    computed ONLY when House formula basis matches external consensus basis."""
+    ws = tmp_path / "ws_item2_existing"
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    _make_pdd_workbook(cand, eps_label="Diluted EPADS (每 ADS)")
+
+    # Seed an existing legacy "vs Consensus" table with an unlabeled "每股收益" row pointing to ADS B4
+    wb = openpyxl.load_workbook(cand)
+    vs = wb.create_sheet("vs Consensus")
+    headers = [
+        "Period",
+        "Metric",
+        "House",
+        "Consensus Snapshot",
+        "Diff %",
+        "Source Type",
+        "As-Of Date",
+        "Rationale",
+    ]
+    for idx, h in enumerate(headers, start=1):
+        vs.cell(1, idx, h)
+    vs.cell(2, 1, "4Q26E")
+    vs.cell(2, 2, "每股收益")
+    vs.cell(2, 3, "='Model - PDD'!B4")
+    vs.cell(2, 4, 17.0)
+    vs.cell(2, 5, "=(C2-D2)/ABS(D2)")
+    vs.cell(2, 6, "Market Consensus")
+    vs.cell(2, 7, "2026-11-28")
+    wb.save(cand)
+    wb.close()
+
+    # Write BOTH ordinary (4.5) and ads (17.5) for the same period 4Q26E
+    payload = {
+        "basis": {"currency": "RMB"},
+        "items": [
+            {
+                "period": "4Q26E",
+                "metric": "每股收益",
+                "consensus": 4.5,
+                "share_basis": "ordinary",
+                "house_formula": "='Model - PDD'!B4",  # mismatched ADS formula on ordinary row
+            },
+            {
+                "period": "4Q26E",
+                "metric": "每股收益",
+                "consensus": 17.5,
+                "share_basis": "ads",
+            },
+        ],
+    }
+    model_consensus.write_consensus_snapshot(model_path=cand, consensus_data=payload, skip_recalc=True)
+    # Re-run to verify idempotency (no duplicate rows or duplicated rationale)
+    model_consensus.write_consensus_snapshot(model_path=cand, consensus_data=payload, skip_recalc=True)
+
+    wb_chk = openpyxl.load_workbook(cand, data_only=False)
+    try:
+        vs_chk = wb_chk["vs Consensus"]
+        rows = [
+            (
+                vs_chk.cell(r, 1).value,
+                vs_chk.cell(r, 2).value,
+                vs_chk.cell(r, 3).value,
+                vs_chk.cell(r, 4).value,
+                vs_chk.cell(r, 5).value,
+                vs_chk.cell(r, 8).value,
+            )
+            for r in range(2, vs_chk.max_row + 1)
+            if vs_chk.cell(r, 1).value is not None
+        ]
+    finally:
+        wb_chk.close()
+
+    assert len(rows) == 2
+    # Row 2 (existing ADS House formula): upgraded label, updated consensus, diff formula kept
+    assert rows[0][0] == "4Q26E"
+    assert rows[0][1] == "每股收益（每 ADS）"
+    assert rows[0][2] == "='Model - PDD'!B4"
+    assert rows[0][3] == 17.5
+    assert isinstance(rows[0][4], str) and rows[0][4].startswith("=")
+    # Row 3 (ordinary): separate row, diff left blank due to ADS vs ordinary mismatch, rationale explains why
+    assert rows[1][0] == "4Q26E"
+    assert rows[1][1] == "每股收益（每股）"
+    assert rows[1][3] == 4.5
+    assert rows[1][4] is None
+    assert rows[1][5] and "口径不同" in rows[1][5]
+    assert rows[1][5].count("口径不同") == 1
+
+    # Also verify: an existing unlabeled row WITHOUT a verifiable House formula is NEVER hijacked
+    cand2 = ws / "model" / "PDD-model-v02.xlsx"
+    _make_pdd_workbook(cand2, eps_label="Diluted EPADS (每 ADS)")
+    wb2 = openpyxl.load_workbook(cand2)
+    vs2 = wb2.create_sheet("vs Consensus")
+    for idx, h in enumerate(headers, start=1):
+        vs2.cell(1, idx, h)
+    vs2.cell(2, 1, "4Q26E")
+    vs2.cell(2, 2, "每股收益")
+    vs2.cell(2, 4, 17.0)
+    wb2.save(cand2)
+    wb2.close()
+
+    model_consensus.write_consensus_snapshot(
+        model_path=cand2,
+        consensus_data={
+            "basis": {"currency": "RMB"},
+            "items": [
+                {"period": "4Q26E", "metric": "每股收益", "consensus": 17.5, "share_basis": "ads"},
+                {"period": "4Q26E", "metric": "每股收益", "consensus": 4.5, "share_basis": "ordinary"},
+            ],
+        },
+        skip_recalc=True,
+    )
+    wb2_chk = openpyxl.load_workbook(cand2, data_only=False)
+    try:
+        vs2_chk = wb2_chk["vs Consensus"]
+        rows2 = [
+            (vs2_chk.cell(r, 1).value, vs2_chk.cell(r, 2).value, vs2_chk.cell(r, 4).value, vs2_chk.cell(r, 5).value, vs2_chk.cell(r, 8).value)
+            for r in range(2, vs2_chk.max_row + 1)
+            if vs2_chk.cell(r, 1).value is not None
+        ]
+    finally:
+        wb2_chk.close()
+
+    # Old ambiguous row 2 left untouched; ADS and ordinary each get their own row
+    assert rows2[0][:3] == ("4Q26E", "每股收益", 17.0)
+    assert rows2[1][:4] == ("4Q26E", "每股收益（每 ADS）", 17.5, None)
+    assert rows2[2][:4] == ("4Q26E", "每股收益（每股）", 4.5, None)
+    assert rows2[2][4] and "口径不同" in rows2[2][4]
+
+    # Also verify: an existing mis-wired ordinary row pointing to ADS formula has its bogus diff cleared
+    cand3 = ws / "model" / "PDD-model-v03.xlsx"
+    _make_pdd_workbook(cand3, eps_label="Diluted EPADS (每 ADS)")
+    wb3 = openpyxl.load_workbook(cand3)
+    vs3 = wb3.create_sheet("vs Consensus")
+    for idx, h in enumerate(headers, start=1):
+        vs3.cell(1, idx, h)
+    vs3.cell(2, 1, "4Q26E")
+    vs3.cell(2, 2, "每股收益（每股）")
+    vs3.cell(2, 3, "='Model - PDD'!B4")
+    vs3.cell(2, 4, 4.4)
+    vs3.cell(2, 5, "=(C2-D2)/ABS(D2)")
+    wb3.save(cand3)
+    wb3.close()
+
+    model_consensus.write_consensus_snapshot(
+        model_path=cand3,
+        consensus_data={
+            "basis": {"currency": "RMB"},
+            "items": [{"period": "4Q26E", "metric": "每股收益", "consensus": 4.5, "share_basis": "ordinary"}],
+        },
+        skip_recalc=True,
+    )
+    wb3_chk = openpyxl.load_workbook(cand3, data_only=False)
+    try:
+        vs3_chk = wb3_chk["vs Consensus"]
+        assert vs3_chk["D2"].value == 4.5
+        assert vs3_chk["E2"].value is None
+        assert vs3_chk["H2"].value and "口径不同" in str(vs3_chk["H2"].value)
+    finally:
+        wb3_chk.close()
+
+
+def test_item2_rationale_metric_key_consistent_between_snapshot_and_diff(
+    tmp_path: Path,
+) -> None:
+    """R2 #2: write-snapshot and diff share the same basis-aware metric key so rationales
+    entered in Excel on 每股收益（每 ADS）/ 每股收益（每股） rows are read back without cross-talk."""
+    ws = tmp_path / "ws_item2_rat"
+    rdir = ws / "research" / "2026-11-29-model-PDD"
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    _make_pdd_workbook(cand, eps_label="Diluted EPADS (每 ADS)")
+
+    # Add a second ordinary EPS row on Model - PDD so both ADS and ordinary align in diff
+    wb_m = openpyxl.load_workbook(cand)
+    ws_m = wb_m["Model - PDD"]
+    ws_m["A5"] = "Diluted EPS (每股)"
+    ws_m["B5"] = 4.5
+    ws_m["C5"] = 18.0
+    wb_m.save(cand)
+    wb_m.close()
+
+    consensus_payload = {
+        "basis": {"currency": "RMB", "eps_type": "diluted", "unit_scale": 1e6},
+        "items": [
+            {"period": "4Q26E", "metric": "每股收益", "consensus": 12.0, "share_basis": "ads"},
+            {"period": "4Q26E", "metric": "每股收益", "consensus": 3.0, "share_basis": "ordinary"},
+        ],
+    }
+    model_consensus.write_consensus_snapshot(
+        model_path=cand,
+        consensus_data=consensus_payload,
+        skip_recalc=True,
+    )
+
+    # Analyst fills distinct rationales in Excel for the two basis rows
+    wb_e = openpyxl.load_workbook(cand)
+    vs = wb_e["vs Consensus"]
+    for r in range(2, vs.max_row + 1):
+        lbl = str(vs.cell(r, 2).value or "")
+        if "每 ADS" in lbl:
+            vs.cell(r, 8, "ADS口径：Temu 补贴退坡慢于市场预期")
+        elif "每股" in lbl:
+            vs.cell(r, 8, "每股口径：普通股股本稀释节奏差异")
+    wb_e.save(cand)
+    wb_e.close()
+
+    # Re-run diff with the original JSON (no inline rationale) -> both rationales must be read back
+    diff1 = model_consensus.compute_consensus_diff(
+        model_path=cand,
+        ticker="PDD",
+        research_dir=rdir,
+        consensus_data=consensus_payload,
+    )
+    assert diff1["exceeds_count"] == 2
+    assert diff1["missing_rationale_count"] == 0
+    by_sb = {it["share_basis"]: it for it in diff1["items"]}
+    assert by_sb["ads"]["rationale"] == "ADS口径：Temu 补贴退坡慢于市场预期"
+    assert by_sb["ads"]["missing_rationale"] is False
+    assert by_sb["ordinary"]["rationale"] == "每股口径：普通股股本稀释节奏差异"
+    assert by_sb["ordinary"]["missing_rationale"] is False
+
+    # Clear ONLY the ordinary row's rationale -> ADS rationale must NOT leak into ordinary
+    wb_e2 = openpyxl.load_workbook(cand)
+    vs2 = wb_e2["vs Consensus"]
+    for r in range(2, vs2.max_row + 1):
+        lbl = str(vs2.cell(r, 2).value or "")
+        if "（每股）" in lbl:
+            vs2.cell(r, 8).value = None
+    wb_e2.save(cand)
+    wb_e2.close()
+
+    diff2 = model_consensus.compute_consensus_diff(
+        model_path=cand,
+        ticker="PDD",
+        research_dir=rdir,
+        consensus_data=consensus_payload,
+    )
+    assert diff2["exceeds_count"] == 2
+    assert diff2["missing_rationale_count"] == 1
+    by_sb2 = {it["share_basis"]: it for it in diff2["items"]}
+    assert by_sb2["ads"]["rationale"] == "ADS口径：Temu 补贴退坡慢于市场预期"
+    assert by_sb2["ads"]["missing_rationale"] is False
+    assert by_sb2["ordinary"]["rationale"] == ""
+    assert by_sb2["ordinary"]["missing_rationale"] is True

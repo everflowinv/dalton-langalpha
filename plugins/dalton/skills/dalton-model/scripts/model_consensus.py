@@ -427,6 +427,110 @@ def _refresh_consensus_diff_caches(
     return sorted(set(refreshed))
 
 
+_CELL_ROW_RE = re.compile(r"^\$?[A-Za-z]+\$?(\d+)$")
+
+
+def _infer_sheet_header_share_basis(ws_ref: Any) -> str | None:
+    hdr_parts: list[str] = []
+    for rh in range(1, min(5, ws_ref.max_row + 1)):
+        for ch in range(1, min(10, ws_ref.max_column + 1)):
+            hv = ws_ref.cell(rh, ch).value
+            if isinstance(hv, str) and hv.strip():
+                hdr_parts.append(hv.strip())
+    return _detect_explicit_share_basis_text(" ".join(hdr_parts))
+
+
+def _infer_house_formula_share_basis(
+    wb: openpyxl.Workbook,
+    current_sheet: str,
+    formula: Any,
+) -> str | None:
+    """Infer explicit EPS share basis ('ads' / 'ordinary') of a House formula target cell."""
+    if not isinstance(formula, str):
+        return None
+    expr = formula.strip()
+    if not expr.startswith("="):
+        return None
+    # Avoid falsely inheriting source basis if formula scales by an ADS/share ratio (* or /)
+    expr_no_quotes = re.sub(r"'(?:''|[^'])*'", "", expr[1:])
+    if "/" in expr_no_quotes or "*" in expr_no_quotes:
+        return None
+    refs = model_fingerprint.extract_formula_refs(expr, current_sheet)
+    if not refs:
+        return None
+    sheet_by_lower = {s.lower(): s for s in wb.sheetnames}
+    resolved: set[str] = set()
+    for ref_sh, ref_coord in refs:
+        actual_sh = ref_sh if ref_sh in wb.sheetnames else sheet_by_lower.get(ref_sh.lower())
+        if not actual_sh:
+            return None
+        m_row = _CELL_ROW_RE.match(ref_coord.strip())
+        if not m_row:
+            return None
+        r_num = int(m_row.group(1))
+        ws_ref = wb[actual_sh]
+        lbl_parts = [
+            str(ws_ref.cell(r_num, c).value).strip()
+            for c in range(1, min(4, ws_ref.max_column + 1))
+            if isinstance(ws_ref.cell(r_num, c).value, str)
+            and ws_ref.cell(r_num, c).value.strip()
+            and not ws_ref.cell(r_num, c).value.strip().startswith("=")
+        ]
+        sb = _detect_explicit_share_basis_text(" ".join(lbl_parts))
+        if sb is None:
+            sb = _infer_sheet_header_share_basis(ws_ref)
+        if sb not in ("ads", "ordinary"):
+            return None
+        resolved.add(sb)
+    return next(iter(resolved)) if len(resolved) == 1 else None
+
+
+def _infer_workbook_model_share_basis(wb: openpyxl.Workbook) -> str | None:
+    """Infer unique EPS share basis declared on Model sheets, or None if absent/mixed."""
+    bases: set[str] = set()
+    for sname in wb.sheetnames:
+        if not sname.lower().startswith("model"):
+            continue
+        ws_m = wb[sname]
+        hdr_sb = _infer_sheet_header_share_basis(ws_m)
+        row_bases: set[str] = set()
+        for r in range(1, ws_m.max_row + 1):
+            lbl_parts = [
+                str(ws_m.cell(r, c).value).strip()
+                for c in range(1, min(4, ws_m.max_column + 1))
+                if isinstance(ws_m.cell(r, c).value, str)
+                and ws_m.cell(r, c).value.strip()
+                and not ws_m.cell(r, c).value.strip().startswith("=")
+            ]
+            lbl = " ".join(lbl_parts)
+            if lbl and _is_eps_metric("", lbl):
+                rb = _detect_explicit_share_basis_text(lbl) or hdr_sb
+                if rb in ("ads", "ordinary"):
+                    row_bases.add(rb)
+        if row_bases:
+            bases.update(row_bases)
+        elif hdr_sb in ("ads", "ordinary"):
+            bases.add(hdr_sb)
+    return next(iter(bases)) if len(bases) == 1 else None
+
+
+def _format_eps_basis_mismatch_note(
+    house_sb: str | None,
+    cons_sb: str | None,
+    *,
+    from_model: bool = False,
+) -> str:
+    def _zh(sb: str | None) -> str:
+        if sb == "ads":
+            return "每 ADS"
+        if sb == "ordinary":
+            return "每股"
+        return "口径未明"
+
+    src_lbl = "本方模型" if from_model else "本方公式"
+    return f"口径不同：{src_lbl}为{_zh(house_sb)}，外部预期为{_zh(cons_sb)}，差异留空"
+
+
 def _find_workspace_root_for_model(mpath: Path) -> Path | None:
     """Locate the workspace root owning ``mpath`` (for modeling lock verification)."""
     for parent in mpath.parents:
@@ -608,15 +712,7 @@ def write_consensus_snapshot(
 
             all_layouts = detected if layout_mode == "existing_table" else [layout]
             c_basis = consensus_data.get("basis") if isinstance(consensus_data.get("basis"), dict) else {}
-
-            def _row_lookup_key(raw_metric: str, *, segment: str | None = None, share_basis: str | None = None) -> str:
-                stripped = re.sub(r"[（(]\s*(?:每\s*ADS|每股)\s*[）)]\s*$", "", str(raw_metric or "").strip(), flags=re.IGNORECASE).strip()
-                base_k = _normalize_metric_key(stripped or raw_metric, segment=segment)
-                if _is_eps_metric(base_k, raw_metric):
-                    sb = share_basis or _detect_explicit_share_basis_text(raw_metric)
-                    if sb in ("ads", "ordinary"):
-                        return f"{base_k}::{sb}"
-                return base_k
+            model_eps_sb = _infer_workbook_model_share_basis(wb)
 
             # Build existing (period, metric_key) -> (layout, row_index) lookup across ALL detected tables
             # so repeated snapshot writes update existing rows in place even after an isolated block was opened.
@@ -625,14 +721,19 @@ def write_consensus_snapshot(
             for lay in all_layouts:
                 lp_col = int(lay["period_col"])
                 lm_col = int(lay["metric_col"])
+                lh_col = lay.get("house_col")
                 for r in range(int(lay["data_start_row"]), int(lay["data_end_row"]) + 1):
                     p_val = str(ws.cell(r, lp_col).value or "").strip()
                     m_val = str(ws.cell(r, lm_col).value or "").strip()
                     if p_val and m_val:
-                        rk = _row_lookup_key(m_val)
+                        rk = _consensus_metric_key(m_val)
+                        if "::" not in rk and _is_eps_metric(rk, m_val) and lh_col is not None:
+                            row_house_sb = _infer_house_formula_share_basis(
+                                wb, target_sh, ws.cell(r, int(lh_col)).value
+                            )
+                            if row_house_sb in ("ads", "ordinary"):
+                                rk = f"{rk}::{row_house_sb}"
                         row_lookup[(p_val.upper(), rk)] = (lay, r)
-                        if "::" not in rk:
-                            row_lookup.setdefault((p_val.upper(), _normalize_metric_key(m_val)), (lay, r))
 
             # Pre-validate append rows: if any prospective append row collides with existing formulas/content
             # (e.g. a summary row right below the table carrying House/Diff formulas), open an isolated zone!
@@ -661,15 +762,15 @@ def write_consensus_snapshot(
                     else metric_label
                 )
                 mkey = _normalize_metric_key(metric_label, segment=segment_label)
+                is_eps_item = _is_eps_metric(mkey, metric_label)
                 eps_sb: str | None = None
-                if _is_eps_metric(mkey, metric_label):
+                if is_eps_item:
                     eps_sb, eps_unit_zh = _detect_eps_share_basis(metric_label, item, c_basis, {})
                     if eps_unit_zh:
                         display_metric = _format_eps_metric_with_unit(display_metric, eps_unit_zh)
-                lookup_mkey = _row_lookup_key(display_metric, segment=segment_label, share_basis=eps_sb)
+                lookup_mkey = _consensus_metric_key(display_metric, segment=segment_label, share_basis=eps_sb)
+                # Never fall back from a basis-qualified EPS key (::ads / ::ordinary) to an unlabeled row.
                 found_entry = row_lookup.get((period.upper(), lookup_mkey))
-                if found_entry is None and lookup_mkey != mkey:
-                    found_entry = row_lookup.get((period.upper(), mkey))
                 active_lay = found_entry[0] if found_entry is not None else layout
                 row_idx: int | None = found_entry[1] if found_entry is not None else None
                 use_isolated = False
@@ -689,6 +790,7 @@ def write_consensus_snapshot(
 
                 ap_col, am_col, ah_col, ac_col, ad_col, as_col, adt_col, arat_col = _layout_cols(active_lay)
                 is_new_row = False
+                eps_mismatch_note: str | None = None
                 if row_idx is None:
                     is_new_row = True
                     if use_isolated:
@@ -701,13 +803,34 @@ def write_consensus_snapshot(
                     ws.cell(row_idx, am_col, display_metric)
                     touched_coords.append(f"{get_column_letter(ap_col)}{row_idx}")
                     touched_coords.append(f"{get_column_letter(am_col)}{row_idx}")
+                    house_formula_str: str | None = None
                     if ah_col is not None and item.get("house_formula"):
-                        hc = ws.cell(row_idx, int(ah_col), str(item["house_formula"]))
+                        house_formula_str = str(item["house_formula"])
+                        hc = ws.cell(row_idx, int(ah_col), house_formula_str)
                         model_style.apply_cell_style(hc, "formula", is_link=True)
                         hc_ref = f"{get_column_letter(int(ah_col))}{row_idx}"
                         touched_coords.append(hc_ref)
                         touched_formula_coords.append(hc_ref)
-                    if ad_col is not None and ah_col is not None:
+                    allow_diff_formula = True
+                    if is_eps_item:
+                        if house_formula_str is not None:
+                            house_sb = _infer_house_formula_share_basis(wb, target_sh, house_formula_str)
+                            if house_sb in ("ads", "ordinary") and eps_sb == house_sb:
+                                allow_diff_formula = True
+                            else:
+                                allow_diff_formula = False
+                                eps_mismatch_note = _format_eps_basis_mismatch_note(house_sb, eps_sb)
+                        else:
+                            allow_diff_formula = False
+                            if (
+                                model_eps_sb in ("ads", "ordinary")
+                                and eps_sb in ("ads", "ordinary")
+                                and model_eps_sb != eps_sb
+                            ):
+                                eps_mismatch_note = _format_eps_basis_mismatch_note(
+                                    model_eps_sb, eps_sb, from_model=True
+                                )
+                    if allow_diff_formula and ad_col is not None and ah_col is not None:
                         c_let = get_column_letter(ac_col)
                         h_let = get_column_letter(int(ah_col))
                         d_let = get_column_letter(int(ad_col))
@@ -724,6 +847,40 @@ def write_consensus_snapshot(
                         isolated_lookup[(period.upper(), lookup_mkey)] = row_idx
                     else:
                         row_lookup[(period.upper(), lookup_mkey)] = (active_lay, row_idx)
+                elif is_eps_item:
+                    # Rewrite matched existing row's metric cell to carry the explicit basis label.
+                    if eps_sb in ("ads", "ordinary"):
+                        cur_m = ws.cell(row_idx, am_col).value
+                        if (
+                            not (isinstance(cur_m, str) and cur_m.strip().startswith("="))
+                            and str(cur_m or "").strip() != display_metric
+                        ):
+                            ws.cell(row_idx, am_col, display_metric)
+                            touched_coords.append(f"{get_column_letter(am_col)}{row_idx}")
+                    # Compute/keep diff ONLY when the House formula share basis matches external consensus.
+                    cur_house = ws.cell(row_idx, int(ah_col)).value if ah_col is not None else None
+                    has_house_formula = isinstance(cur_house, str) and cur_house.strip().startswith("=")
+                    if has_house_formula:
+                        house_sb = _infer_house_formula_share_basis(wb, target_sh, cur_house)
+                        if not (house_sb in ("ads", "ordinary") and eps_sb == house_sb):
+                            if ad_col is not None and ws.cell(row_idx, int(ad_col)).value is not None:
+                                ws.cell(row_idx, int(ad_col)).value = None
+                                touched_coords.append(f"{get_column_letter(int(ad_col))}{row_idx}")
+                            eps_mismatch_note = _format_eps_basis_mismatch_note(house_sb, eps_sb)
+                    else:
+                        if ad_col is not None and ws.cell(row_idx, int(ad_col)).value is not None:
+                            ws.cell(row_idx, int(ad_col)).value = None
+                            touched_coords.append(f"{get_column_letter(int(ad_col))}{row_idx}")
+                        if cur_house is not None:
+                            eps_mismatch_note = _format_eps_basis_mismatch_note(None, eps_sb)
+                        elif (
+                            model_eps_sb in ("ads", "ordinary")
+                            and eps_sb in ("ads", "ordinary")
+                            and model_eps_sb != eps_sb
+                        ):
+                            eps_mismatch_note = _format_eps_basis_mismatch_note(
+                                model_eps_sb, eps_sb, from_model=True
+                            )
 
                 cons_coord = f"{get_column_letter(ac_col)}{row_idx}"
                 snap_cell = ws.cell(row_idx, ac_col, float(cons_val))
@@ -739,9 +896,25 @@ def write_consensus_snapshot(
                     dt_cell = ws.cell(row_idx, int(adt_col), str(item.get("as_of_date") or as_of_date))
                     model_style.apply_cell_style(dt_cell, "source_note")
                     touched_coords.append(f"{get_column_letter(int(adt_col))}{row_idx}")
-                if arat_col is not None and item.get("rationale") is not None:
-                    ws.cell(row_idx, int(arat_col), str(item["rationale"]))
-                    touched_coords.append(f"{get_column_letter(int(arat_col))}{row_idx}")
+                if arat_col is not None:
+                    raw_rat = item.get("rationale")
+                    if eps_mismatch_note:
+                        if raw_rat is not None and str(raw_rat).strip():
+                            r_txt = str(raw_rat).strip()
+                            final_rat = r_txt if eps_mismatch_note in r_txt else f"{eps_mismatch_note}；{r_txt}"
+                        else:
+                            existing_rat = str(ws.cell(row_idx, int(arat_col)).value or "").strip()
+                            if not existing_rat or existing_rat == eps_mismatch_note:
+                                final_rat = eps_mismatch_note
+                            elif eps_mismatch_note in existing_rat:
+                                final_rat = existing_rat
+                            else:
+                                final_rat = f"{eps_mismatch_note}；{existing_rat}"
+                        ws.cell(row_idx, int(arat_col), final_rat)
+                        touched_coords.append(f"{get_column_letter(int(arat_col))}{row_idx}")
+                    elif raw_rat is not None:
+                        ws.cell(row_idx, int(arat_col), str(raw_rat))
+                        touched_coords.append(f"{get_column_letter(int(arat_col))}{row_idx}")
 
                 # Track any diff formula cell on this row so its cached value is refreshed, not left stale!
                 if ad_col is not None:
@@ -1172,14 +1345,14 @@ def _extract_house_values_from_model(
                         continue
                     for r in range(int(lay["data_start_row"]), int(lay["data_end_row"]) + 1):
                         p = str(ws.cell(r, int(lay["period_col"])).value or "").strip().upper()
-                        m = _normalize_metric_key(str(ws.cell(r, int(lay["metric_col"])).value or ""))
+                        m = _consensus_metric_key(str(ws.cell(r, int(lay["metric_col"])).value or ""))
                         rat = str(ws.cell(r, int(rat_c)).value or "").strip()
                         if p and m and rat:
                             rationales[(p, m)] = rat
             else:
                 for r in range(2, ws.max_row + 1):
                     p = str(ws.cell(r, 1).value or "").strip().upper()
-                    m = _normalize_metric_key(str(ws.cell(r, 2).value or ""))
+                    m = _consensus_metric_key(str(ws.cell(r, 2).value or ""))
                     rat = str(ws.cell(r, 8).value or "").strip()
                     if p and m and rat:
                         rationales[(p, m)] = rat
@@ -1233,6 +1406,33 @@ def _detect_explicit_share_basis_text(text: str) -> str | None:
 def _is_eps_metric(mkey: str, label: str = "") -> bool:
     low = f"{mkey} {label}".lower()
     return any(tok in low for tok in ("eps", "epads", "per share", "per ads", "每股收益", "每股盈利", "每ads", "每 ads"))
+
+
+_EPS_UNIT_SUFFIX_RE = re.compile(
+    r"[（(]\s*(?:每\s*ADS|每\s*普通股|每股|per[\s_-]*ads|per[\s_-]*(?:ordinary[\s_-]*|common[\s_-]*)?share)\s*[）)]\s*$",
+    re.IGNORECASE,
+)
+
+
+def _consensus_metric_key(
+    raw_metric: str,
+    *,
+    segment: str | None = None,
+    share_basis: str | None = None,
+) -> str:
+    """Shared metric key for consensus snapshot rows and sheet rationale lookup.
+
+    Preserves ``::ads`` / ``::ordinary`` separation for EPS metrics while stripping
+    display unit suffixes like ``（每 ADS）`` / ``（每股）`` before normalizing.
+    """
+    raw = str(raw_metric or "").strip()
+    stripped = _EPS_UNIT_SUFFIX_RE.sub("", raw).strip()
+    base_k = _normalize_metric_key(stripped or raw, segment=segment)
+    if _is_eps_metric(base_k, raw):
+        sb = share_basis or _detect_explicit_share_basis_text(raw)
+        if sb in ("ads", "ordinary"):
+            return f"{base_k}::{sb}"
+    return base_k
 
 
 def _detect_eps_dilution(
@@ -1721,11 +1921,16 @@ def compute_consensus_diff(
                     threshold_desc = f"±{thr * 100:.1f}%"
                     exceeds = diff_pct is not None and abs(diff_pct) > thr
 
-        rat_key = f"{p_up}|{mkey}"
+        rat_mkey = _consensus_metric_key(display_metric, segment=segment_lbl, share_basis=eps_sb)
+        rat_key = f"{p_up}|{rat_mkey}"
+        legacy_rat_key = f"{p_up}|{mkey}"
+        norm_rat_key = f"{p_norm}|{rat_mkey}"
         rationale = (
             (rationales or {}).get(rat_key)
+            or ((rationales or {}).get(legacy_rat_key) if legacy_rat_key != rat_key else None)
             or item.get("rationale")
             or sheet_rats.get(rat_key)
+            or (sheet_rats.get(norm_rat_key) if norm_rat_key != rat_key else None)
             or ""
         ).strip()
         missing_rat = bool(exceeds and not rationale)
