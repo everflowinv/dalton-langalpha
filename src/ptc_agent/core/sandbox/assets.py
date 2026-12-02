@@ -511,7 +511,7 @@ async def _compute_sandbox_manifest(
     builtin_servers = list(sandbox._builtin_servers())
     provider_cls = type(sandbox.provider)
 
-    def _hash_host_assets() -> tuple[dict[str, str], dict[str, str]]:
+    def _hash_host_assets() -> tuple[dict[str, str], dict[str, str]]:  # DALTON-HOOK(event-loop-offload)
         # Built-ins only: this module ships local ``uv run python`` server files
         # from the host repo. User servers never ship host-local .py files, so
         # the mcp_servers hash stays byte-identical for builtin-only workspaces.
@@ -554,7 +554,7 @@ async def _compute_sandbox_manifest(
         }
         return mcp_map, internal_map
 
-    mcp_files, internal_files = await asyncio.to_thread(_hash_host_assets)
+    mcp_files, internal_files = await asyncio.to_thread(_hash_host_assets)  # DALTON-HOOK(event-loop-offload)
     mcp_version = _hash_dict(mcp_files)
     modules["mcp_servers"] = {"version": mcp_version, "files": mcp_files}
     if internal_files:
@@ -1859,7 +1859,7 @@ async def _upload_skills(
 
         discovered_servers = _discovered_servers_for_skills(sandbox)
 
-        def _assemble_skill_uploads() -> list[tuple[bytes, str]]:
+        def _assemble_skill_uploads() -> list[tuple[bytes, str]]:  # DALTON-HOOK(event-loop-offload)
             return [
                 (
                     assemble_file_bytes(fp, discovered_servers=discovered_servers),
@@ -1869,7 +1869,7 @@ async def _upload_skills(
                 for fp, rel in plan.files
             ]
 
-        assembled_uploads = await asyncio.to_thread(_assemble_skill_uploads)
+        assembled_uploads = await asyncio.to_thread(_assemble_skill_uploads)  # DALTON-HOOK(event-loop-offload)
         await upload_tree(
             sandbox,
             assembled_uploads,
