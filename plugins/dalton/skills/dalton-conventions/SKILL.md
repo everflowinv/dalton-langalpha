@@ -42,7 +42,7 @@ description: "Dalton 基金投研方法论总纲：规定覆盖阶段问题、�
 
 1. **每个数字都带来源、期间和口径**：不凭记忆背数字；直接引用一手底表单元格、研报段落或工具输出，拿不到就写"本轮未取得"。
 2. **模型只由证据改动，一致预期只作参照**：不得让卖方一致预期自动覆盖我们的模型假设（house case）。
-3. **每次事件都给出明确判断**：从五词结论里选一个（JSON 写入填 `NO_CHANGE` / `THESIS_STRENGTHENED` / `THESIS_WEAKENED` / `THESIS_BROKEN` / `NEW_THESIS`，报告正文与推送正文只写中文：无变化 / 强化 / 削弱 / 证伪 / 新论点），并写明下一项待验证事项与日期。
+3. **每次事件都给出明确判断**：从五词结论里选一个（JSON 写入填 `NO_CHANGE` / `THESIS_STRENGTHENED` / `THESIS_WEAKENED` / `THESIS_BROKEN` / `NEW_THESIS`，报告正文只写中文：无变化 / 强化 / 削弱 / 证伪 / 新论点；发给 PM 的个人推送卡片标题与正文统一按 §8 对照表写「维持原看法 / 原看法增强 / 原看法削弱 / 原看法失效 / 形成新看法」），并写明下一项待验证事项与日期。
 4. **看多要同时写完整的空方逻辑和证伪条件**：anti-thesis 是完整的反向叙事而非风险罗列；不立稻草人，写清楚什么可观测数字出现就改判。
 5. **区分来源身份，合并转述链**：公司指引、卖方一致预期、具体机构预测、明确的买方门槛、专家单一来源估计、作者判断必须分开标注；同一份研报被多渠道转述只算一条。
 6. **先量化异动，再找原因**：股价波动先用同组公司（peers）和板块 ETF 分清是板块 beta 还是个股 alpha，再按层级排查原因。
@@ -112,11 +112,29 @@ description: "Dalton 基金投研方法论总纲：规定覆盖阶段问题、�
 
 每次会向 PM 推送的运行（`earnings_tm3`、`earnings_t0`、`earnings_tp1`、需推送的 price_move（verdict 非 NO_CHANGE 或赔率发生实质变化）、`director_weekly`、`earnings_calendar`），在结束与调用 `dalton_check_done` 前必须执行推送稿两轮语言审查：
 
-1. **推送稿落盘（路径由各 skill 给定，不要自己拼自动化名）**：把最后一条回复要发送的正文写入该 skill 收尾步骤指定的固定路径（`dalton-earnings-preview` 写 `research/push/{as_of}-earnings-preview-{quarter}.md`，`dalton-earnings-flash` 写 `research/push/{as_of}-earnings-flash-{quarter}.md`，`dalton-earnings-deep` 写 `research/push/{release_date}-earnings-deep-{quarter}.md`，`dalton-stock-move` 写 `research/push/{as_of}-stock-move.md`〔同日多次触发时直接重写该文件并重新审两轮〕，`dalton-weekly-review` 写 Home 下的 `research/push/{end}-director-weekly.md`，`dalton-earnings-calendar` 写 Home 下的 `research/push/{as_of}-earnings-calendar.md`）。内容按通知卡片支持的 `## 结论`、`## 要点`、`## 下一步关注`（兼容 `## 下一步验证`）、`## 来源` 四节组织（通知卡片无 `## 附注`；取数失败或数据缺口在 `## 来源` 节写成一句人话，如“本轮未取得专家访谈：连接超时”，不写工具报错原文；`## 来源` 每行先写可读来源说明，文档编号可放在行末），**`## 结论` 段必须放在最前**（卡片空间受限时只取首段），且推送正文遵守 `references/writing.md` §2「正文给人读」与 §5「数字、比例、区间与货币符号规范」（不写知识层编号、枚举值、字段名、函数/脚本/工具名、文件路径或工具报错原文；数字、股票代码与期间直接写成普通文本）。`price_move`（`dalton-stock-move`）把论点结论（`verdict`）和当前价格下的赔率（`payoff_assessment`）分开记：只要论点变了（`verdict` 不是 `NO_CHANGE`）或当前价格下的赔率发生实质变化（`payoff_assessment.changed` 为 `true`），都要写推送稿、跑两轮语言审查并向 PM 推送；仅当 `verdict` 为 `NO_CHANGE` 且 `payoff_assessment.changed` 为 `false`（含赔率未变，或 `comparable: false` 尚未评估）时，才不推送、不写推送稿、不跑语言审查。
-2. **个人推送卡片写作要求（面向 PM 快速阅读）**：
-   - **结论先行、一句话一个意思**：`## 结论` 用直白中文说清「发生了什么、对我们的看法有什么影响、要不要动作」，先说结论和对决策的意义，再给数字；结论段只保留 2–3 个最关键的数字，其余细节放 `## 要点` 或略去。
-   - **内部术语换直白中文**：把研究框架内部词换成 PM 一眼能懂的说法——例如「三情景 / 三情景价带」改写为「我们给的估值区间」，「买点价带」改写为「我们设的买入价位」，「基准情景下沿 / 基准价格中点」改写为「我们给的基准估值区间下沿 / 基准估值中点」，「含息预期回报」改写为「按当前价算的预期回报（含分红）」，「赔率」改写为「回报空间 / 性价比」，「论点未变、赔率变了」改写为「基本面看法维持，但当前回报空间变了」。必须保留的专业术语首次出现时用括号简短解释。
-   - **少用否定句、不用代号缩写**：尽量用正向表达；正文不写 `T-3`、`T0`、`T+1`、`BMO`/`AMC`、`Street`、`bogey` 等内部排期代号或未解释英文缩写（必须用时附中文）。
+1. **推送稿落盘（路径由各 skill 给定，不要自己拼自动化名）**：把最后一条回复要发送的正文写入该 skill 收尾步骤指定的固定路径（`dalton-earnings-preview` 写 `research/push/{as_of}-earnings-preview-{quarter}.md`，`dalton-earnings-flash` 写 `research/push/{as_of}-earnings-flash-{quarter}.md`，`dalton-earnings-deep` 写 `research/push/{release_date}-earnings-deep-{quarter}.md`，`dalton-stock-move` 写 `research/push/{as_of}-stock-move.md`〔同日多次触发时直接重写该文件并重新审两轮〕，`dalton-weekly-review` 写 Home 下的 `research/push/{end}-director-weekly.md`，`dalton-earnings-calendar` 写 Home 下的 `research/push/{as_of}-earnings-calendar.md`）。内容按通知卡片识别的 `## 结论`、`## 要点`、`## 下一步验证`、`## 来源` 四节组织（卡片展示时「下一步验证」会自动显示为「下一步关注」；通知卡片无 `## 附注`；取数失败或数据缺口在 `## 来源` 节写成一句人话，如“本轮未取得专家访谈：连接超时”，不写工具报错原文；`## 来源` 每行先写可读来源说明，文档编号可放在行末），**`## 结论` 段必须放在最前**（卡片空间受限时只取首段），且推送正文遵守 `references/writing.md` §2「正文给人读」与 §5「数字、比例、区间与货币符号规范」（不写知识层编号、枚举值、字段名、函数/脚本/工具名、文件路径或工具报错原文；数字、股票代码与期间直接写成普通文本）。`price_move`（`dalton-stock-move`）把论点结论（`verdict`）和当前价格下的赔率（`payoff_assessment`）分开记：只要论点变了（`verdict` 不是 `NO_CHANGE`）或当前价格下的赔率发生实质变化（`payoff_assessment.changed` 为 `true`），都要写推送稿、跑两轮语言审查并向 PM 推送；仅当 `verdict` 为 `NO_CHANGE` 且 `payoff_assessment.changed` 为 `false`（含赔率未变，或 `comparable: false` 尚未评估）时，才不推送、不写推送稿、不跑语言审查。
+2. **个人推送卡片写作要求与用词对照表（只用于发给 PM 的个人推送卡片；研究报告、知识层文档与群发周报/日报仍沿用原有规范；与 `references/writing.md` §2.3/§2.4 冲突时，个人卡片以本节为准）**：
+   - **只说发生了什么、对我们看法的影响，不新增操作或仓位建议**：`## 结论` 用一两句直白中文说清「发生了什么、对我们看法的影响」，先给结论与影响再给数字，一句话一个意思；结论段只保留 2–3 个最关键的数字，其余放 `## 要点` 或略去；少用否定句。研究里已有行动分类时，按原规则转述「立即行动 / 等待买点 / 等待证据 / 暂不参与」，**禁止新增原文没有的操作建议或仓位判断**。
+   - **五词结论对照（只用于个人卡片，卡片标题、副标题与正文统一使用同一套中文，方向中性、空头观点同样适用）**：
+     | 枚举值（仅 JSON / 知识层） | 个人卡片用词（标题与正文统一） | 含义说明 |
+     |---|---|---|
+     | `NO_CHANGE` | **维持原看法** | 原判断未变（不缩成「基本面看法维持」） |
+     | `THESIS_STRENGTHENED` | **原看法增强** | 原判断得到更多证据支持（不写「看好依据增强」） |
+     | `THESIS_WEAKENED` | **原看法削弱** | 原判断削弱 |
+     | `THESIS_BROKEN` | **原看法失效** | 触发核心证伪条件，原判断失效 |
+     | `NEW_THESIS` | **形成新看法** | 业务或框架变化，需建立新判断 |
+   - **研究术语、状态与异动原因对照（只用于个人卡片；各技能直接引用本表，不另写一套）**：
+     | 原内部词 / 代码 | 个人卡片直白中文 | 准确度要求 |
+     |---|---|---|
+     | 三情景 / 三情景价带 | 悲观 / 基准 / 乐观三档目标价 | 三档各有目标价区间，中点与上下限各有含义；写清具体越过哪条线（如「涨过基准情景估值中点 10.29 美元」「跌破悲观情景目标价下沿」），不笼统写「越过估值区间」 |
+     | 买点价带 | 买入价格区间 / 计划建仓区间 | 保留区间含义与多空适用口径，不缩成单点「买入价位」 |
+     | 含息 / 含现金预期回报 | 预期回报（含分红） / 按当前价算的预期回报（含分红及未计入股数的净回购） | 按原文实际口径写，不把未计入股数的净回购缩成仅剩分红 |
+     | 赔率 / 赔率卡 | 当前价格下的盈亏比（预期回报与所需胜率） | 按实际变化说明预期回报、达到目标所需的胜率或下行风险，不一律简写为「回报空间」 |
+     | 三层保护 | 下行保护（生存、价值、路径风险） | 按实际触及的保护层写清，不笼统只写「安全垫」 |
+     | `Conviction call` | 高确信推荐 | 正文只写中文，不夹带英文 `Conviction call` |
+     | `T-3 / T0 / T+1`、`BMO / AMC`、`Core / Watch`、`Street`、`bogey` | 财报前瞻 / 财报快讯 / 财报深度点评、盘前 / 盘后、核心池 / 跟踪池、卖方一致预期、买方预期门槛 | 不直接留内部排期代号或未解释英文缩写；必须保留的专业术语首次出现时用括号简短解释 |
+     | 财报日历状态（`pending` / `confirmed` / `reported` / `already_reported`） | `pending` 日期待确认、`confirmed` 日期已确认、`reported` 业绩已发布、`already_reported` 本期已发布且下季日期未公布 | 四态分清，不把「日期已确认」与「业绩已发布」混写 |
+     | 异动「维持原看法但盈亏比或保护条件变化」（`NO_CHANGE` 且 `payoff_assessment.changed=true`） | 按主因写清：`price_crossed_band` 股价越过具体目标价参考线或计划建仓区间；`scenario_revised` 三档目标价假设已重算；`expectations_migrated` 卖方一致预期或买方预期明显变化；`catalyst_expired` 关键催化事件已兑现或过期；`protection_failed` 下行保护条件失效 | 各自按实际原因表述，不把预期变化、催化过期、保护失效都套成「回报空间变了」 |
 3. **两轮语言审查后原样回复**：对本轮写入的推送稿依次调用 `check_language(draft_path=..., round=1)`、按 `.language.md` 清单修改、再调用 `check_language(draft_path=..., round=2)`（若第 2 轮后仍有改动，再跑一次 `round=2` 使记录绑定终稿哈希）；**最后一条回复的正文必须与定稿后的推送稿文件内容逐字相同**。`dalton_check_done` 会检查推送稿是本轮写的、且审完两轮语言审查。
 4. **同一文件"写入 → 审查 → 提交"必须串行**：不要把对同一文件的 `Write`/`Edit` 与 `check_language` / `check_draft` 放在同一批并行调用里。审查读到的必须是落盘后的内容；同一文件（含 `.agents/user/automations/*.json`）也不要两路并行编辑——先写完、再审查、按审查结果改、最后提交，每一步等上一步的返回。
 

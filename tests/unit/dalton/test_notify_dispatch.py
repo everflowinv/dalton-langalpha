@@ -1570,7 +1570,7 @@ def test_feishu_card_schema_2_0_real_sentences_truncation_and_behaviors_button()
     )
 
     sections = extract_card_sections(structured_md, classification=c_earn)
-    assert [s[0] for s in sections] == ["结论", "要点", "下一步关注", "来源"]
+    assert [s[0] for s in sections] == ["结论", "要点", "下一步验证", "来源"]
     for _, sec_body in sections:
         assert len(sec_body) <= 320
     assert sum(len(s[1]) for s in sections) <= 3000
@@ -1586,6 +1586,11 @@ def test_feishu_card_schema_2_0_real_sentences_truncation_and_behaviors_button()
     )
     assert card_with_btn["schema"] == "2.0"
     elements = card_with_btn["body"]["elements"]
+    markdown_contents = [
+        el["content"] for el in elements if el.get("tag") == "markdown"
+    ]
+    assert any(c.startswith("**下一步关注**\n") for c in markdown_contents)
+    assert not any(c.startswith("**下一步验证**\n") for c in markdown_contents)
     btn_el = elements[-1]
     assert "url" not in btn_el
     assert btn_el == {
@@ -2110,7 +2115,7 @@ def test_card_section_sentence_boundary_truncation_and_half_sentence_omission() 
     )
     sec_map = dict(sections)
     assert list(sec_map.keys()) == ["结论", "要点"]
-    assert "下一步关注" not in sec_map
+    assert "下一步验证" not in sec_map
 
     concl = sec_map["结论"]
     assert len(concl) <= 50
@@ -3048,3 +3053,58 @@ async def test_completion_notify_card_strips_numeric_and_ticker_inline_code_but_
         else post_fn.await_args.args[2]
     )
     assert sent_card == card
+
+
+def test_display_scope_only_maps_home_for_portfolio_review_categories() -> None:
+    """Only portfolio-wide review tasks display Home as 全组合; custom and single-stock keep original."""
+    from src.dalton.notify.dispatch import NotifyClassification
+
+    weekly = NotifyClassification("director_weekly", "每周复盘", "Home")
+    calendar = NotifyClassification("earnings_calendar", "财报日历周报", "Home")
+    custom_home = NotifyClassification("custom", "定时任务", "Home")
+    single_fallback = NotifyClassification("earnings_t0", "财报快讯", "Home")
+    single_ticker = NotifyClassification("earnings_t0", "财报快讯", "TME")
+
+    assert build_feishu_notify_card(weekly)["header"]["title"]["content"] == "全组合 · 每周复盘"
+    assert (
+        build_feishu_notify_card(calendar)["header"]["title"]["content"]
+        == "全组合 · 财报日历周报"
+    )
+    assert (
+        build_feishu_notify_card(custom_home)["header"]["title"]["content"]
+        == "Home · 定时任务"
+    )
+    assert (
+        build_feishu_notify_card(single_fallback)["header"]["title"]["content"]
+        == "Home · 财报快讯"
+    )
+    assert (
+        build_feishu_notify_card(single_ticker)["header"]["title"]["content"]
+        == "TME · 财报快讯"
+    )
+    assert format_notify_message(weekly).splitlines()[0] == "全组合 · 每周复盘"
+    assert format_notify_message(custom_home).splitlines()[0] == "Home · 定时任务"
+
+
+def test_section_parsing_preserves_original_aliases_and_only_renames_card_display() -> None:
+    """No new input heading aliases (e.g. 接下来看什么 stays in previous section); card displays 下一步关注."""
+    md = (
+        "## 结论\n核心结论。\n\n"
+        "## 接下来看什么\n继续留在结论正文中。\n\n"
+        "## 下一步验证\n关注下季财报指引。\n"
+    )
+    sections = extract_card_sections(md)
+    assert [s[0] for s in sections] == ["结论", "下一步验证"]
+    assert "## 接下来看什么" in sections[0][1]
+    assert "继续留在结论正文中。" in sections[0][1]
+
+    c_move = classify_automation_for_notify({"name": "dalton-tme-move-up"})
+    assert c_move is not None
+    card = build_feishu_notify_card(c_move, verdict_word="NO_CHANGE", final_text=md)
+    md_blocks = [
+        el["content"]
+        for el in card["body"]["elements"]
+        if el.get("tag") == "markdown"
+    ]
+    assert any(b.startswith("**下一步关注**\n关注下季财报指引。") for b in md_blocks)
+    assert not any(b.startswith("**下一步验证**\n") for b in md_blocks)

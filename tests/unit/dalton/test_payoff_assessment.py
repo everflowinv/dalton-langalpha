@@ -143,7 +143,7 @@ def test_verdicts_md_renders_payoff_and_tolerates_legacy_rows() -> None:
         _verdict(payoff_assessment={"changed": True, "reason": "price_crossed_band"})
     )
     out = render_verdicts_md([moved, unchanged, legacy], ticker="META")
-    assert "赔率变了：股价越过我们的估值区间或买入价位" in out
+    assert "赔率变了：股价越过三情景或买点价带" in out
     assert "赔率未变" in out
     assert "—（未评估）" in out
     assert out.count("| 结论 ID |") == 1  # one table, all rows in it
@@ -212,7 +212,7 @@ async def test_price_move_no_change_with_moved_odds_is_pushed_with_payoff_title(
     post_fn.assert_called_once()
     message_text = post_fn.call_args.args[1]
     card = post_fn.call_args.kwargs["card"]
-    expected = "META · 基本面看法维持，回报空间变了：股价越过我们的估值区间或买入价位"
+    expected = "META · 维持原看法，股价越过目标价参考线或计划建仓区间"
     assert message_text.splitlines()[0] == expected
     assert card["header"]["title"]["content"] == expected
 
@@ -257,11 +257,11 @@ def test_title_override_only_replaces_the_headline() -> None:
         final_text="## 结论\n价格跌破价带下沿。\n",
         thread_id="th-1",
         frontend_base_url="https://dalton.example.com",
-        title_override="基本面看法维持，回报空间变了：股价越过我们的估值区间或买入价位",
+        title_override="维持原看法，股价越过目标价参考线或计划建仓区间",
     )
     assert (
         message.splitlines()[0]
-        == "META · 基本面看法维持，回报空间变了：股价越过我们的估值区间或买入价位"
+        == "META · 维持原看法，股价越过目标价参考线或计划建仓区间"
     )
     assert "结论：维持原看法" in message
     assert "NO_CHANGE" not in message
@@ -271,11 +271,11 @@ def test_title_override_only_replaces_the_headline() -> None:
         final_text=None,
         thread_id="th-1",
         frontend_base_url="https://dalton.example.com",
-        title_override="基本面看法维持，回报空间变了：股价越过我们的估值区间或买入价位",
+        title_override="维持原看法，股价越过目标价参考线或计划建仓区间",
     )
     assert (
         card["header"]["title"]["content"]
-        == "META · 基本面看法维持，回报空间变了：股价越过我们的估值区间或买入价位"
+        == "META · 维持原看法，股价越过目标价参考线或计划建仓区间"
     )
     # Without the override the default headline stays exactly as before.
     default_card = build_feishu_notify_card(
@@ -810,7 +810,7 @@ async def test_price_move_unlock_reads_only_this_workspaces_verdict() -> None:
     assert pushed_own is True
     stubs["post_fn"].assert_called_once()
     assert (
-        "基本面看法维持，回报空间变了"
+        "维持原看法，股价越过目标价参考线或计划建仓区间"
         in stubs["post_fn"].call_args.args[1].splitlines()[0]
     )
     # The unlock scoped the lookup to the price_move trigger, same as the gate.
@@ -873,7 +873,7 @@ async def test_price_move_unlock_ignores_later_other_trigger_verdict_of_same_run
     assert pushed is True
     stubs["post_fn"].assert_called_once()
     assert (
-        "基本面看法维持，回报空间变了"
+        "维持原看法，股价越过目标价参考线或计划建仓区间"
         in stubs["post_fn"].call_args.args[1].splitlines()[0]
     )
 
@@ -961,3 +961,31 @@ async def test_push_skip_state_reads_only_price_move_verdict_of_the_run(
     # The closing payoff check is trigger-scoped too (verdict_trigger in the
     # contract): the agenda row never reaches it, so no payoff gap reports.
     assert not any("缺少 `payoff_assessment`" in m for m in result["missing"])
+
+
+def test_payoff_change_title_uses_accurate_reason_specific_headlines() -> None:
+    """Personal-card payoff headlines map each reason accurately without blanket 回报空间变了."""
+    from src.dalton.notify.dispatch import _payoff_change_title
+
+    assert (
+        _payoff_change_title({"changed": True, "reason": "price_crossed_band"})
+        == "维持原看法，股价越过目标价参考线或计划建仓区间"
+    )
+    assert (
+        _payoff_change_title({"changed": True, "reason": "scenario_revised"})
+        == "维持原看法，三档目标价假设已重算"
+    )
+    assert (
+        _payoff_change_title({"changed": True, "reason": "expectations_migrated"})
+        == "维持原看法，卖方一致预期或买方预期明显变化"
+    )
+    assert (
+        _payoff_change_title({"changed": True, "reason": "catalyst_expired"})
+        == "维持原看法，关键催化事件已兑现或过期"
+    )
+    assert (
+        _payoff_change_title({"changed": True, "reason": "protection_failed"})
+        == "维持原看法，下行保护条件失效"
+    )
+    assert _payoff_change_title({"changed": True, "reason": "other"}) == "维持原看法，当前价格下的盈亏比变化"
+    assert _payoff_change_title(None) == "维持原看法，当前价格下的盈亏比变化"

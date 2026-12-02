@@ -12,7 +12,7 @@
 | **`THESIS_BROKEN`** | **证伪** | 触发预设的硬性证伪条件（Falsifier / Kill Criteria），核心投资逻辑不复存在。立即启动零基审视并写入复盘教训（`lessons.md`）；动作按下方 stance × verdict 查表。 |
 | **`NEW_THESIS`** | **新论点** | 公司发生重大业务转型、并购重组、新产品周期或管理层更迭，原有框架不再适用，需要新建 Thesis 支柱或 Debate。 |
 
-- **词形硬性规定**：在 JSON（如 `knowledge_append_verdict` 参数）与数据库 `dalton_verdicts`（渲染为 `verdicts.md`）中**一律使用Playbook正式词形**（`NO_CHANGE`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`、`NEW_THESIS`），**严禁使用 `STRENGTHENED`、`WEAKENED`、`BROKEN` 等旧简写**；在给 PM 读的报告正文、笔记与推送正文中一律只写对应的**中文短标签**（无变化、强化、削弱、证伪、新论点），不把英文枚举写进正文。
+- **词形硬性规定**：在 JSON（如 `knowledge_append_verdict` 参数）与数据库 `dalton_verdicts`（渲染为 `verdicts.md`）中**一律使用Playbook正式词形**（`NO_CHANGE`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`、`NEW_THESIS`），**严禁使用 `STRENGTHENED`、`WEAKENED`、`BROKEN` 等旧简写**；在给 PM 读的报告正文与笔记中一律只写对应的**中文短标签**（无变化、强化、削弱、证伪、新论点），发给 PM 的个人推送卡片（标题与正文，只用于个人卡片）统一按 `dalton-conventions/SKILL.md` §8 对照表写（维持原看法、原看法增强、原看法削弱、原看法失效、形成新看法），不把英文枚举写进正文。
 
 ### 动作映射：按 stance × verdict 查表
 
@@ -26,7 +26,7 @@ verdict（上文五词结论）描述的是论点本身的变化，动作要看 
 | `NO_CHANGE` / `NEW_THESIS` | 与持仓立场无关：按事件本身处理（`NEW_THESIS` 重建支柱后重新表态） | 同左 |
 
 - 表中的动作是**研究倾向，不是自动动作**：仓位动词的可用性仍受输入门槛约束（缺持仓信息时只禁仓位动作、不禁方向判断，见 `dalton-conventions/SKILL.md` §2「判断与行动口径」），实际执行由 PM 决定。
-- **论点强化之后必须重算价格吸引力**：基本面虽按预期方向兑现，但若股价涨幅（或空头下的跌幅）已超出基本面改善幅度，必须如实写出"基本面看法增强，但当前回报空间收窄"（对照 §3 的已计价〔priced-in〕审视）；禁止只写看好依据增强而不评估当前价格下的回报空间。
+- **论点强化之后必须重算价格吸引力**：基本面虽按预期方向兑现，但若股价涨幅（或空头下的跌幅）已超出基本面改善幅度，必须如实写出“论点强化、赔率下降”（对照 §3 的已计价〔priced-in〕审视；个人推送卡片写成“原看法增强，但当前价格下的盈亏比收窄”）；禁止只写原判断得到更多证据支持而不评估当前价格下的预期回报、所需胜率或下行风险。
 
 ---
 
@@ -35,7 +35,7 @@ verdict（上文五词结论）描述的是论点本身的变化，动作要看 
 每次调用 `knowledge_append_verdict` 或撰写事件点评时，必须完整包含以下五项：
 1. **事件描述与发生日期（Event & Date）**：具体发生了什么客观事件或披露。
 2. **映射的目标节点（Target Pillar / Debate / Driver）**：明确指向知识层中的哪个 Thesis 支柱、哪条核心争议或哪个业务驱动因子（JSON 参数 `affected` 填编号如 `P1`、`D2`、`K1`；报告正文和推送正文用一句话直接写出该支柱、分歧或驱动变量的具体内容，不写编号）。
-3. **五词结论（Verdict）**：JSON 填上述 5 个正式枚举值之一，报告正文和推送正文写中文短标签（无变化 / 强化 / 削弱 / 证伪 / 新论点）。
+3. **五词结论（Verdict）**：JSON 填上述 5 个正式枚举值之一，报告正文写中文短标签（无变化 / 强化 / 削弱 / 证伪 / 新论点），发给 PM 的个人推送卡片统一按 `dalton-conventions/SKILL.md` §8 对照表写（维持原看法 / 原看法增强 / 原看法削弱 / 原看法失效 / 形成新看法）。
 4. **量化证据与来源（Evidence & Source Attribution）**：实际数字 vs 预期数字（写明公司指引、卖方一致预期或买方 bogey（买方预期门槛）的各自口径与出处）。
 5. **下一项待验证事项与日期（Next Verification & Date）**：为了确认该趋势延续或反转，下一步要看什么具体指标、在什么时间点验证（同步更新至 `agenda.md`）。
 
@@ -66,7 +66,7 @@ verdict（上文五词结论）描述的是论点本身的变化，动作要看 
 - **拒绝噪音与刷存在感**：每日/每周例行扫描时，如果某家公司只有例行公关稿、无新意的卖方重复研报或正常市场随波波动（结论为 `NO_CHANGE` 且无新增高质量证据），**在静默日志中记账即可，不向 PM 推送废话日报**。
 - **推送门槛**：只有当出现改变 Debate 天平的新证据、关键 KPI 触及预警阈值、重要专家/管理层新口径或显著个股 Alpha 异动时，才生成正式简报。
 - **无论是否推送，报告正文必须单独回答“赔率变了没有”**：写明这次事件之后当前价格下的赔率是变好、变差、没变还是尚未评估（缺历史比较基准时），以及原因。正文对照上一版三情景（`Bear`（悲观）/ `Base`（基准）/ `Bull`（乐观））价带与所需胜率。比较依据缺失时，正文写「尚未评估」，不要写成赔率没变。`dalton-stock-move` 与 `dalton-thesis-delta` 的每条 `verdict` 必须把这一判断写进 `payoff_assessment`：比较依据缺失时填 `{"comparable": false, "changed": false, "reason": "none"}`；比过之后赔率没变填 `{"changed": false, "reason": "none"}`，预期收益或所需概率有变化时用 `expected_return_delta`、`required_probability_delta` 写明差额。若仅因股价在原价带内波动产生差额、未触发下列五种情形之一，则 `changed` 仍填 `false`、`reason` 仍填 `"none"`。变了填 `{"changed": true, "reason": "<枚举值>"}`，`reason` 从 `"price_crossed_band"`（我们的三情景假设未改，单纯股价越过上一版三情景或买点价带）、`"scenario_revised"`（我们重算并调整了三情景的 EPS（每股收益）或估值倍数假设）、`"expectations_migrated"`（我们的三情景假设未改，但 Street consensus（卖方一致预期）或买方 bogey（买方预期门槛）明显移动）、`"catalyst_expired"`（支撑催化剂已兑现、落空或过期）、`"protection_failed"`（生存、价值或路径任一下行保护条件失效）中按主因选一个；其他技能暂只在正文回答，不写该字段。
-- **`NO_CHANGE` 但赔率变了，仍要推送（`dalton-stock-move`）**：价格触发异动归因中，若股价越过我们给的估值区间或买入价位，或估值假设、市场预期、关键催化事件、下行安全垫的变化改变了当前价格下的回报空间，即使基本面看法维持（`verdict` 为 `"NO_CHANGE"`、且 `payoff_assessment.changed` 为 `true`），仍必须向 PM 推送：按 `dalton-stock-move` 第 7 步写入推送稿并完成两轮 `check_language`。推送稿面向 PM 快速阅读，`## 结论` 首句用直白中文说清「发生了什么、对我们的看法有什么影响、要不要动作」，例如“基本面看法维持，但当前回报空间变了：<用直白中文写清原因，如股价已涨过我们给的基准估值区间，按当前价算的预期回报明显收窄>”（通知卡片标题由系统自动生成；推送正文把「三情景 / 买点价带 / 含息预期回报 / 赔率」换成「我们给的估值区间 / 我们设的买入价位 / 按当前价算的预期回报（含分红）/ 回报空间」，少用否定句，关键数字保留 2–3 个，其余放 `## 要点`）。
+- **`NO_CHANGE` 但赔率变了，仍要推送（`dalton-stock-move`）**：价格触发异动归因中，若股价越过三情景或买点价带，或三情景假设、市场预期、催化剂、下行保护的变化改变了当前价格下的赔率，即使论点没变（`verdict` 为 `"NO_CHANGE"`、且 `payoff_assessment.changed` 为 `true`），仍必须向 PM 推送：按 `dalton-stock-move` 第 7 步写入推送稿并完成两轮 `check_language`。个人推送卡片的写法与用词遵守 `dalton-conventions/SKILL.md` §8（只用于个人卡片）：`## 结论` 首句按 §8 写明「维持原看法」及具体变化原因（例如「维持原看法。股价涨过基准情景估值中点 10.29 美元，按当前价算的预期回报明显收窄。」；不新增原文没有的操作或仓位建议，通知卡片标题由系统按原因自动生成）。
 - **禁止为了触发推送而改写五词结论**：`verdict` 只按论点本身的实际变化填写（见 §1 的动作表），赔率变化只写进 `payoff_assessment`。把 `"NO_CHANGE"` 改写成 `"THESIS_STRENGTHENED"` 等论点变化枚举来换取推送，属于造假，一律禁止。
 
 ---

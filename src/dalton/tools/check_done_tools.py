@@ -3870,7 +3870,7 @@ async def _current_run_push_skip_state(
     )
     if isinstance(payoff, dict) and payoff.get("changed") is True:
         reason = str(payoff.get("reason") or "")
-        return (False, PAYOFF_REASON_ZH.get(reason) or "回报空间发生变化")
+        return (False, PAYOFF_REASON_ZH.get(reason) or "赔率发生变化")
     return (True, None)
 
 
@@ -3908,7 +3908,7 @@ async def _check_push_draft(
     # says why, or the model reads the requirement as a filter bug.
     payoff_note = (
         f"——本轮 `verdict` 为 `NO_CHANGE` 但 `payoff_assessment.changed=true`（{payoff_reason}），"
-        "基本面看法维持仍须写推送稿（`## 结论` 首句用直白中文写明“基本面看法维持，但当前回报空间变了：<具体原因>”）并完成两轮语言审查"
+        "维持原看法但盈亏比或保护条件变化仍须写推送稿（`## 结论` 首句按 `dalton-conventions` §8 写明「维持原看法」及具体变化原因，不加原文没有的操作建议）并完成两轮语言审查"
         if payoff_reason
         else ""
     )

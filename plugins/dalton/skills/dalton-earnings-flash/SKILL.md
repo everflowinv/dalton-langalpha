@@ -99,7 +99,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
   - 若因正式 `10-Q` 分部细表未出、或需待次日 T+1 深度链（`dalton-earnings-deep`）完成三表模型重算后再改三情景价带，**当日不更新赔率卡的具体理由及次日更新计划写进机器字段 `verdict.rationale`，快讯正文只写一句赔率结论（如“赔率卡维持前值”或更新后的结论），不在正文展开不更新的过程理由**（正文写“赔率卡”，不写 `underwriting` 字段名）。
 - 给出事件五词结论（由次日深度链终判，快讯正文直接给出当前判断，不固定加“初判”或逐行写“初步判定”）：
   - JSON 正式词形：`NO_CHANGE` / `THESIS_STRENGTHENED` / `THESIS_WEAKENED` / `THESIS_BROKEN` / `NEW_THESIS`
-  - 快讯正文与推送正文：只写中文（无变化 / 强化 / 削弱 / 证伪 / 新论点），且提到支柱或分歧时写出具体内容，不写 `P1`/`D1` 编号或英文枚举。
+  - 快讯正文只写中文（无变化 / 强化 / 削弱 / 证伪 / 新论点），个人推送卡片统一按 `.agents/skills/dalton-conventions/SKILL.md` §8 对照表写（维持原看法 / 原看法增强 / 原看法削弱 / 原看法失效 / 形成新看法），且提到支柱或分歧时写出具体内容，不写 `P1`/`D1` 编号或英文枚举。
 - 调用 `knowledge_append_verdict` 写入本轮结论（`trigger.kind="earnings"`，`trigger.ref` 填 `<dalton_wake>` 的 `t0` 信号 id 或 `"manual"`，附上 `payoff_assessment`），并在 `agenda_ops` 中保留次日深度链与前瞻完整对账待办。
 
 ### Step 11：确认或补建 T+1 深度链自动任务
@@ -127,7 +127,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
 
-- **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将推送正文写入 `research/push/<D>-earnings-flash-<季度>.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同（推送稿里同一数据缺口也只能出现一次：影响结论的在判断处用一句话写清影响，其余只写在 `## 来源` 节）。推送卡片面向 PM 快速阅读：`## 结论` 一句话说清「业绩与指引结果如何、对我们的看法有什么影响、要不要动作」，少用否定句，不写 `T0` 或未附中文的 `bogey`/`Street` 等内部代号与英文缩写，把「三情景 / 赔率卡」换成「我们给的估值区间 / 回报空间评估」，结论段关键数字保留 2–3 个，其余放 `## 要点`。
+- **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将推送正文写入 `research/push/<D>-earnings-flash-<季度>.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同（推送稿里同一数据缺口也只能出现一次：影响结论的在判断处用一句话写清影响，其余只写在 `## 来源` 节）。个人推送卡片（只用于个人卡片）遵守 `dalton-conventions/SKILL.md` §8：`## 结论` 一两句话说清「业绩与指引结果如何、对我们看法的影响」（不新增原文没有的操作建议；已有行动分类时按原规则转述），术语、结论词与数字精简按 §8 对照表执行，其余放 `## 要点`。
 - 快讯落盘 `research/<D>-flash-<季度>.md`、写完 verdict 与推送稿两轮语言审查之后、推送 PM 之前，调用 `dalton_check_done(workflow="dalton-earnings-flash", params={"ticker": ..., "quarter": ..., "as_of": "<本稿 D>"})`（`<D>` 统一用财报发布的美东业务日，与快讯文件名一致；新近度按本轮运行开始时间核对，跨美东零点的自动唤醒不会因此误判）。
 - **用户指定文件名时传 `note_path`**：用户点名了交付文件名（如 `research/2026-10-30-update-FY26Q4.md` 一类的 update 稿）时，`params` 加 `"note_path": "<实际文件名>"`（必须是当前工作区 `research/` 下的 `.md`），完成契约改按该实际路径核对；不传则默认核对 `research/<D>-flash-<季度>.md`。既不要为过检查另写一份默认名文件，也不要改掉用户指定的文件名。
 - `done=false` 时按 `missing` 先补齐再查（快讯文件缺失或过小就补齐、verdict 未写或 `trigger.kind` 不是 `earnings` 就 `knowledge_append_verdict`、推送稿语言审查缺轮次或第 2 轮哈希对不上就补跑 `check_language`）；补不了的缺项只能汇报“未完成”并列出缺项与原因，不得汇报“完成”。

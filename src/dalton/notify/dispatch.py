@@ -27,7 +27,6 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
 from src.dalton.database.verdicts import get_verdict_for_execution
-from src.dalton.knowledge.render import PAYOFF_REASON_ZH
 from src.dalton.llm.model_prefs import (
     resolve_dalton_notify_enabled,
     resolve_dalton_notify_overrides,
@@ -2181,10 +2180,18 @@ VERDICT_WORD_LABEL_ZH: dict[str, str] = {
 }
 
 
-def _display_scope(scope: str) -> str:
-    """Render internal workspace scope names in plain Chinese for card titles."""
-    cleaned = (scope or "").strip()
-    if cleaned.lower() == "home":
+PORTFOLIO_SCOPE_CATEGORIES: frozenset[str] = frozenset(
+    {"director_weekly", "earnings_calendar"}
+)
+
+
+def _display_scope(classification: NotifyClassification) -> str:
+    """Render ``Home`` as ``全组合`` only for portfolio-wide review tasks."""
+    cleaned = (classification.scope or "").strip()
+    if (
+        classification.category in PORTFOLIO_SCOPE_CATEGORIES
+        and cleaned.lower() == "home"
+    ):
         return "全组合"
     return cleaned
 
@@ -2207,7 +2214,7 @@ def format_notify_message(
     title_override: str | None = None,
 ) -> str:
     """Format the Chinese plain-text notification message (used for Discord DMs)."""
-    display_scope = _display_scope(classification.scope)
+    display_scope = _display_scope(classification)
     headline = (
         f"{display_scope} · {title_override}"
         if title_override
@@ -2261,16 +2268,8 @@ def _normalize_card_section_name(raw_heading: str) -> str | None:
         return "结论"
     if cleaned in ("要点", "核心要点", "关键变化"):
         return "要点"
-    if cleaned in (
-        "下一步",
-        "下一步关注",
-        "接下来看什么",
-        "下一步验证",
-        "后续验证",
-        "待验证",
-        "下一步观察",
-    ):
-        return "下一步关注"
+    if cleaned in ("下一步", "下一步验证", "后续验证", "待验证", "下一步观察"):
+        return "下一步验证"
     if cleaned in ("来源", "信源", "数据源", "信源与数据口径"):
         return "来源"
     return None
@@ -2332,7 +2331,7 @@ def extract_card_sections(
         else:
             pre_heading_lines.append(raw_line)
 
-    canonical_order = ("结论", "要点", "下一步关注", "来源")
+    canonical_order = ("结论", "要点", "下一步验证", "来源")
     if buckets:
         if any(ln.strip() for ln in pre_heading_lines):
             buckets["结论"] = [*pre_heading_lines, "", *buckets.get("结论", [])]
@@ -2364,6 +2363,12 @@ def extract_card_sections(
     return result
 
 
+# Personal-card-only display titles for card body sections (input parsing stays unchanged).
+CARD_SECTION_DISPLAY_TITLE_ZH: dict[str, str] = {
+    "下一步验证": "下一步关注",
+}
+
+
 def build_feishu_notify_card(
     classification: NotifyClassification,
     *,
@@ -2388,7 +2393,7 @@ def build_feishu_notify_card(
         f"{ts_label} · 结论：{cleaned_word}" if cleaned_word else ts_label
     )
     tag_text, tag_color = map_category_to_business_tag(classification.category)
-    display_scope = _display_scope(classification.scope)
+    display_scope = _display_scope(classification)
     headline = (
         f"{display_scope} · {title_override}"
         if title_override
@@ -2443,10 +2448,11 @@ def build_feishu_notify_card(
         else:
             if elements and elements[-1].get("tag") != "hr":
                 elements.append({"tag": "hr"})
+            display_title = CARD_SECTION_DISPLAY_TITLE_ZH.get(sec_title, sec_title)
             elements.append(
                 {
                     "tag": "markdown",
-                    "content": f"**{sec_title}**\n{sec_body}",
+                    "content": f"**{display_title}**\n{sec_body}",
                 }
             )
 
@@ -2629,16 +2635,23 @@ def _verdict_payoff_assessment(
     return payoff if isinstance(payoff, Mapping) else None
 
 
+# Personal-card-only headlines when verdict is NO_CHANGE but payoff_assessment.changed=true.
+PERSONAL_CARD_PAYOFF_TITLE_ZH: dict[str, str] = {
+    "price_crossed_band": "维持原看法，股价越过目标价参考线或计划建仓区间",
+    "scenario_revised": "维持原看法，三档目标价假设已重算",
+    "expectations_migrated": "维持原看法，卖方一致预期或买方预期明显变化",
+    "catalyst_expired": "维持原看法，关键催化事件已兑现或过期",
+    "protection_failed": "维持原看法，下行保护条件失效",
+}
+
+
 def _payoff_change_title(payoff: Mapping[str, Any] | None) -> str:
-    """The payoff-change headline: thesis intact, odds moved, reason in Chinese."""
+    """The personal-card payoff-change headline, keyed accurately by reason."""
     reason = ""
     if payoff is not None:
         reason = str(payoff.get("reason") or "")
-    reason_zh = PAYOFF_REASON_ZH.get(reason)
-    return (
-        f"基本面看法维持，回报空间变了：{reason_zh}"
-        if reason_zh
-        else "基本面看法维持，回报空间变了"
+    return PERSONAL_CARD_PAYOFF_TITLE_ZH.get(
+        reason, "维持原看法，当前价格下的盈亏比变化"
     )
 
 
