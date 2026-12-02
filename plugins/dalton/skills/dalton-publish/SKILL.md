@@ -37,7 +37,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 写完 `drafts/<slug>.md` 后，先调用 `check_draft(draft_path="drafts/<slug>.md")`：
 - 生成数字核验报告 `drafts/<slug>.audit.md`，按「已核实 / 冲突 / 未核实 / 不需核实」（另有「未能判断」交由 PM 决定）统计，并按行号列出未核实与冲突数字及原因分类：`unverified`（未核实，无来源）、`source_conflict`（数值与来源冲突，超容差）、`no_source_found`（未找到匹配来源）、`uncertain`（未能判断，交由 PM 决定，不自动拦截）；
 - 生成带标注副本 `drafts/<slug>.annotated.md`（未核实与冲突数字标为 `**27.10 美元**⟨未核实⟩`）；
-- **`check_draft` 返回 `ok: true` 只表示数字核验执行完成，是否通过以报告中的「核验状态」与分桶计数为准**：日常交付（研究结论、回答、内部报告）可在明确列出未核实与冲突项后交付；**正式发布（`publish_report`）必须先把 `unverified`（未核实）与 `contradicted`（冲突，原因 `source_conflict`）清零**（`uncertain`〔未能判断〕不自动拦截，交由 PM 决定）；
+- **工具返回核验摘要和报告路径，打开报告查看核验状态与各项数量**：日常交付（研究结论、回答、内部报告）可在明确列出未核实与冲突项后交付；**正式发布（`publish_report`）必须先把 `unverified`（未核实）与 `contradicted`（冲突，原因 `source_conflict`）清零**（`uncertain`〔未能判断〕不自动拦截，交由 PM 决定）；
 - 根据 `.audit.md` 补齐句末 `[引用N]` 与文末 `## 引用` 条目，或修正数字，直到 `unverified`（未核实）与 `contradicted`（冲突）降为 0（正式发布的硬门槛；日常交付达不到时按上一条列明）。
 
 正式发布的稿子必须完成两轮语言审查（`check_language`，只标问题；中间产物不审）：
@@ -49,7 +49,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ## 3. 正式发布：`publish_report(...)`
 
-仅当草稿定稿且 `check_draft` 数字核验通过后调用：
+草稿定稿且 `check_draft` 中未核实（`unverified`）与冲突（`contradicted`）均为 0 即可提交（未能判断的数字交由 PM 决定）：
 1. **数字核验**：仍有未核实（`unverified`）或冲突（`contradicted`）数字时返回 `audit_failed`，按 `.audit.md` 修正后重新调用。
 2. **独立审稿（`dalton-reviewer`）**：服务端自动选择与作者不同模型家族的审稿人（按判断先行、证据链、分层、反方、预期差、与知识层一致性、仓位含义 7 项审查）。若返回 `review_revise`，按 `must_fix` 修改草稿后再次调用；若返回 `review_unavailable`，草稿保留在 `drafts/`，并在 `agenda.json` 登记 `pm_handoffs`。
 3. **PM 审批**：
