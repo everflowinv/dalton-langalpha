@@ -125,7 +125,7 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
 
 启动流程按顺序完成：
 1. 拉起 `postgres`（含 `pgvector` 向量扩展）、`redis`（Valkey 8）与 `minio`；
-2. 运行一次性容器 `minio-init` 建立私有存储桶 `chat-uploads`（后续若计划启用 Drive 功能，请在开启前通过 MinIO 原生的 `stale_uploads_expiry` 配置未完成分片清理）；
+2. 运行一次性容器 `minio-init` 幂等初始化内置对象存储：默认启用主桶 `dalton-storage`（开启版本控制、生命周期规则与 `avatars/*` 当前版本只读策略）与私有辅桶 `chat-uploads`（开启版本控制与辅桶生命周期规则）；配置外部 S3 兼容主桶时跳过外部建桶并仅初始化内置辅桶，设置 `STORAGE_PROVIDER=none` 时仅初始化 `chat-uploads`；
 3. 运行一次性容器 `migrate` 通过 PostgreSQL 咨询锁串行执行上游与 Dalton 两条 Alembic（数据库表结构迁移工具）迁移链至最新版本；
 4. 启动 `backend`、`crawler` 与 `edge`。
 
@@ -326,7 +326,7 @@ DALTON_OPERATOR_LLM_ENDPOINTS=https://llm-gateway.corp.internal/v1
 
 #### 第 1 步：准备专有对象存储与服务凭据
 
-在 `.env` 中生成独立管理凭据与票据签名密钥，并配置转写专用对象存储（以下示例复用内置 MinIO，也可替换为任意兼容 S3 的私有存储桶）：
+在 `.env` 中生成独立管理凭据与票据签名密钥，并配置转写专用对象存储（转写桶使用内置 MinIO，`DALTON_ASR_STORAGE_ENDPOINT_URL` 留空或填 `http://minio:9000`）：
 
 ```bash
 # 生成独立管理凭据与票据签名密钥
@@ -342,10 +342,10 @@ DALTON_TRANSCRIPTION_SERVICE_URL=http://transcription:8965
 DALTON_TRANSCRIPTION_TOKEN=<随机32字节十六进制>
 DALTON_TRANSCRIPTION_TICKET_SECRET=<随机32字节十六进制>
 
-# 转写专用对象存储（私有桶；复用内置 MinIO 时填写与 MINIO_ROOT_USER / MINIO_ROOT_PASSWORD 一致的凭据）
+# 转写专用对象存储（私有桶，使用内置 MinIO，凭据与 MINIO_ROOT_USER / MINIO_ROOT_PASSWORD 一致）
 DALTON_ASR_STORAGE_ENDPOINT_URL=http://minio:9000
-# 对外签名地址（供 sandbox-net 中的沙箱直传分片）：复用内置 MinIO 时设为 http://minio-s3:9000；
-# 使用外部 S3 时设为沙箱可达的外部 S3 端点（兼容旧别名 DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL）
+# 对外签名地址（供 sandbox-net 中的沙箱直传分片，使用内置 MinIO 代理 http://minio-s3:9000；
+# 兼容旧别名 DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL）
 DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT=http://minio-s3:9000
 DALTON_ASR_STORAGE_BUCKET_NAME=transcriptions
 DALTON_ASR_STORAGE_ACCESS_KEY_ID=<对象存储 Access Key>
@@ -366,14 +366,14 @@ DALTON_WHISPER_MODEL=whisper-1
 
 #### 第 2 步：初始化私有转写存储桶并启动服务
 
-复用内置 MinIO 时，运行一次 `minio-init` 即可幂等创建私有桶 `transcriptions` 并清空匿名策略；使用外部 S3 时，请提前在云控制台创建同名的私有存储桶并授予 `DALTON_ASR_STORAGE_ACCESS_KEY_ID` 读写权限（此时只需启动 `transcription` 服务即可）。随后携带 `--profile transcription` 启动转写服务并重建 `backend` 使新 `.env` 生效：
+运行一次 `minio-init` 幂等创建私有桶 `transcriptions` 并清空匿名策略，随后携带 `--profile transcription` 启动 `transcription` 与 `minio-s3` 服务并重建 `backend` 使新 `.env` 生效：
 
 ```bash
 cd /opt/dalton
-# 1. 初始化私有转写存储桶（复用内置 MinIO 时执行）
+# 1. 初始化私有转写存储桶
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env run --rm minio-init
 
-# 2. 启动 transcription 服务（复用内置 MinIO 时同时启动 minio-s3 代理）并重建 backend
+# 2. 启动 transcription 与 minio-s3 服务并重建 backend
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription up -d transcription minio-s3
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env up -d --no-deps backend
 ```
@@ -417,6 +417,47 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
   sh -c 'curl -sf -H "Authorization: Bearer ${DALTON_TRANSCRIPTION_TOKEN}" http://127.0.0.1:8965/transcriptions/drain'
 ```
 
+### 5.6 对象存储配置（内置主桶、纯内联与外部 S3 兼容主桶）
+
+独立核心版通过 `.env` 中的标准 `STORAGE_*` 变量管理主存储，支持以下三种配置：
+
+1. **内置 MinIO 双桶（默认）**：执行 `scripts/standalone/init.sh` 后自动启用内置 MinIO 主桶 `dalton-storage`（存放工作区文件、网盘、发布产物、备忘录、技能包与用户头像）与内置辅桶 `chat-uploads`（存放聊天大文件）。内置主桶凭据（`STORAGE_ACCESS_KEY_ID` / `STORAGE_SECRET_ACCESS_KEY`）由 `init.sh` 自动填写为 `.env` 中的 `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`（与聊天辅桶一致；老安装执行 `upgrade.sh` 时亦自动补齐空值），内置 MinIO 内存上限默认 `1g`（可用 `DALTON_MINIO_MEM_LIMIT` 调整）。
+2. **保持全内联模式（首次启动前配置）**：在首次启动服务前将 `.env` 设为：
+   ```dotenv
+   STORAGE_PROVIDER=none
+   ```
+   随后启动服务，`minio-init` 仅初始化 `chat-uploads`，工作区文件写入 PostgreSQL `workspace_files` 内联列。
+3. **外部 S3 兼容主桶 + 内置 MinIO 辅桶（首次启动前配置）**：支持将主桶指向外部 S3 兼容服务（AWS S3、Cloudflare R2、外部 MinIO 或阿里云 OSS 的 S3 兼容端点），辅桶 `chat-uploads`（以及启用转写时的辅桶）继续使用内置 `http://minio:9000`。先在外部平台建好独立私有主桶（桶名与 `chat-uploads` 区分，推荐开启桶版本控制并按需配置生命周期规则），再在 `.env` 中写入：
+   ```dotenv
+   STORAGE_PROVIDER=s3
+   STORAGE_ENDPOINT_URL=https://s3.example.com
+   STORAGE_BUCKET_NAME=dalton-prod-main
+   STORAGE_ACCESS_KEY_ID=<外部主桶 Access Key>
+   STORAGE_SECRET_ACCESS_KEY=<外部主桶 Secret Key>
+   STORAGE_REGION=us-east-1
+   # 云端 S3 / R2 通常填 virtual，外部 MinIO 通常填 path
+   STORAGE_ADDRESSING_STYLE=virtual
+   # 可选：多人或环境共用外部桶时用相对路径前缀隔离，例如 staging/
+   STORAGE_KEY_PREFIX=staging/
+   ```
+   以上示例适用于首次启动前配置外部主桶或 `STORAGE_KEY_PREFIX`。全新实例写完后按上文安装步骤正常启动全栈；实例已在运行但还没有业务数据时，运行一次 `minio-init`（仅初始化内置辅桶并跳过外部主桶）并重建 `backend` 与 `edge`：
+   ```bash
+   docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env run --rm minio-init
+   docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env up -d --no-deps backend edge
+   ```
+   已有数据的实例如需更换外部主桶或修改 `STORAGE_KEY_PREFIX`，先停写、迁移对象并核对能读出，再切换配置并重建 `backend` 与 `edge`。
+
+> **停用已有数据的主桶前核验**：主桶写入过对象后，如需切回 `STORAGE_PROVIDER=none`，先停写并在 `backend` 容器内依次执行回迁与核验，确认零主桶对象引用（退出码 `0`）后再改 `.env` 并重建 `backend`：
+> ```bash
+> # 1. 将主桶中的工作区文件回迁至 PostgreSQL 内联列
+> docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env exec -T backend \
+>   uv run --no-sync python scripts/ops/backfill_workspace_file_blobs.py --reverse --apply
+>
+> # 2. 核验确认零主桶对象引用（退出码 0）
+> docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env exec -T backend \
+>   uv run --no-sync python -m src.dalton.storage_refs check --strict
+> ```
+
 ---
 
 ## 6. 备份、恢复与平滑升级
@@ -425,38 +466,18 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
 
 ### 6.1 正式备份（在线执行）
 
-`scripts/standalone/backup.sh` 在服务在线运行时完成以下四项归档，并执行 `pg_restore --list` 校验、MinIO 流式分块打包与 `SHA256SUMS`（安全散列算法 256 位校验清单）生成：
+`scripts/standalone/backup.sh` 在服务在线运行时基于「先导出数据库快照、后列对象版本」的一致性切面协议完成以下归档，并执行 `pg_restore --list` 校验、流式对象打包、全消费者引用对账与 `SHA256SUMS`（安全散列算法 256 位校验清单）生成：
 
-1. PostgreSQL 逻辑备份 `postgres.dump`（单一事务快照，包含上游与 Dalton 两条迁移链，以及已同步入库的工作区文件内容 `workspace_files`——默认未启用通用对象存储时，单个 100 MiB 以内的工作区文件直接保存在 PostgreSQL 中）；
-2. MinIO 对象归档 `minio-objects.tar.gz`（保存对话输入框上传的附件 `chat-uploads`，并在启用通用对象存储时保存存放在对象存储中的部分工作区文件内容；按块流式读写并增量计算逐文件 SHA-256，保留 `ContentType`，同时在清单中记录有效桶名与键前缀。默认配置下仅通过工作区文件面板上传 100 MiB 以内文档时，文件内容保存在 `postgres.dump` 中，MinIO 对象数为 `0` 属于正常情况）：v1 仅支持**单一对象存储服务**——脚本按应用实际生效的配置加载逻辑（结合 `agent_config.yaml` 默认值与 `.env`）分别解析聊天上传、ASR 与通用存储，指向不同存储服务时 `backup.sh` 与 `restore.sh` 会报错退出；
-3. Caddy 证书与内部 CA 数据归档 `caddy-data.tar.gz`；
-4. `.env` 密钥文件：传入 `--env-passphrase-file` 时使用 OpenSSL AES-256-CBC + PBKDF2（参数写入 `manifest.json`，整体完整性由 `SHA256SUMS` 校验）加密生成 `env.enc`。
+1. PostgreSQL 逻辑备份 `postgres.dump`（单一事务快照，包含上游与 Dalton 两条迁移链，以及 `workspace_files` 元数据与对象指针；在 `STORAGE_PROVIDER=none` 模式下包含内联文件内容）；
+2. 对象存储归档 `minio-objects.tar.gz`（默认同时归档内置主桶 `dalton-storage` 中的工作区文件/网盘/产物/技能/头像与内置辅桶 `chat-uploads` 中的聊天附件；采用「外部 S3 兼容主桶 + 内置 MinIO 辅桶」拓扑时，分别按两端凭据与前缀归档两桶对象。流式读写并计算逐对象 SHA-256，保留 `ContentType` 与 `targets` 元数据；外部主桶开启版本控制时按切面固定 `VersionId` 拉取，未开启版本控制时在持有 GC 咨询锁期间完成拉取并输出告警）；
+3. 每次备份都包含 `asr-jobs.tar.gz`（打包转写作业卷中的终态作业和已有的用量日志 `asr_usage.jsonl`，两者都没有时为空）。恢复时：目标定义了转写服务，归档解压到转写卷后继续启动；目标没有转写服务，归档为空则跳过，归档有内容则中止启动；归档损坏时两种目标都会中止启动；
+4. Caddy 证书与内部 CA 数据归档 `caddy-data.tar.gz`；
+5. `.env` 密钥文件：传入 `--env-passphrase-file` 时使用 OpenSSL AES-256-CBC + PBKDF2（参数写入 `manifest.json`，整体完整性由 `SHA256SUMS` 校验）加密生成 `env.enc`。
 
-> **迁移与正式备份前的操作顺序**：
-> 1. **在文件面板执行「备份文件到数据库」并处理未备份项**：确认正在运行的对话轮次已经结束；打开各工作区右侧文件面板，点击「备份文件到数据库」，等待完成后处理完未备份清单中除大文件（超过 100 MiB）以外的所有项。文件面板中的未备份清单仅展示前 5 条路径，全部大文件的完整复制清单在第 2 步通过 `find` 命令获取。
-> 2. **停止计算机前，以 `find` 输出的全部大文件（超过 100 MiB）为清单逐项拷出并比对字节数**：在默认数据库内联存储模式下，沙箱中超过 100 MiB 的生成文件保留在沙箱容器磁盘 `/home/workspace/<工作区目录>/<原相对路径>` 中。趁计算机仍在运行时先用 `docker ps -a` 找出沙箱容器，把容器名写入带引号的变量 `C` 并用 `find` 列出全部大文件，随后按清单每项赋值给 `SRC` 与 `DST`，执行单条 `&&` 串联命令完成复制与字节数比对，看到「一致」再处理下一个文件：
->    ```bash
->    # 1. 列出全部沙箱容器（按名称前缀匹配，包含旧镜像与已停止容器）
->    docker ps -a --filter name=langalpha-sandbox- --format '{{.Names}}\t{{.Status}}'
->
->    # 2. 将目标沙箱容器名写入带引号的变量 C，并列出容器内全部超过 100 MiB 的文件（作为完整复制清单）
->    C='<沙箱容器名>'
->    docker exec "$C" find /home/workspace -type f -size +100M -print
->
->    # 3. 按第 2 步输出的每条路径依次赋值给 SRC 与 DST，完成复制并比对两端字节数（看到「一致」再处理下一个文件）
->    SRC='<容器内路径>'
->    DST='<宿主机目标路径>'
->    mkdir -p "$(dirname "$DST")" && docker cp "$C:$SRC" "$DST" && SRC_BYTES=$(docker exec "$C" stat -c %s "$SRC") && DST_BYTES=$(stat -c %s "$DST") && test -n "$SRC_BYTES" && test "$SRC_BYTES" = "$DST_BYTES" && echo "一致：$SRC_BYTES 字节"
->    # 示例：
->    # SRC='/home/workspace/nvda-research/output/model_data.parquet'
->    # DST="/var/backups/dalton/sandbox-large-files/$C/nvda-research/output/model_data.parquet"
->
->    # 若容器已停止，可按容器名拷出整棵 /home/workspace 目录留档：
->    # mkdir -p "/var/backups/dalton/sandbox-large-files/$C" && docker cp "$C:/home/workspace" "/var/backups/dalton/sandbox-large-files/$C/workspace"
->    ```
-> 3. **随后停止计算机并执行 `backup.sh`**：完成第 1 步入库确认以及第 2 步全部大文件的拷出与字节数核对后，再停止对应计算机并执行 `scripts/standalone/backup.sh` 完成全量备份。
-> - **在线一致性窗口与备份期对象核对**：数据库 `postgres.dump` 是单一时刻的一致快照，MinIO 对象枚举紧随其后执行。枚举完对象后，`backup.sh` 会立即核对数据库快照（`postgres.dump`）里所有**已完成**（非 `uploading`）的聊天上传记录，确认每一条的 `object_key` 都在本次对象归档里；只要有缺失，`backup.sh` 会直接失败、列出缺失的键并提示“可能是备份期间有清理任务运行，请重新备份”（不会发布不完整的备份目录）。对于备份时尚未完成的分片上传（状态为 `uploading` 的记录，本来就还没有最终对象），`backup.sh` 与 `restore.sh` 核对引用时都会跳过，`restore.sh` 会在输出中列出跳过了多少条；其他已完成记录在恢复后若仍有对象缺失，`restore.sh` 会直接失败退出并提示在线备份的时间窗口。
-> - **私钥保护**：`caddy-data.tar.gz` 包含 Caddy 的 TLS 私钥与内部 CA 私钥，同步至异地备份存储时请对整个备份目录采取加密与最小权限控制。使用 `custom` 模式时，请同时单独备份 `DALTON_TLS_CERT_DIR`。
+> **备份前准备与一致性保障**：
+> - **先同步工作区文件再执行备份**：确认活跃对话轮次结束后，在工作区右侧文件面板点击「同步文件」（启用默认主桶 `dalton-storage` 后，256 MiB 以内的工作区文件自动存入对象存储并随 `backup.sh` 统一归档；使用 `STORAGE_PROVIDER=none` 全内联模式时，100 MiB 以内的文件随 `postgres.dump` 归档），随后运行 `scripts/standalone/backup.sh`。
+> - **一致性切面与全消费者对账**：`backup.sh` 持有 GC 会话咨询锁并导出单一 `REPEATABLE READ` 数据库快照，按快照核对全部已提交消费者（工作区文件、网盘、产物、备忘录、技能包、组件、头像、回复图片、对话附件、聊天上传与转写作业）的对象引用；归档齐备且对账通过后才原子发布备份目录。对于备份瞬间处于 `uploading` / `completing` 的未完成上传，备份跳过并在恢复后自动收敛状态。
+> - **私钥保护**：`caddy-data.tar.gz` 包含 Caddy 的 TLS 私钥与内部 CA 私钥，同步至异地备份存储时对整个备份目录采取加密与最小权限控制。使用 `custom` 模式时，单独备份 `DALTON_TLS_CERT_DIR`。
 
 #### 准备执行账号、口令文件与备份目录（统一部署身份）
 
@@ -508,10 +529,10 @@ crontab -e
 
 v1 的 `scripts/standalone/restore.sh` **只恢复到空的目标实例**（不提供原地替换已有数据的路径）：
 1. 校验备份目录内的 `SHA256SUMS`、`manifest.json` 与对象归档清单；
-2. 准备目标 `.env`（**只读文件内容，不读 shell 环境变量**；解密 `env.enc` 产生的临时文件统一使用 `.env.tmp-*` 前缀，便于下次运行自动清理；传入 `--replace-env` 时对 `COMPOSE_PROJECT_NAME` 做**逐字比较**，不做规范化）：在读取或检查 `.env` 之前先按部署目录真实路径取得目录锁 `/tmp/dalton-restore-dir-<hash>.lock`，随后再取得项目锁 `/tmp/dalton-<项目名>.restore.lock`（固定顺序：先目录锁、后项目锁；优先使用 `flock`，无 `flock` 时退化为 `mkdir` 原子锁；不会按 PID 自动清理遗留锁，如遇残留锁需由管理员确认无并发恢复后手动删除），清理上次异常中断残留的 `.env.tmp-*`，校验外部库拦截、数据库标识符与 Compose 文件。从 `env.enc` 恢复时，在任何依赖 Compose 配置的预检开始之前，脚本会先将原 `.env`（若存在）备份成 `.env.pre-restore-<时间戳>`（`.env` 是普通文件时备份权限为 `600`；`.env` 是符号链接时，备份保留链接本身，权限由链接指向的文件决定），再用 `mv` 原子放入解密后的 `.env`（权限 `600`），后续所有预检、存储配置比对、写入与启动均使用与日常部署完全一致的 `docker compose` 参数（不生成临时 compose 覆盖文件）。随后在写入任何数据之前通过 `docker compose -p <项目名> -f <文件>... --env-file <.env> config --format json` 取出 `backend` 服务**实际生效**的环境变量（`.env` 中的值只作为辅助参考，最终以 `compose config` 的结果为准），校验单一对象存储约束（`--skip-minio` 仅在 `backend` 实际未配置任何对象存储时允许使用）以及备份清单与 `backend` 实际配置在聊天上传、ASR、通用存储的**桶名、端点和键前缀一致性**（不一致即在写入任何数据前停止，并由 `trap` 自动将 `.env` 恢复为恢复前的内容，提示修正 Compose 覆盖文件或先改 `.env` 让两者一致，或使用 `--replace-env`）；
-3. 检查**整个目标 PostgreSQL 实例**与对象存储必须为空：使用目标/备份 `.env` 中的超级用户凭据经 TCP 连接 PostgreSQL（连不上或非超级用户直接拒绝并说明原因），通过 `pg_database` 列出全部非模板库（排除 `template0`、`template1`，包含 `postgres` 库在内），逐库检查非系统 schema 下 `pg_class` 全部关系及 `pg_proc` / `pg_type` 用户定义函数与类型：如果只有应用库（`DB_NAME`）非空则拒绝并指向下方“在已有实例上覆盖恢复”步骤；如果应用库以外的数据库里有数据，由于 `backup.sh` 只备份 `DB_NAME`，脚本会列出这些库名并提示先自行备份、确认不再需要后再按手册清空实例（**不会**直接给出 `down -v` 命令）；对象存储内不能有任何桶（或只能有 `minio_init` 刚创建、尚无任何对象的空桶）；同时用 `pg_restore --list` 校验备份文件。在第一次向数据库或对象存储写入数据之前的任何一步失败，`trap` 都会自动把 `.env.pre-restore-<时间戳>` 换回 `.env`（原无 `.env` 则删除新写入的 `.env`）；开始写入数据后再失败则不再自动换回 `.env`，并输出原 `.env` 备份路径供人工按手册处理；恢复成功后会保留 `.env.pre-restore-<时间戳>` 并在结尾输出路径，提示确认无误后自行删除；
-4. 调用所有 `docker compose` 命令时均显式指定 `-p <项目名> -f <文件>... --env-file <.env>`，并提前通过 `env -u` 清除 `.env` 与编排文件中引用的键（及 `COMPOSE_PROJECT_NAME`、`COMPOSE_FILE`、`COMPOSE_PROFILES`），防止 shell 里导出的旧变量覆盖 `.env` 文件；
-5. 通过 `backend` 服务实际生效的环境直接向正式对象存储的原桶名写入对象（流式上传并读回校验大小、SHA-256 与 `ContentType`），直接向正式数据库恢复 `postgres.dump` 并执行 `migrate`，再逐条核对数据库引用对象（跳过状态为 `uploading` 的未完成上传记录并在输出中列出跳过的条数；若已完成记录仍有对象缺失，则直接失败退出并提示在线备份的时间窗口）；
+2. 准备目标 `.env`（**只读文件内容，不读 shell 环境变量**；解密 `env.enc` 产生的临时文件统一使用 `.env.tmp-*` 前缀，便于下次运行自动清理；传入 `--replace-env` 时对 `COMPOSE_PROJECT_NAME` 做**逐字比较**）：在读取或检查 `.env` 之前先按部署目录真实路径取得目录锁 `/tmp/dalton-restore-dir-<hash>.lock`，随后再取得项目锁 `/tmp/dalton-<项目名>.restore.lock`（固定顺序：先目录锁、后项目锁；优先使用 `flock`，无 `flock` 时退化为 `mkdir` 原子锁；如遇异常中断残留锁，确认无并发恢复后手动删除），清理上次异常中断残留的 `.env.tmp-*`，校验外部库拦截、数据库标识符与 Compose 文件。从 `env.enc` 恢复时，在任何依赖 Compose 配置的预检开始之前，脚本会先将原 `.env`（若存在）备份成 `.env.pre-restore-<时间戳>`（`.env` 是普通文件时备份权限为 `600`；`.env` 是符号链接时，备份保留链接本身，权限由链接指向的文件决定），再用 `mv` 原子放入解密后的 `.env`（权限 `600`），后续所有预检、存储配置比对、写入与启动均使用与日常部署完全一致的 `docker compose` 参数。随后在写入任何数据之前通过 `docker compose -p <项目名> -f <文件>... --env-file <.env> config --format json` 取出 `backend` 服务**实际生效**的环境变量（以 `compose config` 的结果为准），校验存储拓扑（全内置 MinIO，或外部 S3 兼容主桶 + 内置 MinIO 辅桶且主辅桶不同名；`--skip-minio` 仅在 `backend` 实际未配置任何对象存储时允许使用）以及备份清单与 `backend` 实际配置在聊天上传、ASR、主存储的**桶名、端点和键前缀一致性**（旧版无主桶的全内联备份可直接恢复到新版默认启用 `dalton-storage` 的实例，恢复后既有内联文件照常可读、后续新写入进主桶；若需继续纯内联，恢复前在 `.env` 设 `STORAGE_PROVIDER=none`）；
+3. 检查**目标 PostgreSQL 实例**与对象存储均为空：使用目标/备份 `.env` 中的超级用户凭据经 TCP 连接 PostgreSQL，通过 `pg_database` 列出全部非模板库（排除 `template0`、`template1`，包含 `postgres` 库在内），逐库检查非系统 schema 下 `pg_class` 全部关系及 `pg_proc` / `pg_type` 用户定义函数与类型：仅应用库（`DB_NAME`）非空时拒绝并指向下方“在已有实例上覆盖恢复”步骤；应用库以外的数据库存在数据时，脚本列出库名并提示先自行备份再清空实例。对象存储空目标检查按拓扑区分：**内置 MinIO** 要求整实例零对象（允许 `minio-init` 刚创建的空桶）；**外部 S3 兼容主桶**要求目标桶已提前建好，且当前 `STORAGE_KEY_PREFIX` 前缀下为空（前缀留空时要求桶根为空；同账号其他桶以及同桶内其他前缀的对象保持原样）。同时用 `pg_restore --list` 校验备份文件。在第一次向数据库或对象存储写入数据之前的任何一步失败，`trap` 自动把 `.env.pre-restore-<时间戳>` 换回 `.env`（原无 `.env` 则删除新写入的 `.env`）；开始写入数据后再失败时保留当前 `.env` 并输出原 `.env` 备份路径供人工按手册处理；恢复成功后保留 `.env.pre-restore-<时间戳>` 并在结尾输出路径，确认无误后自行删除；
+4. 调用所有 `docker compose` 命令时均显式指定 `-p <项目名> -f <文件>... --env-file <.env>`，并提前通过 `env -u` 清除 `.env` 与编排文件中引用的键（及 `COMPOSE_PROJECT_NAME`、`COMPOSE_FILE`、`COMPOSE_PROFILES`），防止 shell 环境变量覆盖 `.env`；
+5. 按桶角色选用内置或外部 S3 客户端向原桶名流式写回对象（外部主桶写入前校验所有键均位于当前 `STORAGE_KEY_PREFIX` 前缀内），读回校验大小、SHA-256 与 `ContentType`；随后向正式数据库恢复 `postgres.dump`、执行 `migrate`、运行 `reconcile-restored-inflight-states` 收敛在途上传与转写任务，再调用 `python -m src.dalton.storage_refs reconcile --manifest ... --verify-target-buckets` 完成全消费者对象引用核验；
 6. 若 `.env` 来自备份则重建 `edge` 镜像（除非传入 `--skip-edge-build`），恢复 Caddy `/data`，最后启动全套服务并执行健康探测与双链版本核验。
 
 #### 空机恢复步骤
@@ -614,6 +635,7 @@ v1 的 `scripts/standalone/restore.sh` **只恢复到空的目标实例**（不�
    # 回环 HTTP 模式（启用 HTTPS 时额外加上 -f deploy/standalone/docker-compose.tls.yml）
    docker compose -p "$PROJECT" -f docker-compose.yml -f docker-compose.core.yml --env-file .env down -v
    ```
+   若实例接入了外部 S3 兼容主桶，在执行 `down -v` 清理本机卷之后，同步清空外部主桶对应前缀下的对象，再继续第 4 步。清理前先核对清理用的端点、桶名、前缀与第 4 步最终恢复用的一致（传入 `--replace-env` 时，以备份 `env.enc` 中最终生效的配置为准），并确认清理范围已有备份；空前缀表示清理整桶，填写前缀时保留同桶其他前缀与同账号其他桶的对象。
 
 4. **使用 `restore.sh`（显式指定 `--project-name "$PROJECT"`）恢复到这个空实例**：
    ```bash
@@ -647,7 +669,7 @@ v1 的 `scripts/standalone/restore.sh` **只恢复到空的目标实例**（不�
    ```bash
    cd /opt/dalton
    docker compose -p "$PROJECT" -f docker-compose.yml -f docker-compose.core.yml --env-file .env ps
-   grep -E '^DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME=' .env
+   grep -E '^(STORAGE_PROVIDER|STORAGE_BUCKET_NAME|STORAGE_KEY_PREFIX|DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME)=' .env
    ```
 2. 打开 Web UI，确认历史工作区、对话线程回放与既有上传文件均可正常打开与下载，并尝试上传一个新文件验证对象存储可写。
 
@@ -707,7 +729,7 @@ bash scripts/standalone/pg_incremental_restore.sh --work-dir /opt/dalton --targe
 1. 先在临时目录解压并校验新版本发行包（不修改部署目录）；
 2. 调用**旧版** `scripts/standalone/backup.sh` 完成全量在线备份（若从早期 Batch 1 / `#480` 首次升级且旧目录尚无 `backup.sh`，则自动调用新发行包内的 `backup.sh` 备份旧栈）；
 3. 为旧版 `backend`、`edge`、`crawler` 镜像打上 `pre-upgrade-<时间戳>` 标签，并将旧版发行文件与原始 `.env`（权限 `0600`）快照保存到 `.upgrade-backup/<时间戳>/`；
-4. 替换部署目录中的发行文件（保留 `.env`、`backups/`、`.upgrade-backup/`、`.restore-backup/`、`deploy/standalone/certs/` 与 `deploy/standalone/extra/`），按需释放带 `# generated-by: dalton-init-default` 标记（或经 `--unlock-web-settings` 显式指定）的 4 项网页可管默认项并提前保存 `0600` 权限备份 `.upgrade-backup/.env.pre-unlock-<时间戳>`，自动补齐缺失令牌（改名前的旧配置键原样保留，结束时提示如何改名），构建新镜像、执行 `migrate` 与 `minio-init`、滚动替换 `backend`（等待 `/health` 通过）、`crawler` 与 `edge`，最后执行一次普通 `docker compose -p <项目名> -f <文件>... --env-file .env up -d` 收敛全部服务，并完成健康探测与双链版本核验。
+4. 替换部署目录中的发行文件（保留 `.env`、`backups/`、`.upgrade-backup/`、`.restore-backup/`、`deploy/standalone/certs/` 与 `deploy/standalone/extra/`），按需释放带 `# generated-by: dalton-init-default` 标记（或经 `--unlock-web-settings` 显式指定）的 4 项网页可管默认项并提前保存 `0600` 权限备份 `.upgrade-backup/.env.pre-unlock-<时间戳>`，自动补齐缺失令牌与内置主桶空凭据（改名前的旧配置键原样保留，结束时提示如何改名），构建新镜像、执行 `migrate` 与 `minio-init`（从旧版全内联核心安装升级时，自动以 `MINIO_ROOT_*` 创建并配置默认主桶 `dalton-storage`，历史内联文件照常可读，后续新写入自动进入主桶）、滚动替换 `backend`（等待 `/health` 通过）、`crawler` 与 `edge`，最后执行一次普通 `docker compose -p <项目名> -f <文件>... --env-file .env up -d` 收敛全部服务，并完成健康探测与双链版本核验。
 
 #### 从 `#480`（Batch 1）首次升级与 Redis 7.4 → Valkey 8 卷迁移
 
@@ -814,7 +836,8 @@ bash /tmp/dalton-core-new/scripts/standalone/upgrade.sh \
 - **快照已创建、部署已被修改且迁移之后失败或升级后回退（已确认至少一条迁移链版本已变化，即 `MIGRATION_STATE="migrated"`）**：
   - **情形 A：上游链已推进（含“上游迁移成功、Dalton 迁移如 `d049` 随后失败”的半程失败，或“两条迁移链均成功”）**：即使新版尚未产生业务写入，也须执行完整恢复（仅回退 Dalton 迁移会遗留上游已提交的表结构变更）：先执行 `cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env` 从同一升级快照还原 `.env`，再使用 `rsync -a --delete`（带上述排除项）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/` 并恢复 `pre-upgrade-<时间戳>` 镜像标签，最后按上文 §6.2「在已有实例上覆盖恢复（含升级迁移后回滚）」的人工步骤执行全量备份恢复（先核验升级前备份，确认本项目卷清单后 `down -v`，再用 `bash <部署目录>/scripts/standalone/restore.sh --work-dir <部署目录> --skip-edge-build ...` 恢复到空实例）；
   - **情形 B：可明确确认上游链未变化（`alembic_version` 与升级前及旧版 head 完全一致）、仅推进了可逆 Dalton 迁移（如 `d046 -> d049`）且新版尚未产生业务写入**：停止 `channel-gateway`（若启用）、`backend`、`crawler` 后，先按需导出新增审计表，再在维护容器执行 `alembic -c src/dalton/alembic.ini downgrade d046`；核对双链版本与旧版完全一致后，依次执行 `cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env` 从同一升级快照还原 `.env`，使用 `rsync -a --delete`（带上述排除项）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`，通过 `docker tag <镜像>:pre-upgrade-<时间戳> <镜像>:local` 恢复旧镜像并执行 `docker compose ... up -d`，即可无损回到与升级前逐行一致的状态；若新版已产生业务写入，则按情形 A 依次以部署目录绝对路径还原 `.env`、旧发行文件与旧镜像后使用 `restore.sh` 从升级前备份恢复；
-- **快照已创建、部署已被修改且迁移状态不确定（`migrate` 已启动后，迁移前或迁移后未能读到两条链的版本号，或者两条链版本号均未变化）**：由于部分上游迁移会在 `autocommit_block()` 前提交 DDL，版本号未变化仍可能存在表结构改动；仅当可明确确认本次升级无需运行任何上游迁移（`PRE_MIGRATE_UP` 已等于新包上游 `head`）、仅尝试执行了纯事务性 Dalton 迁移（如 `d049`）且失败后完整回滚、双链版本号与升级前完全一致时，直接依次以部署目录绝对路径从同一升级快照还原 `.env`（`cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env`）、将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`、恢复 `pre-upgrade-<时间戳>` 镜像并重新 `up -d`；其余所有情况一律维持 `MIGRATION_STATE="unknown"`，先人工查询当前 `alembic_version` / `alembic_version_dalton` 及表结构并与升级前备份的 `manifest.json` 核对，确认表结构兼容时依次以绝对路径从同一升级快照还原 `.env`、旧发行文件与旧镜像并 `up -d`，存在表结构差异时依次还原 `.env`、旧发行文件与旧镜像后按 §6.2 人工步骤执行 `restore.sh` 恢复；
+- **快照已创建、部署已被修改且迁移状态不确定（`migrate` 已启动后，迁移前或迁移后未能读到两条链的版本号，或者两条链版本号均未变化）**：由于部分上游迁移会在 `autocommit_block()` 前提交 DDL，版本号未变化仍可能存在表结构改动；仅当可明确确认本次升级无需运行任何上游迁移（`PRE_MIGRATE_UP` 已等于新包上游 `head`）、仅尝试执行了纯事务性 Dalton 迁移（如 `d049`）且失败后完整回滚、双链版本号与升级前完全一致时，直接依次以部署目录绝对路径从同一升级快照还原 `.env`（`cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env`）、将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`、恢复 `pre-upgrade-<时间戳>` 镜像并重新 `up -d`；其余所有情况一律维持 `MIGRATION_STATE="unknown"`，先人工查询当前 `alembic_version` / `alembic_version_dalton` 及表结构并与升级前备份的 `manifest.json` 核对，确认表结构兼容时依次以绝对路径从同一升级快照还原 `.env`、旧发行文件与旧镜像并 `up -d`（若新版后端已经往主桶写过文件，回到旧版之前先停写，用新版 `backend` 执行 `uv run --no-sync python -m src.dalton.storage_refs check --strict --no-fail-fast`；存在主桶引用时，先按 §5.6 执行 `backfill_workspace_file_blobs.py --reverse --apply` 回迁并复核通过，再还原 `.env`、旧发行文件与旧镜像并切回旧栈），存在表结构差异时依次还原 `.env`、旧发行文件与旧镜像后按 §6.2 人工步骤执行 `restore.sh` 恢复；
+- **保留现有数据回到旧版前（适用于以上所有保留数据库的回退）**：先停写，在还原 `.env`、旧发行文件和旧镜像之前，用新版 `backend` 执行 `uv run --no-sync python -m src.dalton.storage_refs check --strict --no-fail-fast`（列出全部命中，不在第一处停下）。退出码为 `0` 时直接回退；存在主桶对象引用时，先按 §5.6 执行 `backfill_workspace_file_blobs.py --reverse --apply` 回迁（它只处理 `workspace_files` 的对象指针）再用同一命令复核。复核只剩 `workspace_file_blobs` 登记行时，继续暂停业务写入，保持新版 `backend` 和主桶运行，等正常清理（GC）完成后再复核，退出码为 `0` 才回退。新版从未启动、存储配置从未生效时，按迁移前的分支直接回退；
 - **升级后人工回退时补回已解锁的 `.env` 项**：升级成功完成后若需人工回退至旧版本，文件快照还原会保留当前 `.env`。如需恢复升级期间自动释放或经 `--unlock-web-settings` 解除锁定的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE`，先查看升级前自动保存的 `0600` 备份 `<部署目录>/.upgrade-backup/.env.pre-unlock-<时间戳>`（或升级前备份目录），将对应条目补回 `<部署目录>/.env`（或直接整份拷回原 `.env` 并保持 `chmod 600`）；补回 `BRAND_NAME`、`SANDBOX_PROVIDER`、`DALTON_TIMEZONE` 后重建 `backend` 容器即可生效，补回 `VITE_BRAND_NAME` 时需先重新构建 `edge` 镜像再 `up -d`：
   ```bash
   # 查看升级前保留的 4 项原值

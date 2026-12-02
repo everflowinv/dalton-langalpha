@@ -1374,6 +1374,79 @@ class TestStandaloneMinioInitAvatarsPolicy:
         spec.loader.exec_module(mod)
         return mod
 
+    @staticmethod
+    def _make_stateful_s3() -> tuple[object, dict[str, str]]:
+        from botocore.exceptions import ClientError
+
+        stored_policies: dict[str, str] = {}
+        stored_versioning: dict[str, str] = {}
+        stored_lifecycle: dict[str, list[dict[str, object]]] = {}
+        s3_spec = boto3.client(
+            "s3",
+            endpoint_url="http://minio:9000",
+            aws_access_key_id="ak",
+            aws_secret_access_key="sk",
+            region_name="us-east-1",
+        )
+        fake_s3 = create_autospec(s3_spec)
+
+        def _put_policy(*, Bucket: str, Policy: str, **_kw: object) -> dict[str, object]:
+            stored_policies[Bucket] = Policy
+            return {}
+
+        def _get_policy(*, Bucket: str, **_kw: object) -> dict[str, object]:
+            if Bucket not in stored_policies:
+                raise ClientError(
+                    {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
+                    "GetBucketPolicy",
+                )
+            return {"Policy": stored_policies[Bucket]}
+
+        def _del_policy(*, Bucket: str, **_kw: object) -> dict[str, object]:
+            if Bucket not in stored_policies:
+                raise ClientError(
+                    {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
+                    "DeleteBucketPolicy",
+                )
+            del stored_policies[Bucket]
+            return {}
+
+        def _get_ver(*, Bucket: str, **_kw: object) -> dict[str, object]:
+            st = stored_versioning.get(Bucket)
+            return {"Status": st} if st else {}
+
+        def _put_ver(
+            *, Bucket: str, VersioningConfiguration: dict[str, str], **_kw: object
+        ) -> dict[str, object]:
+            stored_versioning[Bucket] = VersioningConfiguration["Status"]
+            return {}
+
+        def _get_lc(*, Bucket: str, **_kw: object) -> dict[str, object]:
+            if Bucket not in stored_lifecycle:
+                raise ClientError(
+                    {"Error": {"Code": "NoSuchLifecycleConfiguration", "Message": "none"}},
+                    "GetBucketLifecycleConfiguration",
+                )
+            return {"Rules": list(stored_lifecycle[Bucket])}
+
+        def _put_lc(
+            *,
+            Bucket: str,
+            LifecycleConfiguration: dict[str, list[dict[str, object]]],
+            **_kw: object,
+        ) -> dict[str, object]:
+            stored_lifecycle[Bucket] = list(LifecycleConfiguration.get("Rules", []))
+            return {}
+
+        fake_s3.put_bucket_policy.side_effect = _put_policy
+        fake_s3.get_bucket_policy.side_effect = _get_policy
+        fake_s3.delete_bucket_policy.side_effect = _del_policy
+        fake_s3.get_bucket_versioning.side_effect = _get_ver
+        fake_s3.put_bucket_versioning.side_effect = _put_ver
+        fake_s3.get_bucket_lifecycle_configuration.side_effect = _get_lc
+        fake_s3.put_bucket_lifecycle_configuration.side_effect = _put_lc
+        return fake_s3, stored_policies
+
     def test_minio_init_grants_only_current_version_avatar_get_object_for_configured_bucket_and_prefix(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1388,21 +1461,7 @@ class TestStandaloneMinioInitAvatarsPolicy:
         monkeypatch.setenv("STORAGE_KEY_PREFIX", "team-alpha")
         monkeypatch.delenv("DALTON_ASR_STORAGE_BUCKET_NAME", raising=False)
 
-        stored_policies: dict[str, str] = {}
-        s3_spec = boto3.client(
-            "s3",
-            endpoint_url="http://minio:9000",
-            aws_access_key_id="ak",
-            aws_secret_access_key="sk",
-            region_name="us-east-1",
-        )
-        fake_s3 = create_autospec(s3_spec)
-        fake_s3.put_bucket_policy.side_effect = (
-            lambda *, Bucket, Policy: stored_policies.__setitem__(Bucket, Policy) or {}
-        )
-        fake_s3.get_bucket_policy.side_effect = (
-            lambda *, Bucket: {"Policy": stored_policies[Bucket]}
-        )
+        fake_s3, stored_policies = self._make_stateful_s3()
 
         monkeypatch.setattr(
             minio_init.boto3,
@@ -1444,14 +1503,7 @@ class TestStandaloneMinioInitAvatarsPolicy:
         monkeypatch.setenv("STORAGE_BUCKET_NAME", "corp-custom-main")
         monkeypatch.delenv("DALTON_ASR_STORAGE_BUCKET_NAME", raising=False)
 
-        s3_spec = boto3.client(
-            "s3",
-            endpoint_url="http://minio:9000",
-            aws_access_key_id="ak",
-            aws_secret_access_key="sk",
-            region_name="us-east-1",
-        )
-        fake_s3 = create_autospec(s3_spec)
+        fake_s3, _stored_policies = self._make_stateful_s3()
         monkeypatch.setattr(
             minio_init.boto3,
             "client",

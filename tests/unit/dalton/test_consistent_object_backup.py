@@ -1395,6 +1395,27 @@ def test_thin_forwarders_launchd_templates_deploy_main_compat_and_standalone_wra
         ("corp-main", ("main",)),
         ("chat-uploads", ("chat_upload",)),
     }
+    # Batch 3 Step 3: Standalone Core allows external S3 main + built-in http://minio:9000 aux,
+    # while still rejecting external auxiliary buckets at entry.
+    hybrid_specs = standalone_cb.resolve_standalone_bucket_specs(
+        env={
+            "DALTON_PROFILE": "core",
+            "STORAGE_PROVIDER": "s3",
+            "STORAGE_ENDPOINT_URL": "https://s3.external.example",
+            "STORAGE_BUCKET_NAME": "corp-main",
+            "STORAGE_ACCESS_KEY_ID": "ak1",
+            "STORAGE_SECRET_ACCESS_KEY": "sk1",
+            "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+            "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+            "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID": "ak2",
+            "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY": "sk2",
+        },
+        client_factory=_fake_factory,
+    )
+    assert {(s.bucket, s.roles, s.endpoint) for s in hybrid_specs} == {
+        ("corp-main", ("main",), "https://s3.external.example"),
+        ("chat-uploads", ("chat_upload",), "http://minio:9000"),
+    }
     with pytest.raises(
         consistent_backup.UnsupportedStorageTopologyError,
         match="当前备份不支持该存储布局",
@@ -1403,11 +1424,11 @@ def test_thin_forwarders_launchd_templates_deploy_main_compat_and_standalone_wra
             env={
                 "DALTON_PROFILE": "core",
                 "STORAGE_PROVIDER": "s3",
-                "STORAGE_ENDPOINT_URL": "https://s3.external.example",
+                "STORAGE_ENDPOINT_URL": "http://minio:9000",
                 "STORAGE_BUCKET_NAME": "corp-main",
                 "STORAGE_ACCESS_KEY_ID": "ak1",
                 "STORAGE_SECRET_ACCESS_KEY": "sk1",
-                "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+                "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "https://s3.external.example",
                 "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
                 "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID": "ak2",
                 "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY": "sk2",

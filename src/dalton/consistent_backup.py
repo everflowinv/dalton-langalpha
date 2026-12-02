@@ -45,7 +45,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from src.dalton.storage_bucket_rules import ROLE_MAIN, ROLE_SECONDARY
+from src.dalton.storage_bucket_rules import (
+    ROLE_MAIN,
+    ROLE_SECONDARY,
+    normalize_storage_key_prefix,
+)
 from src.dalton.storage_config import resolve as resolve_storage_config
 from src.dalton.storage_refs import (
     STRICT_MAIN_BUCKET_NAME,
@@ -98,6 +102,7 @@ _VALID_ADDRESSING_STYLES = frozenset({"virtual", "path", "auto"})
 
 
 UNSUPPORTED_STORAGE_TOPOLOGY_MESSAGE = "当前备份不支持该存储布局"
+BUILTIN_MINIO_ENDPOINT = "http://minio:9000"
 
 
 class ConsistentBackupError(RuntimeError):
@@ -295,13 +300,43 @@ def _physical_bucket_identity(spec: BucketArchiveSpec) -> tuple[str, str]:
     return (_spec_endpoint_identity(spec), spec.bucket.strip())
 
 
-def validate_storage_topology(specs: Sequence[BucketArchiveSpec]) -> None:
-    """Enforce the narrowed supported backup/restore storage topology at entry.
+def _endpoint_canonical_host_port(ep: str) -> tuple[str, str, int | None, str]:
+    """Return ``(scheme, host, effective_port, path)`` for detecting default-port spelling ambiguity."""
+    if not ep:
+        return ("", "", None, "")
+    try:
+        has_scheme = "://" in ep
+        parts = urlsplit(ep if has_scheme else f"//{ep}")
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+        if port is None:
+            if scheme == "http":
+                port = 80
+            elif scheme == "https":
+                port = 443
+        path = parts.path.rstrip("/")
+        return (scheme, host, port, path)
+    except Exception:
+        return ("", ep.lower(), None, "")
 
-    Supported topology (production & Core default):
-    - Single MinIO/S3 endpoint across all configured buckets (one canonical endpoint spelling).
-    - Distinct bucket names between main storage (``main``) and secondary storage (``asr`` / ``chat_upload``).
-    - No bucket name reused across multiple endpoints.
+
+def validate_storage_topology(
+    specs: Sequence[BucketArchiveSpec],
+    *,
+    allow_external_main_with_builtin_aux: bool = False,
+    builtin_aux_endpoint: str = BUILTIN_MINIO_ENDPOINT,
+) -> None:
+    """Enforce the supported backup/restore storage topology at entry.
+
+    Supported topologies:
+    - Single MinIO/S3 endpoint across all configured buckets (one canonical endpoint spelling),
+      with distinct bucket names between main (``main``) and secondary (``asr`` / ``chat_upload``).
+    - When ``allow_external_main_with_builtin_aux=True`` (Standalone Core): also allows an
+      external S3-compatible main bucket paired with built-in ``http://minio:9000`` auxiliary
+      buckets (``asr`` / ``chat_upload``) whose bucket names differ from the main bucket.
+      External auxiliary buckets, shared bucket names, and ambiguous host/port endpoint spellings
+      are always rejected.
 
     Raises :class:`UnsupportedStorageTopologyError` with ``当前备份不支持该存储布局`` on violation.
     """
@@ -309,27 +344,41 @@ def validate_storage_topology(specs: Sequence[BucketArchiveSpec]) -> None:
     if not active:
         return
 
+    builtin_ep = _normalize_endpoint_identity(builtin_aux_endpoint) or BUILTIN_MINIO_ENDPOINT
+    builtin_host = _endpoint_canonical_host_port(builtin_ep)[1]
+
     main_buckets: set[str] = set()
     aux_buckets: set[str] = set()
+    main_endpoints: set[str] = set()
+    aux_endpoints: set[str] = set()
     endpoints_by_bucket: dict[str, set[str]] = {}
     all_endpoints: set[str] = set()
 
     for sp in active:
         b = sp.bucket.strip()
         ep = _spec_endpoint_identity(sp)
+        roles = {str(r).strip().lower() for r in sp.roles}
+        if (
+            allow_external_main_with_builtin_aux
+            and not ep
+            and (roles & {"asr", "chat_upload"})
+            and "main" not in roles
+        ):
+            ep = builtin_ep
         all_endpoints.add(ep)
         endpoints_by_bucket.setdefault(b, set()).add(ep)
-        roles = {str(r).strip().lower() for r in sp.roles}
         if "main" in roles:
             main_buckets.add(b)
+            main_endpoints.add(ep)
         if roles & {"asr", "chat_upload"}:
             aux_buckets.add(b)
+            aux_endpoints.add(ep)
 
     shared_main_aux = sorted(main_buckets & aux_buckets)
     if shared_main_aux:
         raise UnsupportedStorageTopologyError(
             f"{UNSUPPORTED_STORAGE_TOPOLOGY_MESSAGE}：主桶与辅存储（转写 / 聊天附件）位于同一桶名 "
-            f"({', '.join(shared_main_aux)})；仅支持单一 MinIO 端点且主桶与辅桶名称不同的布局"
+            f"({', '.join(shared_main_aux)})；主桶与辅桶必须使用不同桶名"
         )
 
     same_bucket_multi_ep = sorted(
@@ -341,8 +390,46 @@ def validate_storage_topology(specs: Sequence[BucketArchiveSpec]) -> None:
         details = "; ".join(f"{b}: {', '.join(eps)}" for b, eps in same_bucket_multi_ep)
         raise UnsupportedStorageTopologyError(
             f"{UNSUPPORTED_STORAGE_TOPOLOGY_MESSAGE}：同名桶位于不同端点或端点写法不一致 ({details})；"
-            "仅支持单一 MinIO 端点且主桶与辅桶名称不同的布局"
+            "仅支持单一 MinIO 端点或外部主桶 + 内置 MinIO 辅桶且桶名互异的布局"
         )
+
+    # Detect ambiguous host/port spellings across distinct endpoint strings (e.g. :80 vs default)
+    canonical_to_raw: dict[tuple[str, str, int | None, str], set[str]] = {}
+    for ep in all_endpoints:
+        if not ep:
+            continue
+        canonical_to_raw.setdefault(_endpoint_canonical_host_port(ep), set()).add(ep)
+    ambiguous_groups = [sorted(raws) for raws in canonical_to_raw.values() if len(raws) > 1]
+    if ambiguous_groups:
+        details = "; ".join(", ".join(g) for g in ambiguous_groups)
+        raise UnsupportedStorageTopologyError(
+            f"{UNSUPPORTED_STORAGE_TOPOLOGY_MESSAGE}：检测到同主机端口写法不一致的端点 ({details})；"
+            "请统一端点写法"
+        )
+
+    if allow_external_main_with_builtin_aux:
+        external_aux_eps = sorted(ep for ep in aux_endpoints if ep and ep != builtin_ep)
+        if external_aux_eps:
+            ep_list = ", ".join(ep or "<default>" for ep in external_aux_eps)
+            raise UnsupportedStorageTopologyError(
+                f"{UNSUPPORTED_STORAGE_TOPOLOGY_MESSAGE}：核心安装辅桶（聊天附件 / 转写）仅支持内置 MinIO "
+                f"({builtin_ep})，当前检测到外置辅桶端点 ({ep_list})"
+            )
+        if len(main_endpoints) > 1:
+            ep_list = ", ".join(sorted(ep or "<default>" for ep in main_endpoints))
+            raise UnsupportedStorageTopologyError(
+                f"{UNSUPPORTED_STORAGE_TOPOLOGY_MESSAGE}：检测到多个主桶端点 ({ep_list})"
+            )
+        if aux_endpoints:
+            for mep in main_endpoints:
+                if mep and mep != builtin_ep:
+                    m_host = _endpoint_canonical_host_port(mep)[1]
+                    if m_host and m_host == builtin_host:
+                        raise UnsupportedStorageTopologyError(
+                            f"{UNSUPPORTED_STORAGE_TOPOLOGY_MESSAGE}：主桶端点 ({mep}) 与内置 MinIO 辅桶端点 "
+                            f"({builtin_ep}) 同主机但端口或路径写法存在歧义；请改用 {builtin_ep} 或独立外部 S3 端点"
+                        )
+        return
 
     if len(all_endpoints) > 1:
         ep_list = ", ".join(sorted(ep or "<default>" for ep in all_endpoints))
@@ -357,6 +444,7 @@ def validate_env_storage_topology(
     *,
     apply_core_defaults: bool = False,
     rewrite_container_minio: bool = False,
+    allow_external_main_with_builtin_aux: bool = False,
 ) -> None:
     """Validate storage topology directly from environment variables without creating S3 clients."""
     em = os.environ if env is None else env
@@ -375,7 +463,7 @@ def validate_env_storage_topology(
             BucketArchiveSpec(
                 bucket=cfg.bucket_name.strip(),
                 roles=("main",),
-                key_prefix=(em.get("STORAGE_KEY_PREFIX") or "").strip().strip("/"),
+                key_prefix=normalize_storage_key_prefix(em.get("STORAGE_KEY_PREFIX")),
                 endpoint=main_ep,
             )
         )
@@ -383,7 +471,7 @@ def validate_env_storage_topology(
     asr_bucket = (em.get("DALTON_ASR_STORAGE_BUCKET_NAME") or "").strip()
     asr_ep = ""
     if asr_bucket:
-        asr_ep = _norm_ep(em.get("DALTON_ASR_STORAGE_ENDPOINT_URL") or "http://minio:9000")
+        asr_ep = _norm_ep(em.get("DALTON_ASR_STORAGE_ENDPOINT_URL") or BUILTIN_MINIO_ENDPOINT)
         probe_specs.append(
             BucketArchiveSpec(
                 bucket=asr_bucket,
@@ -396,7 +484,7 @@ def validate_env_storage_topology(
     chat_bucket = (em.get("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME") or "").strip()
     if chat_bucket:
         chat_ep_raw = (em.get("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL") or "").strip()
-        chat_ep = _norm_ep(chat_ep_raw or "http://minio:9000")
+        chat_ep = _norm_ep(chat_ep_raw or BUILTIN_MINIO_ENDPOINT)
         probe_specs.append(
             BucketArchiveSpec(
                 bucket=chat_bucket,
@@ -415,7 +503,11 @@ def validate_env_storage_topology(
             )
         )
 
-    validate_storage_topology(probe_specs)
+    validate_storage_topology(
+        probe_specs,
+        allow_external_main_with_builtin_aux=allow_external_main_with_builtin_aux,
+        builtin_aux_endpoint=_norm_ep(BUILTIN_MINIO_ENDPOINT),
+    )
 
 
 def deduplicate_selections(
@@ -549,6 +641,7 @@ def resolve_runtime_bucket_specs(
     *,
     apply_core_defaults: bool = False,
     rewrite_container_minio: bool = False,
+    allow_external_main_with_builtin_aux: bool = False,
     client_factory: Callable[..., Any] = build_backup_s3_client,
 ) -> list[BucketArchiveSpec]:
     """Resolve active object-storage buckets using runtime storage rules (supporting ``AWS_*``).
@@ -565,6 +658,9 @@ def resolve_runtime_bucket_specs(
             return _rewrite_container_minio_endpoint(cleaned, em)
         return cleaned
 
+    builtin_ep = _norm_ep(BUILTIN_MINIO_ENDPOINT)
+    builtin_ep_id = _normalize_endpoint_identity(builtin_ep)
+
     cfg = resolve_storage_config(env=em, apply_core_defaults=apply_core_defaults)
     if cfg.is_storage_enabled and cfg.bucket_name:
         if cfg.provider != "s3":
@@ -572,20 +668,38 @@ def resolve_runtime_bucket_specs(
                 f"Consistent S3 backup does not support main storage provider {cfg.provider!r}"
             )
         ep = _norm_ep(cfg.endpoint_url or "")
-        ak = (
-            em.get("STORAGE_ACCESS_KEY_ID")
-            or em.get("S3_ACCESS_KEY_ID")
-            or em.get("AWS_ACCESS_KEY_ID")
-            or em.get("MINIO_ROOT_USER")
-            or ""
-        ).strip()
-        sk = (
-            em.get("STORAGE_SECRET_ACCESS_KEY")
-            or em.get("S3_SECRET_ACCESS_KEY")
-            or em.get("AWS_SECRET_ACCESS_KEY")
-            or em.get("MINIO_ROOT_PASSWORD")
-            or ""
-        ).strip()
+        main_is_external = bool(
+            allow_external_main_with_builtin_aux
+            and _normalize_endpoint_identity(ep) != builtin_ep_id
+        )
+        if main_is_external:
+            ak = (
+                em.get("STORAGE_ACCESS_KEY_ID")
+                or em.get("S3_ACCESS_KEY_ID")
+                or em.get("AWS_ACCESS_KEY_ID")
+                or ""
+            ).strip()
+            sk = (
+                em.get("STORAGE_SECRET_ACCESS_KEY")
+                or em.get("S3_SECRET_ACCESS_KEY")
+                or em.get("AWS_SECRET_ACCESS_KEY")
+                or ""
+            ).strip()
+        else:
+            ak = (
+                em.get("STORAGE_ACCESS_KEY_ID")
+                or em.get("S3_ACCESS_KEY_ID")
+                or em.get("AWS_ACCESS_KEY_ID")
+                or em.get("MINIO_ROOT_USER")
+                or ""
+            ).strip()
+            sk = (
+                em.get("STORAGE_SECRET_ACCESS_KEY")
+                or em.get("S3_SECRET_ACCESS_KEY")
+                or em.get("AWS_SECRET_ACCESS_KEY")
+                or em.get("MINIO_ROOT_PASSWORD")
+                or ""
+            ).strip()
         tok = (em.get("AWS_SESSION_TOKEN") or "").strip() or None
         region = (
             em.get("STORAGE_REGION")
@@ -597,11 +711,16 @@ def resolve_runtime_bucket_specs(
         default_style = "path" if ep else "virtual"
         raw_style = (em.get("STORAGE_ADDRESSING_STYLE") or default_style).strip().lower()
         style = raw_style if raw_style in _VALID_ADDRESSING_STYLES else default_style
-        prefix = (em.get("STORAGE_KEY_PREFIX") or "").strip().strip("/")
+        prefix = normalize_storage_key_prefix(em.get("STORAGE_KEY_PREFIX"))
         if ep and (not ak or not sk):
+            checked_hint = (
+                "STORAGE_*, S3_*, AWS_*"
+                if main_is_external
+                else "STORAGE_*, S3_*, AWS_*, MINIO_ROOT_*"
+            )
             raise ConsistentBackupError(
                 f"Main storage bucket {cfg.bucket_name!r} at {ep!r} is enabled but credentials "
-                "are missing (checked STORAGE_*, S3_*, AWS_*, MINIO_ROOT_*)"
+                f"are missing (checked {checked_hint})"
             )
         key = (ep, cfg.bucket_name, prefix)
         specs_by_key[key] = {
@@ -719,7 +838,11 @@ def resolve_runtime_bucket_specs(
         )
         for item in specs_by_key.values()
     ]
-    validate_storage_topology(probe_specs)
+    validate_storage_topology(
+        probe_specs,
+        allow_external_main_with_builtin_aux=allow_external_main_with_builtin_aux,
+        builtin_aux_endpoint=builtin_ep,
+    )
 
     out: list[BucketArchiveSpec] = []
     for item in specs_by_key.values():
@@ -1049,15 +1172,53 @@ def _parse_last_modified(val: Any) -> float:
     return 0.0
 
 
+_VERSIONING_NOT_IMPLEMENTED_CODES: frozenset[str] = frozenset(
+    {"NotImplemented", "NotSupported", "UnsupportedOperation", "501"}
+)
+
+
+def _versioning_not_implemented_details(exc: BaseException) -> tuple[str, int] | None:
+    """Return ``(code, http_status)`` when ``exc`` indicates GetBucketVersioning is unimplemented."""
+    if isinstance(exc, NotImplementedError):
+        return (type(exc).__name__, 501)
+    resp = getattr(exc, "response", None)
+    if not isinstance(resp, Mapping):
+        return None
+    err = resp.get("Error")
+    code = str(err.get("Code") or "").strip() if isinstance(err, Mapping) else ""
+    meta = resp.get("ResponseMetadata")
+    raw_status = meta.get("HTTPStatusCode") if isinstance(meta, Mapping) else None
+    try:
+        http_status = int(raw_status or 0)
+    except (TypeError, ValueError):
+        http_status = 0
+    if code in _VERSIONING_NOT_IMPLEMENTED_CODES or http_status == 501:
+        return (code or "NotImplemented", http_status or 501)
+    return None
+
+
 def detect_bucket_versioning(s3_client: Any, bucket: str) -> bool:
     """Return True when S3 ``get_bucket_versioning`` reports ``Status == 'Enabled'``.
 
-    Fails closed on any S3/network error rather than misclassifying a versioned bucket
-    as unversioned.
+    Treats explicit "not implemented" responses (e.g. ``NotImplemented`` / HTTP 501)
+    as unversioned with a WARNING; fails closed on all other S3/network errors rather
+    than misclassifying a versioned bucket as unversioned.
     """
     try:
         resp = s3_client.get_bucket_versioning(Bucket=bucket)
     except Exception as exc:
+        not_impl = _versioning_not_implemented_details(exc)
+        if not_impl is not None:
+            code, http_status = not_impl
+            logger.warning(
+                "GetBucketVersioning is not implemented for bucket %r "
+                "(type=%s, code=%s, http_status=%s); treating bucket as unversioned.",
+                bucket,
+                type(exc).__name__,
+                code,
+                http_status,
+            )
+            return False
         raise ConsistentBackupError(
             f"Failed probing bucket versioning for {bucket!r} ({type(exc).__name__}): {exc}"
         ) from exc
@@ -1076,9 +1237,9 @@ def list_all_object_versions(
     versions: list[dict[str, Any]] = []
     delete_markers: list[dict[str, Any]] = []
     kwargs: dict[str, Any] = {"Bucket": bucket}
-    clean_prefix = prefix.strip().strip("/")
+    clean_prefix = prefix.strip()
     if clean_prefix:
-        kwargs["Prefix"] = f"{clean_prefix}/"
+        kwargs["Prefix"] = clean_prefix if clean_prefix.endswith("/") else f"{clean_prefix}/"
 
     while True:
         if deadline is not None:
@@ -1114,9 +1275,9 @@ def list_all_current_objects(
     """Paginate ``list_objects_v2`` for an unversioned external bucket."""
     items: list[dict[str, Any]] = []
     kwargs: dict[str, Any] = {"Bucket": bucket}
-    clean_prefix = prefix.strip().strip("/")
+    clean_prefix = prefix.strip()
     if clean_prefix:
-        kwargs["Prefix"] = f"{clean_prefix}/"
+        kwargs["Prefix"] = clean_prefix if clean_prefix.endswith("/") else f"{clean_prefix}/"
 
     while True:
         if deadline is not None:
@@ -2205,6 +2366,7 @@ async def run_consistent_backup(
     terminate_pg_dump_fn: Callable[[Any], Any] | None = None,
     alert_fn: Callable[[str, str], Any] | None = None,
     log_missing_summary: bool = True,
+    allow_external_main_with_builtin_aux: bool = False,
     target_logger: logging.Logger | None = None,
 ) -> ConsistentBackupResult:
     """Execute the full §3.1 Steps 1-4 consistent backup protocol with hard deadlines.
@@ -2230,7 +2392,10 @@ async def run_consistent_backup(
       txn, releases both GC advisory locks (or closes the control session), and propagates.
     """
     log = target_logger or logger
-    validate_storage_topology(bucket_specs)
+    validate_storage_topology(
+        bucket_specs,
+        allow_external_main_with_builtin_aux=allow_external_main_with_builtin_aux,
+    )
     eff_lock_timeout = (
         float(lock_phase_timeout_s)
         if lock_phase_timeout_s is not None
@@ -2489,7 +2654,7 @@ async def run_consistent_backup(
             snap_keys_for_bucket: set[str] = set()
             strict_keys_for_bucket: set[str] = set()
             for role in spec.roles:
-                bucket_targets[role] = (spec.bucket, spec.key_prefix.strip("/"))
+                bucket_targets[role] = (spec.bucket, spec.key_prefix)
                 for logical_key in keys_by_role.get(role, ()):
                     snap_keys_for_bucket.add(_apply_bucket_prefix(logical_key, spec.key_prefix))
                 for logical_key in strict_keys_by_role.get(role, ()):
@@ -3364,9 +3529,16 @@ def _default_chat_upload_inspector(object_key: str) -> tuple[int, str] | None:
     return int(size), clean_sha
 
 
-def _default_workspace_upload_inspector(object_key: str) -> tuple[int, str] | None:
+def _default_workspace_upload_inspector(
+    object_key: str,
+    *,
+    allow_external_main_with_builtin_aux: bool = False,
+) -> tuple[int, str] | None:
     """Inspect a ``workspace_file_uploads`` object in main storage, returning ``(size, sha256)`` or ``None``."""
-    specs = resolve_runtime_bucket_specs(os.environ)
+    specs = resolve_runtime_bucket_specs(
+        os.environ,
+        allow_external_main_with_builtin_aux=allow_external_main_with_builtin_aux,
+    )
     main_spec = next((sp for sp in specs if "main" in sp.roles), None)
     if main_spec is None:
         return None
@@ -3427,6 +3599,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional ISO-8601 timestamp upper bound (e.g. backup set created_at) to scope restored rows.",
     )
+    p_rec.add_argument(
+        "--allow-external-main-with-builtin-aux",
+        action="store_true",
+        help="Allow Standalone Core hybrid layout (external S3 main bucket + built-in http://minio:9000 aux buckets).",
+    )
 
     p_asr = sub.add_parser(
         "archive-asr-jobs",
@@ -3450,12 +3627,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "reconcile-restored-inflight-states":
         from src.server.database.pool import open_session_connection
 
+        allow_hybrid = bool(args.allow_external_main_with_builtin_aux)
         validate_env_storage_topology(
             os.environ,
             rewrite_container_minio=not Path("/.dockerenv").exists(),
+            allow_external_main_with_builtin_aux=allow_hybrid,
         )
         inspector = None if args.skip_object_check else _default_chat_upload_inspector
-        ws_inspector = None if args.skip_object_check else _default_workspace_upload_inspector
+        ws_inspector = (
+            None
+            if args.skip_object_check
+            else (
+                lambda key: _default_workspace_upload_inspector(
+                    key,
+                    allow_external_main_with_builtin_aux=allow_hybrid,
+                )
+            )
+        )
         asr_dir = Path(args.asr_jobs_dir) if args.asr_jobs_dir else None
         restored_before: dt.datetime | None = None
         if args.restored_before:

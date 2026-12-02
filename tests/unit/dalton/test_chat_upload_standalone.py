@@ -1326,20 +1326,56 @@ class TestSandboxNetworkAndInitScript:
         class _S3ClientProto:
             def head_bucket(self, *, Bucket: str) -> dict[str, Any]: ...
             def create_bucket(self, **kwargs: Any) -> dict[str, Any]: ...
+            def get_bucket_policy(self, *, Bucket: str) -> dict[str, Any]: ...
             def delete_bucket_policy(self, *, Bucket: str) -> dict[str, Any]: ...
+            def get_bucket_versioning(self, *, Bucket: str) -> dict[str, Any]: ...
+            def put_bucket_versioning(self, *, Bucket: str, VersioningConfiguration: dict[str, Any]) -> dict[str, Any]: ...
+            def get_bucket_lifecycle_configuration(self, *, Bucket: str) -> dict[str, Any]: ...
+            def put_bucket_lifecycle_configuration(self, *, Bucket: str, LifecycleConfiguration: dict[str, Any]) -> dict[str, Any]: ...
 
         # 1. NoSuchBucketPolicy -> exit 0
         s3_no_policy = create_autospec(_S3ClientProto, instance=True)
+        ver_state: dict[str, str] = {}
+        lc_state: dict[str, list[dict[str, Any]]] = {}
+        s3_no_policy.get_bucket_policy.side_effect = ClientError(
+            {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
+            "GetBucketPolicy",
+        )
         s3_no_policy.delete_bucket_policy.side_effect = ClientError(
             {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
             "DeleteBucketPolicy",
+        )
+        s3_no_policy.get_bucket_versioning.side_effect = (
+            lambda *, Bucket: {"Status": ver_state[Bucket]} if Bucket in ver_state else {}
+        )
+        s3_no_policy.put_bucket_versioning.side_effect = (
+            lambda *, Bucket, VersioningConfiguration: ver_state.__setitem__(
+                Bucket, VersioningConfiguration["Status"]
+            )
+            or {}
+        )
+        s3_no_policy.get_bucket_lifecycle_configuration.side_effect = (
+            lambda *, Bucket: {"Rules": list(lc_state[Bucket])}
+            if Bucket in lc_state
+            else (_ for _ in ()).throw(
+                ClientError(
+                    {"Error": {"Code": "NoSuchLifecycleConfiguration", "Message": "none"}},
+                    "GetBucketLifecycleConfiguration",
+                )
+            )
+        )
+        s3_no_policy.put_bucket_lifecycle_configuration.side_effect = (
+            lambda *, Bucket, LifecycleConfiguration: lc_state.__setitem__(
+                Bucket, list(LifecycleConfiguration.get("Rules", []))
+            )
+            or {}
         )
         mock_boto_ok = create_autospec(boto3.client, return_value=s3_no_policy)
         with patch.object(boto3, "client", mock_boto_ok):
             assert minio_init.main() == 0
 
-        # 2. Other policy errors (AccessDenied, MethodNotAllowed, 404) -> exit non-zero
-        for err_code in ("AccessDenied", "MethodNotAllowed", "NotImplemented", "404"):
+        # 2. Policy errors outside the benign set (AccessDenied, InternalError) -> exit non-zero
+        for err_code in ("AccessDenied", "InternalError"):
             s3_fail = create_autospec(_S3ClientProto, instance=True)
             s3_fail.delete_bucket_policy.side_effect = ClientError(
                 {"Error": {"Code": err_code, "Message": "failed"}},
@@ -2600,9 +2636,8 @@ class TestSandboxNetworkAndInitScript:
         base_stub_env = os.environ.copy()
         base_stub_env["PATH"] = f"{base_stub_bin}:{base_stub_env.get('PATH', '')}"
 
-        # 1. Req 3: YAML default storage.provider="s3" when STORAGE_PROVIDER is unset:
-        #    chat-uploads on MinIO + S3_BUCKET_NAME on default AWS S3 MUST be rejected
-        #    by BOTH backup.sh and restore.sh.
+        # 1. Legacy S3_BUCKET_NAME alias in Standalone Core .env MUST be rejected at entry
+        #    by BOTH backup.sh and restore.sh with guidance to switch to STORAGE_BUCKET_NAME.
         w_aws_split = _make_work(
             "work-aws-split",
             f"COMPOSE_PROJECT_NAME=r6-aws-split-{os.getpid()}\n"
@@ -2619,7 +2654,8 @@ class TestSandboxNetworkAndInitScript:
             timeout=15,
         )
         assert res_bak_split.returncode != 0
-        assert "Multiple object storage services" in res_bak_split.stderr
+        assert "STORAGE_BUCKET_NAME" in res_bak_split.stderr
+        assert "S3_BUCKET_NAME" in res_bak_split.stderr
 
         lock_split = Path(f"/tmp/dalton-r6-aws-split-{os.getpid()}.restore.lock")
         try:
@@ -2638,7 +2674,8 @@ class TestSandboxNetworkAndInitScript:
                 timeout=15,
             )
             assert res_res_split.returncode != 0
-            assert "Multiple object storage services" in res_res_split.stderr
+            assert "STORAGE_BUCKET_NAME" in res_res_split.stderr
+            assert "S3_BUCKET_NAME" in res_res_split.stderr
         finally:
             if lock_split.is_dir():
                 lock_split.rmdir()
@@ -6094,3 +6131,683 @@ class TestSandboxNetworkAndInitScript:
         assert "-f deploy/standalone/docker-compose.tls.yml --env-file .env up -d" in sec_41
         assert "-f deploy/standalone/docker-compose.tls.ipv6.yml --env-file .env build" in sec_41
         assert "-f deploy/standalone/docker-compose.tls.ipv6.yml --env-file .env up -d" in sec_41
+
+    def test_batch3_step3_legacy_inline_backup_restore_and_external_main_prefix_preflight(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Batch 3 Step 3:
+        1. Legacy inline-only backup (no `general` in manifest) restores cleanly onto a newer
+           Standalone Core stack with default `dalton-storage` (or external S3 main) enabled,
+           while backups WITH `general` still enforce exact general target parity.
+        2. External S3 main bucket empty-target preflight checks bucket existence + ONLY
+           `STORAGE_KEY_PREFIX` emptiness (Decision A, never `list_buckets()`).
+        3. `restore.sh` routes external main vs built-in aux to separate S3 clients (never
+           mutating external bucket policy/creation, scoping post-import listing to prefix)
+           and runs `python -m src.dalton.storage_refs reconcile --manifest ... --verify-target-buckets`.
+        """
+        import hashlib
+        import io
+        import re as _re
+        import tarfile as _tarfile
+
+        import boto3
+        from botocore.exceptions import ClientError
+
+        from scripts.standalone import consistent_backup as standalone_cb
+        from scripts.standalone import storage_config as standalone_sc
+
+        # 1. compare_backup_with_target: old inline-only backup -> new default stack allowed
+        legacy_inline_manifest = {
+            "primary_bucket": "chat-uploads",
+            "primary_key_prefix": "",
+            "targets": {
+                "chat_upload": {
+                    "endpoint": "http://minio:9000",
+                    "bucket": "chat-uploads",
+                    "key_prefix": "",
+                }
+            },
+        }
+        new_default_target = standalone_sc.resolve_effective_storage(
+            {
+                "MINIO_ROOT_USER": "minio-ak",
+                "MINIO_ROOT_PASSWORD": "minio-sk",
+                "STORAGE_PROVIDER": "s3",
+                "STORAGE_ENDPOINT_URL": "http://minio:9000",
+                "STORAGE_BUCKET_NAME": "dalton-storage",
+                "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+                "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+            },
+            apply_compose_defaults=True,
+        )
+        assert (
+            standalone_sc.compare_backup_with_target(
+                new_default_target, legacy_inline_manifest, None
+            )
+            == []
+        )
+
+        # Backup WITH `general` restoring to STORAGE_PROVIDER=none is still rejected
+        backup_with_general = {
+            "targets": {
+                "chat_upload": {
+                    "endpoint": "http://minio:9000",
+                    "bucket": "chat-uploads",
+                    "key_prefix": "",
+                },
+                "general": {
+                    "endpoint": "http://minio:9000",
+                    "bucket": "dalton-storage",
+                    "key_prefix": "",
+                },
+            }
+        }
+        target_none = standalone_sc.resolve_effective_storage(
+            {
+                "MINIO_ROOT_USER": "minio-ak",
+                "MINIO_ROOT_PASSWORD": "minio-sk",
+                "STORAGE_PROVIDER": "none",
+            },
+            apply_compose_defaults=True,
+        )
+        mismatches_none = standalone_sc.compare_backup_with_target(
+            target_none, backup_with_general, None
+        )
+        assert any("general:" in m for m in mismatches_none)
+
+        # 2. Decision A: external main bucket preflight checks head_bucket + ONLY STORAGE_KEY_PREFIX
+        s3_spec = boto3.session.Session().client(
+            "s3",
+            endpoint_url="https://acct.r2.cloudflarestorage.com",
+            aws_access_key_id="ak",
+            aws_secret_access_key="sk",
+            region_name="auto",
+        )
+        ext_store: dict[str, bytes] = {
+            "other-app/keep.txt": b"unrelated-prefix-data",
+            "prod2/also-unrelated.txt": b"sibling-prefix-not-prod",
+        }
+        ext_client = create_autospec(s3_spec)
+        ext_exists = {"ok": True}
+
+        def _ext_head(*, Bucket: str, **_kw: Any) -> dict[str, Any]:
+            if not ext_exists["ok"] or Bucket != "corp-r2-main":
+                raise ClientError(
+                    {"Error": {"Code": "404", "Message": "Not Found"}},
+                    "HeadBucket",
+                )
+            return {}
+
+        def _ext_list_v2(*, Bucket: str, Prefix: str = "", MaxKeys: int = 1000, **_kw: Any) -> dict[str, Any]:
+            matched = [
+                {"Key": k, "Size": len(v)}
+                for k, v in sorted(ext_store.items())
+                if not Prefix or k.startswith(Prefix)
+            ][:MaxKeys]
+            return {"Contents": matched, "IsTruncated": False}
+
+        ext_client.head_bucket.side_effect = _ext_head
+        ext_client.list_objects_v2.side_effect = _ext_list_v2
+
+        # Prefix "prod" is empty despite other-app/ and prod2/ objects in the same bucket
+        ok_empty, detail = standalone_cb.check_external_main_bucket_empty(
+            ext_client, bucket="corp-r2-main", key_prefix="prod"
+        )
+        assert ok_empty is True and detail == ""
+        ext_client.list_buckets.assert_not_called()
+
+        # Empty prefix (bucket root) sees existing objects -> non-empty
+        ok_root, detail_root = standalone_cb.check_external_main_bucket_empty(
+            ext_client, bucket="corp-r2-main", key_prefix=""
+        )
+        assert ok_root is False and "bucket root" in detail_root
+
+        # Object under prod/ -> non-empty
+        ext_store["prod/blobs/u1/abc"] = b"existing"
+        ok_nonempty, detail_prod = standalone_cb.check_external_main_bucket_empty(
+            ext_client, bucket="corp-r2-main", key_prefix="prod"
+        )
+        assert ok_nonempty is False and "prod/" in detail_prod
+
+        # Missing external bucket -> raises RuntimeError
+        ext_exists["ok"] = False
+        with pytest.raises(RuntimeError, match="does not exist"):
+            standalone_cb.check_external_main_bucket_empty(
+                ext_client, bucket="corp-r2-main", key_prefix="prod"
+            )
+
+        # 3. restore.sh wiring + executing MINIO_RESTORE_PY on hybrid archive (external main + built-in aux)
+        restore_src = (REPO_ROOT / "scripts/standalone/restore.sh").read_text(encoding="utf-8")
+        assert "check_external_main_bucket_empty" in restore_src
+        assert "python -m src.dalton.storage_refs reconcile --manifest" in restore_src
+        assert "--verify-target-buckets" in restore_src
+        assert "--allow-external-main-with-builtin-aux" in restore_src
+        assert restore_src.index("reconcile-restored-inflight-states") < restore_src.index(
+            "python -m src.dalton.storage_refs reconcile"
+        )
+
+        # Execute MINIO_RESTORE_PY directly with autospec S3 clients to prove hybrid routing,
+        # no create_bucket/delete_bucket_policy on external main, and prefix-scoped post-import check.
+        m_restore = _re.search(r"MINIO_RESTORE_PY='\n(.*?)\n'\n", restore_src, flags=_re.DOTALL)
+        assert m_restore is not None
+        restore_py_src = m_restore.group(1)
+
+        builtin_objs: dict[str, dict[str, tuple[bytes, str]]] = {}
+        ext_objs: dict[str, dict[str, tuple[bytes, str]]] = {
+            "corp-r2-main": {"other-app/keep.txt": (b"keep-me", "text/plain")}
+        }
+
+        def _make_restore_s3(backing: dict[str, dict[str, tuple[bytes, str]]]) -> Any:
+            cli = create_autospec(s3_spec)
+
+            def _hb(*, Bucket: str, **_kw: Any) -> dict[str, Any]:
+                if Bucket not in backing:
+                    raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadBucket")
+                return {}
+
+            def _cb(*, Bucket: str, **_kw: Any) -> dict[str, Any]:
+                backing.setdefault(Bucket, {})
+                return {}
+
+            def _dp(*, Bucket: str, **_kw: Any) -> dict[str, Any]:
+                raise ClientError(
+                    {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
+                    "DeleteBucketPolicy",
+                )
+
+            def _po(*, Bucket: str, Key: str, Body: bytes, ContentType: str = "application/octet-stream", **_kw: Any) -> dict[str, Any]:
+                backing.setdefault(Bucket, {})[Key] = (bytes(Body), ContentType)
+                return {}
+
+            def _go(*, Bucket: str, Key: str, **_kw: Any) -> dict[str, Any]:
+                data, ct = backing[Bucket][Key]
+
+                class _Body:
+                    def iter_chunks(self, chunk_size: int = 1024):
+                        yield data
+
+                    def close(self) -> None:
+                        return None
+
+                return {"Body": _Body(), "ContentType": ct}
+
+            def _get_paginator(op_name: str) -> Any:
+                assert op_name == "list_objects_v2"
+
+                class _Pag:
+                    def paginate(self, *, Bucket: str, Prefix: str = "", **_kw: Any):
+                        items = [
+                            {"Key": k, "Size": len(v)}
+                            for k, (v, _ct) in sorted(backing.get(Bucket, {}).items())
+                            if not Prefix or k.startswith(Prefix)
+                        ]
+                        yield {"Contents": items}
+
+                return _Pag()
+
+            cli.head_bucket.side_effect = _hb
+            cli.create_bucket.side_effect = _cb
+            cli.delete_bucket_policy.side_effect = _dp
+            cli.put_object.side_effect = _po
+            cli.get_object.side_effect = _go
+            cli.get_paginator.side_effect = _get_paginator
+            return cli
+
+        builtin_cli = _make_restore_s3(builtin_objs)
+        ext_restore_cli = _make_restore_s3(ext_objs)
+
+        def _hybrid_boto_client(service: str, **kwargs: Any) -> Any:
+            assert service == "s3"
+            if kwargs.get("endpoint_url") == "https://acct.r2.cloudflarestorage.com":
+                assert kwargs["aws_access_key_id"] == "r2-ak"
+                return ext_restore_cli
+            assert kwargs.get("endpoint_url") == "http://minio:9000"
+            assert kwargs["aws_access_key_id"] == "minio-admin"
+            return builtin_cli
+
+        chat_bytes = b"hello-chat-upload"
+        main_bytes = b"hello-main-blob"
+        manifest_obj = {
+            "version": 2,
+            "buckets": ["chat-uploads", "corp-r2-main"],
+            "objects": [
+                {
+                    "bucket": "chat-uploads",
+                    "key": "chat-uploads/ws1/u1/doc.txt",
+                    "size": len(chat_bytes),
+                    "sha256": hashlib.sha256(chat_bytes).hexdigest(),
+                    "archived_sha256": hashlib.sha256(chat_bytes).hexdigest(),
+                    "content_type": "text/plain",
+                },
+                {
+                    "bucket": "corp-r2-main",
+                    "key": "prod/blobs/u1/abc",
+                    "size": len(main_bytes),
+                    "sha256": hashlib.sha256(main_bytes).hexdigest(),
+                    "archived_sha256": hashlib.sha256(main_bytes).hexdigest(),
+                    "content_type": "application/octet-stream",
+                },
+            ],
+        }
+        mf_bytes = json.dumps(manifest_obj).encode("utf-8")
+        tar_buf = io.BytesIO()
+        with _tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            for name, payload in (
+                ("_minio_manifest.json", mf_bytes),
+                ("objects/chat-uploads/chat-uploads/ws1/u1/doc.txt", chat_bytes),
+                ("objects/corp-r2-main/prod/blobs/u1/abc", main_bytes),
+            ):
+                ti = _tarfile.TarInfo(name=name)
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+        stream_payload = f"{len(mf_bytes)}\n".encode("ascii") + mf_bytes + tar_buf.getvalue()
+
+        monkeypatch.setenv("MINIO_ROOT_USER", "minio-admin")
+        monkeypatch.setenv("MINIO_ROOT_PASSWORD", "minio-secret")
+        monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "http://minio:9000")
+        monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME", "chat-uploads")
+        monkeypatch.setenv("STORAGE_PROVIDER", "s3")
+        monkeypatch.setenv("STORAGE_ENDPOINT_URL", "https://acct.r2.cloudflarestorage.com")
+        monkeypatch.setenv("STORAGE_BUCKET_NAME", "corp-r2-main")
+        monkeypatch.setenv("STORAGE_KEY_PREFIX", "prod")
+        monkeypatch.setenv("STORAGE_ACCESS_KEY_ID", "r2-ak")
+        monkeypatch.setenv("STORAGE_SECRET_ACCESS_KEY", "r2-sk")
+        monkeypatch.setattr(
+            boto3,
+            "client",
+            create_autospec(boto3.session.Session().client, side_effect=_hybrid_boto_client),
+        )
+
+        class _FakeStdin:
+            def __init__(self, data: bytes) -> None:
+                self.buffer = io.BytesIO(data)
+
+        monkeypatch.setattr(sys, "stdin", _FakeStdin(stream_payload))
+        exec(compile(restore_py_src, "restore.sh:MINIO_RESTORE_PY", "exec"), {"__name__": "__main__"})
+
+        # Built-in client received chat-uploads; external client received corp-r2-main without policy/create calls
+        assert builtin_objs["chat-uploads"]["chat-uploads/ws1/u1/doc.txt"] == (chat_bytes, "text/plain")
+        assert ext_objs["corp-r2-main"]["prod/blobs/u1/abc"] == (main_bytes, "application/octet-stream")
+        assert ext_objs["corp-r2-main"]["other-app/keep.txt"] == (b"keep-me", "text/plain")
+        ext_restore_cli.create_bucket.assert_not_called()
+        ext_restore_cli.delete_bucket_policy.assert_not_called()
+
+    def test_step3_r3_external_restore_rejects_out_of_prefix_key_before_any_s3_write_and_builtin_chat_fallback(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Round 3 narrow fix items #2 & #4:
+        1. External main restore validates every external manifest key sits under STORAGE_KEY_PREFIX
+           BEFORE the very first S3 write (zero put_object/create_multipart_upload/create_bucket calls),
+           leaving existing unrelated keys (e.g. other-app/keep.txt) completely untouched.
+        2. MISSING_CHECK_PY and storage_refs reconcile one-off container fallback empty built-in
+           chat credentials to MINIO_ROOT_* identically to backend.
+        """
+        import hashlib
+        import io
+        import json
+        import re
+        import subprocess
+        import sys
+        import tarfile as _tarfile
+        from unittest.mock import create_autospec
+
+        import boto3
+
+        restore_src = (REPO_ROOT / "scripts/standalone/restore.sh").read_text(encoding="utf-8")
+        m_restore = re.search(r"MINIO_RESTORE_PY='\n(.*?)\n'\n", restore_src, flags=re.DOTALL)
+        assert m_restore is not None
+        restore_py_src = m_restore.group(1)
+
+        s3_template = boto3.client(
+            "s3",
+            region_name="us-east-1",
+            aws_access_key_id="k",
+            aws_secret_access_key="s",
+        )
+        builtin_cli = create_autospec(s3_template, instance=True)
+        ext_cli = create_autospec(s3_template, instance=True)
+        ext_existing = {"other-app/keep.txt": b"original-untouched"}
+
+        def _fake_boto(service: str, **kwargs: object) -> object:
+            assert service == "s3"
+            if kwargs.get("endpoint_url") == "https://acct.r2.cloudflarestorage.com":
+                return ext_cli
+            return builtin_cli
+
+        chat_bytes = b"chat-payload"
+        evil_bytes = b"overwrite-attempt"
+        manifest_obj = {
+            "version": 2,
+            "buckets": ["chat-uploads", "corp-r2-main"],
+            "objects": [
+                {
+                    "bucket": "chat-uploads",
+                    "key": "chat-uploads/ws1/u1/doc.txt",
+                    "size": len(chat_bytes),
+                    "sha256": hashlib.sha256(chat_bytes).hexdigest(),
+                    "archived_sha256": hashlib.sha256(chat_bytes).hexdigest(),
+                    "content_type": "text/plain",
+                },
+                {
+                    "bucket": "corp-r2-main",
+                    "key": "other-app/keep.txt",
+                    "size": len(evil_bytes),
+                    "sha256": hashlib.sha256(evil_bytes).hexdigest(),
+                    "archived_sha256": hashlib.sha256(evil_bytes).hexdigest(),
+                    "content_type": "text/plain",
+                },
+            ],
+        }
+        mf_bytes = json.dumps(manifest_obj).encode("utf-8")
+        tar_buf = io.BytesIO()
+        with _tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            for name, payload in (
+                ("_minio_manifest.json", mf_bytes),
+                ("objects/chat-uploads/chat-uploads/ws1/u1/doc.txt", chat_bytes),
+                ("objects/corp-r2-main/other-app/keep.txt", evil_bytes),
+            ):
+                ti = _tarfile.TarInfo(name=name)
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+        stream_payload = f"{len(mf_bytes)}\n".encode("ascii") + mf_bytes + tar_buf.getvalue()
+
+        monkeypatch.setenv("MINIO_ROOT_USER", "minio-admin")
+        monkeypatch.setenv("MINIO_ROOT_PASSWORD", "minio-secret")
+        monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "http://minio:9000")
+        monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME", "chat-uploads")
+        monkeypatch.setenv("STORAGE_PROVIDER", "s3")
+        monkeypatch.setenv("STORAGE_ENDPOINT_URL", "https://acct.r2.cloudflarestorage.com")
+        monkeypatch.setenv("STORAGE_BUCKET_NAME", "corp-r2-main")
+        monkeypatch.setenv("STORAGE_KEY_PREFIX", "prod")
+        monkeypatch.setenv("STORAGE_ACCESS_KEY_ID", "r2-ak")
+        monkeypatch.setenv("STORAGE_SECRET_ACCESS_KEY", "r2-sk")
+        monkeypatch.setattr(
+            boto3,
+            "client",
+            create_autospec(boto3.session.Session().client, side_effect=_fake_boto),
+        )
+
+        class _FakeStdin:
+            def __init__(self, data: bytes) -> None:
+                self.buffer = io.BytesIO(data)
+
+        monkeypatch.setattr(sys, "stdin", _FakeStdin(stream_payload))
+        with pytest.raises(SystemExit) as exc_info:
+            exec(compile(restore_py_src, "restore.sh:MINIO_RESTORE_PY", "exec"), {"__name__": "__main__"})
+        assert exc_info.value.code == 1
+        err_text = capsys.readouterr().err
+        assert "outside target prefix 'prod/'" in err_text
+        assert "other-app/keep.txt" in err_text
+        # Zero S3 writes occurred on either client
+        ext_cli.put_object.assert_not_called()
+        ext_cli.create_multipart_upload.assert_not_called()
+        builtin_cli.put_object.assert_not_called()
+        builtin_cli.create_bucket.assert_not_called()
+        builtin_cli.delete_bucket_policy.assert_not_called()
+        assert ext_existing["other-app/keep.txt"] == b"original-untouched"
+
+        # 2. MISSING_CHECK_PY falls back to MINIO_ROOT_* for built-in http://minio:9000 chat-uploads
+        #    instead of falling into STORAGE_BUCKET_NAME=dalton-storage.
+        m_missing = re.search(r"MISSING_CHECK_PY='\n(.*?)\n'\n", restore_src, flags=re.DOTALL)
+        assert m_missing is not None
+        missing_py_src = m_missing.group(1)
+
+        seen_head_calls: list[tuple[str, str]] = []
+        seen_client_creds: list[tuple[str, str, str]] = []
+        check_cli = create_autospec(s3_template, instance=True)
+        check_cli.head_object.side_effect = lambda **kw: seen_head_calls.append(
+            (str(kw["Bucket"]), str(kw["Key"]))
+        )
+
+        def _capture_boto(service: str, **kwargs: object) -> object:
+            assert service == "s3"
+            seen_client_creds.append(
+                (
+                    str(kwargs.get("endpoint_url") or ""),
+                    str(kwargs.get("aws_access_key_id") or ""),
+                    str(kwargs.get("aws_secret_access_key") or ""),
+                )
+            )
+            return check_cli
+
+        monkeypatch.delenv("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID", raising=False)
+        monkeypatch.delenv("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY", raising=False)
+        monkeypatch.delenv("DALTON_ASR_STORAGE_BUCKET_NAME", raising=False)
+        monkeypatch.delenv("DALTON_ASR_STORAGE_ENDPOINT_URL", raising=False)
+        monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "http://minio:9000")
+        monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME", "chat-uploads")
+        monkeypatch.setenv("STORAGE_BUCKET_NAME", "dalton-storage")
+        monkeypatch.setenv("MINIO_ROOT_USER", "minio-admin")
+        monkeypatch.setenv("MINIO_ROOT_PASSWORD", "minio-secret")
+        monkeypatch.setattr(
+            boto3,
+            "client",
+            create_autospec(boto3.session.Session().client, side_effect=_capture_boto),
+        )
+        monkeypatch.setattr(sys, "stdin", io.StringIO("chat_upload\tup-1\tchat-uploads/ws1/up-1/a.pdf\n"))
+        monkeypatch.setattr(sys, "argv", ["missing_check", "0", "[]"])
+        exec(compile(missing_py_src, "restore.sh:MISSING_CHECK_PY", "exec"), {"__name__": "__main__"})
+        assert seen_client_creds == [("http://minio:9000", "minio-admin", "minio-secret")]
+        assert seen_head_calls == [("chat-uploads", "chat-uploads/ws1/up-1/a.pdf")]
+
+        # 3. storage_refs reconcile one-off shell preamble exports built-in chat credentials
+        m_reconcile = re.search(
+            r'compose_cmd "\$\{REFS_RECONCILE_RUN_ARGS\[@\]\}" backend /bin/sh -c \\\n\s+\'(.*?)\' \\',
+            restore_src,
+            flags=re.DOTALL,
+        )
+        assert m_reconcile is not None
+        sh_prefix = m_reconcile.group(1).split("tmp_mf=", 1)[0]
+        sh_probe = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                sh_prefix
+                + 'printf "%s:%s" "${DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID:-}" "${DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY:-}"',
+            ],
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+                "MINIO_ROOT_USER": "minio-admin",
+                "MINIO_ROOT_PASSWORD": "minio-secret",
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert sh_probe.stdout == "minio-admin:minio-secret"
+
+    def test_step3_r4_restore_sh_minio_restore_py_executes_via_real_bash_prefix_guard_and_placeholder(
+        self, tmp_path: Path
+    ) -> None:
+        """Round 4 narrow fix items #1 & #3:
+        Execute the actual ``MINIO_RESTORE_PY`` assignment from ``scripts/standalone/restore.sh``
+        through real ``bash`` (never bypassing Bash quoting by extracting Python source):
+        1. Confirms Bash quoting produces valid Python (no SyntaxError) and rejects out-of-prefix
+           keys (both ``other-app/keep.txt`` under ``prod`` and ``prod/blobs/u1/a`` under ``prod//``)
+           before creating any S3 client or performing any write.
+        2. Confirms a directory placeholder object whose key equals the target prefix itself
+           (e.g. ``prod/``) is treated as inside the prefix and restored + verified cleanly.
+        """
+        import hashlib
+        import io
+        import json
+        import subprocess
+        import sys
+        import tarfile as _tarfile
+
+        restore_sh = REPO_ROOT / "scripts/standalone/restore.sh"
+        lines = restore_sh.read_text(encoding="utf-8").splitlines()
+        start_idx = next(i for i, ln in enumerate(lines) if ln.strip() == "MINIO_RESTORE_PY='")
+        end_idx = next(
+            i for i in range(start_idx + 1, len(lines)) if lines[i] == "'"
+        )
+        bash_assign_block = "\n".join(lines[start_idx : end_idx + 1])
+
+        def _build_stream(objects: list[tuple[str, str, bytes, str]]) -> bytes:
+            manifest_items = []
+            tar_entries: list[tuple[str, bytes]] = []
+            buckets: set[str] = set()
+            for bucket, key, payload, content_type in objects:
+                buckets.add(bucket)
+                sha = hashlib.sha256(payload).hexdigest()
+                manifest_items.append(
+                    {
+                        "bucket": bucket,
+                        "key": key,
+                        "size": len(payload),
+                        "sha256": sha,
+                        "archived_sha256": sha,
+                        "content_type": content_type,
+                    }
+                )
+                tar_entries.append((f"objects/{bucket}/{key}", payload))
+            mf_bytes = json.dumps(
+                {"version": 2, "buckets": sorted(buckets), "objects": manifest_items}
+            ).encode("utf-8")
+            tar_buf = io.BytesIO()
+            with _tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+                ti_mf = _tarfile.TarInfo(name="_minio_manifest.json")
+                ti_mf.size = len(mf_bytes)
+                tf.addfile(ti_mf, io.BytesIO(mf_bytes))
+                for name, payload in tar_entries:
+                    ti = _tarfile.TarInfo(name=name)
+                    ti.size = len(payload)
+                    tf.addfile(ti, io.BytesIO(payload))
+            return f"{len(mf_bytes)}\n".encode("ascii") + mf_bytes + tar_buf.getvalue()
+
+        # Lightweight fake boto3 stub on PYTHONPATH so the real subprocess bash -> python -c
+        # records every S3 client creation and object write to a state file without touching network.
+        stub_dir = tmp_path / "py_stubs"
+        stub_dir.mkdir()
+        (stub_dir / "boto3.py").write_text(
+            "import json, os\n"
+            "from pathlib import Path\n"
+            "\n"
+            "STATE_FILE = Path(os.environ['FAKE_S3_STATE_FILE'])\n"
+            "STATE = {'clients': [], 'objects': {}}\n"
+            "def _flush():\n"
+            "    STATE_FILE.write_text(json.dumps(STATE), encoding='utf-8')\n"
+            "\n"
+            "class _Body:\n"
+            "    def __init__(self, data: bytes): self._data = data\n"
+            "    def iter_chunks(self, chunk_size=1024):\n"
+            "        for i in range(0, len(self._data), chunk_size):\n"
+            "            yield self._data[i:i+chunk_size]\n"
+            "    def close(self): pass\n"
+            "\n"
+            "class _Paginator:\n"
+            "    def __init__(self, store): self._store = store\n"
+            "    def paginate(self, Bucket, Prefix=''):\n"
+            "        items = [\n"
+            "            {'Key': k}\n"
+            "            for k in sorted(self._store.get(Bucket, {}))\n"
+            "            if not Prefix or k.startswith(Prefix)\n"
+            "        ]\n"
+            "        yield {'Contents': items}\n"
+            "\n"
+            "class _Client:\n"
+            "    def __init__(self, endpoint):\n"
+            "        self._endpoint = endpoint\n"
+            "    def head_bucket(self, Bucket): return {}\n"
+            "    def delete_bucket_policy(self, Bucket): return {}\n"
+            "    def put_object(self, Bucket, Key, Body, ContentType='application/octet-stream'):\n"
+            "        STATE['objects'].setdefault(Bucket, {})[Key] = {\n"
+            "            'hex': Body.hex(), 'content_type': ContentType\n"
+            "        }\n"
+            "        _flush()\n"
+            "        return {}\n"
+            "    def get_paginator(self, name):\n"
+            "        assert name == 'list_objects_v2'\n"
+            "        return _Paginator(STATE['objects'])\n"
+            "    def get_object(self, Bucket, Key):\n"
+            "        rec = STATE['objects'][Bucket][Key]\n"
+            "        return {'Body': _Body(bytes.fromhex(rec['hex'])), 'ContentType': rec['content_type']}\n"
+            "\n"
+            "def client(service, **kwargs):\n"
+            "    STATE['clients'].append(str(kwargs.get('endpoint_url') or ''))\n"
+            "    _flush()\n"
+            "    return _Client(str(kwargs.get('endpoint_url') or ''))\n",
+            encoding="utf-8",
+        )
+
+        def _run_via_bash(prefix_val: str, stream_bytes: bytes, state_name: str) -> tuple[subprocess.CompletedProcess[bytes], dict]:
+            state_file = tmp_path / f"{state_name}.json"
+            bash_driver = tmp_path / f"run_{state_name}.sh"
+            bash_driver.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f"{bash_assign_block}\n"
+                f'exec "{sys.executable}" -c "$MINIO_RESTORE_PY"\n',
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "PYTHONPATH": f"{stub_dir}:{REPO_ROOT}",
+                "FAKE_S3_STATE_FILE": str(state_file),
+                "MINIO_ROOT_USER": "minio-admin",
+                "MINIO_ROOT_PASSWORD": "minio-secret",
+                "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+                "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+                "STORAGE_PROVIDER": "s3",
+                "STORAGE_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+                "STORAGE_BUCKET_NAME": "corp-r2-main",
+                "STORAGE_KEY_PREFIX": prefix_val,
+                "STORAGE_ACCESS_KEY_ID": "r2-ak",
+                "STORAGE_SECRET_ACCESS_KEY": "r2-sk",
+            }
+            proc = subprocess.run(
+                ["bash", str(bash_driver)],
+                input=stream_bytes,
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {"clients": [], "objects": {}}
+            return proc, state
+
+        # Case 1a: Out-of-prefix key rejected via real Bash before any S3 client creation or write
+        bad_stream = _build_stream(
+            [
+                ("chat-uploads", "chat-uploads/ws1/u1/doc.txt", b"chat-ok", "text/plain"),
+                ("corp-r2-main", "other-app/keep.txt", b"evil", "text/plain"),
+            ]
+        )
+        proc_bad, state_bad = _run_via_bash("prod", bad_stream, "bad_prod")
+        assert proc_bad.returncode == 1
+        err_bad = proc_bad.stderr.decode("utf-8", errors="replace")
+        assert "SyntaxError" not in err_bad
+        assert "outside target prefix 'prod/'" in err_bad
+        assert "other-app/keep.txt" in err_bad
+        assert state_bad["clients"] == []
+        assert state_bad["objects"] == {}
+
+        # Case 1b: Single-slash key rejected when target prefix is "prod//"
+        bad_dbl_stream = _build_stream(
+            [
+                ("corp-r2-main", "prod/blobs/u1/abc", b"wrong-prefix", "application/octet-stream"),
+            ]
+        )
+        proc_dbl_bad, state_dbl_bad = _run_via_bash("prod//", bad_dbl_stream, "bad_prod_dbl")
+        assert proc_dbl_bad.returncode == 1
+        err_dbl_bad = proc_dbl_bad.stderr.decode("utf-8", errors="replace")
+        assert "SyntaxError" not in err_dbl_bad
+        assert "outside target prefix 'prod//'" in err_dbl_bad
+        assert state_dbl_bad["clients"] == []
+
+        # Case 2: Prefix directory placeholder object ("prod/") accepted as in-prefix & restored cleanly
+        placeholder_stream = _build_stream(
+            [
+                ("chat-uploads", "chat-uploads/ws1/u1/doc.txt", b"chat-ok", "text/plain"),
+                ("corp-r2-main", "prod/", b"", "application/x-directory"),
+                ("corp-r2-main", "prod/blobs/u1/abc", b"blob-data", "application/octet-stream"),
+            ]
+        )
+        proc_ok, state_ok = _run_via_bash("prod", placeholder_stream, "ok_placeholder")
+        assert proc_ok.returncode == 0, (
+            f"placeholder restore failed: rc={proc_ok.returncode}, "
+            f"stderr={proc_ok.stderr.decode('utf-8', errors='replace')}"
+        )
+        assert sorted(state_ok["objects"]["corp-r2-main"].keys()) == ["prod/", "prod/blobs/u1/abc"]
+        assert state_ok["objects"]["corp-r2-main"]["prod/"]["hex"] == ""
+        assert bytes.fromhex(state_ok["objects"]["corp-r2-main"]["prod/blobs/u1/abc"]["hex"]) == b"blob-data"

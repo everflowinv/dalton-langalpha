@@ -32,6 +32,31 @@ standalone_sanitize_project_name() {
   printf '%s' "${cleaned:-dalton-core}"
 }
 
+standalone_normalize_storage_endpoint() {
+  local raw="$1"
+  printf '%s' "$raw" \
+    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's:/*$::' \
+    | tr '[:upper:]' '[:lower:]'
+}
+
+standalone_validate_asr_storage_endpoint() {
+  local raw_asr_ep="${1:-}"
+  if [[ -z "$raw_asr_ep" ]]; then
+    return 0
+  fi
+  local norm_asr_ep
+  norm_asr_ep="$(standalone_normalize_storage_endpoint "$raw_asr_ep")"
+  if [[ "$norm_asr_ep" != "http://minio:9000" ]]; then
+    if declare -F err >/dev/null 2>&1; then
+      err "核心安装辅桶仅支持内置 MinIO（http://minio:9000），当前 DALTON_ASR_STORAGE_ENDPOINT_URL='${raw_asr_ep}'；请改回 http://minio:9000。"
+    else
+      echo "ERROR: 核心安装辅桶仅支持内置 MinIO（http://minio:9000），当前 DALTON_ASR_STORAGE_ENDPOINT_URL='${raw_asr_ep}'；请改回 http://minio:9000。" >&2
+    fi
+    return 2
+  fi
+  return 0
+}
+
 standalone_read_env_file_var() {
   local env_path="$1" key="$2" default_val="${3:-}"
   if [[ ! -f "$env_path" ]]; then
