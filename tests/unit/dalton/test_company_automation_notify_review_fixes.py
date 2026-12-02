@@ -1468,8 +1468,8 @@ async def test_price_move_verdict_without_summary_still_delivers_all_channels(
     sent_targets = [t for batch, _, _ in dispatched for t in batch]
     assert set(sent_targets) == {feishu_tgt, discord_tgt, weixin_tgt}
     for _, text, card in dispatched:
-        assert "结论：论点加强" in text
+        assert "结论：原看法增强" in text
         assert card is not None
-        assert "结论：论点加强" in card["header"]["subtitle"]["content"]
+        assert "结论：原看法增强" in card["header"]["subtitle"]["content"]
     for call in mark_fn.await_args_list:
         assert call.kwargs.get("reason") != "empty_content"

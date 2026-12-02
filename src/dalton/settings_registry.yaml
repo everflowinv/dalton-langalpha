@@ -1306,6 +1306,29 @@ settings:
       - platform
       - address
 
+  - key: automations.company_notify
+    stored_in: dalton_company_automations / dalton_data_task_defs（notify_enabled / notify_routes；legacy 脚本存首位管理员偏好）
+    web_entry: 自动化 → 任务详情 → 消息推送（公司任务，管理员可改）
+    cos: excluded:公司任务推送目标由管理员在自动化详情页管理
+    profiles: [everflow]
+    capability: channel_gateway
+    routes:
+      - PATCH /api/v1/dalton/company-automations/{automation_id}/notify
+    route_fields:
+      - notify_enabled
+      - notify_routes
+      - expected_config_version
+
+  - key: channels.internal.attachment_upload
+    stored_in: 工作区文件（渠道网关转存的入站附件）
+    web_entry: 无（渠道网关内部接口）
+    cos: excluded:渠道网关内部上传接口，不是用户设置
+    profiles: [everflow]
+    capability: channel_gateway
+    routes:
+      - PUT /api/v1/dalton/channels/internal/attachments/upload
+    route_fields: []
+
   - key: channels.weixin.admin_config
     stored_in: dalton_channel_weixin_config（enabled / allow_external）
     web_entry: 设置 → 团队管理 → 团队渠道与运维 → 团队微信渠道管理
