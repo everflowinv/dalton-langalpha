@@ -1585,6 +1585,8 @@ def test_deployment_configs_ffmpeg_entrypoint_networks_launchd_and_minio_init(
     minio_init = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(minio_init)
 
+    from botocore.exceptions import ClientError
+
     s3_spec = boto3.client(
         "s3",
         endpoint_url="http://minio:9000",
@@ -1593,6 +1595,41 @@ def test_deployment_configs_ffmpeg_entrypoint_networks_launchd_and_minio_init(
         region_name="us-east-1",
     )
     fake_s3 = create_autospec(s3_spec)
+    ver_state: dict[str, str] = {}
+    lc_state: dict[str, list[dict[str, Any]]] = {}
+    fake_s3.get_bucket_policy.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
+        "GetBucketPolicy",
+    )
+    fake_s3.delete_bucket_policy.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchBucketPolicy", "Message": "none"}},
+        "DeleteBucketPolicy",
+    )
+    fake_s3.get_bucket_versioning.side_effect = (
+        lambda *, Bucket, **_kw: {"Status": ver_state[Bucket]} if Bucket in ver_state else {}
+    )
+    fake_s3.put_bucket_versioning.side_effect = (
+        lambda *, Bucket, VersioningConfiguration, **_kw: ver_state.__setitem__(
+            Bucket, VersioningConfiguration["Status"]
+        )
+        or {}
+    )
+    fake_s3.get_bucket_lifecycle_configuration.side_effect = (
+        lambda *, Bucket, **_kw: {"Rules": list(lc_state[Bucket])}
+        if Bucket in lc_state
+        else (_ for _ in ()).throw(
+            ClientError(
+                {"Error": {"Code": "NoSuchLifecycleConfiguration", "Message": "none"}},
+                "GetBucketLifecycleConfiguration",
+            )
+        )
+    )
+    fake_s3.put_bucket_lifecycle_configuration.side_effect = (
+        lambda *, Bucket, LifecycleConfiguration, **_kw: lc_state.__setitem__(
+            Bucket, list(LifecycleConfiguration.get("Rules", []))
+        )
+        or {}
+    )
     boto3_client_mock = create_autospec(boto3.session.Session().client, return_value=fake_s3)
     monkeypatch.setattr(minio_init.boto3, "client", boto3_client_mock)
     monkeypatch.setenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "http://minio:9000")

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import sys
@@ -100,6 +101,7 @@ class CapabilityId(StrEnum):
     SALES_NOTES = "sales_notes"  # 销售笔记检索与入库（独立研究连接器）
     TMTB = "tmtb"  # TMT 总结库（独立研究连接器）
     FUNDA_AI = "funda_ai"  # FUNDA AI 研究库（独立研究连接器）
+    BBG = "bbg"  # 彭博终端导出只读数据序列（独立研究连接器）
     ESTIMATES = "estimates"  # 卖方一致预期与隐含估值快照（独立研究连接器）
     CN_HK = "cn_hk"  # 港 A 股公告、问答与备用行情（独立研究连接器）
     COMMUNITY_SOURCES = "community_sources"  # 社区来源：雪球、员工评论、last30days、X 时间线
@@ -196,6 +198,14 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         everflow_default=True,
         core_default=False,
         yaml_keys=("capabilities.funda_ai",),
+    ),
+    CapabilitySpec(
+        id=CapabilityId.BBG,
+        description="彭博终端导出只读数据序列（独立研究连接器）",
+        depends_on=(),
+        everflow_default=True,
+        core_default=False,
+        yaml_keys=("capabilities.bbg",),
     ),
     CapabilitySpec(
         id=CapabilityId.ESTIMATES,
@@ -441,6 +451,7 @@ def effective_capabilities(
     dalton_enabled: bool | None = None,
     transcription_storage_configured: bool | None = None,
     host_platform: str | None = None,
+    research_host_configured: bool | None = None,
 ) -> frozenset[CapabilityId]:
     """Compute the active capability set as a pure function (no module-level mutable cache).
 
@@ -564,6 +575,15 @@ def effective_capabilities(
         )
         if not storage_ok:
             raw_state[CapabilityId.TRANSCRIPTION] = False
+
+    if raw_state[CapabilityId.BBG]:
+        research_host_ok = (
+            is_batch3_connectors_enabled(profile=active_profile, environ=env)
+            if research_host_configured is None
+            else bool(research_host_configured)
+        )
+        if not research_host_ok:
+            raw_state[CapabilityId.BBG] = False
 
     return frozenset(cap for cap, enabled in raw_state.items() if enabled)
 
@@ -745,6 +765,47 @@ def get_connector_providers_summary() -> dict[str, dict[str, Any]]:
     }
 
 
+def _serialize_extra_plugin_specs_for_fingerprint(specs: Iterable[Any]) -> str:
+    """Return deterministic compact JSON for enabled extra plugin declarations."""
+    entries: list[dict[str, Any]] = []
+    for spec in sorted(specs, key=lambda s: (str(s.plugin_name), str(s.dir_name))):
+        rc = spec.research_connector
+        dm = spec.data_map
+        entries.append(
+            {
+                "plugin_name": spec.plugin_name,
+                "connector_tier": spec.connector_tier,
+                "trusted_provenance_servers": sorted(spec.trusted_provenance_servers),
+                "mcp_servers": sorted(spec.mcp_servers),
+                "research_connector": (
+                    {
+                        "route_id": rc.route_id,
+                        "server_name": rc.server_name,
+                        "role": rc.role,
+                        "prefixes": list(rc.prefixes),
+                        "probe_operation": rc.probe_operation,
+                        "image_source": rc.image_source,
+                    }
+                    if rc is not None
+                    else None
+                ),
+                "data_map": (
+                    {
+                        "id": dm.id,
+                        "category": dm.category,
+                        "title": dm.title,
+                        "rules": dm.rules,
+                        "description": dm.description,
+                        "include_in_all": dm.include_in_all,
+                    }
+                    if dm is not None
+                    else None
+                ),
+            }
+        )
+    return json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 def capabilities_fingerprint(
     capabilities: frozenset[CapabilityId] | None = None,
 ) -> str:
@@ -757,6 +818,10 @@ def capabilities_fingerprint(
         for name, info in sorted(providers.items())
     )
     canonical = f"{canonical_caps}|connectors={canonical_providers}"
+    enabled_extra = enabled_extra_plugin_dalton_specs()
+    if enabled_extra:
+        canonical_extra = _serialize_extra_plugin_specs_for_fingerprint(enabled_extra)
+        canonical = f"{canonical}|extra_plugins={canonical_extra}"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
@@ -1052,6 +1117,7 @@ EXTRA_ONLY_BUNDLED_PLUGINS: frozenset[str] = frozenset(
         "dalton-sales-notes",
         "dalton-tmtb",
         "dalton-funda-ai",
+        "dalton-bbg",
         "dalton-alphaengine",
         "dalton-office",
         "dalton-estimates",
@@ -1079,7 +1145,9 @@ def has_any_research_connector_capability(
 ) -> bool:
     """Return True iff at least one internal research source capability is enabled."""
     active = effective_capabilities() if capabilities is None else capabilities
-    return any(cap in active for cap in INTERNAL_RESEARCH_CAPABILITIES)
+    if any(cap in active for cap in INTERNAL_RESEARCH_CAPABILITIES):
+        return True
+    return bool(extra_research_connector_specs())
 
 
 MCP_SERVER_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyType(
@@ -1093,6 +1161,7 @@ MCP_SERVER_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyTyp
         "dalton_sales_notes": CapabilityId.SALES_NOTES,
         "dalton_tmtb": CapabilityId.TMTB,
         "dalton_funda_ai": CapabilityId.FUNDA_AI,
+        "dalton_bbg": CapabilityId.BBG,
         "dalton_alphaengine": CapabilityId.ALPHAENGINE,
         "dalton_office": CapabilityId.FUND_AUTOMATIONS,
         "dalton_estimates": CapabilityId.ESTIMATES,
@@ -1131,6 +1200,7 @@ BUNDLED_PLUGIN_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProx
         "dalton-sales-notes": CapabilityId.SALES_NOTES,
         "dalton-tmtb": CapabilityId.TMTB,
         "dalton-funda-ai": CapabilityId.FUNDA_AI,
+        "dalton-bbg": CapabilityId.BBG,
         "dalton-alphaengine": CapabilityId.ALPHAENGINE,
         "dalton-office": CapabilityId.FUND_AUTOMATIONS,
         "dalton-estimates": CapabilityId.ESTIMATES,
@@ -1161,6 +1231,7 @@ BATCH3_CONNECTOR_MCP_SERVERS: frozenset[str] = frozenset(
         "dalton_sales_notes",
         "dalton_tmtb",
         "dalton_funda_ai",
+        "dalton_bbg",
     }
 )
 
@@ -1173,6 +1244,7 @@ BATCH3_CONNECTOR_BUNDLED_PLUGINS: frozenset[str] = frozenset(
         "dalton-sales-notes",
         "dalton-tmtb",
         "dalton-funda-ai",
+        "dalton-bbg",
     }
 )
 
@@ -1262,6 +1334,20 @@ BATCH4_HOST_FORWARD_ROUTES: frozenset[str] = frozenset(
 )
 
 BATCH4_STDIO_PUBLIC_ROUTES: frozenset[str] = frozenset({"sec", "fred", "treasury"})
+
+# Built-in Core / Batch 3b host-side connector route IDs (`/mcp/<route_id>`) that
+# extra plugin manifests must never override or disable.
+BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES: frozenset[str] = frozenset(
+    {
+        "company-wiki",
+        "guidepoint",
+        "sales-notes",
+        "tmtb",
+        "funda-ai",
+        "federated",
+        "bbg",
+    }
+)
 
 # Batch 4 host-side connector route IDs (`/mcp/<route_id>`) and internal routes
 # (`/internal/<subpath>`) that MUST NOT be registered or served during `b3b_steady`
@@ -1606,6 +1692,264 @@ def resolve_bridge_mcp_mode(
     return "conflict"
 
 
+_EXTRA_PLUGIN_REGISTRATION_CONFLICTS: dict[Path, tuple[str, ...]] = {}
+
+
+def _canonical_extra_plugin_dir(plugin_dir: Path | str) -> Path:
+    path = Path(plugin_dir).expanduser()
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def mark_extra_plugin_registration_conflict(
+    plugin_dir: Path | str,
+    conflicts: Iterable[str] = (),
+) -> None:
+    """Record an extra plugin rejected during research-host connector registration."""
+    _EXTRA_PLUGIN_REGISTRATION_CONFLICTS[_canonical_extra_plugin_dir(plugin_dir)] = tuple(
+        str(item) for item in conflicts if str(item)
+    )
+
+
+def clear_extra_plugin_registration_conflicts(
+    plugin_dirs: Iterable[Path | str] | None = None,
+) -> None:
+    """Clear recorded research-host registration conflicts for ``plugin_dirs`` (or all if ``None``)."""
+    if plugin_dirs is None:
+        _EXTRA_PLUGIN_REGISTRATION_CONFLICTS.clear()
+        return
+    for plugin_dir in plugin_dirs:
+        _EXTRA_PLUGIN_REGISTRATION_CONFLICTS.pop(_canonical_extra_plugin_dir(plugin_dir), None)
+
+
+def is_extra_plugin_registration_conflicted(spec: Any) -> bool:
+    """Return True if ``spec`` was rejected during research-host connector registration."""
+    plugin_dir = getattr(spec, "plugin_dir", None)
+    if plugin_dir is None:
+        return False
+    return _canonical_extra_plugin_dir(plugin_dir) in _EXTRA_PLUGIN_REGISTRATION_CONFLICTS
+
+
+def is_extra_plugin_enabled(
+    spec: Any,
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Evaluate whether an extra plugin declaring ``extensions['ai.dalton']`` is enabled.
+
+    - Core profile always defaults disabled; deployers must explicitly set ``enabled_env``.
+    - Everflow profile follows ``everflow_default`` unless overridden by ``enabled_env``.
+    - Plugins declaring ``research_connector`` must provide a ``connector.py`` entry point
+      and must not collide with built-in research-host routes.
+    """
+    env = os.environ if environ is None else environ
+    if "DALTON_ENABLED" in env:
+        dalton_on = str(env["DALTON_ENABLED"]).strip().lower() in ("1", "true", "yes")
+    else:
+        try:
+            from src.dalton.settings import is_dalton_enabled
+
+            dalton_on = is_dalton_enabled()
+        except ImportError:
+            dalton_on = True
+    if not dalton_on:
+        return False
+
+    if getattr(spec, "server_name_conflict", False):
+        return False
+
+    if is_extra_plugin_registration_conflicted(spec):
+        return False
+
+    rc = getattr(spec, "research_connector", None)
+    if rc is not None:
+        if rc.route_id in BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES or rc.route_id in BATCH4_HOST_CONNECTOR_ROUTES:
+            return False
+        if rc.entrypoint is None or not rc.entrypoint.is_file():
+            return False
+        if rc.server_name:
+            from src.dalton.plugin_loader import (
+                agent_config_mcp_server_names,
+                builtin_bundled_mcp_server_names,
+            )
+
+            if (
+                rc.server_name in MCP_SERVER_CAPABILITY_MAP
+                or rc.server_name in builtin_bundled_mcp_server_names()
+                or rc.server_name in agent_config_mcp_server_names(environ)
+            ):
+                return False
+
+    if spec.connector_tier == "research_host":
+        cutover_state = resolve_connector_cutover_state(profile=profile, environ=environ)
+        if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+            return False
+        if not is_batch3_connectors_enabled(profile=profile, environ=environ):
+            return False
+
+    if spec.enabled_env:
+        raw_override = env.get(spec.enabled_env)
+        if raw_override is not None and raw_override.strip():
+            cleaned = raw_override.strip().lower()
+            if cleaned in _TRUTHY_VALUES:
+                return True
+            if cleaned in _FALSY_VALUES:
+                return False
+            logger.warning(
+                "Unrecognized boolean value for %s; treating plugin %r as disabled (fail-closed).",
+                spec.enabled_env,
+                spec.plugin_name,
+            )
+            return False
+
+    active_profile = (
+        resolve_profile(
+            app_env=env.get("APP_ENV", "") if environ is not None else None,
+            dalton_profile=env.get("DALTON_PROFILE", "") if environ is not None else None,
+        )
+        if profile is None
+        else profile
+    )
+    if active_profile is DeploymentProfile.CORE:
+        return False
+    return bool(spec.everflow_default)
+
+
+def enabled_extra_plugin_dalton_specs(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[Any, ...]:
+    """Return all currently enabled extra plugins declaring ``extensions['ai.dalton']``."""
+    from src.dalton.plugin_loader import load_extra_plugin_dalton_specs
+
+    specs = load_extra_plugin_dalton_specs(environ)
+    if not specs:
+        return ()
+    return tuple(
+        spec
+        for spec in specs
+        if is_extra_plugin_enabled(spec, profile=profile, environ=environ)
+    )
+
+
+def extra_trusted_provenance_servers(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Return trusted provenance MCP server names owned by enabled extra plugins."""
+    from src.dalton.plugin_loader import (
+        agent_config_mcp_server_names,
+        builtin_bundled_mcp_server_names,
+    )
+
+    claimed: set[str] = (
+        set(MCP_SERVER_CAPABILITY_MAP.keys())
+        | set(builtin_bundled_mcp_server_names())
+        | set(agent_config_mcp_server_names(environ))
+    )
+    servers: set[str] = set()
+    for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ):
+        owned: set[str] = set(spec.mcp_servers)
+        for srv in spec.trusted_provenance_servers:
+            if srv not in owned:
+                logger.warning(
+                    "Extra plugin %r declared trusted_provenance_servers entry %r not owned by the plugin; ignoring.",
+                    spec.plugin_name,
+                    srv,
+                )
+                continue
+            if srv in claimed:
+                logger.warning(
+                    "Extra plugin %r declared trusted_provenance_servers entry %r already claimed by a built-in, agent_config, or earlier plugin; ignoring.",
+                    spec.plugin_name,
+                    srv,
+                )
+                continue
+            servers.add(srv)
+        claimed.update(owned)
+    return frozenset(servers)
+
+
+def extra_internal_library_servers(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return MCP server names for enabled extra plugins with ``research_connector.role == 'internal_library'``."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ):
+        rc = spec.research_connector
+        if rc is not None and rc.role == "internal_library" and rc.server_name:
+            if rc.server_name not in seen:
+                seen.add(rc.server_name)
+                out.append(rc.server_name)
+    return tuple(out)
+
+
+def extra_research_connector_specs(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[Any, ...]:
+    """Return enabled extra plugin specs that declare a ``research_connector`` block."""
+    return tuple(
+        spec
+        for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ)
+        if spec.research_connector is not None
+    )
+
+
+def extra_all_research_connector_specs(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[Any, ...]:
+    """Return enabled extra research-connector specs that opt into ``all`` / default fanout."""
+    return tuple(
+        spec
+        for spec in extra_research_connector_specs(profile=profile, environ=environ)
+        if spec.data_map is not None and spec.data_map.include_in_all
+    )
+
+
+def extra_data_map_specs(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[Any, ...]:
+    """Return enabled extra plugin specs that declare a ``data_map`` block."""
+    reserved = (
+        BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES
+        | BATCH4_HOST_CONNECTOR_ROUTES
+        | frozenset(BRIDGE_ROUTE_CAPABILITY_MAP.keys())
+    )
+    return tuple(
+        spec
+        for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ)
+        if spec.data_map is not None and spec.data_map.id not in reserved
+    )
+
+
+def extra_image_source_ids(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Return image source IDs declared by enabled extra plugins with ``image_source: true``."""
+    ids: set[str] = set()
+    for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ):
+        rc = spec.research_connector
+        if rc is not None and rc.image_source and rc.route_id:
+            ids.add(rc.route_id)
+    return frozenset(ids)
+
+
 def is_research_host_connector_enabled_by_cutover(
     connector_id: str | None,
     *,
@@ -1618,7 +1962,10 @@ def is_research_host_connector_enabled_by_cutover(
     - ``cutover_mode_conflict``: fail-closed (False for ALL old and new connectors).
     - Batch 4 connectors (``BATCH4_HOST_CONNECTOR_ROUTES``): enabled ONLY in
       ``b4_forwarding`` / ``b4_discord_only`` (never in ``b3b_steady`` or ``core_split_public``).
-    - Batch 3b / Core connectors: enabled in all valid non-conflict states.
+    - Built-in Batch 3b / Core connectors (``BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES``):
+      enabled in all valid non-conflict states and never overridden by extra plugins.
+    - Extra plugins: normalized lowercase lookup; fail-closed when no matching enabled
+      ``research_host`` plugin declaration exists.
     """
     cleaned = str(connector_id or "").strip().lower()
     if not cleaned:
@@ -1631,7 +1978,19 @@ def is_research_host_connector_enabled_by_cutover(
             ConnectorCutoverState.B4_FORWARDING,
             ConnectorCutoverState.B4_DISCORD_ONLY,
         )
-    return True
+    if cleaned in BUILTIN_RESEARCH_HOST_CONNECTOR_ROUTES:
+        return True
+    from src.dalton.plugin_loader import find_extra_plugin_by_route_id
+
+    extra_spec = find_extra_plugin_by_route_id(cleaned, environ=environ)
+    if (
+        extra_spec is not None
+        and extra_spec.connector_tier == "research_host"
+        and extra_spec.research_connector is not None
+        and extra_spec.research_connector.route_id == cleaned
+    ):
+        return is_extra_plugin_enabled(extra_spec, profile=profile, environ=environ)
+    return False
 
 
 def is_research_host_internal_route_enabled_by_cutover(
@@ -1681,8 +2040,6 @@ def is_batch3_connectors_enabled(
       True once ``DALTON_RESEARCH_HOST_URL`` (or ``DALTON_RESEARCH_HOST_BASE_URL``)
       is explicitly set in ``.env`` by ``switch_research_host.sh --switch``.
     """
-    from src.dalton.settings import has_explicit_research_host_url
-
     env = os.environ if environ is None else environ
     active_profile = (
         resolve_profile(
@@ -1694,7 +2051,14 @@ def is_batch3_connectors_enabled(
     )
     if active_profile is DeploymentProfile.CORE:
         return True
-    return has_explicit_research_host_url(env)
+    try:
+        from src.dalton.settings import has_explicit_research_host_url
+
+        return has_explicit_research_host_url(env)
+    except ImportError:
+        return bool(
+            str(env.get("DALTON_RESEARCH_HOST_URL") or env.get("DALTON_RESEARCH_HOST_BASE_URL") or "").strip()
+        )
 
 
 def is_mcp_server_enabled_by_capability(
@@ -1741,6 +2105,13 @@ def is_mcp_server_enabled_by_capability(
             ConnectorCutoverState.B4_DISCORD_ONLY,
         ):
             return False
+    if cleaned not in MCP_SERVER_CAPABILITY_MAP:
+        from src.dalton.plugin_loader import find_extra_plugin_by_mcp_server
+
+        extra_spec = find_extra_plugin_by_mcp_server(cleaned, environ=environ)
+        if extra_spec is not None:
+            return is_extra_plugin_enabled(extra_spec, profile=profile, environ=environ)
+        return True
     req = MCP_SERVER_CAPABILITY_MAP.get(cleaned)
     if req is None:
         return True
@@ -1749,7 +2120,11 @@ def is_mcp_server_enabled_by_capability(
         if capabilities is None
         else capabilities
     )
-    return is_capability_requirement_satisfied(req, active)
+    if is_capability_requirement_satisfied(req, active):
+        return True
+    if cleaned == "dalton_research_all":
+        return bool(extra_research_connector_specs(profile=profile, environ=environ))
+    return False
 
 
 def is_upstream_research_skills_enabled(
@@ -1827,6 +2202,16 @@ def is_bundled_plugin_enabled_by_capability(
             ConnectorCutoverState.B4_DISCORD_ONLY,
         ):
             return False
+    in_map = cleaned in BUNDLED_PLUGIN_CAPABILITY_MAP or (
+        "_" in cleaned and normalized in BUNDLED_PLUGIN_CAPABILITY_MAP
+    )
+    if not in_map:
+        from src.dalton.plugin_loader import find_extra_plugin_by_bundle_name
+
+        extra_spec = find_extra_plugin_by_bundle_name(cleaned, environ=environ)
+        if extra_spec is not None:
+            return is_extra_plugin_enabled(extra_spec, profile=profile, environ=environ)
+        return True
     req = BUNDLED_PLUGIN_CAPABILITY_MAP.get(cleaned)
     if req is None and "_" in cleaned:
         req = BUNDLED_PLUGIN_CAPABILITY_MAP.get(normalized)
@@ -1843,7 +2228,11 @@ def is_bundled_plugin_enabled_by_capability(
         if capabilities is None
         else capabilities
     )
-    return is_capability_requirement_satisfied(req, active)
+    if is_capability_requirement_satisfied(req, active):
+        return True
+    if normalized == "dalton-research-all":
+        return bool(extra_research_connector_specs(profile=profile, environ=environ))
+    return False
 
 
 def filter_mcp_servers_by_capability(
@@ -1969,18 +2358,43 @@ BRIDGE_ROUTE_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyT
     }
 )
 
+# Routes that exist ONLY on `dalton-research-host` (never served by the legacy
+# `researchdata` bridge); inactive whenever research-host connectors are disabled.
+RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyType(
+    {
+        "bbg": CapabilityId.BBG,
+    }
+)
+
 
 def is_research_source_enabled(
     source_id: str,
     *,
     capabilities: frozenset[CapabilityId] | None = None,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> bool:
     """Return True iff the given research connector/source capability is enabled (independent of legacy bridge)."""
-    active = effective_capabilities() if capabilities is None else capabilities
-    cleaned = str(source_id or "").strip()
+    active = effective_capabilities(profile=profile, environ=environ) if capabilities is None else capabilities
+    cleaned = str(source_id or "").strip().lower()
+    if cleaned in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
+        if not is_batch3_connectors_enabled():
+            return False
+        return is_capability_requirement_satisfied(
+            RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP[cleaned], active
+        )
     if cleaned not in BRIDGE_ROUTE_CAPABILITY_MAP:
+        from src.dalton.plugin_loader import find_extra_plugin_by_route_id
+
+        extra_spec = find_extra_plugin_by_route_id(cleaned, environ=environ)
+        if extra_spec is not None:
+            return is_extra_plugin_enabled(extra_spec, profile=profile, environ=environ)
         return False
-    return is_capability_requirement_satisfied(BRIDGE_ROUTE_CAPABILITY_MAP[cleaned], active)
+    if is_capability_requirement_satisfied(BRIDGE_ROUTE_CAPABILITY_MAP[cleaned], active):
+        return True
+    if cleaned == "all":
+        return bool(extra_all_research_connector_specs(profile=profile, environ=environ))
+    return False
 
 
 def is_bridge_route_enabled(
@@ -1989,12 +2403,21 @@ def is_bridge_route_enabled(
     capabilities: frozenset[CapabilityId] | None = None,
 ) -> bool:
     """Return True iff ``researchdata_bridge`` and the route's own capability are enabled."""
+    cleaned = str(route_id or "").strip().lower()
+    if cleaned in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
+        return False
     active = effective_capabilities() if capabilities is None else capabilities
     if CapabilityId.RESEARCHDATA_BRIDGE not in active:
         return False
-    req = BRIDGE_ROUTE_CAPABILITY_MAP.get(str(route_id or "").strip())
+    req = BRIDGE_ROUTE_CAPABILITY_MAP.get(cleaned)
     if req is not None:
         return is_capability_requirement_satisfied(req, active)
+    if cleaned not in BRIDGE_ROUTE_CAPABILITY_MAP:
+        from src.dalton.plugin_loader import find_extra_plugin_by_route_id
+
+        extra_spec = find_extra_plugin_by_route_id(cleaned)
+        if extra_spec is not None:
+            return is_extra_plugin_enabled(extra_spec)
     return True
 
 

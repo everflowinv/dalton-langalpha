@@ -23,7 +23,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
@@ -33,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.dalton.pg_config import PgConfigConflictError, resolve_pg_config, resolve_pg_dsn
+from src.dalton.storage_bucket_rules import normalize_storage_key_prefix
 
 if TYPE_CHECKING:
     from src.dalton.consistent_backup import BucketArchiveSpec, PgDumpProcess
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 RESTORE_MARKER_KEY = ".dalton-restore.json"
 RESTORE_TAG_KEY = "dalton-restore"
 CTL_PREFIX = "@@DALTON_CTL@@ "
+BUILTIN_MINIO_ENDPOINT = "http://minio:9000"
 
 
 def _norm_ep(url: str) -> str:
@@ -153,6 +155,128 @@ async def open_standalone_session_connection(dsn: str) -> Any:
     return conn
 
 
+def resolve_builtin_minio_credentials(
+    env: Mapping[str, str] | None = None,
+    *,
+    allow_storage_fallback: bool = True,
+) -> tuple[str, str]:
+    """Return the highest-priority complete ``(access_key, secret_key)`` pair for built-in MinIO.
+
+    Prefers the complete ``MINIO_ROOT_USER`` / ``MINIO_ROOT_PASSWORD`` admin pair so
+    bucket inspection and restore work even when dedicated chat credentials are scoped
+    solely to ``chat-uploads``. Never falls back to external main storage credentials
+    when ``allow_storage_fallback=False``.
+    """
+    em = os.environ if env is None else env
+    candidates = [
+        ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"),
+        (
+            "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID",
+            "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY",
+        ),
+        ("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY"),
+    ]
+    if allow_storage_fallback:
+        candidates.append(("STORAGE_ACCESS_KEY_ID", "STORAGE_SECRET_ACCESS_KEY"))
+    for ak_key, sk_key in candidates:
+        ak = (em.get(ak_key) or "").strip()
+        sk = (em.get(sk_key) or "").strip()
+        if ak and sk:
+            return ak, sk
+    return "", ""
+
+
+def resolve_external_main_storage_config(
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Return external S3 main-bucket connection settings when main storage is off built-in MinIO."""
+    em = os.environ if env is None else env
+    provider = (em.get("STORAGE_PROVIDER") or "").strip().lower()
+    if provider == "none":
+        return None
+    bucket = (em.get("STORAGE_BUCKET_NAME") or "").strip()
+    if not bucket:
+        return None
+    raw_ep = (em.get("STORAGE_ENDPOINT_URL") or "").strip()
+    endpoint = _norm_ep(raw_ep or BUILTIN_MINIO_ENDPOINT)
+    if endpoint == BUILTIN_MINIO_ENDPOINT:
+        return None
+    region = (em.get("STORAGE_REGION") or "us-east-1").strip() or "us-east-1"
+    default_style = "path" if raw_ep else "virtual"
+    style = (em.get("STORAGE_ADDRESSING_STYLE") or default_style).strip().lower() or default_style
+    return {
+        "endpoint": endpoint if raw_ep else "",
+        "bucket": bucket,
+        "key_prefix": normalize_storage_key_prefix(em.get("STORAGE_KEY_PREFIX")),
+        "access_key": (em.get("STORAGE_ACCESS_KEY_ID") or "").strip(),
+        "secret_key": (em.get("STORAGE_SECRET_ACCESS_KEY") or "").strip(),
+        "region": region,
+        "addressing_style": style,
+    }
+
+
+def check_external_main_bucket_empty(
+    s3_client: Any,
+    *,
+    bucket: str,
+    key_prefix: str = "",
+) -> tuple[bool, str]:
+    """Verify an external S3 main bucket exists and has no objects under ``key_prefix`` (Decision A).
+
+    Never calls ``list_buckets()`` so unrelated buckets in the customer's cloud account
+    do not block restore. Returns ``(True, "")`` when empty, ``(False, detail)`` when
+    one or more objects already exist under ``key_prefix``, and raises ``RuntimeError``
+    if the bucket is missing or inaccessible.
+    """
+    from botocore.exceptions import ClientError
+
+    clean_bucket = bucket.strip()
+    norm_prefix = normalize_storage_key_prefix(key_prefix)
+    try:
+        s3_client.head_bucket(Bucket=clean_bucket)
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) or 0)
+        if code in ("404", "NoSuchBucket", "NotFound") or status == 404:
+            raise RuntimeError(
+                f"External main bucket {clean_bucket!r} does not exist; create the bucket on "
+                "your external S3 service before restoring."
+            ) from exc
+        raise RuntimeError(
+            f"Failed checking external main bucket {clean_bucket!r} "
+            f"(code={code or 'unknown'}, http_status={status or 'unknown'})"
+        ) from exc
+
+    list_kwargs: dict[str, Any] = {"Bucket": clean_bucket, "MaxKeys": 1}
+    if norm_prefix:
+        list_kwargs["Prefix"] = norm_prefix
+    resp = s3_client.list_objects_v2(**list_kwargs) or {}
+    contents = [item for item in (resp.get("Contents") or []) if item.get("Key")]
+    if contents:
+        scope = f"prefix {norm_prefix!r}" if norm_prefix else "bucket root"
+        return (
+            False,
+            f"external main bucket {clean_bucket!r} ({scope}) is not empty",
+        )
+    return True, ""
+
+
+def apply_builtin_chat_upload_credential_fallback(
+    env: MutableMapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Mirror backend's built-in MinIO chat-upload credential fallback in one-off ops containers."""
+    target = os.environ if env is None else env
+    chat_ep = _norm_ep(target.get("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL") or "")
+    if chat_ep == BUILTIN_MINIO_ENDPOINT:
+        minio_user = (target.get("MINIO_ROOT_USER") or "").strip()
+        minio_pass = (target.get("MINIO_ROOT_PASSWORD") or "").strip()
+        if not (target.get("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID") or "").strip() and minio_user:
+            target["DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID"] = minio_user
+        if not (target.get("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY") or "").strip() and minio_pass:
+            target["DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY"] = minio_pass
+    return dict(target)
+
+
 def resolve_standalone_bucket_specs(
     env: Mapping[str, str] | None = None,
     *,
@@ -162,18 +286,22 @@ def resolve_standalone_bucket_specs(
 
     Uses ``apply_core_defaults=False`` (matching ``src/utils/storage/__init__.py``) so
     backup never invents or probes ``dalton-storage`` when the running backend has no
-    main storage bucket configured.
+    main storage bucket configured, and enables ``allow_external_main_with_builtin_aux=True``
+    for the Standalone Core hybrid topology (external S3 main + built-in ``http://minio:9000`` aux).
     """
     from src.dalton.consistent_backup import (
         build_backup_s3_client,
         resolve_runtime_bucket_specs,
     )
 
+    eff_env = dict(os.environ if env is None else env)
+    apply_builtin_chat_upload_credential_fallback(eff_env)
     factory = build_backup_s3_client if client_factory is None else client_factory
     return resolve_runtime_bucket_specs(
-        env=env,
+        env=eff_env,
         apply_core_defaults=False,
         rewrite_container_minio=False,
+        allow_external_main_with_builtin_aux=True,
         client_factory=factory,
     )
 
@@ -196,9 +324,10 @@ def _standalone_manifest_extra(
                 primary_bucket = spec.bucket
                 primary_key_prefix = spec.key_prefix
                 ep = _norm_ep(
-                    em.get("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL")
+                    spec.endpoint
+                    or em.get("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL")
                     or em.get("DALTON_ASR_STORAGE_ENDPOINT_URL")
-                    or "http://minio:9000"
+                    or BUILTIN_MINIO_ENDPOINT
                 )
                 targets["chat_upload"] = {
                     "endpoint": ep,
@@ -206,7 +335,11 @@ def _standalone_manifest_extra(
                     "key_prefix": spec.key_prefix,
                 }
             elif role == "asr":
-                ep = _norm_ep(em.get("DALTON_ASR_STORAGE_ENDPOINT_URL") or "http://minio:9000")
+                ep = _norm_ep(
+                    spec.endpoint
+                    or em.get("DALTON_ASR_STORAGE_ENDPOINT_URL")
+                    or BUILTIN_MINIO_ENDPOINT
+                )
                 targets["asr"] = {
                     "endpoint": ep,
                     "bucket": spec.bucket,
@@ -214,8 +347,8 @@ def _standalone_manifest_extra(
                 }
             elif role == "main":
                 ep = _norm_ep(
-                    em.get("STORAGE_ENDPOINT_URL")
-                    or em.get("S3_ENDPOINT_URL")
+                    spec.endpoint
+                    or em.get("STORAGE_ENDPOINT_URL")
                     or ""
                 )
                 targets["general"] = {
@@ -358,6 +491,7 @@ def _cmd_backup(
                 mirror_timeout_s=args.mirror_timeout_s,
                 snapshot_import_timeout_s=args.snapshot_import_timeout_s,
                 alert_fn=eff_alert_fn,
+                allow_external_main_with_builtin_aux=True,
             )
         finally:
             await conn.close()
@@ -487,6 +621,7 @@ def _cmd_compose_backup(
                     snapshot_import_timeout_s=args.snapshot_import_timeout_s,
                     alert_fn=alert_fn,
                     log_missing_summary=False,
+                    allow_external_main_with_builtin_aux=True,
                 )
             finally:
                 await conn.close()
@@ -562,9 +697,13 @@ def _cmd_resolve_pg_config(args: argparse.Namespace) -> int:
 def _cmd_reconcile_restored(args: argparse.Namespace) -> int:
     from src.dalton import consistent_backup
 
+    apply_builtin_chat_upload_credential_fallback(os.environ)
     return int(
         consistent_backup.main(
-            ["reconcile-restored-inflight-states"]
+            [
+                "reconcile-restored-inflight-states",
+                "--allow-external-main-with-builtin-aux",
+            ]
             + (["--skip-object-check"] if args.skip_object_check else [])
             + (["--asr-jobs-dir", args.asr_jobs_dir] if args.asr_jobs_dir else [])
             + (["--restored-before", args.restored_before] if args.restored_before else [])
@@ -575,7 +714,11 @@ def _cmd_reconcile_restored(args: argparse.Namespace) -> int:
 def _cmd_reconcile_refs(args: argparse.Namespace) -> int:
     from src.dalton import storage_refs
 
-    return int(storage_refs.main(["reconcile", *args.extra]))
+    apply_builtin_chat_upload_credential_fallback(os.environ)
+    extra = list(args.extra)
+    if "--allow-external-main-with-builtin-aux" not in extra:
+        extra.append("--allow-external-main-with-builtin-aux")
+    return int(storage_refs.main(["reconcile", *extra]))
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

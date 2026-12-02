@@ -234,6 +234,8 @@ ALLOWLIST_OPTIONAL=(
   "docs/dalton/dev-guide/STANDALONE-DEPLOY.md"
   "deploy/standalone"
   "scripts/standalone"
+  "scripts/ops/_db.py"
+  "scripts/ops/backfill_workspace_file_blobs.py"
   "scripts/dalton/seed_openclaw_data.sh"
   "scripts/dalton/data_assets/scripts"
   "scripts/dalton/data_assets/everflow_only.txt"

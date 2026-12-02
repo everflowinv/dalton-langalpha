@@ -23,6 +23,7 @@ from src.dalton.capabilities import (
 from src.dalton.research_host.connector_registry import ConnectorRegistry
 
 from .alphaengine import AlphaEngineConnector, DEFAULT_ALPHAENGINE_UPSTREAM_URL
+from .bbg import BbgConnector
 from .bridge_alphaengine_proxy import (
     ALPHAENGINE_ALLOWED_PARAMS,
     LegacyBridgeAlphaEngineProxy,
@@ -133,7 +134,11 @@ def register(
         return
 
     caps = (
-        effective_capabilities(profile=cfg_profile, environ=cfg_env)
+        effective_capabilities(
+            profile=cfg_profile,
+            environ=cfg_env,
+            research_host_configured=True,
+        )
         if active_caps is None
         else frozenset(active_caps)
     )
@@ -429,3 +434,7 @@ def register(
         registry.register_connector(
             CommunityConnector(data_root=data_root, code_root=code_root, environ=cfg_env)
         )
+
+    # 10. Bloomberg read-only terminal export CSV (`/mcp/bbg`)
+    if CapabilityId.BBG in caps:
+        registry.register_connector(BbgConnector(data_root=data_root))

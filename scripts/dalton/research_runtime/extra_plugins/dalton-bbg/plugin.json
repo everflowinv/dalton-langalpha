@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-bbg",
+  "version": "0.1.0",
+  "description": "Read-only Bloomberg terminal export time-series connector (commercial).",
+  "author": { "name": "Dalton" },
+  "license": "Proprietary",
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "dalton_bbg": {
+          "description": "Read-only Bloomberg terminal export series (`list_series`, `get_series` over latest host CSV).",
+          "tool_exposure_mode": "summary",
+          "instruction": "Use `list_series()` to inspect available Bloomberg terminal-exported series and freshness, and `get_series(codes=[...], fields=[...], start='YYYY-MM-DD', end='YYYY-MM-DD', format='json'|'csv')` to fetch read-only time series."
+        }
+      }
+    }
+  }
+}

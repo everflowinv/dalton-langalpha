@@ -6657,3 +6657,277 @@ def test_standalone_upgrade_missing_token_detector_resolves_compose_interpolatio
     assert env_c.read_bytes() == orig_c_bytes
     assert "manually add missing token(s)" not in res_c.stdout
     assert probe_tok_file.read_text(encoding="utf-8") == "shell-host-secret-999"
+
+
+def test_standalone_upgrade_backfills_builtin_main_storage_creds_only_when_empty(
+    tmp_path: Path,
+) -> None:
+    """upgrade.sh backfills STORAGE_ACCESS_KEY_ID / STORAGE_SECRET_ACCESS_KEY from
+    MINIO_ROOT_* when upgrading an installation whose main bucket uses built-in MinIO
+    (STORAGE_PROVIDER != none and STORAGE_ENDPOINT_URL unset or http://minio:9000):
+    - Legacy pre-Batch-3 .env (no STORAGE_* lines) -> appends both credentials.
+    - Batch-3 .env with empty STORAGE_ACCESS_KEY_ID= / STORAGE_SECRET_ACCESS_KEY= and
+      `# generated-by: dalton-init-default` comment on endpoint -> fills both in-place.
+    - Built-in MinIO with existing custom credentials (full or partial) -> never overwrites
+      non-empty values, only fills empty keys.
+    - External S3 main bucket (even with empty creds) -> NEVER leaks MINIO_ROOT_*.
+    - STORAGE_PROVIDER=none -> NEVER writes main bucket credentials.
+    - Rollback on upgrade failure after backfill -> restores pre-upgrade .env byte-for-byte.
+    """
+
+    def _parse_env(path: Path) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            v = v.split(" #", 1)[0].strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            out[k.strip()] = v
+        return out
+
+    def _run_case(
+        case_name: str,
+        extra_env: str,
+        *,
+        migrate_rc: int = 0,
+        post_da: str = "d049",
+    ) -> tuple[subprocess.CompletedProcess[str], Path, bytes]:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+            case_dir,
+            compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+            pre_up="148",
+            pre_da="d046",
+            post_up="148",
+            post_da=post_da,
+            migrate_rc=migrate_rc,
+            drain_counts=("0",),
+        )
+        env_file = work_dir / ".env"
+        with env_file.open("a", encoding="utf-8") as fh:
+            fh.write(
+                "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+                "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+                + extra_env
+            )
+        env_file.chmod(0o600)
+        orig_bytes = env_file.read_bytes()
+        res = subprocess.run(
+            [
+                "bash",
+                str(_UPGRADE_SCRIPT),
+                "--work-dir",
+                str(work_dir),
+                "--release-dir",
+                str(release_dir),
+                "--skip-build",
+            ],
+            env={
+                **os.environ,
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+                "DALTON_POST_UPGRADE_HEALTH_RETRIES": "1",
+                "DALTON_POST_UPGRADE_HEALTH_SLEEP_S": "0",
+                "DALTON_RECOVERY_HEALTH_RETRIES": "1",
+                "DALTON_RECOVERY_HEALTH_SLEEP_S": "0",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res, env_file, orig_bytes
+
+    # 1. Legacy .env (no STORAGE_* keys, has MINIO_ROOT_*) -> appends both
+    res1, env1, _ = _run_case(
+        "legacy-no-storage-keys",
+        "MINIO_ROOT_USER=legacy-minio-ak\nMINIO_ROOT_PASSWORD=legacy-minio-sk\n",
+    )
+    assert res1.returncode == 0, f"stdout:\n{res1.stdout}\nstderr:\n{res1.stderr}"
+    parsed1 = _parse_env(env1)
+    assert parsed1["STORAGE_ACCESS_KEY_ID"] == "legacy-minio-ak"
+    assert parsed1["STORAGE_SECRET_ACCESS_KEY"] == "legacy-minio-sk"
+    assert (env1.stat().st_mode & 0o777) == 0o600
+    assert "Backfilled built-in MinIO main storage credential(s)" in res1.stdout
+
+    # 2. Batch-3 .env with empty creds & inline-commented built-in endpoint -> fills in-place
+    res2, env2, _ = _run_case(
+        "batch3-empty-creds",
+        "MINIO_ROOT_USER=b3-minio-ak\n"
+        "MINIO_ROOT_PASSWORD=b3-minio-sk\n"
+        "STORAGE_PROVIDER=s3 # generated-by: dalton-init-default\n"
+        "STORAGE_ENDPOINT_URL=http://minio:9000 # generated-by: dalton-init-default\n"
+        "STORAGE_ACCESS_KEY_ID=\n"
+        "STORAGE_SECRET_ACCESS_KEY=\n",
+    )
+    assert res2.returncode == 0, f"stdout:\n{res2.stdout}\nstderr:\n{res2.stderr}"
+    parsed2 = _parse_env(env2)
+    assert parsed2["STORAGE_ACCESS_KEY_ID"] == "b3-minio-ak"
+    assert parsed2["STORAGE_SECRET_ACCESS_KEY"] == "b3-minio-sk"
+    text2 = env2.read_text(encoding="utf-8")
+    assert text2.count("STORAGE_ACCESS_KEY_ID=") == 1
+    assert text2.count("STORAGE_SECRET_ACCESS_KEY=") == 1
+
+    # 3. Built-in MinIO with existing custom creds (full preserved; partial fills only empty)
+    res3a, env3a, orig3a = _run_case(
+        "builtin-custom-full",
+        "MINIO_ROOT_USER=root-ak\n"
+        "MINIO_ROOT_PASSWORD=root-sk\n"
+        "STORAGE_ENDPOINT_URL=HTTP://MINIO:9000/\n"
+        "STORAGE_ACCESS_KEY_ID=custom-ak\n"
+        "STORAGE_SECRET_ACCESS_KEY=custom-sk\n",
+    )
+    assert res3a.returncode == 0, f"stdout:\n{res3a.stdout}\nstderr:\n{res3a.stderr}"
+    assert env3a.read_bytes() == orig3a
+    assert "Backfilled built-in MinIO main storage credential(s)" not in res3a.stdout
+
+    res3b, env3b, _ = _run_case(
+        "builtin-custom-partial",
+        "MINIO_ROOT_USER=root-ak\n"
+        "MINIO_ROOT_PASSWORD=root-sk\n"
+        "STORAGE_ENDPOINT_URL=http://minio:9000\n"
+        "STORAGE_ACCESS_KEY_ID=custom-ak\n"
+        "STORAGE_SECRET_ACCESS_KEY=\n",
+    )
+    assert res3b.returncode == 0, f"stdout:\n{res3b.stdout}\nstderr:\n{res3b.stderr}"
+    parsed3b = _parse_env(env3b)
+    assert parsed3b["STORAGE_ACCESS_KEY_ID"] == "custom-ak"
+    assert parsed3b["STORAGE_SECRET_ACCESS_KEY"] == "root-sk"
+
+    # 4. External S3 main bucket (even if creds empty) -> NEVER backfills MINIO_ROOT_*
+    res4, env4, orig4 = _run_case(
+        "external-main-bucket",
+        "MINIO_ROOT_USER=root-ak\n"
+        "MINIO_ROOT_PASSWORD=root-sk\n"
+        "STORAGE_PROVIDER=s3\n"
+        "STORAGE_ENDPOINT_URL=https://s3.example.com\n"
+        "STORAGE_ACCESS_KEY_ID=\n"
+        "STORAGE_SECRET_ACCESS_KEY=\n",
+    )
+    assert res4.returncode == 0, f"stdout:\n{res4.stdout}\nstderr:\n{res4.stderr}"
+    assert env4.read_bytes() == orig4
+
+    # 5. STORAGE_PROVIDER=none -> NEVER writes main bucket creds
+    res5, env5, orig5 = _run_case(
+        "provider-none",
+        "MINIO_ROOT_USER=root-ak\n"
+        "MINIO_ROOT_PASSWORD=root-sk\n"
+        "STORAGE_PROVIDER=none\n",
+    )
+    assert res5.returncode == 0, f"stdout:\n{res5.stdout}\nstderr:\n{res5.stderr}"
+    assert env5.read_bytes() == orig5
+
+    # 6. Rollback on migrate failure restores pre-upgrade .env byte-for-byte
+    res6, env6, orig6 = _run_case(
+        "rollback-restores-env",
+        "MINIO_ROOT_USER=rb-minio-ak\nMINIO_ROOT_PASSWORD=rb-minio-sk\n",
+        migrate_rc=1,
+        post_da="d046",
+    )
+    assert res6.returncode == 1
+    assert "Backfilled built-in MinIO main storage credential(s)" in res6.stdout
+    assert env6.read_bytes() == orig6
+
+
+def test_standalone_upgrade_rejects_external_asr_endpoint_before_modifying_anything(
+    tmp_path: Path,
+) -> None:
+    """upgrade.sh reuses the init.sh ASR endpoint check before backup/stop/migrate:
+    - Non-builtin DALTON_ASR_STORAGE_ENDPOINT_URL exits non-zero immediately without
+      creating backups, modifying .env/files, stopping services, or running migrate.
+    - Empty or built-in http://minio:9000 (case/trailing-slash normalized) proceeds.
+    """
+    # 1. External ASR endpoint -> immediate exit, zero side effects
+    rej_dir = tmp_path / "reject-external-asr"
+    rej_dir.mkdir()
+    w_rej, r_rej, fb_rej, trace_rej = _make_fake_env(
+        rej_dir,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        drain_counts=("0",),
+    )
+    env_rej = w_rej / ".env"
+    with env_rej.open("a", encoding="utf-8") as fh:
+        fh.write("DALTON_ASR_STORAGE_ENDPOINT_URL=https://s3.external.example\n")
+    env_rej.chmod(0o600)
+    orig_env_bytes = env_rej.read_bytes()
+    orig_marker = (w_rej / "release_marker.txt").read_text(encoding="utf-8")
+    backup_out = rej_dir / "custom-backups"
+
+    res_rej = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(w_rej),
+            "--release-dir",
+            str(r_rej),
+            "--backup-dir",
+            str(backup_out),
+            "--skip-build",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{fb_rej}:/usr/bin:/bin",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_rej.returncode == 2, f"stdout:\n{res_rej.stdout}\nstderr:\n{res_rej.stderr}"
+    assert "DALTON_ASR_STORAGE_ENDPOINT_URL" in res_rej.stderr
+    assert "http://minio:9000" in res_rej.stderr
+    assert not trace_rej.exists(), f"docker was invoked unexpectedly: {trace_rej.read_text()}"
+    assert not backup_out.exists()
+    assert not (w_rej / ".upgrade-backup").exists()
+    assert env_rej.read_bytes() == orig_env_bytes
+    assert (w_rej / "release_marker.txt").read_text(encoding="utf-8") == orig_marker
+
+    # 2. Built-in ASR endpoint (uppercase + trailing slash) -> accepted
+    ok_dir = tmp_path / "accept-builtin-asr"
+    ok_dir.mkdir()
+    w_ok, r_ok, fb_ok, _trace_ok = _make_fake_env(
+        ok_dir,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        drain_counts=("0",),
+    )
+    env_ok = w_ok / ".env"
+    with env_ok.open("a", encoding="utf-8") as fh:
+        fh.write(
+            "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+            "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+            "DALTON_ASR_STORAGE_ENDPOINT_URL=HTTP://MINIO:9000/\n"
+        )
+    env_ok.chmod(0o600)
+    res_ok = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(w_ok),
+            "--release-dir",
+            str(r_ok),
+            "--skip-build",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{fb_ok}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+            "DALTON_POST_UPGRADE_HEALTH_RETRIES": "1",
+            "DALTON_POST_UPGRADE_HEALTH_SLEEP_S": "0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}"
