@@ -112,13 +112,14 @@ export const CHANNEL_ATTACHMENT_LIMITS: Readonly<
     inboundTotalLabel: "200 MB",
   },
   discord: {
-    inboundFileBytes: 100 * ATTACHMENT_MIB,
-    inboundTotalBytes: 200 * ATTACHMENT_MIB,
+    // Step 1 keeps 20 MiB / 50 MiB buffered inbound limits until Discord streaming lands in Step 2.
+    inboundFileBytes: 20 * ATTACHMENT_MIB,
+    inboundTotalBytes: 50 * ATTACHMENT_MIB,
     outboundFileBytes: 10 * ATTACHMENT_MIB,
     outboundImageBytes: 10 * ATTACHMENT_MIB,
     outboundTotalBytes: 30 * ATTACHMENT_MIB,
-    inboundFileLabel: "100 MiB",
-    inboundTotalLabel: "200 MiB",
+    inboundFileLabel: "20 MB",
+    inboundTotalLabel: "50 MB",
   },
   weixin: {
     inboundFileBytes: 20 * ATTACHMENT_MIB,
@@ -126,8 +127,8 @@ export const CHANNEL_ATTACHMENT_LIMITS: Readonly<
     outboundFileBytes: 20 * ATTACHMENT_MIB,
     outboundImageBytes: 10 * ATTACHMENT_MIB,
     outboundTotalBytes: 50 * ATTACHMENT_MIB,
-    inboundFileLabel: "20 MiB",
-    inboundTotalLabel: "50 MiB",
+    inboundFileLabel: "20 MB",
+    inboundTotalLabel: "50 MB",
   },
 };
 

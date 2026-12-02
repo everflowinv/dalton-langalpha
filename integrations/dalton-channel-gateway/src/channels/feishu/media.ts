@@ -20,7 +20,7 @@ import {
   readStreamWithLimit,
   SafeFetchError,
 } from "../../shared/safe-fetch.js";
-import { CHANNEL_ATTACHMENT_LIMITS } from "../../types.js";
+import { CHANNEL_ATTACHMENT_LIMITS, MAX_ATTACHMENT_BYTES } from "../../types.js";
 import { ChannelDeliveryError } from "../adapter.js";
 import {
   classifyFeishuDeliveryError,
@@ -379,20 +379,21 @@ function extractFeishuResourceResponseStream(
   contentType?: string;
   fileName?: string;
 } {
+  const bufferMaxBytes = Math.min(maxBytes, MAX_ATTACHMENT_BYTES);
   if (Buffer.isBuffer(response)) {
-    if (response.byteLength > maxBytes) {
+    if (response.byteLength > bufferMaxBytes) {
       throw new SafeFetchError(
         "size_exceeded",
-        `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
       );
     }
     return { buffer: response, sizeBytes: response.byteLength };
   }
   if (response instanceof ArrayBuffer) {
-    if (response.byteLength > maxBytes) {
+    if (response.byteLength > bufferMaxBytes) {
       throw new SafeFetchError(
         "size_exceeded",
-        `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        `Feishu attachment size (${response.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
       );
     }
     const buf = Buffer.from(response);
@@ -420,10 +421,10 @@ function extractFeishuResourceResponseStream(
   const contentLength = readHeaderContentLength(headers);
 
   if (Buffer.isBuffer(response.data)) {
-    if (response.data.byteLength > maxBytes) {
+    if (response.data.byteLength > bufferMaxBytes) {
       throw new SafeFetchError(
         "size_exceeded",
-        `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
       );
     }
     return {
@@ -434,10 +435,10 @@ function extractFeishuResourceResponseStream(
     };
   }
   if (response.data instanceof ArrayBuffer) {
-    if (response.data.byteLength > maxBytes) {
+    if (response.data.byteLength > bufferMaxBytes) {
       throw new SafeFetchError(
         "size_exceeded",
-        `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${maxBytes} bytes)`,
+        `Feishu attachment size (${response.data.byteLength} bytes) exceeds maximum limit (${bufferMaxBytes} bytes)`,
       );
     }
     const buf = Buffer.from(response.data);
@@ -596,8 +597,8 @@ export async function downloadMessageResourceFeishu(
   mimeType: string;
 }> {
   const maxBytes = Math.min(
-    FEISHU_MAX_INBOUND_BYTES,
-    Math.max(1, params.maxBytes ?? FEISHU_MAX_INBOUND_BYTES),
+    MAX_ATTACHMENT_BYTES,
+    Math.max(1, params.maxBytes ?? MAX_ATTACHMENT_BYTES),
   );
 
   const response = await fetchFeishuMessageResourceRaw(client, params);

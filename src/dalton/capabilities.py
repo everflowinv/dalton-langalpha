@@ -2187,6 +2187,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("channels_router.py", "internal_deliveries_verify_dm_recipient_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_deliveries_progress_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_topics_lookup_endpoint"): CapabilityId.CHANNEL_GATEWAY,
+        ("channels_router.py", "internal_attachments_upload_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_deliverables_download_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_snapshots_status_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_snapshots_download_endpoint"): CapabilityId.CHANNEL_GATEWAY,

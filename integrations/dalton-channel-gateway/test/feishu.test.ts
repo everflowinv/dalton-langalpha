@@ -37,6 +37,7 @@ import {
   parseFeishuDirectConversationId,
   parseFeishuInboundEvent,
   parseFeishuTargetId,
+  downloadMessageResourceStreamFeishu,
   resolveDaltonOutboundTarget,
   resolveFeishuMessageDedupeKey,
   resolveReceiveIdType,
@@ -3584,6 +3585,23 @@ describe("Feishu inbound event parsing, deduplication & sequential queue", () =>
     });
     const h = createTestHarness();
     try {
+      h.backend.uploadWorkspaceFileStream = vi.fn(async (params) => {
+        let size = 0;
+        const reader = params.stream.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+        }
+        return {
+          workspace_id: params.workspaceId,
+          path: params.workspacePath,
+          size,
+          sha256: "0".repeat(64),
+          filename: params.filename,
+          stored_in_blob: true,
+        };
+      });
       const oneMiBChunk = Buffer.alloc(1024 * 1024, 7);
       const { client, calls } = createFakeLarkClient({
         onMessageResourceGet: async () => {
@@ -7186,11 +7204,13 @@ describe("Channel attachment limits and Feishu streaming inbound (Step 1)", () =
       outboundTotalBytes: 90 * MIB,
     });
     expect(CHANNEL_ATTACHMENT_LIMITS.discord).toMatchObject({
-      inboundFileBytes: 100 * MIB,
-      inboundTotalBytes: 200 * MIB,
+      inboundFileBytes: 20 * MIB,
+      inboundTotalBytes: 50 * MIB,
       outboundFileBytes: 10 * MIB,
       outboundImageBytes: 10 * MIB,
       outboundTotalBytes: 30 * MIB,
+      inboundFileLabel: "20 MB",
+      inboundTotalLabel: "50 MB",
     });
     expect(CHANNEL_ATTACHMENT_LIMITS.weixin).toMatchObject({
       inboundFileBytes: 20 * MIB,
@@ -7198,8 +7218,193 @@ describe("Channel attachment limits and Feishu streaming inbound (Step 1)", () =
       outboundFileBytes: 20 * MIB,
       outboundImageBytes: 10 * MIB,
       outboundTotalBytes: 50 * MIB,
+      inboundFileLabel: "20 MB",
+      inboundTotalLabel: "50 MB",
     });
     expect(getChannelAttachmentLimits("feishu").inboundFileLabel).toBe("100 MB");
+  });
+
+  it("enforces 20 MiB cap when Feishu messageResource.get returns Buffer while allowing 25 MiB streams", async () => {
+    const MIB = 1024 * 1024;
+    const fake21MiB = Buffer.alloc(1);
+    Object.defineProperty(fake21MiB, "byteLength", { value: 21 * MIB });
+
+    const { client: bufClient } = createFakeLarkClient({
+      onMessageResourceGet: async () => ({
+        data: fake21MiB,
+        headers: { "content-type": "application/pdf" },
+      }),
+    });
+
+    await expect(
+      downloadMessageResourceStreamFeishu(bufClient, {
+        messageId: "om_buf_21m",
+        fileKey: "file_buf_21m",
+        type: "file",
+      }),
+    ).rejects.toMatchObject({
+      name: "SafeFetchError",
+      code: "size_exceeded",
+    });
+
+    const oneMiB = Buffer.alloc(MIB, 0x42);
+    const { client: streamClient } = createFakeLarkClient({
+      onMessageResourceGet: async () => {
+        async function* stream25MiB() {
+          for (let i = 0; i < 25; i += 1) {
+            yield oneMiB;
+          }
+        }
+        return {
+          getReadableStream: () => stream25MiB(),
+          headers: {
+            "content-type": "application/pdf",
+            "content-length": String(25 * MIB),
+          },
+        };
+      },
+    });
+    const streamed = await downloadMessageResourceStreamFeishu(streamClient, {
+      messageId: "om_stream_25m",
+      fileKey: "file_stream_25m",
+      type: "file",
+    });
+    expect(streamed.stream).toBeDefined();
+    expect(streamed.sizeBytes).toBe(25 * MIB);
+    let total = 0;
+    const reader = streamed.stream!.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+    }
+    expect(total).toBe(25 * MIB);
+  });
+
+  it("restores legacy 50 MB Feishu per-message total limit when backend reports stored_in_blob=false (STORAGE_PROVIDER=none)", async () => {
+    const MIB = 1024 * 1024;
+    const oneMiB = Buffer.alloc(MIB, 0x61);
+    const seenPriorBytes: number[] = [];
+
+    const h = createTestHarness();
+    try {
+      h.backend.uploadWorkspaceFileStream = vi.fn(async (params) => {
+        seenPriorBytes.push(params.priorBytes ?? 0);
+        let total = 0;
+        const reader = params.stream.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+        }
+        return {
+          workspace_id: params.workspaceId,
+          path: params.workspacePath,
+          size: total,
+          sha256: "d".repeat(64),
+          filename: params.filename,
+          stored_in_blob: false,
+          max_total_bytes: 50 * MIB,
+        };
+      });
+
+      const { client } = createFakeLarkClient({
+        onMessageResourceGet: async () => {
+          async function* stream19MiB() {
+            for (let i = 0; i < 19; i += 1) {
+              yield oneMiB;
+            }
+          }
+          return {
+            getReadableStream: () => stream19MiB(),
+            headers: {
+              "content-type": "application/pdf",
+              "content-length": String(19 * MIB),
+            },
+          };
+        },
+      });
+
+      const realAdapter = new FeishuChannelAdapter({
+        appId: "cli_none_total",
+        appSecret: "sec_none_total",
+        botOpenId: BOT_OPEN_ID,
+        client,
+      });
+      realAdapter.onInboundEvent(async (ev) => {
+        await h.app.orchestrator.handleInboundEvent(ev);
+      });
+      h.feishuAdapter.setDownloadAttachmentDelegate((descriptor, event) =>
+        realAdapter.downloadAttachment(descriptor, event),
+      );
+
+      await realAdapter.receiveRawEvent({
+        sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+        message: {
+          message_id: "om_none_3x19mb",
+          chat_id: "oc_dm_1",
+          chat_type: "p2p",
+          message_type: "post",
+          content: JSON.stringify({
+            content: [[{ tag: "text", text: "三个附件" }]],
+            files: [
+              { file_key: "f1", file_name: "a.pdf", is_folder: false },
+              { file_key: "f2", file_name: "b.pdf", is_folder: false },
+              { file_key: "f3", file_name: "c.pdf", is_folder: false },
+            ],
+          }),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 100));
+
+      // First two 19 MiB attachments upload (total 38 MiB); 3rd 19 MiB is rejected under legacy 50 MB total cap
+      expect(seenPriorBytes).toEqual([0, 19 * MIB]);
+      expect(h.backend.appendCalls).toHaveLength(0);
+      expect(
+        h.feishuAdapter.sentTexts.some((t) =>
+          t.text.includes("Total attachment size exceeds the 50 MB per-message limit."),
+        ),
+      ).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("pre-checks Discord inbound attachments against Step 1 effective 20 MB limit before downloading", async () => {
+    const MIB = 1024 * 1024;
+    const h = createTestHarness();
+    try {
+      const downloadSpy = vi.spyOn(h.discordAdapter, "downloadAttachment");
+      await h.app.orchestrator.handleInboundEvent({
+        platform: "discord",
+        messageId: "dc_msg_25mb",
+        platformUserId: "discord_user_1",
+        chatType: "dm",
+        chatAddress: "discord:@me",
+        chatId: "dm_dc_1",
+        threadScopeKey: "dm:discord_user_1",
+        text: "check this",
+        attachments: [
+          {
+            id: "att_25mb",
+            filename: "large-discord.pdf",
+            mimeType: "application/pdf",
+            sizeBytes: 25 * MIB,
+          },
+        ],
+        rawPayload: {},
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(downloadSpy).not.toHaveBeenCalled();
+      expect(
+        h.discordAdapter.sentTexts.some((t) =>
+          t.text.includes('Attachment "large-discord.pdf" exceeds the 20 MB per-file limit.'),
+        ),
+      ).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
   });
 
   it("streams a 99 MB Feishu inbound attachment end-to-end without buffering the full file in memory", async () => {

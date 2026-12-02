@@ -1036,6 +1036,7 @@ async def internal_attachments_upload_endpoint(
     path: str = Query(..., min_length=1),
     platform: str = Query(..., min_length=1),
     filename: str | None = Query(default=None),
+    prior_bytes: int = Query(default=0, ge=0),
 ) -> Any:
     """Stream an inbound channel attachment into main object storage and the workspace sandbox."""
     from src.dalton.channel_attachments import upload_channel_attachment_stream
@@ -1051,6 +1052,7 @@ async def internal_attachments_upload_endpoint(
             path=path,
             platform=platform,
             filename=filename,
+            prior_bytes=prior_bytes,
         )
     except HTTPException as exc:
         return _handle_structured_http_error(exc)

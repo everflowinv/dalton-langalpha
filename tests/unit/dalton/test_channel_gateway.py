@@ -8,10 +8,12 @@ All test doubles are constructed with `unittest.mock.create_autospec`.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec
 from uuid import UUID, uuid4, uuid5
@@ -10522,14 +10524,26 @@ def _make_attachment_sandbox_stub(
     *,
     work_dir: str = "/home/workspace",
     use_runtime_upload: bool = True,
+    real_work_dir: Path | None = None,
+    exec_hook: Any | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    """Build a lightweight sandbox stub recording chunked writes and exec commands."""
-    from types import SimpleNamespace
+    """Build a ``create_autospec``-backed sandbox/runtime double.
 
+    When ``real_work_dir`` is provided, ``runtime.upload_file``, ``aupload_file_bytes``,
+    and ``runtime.exec`` execute real filesystem/shell operations against ``real_work_dir``.
+    """
+    import subprocess
+    from types import SimpleNamespace
+    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from ptc_agent.core.sandbox.runtime import ExecResult, SandboxRuntime
+
+    effective_work_dir = str(real_work_dir) if real_work_dir is not None else work_dir
     recorded: dict[str, Any] = {
         "runtime_chunks": [],
         "aupload_calls": [],
         "exec_cmds": [],
+        "exec_policies": [],
+        "upload_policies": [],
         "lock_acquired": 0,
     }
 
@@ -10538,43 +10552,109 @@ def _make_attachment_sandbox_stub(
         recorded["lock_acquired"] += 1
         yield
 
-    async def _runtime_upload_file(data: bytes, path: str) -> None:
-        recorded["runtime_chunks"].append((path, len(data)))
+    async def _runtime_upload_file(content: bytes, dest_path: str) -> None:
+        recorded["runtime_chunks"].append((dest_path, len(content)))
+        if real_work_dir is not None:
+            dst = Path(dest_path)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
 
-    async def _runtime_exec(cmd: str, **kwargs: Any) -> Any:
-        recorded["exec_cmds"].append(cmd)
-        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+    async def _runtime_exec(
+        command: str, timeout: int = 60, *, env: dict[str, str] | None = None
+    ) -> ExecResult:
+        recorded["exec_cmds"].append(command)
+        if callable(exec_hook):
+            hook_res = exec_hook(command)
+            if hook_res is not None:
+                return hook_res
+        if real_work_dir is not None:
+            proc = subprocess.run(
+                ["bash", "-c", command],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            return ExecResult(
+                stdout=proc.stdout or "",
+                stderr=proc.stderr or "",
+                exit_code=proc.returncode,
+            )
+        return ExecResult(stdout="", stderr="", exit_code=0)
 
-    async def _runtime_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
-        kwargs.pop("retry_policy", None)
-        return await fn(*args, **kwargs)
+    runtime = create_autospec(SandboxRuntime, instance=True)
+    runtime.upload_file.side_effect = _runtime_upload_file
+    runtime.exec.side_effect = _runtime_exec
 
-    async def _aupload_file_bytes(path: str, data: bytes) -> bool:
-        recorded["aupload_calls"].append((path, len(data)))
+    async def _runtime_call(
+        func: Any,
+        *args: Any,
+        retry_policy: Any,
+        allow_reconnect: bool = True,
+        retries: int = 5,
+        initial_delay_s: float = 0.25,
+        total_timeout: float = 120.0,
+        **kwargs: Any,
+    ) -> Any:
+        if func is runtime.exec:
+            recorded["exec_policies"].append((args[0], retry_policy))
+        elif func is runtime.upload_file:
+            recorded["upload_policies"].append((args[1], retry_policy))
+        return await func(*args, **kwargs)
+
+    async def _aupload_file_bytes(
+        filepath: str, content: bytes, *, verify: bool = False
+    ) -> bool:
+        recorded["aupload_calls"].append((filepath, len(content)))
+        if real_work_dir is not None:
+            dst = Path(filepath)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
         return True
 
-    async def _execute_bash_command(cmd: str) -> dict[str, Any]:
-        recorded["exec_cmds"].append(cmd)
-        return {"success": True, "exit_code": 0}
+    async def _execute_bash_command(
+        command: str, working_dir: str | None = None, timeout: int = 60
+    ) -> dict[str, Any]:
+        res = await _runtime_exec(command, timeout=timeout)
+        return {"success": res.exit_code == 0, "exit_code": res.exit_code, "stdout": res.stdout}
 
-    sandbox = SimpleNamespace(
-        sandbox_id="sbx-channel-attach-1",
-        config=SimpleNamespace(
-            sandbox=SimpleNamespace(provider="docker"),
-            filesystem=SimpleNamespace(working_directory=work_dir),
-        ),
-        runtime=(
-            SimpleNamespace(upload_file=_runtime_upload_file, exec=_runtime_exec)
-            if use_runtime_upload
-            else None
-        ),
-        _runtime_call=_runtime_call if use_runtime_upload else None,
-        aupload_file_bytes=_aupload_file_bytes,
-        execute_bash_command=_execute_bash_command,
-        path_write_lock=_path_write_lock,
-        normalize_path=lambda p: p,
+    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox.sandbox_id = "sbx-channel-attach-1"
+    sandbox.config = SimpleNamespace(
+        sandbox=SimpleNamespace(provider="docker"),
+        filesystem=SimpleNamespace(working_directory=effective_work_dir),
     )
+    sandbox.runtime = runtime if use_runtime_upload else None
+    sandbox._runtime_call = (
+        create_autospec(PTCSandbox._runtime_call, side_effect=_runtime_call)
+        if use_runtime_upload
+        else None
+    )
+    sandbox.aupload_file_bytes.side_effect = _aupload_file_bytes
+    sandbox.execute_bash_command.side_effect = _execute_bash_command
+    sandbox.path_write_lock.side_effect = _path_write_lock
+    sandbox.normalize_path.side_effect = lambda p, project=None: p
     return sandbox, recorded
+
+
+def _patch_storage_autospec(
+    monkeypatch: pytest.MonkeyPatch,
+    ca_mod: Any,
+    overrides: dict[str, Any],
+) -> dict[str, Any]:
+    """Patch storage/blob helpers using ``create_autospec`` against the real callables."""
+    mocks: dict[str, Any] = {}
+    for name, fn in overrides.items():
+        if hasattr(ca_mod.storage, name):
+            real_fn = getattr(ca_mod.storage, name)
+            m = create_autospec(real_fn, side_effect=fn)
+            monkeypatch.setattr(ca_mod.storage, name, m)
+            mocks[name] = m
+        else:
+            real_fn = getattr(ca_mod, name)
+            m = create_autospec(real_fn, side_effect=fn)
+            monkeypatch.setattr(ca_mod, name, m)
+            mocks[name] = m
+    return mocks
 
 
 def _patch_attachment_workspace(
@@ -10618,14 +10698,29 @@ def _patch_attachment_workspace(
     async def _contained(_sbx: Any, dest: str, wd: str, _prev: Any) -> str:
         return f"{wd.rstrip('/')}/{dest.lstrip('/')}"
 
-    monkeypatch.setattr(ca_mod, "reached_workspace_on_computer", _reached)
+    monkeypatch.setattr(
+        ca_mod,
+        "reached_workspace_on_computer",
+        create_autospec(ca_mod.reached_workspace_on_computer, side_effect=_reached),
+    )
     monkeypatch.setattr(ca_mod, "acquire_sandbox_to_change", _acquire)
     monkeypatch.setattr(ca_mod.RoutePaths, "of", staticmethod(lambda _ws, _uid: _FakeRoutePaths()))
-    monkeypatch.setattr(ca_mod, "contained_target", _contained)
+    monkeypatch.setattr(
+        ca_mod,
+        "contained_target",
+        create_autospec(ca_mod.contained_target, side_effect=_contained),
+    )
     monkeypatch.setattr(ca_mod, "_virtual_file", lambda _p: None)
-    monkeypatch.setattr(ca_mod, "_is_non_owner_blocked_path", lambda _p: False)
-    monkeypatch.setattr(ca_mod, "record_fs_bytes", lambda _op, _n: None)
-    monkeypatch.setattr(ca_mod, "keep_updated_after_change", lambda **kwargs: None)
+    monkeypatch.setattr(
+        ca_mod,
+        "record_fs_bytes",
+        create_autospec(ca_mod.record_fs_bytes, return_value=None),
+    )
+    monkeypatch.setattr(
+        ca_mod,
+        "keep_updated_after_change",
+        create_autospec(ca_mod.keep_updated_after_change, return_value=None),
+    )
     return workspace
 
 
@@ -10636,7 +10731,9 @@ async def test_channel_attachment_streaming_99mb_multipart_and_chunked_sandbox(
     """99 MiB Feishu inbound streams in 8 MiB S3 parts, registers blob, and writes 4 MiB sandbox chunks."""
     import base64
     import hashlib
+    from ptc_agent.core.sandbox.retry import RetryPolicy
     from src.dalton import channel_attachments as ca_mod
+    from src.server.services.persistence.transfer import exclusion_spec
 
     mib = 1024 * 1024
     total_chunks = 99
@@ -10661,10 +10758,6 @@ async def test_channel_attachment_streaming_99mb_multipart_and_chunked_sandbox(
         "range_reads": [],
     }
     reusable_4m = b"A" * (4 * mib)
-
-    monkeypatch.setattr(ca_mod.storage, "is_storage_enabled", lambda: True)
-    monkeypatch.setattr(ca_mod.storage, "multipart_enabled", lambda: True)
-    monkeypatch.setattr(ca_mod, "sandbox_pulls_from_store", lambda _s: False)
 
     def _open_mp(key: str, *, content_type: str) -> str:
         s3_state["opened_keys"].append((key, content_type))
@@ -10707,13 +10800,22 @@ async def test_channel_attachment_streaming_99mb_multipart_and_chunked_sandbox(
         s3_state["registered"].append((user_id, sha256, size))
         return datetime.now(timezone.utc)
 
-    monkeypatch.setattr(ca_mod.storage, "open_multipart_upload", _open_mp)
-    monkeypatch.setattr(ca_mod.storage, "upload_part", _upload_part)
-    monkeypatch.setattr(ca_mod.storage, "complete_multipart_upload", _complete_mp)
-    monkeypatch.setattr(ca_mod.storage, "delete_object", _delete_obj)
-    monkeypatch.setattr(ca_mod.storage, "get_bytes_range", _get_bytes_range)
-    monkeypatch.setattr(ca_mod, "registered_blobs", _registered_blobs)
-    monkeypatch.setattr(ca_mod, "store_blob_by_copy", _store_blob_by_copy)
+    _patch_storage_autospec(
+        monkeypatch,
+        ca_mod,
+        {
+            "is_storage_enabled": lambda: True,
+            "multipart_enabled": lambda: True,
+            "open_multipart_upload": _open_mp,
+            "upload_part": _upload_part,
+            "complete_multipart_upload": _complete_mp,
+            "delete_object": _delete_obj,
+            "get_bytes_range": _get_bytes_range,
+            "registered_blobs": _registered_blobs,
+            "store_blob_by_copy": _store_blob_by_copy,
+        },
+    )
+    monkeypatch.setattr(ca_mod, "sandbox_pulls_from_store", lambda _s: False)
 
     async def _stream_99mb():
         for _ in range(total_chunks):
@@ -10736,6 +10838,7 @@ async def test_channel_attachment_streaming_99mb_multipart_and_chunked_sandbox(
     assert res["size"] == 99 * mib
     assert res["sha256"] == expected_sha256
     assert res["stored_in_blob"] is True
+    assert res["max_total_bytes"] == 200 * mib
     assert res["path"] == "uploads/feishu/om_1/report-99mb.pdf"
 
     # 99 MiB -> 12 full 8 MiB parts + 1 tail 3 MiB part = 13 parts; peak part buffer == 8 MiB
@@ -10752,14 +10855,185 @@ async def test_channel_attachment_streaming_99mb_multipart_and_chunked_sandbox(
     # Sandbox chunked fallback: 99 MiB -> 24 * 4 MiB + 1 * 3 MiB = 25 chunks; peak chunk == 4 MiB
     assert len(s3_state["range_reads"]) == 25
     assert [sz for _, sz in sbx_rec["runtime_chunks"]] == [4 * mib] * 24 + [3 * mib]
-    assert any(expected_sha256 in cmd for cmd in sbx_rec["exec_cmds"])
+
+    # Staging files live at workspace root under backup-excluded `.wsfiles-` prefix (never in uploads/).
+    root_prefixes = tuple(exclusion_spec(None)["exclude_root_basename_prefixes"])
+    for chunk_path, _ in sbx_rec["runtime_chunks"]:
+        assert chunk_path.startswith("/home/workspace/.wsfiles-relay-att-part-")
+        assert "/uploads/" not in chunk_path
+        assert chunk_path.removeprefix("/home/workspace/").startswith(root_prefixes)
+
+    # Append and verify-and-publish commands must be RetryPolicy.UNSAFE.
+    append_policies = [p for cmd, p in sbx_rec["exec_policies"] if " >> " in cmd]
+    publish_policies = [p for cmd, p in sbx_rec["exec_policies"] if expected_sha256 in cmd]
+    assert len(append_policies) == 25
+    assert all(p == RetryPolicy.UNSAFE for p in append_policies)
+    assert publish_policies == [RetryPolicy.UNSAFE]
+
+
+@pytest.mark.asyncio
+async def test_channel_attachment_chunked_sandbox_real_bytes_and_retry_from_scratch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chunked sandbox fallback writes exact verified bytes under workspace root .wsfiles-relay-* and retries from scratch on UNSAFE append failure."""
+    import hashlib
+    from ptc_agent.core.sandbox.retry import RetryPolicy
+    from ptc_agent.core.sandbox.runtime import SandboxTransientError
+    from src.dalton import channel_attachments as ca_mod
+
+    mib = 1024 * 1024
+    # Distinct content across 3 x 4 MiB fallback chunks (9 MiB total) to verify exact order & bytes.
+    payload = (
+        (b"CHUNK-0-" * (mib // 8)) * 4
+        + (b"CHUNK-1-" * (mib // 8)) * 4
+        + (b"TAIL-2--" * (mib // 8))
+    )
+    expected_sha = hashlib.sha256(payload).hexdigest()
+
+    append_failures_left = {"n": 1}
+
+    def _fail_first_append(cmd: str) -> None:
+        if " >> " in cmd and append_failures_left["n"] > 0:
+            append_failures_left["n"] -= 1
+            raise SandboxTransientError("simulated disconnect during chunk append")
+        return None
+
+    sandbox, sbx_rec = _make_attachment_sandbox_stub(
+        real_work_dir=tmp_path,
+        exec_hook=_fail_first_append,
+    )
+    _patch_attachment_workspace(
+        monkeypatch, ca_mod, sandbox, work_dir=str(tmp_path)
+    )
+
+    stored_parts: dict[int, bytes] = {}
+    blob_bytes: dict[str, bytes] = {}
+
+    def _open_mp(key: str, *, content_type: str) -> str:
+        return "mp-real-9m"
+
+    def _upload_part(
+        key: str,
+        upload_id: str,
+        *,
+        part_number: int,
+        data: bytes,
+        content_md5: str,
+    ) -> str:
+        stored_parts[part_number] = data
+        return f'"e-{part_number}"'
+
+    def _complete_mp(key: str, upload_id: str, parts: list[tuple[int, str]]) -> bool:
+        return True
+
+    def _delete_obj(key: str) -> bool:
+        return True
+
+    def _get_bytes_range(key: str, start: int, length: int) -> bytes:
+        data = blob_bytes[key]
+        return data[start : start + length]
+
+    async def _registered_blobs(user_id: str, sha256s: list[str]) -> set[str]:
+        return set()
+
+    async def _store_blob_by_copy(
+        user_id: str, sha256: str, src_key: str, size: int
+    ) -> datetime:
+        assembled = b"".join(stored_parts[i] for i in sorted(stored_parts))
+        assert len(assembled) == size
+        blob_bytes[f"blobs/{user_id}/{sha256}"] = assembled
+        return datetime.now(timezone.utc)
+
+    _patch_storage_autospec(
+        monkeypatch,
+        ca_mod,
+        {
+            "is_storage_enabled": lambda: True,
+            "multipart_enabled": lambda: True,
+            "open_multipart_upload": _open_mp,
+            "upload_part": _upload_part,
+            "complete_multipart_upload": _complete_mp,
+            "delete_object": _delete_obj,
+            "get_bytes_range": _get_bytes_range,
+            "registered_blobs": _registered_blobs,
+            "store_blob_by_copy": _store_blob_by_copy,
+        },
+    )
+    monkeypatch.setattr(ca_mod, "sandbox_pulls_from_store", lambda _s: False)
+
+    async def _stream_payload():
+        for offset in range(0, len(payload), mib):
+            yield payload[offset : offset + mib]
+
+    res = await ca_mod.upload_channel_attachment_stream(
+        request=_StreamingStubRequest(  # type: ignore[arg-type]
+            _stream_payload,
+            headers={"content-length": str(len(payload))},
+        ),
+        x_user_id="user-attach-1",
+        workspace_id="ws-attach-1",
+        path="uploads/feishu/om_real/verified.bin",
+        platform="feishu",
+        filename="verified.bin",
+    )
+
+    assert isinstance(res, dict)
+    assert res["size"] == len(payload)
+    assert res["sha256"] == expected_sha
+
+    # Final published file holds exact bytes; no staging/part files remain anywhere.
+    final_file = tmp_path / "uploads" / "feishu" / "om_real" / "verified.bin"
+    assert final_file.is_file()
+    assert final_file.read_bytes() == payload
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".wsfiles-")] == []
+    assert list((tmp_path / "uploads").rglob(".dalton-*")) == []
+
+    # Attempt 1 failed on UNSAFE append -> cleaned stage/part -> Attempt 2 succeeded cleanly.
+    append_policies = [p for cmd, p in sbx_rec["exec_policies"] if " >> " in cmd]
+    assert len(append_policies) == 4  # 1 failed on attempt 1 + 3 succeeded on attempt 2
+    assert all(p == RetryPolicy.UNSAFE for p in append_policies)
+    assert any(cmd.startswith("rm -f -- ") for cmd in sbx_rec["exec_cmds"])
+
+
+@pytest.mark.asyncio
+async def test_channel_attachment_non_owner_blocked_path_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real ``_is_non_owner_blocked_path`` rejects non-owner uploads to hidden/system paths."""
+    from src.dalton import channel_attachments as ca_mod
+
+    sandbox, sbx_rec = _make_attachment_sandbox_stub()
+    _patch_attachment_workspace(
+        monkeypatch,
+        ca_mod,
+        sandbox,
+        owner_user_id="owner-user-1",
+    )
+
+    async def _tiny_stream():
+        yield b"evil"
+
+    with pytest.raises(HTTPException) as exc:
+        await ca_mod.upload_channel_attachment_stream(
+            request=_StreamingStubRequest(_tiny_stream),  # type: ignore[arg-type]
+            x_user_id="colleague-user-2",
+            workspace_id="ws-attach-1",
+            path=".agents/skills/hijack.py",
+            platform="feishu",
+        )
+    assert exc.value.status_code == 403
+    assert "system or hidden" in str(exc.value.detail).lower()
+    assert sbx_rec["aupload_calls"] == []
+    assert sbx_rec["runtime_chunks"] == []
 
 
 @pytest.mark.asyncio
 async def test_channel_attachment_rejects_over_100mb_and_aborts_multipart(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Over-100 MiB Feishu upload is rejected with 413 both on Content-Length and mid-stream (aborting S3 parts)."""
+    """Over-100 MiB or cancelled upload aborts multipart and logs warnings if storage cleanup returns False."""
     from src.dalton import channel_attachments as ca_mod
 
     mib = 1024 * 1024
@@ -10769,23 +11043,36 @@ async def test_channel_attachment_rejects_over_100mb_and_aborts_multipart(
 
     aborted: list[tuple[str, str]] = []
     opened: list[str] = []
+    abort_return = {"value": True}
 
-    monkeypatch.setattr(ca_mod.storage, "is_storage_enabled", lambda: True)
-    monkeypatch.setattr(ca_mod.storage, "multipart_enabled", lambda: True)
-    monkeypatch.setattr(
-        ca_mod.storage,
-        "open_multipart_upload",
-        lambda key, *, content_type: opened.append(key) or "mp-abort-1",
-    )
-    monkeypatch.setattr(
-        ca_mod.storage,
-        "upload_part",
-        lambda key, uid, *, part_number, data, content_md5: f'"e-{part_number}"',
-    )
-    monkeypatch.setattr(
-        ca_mod.storage,
-        "abort_multipart_upload",
-        lambda key, uid: aborted.append((key, uid)) or True,
+    def _open_mp(key: str, *, content_type: str) -> str:
+        opened.append(key)
+        return f"mp-abort-{len(opened)}"
+
+    def _upload_part(
+        key: str,
+        upload_id: str,
+        *,
+        part_number: int,
+        data: bytes,
+        content_md5: str,
+    ) -> str:
+        return f'"e-{part_number}"'
+
+    def _abort_mp(key: str, upload_id: str) -> bool:
+        aborted.append((key, upload_id))
+        return abort_return["value"]
+
+    _patch_storage_autospec(
+        monkeypatch,
+        ca_mod,
+        {
+            "is_storage_enabled": lambda: True,
+            "multipart_enabled": lambda: True,
+            "open_multipart_upload": _open_mp,
+            "upload_part": _upload_part,
+            "abort_multipart_upload": _abort_mp,
+        },
     )
 
     # 1. Fast reject via declared Content-Length > 100 MiB
@@ -10811,8 +11098,9 @@ async def test_channel_attachment_rejects_over_100mb_and_aborts_multipart(
     assert "100 MB" in exc_decl.value.detail["message"]
     assert opened == []
 
-    # 2. Chunked transfer without Content-Length exceeding 100 MiB mid-stream aborts multipart
+    # 2. Chunked transfer exceeding 100 MiB mid-stream aborts multipart and logs warning if abort returns False
     chunks_sent = 0
+    abort_return["value"] = False
 
     async def _stream_105mb():
         nonlocal chunks_sent
@@ -10821,41 +11109,189 @@ async def test_channel_attachment_rejects_over_100mb_and_aborts_multipart(
             yield reusable_chunk
 
     req_streamed = _StreamingStubRequest(_stream_105mb, headers={})
-    with pytest.raises(HTTPException) as exc_stream:
-        await ca_mod.upload_channel_attachment_stream(
-            request=req_streamed,  # type: ignore[arg-type]
-            x_user_id="user-attach-1",
-            workspace_id="ws-attach-1",
-            path="uploads/feishu/om_3/big.pdf",
-            platform="feishu",
-        )
+    with caplog.at_level("WARNING", logger=ca_mod.logger.name):
+        with pytest.raises(HTTPException) as exc_stream:
+            await ca_mod.upload_channel_attachment_stream(
+                request=req_streamed,  # type: ignore[arg-type]
+                x_user_id="user-attach-1",
+                workspace_id="ws-attach-1",
+                path="uploads/feishu/om_3/big.pdf",
+                platform="feishu",
+            )
     assert exc_stream.value.status_code == 413
     assert exc_stream.value.detail["max_bytes"] == 100 * mib
     assert chunks_sent == 101
     assert len(aborted) == 1
+    assert any(
+        "abort_multipart_upload returned False" in rec.message
+        for rec in caplog.records
+    )
     assert sbx_rec["runtime_chunks"] == []
     assert sbx_rec["aupload_calls"] == []
 
+    # 3. Task cancellation (CancelledError) mid-stream also enters cleanup and aborts multipart
+    caplog.clear()
+    abort_return["value"] = False
+    part_uploaded_evt = asyncio.Event()
+
+    async def _stream_then_hang():
+        # Push 9 MiB so the first 8 MiB part opens & flushes multipart, then wait to be cancelled.
+        for _ in range(9):
+            yield reusable_chunk
+        part_uploaded_evt.set()
+        await asyncio.sleep(30)
+
+    cancel_task = asyncio.create_task(
+        ca_mod.upload_channel_attachment_stream(
+            request=_StreamingStubRequest(_stream_then_hang, headers={}),  # type: ignore[arg-type]
+            x_user_id="user-attach-1",
+            workspace_id="ws-attach-1",
+            path="uploads/feishu/om_cancel/big.pdf",
+            platform="feishu",
+        )
+    )
+    await asyncio.wait_for(part_uploaded_evt.wait(), timeout=5.0)
+    with caplog.at_level("WARNING", logger=ca_mod.logger.name):
+        cancel_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_task
+    assert len(aborted) == 2
+    assert any(
+        "abort_multipart_upload returned False" in rec.message
+        for rec in caplog.records
+    )
+
 
 @pytest.mark.asyncio
-async def test_channel_attachment_storage_disabled_uses_legacy_20mb_cap(
+async def test_channel_attachment_shared_worker_byte_budget_queues_concurrent_files(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When main bucket is disabled (STORAGE_PROVIDER=none), keeps legacy 20 MiB cap and direct sandbox path."""
+    """Ingest (16 MiB hold) and sandbox chunked writes (8 MiB hold) share one 32 MiB per-worker ByteBudget."""
+    import hashlib
+    from src.dalton import channel_attachments as ca_mod
+
+    mib = 1024 * 1024
+    # 9 MiB per file -> multipart ingest + 4 MiB sandbox chunked write
+    one_mib = b"Z" * mib
+    expected_sha = hashlib.sha256(one_mib * 9).hexdigest()
+
+    sandbox, _ = _make_attachment_sandbox_stub()
+    _patch_attachment_workspace(monkeypatch, ca_mod, sandbox)
+
+    budget = ca_mod._get_attachment_byte_budget()
+    observed_bytes: list[int] = []
+    max_active_ingest = {"cur": 0, "peak": 0}
+
+    def _open_mp(key: str, *, content_type: str) -> str:
+        return f"mp-{key}"
+
+    def _upload_part(
+        key: str,
+        upload_id: str,
+        *,
+        part_number: int,
+        data: bytes,
+        content_md5: str,
+    ) -> str:
+        observed_bytes.append(budget._bytes)
+        return f'"e-{part_number}"'
+
+    def _complete_mp(key: str, upload_id: str, parts: list[tuple[int, str]]) -> bool:
+        return True
+
+    def _delete_obj(key: str) -> bool:
+        return True
+
+    def _get_bytes_range(key: str, start: int, length: int) -> bytes:
+        observed_bytes.append(budget._bytes)
+        return b"Z" * length
+
+    async def _registered_blobs(user_id: str, sha256s: list[str]) -> set[str]:
+        return set()
+
+    async def _store_blob_by_copy(
+        user_id: str, sha256: str, src_key: str, size: int
+    ) -> datetime:
+        return datetime.now(timezone.utc)
+
+    _patch_storage_autospec(
+        monkeypatch,
+        ca_mod,
+        {
+            "is_storage_enabled": lambda: True,
+            "multipart_enabled": lambda: True,
+            "open_multipart_upload": _open_mp,
+            "upload_part": _upload_part,
+            "complete_multipart_upload": _complete_mp,
+            "delete_object": _delete_obj,
+            "get_bytes_range": _get_bytes_range,
+            "registered_blobs": _registered_blobs,
+            "store_blob_by_copy": _store_blob_by_copy,
+        },
+    )
+    monkeypatch.setattr(ca_mod, "sandbox_pulls_from_store", lambda _s: False)
+
+    async def _slow_stream():
+        max_active_ingest["cur"] += 1
+        max_active_ingest["peak"] = max(max_active_ingest["peak"], max_active_ingest["cur"])
+        try:
+            for _ in range(9):
+                await asyncio.sleep(0.002)
+                yield one_mib
+        finally:
+            max_active_ingest["cur"] -= 1
+
+    results = await asyncio.gather(
+        *[
+            ca_mod.upload_channel_attachment_stream(
+                request=_StreamingStubRequest(_slow_stream, headers={"content-length": str(9 * mib)}),  # type: ignore[arg-type]
+                x_user_id="user-attach-1",
+                workspace_id="ws-attach-1",
+                path=f"uploads/feishu/om_conc_{idx}/file.bin",
+                platform="feishu",
+            )
+            for idx in range(4)
+        ]
+    )
+    assert all(isinstance(r, dict) and r["sha256"] == expected_sha for r in results)
+    assert observed_bytes
+    assert max(observed_bytes) <= ca_mod.CHANNEL_ATTACHMENT_BUDGET_BYTES
+    assert max_active_ingest["peak"] <= 2  # 2 * 16 MiB = 32 MiB ceiling
+    assert budget._bytes == 0
+    assert budget._files == 0
+
+
+@pytest.mark.asyncio
+async def test_channel_attachment_storage_disabled_uses_legacy_20mb_and_50mb_total_with_2x_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When STORAGE_PROVIDER=none, keeps 20 MiB single / 50 MiB total limits and holds 2x peak in ByteBudget."""
     from src.dalton import channel_attachments as ca_mod
 
     mib = 1024 * 1024
     sandbox, sbx_rec = _make_attachment_sandbox_stub()
     _patch_attachment_workspace(monkeypatch, ca_mod, sandbox)
 
-    monkeypatch.setattr(ca_mod.storage, "is_storage_enabled", lambda: False)
-    monkeypatch.setattr(ca_mod.storage, "multipart_enabled", lambda: False)
+    _patch_storage_autospec(
+        monkeypatch,
+        ca_mod,
+        {
+            "is_storage_enabled": lambda: False,
+            "multipart_enabled": lambda: False,
+        },
+    )
 
     cap, use_blobs = ca_mod.resolve_inbound_attachment_cap("feishu", sandbox=sandbox)
     assert cap == 20 * mib
     assert use_blobs is False
+    assert ca_mod.resolve_inbound_total_cap("feishu", use_blob_streaming=False) == 50 * mib
+    # Step 1 keeps Discord at 20 MiB even when blobs are enabled
+    discord_cap, _ = ca_mod.resolve_inbound_attachment_cap(
+        "discord", blobs_on=True, multipart_on=True
+    )
+    assert discord_cap == 20 * mib
 
-    # 21 MiB rejected under legacy 20 MiB cap
+    # 21 MiB rejected under legacy 20 MiB per-file cap
     async def _stream_21mb():
         chunk = b"C" * mib
         for _ in range(21):
@@ -10873,18 +11309,62 @@ async def test_channel_attachment_storage_disabled_uses_legacy_20mb_cap(
     assert exc_legacy.value.detail["max_bytes"] == 20 * mib
     assert "20 MB" in exc_legacy.value.detail["message"]
 
-    # 2 MiB succeeds via legacy direct sandbox write with zero S3 calls
+    # 3rd 19 MiB file (prior_bytes=38 MiB) rejected under legacy 50 MiB per-message total cap
+    async def _stream_19mb():
+        chunk = b"C" * mib
+        for _ in range(19):
+            yield chunk
+
+    with pytest.raises(HTTPException) as exc_total:
+        await ca_mod.upload_channel_attachment_stream(
+            request=_StreamingStubRequest(  # type: ignore[arg-type]
+                _stream_19mb,
+                headers={"content-length": str(19 * mib)},
+            ),
+            x_user_id="user-attach-1",
+            workspace_id="ws-attach-1",
+            path="uploads/feishu/om_4b/third-19mb.pdf",
+            platform="feishu",
+            prior_bytes=38 * mib,
+        )
+    assert exc_total.value.status_code == 413
+    assert exc_total.value.detail["code"] == "attachment_total_too_large"
+    assert exc_total.value.detail["max_bytes"] == 50 * mib
+    assert "50 MB" in exc_total.value.detail["message"]
+
+    # 2 MiB succeeds via legacy direct sandbox write with zero S3 calls and 2x peak memory hold
     def _fail_if_s3_called(*args: Any, **kwargs: Any):
         raise AssertionError("Object storage should not be called when STORAGE_PROVIDER=none")
 
-    monkeypatch.setattr(ca_mod.storage, "open_multipart_upload", _fail_if_s3_called)
-    monkeypatch.setattr(ca_mod, "store_blob", _fail_if_s3_called)
+    _patch_storage_autospec(
+        monkeypatch,
+        ca_mod,
+        {
+            "open_multipart_upload": _fail_if_s3_called,
+            "store_blob": _fail_if_s3_called,
+        },
+    )
+
+    held_sizes: list[int | None] = []
+    real_budget = ca_mod.held_bytes_budget()
+    orig_hold = real_budget.hold
+
+    @asynccontextmanager
+    async def _spy_hold(size: int | None):
+        held_sizes.append(size)
+        async with orig_hold(size):
+            yield
+
+    monkeypatch.setattr(real_budget, "hold", _spy_hold)
 
     async def _stream_2mb():
         yield b"D" * (2 * mib)
 
     res = await ca_mod.upload_channel_attachment_stream(
-        request=_StreamingStubRequest(_stream_2mb),  # type: ignore[arg-type]
+        request=_StreamingStubRequest(  # type: ignore[arg-type]
+            _stream_2mb,
+            headers={"content-length": str(2 * mib)},
+        ),
         x_user_id="user-attach-1",
         workspace_id="ws-attach-1",
         path="uploads/feishu/om_5/legacy-small.pdf",
@@ -10893,9 +11373,22 @@ async def test_channel_attachment_storage_disabled_uses_legacy_20mb_cap(
     assert isinstance(res, dict)
     assert res["size"] == 2 * mib
     assert res["stored_in_blob"] is False
+    assert res["max_total_bytes"] == 50 * mib
+    assert held_sizes == [4 * mib]  # 2x bytearray + bytes peak
     assert sbx_rec["aupload_calls"] == [
         ("/home/workspace/uploads/feishu/om_5/legacy-small.pdf", 2 * mib)
     ]
+
+    # Chunked transfer (no Content-Length) charges 2 * 20 MiB = 40 MiB peak
+    res_chunked = await ca_mod.upload_channel_attachment_stream(
+        request=_StreamingStubRequest(_stream_2mb),  # type: ignore[arg-type]
+        x_user_id="user-attach-1",
+        workspace_id="ws-attach-1",
+        path="uploads/feishu/om_5b/legacy-chunked.pdf",
+        platform="feishu",
+    )
+    assert res_chunked["size"] == 2 * mib
+    assert held_sizes == [4 * mib, 40 * mib]
 
 
 @pytest.mark.asyncio
@@ -10910,17 +11403,24 @@ async def test_channel_attachment_small_file_direct_blob_and_weixin_double_lock(
     _patch_attachment_workspace(monkeypatch, ca_mod, sandbox)
 
     stored_blobs: list[tuple[str, str, int]] = []
-    monkeypatch.setattr(ca_mod.storage, "is_storage_enabled", lambda: True)
-    monkeypatch.setattr(ca_mod.storage, "multipart_enabled", lambda: True)
 
     async def _registered(_uid: str, _shas: list[str]) -> set[str]:
         return set()
 
-    async def _store_blob(uid: str, sha: str, data: bytes) -> None:
+    async def _store_blob(uid: str, sha: str, data: bytes) -> datetime:
         stored_blobs.append((uid, sha, len(data)))
+        return datetime.now(timezone.utc)
 
-    monkeypatch.setattr(ca_mod, "registered_blobs", _registered)
-    monkeypatch.setattr(ca_mod, "store_blob", _store_blob)
+    _patch_storage_autospec(
+        monkeypatch,
+        ca_mod,
+        {
+            "is_storage_enabled": lambda: True,
+            "multipart_enabled": lambda: True,
+            "registered_blobs": _registered,
+            "store_blob": _store_blob,
+        },
+    )
 
     async def _small_stream():
         yield b"hello-attachment"
@@ -10975,6 +11475,11 @@ async def test_channel_attachment_small_file_direct_blob_and_weixin_double_lock(
     assert wx_res.status_code == 409
     assert json.loads(wx_res.body.decode("utf-8"))["code"] == "weixin_account_rotated"
     assert wx_calls["n"] == 3
+    # Weixin staging file was also placed at workspace root `.wsfiles-relay-wx-*` and cleaned up
+    assert any(
+        p.startswith("/home/workspace/.wsfiles-relay-wx-")
+        for p, _ in sbx_rec["aupload_calls"]
+    )
     assert any("rm -f --" in cmd for cmd in sbx_rec["exec_cmds"])
 
 

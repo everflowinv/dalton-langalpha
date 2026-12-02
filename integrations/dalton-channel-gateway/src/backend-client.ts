@@ -1513,6 +1513,7 @@ export interface UploadWorkspaceFileStreamParams {
   stream: ReadableStream<Uint8Array>;
   mimeType: string;
   contentLength?: number;
+  priorBytes?: number;
   signal?: AbortSignal;
   weixinContext?: WorkspaceUploadWeixinContext;
 }
@@ -1524,6 +1525,7 @@ export interface UploadWorkspaceFileStreamResult {
   sha256: string;
   filename?: string;
   stored_in_blob?: boolean;
+  max_total_bytes?: number;
 }
 
 export interface BackendClient {
@@ -3112,6 +3114,13 @@ export class HttpBackendClient implements BackendClient {
     url.searchParams.set("path", params.workspacePath);
     url.searchParams.set("filename", params.filename);
     url.searchParams.set("platform", params.platform);
+    if (
+      typeof params.priorBytes === "number" &&
+      Number.isFinite(params.priorBytes) &&
+      params.priorBytes > 0
+    ) {
+      url.searchParams.set("prior_bytes", String(Math.floor(params.priorBytes)));
+    }
 
     const extraHeaders: Record<string, string> = {
       "Content-Type": params.mimeType || "application/octet-stream",

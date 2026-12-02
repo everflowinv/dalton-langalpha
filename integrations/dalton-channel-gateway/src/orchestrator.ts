@@ -109,8 +109,10 @@ import {
   INTERNAL_REPLAY_NEEDED_OUTCOMES,
   type InterruptActionRequest,
   isSupportedPlatform,
+  MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_COUNT,
   MAX_INLINE_IMAGE_BYTES,
+  MAX_TOTAL_ATTACHMENT_BYTES,
   type NativeAutocompleteChoice,
   type NativeAutocompleteInteractionEvent,
   type NativeCommandInteractionEvent,
@@ -3156,6 +3158,10 @@ export class ChannelGatewayOrchestrator {
       }
 
       const channelLimits = getChannelAttachmentLimits(event.platform);
+      let effectiveInboundFileBytes = channelLimits.inboundFileBytes;
+      let effectiveInboundFileLabel = channelLimits.inboundFileLabel;
+      let effectiveInboundTotalBytes = channelLimits.inboundTotalBytes;
+      let effectiveInboundTotalLabel = channelLimits.inboundTotalLabel;
       const findSafeFetchError = (err: unknown): SafeFetchError | null => {
         let cur: unknown = err;
         for (let depth = 0; depth < 4 && cur; depth += 1) {
@@ -3170,14 +3176,25 @@ export class ChannelGatewayOrchestrator {
         }
         return null;
       };
-      const extractBackendLimitLabel = (err: BackendHttpError): string => {
+      const extractBackend413Info = (
+        err: BackendHttpError,
+      ): { code: string; limitLabel: string } => {
         const body = err.body as
           | {
+              code?: unknown;
               max_bytes?: unknown;
-              detail?: { max_bytes?: unknown } | string;
+              detail?: { code?: unknown; max_bytes?: unknown } | string;
             }
           | null
           | undefined;
+        const code =
+          typeof body?.code === "string"
+            ? body.code
+            : typeof body?.detail === "object" &&
+                body.detail !== null &&
+                typeof body.detail.code === "string"
+              ? body.detail.code
+              : "";
         const rawMax =
           typeof body?.max_bytes === "number"
             ? body.max_bytes
@@ -3186,9 +3203,17 @@ export class ChannelGatewayOrchestrator {
                 typeof body.detail.max_bytes === "number"
               ? body.detail.max_bytes
               : null;
-        return rawMax && rawMax > 0
-          ? formatAttachmentSizeLimit(rawMax)
-          : channelLimits.inboundFileLabel;
+        const fallbackLabel =
+          code === "attachment_total_too_large"
+            ? effectiveInboundTotalLabel
+            : effectiveInboundFileLabel;
+        return {
+          code,
+          limitLabel:
+            rawMax && rawMax > 0
+              ? formatAttachmentSizeLimit(rawMax)
+              : fallbackLabel,
+        };
       };
 
       const uploaded: UploadedAttachmentRecord[] = [...alreadyUploaded];
@@ -3206,20 +3231,20 @@ export class ChannelGatewayOrchestrator {
         const descriptorIndex = alreadyUploaded.length + remainingIndex;
         if (
           desc.sizeBytes !== undefined &&
-          desc.sizeBytes > channelLimits.inboundFileBytes
+          desc.sizeBytes > effectiveInboundFileBytes
         ) {
           return {
             ok: false,
-            errorMessage: `Attachment "${desc.filename}" exceeds the ${channelLimits.inboundFileLabel} per-file limit.`,
+            errorMessage: `Attachment "${desc.filename}" exceeds the ${effectiveInboundFileLabel} per-file limit.`,
           };
         }
         if (
           desc.sizeBytes !== undefined &&
-          totalBytes + desc.sizeBytes > channelLimits.inboundTotalBytes
+          totalBytes + desc.sizeBytes > effectiveInboundTotalBytes
         ) {
           return {
             ok: false,
-            errorMessage: `Total attachment size exceeds the ${channelLimits.inboundTotalLabel} per-message limit.`,
+            errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
           };
         }
 
@@ -3242,7 +3267,7 @@ export class ChannelGatewayOrchestrator {
           if (safeErr?.code === "size_exceeded") {
             return {
               ok: false,
-              errorMessage: `Attachment "${desc.filename}" exceeds the ${channelLimits.inboundFileLabel} per-file limit.`,
+              errorMessage: `Attachment "${desc.filename}" exceeds the ${effectiveInboundFileLabel} per-file limit.`,
             };
           }
           throw err;
@@ -3284,12 +3309,12 @@ export class ChannelGatewayOrchestrator {
           desc.mimeType ||
           "application/octet-stream"
         ).toLowerCase();
-        const remainingTotalBudget = channelLimits.inboundTotalBytes - totalBytes;
+        const remainingTotalBudget = effectiveInboundTotalBytes - totalBytes;
         if (remainingTotalBudget <= 0) {
           await cancelDownloadedStream();
           return {
             ok: false,
-            errorMessage: `Total attachment size exceeds the ${channelLimits.inboundTotalLabel} per-message limit.`,
+            errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
           };
         }
 
@@ -3303,12 +3328,12 @@ export class ChannelGatewayOrchestrator {
         if (canStreamToBackend && downloaded.stream) {
           if (
             downloaded.sizeBytes !== undefined &&
-            downloaded.sizeBytes > channelLimits.inboundFileBytes
+            downloaded.sizeBytes > effectiveInboundFileBytes
           ) {
             await cancelDownloadedStream();
             return {
               ok: false,
-              errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${channelLimits.inboundFileLabel} per-file limit.`,
+              errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${effectiveInboundFileLabel} per-file limit.`,
             };
           }
           if (
@@ -3318,16 +3343,16 @@ export class ChannelGatewayOrchestrator {
             await cancelDownloadedStream();
             return {
               ok: false,
-              errorMessage: `Total attachment size exceeds the ${channelLimits.inboundTotalLabel} per-message limit.`,
+              errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
             };
           }
 
           const streamCapBytes = Math.min(
-            channelLimits.inboundFileBytes,
+            effectiveInboundFileBytes,
             remainingTotalBudget,
           );
           const totalLimitIsTighter =
-            remainingTotalBudget < channelLimits.inboundFileBytes;
+            remainingTotalBudget < effectiveInboundFileBytes;
           let streamedBytes = 0;
           let inlineChunks: Buffer[] | null = INLINE_IMAGE_MIME_TYPES.has(
             mimeType,
@@ -3381,6 +3406,7 @@ export class ChannelGatewayOrchestrator {
               stream: guardedStream,
               mimeType,
               contentLength: downloaded.sizeBytes,
+              priorBytes: totalBytes,
               signal: weixinTaskController?.signal,
               weixinContext: weixinUploadContext,
             });
@@ -3388,6 +3414,36 @@ export class ChannelGatewayOrchestrator {
               typeof uploadRes?.size === "number" && Number.isFinite(uploadRes.size)
                 ? uploadRes.size
                 : streamedBytes;
+            if (uploadRes?.stored_in_blob === false) {
+              effectiveInboundFileBytes = Math.min(
+                effectiveInboundFileBytes,
+                MAX_ATTACHMENT_BYTES,
+              );
+              effectiveInboundFileLabel = formatAttachmentSizeLimit(
+                effectiveInboundFileBytes,
+              );
+              const legacyTotalCap =
+                typeof uploadRes.max_total_bytes === "number" &&
+                uploadRes.max_total_bytes > 0
+                  ? uploadRes.max_total_bytes
+                  : MAX_TOTAL_ATTACHMENT_BYTES;
+              effectiveInboundTotalBytes = Math.min(
+                effectiveInboundTotalBytes,
+                legacyTotalCap,
+              );
+              effectiveInboundTotalLabel = formatAttachmentSizeLimit(
+                effectiveInboundTotalBytes,
+              );
+            } else if (
+              typeof uploadRes?.max_total_bytes === "number" &&
+              uploadRes.max_total_bytes > 0 &&
+              uploadRes.max_total_bytes < effectiveInboundTotalBytes
+            ) {
+              effectiveInboundTotalBytes = uploadRes.max_total_bytes;
+              effectiveInboundTotalLabel = formatAttachmentSizeLimit(
+                effectiveInboundTotalBytes,
+              );
+            }
           } catch (uploadErr) {
             inlineChunks = null;
             if (
@@ -3421,23 +3477,29 @@ export class ChannelGatewayOrchestrator {
             if (safeErr?.code === "size_exceeded") {
               if (
                 totalLimitIsTighter &&
-                streamedBytes <= channelLimits.inboundFileBytes
+                streamedBytes <= effectiveInboundFileBytes
               ) {
                 return {
                   ok: false,
-                  errorMessage: `Total attachment size exceeds the ${channelLimits.inboundTotalLabel} per-message limit.`,
+                  errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
                 };
               }
               return {
                 ok: false,
-                errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${channelLimits.inboundFileLabel} per-file limit.`,
+                errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${effectiveInboundFileLabel} per-file limit.`,
               };
             }
             if (
               uploadErr instanceof BackendHttpError &&
               uploadErr.status === 413
             ) {
-              const limitLabel = extractBackendLimitLabel(uploadErr);
+              const { code, limitLabel } = extractBackend413Info(uploadErr);
+              if (code === "attachment_total_too_large") {
+                return {
+                  ok: false,
+                  errorMessage: `Total attachment size exceeds the ${limitLabel} per-message limit.`,
+                };
+              }
               return {
                 ok: false,
                 errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${limitLabel} per-file limit.`,
@@ -3459,14 +3521,21 @@ export class ChannelGatewayOrchestrator {
             inlineChunks = null;
           }
         } else {
+          const bufferFileLimitBytes = Math.min(
+            effectiveInboundFileBytes,
+            MAX_ATTACHMENT_BYTES,
+          );
+          const bufferFileLimitLabel = formatAttachmentSizeLimit(
+            bufferFileLimitBytes,
+          );
           let contentBuffer = downloaded.content;
           if (downloaded.stream) {
             const streamCapBytes = Math.min(
-              channelLimits.inboundFileBytes,
+              bufferFileLimitBytes,
               remainingTotalBudget,
             );
             const totalLimitIsTighter =
-              remainingTotalBudget < channelLimits.inboundFileBytes;
+              remainingTotalBudget < bufferFileLimitBytes;
             try {
               contentBuffer = await readStreamWithLimit(downloaded.stream, {
                 maxBytes: streamCapBytes,
@@ -3485,12 +3554,12 @@ export class ChannelGatewayOrchestrator {
                 if (totalLimitIsTighter) {
                   return {
                     ok: false,
-                    errorMessage: `Total attachment size exceeds the ${channelLimits.inboundTotalLabel} per-message limit.`,
+                    errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
                   };
                 }
                 return {
                   ok: false,
-                  errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${channelLimits.inboundFileLabel} per-file limit.`,
+                  errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${bufferFileLimitLabel} per-file limit.`,
                 };
               }
               throw streamErr;
@@ -3498,16 +3567,16 @@ export class ChannelGatewayOrchestrator {
           }
 
           byteLength = contentBuffer.byteLength;
-          if (byteLength > channelLimits.inboundFileBytes) {
+          if (byteLength > bufferFileLimitBytes) {
             return {
               ok: false,
-              errorMessage: `Attachment "${downloaded.filename}" exceeds the ${channelLimits.inboundFileLabel} per-file limit.`,
+              errorMessage: `Attachment "${downloaded.filename}" exceeds the ${bufferFileLimitLabel} per-file limit.`,
             };
           }
-          if (totalBytes + byteLength > channelLimits.inboundTotalBytes) {
+          if (totalBytes + byteLength > effectiveInboundTotalBytes) {
             return {
               ok: false,
-              errorMessage: `Total attachment size exceeds the ${channelLimits.inboundTotalLabel} per-message limit.`,
+              errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
             };
           }
           totalBytes += byteLength;
@@ -3558,7 +3627,13 @@ export class ChannelGatewayOrchestrator {
                 uploadErr instanceof BackendHttpError &&
                 uploadErr.status === 413
               ) {
-                const limitLabel = extractBackendLimitLabel(uploadErr);
+                const { code, limitLabel } = extractBackend413Info(uploadErr);
+                if (code === "attachment_total_too_large") {
+                  return {
+                    ok: false,
+                    errorMessage: `Total attachment size exceeds the ${limitLabel} per-message limit.`,
+                  };
+                }
                 return {
                   ok: false,
                   errorMessage: `Attachment "${downloaded.filename}" exceeds the ${limitLabel} per-file limit.`,
@@ -3582,7 +3657,13 @@ export class ChannelGatewayOrchestrator {
                 uploadErr instanceof BackendHttpError &&
                 uploadErr.status === 413
               ) {
-                const limitLabel = extractBackendLimitLabel(uploadErr);
+                const { code, limitLabel } = extractBackend413Info(uploadErr);
+                if (code === "attachment_total_too_large") {
+                  return {
+                    ok: false,
+                    errorMessage: `Total attachment size exceeds the ${limitLabel} per-message limit.`,
+                  };
+                }
                 return {
                   ok: false,
                   errorMessage: `Attachment "${downloaded.filename}" exceeds the ${limitLabel} per-file limit.`,
@@ -11933,7 +12014,8 @@ export class ChannelGatewayOrchestrator {
         ...uniqueDeliverables.filter((item) => !isMentioned(item)),
       ];
 
-      const outboundLimits = getChannelAttachmentLimits(params.platform);
+      // Step 1 keeps outbound planning aligned with delivery-service (20 MiB / 50 MiB);
+      // Step 2 switches outbound planning and downloads to per-channel streaming limits.
       const maxAutoAttach = params.platform === "weixin" ? 3 : 5;
       const filesToAttach: Array<{ path: string; workspace_id: string | null }> =
         [];
@@ -11949,10 +12031,10 @@ export class ChannelGatewayOrchestrator {
         const lowerPath = item.path.toLowerCase();
         const isHtml =
           lowerPath.endsWith(".html") || lowerPath.endsWith(".htm");
-        const tooLargeSingle = item.size > outboundLimits.outboundFileBytes;
+        const tooLargeSingle = item.size > MAX_ATTACHMENT_BYTES;
         const exceedsCap = filesToAttach.length >= maxAutoAttach;
         const exceedsTotalBytes =
-          plannedBytes + item.size > outboundLimits.outboundTotalBytes;
+          plannedBytes + item.size > MAX_TOTAL_ATTACHMENT_BYTES;
 
         if (isHtml || tooLargeSingle || exceedsCap || exceedsTotalBytes) {
           linkOnlyFiles.push({

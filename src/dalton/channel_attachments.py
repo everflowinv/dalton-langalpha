@@ -3,11 +3,18 @@
 Receives inbound attachment bytes from ``PUT /api/v1/dalton/channels/internal/attachments/upload``
 without materializing large files in backend memory:
 
-- Bounded worker concurrency via ``Semaphore(4)`` (at most ``4 * 8 MiB = 32 MiB``
-  of in-flight part buffers per backend worker process).
+- Shared per-worker ``ByteBudget`` (``32 MiB``, max 4 concurrent holders) covers
+  both bucket ingest and sandbox chunked writes:
+  - Bucket ingest charges ``2 * PART_BYTES = 16 MiB`` (accounting for the
+    ``8 MiB`` ``bytearray`` plus the transient ``bytes(part_buf)`` copy on flush;
+    small ``<= 4 MiB`` uploads keep this hold across their inline sandbox write
+    so no bytes escape the budget).
+  - Sandbox chunked fallback charges ``2 * SANDBOX_CHUNK_BYTES = 8 MiB``
+    (accounting for the ``4 MiB`` range-read chunk plus its upload transport copy).
 - When main object storage with S3 multipart support is enabled:
-  - Enforces the per-channel inbound cap (Feishu 100 MiB, Discord 100 MiB,
-    Weixin 20 MiB), further bounded by ``RELAY_MAX_BYTES`` and ``scan_cap_bytes``.
+  - Enforces per-channel inbound limits (Step 1: Feishu 100 MiB / 200 MiB total;
+    Discord & Weixin stay at 20 MiB / 50 MiB total until streaming lands in Step 2),
+    further bounded by ``RELAY_MAX_BYTES`` and ``scan_cap_bytes``.
   - ``<= 8 MiB`` uploads directly to ``blobs/{storage_user_id}/{sha256}`` and
     registers ``workspace_file_blobs``.
   - ``> 8 MiB`` streams fixed ``8 MiB`` parts to ``uploads/{storage_user_id}/{upload_id}``
@@ -16,11 +23,15 @@ without materializing large files in backend memory:
     ``blobs/{storage_user_id}/{sha256}`` and registers ``workspace_file_blobs``
     so end-of-turn ``sync_to_db`` skips re-uploading the same digest.
   - Materializes into the live sandbox via ``pull_direct`` when direct pull is
-    available, or via bounded ``4 MiB`` range chunks with descriptor-pinned
-    SHA-256 verification and atomic rename (preserving Weixin double-lock guards).
+    available, or via bounded ``4 MiB`` range chunks staged at workspace-root
+    ``.wsfiles-relay-*`` (excluded from backups by ``exclude_root_basename_prefixes``
+    and serialized against orphan sweeps via ``relay_transfer_lock``), with
+    non-retried (``RetryPolicy.UNSAFE``) append/publish commands, full retry from
+    scratch on failure, descriptor-pinned SHA-256 verification, and atomic rename.
 - When main object storage is disabled (e.g. Core with ``STORAGE_PROVIDER=none``):
-  - Keeps the legacy 20 MiB per-file limit and writes directly to the sandbox
-    without touching object storage or ``workspace_file_blobs``.
+  - Keeps legacy 20 MiB per-file and 50 MiB per-message limits and writes directly
+    to the sandbox without touching object storage or ``workspace_file_blobs``,
+    charging ``held_bytes_budget()`` for the ``2x`` ``bytearray`` + ``bytes`` peak.
 """
 
 from __future__ import annotations
@@ -32,6 +43,7 @@ import hashlib
 import logging
 import posixpath
 import shlex
+from collections.abc import Awaitable, Callable
 from typing import Any
 import uuid
 
@@ -40,11 +52,16 @@ from fastapi.responses import JSONResponse
 
 from ptc_agent.core.paths import WorkspaceLayout, logged_path
 from ptc_agent.core.sandbox.retry import RetryPolicy
+from ptc_agent.core.sandbox.runtime import SandboxTransientError
 from src.dalton.database.weixin_multi_account import (
     has_weixin_upload_headers,
     verify_weixin_upload_headers,
 )
 from src.dalton.profile import is_core_profile
+from src.dalton.services.relay_staging_guard import (
+    relay_transfer_lock,
+    without_ambient_project,
+)
 from src.server.app.workspace_files._shared import (
     RoutePaths,
     _is_non_owner_blocked_path,
@@ -65,6 +82,7 @@ from src.server.database.workspace_file_blobs import (
 from src.server.models.workspace import served_from_mirror
 from src.server.services.artifacts.snapshot import keep_updated_after_change
 from src.server.services.persistence.transfer import (
+    ByteBudget,
     held_bytes_budget,
     pull_direct,
     sandbox_pulls_from_store,
@@ -87,27 +105,49 @@ _MIB = 1024 * 1024
 
 PART_BYTES = 8 * _MIB
 SANDBOX_CHUNK_BYTES = 4 * _MIB
-MAX_CONCURRENT_STREAM_UPLOADS = 4
-LEGACY_MAX_ATTACHMENT_BYTES = 20 * _MIB
+# Peak bytes held by one stream ingest: part_buf (<= 8 MiB) + bytes(part_buf) copy (<= 8 MiB).
+STREAM_INGEST_PEAK_BYTES = 2 * PART_BYTES
+# Peak bytes held by one sandbox chunk fallback: range-read chunk (<= 4 MiB) + upload copy (<= 4 MiB).
+SANDBOX_CHUNK_PEAK_BYTES = 2 * SANDBOX_CHUNK_BYTES
+# Shared per-worker byte budget across bucket ingest and sandbox chunked writes.
+CHANNEL_ATTACHMENT_BUDGET_BYTES = 32 * _MIB
+CHANNEL_ATTACHMENT_MAX_INFLIGHT = 4
+SANDBOX_FALLBACK_MAX_ATTEMPTS = 2
 
+LEGACY_MAX_ATTACHMENT_BYTES = 20 * _MIB
+LEGACY_MAX_TOTAL_ATTACHMENT_BYTES = 50 * _MIB
+
+# Step 1 effective inbound limits: Feishu is streamed end-to-end (100 MiB / 200 MiB);
+# Discord and Weixin keep their 20 MiB / 50 MiB buffered limits until Step 2.
 CHANNEL_INBOUND_MAX_BYTES: dict[str, int] = {
     "feishu": 100 * _MIB,
-    "discord": 100 * _MIB,
+    "discord": 20 * _MIB,
     "weixin": 20 * _MIB,
 }
+CHANNEL_INBOUND_TOTAL_MAX_BYTES: dict[str, int] = {
+    "feishu": 200 * _MIB,
+    "discord": 50 * _MIB,
+    "weixin": 50 * _MIB,
+}
 
-_stream_semaphores: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
+_attachment_budgets: dict[asyncio.AbstractEventLoop, ByteBudget] = {}
 
 
-def _get_stream_upload_semaphore() -> asyncio.Semaphore:
+class _SandboxStageRetryableError(Exception):
+    """Internal marker for a failed chunked sandbox write that should retry from scratch."""
+
+
+def _get_attachment_byte_budget() -> ByteBudget:
+    """Return this worker's shared ByteBudget covering bucket ingest and sandbox writes."""
     loop = asyncio.get_running_loop()
-    sem = _stream_semaphores.get(loop)
-    if sem is None:
-        _stream_semaphores.clear()
-        sem = _stream_semaphores[loop] = asyncio.Semaphore(
-            MAX_CONCURRENT_STREAM_UPLOADS
+    budget = _attachment_budgets.get(loop)
+    if budget is None:
+        _attachment_budgets.clear()
+        budget = _attachment_budgets[loop] = ByteBudget(
+            CHANNEL_ATTACHMENT_BUDGET_BYTES,
+            CHANNEL_ATTACHMENT_MAX_INFLIGHT,
         )
-    return sem
+    return budget
 
 
 def _format_limit_mb(limit_bytes: int) -> str:
@@ -123,6 +163,17 @@ def _too_large_error(limit_bytes: int) -> HTTPException:
             "code": "attachment_too_large",
             "max_bytes": limit_bytes,
             "message": f"Attachment exceeds the {_format_limit_mb(limit_bytes)} per-file limit.",
+        },
+    )
+
+
+def _total_too_large_error(total_limit_bytes: int) -> HTTPException:
+    return HTTPException(
+        status_code=413,
+        detail={
+            "code": "attachment_total_too_large",
+            "max_bytes": total_limit_bytes,
+            "message": f"Total attachment size exceeds the {_format_limit_mb(total_limit_bytes)} per-message limit.",
         },
     )
 
@@ -160,6 +211,21 @@ def resolve_inbound_attachment_cap(
         if scan_cap is not None:
             cap = min(cap, scan_cap)
     return cap, False
+
+
+def resolve_inbound_total_cap(
+    platform: str,
+    *,
+    use_blob_streaming: bool,
+) -> int:
+    """Return the effective per-message total inbound byte limit."""
+    normalized = str(platform or "").strip().lower()
+    channel_total = CHANNEL_INBOUND_TOTAL_MAX_BYTES.get(
+        normalized, LEGACY_MAX_TOTAL_ATTACHMENT_BYTES
+    )
+    if use_blob_streaming:
+        return channel_total
+    return min(LEGACY_MAX_TOTAL_ATTACHMENT_BYTES, channel_total)
 
 
 def _parse_declared_content_length(request: Request) -> int | None:
@@ -229,6 +295,7 @@ async def _exec_sandbox_command(
     cmd: str,
     *,
     timeout: int = 30,
+    retry_policy: RetryPolicy = RetryPolicy.SAFE,
 ) -> Any:
     runtime = getattr(sandbox, "runtime", None)
     runtime_call = getattr(sandbox, "_runtime_call", None)
@@ -237,7 +304,7 @@ async def _exec_sandbox_command(
             runtime.exec,
             cmd,
             timeout=timeout,
-            retry_policy=RetryPolicy.SAFE,
+            retry_policy=retry_policy,
         )
     return await sandbox.execute_bash_command(cmd)
 
@@ -261,7 +328,26 @@ async def _upload_sandbox_chunk(
             retry_policy=RetryPolicy.SAFE,
         )
         return True
-    return bool(await sandbox.aupload_file_bytes(target_path, chunk))
+    with without_ambient_project():
+        return bool(await sandbox.aupload_file_bytes(target_path, chunk))
+
+
+def _relay_stage_paths(
+    workspace_root: str,
+    *,
+    kind: str,
+) -> tuple[str, str]:
+    """Return ``(stage_path, part_path)`` at workspace root under ``.wsfiles-relay-*``.
+
+    Root-level ``.wsfiles-*`` entries are excluded from workspace backups
+    (``transfer.py::exclusion_spec``) and serialized against orphan sweeps by
+    ``relay_transfer_lock(sandbox, workspace_root)``.
+    """
+    root = workspace_root.rstrip("/")
+    tag = uuid.uuid4().hex[:16]
+    stage_path = f"{root}/.wsfiles-relay-{kind}-{tag}"
+    part_path = f"{root}/.wsfiles-relay-{kind}-part-{tag}"
+    return stage_path, part_path
 
 
 def _build_verify_and_publish_script(
@@ -293,6 +379,9 @@ def _build_verify_and_publish_script(
         "        os.fchmod(fd, 0o644)\n"
         "    except (AttributeError, OSError):\n"
         "        os.chmod(stage, 0o644)\n"
+        "    parent = os.path.dirname(target)\n"
+        "    if parent:\n"
+        "        os.makedirs(parent, exist_ok=True)\n"
         "    if os.path.isdir(target):\n"
         "        sys.exit(3)\n"
         "    os.replace(stage, target)\n"
@@ -306,21 +395,135 @@ def _build_verify_and_publish_script(
     )
 
 
+async def _cleanup_sandbox_stage_files(
+    sandbox: Any,
+    *paths: str,
+    label: str,
+) -> None:
+    quoted = " ".join(shlex.quote(p) for p in paths if p)
+    if not quoted:
+        return
+    try:
+        res = await asyncio.shield(
+            _exec_sandbox_command(
+                sandbox,
+                f"rm -f -- {quoted}",
+                timeout=15,
+                retry_policy=RetryPolicy.SAFE,
+            )
+        )
+        if not _cmd_succeeded(res):
+            logger.warning(
+                "Cleanup command failed for %s (%s)",
+                label,
+                logged_path(paths[0]),
+            )
+    except Exception as cleanup_exc:
+        logger.warning(
+            "Failed to clean up %s (%s): %s",
+            label,
+            logged_path(paths[0]),
+            cleanup_exc,
+        )
+
+
+async def _write_inline_to_sandbox(
+    sandbox: Any,
+    *,
+    workspace_root: str,
+    normalized_path: str,
+    inline_bytes: bytes,
+    request: Request,
+    x_user_id: str,
+) -> JSONResponse | None:
+    """Write an already-in-memory ``<= 4 MiB`` payload to the sandbox while still under budget."""
+    if not has_weixin_upload_headers(request):
+        ok = await sandbox.aupload_file_bytes(normalized_path, inline_bytes)
+        if not ok:
+            raise HTTPException(status_code=500, detail="Upload failed")
+        return None
+
+    lock_path = (
+        sandbox.normalize_path(normalized_path)
+        if hasattr(sandbox, "normalize_path")
+        else normalized_path
+    )
+    lock_cm = (
+        sandbox.path_write_lock(lock_path)
+        if hasattr(sandbox, "path_write_lock")
+        else contextlib.nullcontext()
+    )
+    async with lock_cm:
+        guard_resp = await _check_weixin_upload_guard(request, x_user_id)
+        if guard_resp is not None:
+            return guard_resp
+
+        async with relay_transfer_lock(sandbox, workspace_root):
+            stage_path, _ = _relay_stage_paths(workspace_root, kind="wx")
+            target_parent = posixpath.dirname(normalized_path)
+            published = False
+            try:
+                with without_ambient_project():
+                    ok = await sandbox.aupload_file_bytes(stage_path, inline_bytes)
+                if not ok:
+                    raise HTTPException(status_code=500, detail="Upload failed")
+
+                post_guard_resp = await _check_weixin_upload_guard(request, x_user_id)
+                if post_guard_resp is not None:
+                    return post_guard_resp
+
+                mkdir_part = (
+                    f"mkdir -p -- {shlex.quote(target_parent)} && "
+                    if target_parent
+                    else ""
+                )
+                pub_cmd = (
+                    f"{mkdir_part}[ ! -d {shlex.quote(normalized_path)} ] && "
+                    f"mv -f {shlex.quote(stage_path)} {shlex.quote(normalized_path)}"
+                )
+                pub_res = await _exec_sandbox_command(
+                    sandbox,
+                    pub_cmd,
+                    timeout=30,
+                    retry_policy=RetryPolicy.UNSAFE,
+                )
+                if not _cmd_succeeded(pub_res):
+                    raise HTTPException(
+                        status_code=500,
+                        detail="Failed to publish staged Weixin upload",
+                    )
+                published = True
+            finally:
+                if not published:
+                    await _cleanup_sandbox_stage_files(
+                        sandbox, stage_path, label="staged Weixin upload"
+                    )
+    return None
+
+
 async def _stream_request_to_blob(
     request: Request,
     *,
     blob_owner_id: str,
     upload_cap: int,
+    total_cap: int,
+    prior_bytes: int,
     declared_length: int | None,
-) -> tuple[int, str, str, bytes | None]:
+    on_inline_ready: Callable[[bytes], Awaitable[JSONResponse | None]] | None = None,
+) -> tuple[int, str, str, bool, JSONResponse | None]:
     """Stream ``request.stream()`` into main bucket in ``<= 8 MiB`` parts and register blob.
 
-    Returns ``(total_bytes, sha256_hex, blob_object_key, inline_bytes_if_small)``.
-    ``inline_bytes_if_small`` is non-None only when ``total_bytes <= SANDBOX_CHUNK_BYTES``
-    (4 MiB) so small uploads avoid an extra object-storage read when writing to the sandbox.
+    Returns ``(total_bytes, sha256_hex, blob_object_key, wrote_inline, guard_resp)``.
+    When ``total_bytes <= SANDBOX_CHUNK_BYTES`` (4 MiB) and ``on_inline_ready`` is
+    provided, the inline write executes before the ingest ``ByteBudget`` hold is
+    released so the payload never lives in memory outside the worker budget.
     """
-    sem = _get_stream_upload_semaphore()
-    async with sem:
+    remaining_total = max(0, total_cap - prior_bytes)
+    effective_cap = min(upload_cap, remaining_total)
+    total_is_tighter = remaining_total < upload_cap
+
+    budget = _get_attachment_byte_budget()
+    async with budget.hold(STREAM_INGEST_PEAK_BYTES):
         sha256_hasher = hashlib.sha256()
         total_bytes = 0
         part_buf = bytearray()
@@ -368,8 +571,20 @@ async def _stream_request_to_blob(
                     continue
                 view = memoryview(raw_chunk)
                 chunk_len = len(view)
-                if total_bytes + chunk_len > upload_cap:
-                    raise _too_large_error(upload_cap)
+                if declared_length is not None and total_bytes + chunk_len > declared_length:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Attachment stream exceeded declared Content-Length "
+                            f"({declared_length} bytes)"
+                        ),
+                    )
+                if total_bytes + chunk_len > effective_cap:
+                    raise (
+                        _total_too_large_error(total_cap)
+                        if total_is_tighter
+                        else _too_large_error(upload_cap)
+                    )
                 total_bytes += chunk_len
                 sha256_hasher.update(view)
 
@@ -403,12 +618,13 @@ async def _stream_request_to_blob(
                 already = await registered_blobs(blob_owner_id, [sha256_hex])
                 if sha256_hex not in already:
                     await store_blob(blob_owner_id, sha256_hex, single_payload)
-                inline_bytes = (
-                    single_payload
-                    if total_bytes <= SANDBOX_CHUNK_BYTES
-                    else None
-                )
-                return total_bytes, sha256_hex, final_blob_key, inline_bytes
+                wrote_inline = False
+                guard_resp: JSONResponse | None = None
+                if on_inline_ready is not None and total_bytes <= SANDBOX_CHUNK_BYTES:
+                    guard_resp = await on_inline_ready(single_payload)
+                    wrote_inline = True
+                del single_payload
+                return total_bytes, sha256_hex, final_blob_key, wrote_inline, guard_resp
 
             if part_buf:
                 tail = bytes(part_buf)
@@ -439,26 +655,46 @@ async def _stream_request_to_blob(
                 )
 
             try:
-                await asyncio.to_thread(storage.delete_object, upload_obj_key)
+                deleted = await asyncio.to_thread(storage.delete_object, upload_obj_key)
+                if not deleted:
+                    logger.warning(
+                        "Best-effort cleanup delete_object returned False for temp upload key %s",
+                        upload_obj_key,
+                    )
             except Exception as cleanup_exc:
                 logger.warning(
                     "Best-effort cleanup of temp upload key %s failed: %s",
                     upload_obj_key,
                     cleanup_exc,
                 )
-            return total_bytes, sha256_hex, final_blob_key, None
-        except Exception:
+            return total_bytes, sha256_hex, final_blob_key, False, None
+        except BaseException:
             part_buf.clear()
             if upload_obj_key is not None:
                 try:
                     if multipart_completed:
-                        await asyncio.to_thread(storage.delete_object, upload_obj_key)
-                    elif store_upload_id is not None:
-                        await asyncio.to_thread(
-                            storage.abort_multipart_upload,
-                            upload_obj_key,
-                            store_upload_id,
+                        deleted = await asyncio.shield(
+                            asyncio.to_thread(storage.delete_object, upload_obj_key)
                         )
+                        if not deleted:
+                            logger.warning(
+                                "Cleanup delete_object returned False for aborted channel attachment upload %s",
+                                upload_obj_key,
+                            )
+                    elif store_upload_id is not None:
+                        aborted = await asyncio.shield(
+                            asyncio.to_thread(
+                                storage.abort_multipart_upload,
+                                upload_obj_key,
+                                store_upload_id,
+                            )
+                        )
+                        if not aborted:
+                            logger.warning(
+                                "Cleanup abort_multipart_upload returned False for channel attachment upload %s (upload_id=%s)",
+                                upload_obj_key,
+                                store_upload_id,
+                            )
                 except Exception as abort_exc:
                     logger.warning(
                         "Failed to clean up aborted channel attachment upload %s: %s",
@@ -481,11 +717,10 @@ async def _write_blob_chunks_to_stage(
         sandbox,
         f"mkdir -p -- {shlex.quote(parent_dir)} && : > {shlex.quote(stage_path)} && rm -f -- {shlex.quote(part_path)}",
         timeout=20,
+        retry_policy=RetryPolicy.SAFE,
     )
     if not _cmd_succeeded(prep):
-        raise HTTPException(
-            status_code=500, detail="Failed to prepare sandbox upload stage"
-        )
+        raise _SandboxStageRetryableError("Failed to prepare sandbox upload stage")
 
     offset = 0
     while offset < total_bytes:
@@ -504,17 +739,18 @@ async def _write_blob_chunks_to_stage(
         ok = await _upload_sandbox_chunk(sandbox, part_path, chunk)
         del chunk
         if not ok:
-            raise HTTPException(
-                status_code=500, detail="Failed to write attachment chunk to sandbox"
+            raise _SandboxStageRetryableError(
+                "Failed to write attachment chunk to sandbox"
             )
         append_res = await _exec_sandbox_command(
             sandbox,
             f"cat -- {shlex.quote(part_path)} >> {shlex.quote(stage_path)} && rm -f -- {shlex.quote(part_path)}",
             timeout=30,
+            retry_policy=RetryPolicy.UNSAFE,
         )
         if not _cmd_succeeded(append_res):
-            raise HTTPException(
-                status_code=500, detail="Failed to append attachment chunk in sandbox"
+            raise _SandboxStageRetryableError(
+                "Failed to append attachment chunk in sandbox"
             )
         offset += chunk_len
 
@@ -523,12 +759,12 @@ async def _materialize_blob_to_sandbox(
     sandbox: Any,
     *,
     workspace: dict[str, Any],
+    workspace_root: str,
     normalized_path: str,
     rel_path: str,
     blob_obj_key: str,
     total_bytes: int,
     sha256_hex: str,
-    inline_bytes: bytes | None,
     request: Request,
     x_user_id: str,
 ) -> JSONResponse | None:
@@ -537,102 +773,9 @@ async def _materialize_blob_to_sandbox(
     Returns a ``JSONResponse`` only when the Weixin double-lock guard denies the write.
     """
     is_weixin = has_weixin_upload_headers(request)
-    lock_path = (
-        sandbox.normalize_path(normalized_path)
-        if hasattr(sandbox, "normalize_path")
-        else normalized_path
-    )
-    lock_cm = (
-        sandbox.path_write_lock(lock_path)
-        if hasattr(sandbox, "path_write_lock")
-        else contextlib.nullcontext()
-    )
-
-    if is_weixin:
-        async with lock_cm:
-            guard_resp = await _check_weixin_upload_guard(request, x_user_id)
-            if guard_resp is not None:
-                return guard_resp
-
-            parent_dir = posixpath.dirname(normalized_path)
-            tag = uuid.uuid4().hex
-            stage_path = (
-                f"{parent_dir}/.dalton-wx-upload-{tag}.tmp"
-                if parent_dir
-                else f".dalton-wx-upload-{tag}.tmp"
-            )
-            part_path = (
-                f"{parent_dir}/.dalton-wx-part-{tag}.tmp"
-                if parent_dir
-                else f".dalton-wx-part-{tag}.tmp"
-            )
-            published = False
-            try:
-                if inline_bytes is not None:
-                    ok = await sandbox.aupload_file_bytes(stage_path, inline_bytes)
-                    if not ok:
-                        raise HTTPException(status_code=500, detail="Upload failed")
-                else:
-                    await _write_blob_chunks_to_stage(
-                        sandbox,
-                        blob_obj_key=blob_obj_key,
-                        stage_path=stage_path,
-                        part_path=part_path,
-                        total_bytes=total_bytes,
-                    )
-
-                post_guard_resp = await _check_weixin_upload_guard(request, x_user_id)
-                if post_guard_resp is not None:
-                    return post_guard_resp
-
-                if inline_bytes is not None:
-                    pub_cmd = (
-                        f"[ ! -d {shlex.quote(normalized_path)} ] && "
-                        f"mv -f {shlex.quote(stage_path)} {shlex.quote(normalized_path)}"
-                    )
-                else:
-                    pub_cmd = _build_verify_and_publish_script(
-                        stage_path,
-                        normalized_path,
-                        total_bytes,
-                        sha256_hex,
-                    )
-                pub_res = await _exec_sandbox_command(
-                    sandbox,
-                    pub_cmd,
-                    timeout=max(30, transfer_timeout_s(total_bytes)),
-                )
-                if not _cmd_succeeded(pub_res):
-                    raise HTTPException(
-                        status_code=500,
-                        detail="Failed to publish staged Weixin upload",
-                    )
-                published = True
-            finally:
-                if not published:
-                    try:
-                        await _exec_sandbox_command(
-                            sandbox,
-                            f"rm -f -- {shlex.quote(stage_path)} {shlex.quote(part_path)}",
-                            timeout=15,
-                        )
-                    except Exception as cleanup_exc:
-                        logger.warning(
-                            "Failed to clean up staged Weixin upload (%s): %s",
-                            logged_path(stage_path),
-                            cleanup_exc,
-                        )
-        return None
-
-    # Non-Weixin fast path for <= 4 MiB already in hand.
-    if inline_bytes is not None:
-        ok = await sandbox.aupload_file_bytes(normalized_path, inline_bytes)
-        if not ok:
-            raise HTTPException(status_code=500, detail="Upload failed")
-        return None
 
     # Try direct sandbox pull from object storage when supported and not Core-isolated.
-    if not is_core_profile() and sandbox_pulls_from_store(sandbox) and rel_path:
+    if not is_weixin and not is_core_profile() and sandbox_pulls_from_store(sandbox) and rel_path:
         ttl_s = transfer_timeout_s(total_bytes) + 300
         signed_url = await asyncio.to_thread(
             storage.get_signed_url,
@@ -664,60 +807,95 @@ async def _materialize_blob_to_sandbox(
                     detail=f"Direct sandbox pull failed: {status_val}",
                 )
 
-    # Bounded 4 MiB chunked fallback into the sandbox.
-    async with lock_cm:
-        parent_dir = posixpath.dirname(normalized_path)
-        tag = uuid.uuid4().hex[:16]
-        stage_path = (
-            f"{parent_dir}/.dalton-att-stage-{tag}.tmp"
-            if parent_dir
-            else f".dalton-att-stage-{tag}.tmp"
-        )
-        part_path = (
-            f"{parent_dir}/.dalton-att-part-{tag}.tmp"
-            if parent_dir
-            else f".dalton-att-part-{tag}.tmp"
-        )
-        published = False
-        try:
-            await _write_blob_chunks_to_stage(
-                sandbox,
-                blob_obj_key=blob_obj_key,
-                stage_path=stage_path,
-                part_path=part_path,
-                total_bytes=total_bytes,
-            )
-            pub_cmd = _build_verify_and_publish_script(
-                stage_path,
-                normalized_path,
-                total_bytes,
-                sha256_hex,
-            )
-            pub_res = await _exec_sandbox_command(
-                sandbox,
-                pub_cmd,
-                timeout=max(30, transfer_timeout_s(total_bytes)),
-            )
-            if not _cmd_succeeded(pub_res):
-                raise HTTPException(
-                    status_code=500,
-                    detail="Streamed sandbox upload verification failed",
+    lock_path = (
+        sandbox.normalize_path(normalized_path)
+        if hasattr(sandbox, "normalize_path")
+        else normalized_path
+    )
+    lock_cm = (
+        sandbox.path_write_lock(lock_path)
+        if hasattr(sandbox, "path_write_lock")
+        else contextlib.nullcontext()
+    )
+
+    # Lock hierarchy: attachment_byte_budget -> path_write_lock -> relay_transfer_lock.
+    budget = _get_attachment_byte_budget()
+    async with budget.hold(SANDBOX_CHUNK_PEAK_BYTES):
+        async with lock_cm:
+            async with relay_transfer_lock(sandbox, workspace_root):
+                stage_kind = "wx" if is_weixin else "att"
+                cleanup_label = (
+                    "staged Weixin upload" if is_weixin else "staged channel upload"
                 )
-            published = True
-        finally:
-            if not published:
-                try:
-                    await _exec_sandbox_command(
-                        sandbox,
-                        f"rm -f -- {shlex.quote(stage_path)} {shlex.quote(part_path)}",
-                        timeout=15,
+                for attempt in range(1, SANDBOX_FALLBACK_MAX_ATTEMPTS + 1):
+                    if is_weixin:
+                        guard_resp = await _check_weixin_upload_guard(request, x_user_id)
+                        if guard_resp is not None:
+                            return guard_resp
+
+                    stage_path, part_path = _relay_stage_paths(
+                        workspace_root, kind=stage_kind
                     )
-                except Exception as cleanup_exc:
-                    logger.warning(
-                        "Failed to clean up staged channel upload (%s): %s",
-                        logged_path(stage_path),
-                        cleanup_exc,
-                    )
+                    published = False
+                    try:
+                        await _write_blob_chunks_to_stage(
+                            sandbox,
+                            blob_obj_key=blob_obj_key,
+                            stage_path=stage_path,
+                            part_path=part_path,
+                            total_bytes=total_bytes,
+                        )
+                        if is_weixin:
+                            post_guard_resp = await _check_weixin_upload_guard(
+                                request, x_user_id
+                            )
+                            if post_guard_resp is not None:
+                                return post_guard_resp
+
+                        pub_cmd = _build_verify_and_publish_script(
+                            stage_path,
+                            normalized_path,
+                            total_bytes,
+                            sha256_hex,
+                        )
+                        pub_res = await _exec_sandbox_command(
+                            sandbox,
+                            pub_cmd,
+                            timeout=max(30, transfer_timeout_s(total_bytes)),
+                            retry_policy=RetryPolicy.UNSAFE,
+                        )
+                        if not _cmd_succeeded(pub_res):
+                            raise _SandboxStageRetryableError(
+                                "Failed to publish staged Weixin upload"
+                                if is_weixin
+                                else "Streamed sandbox upload verification failed"
+                            )
+                        published = True
+                        return None
+                    except (SandboxTransientError, _SandboxStageRetryableError) as exc:
+                        if attempt < SANDBOX_FALLBACK_MAX_ATTEMPTS:
+                            logger.warning(
+                                "Chunked sandbox write attempt %d/%d failed for %s (%s); cleaning stage and retrying from scratch",
+                                attempt,
+                                SANDBOX_FALLBACK_MAX_ATTEMPTS,
+                                logged_path(normalized_path),
+                                exc,
+                            )
+                            continue
+                        if isinstance(exc, SandboxTransientError):
+                            raise HTTPException(
+                                status_code=503,
+                                detail="Sandbox disconnected while writing attachment",
+                            ) from exc
+                        raise HTTPException(status_code=500, detail=str(exc)) from exc
+                    finally:
+                        if not published:
+                            await _cleanup_sandbox_stage_files(
+                                sandbox,
+                                stage_path,
+                                part_path,
+                                label=cleanup_label,
+                            )
     return None
 
 
@@ -725,21 +903,47 @@ async def _upload_legacy_without_storage(
     request: Request,
     *,
     sandbox: Any,
+    workspace_root: str,
     normalized_path: str,
     upload_cap: int,
+    total_cap: int,
+    prior_bytes: int,
     declared_length: int | None,
     x_user_id: str,
 ) -> tuple[int, str, JSONResponse | None]:
     """Legacy <= 20 MiB path when main object storage is disabled (STORAGE_PROVIDER=none)."""
-    async with held_bytes_budget().hold(declared_length):
+    remaining_total = max(0, total_cap - prior_bytes)
+    effective_cap = min(upload_cap, remaining_total)
+    total_is_tighter = remaining_total < upload_cap
+
+    # Account for simultaneous bytearray + bytes peak (2x) during conversion and upload.
+    legacy_peak_bytes = (
+        2 * min(declared_length, effective_cap)
+        if declared_length is not None
+        else 2 * effective_cap
+    )
+    async with held_bytes_budget().hold(legacy_peak_bytes):
         sha256_hasher = hashlib.sha256()
         buf = bytearray()
         async for raw_chunk in request.stream():
             if not raw_chunk:
                 continue
-            if len(buf) + len(raw_chunk) > upload_cap:
+            if declared_length is not None and len(buf) + len(raw_chunk) > declared_length:
                 buf.clear()
-                raise _too_large_error(upload_cap)
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Attachment stream exceeded declared Content-Length "
+                        f"({declared_length} bytes)"
+                    ),
+                )
+            if len(buf) + len(raw_chunk) > effective_cap:
+                buf.clear()
+                raise (
+                    _total_too_large_error(total_cap)
+                    if total_is_tighter
+                    else _too_large_error(upload_cap)
+                )
             buf.extend(raw_chunk)
             sha256_hasher.update(raw_chunk)
 
@@ -759,50 +963,16 @@ async def _upload_legacy_without_storage(
         sha256_hex = sha256_hasher.hexdigest()
 
         if has_weixin_upload_headers(request):
-            lock_path = (
-                sandbox.normalize_path(normalized_path)
-                if hasattr(sandbox, "normalize_path")
-                else normalized_path
+            guard_resp = await _write_inline_to_sandbox(
+                sandbox,
+                workspace_root=workspace_root,
+                normalized_path=normalized_path,
+                inline_bytes=content,
+                request=request,
+                x_user_id=x_user_id,
             )
-            lock_cm = (
-                sandbox.path_write_lock(lock_path)
-                if hasattr(sandbox, "path_write_lock")
-                else contextlib.nullcontext()
-            )
-            async with lock_cm:
-                guard_resp = await _check_weixin_upload_guard(request, x_user_id)
-                if guard_resp is not None:
-                    return 0, "", guard_resp
-                parent_dir = posixpath.dirname(normalized_path)
-                staged_path = (
-                    f"{parent_dir}/.dalton-wx-upload-{uuid.uuid4().hex}.tmp"
-                    if parent_dir
-                    else f".dalton-wx-upload-{uuid.uuid4().hex}.tmp"
-                )
-                ok = await sandbox.aupload_file_bytes(staged_path, content)
-                if not ok:
-                    raise HTTPException(status_code=500, detail="Upload failed")
-                published = False
-                try:
-                    post_guard = await _check_weixin_upload_guard(request, x_user_id)
-                    if post_guard is not None:
-                        return 0, "", post_guard
-                    mv_res = await _exec_sandbox_command(
-                        sandbox,
-                        f"[ ! -d {shlex.quote(normalized_path)} ] && mv -f {shlex.quote(staged_path)} {shlex.quote(normalized_path)}",
-                        timeout=30,
-                    )
-                    if not _cmd_succeeded(mv_res):
-                        raise HTTPException(status_code=500, detail="Upload failed")
-                    published = True
-                finally:
-                    if not published:
-                        with contextlib.suppress(Exception):
-                            await _exec_sandbox_command(
-                                sandbox,
-                                f"rm -f -- {shlex.quote(staged_path)}",
-                                timeout=15,
-                            )
+            if guard_resp is not None:
+                return 0, "", guard_resp
             return total_bytes, sha256_hex, None
 
         ok = await sandbox.aupload_file_bytes(normalized_path, content)
@@ -819,6 +989,7 @@ async def upload_channel_attachment_stream(
     path: str,
     platform: str,
     filename: str | None = None,
+    prior_bytes: int = 0,
 ) -> dict[str, Any] | JSONResponse:
     """Ingest a channel inbound attachment stream into main bucket and live sandbox."""
     workspace, _ = await reached_workspace_on_computer(
@@ -872,10 +1043,21 @@ async def upload_channel_attachment_stream(
             platform,
             sandbox=sandbox,
         )
+        total_cap = resolve_inbound_total_cap(
+            platform,
+            use_blob_streaming=use_blob_streaming,
+        )
+        effective_prior = max(0, int(prior_bytes or 0))
         if declared_length is not None and declared_length > upload_cap:
             raise _too_large_error(upload_cap)
+        if effective_prior > total_cap or (
+            declared_length is not None
+            and effective_prior + declared_length > total_cap
+        ):
+            raise _total_too_large_error(total_cap)
 
-        work_dir_prefix = paths.work_dir.rstrip("/") + "/"
+        workspace_root = paths.work_dir.rstrip("/")
+        work_dir_prefix = workspace_root + "/"
         rel_path = (
             normalized[len(work_dir_prefix) :]
             if normalized.startswith(work_dir_prefix)
@@ -883,37 +1065,57 @@ async def upload_channel_attachment_stream(
         )
 
         if use_blob_streaming:
+            async def _inline_writer(inline_data: bytes) -> JSONResponse | None:
+                return await _write_inline_to_sandbox(
+                    sandbox,
+                    workspace_root=workspace_root,
+                    normalized_path=normalized,
+                    inline_bytes=inline_data,
+                    request=request,
+                    x_user_id=x_user_id,
+                )
+
             (
                 total_bytes,
                 sha256_hex,
                 blob_obj_key,
-                inline_bytes,
+                wrote_inline,
+                guard_resp,
             ) = await _stream_request_to_blob(
                 request,
                 blob_owner_id=blob_owner_id,
                 upload_cap=upload_cap,
+                total_cap=total_cap,
+                prior_bytes=effective_prior,
                 declared_length=declared_length,
-            )
-            guard_resp = await _materialize_blob_to_sandbox(
-                sandbox,
-                workspace=workspace,
-                normalized_path=normalized,
-                rel_path=rel_path,
-                blob_obj_key=blob_obj_key,
-                total_bytes=total_bytes,
-                sha256_hex=sha256_hex,
-                inline_bytes=inline_bytes,
-                request=request,
-                x_user_id=x_user_id,
+                on_inline_ready=_inline_writer,
             )
             if guard_resp is not None:
                 return guard_resp
+            if not wrote_inline:
+                guard_resp = await _materialize_blob_to_sandbox(
+                    sandbox,
+                    workspace=workspace,
+                    workspace_root=workspace_root,
+                    normalized_path=normalized,
+                    rel_path=rel_path,
+                    blob_obj_key=blob_obj_key,
+                    total_bytes=total_bytes,
+                    sha256_hex=sha256_hex,
+                    request=request,
+                    x_user_id=x_user_id,
+                )
+                if guard_resp is not None:
+                    return guard_resp
         else:
             total_bytes, sha256_hex, guard_resp = await _upload_legacy_without_storage(
                 request,
                 sandbox=sandbox,
+                workspace_root=workspace_root,
                 normalized_path=normalized,
                 upload_cap=upload_cap,
+                total_cap=total_cap,
+                prior_bytes=effective_prior,
                 declared_length=declared_length,
                 x_user_id=x_user_id,
             )
@@ -930,4 +1132,5 @@ async def upload_channel_attachment_stream(
         "sha256": sha256_hex,
         "filename": effective_filename,
         "stored_in_blob": use_blob_streaming,
+        "max_total_bytes": total_cap,
     }
