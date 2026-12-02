@@ -245,7 +245,11 @@ SELECT automation_id::text AS automation_id,
        workspace_id::text AS workspace_id,
        name,
        metadata,
-       delivery_config
+       delivery_config,
+       scope,
+       notify_storage_mode,
+       notify_enabled,
+       notify_routes
 FROM automations
 WHERE automation_id = %s::uuid
 FOR UPDATE
@@ -257,7 +261,11 @@ SELECT automation_id::text AS automation_id,
        workspace_id::text AS workspace_id,
        name,
        metadata,
-       delivery_config
+       delivery_config,
+       scope,
+       notify_storage_mode,
+       notify_enabled,
+       notify_routes
 FROM automations
 WHERE automation_id = %s::uuid
 FOR SHARE
@@ -1460,12 +1468,21 @@ def _identity_code(row: Mapping[str, Any] | None, identity: Mapping[str, str]) -
 
 def _automation_view(row: Mapping[str, Any]) -> dict[str, Any]:
     metadata = row.get("metadata")
-    return {
+    view: dict[str, Any] = {
         "automation_id": str(row.get("automation_id") or "").strip(),
         "user_id": str(row.get("user_id") or "").strip(),
         "name": str(row.get("name") or "").strip() or "automation",
         "metadata": dict(metadata) if isinstance(metadata, Mapping) else {},
     }
+    if row.get("scope") is not None:
+        view["scope"] = str(row.get("scope") or "").strip()
+    if row.get("notify_storage_mode") is not None:
+        view["notify_storage_mode"] = str(row.get("notify_storage_mode") or "").strip()
+    if "notify_enabled" in row:
+        view["notify_enabled"] = row.get("notify_enabled")
+    if "notify_routes" in row:
+        view["notify_routes"] = row.get("notify_routes")
+    return view
 
 
 def _payload_dict(raw: Any) -> dict[str, Any]:
@@ -3097,7 +3114,11 @@ async def _authorize_failure_alert_row(
                user_id,
                workspace_id::text AS workspace_id,
                name,
-               metadata
+               metadata,
+               scope,
+               notify_storage_mode,
+               notify_enabled,
+               notify_routes
         FROM automations
         WHERE automation_id = %s::uuid
         """,
@@ -3417,7 +3438,11 @@ async def authorize_saved_report_target(
                user_id,
                workspace_id::text AS workspace_id,
                name,
-               metadata
+               metadata,
+               scope,
+               notify_storage_mode,
+               notify_enabled,
+               notify_routes
         FROM automations
         WHERE automation_id = %s::uuid
         """,

@@ -1171,11 +1171,38 @@ async def rollback_automation(
             post_notify = (
                 bool(snapshot.get("notify_enabled")),
                 [
-                    str(item)
+                    str(item).strip()
                     for item in snapshot.get("notify_routes") or []
-                    if isinstance(item, str)
+                    if isinstance(item, str) and str(item).strip()
                 ],
             )
+            if company:
+                current_notify_enabled = bool(
+                    True
+                    if row.get("notify_enabled") is None
+                    else row.get("notify_enabled")
+                )
+                raw_current_routes = row.get("notify_routes")
+                current_notify_routes = (
+                    [
+                        str(item).strip()
+                        for item in raw_current_routes
+                        if isinstance(item, str) and str(item).strip()
+                    ]
+                    if isinstance(raw_current_routes, list)
+                    else []
+                )
+                if (
+                    post_notify[0] != current_notify_enabled
+                    or post_notify[1] != current_notify_routes
+                ):
+                    from src.dalton.access_tiers import get_user_tier
+
+                    if await get_user_tier(actor_user_id) != "admin":
+                        raise HTTPException(
+                            status_code=403,
+                            detail="仅管理员可回退公司公共任务的推送设置",
+                        )
             if not company:
                 from src.dalton.notify.delivery_mutex import (
                     assert_no_automation_delivery_notify_conflict,
@@ -1682,12 +1709,15 @@ async def rollback_task(
         actor = await _authorize_script_writer(principal)
         from src.dalton.autonomy.system_jobs import rollback_data_task_config
 
-        await rollback_data_task_config(
-            actor,
-            str(parsed.job_key),
-            expected_config_version=expected_config_version,
-            target_version=target_version,
-        )
+        try:
+            await rollback_data_task_config(
+                actor,
+                str(parsed.job_key),
+                expected_config_version=expected_config_version,
+                target_version=target_version,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         return await get_script_automation(principal, str(parsed.job_key))
     mode = await _agent_mode(principal, str(parsed.agent_id))
     company = mode == "company"

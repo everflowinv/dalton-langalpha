@@ -21,6 +21,7 @@ const h = vi.hoisted(() => ({
   isLoading: false,
   isLoaded: true,
   groups: [] as Array<{ chat_id: string; name: string }>,
+  bindings: { weixin_account: null } as Record<string, unknown>,
   listeners: new Set<() => void>(),
   mutateAsync: vi.fn(async (patch: Record<string, unknown>) => {
     const mp = (patch.model_preference ?? {}) as Record<string, unknown>;
@@ -113,7 +114,7 @@ vi.mock('@/hooks/useUpdatePreferences', () => ({
 
 vi.mock('@/pages/Settings/utils/daltonApi', () => ({
   fetchDaltonFeishuGroups: async () => ({ ok: true, groups: h.groups }),
-  fetchDaltonChannelBindings: async () => ({ weixin_account: null }),
+  fetchDaltonChannelBindings: async () => h.bindings,
   updateCompanyAutomationNotify: (
     automationId: string,
     payload: { notify_enabled?: boolean; notify_routes?: string[]; expected_config_version?: number },
@@ -147,6 +148,7 @@ describe('AutomationNotifySection', () => {
       { chat_id: 'oc_long_group', name: 'TMT 半导体与 AI 产业链核心跟踪研究讨论群' },
       { chat_id: 'oc_morning', name: '投研晨会群' },
     ];
+    h.bindings = { weixin_account: null };
     h.preferences = {
       model_preference: {
         dalton_notify_enabled: true,
@@ -372,10 +374,136 @@ describe('AutomationNotifySection', () => {
     );
     expect(screen.queryByRole('switch')).not.toBeInTheDocument();
     expect(screen.getByTestId('automation-notify-content-desc')).toHaveTextContent(
-      '推送内容：脚本产出的结果消息或卡片',
+      '推送内容：结果摘要卡片（标题、结论、分节摘要，附打开完整对话的按钮）',
     );
     expect(screen.getByTestId('automation-notify-readonly-reason')).toHaveTextContent(
       '此为团队共享任务，推送开关与接收群组由管理员统一设置。',
+    );
+  });
+
+  it('allows turning off a default-on personal task when no channel target is bound yet, while disabling turning on', async () => {
+    h.preferences = {
+      model_preference: {
+        dalton_notify_enabled: true,
+        dalton_notify_targets: [],
+        dalton_notify_overrides: {},
+        dalton_notify_routes: {},
+      },
+      other_preference: {},
+    };
+    h.groups = [];
+    renderWithProviders(
+      <AutomationNotifySection
+        automation={baseTask({
+          automation_id: 'auto-earnings-1',
+          name: 'dalton-nvda-earnings',
+          dalton_notify_category: 'earnings',
+          dalton_notify_effective: true,
+        })}
+      />,
+    );
+
+    const toggle = screen.getByRole('switch');
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    expect(toggle).not.toBeDisabled();
+
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledWith({
+        model_preference: {
+          dalton_notify_overrides: {
+            'automation:auto-earnings-1': false,
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+      expect(screen.getByRole('switch')).toBeDisabled();
+    });
+  });
+
+  it('populates company target picker from available Discord channels and account settings so removed targets can be re-selected', async () => {
+    h.isAdmin = true;
+    h.bindings = {
+      weixin_account: null,
+      bindings: {
+        feishu: { linked: true, platform: 'feishu', platform_user_id: 'ou_admin', platform_username: '管理员飞书', updated_at: null },
+        discord: { linked: true, platform: 'discord', platform_user_id: '990011', platform_username: 'AdminDiscord', updated_at: null },
+      },
+      settings: {
+        version: 'v1',
+        apps: {
+          discord: {
+            chats: {
+              'discord:123456789012345678': { name: '投研同步频道' },
+            },
+          },
+        },
+      },
+      chat_bindings: [],
+    };
+    const companyTask = baseTask({
+      automation_id: 'company-agent-2',
+      name: '每日早报',
+      scope: 'company',
+      notify_storage_mode: 'task_row',
+      dalton_notify_source: 'task_row',
+      dalton_notify_effective: true,
+      dalton_notify_route_targets: ['discord:channel:123456789012345678'],
+      config_version: 2,
+    });
+    renderWithProviders(<AutomationNotifySection automation={companyTask} expectedConfigVersion={2} />);
+
+    const pickerBtn = await screen.findByRole('button', { name: /选择目标/ });
+    fireEvent.click(pickerBtn);
+
+    const discordOpt = await screen.findByRole('checkbox', { name: /投研同步频道/ });
+    expect(discordOpt).toHaveAttribute('aria-checked', 'true');
+
+    // Remove the Discord channel from route — it must remain in candidate list as unchecked
+    fireEvent.click(discordOpt);
+    await waitFor(() => {
+      expect(h.updateCompanyNotify).toHaveBeenCalledWith('company-agent-2', {
+        notify_routes: [],
+        expected_config_version: 2,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('checkbox', { name: /投研同步频道/ })).toHaveAttribute(
+        'aria-checked',
+        'false',
+      );
+    });
+
+    // Personal targets from account settings are also available as unchecked candidates
+    expect(screen.getByRole('checkbox', { name: /AdminDiscord/ })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+  });
+
+  it('localizes report profile names in en-US', async () => {
+    await i18n.changeLanguage('en-US');
+    expect(formatReportProfileLabel('ai-finance-daily')).toBe('AI + Finance Daily');
+    expect(formatReportProfileLabel('tsla-tracker')).toBe('TSLA Bull/Bear Tracker Report');
+
+    renderWithProviders(
+      <AutomationNotifySection
+        automation={baseTask({
+          metadata: {
+            report_profile: {
+              profile: 'ai-finance-daily',
+              report_targets: ['feishu:chat:oc_morning'],
+              failure_targets: [],
+            },
+          },
+        })}
+      />,
+    );
+    expect(screen.getByTestId('automation-notify-content-desc')).toHaveTextContent(
+      'Content: fixed format for "AI + Finance Daily"',
     );
   });
 });

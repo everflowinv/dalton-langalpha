@@ -1177,7 +1177,7 @@ async def update_company_automation_notify(
             snap_values = {
                 "enabled": bool(locked["enabled"]),
                 "paused_by_user": bool(locked["paused_by_user"]),
-                "notify_routes": list(new_routes) if storage_mode == "task_row" else raw_old_routes,
+                "notify_routes": list(new_routes),
                 "cron_expr": str(locked["cron_expr"]).strip(),
                 "timezone": str(locked["timezone"]).strip(),
                 "notify_enabled": new_enabled,
@@ -1295,7 +1295,7 @@ async def update_company_automation_notify(
         new_routes = old_routes if cleaned_routes is None else list(cleaned_routes)
 
         try:
-            hist_cols, skipped = await company_auto_db.build_update_history_columns(
+            hist_cols, skipped = await company_auto_db.prepare_update_history_columns(
                 locked_row,
                 update_fields={
                     "notify_enabled": new_enabled,
@@ -1305,6 +1305,7 @@ async def update_company_automation_notify(
                 action="update",
                 expected_config_version=validated_ver,
                 skip_if_unchanged=True,
+                changed_at_iso=datetime.now(UTC).isoformat(),
                 conn=db_conn,
             )
         except AutomationVersionConflictError as exc:

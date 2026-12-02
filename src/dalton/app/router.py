@@ -3661,14 +3661,17 @@ class CompanyAutomationNotifyUpdateRequest(BaseModel):
     expected_config_version: int | None = None
 
 
-@router.patch("/company-automations/{automation_id}/notify")
+@router.patch(
+    "/company-automations/{automation_id}/notify",
+    dependencies=[Depends(require_capability_dep(CapabilityId.CHANNEL_GATEWAY))],
+)
 @handle_api_exceptions("update company automation notify", logger)
 async def update_company_automation_notify_endpoint(
     automation_id: str,
     body: CompanyAutomationNotifyUpdateRequest,
     principal: CurrentPrincipal,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
+    require_capability(CapabilityId.CHANNEL_GATEWAY)
     from src.dalton.services.company_automations import (
         update_company_automation_notify,
     )

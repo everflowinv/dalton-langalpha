@@ -3,6 +3,7 @@ import { Link, useInRouterContext } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { ArrowUpRight, Check, ChevronDown, Plus, X } from 'lucide-react';
+import i18n from '@/i18n';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ToggleSwitch } from '@/components/ui/switch';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
@@ -33,29 +34,29 @@ const NOTIFY_CHANNEL_CAPABILITIES = [
 
 const EXCLUDED_AUTO_RE = /^dalton-(?:[a-z0-9.]+-(?:watch|delta)|director-daily|data-health)$/i;
 
-const REPORT_PROFILE_LABELS_ZH: Record<string, string> = {
-  'market-digest-am': '盘前市场摘要',
-  'market-digest-pm': '盘后市场摘要',
-  'ai-finance-daily': 'AI + 金融日报',
-  'us-weekly-movers': '美股周度异动',
-  'x-accounts-daily': 'X 账号日报',
-  'humanoid-robot-weekly': '人形机器人周报',
-  'weekly-trend-impact-scan': '周度趋势影响扫描',
-  'ct-semi-sentiment': '半导体情绪周报',
-  'china-consumer-weekly': '中国消费周报',
-  'global-consumer-weekly': '全球消费周报',
-  'daily-filing-alert': '每日公告提醒',
-  'tob-industry-weekly': 'ToB 行业周报',
-  'vip-news-alert': '重要资讯快讯',
-  'mark-weekly-newenergy': '新能源与中概周报',
-  'tmeet-weekly-minutes': '周会纪要',
-  'ai-app-weekly': 'AI 应用周报',
-  'richard-earnings': '财报日程周报',
-  'richard-coverage-weekly': '重点覆盖周报',
-  'wiki-auto-ingest': '知识库入库日报',
-  'podcast-weekly': '播客周报',
-  'market-alert-ta-screen': '技术面异动筛选',
-};
+const KNOWN_REPORT_PROFILE_IDS = new Set<string>([
+  'market-digest-am',
+  'market-digest-pm',
+  'ai-finance-daily',
+  'us-weekly-movers',
+  'x-accounts-daily',
+  'humanoid-robot-weekly',
+  'weekly-trend-impact-scan',
+  'ct-semi-sentiment',
+  'china-consumer-weekly',
+  'global-consumer-weekly',
+  'daily-filing-alert',
+  'tob-industry-weekly',
+  'vip-news-alert',
+  'mark-weekly-newenergy',
+  'tmeet-weekly-minutes',
+  'ai-app-weekly',
+  'richard-earnings',
+  'richard-coverage-weekly',
+  'wiki-auto-ingest',
+  'podcast-weekly',
+  'market-alert-ta-screen',
+]);
 
 const NOTIFY_SETTINGS_PATH = '/settings?tab=integrations#dalton-notify-targets';
 const CHANNEL_BIND_PATH = '/settings?tab=integrations#dalton-channel-bindings';
@@ -125,14 +126,23 @@ export function extractValidReportProfileId(automation: NotifySectionTask): stri
   return profile;
 }
 
-export function formatReportProfileLabel(profileId: string): string {
+export function formatReportProfileLabel(
+  profileId: string,
+  translate: (key: string, opts?: Record<string, unknown>) => string = (key, opts) =>
+    i18n.t(key, opts),
+): string {
   const cleaned = profileId.trim();
   if (!cleaned) return cleaned;
-  const direct = REPORT_PROFILE_LABELS_ZH[cleaned.toLowerCase()];
-  if (direct) return direct;
-  if (cleaned.toLowerCase().endsWith('-tracker') && cleaned.length > '-tracker'.length) {
+  const lower = cleaned.toLowerCase();
+  if (KNOWN_REPORT_PROFILE_IDS.has(lower)) {
+    return translate(`automation:notifyReportProfiles.${lower}`, { defaultValue: cleaned });
+  }
+  if (lower.endsWith('-tracker') && cleaned.length > '-tracker'.length) {
     const ticker = cleaned.slice(0, -'-tracker'.length).toUpperCase();
-    return `${ticker} 多空跟踪报告`;
+    return translate('automation:notifyReportProfileTracker', {
+      ticker,
+      defaultValue: `${ticker} Bull/Bear Tracker Report`,
+    });
   }
   return cleaned;
 }
@@ -163,6 +173,8 @@ export function AutomationNotifySection({
   const { t } = useTranslation();
   const { hasCapability } = useCapabilities();
   const canNotifyChannels = hasCapability(NOTIFY_CHANNEL_CAPABILITIES);
+  const canFeishu = hasCapability('channel_feishu');
+  const canDiscord = hasCapability('channel_discord');
   const canWeixin = hasCapability('channel_weixin');
 
   const isCompany =
@@ -175,7 +187,6 @@ export function AutomationNotifySection({
     !automation.dalton_notify_category || EXCLUDED_AUTO_RE.test(automation.name.trim());
   const isCustom = automation.dalton_notify_category === 'custom';
   const isPriceMove = automation.dalton_notify_category === 'price_move';
-  const isScript = automation.engine_kind === 'script';
 
   const identity = useCallerIdentity({ enabled: canNotifyChannels && isCompany && !isExcluded });
   const isAdmin = identity.isAdmin;
@@ -225,6 +236,16 @@ export function AutomationNotifySection({
   const routes = (prefs.dalton_notify_routes ?? {}) as NotifyRoutes;
   const overrides = prefs.dalton_notify_overrides;
 
+  const companyEnabled = localCompanyEnabled ?? automation.dalton_notify_effective === true;
+  const companyTargets =
+    localCompanyTargets ??
+    (Array.isArray(automation.dalton_notify_route_targets)
+      ? automation.dalton_notify_route_targets
+      : []);
+  const companyChats = companyTargets.filter(isChatTarget);
+  const companyDiscordChannels = companyTargets.filter(isDiscordChannelTarget);
+  const companyPersonalTargets = companyTargets.filter((tgt) => !isGroupOrChannelTarget(tgt));
+
   const bindingsQuery = useQuery({
     queryKey: queryKeys.dalton.channelBindings(),
     queryFn: () =>
@@ -232,7 +253,13 @@ export function AutomationNotifySection({
         ? fetchDaltonChannelBindings()
         : Promise.resolve(null),
     enabled:
-      canNotifyChannels && !isExcluded && !isCompany && prefsReady && masterEnabled && canWeixin,
+      canNotifyChannels &&
+      !isExcluded &&
+      (isCompany
+        ? isAdmin &&
+          !isDeleted &&
+          (popoverOpen || companyDiscordChannels.length > 0 || companyPersonalTargets.length > 0)
+        : prefsReady && masterEnabled && canWeixin),
     staleTime: 5 * 60_000,
     retry: false,
   });
@@ -253,10 +280,68 @@ export function AutomationNotifySection({
       wxAccount?.masked_ilink_user_id ||
       t('dalton.notifyTargets.platformWeixin', '微信')
     : '';
-  const effectiveLabels: Record<string, string> =
-    connectedWeixinTarget && !labels[connectedWeixinTarget]
-      ? { ...labels, [connectedWeixinTarget]: connectedWeixinLabel }
-      : labels;
+
+  const discordChannelNames = new Map<string, string>();
+  if (canDiscord && bindingsQuery.data) {
+    const rawApps = bindingsQuery.data.settings?.apps;
+    const rawDiscordChats =
+      rawApps && typeof rawApps === 'object' && !Array.isArray(rawApps)
+        ? (rawApps as Record<string, { chats?: Record<string, { name?: string | null }> }>)
+            .discord?.chats
+        : undefined;
+    if (rawDiscordChats && typeof rawDiscordChats === 'object') {
+      for (const [addr, cfg] of Object.entries(rawDiscordChats)) {
+        const match = /^discord:([0-9]+)$/.exec(addr.trim());
+        if (!match) continue;
+        const tgt = `discord:channel:${match[1]}`;
+        const cfgName = cfg && typeof cfg.name === 'string' ? cfg.name.trim() : '';
+        discordChannelNames.set(tgt, cfgName);
+      }
+    }
+    if (Array.isArray(bindingsQuery.data.chat_bindings)) {
+      for (const binding of bindingsQuery.data.chat_bindings) {
+        if (
+          !binding ||
+          binding.platform !== 'discord' ||
+          typeof binding.chat_address !== 'string'
+        ) {
+          continue;
+        }
+        const match = /^discord:([0-9]+)$/.exec(binding.chat_address.trim());
+        if (!match) continue;
+        const tgt = `discord:channel:${match[1]}`;
+        const existing = discordChannelNames.get(tgt) ?? '';
+        const bindingName = typeof binding.chat_name === 'string' ? binding.chat_name.trim() : '';
+        if (!discordChannelNames.has(tgt) || (!existing && bindingName)) {
+          discordChannelNames.set(tgt, existing || bindingName);
+        }
+      }
+    }
+  }
+
+  const boundPersonalTargets: string[] = [];
+  const boundAccountLabels: Record<string, string> = {};
+  const feishuBinding = bindingsQuery.data?.bindings?.feishu;
+  if (canFeishu && feishuBinding?.linked && feishuBinding.platform_user_id) {
+    const tgt = `feishu:user:${feishuBinding.platform_user_id}`;
+    boundPersonalTargets.push(tgt);
+    boundAccountLabels[tgt] = feishuBinding.platform_username || feishuBinding.platform_user_id;
+  }
+  const discordBinding = bindingsQuery.data?.bindings?.discord;
+  if (canDiscord && discordBinding?.linked && discordBinding.platform_user_id) {
+    const tgt = `discord:user:${discordBinding.platform_user_id}`;
+    boundPersonalTargets.push(tgt);
+    boundAccountLabels[tgt] = discordBinding.platform_username || discordBinding.platform_user_id;
+  }
+  if (connectedWeixinTarget) {
+    boundPersonalTargets.push(connectedWeixinTarget);
+    boundAccountLabels[connectedWeixinTarget] = connectedWeixinLabel;
+  }
+
+  const effectiveLabels: Record<string, string> = {
+    ...boundAccountLabels,
+    ...labels,
+  };
 
   const effectivePersonalAutomation =
     isCustom && localPersonalTargets !== null
@@ -302,15 +387,20 @@ export function AutomationNotifySection({
     ]),
   );
 
-  const companyEnabled = localCompanyEnabled ?? automation.dalton_notify_effective === true;
-  const companyTargets =
-    localCompanyTargets ??
-    (Array.isArray(automation.dalton_notify_route_targets)
-      ? automation.dalton_notify_route_targets
-      : []);
-  const companyChats = companyTargets.filter(isChatTarget);
-  const companyDiscordChannels = companyTargets.filter(isDiscordChannelTarget);
-  const companyPersonalTargets = companyTargets.filter((tgt) => !isGroupOrChannelTarget(tgt));
+  const companyDiscordOptions = Array.from(
+    new Set([...discordChannelNames.keys(), ...companyDiscordChannels]),
+  );
+  const companyPersonalOptions = Array.from(
+    new Set([
+      ...globalTargets.filter(
+        (tgt) =>
+          !isGroupOrChannelTarget(tgt) &&
+          (!weixinStatusKnown || !isWeixinUserTarget(tgt) || tgt === connectedWeixinTarget),
+      ),
+      ...boundPersonalTargets,
+      ...companyPersonalTargets,
+    ]),
+  );
 
   const mayQueryGroups =
     canNotifyChannels &&
@@ -348,6 +438,8 @@ export function AutomationNotifySection({
       return target.replace(/^feishu:chat:/, '');
     }
     if (isDiscordChannelTarget(target)) {
+      const chName = discordChannelNames.get(target);
+      if (chName) return chName;
       return `Discord #${target.replace(/^discord:channel:/, '')}`;
     }
     return target;
@@ -355,10 +447,10 @@ export function AutomationNotifySection({
 
   const validProfileId = extractValidReportProfileId(automation);
   const contentDescription = validProfileId
-    ? t('automation:notifyContentReportProfile', { name: formatReportProfileLabel(validProfileId) })
-    : isScript
-      ? t('automation:notifyContentScript')
-      : t('automation:notifyContentSummaryCard');
+    ? t('automation:notifyContentReportProfile', {
+        name: formatReportProfileLabel(validProfileId, t),
+      })
+    : t('automation:notifyContentSummaryCard');
 
   // 1. Excluded background patrol tasks (dalton-*-watch, dalton-*-delta, dalton-director-daily, dalton-data-health)
   if (isExcluded) {
@@ -628,7 +720,7 @@ export function AutomationNotifySection({
                           </div>
                         </>
                       )}
-                      {companyDiscordChannels.length > 0 && (
+                      {companyDiscordOptions.length > 0 && (
                         <>
                           <p
                             className="px-2 pt-2 pb-0.5 text-[11px] font-semibold"
@@ -637,21 +729,25 @@ export function AutomationNotifySection({
                             {t('automation:notifyDiscordChannels')}
                           </p>
                           <div className="flex flex-col">
-                            {companyDiscordChannels.map((tgt) => {
+                            {companyDiscordOptions.map((tgt) => {
                               const id = tgt.replace(/^discord:channel:/, '');
+                              const label =
+                                effectiveLabels[tgt] ||
+                                discordChannelNames.get(tgt) ||
+                                `Discord #${id}`;
                               return renderOptionRow(
                                 tgt,
-                                effectiveLabels[tgt] || `Discord #${id}`,
+                                label,
                                 tgt,
-                                true,
+                                companyDiscordChannels.includes(tgt),
                                 () => toggleCompanyTarget(tgt),
-                                `${t('automation:notifyDiscordChannels')} ${id}`,
+                                `${t('automation:notifyDiscordChannels')} ${label}`,
                               );
                             })}
                           </div>
                         </>
                       )}
-                      {companyPersonalTargets.length > 0 && (
+                      {companyPersonalOptions.length > 0 && (
                         <>
                           <p
                             className="px-2 pt-2 pb-0.5 text-[11px] font-semibold"
@@ -660,14 +756,14 @@ export function AutomationNotifySection({
                             {t('automation:notifyPersonalGroup')}
                           </p>
                           <div className="flex flex-col">
-                            {companyPersonalTargets.map((tgt) =>
+                            {companyPersonalOptions.map((tgt) =>
                               renderOptionRow(
                                 tgt,
                                 effectiveLabels[tgt] || tgt,
                                 tgt,
-                                true,
+                                companyPersonalTargets.includes(tgt),
                                 () => toggleCompanyTarget(tgt),
-                                `${t('automation:notifyPersonalGroup')} ${tgt}`,
+                                `${t('automation:notifyPersonalGroup')} ${effectiveLabels[tgt] || tgt}`,
                               ),
                             )}
                           </div>
@@ -675,8 +771,8 @@ export function AutomationNotifySection({
                       )}
                       {groups.length === 0 &&
                         staleCompanyChats.length === 0 &&
-                        companyDiscordChannels.length === 0 &&
-                        companyPersonalTargets.length === 0 && (
+                        companyDiscordOptions.length === 0 &&
+                        companyPersonalOptions.length === 0 && (
                           <p className="px-2 py-2 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
                             {t('automation:notifyNoTargetsConfigured')}
                           </p>
@@ -744,9 +840,11 @@ export function AutomationNotifySection({
     groups.length === 0 &&
     routeList.length === 0 &&
     !groupsQuery.isLoading;
+  const blockEnableForBind = needsChannelBind && !taskEnabled;
 
   const handlePersonalToggle = () => {
     if (!prefsReady || !masterEnabled || saving || isDeleted) return;
+    if (!taskEnabled && needsChannelBind) return;
     setSaveError(null);
     setSaving(true);
     void updatePreferences
@@ -837,10 +935,10 @@ export function AutomationNotifySection({
             <ToggleSwitch
               checked={taskEnabled}
               onChange={handlePersonalToggle}
-              disabled={!prefsReady || needsMasterSwitch || needsChannelBind || saving}
+              disabled={!prefsReady || needsMasterSwitch || blockEnableForBind || saving}
               ariaLabel={`${t('automation:notifySectionTitle')} ${automation.name}`}
               className={
-                !prefsReady || needsMasterSwitch || needsChannelBind
+                !prefsReady || needsMasterSwitch || blockEnableForBind
                   ? 'cursor-not-allowed opacity-50'
                   : undefined
               }

@@ -1911,6 +1911,21 @@ class _InMemoryDataTaskStore:
                     )
                     return
 
+                if (
+                    "UPDATE dalton_data_task_defs" in q
+                    and "notify_enabled =" in q
+                    and "notify_routes =" not in q
+                    and "paused_by_user =" not in q
+                    and "config_version =" not in q
+                ):
+                    jk = str(p[1])
+                    self.defs[jk].update(
+                        {
+                            "notify_enabled": bool(p[0]),
+                        }
+                    )
+                    return
+
                 if "UPDATE dalton_data_task_defs" in q and "paused_by_user =" not in q:
                     cfg_ver = int(p[0])
                     act_ver = int(p[1])
@@ -2377,8 +2392,13 @@ async def test_data_jobs_multi_step_rollback_audit_chain_and_run_now_queueing(
     assert data_store.runs[0]["status"] == "queued"
     assert data_store.runs[0]["triggered_by_user_id"] == "internal-a"
 
-    # 5) Rollback 1 (v4 -> v3): writes v5 (prev=2, restored_from=3), task remains enabled=True, queued run stays queued
+    # 5) Rollback 1 (v4 -> v3): non-admin member is blocked when rollback changes notify_routes;
+    #    admin writes v5 (prev=2, restored_from=3), task remains enabled=True, queued run stays queued
     current_uid["uid"] = "internal-b"
+    rb1_denied = http_client.post("/api/v1/dalton/system-jobs/data:cn-leverage-daily/rollback")
+    assert rb1_denied.status_code == 403
+
+    current_uid["uid"] = USER_ID
     rb1 = http_client.post("/api/v1/dalton/system-jobs/data:cn-leverage-daily/rollback")
     assert rb1.status_code == 200
     rb1_body = rb1.json()
@@ -2399,7 +2419,7 @@ async def test_data_jobs_multi_step_rollback_audit_chain_and_run_now_queueing(
     assert v5_entry["prev_version"] == 2
     assert v5_entry["restored_from_version"] == 3
     assert v5_entry["action"] == "rollback"
-    assert v5_entry["actor_user_id"] == "internal-b"
+    assert v5_entry["actor_user_id"] == USER_ID
 
     # 6) Rollback 2 (v3 -> v2): writes v6 (prev=1, restored_from=2)
     rb2 = http_client.post("/api/v1/dalton/system-jobs/data:cn-leverage-daily/rollback")
@@ -3061,10 +3081,19 @@ async def test_pr12_data_jobs_schedule_routes_rollback_and_cos_conversation_tool
     assert rb_to_v2["job"]["timezone"] == "Asia/Tokyo"
     assert rb_to_v2["job"]["notify_routes"] == ["feishu:chat:oc_macro_grp"]
 
-    rb_to_v1 = json.loads(
+    rb_to_v1_denied = json.loads(
         await cos_sys_tool.ainvoke(
             {"action": "rollback", "key": "data:softbank-nav-monitor"},
             config=int_cfg,
+        )
+    )
+    assert rb_to_v1_denied["ok"] is False
+
+    admin_cfg = {"configurable": {"user_id": USER_ID}}
+    rb_to_v1 = json.loads(
+        await cos_sys_tool.ainvoke(
+            {"action": "rollback", "key": "data:softbank-nav-monitor"},
+            config=admin_cfg,
         )
     )
     assert rb_to_v1["ok"] is True
@@ -3216,7 +3245,12 @@ async def test_data_task_rollback_follows_notify_storage_mode(
         f"data:{task_row_key}": ["feishu:user:ou_kept"],
     }
 
-    legacy = await system_jobs_mod.rollback_data_task_config("internal-a", legacy_key)
+    with pytest.raises(PermissionError, match="管理员"):
+        await system_jobs_mod.rollback_data_task_config("internal-a", legacy_key)
+    with pytest.raises(PermissionError, match="管理员"):
+        await system_jobs_mod.rollback_data_task_config("internal-a", task_row_key)
+
+    legacy = await system_jobs_mod.rollback_data_task_config(USER_ID, legacy_key)
     assert legacy["job"]["notify_routes"] == ["feishu:user:ou_admin1"]
     assert legacy["job"]["enabled"] is False
     assert (
@@ -3224,9 +3258,10 @@ async def test_data_task_rollback_follows_notify_storage_mode(
         == ["feishu:user:ou_admin1"]
     )
     assert data_store.defs[legacy_key]["notify_routes"] == ["feishu:user:ou_row_only"]
-    assert "notify_enabled" not in legacy["job"]["audit_history"][-1]["snapshot"]
+    assert data_store.defs[legacy_key]["notify_enabled"] is False
+    assert legacy["job"]["audit_history"][-1]["snapshot"]["notify_enabled"] is False
 
-    task_row = await system_jobs_mod.rollback_data_task_config("internal-a", task_row_key)
+    task_row = await system_jobs_mod.rollback_data_task_config(USER_ID, task_row_key)
     assert task_row["job"]["notify_routes"] == ["feishu:user:ou_admin1"]
     assert task_row["job"]["notify_enabled"] is False
     assert data_store.defs[task_row_key]["notify_routes"] == ["feishu:user:ou_admin1"]

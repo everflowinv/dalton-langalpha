@@ -1835,7 +1835,8 @@ async def rollback_data_task_config(
     if not actor_uid:
         raise ValueError("actor_user_id is required")
 
-    if await get_user_tier(actor_uid) not in ("admin", "internal"):
+    actor_tier = await get_user_tier(actor_uid)
+    if actor_tier not in ("admin", "internal"):
         raise PermissionError("仅内部成员可操作公司公共数据任务")
 
     raw_key = str(job_key or "").strip()
@@ -1966,6 +1967,13 @@ async def rollback_data_task_config(
                 conn=conn,
             )
 
+            old_notify_enabled = bool(def_row.get("notify_enabled"))
+            if (
+                restored_notify_enabled != old_notify_enabled
+                or restored_routes != old_routes
+            ) and actor_tier != "admin":
+                raise PermissionError("仅管理员可回退公司公共数据任务的推送设置")
+
             rollback_changes: dict[str, Any] = {
                 "enabled": {"old": old_enabled, "new": restored_enabled},
                 "notify_routes": {"old": old_routes, "new": restored_routes},
@@ -1981,12 +1989,12 @@ async def rollback_data_task_config(
                     "new": restored_tz,
                 }
 
-            if storage_mode == "task_row" and (
-                bool(def_row.get("notify_enabled")) != restored_notify_enabled
+            if (
+                old_notify_enabled != restored_notify_enabled
                 or "notify_enabled" in target_snapshot
             ):
                 rollback_changes["notify_enabled"] = {
-                    "old": bool(def_row.get("notify_enabled")),
+                    "old": old_notify_enabled,
                     "new": restored_notify_enabled,
                 }
 
@@ -1997,7 +2005,11 @@ async def rollback_data_task_config(
                 "cron_expr": restored_cron,
                 "timezone": restored_tz,
             }
-            if storage_mode == "task_row":
+            if (
+                storage_mode == "task_row"
+                or "notify_enabled" in target_snapshot
+                or old_notify_enabled != restored_notify_enabled
+            ):
                 rollback_snapshot["notify_enabled"] = restored_notify_enabled
             rollback_entry = {
                 "version": new_ver,
@@ -2059,6 +2071,16 @@ async def rollback_data_task_config(
                     WHERE job_key = %s
                     """,
                     (restored_notify_enabled, Jsonb(restored_routes), target),
+                )
+            elif restored_notify_enabled != old_notify_enabled:
+                await cur.execute(
+                    """
+                    UPDATE dalton_data_task_defs
+                    SET notify_enabled = %s,
+                        updated_at = NOW()
+                    WHERE job_key = %s
+                    """,
+                    (restored_notify_enabled, target),
                 )
 
         if storage_mode != "task_row":

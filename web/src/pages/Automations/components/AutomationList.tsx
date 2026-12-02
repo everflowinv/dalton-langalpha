@@ -181,6 +181,7 @@ export function AutomationList({
               items.map((a) => {
                 const ui = automationStatusUi(a);
                 const selected = a.automation_id === selectedId;
+                // DALTON-HOOK(dalton-notify): per-task notify controls live in AutomationInspector detail section
                 return (
                   <button
                     key={a.automation_id}
