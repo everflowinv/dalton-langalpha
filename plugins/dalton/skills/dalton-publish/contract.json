@@ -9,7 +9,7 @@
   ],
   "stages": [
     {
-      "name": "草稿自检（check_draft）",
+      "name": "数字核验（check_draft）",
       "artifacts": [
         {
           "path": "{draft_path}",

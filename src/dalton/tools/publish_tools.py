@@ -153,10 +153,10 @@ def create_publish_tools(filesystem_backend: Any = None) -> list[BaseTool]:
         config: RunnableConfig,
         tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> str:
-        """Audit every figure in a draft against evidence, model cells, and provenance without blocking.
+        """对草稿中的数字执行数字核验（check_draft），对照证据台账、模型单元格、底表与来源记录核对，草稿期只生成反馈、不阻断交付。
 
-        Writes drafts/<slug>.audit.md and drafts/<slug>.annotated.md so you can fix unverified figures before calling publish_report.
-        Returns: one-line summary of total, matched, exempt, and unverified figures plus the audit file path.
+        写入数字核验报告 drafts/<slug>.audit.md 与带标注副本 drafts/<slug>.annotated.md，便于在正式发布（publish_report）前修复未核实（unverified）与冲突（contradicted，原因 source_conflict）数字。
+        Returns: 一行摘要（含数字总数、已核实 / 冲突 / 未核实 / 不需核实四项计数、可选的未能判断〔uncertain〕计数）及核验报告路径。
         """
         user_id, workspace_id, thread_id, _ = _extract_run_identity(config)
         if not user_id or not workspace_id:
@@ -189,11 +189,11 @@ def create_publish_tools(filesystem_backend: Any = None) -> list[BaseTool]:
         config: RunnableConfig,
         tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> str:
-        """Publish a finished draft as the fund's official research (.md and optional .xlsx model): audits every figure, gets an independent review, then asks the PM to approve.
+        """将定稿草稿正式发布为基金研究成果（.md 及可选 .xlsx 模型）：依次执行数字核验、独立审稿、基金经理（PM）审批与不可变归档。
 
-        Admins and internal members only: external members are refused outright (report the refusal honestly; drafting and check_draft stay available).
-        Call only when the draft is final; while drafting use check_draft. Unmatched figures or a "revise" review come back as a list to fix — fix and call again; a "block" review names an unfixable-by-revision problem (factual error, numbers that do not match, conclusion without evidence) that a human must handle before re-submitting.
-        Returns: the published paths, or what blocks publishing and what to do next.
+        仅管理员与内部成员可用；外部成员会被直接拒绝（如实向用户说明该身份限制，起草与 check_draft 数字核验仍可用）。
+        仅在草稿定稿后调用，起草阶段用 check_draft 做数字核验。仍有未核实（unverified）或冲突（contradicted）数字时返回 audit_failed，独立审稿要求修订时返回 review_revise，均按清单修正后重新调用；审稿结论为 block（阻断）时指出常规修订无法解决的问题（事实错误、数字对不上或结论缺乏证据），须由人工处理后再提交。
+        Returns: 已归档文件路径，或当前状态（如 awaiting_pm〔待审批〕、audit_failed〔数字核验未通过〕、review_revise〔审稿需修订〕、review_unavailable〔审稿服务不可用〕）及下一步说明。
         """
         user_id, workspace_id, thread_id, _ = _extract_run_identity(config)
         if not user_id or not workspace_id or not thread_id:
