@@ -125,7 +125,7 @@ export interface AgentInfo {
   ownerTaskId?: string;
   /** Reduced workflow-run progress, present only on a workflow run task. */
   workflowRun?: import('../../session/subagents/workflowRunState').WorkflowRunState;
-  // DALTON-HOOK(subagent-actual-model): confirmed final model used by the subagent's latest run.
+  // DALTON-HOOK(subagent-actual-model): workflow child drill-in confirmed final model fallback.
   finalModel?: import('@/types/chat').RunModel;
   [key: string]: unknown;
 }

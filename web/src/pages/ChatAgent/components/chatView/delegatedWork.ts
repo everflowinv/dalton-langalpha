@@ -4,13 +4,15 @@
  * did anything, so the reader can jump back to it. Each item ages on its own
  * clock. Pure, so the rules are pinned without rendering anything.
  */
-import type { ChatMessage } from '@/types/chat';
+import type { ChatMessage, RunModel } from '@/types/chat';
 import {
   deriveSubagentStatus,
   isTerminalStatus,
   type SidebarAgentRow,
 } from '../../session/subagents/subagentStatus';
 import type { ReportBackOwedThread } from '../../utils/api';
+import { latestRun, type TaskRun } from '../../session/subagents/taskRuns';
+import { resolveSubagentDisplayModel } from '../../utils/runModel'; // DALTON-HOOK(subagent-actual-model)
 import { preapprovedCardOf } from '../../utils/preapprovedCards';
 import { taskIdFromAgentId } from '../../utils/agentId';
 import { isReportKind } from '../messageList/messagePredicates';
@@ -72,6 +74,8 @@ export interface RosterTask extends SidebarAgentRow {
   running: boolean;
   /** The subagent's role (`research`, `data-prep`, …), when one is known. */
   type?: string;
+  /** The model its latest run went out on, and its effort, once known. */
+  model?: RunModel;
 }
 
 /** The fields of a live card the roster reads. */
@@ -120,12 +124,15 @@ export function taskRoster({
   messages,
   turnStarts,
   workRunning,
+  runsOf,
 }: {
   cards: Readonly<Record<string, TaskCardLike>>;
   history: Readonly<Record<string, TaskHistoryLike>>;
   messages: readonly ChatMessage[];
   turnStarts: readonly number[];
   workRunning: boolean;
+  /** A task's runs by agent id (`taskRuns.ts`), for the model it is on. */
+  runsOf: (agentId: string) => readonly TaskRun[];
 }): RosterTask[] {
   const drafts = new Map<string, TaskDraft>();
 
@@ -192,6 +199,8 @@ export function taskRoster({
       name: draft.name,
       description: draft.description,
       type: draft.type,
+      // DALTON-HOOK(subagent-actual-model): prefer confirmed finalModel, falling back to upstream admission model when absent.
+      model: resolveSubagentDisplayModel(latestRun(runsOf(id))),
       isMainAgent: false,
       status: draft.status,
       running,
@@ -202,11 +211,17 @@ export function taskRoster({
   return rows.map(({ lastActivityMs: _, ...row }) => row);
 }
 
+function sameRunModel(a: RunModel | undefined, b: RunModel | undefined): boolean {
+  // DALTON-HOOK(subagent-actual-model): compare displayName alongside id/provider/effort.
+  return a?.id === b?.id && a?.provider === b?.provider && a?.effort === b?.effort && a?.displayName === b?.displayName;
+}
+
 export function rosterTasksEqual(a: readonly RosterTask[], b: readonly RosterTask[]): boolean {
   return a.length === b.length && a.every((x, i) => {
     const y = b[i];
     return x.id === y.id && x.name === y.name && x.description === y.description && x.type === y.type
-      && x.status === y.status && x.running === y.running;
+      && x.status === y.status && x.running === y.running
+      && sameRunModel(x.model, y.model);
   });
 }
 
