@@ -243,10 +243,25 @@ class FederatedResearchConnector:
                 )
         return tools
 
+    def _is_source_enabled(
+        self,
+        source_id: str,
+        cap: CapabilityId | None,
+        active_caps: frozenset[CapabilityId],
+    ) -> bool:
+        if cap is not None:
+            return cap in active_caps
+        from src.dalton.plugin_loader import find_extra_plugin_by_route_id, is_extra_plugin_enabled
+
+        extra_spec = find_extra_plugin_by_route_id(source_id)
+        if extra_spec is not None:
+            return is_extra_plugin_enabled(extra_spec)
+        return True
+
     def _enabled_sources(self, active_caps: frozenset[CapabilityId]) -> list[str]:
         enabled: list[str] = []
         for src_id, (cap, _fn) in self.registry.federated_search_legs.items():
-            if cap in active_caps:
+            if self._is_source_enabled(src_id, cap, active_caps):
                 enabled.append(src_id)
         return enabled
 
@@ -302,13 +317,14 @@ class FederatedResearchConnector:
             }
         if target_source is not None:
             req_cap = self._source_capability(target_source)
-            if req_cap is not None and req_cap not in active_caps:
+            if not self._is_source_enabled(target_source, req_cap, active_caps):
+                cap_label = req_cap.value if req_cap is not None else target_source
                 return {
                     "ok": False,
                     "status": "capability_disabled",
                     "error_code": "capability_disabled",
                     "http_status": 403,
-                    "error": f"Capability '{req_cap.value}' is disabled.",
+                    "error": f"Capability '{cap_label}' is disabled.",
                 }
         if registered is None:
             return {
@@ -351,7 +367,7 @@ class FederatedResearchConnector:
             if entry is None:
                 continue
             cap, fn = entry
-            if cap not in active_caps:
+            if not self._is_source_enabled(src, cap, active_caps):
                 continue
             allowed_keys = self._source_allowed_params(src)
             src_params = (
@@ -526,7 +542,10 @@ class FederatedResearchConnector:
         active_caps: frozenset[CapabilityId],
         caller_key: str = "anonymous",
     ) -> dict[str, Any]:
-        if not any(cap in active_caps for cap in ALL_INTERNAL_RESEARCH_CAPABILITIES):
+        has_enabled_source = any(
+            cap in active_caps for cap in ALL_INTERNAL_RESEARCH_CAPABILITIES
+        ) or bool(self._enabled_sources(active_caps))
+        if not has_enabled_source:
             return {
                 "ok": False,
                 "status": "capability_disabled",
@@ -552,9 +571,8 @@ class FederatedResearchConnector:
             allowed_members = [
                 src
                 for src in members
-                if (cap := self._source_capability(src)) is not None
-                and cap in active_caps
-                and src in self.registry.federated_search_legs
+                if src in self.registry.federated_search_legs
+                and self._is_source_enabled(src, self._source_capability(src), active_caps)
             ]
             if not allowed_members:
                 return {
@@ -593,13 +611,14 @@ class FederatedResearchConnector:
                 allowed_override = {str(s) for s in req_sources_raw}
                 for s in allowed_override:
                     cap = self._source_capability(s)
-                    if cap is not None and cap not in active_caps:
+                    if not self._is_source_enabled(s, cap, active_caps):
+                        cap_label = cap.value if cap is not None else s
                         return {
                             "ok": False,
                             "status": "capability_disabled",
                             "error_code": "capability_disabled",
                             "http_status": 403,
-                            "error": f"Capability '{cap.value}' for source '{s}' is disabled.",
+                            "error": f"Capability '{cap_label}' for source '{s}' is disabled.",
                         }
             return await self._handle_read(
                 str(arguments.get("document") or ""),
@@ -622,16 +641,27 @@ class FederatedResearchConnector:
                 target_sources: list[str] = []
                 for s in req_sources:
                     s_clean = str(s).strip()
-                    cap = self._source_capability(s_clean)
-                    if cap is None:
+                    known = (
+                        s_clean in self.registry.federated_sources
+                        or s_clean in self.registry.federated_search_legs
+                        or isinstance(BRIDGE_ROUTE_CAPABILITY_MAP.get(s_clean), CapabilityId)
+                    )
+                    if not known:
+                        from src.dalton.plugin_loader import find_extra_plugin_by_route_id
+
+                        if find_extra_plugin_by_route_id(s_clean) is not None:
+                            known = True
+                    if not known:
                         return {"ok": False, "status": "bad_request", "error": f"Unknown source: {s_clean}"}
-                    if cap not in active_caps:
+                    cap = self._source_capability(s_clean)
+                    if not self._is_source_enabled(s_clean, cap, active_caps):
+                        cap_label = cap.value if cap is not None else s_clean
                         return {
                             "ok": False,
                             "status": "capability_disabled",
                             "error_code": "capability_disabled",
                             "http_status": 403,
-                            "error": f"Capability '{cap.value}' for requested source '{s_clean}' is disabled.",
+                            "error": f"Capability '{cap_label}' for requested source '{s_clean}' is disabled.",
                         }
                     target_sources.append(s_clean)
             else:

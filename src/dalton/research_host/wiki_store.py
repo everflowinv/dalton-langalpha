@@ -836,6 +836,17 @@ class OpenWikiStore:
                     "error_code": "capability_disabled",
                     "error": f"Capability '{req_cap.value}' is disabled for image {document}.",
                 }
+            if req_cap is None:
+                from src.dalton.plugin_loader import find_extra_plugin_by_route_id, is_extra_plugin_enabled
+
+                extra_spec = find_extra_plugin_by_route_id(owner_source)
+                if extra_spec is not None and not is_extra_plugin_enabled(extra_spec):
+                    return 403, {
+                        "ok": False,
+                        "status": "capability_disabled",
+                        "error_code": "capability_disabled",
+                        "error": f"Plugin for source '{owner_source}' is disabled for image {document}.",
+                    }
 
         assets_root = (self.images_dir / "assets").resolve()
         orig_path = (self.data_root / str(row["path"])).resolve()

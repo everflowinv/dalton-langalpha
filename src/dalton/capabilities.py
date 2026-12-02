@@ -746,6 +746,12 @@ def capabilities_fingerprint(
         for name, info in sorted(providers.items())
     )
     canonical = f"{canonical_caps}|connectors={canonical_providers}"
+    from src.dalton.plugin_loader import enabled_extra_plugin_dalton_specs
+
+    enabled_extra = enabled_extra_plugin_dalton_specs()
+    if enabled_extra:
+        canonical_extra = ",".join(sorted(spec.plugin_name for spec in enabled_extra))
+        canonical = f"{canonical}|extra_plugins={canonical_extra}"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
@@ -1062,7 +1068,11 @@ def has_any_research_connector_capability(
 ) -> bool:
     """Return True iff at least one internal research source capability is enabled."""
     active = effective_capabilities() if capabilities is None else capabilities
-    return any(cap in active for cap in INTERNAL_RESEARCH_CAPABILITIES)
+    if any(cap in active for cap in INTERNAL_RESEARCH_CAPABILITIES):
+        return True
+    from src.dalton.plugin_loader import extra_research_connector_specs
+
+    return bool(extra_research_connector_specs())
 
 
 MCP_SERVER_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyType(
@@ -1614,6 +1624,11 @@ def is_research_host_connector_enabled_by_cutover(
             ConnectorCutoverState.B4_FORWARDING,
             ConnectorCutoverState.B4_DISCORD_ONLY,
         )
+    from src.dalton.plugin_loader import find_extra_plugin_by_route_id, is_extra_plugin_enabled
+
+    extra_spec = find_extra_plugin_by_route_id(cleaned, environ=environ)
+    if extra_spec is not None and extra_spec.connector_tier == "research_host":
+        return is_extra_plugin_enabled(extra_spec, profile=profile, environ=environ)
     return True
 
 
@@ -1724,6 +1739,13 @@ def is_mcp_server_enabled_by_capability(
             ConnectorCutoverState.B4_DISCORD_ONLY,
         ):
             return False
+    if cleaned not in MCP_SERVER_CAPABILITY_MAP:
+        from src.dalton.plugin_loader import find_extra_plugin_by_mcp_server, is_extra_plugin_enabled
+
+        extra_spec = find_extra_plugin_by_mcp_server(cleaned, environ=environ)
+        if extra_spec is not None:
+            return is_extra_plugin_enabled(extra_spec, profile=profile, environ=environ)
+        return True
     req = MCP_SERVER_CAPABILITY_MAP.get(cleaned)
     if req is None:
         return True
@@ -1732,7 +1754,13 @@ def is_mcp_server_enabled_by_capability(
         if capabilities is None
         else capabilities
     )
-    return is_capability_requirement_satisfied(req, active)
+    if is_capability_requirement_satisfied(req, active):
+        return True
+    if cleaned == "dalton_research_all":
+        from src.dalton.plugin_loader import extra_research_connector_specs
+
+        return bool(extra_research_connector_specs(profile=profile, environ=environ))
+    return False
 
 
 def is_upstream_research_skills_enabled(
@@ -1810,6 +1838,16 @@ def is_bundled_plugin_enabled_by_capability(
             ConnectorCutoverState.B4_DISCORD_ONLY,
         ):
             return False
+    in_map = cleaned in BUNDLED_PLUGIN_CAPABILITY_MAP or (
+        "_" in cleaned and normalized in BUNDLED_PLUGIN_CAPABILITY_MAP
+    )
+    if not in_map:
+        from src.dalton.plugin_loader import find_extra_plugin_by_bundle_name, is_extra_plugin_enabled
+
+        extra_spec = find_extra_plugin_by_bundle_name(cleaned, environ=environ)
+        if extra_spec is not None:
+            return is_extra_plugin_enabled(extra_spec, profile=profile, environ=environ)
+        return True
     req = BUNDLED_PLUGIN_CAPABILITY_MAP.get(cleaned)
     if req is None and "_" in cleaned:
         req = BUNDLED_PLUGIN_CAPABILITY_MAP.get(normalized)
@@ -1826,7 +1864,13 @@ def is_bundled_plugin_enabled_by_capability(
         if capabilities is None
         else capabilities
     )
-    return is_capability_requirement_satisfied(req, active)
+    if is_capability_requirement_satisfied(req, active):
+        return True
+    if normalized == "dalton-research-all":
+        from src.dalton.plugin_loader import extra_research_connector_specs
+
+        return bool(extra_research_connector_specs(profile=profile, environ=environ))
+    return False
 
 
 def filter_mcp_servers_by_capability(
@@ -1957,13 +2001,26 @@ def is_research_source_enabled(
     source_id: str,
     *,
     capabilities: frozenset[CapabilityId] | None = None,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> bool:
     """Return True iff the given research connector/source capability is enabled (independent of legacy bridge)."""
-    active = effective_capabilities() if capabilities is None else capabilities
+    active = effective_capabilities(profile=profile, environ=environ) if capabilities is None else capabilities
     cleaned = str(source_id or "").strip()
     if cleaned not in BRIDGE_ROUTE_CAPABILITY_MAP:
+        from src.dalton.plugin_loader import find_extra_plugin_by_route_id, is_extra_plugin_enabled
+
+        extra_spec = find_extra_plugin_by_route_id(cleaned, environ=environ)
+        if extra_spec is not None:
+            return is_extra_plugin_enabled(extra_spec, profile=profile, environ=environ)
         return False
-    return is_capability_requirement_satisfied(BRIDGE_ROUTE_CAPABILITY_MAP[cleaned], active)
+    if is_capability_requirement_satisfied(BRIDGE_ROUTE_CAPABILITY_MAP[cleaned], active):
+        return True
+    if cleaned == "all":
+        from src.dalton.plugin_loader import extra_research_connector_specs
+
+        return bool(extra_research_connector_specs(profile=profile, environ=environ))
+    return False
 
 
 def is_bridge_route_enabled(
@@ -1975,9 +2032,16 @@ def is_bridge_route_enabled(
     active = effective_capabilities() if capabilities is None else capabilities
     if CapabilityId.RESEARCHDATA_BRIDGE not in active:
         return False
-    req = BRIDGE_ROUTE_CAPABILITY_MAP.get(str(route_id or "").strip())
+    cleaned = str(route_id or "").strip()
+    req = BRIDGE_ROUTE_CAPABILITY_MAP.get(cleaned)
     if req is not None:
         return is_capability_requirement_satisfied(req, active)
+    if cleaned not in BRIDGE_ROUTE_CAPABILITY_MAP:
+        from src.dalton.plugin_loader import find_extra_plugin_by_route_id, is_extra_plugin_enabled
+
+        extra_spec = find_extra_plugin_by_route_id(cleaned)
+        if extra_spec is not None:
+            return is_extra_plugin_enabled(extra_spec)
     return True
 
 

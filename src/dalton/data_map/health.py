@@ -63,6 +63,7 @@ _DATA_DATE_KEYS: tuple[str, ...] = (
     "filing_date",
     "report_date",
     "observation_date",
+    "publish_date",
     "published_at",
     "publish_time",
     "max_date",
@@ -471,6 +472,20 @@ def build_route_probe_spec(
         )
 
     tool_name = cat if cat in ("research", "finance", "macro", "news", "community") else "research"
+    from src.dalton.plugin_loader import find_extra_plugin_by_route_id, is_extra_plugin_enabled
+
+    extra_spec = find_extra_plugin_by_route_id(rid)
+    if (
+        extra_spec is not None
+        and extra_spec.research_connector is not None
+        and is_extra_plugin_enabled(extra_spec)
+    ):
+        probe_op = extra_spec.research_connector.probe_operation or "list"
+        if probe_op == "list":
+            return tool_name, {"route": rid, "operation": "list", "limit": 1}
+        if probe_op == "search":
+            return tool_name, {"route": rid, "operation": "search", "query": "NVDA", "limit": 1}
+        return tool_name, {"route": rid, "operation": probe_op}
     return tool_name, {"route": rid, "operation": "search", "query": "NVDA", "limit": 1}
 
 
@@ -531,6 +546,13 @@ def resolve_research_host_probe_call(
         return "community", "last30days", no_route_op
     if rid == "x-timeline":
         return "community", "x_timeline", no_route
+    from src.dalton.plugin_loader import find_extra_plugin_by_route_id
+
+    extra_spec = find_extra_plugin_by_route_id(rid)
+    if extra_spec is not None and extra_spec.research_connector is not None:
+        conn_id = extra_spec.research_connector.route_id or rid
+        default_op = extra_spec.research_connector.probe_operation or "list"
+        return conn_id, (op_name or default_op), no_route_op
     return rid, (op_name or "list"), no_route_op
 
 
@@ -553,6 +575,15 @@ def resolve_route_probe_target(route_id: str) -> str:
     if not is_batch3_connectors_enabled():
         return "bridge"
     if rid in RESEARCH_HOST_CONNECTOR_ROUTES:
+        return "research_host"
+    from src.dalton.plugin_loader import find_extra_plugin_by_route_id, is_extra_plugin_enabled
+
+    extra_spec = find_extra_plugin_by_route_id(rid)
+    if (
+        extra_spec is not None
+        and extra_spec.connector_tier == "research_host"
+        and is_extra_plugin_enabled(extra_spec)
+    ):
         return "research_host"
     if rid in ("fred", "treasury"):
         return "dalton_macro"
@@ -1055,6 +1086,29 @@ async def _execute_probes(
                 if is_research_source_enabled(rid, capabilities=active_caps):
                     routes_to_probe.append((rid, "research"))
 
+    from src.dalton.plugin_loader import extra_research_connector_specs
+    from src.dalton.settings import get_dalton_research_host_base_url as _get_rh_base_url
+
+    can_probe_extra_rh = (
+        bridge_enabled
+        or b4_active
+        or research_host_caller is not None
+        or bool(_get_rh_base_url())
+    )
+    if can_probe_extra_rh:
+        scheduled_ids = {rid for rid, _cat in routes_to_probe}
+        for extra_spec in extra_research_connector_specs():
+            if extra_spec.connector_tier != "research_host":
+                continue
+            rc = extra_spec.research_connector
+            if rc is None:
+                continue
+            extra_rid = extra_spec.data_map.id if extra_spec.data_map is not None else rc.route_id
+            extra_cat = extra_spec.data_map.category if extra_spec.data_map is not None else "research"
+            if extra_rid and extra_rid not in handoff_routes and extra_rid not in scheduled_ids:
+                scheduled_ids.add(extra_rid)
+                routes_to_probe.append((extra_rid, extra_cat))
+
     # 2. Schedule all probes with bounded concurrency and per-item timeout <= 60s
     tasks: list[asyncio.Task[dict[str, Any]]] = []
     all_route_requested = False
@@ -1335,8 +1389,15 @@ def _aggregate_all_route_row(probe_results: list[dict[str, Any]]) -> dict[str, A
         for r in probe_results
         if isinstance(r, Mapping) and r.get("source_id")
     }
-    # `all` fans out to the local libraries plus AlphaEngine and Guidepoint.
-    sources = (*LOCAL_LIBRARY_SUBROUTES, "alphaengine", "guidepoint")
+    # `all` fans out to the local libraries plus AlphaEngine and Guidepoint (and enabled extra plugins).
+    from src.dalton.plugin_loader import extra_data_map_specs
+
+    extra_all_ids = tuple(
+        spec.data_map.id
+        for spec in extra_data_map_specs()
+        if spec.data_map is not None and spec.data_map.include_in_all
+    )
+    sources = (*LOCAL_LIBRARY_SUBROUTES, "alphaengine", "guidepoint", *extra_all_ids)
     sub_rows = [rows_by_id[sub] for sub in sources if isinstance(rows_by_id.get(sub), Mapping)]
     missing = [sub for sub in sources if not isinstance(rows_by_id.get(sub), Mapping)]
     if not sub_rows:

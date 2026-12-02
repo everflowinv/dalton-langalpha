@@ -57,7 +57,7 @@ class FederatedSourceSpec:
     """Metadata and handlers for a federated source registered on ``/mcp/federated``."""
 
     source_id: str
-    capability: CapabilityId
+    capability: CapabilityId | None
     search_fn: FanoutProvider
     list_fn: FanoutProvider | None = None
     allowed_params: frozenset[str] = frozenset()
@@ -75,8 +75,8 @@ class ConnectorRegistry:
     ingest_handlers: dict[str, tuple[CapabilityId, IngestHandler]] = field(default_factory=dict)
     # Federated local/remote source specs and search/list legs keyed by source id
     federated_sources: dict[str, FederatedSourceSpec] = field(default_factory=dict)
-    federated_search_legs: dict[str, tuple[CapabilityId, FanoutProvider]] = field(default_factory=dict)
-    federated_list_legs: dict[str, tuple[CapabilityId, FanoutProvider]] = field(default_factory=dict)
+    federated_search_legs: dict[str, tuple[CapabilityId | None, FanoutProvider]] = field(default_factory=dict)
+    federated_list_legs: dict[str, tuple[CapabilityId | None, FanoutProvider]] = field(default_factory=dict)
     # Named alias groups for optional federated tool bundles registered by extensions
     federated_aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Prefix-dispatched read handlers keyed by document ID prefix (e.g. 'wiki')
@@ -109,7 +109,7 @@ class ConnectorRegistry:
     def register_federated_source(
         self,
         source_id: str,
-        capability: CapabilityId,
+        capability: CapabilityId | None = None,
         *,
         search_fn: FanoutProvider,
         list_fn: FanoutProvider | None = None,
