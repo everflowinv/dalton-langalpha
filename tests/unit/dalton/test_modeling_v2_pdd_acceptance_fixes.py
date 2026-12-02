@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import openpyxl
 import pytest
