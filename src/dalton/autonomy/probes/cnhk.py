@@ -228,6 +228,13 @@ def _resolve_cnhk_probe_transport() -> tuple[str, str, str]:
         return "disabled", "", ""
     bridge_url = os.environ.get("DALTON_BRIDGE_MCP_URL") or ""
     if not bridge_url:
+        # The deployment's configured bridge address (reachable from the backend
+        # container, e.g. host.docker.internal); a 127.0.0.1 default inside a
+        # container dials the container itself.
+        from src.dalton.settings import get_dalton_researchdata_url
+
+        bridge_url = get_dalton_researchdata_url()
+    if not bridge_url:
         token = os.environ.get("DALTON_BRIDGE_TOKEN") or ""
         port = os.environ.get("DALTON_BRIDGE_PORT") or "8960"
         if token:

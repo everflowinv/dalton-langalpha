@@ -109,3 +109,18 @@ def test_only_research_host_sandbox_token_ships_to_sandbox(monkeypatch: pytest.M
     monkeypatch.delenv("DALTON_RESEARCH_HOST_TOKEN")
     assert _sandbox_research_host_headers({"Authorization": "Bearer rh-sandbox-readonly-token"}) == {}
     assert _sandbox_research_host_headers({"Authorization": "Bearer ${DALTON_RESEARCH_HOST_TOKEN}"}) == {}
+
+
+def test_cnhk_probe_uses_configured_bridge_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without DALTON_BRIDGE_MCP_URL the probe reuses DALTON_RESEARCHDATA_URL, not 127.0.0.1."""
+    from src.dalton.autonomy.probes import cnhk
+
+    monkeypatch.delenv("DALTON_BRIDGE_MCP_URL", raising=False)
+    monkeypatch.setattr(
+        "src.dalton.settings.get_dalton_researchdata_url",
+        lambda: "http://host.docker.internal:8960/mcp/tok",
+    )
+    monkeypatch.setattr(cnhk, "has_capability", lambda _cap: True, raising=False)
+    monkeypatch.setattr(cnhk, "resolve_connector_cutover_state", lambda *a, **k: "b3b_steady", raising=False)
+    mode, url, _ = cnhk._resolve_cnhk_probe_transport()
+    assert (mode, url) == ("bridge", "http://host.docker.internal:8960/mcp/tok")
