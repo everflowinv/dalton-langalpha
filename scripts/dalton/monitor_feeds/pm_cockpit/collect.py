@@ -12,7 +12,9 @@ from pathlib import Path
 import time
 from typing import Any
 
+from bs4 import BeautifulSoup
 import pandas as pd
+import requests
 
 from scripts.dalton.monitor_feeds.common import (
     CN_TZ,
@@ -35,7 +37,62 @@ from scripts.dalton.monitor_feeds.common import (
 HERE = Path(__file__).resolve().parent
 DEFAULT_CFG_PATH = HERE / "config.json"
 SW_INCEPTION_PATH = HERE / "sw_index_inception.json"
+SW_SECOND_INFO_URL = "https://legulegu.com/stockdata/sw-industry-overview/items?level=2"
+_LEGULEGU_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36"
+    )
+}
+_SW_SECOND_INFO_COLS = [
+    "行业代码",
+    "行业名称",
+    "上级行业",
+    "成份个数",
+    "静态市盈率",
+    "TTM(滚动)市盈率",
+    "市净率",
+    "静态股息率",
+]
 _SW_INCEPTION_CACHE: dict[str, tuple[int, dict[str, str], dict[str, str]]] = {}
+
+
+def _fetch_sw_index_second_info(*, session: Any = None, timeout: float = 20.0) -> pd.DataFrame:
+    """Fetch Shenwan L2 industry overview from legulegu's on-demand items endpoint."""
+    client = session or requests
+    r = client.get(SW_SECOND_INFO_URL, headers=_LEGULEGU_HEADERS, timeout=timeout)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, features="lxml")
+    container = soup.find(name="div", attrs={"id": "level2Items"}) or soup
+    code_raw = container.find_all(name="div", attrs={"class": "lg-industries-item-chinese-title"})
+    name_raw = container.find_all(name="div", attrs={"class": "lg-industries-item-number"})
+    value_raw = container.find_all(name="div", attrs={"class": "lg-sw-industries-item-value"})
+    if not code_raw:
+        raise ValueError("申万二级行业页面结构变化：未找到行业代码节点")
+    if len(name_raw) != len(code_raw) or len(value_raw) != len(code_raw):
+        raise ValueError(
+            f"申万二级行业页面结构变化：节点数量不匹配 (code={len(code_raw)}, name={len(name_raw)}, value={len(value_raw)})"
+        )
+    code = [item.get_text().strip() for item in code_raw]
+    name = [item.get_text().split("(")[0].strip() for item in name_raw]
+    parent_name: list[str] = []
+    for item in name_raw:
+        sp = item.find("span")
+        if sp is None:
+            raise ValueError("申万二级行业页面结构变化：条目缺少上级行业 <span> 节点")
+        parent_name.append(sp.get_text().strip().split("(")[0].strip()[1:-1])
+    num = [item.get_text().split("(")[1].split(")")[0].strip() for item in name_raw]
+    vals = [
+        [item.find_all("span", attrs={"class": "value"})[i].get_text().strip() for item in value_raw]
+        for i in range(4)
+    ]
+    df = pd.DataFrame([code, name, parent_name, num, *vals]).T
+    df.columns = _SW_SECOND_INFO_COLS
+    for col in ("成份个数", "静态市盈率", "TTM(滚动)市盈率", "市净率", "静态股息率"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    if df["成份个数"].isna().any():
+        raise ValueError("申万二级行业页面结构变化：成份个数无法解析")
+    return df
 
 
 def load_config(path: Path | None = None) -> dict[str, Any]:
@@ -469,7 +526,7 @@ def fetch_cn(
             if missing_l1:
                 errors.append(f"申万一级行业列表缺失代码 {len(missing_l1)} 个: {', '.join(missing_l1[:5])}")
     if "second" in levels:
-        s = _retry(lambda: ak_module.sw_index_second_info(), "second_info", errors)
+        s = _retry(lambda: _fetch_sw_index_second_info(), "second_info", errors)
         l2_raw = len(s) if s is not None else 0
         l2_bad = 0
         l2_dups = 0
@@ -648,32 +705,6 @@ def _expected_sw_codes_by_level(raw_dir: Path) -> dict[str, set[str]]:
     }
 
 
-def _sw_code_start_dates(raw_dir: Path) -> dict[str, str]:
-    """Read per-code inception/valuation-start dates from sw_index_inception.json & cn_sw_meta.json."""
-    meta_ind = (load_json_safe(raw_dir / "cn_sw_meta.json", {}) or {}).get("industries") or {}
-    inc_by_code, inc_by_name = load_sw_index_inception()
-    out: dict[str, str] = dict(inc_by_code)
-    for code, entry in meta_ind.items():
-        if not isinstance(entry, dict):
-            continue
-        c_str = str(code).split(".")[0].strip()
-        if not c_str:
-            continue
-        table_dt = _lookup_sw_inception_date(
-            c_str,
-            str(entry.get("name") or "").strip() or None,
-            by_code=inc_by_code,
-            by_name=inc_by_name,
-        )
-        if table_dt is not None:
-            out[c_str] = table_dt
-            continue
-        pub_dt = _extract_meta_publish_date(entry)
-        if pub_dt is not None:
-            out[c_str] = pub_dt
-    return out
-
-
 def _valid_val_rows(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
     if not len(df) or not {"date", "code"}.issubset(df.columns):
         return pd.DataFrame(columns=cols)
@@ -684,53 +715,6 @@ def _valid_val_rows(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
     code_s = df["code"].astype(str).str.strip()
     code_ok = code_s.ne("") & code_s.ne("nan")
     return df[has_val & code_ok].copy()
-
-
-def _first_seen_dates_by_code(valid_df: pd.DataFrame) -> dict[str, str]:
-    if not len(valid_df):
-        return {}
-    dates_s = valid_df["date"].astype(str).str[:10]
-    codes_s = valid_df["code"].astype(str).str.strip()
-    return {
-        str(code): str(min_dt)
-        for code, min_dt in dates_s.groupby(codes_s).min().items()
-        if code and code != "nan"
-    }
-
-
-def _required_codes_for_date(
-    expected_codes: set[str],
-    day_str: str,
-    *,
-    code_start_dates: dict[str, str] | None = None,
-    valuation_start: str = "2021-12-31",
-    grace_weeks: int = 4,
-    observed_first_seen: dict[str, str] | None = None,
-) -> set[str]:
-    """Return Shenwan codes required on ``day_str``.
-
-    - When a code has a metadata publish/start date in ``cn_sw_meta.json`` (or from the
-      industry info API's ``发布日期`` field), it is required on and after that date.
-    - When no metadata start date exists for a code, absence is relaxed ONLY within
-      ``grace_weeks`` (4 weeks) after ``valuation_start`` (and before the code first
-      appeared); after that initial 4-week window (or once the code has appeared),
-      any missing week fails.
-    """
-    starts = code_start_dates or {}
-    grace_end = (date.fromisoformat(valuation_start) + timedelta(weeks=grace_weeks)).isoformat()
-    req: set[str] = set()
-    for c in expected_codes:
-        meta_start = starts.get(c)
-        if meta_start:
-            if day_str >= meta_start:
-                req.add(c)
-            continue
-        if day_str > grace_end:
-            req.add(c)
-            continue
-        if observed_first_seen is None or c not in observed_first_seen or day_str >= observed_first_seen[c]:
-            req.add(c)
-    return req
 
 
 def fetch_cn_val_latest(
@@ -844,8 +828,6 @@ def fetch_cn_valuation(
     prog_path = raw_dir / "cn_sw_val_progress.json"
     cols = ["date", "code", "pe", "pb", "dy"]
     levels = ("一级行业", "二级行业")
-    expected_by_sym = _expected_sw_codes_by_level(raw_dir)
-    code_start_dates = _sw_code_start_dates(raw_dir)
     cur_cn = (now or now_cn()).astimezone(CN_TZ)
     ref_day = (
         date.fromisoformat(as_of_date)
@@ -860,36 +842,13 @@ def fetch_cn_valuation(
         str(k): list(v) for k, v in (prog_raw.get("done") or {}).items() if isinstance(v, list)
     }
 
-    # Reconcile done_map strictly against actual saved rows on disk; if CSV is missing/empty,
+    # Reconcile done_map against actual saved rows on disk; if CSV is missing/empty,
     # reset done_map so every week/level is re-collected rather than trusting stale progress JSON.
     old_valid = _valid_val_rows(old, cols) if out_path.exists() else pd.DataFrame(columns=cols)
-    first_seen_old = _first_seen_dates_by_code(old_valid)
-
     if out_path.exists() and len(old_valid):
-        old_codes_by_date: dict[str, set[str]] = {
-            str(day): set(grp["code"].astype(str)) for day, grp in old_valid.groupby("date")
-        }
+        old_dates = set(old_valid["date"].astype(str))
         for day_str, lvls in list(done_map.items()):
-            have_codes = old_codes_by_date.get(day_str, set())
-            kept_lvls: list[str] = []
-            for sym in lvls:
-                if not have_codes:
-                    continue
-                exp_sym = expected_by_sym.get(sym) or set()
-                req_sym = (
-                    _required_codes_for_date(
-                        exp_sym,
-                        day_str,
-                        code_start_dates=code_start_dates,
-                        valuation_start=start,
-                        observed_first_seen=first_seen_old,
-                    )
-                    if exp_sym
-                    else set()
-                )
-                if not (req_sym and not req_sym.issubset(have_codes)):
-                    kept_lvls.append(sym)
-            done_map[day_str] = kept_lvls
+            done_map[day_str] = list(lvls) if day_str in old_dates else []
     else:
         done_map = {}
     if done_map != (prog_raw.get("done") or {}):
@@ -930,7 +889,6 @@ def fetch_cn_valuation(
     todo_weeks = [d for d in eligible_weeks if any(not _pair_finished(d, sym) for sym in levels)]
 
     rows: list[dict[str, Any]] = []
-    deferred_checks: list[tuple[str, str, set[str]]] = []
     done_pairs = 0
     empty_pairs = 0
     errs: list[str] = []
@@ -975,7 +933,6 @@ def fetch_cn_valuation(
                 continue
 
             pair_rows: list[dict[str, Any]] = []
-            sym_codes: set[str] = set()
             wrong_dates: set[str] = set()
             missing_date_rows = 0
             bad_rows = 0
@@ -995,7 +952,6 @@ def fetch_cn_valuation(
                 if pd.isna(pe_v) and pd.isna(pb_v) and pd.isna(dy_v):
                     bad_rows += 1
                     continue
-                sym_codes.add(code_str)
                 pair_rows.append(
                     {
                         "date": row_dt,
@@ -1025,16 +981,10 @@ def fetch_cn_valuation(
                 continue
 
             rows.extend(pair_rows)
-            exp_sym = expected_by_sym.get(sym) or set()
-            if not exp_sym or exp_sym.issubset(sym_codes):
-                done_map.setdefault(d, [])
-                if sym not in done_map[d]:
-                    done_map[d].append(sym)
-                done_pairs += 1
-            else:
-                # Defer missing-code check until all fetched weeks are merged so each
-                # code's first-seen date is known across the full weekly dataset.
-                deferred_checks.append((d, sym, sym_codes))
+            done_map.setdefault(d, [])
+            if sym not in done_map[d]:
+                done_map[d].append(sym)
+            done_pairs += 1
 
         time.sleep(0.05)
         if idx % 25 == 24 or idx == len(todo_weeks) - 1:
@@ -1057,67 +1007,6 @@ def fetch_cn_valuation(
         old.to_csv(out_path, index=False)
         rows = []
 
-    final_valid = _valid_val_rows(old, cols)
-    first_seen_final = _first_seen_dates_by_code(final_valid)
-    final_codes_by_date: dict[str, set[str]] = (
-        {str(day): set(grp["code"].astype(str)) for day, grp in final_valid.groupby("date")}
-        if len(final_valid)
-        else {}
-    )
-
-    for d, sym, sym_codes in deferred_checks:
-        exp_sym = expected_by_sym.get(sym) or set()
-        req_sym = (
-            _required_codes_for_date(
-                exp_sym,
-                d,
-                code_start_dates=code_start_dates,
-                valuation_start=start,
-                observed_first_seen=first_seen_final,
-            )
-            if exp_sym
-            else set()
-        )
-        missing_sym = sorted(req_sym - sym_codes) if req_sym else []
-        if missing_sym:
-            errs.append(
-                f"{d} {sym}: 缺失代码 {len(missing_sym)} 个 ({', '.join(missing_sym[:5])})"
-            )
-            continue
-        done_map.setdefault(d, [])
-        if sym not in done_map[d]:
-            done_map[d].append(sym)
-        done_pairs += 1
-
-    # Re-verify previously done eligible weeks against metadata start dates & grace window.
-    for d in eligible_weeks:
-        have_codes = final_codes_by_date.get(d, set())
-        cur_lvls = done_map.get(d, [])
-        if not cur_lvls:
-            continue
-        still_done: list[str] = []
-        for sym in cur_lvls:
-            exp_sym = expected_by_sym.get(sym) or set()
-            req_sym = (
-                _required_codes_for_date(
-                    exp_sym,
-                    d,
-                    code_start_dates=code_start_dates,
-                    valuation_start=start,
-                    observed_first_seen=first_seen_final,
-                )
-                if exp_sym
-                else set()
-            )
-            missing_sym = sorted(req_sym - have_codes) if req_sym else []
-            if not have_codes or missing_sym:
-                if missing_sym:
-                    errs.append(
-                        f"{d} {sym}: 缺失代码 {len(missing_sym)} 个 ({', '.join(missing_sym[:5])})"
-                    )
-                continue
-            still_done.append(sym)
-        done_map[d] = still_done
     atomic_write_json(prog_path, {"done": done_map}, indent=1)
 
     latest = None

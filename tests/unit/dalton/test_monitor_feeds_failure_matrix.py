@@ -525,6 +525,11 @@ def test_pm_cockpit_parametrized_failure_matrix(
 
     # Seed one clean baseline run first (using real collect_all + compute_panels + render)
     fake_yf_seed, fake_ak_seed = _make_pm_sdks(cfg)
+    mock_fetch_l2 = create_autospec(
+        pm_collect._fetch_sw_index_second_info,
+        side_effect=lambda **_kw: fake_ak_seed.sw_index_second_info(),
+    )
+    monkeypatch.setattr(pm_collect, "_fetch_sw_index_second_info", mock_fetch_l2)
     mod_yf = ModuleType("yfinance")
     mod_yf.download = fake_yf_seed.download  # type: ignore[attr-defined]
     mod_ak = ModuleType("akshare")
@@ -608,6 +613,7 @@ def test_pm_cockpit_parametrized_failure_matrix(
     mod_yf.download = fake_yf.download  # type: ignore[attr-defined]
     for k, v in vars(fake_ak).items():
         setattr(mod_ak, k, v)
+    mock_fetch_l2.side_effect = lambda **_kw: fake_ak.sw_index_second_info()
 
     # Verify status.json does NOT advance prematurely before compute & render complete (Req #8)!
     orig_compute_panels = pm_run.compute_panels
@@ -1405,6 +1411,14 @@ def test_pm_sw_code_date_level_completeness_hardening(tmp_path: Path, monkeypatc
     # Seed clean baseline CN meta & valuation first
     as_of = date(2026, 11, 16)
     _, fake_ak_ok = _make_pm_sdks(cfg)
+    monkeypatch.setattr(
+        pm_collect,
+        "_fetch_sw_index_second_info",
+        create_autospec(
+            pm_collect._fetch_sw_index_second_info,
+            side_effect=lambda **_kw: fake_ak_ok.sw_index_second_info(),
+        ),
+    )
     cn_ok = pm_collect.fetch_cn(cfg, raw_dir=raw_dir, ak_module=fake_ak_ok, as_of_date=as_of)
     assert cn_ok["source_status"]["ok"] is True
     seed_meta = json.loads((raw_dir / "cn_sw_meta.json").read_text(encoding="utf-8"))
@@ -1438,18 +1452,21 @@ def test_pm_sw_code_date_level_completeness_hardening(tmp_path: Path, monkeypatc
     with pytest.raises(RuntimeError, match="二级行业"):
         pm_collect.fetch_cn_val_latest(raw_dir=raw_dir, ak_module=fake_ak_missing_val, as_of_date=as_of)
 
-    # 3) fetch_cn_valuation: weekly valuation missing an expected L1 code retroactively un-marks done_map and keeps (date, level) pending
+    # 3) fetch_cn_valuation: weekly report missing an individual code (upstream permanent hole) still completes
+    #    when non-empty, date-matched, and free of invalid rows; an invalid-row week stays pending & fails.
     prog_path = raw_dir / "cn_sw_val_progress.json"
     prog = json.loads(prog_path.read_text(encoding="utf-8"))
     assert "一级行业" in prog["done"].get("2025-12-26", [])
+    prog["done"].pop("2025-12-26", None)
+    prog_path.write_text(json.dumps(prog), encoding="utf-8")
     val_hist_path = raw_dir / "cn_sw_val_weekly.csv"
     drop_target_code = l1_codes[0]
     vh_df = pd.read_csv(val_hist_path, dtype={"code": str})
-    vh_df = vh_df[~((vh_df["date"].astype(str) == "2025-12-26") & (vh_df["code"].astype(str) == drop_target_code))].copy()
+    vh_df = vh_df[vh_df["date"].astype(str) != "2025-12-26"].copy()
     vh_df.to_csv(val_hist_path, index=False)
 
-    _, fake_ak_bad_week = _make_pm_sdks(cfg)
-    orig_weekly = fake_ak_bad_week.index_analysis_weekly_sw.side_effect
+    _, fake_ak_partial_week = _make_pm_sdks(cfg)
+    orig_weekly = fake_ak_partial_week.index_analysis_weekly_sw.side_effect
 
     def _drop_one_code_week(symbol: str, date: str):
         df = orig_weekly(symbol, date)
@@ -1457,15 +1474,35 @@ def test_pm_sw_code_date_level_completeness_hardening(tmp_path: Path, monkeypatc
             return df[df["指数代码"].astype(str).str.split(".").str[0] != drop_target_code].copy()
         return df
 
-    fake_ak_bad_week.index_analysis_weekly_sw.side_effect = _drop_one_code_week
-
-    val_partial = pm_collect.fetch_cn_valuation(cfg, raw_dir=raw_dir, ak_module=fake_ak_bad_week, as_of_date=as_of)
-    assert val_partial["source_status"]["ok"] is False
+    fake_ak_partial_week.index_analysis_weekly_sw.side_effect = _drop_one_code_week
+    val_partial = pm_collect.fetch_cn_valuation(cfg, raw_dir=raw_dir, ak_module=fake_ak_partial_week, as_of_date=as_of)
+    assert val_partial["source_status"]["ok"] is True
     prog_after = json.loads(prog_path.read_text(encoding="utf-8"))
-    assert "一级行业" not in prog_after["done"].get("2025-12-26", [])
-    assert "二级行业" in prog_after["done"].get("2025-12-26", [])
+    assert set(prog_after["done"].get("2025-12-26", [])) == {"一级行业", "二级行业"}
 
-    # When missing code recovers, re-run completes cleanly!
+    # Invalid rows (all metrics NaN) on an unfetched week still stay pending and fail!
+    prog_after["done"].pop("2025-12-26", None)
+    prog_path.write_text(json.dumps(prog_after), encoding="utf-8")
+    vh_df = pd.read_csv(val_hist_path, dtype={"code": str})
+    vh_df[vh_df["date"].astype(str) != "2025-12-26"].to_csv(val_hist_path, index=False)
+
+    _, fake_ak_bad_week = _make_pm_sdks(cfg)
+    orig_weekly_bad = fake_ak_bad_week.index_analysis_weekly_sw.side_effect
+
+    def _bad_row_week(symbol: str, date: str):
+        df = orig_weekly_bad(symbol, date).copy()
+        if date == "20251226" and symbol == "一级行业":
+            df.loc[df.index[0], ["市盈率", "市净率", "股息率"]] = float("nan")
+        return df
+
+    fake_ak_bad_week.index_analysis_weekly_sw.side_effect = _bad_row_week
+    val_bad = pm_collect.fetch_cn_valuation(cfg, raw_dir=raw_dir, ak_module=fake_ak_bad_week, as_of_date=as_of)
+    assert val_bad["source_status"]["ok"] is False
+    prog_bad = json.loads(prog_path.read_text(encoding="utf-8"))
+    assert "一级行业" not in prog_bad["done"].get("2025-12-26", [])
+    assert "二级行业" in prog_bad["done"].get("2025-12-26", [])
+
+    # When invalid row recovers, re-run completes cleanly!
     _, fake_ak_recovered = _make_pm_sdks(cfg)
     val_recovered = pm_collect.fetch_cn_valuation(cfg, raw_dir=raw_dir, ak_module=fake_ak_recovered, as_of_date=as_of)
     assert val_recovered["source_status"]["ok"] is True
@@ -1937,6 +1974,14 @@ def test_pm_weekly_valuation_missing_csv_recollects_even_with_done_map(
 
     as_of = date(2026, 11, 16)
     _, fake_ak = _make_pm_sdks(cfg)
+    monkeypatch.setattr(
+        pm_collect,
+        "_fetch_sw_index_second_info",
+        create_autospec(
+            pm_collect._fetch_sw_index_second_info,
+            side_effect=lambda **_kw: fake_ak.sw_index_second_info(),
+        ),
+    )
     assert pm_collect.fetch_cn(cfg, raw_dir=raw_dir, ak_module=fake_ak, as_of_date=as_of)["source_status"]["ok"] is True
     seed_val = pm_collect.fetch_cn_valuation(cfg, raw_dir=raw_dir, ak_module=fake_ak, as_of_date=as_of)
     assert seed_val["source_status"]["ok"] is True

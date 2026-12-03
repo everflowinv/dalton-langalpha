@@ -36,6 +36,7 @@ _REAL_COMPUTE_INTRADAY = hkmom_compute.compute_intraday_snapshot
 _REAL_NOW_HK = feeds_common.now_hk
 _REAL_NOW_US = feeds_common.now_us
 _REAL_NOW_CN = feeds_common.now_cn
+_REAL_FETCH_SW_L2 = pm_collect._fetch_sw_index_second_info
 
 
 def _make_us_price_frame(
@@ -76,6 +77,7 @@ def _make_cn_fake_ak(
     weekly_dates: list[str] | None = None,
     weekly_fn: Any = None,
     daily_val_fn: Any = None,
+    monkeypatch: pytest.MonkeyPatch | None = None,
 ) -> SimpleNamespace:
     l2_default = l2_rows or [
         {"行业代码": "801081.SI", "行业名称": "半导体", "上级行业": "电子", "成份个数": 45, "静态市盈率": 62.0, "TTM(滚动)市盈率": 65.0, "市净率": 4.2, "静态股息率": 0.4},
@@ -143,6 +145,15 @@ def _make_cn_fake_ak(
             )
 
     ak_impl = _FakeAk()
+    if monkeypatch is not None:
+        monkeypatch.setattr(
+            pm_collect,
+            "_fetch_sw_index_second_info",
+            create_autospec(
+                _REAL_FETCH_SW_L2,
+                side_effect=lambda **_kw: ak_impl.sw_index_second_info(),
+            ),
+        )
     return SimpleNamespace(
         stock_zh_index_daily_tx=create_autospec(
             ak.stock_zh_index_daily_tx, side_effect=ak_impl.stock_zh_index_daily_tx
@@ -243,7 +254,7 @@ def test_pm_cn_csi300_uses_tx_primary_and_falls_back_to_em_cleanly(
 
     # 1) Primary bench_tx succeeds (only passes symbol="sh000300", filters dates post-return,
     #    and never touches stock_zh_index_daily or bench_em)
-    fake_ak_tx = _make_cn_fake_ak(dates)
+    fake_ak_tx = _make_cn_fake_ak(dates, monkeypatch=monkeypatch)
     full_tx_df = pd.DataFrame(
         {
             "date": ["2019-01-02"] + list(dates.strftime("%Y-%m-%d")) + ["2026-11-26"],
@@ -281,7 +292,7 @@ def test_pm_cn_csi300_uses_tx_primary_and_falls_back_to_em_cleanly(
     assert not hasattr(fake_ak_tx, "stock_zh_index_daily")
 
     # 2) Primary bench_tx fails -> falls back to bench_em cleanly (cn still ok=True!)
-    fake_ak_fb = _make_cn_fake_ak(dates)
+    fake_ak_fb = _make_cn_fake_ak(dates, monkeypatch=monkeypatch)
     fake_ak_fb.stock_zh_index_daily_tx.side_effect = RuntimeError("tx 502")
     res_em = pm_collect.fetch_cn(
         cfg,
@@ -303,11 +314,11 @@ def test_pm_cn_csi300_uses_tx_primary_and_falls_back_to_em_cleanly(
 # ---------------------------------------------------------------------------
 
 
-def test_pm_cn_valuation_allows_801193_early_absence_but_fails_after_first_seen(
+def test_pm_cn_valuation_allows_missing_codes_in_weekly_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """801193 missing before its first observed date (2022-01-14) passes cleanly;
-    801193 missing AFTER 2022-01-14 fails validation."""
+    """Weekly Shenwan reports have permanent upstream code holes (e.g. 801193, 801016).
+    A non-empty week with valid dates and no invalid rows marks done even when codes are absent."""
     monkeypatch.setattr(pm_collect.time, "sleep", create_autospec(pm_collect.time.sleep, return_value=None))
     cfg = pm_collect.load_config()
     xshg = xcals.get_calendar("XSHG")
@@ -317,22 +328,22 @@ def test_pm_cn_valuation_allows_801193_early_absence_but_fails_after_first_seen(
         {"行业代码": "801193.SI", "行业名称": "证券Ⅱ", "上级行业": "非银金融", "成份个数": 50, "静态市盈率": 21.0, "TTM(滚动)市盈率": 22.0, "市净率": 1.6, "静态股息率": 1.8},
     ]
 
-    # Case A: 801193 absent on 2021-12-31 & 2022-01-07, first appears on 2022-01-14 and stays present on 2022-01-21
-    def _weekly_early_ok(symbol: str, date_str: str) -> pd.DataFrame:
+    def _weekly_with_holes(symbol: str, date_str: str) -> pd.DataFrame:
         if symbol == "一级行业":
             codes = ["801010", "801080"]
         else:
-            codes = ["801081"] if date_str in ("20211231", "20220107") else ["801081", "801193"]
+            codes = ["801081"] if date_str in ("20211231", "20220107", "20220121") else ["801081", "801193"]
         pub_dt = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
         return pd.DataFrame(
             [{"指数代码": f"{c}.SI", "发布日期": pub_dt, "市盈率": 20.0, "市净率": 2.0, "股息率": 1.5} for c in codes]
         )
 
-    raw_ok = tmp_path / "val_early_ok"
+    raw_ok = tmp_path / "val_holes_ok"
     fake_ak_ok = _make_cn_fake_ak(
         dates,
         l2_rows=l2_rows,
-        weekly_fn=_weekly_early_ok,
+        weekly_fn=_weekly_with_holes,
+        monkeypatch=monkeypatch,
     )
     assert pm_collect.fetch_cn(cfg, raw_dir=raw_ok, ak_module=fake_ak_ok, as_of_date=date(2026, 11, 25))["ok"] is True
     res_ok = pm_collect.fetch_cn_valuation(
@@ -344,36 +355,6 @@ def test_pm_cn_valuation_allows_801193_early_absence_but_fails_after_first_seen(
     prog_ok = json.loads((raw_ok / "cn_sw_val_progress.json").read_text(encoding="utf-8"))
     for wk in ("2021-12-31", "2022-01-07", "2022-01-14", "2022-01-21"):
         assert set(prog_ok["done"][wk]) == {"一级行业", "二级行业"}
-
-    # Case B: 801193 exists on 2022-01-14, then goes MISSING on 2022-01-21 -> MUST fail!
-    def _weekly_late_missing(symbol: str, date_str: str) -> pd.DataFrame:
-        if symbol == "一级行业":
-            codes = ["801010", "801080"]
-        else:
-            codes = ["801081"] if date_str in ("20211231", "20220107", "20220121") else ["801081", "801193"]
-        pub_dt = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
-        return pd.DataFrame(
-            [{"指数代码": f"{c}.SI", "发布日期": pub_dt, "市盈率": 20.0, "市净率": 2.0, "股息率": 1.5} for c in codes]
-        )
-
-    raw_fail = tmp_path / "val_late_fail"
-    fake_ak_fail = _make_cn_fake_ak(
-        dates,
-        l2_rows=l2_rows,
-        weekly_fn=_weekly_late_missing,
-    )
-    assert pm_collect.fetch_cn(cfg, raw_dir=raw_fail, ak_module=fake_ak_fail, as_of_date=date(2026, 11, 25))["ok"] is True
-    res_fail = pm_collect.fetch_cn_valuation(
-        cfg, raw_dir=raw_fail, ak_module=fake_ak_fail, as_of_date=date(2026, 11, 25)
-    )
-    assert res_fail["ok"] is False
-    assert res_fail["stale"] is True
-    assert any("2022-01-21" in e and "801193" in e for e in res_fail["errors"])
-    prog_fail = json.loads((raw_fail / "cn_sw_val_progress.json").read_text(encoding="utf-8"))
-    # Early dates before first-seen are still marked done, while 2022-01-21 L2 stays pending!
-    assert "二级行业" in prog_fail["done"].get("2021-12-31", [])
-    assert "二级行业" in prog_fail["done"].get("2022-01-07", [])
-    assert "二级行业" not in prog_fail["done"].get("2022-01-21", [])
 
 
 # ---------------------------------------------------------------------------
@@ -621,7 +602,7 @@ def test_hkmom_history_partial_failure_ratio_and_held_guard(
     assert "3/214" in (prog_ok["source_status"].get("note") or "")
     assert prog_ok["source_status"]["counts"]["failed"] == 3
 
-    # 2) 1/214 (0.47% <= 3%) BUT failed code 00001 IS in held_codes -> MUST fail!
+    # 2) 1/214 (0.47% <= 3%) failed held code 00001 with NO local prior valid close -> MUST fail!
     st_held = tmp_path / "hist_fail_held"
     st_held.mkdir()
     (st_held / "constituents.json").write_text(
@@ -639,6 +620,29 @@ def test_hkmom_history_partial_failure_ratio_and_held_guard(
     assert prog_held["source_status"]["ok"] is False
     assert prog_held["failed_held"] == ["00001"]
     assert "00001" in (prog_held["source_status"].get("reason") or "")
+
+    # 2b) Same 1/214 held code 00001 WITH a prior local valid close -> exempt from failed_held, passes for missing_price carry!
+    st_held_prior = tmp_path / "hist_held_with_prior"
+    (st_held_prior / "hist").mkdir(parents=True)
+    (st_held_prior / "constituents.json").write_text(
+        json.dumps({"smallcap": [{"code": c} for c in sorted(held_codes)], "nonggt": []}),
+        encoding="utf-8",
+    )
+    (st_held_prior / "hist" / "00001.csv").write_text(
+        "date,open,close,high,low,volume,turnover_wan\n2026-11-25,10.0,10.0,10.1,9.9,1000,100.0\n",
+        encoding="utf-8",
+    )
+    prog_held_prior = hkmom_fetch.download_history(
+        codes,
+        state_dir=st_held_prior,
+        workers=4,
+        session=_build_session({"00001"}),
+        target_date="2026-11-26",
+    )
+    assert prog_held_prior["stale"] is False
+    assert prog_held_prior["source_status"]["ok"] is True
+    assert prog_held_prior["failed_held"] == []
+    assert "持仓缺价沿用 1 只" in (prog_held_prior["source_status"].get("note") or "")
 
     # 3) 7/214 (3.27% > 3%), even outside held_codes -> MUST fail!
     st_over = tmp_path / "hist_fail_over3pct"
@@ -689,7 +693,7 @@ def test_pm_run_exits_nonzero_when_cn_or_cn_valuation_fails(
 
     xshg = xcals.get_calendar("XSHG")
     cn_dates = pd.DatetimeIndex(xshg.sessions_in_range("2025-01-02", "2026-11-25"))
-    fake_ak = _make_cn_fake_ak(cn_dates)
+    fake_ak = _make_cn_fake_ak(cn_dates, monkeypatch=monkeypatch)
     fake_ak.stock_zh_index_daily_tx.side_effect = RuntimeError("tx down")
     fake_ak.stock_zh_index_daily_em.side_effect = RuntimeError("em down")
 
@@ -987,7 +991,25 @@ def test_hkmom_daily_job_and_main_exit_code_for_hk_history_tolerance(
     assert payload_over["failure_summary"]
     assert "3%" in payload_over["failure_summary"]
 
-    # Case B: 1/120 (0.83% <= 3%) BUT failed code 00001 is held -> main() MUST exit 1 with failure_summary!
+    # Case B: 1/120 (0.83% <= 3%) failed held code 00001 WITH local prior valid close ->
+    # publishes cleanly and annotates missing_price carry!
+    st_held_carry, out_held_carry = _build_hk_daily_entry_harness(
+        tmp_path / "held_fail_with_prior",
+        monkeypatch,
+        sessions=sessions,
+        codes=codes,
+        ggt_codes=ggt_codes,
+        hist_fail_codes={"00001"},
+    )
+    monkeypatch.setattr("sys.argv", ["run.py", "--state-dir", str(st_held_carry), "--output-dir", str(out_held_carry)])
+    rc_held_carry = hkmom_run.main()
+    payload_held_carry = json.loads(capsys.readouterr().out)
+    assert rc_held_carry == 0
+    assert payload_held_carry["publish_ok"] is True
+    assert payload_held_carry["sources"]["hk_history"]["ok"] is True
+    assert "缺价，沿用 2026-11-25 收盘价" in (out_held_carry / "index.html").read_text(encoding="utf-8")
+
+    # Case B2: 1/120 (0.83% <= 3%) failed held code 00001 WITHOUT any local prior valid close -> MUST exit 1!
     st_held, out_held = _build_hk_daily_entry_harness(
         tmp_path / "held_fail",
         monkeypatch,
@@ -996,6 +1018,7 @@ def test_hkmom_daily_job_and_main_exit_code_for_hk_history_tolerance(
         ggt_codes=ggt_codes,
         hist_fail_codes={"00001"},
     )
+    (st_held / "hist" / "00001.csv").unlink()
     monkeypatch.setattr("sys.argv", ["run.py", "--state-dir", str(st_held), "--output-dir", str(out_held)])
     rc_held = hkmom_run.main()
     payload_held = json.loads(capsys.readouterr().out)
@@ -1128,9 +1151,9 @@ def test_hkmom_credible_suspension_vs_missing_bar_full_daily_entry(
     assert payload_old_explicit["publish_ok"] is False
     assert payload_old_explicit["froze"] is False
     assert payload_old_explicit["sources"]["hk_spot"]["ok"] is False
-    assert payload_old_explicit["sources"]["index_compute"]["ok"] is False
 
-    # Subcase B: Missing daily bar for a normally trading held stock -> MUST fail!
+    # Subcase B: Missing daily bar for a normally trading held stock WITH prior local valid close ->
+    # publishes cleanly and annotates missing_price carry!
     st_drop, out_drop = _build_hk_daily_entry_harness(
         tmp_path / "missing_bar",
         monkeypatch,
@@ -1149,18 +1172,51 @@ def test_hkmom_credible_suspension_vs_missing_bar_full_daily_entry(
             }
         },
     )
-    frozen_before = json.loads((st_drop / "frozen_history.json").read_text(encoding="utf-8"))
     monkeypatch.setattr("sys.argv", ["run.py", "--state-dir", str(st_drop), "--output-dir", str(out_drop)])
     rc_drop = hkmom_run.main()
     payload_drop = json.loads(capsys.readouterr().out)
-    assert rc_drop == 1
-    assert payload_drop["publish_ok"] is False
-    assert payload_drop["froze"] is False
-    assert payload_drop["sources"]["index_compute"]["ok"] is False
-    assert "00001" in (payload_drop["failure_summary"] or "")
-    assert json.loads((st_drop / "frozen_history.json").read_text(encoding="utf-8")) == frozen_before
+    assert rc_drop == 0
+    assert payload_drop["publish_ok"] is True
+    assert payload_drop["froze"] is True
+    assert payload_drop["sources"]["hk_history"]["ok"] is True
+    assert payload_drop["sources"]["index_compute"]["ok"] is True
+    assert "缺价，沿用 2026-11-25 收盘价" in (out_drop / "index.html").read_text(encoding="utf-8")
+    meta_drop = json.loads((st_drop / "index_meta.json").read_text(encoding="utf-8"))
+    assert meta_drop["suspended_constituents"]["smallcap"][0]["reason"] == "missing_price"
 
-    # Subcase C: Empty volume/turnover fields with price == prev_close -> volume stays None (NOT 0!) -> MUST FAIL!
+    # Subcase B2: Held stock missing daily bar AND having NO local prior valid close -> MUST fail!
+    st_no_prior, out_no_prior = _build_hk_daily_entry_harness(
+        tmp_path / "missing_bar_no_prior",
+        monkeypatch,
+        sessions=sessions,
+        codes=codes,
+        ggt_codes=ggt_codes,
+        hist_omit_last_bar_codes={"00001"},
+        spot_overrides={
+            "00001": {
+                "price": "15.2",
+                "prev_close": "14.8",
+                "volume": "500000",
+                "turnover": "7600000",
+                "pct": "2.70",
+                "ts": "2026/11/26 16:08:00",
+            }
+        },
+    )
+    (st_no_prior / "hist" / "00001.csv").unlink()
+    frozen_before_np = json.loads((st_no_prior / "frozen_history.json").read_text(encoding="utf-8"))
+    monkeypatch.setattr("sys.argv", ["run.py", "--state-dir", str(st_no_prior), "--output-dir", str(out_no_prior)])
+    rc_np = hkmom_run.main()
+    payload_np = json.loads(capsys.readouterr().out)
+    assert rc_np == 1
+    assert payload_np["publish_ok"] is False
+    assert payload_np["froze"] is False
+    assert payload_np["sources"]["hk_history"]["ok"] is False
+    assert "00001" in (payload_np["failure_summary"] or "")
+    assert json.loads((st_no_prior / "frozen_history.json").read_text(encoding="utf-8")) == frozen_before_np
+
+    # Subcase C: Empty volume/turnover fields with price == prev_close -> NOT confirmed suspended;
+    # with local prior valid close it publishes with missing_price carry (never marked suspended)!
     st_empty_vol, out_empty_vol = _build_hk_daily_entry_harness(
         tmp_path / "empty_volume_not_suspended",
         monkeypatch,
@@ -1183,13 +1239,14 @@ def test_hkmom_credible_suspension_vs_missing_bar_full_daily_entry(
     monkeypatch.setattr("sys.argv", ["run.py", "--state-dir", str(st_empty_vol), "--output-dir", str(out_empty_vol)])
     rc_empty_vol = hkmom_run.main()
     payload_empty_vol = json.loads(capsys.readouterr().out)
-    assert rc_empty_vol == 1
-    assert payload_empty_vol["publish_ok"] is False
-    assert payload_empty_vol["froze"] is False
-    assert payload_empty_vol["sources"]["hk_history"]["ok"] is False
-    assert payload_empty_vol["sources"]["index_compute"]["ok"] is False
+    assert rc_empty_vol == 0
+    assert payload_empty_vol["publish_ok"] is True
+    assert payload_empty_vol["froze"] is True
+    assert "缺价，沿用 2026-11-25 收盘价" in (out_empty_vol / "index.html").read_text(encoding="utf-8")
+    frozen_ev = json.loads((st_empty_vol / "frozen_history.json").read_text(encoding="utf-8"))
+    assert "00001" not in (frozen_ev.get("suspended_on_last_date") or [])
 
-    # Subcase D: Old-date (2026/11/25) zero-vol flat quote WITHOUT explicit status -> MUST FAIL!
+    # Subcase D: Old-date (2026/11/25) zero-vol flat quote WITHOUT explicit status -> hk_spot fails!
     st_old_q, out_old_q = _build_hk_daily_entry_harness(
         tmp_path / "old_quote_date_not_suspended",
         monkeypatch,
@@ -1216,11 +1273,10 @@ def test_hkmom_credible_suspension_vs_missing_bar_full_daily_entry(
     assert payload_old_q["froze"] is False
     assert payload_old_q["sources"]["hk_spot"]["ok"] is False
 
-    # Subcase E: Multi-day catch-up window (frozen at 11-24, target 11-26): missing bar on earlier day 11-25
-    # CANNOT be exempted by today's (11-26) suspended spot status!
+    # Subcase E: Multi-day catch-up window (frozen at 11-24, target 11-26): missing bar on 11-25 without
+    # per-day suspension confirmation carries last valid close (11-24) with reason="missing_price".
     st_catchup = tmp_path / "catchup_earlier_missing"
     _, hsi_sess_cu = _seed_hk_panel_with_00626(st_catchup, sessions, suspend_days=2)
-    # Move frozen_history back one day to 2026-11-24 (before suspension) so 2026-11-25 is an earlier day in catch-up tail
     f_doc = json.loads((st_catchup / "frozen_history.json").read_text(encoding="utf-8"))
     f_doc.pop("suspended_on_last_date", None)
     f_doc.pop("suspended_by_date", None)
@@ -1233,10 +1289,16 @@ def test_hkmom_credible_suspension_vs_missing_bar_full_daily_entry(
     res_cu = hkmom_compute.compute_all(
         state_dir=st_catchup, as_of_date=date(2026, 11, 26), hsi_session=hsi_sess_cu
     )
-    assert res_cu["meta"]["ok"] is False
-    assert res_cu["can_freeze"] is False
-    assert "00626" in res_cu["meta"]["missing_held_by_index"]["smallcap"]
-    assert res_cu["series"]["dates"][-1] == "2026-11-24"
+    assert res_cu["meta"]["ok"] is True
+    assert res_cu["can_freeze"] is True
+    assert res_cu["meta"]["missing_held_by_index"] == {"smallcap": [], "nonggt": []}
+    assert res_cu["series"]["dates"][-1] == "2026-11-26"
+    carry_cu = res_cu["meta"]["suspended_constituents"]["smallcap"]
+    assert len(carry_cu) == 1
+    assert carry_cu[0]["code"] == "00626"
+    assert carry_cu[0]["reason"] == "missing_price"
+    assert carry_cu[0]["note"] == "缺价，沿用 2026-11-24 收盘价"
+    assert "suspended_on_last_date" not in res_cu["frozen_payload"]
 
 
 def test_pm_freshness_target_trade_date_strict_checks(
@@ -1268,7 +1330,7 @@ def test_pm_freshness_target_trade_date_strict_checks(
     xshg = xcals.get_calendar("XSHG")
     dates_26 = pd.DatetimeIndex(xshg.sessions_in_range("2025-01-01", "2026-11-26"))
     dates_25 = pd.DatetimeIndex(xshg.sessions_in_range("2025-01-01", "2026-11-25"))
-    fake_ak_fb = _make_cn_fake_ak(dates_26)
+    fake_ak_fb = _make_cn_fake_ak(dates_26, monkeypatch=monkeypatch)
     lag_df = pd.DataFrame(
         {"date": dates_25.strftime("%Y-%m-%d"), "close": np.linspace(3500.0, 4050.0, len(dates_25))}
     )
@@ -1294,7 +1356,7 @@ def test_pm_freshness_target_trade_date_strict_checks(
     assert fake_ak_fb.stock_zh_index_daily_em.call_count == 1
 
     # 3) Both bench_tx AND bench_em lag at 11-25 while industries reach 11-26 -> cn MUST FAIL!
-    fake_ak_both_lag = _make_cn_fake_ak(dates_26)
+    fake_ak_both_lag = _make_cn_fake_ak(dates_26, monkeypatch=monkeypatch)
     fake_ak_both_lag.stock_zh_index_daily_tx.side_effect = _lag_tx
     fake_ak_both_lag.stock_zh_index_daily_em.side_effect = _lag_em
     res_both_lag = pm_collect.fetch_cn(
@@ -1308,7 +1370,7 @@ def test_pm_freshness_target_trade_date_strict_checks(
     assert "滞后" in (res_both_lag["error"] or "")
 
     # 4) Single SW industry series (801081) lags at 11-25 while all others reach 11-26 -> cn MUST FAIL!
-    fake_ak_ind_lag = _make_cn_fake_ak(dates_26)
+    fake_ak_ind_lag = _make_cn_fake_ak(dates_26, monkeypatch=monkeypatch)
     orig_hist = fake_ak_ind_lag.index_hist_sw.side_effect
 
     def _hist_lag_801081(symbol: str, period: str = "day") -> pd.DataFrame:
@@ -1331,7 +1393,7 @@ def test_pm_freshness_target_trade_date_strict_checks(
 
     # 5) Daily SW valuation missing 801081 on target 11-26 (present only on 11-25 inside 12d window) -> MUST FAIL!
     raw_val = tmp_path / "cn_val_lag"
-    fake_ak_seed = _make_cn_fake_ak(dates_26)
+    fake_ak_seed = _make_cn_fake_ak(dates_26, monkeypatch=monkeypatch)
     assert pm_collect.fetch_cn(cfg, raw_dir=raw_val, ak_module=fake_ak_seed, as_of_date=date(2026, 11, 26))["ok"] is True
 
     def _daily_val_stale_801081(symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
@@ -1349,17 +1411,17 @@ def test_pm_freshness_target_trade_date_strict_checks(
             ]
         )
 
-    fake_ak_val_lag = _make_cn_fake_ak(dates_26, daily_val_fn=_daily_val_stale_801081)
+    fake_ak_val_lag = _make_cn_fake_ak(dates_26, daily_val_fn=_daily_val_stale_801081, monkeypatch=monkeypatch)
     with pytest.raises(RuntimeError, match="801081"):
         pm_collect.fetch_cn_val_latest(raw_dir=raw_val, ak_module=fake_ak_val_lag, as_of_date=date(2026, 11, 26))
 
 
-def test_pm_cn_valuation_sw_start_date_metadata_and_4week_grace(
+def test_pm_cn_valuation_sw_inception_table_and_relaxed_weekly_holes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Item 5 + Round 3 Row 6: SW inception dates come from sw_index_inception.json using REAL
-    AkShare 1.19.1 column structure (no fabricated '发布日期' column); codes absent from the
-    table fall back to the 4-week grace window after valuation_start."""
+    """Bundled sw_index_inception.json covers all 134 SW2021 L2 industries (801193 uses its
+    true inception_date 2014-02-21 with valuation_start special-case removed); weekly valuation
+    tolerates individual missing codes when the week payload is non-empty and valid."""
     monkeypatch.setattr(pm_collect.time, "sleep", create_autospec(pm_collect.time.sleep, return_value=None))
     cfg = pm_collect.load_config()
     xshg = xcals.get_calendar("XSHG")
@@ -1368,6 +1430,8 @@ def test_pm_cn_valuation_sw_start_date_metadata_and_4week_grace(
     # Verify bundled sw_index_inception.json covers all 134 SW2021 L2 industries and documents source
     inc_doc = json.loads(pm_collect.SW_INCEPTION_PATH.read_text(encoding="utf-8"))
     assert inc_doc.get("_source") and inc_doc.get("_comment")
+    assert "valuation_start" not in inc_doc["by_code"]["801193"]
+    assert "valuation_start" not in inc_doc["by_name"]["证券"]
     sw3_doc = json.loads(
         (feeds_common.REPO_ROOT / "scripts" / "dalton" / "monitor_feeds" / "ashare_monitor" / "sw3_mapping.json").read_text(
             encoding="utf-8"
@@ -1376,9 +1440,6 @@ def test_pm_cn_valuation_sw_start_date_metadata_and_4week_grace(
     sw3_l2_names = {v["parent"] for v in sw3_doc["industries"].values()}
     assert sw3_l2_names.issubset(set(inc_doc["by_name"].keys()))
 
-    # Case 1: Real AkShare 1.19.1 columns (NO '发布日期' column!):
-    # 801081 (半导体) is in sw_index_inception.json (1999-12-30) -> fetch_cn persists publish_date,
-    # so missing 801081 on 2021-12-31 MUST FAIL even inside the first 4 weeks!
     l2_real_cols = [
         {"行业代码": "801081.SI", "行业名称": "半导体", "上级行业": "电子", "成份个数": 45, "静态市盈率": 62.0, "TTM(滚动)市盈率": 65.0, "市净率": 4.2, "静态股息率": 0.4},
         {"行业代码": "801193.SI", "行业名称": "证券Ⅱ", "上级行业": "非银金融", "成份个数": 50, "静态市盈率": 21.0, "TTM(滚动)市盈率": 22.0, "市净率": 1.6, "静态股息率": 1.8},
@@ -1399,92 +1460,18 @@ def test_pm_cn_valuation_sw_start_date_metadata_and_4week_grace(
         dates,
         l2_rows=l2_real_cols,
         weekly_fn=_weekly_drop_801081_first_week,
+        monkeypatch=monkeypatch,
     )
     assert pm_collect.fetch_cn(cfg, raw_dir=raw_meta, ak_module=fake_ak_meta, as_of_date=date(2026, 11, 25))["ok"] is True
     saved_meta = json.loads((raw_meta / "cn_sw_meta.json").read_text(encoding="utf-8"))
     assert saved_meta["industries"]["801081"]["publish_date"] == "1999-12-30"
-    assert saved_meta["industries"]["801193"]["publish_date"] == "2022-01-14"
+    assert saved_meta["industries"]["801193"]["publish_date"] == "2014-02-21"
 
-    res_meta_fail = pm_collect.fetch_cn_valuation(
+    res_meta_ok = pm_collect.fetch_cn_valuation(
         cfg, raw_dir=raw_meta, ak_module=fake_ak_meta, as_of_date=date(2026, 11, 25)
     )
-    assert res_meta_fail["ok"] is False
-    assert any("2021-12-31" in e and "801081" in e for e in res_meta_fail["errors"])
-
-    # Case 2: Inception table specifies an industry created AFTER the 4-week grace window (2022-06-01):
-    # absence before 2022-06-01 (e.g. 2022-05-27) passes cleanly, while presence from 2022-06-02 onward passes!
-    custom_inc_path = tmp_path / "custom_inception.json"
-    custom_inc_path.write_text(
-        json.dumps(
-            {
-                "by_code": {
-                    "801010": {"name": "农林牧渔", "level": 1, "inception_date": "1999-12-30"},
-                    "801080": {"name": "电子", "level": 1, "inception_date": "1999-12-30"},
-                    "801081": {"name": "半导体", "level": 2, "inception_date": "1999-12-30"},
-                    "801995": {"name": "新设测试行业", "level": 2, "inception_date": "2022-06-01"},
-                }
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("DALTON_SW_INCEPTION_PATH", str(custom_inc_path))
-    l2_new_ind = [
-        {"行业代码": "801081.SI", "行业名称": "半导体", "上级行业": "电子", "成份个数": 45, "静态市盈率": 62.0, "TTM(滚动)市盈率": 65.0, "市净率": 4.2, "静态股息率": 0.4},
-        {"行业代码": "801995.SI", "行业名称": "新设测试行业", "上级行业": "电子", "成份个数": 12, "静态市盈率": 30.0, "TTM(滚动)市盈率": 32.0, "市净率": 2.5, "静态股息率": 0.9},
-    ]
-
-    def _weekly_post_grace_inception(symbol: str, date_str: str) -> pd.DataFrame:
-        pub_dt = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
-        if symbol == "一级行业":
-            codes = ["801010", "801080"]
-        else:
-            codes = ["801081"] if date_str < "20220601" else ["801081", "801995"]
-        return pd.DataFrame(
-            [{"指数代码": f"{c}.SI", "发布日期": pub_dt, "市盈率": 20.0, "市净率": 2.0, "股息率": 1.5} for c in codes]
-        )
-
-    raw_post_grace = tmp_path / "val_post_grace_inception"
-    fake_ak_pg = _make_cn_fake_ak(
-        dates,
-        l2_rows=l2_new_ind,
-        weekly_fn=_weekly_post_grace_inception,
-    )
-    assert pm_collect.fetch_cn(cfg, raw_dir=raw_post_grace, ak_module=fake_ak_pg, as_of_date=date(2026, 11, 25))["ok"] is True
-    res_pg_ok = pm_collect.fetch_cn_valuation(
-        cfg, raw_dir=raw_post_grace, ak_module=fake_ak_pg, as_of_date=date(2026, 11, 25)
-    )
-    assert res_pg_ok["ok"] is True
-    monkeypatch.delenv("DALTON_SW_INCEPTION_PATH", raising=False)
-
-    # Case 3: Unknown code NOT in inception table -> missing after 4-week grace (2022-02-11 > 2022-01-28) MUST FAIL!
-    l2_unknown = [
-        {"行业代码": "801081.SI", "行业名称": "半导体", "上级行业": "电子", "成份个数": 45, "静态市盈率": 62.0, "TTM(滚动)市盈率": 65.0, "市净率": 4.2, "静态股息率": 0.4},
-        {"行业代码": "801998.SI", "行业名称": "未建表行业", "上级行业": "电子", "成份个数": 10, "静态市盈率": 20.0, "TTM(滚动)市盈率": 21.0, "市净率": 1.6, "静态股息率": 1.2},
-    ]
-
-    def _weekly_late_first_seen(symbol: str, date_str: str) -> pd.DataFrame:
-        pub_dt = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
-        if symbol == "一级行业":
-            codes = ["801010", "801080"]
-        else:
-            codes = ["801081"] if date_str in ("20211231", "20220211") else ["801081", "801998"]
-        return pd.DataFrame(
-            [{"指数代码": f"{c}.SI", "发布日期": pub_dt, "市盈率": 20.0, "市净率": 2.0, "股息率": 1.5} for c in codes]
-        )
-
-    raw_grace = tmp_path / "val_no_meta_grace"
-    fake_ak_grace = _make_cn_fake_ak(
-        dates,
-        l2_rows=l2_unknown,
-        weekly_fn=_weekly_late_first_seen,
-    )
-    assert pm_collect.fetch_cn(cfg, raw_dir=raw_grace, ak_module=fake_ak_grace, as_of_date=date(2026, 11, 25))["ok"] is True
-    res_grace_fail = pm_collect.fetch_cn_valuation(
-        cfg, raw_dir=raw_grace, ak_module=fake_ak_grace, as_of_date=date(2026, 11, 25)
-    )
-    assert res_grace_fail["ok"] is False
-    assert any("2022-02-11" in e and "801998" in e for e in res_grace_fail["errors"])
+    assert res_meta_ok["ok"] is True
+    assert res_meta_ok["missing_pairs"] == 0
 
 
 def test_calendar_oob_2026_new_years_eve_fallback_and_hk_typhoon_override_and_copy(
@@ -1533,7 +1520,7 @@ def test_calendar_oob_2026_new_years_eve_fallback_and_hk_typhoon_override_and_co
     xshg = xcals.get_calendar("XSHG")
     cn_dates_eoy = pd.DatetimeIndex(xshg.sessions_in_range("2025-01-01", "2026-12-31"))
     for tag, sched_dt in (("sched1_eoy", ny_eve_us), ("sched2_nyd", ny_day_us)):
-        fake_ak_eoy = _make_cn_fake_ak(cn_dates_eoy)
+        fake_ak_eoy = _make_cn_fake_ak(cn_dates_eoy, monkeypatch=monkeypatch)
         raw_eoy = tmp_path / f"cn_{tag}"
         res_cn_eoy = pm_collect.fetch_cn(cfg, raw_dir=raw_eoy, ak_module=fake_ak_eoy, now=sched_dt)
         assert res_cn_eoy["ok"] is True
@@ -1548,7 +1535,7 @@ def test_calendar_oob_2026_new_years_eve_fallback_and_hk_typhoon_override_and_co
 
     # Also verify OOB weekday_fallback note surfaces on 2027-01-04
     cn_dates_jan4 = cn_dates_eoy.append(pd.DatetimeIndex(["2027-01-04"]))
-    fake_ak_jan4 = _make_cn_fake_ak(cn_dates_jan4)
+    fake_ak_jan4 = _make_cn_fake_ak(cn_dates_jan4, monkeypatch=monkeypatch)
     raw_jan4 = tmp_path / "cn_jan4_2027"
     jan4_cn = datetime(2027, 1, 4, 16, 0, 0, tzinfo=feeds_common.CN_TZ)
     res_cn_jan4 = pm_collect.fetch_cn(cfg, raw_dir=raw_jan4, ak_module=fake_ak_jan4, now=jan4_cn)
@@ -1945,6 +1932,7 @@ def test_pm_cn_valuation_rejects_wrong_weekly_publish_date(
     fake_ak = _make_cn_fake_ak(
         dates,
         weekly_fn=_weekly_stale_date,
+        monkeypatch=monkeypatch,
     )
     assert pm_collect.fetch_cn(cfg, raw_dir=raw_dir, ak_module=fake_ak, as_of_date=date(2026, 11, 27))["ok"] is True
     res_val = pm_collect.fetch_cn_valuation(cfg, raw_dir=raw_dir, ak_module=fake_ak, as_of_date=date(2026, 11, 27))
@@ -2044,10 +2032,10 @@ def test_hkmom_degraded_spot_ignores_preserved_csv_suspension_and_fails_publish(
     assert payload["publish_ok"] is False
     assert payload["froze"] is False
     assert payload["sources"]["hk_spot"]["ok"] is False
-    assert payload["sources"]["hk_history"]["ok"] is False
-    assert payload["sources"]["index_compute"]["ok"] is False
-    assert "00001" in payload["missing_held_by_index"]["smallcap"]
     assert payload["failure_summary"]
+    hist_prog = json.loads((st_dir / "hist_progress.json").read_text(encoding="utf-8"))
+    assert hist_prog["n_errors"] == 1
+    assert hist_prog["failed_held"] == []
     assert json.loads((st_dir / "frozen_history.json").read_text(encoding="utf-8")) == frozen_before
     uni_meta = json.loads((st_dir / "universe_meta.json").read_text(encoding="utf-8"))
     assert uni_meta["preserved_previous_universe"] is True
@@ -2079,9 +2067,14 @@ def test_hkmom_degraded_spot_ignores_preserved_csv_suspension_and_fails_publish(
         hsi_session=hsi_sess,
         persist=False,
     )
-    assert res_same_dt["meta"]["ok"] is False
-    assert res_same_dt["can_freeze"] is False
-    assert "00626" in res_same_dt["meta"]["missing_held_by_index"]["smallcap"]
+    # Preserved csv suspension is NOT trusted as confirmed suspension; 00626 is carried as missing_price instead.
+    assert res_same_dt["meta"]["ok"] is True
+    assert res_same_dt["meta"]["missing_held_by_index"] == {"smallcap": [], "nonggt": []}
+    carry_same_dt = res_same_dt["meta"]["suspended_constituents"]["smallcap"]
+    assert len(carry_same_dt) == 1
+    assert carry_same_dt[0]["code"] == "00626"
+    assert carry_same_dt[0]["reason"] == "missing_price"
+    assert "suspended_on_last_date" not in res_same_dt["frozen_payload"]
 
 
 def test_hkmom_catchup_multi_day_unfrozen_removes_only_from_day_21(
@@ -2418,25 +2411,30 @@ def test_hkmom_per_day_suspension_catchup_1124_to_1127_matches_daily_and_fails_w
     for d_s in ("2026-11-25", "2026-11-26", "2026-11-27"):
         assert "00626" in frozen_cu["suspended_by_date"][d_s]
 
-    # 3) Catch-up 11-24 -> 11-27 when 11-26 lacks a suspension record (only 11-25 & 11-27 confirmed) -> MUST FAIL!
+    # 3) Catch-up 11-24 -> 11-27 when 11-26 lacks a suspension record (only 11-25 & 11-27 confirmed):
+    #    carries last valid close with reason="missing_price" and does NOT mark 00626 confirmed suspended!
     st_gap_rec = tmp_path / "catchup_missing_1126_susp_record"
     _, hsi_sess_gr, _ = _seed_hk_1124_to_1127_base(st_gap_rec, all_sessions, target_day_str="2026-11-27")
     hkmom_fetch.record_suspended_for_date(st_gap_rec, "2026-11-25", ["00626"])
     # Intentionally omit 2026-11-26 suspension record!
-    frozen_before_gr = json.loads((st_gap_rec / "frozen_history.json").read_text(encoding="utf-8"))
     res_gr = hkmom_compute.compute_all(
         state_dir=st_gap_rec, as_of_date=date(2026, 11, 27), hsi_session=hsi_sess_gr
     )
-    assert res_gr["meta"]["ok"] is False
-    assert res_gr["can_freeze"] is False
-    assert "00626" in res_gr["meta"]["missing_held_by_index"]["smallcap"]
-    assert res_gr["series"]["dates"][-1] == "2026-11-24"
-    assert json.loads((st_gap_rec / "frozen_history.json").read_text(encoding="utf-8")) == frozen_before_gr
+    assert res_gr["meta"]["ok"] is True
+    assert res_gr["can_freeze"] is True
+    assert res_gr["meta"]["missing_held_by_index"] == {"smallcap": [], "nonggt": []}
+    assert res_gr["series"]["dates"][-1] == "2026-11-27"
+    carry_gr = res_gr["meta"]["suspended_constituents"]["smallcap"]
+    assert len(carry_gr) == 1
+    assert carry_gr[0]["code"] == "00626"
+    assert carry_gr[0]["reason"] == "missing_price"
+    assert carry_gr[0]["note"] == "缺价，沿用 2026-11-24 收盘价"
+    assert "suspended_on_last_date" not in res_gr["frozen_payload"]
 
     # 4) Catch-up crossing day 21 starting AFTER frozen date (frozen at 2026-11-30 with 00626 active,
     #    00626 suspended starting 2026-12-01 through day 22):
+    #    - Dropping one intermediate day's suspension record (day 10) -> carries as missing_price, NOT removed!
     #    - With per-day records for all 21 days -> removes 00626 effective on exact 21st trading day.
-    #    - Dropping one intermediate day's suspension record (day 10) -> MUST FAIL instead of removing!
     all_sessions_d22 = [d.strftime("%Y-%m-%d") for d in xhkg.sessions_in_range("2025-07-01", "2027-01-12")]
     idx_nov_me = all_sessions_d22.index("2026-11-30")
     day21_str = all_sessions_d22[idx_nov_me + 21]
@@ -2466,7 +2464,7 @@ def test_hkmom_per_day_suspension_catchup_1124_to_1127_matches_daily_and_fails_w
     }
     (st_d22 / "frozen_history.json").write_text(json.dumps(seed_frozen_nov), encoding="utf-8")
 
-    # 4a) Missing day 10 suspension record -> fails instead of removing 00626!
+    # 4a) Missing day 10 suspension record -> carries as missing_price, does NOT auto-remove 00626!
     day10_str = all_sessions_d22[idx_nov_me + 10]
     for d_s in all_sessions_d22[idx_nov_me + 1 : idx_nov_me + 22]:
         if d_s != day10_str:
@@ -2474,9 +2472,9 @@ def test_hkmom_per_day_suspension_catchup_1124_to_1127_matches_daily_and_fails_w
     res_d22_gap = hkmom_compute.compute_all(
         state_dir=st_d22, as_of_date=date.fromisoformat(day22_str), hsi_session=hsi_sess_d22, persist=False
     )
-    assert res_d22_gap["meta"]["ok"] is False
-    assert res_d22_gap["can_freeze"] is False
-    assert "00626" in res_d22_gap["meta"]["missing_held_by_index"]["smallcap"]
+    assert res_d22_gap["meta"]["ok"] is True
+    assert res_d22_gap["meta"]["removed_suspended_codes"] == []
+    assert "suspended_removals" not in res_d22_gap["frozen_payload"]
 
     # 4b) Restore day 10 suspension record -> removes 00626 effective on exact 21st trading day!
     hkmom_fetch.record_suspended_for_date(st_d22, day10_str, ["00626"])
@@ -2521,7 +2519,8 @@ def test_hkmom_catchup_checks_every_hkex_trading_day_for_panel_held_and_hsi(
     assert res_a["series"]["dates"][-1] == "2026-11-24"
     assert json.loads((st_panel_gap / "frozen_history.json").read_text(encoding="utf-8")) == frozen_before_a
 
-    # Case B: Panel has 11-25..11-27, held stock 00001 drops 11-25 without suspension record -> MUST FAIL!
+    # Case B: Panel has 11-25..11-27, held stock 00001 drops 11-25 without suspension record ->
+    # carries 11-24 close on 11-25 and succeeds; a held stock with NO prior valid close still FAILS!
     st_held_gap = tmp_path / "held_single_day_missing"
     _, hsi_sess_b, _ = _seed_hk_1124_to_1127_base(
         st_held_gap,
@@ -2534,12 +2533,21 @@ def test_hkmom_catchup_checks_every_hkex_trading_day_for_panel_held_and_hsi(
     df_00001 = pd.read_csv(p_00001)
     df_00001[df_00001["date"] != "2026-11-25"].to_csv(p_00001, index=False)
     res_b = hkmom_compute.compute_all(
-        state_dir=st_held_gap, as_of_date=date(2026, 11, 27), hsi_session=hsi_sess_b
+        state_dir=st_held_gap, as_of_date=date(2026, 11, 27), hsi_session=hsi_sess_b, persist=False
     )
-    assert res_b["meta"]["ok"] is False
-    assert res_b["can_freeze"] is False
-    assert "00001" in res_b["meta"]["missing_held_by_index"]["smallcap"]
-    assert res_b["series"]["dates"][-1] == "2026-11-24"
+    assert res_b["meta"]["ok"] is True
+    assert res_b["can_freeze"] is True
+    assert res_b["meta"]["missing_held_by_index"] == {"smallcap": [], "nonggt": []}
+
+    # Case B2: Held stock 00001 has NO prior valid close at all (CSV deleted) -> MUST STILL FAIL!
+    p_00001.unlink()
+    res_b2 = hkmom_compute.compute_all(
+        state_dir=st_held_gap, as_of_date=date(2026, 11, 27), hsi_session=hsi_sess_b, persist=False
+    )
+    assert res_b2["meta"]["ok"] is False
+    assert res_b2["can_freeze"] is False
+    assert "00001" in res_b2["meta"]["missing_held_by_index"]["smallcap"]
+    assert res_b2["series"]["dates"][-1] == "2026-11-24"
 
     # Case C: Panel & held have 11-25..11-27, HSI drops 2026-11-25 -> MUST FAIL!
     st_hsi_gap = tmp_path / "hsi_whole_day_missing"
@@ -2562,171 +2570,71 @@ def test_hkmom_catchup_checks_every_hkex_trading_day_for_panel_held_and_hsi(
     assert json.loads((st_hsi_gap / "frozen_history.json").read_text(encoding="utf-8")) == frozen_before_c
 
 
-def test_hkmom_unadjusted_only_history_preserves_file_and_counts_failure_unless_exempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_hkmom_missing_price_without_suspension_carries_last_close_and_renders_label(
+    tmp_path: Path,
 ) -> None:
-    """Round 5 Item 3: When Tencent returns `day` without `qfqday`:
-    - Stored adjusted CSV is always preserved verbatim.
-    - Active (non-exempt) stocks count toward download failure (held guard AND 3% threshold).
-    - Only independently confirmed delisted or target-day suspended stocks are exempted."""
-    monkeypatch.setattr(hkmom_fetch.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
-    target_dt = "2026-11-27"
-    prior_csv = (
-        "date,open,close,high,low,volume,turnover_wan\n"
-        "2026-11-25,10.0,10.0,10.1,9.9,1000,100.0\n"
-        "2026-11-26,10.0,10.1,10.2,9.9,1000,100.0\n"
-    )
+    """Held constituent missing target-day price with no suspension confirmation carries last valid
+    close with reason='missing_price', renders '缺价，沿用 YYYY-MM-DD 收盘价', is never auto-removed
+    after 20 days, and still fails if no prior valid close exists."""
+    xhkg = xcals.get_calendar("XHKG")
+    sessions = [d.strftime("%Y-%m-%d") for d in xhkg.sessions_in_range("2025-07-01", "2026-11-26")]
+    st_dir = tmp_path / "hk_missing_price_carry"
+    _, hsi_sess = _seed_hk_panel_with_00626(st_dir, sessions, suspend_days=2)
 
-    def _make_sess(unadj_codes: set[str]) -> requests.Session:
-        def _fake_get(url: str, **_kw):
-            code = url.split("param=hk")[-1].split(",")[0]
-            resp = create_autospec(requests.Response, instance=True)
-            if code in unadj_codes:
-                resp.json.return_value = {
-                    "data": {f"hk{code}": {"day": [["2026-11-26", "10.0", "10.1", "10.2", "9.9", "1000"]]}}
-                }
-            else:
-                resp.json.return_value = {
-                    "data": {
-                        f"hk{code}": {
-                            "qfqday": [
-                                ["2026-11-25", "10.0", "10.0", "10.1", "9.9", "1000", "100.0"],
-                                ["2026-11-26", "10.0", "10.1", "10.2", "9.9", "1000", "100.0"],
-                                ["2026-11-27", "10.1", "10.2", "10.3", "10.0", "1000", "100.0"],
-                            ]
-                        }
-                    }
-                }
-            return resp
-
-        s = create_autospec(requests.Session, instance=True)
-        s.get.side_effect = _fake_get
-        return s
-
-    codes = [f"{i:05d}" for i in range(1, 101)]
-
-    # Case A: Held stock 00001 receives day-only -> preserves old CSV AND fails held guard!
-    st_held = tmp_path / "unadj_held"
-    (st_held / "hist").mkdir(parents=True)
-    (st_held / "hist" / "00001.csv").write_text(prior_csv, encoding="utf-8")
-    prog_held = hkmom_fetch.download_history(
-        codes,
-        state_dir=st_held,
-        workers=4,
-        session=_make_sess({"00001"}),
-        target_date=target_dt,
-        held_codes={"00001"},
-    )
-    assert (st_held / "hist" / "00001.csv").read_text(encoding="utf-8") == prior_csv
-    assert prog_held["n_errors"] == 1
-    assert prog_held["failed_held"] == ["00001"]
-    assert prog_held["stale"] is True
-    assert prog_held["source_status"]["ok"] is False
-
-    # Case B: 4/100 (4% > 3%) non-held stocks receive day-only -> preserves old CSVs AND fails 3% threshold!
-    st_ratio = tmp_path / "unadj_over3pct"
-    (st_ratio / "hist").mkdir(parents=True)
-    bad_four = {"00097", "00098", "00099", "00100"}
-    for c in bad_four:
-        (st_ratio / "hist" / f"{c}.csv").write_text(prior_csv, encoding="utf-8")
-    prog_ratio = hkmom_fetch.download_history(
-        codes,
-        state_dir=st_ratio,
-        workers=4,
-        session=_make_sess(bad_four),
-        target_date=target_dt,
-        held_codes={"00001"},
-    )
-    for c in bad_four:
-        assert (st_ratio / "hist" / f"{c}.csv").read_text(encoding="utf-8") == prior_csv
-    assert prog_ratio["n_errors"] == 4
-    assert prog_ratio["stale"] is True
-    assert prog_ratio["source_status"]["ok"] is False
-    assert "3%" in (prog_ratio["source_status"]["reason"] or "")
-
-    # Case C: Target-day suspended stock receives day-only -> preserves old CSV AND exempted!
-    st_susp = tmp_path / "unadj_suspended"
-    (st_susp / "hist").mkdir(parents=True)
-    (st_susp / "hist" / "00626.csv").write_text(prior_csv, encoding="utf-8")
-    prog_susp = hkmom_fetch.download_history(
-        ["00626"],
-        state_dir=st_susp,
-        workers=1,
-        session=_make_sess({"00626"}),
-        target_date=target_dt,
-        held_codes={"00626"},
-        spot_info={
-            "00626": {
-                "price": 10.1,
-                "prev_close": 10.1,
-                "volume": 0.0,
-                "turnover": 0.0,
-                "trading_status": "S",
-                "quote_date": target_dt,
-            }
-        },
-    )
-    assert (st_susp / "hist" / "00626.csv").read_text(encoding="utf-8") == prior_csv
-    assert prog_susp["n_errors"] == 0
-    assert prog_susp["stale"] is False
-    assert prog_susp["source_status"]["ok"] is True
-
-    # Case D: Independently confirmed delisted (absent from clean today's hkex_universe) -> preserves CSV & exempt!
-    st_delist = tmp_path / "unadj_delisted_hkex"
-    (st_delist / "hist").mkdir(parents=True)
-    (st_delist / "hist" / "09986.csv").write_text(prior_csv, encoding="utf-8")
-    pd.DataFrame({"code": ["00001", "00002"], "name": ["A", "B"]}).to_csv(
-        st_delist / "universe.csv", index=False
-    )
-    (st_delist / "universe_meta.json").write_text(
+    # Clear all suspension records and mark 00626 as non-suspended in universe_meta so it has NO suspension confirmation
+    f_path = st_dir / "frozen_history.json"
+    f_doc = json.loads(f_path.read_text(encoding="utf-8"))
+    f_doc.pop("suspended_on_last_date", None)
+    f_doc.pop("suspended_by_date", None)
+    f_path.write_text(json.dumps(f_doc), encoding="utf-8")
+    (st_dir / "universe_meta.json").write_text(
         json.dumps(
             {
-                "target_trade_date": target_dt,
+                "target_trade_date": "2026-11-26",
                 "preserved_previous_universe": False,
-                "source_statuses": {
-                    "hkex_universe": {"name": "hkex_universe", "ok": True, "stale": False},
-                    "hk_spot": {"name": "hk_spot", "ok": True, "stale": False},
-                },
+                "suspended_codes": [],
+                "suspended_spot": {},
+                "source_statuses": {"hk_spot": {"name": "hk_spot", "ok": True, "stale": False}},
             }
         ),
         encoding="utf-8",
     )
-    prog_delist = hkmom_fetch.download_history(
-        ["09986"],
-        state_dir=st_delist,
-        workers=1,
-        session=_make_sess({"09986"}),
-        target_date=target_dt,
-        held_codes={"09986"},
-    )
-    assert (st_delist / "hist" / "09986.csv").read_text(encoding="utf-8") == prior_csv
-    assert prog_delist["n_errors"] == 0
-    assert prog_delist["stale"] is False
+    uni_df = pd.read_csv(st_dir / "universe.csv", dtype={"code": str})
+    uni_df.loc[uni_df["code"] == "00626", "trading_status"] = ""
+    uni_df.loc[uni_df["code"] == "00626", "volume"] = 1000.0
+    uni_df.to_csv(st_dir / "universe.csv", index=False)
 
-    # Case E: Degraded/preserved hkex_universe CANNOT confirm delisting -> counts as failure!
-    (st_delist / "universe_meta.json").write_text(
-        json.dumps(
-            {
-                "target_trade_date": target_dt,
-                "preserved_previous_universe": True,
-                "source_statuses": {
-                    "hkex_universe": {"name": "hkex_universe", "ok": False, "stale": True},
-                },
-            }
-        ),
-        encoding="utf-8",
+    res = hkmom_compute.compute_all(
+        state_dir=st_dir, as_of_date=date(2026, 11, 26), hsi_session=hsi_sess
     )
-    prog_degraded = hkmom_fetch.download_history(
-        ["09986"],
-        state_dir=st_delist,
-        workers=1,
-        session=_make_sess({"09986"}),
-        target_date=target_dt,
-        held_codes={"09986"},
+    assert res["meta"]["ok"] is True
+    assert res["can_freeze"] is True
+    assert res["meta"]["missing_held_by_index"] == {"smallcap": [], "nonggt": []}
+    assert res["series"]["dates"][-1] == "2026-11-26"
+    assert "suspended_on_last_date" not in res["frozen_payload"]
+
+    carry_list = res["meta"]["suspended_constituents"]["smallcap"]
+    assert len(carry_list) == 1
+    assert carry_list[0]["code"] == "00626"
+    assert carry_list[0]["reason"] == "missing_price"
+    assert carry_list[0]["carried_close_date"] == "2026-11-24"
+    assert carry_list[0]["carried_close"] == 2.49
+    assert carry_list[0]["note"] == "缺价，沿用 2026-11-24 收盘价"
+    assert "suspended_trading_days" not in carry_list[0]
+
+    c00626 = next(x for x in res["constituents"]["smallcap"] if x["code"] == "00626")
+    assert c00626["suspended"] is False
+    assert c00626["reason"] == "missing_price"
+    assert c00626["suspended_note"] == "缺价，沿用 2026-11-24 收盘价"
+
+    page_html = hkmom_render.render_hkmom_html(
+        series=res["series"],
+        meta=res["meta"],
+        constituents=res["constituents"],
+        intraday={"as_of": "2026-11-26 16:35:00", "trading": False, "stale": False},
     )
-    assert prog_degraded["n_errors"] == 1
-    assert prog_degraded["failed_held"] == ["09986"]
-    assert prog_degraded["stale"] is True
+    assert "缺价，沿用 2026-11-24 收盘价" in page_html
+    assert "停牌，沿用 2026-11-24" not in page_html
 
 
 def test_pm_cn_valuation_fails_and_stays_pending_when_weekly_list_misses_completed_week(
@@ -2745,7 +2653,7 @@ def test_pm_cn_valuation_fails_and_stays_pending_when_weekly_list_misses_complet
 
     # Case 1: Weekly list lags at 2026-11-20 while daily valuation has 2026-11-27 -> MUST FAIL & stay pending!
     raw_dir = tmp_path / "val_lagging_week_list"
-    fake_ak_lag = _make_cn_fake_ak(dates, weekly_dates=all_weeks_27[:-1])
+    fake_ak_lag = _make_cn_fake_ak(dates, weekly_dates=all_weeks_27[:-1], monkeypatch=monkeypatch)
     assert pm_collect.fetch_cn(cfg, raw_dir=raw_dir, ak_module=fake_ak_lag, now=us_fri_close)["ok"] is True
     res_lag = pm_collect.fetch_cn_valuation(cfg, raw_dir=raw_dir, ak_module=fake_ak_lag, now=us_fri_close)
     assert res_lag["ok"] is False
@@ -2761,7 +2669,7 @@ def test_pm_cn_valuation_fails_and_stays_pending_when_weekly_list_misses_complet
 
     # Recovery: weekly list now includes 2026-11-27 -> fetches only 2026-11-27 and succeeds cleanly!
     called_weeks: list[tuple[str, str]] = []
-    fake_ak_rec = _make_cn_fake_ak(dates, weekly_dates=all_weeks_27)
+    fake_ak_rec = _make_cn_fake_ak(dates, weekly_dates=all_weeks_27, monkeypatch=monkeypatch)
     orig_weekly = fake_ak_rec.index_analysis_weekly_sw.side_effect
 
     def _track_weekly(symbol: str, date: str) -> pd.DataFrame:
@@ -2785,7 +2693,7 @@ def test_pm_cn_valuation_fails_and_stays_pending_when_weekly_list_misses_complet
     omitted_hist = {"2026-09-30", "2026-11-13"}
     assert "2026-09-30" in all_weeks_27
     weeks_omitted = [w for w in all_weeks_27 if w not in omitted_hist]
-    fake_ak_omit = _make_cn_fake_ak(dates, weekly_dates=weeks_omitted)
+    fake_ak_omit = _make_cn_fake_ak(dates, weekly_dates=weeks_omitted, monkeypatch=monkeypatch)
     assert pm_collect.fetch_cn(cfg, raw_dir=raw_omit, ak_module=fake_ak_omit, now=us_fri_close)["ok"] is True
     res_omit = pm_collect.fetch_cn_valuation(cfg, raw_dir=raw_omit, ak_module=fake_ak_omit, now=us_fri_close)
     assert res_omit["ok"] is True
@@ -2797,7 +2705,7 @@ def test_pm_cn_valuation_fails_and_stays_pending_when_weekly_list_misses_complet
     # Case 3 (Round 6 Item 2): Catalog lists an earlier week (2026-11-13) AND latest week (2026-11-27),
     # but detail payload for the listed historical week fails/returns empty -> MUST FAIL!
     raw_detail_fail = tmp_path / "val_listed_week_detail_fail"
-    fake_ak_dfail = _make_cn_fake_ak(dates, weekly_dates=all_weeks_27)
+    fake_ak_dfail = _make_cn_fake_ak(dates, weekly_dates=all_weeks_27, monkeypatch=monkeypatch)
     orig_dfail_weekly = fake_ak_dfail.index_analysis_weekly_sw.side_effect
 
     def _fail_1113(symbol: str, date: str) -> pd.DataFrame:
@@ -2990,7 +2898,7 @@ def test_hkmom_yahoo_daily_backfill_advances_1124_to_1127_and_rejects_nonzero_vo
     frozen_ok = json.loads((st_ok / "frozen_history.json").read_text(encoding="utf-8"))
     assert frozen_ok["frozen_series"]["dates"][-1] == "2026-11-27"
 
-    # 2) Non-zero volume on 2026-11-26 -> NOT recorded as suspended, run_daily_job MUST FAIL!
+    # 2) Non-zero volume on 2026-11-26 -> NOT recorded as suspended; carried as missing_price instead!
     res_vol, st_vol, ticker_vol, _ = _run_catchup_job(
         "yahoo_backfill_nonzero_vol",
         [
@@ -3000,16 +2908,14 @@ def test_hkmom_yahoo_daily_backfill_advances_1124_to_1127_and_rejects_nonzero_vo
         ],
     )
     ticker_vol.assert_called_once_with("0626.HK")
-    assert res_vol["ok"] is False
-    assert res_vol["publish_ok"] is False
-    assert res_vol["froze"] is False
-    assert "00626" in res_vol["missing_held_by_index"]["smallcap"]
+    assert res_vol["ok"] is True
+    assert res_vol["missing_held_by_index"] == {"smallcap": [], "nonggt": []}
     susp_vol = json.loads((st_vol / "suspended_history.json").read_text(encoding="utf-8"))
     assert "00626" not in susp_vol["by_date"].get("2026-11-26", [])
-    frozen_vol = json.loads((st_vol / "frozen_history.json").read_text(encoding="utf-8"))
-    assert frozen_vol["frozen_series"]["dates"][-1] == "2026-11-24"
+    meta_vol = json.loads((st_vol / "index_meta.json").read_text(encoding="utf-8"))
+    assert meta_vol["suspended_constituents"]["smallcap"][0]["reason"] == "missing_price"
 
-    # 3) Zero volume on 2026-11-26 but close differs from prev_close -> NOT recorded, MUST FAIL!
+    # 3) Zero volume on 2026-11-26 but close differs from prev_close -> NOT recorded as suspended; carried as missing_price!
     res_px, st_px, _, _ = _run_catchup_job(
         "yahoo_backfill_diff_close",
         [
@@ -3018,13 +2924,11 @@ def test_hkmom_yahoo_daily_backfill_advances_1124_to_1127_and_rejects_nonzero_vo
             ("2026-11-26", 2.50, 2.50, 2.50, 2.50, 0.0),
         ],
     )
-    assert res_px["ok"] is False
-    assert res_px["froze"] is False
-    assert "00626" in res_px["missing_held_by_index"]["smallcap"]
-    frozen_px = json.loads((st_px / "frozen_history.json").read_text(encoding="utf-8"))
-    assert frozen_px["frozen_series"]["dates"][-1] == "2026-11-24"
+    assert res_px["ok"] is True
+    susp_px = json.loads((st_px / "suspended_history.json").read_text(encoding="utf-8"))
+    assert "00626" not in susp_px["by_date"].get("2026-11-26", [])
 
-    # 4) Volume NaN filled to 0 by yfinance with missing OHLC price(s) -> NOT suspended, MUST FAIL!
+    # 4) Volume NaN filled to 0 by yfinance with missing OHLC price(s) -> NOT recorded as suspended; carried as missing_price!
     nan = float("nan")
     res_na_px, st_na_px, _, _ = _run_catchup_job(
         "yahoo_backfill_filled_zero_missing_ohlc",
@@ -3034,16 +2938,12 @@ def test_hkmom_yahoo_daily_backfill_advances_1124_to_1127_and_rejects_nonzero_vo
             ("2026-11-26", nan, nan, nan, 2.49, 0.0),
         ],
     )
-    assert res_na_px["ok"] is False
-    assert res_na_px["froze"] is False
-    assert "00626" in res_na_px["missing_held_by_index"]["smallcap"]
+    assert res_na_px["ok"] is True
     susp_na_px = json.loads((st_na_px / "suspended_history.json").read_text(encoding="utf-8"))
     assert "00626" not in susp_na_px["by_date"].get("2026-11-25", [])
     assert "00626" not in susp_na_px["by_date"].get("2026-11-26", [])
-    frozen_na_px = json.loads((st_na_px / "frozen_history.json").read_text(encoding="utf-8"))
-    assert frozen_na_px["frozen_series"]["dates"][-1] == "2026-11-24"
 
-    # 5) Raw Volume=NaN even with flat OHLC=2.49 -> NOT suspended, MUST FAIL!
+    # 5) Raw Volume=NaN even with flat OHLC=2.49 -> NOT recorded as suspended!
     res_na_vol, st_na_vol, _, _ = _run_catchup_job(
         "yahoo_backfill_nan_volume",
         [
@@ -3052,13 +2952,11 @@ def test_hkmom_yahoo_daily_backfill_advances_1124_to_1127_and_rejects_nonzero_vo
             ("2026-11-26", 2.49, 2.49, 2.49, 2.49, nan),
         ],
     )
-    assert res_na_vol["ok"] is False
-    assert res_na_vol["froze"] is False
-    assert "00626" in res_na_vol["missing_held_by_index"]["smallcap"]
+    assert res_na_vol["ok"] is True
     susp_na_vol = json.loads((st_na_vol / "suspended_history.json").read_text(encoding="utf-8"))
     assert "00626" not in susp_na_vol["by_date"].get("2026-11-26", [])
 
-    # 6) Volume=0 and Close == prev_close, but Open/High/Low not all equal to prev_close -> NOT suspended!
+    # 6) Volume=0 and Close == prev_close, but Open/High/Low not all equal to prev_close -> NOT recorded as suspended!
     res_nonflat, st_nonflat, _, _ = _run_catchup_job(
         "yahoo_backfill_nonflat_ohlc",
         [
@@ -3067,9 +2965,7 @@ def test_hkmom_yahoo_daily_backfill_advances_1124_to_1127_and_rejects_nonzero_vo
             ("2026-11-26", 2.48, 2.49, 2.48, 2.49, 0.0),
         ],
     )
-    assert res_nonflat["ok"] is False
-    assert res_nonflat["froze"] is False
-    assert "00626" in res_nonflat["missing_held_by_index"]["smallcap"]
+    assert res_nonflat["ok"] is True
     susp_nonflat = json.loads((st_nonflat / "suspended_history.json").read_text(encoding="utf-8"))
     assert "00626" not in susp_nonflat["by_date"].get("2026-11-26", [])
 
@@ -3330,31 +3226,29 @@ def test_hkmom_backfill_covers_newly_selected_constituent_after_month_end_rebala
     assert susp_ok["by_date"]["2026-12-01"] == [new_code]
     assert susp_ok["sources"]["2026-12-01"][new_code] == "yahoo_daily"
 
-    # Case B: Newly added 00051 has missing OHLC (with Volume=0) in Yahoo on 2026-12-01 -> NOT recorded, MUST FAIL!
+    # Case B: Newly added 00051 has missing OHLC (with Volume=0) in Yahoo on 2026-12-01 ->
+    # NOT recorded in suspended_history.json; compute carries 11-30 close on 12-01 and advances!
     nan = float("nan")
-    res_fail, st_fail, ticker_fail, _, _ = _run_rebal_catchup(
+    res_carry, st_carry, ticker_carry, _, _ = _run_rebal_catchup(
         "rebal_new_constituent_susp_missing_px",
         [
             ("2026-11-30", -1.0, -1.0, -1.0, -1.0, 500000.0),
             ("2026-12-01", nan, nan, nan, -1.0, 0.0),
         ],
     )
-    ticker_fail.assert_called_once_with("0051.HK")
-    assert res_fail["ok"] is False
-    assert res_fail["publish_ok"] is False
-    assert res_fail["froze"] is False
-    assert new_code in res_fail["missing_held_by_index"]["smallcap"]
-    frozen_fail = json.loads((st_fail / "frozen_history.json").read_text(encoding="utf-8"))
-    assert frozen_fail["frozen_series"]["dates"][-1] == "2026-11-27"
-    assert "2026-11-30" not in frozen_fail["rebalance_snapshots"]
+    ticker_carry.assert_called_once_with("0051.HK")
+    assert res_carry["ok"] is True
+    assert res_carry["missing_held_by_index"] == {"smallcap": [], "nonggt": []}
+    susp_carry = json.loads((st_carry / "suspended_history.json").read_text(encoding="utf-8"))
+    assert new_code not in susp_carry.get("by_date", {}).get("2026-12-01", [])
 
 
-def test_hkmom_missing_suspension_record_before_frozen_date_fails_and_not_counted_in_21_days(
+def test_hkmom_missing_suspension_record_before_frozen_date_carries_and_not_counted_in_21_days(
     tmp_path: Path,
 ) -> None:
-    """Round 6 Item 1 (Grok suspected item): Trading days between a held stock's last valid bar
-    and frozen_last_date MUST also have per-day suspension records; missing any day before
-    frozen_last_date fails as missing instead of counting toward 21-day removal."""
+    """Trading days between a held stock's last valid bar and frozen_last_date MUST also have
+    per-day suspension records to trigger >20-day auto-removal; missing any day before
+    frozen_last_date carries as missing_price instead of removing on day 21."""
     xhkg = xcals.get_calendar("XHKG")
     sessions_21d = [d.strftime("%Y-%m-%d") for d in xhkg.sessions_in_range("2025-07-01", "2026-12-04")]
     st_dir = tmp_path / "hk_pre_freeze_gap"
@@ -3374,8 +3268,11 @@ def test_hkmom_missing_suspension_record_before_frozen_date_fails_and_not_counte
     res = hkmom_compute.compute_all(
         state_dir=st_dir, as_of_date=date(2026, 12, 4), hsi_session=hsi_sess, persist=False
     )
-    assert res["meta"]["ok"] is False
-    assert res["can_freeze"] is False
-    assert "00626" in res["meta"]["missing_held_by_index"]["smallcap"]
+    assert res["meta"]["ok"] is True
+    assert res["can_freeze"] is True
     assert res["meta"]["removed_suspended_codes"] == []
-    assert res["series"]["dates"][-1] == sessions_21d[-2]
+    carry_items = res["meta"]["suspended_constituents"]["smallcap"]
+    assert len(carry_items) == 1
+    assert carry_items[0]["code"] == "00626"
+    assert carry_items[0]["reason"] == "missing_price"
+    assert "suspended_on_last_date" not in res["frozen_payload"]

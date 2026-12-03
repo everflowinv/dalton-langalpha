@@ -232,22 +232,7 @@ _QUOTE_DATE_RE = re.compile(r"(\d{4})[-/](\d{2})[-/](\d{2})")
 _SUSPENDED_STATUS_TOKENS = frozenset(
     {"S", "SUSPENDED", "SUSPEND", "H", "HALT", "HALTED", "TRADING_HALT", "停牌"}
 )
-_DELISTED_STATUS_TOKENS = frozenset(
-    {"D", "DELIST", "DELISTED", "退市", "除牌"}
-)
 SUSPENDED_HISTORY_FILE = "suspended_history.json"
-
-
-def _is_explicit_delisted_status(raw: Any) -> bool:
-    if raw is None or isinstance(raw, bool):
-        return False
-    text = str(raw).strip()
-    if not text or text.lower() in ("nan", "none", "0", "0.0", "0.00", "0.000", "n", "normal"):
-        return False
-    upper = text.upper()
-    if upper in _DELISTED_STATUS_TOKENS:
-        return True
-    return ("退市" in text) or ("除牌" in text) or ("DELIST" in upper)
 
 
 def _load_suspended_history_raw(
@@ -1070,44 +1055,17 @@ class HistBars(list):
     raw_count: int = 0
     first_date: str | None = None
     all_before_start: bool = False
+    is_hfq: bool = False
+    raw_closes: dict[str, float] | None = None
 
 
-class NoAdjustedHistory(RuntimeError):
-    """Tencent has only unadjusted bars for the code (typically delisted)."""
-
-    def __init__(self, code: str) -> None:
-        super().__init__(f"历史行情无前复权数据 ({code})")
-        self.code = code
-
-
-def fetch_hist_one(
-    sess: Any,
-    code: str,
-    *,
-    start: str = HIST_START,
-    end: str | None = None,
-    count: int = HIST_BARS,
-) -> list[list[Any]]:
-    end = end or now_hk().date().isoformat()
-    url = (
-        "https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get?"
-        f"param=hk{code},day,{start},{end},{count},qfq"
-    )
-    r = sess.get(url, timeout=20)
-    j = r.json()
-    d = j.get("data", {}).get(f"hk{code}", {})
-    # Forward-adjusted bars only: falling back to the plain "day" series would
-    # mix an unadjusted basis into a file that is rewritten whole.
-    rows = d.get("qfqday") or []
-    if not rows:
-        if d.get("day"):
-            raise NoAdjustedHistory(code)
-        raise RuntimeError(f"历史行情返回空列表 ({code})")
+def _parse_hist_rows(rows: list[Any]) -> tuple[HistBars, int, bool, bool]:
     out = HistBars()
     out.raw_count = len(rows)
     seen_dates: set[str] = set()
     bad_rows = 0
     valid_before_start = False
+    has_non_positive = False
     for row in rows:
         try:
             d_str = str(row[0]).strip()
@@ -1129,6 +1087,13 @@ def fetch_hist_one(
                         pass
                 continue
             o, c, h, lo, vol = float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
+            if (
+                (math.isfinite(c) and c <= 0)
+                or (math.isfinite(o) and o < 0)
+                or (math.isfinite(h) and h < 0)
+                or (math.isfinite(lo) and lo < 0)
+            ):
+                has_non_positive = True
             if (
                 not math.isfinite(o)
                 or not math.isfinite(c)
@@ -1152,6 +1117,55 @@ def fetch_hist_one(
         except (ValueError, IndexError, TypeError):
             bad_rows += 1
             continue
+    return out, bad_rows, valid_before_start, has_non_positive
+
+
+def fetch_hist_one(
+    sess: Any,
+    code: str,
+    *,
+    start: str = HIST_START,
+    end: str | None = None,
+    count: int = HIST_BARS,
+) -> list[list[Any]]:
+    end = end or now_hk().date().isoformat()
+    url = (
+        "https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get?"
+        f"param=hk{code},day,{start},{end},{count},qfq"
+    )
+    r = sess.get(url, timeout=20)
+    j = r.json()
+    d = j.get("data", {}).get(f"hk{code}", {})
+    rows = d.get("qfqday") or d.get("day") or []
+    if not rows:
+        raise RuntimeError(f"历史行情返回空列表 ({code})")
+    out, bad_rows, valid_before_start, has_non_positive = _parse_hist_rows(rows)
+    if has_non_positive and d.get("qfqday"):
+        hfq_url = (
+            "https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get?"
+            f"param=hk{code},day,{start},{end},{count},hfq"
+        )
+        r_hfq = sess.get(hfq_url, timeout=20)
+        j_hfq = r_hfq.json()
+        d_hfq = j_hfq.get("data", {}).get(f"hk{code}", {})
+        hfq_rows = d_hfq.get("hfqday") or []
+        if not hfq_rows:
+            raise RuntimeError(f"历史行情后复权返回空列表 ({code})")
+        rows = hfq_rows
+        out, bad_rows, valid_before_start, _ = _parse_hist_rows(rows)
+        out.is_hfq = True
+        raw_day_rows = d_hfq.get("day") or d.get("day") or []
+        raw_map: dict[str, float] = {}
+        for r_day in raw_day_rows:
+            try:
+                d_s = str(r_day[0]).strip()
+                c_v = float(r_day[2])
+                if math.isfinite(c_v) and c_v > 0:
+                    raw_map[d_s] = c_v
+            except (ValueError, IndexError, TypeError):
+                continue
+        if raw_map:
+            out.raw_closes = raw_map
     # A listing whose valid bars all predate HIST_START is not an error: it
     # simply has nothing in the panel's range.
     if bad_rows > 0 or (not out and not valid_before_start):
@@ -1231,62 +1245,23 @@ def _existing_csv_dates(path: Path) -> set[str]:
     return dates
 
 
-def _load_clean_hkex_listed_codes(st_dir: Path, target_date: str) -> set[str] | None:
-    """Return currently listed HKEX equity codes when today's ``hkex_universe`` is clean.
-
-    Returns ``None`` if ``universe_meta.json`` is missing, stale/preserved, for another
-    date, or ``hkex_universe`` failed — callers MUST NOT infer delisting without clean
-    current-day HKEX listing evidence.
-    """
-    uni_meta = load_json_safe(st_dir / "universe_meta.json", {})
-    if not isinstance(uni_meta, dict) or not uni_meta:
-        return None
-    if bool(uni_meta.get("preserved_previous_universe")):
-        return None
-    if uni_meta.get("target_trade_date") != target_date:
-        return None
-    src_map = uni_meta.get("source_statuses")
-    hkex_st = src_map.get("hkex_universe") if isinstance(src_map, dict) else None
-    if not isinstance(hkex_st, dict) or not (bool(hkex_st.get("ok")) and not bool(hkex_st.get("stale"))):
-        return None
-    uni_csv = st_dir / "universe.csv"
-    if not uni_csv.is_file():
-        return None
-    listed: set[str] = set()
+def _has_prior_valid_close(path: Path, before_date: str) -> bool:
+    """Return True iff local hist CSV holds at least one finite positive close before ``before_date``."""
+    if not path.is_file():
+        return False
     try:
-        with uni_csv.open("r", encoding="utf-8", newline="") as fh:
+        with path.open("r", encoding="utf-8", newline="") as fh:
             reader = csv.DictReader(fh)
             for row in reader:
-                c_raw = str(row.get("code") or "").strip()
-                if c_raw:
-                    listed.add(c_raw.zfill(5))
+                d_str = str(row.get("date") or "").strip()
+                if not d_str or d_str >= before_date:
+                    continue
+                datetime.strptime(d_str, "%Y-%m-%d")
+                close = float(row.get("close") or "")
+                if math.isfinite(close) and close > 0:
+                    return True
     except Exception:
-        return None
-    return listed if listed else None
-
-
-def _is_confirmed_delisted(
-    code_norm: str,
-    *,
-    spot_entry: dict[str, Any] | None,
-    check_date: str,
-    delisted_set: set[str],
-    clean_hkex_listed: set[str] | None,
-) -> bool:
-    """True iff delisting is independently confirmed (explicit set, spot status, or clean HKEX list)."""
-    if code_norm in delisted_set:
-        return True
-    if isinstance(spot_entry, dict):
-        q_date = _normalize_quote_date(spot_entry.get("quote_date")) or _extract_quote_date(
-            spot_entry.get("ts")
-        )
-        if q_date == check_date and (
-            _is_explicit_delisted_status(spot_entry.get("trading_status"))
-            or _is_explicit_delisted_status(spot_entry.get("status"))
-        ):
-            return True
-    if clean_hkex_listed is not None and code_norm not in clean_hkex_listed:
-        return True
+        return False
     return False
 
 
@@ -1300,15 +1275,12 @@ def download_history(
     target_date: str | None = None,
     held_codes: Iterable[str] | None = None,
     spot_info: dict[str, dict[str, Any]] | None = None,
-    delisted_codes: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     st_dir = resolve_state_dir("hk_momentum", state_dir)
     hist_dir = st_dir / "hist"
     hist_dir.mkdir(parents=True, exist_ok=True)
     today = target_date or _target_hk_trade_date()
     spot_map = _load_spot_info_for_date(st_dir, today, spot_override=spot_info)
-    delisted_set = {str(c).strip().zfill(5) for c in (delisted_codes or ()) if str(c).strip()}
-    clean_hkex_listed = _load_clean_hkex_listed_codes(st_dir, today)
 
     todo: list[str] = []
     for c in codes:
@@ -1337,26 +1309,7 @@ def download_history(
         code_norm = str(code).strip().zfill(5)
         for attempt in range(3):
             try:
-                try:
-                    rows = fetch_hist_one(s, code)
-                except NoAdjustedHistory:
-                    spot_entry = spot_map.get(code_norm) or spot_map.get(code)
-                    if prev_dates and (
-                        is_spot_suspended(spot_entry, check_date=today)
-                        or _is_confirmed_delisted(
-                            code_norm,
-                            spot_entry=spot_entry,
-                            check_date=today,
-                            delisted_set=delisted_set,
-                            clean_hkex_listed=clean_hkex_listed,
-                        )
-                    ):
-                        # Independently confirmed delisted or suspended on target_date:
-                        # preserve the stored adjusted file without mixing unadjusted bars.
-                        return True
-                    # Unconfirmed missing qfqday: keep stored file untouched, but count
-                    # as download failure (participating in 3% threshold & held guard).
-                    raise
+                rows = fetch_hist_one(s, code)
                 new_dates = [r[0] for r in rows]
                 new_date_set = set(new_dates)
                 if len(new_date_set) != len(rows):
@@ -1395,10 +1348,15 @@ def download_history(
                     )
                 buf = io.StringIO()
                 w = csv.writer(buf)
-                w.writerow(["date", "open", "close", "high", "low", "volume", "turnover_wan"])
-                # Keep the panel's start at HIST_START: earlier bars would move
-                # the first rebalance before the HSI history the index needs.
-                w.writerows([r for r in rows if r[0] >= HIST_START])
+                raw_closes = getattr(rows, "raw_closes", None)
+                if raw_closes:
+                    w.writerow(["date", "open", "close", "high", "low", "volume", "turnover_wan", "raw_close"])
+                    w.writerows([[*r, raw_closes.get(r[0], "")] for r in rows if r[0] >= HIST_START])
+                else:
+                    w.writerow(["date", "open", "close", "high", "low", "volume", "turnover_wan"])
+                    # Keep the panel's start at HIST_START: earlier bars would move
+                    # the first rebalance before the HSI history the index needs.
+                    w.writerows([r for r in rows if r[0] >= HIST_START])
                 atomic_write_text(p, buf.getvalue())
                 return True
             except Exception:
@@ -1420,7 +1378,11 @@ def download_history(
         else _load_held_codes(st_dir)
     )
     err_norm = {str(c).strip().zfill(5) for c in errs if str(c).strip()}
-    failed_held = sorted(err_norm & held_set)
+    err_held = sorted(err_norm & held_set)
+    failed_held = [
+        c for c in err_held if not _has_prior_valid_close(hist_dir / f"{c}.csv", today)
+    ]
+    carried_held = [c for c in err_held if c not in set(failed_held)]
 
     if not errs:
         hist_st = make_source_result(
@@ -1432,10 +1394,16 @@ def download_history(
             counts={"failed": 0, "total": total_universe, "todo": len(todo)},
         )
     elif fail_ratio <= MAX_HIST_FAIL_RATIO and not failed_held:
-        partial_note = (
-            f"历史日线下载失败 {len(errs)}/{total_universe} 只"
-            f"（{fail_ratio * 100:.1f}% ≤ 3%，均非当前持有成分）"
-        )
+        if carried_held:
+            partial_note = (
+                f"历史日线下载失败 {len(errs)}/{total_universe} 只"
+                f"（{fail_ratio * 100:.1f}% ≤ 3%，含持仓缺价沿用 {len(carried_held)} 只）"
+            )
+        else:
+            partial_note = (
+                f"历史日线下载失败 {len(errs)}/{total_universe} 只"
+                f"（{fail_ratio * 100:.1f}% ≤ 3%，均非当前持有成分）"
+            )
         hist_st = make_source_result(
             "hk_history",
             ok=True,
