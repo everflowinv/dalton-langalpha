@@ -78,6 +78,20 @@ _SERVE_WSMGR = "src.server.services.warm_files.WorkspaceManager"
 _SERVE_VAULT = "src.server.app.workspace_files.serve.get_vault_secrets_for_redaction"
 
 _SHARE_WD = "src.server.app.share_access.work_dir_for"
+
+
+@pytest.fixture(autouse=True)
+def _allow_legacy_share_fixtures_for_folder_containment():
+    # DALTON-HOOK(external-share-guard): upstream folder-containment tests use legacy audience-less
+    # share fixtures; bypass the two-tier audience gate here so folder-escape assertions stay covered.
+    from src.server.app import share_access
+
+    with patch.object(
+        share_access,
+        "shared_thread_allows_files",
+        create_autospec(share_access.shared_thread_allows_files, return_value=True),
+    ):
+        yield
 _SHARE_THREAD = "src.server.app.share_access.get_thread_by_share_token"
 _SHARE_DBWS = "src.server.app.share_access.db_get_workspace"
 _SHARE_VAULT = "src.server.app.share_files.get_vault_secrets_for_redaction"

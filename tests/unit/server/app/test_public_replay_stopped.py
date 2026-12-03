@@ -7,7 +7,7 @@ from the response row has to reach the shared stream too.
 from __future__ import annotations
 
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, create_autospec, patch  # DALTON-HOOK(external-share-guard)
 
 import pytest
 import pytest_asyncio
@@ -25,6 +25,20 @@ _RESPONSE_ID = "55555555-5555-4555-8555-555555555555"
 _THREAD_BY_TOKEN = "src.server.app.share_access.get_thread_by_share_token"
 _REPLAY_DATA = "src.server.app.public.get_replay_thread_data"
 _TASK_DETAILS = "src.server.services.history.task_status.resolve_task_details"
+
+
+@pytest.fixture(autouse=True)
+def _allow_legacy_share_fixtures_for_replay_stopped():
+    # DALTON-HOOK(external-share-guard): upstream stopped-replay test uses a legacy audience-less
+    # allow_files=True fixture; bypass the two-tier audience gate so rich-replay assertions stay covered.
+    from src.server.app import share_access
+
+    with patch.object(
+        share_access,
+        "shared_thread_allows_files",
+        create_autospec(share_access.shared_thread_allows_files, return_value=True),
+    ):
+        yield
 
 
 @pytest_asyncio.fixture

@@ -50,12 +50,20 @@ MEMBERS_ONLY = "members_only"
 LINK_NOT_FOUND = "Shared thread not found"
 
 
+def _dalton_multiuser_audience_active() -> bool:
+    # DALTON-HOOK(external-share-guard): Dalton multi-user auth (local/supabase) supports organization-only links
+    from src.dalton.settings import is_dalton_multiuser_auth_enabled
+
+    return is_dalton_multiuser_auth_enabled()
+
+
 def members_only() -> HTTPException:
     """A signed-out visitor of a members-only link: naming no organization,
     so the page can only offer to sign in. With the ``teams`` door shut the
     link opens for nobody, so it is not found, and nothing says it is a
     members' link."""
-    if not teams_door_open():
+    # DALTON-HOOK(external-share-guard): prompt sign-in (401 members_only) in Dalton multi-user auth mode too
+    if not teams_door_open() and not _dalton_multiuser_audience_active():
         return HTTPException(status_code=404, detail=LINK_NOT_FOUND)
     return HTTPException(
         status_code=401,
@@ -133,7 +141,14 @@ async def admits_member(viewer_id: str | None, owner_id: str | None) -> bool:
     read on every request, so a removal or suspension ends access at once.
     With the door shut nobody is admitted. Raises the 503 an unknown account
     gets, for either side, rather than guess."""
-    if not viewer_id or not owner_id or not teams_door_open():
+    if not viewer_id or not owner_id:
+        return False
+    if not teams_door_open():
+        # DALTON-HOOK(external-share-guard): in Dalton multi-user auth mode, organization links admit internal/admin members only
+        if _dalton_multiuser_audience_active():
+            from src.dalton.access_tiers import is_internal_or_admin
+
+            return await is_internal_or_admin(viewer_id) and await is_internal_or_admin(owner_id)
         return False
     owners = await member_of(owner_id)
     if owners is None:

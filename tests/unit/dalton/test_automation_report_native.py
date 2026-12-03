@@ -1196,3 +1196,94 @@ def test_text_report_plan_item_stays_plain_text() -> None:
     )
     assert data_wire["kind"] == "text"
     assert "plain" not in data_wire
+
+
+@pytest.mark.asyncio
+async def test_dispatch_persists_platform_error_code_and_error_message_on_feishu_rejection() -> None:
+    target = "feishu:chat:oc_alpha"
+    state = [_saved_row(target)]
+    recorded_marks: list[dict[str, Any]] = []
+    bundle = _injection_bundle(state, ledger_ready=False)
+
+    async def mark(
+        execution_id: str,
+        channel: str,
+        target_addr: str,
+        *,
+        status: str,
+        error_code: str | None = None,
+        platform_error_code: str | None = None,
+        error_message: str | None = None,
+        **_extra: Any,
+    ) -> bool:
+        recorded_marks.append(
+            {
+                "execution_id": execution_id,
+                "channel": channel,
+                "target": target_addr,
+                "status": status,
+                "error_code": error_code,
+                "platform_error_code": platform_error_code,
+                "error_message": error_message,
+            }
+        )
+        for row in state:
+            if row["execution_id"] == execution_id and row["target"] == target_addr:
+                row["status"] = status
+                row["error_code"] = error_code
+                if status == "failed" and (platform_error_code or error_message):
+                    payload = dict(row["payload_json"])
+                    if platform_error_code:
+                        payload["last_platform_error_code"] = platform_error_code
+                    if error_message:
+                        payload["last_error_message"] = error_message
+                    row["payload_json"] = payload
+        return True
+
+    bundle["mark_fn"] = create_autospec(notify_dispatch.mark_target_delivery, side_effect=mark)
+
+    async def notify(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "status": "failed",
+            "results": [
+                {
+                    "target": target,
+                    "ok": False,
+                    "status": "failed",
+                    "error_code": "unavailable",
+                    "platform_error_code": "200621",
+                    "error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+                }
+            ],
+        }
+
+    bundle["notify_fn"] = create_autospec(post_data_task_gateway_notify, side_effect=notify)
+    res = await notify_dispatch.dispatch_automation_report(
+        state[0]["execution_id"],
+        **bundle,
+    )
+    assert res["ok"] is True
+    assert res["delivery_confirmed"] is False
+    assert res["status"] == "failed"
+    assert recorded_marks == [
+        {
+            "execution_id": state[0]["execution_id"],
+            "channel": "feishu",
+            "target": target,
+            "status": "failed",
+            "error_code": "unavailable",
+            "platform_error_code": "200621",
+            "error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+        }
+    ]
+    assert res["results"] == [
+        {
+            "target": target,
+            "status": "failed",
+            "error_code": "unavailable",
+            "attempt_count": 1,
+            "platform_error_code": "200621",
+            "error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+        }
+    ]

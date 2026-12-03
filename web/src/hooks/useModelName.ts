@@ -2,8 +2,10 @@ import { useCallback, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { getAvailableModels } from '@/api/model';
+import type { CustomModelEntry } from '@/components/model/types'; // DALTON-HOOK(subagent-actual-model)
 import { getModelDisplayName } from '@/components/ui/chat-input.helpers';
 import { withCustomModels, type ModelMetadataEntry } from '@/hooks/useFilteredModels';
+import { buildSeriesCatalog, type AntigravitySeriesCatalog } from '@/lib/antigravitySeries'; // DALTON-HOOK(subagent-actual-model)
 import { payerLabel, payerOfBilling } from '@/lib/modelPayer';
 import { CACHE_ONLY_META, queryKeys } from '@/lib/queryKeys';
 import { modelPrefs } from '@/lib/modelPreferences';
@@ -27,6 +29,17 @@ export function useModelName(): (id: string) => string {
  *  composer reads them, so a model saved from a gateway's catalog is named as
  *  the catalog names it. Undefined until the composer has loaded the catalog. */
 export function useModelMetadata(): Record<string, ModelMetadataEntry> | undefined {
+  return useCachedSelectorModelContext().metadata;
+}
+
+// DALTON-HOOK(subagent-actual-model): cache-only catalog + Antigravity series context
+// shared by useModelMetadata and useRunModelLook so subagent rows reuse the composer selector's naming rule.
+export function useCachedSelectorModelContext(): {
+  metadata: Record<string, ModelMetadataEntry> | undefined;
+  rawMetadata: Record<string, ModelMetadataEntry> | undefined;
+  seriesCatalog: AntigravitySeriesCatalog;
+  customModels: CustomModelEntry[];
+} {
   const { data } = useCachedModels();
   const { data: preferences } = useQuery({
     queryKey: queryKeys.user.preferences(),
@@ -34,11 +47,18 @@ export function useModelMetadata(): Record<string, ModelMetadataEntry> | undefin
     enabled: false,
     meta: CACHE_ONLY_META,
   });
-  return useMemo(() => {
+  const customModels = useMemo(() => modelPrefs(preferences).custom_models ?? [], [preferences]);
+  const rawMetadata = data?.model_metadata;
+  const metadata = useMemo(() => {
     if (!data?.model_metadata) return undefined;
     const { rows } = indexCatalog(data.provider_catalog ?? [], ownProviderNames(modelPrefs(preferences).custom_providers));
-    return withCustomModels(data.model_metadata, modelPrefs(preferences).custom_models ?? [], (p) => rows.get(p)?.sdk, data.gateway_index);
-  }, [data, preferences]);
+    return withCustomModels(data.model_metadata, customModels, (p) => rows.get(p)?.sdk, data.gateway_index);
+  }, [data, preferences, customModels]);
+  const seriesCatalog = useMemo(
+    () => buildSeriesCatalog(data?.antigravity_series),
+    [data?.antigravity_series],
+  );
+  return { metadata, rawMetadata, seriesCatalog, customModels };
 }
 
 function useCachedModels() {

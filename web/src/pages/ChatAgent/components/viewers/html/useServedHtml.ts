@@ -1,6 +1,7 @@
 import { useArtifactRecord, useOwnedArtifact } from '@/hooks/useArtifact';
 import { targetFor } from '@/lib/artifactTarget';
 import { useWorkspaceFileGrant } from '@/hooks/useWorkspaceFileGrant';
+import { useScopedShareServePrefix } from '@/lib/dalton/useScopedShareServePrefix'; // DALTON-HOOK(external-share-guard)
 import { useWorkspaceFolders } from '../../../contexts/WorkspaceContext';
 import type { PanelAccess } from '../../filePanel/types';
 import { buildServeUrl } from './wsfilesUrl';
@@ -38,6 +39,8 @@ export function useServedHtml(
   const granted = !sharePrefix && !!filePath && !(access.kind === 'readOnly' && access.mirror);
   const grant = useWorkspaceFileGrant(granted ? workspaceId : null);
   const root = useWorkspaceFolders()?.rootDir;
+  // DALTON-HOOK(external-share-guard): resolve per-HTML directory-scoped `tf1.` prefix for open-in-new-tab without exposing `t1.`
+  const scopedShare = useScopedShareServePrefix(sharePrefix, filePath, root);
   const target = filePath ? targetFor('file', filePath, root) : null;
   const owned = useOwnedArtifact(access.kind === 'owner' ? workspaceId : null, target);
   const found = useArtifactRecord(access.kind === 'readOnly' ? workspaceId : null, target);
@@ -45,7 +48,9 @@ export function useServedHtml(
 
   const prefix = sharePrefix ?? grant.data?.prefix;
   const plainUrl = prefix && filePath ? buildServeUrl(prefix, filePath, { root }) : undefined;
-  const openUrl = sharePrefix ? plainUrl : record?.url;
+  const openUrl = sharePrefix
+    ? (scopedShare.prefix && filePath ? buildServeUrl(scopedShare.prefix, filePath, { root }) : undefined)
+    : record?.url;
 
   return {
     plainUrl,

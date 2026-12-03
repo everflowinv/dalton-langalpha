@@ -1376,6 +1376,18 @@ settings:
     profiles: [everflow, core]
     capability: channel_gateway
 
+  - key: web_search.x_search_model
+    stored_in: src/dalton/dalton.yaml（web_search.x_search_model）
+    web_entry: 服务端部署配置（直接 x_search 工具默认模型）
+    cos: excluded:服务端搜索工具默认模型配置，由运维在部署配置文件维护
+    profiles: [everflow, core]
+
+  - key: web_search.gemini_grounding_model
+    stored_in: src/dalton/dalton.yaml（web_search.gemini_grounding_model）
+    web_entry: 服务端部署配置（Gemini Grounding 网页搜索默认模型）
+    cos: excluded:服务端搜索工具默认模型配置，由运维在部署配置文件维护
+    profiles: [everflow, core]
+
   - key: integrations.trading_permission
     stored_in: user_trading_permissions（Dalton 构建锁定为 no_trading）
     web_entry: 当前版本保持只读锁定（no_trading）

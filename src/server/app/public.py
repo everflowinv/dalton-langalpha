@@ -28,7 +28,7 @@ Endpoints:
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response  # DALTON-HOOK(external-share-guard)
 
 from src.dalton.share_media import NoStorePublicAPIRoute  # DALTON-HOOK(share-redaction)
 from src.observability import observe_replay_stream  # noqa: F401
@@ -66,7 +66,7 @@ from src.server.services.artifacts.snapshot import (
 )
 from src.server.services.preview_base import artifact_base
 from src.server.services.preview_links import signed_url_expires_at
-from src.server.utils.api import PageViewer, Viewer
+from src.server.utils.api import PageViewer, Viewer, get_viewer  # DALTON-HOOK(external-share-guard)
 from src.server.utils.error_sanitization import single_line
 from src.server.services.share_redaction import ShareRedaction
 
@@ -264,11 +264,47 @@ async def get_shared_thread_metadata(
     from src.dalton.share_redaction import prepare_public_thread_metadata
 
     meta_fields = await prepare_public_thread_metadata(thread, response)
+    # DALTON-HOOK(external-share-guard): only mint a directory-scoped HTML preview grant when an allowed HTML path is specified; never fall back to member_grant.token
+    serve_grant = None
+    if member_grant is not None and path and meta_fields.get("allow_files"):
+        try:
+            from src.server.app.share_access import resolve_shared_files
+            from src.server.app.workspace_files.serve import _has_traversal
+            from src.server.preview_proxy.page_bridge import is_html
+            from src.server.services.workspace_file_containment import contained_relative_path
+            from src.server.services.workspace_files import previous_dir_names_of
+            from src.utils.mime import resolve_content_type
+
+            if not _has_traversal(path):
+                target = await resolve_shared_files(
+                    member_grant.token,
+                    require_files=True,
+                    viewer_id=member_grant.viewer_id,
+                    require_session=True,
+                )
+                normalized_path = contained_relative_path(
+                    path, target.work_dir, previous_dir_names_of(target.workspace)
+                )
+                if (
+                    normalized_path is not None
+                    and target.visible(normalized_path)
+                    and is_html(resolve_content_type(normalized_path))
+                ):
+                    serve_grant = await member_grants.mint_thread_serve_grant(
+                        member_grant.share_token,
+                        member_grant.viewer_id,
+                        scope_dir=member_grants.scope_dir_for_file(normalized_path),
+                    )
+        except Exception:
+            logger.debug("Skipping HTML preview serve_grant on metadata read", exc_info=True)
+            serve_grant = None
     members = (
         {
             "audience": ORGANIZATION,
             # Stands in for the token on the replay and file routes.
             "grant": member_grant.token,
+            # DALTON-HOOK(external-share-guard): file-only preview grant, never the replay grant.
+            **({"serve_grant": serve_grant.token} if serve_grant is not None else {}),
             "expires_in": seconds_left(member_grant.expires_at),
         }
         if member_grant is not None
@@ -335,12 +371,17 @@ async def _shared_thread_for(
 async def replay_shared_thread(
     share_token: str,
     before_turn: int | None = Query(None, ge=0),
+    # DALTON-HOOK(external-share-guard): resolve active viewer session so organization replay cannot rely solely on URL grants
+    page_viewer: Viewer = Depends(get_viewer),
 ):
     """Replay a shared thread as SSE. No auth required."""
     # DALTON-HOOK(share-redaction): delegate public replay SSE pipeline to Dalton orchestrator
     from src.dalton.share_redaction import build_public_replay_response
 
-    return await build_public_replay_response(share_token, before_turn=before_turn)
+    viewer_id = page_viewer.user_id if isinstance(page_viewer, Viewer) else None
+    return await build_public_replay_response(
+        share_token, before_turn=before_turn, viewer_id=viewer_id
+    )
 
 
 def _shared_user_message(redaction: ShareRedaction, data: dict[str, Any]) -> dict[str, Any]:

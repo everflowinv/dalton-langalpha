@@ -3345,3 +3345,111 @@ def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
     assert infer_dalton_kind_from_name("dalton-my-portfolio-watch") is None
     assert infer_dalton_kind_from_name("dalton-nvda-watch") is None
     assert infer_dalton_kind_from_name("dalton-nvda-delta") is None
+
+
+@pytest.mark.asyncio
+async def test_mark_target_delivery_preserves_rejection_details_on_retry_without_new_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later failed retry without new platform/message details (e.g. ConnectError) must keep
+    the previously saved 200621 rejection details, while new details replace them."""
+    from contextlib import asynccontextmanager
+
+    from src.dalton.database import automation_reports as reports
+    from src.dalton.notify import dispatch as notify_dispatch
+
+    target = "feishu:chat:oc_preserve_200621"
+    row: dict[str, Any] = {
+        "execution_id": "exec-preserve-1",
+        "channel": "feishu",
+        "target": target,
+        "status": "pending",
+        "error_code": None,
+        "attempt_count": 1,
+        "payload_json": {
+            "source": "automation_report",
+            "report_run_id": "20261203-0800",
+        },
+    }
+    executed_sqls: list[str] = []
+
+    class _FakeCur:
+        def __init__(self) -> None:
+            self.rowcount = 1
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def execute(self, sql: str, params: tuple[Any, ...]) -> None:
+            executed_sqls.append(sql)
+            row["status"] = params[0]
+            row["error_code"] = params[1]
+            if "payload_json =" in sql:
+                payload = dict(row.get("payload_json") or {})
+                if "- 'last_platform_error_code'" in sql:
+                    payload.pop("last_platform_error_code", None)
+                if "- 'last_error_message'" in sql:
+                    payload.pop("last_error_message", None)
+                if "|| %s::jsonb" in sql:
+                    patch_obj = getattr(params[2], "obj", params[2])
+                    payload.update(patch_obj)
+                row["payload_json"] = payload
+
+    class _FakeConn:
+        def cursor(self, **_kw):
+            return _FakeCur()
+
+    @asynccontextmanager
+    async def _fake_get_db():
+        yield _FakeConn()
+
+    monkeypatch.setattr(notify_dispatch, "get_db_connection", _fake_get_db)
+
+    # 1st attempt: rejected by Feishu 200621
+    ok1 = await mark_target_delivery(
+        "exec-preserve-1",
+        "feishu",
+        target,
+        status="failed",
+        error_code="unavailable",
+        platform_error_code="200621",
+        error_message="ErrCode: 200621; ErrMsg: parse card json err",
+    )
+    assert ok1 is True
+    assert row["payload_json"]["last_platform_error_code"] == "200621"
+    assert "parse card json err" in row["payload_json"]["last_error_message"]
+
+    # 2nd attempt: ConnectError carries no new platform_error_code / error_message -> keep 200621
+    ok2 = await mark_target_delivery(
+        "exec-preserve-1",
+        "feishu",
+        target,
+        status="failed",
+        error_code="ConnectError",
+    )
+    assert ok2 is True
+    assert "payload_json =" not in executed_sqls[-1]
+    assert row["error_code"] == "ConnectError"
+    assert row["payload_json"]["last_platform_error_code"] == "200621"
+    entry = reports._target_status_entry(row)
+    assert entry["platform_error_code"] == "200621"
+    assert entry["error_message"] == "ErrCode: 200621; ErrMsg: parse card json err"
+
+    # 3rd attempt: explicit new platform error replaces the old pair
+    ok3 = await mark_target_delivery(
+        "exec-preserve-1",
+        "feishu",
+        target,
+        status="failed",
+        error_code="invalid_request",
+        platform_error_code="230001",
+        error_message="ErrCode: 230001; ErrMsg: no permission",
+    )
+    assert ok3 is True
+    assert "payload_json =" in executed_sqls[-1]
+    entry3 = reports._target_status_entry(row)
+    assert entry3["platform_error_code"] == "230001"
+    assert entry3["error_message"] == "ErrCode: 230001; ErrMsg: no permission"

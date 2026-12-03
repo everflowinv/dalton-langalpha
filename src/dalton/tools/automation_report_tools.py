@@ -355,6 +355,11 @@ def _merge_submit_delivery(
     targets = refreshed.get("targets")
     if isinstance(targets, list):
         merged["targets"] = list(targets)
+    results = refreshed.get("results")
+    if isinstance(results, list):
+        merged["results"] = [
+            dict(item) if isinstance(item, Mapping) else item for item in results
+        ]
     merged.pop("dispatch_code", None)
     return merged
 

@@ -367,7 +367,11 @@ def test_dalton_yaml_selects_gemini_grounding(monkeypatch: pytest.MonkeyPatch) -
     data = yaml.safe_load((REPO_ROOT / "agent_config.dalton.yaml").read_text(encoding="utf-8"))
     assert data["search_api"] == "gemini_grounding"
     assert data["x_search"]["enabled"] is True
-    assert data["web_search"]["model"] == "gemini-2.5-flash"
+    assert "model" not in (data.get("web_search") or {})
+
+    from src.dalton.web_search.gemini_grounding import configured_gemini_search_model
+
+    assert configured_gemini_search_model() == "gemini-2.5-flash"
 
     monkeypatch.setattr("src.tools.web.search.get_search_api", lambda: "gemini_grounding")
     monkeypatch.setattr("src.config.tool_settings.get_search_api", lambda: "gemini_grounding")
@@ -435,3 +439,49 @@ async def test_get_web_search_tool_returns_the_gemini_tool(
     assert seen[0].headers["x-goog-api-key"] == API_KEY
     assert API_KEY not in str(seen[0].url)
     assert "gemini-2.5-flash:generateContent" in str(seen[0].url)
+
+
+def test_gemini_grounding_default_model_reads_from_dalton_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton.settings import DaltonWebSearchConfig, get_dalton_config
+    from src.dalton.web_search.gemini_grounding import (
+        DEFAULT_GEMINI_SEARCH_MODEL,
+        configured_gemini_search_model,
+    )
+
+    assert DEFAULT_GEMINI_SEARCH_MODEL == "gemini-2.5-flash"
+
+    base_cfg = get_dalton_config()
+    custom_cfg = base_cfg.model_copy(
+        update={
+            "web_search": DaltonWebSearchConfig(
+                x_search_model=base_cfg.web_search.x_search_model,
+                gemini_grounding_model="gemini-custom-grounding",
+            )
+        }
+    )
+    monkeypatch.setattr("src.dalton.settings.get_dalton_config", lambda: custom_cfg)
+    monkeypatch.setattr(
+        "src.config.tool_settings._get_tool_config",
+        lambda key, default=None: default,
+    )
+    assert configured_gemini_search_model() == "gemini-custom-grounding"
+    assert GeminiGroundingClient(api_key=API_KEY).model == "gemini-custom-grounding"
+
+    # Explicit user override in agent config still wins over dalton.yaml
+    monkeypatch.setattr(
+        "src.config.tool_settings._get_tool_config",
+        lambda key, default=None: "gemini-user-override" if key == "web_search.model" else default,
+    )
+    assert configured_gemini_search_model() == "gemini-user-override"
+
+    # Missing web_search key in dalton.yaml falls back to settings default
+    from src.dalton.settings import DaltonConfig
+
+    monkeypatch.setattr("src.dalton.settings.get_dalton_config", lambda: DaltonConfig.model_validate({}))
+    monkeypatch.setattr(
+        "src.config.tool_settings._get_tool_config",
+        lambda key, default=None: default,
+    )
+    assert configured_gemini_search_model() == "gemini-2.5-flash"

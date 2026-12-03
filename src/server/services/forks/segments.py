@@ -45,18 +45,36 @@ class SegmentState:
 
 
 async def read_segment(
-    segment: BorrowedSegment, *, readable: bool, with_rows: bool = False
+    segment: BorrowedSegment,
+    *,
+    readable: bool,
+    with_rows: bool = False,
+    # DALTON-HOOK(share-redaction): reuse caller's DB connection when provided
+    conn: Any = None,
 ) -> tuple[SegmentState, ThreadRows | None]:
     """The segment's state, and with ``with_rows`` its thread's replay rows
     from the same snapshot when it shows anything. ``readable`` is whether
     the reader may read the segment's thread, checked by the caller."""
-    found = await get_borrowed_rows(
-        segment.thread_id,
-        response_id=segment.response_id,
-        run_horizon=segment.run_horizon,
-        first_turn=segment.first_turn,
-        through_turn=segment.through_turn,
-        with_rows=with_rows and readable,
+    # DALTON-HOOK(share-redaction): forward caller's DB connection when provided
+    found = (
+        await get_borrowed_rows(
+            segment.thread_id,
+            response_id=segment.response_id,
+            run_horizon=segment.run_horizon,
+            first_turn=segment.first_turn,
+            through_turn=segment.through_turn,
+            with_rows=with_rows and readable,
+            conn=conn,
+        )
+        if conn is not None
+        else await get_borrowed_rows(
+            segment.thread_id,
+            response_id=segment.response_id,
+            run_horizon=segment.run_horizon,
+            first_turn=segment.first_turn,
+            through_turn=segment.through_turn,
+            with_rows=with_rows and readable,
+        )
     )
     state = _state_of(segment, found, readable)
     return state, found.rows if state.shown_through is not None else None

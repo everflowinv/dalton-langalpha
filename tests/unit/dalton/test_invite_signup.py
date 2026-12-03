@@ -2013,7 +2013,7 @@ async def test_p2_external_member_public_sharing_blocked_while_close_and_public_
     from src.server.app.threads import sharing as threads_sharing_app
     from src.server.database import conversation as conv_pkg
     from src.server.database.share_links import KIND_FILE, ShareLink
-    from src.server.models.conversation import ThreadShareRequest
+    from src.server.models.conversation import SharePermissions, ThreadShareRequest
     from src.server.utils.api import Viewer
 
     internal_a = "u-internal-a"
@@ -2404,19 +2404,37 @@ async def test_p2_external_member_public_sharing_blocked_while_close_and_public_
         ),
     )
 
-    with pytest.raises(HTTPException) as exc_thread_enable:
+    # External member may enable public sharing (text-only, files forced off),
+    # while selecting organization audience is rejected with 403 external_member_forbidden.
+    ext_enabled = await threads_sharing_app.update_thread_share(
+        thread_ext_id,
+        ThreadShareRequest(is_shared=True),
+        x_user_id=external_u,
+    )
+    assert ext_enabled.is_shared is True
+    assert ext_enabled.permissions.audience == "public"
+    assert ext_enabled.permissions.allow_files is False
+    assert ext_enabled.permissions.allow_download is False
+    assert ext_enabled.audiences == ["public"]
+
+    with pytest.raises(HTTPException) as exc_thread_org:
         await threads_sharing_app.update_thread_share(
             thread_ext_id,
-            ThreadShareRequest(is_shared=True),
+            ThreadShareRequest(
+                is_shared=True,
+                permissions=SharePermissions(audience="organization"),
+            ),
             x_user_id=external_u,
         )
-    assert exc_thread_enable.value.status_code == 403
-    assert exc_thread_enable.value.detail == "外部成员不能创建公开分享链接"
+    assert exc_thread_org.value.status_code == 403
+    assert exc_thread_org.value.detail["code"] == "external_member_forbidden"
 
     ext_status = await threads_sharing_app.get_thread_share(
         thread_ext_id, x_user_id=external_u
     )
     assert ext_status.is_shared is True
+    assert ext_status.permissions.allow_files is False
+    assert ext_status.audiences == ["public"]
 
     ext_closed = await threads_sharing_app.update_thread_share(
         thread_ext_id,
@@ -2431,6 +2449,7 @@ async def test_p2_external_member_public_sharing_blocked_while_close_and_public_
         x_user_id=internal_a,
     )
     assert int_enabled.is_shared is True
+    assert int_enabled.audiences == ["public", "organization"]
 
     # 6. Existing public share links and public shared threads remain accessible via public route
     # A published record (v1 exists) is what a public visitor reads.

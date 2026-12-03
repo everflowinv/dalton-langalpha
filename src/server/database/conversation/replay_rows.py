@@ -289,6 +289,8 @@ async def get_borrowed_rows(
     first_turn: int,
     through_turn: int,
     with_rows: bool,
+    # DALTON-HOOK(share-redaction): reuse caller's DB connection when provided
+    conn: Any = None,
 ) -> BorrowedRows:
     """A borrowed segment's state and its thread's replay rows in one
     REPEATABLE READ snapshot, so an edit of the source landing between the
@@ -300,7 +302,8 @@ async def get_borrowed_rows(
     thread_id = normalize_uuid(thread_id)
     if thread_id is None:
         return BorrowedRows(present=False, kept=False, seen=[], rows=None)
-    async with pool.get_db_connection() as conn, conn.transaction():
+    # DALTON-HOOK(share-redaction): reuse caller's DB connection via pool.get_db_connection(conn)
+    async with pool.get_db_connection(conn) as conn, conn.transaction():
         await conn.execute(
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
         )

@@ -84,6 +84,10 @@ models:
     openai: "gpt-6-luna"
     gemini: "gemini-4-neon"
 
+web_search:
+  x_search_model: "grok-4.3"
+  gemini_grounding_model: "gemini-2.5-flash"
+
 budget:
   # Default daily cap USD when user has not saved a DB row yet (null = fail-closed,
   # "未设置日预算"). 100 matches the owner's own cap, so team members who never opened

@@ -85,6 +85,11 @@ EXCLUDED: dict[str, tuple[frozenset[str], str]] = {
         frozenset({"read_controlled_object_bytes"}),
         "Offloaded widget data, inlined at read time across private-media/ and legacy keys.",
     ),
+    # DALTON-HOOK(subagent-actual-model): read-time model display resolution stamped in finish_lines
+    "src/dalton/llm/antigravity_series.py": (
+        frozenset({"resolve_catalog_model_display"}),
+        "Model display_name and Antigravity effort stamped at read time (``finish_lines``).",
+    ),
     "src/server/services/history/replay/errors.py": (
         ANY,
         "Error types: why a read gives up, never what a line holds.",

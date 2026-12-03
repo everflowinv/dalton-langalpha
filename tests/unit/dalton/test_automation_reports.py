@@ -1825,3 +1825,307 @@ async def test_submit_automation_report_replays_legacy_ant_card_without_content_
     assert conflict["ok"] is False
     assert conflict["code"] == "content_conflict"
 
+
+@pytest.mark.asyncio
+async def test_read_automation_report_status_exposes_rejection_details_and_reuses_channel_deliveries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """status returns per-target error_code/platform_error_code/error_message, including fallback from dalton_channel_deliveries."""
+    from contextlib import asynccontextmanager
+    from uuid import uuid4
+
+    user_id = str(uuid4())
+    auto_id = str(uuid4())
+    exec_id = str(uuid4())
+    ws_id = str(uuid4())
+    th_id = str(uuid4())
+    rn_id = str(uuid4())
+    report_run_id = "20261126-2321"
+    target = "feishu:chat:oc_antboard1234"
+    card = _card()
+    sha = reports.automation_report_content_sha256(
+        profile="msft-tracker",
+        content_kind="cards",
+        cards=[card],
+        failure_text=None,
+    )
+    base_payload = {
+        "source": "automation_report",
+        "version": 1,
+        "profile": "msft-tracker",
+        "report_run_id": report_run_id,
+        "content_kind": "cards",
+        "content_sha256": sha,
+        "first_execution_id": exec_id,
+        "owner_user_id": user_id,
+        "automation_id": auto_id,
+        "target_snapshot": [target],
+        "expected_item_count": 1,
+        "cards": [card],
+    }
+
+    # Case 1: rejection details saved directly on dalton_notify_deliveries.payload_json
+    saved_row = {
+        "delivery_id": str(uuid4()),
+        "execution_id": exec_id,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "channel": "feishu",
+        "target": target,
+        "status": "failed",
+        "attempt_count": 1,
+        "error_code": "unavailable",
+        "payload_json": {
+            **base_payload,
+            "last_platform_error_code": "200621",
+            "last_error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+        },
+    }
+    # Case 2: legacy row without last_error_message in payload_json -> enriched from dalton_channel_deliveries
+    legacy_row = {
+        "delivery_id": str(uuid4()),
+        "execution_id": exec_id,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "channel": "feishu",
+        "target": target,
+        "status": "failed",
+        "attempt_count": 1,
+        "error_code": "unavailable",
+        "payload_json": dict(base_payload),
+    }
+
+    active_rows: list[dict[str, Any]] = [saved_row]
+    channel_delivery_queries: list[str] = []
+
+    class _FakeCur:
+        def __init__(self) -> None:
+            self._rows: list[dict[str, Any]] = []
+            self._one: dict[str, Any] | None = None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def execute(self, sql: str, _params: Any = None) -> None:
+            self._rows = []
+            self._one = None
+            if "FROM dalton_notify_deliveries" in sql:
+                self._rows = [dict(r) for r in active_rows]
+            elif "FROM dalton_channel_deliveries" in sql:
+                channel_delivery_queries.append(sql)
+                self._one = {
+                    "error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+                }
+
+        async def fetchone(self):
+            return self._one
+
+        async def fetchall(self):
+            return list(self._rows)
+
+    class _FakeConn:
+        def cursor(self, **_kw):
+            return _FakeCur()
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+    @asynccontextmanager
+    async def _fake_get_db(_conn=None):
+        yield _FakeConn()
+
+    from unittest.mock import create_autospec
+
+    monkeypatch.setattr(reports, "get_db_connection", _fake_get_db)
+    monkeypatch.setattr(
+        reports,
+        "lock_report_execution",
+        create_autospec(
+            reports.lock_report_execution,
+            return_value={
+                "automation_id": auto_id,
+                "user_id": user_id,
+                "workspace_id": ws_id,
+                "conversation_thread_id": th_id,
+                "conversation_response_id": rn_id,
+                "automation_execution_id": exec_id,
+                "status": "running",
+                "delivery_config": {},
+                "metadata": {"report_profile": _profile("msft-tracker")},
+                "name": "msft-tracker",
+            },
+        ),
+    )
+
+    res_saved = await reports.read_automation_report_status(
+        user_id=user_id,
+        workspace_id=ws_id,
+        thread_id=th_id,
+        run_id=rn_id,
+        automation_id=auto_id,
+        execution_id=exec_id,
+        report_run_id=report_run_id,
+    )
+    assert res_saved["ok"] is True
+    assert res_saved["status"] == "failed"
+    assert res_saved["delivery_confirmed"] is False
+    assert res_saved["results"] == [
+        {
+            "target": target,
+            "status": "failed",
+            "error_code": "unavailable",
+            "attempt_count": 1,
+            "platform_error_code": "200621",
+            "error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+        }
+    ]
+    assert channel_delivery_queries == []
+
+    # Legacy row without payload_json error detail falls back to dalton_channel_deliveries
+    active_rows = [legacy_row]
+    res_legacy = await reports.read_automation_report_status(
+        user_id=user_id,
+        workspace_id=ws_id,
+        thread_id=th_id,
+        run_id=rn_id,
+        automation_id=auto_id,
+        execution_id=exec_id,
+        report_run_id=report_run_id,
+    )
+    assert len(channel_delivery_queries) == 1
+    assert res_legacy["ok"] is True
+    assert res_legacy["status"] == "failed"
+    assert res_legacy["results"] == [
+        {
+            "target": target,
+            "status": "failed",
+            "error_code": "unavailable",
+            "attempt_count": 1,
+            "platform_error_code": "200621",
+            "error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+        }
+    ]
+
+    # Pending row must not leak stale rejection details from an earlier failed attempt
+    active_rows = [{**saved_row, "status": "pending", "error_code": None}]
+    res_pending = await reports.read_automation_report_status(
+        user_id=user_id,
+        workspace_id=ws_id,
+        thread_id=th_id,
+        run_id=rn_id,
+        automation_id=auto_id,
+        execution_id=exec_id,
+        report_run_id=report_run_id,
+    )
+    assert res_pending["results"] == [
+        {
+            "target": target,
+            "status": "pending",
+            "error_code": None,
+            "attempt_count": 1,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_submit_automation_report_presubmit_card_limit_exceeded_includes_report_run_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-save card_limit_exceeded rejection must carry report_run_id and insert no rows."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import create_autospec
+    from uuid import uuid4
+
+    from src.dalton.data_jobs.notification_payloads import FEISHU_CARD_MAX_BYTES
+
+    user_id = str(uuid4())
+    ws_id = str(uuid4())
+    th_id = str(uuid4())
+    rn_id = str(uuid4())
+    auto_id = str(uuid4())
+    exec_id = str(uuid4())
+    report_run_id = "20261203-0815"
+
+    executed_sqls: list[str] = []
+
+    class _FakeCur:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def execute(self, sql: str, _params: Any = None) -> None:
+            executed_sqls.append(sql)
+
+        async def fetchone(self):
+            return None
+
+        async def fetchall(self):
+            return []
+
+    class _FakeConn:
+        def cursor(self, **_kw):
+            return _FakeCur()
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+    @asynccontextmanager
+    async def _fake_get_db(_conn=None):
+        yield _FakeConn()
+
+    monkeypatch.setattr(reports, "get_db_connection", _fake_get_db)
+    monkeypatch.setattr(
+        reports,
+        "lock_report_execution",
+        create_autospec(
+            reports.lock_report_execution,
+            return_value={
+                "automation_id": auto_id,
+                "user_id": user_id,
+                "workspace_id": ws_id,
+                "conversation_thread_id": th_id,
+                "conversation_response_id": rn_id,
+                "automation_execution_id": exec_id,
+                "status": "running",
+                "delivery_config": {},
+                "metadata": _profile("msft-tracker"),
+                "name": "msft-tracker",
+            },
+        ),
+    )
+
+    unsplittable = {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": {"title": {"tag": "plain_text", "content": "不可拆卡片"}, "template": "indigo"},
+        "body": {
+            "elements": [
+                {"tag": "div", "text": {"tag": "plain_text", "content": "Z" * (FEISHU_CARD_MAX_BYTES + 500)}}
+            ]
+        },
+    }
+    res = await reports.submit_automation_report(
+        user_id=user_id,
+        workspace_id=ws_id,
+        thread_id=th_id,
+        run_id=rn_id,
+        automation_id=auto_id,
+        execution_id=exec_id,
+        report_run_id=report_run_id,
+        material="yes",
+        cards=[unsplittable],
+    )
+    assert res["ok"] is False
+    assert res["action"] == "submit"
+    assert res["code"] == "card_limit_exceeded"
+    assert res["delivery_confirmed"] is False
+    assert res["report_run_id"] == report_run_id
+    assert not any("INSERT INTO dalton_notify_deliveries" in sql for sql in executed_sqls)
+

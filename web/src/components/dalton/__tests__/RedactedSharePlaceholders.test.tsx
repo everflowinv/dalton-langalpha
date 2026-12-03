@@ -49,6 +49,7 @@ describe('RedactedSharePlaceholders', () => {
 
   afterEach(() => {
     revokeSharedImageScope('tok-pub');
+    revokeSharedImageScope('tok-org');
     globalThis.fetch = originalFetch;
     URL.createObjectURL = originalCreateObjectURL;
     URL.revokeObjectURL = originalRevokeObjectURL;
@@ -125,6 +126,64 @@ describe('RedactedSharePlaceholders', () => {
     expect(getScopedImageUrl(scope, 'http://localhost:8000/api/v1/public/shared/tok-pub/media/ref-1')).toBe(
       'blob:mock-media-url',
     );
+  });
+
+  it('attaches Authorization based on t1. URL credential while isolating cache by original shareToken', async () => {
+    vi.stubEnv('VITE_API_BASE_URL', 'http://localhost:8000');
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Blob(['org-img'], { type: 'image/png' }), { status: 200 }),
+    );
+
+    const mediaSrc = '/api/v1/public/shared/t1.tok-org.colleague.9999999999.sig/media/ref-org-1';
+    const url = await fetchControlledMediaBlob(mediaSrc, {
+      kind: 'public',
+      shareToken: 'tok-org',
+    });
+
+    expect(url).toBe('blob:mock-media-url');
+    expect(getAuthHeadersMock).toHaveBeenCalledTimes(1);
+    const [calledUrl, init] = fetchMock.mock.calls[0];
+    expect(calledUrl).toBe(`http://localhost:8000${mediaSrc}`);
+    expect(init).toMatchObject({
+      mode: 'cors',
+      cache: 'no-store',
+      credentials: 'omit',
+      headers: { Authorization: 'Bearer owner-jwt-token' },
+    });
+
+    // Cached under original share code, NOT under the rotating t1. grant
+    expect(
+      getScopedImageUrl(buildSharedImageScope('tok-org', true), `http://localhost:8000${mediaSrc}`),
+    ).toBe('blob:mock-media-url');
+    expect(
+      getScopedImageUrl(
+        buildSharedImageScope('t1.tok-org.colleague.9999999999.sig', true),
+        `http://localhost:8000${mediaSrc}`,
+      ),
+    ).toBeNull();
+  });
+
+  it('does not attach Authorization when media URL has a non-t1 public code or untrusted origin', async () => {
+    vi.stubEnv('VITE_API_BASE_URL', 'http://localhost:8000');
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Blob(['pub-img'], { type: 'image/png' }), { status: 200 }),
+    );
+    await fetchControlledMediaBlob('/api/v1/public/shared/tok-pub/media/ref-2', {
+      kind: 'public',
+      shareToken: 't1.should-not-trigger-auth',
+    });
+    expect(getAuthHeadersMock).not.toHaveBeenCalled();
+    expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toBeUndefined();
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Blob(['evil-img'], { type: 'image/png' }), { status: 200 }),
+    );
+    await fetchControlledMediaBlob(
+      'https://evil.example/api/v1/public/shared/t1.tok-org.colleague.9999999999.sig/media/ref-3',
+      { kind: 'public', shareToken: 'tok-org' },
+    );
+    expect(getAuthHeadersMock).not.toHaveBeenCalled();
+    expect((fetchMock.mock.calls[1][1] as RequestInit).headers).toBeUndefined();
   });
 
   it('throws ControlledMediaError with status 403 on forbidden responses', async () => {

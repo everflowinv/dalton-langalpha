@@ -756,13 +756,11 @@ def test_manifest_podcast_weekly_pipeline_entry() -> None:
         "pipeline",
         "--since-days",
         "7",
-        "--video-model",
-        "gemini-4-neon",
         "--text-backend",
         "dalton",
-        "--text-model",
-        "gemini-4-hydrogen-high-oauth",
     ]
+    assert "--video-model" not in entry.command
+    assert "--text-model" not in entry.command
     assert set(entry.secret_names) == {
         "GEMINI_API_KEY",
         "INTERNAL_SERVICE_TOKEN",
@@ -3975,3 +3973,119 @@ async def test_stage_guard_tolerates_parallel_stage_creating_shared_dir(tmp_path
         rel_parts=[".work", "podcast-weekly", "vid1"], files=["a.zh.md"],
     )
     assert res2.get("ok") is False and res2.get("error") == "not_a_directory", res2
+
+
+def test_podcast_weekly_cli_reads_default_models_from_config_json_and_allows_cli_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = _load_module("podcast_weekly_cli_under_test", OVERLAY_CLI_PATH)
+    custom_cfg = tmp_path / "config.json"
+    custom_cfg.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "video_model": "custom-video-model",
+                    "text_model": "custom-text-model-oauth",
+                    "gemini_fallback_text_model": "custom-fallback-model",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cli, "MODEL_CONFIG", custom_cfg)
+
+    assert cli._gemini_model_for_fallback("custom-text-model-oauth") == "custom-fallback-model"
+    assert cli._gemini_model_for_fallback("gemini-direct") == "gemini-direct"
+
+    seen: list[tuple[str, str]] = []
+
+    def capture(args):
+        seen.append((args.video_model, args.text_model))
+
+    monkeypatch.setattr(
+        cli, "cmd_pipeline", create_autospec(cli.cmd_pipeline, side_effect=capture)
+    )
+    cli.main(["pipeline"])
+    cli.main(["pipeline", "--video-model", "cli-video", "--text-model", "cli-text"])
+    assert seen == [
+        ("custom-video-model", "custom-text-model-oauth"),
+        ("cli-video", "cli-text"),
+    ]
+
+    missing_cfg = tmp_path / "missing-config.json"
+    monkeypatch.setattr(cli, "MODEL_CONFIG", missing_cfg)
+    with pytest.raises(cli.SkillError, match="模型配置"):
+        cli.model_config()
+
+
+def test_podcast_weekly_non_pipeline_commands_survive_broken_config_and_self_test_reports_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli = _load_module("podcast_weekly_cli_broken_cfg", OVERLAY_CLI_PATH)
+    cli.configure_workspace(tmp_path)
+    broken_cfg = tmp_path / "broken-config.json"
+    broken_cfg.write_text("{not valid json", encoding="utf-8")
+    monkeypatch.setattr(cli, "MODEL_CONFIG", broken_cfg)
+
+    cli.ledger_update("vid_ok_01", stage="ready", title="Test Ep")
+
+    # status --pending must succeed even when config.json is corrupt
+    cli.main(["--json", "status", "--pending"])
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["ok"] is True
+    assert status_out["count"] == 1
+    assert status_out["episodes"][0]["video_id"] == "vid_ok_01"
+
+    # mark-published must succeed even when config.json is corrupt
+    cli.main(["--json", "mark-published", "--video", "vid_ok_01", "--doc-url", "https://example.com/doc"])
+    pub_out = json.loads(capsys.readouterr().out)
+    assert pub_out["ok"] is True
+    assert pub_out["video_id"] == "vid_ok_01"
+
+    # pipeline with explicit --video-model and --text-model must not read broken config.json
+    seen_explicit: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        cli,
+        "cmd_pipeline",
+        create_autospec(
+            cli.cmd_pipeline,
+            side_effect=lambda a: seen_explicit.append((a.video_model, a.text_model)),
+        ),
+    )
+    cli.main(["--json", "pipeline", "--video-model", "explicit-v", "--text-model", "explicit-t"])
+    assert seen_explicit == [("explicit-v", "explicit-t")]
+
+    # self-test must report config.json failure clearly with ok=False
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--json", "self-test"])
+    assert exc_info.value.code == 1
+    selftest_out = json.loads(capsys.readouterr().out)
+    assert selftest_out["ok"] is False
+    cfg_checks = [c for c in selftest_out["checks"] if c["name"] == "config.json"]
+    assert len(cfg_checks) == 1
+    assert cfg_checks[0]["ok"] is False
+    assert "模型配置" in cfg_checks[0]["error"]
+
+
+def test_podcast_weekly_config_json_is_included_in_data_assets_drift_sync(tmp_path: Path) -> None:
+    import subprocess
+
+    drift_path = REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "check_data_assets_drift.py"
+    drift_mod = _load_module("check_data_assets_drift_podcast_cfg", drift_path)
+    src_root = REPO_ROOT / "scripts" / "dalton" / "data_assets"
+    cfg_rel = "skills/podcast-weekly-digest/references/config.json"
+    assert (src_root / cfg_rel).is_file()
+
+    report = drift_mod.compare_data_assets(src_root, tmp_path)
+    assert cfg_rel in report.repo_only
+
+    proc = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "dalton" / "seed_openclaw_data.sh"), "--dry-run", "--target", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert cfg_rel in proc.stdout
