@@ -715,7 +715,7 @@ async def test_dalton_pref_shadowed_by_later_custom_model_is_ignored(
 
     # Caller's custom_models also shadows PM-inherited and yaml-inherited models:
     # (a) PM holder's dalton_audit_model ('claude-opus-5-5-oauth') is shadowed by caller's custom_models
-    #     -> skips PM and falls through to yaml ('gemini-4-neon-medium-oauth');
+    #     -> skips PM and falls through to yaml ('gemini-4-hydrogen-medium-oauth');
     #     PM holder's fallback list filters out caller-shadowed entries.
     prefs_by_user["user-member"]["model_preference"] = {
         "custom_models": [
@@ -734,13 +734,13 @@ async def test_dalton_pref_shadowed_by_later_custom_model_is_ignored(
         "user-member", "dalton_audit_fallback_models"
     ) == ["gpt-6.2-sol-oauth"]
 
-    # (b) Both PM holder's model and yaml default ('gemini-4-neon-medium-oauth') are shadowed by
+    # (b) Both PM holder's model and yaml default ('gemini-4-hydrogen-medium-oauth') are shadowed by
     #     caller's custom_models -> returns None / "" and assist_json returns unconfigured_model;
     #     yaml fallback list also filters out caller-shadowed entries.
     prefs_by_user["user-member"]["model_preference"] = {
         "custom_models": [
             {"name": "claude-opus-5-5-oauth", "model_id": "custom-opus"},
-            {"name": "gemini-4-neon-medium-oauth", "model_id": "custom-neon"},
+            {"name": "gemini-4-hydrogen-medium-oauth", "model_id": "custom-hydrogen"},
         ],
     }
     prefs_by_user["user-pm-holder"]["model_preference"] = {
