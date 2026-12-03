@@ -281,7 +281,7 @@ def test_resolve_unattended_fallback_chain_strictly_uses_admin_whitelist_order(
     pool = [
         "gemini-4-hydrogen-high-oauth",
         "deepseek-flash",  # cash model must be filtered out even if listed
-        "gemini-4-argon-medium-oauth",
+        "gemini-4-neon-medium-oauth",
         "gpt-6.2-sol-oauth",
     ]
     monkeypatch.setattr(dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool))
@@ -289,7 +289,7 @@ def test_resolve_unattended_fallback_chain_strictly_uses_admin_whitelist_order(
     fake_mc = _make_fake_model_config(
         {
             "gemini-4-hydrogen-high-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-hydrogen-high"},
-            "gemini-4-argon-medium-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-argon-medium"},
+            "gemini-4-neon-medium-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-neon-medium"},
             "gpt-6.2-sol-oauth": {"provider": "codex-oauth", "model_id": "gpt-6.2-sol"},
             "grok-4.7-oauth": {"provider": "xai-oauth", "model_id": "grok-4.7"},
             "deepseek-flash": {"provider": "deepseek", "model_id": "deepseek-chat"},
@@ -305,7 +305,7 @@ def test_resolve_unattended_fallback_chain_strictly_uses_admin_whitelist_order(
     )
 
     chain = uf.resolve_unattended_fallback_chain(primary_model="gemini-4-hydrogen-high-oauth")
-    assert chain == ["gemini-4-argon-medium-oauth", "gpt-6.2-sol-oauth"]
+    assert chain == ["gemini-4-neon-medium-oauth", "gpt-6.2-sol-oauth"]
     assert "grok-4.7-oauth" not in chain
     assert "deepseek-flash" not in chain
 
@@ -329,14 +329,14 @@ async def test_pre_dispatch_wakeup_real_chain_selects_second_pool_model_and_writ
 
     pool = [
         "gemini-4-hydrogen-high-oauth",
-        "gemini-4-argon-medium-oauth",
+        "gemini-4-neon-medium-oauth",
         "gpt-6.2-sol-oauth",
     ]
     monkeypatch.setattr(dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool))
 
     catalog_entries = {
         "gemini-4-hydrogen-high-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-hydrogen-high"},
-        "gemini-4-argon-medium-oauth": {"provider": "codex-oauth", "model_id": "gemini-4-argon-medium"},
+        "gemini-4-neon-medium-oauth": {"provider": "codex-oauth", "model_id": "gemini-4-neon-medium"},
         "gpt-6.2-sol-oauth": {"provider": "codex-oauth", "model_id": "gpt-6.2-sol"},
     }
     fake_mc = _make_fake_model_config(catalog_entries)
@@ -429,12 +429,12 @@ async def test_pre_dispatch_wakeup_real_chain_selects_second_pool_model_and_writ
     )
 
     # 1) Selected 2nd pool model & verified policy_refuses
-    assert cfg.llm.name == "gemini-4-argon-medium-oauth"
+    assert cfg.llm.name == "gemini-4-neon-medium-oauth"
     assert policy_mock.await_count >= 1
     assert len(fallback_records) == 1
     assert fallback_records[0]["original_model"] == "gemini-4-hydrogen-high-oauth"
-    assert fallback_records[0]["fallback_model"] == "gemini-4-argon-medium-oauth"
-    assert fallback_records[0]["selected_route"]["model_key"] == "gemini-4-argon-medium-oauth"
+    assert fallback_records[0]["fallback_model"] == "gemini-4-neon-medium-oauth"
+    assert fallback_records[0]["selected_route"]["model_key"] == "gemini-4-neon-medium-oauth"
     assert fallback_records[0]["selected_route"]["billing"] == "subscription"
 
     # 2) Drive real lifecycle.start_run to verify selected model route is written into run snapshot
@@ -535,13 +535,13 @@ async def test_pre_dispatch_wakeup_real_chain_selects_second_pool_model_and_writ
         query=None,
     )
 
-    assert captured_start_metadata["llm_model"] == "gemini-4-argon-medium-oauth"
+    assert captured_start_metadata["llm_model"] == "gemini-4-neon-medium-oauth"
     snap = captured_start_metadata["effective_catalog_snapshot"]
     assert snap["schema"] == TURN_SNAPSHOT_SCHEMA
-    assert "gemini-4-argon-medium-oauth" in snap["models"]
-    assert snap["models"]["gemini-4-argon-medium-oauth"]["billing"] == "subscription"
+    assert "gemini-4-neon-medium-oauth" in snap["models"]
+    assert snap["models"]["gemini-4-neon-medium-oauth"]["billing"] == "subscription"
     assert captured_start_metadata["subscription_fallback"]["selected_route"]["model_key"] == (
-        "gemini-4-argon-medium-oauth"
+        "gemini-4-neon-medium-oauth"
     )
 
 
@@ -554,14 +554,14 @@ async def test_pre_dispatch_policy_refuses_second_model_and_picks_third(
     user_id = "user-policy-skip"
     pool = [
         "gemini-4-hydrogen-high-oauth",
-        "gemini-4-argon-medium-oauth",
+        "gemini-4-neon-medium-oauth",
         "gpt-6.2-sol-oauth",
     ]
     monkeypatch.setattr(dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool))
 
     catalog_entries = {
         "gemini-4-hydrogen-high-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-hydrogen-high"},
-        "gemini-4-argon-medium-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-argon-medium"},
+        "gemini-4-neon-medium-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-neon-medium"},
         "gpt-6.2-sol-oauth": {"provider": "codex-oauth", "model_id": "gpt-6.2-sol"},
     }
     fake_mc = _make_fake_model_config(catalog_entries)
@@ -621,7 +621,7 @@ async def test_pre_dispatch_policy_refuses_second_model_and_picks_third(
 
     monkeypatch.setattr(uf, "inspect_subscription_availability", create_autospec(uf.inspect_subscription_availability, instance=False, side_effect=_avail))
 
-    # Org policy denies gemini-4-argon-medium-oauth and allows gpt-6.2-sol-oauth
+    # Org policy denies gemini-4-neon-medium-oauth and allows gpt-6.2-sol-oauth
     restrictive_policy: Policy = merge_policy(
         PolicyLayer(),
         PolicyLayer(
@@ -685,12 +685,12 @@ async def test_pre_dispatch_all_cooled_down_plain_429_refresh_unavailable_and_sw
     """Covers: all cooled down -> fails as before; plain 429 -> no switch;
     OAuthRefreshUnavailable -> stays retryable; switch OFF -> unchanged."""
     user_id = "user-edge-cases"
-    pool = ["gemini-4-hydrogen-high-oauth", "gemini-4-argon-medium-oauth"]
+    pool = ["gemini-4-hydrogen-high-oauth", "gemini-4-neon-medium-oauth"]
     monkeypatch.setattr(dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool))
 
     catalog_entries = {
         "gemini-4-hydrogen-high-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-hydrogen-high"},
-        "gemini-4-argon-medium-oauth": {"provider": "codex-oauth", "model_id": "gemini-4-argon-medium"},
+        "gemini-4-neon-medium-oauth": {"provider": "codex-oauth", "model_id": "gemini-4-neon-medium"},
     }
     fake_mc = _make_fake_model_config(catalog_entries)
     from src.llms.llm import LLM as LLMFactory
@@ -910,7 +910,7 @@ async def test_internal_llm_complete_switch_off_and_on_whitelist_structured_only
 ) -> None:
     pool = [
         "gemini-4-hydrogen-high-oauth",
-        "gemini-4-argon-medium-oauth",
+        "gemini-4-neon-medium-oauth",
         "gpt-6.2-sol-oauth",
     ]
     monkeypatch.setattr(dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool))
@@ -918,7 +918,7 @@ async def test_internal_llm_complete_switch_off_and_on_whitelist_structured_only
 
     catalog_entries = {
         "gemini-4-hydrogen-high-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-hydrogen-high"},
-        "gemini-4-argon-medium-oauth": {"provider": "codex-oauth", "model_id": "gemini-4-argon-medium"},
+        "gemini-4-neon-medium-oauth": {"provider": "codex-oauth", "model_id": "gemini-4-neon-medium"},
         "gpt-6.2-sol-oauth": {"provider": "codex-oauth", "model_id": "gpt-6.2-sol"},
     }
     fake_mc = _make_fake_model_config(catalog_entries)
@@ -1104,16 +1104,16 @@ async def test_internal_llm_complete_switch_off_and_on_whitelist_structured_only
     )
     resp_on = await internal_llm_router.internal_llm_complete(req)
     assert resp_on.ok is True
-    assert resp_on.model == "gemini-4-argon-medium-oauth"
+    assert resp_on.model == "gemini-4-neon-medium-oauth"
     assert [c["model"] for c in on_calls] == [
         "gemini-4-hydrogen-high-oauth",
-        "gemini-4-argon-medium-oauth",
+        "gemini-4-neon-medium-oauth",
     ]
     assert all(c["ignore_custom_models"] is True for c in on_calls)
     assert len(journal_rows) == 1
     only_row = next(iter(journal_rows.values()))
     assert only_row["state"] == "done"
-    assert only_row["model_key"] == "gemini-4-argon-medium-oauth"
+    assert only_row["model_key"] == "gemini-4-neon-medium-oauth"
 
 
 # ---------------------------------------------------------------------------
@@ -1127,14 +1127,14 @@ async def test_assist_json_explicit_and_default_fallbacks_enforced_when_on_and_u
 ) -> None:
     pool = [
         "gemini-4-hydrogen-high-oauth",
-        "gemini-4-argon-medium-oauth",
+        "gemini-4-neon-medium-oauth",
         "gpt-6.2-sol-oauth",
     ]
     monkeypatch.setattr(dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool))
 
     catalog_entries = {
         "gemini-4-hydrogen-high-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-hydrogen-high"},
-        "gemini-4-argon-medium-oauth": {"provider": "codex-oauth", "model_id": "gemini-4-argon-medium"},
+        "gemini-4-neon-medium-oauth": {"provider": "codex-oauth", "model_id": "gemini-4-neon-medium"},
         "gpt-6.2-sol-oauth": {"provider": "codex-oauth", "model_id": "gpt-6.2-sol"},
         "grok-4.7-oauth": {"provider": "xai-oauth", "model_id": "grok-4.7"},
         "deepseek-flash": {"provider": "deepseek", "model_id": "deepseek-chat"},
@@ -1209,7 +1209,7 @@ async def test_assist_json_explicit_and_default_fallbacks_enforced_when_on_and_u
         schema=schema,
         user_id="u-1",
         model="gemini-4-hydrogen-high-oauth",
-        fallback_models=["deepseek-flash", "grok-4.7-oauth", "gemini-4-argon-medium-oauth"],
+        fallback_models=["deepseek-flash", "grok-4.7-oauth", "gemini-4-neon-medium-oauth"],
     )
     assert res_plain.ok is False
     assert [c["request_model"] for c in calls_plain] == ["gemini-4-hydrogen-high-oauth"]
@@ -1218,7 +1218,7 @@ async def test_assist_json_explicit_and_default_fallbacks_enforced_when_on_and_u
     #    skips deepseek-flash (cash), skips grok-4.7-oauth (not in whitelist), skips disconnected argon,
     #    switches ONLY to whitelisted available gpt-6.2-sol-oauth with ignore_custom_models=True
     async def _avail_skip_argon(uid: str, mk: str, **_kw: Any) -> uf.SubscriptionAvailability:
-        if mk == "gemini-4-argon-medium-oauth":
+        if mk == "gemini-4-neon-medium-oauth":
             return uf.SubscriptionAvailability(
                 available=False, kind="auth_unavailable", refusal_code="oauth_required", model_name=mk
             )
@@ -1266,7 +1266,7 @@ async def test_assist_json_explicit_and_default_fallbacks_enforced_when_on_and_u
         fallback_models=[
             "deepseek-flash",
             "grok-4.7-oauth",
-            "gemini-4-argon-medium-oauth",
+            "gemini-4-neon-medium-oauth",
             "gpt-6.2-sol-oauth",
         ],
     )
@@ -2437,7 +2437,7 @@ async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_of
     pool = [
         "gemini-4-hydrogen-high-oauth",
         "gpt-6.2-sol-oauth",
-        "gemini-4-argon-medium-oauth",
+        "gemini-4-neon-medium-oauth",
     ]
     monkeypatch.setattr(
         dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool)
@@ -2451,9 +2451,9 @@ async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_of
             "model_id": "gemini-4-hydrogen-high",
         },
         "gpt-6.2-sol-oauth": {"provider": "codex-oauth", "model_id": "gpt-6.2-sol"},
-        "gemini-4-argon-medium-oauth": {
+        "gemini-4-neon-medium-oauth": {
             "provider": "antigravity-oauth",
-            "model_id": "gemini-4-argon-medium",
+            "model_id": "gemini-4-neon-medium",
         },
     }
     fake_mc = _make_fake_model_config(catalog_entries)

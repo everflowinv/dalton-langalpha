@@ -300,7 +300,7 @@ async def fetch_antigravity_models(
     """POST `{base}/v1internal:fetchAvailableModels` (empty body) on the Cloud Code endpoint.
 
     The response's `models` is a dict keyed by the full model id (effort tier
-    included, e.g. `gemini-4-argon-high`); every id comes back, but internal
+    included, e.g. `gemini-4-neon-high`); every id comes back, but internal
     entries (`tab_*`, `chat_*`, `*-tiered`) carry no `displayName` and are
     marked `internal` — they match for deprecation checks yet are never
     offered as additions.
@@ -537,7 +537,7 @@ def _entry_matches_upstream(entry: dict[str, Any], upstream_id: str) -> bool:
 
 def suggest_native_model_key(provider: str, upstream_id: str) -> str:
     # Every fetchable native provider names its keys `<upstream id>-oauth`
-    # (claude-opus-5-5-oauth, grok-4.7-oauth, gemini-4-argon-low-oauth).
+    # (claude-opus-5-5-oauth, grok-4.7-oauth, gemini-4-neon-low-oauth).
     return f"{upstream_id}-oauth"
 
 

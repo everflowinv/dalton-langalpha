@@ -29,7 +29,7 @@ def test_the_official_lines_stay_on_and_the_relays_off() -> None:
     # Spot-check the lines the decision names.
     for name in (
         "claude-opus-5-5-oauth",
-        "gemini-4-argon-high-oauth",
+        "gemini-4-neon-high-oauth",
         "muse-wonder-1.0-oauth",
         "grok-4.7-oauth",
         "glm-5.3-plan",
@@ -88,7 +88,7 @@ def test_handoff_on_switch_across_official_and_dalton_routes() -> None:
     claude_oauth = create_llm("claude-opus-5-5-oauth", api_key="dummy")
     official_openai = create_llm("gpt-6.2-sol", api_key="dummy")
     codex_oauth = create_llm("gpt-6.2-sol-oauth", api_key="dummy")
-    antigravity = create_llm("gemini-4-argon-high-oauth", api_key="dummy")
+    antigravity = create_llm("gemini-4-neon-high-oauth", api_key="dummy")
     muse_oauth = create_llm("muse-wonder-1.0-oauth", api_key="dummy")
     xai = create_llm("grok-4.7-oauth", api_key="dummy")
 

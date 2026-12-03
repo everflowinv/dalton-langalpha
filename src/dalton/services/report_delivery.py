@@ -172,6 +172,10 @@ _DIRECT_AUTOMATION_REPORT_RE = re.compile(
     r"(?<![a-z0-9_])automation_report(?![a-z0-9_])",
     re.IGNORECASE,
 )
+_NO_AUTOMATION_REPORT_RE = re.compile(
+    r"(?:不要?|禁止|勿)调用\s*`?automation_report`?(?![a-z0-9_])",
+    re.IGNORECASE,
+)
 # `md_to_report_cards.py` lives inside `dalton-bullbear-tracker/scripts/` so it
 # stays co-located with the shared `render_card.py` under `FUND_AUTOMATIONS`.
 # Automations (such as `market-alert-ta-screen`) that only invoke this shared
@@ -385,6 +389,10 @@ def build_missing_report_profile_warning(
 ) -> str | None:
     """Return creation/update warning when a report automation lacks a valid ``report_profile``."""
     if not instruction_uses_report_skill(instruction):
+        return None
+    text = str(instruction or "")
+    stripped, negated_count = _NO_AUTOMATION_REPORT_RE.subn(" ", text)
+    if negated_count > 0 and not _DIRECT_AUTOMATION_REPORT_RE.search(stripped):
         return None
     if automation_has_validated_report_profile({"metadata": metadata}):
         return None

@@ -145,10 +145,10 @@ class SeedOpenClawDataTests(unittest.TestCase):
             catalog = json.loads(synced_json.read_text(encoding="utf-8"))
             self.assertIsInstance(catalog, list)
             series_ids = {entry["series_id"] for entry in catalog}
-            self.assertEqual(len(catalog), 7)
+            self.assertEqual(len(catalog), 5)
             self.assertIn("antigravity-oauth:gemini-4-neon", series_ids)
             self.assertIn("antigravity-oauth:claude-opus-5-5", series_ids)
-            self.assertIn("antigravity-oauth:gpt-oss-120b", series_ids)
+            self.assertIn("antigravity-oauth:gemini-4-carbon", series_ids)
 
     def test_offline_catalog_drops_top_level_retired_entries_like_backend(self):
         import json
@@ -168,13 +168,15 @@ class SeedOpenClawDataTests(unittest.TestCase):
             base_overlay = json.loads((repo_root / "src/dalton/llm/native_overlay.json").read_text(encoding="utf-8"))
             ov1 = root / "native_overlay.json"
             ov1.write_text(json.dumps(base_overlay), encoding="utf-8")
-            # Retire the sole variant of gpt-oss-120b and one variant (xhigh) of gemini-4-neon
+            # Retire all variants of gemini-4-carbon and one variant (xhigh) of gemini-4-neon
             ov2 = root / "native_sync_overlay.json"
             ov2.write_text(
                 json.dumps({
                     "models": {},
                     "retired": [
-                        {"key": "gpt-oss-120b-medium-oauth", "reason": "pm-retired"},
+                        {"key": "gemini-4-carbon-low-oauth", "reason": "pm-retired"},
+                        {"key": "gemini-4-carbon-medium-oauth", "reason": "pm-retired"},
+                        {"key": "gemini-4-carbon-high-oauth", "reason": "pm-retired"},
                         {"key": "gemini-4-neon-xhigh-oauth", "reason": "pm-retired"},
                     ],
                 }),
@@ -186,7 +188,7 @@ class SeedOpenClawDataTests(unittest.TestCase):
                 dalton_yaml_path=repo_root / "src/dalton/dalton.yaml",
             )
             by_id = {entry["series_id"]: entry for entry in offline_catalog}
-            self.assertNotIn("antigravity-oauth:gpt-oss-120b", by_id)
+            self.assertNotIn("antigravity-oauth:gemini-4-carbon", by_id)
             self.assertIn("antigravity-oauth:gemini-4-neon", by_id)
             self.assertNotIn("xhigh", by_id["antigravity-oauth:gemini-4-neon"]["efforts"])
             self.assertEqual(by_id["antigravity-oauth:gemini-4-neon"]["efforts"], ["low", "medium", "high"])

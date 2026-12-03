@@ -397,7 +397,7 @@ def test_internal_llm_complete_auth_whitelist_forward_and_failure(
     )
 
     # Disallowed model -> 400
-    bad_model_body = {**valid_body, "model": "gemini-4-argon"}
+    bad_model_body = {**valid_body, "model": "gemini-4-neon"}
     resp_400 = client.post(
         "/api/v1/dalton/internal/llm/complete",
         json=bad_model_body,
@@ -408,7 +408,7 @@ def test_internal_llm_complete_auth_whitelist_forward_and_failure(
     assert get_allowed_host_oauth_models() == frozenset(
         {
             "gemini-4-hydrogen-high-oauth",
-            "gemini-4-argon-medium-oauth",
+            "gemini-4-neon-medium-oauth",
             "gpt-6.2-sol-oauth",
         }
     )

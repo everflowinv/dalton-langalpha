@@ -55,7 +55,7 @@ def _history(extra, *, family: str | None = "gemini"):
 
 
 def test_signatures_are_captured_per_call():
-    client = ChatAntigravity(model="gemini-4-argon-high", api_key="fake")
+    client = ChatAntigravity(model="gemini-4-neon-high", api_key="fake")
     chunks = client._chunks_from_frame(
         _frame(
             [
@@ -107,7 +107,7 @@ def test_claude_keeps_the_previous_replay():
 
 
 def test_concurrent_streams_on_one_client_keep_their_own_signatures():
-    client = ChatAntigravity(model="gemini-4-argon-high", api_key="fake")
+    client = ChatAntigravity(model="gemini-4-neon-high", api_key="fake")
     turn_a = [
         _frame([{"functionCall": {"name": "a", "args": {}, "id": "ca"}, "thoughtSignature": "sig-a"}], finish=False),
         _frame([{"text": "done-a"}]),
@@ -204,7 +204,7 @@ def test_a_non_gemini_target_never_takes_the_first_call_rule():
 
 
 def test_an_integer_call_id_is_captured_by_its_string_id():
-    client = ChatAntigravity(model="gemini-4-argon-high", api_key="fake")
+    client = ChatAntigravity(model="gemini-4-neon-high", api_key="fake")
     chunks = client._chunks_from_frame(
         _frame([{"functionCall": {"name": "a", "args": {}, "id": 12345}, "thoughtSignature": "sig-int"}])
     )

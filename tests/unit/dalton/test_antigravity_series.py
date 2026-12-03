@@ -23,6 +23,7 @@ from src.dalton.llm.antigravity_series import (
     FALLBACK_SERIES_DEFAULT_EFFORT,
     REASONING_LEVELS,
     build_antigravity_series_catalog,
+    build_antigravity_usage_series_catalog,
     format_series_display_name,
     parse_antigravity_series,
     quota_cooldown_target,
@@ -41,7 +42,7 @@ class TestParseAntigravitySeries:
         assert parse_antigravity_series("gemini-4-neon-high-oauth") == ("gemini-4-neon", "high")
         assert parse_antigravity_series("gemini-4-neon-xhigh-oauth") == ("gemini-4-neon", "xhigh")
         assert parse_antigravity_series("claude-opus-5-5-medium-oauth") == ("claude-opus-5-5", "medium")
-        assert parse_antigravity_series("gpt-oss-120b-medium-oauth") == ("gpt-oss-120b", "medium")
+        assert parse_antigravity_series("gemini-4-carbon-medium-oauth") == ("gemini-4-carbon", "medium")
 
     def test_parses_unsuffixed_oauth_key_as_none_effort(self):
         assert parse_antigravity_series("gemini-2.5-pro-oauth") == ("gemini-2.5-pro", None)
@@ -60,14 +61,12 @@ class TestResolveSeriesDefaultEffort:
         assert ANTIGRAVITY_SERIES_DEFAULT_EFFORTS == {
             "gemini-4-neon": "high",
             "gemini-4-hydrogen": "high",
-            "gemini-4-argon": "high",
             "gemini-4-carbon": "medium",
         }
         assert FALLBACK_SERIES_DEFAULT_EFFORT == "medium"
 
         assert resolve_series_default_effort("gemini-4-neon", ["low", "medium", "high", "xhigh"]) == "high"
         assert resolve_series_default_effort("gemini-4-hydrogen", ["low", "medium", "high", "xhigh"]) == "high"
-        assert resolve_series_default_effort("gemini-4-argon", ["low", "medium", "high"]) == "high"
         assert resolve_series_default_effort("gemini-4-carbon", ["low", "medium", "high"]) == "medium"
         assert resolve_series_default_effort("claude-opus-5-5", ["low", "medium", "high"]) == "medium"
 
@@ -96,19 +95,17 @@ class TestResolveSeriesDefaultEffort:
 
 
 class TestBuildAntigravitySeriesCatalog:
-    def test_builds_seven_visible_series_from_live_catalog(self):
+    def test_builds_five_visible_series_from_live_catalog(self):
         mc = LLM.get_model_config()
         catalog = build_antigravity_series_catalog(mc)
         by_id = {row["series_id"]: row for row in catalog}
 
         assert list(by_id.keys()) == [
-            "antigravity-oauth:gemini-4-argon",
             "antigravity-oauth:gemini-4-carbon",
             "antigravity-oauth:gemini-4-hydrogen",
             "antigravity-oauth:gemini-4-neon",
             "antigravity-oauth:claude-opus-5-5",
             "antigravity-oauth:claude-sonnet-5-5",
-            "antigravity-oauth:gpt-oss-120b",
         ]
         # Hidden gemini-2.5-pro-oauth must be excluded
         assert "antigravity-oauth:gemini-2.5-pro" not in by_id
@@ -130,12 +127,16 @@ class TestBuildAntigravitySeriesCatalog:
             },
         }
         assert by_id["antigravity-oauth:gemini-4-hydrogen"]["default_model"] == "gemini-4-hydrogen-high-oauth"
-        assert by_id["antigravity-oauth:gemini-4-argon"]["default_model"] == "gemini-4-argon-high-oauth"
         assert by_id["antigravity-oauth:gemini-4-carbon"]["default_model"] == "gemini-4-carbon-medium-oauth"
         assert by_id["antigravity-oauth:claude-opus-5-5"]["display_name"] == "Claude Opus 5.5"
         assert by_id["antigravity-oauth:claude-opus-5-5"]["default_model"] == "claude-opus-5-5-medium-oauth"
-        assert by_id["antigravity-oauth:gpt-oss-120b"]["display_name"] == "GPT-OSS 120B"
-        assert by_id["antigravity-oauth:gpt-oss-120b"]["efforts"] == ["medium"]
+
+        # Usage-only series catalog preserves retired argon / gpt-oss-120b without exposing them in selectable catalog
+        usage_by_id = {row["series_id"]: row for row in build_antigravity_usage_series_catalog(mc)}
+        assert "antigravity-oauth:gemini-4-argon" not in by_id
+        assert "antigravity-oauth:gpt-oss-120b" not in by_id
+        assert usage_by_id["antigravity-oauth:gemini-4-argon"]["display_name"] == "Gemini 4 Argon"
+        assert usage_by_id["antigravity-oauth:gpt-oss-120b"]["display_name"] == "GPT-OSS 120B"
 
     def test_excludes_hidden_and_retired_and_absorbs_dynamic_variants(self):
         synthetic = {
@@ -217,7 +218,7 @@ async def test_models_endpoint_exposes_antigravity_series_and_keeps_legacy_keys(
     assert resp.status_code == 200
     body = resp.json()
     assert "antigravity_series" in body
-    assert len(body["antigravity_series"]) == 7
+    assert len(body["antigravity_series"]) == 5
 
     neon = next(s for s in body["antigravity_series"] if s["series_id"] == "antigravity-oauth:gemini-4-neon")
     assert neon["default_effort"] == "high"
@@ -242,7 +243,6 @@ class TestQuotaCooldownTarget:
             "gemini-4-neon-high-oauth",
             "gemini-4-neon-xhigh-oauth",
             "gemini-4-hydrogen-high-oauth",
-            "gemini-4-argon-low-oauth",
             "gemini-4-carbon-medium-oauth",
             "gemini-2.5-pro-oauth",
         ):
@@ -260,9 +260,15 @@ class TestQuotaCooldownTarget:
                 "vendor",
                 "anthropic",
             )
-        # Built-in Antigravity GPT-OSS maps to the `openai` vendor pool
+        # Antigravity GPT-prefixed models map to the `openai` vendor pool
+        synthetic_openai = {
+            "gpt-demo-medium-oauth": {
+                "provider": "antigravity-oauth",
+                "model_id": "gpt-demo-medium",
+            }
+        }
         assert quota_cooldown_target(
-            "antigravity-oauth", "gpt-oss-120b-medium-oauth", model_config=mc
+            "antigravity-oauth", "gpt-demo-medium-oauth", model_config=synthetic_openai
         ) == ("vendor", "openai")
 
     def test_unknown_prefix_custom_same_name_and_other_providers_stay_model_scoped(self):
@@ -323,10 +329,16 @@ class TestResolveAntigravityEffortModel:
         assert resolve_antigravity_effort_model(
             "gemini-4-carbon-medium-oauth", "xhigh", model_config=mc
         ) == ("gemini-4-carbon-high-oauth", "high")
-        # low steps up to lowest available (medium) on gpt-oss-120b
+        # low steps up to lowest available (medium) on a medium-only series
+        synthetic_single = {
+            "gemini-4-single-medium-oauth": {
+                "provider": "antigravity-oauth",
+                "visible": True,
+            }
+        }
         assert resolve_antigravity_effort_model(
-            "gpt-oss-120b-medium-oauth", "low", model_config=mc
-        ) == ("gpt-oss-120b-medium-oauth", "medium")
+            "gemini-4-single-medium-oauth", "low", model_config=synthetic_single
+        ) == ("gemini-4-single-medium-oauth", "medium")
 
     def test_returns_none_for_unsuffixed_or_non_antigravity_models(self):
         mc = LLM.get_model_config()

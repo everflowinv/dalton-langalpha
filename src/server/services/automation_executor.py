@@ -1435,7 +1435,7 @@ class AutomationExecutor:
             else:
                 decision = await dalton_preflight.decide(firing.automation, execution_id)
                 if decision is not None and decision.skip:
-                    await settle(
+                    settled = await settle(
                         firing.automation,
                         execution_id,
                         Outcome.PRECHECK_SKIPPED,
@@ -1443,6 +1443,12 @@ class AutomationExecutor:
                         skip_reason="precheck",
                         excerpt=decision.summary[:300],
                     )
+                    # DALTON-HOOK(precheck-hidden): a precheck skip clears the stale failure it hides
+                    if settled and dalton_preflight.is_normal_precheck_skip(decision):
+                        await dalton_preflight.dismiss_stale_failed_execution(
+                            str(firing.automation["automation_id"]),
+                            excluding_execution_id=execution_id,
+                        )
                     _exec_span.set_attribute("status", "precheck_skipped")
                     return
                 firing.wake_context = decision.context if decision else None

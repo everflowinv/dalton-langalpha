@@ -20,7 +20,7 @@ exits 0 only when all four probes pass.
 Usage (inside the prod backend container)::
 
     uv run python scripts/dalton/ops/prod/probe_antigravity_multimodal.py \\
-        --model gemini-4-argon-medium-oauth
+        --model gemini-4-neon-medium-oauth
 
     uv run python scripts/dalton/ops/prod/probe_antigravity_multimodal.py \\
         --model claude-sonnet-5-5-medium-oauth
@@ -240,7 +240,7 @@ async def _build_readonly_client(model_name: str, user_id: str) -> Any:
     if provider != _ANTIGRAVITY_PROVIDER:
         raise RuntimeError(
             f"Model {model_name!r} uses provider={provider!r}, not {_ANTIGRAVITY_PROVIDER!r}. "
-            "Pass an Antigravity catalog model (e.g. gemini-4-argon-medium-oauth or "
+            "Pass an Antigravity catalog model (e.g. gemini-4-neon-medium-oauth or "
             "claude-sonnet-5-5-medium-oauth)."
         )
 
@@ -416,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help=(
             "Antigravity OAuth catalog model key "
-            "(e.g. gemini-4-argon-medium-oauth or claude-sonnet-5-5-medium-oauth)."
+            "(e.g. gemini-4-neon-medium-oauth or claude-sonnet-5-5-medium-oauth)."
         ),
     )
     parser.add_argument(
