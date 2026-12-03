@@ -24,8 +24,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - **美股**：优先调用 `dalton_sec`（`list_filings`、`get_company_facts`、`search_filing_text`、`read_filing_item`）读取最新 10-K / 20-F 与最近 4 个季度 10-Q / 6-K / 8-K。
 <!-- DALTON_CAP:cn_hk -->   - **港股与 A 股（`dalton_cnhk`）**：
      1. 先按单一意图分别调用 `dalton_cnhk.ask(query=..., limit=50)`（港股传 5 位零填充纯数字如 `"00700"` 或中文简称，A 股传 6 位纯数字如 `"600519"` 或中文简称）提取利润表（`query=f"{code_or_name} 港股利润表"` / `f"{code_or_name} 利润表"`）、资产负债表（`query=f"{code_or_name} 港股资产负债表"` / `f"{code_or_name} 资产负债表"`）、现金流量表（`query=f"{code_or_name} 港股现金流"` / `f"{code_or_name} 现金流"`）、主营业务构成（`query=f"{code_or_name} 主营构成"`）、十大股东（`query=f"{code_or_name} 十大股东"`）、分红（`query=f"{code_or_name} 分红"`）、回购（`query=f"{code_or_name} 回购"`）与 AH 溢价（`query="AH溢价"`）初值。
-     2. **平台财务表属二手数据、仅作初值线索**：第 2–5 节的核心财务数字必须调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=TODAY, limit=20)`（`end` 不得晚于当天 `TODAY`）查阅巨潮资讯（cninfo）近 3 年年报与近 4 期定期报告/业绩公告 PDF（`pdf_link`）原文核实；查不到，或者需要仅英文版的公告时，再用 `web_search` 查 `site:hkexnews.hk`。<!-- DALTON_CAP_ELSE -->   - **港股与 A 股**：
-     1. 通过 `web_search` 与公开披露平台（港交所披露易 `site:hkexnews.hk`、巨潮资讯 cninfo 及公司 IR 官网）查阅近 3 年年报与近 4 期定期报告/业绩公告原文，提取利润表、资产负债表、现金流量表、主营业务构成、主要股东及分红回购数据。
+     2. **平台财务表属二手数据、仅作初值线索**：第 2–5 节的核心财务数字必须调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=TODAY, limit=20)`（`end` 不得晚于当天 `TODAY`）查阅巨潮资讯（cninfo）近 3 年年报与近 4 期定期报告/业绩公告 PDF（`pdf_link`）原文核实；查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`。<!-- DALTON_CAP_ELSE -->   - **港股与 A 股**：
+     1. 通过 `WebSearch` 与公开披露平台（港交所披露易 `site:hkexnews.hk`、巨潮资讯 cninfo 及公司 IR 官网）查阅近 3 年年报与近 4 期定期报告/业绩公告原文，提取利润表、资产负债表、现金流量表、主营业务构成、主要股东及分红回购数据。
      2. 公开行情与财务汇总表仅作初值参考，第 2–5 节的核心财务数字必须回法定定期报告与业绩公告原文核实。<!-- /DALTON_CAP -->
    - **行情、估值与复权/币种核对**：行情、市值、EV、估值倍数、一致预期优先调用 <!-- DALTON_CAP:estimates|cn_hk --><!-- DALTON_CAP:estimates -->`dalton_estimates.consensus`<!-- /DALTON_CAP --><!-- DALTON_CAP:estimates,cn_hk --> / <!-- /DALTON_CAP --><!-- DALTON_CAP:cn_hk -->`dalton_cnhk`<!-- /DALTON_CAP --> 或 `market_data`<!-- DALTON_CAP_ELSE -->`market_data` 与公开行情/一致预期数据源<!-- /DALTON_CAP -->；港股与 A 股必须核对前/后复权口径、分红派息、拆股合股以及交易币种（如 `HKD`）与报表币种（如 `CNY`）的汇率折算。
 <!-- DALTON_CAP_ELSE -->
@@ -33,8 +33,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - **美股**：优先调用 `dalton_sec`（`list_filings`、`get_company_facts`）<!-- DALTON_CAP:researchdata_bridge -->与 `researchdata.finance(route="sec")` <!-- DALTON_CAP_ELSE -->及 SEC EDGAR 原文<!-- /DALTON_CAP -->读取最新 10-K / 20-F 与最近 4 个季度 10-Q / 6-K / 8-K。
 <!-- DALTON_CAP:researchdata_bridge -->   - **港股与 A 股（`route="cn-hk"`）**：
      1. 先按单一意图分别调用 `researchdata.finance(route="cn-hk", operation="ask", query=..., limit=50)`（港股传 5 位零填充纯数字如 `"00700"` 或中文简称，A 股传 6 位纯数字如 `"600519"` 或中文简称）提取利润表（`query=f"{code_or_name} 港股利润表"` / `f"{code_or_name} 利润表"`）、资产负债表（`query=f"{code_or_name} 港股资产负债表"` / `f"{code_or_name} 资产负债表"`）、现金流量表（`query=f"{code_or_name} 港股现金流"` / `f"{code_or_name} 现金流"`）、主营业务构成（`query=f"{code_or_name} 主营构成"`）、十大股东（`query=f"{code_or_name} 十大股东"`）、分红（`query=f"{code_or_name} 分红"`）、回购（`query=f"{code_or_name} 回购"`）与 AH 溢价（`query="AH溢价"`）初值。
-     2. **平台财务表属二手数据、仅作初值线索**：第 2–5 节的核心财务数字必须调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=TODAY, limit=20)`（`end` 不得晚于当天 `TODAY`）查阅巨潮资讯（cninfo）近 3 年年报与近 4 期定期报告/业绩公告 PDF（`pdf_link`）原文核实；查不到，或者需要仅英文版的公告时，再用 `web_search` 查 `site:hkexnews.hk`。<!-- DALTON_CAP_ELSE -->   - **港股与 A 股**：
-     1. 通过 `web_search` 与公开披露平台（港交所披露易 `site:hkexnews.hk`、巨潮资讯 cninfo 及公司 IR 官网）查阅近 3 年年报与近 4 期定期报告/业绩公告原文，提取利润表、资产负债表、现金流量表、主营业务构成、主要股东及分红回购数据。
+     2. **平台财务表属二手数据、仅作初值线索**：第 2–5 节的核心财务数字必须调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=TODAY, limit=20)`（`end` 不得晚于当天 `TODAY`）查阅巨潮资讯（cninfo）近 3 年年报与近 4 期定期报告/业绩公告 PDF（`pdf_link`）原文核实；查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`。<!-- DALTON_CAP_ELSE -->   - **港股与 A 股**：
+     1. 通过 `WebSearch` 与公开披露平台（港交所披露易 `site:hkexnews.hk`、巨潮资讯 cninfo 及公司 IR 官网）查阅近 3 年年报与近 4 期定期报告/业绩公告原文，提取利润表、资产负债表、现金流量表、主营业务构成、主要股东及分红回购数据。
      2. 公开行情与财务汇总表仅作初值参考，第 2–5 节的核心财务数字必须回法定定期报告与业绩公告原文核实。<!-- /DALTON_CAP -->
    - **行情、估值与复权/币种核对**：行情、市值、EV、估值倍数、一致预期优先调用 <!-- DALTON_CAP:researchdata_bridge -->`researchdata`（`finance` 的 `route="estimates"` / `route="cn-hk"`）或 `market_data`<!-- DALTON_CAP_ELSE -->`market_data` 与公开行情/一致预期数据源<!-- /DALTON_CAP -->；港股与 A 股必须核对前/后复权口径、分红派息、拆股合股以及交易币种（如 `HKD`）与报表币种（如 `CNY`）的汇率折算。
 <!-- /DALTON_CAP -->2. **未上市 / 拟上市公司**：
@@ -80,4 +80,4 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 1. 若当前工作空间尚未初始化 `data/company.json`（渲染进 `agent.md` 托管摘要块，`company` 不单独渲染 `company.md`），可用本次核实的事实字段调用 `knowledge_update(doc="company", ...)` 补齐公司基础档案（不捏造 thesis）。
 2. 将完整稿件写入 `drafts/<YYYY-MM-DD>-background.md`。
-3. 如用户要求正式发布，调用 `check_draft` 通过后调用 `publish_report`。
+3. 如用户要求正式发布，先调用 `check_draft` 完成数字核验（未核实与冲突均为 0），再调用 `publish_report`。

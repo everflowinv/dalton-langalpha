@@ -44,8 +44,9 @@ def test_native_overlay_does_not_collide_with_upstream():
     native_models = native.get("models") or {}
     # DALTON-HOOK(llm-overlay): claude-fable-5-2{,-oauth} and gpt-6.2-{astra,sol}{,-oauth} graduated into
     # upstream; gemini-4-neon-{low,medium,high,xhigh}-oauth added; gemini-3.8-flash-{low,medium,high}-oauth,
-    # gemini-3-flash-oauth and grok-4.3-oauth removed; glm-5.4-plan and glm-5.4 added (35).
-    assert len(native_models) == 35
+    # gemini-3-flash-oauth, grok-4.3-oauth, gemini-4-argon-{low,medium,high}-oauth, and
+    # gpt-oss-120b-medium-oauth removed; glm-5.4-plan and glm-5.4 added (31).
+    assert len(native_models) == 31
     overlap = set(native_models) & set(upstream_models)
     # The Grok subscription keys are Dalton's pinned routes: upstream grew
     # same-named entries on its own grok-oauth (api.x.ai) line, and the
@@ -1592,36 +1593,36 @@ def test_gemini_4_carbon_client_request_and_upstream_notional_price(monkeypatch)
     listed = dict(mc.listed_models())
     catalog = mc.get_model_metadata()
 
-    argon = LLM("gemini-4-argon-high-oauth", api_key="fake-ag-token")
-    argon_client = argon.get_llm()
-    assert isinstance(argon_client, ChatAntigravity)
-    assert argon_client.model == "gemini-4-argon-high"
-    assert argon_client.max_output_tokens == 65536
-    assert argon_client.thinking_level == "high"
-    assert meta["gemini-4-argon-high-oauth"]["notional_ref"] == "gemini-4-argon"
-    assert "notional_pricing" not in meta["gemini-4-argon-high-oauth"]
-    argon_cash = find_model_pricing("gemini-4-argon", provider="gemini")
-    assert argon_cash is not None
-    argon_billed = calculate_cost_from_per_call_records(
+    neon = LLM("gemini-4-neon-high-oauth", api_key="fake-ag-token")
+    neon_client = neon.get_llm()
+    assert isinstance(neon_client, ChatAntigravity)
+    assert neon_client.model == "gemini-4-neon-high"
+    assert neon_client.max_output_tokens == 262144
+    assert neon_client.thinking_level == "high"
+    assert meta["gemini-4-neon-high-oauth"]["notional_pricing"]["input"] == 3.0
+    assert meta["gemini-4-neon-high-oauth"]["notional_pricing"]["output"] == 15.0
+    neon_cash = find_model_pricing("gemini-4-neon", provider="gemini")
+    assert neon_cash is not None
+    neon_billed = calculate_cost_from_per_call_records(
         [
             {
-                "model_name": "gemini-4-argon-high-oauth",
-                "pricing_model_id": argon_client.metadata["pricing_model_id"],
-                "pricing_provider": argon_client.metadata["pricing_provider"],
-                "billing_type": argon_client.metadata["billing_type"],
+                "model_name": "gemini-4-neon-high-oauth",
+                "pricing_model_id": neon_client.metadata["pricing_model_id"],
+                "pricing_provider": neon_client.metadata["pricing_provider"],
+                "billing_type": neon_client.metadata["billing_type"],
                 "usage": dict(_CARBON_USAGE),
             }
         ]
     )
-    assert argon_billed["total_cost"] == 0.0
-    assert argon_billed["platform_cost"] == 0.0
-    expected_argon = (
-        1_000_000 / 1_000_000 * float(argon_cash["input"])
-        + 1_000_000 / 1_000_000 * float(argon_cash["output"])
-        + 1_000_000 / 1_000_000 * float(argon_cash["cached_input"])
+    assert neon_billed["total_cost"] == 0.0
+    assert neon_billed["platform_cost"] == 0.0
+    expected_neon = (
+        1_000_000 / 1_000_000 * float(neon_cash["input"])
+        + 1_000_000 / 1_000_000 * float(neon_cash["output"])
+        + 1_000_000 / 1_000_000 * float(neon_cash["cached_input"])
     )
-    assert argon_billed["notional_cost"] == pytest.approx(expected_argon)
-    argon_payload = argon_client._build_payload([HumanMessage(content="ping")])
+    assert neon_billed["notional_cost"] == pytest.approx(expected_neon)
+    neon_payload = neon_client._build_payload([HumanMessage(content="ping")])
 
     for effort, display_name in _CARBON_BY_EFFORT.items():
         key = f"gemini-4-carbon-{effort}-oauth"
@@ -1687,10 +1688,10 @@ def test_gemini_4_carbon_client_request_and_upstream_notional_price(monkeypatch)
 
         payload = client._build_payload([HumanMessage(content="ping")])
         assert payload["model"] == model_id
-        assert set(payload) == set(argon_payload)
-        assert set(payload["request"]) == set(argon_payload["request"])
+        assert set(payload) == set(neon_payload)
+        assert set(payload["request"]) == set(neon_payload["request"])
         generation = payload["request"]["generationConfig"]
-        assert set(generation) == set(argon_payload["request"]["generationConfig"])
+        assert set(generation) == set(neon_payload["request"]["generationConfig"])
         assert generation["maxOutputTokens"] == 262144
         assert generation["thinkingConfig"] == {
             "includeThoughts": True,
@@ -1840,7 +1841,7 @@ def test_antigravity_xhigh_is_a_thinking_level_and_derives_from_the_model_id():
 
     assert _normalize_thinking_level("xhigh") == "XHIGH"
     assert _derive_thinking_level("gemini-4-hydrogen-xhigh") == "XHIGH"
-    assert _derive_thinking_level("gemini-4-argon-high") == "HIGH"
+    assert _derive_thinking_level("gemini-4-neon-high") == "HIGH"
     assert _normalize_thinking_level("max") is None
 
 
@@ -2042,12 +2043,8 @@ async def test_removed_models_absent_and_visible_subscriptions_have_notional_pri
         assert not key.startswith(removed_merged_prefixes), f"{key} in available models report"
         assert key not in ("gemini-3-flash-oauth", "grok-4.3-oauth"), f"{key} in available models report"
 
-    # Known gap: no upstream cash pricing card in providers.json and no inline
-    # notional_pricing / fallback card yet.
-    known_notional_gaps = {
-        # notional_ref points to gpt-oss-120b-groq, which has no entry in providers.json.
-        "gpt-oss-120b-medium-oauth",
-    }
+    # All listed subscription models must have a notional pricing card.
+    known_notional_gaps: set[str] = set()
 
     idx = build_notional_price_index()
     missing: set[str] = set()
@@ -2120,11 +2117,15 @@ def test_antigravity_gemini_ratings_inherited_in_overlay_and_catalog(monkeypatch
                 assert "plain_language" not in overlay_models[key], key
                 assert "plain_language" not in catalog[key], key
 
-    # Existing explicit Argon ratings remain preserved (and have no plain_language)
-    assert overlay_models["gemini-4-argon-low-oauth"]["intelligence"] == 5
-    assert overlay_models["gemini-4-argon-low-oauth"]["speed"] == 3
-    assert overlay_models["gemini-4-argon-high-oauth"]["speed"] == 2
-    assert "plain_language" not in overlay_models["gemini-4-argon-low-oauth"]
+    # Retired Antigravity models are absent from the static overlay
+    for retired in (
+        "gemini-4-argon-low-oauth",
+        "gemini-4-argon-medium-oauth",
+        "gemini-4-argon-high-oauth",
+        "gpt-oss-120b-medium-oauth",
+    ):
+        assert retired not in overlay_models
+        assert retired not in catalog
 
 
 def test_inherit_antigravity_gemini_ratings_leaves_non_antigravity_unchanged():
@@ -2139,7 +2140,7 @@ def test_inherit_antigravity_gemini_ratings_leaves_non_antigravity_unchanged():
             "speed": 4,
             "plain_language": 5,
         },
-        "gemini-4-argon": {"provider": "gemini", "model_id": "gemini-4-argon", "intelligence": 5, "speed": 3},
+        "gemini-4-hydrogen": {"provider": "gemini", "model_id": "gemini-4-hydrogen", "intelligence": 5, "speed": 3},
         "gemini-4-neon-high-oauth": {"provider": "antigravity-oauth", "model_id": "gemini-4-neon-high"},
         "gemini-4-neon-explicit-oauth": {
             "provider": "antigravity-oauth",
@@ -2147,9 +2148,9 @@ def test_inherit_antigravity_gemini_ratings_leaves_non_antigravity_unchanged():
             "intelligence": 5,
             "plain_language": 2,
         },
-        "gemini-4-argon-high-oauth": {
+        "gemini-4-hydrogen-high-oauth": {
             "provider": "antigravity-oauth",
-            "model_id": "gemini-4-argon-high",
+            "model_id": "gemini-4-hydrogen-high",
             "intelligence": 5,
             "speed": 2,
         },
@@ -2168,10 +2169,10 @@ def test_inherit_antigravity_gemini_ratings_leaves_non_antigravity_unchanged():
     assert catalog["gemini-4-neon-explicit-oauth"]["intelligence"] == 5
     assert catalog["gemini-4-neon-explicit-oauth"]["speed"] == 4
     assert catalog["gemini-4-neon-explicit-oauth"]["plain_language"] == 2
-    # Explicit speed=2 on argon-high is NOT overwritten by direct speed=3; no plain_language on argon
-    assert catalog["gemini-4-argon-high-oauth"]["intelligence"] == 5
-    assert catalog["gemini-4-argon-high-oauth"]["speed"] == 2
-    assert "plain_language" not in catalog["gemini-4-argon-high-oauth"]
+    # Explicit speed=2 on hydrogen-high is NOT overwritten by direct speed=3; no plain_language on hydrogen
+    assert catalog["gemini-4-hydrogen-high-oauth"]["intelligence"] == 5
+    assert catalog["gemini-4-hydrogen-high-oauth"]["speed"] == 2
+    assert "plain_language" not in catalog["gemini-4-hydrogen-high-oauth"]
     # Non-Antigravity entries remain untouched
     for key in ("gemini-4-neon-custom", "muse-ember-1.0-oauth", "gpt-6.2-astra-oauth"):
         assert "intelligence" not in catalog[key]
@@ -2256,7 +2257,7 @@ def test_five_onboarding_series_ratings_and_metadata_plain_language(monkeypatch)
         assert metadata[candidate]["plain_language"] == expected_ratings[candidate][2], candidate
 
     # Non-five-series models must not carry plain_language.
-    for other in ("gemini-4-hydrogen-low-oauth", "gemini-4-argon-low-oauth", "claude-sonnet-5-5-oauth", "grok-4.7-oauth"):
+    for other in ("gemini-4-hydrogen-low-oauth", "claude-sonnet-5-5-oauth", "grok-4.7-oauth"):
         entry = mc.get_model_config(other)
         assert entry is not None, other
         assert "plain_language" not in entry, other

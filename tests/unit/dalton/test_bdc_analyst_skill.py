@@ -39,6 +39,8 @@ def _load_script(module_name: str, filename: str):
 def _reset_env_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SEC_USER_AGENT", raising=False)
     monkeypatch.delenv("EDGAR_IDENTITY", raising=False)
+    monkeypatch.delenv("DALTON_SEC_USER_AGENT", raising=False)
+    monkeypatch.delenv("DALTON_DATA_TASK_SEC_USER_AGENT", raising=False)
 
 
 def _requests_get_sig(url: str, headers=None, timeout=None):
@@ -159,11 +161,26 @@ def test_sec_identity_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "everflowinv" not in ident.lower()
     assert bdc_analyzer.get_headers() == {"User-Agent": "DaltonResearch sec-contact@example.com"}
 
+    monkeypatch.setenv("DALTON_DATA_TASK_SEC_USER_AGENT", "DataTaskBot data@example.com")
+    ident, source = state_store.resolve_sec_identity()
+    assert source == "DALTON_DATA_TASK_SEC_USER_AGENT"
+    assert ident == "DataTaskBot data@example.com"
+
+    monkeypatch.setenv("DALTON_SEC_USER_AGENT", "DaltonSec sec@example.com")
+    ident, source = state_store.resolve_sec_identity()
+    assert source == "DALTON_SEC_USER_AGENT"
+    assert ident == "DaltonSec sec@example.com"
+
     monkeypatch.setenv("EDGAR_IDENTITY", "EdgarUser edgar@example.com")
     ident, source = state_store.resolve_sec_identity()
     assert source == "EDGAR_IDENTITY"
     assert ident == "EdgarUser edgar@example.com"
     assert bdc_analyzer.get_headers() == {"User-Agent": "EdgarUser edgar@example.com"}
+
+    monkeypatch.setenv("SEC_USER_AGENT", "${UNEXPANDED_SEC_UA}")
+    ident, source = state_store.resolve_sec_identity()
+    assert source == "EDGAR_IDENTITY"
+    assert ident == "EdgarUser edgar@example.com"
 
     monkeypatch.setenv("SEC_USER_AGENT", "DaltonBot research@example.com")
     ident, source = state_store.resolve_sec_identity()

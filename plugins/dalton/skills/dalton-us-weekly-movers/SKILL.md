@@ -18,7 +18,7 @@ description: "无人值守的美股周涨跌幅共性周报：按脚本榜单合
 ## 三层分工
 
 - 筛选层是脚本。池子、周涨跌幅、量比、财报周、行业聚类都由 `scan` 算出。模型不重算这些数字。
-- 核对层对每个入选主题调用一次 `web_search`。
+- 核对层对每个入选主题调用一次 `WebSearch`。
 - 判断层合并聚类、去掉 beta 和单票财报、定性催化、写周报。这层的价值是敢删。
 
 ## 固定参数
@@ -75,10 +75,10 @@ python3 .agents/skills/dalton-us-weekly-movers/scripts/us_weekly_movers_cli.py \
 
 ## 4. 核对催化
 
-每个入选主题调用一次 `web_search`。英文 query 带 2 到 3 个代码，加上 `stock rally this week` 或 `shares fall this week`。日期用 `start_date` 和 `end_date`，对应 `week_start` 和 `week_end`。`topic` 可以传 `news`，当前检索实现会忽略它，所以结果还要按发布日期再滤到本周。
+每个入选主题调用一次 `WebSearch`。英文 query 带 2 到 3 个代码，加上 `stock rally this week` 或 `shares fall this week`。日期用 `start_date` 和 `end_date`，对应 `week_start` 和 `week_end`。`topic` 可以传 `news`，当前检索实现会忽略它，所以结果还要按发布日期再滤到本周。
 
 ```python
-web_search(
+WebSearch(
     query="AAA BBB CCC stock rally this week",
     start_date=WEEK_START,
     end_date=WEEK_END,
@@ -153,7 +153,7 @@ python3 .agents/skills/dalton-us-weekly-movers/scripts/us_weekly_movers_cli.py \
 
 ## 6. 失败
 
-脚本失败、`priced_n` 低于 `universe_n` 的 95%，或本轮每一次 `web_search` 都超时：不要补数，不要写「本周无主题」，不要归档，不要追加主题。提交一行失败说明，`cards` 省略：
+脚本失败、`priced_n` 低于 `universe_n` 的 95%，或本轮每一次 `WebSearch` 都超时：不要补数，不要写「本周无主题」，不要归档，不要追加主题。提交一行失败说明，`cards` 省略：
 
 ```python
 automation_report(

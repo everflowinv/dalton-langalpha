@@ -9,7 +9,7 @@ Usage:
 
 Reads <workspace>/state/dalton-bdc-analyst/company_db.json (or read-only seed if
 --workspace-dir is omitted for read-only stats/listing), finds entries with empty
-fields, and outputs a batch for the agent to enrich via web_search. Writes always
+fields, and outputs a batch for the agent to enrich via WebSearch. Writes always
 target the workspace state directory.
 """
 from __future__ import annotations

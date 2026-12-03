@@ -644,7 +644,8 @@ ALLOWED_HOOKS=(
   "backend-drain"
   # Subagent actual model display: track last actually-executed model on subagent runs
   # (including pre-dispatch and mid-run fallback), pass through ledger/SSE/workflow frames,
-  # and show consistent catalog display name badges on subagent result surfaces.
+  # and layer minimal hooks onto upstream #923 (useRunModelLook, RunModelPart, SubagentStatusBar,
+  # delegatedWork/statusRows) plus DetailPanel and workflow child rows.
   "subagent-actual-model"
   # Lane 152: compile-only preflight line numbers and compact terminal workflow
   # run summaries.
@@ -653,6 +654,19 @@ ALLOWED_HOOKS=(
   # Lane 157: deterministic YAML nesting depth cap on the iterative event scan in
   # user_skills/validate.py so deep frontmatter fails uniformly across recursion limits.
   "frontmatter-depth"
+  # Lane 166: keep SSH/local .wsfiles-* staging temp files under root .wsfiles- exclusion
+  # prefix (_ssh_transport.py, local_runtime.py) and avoid extra BytesIO copy in Docker
+  # _upload_tar (docker.py).
+  "channel-attachment-streaming"
+  # Lane 168: Automations page UX step 2 — pinned cross-scope Needs attention
+  # (including delivery_failed and report/route warnings), delivery-failed dismiss,
+  # collapsible Paused subgroup with unified header/group counts, search + running
+  # filter, in-group Load more, company row status glyphs, and company-only view switcher.
+  "automations-ux"
+  # Lane 180: offload short event-loop-blocking sync I/O calls
+  # (httpx.AsyncClient SSL/CA init in fmp_client.py, and Path.read_bytes in
+  # assets.py, home_handback_transfer.py, transfer.py) via asyncio.to_thread.
+  "event-loop-offload"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

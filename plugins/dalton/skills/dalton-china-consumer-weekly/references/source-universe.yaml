@@ -82,7 +82,7 @@ channel_data:
 
 # ---------------------------------------------------------------- 第五层 实时检索与社区
 web_search:
-  provider: web_search
+  provider: WebSearch
   rules:
     - 一周窗口用 time_range="week"，或用 start_date / end_date（YYYY-MM-DD）
     - topic 可传 news 或 finance，当前实现会忽略 topic，结果还要再核对发布日期

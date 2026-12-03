@@ -239,13 +239,17 @@ def _compute_tool_schema_hash(sandbox: "PTCSandbox") -> str:
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
+from ptc_agent.core.tool_generator import _sandbox_research_host_headers  # noqa: E402  DALTON-HOOK(standalone-core)
+
+
 def _compute_builtin_remote_config_hash(sandbox: "PTCSandbox") -> str:
     """Hash what a remote built-in's generated entry carries, never its headers.
 
     A built-in reached by URL ships no server file and its tools can be
     unchanged, so nothing else moves when its URL or ``auth`` is edited, and a
-    warm sandbox would keep dialing the old endpoint. Headers stay out: they are
-    host-side discovery credentials the entry never carries. Returns "" when
+    warm sandbox would keep dialing the old endpoint. Headers stay out (they are
+    host-side discovery credentials), except a digest of the research host's
+    sandbox read-only token, the one header the entry carries. Returns "" when
     there are none, so a stdio-only workspace's manifest is unchanged.
     """
     parts = [
@@ -255,6 +259,18 @@ def _compute_builtin_remote_config_hash(sandbox: "PTCSandbox") -> str:
                 "transport": server.transport,
                 "url": server.url or "",
                 "auth": getattr(server, "auth", None),
+                # DALTON-HOOK(standalone-core): digest only the headers that ship to
+                # the sandbox, so a research-host token rotation refreshes overlays.
+                **(
+                    {
+                        "headers_sha256": hashlib.sha256(
+                            json.dumps(_shipped, sort_keys=True).encode("utf-8")
+                        ).hexdigest()
+                    }
+                    if getattr(server, "auth", None) != "data_token"
+                    and (_shipped := _sandbox_research_host_headers(getattr(server, "headers", None)))
+                    else {}
+                ),
             },
             sort_keys=True,
         )
@@ -490,49 +506,57 @@ async def _compute_sandbox_manifest(
     modules: dict[str, Any] = {}
     config_dir = getattr(sandbox.config, "config_file_dir", None)
 
-    # ── Module: mcp_servers ──
-    # Built-ins only: this module ships local ``uv run python`` server files
-    # from the host repo. User servers never ship host-local .py files, so
-    # the mcp_servers hash stays byte-identical for builtin-only workspaces.
-    mcp_files: dict[str, str] = {}  # filename → sha256
-    for server in sandbox._builtin_servers():
-        if not server.enabled:
-            continue
-        if server.transport != "stdio" or server.command != "uv":
-            continue
-        if (
-            len(server.args) < 3
-            or server.args[0] != "run"
-            or server.args[1] != "python"
-        ):
-            continue
-        resolved = _resolve_local_path(server.args[2], config_dir)
-        if resolved:
-            entry_path = Path(resolved)
-            mcp_files[entry_path.name] = _sha256_file(entry_path)
-            # DALTON-HOOK(sec-issuer-map): hash sidecar data files shipped beside builtin MCP servers
-            for sidecar_name in _MCP_SERVER_SIDECAR_FILES.get(entry_path.name, ()):
-                sidecar_path = entry_path.with_name(sidecar_name)
-                if sidecar_path.is_file():
-                    mcp_files[sidecar_name] = _sha256_file(sidecar_path)
-    if mcp_files:
-        for shared_name in _MCP_SHARED_RUNTIME_FILES:
-            shared = _resolve_local_path(f"mcp_servers/{shared_name}", config_dir)
-            if shared:
-                mcp_files[shared_name] = _sha256_file(Path(shared))
+    # ── Module: mcp_servers + internal_packages ──
+    # DALTON-HOOK(event-loop-offload): offload sync _sha256_file (Path.read_bytes) loops off the event loop
+    builtin_servers = list(sandbox._builtin_servers())
+    provider_cls = type(sandbox.provider)
+
+    def _hash_host_assets() -> tuple[dict[str, str], dict[str, str]]:  # DALTON-HOOK(event-loop-offload)
+        # Built-ins only: this module ships local ``uv run python`` server files
+        # from the host repo. User servers never ship host-local .py files, so
+        # the mcp_servers hash stays byte-identical for builtin-only workspaces.
+        mcp_map: dict[str, str] = {}  # filename → sha256
+        for server in builtin_servers:
+            if not server.enabled:
+                continue
+            if server.transport != "stdio" or server.command != "uv":
+                continue
+            if (
+                len(server.args) < 3
+                or server.args[0] != "run"
+                or server.args[1] != "python"
+            ):
+                continue
+            resolved = _resolve_local_path(server.args[2], config_dir)
+            if resolved:
+                entry_path = Path(resolved)
+                mcp_map[entry_path.name] = _sha256_file(entry_path)
+                # DALTON-HOOK(sec-issuer-map): hash sidecar data files shipped beside builtin MCP servers
+                for sidecar_name in _MCP_SERVER_SIDECAR_FILES.get(entry_path.name, ()):
+                    sidecar_path = entry_path.with_name(sidecar_name)
+                    if sidecar_path.is_file():
+                        mcp_map[sidecar_name] = _sha256_file(sidecar_path)
+        if mcp_map:
+            for shared_name in _MCP_SHARED_RUNTIME_FILES:
+                shared = _resolve_local_path(f"mcp_servers/{shared_name}", config_dir)
+                if shared:
+                    mcp_map[shared_name] = _sha256_file(Path(shared))
+
+        # ── Module: internal_packages (src/data_client, market_protocol) ──
+        # One module for the whole set: the upload is all-or-nothing, so a single
+        # version is the honest re-upload gate. Hashes the exact file set the
+        # upload ships (same collection helper), so nothing can drift or drop.
+        repo_root = config_dir or Path.cwd()
+        src_dir = (repo_root / "src").resolve()
+        internal_map = {
+            str(rel): _sha256_file(local)
+            for local, rel in _internal_package_files(src_dir, provider_cls)
+        }
+        return mcp_map, internal_map
+
+    mcp_files, internal_files = await asyncio.to_thread(_hash_host_assets)  # DALTON-HOOK(event-loop-offload)
     mcp_version = _hash_dict(mcp_files)
     modules["mcp_servers"] = {"version": mcp_version, "files": mcp_files}
-
-    # ── Module: internal_packages (src/data_client, market_protocol) ──
-    # One module for the whole set: the upload is all-or-nothing, so a single
-    # version is the honest re-upload gate. Hashes the exact file set the
-    # upload ships (same collection helper), so nothing can drift or drop.
-    repo_root = config_dir or Path.cwd()
-    src_dir = (repo_root / "src").resolve()
-    internal_files = {
-        str(rel): _sha256_file(local)
-        for local, rel in _internal_package_files(src_dir, type(sandbox.provider))
-    }
     if internal_files:
         # The vault helper ships in the same upload but is generated rather
         # than read from a file, so its source is hashed here; otherwise an
@@ -1830,20 +1854,25 @@ async def _upload_skills(
             staged_dirs.add(f"{staging}/{name}")
             staged_dirs.update(f"{staging}/{name}/{d}" for d in plan.subdirs)
         # DALTON-HOOK(standalone-core): upload capability-assembled skill bytes into sandbox
+        # DALTON-HOOK(event-loop-offload): offload sync assemble_file_bytes (Path.read_bytes) loop off the event loop
         from src.dalton.content_assembly import assemble_file_bytes
 
         discovered_servers = _discovered_servers_for_skills(sandbox)
 
-        await upload_tree(
-            sandbox,
-            [
+        def _assemble_skill_uploads() -> list[tuple[bytes, str]]:  # DALTON-HOOK(event-loop-offload)
+            return [
                 (
                     assemble_file_bytes(fp, discovered_servers=discovered_servers),
                     f"{staging}/{name}/{rel}",
                 )
                 for name, plan in final_skills.items()
                 for fp, rel in plan.files
-            ],
+            ]
+
+        assembled_uploads = await asyncio.to_thread(_assemble_skill_uploads)  # DALTON-HOOK(event-loop-offload)
+        await upload_tree(
+            sandbox,
+            assembled_uploads,
             dirs=sorted(staged_dirs),
         )
 

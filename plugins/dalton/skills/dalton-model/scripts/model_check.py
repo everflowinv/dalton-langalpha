@@ -48,6 +48,8 @@ _EXCEL_ERRORS = (
     "#NUM!", "#NULL!", "#ERROR!", "#SPILL!", "#CALC!",
 )
 _ERROR_SHAPE = re.compile(r"^#(?:N/A|[A-Z0-9/]+[!?])$")
+_YOY_LABEL_RE = re.compile(r"(?:\byoy\b|y/y|y-o-y|同比)", re.IGNORECASE)
+_CHECK_ROW_LABEL_RE = re.compile(r"(?:\b(?:check|flag|status|test|alert|error|audit)\b|校验|核对|检查)", re.IGNORECASE)
 _SINGLE_ENGINE_LINE = "本轮复算只用一个引擎"
 _NAME_TOKEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_.]{1,})\b")
 _EXCEL_BUILTIN_FUNCS = frozenset({
@@ -583,6 +585,355 @@ def _formula_has_ref_literal(f_txt: str | None) -> bool:
     return "#REF!" in model_fingerprint._EXCEL_STR_RE.sub('""', str(f_txt)).upper()
 
 
+def _is_ratio_row_or_cell(
+    row_meta: dict[str, Any],
+    c_cell: dict[str, Any] | None,
+    b_cell: dict[str, Any] | None,
+    b_row_meta: dict[str, Any] | None = None,
+) -> bool:
+    for rm in (row_meta, b_row_meta):
+        if not rm:
+            continue
+        if rm.get("row_type") == "ratio" or rm.get("formula_hint_type") == "ratio" or rm.get("has_ratio_formula"):
+            return True
+        nf = rm.get("num_fmt")
+        if nf and model_fingerprint._RATIO_FMT_RE.search(str(nf)):
+            return True
+    for cell_d in (c_cell, b_cell):
+        if not cell_d:
+            continue
+        nf = (cell_d.get("role_norm") or {}).get("num_fmt")
+        if nf and model_fingerprint._RATIO_FMT_RE.search(str(nf)):
+            return True
+    if b_cell and model_fingerprint.is_ratio_formula(b_cell.get("formula")):
+        return True
+    return False
+
+
+def _baseline_has_peer_hist_actual_inputs(
+    b_sh: dict[str, Any] | None,
+    b_row_i: int,
+    col_kind: str,
+) -> bool:
+    if not b_sh or col_kind not in ("annual", "quarter"):
+        return False
+    b_lim = b_sh.get("line_item_map") or {}
+    b_rm = b_lim.get(str(b_row_i)) or {}
+    if b_rm.get("row_type") == "ratio" or b_rm.get("formula_hint_type") == "ratio" or b_rm.get("has_ratio_formula"):
+        return False
+    if b_rm.get("num_fmt") and model_fingerprint._RATIO_FMT_RE.search(str(b_rm["num_fmt"])):
+        return False
+    if "hist_actual_input_kinds" in b_rm:
+        return col_kind in (b_rm.get("hist_actual_input_kinds") or ())
+    b_cols = (b_sh.get("period_axis") or {}).get("columns") or {}
+    b_cells = b_sh.get("cells") or {}
+    for bc, bm in b_cols.items():
+        if bm.get("kind") != col_kind or bm.get("is_forecast"):
+            continue
+        cell_d = b_cells.get(f"{bc}{b_row_i}")
+        if cell_d and cell_d.get("category") == "input":
+            nf = str((cell_d.get("role_norm") or {}).get("num_fmt") or "")
+            if not model_fingerprint._RATIO_FMT_RE.search(nf):
+                return True
+    return False
+
+
+def _is_cell_blank(c_cells: dict[str, dict[str, Any]], coord_u: str) -> bool:
+    d = c_cells.get(coord_u)
+    return d is None or (d.get("formula") is None and d.get("cached_value") is None)
+
+
+def _cell_refs_target(
+    c_cells: dict[str, dict[str, Any]],
+    dep_coord_u: str,
+    sh_name: str,
+    target_coord_u: str,
+) -> bool:
+    d_cell = c_cells.get(dep_coord_u)
+    if not d_cell or d_cell.get("category") != "formula" or not d_cell.get("formula"):
+        return False
+    dep_refs = model_fingerprint.extract_formula_refs(str(d_cell["formula"]), sh_name)
+    return any(rsh == sh_name and rc.upper() == target_coord_u for rsh, rc in dep_refs)
+
+
+def _extract_same_col_sum_deps(
+    expr: str | None,
+    sh_name: str,
+    col_s: str,
+    row_i: int,
+) -> list[str]:
+    """Return unique same-column dependency coords if ``expr`` is a same-column SUM/SUBTOTAL or ``+`` aggregation."""
+    if not expr:
+        return []
+    up = str(expr).upper()
+    if "/" in up or "*" in up:
+        return []
+    col_u = col_s.upper()
+    refs = model_fingerprint.extract_formula_refs(expr, sh_name)
+    if len(refs) < 2:
+        return []
+    deps: list[str] = []
+    seen: set[str] = set()
+    for rsh, rcoord in refs:
+        if rsh != sh_name:
+            return []
+        rc_col, rc_row = coordinate_from_string(rcoord.upper())
+        if rc_col.upper() != col_u or rc_row == row_i:
+            return []
+        cu = rcoord.upper()
+        if cu not in seen:
+            seen.add(cu)
+            deps.append(cu)
+    if len(deps) < 2:
+        return []
+    has_sum_fn = bool(re.search(r"(?:SUM|SUBTOTAL)\s*\(", up))
+    if has_sum_fn or "+" in up:
+        return deps
+    return []
+
+
+def _has_usable_same_col_sum_structure(
+    b_formula: str | None,
+    sh_name: str,
+    old_col_s: str,
+    b_row_i: int,
+    cand_col_s: str,
+    cand_row_i: int,
+    cand_coord: str,
+    cm: dict[str, Any],
+    c_cells: dict[str, dict[str, Any]],
+    c_cols: dict[str, dict[str, Any]],
+    col_kind: str,
+) -> bool:
+    """Return True if a non-circular same-column subtotal formula is still usable in ``cand_col_s``.
+
+    1) Baseline formula itself is a same-column SUM/+ aggregation whose mapped candidate details are
+       not all blank and do not reverse-reference ``cand_coord``.
+    2) A peer historical actual column on this row uses a same-column SUM/+ aggregation whose
+       corresponding cells in ``cand_col_s`` are all populated and non-circular.
+    """
+    cand_col_u = cand_col_s.upper()
+    cand_u = cand_coord.upper()
+
+    base_sum_deps = _extract_same_col_sum_deps(b_formula, sh_name, old_col_s, b_row_i)
+    if base_sum_deps:
+        mapped_deps: list[str] = []
+        seen: set[str] = set()
+        for dep in base_sum_deps:
+            nc = model_edit.map_coord_str(cm, sh_name, dep)
+            if not nc:
+                continue
+            nc_u = nc.upper()
+            nc_col, nc_row = coordinate_from_string(nc_u)
+            if nc_col.upper() == cand_col_u and nc_row != cand_row_i and nc_u not in seen:
+                seen.add(nc_u)
+                mapped_deps.append(nc_u)
+        if mapped_deps:
+            has_reverse = any(_cell_refs_target(c_cells, dep, sh_name, cand_u) for dep in mapped_deps)
+            if not has_reverse and any(not _is_cell_blank(c_cells, dep) for dep in mapped_deps):
+                return True
+
+    for pc, pm in c_cols.items():
+        pc_u = pc.upper()
+        if pc_u == cand_col_u or pm.get("kind") != col_kind or pm.get("is_forecast"):
+            continue
+        pcell = c_cells.get(f"{pc_u}{cand_row_i}")
+        if not pcell or pcell.get("category") != "formula" or not pcell.get("formula"):
+            continue
+        p_sum_deps = _extract_same_col_sum_deps(str(pcell["formula"]), sh_name, pc_u, cand_row_i)
+        if not p_sum_deps:
+            continue
+        target_deps = [f"{cand_col_u}{coordinate_from_string(d)[1]}" for d in p_sum_deps]
+        if all(not _is_cell_blank(c_cells, td) for td in target_deps):
+            if not any(_cell_refs_target(c_cells, td, sh_name, cand_u) for td in target_deps):
+                return True
+    return False
+
+
+def _same_col_deps_missing_or_reversed(
+    b_formula: str | None,
+    sh_name: str,
+    old_col_s: str,
+    b_row_i: int,
+    cand_col_s: str,
+    cand_row_i: int,
+    cand_coord: str,
+    cm: dict[str, Any],
+    c_cells: dict[str, dict[str, Any]],
+) -> bool:
+    """Return True when baseline same-column dependencies are all blank in candidate or
+    form a reverse dependency with cand_coord."""
+    if not b_formula:
+        return False
+    old_col_u = old_col_s.upper()
+    cand_col_u = cand_col_s.upper()
+    cand_u = cand_coord.upper()
+    refs = model_fingerprint.extract_formula_refs(b_formula, sh_name)
+    mapped_deps: list[str] = []
+    seen: set[str] = set()
+    for rsh, rcoord in refs:
+        if rsh != sh_name:
+            continue
+        rc_col, rc_row = coordinate_from_string(rcoord.upper())
+        if rc_col.upper() != old_col_u or rc_row == b_row_i:
+            continue
+        nc = model_edit.map_coord_str(cm, sh_name, rcoord.upper())
+        if not nc:
+            continue
+        nc_u = nc.upper()
+        nc_col, nc_row = coordinate_from_string(nc_u)
+        if nc_col.upper() == cand_col_u and nc_row != cand_row_i and nc_u not in seen:
+            seen.add(nc_u)
+            mapped_deps.append(nc_u)
+    if not mapped_deps:
+        return False
+
+    if all(_is_cell_blank(c_cells, dep) for dep in mapped_deps):
+        return True
+    return any(_cell_refs_target(c_cells, dep, sh_name, cand_u) for dep in mapped_deps)
+
+
+def _is_same_row_continuation_formula(
+    b_formula: str | None,
+    sh_name: str,
+    old_col_s: str,
+    b_row_i: int,
+) -> bool:
+    """Return True when baseline formula is a same-row carry-forward assumption (e.g. =BS185, =BT142+0.7%)."""
+    if not b_formula:
+        return False
+    if "*" in b_formula or "/" in b_formula:
+        return False
+    refs = model_fingerprint.extract_formula_refs(b_formula, sh_name)
+    if not refs:
+        return False
+    old_ci = column_index_from_string(old_col_s.upper())
+    for rsh, rcoord in refs:
+        if rsh != sh_name:
+            return False
+        rc_col, rc_row = coordinate_from_string(rcoord.upper())
+        if rc_row != b_row_i or column_index_from_string(rc_col.upper()) >= old_ci:
+            return False
+    return True
+
+
+def _is_positive_amount_formula_user(
+    res_coord: str,
+    res_row: int,
+    res_formula: str,
+    cand_u: str,
+    sh_name: str,
+    c_cells: dict[str, dict[str, Any]],
+    c_lim: dict[str, dict[str, Any]],
+) -> bool:
+    """Return True when ``res_coord`` is an amount/result formula positively computing from ``cand_u``,
+    excluding validation/check formulas (e.g. ``=IF(...,"OK","CHECK")``) and ratio rows."""
+    res_cell = c_cells.get(res_coord) or {}
+    if isinstance(res_cell.get("cached_value"), str):
+        return False
+    res_rm = c_lim.get(str(res_row)) or {}
+    res_lbl = str(res_rm.get("label") or "")
+    if _CHECK_ROW_LABEL_RE.search(res_lbl):
+        return False
+    if _is_ratio_row_or_cell(res_rm, res_cell, None):
+        return False
+    # Exclude string-returning check formulas such as =IF(ABS(L10-0.18)<0.01,"OK","CHECK")
+    if re.search(r'"[^"]*"', res_formula):
+        return False
+    f_no_str = model_fingerprint._EXCEL_STR_RE.sub('""', res_formula).upper()
+    if not any(op in f_no_str for op in ("*", "+", "-", "/")):
+        return False
+    res_refs = model_fingerprint.extract_formula_refs(res_formula, sh_name)
+    return any(rsh == sh_name and rc.upper() == cand_u for rsh, rc in res_refs)
+
+
+def _check_forecast_driver_input_transition(
+    b_formula: str | None,
+    sh_name: str,
+    old_col_s: str,
+    b_row_i: int,
+    cand_col_s: str,
+    cand_row_i: int,
+    cand_coord: str,
+    col_meta: dict[str, Any],
+    row_meta: dict[str, Any],
+    b_row_meta: dict[str, Any],
+    b_cell: dict[str, Any],
+    is_ratio_row: bool,
+    c_cells: dict[str, dict[str, Any]],
+    c_lim: dict[str, dict[str, Any]],
+    c_cols: dict[str, dict[str, Any]],
+    cand_col_formulas: dict[str, list[tuple[str, int, str]]],
+) -> tuple[bool, str | None]:
+    """Validate forecast formula -> driver_input transitions (continuation or ratio direction switch).
+
+    Returns ``(is_allowed, custom_error_message_or_none)``.
+    """
+    if not b_formula:
+        return False, None
+    cand_u = cand_coord.upper()
+    cand_col_u = cand_col_s.upper()
+    same_col_users: list[tuple[str, int, str]] = []
+    for res_coord, res_row, res_formula in cand_col_formulas.get(cand_col_u, ()):
+        if res_row == cand_row_i:
+            continue
+        if _is_positive_amount_formula_user(res_coord, res_row, res_formula, cand_u, sh_name, c_cells, c_lim):
+            same_col_users.append((res_coord, res_row, res_formula))
+
+    lbl = str(row_meta.get("label") or b_row_meta.get("label") or "")
+    if _YOY_LABEL_RE.search(lbl) and col_meta.get("kind") == "quarter" and same_col_users:
+        cur_yr, cur_q = col_meta.get("year"), col_meta.get("quarter")
+        cur_ord = (int(cur_yr) * 4 + int(cur_q)) if (cur_yr and cur_q) else None
+        q_cols_sorted = [
+            c.upper()
+            for c, m in sorted(
+                ((k, v) for k, v in c_cols.items() if v.get("kind") == "quarter"),
+                key=lambda kv: column_index_from_string(kv[0]),
+            )
+        ]
+        q_pos = {c: idx for idx, c in enumerate(q_cols_sorted)}
+        for res_coord, res_row, res_formula in same_col_users:
+            res_refs = model_fingerprint.extract_formula_refs(res_formula, sh_name)
+            deltas: set[int] = set()
+            for rsh, rcoord in res_refs:
+                if rsh != sh_name:
+                    continue
+                rc_col, rc_row = coordinate_from_string(rcoord.upper())
+                rc_u = rc_col.upper()
+                if rc_row != res_row or rc_u == cand_col_u:
+                    continue
+                ref_meta = c_cols.get(rc_u)
+                if not ref_meta or ref_meta.get("kind") != "quarter":
+                    continue
+                ref_yr, ref_q = ref_meta.get("year"), ref_meta.get("quarter")
+                if cur_ord is not None and ref_yr and ref_q:
+                    deltas.add(cur_ord - (int(ref_yr) * 4 + int(ref_q)))
+                elif cand_col_u in q_pos and rc_u in q_pos:
+                    deltas.add(q_pos[cand_col_u] - q_pos[rc_u])
+            if 1 in deltas and 4 not in deltas:
+                return (
+                    False,
+                    f"YoY row {sh_name}!{cand_u} ({lbl}) holds a QoQ driver input referenced by "
+                    f"{res_coord} ({res_formula}); leave YoY blank when prior-year quarter base is "
+                    f"missing instead of writing QoQ growth into a YoY row",
+                )
+
+    b_is_assumption_styled = (b_cell.get("role_norm") or {}).get("fill_rgb") == model_style.ASSUMP_FILL
+    if (is_ratio_row or b_is_assumption_styled) and _is_same_row_continuation_formula(
+        b_formula, sh_name, old_col_s, b_row_i
+    ):
+        return True, None
+
+    b_refs = model_fingerprint.extract_formula_refs(b_formula, sh_name)
+    is_cross_row_ratio = ("/" in b_formula) and any(
+        coordinate_from_string(rc.upper())[1] != b_row_i for _, rc in b_refs
+    )
+    if is_cross_row_ratio and same_col_users:
+        return True, None
+
+    return False, None
+
+
 def _detect_scope_changes(
     base_fp: dict[str, Any],
     cand_fp: dict[str, Any],
@@ -812,6 +1163,7 @@ def run_checks(
     cm.setdefault("added_period_cols", {})
     cm.setdefault("rollover_actual_cols", {})
     cm.setdefault("rollover_actual_cells", {})
+    cm.setdefault("recast_actual_cells", {})
     cm.setdefault("consensus_snapshot_cells", {})
 
     is_unchanged = (cand_sha == base_sha) and not cm.get("ops") and not any(cm["touched_cells"].values())
@@ -1014,6 +1366,12 @@ def run_checks(
         added_cols = {c.upper() for c in (cm["added_period_cols"].get(sh_name) or ())}
         sh_touched = touched_cells.get(sh_name, set())
         sh_roll_cells = rollover_cells.get(sh_name, set())
+        sh_recast_cells = {str(c).upper() for c in (cm.get("recast_actual_cells") or {}).get(sh_name, ())}
+        cand_col_formulas: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+        for fc_coord, fc_cell in c_cells.items():
+            if fc_cell.get("category") == "formula" and fc_cell.get("formula"):
+                f_col, f_row = coordinate_from_string(fc_coord.upper())
+                cand_col_formulas[f_col.upper()].append((fc_coord.upper(), f_row, str(fc_cell["formula"])))
 
         for coord, c_cell in c_cells.items():
             cu = coord.upper()
@@ -1027,8 +1385,9 @@ def run_checks(
             in_scope = (cu in sh_touched) or (col_s in roll_cols) or (col_s in added_cols)
             b_pair = b_mapped_cells.get(cu)
             b_cell = b_pair[1] if b_pair else None
-            b_row_i = coordinate_from_string(b_pair[0])[1] if b_pair else row_i
+            b_col_s, b_row_i = coordinate_from_string(b_pair[0]) if b_pair else (col_s, row_i)
             row_meta = c_lim.get(str(row_i)) or b_lim.get(str(b_row_i)) or {}
+            b_row_meta = b_lim.get(str(b_row_i)) or {}
             is_sub_or_ratio = bool(
                 row_meta.get("is_subtotal_or_ratio")
                 or (b_cell and b_cell.get("is_subtotal_or_ratio_row"))
@@ -1044,27 +1403,108 @@ def run_checks(
                         sheet=sh_name, cell=cu,
                     )
                     continue
-                if col_s in roll_cols:
-                    if is_sub_or_ratio:
+                col_kind = str(col_meta.get("kind") or "")
+                is_ratio_row = _is_ratio_row_or_cell(row_meta, c_cell, b_cell, b_row_meta=b_row_meta)
+                if not col_meta.get("is_forecast"):
+                    is_roll_col = col_s in roll_cols
+                    usable_sum = _has_usable_same_col_sum_structure(
+                        b_cell.get("formula"),
+                        sh_name,
+                        b_col_s,
+                        b_row_i,
+                        col_s,
+                        row_i,
+                        cu,
+                        cm,
+                        c_cells,
+                        c_cols,
+                        col_kind,
+                    )
+                    if c_cell.get("category") == "input" and not is_ratio_row and not usable_sum:
+                        if is_roll_col:
+                            if (
+                                _baseline_has_peer_hist_actual_inputs(b_sh, b_row_i, col_kind)
+                                or _same_col_deps_missing_or_reversed(
+                                    b_cell.get("formula"),
+                                    sh_name,
+                                    b_col_s,
+                                    b_row_i,
+                                    col_s,
+                                    row_i,
+                                    cu,
+                                    cm,
+                                    c_cells,
+                                )
+                                or (cu in sh_roll_cells)
+                                or (not is_sub_or_ratio)
+                            ):
+                                continue
+                        elif cu in sh_recast_cells:
+                            if (
+                                _baseline_has_peer_hist_actual_inputs(b_sh, b_row_i, col_kind)
+                                or _same_col_deps_missing_or_reversed(
+                                    b_cell.get("formula"),
+                                    sh_name,
+                                    b_col_s,
+                                    b_row_i,
+                                    col_s,
+                                    row_i,
+                                    cu,
+                                    cm,
+                                    c_cells,
+                                )
+                            ):
+                                continue
+                    if is_roll_col:
                         _add_finding(
                             findings, "C03", "actionable",
                             f"Subtotal/total/ratio row converted to constant in rollover column {col_s}: {sh_name}!{cu}",
                             sheet=sh_name, cell=cu,
                         )
-                    elif cu in sh_roll_cells:
-                        # Explicitly registered detail rollover actual -> auto-exempt!
-                        continue
                     else:
-                        # Detail/KPI row in rollover column -> allowed
-                        continue
-                else:
-                    # Plugin formula extracted to input+ref is checked by whether formula remains;
-                    # here cell itself lost its formula outside rollover -> actionable!
-                    _add_finding(
-                        findings, "C03", "actionable",
-                        f"Formula degraded to constant: {sh_name}!{cu} (was {b_cell.get('formula')})",
-                        sheet=sh_name, cell=cu,
+                        _add_finding(
+                            findings, "C03", "actionable",
+                            f"Formula degraded to constant: {sh_name}!{cu} (was {b_cell.get('formula')})",
+                            sheet=sh_name, cell=cu,
+                        )
+                    continue
+
+                if col_meta.get("is_forecast") and c_cell.get("category") == "input" and c_cell.get("subcategory") == "driver_input":
+                    allowed_drv, drv_err = _check_forecast_driver_input_transition(
+                        b_cell.get("formula"),
+                        sh_name,
+                        b_col_s,
+                        b_row_i,
+                        col_s,
+                        row_i,
+                        cu,
+                        col_meta,
+                        row_meta,
+                        b_row_meta,
+                        b_cell,
+                        is_ratio_row,
+                        c_cells,
+                        c_lim,
+                        c_cols,
+                        cand_col_formulas,
                     )
+                    if allowed_drv:
+                        continue
+                    if drv_err:
+                        _add_finding(
+                            findings, "C03", "actionable",
+                            drv_err,
+                            sheet=sh_name, cell=cu,
+                        )
+                        continue
+
+                # Plugin formula extracted to input+ref is checked by whether formula remains;
+                # here cell itself lost its formula outside rollover/recast/driver transition -> actionable!
+                _add_finding(
+                    findings, "C03", "actionable",
+                    f"Formula degraded to constant: {sh_name}!{cu} (was {b_cell.get('formula')})",
+                    sheet=sh_name, cell=cu,
+                )
                 continue
 
             # Case 2: Forecast column constant on a newly added/touched cell
@@ -4191,7 +4631,11 @@ def update_p1_ledger(
     cand_sha = model_fingerprint.file_sha256(cand) if cand.is_file() else str(ledger.get("final_model_sha256") or "")
     last_round = dict(rounds[-1])
     evidence = dict(last_round.get("evidence") or {})
-    f_stages = [str(s).strip() for s in (last_round.get("failed_stages") or []) if str(s).strip()]
+    f_stages = [
+        str(s).strip()
+        for s in (last_round.get("failed_stages") or [])
+        if str(s).strip() and str(s).strip() != "p1_ledger"
+    ]
 
     eff_enabled = list(
         dict.fromkeys(
@@ -4449,6 +4893,12 @@ def write_fallback_ledger(
     reason: str | None = None,
     manual: bool = False,
     enabled_stages: list[str] | None = None,
+    review_result: dict[str, Any] | None = None,
+    review_mode: str | None = None,
+    review_note: str | None = None,
+    modeling_model: str | None = None,
+    reviewer_model: str | None = None,
+    review_attached_files: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Write ``model-verification.json`` & ``remaining-issues.md`` when stage reports were never created (§3.2)."""
     if manual and isinstance(run_id, str) and run_id.strip():
@@ -4574,6 +5024,11 @@ def write_fallback_ledger(
     )
     prior_ev = prior_last_round.get("evidence") if isinstance(prior_last_round.get("evidence"), dict) else {}
     prior_round_sha = str(prior_last_round.get("model_sha256") or "").strip().lower()
+    if cand_sha and prior_round_sha == cand_sha.lower():
+        for ps in prior_last_round.get("failed_stages") or []:
+            ps_s = str(ps).strip()
+            if ps_s and ps_s not in ("audit", "review", "check", "consensus", "p1_ledger") and ps_s not in f_stages:
+                f_stages.append(ps_s)
     audit_possible_mismatch_items: list[str] = []
 
     if "audit" in eff_enabled and "audit" not in f_stages:
@@ -4616,16 +5071,73 @@ def write_fallback_ledger(
                 f_stages.append("audit")
 
     if "review" in eff_enabled and "review" not in f_stages:
-        prev_rev = prior_ev.get("review")
-        prev_rev_sha = (
-            str(prev_rev.get("evidence_model_sha256") or "").strip().lower()
-            if isinstance(prev_rev, dict)
-            else ""
-        )
-        if cand_sha and prev_rev_sha == cand_sha.lower():
-            evidence["review"] = dict(prev_rev)
-        else:
-            f_stages.append("review")
+        rev_ev_written = False
+        if isinstance(review_result, dict) and cand_sha:
+            r_verdict = str(review_result.get("verdict") or "").strip().lower()
+            r_must_fix = [str(x).strip() for x in (review_result.get("must_fix") or []) if str(x).strip()]
+            r_notes = [str(x).strip() for x in (review_result.get("notes") or []) if str(x).strip()]
+            if r_verdict in ("pass", "revise"):
+                if r_must_fix and r_verdict == "pass":
+                    r_verdict = "revise"
+                review_pack_p = dump_dir / "model-review-pack.md"
+                rp_file_sha: str | None = None
+                if review_pack_p.is_file() and review_pack_p.stat().st_size > 0:
+                    rp_file_sha = hashlib.sha256(review_pack_p.read_bytes()).hexdigest()
+                eff_rmode = review_mode or (existing or {}).get("review_mode")
+                eff_rnote = review_note if review_note is not None else (existing or {}).get("review_note")
+                if eff_rmode == "same_family_fallback" and not (
+                    eff_rnote and "未能异族审查" in str(eff_rnote)
+                ):
+                    eff_rnote = "未能异族审查（当前仅单一模型家族可用，已按同家族回退执行）"
+                eff_att_list = review_attached_files
+                if not eff_att_list:
+                    tmp_att_p = dump_dir / ".tmp_review_attached.json"
+                    if tmp_att_p.is_file():
+                        try:
+                            parsed_tmp_att = json.loads(tmp_att_p.read_text(encoding="utf-8"))
+                            if isinstance(parsed_tmp_att, list):
+                                eff_att_list = [x for x in parsed_tmp_att if isinstance(x, dict)]
+                        except (ValueError, OSError):
+                            eff_att_list = None
+                rev_ev: dict[str, Any] = {
+                    "review_pack_path": _rel_or_str(review_pack_p, ws) if review_pack_p.is_file() else None,
+                    "review_pack_sha256": rp_file_sha,
+                    "evidence_model_sha256": cand_sha,
+                    "verdict": r_verdict,
+                    "summary": str(review_result.get("summary") or "").strip(),
+                    "must_fix_count": len(r_must_fix),
+                    "must_fix": r_must_fix,
+                    "notes_count": len(r_notes),
+                    "notes": r_notes,
+                    "review_mode": eff_rmode,
+                    "modeling_model": modeling_model or (existing or {}).get("modeling_model"),
+                    "reviewer_model": reviewer_model or (existing or {}).get("reviewer_model"),
+                    "review_note": eff_rnote,
+                }
+                if isinstance(eff_att_list, list) and eff_att_list:
+                    rev_ev["attached_files"] = list(eff_att_list)
+                    for att in eff_att_list:
+                        if (
+                            isinstance(att, dict)
+                            and Path(str(att.get("path") or "")).name.lower() == "model-review-pack.md"
+                        ):
+                            inj_sha = str(att.get("injected_sha256") or "").strip().lower()
+                            if att.get("exists") and _SHA64_RE.match(inj_sha):
+                                rev_ev["injected_review_pack_sha256"] = inj_sha
+                            break
+                evidence["review"] = rev_ev
+                rev_ev_written = True
+        if not rev_ev_written:
+            prev_rev = prior_ev.get("review")
+            prev_rev_sha = (
+                str(prev_rev.get("evidence_model_sha256") or "").strip().lower()
+                if isinstance(prev_rev, dict)
+                else ""
+            )
+            if cand_sha and prev_rev_sha == cand_sha.lower():
+                evidence["review"] = dict(prev_rev)
+            else:
+                f_stages.append("review")
 
     round_entry = {
         "round_index": len(rounds) + 1,
@@ -5203,9 +5715,15 @@ def verify_done(
                                 rp_att = att
                                 break
                     if rp_att is None:
-                        errors.append(
-                            "completed stage 'review' missing injected attachment record for model-review-pack.md"
-                        )
+                        if not (
+                            "p1_ledger" in verified_failed
+                            and att_list is None
+                            and bool(recorded_rp_sha)
+                            and live_rp_sha == recorded_rp_sha
+                        ):
+                            errors.append(
+                                "completed stage 'review' missing injected attachment record for model-review-pack.md"
+                            )
                     elif not rp_att.get("exists"):
                         errors.append(
                             f"completed stage 'review' failed to read model-review-pack.md at injection (status={rp_att.get('status')!r})"
@@ -5290,6 +5808,53 @@ def verify_done(
     }
 
 
+def _load_json_arg_or_file(raw: str) -> Any:
+    """Load a JSON CLI argument from inline JSON text or a file path.
+
+    Checks ``{`` / ``[`` prefix before touching the filesystem and guards
+    ``Path.is_file()`` against ``OSError`` (e.g. ``ENAMETOOLONG`` on Python <= 3.12).
+    """
+    stripped = raw.lstrip()
+    if stripped.startswith(("{", "[")):
+        return json.loads(stripped)
+    rp = Path(raw)
+    try:
+        is_file = rp.is_file()
+    except OSError:
+        is_file = False
+    if is_file:
+        return json.loads(rp.read_text(encoding="utf-8"))
+    return json.loads(raw)
+
+
+def _parse_cli_review_json_args(
+    review_json_arg: str | None,
+    review_attached_files_json_arg: str | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None, str | None]:
+    """Parse ``--review-json`` and ``--review-attached-files-json`` identically for update-p1 and write-ledger."""
+    rev_obj: dict[str, Any] | None = None
+    if review_json_arg:
+        try:
+            parsed_rev = _load_json_arg_or_file(review_json_arg)
+        except (ValueError, OSError) as exc:
+            return None, None, f"failed to read/parse --review-json: {exc}"
+        if not isinstance(parsed_rev, dict):
+            return None, None, "--review-json must decode to a JSON object"
+        rev_obj = parsed_rev
+
+    rev_att_list: list[dict[str, Any]] | None = None
+    if review_attached_files_json_arg:
+        try:
+            parsed_att = _load_json_arg_or_file(review_attached_files_json_arg)
+        except (ValueError, OSError) as exc:
+            return None, None, f"failed to read/parse --review-attached-files-json: {exc}"
+        if not isinstance(parsed_att, list):
+            return None, None, "--review-attached-files-json must decode to a JSON array"
+        rev_att_list = [x for x in parsed_att if isinstance(x, dict)]
+
+    return rev_obj, rev_att_list, None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Modeling v2 checker (check / write-ledger / verify-done)."
@@ -5333,6 +5898,12 @@ def main(argv: list[str] | None = None) -> int:
     p_wl.add_argument("--baseline", default=None)
     p_wl.add_argument("--fix-rounds", type=int, default=None)
     p_wl.add_argument("--reason", default=None)
+    p_wl.add_argument("--review-json", default=None, help="JSON string or file path for model-reviewer verdict")
+    p_wl.add_argument("--review-mode", default=None)
+    p_wl.add_argument("--review-note", default=None)
+    p_wl.add_argument("--modeling-model", default=None)
+    p_wl.add_argument("--reviewer-model", default=None)
+    p_wl.add_argument("--review-attached-files-json", default=None)
 
     p_p1 = sub.add_parser("update-p1", help="Update terminal ledger with P1 audit and independent review results")
     p_p1.add_argument("--workspace", required=True)
@@ -5412,24 +5983,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "update-p1":
         en_list = [s.strip() for s in args.enabled_stages.split(",") if s.strip()] or None
-        rev_obj: dict[str, Any] | None = None
-        if args.review_json:
-            rp = Path(args.review_json)
-            raw_rev = rp.read_text(encoding="utf-8") if rp.is_file() else args.review_json
-            try:
-                parsed_rev = json.loads(raw_rev)
-                if isinstance(parsed_rev, dict):
-                    rev_obj = parsed_rev
-            except Exception:
-                rev_obj = None
-        rev_att_list: list[dict[str, Any]] | None = None
-        if args.review_attached_files_json:
-            try:
-                parsed_att = json.loads(args.review_attached_files_json)
-                if isinstance(parsed_att, list):
-                    rev_att_list = [x for x in parsed_att if isinstance(x, dict)]
-            except Exception:
-                rev_att_list = None
+        rev_obj, rev_att_list, rev_err = _parse_cli_review_json_args(
+            args.review_json,
+            args.review_attached_files_json,
+        )
+        if rev_err is not None:
+            print(json.dumps({"status": "error", "message": rev_err}, ensure_ascii=False), file=sys.stderr)
+            return 1
         try:
             res = update_p1_ledger(
                 workspace_dir=args.workspace,
@@ -5448,10 +6008,10 @@ def main(argv: list[str] | None = None) -> int:
                 review_attached_files=rev_att_list,
                 run_id=args.run_id,
             )
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 1
-        out = {k: v for k, v in res.items() if k != "ledger"}
+        out = {k: v for k, v in res.items() if k not in ("ledger", "audit_missing_evidence_items")}
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
 
@@ -5551,6 +6111,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "write-ledger":
         f_list = [s.strip() for s in args.failed_stages.split(",") if s.strip()]
         en_list = [s.strip() for s in args.enabled_stages.split(",") if s.strip()] or None
+        wl_rev_obj, wl_att_list, wl_rev_err = _parse_cli_review_json_args(
+            args.review_json,
+            args.review_attached_files_json,
+        )
+        if wl_rev_err is not None:
+            print(json.dumps({"status": "error", "message": wl_rev_err}, ensure_ascii=False), file=sys.stderr)
+            return 1
         try:
             res = write_fallback_ledger(
                 workspace_dir=args.workspace,
@@ -5568,8 +6135,14 @@ def main(argv: list[str] | None = None) -> int:
                 reason=args.reason,
                 manual=args.manual,
                 enabled_stages=en_list,
+                review_result=wl_rev_obj,
+                review_mode=args.review_mode,
+                review_note=args.review_note,
+                modeling_model=args.modeling_model,
+                reviewer_model=args.reviewer_model,
+                review_attached_files=wl_att_list,
             )
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 1
         out = {k: v for k, v in res.items() if k != "ledger"}

@@ -1181,6 +1181,11 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 sys.path.insert(0, str(Path("/app")))
+from scripts.standalone.consistent_backup import (
+    check_external_main_bucket_empty,
+    resolve_builtin_minio_credentials,
+    resolve_external_main_storage_config,
+)
 from scripts.standalone.storage_config import configured_minio_init_buckets
 
 def _env(primary: str, *fallbacks: str, default: str = "") -> str:
@@ -1190,12 +1195,15 @@ def _env(primary: str, *fallbacks: str, default: str = "") -> str:
             return val
     return default
 
-endpoint = _env("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "DALTON_ASR_STORAGE_ENDPOINT_URL", "STORAGE_ENDPOINT_URL", "S3_ENDPOINT_URL", default="http://minio:9000").rstrip("/")
+ext_main = resolve_external_main_storage_config(os.environ)
+endpoint = _env("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "DALTON_ASR_STORAGE_ENDPOINT_URL", default="http://minio:9000").rstrip("/")
 allowed_init_buckets = set(configured_minio_init_buckets(os.environ))
-access_key = _env("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID", "DALTON_ASR_STORAGE_ACCESS_KEY_ID", "MINIO_ROOT_USER", "STORAGE_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID")
-secret_key = _env("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY", "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY", "MINIO_ROOT_PASSWORD", "STORAGE_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY")
-region = _env("DALTON_CHAT_UPLOAD_STORAGE_REGION", "DALTON_ASR_STORAGE_REGION", "STORAGE_REGION", "S3_REGION", default="us-east-1")
-addressing_style = _env("DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE", "DALTON_ASR_STORAGE_ADDRESSING_STYLE", "STORAGE_ADDRESSING_STYLE", default="path").lower()
+access_key, secret_key = resolve_builtin_minio_credentials(
+    os.environ,
+    allow_storage_fallback=(ext_main is None),
+)
+region = _env("DALTON_CHAT_UPLOAD_STORAGE_REGION", "DALTON_ASR_STORAGE_REGION", default="us-east-1")
+addressing_style = _env("DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE", "DALTON_ASR_STORAGE_ADDRESSING_STYLE", default="path").lower()
 
 if not access_key or not secret_key:
     print("ERROR: MinIO credentials missing in container environment.", file=sys.stderr)
@@ -1239,12 +1247,47 @@ for bucket in existing_buckets:
     if count > 0:
         non_empty.append((bucket, count))
 
-if unexpected_buckets or non_empty:
-    parts: list[str] = []
-    if unexpected_buckets:
-        parts.append("unexpected bucket(s): " + ", ".join(unexpected_buckets))
-    if non_empty:
-        parts.append("non-empty bucket(s): " + ", ".join(f"{b}({c})" for b, c in non_empty))
+parts: list[str] = []
+if unexpected_buckets:
+    parts.append("unexpected bucket(s): " + ", ".join(unexpected_buckets))
+if non_empty:
+    parts.append("non-empty bucket(s): " + ", ".join(f"{b}({c})" for b, c in non_empty))
+
+if ext_main is not None:
+    if not ext_main["access_key"] or not ext_main["secret_key"]:
+        print(
+            "ERROR: External main S3 credentials (STORAGE_ACCESS_KEY_ID / STORAGE_SECRET_ACCESS_KEY) are missing.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    ext_kwargs: dict[str, object] = {
+        "aws_access_key_id": ext_main["access_key"],
+        "aws_secret_access_key": ext_main["secret_key"],
+        "region_name": ext_main["region"],
+        "config": Config(
+            signature_version="s3v4",
+            s3={"addressing_style": ext_main["addressing_style"]},
+            connect_timeout=5,
+            read_timeout=30,
+            retries={"max_attempts": 5, "mode": "standard"},
+        ),
+    }
+    if ext_main["endpoint"]:
+        ext_kwargs["endpoint_url"] = ext_main["endpoint"]
+    ext_client = boto3.client("s3", **ext_kwargs)
+    try:
+        ext_empty, ext_detail = check_external_main_bucket_empty(
+            ext_client,
+            bucket=ext_main["bucket"],
+            key_prefix=ext_main["key_prefix"],
+        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if not ext_empty:
+        parts.append(ext_detail)
+
+if parts:
     print("; ".join(parts))
     sys.exit(10)
 
@@ -1285,9 +1328,16 @@ if [[ "$SKIP_MINIO" -eq 0 && "$STORAGE_ANY_CONFIGURED" -eq 1 && "$MINIO_ARCHIVE_
   MINIO_RESTORE_PY='
 from __future__ import annotations
 import hashlib, json, os, sys, tarfile
+from pathlib import Path
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+
+sys.path.insert(0, str(Path("/app")))
+from scripts.standalone.consistent_backup import (
+    resolve_builtin_minio_credentials,
+    resolve_external_main_storage_config,
+)
 
 CHUNK_BYTES = 1024 * 1024        # 1 MiB read/verify chunks
 PART_BYTES = 8 * 1024 * 1024     # 8 MiB multipart upload parts (>= S3 5 MiB min)
@@ -1300,11 +1350,14 @@ def _env(primary: str, *fallbacks: str, default: str = "") -> str:
             return val
     return default
 
-endpoint = _env("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "DALTON_ASR_STORAGE_ENDPOINT_URL", "STORAGE_ENDPOINT_URL", "S3_ENDPOINT_URL", default="http://minio:9000").rstrip("/")
-access_key = _env("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID", "DALTON_ASR_STORAGE_ACCESS_KEY_ID", "MINIO_ROOT_USER", "STORAGE_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID")
-secret_key = _env("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY", "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY", "MINIO_ROOT_PASSWORD", "STORAGE_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY")
-region = _env("DALTON_CHAT_UPLOAD_STORAGE_REGION", "DALTON_ASR_STORAGE_REGION", "STORAGE_REGION", "S3_REGION", default="us-east-1")
-addressing_style = _env("DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE", "DALTON_ASR_STORAGE_ADDRESSING_STYLE", "STORAGE_ADDRESSING_STYLE", default="path").lower()
+ext_main = resolve_external_main_storage_config(os.environ)
+endpoint = _env("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL", "DALTON_ASR_STORAGE_ENDPOINT_URL", default="http://minio:9000").rstrip("/")
+access_key, secret_key = resolve_builtin_minio_credentials(
+    os.environ,
+    allow_storage_fallback=(ext_main is None),
+)
+region = _env("DALTON_CHAT_UPLOAD_STORAGE_REGION", "DALTON_ASR_STORAGE_REGION", default="us-east-1")
+addressing_style = _env("DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE", "DALTON_ASR_STORAGE_ADDRESSING_STYLE", default="path").lower()
 
 if not access_key or not secret_key:
     print("ERROR: MinIO credentials missing in container environment.", file=sys.stderr)
@@ -1340,7 +1393,25 @@ if not source_buckets:
     primary = str(manifest.get("primary_bucket") or "").strip() or "chat-uploads"
     source_buckets.add(primary)
 
-client = boto3.client(
+ext_client = None
+ext_bucket = ext_main["bucket"] if ext_main is not None else ""
+ext_prefix = ext_main["key_prefix"] if ext_main is not None else ""
+if ext_main is not None and ext_bucket in source_buckets and ext_prefix:
+    out_of_prefix = sorted(
+        k
+        for (b, k) in manifest_by_pair
+        if b == ext_bucket and not k.startswith(ext_prefix)
+    )
+    if out_of_prefix:
+        print(
+            f"ERROR: Manifest contains {len(out_of_prefix)} object key(s) for external main bucket "
+            f"{ext_bucket!r} outside target prefix {ext_prefix!r} (sample={out_of_prefix[:10]}); "
+            "refusing to write any objects.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+builtin_client = boto3.client(
     "s3",
     endpoint_url=endpoint,
     aws_access_key_id=access_key,
@@ -1355,9 +1426,32 @@ client = boto3.client(
     ),
 )
 
-def ensure_private_bucket(bucket: str) -> None:
+if ext_main is not None and ext_bucket in source_buckets:
+    if not ext_main["access_key"] or not ext_main["secret_key"]:
+        print(
+            "ERROR: External main S3 credentials (STORAGE_ACCESS_KEY_ID / STORAGE_SECRET_ACCESS_KEY) are missing.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    ext_kwargs: dict[str, object] = {
+        "aws_access_key_id": ext_main["access_key"],
+        "aws_secret_access_key": ext_main["secret_key"],
+        "region_name": ext_main["region"],
+        "config": Config(
+            signature_version="s3v4",
+            s3={"addressing_style": ext_main["addressing_style"]},
+            connect_timeout=5,
+            read_timeout=120,
+            retries={"max_attempts": 5, "mode": "standard"},
+        ),
+    }
+    if ext_main["endpoint"]:
+        ext_kwargs["endpoint_url"] = ext_main["endpoint"]
+    ext_client = boto3.client("s3", **ext_kwargs)
+
+def ensure_private_bucket(s3_client: object, bucket: str) -> None:
     try:
-        client.head_bucket(Bucket=bucket)
+        s3_client.head_bucket(Bucket=bucket)  # type: ignore[attr-defined]
     except ClientError as exc:
         code = str(exc.response.get("Error", {}).get("Code", ""))
         status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) or 0)
@@ -1365,18 +1459,24 @@ def ensure_private_bucket(bucket: str) -> None:
             kwargs: dict[str, object] = {"Bucket": bucket}
             if region and region != "us-east-1":
                 kwargs["CreateBucketConfiguration"] = {"LocationConstraint": region}
-            client.create_bucket(**kwargs)
+            s3_client.create_bucket(**kwargs)  # type: ignore[attr-defined]
         else:
             raise
     try:
-        client.delete_bucket_policy(Bucket=bucket)
+        s3_client.delete_bucket_policy(Bucket=bucket)  # type: ignore[attr-defined]
     except ClientError as exc:
         code = str(exc.response.get("Error", {}).get("Code", ""))
         if code != "NoSuchBucketPolicy":
             raise
 
+clients_by_bucket: dict[str, object] = {}
 for b in sorted(source_buckets):
-    ensure_private_bucket(b)
+    if ext_client is not None and b == ext_bucket:
+        ext_client.head_bucket(Bucket=b)
+        clients_by_bucket[b] = ext_client
+    else:
+        ensure_private_bucket(builtin_client, b)
+        clients_by_bucket[b] = builtin_client
 
 def _read_exact(fp, max_bytes: int) -> bytes:
     parts: list[bytes] = []
@@ -1389,17 +1489,17 @@ def _read_exact(fp, max_bytes: int) -> bytes:
         remaining -= len(chunk)
     return b"".join(parts)
 
-def upload_streaming(bucket: str, key: str, fp, total_size: int, content_type: str) -> tuple[int, str]:
+def upload_streaming(s3_client: object, bucket: str, key: str, fp, total_size: int, content_type: str) -> tuple[int, str]:
     hasher = hashlib.sha256()
     written = 0
     if total_size <= PART_BYTES:
         buf = _read_exact(fp, total_size)
         hasher.update(buf)
         written = len(buf)
-        client.put_object(Bucket=bucket, Key=key, Body=buf, ContentType=content_type)
+        s3_client.put_object(Bucket=bucket, Key=key, Body=buf, ContentType=content_type)  # type: ignore[attr-defined]
         return written, hasher.hexdigest()
 
-    mpu = client.create_multipart_upload(Bucket=bucket, Key=key, ContentType=content_type)
+    mpu = s3_client.create_multipart_upload(Bucket=bucket, Key=key, ContentType=content_type)  # type: ignore[attr-defined]
     upload_id = mpu["UploadId"]
     etags: list[dict[str, object]] = []
     part_num = 1
@@ -1410,7 +1510,7 @@ def upload_streaming(bucket: str, key: str, fp, total_size: int, content_type: s
                 break
             hasher.update(part_bytes)
             written += len(part_bytes)
-            res = client.upload_part(
+            res = s3_client.upload_part(  # type: ignore[attr-defined]
                 Bucket=bucket,
                 Key=key,
                 UploadId=upload_id,
@@ -1419,7 +1519,7 @@ def upload_streaming(bucket: str, key: str, fp, total_size: int, content_type: s
             )
             etags.append({"ETag": res["ETag"], "PartNumber": part_num})
             part_num += 1
-        client.complete_multipart_upload(
+        s3_client.complete_multipart_upload(  # type: ignore[attr-defined]
             Bucket=bucket,
             Key=key,
             UploadId=upload_id,
@@ -1427,7 +1527,7 @@ def upload_streaming(bucket: str, key: str, fp, total_size: int, content_type: s
         )
     except Exception:
         try:
-            client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+            s3_client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)  # type: ignore[attr-defined]
         except Exception:
             pass
         raise
@@ -1466,13 +1566,25 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
         if (bucket, key) in uploaded_pairs:
             print(f"ERROR: Archive contains duplicate object {(bucket, key)!r}", file=sys.stderr)
             sys.exit(1)
+        if (
+            ext_client is not None
+            and bucket == ext_bucket
+            and ext_prefix
+            and not key.startswith(ext_prefix)
+        ):
+            print(
+                f"ERROR: Archive object {(bucket, key)!r} is outside external main target prefix "
+                f"{ext_prefix!r}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         meta = manifest_by_pair[(bucket, key)]
         content_type = (
             str(meta.get("content_type") or "").strip()
             or str((member.pax_headers or {}).get("DALTON.content_type") or "").strip()
             or "application/octet-stream"
         )
-        upload_streaming(bucket, key, fp, member.size, content_type)
+        upload_streaming(clients_by_bucket[bucket], bucket, key, fp, member.size, content_type)
         uploaded_pairs.add((bucket, key))
 
 expected_pairs = set(manifest_by_pair.keys())
@@ -1486,10 +1598,15 @@ if uploaded_pairs != expected_pairs:
     )
     sys.exit(1)
 
-# Post-import bucket listing check: actual key set across all restored buckets must match manifest exactly.
+# Post-import bucket listing check: actual key set across all restored buckets (scoped to
+# STORAGE_KEY_PREFIX on an external main bucket) must match manifest exactly.
 actual_pairs: set[tuple[str, str]] = set()
 for b in sorted(source_buckets):
-    for page in client.get_paginator("list_objects_v2").paginate(Bucket=b):
+    b_client = clients_by_bucket[b]
+    pag_kwargs: dict[str, object] = {"Bucket": b}
+    if ext_client is not None and b == ext_bucket and ext_prefix:
+        pag_kwargs["Prefix"] = ext_prefix
+    for page in b_client.get_paginator("list_objects_v2").paginate(**pag_kwargs):  # type: ignore[attr-defined]
         for entry in page.get("Contents") or []:
             k = str(entry.get("Key") or "")
             if k and k != RESTORE_MARKER_KEY:
@@ -1511,9 +1628,9 @@ for item in expected_objects:
     bucket = str(item["bucket"])
     key = str(item["key"])
     exp_size = int(item["size"])
-    exp_sha = str(item["sha256"])
+    exp_sha = str(item.get("archived_sha256") or item.get("sha256") or "")
     exp_ct = str(item.get("content_type") or "application/octet-stream")
-    resp = client.get_object(Bucket=bucket, Key=key)
+    resp = clients_by_bucket[bucket].get_object(Bucket=bucket, Key=key)  # type: ignore[attr-defined]
     body = resp["Body"]
     hasher = hashlib.sha256()
     got_size = 0
@@ -1609,7 +1726,8 @@ ok "Database '${CFG_DB_NAME}' migrated to current heads."
 # auto-resumed by `recover_incomplete_jobs`.
 RESTORE_HAS_TRANSCRIPTION=0
 RESTORE_ASR_VOLUME="${COMPOSE_PROJECT}_dalton-asr-jobs"
-if compose_cmd --profile transcription config --services 2>/dev/null | grep -qx "transcription"; then
+RESTORE_TRANSCRIPTION_SERVICES="$(compose_cmd --profile transcription config --services 2>/dev/null || true)"
+if grep -qx "transcription" <<< "$RESTORE_TRANSCRIPTION_SERVICES"; then
   RESTORE_HAS_TRANSCRIPTION=1
   RESTORE_ASR_CFG_JSON="$(compose_cmd --profile transcription config --format json 2>/dev/null || true)"
   if [[ -n "$RESTORE_ASR_CFG_JSON" ]]; then
@@ -1642,8 +1760,26 @@ print(str(vol.get("name") or ""))
     ok "Cleared /var/lib/dalton/asr_jobs volume."
   fi
 elif [[ -f "${BACKUP_DIR}/asr-jobs.tar.gz" ]]; then
-  err "Backup includes asr-jobs.tar.gz, but transcription service is not defined in Compose; refusing to start services."
-  exit 1
+  set +e
+  python3 - "${BACKUP_DIR}/asr-jobs.tar.gz" <<'PY'
+import sys, tarfile
+
+try:
+    with tarfile.open(sys.argv[1], "r:gz") as tf:
+        has_files = any(not m.isdir() for m in tf)
+except Exception as exc:
+    print(f"ERROR: Failed to inspect {sys.argv[1]}: {exc}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if has_files else 1)
+PY
+  ASR_ARCHIVE_HAS_FILES_RC=$?
+  set -e
+  if [[ "$ASR_ARCHIVE_HAS_FILES_RC" -eq 1 ]]; then
+    info "Skipping empty asr-jobs.tar.gz (no transcription job files in archive and transcription service is not defined in Compose)."
+  else
+    err "Backup includes asr-jobs.tar.gz, but transcription service is not defined in Compose; refusing to start services."
+    exit 1
+  fi
 fi
 
 # Converge restored inflight uploads and non-terminal transcription jobs BEFORE verification
@@ -1780,21 +1916,20 @@ try:
 except Exception:
     pass
 
-dedicated_ok = all(
-    (os.getenv(k) or "").strip()
-    for k in (
-        "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL",
-        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME",
-        "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID",
-        "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY",
-    )
-)
+raw_chat_ep = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL") or "").strip().rstrip("/")
+raw_chat_bucket = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME") or "").strip()
+raw_chat_ak = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID") or "").strip()
+raw_chat_sk = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY") or "").strip()
+if raw_chat_ep.lower() == "http://minio:9000":
+    raw_chat_ak = raw_chat_ak or (os.getenv("MINIO_ROOT_USER") or "").strip()
+    raw_chat_sk = raw_chat_sk or (os.getenv("MINIO_ROOT_PASSWORD") or "").strip()
+dedicated_ok = bool(raw_chat_ep and raw_chat_bucket and raw_chat_ak and raw_chat_sk)
 if dedicated_ok:
-    endpoint = _env("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL").rstrip("/")
-    bucket = _env("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME")
+    endpoint = raw_chat_ep
+    bucket = raw_chat_bucket
     prefix = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_KEY_PREFIX") or "").strip().strip("/")
-    access_key = _env("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID")
-    secret_key = _env("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY")
+    access_key = raw_chat_ak
+    secret_key = raw_chat_sk
     region = _env("DALTON_CHAT_UPLOAD_STORAGE_REGION", "DALTON_ASR_STORAGE_REGION", default="us-east-1")
     addressing_style = _env("DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE", "DALTON_ASR_STORAGE_ADDRESSING_STYLE", default="path").lower()
 else:
@@ -1902,6 +2037,24 @@ else:
       uv run --no-sync python -c "$MISSING_CHECK_PY" "$SKIPPED_UPLOADING_COUNT" "$KNOWN_MISSING_JSON"
   else
     ok "No active completed DB object references to verify (skipped ${SKIPPED_UPLOADING_COUNT} in-progress 'uploading' record(s))."
+  fi
+
+  # Full 17-consumer post-restore verification against manifest and restored target buckets (§6.1, §7.1 Step 3).
+  if [[ -n "$MINIO_MANIFEST_TMP" && -f "$MINIO_MANIFEST_TMP" ]]; then
+    info "Running full-consumer post-restore verification (storage_refs reconcile --verify-target-buckets)..."
+    REFS_RECONCILE_RUN_ARGS=(run --rm -T --no-deps)
+    REFS_RECONCILE_CLI_ARGS=(--verify-target-buckets --allow-external-main-with-builtin-aux)
+    if [[ "$RESTORE_HAS_TRANSCRIPTION" -eq 1 ]]; then
+      REFS_RECONCILE_RUN_ARGS+=(-v "${RESTORE_ASR_VOLUME}:/var/lib/dalton/asr_jobs:ro")
+      REFS_RECONCILE_CLI_ARGS+=(--asr-dir /var/lib/dalton/asr_jobs)
+    fi
+    if ! compose_cmd "${REFS_RECONCILE_RUN_ARGS[@]}" backend /bin/sh -c \
+        'set -e; _chat_ep="$(printf "%s" "${DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL:-}" | tr "[:upper:]" "[:lower:]" | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s:/*$::")"; if [ "$_chat_ep" = "http://minio:9000" ]; then export DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID="${DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID:-${MINIO_ROOT_USER:-}}"; export DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY="${DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY:-${MINIO_ROOT_PASSWORD:-}}"; fi; tmp_mf="$(mktemp /tmp/dalton-restore-manifest.XXXXXX.json)"; trap "rm -f \"$tmp_mf\"" EXIT; cat > "$tmp_mf"; uv run --no-sync python -m src.dalton.storage_refs reconcile --manifest "$tmp_mf" "$@"' \
+        -- "${REFS_RECONCILE_CLI_ARGS[@]}" < "$MINIO_MANIFEST_TMP"; then
+      err "Post-restore full-consumer storage_refs reconciliation failed; refusing to start services."
+      exit 1
+    fi
+    ok "Post-restore full-consumer storage_refs reconciliation passed."
   fi
 fi
 

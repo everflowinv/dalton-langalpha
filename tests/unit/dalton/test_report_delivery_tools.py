@@ -1567,7 +1567,11 @@ async def test_admin_notify_throttles_within_10_minutes_sends_per_target_and_dis
         "populate_automation_notify_state",
         create_autospec(notify_dispatch.populate_automation_notify_state, return_value=None),
     )
-    dismiss_resp = await automations_app.dismiss_execution(UUID(_AUTO_UUID), UUID(_EXEC_UUID), _OWNER)
+    from src.server.dependencies.principal import Principal
+
+    dismiss_resp = await automations_app.dismiss_execution(
+        _AUTO_UUID, UUID(_EXEC_UUID), Principal(user_id=_OWNER, auth="session")
+    )
     assert dismiss_resp.report_delivery_warning is None
 
 
@@ -5881,3 +5885,35 @@ async def test_ad5_r4_schedule_update_interleaved_with_report_delivery(
     assert exc_info.value.code == "conflict"
     assert captured_calls[-1]["expected_cv"] == 3
     assert "effective_kwargs" not in captured_calls[-1]
+
+
+def test_collect_only_instruction_without_automation_report_skips_missing_profile_warning() -> None:
+    """去掉否定短语后仅剩技能名时不告警；若仍有其他 automation_report 引用则照常告警。"""
+    collect_inst = (
+        "执行采集模式：完整读取 .agents/skills/dalton-china-consumer-weekly/SKILL.md，"
+        "只做其中的采集步骤……不成稿，不调用 automation_report，不归档，不写快照。最后回复 NO_REPLY。"
+    )
+    collect_backtick_inst = (
+        "按 .agents/skills/dalton-china-consumer-weekly/SKILL.md 只跑采集，"
+        "不调用 `automation_report`，最后回复 NO_REPLY。"
+    )
+    hybrid_refresh_inst = (
+        "按 .agents/skills/dalton-ai-app-weekly-monitor/SKILL.md 跑补库："
+        "成功时不调用 `automation_report`，最终回复只写 NO_REPLY；"
+        "遇到全局故障时立即停止并调用 `automation_report(failure_text=...)` 发告警。"
+    )
+    publish_inst = (
+        "完整读取 .agents/skills/dalton-china-consumer-weekly/SKILL.md，生成周报并调用 automation_report 发送。"
+    )
+
+    assert rd_svc.instruction_uses_report_skill(collect_inst) is True
+    assert rd_svc.build_missing_report_profile_warning(collect_inst, {}) is None
+    assert rd_svc.build_missing_report_profile_warning(collect_backtick_inst, {}) is None
+    assert (
+        rd_svc.build_missing_report_profile_warning(hybrid_refresh_inst, {})
+        == rd_svc.MISSING_REPORT_PROFILE_WARNING
+    )
+    assert (
+        rd_svc.build_missing_report_profile_warning(publish_inst, {})
+        == rd_svc.MISSING_REPORT_PROFILE_WARNING
+    )

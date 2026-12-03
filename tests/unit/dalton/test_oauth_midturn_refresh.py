@@ -102,8 +102,8 @@ def _kinds(events):
 @pytest.mark.asyncio
 async def test_401_refreshes_and_retries_same_model_without_fallback(events, resolver):
     primary = _oauth_model("claude-opus-5-5-oauth", "t0")
-    fallback = _FakeModel("gemini-4-argon-high-oauth")
-    mw = _mw(primary, [("gemini-4-argon-high-oauth", fallback)])
+    fallback = _FakeModel("gemini-4-neon-high-oauth")
+    mw = _mw(primary, [("gemini-4-neon-high-oauth", fallback)])
     seen = []
 
     async def handler(req):
@@ -166,8 +166,8 @@ async def test_non_oauth_client_falls_back_as_before(events, resolver):
 @pytest.mark.asyncio
 async def test_fallback_candidate_is_refreshed_too(events, resolver):
     primary = _FakeModel("deepseek-flash")
-    fallback = _oauth_model("gemini-4-argon-high-oauth", "t0")
-    mw = _mw(primary, [("gemini-4-argon-high-oauth", fallback)])
+    fallback = _oauth_model("gemini-4-neon-high-oauth", "t0")
+    mw = _mw(primary, [("gemini-4-neon-high-oauth", fallback)])
     seen = []
 
     async def handler(req):
@@ -177,7 +177,7 @@ async def test_fallback_candidate_is_refreshed_too(events, resolver):
         return "ok"
 
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
-    assert seen[-2:] == [("gemini-4-argon-high-oauth", "t0"), ("gemini-4-argon-high-oauth", "t1")]
+    assert seen[-2:] == [("gemini-4-neon-high-oauth", "t0"), ("gemini-4-neon-high-oauth", "t1")]
 
 
 @pytest.mark.asyncio

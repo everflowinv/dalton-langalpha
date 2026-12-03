@@ -1,5 +1,12 @@
 // DALTON-HOOK(company-automations): paged agent and script reads. No poll and no prefetch.
-import { useQuery, useQueryClient, type QueryObserverResult, type RefetchOptions } from '@tanstack/react-query';
+import { useMemo } from 'react';
+import {
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+  type QueryObserverResult,
+  type RefetchOptions,
+} from '@tanstack/react-query';
 import { apiErrorStatus } from '@/api/errors';
 import { useAuth } from '@/contexts/AuthContext';
 import { queryKeys } from '@/lib/queryKeys';
@@ -159,6 +166,110 @@ export function useAutomationReadList(args: AutomationReadListArgs = {}): Automa
     async () => (await listAutomationReads(filters)).data,
     (enabled ?? true) && !!userId,
   );
+}
+
+export interface AutomationReadInfiniteState {
+  tasks: AutomationRead[];
+  total: number;
+  hasNextPage: boolean;
+  remaining: number;
+  error: Error | null;
+  isError: boolean;
+  isLoading: boolean;
+  isFetching: boolean;
+  isFetchingNextPage: boolean;
+  isFetchNextPageError: boolean;
+  isSuccess: boolean;
+  hasData: boolean;
+  fetchNextPage: () => void;
+}
+
+const EMPTY_READS: AutomationRead[] = [];
+
+/** Progressive "load more" task list for one scope. Appends pages and clears cached rows on 403. */
+export function useAutomationReadInfiniteList(
+  args: Omit<AutomationReadListArgs, 'offset'> = {},
+): AutomationReadInfiniteState {
+  const { userId } = useAuth();
+  const queryClient = useQueryClient();
+  const { enabled, limit = 50, ...rest } = args;
+  const baseQuery = automationReadListQuery({ ...rest, limit, offset: 0 });
+  const queryKey = [...queryKeys.automations.readList(userId, baseQuery), 'infinite'] as const;
+  const active = (enabled ?? true) && !!userId;
+
+  const query = useInfiniteQuery({
+    queryKey,
+    enabled: active,
+    initialPageParam: 0,
+    queryFn: async ({ pageParam }) => {
+      const activeQuery = queryClient.getQueryCache().find({ queryKey, exact: true });
+      const request = activeQuery?.promise;
+      try {
+        return (await listAutomationReads({ ...rest, limit, offset: pageParam })).data;
+      } catch (error) {
+        const current = queryClient.getQueryCache().find({ queryKey, exact: true });
+        if (
+          isForbidden(error) &&
+          error instanceof Error &&
+          activeQuery &&
+          request &&
+          current === activeQuery &&
+          activeQuery.promise === request
+        ) {
+          activeQuery.setState({
+            data: undefined,
+            dataUpdatedAt: 0,
+            status: 'error',
+            error,
+          });
+        }
+        throw error;
+      }
+    },
+    getNextPageParam: (lastPage, allPages) => {
+      if (lastPage.automations.length === 0) return undefined;
+      const nextOffset = allPages.length * limit;
+      return nextOffset < lastPage.total ? nextOffset : undefined;
+    },
+  });
+
+  const forbidden = isForbidden(query.error);
+  const pages = !forbidden ? query.data?.pages : undefined;
+  const tasks = useMemo(() => {
+    if (!pages || pages.length === 0) return EMPTY_READS;
+    const seen = new Set<string>();
+    const merged: AutomationRead[] = [];
+    for (const page of pages) {
+      for (const task of page.automations) {
+        if (seen.has(task.automation_id)) continue;
+        seen.add(task.automation_id);
+        merged.push(task);
+      }
+    }
+    return merged;
+  }, [pages]);
+  const total = pages && pages.length > 0 ? pages[pages.length - 1].total : 0;
+  const fetchedEnd = (pages?.length ?? 0) * limit;
+  const hasNextPage = !forbidden && Boolean(query.hasNextPage);
+  const remaining = hasNextPage ? Math.max(1, total - fetchedEnd) : 0;
+
+  return {
+    tasks,
+    total,
+    hasNextPage,
+    remaining,
+    error: query.error,
+    isError: query.isError,
+    isLoading: query.isLoading,
+    isFetching: query.isFetching,
+    isFetchingNextPage: query.isFetchingNextPage,
+    isFetchNextPageError: query.isFetchNextPageError,
+    isSuccess: query.isSuccess && !forbidden,
+    hasData: !forbidden && pages !== undefined,
+    fetchNextPage: () => {
+      void query.fetchNextPage();
+    },
+  };
 }
 
 /** One task. An empty id does not request. */

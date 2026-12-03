@@ -2955,3 +2955,121 @@ async def decide(
             reason="preflight_error",
             signals=[],
         )
+
+
+STALE_FAILED_DISMISS_AGE = timedelta(hours=24)
+# Only healthy/quiet precheck skip reasons are eligible to auto-dismiss a stale
+# (>24h) failed execution. Error, timeout, budget, degraded-source, permission,
+# and binding-gate skips never dismiss prior failures.
+NORMAL_PRECHECK_SKIP_REASONS: frozenset[str] = frozenset(
+    {
+        "no_new_signals",
+        "triage_skip",
+        "already_claimed_by_concurrent_run",
+        "await_conclude",
+    }
+)
+
+
+def is_normal_precheck_skip(decision: Optional[PreflightResult]) -> bool:
+    """True only when ``decision`` represents a normal, non-error precheck skip."""
+    if decision is None or not decision.skip or decision.degraded_sources:
+        return False
+    reason = str(decision.reason or "").strip()
+    if reason in NORMAL_PRECHECK_SKIP_REASONS:
+        return True
+    if reason.startswith("体检完成"):
+        return True
+    return False
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+async def dismiss_stale_failed_execution(
+    automation_id: str,
+    *,
+    excluding_execution_id: str | None = None,
+) -> bool:
+    """Dismiss the latest non-skipped failed/timeout run when a normal precheck skips.
+
+    Only dismisses that latest non-skipped execution when ALL hold:
+    - ``status IN ('failed', 'timeout')`` and ``dismissed_at IS NULL``
+    - ``completed_at < current_precheck.created_at`` (never clears a failure
+      settled while this precheck firing waited or ran)
+    - ``completed_at <= NOW() - INTERVAL '24 hours'`` (keeps recent failures
+      visible in "needs attention" for 24 hours)
+    """
+    cleaned_auto_id = str(automation_id or "").strip()
+    cleaned_excl = str(excluding_execution_id or "").strip()
+    if not cleaned_auto_id or not cleaned_excl:
+        return False
+    from psycopg.rows import dict_row
+    from src.server.database import automation as auto_db
+    from src.server.database import automation_executions as exec_db
+    from src.server.database.pool import get_db_connection
+
+    try:
+        async with get_db_connection() as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    f"""
+                    WITH latest AS (
+                        SELECT e.automation_execution_id, e.status, e.dismissed_at, e.completed_at
+                        FROM automation_executions e
+                        WHERE e.automation_id = %s
+                          AND e.automation_execution_id <> %s
+                          AND e.status NOT IN {auto_db.UNSETTLED_STATUSES}
+                          AND {auto_db.not_a_server_skip("e")}
+                        ORDER BY e.created_at DESC, e.automation_execution_id DESC
+                        LIMIT 1
+                    )
+                    SELECT
+                        l.automation_execution_id,
+                        l.status,
+                        l.dismissed_at,
+                        l.completed_at,
+                        cur.created_at AS current_created_at
+                    FROM latest l
+                    JOIN automation_executions cur
+                      ON cur.automation_execution_id = %s
+                     AND cur.automation_id = %s
+                    WHERE l.status IN ('failed', 'timeout')
+                      AND l.dismissed_at IS NULL
+                      AND l.completed_at IS NOT NULL
+                      AND l.completed_at < cur.created_at
+                      AND l.completed_at <= NOW() - INTERVAL '24 hours'
+                    """,
+                    (cleaned_auto_id, cleaned_excl, cleaned_excl, cleaned_auto_id),
+                )
+                latest = await cur.fetchone()
+        if not latest:
+            return False
+        if latest.get("status") not in ("failed", "timeout"):
+            return False
+        if latest.get("dismissed_at") is not None:
+            return False
+        completed_at = latest.get("completed_at")
+        current_created_at = latest.get("current_created_at")
+        if not isinstance(completed_at, datetime) or not isinstance(current_created_at, datetime):
+            return False
+        completed_utc = _ensure_utc(completed_at)
+        current_created_utc = _ensure_utc(current_created_at)
+        if completed_utc >= current_created_utc:
+            return False
+        if (datetime.now(timezone.utc) - completed_utc) < STALE_FAILED_DISMISS_AGE:
+            return False
+        return await exec_db.dismiss_execution(
+            str(latest["automation_execution_id"]),
+            automation_id=cleaned_auto_id,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[DALTON_PREFLIGHT] dismiss_stale_failed_execution failed (automation_id=%s): %s",
+            cleaned_auto_id,
+            exc,
+        )
+        return False

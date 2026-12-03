@@ -86,7 +86,7 @@ class LocalBudgetPort:
         """Acquire or renew a cash budget lease for `run_ref` (G1.1 / P0N.6).
 
         Even when the main turn uses an OAuth subscription (`byok=True`), subagents
-        on cash models and background models (`deepseek-flash`) share the same lease
+        on cash models and pay-as-you-go background models share the same lease
         and spend cash credits. Therefore, `byok` never bypasses the daily USD cap.
 
         When ``conn`` is supplied, executes inside the caller's open transaction

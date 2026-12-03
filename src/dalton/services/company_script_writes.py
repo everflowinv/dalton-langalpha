@@ -406,8 +406,11 @@ def _script_snapshot(
     timezone: str,
 ) -> dict[str, Any]:
     """Store the definition's current notify values, not an effective route."""
+    storage_mode = str(row.get("notify_storage_mode") or "legacy").strip() or "legacy"
     routes = row.get("notify_routes")
-    if isinstance(routes, list):
+    if storage_mode != "task_row":
+        routes = None
+    elif isinstance(routes, list):
         routes = list(routes)
     values = {
         "enabled": enabled,

@@ -4322,18 +4322,38 @@ async def execute_claimed_host_run(
     )
 
 
-def build_data_task_notify_automation(job_key: str) -> dict[str, Any]:
+def build_data_task_notify_automation(
+    job_key: str,
+    *,
+    notify_storage_mode: str | None = None,
+    notify_enabled: bool | None = None,
+    notify_routes: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Construct the ``automation`` dict for an OC-1 data task notification (§5.1 item 2)."""
     cleaned = str(job_key).strip()
     if cleaned.lower().startswith("data:"):
         cleaned = cleaned[5:].strip()
     data_key = f"data:{cleaned}"
-    return {
+    automation: dict[str, Any] = {
         "automation_id": data_key,
         "name": data_key,
         "route_key": data_key,
         "metadata": {"dalton_kind": "data_task"},
     }
+    mode = str(notify_storage_mode or "").strip()
+    if mode == "task_row":
+        automation["notify_storage_mode"] = mode
+        if notify_enabled is not None:
+            automation["notify_enabled"] = bool(notify_enabled)
+        if notify_routes is not None:
+            automation["notify_routes"] = [
+                str(t).strip()
+                for t in notify_routes
+                if isinstance(t, str) and str(t).strip()
+            ]
+        else:
+            automation["notify_routes"] = []
+    return automation
 
 
 _STDOUT_NOTIFY_FALLBACK_JOB_KEYS: frozenset[str] = frozenset(
@@ -4859,6 +4879,8 @@ async def dispatch_data_task_run_notification(
     log_tail: str | None = None,
     task_enabled: bool = True,
     notify_enabled: bool = True,
+    notify_storage_mode: str | None = None,
+    notify_routes: Sequence[str] | None = None,
     path_map: DataTaskPathMap | None = None,
     evaluate_eligibility_fn: Callable[..., Awaitable[tuple[bool, str | None, list[str]]]] = evaluate_user_notify_eligibility,
     claim_target_fn: Callable[..., Awaitable[Any]] = claim_target_delivery,
@@ -4951,7 +4973,12 @@ async def dispatch_data_task_run_notification(
                 )
         return "skipped"
 
-    automation = build_data_task_notify_automation(job_key)
+    automation = build_data_task_notify_automation(
+        job_key,
+        notify_storage_mode=notify_storage_mode,
+        notify_enabled=notify_enabled,
+        notify_routes=notify_routes,
+    )
     data_key = str(automation["automation_id"])
 
     if is_dalton_local_auth_enabled():
@@ -5470,7 +5497,9 @@ async def dispatch_pending_data_task_notifications(
                    r.outbox_payload,
                    r.log_tail,
                    d.enabled AS task_enabled,
-                   d.notify_enabled AS notify_enabled
+                   d.notify_enabled AS notify_enabled,
+                   d.notify_storage_mode AS notify_storage_mode,
+                   d.notify_routes AS notify_routes
             FROM dalton_data_task_runs r
             LEFT JOIN dalton_data_task_defs d
               ON d.job_key = r.job_key
@@ -5491,6 +5520,8 @@ async def dispatch_pending_data_task_notifications(
         log_tail_val = _extract_field(row, "log_tail", 3)
         task_enabled_val = True
         notify_enabled_val = True
+        notify_storage_mode_val: str | None = None
+        notify_routes_val: Sequence[str] | None = None
         if isinstance(row, Mapping):
             if "task_enabled" in row:
                 task_enabled_val = bool(row.get("task_enabled"))
@@ -5498,9 +5529,18 @@ async def dispatch_pending_data_task_notifications(
                 task_enabled_val = bool(row.get("enabled"))
             if "notify_enabled" in row:
                 notify_enabled_val = bool(row.get("notify_enabled"))
+            if row.get("notify_storage_mode") is not None:
+                notify_storage_mode_val = str(row.get("notify_storage_mode") or "").strip() or None
+            raw_nr = row.get("notify_routes")
+            if isinstance(raw_nr, (list, tuple)):
+                notify_routes_val = list(raw_nr)
         elif isinstance(row, Sequence) and len(row) >= 6:
             task_enabled_val = bool(row[4])
             notify_enabled_val = bool(row[5])
+            if len(row) >= 7 and row[6] is not None:
+                notify_storage_mode_val = str(row[6]).strip() or None
+            if len(row) >= 8 and isinstance(row[7], (list, tuple)):
+                notify_routes_val = list(row[7])
 
         status = await dispatch_data_task_run_notification(
             conn,
@@ -5511,6 +5551,8 @@ async def dispatch_pending_data_task_notifications(
             log_tail=str(log_tail_val) if log_tail_val is not None else None,
             task_enabled=task_enabled_val,
             notify_enabled=notify_enabled_val,
+            notify_storage_mode=notify_storage_mode_val,
+            notify_routes=notify_routes_val,
             path_map=path_map,
             evaluate_eligibility_fn=evaluate_eligibility_fn,
             claim_target_fn=claim_target_fn,

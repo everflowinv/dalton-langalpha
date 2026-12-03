@@ -72,7 +72,7 @@ def test_skill_tool_calls_and_refs_valid() -> None:
     assert "researchdata.community" in tool_names
     assert "dalton_guidepoint.search_library" in tool_names
     assert "get_company_overview" in tool_names
-    assert "web_search" in tool_names
+    assert "WebSearch" in tool_names
     assert "WebFetch" in tool_names
     assert "feishu_create_doc" in tool_names
 

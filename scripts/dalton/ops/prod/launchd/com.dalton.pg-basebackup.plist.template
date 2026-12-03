@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  LaunchAgent template for daily PostgreSQL 18 incremental physical backup (04:30 local time,
-  staggered from com.dalton.pg-backup at 03:00 and com.dalton.db-offsite at 03:40).
+  LaunchAgent template for daily PostgreSQL 18 incremental physical backup (12:45 America/New_York,
+  staggered from com.dalton.pg-backup on Sunday 13:00, com.dalton.data-backup on Sunday 14:00, and
+  com.dalton.db-offsite on Sunday 14:30).
   Takes a full base backup on the first run of each ISO week and incremental backups on other days.
   Install to ~/Library/LaunchAgents/com.dalton.pg-basebackup.plist:
     1. Replace __REPO__, __HOME__, and __LOG_DIR__ with host paths.
@@ -39,9 +40,9 @@
     <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>
-        <integer>4</integer>
+        <integer>12</integer>
         <key>Minute</key>
-        <integer>30</integer>
+        <integer>45</integer>
     </dict>
     <key>StandardOutPath</key>
     <string>__LOG_DIR__/dalton-pg-basebackup.log</string>

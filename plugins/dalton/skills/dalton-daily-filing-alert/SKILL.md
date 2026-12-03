@@ -20,7 +20,7 @@ description: "无人值守的覆盖池公告日报：扫描美股 SEC 与中港�
 ## 分工与依赖
 
 - 美股扫描、正文补齐、分层、更正公告过滤、回购正文/摘要/导语生成和卡片版面由脚本完成。模型按脚本结果填写 `payload`（待渲染卡片的输入数据），保持重点区与例行区归类不变，不在 `payload` 中手写任何回购数字。
-- A 股和港股公告<!-- DALTON_CAP:cn_hk --><!-- DALTON_CAP:batch4_connectors -->在 `ExecuteCode`（代码执行工具）里调用 `dalton_cnhk.filings`（中港公告接口）取回<!-- DALTON_CAP_ELSE -->在 `ExecuteCode`（代码执行工具）里调用 `finance`（行情与公告接口）取回<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->通过 `web_search` 与 `web_fetch` 检索巨潮资讯网与港交所披露易公开公告页面取回<!-- /DALTON_CAP -->，写成一份 raw JSON（原始接口汇总数据）。`scan-cn-hk` 按窗口筛选、去重，写入 `id`（公告编号）、A 股正文（`body_excerpt` 正文摘录、`digest` 要点摘要、`ndr` 翌日披露结构化解析结果）以及回购校验结果 `buyback_results`（按公告 ID 或 URL 链接为键）。
+- A 股和港股公告<!-- DALTON_CAP:cn_hk --><!-- DALTON_CAP:batch4_connectors -->在 `ExecuteCode`（代码执行工具）里调用 `dalton_cnhk.filings`（中港公告接口）取回<!-- DALTON_CAP_ELSE -->在 `ExecuteCode`（代码执行工具）里调用 `finance`（行情与公告接口）取回<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->通过 `WebSearch` 与 `web_fetch` 检索巨潮资讯网与港交所披露易公开公告页面取回<!-- /DALTON_CAP -->，写成一份 raw JSON（原始接口汇总数据）。`scan-cn-hk` 按窗口筛选、去重，写入 `id`（公告编号）、A 股正文（`body_excerpt` 正文摘录、`digest` 要点摘要、`ndr` 翌日披露结构化解析结果）以及回购校验结果 `buyback_results`（按公告 ID 或 URL 链接为键）。
 - 港股及尚未完成解析的回购/翌日披露 PDF（便携式文档）由 `scripts/buyback_parse.py`（港交所/巨潮 FF305 翌日披露报表解析脚本，FF305 为港交所翌日披露报表编号）下载校验，并将结果写回同一份扫描输出文件（`--scan-output`）；解析时先用 `pdfplumber`，缺失时回退至 `pypdf`（均为 PDF 文本提取库），均缺失或校验失败时记录 `validated: false`（未通过校验）与 `error`（错误原因）。
 - 模型负责取回中港列表与 A 股正文、按规则运行扫描与 `buyback_parse.py`、撰写非回购摘要与精简 `payload`（回购条目只保留公告 `id`/`url` 与 `title` 标题、`date` 日期、`tag` 标签），再提交卡片。
 
@@ -105,7 +105,7 @@ finance(
 
 一次返回的条数等于 `limit` 时，把该代码的日期区间拆成更小的几段，用同样的 `route`、`operation`、`ticker`、`limit` 再调用，只改 `start` 和 `end`。每一段都放进 `calls`，`ticker` 保持不变；那次达到 `limit` 的原始调用省略，只放拆分后的各段。脚本按标题、日期和链接合并去重。某一段的条数仍然等于 `limit`，就继续拆这一段。已经拆到单独一天并且仍然等于 `limit` 时停止，该代码会标成截断，写进确认发送后的缺口说明。严禁编造未返回的公告。
 
-`finance` 的 `cn-hk` 只有列表，需要通过工具补取正文或解析 PDF。对 A 股公告的 `pdf_link`（公告链接）取正文；每条 A 股公告只调用一次 `WebFetch`（网页抓取工具）取回全文，即使标题里看不出翌日披露或回购也要取，正文开头可能才是翌日披露报表。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->对 `cn_hk` 里的每一个 `ticker`，通过公开公告通道（`web_search` 与 `web_fetch` 检索巨潮资讯网 `cninfo.com.cn`、港交所披露易 `site:hkexnews.hk` 或公司 IR 官网）按各条目自己的 `start`、`end` 日期范围检索法定公告列表与公告链接（`pdf_link`）。某只股票检索失败时，在 raw JSON 里把该代码标成 `ok: false` 并继续其余代码；严禁编造未返回的公告。
+`finance` 的 `cn-hk` 只有列表，需要通过工具补取正文或解析 PDF。对 A 股公告的 `pdf_link`（公告链接）取正文；每条 A 股公告只调用一次 `WebFetch`（网页抓取工具）取回全文，即使标题里看不出翌日披露或回购也要取，正文开头可能才是翌日披露报表。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->对 `cn_hk` 里的每一个 `ticker`，通过公开公告通道（`WebSearch` 与 `web_fetch` 检索巨潮资讯网 `cninfo.com.cn`、港交所披露易 `site:hkexnews.hk` 或公司 IR 官网）按各条目自己的 `start`、`end` 日期范围检索法定公告列表与公告链接（`pdf_link`）。某只股票检索失败时，在 raw JSON 里把该代码标成 `ok: false` 并继续其余代码；严禁编造未返回的公告。
 
 对 A 股公告的 `pdf_link`（公告链接）取正文；每条 A 股公告只调用一次 `WebFetch`（网页抓取工具）取回全文，即使标题里看不出翌日披露或回购也要取，正文开头可能才是翌日披露报表。<!-- /DALTON_CAP -->
 

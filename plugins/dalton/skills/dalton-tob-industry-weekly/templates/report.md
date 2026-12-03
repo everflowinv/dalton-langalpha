@@ -57,7 +57,7 @@
 
 ## 信源与数据口径
 
-- 数据源：美股 SEC filing（`finance` route `sec`）、A股与港股公告（`finance` route `cn-hk`）、AlphaEngine 纪要与卖方点评、`web_search`。
+- 数据源：美股 SEC filing（`finance` route `sec`）、A股与港股公告（`finance` route `cn-hk`）、AlphaEngine 纪要与卖方点评、`WebSearch`。
 - 时间窗：业绩窗口、信源窗口；AlphaEngine 只取最近 2 周。
 - 行情日期：`perf` 的 `price_as_of`。它早于请求日时，按 `price_as_of` 叙述。
 - 覆盖边界：香港时间 16:00 口径下，美股周五盘前或盘后业绩进下期。

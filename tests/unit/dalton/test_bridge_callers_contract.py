@@ -83,6 +83,10 @@ DOCUMENTED_TOOLS_CALL_EXCEPTIONS: dict[str, str] = {
         "Migrated OpenClaw downstream MCP gateway inside research_runtime: invokes upstream MCP servers "
         "(per data_sources.json) rather than calling Dalton's HTTP bridge route contract."
     ),
+    "scripts/dalton/research_runtime/extra_plugins/dalton-wechat-mp/sync.py": (
+        "Extra plugin sync job inside research_runtime: calls the local AlphaEngine MCP tools directly "
+        "over local HTTP (same as the TMTB sync) rather than Dalton's HTTP bridge route contract."
+    ),
     "scripts/dalton/research_runtime/scripts/tmtb_alphaengine_sync.py": (
         "Migrated OpenClaw TMTB AlphaEngine sync helper inside research_runtime: calls upstream AlphaEngine "
         "MCP tools directly over local HTTP/stdio rather than Dalton's HTTP bridge route contract."

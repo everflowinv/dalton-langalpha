@@ -148,6 +148,8 @@ _CLEAR_CAP_ENV_VARS: tuple[str, ...] = (
     "DALTON_OPS_JOBS_VIA_BRIDGE",
     "DALTON_OPS_STATUS_FILE",
     "DALTON_RESEARCHDATA_URL",
+    "DALTON_RESEARCH_HOST_URL",
+    "DALTON_RESEARCH_HOST_BASE_URL",
     "DALTON_BRIDGE_URL",
     "DALTON_BRIDGE_TOKEN",
     "DALTON_BRIDGE_ADMIN_TOKEN",
@@ -285,10 +287,12 @@ class TestCapabilityRegistry:
         _clean_cap_env(monkeypatch, app_env=app_env)
         caps = effective_capabilities()
         expected = frozenset(CapabilityId) - {
+            CapabilityId.BBG,
             CapabilityId.TRANSCRIPTION,
             CapabilityId.UPSTREAM_RESEARCH_SKILLS,
         }
         assert caps == expected
+        assert has_capability(CapabilityId.BBG) is False
         assert has_capability(CapabilityId.TRANSCRIPTION) is False
         assert has_capability(CapabilityId.UPSTREAM_RESEARCH_SKILLS) is False
         assert has_capability(CapabilityId.PROBLEM_REPORTS) is True

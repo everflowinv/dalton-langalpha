@@ -36,7 +36,8 @@ import type { ScriptSchedulePatch } from './components/ScriptScheduleForm';
 import Starters from './components/Starters';
 import { useAutomations } from './hooks/useAutomations';
 import { useAutomationMutations } from './hooks/useAutomationMutations';
-import { useAutomationRead, useAutomationReadList } from './hooks/useAutomationReads';
+// DALTON-HOOK(automations-ux): progressive load-more per scope plus unpaginated cross-scope attention reads
+import { useAutomationRead, useAutomationReadInfiniteList, useAutomationReadList } from './hooks/useAutomationReads';
 import { useOrderedGroups } from './hooks/useOrderedGroups';
 import { recentRunsQuery } from './hooks/useRecentRuns';
 import { useWatchedReadings } from './hooks/useWatchedReadings';
@@ -49,12 +50,33 @@ import {
   isCompanyTask,
   isForbiddenError,
   isScriptTask,
+  manageTaskCensus,
+  taskNeedsAttention,
   type ManageTask,
 } from './utils/taskKind';
 import { AUTOMATION_TEMPLATES, type TemplateId, applyTemplate } from './utils/templates';
-import type { Automation } from '@/types/automation';
+import type { AutomationRead } from '@/types/automation';
 import { usePageTabLeaveGuard } from '@/components/PageTabs/usePageTabLeaveGuard';
 import './Automations.css';
+
+function collectScopeAttention(
+  attentionRows: readonly AutomationRead[] | undefined,
+  pageRows: readonly AutomationRead[],
+): AutomationRead[] {
+  const seen = new Set<string>();
+  const merged: AutomationRead[] = [];
+  const append = (rows: readonly AutomationRead[] | undefined) => {
+    if (!rows) return;
+    for (const task of rows) {
+      if (seen.has(task.automation_id) || !taskNeedsAttention(task)) continue;
+      seen.add(task.automation_id);
+      merged.push(task);
+    }
+  };
+  append(attentionRows);
+  append(pageRows);
+  return merged;
+}
 
 const VIEW_STORAGE_KEY = 'automations:view';
 
@@ -92,18 +114,6 @@ type ConfigConflict = {
   /** Detail cached at that moment. A failed refetch keeps this same page. */
   seenData: unknown;
 };
-
-function lastFilledOffset(total: number): number {
-  if (!Number.isFinite(total) || total <= 0) return 0;
-  return Math.floor((total - 1) / MANAGE_PAGE_SIZE) * MANAGE_PAGE_SIZE;
-}
-
-/** The offset to store when a successful page is past the last filled one, or null when it already fits. */
-function clampedScopeOffset(offset: number, total: number | null): number | null {
-  if (total == null) return null;
-  const last = lastFilledOffset(total);
-  return offset > last ? last : null;
-}
 
 // DALTON-HOOK(company-automations): a refused company run list drops that user's company lists and that task's cached reads.
 function forbidCompanyTaskReads(queryClient: QueryClient, userId: string | null, automationId: string) {
@@ -244,17 +254,11 @@ export default function Automations() {
     notifyOnChangeProps: ['isPending'],
   });
 
-  // DALTON-HOOK(company-automations): each scope has its own offset. A company draft records the detail version it opened with.
+  // DALTON-HOOK(automations-ux): each scope appends pages via load more; cross-scope attention loads independently.
   const [form, setForm] = useState<FormMode | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ManageTask | null>(null);
   const [draftDirty, setDraftDirty] = useState(false);
   const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
-  const [offsets, setOffsets] = useState<Record<ScopeName, number>>({ company: 0, personal: 0, research_tracking: 0 });
-  const [deletedOffsets, setDeletedOffsets] = useState<Record<ScopeName, number>>({
-    company: 0,
-    personal: 0,
-    research_tracking: 0,
-  });
   const [recycleOpen, setRecycleOpen] = useState<Record<ScopeName, boolean>>({
     company: false,
     personal: false,
@@ -272,13 +276,11 @@ export default function Automations() {
   } | null>(null);
   const [deliveryConfirmSubmitting, setDeliveryConfirmSubmitting] = useState(false);
   const [deliveryConfirmError, setDeliveryConfirmError] = useState<string | null>(null);
-  // True once manage has shown settled groups, so one group's next page does not replace the whole view.
+  // True once manage has shown settled groups, so loading more in one group does not replace the whole view.
   const manageSettled = useRef(false);
 
   if (userId !== scopeUser) {
     setScopeUser(userId);
-    setOffsets({ company: 0, personal: 0, research_tracking: 0 });
-    setDeletedOffsets({ company: 0, personal: 0, research_tracking: 0 });
     setRecycleOpen({ company: false, personal: false, research_tracking: false });
     setStandInId(null);
     setEditVersion(null);
@@ -295,57 +297,99 @@ export default function Automations() {
   // single-user OSS modes resolve as internal and still ask.
   const companyHiddenByTier = !identity.isInternal;
   const companyReadsOn = manageOn && !callerTierPending && !companyHiddenByTier;
-  const companyQuery = useAutomationReadList({
+  // DALTON-HOOK(automations-ux): also probe company scope when personal feed is empty so company-only members see the view switcher.
+  const companyProbeOn = !callerTierPending && !companyHiddenByTier && (manageOn || (loaded && automations.length === 0));
+  const companyQuery = useAutomationReadInfiniteList({
     scope: 'company',
     limit: MANAGE_PAGE_SIZE,
-    offset: offsets.company,
-    enabled: companyReadsOn,
+    enabled: companyProbeOn,
   });
-  const personalQuery = useAutomationReadList({
+  const personalQuery = useAutomationReadInfiniteList({
     scope: 'personal',
     limit: MANAGE_PAGE_SIZE,
-    offset: offsets.personal,
     enabled: manageOn,
   });
-  const researchQuery = useAutomationReadList({
+  const researchQuery = useAutomationReadInfiniteList({
     scope: 'research_tracking',
     limit: MANAGE_PAGE_SIZE,
-    offset: offsets.research_tracking,
     enabled: manageOn,
+  });
+  // DALTON-HOOK(automations-ux): fetch all Needs attention items per visible scope in one unpaginated read (server cap 300).
+  const companyAttention = useAutomationReadList({
+    scope: 'company',
+    status: 'attention',
+    enabled: companyReadsOn && !isForbiddenError(companyQuery.error),
+  });
+  const personalAttention = useAutomationReadList({
+    scope: 'personal',
+    status: 'attention',
+    enabled: manageOn && !isForbiddenError(personalQuery.error),
+  });
+  const researchAttention = useAutomationReadList({
+    scope: 'research_tracking',
+    status: 'attention',
+    enabled: manageOn && !isForbiddenError(researchQuery.error),
   });
   // Recycle counts for groups this caller can see are requested with the live lists, before a bin is opened.
   // An external member, and a failed credentials read, do not request the company list or its bin.
-  const companyDeleted = useAutomationReadList({
+  const companyDeleted = useAutomationReadInfiniteList({
     scope: 'company',
     limit: MANAGE_PAGE_SIZE,
-    offset: deletedOffsets.company,
     includeDeleted: true,
     enabled: companyReadsOn && !isForbiddenError(companyQuery.error),
   });
-  const personalDeleted = useAutomationReadList({
+  const personalDeleted = useAutomationReadInfiniteList({
     scope: 'personal',
     limit: MANAGE_PAGE_SIZE,
-    offset: deletedOffsets.personal,
     includeDeleted: true,
     enabled: manageOn && !isForbiddenError(personalQuery.error),
   });
-  const researchDeleted = useAutomationReadList({
+  const researchDeleted = useAutomationReadInfiniteList({
     scope: 'research_tracking',
     limit: MANAGE_PAGE_SIZE,
-    offset: deletedOffsets.research_tracking,
     includeDeleted: true,
     enabled: manageOn && !isForbiddenError(researchQuery.error),
   });
 
-  const companyForbidden = isForbiddenError(companyQuery.error);
+  const companyForbidden = isForbiddenError(companyQuery.error) || isForbiddenError(companyAttention.error);
   const personalForbidden = isForbiddenError(personalQuery.error);
   const researchForbidden = isForbiddenError(researchQuery.error);
   // A refused company list, an external member, and a failed credentials read omit the whole company group.
   const hideCompany = companyHiddenByTier || companyForbidden;
   // DALTON-HOOK(company-automations): a 503 keeps the last authorized rows. A 403 drops that scope.
-  const companyTasks = !hideCompany && companyQuery.data ? companyQuery.data.automations : [];
-  const personalTasks = !personalForbidden && personalQuery.data ? personalQuery.data.automations : [];
-  const researchTasks = !researchForbidden && researchQuery.data ? researchQuery.data.automations : [];
+  const companyTasks = !hideCompany ? companyQuery.tasks : [];
+  const personalTasks = !personalForbidden ? personalQuery.tasks : [];
+  const researchTasks = !researchForbidden ? researchQuery.tasks : [];
+  // DALTON-HOOK(automations-ux): merge unpaginated attention reads with loaded scope pages, filtered by taskNeedsAttention and deduped.
+  const companyAttentionTasks = useMemo(
+    () => (hideCompany ? [] : collectScopeAttention(companyAttention.data?.automations, companyTasks)),
+    [hideCompany, companyAttention.data?.automations, companyTasks],
+  );
+  const personalAttentionTasks = useMemo(
+    () => (personalForbidden ? [] : collectScopeAttention(personalAttention.data?.automations, personalTasks)),
+    [personalForbidden, personalAttention.data?.automations, personalTasks],
+  );
+  const researchAttentionTasks = useMemo(
+    () => (researchForbidden ? [] : collectScopeAttention(researchAttention.data?.automations, researchTasks)),
+    [researchForbidden, researchAttention.data?.automations, researchTasks],
+  );
+  const attentionTasks = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: AutomationRead[] = [];
+    for (const list of [companyAttentionTasks, personalAttentionTasks, researchAttentionTasks]) {
+      for (const task of list) {
+        if (seen.has(task.automation_id)) continue;
+        seen.add(task.automation_id);
+        merged.push(task);
+      }
+    }
+    return merged;
+  }, [companyAttentionTasks, personalAttentionTasks, researchAttentionTasks]);
+  const attentionTruncated =
+    (!hideCompany && Boolean(companyAttention.data?.truncated)) ||
+    (!personalForbidden && Boolean(personalAttention.data?.truncated)) ||
+    (!researchForbidden && Boolean(researchAttention.data?.truncated));
+  const hasCompanyTasks = !hideCompany && companyQuery.total > 0;
   // While the tier is loading, company is not settled, so the page stays on its skeleton.
   const companyListSettled = callerTierPending
     ? false
@@ -356,66 +400,41 @@ export default function Automations() {
     (researchQuery.isSuccess || researchQuery.isError);
   if (!manageOn) manageSettled.current = false;
   else if (listsReady) manageSettled.current = true;
-  const settledTotal = (
-    query: { isSuccess: boolean; data?: { total: number } | undefined },
-    forbidden: boolean,
-  ): number | null => (query.isSuccess && !forbidden && query.data ? query.data.total : null);
-  const companyNext = clampedScopeOffset(offsets.company, settledTotal(companyQuery, companyForbidden));
-  const personalNext = clampedScopeOffset(offsets.personal, settledTotal(personalQuery, personalForbidden));
-  const researchNext = clampedScopeOffset(offsets.research_tracking, settledTotal(researchQuery, researchForbidden));
-  const pastEnd = companyNext != null || personalNext != null || researchNext != null;
-  if (pastEnd) {
-    setOffsets({
-      company: companyNext ?? offsets.company,
-      personal: personalNext ?? offsets.personal,
-      research_tracking: researchNext ?? offsets.research_tracking,
-    });
-  }
-  const deletedCompanyNext = recycleOpen.company
-    ? clampedScopeOffset(deletedOffsets.company, settledTotal(companyDeleted, companyForbidden))
-    : null;
-  const deletedPersonalNext = recycleOpen.personal
-    ? clampedScopeOffset(deletedOffsets.personal, settledTotal(personalDeleted, personalForbidden))
-    : null;
-  const deletedResearchNext = recycleOpen.research_tracking
-    ? clampedScopeOffset(deletedOffsets.research_tracking, settledTotal(researchDeleted, researchForbidden))
-    : null;
-  if (deletedCompanyNext != null || deletedPersonalNext != null || deletedResearchNext != null) {
-    setDeletedOffsets({
-      company: deletedCompanyNext ?? deletedOffsets.company,
-      personal: deletedPersonalNext ?? deletedOffsets.personal,
-      research_tracking: deletedResearchNext ?? deletedOffsets.research_tracking,
-    });
-  }
   const personalGroups = useOrderedGroups(asAutomations(personalTasks));
   const researchGroups = useOrderedGroups(asAutomations(researchTasks));
-  const pool = useMemo(
-    () => {
-      const deletedRows = (open: boolean, rows: ManageTask[] | undefined) => (open && rows ? rows : []);
-      return [
-      ...companyTasks,
-      ...personalTasks,
-      ...researchTasks,
-      ...deletedRows(recycleOpen.company && !hideCompany, companyDeleted.data?.automations),
-      ...deletedRows(recycleOpen.personal && !personalForbidden, personalDeleted.data?.automations),
-      ...deletedRows(recycleOpen.research_tracking && !researchForbidden, researchDeleted.data?.automations),
-      ];
-    },
-    [
-      companyTasks,
-      personalTasks,
-      researchTasks,
-      recycleOpen,
-      hideCompany,
-      personalForbidden,
-      researchForbidden,
-      companyDeleted.data,
-      personalDeleted.data,
-      researchDeleted.data,
-    ],
-  );
-  const fallback = companyTasks[0] ?? personalGroups[0]?.items[0] ?? researchGroups[0]?.items[0];
-  // DALTON-HOOK(company-automations): paging one group keeps the task already standing in for the pane.
+  const uniqueLiveTasks = useMemo(() => {
+    const seen = new Set<string>();
+    const all: AutomationRead[] = [];
+    for (const list of [attentionTasks, companyTasks, personalTasks, researchTasks]) {
+      for (const task of list) {
+        if (seen.has(task.automation_id)) continue;
+        seen.add(task.automation_id);
+        all.push(task);
+      }
+    }
+    return all;
+  }, [attentionTasks, companyTasks, personalTasks, researchTasks]);
+  const manageCensus = useMemo(() => manageTaskCensus(uniqueLiveTasks), [uniqueLiveTasks]);
+  const pool = useMemo(() => {
+    const deletedRows = (open: boolean, rows: readonly ManageTask[]) => (open ? rows : []);
+    return [
+      ...uniqueLiveTasks,
+      ...deletedRows(recycleOpen.company && !hideCompany, companyDeleted.tasks),
+      ...deletedRows(recycleOpen.personal && !personalForbidden, personalDeleted.tasks),
+      ...deletedRows(recycleOpen.research_tracking && !researchForbidden, researchDeleted.tasks),
+    ];
+  }, [
+    uniqueLiveTasks,
+    recycleOpen,
+    hideCompany,
+    personalForbidden,
+    researchForbidden,
+    companyDeleted.tasks,
+    personalDeleted.tasks,
+    researchDeleted.tasks,
+  ]);
+  const fallback = attentionTasks[0] ?? companyTasks[0] ?? personalGroups[0]?.items[0] ?? researchGroups[0]?.items[0];
+  // DALTON-HOOK(company-automations): loading more in one group keeps the task already standing in for the pane.
   const showStandIn = manageOn && !selectedId && !runId && (listsReady || standInId != null);
   const remembered = standInId ? pool.find((task) => task.automation_id === standInId) : undefined;
   const standIn = showStandIn ? remembered ?? (listsReady ? fallback : undefined) : undefined;
@@ -428,22 +447,22 @@ export default function Automations() {
 
   const deletedRow = useCallback(
     (id: string): ManageTask | undefined => {
-      const from = (open: boolean, hidden: boolean, rows: readonly ManageTask[] | undefined) => {
-        if (!open || hidden || !rows) return undefined;
+      const from = (open: boolean, hidden: boolean, rows: readonly ManageTask[]) => {
+        if (!open || hidden) return undefined;
         return rows.find((task) => task.automation_id === id);
       };
       return (
-        from(recycleOpen.company, hideCompany, companyDeleted.data?.automations) ??
-        from(recycleOpen.personal, personalForbidden, personalDeleted.data?.automations) ??
-        from(recycleOpen.research_tracking, researchForbidden, researchDeleted.data?.automations)
+        from(recycleOpen.company, hideCompany, companyDeleted.tasks) ??
+        from(recycleOpen.personal, personalForbidden, personalDeleted.tasks) ??
+        from(recycleOpen.research_tracking, researchForbidden, researchDeleted.tasks)
       );
     },
     [
       recycleOpen,
       hideCompany,
-      companyDeleted.data,
-      personalDeleted.data,
-      researchDeleted.data,
+      companyDeleted.tasks,
+      personalDeleted.tasks,
+      researchDeleted.tasks,
       personalForbidden,
       researchForbidden,
     ],
@@ -886,15 +905,20 @@ export default function Automations() {
   const taskScope = useCallback((id: string): ScopeName | null => {
     const has = (tasks: readonly { automation_id: string }[] | undefined) =>
       !!tasks?.some((task) => task.automation_id === id);
-    if (!hideCompany && (has(companyTasks) || has(companyDeleted.data?.automations))) return 'company';
-    if (has(personalTasks) || has(personalDeleted.data?.automations)) return 'personal';
-    if (has(researchTasks) || has(researchDeleted.data?.automations)) return 'research_tracking';
+    if (!hideCompany && (has(companyTasks) || has(companyDeleted.tasks))) return 'company';
+    if (has(personalTasks) || has(personalDeleted.tasks)) return 'personal';
+    if (has(researchTasks) || has(researchDeleted.tasks)) return 'research_tracking';
+    // DALTON-HOOK(automations-ux): resolve scope for off-page attention items as well
+    const pinned = attentionTasks.find((task) => task.automation_id === id);
+    if (pinned && (pinned.scope === 'company' || pinned.scope === 'personal' || pinned.scope === 'research_tracking')) {
+      return pinned.scope;
+    }
     if (openDetail?.automation_id === id) {
       const scope = openDetail.scope;
       if (scope === 'company' || scope === 'personal' || scope === 'research_tracking') return scope;
     }
     return null;
-  }, [hideCompany, companyTasks, personalTasks, researchTasks, companyDeleted.data, personalDeleted.data, researchDeleted.data, openDetail]);
+  }, [hideCompany, companyTasks, personalTasks, researchTasks, attentionTasks, companyDeleted.tasks, personalDeleted.tasks, researchDeleted.tasks, openDetail]);
 
   const handleRestored = useCallback(
     (id: string) => {
@@ -905,93 +929,91 @@ export default function Automations() {
     [taskScope],
   );
 
+  // DALTON-HOOK(automations-ux): build progressive load-more ScopePage descriptors from infinite scope queries
   const scopePage = (
     scope: ScopeName,
     titleKey: string,
     liveTasks: ScopePage['tasks'],
-    liveQuery: {
-      data?: { total: number; automations?: ScopePage['tasks'] } | undefined;
-      isLoading: boolean;
-      isFetching: boolean;
-      isSuccess: boolean;
-      isError: boolean;
-    },
+    liveQuery: ReturnType<typeof useAutomationReadInfiniteList>,
     forbidden: boolean,
-    deletedQuery: {
-      data?: { total: number; automations: ScopePage['tasks'] } | undefined;
-      isLoading: boolean;
-      isFetching: boolean;
-      isSuccess: boolean;
-      isError: boolean;
-    },
+    deletedQuery: ReturnType<typeof useAutomationReadInfiniteList>,
+    scopeAttentionCount: number,
   ): ScopePage => {
     const open = recycleOpen[scope] && !forbidden;
     const query = open ? deletedQuery : liveQuery;
-    const tasks = open ? deletedQuery.data?.automations ?? [] : liveTasks;
-    const pageData = forbidden ? undefined : query.data;
-    const retained = pageData != null;
+    const tasks = open ? deletedQuery.tasks : liveTasks;
+    const retained = !forbidden && query.hasData;
     return {
       scope,
       titleKey,
       tasks: retained ? tasks : [],
-      total: retained ? pageData.total : 0,
-      offset: open ? deletedOffsets[scope] : offsets[scope],
+      total: retained ? query.total : 0,
+      attentionCount: open ? 0 : scopeAttentionCount,
+      hasMore: retained && query.hasNextPage,
+      remaining: retained ? query.remaining : 0,
       isLoading: !forbidden && !retained && (query.isLoading || (query.isFetching && !query.isSuccess)),
+      isLoadingMore: !forbidden && query.isFetchingNextPage,
+      isLoadMoreError: !forbidden && retained && query.isFetchNextPageError,
       isForbidden: forbidden,
       isError: !forbidden && query.isError && !retained,
-      recycleCount: !forbidden && deletedQuery.isSuccess && deletedQuery.data ? deletedQuery.data.total : 0,
+      // DALTON-HOOK(automations-ux): progressive in-group load-more callback and per-scope attention count
+      onLoadMore: () => query.fetchNextPage(),
+      recycleCount: !forbidden && deletedQuery.isSuccess ? deletedQuery.total : 0,
       recycleReady: !forbidden && deletedQuery.isSuccess,
       recycleOpen: open,
       showingDeleted: open,
       onToggleRecycle: () => setRecycleOpen((current) => ({ ...current, [scope]: !current[scope] })),
-      onOffset: (offset) => {
-        if (open) {
-          setDeletedOffsets((current) => (current[scope] === offset ? current : { ...current, [scope]: offset }));
-          return;
-        }
-        const apply = () => setOffsets((current) => (current[scope] === offset ? current : { ...current, [scope]: offset }));
-        const editingId = form?.kind === 'edit' ? form.automationId : null;
-        // Paging the open stand-in's own group changes which task is on screen.
-        if (editingId && !selectedId && !runId && taskScope(editingId) === scope) {
-          leaveForm(() => {
-            setForm(null);
-            setConflict(null);
-            setDraftDirty(false);
-            setEditVersion(null);
-            apply();
-          });
-          return;
-        }
-        apply();
-      },
     };
   };
 
   const pages: ScopePage[] = [
-    scopePage('company', 'automation:groupCompany', companyTasks, companyQuery, companyForbidden, companyDeleted),
-    scopePage('personal', 'automation:groupMine', personalTasks, personalQuery, personalForbidden, personalDeleted),
-    scopePage('research_tracking', 'automation:groupResearch', researchTasks, researchQuery, researchForbidden, researchDeleted),
+    scopePage(
+      'company',
+      'automation:groupCompany',
+      companyTasks,
+      companyQuery,
+      companyForbidden,
+      companyDeleted,
+      companyAttentionTasks.length,
+    ),
+    scopePage(
+      'personal',
+      'automation:groupMine',
+      personalTasks,
+      personalQuery,
+      personalForbidden,
+      personalDeleted,
+      personalAttentionTasks.length,
+    ),
+    scopePage(
+      'research_tracking',
+      'automation:groupResearch',
+      researchTasks,
+      researchQuery,
+      researchForbidden,
+      researchDeleted,
+      researchAttentionTasks.length,
+    ),
   ].filter((page) => page.scope !== 'company' || !hideCompany);
 
-  const visibleCount = companyTasks.length + personalTasks.length + researchTasks.length;
+  const visibleCount = companyTasks.length + personalTasks.length + researchTasks.length + attentionTasks.length;
   const deletedCount =
-    (companyHiddenByTier || companyForbidden ? 0 : companyDeleted.data?.total ?? 0) +
-    (personalForbidden ? 0 : personalDeleted.data?.total ?? 0) +
-    (researchForbidden ? 0 : researchDeleted.data?.total ?? 0);
+    (companyHiddenByTier || companyForbidden ? 0 : companyDeleted.total) +
+    (personalForbidden ? 0 : personalDeleted.total) +
+    (researchForbidden ? 0 : researchDeleted.total);
   const binsSettled =
     (companyHiddenByTier || companyForbidden || companyDeleted.isSuccess || companyDeleted.isError) &&
     (personalForbidden || personalDeleted.isSuccess || personalDeleted.isError) &&
     (researchForbidden || researchDeleted.isSuccess || researchDeleted.isError);
   // DALTON-HOOK(company-automations): starters only when every visible group loaded empty on its real page.
-  // A refused company list hides that group. Another failed read, or an offset past the last filled page, keeps its group.
+  // A refused company list hides that group. Another failed read keeps its group.
   // A recycle bin with rows keeps the groups too, so those rows can be restored.
   const liveEmptySuccess =
     !callerTierPending &&
     (companyHiddenByTier || companyQuery.isSuccess) &&
     personalQuery.isSuccess &&
     researchQuery.isSuccess &&
-    visibleCount === 0 &&
-    !pastEnd;
+    visibleCount === 0;
   const waitingForBins = manageOn && !selectedId && !runId && liveEmptySuccess && !binsSettled;
   const successfulEmpty = liveEmptySuccess && binsSettled && deletedCount === 0;
   let body: React.ReactNode;
@@ -1054,11 +1076,13 @@ export default function Automations() {
       </div>
     );
   } else {
-    // DALTON-HOOK(company-automations): scope-paged manage receives the detail version and the company refusal callback.
+    // DALTON-HOOK(automations-ux): pass pinned attention tasks and pagination meta alongside progressive scope pages.
     body = (
       <div className="automations-frame automations-frame-fill">
         <ManageView
           pages={pages}
+          attentionTasks={attentionTasks}
+          attentionTruncated={attentionTruncated}
           readings={readings}
           selection={selection}
           writeVersion={writeVersion}
@@ -1079,7 +1103,16 @@ export default function Automations() {
     <div className="automations-page">
       <div className="chrome-drag-strip" aria-hidden="true" />
       <div className="automations-frame">
-        <AutomationsHeader automations={automations} loading={listLoading} view={view} onViewChange={changeView} onNew={startCreate} />
+        {/* DALTON-HOOK(automations-ux): unify header census with manage groups and keep view switcher for company-only members */}
+        <AutomationsHeader
+          automations={automations}
+          loading={listLoading || (!manageOn && loaded && automations.length === 0 && companyProbeOn && companyQuery.isLoading)}
+          view={view}
+          onViewChange={changeView}
+          onNew={startCreate}
+          censusOverride={manageOn && manageSettled.current ? manageCensus : null}
+          hasCompanyTasks={hasCompanyTasks}
+        />
       </div>
       <div className="automations-body">{body}</div>
 

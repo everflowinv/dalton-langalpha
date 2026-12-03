@@ -574,8 +574,9 @@ def _append_or_replace_ops_job(
 async def _fetch_ops_jobs() -> list[dict[str, Any]]:
     """Build the ``ops`` scope read-only job entries.
 
-    - In ``DeploymentProfile.CORE``, always returns ``[]``.
-    - In ``DeploymentProfile.EVERFLOW``:
+    Gated on ``is_ops_jobs_enabled()`` (Everflow defaults on, Core defaults off):
+    - When disabled, always returns ``[]``.
+    - When enabled:
       * When ``DALTON_OPS_JOBS_VIA_BRIDGE=true`` (emergency rollback), queries
         the host bridge ``GET /jobs/ops`` (returning ``[]`` if bridge capability is off).
       * Otherwise (default), reads ``var/dalton/ops_jobs_status.json`` exported by
@@ -584,10 +585,9 @@ async def _fetch_ops_jobs() -> list[dict[str, Any]]:
       * Appends ``ops-monitor-publish`` directly from the backend's existing
         PostgreSQL connection (no extra DSN config required).
     """
-    from src.dalton.capabilities import CapabilityId, has_capability
-    from src.dalton.profile import DeploymentProfile, resolve_profile
+    from src.dalton.capabilities import CapabilityId, has_capability, is_ops_jobs_enabled
 
-    if resolve_profile() is not DeploymentProfile.EVERFLOW:
+    if not is_ops_jobs_enabled():
         return []
 
     by_key = _default_ops_jobs_map()
@@ -1835,7 +1835,8 @@ async def rollback_data_task_config(
     if not actor_uid:
         raise ValueError("actor_user_id is required")
 
-    if await get_user_tier(actor_uid) not in ("admin", "internal"):
+    actor_tier = await get_user_tier(actor_uid)
+    if actor_tier not in ("admin", "internal"):
         raise PermissionError("仅内部成员可操作公司公共数据任务")
 
     raw_key = str(job_key or "").strip()
@@ -1914,12 +1915,21 @@ async def rollback_data_task_config(
                 current_enabled=old_enabled,
                 target_enabled=restored_enabled,
             )
-            restored_routes = [
-                str(x).strip()
-                for x in (target_snapshot.get("notify_routes") or [])
-                if isinstance(x, str) and str(x).strip()
-            ]
-            if "notify_enabled" in target_snapshot:
+            raw_target_routes = target_snapshot.get("notify_routes")
+            restored_routes: list[str] | None = (
+                [
+                    str(x).strip()
+                    for x in raw_target_routes
+                    if isinstance(x, str) and str(x).strip()
+                ]
+                if isinstance(raw_target_routes, list)
+                else None
+            )
+            has_target_notify_enabled = (
+                "notify_enabled" in target_snapshot
+                and target_snapshot.get("notify_enabled") is not None
+            )
+            if has_target_notify_enabled:
                 restored_notify_enabled = bool(target_snapshot.get("notify_enabled"))
             else:
                 restored_notify_enabled = bool(def_row.get("notify_enabled"))
@@ -1934,42 +1944,51 @@ async def rollback_data_task_config(
                 if isinstance(locked_prefs, Mapping)
                 else None
             )
-            active_snap = active_entry.get("snapshot")
             if storage_mode == "task_row":
-                raw_row_routes = def_row.get("notify_routes") or []
-                old_routes = [
-                    str(x).strip()
-                    for x in raw_row_routes
-                    if isinstance(x, str) and str(x).strip()
-                ] if isinstance(raw_row_routes, list) else []
-                current_routes_for_wx = old_routes
-            else:
-                current_routes_for_wx = stored_routes_map.get(target, [])
-                if target in stored_routes_map:
-                    old_routes = stored_routes_map[target]
-                elif isinstance(active_snap, Mapping) and isinstance(
-                    active_snap.get("notify_routes"), list
-                ):
-                    old_routes = [
+                raw_row_routes = def_row.get("notify_routes")
+                old_routes: list[str] | None = (
+                    [
                         str(x).strip()
-                        for x in active_snap["notify_routes"]
+                        for x in raw_row_routes
                         if isinstance(x, str) and str(x).strip()
                     ]
-                else:
-                    old_routes = []
+                    if isinstance(raw_row_routes, list)
+                    else None
+                )
+                current_routes_for_wx = old_routes or []
+            else:
+                old_routes = (
+                    stored_routes_map[target] if target in stored_routes_map else None
+                )
+                current_routes_for_wx = old_routes or []
 
-            await _validate_data_task_weixin_route_change(
-                actor_uid=actor_uid,
-                pm_user_id=pm_user_id,
-                old_routes=current_routes_for_wx,
-                new_routes=restored_routes,
-                conn=conn,
+            if restored_routes is not None:
+                await _validate_data_task_weixin_route_change(
+                    actor_uid=actor_uid,
+                    pm_user_id=pm_user_id,
+                    old_routes=current_routes_for_wx,
+                    new_routes=restored_routes,
+                    conn=conn,
+                )
+
+            old_notify_enabled = bool(def_row.get("notify_enabled"))
+            routes_changed = (
+                restored_routes is not None and restored_routes != old_routes
             )
+            if (
+                restored_notify_enabled != old_notify_enabled
+                or routes_changed
+            ) and actor_tier != "admin":
+                raise PermissionError("仅管理员可回退公司公共数据任务的推送设置")
 
             rollback_changes: dict[str, Any] = {
                 "enabled": {"old": old_enabled, "new": restored_enabled},
-                "notify_routes": {"old": old_routes, "new": restored_routes},
             }
+            if restored_routes is not None:
+                rollback_changes["notify_routes"] = {
+                    "old": old_routes,
+                    "new": restored_routes,
+                }
             if old_cron != restored_cron or "cron_expr" in target_snapshot:
                 rollback_changes["cron_expr"] = {
                     "old": old_cron,
@@ -1981,12 +2000,12 @@ async def rollback_data_task_config(
                     "new": restored_tz,
                 }
 
-            if storage_mode == "task_row" and (
-                bool(def_row.get("notify_enabled")) != restored_notify_enabled
-                or "notify_enabled" in target_snapshot
+            if (
+                old_notify_enabled != restored_notify_enabled
+                or has_target_notify_enabled
             ):
                 rollback_changes["notify_enabled"] = {
-                    "old": bool(def_row.get("notify_enabled")),
+                    "old": old_notify_enabled,
                     "new": restored_notify_enabled,
                 }
 
@@ -1997,7 +2016,11 @@ async def rollback_data_task_config(
                 "cron_expr": restored_cron,
                 "timezone": restored_tz,
             }
-            if storage_mode == "task_row":
+            if (
+                storage_mode == "task_row"
+                or has_target_notify_enabled
+                or old_notify_enabled != restored_notify_enabled
+            ):
                 rollback_snapshot["notify_enabled"] = restored_notify_enabled
             rollback_entry = {
                 "version": new_ver,
@@ -2050,18 +2073,39 @@ async def rollback_data_task_config(
                 )
 
             if storage_mode == "task_row":
+                if restored_routes is not None:
+                    await cur.execute(
+                        """
+                        UPDATE dalton_data_task_defs
+                        SET notify_enabled = %s,
+                            notify_routes = %s,
+                            updated_at = NOW()
+                        WHERE job_key = %s
+                        """,
+                        (restored_notify_enabled, Jsonb(restored_routes), target),
+                    )
+                elif restored_notify_enabled != old_notify_enabled:
+                    await cur.execute(
+                        """
+                        UPDATE dalton_data_task_defs
+                        SET notify_enabled = %s,
+                            updated_at = NOW()
+                        WHERE job_key = %s
+                        """,
+                        (restored_notify_enabled, target),
+                    )
+            elif restored_notify_enabled != old_notify_enabled:
                 await cur.execute(
                     """
                     UPDATE dalton_data_task_defs
                     SET notify_enabled = %s,
-                        notify_routes = %s,
                         updated_at = NOW()
                     WHERE job_key = %s
                     """,
-                    (restored_notify_enabled, Jsonb(restored_routes), target),
+                    (restored_notify_enabled, target),
                 )
 
-        if storage_mode != "task_row":
+        if storage_mode != "task_row" and restored_routes is not None:
             await _write_pm_data_task_notify_route_in_tx(
                 conn,
                 pm_user_id=pm_user_id,
@@ -2071,7 +2115,11 @@ async def rollback_data_task_config(
         job_entry = await _fetch_single_data_system_job(
             target,
             conn=conn,
-            pm_routes_override=None if storage_mode == "task_row" else restored_routes,
+            pm_routes_override=(
+                None
+                if storage_mode == "task_row" or restored_routes is None
+                else restored_routes
+            ),
         )
 
     await invalidate_user_prefs_cache(pm_user_id)
@@ -2850,6 +2898,16 @@ async def toggle_system_job(
                         ]
                     else:
                         old_routes = []
+                    # No stored data:<job> route and no explicit list in the active snapshot means the
+                    # job inherits data_task/default routes; keep that as None in the new snapshot.
+                    routes_inherited = (
+                        target not in stored_routes_map
+                        and normalized_routes_local is None
+                        and not (
+                            isinstance(active_snap, Mapping)
+                            and isinstance(active_snap.get("notify_routes"), list)
+                        )
+                    )
 
                     new_enabled = (
                         bool(enabled) if enabled is not None else old_enabled
@@ -2902,7 +2960,7 @@ async def toggle_system_job(
                         "changes": changes,
                         "snapshot": {
                             "enabled": new_enabled,
-                            "notify_routes": new_routes,
+                            "notify_routes": None if routes_inherited else new_routes,
                             "cron_expr": new_cron,
                             "timezone": new_tz,
                         },

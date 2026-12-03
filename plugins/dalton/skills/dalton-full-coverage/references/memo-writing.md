@@ -164,7 +164,7 @@ EV（企业价值）/ 当前核心估值倍数（如 NTM P/E）/ 30 日均成交
    到 **0 FAIL**。
 4. **第 1 轮语言审查**：调用 `check_language(draft_path=…, round=1)`，按 `<草稿>.language.md` 清单修改
    （只改语言表达，不动事实、数字、术语、引用编号与判断强度），改完复跑第 3 步确认 0 FAIL。
-5. **独立审稿与一轮修订**：`dalton-reviewer` 审稿；`revise` 则做**一轮**修订（必改项 `must_fix` 全改；若修订模型，按
+5. **独立审稿与一轮修订**：`dalton-reviewer` 审稿（结论取 `pass`〔通过〕、`revise`〔需修订〕或 `block`〔不得发布〕）；`revise` 则做**一轮**修订（必改项 `must_fix` 全改，可选改进项 `nice_to_have` 酌情采纳；若修订模型，按
    `.agents/skills/dalton-model/SKILL.md` 与 `.agents/skills/dalton-model/references/rollforward.md` 保持原件只读并另存为下一版〔如 `v02`〕，重算后运行 `model_scan.py --recalc` 提示性扫描并核对，更新变更记录与 `model_lineage.json`；修订后通读全文，同一缺口、同一限定、同一改判条件只保留最合适的一处）后复审；`block` 则停在草稿状态向 PM 汇报。
 6. **第 2 轮语言审查（终稿）**：修订结束后、终稿定稿时调用 `check_language(round=2)` 按清单完成终稿
    语言修改；草稿有改动就再跑一次 round=2 复核（记录追加在同一 json），并复跑第 3 步确认 0 FAIL。

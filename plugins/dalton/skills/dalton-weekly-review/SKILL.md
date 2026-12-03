@@ -32,8 +32,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 1. **窗口定义**：
    - `end`：最近一个完整交易日收盘日期（`YYYY-MM-DD`）；
    - `base`：上周同一工作日收盘日期（默认 `end` 往前 7–8 个自然日，对齐 1W 完整交易周）；
-<!-- DALTON_CAP:batch4_connectors -->   - 港股、A 股或美股休市日在周会稿开头注明，休市市场不参与当周横截面比较；港股与 A 股覆盖标的全量接入深度检索（<!-- DALTON_CAP:cn_hk -->除内部研究库、AlphaEngine、新闻与 X 外，统一通过 `dalton_cnhk`（`filings` / `ask`）检索巨潮/港股公告、资金流、两融、龙虎榜、回购分红与 AH 溢价，港股披露易未覆盖时用 `web_search` 查 HKEXnews 原文链接；平台财务表仅作二手初值，核心财务数回公告核实<!-- DALTON_CAP_ELSE -->除公开新闻、卖方点评与 X 外，统一通过 `web_search` 与 `web_fetch` 检索港交所披露易 `site:hkexnews.hk`、巨潮资讯网及公司 IR 法定公告原文，核实业绩、回购分红与核心财务数字<!-- /DALTON_CAP -->，回报核对复权、分红、拆股与币种）。
-<!-- DALTON_CAP_ELSE -->   - 港股、A 股或美股休市日在周会稿开头注明，休市市场不参与当周横截面比较；港股与 A 股覆盖标的全量接入深度检索（<!-- DALTON_CAP:researchdata_bridge -->除内部研究库、AlphaEngine、新闻与 X 外，统一通过 `researchdata.finance(route="cn-hk", operation="filings"|"ask", ...)` 检索巨潮/港股公告、资金流、两融、龙虎榜、回购分红与 AH 溢价，港股披露易未覆盖时用 `web_search` 查 HKEXnews 原文链接；平台财务表仅作二手初值，核心财务数回公告核实<!-- DALTON_CAP_ELSE -->除公开新闻、卖方点评与 X 外，统一通过 `web_search` 与 `web_fetch` 检索港交所披露易 `site:hkexnews.hk`、巨潮资讯网及公司 IR 法定公告原文，核实业绩、回购分红与核心财务数字<!-- /DALTON_CAP -->，回报核对复权、分红、拆股与币种）。
+<!-- DALTON_CAP:batch4_connectors -->   - 港股、A 股或美股休市日在周会稿开头注明，休市市场不参与当周横截面比较；港股与 A 股覆盖标的全量接入深度检索（<!-- DALTON_CAP:cn_hk -->除内部研究库、AlphaEngine、新闻与 X 外，统一通过 `dalton_cnhk`（`filings` / `ask`）检索巨潮/港股公告、资金流、两融、龙虎榜、回购分红与 AH 溢价，港股披露易未覆盖时用 `WebSearch` 查 HKEXnews 原文链接；平台财务表仅作二手初值，核心财务数回公告核实<!-- DALTON_CAP_ELSE -->除公开新闻、卖方点评与 X 外，统一通过 `WebSearch` 与 `web_fetch` 检索港交所披露易 `site:hkexnews.hk`、巨潮资讯网及公司 IR 法定公告原文，核实业绩、回购分红与核心财务数字<!-- /DALTON_CAP -->，回报核对复权、分红、拆股与币种）。
+<!-- DALTON_CAP_ELSE -->   - 港股、A 股或美股休市日在周会稿开头注明，休市市场不参与当周横截面比较；港股与 A 股覆盖标的全量接入深度检索（<!-- DALTON_CAP:researchdata_bridge -->除内部研究库、AlphaEngine、新闻与 X 外，统一通过 `researchdata.finance(route="cn-hk", operation="filings"|"ask", ...)` 检索巨潮/港股公告、资金流、两融、龙虎榜、回购分红与 AH 溢价，港股披露易未覆盖时用 `WebSearch` 查 HKEXnews 原文链接；平台财务表仅作二手初值，核心财务数回公告核实<!-- DALTON_CAP_ELSE -->除公开新闻、卖方点评与 X 外，统一通过 `WebSearch` 与 `web_fetch` 检索港交所披露易 `site:hkexnews.hk`、巨潮资讯网及公司 IR 法定公告原文，核实业绩、回购分红与核心财务数字<!-- /DALTON_CAP -->，回报核对复权、分红、拆股与币种）。
 <!-- /DALTON_CAP -->2. **覆盖名单路径**：`Home/dalton/coverage.yaml`（工作区内相对路径 `dalton/coverage.yaml`）。
 
 ### 第 2 步：启动 `weekly-coverage-review` Workflow
@@ -83,12 +83,12 @@ Workflow 完成后，研究总监在 Home 执行收尾动作：
 2. **追加重点议程备注**：
    - 对本周出现重大异动、证据缺口或需要下周重点跟踪的问题，调用研究总监工具 `dalton_agenda_note` 追加到对应公司的 `agenda` 中。
 3. **汇报完成前必须过完成契约（`dalton_check_done`）**：
-   - **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 在调 `dalton_check_done` 前将推送正文写入 Home 工作区下的 `research/push/<end>-director-weekly.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同；
+   - **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 在调 `dalton_check_done` 前将推送正文写入 Home 工作区下的 `research/push/<end>-director-weekly.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同。个人推送卡片按该节要求写作：`## 结论` 一两句话说清「本周组合最值得关注的变化、对我们看法的影响」（不新增原文没有的操作建议；已有行动分类时按原规则转述），术语、结论词与数字精简按对照表执行，其余放 `## 要点`；
    - 在 Home 调用 `dalton_check_done(workflow="weekly-coverage-review", run_id=<`dalton/research/weekly-<end>/.progress.json` 里的 run_id>, params={"home_dir": "dalton", "end": "<YYYY-MM-DD>", "coverage_path": "dalton/coverage.yaml"})`（研究总监角色可核对 `weekly-coverage-review` 与 `dalton-earnings-calendar`；`workflow.enabled` 已关闭、手动执行时不传 `run_id`，在 `params` 中加 `"manual": true`）；
    - `done=false` 时按 `missing` 先补齐再查（`screen.json`、`attribution.json`、`core-*.md`、周会稿、当月第一期周报〔本期 `end` 所在自然月内尚无更早日期的已完成周会稿 `dalton/drafts/<YYYY-MM-DD>-weekly.md`〕时的上月月度复盘归档 `dalton/drafts/<YYYY-MM>-monthly-review.md`〔必须存在且非空〕，以及推送稿两轮语言审查均须通过）；补不了的只能汇报“未完成”并列出缺项，不得汇报“完成”。
 4. **统计与推送 PM**（完成契约通过后）：
-   - 统计全覆盖公司本周事件五词（无变化 / 强化 / 削弱 / 证伪 / 新论点；周报正文与推送正文只写中文，不写 `NO_CHANGE` 等英文枚举）分布；
-   - 将周会稿中的**“本周判断（3–6 条）”**与**“Conviction call（或本周无高确信推荐，附赔率卡与三层保护）”**推送给 PM；
+   - 统计全覆盖公司本周事件五词分布（周会稿写中文：无变化 / 强化 / 削弱 / 证伪 / 新论点；个人推送卡片统一按 `.agents/skills/dalton-conventions/SKILL.md` §8 对照表写：维持原看法 / 原看法增强 / 原看法削弱 / 原看法失效 / 形成新看法；均不写 `NO_CHANGE` 等英文枚举）；
+   - 将周会稿中的**“本周判断（3–6 条）”**与**“高确信推荐”**推送给 PM；若本周没有高确信推荐，写明在等什么，并附当前价格下的盈亏比（预期回报与所需胜率）及下行保护（生存、价值、路径风险）摘要，保留支撑原判断的关键项。个人推送卡片正文只写「高确信推荐」，不夹带英文；
    - 周会稿保留在 `Home/dalton/drafts/<end>-weekly.md` 供 PM 周会阅读（Home 不调 `publish_report`；若某条 conviction call 需作为正式报告发布，由对应公司分析师在公司工作区走 `dalton-call` 的 `publish_report(kind="conviction_call")`）。
 
 ---

@@ -222,7 +222,7 @@ def test_dalton_model_three_capability_combinations_assembly() -> None:
     sanity_bridge = read_assembled_text(SKILL_DIR / "references" / "sanity-check.md", capabilities=bridge_only)
     assert 'researchdata.finance(route="estimates"' in sanity_bridge
     assert "field_status" in sanity_bridge
-    assert "web_search" in sanity_bridge
+    assert "WebSearch" in sanity_bridge
 
     # 3. Bridge ON + AlphaEngine ON — both internal blocks active, 0 markers
     both = frozenset({CapabilityId.RESEARCHDATA_BRIDGE, CapabilityId.ALPHAENGINE})

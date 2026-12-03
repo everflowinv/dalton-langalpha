@@ -171,6 +171,7 @@ const _MODEL_LEDGER_SCHEMA = {
     final_status: { type: 'string', enum: ['delivered_with_open_issues', 'failed_unusable'] },
     model_sha256: { type: ['string', 'null'] },
     run_id: { type: ['string', 'null'] },
+    failed_stages: { type: 'array', items: { type: 'string' } },
   },
   required: ['files', 'summary', 'final_status'],
 }
@@ -383,7 +384,7 @@ function _mCollectFilingPaths(ctx, prep, W) {
         continue
       }
       if (
-        (low.startsWith('work/uploads/') || low.startsWith('data/filings/') || low.startsWith('filings/')) &&
+        (low.startsWith('work/uploads/') || low.startsWith('data/filings/') || low.startsWith('filings/') || low.startsWith('data/sec/')) &&
         /\.(pdf|html|htm|json|md|txt)$/i.test(low)
       ) {
         raw.push(n)
@@ -1163,6 +1164,9 @@ async function _mVerifyTerminalLedgerOnDisk(opts) {
         model_sha256: liveSha,
         run_id: wantRunId || ledgerRid || null,
         final_status: ledgerStatus,
+        failed_stages: Array.isArray(hostRes.ledger_failed_stages)
+          ? hostRes.ledger_failed_stages.filter((s) => typeof s === 'string' && s.trim())
+          : null,
         reason: null,
       }
     } catch (err) {
@@ -1181,6 +1185,7 @@ async function _mVerifyTerminalLedgerOnDisk(opts) {
     model_sha256: wantModelSha || repModelSha || null,
     run_id: wantRunId || repRunId || null,
     final_status: wantStatus,
+    failed_stages: null,
     reason: null,
   }
 }
@@ -1488,10 +1493,26 @@ async function writeFallbackLedger(ctx) {
   if (fixRounds !== null) cmdParts.push(`--fix-rounds ${fixRounds}`)
   if (runId) cmdParts.push(`--run-id "${runId}"`)
   cmdParts.push(`--reason "${String(reason).replace(/"/g, "'")}"`)
+  const hasFallbackReview = Boolean(
+    ctx.reviewResult &&
+    typeof ctx.reviewResult === 'object' &&
+    (ctx.reviewResult.verdict === 'pass' || ctx.reviewResult.verdict === 'revise')
+  )
+  const tmpReviewJsonPath = `${R}/model_dump/.tmp_review_result.json`
+  let reviewWriteStep = ''
+  if (hasFallbackReview) {
+    cmdParts.push(`--review-json "${tmpReviewJsonPath}"`)
+    if (ctx.reviewMode) cmdParts.push(`--review-mode "${String(ctx.reviewMode).replace(/"/g, "'")}"`)
+    if (ctx.reviewNote) cmdParts.push(`--review-note "${String(ctx.reviewNote).replace(/"/g, "'")}"`)
+    if (ctx.modelingModel) cmdParts.push(`--modeling-model "${String(ctx.modelingModel).replace(/"/g, "'")}"`)
+    if (ctx.reviewerModel) cmdParts.push(`--reviewer-model "${String(ctx.reviewerModel).replace(/"/g, "'")}"`)
+    reviewWriteStep = `先将本轮独立审查结论原样写入 ${tmpReviewJsonPath}（若已存在则覆盖为以下 JSON，保留全部 must_fix）：\n\`\`\`json\n${JSON.stringify(ctx.reviewResult)}\n\`\`\``
+  }
 
   const prompt = [
     `为 ${T} 补写降级终态账本（不修改模型文件）。`,
     runIdStep,
+    ...(reviewWriteStep ? [reviewWriteStep] : []),
     `在 Bash 执行：\`${cmdParts.join(' ')}\`（若上面刚读出非空 run_id 请补上 --run-id <runId>）。`,
     `确认以下两个文件已生成且非空：${ledgerPath} 与 ${remPath}。`,
     `返回的 files 数组只列这两个文件：["${ledgerPath}", "${remPath}"]（不要把未生成的阶段报告放进 files），并回传 final_status、model_sha256 与 run_id。`,
@@ -1568,6 +1589,12 @@ async function writeFallbackLedger(ctx) {
     }
   }
 
+  const actualFailedStages = Array.isArray(ledgerCheck.failed_stages)
+    ? ledgerCheck.failed_stages.slice()
+    : (Array.isArray(res.failed_stages)
+        ? res.failed_stages.filter((s) => typeof s === 'string' && s.trim())
+        : failedStages.slice())
+
   return {
     ok: true,
     final_status: ledgerCheck.final_status || res.final_status || 'delivered_with_open_issues',
@@ -1575,7 +1602,7 @@ async function writeFallbackLedger(ctx) {
     remaining_issues_path: remPath,
     model_sha256: ledgerCheck.model_sha256 || reportedModelSha || expectedModelSha,
     run_id: runId || ledgerCheck.run_id || null,
-    failed_stages: failedStages,
+    failed_stages: actualFailedStages,
     artifacts: confirmed,
     reason: null,
   }
@@ -1676,16 +1703,19 @@ async function runModelingPipeline(ctx) {
   // 阶段 1：建模准备（核对起点模型与哈希、提取指纹、拉取财报材料与一致预期快照）
   // -------------------------------------------------------------------------
   const p1 = setPhase('建模准备')
+  const auditFilingHint = auditEnabled
+    ? '（优先复用工具已保存的原文路径并写入 filing_paths；获取 6-K EX-99.1 或业绩公告原文且未自动落盘时，存入 data/filings/ 并写入 filing_paths）'
+    : ''
   const prepPrompt = [
     `${extraCtx}先读 .agents/skills/dalton-conventions/SKILL.md 与 .agents/skills/dalton-model/SKILL.md${modelSpecPath ? ` 及 ${modelSpecPath}` : ''}。`,
     `为 ${C}（${T}）执行建模准备（模式：${modeReq}${ctx.asOf ? `，基准日：${ctx.asOf}` : ''}${ctx.quarter ? `，财季：${ctx.quarter}` : ''}）：`,
     `1) 确定起点模型：${startModelPath ? `起点路径为 ${startModelPath}` : '按 dalton-model 第 1 步查找用户指定/上传模型或 data/models.json 已登记模型；均无模型时走新建（mode="build"），默认格式模板在 .agents/skills/dalton-model/assets/default_model_template.xlsx'}。${expectedBaseSha ? `若存在起点模型，先核对其 SHA-256 严格等于 ${expectedBaseSha}，不符时在 summary 说明并中止。` : ''}`,
     `2) 有起点模型（mode="update"）时，只读运行 \`python3 .agents/skills/dalton-model/scripts/model_fingerprint.py <起点模型> --ticker "${T}" --out "${fpPath}"\` 提取基线指纹，并检查起点健康度（若预测期已全为硬编码常数或冻结窗格严重错位，在 baseline_health_warning 写明）。新建模型（mode="build"）时对默认模板提取指纹至 "${fpPath}"。随后运行 \`python3 .agents/skills/dalton-model/scripts/model_edit.py next-path --workspace-dir "${W}" --ticker "${T}"\`（有起点模型时补 \`--baseline "<起点模型>"\`）计算本轮输出路径填入 planned_output_path。`,
-    `3) 收集一手财报材料与指引记录，并获取市场一致预期快照：${_mConsensusSourceHint()}`,
+    `3) 收集一手财报材料与指引记录${auditFilingHint}，并获取市场一致预期快照：${_mConsensusSourceHint()}`,
     deepNotes
       ? `4) 将财报披露行项与原模型行项的对应关系写入 ${mappingPath}（至少 50 字节），并在 files 中返回 ${mappingPath}。`
       : `4) 机器产物写入 ${dumpDir}/（免语言审查目录）。`,
-    `返回 JSON：files、summary、mode（build 或 update）、baseline_path、baseline_sha256、fingerprint_path、consensus_path、planned_output_path、baseline_health_warning。`,
+    `返回 JSON：files、summary、mode（build 或 update）、baseline_path、baseline_sha256、fingerprint_path、consensus_path、planned_output_path、baseline_health_warning${auditEnabled ? '、filing_paths' : ''}。`,
   ].join('\n')
 
   const prep = await _mSafeAgent(prepPrompt, {
@@ -1755,6 +1785,8 @@ async function runModelingPipeline(ctx) {
       run_id: runId,
     })
   }
+  let candidatePath = null
+  try {
   const thresholdArg = consensusThresholds
     ? ` --thresholds '${typeof consensusThresholds === 'string' ? consensusThresholds : JSON.stringify(consensusThresholds)}'`
     : ''
@@ -1778,7 +1810,7 @@ async function runModelingPipeline(ctx) {
     phase: p2,
     schema: _MODEL_STAGE2A_SCHEMA,
   })
-  let candidatePath = null
+  candidatePath = null
   let modelSha = null
   let verifiedPair = null
   // 无论子任务是否回传成功，更新 candidatePath 之前一律按预绑路径与本轮 run_id（或经日志复用的续跑链）确定性核验盘上可读性、哈希与发布回执
@@ -2027,6 +2059,13 @@ async function runModelingPipeline(ctx) {
         })
       }
       modelSha = fb.model_sha256 || modelSha
+      if (Array.isArray(fb.failed_stages)) {
+        const nextFs = []
+        for (const fs of fb.failed_stages) {
+          if (typeof fs === 'string' && fs.trim()) _mPushUnique(nextFs, fs.trim())
+        }
+        failedStages.splice(0, failedStages.length, ...nextFs)
+      }
       finalStatus = fb.final_status
       remainingIssuesPath = fb.remaining_issues_path
       break
@@ -2264,6 +2303,7 @@ async function runModelingPipeline(ctx) {
         runId,
       })
       if (p1Upd && p1Upd.ok) {
+        _mRemoveItem(failedStages, 'p1_ledger')
         if (p1Upd.remaining_issues_path) {
           remainingIssuesPath = _mNormPath(p1Upd.remaining_issues_path, W) || remPath
           _mPushUnique(artifacts, remainingIssuesPath)
@@ -2278,9 +2318,11 @@ async function runModelingPipeline(ctx) {
           }
         }
         if (Array.isArray(p1Upd.failed_stages)) {
+          const nextFs = []
           for (const fs of p1Upd.failed_stages) {
-            if (fs === 'audit' || fs === 'review') _mPushUnique(failedStages, fs)
+            if (typeof fs === 'string' && fs.trim()) _mPushUnique(nextFs, fs.trim())
           }
+          failedStages.splice(0, failedStages.length, ...nextFs)
         }
         if (
           p1Upd.audit_counts &&
@@ -2294,8 +2336,10 @@ async function runModelingPipeline(ctx) {
         }
       } else {
         p1LedgerOk = false
-        if (auditEnabled && !failedStages.includes('audit')) _mPushUnique(failedStages, 'audit')
-        if (reviewEnabled && !failedStages.includes('review')) _mPushUnique(failedStages, 'review')
+        _mPushUnique(failedStages, 'p1_ledger')
+        if (auditEnabled && auditFailedThisRound) _mPushUnique(failedStages, 'audit')
+        if (reviewEnabled && reviewFailedThisRound) _mPushUnique(failedStages, 'review')
+        const p1ErrDetail = p1Upd && p1Upd.error ? `（${_mClipErrorDetail(p1Upd.error)}）` : ''
         const fbP1 = await writeFallbackLedger({
           workspaceDir: W,
           workspaceRoot: serverRun.workspaceRoot,
@@ -2312,12 +2356,24 @@ async function runModelingPipeline(ctx) {
           enabledStages,
           runId,
           fixRounds,
-          reason: `P1 核验/独立审查或账本更新失败（${failedStages.join(',')}），已保留可读候选并写入降级账本`,
+          reviewResult: latestReviewRes,
+          reviewMode: reviewerMeta && reviewerMeta.review_mode ? reviewerMeta.review_mode : null,
+          reviewNote: reviewerMeta && reviewerMeta.review_note ? reviewerMeta.review_note : null,
+          modelingModel: reviewerMeta && reviewerMeta.modeling_model ? reviewerMeta.modeling_model : null,
+          reviewerModel: reviewerMeta && reviewerMeta.reviewer_model ? reviewerMeta.reviewer_model : null,
+          reason: `P1 账本更新失败（${failedStages.join(',')}）${p1ErrDetail}，已保留可读候选并写入降级账本`,
           phaseLabel: chkPhase,
         })
         if (fbP1 && fbP1.ok) {
           for (const a of fbP1.artifacts) _mPushUnique(artifacts, a)
           remainingIssuesPath = fbP1.remaining_issues_path || remPath
+          if (Array.isArray(fbP1.failed_stages)) {
+            const nextFs = []
+            for (const fs of fbP1.failed_stages) {
+              if (typeof fs === 'string' && fs.trim()) _mPushUnique(nextFs, fs.trim())
+            }
+            failedStages.splice(0, failedStages.length, ...nextFs)
+          }
         }
       }
     }
@@ -2325,16 +2381,26 @@ async function runModelingPipeline(ctx) {
     actionableIssues = mergedActionable
     openByClass.actionable = mergedActionable
     const actionableCount = mergedActionable.length
+    const chkRoundClean = Boolean(
+      chk.readable &&
+      chk.final_status !== 'failed_unusable' &&
+      (chk.actionable_count || 0) === 0
+    )
     const p1Pass = (!auditEnabled && !reviewEnabled)
       ? true
       : Boolean(p1LedgerOk && p1Upd && p1Upd.ok && p1Upd.final_status === 'pass')
-    if (failedStages.length === 0 && actionableCount === 0 && chk.final_status === 'pass' && p1Pass) {
+    const terminalPass = (auditEnabled || reviewEnabled)
+      ? Boolean(chkRoundClean && p1Pass)
+      : (chk.final_status === 'pass')
+    if (failedStages.length === 0 && actionableCount === 0 && terminalPass) {
       finalStatus = 'pass'
       remainingIssuesPath = null
+      _mRemoveItem(artifacts, remPath)
       break
     }
 
-    if (actionableCount > 0 && fixRounds < 2 && failedStages.length === 0) {
+    const hasNonP1LedgerFailure = failedStages.some((s) => s !== 'p1_ledger')
+    if (actionableCount > 0 && fixRounds < 2 && !hasNonP1LedgerFailure) {
       fixRounds += 1
       const fixPhase = setPhase(`模型修改 ${fixRounds}`)
       const fixFpPath = `${dumpDir}/${T}-fix${fixRounds}-fingerprint.json`
@@ -2459,6 +2525,13 @@ async function runModelingPipeline(ctx) {
           })
         }
         modelSha = fb.model_sha256 || modelSha
+        if (Array.isArray(fb.failed_stages)) {
+          const nextFs = []
+          for (const fs of fb.failed_stages) {
+            if (typeof fs === 'string' && fs.trim()) _mPushUnique(nextFs, fs.trim())
+          }
+          failedStages.splice(0, failedStages.length, ...nextFs)
+        }
         finalStatus = fb.final_status
         remainingIssuesPath = fb.remaining_issues_path
         break
@@ -2533,6 +2606,13 @@ async function runModelingPipeline(ctx) {
         })
       }
       modelSha = fb.model_sha256 || modelSha
+      if (Array.isArray(fb.failed_stages)) {
+        const nextFs = []
+        for (const fs of fb.failed_stages) {
+          if (typeof fs === 'string' && fs.trim()) _mPushUnique(nextFs, fs.trim())
+        }
+        failedStages.splice(0, failedStages.length, ...nextFs)
+      }
       finalStatus = fb.final_status
       remainingIssuesPath = fb.remaining_issues_path
     }
@@ -2563,8 +2643,13 @@ async function runModelingPipeline(ctx) {
       })
     }
     modelSha = finalLedgerCheck.model_sha256 || modelSha
-    // 交付前清理发布回执 temp_files 列出的 model/.<TICKER>-pre-openpyxl-*.xlsx 临时文件（只删回执中列出且仍存在的）
-    await _mCleanupReceiptTempFiles(candidatePath, W, runId)
+    if (Array.isArray(finalLedgerCheck.failed_stages)) {
+      const nextFs = []
+      for (const fs of finalLedgerCheck.failed_stages) {
+        if (typeof fs === 'string' && fs.trim()) _mPushUnique(nextFs, fs.trim())
+      }
+      failedStages.splice(0, failedStages.length, ...nextFs)
+    }
   }
 
   return {
@@ -2588,6 +2673,15 @@ async function runModelingPipeline(ctx) {
     review_mode: reviewerMeta && reviewerMeta.review_mode ? reviewerMeta.review_mode : null,
     review_note: reviewerMeta && reviewerMeta.review_note ? reviewerMeta.review_note : null,
     failure_reason: null,
+  }
+  } finally {
+    // 无论成功发布还是失败退出，统一清理本次发布回执 temp_files 中列出的临时文件并回写回执
+    const cleanupTargets = []
+    if (candidatePath) cleanupTargets.push(candidatePath)
+    if (plannedCandPath && plannedCandPath !== candidatePath) cleanupTargets.push(plannedCandPath)
+    for (const target of cleanupTargets) {
+      await _mCleanupReceiptTempFiles(target, W, runId)
+    }
   }
 }
 
@@ -2732,6 +2826,8 @@ async function reviseModelForReport(ctx) {
       '报告联动改模下一版本输出路径绑定失败'
     )
   }
+  let nextPath = null
+  try {
   const revOutArg = ` --out "${plannedNextPath}"`
   const revRunIdArg = serverRun.runId
     ? ` --run-id "${serverRun.runId}"`
@@ -2760,7 +2856,7 @@ async function reviseModelForReport(ctx) {
 
   // 父流程始终先按预绑路径 plannedNextPath 与本轮 run_id 独立实测盘上可读性、发布记录与 SHA-256，再判断是否发生改动；
   // 绝不信任子任务回传的旧路径或自报哈希，也绝不把其他运行发布的文件认作本轮新候选。
-  let nextPath = null
+  nextPath = null
   let nextSha = null
   const diskProbe = await _mProbeCandidateOnDisk(
     plannedNextPath,
@@ -3318,7 +3414,7 @@ async function reviseModelForReport(ctx) {
             _mPushUnique(arts, rem)
           }
         } else {
-          _mPushUnique(failedStages, 'audit')
+          _mPushUnique(failedStages, 'p1_ledger')
           st = 'delivered_with_open_issues'
           const fbRevP1 = await writeFallbackLedger({
             workspaceDir: W,
@@ -3376,7 +3472,6 @@ async function reviseModelForReport(ctx) {
       }
     }
     nextSha = revLedgerCheck.model_sha256 || nextSha
-    await _mCleanupReceiptTempFiles(nextPath, W, runId)
   } else {
     nextSha = nextSha || revChkSha
   }
@@ -3393,5 +3488,13 @@ async function reviseModelForReport(ctx) {
     failedStages,
     remainingIssuesPath: rem,
     runId,
+  }
+  } finally {
+    const cleanupTargets = []
+    if (nextPath) cleanupTargets.push(nextPath)
+    if (plannedNextPath && plannedNextPath !== nextPath) cleanupTargets.push(plannedNextPath)
+    for (const target of cleanupTargets) {
+      await _mCleanupReceiptTempFiles(target, W, runId)
+    }
   }
 }

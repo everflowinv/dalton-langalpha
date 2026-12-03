@@ -2,7 +2,7 @@
 """Deterministic helper for the Mark new-energy and China-ADR weekly.
 
 collect calls research for AlphaEngine and the internal libraries. The model
-uses web_search, feishu_create_doc, and automation_report directly. This script
+uses WebSearch, feishu_create_doc, and automation_report directly. This script
 also computes the window, downloads prices and the cninfo earnings calendar,
 assembles evidence, checks the draft, validates a restyle, stores Feishu
 receipts, and renders the text summary.
@@ -656,7 +656,7 @@ def build_plan(end: dt.date) -> dict[str, Any]:
             {
                 "key": f"web|{company['name']}",
                 "company": company["name"],
-                "tool": "web_search",
+                "tool": "WebSearch",
                 "params": {
                     "query": query,
                     "start_date": window["web_date_after"],
@@ -669,7 +669,7 @@ def build_plan(end: dt.date) -> dict[str, Any]:
             {
                 "key": f"web|industry|{item['topic']}|{item['q']}",
                 "topic": item["topic"],
-                "tool": "web_search",
+                "tool": "WebSearch",
                 "params": {
                     "query": item["q"],
                     "start_date": window["web_date_after"],
@@ -717,8 +717,8 @@ def build_plan(end: dt.date) -> dict[str, Any]:
         "raw_path": run_rel(end, "raw.json"),
         "after_prices": (
             "prices 和 earnings 之后先 assemble。"
-            "然后在对话里按 web_search 清单调用 web_search。"
-            "big_moves_ge_8pct 里的公司，以及未来 7 天有业绩日期的公司，再各做一次 web_search。"
+            "然后在对话里按 web_search 清单调用 WebSearch。"
+            "big_moves_ge_8pct 里的公司，以及未来 7 天有业绩日期的公司，再各做一次 WebSearch。"
             "参数仍只有 query、start_date、end_date。网页结果留在对话里使用，不要写入 raw.json。"
         ),
     }
@@ -1288,7 +1288,7 @@ def assemble_evidence(workspace: Path, end: dt.date, raw: dict[str, Any]) -> dic
             if item.get("stage") == "alphaengine" and item.get("error") not in codes:
                 codes.append(str(item["error"])[:80])
         shown = "、".join(codes[:3]) if codes else "未执行"
-        hint = f"AlphaEngine 失败过多。改用 web_search，并在未核实写明 AlphaEngine 不可用：{shown}"
+        hint = f"AlphaEngine 失败过多。改用 WebSearch，并在未核实写明 AlphaEngine 不可用：{shown}"
     ordered_errors = [item for item in errors if item.get("stage") == "internal"] + [
         item for item in errors if item.get("stage") != "internal"
     ]

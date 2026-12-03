@@ -31,7 +31,6 @@ import {
 import {
   type InboundAttachmentDescriptor,
   type InboundChannelEvent,
-  MAX_ATTACHMENT_BYTES,
 } from "../../types.js";
 import {
   type AvailableChatsResult,
@@ -78,7 +77,8 @@ import {
   resolveFeishuMessageDedupeKey,
 } from "./inbound-parse.js";
 import {
-  downloadMessageResourceFeishu,
+  downloadMessageResourceStreamFeishu,
+  FEISHU_MAX_INBOUND_BYTES,
   sendMediaFeishu,
   uploadImageFeishu,
 } from "./media.js";
@@ -1463,6 +1463,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     const res = await sendMediaFeishu(client, {
       to: target,
       buffer: options.content,
+      filePath: options.filePath,
       fileName: options.filename,
       mimeType: options.mimeType,
       verifyRecipientBeforeSend: options.verifyRecipientBeforeSend,
@@ -1619,16 +1620,20 @@ export class FeishuChannelAdapter implements ChannelAdapter {
           ? "image"
           : "file";
 
-    const downloaded = await downloadMessageResourceFeishu(client, {
+    const downloaded = await downloadMessageResourceStreamFeishu(client, {
       messageId: event.messageId,
       fileKey: descriptor.id,
       type: resourceType,
-      maxBytes: MAX_ATTACHMENT_BYTES,
+      maxBytes: FEISHU_MAX_INBOUND_BYTES,
       originalFilename: descriptor.filename,
       originalMimeType: descriptor.mimeType,
     });
     return {
-      content: downloaded.buffer,
+      content: downloaded.buffer ?? Buffer.alloc(0),
+      ...(downloaded.stream ? { stream: downloaded.stream } : {}),
+      ...(downloaded.sizeBytes !== undefined
+        ? { sizeBytes: downloaded.sizeBytes }
+        : {}),
       filename: downloaded.filename,
       mimeType: downloaded.mimeType,
     };

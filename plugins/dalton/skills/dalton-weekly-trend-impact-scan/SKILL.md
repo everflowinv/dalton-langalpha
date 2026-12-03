@@ -24,14 +24,14 @@ python3 .agents/skills/dalton-weekly-trend-impact-scan/scripts/weekly_scan.py \
   --json window
 ```
 
-记下 `start_iso`、`end_iso`、`start_date`、`end_date`、`report_date`、`report_run_id` 和 `queries`。窗口是运行时刻向前 7 天。`web_search` 只按日历日过滤，所以每条结果还要用 `start_iso` 到 `end_iso` 再核对一次。落在开始日、但早于 `start_iso` 的文章不用。
+记下 `start_iso`、`end_iso`、`start_date`、`end_date`、`report_date`、`report_run_id` 和 `queries`。窗口是运行时刻向前 7 天。`WebSearch` 只按日历日过滤，所以每条结果还要用 `start_iso` 到 `end_iso` 再核对一次。落在开始日、但早于 `start_iso` 的文章不用。
 
 ## 2. 检索过去一周
 
 按 `queries` 的顺序逐条调用。五条的范围是 AI与科技产品、政策监管、中美贸易、行业竞争与需求、利率商品与地缘。重点是中概股、港股和 A 股。某一项趋势还要核对原文或公司影响时，可以再搜，日期仍用这一组。不要把日期写进 query。
 
 ```python
-web_search(query=QUERY, start_date=START_DATE, end_date=END_DATE)
+WebSearch(query=QUERY, start_date=START_DATE, end_date=END_DATE)
 ```
 
 不要传 `freshness`、`count`、`time_range`、`topic`、`country`、`language`、`domain_filter`、`search_lang` 或 `ui_lang`。这个工具不接受 `count`，返回条数有固定上限。某一条太宽、结果不够时，把 query 写得更具体再搜一次，日期不变。

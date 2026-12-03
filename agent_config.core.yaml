@@ -50,3 +50,8 @@ compaction:
   # The core install runs local Docker sandboxes; keep the summary from waking a computer.
   idle_compact:
     start_computer: false
+
+# Delegate main object-storage selection to STORAGE_PROVIDER in .env
+# (overrides base agent_config.yaml's "s3").
+storage:
+  provider: ""

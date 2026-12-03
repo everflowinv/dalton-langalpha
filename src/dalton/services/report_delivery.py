@@ -172,6 +172,10 @@ _DIRECT_AUTOMATION_REPORT_RE = re.compile(
     r"(?<![a-z0-9_])automation_report(?![a-z0-9_])",
     re.IGNORECASE,
 )
+_NO_AUTOMATION_REPORT_RE = re.compile(
+    r"(?:不要?|禁止|勿)调用\s*`?automation_report`?(?![a-z0-9_])",
+    re.IGNORECASE,
+)
 # `md_to_report_cards.py` lives inside `dalton-bullbear-tracker/scripts/` so it
 # stays co-located with the shared `render_card.py` under `FUND_AUTOMATIONS`.
 # Automations (such as `market-alert-ta-screen`) that only invoke this shared
@@ -356,12 +360,39 @@ def resolve_report_profile_id(
     )
 
 
+def report_skill_sql_regex() -> str:
+    """PostgreSQL case-insensitive regex matching instructions that reference any report skill."""
+    tokens = sorted(_ALL_REPORT_SKILLS) + ["automation_report"]
+    return "(" + "|".join(re.escape(tok) for tok in tokens) + ")"
+
+
+def report_profile_route_targets(metadata: Mapping[str, Any] | None) -> list[str]:
+    """Extract deduplicated route targets from a validated ``metadata.report_profile``."""
+    parsed, err = parse_report_profile(metadata)
+    if parsed is None or err is not None:
+        return []
+    targets: list[str] = []
+    for t in (
+        list(parsed.get("report_targets") or [])
+        + list(parsed.get("text_targets") or [])
+        + list(parsed.get("failure_targets") or [])
+    ):
+        cleaned = str(t or "").strip()
+        if cleaned and cleaned not in targets:
+            targets.append(cleaned)
+    return targets
+
+
 def build_missing_report_profile_warning(
     instruction: str | None,
     metadata: Mapping[str, Any] | None,
 ) -> str | None:
     """Return creation/update warning when a report automation lacks a valid ``report_profile``."""
     if not instruction_uses_report_skill(instruction):
+        return None
+    text = str(instruction or "")
+    stripped, negated_count = _NO_AUTOMATION_REPORT_RE.subn(" ", text)
+    if negated_count > 0 and not _DIRECT_AUTOMATION_REPORT_RE.search(stripped):
         return None
     if automation_has_validated_report_profile({"metadata": metadata}):
         return None
@@ -3379,26 +3410,34 @@ async def sync_report_profile_after_write_in_tx(
     return sync_failed_warning
 
 
-async def compute_route_warning_for_automation(
+async def compute_route_warning_from_targets(
     owner_user_id: str,
     automation: Mapping[str, Any] | None,
-    change: ValidatedReportProfileChange,
+    route_targets: Sequence[str],
+    *,
+    eligibility_kwargs: Mapping[str, Any] | None = None,
+    master_enabled: bool | None = None,
 ) -> tuple[bool, bool, str | None, list[str], str | None]:
-    """Evaluate notify eligibility after route sync and return ``(master_enabled, allowed, skip_reason, missing, route_warning)``."""
-    if change.profile is None:
+    """Evaluate notify eligibility for ``route_targets`` (shared by write and read paths)."""
+    cleaned_targets = [str(t).strip() for t in route_targets if str(t or "").strip()]
+    if not cleaned_targets:
         return True, True, None, [], None
     from src.dalton.company_identity import is_company_system_user
 
     auto_map = dict(automation or {})
     if auto_map.get("scope") == "company" or is_company_system_user(owner_user_id):
         notify_enabled = auto_map.get("notify_enabled")
+        if notify_enabled is None:
+            notify_enabled = auto_map.get("dalton_notify_effective")
         raw_routes = auto_map.get("notify_routes")
+        if raw_routes is None:
+            raw_routes = auto_map.get("dalton_notify_route_targets")
         route_set = (
             {str(t).strip() for t in raw_routes if isinstance(t, str) and str(t).strip()}
             if isinstance(raw_routes, Sequence) and not isinstance(raw_routes, (str, bytes))
             else set()
         )
-        missing = [t for t in change.route_targets if t not in route_set]
+        missing = [t for t in cleaned_targets if t not in route_set]
         if notify_enabled is False or missing:
             reason = "company_notify_disabled" if notify_enabled is False else "company_route_unsynced"
             return (
@@ -3410,19 +3449,170 @@ async def compute_route_warning_for_automation(
             )
         return True, True, None, [], None
 
-    master_enabled = await resolve_dalton_notify_enabled(owner_user_id)
+    eff_master = (
+        master_enabled
+        if master_enabled is not None
+        else await resolve_dalton_notify_enabled(owner_user_id)
+    )
+    if not eff_master:
+        return False, False, "toggle_off", list(cleaned_targets), None
     allowed_now, skip_reason, effective_route_targets = await evaluate_user_notify_eligibility(
         owner_user_id,
-        automation,
+        auto_map,
+        **dict(eligibility_kwargs or {}),
     )
     effective_set = {str(t).strip() for t in effective_route_targets}
-    missing_from_route = [t for t in change.route_targets if t not in effective_set]
+    missing_from_route = [t for t in cleaned_targets if t not in effective_set]
     route_warning: str | None = None
-    if master_enabled and (not allowed_now or missing_from_route):
+    if eff_master and (not allowed_now or missing_from_route):
         route_warning = (
             f"已写入 report_profile，但当前通知资格或路由仍拦截部分目标（skip_reason={skip_reason}, missing={missing_from_route}）。"
         )
-    return master_enabled, allowed_now, skip_reason, missing_from_route, route_warning
+    return eff_master, allowed_now, skip_reason, missing_from_route, route_warning
+
+
+async def compute_route_warning_for_automation(
+    owner_user_id: str,
+    automation: Mapping[str, Any] | None,
+    change: ValidatedReportProfileChange,
+) -> tuple[bool, bool, str | None, list[str], str | None]:
+    """Evaluate notify eligibility after route sync and return ``(master_enabled, allowed, skip_reason, missing, route_warning)``."""
+    if change.profile is None:
+        return True, True, None, [], None
+    return await compute_route_warning_from_targets(
+        owner_user_id,
+        automation,
+        change.route_targets,
+    )
+
+
+async def populate_route_warnings(items: Sequence[Any]) -> None:
+    """Recompute ``route_warning`` on read items that carry a validated ``metadata.report_profile``.
+
+    Uses the exact same eligibility and route-coverage rules as ``compute_route_warning_for_automation``
+    and batches per-owner preference lookups once per distinct owner.
+    """
+    from src.dalton.company_identity import is_company_system_user
+    from src.dalton.settings import is_dalton_enabled
+
+    if not items or not is_dalton_enabled():
+        return
+
+    company_candidates: list[tuple[Any, dict[str, Any], list[str]]] = []
+    personal_by_owner: dict[str, list[tuple[Any, dict[str, Any], list[str]]]] = {}
+
+    for item in items:
+        if getattr(item, "engine_kind", "agent") != "agent":
+            continue
+        if getattr(item, "route_warning", None):
+            continue
+        meta = getattr(item, "metadata", None)
+        if not isinstance(meta, Mapping) or "report_profile" not in meta:
+            continue
+        targets = report_profile_route_targets(meta)
+        if not targets:
+            continue
+        owner_id = str(getattr(item, "user_id", None) or "").strip()
+        scope = str(getattr(item, "scope", None) or "").strip()
+        auto_map: dict[str, Any] = {
+            "automation_id": getattr(item, "automation_id", None),
+            "user_id": owner_id,
+            "name": getattr(item, "name", None),
+            "scope": scope,
+            "metadata": meta,
+            "notify_enabled": getattr(item, "notify_enabled", None),
+            "notify_routes": getattr(item, "notify_routes", None),
+            "dalton_notify_effective": getattr(item, "dalton_notify_effective", None),
+            "dalton_notify_route_targets": getattr(item, "dalton_notify_route_targets", None),
+        }
+        if scope == "company" or is_company_system_user(owner_id):
+            company_candidates.append((item, auto_map, targets))
+        elif owner_id:
+            personal_by_owner.setdefault(owner_id, []).append((item, auto_map, targets))
+
+    for item, auto_map, targets in company_candidates:
+        _, _, _, _, warning = await compute_route_warning_from_targets(
+            str(auto_map.get("user_id") or ""),
+            auto_map,
+            targets,
+        )
+        if warning:
+            item.route_warning = warning
+
+    if not personal_by_owner:
+        return
+
+    from src.dalton.access_tiers import is_internal_or_admin
+    from src.dalton.llm.model_prefs import is_dalton_weixin_user_target
+    from src.dalton.notify.dispatch import resolve_active_dalton_weixin_targets
+
+    for owner_id, owner_items in personal_by_owner.items():
+        try:
+            master_enabled = await resolve_dalton_notify_enabled(owner_id)
+            if not master_enabled:
+                continue
+            overrides = await resolve_dalton_notify_overrides(owner_id)
+            targets_pref = await resolve_dalton_notify_targets(owner_id)
+            routes_pref = await resolve_dalton_notify_routes(owner_id)
+            is_admin = await is_internal_or_admin(owner_id)
+            has_weixin = any(is_dalton_weixin_user_target(t) for t in targets_pref) or any(
+                isinstance(rlist, Sequence)
+                and not isinstance(rlist, (str, bytes))
+                and any(isinstance(t, str) and is_dalton_weixin_user_target(t) for t in rlist)
+                for rlist in routes_pref.values()
+            )
+            active_wx = (
+                await resolve_active_dalton_weixin_targets(owner_id)
+                if has_weixin
+                else set()
+            )
+
+            async def _const_enabled(_uid: str, _v: bool = master_enabled) -> bool:
+                return _v
+
+            async def _const_overrides(
+                _uid: str, _v: dict[str, bool] = overrides
+            ) -> dict[str, bool]:
+                return _v
+
+            async def _const_targets(_uid: str, _v: list[str] = targets_pref) -> list[str]:
+                return _v
+
+            async def _const_routes(
+                _uid: str, _v: dict[str, list[str]] = routes_pref
+            ) -> dict[str, list[str]]:
+                return _v
+
+            async def _const_admin(_uid: str, _v: bool = is_admin) -> bool:
+                return _v
+
+            async def _const_wx(_uid: str, _v: set[str] = active_wx) -> set[str]:
+                return _v
+
+            elig_kwargs = {
+                "resolve_enabled_fn": _const_enabled,
+                "resolve_overrides_fn": _const_overrides,
+                "resolve_targets_fn": _const_targets,
+                "resolve_routes_fn": _const_routes,
+                "is_admin_fn": _const_admin,
+                "resolve_active_weixin_targets_fn": _const_wx,
+            }
+            for item, auto_map, route_targets in owner_items:
+                _, _, _, _, warning = await compute_route_warning_from_targets(
+                    owner_id,
+                    auto_map,
+                    route_targets,
+                    eligibility_kwargs=elig_kwargs,
+                    master_enabled=master_enabled,
+                )
+                if warning:
+                    item.route_warning = warning
+        except Exception as exc:  # noqa: BLE001 - best-effort read warning enrichment
+            logger.warning(
+                "[REPORT_DELIVERY] Read-path route_warning evaluation failed for user_id=%s: %s",
+                owner_id,
+                type(exc).__name__,
+            )
 
 
 async def evaluate_route_warning_best_effort(

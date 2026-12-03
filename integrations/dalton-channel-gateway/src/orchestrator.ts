@@ -101,6 +101,8 @@ import {
   buildSurfaceRules,
   type ChannelPlatform,
   type ChatContentItem,
+  formatAttachmentSizeLimit,
+  getChannelAttachmentLimits,
   type InboundAttachmentDescriptor,
   type InboundChannelEvent,
   INLINE_IMAGE_MIME_TYPES,
@@ -126,7 +128,11 @@ import {
   type TurnDeliverableItem,
   type UploadedAttachmentRecord,
 } from "./types.js";
-import { SafeFetchError } from "./shared/safe-fetch.js";
+import {
+  createBoundedByteStream,
+  readStreamWithLimit,
+  SafeFetchError,
+} from "./shared/safe-fetch.js";
 import {
   makeCreditSupplementSteerKey,
   makeInboundRequestKey,
@@ -3151,6 +3157,103 @@ export class ChannelGatewayOrchestrator {
         }
       }
 
+      const channelLimits = getChannelAttachmentLimits(event.platform);
+      let effectiveInboundFileBytes = channelLimits.inboundFileBytes;
+      let effectiveInboundFileLabel = channelLimits.inboundFileLabel;
+      let effectiveInboundTotalBytes = channelLimits.inboundTotalBytes;
+      let effectiveInboundTotalLabel = channelLimits.inboundTotalLabel;
+      const findSafeFetchError = (err: unknown): SafeFetchError | null => {
+        let cur: unknown = err;
+        for (let depth = 0; depth < 4 && cur; depth += 1) {
+          if (cur instanceof SafeFetchError) {
+            return cur;
+          }
+          if (typeof cur === "object" && "cause" in cur) {
+            cur = (cur as { cause?: unknown }).cause;
+          } else {
+            break;
+          }
+        }
+        return null;
+      };
+      const extractBackend413Info = (
+        err: BackendHttpError,
+      ): { code: string; limitLabel: string } => {
+        const body = err.body as
+          | {
+              code?: unknown;
+              max_bytes?: unknown;
+              detail?: { code?: unknown; max_bytes?: unknown } | string;
+            }
+          | null
+          | undefined;
+        const code =
+          typeof body?.code === "string"
+            ? body.code
+            : typeof body?.detail === "object" &&
+                body.detail !== null &&
+                typeof body.detail.code === "string"
+              ? body.detail.code
+              : "";
+        const rawMax =
+          typeof body?.max_bytes === "number"
+            ? body.max_bytes
+            : typeof body?.detail === "object" &&
+                body.detail !== null &&
+                typeof body.detail.max_bytes === "number"
+              ? body.detail.max_bytes
+              : null;
+        const fallbackLabel =
+          code === "attachment_total_too_large"
+            ? effectiveInboundTotalLabel
+            : effectiveInboundFileLabel;
+        return {
+          code,
+          limitLabel:
+            rawMax && rawMax > 0
+              ? formatAttachmentSizeLimit(rawMax)
+              : fallbackLabel,
+        };
+      };
+
+      const applyBackendUploadCaps = (
+        uploadRes:
+          | { stored_in_blob?: boolean; max_total_bytes?: number }
+          | null
+          | undefined,
+      ): void => {
+        if (uploadRes?.stored_in_blob === false) {
+          effectiveInboundFileBytes = Math.min(
+            effectiveInboundFileBytes,
+            MAX_ATTACHMENT_BYTES,
+          );
+          effectiveInboundFileLabel = formatAttachmentSizeLimit(
+            effectiveInboundFileBytes,
+          );
+          const legacyTotalCap =
+            typeof uploadRes.max_total_bytes === "number" &&
+            uploadRes.max_total_bytes > 0
+              ? uploadRes.max_total_bytes
+              : MAX_TOTAL_ATTACHMENT_BYTES;
+          effectiveInboundTotalBytes = Math.min(
+            effectiveInboundTotalBytes,
+            legacyTotalCap,
+          );
+          effectiveInboundTotalLabel = formatAttachmentSizeLimit(
+            effectiveInboundTotalBytes,
+          );
+        } else if (
+          typeof uploadRes?.max_total_bytes === "number" &&
+          uploadRes.max_total_bytes > 0 &&
+          uploadRes.max_total_bytes < effectiveInboundTotalBytes
+        ) {
+          effectiveInboundTotalBytes = uploadRes.max_total_bytes;
+          effectiveInboundTotalLabel = formatAttachmentSizeLimit(
+            effectiveInboundTotalBytes,
+          );
+        }
+      };
+
       const uploaded: UploadedAttachmentRecord[] = [...alreadyUploaded];
       let totalBytes = uploaded.reduce(
         (sum, record) => sum + record.size_bytes,
@@ -3164,10 +3267,22 @@ export class ChannelGatewayOrchestrator {
         await assertWeixinAttachmentTaskActive("download");
         const desc = remainingDescriptors[remainingIndex]!;
         const descriptorIndex = alreadyUploaded.length + remainingIndex;
-        if (desc.sizeBytes !== undefined && desc.sizeBytes > MAX_ATTACHMENT_BYTES) {
+        if (
+          desc.sizeBytes !== undefined &&
+          desc.sizeBytes > effectiveInboundFileBytes
+        ) {
           return {
             ok: false,
-            errorMessage: `Attachment "${desc.filename}" exceeds the 20 MB per-file limit.`,
+            errorMessage: `Attachment "${desc.filename}" exceeds the ${effectiveInboundFileLabel} per-file limit.`,
+          };
+        }
+        if (
+          desc.sizeBytes !== undefined &&
+          totalBytes + desc.sizeBytes > effectiveInboundTotalBytes
+        ) {
+          return {
+            ok: false,
+            errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
           };
         }
 
@@ -3186,31 +3301,34 @@ export class ChannelGatewayOrchestrator {
               { cause: err },
             );
           }
-          if (err instanceof SafeFetchError && err.code === "size_exceeded") {
+          const safeErr = findSafeFetchError(err);
+          if (safeErr?.code === "size_exceeded") {
+            const actualLimitLabel =
+              safeErr.limitBytes !== undefined
+                ? formatAttachmentSizeLimit(safeErr.limitBytes)
+                : effectiveInboundFileLabel;
             return {
               ok: false,
-              errorMessage: `Attachment "${desc.filename}" exceeds the 20 MB per-file limit.`,
+              errorMessage: `Attachment "${desc.filename}" exceeds the ${actualLimitLabel} per-file limit.`,
             };
           }
           throw err;
         }
-        await assertWeixinAttachmentTaskActive("upload");
-
-        const byteLength = downloaded.content.byteLength;
-        if (byteLength > MAX_ATTACHMENT_BYTES) {
-          return {
-            ok: false,
-            errorMessage: `Attachment "${downloaded.filename}" exceeds the 20 MB per-file limit.`,
-          };
+        const cancelDownloadedStream = async (): Promise<void> => {
+          if (downloaded.stream) {
+            try {
+              await downloaded.stream.cancel();
+            } catch {
+              // Ignore stream cancel errors
+            }
+          }
+        };
+        try {
+          await assertWeixinAttachmentTaskActive("upload");
+        } catch (err) {
+          await cancelDownloadedStream();
+          throw err;
         }
-        if (totalBytes + byteLength > MAX_TOTAL_ATTACHMENT_BYTES) {
-          return {
-            ok: false,
-            errorMessage:
-              "Total attachment size exceeds the 50 MB per-message limit.",
-          };
-        }
-        totalBytes += byteLength;
 
         const safeFilename = this.sanitizeFilename(
           downloaded.filename || desc.filename || "attachment",
@@ -3228,26 +3346,124 @@ export class ChannelGatewayOrchestrator {
           }
         }
 
-        if (weixinTaskController) {
-          await assertWeixinAttachmentTaskActive("workspace_write");
-          const weixinUploadContext: WorkspaceUploadWeixinContext = {
-            weixinAccountId: event.weixinAccountId ?? null,
-            weixinBotId: event.weixinBotId ?? null,
-            weixinBotGeneration: event.weixinBotGeneration ?? null,
+        const mimeType = (
+          downloaded.mimeType ||
+          desc.mimeType ||
+          "application/octet-stream"
+        ).toLowerCase();
+        const remainingTotalBudget = effectiveInboundTotalBytes - totalBytes;
+        if (remainingTotalBudget <= 0) {
+          await cancelDownloadedStream();
+          return {
+            ok: false,
+            errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
           };
+        }
+
+        let byteLength = 0;
+        let dataUrl: string | undefined;
+
+        const canStreamToBackend =
+          Boolean(downloaded.stream) &&
+          typeof this.backend.uploadWorkspaceFileStream === "function";
+
+        if (canStreamToBackend && downloaded.stream) {
+          if (
+            downloaded.sizeBytes !== undefined &&
+            downloaded.sizeBytes > effectiveInboundFileBytes
+          ) {
+            await cancelDownloadedStream();
+            return {
+              ok: false,
+              errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${effectiveInboundFileLabel} per-file limit.`,
+            };
+          }
+          if (
+            downloaded.sizeBytes !== undefined &&
+            downloaded.sizeBytes > remainingTotalBudget
+          ) {
+            await cancelDownloadedStream();
+            return {
+              ok: false,
+              errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
+            };
+          }
+
+          const streamCapBytes = Math.min(
+            effectiveInboundFileBytes,
+            remainingTotalBudget,
+          );
+          const totalLimitIsTighter =
+            remainingTotalBudget < effectiveInboundFileBytes;
+          let streamedBytes = 0;
+          let inlineChunks: Buffer[] | null = INLINE_IMAGE_MIME_TYPES.has(
+            mimeType,
+          )
+            ? []
+            : null;
+          let inlineBytes = 0;
+
+          const guardedStream = createBoundedByteStream(downloaded.stream, {
+            maxBytes: streamCapBytes,
+            signal: weixinTaskController?.signal,
+            onChunk(chunk, bytesSoFar) {
+              streamedBytes = bytesSoFar;
+              if (inlineChunks !== null) {
+                if (inlineBytes + chunk.byteLength <= MAX_INLINE_IMAGE_BYTES) {
+                  inlineChunks.push(Buffer.from(chunk));
+                  inlineBytes += chunk.byteLength;
+                } else {
+                  // Release side-buffer immediately once image exceeds 5 MB inline cap.
+                  inlineChunks = null;
+                }
+              }
+            },
+          });
+
+          const weixinUploadContext: WorkspaceUploadWeixinContext | undefined =
+            weixinTaskController
+              ? {
+                  weixinAccountId: event.weixinAccountId ?? null,
+                  weixinBotId: event.weixinBotId ?? null,
+                  weixinBotGeneration: event.weixinBotGeneration ?? null,
+                }
+              : undefined;
+
+          if (weixinTaskController) {
+            try {
+              await assertWeixinAttachmentTaskActive("workspace_write");
+            } catch (err) {
+              await guardedStream.cancel().catch(() => undefined);
+              throw err;
+            }
+          }
+
           try {
-            await this.backend.uploadWorkspaceFile(
+            const uploadRes = await this.backend.uploadWorkspaceFileStream!({
               userId,
-              targetWorkspaceId,
+              workspaceId: targetWorkspaceId,
               workspacePath,
-              safeFilename,
-              downloaded.content,
-              downloaded.mimeType || desc.mimeType || "application/octet-stream",
-              weixinTaskController.signal,
-              weixinUploadContext,
-            );
+              filename: safeFilename,
+              platform: event.platform,
+              stream: guardedStream,
+              mimeType,
+              contentLength: downloaded.sizeBytes,
+              priorBytes: totalBytes,
+              signal: weixinTaskController?.signal,
+              weixinContext: weixinUploadContext,
+            });
+            byteLength =
+              typeof uploadRes?.size === "number" && Number.isFinite(uploadRes.size)
+                ? uploadRes.size
+                : streamedBytes;
+            applyBackendUploadCaps(uploadRes);
           } catch (uploadErr) {
-            if (uploadErr instanceof BackendHttpError && uploadErr.status === 409) {
+            inlineChunks = null;
+            if (
+              weixinTaskController &&
+              uploadErr instanceof BackendHttpError &&
+              uploadErr.status === 409
+            ) {
               const bodyObj = uploadErr.body as { code?: unknown } | null;
               const errCode =
                 typeof bodyObj?.code === "string" ? bodyObj.code : "";
@@ -3263,39 +3479,278 @@ export class ChannelGatewayOrchestrator {
                 );
               }
             }
-            if (weixinTaskController.signal.aborted) {
+            if (weixinTaskController?.signal.aborted) {
               throw new WeixinAttachmentAbortedError(
                 "Weixin attachment upload aborted due to account rotation or shutdown",
                 resolveAbortReason(),
                 { cause: uploadErr },
               );
             }
+            const safeErr = findSafeFetchError(uploadErr);
+            if (safeErr?.code === "size_exceeded") {
+              if (
+                totalLimitIsTighter &&
+                streamedBytes <= effectiveInboundFileBytes
+              ) {
+                return {
+                  ok: false,
+                  errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
+                };
+              }
+              const actualLimitLabel =
+                safeErr.limitBytes !== undefined
+                  ? formatAttachmentSizeLimit(safeErr.limitBytes)
+                  : effectiveInboundFileLabel;
+              return {
+                ok: false,
+                errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${actualLimitLabel} per-file limit.`,
+              };
+            }
+            if (
+              uploadErr instanceof BackendHttpError &&
+              uploadErr.status === 413
+            ) {
+              const { code, limitLabel } = extractBackend413Info(uploadErr);
+              if (code === "attachment_total_too_large") {
+                return {
+                  ok: false,
+                  errorMessage: `Total attachment size exceeds the ${limitLabel} per-message limit.`,
+                };
+              }
+              return {
+                ok: false,
+                errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${limitLabel} per-file limit.`,
+              };
+            }
             throw uploadErr;
           }
-          await assertWeixinAttachmentTaskActive("post_upload");
+
+          if (weixinTaskController) {
+            await assertWeixinAttachmentTaskActive("post_upload");
+          }
+
+          totalBytes += byteLength;
+          if (
+            inlineChunks !== null &&
+            byteLength <= MAX_INLINE_IMAGE_BYTES
+          ) {
+            dataUrl = `data:${mimeType};base64,${Buffer.concat(inlineChunks, inlineBytes).toString("base64")}`;
+            inlineChunks = null;
+          }
         } else {
-          await this.backend.uploadWorkspaceFile(
-            userId,
-            targetWorkspaceId,
-            workspacePath,
-            safeFilename,
-            downloaded.content,
-            downloaded.mimeType || desc.mimeType || "application/octet-stream",
+          const bufferFileLimitBytes = Math.min(
+            effectiveInboundFileBytes,
+            MAX_ATTACHMENT_BYTES,
           );
-        }
+          const bufferFileLimitLabel = formatAttachmentSizeLimit(
+            bufferFileLimitBytes,
+          );
+          let contentBuffer = downloaded.content;
+          if (downloaded.stream) {
+            const streamCapBytes = Math.min(
+              bufferFileLimitBytes,
+              remainingTotalBudget,
+            );
+            const totalLimitIsTighter =
+              remainingTotalBudget < bufferFileLimitBytes;
+            try {
+              contentBuffer = await readStreamWithLimit(downloaded.stream, {
+                maxBytes: streamCapBytes,
+                signal: weixinTaskController?.signal,
+              });
+            } catch (streamErr) {
+              if (weixinTaskController?.signal.aborted) {
+                throw new WeixinAttachmentAbortedError(
+                  "Weixin attachment download aborted due to account rotation or shutdown",
+                  resolveAbortReason(),
+                  { cause: streamErr },
+                );
+              }
+              const safeErr = findSafeFetchError(streamErr);
+              if (safeErr?.code === "size_exceeded") {
+                if (totalLimitIsTighter) {
+                  return {
+                    ok: false,
+                    errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
+                  };
+                }
+                const actualLimitLabel =
+                  safeErr.limitBytes !== undefined
+                    ? formatAttachmentSizeLimit(safeErr.limitBytes)
+                    : bufferFileLimitLabel;
+                return {
+                  ok: false,
+                  errorMessage: `Attachment "${downloaded.filename || desc.filename}" exceeds the ${actualLimitLabel} per-file limit.`,
+                };
+              }
+              throw streamErr;
+            }
+          }
 
-        const mimeType = (
-          downloaded.mimeType ||
-          desc.mimeType ||
-          "application/octet-stream"
-        ).toLowerCase();
+          byteLength = contentBuffer.byteLength;
+          if (byteLength > bufferFileLimitBytes) {
+            return {
+              ok: false,
+              errorMessage: `Attachment "${downloaded.filename}" exceeds the ${bufferFileLimitLabel} per-file limit.`,
+            };
+          }
+          if (totalBytes + byteLength > effectiveInboundTotalBytes) {
+            return {
+              ok: false,
+              errorMessage: `Total attachment size exceeds the ${effectiveInboundTotalLabel} per-message limit.`,
+            };
+          }
 
-        let dataUrl: string | undefined;
-        if (
-          INLINE_IMAGE_MIME_TYPES.has(mimeType) &&
-          byteLength <= MAX_INLINE_IMAGE_BYTES
-        ) {
-          dataUrl = `data:${mimeType};base64,${downloaded.content.toString("base64")}`;
+          const canPutFeishuBuffer =
+            event.platform === "feishu" &&
+            typeof this.backend.uploadWorkspaceFileStream === "function";
+
+          if (weixinTaskController) {
+            await assertWeixinAttachmentTaskActive("workspace_write");
+            const weixinUploadContext: WorkspaceUploadWeixinContext = {
+              weixinAccountId: event.weixinAccountId ?? null,
+              weixinBotId: event.weixinBotId ?? null,
+              weixinBotGeneration: event.weixinBotGeneration ?? null,
+            };
+            try {
+              await this.backend.uploadWorkspaceFile(
+                userId,
+                targetWorkspaceId,
+                workspacePath,
+                safeFilename,
+                contentBuffer,
+                downloaded.mimeType || desc.mimeType || "application/octet-stream",
+                weixinTaskController.signal,
+                weixinUploadContext,
+              );
+            } catch (uploadErr) {
+              if (uploadErr instanceof BackendHttpError && uploadErr.status === 409) {
+                const bodyObj = uploadErr.body as { code?: unknown } | null;
+                const errCode =
+                  typeof bodyObj?.code === "string" ? bodyObj.code : "";
+                if (WEIXIN_ROTATION_DENY_CODES.has(errCode)) {
+                  this.notifyWeixinAccountRotation(
+                    event.weixinAccountId,
+                    errCode,
+                  );
+                  throw new WeixinAttachmentAbortedError(
+                    `Weixin attachment upload rejected (${errCode})`,
+                    "superseded",
+                    { cause: uploadErr },
+                  );
+                }
+              }
+              if (weixinTaskController.signal.aborted) {
+                throw new WeixinAttachmentAbortedError(
+                  "Weixin attachment upload aborted due to account rotation or shutdown",
+                  resolveAbortReason(),
+                  { cause: uploadErr },
+                );
+              }
+              if (
+                uploadErr instanceof BackendHttpError &&
+                uploadErr.status === 413
+              ) {
+                const { code, limitLabel } = extractBackend413Info(uploadErr);
+                if (code === "attachment_total_too_large") {
+                  return {
+                    ok: false,
+                    errorMessage: `Total attachment size exceeds the ${limitLabel} per-message limit.`,
+                  };
+                }
+                return {
+                  ok: false,
+                  errorMessage: `Attachment "${downloaded.filename}" exceeds the ${limitLabel} per-file limit.`,
+                };
+              }
+              throw uploadErr;
+            }
+            await assertWeixinAttachmentTaskActive("post_upload");
+          } else if (canPutFeishuBuffer) {
+            const bufferStream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                if (contentBuffer.byteLength > 0) {
+                  controller.enqueue(
+                    new Uint8Array(
+                      contentBuffer.buffer,
+                      contentBuffer.byteOffset,
+                      contentBuffer.byteLength,
+                    ),
+                  );
+                }
+                controller.close();
+              },
+            });
+            try {
+              const uploadRes = await this.backend.uploadWorkspaceFileStream!({
+                userId,
+                workspaceId: targetWorkspaceId,
+                workspacePath,
+                filename: safeFilename,
+                platform: event.platform,
+                stream: bufferStream,
+                mimeType,
+                contentLength: byteLength,
+                priorBytes: totalBytes,
+              });
+              applyBackendUploadCaps(uploadRes);
+            } catch (uploadErr) {
+              if (
+                uploadErr instanceof BackendHttpError &&
+                uploadErr.status === 413
+              ) {
+                const { code, limitLabel } = extractBackend413Info(uploadErr);
+                if (code === "attachment_total_too_large") {
+                  return {
+                    ok: false,
+                    errorMessage: `Total attachment size exceeds the ${limitLabel} per-message limit.`,
+                  };
+                }
+                return {
+                  ok: false,
+                  errorMessage: `Attachment "${downloaded.filename}" exceeds the ${limitLabel} per-file limit.`,
+                };
+              }
+              throw uploadErr;
+            }
+          } else {
+            try {
+              await this.backend.uploadWorkspaceFile(
+                userId,
+                targetWorkspaceId,
+                workspacePath,
+                safeFilename,
+                contentBuffer,
+                downloaded.mimeType || desc.mimeType || "application/octet-stream",
+              );
+            } catch (uploadErr) {
+              if (
+                uploadErr instanceof BackendHttpError &&
+                uploadErr.status === 413
+              ) {
+                const { code, limitLabel } = extractBackend413Info(uploadErr);
+                if (code === "attachment_total_too_large") {
+                  return {
+                    ok: false,
+                    errorMessage: `Total attachment size exceeds the ${limitLabel} per-message limit.`,
+                  };
+                }
+                return {
+                  ok: false,
+                  errorMessage: `Attachment "${downloaded.filename}" exceeds the ${limitLabel} per-file limit.`,
+                };
+              }
+              throw uploadErr;
+            }
+          }
+          totalBytes += byteLength;
+
+          if (
+            INLINE_IMAGE_MIME_TYPES.has(mimeType) &&
+            byteLength <= MAX_INLINE_IMAGE_BYTES
+          ) {
+            dataUrl = `data:${mimeType};base64,${contentBuffer.toString("base64")}`;
+          }
         }
 
         uploaded.push({
@@ -11631,6 +12086,8 @@ export class ChannelGatewayOrchestrator {
         ...uniqueDeliverables.filter((item) => !isMentioned(item)),
       ];
 
+      // Step 1 keeps outbound planning aligned with delivery-service (20 MiB / 50 MiB);
+      // Step 2 switches outbound planning and downloads to per-channel streaming limits.
       const maxAutoAttach = params.platform === "weixin" ? 3 : 5;
       const filesToAttach: Array<{ path: string; workspace_id: string | null }> =
         [];

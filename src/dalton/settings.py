@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -166,7 +167,7 @@ class DaltonAutonomyConfig(BaseModel):
     backoff: DaltonBackoffConfig = Field(default_factory=DaltonBackoffConfig)
     vendor_quota_alert_ratio: float = Field(default=0.8, gt=0, le=1.0)
     unattended_cash_fallback_enabled: bool = False
-    unattended_cash_fallback_model: str = ""
+    unattended_cash_fallback_models: list[str] = Field(default_factory=list)
     est_cost_by_kind: dict[str, float] = Field(
         default_factory=lambda: {
             "initial_coverage": 4.50,
@@ -1431,10 +1432,100 @@ def get_dalton_transcription_ticket_hmac_key() -> bytes | None:
     ).digest()
 
 
-SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
+_LLM_SECRET_ACCESS_TYPES: frozenset[str] = frozenset({"api_key", "coding_plan"})
+_UPPER_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def _is_valid_llm_env_key(raw: Any) -> bool:
+    return isinstance(raw, str) and bool(_UPPER_ENV_KEY_RE.fullmatch(raw))
+
+
+def _read_static_manifest_llm_env_keys() -> tuple[str, ...]:
+    """Read all eligible LLM API key env names once from read-only manifests.
+
+    Scans ``src/llms/manifest/providers.json`` and ``src/dalton/llm/native_overlay.json``
+    without importing heavy LLM SDKs or querying PostgreSQL.
+    """
+    repo_src = Path(__file__).resolve().parents[1]
+    providers_path = repo_src / "llms" / "manifest" / "providers.json"
+    overlay_path = repo_src / "dalton" / "llm" / "native_overlay.json"
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(env_key: Any) -> None:
+        if _is_valid_llm_env_key(env_key) and env_key not in seen:
+            seen.add(env_key)
+            ordered.append(env_key)
+
+    def _scan_provider_config(provider_config: Any) -> None:
+        if not isinstance(provider_config, Mapping):
+            return
+        for _group_key, cfg in provider_config.items():
+            if not isinstance(cfg, Mapping):
+                continue
+            base_at = cfg.get("access_type")
+            base_env = cfg.get("env_key")
+            base_plat = bool(cfg.get("platform"))
+            base_cat_def = bool(cfg.get("catalog_defined"))
+            if (
+                base_at in _LLM_SECRET_ACCESS_TYPES
+                and not base_plat
+                and not base_cat_def
+            ):
+                _add(base_env)
+            variants = cfg.get("variants")
+            if isinstance(variants, Mapping):
+                for _vkey, overrides in variants.items():
+                    if not isinstance(overrides, Mapping):
+                        continue
+                    if overrides.get("catalog_defined") or overrides.get("platform"):
+                        continue
+                    v_at = overrides.get("access_type", base_at)
+                    v_env = overrides.get("env_key", base_env)
+                    if v_at in _LLM_SECRET_ACCESS_TYPES:
+                        _add(v_env)
+
+    try:
+        manifest = json.loads(providers_path.read_text(encoding="utf-8"))
+        _scan_provider_config(manifest.get("provider_config"))
+    except Exception:
+        pass
+
+    try:
+        overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
+        providers_block = overlay.get("providers")
+        if isinstance(providers_block, Mapping):
+            _scan_provider_config(providers_block.get("provider_config"))
+            prov_variants = providers_block.get("provider_variants")
+            if isinstance(prov_variants, Mapping):
+                for _group_key, variants_map in prov_variants.items():
+                    if not isinstance(variants_map, Mapping):
+                        continue
+                    for _vkey, overrides in variants_map.items():
+                        if not isinstance(overrides, Mapping):
+                            continue
+                        if overrides.get("catalog_defined") or overrides.get("platform"):
+                            continue
+                        if overrides.get("access_type") in _LLM_SECRET_ACCESS_TYPES:
+                            _add(overrides.get("env_key"))
+    except Exception:
+        pass
+
+    return tuple(ordered)
+
+
+# Computed once at startup from read-only manifests; updated in memory on catalog refresh.
+STATIC_CATALOG_LLM_SECRET_ENV_NAMES: tuple[str, ...] = _read_static_manifest_llm_env_keys()
+_catalog_llm_secret_env_names: tuple[str, ...] = STATIC_CATALOG_LLM_SECRET_ENV_NAMES
+
+_BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
     {
         "INTERNAL_SERVICE_TOKEN",
         "DALTON_BRIDGE_ADMIN_TOKEN",
+        "DALTON_TRANSCRIPTION_TICKET_SECRET",
+        "DALTON_TRANSCRIPTION_TOKEN",
+        "DALTON_RESEARCH_ADMIN_TOKEN",
         "DALTON_GOOGLE_OAUTH_CLIENT_SECRET",
         "DALTON_FEISHU_APP_SECRET",
         "DALTON_FEISHU_ENCRYPT_KEY",
@@ -1448,6 +1539,9 @@ SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
         "DAYTONA_API_KEY",
         "E2B_API_KEY",
         "DALTON_DISCORD_BOT_TOKEN",
+        "GOOGLE_API_KEY",
+        "DALTON_EMBEDDING_API_KEY",
+        "DALTON_WHISPER_API_KEY",
         "AUTOMATION_WEBHOOK_SECRET",
         "PLUGIN_MARKETPLACE_TOKEN",
         "APNS_PRIVATE_KEY",
@@ -1458,6 +1552,63 @@ SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
         "BOOTSTRAP_SETUP_TOKEN",
     }
 )
+
+SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = (
+    _BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES | frozenset(_catalog_llm_secret_env_names)
+)
+
+
+def get_server_only_credential_env_names() -> frozenset[str]:
+    """Return the current full server-only secret env-name set shared by sandbox rejection and redaction."""
+    return SERVER_ONLY_CREDENTIAL_ENV_NAMES
+
+
+def get_catalog_llm_secret_env_names() -> tuple[str, ...]:
+    """Return the cached full LLM secret env-key tuple (zero DB or ``LLM.get_model_config`` I/O)."""
+    return _catalog_llm_secret_env_names
+
+
+def refresh_catalog_llm_secret_env_names(
+    flat_providers: Mapping[str, Any] | None,
+) -> tuple[str, ...]:
+    """Update the in-memory full secret set when the compiled model catalog refreshes.
+
+    Always preserves all keys from ``STATIC_CATALOG_LLM_SECRET_ENV_NAMES`` so hidden
+    or disabled providers remain covered by redaction and sandbox isolation.
+    """
+    global _catalog_llm_secret_env_names, SERVER_ONLY_CREDENTIAL_ENV_NAMES
+
+    ordered: list[str] = list(STATIC_CATALOG_LLM_SECRET_ENV_NAMES)
+    seen: set[str] = set(ordered)
+    if isinstance(flat_providers, Mapping):
+        for info in flat_providers.values():
+            if not isinstance(info, Mapping):
+                continue
+            if info.get("access_type") not in _LLM_SECRET_ACCESS_TYPES:
+                continue
+            if info.get("platform") or info.get("catalog_defined"):
+                continue
+            env_key = info.get("env_key")
+            if _is_valid_llm_env_key(env_key) and env_key not in seen:
+                seen.add(env_key)
+                ordered.append(str(env_key))
+
+    updated = tuple(ordered)
+    _catalog_llm_secret_env_names = updated
+    SERVER_ONLY_CREDENTIAL_ENV_NAMES = _BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES | frozenset(
+        updated
+    )
+    return updated
+
+
+def reset_catalog_llm_secret_env_names_for_test() -> None:
+    """Restore the cached LLM secret env-key set back to the startup static manifest snapshot."""
+    global _catalog_llm_secret_env_names, SERVER_ONLY_CREDENTIAL_ENV_NAMES
+    _catalog_llm_secret_env_names = STATIC_CATALOG_LLM_SECRET_ENV_NAMES
+    SERVER_ONLY_CREDENTIAL_ENV_NAMES = _BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES | frozenset(
+        STATIC_CATALOG_LLM_SECRET_ENV_NAMES
+    )
+
 
 SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN: int = 16
 
@@ -1476,15 +1627,27 @@ def is_server_only_credential_env_name(name: str) -> bool:
     return False
 
 
+_HOST_INFRA_SUBSTRING_MIN16_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "AUTOMATION_WEBHOOK_SECRET",
+        "SENTRY_DSN",
+        "LANGSMITH_API_KEY",
+        "BYOK_ENCRYPTION_KEY",
+        "JWT_SIGNING_SECRET",
+        "BOOTSTRAP_SETUP_TOKEN",
+    }
+)
+
+
 def managed_secret_token_values() -> tuple[str, ...]:
     """Non-empty values of the management tokens and server-only secrets that must never leak.
 
     Includes ``DALTON_BRIDGE_ADMIN_TOKEN``, ``INTERNAL_SERVICE_TOKEN``,
     ``DALTON_TRANSCRIPTION_TICKET_SECRET``, ``DALTON_TRANSCRIPTION_TOKEN``,
-    ``DALTON_RESEARCH_ADMIN_TOKEN``, active Batch 1 deployment credential secrets
-    meeting ``MIN_REDACT_SECRET_LEN`` (environment, saved snapshot, and Vault fallback
-    via ``active_deployment_secret_values``), and remaining configured values in
-    ``SERVER_ONLY_CREDENTIAL_ENV_NAMES`` meeting ``SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN``
+    ``DALTON_RESEARCH_ADMIN_TOKEN``, active deployment credential secrets
+    meeting ``MIN_REDACT_SECRET_LEN`` (environment, startup snapshot, and saved snapshot
+    via ``active_deployment_secret_values``), and remaining configured host-infrastructure
+    values in ``SERVER_ONLY_CREDENTIAL_ENV_NAMES`` meeting ``SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN``
     so short values stay out of substring filters.
     """
     values: list[str] = []
@@ -1503,8 +1666,13 @@ def managed_secret_token_values() -> tuple[str, ...]:
         from src.dalton.deployment_credentials.snapshot import active_deployment_secret_values
         from src.server.utils.secret_redactor import MIN_REDACT_SECRET_LEN
 
-        for _name, raw in active_deployment_secret_values():
-            if raw and len(raw) >= MIN_REDACT_SECRET_LEN and raw not in seen:
+        for name, raw in active_deployment_secret_values():
+            min_len = (
+                SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN
+                if name in _HOST_INFRA_SUBSTRING_MIN16_ENV_NAMES
+                else MIN_REDACT_SECRET_LEN
+            )
+            if raw and len(raw) >= min_len and raw not in seen:
                 seen.add(raw)
                 values.append(raw)
     except Exception:
@@ -2009,20 +2177,50 @@ def get_dalton_transcription_service_url(host: str | None = None) -> str:
     return default_url.rstrip("/")
 
 
+def rewrite_loopback_url_for_container(raw_url: str, *, host: str | None = None) -> str:
+    """Expand ``{HOST_IP}`` and rewrite loopback hosts to the container's host gateway inside Docker."""
+    from urllib.parse import urlparse, urlunparse
+
+    in_docker = os.path.exists("/.dockerenv")
+    resolved_host = host or HOST_IP or ("host.docker.internal" if in_docker else "127.0.0.1")
+    expanded = str(raw_url or "").strip().replace("{HOST_IP}", resolved_host).rstrip("/")
+    if not expanded or host is not None or not in_docker:
+        return expanded
+    parsed = urlparse(expanded)
+    if (
+        parsed.scheme
+        and parsed.hostname
+        and parsed.hostname.lower() in ("127.0.0.1", "localhost", "::1")
+    ):
+        target_host = HOST_IP or "host.docker.internal"
+        host_part = (
+            f"[{target_host}]"
+            if ":" in target_host and not target_host.startswith("[")
+            else target_host
+        )
+        netloc = f"{host_part}:{parsed.port}" if parsed.port else host_part
+        return urlunparse(
+            (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+        ).rstrip("/")
+    return expanded
+
+
 def get_dalton_bridge_base_url(host: str | None = None) -> str:
     """Return the host bridge base URL (e.g. ``http://127.0.0.1:8960``), or ``""`` when bridge capability is off."""
     from src.dalton.capabilities import CapabilityId, has_capability
 
     if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
         return ""
-    resolved_host = host or HOST_IP or "127.0.0.1"
+    in_docker = os.path.exists("/.dockerenv")
+    resolved_host = host or HOST_IP or ("host.docker.internal" if in_docker else "127.0.0.1")
+
     explicit = os.getenv("DALTON_BRIDGE_URL", "").strip()
     if explicit:
-        return explicit.replace("{HOST_IP}", resolved_host).rstrip("/")
+        return rewrite_loopback_url_for_container(explicit, host=host)
     rd_url = get_dalton_researchdata_url()
     origin = _extract_bridge_origin_from_url(rd_url, host_override=host)
     if origin:
-        return origin
+        return rewrite_loopback_url_for_container(origin, host=host)
     port = os.getenv("DALTON_BRIDGE_PORT", "8960").strip() or "8960"
     return f"http://{resolved_host}:{port}"
 
@@ -2566,11 +2764,19 @@ def is_unattended_cash_fallback_enabled() -> bool:
     )
 
 
-def get_unattended_cash_fallback_model() -> str:
-    """Return configured unattended cash fallback model from ``dalton.yaml`` / ``dalton.core.yaml``."""
-    return str(
-        getattr(get_dalton_config().autonomy, "unattended_cash_fallback_model", "") or ""
-    ).strip()
+def get_unattended_cash_fallback_models() -> list[str]:
+    """Return configured ordered unattended cash fallback models from ``dalton.yaml`` / ``dalton.core.yaml``."""
+    raw = getattr(get_dalton_config().autonomy, "unattended_cash_fallback_models", None) or ()
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        model = item.strip()
+        if model and model not in seen:
+            seen.add(model)
+            ordered.append(model)
+    return ordered
 
 
 def is_channel_quota_fallback_enabled(*, platform: str | None = None) -> bool:

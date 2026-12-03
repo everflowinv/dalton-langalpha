@@ -116,7 +116,7 @@ async def test_grok_402_falls_back_after_one_attempt_not_four(no_sleep, events):
     """The incident shape: `attempts_on_from=4` on every call. The refusal is
     payment-declined; every retry answers identically, so the candidate is
     dropped on its first failure."""
-    primary, fallback = _FakeModel("grok-4.7"), _FakeModel("gemini-4-argon-high-oauth")
+    primary, fallback = _FakeModel("grok-4.7"), _FakeModel("gemini-4-neon-high-oauth")
     mw = _make_middleware(primary, [(fallback.model, fallback)])
 
     calls = []
@@ -143,7 +143,7 @@ async def test_within_one_run_the_exhausted_primary_is_not_asked_again(
 ):
     """The same middleware instance serves the turn's later calls; the second
     call starts on the fallback, not on the balance-exhausted primary."""
-    primary, fallback = _FakeModel("grok-4.7"), _FakeModel("gemini-4-argon-high-oauth")
+    primary, fallback = _FakeModel("grok-4.7"), _FakeModel("gemini-4-neon-high-oauth")
     mw = _make_middleware(primary, [(fallback.model, fallback)])
 
     calls = []
@@ -160,7 +160,7 @@ async def test_within_one_run_the_exhausted_primary_is_not_asked_again(
 
     assert first == second == "ok"
     assert calls_before.count("grok-4.7") == 1
-    assert calls[len(calls_before):] == ["gemini-4-argon-high-oauth"]
+    assert calls[len(calls_before):] == ["gemini-4-neon-high-oauth"]
 
 
 @pytest.mark.asyncio
@@ -191,7 +191,7 @@ async def test_every_candidate_exhausted_raises_the_remembered_refusal(no_sleep)
 async def test_a_quota_429_past_the_budget_is_not_retried_and_benches(no_sleep):
     """`Resets in 6h49m18s` outlasts the whole 15s backoff budget (1+2+4+8):
     no retries, then benched for the rest of the run."""
-    primary, fallback = _FakeModel("gemini-4-argon-high-oauth"), _FakeModel("muse-wonder-1.0-oauth")
+    primary, fallback = _FakeModel("gemini-4-neon-high-oauth"), _FakeModel("muse-wonder-1.0-oauth")
     mw = _make_middleware(primary, [(fallback.model, fallback)])
 
     calls = []
@@ -203,17 +203,17 @@ async def test_a_quota_429_past_the_budget_is_not_retried_and_benches(no_sleep):
         return "ok"
 
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
-    assert calls.count("gemini-4-argon-high-oauth") == 1
+    assert calls.count("gemini-4-neon-high-oauth") == 1
 
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
-    assert calls.count("gemini-4-argon-high-oauth") == 1
+    assert calls.count("gemini-4-neon-high-oauth") == 1
 
 
 @pytest.mark.asyncio
 async def test_a_quota_429_inside_the_budget_keeps_its_retries(no_sleep):
     """`Resets in 5s` fits inside the backoff budget (1+2+4=7s) — the model
     keeps today's full retry count and is not benched for the run."""
-    primary, fallback = _FakeModel("gemini-4-argon-high-oauth"), _FakeModel("muse-wonder-1.0-oauth")
+    primary, fallback = _FakeModel("gemini-4-neon-high-oauth"), _FakeModel("muse-wonder-1.0-oauth")
     mw = _make_middleware(primary, [(fallback.model, fallback)])
 
     calls = []
@@ -226,17 +226,17 @@ async def test_a_quota_429_inside_the_budget_keeps_its_retries(no_sleep):
 
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
     # max_retries=3 → four attempts on the primary, the pre-fix behaviour.
-    assert calls.count("gemini-4-argon-high-oauth") == 4
+    assert calls.count("gemini-4-neon-high-oauth") == 4
 
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
-    assert calls.count("gemini-4-argon-high-oauth") == 8
+    assert calls.count("gemini-4-neon-high-oauth") == 8
 
 
 @pytest.mark.asyncio
 async def test_a_benched_candidate_is_readmitted_once_its_horizon_passes(no_sleep):
     """A named horizon is a clock, not a life sentence: past it the candidate
     is asked again (the run may long outlast a short quota window)."""
-    primary, fallback = _FakeModel("gemini-4-argon-high-oauth"), _FakeModel("muse-wonder-1.0-oauth")
+    primary, fallback = _FakeModel("gemini-4-neon-high-oauth"), _FakeModel("muse-wonder-1.0-oauth")
     mw = _make_middleware(primary, [(fallback.model, fallback)])
 
     calls = []
@@ -249,7 +249,7 @@ async def test_a_benched_candidate_is_readmitted_once_its_horizon_passes(no_slee
         return "ok"
 
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
-    assert calls == ["gemini-4-argon-high-oauth", "muse-wonder-1.0-oauth"]
+    assert calls == ["gemini-4-neon-high-oauth", "muse-wonder-1.0-oauth"]
     primary_refuses = False
 
     # Still inside the 6h49m horizon: benched, the fallback answers alone.
@@ -260,20 +260,20 @@ async def test_a_benched_candidate_is_readmitted_once_its_horizon_passes(no_slee
     import time as _time
 
     refusal = _refusal(ANTIGRAVITY_LONG_RESET_429, 429)
-    scope_key = mw._quota_scope_key("gemini-4-argon-high-oauth", primary)
+    scope_key = mw._quota_scope_key("gemini-4-neon-high-oauth", primary)
     mw._quota_exhausted[scope_key] = (
         _time.monotonic() - 1.0,
         refusal,
     )
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
-    assert calls[-1] == "gemini-4-argon-high-oauth"
+    assert calls[-1] == "gemini-4-neon-high-oauth"
 
 
 @pytest.mark.asyncio
 async def test_a_transient_429_is_untouched_by_the_bench(no_sleep):
     """A plain rate limit never names a quota or a reset: full retries, and
     the next call starts on the primary again."""
-    primary, fallback = _FakeModel("grok-4.7"), _FakeModel("gemini-4-argon-high-oauth")
+    primary, fallback = _FakeModel("grok-4.7"), _FakeModel("gemini-4-neon-high-oauth")
     mw = _make_middleware(primary, [(fallback.model, fallback)])
 
     calls = []
@@ -300,7 +300,7 @@ async def test_a_repeat_refusal_after_lapse_re_arms_the_bench(no_sleep):
     inside it is skipped again."""
     import time as _time
 
-    primary, fallback = _FakeModel("gemini-4-argon-high-oauth"), _FakeModel("muse-wonder-1.0-oauth")
+    primary, fallback = _FakeModel("gemini-4-neon-high-oauth"), _FakeModel("muse-wonder-1.0-oauth")
     mw = _make_middleware(primary, [(fallback.model, fallback)])
     calls = []
 
@@ -311,20 +311,20 @@ async def test_a_repeat_refusal_after_lapse_re_arms_the_bench(no_sleep):
         return "ok"
 
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
-    assert calls.count("gemini-4-argon-high-oauth") == 1
+    assert calls.count("gemini-4-neon-high-oauth") == 1
 
     # The horizon lapses; the primary is asked once more and refuses again.
-    scope_key = mw._quota_scope_key("gemini-4-argon-high-oauth", primary)
+    scope_key = mw._quota_scope_key("gemini-4-neon-high-oauth", primary)
     mw._quota_exhausted[scope_key] = (
         _time.monotonic() - 1.0,
         _refusal(ANTIGRAVITY_LONG_RESET_429, 429),
     )
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
-    assert calls.count("gemini-4-argon-high-oauth") == 2
+    assert calls.count("gemini-4-neon-high-oauth") == 2
 
     # Re-armed: the third call, inside the NEW horizon, skips the primary.
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
-    assert calls.count("gemini-4-argon-high-oauth") == 2
+    assert calls.count("gemini-4-neon-high-oauth") == 2
 
 
 @pytest.mark.asyncio
@@ -332,7 +332,7 @@ async def test_a_benched_candidate_is_never_named_as_the_switch_target(no_sleep,
     """codex r1 #7: after fb1 is benched, a failing primary switches to fb2
     — the notice names fb2, and fb1 is never dialed."""
     primary = _FakeModel("grok-4.7")
-    fb1 = _FakeModel("gemini-4-argon-high-oauth")
+    fb1 = _FakeModel("gemini-4-neon-high-oauth")
     fb2 = _FakeModel("muse-wonder-1.0-oauth")
     mw = _make_middleware(primary, [(fb1.model, fb1), (fb2.model, fb2)])
     calls = []
@@ -348,18 +348,18 @@ async def test_a_benched_candidate_is_never_named_as_the_switch_target(no_sleep,
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
     spent = list(calls)
     # fb1 got benched on the first pass.
-    assert "gemini-4-argon-high-oauth" in spent
+    assert "gemini-4-neon-high-oauth" in spent
 
     seen_switches = len(events)
     calls.clear()
     assert await mw.awrap_model_call(_FakeRequest(primary), handler) == "ok"
-    assert "gemini-4-argon-high-oauth" not in calls, "the benched model is not dialed"
+    assert "gemini-4-neon-high-oauth" not in calls, "the benched model is not dialed"
 
     switches = [
         e["props"] for e in events[seen_switches:] if e.get("name") == "model_fallback"
     ]
     assert switches, "the primary's own switch is announced"
-    assert all(p["to_model"] != "gemini-4-argon-high-oauth" for p in switches)
+    assert all(p["to_model"] != "gemini-4-neon-high-oauth" for p in switches)
 
 
 @pytest.mark.asyncio
@@ -479,7 +479,7 @@ async def test_one_fallback_notice_for_a_whole_main_agent_run(events, monkeypatc
             ModelResilienceMiddleware(
                 primary_name="grok-4.7",
                 primary_client=primary,
-                fallbacks=[("gemini-4-argon-high-oauth", spare)],
+                fallbacks=[("gemini-4-neon-high-oauth", spare)],
                 max_retries=0,
                 initial_delay=0.0,
             )
@@ -495,7 +495,7 @@ async def test_one_fallback_notice_for_a_whole_main_agent_run(events, monkeypatc
     switches = [e["props"] for e in events if e.get("name") == "model_fallback"]
     assert len(switches) == 1, f"one notice per run, got {len(switches)}"
     assert switches[0]["from_model"] == "grok-4.7"
-    assert switches[0]["to_model"] == "gemini-4-argon-high-oauth"
+    assert switches[0]["to_model"] == "gemini-4-neon-high-oauth"
     assert switches[0]["attempts_on_from"] == 1
     assert switches[0]["status_code"] == 402
 
@@ -1082,17 +1082,14 @@ async def test_antigravity_vendor_cooldown_shared_with_oauth_billing_and_isolate
     hydrogen_high = _make_antigravity_client(
         "gemini-4-hydrogen-high-oauth", user_id="u1", credential_id="cred-a"
     )
-    argon_low = _make_antigravity_client(
-        "gemini-4-argon-low-oauth", user_id="u1", credential_id="cred-a"
+    carbon_low = _make_antigravity_client(
+        "gemini-4-carbon-low-oauth", user_id="u1", credential_id="cred-a"
     )
     claude_opus = _make_antigravity_client(
         "claude-opus-5-5-high-oauth", user_id="u1", credential_id="cred-a"
     )
     claude_sonnet = _make_antigravity_client(
         "claude-sonnet-5-5-low-oauth", user_id="u1", credential_id="cred-a"
-    )
-    gpt_oss = _make_antigravity_client(
-        "gpt-oss-120b-medium-oauth", user_id="u1", credential_id="cred-a"
     )
     neon_other_acct = _make_antigravity_client(
         "gemini-4-neon-medium-oauth",
@@ -1101,17 +1098,15 @@ async def test_antigravity_vendor_cooldown_shared_with_oauth_billing_and_isolate
         credential_id="cred-b",
     )
 
-    # Disjoint `:vendor:` keys grouped by upstream vendor (google / anthropic / openai)
+    # Disjoint `:vendor:` keys grouped by upstream vendor (google / anthropic)
     google_key = "dalton:quota_exhausted:u1:antigravity-oauth:vendor:google:cred-a"
     anthropic_key = "dalton:quota_exhausted:u1:antigravity-oauth:vendor:anthropic:cred-a"
-    openai_key = "dalton:quota_exhausted:u1:antigravity-oauth:vendor:openai:cred-a"
     assert quota_redis_key("gemini-4-neon-high-oauth", neon_high) == google_key
     assert quota_redis_key("gemini-4-neon-medium-oauth", neon_medium) == google_key
     assert quota_redis_key("gemini-4-hydrogen-high-oauth", hydrogen_high) == google_key
-    assert quota_redis_key("gemini-4-argon-low-oauth", argon_low) == google_key
+    assert quota_redis_key("gemini-4-carbon-low-oauth", carbon_low) == google_key
     assert quota_redis_key("claude-opus-5-5-high-oauth", claude_opus) == anthropic_key
     assert quota_redis_key("claude-sonnet-5-5-low-oauth", claude_sonnet) == anthropic_key
-    assert quota_redis_key("gpt-oss-120b-medium-oauth", gpt_oss) == openai_key
     assert (
         quota_redis_key("gemini-4-neon-medium-oauth", neon_other_acct)
         == "dalton:quota_exhausted:u1:antigravity-oauth:vendor:google:cred-b"
@@ -1141,7 +1136,7 @@ async def test_antigravity_vendor_cooldown_shared_with_oauth_billing_and_isolate
 
     # Same-vendor models (Hydrogen / Neon Medium) on fresh worker immediately fail with quota
     # exhaustion without dialing upstream.
-    for sibling in (hydrogen_high, neon_medium, argon_low):
+    for sibling in (hydrogen_high, neon_medium, carbon_low):
         mw_sib = _make_middleware(sibling, [("claude-opus-5-5-high-oauth", claude_opus)])
         sib_calls: list[str] = []
 
@@ -1164,11 +1159,10 @@ async def test_antigravity_vendor_cooldown_shared_with_oauth_billing_and_isolate
     msg = await check_oauth_quota_cooldown(hydrogen_high)
     assert msg is not None and "gemini-4-hydrogen-high-oauth 的订阅额度已用完" in msg
     assert await check_oauth_quota_cooldown(claude_opus) is None
-    assert await check_oauth_quota_cooldown(gpt_oss) is None
     assert await check_oauth_quota_cooldown(neon_other_acct) is None
 
-    # Different vendors on the SAME account (Anthropic Claude & OpenAI GPT-OSS) succeed
-    for other_vendor in (claude_opus, gpt_oss):
+    # Different vendor on the SAME account (Anthropic Claude) succeeds
+    for other_vendor in (claude_opus,):
         mw_other = _make_middleware(other_vendor, [])
         other_calls: list[str] = []
 
@@ -1200,15 +1194,6 @@ async def test_antigravity_vendor_cooldown_shared_with_oauth_billing_and_isolate
     with pytest.raises(Exception, match="claude-sonnet-5-5-low-oauth 的订阅额度已用完"):
         await mw_sonnet.awrap_model_call(_FakeRequest(claude_sonnet), sonnet_handler)
     assert sonnet_calls == []
-
-    # GPT-OSS (openai vendor) remains unaffected
-    mw_gpt = _make_middleware(gpt_oss, [])
-
-    async def gpt_handler(req):
-        return ModelResponse(result=[AIMessage("gpt-ok")])
-
-    gpt_res = await mw_gpt.awrap_model_call(_FakeRequest(gpt_oss), gpt_handler)
-    assert gpt_res.result[0].content == "gpt-ok"
 
     # Different Google account (cred-b) is isolated and still runs Neon Medium
     mw_acct_b = _make_middleware(neon_other_acct, [])

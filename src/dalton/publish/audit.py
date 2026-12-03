@@ -251,8 +251,20 @@ def format_audit_status(audit: "AuditResult") -> str:
         return "✅ 通过"
     share = f"{len(audit.uncertain) * 100 // audit.figures}%" if audit.figures > 0 else "?"
     if audit.timed_out_count > 0:
+<<<<<<< HEAD
         return f"⚠️ 无冲突，但 {len(audit.uncertain)} 个数字（{share}）未能判断（其中 {audit.timed_out_count} 个因超时未能判断；建议为无脚注的数字补上 [引用N] 脚注、拆分报告后重试），待 PM 决定"
     return f"⚠️ 无冲突，但 {len(audit.uncertain)} 个数字（{share}）未能核验，待 PM 决定"
+=======
+        return (
+            f"⚠️ 无冲突，但 {len(audit.uncertain)} 个数字（{share}）未能判断"
+            f"（其中 {audit.timed_out_count} 个因超时未能判断；建议为缺少引用的数字在句末补上 [引用N] 并在文末 ## 引用 列出对应来源、拆分报告后重试），"
+            "待 PM 决定"
+        )
+    return (
+        f"⚠️ 无冲突，但 {len(audit.uncertain)} 个数字（{share}）未能核验，"
+        "待 PM 决定"
+    )
+>>>>>>> origin/dalton/main
 
 
 def format_audit_counts_phrase(verified: int, contradicted: int, unverified: int, not_required: int) -> str:
@@ -297,9 +309,23 @@ def format_audit_summary_from_dict(audit_info: dict[str, Any] | None, *, audit_p
     lead = format_conflict_lead(contradicted_items, contradicted_cnt)
     counts = format_audit_counts_phrase(verified_cnt, contradicted_cnt, unverified_cnt, not_required_cnt)
     if timed_out_cnt > 0:
+<<<<<<< HEAD
         other_unc = max(0, uncertain_cnt - timed_out_cnt)
         unc_part = f"（另有因超时未能判断 {timed_out_cnt}、其他未能判断 {other_unc}，不计入以上四项）" if other_unc else f"（另有因超时未能判断 {timed_out_cnt}，不计入以上四项）"
         timeout_note = "；超时未能判断的数字，建议为无脚注的数字补上 [引用N] 脚注、拆分报告后重试，或调大 publish.audit_total_timeout_s"
+=======
+        other_uncertain_cnt = max(0, uncertain_cnt - timed_out_cnt)
+        if other_uncertain_cnt > 0:
+            unc_part = (
+                f"（另有因超时未能判断 {timed_out_cnt}、其他未能判断 {other_uncertain_cnt}，不计入以上四项）"
+            )
+        else:
+            unc_part = f"（另有因超时未能判断 {timed_out_cnt}，不计入以上四项）"
+        timeout_note = (
+            "；超时未能判断的数字，建议为缺少引用的数字在句末补上 [引用N] 并在文末 ## 引用 列出对应来源、拆分报告后重试，"
+            "或调大 publish.audit_total_timeout_s"
+        )
+>>>>>>> origin/dalton/main
     else:
         unc_part = f"（另有未能判断 {uncertain_cnt}，不计入以上四项）" if uncertain_cnt else ""
         timeout_note = ""
@@ -1607,9 +1633,108 @@ def _collect_judge_candidates(
     return pending_by_section, pending_cands_by_idx
 
 
+<<<<<<< HEAD
 def _extract_task(draft_markdown: str, facts_markdown: str | None) -> tuple[list[ExtractedFigure], dict[str, dict[str, Any]], list[ParagraphBlock], dict[int, ParagraphBlock]]:
     return extract_figures(draft_markdown), (parse_facts_ledger(facts_markdown) if facts_markdown else {}), *compute_paragraph_blocks(draft_markdown)
 
+=======
+def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
+    """Render the Chinese audit sidecar ``drafts/<slug>.audit.md`` sorted by line number (PK.9 / G3.1)."""
+    counts_str = format_audit_counts_phrase(
+        audit.matched,
+        len(audit.contradicted),
+        len(audit.unverified),
+        audit.not_required_count,
+    )
+    unc_str = (
+        f"（另有未能判断 {len(audit.uncertain)}，不计入以上四项）"
+        if audit.uncertain
+        else ""
+    )
+    summary_str = format_audit_summary_from_dict(audit.to_dict())
+    lines = [
+        f"# 数字核验报告（Draft Audit）：`{draft_path or 'draft'}`",
+        "",
+    ]
+    for warn_msg in audit.unrecalculated_model_warnings:
+        lines.extend(
+            [
+                f"> ⚠️ **{warn_msg}**",
+                "",
+            ]
+        )
+    # A5 review: a finalize killed at its grace skips the derived-matching
+    # pass; the PM reading this sidecar must see WHY those figures read
+    # unverified instead of trusting the count blindly.
+    if audit.labeling.get("derived_matching_incomplete"):
+        lines.extend(
+            [
+                "> ⚠️ **派生匹配因超时未完成：部分本可由派生关系核实的数字仍显示为未核实**",
+                "",
+            ]
+        )
+    unit_warns = list(audit.model_unit_warnings) or _extract_model_unit_warnings(
+        None, audit.matches, audit.unmatched
+    )
+    for unit_warn in unit_warns:
+        lines.extend(
+            [
+                f"> ⚠️ **{unit_warn}**",
+                "",
+            ]
+        )
+    if audit.missing_citation_table_count > 0:
+        lines.extend(
+            [
+                f"> ⚠️ **草稿缺少 `## 引用` 表，{audit.missing_citation_table_count} 处 [引用] 无法解析**",
+                "",
+            ]
+        )
+    if audit.timed_out_count > 0:
+        lines.extend(
+            [
+                f"> ⚠️ **有 {audit.timed_out_count} 个数字因超时未能判断：建议为缺少引用的数字在句末补上 `[引用N]` 并在文末 `## 引用` 列出对应来源、拆分报告后重试，或调大 `publish.audit_total_timeout_s`**",
+                "",
+            ]
+        )
+    conflict_lead = audit.conflict_lead_sentence()
+    if conflict_lead:
+        lines.extend([f"> ⚠️ **{conflict_lead}**", ""])
+    lines.extend(
+        [
+            f"- **核验摘要**：{summary_str}",
+            f"- **草稿哈希**：`{audit.draft_sha256[:16]}…`",
+            f"- **数字总数**：{audit.figures}（{counts_str}{unc_str}；豁免 {audit.exempt}、附带 {len(audit.incidental)}）",
+            f"- **核验状态**：{format_audit_status(audit)}",
+            "",
+        ]
+    )
+
+    if audit.unmatched:
+        lines.append("## 未核实与冲突数字清单（按行号排序）")
+        lines.append("")
+        lines.append("| ID | 行号 | 原文数字 | 指标 | 期间 | 原因分类 | 候选来源与修复建议 |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for item in sorted(audit.unmatched, key=lambda x: int(x.get("line") or 0)):
+            r_code = str(item.get("reason") or "unverified")
+            r_zh = REASON_ZH.get(r_code, r_code)
+            cands = item.get("candidates") or []
+            hint_str = str(item.get("hint") or "")
+            cand_only = "；".join(
+                f"`{c['kind']}:{c['id']}` ({c['why']})" for c in cands
+            )
+            if cand_only and hint_str:
+                cand_str = f"{hint_str}；{cand_only}"
+            elif cand_only:
+                cand_str = cand_only
+            else:
+                cand_str = hint_str or "补充句末 [引用N] 与文末 ## 引用 来源"
+            lines.append(
+                f"| **{item['id']}** | L{item['line']} | `{item['raw']}` | {item.get('metric') or '—'} "
+                f"| {item.get('period') or '—'} | `{r_code}` ({r_zh}) | {cand_str} |"
+            )
+        lines.append("")
+>>>>>>> origin/dalton/main
 
 def _is_affected_by_source_read_errors(
     fig: ExtractedFigure,

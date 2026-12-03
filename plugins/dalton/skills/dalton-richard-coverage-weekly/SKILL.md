@@ -175,11 +175,11 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
    )
    ```
 
-3. **新闻（`web_search`）**：
+3. **新闻（`WebSearch`）**：
    - 每家 Core 至少执行 1 次单公司查询；对异动交易日补查 `"<公司> stock <日期> why"`。若报错或结果为空，换更具体的英文或中文公司全称重试 1 次，仍失败则在文档中标注「搜索失败」。
 
    ```python
-   web_search(
+   WebSearch(
        query="DoorDash stock news",
        start_date="2026-10-08",
        end_date="2026-10-17",
@@ -272,7 +272,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 ## 第三步：Watch 先看相对表现，再视情况检索
 
 - 仅深入检索第一步命中异动阈值的 Watch 公司（简称「命中 Watch」）；未命中公司仅做行情汇总，免于逐家检索（但持仓 Watch 中的 EchoStar、D.R. Horton、唯品会固定单列于 Watch 行情对比表最前面）。
-- 对命中 Watch，先读取第二步内部库脚本输出的 `notes.json` 结果（零额外外部调用成本），再为每个异动交易日补充 1 条 `web_search`，必要时按第二步相同规则调用 `x-timeline` / `xueqiu`。
+- 对命中 Watch，先读取第二步内部库脚本输出的 `notes.json` 结果（零额外外部调用成本），再为每个异动交易日补充 1 条 `WebSearch`，必要时按第二步相同规则调用 `x-timeline` / `xueqiu`。
 - 对命中 Watch，按以下 3 项条件逐家筛选出真正需要研报补充的公司，再用 `--only <ticker列表>` 定向执行 `ae`（仅研报/纪要类，主名称，每家最多 1 次，排在 Core 之后串行运行；遇到额度上限同样立刻停止后续公司的 AlphaEngine 检索并写入飞书文档「口径与缺口」）：
   - 前几步检索仍未解释清异动原因；
   - 窗口相对超额超过 ±10 个百分点；
@@ -455,7 +455,7 @@ automation_report(
 - **`window` 返回 `ok: false`**：停止并禁止猜测日期；按需对话模式提示用户确认或显式指定 `--base` / `--end`，定时自动化模式以 `richard-coverage-weekly-failed-window-<当前 UTC 时间，格式 YYYYMMDDTHHMM>` 提交**失败说明**后结束。
 - **行情脚本 `screen_movers.py` 返回 `ok: false`**：严禁使用缺日行情下结论；按需对话模式暂停生成并改至最近完整交易日或稍后重跑；定时自动化模式可重跑 1 次，仍返回 `ok: false` 则停止后续检索与建档，改用 `window` 返回的 `failure_report_run_id` 提交**失败说明**后结束。
 - **AlphaEngine 额度上限或权限受限**：遇「无查看权限或额度已达上限」（退出码 `3`），立即停止后续公司的 AlphaEngine 检索（不再重试 AlphaEngine），保留已完成公司的缓存，继续完成其余来源与成稿，并在飞书文档「口径与缺口」逐家列明未查公司；若出现登录过期类报错，按需对话模式提示用户重新认证后再补跑，定时自动化模式无法交互认证时记入「口径与缺口」（若全部关键来源均受阻则提交**失败说明**）。
-- **`web_search` 报错或无命中**：换更精确的公司中英文全称重试 1 次，仍失败则在飞书文档中标注「搜索失败」。
+- **`WebSearch` 报错或无命中**：换更精确的公司中英文全称重试 1 次，仍失败则在飞书文档中标注「搜索失败」。
 - **单期飞书建档或追加异常**：依靠 `doc-status` 与 `doc.json` 拦截同周重复建档；连续两次使用不同 `attempt_id` 建档失败（`create_failed_twice`）、记录文件损坏（`doc_record_unreadable`）或 `verify-append` 返回「无法确定」时，立即停止后续建档与追加，按失败处理提交**失败说明**（若已有部分写入文档且因「无法确定」停止，则在「未覆盖与待核查清单」写明需人工核对）。
 
 ---

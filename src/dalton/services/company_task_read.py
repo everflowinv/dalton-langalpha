@@ -292,6 +292,54 @@ def _adapt_data_task_to_automation_response(
     )
 
 
+def apply_viewer_company_dismissals(
+    items: Sequence[Any],
+    dismissals: Mapping[str, str] | None,
+) -> None:
+    """Attach viewer-scoped ``dismissed_at`` onto company agent/script ``last_execution``."""
+    if not items or not dismissals:
+        return
+    for item in items:
+        last = getattr(item, "last_execution", None)
+        if last is None or getattr(last, "dismissed_at", None) is not None:
+            continue
+        raw_id = getattr(last, "automation_execution_id", None)
+        if raw_id is None:
+            continue
+        ts = dismissals.get(str(raw_id).strip().lower())
+        if not ts:
+            continue
+        parsed = _optional_datetime(ts)
+        if parsed is not None:
+            last.dismissed_at = parsed
+
+
+def script_needs_attention(item: ScriptAutomationResponse) -> bool:
+    """True when a company data script is disabled or its latest run or delivery failed."""
+    if item.paused_by_user or item.status == "paused":
+        return False
+    last = item.last_execution
+    if last is not None and last.status in ("queued", "starting", "running", "pending"):
+        return False
+    dismissed = bool(getattr(last, "dismissed_at", None)) if last is not None else False
+    if dismissed:
+        return False
+    if item.status == "disabled" or not item.enabled:
+        return True
+    if last is not None:
+        if last.status in ("failed", "timed_out", "timeout"):
+            return True
+        summary = getattr(last, "delivery_summary", None)
+        d_status = (
+            summary.get("status")
+            if isinstance(summary, Mapping)
+            else getattr(summary, "status", None)
+        )
+        if d_status in ("failed", "partial_failed"):
+            return True
+    return False
+
+
 async def list_company_automations(
     principal: Principal,
     *,
@@ -301,8 +349,85 @@ async def list_company_automations(
     include_deleted: bool = False,
 ) -> AutomationsListResponse:
     """Merge company agents and manifest scripts, then sort and page once."""
+    from src.dalton.database.company_automations import ATTENTION_MAX_RESULTS
+    from src.dalton.services.company_automations import (
+        agent_needs_attention,
+        populate_report_and_route_warnings,
+    )
+    from src.dalton.services.execution_delivery_status import (
+        enrich_automations_with_delivery_summary,
+    )
+    from src.dalton.settings import is_dalton_enabled
+
     await require_company_scope_read_access(principal)
     keys = await _require_complete_manifest()
+    attention_mode = status == "attention" and not include_deleted
+    dismissals = (
+        await company_data_db.load_viewer_company_dismissals(principal.user_id)
+        if not include_deleted
+        else {}
+    )
+
+    if attention_mode:
+        dalton_enabled = is_dalton_enabled()
+        report_skill_regex: str | None = None
+        if dalton_enabled:
+            from src.dalton.services.report_delivery import report_skill_sql_regex
+
+            report_skill_regex = report_skill_sql_regex()
+
+        dismissed_ids = list(dismissals.keys())
+        agent_rows = await company_data_db.list_company_attention_agent_rows(
+            dismissed_execution_ids=dismissed_ids,
+            include_dalton=dalton_enabled,
+            report_skill_regex=report_skill_regex,
+        )
+        script_rows = await company_data_db.list_company_attention_script_rows(
+            keys,
+            dismissed_execution_ids=dismissed_ids,
+            include_dalton=dalton_enabled,
+        )
+        if not agent_rows and not script_rows:
+            return AutomationsListResponse(automations=[], total=0, truncated=False)
+
+        route_map = await _legacy_routes_by_job(script_rows) if script_rows else {}
+        items: list[AutomationResponse | ScriptAutomationResponse] = [
+            _company_agent_response(row) for row in agent_rows
+        ]
+        for def_row in script_rows:
+            _require_def_fields(def_row)
+            job_key = str(def_row["job_key"])
+            routes, source = _notify_view(def_row, route_map.get(job_key, []))
+            latest_run = def_row.get("latest_run")
+            items.append(
+                _adapt_data_task_to_automation_response(
+                    def_row,
+                    latest_run=latest_run if isinstance(latest_run, Mapping) else None,
+                    notify_routes=routes,
+                    notify_source=source,
+                )
+            )
+        apply_viewer_company_dismissals(items, dismissals)
+        await enrich_automations_with_delivery_summary(items)
+        await populate_report_and_route_warnings(items)
+        filtered = [
+            item
+            for item in items
+            if (
+                script_needs_attention(item)
+                if isinstance(item, ScriptAutomationResponse)
+                else agent_needs_attention(item)
+            )
+        ]
+        ordered = sorted(filtered, key=company_catalog_sort_key)
+        truncated = len(ordered) > ATTENTION_MAX_RESULTS
+        result = ordered[:ATTENTION_MAX_RESULTS]
+        return AutomationsListResponse(
+            automations=result,
+            total=len(result),
+            truncated=truncated,
+        )
+
     agent_rows = await company_data_db.list_company_agent_rows(
         status=status,
         include_deleted=include_deleted,
@@ -315,9 +440,7 @@ async def list_company_automations(
         [str(row["job_key"]) for row in def_rows]
     )
     route_map = await _legacy_routes_by_job(def_rows)
-    items: list[AutomationResponse | ScriptAutomationResponse] = [
-        _company_agent_response(row) for row in agent_rows
-    ]
+    items = [_company_agent_response(row) for row in agent_rows]
     for def_row in def_rows:
         _require_def_fields(def_row)
         if not script_matches_list_status(
@@ -338,11 +461,10 @@ async def list_company_automations(
         )
     ordered = sorted(items, key=company_catalog_sort_key)
     page_items = ordered[offset : offset + limit]
-    from src.dalton.services.execution_delivery_status import (
-        enrich_automations_with_delivery_summary,
-    )
-
+    apply_viewer_company_dismissals(page_items, dismissals)
     await enrich_automations_with_delivery_summary(page_items)
+    if not include_deleted:
+        await populate_report_and_route_warnings(page_items)
     return AutomationsListResponse(
         automations=page_items,
         total=len(ordered),
@@ -374,11 +496,118 @@ async def get_script_automation(
         notify_routes=routes,
         notify_source=source,
     )
+    dismissals = await company_data_db.load_viewer_company_dismissals(principal.user_id)
+    apply_viewer_company_dismissals([resp], dismissals)
     from src.dalton.services.execution_delivery_status import (
         enrich_automations_with_delivery_summary,
     )
 
     await enrich_automations_with_delivery_summary([resp])
+    return resp
+
+
+async def dismiss_company_agent_execution(
+    principal: Principal,
+    automation_id: str,
+    execution_id: str,
+) -> AutomationResponse:
+    """Record a viewer-scoped dismissal for a failed or delivery-failed company agent run."""
+    from src.dalton.services.company_automations import (
+        populate_report_and_route_warnings,
+    )
+    from src.dalton.services.execution_delivery_status import (
+        enrich_automations_with_delivery_summary,
+        enrich_executions_with_delivery_summary,
+    )
+    from src.dalton.settings import is_dalton_enabled
+
+    company_row = await company_data_db.get_company_agent_detail(automation_id)
+    if company_row is None:
+        raise HTTPException(status_code=404, detail="Automation not found")
+    await require_company_scope_read_access(principal)
+    if company_row.get("deleted_at") is not None:
+        raise HTTPException(status_code=404, detail="Automation not found")
+
+    exec_row = await company_data_db.get_company_agent_execution_by_id(
+        automation_id, execution_id
+    )
+    if exec_row is None:
+        raise HTTPException(status_code=404, detail="Execution not found")
+
+    run_status = str(exec_row.get("status") or "").strip().lower()
+    dismissable = run_status in ("failed", "timeout")
+    if not dismissable and run_status == "completed" and is_dalton_enabled():
+        probe = dict(exec_row)
+        await enrich_executions_with_delivery_summary([probe])
+        summary = probe.get("delivery_summary")
+        d_status = (
+            summary.get("status")
+            if isinstance(summary, Mapping)
+            else getattr(summary, "status", None)
+        )
+        dismissable = d_status in ("failed", "partial_failed")
+    if not dismissable:
+        raise ValueError("Only a failed run can be dismissed")
+
+    dismissed_at = await company_data_db.record_viewer_company_dismissal(
+        principal.user_id, execution_id
+    )
+    resp = _company_agent_response(company_row)
+    dismissals = await company_data_db.load_viewer_company_dismissals(principal.user_id)
+    dismissals[str(execution_id).strip().lower()] = dismissed_at
+    apply_viewer_company_dismissals([resp], dismissals)
+    await enrich_automations_with_delivery_summary([resp])
+    await populate_report_and_route_warnings([resp])
+    return resp
+
+
+async def dismiss_company_script_execution(
+    principal: Principal,
+    job_key: str,
+    execution_id: str,
+) -> ScriptAutomationResponse:
+    """Record a viewer-scoped dismissal for a failed or delivery-failed company script run."""
+    from src.dalton.services.execution_delivery_status import (
+        enrich_executions_with_delivery_summary,
+    )
+    from src.dalton.settings import is_dalton_enabled
+
+    await require_company_scope_read_access(principal)
+    _require_known_manifest_key(job_key)
+    def_row = await company_data_db.get_script_def_row(job_key)
+    if def_row is None:
+        raise CompanyDataTaskReadError(
+            f"Company data task definition is missing: {job_key}"
+        )
+    if def_row.get("deleted_at") is not None:
+        raise HTTPException(status_code=404, detail="Automation not found")
+
+    run_row = await company_data_db.get_script_run_by_id(job_key, execution_id)
+    if run_row is None:
+        raise HTTPException(status_code=404, detail="Execution not found")
+
+    run_status = str(run_row.get("status") or "").strip().lower()
+    dismissable = run_status in ("failed", "timed_out", "timeout")
+    if not dismissable and run_status == "succeeded" and is_dalton_enabled():
+        probe = dict(run_row)
+        await enrich_executions_with_delivery_summary([probe])
+        summary = probe.get("delivery_summary")
+        d_status = (
+            summary.get("status")
+            if isinstance(summary, Mapping)
+            else getattr(summary, "status", None)
+        )
+        dismissable = d_status in ("failed", "partial_failed")
+    if not dismissable:
+        raise ValueError("Only a failed run can be dismissed")
+
+    dismissed_at = await company_data_db.record_viewer_company_dismissal(
+        principal.user_id, execution_id
+    )
+    resp = await get_script_automation(principal, job_key)
+    apply_viewer_company_dismissals(
+        [resp], {str(execution_id).strip().lower(): dismissed_at}
+    )
     return resp
 
 

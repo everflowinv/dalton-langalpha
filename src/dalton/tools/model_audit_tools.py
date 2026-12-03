@@ -69,6 +69,7 @@ _MODEL_SCRIPTS_DIR = _REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-mode
 if str(_MODEL_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_MODEL_SCRIPTS_DIR))
 
+import model_edit as _model_edit  # type: ignore[import-not-found]  # noqa: E402
 import model_fingerprint as _model_fingerprint  # type: ignore[import-not-found]  # noqa: E402
 
 # Canonical metric aliases -> normalized metric key
@@ -309,6 +310,281 @@ _DATE_RANGE_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2})\s*(?:\.\.|to|~|至|—|–|-)\s*(\d{4}-\d{2}-\d{2})",
     re.IGNORECASE,
 )
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_EN_DATE_RE = re.compile(
+    r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2}),?\s+(\d{4})\b",
+    re.IGNORECASE,
+)
+_ZH_DATE_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_SINGLE_ENDED_ISO_RE = re.compile(
+    r"(?P<span_lbl>(?:three|3)\s+months?|quarter|(?:six|6)\s+months?|half[\s\-]?year|(?:nine|9)\s+months?|(?:twelve|12)\s+months?|(?:fiscal\s+)?year)\s+ended\s+(?P<iso>\d{4}-\d{2}-\d{2})",
+    re.IGNORECASE,
+)
+_SINGLE_ENDED_EN_RE = re.compile(
+    r"(?P<span_lbl>(?:three|3)\s+months?|quarter|(?:six|6)\s+months?|half[\s\-]?year|(?:nine|9)\s+months?|(?:twelve|12)\s+months?|(?:fiscal\s+)?year)\s+ended\s+"
+    r"(?P<mon>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+"
+    r"(?P<day>\d{1,2}),?\s+(?P<yr>\d{4})",
+    re.IGNORECASE,
+)
+_SINGLE_ENDED_ZH_RE = re.compile(
+    r"截至\s*(?P<yr>\d{4})\s*年\s*(?P<mon>\d{1,2})\s*月\s*(?P<day>\d{1,2})\s*日\s*止?\s*(?P<span_lbl>三\s*个月|季度|单季|六\s*个月|半年度?|九\s*个月|十二\s*个月|年度|财年)",
+)
+_FILED_DATE_PREFIX_RE = re.compile(
+    r"(?:filed|dated|published|released|announced|submitted|披露日|公告日|发布日|提交日)\s*(?:on|:|：)?\s*"
+    r"(?:(?P<iso>\d{4}-\d{2}-\d{2})"
+    r"|(?P<en_mon>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?P<en_day>\d{1,2}),?\s+(?P<en_yr>\d{4})"
+    r"|(?P<zh_yr>\d{4})\s*年\s*(?P<zh_mon>\d{1,2})\s*月\s*(?P<zh_day>\d{1,2})\s*日)",
+    re.IGNORECASE,
+)
+_FILED_DATE_SUFFIX_RE = re.compile(
+    r"(?:(?P<iso>\d{4}-\d{2}-\d{2})|(?P<zh_yr>\d{4})\s*年\s*(?P<zh_mon>\d{1,2})\s*月\s*(?P<zh_day>\d{1,2})\s*日)\s*(?:披露|公告|发布|提交)",
+)
+_EXHIBIT_EXTRACT_RE = re.compile(r"\bex(?:hibit)?[\s._-]*(\d+(?:[._-]\d+)?)\b", re.IGNORECASE)
+_GENERIC_FILENAME_TOKENS: frozenset[str] = frozenset(
+    {
+        "form",
+        "sec",
+        "edgar",
+        "hkex",
+        "cninfo",
+        "sse",
+        "szse",
+        "filing",
+        "filings",
+        "report",
+        "reports",
+        "annual",
+        "quarterly",
+        "earnings",
+        "press",
+        "release",
+        "ex",
+        "exh",
+        "exhibit",
+        "pr",
+        "deck",
+        "slide",
+        "slides",
+        "presentation",
+        "transcript",
+        "summary",
+        "model",
+        "data",
+        "upload",
+        "uploads",
+        "segment",
+        "seg",
+        "restated",
+        "original",
+        "new",
+        "old",
+        "q1",
+        "q2",
+        "q3",
+        "q4",
+        "fy",
+        "h1",
+        "h2",
+        "ytd",
+        "ltm",
+        "ntm",
+        "ttm",
+        "yoy",
+        "qoq",
+        "mom",
+        "6k",
+        "8k",
+        "10k",
+        "10q",
+        "20f",
+        "40f",
+        "multi",
+        "dual",
+        "wide",
+        "table",
+        "basis",
+        "quote",
+        "empty",
+        "bare",
+        "doc",
+        "file",
+        "files",
+        "note",
+        "notes",
+        "fact",
+        "facts",
+        "info",
+        "item",
+        "items",
+        "part",
+        "full",
+        "copy",
+        "orig",
+        "final",
+        "draft",
+        "clean",
+        "audit",
+        "check",
+        "sheet",
+        "chart",
+        "brief",
+        "memo",
+        "text",
+        "body",
+        "main",
+        "page",
+        "pages",
+        "call",
+        "work",
+        "other",
+        "test",
+        "mock",
+        "demo",
+        "temp",
+        "tmp",
+        "raw",
+        "src",
+        "ref",
+        "ext",
+        "ver",
+        "rev",
+        "est",
+        "act",
+        "fc",
+        "pt",
+        "er",
+        "ir",
+        "ar",
+        "qr",
+        "fs",
+        "is",
+        "bs",
+        "cf",
+        "ni",
+        "gp",
+        "op",
+        "ebit",
+        "eps",
+        "ads",
+        "adr",
+        "usd",
+        "rmb",
+        "cny",
+        "hkd",
+        "eur",
+        "gbp",
+        "jpy",
+        "gaap",
+        "ifrs",
+        "non",
+        "ann",
+        "rpt",
+        "res",
+        "inc",
+        "rel",
+        "fil",
+        "pdf",
+        "htm",
+        "html",
+        "txt",
+        "csv",
+        "json",
+        "xlsx",
+        "pptx",
+        "md",
+        "zh",
+        "en",
+        "cn",
+        "hk",
+        "us",
+        "eu",
+        "uk",
+        "jp",
+        "share",
+        "half",
+        "year",
+        "years",
+        "month",
+        "qtr",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "may",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+        "and",
+        "for",
+        "the",
+        "of",
+        "to",
+        "in",
+        "on",
+        "at",
+        "by",
+        "vs",
+        "from",
+        "with",
+        "per",
+        "pre",
+        "post",
+        "sub",
+        "sup",
+        "supp",
+        "total",
+        "gross",
+        "net",
+        "core",
+        "group",
+        "corp",
+        "ltd",
+        "plc",
+        "co",
+        "intl",
+        "china",
+        "asia",
+        "first",
+        "third",
+        "four",
+        "five",
+        "six",
+        "nine",
+        "three",
+        "two",
+        "one",
+        "zero",
+        "all",
+        "any",
+        "no",
+        "end",
+        "ended",
+        "as",
+        "be",
+        "or",
+        "up",
+    }
+)
+_MAX_WORKSPACE_DOC_CHARS = 160_000
+_MONTH_NUM_TO_EN: dict[int, tuple[str, str]] = {
+    1: ("january", "jan"),
+    2: ("february", "feb"),
+    3: ("march", "mar"),
+    4: ("april", "apr"),
+    5: ("may", "may"),
+    6: ("june", "jun"),
+    7: ("july", "jul"),
+    8: ("august", "aug"),
+    9: ("september", "sep"),
+    10: ("october", "oct"),
+    11: ("november", "nov"),
+    12: ("december", "dec"),
+}
 _FILE_PATH_RE = re.compile(
     r"(?:[A-Za-z0-9_.\-/]+/)?[A-Za-z0-9_.\-\u4e00-\u9fff]+\.(?:pdf|html?|pptx?|md|txt|json|csv)\b",
     re.IGNORECASE,
@@ -343,6 +619,7 @@ _SEC_CITATION_RE = re.compile(
     re.IGNORECASE,
 )
 _SEC_FORM_EXTRACT_RE = re.compile(r"\b(10-[KQ]|20-F|40-F|6-K)(?:/A)?\b", re.IGNORECASE)
+_DOC_FORM_EXTRACT_RE = re.compile(r"\b(10-[KQ]|20-F|40-F|6-K|8-K)(?:/A)?\b", re.IGNORECASE)
 _PRESS_RELEASE_RE = re.compile(
     r"(?:press\s+release|earnings\s+release|earnings\s+announcement|\bPR\b|业绩新闻稿|新闻稿|业绩公告|业绩快报|重述公告|\b8-K\b)",
     re.IGNORECASE,
@@ -815,12 +1092,136 @@ def _fiscal_period_from_dates(
     return None
 
 
+def _span_label_to_months(span_lbl: str) -> int:
+    low = re.sub(r"\s+", " ", str(span_lbl or "").strip().lower())
+    if any(k in low for k in ("six", "6", "half", "六", "半年")):
+        return 6
+    if any(k in low for k in ("nine", "9", "九")):
+        return 9
+    if any(k in low for k in ("twelve", "12", "year", "十二", "年度", "财年")):
+        return 12
+    return 3
+
+
+def _derive_period_start_iso(end_yr: int, end_mon: int, end_day: int, months: int) -> tuple[str | None, str | None]:
+    if not (1990 <= end_yr <= 2100 and 1 <= end_mon <= 12 and 1 <= end_day <= 31):
+        return None, None
+    end_iso = f"{end_yr:04d}-{end_mon:02d}-{end_day:02d}"
+    total_m = (end_yr * 12 + (end_mon - 1)) - max(0, months - 1)
+    start_yr, start_m0 = divmod(total_m, 12)
+    start_iso = f"{start_yr:04d}-{start_m0 + 1:02d}-01"
+    return start_iso, end_iso
+
+
+def _parse_all_single_ended_period_dates(text: str) -> list[tuple[str, str]]:
+    """Return all unique ``(start_iso, end_iso)`` pairs parsed from single-ended period cues."""
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _push(pair: tuple[str | None, str | None]) -> None:
+        if pair[0] and pair[1] and (pair[0], pair[1]) not in seen:
+            seen.add((pair[0], pair[1]))
+            out.append((pair[0], pair[1]))
+
+    for m_iso in _SINGLE_ENDED_ISO_RE.finditer(text):
+        y_s, m_s, d_s = m_iso.group("iso").split("-")
+        _push(_derive_period_start_iso(int(y_s), int(m_s), int(d_s), _span_label_to_months(m_iso.group("span_lbl"))))
+    for m_en in _SINGLE_ENDED_EN_RE.finditer(text):
+        mon_n = _MONTH_NAME_MAP.get(m_en.group("mon").lower())
+        if mon_n is not None:
+            _push(
+                _derive_period_start_iso(
+                    int(m_en.group("yr")), mon_n, int(m_en.group("day")), _span_label_to_months(m_en.group("span_lbl"))
+                )
+            )
+    for m_zh in _SINGLE_ENDED_ZH_RE.finditer(text):
+        _push(
+            _derive_period_start_iso(
+                int(m_zh.group("yr")),
+                int(m_zh.group("mon")),
+                int(m_zh.group("day")),
+                _span_label_to_months(m_zh.group("span_lbl")),
+            )
+        )
+    return out
+
+
+def _parse_single_ended_period_dates(text: str) -> tuple[str | None, str | None]:
+    """Derive ``(start_iso, end_iso)`` from a single unambiguous single-ended period cue.
+
+    Returns ``(None, None)`` when multiple distinct period-end dates appear in the same note.
+    """
+    spans = _parse_all_single_ended_period_dates(text)
+    if len(spans) == 1:
+        return spans[0]
+    return None, None
+
+
+def _extract_filed_dates(text: str) -> list[str]:
+    """Extract normalized ``YYYY-MM-DD`` disclosure/filing dates explicitly tagged in a note."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _push(yr: int, mon: int, day: int) -> None:
+        if 1990 <= yr <= 2100 and 1 <= mon <= 12 and 1 <= day <= 31:
+            iso = f"{yr:04d}-{mon:02d}-{day:02d}"
+            if iso not in seen:
+                seen.add(iso)
+                out.append(iso)
+
+    for m in _FILED_DATE_PREFIX_RE.finditer(text):
+        if m.group("iso"):
+            y_s, m_s, d_s = m.group("iso").split("-")
+            _push(int(y_s), int(m_s), int(d_s))
+        elif m.group("en_mon"):
+            mon_n = _MONTH_NAME_MAP.get(m.group("en_mon").lower())
+            if mon_n is not None:
+                _push(int(m.group("en_yr")), mon_n, int(m.group("en_day")))
+        elif m.group("zh_yr"):
+            _push(int(m.group("zh_yr")), int(m.group("zh_mon")), int(m.group("zh_day")))
+    for m in _FILED_DATE_SUFFIX_RE.finditer(text):
+        if m.group("iso"):
+            y_s, m_s, d_s = m.group("iso").split("-")
+            _push(int(y_s), int(m_s), int(d_s))
+        elif m.group("zh_yr"):
+            _push(int(m.group("zh_yr")), int(m.group("zh_mon")), int(m.group("zh_day")))
+    return out
+
+
+def _norm_exhibit_num(raw_num: str) -> str:
+    return re.sub(r"[_\-]+", ".", str(raw_num or "").strip())
+
+
+def _extract_cited_dates(text: str) -> list[str]:
+    """Extract all normalized ``YYYY-MM-DD`` dates mentioned in a citation note."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _push(yr: int, mon: int, day: int) -> None:
+        if 1990 <= yr <= 2100 and 1 <= mon <= 12 and 1 <= day <= 31:
+            iso = f"{yr:04d}-{mon:02d}-{day:02d}"
+            if iso not in seen:
+                seen.add(iso)
+                out.append(iso)
+
+    for m in _ISO_DATE_RE.finditer(text):
+        _push(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    for m in _EN_DATE_RE.finditer(text):
+        mon_n = _MONTH_NAME_MAP.get(m.group(1).lower())
+        if mon_n is not None:
+            _push(int(m.group(3)), mon_n, int(m.group(2)))
+    for m in _ZH_DATE_RE.finditer(text):
+        _push(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return out
+
+
 def _parse_citation_spec(
     raw_note: str,
     *,
     col_basis_hint: str | None = None,
     row_basis_hint: str | None = None,
     section_basis_hint: str | None = None,
+    inherit_doc_only: bool = False,
 ) -> dict[str, Any]:
     """Parse a cell's annotated source note into a structured citation specification."""
     clean = str(raw_note or "").strip()
@@ -836,9 +1237,14 @@ def _parse_citation_spec(
 
     explicit_start: str | None = None
     explicit_end: str | None = None
-    m_dr = _DATE_RANGE_RE.search(stripped)
-    if m_dr:
-        explicit_start, explicit_end = m_dr.group(1), m_dr.group(2)
+    all_single_spans = _parse_all_single_ended_period_dates(stripped)
+    period_end_dates = [e for _, e in all_single_spans]
+    if not inherit_doc_only:
+        m_dr = _DATE_RANGE_RE.search(stripped)
+        if m_dr:
+            explicit_start, explicit_end = m_dr.group(1), m_dr.group(2)
+        elif len(all_single_spans) == 1:
+            explicit_start, explicit_end = all_single_spans[0]
 
     if not has_citation:
         source_kind = "none"
@@ -863,6 +1269,10 @@ def _parse_citation_spec(
     note_scale, note_scale_exp = _parse_unit_scale(stripped)
     note_currency = _normalize_currency(stripped)
     sec_forms = sorted({m.group(1).upper() for m in _SEC_FORM_EXTRACT_RE.finditer(stripped)})
+    doc_forms = sorted({m.group(1).upper() for m in _DOC_FORM_EXTRACT_RE.finditer(stripped)})
+    cited_dates = _extract_cited_dates(stripped)
+    filed_dates = _extract_filed_dates(stripped)
+    exhibits = sorted({_norm_exhibit_num(m.group(1)) for m in _EXHIBIT_EXTRACT_RE.finditer(stripped)})
 
     return {
         "raw_note": clean,
@@ -874,6 +1284,12 @@ def _parse_citation_spec(
         "explicit_start": explicit_start,
         "explicit_end": explicit_end,
         "sec_forms": sec_forms,
+        "doc_forms": doc_forms,
+        "cited_dates": cited_dates,
+        "filed_dates": filed_dates,
+        "period_end_dates": period_end_dates,
+        "exhibits": exhibits,
+        "inherit_doc_only": inherit_doc_only,
         "segment_basis": eff_seg_basis,
         "note_unit_scale": note_scale if note_scale_exp else None,
         "note_currency": note_currency,
@@ -942,11 +1358,18 @@ async def _backend_read_bytes(backend: Any, rel_path: str) -> bytes | None:
         ws_dir = getattr(backend, "workspace_dir", None)
         if isinstance(ws_dir, (str, Path)) and str(ws_dir).strip():
             local_p = Path(ws_dir) / norm
-            if local_p.is_file():
+
+            def _read_local_bytes(path: Path) -> bytes | None:
+                if not path.is_file():
+                    return None
                 try:
-                    return local_p.read_bytes()
+                    return path.read_bytes()
                 except OSError:
-                    pass
+                    return None
+
+            raw_local = await asyncio.to_thread(_read_local_bytes, local_p)
+            if raw_local is not None:
+                return raw_local
     return None
 
 
@@ -1016,6 +1439,85 @@ async def _backend_write_text(backend: Any, rel_path: str, text: str) -> None:
     raise RuntimeError("filesystem backend does not support writing text")
 
 
+def _unmap_coord_via_ops(
+    ops: Sequence[Mapping[str, Any]],
+    sheet: str,
+    row_i: int,
+    col_i: int,
+) -> tuple[int, int] | None:
+    """Invert ``coord_map['ops']`` via ``model_edit.unmap_coord`` to locate baseline ``(row, col)``."""
+    return _model_edit.unmap_coord([dict(op) for op in (ops or ()) if isinstance(op, Mapping)], sheet, row_i, col_i)
+
+
+def _detect_recalc_changed_hist_formula_cells(
+    wb_val: Any,
+    wb_f: Any,
+    baseline_xlsx_bytes: bytes,
+    target_sheets: Sequence[str],
+    coord_map: Mapping[str, Any] | None,
+) -> dict[str, set[str]]:
+    """Return historical formula cells whose recalculated cached values changed vs baseline."""
+    changed: dict[str, set[str]] = {}
+    ops = list((coord_map or {}).get("ops") or [])
+    try:
+        wb_base = openpyxl.load_workbook(io.BytesIO(baseline_xlsx_bytes), data_only=True)
+    except Exception:
+        return changed
+    try:
+        for sh in target_sheets:
+            if sh not in wb_val.sheetnames or sh not in wb_base.sheetnames:
+                continue
+            ws_v = wb_val[sh]
+            ws_f = wb_f[sh]
+            ws_b = wb_base[sh]
+            best_hdr_row = 1
+            best_period_cols: dict[int, dict[str, Any]] = {}
+            for r_h in range(1, min(7, ws_v.max_row + 1)):
+                found_cols: dict[int, dict[str, Any]] = {}
+                for c_h in range(2, ws_v.max_column + 1):
+                    raw_h = ws_v.cell(r_h, c_h).value
+                    if raw_h is None:
+                        continue
+                    parsed_h = _model_fingerprint.parse_extended_period_header(raw_h)
+                    if isinstance(parsed_h, dict) and parsed_h.get("kind") in ("quarter", "annual", "cumulative"):
+                        found_cols[c_h] = {
+                            "col": openpyxl.utils.get_column_letter(c_h),
+                            "is_forecast": bool(parsed_h.get("is_forecast")),
+                        }
+                if len(found_cols) > len(best_period_cols):
+                    best_period_cols = found_cols
+                    best_hdr_row = r_h
+            hist_cols = {c_i: info["col"] for c_i, info in best_period_cols.items() if not info["is_forecast"]}
+            if not hist_cols:
+                continue
+            for r in range(best_hdr_row + 1, ws_v.max_row + 1):
+                for c_i, col_l in hist_cols.items():
+                    raw_f = ws_f.cell(r, c_i).value
+                    if not (isinstance(raw_f, str) and raw_f.strip().startswith("=")):
+                        continue
+                    new_v = ws_v.cell(r, c_i).value
+                    if isinstance(new_v, bool) or not isinstance(new_v, (int, float)):
+                        continue
+                    mapped = _unmap_coord_via_ops(ops, sh, r, c_i)
+                    if mapped is None:
+                        changed.setdefault(sh, set()).add(f"{col_l}{r}")
+                        continue
+                    br, bc = mapped
+                    if br > ws_b.max_row or bc > ws_b.max_column:
+                        changed.setdefault(sh, set()).add(f"{col_l}{r}")
+                        continue
+                    base_v = ws_b.cell(br, bc).value
+                    if isinstance(base_v, bool) or not isinstance(base_v, (int, float)):
+                        if base_v is not None:
+                            changed.setdefault(sh, set()).add(f"{col_l}{r}")
+                        continue
+                    if abs(float(new_v) - float(base_v)) > max(1e-9, 1e-6 * abs(float(base_v))):
+                        changed.setdefault(sh, set()).add(f"{col_l}{r}")
+    finally:
+        wb_base.close()
+    return changed
+
+
 def _extract_model_historical_cells(
     xlsx_bytes: bytes,
     *,
@@ -1023,6 +1525,7 @@ def _extract_model_historical_cells(
     coord_map: dict[str, Any] | None = None,
     mode: str = "auto",
     target_cells: Sequence[str] | None = None,
+    baseline_xlsx_bytes: bytes | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Extract target historical actual cells with source citations, basis, and segment metadata."""
     wb_val = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
@@ -1064,7 +1567,7 @@ def _extract_model_historical_cells(
 
         cm = coord_map if isinstance(coord_map, dict) else {}
         cm_touched_by_sheet: dict[str, set[str]] = {}
-        for key in ("rollover_actual_cells", "touched_cells"):
+        for key in ("rollover_actual_cells", "recast_actual_cells", "touched_cells"):
             raw_map = cm.get(key)
             if isinstance(raw_map, dict):
                 for sh, cells in raw_map.items():
@@ -1090,9 +1593,18 @@ def _extract_model_historical_cells(
                         )
         cm_source_notes = cm.get("source_notes") if isinstance(cm.get("source_notes"), Mapping) else {}
 
+        # Merge recalculated historical formula cells whose cached value changed vs baseline
+        if baseline_xlsx_bytes is not None:
+            recalc_changed = _detect_recalc_changed_hist_formula_cells(
+                wb_val, wb_f, baseline_xlsx_bytes, target_sheets, cm
+            )
+            for sh_rc, coords_rc in recalc_changed.items():
+                cm_touched_by_sheet.setdefault(sh_rc, set()).update(coords_rc)
+
         has_scoped_edits = (
             any(cm_touched_by_sheet.values())
             or any(cm_rollover_cols.values())
+            or bool(cm_source_notes)
         )
         eff_mode = mode if mode in ("build", "update") else ("update" if has_scoped_edits else "build")
 
@@ -1110,9 +1622,27 @@ def _extract_model_historical_cells(
             "scope_expanded": False,
         }
 
-        for sh in target_sheets:
+        def _format_cm_note(val: Any) -> str:
+            if isinstance(val, str):
+                return val.strip()
+            if isinstance(val, list):
+                parts = [str(x).strip() for x in val if isinstance(x, str) and str(x).strip()]
+                return " ; ".join(dict.fromkeys(parts))
+            return ""
+
+        def _cm_fallback_note(sh_name: str, col_letter: str) -> str:
+            for k in (f"{sh_name}!{col_letter}", f"{sh_name}!*", sh_name):
+                txt = _format_cm_note(cm_source_notes.get(k))
+                if txt:
+                    return txt
+            return ""
+
+        forecast_only_touched_sheets: list[str] = []
+
+        def _extract_sheet(sh: str, *, force_full_hist: bool = False) -> None:
+            nonlocal detected_fy_end_month, scope_expanded
             if sh not in wb_val.sheetnames:
-                continue
+                return
             ws_v = wb_val[sh]
             ws_f = wb_f[sh]
 
@@ -1176,7 +1706,7 @@ def _extract_model_historical_cells(
                     best_hdr_row = r_h
 
             if not best_period_cols:
-                continue
+                return
 
             min_p_col = min(best_period_cols.keys())
             max_p_col = max(best_period_cols.keys())
@@ -1191,6 +1721,86 @@ def _extract_model_historical_cells(
             if note_col_idx is None and ws_v.max_column > max_p_col:
                 note_col_idx = ws_v.max_column
 
+            # Historical columns: all actual periods recognized by parse_period_header (annual, quarter, cumulative)
+            hist_cols = {
+                c_idx: info
+                for c_idx, info in best_period_cols.items()
+                if not info["is_forecast"]
+            }
+            if not hist_cols:
+                return
+
+            def _select_full_hist() -> dict[int, dict[str, Any]]:
+                # Cover all historical columns (never drop earlier changed historical periods)
+                return dict(hist_cols)
+
+            used_scoped_filter = False
+            touched_note_rows: set[int] = set()
+            has_sheet_level_cm_note = False
+            cm_note_cols_for_sh: set[str] = set()
+            cm_note_cells_for_sh: set[str] = set()
+            for raw_sn_k, raw_sn_v in cm_source_notes.items():
+                if not isinstance(raw_sn_k, str) or not _format_cm_note(raw_sn_v):
+                    continue
+                sn_k = raw_sn_k.strip()
+                if sn_k == sh or sn_k == f"{sh}!*":
+                    has_sheet_level_cm_note = True
+                elif sn_k.startswith(f"{sh}!"):
+                    ref_part = sn_k.split("!", 1)[1].strip().upper()
+                    if re.fullmatch(r"[A-Z]+", ref_part):
+                        cm_note_cols_for_sh.add(ref_part)
+                    else:
+                        parsed_sn = _parse_coord(ref_part)
+                        if parsed_sn is not None:
+                            cm_note_cells_for_sh.add(ref_part)
+
+            if force_full_hist:
+                selected_hist_cols = _select_full_hist()
+                scope_expanded = True
+                workbook_meta["scope_expanded"] = True
+            elif eff_mode == "update" and has_scoped_edits:
+                scoped_coords = set(cm_touched_by_sheet.get(sh, set())) | cm_note_cells_for_sh
+                scoped_col_letters = set(cm_rollover_cols.get(sh, set())) | cm_note_cols_for_sh
+                note_col_letter = (
+                    openpyxl.utils.get_column_letter(note_col_idx).upper()
+                    if note_col_idx is not None
+                    else None
+                )
+                for coord_s in scoped_coords:
+                    parsed = _parse_coord(coord_s)
+                    if parsed is not None:
+                        scoped_col_letters.add(parsed[0])
+                        if note_col_letter and parsed[0] == note_col_letter:
+                            nv_t = ws_v.cell(parsed[1], note_col_idx).value if note_col_idx is not None else None
+                            cm_note_t = _format_cm_note(
+                                cm_source_notes.get(f"{sh}!{coord_s}") or cm_source_notes.get(coord_s)
+                            )
+                            note_txt_t = str(nv_t) if nv_t is not None else cm_note_t
+                            if note_txt_t and _parse_citation_spec(note_txt_t).get("has_citation"):
+                                touched_note_rows.add(parsed[1])
+                if not scoped_coords and not scoped_col_letters and not has_sheet_level_cm_note:
+                    # Zero-edit sheet in scoped update mode: skip completely (never expand to full hist)
+                    return
+                direct_hist_cols = {
+                    c_idx: info
+                    for c_idx, info in hist_cols.items()
+                    if info["col"] in scoped_col_letters
+                }
+                has_note_row_coverage = bool(touched_note_rows or has_sheet_level_cm_note)
+                if direct_hist_cols or has_note_row_coverage:
+                    # Union of value-edited cells, recalc-changed formula cells, and citation-covered rows/cols
+                    selected_hist_cols = _select_full_hist() if has_note_row_coverage else direct_hist_cols
+                    used_scoped_filter = True
+                else:
+                    # Sheet had forecast-only edits; defer expansion unless zero historical cells are found workbook-wide
+                    forecast_only_touched_sheets.append(sh)
+                    return
+            else:
+                selected_hist_cols = _select_full_hist()
+
+            if not selected_hist_cols:
+                return
+
             # Record unrecognized non-empty columns in header row (informational note, never errors)
             for c_u in range(min_p_col, ws_v.max_column + 1):
                 if c_u in best_period_cols or c_u == note_col_idx:
@@ -1198,7 +1808,9 @@ def _extract_model_historical_cells(
                 raw_hdr = ws_v.cell(best_hdr_row, c_u).value
                 if raw_hdr is not None and str(raw_hdr).strip():
                     col_l = openpyxl.utils.get_column_letter(c_u)
-                    unrecognized_columns.append(f"{sh}!{col_l} ({str(raw_hdr).strip()})")
+                    entry_u = f"{sh}!{col_l} ({str(raw_hdr).strip()})"
+                    if entry_u not in unrecognized_columns:
+                        unrecognized_columns.append(entry_u)
 
             # Detect optional per-column source note row and per-column segment basis row
             col_source_notes: dict[int, str] = {}
@@ -1228,50 +1840,19 @@ def _extract_model_historical_cells(
                             if cb and c_idx not in col_seg_basis:
                                 col_seg_basis[c_idx] = cb
 
-            # Historical columns: all actual periods recognized by parse_period_header (annual, quarter, cumulative)
-            hist_cols = {
-                c_idx: info
-                for c_idx, info in best_period_cols.items()
-                if not info["is_forecast"]
-            }
-            if not hist_cols:
-                continue
-
-            def _select_full_hist() -> dict[int, dict[str, Any]]:
-                # Cover all historical columns (never drop earlier changed historical periods)
-                return dict(hist_cols)
-
-            used_scoped_filter = False
-            if eff_mode == "update" and has_scoped_edits:
-                scoped_coords = cm_touched_by_sheet.get(sh, set())
-                scoped_col_letters = set(cm_rollover_cols.get(sh, set()))
-                for coord_s in scoped_coords:
-                    parsed = _parse_coord(coord_s)
-                    if parsed is not None:
-                        scoped_col_letters.add(parsed[0])
-                selected_hist_cols = {
-                    c_idx: info
-                    for c_idx, info in hist_cols.items()
-                    if info["col"] in scoped_col_letters
-                }
-                if selected_hist_cols:
-                    used_scoped_filter = True
-                else:
-                    # Forecast-only coord_map when audit was invoked (e.g., invalidated prior audit):
-                    # expand to full historical scope rather than writing a 0-cell report.
-                    selected_hist_cols = _select_full_hist()
-                    scope_expanded = True
-                    workbook_meta["scope_expanded"] = True
-            else:
-                selected_hist_cols = _select_full_hist()
-
-            if not selected_hist_cols:
-                continue
-
-            scoped_coords_sh = cm_touched_by_sheet.get(sh, set()) if used_scoped_filter else set()
+            scoped_coords_sh = (
+                (set(cm_touched_by_sheet.get(sh, set())) | cm_note_cells_for_sh)
+                if used_scoped_filter
+                else set()
+            )
+            scoped_full_cols_sh = set(cm_rollover_cols.get(sh, set())) | cm_note_cols_for_sh
             current_section_basis = sheet_basis_hint
             in_segment_section = False
             current_segment_basis: str | None = None
+            in_section_block = False
+            section_block_note = ""
+            section_block_note_row: int | None = None
+            section_block_first_data_row_seen = False
 
             for r in range(best_hdr_row + 1, ws_v.max_row + 1):
                 label_parts = []
@@ -1283,13 +1864,45 @@ def _extract_model_historical_cells(
                 if not label or _SOURCE_ROW_LABEL_RE.match(label):
                     continue
 
-                # Track section headers (rows with label and no numeric values in period cols)
-                has_any_num = any(
-                    not isinstance(ws_v.cell(r, c_i).value, bool)
-                    and isinstance(ws_v.cell(r, c_i).value, (int, float))
+                # Track section headers (rows with label and NO numeric values or formulas in period cols).
+                # Formula subtotal rows and uncached formula rows keep the current section block intact.
+                has_any_val_or_formula = any(
+                    (
+                        not isinstance(ws_v.cell(r, c_i).value, bool)
+                        and isinstance(ws_v.cell(r, c_i).value, (int, float))
+                    )
+                    or (
+                        not isinstance(ws_f.cell(r, c_i).value, bool)
+                        and (
+                            isinstance(ws_f.cell(r, c_i).value, (int, float))
+                            or (
+                                isinstance(ws_f.cell(r, c_i).value, str)
+                                and ws_f.cell(r, c_i).value.strip().startswith("=")
+                            )
+                        )
+                    )
                     for c_i in best_period_cols
                 )
-                if not has_any_num:
+                if not has_any_val_or_formula:
+                    # Do not mistake a blank/uncached subtotal or ratio row for a new section title
+                    is_placeholder_metric = (
+                        in_section_block
+                        and (
+                            _is_ratio_metric("", label)
+                            or bool(re.match(r"^(?:sub)?total\b|小计|合计|总计", label.strip().lower()))
+                        )
+                    )
+                    if is_placeholder_metric:
+                        continue
+                    in_section_block = True
+                    section_block_first_data_row_seen = False
+                    hdr_nv = ws_v.cell(r, note_col_idx).value if note_col_idx is not None else None
+                    if hdr_nv is not None and str(hdr_nv).strip():
+                        section_block_note = str(hdr_nv).strip()
+                        section_block_note_row = r
+                    else:
+                        section_block_note = ""
+                        section_block_note_row = None
                     sec_b = _normalize_accounting_basis(label, default="unknown")
                     if sec_b != "unknown":
                         current_section_basis = sec_b
@@ -1311,7 +1924,9 @@ def _extract_model_historical_cells(
 
                 # Overlapping reconciliation rows do not participate in cell-by-cell verification
                 if _RECONCILIATION_ROW_RE.search(label):
-                    skipped_reconciliation_rows.append(f"{sh}!row{r} ({label})")
+                    rec_entry = f"{sh}!row{r} ({label})"
+                    if rec_entry not in skipped_reconciliation_rows:
+                        skipped_reconciliation_rows.append(rec_entry)
                     continue
 
                 row_seg_basis = _detect_segment_basis(label)
@@ -1323,9 +1938,22 @@ def _extract_model_historical_cells(
                     if nv is not None:
                         row_note_text = str(nv).strip()
 
+                if in_section_block and not section_block_first_data_row_seen:
+                    section_block_first_data_row_seen = True
+                    if not section_block_note and row_note_text:
+                        if _parse_citation_spec(row_note_text).get("has_citation"):
+                            section_block_note = row_note_text
+                            section_block_note_row = r
+
+                covered_by_touched_note = (
+                    has_sheet_level_cm_note
+                    or (r in touched_note_rows)
+                    or (section_block_note_row is not None and section_block_note_row in touched_note_rows)
+                )
+
                 # In build/expanded mode, check core metrics, segment rows, or any row with explicit citation
                 if not used_scoped_filter:
-                    has_any_cite = bool(row_note_text) or bool(col_source_notes)
+                    has_any_cite = bool(row_note_text) or bool(col_source_notes) or bool(section_block_note)
                     if mkey not in {k for k, _ in _METRIC_ALIASES} and not row_is_seg and not has_any_cite:
                         continue
 
@@ -1342,8 +1970,12 @@ def _extract_model_historical_cells(
 
                 for c_idx, pinfo in sorted(selected_hist_cols.items()):
                     coord = f"{pinfo['col']}{r}"
-                    if used_scoped_filter and scoped_coords_sh and pinfo["col"] not in cm_rollover_cols.get(sh, set()):
-                        if coord not in scoped_coords_sh:
+                    if used_scoped_filter:
+                        in_direct_scope = (
+                            (pinfo["col"] in scoped_full_cols_sh)
+                            or (coord in scoped_coords_sh)
+                        )
+                        if not (in_direct_scope or covered_by_touched_note):
                             continue
                     cell_v = ws_v.cell(r, c_idx)
                     cell_f = ws_f.cell(r, c_idx)
@@ -1360,11 +1992,19 @@ def _extract_model_historical_cells(
                     formula_str = str(raw_f) if isinstance(raw_f, str) and raw_f.startswith("=") else None
 
                     # Assemble cell citation note: cell coord_map note > cell comment > col source row + row note
-                    cm_note = str(cm_source_notes.get(f"{sh}!{coord}") or cm_source_notes.get(coord) or "").strip()
+                    # When all direct notes are absent, backtrack to section block header/first-row note or
+                    # column/sheet-level coord_map.source_notes (inheriting ONLY document, not period dates).
+                    cm_note = _format_cm_note(cm_source_notes.get(f"{sh}!{coord}") or cm_source_notes.get(coord))
                     comment_txt = str(cell_f.comment.text).strip() if getattr(cell_f, "comment", None) else ""
                     col_note = col_source_notes.get(c_idx, "")
                     # Combine without duplicating identical strings
                     note_parts = [p for p in (cm_note, comment_txt, col_note, row_note_text) if p]
+                    inherited_doc_only = False
+                    if not note_parts:
+                        inherited_note = section_block_note or _cm_fallback_note(sh, pinfo["col"])
+                        if inherited_note:
+                            note_parts.append(inherited_note)
+                            inherited_doc_only = True
                     combined_note = " ; ".join(dict.fromkeys(note_parts))
 
                     cite_spec = _parse_citation_spec(
@@ -1372,6 +2012,7 @@ def _extract_model_historical_cells(
                         col_basis_hint=col_seg_basis.get(c_idx),
                         row_basis_hint=row_seg_basis,
                         section_basis_hint=current_segment_basis if in_segment_section else None,
+                        inherit_doc_only=inherited_doc_only,
                     )
 
                     if per_share:
@@ -1399,6 +2040,7 @@ def _extract_model_historical_cells(
                     )
                     extracted.append(
                         {
+                            "ticker": ticker,
                             "sheet": sh,
                             "cell": coord,
                             "row": r,
@@ -1429,6 +2071,13 @@ def _extract_model_historical_cells(
                             "sheet_fy_end_month": sheet_fy_end_month,
                         }
                     )
+
+        for sh in target_sheets:
+            _extract_sheet(sh, force_full_hist=False)
+
+        if eff_mode == "update" and has_scoped_edits and not extracted and forecast_only_touched_sheets:
+            for sh in forecast_only_touched_sheets:
+                _extract_sheet(sh, force_full_hist=True)
 
         workbook_meta["scope_expanded"] = scope_expanded
         return extracted, workbook_meta
@@ -1519,6 +2168,7 @@ def _normalize_structured_fact(
         "citation": citation,
         "quote": str(entry.get("quote") or "").strip(),
         "form": str(entry.get("form") or "").strip().upper() or None,
+        "filed": str(entry.get("filed") or entry.get("filing_date") or "").strip()[:10] or None,
         "url": str(entry.get("url") or entry.get("filing_url") or "").strip() or None,
         "doc_id": str(entry.get("doc_id") or entry.get("id") or "").strip() or None,
         "path": _norm_rel(str(entry.get("path"))) if entry.get("path") else None,
@@ -1642,6 +2292,7 @@ def _extract_facts_from_sec_companyfacts(
                             "end": end_s or None,
                             "source": "dalton_sec",
                             "form": form,
+                            "filed": filed_s or None,
                             "citation": f"SEC EDGAR {form} ({ticker.upper()} {tag}, {start_s + '..' if start_s else ''}{end_s}, filed {filed_s or 'unknown'})",
                             "quote": "",
                         }
@@ -1775,12 +2426,16 @@ async def _discover_workspace_filing_paths(backend: Any) -> list[str]:
         return []
     found: list[str] = []
     seen: set[str] = set()
-    for base_dir in ("work/uploads", "data/filings", "filings"):
-        try:
-            matches = await aglob("*", base_dir)
-        except Exception:
-            continue
-        for raw in matches or ():
+    for base_dir in ("work/uploads", "data/filings", "filings", "data/sec"):
+        matches: list[Any] = []
+        for pattern in ("**/*", "*"):
+            try:
+                res = await aglob(pattern, base_dir)
+                if res:
+                    matches.extend(res)
+            except Exception:
+                continue
+        for raw in matches:
             rel = _norm_rel(str(raw))
             low = rel.lower()
             if not rel or rel in seen:
@@ -1788,7 +2443,7 @@ async def _discover_workspace_filing_paths(backend: Any) -> list[str]:
             if low.endswith((".pdf", ".html", ".htm", ".pptx", ".ppt", ".json", ".md", ".txt", ".csv")):
                 seen.add(rel)
                 found.append(rel)
-                if len(found) >= 16:
+                if len(found) >= 32:
                     return found
     return found
 
@@ -1854,7 +2509,7 @@ async def _load_one_workspace_document(
                             if norm_f is not None:
                                 facts.append(norm_f)
             if isinstance(parsed.get("text"), str) and parsed["text"].strip():
-                base_doc["text"] = parsed["text"][:24000]
+                base_doc["text"] = parsed["text"][:_MAX_WORKSPACE_DOC_CHARS]
         elif isinstance(parsed, list):
             for item in parsed:
                 if isinstance(item, Mapping):
@@ -1876,7 +2531,7 @@ async def _load_one_workspace_document(
             base_doc["error"] = f"HTML 文件不存在或为空：{rel}"
             return base_doc
         extracted = _extract_html_text(txt)
-        base_doc["text"] = extracted[:24000]
+        base_doc["text"] = extracted[:_MAX_WORKSPACE_DOC_CHARS]
         base_doc["segment_basis"] = doc_seg_basis or _detect_segment_basis(extracted[:800])
         base_doc["opened"] = True
         return base_doc
@@ -1886,7 +2541,7 @@ async def _load_one_workspace_document(
         if not txt or not txt.strip():
             base_doc["error"] = f"文本文件不存在或为空：{rel}"
             return base_doc
-        base_doc["text"] = txt[:24000]
+        base_doc["text"] = txt[:_MAX_WORKSPACE_DOC_CHARS]
         base_doc["segment_basis"] = doc_seg_basis or _detect_segment_basis(txt[:800])
         base_doc["opened"] = True
         return base_doc
@@ -1901,7 +2556,7 @@ async def _load_one_workspace_document(
         except Exception as exc:
             base_doc["error"] = f"PPTX 解析失败：{exc}"
             return base_doc
-        base_doc["text"] = extracted[:24000]
+        base_doc["text"] = extracted[:_MAX_WORKSPACE_DOC_CHARS]
         base_doc["segment_basis"] = doc_seg_basis or _detect_segment_basis(extracted[:800])
         base_doc["opened"] = bool(extracted.strip())
         if not base_doc["opened"]:
@@ -1935,7 +2590,7 @@ async def _load_one_workspace_document(
         if not joined:
             base_doc["error"] = f"PDF 无法提取文本：{rel}"
             return base_doc
-        base_doc["text"] = joined[:24000]
+        base_doc["text"] = joined[:_MAX_WORKSPACE_DOC_CHARS]
         base_doc["segment_basis"] = doc_seg_basis or _detect_segment_basis(joined[:800])
         base_doc["opened"] = True
         return base_doc
@@ -1943,7 +2598,7 @@ async def _load_one_workspace_document(
     # Fallback: try reading as text
     txt = await _backend_read_text(backend, rel)
     if txt and txt.strip():
-        base_doc["text"] = txt[:24000]
+        base_doc["text"] = txt[:_MAX_WORKSPACE_DOC_CHARS]
         base_doc["segment_basis"] = doc_seg_basis or _detect_segment_basis(txt[:800])
         base_doc["opened"] = True
         return base_doc
@@ -2268,18 +2923,81 @@ def _match_source_documents_for_cell(
 
     opened: list[dict[str, Any]] = []
     unopenable: list[dict[str, Any]] = []
+    cell_ticker = str(cell.get("ticker") or "").strip().upper()
+    base_ticker = cell_ticker.split(".", 1)[0] if cell_ticker else ""
+
+    allowed_tickers: set[str] = set()
+    if cell_ticker:
+        allowed_tickers.add(cell_ticker)
+    if base_ticker:
+        allowed_tickers.add(base_ticker)
+    if cell_ticker:
+        try:
+            from plugins.dalton_sec import dalton_sec_mcp_server as _sec_srv  # type: ignore[import-not-found]
+
+            _aliases = getattr(_sec_srv, "DUAL_LISTED_SEC_ALIASES", None)
+            if isinstance(_aliases, Mapping):
+                for _hk_tk, _us_tk in _aliases.items():
+                    _hk_u = str(_hk_tk).strip().upper()
+                    _us_u = str(_us_tk).strip().upper()
+                    if cell_ticker in (_hk_u, _us_u) or base_ticker in (_hk_u.split(".", 1)[0], _us_u.split(".", 1)[0]):
+                        allowed_tickers.add(_hk_u)
+                        allowed_tickers.add(_hk_u.split(".", 1)[0])
+                        allowed_tickers.add(_us_u)
+                        allowed_tickers.add(_us_u.split(".", 1)[0])
+        except Exception:
+            pass
+
+    def _has_foreign_ticker_in_name(doc_path_s: str, doc_title_s: str, doc_url_s: str = "") -> bool:
+        if not allowed_tickers:
+            return False
+        norm_p = _norm_rel(doc_path_s)
+        p_parts = norm_p.split("/") if norm_p else []
+        if len(p_parts) >= 3 and p_parts[0].lower() == "data" and p_parts[1].lower() == "sec":
+            sec_dir_tok = p_parts[2].strip()
+            if re.fullmatch(r"[A-Za-z]{1,6}(?:\.[A-Za-z]{1,3})?|\d{4,6}\.(?:HK|SH|SZ)", sec_dir_tok, re.IGNORECASE):
+                sec_base = sec_dir_tok.split(".", 1)[0].upper()
+                if sec_dir_tok.upper() not in allowed_tickers and sec_base not in allowed_tickers:
+                    return True
+        name_src = doc_path_s or doc_title_s
+        if not name_src and doc_url_s:
+            name_src = doc_url_s.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        stem = Path(name_src).stem if name_src else ""
+        if not stem:
+            return False
+        for tok in re.split(r"[_\-\s/\\]+", stem):
+            tok_s = tok.strip("()[]{}.,;:")
+            if not tok_s:
+                continue
+            tok_low = tok_s.lower()
+            if re.fullmatch(r"\d{4,6}\.(?:hk|sh|sz)", tok_low):
+                if tok_s.upper() not in allowed_tickers and tok_s.split(".", 1)[0].upper() not in allowed_tickers:
+                    return True
+            elif re.fullmatch(r"[a-z]{2,5}", tok_low) and tok_low not in _GENERIC_FILENAME_TOKENS:
+                if tok_s.upper() not in allowed_tickers:
+                    return True
+        return False
+
+    def _doc_issuer_excluded(doc: Mapping[str, Any]) -> bool:
+        return _has_foreign_ticker_in_name(
+            str(doc.get("path") or ""),
+            str(doc.get("title") or ""),
+            str(doc.get("url") or ""),
+        )
 
     def _add(doc: dict[str, Any]) -> None:
         bucket = opened if doc.get("opened") else unopenable
         if doc not in bucket:
             bucket.append(doc)
 
-    # 1. Strict exact path match (never basename match)
+    # 1. Strict exact path match (never basename match; still rejects foreign-issuer filenames/dirs)
     if ref_paths:
         for rp in ref_paths:
             for doc in docs:
                 dp = _norm_rel(str(doc.get("path") or "")).lower()
                 if dp and dp == rp:
+                    if _doc_issuer_excluded(doc):
+                        continue
                     _add(doc)
 
     # 2. Strict exact normalized URL match (never URL substring match)
@@ -2288,6 +3006,8 @@ def _match_source_documents_for_cell(
             for doc in docs:
                 du = _norm_url(str(doc.get("url") or ""))
                 if du and du == ru:
+                    if _doc_issuer_excluded(doc):
+                        continue
                     _add(doc)
 
     # 3. Strict explicit document ID match (e.g. provenance record ID / exact doc ID)
@@ -2295,6 +3015,8 @@ def _match_source_documents_for_cell(
     if low_note and not (opened or unopenable) and not ref_paths and not ref_urls:
         note_norm_ws = re.sub(r"\s+", " ", low_note).strip()
         for doc in docs:
+            if _doc_issuer_excluded(doc):
+                continue
             doc_id = str(doc.get("id") or "").strip().lower()
             if doc_id and len(doc_id) >= 4:
                 # Require exact equality or standalone token boundary match on the full document ID
@@ -2314,6 +3036,109 @@ def _match_source_documents_for_cell(
                 and note_norm_ws == doc_title
             ):
                 _add(doc)
+
+    # 4. Form + filing date + exhibit + confirmed issuer match against opened workspace/provenance docs.
+    #    Only when no explicit path/URL was cited and strict ID/title match found nothing.
+    #    Requires unique document lock and confirmed issuer (never matches foreign-ticker files or unconfirmed files).
+    if low_note and not (opened or unopenable) and not ref_paths and not ref_urls:
+        doc_forms = [str(x).upper() for x in (cite.get("doc_forms") or cite.get("sec_forms") or []) if str(x).strip()]
+        filed_dates = [str(x).strip() for x in (cite.get("filed_dates") or []) if str(x).strip()]
+        cited_dates = [str(x).strip() for x in (cite.get("cited_dates") or []) if str(x).strip()]
+        period_end_dates = set(str(x).strip() for x in (cite.get("period_end_dates") or []) if str(x).strip())
+        cited_exhibits = [str(x).strip() for x in (cite.get("exhibits") or []) if str(x).strip()]
+        cell_period = str(cell.get("period") or "").strip()
+        cell_period_raw = str(cell.get("period_raw") or "").strip()
+
+        def _date_matches_blob(iso_date: str, blob_low: str) -> bool:
+            parts = iso_date.split("-")
+            if len(parts) != 3:
+                return False
+            yr_s, mon_s, day_s = parts
+            if iso_date in blob_low or f"{yr_s}_{mon_s}_{day_s}" in blob_low or f"{yr_s}{mon_s}{day_s}" in blob_low:
+                return True
+            mon_i = int(mon_s)
+            day_i = int(day_s)
+            en_names = _MONTH_NUM_TO_EN.get(mon_i)
+            if en_names:
+                full_m, abbr_m = en_names
+                if re.search(rf"\b(?:{full_m}|{abbr_m})\.?\s+0?{day_i},?\s+{yr_s}\b", blob_low):
+                    return True
+            if re.search(rf"{yr_s}\s*年\s*0?{mon_i}\s*月\s*0?{day_i}\s*日", blob_low):
+                return True
+            return False
+
+        # Lock dates: when explicit filed_dates are present, lock ONLY by filed_dates (period-end dates
+        # only locate the column inside the locked filing, never select an older filing!).
+        if filed_dates:
+            lock_dates = filed_dates
+        elif cited_dates:
+            non_end_dates = [d for d in cited_dates if d not in period_end_dates]
+            lock_dates = non_end_dates or cited_dates
+        else:
+            lock_dates = []
+
+        if allowed_tickers and doc_forms and (lock_dates or cell_period):
+            form_res = [
+                re.compile(
+                    r"(?<![a-z0-9])" + re.escape(frm).replace(r"\-", r"[\s_-]*") + r"(?![a-z0-9])",
+                    re.IGNORECASE,
+                )
+                for frm in doc_forms
+            ]
+            exhibit_res = [
+                re.compile(
+                    r"(?<![a-z0-9])ex(?:hibit)?[\s._-]*" + re.escape(ex).replace(r"\.", r"[\._-]") + r"(?![a-z0-9])",
+                    re.IGNORECASE,
+                )
+                for ex in cited_exhibits
+            ]
+            issuer_res = [
+                re.compile(rf"(?<![a-z0-9]){re.escape(tk_s.lower())}(?![a-z0-9])", re.IGNORECASE)
+                for tk_s in sorted(allowed_tickers)
+            ]
+
+            candidates: list[dict[str, Any]] = []
+            for doc in docs:
+                if not doc.get("opened"):
+                    continue
+                if doc.get("source_type") not in ("workspace_filing", "provenance"):
+                    continue
+                doc_path = str(doc.get("path") or "")
+                doc_title = str(doc.get("title") or "")
+                # 4a. Immediately exclude files whose filename/dir names another company's ticker (case-insensitive)
+                if _doc_issuer_excluded(doc):
+                    continue
+                blob = f"{doc_path} {doc_title} {str(doc.get('text') or '')[:4000]}"
+                blob_low = blob.lower()
+                # 4b. Require confirmed issuer match (files with unconfirmed issuer never enter MATCH set)
+                if not any(ir.search(blob) for ir in issuer_res):
+                    continue
+                # 4c. Require form match
+                if not any(fr.search(blob) for fr in form_res):
+                    continue
+                # 4d. Require exhibit match when cited (e.g. EX-99.1)
+                if exhibit_res and not any(er.search(blob) for er in exhibit_res):
+                    continue
+                # 4e. Require filing/disclosure date lock (or period match when no date cited)
+                if lock_dates:
+                    if not any(_date_matches_blob(dt, blob_low) for dt in lock_dates):
+                        continue
+                elif not _period_matches_text(cell_period, cell_period_raw, blob):
+                    continue
+                candidates.append(doc)
+
+            if len(candidates) == 1:
+                _add(candidates[0])
+            elif len(candidates) > 1:
+                cand_ids = ", ".join(str(d.get("id") or d.get("path") or d.get("title")) for d in candidates[:4])
+                unopenable.append(
+                    {
+                        "id": cand_ids,
+                        "opened": False,
+                        "ambiguous": True,
+                        "error": f"命中多份候选原文（{cand_ids}），无法唯一锁定出处",
+                    }
+                )
 
     return opened, unopenable
 
@@ -2948,11 +3773,79 @@ def _select_unambiguous_fact(
     return comparable[0], None
 
 
-def _match_sec_supplementary_facts(
+def _citation_dates_conflict_with_cell(
+    cell: Mapping[str, Any],
+    exp_start: str | None,
+    exp_end: str | None,
+) -> bool:
+    """Return True when explicit citation dates contradict ``cell``'s own period column."""
+    if not exp_end or len(exp_end) < 10:
+        return False
+    try:
+        d1 = datetime.fromisoformat(exp_end[:10])
+    except ValueError:
+        return True
+    p_kind = str(cell.get("period_kind") or "").strip().lower()
+    cell_fy = cell.get("fy")
+    cell_q = cell.get("quarter")
+    cell_period = str(cell.get("period") or "").strip()
+    fy_end_m = cell.get("sheet_fy_end_month")
+
+    if exp_start and len(exp_start) >= 10:
+        try:
+            d0 = datetime.fromisoformat(exp_start[:10])
+        except ValueError:
+            return True
+        span_days = (d1 - d0).days
+        if span_days <= 0:
+            return True
+        if p_kind == "quarter" and not (60 <= span_days <= 115):
+            return True
+        if p_kind == "annual" and not (330 <= span_days <= 390):
+            return True
+        if p_kind == "cumulative":
+            if cell_q == 6 and not (150 <= span_days <= 210):
+                return True
+            if cell_q == 9 and not (240 <= span_days <= 300):
+                return True
+
+    if isinstance(fy_end_m, int) and 1 <= fy_end_m <= 12 and cell_period:
+        is_inst = not exp_start
+        derived = _fiscal_period_from_dates(
+            start_s=exp_start,
+            end_s=exp_end,
+            fy_end_month=fy_end_m,
+            is_instant=is_inst,
+        )
+        if derived is None:
+            return True
+        if derived[0] != cell_period:
+            is_inst_q4_alias = (
+                is_inst
+                and str(cell.get("metric_key") or "") in _INSTANT_METRICS
+                and isinstance(cell_fy, int)
+                and derived[0] == f"FY{cell_fy}"
+                and cell_period == f"4Q{cell_fy % 100:02d}"
+            )
+            if not is_inst_q4_alias:
+                return True
+
+    if isinstance(cell_fy, int):
+        eff_y, _ = _snap_period_end_ym(d1)
+        if eff_y < cell_fy - 1 or eff_y > cell_fy:
+            return True
+
+    return False
+
+
+def _filter_sec_facts_for_cell(
     cell: Mapping[str, Any],
     sec_facts: Sequence[dict[str, Any]],
+    *,
+    target_periods: Sequence[str] | None = None,
+    for_derived: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return SEC XBRL facts matching ``cell`` ONLY when cell cites that SEC report AND period dates are explicit."""
+    """Shared SEC period & disclosure-identity filter for both direct checks and derived quarter diffs."""
     cite = cell.get("citation") or {}
     if cite.get("source_kind") != "sec_filing":
         return []
@@ -2961,32 +3854,71 @@ def _match_sec_supplementary_facts(
     exp_end = cite.get("explicit_end")
     has_explicit_fy = isinstance(cell.get("sheet_fy_end_month"), int)
     cited_forms = {str(x).upper() for x in (cite.get("sec_forms") or []) if str(x).strip()}
+    cited_filed_dates = {str(x).strip() for x in (cite.get("filed_dates") or []) if str(x).strip()}
+    cell_period = str(cell.get("period") or "").strip()
 
-    if not (exp_end or has_explicit_fy):
+    if for_derived:
+        if not has_explicit_fy:
+            return []
+    elif not (exp_end or has_explicit_fy):
         # Neither explicit start/end dates nor explicit workbook fiscal_year_end_month -> do NOT use SEC XBRL
+        return []
+
+    if exp_end and _citation_dates_conflict_with_cell(cell, exp_start, exp_end):
+        # Citation date conflicts with the cell's own period column -> skip SEC structured check
+        return []
+    if not cite.get("inherit_doc_only") and not exp_end:
+        pe_dates = [str(d).strip() for d in (cite.get("period_end_dates") or []) if str(d).strip()]
+        if pe_dates and all(_citation_dates_conflict_with_cell(cell, None, pe) for pe in pe_dates):
+            return []
+
+    allowed_periods = {str(p).strip() for p in (target_periods or ([cell_period] if cell_period else [])) if str(p).strip()}
+    if not allowed_periods:
         return []
 
     matched: list[dict[str, Any]] = []
     for f in sec_facts:
         if f.get("metric_key") != mkey:
             continue
-        # If the cell cites a specific SEC form (e.g. 10-Q / 20-F), bind to that form family
+        # Disclosure identity: form family binding
         if cited_forms:
             f_form_raw = str(f.get("form") or "").strip().upper()
+            if not f_form_raw:
+                m_f = _SEC_FORM_EXTRACT_RE.search(str(f.get("citation") or ""))
+                f_form_raw = m_f.group(1).upper() if m_f else ""
             f_form_base = f_form_raw.removesuffix("/A")
-            if f_form_base and f_form_base not in cited_forms:
+            if not f_form_base or f_form_base not in cited_forms:
                 continue
-        if exp_end:
+        # Disclosure identity: filing date binding when cited
+        if cited_filed_dates:
+            f_filed = str(f.get("filed") or "").strip()[:10]
+            if not f_filed:
+                m_fd = _FILED_DATE_PREFIX_RE.search(str(f.get("citation") or ""))
+                if m_fd and m_fd.group("iso"):
+                    f_filed = m_fd.group("iso")
+            if not f_filed or f_filed not in cited_filed_dates:
+                continue
+        # Period label is mandatory: never adopt a fact with empty period solely by start/end date equality
+        f_period = str(f.get("period") or "").strip()
+        if not f_period or f_period not in allowed_periods:
+            continue
+        if not for_derived and exp_end:
             f_end = f.get("end")
             f_start = f.get("start")
             if f_end != exp_end:
                 continue
             if exp_start and f_start != exp_start:
                 continue
-            matched.append(f)
-        elif has_explicit_fy and f.get("period") == cell.get("period"):
-            matched.append(f)
+        matched.append(f)
     return matched
+
+
+def _match_sec_supplementary_facts(
+    cell: Mapping[str, Any],
+    sec_facts: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return SEC XBRL facts matching ``cell`` ONLY when citation identity, period label, and dates align."""
+    return _filter_sec_facts_for_cell(cell, sec_facts, for_derived=False)
 
 
 def _quote_verified_in_docs(quote: str | None, opened_docs: Sequence[dict[str, Any]]) -> bool:
@@ -3069,6 +4001,16 @@ def _verify_one_cell(
 
     # 2. Strictly match cited source documents
     opened_docs, unopenable_docs = _match_source_documents_for_cell(cell, docs)
+    # Ambiguous source-document lock MUST return MISSING_EVIDENCE before any SEC structured fallback
+    ambig_docs = [d for d in unopenable_docs if d.get("ambiguous")]
+    if ambig_docs:
+        errs = "; ".join(str(d.get("error") or d.get("id")) for d in ambig_docs)
+        return _make_item(
+            "MISSING_EVIDENCE",
+            source=str(ambig_docs[0].get("id") or cite.get("stripped_note")),
+            reason=f"缺证据：{errs}",
+        )
+
     sec_eligible = cite.get("source_kind") == "sec_filing"
     sec_hits = _match_sec_supplementary_facts(cell, sec_facts) if sec_eligible else []
 
@@ -3080,14 +4022,18 @@ def _verify_one_cell(
             reason=f"模型标注的出处无法打开（{errs}），记为缺证据",
         )
 
-    # Collect candidate facts from the strictly matched opened source document(s)
+    # Collect candidate facts from the strictly matched opened source document(s), tracking per-doc hits
     doc_facts: list[dict[str, Any]] = []
-    for doc in opened_docs:
+    facts_by_doc_idx: dict[int, list[dict[str, Any]]] = {}
+    for d_idx, doc in enumerate(opened_docs):
+        per_doc: list[dict[str, Any]] = []
         for sf in doc.get("facts") or ():
             if sf.get("metric_key") == mkey and sf.get("period") == period:
-                doc_facts.append(sf)
+                per_doc.append(sf)
         if doc.get("text"):
-            doc_facts.extend(_extract_facts_from_source_text(doc, cell))
+            per_doc.extend(_extract_facts_from_source_text(doc, cell))
+        facts_by_doc_idx[d_idx] = per_doc
+        doc_facts.extend(per_doc)
 
     # Include extra facts (research_host / assist) ONLY when strictly bound to the cited source
     # (exact doc id / exact normalized path / exact normalized URL), and for assist-extracted
@@ -3130,6 +4076,28 @@ def _verify_one_cell(
     incomparable_reasons: list[str] = []
 
     # 3. Direct comparison against cited document facts FIRST (before any cumulative derived diff)
+    #    If multiple opened documents compete for the same cell (same/compatible segment basis) and
+    #    only a subset extracted a comparable number, cannot uniquely lock -> MISSING_EVIDENCE.
+    if len(opened_docs) > 1:
+        cell_sb_chk = cell.get("segment_basis")
+        competing_idxs = [
+            d_idx
+            for d_idx, d in enumerate(opened_docs)
+            if not (cell_sb_chk and d.get("segment_basis") and d.get("segment_basis") != cell_sb_chk)
+        ]
+        if len(competing_idxs) > 1:
+            docs_with_comp = [
+                d_idx
+                for d_idx in competing_idxs
+                if any(_check_fact_comparability(cell, f)[0] for f in facts_by_doc_idx.get(d_idx, ()))
+            ]
+            if len(docs_with_comp) < len(competing_idxs):
+                return _make_item(
+                    "MISSING_EVIDENCE",
+                    source=", ".join(str(opened_docs[i].get("id")) for i in competing_idxs[:4]),
+                    reason="缺证据：同一格命中多份候选原文且无法在多份原文中唯一锁定该数值，记为缺证据",
+                )
+
     doc_comp: list[dict[str, Any]] = []
     for f in doc_facts:
         ok_c, reason_c = _check_fact_comparability(cell, f)
@@ -3295,10 +4263,17 @@ def _verify_one_cell(
         derived_res = _try_derived(primary_src_facts, sec_only=False)
         if derived_res is not None:
             return derived_res
-        if sec_eligible and isinstance(cell.get("sheet_fy_end_month"), int):
-            sec_derived_res = _try_derived(sec_facts, sec_only=True)
-            if sec_derived_res is not None:
-                return sec_derived_res
+        if sec_eligible:
+            sec_derived_pool = _filter_sec_facts_for_cell(
+                cell,
+                sec_facts,
+                target_periods=pair_periods,
+                for_derived=True,
+            )
+            if sec_derived_pool:
+                sec_derived_res = _try_derived(sec_derived_pool, sec_only=True)
+                if sec_derived_res is not None:
+                    return sec_derived_res
 
     # 5. Neither primary text fact nor usable SEC structured fact found -> MISSING_EVIDENCE
     if primary_hit is None and sec_hit is None:
@@ -3656,12 +4631,25 @@ async def run_check_model_numbers(
         except Exception:
             cm_doc = None
 
+    baseline_xlsx_bytes: bytes | None = None
+    if isinstance(cm_doc, dict) and cm_doc.get("baseline_path"):
+        raw_base_p = str(cm_doc.get("baseline_path") or "").strip()
+        if raw_base_p:
+            ws_root_str = str(getattr(backend, "workspace_dir", "") or "").rstrip("/")
+            if ws_root_str and raw_base_p.startswith(ws_root_str + "/"):
+                base_rel = _norm_rel(raw_base_p[len(ws_root_str) + 1 :])
+            else:
+                base_rel = _norm_rel(raw_base_p)
+            if base_rel and not base_rel.startswith("/"):
+                baseline_xlsx_bytes = await _backend_read_bytes(backend, base_rel)
+
     cells, wb_meta = _extract_model_historical_cells(
         xlsx_bytes,
         ticker=tk,
         coord_map=cm_doc,
         mode=mode,
         target_cells=target_cells,
+        baseline_xlsx_bytes=baseline_xlsx_bytes,
     )
     model_fy_end = wb_meta.get("fiscal_year_end_month")
 
@@ -3681,11 +4669,10 @@ async def run_check_model_numbers(
         if np and np not in seen_ws:
             seen_ws.add(np)
             ws_paths.append(np)
-    if not ws_paths:
-        for np in await _discover_workspace_filing_paths(backend):
-            if np not in seen_ws:
-                seen_ws.add(np)
-                ws_paths.append(np)
+    for np in await _discover_workspace_filing_paths(backend):
+        if np not in seen_ws:
+            seen_ws.add(np)
+            ws_paths.append(np)
     for c in cells:
         for rp in (c.get("citation") or {}).get("referenced_paths") or ():
             np = _norm_rel(rp)
@@ -3742,7 +4729,7 @@ async def run_check_model_numbers(
                         "path": None,
                         "url": u,
                         "title": u,
-                        "text": extracted_body[:24000],
+                        "text": extracted_body[:_MAX_WORKSPACE_DOC_CHARS],
                         "facts": [],
                         "segment_basis": _detect_segment_basis(extracted_body[:800]),
                         "opened": True,

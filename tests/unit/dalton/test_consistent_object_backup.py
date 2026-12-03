@@ -1338,7 +1338,7 @@ def test_thin_forwarders_launchd_templates_deploy_main_compat_and_standalone_wra
     )
     assert data_plist["ProgramArguments"][1].endswith("/scripts/dalton/ops/prod/data_backup.sh")
 
-    # 3. deploy_main.sh compatibility with new prod/backup.sh log format ("... ok  4.2G <dump> set=<id>")
+    # 3. deploy_main.sh recent_ok_backup reads both dump log format and physical basebackup log format
     log_file = tmp_path / "dalton-pg-backup.log"
     line = "2026-11-27 03:05:12 ok  4.2G /Volumes/EveSSD/Dalton/backups/pg/dalton-pg-20261127-030000.dump set=20261127-030000"
     log_file.write_text(line + "\n", encoding="utf-8")
@@ -1358,9 +1358,7 @@ def test_thin_forwarders_launchd_templates_deploy_main_compat_and_standalone_wra
             "bash",
             "-c",
             f'DALTON_DEPLOY_LIB_ONLY=1; source "{PROD_DIR}/deploy_main.sh"; '
-            f'recent_ok_backup "{log_file}" 60 {now_epoch}; '
-            f'_is_terminal_pg_backup_line "[backup] exporting snapshot" && exit 9; '
-            f'_is_terminal_pg_backup_line "{line}"',
+            f'recent_ok_backup "{log_file}" 60 {now_epoch}',
         ],
         capture_output=True,
         text=True,
@@ -1397,6 +1395,27 @@ def test_thin_forwarders_launchd_templates_deploy_main_compat_and_standalone_wra
         ("corp-main", ("main",)),
         ("chat-uploads", ("chat_upload",)),
     }
+    # Batch 3 Step 3: Standalone Core allows external S3 main + built-in http://minio:9000 aux,
+    # while still rejecting external auxiliary buckets at entry.
+    hybrid_specs = standalone_cb.resolve_standalone_bucket_specs(
+        env={
+            "DALTON_PROFILE": "core",
+            "STORAGE_PROVIDER": "s3",
+            "STORAGE_ENDPOINT_URL": "https://s3.external.example",
+            "STORAGE_BUCKET_NAME": "corp-main",
+            "STORAGE_ACCESS_KEY_ID": "ak1",
+            "STORAGE_SECRET_ACCESS_KEY": "sk1",
+            "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+            "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
+            "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID": "ak2",
+            "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY": "sk2",
+        },
+        client_factory=_fake_factory,
+    )
+    assert {(s.bucket, s.roles, s.endpoint) for s in hybrid_specs} == {
+        ("corp-main", ("main",), "https://s3.external.example"),
+        ("chat-uploads", ("chat_upload",), "http://minio:9000"),
+    }
     with pytest.raises(
         consistent_backup.UnsupportedStorageTopologyError,
         match="当前备份不支持该存储布局",
@@ -1405,11 +1424,11 @@ def test_thin_forwarders_launchd_templates_deploy_main_compat_and_standalone_wra
             env={
                 "DALTON_PROFILE": "core",
                 "STORAGE_PROVIDER": "s3",
-                "STORAGE_ENDPOINT_URL": "https://s3.external.example",
+                "STORAGE_ENDPOINT_URL": "http://minio:9000",
                 "STORAGE_BUCKET_NAME": "corp-main",
                 "STORAGE_ACCESS_KEY_ID": "ak1",
                 "STORAGE_SECRET_ACCESS_KEY": "sk1",
-                "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "http://minio:9000",
+                "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "https://s3.external.example",
                 "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "chat-uploads",
                 "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID": "ak2",
                 "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY": "sk2",
@@ -2629,16 +2648,16 @@ echo '{{"dump_path":"{tmp_path}/d.dump","backup_set_id":"set-1"}}'
     assert not tag_hint.exists()
     assert recorded_tags.read_text(encoding="utf-8").splitlines() == ["weekly", "daily", "deploy"]
 
-    # 3. deploy_main.sh: timeout while backup job is STILL running defers (exit 75, NOT "backup failed")
-    # and does NOT duplicate-kickstart an already running backup!
+    # 3. deploy_main.sh no longer waits on a running com.dalton.pg-backup or calls it;
+    # even if launchctl reports com.dalton.pg-backup running, deploy proceeds directly with incremental physical backup.
     deploy_sh_text = (PROD_DIR / "deploy_main.sh").read_text(encoding="utf-8")
-    assert "_default_backup_wait_s=25200" in deploy_sh_text
-    assert "_pg_backup_job_running" in deploy_sh_text
+    assert "_pg_backup_job_running" not in deploy_sh_text
+    assert "resuming_active_wait" not in deploy_sh_text
+    assert "backup_wait_state_file" not in deploy_sh_text
 
     from tests.unit.dalton.test_deploy_main_reuse_backup import _run_deploy, _setup_deploy_env
 
     ctx = _setup_deploy_env(tmp_path / "dep")
-    # Fake launchctl reports com.dalton.pg-backup is already running and never finishes within 1s
     (ctx["fake_bin"] / "launchctl").write_text(
         f"""#!/bin/bash
 echo "$*" >> "{ctx['launchctl_trace']}"
@@ -2652,15 +2671,10 @@ exit 0
         encoding="utf-8",
     )
     (ctx["fake_bin"] / "launchctl").chmod(0o755)
-    res_running = _run_deploy(
-        ctx,
-        tmp_path / "dep",
-        extra_setup='DALTON_DEPLOY_BACKUP_WAIT_S=1; DALTON_DEPLOY_BACKUP_POLL_S=1',
-    )
-    assert res_running.returncode == 75, res_running.stdout + res_running.stderr
-    assert "still running" in res_running.stdout
-    assert "backup failed" not in res_running.stdout
-    assert "kickstart" not in Path(ctx["launchctl_trace"]).read_text(encoding="utf-8")
+    res_running = _run_deploy(ctx, tmp_path / "dep")
+    assert res_running.returncode == 0, res_running.stdout + res_running.stderr
+    assert Path(ctx["incr_trace"]).read_text(encoding="utf-8").splitlines() == ["--incremental --tag deploy"]
+    assert not Path(ctx["launchctl_trace"]).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -3538,11 +3552,12 @@ def test_deploy_main_wait_covers_all_phases_and_resumes_tracked_backup_on_retry(
 
     # 1. Default wait duration covers lock (7200) + mirror (14400) + publish margin (3600) = 25200s
     deploy_src = (PROD_DIR / "deploy_main.sh").read_text(encoding="utf-8")
-    assert "_default_backup_wait_s=25200" in deploy_src
-    assert "_lock_wait_t + _mirror_wait_t + 3600" in deploy_src
+    assert "resuming_active_wait" not in deploy_src
+    assert "backup_wait_state_file" not in deploy_src
+    assert 'launchctl kickstart "gui/$(id -u)/com.dalton.pg-backup"' not in deploy_src
 
     # 2. Migrating deploy (pending dalton migration d041):
-    #    Attempt 1 kicks off backup, waits 1s, sees job still running -> exits 75 & saves WAIT_BACKUP_ID.
+    #    Takes incremental physical backup directly without waiting on or kickstarting com.dalton.pg-backup.
     ctx = _setup_deploy_env(tmp_path / "dep-resume")
     seed = Path(ctx["seed"])
     (seed / "src/dalton/migrations/versions/d041_next.py").write_text(
@@ -3552,116 +3567,11 @@ def test_deploy_main_wait_covers_all_phases_and_resumes_tracked_backup_on_retry(
     subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "add d041"], check=True)
     subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "dalton/main"], check=True)
 
-    state_file = tmp_path / "deploy-wait.state"
-    next_id_file = tmp_path / "next-set-id"
-    running_flag = tmp_path / "backup.running"
-    running_flag.write_text("1", encoding="utf-8")
-
-    (Path(ctx["fake_bin"]) / "launchctl").write_text(
-        f"""#!/bin/bash
-echo "$*" >> "{ctx['launchctl_trace']}"
-if [ "$1" = "print" ]; then
-  if [ -f "{running_flag}" ]; then
-    echo "    state = running"
-    echo "    pid = 51515"
-    exit 0
-  fi
-  exit 1
-fi
-exit 0
-""",
-        encoding="utf-8",
-    )
-    (Path(ctx["fake_bin"]) / "launchctl").chmod(0o755)
-
-    extra = (
-        f'DALTON_DEPLOY_BACKUP_WAIT_S=1; DALTON_DEPLOY_BACKUP_POLL_S=1; '
-        f'DALTON_DEPLOY_BACKUP_WAIT_STATE_FILE="{state_file}"; '
-        f'DALTON_PG_BACKUP_NEXT_ID_FILE="{next_id_file}"'
-    )
-    # First attempt: backup is kicked off once, still running after 1s -> exit 75
-    # (simulate launchctl print returning not-running before kickstart, then running after kickstart)
-    running_flag.unlink()
-    (Path(ctx["fake_bin"]) / "launchctl").write_text(
-        f"""#!/bin/bash
-echo "$*" >> "{ctx['launchctl_trace']}"
-if [ "$1" = "kickstart" ]; then
-  touch "{running_flag}"
-  exit 0
-fi
-if [ "$1" = "print" ]; then
-  if [ -f "{running_flag}" ]; then
-    echo "    state = running"
-    echo "    pid = 51515"
-    exit 0
-  fi
-  exit 1
-fi
-exit 0
-""",
-        encoding="utf-8",
-    )
-    (Path(ctx["fake_bin"]) / "launchctl").chmod(0o755)
-
-    res1 = _run_deploy(ctx, tmp_path / "dep-resume", extra_setup=extra)
-    assert res1.returncode == 75, res1.stdout + res1.stderr
-    assert state_file.is_file(), "Wait state file must persist on exit 75"
-    assert next_id_file.is_file()
-    tracked_id = next_id_file.read_text(encoding="utf-8").strip()
-    assert f"WAIT_BACKUP_ID={tracked_id}" in state_file.read_text(encoding="utf-8")
-    kickstarts_after_1 = [
-        ln for ln in Path(ctx["launchctl_trace"]).read_text(encoding="utf-8").splitlines()
-        if "kickstart" in ln
-    ]
-    assert len(kickstarts_after_1) == 1
-
-    # Now the tracked backup completes and writes a complete verified backup set + terminal ok line
-    running_flag.unlink()
-    bak_root = tmp_path / "dep-resume-backups"
-    (bak_root / "pg").mkdir(parents=True)
-    (bak_root / "sets").mkdir(parents=True)
-    real_dump = bak_root / "pg" / f"dalton-pg-{tracked_id}.dump"
-    dump_bytes = b"PGDMP-verified"
-    real_dump.write_bytes(dump_bytes)
-    manifest_file = bak_root / "sets" / f"minio-manifest-{tracked_id}.json"
-    manifest_bytes = (
-        json.dumps({"version": 2, "backup_set_id": tracked_id, "objects": []}, sort_keys=True) + "\n"
-    ).encode("utf-8")
-    manifest_file.write_bytes(manifest_bytes)
-    (bak_root / "sets" / f"backup-set-{tracked_id}.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "backup_set_id": tracked_id,
-                "dump_path": str(real_dump),
-                "dump_size_bytes": len(dump_bytes),
-                "dump_sha256": _sha(dump_bytes),
-                "manifest_path": str(manifest_file),
-                "manifest_sha256": _sha(manifest_bytes),
-                "object_count": 0,
-                "reconcile_ok": True,
-            }
-        ),
-        encoding="utf-8",
-    )
-    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with Path(ctx["backup_log"]).open("a", encoding="utf-8") as lf:
-        lf.write(f"{now_str} ok  16G {real_dump} set={tracked_id}\n")
-
-    # Retry migrating deploy: MUST resume the completed tracked backup without starting a new one!
-    res2 = _run_deploy(
-        ctx,
-        tmp_path / "dep-resume",
-        extra_setup=extra,
-    )
-    assert "resuming completed deploy backup" in res2.stdout, res2.stdout + res2.stderr
-    assert tracked_id in res2.stdout
-    kickstarts_after_2 = [
-        ln for ln in Path(ctx["launchctl_trace"]).read_text(encoding="utf-8").splitlines()
-        if "kickstart" in ln
-    ]
-    assert len(kickstarts_after_2) == 1, f"Retry must NOT trigger a second backup: {kickstarts_after_2}"
-    assert not state_file.exists(), "State file should be cleared once completed backup is resumed"
+    res1 = _run_deploy(ctx, tmp_path / "dep-resume")
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    assert Path(ctx["incr_trace"]).read_text(encoding="utf-8").splitlines() == ["--incremental --tag deploy"]
+    assert not Path(ctx["launchctl_trace"]).exists()
+    assert "backup_kind=incremental" in res1.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -4694,10 +4604,12 @@ def test_r4_deploy_main_wait_rejects_mismatched_tail_ok_line_and_missing_backup_
     and rejects a matched set=id whose dump artifact is missing/unavailable on disk."""
     from tests.unit.dalton.test_deploy_main_reuse_backup import _run_deploy, _setup_deploy_env
 
-    # Case 1: Waited-on backup leaves NO matching terminal record, while another backup wrote
-    #         `ok ... set=other-unrelated-id` as the last line of the log -> MUST ABORT!
-    ctx1 = _setup_deploy_env(tmp_path / "dep-other-tail")
+    # Case 1: Incremental backup script exits 0 without a valid `ok` summary line -> MUST ABORT non-zero
+    # without touching production or calling com.dalton.pg-backup.
+    ctx1 = _setup_deploy_env(tmp_path / "dep-no-ok-line")
     seed1 = Path(ctx1["seed"])
+    repo1 = Path(ctx1["repo"])
+    v1_1 = str(ctx1["v1"])
     (seed1 / "src/dalton/migrations/versions/d041_next.py").write_text(
         "revision = 'd041'\ndown_revision = 'd040'\n", encoding="utf-8"
     )
@@ -4705,39 +4617,25 @@ def test_r4_deploy_main_wait_rejects_mismatched_tail_ok_line_and_missing_backup_
     subprocess.run(["git", "-C", str(seed1), "commit", "-q", "-m", "add d041"], check=True)
     subprocess.run(["git", "-C", str(seed1), "push", "-q", "origin", "dalton/main"], check=True)
 
-    other_dump = tmp_path / "other.dump"
-    other_dump.write_bytes(b"PGDMP-other")
-    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    (Path(ctx1["fake_bin"]) / "launchctl").write_text(
-        f"""#!/bin/bash
-if [ "$1" = "kickstart" ]; then
-  echo "{now_str} ok  16G {other_dump} set=other-unrelated-id" >> "{ctx1['backup_log']}"
-  exit 0
-fi
-if [ "$1" = "print" ]; then
-  exit 1
-fi
-exit 0
-""",
-        encoding="utf-8",
-    )
-    (Path(ctx1["fake_bin"]) / "launchctl").chmod(0o755)
+    bad_out_script = tmp_path / "bad_out_incr.sh"
+    bad_out_script.write_text("#!/bin/bash\necho 'no summary emitted'\nexit 0\n", encoding="utf-8")
+    bad_out_script.chmod(0o755)
 
     res1 = _run_deploy(
         ctx1,
-        tmp_path / "dep-other-tail",
-        extra_setup=(
-            f'DALTON_DEPLOY_BACKUP_WAIT_S=1; DALTON_DEPLOY_BACKUP_POLL_S=1; '
-            f'DALTON_DEPLOY_BACKUP_WAIT_STATE_FILE="{tmp_path}/w1.state"; '
-            f'DALTON_PG_BACKUP_NEXT_ID_FILE="{tmp_path}/n1.id"'
-        ),
+        tmp_path / "dep-no-ok-line",
+        extra_env={"DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(bad_out_script)},
     )
     assert res1.returncode == 1, res1.stdout + res1.stderr
-    assert "no matching terminal record found" in res1.stdout
+    assert "incremental physical backup failed" in res1.stderr
+    assert not Path(ctx1["launchctl_trace"]).exists()
+    assert subprocess.check_output(["git", "-C", str(repo1), "rev-parse", "HEAD"], text=True).strip() == v1_1
 
-    # Case 2: Matching set=<id> ok line appears, but the referenced dump file is missing on disk -> MUST ABORT!
+    # Case 2: Incremental backup prints `ok` summary, but backup directory / manifest is missing on disk -> MUST ABORT!
     ctx2 = _setup_deploy_env(tmp_path / "dep-missing-art")
     seed2 = Path(ctx2["seed"])
+    repo2 = Path(ctx2["repo"])
+    v1_2 = str(ctx2["v1"])
     (seed2 / "src/dalton/migrations/versions/d041_next.py").write_text(
         "revision = 'd041'\ndown_revision = 'd040'\n", encoding="utf-8"
     )
@@ -4745,35 +4643,24 @@ exit 0
     subprocess.run(["git", "-C", str(seed2), "commit", "-q", "-m", "add d041"], check=True)
     subprocess.run(["git", "-C", str(seed2), "push", "-q", "origin", "dalton/main"], check=True)
 
-    next_id_2 = tmp_path / "n2.id"
-    missing_dump = tmp_path / "gone-backup.dump"
-    (Path(ctx2["fake_bin"]) / "launchctl").write_text(
-        f"""#!/bin/bash
-if [ "$1" = "kickstart" ]; then
-  wid="$(tr -d '[:space:]' < "{next_id_2}")"
-  echo "{now_str} ok  16G {missing_dump} set=${{wid}}" >> "{ctx2['backup_log']}"
-  exit 0
-fi
-if [ "$1" = "print" ]; then
-  exit 1
-fi
-exit 0
-""",
+    missing_dir = tmp_path / "gone-physical-backup"
+    missing_art_script = tmp_path / "missing_art_incr.sh"
+    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    missing_art_script.write_text(
+        f'#!/bin/bash\necho "{now_str} ok  32.0M {missing_dir} id=incr-gone kind=incremental tag=deploy verified=true"\n',
         encoding="utf-8",
     )
-    (Path(ctx2["fake_bin"]) / "launchctl").chmod(0o755)
+    missing_art_script.chmod(0o755)
 
     res2 = _run_deploy(
         ctx2,
         tmp_path / "dep-missing-art",
-        extra_setup=(
-            f'DALTON_DEPLOY_BACKUP_WAIT_S=1; DALTON_DEPLOY_BACKUP_POLL_S=1; '
-            f'DALTON_DEPLOY_BACKUP_WAIT_STATE_FILE="{tmp_path}/w2.state"; '
-            f'DALTON_PG_BACKUP_NEXT_ID_FILE="{next_id_2}"'
-        ),
+        extra_env={"DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(missing_art_script)},
     )
     assert res2.returncode == 1, res2.stdout + res2.stderr
-    assert "backup artifact unavailable" in res2.stdout
+    assert "incremental physical backup verification failed" in res2.stderr
+    assert not Path(ctx2["launchctl_trace"]).exists()
+    assert subprocess.check_output(["git", "-C", str(repo2), "rev-parse", "HEAD"], text=True).strip() == v1_2
 
 
 # ---------------------------------------------------------------------------
@@ -5483,125 +5370,78 @@ def test_r5_deploy_main_wait_requires_exact_set_id_and_verifies_complete_backup_
        a dump-only backup (missing sets/metadata or any referenced archive) MUST FAIL."""
     from tests.unit.dalton.test_deploy_main_reuse_backup import _run, _run_deploy, _setup_deploy_env
 
-    # 1. _find_completed_backup_for_wait with non-empty wait_id rejects legacy line without set=
-    log_file = tmp_path / "pg-backup.log"
-    before_line = "2026-11-27 01:00:00 ok  16G /backups/pg/old.dump set=old-set"
-    legacy_line = "2026-11-27 02:00:00 ok  16G /backups/pg/legacy.dump"
-    other_set_line = "2026-11-27 02:01:00 ok  16G /backups/pg/other.dump set=other-set"
-    target_line = "2026-11-27 02:02:00 ok  16G /backups/pg/target.dump set=target-set-1"
-
-    log_file.write_text(f"{before_line}\n{legacy_line}\n{other_set_line}\n", encoding="utf-8")
-    r_no_match = _run(
-        f'_find_completed_backup_for_wait "{log_file}" "target-set-1" "{before_line}"'
+    # 1. _verify_incremental_backup_artifact validates verified=true, kind=incremental|full,
+    #    backup_manifest existence, metadata JSON, manifest_sha256 digest, and full parent chain.
+    phys_root = tmp_path / "phys-base"
+    full_id = "full-20261201-120000Z-weekly"
+    full_dir = phys_root / full_id
+    bid = "incr-20261202-120000Z-deploy"
+    bdir = phys_root / bid
+    meta_dir = phys_root / "meta"
+    full_dir.mkdir(parents=True)
+    bdir.mkdir(parents=True)
+    meta_dir.mkdir(parents=True)
+    full_man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"full-20261201-120000Z-weekly"}\n'
+    (full_dir / "backup_manifest").write_bytes(full_man_bytes)
+    (meta_dir / f"{full_id}.json").write_text(
+        json.dumps(
+            {
+                "backup_id": full_id,
+                "kind": "full",
+                "tag": "weekly",
+                "chain_full_id": full_id,
+                "parent_id": None,
+                "verified": True,
+                "manifest_sha256": _sha(full_man_bytes),
+            }
+        ),
+        encoding="utf-8",
     )
-    assert r_no_match.returncode != 0
-    assert r_no_match.stdout.strip() == ""
-
-    with log_file.open("a", encoding="utf-8") as fh:
-        fh.write(f"{target_line}\n")
-    r_match = _run(
-        f'_find_completed_backup_for_wait "{log_file}" "target-set-1" "{before_line}"'
+    man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"incr-20261202-120000Z-deploy"}\n'
+    (bdir / "backup_manifest").write_bytes(man_bytes)
+    meta_file = meta_dir / f"{bid}.json"
+    meta_file.write_text(
+        json.dumps(
+            {
+                "backup_id": bid,
+                "kind": "incremental",
+                "tag": "deploy",
+                "chain_full_id": full_id,
+                "parent_id": full_id,
+                "verified": True,
+                "manifest_sha256": _sha(man_bytes),
+            }
+        ),
+        encoding="utf-8",
     )
-    assert r_match.returncode == 0
-    assert r_match.stdout.strip() == target_line
+    ok_phys_line = f"2026-12-02 12:00:00 ok  32.0M {bdir} id={bid} kind=incremental tag=deploy verified=true"
 
-    # 2. Build a complete backup set (dump + manifest + mirror object + ASR archive) via publish_local_backup_set
-    backups_root = tmp_path / "full-backups"
-    obj_bytes = b"mirrored-object-bytes"
-    obj_sha = _sha(obj_bytes)
-    pool_obj = backups_root / "minio-mirror" / "objects" / obj_sha[:2] / obj_sha
-    pool_obj.parent.mkdir(parents=True, exist_ok=True)
-    pool_obj.write_bytes(obj_bytes)
+    r_ok = _run(f'REPO_ROOT="{REPO_ROOT}"; _verify_incremental_backup_artifact "{ok_phys_line}"')
+    assert r_ok.returncode == 0, r_ok.stderr
 
-    staged_dump = tmp_path / "staged.dump"
-    staged_dump.write_bytes(b"PGDMP-complete-backup-set")
-    staged_asr = tmp_path / "staged-asr.tar.gz"
-    asr_bytes = b"fake-asr-tar-gz-bytes"
-    staged_asr.write_bytes(asr_bytes)
+    # Rejects dump line / missing kind
+    dump_line = f"2026-12-02 12:00:00 ok  16G {tmp_path}/x.dump set=20261202-01"
+    r_dump = _run(f'REPO_ROOT="{REPO_ROOT}"; _verify_incremental_backup_artifact "{dump_line}"')
+    assert r_dump.returncode != 0
 
-    rec = consistent_backup.ArchivedObjectRecord(
-        bucket="dalton-main",
-        key=f"blobs/u1/{obj_sha}",
-        version_id="v1",
-        size=len(obj_bytes),
-        archived_sha256=obj_sha,
-    )
-    asr_summary = consistent_backup.AsrArchiveSummary(
-        archive_path=staged_asr,
-        size_bytes=len(asr_bytes),
-        sha256=_sha(asr_bytes),
-        included_job_ids=("job-1",),
-        included_usage_ledger=True,
-    )
-    pub = local_backup_set.publish_local_backup_set(
-        backups_root=backups_root,
-        backup_set_id="20261127-full-1",
-        tag="deploy",
-        snapshot_id="00000099-00000001-1",
-        staged_dump_path=staged_dump,
-        manifest_objects=[rec],
-        asr_summary=asr_summary,
-        reconcile_ok=True,
-    )
-    ok_log_line = f"2026-11-27 02:10:00 ok  16G {pub.dump_path} set={pub.backup_set_id}"
+    # Corrupt backup_manifest -> SHA-256 mismatch fails
+    (bdir / "backup_manifest").write_bytes(b"X" * len(man_bytes))
+    r_bad_man = _run(f'REPO_ROOT="{REPO_ROOT}"; _verify_incremental_backup_artifact "{ok_phys_line}"')
+    assert r_bad_man.returncode != 0
+    assert "manifest SHA-256 mismatch" in r_bad_man.stderr
+    (bdir / "backup_manifest").write_bytes(man_bytes)
 
-    # Complete intact set passes
-    r_full = _run(
-        f'REPO_ROOT="{REPO_ROOT}"; _verify_completed_backup_artifact "{ok_log_line}"'
-    )
-    assert r_full.returncode == 0, r_full.stderr
+    # Missing metadata file when meta/ exists -> fails
+    meta_file.unlink()
+    r_no_meta = _run(f'REPO_ROOT="{REPO_ROOT}"; _verify_incremental_backup_artifact "{ok_phys_line}"')
+    assert r_no_meta.returncode != 0
+    assert "metadata missing" in r_no_meta.stderr
 
-    # Corrupt ASR archive (same length -> exercises SHA-256 check) -> FAIL
-    assert pub.asr_archive_path is not None
-    orig_asr_bytes = pub.asr_archive_path.read_bytes()
-    pub.asr_archive_path.write_bytes(b"X" * len(orig_asr_bytes))
-    r_bad_asr = _run(
-        f'REPO_ROOT="{REPO_ROOT}"; _verify_completed_backup_artifact "{ok_log_line}"'
-    )
-    assert r_bad_asr.returncode != 0
-    assert "ASR archive SHA-256 mismatch" in r_bad_asr.stderr
-    pub.asr_archive_path.write_bytes(orig_asr_bytes)
-
-    # Corrupt mirror pool object (same length -> exercises SHA-256 check) -> FAIL
-    pool_obj.write_bytes(b"Y" * len(obj_bytes))
-    r_bad_pool = _run(
-        f'REPO_ROOT="{REPO_ROOT}"; _verify_completed_backup_artifact "{ok_log_line}"'
-    )
-    assert r_bad_pool.returncode != 0
-    assert "mirror object SHA-256 mismatch" in r_bad_pool.stderr
-    pool_obj.write_bytes(obj_bytes)
-
-    # Missing object manifest -> FAIL
-    orig_manifest_bytes = pub.manifest_path.read_bytes()
-    pub.manifest_path.unlink()
-    r_no_man = _run(
-        f'REPO_ROOT="{REPO_ROOT}"; _verify_completed_backup_artifact "{ok_log_line}"'
-    )
-    assert r_no_man.returncode != 0
-    assert "object manifest missing" in r_no_man.stderr
-    pub.manifest_path.write_bytes(orig_manifest_bytes)
-
-    # Corrupt dump file hash (same length -> exercises SHA-256 check) -> FAIL
-    orig_dump_bytes = pub.dump_path.read_bytes()
-    pub.dump_path.write_bytes(b"Z" * len(orig_dump_bytes))
-    r_bad_dump = _run(
-        f'REPO_ROOT="{REPO_ROOT}"; _verify_completed_backup_artifact "{ok_log_line}"'
-    )
-    assert r_bad_dump.returncode != 0
-    assert "dump SHA-256 mismatch" in r_bad_dump.stderr
-    pub.dump_path.write_bytes(orig_dump_bytes)
-
-    # Only dump file remains (sets/ directory deleted!) -> MUST FAIL
-    shutil.rmtree(backups_root / "sets")
-    r_dump_only = _run(
-        f'REPO_ROOT="{REPO_ROOT}"; _verify_completed_backup_artifact "{ok_log_line}"'
-    )
-    assert r_dump_only.returncode != 0
-    assert "backup-set metadata missing" in r_dump_only.stderr
-
-    # 3. End-to-end deploy_main.sh: backup writes only a .dump file with set=<id> (no sets/ metadata) -> ABORTS!
-    ctx = _setup_deploy_env(tmp_path / "dep-dump-only")
+    # 2. End-to-end deploy_main.sh: incremental backup without metadata in meta/ aborts non-zero
+    ctx = _setup_deploy_env(tmp_path / "dep-incomplete-phys")
     seed = Path(ctx["seed"])
+    repo = Path(ctx["repo"])
+    v1 = str(ctx["v1"])
     (seed / "src/dalton/migrations/versions/d041_next.py").write_text(
         "revision = 'd041'\ndown_revision = 'd040'\n", encoding="utf-8"
     )
@@ -5609,39 +5449,21 @@ def test_r5_deploy_main_wait_requires_exact_set_id_and_verifies_complete_backup_
     subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "add d041"], check=True)
     subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "dalton/main"], check=True)
 
-    next_id = tmp_path / "dump_only.next-id"
-    dump_only_root = tmp_path / "dump-only-backups"
-    (dump_only_root / "pg").mkdir(parents=True)
-    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    (Path(ctx["fake_bin"]) / "launchctl").write_text(
-        f"""#!/bin/bash
-if [ "$1" = "kickstart" ]; then
-  wid="$(tr -d '[:space:]' < "{next_id}")"
-  dump_f="{dump_only_root}/pg/dalton-pg-${{wid}}.dump"
-  printf 'PGDMP-only-dump' > "$dump_f"
-  echo "{now_str} ok  16G ${{dump_f}} set=${{wid}}" >> "{ctx['backup_log']}"
-  exit 0
-fi
-if [ "$1" = "print" ]; then
-  exit 1
-fi
-exit 0
-""",
+    incomplete_script = tmp_path / "incomplete_phys.sh"
+    incomplete_script.write_text(
+        f'#!/bin/bash\necho "{ok_phys_line}"\n',
         encoding="utf-8",
     )
-    (Path(ctx["fake_bin"]) / "launchctl").chmod(0o755)
-
+    incomplete_script.chmod(0o755)
     res_dep = _run_deploy(
         ctx,
-        tmp_path / "dep-dump-only",
-        extra_setup=(
-            f'DALTON_DEPLOY_BACKUP_WAIT_S=1; DALTON_DEPLOY_BACKUP_POLL_S=1; '
-            f'DALTON_DEPLOY_BACKUP_WAIT_STATE_FILE="{tmp_path}/w_dump_only.state"; '
-            f'DALTON_PG_BACKUP_NEXT_ID_FILE="{next_id}"'
-        ),
+        tmp_path / "dep-incomplete-phys",
+        extra_env={"DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(incomplete_script)},
     )
     assert res_dep.returncode == 1, res_dep.stdout + res_dep.stderr
-    assert "backup artifact unavailable" in res_dep.stdout
+    assert "incremental physical backup verification failed" in res_dep.stderr
+    assert not Path(ctx["launchctl_trace"]).exists()
+    assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == v1
 
 
 def test_r7_transcription_resubmit_rotates_only_on_restored_no_resume_failed_or_cancelled(
@@ -5854,133 +5676,147 @@ def test_r7_backup_sh_unmounted_emits_set_id_and_deploy_main_aborts_immediately(
     missing_mount = tmp_path / "unmounted-external-drive"
     backup_sh = REPO_ROOT / "scripts/dalton/ops/prod/backup.sh"
 
-    # Fake launchctl executes the REAL backup.sh against a non-existent external mount root.
-    (Path(ctx["fake_bin"]) / "launchctl").write_text(
-        f"""#!/bin/bash
-if [ "$1" = "kickstart" ]; then
-  DALTON_REPO_ROOT="{REPO_ROOT}" \\
-  DALTON_REPO_PYTHON="{sys.executable}" \\
-  DALTON_BACKUP_LOAD_ENV=0 \\
-  DALTON_EXTERNAL_MOUNT_ROOT="{missing_mount}" \\
-  DALTON_BACKUP_ROOT="{missing_mount}/Dalton/backups" \\
-  DALTON_PG_BACKUP_NEXT_ID_FILE="{next_id_file}" \\
-  DALTON_PG_BACKUP_ACTIVE_ID_FILE="{active_id_file}" \\
-  bash "{backup_sh}" >> "{ctx['backup_log']}" 2>&1 || true
-  exit 0
-fi
-if [ "$1" = "print" ]; then
-  exit 1
-fi
-exit 0
-""",
-        encoding="utf-8",
+    # 1. backup.sh emits `fail set=<ID> mount_check:` when external drive is unmounted.
+    next_id_file.write_text("20261202-unmounted-1\n", encoding="utf-8")
+    r_bak = subprocess.run(
+        ["bash", str(backup_sh)],
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp_path),
+            "DALTON_REPO_ROOT": str(REPO_ROOT),
+            "DALTON_REPO_PYTHON": sys.executable,
+            "DALTON_BACKUP_LOAD_ENV": "0",
+            "DALTON_EXTERNAL_MOUNT_ROOT": str(missing_mount),
+            "DALTON_BACKUP_ROOT": f"{missing_mount}/Dalton/backups",
+            "DALTON_PG_BACKUP_NEXT_ID_FILE": str(next_id_file),
+            "DALTON_PG_BACKUP_ACTIVE_ID_FILE": str(active_id_file),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    (Path(ctx["fake_bin"]) / "launchctl").chmod(0o755)
+    assert r_bak.returncode == 1
+    assert " fail set=20261202-unmounted-1 mount_check:" in r_bak.stdout
+    assert not active_id_file.exists()
 
+    # 2. deploy_main.sh running real pg_incremental_backup.sh against an unmounted external drive
+    #    aborts immediately with mount_check reason (production untouched, no com.dalton.pg-backup call).
+    pg_incr_sh = REPO_ROOT / "scripts/dalton/ops/prod/pg_incremental_backup.sh"
+    repo = Path(ctx["repo"])
+    v1 = str(ctx["v1"])
     t0 = time.monotonic()
     res = _run_deploy(
         ctx,
         tmp_path / "dep-unmounted",
-        extra_setup=(
-            f'DALTON_DEPLOY_BACKUP_WAIT_S=25200; DALTON_DEPLOY_BACKUP_POLL_S=1; '
-            f'DALTON_DEPLOY_BACKUP_WAIT_STATE_FILE="{tmp_path}/w_unmounted.state"; '
-            f'DALTON_PG_BACKUP_NEXT_ID_FILE="{next_id_file}"'
-        ),
+        extra_env={
+            "DALTON_PG_INCREMENTAL_BACKUP_SCRIPT": str(pg_incr_sh),
+            "DALTON_REPO_PYTHON": sys.executable,
+            "DALTON_BACKUP_LOAD_ENV": "0",
+            "DALTON_EXTERNAL_MOUNT_ROOT": str(missing_mount),
+            "DALTON_BACKUP_ROOT": f"{missing_mount}/Dalton/backups",
+            "DALTON_PG_BASE_BACKUP_DIR": f"{missing_mount}/Dalton/backups/pg-base",
+            "DALTON_PG_BASE_RESTORE_DIR": f"{missing_mount}/Dalton/backups/pg-restore",
+            "DALTON_PG_BASEBACKUP_DETAIL_LOG": str(tmp_path / "unmounted-detail.log"),
+        },
     )
     elapsed = time.monotonic() - t0
 
     assert res.returncode == 1, res.stdout + res.stderr
     assert elapsed < 30.0, f"deploy_main waited too long on unmounted backup: {elapsed:.2f}s"
-    assert "mount_check:" in res.stdout
-    assert "set=" in res.stdout
-    assert "backup failed, abort" in res.stdout
-    log_text = Path(ctx["backup_log"]).read_text(encoding="utf-8")
-    assert " fail set=" in log_text and "mount_check:" in log_text
-    assert not active_id_file.exists()
+    assert "mount_check:" in res.stderr or "path_check:" in res.stderr
+    assert "aborting deploy (production untouched)" in res.stderr
+    assert not Path(ctx["launchctl_trace"]).exists()
+    assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == v1
 
 
 def test_r7_deploy_main_reuse_backup_verifies_artifact_and_re_backs_up_on_corruption(
     tmp_path: Path,
 ) -> None:
-    """R7 #3: `--reuse-backup-minutes` verifies the candidate backup set with
-    `_verify_completed_backup_artifact`; intact sets are reused without kickstart, while
-    missing/corrupted dump/manifest/archive logs the reason and triggers a fresh backup."""
+    """R7 #3 (updated for physical-backup-only reuse): `--reuse-backup-minutes` verifies the candidate
+    physical backup with `_verify_incremental_backup_artifact`; intact physical backups are reused without
+    taking a fresh backup, while missing/corrupted manifest/metadata logs the reason and takes a fresh
+    incremental physical backup (never falling back to com.dalton.pg-backup)."""
     from tests.unit.dalton.test_deploy_main_reuse_backup import _run_deploy, _setup_deploy_env
 
-    # Build a complete verified backup set on disk.
-    backups_root = tmp_path / "reuse-backups"
-    obj_bytes = b"reuse-mirrored-object"
-    obj_sha = _sha(obj_bytes)
-    pool_obj = backups_root / "minio-mirror" / "objects" / obj_sha[:2] / obj_sha
-    pool_obj.parent.mkdir(parents=True, exist_ok=True)
-    pool_obj.write_bytes(obj_bytes)
-
-    staged_dump = tmp_path / "reuse-staged.dump"
-    staged_dump.write_bytes(b"PGDMP-reuse-intact")
-    staged_asr = tmp_path / "reuse-staged-asr.tar.gz"
-    asr_bytes = b"reuse-asr-archive-bytes"
-    staged_asr.write_bytes(asr_bytes)
-
-    pub = local_backup_set.publish_local_backup_set(
-        backups_root=backups_root,
-        backup_set_id="20261127-reuse-1",
-        tag="daily",
-        snapshot_id="00000101-00000001-1",
-        staged_dump_path=staged_dump,
-        manifest_objects=[
-            consistent_backup.ArchivedObjectRecord(
-                bucket="dalton-main",
-                key=f"blobs/u1/{obj_sha}",
-                version_id="v1",
-                size=len(obj_bytes),
-                archived_sha256=obj_sha,
-            )
-        ],
-        asr_summary=consistent_backup.AsrArchiveSummary(
-            archive_path=staged_asr,
-            size_bytes=len(asr_bytes),
-            sha256=_sha(asr_bytes),
-            included_job_ids=("job-r7",),
-            included_usage_ledger=True,
+    # Build a complete verified physical backup chain (full -> incr) on disk.
+    phys_root = tmp_path / "reuse-phys"
+    full_id = "full-20261201-reuse-root"
+    full_dir = phys_root / full_id
+    bid = "incr-20261202-reuse-1"
+    bdir = phys_root / bid
+    meta_dir = phys_root / "meta"
+    full_dir.mkdir(parents=True)
+    bdir.mkdir(parents=True)
+    meta_dir.mkdir(parents=True)
+    full_man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"full-20261201-reuse-root"}\n'
+    (full_dir / "backup_manifest").write_bytes(full_man_bytes)
+    (meta_dir / f"{full_id}.json").write_text(
+        json.dumps(
+            {
+                "backup_id": full_id,
+                "kind": "full",
+                "tag": "weekly",
+                "chain_full_id": full_id,
+                "parent_id": None,
+                "verified": True,
+                "manifest_sha256": _sha(full_man_bytes),
+            }
         ),
-        reconcile_ok=True,
+        encoding="utf-8",
+    )
+    man_bytes = b'{"PostgreSQL-Backup-Manifest-Version":2,"backup_id":"incr-20261202-reuse-1"}\n'
+    (bdir / "backup_manifest").write_bytes(man_bytes)
+    meta_file = meta_dir / f"{bid}.json"
+    meta_file.write_text(
+        json.dumps(
+            {
+                "backup_id": bid,
+                "kind": "incremental",
+                "tag": "scheduled",
+                "chain_full_id": full_id,
+                "parent_id": full_id,
+                "verified": True,
+                "manifest_sha256": _sha(man_bytes),
+            }
+        ),
+        encoding="utf-8",
     )
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    ok_line = f"{now_str} ok  16G {pub.dump_path} set={pub.backup_set_id}\n"
+    ok_line = f"{now_str} ok  32.0M {bdir} id={bid} kind=incremental tag=scheduled verified=true\n"
 
-    # Case 1: Intact backup set -> reused directly without kickstart.
+    # Case 1: Intact verified physical backup -> reused directly without running incremental backup script.
     ctx_ok = _setup_deploy_env(tmp_path / "case-intact")
     seed_ok = Path(ctx_ok["seed"])
     (seed_ok / "app.py").write_text("v2-code-only\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(seed_ok), "commit", "-qam", "code only"], check=True)
     subprocess.run(["git", "-C", str(seed_ok), "push", "-q", "origin", "dalton/main"], check=True)
-    Path(ctx_ok["backup_log"]).write_text(ok_line, encoding="utf-8")
+    Path(ctx_ok["basebackup_log"]).write_text(ok_line, encoding="utf-8")
 
     res_ok = _run_deploy(ctx_ok, tmp_path / "case-intact", args="--reuse-backup-minutes 60")
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
     assert "backup: reusing (" in res_ok.stdout
-    trace_ok = Path(ctx_ok["launchctl_trace"]).read_text(encoding="utf-8") if Path(ctx_ok["launchctl_trace"]).exists() else ""
-    assert "kickstart" not in trace_ok
+    assert not Path(ctx_ok["incr_trace"]).exists()
+    assert not Path(ctx_ok["launchctl_trace"]).exists()
 
-    # Case 2: Corrupted/missing object manifest -> logs reason and takes a fresh backup.
-    assert pub.manifest_path.is_file()
-    pub.manifest_path.unlink()
+    # Case 2: Corrupted/missing metadata -> logs reason and takes a fresh incremental physical backup.
+    assert meta_file.is_file()
+    meta_file.unlink()
 
     ctx_bad = _setup_deploy_env(tmp_path / "case-corrupt")
     seed_bad = Path(ctx_bad["seed"])
     (seed_bad / "app.py").write_text("v2-code-only\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(seed_bad), "commit", "-qam", "code only"], check=True)
     subprocess.run(["git", "-C", str(seed_bad), "push", "-q", "origin", "dalton/main"], check=True)
-    Path(ctx_bad["backup_log"]).write_text(ok_line, encoding="utf-8")
+    Path(ctx_bad["basebackup_log"]).write_text(ok_line, encoding="utf-8")
 
     res_bad = _run_deploy(ctx_bad, tmp_path / "case-corrupt", args="--reuse-backup-minutes 60")
     assert res_bad.returncode == 0, res_bad.stdout + res_bad.stderr
     assert "artifact verification failed:" in res_bad.stdout
-    assert "object manifest missing" in res_bad.stdout
-    assert "taking a fresh one" in res_bad.stdout
+    assert "metadata missing" in res_bad.stdout
+    assert "taking a fresh incremental physical backup" in res_bad.stdout
     assert "backup: reusing (" not in res_bad.stdout
-    trace_bad = Path(ctx_bad["launchctl_trace"]).read_text(encoding="utf-8")
-    assert "kickstart" in trace_bad
+    assert Path(ctx_bad["incr_trace"]).read_text(encoding="utf-8").splitlines() == ["--incremental --tag deploy"]
+    assert not Path(ctx_bad["launchctl_trace"]).exists()
 
 
 def test_r7_weekly_minio_baseline_dedups_overlapping_bucket_specs(tmp_path: Path) -> None:

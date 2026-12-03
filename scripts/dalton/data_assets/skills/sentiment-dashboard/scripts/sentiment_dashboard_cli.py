@@ -6,9 +6,12 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import html
+import importlib
+import importlib.util
 import io
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -43,6 +46,33 @@ from jepq_signal import (
     save_jepq_light,
     validate_jepq,
 )
+def _load_shared_bbg_csv() -> Any:
+    cached = sys.modules.get("dalton_bbg_csv_shared")
+    if cached is not None:
+        return cached
+    candidates: list[Path] = []
+    env_code = str(os.environ.get("DALTON_RESEARCH_CODE") or "").strip()
+    if env_code:
+        candidates.append(Path(env_code).expanduser() / "bbg_csv.py")
+    for base in (Path(__file__).resolve().parent, Path(sys.executable).parent):
+        for anc in (base, *base.parents):
+            candidates.append(anc / "research_runtime" / "bbg_csv.py")
+            candidates.append(anc / "scripts" / "dalton" / "research_runtime" / "bbg_csv.py")
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("dalton_bbg_csv_shared", cand)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["dalton_bbg_csv_shared"] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    return importlib.import_module("scripts.dalton.research_runtime.bbg_csv")
+
+
+_bbg_csv = _load_shared_bbg_csv()
+BBG_STALE_DAYS: int = int(_bbg_csv.BBG_STALE_DAYS)
+BbgSeries = _bbg_csv.BbgSeries
+parse_bbg_csv = _bbg_csv.parse_bbg_csv
 from dashboard_copy import (
     UI_COPY,
     display_asset_name,
@@ -672,9 +702,6 @@ def table(headers: list[str], rows: list[list[str]], classes: str = "") -> str:
     return f'<div class="table-wrap {classes}"><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table></div>'
 
 
-BBG_STALE_DAYS = 4
-
-
 def stale_days(as_of: str) -> int | None:
     """外部投喂数据落后今天几个日历日；日期解析不出来返回 None。"""
     try:
@@ -686,41 +713,39 @@ def stale_days(as_of: str) -> int | None:
 def parse_bbg(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"ok": False, "error": "BBG CSV不存在"}
-    df = pd.read_csv(path)
+    parsed_series = parse_bbg_csv(path)
+    by_pair: dict[tuple[str, str], BbgSeries] = {}
+    for item in parsed_series:
+        by_pair.setdefault((item.code, item.field), item)
 
-    def paired(date_col: str, value_col: str) -> pd.Series:
-        dates = pd.to_datetime(df[date_col], errors="coerce", format="mixed")
-        values = pd.to_numeric(df[value_col], errors="coerce")
-        out = pd.Series(values.to_numpy(), index=dates).dropna()
-        return out[~out.index.isna()].sort_index()
-
-    mom_value_col = next((c for c in df.columns if re.fullmatch(r"RSI \d+D", str(c))), None)
-    # The first exact RSI column belongs to GSPUCYDE; momentum is the next un-suffixed RSI column.
-    if "GSCBHMOM Index" in df.columns:
-        pos = list(df.columns).index("GSCBHMOM Index")
-        mom_value_col = str(df.columns[pos + 1])
-    ah_rsi_col = "RSI 30D.1"
-    if "HSAHP Index.1" in df.columns:
-        pos = list(df.columns).index("HSAHP Index.1")
-        ah_rsi_col = str(df.columns[pos + 1])
-    period_match = re.search(r"(\d+)D", mom_value_col or "")
+    mom_item = next((s for s in parsed_series if s.code == "GSCBHMOM Index"), None)
+    ah_rsi_item = next(
+        (s for s in parsed_series if s.code == "HSAHP Index" and s.field != "Last Price"),
+        None,
+    )
+    period_match = re.search(r"(\d+)D", mom_item.field if mom_item is not None else "")
     mom_period = int(period_match.group(1)) if period_match else None
-    out: dict[str, Any] = {"ok": True, "path": str(path), "mom_period": mom_period}
-    specs = {
-        "cyc_price": ("GSPUCYDE Index", "Last Price"),
-        "cyc_rsi": ("GSPUCYDE Index.1", "RSI 14D"),
-        "momentum_rsi": ("GSCBHMOM Index", mom_value_col),
-        "qqq_vol_1m": ("QQQ US Equity", "1M vol"),
-        "qqq_vol_3m": ("QQQ US Equity.1", "3M vol"),
-        "ah_price": ("HSAHP Index", "Last Price.1"),
-        "ah_rsi": ("HSAHP Index.1", ah_rsi_col),
+
+    def _to_series(item: BbgSeries | None) -> pd.Series:
+        if item is None or not item.points:
+            return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+        dates = pd.to_datetime([d for d, _ in item.points])
+        values = [v for _, v in item.points]
+        return pd.Series(values, index=dates, dtype=float)
+
+    selected: dict[str, BbgSeries | None] = {
+        "cyc_price": by_pair.get(("GSPUCYDE Index", "Last Price")),
+        "cyc_rsi": by_pair.get(("GSPUCYDE Index", "RSI 14D")),
+        "momentum_rsi": mom_item,
+        "qqq_vol_1m": by_pair.get(("QQQ US Equity", "1M vol")),
+        "qqq_vol_3m": by_pair.get(("QQQ US Equity", "3M vol")),
+        "ah_price": by_pair.get(("HSAHP Index", "Last Price")),
+        "ah_rsi": ah_rsi_item,
     }
-    for key, pair in specs.items():
-        try:
-            out[key] = paired(*pair)
-        except Exception:
-            out[key] = pd.Series(dtype=float)
-    series_as_of = {k: (series_last_obs(out.get(k))[1] or "") for k in specs}
+    out: dict[str, Any] = {"ok": True, "path": str(path), "mom_period": mom_period}
+    for key, item in selected.items():
+        out[key] = _to_series(item)
+    series_as_of = {k: (series_last_obs(out.get(k))[1] or "") for k in selected}
     us_keys = ("cyc_price", "cyc_rsi", "momentum_rsi", "qqq_vol_1m", "qqq_vol_3m")
     us_dates = [series_as_of[k] for k in us_keys if series_as_of.get(k)]
     ah_dates = [series_as_of[k] for k in ("ah_price", "ah_rsi") if series_as_of.get(k)]
@@ -3410,7 +3435,7 @@ def shared_panel_css() -> str:
 .panel-main{max-width:1600px;margin:auto;padding:20px 32px 60px}
 .split-group{margin-bottom:26px}.split-group-title{font-size:20px;margin:0 0 12px}
 .tabs{position:sticky;top:0;z-index:20;display:flex;gap:8px;padding:10px 32px;background:rgba(7,16,31,.92);backdrop-filter:blur(16px);border-bottom:1px solid var(--line);overflow:auto}.tab-btn{border:1px solid var(--line);background:#0c1728;color:var(--muted);padding:9px 15px;border-radius:10px;cursor:pointer;white-space:nowrap}.tab-btn.active{background:var(--blue);border-color:var(--blue);color:#04101f;font-weight:700}.tab-page{display:none;max-width:1600px;margin:auto;padding:20px 32px 60px}.tab-page.active{display:block}.section-title h1{font-size:22px;margin:0 0 16px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:18px}.metric,.panel{background:linear-gradient(145deg,rgba(19,36,59,.96),rgba(12,25,43,.96));border:1px solid var(--line);border-radius:16px;box-shadow:0 12px 32px rgba(0,0,0,.18)}.metric{padding:17px;border-top:3px solid var(--temp-neutral)}.metric.hot{border-top-color:var(--temp-hot)}.metric.warm{border-top-color:var(--temp-warm)}.metric.cold{border-top-color:var(--temp-cold)}.metric.cool{border-top-color:var(--temp-cool)}.metric.neutral{border-top-color:var(--temp-neutral)}.metric.muted{opacity:.7}.up{color:var(--dir-up)}.down{color:var(--dir-down)}.metric-title{font-size:13px;color:var(--muted)}.metric-value{font-size:30px;font-weight:750;margin:7px 0}.metric-sub{font-size:14px}.metric-meta{font-size:11px;color:var(--muted);margin-top:8px;line-height:1.35}.panel{padding:18px;min-width:0}.panel h3{margin:0 0 12px;font-size:17px}.panel p,.panel li{color:#c5d2e5;line-height:1.55}.panel-head{display:flex;justify-content:space-between;gap:16px;align-items:flex-start}.legend{display:flex;flex-wrap:wrap;gap:12px;color:var(--muted);font-size:12px}.legend span{white-space:nowrap}.legend i{display:inline-block;width:18px;height:3px;margin-right:5px;vertical-align:middle;border-radius:3px}.chart{position:relative;width:100%;margin-top:8px}.chart canvas{width:100%;height:100%;display:block}.tooltip{display:none;position:absolute;pointer-events:none;background:#050b15e8;border:1px solid #405777;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.45;box-shadow:0 8px 24px #0008;white-space:nowrap}.note{font-size:12px!important;color:var(--muted)!important;margin:8px 0 0}.note.rule{background:#101d31;border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:0 0 4px}.strip{position:relative;width:100%;margin-top:6px}.strip canvas{width:100%;display:block}.shape{font-size:13px;color:#e4edfa;background:#16273f;border:1px solid var(--line);padding:5px 11px;border-radius:999px;white-space:nowrap}.alerts{font-size:12px;color:var(--muted);margin-top:2px}.alerts.on span{display:inline-block;border-radius:999px;padding:3px 10px;margin:4px 6px 0 0;font-size:12px;border:1px solid transparent}.alerts.on span.hot{background:#3a2a15;border-color:#8a5f24;color:#ffc98a}.alerts.on span.cold{background:#122a45;border-color:#2f5f8a;color:#9ccbff}.strip-panel .panel-head{align-items:center}.stack{display:grid;gap:18px}.grid{display:grid;gap:18px}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:right;padding:9px 10px;border-bottom:1px solid var(--line);white-space:nowrap}th:first-child,td:first-child{text-align:left}th{color:var(--muted);font-weight:600;background:#0b1728;position:sticky;top:0}.flow{position:relative;width:100%;height:470px;margin-top:8px}.flow canvas{width:100%;height:100%;display:block}.flow-status{font-size:12px;color:var(--muted);background:#16273f;border:1px solid var(--line);padding:5px 11px;border-radius:999px;white-space:nowrap}.flow-status.live{color:#8fe3c4;border-color:#2f6b57}.flow-status.stale{color:#ffc98a;border-color:#8a5f24}.flow-rank{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:12px}.flow-rank h4{margin:0 0 6px;font-size:13px;color:var(--muted);font-weight:600}.flow-rank ol{margin:0;padding-left:20px;font-size:12.5px;color:#c5d2e5;line-height:1.75}.flow-rank b{font-variant-numeric:tabular-nums}.vol{position:relative;width:100%;height:330px;margin-top:8px}.vol canvas{width:100%;height:100%;display:block}.vol-stat{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:12px}.vol-stat div{background:#101d31;border:1px solid var(--line);border-radius:10px;padding:9px 11px}.vol-stat span{display:block;font-size:11px;color:var(--muted)}.vol-stat b{font-size:19px;font-variant-numeric:tabular-nums}@media(max-width:900px){.flow-rank{grid-template-columns:1fr}.flow{height:520px}.vol-stat{grid-template-columns:1fr}}.cb-stats{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:10px;margin:2px 0 12px}.cb-stat{background:#101d31;border:1px solid var(--line);border-radius:10px;padding:9px 11px}.cb-stat span{display:block;font-size:11px;color:var(--muted)}.cb-stat b{font-size:19px;font-variant-numeric:tabular-nums}.cb-controls{display:grid;grid-template-columns:minmax(180px,1.6fr) repeat(3,minmax(0,1fr)) auto;gap:10px;margin-bottom:10px;align-items:center}.cb-controls input[type=search],.cb-controls select{background:#0c1728;border:1px solid var(--line);color:var(--text);border-radius:10px;padding:8px 11px;font-size:13px;font-family:inherit;width:100%}.cb-controls input[type=search]::placeholder{color:var(--muted)}.cb-toggle{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);white-space:nowrap;cursor:pointer}.cb-shell{max-height:620px;overflow:auto;border:1px solid var(--line);border-radius:12px}.cb-shell table{font-size:12.5px}.cb-shell td{vertical-align:middle}.cb-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;vertical-align:middle}.cb-dot-price{background:var(--blue)}.cb-dot-crowd{background:var(--yellow);margin-left:8px}.cb-rank{color:var(--muted);font-variant-numeric:tabular-nums}.cb-name a{color:var(--text);text-decoration:none;border-bottom:1px solid transparent}.cb-name a:hover{border-bottom-color:var(--blue)}.cb-code{font-size:11px;color:var(--muted)}.cb-tag{background:#16273f;border:1px solid var(--line);color:var(--muted);padding:2px 8px;border-radius:999px;font-size:11px}.cb-score-top{display:flex;gap:8px;justify-content:flex-end;align-items:baseline}.cb-score{font-variant-numeric:tabular-nums;font-weight:650}.cb-level{font-size:11px;color:var(--muted)}.cb-bar{height:4px;border-radius:3px;background:#1a2b45;margin-top:5px;min-width:84px}.cb-bar i{display:block;height:100%;border-radius:3px}.cb-spark{cursor:crosshair;outline:none;width:174px;margin-left:auto}.cb-spark svg{display:block;width:174px;height:56px}.cb-spark:focus-visible svg{outline:1px solid var(--blue)}.cb-grid{stroke:#22354f;stroke-width:1}.cb-price{fill:none;stroke:var(--blue);stroke-width:1.4}.cb-crowd{fill:none;stroke:var(--yellow);stroke-width:1.4}.cb-price-dot{fill:var(--blue)}.cb-crowd-dot{fill:var(--yellow)}.cb-spark-meta{display:flex;gap:10px;justify-content:flex-end;font-size:10.5px;color:var(--muted);margin-top:2px}.cb-spark-empty{font-size:11px;color:var(--muted)}.cb-zoom{position:fixed;z-index:60;background:#050b15f2;border:1px solid #405777;border-radius:12px;padding:12px 14px;box-shadow:0 14px 36px #000a;pointer-events:none}.cb-zoom svg{width:420px;height:136px}.cb-zoom .cb-spark-meta{font-size:12px}.cb-zoom-title{display:flex;gap:12px;justify-content:space-between;font-size:13px;color:var(--text);margin-bottom:6px}.cb-zoom-title span{color:var(--muted);font-size:11px}.cb-zoom-note{font-size:11px;color:var(--muted);margin-top:6px}@media(max-width:1100px){.cb-stats{grid-template-columns:repeat(4,minmax(0,1fr))}.cb-controls{grid-template-columns:1fr 1fr}}.pill{padding:3px 8px;border-radius:999px;font-size:11px}.pill.on{background:#143e35;color:#67e1b7}.pill.off{background:#3c2430;color:#ff9bac}.pill.bull{background:rgba(255,107,107,.16);color:#ff9aa0}.pill.bear{background:rgba(56,211,159,.14);color:#67e1b7}.empty{padding:30px;text-align:center;color:var(--muted)}footer{max-width:1600px;margin:auto;padding:0 32px 30px;color:var(--muted);font-size:11px}@media(max-width:900px){.grid.two{grid-template-columns:1fr}.top,.tabs,.tab-page,.panel-nav,.panel-main{padding-left:16px;padding-right:16px}.panel-head{display:block}.legend{margin-bottom:8px}}
-.top-link{display:inline-block;margin-top:7px;color:var(--blue);font-size:14px;font-weight:650;text-decoration:none}.top-link:hover{text-decoration:underline}
+
 """
     return base + MONITOR_CSS
 
@@ -3763,7 +3788,7 @@ def render_html(
     js = shared_panel_js()
     legend_html = render_color_legend()
     footer_text = site["footer_template"].format(generated_at=generated_at, tz_label=tz_label)
-    return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(site["title"])}</title><style>{css}</style></head><body><header class="top"><h1>{html.escape(site["title"])}</h1><a class="top-link" href="{html.escape(site["top_link_href"])}">{html.escape(site["top_link_label"])}</a><p>{html.escape(site["subtitle"])}</p>{legend_html}</header><nav class="tabs">{buttons}</nav>{bodies}<footer>{html.escape(footer_text)}</footer><script>{js}</script></body></html>'''
+    return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(site["title"])}</title><style>{css}</style></head><body><header class="top"><h1>{html.escape(site["title"])}</h1><p>{html.escape(site["subtitle"])}</p>{legend_html}</header><nav class="tabs">{buttons}</nav>{bodies}<footer>{html.escape(footer_text)}</footer><script>{js}</script></body></html>'''
 
 
 def refit_trend(tickers: list[str], write: bool) -> dict[str, Any]:

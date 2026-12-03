@@ -66,10 +66,12 @@ def _collect_source_notes(
                 if code in seen_susp:
                     continue
                 seen_susp.add(code)
-                note = str(
-                    item.get("note")
-                    or f"停牌，沿用 {item.get('carried_close_date') or '最近'} 日收盘价"
+                default_note = (
+                    f"缺价，沿用 {item.get('carried_close_date') or '最近'} 收盘价"
+                    if item.get("reason") == "missing_price"
+                    else f"停牌，沿用 {item.get('carried_close_date') or '最近'} 日收盘价"
                 )
+                note = str(item.get("note") or default_note)
                 label = f"{code}({item['name']})" if item.get("name") and item["name"] != code else code
                 frag = f"{label} {note}"
                 if note not in "；".join(parts) or code not in "；".join(parts):
@@ -212,7 +214,10 @@ function formatSourceNotes(sources, metaObj) {
       for (const item of items) {
         if (!item || !item.code || seenSusp.has(item.code)) continue;
         seenSusp.add(item.code);
-        const note = item.note || `停牌，沿用 ${item.carried_close_date || '最近'} 日收盘价`;
+        const defaultNote = item.reason === 'missing_price'
+          ? `缺价，沿用 ${item.carried_close_date || '最近'} 收盘价`
+          : `停牌，沿用 ${item.carried_close_date || '最近'} 日收盘价`;
+        const note = item.note || defaultNote;
         const lbl = (item.name && item.name !== item.code) ? `${item.code}(${item.name})` : item.code;
         const joined = parts.join('；');
         if (!joined.includes(item.code) || !joined.includes(note)) {
@@ -467,7 +472,9 @@ function renderTables() {
     const lim = S.expanded[k] ? rows.length : 10;
     let h = `<thead><tr>${COPY.tables.headers.map((hd, idx) => `<th${idx <= 2 ? ' style="text-align:left"' : ''}>${esc(hd)}</th>`).join('')}</tr></thead><tbody>`;
     rows.slice(0, lim).forEach((r, i) => {
-      const suspNote = r.suspended_note || (r.suspended ? `停牌，沿用 ${r.carried_close_date || '最近'} 日收盘价` : '');
+      const suspNote = r.suspended_note || (r.reason === 'missing_price'
+        ? `缺价，沿用 ${r.carried_close_date || '最近'} 收盘价`
+        : (r.suspended ? `停牌，沿用 ${r.carried_close_date || '最近'} 日收盘价` : ''));
       const suspBadge = suspNote ? `<span class="pill suspended-tag">${esc(suspNote)}</span>` : '';
       h += `<tr><td style="text-align:left">${i + 1}</td><td style="text-align:left">${esc(r.code)}</td><td style="text-align:left">${esc(r.name)}${suspBadge}</td>`
         + `<td>${r.score ?? '—'}</td>`

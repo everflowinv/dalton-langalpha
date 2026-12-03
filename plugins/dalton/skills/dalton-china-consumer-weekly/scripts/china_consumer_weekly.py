@@ -88,7 +88,7 @@ COMMODITIES = [
 ]
 COMMODITY_GAPS = [
     {"item": "生鲜乳收购价", "reason": "国内无对应期货合约，统计局接口对本机 403",
-     "fallback": "web_search 农业农村部畜牧兽医局周度主产省生鲜乳收购价，人工标日期与来源，C 级"},
+     "fallback": "WebSearch 农业农村部畜牧兽医局周度主产省生鲜乳收购价，人工标日期与来源，C 级"},
     {"item": "瓦楞纸现货价", "reason": "无期货合约，卓创与纸业网需订阅",
      "fallback": "用纸浆期货 SP0 作方向代理并标明，或人工查证现货报价"},
     {"item": "白酒批价与渠道库存", "reason": "不是大宗品，属渠道数据",
@@ -1201,8 +1201,8 @@ def cmd_plan(args):
                "call": "dalton_guidepoint.search_library(query=..., start=..., end=..., limit=30, params={\"keywords\": [...], \"recency_bias\": 50})"},
               cnhk_lane,
               {"lane": "全网实时检索",
-               "tool": "web_search",
-               "call": "web_search(query=..., start_date=..., end_date=..., time_range=\"week\")"},
+               "tool": "WebSearch",
+               "call": "WebSearch(query=..., start_date=..., end_date=..., time_range=\"week\")"},
               comm_lane,
           ],
           "queries": [{"key": s["key"], "name_cn": s["name_cn"],

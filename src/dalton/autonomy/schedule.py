@@ -26,6 +26,44 @@ from src.server.database.pool import get_db_connection
 logger = logging.getLogger(__name__)
 
 DALTON_NAME_RE = re.compile(r"^dalton-[a-z0-9][a-z0-9._-]{1,62}$")
+_SCHEDULE_EARN_RE = re.compile(
+    r"^dalton-[a-z0-9][a-z0-9._-]{0,19}-earn-[a-z0-9._-]+-(?P<stage>t0|tp1|tm3)$",
+    re.IGNORECASE,
+)
+_SCHEDULE_MOVE_RE = re.compile(
+    r"^dalton-[a-z0-9][a-z0-9._-]{0,19}-move-(?:up|down)$",
+    re.IGNORECASE,
+)
+
+
+def infer_dalton_kind_from_name(name: str) -> str | None:
+    """Infer canonical ``metadata.dalton_kind`` for unambiguous managed ``dalton-*`` automations.
+
+    Broad ``-watch`` / ``-delta`` suffixes are intentionally excluded because
+    ``build_company_watch_specs`` stamps ``company_watch`` / ``weekly_delta``
+    explicitly and user personal tasks may also end with ``-watch`` / ``-delta``.
+    """
+    cleaned = str(name or "").strip().lower()
+    if not cleaned:
+        return None
+    m_earn = _SCHEDULE_EARN_RE.match(cleaned)
+    if m_earn:
+        return f"earnings_{m_earn.group('stage').lower()}"
+    if _SCHEDULE_MOVE_RE.match(cleaned):
+        return "price_move"
+    if cleaned.startswith("dalton-sector-") and cleaned.endswith("-agenda"):
+        return "sector_watch"
+    if cleaned.startswith("dalton-sector-") and cleaned.endswith("-delta"):
+        return "sector_delta"
+    if cleaned == "dalton-earnings-calendar":
+        return "calendar"
+    if cleaned == "dalton-director-daily":
+        return "director_daily"
+    if cleaned == "dalton-director-weekly":
+        return "director_weekly"
+    if cleaned == "dalton-data-health":
+        return "data_health"
+    return None
 
 DELTA_TIMEZONE = "Asia/Shanghai"
 DELTA_CRON_CORE = "0 11 * * 2-6"
@@ -2559,6 +2597,10 @@ async def schedule_dalton_automation_helper(
                 )
             ):
                 meta["unit_id"] = str(unit["unit_id"])
+            if not str(meta.get("dalton_kind") or "").strip():
+                inferred_kind = infer_dalton_kind_from_name(resolved_name)
+                if inferred_kind:
+                    meta["dalton_kind"] = inferred_kind
             clean_meta = {k: v for k, v in meta.items() if v is not None}
             create_llm_model = spec_llm_model if model_in_spec else None
             clean_meta = _apply_system_only_metadata(

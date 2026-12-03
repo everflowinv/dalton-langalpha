@@ -669,7 +669,7 @@ def test_build_dashboard_writes_six_standalone_clean_panels(
         assert "lumos" not in doc.lower()
 
     assert "lumos" not in single_html.lower()
-    assert 'href="/monitors/relative-strength"' in single_html
+    assert 'href="/monitors/relative-strength"' not in single_html
 
     # Visible text check across single-page HTML & all 6 panels
     for label, doc in docs_to_audit:

@@ -27,7 +27,6 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
 from src.dalton.database.verdicts import get_verdict_for_execution
-from src.dalton.knowledge.render import PAYOFF_REASON_ZH
 from src.dalton.llm.model_prefs import (
     resolve_dalton_notify_enabled,
     resolve_dalton_notify_overrides,
@@ -228,16 +227,26 @@ async def sync_terminal_undelivered_execution(
         return False
 
 _EARN_AUTO_RE = re.compile(
-    r"^dalton-(?P<ticker>[a-z0-9.]+)-earn-(?P<period>[a-z0-9._-]+)-(?P<stage>t0|tp1|tm3)$",
+    r"^dalton-(?P<ticker>[a-z0-9][a-z0-9._-]{0,19})-earn-(?P<period>[a-z0-9._-]+)-(?P<stage>t0|tp1|tm3)$",
     re.IGNORECASE,
 )
 _MOVE_AUTO_RE = re.compile(
-    r"^dalton-(?P<ticker>[a-z0-9.]+)-move-(?P<direction>up|down)$",
+    r"^dalton-(?P<ticker>[a-z0-9][a-z0-9._-]{0,19})-move-(?P<direction>up|down)$",
     re.IGNORECASE,
 )
 _EXCLUDED_AUTO_RE = re.compile(
     r"^dalton-(?:[a-z0-9.]+-(?:watch|delta)|director-daily|data-health)$",
     re.IGNORECASE,
+)
+_EXCLUDED_DALTON_KINDS: frozenset[str] = frozenset(
+    {
+        "company_watch",
+        "weekly_delta",
+        "sector_watch",
+        "sector_delta",
+        "director_daily",
+        "data_health",
+    }
 )
 
 _SECTION_HEADING_RE = re.compile(r"^\s*#{2,4}\s+(.+?)\s*$")
@@ -319,19 +328,105 @@ def dalton_kind_for_stored_category(category: str) -> str:
     return cleaned
 
 
+def _resolve_ticker_fallback_from_name(lowered_name: str, default: str = "Home") -> str:
+    m_earn = _EARN_AUTO_RE.match(lowered_name)
+    if m_earn:
+        return m_earn.group("ticker")
+    m_move = _MOVE_AUTO_RE.match(lowered_name)
+    if m_move:
+        return m_move.group("ticker")
+    return default
+
+
+def _resolve_data_task_scope(
+    automation: Mapping[str, Any],
+    *,
+    name: str,
+    lowered_name: str,
+    route_key: str,
+    lowered_route_key: str,
+    meta: Any,
+) -> str:
+    if lowered_route_key.startswith("data:"):
+        return route_key[5:].strip()
+    if lowered_name.startswith("data:"):
+        return name[5:].strip()
+    if isinstance(meta, Mapping) and str(meta.get("job_key") or "").strip():
+        return str(meta.get("job_key") or "").strip()
+    raw_auto_id = str(automation.get("automation_id") or "").strip()
+    if raw_auto_id.lower().startswith("data:"):
+        return raw_auto_id[5:].strip()
+    return route_key or name
+
+
 def classify_automation_for_notify(
     automation: Mapping[str, Any] | None,
 ) -> NotifyClassification | None:
-    """Classify ``automation`` into one of the 4 push categories, or ``None`` if excluded."""
+    """Classify ``automation`` into one of the push categories, or ``None`` if excluded.
+
+    Prefers explicit ``metadata.dalton_kind`` stamped at automation creation time;
+    retains task-name regex matching as fallback for legacy automations.
+    """
     if not isinstance(automation, Mapping):
         return None
 
     name = str(automation.get("name") or "").strip()
     lowered_name = name.lower()
 
-    if is_excluded_automation_for_notify(lowered_name):
+    meta = automation.get("metadata")
+    route_key = str(automation.get("route_key") or "").strip()
+    lowered_route_key = route_key.lower()
+    kind = (
+        str(meta.get("dalton_kind") or "").strip().lower()
+        if isinstance(meta, Mapping)
+        else ""
+    )
+
+    # 1. Classify strictly by explicit metadata.dalton_kind when present.
+    if kind:
+        if kind in _EXCLUDED_DALTON_KINDS:
+            return None
+        # DALTON-HOOK(data-jobs): OC-1 data task classification (§5.1 item 2)
+        if kind == "data_task":
+            return NotifyClassification(
+                category="data_task",
+                label_zh="数据任务",
+                scope=_resolve_data_task_scope(
+                    automation,
+                    name=name,
+                    lowered_name=lowered_name,
+                    route_key=route_key,
+                    lowered_route_key=lowered_route_key,
+                    meta=meta,
+                ),
+                requires_non_no_change_verdict=False,
+            )
+        ticker = _resolve_ticker_label(
+            automation, _resolve_ticker_fallback_from_name(lowered_name)
+        )
+        if kind == "earnings_t0":
+            return NotifyClassification("earnings_t0", "财报 T0 快讯", ticker)
+        if kind == "earnings_tp1":
+            return NotifyClassification("earnings_tp1", "财报 T+1 深度", ticker)
+        if kind == "earnings_tm3":
+            return NotifyClassification("earnings_tm3", "财报 T-3 前瞻", ticker)
+        if kind == "price_move":
+            return NotifyClassification(
+                "price_move",
+                "重大股价异动",
+                ticker,
+                requires_non_no_change_verdict=True,
+            )
+        if kind == "director_weekly":
+            return NotifyClassification("director_weekly", "每周复盘", "Home")
+        if kind in ("calendar", "earnings_calendar"):
+            return NotifyClassification("earnings_calendar", "财报日历周报", "Home")
         return None
 
+    # 2. Fallback for legacy automations without metadata.dalton_kind:
+    #    apply name exclusion and name / route_key regexes only when untagged.
+    if is_excluded_automation_for_notify(lowered_name):
+        return None
     m_earn = _EARN_AUTO_RE.match(lowered_name)
     if m_earn:
         ticker = _resolve_ticker_label(automation, m_earn.group("ticker"))
@@ -339,19 +434,19 @@ def classify_automation_for_notify(
         if stage == "t0":
             return NotifyClassification(
                 category="earnings_t0",
-                label_zh="财报 T0 快讯",
+                label_zh="财报快讯",
                 scope=ticker,
             )
         if stage == "tp1":
             return NotifyClassification(
                 category="earnings_tp1",
-                label_zh="财报 T+1 深度",
+                label_zh="财报深度点评",
                 scope=ticker,
             )
         if stage == "tm3":
             return NotifyClassification(
                 category="earnings_tm3",
-                label_zh="财报 T-3 前瞻",
+                label_zh="财报前瞻",
                 scope=ticker,
             )
 
@@ -360,7 +455,7 @@ def classify_automation_for_notify(
         ticker = _resolve_ticker_label(automation, m_move.group("ticker"))
         return NotifyClassification(
             category="price_move",
-            label_zh="重大股价异动",
+            label_zh="股价异动",
             scope=ticker,
             requires_non_no_change_verdict=True,
         )
@@ -379,60 +474,21 @@ def classify_automation_for_notify(
             scope="Home",
         )
 
-    meta = automation.get("metadata")
-    route_key = str(automation.get("route_key") or "").strip()
-    lowered_route_key = route_key.lower()
-    kind = (
-        str(meta.get("dalton_kind") or "").strip().lower()
-        if isinstance(meta, Mapping)
-        else ""
-    )
-
-    # DALTON-HOOK(data-jobs): OC-1 data task classification (§5.1 item 2)
-    if (
-        kind == "data_task"
-        or lowered_name.startswith("data:")
-        or lowered_route_key.startswith("data:")
-    ):
-        job_key = ""
-        if lowered_route_key.startswith("data:"):
-            job_key = route_key[5:].strip()
-        elif lowered_name.startswith("data:"):
-            job_key = name[5:].strip()
-        elif isinstance(meta, Mapping) and str(meta.get("job_key") or "").strip():
-            job_key = str(meta.get("job_key") or "").strip()
-        else:
-            raw_auto_id = str(automation.get("automation_id") or "").strip()
-            if raw_auto_id.lower().startswith("data:"):
-                job_key = raw_auto_id[5:].strip()
-            else:
-                job_key = route_key or name
+    # DALTON-HOOK(data-jobs): OC-1 data task legacy name/route_key fallback (§5.1 item 2)
+    if lowered_name.startswith("data:") or lowered_route_key.startswith("data:"):
         return NotifyClassification(
             category="data_task",
             label_zh="数据任务",
-            scope=job_key,
+            scope=_resolve_data_task_scope(
+                automation,
+                name=name,
+                lowered_name=lowered_name,
+                route_key=route_key,
+                lowered_route_key=lowered_route_key,
+                meta=meta,
+            ),
             requires_non_no_change_verdict=False,
         )
-
-    if isinstance(meta, Mapping):
-        ticker = _resolve_ticker_label(automation, "Home")
-        if kind == "earnings_t0":
-            return NotifyClassification("earnings_t0", "财报 T0 快讯", ticker)
-        if kind == "earnings_tp1":
-            return NotifyClassification("earnings_tp1", "财报 T+1 深度", ticker)
-        if kind == "earnings_tm3":
-            return NotifyClassification("earnings_tm3", "财报 T-3 前瞻", ticker)
-        if kind == "price_move":
-            return NotifyClassification(
-                "price_move",
-                "重大股价异动",
-                ticker,
-                requires_non_no_change_verdict=True,
-            )
-        if kind == "director_weekly":
-            return NotifyClassification("director_weekly", "每周复盘", "Home")
-        if kind == "calendar":
-            return NotifyClassification("earnings_calendar", "财报日历周报", "Home")
 
     return None
 
@@ -473,10 +529,14 @@ def resolve_automation_notify_state(
     4. Bare category key ``category`` -> ``source="category"``
     5. Default ``True`` -> ``source="default"``
 
-    Custom automations (no inherent category, not excluded) return ``category="custom"``
-    whenever ``routes`` has an explicit list entry (including ``[]``) under
-    ``automation:<automation_id>``, with switch state governed by
-    ``overrides["automation:<automation_id>"]``.
+    Custom automations (no inherent category, not excluded) return ``category="custom"``:
+    - An explicit boolean override under ``overrides["automation:<automation_id>"]``
+      resolves with ``source="task"``.
+    - With an explicit list entry (including ``[]``) under
+      ``routes["automation:<automation_id>"]``, defaults to ``True`` (``source="default"``).
+    - Without a route entry, defaults to ``False`` (``source="default"``) so new
+      personal custom tasks surface the detail-pane toggle in the off state until
+      enabled and routed.
     """
     if not isinstance(automation, Mapping) or is_excluded_automation_for_notify(
         automation
@@ -495,20 +555,21 @@ def resolve_automation_notify_state(
                         return (cat, val, "task")
                 return (cat, True, "default")
     if classification is None:
-        if (
-            not custom_key
-            or not isinstance(routes, Mapping)
-            or custom_key not in routes
-        ):
+        name = str(automation.get("name") or "").strip()
+        if not name and not custom_key:
             return (None, False, None)
-        routed = routes.get(custom_key)
-        if not isinstance(routed, Sequence) or isinstance(routed, (str, bytes)):
-            return (None, False, None)
-        if isinstance(overrides, Mapping) and custom_key in overrides:
+        if custom_key and isinstance(overrides, Mapping) and custom_key in overrides:
             val = overrides[custom_key]
             if isinstance(val, bool):
                 return ("custom", val, "task")
-        return ("custom", True, "default")
+        routed = (
+            routes.get(custom_key)
+            if custom_key and isinstance(routes, Mapping) and custom_key in routes
+            else None
+        )
+        if isinstance(routed, Sequence) and not isinstance(routed, (str, bytes)):
+            return ("custom", True, "default")
+        return ("custom", False, "default")
     if isinstance(overrides, Mapping):
         name = str(automation.get("name") or "").strip()
         if classification.category == "data_task":
@@ -2173,12 +2234,28 @@ def extract_summary_lines(
 
 
 VERDICT_WORD_LABEL_ZH: dict[str, str] = {
-    "NO_CHANGE": "论点不变",
-    "THESIS_STRENGTHENED": "论点加强",
-    "THESIS_WEAKENED": "论点削弱",
-    "THESIS_BROKEN": "论点失效",
-    "NEW_THESIS": "新论点",
+    "NO_CHANGE": "维持原看法",
+    "THESIS_STRENGTHENED": "原看法增强",
+    "THESIS_WEAKENED": "原看法削弱",
+    "THESIS_BROKEN": "原看法失效",
+    "NEW_THESIS": "形成新看法",
 }
+
+
+PORTFOLIO_SCOPE_CATEGORIES: frozenset[str] = frozenset(
+    {"director_weekly", "earnings_calendar"}
+)
+
+
+def _display_scope(classification: NotifyClassification) -> str:
+    """Render ``Home`` as ``全组合`` only for portfolio-wide review tasks."""
+    cleaned = (classification.scope or "").strip()
+    if (
+        classification.category in PORTFOLIO_SCOPE_CATEGORIES
+        and cleaned.lower() == "home"
+    ):
+        return "全组合"
+    return cleaned
 
 
 def verdict_label_zh(verdict_word: str | None) -> str:
@@ -2199,10 +2276,11 @@ def format_notify_message(
     title_override: str | None = None,
 ) -> str:
     """Format the Chinese plain-text notification message (used for Discord DMs)."""
+    display_scope = _display_scope(classification)
     headline = (
-        f"{classification.scope} · {title_override}"
+        f"{display_scope} · {title_override}"
         if title_override
-        else f"{classification.scope} · {classification.label_zh}"
+        else f"{display_scope} · {classification.label_zh}"
     )
     lines: list[str] = [headline]
 
@@ -2347,6 +2425,12 @@ def extract_card_sections(
     return result
 
 
+# Personal-card-only display titles for card body sections (input parsing stays unchanged).
+CARD_SECTION_DISPLAY_TITLE_ZH: dict[str, str] = {
+    "下一步验证": "下一步关注",
+}
+
+
 def build_feishu_notify_card(
     classification: NotifyClassification,
     *,
@@ -2371,10 +2455,11 @@ def build_feishu_notify_card(
         f"{ts_label} · 结论：{cleaned_word}" if cleaned_word else ts_label
     )
     tag_text, tag_color = map_category_to_business_tag(classification.category)
+    display_scope = _display_scope(classification)
     headline = (
-        f"{classification.scope} · {title_override}"
+        f"{display_scope} · {title_override}"
         if title_override
-        else f"{classification.scope} · {classification.label_zh}"
+        else f"{display_scope} · {classification.label_zh}"
     )
 
     header: dict[str, Any] = {
@@ -2425,10 +2510,11 @@ def build_feishu_notify_card(
         else:
             if elements and elements[-1].get("tag") != "hr":
                 elements.append({"tag": "hr"})
+            display_title = CARD_SECTION_DISPLAY_TITLE_ZH.get(sec_title, sec_title)
             elements.append(
                 {
                     "tag": "markdown",
-                    "content": f"**{sec_title}**\n{sec_body}",
+                    "content": f"**{display_title}**\n{sec_body}",
                 }
             )
 
@@ -2445,7 +2531,7 @@ def build_feishu_notify_card(
         elements.append(
             {
                 "tag": "button",
-                "text": {"tag": "plain_text", "content": "在 Dalton 中打开"},
+                "text": {"tag": "plain_text", "content": "查看完整内容"},
                 "type": "primary",
                 "behaviors": [{"type": "open_url", "default_url": target_url}],
             }
@@ -2611,13 +2697,24 @@ def _verdict_payoff_assessment(
     return payoff if isinstance(payoff, Mapping) else None
 
 
+# Personal-card-only headlines when verdict is NO_CHANGE but payoff_assessment.changed=true.
+PERSONAL_CARD_PAYOFF_TITLE_ZH: dict[str, str] = {
+    "price_crossed_band": "维持原看法，股价到了事先定好的关键价位",
+    "scenario_revised": "维持原看法，三档目标价假设已重算",
+    "expectations_migrated": "维持原看法，卖方一致预期或买方预期明显变化",
+    "catalyst_expired": "维持原看法，催化事件已兑现、落空或过期",
+    "protection_failed": "维持原看法，下行保护条件失效",
+}
+
+
 def _payoff_change_title(payoff: Mapping[str, Any] | None) -> str:
-    """The payoff-change headline: thesis intact, odds moved, reason in Chinese."""
+    """The personal-card payoff-change headline, keyed accurately by reason."""
     reason = ""
     if payoff is not None:
         reason = str(payoff.get("reason") or "")
-    reason_zh = PAYOFF_REASON_ZH.get(reason)
-    return f"论点未变、赔率变了：{reason_zh}" if reason_zh else "论点未变、赔率变了"
+    return PERSONAL_CARD_PAYOFF_TITLE_ZH.get(
+        reason, "维持原看法，当前价格下的盈亏比变化"
+    )
 
 
 def _notify_route_keys(automation: Mapping[str, Any] | None) -> list[str]:
@@ -2771,6 +2868,17 @@ async def _default_notify_admin(user_id: str | None, *, conn: Any = None) -> boo
     )
 
 
+def _is_task_row_notify_automation(automation: Mapping[str, Any] | None) -> bool:
+    """Return True when delivery config lives on the task row instead of user preferences."""
+    if not isinstance(automation, Mapping):
+        return False
+    mode = str(automation.get("notify_storage_mode") or "").strip().lower()
+    if mode == "task_row":
+        return True
+    scope = str(automation.get("scope") or "").strip().lower()
+    return scope == "company"
+
+
 async def evaluate_user_notify_eligibility(
     user_id: str | None,
     automation: Mapping[str, Any] | None,
@@ -2801,10 +2909,6 @@ async def evaluate_user_notify_eligibility(
     only; with one, the personal intersection plus (for an internal/admin owner)
     the route's group entries. An empty result skips as ``target_removed``.
     """
-    cleaned_uid = str(user_id or "").strip()
-    if not cleaned_uid:
-        return (False, "toggle_off", [])
-
     if is_excluded_automation_for_notify(automation):
         return (False, "toggle_off", [])
 
@@ -2818,6 +2922,44 @@ async def evaluate_user_notify_eligibility(
             str(automation.get("name") or "").strip() if isinstance(automation, Mapping) else "",
         )
         return (False, "held_delivery_configured", [])
+
+    if _is_task_row_notify_automation(automation):
+        assert isinstance(automation, Mapping)
+        raw_enabled = automation.get("notify_enabled")
+        task_enabled = bool(True if raw_enabled is None else raw_enabled)
+        if not task_enabled:
+            return (False, "toggle_off", [])
+        raw_routes = automation.get("notify_routes")
+        effective_targets: list[str] = []
+        seen_targets: set[str] = set()
+        if isinstance(raw_routes, (list, tuple)):
+            for raw_t in raw_routes:
+                if not isinstance(raw_t, str) or not raw_t.strip():
+                    continue
+                cleaned_t = _split_target_channel(raw_t)[1]
+                if not cleaned_t or cleaned_t in seen_targets:
+                    continue
+                if include_chat_targets is False and _is_group_notify_target(cleaned_t):
+                    continue
+                seen_targets.add(cleaned_t)
+                effective_targets.append(cleaned_t)
+        if not effective_targets:
+            return (False, "target_removed", [])
+        if target is not None:
+            cleaned_target = _split_target_channel(target)[1]
+            if cleaned_target not in effective_targets:
+                if (
+                    allow_personal_dm_redirect
+                    and _is_personal_dm_notify_target(cleaned_target)
+                    and any(_is_group_notify_target(t) for t in effective_targets)
+                ):
+                    return (True, None, effective_targets)
+                return (False, "target_removed", effective_targets)
+        return (True, None, effective_targets)
+
+    cleaned_uid = str(user_id or "").strip()
+    if not cleaned_uid:
+        return (False, "toggle_off", [])
 
     pref_kwargs: dict[str, Any] = {}
     if conn is not None:
@@ -4388,12 +4530,21 @@ def _reconstruct_automation_from_delivery_row(
         job_key = raw_data_key[5:].strip()
         if job_key:
             data_key = f"data:{job_key}"
-            return {
+            data_auto: dict[str, Any] = {
                 "automation_id": data_key,
                 "name": data_key,
                 "route_key": data_key,
                 "metadata": {"dalton_kind": "data_task"},
             }
+            if row.get("data_task_notify_storage_mode") is not None:
+                data_auto["notify_storage_mode"] = str(
+                    row.get("data_task_notify_storage_mode") or ""
+                ).strip()
+            if "data_task_notify_enabled" in row:
+                data_auto["notify_enabled"] = row.get("data_task_notify_enabled")
+            if "data_task_notify_routes" in row:
+                data_auto["notify_routes"] = row.get("data_task_notify_routes")
+            return data_auto
     raw_meta = row.get("automation_metadata")
     meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
     if not meta and payload.get("category") and payload.get("category") != "custom":
@@ -4411,6 +4562,16 @@ def _reconstruct_automation_from_delivery_row(
         ).strip()
         if ws_val:
             reconstructed["workspace_id"] = ws_val
+        if row.get("automation_scope") is not None:
+            reconstructed["scope"] = str(row.get("automation_scope") or "").strip()
+        if row.get("automation_notify_storage_mode") is not None:
+            reconstructed["notify_storage_mode"] = str(
+                row.get("automation_notify_storage_mode") or ""
+            ).strip()
+        if "automation_notify_enabled" in row:
+            reconstructed["notify_enabled"] = row.get("automation_notify_enabled")
+        if "automation_notify_routes" in row:
+            reconstructed["notify_routes"] = row.get("automation_notify_routes")
         return reconstructed
     return None
 
@@ -4533,7 +4694,7 @@ async def _fetch_data_task_def_notify_state(job_key: str) -> dict[str, Any] | No
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     """
-                    SELECT enabled, notify_enabled
+                    SELECT enabled, notify_enabled, notify_storage_mode, notify_routes
                     FROM dalton_data_task_defs
                     WHERE job_key = %s
                     """,
@@ -4968,11 +5129,17 @@ async def retry_failed_notify_deliveries(
                            a.metadata AS automation_metadata,
                            a.workspace_id::text AS automation_workspace_id,
                            a.user_id AS automation_user_id,
+                           a.scope AS automation_scope,
+                           a.notify_storage_mode AS automation_notify_storage_mode,
+                           a.notify_enabled AS automation_notify_enabled,
+                           a.notify_routes AS automation_notify_routes,
                            ae.delivery AS execution_delivery,
                            ae.delivery_result AS execution_delivery_result,
                            -- DALTON-HOOK(data-jobs): join dalton_data_task_defs to check task/notify enabled on retry
                            dt.enabled AS data_task_enabled,
-                           dt.notify_enabled AS data_task_notify_enabled
+                           dt.notify_enabled AS data_task_notify_enabled,
+                           dt.notify_storage_mode AS data_task_notify_storage_mode,
+                           dt.notify_routes AS data_task_notify_routes
                     FROM dalton_notify_deliveries d
                     LEFT JOIN automations a
                       ON a.automation_id::text = d.automation_id
@@ -5289,6 +5456,19 @@ async def retry_failed_notify_deliveries(
                         if isinstance(dt_row, Mapping):
                             dt_enabled = dt_row.get("enabled")
                             dt_notify_enabled = dt_row.get("notify_enabled")
+                            if isinstance(automation_info, dict):
+                                if dt_row.get("notify_storage_mode") is not None:
+                                    automation_info["notify_storage_mode"] = str(
+                                        dt_row.get("notify_storage_mode") or ""
+                                    ).strip()
+                                if "notify_enabled" in dt_row:
+                                    automation_info["notify_enabled"] = dt_row.get(
+                                        "notify_enabled"
+                                    )
+                                if "notify_routes" in dt_row:
+                                    automation_info["notify_routes"] = dt_row.get(
+                                        "notify_routes"
+                                    )
                     if (
                         dt_enabled is False
                         or dt_notify_enabled is False
@@ -7095,6 +7275,109 @@ async def on_automation_settled(
                     return False
 
         resolved_frontend_url = frontend_url_fn()
+        has_verdict_body = bool(verdict_label_zh(verdict_word))
+        has_feishu_body = has_verdict_body or bool(
+            extract_card_sections(
+                final_text,
+                classification=classification,
+                thread_id=thread_id,
+                workspace_id=ws_id_notify or None,
+                public_base=resolved_frontend_url,
+            )
+        )
+        has_text_body = has_verdict_body or bool(
+            extract_summary_lines(
+                final_text,
+                min_lines=3,
+                max_lines=6,
+                thread_id=thread_id,
+                workspace_id=ws_id_notify or None,
+                public_base=resolved_frontend_url,
+            )
+        )
+        active_targets = dm_targets if is_personal_private_thread else targets
+        deliverable_targets: list[str] = []
+        empty_targets: list[str] = []
+        for tgt in active_targets:
+            ch, _ = _split_target_channel(tgt)
+            has_channel_body = has_feishu_body if ch == "feishu" else has_text_body
+            if has_channel_body:
+                deliverable_targets.append(tgt)
+            else:
+                empty_targets.append(tgt)
+        if empty_targets:
+            logger.info(
+                "[DALTON_NOTIFY] Skipping notify for execution_id=%s targets=%d: empty_content",
+                execution_id,
+                len(empty_targets),
+            )
+            if claim_execution_fn is None:
+                skip_via_gateway = (
+                    notify_via_gateway_enabled()
+                    and _post_notify_is_bridge(post_notify_fn)
+                )
+                skip_auto_id = (
+                    str(automation.get("automation_id") or "").strip() or None
+                )
+                skip_payload_base: dict[str, Any] = {
+                    "automation_name": str(automation.get("name") or "").strip(),
+                    "category": classification.category,
+                    "source": "automation_completion",
+                    "skip_reason": "empty_content",
+                }
+                if thread_id and str(thread_id).strip():
+                    skip_payload_base["thread_id"] = str(thread_id).strip()
+                if ws_id_notify:
+                    skip_payload_base["workspace_id"] = ws_id_notify
+                for tgt in empty_targets:
+                    ch, cleaned_tgt = _split_target_channel(tgt)
+                    target_via_gateway = cleaned_tgt.startswith("weixin:") or skip_via_gateway
+                    skip_payload = {
+                        **skip_payload_base,
+                        "transport": "gateway" if target_via_gateway else "bridge",
+                    }
+                    if target_via_gateway:
+                        claim_res = await claim_target_delivery_with_attempt(
+                            execution_id,
+                            ch,
+                            cleaned_tgt,
+                            user_id=user_id,
+                            automation_id=skip_auto_id,
+                            payload=skip_payload,
+                        )
+                        claimed_skip = bool(claim_res[0])
+                    else:
+                        claimed_skip = bool(
+                            await claim_target_fn(
+                                execution_id,
+                                ch,
+                                cleaned_tgt,
+                                user_id=user_id,
+                                automation_id=skip_auto_id,
+                                payload=skip_payload,
+                            )
+                        )
+                    if claimed_skip:
+                        pending_targets.append((ch, cleaned_tgt))
+                        await _invoke_mark_delivery(
+                            mark_target_fn,
+                            execution_id,
+                            ch,
+                            cleaned_tgt,
+                            status="skipped",
+                            reason="empty_content",
+                            error_code="empty_content",
+                            expected_status="pending",
+                        )
+                        if (ch, cleaned_tgt) in pending_targets:
+                            pending_targets.remove((ch, cleaned_tgt))
+        if not deliverable_targets:
+            return False
+        if is_personal_private_thread:
+            dm_targets = deliverable_targets
+        else:
+            targets = deliverable_targets
+
         message_text = format_notify_message(
             classification,
             verdict_word=verdict_word or None,

@@ -629,6 +629,18 @@ async def _after_settling(
             if upstream_webhook_result is not None
             else (row.get("delivery_result") if isinstance(row, dict) else None)
         )
+        # DALTON-HOOK(dalton-notify): do not treat the settlement empty-after-tools placeholder as deliverable body text
+        from src.dalton.channels.deliverable_text import AUTOMATION_EMPTY_AFTER_TOOLS_SUMMARY
+
+        raw_excerpt = row.get("result_excerpt") if isinstance(row, dict) else None
+        if (
+            not (isinstance(final_text, str) and final_text.strip())
+            and isinstance(raw_excerpt, str)
+            and raw_excerpt.strip() == AUTOMATION_EMPTY_AFTER_TOOLS_SUMMARY
+        ):
+            notify_final_text = None
+        else:
+            notify_final_text = final_text or raw_excerpt
         # DALTON-HOOK(coverage-units): forward execution-entry unit stamp and version to notify dispatch
         await on_automation_settled(
             automation=automation,
@@ -636,7 +648,7 @@ async def _after_settling(
             thread_id=thread_id,
             run_id=run_id,
             workspace_id=workspace_id,
-            final_text=final_text or (row.get("result_excerpt") if isinstance(row, dict) else None),
+            final_text=notify_final_text,
             coverage_unit_id=row.get("coverage_unit_id") if isinstance(row, dict) else None,
             coverage_unit_version=row.get("coverage_unit_version") if isinstance(row, dict) else None,
             execution_delivery=exec_delivery,

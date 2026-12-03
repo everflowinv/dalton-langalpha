@@ -164,13 +164,13 @@ Guidepoint 只返回摘录，没有全文，也没有翻页游标。`ok: false` 
 
 ## 取数
 
-<!-- DALTON_CAP:batch4_connectors -->AlphaEngine / 业绩会转写（`dalton_alphaengine`）、SEC（`dalton_sec`）与 Guidepoint（`dalton_guidepoint`）均在 ExecuteCode 里调用对应独立连接器：`from tools import dalton_alphaengine`、`from tools import dalton_sec`、`from tools import dalton_guidepoint`。`web_search`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
-<!-- DALTON_CAP_ELSE -->`research` 与 `finance`（AlphaEngine、业绩会转写 transcript、SEC）只在 ExecuteCode 里调用：`from tools.researchdata import research`，`from tools.researchdata import finance`；Guidepoint 在 ExecuteCode 里调用独立连接器：`from tools import dalton_guidepoint`（`dalton_guidepoint.search_library(...)`）。`web_search`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
+<!-- DALTON_CAP:batch4_connectors -->AlphaEngine / 业绩会转写（`dalton_alphaengine`）、SEC（`dalton_sec`）与 Guidepoint（`dalton_guidepoint`）均在 ExecuteCode 里调用对应独立连接器：`from tools import dalton_alphaengine`、`from tools import dalton_sec`、`from tools import dalton_guidepoint`。`WebSearch`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
+<!-- DALTON_CAP_ELSE -->`research` 与 `finance`（AlphaEngine、业绩会转写 transcript、SEC）只在 ExecuteCode 里调用：`from tools.researchdata import research`，`from tools.researchdata import finance`；Guidepoint 在 ExecuteCode 里调用独立连接器：`from tools import dalton_guidepoint`（`dalton_guidepoint.search_library(...)`）。`WebSearch`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
 <!-- /DALTON_CAP -->
-`web_search` 只传 `query`、`start_date`、`end_date`。日期用 `YYYY-MM-DD` 的具体日子。不要传 `date_after`、`date_before`、`freshness`、`country`、`language`、`domain_filter`、`count`、`time_range`、`topic`。
+`WebSearch` 只传 `query`、`start_date`、`end_date`。日期用 `YYYY-MM-DD` 的具体日子。不要传 `date_after`、`date_before`、`freshness`、`country`、`language`、`domain_filter`、`count`、`time_range`、`topic`。
 
 ```python
-web_search(
+WebSearch(
     query="Cloudflare earnings 8-K",
     start_date="2026-11-07",
     end_date="2026-11-13",
@@ -286,7 +286,7 @@ research(
 
 ## 补库步骤
 
-0. 先读本文件的研究口径和命令，再跑 `self-test`。只有 `self-test` 失败、CLI 本身报错无法继续、工作区不可写、同一原因连续影响 3 家及以上公司（例如 `web_search` 整体不可用、额度用完）这类全局问题才整轮立即停止，调用 `automation_report` 提交 `failure_text`（不超过 2000 字），最终回复只写 `NO_REPLY`。单家公司取数或读取失败时，用 `mark-gap` 登记该公司缺口并继续处理其余公司，并在补库日志里列出这些公司。成功时不调用 `automation_report`。
+0. 先读本文件的研究口径和命令，再跑 `self-test`。只有 `self-test` 失败、CLI 本身报错无法继续、工作区不可写、同一原因连续影响 3 家及以上公司（例如 `WebSearch` 整体不可用、额度用完）这类全局问题才整轮立即停止，调用 `automation_report` 提交 `failure_text`（不超过 2000 字），最终回复只写 `NO_REPLY`。单家公司取数或读取失败时，用 `mark-gap` 登记该公司缺口并继续处理其余公司，并在补库日志里列出这些公司。成功时不调用 `automation_report`。
 
 ```bash
 python3 .agents/skills/dalton-ai-app-weekly-monitor/scripts/ai_application_weekly_monitor_cli.py \
@@ -301,7 +301,7 @@ python3 .agents/skills/dalton-ai-app-weekly-monitor/scripts/ai_application_weekl
   --ticker NET
 ```
 
-1. 窗口：上周五 15:00 Asia/Hong_Kong 至现在。读覆盖池，用 `web_search` 查发布证据（港股看披露易，A 股看巨潮，美股看公司 IR（投资者关系网站）或 SEC 8-K），筛出窗口内已发布业绩的候选公司；再对每家候选公司用 `company-history --ticker <TICKER>` 核对库里是否已有该期记录（文件不存在时按空处理），列出库里还没有该期记录的公司。检索成功但找不到发布证据的公司不入库、不 `mark-gap`，补库日志写「未出业绩」；`web_search` 调用本身报错（如额度用完、服务不可用）时，这家公司记为单家公司取数失败（补库日志里与「未出业绩」分开列），按第 0 步规则处理。不要使用 firecrawl。
+1. 窗口：上周五 15:00 Asia/Hong_Kong 至现在。读覆盖池，用 `WebSearch` 查发布证据（港股看披露易，A 股看巨潮，美股看公司 IR（投资者关系网站）或 SEC 8-K），筛出窗口内已发布业绩的候选公司；再对每家候选公司用 `company-history --ticker <TICKER>` 核对库里是否已有该期记录（文件不存在时按空处理），列出库里还没有该期记录的公司。检索成功但找不到发布证据的公司不入库、不 `mark-gap`，补库日志写「未出业绩」；`WebSearch` 调用本身报错（如额度用完、服务不可用）时，这家公司记为单家公司取数失败（补库日志里与「未出业绩」分开列），按第 0 步规则处理。不要使用 firecrawl。
 2. 期间标签：美股按财季截止日所在的日历季度，7 月至 9 月截止写 `2026Q3`，4 月至 6 月截止写 `2026Q2`。港股中期写 `2026H1`，全年写 `2026FY`。A 股半年报先看该公司 2025 年记录用的是 `2025Q2` 那种 Q2 还是 H1，保持一致。
 3. 每家至少一条 `add-fundamental`：非美元列报同时给 `--currency`、`--total-revenue-orig-mn`、`--total-revenue-usd-mn`。同比抄公告。有则加 cRPO（当前剩余履约义务）、RPO（剩余履约义务）、净留存率（NRR）、大客户数。`--quote` 抄含该数字的原句。并表打 `--includes-ma` 与 `--ma-note`。公告里单列的 AI 收入、ARR（年化经常性收入）、用户或调用量，每个数字一条 `add-metric`，财务与比率指标必填 `--ai-basis`。管理层把增长或下滑归到 AI 上的原话用 `add-attribution`。没有原话不推定。单家公司取数或读取失败时，用 `mark-gap` 登记该公司缺口（`--reason` 选 `source_unavailable`，具体原因写进 `--note`，并填 `--checked-source`），继续处理其余公司。
 4. 每处理完 10 家，把股票代码（ticker）和记录数追加写入 `state/ai-app-weekly/temp/ai-app-db-refresh/log-2026-11-10.md`。

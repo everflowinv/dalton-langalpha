@@ -16,7 +16,7 @@ def test_every_schema_verdict_has_a_label():
 
 
 def test_label_falls_back_to_given_text():
-    assert verdict_label_zh("no_change") == "论点不变"
+    assert verdict_label_zh("no_change") == "维持原看法"
     assert verdict_label_zh("技术面偏多") == "技术面偏多"
     assert verdict_label_zh(None) == ""
 
@@ -28,6 +28,6 @@ def test_card_shows_chinese_and_keeps_header_colour():
     assert classification is not None
     card = build_feishu_notify_card(classification, verdict_word="THESIS_WEAKENED")
     text = json.dumps(card, ensure_ascii=False)
-    assert "论点削弱" in text
+    assert "原看法削弱" in text
     assert "THESIS_WEAKENED" not in text
     assert card["header"]["template"] == map_verdict_to_header_template("THESIS_WEAKENED")

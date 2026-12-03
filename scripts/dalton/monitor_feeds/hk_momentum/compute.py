@@ -76,7 +76,7 @@ def load_panel(
     *,
     required_codes: set[str] | None = None,
     universe_df: pd.DataFrame | None = None,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     uni_csv = state_dir / "universe.csv"
     if universe_df is not None:
         uni_all = universe_df.copy()
@@ -100,6 +100,7 @@ def load_panel(
                 load_codes.append(c)
                 seen.add(c)
     closes: dict[str, pd.Series] = {}
+    raw_closes: dict[str, pd.Series] = {}
     turns: dict[str, pd.Series] = {}
     for code in load_codes:
         p = hist_dir / f"{code}.csv"
@@ -113,12 +114,19 @@ def load_panel(
             continue
         df = df.drop_duplicates("date").set_index("date")
         closes[code] = df["close"]
+        if "raw_close" in df.columns:
+            rc = pd.to_numeric(df["raw_close"], errors="coerce")
+            # Keep gaps empty so the unadjusted series carries its own last price.
+            raw_closes[code] = rc.where(rc > 0) if (rc > 0).any() else df["close"]
+        else:
+            raw_closes[code] = df["close"]
         turns[code] = df["turnover_wan"]
     px = pd.DataFrame(closes).sort_index()
+    unadj_px = pd.DataFrame(raw_closes).reindex(px.index)
     tv = pd.DataFrame(turns).reindex(px.index)
     valid = px.notna().sum(axis=1) >= max(50, 0.2 * px.shape[1])
-    px, tv = px[valid], tv[valid]
-    return uni, px, tv
+    px, unadj_px, tv = px[valid], unadj_px[valid], tv[valid]
+    return uni, px, tv, unadj_px
 
 
 def month_ends(
@@ -155,6 +163,8 @@ def momentum_scores(
     ggt_codes: set[str],
     *,
     excluded_codes: set[str] | None = None,
+    unadj_px_ff: pd.DataFrame | None = None,
+    spot_date: str | None = None,
 ) -> pd.DataFrame | None:
     if t_idx < 273:
         return None
@@ -167,6 +177,16 @@ def momentum_scores(
     ret12 = p_1m / p_13m - 1.0
     rets = window.iloc[-253:].pct_change()
     vol = rets.std() * math.sqrt(252)
+
+    screen_p = (
+        unadj_px_ff.iloc[t_idx].reindex(p_t.index).fillna(p_t)
+        if unadj_px_ff is not None
+        else p_t.copy()
+    )
+    if spot_date is not None and str(px_ff.index[t_idx]) == spot_date and "price" in uni.columns:
+        spot_s = pd.to_numeric(uni["price"], errors="coerce").reindex(screen_p.index)
+        valid_spot = spot_s.notna() & (spot_s > 0)
+        screen_p = screen_p.where(~valid_spot, spot_s)
 
     raw_win = raw_px.iloc[: t_idx + 1]
     bars_12m = raw_win.iloc[-252:].notna().sum()
@@ -185,7 +205,7 @@ def momentum_scores(
         listed
         & (bars_12m >= 151)
         & (last10 > 0)
-        & (p_t >= MIN_PRICE)
+        & (screen_p >= MIN_PRICE)
         & (tv_3m >= MIN_TURNOVER_WAN)
         & vol.notna()
         & (vol > 0.01)
@@ -196,7 +216,7 @@ def momentum_scores(
         elig = elig & (~px_ff.columns.astype(str).str.strip().str.zfill(5).isin(all_excl))
     df = pd.DataFrame(
         {
-            "price": p_t,
+            "price": screen_p,
             "ret6": ret6,
             "ret12": ret12,
             "vol": vol,
@@ -436,7 +456,7 @@ def compute_all(
     else:
         raise RuntimeError("缺少成分文件 universe.csv 且未获取到本次证券名单，无法计算动量指数")
 
-    uni, px, tv = load_panel(
+    uni, px, tv, unadj_px = load_panel(
         st_dir,
         required_codes=held_frozen_codes,
         universe_df=uni_all_df,
@@ -477,6 +497,7 @@ def compute_all(
         or (f"身份未确认排除 {len(excluded_sorted)} 只" if excluded_sorted else None)
     )
     px_ff = px.ffill()
+    unadj_px_ff = unadj_px.ffill()
     dates = list(px.index)
     if not dates:
         if uni.empty and not held_frozen_codes:
@@ -504,6 +525,10 @@ def compute_all(
     rebal_pos: list[int] = []
     rebal_info: dict[str, list[dict[str, Any]]] = {k: [] for k in idx_defs}
 
+    target_str = target_day.isoformat()
+    can_use_csv_spot, can_use_meta_suspended = spot_meta_state(uni_meta, target_str)
+    spot_date = target_str if can_use_csv_spot else None
+
     # Track completeness of month-end rebalances (non-empty selection for each index).
     rebal_incomplete = False
     for d in mes:
@@ -519,7 +544,15 @@ def compute_all(
             continue
 
         scores = momentum_scores(
-            px_ff, px, tv, uni, t_idx, ggt_codes, excluded_codes=excl_set
+            px_ff,
+            px,
+            tv,
+            uni,
+            t_idx,
+            ggt_codes,
+            excluded_codes=excl_set,
+            unadj_px_ff=unadj_px_ff,
+            spot_date=spot_date,
         )
         if scores is None:
             rebal_incomplete = True
@@ -554,9 +587,7 @@ def compute_all(
     if not rebal_pos:
         raise RuntimeError("没有满足动量选股条件的调仓日（候选池为空或样本不足）")
 
-    # Determine expected target trading day & verify raw un-ffilled coverage before freezing.
-    target_str = target_day.isoformat()
-    can_use_csv_spot, can_use_meta_suspended = spot_meta_state(uni_meta, target_str)
+    # Verify raw un-ffilled coverage before freezing.
     spot_info_by_code: dict[str, dict[str, Any]] = {}
     if can_use_csv_spot:
         for _, r in uni_all_df.iterrows():
@@ -669,21 +700,18 @@ def compute_all(
         code: str,
         d_chk: str,
     ) -> tuple[str, dict[str, Any] | None]:
-        """Classify a missing daily bar strictly from per-trading-day suspension records.
+        """Classify a missing daily bar on ``d_chk``.
 
-        A missing bar on ``d_chk`` is exempted ONLY when ``code`` has a confirmed
-        suspension record for ``d_chk`` AND every trading day after its last valid
-        close up to ``d_chk`` (including days before ``last_f_date``) is confirmed
-        suspended. The 21st suspended trading day is determined directly from that
-        verified trading-day span.
-
-        Returns:
-        - ``("carry", info)`` when credibly suspended for 1..MAX_SUSPENDED_TRADING_DAYS
-        - ``("remove", info)`` when credibly suspended for > MAX_SUSPENDED_TRADING_DAYS
-        - ``("missing", None)`` when not confirmed suspended or no prior valid close exists
+        - When ``code`` has a prior valid positive close AND every trading day in
+          ``(last_d, d_chk]`` has a confirmed suspension record:
+          - ``("carry", info)`` with ``reason="suspended"`` for 1..MAX_SUSPENDED_TRADING_DAYS
+          - ``("remove", info)`` with ``reason="suspended"`` for > MAX_SUSPENDED_TRADING_DAYS
+        - When ``code`` has a prior valid positive close without full per-day
+          suspension confirmation:
+          - ``("carry", info)`` with ``reason="missing_price"`` (never auto-removed)
+        - When ``code`` has no prior valid positive close at all:
+          - ``("missing", None)``
         """
-        if not _is_confirmed_suspended_on(code, d_chk):
-            return "missing", None
         if code not in px.columns:
             return "missing", None
         prior = px.loc[px.index < d_chk, code].dropna()
@@ -695,33 +723,40 @@ def compute_all(
                 last_d = str(prior.index[idx_i])
                 susp_span = trading_days_in_range("hk", last_d, d_chk)
                 gap = len(susp_span)
-                if gap <= 0:
-                    return "missing", None
-                # Every trading day in (last_d, d_chk] — including days before
-                # last_f_date — MUST have a per-day suspension confirmation.
-                for d_span in susp_span:
-                    if not _is_confirmed_suspended_on(code, d_span):
-                        return "missing", None
-                if 1 <= gap <= MAX_SUSPENDED_TRADING_DAYS:
-                    return "carry", {
-                        "code": code,
-                        "name": uni_name_lookup.get(code, code),
-                        "carried_close_date": last_d,
-                        "carried_close": round(val, 4),
-                        "suspended_trading_days": gap,
-                        "note": f"停牌，沿用 {last_d} 日收盘价",
-                    }
-                if gap > MAX_SUSPENDED_TRADING_DAYS:
+                confirmed_suspended = (
+                    gap > 0
+                    and _is_confirmed_suspended_on(code, d_chk)
+                    and all(_is_confirmed_suspended_on(code, d_span) for d_span in susp_span)
+                )
+                if confirmed_suspended:
+                    if 1 <= gap <= MAX_SUSPENDED_TRADING_DAYS:
+                        return "carry", {
+                            "code": code,
+                            "name": uni_name_lookup.get(code, code),
+                            "reason": "suspended",
+                            "carried_close_date": last_d,
+                            "carried_close": round(val, 4),
+                            "suspended_trading_days": gap,
+                            "note": f"停牌，沿用 {last_d} 日收盘价",
+                        }
                     return "remove", {
                         "code": code,
                         "name": uni_name_lookup.get(code, code),
+                        "reason": "suspended",
                         "carried_close_date": last_d,
                         "carried_close": round(val, 4),
                         "suspended_trading_days": gap,
                         "removal_effective_date": susp_span[MAX_SUSPENDED_TRADING_DAYS],
                         "note": "已停牌超过 20 个交易日，移出计算",
                     }
-                return "missing", None
+                return "carry", {
+                    "code": code,
+                    "name": uni_name_lookup.get(code, code),
+                    "reason": "missing_price",
+                    "carried_close_date": last_d,
+                    "carried_close": round(val, 4),
+                    "note": f"缺价，沿用 {last_d} 收盘价",
+                }
         return "missing", None
 
     rebal_dates_used: list[str] = [str(dates[rp]) for rp in rebal_pos]
@@ -1063,7 +1098,15 @@ def compute_all(
     history_stale = bool(history_stale_reasons)
 
     last_scores = momentum_scores(
-        px_ff, px, tv, uni, len(dates) - 1, ggt_codes, excluded_codes=excl_set
+        px_ff,
+        px,
+        tv,
+        uni,
+        len(dates) - 1,
+        ggt_codes,
+        excluded_codes=excl_set,
+        unadj_px_ff=unadj_px_ff,
+        spot_date=spot_date,
     )
     cons: dict[str, list[dict[str, Any]]] = {}
     for key in idx_defs:
@@ -1086,11 +1129,16 @@ def compute_all(
             }
             if c in susp_map:
                 carry = susp_map[c]
-                entry["suspended"] = True
+                carry_reason = carry.get("reason") or "suspended"
+                entry["reason"] = carry_reason
                 entry["carried_close_date"] = carry["carried_close_date"]
                 entry["carried_close"] = carry["carried_close"]
-                entry["suspended_trading_days"] = carry["suspended_trading_days"]
                 entry["suspended_note"] = carry["note"]
+                if carry_reason == "missing_price":
+                    entry["suspended"] = False
+                else:
+                    entry["suspended"] = True
+                    entry["suspended_trading_days"] = carry["suspended_trading_days"]
             detail.append(entry)
         detail.sort(key=lambda x: -(x["score"] if x["score"] is not None else -99.0))
         cons[key] = detail
@@ -1225,8 +1273,11 @@ def compute_all(
     }
     if frozen_exclusions:
         frozen_payload["rebalance_exclusions"] = frozen_exclusions
-    if uniq_suspended:
-        frozen_payload["suspended_on_last_date"] = sorted(uniq_suspended.keys())
+    confirmed_suspended_codes = sorted(
+        code for code, item in uniq_suspended.items() if item.get("reason") != "missing_price"
+    )
+    if confirmed_suspended_codes:
+        frozen_payload["suspended_on_last_date"] = confirmed_suspended_codes
     persisted_sbd = {
         d_k: sorted(codes)
         for d_k, codes in sorted(confirmed_suspended_by_date.items())

@@ -2972,3 +2972,116 @@ def test_ops_shell_scripts_bash_syntax() -> None:
             check=False,
         )
         assert proc.returncode == 0, f"{script.name}: {proc.stderr}"
+
+
+def test_env_path_expands_home_vars_in_python_and_common_sh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`${HOME}` and `~` in ops env files expand to real paths without creating a literal `${HOME}` dir."""
+    from scripts.dalton.ops.prod import local_backup_set
+
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.chdir(workdir)
+
+    offsite_env = fake_home / "offsite-backup.env"
+    offsite_env.write_text(
+        'DALTON_BACKUP_ALERTS_FILE="${HOME}/Library/Logs/dalton-offsite-backup-alerts.log"\n',
+        encoding="utf-8",
+    )
+    gw_env = fake_home / "channel-gateway.env"
+    gw_env.write_text(
+        'DALTON_OPS_ALERTS_FILE="${HOME}/Library/Logs/ops-alerts.log"\n',
+        encoding="utf-8",
+    )
+
+    # 1. backup_lib.read_env_path_from_file & resolve_alerts_target expand ${HOME} and ~
+    assert backup_lib.read_env_path_from_file(offsite_env, "DALTON_BACKUP_ALERTS_FILE") == (
+        fake_home / "Library" / "Logs" / "dalton-offsite-backup-alerts.log"
+    )
+    target, warning = backup_lib.resolve_alerts_target(
+        backup_alerts_file="${HOME}/Library/Logs/direct-alert.log",
+    )
+    assert warning is None
+    assert target == fake_home / "Library" / "Logs" / "direct-alert.log"
+
+    gw_target, gw_warn = backup_lib.resolve_alerts_target(channel_gateway_env_file=gw_env)
+    assert gw_warn is None
+    assert gw_target == fake_home / "Library" / "Logs" / "ops-alerts.log"
+
+    # 2. local_backup_set.emit_missing_referenced_alert never creates literal `${HOME}` in cwd
+    written_target = local_backup_set.emit_missing_referenced_alert(
+        "MISSING_REF",
+        "1 missing object",
+        env={
+            "DALTON_OFFSITE_BACKUP_ENV_FILE": "${HOME}/offsite-backup.env",
+            "DALTON_CHANNEL_GATEWAY_ENV_FILE": "~/channel-gateway.env",
+        },
+    )
+    assert written_target == fake_home / "Library" / "Logs" / "dalton-offsite-backup-alerts.log"
+    assert written_target.is_file()
+    assert not (workdir / "${HOME}").exists()
+
+    # 3. _common.sh load_offsite_backup_env & backup_lib expand all ${HOME}, $HOME, and ~ prefixed vars uniformly
+    single_quoted_env = fake_home / "single-quoted.env"
+    single_quoted_env.write_text(
+        "DALTON_BACKUP_ALERTS_FILE='${HOME}/Library/Logs/single-quoted-alerts.log'\n"
+        "DALTON_OFFSITE_BACKUP_LOG_FILE='~/Library/Logs/single-quoted.log'\n"
+        "DALTON_CONFIG_BACKUP_REPO_DIR='${HOME}/Backups/dalton-config-repo'\n"
+        "DALTON_PROD_CHECKOUT_DIR='$HOME/Projects/dalton-langalpha'\n"
+        "DALTON_USER_CONFIG_DIR='~/.config/dalton'\n"
+        "INTERNAL_SERVICE_TOKEN='tok$HOME-untouched'\n",
+        encoding="utf-8",
+    )
+    assert backup_lib._read_env_var_from_file(single_quoted_env, "DALTON_CONFIG_BACKUP_REPO_DIR") == str(
+        fake_home / "Backups" / "dalton-config-repo"
+    )
+    assert backup_lib._read_env_var_from_file(single_quoted_env, "DALTON_PROD_CHECKOUT_DIR") == str(
+        fake_home / "Projects" / "dalton-langalpha"
+    )
+    assert backup_lib._read_env_var_from_file(single_quoted_env, "DALTON_USER_CONFIG_DIR") == str(
+        fake_home / ".config" / "dalton"
+    )
+    assert (
+        backup_lib._read_env_var_from_file(single_quoted_env, "INTERNAL_SERVICE_TOKEN")
+        == "tok$HOME-untouched"
+    )
+
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                f'source "{OPS_DIR / "_common.sh"}" && load_offsite_backup_env && '
+                'printf "%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n" '
+                '"${DALTON_BACKUP_ALERTS_FILE}" '
+                '"${DALTON_OFFSITE_BACKUP_LOG_FILE}" '
+                '"${DALTON_CONFIG_BACKUP_REPO_DIR}" '
+                '"${DALTON_PROD_CHECKOUT_DIR}" '
+                '"${DALTON_USER_CONFIG_DIR}" '
+                '"${INTERNAL_SERVICE_TOKEN}"'
+            ),
+        ],
+        env={
+            **os.environ,
+            "HOME": str(fake_home),
+            "DALTON_OFFSITE_BACKUP_ENV_FILE": "${HOME}/single-quoted.env",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.strip().splitlines()
+    assert lines == [
+        str(fake_home / "Library" / "Logs" / "single-quoted-alerts.log"),
+        str(fake_home / "Library" / "Logs" / "single-quoted.log"),
+        str(fake_home / "Backups" / "dalton-config-repo"),
+        str(fake_home / "Projects" / "dalton-langalpha"),
+        str(fake_home / ".config" / "dalton"),
+        "tok$HOME-untouched",
+    ]

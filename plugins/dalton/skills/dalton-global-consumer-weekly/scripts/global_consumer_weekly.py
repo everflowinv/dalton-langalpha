@@ -1147,11 +1147,11 @@ def cmd_plan(args):
     comm_entry = _resolve_plan_entry("dalton_community")
     sec_entry = _resolve_plan_entry("dalton_sec")
     if ae_entry == "dedicated":
-        ae_next = "web_search(query, start_date, end_date)；点名公司的卖方用 dalton_alphaengine.search_library(query=中文名, start=..., end=..., limit=..., params={\"sort\": \"relevance\", \"document_categories\": [\"foreign_report\"]})，再 dalton_alphaengine.get_document。主题检索才传 industry_names。带 query 时 sort 只用 relevance"
+        ae_next = "WebSearch(query=..., start_date=..., end_date=...)；点名公司的卖方用 dalton_alphaengine.search_library(query=中文名, start=..., end=..., limit=..., params={\"sort\": \"relevance\", \"document_categories\": [\"foreign_report\"]})，再 dalton_alphaengine.get_document。主题检索才传 industry_names。带 query 时 sort 只用 relevance"
     elif ae_entry == "legacy":
-        ae_next = "web_search(query, start_date, end_date)；点名公司的卖方用 research(route=\"alphaengine\", operation=\"search_library\", query=中文名, start, end, limit, params={\"sort\": \"relevance\", \"document_categories\": [\"foreign_report\"]})，再 get_document。主题检索才传 industry_names。带 query 时 sort 只用 relevance"  # b3b_steady-compat
+        ae_next = "WebSearch(query=..., start_date=..., end_date=...)；点名公司的卖方用 research(route=\"alphaengine\", operation=\"search_library\", query=中文名, start, end, limit, params={\"sort\": \"relevance\", \"document_categories\": [\"foreign_report\"]})，再 get_document。主题检索才传 industry_names。带 query 时 sort 只用 relevance"  # b3b_steady-compat
     else:
-        ae_next = "web_search(query, start_date, end_date)；当前未挂载 dalton_alphaengine 且旧桥不可用，跳过卖方库检索并在正文记录缺口"
+        ae_next = "WebSearch(query=..., start_date=..., end_date=...)；当前未挂载 dalton_alphaengine 且旧桥不可用，跳过卖方库检索并在正文记录缺口"
     if comm_entry == "dedicated":
         comm_next = "dalton_community.last30days(query=..., days=7, plan={\"subqueries\": [{\"search_query\": ..., \"ranking_query\": ...}]})"
     elif comm_entry == "legacy":

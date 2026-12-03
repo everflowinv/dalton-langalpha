@@ -48,7 +48,7 @@ describe('daltonSetup candidate list & background defaults', () => {
       'claude-opus-5-5-oauth',
       'gemini-4-carbon-medium-oauth',
       'gemini-4-neon-high-oauth',
-      'gemini-4-argon-high-oauth',
+      'claude-sonnet-5-5-high-oauth',
     ];
     expect(resolveDaltonSetupCandidates(available)).toEqual([
       'gemini-4-neon-high-oauth',
@@ -141,7 +141,7 @@ describe('daltonSetup candidate list & background defaults', () => {
     const allSlotModels = [
       'gemini-4-hydrogen-low-oauth',
       'gemini-4-hydrogen-high-oauth',
-      'gemini-4-argon-high-oauth',
+      'claude-sonnet-5-5-high-oauth',
       'gemini-4-neon-high-oauth',
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-oauth',
@@ -158,7 +158,7 @@ describe('daltonSetup candidate list & background defaults', () => {
           models: [
             'gemini-4-hydrogen-low-oauth',
             'gemini-4-hydrogen-high-oauth',
-            'gemini-4-argon-high-oauth',
+            'claude-sonnet-5-5-high-oauth',
             'gemini-4-carbon-medium-oauth',
             'gemini-4-neon-high-oauth',
             'claude-opus-5-5-medium-oauth',

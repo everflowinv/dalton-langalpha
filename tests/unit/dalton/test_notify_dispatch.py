@@ -81,27 +81,27 @@ async def test_classify_automation_four_categories_and_watch_delta_excluded() ->
     )
     assert c_t0 is not None
     assert c_t0.category == "earnings_t0"
-    assert c_t0.label_zh == "财报 T0 快讯"
+    assert c_t0.label_zh == "财报快讯"
     assert c_t0.scope == "GOOGL"
     assert c_t0.requires_non_no_change_verdict is False
 
     c_tp1 = classify_automation_for_notify({"name": "dalton-nvda-earn-2026q1-tp1"})
     assert c_tp1 is not None
     assert c_tp1.category == "earnings_tp1"
-    assert c_tp1.label_zh == "财报 T+1 深度"
+    assert c_tp1.label_zh == "财报深度点评"
     assert c_tp1.scope == "NVDA"
 
     c_move = classify_automation_for_notify({"name": "dalton-tsla-move-down"})
     assert c_move is not None
     assert c_move.category == "price_move"
-    assert c_move.label_zh == "重大股价异动"
+    assert c_move.label_zh == "股价异动"
     assert c_move.scope == "TSLA"
     assert c_move.requires_non_no_change_verdict is True
 
     c_tm3 = classify_automation_for_notify({"name": "dalton-msft-earn-2026q2-tm3"})
     assert c_tm3 is not None
     assert c_tm3.category == "earnings_tm3"
-    assert c_tm3.label_zh == "财报 T-3 前瞻"
+    assert c_tm3.label_zh == "财报前瞻"
     assert c_tm3.scope == "MSFT"
 
     c_weekly = classify_automation_for_notify({"name": "dalton-director-weekly"})
@@ -1202,8 +1202,8 @@ def test_format_notify_message_and_frontend_url_resolution(
         max_summary_chars=120,
     )
     lines_with_link = msg_with_link.splitlines()
-    assert lines_with_link[0] == "GOOGL · 财报 T0 快讯"
-    assert lines_with_link[1] == "结论：论点加强"
+    assert lines_with_link[0] == "GOOGL · 财报快讯"
+    assert lines_with_link[1] == "结论：原看法增强"
     assert lines_with_link[-1] == "https://dalton.example.com/chat/t/thread-789"
 
     msg_without_link = format_notify_message(
@@ -1586,11 +1586,16 @@ def test_feishu_card_schema_2_0_real_sentences_truncation_and_behaviors_button()
     )
     assert card_with_btn["schema"] == "2.0"
     elements = card_with_btn["body"]["elements"]
+    markdown_contents = [
+        el["content"] for el in elements if el.get("tag") == "markdown"
+    ]
+    assert any(c.startswith("**下一步关注**\n") for c in markdown_contents)
+    assert not any(c.startswith("**下一步验证**\n") for c in markdown_contents)
     btn_el = elements[-1]
     assert "url" not in btn_el
     assert btn_el == {
         "tag": "button",
-        "text": {"tag": "plain_text", "content": "在 Dalton 中打开"},
+        "text": {"tag": "plain_text", "content": "查看完整内容"},
         "type": "primary",
         "behaviors": [
             {
@@ -1630,7 +1635,7 @@ def test_feishu_card_schema_2_0_real_sentences_truncation_and_behaviors_button()
     assert card_only_header_and_btn["body"]["elements"] == [
         {
             "tag": "button",
-            "text": {"tag": "plain_text", "content": "在 Dalton 中打开"},
+            "text": {"tag": "plain_text", "content": "查看完整内容"},
             "type": "primary",
             "behaviors": [
                 {
@@ -2513,12 +2518,16 @@ async def test_resolve_and_populate_automation_notify_state_custom_routed_and_bu
     custom_id = str(uuid4())
     custom_auto = {"automation_id": custom_id, "name": "Morning Macro Digest"}
 
-    # Unrouted -> (None, False, None); explicit empty route [] -> still ("custom", True, "default")
+    # Unrouted personal custom task defaults to ("custom", False, "default") so detail pane shows the toggle off;
+    # explicit empty route [] -> ("custom", True, "default")
     assert resolve_automation_notify_state(custom_auto, {}, {}) == (
-        None,
+        "custom",
         False,
-        None,
+        "default",
     )
+    assert resolve_automation_notify_state(
+        custom_auto, {f"automation:{custom_id}": True}, {}
+    ) == ("custom", True, "task")
     assert resolve_automation_notify_state(
         custom_auto, {}, {f"automation:{custom_id}": []}
     ) == ("custom", True, "default")
@@ -2622,6 +2631,142 @@ async def test_resolve_and_populate_automation_notify_state_custom_routed_and_bu
         "target_removed",
         [],
     )
+
+
+@pytest.mark.asyncio
+async def test_unrouted_personal_custom_task_populates_custom_default_off_and_excludes_patrols() -> None:
+    """New personal custom tasks without routes return category='custom', effective=False,
+    while the 4 background patrol patterns stay excluded (None, False, None)."""
+    from src.dalton.notify.dispatch import (
+        evaluate_user_notify_eligibility,
+        resolve_dalton_notify_routes,
+    )
+
+    for patrol_name in (
+        "dalton-nvda-watch",
+        "dalton-nvda-delta",
+        "dalton-director-daily",
+        "dalton-data-health",
+    ):
+        assert resolve_automation_notify_state(
+            {"automation_id": str(uuid4()), "name": patrol_name}, {}, {}
+        ) == (None, False, None)
+
+    now = datetime.now(UTC)
+    new_custom_id = str(uuid4())
+    resp_new = AutomationResponse.model_validate(
+        {
+            "automation_id": new_custom_id,
+            "user_id": "u-1",
+            "name": "My Daily Portfolio Check",
+            "trigger_type": "cron",
+            "cron_expression": "0 8 * * 1-5",
+            "timezone": "Asia/Shanghai",
+            "instruction": "Summarize portfolio moves.",
+            "thread_strategy": "new",
+            "status": "active",
+            "max_failures": 3,
+            "failure_count": 0,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    await populate_automation_notify_state(
+        "u-1",
+        [resp_new],
+        resolve_overrides_fn=create_autospec(
+            resolve_dalton_notify_overrides, return_value={}
+        ),
+        resolve_routes_fn=create_autospec(
+            resolve_dalton_notify_routes, return_value={}
+        ),
+    )
+    assert resp_new.dalton_notify_category == "custom"
+    assert resp_new.dalton_notify_effective is False
+    assert resp_new.dalton_notify_source == "default"
+    assert resp_new.dalton_notify_route_targets == []
+
+    # Even if toggled on without a route, delivery stays gated until a route is saved.
+    allowed, reason, targets = await evaluate_user_notify_eligibility(
+        "u-1",
+        {"automation_id": new_custom_id, "name": "My Daily Portfolio Check"},
+        resolve_enabled_fn=create_autospec(
+            resolve_dalton_notify_enabled, return_value=True
+        ),
+        resolve_overrides_fn=create_autospec(
+            resolve_dalton_notify_overrides,
+            return_value={f"automation:{new_custom_id}": True},
+        ),
+        resolve_targets_fn=create_autospec(
+            resolve_dalton_notify_targets,
+            return_value=["feishu:user:ou_me_1"],
+        ),
+        resolve_routes_fn=create_autospec(
+            resolve_dalton_notify_routes, return_value={}
+        ),
+        is_admin_fn=create_autospec(
+            resolve_dalton_notify_enabled, return_value=False
+        ),
+    )
+    assert (allowed, reason, targets) == (False, "toggle_off", [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_body", [None, "", "   \n\t  "])
+async def test_on_automation_settled_skips_empty_body_and_marks_skipped(
+    empty_body: str | None,
+) -> None:
+    """When a completed run produces no body text, skip push and record skipped/empty_content."""
+    from src.dalton.notify.dispatch import resolve_dalton_notify_routes
+
+    claim_fn = create_autospec(claim_target_delivery, return_value=True)
+    mark_fn = create_autospec(mark_target_delivery, return_value=True)
+    post_fn = create_autospec(
+        post_bridge_notify,
+        return_value={"ok": True, "results": [{"target": "feishu:user:ou_1", "ok": True}]},
+    )
+
+    pushed = await on_automation_settled(
+        automation={
+            "automation_id": str(uuid4()),
+            "name": "dalton-googl-earn-2026q1-t0",
+            "user_id": "u-1",
+        },
+        execution_id="exec-empty-body",
+        thread_id="th-empty-body",
+        final_text=empty_body,
+        resolve_enabled_fn=create_autospec(
+            resolve_dalton_notify_enabled, return_value=True
+        ),
+        resolve_overrides_fn=create_autospec(
+            resolve_dalton_notify_overrides, return_value={}
+        ),
+        resolve_targets_fn=create_autospec(
+            resolve_dalton_notify_targets, return_value=["feishu:user:ou_1"]
+        ),
+        resolve_routes_fn=create_autospec(
+            resolve_dalton_notify_routes, return_value={}
+        ),
+        is_admin_fn=create_autospec(
+            resolve_dalton_notify_enabled, return_value=False
+        ),
+        get_verdict_fn=create_autospec(get_verdict_for_execution, return_value=None),
+        claim_target_fn=claim_fn,
+        mark_target_fn=mark_fn,
+        post_notify_fn=post_fn,
+        frontend_url_fn=create_autospec(
+            get_dalton_frontend_url, return_value="https://dalton.example.com"
+        ),
+    )
+
+    assert pushed is False
+    post_fn.assert_not_called()
+    claim_fn.assert_awaited_once()
+    mark_fn.assert_awaited_once()
+    assert mark_fn.await_args.kwargs["status"] == "skipped"
+    assert mark_fn.await_args.kwargs["error_code"] == "empty_content"
+    assert mark_fn.await_args.kwargs["reason"] == "empty_content"
+    assert mark_fn.await_args.kwargs["expected_status"] == "pending"
 
 
 
@@ -3048,3 +3193,155 @@ async def test_completion_notify_card_strips_numeric_and_ticker_inline_code_but_
         else post_fn.await_args.args[2]
     )
     assert sent_card == card
+
+
+def test_display_scope_only_maps_home_for_portfolio_review_categories() -> None:
+    """Only portfolio-wide review tasks display Home as 全组合; custom and single-stock keep original."""
+    from src.dalton.notify.dispatch import NotifyClassification
+
+    weekly = NotifyClassification("director_weekly", "每周复盘", "Home")
+    calendar = NotifyClassification("earnings_calendar", "财报日历周报", "Home")
+    custom_home = NotifyClassification("custom", "定时任务", "Home")
+    single_fallback = NotifyClassification("earnings_t0", "财报快讯", "Home")
+    single_ticker = NotifyClassification("earnings_t0", "财报快讯", "TME")
+
+    assert build_feishu_notify_card(weekly)["header"]["title"]["content"] == "全组合 · 每周复盘"
+    assert (
+        build_feishu_notify_card(calendar)["header"]["title"]["content"]
+        == "全组合 · 财报日历周报"
+    )
+    assert (
+        build_feishu_notify_card(custom_home)["header"]["title"]["content"]
+        == "Home · 定时任务"
+    )
+    assert (
+        build_feishu_notify_card(single_fallback)["header"]["title"]["content"]
+        == "Home · 财报快讯"
+    )
+    assert (
+        build_feishu_notify_card(single_ticker)["header"]["title"]["content"]
+        == "TME · 财报快讯"
+    )
+    assert format_notify_message(weekly).splitlines()[0] == "全组合 · 每周复盘"
+    assert format_notify_message(custom_home).splitlines()[0] == "Home · 定时任务"
+
+
+def test_section_parsing_preserves_original_aliases_and_only_renames_card_display() -> None:
+    """No new input heading aliases (e.g. 接下来看什么 stays in previous section); card displays 下一步关注."""
+    md = (
+        "## 结论\n核心结论。\n\n"
+        "## 接下来看什么\n继续留在结论正文中。\n\n"
+        "## 下一步验证\n关注下季财报指引。\n"
+    )
+    sections = extract_card_sections(md)
+    assert [s[0] for s in sections] == ["结论", "下一步验证"]
+    assert "## 接下来看什么" in sections[0][1]
+    assert "继续留在结论正文中。" in sections[0][1]
+
+    c_move = classify_automation_for_notify({"name": "dalton-tme-move-up"})
+    assert c_move is not None
+    card = build_feishu_notify_card(c_move, verdict_word="NO_CHANGE", final_text=md)
+    md_blocks = [
+        el["content"]
+        for el in card["body"]["elements"]
+        if el.get("tag") == "markdown"
+    ]
+    assert any(b.startswith("**下一步关注**\n关注下季财报指引。") for b in md_blocks)
+    assert not any(b.startswith("**下一步验证**\n") for b in md_blocks)
+
+
+def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
+    """metadata.dalton_kind takes precedence over task name regex; legacy name regex stays as fallback."""
+    from src.dalton.autonomy.schedule import infer_dalton_kind_from_name
+
+    # Renamed task with explicit metadata.dalton_kind classifies via dalton_kind (no name guess).
+    c_renamed = classify_automation_for_notify(
+        {
+            "name": "custom-nvda-q3-flash",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
+        }
+    )
+    assert c_renamed is not None
+    assert c_renamed.category == "earnings_t0"
+    assert c_renamed.scope == "NVDA"
+
+    # When metadata.dalton_kind disagrees with legacy name pattern, dalton_kind wins.
+    c_override = classify_automation_for_notify(
+        {
+            "name": "dalton-googl-earn-2026q1-t0",
+            "metadata": {"dalton_kind": "earnings_tp1", "ticker": "GOOGL"},
+        }
+    )
+    assert c_override is not None
+    assert c_override.category == "earnings_tp1"
+    assert c_override.scope == "GOOGL"
+
+    # Tagged automation is classified by dalton_kind even if its name matches legacy exclusion regex.
+    c_tagged_watch_name = classify_automation_for_notify(
+        {
+            "name": "dalton-nvda-watch",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
+        }
+    )
+    assert c_tagged_watch_name is not None
+    assert c_tagged_watch_name.category == "earnings_t0"
+    assert c_tagged_watch_name.scope == "NVDA"
+
+    # Legacy untagged automation still respects name exclusion.
+    assert classify_automation_for_notify({"name": "dalton-nvda-watch", "metadata": {}}) is None
+
+    # Excluded or unrecognized dalton_kind never falls through to legacy name regexes.
+    assert (
+        classify_automation_for_notify(
+            {
+                "name": "dalton-googl-earn-2026q1-t0",
+                "metadata": {"dalton_kind": "company_watch"},
+            }
+        )
+        is None
+    )
+    assert (
+        classify_automation_for_notify(
+            {
+                "name": "dalton-googl-earn-2026q1-t0",
+                "metadata": {"dalton_kind": "unrecognized_kind"},
+            }
+        )
+        is None
+    )
+
+    # Ticker falls back to name slug (including hyphenated tickers like BRK-B) when metadata.ticker is absent.
+    c_no_ticker = classify_automation_for_notify(
+        {
+            "name": "dalton-tsla-move-up",
+            "metadata": {"dalton_kind": "price_move"},
+        }
+    )
+    assert c_no_ticker is not None
+    assert c_no_ticker.category == "price_move"
+    assert c_no_ticker.scope == "TSLA"
+
+    c_brk_b = classify_automation_for_notify(
+        {
+            "name": "dalton-brk-b-earn-fy26q3-t0",
+            "metadata": {"dalton_kind": "earnings_t0"},
+        }
+    )
+    assert c_brk_b is not None
+    assert c_brk_b.category == "earnings_t0"
+    assert c_brk_b.scope == "BRK-B"
+
+    # Schedule-side inference stamps canonical dalton_kind for unambiguous managed dalton-* tasks only.
+    assert infer_dalton_kind_from_name("dalton-nvda-earn-26q3-tm3") == "earnings_tm3"
+    assert infer_dalton_kind_from_name("dalton-nvda-earn-26q3-t0") == "earnings_t0"
+    assert infer_dalton_kind_from_name("dalton-nvda-earn-26q3-tp1") == "earnings_tp1"
+    assert infer_dalton_kind_from_name("dalton-brk-b-earn-fy26q3-t0") == "earnings_t0"
+    assert infer_dalton_kind_from_name("dalton-brk-b-move-up") == "price_move"
+    assert infer_dalton_kind_from_name("dalton-tsla-move-up") == "price_move"
+    assert infer_dalton_kind_from_name("dalton-earnings-calendar") == "calendar"
+    assert infer_dalton_kind_from_name("dalton-director-weekly") == "director_weekly"
+    assert infer_dalton_kind_from_name("dalton-sector-ai-agenda") == "sector_watch"
+    assert infer_dalton_kind_from_name("dalton-sector-ai-delta") == "sector_delta"
+    assert infer_dalton_kind_from_name("dalton-my-portfolio-watch") is None
+    assert infer_dalton_kind_from_name("dalton-nvda-watch") is None
+    assert infer_dalton_kind_from_name("dalton-nvda-delta") is None

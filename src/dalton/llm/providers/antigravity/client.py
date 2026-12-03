@@ -239,7 +239,7 @@ def _normalize_thinking_level(value: Any) -> Optional[str]:
 
 
 def _derive_thinking_level(model: str) -> Optional[str]:
-    """Thinking level from the catalog's suffixed model id (gemini-4-argon-high, gemini-4-hydrogen-xhigh)."""
+    """Thinking level from the catalog's suffixed model id (gemini-4-neon-high, gemini-4-hydrogen-xhigh)."""
     match = re.search(r"-(extra-low|low|medium|xhigh|high)$", model)
     if not match:
         return None
@@ -778,7 +778,7 @@ def _openai_tool_to_declaration(tool: dict) -> dict | None:
 class ChatAntigravity(BaseChatModel):
     """Chat model for Google Antigravity subscriptions (OAuth Bearer)."""
 
-    model: str = "gemini-4-argon-medium"
+    model: str = "gemini-4-neon-medium"
     api_key: SecretStr | None = Field(
         default=SecretStr(""),
         repr=False,

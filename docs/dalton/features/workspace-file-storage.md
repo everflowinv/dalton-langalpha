@@ -1,6 +1,11 @@
-# 工作区文件镜像改存对象存储设计（生产数据库瘦身 · r5）
+# 工作区文件镜像改存对象存储设计（生产数据库瘦身 · r6）
 
-本文档给出工作区文件镜像从 PostgreSQL（开源关系型数据库）内联列迁入 S3（Simple Storage Service，通用对象存储接口协议）兼容服务 MinIO（开源对象存储服务）的实施方案。内容涵盖上游读写机制、字节级流式脱敏下载、公司系统属主键映射、磁盘预检与 20 GB 存量迁出、两级回滚、`VACUUM`（死元组清理与空间回收命令）窗口、「先快照、后列版本」成套备份及 Standalone Core（独立核心安装形态）默认启用规则。
+> **当前状态（2026-12-01 复核更新）**
+> - **Batch 1（流式脱敏、属主键映射、私有桶收口、回填加固与一致性备份）**：已上线。
+> - **Batch 2（Everflow 生产存量迁出）**：已于 2026-12-01 完成，存量 **21.7 GB** 内联工作区文件已迁入本机 MinIO 主桶 `dalton-main`（失败 `0`）。
+> - **Batch 3（独立核心安装默认启用对象存储、混合主桶拓扑与备份恢复对齐）**：已完成开工前代码复核与配置收敛，可直接按 §7.1 四步计划开发（零数据库迁移，当前迁移链头 `d069`）。
+
+本文档给出工作区文件镜像从 PostgreSQL（开源关系型数据库）内联列迁入 S3（Simple Storage Service，通用对象存储接口协议）兼容服务 MinIO（开源对象存储服务）的实施方案。内容涵盖上游读写机制、字节级流式脱敏下载、公司系统属主键映射、磁盘预检与存量迁出、两级回滚、`VACUUM`（死元组清理与空间回收命令）窗口、「先快照、后列版本」成套备份及 Standalone Core（独立核心安装形态）默认启用规则。
 
 ---
 
@@ -16,7 +21,7 @@
 1. 上线「先导出数据库快照、后固定对象版本」并按快照归档转写终态作业目录的本机及异地成套备份（双形态共用同一协议），将异地 RPO（Recovery Point Objective，恢复点目标）统一收敛至 **<= 24 小时**；
 2. 补齐停机工作区与公开分享 `(100 MiB, 256 MiB]` 大文件流式读取、字节级流式脱敏、公司系统用户 `system:dalton-company` 存储键映射及同步上传失败有界内联兜底；
 3. 完成磁盘门禁预检、整套备份集冻存、无桶统计预检与 Canary（金丝雀，小范围先行验证样本）演练后，在线迁出存量 20 GB 内联字节并回收物理表空间；
-4. 在核心安装默认启用 `dalton-storage` 主桶，统一单模块配置解析与单一引用审计启动门禁。
+4. 在核心安装默认启用 `dalton-storage` 主桶，收敛支持内置 MinIO 与「外部 S3 兼容主桶 + 内置辅桶」两类拓扑，统一配置解析与全消费者备份恢复核验。
 
 ---
 
@@ -24,10 +29,10 @@
 
 ### 1.1 启用开关、同源解析与写入回退
 
-1. **单一配置解析模块（`src/dalton/storage_config.py`，供 `src/utils/storage/__init__.py:37-72`、`src/utils/storage/s3_client.py:84-86` 与双形态运维脚本共用）**：
-   - 新增纯标准库（可选用 PyYAML 解析 YAML〔数据序列化配置格式〕）模块 `src/dalton/storage_config.py`。运行时代码经 `# DALTON-HOOK(standalone-core)`（上游源码差异挂载点注释）与 `scripts/standalone/*.py` 导入该模块，`backup.sh` 与 `restore.sh` 调用该模块输出解析结果：
-     1. **`STORAGE_PROVIDER` 优先级与形态边界**：环境变量 `STORAGE_PROVIDER` 去空白转小写为 `"none"` 时直接关闭主存储；`agent_config.core.yaml` 写入 `storage: { provider: "" }`，解析返回三态 `(found_key=True, value="")` 覆盖根 `agent_config.yaml:208` 的 `"s3"` 并交由环境变量决定。核心安装的 `STORAGE_PROVIDER` 只接受 `"s3"` 和 `"none"`；`init.sh` 与启动检查遇到 `"oss"` 时退出并提示：「核心安装的主存储请用 S3 兼容服务（内置 MinIO 或外部 S3）」。
-     2. **桶名与端点旧别名解析顺序**：环境中已定义键 `"STORAGE_BUCKET_NAME"` 时，采用其去空白后的值（显式设为空串 `STORAGE_BUCKET_NAME=""` 时返回空并关闭主存储）；仅在 `"STORAGE_BUCKET_NAME"` 未定义时回退读取 `S3_BUCKET_NAME`，核心安装缺省补 `"dalton-storage"`（上游非核心安装的 `"oss"` 部署读取 `OSS_BUCKET_NAME`）。端点按同样顺序解析：优先读非空 `STORAGE_ENDPOINT_URL`，未设或为空时回退读取 `S3_ENDPOINT_URL`（`s3_client.py:86`），核心安装缺省补 `"http://minio:9000"`。
+1. **单一配置解析模块（`src/dalton/storage_config.py`，供 `src/utils/storage/__init__.py:52-60`、`src/utils/storage/s3_client.py:75-91` 与双形态运维脚本共用）**：
+   - 纯标准库（可选用 PyYAML 解析 YAML〔数据序列化配置格式〕）模块 `src/dalton/storage_config.py` 已上线。运行时代码经 `# DALTON-HOOK(standalone-core)`（上游源码差异挂载点注释）导入该模块：
+     1. **`STORAGE_PROVIDER` 优先级与形态边界**：环境变量 `STORAGE_PROVIDER` 去空白转小写为 `"none"` 时直接关闭主存储；`agent_config.core.yaml` 写入 `storage: { provider: "" }` 覆盖根 `agent_config.yaml:208` 的 `"s3"` 并交由环境变量决定（`src/dalton/storage_config.py:271-275` 已支持空串回退环境）。核心安装的 `STORAGE_PROVIDER` 只接受 `"s3"` 和 `"none"`；`init.sh`、`scripts/standalone/storage_config.py` 与后端启动检查（`src/dalton/auth/bootstrap.py:181`）遇到 `"oss"` 等其余值时直接退出并提示：「核心安装的主存储请用 S3 兼容服务（内置 MinIO 或外部 S3）」。
+     2. **核心安装统一使用标准 `STORAGE_*` 变量**：核心安装编排与运维脚本统一读取 `STORAGE_PROVIDER`、`STORAGE_ENDPOINT_URL`（默认 `"http://minio:9000"`）、`STORAGE_BUCKET_NAME`（默认 `"dalton-storage"`）、`STORAGE_ACCESS_KEY_ID`、`STORAGE_SECRET_ACCESS_KEY`、`STORAGE_REGION` 与 `STORAGE_ADDRESSING_STYLE`；关闭主存储统一写 `STORAGE_PROVIDER=none`。核心安装 `.env` 若出现旧别名 `S3_BUCKET_NAME`、`S3_ENDPOINT_URL` 或空串 `STORAGE_BUCKET_NAME=""`，`init.sh` 与 `scripts/standalone/storage_config.py` 在入口直接退出并提示改写为标准 `STORAGE_*` 或 `STORAGE_PROVIDER=none`（运行时 `src/dalton/storage_config.py` 保留上游旧别名兼容）。
 2. **传输模式（`src/utils/storage/__init__.py:79-108`、`src/server/services/persistence/transfer.py:249-284`）**：`STORAGE_BLOB_TRANSFER` 保持默认 `"auto"`，本地 Docker 沙箱自动解析为 `"relay"`（中继模式，由后端进程在沙箱与对象存储间流转字节，隔离沙箱与存储内网）。
 3. **写入回退开关与上传失败兜底（`src/server/services/persistence/backup.py:456, 594, 627`、`blobs.py:160-180, 614-756`）**：
    - **只改写入去向，保持扫描与历史上限**：`backup.py:456` 的 `blobs_on` 仍只等于 `is_storage_enabled()`，扫描上限 `scan_cap_bytes`、Git（分布式版本控制系统）历史上限 `history_cap_bytes`（`transfer.py:269-290`）、上传上限（`crud.py:1592-1595`）与扫描指纹全部保持不变。在 `backup.py:594, 627` 挂载 `# DALTON-HOOK(workspace-file-write-mode)` 读取 `DALTON_WSFILES_WRITE_INLINE_ONLY`（或 `workspace_files.write_inline_only`，默认 `false`）：置为 `1` 时，`<= INLINE_MAX_BYTES`（`100 MiB`）的普通文件（含原本会打包的小文件）写进数据库内联列；`> 100 MiB` 的文件与 `.git` 历史继续写主桶，既有指针行与其余消费者照常从主桶读取。
@@ -80,11 +85,11 @@
    - **编排与配额**：`COMPOSE_PROFILES=infra,storage`，`DALTON_MINIO_MEM_LIMIT=2g`（`docker-compose.dalton.yml:168`，核心安装默认 `1g`），`DALTON_BACKUP_DIR=/Volumes/EveSSD/Dalton/backups/pg`。
    - **主桶连接与访问边界**：`STORAGE_PROVIDER=s3`，`STORAGE_BUCKET_NAME=dalton-main`，`STORAGE_KEY_PREFIX=""`（`src/utils/storage/key_prefix.py:22`），容器内 `STORAGE_ENDPOINT_URL=http://minio:9000`（宿主机运维脚本用 `http://127.0.0.1:9000`），凭据复用 `MINIO_ROOT_*`，`STORAGE_REGION=us-east-1`，`STORAGE_ADDRESSING_STYLE=path`，`STORAGE_BLOB_TRANSFER=auto`，`STORAGE_BROWSER_UPLOADS=false`，`STORAGE_BROWSER_ENDPOINT_URL=""`，`STORAGE_PUBLIC_URL_BASE=${PUBLIC_APP_URL}/storage`。
 2. **桶策略、Bucket Versioning（存储桶版本控制）与分桶 Lifecycle（存储桶生命周期过期规则）**：
-   - 升级 `scripts/dalton/configure_minio.sh` 按桶分别幂等下发：
-     1. **访问控制与版本控制**：执行 `mc anonymous set none`；仅对 `dalton-main` 开放匿名 `s3:GetObject`（仅限当前版本，排除 `s3:GetObjectVersion`）读取 `<prefix>avatars/*`；`STORAGE_BROWSER_UPLOADS=false` 时跳过浏览器 `PUT` CORS（Cross-Origin Resource Sharing，跨域资源共享）强校验；两桶均开启 **Bucket Versioning（`Status=Enabled`）**，应用层删除发送无 `VersionId`（对象版本标识）请求生成删除标记，并保持 `MINIO_API_STALE_UPLOADS_EXPIRY=24h`。
-     2. **按桶区分生命周期规则**：
-        - **`dalton-main`（核心安装 `dalton-storage` 同理）配置三条规则**：① `<prefix>uploads/` 当前版本 2 天过期；② 全桶非当前版本 `NoncurrentVersionExpiration: 30 天`（保障本机拉取窗口与 14 天日备镜像池按需补拉）；③ `ExpiredObjectDeleteMarker: true` 清理孤立删除标记。
-        - **`dalton-asr`（核心安装 `chat-uploads` 同理）仅配置后两条规则**（非当前版本 30 天过期、清理孤立删除标记），保留 `uploads/{ws}/` 下的合法转写音频源（`src/dalton/services/transcriptions.py:203-206`）。
+   - 由 `src/dalton/storage_bucket_rules.py:624`（`apply_bucket_rules`）统一定义受管规则，供生产 `scripts/dalton/configure_minio.sh` 与核心安装 `scripts/standalone/minio_init.py` 共用幂等下发：
+     1. **访问控制与版本控制**：清空桶匿名策略；仅对主桶开放匿名 `s3:GetObject`（仅限当前版本，排除 `s3:GetObjectVersion`）读取 `<prefix>avatars/*`；`STORAGE_BROWSER_UPLOADS=false` 时跳过浏览器 `PUT` CORS（Cross-Origin Resource Sharing，跨域资源共享）强校验；内置桶均开启 **Bucket Versioning（`Status=Enabled`）**，应用层删除发送无 `VersionId`（对象版本标识）请求生成删除标记，并保持 `MINIO_API_STALE_UPLOADS_EXPIRY=24h`。
+     2. **按桶角色区分三条受管生命周期规则（`src/dalton/storage_bucket_rules.py:18-28, 151-205`）**：
+        - **主桶 `ROLE_MAIN`（Everflow `dalton-main`、核心安装 `dalton-storage`）**：① `<prefix>uploads/` 当前版本 2 天过期；② 全桶非当前版本 `NoncurrentVersionExpiration: 30 天`（保障本机拉取窗口与 14 天日备镜像池按需补拉）；③ `ExpiredObjectDeleteMarker: true` 清理孤立删除标记。
+        - **辅桶 `ROLE_SECONDARY`（Everflow `dalton-asr`、核心安装 `chat-uploads`）**：① `<prefix>transcriptions/` 当前版本 7 天过期（回收超龄转写源音频，同时保留聊天附件 `chat-uploads/` 长期可读）；② 全桶非当前版本 30 天过期；③ 清理孤立删除标记（省略主桶专用的 `<prefix>uploads/` 2 天过期）。
    - **边缘网关与浏览器外链收口**：双形态 `Caddyfile` 仅只读反代 `GET/HEAD /storage/avatars/*`（剥离 `versionId` 查询参数），其余 `/storage/*` 返 `404`；通过 `# DALTON-HOOK(storage-private-bucket-urls)`（默认 `workspace_files.public_bucket_urls: false`）收口 `download_link.py`、`image_capture.py`（`src/ptc_agent/agent/middleware/image_capture.py` 与 `src/server/services/persistence/image_capture.py`）及 `multimodal_context.py` 三处浏览器直链。
 
 ---
@@ -126,7 +131,7 @@
 
 ### 2.3 两级安全回滚与容器重建生效规程
 
-主桶有数据后保持开启，只保留以下两级回滚（核心安装仅支持首次启动前关闭主存储，见 §6.1）；每次修改 `.env` 均通过**重建后端容器**加载新环境并打印有效配置确认：
+主桶有数据后保持开启（关闭前须先完成回迁并运行 `python -m src.dalton.storage_refs check --strict` 确认零对象引用，见 §6.1），日常只保留以下两级回滚；每次修改 `.env` 均通过**重建后端容器**加载新环境并打印有效配置确认：
 
 1. **第 1 级（新文件写回内联，保留主桶读取与大文件容量）**：
    - 在 `.env` 设 `DALTON_WSFILES_WRITE_INLINE_ONLY=1`；Everflow 在空闲窗口执行 `deploy_main.sh --recreate`（核心安装执行 `docker compose -f docker-compose.yml -f docker-compose.core.yml up -d --no-deps backend`），运行容器内探针确认 `is_storage_enabled() == True` 且 `is_wsfiles_write_inline_only() == True`。按 §1.1 第 3 点规则，`<= 100 MiB` 普通文件写进内联列，`> 100 MiB` 文件与 `.git` 历史继续写主桶。
@@ -158,7 +163,7 @@ PostgreSQL 基于 MVCC（Multi-Version Concurrency Control，多版本并发控�
 
 ### 3.1 「先快照、后列版本」切面协议、对象写入入口表与对账矩阵
 
-Everflow 生产（`scripts/dalton/ops/prod/{backup.sh,local_backup_set.py,offsite_sync.py,db_offsite.sh,data_backup.sh}`）与核心安装（`scripts/standalone/backup.sh`）共用同一协议，引用枚举收敛于 **`src/dalton/storage_refs.py`**：
+Everflow 生产（`scripts/dalton/ops/prod/{backup.sh,local_backup_set.py,offsite_sync.py,db_offsite.sh,data_backup.sh}`）与核心安装（`scripts/standalone/{backup.sh,consistent_backup.py}`）共用 `src/dalton/consistent_backup.py` 切面协议，引用枚举收敛于 **`src/dalton/storage_refs.py`**（Everflow 固定单本机 MinIO；核心安装支持全内置 MinIO 与「外部 S3 兼容主桶 + 内置 MinIO 辅桶」两类拓扑）：
 
 ```mermaid
 flowchart LR
@@ -257,36 +262,30 @@ flowchart LR
 
 ---
 
-## 6. 独立核心安装默认启用、启动门禁与分离原则
+## 6. 独立核心安装默认启用、拓扑边界与分离原则
 
-### 6.1 默认启用、Compose 同源解析与启动门禁
+### 6.1 默认启用、两类存储拓扑与备份恢复对齐
 
-1. **默认启用中性主桶 `dalton-storage` 并并入旧别名（`docker-compose.core.yml:102, 130, 188, 200`）**：
-   - 将 `minio` 默认 `DALTON_MINIO_MEM_LIMIT` 升至 `1g`；在 `init.sh` 与 `.env.core.example` 默认生成 `STORAGE_PROVIDER=s3`、`STORAGE_BUCKET_NAME=dalton-storage`；`minio_init.py` 按 §1.5 第 2 点对 `dalton-storage` 开启版本控制与三条生命周期规则，对 `chat-uploads` 开启版本控制与后两条规则（省略 `uploads/` 过期）；在 `backend` 容器入口脚本按 `env_file` 派生 `STORAGE_ACCESS_KEY_ID`、`STORAGE_SECRET_ACCESS_KEY` 与 `STORAGE_PUBLIC_URL_BASE`。
-   - 核心安装的 `STORAGE_PROVIDER` 只接受 `s3` 与 `none`（遇到 `oss` 按 §1.1 第 1 点退出并提示）。`docker-compose.core.yml` 的 `backend` 与 `minio-init` 服务 `environment` 统一并入端点与桶名旧别名，与 §1.1 `src/dalton/storage_config.py` 保持一致：
-     ```yaml
-     STORAGE_PROVIDER: ${STORAGE_PROVIDER:-s3}
-     STORAGE_ENDPOINT_URL: ${STORAGE_ENDPOINT_URL:-${S3_ENDPOINT_URL:-http://minio:9000}}
-     STORAGE_BUCKET_NAME: ${STORAGE_BUCKET_NAME-${S3_BUCKET_NAME-dalton-storage}}
-     STORAGE_REGION: ${STORAGE_REGION:-us-east-1}
-     STORAGE_ADDRESSING_STYLE: ${STORAGE_ADDRESSING_STYLE:-path}
-     ```
-     仅设 `S3_ENDPOINT_URL` 或 `S3_BUCKET_NAME` 时容器与运维脚本一致采用旧别名值；显式设 `STORAGE_BUCKET_NAME=` 空值时原样传入空串关闭主存储；均未定义时默认取 `http://minio:9000` 与 `dalton-storage`。
-2. **仅支持首次启动前关闭 + 共用引用审计启动门禁（`src/dalton/storage_refs.py` + `src/server/app/setup.py`）**：
-   - **首次启动前关闭**：在首次启动栈前于 `.env` 设 `STORAGE_PROVIDER=none`（或 `STORAGE_BUCKET_NAME=`），`minio-init` 仅初始化 `chat-uploads`，主桶消费者从零写内联列；主桶有数据后保持开启。
-   - **启动期完整引用门禁**：主存储处于关闭态（`is_storage_enabled()` 为 `False`）时，应用 Lifespan（应用生命周期钩子）启动检查复用 `src/dalton/storage_refs.py` 生成全部主桶消费者的 `EXISTS (...) LIMIT 1` 探测查询（与 §3.1 矩阵同一条件：`chat_attachments` 只查 `object_key IS NOT NULL` 的行，升级前的内联附件跳过不算对象引用）。检出任一对象引用时拒绝启动（紧急排障可设 `DALTON_ALLOW_UNMIGRATED_STORAGE_OFF=1` 降级为 `CRITICAL` 日志），报错写明：「主桶已有数据，请保持 `STORAGE_PROVIDER=s3`；只想让新文件写回数据库，请设 `DALTON_WSFILES_WRITE_INLINE_ONLY=1`」。
-3. **核心安装 `backup.sh` 与 `restore.sh` 对齐**：
-   - `scripts/standalone/backup.sh` 执行 §3.1 切面与对账协议（接入无版本控制外部桶时照常运行并打 `WARNING`；启用转写时按快照终态打包 `dalton-asr-jobs` 卷），输出 `minio-objects.tar.gz`、`asr-jobs.tar.gz`、`manifest.json` 与 `SHA256SUMS`。
-   - `scripts/standalone/restore.sh` 允许目标实例预存 `minio-init` 初始化的空桶，从空卷还原 `dalton-asr-jobs`、对象与数据库后调用 §3.1 `reconcile-restored-inflight-states` 收敛在途上传与进行中转写单，并兼容旧版全内联备份恢复至新版栈。
+1. **聚焦两类真实存储拓扑，默认启用中性主桶 `dalton-storage`**：
+   - **支持的配置组合**：① **全内置 MinIO（默认）**：主桶 `dalton-storage` 与辅桶 `chat-uploads`（及转写启用时的同端点桶）统一连接内置 `http://minio:9000`，凭据缺省复用 `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`；② **外部 S3 兼容主桶 + 内置 MinIO 辅桶**：主桶通过 `STORAGE_ENDPOINT_URL`、`STORAGE_BUCKET_NAME`（与辅桶不同名）、`STORAGE_ACCESS_KEY_ID`、`STORAGE_SECRET_ACCESS_KEY` 连接外部 S3 兼容服务（AWS S3、Cloudflare R2、外部 MinIO 或阿里云 OSS 的 S3 兼容端点），辅桶固定使用内置 `http://minio:9000`；③ **首次启动前纯内联模式**：在首次启动前设 `STORAGE_PROVIDER=none`，`minio-init` 仅初始化 `chat-uploads`，主桶消费者写数据库内联列。
+   - **Compose 与初始化对齐（`agent_config.core.yaml`、`docker-compose.core.yml:102, 130, 188, 200`、`.env.core.example`、`init.sh`、`minio_init.py`）**：`agent_config.core.yaml` 写入 `storage: { provider: "" }`；`minio` 容器默认 `DALTON_MINIO_MEM_LIMIT` 升至 `1g`；`.env.core.example` 与 `init.sh` 默认生成 `STORAGE_PROVIDER=s3`、`STORAGE_ENDPOINT_URL=http://minio:9000`、`STORAGE_BUCKET_NAME=dalton-storage`、`STORAGE_REGION=us-east-1`、`STORAGE_ADDRESSING_STYLE=path`；`docker-compose.core.yml` 的 `minio-init` 与 `backend` 直接注入上述 5 项默认值。`backend` 入口仅在有效 `STORAGE_ENDPOINT_URL` 指向内置 `http://minio:9000` 时，将缺省凭据回退到 `MINIO_ROOT_*` 并把缺省 `STORAGE_PUBLIC_URL_BASE` 派生为 `${PUBLIC_APP_URL%/}/storage`。
+   - **分桶规则复用与外部主桶跳过**：`scripts/standalone/minio_init.py` 复用 `src/dalton/storage_bucket_rules.py:apply_bucket_rules`：对内置端点上的 `chat-uploads`（及同端点转写桶）执行 `ROLE_SECONDARY`，对内置端点上的启用态 `dalton-storage` 执行 `ROLE_MAIN`；主桶指向外部端点时打印提示并跳过建桶与规则下发，由客户在外部平台管理桶策略与生命周期（边缘网关 `deploy/standalone/Caddyfile:194-216` 已上线头像只读反代与 `dl_token` 脱敏）。
+   - **入口直接拒绝与留待排期**：遇到 `STORAGE_PROVIDER=oss`、辅桶外置到非内置端点、主辅共用同一桶名、`.env` 填写 `S3_BUCKET_NAME`/`S3_ENDPOINT_URL` 旧别名或 `STORAGE_BUCKET_NAME=""` 空串、以及外部主桶缺少显式访问密钥时，`init.sh`、`scripts/standalone/storage_config.py` 与备份恢复入口直接报错退出。阿里云 OSS 原生 `oss2` 协议适配、辅桶独立外置及多外部端点布局列入「留待排期」。
+2. **启动期引用告警与关桶前严格核验（复用已上线的 `src/dalton/storage_refs.py:1067-1120`）**：
+   - 后端启动阶段已由 `src/dalton/auth/bootstrap.py:184` 调用 `warn_main_bucket_references_on_startup()`：当 `is_storage_enabled()` 为 `False` 且库内存在任一主桶对象引用（`chat_attachments` 仅统计 `object_key IS NOT NULL` 行）时输出 `WARNING` 告警并保持服务正常启动。运维如需关闭已有数据的主桶，先按 §2.3 完成第 2 级回迁，再执行 `python -m src.dalton.storage_refs check --strict` 确认退出码为 `0`。
+3. **备份、恢复与平滑升级对齐（`consistent_backup.py`、`storage_config.py`、`restore.sh`、`upgrade.sh`）**：
+   - `scripts/standalone/backup.sh` 已接入 `consistent_backup.py` 切面、终态 `dalton-asr-jobs` 归档与 17 类消费者对账；在 `src/dalton/consistent_backup.py` 与 `scripts/standalone/{consistent_backup.py,storage_config.py}` 为核心安装放行「外部 S3 兼容主桶 + 内置 `http://minio:9000` 辅桶（桶名不同）」布局（外部主桶无版本控制时打 `WARNING` 并在持锁期完成拉取）。
+   - `scripts/standalone/storage_config.py` 兼容「旧版无 `general` 主桶的全内联备份 → 恢复至新版默认启用 `dalton-storage` 的核心栈」；`scripts/standalone/restore.sh` 空目标预检对内置 MinIO 检查空实例，对外部主桶要求桶已存在且 `<STORAGE_KEY_PREFIX>` 下无对象，按桶角色选用对应 S3 客户端写回对象并校验摘要，在 `pg_restore` 与 `reconcile-restored-inflight-states`（已接入 `restore.sh:1656`）后调用 `python -m src.dalton.storage_refs reconcile --manifest ... --verify-target-buckets` 完成全消费者核验。
+   - 旧版全内联核心栈执行 `scripts/standalone/upgrade.sh` 时：升级前备份按旧栈无主桶归档，切换新编排后执行 `minio-init` 自动建好 `dalton-storage`，历史内联文件照常读取，后续新写入自动进入主桶。
 
 ### 6.2 双形态分离原则清单
 
 | 维度 | 执行准则 |
 |---|---|
 | **形态与能力门控** | 形态统一走 `src.dalton.profile`；工作区文件对象存储属双形态基础底座（`CORE_CAPABILITY = None`），同事共享权限走 `src.dalton.capabilities.effective_capabilities()` |
-| **共享模块与运维脚本分层** | 跨形态共用的 `src/dalton/storage_config.py` 与 `src/dalton/storage_refs.py` 置于 `src/dalton/`（随 `scripts/standalone/package_release.sh:200` 导出）；Everflow 生产编排放入 `scripts/dalton/ops/prod/`，旧路径留薄转发；核心安装脚本放入 `scripts/standalone/`；通用回填留在 `scripts/ops/backfill_workspace_file_blobs.py` |
-| **上游挂载点与路径登记** | 上游改动标注 `# DALTON-HOOK`（新增 `storage-private-bucket-urls`、`company-system-blob-key`、`workspace-file-write-mode`、`workspace-file-exclusions`、`backfill-readback-verify` 登记入 `scripts/dalton/check_hooks.sh`），新增测试路径登记入 `scripts/dalton/dalton_paths.txt`，通过 `bash scripts/dalton/check_hooks.sh --strict` |
-| **数据库迁移边界** | 全流程零 DDL（数据库模式定义语言）变更；后续若新增迁移统一放入 `src/dalton/migrations/versions/`，从 **`d058`** 起编号（当前链头 `d055`） |
+| **共享模块与运维脚本分层** | 跨形态共用的 `src/dalton/{storage_config,storage_refs,storage_bucket_rules,consistent_backup}.py` 置于 `src/dalton/`（已随 `scripts/standalone/package_release.sh:194` 导出）；Everflow 生产编排位于 `scripts/dalton/ops/prod/`；核心安装脚本位于 `scripts/standalone/`；通用回填位于 `scripts/ops/backfill_workspace_file_blobs.py` |
+| **上游挂载点与路径登记** | Batch 1 新增的 5 处 `# DALTON-HOOK` 已登记于 `scripts/dalton/check_hooks.sh`，Batch 3 零新增上游挂载点且保持上游受保护文件原样；`tests/unit/dalton/` 与 `tests/standalone/` 已整目录登记于 `scripts/dalton/dalton_paths.txt:14, 17`，全程通过 `bash scripts/dalton/check_hooks.sh --strict` |
+| **数据库迁移边界** | Batch 3 零 DDL（数据库模式定义语言）变更、零新增迁移；当前迁移链头为 **`d069`**（后续若新增迁移放入 `src/dalton/migrations/versions/`，从 **`d070`** 起编号） |
 
 ---
 
@@ -294,27 +293,64 @@ flowchart LR
 
 | 批次 | 改动文件清单 | 验收测试标准 |
 |---|---|---|
-| **Batch 1：字节流式脱敏、属主键映射、私有桶收口、回填加固与成套一致性备份** | **上游挂钩文件（带 `DALTON-HOOK`）**：<br>- `src/utils/storage/__init__.py`、`src/utils/storage/s3_compatible.py`<br>- `src/server/database/blob_keys.py`、`src/server/database/workspace_file.py`<br>- `src/server/services/memo_binary_storage.py`、`src/server/services/skill_archive_storage.py`<br>- `src/server/services/persistence/{blobs,backup,resolve,transfer,download_link,image_capture}.py`<br>- `src/ptc_agent/agent/middleware/image_capture.py`、`src/ptc_agent/core/sandbox/wsfiles_transfer_runtime.py`<br>- `src/server/utils/{secret_redactor,multimodal_context}.py`<br>- `src/server/app/workspace_files/{_shared,backup_reads,crud}.py`、`src/server/app/{share_files,setup}.py`<br>- `scripts/ops/backfill_workspace_file_blobs.py`、`tests/unit/server/database/test_backfill_workspace_file_blobs.py`、`web/src/pages/ChatAgent/utils/api/files.ts`<br>**Dalton 自有与生产运维文件**：<br>- `src/dalton/{settings.py,dalton.yaml,dalton.core.yaml}`、`src/dalton/storage_config.py`（新增）、`src/dalton/storage_refs.py`（新增）<br>- `src/dalton/{chat_upload_storage,transcription_storage}.py`、`src/dalton/services/{chat_uploads,transcriptions}.py`<br>- `docker-compose.dalton.yml`、`deploy/dalton/Caddyfile`、`scripts/dalton/{configure_minio.sh,check_hooks.sh,dalton_paths.txt}`<br>- `scripts/dalton/ops/backup_lib.py`、`scripts/dalton/ops/prod/{backup.sh,deploy_main.sh,local_backup_set.py,offsite_sync.py,db_offsite.sh,data_backup.sh}`<br>- `scripts/dalton/ops/{dalton_db_offsite.sh,dalton_data_backup.sh}`（薄转发入口）<br>- `scripts/dalton/ops/prod/launchd/com.dalton.pg-backup.plist.template`、`scripts/dalton/ops/launchd/{com.dalton.db-offsite,com.dalton.data-backup}.plist.template`<br>- `tests/unit/dalton/{test_workspace_file_storage,test_consistent_object_backup}.py`（新增）、`web/e2e/workspace-file-storage.spec.js`（新增） | 1. **门禁检查**：`check_hooks.sh --strict`、Ruff（Python 静态代码检查器）、TypeScript（带静态类型的 JavaScript 超集语言）类型检查与前端单测通过。<br>2. **流式脱敏、SQL 偏移与 E2E（End-to-End，端到端）下载**：① 单测覆盖跨 `8 MiB` 边界的 UTF-8 密钥、Latin-1 文件非 ASCII 密钥、重叠密钥、跨块 `16 KiB` 无界令牌，以及**未知 MIME、首片第 `8 KiB` 恰好截断一个多字节 UTF-8 字符（`_starts_as_text` / `may_be_utf8`）且密钥位于后续分片**；② 单测覆盖 `get_inline_file_byte_range`（`offset + 1`）拼接；③ Playwright（浏览器自动化测试框架）验证停机工作区与公开分享下载 150 MiB 文本/二进制文件（公开分享流式分支一律脱敏、带 `Cache-Control: no-store`），验证**分享降权（`allow_files=false`）后访问旧下载地址返回 `403` 且带 `Cache-Control: no-store` 与 `Clear-Site-Data: "cache"`**，分享关闭或令牌失效返回 `404`。<br>3. **属主键映射、第 1 级回退与回填单测**：① `system:dalton-company` 四处存储键读写与 GC 全通；② **开启第 1 级 `DALTON_WSFILES_WRITE_INLINE_ONLY=1` 后改写一个 `150 MiB` 文件和一个 `10 MiB` 文件再冷重建，两者均为新内容，前者是指针行、后者是内联行**；③ 上传失败时 `<= 100 MiB` 有界回退内联；④ 回填 `--stats-only` 在无桶下运行成功，跳过 `PUT` 仍跑 `sha256_object`、同长度坏对象重传修复及失败保留内联。<br>4. **备份切面、打包/内联对账与转写收敛单测**：① **一个键在快照前删除（不进清单、恢复后不存在），一个键在快照后删除（进清单、恢复出旧字节）**，覆写头像恢复出可读图片，快照引用键缺任何版本时退出非零且不发布；② 溯源后写者覆写为不同长度正文时对账打 `WARNING` 并照常发布；③ **用真实 `pack_sha256` 打包行和升级前的内联附件（`object_key IS NULL`）各跑一次备份、恢复和启动门禁**；④ **转写仅打包快照终态目录与 `asr_usage.jsonl`**，`succeeded` 核对 `state.json`、`result.json` 及服务写出的 `raw_response.json`，恢复后 `queued`..`assembling` 置 `failed`（错误信息「恢复后请重新提交」），已合片 `completing` 推至 `ready`，其余未完成上传置 `aborted` / `cancelled`；⑤ `deploy_main.sh` 兼容新版 `prod/backup.sh`。 |
-| **Batch 2：Everflow 生产预检、冻存、20 GB 迁出与缩表** | - `docs/dalton/{OPERATIONS.md,dev-guide/AUDIO-STORAGE.md}`、`scripts/dalton/ops/README.md` | 按 §2.1 第 0–5 步依次完成：`preflight-disk-space` 通过 -> 新备份上线 -> `manual-pre-blob-inline` 整套冻存 -> `--stats-only` 预检通过 -> `deploy_main.sh --recreate` 重建后端并打印有效配置确认、金丝雀演练通过 -> 全表 `--include-legacy-owners --apply` 迁出并复扫至 `failed == 0`、`skipped_raced == 0` 且剩余内联与 `skipped_lossy` 完全一致 -> 在线 `VACUUM` 与工作日 `01:30–02:30` 窗口 `VACUUM FULL`（按 §2.4 规则） -> §3.2 沙盘恢复演练（含读 `/result` 与 `/result/raw`）。 |
-| **Batch 3：核心安装默认启用、同源解析与备份对齐** | - `agent_config.core.yaml`、`docker-compose.core.yml`、`.env.core.example`<br>- `scripts/standalone/{init.sh,minio_init.py,storage_config.py,backup.sh,restore.sh,upgrade.sh}`<br>- `deploy/standalone/Caddyfile`、`docs/dalton/dev-guide/STANDALONE-DEPLOY.md`、`tests/standalone/checks/b6_tls_backup_upgrade.py` | 1. **分桶初始化验证**：`init.sh` 启动后 `dalton-storage` 开启版本控制、三条生命周期规则与头像只读策略，`chat-uploads` 开启版本控制与后两条规则（无 `uploads/` 2 天过期）。<br>2. **真实 `docker compose config` 同源测试与门禁**：① 调用 `docker compose config` 实测「仅设 `S3_BUCKET_NAME`、仅设 `STORAGE_BUCKET_NAME`、`STORAGE_BUCKET_NAME` 显式为空、两者均未设、**仅设 `S3_ENDPOINT_URL`**」五种组合下容器环境与运维解析一致；② 设 `STORAGE_PROVIDER=oss` 时 `init.sh` 与启动检查退出并提示用 S3 兼容服务；③ 首次启动前设 `STORAGE_PROVIDER=none`（含存在升级前内联附件）正常启动，任一真实对象引用存在时被 `storage_refs.py` 启动门禁拦截。<br>3. **`b6_tls_backup_upgrade.py` 回归**：验证 `backup.sh` 先快照后列版本 + 仅打包快照终态 `dalton-asr-jobs` 目录，快照前删键不恢复、快照后删键恢复出旧字节、无版本外部桶打 `WARNING` 运行，恢复后 `/result` 与 `/result/raw` 可读，`queued`..`assembling` 转写单置 `failed`（错误信息「恢复后请重新提交」），未完成上传置 `aborted` / `cancelled`。 |
+| **Batch 1：字节流式脱敏、属主键映射、私有桶收口、回填加固与成套一致性备份**（已上线） | **上游挂钩文件（带 `DALTON-HOOK`）**：<br>- `src/utils/storage/__init__.py`、`src/utils/storage/s3_compatible.py`<br>- `src/server/database/blob_keys.py`、`src/server/database/workspace_file.py`<br>- `src/server/services/memo_binary_storage.py`、`src/server/services/skill_archive_storage.py`<br>- `src/server/services/persistence/{blobs,backup,resolve,transfer,download_link,image_capture}.py`<br>- `src/ptc_agent/agent/middleware/image_capture.py`、`src/ptc_agent/core/sandbox/wsfiles_transfer_runtime.py`<br>- `src/server/utils/{secret_redactor,multimodal_context}.py`<br>- `src/server/app/workspace_files/{_shared,backup_reads,crud}.py`、`src/server/app/{share_files,setup}.py`<br>- `scripts/ops/backfill_workspace_file_blobs.py`、`tests/unit/server/database/test_backfill_workspace_file_blobs.py`、`web/src/pages/ChatAgent/utils/api/files.ts`<br>**Dalton 自有与生产运维文件**：<br>- `src/dalton/{settings.py,dalton.yaml,dalton.core.yaml}`、`src/dalton/{storage_config,storage_refs,storage_bucket_rules,consistent_backup}.py`<br>- `src/dalton/{chat_upload_storage,transcription_storage}.py`、`src/dalton/services/{chat_uploads,transcriptions}.py`<br>- `docker-compose.dalton.yml`、`deploy/{dalton,standalone}/Caddyfile`、`scripts/dalton/{configure_minio.sh,check_hooks.sh,dalton_paths.txt}`<br>- `scripts/dalton/ops/backup_lib.py`、`scripts/dalton/ops/prod/{backup.sh,deploy_main.sh,local_backup_set.py,offsite_sync.py,db_offsite.sh,data_backup.sh}`、`scripts/standalone/consistent_backup.py`<br>- `scripts/dalton/ops/{dalton_db_offsite.sh,dalton_data_backup.sh}`（薄转发入口）<br>- `scripts/dalton/ops/prod/launchd/com.dalton.pg-backup.plist.template`、`scripts/dalton/ops/launchd/{com.dalton.db-offsite,com.dalton.data-backup}.plist.template`<br>- `tests/unit/dalton/test_workspace_file_storage_*.py`、`web/e2e/workspace-file-storage.spec.js` | 已全部验收上线（流式脱敏、SQL 切片、`system:dalton-company` 键映射、双形态 `Caddyfile` 头像只读反代与 `dl_token` 脱敏、切面备份及恢复后在途收敛）。 |
+| **Batch 2：Everflow 生产预检、冻存、存量迁出与缩表**（已上线） | - `docs/dalton/{OPERATIONS.md,dev-guide/AUDIO-STORAGE.md}`、`scripts/dalton/ops/README.md` | 2026-12-01 已按 §2.1 完成预检、冻存、金丝雀与全表存量 **21.7 GB** 迁入 `dalton-main`（`failed == 0`）。 |
+| **Batch 3：核心安装默认启用主桶、混合主桶拓扑与备份恢复对齐**（待开发，见 §7.1） | - 编排与初始化：`agent_config.core.yaml`、`docker-compose.core.yml`、`.env.core.example`、`scripts/standalone/{init.sh,minio_init.py}`<br>- 拓扑、恢复与升级：`src/dalton/consistent_backup.py`、`scripts/standalone/{consistent_backup.py,storage_config.py,restore.sh,upgrade.sh}`<br>- 文档与测试：`docs/dalton/dev-guide/STANDALONE-DEPLOY.md`、`tests/unit/dalton/{test_core_storage_batch3.py,test_consistent_backup_hotfix_r4.py,test_chat_upload_standalone.py}`、`tests/standalone/checks/b6_tls_backup_upgrade.py` | 按 §7.1 四步依次独立审查与验收：零新增数据库迁移（链头保持 `d069`）；远程 Mac 单测全绿，Lead 在沙箱外完成 `docker compose config` 与 `b6_tls_backup_upgrade.py` 真栈回归。 |
 
-**实现备注（定稿后由各批开发任务落实）**
-- 转写恢复（Batch 1）：恢复后置 `failed` 的在途转写提供显式「重新提交」入口，从已归档音频创建新尝试，不复用原幂等行；验收走真实接口直到读到结果。
-- 技能包对账（Batch 1）：数据库里的技能包摘要形如 `sha256:<hex>`，对账前解析并校验前缀，再与归档摘要比较；用真实对象化技能包跑一次对账与恢复。
-- 核心安装混合存储（Batch 3）：外部主桶与内置辅桶并存时，备份与恢复按实际端点、桶和前缀分别归档与还原（`scripts/standalone/storage_config.py` 的 `check-env` 不再按单端点拒绝）；用「外部无版本主桶 + 内置辅桶」跑一次完整备份和恢复。
+### 7.1 Batch 3 直接开发步骤与验收（零数据库迁移，当前链头 `d069`）
+
+每步开发量约 1 小时、改动不超过 6 个文件，可独立提交审查与运行单测：
+
+1. **Step 1：核心编排与 `init.sh` 默认启用 `dalton-storage` 主桶（5 个文件）**
+   - **改动文件**：
+     - `agent_config.core.yaml`：补充 `storage: { provider: "" }` 覆盖根配置 `"s3"`，统一由环境变量控制。
+     - `docker-compose.core.yml`：`minio` 默认 `DALTON_MINIO_MEM_LIMIT` 升至 `1g`（`:102`）；`minio-init`（`:130`）与 `backend`（`:200`）注入 `STORAGE_PROVIDER: ${STORAGE_PROVIDER:-s3}`、`STORAGE_ENDPOINT_URL: ${STORAGE_ENDPOINT_URL:-http://minio:9000}`、`STORAGE_BUCKET_NAME: ${STORAGE_BUCKET_NAME:-dalton-storage}`、`STORAGE_REGION: ${STORAGE_REGION:-us-east-1}`、`STORAGE_ADDRESSING_STYLE: ${STORAGE_ADDRESSING_STYLE:-path}`；`backend` 入口（`:188`）仅在有效端点等于内置 `http://minio:9000` 时回退 `MINIO_ROOT_*` 并派生 `STORAGE_PUBLIC_URL_BASE=${PUBLIC_APP_URL%/}/storage`。
+     - `.env.core.example`：写入主桶默认 `STORAGE_*` 示例与外部 S3 兼容主桶配置说明（仅使用 `deployment-credentials.md` 已登记变量名）。
+     - `scripts/standalone/init.sh`：生成 `.env` 时默认写入 `STORAGE_PROVIDER=s3` 与 `STORAGE_BUCKET_NAME=dalton-storage` 等主桶项；校验 `STORAGE_PROVIDER` 仅允许 `s3` / `none`，对 `oss`、`S3_BUCKET_NAME`/`S3_ENDPOINT_URL` 旧别名、`STORAGE_BUCKET_NAME=""` 空串及缺访问密钥的外部端点直接报错退出。
+     - `tests/unit/dalton/test_core_storage_batch3.py`（新增）：测试 YAML 合并优先级、Compose 环境插值与入口派生、`init.sh` 默认生成及非法配置退出码与提示语。
+   - **验收方法**：
+     - 远程 Mac 沙箱内：`uv run pytest tests/unit/dalton/test_core_storage_batch3.py tests/unit/dalton/test_deployment_credentials_env_inventory.py -v --tb=short` 与 `bash scripts/dalton/check_hooks.sh --strict`。
+     - Lead 沙箱外执行：`docker compose -f docker-compose.yml -f docker-compose.core.yml config`，核对默认内置 MinIO、`STORAGE_PROVIDER=none` 与外部 S3 主桶三种 `.env` 渲染结果。
+
+2. **Step 2：`minio_init.py` 接入统一分桶规则与外部主桶跳过（2 个文件）**
+   - **改动文件**：
+     - `scripts/standalone/minio_init.py`：内置 `http://minio:9000` 端点上的 `chat-uploads`（及同端点转写桶）调用 `src.dalton.storage_bucket_rules.apply_bucket_rules(..., role=ROLE_SECONDARY)` 开启版本控制与辅桶 3 条生命周期规则；内置端点上的启用态 `dalton-storage` 调用 `apply_bucket_rules(..., role=ROLE_MAIN)` 开启版本控制、主桶 3 条生命周期规则与 `avatars/*` 当前版本只读策略；主桶指向外部 S3 端点时打印提示并跳过主桶初始化；辅桶指向非内置端点时报错退出。
+     - `tests/unit/dalton/test_core_storage_batch3.py`：用 `create_autospec` S3 客户端覆盖主辅分桶规则下发、`STORAGE_PROVIDER=none` 跳过主桶、外部主桶跳过及外置辅桶拒绝。
+   - **验收方法**：
+     - 远程 Mac 沙箱内：`uv run pytest tests/unit/dalton/test_core_storage_batch3.py tests/unit/dalton/test_transcription_audio_expiration_r2.py -v --tb=short`。
+
+3. **Step 3：混合主桶拓扑放行、旧内联备份兼容与 `restore.sh` 全消费者核验（6 个文件）**
+   - **改动文件**：
+     - `src/dalton/consistent_backup.py`：`validate_storage_topology` 与 `validate_env_storage_topology` 增加 `allow_external_main_with_builtin_aux: bool = False`；开启时放行「外部 S3 主桶 + 内置 `http://minio:9000` 辅桶（桶名互异）」，继续拒绝辅桶外置、同名桶与同主机端口写法歧义（Everflow 默认保持 `False`）。
+     - `scripts/standalone/consistent_backup.py`：核心安装入口传入 `allow_external_main_with_builtin_aux=True`，按各桶端点与凭据构造客户端归档并写入 `targets`。
+     - `scripts/standalone/storage_config.py`：移除 `oss` 分支并在入口拒绝 `oss`、旧别名 `S3_BUCKET_NAME`/`S3_ENDPOINT_URL`、`STORAGE_BUCKET_NAME=""` 与外置辅桶；识别 `agent_config.core.yaml` 的 `provider: ""`；`apply_compose_defaults=True` 默认补 `dalton-storage`；`compare_backup_with_target` 放行「旧备份无 `general` → 新栈启用 `general`」。
+     - `scripts/standalone/restore.sh`：空目标预检对内置 MinIO 检查空实例，对外部主桶校验桶已存在且 `<STORAGE_KEY_PREFIX>` 下无对象；流式导入按桶角色选择内置或外部 S3 客户端；数据库还原与在途状态收敛后调用 `python -m src.dalton.storage_refs reconcile --manifest ... --verify-target-buckets` 核验全部 17 类消费者。
+     - `tests/unit/dalton/test_consistent_backup_hotfix_r4.py`：新增核心安装「外部 S3 主桶 + 内置辅桶」放行用例，保留既有非法拓扑拒绝用例。
+     - `tests/unit/dalton/test_chat_upload_standalone.py`：对齐 `:2603-2642` 旧别名拒绝断言文案，新增旧版无主桶备份恢复至新版栈与外部主桶前缀判空单测。
+   - **验收方法**：
+     - 远程 Mac 沙箱内：`uv run pytest tests/unit/dalton/test_consistent_backup_hotfix_r4.py tests/unit/dalton/test_chat_upload_standalone.py tests/unit/dalton/test_core_storage_batch3.py -v --tb=short` 与 `uv run ruff check src/dalton/ scripts/standalone/ tests/unit/dalton/`。
+
+4. **Step 4：平滑升级核对、部署手册更新与 `b6` 真栈回归（3 个文件）**
+   - **改动文件**：
+     - `scripts/standalone/upgrade.sh`：核对旧版全内联核心栈原地升级链路（升级前按旧栈无主桶执行 `backup.sh`，切换新编排后跑 `minio-init` 建好 `dalton-storage`；回滚至无主桶旧版前若检出主桶对象引用则提示先执行回迁）。
+     - `docs/dalton/dev-guide/STANDALONE-DEPLOY.md`：更新 §2 初始化说明、§5 新增外部 S3 兼容主桶配置小节、§6 改为默认自动归档 `dalton-storage` 主桶并补充关桶前 `storage_refs check --strict` 规程。
+     - `tests/standalone/checks/b6_tls_backup_upgrade.py`：补充验证默认双桶版本控制/生命周期/头像策略、工作区文件入主桶后的快照前后删键备份恢复、旧版全内联栈升级后旧文件可读且新写入进主桶、以及用独立 MinIO 容器模拟「外部无版本 S3 主桶 + 内置辅桶」跑通完整 `backup.sh -> restore.sh`。
+   - **验收方法**：
+     - 远程 Mac 沙箱内：`uv run pytest tests/unit/dalton/ -k "storage or backup or standalone" -v --tb=short` 与 `bash scripts/dalton/check_hooks.sh --strict`。
+     - Lead 沙箱外执行（需真实 Docker Compose 环境）：运行 `python3 tests/standalone/checks/b6_tls_backup_upgrade.py`，确认默认双桶、平滑升级与「外部无版本主桶 + 内置辅桶」备份恢复全部通过。
 
 ---
 
 ## 8. 需要用户决定的事项
 
-以下 2 项请确认（如认可推荐项，直接按推荐项启动 Batch 1 开发）：
+Batch 1/2 原有两项决策（`skipped_lossy` 保留原内联行、Google Drive 周基线 + 日差集同步）均已按推荐项落地。Batch 3 开工前请确认以下 2 项（如认可推荐项，可直接按推荐项开发）：
 
-1. **存量有损内联行（`skipped_lossy`，若预检检出）的处理方式**
-   - **选项 A（推荐）**：保留原内联行并输出审计清单，待文件在沙箱内后续改写或重打包时自然更新。
-   - **选项 B**：确认沙箱已销毁后单独执行带审计记录的重算哈希迁出。
-2. **Google Drive 异地备份的对象存储同步方式**
-   - **选项 A（推荐）**：每周日流式上传对象周基线字节包 + 每日随数据库备份成套上传权威清单、`asr_jobs` 包与对象差集包（异地 RPO `<= 24 小时`）。
-   - **选项 B**：每日仅在本机外置盘成套镜像对账，异地维持每周一次上传。
+1. **外部 S3 兼容主桶在 `restore.sh` 恢复前的「空目标」判空范围**
+   - **选项 A（推荐）**：内置 MinIO 维持整实例零对象检查；外部 S3 兼容主桶要求目标桶已由客户建好，且只检查当前 `<STORAGE_KEY_PREFIX>` 前缀（前缀留空时为该桶根）下无已有对象，兼容客户同一云账号下存有其他业务桶的常见情况。
+   - **选项 B**：要求外部 S3 兼容账号下仅存在该目标桶且整桶为空。
+2. **旧版核心安装（无主桶的全内联备份）恢复到新版核心栈时的默认存储模式**
+   - **选项 A（推荐）**：`restore.sh` 直接放行恢复；恢复后既有内联文件按读取阶梯照常访问，后续新写入自动启用默认 `dalton-storage` 主桶（若希望继续纯内联，恢复前在 `.env` 设 `STORAGE_PROVIDER=none` 即可）。
+   - **选项 B**：要求恢复目标栈先设 `STORAGE_PROVIDER=none` 与旧备份保持同配置才能恢复，恢复完成后再手工切换开启主桶。
 
 ---
 
@@ -323,7 +359,7 @@ flowchart LR
 | 核查项 | 结论与对应小节 |
 |---|---|
 | **1. 快照事务边界与两类取键清单** | `REPEATABLE READ` 事务保持至 `pg_dump` 导入与引用枚举完成再 `COMMIT`，清单仅收列版本时现存对象与快照仍引用的已删键旧版本；见 §3.1、§3.2、§7。 |
-| **2. 打包对账、溯源可变键与内联附件豁免** | `workspace_files` 分别校验整包与成员切片边界，溯源 `provenance/{sha}` 标为可变键仅核对存在，`chat_attachments` 仅对 `object_key IS NOT NULL` 做对账与启动门禁；见 §3.1、§6.1、§7。 |
+| **2. 打包对账、溯源可变键与内联附件豁免** | `workspace_files` 分别校验整包与成员切片边界，溯源 `provenance/{sha}` 标为可变键仅核对存在，`chat_attachments` 仅对 `object_key IS NOT NULL` 做对账与引用告警；见 §3.1、§6.1、§7。 |
 | **3. 转写快照终态归档与在途作业收敛** | 备份只打包快照终态转写目录与 `asr_usage.jsonl` 并核对 `state.json`/`result.json`/`raw_response.json`，恢复将 `queued`..`assembling` 置 `failed`；见 §3.1、§3.2、§6.1、§7。 |
-| **4. 分桶生命周期、流式脱敏与分享降权响应头** | `uploads/` 2 天过期仅配主桶；停机流式嗅探复用 `_starts_as_text`/`may_be_utf8`，公开分享流式分支全量脱敏且降权返 `403` + `Clear-Site-Data: "cache"`；见 §1.3、§1.5、§6.1、§7。 |
-| **5. 第 1 级回退保上限、缩表窗口与核心安装别名** | 第 1 级回退不改 `blobs_on` 与大文件上限；`VACUUM FULL` 定于工作日 `01:30–02:30` 动态读容器库名并设 `45min` 超时；核心安装并入 `S3_ENDPOINT_URL` 且仅接受 `s3`/`none`；见 §1.1、§2.3、§2.4、§6.1、§7。 |
+| **4. 分桶三条受管生命周期、流式脱敏与分享响应头** | 主桶配 `uploads/` 2 天过期，辅桶配 `transcriptions/` 7 天过期，两桶均配非当前版本 30 天过期与清理孤立删除标记；公开分享流式分支全量脱敏且降权返 `403` + `Clear-Site-Data: "cache"`；见 §1.3、§1.5、§6.1、§7。 |
+| **5. 第 1 级回退、缩表窗口与核心安装两类拓扑** | 第 1 级回退保持 `blobs_on` 与大文件上限；`VACUUM FULL` 定于工作日 `01:30–02:30` 动态读容器库名并设 `45min` 超时；核心安装统一走 `STORAGE_*`，聚焦内置 MinIO 与「外部 S3 主桶 + 内置辅桶」两类拓扑；见 §1.1、§2.3、§2.4、§6.1、§7.1。 |

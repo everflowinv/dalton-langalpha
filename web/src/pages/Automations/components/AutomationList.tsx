@@ -16,16 +16,14 @@ import { usePrefetchExecutions } from '../hooks/useExecutions';
 import type { OrderedGroup } from '../hooks/useOrderedGroups';
 import { INSTANT, SELECTION_SPRING } from '../utils/motion';
 import { StatusGlyph } from './StatusMark';
-// DALTON-HOOK(dalton-notify): per-task Feishu/Discord notify toggle
-import { AutomationNotifyToggle } from '@/pages/Settings/panels/dalton/AutomationNotifyToggle';
-// DALTON-HOOK(notify-routes): per-task notify target routing selector
-import { AutomationNotifyTargets } from '@/pages/Settings/panels/dalton/AutomationNotifyTargets';
 import './AutomationList.css';
 
 /** A finished group longer than this starts folded when anything else is on
  *  the list: a pile of one-time runs that already happened should not push
  *  the live ones below the fold. */
 const FOLD_FINISHED_OVER = 3;
+// DALTON-HOOK(automations-ux): fold Paused subgroup when longer than 3 items beside active groups
+const FOLD_PAUSED_OVER = 3;
 
 interface AutomationListProps {
   groups: OrderedGroup[];
@@ -34,9 +32,20 @@ interface AutomationListProps {
   onSelect: (id: string) => void;
   /** ↑/↓ step through the list, from a row or with nothing focused. */
   keyboardNav?: boolean;
+  // DALTON-HOOK(automations-ux): expand folded subgroups and pause adjacent prefetch when search or filter is active
+  expandFolded?: boolean;
+  skipPrefetch?: boolean;
 }
 
-export function AutomationList({ groups, readings, selectedId, onSelect, keyboardNav = false }: AutomationListProps) {
+export function AutomationList({
+  groups,
+  readings,
+  selectedId,
+  onSelect,
+  keyboardNav = false,
+  expandFolded = false,
+  skipPrefetch = false,
+}: AutomationListProps) {
   const { t } = useTranslation();
   const locale = useLocale();
   const now = useNow();
@@ -45,9 +54,15 @@ export function AutomationList({ groups, readings, selectedId, onSelect, keyboar
   const [finishedOpen, setFinishedOpen] = useState(
     () => !finished || finished.items.length <= FOLD_FINISHED_OVER || groups.length === 1,
   );
-  // Alone on the list the finished group has no fold control, so it has to
+  // DALTON-HOOK(automations-ux): collapsible Paused subgroup (auto-folded over 3 items even when alone in a group)
+  const paused = groups.find((g) => g.group === 'paused');
+  const [pausedToggle, setPausedToggle] = useState<boolean | null>(null);
+  const pausedFoldable = !!paused && (paused.items.length > FOLD_PAUSED_OVER || groups.length > 1);
+  const pausedOpen = pausedToggle ?? (!paused || paused.items.length <= FOLD_PAUSED_OVER);
+  // Alone on the list a folded group has no fold control, so it has to
   // show whatever the state was when the other groups were still there.
-  const showFinished = finishedOpen || groups.length === 1;
+  const showFinished = expandFolded || finishedOpen || groups.length === 1;
+  const showPaused = expandFolded || pausedOpen || !pausedFoldable;
 
   const navRef = useRef<HTMLElement>(null);
   const prefetch = usePrefetchExecutions();
@@ -57,17 +72,24 @@ export function AutomationList({ groups, readings, selectedId, onSelect, keyboar
   const [viaKeys, setViaKeys] = useState(false);
 
   const order = useMemo(
-    () => groups.flatMap(({ group, items }) => (group !== 'finished' || showFinished ? items.map((a) => a.automation_id) : [])),
-    [groups, showFinished],
+    () =>
+      groups.flatMap(({ group, items }) => {
+        if (group === 'finished' && !showFinished) return [];
+        if (group === 'paused' && !showPaused) return [];
+        return items.map((a) => a.automation_id);
+      }),
+    [groups, showFinished, showPaused],
   );
 
   // The rows either side of the selection are where the next step lands, so
   // their runs are fetched ahead and the pane arrives whole.
   useEffect(() => {
+    // DALTON-HOOK(automations-ux): pause adjacent-row execution prefetch while filtering
+    if (skipPrefetch) return;
     const i = selectedId ? order.indexOf(selectedId) : -1;
     if (i < 0) return;
     for (const id of [order[i - 1], order[i + 1]]) if (id) prefetch(id);
-  }, [selectedId, order, prefetch]);
+  }, [selectedId, order, prefetch, skipPrefetch]);
 
   const step = useCallback(
     (delta: 1 | -1) => {
@@ -129,16 +151,21 @@ export function AutomationList({ groups, readings, selectedId, onSelect, keyboar
       onKeyDown={keyboardNav ? onArrow : undefined}
     >
       {groups.map(({ group, items }) => {
-        const foldable = group === 'finished' && groups.length > 1;
-        const open = group !== 'finished' || showFinished;
+        // DALTON-HOOK(automations-ux): Paused subgroup stays collapsible when over 3 items even if alone in its group
+        const foldable =
+          (group === 'finished' && groups.length > 1) ||
+          (group === 'paused' && pausedFoldable);
+        const open = group === 'finished' ? showFinished : group === 'paused' ? showPaused : true;
+        const onToggleFold =
+          group === 'paused' ? () => setPausedToggle(!pausedOpen) : () => setFinishedOpen((v) => !v);
         return (
-          <div key={group} className="automations-list-group">
+          <div key={group} className="automations-list-group" data-group={group}>
             {foldable ? (
               <button
                 type="button"
                 className="automations-kicker automations-list-heading automations-list-fold"
                 aria-expanded={open}
-                onClick={() => setFinishedOpen((v) => !v)}
+                onClick={onToggleFold}
               >
                 <ChevronRight className={cn('h-3 w-3 transition-transform', open && 'rotate-90')} />
                 {t(GROUP_LABEL_KEY[group])}
@@ -154,44 +181,40 @@ export function AutomationList({ groups, readings, selectedId, onSelect, keyboar
               items.map((a) => {
                 const ui = automationStatusUi(a);
                 const selected = a.automation_id === selectedId;
+                // DALTON-HOOK(dalton-notify): per-task notify controls live in AutomationInspector detail section
                 return (
-                  <div key={a.automation_id} className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      className="automations-list-row flex-1"
-                      data-id={a.automation_id}
-                      aria-current={selected ? 'true' : undefined}
-                      tabIndex={keyboardNav && a.automation_id !== tabStop ? -1 : undefined}
-                      onClick={() => {
-                        setViaKeys(false);
-                        onSelect(a.automation_id);
-                      }}
-                      onPointerEnter={() => prefetch(a.automation_id)}
-                    >
-                      {selected && (
-                        <motion.span
-                          layoutId="automations-list-selection"
-                          layoutCrossfade={false}
-                          className="automations-list-highlight"
-                          style={{ borderRadius: 8, opacity: viaKeys ? 1 : 0 }}
-                          transition={viaKeys ? SELECTION_SPRING : INSTANT}
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="automations-list-glyph">
-                        <StatusGlyph ui={ui} label={t(ui.labelKey)} size={14} />
-                      </span>
-                      <span className="min-w-0 flex-1">
-                        <span className="automations-list-name">{a.name}</span>
-                        <span className="automation-mono automations-list-sub">{scheduleLine(a, t, homeZone, locale)}</span>
-                      </span>
-                      <span className="automation-mono automations-list-trailing">{trailing(a, group)}</span>
-                    </button>
-                    {/* DALTON-HOOK(dalton-notify): per-task Feishu/Discord notify switch */}
-                    <AutomationNotifyToggle automation={a} />
-                    {/* DALTON-HOOK(notify-routes): per-task notify target routing selector */}
-                    <AutomationNotifyTargets automation={a} />
-                  </div>
+                  <button
+                    key={a.automation_id}
+                    type="button"
+                    className="automations-list-row"
+                    data-id={a.automation_id}
+                    aria-current={selected ? 'true' : undefined}
+                    tabIndex={keyboardNav && a.automation_id !== tabStop ? -1 : undefined}
+                    onClick={() => {
+                      setViaKeys(false);
+                      onSelect(a.automation_id);
+                    }}
+                    onPointerEnter={() => prefetch(a.automation_id)}
+                  >
+                    {selected && (
+                      <motion.span
+                        layoutId="automations-list-selection"
+                        layoutCrossfade={false}
+                        className="automations-list-highlight"
+                        style={{ borderRadius: 8, opacity: viaKeys ? 1 : 0 }}
+                        transition={viaKeys ? SELECTION_SPRING : INSTANT}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="automations-list-glyph">
+                      <StatusGlyph ui={ui} label={t(ui.labelKey)} size={14} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="automations-list-name">{a.name}</span>
+                      <span className="automation-mono automations-list-sub">{scheduleLine(a, t, homeZone, locale)}</span>
+                    </span>
+                    <span className="automation-mono automations-list-trailing">{trailing(a, group)}</span>
+                  </button>
                 );
               })}
           </div>

@@ -1,6 +1,6 @@
 {
   "_comment": "申万行业指数设立日期与周频估值起始日可核验表。因锁定版 AkShare 1.19.1 的 sw_index_first_info / sw_index_second_info 抓取乐咕乐股页面，不返回指数设立/发布日期字段，本表作为仓库内静态可核验真值来源，覆盖全部 31 个申万2021一级行业与全部 134 个申万2021二级行业（支持按 801xxx 指数代码及规范化行业简称双向检索；支持通过环境变量 DALTON_SW_INCEPTION_PATH 覆盖）。",
-  "_source": "申万宏源研究所《申万行业分类标准(2021版)》（2021-12-13 正式实施）、申万指数历史发布公告（1999-12-30 / 2011-10-10 / 2014-02-21 / 2021-12-13），以及申万宏源研究指数分析周报接口（index_analysis_weekly_sw）生产实测核验（801193 证券Ⅱ在 2021-12-31 与 2022-01-07 周报中无记录，周频估值记录自 2022-01-14 起连续存在）。",
+  "_source": "申万宏源研究所《申万行业分类标准(2021版)》（2021-12-13 正式实施）、申万指数历史发布公告（1999-12-30 / 2011-10-10 / 2014-02-21 / 2021-12-13）。",
   "_source_urls": [
     "https://www.swsresearch.com/institute_sw/allIndex/releasedIndex",
     "https://www.swsresearch.com/swindex/pdf/SwClass2021/StockClassifyUse_stock.xls",
@@ -114,13 +114,7 @@
     "801181": {"name": "房地产开发", "level": 2, "inception_date": "1999-12-30"},
     "801183": {"name": "房地产服务", "level": 2, "inception_date": "2021-12-13"},
     "801191": {"name": "多元金融", "level": 2, "inception_date": "2014-02-21"},
-    "801193": {
-      "name": "证券Ⅱ",
-      "level": 2,
-      "inception_date": "2014-02-21",
-      "valuation_start": "2022-01-14",
-      "note": "申万2021版切换期 index_analysis_weekly_sw 缺失 2021-12-31 与 2022-01-07 两周，自 2022-01-14 起连续发布"
-    },
+    "801193": {"name": "证券Ⅱ", "level": 2, "inception_date": "2014-02-21"},
     "801194": {"name": "保险Ⅱ", "level": 2, "inception_date": "2014-02-21"},
     "801202": {"name": "贸易Ⅱ", "level": 2, "inception_date": "1999-12-30"},
     "801203": {"name": "一般零售", "level": 2, "inception_date": "1999-12-30"},
@@ -290,7 +284,7 @@
     "城商行": {"level": 2, "sw2021_class": "4804", "inception_date": "2021-12-13"},
     "农商行": {"level": 2, "sw2021_class": "4805", "inception_date": "2021-12-13"},
     "其他银行": {"level": 2, "sw2021_class": "4806", "inception_date": "2021-12-13"},
-    "证券": {"level": 2, "sw2021_class": "4901", "inception_date": "2014-02-21", "valuation_start": "2022-01-14"},
+    "证券": {"level": 2, "sw2021_class": "4901", "inception_date": "2014-02-21"},
     "保险": {"level": 2, "sw2021_class": "4902", "inception_date": "2014-02-21"},
     "多元金融": {"level": 2, "sw2021_class": "4903", "inception_date": "2014-02-21"},
     "水泥": {"level": 2, "sw2021_class": "6101", "inception_date": "2014-02-21"},

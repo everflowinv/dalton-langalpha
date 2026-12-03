@@ -1094,6 +1094,17 @@ def _read_xml_metadata(xlsx_path: Path) -> dict[str, Any]:
     return out
 
 
+def is_ratio_formula(expr: str | None) -> bool:
+    """Return True when a formula computes a division/ratio across >=2 cell references."""
+    if not expr:
+        return False
+    up = str(expr).upper()
+    if "/" not in up:
+        return False
+    refs = re.findall(r"\$?([A-Z]{1,3})\$?(\d+)", up)
+    return len(refs) >= 2
+
+
 def is_subtotal_or_ratio_row(
     label: str,
     num_fmt: str | None = None,
@@ -1121,7 +1132,7 @@ def is_subtotal_or_ratio_row(
             if len(cols) == 1 and len(rows) >= 2 and any(op in up for op in ("+", "-", "/")):
                 return True
         # YoY / ratio division across columns (=G6/F6-1)
-        if "/" in up and len(same_col_terms) >= 2:
+        if is_ratio_formula(expr):
             return True
     return False
 
@@ -1452,6 +1463,7 @@ def build_fingerprint(
                 fmt_counts_populated: Counter[str] = Counter()
                 fmt_counts_all: Counter[str] = Counter()
                 quarter_fmt_populated: Counter[str] = Counter()
+                hist_actual_input_kinds: set[str] = set()
                 has_summary_border = False
                 for c, cell in row_cells_grouped[r]:
                     col_l = get_column_letter(c)
@@ -1460,6 +1472,14 @@ def build_fingerprint(
                         f_txt = _extract_formula_text(cell.value)
                         if f_txt:
                             row_formulas.append(f_txt)
+                        elif (
+                            not col_meta.get("is_forecast")
+                            and isinstance(cell.value, (int, float))
+                            and not isinstance(cell.value, bool)
+                        ):
+                            nf_c = str(cell.number_format or "")
+                            if not _RATIO_FMT_RE.search(nf_c):
+                                hist_actual_input_kinds.add(str(col_meta.get("kind")))
                         if cell.number_format and cell.number_format != "General":
                             nf = str(cell.number_format)
                             fmt_counts_all[nf] += 1
@@ -1504,6 +1524,10 @@ def build_fingerprint(
                     sample_formulas=row_formulas,
                     has_summary_border=has_summary_border,
                 )
+                has_ratio_formula = any(is_ratio_formula(expr) for expr in row_formulas)
+                row_is_ratio = bool((row_num_fmt and _RATIO_FMT_RE.search(row_num_fmt)) or has_ratio_formula)
+                eff_hist_input_kinds = sorted(hist_actual_input_kinds) if not row_is_ratio else []
+                has_hist_actual_inputs = bool(eff_hist_input_kinds)
 
                 # Semantic anchors (exact/clean heuristics)
                 low_lbl = lbl.lower()
@@ -1629,6 +1653,11 @@ def build_fingerprint(
                     else:
                         final_row_type = "not_applicable"
 
+                    if final_row_type == "ratio" or has_ratio_formula:
+                        row_is_ratio = True
+                        eff_hist_input_kinds = []
+                        has_hist_actual_inputs = False
+
                     line_item_map[str(r)] = {
                         "row": r,
                         "label": lbl,
@@ -1639,6 +1668,9 @@ def build_fingerprint(
                         "conflict_reason": conflict_reason,
                         "unit_scale": unit_scale,
                         "num_fmt": row_num_fmt,
+                        "has_ratio_formula": has_ratio_formula,
+                        "has_hist_actual_inputs": has_hist_actual_inputs,
+                        "hist_actual_input_kinds": eff_hist_input_kinds,
                         "is_subtotal_or_ratio": bool(subtotal_or_ratio or final_row_type == "ratio"),
                     }
 

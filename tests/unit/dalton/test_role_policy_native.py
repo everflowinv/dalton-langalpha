@@ -19,8 +19,7 @@ def test_family_of_native_models():
     assert family_of("claude-sonnet-5-5-thinking-low-oauth") == "anthropic-claude"
     assert family_of("gpt-6-astra-oauth") == "openai-gpt"
     assert family_of("gpt-6.1-sol-oauth") == "openai-gpt"
-    assert family_of("gpt-oss-120b-medium-oauth") == "openai-gpt"
-    assert family_of("gemini-4-argon-high-oauth") == "google-gemini"
+    assert family_of("gemini-4-neon-high-oauth") == "google-gemini"
     assert family_of("gemini-3.8-flash-low-oauth") == "google-gemini"
     assert family_of("grok-4.7") == "xai-grok"
     assert family_of("grok-4.3") == "xai-grok"
@@ -37,7 +36,7 @@ async def test_select_independent_reviewer_across_lead_families():
     """P0N.5 N11: reviewer family always differs from lead family, including Antigravity-hosted Claude."""
     candidates = [
         "gpt-6.1-sol-oauth",
-        "gemini-4-argon-high-oauth",
+        "gemini-4-neon-high-oauth",
         "grok-4.7",
         "claude-opus-5-5-oauth",
     ]
@@ -46,9 +45,9 @@ async def test_select_independent_reviewer_across_lead_families():
     assert rev1 == "gpt-6.1-sol-oauth"
     assert family_of(rev1) != family_of("claude-opus-5-5-oauth")
 
-    # 2. Lead = gpt-6-astra-oauth -> skips gpt-6.1-sol-oauth, picks gemini-4-argon-high-oauth
+    # 2. Lead = gpt-6-astra-oauth -> skips gpt-6.1-sol-oauth, picks gemini-4-neon-high-oauth
     rev2 = await select_independent_reviewer("gpt-6-astra-oauth", candidates)
-    assert rev2 == "gemini-4-argon-high-oauth"
+    assert rev2 == "gemini-4-neon-high-oauth"
     assert family_of(rev2) != family_of("gpt-6-astra-oauth")
 
     # 3. Lead = claude-opus-5-5-high-oauth (Antigravity Claude) -> never picks any Claude
@@ -56,18 +55,18 @@ async def test_select_independent_reviewer_across_lead_families():
         "claude-opus-5-5-oauth",
         "claude-sonnet-5-5-oauth",
         "gpt-6.1-sol-oauth",
-        "gemini-4-argon-high-oauth",
+        "gemini-4-neon-high-oauth",
     ]
     rev3 = await select_independent_reviewer("claude-opus-5-5-high-oauth", candidates_claude_first)
     assert rev3 == "gpt-6.1-sol-oauth"
     assert family_of(rev3) != "anthropic-claude"
 
-    # 4. When gpt-6.1-sol-oauth is unavailable (e.g. ChatGPT disconnected), skips to gemini-4-argon-high-oauth
-    available = {"gemini-4-argon-high-oauth", "grok-4.7", "claude-opus-5-5-oauth"}
+    # 4. When gpt-6.1-sol-oauth is unavailable (e.g. ChatGPT disconnected), skips to gemini-4-neon-high-oauth
+    available = {"gemini-4-neon-high-oauth", "grok-4.7", "claude-opus-5-5-oauth"}
     rev4 = await select_independent_reviewer(
         "claude-opus-5-5-oauth", candidates, available_models=available
     )
-    assert rev4 == "gemini-4-argon-high-oauth"
+    assert rev4 == "gemini-4-neon-high-oauth"
 
 
 @pytest.mark.asyncio

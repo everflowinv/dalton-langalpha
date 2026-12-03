@@ -28,10 +28,17 @@ ANTIGRAVITY_VENDOR_PREFIXES: tuple[tuple[str, str], ...] = (
 ANTIGRAVITY_SERIES_DEFAULT_EFFORTS: dict[str, str] = {
     "gemini-4-neon": "high",
     "gemini-4-hydrogen": "high",
-    "gemini-4-argon": "high",
     "gemini-4-carbon": "medium",
 }
 FALLBACK_SERIES_DEFAULT_EFFORT = "medium"
+
+# Read-only archived Antigravity series retained solely for historical usage
+# aggregation (internal_usage_router & token_weekly_usage_tracker). Never
+# included in build_antigravity_series_catalog() / selectable model pickers.
+RETIRED_ANTIGRAVITY_USAGE_SERIES: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("gemini-4-argon", ("low", "medium", "high"), "high"),
+    ("gpt-oss-120b", ("medium",), "medium"),
+)
 
 # Canonical ladder matching src/llms/reasoning.py:REASONING_LEVELS.
 REASONING_LEVELS: tuple[str, ...] = (
@@ -274,6 +281,52 @@ def build_antigravity_series_catalog(
         )
         result.append(entry.to_dict())
     return result
+
+
+def retired_antigravity_usage_series() -> list[dict[str, Any]]:
+    """Return read-only series entries for retired Antigravity models (usage analytics only)."""
+    result: list[dict[str, Any]] = []
+    for series_prefix, efforts_tuple, default_effort in RETIRED_ANTIGRAVITY_USAGE_SERIES:
+        efforts = [lv for lv in REASONING_LEVELS if lv in efforts_tuple]
+        variants = {lv: f"{series_prefix}-{lv}{_OAUTH_SUFFIX}" for lv in efforts}
+        display_name = format_series_display_name(series_prefix)
+        entry = AntigravitySeriesEntry(
+            series_id=f"{ANTIGRAVITY_PROVIDER}:{series_prefix}",
+            series_prefix=series_prefix,
+            provider=ANTIGRAVITY_PROVIDER,
+            display_name=display_name,
+            qualified_display_name=f"{display_name} (Antigravity)",
+            default_effort=default_effort,
+            default_model=variants[default_effort],
+            efforts=efforts,
+            variants=variants,
+        )
+        result.append(entry.to_dict())
+    return result
+
+
+def build_antigravity_usage_series_catalog(
+    model_config: Any,
+    *,
+    dalton_meta: Mapping[str, Any] | None = None,
+    series_overrides: Mapping[str, Any] | None = None,
+    default_efforts: Mapping[str, str] | None = None,
+    dalton_yaml_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Build active Antigravity series plus read-only retired series for historical usage aggregation."""
+    active = build_antigravity_series_catalog(
+        model_config,
+        dalton_meta=dalton_meta,
+        series_overrides=series_overrides,
+        default_efforts=default_efforts,
+        dalton_yaml_path=dalton_yaml_path,
+    )
+    seen_ids = {row["series_id"] for row in active}
+    for retired in retired_antigravity_usage_series():
+        if retired["series_id"] not in seen_ids:
+            active.append(retired)
+            seen_ids.add(retired["series_id"])
+    return active
 
 
 def resolve_antigravity_effort_model(

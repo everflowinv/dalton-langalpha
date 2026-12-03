@@ -210,6 +210,11 @@ def test_pm_cockpit_l1_l2_collect_compute_and_render(
     assert "risk_budget" not in cfg
 
     fake_yf, fake_ak = _build_pm_fixtures(cfg)
+    monkeypatch.setattr(
+        pm_collect,
+        "_fetch_sw_index_second_info",
+        create_autospec(pm_collect._fetch_sw_index_second_info, side_effect=lambda **_kw: fake_ak.sw_index_second_info()),
+    )
     state_dir = tmp_path / "state" / "pm_cockpit"
     out_dir = tmp_path / "out"
 
@@ -1702,6 +1707,11 @@ def test_unified_source_status_store_and_pm_partial_valuation_recovery(
     monkeypatch.setattr(pm_collect.time, "sleep", create_autospec(pm_collect.time.sleep, return_value=None))
     cfg = pm_collect.load_config()
     fake_yf, fake_ak = _build_pm_fixtures(cfg)
+    monkeypatch.setattr(
+        pm_collect,
+        "_fetch_sw_index_second_info",
+        create_autospec(pm_collect._fetch_sw_index_second_info, side_effect=lambda **_kw: fake_ak.sw_index_second_info()),
+    )
     pm_state = tmp_path / "pm_matrix"
 
     meta_ok = pm_collect.collect_all(
@@ -2075,45 +2085,280 @@ def test_hk_history_still_rejects_a_gap_inside_the_window(tmp_path, monkeypatch)
     assert res["n_errors"] == 1
 
 
-def test_hk_history_never_falls_back_to_unadjusted_bars():
+def test_hk_history_uses_day_series_when_qfqday_absent():
+    """Stocks without corporate actions (e.g. 00013) return only `day`, which is equivalent to `qfqday`."""
     from scripts.dalton.monitor_feeds.hk_momentum import fetch_data as hkf
 
     class _Resp:
         def json(self):
-            return {"data": {"hk00700": {"day": [["2026-11-19", "1", "1", "1", "1", "1"]]}}}
+            return {
+                "data": {
+                    "hk00013": {
+                        "day": [
+                            ["2026-11-18", "1.2", "1.25", "1.3", "1.1", "10000"],
+                            ["2026-11-19", "1.25", "1.30", "1.35", "1.2", "12000", "15.6"],
+                        ]
+                    }
+                }
+            }
 
     sess = create_autospec(requests.Session, instance=True)
     sess.get.return_value = _Resp()
-    with pytest.raises(RuntimeError):
-        hkf.fetch_hist_one(sess, "00700")
+    rows = hkf.fetch_hist_one(sess, "00013")
+    assert [r[0] for r in rows] == ["2026-11-18", "2026-11-19"]
+    assert rows[1][2] == 1.30
+    assert rows[1][6] == 15.6
+    assert sess.get.call_count == 1
 
 
-def test_hk_history_keeps_the_stored_file_when_only_unadjusted_bars_exist(tmp_path, monkeypatch):
+def test_hk_history_falls_back_to_hfqday_when_qfqday_has_non_positive_price():
+    """Low-priced stocks with large dividends (e.g. 01793) have negative qfq prices; fall back to hfqday."""
     from scripts.dalton.monitor_feeds.hk_momentum import fetch_data as hkf
 
-    monkeypatch.setattr(hkf.time, "sleep", create_autospec(hkf.time.sleep, return_value=None))
-    hist = tmp_path / "hist"
-    hist.mkdir(parents=True)
-    original = "date,open,close,high,low,volume,turnover_wan\n2025-11-27,1,1,1,1,1,0\n2025-11-28,1,1,1,1,1,0\n"
-    (hist / "09986.csv").write_text(original, encoding="utf-8")
+    calls: list[str] = []
 
     class _Resp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
         def json(self):
-            return {"data": {"hk09986": {"day": [["2025-11-28", "1", "1", "1", "1", "1"]]}}}
+            return self._payload
+
+    def _fake_get(url: str, timeout: int = 20):
+        calls.append(url)
+        if url.endswith(",qfq"):
+            return _Resp(
+                {
+                    "data": {
+                        "hk01793": {
+                            "qfqday": [
+                                ["2024-06-03", "-0.15", "-0.12", "-0.10", "-0.18", "50000"],
+                                ["2026-11-19", "0.45", "0.48", "0.50", "0.44", "80000"],
+                            ]
+                        }
+                    }
+                }
+            )
+        assert url.endswith(",hfq")
+        return _Resp(
+            {
+                "data": {
+                    "hk01793": {
+                        "hfqday": [
+                            ["2024-06-03", "1.15", "1.18", "1.20", "1.12", "50000", "5.9"],
+                            ["2026-11-19", "1.75", "1.78", "1.80", "1.74", "80000", "14.2"],
+                        ]
+                    }
+                }
+            }
+        )
 
     sess = create_autospec(requests.Session, instance=True)
-    sess.get.return_value = _Resp()
-    # Without independent delisting or target-day suspension confirmation, preserves old file AND counts failure.
-    res = hkf.download_history(["09986"], state_dir=tmp_path, target_date="2026-11-19", session=sess)
-    assert res["n_errors"] == 1
-    assert (hist / "09986.csv").read_text(encoding="utf-8") == original
+    sess.get.side_effect = _fake_get
+    rows = hkf.fetch_hist_one(sess, "01793")
+    assert len(calls) == 2
+    assert calls[0].endswith(",qfq")
+    assert calls[1].endswith(",hfq")
+    assert [r[0] for r in rows] == ["2024-06-03", "2026-11-19"]
+    assert [r[2] for r in rows] == [1.18, 1.78]
 
-    # When independently confirmed delisted, preserves old file AND exempts from failure count.
-    res_delisted = hkf.download_history(
-        ["09986"], state_dir=tmp_path, target_date="2026-11-19", session=sess, delisted_codes={"09986"}
+
+def test_pm_fetch_sw_index_second_info_parses_legulegu_items_html():
+    """Local legulegu level=2 parser produces the exact columns and numeric types as akshare."""
+    sample_html = """
+    <div class="lg-industries-item">
+      <div class="lg-industries-item-chinese-title">801081.SI</div>
+      <div class="lg-industries-item-number">半导体(45)<span>[电子]</span></div>
+      <div class="lg-sw-industries-item-value">
+        <span class="value">62.5</span>
+        <span class="value">65.0</span>
+        <span class="value">4.2</span>
+        <span class="value">0.4</span>
+      </div>
+    </div>
+    <div class="lg-industries-item">
+      <div class="lg-industries-item-chinese-title">801012.SI</div>
+      <div class="lg-industries-item-number">种植业(12)<span>[农林牧渔]</span></div>
+      <div class="lg-sw-industries-item-value">
+        <span class="value">900.0</span>
+        <span class="value">950.0</span>
+        <span class="value">1.9</span>
+        <span class="value">1.2</span>
+      </div>
+    </div>
+    """
+    resp = create_autospec(requests.Response, instance=True)
+    resp.text = sample_html
+    resp.raise_for_status.return_value = None
+    sess = create_autospec(requests.Session, instance=True)
+    sess.get.return_value = resp
+
+    df = pm_collect._fetch_sw_index_second_info(session=sess)
+    sess.get.assert_called_once()
+    assert sess.get.call_args.args[0] == pm_collect.SW_SECOND_INFO_URL
+    assert list(df.columns) == [
+        "行业代码",
+        "行业名称",
+        "上级行业",
+        "成份个数",
+        "静态市盈率",
+        "TTM(滚动)市盈率",
+        "市净率",
+        "静态股息率",
+    ]
+    assert len(df) == 2
+    assert df.iloc[0]["行业代码"] == "801081.SI"
+    assert df.iloc[0]["行业名称"] == "半导体"
+    assert df.iloc[0]["上级行业"] == "电子"
+    assert int(df.iloc[0]["成份个数"]) == 45
+    assert float(df.iloc[0]["TTM(滚动)市盈率"]) == 65.0
+    assert float(df.iloc[1]["市净率"]) == 1.9
+
+
+def test_pm_fetch_sw_index_second_info_raises_on_structural_change():
+    """HTTP 200 with missing industry nodes or missing parent <span> raises ValueError for _retry."""
+    resp_empty = create_autospec(requests.Response, instance=True)
+    resp_empty.text = "<div id='level2Items'></div>"
+    resp_empty.raise_for_status.return_value = None
+    sess_empty = create_autospec(requests.Session, instance=True)
+    sess_empty.get.return_value = resp_empty
+    with pytest.raises(ValueError, match="申万二级行业页面结构变化"):
+        pm_collect._fetch_sw_index_second_info(session=sess_empty)
+
+    resp_no_parent = create_autospec(requests.Response, instance=True)
+    resp_no_parent.text = """
+    <div class="lg-industries-item">
+      <div class="lg-industries-item-chinese-title">801081.SI</div>
+      <div class="lg-industries-item-number">半导体(45)</div>
+      <div class="lg-sw-industries-item-value">
+        <span class="value">62.5</span>
+        <span class="value">65.0</span>
+        <span class="value">4.2</span>
+        <span class="value">0.4</span>
+      </div>
+    </div>
+    """
+    resp_no_parent.raise_for_status.return_value = None
+    sess_no_parent = create_autospec(requests.Session, instance=True)
+    sess_no_parent.get.return_value = resp_no_parent
+    with pytest.raises(ValueError, match="上级行业"):
+        pm_collect._fetch_sw_index_second_info(session=sess_no_parent)
+
+
+def test_hk_hfq_stock_uses_unadjusted_price_for_mktcap_and_price_screening(tmp_path: Path):
+    """HFQ fallback stores unadjusted `day` close as `raw_close`; screening uses spot price (when
+    matching date) or `raw_close` so an 0.48 HKD stock is not inflated to 1.78 HKD across the 50e8 cap."""
+    from scripts.dalton.monitor_feeds.hk_momentum import fetch_data as hkf
+
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-07-01", periods=280)]
+    hist_dir = tmp_path / "hist"
+    hist_dir.mkdir(parents=True)
+
+    # 1) Verify fetch_hist_one + download_history persist `raw_close` from `day` on hfq fallback
+    def _fake_get(url: str, timeout: int = 20):
+        resp = create_autospec(requests.Response, instance=True)
+        if url.endswith(",qfq"):
+            resp.json.return_value = {
+                "data": {
+                    "hk01793": {
+                        "qfqday": [[d, "-0.10", "-0.08", "-0.05", "-0.12", "10000"] for d in dates[:-1]]
+                        + [[dates[-1], "0.47", "0.48", "0.50", "0.46", "20000"]],
+                    }
+                }
+            }
+        else:
+            resp.json.return_value = {
+                "data": {
+                    "hk01793": {
+                        "hfqday": [
+                            [
+                                d,
+                                f"{(1.10 + 0.002 * i) * (1.0 + 0.015 * math.sin(i * 0.7)):.4f}",
+                                f"{(1.10 + 0.002 * i) * (1.0 + 0.015 * math.sin(i * 0.7)):.4f}",
+                                "2.0",
+                                "1.0",
+                                "10000",
+                                "200.0",
+                            ]
+                            for i, d in enumerate(dates[:-1])
+                        ]
+                        + [[dates[-1], "1.78", "1.78", "1.80", "1.75", "20000", "200.0"]],
+                        "day": [
+                            [d, "0.45", "0.45", "0.46", "0.44", "10000"] for d in dates[:-1]
+                        ]
+                        + [[dates[-1], "0.48", "0.48", "0.50", "0.47", "20000"]],
+                    }
+                }
+            }
+        return resp
+
+    sess = create_autospec(requests.Session, instance=True)
+    sess.get.side_effect = _fake_get
+    dl = hkf.download_history(["01793"], state_dir=tmp_path, target_date=dates[-1], session=sess)
+    assert dl["n_errors"] == 0
+    saved_01793 = pd.read_csv(hist_dir / "01793.csv")
+    assert "raw_close" in saved_01793.columns
+    assert float(saved_01793["close"].iloc[-1]) == pytest.approx(1.78)
+    assert float(saved_01793["raw_close"].iloc[-1]) == pytest.approx(0.48)
+
+    # 2) Build a 55-stock universe (>=50 panel validity floor): 01793 has 40e8 shares ->
+    #    unadj mktcap 19.2e8 (< 50e8), whereas hfq close 1.78 would wrongly inflate it to 71.2e8 (> 50e8)!
+    uni_rows = [
+        {"code": "01793", "name": "TEST_HFQ", "name_cn": "测试后复权", "price": 0.48, "mktcap_e8": 19.2, "is_ggt": False}
+    ]
+    for idx in range(1, 55):
+        c = f"{idx:05d}"
+        uni_rows.append({"code": c, "name": f"S{idx}", "name_cn": f"股{idx}", "price": 10.0, "mktcap_e8": 20.0, "is_ggt": False})
+        rows = []
+        for i, d in enumerate(dates):
+            px_v = (10.0 + 0.01 * i) * (1.0 + 0.015 * math.sin(i * 0.7 + idx))
+            rows.append([d, px_v, px_v, px_v * 1.02, px_v * 0.98, 100000, 200.0])
+        pd.DataFrame(rows, columns=["date", "open", "close", "high", "low", "volume", "turnover_wan"]).to_csv(
+            hist_dir / f"{c}.csv", index=False
+        )
+    pd.DataFrame(uni_rows).to_csv(tmp_path / "universe.csv", index=False)
+
+    uni, px, tv, unadj_px = hkmom_compute.load_panel(tmp_path)
+    px_ff = px.ffill()
+    unadj_px_ff = unadj_px.ffill()
+
+    # Historical date (no spot_date match): uses `raw_close` (0.45 -> mktcap = 40 * 0.45 = 18.0 < 50)
+    sc_hist = hkmom_compute.momentum_scores(
+        px_ff, px, tv, uni, len(dates) - 2, set(), unadj_px_ff=unadj_px_ff, spot_date=dates[-1]
     )
-    assert res_delisted["n_errors"] == 0
-    assert (hist / "09986.csv").read_text(encoding="utf-8") == original
+    assert sc_hist is not None and "01793" in sc_hist.index
+    assert float(sc_hist.loc["01793", "price"]) == pytest.approx(0.45)
+    assert float(sc_hist.loc["01793", "mktcap_e8"]) == pytest.approx(18.0)
+
+    # Target spot date: prefers same-day spot price (0.48 -> mktcap = 19.2 < 50), not hfq 1.78 (71.2 > 50)!
+    sc_spot = hkmom_compute.momentum_scores(
+        px_ff, px, tv, uni, len(dates) - 1, set(), unadj_px_ff=unadj_px_ff, spot_date=dates[-1]
+    )
+    assert sc_spot is not None and "01793" in sc_spot.index
+    assert float(sc_spot.loc["01793", "price"]) == pytest.approx(0.48)
+    assert float(sc_spot.loc["01793", "mktcap_e8"]) == pytest.approx(19.2)
+    assert float(sc_spot.loc["01793", "mktcap_e8"]) < hkmom_compute.SMALLCAP_LIMIT_E8
+    # Returns still come from the adjusted hfq series (1.10 -> ~1.65 -> positive ret12, not 0.45/0.45 = 0!)
+    assert float(sc_spot.loc["01793", "ret12"]) > 0.2
+
+
+def test_wechat_mp_sync_plist_template_runs_twice_daily():
+    import plistlib
+
+    plist_path = (
+        feeds_common.REPO_ROOT
+        / "scripts"
+        / "dalton"
+        / "ops"
+        / "prod"
+        / "launchd"
+        / "com.dalton.wechat-mp-sync.plist.template"
+    )
+    doc = plistlib.loads(plist_path.read_bytes())
+    assert doc["StartCalendarInterval"] == [
+        {"Hour": 6, "Minute": 0},
+        {"Hour": 18, "Minute": 0},
+    ]
 
 
 def test_hk_history_ignores_bad_bars_before_hist_start():

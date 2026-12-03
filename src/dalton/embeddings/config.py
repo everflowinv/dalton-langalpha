@@ -112,6 +112,31 @@ def _infer_provider_from_model(model_label: str) -> str | None:
     return None
 
 
+def resolve_embedding_base_url(
+    provider: str = "openai",
+    *,
+    environ: Mapping[str, str] | None = None,
+    include_embedding_override: bool = True,
+) -> str:
+    """Resolve the effective embedding base URL matching runtime request precedence.
+
+    Precedence: ``DALTON_EMBEDDING_BASE_URL`` (when ``include_embedding_override=True``)
+    > ``OPENAI_BASE_URL`` > ``DEFAULT_OPENAI_BASE_URL`` (for ``openai``).
+    Ignores ``OPENAI_API_BASE`` because runtime embedding requests do not read it.
+    """
+    env = os.environ if environ is None else environ
+    norm = str(provider or "").strip().lower()
+    explicit = (
+        str(env.get("DALTON_EMBEDDING_BASE_URL") or "").strip().rstrip("/")
+        if include_embedding_override
+        else ""
+    )
+    env_base_url = explicit or str(env.get("OPENAI_BASE_URL") or "").strip().rstrip("/")
+    if env_base_url:
+        return env_base_url
+    return DEFAULT_OPENAI_BASE_URL if norm == "openai" else ""
+
+
 def resolve_embedding_config(
     *,
     profile: DeploymentProfile | None = None,
@@ -142,9 +167,6 @@ def resolve_embedding_config(
     env_dims = str(env.get("DALTON_EMBEDDING_DIMENSIONS") or "").strip()
     env_task_doc = str(env.get("DALTON_EMBEDDING_TASK_TYPE_DOC") or "").strip()
     env_task_query = str(env.get("DALTON_EMBEDDING_TASK_TYPE_QUERY") or "").strip()
-    env_base_url = str(
-        env.get("DALTON_EMBEDDING_BASE_URL") or env.get("OPENAI_BASE_URL") or ""
-    ).strip().rstrip("/")
 
     if env_provider and env_provider not in SUPPORTED_EMBEDDING_PROVIDERS:
         raise EmbeddingConfigError(
@@ -220,7 +242,7 @@ def resolve_embedding_config(
         provider=provider,
         source="DALTON_EMBEDDING_TASK_TYPE_QUERY",
     )
-    base_url = env_base_url or (DEFAULT_OPENAI_BASE_URL if provider == "openai" else "")
+    base_url = resolve_embedding_base_url(provider, environ=env)
     return EmbeddingConfig(
         provider=provider,
         model_label=model_label,

@@ -203,10 +203,8 @@ def self_test(as_json: bool) -> int:
     # 拆分前 head/body 都是 CLI 里 self_test 之前的部分；self_test 搬走后用 refit_trend 作同一条边界。
     head = (SCRIPT_DIR / "sentiment_dashboard_cli.py").read_text(encoding="utf-8").split("def refit_trend")[0]
     copy_src = (SCRIPT_DIR / "dashboard_copy.py").read_text(encoding="utf-8")
-    check("header_kweb_link", '<a class="top-link" href="{html.escape(site["top_link_href"])}">{html.escape(site["top_link_label"])}</a>' in head and "中概互联网相对强弱看板 →" in copy_src,
-          "主看板标题下必须保留中概互联网相对强弱看板入口")
-    check("header_kweb_link_style", ".top-link{" in head,
-          "Richard 相对看板入口需要独立样式，不能退成不易识别的默认链接")
+    check("header_no_kweb_link", 'class="top-link"' not in head and "top_link" not in copy_src,
+          "主看板标题下不再放相对强弱看板入口")
     check("zone_chip_all_strips", all(f"zone_chips({name}" in head for name in ["us_items", "cn_a_items", "cn_hk_items", "asia_items"]),
           "四条温度带都要走同一套冷热判定；只给 A股 加提示就回到了改版前的样子")
     check("strip_shape_removed", "strip_shape" not in head and "同口径指标" not in head and "没有可比较的历史序列" not in head,

@@ -150,18 +150,12 @@ async def _release_failed_subagent_cash_reservation(
     if not callable(release_fn):
         return
     try:
-        if clear_unattended_fallback:
-            try:
-                await release_fn(
-                    subject_id,
-                    run_id,
-                    generation,
-                    clear_unattended_fallback=True,
-                )
-                return
-            except TypeError:
-                pass
-        await release_fn(subject_id, run_id, generation)
+        await release_fn(
+            subject_id,
+            run_id,
+            generation,
+            clear_unattended_fallback=clear_unattended_fallback,
+        )
     except Exception as exc:
         logger.warning(
             "[SubagentQuotaFallback] Failed releasing unused cash fallback reservation",
@@ -184,24 +178,21 @@ async def _try_subagent_cash_fallback(
     port: Any = None,
     credential_check_fn: Any = None,
 ) -> tuple[TaskModel | None, str | None]:
-    """Attempt cash fallback to ``deepseek-flash`` for an unattended turn's subagent.
+    """Attempt cash fallback to the turn's selected (or first available) pay-as-you-go API model.
 
     Returns ``(TaskModel, None)`` on success, ``(None, budget_exhausted_msg)`` when
     the daily cash cap rejects the switch, or ``(None, None)`` when cash fallback is
-    not applicable / has no credentials (so the caller keeps the original error).
+    not applicable / no cash model is available (so the caller keeps the original error).
     """
+    from collections.abc import Mapping
+
     from ptc_agent.agent.middleware.credit_gate import current_credit_gate
     from src.dalton.llm.unattended_cash_fallback import (
         maybe_send_daily_admin_cash_fallback_notice,
         reserve_unattended_cash_fallback,
-        resolve_unattended_cash_fallback_model,
     )
 
     if not _is_unattended_cash_active(unattended_turn):
-        return None, None
-
-    cash_model = resolve_unattended_cash_fallback_model()
-    if not cash_model:
         return None, None
 
     gate = current_credit_gate.get()
@@ -226,12 +217,25 @@ async def _try_subagent_cash_fallback(
     allow_platform_fallback = True
     allow_byok = True
     tm_policy: Any = None
+    tm_model_pref: Mapping[str, Any] | None = None
+    parent_cash_model = ""
+    if gate is not None:
+        parent_cash_model = str(
+            getattr(gate.lease, "unattended_fallback_model", "") or ""
+        ).strip()
     if task_models is not None:
         tm_config = getattr(task_models, "_config", None)
         if tm_config is not None:
             from src.server.services.llm.clients import is_own_key_turn
 
             allow_platform_fallback = not is_own_key_turn(tm_config)
+            if not parent_cash_model:
+                ucash_meta = getattr(tm_config, "_dalton_unattended_cash_fallback", None)
+                if isinstance(ucash_meta, Mapping):
+                    parent_cash_model = str(ucash_meta.get("model_name") or "").strip()
+        raw_pref = getattr(task_models, "_model_pref", None)
+        if isinstance(raw_pref, Mapping):
+            tm_model_pref = raw_pref
         tm_is_byok = getattr(task_models, "_is_byok", None)
         raw_policy = getattr(task_models, "_policy", None)
         if raw_policy is not None:
@@ -255,6 +259,8 @@ async def _try_subagent_cash_fallback(
         run_id=eff_run_id,
         spent_credits=spent_credits,
         policy=tm_policy,
+        model_pref=tm_model_pref,
+        selected_model=parent_cash_model or None,
         port=port,
         credential_check_fn=credential_check_fn,
         allow_platform_fallback=allow_platform_fallback,
@@ -263,10 +269,10 @@ async def _try_subagent_cash_fallback(
     if admission.status == "budget_exhausted":
         msg = admission.message or f"{quota_msg}（无人值守现金保底每日上限已用完）"
         return None, msg
-    if not admission.admitted or admission.verdict is None:
+    if not admission.admitted or admission.verdict is None or not admission.model_name:
         return None, None
 
-    cash_model = admission.model_name or cash_model
+    cash_model = admission.model_name
     picked: TaskModel | None = None
     if task_models is not None and callable(getattr(task_models, "resolve", None)):
         try:
@@ -319,12 +325,10 @@ async def _try_subagent_cash_fallback(
         return None, None
 
     if gate is not None:
-        activate_fn = getattr(gate.lease, "activate_unattended_fallback", None)
-        if callable(activate_fn):
-            await activate_fn(admission.verdict)
-        else:
-            gate.lease.is_unattended_fallback = True
-            gate.lease._record(admission.verdict)
+        chosen_cash_model = picked.name or cash_model
+        await gate.lease.activate_unattended_fallback(
+            admission.verdict, model_name=chosen_cash_model
+        )
 
     try:
         await maybe_send_daily_admin_cash_fallback_notice(

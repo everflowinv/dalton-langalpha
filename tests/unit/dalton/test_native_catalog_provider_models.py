@@ -71,7 +71,7 @@ class TestAntigravityNativeModelListing:
                 200,
                 json={
                     "models": {
-                        "gemini-4-argon-high": {
+                        "gemini-4-neon-high": {
                             "displayName": "Gemini 4 Argon High",
                             "maxTokens": 1048576,
                             "maxOutputTokens": 65536,
@@ -100,7 +100,7 @@ class TestAntigravityNativeModelListing:
         assert url == "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"
         assert headers.get("authorization") == "Bearer ag-token-123"
         assert json.loads(body.decode("utf-8")) == {}
-        assert [m["id"] for m in models] == ["gemini-4-argon-high"]
+        assert [m["id"] for m in models] == ["gemini-4-neon-high"]
         assert models[0]["display_name"] == "Gemini 4 Argon High"
         assert models[0]["context_window"] == 1048576
 
@@ -144,7 +144,7 @@ class TestAntigravityNativeModelListing:
                     200,
                     json={
                         "models": {
-                            "gemini-4-argon-high": {
+                            "gemini-4-neon-high": {
                                 "displayName": "Gemini 4 Argon High",
                                 "maxTokens": 1048576,
                             }
@@ -163,7 +163,7 @@ class TestAntigravityNativeModelListing:
         # 1. Initial success populates cache
         res_ok = await pm.available_models("u-ag", "antigravity-oauth")
         assert res_ok["status"] == "ok"
-        assert "gemini-4-argon-high-oauth" in res_ok["ready"]
+        assert "gemini-4-neon-high-oauth" in res_ok["ready"]
         first_fetched_at = res_ok["fetched_at"]
         assert first_fetched_at is not None
         assert call_count["n"] == 1
@@ -173,14 +173,14 @@ class TestAntigravityNativeModelListing:
         mode["status"] = 503
         res_stale = await pm.available_models("u-ag", "antigravity-oauth")
         assert call_count["n"] == 2
-        assert "gemini-4-argon-high-oauth" in res_stale["ready"]
+        assert "gemini-4-neon-high-oauth" in res_stale["ready"]
         assert res_stale["fetched_at"] == first_fetched_at
 
         # 3. Repeated request within short failure cache window does NOT hit provider again
         now_box["t"] += 15.0
         res_cached_fail = await pm.available_models("u-ag", "antigravity-oauth")
         assert call_count["n"] == 2
-        assert "gemini-4-argon-high-oauth" in res_cached_fail["ready"]
+        assert "gemini-4-neon-high-oauth" in res_cached_fail["ready"]
         assert res_cached_fail["fetched_at"] == first_fetched_at
 
         # 4. After short failure TTL expires, retries and recovers when provider is healthy
@@ -189,7 +189,7 @@ class TestAntigravityNativeModelListing:
         res_recovered = await pm.available_models("u-ag", "antigravity-oauth")
         assert call_count["n"] == 3
         assert res_recovered["status"] == "ok"
-        assert "gemini-4-argon-high-oauth" in res_recovered["ready"]
+        assert "gemini-4-neon-high-oauth" in res_recovered["ready"]
 
     @pytest.mark.asyncio
     async def test_cold_failure_is_cached_short_term_without_hammering_provider(
@@ -257,7 +257,7 @@ class TestAntigravityNativeModelListing:
             {"models": {"tab_only": {"maxTokens": 32768}}},
             {
                 "models": {
-                    "gemini-4-argon-high": {
+                    "gemini-4-neon-high": {
                         "displayName": "Gemini 4 Argon High",
                         "maxTokens": 1048576,
                     },
@@ -266,7 +266,7 @@ class TestAntigravityNativeModelListing:
             },
             {
                 "models": {
-                    "gemini-4-argon-high": {
+                    "gemini-4-neon-high": {
                         "displayName": "Gemini 4 Argon High",
                         "maxTokens": 1048576,
                     },
@@ -312,7 +312,7 @@ class TestAntigravityNativeModelListing:
                     200,
                     json={
                         "models": {
-                            "gemini-4-argon-high": {
+                            "gemini-4-neon-high": {
                                 "displayName": "Gemini 4 Argon High",
                                 "maxTokens": 1048576,
                             }
@@ -330,7 +330,7 @@ class TestAntigravityNativeModelListing:
 
         first = await pm.available_models("u-bad200", "antigravity-oauth")
         assert first["status"] == "ok"
-        assert "gemini-4-argon-high-oauth" in first["ready"]
+        assert "gemini-4-neon-high-oauth" in first["ready"]
         first_fetched_at = first["fetched_at"]
         assert first_fetched_at is not None
 
@@ -338,7 +338,7 @@ class TestAntigravityNativeModelListing:
         now_box["t"] += pm_service.CACHE_TTL_S + 10.0
         phase["ok"] = False
         second = await pm.available_models("u-bad200", "antigravity-oauth")
-        assert "gemini-4-argon-high-oauth" in second["ready"]
+        assert "gemini-4-neon-high-oauth" in second["ready"]
         assert second["fetched_at"] == first_fetched_at
         assert calls["n"] == 2
 
@@ -392,9 +392,9 @@ class TestAntigravityNativeModelListing:
             create_autospec(egress.user_endpoint_transport, return_value=None),
         )
 
-        # Seed initial gen=1 list with gemini-4-argon-low
-        v1_models = [{"id": "gemini-4-argon-low", "display_name": "Argon Low", "context_window": 1048576}]
-        v2_models = [{"id": "gemini-4-argon-high", "display_name": "Argon High", "context_window": 1048576}]
+        # Seed initial gen=1 list with gemini-4-neon-low
+        v1_models = [{"id": "gemini-4-neon-low", "display_name": "Argon Low", "context_window": 1048576}]
+        v2_models = [{"id": "gemini-4-neon-high", "display_name": "Argon High", "context_window": 1048576}]
         fail_started = asyncio.Event()
         allow_fail_to_finish = asyncio.Event()
         call_seq = {"n": 0}
@@ -403,14 +403,14 @@ class TestAntigravityNativeModelListing:
             call_seq["n"] += 1
             idx = call_seq["n"]
             if idx == 1:
-                return {"models": {"gemini-4-argon-low": {"displayName": "Argon Low", "maxTokens": 1048576}}}
+                return {"models": {"gemini-4-neon-low": {"displayName": "Argon Low", "maxTokens": 1048576}}}
             if idx == 2:
                 # Slow failing refresh A (started at gen=1)
                 fail_started.set()
                 await allow_fail_to_finish.wait()
                 raise pm.ListFetchError(pm.BAD_RESPONSE, 503, "boom")
             # Fast succeeding refresh B (also started at gen=1, finishes first -> writes gen=2)
-            return {"models": {"gemini-4-argon-high": {"displayName": "Argon High", "maxTokens": 1048576}}}
+            return {"models": {"gemini-4-neon-high": {"displayName": "Argon High", "maxTokens": 1048576}}}
 
         monkeypatch.setattr(
             pm_service,
@@ -419,8 +419,8 @@ class TestAntigravityNativeModelListing:
         )
 
         r_seed = await pm.available_models("u-race", "antigravity-oauth")
-        assert "gemini-4-argon-low-oauth" in r_seed["ready"]
-        assert "gemini-4-argon-high-oauth" not in r_seed["ready"]
+        assert "gemini-4-neon-low-oauth" in r_seed["ready"]
+        assert "gemini-4-neon-high-oauth" not in r_seed["ready"]
 
         # Expire cache so both A and B fetch concurrently from gen=1
         now_box["t"] += pm_service.CACHE_TTL_S + 10.0
@@ -429,18 +429,18 @@ class TestAntigravityNativeModelListing:
 
         # Refresh B completes and writes gen=2 (v2_models)
         r_b = await asyncio.wait_for(pm.available_models("u-race", "antigravity-oauth"), timeout=1.0)
-        assert "gemini-4-argon-high-oauth" in r_b["ready"]
+        assert "gemini-4-neon-high-oauth" in r_b["ready"]
         v2_fetched_at = r_b["fetched_at"]
 
         # Now let slow refresh A fail -> MUST NOT overwrite gen=2 (v2_models) with v1_models!
         allow_fail_to_finish.set()
         r_a = await asyncio.wait_for(task_a, timeout=1.0)
-        assert "gemini-4-argon-high-oauth" in r_a["ready"]
+        assert "gemini-4-neon-high-oauth" in r_a["ready"]
         assert r_a["fetched_at"] == v2_fetched_at
 
         # Subsequent cached read still sees v2_models (gen=2) and its fetched_at!
         r_after = await pm.available_models("u-race", "antigravity-oauth")
-        assert "gemini-4-argon-high-oauth" in r_after["ready"]
+        assert "gemini-4-neon-high-oauth" in r_after["ready"]
         assert r_after["fetched_at"] == v2_fetched_at
         assert v1_models != v2_models
 
@@ -586,12 +586,12 @@ class TestAntigravityNativeModelListing:
         async def _scripted(req, *, transport=None, timeout=8.0, max_bytes=8 * 1024 * 1024):
             seq["n"] += 1
             if seq["n"] == 1:
-                return {"models": {"gemini-4-argon-low": {"displayName": "Argon Low", "maxTokens": 1048576}}}
+                return {"models": {"gemini-4-neon-low": {"displayName": "Argon Low", "maxTokens": 1048576}}}
             if seq["n"] == 2:
                 worker_a_started.set()
                 await worker_a_release.wait()
                 raise pm.ListFetchError(pm.BAD_RESPONSE, 503, "worker A failed")
-            return {"models": {"gemini-4-argon-high": {"displayName": "Argon High", "maxTokens": 1048576}}}
+            return {"models": {"gemini-4-neon-high": {"displayName": "Argon High", "maxTokens": 1048576}}}
 
         monkeypatch.setattr(
             pm_service,
@@ -601,7 +601,7 @@ class TestAntigravityNativeModelListing:
 
         # Seed gen=1
         r0 = await pm.available_models("u-xworker", "antigravity-oauth")
-        assert "gemini-4-argon-low-oauth" in r0["ready"]
+        assert "gemini-4-neon-low-oauth" in r0["ready"]
 
         # Expire cache; Worker A starts with base_gen=1
         now_box["t"] += pm_service.CACHE_TTL_S + 10.0
@@ -613,13 +613,13 @@ class TestAntigravityNativeModelListing:
         r_worker_b = await asyncio.wait_for(
             pm.available_models("u-xworker", "antigravity-oauth"), timeout=1.0
         )
-        assert "gemini-4-argon-high-oauth" in r_worker_b["ready"]
+        assert "gemini-4-neon-high-oauth" in r_worker_b["ready"]
         v2_fetched_at = r_worker_b["fetched_at"]
 
         # Worker A finishes later with failure -> Redis Lua CAS keeps Worker B's gen=2 list intact
         worker_a_release.set()
         r_worker_a = await asyncio.wait_for(task_worker_a, timeout=1.0)
-        assert "gemini-4-argon-high-oauth" in r_worker_a["ready"]
+        assert "gemini-4-neon-high-oauth" in r_worker_a["ready"]
         assert r_worker_a["fetched_at"] == v2_fetched_at
         assert shared_redis.eval_calls == 3
 
@@ -627,6 +627,6 @@ class TestAntigravityNativeModelListing:
             shared_redis.hashes[pm_service.available_models_key("u-xworker")]["antigravity-oauth"]
         )
         assert stored_entry["gen"] == 2
-        assert stored_entry["models"][0]["id"] == "gemini-4-argon-high"
+        assert stored_entry["models"][0]["id"] == "gemini-4-neon-high"
         assert stored_entry["fetched_at"] == v2_fetched_at
         assert "failed_at" not in stored_entry

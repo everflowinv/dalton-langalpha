@@ -1302,7 +1302,7 @@ def test_ops_jobs_enabled_prompt_gate_and_dalton_hook_markers(
     )
     assert "运维任务只读" in up_ef
 
-    # Core omits 运维任务只读.
+    # Core omits 运维任务只读 by default, and follows DATA_JOBS capability when toggled.
     monkeypatch.setenv("APP_ENV", "core")
     cos_core = loader.render("components/chief_of_staff.md.j2")
     assert "运维任务只读" not in cos_core
@@ -1317,6 +1317,115 @@ def test_ops_jobs_enabled_prompt_gate_and_dalton_hook_markers(
         wakeups_enabled=True,
     )
     assert "运维任务只读" not in up_core
+
+    monkeypatch.setenv("DALTON_CAP_DATA_JOBS", "true")
+    assert "运维任务只读" in loader.render("components/chief_of_staff.md.j2")
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_CAP_DATA_JOBS", "false")
+    assert "运维任务只读" not in loader.render("components/chief_of_staff.md.j2")
+
+
+@pytest.mark.asyncio
+async def test_ops_jobs_prompt_and_fetch_share_capability_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prompt ops_jobs_enabled and _fetch_ops_jobs() use the exact same is_ops_jobs_enabled() gate."""
+    from src.dalton.capabilities import is_ops_jobs_enabled
+
+    _clear_b1_env(monkeypatch)
+    monkeypatch.setenv("DALTON_OPS_STATUS_FILE", str(tmp_path / "missing-ops.json"))
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "_fetch_monitor_publish_ops_job",
+        create_autospec(system_jobs_mod._fetch_monitor_publish_ops_job, return_value=None),
+    )
+    loader = prompt_loader_mod.PromptLoader()
+
+    # Everflow default -> both on
+    monkeypatch.setenv("APP_ENV", "dalton")
+    assert is_ops_jobs_enabled() is True
+    assert "运维任务只读" in loader.render("components/chief_of_staff.md.j2")
+    assert len(await system_jobs_mod._fetch_ops_jobs()) > 0
+
+    # Everflow with DATA_JOBS off -> both off
+    monkeypatch.setenv("DALTON_CAP_DATA_JOBS", "false")
+    assert is_ops_jobs_enabled() is False
+    assert "运维任务只读" not in loader.render("components/chief_of_staff.md.j2")
+    assert await system_jobs_mod._fetch_ops_jobs() == []
+
+    # Core default -> both off
+    monkeypatch.delenv("DALTON_CAP_DATA_JOBS", raising=False)
+    monkeypatch.setenv("APP_ENV", "core")
+    assert is_ops_jobs_enabled() is False
+    assert "运维任务只读" not in loader.render("components/chief_of_staff.md.j2")
+    assert await system_jobs_mod._fetch_ops_jobs() == []
+
+    # Core with DATA_JOBS on -> both on
+    monkeypatch.setenv("DALTON_CAP_DATA_JOBS", "true")
+    assert is_ops_jobs_enabled() is True
+    assert "运维任务只读" in loader.render("components/chief_of_staff.md.j2")
+    assert len(await system_jobs_mod._fetch_ops_jobs()) > 0
+
+    # system.md.j2 raw template default brand is neutral Dalton (not Everflow).
+    sys_line1 = (
+        REPO_ROOT
+        / "src"
+        / "ptc_agent"
+        / "agent"
+        / "prompts"
+        / "templates"
+        / "system.md.j2"
+    ).read_text(encoding="utf-8").splitlines()[0]
+    rendered_default_brand = loader.env.from_string(sys_line1).render()
+    assert rendered_default_brand.startswith("You are Dalton, an investment research agent")
+    assert "Everflow" not in rendered_default_brand
+
+
+def test_bridge_and_cnhk_avoid_127_0_0_1_fallback_inside_docker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In container runtime, bridge base URL and cnhk probe fallback never dial 127.0.0.1."""
+    from src.dalton import settings as settings_mod
+    from src.dalton.autonomy.probes import cnhk as cnhk_mod
+
+    _clear_b1_env(monkeypatch)
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
+    monkeypatch.delenv("DALTON_BRIDGE_MCP_URL", raising=False)
+    monkeypatch.setenv("DALTON_BRIDGE_PORT", "8960")
+    monkeypatch.setenv("DALTON_BRIDGE_TOKEN", "tok-test")
+    monkeypatch.setattr(settings_mod, "HOST_IP", "")
+    real_exists = os.path.exists
+    monkeypatch.setattr(
+        settings_mod.os.path,
+        "exists",
+        lambda p: True if str(p) == "/.dockerenv" else real_exists(p),
+    )
+
+    assert settings_mod.get_dalton_bridge_base_url() == "http://host.docker.internal:8960"
+
+    monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
+    assert settings_mod.get_dalton_bridge_base_url() == "http://host.docker.internal:8960"
+
+    monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)
+    mode, url, _ = cnhk_mod._resolve_cnhk_probe_transport()
+    assert mode == "bridge"
+    assert url == "http://host.docker.internal:8960/mcp/tok-test"
+
+    # Explicit loopback URLs in DALTON_RESEARCHDATA_URL and DALTON_BRIDGE_MCP_URL
+    # share rewrite_loopback_url_for_container with get_dalton_bridge_base_url().
+    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8960/mcp/rd-tok")
+    assert settings_mod.get_dalton_bridge_base_url() == "http://host.docker.internal:8960"
+    mode_rd, url_rd, _ = cnhk_mod._resolve_cnhk_probe_transport()
+    assert mode_rd == "bridge"
+    assert url_rd == "http://host.docker.internal:8960/mcp/rd-tok"
+
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_URL", "http://localhost:8960/mcp/explicit-tok")
+    mode_mcp, url_mcp, _ = cnhk_mod._resolve_cnhk_probe_transport()
+    assert mode_mcp == "bridge"
+    assert url_mcp == "http://host.docker.internal:8960/mcp/explicit-tok"
 
 
 @pytest.mark.asyncio

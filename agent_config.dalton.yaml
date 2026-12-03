@@ -64,6 +64,8 @@ mcp:
       call_timeout_s: 625
     - name: "dalton_funda_ai"
       call_timeout_s: 625
+    - name: "dalton_bbg"
+      call_timeout_s: 65
     - name: "dalton_alphaengine"
       call_timeout_s: 625
     - name: "dalton_office"

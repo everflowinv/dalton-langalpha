@@ -333,11 +333,10 @@ class TestCalculateTotalCost:
         from src.llms.pricing_utils import find_model_pricing
 
         sub_cases = [
-            ("gemini-4-argon-low", "antigravity-oauth"),
+            ("gemini-4-neon-low", "antigravity-oauth"),
             ("gemini-3.8-flash-medium", "antigravity-oauth"),
             ("gemini-2.5-pro", "antigravity-oauth"),
             ("claude-opus-5-5-high", "antigravity-oauth"),
-            ("gpt-oss-120b-medium", "antigravity-oauth"),
             ("muse-wonder-1.0", "muse-oauth"),
             ("muse-wonder-full-1.0", "muse-oauth"),
             ("muse-spark-1.3", "muse-oauth"),

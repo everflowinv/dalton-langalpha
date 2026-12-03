@@ -775,23 +775,11 @@ class TestOverlayProvidersAndMonitorLinks:
         assert "设置 → 团队管理 → 成员与权限" in doc
         assert "管理员" in doc and "内部成员" in doc and "外部成员" in doc
         assert "workspace_files" in doc
-        assert "备份文件到数据库" in doc
-        assert "未备份清单" in doc
-        assert "100 MiB" in doc
-        assert "docker ps -a --filter name=langalpha-sandbox-" in doc
-        assert "C='<沙箱容器名>'" in doc
-        assert "SRC='<容器内路径>'" in doc
-        assert "DST='<宿主机目标路径>'" in doc
-        assert 'docker exec "$C" find /home/workspace -type f -size +100M -print' in doc
-        assert "前 5 条" in doc
-        assert (
-            'mkdir -p "$(dirname "$DST")" && docker cp "$C:$SRC" "$DST" && '
-            'SRC_BYTES=$(docker exec "$C" stat -c %s "$SRC") && '
-            'DST_BYTES=$(stat -c %s "$DST") && '
-            'test -n "$SRC_BYTES" && test "$SRC_BYTES" = "$DST_BYTES" && '
-            'echo "一致：$SRC_BYTES 字节"'
-        ) in doc
-        assert "看到「一致」再处理下一个文件" in doc
+        assert "dalton-storage" in doc
+        assert "STORAGE_PROVIDER=none" in doc
+        assert "STORAGE_KEY_PREFIX=staging/" in doc
+        assert "storage_refs check --strict" in doc
+        assert 'docker cp "$C:$SRC"' not in doc
         assert "while IFS= read -r rel" not in doc
         assert "拉取 Docker Hub 镜像被限流（429）" in doc
         assert "registry-mirrors" in doc and "docker login" in doc

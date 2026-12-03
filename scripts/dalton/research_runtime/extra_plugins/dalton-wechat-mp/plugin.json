@@ -1,0 +1,44 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-wechat-mp",
+  "version": "0.1.0",
+  "description": "WeChat Official Account research archive connector (commercial).",
+  "author": { "name": "Dalton" },
+  "license": "Proprietary",
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "dalton_wechat_mp": {
+          "description": "微信公众号投研文章本地归档库（`search`, `read`, `list`，文档前缀 `wxmp:`）。",
+          "tool_exposure_mode": "summary",
+          "instruction": "检索已订阅投研公众号历史文章时调用 `search(query=..., start=..., end=..., params={'sender': '...'})`、`list(...)` 与 `read(document='wxmp:<id>')`；与在线 AlphaEngine 同 `alphaengine:<id>` 计同一证据源。"
+        }
+      }
+    },
+    "ai.dalton": {
+      "enabled_env": "DALTON_PLUGIN_WECHAT_MP_ENABLED",
+      "connector_tier": "research_host",
+      "everflow_default": true,
+      "core_default": false,
+      "trusted_provenance_servers": ["dalton_wechat_mp"],
+      "image_source": true,
+      "image_source_id": "wechat-mp",
+      "research_connector": {
+        "route_id": "wechat-mp",
+        "server_name": "dalton_wechat_mp",
+        "role": "internal_library",
+        "prefixes": ["wxmp"],
+        "probe_operation": "list",
+        "image_source": true
+      },
+      "data_map": {
+        "id": "wechat-mp",
+        "category": "research",
+        "title": "公众号文章库",
+        "rules": "先search再read;同doc_id与AE计同源",
+        "description": "已配置投研公众号每日归档全文与向量检索，查产业拆解与买方随笔",
+        "include_in_all": true
+      }
+    }
+  }
+}
