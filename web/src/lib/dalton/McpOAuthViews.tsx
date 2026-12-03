@@ -210,6 +210,7 @@ async function probeMcpGatewayEnabled(): Promise<boolean> {
  *   DCR client names, and per-scope checkboxes passed as `approved_scopes`.
  */
 export function OAuthMcpConsentPage() {
+  const { t } = useTranslation();
   const { search } = useLocation();
   const { isInitialized, isLoggedIn } = useAuth();
   const [submitting, setSubmitting] = useState<'approve' | 'deny' | null>(null);
@@ -317,16 +318,16 @@ export function OAuthMcpConsentPage() {
       window.location.assign(data.redirect_url);
     } catch (err: unknown) {
       setSubmitError(
-        resolveApiErrorMessage(err, '授权提交失败，请返回客户端重试', {
+        resolveApiErrorMessage(err, t('settings:dalton.mcpConsent.submitError'), {
           byCode: {
-            account_suspended: '请确认当前账号权限后再发起授权。',
+            account_suspended: t('settings:dalton.mcpConsent.accountStatusRequired'),
           },
           byStatus: {
-            401: '请重新登录后继续完成授权。',
-            403: '请确认当前账号权限后再发起授权。',
-            404: '授权请求已过期，请返回客户端重新发起连接。',
-            409: '该授权请求已处理，请返回客户端查看连接状态。',
-            503: '授权服务正在恢复中，请稍后重试。',
+            401: t('settings:dalton.mcpConsent.authRequired'),
+            403: t('settings:dalton.mcpConsent.permissionRequired'),
+            404: t('settings:dalton.mcpConsent.requestExpired'),
+            409: t('settings:dalton.mcpConsent.requestHandled'),
+            503: t('settings:dalton.mcpConsent.serviceUnavailable'),
           },
         }),
       );
@@ -362,17 +363,17 @@ export function OAuthMcpConsentPage() {
             <div className="login-page__error" role="alert">
               {resolveApiErrorMessage(
                 consentQuery.error,
-                '授权请求已过期，请从客户端重新发起连接。',
+                t('settings:dalton.mcpConsent.requestExpired'),
                 {
                   byCode: {
-                    account_suspended: '请确认当前账号权限后再发起授权。',
+                    account_suspended: t('settings:dalton.mcpConsent.accountStatusRequired'),
                   },
                   byStatus: {
-                    401: '请登录后继续完成授权。',
-                    403: '请确认当前账号权限后再发起授权。',
-                    404: '授权请求已过期，请从客户端重新发起连接。',
-                    410: '授权请求已过期，请从客户端重新发起连接。',
-                    503: '授权服务正在恢复中，请稍后重试。',
+                    401: t('settings:dalton.mcpConsent.signInRequired'),
+                    403: t('settings:dalton.mcpConsent.permissionRequired'),
+                    404: t('settings:dalton.mcpConsent.requestExpired'),
+                    410: t('settings:dalton.mcpConsent.requestExpired'),
+                    503: t('settings:dalton.mcpConsent.serviceUnavailable'),
                   },
                 },
               )}
@@ -550,6 +551,7 @@ export function OAuthMcpConsentPage() {
  * Settings → Integrations card listing active remote MCP OAuth grants with instant disconnect.
  */
 export function DaltonMcpGrantsCard() {
+  const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
@@ -575,12 +577,15 @@ export function DaltonMcpGrantsCard() {
     onError: (err: unknown) => {
       setNotice({
         tone: 'error',
-        text: resolveApiErrorMessage(err, '断开授权失败，请稍后重试。', {
+        text: resolveApiErrorMessage(err, t('settings:dalton.mcpGrants.revokeError'), {
+          byCode: {
+            account_suspended: t('settings:dalton.mcpGrants.accountStatusRequired'),
+          },
           byStatus: {
-            401: '请重新登录后继续操作。',
-            403: '请确认当前账号权限后再试。',
-            404: '该客户端授权已断开，请刷新列表查看最新状态。',
-            503: '服务正在恢复中，请稍后重试。',
+            401: t('settings:dalton.mcpGrants.authRequired'),
+            403: t('settings:dalton.mcpGrants.permissionRequired'),
+            404: t('settings:dalton.mcpGrants.revokeNotFound'),
+            503: t('settings:dalton.mcpGrants.serviceUnavailable'),
           },
         }),
       });
@@ -611,11 +616,14 @@ export function DaltonMcpGrantsCard() {
       {grantsQuery.isError && (
         <div className="px-4 py-3">
           <DaltonInlineNotice tone="error">
-            {resolveApiErrorMessage(grantsQuery.error, '无法加载外部 MCP 授权列表。', {
+            {resolveApiErrorMessage(grantsQuery.error, t('settings:dalton.mcpGrants.loadError'), {
+              byCode: {
+                account_suspended: t('settings:dalton.mcpGrants.accountStatusRequired'),
+              },
               byStatus: {
-                401: '请重新登录后查看授权列表。',
-                403: '请确认当前账号权限后再试。',
-                503: '服务正在恢复中，请稍后刷新。',
+                401: t('settings:dalton.mcpGrants.loadAuthRequired'),
+                403: t('settings:dalton.mcpGrants.permissionRequired'),
+                503: t('settings:dalton.mcpGrants.loadServiceUnavailable'),
               },
             })}
           </DaltonInlineNotice>
@@ -723,6 +731,13 @@ export function DaltonMcpPatsCard() {
     staleTime: 30_000,
   });
 
+  const resetCreateForm = () => {
+    setName('');
+    setSelectedScopes([...DEFAULT_PAT_SCOPES]);
+    setExpiry('30');
+    setFormError(null);
+  };
+
   const createMutation = useMutation({
     mutationFn: async (payload: {
       name: string;
@@ -739,10 +754,7 @@ export function DaltonMcpPatsCard() {
     onSuccess: () => {
       setCopied(false);
       setFormOpen(false);
-      setName('');
-      setSelectedScopes([...DEFAULT_PAT_SCOPES]);
-      setExpiry('30');
-      setFormError(null);
+      resetCreateForm();
       setNotice(null);
       void queryClient.invalidateQueries({ queryKey: MCP_PATS_QUERY_KEY });
     },
@@ -750,12 +762,12 @@ export function DaltonMcpPatsCard() {
       setFormError(
         resolveApiErrorMessage(err, t('settings:dalton.mcpPats.createError'), {
           byCode: {
-            account_suspended: t('settings:dalton.mcpPats.authRequired'),
+            account_suspended: t('settings:dalton.mcpPats.accountStatusRequired'),
           },
           byStatus: {
             400: t('settings:dalton.mcpPats.createInvalidInput'),
             401: t('settings:dalton.mcpPats.authRequired'),
-            403: t('settings:dalton.mcpPats.authRequired'),
+            403: t('settings:dalton.mcpPats.permissionRequired'),
             422: t('settings:dalton.mcpPats.createInvalidInput'),
             503: t('settings:dalton.mcpPats.serviceUnavailable'),
           },
@@ -780,11 +792,11 @@ export function DaltonMcpPatsCard() {
         tone: 'error',
         text: resolveApiErrorMessage(err, t('settings:dalton.mcpPats.revokeError'), {
           byCode: {
-            account_suspended: t('settings:dalton.mcpPats.authRequired'),
+            account_suspended: t('settings:dalton.mcpPats.accountStatusRequired'),
           },
           byStatus: {
             401: t('settings:dalton.mcpPats.authRequired'),
-            403: t('settings:dalton.mcpPats.authRequired'),
+            403: t('settings:dalton.mcpPats.permissionRequired'),
             404: t('settings:dalton.mcpPats.revokeNotFound'),
             503: t('settings:dalton.mcpPats.serviceUnavailable'),
           },
@@ -852,8 +864,13 @@ export function DaltonMcpPatsCard() {
             size="sm"
             className="h-8 gap-1.5 text-xs"
             onClick={() => {
-              setFormOpen((open) => !open);
-              setFormError(null);
+              if (formOpen) {
+                setFormOpen(false);
+                resetCreateForm();
+              } else {
+                resetCreateForm();
+                setFormOpen(true);
+              }
             }}
           >
             {!formOpen && <Plus className="h-3.5 w-3.5" />}
@@ -1033,7 +1050,7 @@ export function DaltonMcpPatsCard() {
               disabled={createMutation.isPending}
               onClick={() => {
                 setFormOpen(false);
-                setFormError(null);
+                resetCreateForm();
               }}
             >
               {t('settings:dalton.mcpPats.cancel')}
@@ -1059,11 +1076,11 @@ export function DaltonMcpPatsCard() {
           <DaltonInlineNotice tone="error">
             {resolveApiErrorMessage(patsQuery.error, t('settings:dalton.mcpPats.loadError'), {
               byCode: {
-                account_suspended: t('settings:dalton.mcpPats.authRequired'),
+                account_suspended: t('settings:dalton.mcpPats.accountStatusRequired'),
               },
               byStatus: {
                 401: t('settings:dalton.mcpPats.authRequired'),
-                403: t('settings:dalton.mcpPats.authRequired'),
+                403: t('settings:dalton.mcpPats.permissionRequired'),
                 503: t('settings:dalton.mcpPats.serviceUnavailable'),
               },
             })}

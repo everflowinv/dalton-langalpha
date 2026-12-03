@@ -589,6 +589,27 @@
   "claudeConnectFailed": "Failed to initiate Claude OAuth",
   "claudeOpenAgain": "Open authorize page again",
   "dalton": {
+    "mcpConsent": {
+      "submitError": "Could not submit authorization. Please return to your client and try again.",
+      "authRequired": "Please sign in again to complete authorization.",
+      "signInRequired": "Please sign in to complete authorization.",
+      "permissionRequired": "Additional account permissions are needed to authorize this client. Please check with your team admin and try again.",
+      "accountStatusRequired": "An active account is required to authorize this client. Please check your account status with an admin and try again.",
+      "requestExpired": "This authorization request has expired. Please start the connection again from your client.",
+      "requestHandled": "This authorization request has already been handled. Please check the connection status in your client.",
+      "serviceUnavailable": "The authorization service is momentarily busy. Please try again shortly."
+    },
+    "mcpGrants": {
+      "revokeError": "Could not disconnect this client. Please try again.",
+      "loadError": "Unable to load authorized MCP clients right now. Please refresh.",
+      "authRequired": "Please sign in again to continue.",
+      "loadAuthRequired": "Please sign in again to view authorized clients.",
+      "permissionRequired": "Additional account permissions are needed for this action. Please check with your team admin and try again.",
+      "accountStatusRequired": "An active account is required to continue. Please check your account status with an admin and try again.",
+      "revokeNotFound": "This client authorization has already been disconnected. Refresh the list to view the latest status.",
+      "serviceUnavailable": "The service is momentarily busy. Please try again shortly.",
+      "loadServiceUnavailable": "The service is momentarily busy. Please refresh shortly."
+    },
     "mcpPats": {
       "title": "Personal access tokens (MCP)",
       "description": "Generate static Bearer tokens for MCP clients that support custom headers, such as Claude Code, Cursor, or direct SDKs. Tokens work exclusively on /mcp with your account permissions.",
@@ -630,6 +651,8 @@
       "createError": "Failed to create token. Please try again.",
       "createInvalidInput": "Please check the token name, scopes, and expiration, then try again.",
       "authRequired": "Please sign in again to continue.",
+      "permissionRequired": "Additional account permissions are needed for this action. Please check with your team admin and try again.",
+      "accountStatusRequired": "An active account is required to continue. Please check your account status with an admin and try again.",
       "serviceUnavailable": "The service is momentarily busy. Please try again shortly.",
       "nameRequired": "Enter a token name.",
       "scopeRequired": "Select at least one scope."

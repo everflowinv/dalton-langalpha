@@ -1,8 +1,16 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DaltonMcpPatsCard, type McpPatCreateResponse, type McpPatRecord } from '../McpOAuthViews';
+import { MemoryRouter } from 'react-router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import i18n from '@/i18n';
+import {
+  DaltonMcpGrantsCard,
+  DaltonMcpPatsCard,
+  OAuthMcpConsentPage,
+  type McpPatCreateResponse,
+  type McpPatRecord,
+} from '../McpOAuthViews';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -23,6 +31,10 @@ vi.mock('@/lib/clipboard', () => ({
   copyText: (text: string) => mocks.copyText(text),
 }));
 
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => ({ isInitialized: true, isLoggedIn: true }),
+}));
+
 function renderPatsCard() {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -38,6 +50,36 @@ function renderPatsCard() {
   return { ...utils, queryClient };
 }
 
+function renderGrantsCard() {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <DaltonMcpGrantsCard />
+    </QueryClientProvider>,
+  );
+}
+
+function renderConsentPage(initialEntry = '/oauth/mcp/consent?req_id=req-test-1') {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <QueryClientProvider client={queryClient}>
+        <OAuthMcpConsentPage />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+}
+
 describe('DaltonMcpPatsCard', () => {
   beforeEach(() => {
     mocks.get.mockReset();
@@ -45,6 +87,10 @@ describe('DaltonMcpPatsCard', () => {
     mocks.delete.mockReset();
     mocks.copyText.mockReset();
     mocks.copyText.mockResolvedValue(undefined);
+  });
+
+  afterEach(async () => {
+    await i18n.changeLanguage('en-US');
   });
 
   it('defaults to read-only scopes, keeps plaintext out of React Query cache, and dismisses it', async () => {
@@ -280,7 +326,7 @@ describe('DaltonMcpPatsCard', () => {
     renderPatsCard();
     await screen.findByTestId('mcp-pat-row-pat-404');
 
-    // Create failure: 403 maps to localized authRequired instead of raw backend English.
+    // Create failure: 403 maps to localized permissionRequired instead of raw backend English.
     fireEvent.click(screen.getByRole('button', { name: /New token|生成令牌/i }));
     fireEvent.change(screen.getByLabelText(/Token name|令牌名称/i), {
       target: { value: 'Blocked Token' },
@@ -289,7 +335,7 @@ describe('DaltonMcpPatsCard', () => {
 
     await waitFor(() => {
       expect(
-        screen.getByText(/Please sign in again to continue|请重新登录后继续操作/i),
+        screen.getByText(/Additional account permissions are needed|当前账号需要相应操作权限/i),
       ).toBeInTheDocument();
     });
     expect(screen.queryByText(/Account must be an active member/i)).not.toBeInTheDocument();
@@ -305,5 +351,211 @@ describe('DaltonMcpPatsCard', () => {
       ).toBeInTheDocument();
     });
     expect(screen.queryByText(/Personal access token not found/i)).not.toBeInTheDocument();
+  });
+
+  it('resets the create form to default read-only scopes when canceled via either cancel button', async () => {
+    mocks.get.mockResolvedValue({ data: { pats: [] } });
+    renderPatsCard();
+    await waitFor(() => {
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+    });
+
+    // Open form, mutate all fields, and cancel via the bottom form cancel button.
+    fireEvent.click(screen.getByRole('button', { name: /New token|生成令牌/i }));
+    let form = screen.getByTestId('mcp-pat-create-form');
+    fireEvent.change(within(form).getByLabelText(/Token name|令牌名称/i), {
+      target: { value: 'Draft One' },
+    });
+    fireEvent.click(within(form).getByRole('checkbox', { name: 'data:read' }));
+    fireEvent.click(within(form).getByRole('checkbox', { name: 'agent:run' }));
+    fireEvent.click(within(form).getByRole('checkbox', { name: 'workspace:write' }));
+    fireEvent.change(within(form).getByLabelText(/Expiration|有效期/i), {
+      target: { value: 'never' },
+    });
+
+    fireEvent.click(within(form).getByRole('button', { name: /Cancel|取消/i }));
+    expect(screen.queryByTestId('mcp-pat-create-form')).not.toBeInTheDocument();
+
+    // Re-open and confirm form reset to only agent:read and data:read.
+    fireEvent.click(screen.getByRole('button', { name: /New token|生成令牌/i }));
+    form = screen.getByTestId('mcp-pat-create-form');
+    expect(within(form).getByLabelText(/Token name|令牌名称/i)).toHaveValue('');
+    expect(within(form).getByLabelText(/Expiration|有效期/i)).toHaveValue('30');
+    expect(within(form).getByRole('checkbox', { name: 'agent:read' })).toBeChecked();
+    expect(within(form).getByRole('checkbox', { name: 'data:read' })).toBeChecked();
+    expect(within(form).getByRole('checkbox', { name: 'agent:run' })).not.toBeChecked();
+    expect(within(form).getByRole('checkbox', { name: 'workspace:write' })).not.toBeChecked();
+
+    // Mutate fields again and cancel via the header toggle cancel button.
+    fireEvent.change(within(form).getByLabelText(/Token name|令牌名称/i), {
+      target: { value: 'Draft Two' },
+    });
+    fireEvent.click(within(form).getByRole('checkbox', { name: 'agent:run' }));
+    fireEvent.click(within(form).getByRole('checkbox', { name: 'workspace:write' }));
+    fireEvent.change(within(form).getByLabelText(/Expiration|有效期/i), {
+      target: { value: '90' },
+    });
+
+    const cancelButtons = screen.getAllByRole('button', { name: /Cancel|取消/i });
+    const headerCancel = cancelButtons.find((btn) => !form.contains(btn));
+    expect(headerCancel).toBeDefined();
+    fireEvent.click(headerCancel!);
+    expect(screen.queryByTestId('mcp-pat-create-form')).not.toBeInTheDocument();
+
+    // Re-open again and confirm only agent:read and data:read are checked.
+    fireEvent.click(screen.getByRole('button', { name: /New token|生成令牌/i }));
+    form = screen.getByTestId('mcp-pat-create-form');
+    expect(within(form).getByLabelText(/Token name|令牌名称/i)).toHaveValue('');
+    expect(within(form).getByLabelText(/Expiration|有效期/i)).toHaveValue('30');
+    expect(within(form).getByRole('checkbox', { name: 'agent:read' })).toBeChecked();
+    expect(within(form).getByRole('checkbox', { name: 'data:read' })).toBeChecked();
+    expect(within(form).getByRole('checkbox', { name: 'agent:run' })).not.toBeChecked();
+    expect(within(form).getByRole('checkbox', { name: 'workspace:write' })).not.toBeChecked();
+  });
+
+  it('distinguishes 401 re-login, 403 permission, and account_suspended status messages in both languages', async () => {
+    mocks.get.mockResolvedValue({ data: { pats: [] } });
+    mocks.post
+      .mockRejectedValueOnce({ response: { status: 401 } })
+      .mockRejectedValueOnce({ response: { status: 403, data: { detail: 'Forbidden' } } })
+      .mockRejectedValueOnce({
+        response: { status: 403, data: { detail: { code: 'account_suspended' } } },
+      })
+      .mockRejectedValueOnce({ response: { status: 401 } })
+      .mockRejectedValueOnce({ response: { status: 403 } })
+      .mockRejectedValueOnce({
+        response: { status: 403, data: { code: 'account_suspended' } },
+      });
+
+    await i18n.changeLanguage('en-US');
+    renderPatsCard();
+    await waitFor(() => {
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'New token' }));
+    fireEvent.change(screen.getByLabelText('Token name'), { target: { value: 'CLI Key' } });
+
+    // 401 -> re-login
+    fireEvent.click(screen.getByRole('button', { name: 'Create token' }));
+    expect(await screen.findByText('Please sign in again to continue.')).toBeInTheDocument();
+
+    // 403 -> permission notice (distinct from re-login)
+    fireEvent.click(screen.getByRole('button', { name: 'Create token' }));
+    expect(
+      await screen.findByText(
+        'Additional account permissions are needed for this action. Please check with your team admin and try again.',
+      ),
+    ).toBeInTheDocument();
+
+    // account_suspended -> account status notice (distinct from 401 and generic 403)
+    fireEvent.click(screen.getByRole('button', { name: 'Create token' }));
+    expect(
+      await screen.findByText(
+        'An active account is required to continue. Please check your account status with an admin and try again.',
+      ),
+    ).toBeInTheDocument();
+
+    // Switch to zh-CN and verify localized positive Chinese messages for all 3 cases.
+    await i18n.changeLanguage('zh-CN');
+
+    fireEvent.click(screen.getByRole('button', { name: '确认生成' }));
+    expect(await screen.findByText('请重新登录后继续操作。')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '确认生成' }));
+    expect(
+      await screen.findByText('当前账号需要相应操作权限，请联系团队管理员确认后再试。'),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '确认生成' }));
+    expect(
+      await screen.findByText('该操作需要处于正常启用状态的账号，请联系管理员确认账号状态后再试。'),
+    ).toBeInTheDocument();
+  });
+
+  it('localizes error messages in OAuthMcpConsentPage and DaltonMcpGrantsCard according to active UI language', async () => {
+    await i18n.changeLanguage('en-US');
+
+    // 1. OAuthMcpConsentPage load error (:363) in en-US
+    mocks.get
+      .mockResolvedValueOnce({ status: 200, data: { resource: 'https://dalton.example/mcp' } })
+      .mockRejectedValueOnce({ response: { status: 404 } });
+    const consentLoad = renderConsentPage();
+    expect(
+      await screen.findByText(
+        'This authorization request has expired. Please start the connection again from your client.',
+      ),
+    ).toBeInTheDocument();
+    consentLoad.unmount();
+
+    // 2. OAuthMcpConsentPage submit error (:320) in en-US
+    mocks.get
+      .mockResolvedValueOnce({ status: 200, data: { resource: 'https://dalton.example/mcp' } })
+      .mockResolvedValueOnce({
+        data: {
+          req_id: 'req-submit-1',
+          client_id: 'client-1',
+          client_name: 'Claude Code',
+          registration_source: 'dcr',
+          resource: 'https://dalton.example/mcp',
+          scopes: [{ scope: 'agent:read', label: 'Read', description: 'Read access' }],
+          user: { user_id: 'u1', email: 'a@example.com', tier: 'internal' },
+        },
+      });
+    mocks.post.mockRejectedValueOnce({ response: { status: 409 } });
+    const consentSubmit = renderConsentPage('/oauth/mcp/consent?req_id=req-submit-1');
+    const approveBtn = await screen.findByRole('button', { name: '允许连接' });
+    fireEvent.click(approveBtn);
+    expect(
+      await screen.findByText(
+        'This authorization request has already been handled. Please check the connection status in your client.',
+      ),
+    ).toBeInTheDocument();
+    consentSubmit.unmount();
+
+    // 3. DaltonMcpGrantsCard load error (:614) in en-US
+    mocks.get.mockRejectedValueOnce({ response: { status: 503 } });
+    const grantsLoad = renderGrantsCard();
+    expect(
+      await screen.findByText('The service is momentarily busy. Please refresh shortly.'),
+    ).toBeInTheDocument();
+    grantsLoad.unmount();
+
+    // 4. DaltonMcpGrantsCard revoke error (:578) in en-US and zh-CN
+    mocks.get.mockResolvedValue({
+      data: {
+        grants: [
+          {
+            grant_id: 'grant-1',
+            client_id: 'client-1',
+            client_name: 'Cursor',
+            scopes: ['agent:read'],
+            created_at: '2026-12-01T00:00:00Z',
+            last_used_at: null,
+          },
+        ],
+      },
+    });
+    mocks.delete
+      .mockRejectedValueOnce({ response: { status: 404 } })
+      .mockRejectedValueOnce({ response: { status: 404 } });
+    const grantsRevoke = renderGrantsCard();
+    const row = await screen.findByTestId('mcp-grant-row-grant-1');
+    fireEvent.click(within(row).getByRole('button', { name: '断开连接' }));
+    expect(
+      await screen.findByText(
+        'This client authorization has already been disconnected. Refresh the list to view the latest status.',
+      ),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      await i18n.changeLanguage('zh-CN');
+    });
+    const refreshedRow = screen.getByTestId('mcp-grant-row-grant-1');
+    fireEvent.click(within(refreshedRow).getByRole('button', { name: '断开连接' }));
+    expect(
+      await screen.findByText('该客户端授权已断开，请刷新列表查看最新状态。'),
+    ).toBeInTheDocument();
+    grantsRevoke.unmount();
   });
 });
