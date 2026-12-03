@@ -27,6 +27,26 @@ AUTHORS_REL = "research/tracker/x_authors.json"
 PROFILE_FIELDS = ("name", "bio", "followers", "rest_id")
 SEND_STATUS = frozenset({"pending", "unknown", "failed", "sent", "not_required"})
 CONTENT_KINDS = frozenset({"cards", "failure_text"})
+_PERMANENT_CARD_REJECTION_CODES = frozenset(
+    {
+        "card_invalid",
+        "card_limit_exceeded",
+        "200621",
+    }
+)
+_UNCERTAIN_DELIVERY_CODES = frozenset(
+    {
+        "delivery_uncertain",
+        "unknown",
+        "in_flight",
+        "partial",
+        "gateway_restarted",
+    }
+)
+_PERMANENT_CARD_REJECTION_RE = re.compile(
+    r"(?:\b200621\b|parse\s+card\s+json\s+err|card_invalid|card_limit_exceeded)",
+    re.IGNORECASE,
+)
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _LOG_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \| "
@@ -471,6 +491,9 @@ def save_review(
     thesis_sha256: str | None = None,
     content_kind: str | None = None,
     ticker: str = "MSFT",
+    send_error: str | None = None,
+    rebuild_report_run_id: str | None = None,
+    rebuild_card_json: str | None = None,
 ) -> dict[str, Any]:
     root = open_workspace(workspace)
     chosen = resolve_ticker(ticker)
@@ -495,6 +518,14 @@ def save_review(
     if target.is_file() and not target.is_symlink():
         _reject_review_company(_load_object(target), chosen)
     text = _one_line(summary, "bad_summary", "summary 需要一行非空文字")
+    error_note: str | None = None
+    if send_error is not None:
+        error_note = _one_line(send_error, "bad_send_error", "send_error 需要一行非空文字")
+    rebuild_id: str | None = None
+    if rebuild_report_run_id is not None:
+        rebuild_id = validate_run_id(rebuild_report_run_id)
+        if rebuild_id == report_run_id:
+            raise StateError("bad_rebuild_report_run_id", "重生成卡片的 report_run_id 必须与原标识不同")
     thesis = ensure_relative(root, thesis_path)
     if thesis.is_symlink() or not thesis.is_file():
         raise StateError("thesis_missing", "工作底稿不存在")
@@ -505,14 +536,19 @@ def save_review(
     if card_json:
         ensure_relative(root, card_json)
         card_rel = card_json
+    rebuild_card_rel = None
+    if rebuild_card_json:
+        ensure_relative(root, rebuild_card_json)
+        rebuild_card_rel = rebuild_card_json
     with workspace_lock(root, chosen):
         if target.is_symlink():
             raise StateError("symlink_escape", "拒绝透过符号链接写入恢复记录")
         if target.exists():
             if not target.is_file():
                 raise StateError("state_unreadable", "review.json 必须是文件")
-            card_rel, content_kind, material = _merge_review_identity(
-                _load_object(target),
+            existing = _load_object(target)
+            card_rel, content_kind, material, rebuild_id, rebuild_card_rel = _merge_review_identity(
+                existing,
                 run_id=run_id,
                 report_run_id=report_run_id,
                 card_rel=card_rel,
@@ -520,8 +556,14 @@ def save_review(
                 material=material,
                 thesis_path=thesis_path,
                 ticker=chosen,
+                rebuild_report_run_id=rebuild_id,
+                rebuild_card_rel=rebuild_card_rel,
             )
-        record = {
+            if error_note is None and send_status == "failed":
+                prior_err = existing.get("send_error")
+                if isinstance(prior_err, str) and prior_err.strip():
+                    error_note = prior_err.strip()
+        record: dict[str, Any] = {
             "run_id": run_id,
             "material": material,
             "summary": text,
@@ -533,6 +575,12 @@ def save_review(
             "content_kind": content_kind,
             "ticker": chosen,
         }
+        if rebuild_id:
+            record["rebuild_report_run_id"] = rebuild_id
+        if rebuild_card_rel:
+            record["rebuild_card_json"] = rebuild_card_rel
+        if error_note and send_status != "sent":
+            record["send_error"] = error_note
         atomic_write_text(root, target, _dump(record))
     return {"ok": True, "path": rel, "review": record}
 
@@ -547,8 +595,10 @@ def _merge_review_identity(
     material: str,
     thesis_path: str,
     ticker: str,
-) -> tuple[str | None, str | None, str]:
-    """Keep the first run, report, card, and company. send_status may change."""
+    rebuild_report_run_id: str | None = None,
+    rebuild_card_rel: str | None = None,
+) -> tuple[str | None, str | None, str, str | None, str | None]:
+    """Keep the first run, report, card, and company. send_status and one rebuild record may update."""
     _reject_review_company(existing, ticker)
     if existing.get("run_id") != run_id or existing.get("report_run_id") != report_run_id:
         raise StateError("review_identity_conflict", "已有恢复记录的运行和报告标识保持不变")
@@ -567,7 +617,17 @@ def _merge_review_identity(
         if content_kind not in (None, prior_kind):
             raise StateError("review_identity_conflict", "已有恢复记录的 content_kind 保持不变")
         content_kind = prior_kind
-    return card_rel, content_kind, material
+    prior_rebuild_id = existing.get("rebuild_report_run_id")
+    if prior_rebuild_id:
+        if rebuild_report_run_id not in (None, prior_rebuild_id):
+            raise StateError("review_identity_conflict", "已有恢复记录的重生成报告标识保持不变")
+        rebuild_report_run_id = prior_rebuild_id
+    prior_rebuild_card = existing.get("rebuild_card_json")
+    if prior_rebuild_card:
+        if rebuild_card_rel not in (None, prior_rebuild_card):
+            raise StateError("review_identity_conflict", "已有恢复记录的重生成卡片路径保持不变")
+        rebuild_card_rel = prior_rebuild_card
+    return card_rel, content_kind, material, rebuild_report_run_id, rebuild_card_rel
 
 
 def _committed_ids(workspace: Path) -> set[str]:
@@ -713,10 +773,30 @@ def unfinished_runs(workspace: Path | str, ticker: str = "MSFT") -> list[dict[st
     return found
 
 
+def _active_report_run_id(review: dict[str, Any]) -> str | None:
+    rebuild = review.get("rebuild_report_run_id")
+    if isinstance(rebuild, str) and rebuild.strip():
+        return rebuild.strip()
+    primary = review.get("report_run_id")
+    if isinstance(primary, str) and primary.strip():
+        return primary.strip()
+    return None
+
+
+def rebuild_report_run_id_for(report_run_id: str) -> str:
+    """Return a deterministic new report_run_id for one regenerated card attempt."""
+    cleaned = validate_run_id(report_run_id)
+    suffix = "-rebuild"
+    if cleaned.endswith(suffix):
+        return cleaned
+    base = cleaned[: 80 - len(suffix)]
+    return f"{base}{suffix}"
+
+
 def _same_report(review: dict[str, Any], report: dict[str, Any] | None) -> bool:
     if not isinstance(report, dict):
         return False
-    expected = review.get("report_run_id")
+    expected = _active_report_run_id(review)
     actual = report.get("report_run_id")
     return isinstance(expected, str) and bool(expected) and actual == expected
 
@@ -730,19 +810,127 @@ def _delivery_sent(report: dict[str, Any] | None) -> bool:
     )
 
 
+def _classify_error_fields(obj: dict[str, Any]) -> tuple[str, str]:
+    """Inspect existing error fields on one report/target object.
+
+    Only explicit card rejection evidence counts as ``permanent_rejection``:
+    ``card_invalid``, ``card_limit_exceeded``, Feishu ``200621``, or error text
+    containing ``parse card json err``. Platform error code and error text are
+    inspected before generic ``error_code`` (such as ``unavailable``). All other
+    failures stay ``retryable``.
+    """
+    status = str(obj.get("status") or "").strip().lower()
+    if obj.get("uncertain") is True or status in {"pending", "unknown", "in_flight", "partial"}:
+        return "retryable", status or "pending"
+
+    generic_codes: list[str] = []
+    for key in ("error_code", "code"):
+        val = obj.get(key)
+        if val is not None and not isinstance(val, bool):
+            text = str(val).strip()
+            if text:
+                generic_codes.append(text)
+    for c in generic_codes:
+        if c.lower() in _UNCERTAIN_DELIVERY_CODES:
+            return "retryable", c
+
+    platform_codes: list[str] = []
+    for key in ("platform_error_code", "feishu_code"):
+        val = obj.get(key)
+        if val is not None and not isinstance(val, bool):
+            text = str(val).strip()
+            if text:
+                platform_codes.append(text)
+
+    msg_fields: list[str] = []
+    for key in ("error_message", "error", "message", "reason"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            msg_fields.append(val.strip())
+
+    # 1. Inspect platform_error_code / feishu_code and raw error text first
+    #    (gateway collapses Feishu 200621 into error_code="unavailable").
+    rejection_parts: list[str] = []
+    for pcode in platform_codes:
+        if pcode.lower() in _PERMANENT_CARD_REJECTION_CODES or _PERMANENT_CARD_REJECTION_RE.search(pcode):
+            rejection_parts.append(pcode)
+    for msg in msg_fields:
+        if _PERMANENT_CARD_REJECTION_RE.search(msg):
+            rejection_parts.append(msg)
+    if rejection_parts:
+        return "permanent_rejection", " ".join(dict.fromkeys(rejection_parts))
+
+    # 2. Inspect explicit card-rejection status / error_code / code.
+    if status == "card_invalid":
+        reason = " ".join(msg_fields) if msg_fields else "card_invalid"
+        return "permanent_rejection", reason
+    for c in generic_codes:
+        if c.lower() in _PERMANENT_CARD_REJECTION_CODES:
+            reason = " ".join([c, *msg_fields]) if msg_fields else c
+            return "permanent_rejection", reason
+
+    # 3. Everything else (unavailable, invalid_request, bare http_400, 230001,
+    #    missing error details, connection/timeout errors) stays retryable.
+    fallback_text = " ".join([*generic_codes, *platform_codes, *msg_fields])
+    return "retryable", fallback_text
+
+
+def classify_card_failure(report: dict[str, Any] | None) -> tuple[str, str]:
+    """Classify a failed/unconfirmed card report using existing status error fields."""
+    if not isinstance(report, dict):
+        return "retryable", ""
+    top_code = str(report.get("code") or "").strip().lower()
+    if top_code == "execution_batch_conflict":
+        return "retryable", "execution_batch_conflict"
+
+    results = report.get("results")
+    if isinstance(results, list) and results:
+        perm_reasons: list[str] = []
+        saw_failure = False
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            st = str(item.get("status") or "").strip().lower()
+            if st == "sent":
+                continue
+            saw_failure = True
+            kind, reason = _classify_error_fields(item)
+            if kind != "permanent_rejection":
+                return "retryable", reason
+            if reason:
+                perm_reasons.append(reason)
+        if saw_failure and perm_reasons:
+            return "permanent_rejection", "; ".join(dict.fromkeys(perm_reasons))
+        if saw_failure:
+            return "retryable", ""
+
+    return _classify_error_fields(report)
+
+
+def is_permanent_card_rejection(report: dict[str, Any] | None) -> bool:
+    """True when status error fields show the card format/content itself was rejected."""
+    kind, _ = classify_card_failure(report)
+    return kind == "permanent_rejection"
+
+
 def next_step(
     review: dict[str, Any],
     report: dict[str, Any] | None,
     *,
     committed: bool,
     card_present: bool | None = None,
+    can_rebuild: bool = True,
 ) -> dict[str, Any]:
     """Map one saved review and one parsed automation_report object to the next local action.
 
-    Card or failure confirmation requires report.report_run_id to equal
-    review.report_run_id and report.content_kind to be exactly that kind.
-    not_automation_run is report.code. card_present False means the recorded
-    card path is not a regular file yet.
+    Card or failure confirmation requires report.report_run_id to equal the active
+    report_run_id (rebuild_report_run_id if set, else report_run_id) and
+    report.content_kind to be exactly that kind. not_automation_run is report.code.
+    card_present False means the recorded card path is not a regular file yet.
+    When a card send fails due to card format/content rejection (e.g. Feishu 200621
+    or parse card json err), rebuild once with a new report_run_id; if rebuilding
+    is impossible or the rebuilt card still fails non-retryably, record
+    send_status=failed and commit material=yes locally so future runs continue.
     """
     decision: dict[str, Any] = {
         "action": "hold",
@@ -766,9 +954,25 @@ def next_step(
         return decision
     if isinstance(report, dict) and report.get("code") == "not_automation_run":
         return decision
-    if isinstance(report, dict) and not _same_report(review, report):
+    if isinstance(report, dict) and report.get("code") == "execution_batch_conflict":
         return decision
     review_kind = review.get("content_kind")
+    is_card_invalid_reply = isinstance(report, dict) and (
+        report.get("code") in {"card_invalid", "card_limit_exceeded"}
+        or report.get("status") == "card_invalid"
+        or report.get("error_code") in {"card_invalid", "card_limit_exceeded"}
+    )
+    is_direct_submit_card_rejection = (
+        is_card_invalid_reply
+        and review_kind in (None, "cards")
+        and isinstance(report, dict)
+        and report.get("ok") is False
+        and report.get("action") == "submit"
+    )
+    if isinstance(report, dict) and not _same_report(review, report):
+        has_report_id = bool(str(report.get("report_run_id") or "").strip())
+        if not (is_direct_submit_card_rejection and not has_report_id):
+            return decision
     report_kind = report.get("content_kind") if isinstance(report, dict) else None
     # A saved failure_text is not a sent card, even when delivery_confirmed is true.
     if review_kind == "failure_text":
@@ -804,17 +1008,45 @@ def next_step(
             decision.update(action="continue_research")
         return decision
     if isinstance(report, dict) and report.get("found") is False:
-        if review.get("card_json"):
+        if review.get("card_json") or review.get("rebuild_card_json"):
             decision.update(action="submit_cards", report_action="submit")
         else:
             decision.update(action="continue_research")
         return decision
-    if isinstance(report, dict) and report.get("found") is not False and report_kind != "cards":
+    if (
+        isinstance(report, dict)
+        and report.get("found") is not False
+        and report_kind != "cards"
+        and not is_card_invalid_reply
+    ):
+        return decision
+    failure_kind, failure_reason = classify_card_failure(report)
+    already_rebuilt = bool(review.get("rebuild_report_run_id"))
+    if isinstance(report, dict) and review_kind in (None, "cards") and failure_kind == "permanent_rejection":
+        if not already_rebuilt and can_rebuild:
+            primary_id = str(review.get("report_run_id") or "")
+            decision.update(
+                action="rebuild_and_resubmit_cards",
+                report_action="submit",
+                keep_card_bytes=False,
+                rejection_reason=failure_reason,
+                rebuild_report_run_id=rebuild_report_run_id_for(primary_id),
+            )
+            return decision
+        decision.update(
+            action="commit_undelivered_material_yes",
+            commit_material="yes",
+            report_action=None,
+            seen_unchanged=False,
+            blocks_new_collect=False,
+            send_status="failed",
+            rejection_reason=failure_reason,
+        )
         return decision
     if review.get("send_status") == "sent":
         decision.update(action="status_only", report_action="status")
         return decision
-    if review.get("card_json") and (
+    if (review.get("card_json") or review.get("rebuild_card_json")) and (
         report_kind == "cards"
         or review.get("send_status") in {"pending", "unknown", "failed"}
         or (isinstance(report, dict) and (report.get("ok") is True or report.get("created") is True))
@@ -824,7 +1056,7 @@ def next_step(
         else:
             decision.update(action="submit_cards", report_action="submit")
         return decision
-    if review.get("card_json"):
+    if review.get("card_json") or review.get("rebuild_card_json"):
         decision.update(action="submit_cards", report_action="submit")
         return decision
     decision.update(action="continue_research")
@@ -853,6 +1085,9 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("--thesis-path", default=THESIS_REL)
     review.add_argument("--thesis-sha256")
     review.add_argument("--content-kind")
+    review.add_argument("--send-error")
+    review.add_argument("--rebuild-report-run-id")
+    review.add_argument("--rebuild-card-json")
 
     opened = sub.add_parser("open-runs")
     opened.add_argument("--ticker", required=True)
@@ -889,6 +1124,9 @@ def main(argv: list[str] | None = None) -> int:
                 thesis_sha256=args.thesis_sha256,
                 content_kind=args.content_kind,
                 ticker=args.ticker,
+                send_error=args.send_error,
+                rebuild_report_run_id=args.rebuild_report_run_id,
+                rebuild_card_json=args.rebuild_card_json,
             )
         elif args.cmd == "open-runs":
             ws_root = open_workspace(args.workspace_dir)

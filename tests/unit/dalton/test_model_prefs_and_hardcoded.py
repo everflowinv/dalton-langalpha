@@ -74,9 +74,10 @@ HARDCODED_LITERAL_ALLOWLIST: dict[tuple[str, str], str] = {
     ("llm/model_family.py", "muse-"): "Muse family prefix",
     # OC-5 search tools: the upstream search models mirror OpenClaw's own settings
     # (tools.web.search via Gemini API, xSearch.model); they are tool backends,
-    # not conversation model selection. web_search.model in agent_config overrides.
-    ("web_search/gemini_grounding.py", "gemini-2.5-flash"): "Default Gemini grounding search model (OpenClaw parity)",
-    ("web_search/x_search_direct.py", "grok-4.3"): "x_search backend model (OpenClaw xSearch.model parity)",
+    # not conversation model selection. dalton.yaml configures them; settings.py
+    # holds Pydantic defaults when the keys are omitted; agent_config web_search.model overrides.
+    ("settings.py", "gemini-2.5-flash"): "Default Gemini grounding search model in DaltonWebSearchConfig",
+    ("settings.py", "grok-4.3"): "Default x_search backend model in DaltonWebSearchConfig",
     ("web_search/x_search_direct.py", "xai-oauth"): "OAuth provider ID for the admin x_search token",
     # Provider IDs (OAuth and API providers)
     ("app/oauth.py", "antigravity-oauth"): "OAuth provider identifier in router table",

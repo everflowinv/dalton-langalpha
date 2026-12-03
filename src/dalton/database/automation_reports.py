@@ -51,6 +51,7 @@ from src.dalton.data_jobs.notification_payloads import (
 from src.dalton.notify.card_normalize import normalize_feishu_cards
 from src.dalton.notify.card_validate import (
     format_feishu_rejection_reason,
+    parse_feishu_rejection_error,
     sanitize_rejection_error_text,
 )
 from src.dalton.notify.channel_transport import UNCERTAIN_NOTIFY_ERROR_CODES
@@ -1063,6 +1064,7 @@ async def submit_automation_report(
                             action,
                             content_err or "invalid_card",
                             "Report content is not a bounded original card batch, text body, or failure text.",
+                            report_run_id=cleaned_run,
                         )
                     existing = await _load_report_rows(
                         cur,
@@ -1285,6 +1287,7 @@ async def read_automation_report_status(
                         "delivery_confirmed": False,
                         "report_run_id": cleaned_run,
                     }
+                existing = await _attach_failed_delivery_details(cur, existing)
                 result = _success_from_rows(existing, created=False)
                 result["action"] = action
                 result["found"] = True
@@ -1614,6 +1617,39 @@ def _snapshot_of(rows: Sequence[Mapping[str, Any]]) -> list[str]:
     return []
 
 
+def _target_status_entry(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Per-target delivery status including persisted rejection code and error text."""
+    payload = _payload_dict(row.get("payload_json"))
+    status = str(row.get("status") or "")
+    entry: dict[str, Any] = {
+        "target": str(row.get("target") or ""),
+        "status": status,
+        "error_code": row.get("error_code"),
+        "attempt_count": row.get("attempt_count"),
+    }
+    if status == "failed":
+        raw_msg = str(
+            row.get("error_message")
+            or payload.get("last_error_message")
+            or ""
+        ).strip()
+        raw_pcode = str(
+            row.get("platform_error_code")
+            or row.get("feishu_code")
+            or payload.get("last_platform_error_code")
+            or ""
+        ).strip()
+        if not raw_pcode and raw_msg:
+            parsed = parse_feishu_rejection_error(raw_msg)
+            if parsed.feishu_code:
+                raw_pcode = parsed.feishu_code
+        if raw_pcode:
+            entry["platform_error_code"] = raw_pcode
+        if raw_msg:
+            entry["error_message"] = sanitize_rejection_error_text(raw_msg)
+    return entry
+
+
 def _success_from_rows(rows: Sequence[Mapping[str, Any]], *, created: bool) -> dict[str, Any]:
     payload = _payload_dict(rows[0].get("payload_json")) if rows else {}
     targets = _snapshot_of(rows)
@@ -1632,6 +1668,7 @@ def _success_from_rows(rows: Sequence[Mapping[str, Any]], *, created: bool) -> d
         "delivery_confirmed": confirmed,
         "status": status,
         "targets": targets,
+        "results": [_target_status_entry(row) for row in rows],
         "payload": payload,
         "created": created,
     }
@@ -1682,14 +1719,23 @@ def _build_payload(
     return payload
 
 
-def _error(action: str, code: str, message: str) -> dict[str, Any]:
-    return {
+def _error(
+    action: str,
+    code: str,
+    message: str,
+    *,
+    report_run_id: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "ok": False,
         "action": action,
         "code": code,
         "delivery_confirmed": False,
         "error": message,
     }
+    if report_run_id:
+        payload["report_run_id"] = report_run_id
+    return payload
 
 
 async def lock_report_execution(
@@ -2085,15 +2131,7 @@ def report_status_view(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "status": status,
         "targets": targets,
         "payload": payload,
-        "results": [
-            {
-                "target": str(row.get("target") or ""),
-                "status": str(row.get("status") or ""),
-                "error_code": row.get("error_code"),
-                "attempt_count": row.get("attempt_count"),
-            }
-            for row in rows
-        ],
+        "results": [_target_status_entry(row) for row in rows],
     }
 
 
@@ -2409,6 +2447,35 @@ def _canonical_channel_target_address(channel: str, target: str) -> str | None:
     if kind == "user":
         return f"{ch}:@me"
     return None
+
+
+async def _attach_failed_delivery_details(
+    cur: Any,
+    rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Populate missing failure details on failed rows from ``dalton_channel_deliveries``."""
+    failed_indices: list[int] = []
+    for idx, row in enumerate(rows):
+        if str(row.get("status") or "").strip().lower() != "failed":
+            continue
+        payload = _payload_dict(row.get("payload_json"))
+        has_msg = bool(
+            str(row.get("error_message") or payload.get("last_error_message") or "").strip()
+        )
+        if not has_msg:
+            failed_indices.append(idx)
+    if not failed_indices:
+        return [dict(row) for row in rows]
+    try:
+        failed_rows = [rows[idx] for idx in failed_indices]
+        enriched_failed = await _enrich_terminal_rows_with_channel_errors(cur, failed_rows)
+        out = [dict(row) for row in rows]
+        for idx, enriched in zip(failed_indices, enriched_failed):
+            out[idx] = enriched
+        return out
+    except Exception:
+        logger.debug("Failed to read channel delivery rejection details", exc_info=True)
+        return [dict(row) for row in rows]
 
 
 async def _enrich_terminal_rows_with_channel_errors(

@@ -41,7 +41,21 @@ from src.tools.utils.validation_utils import validate_date_format
 
 logger = logging.getLogger(__name__)
 
-X_SEARCH_MODEL = "grok-4.3"
+def _default_x_search_model() -> str:
+    from src.dalton.settings import get_x_search_model
+
+    return get_x_search_model()
+
+
+def configured_x_search_model() -> str:
+    """``web_search.x_search_model`` from ``src/dalton/dalton.yaml``."""
+    model = _default_x_search_model()
+    if not model:
+        raise XSearchUnavailable(X_UNAVAILABLE_MESSAGE)
+    return model
+
+
+X_SEARCH_MODEL = _default_x_search_model()
 X_SEARCH_MAX_TURNS = 2
 DEFAULT_TIMEOUT_SECONDS = 45.0
 SEARCH_ENGINE = "xai"
@@ -83,12 +97,18 @@ def xai_oauth_base_url() -> str:
     return url
 
 
-def oauth_request(token: str, *, base_url: str) -> tuple[str, dict[str, str]]:
+def oauth_request(
+    token: str,
+    *,
+    base_url: str,
+    model: Optional[str] = None,
+) -> tuple[str, dict[str, str]]:
     """Responses URL and OAuth headers from one ``ChatGrokOpenAI`` instance."""
     from src.dalton.llm.providers.xai_grok.client import ChatGrokOpenAI
 
+    resolved_model = (model or "").strip() or configured_x_search_model()
     client = ChatGrokOpenAI(
-        model=X_SEARCH_MODEL,
+        model=resolved_model,
         api_key=token,
         base_url=base_url,
         session_id=str(uuid.uuid4()),
@@ -135,7 +155,7 @@ async def pm_xai_access_token() -> str:
         logger.error(
             "x search provider=%s model=%s status=token elapsed_ms=0 error=%s",
             PROVIDER_NAME,
-            X_SEARCH_MODEL,
+            _default_x_search_model() or "-",
             type(exc).__name__,
         )
         raise XSearchUnavailable(X_UNAVAILABLE_MESSAGE) from None
@@ -153,7 +173,9 @@ def _request_body(
     handles: Optional[List[str]],
     enable_image_understanding: Optional[bool] = None,
     enable_video_understanding: Optional[bool] = None,
+    model: Optional[str] = None,
 ) -> Dict[str, Any]:
+    resolved_model = (model or "").strip() or configured_x_search_model()
     image_flag = _optional_x_bool(
         "enable_image_understanding", enable_image_understanding
     )
@@ -172,7 +194,7 @@ def _request_body(
     if video_flag is not None:
         tool_def["enable_video_understanding"] = video_flag
     return {
-        "model": X_SEARCH_MODEL,
+        "model": resolved_model,
         "input": query,
         "tools": [tool_def],
         "store": False,
@@ -375,12 +397,14 @@ class DirectXSearchClient:
         """POST one x_search turn and return a broker-shaped payload."""
         started = time.monotonic()
         status: int | str = "-"
+        model = "-"
         try:
+            model = configured_x_search_model()
             token = self._token if self._token is not None else await pm_xai_access_token()
             if not str(token).strip():
                 raise XSearchUnavailable(X_UNAVAILABLE_MESSAGE)
             base_url = self._base_url or xai_oauth_base_url()
-            url, headers = oauth_request(token, base_url=base_url)
+            url, headers = oauth_request(token, base_url=base_url, model=model)
             body = _request_body(
                 query,
                 from_date=from_date,
@@ -388,6 +412,7 @@ class DirectXSearchClient:
                 handles=handles,
                 enable_image_understanding=enable_image_understanding,
                 enable_video_understanding=enable_video_understanding,
+                model=model,
             )
             # Wall clock for the whole POST and body read. A drip of SSE
             # chunks resets httpx's per-read timer, so it cannot extend this.
@@ -416,7 +441,7 @@ class DirectXSearchClient:
             logger.info(
                 "x search provider=%s model=%s status=%s elapsed_ms=%s",
                 PROVIDER_NAME,
-                X_SEARCH_MODEL,
+                model,
                 status,
                 elapsed_ms,
             )
@@ -454,6 +479,7 @@ def build_direct_x_search_tool(
         Returns:
             Synthesized summary (`answer_box`, when available) followed by matching X status posts (`author`, `date` decoded from status ID, `url`, and `summary_excerpt` — the summary's description of that post when uniquely matched, not the original post's full text); only the posts are citable evidence — a summary returned with no source posts is marked `no_evidence` and must not be used as fact or quote, and a degraded summary is truncated and marked 摘要输出异常.
         """
+        model = "-"
         try:
             if not isinstance(query, str) or not query.strip():
                 raise ValueError("query must not be empty")
@@ -470,11 +496,12 @@ def build_direct_x_search_tool(
             )
             sent_query = query.strip()
 
+            model = configured_x_search_model()
             api = _client()
             cache_key = search_cache_key(
                 SEARCH_ENGINE,
                 {
-                    "model": X_SEARCH_MODEL,
+                    "model": model,
                     "query": sent_query,
                     "from_date": from_date,
                     "to_date": to_date,
@@ -489,7 +516,7 @@ def build_direct_x_search_tool(
                 logger.info(
                     "x search provider=%s model=%s status=hit elapsed_ms=0",
                     PROVIDER_NAME,
-                    X_SEARCH_MODEL,
+                    model,
                 )
                 return cached
 
@@ -530,14 +557,14 @@ def build_direct_x_search_tool(
             return content, artifact
         except OpenClawSearchEmptyResultError as exc:
             error_message = str(exc)
-            logger.warning("x search provider=%s model=%s status=empty elapsed_ms=0", PROVIDER_NAME, X_SEARCH_MODEL)
+            logger.warning("x search provider=%s model=%s status=empty elapsed_ms=0", PROVIDER_NAME, model)
             return error_message, {"error": error_message, "query": query}
         except OpenClawSearchRequestError as exc:
             error_message = str(exc)
             logger.warning(
                 "x search provider=%s model=%s status=%s elapsed_ms=0",
                 PROVIDER_NAME,
-                X_SEARCH_MODEL,
+                model,
                 exc.code,
             )
             return error_message, {"error": error_message, "code": exc.code, "query": query}
@@ -546,18 +573,18 @@ def build_direct_x_search_tool(
             logger.error(
                 "x search provider=%s model=%s status=unavailable elapsed_ms=0",
                 PROVIDER_NAME,
-                X_SEARCH_MODEL,
+                model,
             )
             return error_message, {"error": error_message, "query": query}
         except ValueError as exc:
             error_message = f"Search failed: 参数错误 ({exc})"
-            logger.warning("x search provider=%s model=%s status=invalid elapsed_ms=0", PROVIDER_NAME, X_SEARCH_MODEL)
+            logger.warning("x search provider=%s model=%s status=invalid elapsed_ms=0", PROVIDER_NAME, model)
             return error_message, {"error": error_message, "query": query}
         except Exception as exc:
             logger.error(
                 "x search provider=%s model=%s status=error elapsed_ms=0 error=%s",
                 PROVIDER_NAME,
-                X_SEARCH_MODEL,
+                model,
                 type(exc).__name__,
             )
             return X_UNAVAILABLE_MESSAGE, {"error": X_UNAVAILABLE_MESSAGE, "query": query}
