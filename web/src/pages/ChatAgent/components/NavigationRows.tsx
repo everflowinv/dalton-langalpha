@@ -1074,6 +1074,8 @@ function WorkspaceTreeRowImpl({
       onRename={onRenameRow(menu)}
       onDuplicate={wsActions.openDuplicate}
       onMove={wsActions.openMove}
+      // DALTON-HOOK(workspace-share-entry): expose workspace sharing settings in sidebar options & context menus
+      onShare={wsActions.openShare}
       onDelete={wsActions.openDelete}
     />
   ));

@@ -3,7 +3,7 @@
  *
  * Covers both capabilities-all-on (Everflow profile) and capabilities-all-off
  * (Core profile) across:
- *   - Chat topbar (compact tracking & sharing, capability gating, non-overlapping tap targets, <= 1 Share2 icon)
+ *   - Chat topbar (compact tracking, conversation sharing only, capability gating, <= 1 Share2 icon); workspace sharing opened from the drawer's workspace menu
  *   - Mobile nav drawer (coverage tree & team shared workspaces gated by capabilities)
  *   - HTML report breadcrumb row at 390px (no button clipping) + PublishDialog 2x2 visibility grid
  *   - BottomTabBar "More" Radix DropdownMenu (ArrowDown roving focus & Escape)
@@ -310,7 +310,7 @@ for (const [modeLabel, capabilitiesOn] of [
   ['capabilities-all-off', false],
 ]) {
   test.describe(`Mobile 390x844 layout scan (${modeLabel})`, () => {
-    test('chat topbar verifies compact tracking/sharing controls, capability gating, tap spacing, and drawer sections', async ({ page }) => {
+    test('chat topbar keeps conversation sharing only; workspace sharing opens from the drawer workspace menu', async ({ page }) => {
       const ws = sampleWorkspace({ workspace_id: WS_ID, name: 'NVIDIA Earnings & Supply Chain' });
       const thread = sampleThread({ thread_id: THREAD_ID, workspace_id: WS_ID });
       await mockAPI(page, {
@@ -340,18 +340,8 @@ for (const [modeLabel, capabilitiesOn] of [
       const share2Count = await topbar.locator('svg.lucide-share-2').count();
       expect(share2Count).toBe(1);
 
-      if (capabilitiesOn) {
-        const sharing = topbar.getByTestId('workspace-sharing-control');
-        await expect(sharing).toBeVisible({ timeout: 10000 });
-        await expect(sharing).toHaveAttribute('data-compact', 'true');
-
-        // Tracking & Sharing controls have clear horizontal separation so their 44px tap areas do not overlap
-        const trackingBox = await tracking.boundingBox();
-        const sharingBox = await sharing.boundingBox();
-        expect((sharingBox?.x ?? 0) - ((trackingBox?.x ?? 0) + (trackingBox?.width ?? 0))).toBeGreaterThanOrEqual(8);
-      } else {
-        await expect(topbar.getByTestId('workspace-sharing-control')).toHaveCount(0);
-      }
+      // Workspace sharing entry lives in the drawer workspace options menu, never in the chat topbar
+      await expect(topbar.getByTestId('workspace-sharing-control')).toHaveCount(0);
 
       await assertNoHorizontalOverflow(page, `chat topbar (${modeLabel})`);
 
@@ -360,12 +350,25 @@ for (const [modeLabel, capabilitiesOn] of [
       const coverageLoaded = page.waitForResponse((res) => res.url().includes('/api/v1/dalton/coverage/units') && res.status() === 200);
       await drawerToggle.click();
       await coverageLoaded;
+      const wsOptionsBtn = page.locator(`[data-ws-id="${WS_ID}"] button[data-nav-key="options"]`);
+      await expect(wsOptionsBtn).toBeVisible({ timeout: 10000 });
       if (capabilitiesOn) {
         await expect(page.getByTestId('coverage-tree-section')).toBeVisible({ timeout: 10000 });
         await expect(page.getByTestId('team-workspaces-section')).toHaveCount(0);
+
+        // Open workspace sharing modal via the workspace three-dot options menu
+        await wsOptionsBtn.click();
+        const shareMenuItem = page.getByTestId('workspace-menu-sharing');
+        await expect(shareMenuItem).toBeVisible({ timeout: 10000 });
+        await shareMenuItem.click();
+        await expect(page.getByTestId('workspace-sharing-modal')).toBeVisible({ timeout: 10000 });
       } else {
         await expect(page.getByTestId('coverage-tree-section')).toHaveCount(0);
         await expect(page.getByTestId('team-workspaces-section')).toHaveCount(0);
+
+        await wsOptionsBtn.click();
+        await expect(page.getByRole('menu')).toBeVisible({ timeout: 10000 });
+        await expect(page.getByTestId('workspace-menu-sharing')).toHaveCount(0);
       }
     });
 

@@ -4431,6 +4431,7 @@
     },
     "sharing": {
       "title": "共享设置",
+      "menuItem": "工作区分享",
       "cosLabel": "别人的研究总监",
       "webLabel": "别人的网页界面",
       "levelRw": "可读写",
