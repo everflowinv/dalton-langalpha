@@ -34,6 +34,7 @@ HARDCODED_LITERAL_ALLOWLIST: dict[tuple[str, str], str] = {
     ("embeddings/config.py", "gemini-"): "Embedding provider inference prefix, not a chat model name",
     ("llm/overlay.py", "-oauth"): "suffix test for private subscription models pruned from the core catalog, not a model name",
     ("llm/antigravity_series.py", "antigravity-oauth"): "Provider id the series grouping matches on",
+    ("llm/antigravity_series.py", "muse-oauth"): "Provider id for Muse display-name resolution",
     ("llm/antigravity_series.py", "-oauth"): "Catalog key suffix stripped before parsing the effort",
     ("llm/antigravity_series.py", "gemini-4-neon"): "User-confirmed series default effort table (single config point)",
     ("llm/antigravity_series.py", "gemini-4-hydrogen"): "User-confirmed series default effort table (single config point)",

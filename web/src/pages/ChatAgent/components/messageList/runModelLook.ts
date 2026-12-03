@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
-import { getModelDisplayName } from '@/components/ui/chat-input.helpers';
-import { useModelMetadata } from '@/hooks/useModelName';
+import { useCachedSelectorModelContext } from '@/hooks/useModelName'; // DALTON-HOOK(subagent-actual-model)
+import { resolveSelectorModelDisplay } from '@/lib/antigravitySeries'; // DALTON-HOOK(subagent-actual-model)
 import { effortLabelFor } from '@/lib/effortLabels';
 import { llmProviderArt, nameBesideMark } from '@/lib/providerArt';
 import type { RunModel } from '@/types/chat';
@@ -20,19 +20,24 @@ export function useRunModelLook(model: RunModel): {
   hasCatalogName: boolean;
 } {
   const { t } = useTranslation();
-  const metadata = useModelMetadata();
-  // DALTON-HOOK(subagent-actual-model): prefer runtime-known catalog displayName (covers hidden models
-  // absent from GET /api/v1/models), then live catalog metadata; fall back to getModelDisplayName when allowed.
-  const catalogName = model.displayName?.trim() || metadata?.[model.id]?.display_name?.trim() || '';
-  const name = catalogName || getModelDisplayName(model.id, metadata);
+  // DALTON-HOOK(subagent-actual-model): reuse the composer model selector's naming helper
+  // (Antigravity series + effort, catalog metadata, and server fallbackDisplayName).
+  const { metadata, rawMetadata, seriesCatalog, customModels } = useCachedSelectorModelContext();
+  const { name, seriesEffort, hasCatalogName } = resolveSelectorModelDisplay(model.id, {
+    seriesCatalog,
+    rawMetadata,
+    metadata,
+    customModels,
+    fallbackDisplayName: model.displayName,
+  });
   const provider = metadata?.[model.id]?.provider ?? (model.provider || undefined);
-  const effort = effortLabelFor(t, model.effort ?? null);
+  const effort = effortLabelFor(t, model.effort ?? seriesEffort ?? null);
   return {
     provider,
     shown: nameBesideMark(name, provider).shown,
     effort,
     marked: !!(provider && llmProviderArt(provider)),
     spoken: effort ? t('chat.runModel.withEffort', { model: name, effort }) : name,
-    hasCatalogName: !!catalogName,
+    hasCatalogName,
   };
 }

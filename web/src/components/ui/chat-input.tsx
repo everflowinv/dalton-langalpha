@@ -29,12 +29,12 @@ import type { WidgetContextSnapshot } from '@/pages/Dashboard/widgets/framework/
 import './chat-input.css';
 // DALTON-HOOK(composer-drafts): QuoteMention and sameMention restore a draft's quotes beside the given-back text
 import type { ComposerDraft, ComposerScope, ComposerSend, ContextPayload, ModelOptions, QuoteMention, ReadyAttachment, SlashCommand, ThreadTuning, Workspace } from './chat-input.types';
-import { isLargePaste, getModelDisplayName, MAX_FILES, sameMention } from './chat-input.helpers'; // DALTON-HOOK(chat-attachment-count)
+import { isLargePaste, MAX_FILES, sameMention } from './chat-input.helpers'; // DALTON-HOOK(chat-attachment-count)
 import { useToast } from './use-toast';
 import { effortOptions, isCodexModel, resolveEffort } from '@/lib/modelTuning';
 // DALTON-HOOK(antigravity-series): series display name, effort switching, collapsed picker wiring, and modelPickSeq forwarding
 // DALTON-HOOK(model-picker-races): attach displayed model & Antigravity series metadata on composer options
-import { inspectSavedAntigravityModel, sameAntigravitySeries } from '@/lib/antigravitySeries';
+import { inspectSavedAntigravityModel, resolveSelectorModelDisplay, sameAntigravitySeries } from '@/lib/antigravitySeries';
 import { attachComposerModelPickSeq, withDaltonComposerMeta } from '@/lib/dalton/threadModelDalton';
 import { ChatInputWidgetDeck, MentionAutocompleteList, SlashCommandList } from './chat-input.parts';
 import {
@@ -479,7 +479,13 @@ function ChatInput({
   const seriesDefaultEffort = pillSeriesMatch
     ? (pillSelectableSeries?.defaultEffort ?? pillSeriesMatch.series.default_effort)
     : null;
-  const pillDisplayName = pillSeriesMatch?.displayName ?? getModelDisplayName(pillModel, modelMetadata);
+  // DALTON-HOOK(subagent-actual-model): share selector display-name resolution with subagent rows.
+  const pillDisplayName = resolveSelectorModelDisplay(pillModel, {
+    seriesCatalog,
+    rawMetadata,
+    metadata: modelMetadata,
+    customModels,
+  }).name;
   const settingsEffort = settingsTuning.reasoning_effort && reasoningEfforts.length > 0
     ? resolveEffort(settingsTuning.reasoning_effort, reasoningEfforts)
     : settingsTuning.reasoning_effort;
