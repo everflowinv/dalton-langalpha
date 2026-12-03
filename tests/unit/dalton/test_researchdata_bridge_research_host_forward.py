@@ -608,7 +608,7 @@ async def test_end_to_end_forward_against_real_research_host_asgi_app(
     )
     app = create_app(runtime=rt)
     caller_tok = sign_caller_token(
-        {"user": "richard", "workspace": "ws-main", "thread": "th-main"},
+        {"user": "richard", "workspace": "ws-main", "thread": "th-main", "tier": "internal"},
         admin_token="br-adm-tok",
     )
     assert caller_tok is not None
@@ -1398,10 +1398,16 @@ async def test_r2_end_to_end_real_research_host_image_read_returns_mcp_image_blo
             base_url="http://127.0.0.1:8951",
         ) as asgi_client:
             bridge._research_host_http = asgi_client
+            caller_tok = sign_caller_token(
+                {"user": "richard", "workspace": "ws-main", "thread": "th-main", "tier": "internal"},
+                admin_token="br-adm-tok",
+            )
+            assert caller_tok is not None
             for route in ("company-wiki", "all"):
                 reply = await bridge.handle_tools_call(
                     41,
                     {"name": "research", "arguments": {"route": route, "operation": "read", "document": "image:1"}},
+                    raw_caller_token=caller_tok,
                 )
                 assert reply["result"]["isError"] is False
                 blocks = reply["result"]["content"]
@@ -1676,6 +1682,7 @@ async def test_r2_all_search_sources_filter_and_alphaengine_pagination_fields(
         top_level_block=True,
         fuse_local=False,
         provenance_identity="internal_note",
+        external_readable=True,
     )
     fed = FederatedResearchConnector(reg, wiki_store, fanout_grace_s=5.0)
     fed_res = await fed.call_tool(

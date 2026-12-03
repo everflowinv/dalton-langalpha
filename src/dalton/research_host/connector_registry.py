@@ -57,6 +57,15 @@ InternalRouteHandler = Callable[..., Awaitable[tuple[int, dict[str, Any]] | dict
 HealthFieldProvider = Callable[[frozenset[CapabilityId]], Any]
 
 
+def is_connector_external_readable(connector: Any) -> bool:
+    """Return True only when ``connector`` explicitly declares ``external_readable = True``.
+
+    Undeclared connectors fail closed (False) so newly added sources are never
+    inadvertently exposed to external accounts.
+    """
+    return getattr(connector, "external_readable", False) is True
+
+
 @dataclass(frozen=True)
 class FederatedSourceSpec:
     """Metadata and handlers for a federated source registered on ``/mcp/federated``."""
@@ -70,6 +79,7 @@ class FederatedSourceSpec:
     top_level_block: bool = False
     fuse_local: bool = True
     provenance_identity: str = "internal_note"
+    external_readable: bool = False
 
 
 @dataclass
@@ -128,6 +138,7 @@ class ConnectorRegistry:
         top_level_block: bool = False,
         fuse_local: bool | None = None,
         provenance_identity: str = "internal_note",
+        external_readable: bool | None = None,
     ) -> None:
         norm_source_id = str(source_id or "").strip().lower()
         if not norm_source_id:
@@ -148,6 +159,10 @@ class ConnectorRegistry:
             if pref in self.prefix_read_handlers and existing_owner != norm_source_id:
                 raise ValueError(f"Document prefix {pref!r} already has a registered read handler")
         eff_fuse_local = (not top_level_block) if fuse_local is None else bool(fuse_local)
+        if external_readable is None:
+            eff_external_readable = is_connector_external_readable(self.connectors.get(norm_source_id))
+        else:
+            eff_external_readable = external_readable is True
         spec = FederatedSourceSpec(
             source_id=norm_source_id,
             capability=capability,
@@ -158,6 +173,7 @@ class ConnectorRegistry:
             top_level_block=bool(top_level_block),
             fuse_local=eff_fuse_local,
             provenance_identity=str(provenance_identity or "internal_note"),
+            external_readable=eff_external_readable,
         )
         self.federated_sources[norm_source_id] = spec
         self.federated_search_legs[norm_source_id] = (capability, search_fn)

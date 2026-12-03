@@ -877,6 +877,7 @@ def test_unmounted_federated_tmtb_and_funda_keep_document_id_identifier(
         top_level_block=False,
         fuse_local=True,
         provenance_identity="internal_note",
+        external_readable=True,
     )
     rt.registry.register_federated_source(
         "funda-ai",
@@ -886,6 +887,7 @@ def test_unmounted_federated_tmtb_and_funda_keep_document_id_identifier(
         top_level_block=False,
         fuse_local=True,
         provenance_identity="internal_note",
+        external_readable=True,
     )
 
     res = asyncio.run(

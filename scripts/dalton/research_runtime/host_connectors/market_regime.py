@@ -81,6 +81,7 @@ class MarketRegimeConnector:
     server_name = "dalton_market_regime"
     required_capabilities = (CapabilityId.DATA_JOBS,)
     require_all_capabilities = True
+    external_readable = True
 
     def __init__(
         self,

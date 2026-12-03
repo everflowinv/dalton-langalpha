@@ -140,6 +140,7 @@ class CommunityConnector:
     server_name = "dalton_community"
     required_capabilities = (CapabilityId.COMMUNITY_SOURCES,)
     require_all_capabilities = True
+    external_readable = True
 
     def __init__(
         self,

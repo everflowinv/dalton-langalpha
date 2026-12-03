@@ -59,6 +59,7 @@ class EstimatesConnector:
     server_name = "dalton_estimates"
     required_capabilities = (CapabilityId.ESTIMATES,)
     require_all_capabilities = True
+    external_readable = True
 
     def __init__(
         self,

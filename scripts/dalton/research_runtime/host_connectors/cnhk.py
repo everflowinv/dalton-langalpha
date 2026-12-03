@@ -81,6 +81,7 @@ class CnHkConnector:
     server_name = "dalton_cnhk"
     required_capabilities = (CapabilityId.CN_HK,)
     require_all_capabilities = True
+    external_readable = True
 
     def __init__(
         self,

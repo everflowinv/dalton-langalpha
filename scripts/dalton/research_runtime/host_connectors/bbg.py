@@ -94,6 +94,7 @@ class BbgConnector:
     server_name = "dalton_bbg"
     required_capabilities = (CapabilityId.BBG,)
     require_all_capabilities = True
+    external_readable = True
 
     def __init__(
         self,

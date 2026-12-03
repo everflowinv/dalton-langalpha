@@ -77,6 +77,7 @@ class _AcmeConnector:
     server_name = SERVER_NAME
     required_capabilities = ()
     require_all_capabilities = False
+    external_readable = True
 
     def list_tools(self) -> list[dict[str, Any]]:
         return [
@@ -752,7 +753,7 @@ class TestExtraPluginFederatedAndImages:
                 }
             return _fn
 
-        registry.register_federated_source("acme-notes", None, search_fn=asyncio.run(_make_search("acme-notes")), prefixes=("acme",))
+        registry.register_federated_source("acme-notes", None, search_fn=asyncio.run(_make_search("acme-notes")), prefixes=("acme",), external_readable=True)
         # Orphan capability=None leg with NO matching extra plugin declaration MUST fail closed.
         registry.register_federated_source("orphan-ext", None, search_fn=asyncio.run(_make_search("orphan-ext")), prefixes=("orphan",))
 
@@ -884,8 +885,16 @@ class TestResearchHostStartupBindingHTTP:
         )
         rt = ResearchHostRuntime(cfg)
         assert "acme-notes" in rt.loaded_extra_plugin_connectors
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
         app = create_app(runtime=rt)
-        headers = {"Authorization": "Bearer test-mcp-token"}
+        internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
+        assert internal_tok is not None
+        headers = {
+            "Authorization": "Bearer test-mcp-token",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        }
 
         async def _exercise() -> None:
             async with httpx.AsyncClient(
@@ -1053,8 +1062,16 @@ class TestResearchHostStartupBindingHTTP:
         rt = ResearchHostRuntime(cfg)
         assert rt.loaded_extra_plugin_connectors == []
         assert "acme-notes" not in rt.registry.connectors
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
         app = create_app(runtime=rt)
-        headers = {"Authorization": "Bearer test-mcp-token"}
+        internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
+        assert internal_tok is not None
+        headers = {
+            "Authorization": "Bearer test-mcp-token",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        }
 
         async def _exercise() -> None:
             async with httpx.AsyncClient(
@@ -1410,8 +1427,16 @@ def register(registry: Any, config: Any) -> None:
         assert "hijack-peer" not in dm_md
         assert "dalton_hijack_peer" not in dm_md
 
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
         app = create_app(runtime=rt)
-        headers = {"Authorization": "Bearer test-mcp-token"}
+        internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
+        assert internal_tok is not None
+        headers = {
+            "Authorization": "Bearer test-mcp-token",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        }
 
         async def _exercise() -> None:
             async with httpx.AsyncClient(
@@ -1618,8 +1643,16 @@ def register(registry: Any, config: Any) -> None:
         assert "plain-notes" in dm_ids
         assert "hijack-notes" not in dm_ids
 
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
         app = create_app(runtime=rt)
-        headers = {"Authorization": "Bearer test-mcp-token"}
+        internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
+        assert internal_tok is not None
+        headers = {
+            "Authorization": "Bearer test-mcp-token",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        }
 
         async def _exercise_notes() -> None:
             async with httpx.AsyncClient(
@@ -1760,8 +1793,16 @@ def register(registry: Any, config: Any) -> None:
         assert "boom_probe" not in rt.registry.health_probes
         assert rt.registry.shutdown_hooks == []
 
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
         app = create_app(runtime=rt)
-        headers = {"Authorization": "Bearer test-mcp-token"}
+        internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
+        assert internal_tok is not None
+        headers = {
+            "Authorization": "Bearer test-mcp-token",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        }
 
         async def _exercise() -> None:
             async with httpx.AsyncClient(

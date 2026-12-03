@@ -906,9 +906,17 @@ async def test_step2_guidepoint_startup_ownership_and_admin_acquire_lock(
             assert gp_payload["error_code"] == "lock_not_acquired"
 
             # Federated all.search returns partial with guidepoint in source_status while wiki succeeds
+            from src.dalton.sandbox_caller_identity import sign_caller_token
+
+            int_tok = sign_caller_token({"user": "u-int", "tier": "internal"}, admin_token="adm-s2")
+            assert int_tok is not None
             fed_call = await client.post(
                 "/mcp/federated",
-                headers={"Authorization": "Bearer mcp-s2"},
+                headers={
+                    "Authorization": "Bearer mcp-s2",
+                    "X-Dalton-Caller-Scope": "per-request",
+                    "X-Dalton-Caller-Token": int_tok,
+                },
                 json={
                     "jsonrpc": "2.0",
                     "id": 2,

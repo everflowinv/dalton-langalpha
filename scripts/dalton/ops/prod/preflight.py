@@ -6639,10 +6639,30 @@ def cmd_probe_services(args: argparse.Namespace) -> int:
                     },
                 }
             ).encode("utf-8")
+            probe_hdrs = {"Authorization": f"Bearer {rh_tok}", "Content-Type": "application/json"}
+            adm_secret = (
+                str(rh_vals.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+                or str(repo_vals.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+                or str(bridge_vals.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+                or str(repo_vals.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+            )
+            if adm_secret:
+                try:
+                    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+                    caller_tok = sign_caller_token(
+                        {"user": "ops:preflight", "tier": "admin"},
+                        admin_token=adm_secret,
+                    )
+                    if caller_tok:
+                        probe_hdrs["X-Dalton-Caller-Scope"] = "per-request"
+                        probe_hdrs["X-Dalton-Caller-Token"] = caller_tok
+                except Exception:
+                    pass
             code, body, err = _http_request(
                 "POST",
                 f"{rh_base}/mcp/company-wiki",
-                headers={"Authorization": f"Bearer {rh_tok}", "Content-Type": "application/json"},
+                headers=probe_hdrs,
                 body=rpc,
                 timeout_s=timeout_s,
             )
@@ -6775,14 +6795,29 @@ def cmd_probe_services(args: argparse.Namespace) -> int:
                         "params": {"name": tool_name, "arguments": arguments},
                     }
                 ).encode("utf-8")
+                probe_hdrs = {
+                    "Authorization": f"Bearer {rh_tok}",
+                    "Content-Type": "application/json",
+                    "X-Dalton-Ops-Controlled-Probe": "1",
+                }
+                adm_secret = rh_admin_tok or bridge_admin_tok
+                if adm_secret:
+                    try:
+                        from src.dalton.sandbox_caller_identity import sign_caller_token
+
+                        caller_tok = sign_caller_token(
+                            {"user": "ops:preflight", "tier": "admin"},
+                            admin_token=adm_secret,
+                        )
+                        if caller_tok:
+                            probe_hdrs["X-Dalton-Caller-Scope"] = "per-request"
+                            probe_hdrs["X-Dalton-Caller-Token"] = caller_tok
+                    except Exception:
+                        pass
                 code, body, err = _http_request(
                     "POST",
                     f"{rh_base}{endpoint_path}",
-                    headers={
-                        "Authorization": f"Bearer {rh_tok}",
-                        "Content-Type": "application/json",
-                        "X-Dalton-Ops-Controlled-Probe": "1",
-                    },
+                    headers=probe_hdrs,
                     body=rpc,
                     timeout_s=timeout_s,
                 )

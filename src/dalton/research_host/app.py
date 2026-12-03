@@ -39,6 +39,7 @@ from src.dalton.research_host.auth import (
 )
 from src.dalton.research_host.connector_registry import (
     ConnectorRegistry,
+    is_connector_external_readable,
     load_extra_connector_modules,
     load_extra_plugin_connectors,
 )
@@ -244,6 +245,7 @@ class ResearchHostRuntime:
             top_level_block=False,
             fuse_local=True,
             provenance_identity="internal_note",
+            external_readable=False,
         )
         self.registry.register_prefix_reader(
             "wiki",
@@ -995,6 +997,26 @@ def create_app(
                     if val:
                         fwd_headers[hdr] = val
                 is_probe = request.headers.get("x-dalton-ops-controlled-probe", "").strip() == "1"
+                if not caller.is_internal_or_admin and not is_connector_external_readable(connector):
+                    denied_payload = {
+                        "ok": False,
+                        "status": "source_not_available",
+                        "error": "source_not_available",
+                        "error_code": "source_not_available",
+                        "source": connector_key,
+                        "message": "这个数据源仅对内部成员开放。",
+                    }
+                    rt.record_connector_metric(
+                        connector_id,
+                        ok=False,
+                        is_timeout=False,
+                        is_5xx=False,
+                        is_probe=is_probe,
+                    )
+                    return JSONResponse(
+                        status_code=403,
+                        content=jsonrpc_result(req_id, mcp_tool_result(denied_payload, is_error=True)),
+                    )
                 ctx_tok = CURRENT_CALLER_HEADERS.set(fwd_headers)
                 id_tok = CURRENT_CALLER_IDENTITY.set(caller)
                 try:
@@ -1022,7 +1044,8 @@ def create_app(
                 is_timeout = status_val == "timeout" or err_code_val in ("timeout", "upstream_timeout")
                 if http_override in (403, 503) or (
                     isinstance(payload, dict)
-                    and payload.get("error_code") in ("capability_disabled", "lock_not_acquired", "service_draining")
+                    and payload.get("error_code")
+                    in ("capability_disabled", "source_not_available", "lock_not_acquired", "service_draining")
                 ):
                     code = (
                         int(http_override)

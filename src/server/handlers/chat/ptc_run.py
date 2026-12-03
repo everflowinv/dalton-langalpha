@@ -155,6 +155,16 @@ def _turn_held(data: dict) -> str:
     return f"id: 0\nevent: turn_held\ndata: {json.dumps(data)}\n\n"
 
 
+# DALTON-HOOK(sandbox-caller-identity): resolve turn caller tier once per turn (fail-closed external)
+async def _resolve_turn_caller_tier(user_id: str | None) -> str:
+    try:
+        from src.dalton.sandbox_caller_identity import resolve_caller_tier
+
+        return await resolve_caller_tier(user_id)
+    except Exception:
+        return "external"
+
+
 async def _admit_attachments(
     attachments: TurnAttachments,
     conn: Any,
@@ -1525,6 +1535,8 @@ async def astream_ptc_workflow(
             **({"retried_origin": retried_origin} if retried_origin else {}),
             # DALTON-HOOK(colleague-access): forward agent_role and initial cross-user analyst outbound guard flag
             "agent_role": route.role,
+            # DALTON-HOOK(sandbox-caller-identity): cache turn caller tier so sandbox/automation caller tokens carry tier
+            "caller_tier": await _resolve_turn_caller_tier(user_id),
             # DALTON-HOOK(cos-verbatim-forward): forward pre-injection raw user request (None when turn has no user text) and approved HITL dispatch payloads
             "cos_turn_verbatim_request": turn_verbatim_request,
             **(

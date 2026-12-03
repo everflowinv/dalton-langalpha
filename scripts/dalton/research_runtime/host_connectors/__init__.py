@@ -182,6 +182,7 @@ def register(
             top_level_block=True,
             fuse_local=False,
             provenance_identity="expert",
+            external_readable=True,
         )
 
     # 2. AlphaEngine (Batch 4 ownership-aware `/mcp/alphaengine` + adaptive `/mcp/federated` leg)
@@ -268,6 +269,7 @@ def register(
                     top_level_block=True,
                     fuse_local=False,
                     provenance_identity="internal_note",
+                    external_readable=True,
                 )
         else:
             # b3b_steady: keep AlphaEngine strictly in standby (never acquire lock or open SQLite),
@@ -282,6 +284,7 @@ def register(
                     top_level_block=True,
                     fuse_local=False,
                     provenance_identity="internal_note",
+                    external_readable=True,
                 )
 
         effective_usage_file = usage_file or ae_conn.usage_file
@@ -327,6 +330,7 @@ def register(
                 top_level_block=False,
                 fuse_local=True,
                 provenance_identity="internal_note",
+                external_readable=True,
             )
             registry.register_prefix_reader("mail", CapabilityId.SALES_NOTES, _sn_read, source_id="sales-notes")
             registry.register_prefix_reader("digest", CapabilityId.SALES_NOTES, _sn_read, source_id="sales-notes")
@@ -358,6 +362,7 @@ def register(
                 top_level_block=False,
                 fuse_local=True,
                 provenance_identity="internal_note",
+                external_readable=True,
             )
             registry.register_prefix_reader("tmtb", CapabilityId.TMTB, _tmtb_read, source_id="tmtb")
 
@@ -389,6 +394,7 @@ def register(
             top_level_block=False,
             fuse_local=True,
             provenance_identity="internal_note",
+            external_readable=True,
         )
         registry.register_prefix_reader("funda", CapabilityId.FUNDA_AI, _funda_read, source_id="funda-ai")
 

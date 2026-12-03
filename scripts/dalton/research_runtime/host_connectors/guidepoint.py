@@ -479,6 +479,7 @@ class GuidepointConnector:
     server_name = "dalton_guidepoint"
     required_capabilities = (CapabilityId.GUIDEPOINT,)
     require_all_capabilities = True
+    external_readable = True
 
     def __init__(
         self,

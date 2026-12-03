@@ -24,15 +24,27 @@ import contextvars
 import hashlib
 import hmac
 import json
+import logging
 import math
 import time
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-__all__ = ["bound_caller", "caller_env", "sign_caller_token", "verify_caller_token"]
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "bound_caller",
+    "caller_env",
+    "normalize_caller_tier",
+    "resolve_caller_tier",
+    "resolve_caller_tier_from_config",
+    "sign_caller_token",
+    "verify_caller_token",
+]
 
 _CALLER_TOKEN_HKDF_INFO = b"dalton-bridge-caller-v1"
 _DEFAULT_EXP_FALLBACK_S = 21600
+_VALID_CALLER_TIERS: frozenset[str] = frozenset({"admin", "internal", "external"})
 
 _current: contextvars.ContextVar[Mapping[str, Any] | None] = contextvars.ContextVar(
     "dalton_caller_identity", default=None
@@ -104,6 +116,44 @@ def _coerce_exp(exp: Any) -> int:
     return _default_exp()
 
 
+def normalize_caller_tier(value: Any) -> str:
+    """Normalize a caller tier to ``admin`` | ``internal`` | ``external`` (fail-closed)."""
+    cleaned = _clean(value).lower()
+    if cleaned in _VALID_CALLER_TIERS:
+        return cleaned
+    if cleaned == "company":
+        return "internal"
+    return "external"
+
+
+async def resolve_caller_tier(user_id: Any) -> str:
+    """Resolve ``user_id``'s tier via ``get_user_tier``; fail closed to ``external``."""
+    uid = _clean(user_id)
+    if not uid:
+        return "external"
+    try:
+        from src.dalton.access_tiers import get_user_tier
+
+        raw_tier = await get_user_tier(uid)
+    except Exception as exc:
+        logger.warning(
+            "resolve_caller_tier failed for user_id=%s (treated as external): %s",
+            uid,
+            type(exc).__name__,
+        )
+        return "external"
+    return normalize_caller_tier(raw_tier)
+
+
+async def resolve_caller_tier_from_config(config: Any) -> str:
+    """Resolve caller tier from a LangGraph ``RunnableConfig`` (cached or live)."""
+    cfg = dict((config or {}).get("configurable") or {})
+    cached = cfg.get("caller_tier")
+    if isinstance(cached, str) and cached.strip():
+        return normalize_caller_tier(cached)
+    return await resolve_caller_tier(cfg.get("user_id"))
+
+
 def sign_caller_token(
     claims: Mapping[str, Any],
     *,
@@ -114,7 +164,7 @@ def sign_caller_token(
 
     Payload fields: ``user``, ``workspace``, ``thread``, ``run_origin``,
     ``run_id``, ``turn_origin_automation_id``, ``automation_execution_id``,
-    and ``exp``.
+    ``tier``, and ``exp``.
     """
     hmac_key = _derive_caller_hmac_key(admin_token)
     if hmac_key is None:
@@ -128,6 +178,7 @@ def sign_caller_token(
         "run_id": _clean(claims.get("run_id")),
         "turn_origin_automation_id": _clean(claims.get("turn_origin_automation_id")),
         "automation_execution_id": _clean(claims.get("automation_execution_id")),
+        "tier": normalize_caller_tier(claims.get("tier")),
         "exp": _coerce_exp(exp if exp is not None else claims.get("exp")),
     }
     payload_bytes = json.dumps(
@@ -186,6 +237,7 @@ def verify_caller_token(
             "run_id": _clean(claims.get("run_id")),
             "turn_origin_automation_id": _clean(claims.get("turn_origin_automation_id")),
             "automation_execution_id": _clean(claims.get("automation_execution_id")),
+            "tier": normalize_caller_tier(claims.get("tier")),
         }
     except Exception:
         return None
@@ -201,6 +253,7 @@ def bound_caller(
     run_id: Any = None,
     turn_origin_automation_id: Any = None,
     automation_execution_id: Any = None,
+    tier: Any = None,
     exp: int | float | None = None,
 ) -> Iterator[None]:
     """Bind the caller's identity for the awaited body, best effort.
@@ -224,6 +277,7 @@ def bound_caller(
     if not values:
         yield
         return
+    values["tier"] = normalize_caller_tier(tier)
     values["exp"] = _coerce_exp(exp)
     token = _current.set(values)
     try:

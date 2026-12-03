@@ -1211,6 +1211,7 @@ class SalesNotesConnector:
     server_name = "dalton_sales_notes"
     required_capabilities = (CapabilityId.SALES_NOTES,)
     require_all_capabilities = True
+    external_readable = True
 
     def __init__(self, store: MarketDigestPartitionStore) -> None:
         self.store = store
@@ -1263,6 +1264,7 @@ class TmtbConnector:
     server_name = "dalton_tmtb"
     required_capabilities = (CapabilityId.TMTB,)
     require_all_capabilities = True
+    external_readable = True
 
     def __init__(self, store: MarketDigestPartitionStore) -> None:
         self.store = store
@@ -1315,6 +1317,7 @@ class FundaAiConnector:
     server_name = "dalton_funda_ai"
     required_capabilities = (CapabilityId.FUNDA_AI,)
     require_all_capabilities = True
+    external_readable = True
 
     def __init__(self, data_root: Path | str) -> None:
         self.data_root = Path(data_root).expanduser().resolve()

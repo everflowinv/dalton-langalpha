@@ -28,7 +28,12 @@ from src.dalton.capabilities import (
     INTERNAL_RESEARCH_CAPABILITIES,
     CapabilityId,
 )
-from src.dalton.research_host.connector_registry import ConnectorRegistry, FederatedSourceSpec
+from src.dalton.research_host.auth import CURRENT_CALLER_IDENTITY
+from src.dalton.research_host.connector_registry import (
+    ConnectorRegistry,
+    FederatedSourceSpec,
+    is_connector_external_readable,
+)
 from src.dalton.research_host.wiki_store import OpenWikiStore
 
 logger = logging.getLogger("dalton-research-host.federated")
@@ -95,6 +100,7 @@ class FederatedResearchConnector:
     server_name = "dalton_research_all"
     required_capabilities = ALL_INTERNAL_RESEARCH_CAPABILITIES
     require_all_capabilities = False  # Any single enabled internal source mounts the endpoint
+    external_readable = True  # Filters per-source external_readable internally
 
     def __init__(
         self,
@@ -311,6 +317,22 @@ class FederatedResearchConnector:
                 enabled.append(src_id)
         return enabled
 
+    def _is_internal_caller(self) -> bool:
+        caller = CURRENT_CALLER_IDENTITY.get()
+        return bool(caller is not None and caller.is_internal_or_admin)
+
+    def _is_source_external_readable(self, source_id: str) -> bool:
+        norm_id = str(source_id or "").strip().lower()
+        if not norm_id:
+            return False
+        spec = self.registry.federated_sources.get(norm_id)
+        if spec is not None:
+            return spec.external_readable is True
+        conn = self.registry.connectors.get(norm_id)
+        if conn is not None:
+            return is_connector_external_readable(conn)
+        return False
+
     def _resolve_prefix_source(self, prefix: str) -> str | None:
         if prefix in self.registry.prefix_to_source:
             return self.registry.prefix_to_source[prefix]
@@ -328,6 +350,7 @@ class FederatedResearchConnector:
         *,
         active_caps: frozenset[CapabilityId],
         allowed_sources: set[str] | None = None,
+        is_internal: bool = False,
     ) -> dict[str, Any]:
         doc_str = str(document or "").strip()
         if not doc_str or ":" not in doc_str:
@@ -346,6 +369,7 @@ class FederatedResearchConnector:
                 allowed_sources=allowed_sources,
                 profile=self._profile,
                 environ=self._environ,
+                source_external_readable_fn=(None if is_internal else self._is_source_external_readable),
             )
             return res
 
@@ -398,6 +422,16 @@ class FederatedResearchConnector:
                 "http_status": 403,
                 "error": f"Reader for prefix '{prefix}:' is disabled.",
             }
+        if not is_internal and (target_source is None or not self._is_source_external_readable(target_source)):
+            return {
+                "ok": False,
+                "status": "source_not_available",
+                "error": "source_not_available",
+                "error_code": "source_not_available",
+                "http_status": 403,
+                "source": target_source or prefix,
+                "message": "这个数据源仅对内部成员开放。",
+            }
         # Strip federated-only `sources` before passing read params to target reader
         read_params = {k: v for k, v in params.items() if k != "sources"}
         return await reader_fn(doc_str, read_params)
@@ -414,7 +448,9 @@ class FederatedResearchConnector:
         active_caps: frozenset[CapabilityId],
         caller_key: str,
         operation: str = "search",
+        skipped_sources: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        skipped_clean = list(dict.fromkeys(str(s).strip().lower() for s in skipped_sources if str(s).strip()))
         # Strip federated-only parameters and keep only each source's supported filter keys
         base_leg_params = {k: v for k, v in params.items() if k != "sources"}
         tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
@@ -435,14 +471,27 @@ class FederatedResearchConnector:
             tasks[src] = asyncio.create_task(fn(query, start, end, limit, src_params, caller_key))
 
         if not tasks:
-            return {
+            empty_status = {
+                s: {
+                    "ok": True,
+                    "status": "skipped",
+                    "reason": "source_not_available",
+                    "message": "这个数据源仅对内部成员开放。",
+                    "count": 0,
+                }
+                for s in skipped_clean
+            }
+            empty_out: dict[str, Any] = {
                 "ok": True,
                 "status": "empty",
                 "results": [],
                 "result_count": 0,
-                "source_status": {},
+                "source_status": empty_status,
                 "retrieved_at": _now_iso(),
             }
+            if skipped_clean:
+                empty_out["skipped_sources"] = skipped_clean
+            return empty_out
 
         pending: set[asyncio.Task[Any]] = set(tasks.values())
         grace_deadline: float | None = None
@@ -539,6 +588,15 @@ class FederatedResearchConnector:
             if batch.get("warnings"):
                 st_entry["warnings"] = list(batch["warnings"])
             source_status_map[src] = st_entry
+        for skipped in skipped_clean:
+            if skipped not in source_status_map:
+                source_status_map[skipped] = {
+                    "ok": True,
+                    "status": "skipped",
+                    "reason": "source_not_available",
+                    "message": "这个数据源仅对内部成员开放。",
+                    "count": 0,
+                }
 
         any_ok = any(bool(b.get("ok")) for b in outcomes.values())
         any_partial_or_fail = any(
@@ -570,6 +628,8 @@ class FederatedResearchConnector:
             "ranking": "RRF of per-source document ranks; raw scores are not mixed",
             "retrieved_at": _now_iso(),
         }
+        if skipped_clean:
+            out["skipped_sources"] = skipped_clean
         extra_blocks: list[dict[str, Any]] = []
         for src in top_level_sources:
             blk = outcomes[src]
@@ -620,6 +680,7 @@ class FederatedResearchConnector:
         start = str(arguments["start"]) if arguments.get("start") is not None else None
         end = str(arguments["end"]) if arguments.get("end") is not None else None
 
+        is_internal = self._is_internal_caller()
         alias_groups = dict(self.registry.federated_aliases)
 
         if tool_name in alias_groups:
@@ -645,20 +706,27 @@ class FederatedResearchConnector:
                     params,
                     active_caps=active_caps,
                     allowed_sources=set(allowed_members),
+                    is_internal=is_internal,
                 )
             query = str(arguments.get("query") or arguments.get("ticker") or "").strip()
             if op == "search" and not query:
                 return {"ok": False, "status": "bad_request", "error": f"{tool_name} search requires query"}
+            alias_targets = allowed_members
+            alias_skipped: list[str] = []
+            if not is_internal:
+                alias_targets = [s for s in allowed_members if self._is_source_external_readable(s)]
+                alias_skipped = [s for s in allowed_members if not self._is_source_external_readable(s)]
             return await self._run_fanout_search(
                 query=query,
                 start=start,
                 end=end,
                 limit=limit,
                 params={"layer": "all", "media": "text", **params},
-                target_sources=allowed_members,
+                target_sources=alias_targets,
                 active_caps=active_caps,
                 caller_key=caller_key,
                 operation=op if op in ("search", "list") else "search",
+                skipped_sources=alias_skipped,
             )
 
         if tool_name in ("read", "get_document", "read_document"):
@@ -682,6 +750,7 @@ class FederatedResearchConnector:
                 params,
                 active_caps=active_caps,
                 allowed_sources=allowed_override,
+                is_internal=is_internal,
             )
 
         if tool_name in ("search", "list"):
@@ -729,6 +798,16 @@ class FederatedResearchConnector:
             else:
                 target_sources = self._default_fanout_sources(active_caps)
 
+            skipped_sources: list[str] = []
+            if not is_internal:
+                allowed_targets: list[str] = []
+                for src in target_sources:
+                    if self._is_source_external_readable(src):
+                        allowed_targets.append(src)
+                    else:
+                        skipped_sources.append(src)
+                target_sources = allowed_targets
+
             return await self._run_fanout_search(
                 query=query,
                 start=start,
@@ -739,6 +818,7 @@ class FederatedResearchConnector:
                 active_caps=active_caps,
                 caller_key=caller_key,
                 operation=tool_name,
+                skipped_sources=skipped_sources,
             )
 
         return {"ok": False, "status": "error", "error": f"Unknown federated tool: {tool_name}"}

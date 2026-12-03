@@ -405,6 +405,7 @@ class OfficeConnector:
     server_name = "dalton_office"
     required_capabilities = (CapabilityId.FUND_AUTOMATIONS,)
     require_all_capabilities = True
+    external_readable = False
 
     def __init__(
         self,

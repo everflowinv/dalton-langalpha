@@ -1695,6 +1695,7 @@ async def test_prereq6_r4_full_4state_matrix_discord_only_and_local_b3b_executio
         server_name = "dalton_alphaengine"
         required_capabilities = (CapabilityId.ALPHAENGINE,)
         require_all_capabilities = False
+        external_readable = True
 
         def list_tools(self) -> list[dict[str, Any]]:
             return [{"name": "auth_status", "description": "stub", "inputSchema": {"type": "object"}}]

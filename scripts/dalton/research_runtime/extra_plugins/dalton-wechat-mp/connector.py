@@ -243,6 +243,7 @@ class WechatMpConnector:
     server_name = SERVER_NAME
     required_capabilities: tuple[Any, ...] = ()
     require_all_capabilities = False
+    external_readable = True
 
     def __init__(
         self,
@@ -823,6 +824,7 @@ def register(registry: Any, config: Any) -> None:
         top_level_block=False,
         fuse_local=True,
         provenance_identity="news",
+        external_readable=True,
     )
     registry.register_prefix_reader(
         DOC_PREFIX_BARE,

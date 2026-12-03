@@ -222,7 +222,8 @@ def create_execute_code_tool(
         # tool call's config) so the job's env — composed under the launch
         # below — can carry it to the sandbox and its MCP calls. Best effort:
         # a deployment without the Dalton package runs unbound.
-        with _bound_caller_identity(call.config, thread_id):
+        caller_tier = await _resolve_caller_tier(call.config)
+        with _bound_caller_identity(call.config, thread_id, tier=caller_tier):
             try:
                 return await command_handoff.run_command(
                     backend, call, launch, _result, hand_off=hand_off, slot=_slot, wake=wake
@@ -272,7 +273,27 @@ def create_execute_code_tool(
     return tool
 
 
-def _bound_caller_identity(config: Any, fallback_thread_id: str) -> Any:
+async def _resolve_caller_tier(config: Any) -> str | None:
+    """Resolve the caller's tier asynchronously for sandbox caller tokens.
+
+    DALTON-HOOK(sandbox-caller-identity): delegates to
+    ``src.dalton.sandbox_caller_identity.resolve_caller_tier_from_config``;
+    fails closed to ``external`` (or ``None`` when Dalton is absent).
+    """
+    try:
+        from src.dalton.sandbox_caller_identity import resolve_caller_tier_from_config
+
+        return await resolve_caller_tier_from_config(config)
+    except Exception:
+        return None
+
+
+def _bound_caller_identity(
+    config: Any,
+    fallback_thread_id: str,
+    *,
+    tier: Any = None,
+) -> Any:
     """A context manager binding the call's caller identity, or a no-op.
 
     DALTON-HOOK(sandbox-caller-identity): feeds
@@ -288,10 +309,11 @@ def _bound_caller_identity(config: Any, fallback_thread_id: str) -> Any:
 
         cfg = dict((config or {}).get("configurable") or {})
         run_origin = "automation" if cfg.get("turn_origin_automation_id") else None
-        # DALTON-HOOK(sandbox-caller-identity): include run_id, automation id, and execution id in signed caller token
+        # DALTON-HOOK(sandbox-caller-identity): include run_id, automation id, execution id, and tier in signed caller token
         run_id = cfg.get("run_id") or cfg.get("response_id")
         turn_origin_automation_id = cfg.get("turn_origin_automation_id")
         automation_execution_id = cfg.get("automation_execution_id")
+        effective_tier = tier if tier is not None else cfg.get("caller_tier")
         raw_deadline = cfg.get("turn_deadline")
         raw_limit = cfg.get("turn_time_limit")
         exp: int | None = None
@@ -316,6 +338,7 @@ def _bound_caller_identity(config: Any, fallback_thread_id: str) -> Any:
             run_id=run_id,
             turn_origin_automation_id=turn_origin_automation_id,
             automation_execution_id=automation_execution_id,
+            tier=effective_tier,  # DALTON-HOOK(sandbox-caller-identity)
             exp=exp,
         )
     except Exception:

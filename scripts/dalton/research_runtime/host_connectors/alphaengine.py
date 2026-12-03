@@ -303,6 +303,7 @@ class AlphaEngineConnector:
     server_name = "dalton_alphaengine"
     required_capabilities = (CapabilityId.ALPHAENGINE,)
     require_all_capabilities = True
+    external_readable = True
 
     def __init__(
         self,

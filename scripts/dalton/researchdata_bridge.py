@@ -23484,6 +23484,7 @@ def _sign_ai_finance_caller_token(
         "workspace": str(identity.get("workspace") or "").strip(),
         "thread": str(identity.get("thread") or "").strip(),
         "run_origin": "automation",
+        "tier": str(identity.get("tier") or "external").strip() or "external",
     }
     if identity.get("automation_execution_id"):
         claims["automation_execution_id"] = str(identity["automation_execution_id"]).strip()

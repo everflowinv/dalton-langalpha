@@ -797,6 +797,7 @@ class OpenWikiStore:
         allowed_sources: set[str] | None = None,
         profile: Any = None,
         environ: Any = None,
+        source_external_readable_fn: Any = None,
     ) -> tuple[int, dict[str, Any]]:
         """Read `image:<id>` after verifying the owning source's capability is enabled."""
         m = _IMAGE_DOC_ID_RE.fullmatch(str(document or "").strip())
@@ -854,6 +855,16 @@ class OpenWikiStore:
                         "error_code": "capability_disabled",
                         "error": f"Plugin for source '{owner_source}' is disabled or unavailable for image {document}.",
                     }
+        if callable(source_external_readable_fn) and not source_external_readable_fn(owner_source_norm):
+            return 403, {
+                "ok": False,
+                "status": "source_not_available",
+                "error": "source_not_available",
+                "error_code": "source_not_available",
+                "http_status": 403,
+                "source": owner_source_norm,
+                "message": "这个数据源仅对内部成员开放。",
+            }
 
         assets_root = (self.images_dir / "assets").resolve()
         orig_path = (self.data_root / str(row["path"])).resolve()
@@ -1830,6 +1841,7 @@ class CompanyWikiConnector:
     server_name = "dalton_company_wiki"
     required_capabilities = (CapabilityId.COMPANY_WIKI,)
     require_all_capabilities = True
+    external_readable = False
 
     def __init__(self, store: OpenWikiStore) -> None:
         self.store = store
