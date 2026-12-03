@@ -2064,7 +2064,7 @@ def _apply_edit_plan_core(
     rollover_actual_cells: dict[str, set[str]] = defaultdict(set)
     recast_actual_cells: dict[str, set[str]] = defaultdict(set)
     consensus_snap_cells: dict[str, set[str]] = defaultdict(set)
-    numeric_edit_candidates: list[tuple[str, str]] = []
+    edited_cell_flags: dict[tuple[str, str], bool] = {}
     collected_source_notes: dict[str, str] = {}
     sheet_disclosure_notes: dict[str, list[str]] = defaultdict(list)
 
@@ -2110,21 +2110,7 @@ def _apply_edit_plan_core(
             new_val = edit.get("value")
             cell.value = new_val
             touched_cells[sh].add(coord)
-
-            is_formula = isinstance(new_val, str) and new_val.startswith("=")
-            if is_formula:
-                touched_formulas[sh].add(coord)
-            elif edit.get("is_consensus_snapshot"):
-                consensus_snap_cells[sh].add(coord)
-            elif isinstance(new_val, (int, float)) and not isinstance(new_val, bool):
-                numeric_edit_candidates.append((sh, coord))
-            elif isinstance(new_val, str):
-                val_s = new_val.strip()
-                if val_s.startswith(("<", "＜")) and len(val_s) > 1:
-                    collected_source_notes[f"{sh}!{coord}"] = val_s
-                    if _DISCLOSURE_SOURCE_NOTE_RE.search(val_s):
-                        if val_s not in sheet_disclosure_notes[sh]:
-                            sheet_disclosure_notes[sh].append(val_s)
+            edited_cell_flags[(sh, coord)] = bool(edit.get("is_consensus_snapshot"))
 
             if edit.get("note") is not None:
                 note_col = edit.get("note_col")
@@ -2162,7 +2148,8 @@ def _apply_edit_plan_core(
                     model_style.apply_cell_style(ncell, "source_note")
                     touched_cells[sh].add(f"{get_column_letter(nc_i)}{row_i}")
 
-        # Classify rollover_actual_cells and recast_actual_cells using POST-EDIT headers & cell values
+        # Classify touched formulas, consensus snapshots, source notes, rollover_actual_cells,
+        # and recast_actual_cells using POST-EDIT final cell values & headers.
         prior_recast_mapped: dict[str, set[str]] = defaultdict(set)
         if prior_coord_map is not None:
             for p_sh, p_coords in (prior_coord_map.get("recast_actual_cells") or {}).items():
@@ -2171,16 +2158,24 @@ def _apply_edit_plan_core(
                     if mc:
                         prior_recast_mapped[p_sh].add(mc.upper())
 
-        seen_num_candidates: set[tuple[str, str]] = set()
-        for sh, coord in numeric_edit_candidates:
-            if (sh, coord) in seen_num_candidates:
-                continue
-            seen_num_candidates.add((sh, coord))
-            if coord in touched_formulas[sh] or coord in consensus_snap_cells[sh]:
-                continue
+        for (sh, coord), is_cons_snap in edited_cell_flags.items():
             ws = wb[sh]
             cell = ws[coord]
             final_val = cell.value
+            if isinstance(final_val, str) and final_val.startswith("="):
+                touched_formulas[sh].add(coord)
+                continue
+            if is_cons_snap:
+                consensus_snap_cells[sh].add(coord)
+                continue
+            if isinstance(final_val, str):
+                val_s = final_val.strip()
+                if val_s.startswith(("<", "＜")) and len(val_s) > 1:
+                    collected_source_notes[f"{sh}!{coord}"] = val_s
+                    if _DISCLOSURE_SOURCE_NOTE_RE.search(val_s):
+                        if val_s not in sheet_disclosure_notes[sh]:
+                            sheet_disclosure_notes[sh].append(val_s)
+                continue
             if not (isinstance(final_val, (int, float)) and not isinstance(final_val, bool)):
                 continue
             col_s, row_i = coordinate_from_string(coord)

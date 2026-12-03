@@ -161,6 +161,7 @@ _SUBTOTAL_KEYWORDS_RE = re.compile(
 )
 _RATIO_FMT_RE = re.compile(r"(?:%|\"?\s*x\"?|\\x|\bbps?\b|\"?\s*pp\"?)", re.IGNORECASE)
 _RATIO_LABEL_RE = re.compile(r"(?:%|\bmargin\b|\bgrowth\b|\byoy\b|\bqoq\b|\brate\b|\bratio\b|占比|率|增速|倍数)", re.IGNORECASE)
+_RATIO_WORD_LABEL_RE = re.compile(r"\b(?:margins?|growth|yoy|rates?)\b", re.IGNORECASE)
 _UNIT_METRIC_LABEL_RE = re.compile(
     r"(?:\bper\s+(?:active\s+)?(?:user|buyer|order|unit|customer|subscriber|member|merchant|store|trip|ride|delivery|package|parcel|mau|dau|account|household|employee)\b"
     r"|\barpu\b|\barppu\b|\baov\b|\basp\b|\bcpu\b|\bcac\b|\bltv\b"
@@ -173,10 +174,46 @@ _EPS_LABEL_RE = re.compile(
 )
 _BEGINNING_LABEL_RE = re.compile(r"(?:\bbeginning\b|期初)", re.IGNORECASE)
 _ENDING_LABEL_RE = re.compile(
-    r"(?:\bending\b|期末|截止|\bshares\b|\bbasic\b|\bdiluted\b|股本|股数|基本股|稀释股|摊薄股)",
+    r"(?:\bending\b|\bend\s+of\s+(?:the\s+)?(?:period|year|quarter)\b|期末|截止|\bshares\b|\bbasic\b|\bdiluted\b|股本|股数|基本股|稀释股|摊薄股)",
     re.IGNORECASE,
 )
-_EXPLICIT_ENDING_RE = re.compile(r"(?:\bending\b|期末|截止)", re.IGNORECASE)
+_EXPLICIT_BALANCE_LABEL_RE = re.compile(
+    r"^(?:[-–—+]|\(\s*-\s*\)\s*)?"
+    r"(?:cash\s+position|net\s+(?:cash|debt)|cash\s+and\s+cash\s+equivalents"
+    r"|short[\s-]*term\s+investments|total\s+(?:cash|debt|borrowings)"
+    r"|(?:(?:current|non[\s-]*current)\s+)?(?:bank\s+)?borrowings"
+    r"|working\s+capital|net\s+working\s+capital|nwc"
+    r"|现金头寸|净现金|净负债|现金及现金等价物|短期投资|总现金|总债务|有息负债|营运资本)"
+    r"(?:\s*[\(（][^\)）]*[\)）])?$",
+    re.IGNORECASE,
+)
+_FLOW_ACTIVITY_LABEL_RE = re.compile(
+    r"(?:\b(?:provided\s+by|used\s+in|increase|decrease|proceeds|purchases?|repayments?|issuance"
+    r"|changes?\s+in|net\s+change|cash\s+flows?|inflows?|outflows?"
+    r"|(?:from|generated\s+by)\s+(?:operating|investing|financing)\s+activities)\b"
+    r"|购买|出售|偿还|增加|减少|增减|变动|经营净现金流|现金流(?:量|入|出)?)",
+    re.IGNORECASE,
+)
+_STANDALONE_RECONCILIATION_RE = re.compile(
+    r"^(?:[-–—+]|\(\s*-\s*\)\s*)?"
+    r"(?:(?:(?:segment|basis|restatement)\s+)?reconcil(?:e|iation|ing)"
+    r"(?:\s+(?:item|items|diff(?:erence)?|adj(?:ustment)?s?))?"
+    r"|(?:新旧口径|分部|重述|口径)?(?:对账|调节)(?:行|项|差额|差异|调整)?)"
+    r"(?:\s*[\(（][^\)）]*[\)）])?$",
+    re.IGNORECASE,
+)
+_BASIS_RECONCILIATION_RE = re.compile(
+    r"^(?:[-–—+]|\(\s*-\s*\)\s*)?"
+    r"(?:(?:新旧口径|重述|口径)(?:差异|对账|调节)(?:行|项|差额|调整)?"
+    r"|(?:old|new|segment|restatement)\s+(?:vs\.?\s+(?:new|old)\s+)?(?:basis\s+)?reconcil(?:e|iation|ing)"
+    r"(?:\s+(?:item|items|diff(?:erence)?|adj(?:ustment)?s?))?)"
+    r"(?:\s*[\(（][^\)）]*[\)）])?$",
+    re.IGNORECASE,
+)
+_EXPLICIT_ENDING_RE = re.compile(
+    r"(?:\bending\b|\bend\s+of\s+(?:the\s+)?(?:period|year|quarter)\b|期末|截止)",
+    re.IGNORECASE,
+)
 _SHARE_COUNT_LABEL_RE = re.compile(r"(?:\bshares\b|\bbasic\b|\bdiluted\b|股本|股数|基本股|稀释股|摊薄股)", re.IGNORECASE)
 _AVG_LABEL_RE = re.compile(
     r"(?:\baverage\b|\bavg\b|\bdaily\s+(?:volume|active|orders?|users?)\b|日均|月均|均值|\bmau\b|\bdau\b)",
@@ -1098,7 +1135,7 @@ def is_ratio_formula(expr: str | None) -> bool:
     """Return True when a formula computes a division/ratio across >=2 cell references."""
     if not expr:
         return False
-    up = str(expr).upper()
+    up = _EXCEL_STR_RE.sub("", str(expr)).upper()
     if "/" not in up:
         return False
     refs = re.findall(r"\$?([A-Z]{1,3})\$?(\d+)", up)
@@ -1201,7 +1238,7 @@ def _infer_formula_annual_hint(
     """Priority-2 annual formula shape hint (flow / ending_balance / average / ratio)."""
     if not expr or not expr.startswith("="):
         return None
-    up = expr.upper().replace("$", "").replace(" ", "")
+    up = _EXCEL_STR_RE.sub("", expr).upper().replace("$", "").replace(" ", "")
     if len(q_cols) == 4:
         q1, q2, q3, q4 = [q.upper() for q in q_cols]
         if f"SUM({q1}{row}:{q4}{row})" in up or all(f"{q}{row}" in up for q in (q1, q2, q3, q4)) and "+" in up:
@@ -1227,14 +1264,46 @@ def _row_label_text(ws: Any, row: int) -> str:
     return " | ".join(parts)
 
 
+def _is_reconciliation_row_label(label: str) -> bool:
+    """Return True only for standalone reconciliation rows or explicit old/new basis reconciliation rows."""
+    if not label:
+        return False
+    return any(
+        _STANDALONE_RECONCILIATION_RE.match(part.strip())
+        or _BASIS_RECONCILIATION_RE.match(part.strip())
+        for part in label.split("|")
+        if part.strip()
+    )
+
+
+def _is_explicit_balance_label(label: str) -> bool:
+    """Return True for standalone balance-sheet stock labels (excluding cash-flow activity lines)."""
+    if not label or _FLOW_ACTIVITY_LABEL_RE.search(label):
+        return False
+    return any(_EXPLICIT_BALANCE_LABEL_RE.match(part.strip()) for part in label.split("|") if part.strip())
+
+
 def _classify_section(label: str) -> str | None:
     low = label.lower()
     if any(k in low for k in ("income statement", "p&l", "利润表", "损益表")):
         return "income_statement"
-    if any(k in low for k in ("balance sheet", "资产负债表")):
-        return "balance_sheet"
-    if any(k in low for k in ("cash flow", "现金流量表")):
+    if any(k in low for k in ("cash flow", "现金流量表", "现金流量", "现金流")):
         return "cash_flow"
+    if any(
+        k in low
+        for k in (
+            "balance sheet",
+            "资产负债表",
+            "cash position",
+            "net cash",
+            "liquidity",
+            "working capital",
+            "debt schedule",
+            "现金头寸",
+            "净现金",
+        )
+    ):
+        return "balance_sheet"
     if any(k in low for k in ("segment", "分部", "non-gaap")):
         return "segment_reporting"
     if any(k in low for k in ("driver", "kpi", "operating", "业务", "指标", "运营")):
@@ -1590,24 +1659,38 @@ def build_fingerprint(
                 if r > (header_row or 1) and lbl and has_period_data:
                     sem_type: str | None = None
                     section_default_flow = False
+                    section_default_ending = False
                     if _EPS_LABEL_RE.search(lbl):
                         sem_type = "eps"
                     elif row_num_fmt and _RATIO_FMT_RE.search(row_num_fmt):
                         sem_type = "ratio"
-                    elif "%" in lbl or "margin" in low_lbl or "growth" in low_lbl or "yoy" in low_lbl or "rate" in low_lbl:
+                    elif "%" in lbl or _RATIO_WORD_LABEL_RE.search(lbl):
+                        # Whole words: "generated" or "corporate" must not read as a rate.
                         sem_type = "ratio"
                     elif _UNIT_METRIC_LABEL_RE.search(lbl):
                         sem_type = "ratio"
                     elif _BEGINNING_LABEL_RE.search(lbl):
                         sem_type = "not_applicable"
-                    elif current_section == "balance_sheet" or _ENDING_LABEL_RE.search(lbl):
+                    elif _is_reconciliation_row_label(lbl):
+                        sem_type = "reconciliation"
+                    elif (
+                        _EXPLICIT_ENDING_RE.search(lbl)
+                        or (_ENDING_LABEL_RE.search(lbl) and not _FLOW_ACTIVITY_LABEL_RE.search(lbl))
+                        or _is_explicit_balance_label(lbl)
+                    ):
                         sem_type = "ending_balance"
                     elif _DEDUP_KPI_RE.search(lbl):
                         sem_type = "dedup_kpi"
                     elif _AVG_LABEL_RE.search(lbl):
                         sem_type = "average"
+                    elif (
+                        current_section == "cash_flow" or _SHARE_COUNT_LABEL_RE.search(lbl)
+                    ) and _FLOW_ACTIVITY_LABEL_RE.search(lbl):
+                        sem_type = "flow"
                     elif current_section in ("income_statement", "cash_flow", "segment_reporting"):
                         section_default_flow = True
+                    elif current_section == "balance_sheet":
+                        section_default_ending = True
 
                     # Priority 2: check existing annual column formulas (both 4Q-backed and standalone annual cols)
                     formula_hints: set[str] = set()
@@ -1620,6 +1703,15 @@ def build_fingerprint(
                         ann_ci = column_index_from_string(ann_col_l)
                         ann_expr = _extract_formula_text(ws.cell(r, ann_ci).value)
                         hint = _infer_formula_annual_hint(ann_expr, q_cols, r, ann_col_l)
+                        if hint is None and ann_expr and ann_expr.startswith("="):
+                            up_link = ann_expr.upper().replace("$", "").replace(" ", "")
+                            m_link = re.fullmatch(rf"={re.escape(ann_col_l.upper())}(\d+)", up_link)
+                            if m_link:
+                                ref_r = int(m_link.group(1))
+                                if ref_r != r:
+                                    ref_rt = (line_item_map.get(str(ref_r)) or {}).get("row_type")
+                                    if ref_rt in ("flow", "ending_balance", "average", "ratio"):
+                                        hint = str(ref_rt)
                         if hint:
                             formula_hints.add(hint)
                     formula_hint_type = sorted(formula_hints)[0] if len(formula_hints) == 1 else (
@@ -1641,15 +1733,17 @@ def build_fingerprint(
                         final_row_type = "average"
                     elif sem_type is not None:
                         final_row_type = sem_type
-                    elif formula_hint_type == "ratio":
-                        # Explicit annual division formula (e.g. ASP, AOV, Fulfilled cost per order,
-                        # ROIC, EV/EBITDA) takes precedence over section-default flow.
-                        final_row_type = "ratio"
+                    elif formula_hint_type in ("flow", "ending_balance", "average", "ratio"):
+                        # Explicit annual formula shape (ending_balance =Q4, flow =SUM(Q1:Q4),
+                        # average =AVERAGE(Q1:Q4), ratio division, or direct same-col mirror)
+                        # takes precedence over section-default flow/ending inference.
+                        final_row_type = formula_hint_type
                     elif section_default_flow:
                         sem_type = "flow"
                         final_row_type = "flow"
-                    elif formula_hint_type in ("flow", "ending_balance", "average", "ratio"):
-                        final_row_type = formula_hint_type
+                    elif section_default_ending:
+                        sem_type = "ending_balance"
+                        final_row_type = "ending_balance"
                     else:
                         final_row_type = "not_applicable"
 
