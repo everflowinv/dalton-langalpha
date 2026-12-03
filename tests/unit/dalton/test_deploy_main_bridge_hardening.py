@@ -771,7 +771,12 @@ if [[ "$*" == *":8951/admin/drain"* ]]; then
     exit 0
   fi
 fi
-if [[ "$*" == *":8951/healthz"* ]]; then
+if [[ "$*" == *":8951/admin/health"* ]]; then
+  hdr="$(cat)"
+  if [ "$hdr" != "Authorization: Bearer {expected_admin_token}" ]; then
+    echo "curl:research_host_admin_health:401" >> "{events_trace}"
+    exit 22
+  fi
   hc=$(cat "{host_ks_count}")
   if [ "$hc" -eq 0 ] && [ "$(cat "{drain_state_file}")" = "0" ] && ! grep -q "curl:research_host_undrain_post" "{events_trace}" 2>/dev/null; then
     echo "curl:research_host_pre_healthz" >> "{events_trace}"
@@ -790,6 +795,14 @@ if [[ "$*" == *":8951/healthz"* ]]; then
     cat "{rh_healthz_file}"
     exit 0
   fi
+  if [ "$(cat "{drain_state_file}")" = "1" ]; then
+    echo '{{"ok":false,"draining":true,"in_flight":2}}'
+  else
+    echo '{{"ok":true,"draining":false,"in_flight":0}}'
+  fi
+  exit 0
+fi
+if [[ "$*" == *":8951/healthz"* ]]; then
   if [ "$(cat "{drain_state_file}")" = "1" ]; then
     echo '{{"ok":false,"draining":true,"in_flight":2}}'
   else

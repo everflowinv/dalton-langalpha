@@ -2654,10 +2654,19 @@ async def test_r3_item1_bridge_mcp_http_403_and_federated_capability_pruning(
     assert stdio_mock.await_count == 0
 
     # 2. Explicit disabled source in route=all params.sources returns HTTP 403 and invokes nothing
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    bridge.cfg.admin_token = "r3-admin-tok"
+    int_tok_r3 = sign_caller_token({"user": "u-int", "tier": "internal"}, admin_token="r3-admin-tok")
+    assert int_tok_r3 is not None
     code_exp, body_exp = await _send_real_bridge_mcp_request(
         bridge_mod,
         bridge,
         token="r3-mcp-tok",
+        extra_headers={
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": int_tok_r3,
+        },
         rpc_body={
             "jsonrpc": "2.0",
             "id": 2,
@@ -2680,11 +2689,6 @@ async def test_r3_item1_bridge_mcp_http_403_and_federated_capability_pruning(
     assert gp_mock.await_count == 0
 
     # 3. route=all search prunes Guidepoint leg AND prunes local sources to enabled subset only
-    from src.dalton.sandbox_caller_identity import sign_caller_token
-
-    bridge.cfg.admin_token = "r3-admin-tok"
-    int_tok_r3 = sign_caller_token({"user": "u-int", "tier": "internal"}, admin_token="r3-admin-tok")
-    assert int_tok_r3 is not None
     code_all, body_all = await _send_real_bridge_mcp_request(
         bridge_mod,
         bridge,
@@ -3834,11 +3838,20 @@ async def test_r4_item3_sales_mail_explicit_sources_allowlist_and_403_via_real_m
     monkeypatch.setattr(bridge, "_run_stdio_rpc", stdio_mock)
 
     # 1. Explicit disabled source in sales-mail params.sources -> HTTP 403, 0 connector calls
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    bridge.cfg.admin_token = "r4-sm-admin-tok"
+    int_tok_sm = sign_caller_token({"user": "u-int", "tier": "internal"}, admin_token="r4-sm-admin-tok")
+    assert int_tok_sm is not None
     for req_id, req_sources in ((1, ["sales-notes"]), (2, ["sales-notes", "tmtb"])):
         code, body = await _send_real_bridge_mcp_request(
             bridge_mod,
             bridge,
             token="r4-sm-tok",
+            extra_headers={
+                "X-Dalton-Caller-Scope": "per-request",
+                "X-Dalton-Caller-Token": int_tok_sm,
+            },
             rpc_body={
                 "jsonrpc": "2.0",
                 "id": req_id,

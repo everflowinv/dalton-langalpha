@@ -521,7 +521,8 @@ async def test_tools_list_lists_migrated_routes_and_annotates_only_after_cutover
     monkeypatch.setattr(pre_bridge, "ensure_initialized", init_stub)
     monkeypatch.setattr(pre_bridge, "_run_stdio_rpc", stdio_stub)
 
-    pre_tools = await pre_bridge.get_filtered_tools()
+    _int_caller = {"user": "u-int", "tier": "internal", "_caller_verified": True}
+    pre_tools = await pre_bridge.get_filtered_tools(caller_identity=_int_caller)
     pre_research = next(t for t in pre_tools if t["name"] == "research")
     assert "这些数据源请用对应的独立连接器" in pre_research["description"]
     assert "本入口照常可用" not in pre_research["description"]
@@ -545,7 +546,7 @@ async def test_tools_list_lists_migrated_routes_and_annotates_only_after_cutover
     monkeypatch.setattr(post_bridge, "ensure_initialized", init_stub2)
     monkeypatch.setattr(post_bridge, "_run_stdio_rpc", stdio_stub2)
 
-    post_tools = await post_bridge.get_filtered_tools()
+    post_tools = await post_bridge.get_filtered_tools(caller_identity=_int_caller)
     post_research = next(t for t in post_tools if t["name"] == "research")
     enum_routes = set(post_research["inputSchema"]["properties"]["route"]["enum"])
     for expected_r in ("all", "guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai"):

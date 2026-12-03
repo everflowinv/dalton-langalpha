@@ -577,11 +577,14 @@ async def test_catalog_injects_discord_history_without_calling_discord(
 
     exec_mock.side_effect = _fake_exec
     monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_mock)
-    listed = await bridge.handle_tools_call(2, {"name": "catalog", "arguments": {}})
+    _int_caller = {"user": "u-int", "tier": "internal", "_caller_verified": True}
+    listed = await bridge.handle_tools_call(
+        2, {"name": "catalog", "arguments": {}}, caller_identity=_int_caller
+    )
     listed_body = json.loads(listed["result"]["content"][0]["text"])
     assert any(item.get("id") == "discord-history" for item in listed_body["routes"])
     single = await bridge.handle_tools_call(
-        3, {"name": "catalog", "arguments": {"route": "discord-history"}}
+        3, {"name": "catalog", "arguments": {"route": "discord-history"}}, caller_identity=_int_caller
     )
     single_body = json.loads(single["result"]["content"][0]["text"])
     assert single_body["route_count"] == 1

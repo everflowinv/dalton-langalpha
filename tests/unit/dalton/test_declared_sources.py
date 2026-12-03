@@ -3469,7 +3469,9 @@ class TestBridgeResearchParamsAndTranscriptGuards:
 
         # 3. catalog includes transcript and pagination rules (and no roic mention)
         resp_cat = await bridge.handle_tools_call(
-            "cat-1", {"name": "catalog", "arguments": {}}
+            "cat-1",
+            {"name": "catalog", "arguments": {}},
+            caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True},
         )
         cat_body = json.loads(resp_cat["result"]["content"][0]["text"])
         tr_route = next(r for r in cat_body["routes"] if r["id"] == "transcript")
@@ -4733,6 +4735,7 @@ class TestBridgeResearchParamsAndTranscriptGuards:
             resp = await bridge.handle_tools_call(
                 f"cat-{rid}",
                 {"name": "catalog", "arguments": {"route": rid}},
+                caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True},
             )
             assert not resp["result"].get("isError"), f"catalog(route={rid!r}) failed: {resp}"
             body = json.loads(resp["result"]["content"][0]["text"])

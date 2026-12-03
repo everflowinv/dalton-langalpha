@@ -1568,19 +1568,28 @@ async def test_group_e_legacy_bridge_forward_migrated_and_discord_only(
 
     # discord_only mode contract
     monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "discord_only")
-    tools = await bridge.get_filtered_tools()
+    _int_caller_do = {"user": "u-int", "tier": "internal", "_caller_verified": True}
+    tools = await bridge.get_filtered_tools(caller_identity=_int_caller_do)
     assert len(tools) == 1
     assert tools[0]["name"] == "research"
     assert tools[0]["inputSchema"]["properties"]["route"]["enum"] == ["discord-history"]
 
-    r_mig = await bridge.handle_tools_call(20, {"name": "research", "arguments": {"route": "alphaengine", "query": "NVDA"}})
+    r_mig = await bridge.handle_tools_call(
+        20,
+        {"name": "research", "arguments": {"route": "alphaengine", "query": "NVDA"}},
+        caller_identity=_int_caller_do,
+    )
     sc_mig = r_mig["result"]["structuredContent"]
     assert r_mig["result"]["isError"] is True
     assert sc_mig["status"] == "route_migrated"
     assert sc_mig["error_code"] == "bridge_mcp_discord_only"
     assert sc_mig["accepted_routes"] == ["discord-history"]
 
-    r_unk = await bridge.handle_tools_call(21, {"name": "unknown_tool", "arguments": {"route": "bogus_route"}})
+    r_unk = await bridge.handle_tools_call(
+        21,
+        {"name": "unknown_tool", "arguments": {"route": "bogus_route"}},
+        caller_identity=_int_caller_do,
+    )
     sc_unk = r_unk["result"]["structuredContent"]
     assert r_unk["result"]["isError"] is True
     assert sc_unk["status"] == "invalid_arguments"

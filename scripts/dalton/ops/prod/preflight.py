@@ -549,6 +549,66 @@ def _http_request(
     return code, parsed, err
 
 
+def _resolve_research_host_admin_token(
+    *,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
+    rh_vals: Mapping[str, str] | None = None,
+    repo_vals: Mapping[str, str] | None = None,
+    rh_env_path: Path | None = None,
+    repo_env_path: Path | None = None,
+) -> str:
+    if rh_vals:
+        tok = str(rh_vals.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+        if tok:
+            return tok
+    if repo_vals:
+        tok = str(repo_vals.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+        if tok:
+            return tok
+    eff_rh_env = rh_env_path
+    if eff_rh_env is None:
+        env_override = str(os.environ.get("DALTON_RESEARCH_HOST_ENV_FILE") or "").strip()
+        if env_override:
+            eff_rh_env = Path(env_override).expanduser().resolve()
+        elif home_dir is not None:
+            eff_rh_env = home_dir / ".config" / "dalton" / "research-host.env"
+        else:
+            eff_rh_env = Path.home().resolve() / ".config" / "dalton" / "research-host.env"
+    if eff_rh_env is not None and eff_rh_env.is_file():
+        vals = _parse_simple_env_file(eff_rh_env)
+        tok = str(vals.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+        if tok:
+            return tok
+    eff_repo_env = repo_env_path or (
+        (repo_root / ".env") if repo_root is not None else (_default_repo_root() / ".env")
+    )
+    if eff_repo_env is not None and eff_repo_env.is_file():
+        vals = _parse_simple_env_file(eff_repo_env)
+        tok = str(vals.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+        if tok:
+            return tok
+    return str(os.environ.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+
+
+def _fetch_research_host_admin_health(
+    rh_base: str,
+    *,
+    admin_token: str,
+    timeout_s: float = 5.0,
+) -> tuple[int | None, Any, str | None]:
+    base = rh_base.rstrip("/")
+    tok = str(admin_token or "").strip()
+    if not tok:
+        return None, None, "missing DALTON_RESEARCH_ADMIN_TOKEN for /admin/health"
+    return _http_request(
+        "GET",
+        f"{base}/admin/health",
+        headers={"Authorization": f"Bearer {tok}"},
+        timeout_s=timeout_s,
+    )
+
+
 def _run_cmd(
     argv: Sequence[str],
     *,
@@ -3048,22 +3108,30 @@ def _check_b4_alphaengine_owner_lock_8960(cfg: PreflightConfig) -> dict[str, str
             if ae_block.get("draining") is True:
                 errors.append("bridge alphaengine.draining=True (expected False)")
 
-    rh_url = f"{cfg.research_host_url.rstrip('/')}/healthz"
-    rh_code, rh_body, rh_err = _http_request("GET", rh_url, timeout_s=5.0)
+    rh_url = f"{cfg.research_host_url.rstrip('/')}/admin/health"
+    rh_admin_tok = _resolve_research_host_admin_token(
+        repo_root=cfg.repo_root,
+        home_dir=cfg.home_dir,
+        rh_env_path=cfg.research_host_env_file,
+        repo_env_path=cfg.repo_root / ".env",
+    )
+    rh_code, rh_body, rh_err = _fetch_research_host_admin_health(
+        cfg.research_host_url, admin_token=rh_admin_tok, timeout_s=5.0
+    )
     if rh_err or rh_code != 200 or not isinstance(rh_body, dict):
         errors.append(f"research-host {rh_url} unreachable or invalid (code={rh_code}, err={rh_err})")
     else:
         if rh_body.get("ok") is not True:
-            errors.append(f"research-host /healthz ok={rh_body.get('ok')!r} (expected True)")
+            errors.append(f"research-host /admin/health ok={rh_body.get('ok')!r} (expected True)")
         if rh_body.get("draining") is True:
-            errors.append("research-host /healthz draining=True (expected False)")
+            errors.append("research-host /admin/health draining=True (expected False)")
         probes = rh_body.get("probes") if isinstance(rh_body.get("probes"), dict) else {}
         gp_p = probes.get("guidepoint") if isinstance(probes.get("guidepoint"), dict) else None
         if not isinstance(gp_p, dict) or gp_p.get("owner_lock_held") is not True or gp_p.get("standby") is True:
             errors.append("research-host probes.guidepoint must report owner_lock_held=True and standby=False")
         ae_p = probes.get("alphaengine") if isinstance(probes.get("alphaengine"), dict) else None
         if not isinstance(ae_p, dict):
-            errors.append("research-host /healthz missing probes.alphaengine")
+            errors.append("research-host /admin/health missing probes.alphaengine")
         else:
             if ae_p.get("owner_lock_held") is not False:
                 errors.append(
@@ -6605,17 +6673,25 @@ def cmd_probe_services(args: argparse.Namespace) -> int:
             probes.append(("backend_health", _probe_backend_health))
     else:
         def _probe_rh_healthz() -> tuple[bool, str]:
-            code, body, err = _http_request("GET", f"{rh_base}/healthz", timeout_s=timeout_s)
+            rh_admin_tok_local = _resolve_research_host_admin_token(
+                rh_vals=rh_vals,
+                repo_vals=repo_vals,
+                rh_env_path=rh_env_path,
+                repo_env_path=repo_env_path,
+            )
+            code, body, err = _fetch_research_host_admin_health(
+                rh_base, admin_token=rh_admin_tok_local, timeout_s=timeout_s
+            )
             if err or code != 200 or not isinstance(body, dict):
-                return False, f"GET {rh_base}/healthz -> {code} ({err or 'bad response'})"
+                return False, f"GET {rh_base}/admin/health -> {code} ({err or 'bad response'})"
             if body.get("ok") is not True:
-                return False, f"research-host /healthz ok={body.get('ok')!r} (expected True)"
+                return False, f"research-host /admin/health ok={body.get('ok')!r} (expected True)"
             probes_block = body.get("probes")
             if not isinstance(probes_block, dict):
-                return False, "research-host /healthz missing probes object"
+                return False, "research-host /admin/health missing probes object"
             gp_block = probes_block.get("guidepoint")
             if not isinstance(gp_block, dict):
-                return False, "research-host /healthz missing probes.guidepoint object"
+                return False, "research-host /admin/health missing probes.guidepoint object"
             if gp_block.get("owner_lock_held") is not True:
                 return (
                     False,
@@ -6745,11 +6821,19 @@ def cmd_probe_services(args: argparse.Namespace) -> int:
         )
 
         def _probe_rh_b4_healthz() -> tuple[bool, str]:
-            code, body, err = _http_request("GET", f"{rh_base}/healthz", timeout_s=timeout_s)
+            eff_rh_admin_tok = rh_admin_tok or _resolve_research_host_admin_token(
+                rh_vals=rh_vals,
+                repo_vals=repo_vals,
+                rh_env_path=rh_env_path,
+                repo_env_path=repo_env_path,
+            )
+            code, body, err = _fetch_research_host_admin_health(
+                rh_base, admin_token=eff_rh_admin_tok, timeout_s=timeout_s
+            )
             if err or code != 200 or not isinstance(body, dict):
-                return False, f"GET {rh_base}/healthz -> {code} ({err or 'bad response'})"
+                return False, f"GET {rh_base}/admin/health -> {code} ({err or 'bad response'})"
             if body.get("ok") is not True or body.get("draining") is True:
-                return False, f"research-host /healthz ok={body.get('ok')!r} draining={body.get('draining')!r}"
+                return False, f"research-host /admin/health ok={body.get('ok')!r} draining={body.get('draining')!r}"
             pb = body.get("probes") if isinstance(body.get("probes"), dict) else {}
             gp = pb.get("guidepoint") if isinstance(pb.get("guidepoint"), dict) else {}
             ae = pb.get("alphaengine") if isinstance(pb.get("alphaengine"), dict) else {}
@@ -7126,10 +7210,31 @@ def cmd_wait_owner(args: argparse.Namespace) -> int:
     deadline = time.monotonic() + timeout_s
     last_reason = "no response received"
 
+    is_rh_target = target in ("research-host", "batch4-research-host")
+    rh_admin_tok = ""
+    if is_rh_target:
+        rh_admin_tok = _resolve_research_host_admin_token(
+            repo_root=Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else None,
+            home_dir=Path(args.home).expanduser().resolve() if getattr(args, "home", None) else None,
+            rh_env_path=Path(args.research_host_env).expanduser().resolve()
+            if getattr(args, "research_host_env", None)
+            else None,
+            repo_env_path=Path(args.repo_env).expanduser().resolve()
+            if getattr(args, "repo_env", None)
+            else None,
+        )
+
     while True:
-        code, body, err = _http_request("GET", f"{base_url}/healthz", timeout_s=req_timeout)
+        if is_rh_target:
+            code, body, err = _fetch_research_host_admin_health(
+                base_url, admin_token=rh_admin_tok, timeout_s=req_timeout
+            )
+            ep_label = f"{base_url}/admin/health"
+        else:
+            code, body, err = _http_request("GET", f"{base_url}/healthz", timeout_s=req_timeout)
+            ep_label = f"{base_url}/healthz"
         if err or code != 200:
-            last_reason = f"GET {base_url}/healthz -> {code} ({err or 'unexpected status'})"
+            last_reason = f"GET {ep_label} -> {code} ({err or 'unexpected status'})"
         else:
             ok, reason = _check_healthz_owner_lock(target, body)
             if ok:
@@ -7445,7 +7550,12 @@ def cmd_drain_refresher(args: argparse.Namespace) -> int:
     init_last_err = "no response received"
     while True:
         req_t = min(5.0, max(0.2, deadline - time.monotonic()))
-        code, raw_body, err = _http_request("GET", f"{base_url}/healthz", timeout_s=req_t)
+        if target == "research-host" and admin_tok:
+            code, raw_body, err = _fetch_research_host_admin_health(
+                base_url, admin_token=admin_tok, timeout_s=req_t
+            )
+        else:
+            code, raw_body, err = _http_request("GET", f"{base_url}/healthz", timeout_s=req_t)
         if not err and code == 200 and isinstance(raw_body, dict):
             body = raw_body
             break
@@ -9907,7 +10017,16 @@ def cmd_alphaengine_lock_holder(args: argparse.Namespace) -> int:
     op_id = str(getattr(args, "operation_id", "") or "").strip()
     require_valid_receipt = bool(getattr(args, "require_valid_receipt", False))
 
-    rh_code, rh_body, rh_err = _http_request("GET", f"{rh_base}/healthz", timeout_s=3.0)
+    rh_env_arg = getattr(args, "research_host_env", None)
+    rh_admin_tok = _resolve_research_host_admin_token(
+        repo_root=repo_root,
+        home_dir=home_dir,
+        rh_env_path=Path(rh_env_arg).expanduser().resolve() if rh_env_arg else None,
+        repo_env_path=repo_root / ".env",
+    )
+    rh_code, rh_body, rh_err = _fetch_research_host_admin_health(
+        rh_base, admin_token=rh_admin_tok, timeout_s=3.0
+    )
     br_code, br_body, br_err = _http_request("GET", f"{br_base}/healthz", timeout_s=3.0)
 
     rh_alive = rh_code == 200 and isinstance(rh_body, dict)
@@ -10457,6 +10576,10 @@ def _build_subcommand_parser() -> argparse.ArgumentParser:
         choices=("legacy", "research-host", "batch4-research-host", "legacy-bridge-alphaengine"),
     )
     p_wo.add_argument("--url", default=None)
+    p_wo.add_argument("--repo", default=None)
+    p_wo.add_argument("--home", default=None)
+    p_wo.add_argument("--repo-env", default=None)
+    p_wo.add_argument("--research-host-env", default=None)
     p_wo.add_argument("--timeout", type=float, default=30.0)
     p_wo.add_argument("--poll-interval", type=float, default=0.5)
 

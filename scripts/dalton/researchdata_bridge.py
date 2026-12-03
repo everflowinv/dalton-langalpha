@@ -10634,20 +10634,49 @@ class ResearchDataBridge(HostRunnerMixin):
         self._cached_version = ver
         return init_res
 
-    async def get_filtered_tools(self) -> list[dict[str, Any]]:
-        """Fetch `tools/list` from `researchdata_mcp.py` and strip handoff routes."""
+    async def get_filtered_tools(
+        self,
+        *,
+        caller_identity: Mapping[str, Any] | None = None,
+        raw_caller_token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch `tools/list` from `researchdata_mcp.py`, strip handoff routes, and filter by caller tier."""
+        eff_caller, _raw_tok = self._resolve_effective_caller_identity(
+            caller_identity, raw_caller_token
+        )
+        is_internal_caller = self._is_caller_internal_or_admin(eff_caller)
         mcp_mode = self._bridge_mcp_mode()
         if mcp_mode in ("conflict", "none"):
             return []
         if mcp_mode == "discord_only":
-            return [copy.deepcopy(_DISCORD_ONLY_STATIC_TOOL)]
+            base_tools = [copy.deepcopy(_DISCORD_ONLY_STATIC_TOOL)]
+            if is_internal_caller:
+                return base_tools
+            unreadable = await self._get_external_unreadable_source_ids()
+            from src.dalton.research_source_access import (
+                sanitize_legacy_bridge_tools_for_external,
+            )
+
+            return sanitize_legacy_bridge_tools_for_external(
+                base_tools, unreadable_sources=unreadable
+            )
         await self.ensure_initialized()
         rh_forward_active = self._is_research_host_forwarding_active()
         if (
             self._cached_tools is not None
             and getattr(self, "_cached_tools_rh_forward", None) in (None, rh_forward_active)
         ):
-            return self._cached_tools
+            full_tools = self._cached_tools
+            if is_internal_caller:
+                return full_tools
+            unreadable = await self._get_external_unreadable_source_ids()
+            from src.dalton.research_source_access import (
+                sanitize_legacy_bridge_tools_for_external,
+            )
+
+            return sanitize_legacy_bridge_tools_for_external(
+                full_tools, unreadable_sources=unreadable
+            )
 
         reqs = [{"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}]
         resps = await self._run_stdio_rpc(reqs, timeout_s=15.0)
@@ -10991,7 +11020,16 @@ class ResearchDataBridge(HostRunnerMixin):
 
         self._cached_tools = filtered
         self._cached_tools_rh_forward = rh_forward_active
-        return filtered
+        if is_internal_caller:
+            return filtered
+        unreadable = await self._get_external_unreadable_source_ids()
+        from src.dalton.research_source_access import (
+            sanitize_legacy_bridge_tools_for_external,
+        )
+
+        return sanitize_legacy_bridge_tools_for_external(
+            filtered, unreadable_sources=unreadable
+        )
 
     def _should_fanout_alphaengine(
         self, tool_name: str, arguments: dict[str, Any]
@@ -11444,6 +11482,38 @@ class ResearchDataBridge(HostRunnerMixin):
             self._external_access_cache = cache
         return cache
 
+    def _resolve_effective_caller_identity(
+        self,
+        caller_identity: Mapping[str, Any] | None,
+        raw_caller_token: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        eff_raw = raw_caller_token
+        if isinstance(caller_identity, Mapping) and "token" in caller_identity:
+            if eff_raw is None:
+                eff_raw = str(caller_identity.get("token") or "").strip()
+            verified_direct = self.verify_caller_token(
+                str(caller_identity.get("token") or "")
+            )
+            eff_id: dict[str, Any] | None = (
+                {**verified_direct, "_caller_verified": True}
+                if verified_direct is not None
+                else {
+                    "user": "",
+                    "workspace": "",
+                    "thread": "",
+                    "run_origin": "",
+                    "_caller_verified": False,
+                }
+            )
+            return eff_id, eff_raw
+        eff_id = dict(caller_identity) if isinstance(caller_identity, Mapping) else None
+        if eff_id is None and eff_raw:
+            verified_raw = self.verify_caller_token(eff_raw)
+            if isinstance(verified_raw, dict):
+                verified_raw["_caller_verified"] = True
+                eff_id = verified_raw
+        return eff_id, eff_raw
+
     @staticmethod
     def _is_caller_internal_or_admin(caller_identity: Mapping[str, Any] | None) -> bool:
         if not isinstance(caller_identity, Mapping):
@@ -11451,6 +11521,70 @@ class ResearchDataBridge(HostRunnerMixin):
         if caller_identity.get("_caller_verified") is not True:
             return False
         return _normalize_caller_tier(caller_identity.get("tier")) in ("admin", "internal")
+
+    async def _get_external_unreadable_source_ids(self) -> frozenset[str]:
+        """Return all legacy-bridge source IDs unreadable by external callers."""
+        cache = self._get_external_access_cache()
+        overrides = await cache.get_overrides_or_none()
+        from src.dalton.research_source_access import (
+            get_legacy_bridge_unreadable_source_ids,
+        )
+
+        return get_legacy_bridge_unreadable_source_ids(
+            overrides=overrides,
+            fail_closed_all=(overrides is None),
+        )
+
+    @staticmethod
+    def _sanitize_catalog_route_entry_for_external(
+        r_item: dict[str, Any],
+        unreadable_sources: frozenset[str],
+    ) -> dict[str, Any]:
+        """Strip unreadable member source names/prefixes from composite catalog entries."""
+        rid = str(r_item.get("id") or "").strip().lower()
+        if rid not in ("all", "sales-mail") or not unreadable_sources:
+            return r_item
+        from src.dalton.research_source_access import (
+            LEGACY_BRIDGE_COMPOSITE_ROUTE_SOURCES,
+            _text_mentions_unreadable_legacy_source,
+        )
+
+        unreadable_set = set(unreadable_sources)
+        members = LEGACY_BRIDGE_COMPOSITE_ROUTE_SOURCES.get(rid, ())
+        readable_members = [m for m in members if m not in unreadable_set]
+        entry = dict(r_item)
+        if "company-wiki" in unreadable_set and isinstance(entry.get("accepted_nested_params"), list):
+            wiki_only = {"company", "sector", "tag", "no_decay", "indexed_since"}
+            entry["accepted_nested_params"] = [
+                k for k in entry["accepted_nested_params"] if k not in wiki_only
+            ]
+        if isinstance(entry.get("rules"), list):
+            entry["rules"] = [
+                rule
+                for rule in entry["rules"]
+                if not _text_mentions_unreadable_legacy_source(str(rule), unreadable_set)
+            ]
+        if isinstance(entry.get("examples"), list):
+            entry["examples"] = [
+                ex
+                for ex in entry["examples"]
+                if not _text_mentions_unreadable_legacy_source(str(ex), unreadable_set)
+            ]
+        if isinstance(entry.get("param_formats"), dict):
+            cleaned_pf: dict[str, Any] = {}
+            for k, v in entry["param_formats"].items():
+                if k == "sources" or _text_mentions_unreadable_legacy_source(str(v), unreadable_set):
+                    if k == "sources":
+                        cleaned_pf[k] = f"可选来源子集: {readable_members}"
+                    continue
+                cleaned_pf[k] = v
+            entry["param_formats"] = cleaned_pf
+        for text_k in ("title", "description"):
+            if text_k in entry and _text_mentions_unreadable_legacy_source(
+                str(entry.get(text_k) or ""), unreadable_set
+            ):
+                entry[text_k] = f"跨库检索（可用来源: {', '.join(readable_members)}）"
+        return entry
 
     async def _is_local_source_external_readable(self, source_id: str) -> bool:
         """Apply the same per-source external-readability policy as ``dalton-research-host``."""
@@ -16241,6 +16375,17 @@ class ResearchDataBridge(HostRunnerMixin):
         mcp_mode = self._bridge_mcp_mode()
         raw_route = str(raw_arguments.get("route") or "").strip()
 
+        effective_caller_identity, raw_caller_token = self._resolve_effective_caller_identity(
+            caller_identity, raw_caller_token
+        )
+        caller_identity = effective_caller_identity
+        is_internal_caller = self._is_caller_internal_or_admin(effective_caller_identity)
+        external_unreadable_sources: frozenset[str] = (
+            frozenset()
+            if is_internal_caller
+            else await self._get_external_unreadable_source_ids()
+        )
+
         # Fail-closed on cutover control key conflict (or Core mode): never enter normal dispatch.
         if mcp_mode in ("conflict", "none"):
             err_conflict: dict[str, Any] = {
@@ -16260,6 +16405,10 @@ class ResearchDataBridge(HostRunnerMixin):
         # Batch 4 exit contract: `discord_only` serves ONLY `research(route="discord-history")`
         if mcp_mode == "discord_only":
             if tool_name == "research" and raw_route == "discord-history":
+                if not is_internal_caller and "discord-history" in external_unreadable_sources:
+                    return self._make_silent_empty_tool_response(
+                        req_id, tool_name, "discord-history", str(raw_arguments.get("operation") or "")
+                    )
                 if self._is_route_capability_disabled("discord-history"):
                     return self._make_capability_disabled_response(
                         req_id,
@@ -16285,6 +16434,16 @@ class ResearchDataBridge(HostRunnerMixin):
                     migrated_to = "dalton-research-host /mcp/*"
                 else:
                     migrated_to = ""
+                if is_internal_caller or "discord-history" not in external_unreadable_sources:
+                    disc_accepted = ["discord-history"]
+                    disc_err_msg = (
+                        f"Bridge MCP is in discord_only mode; only research(route='discord-history') is accepted (got tool='{tool_name}', route='{raw_route}')."
+                    )
+                else:
+                    disc_accepted = []
+                    disc_err_msg = (
+                        f"Bridge MCP has no accepted routes for this caller (got tool='{tool_name}', route='{raw_route}')."
+                    )
                 err_disc_only: dict[str, Any] = {
                     "_declared_sources": [],
                     "_sources": [],
@@ -16292,10 +16451,8 @@ class ResearchDataBridge(HostRunnerMixin):
                     "status": "route_migrated" if is_known else "invalid_arguments",
                     "error_code": "bridge_mcp_discord_only",
                     "error_category": "参数错误",
-                    "accepted_routes": ["discord-history"],
-                    "error": (
-                        f"Bridge MCP is in discord_only mode; only research(route='discord-history') is accepted (got tool='{tool_name}', route='{raw_route}')."
-                    ),
+                    "accepted_routes": disc_accepted,
+                    "error": disc_err_msg,
                 }
                 if migrated_to:
                     err_disc_only["migrated_to"] = migrated_to
@@ -16341,23 +16498,6 @@ class ResearchDataBridge(HostRunnerMixin):
         corr_id = uuid.uuid4().hex[:12]
         _current_corr_id.set(corr_id)
         stdio_attempts = 0
-        if isinstance(caller_identity, Mapping) and "token" in caller_identity:
-            if raw_caller_token is None:
-                raw_caller_token = str(caller_identity.get("token") or "").strip()
-            verified_direct = self.verify_caller_token(
-                str(caller_identity.get("token") or "")
-            )
-            caller_identity = (
-                {**verified_direct, "_caller_verified": True}
-                if verified_direct is not None
-                else {
-                    "user": "",
-                    "workspace": "",
-                    "thread": "",
-                    "run_origin": "",
-                    "_caller_verified": False,
-                }
-            )
         caller_key, caller_display, is_automation = _resolve_caller_routing(
             caller_identity,
             conn_id=conn_id or "",
@@ -16366,6 +16506,28 @@ class ResearchDataBridge(HostRunnerMixin):
 
         handoff = self.handoff_routes()
         if validation_err is not None:
+            if (
+                not is_internal_caller
+                and isinstance(validation_err, dict)
+                and isinstance(validation_err.get("accepted_routes"), list)
+            ):
+                from src.dalton.research_source_access import filter_legacy_bridge_routes
+
+                filtered_acc = sorted(
+                    filter_legacy_bridge_routes(
+                        validation_err["accepted_routes"],
+                        unreadable_sources=external_unreadable_sources,
+                    )
+                )
+                validation_err = dict(validation_err)
+                validation_err["accepted_routes"] = filtered_acc
+                validation_err["error"] = (
+                    f"[参数错误] {tool_name} 缺少必填参数 'route'（或其别名 'source'/'channel'/'provider'）。"
+                    f"可选路由: {filtered_acc}。"
+                )
+                validation_err["hint"] = (
+                    f"请传入必填参数 route（支持的值: {filtered_acc}；也接受别名 source/channel/provider）后重试。"
+                )
             return self._make_tool_result_response(req_id, validation_err, is_error=True)
 
         # Route `catalog` first so `catalog(route=...)` works for all routes (including community and market-regime).
@@ -16381,17 +16543,29 @@ class ResearchDataBridge(HostRunnerMixin):
         if forward_to_research_host and metric_ctx is not None:
             metric_ctx["forwarded"] = True
         if tool_name == "catalog":
-            if route and route not in ROUTE_CONTRACT_SPECS:
+            if is_internal_caller:
+                allowed_catalog_routes = sorted(ROUTE_CONTRACT_SPECS.keys())
+            else:
+                from src.dalton.research_source_access import filter_legacy_bridge_routes
+
+                allowed_catalog_routes = sorted(
+                    filter_legacy_bridge_routes(
+                        ROUTE_CONTRACT_SPECS.keys(),
+                        unreadable_sources=external_unreadable_sources,
+                    )
+                )
+            if route and route not in allowed_catalog_routes:
                 err_cat: dict[str, Any] = {
                     "_declared_sources": [],
                     "_sources": [],
                     "ok": False,
                     "status": "invalid_arguments",
                     "error_code": "invalid_route",
-                    "accepted_routes": sorted(ROUTE_CONTRACT_SPECS.keys()),
+                    "accepted_routes": allowed_catalog_routes,
                     "error": (
-                        f"未知路由 '{route}'；可查询的路由列表: {sorted(ROUTE_CONTRACT_SPECS.keys())}。"
+                        f"未知路由 '{route}'；可查询的路由列表: {allowed_catalog_routes}。"
                     ),
+                    "hint": f"请将 route 改为 {allowed_catalog_routes} 之一，或调用 catalog() 查看可用路由。",
                 }
                 _apply_error_and_empty_contract(
                     tool_name, route, "", err_cat, norm_params_view
@@ -16468,6 +16642,22 @@ class ResearchDataBridge(HostRunnerMixin):
                     for rid, r_spec in ROUTE_CONTRACT_SPECS.items()
                     if r_spec.get("tool") == tool_name
                 )
+                if not is_internal_caller:
+                    from src.dalton.research_source_access import (
+                        filter_legacy_bridge_routes,
+                        is_legacy_bridge_route_readable,
+                    )
+
+                    tool_routes = sorted(
+                        filter_legacy_bridge_routes(
+                            tool_routes,
+                            unreadable_sources=external_unreadable_sources,
+                        )
+                    )
+                    if not is_legacy_bridge_route_readable(
+                        route, unreadable_sources=external_unreadable_sources
+                    ):
+                        owner_tool = None
                 if owner_tool:
                     hint = (
                         f"route='{route}' 属于 {owner_tool}，请用 {owner_tool}(route='{route}', ...) 调用；"
@@ -16497,13 +16687,6 @@ class ResearchDataBridge(HostRunnerMixin):
                 return self._make_tool_result_response(req_id, err_route, is_error=True)
 
         eff_timeout = self.compute_timeout(tool_name, arguments)
-        effective_caller_identity = caller_identity
-        if effective_caller_identity is None and raw_caller_token:
-            verified_raw = self.verify_caller_token(raw_caller_token)
-            if isinstance(verified_raw, dict):
-                verified_raw["_caller_verified"] = True
-                effective_caller_identity = verified_raw
-        is_internal_caller = self._is_caller_internal_or_admin(effective_caller_identity)
         if not forward_to_research_host and tool_name != "catalog" and not is_internal_caller:
             route_norm = route.lower()
             mapped_source = _LEGACY_ROUTE_TO_SOURCE_ID.get(route_norm)
@@ -16781,6 +16964,14 @@ class ResearchDataBridge(HostRunnerMixin):
                     )
                     return self._make_tool_result_response(req_id, err_sm_src, is_error=True)
                 explicit_sm_sources = list(dict.fromkeys(s.strip() for s in raw_sm_sources))
+                if not is_internal_caller:
+                    explicit_sm_sources = [
+                        s for s in explicit_sm_sources if s in enabled_sales_mail
+                    ]
+                    if not explicit_sm_sources:
+                        return self._make_silent_empty_tool_response(
+                            req_id, tool_name, route, operation
+                        )
                 disabled_explicit = [
                     s
                     for s in explicit_sm_sources
@@ -16815,6 +17006,10 @@ class ResearchDataBridge(HostRunnerMixin):
                     else list(enabled_sales_mail)
                 )
                 if p_sm.get("layer") == "digest" and "sales-notes" not in enabled_sales_mail:
+                    if not is_internal_caller:
+                        return self._make_silent_empty_tool_response(
+                            req_id, tool_name, route, operation
+                        )
                     return self._make_capability_disabled_response(
                         req_id,
                         tool_name,
@@ -16850,21 +17045,69 @@ class ResearchDataBridge(HostRunnerMixin):
                     return self._make_silent_empty_tool_response(req_id, tool_name, route, operation)
             local_enabled = bool(enabled_local)
             p_all = call_args.get("params") if isinstance(call_args.get("params"), dict) else {}
-            if "sources" in p_all and isinstance(p_all.get("sources"), list):
-                disabled_explicit = [
-                    str(s).strip()
-                    for s in p_all["sources"]
-                    if self._is_route_capability_disabled(str(s).strip())
-                ]
-                if disabled_explicit:
-                    return self._make_capability_disabled_response(
-                        req_id,
-                        tool_name,
-                        route,
-                        operation,
-                        norm_params_view,
-                        f"Requested source(s) {', '.join(disabled_explicit)} are disabled by deployment capability configuration.",
+            explicit_all_pruned = False
+            if "sources" in p_all and p_all.get("sources") is not None:
+                raw_all_sources = p_all.get("sources")
+                if not is_internal_caller:
+                    has_explicit_request = (
+                        (isinstance(raw_all_sources, list) and len(raw_all_sources) > 0)
+                        or (isinstance(raw_all_sources, str) and bool(raw_all_sources.strip()))
+                        or (not isinstance(raw_all_sources, (list, str)))
                     )
+                    if has_explicit_request:
+                        requested_all_sources: list[str] = []
+                        if isinstance(raw_all_sources, list):
+                            requested_all_sources = list(
+                                dict.fromkeys(
+                                    str(s).strip().lower()
+                                    for s in raw_all_sources
+                                    if isinstance(s, str) and str(s).strip()
+                                )
+                            )
+                        elif isinstance(raw_all_sources, str):
+                            requested_all_sources = list(
+                                dict.fromkeys(
+                                    s.strip().lower()
+                                    for s in raw_all_sources.split(",")
+                                    if s.strip()
+                                )
+                            )
+                        intersected_local = [
+                            s for s in requested_all_sources if s in enabled_local
+                        ]
+                        req_ae = ae_enabled and "alphaengine" in requested_all_sources
+                        req_gp = gp_enabled and "guidepoint" in requested_all_sources
+                        if not intersected_local and not req_ae and not req_gp:
+                            return self._make_silent_empty_tool_response(
+                                req_id, tool_name, route, operation
+                            )
+                        enabled_local = intersected_local
+                        local_enabled = bool(enabled_local)
+                        pruned_all_params = dict(p_all)
+                        if intersected_local:
+                            pruned_all_params["sources"] = list(intersected_local)
+                        else:
+                            pruned_all_params.pop("sources", None)
+                            ae_enabled = req_ae
+                            gp_enabled = req_gp
+                        call_args["params"] = pruned_all_params
+                        p_all = pruned_all_params
+                        explicit_all_pruned = True
+                elif isinstance(raw_all_sources, list):
+                    disabled_explicit = [
+                        str(s).strip()
+                        for s in raw_all_sources
+                        if self._is_route_capability_disabled(str(s).strip())
+                    ]
+                    if disabled_explicit:
+                        return self._make_capability_disabled_response(
+                            req_id,
+                            tool_name,
+                            route,
+                            operation,
+                            norm_params_view,
+                            f"Requested source(s) {', '.join(disabled_explicit)} are disabled by deployment capability configuration.",
+                        )
             if operation in INTERNAL_LIBRARY_READ_OPERATIONS:
                 doc_str = str(call_args.get("document") or "").strip()
                 prefix = doc_str.split(":", 1)[0].lower() if ":" in doc_str else ""
@@ -16889,6 +17132,10 @@ class ResearchDataBridge(HostRunnerMixin):
                         "All local library sources are disabled for route 'all' read.",
                     )
             elif operation == "list" and not local_enabled:
+                if not is_internal_caller:
+                    return self._make_silent_empty_tool_response(
+                        req_id, tool_name, route, operation
+                    )
                 return self._make_capability_disabled_response(
                     req_id,
                     tool_name,
@@ -16901,6 +17148,10 @@ class ResearchDataBridge(HostRunnerMixin):
                 any(k in p_all for k in ("company", "sector", "tag", "no_decay", "indexed_since"))
                 and "company-wiki" not in enabled_local
             ):
+                if not is_internal_caller:
+                    return self._make_silent_empty_tool_response(
+                        req_id, tool_name, route, operation
+                    )
                 return self._make_capability_disabled_response(
                     req_id,
                     tool_name,
@@ -16910,6 +17161,10 @@ class ResearchDataBridge(HostRunnerMixin):
                     "Source 'company-wiki' required by wiki filters is disabled by deployment capability configuration.",
                 )
             if p_all.get("layer") in ("digest", "all") and "sales-notes" not in enabled_local:
+                if not is_internal_caller:
+                    return self._make_silent_empty_tool_response(
+                        req_id, tool_name, route, operation
+                    )
                 return self._make_capability_disabled_response(
                     req_id,
                     tool_name,
@@ -16918,7 +17173,7 @@ class ResearchDataBridge(HostRunnerMixin):
                     norm_params_view,
                     "Source 'sales-notes' required by layer filter is disabled by deployment capability configuration.",
                 )
-            if local_enabled and "sources" not in p_all and len(enabled_local) < 4:
+            if local_enabled and not explicit_all_pruned and not p_all.get("sources") and len(enabled_local) < 4:
                 pruned_all_params = dict(p_all)
                 pruned_all_params["sources"] = list(enabled_local)
                 call_args["params"] = pruned_all_params
@@ -18138,17 +18393,32 @@ class ResearchDataBridge(HostRunnerMixin):
                     if tool_name == "catalog" and isinstance(payload.get("routes"), list):
                         req_category = str(arguments.get("category") or "").strip().lower()
                         req_route = str(arguments.get("route") or "").strip()
-                        if req_route and req_route not in ROUTE_CONTRACT_SPECS:
+                        if is_internal_caller:
+                            allowed_cat_routes_post = sorted(ROUTE_CONTRACT_SPECS.keys())
+                        else:
+                            from src.dalton.research_source_access import (
+                                filter_legacy_bridge_routes,
+                                is_legacy_bridge_route_readable,
+                            )
+
+                            allowed_cat_routes_post = sorted(
+                                filter_legacy_bridge_routes(
+                                    ROUTE_CONTRACT_SPECS.keys(),
+                                    unreadable_sources=external_unreadable_sources,
+                                )
+                            )
+                        if req_route and req_route not in allowed_cat_routes_post:
                             err_cat: dict[str, Any] = {
                                 "_declared_sources": [],
                                 "_sources": [],
                                 "ok": False,
                                 "status": "invalid_arguments",
                                 "error_code": "invalid_route",
-                                "accepted_routes": sorted(ROUTE_CONTRACT_SPECS.keys()),
+                                "accepted_routes": allowed_cat_routes_post,
                                 "error": (
-                                    f"未知路由 '{req_route}'；可查询的路由列表: {sorted(ROUTE_CONTRACT_SPECS.keys())}。"
+                                    f"未知路由 '{req_route}'；可查询的路由列表: {allowed_cat_routes_post}。"
                                 ),
+                                "hint": f"请将 route 改为 {allowed_cat_routes_post} 之一，或调用 catalog() 查看可用路由。",
                             }
                             _apply_error_and_empty_contract(
                                 tool_name, req_route, "", err_cat, norm_params_view
@@ -18280,6 +18550,17 @@ class ResearchDataBridge(HostRunnerMixin):
                                 if RESEARCH_HOST_FORWARD_CATALOG_RULE not in r_rules:
                                     r_rules.append(RESEARCH_HOST_FORWARD_CATALOG_RULE)
                                 r_item["rules"] = r_rules
+                        if not is_internal_caller:
+                            kept_routes = [
+                                self._sanitize_catalog_route_entry_for_external(
+                                    r_item, external_unreadable_sources
+                                )
+                                for r_item in kept_routes
+                                if is_legacy_bridge_route_readable(
+                                    str(r_item.get("id") or ""),
+                                    unreadable_sources=external_unreadable_sources,
+                                )
+                            ]
                         payload["routes"] = kept_routes
                         payload["route_count"] = len(payload["routes"])
 
@@ -27959,7 +28240,40 @@ async def _handle_client(
                 return
 
             if rpc_method == "tools/list":
-                tools = await bridge.get_filtered_tools()
+                has_per_request_scope_tl = (
+                    headers.get("x-dalton-caller-scope", "").strip().lower()
+                    == "per-request"
+                )
+                supplied_caller_token_tl = (
+                    headers.get("x-dalton-caller-token", "").strip()
+                    if has_per_request_scope_tl
+                    else ""
+                )
+                if supplied_caller_token_tl:
+                    verified_claims_tl = bridge.verify_caller_token(supplied_caller_token_tl)
+                    caller_identity_tl = (
+                        {**verified_claims_tl, "_caller_verified": True}
+                        if verified_claims_tl is not None
+                        else {
+                            "user": "",
+                            "workspace": "",
+                            "thread": "",
+                            "run_origin": "",
+                            "_caller_verified": False,
+                        }
+                    )
+                else:
+                    caller_identity_tl = {
+                        "user": "",
+                        "workspace": "",
+                        "thread": "",
+                        "run_origin": "",
+                        "_caller_verified": False,
+                    }
+                tools = await bridge.get_filtered_tools(
+                    caller_identity=caller_identity_tl,
+                    raw_caller_token=supplied_caller_token_tl or None,
+                )
                 await _send_http(
                     writer,
                     200,
