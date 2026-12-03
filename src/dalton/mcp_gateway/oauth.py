@@ -2135,6 +2135,10 @@ async def _read_bounded_oauth_params(
 def _require_interactive_user_session(request: Request, user_id: str) -> str:
     if "x-service-token" in request.headers:
         raise HTTPException(status_code=403, detail="Interactive session required")
+    auth_header = request.headers.get("authorization") or ""
+    scheme, _, bearer_val = auth_header.partition(" ")
+    if scheme.lower() == "bearer" and bearer_val.strip().startswith("dmcp_"):
+        raise HTTPException(status_code=401, detail="MCP gateway tokens are only valid on /mcp")
     scope = getattr(request, "scope", None)
     if isinstance(scope, dict):
         caller = caller_of(scope)

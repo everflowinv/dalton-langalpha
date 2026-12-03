@@ -758,10 +758,37 @@ def is_trusted_oss_local_owner(scope: Mapping[str, Any] | None) -> bool:
     return is_trusted_local_loopback_request(scope)
 
 
+def _has_mcp_pat_bearer(scope: Mapping[str, Any] | None) -> bool:
+    if not isinstance(scope, Mapping):
+        return False
+    for raw_name, raw_val in scope.get("headers") or ():
+        name = (
+            raw_name.decode("latin-1").lower()
+            if isinstance(raw_name, (bytes, bytearray))
+            else str(raw_name).lower()
+        )
+        if name == "authorization":
+            val = (
+                raw_val.decode("latin-1").strip()
+                if isinstance(raw_val, (bytes, bytearray))
+                else str(raw_val).strip()
+            )
+            scheme, _, tok = val.partition(" ")
+            if scheme.lower() == "bearer" and tok.strip().startswith("dmcp_"):
+                return True
+    return False
+
+
 def verify_oss_local_owner(scope: Mapping[str, Any] | None) -> None:
     """Raise HTTP 401 when ``scope`` fails :func:`is_trusted_oss_local_owner`."""
     from src.server.auth import owner_requests
 
+    if _has_mcp_pat_bearer(scope):
+        raise HTTPException(
+            status_code=401,
+            detail="MCP gateway tokens are only valid on /mcp",
+            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+        )
     if not is_trusted_oss_local_owner(scope):
         raise HTTPException(status_code=401, detail=owner_requests.REFUSAL)
 

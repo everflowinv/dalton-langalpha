@@ -1,6 +1,7 @@
 import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ShieldCheck, Unlink } from 'lucide-react';
+import { Check, Copy, KeyRound, Plus, ShieldCheck, Trash2, Unlink } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import { useLocation } from 'react-router';
 import { api } from '@/api/client';
 import { BrandMark } from '@/components/brand/BrandMark';
@@ -16,13 +17,36 @@ import PageLoading from '@/components/PageLoading/PageLoading';
 import { Button } from '@/components/ui/button';
 import { BRAND_NAME } from '@/config/brand';
 import { useAuth } from '@/contexts/AuthContext';
+import { copyText } from '@/lib/clipboard';
 import '@/pages/Login/AuthPage.css';
 import '@/pages/Login/LoginPage.css';
 
 const LoginPage = React.lazy(() => import('@/pages/Login/LoginPage'));
 
 const MCP_GRANTS_QUERY_KEY = ['dalton', 'mcp-grants'] as const;
-const RESOURCE_SCOPES = new Set(['agent:read', 'data:read', 'agent:run', 'workspace:write']);
+const MCP_PATS_QUERY_KEY = ['dalton', 'mcp-pats'] as const;
+const PAT_RESOURCE_SCOPES = ['agent:read', 'data:read', 'agent:run', 'workspace:write'] as const;
+const RESOURCE_SCOPES = new Set<string>(PAT_RESOURCE_SCOPES);
+
+type McpPatExpiryChoice = '30' | '90' | 'never';
+
+export interface McpPatRecord {
+  id: string;
+  name: string;
+  token_prefix: string;
+  scopes: string[];
+  created_at: string | null;
+  last_used_at: string | null;
+  expires_at: string | null;
+}
+
+export interface McpPatCreateResponse extends McpPatRecord {
+  token: string;
+}
+
+interface McpPatsListResponse {
+  pats: McpPatRecord[];
+}
 
 interface McpConsentScope {
   scope: string;
@@ -551,6 +575,443 @@ export function DaltonMcpGrantsCard() {
               >
                 <Unlink className="h-3.5 w-3.5" />
                 <span>{busy ? '断开中…' : '断开连接'}</span>
+              </Button>
+            }
+          />
+        );
+      })}
+    </DaltonSettingsCard>
+  );
+}
+
+const PAT_SCOPE_I18N_KEYS: Record<string, string> = {
+  'agent:read': 'settings:dalton.mcpPats.scopeAgentRead',
+  'data:read': 'settings:dalton.mcpPats.scopeDataRead',
+  'agent:run': 'settings:dalton.mcpPats.scopeAgentRun',
+  'workspace:write': 'settings:dalton.mcpPats.scopeWorkspaceWrite',
+};
+
+function formatPatTimestamp(iso: string | null, fallback: string): string {
+  if (!iso) return fallback;
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return iso;
+  }
+}
+
+function isPatExpired(expiresAt: string | null): boolean {
+  if (!expiresAt) return false;
+  const parsed = Date.parse(expiresAt);
+  return Number.isFinite(parsed) && parsed <= Date.now();
+}
+
+/**
+ * Settings → Integrations card for generating, viewing, and revoking MCP Personal Access Tokens.
+ */
+export function DaltonMcpPatsCard() {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const [formOpen, setFormOpen] = useState(false);
+  const [name, setName] = useState('');
+  const [selectedScopes, setSelectedScopes] = useState<string[]>([...PAT_RESOURCE_SCOPES]);
+  const [expiry, setExpiry] = useState<McpPatExpiryChoice>('30');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [createdPat, setCreatedPat] = useState<McpPatCreateResponse | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+
+  const patsQuery = useQuery<McpPatsListResponse>({
+    queryKey: MCP_PATS_QUERY_KEY,
+    queryFn: async () => {
+      const { data } = await api.get<McpPatsListResponse>('/api/v1/oauth/mcp/pats');
+      return data;
+    },
+    staleTime: 30_000,
+  });
+
+  const createMutation = useMutation({
+    mutationFn: async (payload: {
+      name: string;
+      scopes: string[];
+      expires_in_days: 30 | 90 | null;
+    }) => {
+      const { data } = await api.post<McpPatCreateResponse>('/api/v1/oauth/mcp/pats', payload);
+      return data;
+    },
+    onSuccess: (created) => {
+      setCreatedPat(created);
+      setCopied(false);
+      setFormOpen(false);
+      setName('');
+      setSelectedScopes([...PAT_RESOURCE_SCOPES]);
+      setExpiry('30');
+      setFormError(null);
+      setNotice(null);
+      void queryClient.invalidateQueries({ queryKey: MCP_PATS_QUERY_KEY });
+    },
+    onError: (err: unknown) => {
+      setFormError(extractApiError(err, t('settings:dalton.mcpPats.createError')));
+    },
+  });
+
+  const revokeMutation = useMutation({
+    mutationFn: async (patId: string) => {
+      setRevokingId(patId);
+      await api.delete(`/api/v1/oauth/mcp/pats/${encodeURIComponent(patId)}`);
+      return patId;
+    },
+    onSuccess: (patId) => {
+      setCreatedPat((prev) => (prev?.id === patId ? null : prev));
+      setNotice({ tone: 'success', text: t('settings:dalton.mcpPats.revokedNotice') });
+      void queryClient.invalidateQueries({ queryKey: MCP_PATS_QUERY_KEY });
+    },
+    onError: (err: unknown) => {
+      setNotice({
+        tone: 'error',
+        text: extractApiError(err, t('settings:dalton.mcpPats.revokeError')),
+      });
+    },
+    onSettled: () => {
+      setRevokingId(null);
+    },
+  });
+
+  const toggleScope = (scope: string) => {
+    setSelectedScopes((prev) =>
+      prev.includes(scope) ? prev.filter((item) => item !== scope) : [...prev, scope],
+    );
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setFormError(t('settings:dalton.mcpPats.nameRequired'));
+      return;
+    }
+    if (selectedScopes.length === 0) {
+      setFormError(t('settings:dalton.mcpPats.scopeRequired'));
+      return;
+    }
+    setFormError(null);
+    const expires_in_days = expiry === 'never' ? null : (Number(expiry) as 30 | 90);
+    createMutation.mutate({
+      name: trimmed,
+      scopes: selectedScopes,
+      expires_in_days,
+    });
+  };
+
+  const handleCopyToken = async () => {
+    if (!createdPat?.token) return;
+    try {
+      await copyText(createdPat.token);
+      setCopied(true);
+    } catch {
+      setNotice({ tone: 'error', text: t('settings:dalton.mcpPats.copyFailed') });
+    }
+  };
+
+  const pats = patsQuery.data?.pats ?? [];
+
+  return (
+    <DaltonSettingsCard
+      testId="dalton-mcp-pats-card"
+      title={t('settings:dalton.mcpPats.title')}
+      description={t('settings:dalton.mcpPats.description')}
+      layout="rows"
+      action={
+        <div className="flex items-center gap-2">
+          <DaltonRefreshButton
+            busy={patsQuery.isFetching}
+            onClick={() => void patsQuery.refetch()}
+          />
+          <Button
+            type="button"
+            variant={formOpen ? 'outline' : 'default'}
+            size="sm"
+            className="h-8 gap-1.5 text-xs"
+            onClick={() => {
+              setFormOpen((open) => !open);
+              setFormError(null);
+            }}
+          >
+            {!formOpen && <Plus className="h-3.5 w-3.5" />}
+            <span>
+              {formOpen
+                ? t('settings:dalton.mcpPats.cancel')
+                : t('settings:dalton.mcpPats.newToken')}
+            </span>
+          </Button>
+        </div>
+      }
+      below={notice ? <DaltonInlineNotice tone={notice.tone}>{notice.text}</DaltonInlineNotice> : undefined}
+    >
+      {createdPat && (
+        <div
+          data-testid="mcp-pat-created-banner"
+          className="px-[18px] py-3.5 space-y-2.5 border-b"
+          style={{
+            borderColor: 'var(--color-border-muted)',
+            backgroundColor: 'var(--color-bg-subtle)',
+          }}
+        >
+          <div className="flex items-center gap-2 text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>
+            <KeyRound className="h-4 w-4 shrink-0" />
+            <span>{t('settings:dalton.mcpPats.createdNotice')}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <code
+              data-testid="mcp-pat-plaintext-token"
+              className="flex-1 min-w-0 break-all rounded border px-2.5 py-1.5 text-xs font-mono select-all"
+              style={{
+                borderColor: 'var(--color-border-default)',
+                backgroundColor: 'var(--color-bg-card)',
+                color: 'var(--color-text-primary)',
+              }}
+            >
+              {createdPat.token}
+            </code>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 text-xs"
+              onClick={() => void handleCopyToken()}
+            >
+              {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>
+                {copied
+                  ? t('settings:dalton.mcpPats.copied')
+                  : t('settings:dalton.mcpPats.copyToken')}
+              </span>
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={() => {
+                setCreatedPat(null);
+                setCopied(false);
+              }}
+            >
+              {t('settings:dalton.mcpPats.dismissToken')}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {formOpen && (
+        <form
+          data-testid="mcp-pat-create-form"
+          onSubmit={handleSubmit}
+          className="px-[18px] py-4 space-y-3.5 border-b"
+          style={{
+            borderColor: 'var(--color-border-muted)',
+            backgroundColor: 'var(--color-bg-subtle)',
+          }}
+        >
+          <div className="space-y-1.5">
+            <label
+              htmlFor="mcp-pat-name"
+              className="block text-xs font-medium"
+              style={{ color: 'var(--color-text-secondary)' }}
+            >
+              {t('settings:dalton.mcpPats.nameLabel')}
+            </label>
+            <input
+              id="mcp-pat-name"
+              type="text"
+              maxLength={120}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={t('settings:dalton.mcpPats.namePlaceholder')}
+              className="w-full rounded-md border px-3 py-1.5 text-sm"
+              style={{
+                borderColor: 'var(--color-border-default)',
+                backgroundColor: 'var(--color-bg-card)',
+                color: 'var(--color-text-primary)',
+              }}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+              {t('settings:dalton.mcpPats.scopesLabel')}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {PAT_RESOURCE_SCOPES.map((scope) => {
+                const checked = selectedScopes.includes(scope);
+                return (
+                  <label
+                    key={scope}
+                    className="flex items-center gap-2 rounded-md border px-2.5 py-2 text-xs cursor-pointer"
+                    style={{
+                      borderColor: 'var(--color-border-default)',
+                      backgroundColor: 'var(--color-bg-card)',
+                      color: 'var(--color-text-primary)',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleScope(scope)}
+                      aria-label={scope}
+                    />
+                    <span className="min-w-0 flex-1 truncate">
+                      {t(PAT_SCOPE_I18N_KEYS[scope] ?? scope)}
+                    </span>
+                    <code
+                      className="text-[11px] px-1 py-0.5 rounded"
+                      style={{
+                        color: 'var(--color-text-tertiary)',
+                        backgroundColor: 'var(--color-bg-subtle)',
+                      }}
+                    >
+                      {scope}
+                    </code>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label
+              htmlFor="mcp-pat-expiry"
+              className="block text-xs font-medium"
+              style={{ color: 'var(--color-text-secondary)' }}
+            >
+              {t('settings:dalton.mcpPats.expiryLabel')}
+            </label>
+            <select
+              id="mcp-pat-expiry"
+              value={expiry}
+              onChange={(e) => setExpiry(e.target.value as McpPatExpiryChoice)}
+              className="rounded-md border px-3 py-1.5 text-sm"
+              style={{
+                borderColor: 'var(--color-border-default)',
+                backgroundColor: 'var(--color-bg-card)',
+                color: 'var(--color-text-primary)',
+              }}
+            >
+              <option value="30">{t('settings:dalton.mcpPats.expiry30Days')}</option>
+              <option value="90">{t('settings:dalton.mcpPats.expiry90Days')}</option>
+              <option value="never">{t('settings:dalton.mcpPats.expiryNever')}</option>
+            </select>
+          </div>
+
+          {formError && <DaltonInlineNotice tone="error">{formError}</DaltonInlineNotice>}
+
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
+              disabled={createMutation.isPending}
+              onClick={() => {
+                setFormOpen(false);
+                setFormError(null);
+              }}
+            >
+              {t('settings:dalton.mcpPats.cancel')}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              className="h-8 text-xs"
+              disabled={createMutation.isPending}
+            >
+              {createMutation.isPending
+                ? t('settings:dalton.mcpPats.creating')
+                : t('settings:dalton.mcpPats.createSubmit')}
+            </Button>
+          </div>
+        </form>
+      )}
+
+      {patsQuery.isPending && <DaltonLoadingRow label={t('settings:dalton.mcpPats.loading')} />}
+
+      {patsQuery.isError && (
+        <div className="px-4 py-3">
+          <DaltonInlineNotice tone="error">
+            {extractApiError(patsQuery.error, t('settings:dalton.mcpPats.loadError'))}
+          </DaltonInlineNotice>
+        </div>
+      )}
+
+      {!patsQuery.isPending && !patsQuery.isError && pats.length === 0 && (
+        <div
+          className="px-[18px] py-3.5 text-xs"
+          style={{ color: 'var(--color-text-tertiary)' }}
+        >
+          {t('settings:dalton.mcpPats.empty')}
+        </div>
+      )}
+
+      {pats.map((pat) => {
+        const expired = isPatExpired(pat.expires_at);
+        const busy = revokingId === pat.id;
+        const scopeSummary = pat.scopes
+          .map((s) => (PAT_SCOPE_I18N_KEYS[s] ? t(PAT_SCOPE_I18N_KEYS[s]) : s))
+          .join(' · ');
+        const meta = t('settings:dalton.mcpPats.metaLine', {
+          created: formatPatTimestamp(pat.created_at, '—'),
+          lastUsed: formatPatTimestamp(
+            pat.last_used_at,
+            t('settings:dalton.mcpPats.awaitingFirstUse'),
+          ),
+          expires: pat.expires_at
+            ? formatPatTimestamp(pat.expires_at, '—')
+            : t('settings:dalton.mcpPats.expiryNever'),
+        });
+        return (
+          <DaltonItemRow
+            key={pat.id}
+            testId={`mcp-pat-row-${pat.id}`}
+            title={
+              <>
+                <span>{pat.name}</span>
+                <code
+                  className="text-[11px] px-1.5 py-0.5 rounded font-mono"
+                  style={{
+                    color: 'var(--color-text-tertiary)',
+                    backgroundColor: 'var(--color-bg-subtle)',
+                  }}
+                >
+                  {pat.token_prefix}…
+                </code>
+                <DaltonStatusBadge
+                  tone={expired ? 'warning' : 'success'}
+                  label={
+                    expired
+                      ? t('settings:dalton.mcpPats.statusExpired')
+                      : t('settings:dalton.mcpPats.statusActive')
+                  }
+                />
+              </>
+            }
+            subtitle={scopeSummary || pat.scopes.join(', ')}
+            meta={meta}
+            trailing={
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => revokeMutation.mutate(pat.id)}
+                className="h-8 gap-1.5 text-xs"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>
+                  {busy
+                    ? t('settings:dalton.mcpPats.revoking')
+                    : t('settings:dalton.mcpPats.revoke')}
+                </span>
               </Button>
             }
           />

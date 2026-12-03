@@ -77,6 +77,9 @@ def _claims_contain_audience(claims: dict, target: str) -> bool:
 
 
 def _is_mcp_gateway_token(token: str) -> bool:
+    # DALTON-HOOK(mcp-gateway): reject MCP personal access tokens (dmcp_...) on global REST endpoints
+    if isinstance(token, str) and token.startswith("dmcp_"):
+        return True
     mcp_aud = _mcp_gateway_audience()
     if not mcp_aud:
         return False

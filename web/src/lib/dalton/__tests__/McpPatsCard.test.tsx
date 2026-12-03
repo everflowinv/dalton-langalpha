@@ -1,0 +1,228 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import '@testing-library/jest-dom';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { DaltonMcpPatsCard, type McpPatCreateResponse, type McpPatRecord } from '../McpOAuthViews';
+
+const mocks = vi.hoisted(() => ({
+  get: vi.fn(),
+  post: vi.fn(),
+  delete: vi.fn(),
+  copyText: vi.fn<(text: string) => Promise<void>>(),
+}));
+
+vi.mock('@/api/client', () => ({
+  api: {
+    get: (...args: unknown[]) => mocks.get(...args),
+    post: (...args: unknown[]) => mocks.post(...args),
+    delete: (...args: unknown[]) => mocks.delete(...args),
+  },
+}));
+
+vi.mock('@/lib/clipboard', () => ({
+  copyText: (text: string) => mocks.copyText(text),
+}));
+
+function renderPatsCard() {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <DaltonMcpPatsCard />
+    </QueryClientProvider>,
+  );
+}
+
+describe('DaltonMcpPatsCard', () => {
+  beforeEach(() => {
+    mocks.get.mockReset();
+    mocks.post.mockReset();
+    mocks.delete.mockReset();
+    mocks.copyText.mockReset();
+    mocks.copyText.mockResolvedValue(undefined);
+  });
+
+  it('creates a PAT with selected scopes and expiry, displays plaintext once, and dismisses it', async () => {
+    const existing: McpPatRecord[] = [];
+    const created: McpPatCreateResponse = {
+      id: 'pat-101',
+      name: 'Claude Code',
+      token: 'dmcp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      token_prefix: 'dmcp_AAA',
+      scopes: ['agent:read', 'data:read'],
+      created_at: '2026-12-03T12:00:00Z',
+      last_used_at: null,
+      expires_at: '2027-03-03T12:00:00Z',
+    };
+
+    mocks.get
+      .mockResolvedValueOnce({ data: { pats: existing } })
+      .mockResolvedValueOnce({
+        data: {
+          pats: [
+            {
+              id: created.id,
+              name: created.name,
+              token_prefix: created.token_prefix,
+              scopes: created.scopes,
+              created_at: created.created_at,
+              last_used_at: null,
+              expires_at: created.expires_at,
+            },
+          ],
+        },
+      });
+    mocks.post.mockResolvedValueOnce({ data: created });
+
+    renderPatsCard();
+
+    // Wait for initial empty list load.
+    await waitFor(() => {
+      expect(mocks.get).toHaveBeenCalledWith('/api/v1/oauth/mcp/pats');
+    });
+
+    // Open create form.
+    fireEvent.click(screen.getByRole('button', { name: /New token|生成令牌/i }));
+    const form = screen.getByTestId('mcp-pat-create-form');
+    expect(form).toBeInTheDocument();
+
+    // Fill token name.
+    const nameInput = screen.getByLabelText(/Token name|令牌名称/i);
+    fireEvent.change(nameInput, { target: { value: 'Claude Code' } });
+
+    // Uncheck agent:run and workspace:write to keep only agent:read & data:read.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'agent:run' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'workspace:write' }));
+
+    // Choose 90 days expiry.
+    const expirySelect = screen.getByLabelText(/Expiration|有效期/i);
+    fireEvent.change(expirySelect, { target: { value: '90' } });
+
+    // Submit form.
+    fireEvent.click(screen.getByRole('button', { name: /Create token|确认生成/i }));
+
+    await waitFor(() => {
+      expect(mocks.post).toHaveBeenCalledWith('/api/v1/oauth/mcp/pats', {
+        name: 'Claude Code',
+        scopes: ['agent:read', 'data:read'],
+        expires_in_days: 90,
+      });
+    });
+
+    // One-time plaintext token is shown.
+    const plaintextEl = await screen.findByTestId('mcp-pat-plaintext-token');
+    expect(plaintextEl).toHaveTextContent(created.token);
+
+    // Copy button copies exact plaintext token.
+    fireEvent.click(screen.getByRole('button', { name: /Copy token|复制令牌/i }));
+    await waitFor(() => {
+      expect(mocks.copyText).toHaveBeenCalledWith(created.token);
+    });
+
+    // Dismissing hides the plaintext token while the list row shows only the prefix.
+    fireEvent.click(screen.getByRole('button', { name: /Done|我已保存/i }));
+    expect(screen.queryByTestId('mcp-pat-plaintext-token')).not.toBeInTheDocument();
+
+    const row = await screen.findByTestId('mcp-pat-row-pat-101');
+    expect(row).toHaveTextContent('Claude Code');
+    expect(row).toHaveTextContent('dmcp_AAA…');
+    expect(row).not.toHaveTextContent(created.token);
+  });
+
+  it('supports no-expiration PAT creation and revoking an existing PAT', async () => {
+    const initialPat: McpPatRecord = {
+      id: 'pat-202',
+      name: 'Cursor CLI',
+      token_prefix: 'dmcp_XYZ',
+      scopes: ['agent:read'],
+      created_at: '2026-12-01T10:00:00Z',
+      last_used_at: '2026-12-02T10:00:00Z',
+      expires_at: null,
+    };
+
+    mocks.get
+      .mockResolvedValueOnce({ data: { pats: [initialPat] } })
+      .mockResolvedValueOnce({ data: { pats: [] } });
+    mocks.delete.mockResolvedValueOnce({ data: { revoked: true, id: 'pat-202' } });
+
+    renderPatsCard();
+
+    const row = await screen.findByTestId('mcp-pat-row-pat-202');
+    expect(row).toHaveTextContent('Cursor CLI');
+    expect(row).toHaveTextContent('dmcp_XYZ…');
+
+    // Click Revoke.
+    fireEvent.click(screen.getByRole('button', { name: /Revoke|吊销/i }));
+
+    await waitFor(() => {
+      expect(mocks.delete).toHaveBeenCalledWith('/api/v1/oauth/mcp/pats/pat-202');
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('mcp-pat-row-pat-202')).not.toBeInTheDocument();
+    });
+  });
+
+  it('sends expires_in_days=null when No expiration is chosen', async () => {
+    mocks.get.mockResolvedValue({ data: { pats: [] } });
+    mocks.post.mockResolvedValueOnce({
+      data: {
+        id: 'pat-303',
+        name: 'SDK Forever',
+        token: 'dmcp_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+        token_prefix: 'dmcp_BBB',
+        scopes: ['agent:read', 'data:read', 'agent:run', 'workspace:write'],
+        created_at: '2026-12-03T12:00:00Z',
+        last_used_at: null,
+        expires_at: null,
+      },
+    });
+
+    renderPatsCard();
+    await waitFor(() => {
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /New token|生成令牌/i }));
+    fireEvent.change(screen.getByLabelText(/Token name|令牌名称/i), {
+      target: { value: 'SDK Forever' },
+    });
+    fireEvent.change(screen.getByLabelText(/Expiration|有效期/i), {
+      target: { value: 'never' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Create token|确认生成/i }));
+
+    await waitFor(() => {
+      expect(mocks.post).toHaveBeenCalledWith('/api/v1/oauth/mcp/pats', {
+        name: 'SDK Forever',
+        scopes: ['agent:read', 'data:read', 'agent:run', 'workspace:write'],
+        expires_in_days: null,
+      });
+    });
+  });
+
+  it('validates non-empty name and at least one scope before submitting', async () => {
+    mocks.get.mockResolvedValue({ data: { pats: [] } });
+    renderPatsCard();
+    await waitFor(() => {
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /New token|生成令牌/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Create token|确认生成/i }));
+    expect(mocks.post).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText(/Token name|令牌名称/i), {
+      target: { value: 'Empty Scopes' },
+    });
+    for (const scope of ['agent:read', 'data:read', 'agent:run', 'workspace:write']) {
+      fireEvent.click(screen.getByRole('checkbox', { name: scope }));
+    }
+    fireEvent.click(screen.getByRole('button', { name: /Create token|确认生成/i }));
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+});
