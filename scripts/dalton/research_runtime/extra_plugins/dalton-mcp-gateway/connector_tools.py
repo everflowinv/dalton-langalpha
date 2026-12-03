@@ -25,10 +25,10 @@ from src.dalton.mcp_gateway.guards import (
     MAX_SLICE_CHARS,
     McpToolError,
     run_tool,
-    slice_text,
 )
 from src.dalton.mcp_gateway.research_client import (
     ResearchHostClient,
+    extract_research_document_page,
     get_research_host_client,
 )
 from src.dalton.mcp_gateway.server import current_mcp_principal
@@ -159,39 +159,35 @@ def register_mcp_gateway_tools(
                         user_id=principal.user_id,
                     )
                     _raise_if_upstream_error(payload, "读取纪要全文失败。")
-                    inner = (
-                        payload.get("data")
-                        if isinstance(payload.get("data"), dict)
-                        else payload
+                    page = extract_research_document_page(
+                        payload,
+                        offset_chars=safe_offset,
+                        max_chars=safe_max,
                     )
-                    raw_text = ""
-                    for candidate in (
-                        inner.get("content"),
-                        inner.get("text"),
-                        inner.get("body"),
-                        payload.get("content"),
-                        payload.get("text"),
-                    ):
-                        if isinstance(candidate, str) and candidate:
-                            raw_text = candidate
-                            break
-                    sliced = slice_text(
-                        raw_text, offset_chars=safe_offset, max_chars=safe_max
-                    )
+                    primary = page["primary"]
+                    meta = page["metadata"]
                     return {
                         "action": "get",
                         "transcript_id": clean_tid,
                         "title": str(
-                            inner.get("title")
-                            or inner.get("title_cn")
+                            meta.get("title")
+                            or meta.get("title_cn")
+                            or primary.get("title")
+                            or primary.get("title_cn")
                             or payload.get("title")
                             or clean_tid
                         ),
-                        "publish_time": inner.get("publish_time") or payload.get("date"),
-                        "content_slice": sliced["slice"],
-                        "offset_chars": sliced["offset_chars"],
-                        "next_offset_chars": sliced["next_offset_chars"],
-                        "truncated": sliced["truncated"],
+                        "publish_time": (
+                            meta.get("publish_time")
+                            or meta.get("date")
+                            or primary.get("publish_time")
+                            or primary.get("date")
+                            or payload.get("date")
+                        ),
+                        "content_slice": page["content_slice"],
+                        "offset_chars": page["offset_chars"],
+                        "next_offset_chars": page["next_offset_chars"],
+                        "truncated": page["truncated"],
                     }
 
                 if action in ("list", "search"):
@@ -229,8 +225,15 @@ def register_mcp_gateway_tools(
                         if isinstance(payload.get("data"), dict)
                         else payload
                     )
+                    sc = (
+                        inner.get("structuredContent")
+                        if isinstance(inner.get("structuredContent"), dict)
+                        else {}
+                    )
                     raw_items = (
                         inner.get("transcripts")
+                        or sc.get("transcripts")
+                        or sc.get("results")
                         or inner.get("results")
                         or payload.get("results")
                         or []
@@ -492,57 +495,48 @@ def register_mcp_gateway_tools(
                             "invalid_argument",
                             "action='read' 必须提供 doc_id。",
                         )
+                    target_cnhk_id = clean_doc_id
+                    if ":" in clean_doc_id:
+                        prefix, remainder = clean_doc_id.split(":", 1)
+                        if prefix.strip().lower() != "cnhk" or not remainder.strip():
+                            raise McpToolError(
+                                "invalid_argument",
+                                "cnhk_filings 仅接受港 A 公告连接器自身的文档标识（如 cnhk:<id> 或公告编号）；跨研究库全文请使用 research_read。",
+                            )
+                        target_cnhk_id = remainder.strip()
                     safe_offset = max(0, int(offset_chars))
                     safe_max = max(1, min(int(max_chars), MAX_SLICE_CHARS))
-                    if ":" in clean_doc_id:
-                        payload = await rh.call_tool(
-                            "federated",
-                            "read",
-                            {
-                                "document": clean_doc_id,
-                                "params": {"offset": safe_offset, "max_chars": safe_max},
-                            },
-                            user_id=principal.user_id,
-                        )
-                    else:
-                        payload = await rh.call_tool(
-                            "cnhk",
-                            "ask",
-                            {
-                                "query": f"read filing {clean_doc_id}",
-                                "ticker": norm_code or None,
-                                "limit": 10,
-                            },
-                            user_id=principal.user_id,
-                        )
+                    payload = await rh.call_tool(
+                        "cnhk",
+                        "ask",
+                        {
+                            "query": f"read filing {target_cnhk_id}",
+                            "ticker": norm_code or None,
+                            "limit": 10,
+                        },
+                        user_id=principal.user_id,
+                    )
                     _raise_if_upstream_error(payload, "读取港 A 公告内容失败。")
-                    inner = (
-                        payload.get("data")
-                        if isinstance(payload.get("data"), dict)
-                        else payload
+                    page = extract_research_document_page(
+                        payload,
+                        offset_chars=safe_offset,
+                        max_chars=safe_max,
                     )
-                    raw_text = ""
-                    for candidate in (
-                        inner.get("content"),
-                        inner.get("text"),
-                        inner.get("body"),
-                        payload.get("content"),
-                        payload.get("text"),
-                    ):
-                        if isinstance(candidate, str) and candidate:
-                            raw_text = candidate
-                            break
-                    sliced = slice_text(
-                        raw_text, offset_chars=safe_offset, max_chars=safe_max
-                    )
+                    primary = page["primary"]
+                    meta = page["metadata"]
                     return {
                         "action": "read",
                         "doc_id": clean_doc_id,
-                        "title": str(inner.get("title") or payload.get("title") or clean_doc_id),
-                        "content_slice": sliced["slice"],
-                        "offset_chars": sliced["offset_chars"],
-                        "next_offset_chars": sliced["next_offset_chars"],
-                        "truncated": sliced["truncated"],
+                        "title": str(
+                            meta.get("title")
+                            or primary.get("title")
+                            or payload.get("title")
+                            or clean_doc_id
+                        ),
+                        "content_slice": page["content_slice"],
+                        "offset_chars": page["offset_chars"],
+                        "next_offset_chars": page["next_offset_chars"],
+                        "truncated": page["truncated"],
                     }
 
                 raise McpToolError(

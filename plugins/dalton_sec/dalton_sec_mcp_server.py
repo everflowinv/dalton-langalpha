@@ -295,7 +295,13 @@ def _sec_user_agent() -> str:
     return "DaltonResearch sec-contact@example.com"
 
 
-def _http_get_json(url: str, cache_key: str, ttl_seconds: int = 86400) -> dict[str, Any]:
+def _http_get_json(
+    url: str,
+    cache_key: str,
+    ttl_seconds: int = 86400,
+    *,
+    timeout: float | None = None,
+) -> dict[str, Any]:
     global _LAST_HTTP_TS
     cache_file = _cache_dir() / f"{cache_key}.json"
     now = time.time()
@@ -306,10 +312,18 @@ def _http_get_json(url: str, cache_key: str, ttl_seconds: int = 86400) -> dict[s
         except Exception:
             pass
 
+    eff_timeout = 30.0 if timeout is None else float(timeout)
+    if eff_timeout <= 0:
+        raise TimeoutError("SEC request timed out before dispatch")
+
     # Rate limit <= 5 req/s
     elapsed = now - _LAST_HTTP_TS
     if elapsed < 0.21:
-        time.sleep(0.21 - elapsed)
+        wait_s = 0.21 - elapsed
+        if wait_s >= eff_timeout:
+            raise TimeoutError("SEC request deadline exceeded during rate-limit wait")
+        time.sleep(wait_s)
+        eff_timeout -= wait_s
 
     req = urllib.request.Request(
         url,
@@ -319,7 +333,7 @@ def _http_get_json(url: str, cache_key: str, ttl_seconds: int = 86400) -> dict[s
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
         raw_bytes = resp.read()
     _LAST_HTTP_TS = time.time()
     parsed = json.loads(raw_bytes.decode("utf-8"))
@@ -332,7 +346,7 @@ def _http_get_json(url: str, cache_key: str, ttl_seconds: int = 86400) -> dict[s
     return parsed
 
 
-def resolve_cik(ticker_or_cik: str) -> tuple[str, str]:
+def resolve_cik(ticker_or_cik: str, *, timeout: float | None = None) -> tuple[str, str]:
     """Return `(cik10, company_name)` for a ticker or numeric CIK."""
     cleaned = ticker_or_cik.strip().upper()
     alias_sec = _resolve_sec_issuer_alias(cleaned)
@@ -345,11 +359,19 @@ def resolve_cik(ticker_or_cik: str) -> tuple[str, str]:
     if cleaned in BUILTIN_TICKER_CIKS:
         return BUILTIN_TICKER_CIKS[cleaned]
 
-    data = _http_get_json(
-        "https://www.sec.gov/files/company_tickers.json",
-        "company_tickers",
-        ttl_seconds=7 * 86400,
-    )
+    if timeout is None:
+        data = _http_get_json(
+            "https://www.sec.gov/files/company_tickers.json",
+            "company_tickers",
+            ttl_seconds=7 * 86400,
+        )
+    else:
+        data = _http_get_json(
+            "https://www.sec.gov/files/company_tickers.json",
+            "company_tickers",
+            ttl_seconds=7 * 86400,
+            timeout=timeout,
+        )
     items = data.values() if isinstance(data, dict) else data
     for entry in items:
         if isinstance(entry, dict) and str(entry.get("ticker") or "").upper() == cleaned:
@@ -359,19 +381,33 @@ def resolve_cik(ticker_or_cik: str) -> tuple[str, str]:
     raise ValueError(f"Unknown ticker or CIK: {ticker_or_cik}")
 
 
-def fetch_submissions(cik10: str) -> dict[str, Any]:
+def fetch_submissions(cik10: str, *, timeout: float | None = None) -> dict[str, Any]:
+    if timeout is None:
+        return _http_get_json(
+            f"https://data.sec.gov/submissions/CIK{cik10}.json",
+            f"sub_CIK{cik10}",
+            ttl_seconds=86400,
+        )
     return _http_get_json(
         f"https://data.sec.gov/submissions/CIK{cik10}.json",
         f"sub_CIK{cik10}",
         ttl_seconds=86400,
+        timeout=timeout,
     )
 
 
-def fetch_company_facts(cik10: str) -> dict[str, Any]:
+def fetch_company_facts(cik10: str, *, timeout: float | None = None) -> dict[str, Any]:
+    if timeout is None:
+        return _http_get_json(
+            f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json",
+            f"facts_CIK{cik10}",
+            ttl_seconds=86400,
+        )
     return _http_get_json(
         f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json",
         f"facts_CIK{cik10}",
         ttl_seconds=86400,
+        timeout=timeout,
     )
 
 

@@ -675,7 +675,9 @@ async def list_visible_reports_and_cards(
             owner = str(d.get("owner_user_id") or "")
             if not is_elevated and vis in ("company", "members") and owner != user_id:
                 continue
-            art_id = str(d.get("artifact_id") or d.get("doc_id") or "")
+            art_id = str(d.get("artifact_id") or "").strip()
+            if not art_id:
+                continue
             art_code = str(d.get("artifact_code") or "")
             collected.append(
                 {
@@ -811,21 +813,30 @@ async def read_visible_report_or_card(
             )
             url = _dalton_url(f"/m/{quote(monitor.slug, safe='')}")
         else:
-            doc = await shared_documents.get_shared_document_by_artifact_id(target_id)
+            try:
+                doc = await shared_documents.get_shared_document_by_artifact(
+                    target_id, viewer_id=user_id
+                )
+            except HTTPException as exc:
+                if exc.status_code in (403, 404):
+                    raise McpToolError("not_found", "文档不存在或无权访问。") from exc
+                raise
             if doc is None:
                 raise McpToolError("not_found", "文档不存在或无权访问。")
-            if not await shared_documents.can_view_shared_document(doc, user_id):
-                raise McpToolError("not_found", "文档不存在或无权访问。")
-            title = str(doc.title or doc.entry_path or target_id)
-            summary = str(doc.entry_path or "")[:300]
+            art_id = str(doc.get("artifact_id") or target_id)
+            entry_path = str(doc.get("entry_path") or "")
+            published_seq = int(doc.get("published_seq") or 0)
+            art_code = str(doc.get("artifact_code") or "")
+            title = str(doc.get("title") or entry_path or target_id)
+            summary = entry_path[:300]
             full_text = await _read_artifact_entry_text(
-                artifact_id=doc.artifact_id,
-                published_seq=doc.published_seq,
-                entry_path=doc.entry_path,
+                artifact_id=art_id,
+                published_seq=published_seq,
+                entry_path=entry_path,
             )
             url = (
-                _dalton_url(f"/a/{quote(doc.artifact_code, safe='')}")
-                if doc.artifact_code
+                _dalton_url(f"/a/{quote(art_code, safe='')}")
+                if art_code
                 else _dalton_url("/chat")
             )
     else:

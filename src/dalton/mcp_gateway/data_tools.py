@@ -21,9 +21,14 @@ All tools:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 from datetime import date, timedelta
+import functools
 import logging
+import socket
+import time
 from typing import Any, Literal
+import urllib.error
 from urllib.parse import quote
 
 from mcp.server.mcpserver import MCPServer
@@ -44,10 +49,12 @@ from src.dalton.mcp_gateway.guards import (
 )
 from src.dalton.mcp_gateway.research_client import (
     ResearchHostClient,
+    extract_research_document_page,
     get_research_host_client,
     load_mcp_gateway_plugins,
 )
 from src.dalton.mcp_gateway.server import current_mcp_principal
+from src.dalton.plugin_loader import load_extra_plugin_dalton_specs
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +63,68 @@ MAX_DAILY_BARS_LIMIT: int = 252
 MAX_FINANCIAL_PERIODS: int = 20
 MAX_MACRO_LIMIT: int = 252
 DEFAULT_SEC_FORM_TYPES: tuple[str, ...] = ("10-K", "10-Q", "8-K")
+
+_BLOCKING_IO_MAX_WORKERS: int = 8
+_BLOCKING_IO_TIMEOUT_SECONDS: float = 25.0
+_blocking_executor: concurrent.futures.ThreadPoolExecutor | None = None
+
+_BUILTIN_READABLE_LIBRARY_PREFIXES: frozenset[str] = frozenset(
+    {"wiki", "mail", "digest", "tmtb", "funda"}
+)
+
+
+def _get_blocking_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Return the dedicated bounded thread pool for synchronous upstream I/O."""
+    global _blocking_executor
+    if _blocking_executor is None:
+        _blocking_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_BLOCKING_IO_MAX_WORKERS,
+            thread_name_prefix="dalton-mcp-blocking",
+        )
+    return _blocking_executor
+
+
+async def _run_blocking(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _get_blocking_executor(),
+        functools.partial(fn, *args, **kwargs),
+    )
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(
+        exc.reason, (TimeoutError, socket.timeout)
+    ):
+        return True
+    return False
+
+
+def _readable_library_prefixes() -> frozenset[str]:
+    """Return document prefixes that ``/mcp/federated`` ``read`` can retrieve as text."""
+    prefixes = set(_BUILTIN_READABLE_LIBRARY_PREFIXES)
+    for spec in load_extra_plugin_dalton_specs():
+        rc = spec.research_connector
+        if rc is not None and rc.prefixes:
+            for pref in rc.prefixes:
+                clean_pref = str(pref or "").strip().rstrip(":").lower()
+                if clean_pref and clean_pref != "image":
+                    prefixes.add(clean_pref)
+    return frozenset(prefixes)
+
+
+def _is_fetchable_library_doc_id(doc_id: str) -> bool:
+    """Return True only when ``fetch('lib:' + doc_id)`` can read ``doc_id`` via federated read."""
+    clean = str(doc_id or "").strip()
+    if ":" not in clean:
+        return False
+    prefix, remainder = clean.split(":", 1)
+    prefix = prefix.strip().lower()
+    if not prefix or not remainder.strip():
+        return False
+    return prefix in _readable_library_prefixes()
 
 _PERIOD_TO_TRADING_DAYS: dict[str, int] = {
     "1w": 5,
@@ -156,6 +225,7 @@ def _normalize_federated_search_payload(
     *,
     requested_source: str,
     limit: int,
+    include_top_level_blocks: bool = True,
 ) -> dict[str, Any]:
     """Normalize ``/mcp/federated`` search output, preserving partial-timeout metadata."""
     source_status = payload.get("source_status")
@@ -175,8 +245,9 @@ def _normalize_federated_search_payload(
             if isinstance(item, dict):
                 raw_hits.append((item, str(item.get("source") or requested_source)))
 
-    # Include results from top-level per-source blocks returned by federated fanout.
-    if isinstance(source_status, dict):
+    # Include results from top-level per-source blocks returned by federated fanout
+    # (omitted for standard `search`, where only federated-readable local hits are fetchable).
+    if include_top_level_blocks and isinstance(source_status, dict):
         for src_name in source_status:
             block = payload.get(src_name)
             if isinstance(block, dict) and isinstance(block.get("results"), list):
@@ -240,6 +311,8 @@ async def _run_federated_search(
     ticker: str | None = None,
     date_from: str | None = None,
     limit: int = 10,
+    include_top_level_blocks: bool = True,
+    media: str | None = None,
 ) -> dict[str, Any]:
     cleaned_query = str(query or "").strip()
     cleaned_ticker = str(ticker).strip().upper() if ticker else None
@@ -257,8 +330,13 @@ async def _run_federated_search(
         arguments["ticker"] = cleaned_ticker
     if date_from and str(date_from).strip():
         arguments["start"] = str(date_from).strip()
+    params: dict[str, Any] = {}
     if clean_source != "all":
-        arguments["params"] = {"sources": [clean_source]}
+        params["sources"] = [clean_source]
+    if media:
+        params["media"] = media
+    if params:
+        arguments["params"] = params
 
     payload = await client.call_tool(
         "federated",
@@ -270,6 +348,7 @@ async def _run_federated_search(
         payload,
         requested_source=clean_source,
         limit=safe_limit,
+        include_top_level_blocks=include_top_level_blocks,
     )
 
 
@@ -323,78 +402,54 @@ async def _run_federated_read(
             retry_after_s=5,
         )
 
-    inner = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    page = extract_research_document_page(
+        payload,
+        offset_chars=safe_offset,
+        max_chars=safe_max,
+    )
+    primary = page["primary"]
+    meta_node = page["metadata"]
     prefix = clean_doc_id.split(":", 1)[0].strip().lower()
     source_name = str(
-        inner.get("source") or payload.get("source") or prefix
+        primary.get("source")
+        or meta_node.get("source")
+        or payload.get("source")
+        or prefix
     ).strip().lower()
     title = str(
-        inner.get("title")
+        primary.get("title")
+        or meta_node.get("title")
+        or primary.get("title_cn")
+        or meta_node.get("title_cn")
         or payload.get("title")
-        or inner.get("title_cn")
         or clean_doc_id
     ).strip()
     date_val = str(
-        inner.get("date")
-        or inner.get("publish_time")
+        primary.get("date")
+        or primary.get("publish_time")
+        or meta_node.get("date")
+        or meta_node.get("publish_time")
         or payload.get("date")
         or ""
     ).strip() or None
 
-    raw_text = ""
-    for candidate in (
-        inner.get("content"),
-        inner.get("text"),
-        inner.get("body"),
-        payload.get("content"),
-        payload.get("text"),
-    ):
-        if isinstance(candidate, str) and candidate:
-            raw_text = candidate
-            break
-
-    # If the upstream reader already honored offset/truncation, preserve its
-    # pagination cursor; otherwise slice the full body deterministically here.
-    upstream_sliced = (
-        isinstance(inner.get("offset"), int)
-        and int(inner["offset"]) == safe_offset
-        and (
-            "next_offset" in inner
-            or "next_offset_chars" in inner
-            or "truncated" in inner
-            or "has_more" in inner
-        )
-    )
-    if upstream_sliced:
-        text_slice = raw_text[:safe_max]
-        truncated = bool(
-            inner.get("truncated")
-            or inner.get("has_more")
-            or len(raw_text) > safe_max
-        )
-        raw_next = inner.get("next_offset_chars")
-        if raw_next is None:
-            raw_next = inner.get("next_offset")
-        next_offset = (
-            int(raw_next)
-            if isinstance(raw_next, int) and truncated
-            else (safe_offset + len(text_slice) if truncated else None)
-        )
-        out_offset = safe_offset
-    else:
-        sliced = slice_text(raw_text, offset_chars=safe_offset, max_chars=safe_max)
-        text_slice = sliced["slice"]
-        out_offset = sliced["offset_chars"]
-        next_offset = sliced["next_offset_chars"]
-        truncated = sliced["truncated"]
-
     metadata: dict[str, Any] = {}
-    raw_meta = inner.get("metadata") if isinstance(inner.get("metadata"), dict) else {}
-    for k, v in raw_meta.items():
+    for k, v in meta_node.items():
         if v is not None:
             metadata[str(k)] = v
-    for k in ("author", "publisher", "ticker", "tags", "url"):
-        val = inner.get(k) if inner.get(k) is not None else payload.get(k)
+    for k in (
+        "author",
+        "publisher",
+        "original_source",
+        "ticker",
+        "company",
+        "sector",
+        "tags",
+        "url",
+        "total_chars",
+        "content_chars",
+    ):
+        val = primary.get(k) if primary.get(k) is not None else payload.get(k)
         if val is not None and k not in metadata:
             metadata[k] = val
 
@@ -404,10 +459,10 @@ async def _run_federated_read(
         "title": title,
         "date": date_val,
         "metadata": metadata,
-        "content_slice": text_slice,
-        "offset_chars": out_offset,
-        "next_offset_chars": next_offset,
-        "truncated": truncated,
+        "content_slice": page["content_slice"],
+        "offset_chars": page["offset_chars"],
+        "next_offset_chars": page["next_offset_chars"],
+        "truncated": page["truncated"],
     }
 
 
@@ -839,13 +894,24 @@ async def _fetch_sec_filings_impl(
             else ["revenue", "net_income", "eps_diluted"]
         )
 
+        deadline = time.monotonic() + _BLOCKING_IO_TIMEOUT_SECONDS
+
+        def _remaining_budget() -> float:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("SEC XBRL request exceeded remaining timeout budget")
+            return rem
+
         def _load_facts() -> dict[str, Any]:
-            cik10, _ = sec_mod.resolve_cik(clean_symbol)
-            facts_json = sec_mod.fetch_company_facts(cik10)
-            try:
-                sub_json = sec_mod.fetch_submissions(cik10)
-            except Exception:
-                sub_json = None
+            cik10, _ = sec_mod.resolve_cik(clean_symbol, timeout=_remaining_budget())
+            facts_json = sec_mod.fetch_company_facts(cik10, timeout=_remaining_budget())
+            sub_json: dict[str, Any] | None = None
+            rem_sub = deadline - time.monotonic()
+            if rem_sub > 0:
+                try:
+                    sub_json = sec_mod.fetch_submissions(cik10, timeout=rem_sub)
+                except Exception:
+                    sub_json = None
             normalized = sec_mod.normalize_company_facts(
                 facts_json=facts_json,
                 ticker=clean_symbol,
@@ -862,9 +928,19 @@ async def _fetch_sec_filings_impl(
             }
 
         try:
-            return await asyncio.to_thread(_load_facts)
+            return await _run_blocking(_load_facts)
         except ValueError as exc:
             raise McpToolError("not_found", str(exc)) from exc
+        except Exception as exc:
+            if _is_timeout_exception(exc):
+                raise McpToolError(
+                    "timeout",
+                    "SEC XBRL 数据查询超时，请稍后重试。",
+                    retryable=True,
+                    retry_after_s=5,
+                    audit_status="timeout",
+                ) from exc
+            raise
 
     raise McpToolError(
         "invalid_argument",
@@ -900,25 +976,41 @@ async def _fetch_macro_data_impl(
             if start_date and str(start_date).strip()
             else (date.today() - timedelta(days=365)).isoformat()
         )
+        deadline = time.monotonic() + _BLOCKING_IO_TIMEOUT_SECONDS
         try:
             if clean_series.lower() in macro_mod.TREASURY_DATASETS:
-                res = await asyncio.to_thread(
+                res = await _run_blocking(
                     macro_mod.fetch_treasury_data,
                     dataset=clean_series.lower(),
                     start=eff_start,
                     end=today_iso,
                     limit=safe_limit,
+                    deadline=deadline,
                 )
             else:
-                res = await asyncio.to_thread(
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("FRED request exceeded timeout budget")
+                res = await _run_blocking(
                     macro_mod.fetch_fred_series,
                     series=clean_series.upper(),
                     start=eff_start,
                     end=today_iso,
                     limit=safe_limit,
+                    timeout=rem,
                 )
         except ValueError as exc:
             raise McpToolError("invalid_argument", str(exc)) from exc
+        except Exception as exc:
+            if _is_timeout_exception(exc):
+                raise McpToolError(
+                    "timeout",
+                    "宏观数据查询超时，请缩小日期范围或稍后重试。",
+                    retryable=True,
+                    retry_after_s=5,
+                    audit_status="timeout",
+                ) from exc
+            raise
 
         return {
             "action": "series",
@@ -937,13 +1029,19 @@ async def _fetch_macro_data_impl(
             else (date.today() - timedelta(days=30)).isoformat()
         )
 
+        deadline = time.monotonic() + _BLOCKING_IO_TIMEOUT_SECONDS
+
         async def _one_tenor(sid: str, label: str) -> dict[str, Any]:
-            res = await asyncio.to_thread(
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("Yield curve request exceeded timeout budget")
+            res = await _run_blocking(
                 macro_mod.fetch_fred_series,
                 series=sid,
                 start=eff_start,
                 end=today_iso,
                 limit=5,
+                timeout=rem,
             )
             valid = [r for r in (res.get("rows") or []) if r.get("value") is not None]
             latest = valid[-1] if valid else {}
@@ -1266,6 +1364,8 @@ def register_data_tools(
                 query=clean_query,
                 source="all",
                 limit=8,
+                include_top_level_blocks=False,
+                media="text",
             )
             reports_res, library_res = await asyncio.gather(
                 reports_task, library_task, return_exceptions=True
@@ -1301,7 +1401,7 @@ def register_data_tools(
                     if not isinstance(hit, dict):
                         continue
                     doc_id = str(hit.get("doc_id") or "").strip()
-                    if not doc_id:
+                    if not doc_id or not _is_fetchable_library_doc_id(doc_id):
                         continue
                     result_id = f"lib:{doc_id}"
                     if result_id in seen_ids:
@@ -1345,7 +1445,7 @@ def register_data_tools(
         clean_id = str(id or "").strip()
         prefix = clean_id.split(":", 1)[0].strip().lower() if ":" in clean_id else ""
         is_library = prefix == "lib"
-        tool_kind: Literal["read", "paid"] = "paid" if is_library else "read"
+        tool_kind: Literal["data", "paid"] = "paid" if is_library else "data"
         required_scope = "data:read agent:read"
         lib_source = ""
         if is_library:

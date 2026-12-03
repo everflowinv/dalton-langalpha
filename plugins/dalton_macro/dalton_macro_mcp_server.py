@@ -17,6 +17,7 @@ import csv
 import io
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -183,6 +184,7 @@ def fetch_fred_series(
     *,
     limit: int | None = None,
     fetch: Callable[[str], str] = _http_get_text,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Fetch a FRED or ALFRED macro series (pure/testable with injectable `fetch`)."""
     cleaned_series = str(series or "").strip()
@@ -209,7 +211,18 @@ def fetch_fred_series(
         else "https://fred.stlouisfed.org/graph/fredgraph.csv"
     )
     url = f"{base_url}?{urlencode(params)}"
-    rows = parse_fred_csv(fetch(url), cleaned_series, start_iso, end_iso, vintage_iso)
+    if timeout is not None:
+        eff_timeout = float(timeout)
+        if eff_timeout <= 0:
+            raise TimeoutError("FRED request deadline exceeded")
+        raw_csv = (
+            _http_get_text(url, timeout=min(25.0, eff_timeout))
+            if fetch is _http_get_text
+            else fetch(url)
+        )
+    else:
+        raw_csv = fetch(url)
+    rows = parse_fred_csv(raw_csv, cleaned_series, start_iso, end_iso, vintage_iso)
     if limit is not None:
         capped = max(1, int(limit))
         rows = rows[-capped:]
@@ -324,6 +337,8 @@ def fetch_treasury_data(
     limit: int | None = None,
     max_pages: int = _DEFAULT_MAX_TREASURY_PAGES,
     fetch: Callable[[str], str] = _http_get_text,
+    deadline: float | None = None,
+    timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Fetch official US Treasury Fiscal Data (`tga` or `debt`)."""
     ds_key = str(dataset or "").strip().lower()
@@ -334,6 +349,14 @@ def fetch_treasury_data(
     if start_iso > end_iso:
         raise ValueError("start must not be later than end")
 
+    eff_deadline: float | None
+    if deadline is not None:
+        eff_deadline = float(deadline)
+    elif timeout_s is not None:
+        eff_deadline = time.monotonic() + float(timeout_s)
+    else:
+        eff_deadline = None
+
     path, source_url = TREASURY_DATASETS[ds_key]
     merged: list[dict[str, Any]] = []
     request_urls: list[str] = []
@@ -341,6 +364,12 @@ def fetch_treasury_data(
     complete = True
     capped_pages = max(1, int(max_pages))
     for page_num in range(1, capped_pages + 1):
+        page_timeout: float | None = None
+        if eff_deadline is not None:
+            remaining = eff_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Treasury data pagination exceeded deadline")
+            page_timeout = min(25.0, remaining)
         query = {
             "filter": f"record_date:gte:{start_iso},record_date:lte:{end_iso}",
             "sort": "record_date",
@@ -349,7 +378,12 @@ def fetch_treasury_data(
         }
         url = TREASURY_BASE + path + "?" + urlencode(query)
         request_urls.append(url)
-        payload = json.loads(fetch(url))
+        raw_page = (
+            _http_get_text(url, timeout=page_timeout)
+            if fetch is _http_get_text and page_timeout is not None
+            else fetch(url)
+        )
+        payload = json.loads(raw_page)
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
             raise ValueError("Invalid Treasury data response")
         merged.extend(payload["data"])

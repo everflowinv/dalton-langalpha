@@ -293,9 +293,11 @@ async def test_research_host_request_carries_signed_caller_token_and_25s_timeout
 
 @pytest.mark.asyncio
 async def test_research_host_timeout_returns_structured_timeout_error(
+    monkeypatch: pytest.MonkeyPatch,
     patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
 ) -> None:
     """Upstream httpx.TimeoutException is converted to structured CallToolResult(isError=True)."""
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "test-admin-secret-timeout")
     fake_http = create_autospec(httpx.AsyncClient, instance=True)
     fake_http.post.side_effect = httpx.ReadTimeout("timed out")
 
@@ -312,6 +314,59 @@ async def test_research_host_timeout_returns_structured_timeout_error(
     assert is_err is True
     assert res["error"] == "timeout"
     assert res["retryable"] is True
+
+
+@pytest.mark.asyncio
+async def test_research_host_refuses_anonymous_call_when_caller_token_unavailable_or_empty_user(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """ResearchHostClient fails closed with service_unavailable (no HTTP request) when caller identity cannot be signed."""
+    fake_http = create_autospec(httpx.AsyncClient, instance=True)
+    client = research_client.ResearchHostClient(
+        base_url="http://127.0.0.1:8951",
+        http_client=fake_http,
+    )
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=client, load_plugins=False)
+
+    # 1. Missing admin signing secret -> sign_caller_token returns None -> service_unavailable, no request sent.
+    monkeypatch.delenv("DALTON_BRIDGE_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
+    with _bind_principal(_make_principal(user_id="ext-user-no-secret")):
+        is_err, res = await _call_tool(server, "research_search", {"query": "NVDA"})
+    assert is_err is True
+    assert res["error"] == "service_unavailable"
+    assert res["retryable"] is True
+    fake_http.post.assert_not_awaited()
+
+    # 2. Empty user_id -> service_unavailable, no request sent.
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "test-admin-secret-auth")
+    with pytest.raises(guards.McpToolError) as exc_empty:
+        await client.call_tool("federated", "search", {"query": "NVDA"}, user_id="   ")
+    assert exc_empty.value.error == "service_unavailable"
+    fake_http.post.assert_not_awaited()
+
+    # 3. user_id with whitespace causes sign_caller_token to sanitize `user` claim to "" -> rejected, no request sent.
+    with pytest.raises(guards.McpToolError) as exc_bad_user:
+        await client.call_tool("federated", "search", {"query": "NVDA"}, user_id="bad user\n")
+    assert exc_bad_user.value.error == "service_unavailable"
+    fake_http.post.assert_not_awaited()
+
+    # 4. Explicit stub returning a signed token whose payload has empty `user` -> rejected, no request sent.
+    empty_user_tok = research_client.sign_caller_token(
+        {"user": ""}, admin_token="test-admin-secret-auth"
+    )
+    assert empty_user_tok is not None
+    mock_signer = create_autospec(
+        research_client.sign_caller_token, return_value=empty_user_tok
+    )
+    monkeypatch.setattr(research_client, "sign_caller_token", mock_signer)
+    with _bind_principal(_make_principal(user_id="ext-user-valid")):
+        is_err2, res2 = await _call_tool(server, "research_search", {"query": "NVDA"})
+    assert is_err2 is True
+    assert res2["error"] == "service_unavailable"
+    fake_http.post.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -835,3 +890,635 @@ async def test_in_process_market_financials_sec_macro_and_plugin_connectors(
     ]
     assert ("estimates", "consensus", "ext-user-7") in called_routes
     assert ("cnhk", "filings", "ext-user-7") in called_routes
+
+
+# ---------------------------------------------------------------------------
+# 7. Round-2 review fixes: cnhk_filings quota guard, fetch dual quotas,
+#    real research-host payload parsing, search/fetch parity, upstream
+#    timeout budgets & bounded executor, and JSON-cap schema preservation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cnhk_filings_read_rejects_foreign_prefixes_and_never_calls_federated(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """cnhk_filings(read) rejects wiki:/alphaengine: prefixes so it cannot bypass paid quotas."""
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.return_value = {
+        "ok": True,
+        "status": "ok",
+        "title": "00700 Q3 Results",
+        "content": "CN/HK filing body text.",
+    }
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
+
+    with _bind_principal(_make_principal(user_id="ext-cnhk-guard")):
+        for bad_id in ("wiki:42", "alphaengine:ae-999", "mail:100", "cnhk:"):
+            is_err, res = await _call_tool(
+                server, "cnhk_filings", {"action": "read", "doc_id": bad_id}
+            )
+            assert is_err is True, f"expected rejection for {bad_id}"
+            assert res["error"] == "invalid_argument"
+
+        # Foreign prefixes must never invoke any research-host call.
+        mock_client.call_tool.assert_not_awaited()
+
+        # cnhk: prefix routes exclusively to the cnhk connector (never federated).
+        is_err_ok, res_ok = await _call_tool(
+            server,
+            "cnhk_filings",
+            {"action": "read", "symbol_or_code": "700.HK", "doc_id": "cnhk:00700-q3"},
+        )
+        assert is_err_ok is False
+        assert res_ok["content_slice"] == "CN/HK filing body text."
+
+    mock_client.call_tool.assert_awaited_once()
+    assert mock_client.call_tool.call_args.args[0] == "cnhk"
+    assert mock_client.call_tool.call_args.args[1] == "ask"
+
+
+@pytest.mark.asyncio
+async def test_fetch_enforces_independent_data_and_paid_daily_quotas_for_same_external_user(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """fetch uses kind='data' for pub/verdict/mon/doc/ws and kind='paid' for lib:, with separate daily quotas."""
+    monkeypatch.setitem(guards._DATA_PER_DAY, "external", 2)
+    monkeypatch.setenv("DALTON_MCP_EXTERNAL_PAID_DOC_DAILY_LIMIT", "1")
+
+    get_pub_mock = create_autospec(
+        agent_tools.pub_db.get_publication,
+        return_value={
+            "publication_id": "pub-1",
+            "workspace_id": "ws-1",
+            "user_id": "ext-dual-quota",
+            "title": "NVDA Report",
+            "ticker": "NVDA",
+            "audit_summary": {"summary": "Summary"},
+        },
+    )
+    ws_access_mock = create_autospec(
+        agent_tools.require_workspace_access,
+        return_value={"workspace_id": "ws-1", "user_id": "ext-dual-quota"},
+    )
+    pub_text_mock = create_autospec(
+        agent_tools._get_publication_text, return_value="Report text."
+    )
+    ws_file_mock = create_autospec(
+        agent_tools.workspace_files_crud.read_workspace_file,
+        return_value={"path": "notes.md", "content": "Workspace file text."},
+    )
+    monkeypatch.setattr(agent_tools.pub_db, "get_publication", get_pub_mock)
+    monkeypatch.setattr(agent_tools, "require_workspace_access", ws_access_mock)
+    monkeypatch.setattr(agent_tools, "_get_publication_text", pub_text_mock)
+    monkeypatch.setattr(
+        agent_tools.workspace_files_crud, "read_workspace_file", ws_file_mock
+    )
+
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.return_value = {
+        "ok": True,
+        "status": "ok",
+        "document": {
+            "document_id": "wiki:42",
+            "source": "company-wiki",
+            "title": "Wiki Note",
+            "date": "2026-11-20",
+            "content": "Wiki body.",
+            "offset": 0,
+            "next_offset": None,
+            "total_chars": 10,
+            "truncated": False,
+        },
+    }
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=False)
+
+    principal = _make_principal(user_id="ext-dual-quota")
+    with _bind_principal(principal):
+        # 1st & 2nd data fetches (pub: and ws:) consume daily data quota (2/2).
+        e1, _ = await _call_tool(server, "fetch", {"id": "pub:pub-1"})
+        e2, _ = await _call_tool(server, "fetch", {"id": "ws:ws-1:notes.md"})
+        assert e1 is False
+        assert e2 is False
+
+        # 3rd data fetch is blocked by daily data quota.
+        e3, r3 = await _call_tool(server, "fetch", {"id": "pub:pub-1"})
+        assert e3 is True
+        assert r3["error"] == "rate_limited"
+        assert r3["retryable"] is False
+
+        # Meanwhile paid fetch (lib:) still has its own 1/day quota and succeeds!
+        e4, r4 = await _call_tool(server, "fetch", {"id": "lib:wiki:42"})
+        assert e4 is False
+        assert r4["text"] == "Wiki body."
+
+        # 2nd paid fetch hits daily paid quota independently.
+        e5, r5 = await _call_tool(server, "fetch", {"id": "lib:wiki:42"})
+        assert e5 is True
+        assert r5["error"] == "rate_limited"
+        assert r5["retryable"] is False
+
+
+@pytest.mark.asyncio
+async def test_real_research_host_read_payloads_and_pagination_not_double_sliced(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """Wiki (`document`) and AlphaEngine (`data.structuredContent`) paged responses are parsed accurately without double-slicing."""
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+
+    async def _real_host_responses(
+        connector_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        user_id: str,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        del user_id, timeout_s
+        params = arguments.get("params") or {}
+        offset = int(params.get("offset") or 0)
+        if connector_id == "federated" and tool_name == "read":
+            # Exact shape from src/dalton/research_host/wiki_store.py:957-965
+            if offset == 1000:
+                return {
+                    "_sources": [],
+                    "ok": True,
+                    "status": "ok",
+                    "document": {
+                        "document_id": "wiki:42",
+                        "source": "company-wiki",
+                        "title": "NVDA Architecture Wiki",
+                        "date": "2026-11-12",
+                        "company": "NVDA",
+                        "tags": ["gpu", "ai"],
+                        "content": "WIKI_PAGE_TWO_BODY",
+                        "offset": 1000,
+                        "next_offset": 2000,
+                        "total_chars": 2500,
+                        "truncated": True,
+                    },
+                    "warnings": [],
+                }
+            return {
+                "_sources": [],
+                "ok": True,
+                "status": "ok",
+                "document": {
+                    "document_id": "wiki:42",
+                    "source": "company-wiki",
+                    "title": "NVDA Architecture Wiki",
+                    "date": "2026-11-12",
+                    "content": "WIKI_FINAL_TAIL",
+                    "offset": 2000,
+                    "next_offset": None,
+                    "total_chars": 2500,
+                    "truncated": False,
+                },
+                "warnings": [],
+            }
+        if connector_id == "alphaengine" and tool_name == "get_document":
+            # Exact shape from host_connectors/alphaengine.py:1097-1102 + server.mjs:1851-1863
+            if offset == 5000:
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "operation": "get_document",
+                    "first_open": False,
+                    "data": {
+                        "structuredContent": {
+                            "metadata": {
+                                "doc_id": "ae-999",
+                                "title": "NVDA Q3 FY26 Earnings Call",
+                                "publish_time": "2026-11-20T21:00:00Z",
+                            },
+                            "content_field": "auto",
+                            "content_chars": 12000,
+                            "offset": 5000,
+                            "returned_chars": 16,
+                            "text": "TRANSCRIPT_PAGE2",
+                            "next_offset": 10000,
+                            "complete": False,
+                        }
+                    },
+                }
+            return {
+                "ok": True,
+                "status": "ok",
+                "operation": "get_document",
+                "data": {
+                    "structuredContent": {
+                        "metadata": {
+                            "doc_id": "ae-999",
+                            "title": "NVDA Q3 FY26 Earnings Call",
+                            "publish_time": "2026-11-20T21:00:00Z",
+                        },
+                        "content_chars": 12000,
+                        "offset": 10000,
+                        "returned_chars": 15,
+                        "text": "TRANSCRIPT_TAIL",
+                        "next_offset": None,
+                        "complete": False,
+                    }
+                },
+            }
+        return {"ok": False, "status": "not_found"}
+
+    mock_client.call_tool.side_effect = _real_host_responses
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
+
+    with _bind_principal(_make_principal(user_id="ext-real-payload")):
+        # Wiki middle page (offset=1000) -> NOT double-sliced to ""
+        e_w1, w1 = await _call_tool(
+            server,
+            "research_read",
+            {"doc_id": "wiki:42", "offset_chars": 1000, "max_chars": 1000},
+        )
+        assert e_w1 is False
+        assert w1["title"] == "NVDA Architecture Wiki"
+        assert w1["source"] == "company-wiki"
+        assert w1["date"] == "2026-11-12"
+        assert w1["content_slice"] == "WIKI_PAGE_TWO_BODY"
+        assert w1["offset_chars"] == 1000
+        assert w1["next_offset_chars"] == 2000
+        assert w1["truncated"] is True
+
+        # Wiki last page (offset=2000)
+        e_w2, w2 = await _call_tool(
+            server,
+            "research_read",
+            {"doc_id": "wiki:42", "offset_chars": 2000, "max_chars": 1000},
+        )
+        assert e_w2 is False
+        assert w2["content_slice"] == "WIKI_FINAL_TAIL"
+        assert w2["offset_chars"] == 2000
+        assert w2["next_offset_chars"] is None
+        assert w2["truncated"] is False
+
+        # AlphaEngine transcript middle page (offset=5000) -> extracts data.structuredContent + metadata
+        e_t1, t1 = await _call_tool(
+            server,
+            "transcript_lookup",
+            {
+                "action": "get",
+                "transcript_id": "ae-999",
+                "offset_chars": 5000,
+                "max_chars": 5000,
+            },
+        )
+        assert e_t1 is False
+        assert t1["title"] == "NVDA Q3 FY26 Earnings Call"
+        assert t1["publish_time"] == "2026-11-20T21:00:00Z"
+        assert t1["content_slice"] == "TRANSCRIPT_PAGE2"
+        assert t1["offset_chars"] == 5000
+        assert t1["next_offset_chars"] == 10000
+        assert t1["truncated"] is True
+
+        # AlphaEngine transcript last page (offset=10000, complete=False, next_offset=None)
+        e_t2, t2 = await _call_tool(
+            server,
+            "transcript_lookup",
+            {
+                "action": "get",
+                "transcript_id": "ae-999",
+                "offset_chars": 10000,
+                "max_chars": 5000,
+            },
+        )
+        assert e_t2 is False
+        assert t2["content_slice"] == "TRANSCRIPT_TAIL"
+        assert t2["offset_chars"] == 10000
+        assert t2["next_offset_chars"] is None
+        assert t2["truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_search_only_returns_fetchable_library_ids_and_fetch_reads_legacy_shared_doc(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """search filters out non-fetchable library IDs and fetch reads legacy non-HTML shared docs via web resolver."""
+    uid = "ext-parity-user"
+    now = datetime.now(timezone.utc)
+    legacy_art_id = str(uuid4())
+    legacy_mon = MonitorRecord(
+        monitor_id=str(uuid4()),
+        slug="nvda-legacy-memo",
+        artifact_id=legacy_art_id,
+        owner_user_id=uid,
+        title="NVDA Legacy Shared Memo",
+        category="tech",
+        sort_order=0,
+        visibility="public",
+        published_seq=3,
+        keep_updated=False,
+        source_kind="workspace",
+        source_ref=None,
+        acl_revision=1,
+        created_at=now,
+        updated_at=now,
+        artifact_code="legacy-code-1",
+        workspace_id=str(uuid4()),
+        entry_path="notes/memo.md",
+        owner_name="Owner",
+        owner_email="owner@example.com",
+        member_user_ids=(),
+    )
+
+    # Mock list_visible_reports_and_cards dependencies (returns the legacy shared doc)
+    monkeypatch.setattr(
+        agent_tools.ws_db,
+        "get_workspaces_for_user",
+        create_autospec(agent_tools.ws_db.get_workspaces_for_user, return_value=([], 0)),
+    )
+    monkeypatch.setattr(
+        agent_tools.verdict_db,
+        "list_user_verdicts",
+        create_autospec(agent_tools.verdict_db.list_user_verdicts, return_value=[]),
+    )
+    monkeypatch.setattr(
+        agent_tools.monitor_service,
+        "list_monitors_for_user",
+        create_autospec(agent_tools.monitor_service.list_monitors_for_user, return_value=[]),
+    )
+    monkeypatch.setattr(
+        agent_tools.shared_documents,
+        "list_shared_documents_for_user",
+        create_autospec(
+            agent_tools.shared_documents.list_shared_documents_for_user,
+            return_value=[
+                {
+                    "doc_id": legacy_mon.monitor_id,
+                    "artifact_id": legacy_art_id,
+                    "artifact_code": legacy_mon.artifact_code,
+                    "title": legacy_mon.title,
+                    "entry_path": legacy_mon.entry_path,
+                    "visibility": "public",
+                    "owner_user_id": uid,
+                    "updated_at": now.isoformat(),
+                }
+            ],
+        ),
+    )
+    # New table has no row -> web resolver falls back to legacy non-HTML monitor!
+    monkeypatch.setattr(
+        agent_tools.shared_documents,
+        "get_shared_document_by_artifact_id",
+        create_autospec(
+            agent_tools.shared_documents.get_shared_document_by_artifact_id,
+            return_value=None,
+        ),
+    )
+    monkeypatch.setattr(
+        agent_tools.shared_documents.monitor_db,
+        "get_monitor_by_artifact_id",
+        create_autospec(
+            agent_tools.shared_documents.monitor_db.get_monitor_by_artifact_id,
+            return_value=legacy_mon,
+        ),
+    )
+    monkeypatch.setattr(
+        agent_tools,
+        "_read_artifact_entry_text",
+        create_autospec(
+            agent_tools._read_artifact_entry_text,
+            return_value="# Legacy Memo\n\nStill readable via fetch.",
+        ),
+    )
+
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.return_value = {
+        "ok": True,
+        "status": "ok",
+        "results": [
+            {
+                "document_id": "wiki:nvda-1",
+                "source": "company-wiki",
+                "title": "Readable Wiki Doc",
+            },
+            {
+                "document_id": "image:99",
+                "source": "company-wiki",
+                "title": "Non-text Image Hit",
+            },
+            {
+                "document_id": "alphaengine:ae-777",
+                "source": "alphaengine",
+                "title": "Unreadable In Federated Read",
+            },
+        ],
+        "alphaengine": {
+            "ok": True,
+            "status": "ok",
+            "results": [{"doc_id": "ae-888", "title": "Top-level AE Block Hit"}],
+        },
+        "guidepoint": {
+            "ok": True,
+            "status": "ok",
+            "results": [{"id": "library_ts:gp-1", "title": "Top-level GP Block Hit"}],
+        },
+        "source_status": {
+            "company-wiki": {"ok": True, "status": "ok", "count": 2},
+            "alphaengine": {"ok": True, "status": "ok", "count": 1},
+            "guidepoint": {"ok": True, "status": "ok", "count": 1},
+        },
+    }
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=False)
+
+    with _bind_principal(_make_principal(user_id=uid)):
+        e_s, s_res = await _call_tool(server, "search", {"query": "NVDA"})
+        assert e_s is False
+        ids = [r["id"] for r in s_res["results"]]
+        assert f"doc:{legacy_art_id}" in ids
+        assert "lib:wiki:nvda-1" in ids
+        # Non-fetchable library IDs MUST NOT be emitted by search.
+        assert "lib:image:99" not in ids
+        assert "lib:alphaengine:ae-777" not in ids
+        assert "lib:alphaengine:ae-888" not in ids
+        assert "lib:library_ts:gp-1" not in ids
+
+        # Legacy shared doc found by search MUST be readable by fetch!
+        e_f, f_res = await _call_tool(server, "fetch", {"id": f"doc:{legacy_art_id}"})
+        assert e_f is False
+        assert f_res["id"] == f"doc:{legacy_art_id}"
+        assert f_res["title"] == "NVDA Legacy Shared Memo"
+        assert "Still readable via fetch." in f_res["text"]
+
+
+@pytest.mark.asyncio
+async def test_sec_xbrl_and_treasury_enforce_remaining_deadlines_in_bounded_executor(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """SEC XBRL and Treasury pagination honor remaining-time budgets and run on the bounded blocking executor."""
+    import threading
+    import time as _time
+
+    from plugins.dalton_macro import dalton_macro_mcp_server as macro_mod
+    from plugins.dalton_sec import dalton_sec_mcp_server as sec_mod
+
+    monkeypatch.setattr(data_tools, "_BLOCKING_IO_TIMEOUT_SECONDS", 0.5)
+
+    # 1. SEC XBRL: runs on dedicated bounded executor and passes remaining timeout <= 0.5s.
+    seen_threads: list[str] = []
+    seen_timeouts: list[float] = []
+
+    def _fake_resolve(ticker_or_cik: str, *, timeout: float | None = None) -> tuple[str, str]:
+        seen_threads.append(threading.current_thread().name)
+        assert timeout is not None and 0 < timeout <= 0.5
+        seen_timeouts.append(timeout)
+        _time.sleep(0.05)
+        return ("0001045810", "NVIDIA CORP")
+
+    def _fake_facts(cik10: str, *, timeout: float | None = None) -> dict[str, Any]:
+        seen_threads.append(threading.current_thread().name)
+        assert timeout is not None and 0 < timeout < seen_timeouts[0]
+        seen_timeouts.append(timeout)
+        raise TimeoutError("SEC facts timed out within remaining budget")
+
+    sub_mock = create_autospec(sec_mod.fetch_submissions)
+    monkeypatch.setattr(sec_mod, "resolve_cik", create_autospec(sec_mod.resolve_cik, side_effect=_fake_resolve))
+    monkeypatch.setattr(sec_mod, "fetch_company_facts", create_autospec(sec_mod.fetch_company_facts, side_effect=_fake_facts))
+    monkeypatch.setattr(sec_mod, "fetch_submissions", sub_mock)
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, load_plugins=False)
+
+    with _bind_principal(_make_principal(user_id="ext-deadline-user")):
+        e_sec, r_sec = await _call_tool(
+            server, "sec_filings", {"action": "xbrl_facts", "symbol": "NVDA"}
+        )
+
+    assert e_sec is True
+    assert r_sec["error"] == "timeout"
+    assert all(name.startswith("dalton-mcp-blocking") for name in seen_threads)
+    sub_mock.assert_not_called()
+
+    # 2. Treasury pagination loop shares one total deadline and stops before page 2 once expired.
+    pages_requested: list[str] = []
+
+    def _slow_treasury_http(url: str, *, timeout: float = 25.0) -> str:
+        pages_requested.append(url)
+        assert 0 < timeout <= 0.5
+        _time.sleep(0.6)  # Exceeds the 0.5s total budget during page 1
+        return json.dumps(
+            {
+                "data": [
+                    {
+                        "record_date": "2026-11-01",
+                        "account_type": "Treasury General Account (TGA) Closing Balance",
+                        "open_today_bal": "800000",
+                    }
+                ],
+                "meta": {"total-pages": 5},
+            }
+        )
+
+    monkeypatch.setattr(
+        macro_mod,
+        "_http_get_text",
+        create_autospec(macro_mod._http_get_text, side_effect=_slow_treasury_http),
+    )
+    # Re-bind default fetch argument via monkeypatch wrapper so fetch_treasury_data uses patched _http_get_text.
+    orig_fetch_treasury = macro_mod.fetch_treasury_data
+
+    def _wrapped_treasury(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs.setdefault("fetch", macro_mod._http_get_text)
+        return orig_fetch_treasury(*args, **kwargs)
+
+    monkeypatch.setattr(
+        macro_mod,
+        "fetch_treasury_data",
+        create_autospec(orig_fetch_treasury, side_effect=_wrapped_treasury),
+    )
+
+    with _bind_principal(_make_principal(user_id="ext-deadline-user")):
+        e_tr, r_tr = await _call_tool(
+            server,
+            "get_macro_data",
+            {"action": "series", "series_id": "tga", "start_date": "2026-11-01"},
+        )
+
+    assert e_tr is True
+    assert r_tr["error"] == "timeout"
+    # Pagination loop MUST stop before requesting page 2 once the total deadline elapsed.
+    assert len(pages_requested) == 1
+
+
+def test_enforce_response_cap_bounds_final_json_length_and_preserves_schema() -> None:
+    """_enforce_response_cap bounds final JSON strictly <= MAX_RESPONSE_CHARS and preserves collection schemas without `preview`."""
+    # 1. Oversized `rows` containing heavy JSON escaping (quotes & backslashes)
+    heavy_rows_payload = {
+        "action": "daily_bars",
+        "symbol": "NVDA",
+        "rows": [
+            {"date": f"2026-01-{i % 28 + 1:02d}", "note": ('"\\' * 300)}
+            for i in range(60)
+        ],
+        "count": 60,
+    }
+    capped_rows, rows_len = guards._enforce_response_cap(heavy_rows_payload)
+    serialized_rows = json.dumps(capped_rows, ensure_ascii=False, default=str)
+    assert len(serialized_rows) == rows_len <= guards.MAX_RESPONSE_CHARS
+    assert "preview" not in capped_rows
+    assert capped_rows["symbol"] == "NVDA"
+    assert isinstance(capped_rows["rows"], list)
+    assert 0 < len(capped_rows["rows"]) < 60
+    assert capped_rows["count"] == len(capped_rows["rows"])
+    assert capped_rows["truncated"] is True
+
+    # 2. Oversized `hits` (research_search)
+    heavy_hits_payload = {
+        "source": "all",
+        "status": "ok",
+        "hits": [
+            {"doc_id": f"wiki:{i}", "title": "T" * 100, "snippet": "S" * 800}
+            for i in range(60)
+        ],
+        "partial_sources_timed_out": [],
+    }
+    capped_hits, hits_len = guards._enforce_response_cap(heavy_hits_payload)
+    assert len(json.dumps(capped_hits, ensure_ascii=False, default=str)) == hits_len <= guards.MAX_RESPONSE_CHARS
+    assert "preview" not in capped_hits
+    assert isinstance(capped_hits["hits"], list) and 0 < len(capped_hits["hits"]) < 60
+    assert capped_hits["truncated"] is True
+
+    # 3. Oversized `results` (standard search)
+    heavy_results_payload = {
+        "results": [
+            {"id": f"lib:wiki:{i}", "title": "Title " + ('"' * 400), "url": "https://dalton.example.com/x"}
+            for i in range(50)
+        ]
+    }
+    capped_res, res_len = guards._enforce_response_cap(heavy_results_payload)
+    assert len(json.dumps(capped_res, ensure_ascii=False, default=str)) == res_len <= guards.MAX_RESPONSE_CHARS
+    assert "preview" not in capped_res
+    assert isinstance(capped_res["results"], list) and 0 < len(capped_res["results"]) < 50
+    assert capped_res["truncated"] is True
+
+    # 4. Text field full of quotes whose escaped JSON length is 2x its Python length
+    escaped_text_payload = {"content_slice": '"' * 20_000, "offset_chars": 0}
+    capped_txt, txt_len = guards._enforce_response_cap(escaped_text_payload)
+    assert len(json.dumps(capped_txt, ensure_ascii=False, default=str)) == txt_len <= guards.MAX_RESPONSE_CHARS
+    assert "preview" not in capped_txt
+    assert "content_slice" in capped_txt
+    assert capped_txt["truncated"] is True
+    assert capped_txt["next_offset_chars"] == len(capped_txt["content_slice"])

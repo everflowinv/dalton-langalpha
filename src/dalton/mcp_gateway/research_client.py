@@ -10,6 +10,7 @@ Core-universal module (zero deployment-specific or single-vendor identifiers):
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -28,7 +29,7 @@ from uuid import uuid4
 import httpx
 
 from src.dalton.capabilities import CapabilityId, effective_capabilities
-from src.dalton.mcp_gateway.guards import McpToolError
+from src.dalton.mcp_gateway.guards import MAX_SLICE_CHARS, McpToolError, slice_text
 from src.dalton.plugin_loader import DALTON_EXTENSION_NAMESPACE, iter_extra_plugin_dirs
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.sandbox_caller_identity import sign_caller_token
@@ -49,22 +50,64 @@ _CONNECTOR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _research_host_client_singleton: ResearchHostClient | None = None
 
 
+def _extract_signed_caller_user(token: str) -> str:
+    """Decode the payload segment of a signed caller token and return its ``user`` claim."""
+    raw = str(token or "").strip()
+    parts = raw.split(".")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return ""
+    payload_b64 = parts[0]
+    padded = payload_b64 + "=" * ((4 - len(payload_b64) % 4) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except Exception:
+        return ""
+    if not isinstance(claims, dict):
+        return ""
+    return str(claims.get("user") or "").strip()
+
+
 def build_research_host_headers(
     *,
-    user_id: str | None = None,
+    user_id: str,
     mcp_token: str | None = None,
     timeout_s: float = RESEARCH_HOST_TIMEOUT_SECONDS,
 ) -> dict[str, str]:
     """Build JSON-RPC request headers for ``dalton-research-host``.
 
-    Signs ``X-Dalton-Caller-Token`` via ``sign_caller_token({"user": user_id})``
-    whenever ``user_id`` is provided so the research host attributes rate limits,
-    access policy, and audit logs to the authenticated MCP user.
+    Requires a non-empty ``user_id`` and a successfully signed
+    ``X-Dalton-Caller-Token`` whose embedded ``user`` claim is non-empty.
+    Raises ``McpToolError("service_unavailable", ...)`` rather than issuing an
+    anonymous upstream request.
     """
+    cleaned_user = str(user_id or "").strip()
+    if not cleaned_user:
+        raise McpToolError(
+            "service_unavailable",
+            "研究库调用者身份缺失，服务暂不可用。",
+            retryable=True,
+            retry_after_s=15,
+        )
+
+    signed = sign_caller_token(
+        {"user": cleaned_user},
+        exp=int(time.time()) + CALLER_TOKEN_TTL_SECONDS,
+    )
+    if not signed or not _extract_signed_caller_user(signed):
+        logger.warning("Refusing anonymous research-host call: caller token signing failed or user claim empty")
+        raise McpToolError(
+            "service_unavailable",
+            "研究库调用者身份令牌签发暂不可用，请稍后重试。",
+            retryable=True,
+            retry_after_s=15,
+        )
+
     headers: dict[str, str] = {
         "Content-Type": "application/json",
         "Accept": "application/json",
         "X-Dalton-Request-Timeout-Ms": str(max(1_000, int(float(timeout_s) * 1000))),
+        "X-Dalton-Caller-Scope": "per-request",
+        "X-Dalton-Caller-Token": signed,
     }
     token = (
         str(mcp_token).strip()
@@ -73,17 +116,134 @@ def build_research_host_headers(
     )
     if token:
         headers["Authorization"] = f"Bearer {token}"
-
-    cleaned_user = str(user_id or "").strip()
-    if cleaned_user:
-        signed = sign_caller_token(
-            {"user": cleaned_user},
-            exp=int(time.time()) + CALLER_TOKEN_TTL_SECONDS,
-        )
-        if signed:
-            headers["X-Dalton-Caller-Scope"] = "per-request"
-            headers["X-Dalton-Caller-Token"] = signed
     return headers
+
+
+def extract_research_document_page(
+    payload: Mapping[str, Any],
+    *,
+    offset_chars: int,
+    max_chars: int,
+) -> dict[str, Any]:
+    """Extract body, metadata, and pagination cursor from real ``dalton-research-host`` payloads.
+
+    Supports both:
+    - Local library / Wiki / mail / digest / tmtb / funda / wxmp responses where
+      body and pagination fields live under ``payload["document"]``.
+    - Structured connector responses where body, ``metadata``, and pagination
+      fields live under ``payload["data"]["structuredContent"]``.
+    - Direct ``payload["data"]`` or flat ``payload`` shapes as fallbacks.
+
+    When the host has already paginated the document (carries an integer ``offset``
+    alongside pagination fields such as ``next_offset``, ``truncated``, ``has_more``,
+    ``returned_chars``, ``content_chars``, ``total_chars``, or ``complete``), this
+    function uses the returned page directly without re-slicing at ``offset_chars``.
+    """
+    safe_offset = max(0, int(offset_chars))
+    safe_max = max(1, min(int(max_chars), MAX_SLICE_CHARS))
+
+    doc_node = payload.get("document") if isinstance(payload.get("document"), dict) else None
+    data_node = payload.get("data") if isinstance(payload.get("data"), dict) else None
+    sc_node = (
+        data_node.get("structuredContent")
+        if isinstance(data_node, dict) and isinstance(data_node.get("structuredContent"), dict)
+        else None
+    )
+
+    if doc_node is not None:
+        primary: dict[str, Any] = doc_node
+    elif sc_node is not None:
+        primary = sc_node
+    elif data_node is not None:
+        primary = data_node
+    else:
+        primary = dict(payload)
+
+    meta_node = primary.get("metadata") if isinstance(primary.get("metadata"), dict) else {}
+
+    search_containers: list[Mapping[str, Any]] = [primary]
+    for extra in (data_node, payload):
+        if isinstance(extra, Mapping) and extra is not primary:
+            search_containers.append(extra)
+
+    raw_text = ""
+    for container in search_containers:
+        for text_key in ("content", "text", "body"):
+            candidate = container.get(text_key)
+            if isinstance(candidate, str) and candidate:
+                raw_text = candidate
+                break
+        if raw_text:
+            break
+
+    page_container: Mapping[str, Any] | None = None
+    _PAGE_CURSOR_KEYS = (
+        "next_offset",
+        "next_offset_chars",
+        "truncated",
+        "has_more",
+        "complete",
+        "returned_chars",
+        "total_chars",
+        "content_chars",
+    )
+    for container in search_containers:
+        raw_off = container.get("offset")
+        if raw_off is None:
+            raw_off = container.get("offset_chars")
+        if (
+            isinstance(raw_off, int)
+            and not isinstance(raw_off, bool)
+            and any(k in container for k in _PAGE_CURSOR_KEYS)
+        ):
+            page_container = container
+            break
+
+    if page_container is not None:
+        host_offset = int(
+            page_container["offset"]
+            if "offset" in page_container
+            else page_container["offset_chars"]
+        )
+        text_slice = raw_text[:safe_max]
+        locally_trimmed = len(raw_text) > safe_max
+        if locally_trimmed:
+            truncated = True
+            next_offset: int | None = host_offset + len(text_slice)
+        else:
+            raw_next = (
+                page_container.get("next_offset_chars")
+                if "next_offset_chars" in page_container
+                else page_container.get("next_offset")
+            )
+            if isinstance(raw_next, int) and not isinstance(raw_next, bool):
+                truncated = True
+                next_offset = raw_next
+            elif (
+                page_container.get("truncated") is True
+                or page_container.get("has_more") is True
+            ):
+                truncated = True
+                next_offset = host_offset + len(text_slice)
+            else:
+                truncated = False
+                next_offset = None
+        out_offset = host_offset
+    else:
+        sliced = slice_text(raw_text, offset_chars=safe_offset, max_chars=safe_max)
+        text_slice = sliced["slice"]
+        out_offset = sliced["offset_chars"]
+        next_offset = sliced["next_offset_chars"]
+        truncated = sliced["truncated"]
+
+    return {
+        "primary": primary,
+        "metadata": meta_node,
+        "content_slice": text_slice,
+        "offset_chars": out_offset,
+        "next_offset_chars": next_offset,
+        "truncated": truncated,
+    }
 
 
 def _extract_mcp_payload(body: Any) -> dict[str, Any]:
@@ -170,7 +330,7 @@ class ResearchHostClient:
         tool_name: str,
         arguments: dict[str, Any],
         *,
-        user_id: str | None = None,
+        user_id: str,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Invoke ``POST /mcp/{connector_id}`` ``tools/call`` with caller identity headers."""
@@ -560,6 +720,7 @@ __all__ = [
     "ResearchHostClient",
     "build_research_host_headers",
     "discover_mcp_gateway_plugins",
+    "extract_research_document_page",
     "get_research_host_client",
     "load_mcp_gateway_plugins",
     "reset_research_host_client",
