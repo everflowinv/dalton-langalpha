@@ -31,7 +31,11 @@ from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
+<<<<<<< HEAD
 from redis.exceptions import RedisError
+=======
+import pydantic_core
+>>>>>>> refs/lanes/l196
 
 from src.dalton.access_tiers import get_user_tier, is_internal_tier
 from src.dalton.mcp_gateway.server import (
@@ -690,55 +694,412 @@ def extract_markdown_toc_and_section(
     return toc, text[start_pos:end_pos].strip()
 
 
+_PRIMARY_BODY_FIELDS: tuple[str, ...] = (
+    "content",
+    "content_slice",
+    "answer_slice",
+    "text",
+    "output_preview",
+)
+_PRIMARY_TEXT_FIELDS: tuple[str, ...] = (
+    *_PRIMARY_BODY_FIELDS,
+    "summary",
+)
+_AUXILIARY_LIST_FIELDS: tuple[str, ...] = (
+    "toc",
+    "available_sections",
+)
+_ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_QUARTER_PERIOD_RE = re.compile(r"^\d{4}Q[1-4]$")
+_SERIES_DATE_KEYS: tuple[str, ...] = (
+    "observation_date",
+    "record_date",
+    "date",
+    "timestamp",
+    "datetime",
+    "period_end",
+    "end",
+    "filed",
+    "calendar_period",
+)
+_PRIORITY_LIST_FIELDS: tuple[str, ...] = (
+    "rows",
+    "hits",
+    "results",
+    "items",
+    "filings",
+    "quotes",
+    "transcripts",
+    "consensus_rows",
+    "entries",
+    "executions",
+    "holdings",
+    "watchlists",
+    "deliverables",
+    "maturities",
+    "available_sections",
+    "toc",
+    "indices",
+    "sectors",
+)
+_PRIORITY_DICT_FIELDS: tuple[str, ...] = (
+    "concepts",
+    "series",
+    "snapshot",
+    "metadata",
+)
+_PRESERVED_SCALAR_KEYS: frozenset[str] = frozenset(
+    {
+        "action",
+        "status",
+        "symbol",
+        "id",
+        "doc_id",
+        "item_id",
+        "source",
+        "statement",
+        "period",
+        "currency",
+        "view",
+        "market",
+        "series_id",
+        "workspace_id",
+        "path",
+        "dalton_url",
+        "url",
+        "offset_chars",
+        "next_offset_chars",
+        "has_more",
+        "truncated",
+        "count",
+    }
+)
+
+
+def _serialize_mcp_json(payload: Any) -> str:
+    """Serialize ``payload`` identically to MCP SDK's unstructured TextContent block."""
+    return pydantic_core.to_json(payload, fallback=str, indent=2).decode()
+
+
+def _json_len(payload: Any) -> int:
+    return len(_serialize_mcp_json(payload))
+
+
+def _extract_item_date_key(item: Any, *, date_col_idx: int | None) -> str | None:
+    if isinstance(item, dict):
+        for dk in _SERIES_DATE_KEYS:
+            val = item.get(dk)
+            if isinstance(val, str):
+                s = val.strip()
+                if _ISO_DATE_PREFIX_RE.match(s) or _QUARTER_PERIOD_RE.match(s):
+                    return s
+        return None
+    if isinstance(item, (list, tuple)) and item:
+        idx = date_col_idx if date_col_idx is not None else 0
+        if 0 <= idx < len(item) and isinstance(item[idx], str):
+            s = item[idx].strip()
+            if _ISO_DATE_PREFIX_RE.match(s) or _QUARTER_PERIOD_RE.match(s):
+                return s
+    return None
+
+
+def _is_ascending_time_series(result: dict[str, Any], items: list[Any]) -> bool:
+    if len(items) < 2:
+        return False
+    date_col_idx: int | None = None
+    cols = result.get("columns")
+    if isinstance(cols, list):
+        for idx, col in enumerate(cols):
+            if isinstance(col, str) and col.strip().lower() in _SERIES_DATE_KEYS:
+                date_col_idx = idx
+                break
+    dates: list[str] = []
+    for item in items:
+        dk = _extract_item_date_key(item, date_col_idx=date_col_idx)
+        if dk is None:
+            return False
+        dates.append(dk)
+    return dates[0] < dates[-1] and all(a <= b for a, b in zip(dates, dates[1:]))
+
+
+def _shrink_string_field_to_fit(
+    result: dict[str, Any],
+    key: str,
+    *,
+    update_offset: bool,
+) -> int:
+    val = result.get(key)
+    if not isinstance(val, str) or not val:
+        return _json_len(result)
+    result["truncated"] = True
+    has_offset = (
+        update_offset
+        and isinstance(result.get("offset_chars"), int)
+        and not isinstance(result.get("offset_chars"), bool)
+    )
+    offset_base = int(result["offset_chars"]) if has_offset else 0
+
+    def _apply(keep: int) -> int:
+        result[key] = val[:keep]
+        if has_offset:
+            result["next_offset_chars"] = (offset_base + keep) if keep > 0 else None
+        return _json_len(result)
+
+    if _apply(0) > MAX_RESPONSE_CHARS:
+        return _json_len(result)
+
+    lo, hi = 0, len(val)
+    best = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if _apply(mid) <= MAX_RESPONSE_CHARS:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return _apply(best)
+
+
+def _compact_nested_item(value: Any, *, max_str: int = 256, max_list: int = 8) -> Any:
+    if isinstance(value, str):
+        return value[:max_str] if len(value) > max_str else value
+    if isinstance(value, list):
+        if max_list <= 0:
+            sliced: list[Any] = []
+        elif len(value) > max_list:
+            sliced = (
+                value[-max_list:]
+                if _is_ascending_time_series({}, value)
+                else value[:max_list]
+            )
+        else:
+            sliced = value
+        return [
+            _compact_nested_item(el, max_str=max_str, max_list=max_list)
+            for el in sliced
+        ]
+    if isinstance(value, dict):
+        return {
+            k: _compact_nested_item(v, max_str=max_str, max_list=max_list)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _shrink_list_field_to_fit(result: dict[str, Any], key: str) -> int:
+    orig = result.get(key)
+    if not isinstance(orig, list) or not orig:
+        return _json_len(result)
+    orig_list = list(orig)
+    sync_count = (
+        isinstance(result.get("count"), int)
+        and not isinstance(result.get("count"), bool)
+        and result["count"] == len(orig_list)
+    )
+    keep_tail = _is_ascending_time_series(result, orig_list)
+    result["truncated"] = True
+    if "has_more" in result:
+        result["has_more"] = True
+
+    def _apply(keep: int) -> int:
+        if keep <= 0:
+            result[key] = []
+        elif keep_tail:
+            result[key] = orig_list[-keep:]
+        else:
+            result[key] = orig_list[:keep]
+        if sync_count:
+            result["count"] = keep
+        return _json_len(result)
+
+    # Binary search for the largest slice (tail for ascending time series, prefix otherwise) that fits.
+    if _apply(0) <= MAX_RESPONSE_CHARS:
+        lo, hi = 0, len(orig_list)
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if _apply(mid) <= MAX_RESPONSE_CHARS:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best > 0:
+            return _apply(best)
+        # Even a single element exceeded the cap (e.g. overview dict): try compacting the most relevant item.
+        fallback_item = orig_list[-1] if keep_tail else orig_list[0]
+        compacted_item = _compact_nested_item(fallback_item)
+        result[key] = [compacted_item]
+        if sync_count:
+            result["count"] = 1
+        cur_len = _json_len(result)
+        if cur_len <= MAX_RESPONSE_CHARS:
+            return cur_len
+        return _apply(0)
+
+    return _apply(0)
+
+
+def _shrink_dict_field_to_fit(result: dict[str, Any], key: str) -> int:
+    orig = result.get(key)
+    if not isinstance(orig, dict) or not orig:
+        return _json_len(result)
+    result["truncated"] = True
+
+    # First pass: shrink nested lists/strings inside dict values while preserving keys.
+    working = dict(orig)
+    for dk, dv in list(working.items()):
+        if isinstance(dv, list) and dv:
+            working[dk] = _compact_nested_item(dv, max_str=160, max_list=4)
+        elif isinstance(dv, dict) and dv:
+            working[dk] = _compact_nested_item(dv, max_str=160, max_list=4)
+        elif isinstance(dv, str) and len(dv) > 256:
+            working[dk] = dv[:256]
+    result[key] = working
+    cur_len = _json_len(result)
+    if cur_len <= MAX_RESPONSE_CHARS:
+        return cur_len
+
+    # Second pass: trim dict entries from the tail via binary search while keeping the dict key.
+    items = list(working.items())
+
+    def _apply(keep: int) -> int:
+        result[key] = dict(items[:keep])
+        return _json_len(result)
+
+    if _apply(0) > MAX_RESPONSE_CHARS:
+        return _json_len(result)
+
+    lo, hi = 0, len(items)
+    best = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if _apply(mid) <= MAX_RESPONSE_CHARS:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return _apply(best)
+
+
 def _enforce_response_cap(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """Ensure JSON-serialized response stays strictly <= ``MAX_RESPONSE_CHARS``."""
-    serialized = json.dumps(payload, ensure_ascii=False, default=str)
-    if len(serialized) <= MAX_RESPONSE_CHARS:
-        return payload, len(serialized)
+    """Ensure final MCP-serialized JSON response stays strictly <= ``MAX_RESPONSE_CHARS``.
+
+    Preserves the tool's declared return structure (never replaces the payload
+    with a ``preview`` wrapper): shrinks auxiliary collections (such as ``toc``
+    and ``available_sections``), summary text, list/dict collections (retaining
+    the newest records for ascending time series), and non-body strings BEFORE
+    shrinking primary paginated body text so body slices remain non-empty and
+    ``next_offset_chars`` strictly advances.
+    """
+    cur_len = _json_len(payload)
+    if cur_len <= MAX_RESPONSE_CHARS:
+        return payload, cur_len
 
     result = dict(payload)
-    # 1. Shrink primary text fields first.
-    for key in ("content", "content_slice", "answer_slice", "text", "output_preview"):
-        val = result.get(key)
-        if isinstance(val, str) and len(val) > 256:
-            overflow = len(serialized) - MAX_RESPONSE_CHARS + 128
-            keep = max(0, len(val) - overflow)
-            result[key] = val[:keep]
-            result["truncated"] = True
-            if "offset_chars" in result and isinstance(result["offset_chars"], int):
-                result["next_offset_chars"] = result["offset_chars"] + keep
-            serialized = json.dumps(result, ensure_ascii=False, default=str)
-            if len(serialized) <= MAX_RESPONSE_CHARS:
-                return result, len(serialized)
+    has_primary_body = any(
+        isinstance(result.get(k), str) and bool(result[k]) for k in _PRIMARY_BODY_FIELDS
+    )
 
-    # 2. Shrink list collections from the tail if still over limit.
-    for key in ("items", "entries", "executions", "holdings", "watchlists", "deliverables"):
-        val = result.get(key)
+    # 1. Shrink auxiliary TOC/section lists first so body text keeps its budget.
+    for key in _AUXILIARY_LIST_FIELDS:
+        if isinstance(result.get(key), list) and result[key]:
+            cur_len = _shrink_list_field_to_fit(result, key)
+            if cur_len <= MAX_RESPONSE_CHARS:
+                return result, cur_len
+
+    # 2. Shrink secondary summary text before main data collections or primary body.
+    if isinstance(result.get("summary"), str) and result["summary"]:
+        cur_len = _shrink_string_field_to_fit(result, "summary", update_offset=False)
+        if cur_len <= MAX_RESPONSE_CHARS:
+            return result, cur_len
+
+    # 3. Shrink remaining list collections (retaining newest tail for ascending time series).
+    seen_list_keys: set[str] = set(_AUXILIARY_LIST_FIELDS)
+    ordered_list_keys = [
+        k
+        for k in _PRIORITY_LIST_FIELDS
+        if k not in seen_list_keys and isinstance(result.get(k), list)
+    ] + [
+        k
+        for k, v in result.items()
+        if isinstance(v, list)
+        and k not in seen_list_keys
+        and k not in _PRIORITY_LIST_FIELDS
+    ]
+    for key in ordered_list_keys:
+        if key in seen_list_keys:
+            continue
+        seen_list_keys.add(key)
+        cur_len = _shrink_list_field_to_fit(result, key)
+        if cur_len <= MAX_RESPONSE_CHARS:
+            return result, cur_len
+
+    # 4. Shrink dict collections (e.g. metadata, concepts, series, snapshot) while preserving keys.
+    ordered_dict_keys = [
+        k for k in _PRIORITY_DICT_FIELDS if isinstance(result.get(k), dict)
+    ] + [
+        k
+        for k, v in result.items()
+        if isinstance(v, dict) and k not in _PRIORITY_DICT_FIELDS
+    ]
+    for key in ordered_dict_keys:
+        cur_len = _shrink_dict_field_to_fit(result, key)
+        if cur_len <= MAX_RESPONSE_CHARS:
+            return result, cur_len
+
+    # 5. If primary body text is present, shrink oversized non-body strings first.
+    if has_primary_body:
+        for key in list(result.keys()):
+            if key in _PRIMARY_BODY_FIELDS or key in _PRESERVED_SCALAR_KEYS:
+                continue
+            if isinstance(result.get(key), str) and len(result[key]) > 256:
+                cur_len = _shrink_string_field_to_fit(result, key, update_offset=False)
+                if cur_len <= MAX_RESPONSE_CHARS:
+                    return result, cur_len
+
+    # 6. Shrink primary body text fields using exact final JSON length; advance next_offset_chars.
+    for key in _PRIMARY_BODY_FIELDS:
+        if key in result and isinstance(result[key], str) and result[key]:
+            cur_len = _shrink_string_field_to_fit(result, key, update_offset=True)
+            if cur_len <= MAX_RESPONSE_CHARS:
+                return result, cur_len
+
+    # 7. Shrink any remaining oversized string fields (non-identifier strings first, then all).
+    for pass_preserved in (False, True):
+        for key in list(result.keys()):
+            if not isinstance(result.get(key), str):
+                continue
+            if not pass_preserved and key in _PRESERVED_SCALAR_KEYS:
+                continue
+            cur_len = _shrink_string_field_to_fit(
+                result, key, update_offset=(key in _PRIMARY_BODY_FIELDS)
+            )
+            if cur_len <= MAX_RESPONSE_CHARS:
+                return result, cur_len
+
+    # 5. Final structural safety invariant (pathological payload with excessive keys):
+    # keep declared container shapes and core keys, dropping excess tail keys until <= cap.
+    result["truncated"] = True
+    for key in reversed(list(result.keys())):
+        if key == "truncated":
+            continue
+        if _json_len(result) <= MAX_RESPONSE_CHARS:
+            break
+        val = result[key]
         if isinstance(val, list) and val:
-            trimmed_list = list(val)
-            while trimmed_list and len(serialized) > MAX_RESPONSE_CHARS:
-                # Drop 25% (at least 1) each step for fast convergence.
-                drop = max(1, len(trimmed_list) // 4)
-                trimmed_list = trimmed_list[:-drop]
-                result[key] = trimmed_list
-                result["truncated"] = True
-                if "has_more" in result:
-                    result["has_more"] = True
-                serialized = json.dumps(result, ensure_ascii=False, default=str)
-            if len(serialized) <= MAX_RESPONSE_CHARS:
-                return result, len(serialized)
+            result[key] = []
+        elif isinstance(val, dict) and val:
+            result[key] = {}
+        elif key not in _PRESERVED_SCALAR_KEYS:
+            result.pop(key, None)
+    while _json_len(result) > MAX_RESPONSE_CHARS and len(result) > 1:
+        drop_key = next((k for k in reversed(list(result.keys())) if k != "truncated"), None)
+        if drop_key is None:
+            break
+        result.pop(drop_key, None)
 
-    # 3. Hard-cap fallback so no response can ever exceed MAX_RESPONSE_CHARS.
-    fallback_budget = MAX_RESPONSE_CHARS - 256
-    fallback: dict[str, Any] = {
-        "truncated": True,
-        "total_chars": len(serialized),
-        "preview": serialized[:fallback_budget],
-    }
-    if isinstance(payload.get("dalton_url"), str):
-        fallback["dalton_url"] = payload["dalton_url"]
-    final_serialized = json.dumps(fallback, ensure_ascii=False, default=str)
-    return fallback, len(final_serialized)
+    final_len = _json_len(result)
+    return result, final_len
 
 
 def _normalize_uuid_or_none(value: str | None) -> str | None:
