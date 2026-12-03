@@ -918,6 +918,36 @@ def next_model_output_path(
 # ---------------------------------------------------------------------------
 
 
+def _parse_op_col_index(raw_at: Any) -> int | None:
+    """Parse an edit-plan column ``at`` specifier (Excel letters like ``"T"`` or 1-based int)."""
+    if raw_at is None or isinstance(raw_at, bool):
+        return None
+    if isinstance(raw_at, int):
+        return raw_at if raw_at >= 1 else None
+    s = str(raw_at).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        v = int(s)
+        return v if v >= 1 else None
+    if re.fullmatch(r"[A-Za-z]{1,3}", s):
+        return int(column_index_from_string(s.upper()))
+    return None
+
+
+def _parse_op_row_index(raw_at: Any) -> int | None:
+    """Parse an edit-plan row ``at`` specifier (1-based int or digit string)."""
+    if raw_at is None or isinstance(raw_at, bool):
+        return None
+    if isinstance(raw_at, int):
+        return raw_at if raw_at >= 1 else None
+    s = str(raw_at).strip()
+    if s.isdigit():
+        v = int(s)
+        return v if v >= 1 else None
+    return None
+
+
 def map_coord(
     coord_map: dict[str, Any] | list[dict[str, Any]],
     sheet: str,
@@ -928,39 +958,94 @@ def map_coord(
     ops = coord_map.get("ops", []) if isinstance(coord_map, dict) else list(coord_map)
     r, c = int(old_row), int(old_col)
     for op in ops:
-        if op.get("sheet") != sheet:
+        if not isinstance(op, dict) or op.get("sheet") != sheet:
             continue
-        kind = op.get("op")
+        kind = str(op.get("op") or "").strip().lower()
         count = int(op.get("count", 1))
-        if kind == "insert_columns":
-            at_col = (
-                column_index_from_string(str(op["at"]))
-                if isinstance(op["at"], str) and not str(op["at"]).isdigit()
-                else int(op["at"])
-            )
+        if count <= 0:
+            continue
+        if kind in ("insert_columns", "insert_cols"):
+            at_col = _parse_op_col_index(op.get("at"))
+            if at_col is None:
+                continue
             if c >= at_col:
                 c += count
-        elif kind == "delete_columns":
-            at_col = (
-                column_index_from_string(str(op["at"]))
-                if isinstance(op["at"], str) and not str(op["at"]).isdigit()
-                else int(op["at"])
-            )
+        elif kind in ("delete_columns", "delete_cols"):
+            at_col = _parse_op_col_index(op.get("at"))
+            if at_col is None:
+                continue
             if at_col <= c < at_col + count:
                 return None
             if c >= at_col + count:
                 c -= count
         elif kind == "insert_rows":
-            at_row = int(op["at"])
+            at_row = _parse_op_row_index(op.get("at"))
+            if at_row is None:
+                continue
             if r >= at_row:
                 r += count
         elif kind == "delete_rows":
-            at_row = int(op["at"])
+            at_row = _parse_op_row_index(op.get("at"))
+            if at_row is None:
+                continue
             if at_row <= r < at_row + count:
                 return None
             if r >= at_row + count:
                 r -= count
     return r, c
+
+
+def unmap_coord(
+    coord_map: dict[str, Any] | list[dict[str, Any]],
+    sheet: str,
+    new_row: int,
+    new_col: int,
+) -> tuple[int, int] | None:
+    """Invert ``map_coord`` through ``ops`` to locate the baseline ``(old_row, old_col)``.
+
+    Returns ``None`` when ``(new_row, new_col)`` sits inside a newly inserted row/column range.
+    """
+    ops = coord_map.get("ops", []) if isinstance(coord_map, dict) else list(coord_map)
+    r, c = int(new_row), int(new_col)
+    for op in reversed(ops or ()):
+        if not isinstance(op, dict) or op.get("sheet") != sheet:
+            continue
+        kind = str(op.get("op") or "").strip().lower()
+        try:
+            count = int(op.get("count", 1))
+        except (TypeError, ValueError):
+            continue
+        if count <= 0:
+            continue
+        if kind in ("insert_columns", "insert_cols"):
+            at_col = _parse_op_col_index(op.get("at"))
+            if at_col is None:
+                continue
+            if at_col <= c < at_col + count:
+                return None
+            if c >= at_col + count:
+                c -= count
+        elif kind in ("delete_columns", "delete_cols"):
+            at_col = _parse_op_col_index(op.get("at"))
+            if at_col is None:
+                continue
+            if c >= at_col:
+                c += count
+        elif kind == "insert_rows":
+            at_row = _parse_op_row_index(op.get("at"))
+            if at_row is None:
+                continue
+            if at_row <= r < at_row + count:
+                return None
+            if r >= at_row + count:
+                r -= count
+        elif kind == "delete_rows":
+            at_row = _parse_op_row_index(op.get("at"))
+            if at_row is None:
+                continue
+            if r >= at_row:
+                r += count
+    return (r, c) if (r >= 1 and c >= 1) else None
 
 
 def map_coord_str(coord_map: dict[str, Any], sheet: str, old_coord: str) -> str | None:
@@ -1400,6 +1485,63 @@ def _normalize_temp_file_records(
     return out
 
 
+_DISCLOSURE_SOURCE_NOTE_RE = re.compile(
+    r"(?:\b(?:10-[KQ]|20-F|40-F|6-K|8-K|EX-?99(?:\.\d+)?|SEC|EDGAR|XBRL)\b"
+    r"|https?://|\.(?:pdf|html?|pptx?|md|txt|json|csv)\b"
+    r"|data/(?:filings|sec)/|work/uploads/"
+    r"|\b(?:actuals?|filed|filing|press\s+release|earnings\s+release|earnings\s+announcement|presentation|transcript|disclosed|reported|recast|restated)\b"
+    r"|业绩|公告|财报|新闻稿|年报|季报|中报|披露|重述|来源|出处)",
+    re.IGNORECASE,
+)
+
+
+def _merge_source_notes(
+    prior_notes: dict[str, Any],
+    delta_notes: dict[str, Any],
+    delta_cm: dict[str, Any],
+    delta_ops: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Merge ``coord_map['source_notes']`` across incremental fix rounds."""
+    out: dict[str, str] = {}
+    for raw_k, raw_v in (prior_notes or {}).items():
+        if not isinstance(raw_k, str) or not isinstance(raw_v, str) or not raw_v.strip():
+            continue
+        k = raw_k.strip()
+        v = raw_v.strip()
+        if "!" in k and delta_ops:
+            sh, ref = k.split("!", 1)
+            if ref == "*":
+                out[k] = v
+            elif re.fullmatch(r"[A-Za-z]+", ref):
+                ci = column_index_from_string(ref.upper())
+                mapped = map_coord(delta_cm, sh, 1, ci)
+                if mapped is not None:
+                    out[f"{sh}!{get_column_letter(mapped[1])}"] = v
+            else:
+                nc = map_coord_str(delta_cm, sh, ref)
+                if nc:
+                    out[f"{sh}!{nc.upper()}"] = v
+        else:
+            out[k] = v
+    for raw_k, raw_v in (delta_notes or {}).items():
+        if not isinstance(raw_k, str) or not isinstance(raw_v, str) or not raw_v.strip():
+            continue
+        k = raw_k.strip()
+        v = raw_v.strip()
+        if "!" not in k or k.endswith("!*"):
+            prev = out.get(k)
+            if prev and prev != v:
+                parts = [p.strip() for p in prev.split(" ; ") if p.strip()]
+                if v not in parts:
+                    parts.append(v)
+                out[k] = " ; ".join(parts)
+            else:
+                out[k] = v
+        else:
+            out[k] = v
+    return dict(sorted(out.items()))
+
+
 def _merge_coord_maps(
     prior_cm: dict[str, Any],
     delta_cm: dict[str, Any],
@@ -1520,6 +1662,14 @@ def _merge_coord_maps(
     merged["added_rows"] = _map_row_sets(
         prior_cm.get("added_rows") or {}, delta_cm.get("added_rows") or {}
     )
+    merged_source_notes = _merge_source_notes(
+        prior_cm.get("source_notes") if isinstance(prior_cm.get("source_notes"), dict) else {},
+        delta_cm.get("source_notes") if isinstance(delta_cm.get("source_notes"), dict) else {},
+        delta_cm,
+        delta_ops,
+    )
+    if merged_source_notes:
+        merged["source_notes"] = merged_source_notes
     merged["from_default_template"] = bool(prior_cm.get("from_default_template")) or bool(
         delta_cm.get("from_default_template")
     )
@@ -1915,6 +2065,8 @@ def _apply_edit_plan_core(
     recast_actual_cells: dict[str, set[str]] = defaultdict(set)
     consensus_snap_cells: dict[str, set[str]] = defaultdict(set)
     numeric_edit_candidates: list[tuple[str, str]] = []
+    collected_source_notes: dict[str, str] = {}
+    sheet_disclosure_notes: dict[str, list[str]] = defaultdict(list)
 
     wb = openpyxl.load_workbook(editing_tmp, data_only=False)
     try:
@@ -1966,6 +2118,13 @@ def _apply_edit_plan_core(
                 consensus_snap_cells[sh].add(coord)
             elif isinstance(new_val, (int, float)) and not isinstance(new_val, bool):
                 numeric_edit_candidates.append((sh, coord))
+            elif isinstance(new_val, str):
+                val_s = new_val.strip()
+                if val_s.startswith(("<", "＜")) and len(val_s) > 1:
+                    collected_source_notes[f"{sh}!{coord}"] = val_s
+                    if _DISCLOSURE_SOURCE_NOTE_RE.search(val_s):
+                        if val_s not in sheet_disclosure_notes[sh]:
+                            sheet_disclosure_notes[sh].append(val_s)
 
             if edit.get("note") is not None:
                 note_col = edit.get("note_col")
@@ -1992,6 +2151,12 @@ def _apply_edit_plan_core(
                         mapped_note = map_coord(coord_map, sh, 1, base_nc_i)
                         if mapped_note is not None:
                             nc_i = mapped_note[1]
+                note_s = str(edit["note"]).strip()
+                if note_s:
+                    collected_source_notes[f"{sh}!{coord}"] = note_s
+                    if note_s.startswith(("<", "＜")) and _DISCLOSURE_SOURCE_NOTE_RE.search(note_s):
+                        if note_s not in sheet_disclosure_notes[sh]:
+                            sheet_disclosure_notes[sh].append(note_s)
                 if nc_i is not None:
                     ncell = ws.cell(row_i, nc_i, str(edit["note"]))
                     model_style.apply_cell_style(ncell, "source_note")
@@ -2158,6 +2323,11 @@ def _apply_edit_plan_core(
     coord_map["rollover_actual_cells"] = {sh: sorted(cs) for sh, cs in sorted(rollover_actual_cells.items())}
     coord_map["recast_actual_cells"] = {sh: sorted(cs) for sh, cs in sorted(recast_actual_cells.items())}
     coord_map["consensus_snapshot_cells"] = {sh: sorted(cs) for sh, cs in sorted(consensus_snap_cells.items())}
+    for sh_n, notes_list in sorted(sheet_disclosure_notes.items()):
+        if notes_list:
+            collected_source_notes[sh_n] = " ; ".join(notes_list)
+    if collected_source_notes:
+        coord_map["source_notes"] = dict(sorted(collected_source_notes.items()))
 
     keep_cache_spec = _build_keep_cache_spec(
         fp,
