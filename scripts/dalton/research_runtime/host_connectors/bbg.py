@@ -400,6 +400,19 @@ class BbgConnector:
             out["csv"] = _bbg_csv.format_bbg_series_csv(matched)
         return out
 
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        _ = (tool_name, arguments)
+        return {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "series_count": 0,
+            "series": [],
+            "warnings": [],
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        }
+
     async def call_tool(
         self,
         tool_name: str,

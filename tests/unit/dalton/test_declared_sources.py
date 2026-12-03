@@ -3992,7 +3992,9 @@ class TestBridgeResearchParamsAndTranscriptGuards:
         ):
             payload_queue.append((upstream_payload, True))
             resp = await bridge.handle_tools_call(
-                f"disq-{idx}", {"name": tool_name, "arguments": args}
+                f"disq-{idx}",
+                {"name": tool_name, "arguments": args},
+                caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True},
             )
             assert resp["result"]["isError"] is True, f"Case {idx} should have isError=True"
             body = json.loads(resp["result"]["content"][0]["text"])

@@ -63,6 +63,7 @@ def _make_bridge(
         monkeypatch.delenv("DALTON_GCAL_CALENDAR_ID", raising=False)
     else:
         monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", calendar_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "gcal-test-admin-token")
     return rb.ResearchDataBridge(rb.BridgeConfig())
 
 
@@ -107,8 +108,16 @@ def _json_out(payload: Any, returncode: int = 0) -> tuple[bytes, bytes, int]:
 
 
 async def _call(bridge: rb.ResearchDataBridge, args: dict[str, Any]) -> dict[str, Any]:
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    int_tok = sign_caller_token(
+        {"user": "gcal-test-internal", "workspace": "ws-1", "thread": "th-1", "tier": "internal"},
+        admin_token=str(getattr(bridge.cfg, "admin_token", "") or "gcal-test-admin-token"),
+    )
     resp = await bridge.handle_tools_call(
-        1, {"name": "research", "arguments": {"route": "gcal", **args}}
+        1,
+        {"name": "research", "arguments": {"route": "gcal", **args}},
+        caller_identity={"token": int_tok} if int_tok else None,
     )
     return json.loads(resp["result"]["content"][0]["text"])
 

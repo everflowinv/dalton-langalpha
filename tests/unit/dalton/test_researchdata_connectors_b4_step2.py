@@ -1785,9 +1785,11 @@ async def test_prereq6_r4_full_4state_matrix_discord_only_and_local_b3b_executio
         monkeypatch.setattr(bridge, "_run_stdio_rpc", _stub_stdio)
 
         # 1) `discord-history` MUST succeed locally on `:8960` in ALL 4 states!
+        internal_cid = {"_caller_verified": True, "user": "u-int", "workspace": "ws-1", "thread": "th-1", "tier": "internal"}
         resp_disc = await bridge.handle_tools_call(
             1,
             {"name": "research", "arguments": {"route": "discord-history", "operation": "list_messages", "channel_id": "1"}},
+            caller_identity=internal_cid,
         )
         assert resp_disc["result"]["structuredContent"]["ok"] is True, f"{state_name}: discord-history must succeed"
         assert "discord-history" in local_executed
@@ -1835,7 +1837,11 @@ async def test_prereq6_r4_full_4state_matrix_discord_only_and_local_b3b_executio
             # `b3b_steady` and `rollback_to_b3b`: ACTUALLY invoke all 11 Batch 4 routes locally on `:8960`!
             local_executed.clear()
             for idx, (label, tname, targs) in enumerate(b4_only, start=100):
-                r = await bridge.handle_tools_call(idx, {"name": tname, "arguments": targs})
+                r = await bridge.handle_tools_call(
+                    idx,
+                    {"name": tname, "arguments": targs},
+                    caller_identity=internal_cid,
+                )
                 sc = r["result"]["structuredContent"]
                 assert sc["ok"] is True, f"{state_name}: local B4 route {label} failed: {sc}"
                 assert label in local_executed, f"{state_name}: {label} did not execute locally on :8960"

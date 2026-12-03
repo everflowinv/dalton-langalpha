@@ -247,9 +247,21 @@ async def build_ptc_graph(
         caller_tier=caller_tier,
     )
 
+    # DALTON-HOOK(research-source-access): filter per-turn MCP registry & tool summary by caller tier
+    from src.dalton.research_source_access import filter_mcp_registry_for_caller
+
+    effective_mcp_registry, _mcp_filtered = await filter_mcp_registry_for_caller(
+        session.mcp_registry,
+        caller_tier=caller_tier,
+        user_id=user_id,
+    )
+    effective_tool_summary = (
+        None if _mcp_filtered else getattr(session, "mcp_tool_summary", None)
+    )
+
     inner_agent = ptc_agent.create_agent(
         sandbox=session.sandbox,
-        mcp_registry=session.mcp_registry,
+        mcp_registry=effective_mcp_registry,
         operation_callback=operation_callback,
         checkpointer=checkpointer,
         background_registry=background_registry,
@@ -262,7 +274,7 @@ async def build_ptc_graph(
         user_id=user_id,
         owner_id=user_id,
         user_data_counts=user_data_counts,
-        tool_summary=getattr(session, "mcp_tool_summary", None),
+        tool_summary=effective_tool_summary,
         user_tier=caller_tier,  # DALTON-HOOK(dalton-tools)
         **(
             {"team_memory_enabled": True}
@@ -449,6 +461,17 @@ async def build_ptc_graph_with_session(
         team_memory_enabled=conversations_available,
         caller_tier=caller_tier,
     )
+
+    # DALTON-HOOK(research-source-access): filter per-turn MCP registry & tool summary by turn member tier (shared workspaces included)
+    from src.dalton.research_source_access import filter_mcp_registry_for_caller
+
+    mcp_registry, _mcp_filtered = await filter_mcp_registry_for_caller(
+        mcp_registry,
+        caller_tier=caller_tier,
+        user_id=user_id,
+    )
+    if _mcp_filtered:
+        tool_summary = None
 
     inner_agent = ptc_agent.create_agent(
         sandbox=session.sandbox,

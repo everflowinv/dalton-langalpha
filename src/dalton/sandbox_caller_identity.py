@@ -41,6 +41,7 @@ __all__ = [
     "resolve_caller_tier",
     "resolve_caller_tier_from_config",
     "sign_caller_token",
+    "sign_caller_token_for_user",
     "verify_caller_token",
 ]
 
@@ -189,6 +190,41 @@ def sign_caller_token(
     payload_b64 = _b64url_encode(payload_bytes)
     sig = hmac.new(hmac_key, payload_b64.encode("ascii"), hashlib.sha256).digest()
     return f"{payload_b64}.{_b64url_encode(sig)}"
+
+
+async def sign_caller_token_for_user(
+    user_id: Any,
+    *,
+    workspace_id: Any = "",
+    thread_id: Any = "",
+    run_origin: Any = "",
+    run_id: Any = "",
+    turn_origin_automation_id: Any = "",
+    automation_execution_id: Any = "",
+    exp: int | float | None = None,
+    admin_token: str | None = None,
+) -> str | None:
+    """Resolve ``user_id``'s tier asynchronously and sign a per-request caller token.
+
+    Intended entrypoint for host-side gateways (such as the MCP gateway) that hold
+    a verified ``user_id`` and mint ``X-Dalton-Caller-Token`` on behalf of the caller.
+    Fails closed to ``tier="external"`` when ``user_id`` is blank or tier lookup fails.
+    """
+    tier = await resolve_caller_tier(user_id)
+    return sign_caller_token(
+        {
+            "user": user_id,
+            "workspace": workspace_id,
+            "thread": thread_id,
+            "run_origin": run_origin,
+            "run_id": run_id,
+            "turn_origin_automation_id": turn_origin_automation_id,
+            "automation_execution_id": automation_execution_id,
+            "tier": tier,
+        },
+        exp=exp,
+        admin_token=admin_token,
+    )
 
 
 def verify_caller_token(

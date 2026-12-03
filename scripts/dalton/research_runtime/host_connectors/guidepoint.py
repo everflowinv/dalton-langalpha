@@ -651,6 +651,25 @@ class GuidepointConnector:
         self.token_manager.record_post_refresh_search_ok()
         return out
 
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        _ = arguments
+        op = str(tool_name or "").strip().lower()
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "cursor": None,
+            "has_more": False,
+            "total_upstream": 0,
+            "returned": 0,
+            "warnings": [],
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if op in ("read", "get_document", "read_document"):
+            out["document"] = None
+        return out
+
     async def call_tool(
         self,
         tool_name: str,

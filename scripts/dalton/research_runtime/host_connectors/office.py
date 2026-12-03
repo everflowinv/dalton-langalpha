@@ -1141,6 +1141,49 @@ class OfficeConnector:
             self.handle_tracker_calendar_legacy_gws,
         )
 
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Return a no-results payload matching real ``OfficeConnector`` shapes."""
+        name = str(tool_name or "").strip().lower()
+        if name == "research":
+            name = str(arguments.get("route") or "").strip().lower()
+        op = str(arguments.get("operation") or "").strip().lower()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if name == "tmeet":
+            data: Any = (
+                {"records": [], "record_count": 0, "truncated": False, "pages_scanned": 0}
+                if op == "record_search"
+                else None
+            )
+            return {
+                "ok": True,
+                "status": "empty",
+                "results": [],
+                "result_count": 0,
+                "data": data,
+                "warnings": [],
+                "retrieved_at": now_iso,
+            }
+        if name == "gcal":
+            data = {"events": [], "event_count": 0} if op in ("", "list_events") else None
+            return {
+                "ok": True,
+                "status": "empty",
+                "results": [],
+                "result_count": 0,
+                "data": data,
+                "warnings": [],
+                "retrieved_at": now_iso,
+            }
+        return {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "data": None,
+            "warnings": [],
+            "retrieved_at": now_iso,
+        }
+
     async def call_tool(
         self,
         tool_name: str,

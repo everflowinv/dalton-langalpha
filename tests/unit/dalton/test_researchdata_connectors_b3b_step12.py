@@ -886,7 +886,7 @@ async def test_step2_guidepoint_startup_ownership_and_admin_acquire_lock(
         )
         app = create_app(runtime=rt)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8951") as client:
-            hz = (await client.get("/healthz")).json()
+            hz = (await client.get("/admin/health", headers={"Authorization": "Bearer adm-s2"})).json()
             assert hz["probes"]["guidepoint"]["owner_lock_held"] is False
             assert hz["probes"]["guidepoint"]["standby"] is True
 
@@ -952,7 +952,7 @@ async def test_step2_guidepoint_startup_ownership_and_admin_acquire_lock(
             assert acq.json()["owner_lock_held"] is True
             assert acq.json()["standby"] is False
 
-            hz2 = (await client.get("/healthz")).json()
+            hz2 = (await client.get("/admin/health", headers={"Authorization": "Bearer adm-s2"})).json()
             assert hz2["probes"]["guidepoint"]["owner_lock_held"] is True
             assert hz2["probes"]["guidepoint"]["standby"] is False
 
@@ -2519,6 +2519,7 @@ async def _send_real_bridge_mcp_request(
     *,
     token: str,
     rpc_body: dict[str, Any],
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Send a real HTTP/1.1 POST /mcp request over an OS socketpair into bridge_mod._handle_client."""
     cli_sock, srv_sock = socket.socketpair()
@@ -2527,10 +2528,14 @@ async def _send_real_bridge_mcp_request(
     server_task = asyncio.create_task(bridge_mod._handle_client(bridge, srv_reader, srv_writer))
     try:
         body_bytes = json.dumps(rpc_body, ensure_ascii=False).encode("utf-8")
+        extra_hdr_bytes = b"".join(
+            f"{k}: {v}\r\n".encode("ascii") for k, v in (extra_headers or {}).items()
+        )
         raw_req = (
             b"POST /mcp HTTP/1.1\r\n"
             b"Host: 127.0.0.1:8960\r\n"
             + f"Authorization: Bearer {token}\r\n".encode("ascii")
+            + extra_hdr_bytes
             + b"Content-Type: application/json\r\n"
             + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
             + body_bytes
@@ -2675,10 +2680,19 @@ async def test_r3_item1_bridge_mcp_http_403_and_federated_capability_pruning(
     assert gp_mock.await_count == 0
 
     # 3. route=all search prunes Guidepoint leg AND prunes local sources to enabled subset only
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    bridge.cfg.admin_token = "r3-admin-tok"
+    int_tok_r3 = sign_caller_token({"user": "u-int", "tier": "internal"}, admin_token="r3-admin-tok")
+    assert int_tok_r3 is not None
     code_all, body_all = await _send_real_bridge_mcp_request(
         bridge_mod,
         bridge,
         token="r3-mcp-tok",
+        extra_headers={
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": int_tok_r3,
+        },
         rpc_body={
             "jsonrpc": "2.0",
             "id": 3,
@@ -2723,6 +2737,10 @@ async def test_r3_item1_bridge_mcp_http_403_and_federated_capability_pruning(
         bridge_mod,
         bridge,
         token="r3-mcp-tok",
+        extra_headers={
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": int_tok_r3,
+        },
         rpc_body={
             "jsonrpc": "2.0",
             "id": 5,

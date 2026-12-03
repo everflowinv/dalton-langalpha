@@ -61,6 +61,7 @@ def _make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> rb.Research
     monkeypatch.setenv("DALTON_XREACH_BIN", str(dummy_xreach))
     monkeypatch.setenv("DALTON_TMEET_BIN", str(tmeet_bin))
     monkeypatch.setenv("DALTON_GWS_BIN", str(gws_bin))
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "discord-test-admin-token")
     return rb.ResearchDataBridge(rb.BridgeConfig())
 
 
@@ -99,9 +100,16 @@ def _install(
 
 
 async def _call(bridge: rb.ResearchDataBridge, args: dict[str, Any]) -> dict[str, Any]:
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    int_tok = sign_caller_token(
+        {"user": "discord-test-internal", "workspace": "ws-1", "thread": "th-1", "tier": "internal"},
+        admin_token=str(getattr(bridge.cfg, "admin_token", "") or "discord-test-admin-token"),
+    )
     resp = await bridge.handle_tools_call(
         1,
         {"name": "research", "arguments": {"route": "discord-history", **args}},
+        caller_identity={"token": int_tok} if int_tok else None,
     )
     return json.loads(resp["result"]["content"][0]["text"])
 

@@ -596,7 +596,7 @@ async def test_federated_skips_internal_only_sources_for_external_and_keeps_all_
             assert "error" not in payload
             assert "source_not_available" not in json.dumps(payload, ensure_ascii=False)
 
-            # 4c2. Federated read of company-wiki-owned image:1 -> silent empty for external, allowed for internal
+            # 4c2. Federated read of company-wiki-owned image:1 -> indistinguishable not_found for external (no existence/source leak), allowed for internal
             import sqlite3
 
             img_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF_LANE197"
@@ -625,13 +625,38 @@ async def test_federated_skips_internal_only_sources_for_external_and_keeps_all_
                 tool_name="read",
                 arguments={"document": "image:1"},
             )
-            assert code == 200
-            assert rpc["result"]["isError"] is False
-            assert payload["ok"] is True
-            assert payload["status"] == "empty"
-            assert payload["document"] is None
-            assert "error" not in payload
+            code_missing, rpc_missing, payload_missing = await _mcp_call(
+                client,
+                "/mcp/federated",
+                headers=ext_hdrs,
+                tool_name="read",
+                arguments={"document": "image:999"},
+            )
+            assert code == 200 and code_missing == 200
+            assert rpc["result"]["isError"] is rpc_missing["result"]["isError"]
+            assert payload["ok"] is False and payload_missing["ok"] is False
+            assert payload["status"] == "not_found" and payload_missing["status"] == "not_found"
+            assert "company-wiki" not in json.dumps(payload, ensure_ascii=False)
             assert "source_not_available" not in json.dumps(payload, ensure_ascii=False)
+            # Passing params.sources=['alphaengine'] or ['company-wiki'] must NOT return 403 naming company-wiki
+            code_src, _rpc_src, payload_src = await _mcp_call(
+                client,
+                "/mcp/federated",
+                headers=ext_hdrs,
+                tool_name="read",
+                arguments={"document": "image:1", "params": {"sources": ["alphaengine"]}},
+            )
+            assert code_src == 200 and payload_src["status"] == "not_found"
+            assert "company-wiki" not in json.dumps(payload_src, ensure_ascii=False)
+            code_src2, _rpc_src2, payload_src2 = await _mcp_call(
+                client,
+                "/mcp/federated",
+                headers=ext_hdrs,
+                tool_name="read",
+                arguments={"document": "image:1", "params": {"sources": ["company-wiki"]}},
+            )
+            assert code_src2 == 200 and payload_src2["status"] == "not_found"
+            assert "company-wiki" not in json.dumps(payload_src2, ensure_ascii=False)
 
             # 4d. Internal caller gets BOTH company-wiki and alphaengine with no skipped_sources
             called_legs.clear()
@@ -1291,19 +1316,760 @@ async def test_external_sandbox_tools_plugins_and_data_map_hide_unreadable_sourc
     int_plugins = await rsa.filter_bundled_plugins_for_user(plugins, "int-user")
     assert [p.name for p in int_plugins] == [p.name for p in plugins]
 
-    # <data_map> filtering strips unreadable sources for external users
-    sample_md = (
-        "| source | desc |\n"
-        "| --- | --- |\n"
-        "| company-wiki | 公司资料库 |\n"
-        "| tmeet | 腾讯会议 |\n"
-        "| alphaengine | 卖方研报 |\n"
+    # <data_map> structured filtering before rendering: assert on full builder output
+    from src.dalton.data_map import builder as dm_builder
+
+    all_caps = frozenset(
+        {
+            CapabilityId.RESEARCHDATA_BRIDGE,
+            CapabilityId.COMPANY_WIKI,
+            CapabilityId.FUND_AUTOMATIONS,
+            CapabilityId.ALPHAENGINE,
+            CapabilityId.GUIDEPOINT,
+            CapabilityId.SALES_NOTES,
+            CapabilityId.TMTB,
+            CapabilityId.FUNDA_AI,
+        }
     )
-    filtered_md = rsa.filter_data_map_for_external_user(
-        sample_md,
-        unreadable_sources=frozenset({"company-wiki", "office"}),
+    monkeypatch.setenv("DALTON_BATCH3_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "forward_migrated")
+
+    ext_md = dm_builder.render_data_map_markdown(
+        capabilities=all_caps,
+        excluded_sources=frozenset({"company-wiki", "office"}),
     )
-    assert "company-wiki" not in filtered_md
-    assert "tmeet" not in filtered_md
-    assert "alphaengine" in filtered_md
+    for forbidden in ("company-wiki", "dalton_company_wiki", "tmeet", "gcal", "dalton_office"):
+        assert forbidden not in ext_md, f"External data_map leaked {forbidden!r}:\n{ext_md}"
+    assert "alphaengine" in ext_md
+    assert "sales-notes" in ext_md
+
+    # Internal full data_map still contains all enabled internal sources
+    int_md = dm_builder.render_data_map_markdown(capabilities=all_caps)
+    for expected_internal in ("company-wiki", "dalton_company_wiki", "tmeet", "gcal"):
+        assert expected_internal in int_md
     cache.update_overrides({})
+
+
+# ---------------------------------------------------------------------------
+# 11. R3 Item 1: DB settings survive TTL expiry, read failures, host restart, & cold-start fail-closed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.real_external_access_db
+@pytest.mark.asyncio
+async def test_host_overrides_survive_cache_expiry_db_failure_restart_and_cold_start_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton import research_source_access as rsa
+
+    # Persistent "DB" row shared across cache expiry and simulated host restart
+    db_state: dict[str, Any] = {"overrides": {"alphaengine": False}, "fail": False}
+    clock_now = [1000.0]
+
+    async def _db_loader() -> dict[str, bool]:
+        if db_state["fail"]:
+            raise RuntimeError("postgres temporarily unreachable")
+        return dict(db_state["overrides"])
+
+    # 11a. Boot host #1 with short TTL, verify alphaengine disabled for external
+    rt1, _off1, ae1, _und1, _legs1 = await _build_runtime(
+        tmp_path / "host1",
+        external_access_loader=_db_loader,
+        external_access_clock=lambda: clock_now[0],
+        external_access_cache_ttl_s=5.0,
+    )
+    app1 = create_app(runtime=rt1)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app1),
+            base_url="http://127.0.0.1:8951",
+        ) as client:
+            ext_hdrs = _auth_headers(tier="external")
+            int_hdrs = _auth_headers(tier="internal")
+
+            code, _rpc, res1 = await _mcp_call(
+                client, "/mcp/alphaengine", headers=ext_hdrs, tool_name="search_library", arguments={"query": "NVDA"}
+            )
+            assert code == 200 and res1["status"] == "empty" and res1["results"] == []
+            assert ae1.calls == []
+
+            # Advance past cache TTL while DB is temporarily unreachable -> MUST retain last known-good override!
+            clock_now[0] += 20.0
+            db_state["fail"] = True
+            code, _rpc, res2 = await _mcp_call(
+                client, "/mcp/alphaengine", headers=ext_hdrs, tool_name="search_library", arguments={"query": "NVDA"}
+            )
+            assert code == 200 and res2["status"] == "empty" and res2["results"] == []
+            assert ae1.calls == []
+
+            # DB recovers and cache expires again -> still enforced from DB
+            db_state["fail"] = False
+            clock_now[0] += 20.0
+            code, _rpc, res3 = await _mcp_call(
+                client, "/mcp/alphaengine", headers=ext_hdrs, tool_name="search_library", arguments={"query": "NVDA"}
+            )
+            assert code == 200 and res3["status"] == "empty" and res3["results"] == []
+            assert ae1.calls == []
+
+            # Internal caller unaffected
+            code, _rpc, res_int = await _mcp_call(
+                client, "/mcp/alphaengine", headers=int_hdrs, tool_name="search_library", arguments={"query": "NVDA"}
+            )
+            assert code == 200 and res_int["ok"] is True and len(res_int["results"]) == 1
+    finally:
+        await rt1.shutdown()
+
+    # 11b. Host restart (fresh runtime #2, NO admin push) -> reads saved setting from DB & still blocks alphaengine
+    rt2, _off2, ae2, _und2, _legs2 = await _build_runtime(
+        tmp_path / "host2",
+        external_access_loader=_db_loader,
+        external_access_clock=lambda: clock_now[0],
+        external_access_cache_ttl_s=5.0,
+    )
+    app2 = create_app(runtime=rt2)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app2),
+            base_url="http://127.0.0.1:8951",
+        ) as client:
+            code, _rpc, res_restart = await _mcp_call(
+                client,
+                "/mcp/alphaengine",
+                headers=_auth_headers(tier="external"),
+                tool_name="search_library",
+                arguments={"query": "NVDA"},
+            )
+            assert code == 200 and res_restart["status"] == "empty" and res_restart["results"] == []
+            assert ae2.calls == []
+    finally:
+        await rt2.shutdown()
+
+    # 11c. Cold-start host that has NEVER succeeded reading DB -> fails closed (unreadable) for ALL sources
+    db_state["fail"] = True
+    rt3, _off3, ae3, _und3, called_legs3 = await _build_runtime(
+        tmp_path / "host3",
+        external_access_loader=_db_loader,
+        external_access_clock=lambda: clock_now[0],
+        external_access_cache_ttl_s=5.0,
+    )
+    app3 = create_app(runtime=rt3)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app3),
+            base_url="http://127.0.0.1:8951",
+        ) as client:
+            ext_hdrs = _auth_headers(tier="external")
+            assert rt3.external_access.has_loaded is False
+
+            # Even alphaengine (default True) is unreadable when policy has never loaded!
+            code, _rpc, cold_ae = await _mcp_call(
+                client, "/mcp/alphaengine", headers=ext_hdrs, tool_name="search_library", arguments={"query": "NVDA"}
+            )
+            assert code == 200 and cold_ae["status"] == "empty" and cold_ae["results"] == []
+            assert ae3.calls == []
+
+            # Federated fanout also runs ZERO legs on cold-start failure
+            called_legs3.clear()
+            code, _rpc, cold_fed = await _mcp_call(
+                client, "/mcp/federated", headers=ext_hdrs, tool_name="search", arguments={"query": "NVDA"}
+            )
+            assert code == 200 and cold_fed["results"] == [] and called_legs3 == []
+
+            # Once DB recovers, overrides load cleanly and default-readable sources open up
+            db_state["fail"] = False
+            db_state["overrides"] = {}
+            code, _rpc, recovered_ae = await _mcp_call(
+                client, "/mcp/alphaengine", headers=ext_hdrs, tool_name="search_library", arguments={"query": "NVDA"}
+            )
+            assert code == 200 and recovered_ae["ok"] is True and len(recovered_ae["results"]) == 1
+            assert rt3.external_access.has_loaded is True
+    finally:
+        await rt3.shutdown()
+
+    # 11d. `_load_overrides_from_db` opens a direct connection when shared pool is closed
+    from psycopg import AsyncConnection
+    from psycopg_pool import AsyncConnectionPool
+
+    fake_pool = create_autospec(AsyncConnectionPool, instance=True)
+    fake_pool.closed = True
+    fake_direct_conn = create_autospec(AsyncConnection, instance=True)
+    real_get_pool = rsa.get_or_create_pool
+    real_open_conn = rsa.open_session_connection
+    real_read_overrides = rsa.read_research_source_overrides
+
+    monkeypatch.setattr(rsa, "get_or_create_pool", create_autospec(real_get_pool, return_value=fake_pool))
+    open_conn_mock = create_autospec(real_open_conn, return_value=fake_direct_conn)
+    monkeypatch.setattr(rsa, "open_session_connection", open_conn_mock)
+    read_mock = create_autospec(real_read_overrides, return_value=(7, {"alphaengine": False}, None))
+    monkeypatch.setattr(rsa, "read_research_source_overrides", read_mock)
+
+    loaded = await rsa._load_overrides_from_db()
+    assert loaded == {"alphaengine": False}
+    open_conn_mock.assert_awaited_once()
+    read_mock.assert_awaited_once_with(conn=fake_direct_conn, raise_on_decrypt_error=True)
+    fake_direct_conn.close.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# 12. R3 Item 2: Legacy researchdata_bridge local tmeet/gcal access control
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_legacy_bridge_local_tmeet_and_gcal_enforce_external_access_and_missing_token_is_external(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripts_dir = str(REPO_ROOT / "scripts" / "dalton")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import researchdata_bridge as rb
+
+    monkeypatch.setenv("DALTON_BRIDGE_USAGE_FILE", str(tmp_path / "usage.json"))
+    monkeypatch.setenv("DALTON_BRIDGE_TEST_MODE", "0")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "full")
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "false")
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", HOST_ADMIN_TOKEN)
+    empty_env = tmp_path / "bridge.env"
+    empty_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", str(empty_env))
+    dummy_bin = tmp_path / "dummy_bin"
+    dummy_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setenv("DALTON_OCW_PYTHON", str(dummy_bin))
+    monkeypatch.setenv("DALTON_XREACH_BIN", str(dummy_bin))
+    monkeypatch.setenv("DALTON_TMEET_BIN", str(dummy_bin))
+    monkeypatch.setenv("DALTON_GWS_BIN", str(dummy_bin))
+    monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", "cal-test-1")
+
+    bridge = rb.ResearchDataBridge(rb.BridgeConfig())
+    overrides_state: dict[str, bool] = {}
+
+    async def _bridge_overrides() -> dict[str, bool]:
+        return dict(overrides_state)
+
+    bridge._external_access_loader = _bridge_overrides
+    bridge._external_access_cache = None
+
+    tmeet_called = []
+    gcal_called = []
+
+    async def _fake_tmeet_run(arguments: dict[str, Any], operation: str, timeout_s: float) -> dict[str, Any]:
+        _ = (arguments, operation, timeout_s)
+        tmeet_called.append(True)
+        return {"ok": True, "status": "ok", "data": {"records": [{"id": "rec-1"}], "record_count": 1}}
+
+    async def _fake_gcal_run(arguments: dict[str, Any], operation: str, timeout_s: float) -> dict[str, Any]:
+        _ = (arguments, operation, timeout_s)
+        gcal_called.append(True)
+        return {"ok": True, "status": "ok", "data": {"events": [{"id": "evt-1"}], "event_count": 1}}
+
+    monkeypatch.setattr(bridge, "_tmeet_run", create_autospec(bridge._tmeet_run, side_effect=_fake_tmeet_run))
+    monkeypatch.setattr(bridge, "_gcal_run", create_autospec(bridge._gcal_run, side_effect=_fake_gcal_run))
+
+    ext_tok = sign_caller_token({"user": "u-ext", "workspace": "ws-1", "thread": "th-1", "tier": "external"}, admin_token=HOST_ADMIN_TOKEN)
+    int_tok = sign_caller_token({"user": "u-int", "workspace": "ws-1", "thread": "th-1", "tier": "internal"}, admin_token=HOST_ADMIN_TOKEN)
+    assert ext_tok and int_tok
+
+    # Missing caller token (anonymous) & external caller token -> blocked with silent empty, CLI never runs
+    for cid in (None, {"token": ext_tok}):
+        resp_tm = await bridge.handle_tools_call(
+            1,
+            {"name": "research", "arguments": {"route": "tmeet", "operation": "record_search", "start": "2026-12-01", "end": "2026-12-03"}},
+            caller_identity=cid,
+        )
+        body_tm = json.loads(resp_tm["result"]["content"][0]["text"])
+        assert resp_tm["result"]["isError"] is False
+        assert body_tm["ok"] is True and body_tm["status"] == "empty"
+        assert body_tm["data"]["records"] == []
+        assert tmeet_called == []
+
+        resp_gc = await bridge.handle_tools_call(
+            2,
+            {"name": "research", "arguments": {"route": "gcal", "operation": "list_events"}},
+            caller_identity=cid,
+        )
+        body_gc = json.loads(resp_gc["result"]["content"][0]["text"])
+        assert resp_gc["result"]["isError"] is False
+        assert body_gc["ok"] is True and body_gc["status"] == "empty"
+        assert body_gc["data"]["events"] == []
+        assert gcal_called == []
+
+    # Verified internal token -> allowed and invokes local tmeet & gcal handlers
+    resp_tm_int = await bridge.handle_tools_call(
+        3,
+        {"name": "research", "arguments": {"route": "tmeet", "operation": "record_search", "start": "2026-12-01", "end": "2026-12-03"}},
+        caller_identity={"token": int_tok},
+    )
+    body_tm_int = json.loads(resp_tm_int["result"]["content"][0]["text"])
+    assert body_tm_int["ok"] is True and len(body_tm_int["data"]["records"]) == 1
+    assert len(tmeet_called) == 1
+
+    resp_gc_int = await bridge.handle_tools_call(
+        4,
+        {"name": "research", "arguments": {"route": "gcal", "operation": "list_events"}},
+        caller_identity={"token": int_tok},
+    )
+    body_gc_int = json.loads(resp_gc_int["result"]["content"][0]["text"])
+    assert body_gc_int["ok"] is True and len(body_gc_int["data"]["events"]) == 1
+    assert len(gcal_called) == 1
+
+
+# ---------------------------------------------------------------------------
+# 13. R3 Item 4 & 8: Federated initialize/tools_list, connector tools/list, web builtin MCP, /healthz vs /admin/health, empty shape
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_federated_and_connector_manifests_healthz_builtin_mcp_and_empty_shape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rt, _office, _ae, _undeclared, _called = await _build_runtime(tmp_path)
+    app = create_app(runtime=rt)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8951",
+        ) as client:
+            ext_hdrs = _auth_headers(tier="external")
+            int_hdrs = _auth_headers(tier="internal")
+            admin_hdrs = {"Authorization": f"Bearer {HOST_ADMIN_TOKEN}"}
+
+            # 13a. /healthz does NOT expose connectors/probes/metrics; /admin/health requires admin token and exposes them
+            hz = await client.get("/healthz")
+            assert hz.status_code == 200
+            hz_body = hz.json()
+            assert hz_body["ok"] is True
+            for secret_key in ("connectors", "probes", "connector_metrics", "ingest_metrics", "extra_modules"):
+                assert secret_key not in hz_body
+
+            adm_unauth = await client.get("/admin/health")
+            assert adm_unauth.status_code == 401
+            adm_ok = await client.get("/admin/health", headers=admin_hdrs)
+            assert adm_ok.status_code == 200
+            adm_body = adm_ok.json()
+            assert "company-wiki" in adm_body["connectors"]
+            assert "connector_metrics" in adm_body and "ingest_metrics" in adm_body
+
+            # 13b. /mcp/federated initialize & tools/list scoped by caller tier
+            ext_init = (
+                await client.post(
+                    "/mcp/federated",
+                    headers=ext_hdrs,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                )
+            ).json()["result"]
+            assert "company-wiki" not in json.dumps(ext_init, ensure_ascii=False)
+            assert "wiki:" not in json.dumps(ext_init, ensure_ascii=False)
+            assert "alphaengine" in json.dumps(ext_init, ensure_ascii=False)
+
+            ext_tools = (
+                await client.post(
+                    "/mcp/federated",
+                    headers=ext_hdrs,
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                )
+            ).json()["result"]["tools"]
+            ext_tools_blob = json.dumps(ext_tools, ensure_ascii=False)
+            assert "company-wiki" not in ext_tools_blob
+            assert "wiki:" not in ext_tools_blob
+            assert "alphaengine" in ext_tools_blob
+
+            int_tools = (
+                await client.post(
+                    "/mcp/federated",
+                    headers=int_hdrs,
+                    json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                )
+            ).json()["result"]["tools"]
+            int_tools_blob = json.dumps(int_tools, ensure_ascii=False)
+            assert "company-wiki" in int_tools_blob
+            assert "wiki:" in int_tools_blob
+
+            # 13c. Unreadable connector /mcp/company-wiki & /mcp/office tools/list -> empty for external, full for internal
+            for hidden_route in ("/mcp/company-wiki", "/mcp/office"):
+                ext_tl = (
+                    await client.post(
+                        hidden_route,
+                        headers=ext_hdrs,
+                        json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
+                    )
+                ).json()["result"]["tools"]
+                assert ext_tl == []
+                int_tl = (
+                    await client.post(
+                        hidden_route,
+                        headers=int_hdrs,
+                        json={"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}},
+                    )
+                ).json()["result"]["tools"]
+                assert len(int_tl) > 0
+
+            # 13d. Item 8: direct call to /mcp/company-wiki returns real OpenWikiStore empty shape (warnings, coverage, local_only)
+            code, rpc, wiki_empty = await _mcp_call(
+                client,
+                "/mcp/company-wiki",
+                headers=ext_hdrs,
+                tool_name="search",
+                arguments={"query": "Rubin"},
+            )
+            assert code == 200 and rpc["result"]["isError"] is False
+            assert wiki_empty["ok"] is True and wiki_empty["status"] == "empty"
+            assert wiki_empty["warnings"] == []
+            assert wiki_empty["coverage"] == {
+                "scope": "local_index",
+                "documents": 0,
+                "latest_document_date": None,
+            }
+            assert wiki_empty["local_only"] is True
+    finally:
+        await rt.shutdown()
+
+    # 13e. Web UI builtin MCP servers endpoint filters hidden servers & blocks direct tools/toggle access
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from src.dalton import research_source_access as rsa
+    from src.server.app import mcp_builtin, setup as server_setup
+    from src.server.models.mcp_server import EnabledInput
+
+    monkeypatch.setenv("DALTON_ENABLED", "true")
+    monkeypatch.setattr(rsa, "is_dalton_enabled", create_autospec(rsa.is_dalton_enabled, return_value=True))
+    cache = rsa.get_backend_external_access_cache()
+    cache.update_overrides({})
+
+    fake_servers = [
+        SimpleNamespace(name="dalton_company_wiki", description="wiki", transport="http", enabled=True),
+        SimpleNamespace(name="dalton_office", description="office", transport="http", enabled=True),
+        SimpleNamespace(name="dalton_alphaengine", description="ae", transport="http", enabled=True),
+        SimpleNamespace(name="dalton_research_all", description="fed", transport="http", enabled=True),
+    ]
+    fake_agent_cfg = SimpleNamespace(mcp=SimpleNamespace(servers=fake_servers))
+    monkeypatch.setattr(server_setup, "agent_config", fake_agent_cfg)
+    monkeypatch.setattr(
+        mcp_builtin,
+        "list_account_disables",
+        create_autospec(
+            mcp_builtin.list_account_disables,
+            return_value=SimpleNamespace(servers=set(), bundles=set()),
+        ),
+    )
+    monkeypatch.setattr(
+        mcp_builtin,
+        "component_owners",
+        create_autospec(mcp_builtin.component_owners, return_value=SimpleNamespace(servers={})),
+    )
+    monkeypatch.setattr(
+        mcp_builtin,
+        "component_mark",
+        create_autospec(mcp_builtin.component_mark, return_value=None),
+    )
+    monkeypatch.setattr(
+        mcp_builtin,
+        "builtin_names",
+        create_autospec(
+            mcp_builtin.builtin_names,
+            return_value={"dalton_company_wiki", "dalton_office", "dalton_alphaengine", "dalton_research_all"},
+        ),
+    )
+
+    fed_tools_raw = [
+        MCPToolInfo(
+            name="search",
+            description="Federated search across enabled internal research sources (company-wiki, alphaengine).",
+            input_schema={"type": "object", "properties": {"document": {"type": "string", "description": "Prefixed document ID ('wiki:', 'image:')"}}},
+            server_name="dalton_research_all",
+        )
+    ]
+
+    class _FakeGlobalRegistry:
+        config = fake_agent_cfg
+        connectors = {
+            "dalton_company_wiki": SimpleNamespace(server_info=None, tools=[]),
+            "dalton_office": SimpleNamespace(server_info=None, tools=[]),
+            "dalton_alphaengine": SimpleNamespace(server_info=None, tools=[]),
+            "dalton_research_all": SimpleNamespace(server_info=None, tools=fed_tools_raw),
+        }
+
+        def get_all_tools(self) -> dict[str, list[MCPToolInfo]]:
+            return {
+                "dalton_company_wiki": [],
+                "dalton_office": [],
+                "dalton_alphaengine": [],
+                "dalton_research_all": list(fed_tools_raw),
+            }
+
+        def get_tool_info(self, server_name: str, tool_name: str) -> Any:
+            for t in self.get_all_tools().get(server_name, ()):
+                if t.name == tool_name:
+                    return t
+            return None
+
+    import ptc_agent.core.mcp_registry as mcp_reg_mod
+
+    monkeypatch.setattr(
+        mcp_reg_mod,
+        "get_global_registry",
+        create_autospec(mcp_reg_mod.get_global_registry, return_value=_FakeGlobalRegistry()),
+    )
+
+    real_get_tier = access_tiers.get_user_tier
+    monkeypatch.setattr(access_tiers, "get_user_tier", create_autospec(real_get_tier, return_value="external"))
+
+    ext_builtin_list = await mcp_builtin.list_builtin_servers(user_id="ext-user")
+    assert [s.name for s in ext_builtin_list.servers] == ["dalton_alphaengine", "dalton_research_all"]
+
+    with pytest.raises(HTTPException) as exc_tools:
+        await mcp_builtin.get_builtin_server_tools("dalton_company_wiki", user_id="ext-user")
+    assert exc_tools.value.status_code == 404
+
+    with pytest.raises(HTTPException) as exc_toggle:
+        await mcp_builtin.set_builtin_enabled("dalton_company_wiki", EnabledInput(enabled=True), user_id="ext-user")
+    assert exc_toggle.value.status_code == 404
+
+    fed_ui_tools = await mcp_builtin.get_builtin_server_tools("dalton_research_all", user_id="ext-user")
+    assert "company-wiki" not in json.dumps(fed_ui_tools, ensure_ascii=False)
+    assert "wiki:" not in json.dumps(fed_ui_tools, ensure_ascii=False)
+
+    # Internal user still sees every builtin server
+    monkeypatch.setattr(access_tiers, "get_user_tier", create_autospec(real_get_tier, return_value="internal"))
+    int_builtin_list = await mcp_builtin.list_builtin_servers(user_id="int-user")
+    assert [s.name for s in int_builtin_list.servers] == [
+        "dalton_company_wiki",
+        "dalton_office",
+        "dalton_alphaengine",
+        "dalton_research_all",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 14. R3 Item 6: Shared workspace holder does not leak tools to external member; internal sees all
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_shared_workspace_filters_tools_by_turn_member_tier_not_holder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from src.dalton import research_source_access as rsa
+    from src.server.database import shared_workspaces
+
+    monkeypatch.setenv("DALTON_ENABLED", "true")
+    monkeypatch.setattr(rsa, "is_dalton_enabled", create_autospec(rsa.is_dalton_enabled, return_value=True))
+    cache = rsa.get_backend_external_access_cache()
+    cache.update_overrides({})
+
+    holder_id = "shared-holder-1"
+    monkeypatch.setattr(
+        shared_workspaces,
+        "is_holder",
+        create_autospec(shared_workspaces.is_holder, side_effect=lambda uid: uid == holder_id),
+    )
+
+    real_get_tier = access_tiers.get_user_tier
+
+    async def _tier_lookup(uid: str) -> str:
+        if uid == "alice-internal":
+            return "internal"
+        return "external"
+
+    monkeypatch.setattr(access_tiers, "get_user_tier", create_autospec(real_get_tier, side_effect=_tier_lookup))
+
+    servers = [
+        SimpleNamespace(name="dalton_company_wiki", enabled=True),
+        SimpleNamespace(name="dalton_office", enabled=True),
+        SimpleNamespace(name="dalton_alphaengine", enabled=True),
+        SimpleNamespace(name="dalton_research_all", enabled=True),
+    ]
+
+    # Passing holder directly without allow_holder_superset does NOT bypass filtering
+    holder_filtered = await rsa.filter_builtin_mcp_servers_for_user(servers, holder_id)
+    assert [s.name for s in holder_filtered] == ["dalton_alphaengine", "dalton_research_all"]
+
+    # Passing caller_user_id filters strictly by the turn member's tier (even with holder owner)
+    ext_member_servers = await rsa.filter_builtin_mcp_servers_for_user(
+        servers, holder_id, caller_user_id="bob-external"
+    )
+    assert [s.name for s in ext_member_servers] == ["dalton_alphaengine", "dalton_research_all"]
+
+    int_member_servers = await rsa.filter_builtin_mcp_servers_for_user(
+        servers, holder_id, caller_user_id="alice-internal"
+    )
+    assert [s.name for s in int_member_servers] == [s.name for s in servers]
+
+    # Per-turn registry filtering on a shared workspace's full holder registry
+    class _SharedHolderRegistry:
+        frozen = True
+        config = SimpleNamespace(mcp=SimpleNamespace(servers=servers))
+        connectors = {s.name: SimpleNamespace(name=s.name) for s in servers}
+
+        def get_all_tools(self) -> dict[str, list[MCPToolInfo]]:
+            return {
+                "dalton_company_wiki": [MCPToolInfo(name="search", description="wiki", input_schema={}, server_name="dalton_company_wiki")],
+                "dalton_office": [MCPToolInfo(name="tmeet", description="office", input_schema={}, server_name="dalton_office")],
+                "dalton_alphaengine": [MCPToolInfo(name="search_library", description="ae", input_schema={}, server_name="dalton_alphaengine")],
+                "dalton_research_all": [
+                    MCPToolInfo(
+                        name="search",
+                        description="Federated search across enabled internal research sources (company-wiki, alphaengine).",
+                        input_schema={},
+                        server_name="dalton_research_all",
+                    )
+                ],
+            }
+
+        def get_tool_info(self, server_name: str, tool_name: str) -> Any:
+            for t in self.get_all_tools().get(server_name, ()):
+                if t.name == tool_name:
+                    return t
+            return None
+
+    shared_reg = _SharedHolderRegistry()
+    ext_reg, ext_was_filtered = await rsa.filter_mcp_registry_for_caller(
+        shared_reg, caller_tier="external", user_id="bob-external"
+    )
+    assert ext_was_filtered is True
+    assert set(ext_reg.get_all_tools().keys()) == {"dalton_alphaengine", "dalton_research_all"}
+    assert "dalton_company_wiki" not in ext_reg.connectors
+    assert "dalton_office" not in ext_reg.connectors
+    assert "company-wiki" not in ext_reg.get_all_tools()["dalton_research_all"][0].description
+
+    # Internal member running on the exact same shared registry still sees EVERYTHING
+    int_reg, int_was_filtered = await rsa.filter_mcp_registry_for_caller(
+        shared_reg, caller_tier="internal", user_id="alice-internal"
+    )
+    assert int_was_filtered is False
+    assert set(int_reg.get_all_tools().keys()) == {
+        "dalton_company_wiki",
+        "dalton_office",
+        "dalton_alphaengine",
+        "dalton_research_all",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 15. R3 Item 7: AI Finance re-signing preserves verified tier & MCP gateway sign_caller_token_for_user
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ai_finance_resign_preserves_verified_tier_and_gateway_sign_helper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton.sandbox_caller_identity import sign_caller_token_for_user
+
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", HOST_ADMIN_TOKEN)
+    real_get_tier = access_tiers.get_user_tier
+
+    # 15a. MCP gateway entrypoint resolves tier from user_id and embeds it
+    for returned, expected in (("admin", "admin"), ("internal", "internal"), ("company", "internal"), ("external", "external")):
+        monkeypatch.setattr(access_tiers, "get_user_tier", create_autospec(real_get_tier, return_value=returned))
+        tok = await sign_caller_token_for_user("u-gw-1", workspace_id="ws-gw", thread_id="th-gw")
+        assert tok is not None
+        verified = host_verify_caller_token(tok, admin_secrets=(HOST_ADMIN_TOKEN,))
+        assert verified.verified is True
+        assert verified.user == "u-gw-1"
+        assert verified.tier == expected
+
+    # Tier lookup failure fails closed to external
+    monkeypatch.setattr(access_tiers, "get_user_tier", create_autospec(real_get_tier, side_effect=RuntimeError("db down")))
+    tok_fail = await sign_caller_token_for_user("u-gw-2")
+    assert tok_fail is not None
+    assert host_verify_caller_token(tok_fail, admin_secrets=(HOST_ADMIN_TOKEN,)).tier == "external"
+
+    # 15b. AI Finance `_ai_finance_transport` preserves `tier` from verified original token when re-signing
+    scripts_dir = str(REPO_ROOT / "scripts" / "dalton")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import researchdata_bridge as rb
+
+    monkeypatch.setenv("DALTON_BRIDGE_USAGE_FILE", str(tmp_path / "usage.json"))
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "forward_migrated")
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", HOST_MCP_TOKEN)
+    monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", HOST_ADMIN_TOKEN)
+    empty_env = tmp_path / "bridge.env"
+    empty_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", str(empty_env))
+
+    bridge = rb.ResearchDataBridge(rb.BridgeConfig())
+    captured_headers: list[dict[str, str]] = []
+
+    class _FakeHostHttp:
+        async def post(self, url: str, *, json: dict[str, Any], headers: dict[str, str], timeout: float) -> Any:
+            import json as _json
+
+            _ = (url, json, timeout)
+            captured_headers.append(dict(headers))
+            payload = {
+                "ok": True,
+                "status": "ok",
+                "data": {"isError": False, "structuredContent": {"authenticated": True, "status": "ready"}},
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": {
+                        "content": [{"type": "text", "text": _json.dumps(payload)}],
+                        "structuredContent": payload,
+                        "isError": False,
+                    },
+                },
+            )
+
+    bridge._research_host_http = _FakeHostHttp()
+    orig_internal_tok = sign_caller_token(
+        {"user": "owner-1", "workspace": "ws-ai", "thread": "th-ai", "run_origin": "automation", "tier": "internal"},
+        admin_token=HOST_ADMIN_TOKEN,
+    )
+    assert orig_internal_tok is not None
+
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    transport = rb._ai_finance_transport(
+        bridge,
+        loop,
+        {
+            "user": "owner-1",
+            "workspace": "ws-ai",
+            "thread": "th-ai",
+            "automation_execution_id": "exec-1",
+            "token": orig_internal_tok,
+        },
+    )
+    res = await asyncio.to_thread(transport, "auth_status", {"read_only": True}, 10.0)
+    assert res["authenticated"] is True and res["status"] == "ready"
+    assert len(captured_headers) == 1
+    resigned_tok = captured_headers[0]["X-Dalton-Caller-Token"]
+    verified_resigned = host_verify_caller_token(resigned_tok, admin_secrets=(HOST_ADMIN_TOKEN,))
+    assert verified_resigned.verified is True
+    assert verified_resigned.tier == "internal"
+    assert verified_resigned.is_internal_or_admin is True
+
+    # Without a verified original token, AI Finance re-signing fails closed to external (never trusts raw tier string)
+    captured_headers.clear()
+    transport_unverified = rb._ai_finance_transport(
+        bridge,
+        loop,
+        {
+            "user": "owner-1",
+            "workspace": "ws-ai",
+            "thread": "th-ai",
+            "tier": "admin",
+        },
+    )
+    await asyncio.to_thread(transport_unverified, "auth_status", {"read_only": True}, 10.0)
+    verified_unv = host_verify_caller_token(
+        captured_headers[0]["X-Dalton-Caller-Token"],
+        admin_secrets=(HOST_ADMIN_TOKEN,),
+    )
+    assert verified_unv.verified is True
+    assert verified_unv.tier == "external"

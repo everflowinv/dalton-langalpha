@@ -254,12 +254,17 @@ async def test_item1_unified_cutover_gating_on_research_host_and_legacy_bridge(
     hz = client_steady.get("/healthz").json()
     assert hz["ok"] is True
     assert hz["cutover_state"] == "b3b_steady"
-    assert "alphaengine" in hz["probes"]
-    assert hz["probes"]["alphaengine"]["standby"] is True
-    assert hz["probes"]["alphaengine"]["owner_lock_held"] is False
-    assert "federated" in hz["connectors"]
+    assert "probes" not in hz and "connectors" not in hz
+    adm_hz = client_steady.get(
+        "/admin/health",
+        headers={"Authorization": "Bearer host-admin-secret"},
+    ).json()
+    assert "alphaengine" in adm_hz["probes"]
+    assert adm_hz["probes"]["alphaengine"]["standby"] is True
+    assert adm_hz["probes"]["alphaengine"]["owner_lock_held"] is False
+    assert "federated" in adm_hz["connectors"]
     for b4_route in ("alphaengine", "office", "estimates", "cnhk", "market-regime", "community"):
-        assert b4_route not in hz["connectors"]
+        assert b4_route not in adm_hz["connectors"]
         resp = client_steady.post(
             f"/mcp/{b4_route}",
             headers={"Authorization": "Bearer host-mcp-secret"},

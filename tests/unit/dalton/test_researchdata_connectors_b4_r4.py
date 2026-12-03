@@ -709,7 +709,12 @@ async def test_r4_item6_tmeet_shared_param_whitelist_and_unknown_command_auth_re
         "record_file_id": "123456789",
         "pid": "12",
     }
-    old_extra_rpc = await bridge.handle_tools_call(601, {"name": "research", "arguments": bad_args})
+    internal_cid = {"_caller_verified": True, "user": "u-int", "workspace": "ws-1", "thread": "th-1", "tier": "internal"}
+    old_extra_rpc = await bridge.handle_tools_call(
+        601,
+        {"name": "research", "arguments": bad_args},
+        caller_identity=internal_cid,
+    )
     old_extra = old_extra_rpc["result"]["structuredContent"]
     new_extra = await office.call_tool(
         "tmeet",
@@ -725,6 +730,7 @@ async def test_r4_item6_tmeet_shared_param_whitelist_and_unknown_command_auth_re
     old_auth_rpc = await bridge.handle_tools_call(
         602,
         {"name": "research", "arguments": {"route": "tmeet", "operation": "auth_status"}},
+        caller_identity=internal_cid,
     )
     old_auth = old_auth_rpc["result"]["structuredContent"]
     new_auth = await office.call_tool(

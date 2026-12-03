@@ -397,6 +397,7 @@ async def test_pre_cutover_and_core_profile_do_not_forward(
     resp = await pre_bridge.handle_tools_call(
         9,
         {"name": "research", "arguments": {"route": "company-wiki", "operation": "search", "query": "NVDA"}},
+        caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True},
     )
     assert mock_http.post.await_count == 0
     assert stdio_stub.await_count == 1
@@ -1151,6 +1152,7 @@ async def test_r2_comparative_legacy_vs_forwarded_response_shape_all_migrated_ro
     legacy_reply = await pre_bridge.handle_tools_call(
         101,
         {"name": "research", "arguments": {"route": route, "operation": operation, **call_args}},
+        caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True},
     )
     legacy_body = json.loads(legacy_reply["result"]["content"][0]["text"])
 
@@ -1176,6 +1178,7 @@ async def test_r2_comparative_legacy_vs_forwarded_response_shape_all_migrated_ro
     fwd_reply = await post_bridge.handle_tools_call(
         101,
         {"name": "research", "arguments": {"route": route, "operation": operation, **call_args}},
+        caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True},
     )
     fwd_body = json.loads(fwd_reply["result"]["content"][0]["text"])
 

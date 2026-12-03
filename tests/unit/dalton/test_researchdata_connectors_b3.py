@@ -567,8 +567,11 @@ async def test_research_host_credential_isolation_and_wiki_ingest_idempotency(
     async with httpx.AsyncClient(transport=transport, base_url="http://research-host:8951") as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert "company-wiki" in hz.json()["connectors"]
-        assert "federated" in hz.json()["connectors"]
+        assert hz.json()["ok"] is True
+        adm_hz = await client.get("/admin/health", headers={"Authorization": "Bearer admin-backend-token-bbb"})
+        assert adm_hz.status_code == 200
+        assert "company-wiki" in adm_hz.json()["connectors"]
+        assert "federated" in adm_hz.json()["connectors"]
 
         # Sandbox MCP token rejected on /admin/drain and /ingest/wiki
         assert (
@@ -1574,7 +1577,7 @@ async def test_sales_notes_validation_path_safety_and_db_first_rollback(tmp_path
 @pytest.mark.asyncio
 async def test_research_host_distinct_tokens_in_flight_and_non_ascii_caller(tmp_path: Path) -> None:
     """Decisions #5 & #9: distinct tokens enforced at startup, in_flight reported, non-ASCII caller handled safely."""
-    from src.dalton.research_host.auth import CURRENT_CALLER_IDENTITY, CallerIdentity, verify_caller_token
+    from src.dalton.research_host.auth import verify_caller_token
 
     with pytest.raises(ValueError, match="distinct"):
         ResearchHostRuntime(
@@ -2313,9 +2316,17 @@ async def test_federated_dynamic_tools_list_param_filtering_and_nonblocking_sqli
         transport=httpx.ASGITransport(app=app),
         base_url="http://127.0.0.1:8951",
     ) as client:
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
+        int_tok = sign_caller_token({"user": "u-int", "tier": "internal"}, admin_token="adm-dyn-2")
+        assert int_tok is not None
         r_list = await client.post(
             "/mcp/federated",
-            headers={"Authorization": "Bearer mcp-dyn-1"},
+            headers={
+                "Authorization": "Bearer mcp-dyn-1",
+                "X-Dalton-Caller-Scope": "per-request",
+                "X-Dalton-Caller-Token": int_tok,
+            },
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
         )
         assert r_list.status_code == 200
@@ -2778,9 +2789,17 @@ async def test_r6_core_isolation_error_copy_sec_yfinance_and_default_core_health
         capabilities_provider=lambda: frozenset({CapabilityId.COMPANY_WIKI}),
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8951") as client:
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
+        int_tok_core = sign_caller_token({"user": "u-int", "tier": "internal"}, admin_token="tok-core-adm")
+        assert int_tok_core is not None
         r_bad = await client.post(
             "/mcp/federated",
-            headers={"Authorization": "Bearer tok-core-fed"},
+            headers={
+                "Authorization": "Bearer tok-core-fed",
+                "X-Dalton-Caller-Scope": "per-request",
+                "X-Dalton-Caller-Token": int_tok_core,
+            },
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read", "arguments": {"document": ""}}},
         )
         assert r_bad.status_code == 200
@@ -2903,12 +2922,16 @@ async def test_r7_wiki_pause_writes_shared_dotenv_interpolation_host_allowlist_a
         capabilities_provider=lambda: frozenset({CapabilityId.COMPANY_WIKI}),
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8951") as client:
-        # Item #4: Core default `/healthz` MUST NOT expose Everflow-only `alphaengine_usage` or `extra_modules`
+        # Item #4: Core default `/healthz` MUST NOT expose Everflow-only `alphaengine_usage`, `extra_modules`, or `connectors`
         hz = (await client.get("/healthz")).json()
         assert hz["ok"] is True
         assert "alphaengine_usage" not in hz
         assert "extra_modules" not in hz
-        assert hz["connectors"]["company-wiki"] is True
+        assert "connectors" not in hz
+        adm_hz = (await client.get("/admin/health", headers={"Authorization": "Bearer tok-r7-adm"})).json()
+        assert "alphaengine_usage" not in adm_hz
+        assert "extra_modules" not in adm_hz
+        assert adm_hz["connectors"]["company-wiki"] is True
 
         # Unauthenticated pause-writes rejected
         assert (await client.post("/admin/wiki/pause-writes", json={"paused": True})).status_code == 401

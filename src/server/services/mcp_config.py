@@ -438,7 +438,11 @@ async def resolve_mcp_config(
     # DALTON-HOOK(research-source-access): omit external-unreadable research MCP servers from external accounts' sandboxes
     from src.dalton.research_source_access import filter_builtin_mcp_servers_for_user
 
-    builtin_servers = await filter_builtin_mcp_servers_for_user(builtin_servers, user_id)
+    builtin_servers = await filter_builtin_mcp_servers_for_user(
+        builtin_servers,
+        user_id,
+        allow_holder_superset=bool(user_id and is_holder(user_id)),
+    )
 
     # Version is read BEFORE the rows (READ COMMITTED, not a snapshot) so a
     # concurrent mutation can only skew toward (older version, newer rows) —

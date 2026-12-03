@@ -96,17 +96,26 @@ def resolve_cache_ttl_s(environ: Mapping[str, str] | None = None) -> float:
 
 
 async def _default_db_overrides_loader() -> dict[str, bool]:
-    """Lazily load overrides from Postgres ``deployment_settings`` when backend DB is available."""
-    try:
-        from src.dalton.research_source_access import _load_overrides_from_db
+    """Lazily load overrides from Postgres ``deployment_settings``.
 
-        return await _load_overrides_from_db()
-    except Exception:
-        return {}
+    Propagates connection, query, and decryption errors so callers can
+    distinguish a read failure from a clean empty override set.
+    """
+    from src.dalton.research_source_access import _load_overrides_from_db
+
+    return await _load_overrides_from_db()
 
 
 class ExternalAccessPolicyCache:
-    """Short-TTL async cache for admin external-readability overrides."""
+    """Short-TTL async cache for admin external-readability overrides.
+
+    Distinguishes three states:
+    - Never successfully loaded (``has_loaded is False``): ``get_overrides_or_none()``
+      returns ``None`` so external callers fail closed (unreadable).
+    - Loaded with empty overrides (``{}``): connector defaults apply.
+    - Reload failure after a prior successful load/push: retains the last
+      known-good overrides instead of clearing them.
+    """
 
     def __init__(
         self,
@@ -121,8 +130,13 @@ class ExternalAccessPolicyCache:
         self._clock = clock
         self._load_timeout_s = max(0.05, float(load_timeout_s))
         self._overrides: dict[str, bool] = {}
+        self._has_loaded: bool = False
         self._loaded_at: float | None = None
         self._lock = asyncio.Lock()
+
+    @property
+    def has_loaded(self) -> bool:
+        return self._has_loaded
 
     def get_cached_overrides(self) -> dict[str, bool]:
         return dict(self._overrides)
@@ -134,15 +148,18 @@ class ExternalAccessPolicyCache:
             if (sid := validate_source_id(k)) is not None and isinstance(v, bool)
         }
         self._overrides = cleaned
+        self._has_loaded = True
         self._loaded_at = self._clock()
 
     def invalidate(self) -> None:
         self._loaded_at = None
 
-    async def get_overrides(self, *, force_refresh: bool = False) -> dict[str, bool]:
+    async def get_overrides_or_none(self, *, force_refresh: bool = False) -> dict[str, bool] | None:
+        """Return effective overrides, or ``None`` if no load/push has ever succeeded."""
         now = self._clock()
         if (
             not force_refresh
+            and self._has_loaded
             and self._loaded_at is not None
             and (now - self._loaded_at) < self.ttl_s
         ):
@@ -152,6 +169,7 @@ class ExternalAccessPolicyCache:
             now = self._clock()
             if (
                 not force_refresh
+                and self._has_loaded
                 and self._loaded_at is not None
                 and (now - self._loaded_at) < self.ttl_s
             ):
@@ -159,18 +177,32 @@ class ExternalAccessPolicyCache:
             loader = self._loader or _default_db_overrides_loader
             try:
                 loaded = await asyncio.wait_for(loader(), timeout=self._load_timeout_s)
+                if not isinstance(loaded, Mapping):
+                    raise TypeError(
+                        f"External access policy loader returned {type(loaded).__name__}, expected Mapping"
+                    )
                 cleaned = {
                     sid: bool(v)
-                    for k, v in (loaded or {}).items()
+                    for k, v in loaded.items()
                     if (sid := validate_source_id(k)) is not None and isinstance(v, bool)
                 }
                 self._overrides = cleaned
+                self._has_loaded = True
                 self._loaded_at = self._clock()
+                return dict(self._overrides)
             except Exception as exc:
-                logger.debug(
-                    "External access policy reload skipped (%s); retaining cached overrides",
+                if self._has_loaded:
+                    logger.warning(
+                        "External access policy reload failed (%s); retaining last known-good overrides",
+                        type(exc).__name__,
+                    )
+                    return dict(self._overrides)
+                logger.warning(
+                    "External access policy initial load failed (%s); failing closed for external callers",
                     type(exc).__name__,
                 )
-                if self._loaded_at is None:
-                    self._loaded_at = self._clock()
-            return dict(self._overrides)
+                return None
+
+    async def get_overrides(self, *, force_refresh: bool = False) -> dict[str, bool]:
+        loaded = await self.get_overrides_or_none(force_refresh=force_refresh)
+        return {} if loaded is None else loaded

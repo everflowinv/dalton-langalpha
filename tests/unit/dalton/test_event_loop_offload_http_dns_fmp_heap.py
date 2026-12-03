@@ -110,7 +110,9 @@ async def test_http_federated_wiki_read_image_runs_off_event_loop() -> None:
     router._profile = None
     router._environ = None
 
-    res = await router._handle_read("image:img-1", {}, active_caps=frozenset())
+    res = await router._handle_read(
+        "image:img-1", {}, active_caps=frozenset(), is_internal=True
+    )
     assert res == {"ok": True, "document": "image:img-1"}
     assert len(seen_tids) == 1 and seen_tids[0] != loop_tid
 

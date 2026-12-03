@@ -889,6 +889,7 @@ async def test_bridge_forwards_raw_caller_token_and_runs_gcal_finish(
             "user": OWNER_ID,
             "workspace": WS_ID,
             "thread": THREAD_ID,
+            "tier": "internal",
             "run_origin": "automation",
             "run_id": RUN_ID,
             "turn_origin_automation_id": AUTO_ID,

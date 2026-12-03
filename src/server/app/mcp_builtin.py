@@ -67,10 +67,15 @@ async def list_builtin_servers(
         for m in await list_scope_markers_for_user(user_id):
             if m["source"] == "builtin":
                 marked.setdefault(m["name"], []).append(m["workspace_id"])
+    # DALTON-HOOK(research-source-access): hide external-unreadable research builtins from external users
+    from src.dalton.research_source_access import filter_builtin_mcp_servers_for_user
+
+    visible_builtins = await filter_builtin_mcp_servers_for_user(
+        [s for s in setup.agent_config.mcp.servers if getattr(s, "enabled", True)],
+        user_id,
+    )
     servers = []
-    for s in setup.agent_config.mcp.servers:
-        if not getattr(s, "enabled", True):
-            continue
+    for s in visible_builtins:
         connector = connectors.get(s.name)
         owner = owners.get(s.name)
         servers.append(
@@ -106,6 +111,11 @@ async def set_builtin_enabled(
     ``mcp_config_version`` bump out in the same transaction."""
     if name not in builtin_names():
         raise HTTPException(status_code=404, detail="Unknown builtin server")
+    # DALTON-HOOK(research-source-access): reject toggles for research builtins hidden from external users
+    from src.dalton.research_source_access import is_builtin_mcp_server_hidden_for_user
+
+    if await is_builtin_mcp_server_hidden_for_user(name, user_id):
+        raise HTTPException(status_code=404, detail="Unknown builtin server")
     await set_account_disable(user_id, "server", name, disabled=not body.enabled)
     return {"name": name, "enabled": body.enabled}
 
@@ -131,10 +141,26 @@ async def get_builtin_server_tools(name: str, user_id: CurrentUserId) -> dict:
     """
     if name not in builtin_names():
         raise HTTPException(status_code=404, detail="Unknown builtin server")
+    # DALTON-HOOK(research-source-access): reject hidden builtins & sanitize federated tool descriptions for external users
+    from src.dalton.research_source_access import (
+        filter_mcp_registry_for_caller,
+        is_builtin_mcp_server_hidden_for_user,
+    )
+
+    if await is_builtin_mcp_server_hidden_for_user(name, user_id):
+        raise HTTPException(status_code=404, detail="Unknown builtin server")
     from ptc_agent.core.mcp_registry import get_global_registry
 
     registry = get_global_registry()
-    connector = registry.connectors.get(name) if registry else None
+    effective_registry, _was_filtered = await filter_mcp_registry_for_caller(
+        registry, user_id=user_id
+    )
+    connector = effective_registry.connectors.get(name) if effective_registry else None
+    raw_tools = (
+        effective_registry.get_all_tools().get(name, [])
+        if effective_registry is not None and _was_filtered
+        else (connector.tools if connector else [])
+    )
     return {
         "server_name": name,
         "connected": connector is not None,
@@ -144,7 +170,7 @@ async def get_builtin_server_tools(name: str, user_id: CurrentUserId) -> dict:
                 "description": tool.description,
                 "input_schema": tool.input_schema,
             }
-            for tool in (connector.tools if connector else [])
+            for tool in raw_tools
         ],
         # The catalog's field, always null here: a builtin is discovered once
         # per process rather than at a moment the user did something, so a

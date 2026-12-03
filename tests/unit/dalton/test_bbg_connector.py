@@ -111,7 +111,14 @@ def _make_host_client(
         extra_python_paths=[str(RESEARCH_RUNTIME_DIR)],
         environ=dict(environ or {"APP_ENV": "dalton", "DALTON_ENABLED": "true"}),
     )
-    app = create_app(cfg, capabilities_provider=capabilities_provider)
+    async def _empty_overrides() -> dict[str, bool]:
+        return {}
+
+    app = create_app(
+        cfg,
+        capabilities_provider=capabilities_provider,
+        external_access_loader=_empty_overrides,
+    )
     return TestClient(app)
 
 

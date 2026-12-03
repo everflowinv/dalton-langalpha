@@ -58,7 +58,11 @@ from src.dalton.settings import (
     is_dalton_enabled,
 )
 from src.server.database.encryption import encryption_configured, get_encryption_key
-from src.server.database.pool import get_db_connection
+from src.server.database.pool import (
+    get_db_connection,
+    get_or_create_pool,
+    open_session_connection,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -250,8 +254,13 @@ class ResearchSourceWriteResult:
 async def read_research_source_overrides(
     *,
     conn: Any = None,
+    raise_on_decrypt_error: bool = False,
 ) -> tuple[int, dict[str, bool], datetime | None]:
-    """Read ``(revision, overrides, updated_at)`` from ``deployment_settings`` in Postgres."""
+    """Read ``(revision, overrides, updated_at)`` from ``deployment_settings`` in Postgres.
+
+    Distinguishes a clean absence of saved overrides (returns ``{}``) from an
+    existing row that cannot be decrypted when ``raise_on_decrypt_error=True``.
+    """
 
     async def _run(db_conn: Any) -> tuple[int, dict[str, bool], datetime | None]:
         async with db_conn.transaction():
@@ -266,6 +275,15 @@ async def read_research_source_overrides(
                 revision = int(_col(meta_row, 0, "revision")) if meta_row is not None else 0
 
                 if not encryption_configured():
+                    await cur.execute(
+                        "SELECT 1 FROM deployment_settings WHERE name = %s",
+                        (RESEARCH_SOURCE_EXTERNAL_READABLE_KEY,),
+                    )
+                    exists_row = await cur.fetchone()
+                    if exists_row is not None and raise_on_decrypt_error:
+                        raise RuntimeError(
+                            f"Encryption key unavailable while reading saved {RESEARCH_SOURCE_EXTERNAL_READABLE_KEY}"
+                        )
                     return revision, {}, None
                 enc_key = get_encryption_key()
                 try:
@@ -277,6 +295,8 @@ async def read_research_source_overrides(
                         )
                         row = await cur.fetchone()
                 except ExternalRoutineInvocationException:
+                    if raise_on_decrypt_error:
+                        raise
                     logger.warning(
                         "Deployment setting %s failed decryption; treating overrides as empty",
                         RESEARCH_SOURCE_EXTERNAL_READABLE_KEY,
@@ -298,11 +318,35 @@ async def read_research_source_overrides(
         return await _run(owned)
 
 
-async def _load_overrides_from_db() -> dict[str, bool]:
-    if not encryption_configured():
-        return {}
-    _rev, overrides, _ts = await read_research_source_overrides()
-    return overrides
+async def _load_overrides_from_db(*, conn: Any = None) -> dict[str, bool]:
+    """Load saved overrides from Postgres using an open pool or direct connection.
+
+    Never swallows DB or decryption errors so ``ExternalAccessPolicyCache`` can
+    distinguish a read failure from a clean empty override map.
+    """
+    if conn is not None:
+        _rev, overrides, _ts = await read_research_source_overrides(
+            conn=conn,
+            raise_on_decrypt_error=True,
+        )
+        return overrides
+
+    pool = get_or_create_pool()
+    if not pool.closed:
+        _rev, overrides, _ts = await read_research_source_overrides(
+            raise_on_decrypt_error=True,
+        )
+        return overrides
+
+    direct_conn = await open_session_connection()
+    try:
+        _rev, overrides, _ts = await read_research_source_overrides(
+            conn=direct_conn,
+            raise_on_decrypt_error=True,
+        )
+        return overrides
+    finally:
+        await direct_conn.close()
 
 
 async def _bump_workspaces_mcp_config_version() -> None:
@@ -845,13 +889,14 @@ def get_external_unreadable_mcp_server_names(
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
     overrides: Mapping[str, bool] | None = None,
+    fail_closed_all: bool = False,
 ) -> frozenset[str]:
     """Return MCP server names (e.g. ``dalton_company_wiki``, ``dalton_office``) hidden from external users."""
     eff_overrides = overrides or {}
     hidden: set[str] = set()
 
     for meta in _SHIPPED_SOURCES:
-        if not resolve_source_external_readable(
+        if fail_closed_all or not resolve_source_external_readable(
             meta.source_id,
             default=meta.default_external_readable,
             overrides=eff_overrides,
@@ -872,7 +917,7 @@ def get_external_unreadable_mcp_server_names(
             if manifest_decl is not None
             else _inspect_connector_file_external_readable(getattr(rc, "entrypoint", None))
         )
-        if not resolve_source_external_readable(
+        if fail_closed_all or not resolve_source_external_readable(
             sid,
             default=default_ext,
             overrides=eff_overrides,
@@ -892,12 +937,13 @@ def get_external_unreadable_source_ids(
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
     overrides: Mapping[str, bool] | None = None,
+    fail_closed_all: bool = False,
 ) -> frozenset[str]:
     """Return research source IDs (e.g. ``company-wiki``, ``office``) hidden from external users."""
     eff_overrides = overrides or {}
     hidden: set[str] = set()
     for meta in _SHIPPED_SOURCES:
-        if not resolve_source_external_readable(
+        if fail_closed_all or not resolve_source_external_readable(
             meta.source_id,
             default=meta.default_external_readable,
             overrides=eff_overrides,
@@ -917,42 +963,257 @@ def get_external_unreadable_source_ids(
             if manifest_decl is not None
             else _inspect_connector_file_external_readable(getattr(rc, "entrypoint", None))
         )
-        if not resolve_source_external_readable(sid, default=default_ext, overrides=eff_overrides):
+        if fail_closed_all or not resolve_source_external_readable(sid, default=default_ext, overrides=eff_overrides):
             hidden.add(sid)
     return frozenset(hidden)
+
+
+def _known_all_source_ids(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> list[str]:
+    out = [m.source_id for m in _SHIPPED_SOURCES]
+    seen = set(out)
+    for spec in extra_research_connector_specs(profile=profile, environ=environ):
+        rc = getattr(spec, "research_connector", None)
+        if rc is None or not rc.route_id:
+            continue
+        sid = normalize_source_id(rc.route_id)
+        if sid and sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+    return out
+
+
+_SHIPPED_FEDERATED_PREFIXES: dict[str, tuple[str, ...]] = {
+    "company-wiki": ("wiki",),
+    "sales-notes": ("mail", "digest"),
+    "tmtb": ("tmtb",),
+    "funda-ai": ("funda",),
+}
+
+_SHIPPED_FEDERATED_ALIAS_MEMBERS: dict[str, tuple[str, ...]] = {
+    "sales_mail": ("sales-notes", "tmtb"),
+}
+
+
+def sanitize_federated_tools_for_external(
+    tools: Sequence[Any],
+    *,
+    unreadable_sources: frozenset[str] | set[str],
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> list[Any]:
+    """Filter/rewrite ``dalton_research_all`` tool descriptions so external users never see unreadable sources."""
+    unreadable = {normalize_source_id(s) for s in unreadable_sources if normalize_source_id(s)}
+    if not tools or not unreadable:
+        return list(tools)
+
+    federated_candidates = [
+        sid
+        for sid in ("company-wiki", "sales-notes", "tmtb", "funda-ai", "guidepoint", "alphaengine")
+        if sid not in unreadable
+    ]
+    prefixes_by_source: dict[str, tuple[str, ...]] = dict(_SHIPPED_FEDERATED_PREFIXES)
+    for spec in extra_research_connector_specs(profile=profile, environ=environ):
+        rc = getattr(spec, "research_connector", None)
+        if rc is None or not rc.route_id:
+            continue
+        sid = normalize_source_id(rc.route_id)
+        if sid and sid not in unreadable:
+            dm = getattr(spec, "data_map", None)
+            if dm is not None and getattr(dm, "include_in_all", False) and sid not in federated_candidates:
+                federated_candidates.append(sid)
+            rc_prefs = tuple(str(p).strip() for p in (getattr(rc, "prefixes", ()) or ()) if str(p).strip())
+            if rc_prefs:
+                prefixes_by_source[sid] = rc_prefs
+
+    if not federated_candidates:
+        return []
+
+    readable_prefixes: list[str] = []
+    seen_prefs: set[str] = set()
+    for sid in federated_candidates:
+        for pref in prefixes_by_source.get(sid, ()):
+            if pref not in seen_prefs:
+                seen_prefs.add(pref)
+                readable_prefixes.append(f"'{pref}:'")
+    if readable_prefixes:
+        readable_prefixes.append("'image:'")
+    prefix_desc = ", ".join(readable_prefixes) if readable_prefixes else "enabled document prefixes"
+    sources_desc = ", ".join(federated_candidates)
+
+    def _clone_tool(tool: Any, *, description: str, input_schema: dict[str, Any]) -> Any:
+        if isinstance(tool, Mapping):
+            copied = dict(tool)
+            copied["description"] = description
+            if "input_schema" in copied:
+                copied["input_schema"] = input_schema
+            else:
+                copied["inputSchema"] = input_schema
+            return copied
+        # MCPToolInfo dataclass or SimpleNamespace
+        if hasattr(tool, "to_dict") and hasattr(tool, "server_name"):
+            from ptc_agent.core.mcp_schema import MCPToolInfo
+
+            return MCPToolInfo(
+                name=tool.name,
+                description=description,
+                input_schema=input_schema,
+                server_name=tool.server_name,
+            )
+        return tool
+
+    def _sanitize_schema(raw_schema: Any) -> dict[str, Any]:
+        if not isinstance(raw_schema, Mapping):
+            return {}
+        schema = json.loads(json.dumps(dict(raw_schema)))
+        props = schema.get("properties")
+        if isinstance(props, dict) and isinstance(props.get("document"), dict):
+            props["document"]["description"] = f"Prefixed document ID ({prefix_desc})"
+        return schema
+
+    sanitized: list[Any] = []
+    for tool in tools:
+        t_name = str(tool.get("name") if isinstance(tool, Mapping) else getattr(tool, "name", "") or "").strip()
+        raw_schema = (
+            tool.get("input_schema", tool.get("inputSchema", {}))
+            if isinstance(tool, Mapping)
+            else getattr(tool, "input_schema", {})
+        )
+        schema = _sanitize_schema(raw_schema)
+        if t_name == "search":
+            desc = f"Federated search across enabled research sources ({sources_desc})."
+            sanitized.append(_clone_tool(tool, description=desc, input_schema=schema))
+        elif t_name == "read":
+            desc = f"Read a document by prefix ({prefix_desc}) with per-source capability check."
+            sanitized.append(_clone_tool(tool, description=desc, input_schema=schema))
+        elif t_name == "get_document":
+            desc = f"Alias of `read` for prefix-dispatched document retrieval ({prefix_desc})."
+            sanitized.append(_clone_tool(tool, description=desc, input_schema=schema))
+        elif t_name == "list":
+            desc = f"List recent documents across enabled local research libraries ({sources_desc})."
+            sanitized.append(_clone_tool(tool, description=desc, input_schema=schema))
+        elif t_name in _SHIPPED_FEDERATED_ALIAS_MEMBERS:
+            active_members = [m for m in _SHIPPED_FEDERATED_ALIAS_MEMBERS[t_name] if m not in unreadable]
+            if not active_members:
+                continue
+            desc = f"Compatibility alias querying enabled sources among {', '.join(active_members)}."
+            sanitized.append(_clone_tool(tool, description=desc, input_schema=schema))
+        else:
+            raw_desc = str(
+                tool.get("description") if isinstance(tool, Mapping) else getattr(tool, "description", "") or ""
+            )
+            if any(bad in raw_desc.lower() for bad in unreadable):
+                continue
+            sanitized.append(_clone_tool(tool, description=raw_desc, input_schema=schema))
+    return sanitized
+
+
+def attach_host_discovery_caller_headers(
+    server_config: Any,
+    headers: dict[str, str],
+) -> None:
+    """Attach a signed ``tier="internal"`` caller token for backend startup discovery of ``dalton-research-host``.
+
+    Only runs in the backend process (which holds the admin signing secret) and only
+    when ``server_config`` targets the configured research host (or declares
+    ``DALTON_RESEARCH_HOST_TOKEN`` / ``DALTON_RESEARCH_HOST_URL``).
+    """
+    if not isinstance(headers, dict):
+        return
+    if any(k.lower() == "x-dalton-caller-token" for k in headers):
+        return
+    raw_url = str(getattr(server_config, "url", "") or "").strip()
+    raw_headers = getattr(server_config, "headers", None) or {}
+    raw_hdr_text = " ".join(str(v) for v in raw_headers.values()) if isinstance(raw_headers, Mapping) else ""
+    base_url = get_dalton_research_host_base_url().strip().rstrip("/")
+    targets_host = (
+        "DALTON_RESEARCH_HOST_URL" in raw_url
+        or "DALTON_RESEARCH_HOST_TOKEN" in raw_hdr_text
+        or (bool(base_url) and raw_url.rstrip("/").startswith(base_url + "/mcp/"))
+    )
+    if not targets_host:
+        return
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    tok = sign_caller_token({"user": "backend-discovery", "tier": "internal"})
+    if tok:
+        headers["X-Dalton-Caller-Scope"] = "per-request"
+        headers["X-Dalton-Caller-Token"] = tok
+
+
+async def _load_backend_external_policy() -> tuple[dict[str, bool], bool]:
+    """Return ``(overrides, fail_closed_all)`` from the backend policy cache."""
+    loaded = await get_backend_external_access_cache().get_overrides_or_none()
+    if loaded is None:
+        return {}, True
+    return loaded, False
 
 
 async def filter_builtin_mcp_servers_for_user(
     servers: Sequence[Any],
     user_id: str | None,
+    *,
+    caller_user_id: str | None = None,
+    allow_holder_superset: bool = False,
 ) -> list[Any]:
     """Hide external-unreadable research MCP servers from external users' sandboxes & lists.
 
-    Internal/admin users, shared-workspace holders, and non-Dalton OSS builds receive
-    ``servers`` unchanged.
+    Internal/admin users and non-Dalton OSS builds receive ``servers`` unchanged.
+    Shared-workspace holders are NOT bypassed unless ``allow_holder_superset=True``
+    is passed for computer-level provisioning (where per-turn filtering enforces
+    each turn member's tier).
     """
     server_list = list(servers)
     if not server_list or not is_dalton_enabled():
         return server_list
-    try:
-        from src.server.database.shared_workspaces import is_holder
 
-        if user_id and is_holder(user_id):
-            return server_list
-    except Exception:
-        pass
+    effective_uid = caller_user_id if caller_user_id is not None else user_id
+    if allow_holder_superset and caller_user_id is None and user_id:
+        try:
+            from src.server.database.shared_workspaces import is_holder
 
+            if is_holder(user_id):
+                return server_list
+        except Exception:
+            pass
+
+    from src.dalton.sandbox_caller_identity import resolve_caller_tier
+
+    tier = await resolve_caller_tier(effective_uid)
+    if tier in ("admin", "internal"):
+        return server_list
+
+    overrides, fail_closed_all = await _load_backend_external_policy()
+    hidden_servers = get_external_unreadable_mcp_server_names(
+        overrides=overrides,
+        fail_closed_all=fail_closed_all,
+    )
+    if not hidden_servers:
+        return server_list
+    return [s for s in server_list if getattr(s, "name", None) not in hidden_servers]
+
+
+async def is_builtin_mcp_server_hidden_for_user(
+    server_name: str,
+    user_id: str | None,
+) -> bool:
+    """Return True when ``server_name`` must be hidden from ``user_id``."""
+    if not server_name or not is_dalton_enabled():
+        return False
     from src.dalton.sandbox_caller_identity import resolve_caller_tier
 
     tier = await resolve_caller_tier(user_id)
     if tier in ("admin", "internal"):
-        return server_list
-
-    overrides = await get_backend_external_access_cache().get_overrides()
-    hidden_servers = get_external_unreadable_mcp_server_names(overrides=overrides)
-    if not hidden_servers:
-        return server_list
-    return [s for s in server_list if getattr(s, "name", None) not in hidden_servers]
+        return False
+    overrides, fail_closed_all = await _load_backend_external_policy()
+    hidden_servers = get_external_unreadable_mcp_server_names(
+        overrides=overrides,
+        fail_closed_all=fail_closed_all,
+    )
+    return server_name in hidden_servers
 
 
 async def filter_bundled_plugins_for_user(
@@ -963,13 +1224,6 @@ async def filter_bundled_plugins_for_user(
     plugin_list = list(plugins)
     if not plugin_list or not is_dalton_enabled():
         return plugin_list
-    try:
-        from src.server.database.shared_workspaces import is_holder
-
-        if user_id and is_holder(user_id):
-            return plugin_list
-    except Exception:
-        pass
 
     from src.dalton.sandbox_caller_identity import resolve_caller_tier
 
@@ -977,8 +1231,11 @@ async def filter_bundled_plugins_for_user(
     if tier in ("admin", "internal"):
         return plugin_list
 
-    overrides = await get_backend_external_access_cache().get_overrides()
-    hidden_servers = get_external_unreadable_mcp_server_names(overrides=overrides)
+    overrides, fail_closed_all = await _load_backend_external_policy()
+    hidden_servers = get_external_unreadable_mcp_server_names(
+        overrides=overrides,
+        fail_closed_all=fail_closed_all,
+    )
     if not hidden_servers:
         return plugin_list
 
@@ -996,38 +1253,128 @@ async def filter_bundled_plugins_for_user(
     return kept
 
 
-def filter_data_map_for_external_user(
-    markdown: str,
-    *,
-    unreadable_sources: frozenset[str] | set[str],
-) -> str:
-    """Strip external-unreadable research source lines from ``<data_map>`` markdown."""
-    if not markdown or not unreadable_sources:
-        return markdown
-    hidden_tokens: set[str] = set()
-    for sid in unreadable_sources:
-        norm = normalize_source_id(sid)
-        if not norm:
-            continue
-        hidden_tokens.add(norm)
-        shipped = _SHIPPED_BY_ID.get(norm)
-        if shipped is not None:
-            hidden_tokens.add(shipped.server_name)
-        if norm == "office":
-            hidden_tokens.update({"tmeet", "gcal"})
+class _FilteredMCPRegistry:
+    """Non-mutating per-turn read-only view of an ``MCPRegistry`` for external callers.
 
-    out_lines: list[str] = []
-    for line in markdown.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("- "):
-            head = stripped[2:].split(":", 1)[0].split("（", 1)[0].split("(", 1)[0].strip()
-            # Table / bullet format: "- `company-wiki` ..." or "- company-wiki | ..."
-            first_token = head.strip("`").split()[0].strip("`") if head else ""
-            if first_token in hidden_tokens:
+    Hides external-unreadable built-in research servers and sanitizes
+    ``dalton_research_all`` tool descriptions without modifying the shared session.
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        hidden_servers: frozenset[str],
+        unreadable_sources: frozenset[str],
+    ) -> None:
+        self._inner = inner
+        self._hidden_servers = frozenset(hidden_servers)
+        self._unreadable_sources = frozenset(unreadable_sources)
+        inner_cfg = getattr(inner, "config", None)
+        if inner_cfg is not None and hasattr(inner_cfg, "mcp"):
+            kept_servers = [
+                s for s in inner_cfg.mcp.servers if getattr(s, "name", None) not in self._hidden_servers
+            ]
+            if hasattr(inner_cfg, "model_copy") and hasattr(inner_cfg.mcp, "model_copy"):
+                self.config = inner_cfg.model_copy(
+                    update={"mcp": inner_cfg.mcp.model_copy(update={"servers": kept_servers})}
+                )
+            else:
+                self.config = inner_cfg
+        else:
+            self.config = inner_cfg
+
+    @property
+    def frozen(self) -> bool:
+        return bool(getattr(self._inner, "frozen", True))
+
+    @property
+    def builtin_registry(self) -> Any:
+        return getattr(self._inner, "builtin_registry", self._inner)
+
+    @property
+    def connectors(self) -> dict[str, Any]:
+        return {
+            name: conn
+            for name, conn in getattr(self._inner, "connectors", {}).items()
+            if name not in self._hidden_servers
+        }
+
+    def get_all_tools(self) -> dict[str, list[Any]]:
+        out: dict[str, list[Any]] = {}
+        for name, tools in self._inner.get_all_tools().items():
+            if name in self._hidden_servers:
                 continue
-        if stripped.startswith("|") and not stripped.startswith("|---") and not stripped.startswith("| ---"):
-            cells = [c.strip().strip("`") for c in stripped.strip("|").split("|")]
-            if cells and any(cell in hidden_tokens for cell in cells[:2]):
+            if name == "dalton_research_all":
+                sanitized = sanitize_federated_tools_for_external(
+                    tools,
+                    unreadable_sources=self._unreadable_sources,
+                )
+                if sanitized:
+                    out[name] = sanitized
                 continue
-        out_lines.append(line)
-    return "\n".join(out_lines)
+            out[name] = list(tools)
+        return out
+
+    def get_tool_info(self, server_name: str, tool_name: str) -> Any:
+        if server_name in self._hidden_servers:
+            return None
+        if server_name == "dalton_research_all":
+            for tool in self.get_all_tools().get("dalton_research_all", ()):
+                if getattr(tool, "name", None) == tool_name:
+                    return tool
+            return None
+        return self._inner.get_tool_info(server_name, tool_name)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def filter_mcp_registry_for_caller(
+    mcp_registry: Any,
+    *,
+    caller_tier: str | None = None,
+    user_id: str | None = None,
+) -> tuple[Any, bool]:
+    """Return ``(effective_registry, was_filtered)`` for the current turn's caller tier.
+
+    Internal/admin members (including on shared workspaces) receive the original
+    ``mcp_registry`` unchanged with ``was_filtered=False``. External members receive
+    a per-turn filtered view hiding external-unreadable servers and sanitizing
+    ``dalton_research_all`` descriptions, with ``was_filtered=True`` so callers
+    rebuild the turn's ``tool_summary`` instead of reusing the holder's cached copy.
+    """
+    if mcp_registry is None or not is_dalton_enabled():
+        return mcp_registry, False
+
+    from src.dalton.sandbox_caller_identity import normalize_caller_tier, resolve_caller_tier
+
+    if caller_tier is not None:
+        tier = normalize_caller_tier(caller_tier)
+    elif user_id is not None:
+        tier = await resolve_caller_tier(user_id)
+    else:
+        return mcp_registry, False
+
+    if tier in ("admin", "internal"):
+        return mcp_registry, False
+
+    overrides, fail_closed_all = await _load_backend_external_policy()
+    hidden_servers = get_external_unreadable_mcp_server_names(
+        overrides=overrides,
+        fail_closed_all=fail_closed_all,
+    )
+    unreadable_sources = get_external_unreadable_source_ids(
+        overrides=overrides,
+        fail_closed_all=fail_closed_all,
+    )
+    if not hidden_servers and not unreadable_sources:
+        return mcp_registry, False
+    return (
+        _FilteredMCPRegistry(
+            mcp_registry,
+            hidden_servers=hidden_servers,
+            unreadable_sources=unreadable_sources,
+        ),
+        True,
+    )

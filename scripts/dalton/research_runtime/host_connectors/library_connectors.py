@@ -1231,6 +1231,29 @@ class SalesNotesConnector:
             {"name": "list", "description": "List sales-notes documents.", "inputSchema": {"type": "object", "properties": props}},
         ]
 
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        op = "read" if tool_name in ("read", "get_document", "read_document") else str(tool_name or "").strip().lower()
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "cursor": None,
+            "has_more": False,
+            "total_upstream": 0,
+            "returned": 0,
+            "warnings": [],
+            "coverage": {"scope": "local_index_in_requested_window", "layers": {}},
+            "retrieved_at": _now_iso(),
+            "local_only": True,
+        }
+        if op == "read":
+            doc_str = str(arguments.get("document") or "").strip()
+            if doc_str.startswith("image:"):
+                return {"ok": False, "status": "not_found", "error": f"Image {doc_str} not found"}
+            out["document"] = None
+        return out
+
     async def call_tool(
         self,
         tool_name: str,
@@ -1283,6 +1306,29 @@ class TmtbConnector:
             {"name": "read", "description": "Read a tmtb:<id> document.", "inputSchema": {"type": "object", "properties": props, "required": ["document"]}},
             {"name": "list", "description": "List TMTB documents.", "inputSchema": {"type": "object", "properties": props}},
         ]
+
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        op = "read" if tool_name in ("read", "get_document", "read_document") else str(tool_name or "").strip().lower()
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "cursor": None,
+            "has_more": False,
+            "total_upstream": 0,
+            "returned": 0,
+            "warnings": [],
+            "coverage": {"scope": "local_index_in_requested_window", "layers": {}},
+            "retrieved_at": _now_iso(),
+            "local_only": True,
+        }
+        if op == "read":
+            doc_str = str(arguments.get("document") or "").strip()
+            if doc_str.startswith("image:"):
+                return {"ok": False, "status": "not_found", "error": f"Image {doc_str} not found"}
+            out["document"] = None
+        return out
 
     async def call_tool(
         self,
@@ -1399,6 +1445,28 @@ class FundaAiConnector:
         )
         if sources_list:
             out["_sources"] = sources_list
+        return out
+
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        op = "read" if tool_name in ("read", "get_document", "read_document") else str(tool_name or "").strip().lower()
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "cursor": None,
+            "has_more": False,
+            "total_upstream": 0,
+            "returned": 0,
+            "warnings": [],
+            "retrieved_at": _now_iso(),
+            "local_only": True,
+        }
+        if op == "read":
+            doc_str = str(arguments.get("document") or "").strip()
+            if doc_str.startswith("image:"):
+                return {"ok": False, "status": "not_found", "error": f"Image {doc_str} not found"}
+            out["document"] = None
         return out
 
     async def call_tool(

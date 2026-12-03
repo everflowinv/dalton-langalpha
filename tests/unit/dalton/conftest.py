@@ -35,6 +35,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "real_heavy_subprocess: keep the real killable-subprocess runner (no inline double)",
     )
+    config.addinivalue_line(
+        "markers",
+        "real_external_access_db: keep the real Postgres external-access override loader & host DB pool",
+    )
 
 
 async def _run_off_loop(
@@ -134,3 +138,33 @@ def _isolated_deployment_credential_snapshot(monkeypatch: pytest.MonkeyPatch) ->
     dc_snapshot.reset_active_snapshot_for_test()
     yield
     dc_snapshot.reset_active_snapshot_for_test()
+
+
+@pytest.fixture(autouse=True)
+def _no_external_access_db_overrides_by_default(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stub Postgres external-access override loads to ``{}`` for hermetic unit tests.
+
+    In production ``dalton-research-host`` and ``researchdata_bridge`` read saved
+    overrides from Postgres (failing closed on cold start if Postgres is unreachable).
+    Unit tests block TCP sockets via ``pytest-socket``, so tests that exercise
+    unrelated routes receive a clean empty override map unless marked with
+    ``@pytest.mark.real_external_access_db``.
+    """
+    if request.node.get_closest_marker("real_external_access_db"):
+        return
+    from src.dalton import research_source_access as rsa
+    from src.dalton.research_host import app as rh_app
+
+    monkeypatch.setattr(
+        rsa,
+        "_load_overrides_from_db",
+        create_autospec(rsa._load_overrides_from_db, return_value={}),
+    )
+    monkeypatch.setattr(
+        rh_app.ResearchHostRuntime,
+        "open_db_pool",
+        create_autospec(rh_app.ResearchHostRuntime.open_db_pool, return_value=None),
+    )
