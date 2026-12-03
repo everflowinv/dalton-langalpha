@@ -2461,3 +2461,503 @@ def test_glm_5_4_plan_and_payg_overlay_resolution_pricing_and_clients(monkeypatc
     assert "glm-5.4" in generic["models"]
     assert any(e["id"] == "glm-5.4" for e in generic["providers"]["models"]["z-ai-cn-coding"])
     assert any(e["id"] == "glm-5.4" for e in generic["providers"]["models"]["z-ai"])
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Muse Transparent `Task` Tool Aliasing (Wire `DaltonTask` <-> Local `Task`)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _muse_sse_for_function_calls(
+    calls: list[tuple[str, str, str, str]],
+    *,
+    done_only: bool = False,
+) -> bytes:
+    """Build synthetic Responses API SSE for one or more `(fc_id, call_id, name, raw_args_json)` calls."""
+    events = [
+        (
+            "event: response.created\n"
+            'data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_m1","object":"response","status":"in_progress","output":[]}}\n\n'
+        )
+    ]
+    seq = 1
+    out_items = []
+    for idx, (fc_id, call_id, name, args_str) in enumerate(calls):
+        events.append(
+            "event: response.output_item.added\n"
+            f"data: {json.dumps({'type': 'response.output_item.added', 'sequence_number': seq, 'output_index': idx, 'item': {'id': fc_id, 'type': 'function_call', 'status': 'in_progress', 'call_id': call_id, 'name': name, 'arguments': ''}})}\n\n"
+        )
+        seq += 1
+        if not done_only:
+            events.append(
+                "event: response.function_call_arguments.delta\n"
+                f"data: {json.dumps({'type': 'response.function_call_arguments.delta', 'sequence_number': seq, 'item_id': fc_id, 'output_index': idx, 'delta': args_str})}\n\n"
+            )
+            seq += 1
+        out_items.append(
+            {
+                "id": fc_id,
+                "type": "function_call",
+                "status": "completed",
+                "call_id": call_id,
+                "name": name,
+                "arguments": args_str,
+            }
+        )
+    for idx, (fc_id, _call_id, _name, args_str) in enumerate(calls):
+        events.append(
+            "event: response.function_call_arguments.done\n"
+            f"data: {json.dumps({'type': 'response.function_call_arguments.done', 'sequence_number': seq, 'item_id': fc_id, 'output_index': idx, 'arguments': args_str})}\n\n"
+        )
+        seq += 1
+    events.append(
+        "event: response.completed\n"
+        f"data: {json.dumps({'type': 'response.completed', 'sequence_number': seq, 'response': {'id': 'resp_m1', 'object': 'response', 'status': 'completed', 'output': out_items, 'usage': {'input_tokens': 20, 'output_tokens': 10, 'total_tokens': 30}}})}\n\n"
+    )
+    return "".join(events).encode("utf-8")
+
+
+def _muse_json_for_function_calls(calls: list[tuple[str, str, str, str]]) -> dict[str, Any]:
+    return {
+        "id": "resp_ns_m1",
+        "object": "response",
+        "created_at": 1735689600,
+        "model": "muse-wonder-1.0",
+        "status": "completed",
+        "output": [
+            {
+                "id": fc_id,
+                "type": "function_call",
+                "status": "completed",
+                "call_id": call_id,
+                "name": name,
+                "arguments": args_str,
+            }
+            for fc_id, call_id, name, args_str in calls
+        ],
+        "usage": {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+    }
+
+
+@pytest.mark.asyncio
+async def test_muse_task_tool_alias_roundtrip_all_modes_and_callbacks():
+    """Verify Muse aliases `Task` -> `DaltonTask` on wire and restores `Task` across sync/async stream/non-stream, callbacks, parallel calls, and invalid JSON tool calls."""
+    import httpx
+    from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
+    from langchain_core.messages import SystemMessage
+    from langchain_core.tools import tool
+
+    @tool("Task")
+    def task_tool(description: str, prompt: str, subagent_type: str = "research") -> str:
+        """Launch a subagent for complex tasks."""
+        return f"started:{subagent_type}:{description}"
+
+    @tool("Bash")
+    def bash_tool(command: str) -> str:
+        """Run a shell command."""
+        return f"ran:{command}"
+
+    captured_wire: list[dict[str, Any]] = []
+
+    def _build_response(request: httpx.Request, *, done_only: bool = False, broken_json: bool = False) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_wire.append(body)
+        wire_names = [t.get("name") for t in (body.get("tools") or [])]
+        assert "Task" not in wire_names, f"Muse wire payload must not contain raw Task: {wire_names}"
+        task_args = "not-json-at-all" if broken_json else json.dumps(
+            {"description": "Check SEC", "prompt": "read 10-K", "subagent_type": "research"}
+        )
+        calls = [
+            ("fc_1", "call_1", "DaltonTask", task_args),
+            ("fc_2", "call_2", "Bash", json.dumps({"command": "ls"})),
+        ]
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_muse_sse_for_function_calls(calls, done_only=done_only),
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json=_muse_json_for_function_calls(calls),
+        )
+
+    class _AsyncRecorder(AsyncCallbackHandler):
+        def __init__(self) -> None:
+            self.chunks: list[Any] = []
+
+        async def on_llm_new_token(self, token: str, *, chunk: Any = None, **kwargs: Any) -> None:
+            if chunk is not None:
+                self.chunks.append(chunk)
+
+    class _SyncRecorder(BaseCallbackHandler):
+        def __init__(self) -> None:
+            self.chunks: list[Any] = []
+
+        def on_llm_new_token(self, token: str, *, chunk: Any = None, **kwargs: Any) -> None:
+            if chunk is not None:
+                self.chunks.append(chunk)
+
+    msgs_block_sys = [
+        SystemMessage(content=[{"type": "text", "text": "Coordinate via Task()."}, {"type": "text", "text": "Baseline."}]),
+        HumanMessage(content="Use Task to inspect Task and DaltonTask."),
+    ]
+
+    # 1. Async stream (.delta + .done) + callbacks + list-block system prompt + tool_choice
+    async def _async_delta(request: httpx.Request) -> httpx.Response:
+        return _build_response(request, done_only=False)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_async_delta)) as hc:
+        client = LLM("muse-wonder-1.0-oauth", api_key="fake", http_async_client=hc).get_llm(cache_key="t-alias-1")
+        bound = client.bind_tools([task_tool, bash_tool], tool_choice={"type": "function", "name": "Task"})
+        rec = _AsyncRecorder()
+        chunks = [ch async for ch in bound.astream(msgs_block_sys, config={"callbacks": [rec]})]
+        agg = chunks[0]
+        for ch in chunks[1:]:
+            agg = agg + ch
+
+        assert [tc["name"] for tc in agg.tool_calls] == ["Task", "Bash"]
+        assert [b["name"] for b in agg.content if isinstance(b, dict) and b.get("type") == "function_call"] == ["Task", "Bash"]
+        assert [b["name"] for b in agg.content_blocks if b.get("type") == "tool_call"] == ["Task", "Bash"]
+        assert [tcc["name"] for tcc in agg.tool_call_chunks] == ["Task", "Bash"]
+
+        cb_content_names = [
+            b.get("name")
+            for ch in rec.chunks
+            for b in (ch.message.content if isinstance(ch.message.content, list) else [])
+            if isinstance(b, dict) and b.get("name")
+        ]
+        cb_tcc_names = [
+            tcc.get("name")
+            for ch in rec.chunks
+            for tcc in (ch.message.tool_call_chunks or [])
+            if tcc.get("name")
+        ]
+        assert cb_content_names == ["Task", "Bash"]
+        assert cb_tcc_names == ["Task", "Bash"]
+
+        wire = captured_wire[-1]
+        assert [t["name"] for t in wire["tools"]] == ["DaltonTask", "Bash"]
+        assert wire["tool_choice"] == {"type": "function", "name": "DaltonTask"}
+        assert "DaltonTask" in wire["tools"][0]["description"]
+        assert "DaltonTask" not in wire["tools"][1]["description"]
+        # Additive developer note preserves original system blocks and leaves user text untouched
+        dev_blocks = wire["input"][0]["content"]
+        assert len(dev_blocks) == 3
+        assert dev_blocks[0]["text"] == "Coordinate via Task()."
+        assert dev_blocks[1]["text"] == "Baseline."
+        assert "DaltonTask" in dev_blocks[2]["text"]
+        assert wire["input"][1]["content"] == "Use Task to inspect Task and DaltonTask."
+        # Caller-owned bind_tools kwargs remain unmutated
+        assert bound.kwargs["tools"][0]["function"]["name"] == "Task"
+        assert "DaltonTask" not in bound.kwargs["tools"][0]["function"]["description"]
+
+        # 2. Async non-stream (streaming=False)
+        client_ns = client.model_copy(update={"streaming": False})
+        res_ns = await client_ns.bind_tools([task_tool, bash_tool]).ainvoke(msgs_block_sys)
+        assert [tc["name"] for tc in res_ns.tool_calls] == ["Task", "Bash"]
+        assert [b["name"] for b in res_ns.content if isinstance(b, dict) and b.get("type") == "function_call"] == ["Task", "Bash"]
+        assert [b["name"] for b in res_ns.content_blocks if b.get("type") == "tool_call"] == ["Task", "Bash"]
+
+    # 3. Async stream (.done-only parallel tool calls via _track_codex_call)
+    async def _async_done_only(request: httpx.Request) -> httpx.Response:
+        return _build_response(request, done_only=True)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_async_done_only)) as hc:
+        client = LLM("muse-wonder-1.0-oauth", api_key="fake", http_async_client=hc).get_llm(cache_key="t-alias-2")
+        res_done = await client.bind_tools([task_tool, bash_tool]).ainvoke(msgs_block_sys)
+        assert [tc["name"] for tc in res_done.tool_calls] == ["Task", "Bash"]
+        assert res_done.tool_calls[0]["args"]["subagent_type"] == "research"
+        assert res_done.tool_calls[1]["args"]["command"] == "ls"
+
+    # 4. Invalid JSON arguments restore `invalid_tool_calls` name to `Task` (stream & non-stream)
+    async def _async_broken(request: httpx.Request) -> httpx.Response:
+        return _build_response(request, done_only=False, broken_json=True)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_async_broken)) as hc:
+        client = LLM("muse-wonder-1.0-oauth", api_key="fake", http_async_client=hc).get_llm(cache_key="t-alias-3")
+        res_bad_stream = await client.bind_tools([task_tool, bash_tool]).ainvoke(msgs_block_sys)
+        assert [itc["name"] for itc in res_bad_stream.invalid_tool_calls] == ["Task"]
+        assert [tc["name"] for tc in res_bad_stream.tool_calls] == ["Bash"]
+
+        res_bad_ns = await client.model_copy(update={"streaming": False}).bind_tools([task_tool, bash_tool]).ainvoke(msgs_block_sys)
+        assert [itc["name"] for itc in res_bad_ns.invalid_tool_calls] == ["Task"]
+        assert [tc["name"] for tc in res_bad_ns.tool_calls] == ["Bash"]
+
+    # 5. Sync stream + sync non-stream + sync callback
+    with httpx.Client(transport=httpx.MockTransport(lambda req: _build_response(req, done_only=False))) as sc:
+        client_sync = LLM("muse-wonder-1.0-oauth", api_key="fake", http_client=sc).get_llm(cache_key="t-alias-4")
+        rec_s = _SyncRecorder()
+        s_chunks = list(client_sync.bind_tools([task_tool, bash_tool]).stream(msgs_block_sys, config={"callbacks": [rec_s]}))
+        s_agg = s_chunks[0]
+        for ch in s_chunks[1:]:
+            s_agg = s_agg + ch
+        assert [tc["name"] for tc in s_agg.tool_calls] == ["Task", "Bash"]
+        assert [b["name"] for b in s_agg.content if isinstance(b, dict) and b.get("type") == "function_call"] == ["Task", "Bash"]
+        assert [
+            tcc.get("name")
+            for ch in rec_s.chunks
+            for tcc in (ch.message.tool_call_chunks or [])
+            if tcc.get("name")
+        ] == ["Task", "Bash"]
+
+        s_ns = client_sync.model_copy(update={"streaming": False}).bind_tools([task_tool, bash_tool]).invoke(msgs_block_sys)
+        assert [tc["name"] for tc in s_ns.tool_calls] == ["Task", "Bash"]
+        assert [b["name"] for b in s_ns.content if isinstance(b, dict) and b.get("type") == "function_call"] == ["Task", "Bash"]
+
+
+@pytest.mark.asyncio
+async def test_muse_task_alias_collision_and_concurrent_isolation():
+    """Verify native `DaltonTask` tool collision resolves safely to `DaltonTask_2` and concurrent calls on one client never leak alias state."""
+    import asyncio
+
+    import httpx
+    from langchain_core.messages import SystemMessage
+    from langchain_core.tools import tool
+
+    @tool("Task")
+    def task_tool(description: str, prompt: str) -> str:
+        """Launch a subagent."""
+        return description
+
+    @tool("DaltonTask")
+    def native_dalton_task(query: str) -> str:
+        """Native tool already named DaltonTask."""
+        return query
+
+    @tool("Bash")
+    def bash_tool(command: str) -> str:
+        """Run shell."""
+        return command
+
+    wire_by_case: dict[str, dict[str, Any]] = {}
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        case = body["input"][-1]["content"]
+        wire_by_case[case] = body
+        await asyncio.sleep(0.01)
+        if case == "normal":
+            calls = [("fc_a", "call_a", "DaltonTask", json.dumps({"description": "A", "prompt": "pA"}))]
+        elif case == "collision":
+            calls = [
+                ("fc_b1", "call_b1", "DaltonTask_2", json.dumps({"description": "B", "prompt": "pB"})),
+                ("fc_b2", "call_b2", "DaltonTask", json.dumps({"query": "native-q"})),
+            ]
+        elif case == "native_only":
+            calls = [("fc_c", "call_c", "DaltonTask", json.dumps({"query": "only-native"}))]
+        else:
+            raise AssertionError(f"Unexpected case: {case}")
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_muse_sse_for_function_calls(calls),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as hc:
+        shared = LLM("muse-wonder-1.0-oauth", api_key="fake", http_async_client=hc).get_llm(cache_key="t-conc")
+        r_norm, r_coll, r_nat = await asyncio.gather(
+            shared.bind_tools([task_tool, bash_tool]).ainvoke([SystemMessage(content="sys"), HumanMessage(content="normal")]),
+            shared.bind_tools([task_tool, native_dalton_task, bash_tool]).ainvoke([SystemMessage(content="sys"), HumanMessage(content="collision")]),
+            shared.bind_tools([native_dalton_task, bash_tool]).ainvoke([SystemMessage(content="sys"), HumanMessage(content="native_only")]),
+        )
+
+    assert [tc["name"] for tc in r_norm.tool_calls] == ["Task"]
+    assert [tc["name"] for tc in r_coll.tool_calls] == ["Task", "DaltonTask"]
+    assert r_coll.tool_calls[1]["args"] == {"query": "native-q"}
+    assert [tc["name"] for tc in r_nat.tool_calls] == ["DaltonTask"]
+
+    assert [t["name"] for t in wire_by_case["normal"]["tools"]] == ["DaltonTask", "Bash"]
+    assert [t["name"] for t in wire_by_case["collision"]["tools"]] == ["DaltonTask_2", "DaltonTask", "Bash"]
+    assert "DaltonTask_2" in wire_by_case["collision"]["tools"][0]["description"]
+    assert "DaltonTask_2" not in wire_by_case["collision"]["tools"][1]["description"]
+    assert [t["name"] for t in wire_by_case["native_only"]["tools"]] == ["DaltonTask", "Bash"]
+    assert "Tool name note" not in wire_by_case["native_only"]["input"][0]["content"]
+
+
+def test_muse_task_history_replay_and_other_providers_unchanged():
+    """Verify historical `Task` function_calls replay cleanly on Muse (with or without `Task` tool bound) while ChatCodexOpenAI and ChatOpenAI stay untouched."""
+    from langchain_core.messages import SystemMessage
+    from langchain_core.tools import tool
+    from langchain_openai import ChatOpenAI
+
+    from src.llms.extension import ChatCodexOpenAI
+
+    @tool("Task")
+    def task_tool(description: str, prompt: str) -> str:
+        """Launch a subagent."""
+        return description
+
+    @tool("DaltonTask")
+    def native_dalton_task(query: str) -> str:
+        """Native tool named DaltonTask."""
+        return query
+
+    @tool("Bash")
+    def bash_tool(command: str) -> str:
+        """Run shell."""
+        return command
+
+    hist = [
+        SystemMessage(content="sys"),
+        HumanMessage(content="run research"),
+        AIMessage(
+            content=[
+                {
+                    "type": "function_call",
+                    "name": "Task",
+                    "arguments": '{"description":"D","prompt":"P"}',
+                    "call_id": "call_h1",
+                    "id": "fc_h1",
+                }
+            ],
+            tool_calls=[{"name": "Task", "args": {"description": "D", "prompt": "P"}, "id": "call_h1", "type": "tool_call"}],
+        ),
+        ToolMessage(content="started:D", tool_call_id="call_h1", name="Task"),
+    ]
+
+    muse = LLM("muse-wonder-1.0-oauth", api_key="fake").get_llm(cache_key="t-hist")
+    # 1. Follow-up turn with Task bound
+    p_muse = muse._get_request_payload(hist, **muse.bind_tools([task_tool, bash_tool]).kwargs)
+    assert [t["name"] for t in p_muse["tools"]] == ["DaltonTask", "Bash"]
+    assert [x["name"] for x in p_muse["input"] if x.get("type") == "function_call"] == ["DaltonTask"]
+
+    # 2. Tail/no-subagent turn: Task omitted from tools, but history has Task -> rewrites history only, no prompt note
+    p_tail = muse._get_request_payload(hist, **muse.bind_tools([bash_tool]).kwargs)
+    assert [t["name"] for t in p_tail["tools"]] == ["Bash"]
+    assert [x["name"] for x in p_tail["input"] if x.get("type") == "function_call"] == ["DaltonTask"]
+    assert "Tool name note" not in p_tail["input"][0]["content"]
+
+    # 3. Tail turn where native DaltonTask is bound -> history Task avoids collision via DaltonTask_2
+    p_tail_coll = muse._get_request_payload(hist, **muse.bind_tools([native_dalton_task, bash_tool]).kwargs)
+    assert [t["name"] for t in p_tail_coll["tools"]] == ["DaltonTask", "Bash"]
+    assert [x["name"] for x in p_tail_coll["input"] if x.get("type") == "function_call"] == ["DaltonTask_2"]
+
+    # 4. ChatCodexOpenAI and ChatOpenAI remain completely unchanged (model switching works cleanly)
+    codex = ChatCodexOpenAI(model="gpt-6.2-sol", api_key="fake", output_version="responses/v1", store=False)
+    p_codex = codex._get_request_payload(hist, **codex.bind_tools([task_tool, bash_tool]).kwargs)
+    assert [t["name"] for t in p_codex["tools"]] == ["Task", "Bash"]
+    assert [x["name"] for x in p_codex["input"] if x.get("type") == "function_call"] == ["Task"]
+    assert "DaltonTask" not in json.dumps(p_codex)
+
+    openai_client = ChatOpenAI(model="gpt-5", api_key="fake", output_version="responses/v1")
+    p_openai = openai_client._get_request_payload(hist, **openai_client.bind_tools([task_tool, bash_tool]).kwargs)
+    assert [t["name"] for t in p_openai["tools"]] == ["Task", "Bash"]
+    assert [x["name"] for x in p_openai["input"] if x.get("type") == "function_call"] == ["Task"]
+    assert "DaltonTask" not in json.dumps(p_openai)
+
+
+@pytest.mark.asyncio
+async def test_muse_task_alias_real_background_subagent_middleware_graph():
+    """End-to-end offline check: BackgroundSubagentMiddleware + SubAgentMiddleware intercept restored `Task` cleanly while Muse wire only ever sees `DaltonTask`."""
+    import asyncio
+
+    import httpx
+    from langchain.agents import create_agent
+    from langchain_core.tools import tool
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from ptc_agent.agent.middleware import (
+        BackgroundSubagentMiddleware,
+        SubAgentMiddleware,
+    )
+    from ptc_agent.agent.middleware.background_subagent.registry import (
+        BackgroundTaskRegistry,
+    )
+
+    @tool("Bash")
+    def bash_tool(command: str) -> str:
+        """Run shell."""
+        return f"ran:{command}"
+
+    wire_requests: list[dict[str, Any]] = []
+    call_count = 0
+
+    sse_done = (
+        b"event: response.created\n"
+        b'data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_d","object":"response","status":"in_progress","output":[]}}\n\n'
+        b"event: response.output_text.delta\n"
+        b'data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_d","output_index":0,"content_index":0,"delta":"Done."}\n\n'
+        b"event: response.completed\n"
+        b'data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_d","object":"response","status":"completed","output":[{"id":"msg_d","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Done.","annotations":[]}]}],"usage":{"input_tokens":15,"output_tokens":3,"total_tokens":18}}}\n\n'
+    )
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        body = json.loads(request.content.decode("utf-8"))
+        wire_requests.append(body)
+        if call_count == 1:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_muse_sse_for_function_calls(
+                    [
+                        (
+                            "fc_g1",
+                            "call_g1",
+                            "DaltonTask",
+                            json.dumps(
+                                {
+                                    "description": "Check news",
+                                    "prompt": "Find Q4 updates",
+                                    "subagent_type": "research",
+                                }
+                            ),
+                        )
+                    ]
+                ),
+            )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_done)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as hc:
+        muse_client = LLM("muse-wonder-1.0-oauth", api_key="fake", http_async_client=hc).get_llm(cache_key="t-bg-graph")
+        registry = BackgroundTaskRegistry()
+        bg_mw = BackgroundSubagentMiddleware(
+            timeout=30.0,
+            subagent_types=frozenset({"research"}),
+            enabled=True,
+            registry=registry,
+        )
+        sub_mw = SubAgentMiddleware(
+            default_model=muse_client,
+            default_tools=[bash_tool],
+            subagents=[
+                {
+                    "name": "research",
+                    "description": "Research helper",
+                    "system_prompt": "You are a researcher.",
+                    "tools": [bash_tool],
+                }
+            ],
+            general_purpose_agent=False,
+            registry=registry,
+        )
+        graph = create_agent(
+            muse_client,
+            system_prompt="Delegate with Task().",
+            tools=[bash_tool, *bg_mw.tools],
+            middleware=[sub_mw, bg_mw],
+            checkpointer=MemorySaver(),
+        )
+        final_state = await graph.ainvoke(
+            {"messages": [HumanMessage(content="Research Q4")]},
+            config={"configurable": {"thread_id": "t-bg-graph"}},
+        )
+        await asyncio.sleep(0.05)
+
+    ai_msgs = [m for m in final_state["messages"] if isinstance(m, AIMessage)]
+    tool_msgs = [m for m in final_state["messages"] if isinstance(m, ToolMessage)]
+    assert any(tc["name"] == "Task" for m in ai_msgs for tc in (m.tool_calls or []))
+    assert not any("DaltonTask" in str(m.tool_calls) for m in ai_msgs)
+    assert any(m.name == "Task" for m in tool_msgs)
+
+    # Every wire request to Muse never declares `Task`; Turn 2 replays `DaltonTask`
+    assert not any(t.get("name") == "Task" for req in wire_requests for t in (req.get("tools") or []))
+    main_reqs = [req for req in wire_requests if any(t.get("name") == "DaltonTask" for t in (req.get("tools") or []))]
+    assert len(main_reqs) >= 2
+    assert any(
+        item.get("type") == "function_call" and item.get("name") == "DaltonTask"
+        for item in main_reqs[1]["input"]
+    )
