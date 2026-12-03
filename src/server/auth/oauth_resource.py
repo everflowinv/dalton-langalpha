@@ -57,6 +57,36 @@ def _jwks_url() -> str:
     return OAUTH_RESOURCE_JWKS_URL
 
 
+# DALTON-HOOK(mcp-gateway): isolate MCP gateway tokens from global REST OAuth verification
+# unconditionally (even when CapabilityId.MCP_GATEWAY is disabled).
+def _mcp_gateway_audience() -> str:
+    try:
+        from src.dalton.mcp_gateway.oauth import get_mcp_resource_url
+
+        return get_mcp_resource_url()
+    except Exception:
+        return ""
+
+
+def _claims_contain_audience(claims: dict, target: str) -> bool:
+    if not target:
+        return False
+    aud = claims.get("aud")
+    entries = [aud] if isinstance(aud, str) else aud if isinstance(aud, list) else []
+    return target in {a for a in entries if isinstance(a, str)}
+
+
+def _is_mcp_gateway_token(token: str) -> bool:
+    mcp_aud = _mcp_gateway_audience()
+    if not mcp_aud:
+        return False
+    try:
+        claims = jwt.decode(token, options={"verify_signature": False})
+    except jwt.InvalidTokenError:
+        return False
+    return isinstance(claims, dict) and _claims_contain_audience(claims, mcp_aud)
+
+
 _signing_keys = _SigningKeys(_jwks_url, label="OAuth JWKS")
 
 
@@ -88,6 +118,11 @@ def from_resource_issuer(token: str) -> bool:
     sessions (Supabase's OAuth server signs both), whose audience is the
     app's, not this API's.
     """
+    # DALTON-HOOK(mcp-gateway): claim MCP gateway tokens here so get_principal sends
+    # them into verify_access_token for explicit 401 refusal instead of falling through
+    # to session/OSS fallback.
+    if _is_mcp_gateway_token(token):
+        return True
     if not oauth_resource_enabled():
         return False
     try:
@@ -155,7 +190,14 @@ def _matched_audience(aud: str | list[str]) -> str:
 async def verify_access_token(token: str) -> OAuthPrincipal:
     """Verify an outside app's access token; 401 when refused, 503 when it
     cannot be checked right now."""
+    # DALTON-HOOK(mcp-gateway): MCP gateway tokens (aud == {base}/mcp) are strictly
+    # scoped to /mcp and must never authenticate global REST endpoints.
+    if _is_mcp_gateway_token(token):
+        raise _unauthorized("MCP gateway tokens are only valid on /mcp")
     claims = await _verified_claims(token)
+    mcp_aud = _mcp_gateway_audience()
+    if mcp_aud and _claims_contain_audience(claims, mcp_aud):
+        raise _unauthorized("MCP gateway tokens are only valid on /mcp")
     user_id = claims["sub"]
     client_id = _str_claim(claims, "client_id")
     sid = _str_claim(claims, "sid")

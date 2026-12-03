@@ -1549,6 +1549,7 @@ _BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
         "BYOK_ENCRYPTION_KEY",
         "JWT_SIGNING_SECRET",
         "BOOTSTRAP_SETUP_TOKEN",
+        "DALTON_MCP_OAUTH_PRIVATE_KEY_PEM",
     }
 )
 
@@ -1634,6 +1635,7 @@ _HOST_INFRA_SUBSTRING_MIN16_ENV_NAMES: frozenset[str] = frozenset(
         "BYOK_ENCRYPTION_KEY",
         "JWT_SIGNING_SECRET",
         "BOOTSTRAP_SETUP_TOKEN",
+        "DALTON_MCP_OAUTH_PRIVATE_KEY_PEM",
     }
 )
 

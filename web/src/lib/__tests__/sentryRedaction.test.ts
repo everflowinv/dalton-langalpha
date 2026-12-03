@@ -10,6 +10,11 @@ describe('redactCapabilities: a path that is its own credential leaves without i
     ['https://api.example/api/v1/wsfiles/g/GRANT1/data/a.csv', 'https://api.example/api/v1/wsfiles/g/[redacted]/data/a.csv'],
     ['/api/v1/artifacts/g/GRANT2/v/3/index.html', '/api/v1/artifacts/g/[redacted]/v/3/index.html'],
     ['/api/v1/workspaces/w1/share-links/CODE9', '/api/v1/workspaces/w1/share-links/[redacted]'],
+    // DALTON-HOOK(mcp-gateway): MCP OAuth consent API req_id and consent page query scrubbing
+    ['/api/v1/oauth/mcp/consent/REQ_SECRET_1', '/api/v1/oauth/mcp/consent/[redacted]'],
+    ['https://app.example/api/v1/oauth/mcp/consent/REQ_SECRET_2?foo=1', 'https://app.example/api/v1/oauth/mcp/consent/[redacted]?foo=1'],
+    ['https://app.example/oauth/mcp/consent?req_id=REQ_SECRET_3', 'https://app.example/oauth/mcp/consent?[redacted]'],
+    ['https://app.example/oauth/mcp/consent/?%72eq_id=REQ_SECRET_4', 'https://app.example/oauth/mcp/consent/?[redacted]'],
     ['GET /api/v1/wsfiles/g/GRANT1/x failed', 'GET /api/v1/wsfiles/g/[redacted]/x failed'],
     ['Failed to load https://app.example/s/SHARE123 (404)', 'Failed to load https://app.example/s/[redacted] (404)'],
     ['from /s/A1 to "/a/B2/files"', 'from /s/[redacted] to "/a/[redacted]/files"'],

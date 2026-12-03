@@ -53,6 +53,12 @@ def is_private(path: str, query: str) -> bool:
     # DALTON-HOOK(personal-integrations): strip OAuth callback query strings (code/state) from access logs and spans
     if "/api/v1/dalton/integrations/" in path and path.rstrip("/").endswith("/callback"):
         return True
+    # DALTON-HOOK(mcp-gateway): strip req_id / PKCE / OAuth params on MCP consent and authorize routes
+    _mcp_norm = path.rstrip("/").lower()
+    if _mcp_norm in ("/oauth/mcp/consent", "/api/v1/oauth/mcp/authorize") or _mcp_norm.startswith(
+        ("/oauth/mcp/consent/", "/api/v1/oauth/mcp/consent/")
+    ):
+        return True
     # Anywhere in the path, so a server mounted under a root path matches
     # too; anywhere in the decoded query, so any spelling of the folder does.
     # A false match only loses a query string from a log line.
@@ -62,10 +68,14 @@ def is_private(path: str, query: str) -> bool:
 
 # To the end of the path: the routes take ``{name:path}``, so a name may hold a slash.
 _NAMED_PATH = re.compile(r"(/api/v1/subagents/)[^?#]+")
+# DALTON-HOOK(mcp-gateway): fold opaque consent req_id path parameter in access logs and OTel spans
+_MCP_CONSENT_REQ_ID_PATH = re.compile(r"(/api/v1/oauth/mcp/consent/)[^/?#]+")
 
 
 def _fold_names(target: str) -> str:
     folded = _NAMED_PATH.sub(r"\1{name}", target)
+    # DALTON-HOOK(mcp-gateway): redact req_id segment on MCP consent API paths
+    folded = _MCP_CONSENT_REQ_ID_PATH.sub(r"\1{req_id}", folded)
     # DALTON-HOOK(storage-private-bucket-urls): redact public share tokens in access logs and spans
     from src.dalton.private_bucket_urls import redact_share_token_in_text
     return redact_share_token_in_text(folded)

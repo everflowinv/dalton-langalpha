@@ -290,11 +290,13 @@ class TestCapabilityRegistry:
             CapabilityId.BBG,
             CapabilityId.TRANSCRIPTION,
             CapabilityId.UPSTREAM_RESEARCH_SKILLS,
+            CapabilityId.MCP_GATEWAY,
         }
         assert caps == expected
         assert has_capability(CapabilityId.BBG) is False
         assert has_capability(CapabilityId.TRANSCRIPTION) is False
         assert has_capability(CapabilityId.UPSTREAM_RESEARCH_SKILLS) is False
+        assert has_capability(CapabilityId.MCP_GATEWAY) is False
         assert has_capability(CapabilityId.PROBLEM_REPORTS) is True
         assert has_capability(CapabilityId.RESEARCHDATA_BRIDGE) is True
         assert has_capability(CapabilityId.CHANNEL_GATEWAY) is True

@@ -16,16 +16,23 @@ import { pageIsTranslated } from './translatedDom';
 type SentryModule = typeof import('@sentry/react');
 
 // Paths that are their own credential: a share page, a public share, a file
-// grant, a share-link code, a helper's pairing. The segment after each goes
-// as a placeholder, in the page's URL and in every breadcrumb's.
-const CAPABILITY_PATH = /(\/(?:api\/v1\/public\/shared|wsfiles\/g|artifacts\/g|share-links|pairings)\/)[^/?#\s"'()<>]+/g;
+// grant, a share-link code, a helper's pairing, an MCP consent request. The
+// segment after each goes as a placeholder, in the page's URL and in every breadcrumb's.
+// DALTON-HOOK(mcp-gateway): include MCP OAuth consent API path and consent query redaction in Sentry events
+const CAPABILITY_PATH = /(\/(?:api\/v1\/public\/shared|api\/v1\/oauth\/mcp\/consent|wsfiles\/g|artifacts\/g|share-links|pairings)\/)[^/?#\s"'()<>]+/g;
 // A share page is `/s/` or `/a/` at the root of a path: at the start of the
 // text or after a separator, as in an error's message, never inside another
 // path (`/assets/s/x`).
 const SHARE_PAGE = /(^|[\s"'(=])((?:https?:\/\/[^/\s"']+)?\/[sa]\/)[^/?#\s"'()<>]+/g;
+// DALTON-HOOK(mcp-gateway): scrub entire query string on /oauth/mcp/consent (including percent-encoded param names)
+const MCP_CONSENT_QUERY = /(\/oauth\/mcp\/consent\/?\?)[^#\s"'()<>]+/gi;
 
 export function redactCapabilities(text: string): string {
-  return text.replace(SHARE_PAGE, '$1$2[redacted]').replace(CAPABILITY_PATH, '$1[redacted]');
+  // DALTON-HOOK(mcp-gateway): redact MCP consent query strings alongside capability paths
+  return text
+    .replace(SHARE_PAGE, '$1$2[redacted]')
+    .replace(CAPABILITY_PATH, '$1[redacted]')
+    .replace(MCP_CONSENT_QUERY, '$1[redacted]');
 }
 
 type Crumb = { category?: string; message?: string; data?: Record<string, unknown> };

@@ -81,6 +81,8 @@ const DesktopMenubar = React.lazy(withCopy(() => import('./pages/DesktopMenubar/
 const ResetPassword = React.lazy(() => import('./pages/Login/ResetPassword'));
 // DALTON-HOOK(invite-signup): public invite redemption page (/invite#<token>)
 const InviteRedeemPage = React.lazy(() => import('./lib/dalton/InviteRedeemPage'));
+// DALTON-HOOK(mcp-gateway): OAuth 2.1 consent page (/oauth/mcp/consent?req_id=...)
+const OAuthMcpConsentPage = React.lazy(() => import('./lib/dalton/McpOAuthViews'));
 // DALTON-HOOK(monitors): anonymous read-only viewer route for public monitors (/m/:slug)
 const PublicMonitorPage = React.lazy(withCopy(() => import('./pages/Monitors/PublicMonitorPage'), ['marketView', 'mcp', 'monitors']));
 // DALTON-HOOK(standalone-core): first-admin bootstrap route (/setup/admin) in local auth mode
@@ -625,6 +627,12 @@ function App() {
       <Route path="/invite" element={
         <Suspense fallback={<PageLoading />}>
           <InviteRedeemPage />
+        </Suspense>
+      } />
+      {/* DALTON-HOOK(mcp-gateway): OAuth 2.1 consent route (/oauth/mcp/consent?req_id=...) */}
+      <Route path="/oauth/mcp/consent" element={
+        <Suspense fallback={<PageLoading />}>
+          <OAuthMcpConsentPage />
         </Suspense>
       } />
       {/* Chats share under /s/, files and apps live under /a/. The codes are

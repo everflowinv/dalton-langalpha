@@ -122,6 +122,7 @@ class CapabilityId(StrEnum):
     FEISHU_MAIL = "feishu_mail"  # 个人飞书邮箱 OAuth 连接与对话工具
     GOOGLE_GMAIL = "google_gmail"  # 个人 Gmail OAuth 连接与对话工具
     UPSTREAM_RESEARCH_SKILLS = "upstream_research_skills"  # 上游 langalpha-research 技能包与上游 onboarding（Core 默认开，Everflow 默认关）
+    MCP_GATEWAY = "mcp_gateway"  # 远程 MCP 网关（OAuth 2.1 授权层与 /mcp 端点，默认关闭）
 
 
 @dataclass(frozen=True)
@@ -361,6 +362,14 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         everflow_default=False,
         core_default=True,
         yaml_keys=("capabilities.upstream_research_skills",),
+    ),
+    CapabilitySpec(
+        id=CapabilityId.MCP_GATEWAY,
+        description="远程 MCP 网关（OAuth 2.1 授权层、授权管理与 /mcp 端点，默认关闭）",
+        depends_on=(),
+        everflow_default=False,
+        core_default=False,
+        yaml_keys=("capabilities.mcp_gateway",),
     ),
 )
 
