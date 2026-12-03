@@ -511,3 +511,40 @@ def test_score_answer_key_empty_and_duplicate_raw_same_line() -> None:
     assert matched_ids == ["F-1", "F-2"]
     assert scored["contradicted_count"] == 1
     assert scored["false_verified_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_run_blind_cold_start_isolates_journal_scope_ref(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cold-start blind runs inject a per-run unique scope_ref so Postgres dalton_llm_journal
+    never replays cached verdicts from earlier runs (e.g. orig -> injected)."""
+    from unittest.mock import create_autospec
+
+    from scripts.dalton.evals.check_draft_blind.run_blind import _isolate_cold_start_journal
+    from src.dalton.llm.assist import AssistResult, assist_json
+    from src.dalton.publish import audit as audit_mod
+
+    seen_scopes: list[str | None] = []
+
+    async def _capture_assist(
+        task: str,
+        instructions: str,
+        payload: dict[str, Any],
+        schema: dict[str, Any],
+        **kwargs: Any,
+    ) -> AssistResult:
+        seen_scopes.append(kwargs.get("scope_ref"))
+        return AssistResult(ok=True, data={"items": []}, model="m")
+
+    orig_stub = create_autospec(assist_json, side_effect=_capture_assist)
+    monkeypatch.setattr(audit_mod, "assist_json", orig_stub)
+
+    with _isolate_cold_start_journal():
+        await audit_mod.assist_json("audit.judge", "inst", {"a": 1}, {}, user_id="u1")
+    with _isolate_cold_start_journal():
+        await audit_mod.assist_json("audit.judge", "inst", {"a": 1}, {}, user_id="u1")
+    # Restored after context exits
+    assert audit_mod.assist_json is orig_stub
+    assert len(seen_scopes) == 2
+    assert seen_scopes[0] and seen_scopes[0].startswith("blind:")
+    assert seen_scopes[1] and seen_scopes[1].startswith("blind:")
+    assert seen_scopes[0] != seen_scopes[1]

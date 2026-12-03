@@ -18,12 +18,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import contextmanager
+import hashlib
 import json
 import re
 import sys
 import time
 from pathlib import Path
 from typing import Any
+import uuid
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 if str(REPO_ROOT) not in sys.path:
@@ -716,6 +719,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@contextmanager
+def _isolate_cold_start_journal() -> Any:
+    """Give each cold-start blind run a unique ``scope_ref`` so Postgres ``dalton_llm_journal``
+    never replays cached responses from an earlier run (e.g. orig -> injected)."""
+    from src.dalton.publish import audit as audit_mod
+
+    orig_assist = audit_mod.assist_json
+    if orig_assist is None:
+        yield
+        return
+    run_tag = uuid.uuid4().hex[:12]
+
+    async def _scoped_assist(
+        task: str,
+        instructions: str,
+        payload: dict[str, Any],
+        schema: dict[str, Any],
+        **kwargs: Any,
+    ) -> Any:
+        if not kwargs.get("scope_ref"):
+            p_json = json.dumps(
+                payload if isinstance(payload, dict) else {"value": payload},
+                sort_keys=True,
+                ensure_ascii=False,
+                default=str,
+            )
+            p_sha = hashlib.sha256(p_json.encode("utf-8")).hexdigest()[:24]
+            kwargs["scope_ref"] = f"blind:{run_tag}:{task}:{p_sha}"
+        return await orig_assist(task, instructions, payload, schema, **kwargs)
+
+    audit_mod.assist_json = _scoped_assist
+    try:
+        yield
+    finally:
+        audit_mod.assist_json = orig_assist
+
+
 async def _run_cli(args: argparse.Namespace) -> int:
     _load_dotenv_if_present()
     backend = LocalDirBackend(args.export_dir)
@@ -734,14 +774,25 @@ async def _run_cli(args: argparse.Namespace) -> int:
     await pool.open()
     try:
         t0 = time.perf_counter()
-        check_res = await run_check_draft(
-            workspace_id=args.workspace_id,
-            draft_path=args.draft_path,
-            facts_path=args.facts_path,
-            backend=backend,
-            use_llm_judge=True,
-            user_id=args.user_id,
-        )
+        if args.keep_cache:
+            check_res = await run_check_draft(
+                workspace_id=args.workspace_id,
+                draft_path=args.draft_path,
+                facts_path=args.facts_path,
+                backend=backend,
+                use_llm_judge=True,
+                user_id=args.user_id,
+            )
+        else:
+            with _isolate_cold_start_journal():
+                check_res = await run_check_draft(
+                    workspace_id=args.workspace_id,
+                    draft_path=args.draft_path,
+                    facts_path=args.facts_path,
+                    backend=backend,
+                    use_llm_judge=True,
+                    user_id=args.user_id,
+                )
         elapsed_s = time.perf_counter() - t0
     finally:
         await pool.close()

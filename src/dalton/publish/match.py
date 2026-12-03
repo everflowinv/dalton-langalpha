@@ -21,20 +21,33 @@ from src.dalton.publish.numbers import (
 
 # Recall-only synonym table (never used for final caliber adjudication).
 DEFAULT_METRIC_ALIASES: dict[str, list[str]] = {
-    "revenue": ["revenue", "revenues", "total revenue", "营收", "总营收", "收入", "营业收入", "总收入"],
+    "revenue": ["revenue", "revenues", "total revenue", "sales", "营收", "总营收", "收入", "营业收入", "总收入", "销售额"],
+    "subscription_revenue": ["subscription revenue", "订阅收入", "订阅营收"],
+    "arr": ["arr", "annual recurring revenue", "net new arr", "年度经常性收入", "净新增arr", "期末arr"],
     "ad_revenue": ["ad revenue", "advertising revenue", "广告收入", "广告营收"],
     "aws_revenue": ["aws revenue", "aws 收入", "aws 营收", "aws"],
     "cloud_revenue": ["cloud revenue", "google cloud", "云收入", "云业务收入", "azure"],
+    "gross_profit": ["gross profit", "毛利", "毛利润"],
+    "gross_margin": ["gross margin", "gpm", "毛利率"],
     "operating_income": ["operating income", "ebit", "营业利润", "经营利润", "运营利润"],
     "operating_margin": ["operating margin", "opm", "营业利润率", "经营利润率", "运营利润率"],
-    "gross_margin": ["gross margin", "gpm", "毛利率"],
-    "net_income": ["net income", "净利润", "归母净利润"],
+    "ebitda": ["ebitda", "adjusted ebitda", "息税折旧摊销前利润"],
+    "net_income": ["net income", "net profit", "净利润", "归母净利润", "经调整净利润"],
+    "net_margin": ["net margin", "净利率", "净利润率"],
     "eps": ["eps", "diluted eps", "每股收益", "摊薄每股收益", "gaap eps", "non-gaap eps"],
     "capex": ["capex", "capital expenditure", "capital expenditures", "资本开支", "资本支出"],
-    "fcf": ["fcf", "free cash flow", "自由现金流"],
-    "dap": ["dap", "family dap", "日活", "日活跃用户"],
+    "fcf": ["fcf", "free cash flow", "自由现金流", "经营现金流", "operating cash flow"],
+    "cash_debt": ["cash", "cash and cash equivalents", "net cash", "total debt", "现金", "净现金", "货币资金", "有息负债", "总负债"],
+    "dap": ["dap", "dau", "mau", "family dap", "日活", "月活", "日活跃用户", "月活跃用户"],
+    "retention": ["nrr", "ndr", "net retention", "dollar-based net retention", "gross retention", "留存率", "净留存", "续费率"],
+    "gmv": ["gmv", "gross merchandise volume", "交易总额", "电商gmv"],
+    "backlog": ["backlog", "rpo", "remaining performance obligation", "在手订单", "新增订单", "订单"],
     "pe": ["p/e", "pe", "市盈率", "估值倍数"],
-    "target_price": ["target price", "tp", "目标价"],
+    "ps_pb_ev": ["p/s", "ps", "p/b", "pb", "ev/ebitda", "ev/sales", "ev/revenue", "市销率", "市净率", "企业价值倍数"],
+    "roe_roic": ["roe", "roic", "roa", "净资产收益率", "投入资本回报率"],
+    "dividend": ["dividend", "dividend yield", "payout ratio", "股息", "股息率", "分红", "派息率", "每股股息"],
+    "shares": ["shares", "diluted shares", "total shares", "总股本", "股本", "流通股"],
+    "target_price": ["target price", "tp", "目标价", "收盘价", "基准价", "股价"],
     "irr": ["irr", "内部收益率", "预期回报率"],
     "rd_expense": ["r&d", "research and development", "研发费用", "研发开支", "研发支出", "研发投入"],
     "sm_expense": ["s&m", "sales and marketing", "销售及营销费用", "销售费用", "营销费用"],
@@ -300,6 +313,10 @@ class SourceParseCache:
     def __init__(self) -> None:
         self._figures: dict[str, tuple[ExtractedFigure, ...]] = {}
         self._periods: dict[str, frozenset[str]] = {}
+        self._tokens: dict[str, frozenset[str]] = {}
+        self._aliases: dict[tuple[str, int], frozenset[str]] = {}
+        self._merged_cells_key: tuple[int, int] | None = None
+        self._merged_cells: dict[str, dict[str, Any]] | None = None
 
     def figures(self, body: str) -> tuple[ExtractedFigure, ...]:
         if (hit := self._figures.get(body)) is None:
@@ -310,6 +327,26 @@ class SourceParseCache:
         if (hit := self._periods.get(body)) is None:
             hit = self._periods[body] = frozenset(normalize_period(pm.group(1)) for pm in _PERIOD_TOKEN_RE.finditer(body)) - {""}
         return hit
+
+    def recall_tokens(self, text: str) -> frozenset[str]:
+        if (hit := self._tokens.get(text)) is None:
+            hit = self._tokens[text] = frozenset(_extract_recall_tokens(text))
+        return hit
+
+    def alias_groups(self, text: str, aliases: dict[str, list[str]] | None = None) -> frozenset[str]:
+        key = (text, id(aliases) if aliases else 0)
+        if (hit := self._aliases.get(key)) is None:
+            hit = self._aliases[key] = frozenset(_alias_groups_in_text(text, aliases))
+        return hit
+
+    def merged_model_cells(
+        self, model_cells: dict[str, dict[str, Any]] | None, models_doc: dict[str, Any] | None
+    ) -> dict[str, dict[str, Any]]:
+        key = (id(model_cells), id(models_doc))
+        if self._merged_cells is None or self._merged_cells_key != key:
+            self._merged_cells = _merge_model_cells_with_models_doc(model_cells, models_doc)
+            self._merged_cells_key = key
+        return self._merged_cells
 
 
 def _dims_compatible_for_multiple(dim_a: str, dim_b: str) -> bool:
@@ -1143,6 +1180,14 @@ def _format_model_cell_text(m_spec: str, c_info: dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
+_SCOPED_FACTS_TARGET_RE = re.compile(r"^(?:[\w./-]+[./])?facts\.md#", re.IGNORECASE)
+
+
+def _is_structured_citation_target(target: str) -> bool:
+    t = (target or "").strip()
+    return t.startswith(("evidence:", "model:", "prov:", "f:")) or bool(_SCOPED_FACTS_TARGET_RE.match(t))
+
+
 def retrieve_candidate_sources(
     fig: ExtractedFigure, *,
     thesis_doc: dict[str, Any] | None = None, models_doc: dict[str, Any] | None = None,
@@ -1151,14 +1196,31 @@ def retrieve_candidate_sources(
     limit: int | None = None, source_cache: SourceParseCache | None = None,
     evidence_ref_bodies: dict[str, str] | None = None, draft_path: str = "",
 ) -> list[dict[str, Any]]:
-    """Wide-recall candidate source snippets for model-first judging (explicit citation first, value equality last)."""
+    """Wide-recall candidate source snippets for model-first judging.
+
+    - Figures with structured explicit citations (``evidence:``, ``model:``, ``prov:``, ``f:``,
+      ``facts.md#``) recall ONLY their cited target source(s) (never truncated by ``limit``),
+      matching mechanical verification which rejects uncited sources for footnoted figures.
+    - Uncited figures recall candidates ranked by relevance; when ``limit`` is set, zero-signal
+      noise records are excluded and top value/raw hits are preserved alongside top keyword/alias
+      hits so batching stays compact without hurting conflict or match recall.
+    """
     cache = source_cache if source_cache is not None else SourceParseCache()
     all_entries: list[tuple[tuple[int, int, int, int, int, int], int, dict[str, Any]]] = []
     fig_p = normalize_period(fig.period)
     raw_fn = {t.strip() for t in (fig.footnote_targets or []) if t and t.strip()} | ({fig.footnote_target.strip()} if fig.footnote_target and fig.footnote_target.strip() else set())
     fn_targets = _expand_cited_targets(raw_fn, facts_ledger)
+    cited_only = any(_is_structured_citation_target(t) for t in fn_targets)
     fn_targets_norm = {t.replace("-", "").upper() for t in fn_targets}
     fn_model_norms = {_normalize_model_spec(t.split(":", 1)[1]) for t in fn_targets if t.startswith("model:")}
+    fn_facts_norms: set[str] = set()
+    for t in fn_targets:
+        if t.startswith("f:"):
+            fn_facts_norms.add(t[2:].strip())
+        elif _SCOPED_FACTS_TARGET_RE.match(t) and "#" in t:
+            p_part, fid_part = t.split("#", 1)
+            fn_facts_norms.add(t)
+            fn_facts_norms.add(f"{posixpath.normpath(p_part.strip()).removeprefix('./')}#{fid_part.strip()}")
     prov_map = provenance_records or {}
     cited_prov_ids: set[str] = set()
     for t in fn_targets:
@@ -1168,12 +1230,12 @@ def retrieve_candidate_sources(
                 cited_prov_ids.add(r_pid)
 
     loc = fig.location or {}
-    q_text = " ".join(str(x or "") for x in (fig.metric, loc.get("row"), loc.get("col"), loc.get("sentence"), loc.get("context_prefix")))
+    q_text = " ".join(str(x or "") for x in (fig.metric, loc.get("row"), loc.get("col"), loc.get("sentence")))
     q_tokens, q_aliases = _extract_recall_tokens(q_text), _alias_groups_in_text(q_text, metric_aliases)
 
     def _add(fn_hit: int, text: str, per_hit: int, val_hit: int, raw_hit: int, entry: dict[str, Any]) -> None:
-        kw_ov = len(q_tokens & _extract_recall_tokens(text)) if (q_tokens and text) else 0
-        al_hit = int(bool(q_aliases & _alias_groups_in_text(text, metric_aliases))) if (q_aliases and text) else 0
+        kw_ov = len(q_tokens & cache.recall_tokens(text)) if (q_tokens and text) else 0
+        al_hit = int(bool(q_aliases & cache.alias_groups(text, metric_aliases))) if (q_aliases and text) else 0
         all_entries.append(((fn_hit, kw_ov, al_hit, per_hit, val_hit, raw_hit), -(len(all_entries) + 1), entry))
 
     def _text_vp(text: str) -> tuple[int, int]:
@@ -1189,6 +1251,8 @@ def retrieve_candidate_sources(
             continue
         eid = str(ev["id"])
         fn_hit = int(f"evidence:{eid}" in fn_targets or f"EVIDENCE:{eid.replace('-', '').upper()}" in fn_targets_norm)
+        if cited_only and not fn_hit:
+            continue
         fact_str = str(ev.get("fact") or "")
         val_hit, per_hit = _text_vp(fact_str)
         fig_lines: list[str] = []
@@ -1229,7 +1293,7 @@ def retrieve_candidate_sources(
                         "source_truncated": False,
                     })
                 continue
-            ref_snip = _extract_hit_window(ref_body, fig, window=1000, source_cache=cache, q_tokens=q_tokens)
+            ref_snip = _extract_hit_window(ref_body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens)
             combined = f"{base_combined} | Ref({ref_path}): {ref_snip}".strip(" |")
             truncated = len(ref_body) > len(ref_snip)
         else:
@@ -1243,7 +1307,7 @@ def retrieve_candidate_sources(
             })
 
     # 1b. thesis.json market_view.figures[]
-    if mv_figs := (((thesis_doc or {}).get("market_view") or {}).get("figures") or []):
+    if not cited_only and (mv_figs := (((thesis_doc or {}).get("market_view") or {}).get("figures") or [])):
         mv_lines, val_hit, per_hit = [], 0, 0
         for mvf in mv_figs:
             if not isinstance(mvf, dict) or mvf.get("value") is None:
@@ -1261,34 +1325,42 @@ def retrieve_candidate_sources(
             _add(0, mv_text, per_hit, val_hit, 0, {"source_id": "thesis:market_view", "ref": "thesis:market_view", "kind": "prov", "text": mv_text, "is_cited": False})
 
     # 2. models.json + model_cells
-    seen_models: set[str] = set()
-    for m_spec, c_info in _merge_model_cells_with_models_doc(model_cells, models_doc).items():
-        if c_info.get("error") or c_info.get("value") is None:
-            continue
-        norm_spec = _normalize_model_spec(m_spec)
-        if norm_spec in seen_models:
-            continue
-        seen_models.add(norm_spec)
-        fn_hit = int(f"model:{m_spec}" in fn_targets or f"model:{norm_spec}" in fn_targets or norm_spec in fn_model_norms)
-        cu_obj = c_info.get("unit")
-        cu: str = cu_obj if isinstance(cu_obj, str) and cu_obj else "other"
-        c_cur = getattr(cu_obj, "currency", None) or c_info.get("currency")
-        s_ratio = bool(c_info.get("stored_as_ratio") or c_info.get("pct_from_number_format") or getattr(cu_obj, "stored_as_ratio", False) or getattr(cu_obj, "is_pct_number_format", False))
-        val_hit = 0
-        try:
-            val_hit = int(values_within_tolerance(fig, float(c_info["value"]), cu, stored_as_ratio=s_ratio, src_currency=None if s_ratio else c_cur)[0])
-        except (TypeError, ValueError):
-            pass
-        c_text = _format_model_cell_text(norm_spec, c_info)
-        _add(fn_hit, c_text, int(bool(fig_p and normalize_period(c_info.get("period")) == fig_p)), val_hit, 0, {
-            "source_id": norm_spec, "ref": f"model:{norm_spec}", "kind": "model", "text": c_text,
-            "cell_value": float(c_info["value"]), "cell_unit": "pct" if s_ratio else cu,
-            "cell_currency": None if s_ratio else c_cur, "stored_as_ratio": s_ratio,
-            "source_sha256": str(c_info.get("sha256") or ""), "is_cited": bool(fn_hit),
-        })
+    if not cited_only or fn_model_norms:
+        seen_models: set[str] = set()
+        for m_spec, c_info in cache.merged_model_cells(model_cells, models_doc).items():
+            if c_info.get("error") or c_info.get("value") is None:
+                continue
+            norm_spec = _normalize_model_spec(m_spec)
+            if norm_spec in seen_models:
+                continue
+            seen_models.add(norm_spec)
+            fn_hit = int(f"model:{m_spec}" in fn_targets or f"model:{norm_spec}" in fn_targets or norm_spec in fn_model_norms)
+            if cited_only and not fn_hit:
+                continue
+            cu_obj = c_info.get("unit")
+            cu: str = cu_obj if isinstance(cu_obj, str) and cu_obj else "other"
+            c_cur = getattr(cu_obj, "currency", None) or c_info.get("currency")
+            s_ratio = bool(c_info.get("stored_as_ratio") or c_info.get("pct_from_number_format") or getattr(cu_obj, "stored_as_ratio", False) or getattr(cu_obj, "is_pct_number_format", False))
+            val_hit = 0
+            try:
+                val_hit = int(values_within_tolerance(fig, float(c_info["value"]), cu, stored_as_ratio=s_ratio, src_currency=None if s_ratio else c_cur)[0])
+            except (TypeError, ValueError):
+                pass
+            c_text = _format_model_cell_text(norm_spec, c_info)
+            _add(fn_hit, c_text, int(bool(fig_p and normalize_period(c_info.get("period")) == fig_p)), val_hit, 0, {
+                "source_id": norm_spec, "ref": f"model:{norm_spec}", "kind": "model", "text": c_text,
+                "cell_value": float(c_info["value"]), "cell_unit": "pct" if s_ratio else cu,
+                "cell_currency": None if s_ratio else c_cur, "stored_as_ratio": s_ratio,
+                "source_sha256": str(c_info.get("sha256") or ""), "is_cited": bool(fn_hit),
+            })
 
     # 3. provenance_records
-    for pid, prec in prov_map.items():
+    prov_iter = (
+        ((pid, prov_map[pid]) for pid in cited_prov_ids if pid in prov_map)
+        if cited_only
+        else prov_map.items()
+    )
+    for pid, prec in prov_iter:
         if not isinstance(prec, dict) or _is_draft_provenance_record(prec, draft_path):
             continue
         body = str(prec.get("body") or prec.get("body_inline") or prec.get("result_snippet") or "")
@@ -1305,37 +1377,52 @@ def retrieve_candidate_sources(
                     "source_sha256": sha, "is_cited": True, "source_truncated": False,
                 })
         else:
-            p_text = _extract_hit_window(body, fig, window=1000, source_cache=cache, q_tokens=q_tokens)
+            p_text = _extract_hit_window(body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens)
             _add(fn_hit, p_text, per_hit, val_hit, raw_hit, {
                 "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": p_text,
                 "source_sha256": sha, "is_cited": bool(fn_hit), "source_truncated": len(body) > len(p_text),
             })
 
     # 4. facts_ledger
-    for fid, frow in (facts_ledger or {}).items():
-        if not isinstance(frow, dict):
-            continue
-        fn_hit = int(f"f:{fid}" in fn_targets or fid in fn_targets)
-        if (frow.get("scoped_only") or "#" in fid) and not fn_hit:
-            continue
-        fp, fu = normalize_period(frow.get("period")), str(frow.get("unit") or "other")
-        val_hit = 0
-        if frow.get("value") is not None:
-            try:
-                val_hit = int(values_within_tolerance(fig, float(frow["value"]), fu, src_currency=frow.get("currency"))[0])
-            except (TypeError, ValueError):
-                pass
-        f_text = f"{frow.get('metric') or ''} ({fp}): {frow.get('value')} {frow.get('unit') or ''} (ref={frow.get('ref') or ''})"
-        _add(fn_hit, f_text, int(bool(fig_p and fp == fig_p)), val_hit, 0, {"source_id": fid, "ref": f"f:{fid}", "kind": "facts", "text": f_text, "is_cited": bool(fn_hit)})
+    if not cited_only or fn_facts_norms:
+        for fid, frow in (facts_ledger or {}).items():
+            if not isinstance(frow, dict):
+                continue
+            fn_hit = int(f"f:{fid}" in fn_targets or fid in fn_targets or fid in fn_facts_norms)
+            if cited_only and not fn_hit:
+                continue
+            if (frow.get("scoped_only") or "#" in fid) and not fn_hit:
+                continue
+            fp, fu = normalize_period(frow.get("period")), str(frow.get("unit") or "other")
+            val_hit = 0
+            if frow.get("value") is not None:
+                try:
+                    val_hit = int(values_within_tolerance(fig, float(frow["value"]), fu, src_currency=frow.get("currency"))[0])
+                except (TypeError, ValueError):
+                    pass
+            f_text = f"{frow.get('metric') or ''} ({fp}): {frow.get('value')} {frow.get('unit') or ''} (ref={frow.get('ref') or ''})"
+            _add(fn_hit, f_text, int(bool(fig_p and fp == fig_p)), val_hit, 0, {"source_id": fid, "ref": f"f:{fid}", "kind": "facts", "text": f_text, "is_cited": bool(fn_hit)})
 
     all_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    if limit is None:
+    if cited_only or limit is None:
         return [item[2] for item in all_entries]
+
+    # Bounded recall for uncited figures: drop completely zero-signal records, take top `cap`
+    # by relevance, and reserve up to 2 additional exact value/raw hits so prose-heavy records
+    # never crowd out numeric matches.
+    relevant = [item for item in all_entries if any(item[0])]
     cap = max(1, int(limit))
-    selected = [item[2] for item in all_entries[:cap]]
-    selected_ids = {str(s.get("source_id") or "") for s in selected}
-    for key, _, entry in all_entries[cap:]:
-        if key[0] == 1 and str(entry.get("source_id") or "") not in selected_ids:
-            selected.append(entry)
-            selected_ids.add(str(entry.get("source_id") or ""))
-    return selected
+    selected_items = relevant[:cap]
+    selected_keys = {(str(it[2].get("source_id") or ""), str(it[2].get("text") or "")) for it in selected_items}
+    val_bonus = 0
+    for item in relevant[cap:]:
+        key, _, entry = item
+        if key[4] or key[5]:  # val_hit or raw_hit
+            ek = (str(entry.get("source_id") or ""), str(entry.get("text") or ""))
+            if ek not in selected_keys:
+                selected_items.append(item)
+                selected_keys.add(ek)
+                val_bonus += 1
+                if val_bonus >= 2:
+                    break
+    return [item[2] for item in selected_items]

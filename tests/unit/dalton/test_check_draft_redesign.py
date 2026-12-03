@@ -526,3 +526,256 @@ async def test_audit_report_categorizes_unverified_reasons_and_preserves_summary
     # check_draft tool signature stays unchanged
     sig = inspect.signature(check_draft.coroutine)
     assert list(sig.parameters.keys())[:2] == ["draft_path", "facts_path"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Offline batch scheduling, variable latency, single-batch timeout isolation,
+#    and bounded recall under noisy provenance (lane 145 round 9)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_batch_scheduling_variable_latency_and_single_batch_timeout_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline reproducible test using create_autospec(assist_json):
+    1) Latency scales with batch size; with 300 irrelevant noise provenance records,
+       batching stays compact (never collapses to 1-figure slices) and completes all
+       120 figures well inside the total deadline while strictly obeying audit_concurrency.
+    2) One batch timing out splits once into two halves and recovers without delaying
+       or breaking other concurrent batches.
+    3) Even when one batch permanently times out after split retry, all other batches
+       still complete and verify cleanly.
+    4) Once the total deadline expires, unstarted queued batches stop immediately
+       without issuing extra assist_json calls.
+    """
+    import json
+    import time
+
+    from src.dalton.publish.audit import (
+        _JUDGE_BATCH_TOKEN_BUDGET,
+        _build_judge_batch_payload,
+        _estimate_json_tokens,
+        _split_judge_batches_by_budget,
+    )
+    from src.dalton.publish.match import retrieve_candidate_sources
+
+    # Build 6 sections x 20 figures (90 cited + 30 uncited) + 300 noisy provenance records
+    sec_letters = "ABCDEFGH"
+    item_letters = "ABCDEFGHIJKLMNOPQRST"
+    draft_lines: list[str] = ["# 综合研究报告"]
+    ev_list: list[dict[str, Any]] = []
+    ref_lines: list[str] = ["## 引用"]
+    ref_num = 1
+    for sec_i in range(1, 7):
+        sec_code = sec_letters[sec_i - 1]
+        draft_lines.append(f"\n## 分部{sec_code}业务分析")
+        draft_lines.append("本节财务数据均按人民币口径列示，历史财务数据均经审计复核。" * 4)
+        ev_id = f"E-SEC-{sec_code}"
+        fact_parts: list[str] = []
+        for item_j in range(20):
+            val = sec_i * 100 + item_j + 0.5
+            tag = f"{sec_code}{item_letters[item_j]}"
+            fact_parts.append(f"FY2025 分项{tag}收入 为 {val:.1f} 亿元")
+            if item_j < 15:
+                draft_lines.append(f"FY2025 分项{tag}收入 达到 {val:.1f} 亿元 [引用{ref_num}]。")
+                ref_lines.append(f"[引用{ref_num}]: evidence:{ev_id}")
+                ref_num += 1
+            else:
+                draft_lines.append(f"FY2025 分项{tag}收入 达到 {val:.1f} 亿元。")
+        ev_list.append({"id": ev_id, "period": "FY2025", "fact": "；".join(fact_parts), "figures": []})
+
+    draft_text = "\n".join(draft_lines) + "\n\n" + "\n".join(ref_lines) + "\n"
+    thesis_doc = {"evidence": ev_list}
+    noise_body = "宏观行业背景与监管政策常规综述文字，不含具体公司分项业绩。" * 25
+    prov_noise = {f"P-NOISE-{i:03d}": {"body": f"背景资料{i:03d}：{noise_body}"} for i in range(300)}
+
+    # --- Scenario A: Variable latency by batch size + 1 transient timeout splits & recovers ---
+    in_flight = 0
+    max_in_flight = 0
+    seen_calls: list[tuple[str, int, int]] = []
+    sec2_failed_once = False
+
+    async def _variable_latency_assist(
+        task: str,
+        instructions: str,
+        payload: dict[str, Any],
+        schema: dict[str, Any],
+        **kwargs: Any,
+    ) -> AssistResult:
+        nonlocal in_flight, max_in_flight, sec2_failed_once
+        assert task == "audit.judge"
+        flist = payload.get("figures") or []
+        sec_title = str(payload.get("section_title") or "")
+        tok_est = _estimate_json_tokens(json.dumps(payload, ensure_ascii=False))
+        assert tok_est <= _JUDGE_BATCH_TOKEN_BUDGET
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        seen_calls.append((sec_title, len(flist), tok_est))
+        try:
+            # Latency grows with batch size (smaller split batches return faster)
+            await asyncio.sleep(0.003 * len(flist) + 0.000001 * tok_est)
+        finally:
+            in_flight -= 1
+
+        if sec_title == "分部B业务分析" and len(flist) > 1 and not sec2_failed_once:
+            sec2_failed_once = True
+            return AssistResult(ok=False, error="TimeoutError: batch timed out", error_kind="timeout", model="m")
+
+        pool_by_id = {str(p["source_id"]): str(p["text"]) for p in (payload.get("candidate_sources_pool") or [])}
+        items = []
+        for f in flist:
+            sent = str(f.get("sentence") or "")
+            tag = sent.split("分项")[1].split("收入")[0]
+            sid = f"E-SEC-{tag[0]}"
+            assert sid in pool_by_id
+            items.append(
+                {
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": sid,
+                    "quote": f"FY2025 分项{tag}收入 为 {f['raw']}",
+                    "quote_number_raw": f["raw"],
+                    "explanation": "ok",
+                }
+            )
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_variable_latency_assist))
+    t0 = time.monotonic()
+    res_ok = await aaudit_draft(
+        draft_text,
+        thesis_doc=thesis_doc,
+        provenance_records=prov_noise,
+        use_llm_judge=True,
+        user_id="local-dev-user",
+        deadline=t0 + 15.0,
+    )
+    elapsed_ok = time.monotonic() - t0
+    assert elapsed_ok < 10.0
+    assert sec2_failed_once is True
+    assert max_in_flight <= get_dalton_config().publish.audit_concurrency
+    assert len(seen_calls) <= 25, f"Batching must stay compact despite 300 noise provs, got {len(seen_calls)} calls"
+    assert res_ok.matched == 120
+    assert res_ok.timed_out_count == 0
+    assert len(res_ok.uncertain) == 0
+
+    # --- Scenario B: One section permanently times out; other 5 sections still complete cleanly ---
+    sec3_calls: list[int] = []
+
+    async def _one_section_permanent_timeout(
+        task: str,
+        instructions: str,
+        payload: dict[str, Any],
+        schema: dict[str, Any],
+        **kwargs: Any,
+    ) -> AssistResult:
+        flist = payload.get("figures") or []
+        sec_title = str(payload.get("section_title") or "")
+        await asyncio.sleep(0.002 * len(flist))
+        if sec_title == "分部C业务分析":
+            sec3_calls.append(len(flist))
+            return AssistResult(ok=False, error="TimeoutError: persistent", error_kind="timeout", model="m")
+        items = []
+        for f in flist:
+            sent = str(f.get("sentence") or "")
+            tag = sent.split("分项")[1].split("收入")[0]
+            sid = f"E-SEC-{tag[0]}"
+            items.append(
+                {
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": sid,
+                    "quote": f"FY2025 分项{tag}收入 为 {f['raw']}",
+                    "quote_number_raw": f["raw"],
+                    "explanation": "ok",
+                }
+            )
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(
+        audit_mod, "assist_json", create_autospec(assist_json, side_effect=_one_section_permanent_timeout)
+    )
+    res_iso = await aaudit_draft(
+        draft_text,
+        thesis_doc=thesis_doc,
+        provenance_records=prov_noise,
+        use_llm_judge=True,
+        user_id="local-dev-user",
+        deadline=time.monotonic() + 15.0,
+    )
+    # Section 3 (20 figures) timed out and split once; the other 5 sections (100 figures) all verified!
+    assert res_iso.matched == 100
+    assert res_iso.timed_out_count == 20
+    assert len(sec3_calls) >= 2 and all(sz <= 20 for sz in sec3_calls)
+
+    # --- Scenario C: Shared oversized cited source packs across figures by slice position ---
+    huge_filler = "".join(f"第{k:03d}段公司年报行业与治理结构通用描述，不包含核心营收数据。" for k in range(600))
+    prov_shared_huge = {"P-BIG": {"body": f"年报开头。{huge_filler} 财务附注：指标A 10 亿元，指标B 20 亿元，指标C 30 亿元。"}}
+    draft_shared = (
+        "## 财务\n\n"
+        "指标A 为 11 亿元 [引用1]。\n"
+        "指标B 为 21 亿元 [引用1]。\n"
+        "指标C 为 31 亿元 [引用1]。\n\n"
+        "## 引用\n"
+        "[引用1]: prov:P-BIG\n"
+    )
+    shared_figs = extract_figures(draft_shared)
+    assert len(shared_figs) == 3
+    shared_items = [(i, f, retrieve_candidate_sources(f, provenance_records=prov_shared_huge)) for i, f in enumerate(shared_figs)]
+    single_slices = _split_judge_batches_by_budget([shared_items[0]], max_items=50, section_title="财务")
+    packed_batches = _split_judge_batches_by_budget(shared_items, max_items=50, section_title="财务")
+    assert len(single_slices) > 1
+    assert len(packed_batches) < len(single_slices) * 3, (
+        f"Shared oversized cited source should pack across figures by slice, got {len(packed_batches)} vs {len(single_slices) * 3}"
+    )
+    for b in packed_batches:
+        idxs = [it[0] for it in b]
+        assert len(idxs) == len(set(idxs)), "Same figure index must never appear twice in one batch"
+        bp, _ = _build_judge_batch_payload(b, section_title="财务")
+        assert _estimate_json_tokens(json.dumps(bp, ensure_ascii=False)) <= _JUDGE_BATCH_TOKEN_BUDGET
+
+    # --- Scenario D: Past-deadline stops queued batches immediately without calling assist_json ---
+    cfg = get_dalton_config()
+    monkeypatch.setattr(cfg.publish, "audit_concurrency", 1)
+    monkeypatch.setattr(audit_mod, "_DEADLINE_GRACE_S", 0.05)
+    calls_before_deadline = 0
+
+    async def _slow_first_batch(
+        task: str,
+        instructions: str,
+        payload: dict[str, Any],
+        schema: dict[str, Any],
+        **kwargs: Any,
+    ) -> AssistResult:
+        nonlocal calls_before_deadline
+        calls_before_deadline += 1
+        await asyncio.sleep(0.15)
+        return AssistResult(
+            ok=True,
+            data={"items": [{"id": f["id"], "verdict": "unverified", "quote_number_raw": None, "explanation": "ok"} for f in payload["figures"]]},
+            model="m",
+        )
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_slow_first_batch))
+    # Give enough time for subprocess extract/match, then set deadline tightly inside assist_json via deadline arg
+    # Wait: use a short draft of 6 sections with concurrency=1 and deadline=now+0.5s after warm extract
+    small_draft = "\n".join(f"## 第{i}节\nFY2025 指标{i} 为 {10 + i} 亿元。\n" for i in range(1, 7))
+    monkeypatch.setattr(
+        audit_mod,
+        "run_in_heavy_subprocess",
+        create_autospec(
+            audit_mod.run_in_heavy_subprocess,
+            side_effect=lambda fn, *a, **kw: fn(*a, **{k: v for k, v in kw.items() if k not in ("timeout_s", "deadline", "label")}),
+        ),
+    )
+    res_dl = await aaudit_draft(
+        small_draft,
+        thesis_doc={"evidence": []},
+        use_llm_judge=True,
+        user_id="local-dev-user",
+        deadline=time.monotonic() + 0.12,
+    )
+    # Only the 1st batch started before deadline; the remaining 5 queued batches never called assist_json
+    assert calls_before_deadline == 1, f"Queued past-deadline batches must not call assist_json, got {calls_before_deadline}"
+    assert res_dl.timed_out_count >= 5

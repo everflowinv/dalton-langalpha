@@ -2006,26 +2006,66 @@ async def test_r6_4_long_cited_source_sent_in_full_and_truncated_never_unverifie
 async def test_r6_5_single_item_over_budget_splits_into_multiple_calls_and_merges(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R6 Item 5: A single figure whose candidates exceed the 20k token budget is sliced into
-    multiple budget-bounded LLM calls; any conflict wins immediately; unverified only if all miss."""
-    # Construct 300 Chinese sources (~300k tokens total >> 20k budget)
+    """R6 Item 5: A single figure whose candidates exceed the token budget (e.g. a huge cited
+    source chunked in full) is sliced into multiple budget-bounded LLM calls; any conflict wins
+    immediately; unverified only if all miss; meanwhile 299 zero-relevance provenance records on
+    an uncited figure are filtered out rather than exploding into 16 single-figure calls."""
+    # 0. Verify 299 zero-relevance provenance records do NOT explode uncited aaudit_draft
     pad_txt = "公司财报与行业调研补充资料说明文字，记录常规披露内容与历史对比数据。" * 30
     prov_300: dict[str, dict[str, Any]] = {
         f"P-{i:03d}": {"body": f"来源{i:03d}：{pad_txt}"} for i in range(299)
     }
     prov_300["P-299"] = {"body": f"来源299：{pad_txt} FY2025 营业收入为 300 亿元。"}
-    draft = "## 业绩\n\nFY2025 营业收入为 100 亿元。\n"
+    draft_uncited = "## 业绩\n\nFY2025 营业收入为 100 亿元。\n"
 
-    # 1. Verify _split_judge_batches_by_budget keeps EVERY slice <= 20,000 tokens
-    fig = extract_figures(draft)[0]
-    cands = retrieve_candidate_sources(fig, provenance_records=prov_300)
-    full_payload, _ = _build_judge_batch_payload([(0, fig, cands)], section_title="业绩")
+    fig_u = extract_figures(draft_uncited)[0]
+    cands_all = retrieve_candidate_sources(fig_u, provenance_records=prov_300)
+    full_payload, _ = _build_judge_batch_payload([(0, fig_u, cands_all)], section_title="业绩")
     assert _estimate_json_tokens(json.dumps(full_payload, ensure_ascii=False)) > 20000
-    batches = _split_judge_batches_by_budget([(0, fig, cands)], max_items=50, token_budget=20000, section_title="业绩")
+    batches_u = _split_judge_batches_by_budget([(0, fig_u, cands_all)], max_items=50, token_budget=20000, section_title="业绩")
+    assert len(batches_u) > 1
+    for b in batches_u:
+        bp, _ = _build_judge_batch_payload(b, section_title="业绩")
+        assert _estimate_json_tokens(json.dumps(bp, ensure_ascii=False)) <= 20000
+
+    uncited_calls = 0
+
+    async def _judge_uncited_pruned(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        nonlocal uncited_calls
+        uncited_calls += 1
+        pool = payload.get("candidate_sources_pool") or []
+        f_id = payload["figures"][0]["id"]
+        assert any(p.get("source_id") == "P-299" for p in pool)
+        return AssistResult(
+            ok=True,
+            data={
+                "items": [{
+                    "id": f_id, "verdict": "contradicted", "matched_source_id": "P-299",
+                    "quote": "FY2025 营业收入为 300 亿元。", "quote_number_raw": "300 亿元",
+                    "explanation": "冲突",
+                }]
+            },
+            model="m",
+        )
+
+    _make_stub_judge(monkeypatch, _judge_uncited_pruned)
+    r_pruned = await aaudit_draft(draft_uncited, provenance_records=prov_300, use_llm_judge=True, user_id="local-dev-user")
+    assert uncited_calls == 1, f"Zero-relevance provenance noise must not explode into many calls, got {uncited_calls}"
+    assert len(r_pruned.contradicted) == 1
+
+    # 1. Single figure citing a genuinely huge source (> token budget) slices into multiple budget-bounded calls
+    huge_filler = "".join(f"第{k:03d}段公司年报附注与行业合规披露常规描述，不涉及营业收入具体金额。" for k in range(600))
+    prov_huge = {
+        "P-HUGE": {"body": f"年报前言。{huge_filler} 核心披露：FY2025 营业收入为 300 亿元。"}
+    }
+    draft = "## 业绩\n\nFY2025 营业收入为 100 亿元 [引用1]。\n\n## 引用\n[引用1]: prov:P-HUGE\n"
+    fig = extract_figures(draft)[0]
+    cands = retrieve_candidate_sources(fig, provenance_records=prov_huge)
+    batches = _split_judge_batches_by_budget([(0, fig, cands)], max_items=50, section_title="业绩")
     assert len(batches) > 1
     for b in batches:
         bp, _ = _build_judge_batch_payload(b, section_title="业绩")
-        assert _estimate_json_tokens(json.dumps(bp, ensure_ascii=False)) <= 20000
+        assert _estimate_json_tokens(json.dumps(bp, ensure_ascii=False)) <= audit_mod._JUDGE_BATCH_TOKEN_BUDGET
 
     # 2. Any slice finding conflict -> final verdict is contradicted (even if another slice errors!)
     call_count = 0
@@ -2033,15 +2073,15 @@ async def test_r6_5_single_item_over_budget_splits_into_multiple_calls_and_merge
     async def _judge_one_conflict(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
         nonlocal call_count
         call_count += 1
-        assert _estimate_json_tokens(json.dumps(payload, ensure_ascii=False)) <= 20000
+        assert _estimate_json_tokens(json.dumps(payload, ensure_ascii=False)) <= audit_mod._JUDGE_BATCH_TOKEN_BUDGET
         pool = payload.get("candidate_sources_pool") or []
         f_id = payload["figures"][0]["id"]
-        if any(p.get("source_id") == "P-299" for p in pool):
+        if any("300 亿元" in str(p.get("text") or "") for p in pool):
             return AssistResult(
                 ok=True,
                 data={
                     "items": [{
-                        "id": f_id, "verdict": "contradicted", "matched_source_id": "P-299",
+                        "id": f_id, "verdict": "contradicted", "matched_source_id": "P-HUGE",
                         "quote": "FY2025 营业收入为 300 亿元。", "quote_number_raw": "300 亿元",
                         "explanation": "冲突",
                     }]
@@ -2053,7 +2093,7 @@ async def test_r6_5_single_item_over_budget_splits_into_multiple_calls_and_merge
         return AssistResult(ok=True, data={"items": [{"id": f_id, "verdict": "unverified", "quote_number_raw": None, "explanation": "未命中"}]}, model="m")
 
     _make_stub_judge(monkeypatch, _judge_one_conflict)
-    r_con = await aaudit_draft(draft, provenance_records=prov_300, use_llm_judge=True, user_id="local-dev-user")
+    r_con = await aaudit_draft(draft, provenance_records=prov_huge, use_llm_judge=True, user_id="local-dev-user")
     assert call_count == len(batches)
     assert len(r_con.contradicted) == 1
     assert len(r_con.unverified) == 0
@@ -2064,7 +2104,7 @@ async def test_r6_5_single_item_over_budget_splits_into_multiple_calls_and_merge
         return AssistResult(ok=True, data={"items": [{"id": f_id, "verdict": "unverified", "quote_number_raw": None, "explanation": "未命中"}]}, model="m")
 
     _make_stub_judge(monkeypatch, _judge_all_miss)
-    r_miss = await aaudit_draft(draft, provenance_records=prov_300, use_llm_judge=True, user_id="local-dev-user")
+    r_miss = await aaudit_draft(draft, provenance_records=prov_huge, use_llm_judge=True, user_id="local-dev-user")
     assert len(r_miss.unverified) == 1
     assert len(r_miss.contradicted) == 0
     assert len(r_miss.uncertain) == 0
@@ -2081,7 +2121,7 @@ async def test_r6_5_single_item_over_budget_splits_into_multiple_calls_and_merge
         return AssistResult(ok=True, data={"items": [{"id": f_id, "verdict": "unverified", "quote_number_raw": None, "explanation": "未命中"}]}, model="m")
 
     _make_stub_judge(monkeypatch, _judge_one_err_rest_miss)
-    r_inc = await aaudit_draft(draft, provenance_records=prov_300, use_llm_judge=True, user_id="local-dev-user")
+    r_inc = await aaudit_draft(draft, provenance_records=prov_huge, use_llm_judge=True, user_id="local-dev-user")
     assert len(r_inc.uncertain) == 1
     assert len(r_inc.unverified) == 0
 
