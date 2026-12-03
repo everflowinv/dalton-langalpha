@@ -32,7 +32,7 @@ from src.dalton.capabilities import CapabilityId, effective_capabilities
 from src.dalton.mcp_gateway.guards import MAX_SLICE_CHARS, McpToolError, slice_text
 from src.dalton.plugin_loader import DALTON_EXTENSION_NAMESPACE, iter_extra_plugin_dirs
 from src.dalton.profile import DeploymentProfile, resolve_profile
-from src.dalton.sandbox_caller_identity import sign_caller_token
+from src.dalton.sandbox_caller_identity import resolve_caller_tier, sign_caller_token
 from src.dalton.settings import (
     get_dalton_research_host_base_url,
     get_dalton_research_host_token,
@@ -72,6 +72,7 @@ def build_research_host_headers(
     user_id: str,
     mcp_token: str | None = None,
     timeout_s: float = RESEARCH_HOST_TIMEOUT_SECONDS,
+    tier: str = "external",
 ) -> dict[str, str]:
     """Build JSON-RPC request headers for ``dalton-research-host``.
 
@@ -89,8 +90,10 @@ def build_research_host_headers(
             retry_after_s=15,
         )
 
+    # The research host gates sources by this tier; callers resolve it from the
+    # verified MCP principal (resolve_caller_tier fails closed to "external").
     signed = sign_caller_token(
-        {"user": cleaned_user},
+        {"user": cleaned_user, "tier": tier},
         exp=int(time.time()) + CALLER_TOKEN_TTL_SECONDS,
     )
     if not signed or not _extract_signed_caller_user(signed):
@@ -348,6 +351,7 @@ class ResearchHostClient:
             user_id=user_id,
             mcp_token=self._mcp_token,
             timeout_s=eff_timeout,
+            tier=await resolve_caller_tier(user_id),
         )
         rpc_body: dict[str, Any] = {
             "jsonrpc": "2.0",

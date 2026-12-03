@@ -224,6 +224,12 @@ async def test_research_host_request_carries_signed_caller_token_and_25s_timeout
     host_token = "test-research-host-bearer-token"
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", admin_secret)
     monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", host_token)
+    # The gateway signs the caller's tier so the research host can gate sources.
+    monkeypatch.setattr(
+        research_client,
+        "resolve_caller_tier",
+        create_autospec(research_client.resolve_caller_tier, return_value="internal"),
+    )
 
     fake_resp = create_autospec(httpx.Response, instance=True)
     fake_resp.status_code = 200
@@ -289,6 +295,8 @@ async def test_research_host_request_carries_signed_caller_token_and_25s_timeout
     verified = verify_caller_token(caller_token, admin_token=admin_secret)
     assert verified is not None
     assert verified["user"] == "ext-user-42"
+    assert verified["tier"] == "internal"
+    research_client.resolve_caller_tier.assert_awaited_once_with("ext-user-42")
 
 
 @pytest.mark.asyncio
