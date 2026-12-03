@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  LaunchAgent template for daily WeChat Official Account incremental sync
-  (14:00 US Eastern / 03:00 Asia/Shanghai).
+  LaunchAgent template for twice-daily WeChat Official Account incremental sync
+  (06:00 and 18:00 US Eastern / 19:00 and 07:00 Asia/Shanghai).
   Install to ~/Library/LaunchAgents/com.dalton.wechat-mp-sync.plist:
     1. Replace __PYTHON_BIN__, __REPO__, __HOME__, and __LOG_DIR__ with host paths.
     2. Load with: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dalton.wechat-mp-sync.plist
@@ -37,12 +37,20 @@
         <string>__REPO__/scripts/dalton/research_runtime/extra_plugins</string>
     </dict>
     <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key>
-        <integer>14</integer>
-        <key>Minute</key>
-        <integer>0</integer>
-    </dict>
+    <array>
+        <dict>
+            <key>Hour</key>
+            <integer>6</integer>
+            <key>Minute</key>
+            <integer>0</integer>
+        </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>18</integer>
+            <key>Minute</key>
+            <integer>0</integer>
+        </dict>
+    </array>
     <key>StandardOutPath</key>
     <string>__LOG_DIR__/dalton-wechat-mp-sync.out.log</string>
     <key>StandardErrorPath</key>
