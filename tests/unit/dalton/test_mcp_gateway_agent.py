@@ -1010,9 +1010,11 @@ class TestLongTextPaginationAndCap:
 class TestGuardsRateLimitAuditAndScope:
     @pytest.mark.asyncio
     async def test_rate_limit_returns_structured_retry_after_s(
-        self, mcp_env: dict[str, Any]
+        self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Exhaust external global per-minute budget (45 calls/min).
+        # Exhaust external global per-minute budget (45 calls/min). The minute
+        # queue waits once (sleep stubbed, clock unchanged) and then answers.
+        monkeypatch.setattr(guards.asyncio, "sleep", create_autospec(guards.asyncio.sleep))
         tokens = _bind_principal(user_id="ext-rl-user")
         try:
             last_res: Any = None
@@ -2850,8 +2852,11 @@ class TestReviewRound3Fixes:
     async def test_concurrency_cap_counts_unlinked_automation_executions_without_double_counting(
         self,
         mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Item 5: pending/running automation executions count toward cap without double-counting."""
+        # The counting rules are what this pins; fix the cap at 2 to keep the cases small.
+        monkeypatch.setitem(guards._TASK_MAX_CONCURRENT, "external", 2)
         # Case 1: 0 open runs + 2 pending/running automation executions -> hits external cap (2).
         mcp_env["open_runs_mock"].return_value = []
         mcp_env["open_execs_mock"].return_value = [

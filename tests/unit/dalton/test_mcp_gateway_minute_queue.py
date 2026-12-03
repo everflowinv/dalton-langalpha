@@ -9,6 +9,9 @@ import pytest
 from src.dalton.mcp_gateway import guards
 from src.dalton.mcp_gateway.guards import McpToolError
 
+_REAL_ONCE = guards._enforce_rate_limits_once
+_REAL_SLEEP = guards.asyncio.sleep
+
 
 def _minute_error(wait: int) -> McpToolError:
     return McpToolError(
@@ -19,8 +22,8 @@ def _minute_error(wait: int) -> McpToolError:
 
 @pytest.mark.asyncio
 async def test_minute_limit_waits_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    once = create_autospec(guards._enforce_rate_limits_once, side_effect=[_minute_error(5), None])
-    sleep = create_autospec(guards.asyncio.sleep)
+    once = create_autospec(_REAL_ONCE, side_effect=[_minute_error(5), None])
+    sleep = create_autospec(_REAL_SLEEP)
     monkeypatch.setattr(guards, "_enforce_rate_limits_once", once)
     monkeypatch.setattr(guards.asyncio, "sleep", sleep)
 
@@ -33,8 +36,8 @@ async def test_minute_limit_waits_then_succeeds(monkeypatch: pytest.MonkeyPatch)
 
 @pytest.mark.asyncio
 async def test_minute_limit_too_far_off_answers_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    once = create_autospec(guards._enforce_rate_limits_once, side_effect=_minute_error(45))
-    sleep = create_autospec(guards.asyncio.sleep)
+    once = create_autospec(_REAL_ONCE, side_effect=_minute_error(45))
+    sleep = create_autospec(_REAL_SLEEP)
     monkeypatch.setattr(guards, "_enforce_rate_limits_once", once)
     monkeypatch.setattr(guards.asyncio, "sleep", sleep)
 
@@ -47,10 +50,10 @@ async def test_minute_limit_too_far_off_answers_at_once(monkeypatch: pytest.Monk
 async def test_daily_quota_and_task_cap_answer_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     daily = McpToolError("rate_limited", "day", retryable=False, retry_after_s=3600, audit_status="rate_limited")
     cap = McpToolError("rate_limited", "cap", retryable=True, retry_after_s=10, audit_status="rate_limited")
-    sleep = create_autospec(guards.asyncio.sleep)
+    sleep = create_autospec(_REAL_SLEEP)
     monkeypatch.setattr(guards.asyncio, "sleep", sleep)
     for err in (daily, cap):
-        once = create_autospec(guards._enforce_rate_limits_once, side_effect=err)
+        once = create_autospec(_REAL_ONCE, side_effect=err)
         monkeypatch.setattr(guards, "_enforce_rate_limits_once", once)
         with pytest.raises(McpToolError):
             await guards._enforce_rate_limits(user_id="u", user_tier="external", kind="task")
@@ -60,9 +63,9 @@ async def test_daily_quota_and_task_cap_answer_at_once(monkeypatch: pytest.Monke
 @pytest.mark.asyncio
 async def test_still_limited_after_one_wait_answers(monkeypatch: pytest.MonkeyPatch) -> None:
     once = create_autospec(
-        guards._enforce_rate_limits_once, side_effect=[_minute_error(3), _minute_error(3)]
+        _REAL_ONCE, side_effect=[_minute_error(3), _minute_error(3)]
     )
-    sleep = create_autospec(guards.asyncio.sleep)
+    sleep = create_autospec(_REAL_SLEEP)
     monkeypatch.setattr(guards, "_enforce_rate_limits_once", once)
     monkeypatch.setattr(guards.asyncio, "sleep", sleep)
 

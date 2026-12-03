@@ -67,7 +67,7 @@ _DATA_PER_DAY: dict[str, int] = {"external": 300, "internal": 2000}
 _PAID_PER_MINUTE: dict[str, int] = {"external": 10, "internal": 30}
 _PAID_PER_DAY_DEFAULT: dict[str, int] = {"external": 30, "internal": 300}
 _TASK_PER_DAY: dict[str, int] = {"external": 15, "internal": 100}
-_TASK_MAX_CONCURRENT: dict[str, int] = {"external": 2, "internal": 5}
+_TASK_MAX_CONCURRENT: dict[str, int] = {"external": 3, "internal": 5}  # user 12-03: external 3
 
 _SECRET_KEY_RE = re.compile(
     r"(token|secret|password|passwd|authorization|api[_-]?key|cookie|credential)",
