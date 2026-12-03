@@ -478,6 +478,7 @@ _AUXILIARY_LIST_FIELDS: tuple[str, ...] = (
     "available_sections",
 )
 _ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_QUARTER_PERIOD_RE = re.compile(r"^\d{4}Q[1-4]$")
 _SERIES_DATE_KEYS: tuple[str, ...] = (
     "observation_date",
     "record_date",
@@ -485,6 +486,9 @@ _SERIES_DATE_KEYS: tuple[str, ...] = (
     "timestamp",
     "datetime",
     "period_end",
+    "end",
+    "filed",
+    "calendar_period",
 )
 _PRIORITY_LIST_FIELDS: tuple[str, ...] = (
     "rows",
@@ -555,14 +559,14 @@ def _extract_item_date_key(item: Any, *, date_col_idx: int | None) -> str | None
             val = item.get(dk)
             if isinstance(val, str):
                 s = val.strip()
-                if _ISO_DATE_PREFIX_RE.match(s):
+                if _ISO_DATE_PREFIX_RE.match(s) or _QUARTER_PERIOD_RE.match(s):
                     return s
         return None
     if isinstance(item, (list, tuple)) and item:
         idx = date_col_idx if date_col_idx is not None else 0
         if 0 <= idx < len(item) and isinstance(item[idx], str):
             s = item[idx].strip()
-            if _ISO_DATE_PREFIX_RE.match(s):
+            if _ISO_DATE_PREFIX_RE.match(s) or _QUARTER_PERIOD_RE.match(s):
                 return s
     return None
 
@@ -628,9 +632,19 @@ def _compact_nested_item(value: Any, *, max_str: int = 256, max_list: int = 8) -
     if isinstance(value, str):
         return value[:max_str] if len(value) > max_str else value
     if isinstance(value, list):
+        if max_list <= 0:
+            sliced: list[Any] = []
+        elif len(value) > max_list:
+            sliced = (
+                value[-max_list:]
+                if _is_ascending_time_series({}, value)
+                else value[:max_list]
+            )
+        else:
+            sliced = value
         return [
             _compact_nested_item(el, max_str=max_str, max_list=max_list)
-            for el in value[:max_list]
+            for el in sliced
         ]
     if isinstance(value, dict):
         return {

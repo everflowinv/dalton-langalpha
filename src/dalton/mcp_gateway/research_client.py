@@ -630,6 +630,7 @@ def _is_gateway_plugin_enabled(
     profile: DeploymentProfile,
     active_caps: frozenset[CapabilityId],
     environ: Mapping[str, str],
+    check_required_capabilities: bool = True,
 ) -> bool:
     if spec.enabled_env:
         raw_override = environ.get(spec.enabled_env)
@@ -643,7 +644,7 @@ def _is_gateway_plugin_enabled(
         return False
     if not spec.profile_default_enabled:
         return False
-    if spec.required_capabilities:
+    if check_required_capabilities and spec.required_capabilities:
         cap_values = {c.value for c in active_caps}
         if not any(req in cap_values for req in spec.required_capabilities):
             return False
@@ -676,10 +677,16 @@ def enabled_mcp_gateway_readable_prefixes(
             profile=active_profile,
             active_caps=active_caps,
             environ=env,
+            check_required_capabilities=False,
         ):
             continue
         for pref, req_cap in spec.readable_library_prefixes:
-            if req_cap is None or req_cap in cap_values:
+            if req_cap is not None:
+                if req_cap in cap_values:
+                    prefixes.add(pref)
+            elif not spec.required_capabilities or any(
+                req in cap_values for req in spec.required_capabilities
+            ):
                 prefixes.add(pref)
     return frozenset(prefixes)
 

@@ -1817,7 +1817,7 @@ async def test_deadline_computed_in_worker_thread_and_enforced_across_http_read_
     fake_macro_resp = create_autospec(http.client.HTTPResponse, instance=True)
     fake_macro_resp.__enter__.return_value = fake_macro_resp
     fake_macro_resp.__exit__.return_value = False
-    fake_macro_resp.read.side_effect = _trickle_macro_read
+    fake_macro_resp.read1.side_effect = _trickle_macro_read
 
     monkeypatch.setattr(
         urllib.request,
@@ -1827,6 +1827,7 @@ async def test_deadline_computed_in_worker_thread_and_enforced_across_http_read_
     with pytest.raises(TimeoutError):
         macro_mod._http_get_text("https://fred.stlouisfed.org/graph/fredgraph.csv", timeout=0.1)
     assert 1 <= macro_chunks_read <= 3
+    fake_macro_resp.read.assert_not_called()
 
     # 3. SEC `_http_get_json` read loop stops when slow trickle chunks exceed one absolute deadline.
     monkeypatch.setenv("DALTON_SEC_CACHE_DIR", str(tmp_path))
@@ -1843,7 +1844,7 @@ async def test_deadline_computed_in_worker_thread_and_enforced_across_http_read_
     fake_sec_resp = create_autospec(http.client.HTTPResponse, instance=True)
     fake_sec_resp.__enter__.return_value = fake_sec_resp
     fake_sec_resp.__exit__.return_value = False
-    fake_sec_resp.read.side_effect = _trickle_sec_read
+    fake_sec_resp.read1.side_effect = _trickle_sec_read
 
     monkeypatch.setattr(
         urllib.request,
@@ -1857,6 +1858,7 @@ async def test_deadline_computed_in_worker_thread_and_enforced_across_http_read_
             timeout=0.1,
         )
     assert 1 <= sec_chunks_read <= 3
+    fake_sec_resp.read.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1948,3 +1950,503 @@ def test_core_readable_library_prefixes_separation_from_plugins(
     gated_prefixes = data_tools._readable_library_prefixes()
     assert "tmtb" not in gated_prefixes
     assert {"wiki", "mail", "digest", "funda"}.issubset(gated_prefixes)
+
+
+# ---------------------------------------------------------------------------
+# 9. Round-4 review fixes: non-blocking read1 chunks with deadline,
+#    yield_curve empty tenors, cnhk search/doc_id stability, XBRL facts tail
+#    truncation, and independent per-capability plugin prefix gating
+# ---------------------------------------------------------------------------
+
+
+def test_r4_http_read_uses_read1_chunks_and_stops_at_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Macro and SEC HTTP readers use read1(<=64KB) rather than blocking read(n) and stop at the shared deadline."""
+    import http.client
+    import io
+    import time as _time
+    import urllib.request
+
+    from plugins.dalton_macro import dalton_macro_mcp_server as macro_mod
+    from plugins.dalton_sec import dalton_sec_mcp_server as sec_mod
+
+    class _SlowTrickleRaw(io.RawIOBase):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, b: bytearray | memoryview) -> int:
+            self.calls += 1
+            _time.sleep(0.05)
+            payload = b"12345678"
+            n = min(len(b), len(payload))
+            b[:n] = payload[:n]
+            return n
+
+    # 1. Real BufferedReader: read(65536) would block for thousands of calls; read1 stops promptly at deadline.
+    raw_macro = _SlowTrickleRaw()
+    t0 = _time.monotonic()
+    with pytest.raises(TimeoutError):
+        macro_mod._read_response_with_deadline(
+            io.BufferedReader(raw_macro),
+            deadline=t0 + 0.09,
+        )
+    assert 1 <= raw_macro.calls <= 3
+    assert (_time.monotonic() - t0) < 0.5
+
+    raw_sec = _SlowTrickleRaw()
+    t1 = _time.monotonic()
+    with pytest.raises(TimeoutError):
+        sec_mod._read_response_with_deadline(
+            io.BufferedReader(raw_sec),
+            deadline=t1 + 0.09,
+        )
+    assert 1 <= raw_sec.calls <= 3
+    assert (_time.monotonic() - t1) < 0.5
+
+    # 2. Autospec HTTPResponse verifies read1(<=64KB) is called and blocking read(n) is never called.
+    orig_urlopen = urllib.request.urlopen
+    macro_amts: list[int] = []
+
+    def _macro_read1(n: int = -1) -> bytes:
+        macro_amts.append(n)
+        _time.sleep(0.05)
+        return b"2026-11-01,4.2\n"
+
+    fake_macro_resp = create_autospec(http.client.HTTPResponse, instance=True)
+    fake_macro_resp.__enter__.return_value = fake_macro_resp
+    fake_macro_resp.__exit__.return_value = False
+    fake_macro_resp.read.side_effect = AssertionError("must not call blocking read(n)")
+    fake_macro_resp.read1.side_effect = _macro_read1
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        create_autospec(orig_urlopen, return_value=fake_macro_resp),
+    )
+    with pytest.raises(TimeoutError):
+        macro_mod._http_get_text("https://fred.stlouisfed.org/graph/fredgraph.csv", timeout=0.09)
+    assert macro_amts and all(0 < a <= 65536 for a in macro_amts)
+    fake_macro_resp.read.assert_not_called()
+
+    monkeypatch.setenv("DALTON_SEC_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(sec_mod, "_LAST_HTTP_TS", 0.0)
+    sec_amts: list[int] = []
+
+    def _sec_read1(n: int = -1) -> bytes:
+        sec_amts.append(n)
+        _time.sleep(0.05)
+        return b'{"part":1}'
+
+    fake_sec_resp = create_autospec(http.client.HTTPResponse, instance=True)
+    fake_sec_resp.__enter__.return_value = fake_sec_resp
+    fake_sec_resp.__exit__.return_value = False
+    fake_sec_resp.read.side_effect = AssertionError("must not call blocking read(n)")
+    fake_sec_resp.read1.side_effect = _sec_read1
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        create_autospec(orig_urlopen, return_value=fake_sec_resp),
+    )
+    with pytest.raises(TimeoutError):
+        sec_mod._http_get_json(
+            "https://data.sec.gov/submissions/CIK0001045810.json",
+            "test_r4_sec_read1",
+            timeout=0.09,
+        )
+    assert sec_amts and all(0 < a <= 65536 for a in sec_amts)
+    fake_sec_resp.read.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_r4_yield_curve_empty_maturities_failed_and_all_empty_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """Empty yield_curve tenors count as failed_maturities (+truncated); zero valid quotes returns timeout."""
+    from plugins.dalton_macro import dalton_macro_mcp_server as macro_mod
+
+    orig_fetch_fred = macro_mod.fetch_fred_series
+
+    def _partial_empty(
+        series: str,
+        start: str,
+        end: str,
+        vintage: str | None = None,
+        *,
+        limit: int | None = None,
+        fetch: Any = None,
+        timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        del start, end, vintage, limit, fetch, timeout, deadline
+        if series == "DGS10":
+            return {"rows": []}
+        if series == "DGS30":
+            return {"rows": [{"observation_date": "2026-12-01", "value": None}]}
+        return {"rows": [{"observation_date": "2026-12-01", "value": "4.20"}]}
+
+    monkeypatch.setattr(
+        macro_mod,
+        "fetch_fred_series",
+        create_autospec(orig_fetch_fred, side_effect=_partial_empty),
+    )
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, load_plugins=False)
+
+    with _bind_principal(_make_principal(user_id="ext-r4-yc")):
+        err_p, res_p = await _call_tool(
+            server, "get_macro_data", {"action": "yield_curve"}
+        )
+        assert err_p is False
+        assert res_p["truncated"] is True
+        assert res_p["failed_maturities"] == ["10Y", "30Y"]
+        assert [m["maturity"] for m in res_p["maturities"]] == ["3M", "2Y", "5Y"]
+
+    # When zero tenors have valid quotes (even without upstream exceptions), return timeout.
+    monkeypatch.setattr(
+        macro_mod,
+        "fetch_fred_series",
+        create_autospec(
+            orig_fetch_fred,
+            return_value={"rows": [{"observation_date": "2026-12-01", "value": None}]},
+        ),
+    )
+    with _bind_principal(_make_principal(user_id="ext-r4-yc")):
+        err_empty, res_empty = await _call_tool(
+            server, "get_macro_data", {"action": "yield_curve"}
+        )
+        assert err_empty is True
+        assert res_empty["error"] == "timeout"
+        assert res_empty["retryable"] is True
+
+
+@pytest.mark.asyncio
+async def test_r4_cnhk_search_requires_symbol_never_calls_ask_and_only_numbers_filings(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """cnhk_filings(search) rejects missing/unidentifiable symbol_or_code without calling ask, and only numbers real filing records."""
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.return_value = {
+        "ok": True,
+        "rows": [
+            {
+                "index": 1,
+                "title": "腾讯控股 2026年中期报告",
+                "date": "2026-08-14",
+                "pdf_link": "https://www.hkexnews.hk/00700_interim.pdf",
+            },
+            {
+                "index": 2,
+                "metric": "non_filing_row_without_title_or_pdf",
+            },
+        ],
+    }
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
+
+    with _bind_principal(_make_principal(user_id="ext-r4-cnhk-search")):
+        # Missing symbol_or_code (query only) -> prompt for symbol_or_code, never call cnhk/ask.
+        err_q, res_q = await _call_tool(
+            server, "cnhk_filings", {"action": "search", "query": "腾讯业绩"}
+        )
+        assert err_q is True
+        assert res_q["error"] == "invalid_argument"
+        assert "symbol_or_code" in res_q["message"]
+
+        # Unidentifiable symbol_or_code -> prompt for symbol_or_code, never call cnhk/ask.
+        err_bad, res_bad = await _call_tool(
+            server,
+            "cnhk_filings",
+            {"action": "search", "symbol_or_code": "腾讯", "query": "业绩"},
+        )
+        assert err_bad is True
+        assert res_bad["error"] == "invalid_argument"
+        assert "symbol_or_code" in res_bad["message"]
+        mock_client.call_tool.assert_not_awaited()
+
+        # Valid symbol_or_code -> calls cnhk/filings only and only assigns doc_id to actual filing records.
+        err_ok, res_ok = await _call_tool(
+            server,
+            "cnhk_filings",
+            {"action": "search", "symbol_or_code": "700.HK", "market": "HK"},
+        )
+        assert err_ok is False
+        assert res_ok["count"] == 1
+        assert len(res_ok["filings"]) == 1
+        assert res_ok["filings"][0]["doc_id"].startswith("cnhk:00700:2026-08-14:")
+
+    assert mock_client.call_tool.await_count == 1
+    assert mock_client.call_tool.call_args.args[:2] == ("cnhk", "filings")
+
+
+@pytest.mark.asyncio
+async def test_r4_cnhk_doc_id_stable_across_index_changes_and_rejects_index_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """cnhk doc_id is derived from stable fields (pdf_link or date+title), survives upstream index renumbering, and rejects index-only read."""
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+
+    filing_with_pdf = {
+        "title": "腾讯控股 2026年第三季度业绩公告",
+        "date": "2026-11-12",
+        "pdf_link": "https://www.hkexnews.hk/00700_2026q3.pdf",
+    }
+    filing_title_only = {
+        "title": "翌日披露报表",
+        "date": "2026-11-12",
+    }
+
+    search_payload = {
+        "ok": True,
+        "rows": [
+            {"index": 1, **filing_with_pdf},
+            {"index": 2, **filing_title_only},
+        ],
+    }
+    # Reversed order on subsequent read: upstream re-numbers index starting at 1.
+    read_payload_reversed = {
+        "ok": True,
+        "rows": [
+            {"index": 1, **filing_title_only},
+            {"index": 2, **filing_with_pdf},
+        ],
+    }
+
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.side_effect = [
+        search_payload,
+        read_payload_reversed,
+        read_payload_reversed,
+    ]
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
+
+    with _bind_principal(_make_principal(user_id="ext-r4-cnhk-stable")):
+        err_s, res_s = await _call_tool(
+            server,
+            "cnhk_filings",
+            {"action": "search", "symbol_or_code": "700.HK", "market": "HK"},
+        )
+        assert err_s is False
+        doc_id_pdf = res_s["filings"][0]["doc_id"]
+        doc_id_title = res_s["filings"][1]["doc_id"]
+        assert doc_id_pdf != doc_id_title
+
+        # Both reads match the exact original filing despite flipped upstream `index`.
+        err_r1, res_r1 = await _call_tool(
+            server, "cnhk_filings", {"action": "read", "doc_id": doc_id_pdf}
+        )
+        assert err_r1 is False
+        assert res_r1["title"] == filing_with_pdf["title"]
+        assert res_r1["pdf_link"] == filing_with_pdf["pdf_link"]
+
+        err_r2, res_r2 = await _call_tool(
+            server, "cnhk_filings", {"action": "read", "doc_id": doc_id_title}
+        )
+        assert err_r2 is False
+        assert res_r2["title"] == filing_title_only["title"]
+
+        # Index-only IDs (even with symbol_or_code) must be rejected and never matched by `index`.
+        for idx_id in ("cnhk:1", "1"):
+            err_idx, res_idx = await _call_tool(
+                server,
+                "cnhk_filings",
+                {"action": "read", "doc_id": idx_id, "symbol_or_code": "700.HK"},
+            )
+            assert err_idx is True
+            assert res_idx["error"] == "invalid_argument"
+
+    assert mock_client.call_tool.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_r4_xbrl_facts_truncation_retains_latest_quarters_in_ascending_order(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """When XBRL concepts payload exceeds the MCP JSON cap, nested facts keep the latest quarters in ascending order."""
+    from plugins.dalton_sec import dalton_sec_mcp_server as sec_mod
+
+    quarters = [
+        ("2023Q4", "2023-12-31"),
+        ("2024Q1", "2024-03-31"),
+        ("2024Q2", "2024-06-30"),
+        ("2024Q3", "2024-09-30"),
+        ("2024Q4", "2024-12-31"),
+        ("2025Q1", "2025-03-31"),
+        ("2025Q2", "2025-06-30"),
+        ("2025Q3", "2025-09-30"),
+        ("2025Q4", "2025-12-31"),
+        ("2026Q1", "2026-03-31"),
+        ("2026Q2", "2026-06-30"),
+        ("2026Q3", "2026-09-30"),
+    ]
+
+    def _make_concept(name: str) -> dict[str, Any]:
+        facts = [
+            {
+                "calendar_period": cp,
+                "fiscal_period": f"FY{cp}",
+                "end": end_d,
+                "filed": end_d,
+                "val": 10_000_000_000 + idx * 1_000_000_000,
+                "unit": "USD",
+                "form": "10-Q",
+                "accession_no": f"0001045810-26-{idx:06d}",
+                "note": f"{name} quarterly detail " + ("X" * 350),
+            }
+            for idx, (cp, end_d) in enumerate(quarters)
+        ]
+        return {
+            "status": "ok",
+            "requested_concept": name,
+            "resolved_concept": f"us-gaap:{name}",
+            "label": name,
+            "end": quarters[-1][1],
+            "facts": facts,
+        }
+
+    normalized_payload = {
+        "concepts": {
+            "revenue": _make_concept("revenue"),
+            "net_income": _make_concept("net_income"),
+            "eps_diluted": _make_concept("eps_diluted"),
+        }
+    }
+
+    monkeypatch.setattr(
+        sec_mod,
+        "resolve_cik",
+        create_autospec(sec_mod.resolve_cik, return_value=("0001045810", "NVIDIA CORP")),
+    )
+    monkeypatch.setattr(
+        sec_mod,
+        "fetch_company_facts",
+        create_autospec(sec_mod.fetch_company_facts, return_value={"facts": {}}),
+    )
+    monkeypatch.setattr(
+        sec_mod,
+        "fetch_submissions",
+        create_autospec(sec_mod.fetch_submissions, return_value={}),
+    )
+    monkeypatch.setattr(
+        sec_mod,
+        "normalize_company_facts",
+        create_autospec(sec_mod.normalize_company_facts, return_value=normalized_payload),
+    )
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, load_plugins=False)
+
+    with _bind_principal(_make_principal(user_id="ext-r4-xbrl")):
+        raw = await server.call_tool(
+            "sec_filings",
+            {"action": "xbrl_facts", "symbol": "NVDA", "concept": "revenue,net_income,eps_diluted"},
+        )
+        assert isinstance(raw, CallToolResult)
+        assert raw.is_error is False
+        assert len(raw.content[0].text) <= guards.MAX_RESPONSE_CHARS  # type: ignore[union-attr]
+        out = raw.structured_content
+        assert isinstance(out, dict)
+        assert out["truncated"] is True
+        concepts_out = out["concepts"]
+        assert set(concepts_out.keys()) == {"revenue", "net_income", "eps_diluted"}
+        expected_tail = ["2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]
+        for cname in ("revenue", "net_income", "eps_diluted"):
+            kept_ends = [f["end"] for f in concepts_out[cname]["facts"]]
+            assert kept_ends == expected_tail
+            assert kept_ends == sorted(kept_ends)
+
+
+@pytest.mark.asyncio
+async def test_r4_plugin_readable_prefixes_follow_own_capabilities_not_connector_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """mail/digest/tmtb/funda prefixes follow sales_notes/tmtb/funda_ai capabilities independently of alphaengine/estimates/cn_hk."""
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+
+    # Disable all three unrelated connector tool capabilities.
+    monkeypatch.setenv("DALTON_CAP_ALPHAENGINE", "0")
+    monkeypatch.setenv("DALTON_CAP_ESTIMATES", "0")
+    monkeypatch.setenv("DALTON_CAP_CN_HK", "0")
+
+    prefixes = data_tools._readable_library_prefixes()
+    assert {"wiki", "mail", "digest", "tmtb", "funda"}.issubset(prefixes)
+
+    # Search includes mail/digest/tmtb/funda hits while connector tools remain unregistered.
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.return_value = {
+        "ok": True,
+        "status": "ok",
+        "results": [
+            {"document_id": "mail:101", "title": "Sales Mail Note", "date": "2026-12-01"},
+            {"document_id": "digest:102", "title": "Daily Digest", "date": "2026-12-01"},
+            {"document_id": "tmtb:103", "title": "TMTB Summary", "date": "2026-12-01"},
+            {"document_id": "funda:104", "title": "Funda AI Memo", "date": "2026-12-01"},
+        ],
+    }
+    monkeypatch.setattr(
+        agent_tools.ws_db,
+        "get_workspaces_for_user",
+        create_autospec(agent_tools.ws_db.get_workspaces_for_user, return_value=([], 0)),
+    )
+    monkeypatch.setattr(
+        agent_tools.verdict_db,
+        "list_user_verdicts",
+        create_autospec(agent_tools.verdict_db.list_user_verdicts, return_value=[]),
+    )
+    monkeypatch.setattr(
+        agent_tools.monitor_service,
+        "list_monitors_for_user",
+        create_autospec(agent_tools.monitor_service.list_monitors_for_user, return_value=[]),
+    )
+    monkeypatch.setattr(
+        agent_tools.shared_documents,
+        "list_shared_documents_for_user",
+        create_autospec(
+            agent_tools.shared_documents.list_shared_documents_for_user,
+            return_value=[],
+        ),
+    )
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
+    registered_names = {t.name for t in await server.list_tools()}
+    assert EVERFLOW_PLUGIN_TOOLS.isdisjoint(registered_names)
+
+    with _bind_principal(_make_principal(user_id="ext-r4-prefixes")):
+        err_s, res_s = await _call_tool(server, "search", {"query": "NVDA"})
+        assert err_s is False
+        ids = {r["id"] for r in res_s["results"]}
+        assert {"lib:mail:101", "lib:digest:102", "lib:tmtb:103", "lib:funda:104"} == ids
+
+    # Now disable sales_notes and funda_ai individually: only tmtb (plus built-in wiki) stays enabled.
+    monkeypatch.setenv("DALTON_CAP_SALES_NOTES", "0")
+    monkeypatch.setenv("DALTON_CAP_FUNDA_AI", "0")
+    narrowed = data_tools._readable_library_prefixes()
+    assert "tmtb" in narrowed
+    assert "wiki" in narrowed
+    assert {"mail", "digest", "funda"}.isdisjoint(narrowed)
+
+    with _bind_principal(_make_principal(user_id="ext-r4-prefixes")):
+        err_s2, res_s2 = await _call_tool(server, "search", {"query": "NVDA"})
+        assert err_s2 is False
+        assert [r["id"] for r in res_s2["results"]] == ["lib:tmtb:103"]

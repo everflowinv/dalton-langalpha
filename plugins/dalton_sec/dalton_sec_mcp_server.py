@@ -316,12 +316,14 @@ def _read_response_with_deadline(
     chunk_size: int = _HTTP_READ_CHUNK_BYTES,
 ) -> bytes:
     chunks: list[bytes] = []
+    read_chunk = getattr(resp, "read1", None)
+    use_read1 = callable(read_chunk)
     while True:
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise TimeoutError("SEC response read exceeded deadline")
         _set_response_socket_timeout(resp, rem)
-        chunk = resp.read(chunk_size)
+        chunk = read_chunk(chunk_size) if use_read1 else resp.read(chunk_size)
         if not chunk:
             break
         chunks.append(chunk)

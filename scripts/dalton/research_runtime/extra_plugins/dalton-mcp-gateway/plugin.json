@@ -16,7 +16,14 @@
         "register_function": "register_mcp_gateway_tools",
         "enabled_env": "DALTON_PLUGIN_MCP_GATEWAY_ENABLED",
         "everflow_default": true,
-        "required_capabilities": ["alphaengine", "estimates", "cn_hk"],
+        "required_capabilities": [
+          "alphaengine",
+          "estimates",
+          "cn_hk",
+          "sales_notes",
+          "tmtb",
+          "funda_ai"
+        ],
         "extra_sources": [
           "sales-notes",
           "tmtb",

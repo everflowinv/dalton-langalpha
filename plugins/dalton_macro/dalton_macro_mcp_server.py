@@ -122,13 +122,15 @@ def _read_response_with_deadline(
 ) -> bytes:
     chunks: list[bytes] = []
     total = 0
+    read_chunk = getattr(resp, "read1", None)
+    use_read1 = callable(read_chunk)
     while True:
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise TimeoutError("Official endpoint response read exceeded deadline")
         _set_response_socket_timeout(resp, rem)
         to_read = min(chunk_size, (max_bytes + 1) - total)
-        chunk = resp.read(to_read)
+        chunk = read_chunk(to_read) if use_read1 else resp.read(to_read)
         if not chunk:
             break
         chunks.append(chunk)

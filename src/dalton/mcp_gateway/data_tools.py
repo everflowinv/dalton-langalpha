@@ -1035,7 +1035,7 @@ async def _fetch_macro_data_impl(
 
         deadline = time.monotonic() + _BLOCKING_IO_TIMEOUT_SECONDS
 
-        async def _one_tenor(sid: str, label: str) -> dict[str, Any]:
+        async def _one_tenor(sid: str, label: str) -> dict[str, Any] | None:
             def _load_tenor() -> dict[str, Any]:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -1049,8 +1049,14 @@ async def _fetch_macro_data_impl(
                 )
 
             res = await _run_blocking(_load_tenor)
-            valid = [r for r in (res.get("rows") or []) if r.get("value") is not None]
-            latest = valid[-1] if valid else {}
+            valid = [
+                r
+                for r in (res.get("rows") or [])
+                if r.get("value") is not None and str(r.get("value")).strip() != ""
+            ]
+            if not valid:
+                return None
+            latest = valid[-1]
             return {
                 "series_id": sid,
                 "maturity": label,
@@ -1064,32 +1070,22 @@ async def _fetch_macro_data_impl(
         )
         maturities: list[dict[str, Any]] = []
         failed_maturities: list[str] = []
-        errors: list[BaseException] = []
         as_of: str | None = None
         for (_sid, label), item in zip(_YIELD_CURVE_SERIES, results):
-            if isinstance(item, dict):
+            if isinstance(item, dict) and item.get("value") is not None:
                 maturities.append(item)
                 obs = item.get("observation_date")
                 if isinstance(obs, str) and (as_of is None or obs > as_of):
                     as_of = obs
             else:
                 failed_maturities.append(label)
-                if isinstance(item, BaseException):
-                    errors.append(item)
         if not maturities:
-            if any(_is_timeout_exception(err) for err in errors):
-                raise McpToolError(
-                    "timeout",
-                    "美债收益率曲线查询超时，请稍后重试。",
-                    retryable=True,
-                    retry_after_s=5,
-                    audit_status="timeout",
-                )
             raise McpToolError(
-                "upstream_error",
-                "无法获取收益率曲线数据，请稍后重试。",
+                "timeout",
+                "美债收益率曲线查询超时或暂无有效报价，请稍后重试。",
                 retryable=True,
-                retry_after_s=10,
+                retry_after_s=5,
+                audit_status="timeout",
             )
         out: dict[str, Any] = {
             "action": "yield_curve",

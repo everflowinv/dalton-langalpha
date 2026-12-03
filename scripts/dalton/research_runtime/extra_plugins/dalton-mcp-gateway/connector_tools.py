@@ -47,28 +47,40 @@ _CN_DOT_RE = re.compile(r"^(\d{6})\.(SH|SZ|SS)$", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+def _is_valid_cnhk_code(code: str) -> bool:
+    return bool(code) and code.isdigit() and len(code) in (5, 6)
+
+
 def _cnhk_filing_digest(
     filing_date: str,
     title: str,
     pdf_link: str,
-    index: Any = None,
-) -> str:
-    raw = f"{filing_date}|{title}|{pdf_link}"
-    if raw == "||":
-        raw = f"idx:{index}"
+) -> str | None:
+    if pdf_link:
+        raw = f"pdf:{pdf_link}"
+    elif title:
+        raw = f"{filing_date}|{title}"
+    else:
+        return None
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
-def _build_cnhk_doc_id(ticker: str, item: dict[str, Any]) -> str:
+def _build_cnhk_doc_id(ticker: str, item: dict[str, Any]) -> str | None:
     existing = str(item.get("doc_id") or "").strip()
-    if existing.lower().startswith("cnhk:") and len(existing) > 5:
-        return existing
-    clean_ticker = str(ticker or item.get("ticker") or "unknown").strip() or "unknown"
+    if existing.lower().startswith("cnhk:"):
+        parts = existing.split(":")
+        if len(parts) == 4 and all(p.strip() for p in parts):
+            return existing
+    clean_ticker = str(ticker or item.get("ticker") or "").strip()
+    if not clean_ticker:
+        return None
     filing_date = str(item.get("date") or "").strip()
     date_part = filing_date if _ISO_DATE_RE.fullmatch(filing_date) else "undated"
     title = str(item.get("title") or item.get("name") or "").strip()
     pdf_link = str(item.get("pdf_link") or item.get("url") or "").strip()
-    digest = _cnhk_filing_digest(filing_date, title, pdf_link, item.get("index"))
+    digest = _cnhk_filing_digest(filing_date, title, pdf_link)
+    if not digest:
+        return None
     return f"cnhk:{clean_ticker}:{date_part}:{digest}"
 
 
@@ -93,14 +105,14 @@ def _parse_cnhk_doc_id(
     raw_doc_id: str,
     *,
     fallback_ticker: str,
-) -> tuple[str, str | None, str | None, str]:
+) -> tuple[str, str | None, str | None]:
     clean = str(raw_doc_id or "").strip()
     if ":" in clean:
         prefix, remainder = clean.split(":", 1)
         if prefix.strip().lower() != "cnhk" or not remainder.strip():
             raise McpToolError(
                 "invalid_argument",
-                "cnhk_filings 仅接受港 A 公告连接器自身的文档标识（如 cnhk:<ticker>:<date>:<hash> 或公告编号）；跨研究库全文请使用 research_read。",
+                "cnhk_filings 仅接受港 A 公告连接器自身的稳定文档标识（cnhk:<ticker>:<date>:<hash>）；跨研究库全文请使用 research_read。",
             )
         target_remainder = remainder.strip()
     else:
@@ -119,9 +131,9 @@ def _parse_cnhk_doc_id(
             else fallback_ticker
         )
         iso_date = parsed_date if _ISO_DATE_RE.fullmatch(parsed_date) else None
-        return ticker, iso_date, parsed_digest or None, target_remainder
+        return ticker, iso_date, parsed_digest or None
 
-    return fallback_ticker, None, None, target_remainder
+    return fallback_ticker, None, None
 
 
 def _resolve_client(override: ResearchHostClient | None) -> ResearchHostClient:
@@ -507,42 +519,34 @@ def register_mcp_gateway_tools(
                 rh = _resolve_client(client)
 
                 if action == "search":
-                    if not norm_code and not clean_query:
+                    if not _is_valid_cnhk_code(norm_code):
                         raise McpToolError(
                             "invalid_argument",
-                            "action='search' 必须提供 symbol_or_code 或 query。",
+                            "action='search' 必须提供可识别的 symbol_or_code（如港股 00700 / 700.HK 或 A 股 600519 / 600519.SH），请提供 symbol_or_code 后重试。",
                         )
-                    if norm_code:
-                        end_d = date.today()
-                        start_d = end_d - timedelta(days=safe_days)
-                        payload = await rh.call_tool(
-                            "cnhk",
-                            "filings",
-                            {
-                                "ticker": norm_code,
-                                "start": start_d.isoformat(),
-                                "end": end_d.isoformat(),
-                                "limit": 20,
-                            },
-                            user_id=principal.user_id,
-                        )
-                    else:
-                        payload = await rh.call_tool(
-                            "cnhk",
-                            "ask",
-                            {"query": clean_query or "", "limit": 20},
-                            user_id=principal.user_id,
-                        )
+                    end_d = date.today()
+                    start_d = end_d - timedelta(days=safe_days)
+                    payload = await rh.call_tool(
+                        "cnhk",
+                        "filings",
+                        {
+                            "ticker": norm_code,
+                            "start": start_d.isoformat(),
+                            "end": end_d.isoformat(),
+                            "limit": 20,
+                        },
+                        user_id=principal.user_id,
+                    )
                     _raise_if_upstream_error(payload, "检索港 A 公告失败。")
                     items: list[dict[str, Any]] = []
                     for it in _extract_cnhk_raw_items(payload)[:20]:
                         item_copy = dict(it)
-                        item_ticker = norm_code or _normalize_cnhk_code(
-                            str(item_copy.get("ticker") or ""), market
-                        )
-                        item_copy["doc_id"] = _build_cnhk_doc_id(item_ticker, item_copy)
+                        built_doc_id = _build_cnhk_doc_id(norm_code, item_copy)
+                        if built_doc_id is None:
+                            continue
+                        item_copy["doc_id"] = built_doc_id
                         items.append(item_copy)
-                    if clean_query and norm_code and items:
+                    if clean_query and items:
                         needle = clean_query.lower()
                         filtered = [
                             it
@@ -554,7 +558,7 @@ def register_mcp_gateway_tools(
                     return {
                         "action": "search",
                         "market": market,
-                        "symbol_or_code": norm_code or None,
+                        "symbol_or_code": norm_code,
                         "query": clean_query,
                         "filings": items,
                         "count": len(items),
@@ -566,16 +570,14 @@ def register_mcp_gateway_tools(
                             "invalid_argument",
                             "action='read' 必须提供 doc_id。",
                         )
-                    target_ticker, target_date, target_digest, target_remainder = (
-                        _parse_cnhk_doc_id(
-                            clean_doc_id,
-                            fallback_ticker=norm_code,
-                        )
+                    target_ticker, target_date, target_digest = _parse_cnhk_doc_id(
+                        clean_doc_id,
+                        fallback_ticker=norm_code,
                     )
-                    if not target_ticker:
+                    if not _is_valid_cnhk_code(target_ticker) or not target_digest:
                         raise McpToolError(
                             "invalid_argument",
-                            "action='read' 需要可识别标的的 doc_id（由 search 返回）或同时提供 symbol_or_code。",
+                            "action='read' 需要由 search 返回的稳定 doc_id（格式 cnhk:<ticker>:<date>:<hash>），不支持按临时序号读取；请先调用 action='search' 获取。",
                         )
                     if target_date:
                         start_iso = target_date
@@ -602,16 +604,10 @@ def register_mcp_gateway_tools(
                     matched: dict[str, Any] | None = None
                     for it in candidates:
                         it_doc_id = _build_cnhk_doc_id(target_ticker, it)
-                        if it_doc_id == clean_doc_id:
-                            matched = it
-                            break
-                        if target_digest and it_doc_id.endswith(f":{target_digest}"):
-                            matched = it
-                            break
-                        if (
-                            target_digest is None
-                            and target_remainder.isdigit()
-                            and str(it.get("index") or "") == target_remainder
+                        if not it_doc_id:
+                            continue
+                        if it_doc_id == clean_doc_id or it_doc_id.endswith(
+                            f":{target_digest}"
                         ):
                             matched = it
                             break
