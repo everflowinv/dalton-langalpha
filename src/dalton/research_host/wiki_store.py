@@ -797,6 +797,7 @@ class OpenWikiStore:
         allowed_sources: set[str] | None = None,
         profile: Any = None,
         environ: Any = None,
+        source_external_readable_fn: Any = None,
     ) -> tuple[int, dict[str, Any]]:
         """Read `image:<id>` after verifying the owning source's capability is enabled."""
         m = _IMAGE_DOC_ID_RE.fullmatch(str(document or "").strip())
@@ -806,7 +807,18 @@ class OpenWikiStore:
                 "status": "bad_request",
                 "error": "image read requires document='image:<id>'",
             }
+        is_external_gated = callable(source_external_readable_fn)
+        not_found_resp: tuple[int, dict[str, Any]] = (
+            404,
+            {"ok": False, "status": "not_found", "error": f"Image {document} not found"},
+        )
+        if is_external_gated and allowed_sources is not None:
+            normalized_allowed_pre = {str(s).strip().lower() for s in allowed_sources}
+            if not any(source_external_readable_fn(src) for src in normalized_allowed_pre):
+                return not_found_resp
         if not self.images_db.is_file():
+            if is_external_gated:
+                return not_found_resp
             return 404, {
                 "ok": False,
                 "status": "not_found",
@@ -819,13 +831,17 @@ class OpenWikiStore:
                 (int(m.group(1)),),
             ).fetchone()
         if row is None:
-            return 404, {"ok": False, "status": "not_found", "error": f"Image {document} not found"}
+            return not_found_resp
 
         owner_source = str(row["source"] or "").strip()
         owner_source_norm = owner_source.lower()
+        if is_external_gated and not source_external_readable_fn(owner_source_norm):
+            return not_found_resp
         if allowed_sources is not None:
             normalized_allowed = {str(s).strip().lower() for s in allowed_sources}
             if owner_source_norm not in normalized_allowed:
+                if is_external_gated:
+                    return not_found_resp
                 return 403, {
                     "ok": False,
                     "status": "capability_disabled",
@@ -835,6 +851,8 @@ class OpenWikiStore:
         if active_caps is not None:
             req_cap = _IMAGE_SOURCE_CAPABILITY.get(owner_source_norm)
             if req_cap is not None and req_cap not in active_caps:
+                if is_external_gated:
+                    return not_found_resp
                 return 403, {
                     "ok": False,
                     "status": "capability_disabled",
@@ -848,6 +866,8 @@ class OpenWikiStore:
                     profile=profile,
                     environ=environ,
                 ):
+                    if is_external_gated:
+                        return not_found_resp
                     return 403, {
                         "ok": False,
                         "status": "capability_disabled",
@@ -1830,6 +1850,13 @@ class CompanyWikiConnector:
     server_name = "dalton_company_wiki"
     required_capabilities = (CapabilityId.COMPANY_WIKI,)
     require_all_capabilities = True
+    external_readable = False
+    label_zh = "公司资料库"
+    label_en = "Company Wiki"
+    description_zh = "团队沉淀的公司与行业研究笔记、资料文档及关联图表。"
+    description_en = "Team-curated company and sector research notes, documents, and charts."
+    document_prefixes = ("wiki",)
+    include_in_federated = True
 
     def __init__(self, store: OpenWikiStore) -> None:
         self.store = store
@@ -1880,6 +1907,35 @@ class CompanyWikiConnector:
                 "inputSchema": {"type": "object", "properties": common_props},
             },
         ]
+
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Return a no-results payload matching real ``OpenWikiStore.query`` empty shape."""
+        op = "read" if tool_name in ("read", "get_document", "read_document") else str(tool_name or "").strip().lower()
+        if op == "read":
+            doc_str = str(arguments.get("document") or "").strip()
+            if doc_str.startswith("image:"):
+                return {"ok": False, "status": "not_found", "error": f"Image {doc_str} not found"}
+            return {
+                "ok": True,
+                "status": "empty",
+                "results": [],
+                "result_count": 0,
+                "document": None,
+                "warnings": [],
+                "coverage": {"scope": "local_index", "documents": 0, "latest_document_date": None},
+                "retrieved_at": _now_iso(),
+                "local_only": True,
+            }
+        return {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "warnings": [],
+            "coverage": {"scope": "local_index", "documents": 0, "latest_document_date": None},
+            "retrieved_at": _now_iso(),
+            "local_only": True,
+        }
 
     async def call_tool(
         self,

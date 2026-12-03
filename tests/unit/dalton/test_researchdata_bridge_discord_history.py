@@ -61,6 +61,7 @@ def _make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> rb.Research
     monkeypatch.setenv("DALTON_XREACH_BIN", str(dummy_xreach))
     monkeypatch.setenv("DALTON_TMEET_BIN", str(tmeet_bin))
     monkeypatch.setenv("DALTON_GWS_BIN", str(gws_bin))
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "discord-test-admin-token")
     return rb.ResearchDataBridge(rb.BridgeConfig())
 
 
@@ -99,9 +100,16 @@ def _install(
 
 
 async def _call(bridge: rb.ResearchDataBridge, args: dict[str, Any]) -> dict[str, Any]:
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    int_tok = sign_caller_token(
+        {"user": "discord-test-internal", "workspace": "ws-1", "thread": "th-1", "tier": "internal"},
+        admin_token=str(getattr(bridge.cfg, "admin_token", "") or "discord-test-admin-token"),
+    )
     resp = await bridge.handle_tools_call(
         1,
         {"name": "research", "arguments": {"route": "discord-history", **args}},
+        caller_identity={"token": int_tok} if int_tok else None,
     )
     return json.loads(resp["result"]["content"][0]["text"])
 
@@ -569,11 +577,14 @@ async def test_catalog_injects_discord_history_without_calling_discord(
 
     exec_mock.side_effect = _fake_exec
     monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_mock)
-    listed = await bridge.handle_tools_call(2, {"name": "catalog", "arguments": {}})
+    _int_caller = {"user": "u-int", "tier": "internal", "_caller_verified": True}
+    listed = await bridge.handle_tools_call(
+        2, {"name": "catalog", "arguments": {}}, caller_identity=_int_caller
+    )
     listed_body = json.loads(listed["result"]["content"][0]["text"])
     assert any(item.get("id") == "discord-history" for item in listed_body["routes"])
     single = await bridge.handle_tools_call(
-        3, {"name": "catalog", "arguments": {"route": "discord-history"}}
+        3, {"name": "catalog", "arguments": {"route": "discord-history"}}, caller_identity=_int_caller
     )
     single_body = json.loads(single["result"]["content"][0]["text"])
     assert single_body["route_count"] == 1

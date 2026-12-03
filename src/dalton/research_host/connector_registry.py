@@ -57,6 +57,91 @@ InternalRouteHandler = Callable[..., Awaitable[tuple[int, dict[str, Any]] | dict
 HealthFieldProvider = Callable[[frozenset[CapabilityId]], Any]
 
 
+def is_connector_external_readable(connector: Any) -> bool:
+    """Return True only when ``connector`` explicitly declares ``external_readable = True``.
+
+    Undeclared connectors fail closed (False) so newly added sources are never
+    inadvertently exposed to external accounts.
+    """
+    return getattr(connector, "external_readable", False) is True
+
+
+@dataclass(frozen=True)
+class ConnectorSourceMeta:
+    """Declarative source metadata extracted from a connector class or instance."""
+
+    source_id: str
+    server_name: str = ""
+    required_capabilities: tuple[CapabilityId, ...] = ()
+    require_all_capabilities: bool = True
+    default_external_readable: bool = False
+    label_zh: str = ""
+    label_en: str = ""
+    description_zh: str = ""
+    description_en: str = ""
+    prefixes: tuple[str, ...] = ()
+    include_in_federated: bool = False
+
+
+def extract_connector_source_meta(connector: Any) -> ConnectorSourceMeta | None:
+    """Extract normalized source metadata from a connector class or instance.
+
+    Returns ``None`` for unnamed objects or the ``federated`` meta-aggregator.
+    Undeclared ``external_readable`` fails closed to ``False``.
+    """
+    if connector is None:
+        return None
+    raw_route = str(getattr(connector, "route_id", "") or "").strip().lower()
+    if not raw_route or raw_route == "federated":
+        return None
+    raw_caps = getattr(connector, "required_capabilities", ()) or ()
+    caps = tuple(c for c in raw_caps if isinstance(c, CapabilityId))
+    raw_prefixes = getattr(connector, "document_prefixes", ()) or ()
+    prefixes = tuple(
+        str(p).strip().rstrip(":")
+        for p in raw_prefixes
+        if isinstance(p, str) and str(p).strip().rstrip(":")
+    )
+    return ConnectorSourceMeta(
+        source_id=raw_route,
+        server_name=str(getattr(connector, "server_name", "") or "").strip(),
+        required_capabilities=caps,
+        require_all_capabilities=bool(getattr(connector, "require_all_capabilities", True)),
+        default_external_readable=is_connector_external_readable(connector),
+        label_zh=str(getattr(connector, "label_zh", "") or "").strip(),
+        label_en=str(getattr(connector, "label_en", "") or "").strip(),
+        description_zh=str(getattr(connector, "description_zh", "") or "").strip(),
+        description_en=str(getattr(connector, "description_en", "") or "").strip(),
+        prefixes=prefixes,
+        include_in_federated=getattr(connector, "include_in_federated", False) is True,
+    )
+
+
+def get_module_declared_connector_classes(mod: Any) -> tuple[type[Any], ...]:
+    """Return connector classes declared by an extra research-host module.
+
+    Checks ``mod.declare_connector_classes()`` or ``mod.CONNECTOR_CLASSES`` first,
+    then falls back to top-level classes in ``mod`` declaring ``route_id``.
+    """
+    declare_fn = getattr(mod, "declare_connector_classes", None)
+    if callable(declare_fn):
+        raw = declare_fn()
+        return tuple(cls for cls in raw if isinstance(cls, type))
+    explicit = getattr(mod, "CONNECTOR_CLASSES", None)
+    if explicit is not None:
+        return tuple(cls for cls in explicit if isinstance(cls, type))
+    found: list[type[Any]] = []
+    seen: set[type[Any]] = set()
+    for _name, obj in vars(mod).items():
+        if not isinstance(obj, type) or obj in seen:
+            continue
+        route_id = str(getattr(obj, "route_id", "") or "").strip().lower()
+        if route_id and route_id != "federated":
+            seen.add(obj)
+            found.append(obj)
+    return tuple(found)
+
+
 @dataclass(frozen=True)
 class FederatedSourceSpec:
     """Metadata and handlers for a federated source registered on ``/mcp/federated``."""
@@ -70,6 +155,7 @@ class FederatedSourceSpec:
     top_level_block: bool = False
     fuse_local: bool = True
     provenance_identity: str = "internal_note"
+    external_readable: bool = False
 
 
 @dataclass
@@ -128,6 +214,7 @@ class ConnectorRegistry:
         top_level_block: bool = False,
         fuse_local: bool | None = None,
         provenance_identity: str = "internal_note",
+        external_readable: bool | None = None,
     ) -> None:
         norm_source_id = str(source_id or "").strip().lower()
         if not norm_source_id:
@@ -148,6 +235,10 @@ class ConnectorRegistry:
             if pref in self.prefix_read_handlers and existing_owner != norm_source_id:
                 raise ValueError(f"Document prefix {pref!r} already has a registered read handler")
         eff_fuse_local = (not top_level_block) if fuse_local is None else bool(fuse_local)
+        if external_readable is None:
+            eff_external_readable = is_connector_external_readable(self.connectors.get(norm_source_id))
+        else:
+            eff_external_readable = external_readable is True
         spec = FederatedSourceSpec(
             source_id=norm_source_id,
             capability=capability,
@@ -158,6 +249,7 @@ class ConnectorRegistry:
             top_level_block=bool(top_level_block),
             fuse_local=eff_fuse_local,
             provenance_identity=str(provenance_identity or "internal_note"),
+            external_readable=eff_external_readable,
         )
         self.federated_sources[norm_source_id] = spec
         self.federated_search_legs[norm_source_id] = (capability, search_fn)

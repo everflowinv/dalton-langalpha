@@ -435,6 +435,14 @@ async def resolve_mcp_config(
         # Not a disable a member could undo: the holder's computer never
         # carries them, so they are left out rather than listed as off.
         builtin_servers = [s for s in builtin_servers if not withheld_from_holder(s)]
+    # DALTON-HOOK(research-source-access): omit external-unreadable research MCP servers from external accounts' sandboxes
+    from src.dalton.research_source_access import filter_builtin_mcp_servers_for_user
+
+    builtin_servers = await filter_builtin_mcp_servers_for_user(
+        builtin_servers,
+        user_id,
+        allow_holder_superset=bool(user_id and is_holder(user_id)),
+    )
 
     # Version is read BEFORE the rows (READ COMMITTED, not a snapshot) so a
     # concurrent mutation can only skew toward (older version, newer rows) —

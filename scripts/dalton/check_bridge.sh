@@ -206,14 +206,33 @@ def rpc(method: str, params: dict, req_id: int = 1, *, controlled_probe: bool = 
 
 def host_rpc(endpoint_path: str, method: str, params: dict, req_id: int = 1) -> dict:
     body = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}).encode("utf-8")
+    hdrs = {
+        "Authorization": f"Bearer {research_host_token}",
+        "Content-Type": "application/json",
+        "X-Dalton-Ops-Controlled-Probe": "1",
+    }
+    _rh_admin_tok = (
+        merged_env.get("DALTON_RESEARCH_ADMIN_TOKEN")
+        or merged_env.get("DALTON_BRIDGE_ADMIN_TOKEN")
+        or ""
+    ).strip()
+    if _rh_admin_tok:
+        try:
+            from src.dalton.sandbox_caller_identity import sign_caller_token
+
+            _caller_tok = sign_caller_token(
+                {"user": "ops:check-bridge", "tier": "admin"},
+                admin_token=_rh_admin_tok,
+            )
+            if _caller_tok:
+                hdrs["X-Dalton-Caller-Scope"] = "per-request"
+                hdrs["X-Dalton-Caller-Token"] = _caller_tok
+        except Exception:
+            pass
     req = urllib.request.Request(
         f"{research_host_url}{endpoint_path}",
         data=body,
-        headers={
-            "Authorization": f"Bearer {research_host_token}",
-            "Content-Type": "application/json",
-            "X-Dalton-Ops-Controlled-Probe": "1",
-        },
+        headers=hdrs,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=180) as r:

@@ -134,6 +134,7 @@ def _sign_caller_token(
     workspace: str = "",
     thread: str = "",
     run_origin: str = "chat",
+    tier: str = "internal",
     ttl_s: int = 300,
 ) -> str:
     prk = hmac.new(b"\x00" * 32, admin_secret.encode("utf-8"), hashlib.sha256).digest()
@@ -144,6 +145,7 @@ def _sign_caller_token(
         "workspace": workspace,
         "thread": thread,
         "run_origin": run_origin,
+        "tier": tier,
         "iat": now,
         "exp": now + ttl_s,
     }

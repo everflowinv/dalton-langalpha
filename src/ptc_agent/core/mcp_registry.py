@@ -254,7 +254,12 @@ class MCPServerConnector:
         """Config headers with ``${VAR}`` values expanded; None when empty."""
         if not self.config.headers:
             return None
-        return {k: os.path.expandvars(v) for k, v in self.config.headers.items()}
+        headers = {k: os.path.expandvars(v) for k, v in self.config.headers.items()}
+        # DALTON-HOOK(research-source-access): sign internal discovery token for research-host builtin probes
+        from src.dalton.research_source_access import attach_host_discovery_caller_headers
+
+        attach_host_discovery_caller_headers(self.config, headers)
+        return headers
 
     def _tracks(self, request: httpx2.Request) -> bool:
         # Streamable HTTP's GET listen stream and DELETE teardown are optional

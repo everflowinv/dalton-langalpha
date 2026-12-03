@@ -48,6 +48,8 @@ import './Settings.css';
 const ServerPanel = lazy(() => import('./panels/ServerPanel'));
 // DALTON-HOOK(deployment-credentials): lazy-load deployment credentials panel to protect first-load bundle budget
 const DaltonDeploymentCredentialsPanel = lazy(() => import('./panels/dalton/DaltonDeploymentCredentialsPanel'));
+// DALTON-HOOK(research-source-access): lazy-load admin data source access panel
+const DaltonDataSourceAccessPanel = lazy(() => import('./panels/dalton/DaltonDataSourceAccessPanel'));
 
 /** A section's rows while the account is read on a cold load: a name and a
  *  line under it on the left, the control on the right, as the rows lay theirs
@@ -86,6 +88,8 @@ function SectionBody({ section }: { section: Section }) {
     case 'teamModels': return <DaltonTeamModelsPanel />;
     case 'teamMembers': return <DaltonTeamMembersPanel />;
     case 'teamChannels': return <DaltonTeamOpsPanel />;
+    // DALTON-HOOK(research-source-access): render lazy admin data source access panel
+    case 'dataSourceAccess': return <Suspense fallback={<SettingsSkeleton />}><DaltonDataSourceAccessPanel /></Suspense>;
     // DALTON-HOOK(deployment-credentials): render lazy deployment credentials panel
     case 'deploymentCredentials': return <Suspense fallback={<SettingsSkeleton />}><DaltonDeploymentCredentialsPanel /></Suspense>;
     // DALTON-HOOK(hide-trading): Dalton hides live brokerage trading section

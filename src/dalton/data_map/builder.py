@@ -190,11 +190,45 @@ def _capabilities_satisfied(
     return True
 
 
+_ROUTE_ID_TO_SOURCE_ID: dict[str, str] = {
+    "tmeet": "office",
+    "gcal": "office",
+    "transcript": "alphaengine",
+    "cn-hk": "cnhk",
+    "xueqiu": "community",
+    "employee": "community",
+    "last30days": "community",
+    "x-timeline": "community",
+}
+
+
+def _normalize_excluded_sources(
+    excluded_sources: frozenset[str] | set[str] | Sequence[str] | None,
+) -> frozenset[str]:
+    if not excluded_sources:
+        return frozenset()
+    return frozenset(str(s).strip().lower() for s in excluded_sources if str(s).strip())
+
+
+def _is_route_excluded(route_id: str, excluded: frozenset[str]) -> bool:
+    if not excluded:
+        return False
+    norm = str(route_id or "").strip().lower()
+    if not norm:
+        return False
+    if norm in excluded:
+        return True
+    mapped = _ROUTE_ID_TO_SOURCE_ID.get(norm)
+    return bool(mapped and mapped in excluded)
+
+
 def _resolve_unavailable_source_note(
     item: Mapping[str, Any],
     active_caps: frozenset[CapabilityId],
+    *,
+    excluded_sources: frozenset[str] = frozenset(),
 ) -> str:
-    """Resolve an ``unavailable_sources`` note according to enabled capabilities."""
+    """Resolve an ``unavailable_sources`` note according to enabled capabilities and access filters."""
     note_sources = item.get("note_sources")
     if isinstance(note_sources, Sequence) and not isinstance(note_sources, (str, bytes)):
         enabled_source_ids: list[str] = []
@@ -202,7 +236,7 @@ def _resolve_unavailable_source_note(
             if not isinstance(src, Mapping):
                 continue
             sid = str(src.get("id") or "").strip()
-            if not sid:
+            if not sid or _is_route_excluded(sid, excluded_sources):
                 continue
             if _capabilities_satisfied(src.get("capability"), active_caps):
                 enabled_source_ids.append(sid)
@@ -224,29 +258,36 @@ def _resolve_unavailable_source_note(
 def _format_all_route_copy(
     yaml_entry: Mapping[str, Any],
     active_caps: frozenset[CapabilityId],
+    *,
+    excluded_sources: frozenset[str] = frozenset(),
 ) -> tuple[str, str]:
     """Return ``(rules, description)`` for the aggregate ``all`` route.
 
     Preserves the exact Everflow copy when every sub-source behind ``all`` is
-    enabled, and narrows the wording to enabled sub-sources when only a subset
-    of capabilities is active.
+    enabled and visible, and narrows the wording to visible enabled sub-sources
+    when only a subset is active or readable by the caller.
     """
     from src.dalton.capabilities import extra_data_map_specs
 
     extra_all_dms = [
         spec.data_map
         for spec in extra_data_map_specs()
-        if spec.data_map is not None and spec.data_map.include_in_all
+        if spec.data_map is not None
+        and spec.data_map.include_in_all
+        and not _is_route_excluded(spec.data_map.id, excluded_sources)
     ]
-    full_all_caps = (
-        CapabilityId.COMPANY_WIKI,
-        CapabilityId.SALES_NOTES,
-        CapabilityId.TMTB,
-        CapabilityId.FUNDA_AI,
-        CapabilityId.ALPHAENGINE,
-        CapabilityId.GUIDEPOINT,
+    full_all_pairs = (
+        (CapabilityId.COMPANY_WIKI, "company-wiki"),
+        (CapabilityId.SALES_NOTES, "sales-notes"),
+        (CapabilityId.TMTB, "tmtb"),
+        (CapabilityId.FUNDA_AI, "funda-ai"),
+        (CapabilityId.ALPHAENGINE, "alphaengine"),
+        (CapabilityId.GUIDEPOINT, "guidepoint"),
     )
-    if all(cap in active_caps for cap in full_all_caps):
+    if all(
+        cap in active_caps and not _is_route_excluded(sid, excluded_sources)
+        for cap, sid in full_all_pairs
+    ):
         rules = _normalize_rules_text(yaml_entry.get("rules"))
         desc = str(yaml_entry.get("description") or "").strip() or "未写说明"
         if not extra_all_dms:
@@ -273,7 +314,11 @@ def _format_all_route_copy(
         (CapabilityId.TMTB, "tmtb", "TMT总结"),
         (CapabilityId.FUNDA_AI, "funda-ai", "FUNDA AI"),
     )
-    enabled_four = [item for item in four_libs if item[0] in active_caps]
+    enabled_four = [
+        item
+        for item in four_libs
+        if item[0] in active_caps and not _is_route_excluded(item[1], excluded_sources)
+    ]
     if len(enabled_four) == 4:
         rule_parts.append("四库")
         desc_parts.append("四库")
@@ -281,10 +326,15 @@ def _format_all_route_copy(
         for _cap, short_id, label in enabled_four:
             rule_parts.append(short_id)
             desc_parts.append(label)
-    if CapabilityId.ALPHAENGINE in active_caps:
+    ae_visible = CapabilityId.ALPHAENGINE in active_caps and not _is_route_excluded(
+        "alphaengine", excluded_sources
+    )
+    if ae_visible:
         rule_parts.append("AE")
         desc_parts.append("卖方研报")
-    if CapabilityId.GUIDEPOINT in active_caps:
+    if CapabilityId.GUIDEPOINT in active_caps and not _is_route_excluded(
+        "guidepoint", excluded_sources
+    ):
         rule_parts.append("GP")
         desc_parts.append("专家访谈")
     for dm in extra_all_dms:
@@ -295,7 +345,7 @@ def _format_all_route_copy(
         return "仅覆盖当前已启用的桥接子源", "跨已启用研究子源联搜，不确定资料在哪时初筛。"
 
     rules_prefix = "+".join(rule_parts)
-    if CapabilityId.ALPHAENGINE in active_caps:
+    if ae_visible:
         rules_text = f"{rules_prefix},不含transcript"
     else:
         rules_text = rules_prefix
@@ -309,21 +359,28 @@ def merge_catalog_routes(
     handoff_routes: set[str] | frozenset[str] | None = None,
     spec: Mapping[str, Any] | None = None,
     capabilities: frozenset[CapabilityId] | None = None,
+    excluded_sources: frozenset[str] | set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge live `catalog()` routes with `sources.yaml` descriptions.
 
     - Routes in `handoff_routes` (or with `kind` in `('agent_tool', 'skill')`) are excluded.
     - Routes whose required capability (or ``researchdata_bridge``) is disabled are excluded.
+    - Routes whose canonical source ID is in `excluded_sources` are omitted before rendering.
     - Routes present in `catalog_routes` but absent from `sources.yaml` are still included
       (when ``researchdata_bridge`` is enabled) and marked with `description = "未写说明"`.
     """
     active_caps = effective_capabilities() if capabilities is None else capabilities
+    excluded = _normalize_excluded_sources(excluded_sources)
     from src.dalton.capabilities import is_batch4_connectors_enabled
     from src.dalton.capabilities import extra_data_map_specs
 
     bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
     b4_active = is_batch4_connectors_enabled()
-    extra_dm_specs = extra_data_map_specs()
+    extra_dm_specs = [
+        s
+        for s in extra_data_map_specs()
+        if s.data_map is not None and not _is_route_excluded(s.data_map.id, excluded)
+    ]
     extra_by_id = {
         spec.data_map.id: spec
         for spec in extra_dm_specs
@@ -369,7 +426,7 @@ def merge_catalog_routes(
             if not isinstance(raw_route, Mapping):
                 continue
             route_id = str(raw_route.get("id") or "").strip()
-            if not route_id or route_id in effective_handoff:
+            if not route_id or route_id in effective_handoff or _is_route_excluded(route_id, excluded):
                 continue
             kind = str(raw_route.get("kind") or "").strip().lower()
             if kind in ("agent_tool", "skill") and route_id not in (
@@ -402,7 +459,9 @@ def merge_catalog_routes(
                 call_hint = str(yaml_entry.get("call") or "").strip()
                 cat_rules = _normalize_rules_text(raw_route.get("rules"))[:60]
                 if route_id == "all":
-                    yaml_rules, desc = _format_all_route_copy(yaml_entry, active_caps)
+                    yaml_rules, desc = _format_all_route_copy(
+                        yaml_entry, active_caps, excluded_sources=excluded
+                    )
                 else:
                     yaml_rules = _normalize_rules_text(yaml_entry.get("rules"))
                     desc = str(yaml_entry.get("description") or "").strip() or "未写说明"
@@ -454,26 +513,15 @@ def merge_catalog_routes(
             if spec.research_connector is not None and spec.research_connector.server_name:
                 row["server_name"] = spec.research_connector.server_name
             merged.append(row)
-        if not bridge_on:
-            _all_subsource_ids = (
-                frozenset(
-                    {
-                        "company-wiki",
-                        "sales-notes",
-                        "tmtb",
-                        "funda-ai",
-                        "guidepoint",
-                        "alphaengine",
-                    }
-                )
-                | extra_all_ids
-            )
-            if not any(item["id"] in _all_subsource_ids for item in merged):
-                merged = [item for item in merged if item["id"] != "all"]
     else:
         for route_id, raw_entry in yaml_routes.items():
             rid = str(route_id).strip()
-            if not rid or rid in effective_handoff or not isinstance(raw_entry, Mapping):
+            if (
+                not rid
+                or rid in effective_handoff
+                or _is_route_excluded(rid, excluded)
+                or not isinstance(raw_entry, Mapping)
+            ):
                 continue
             if not _route_enabled(rid):
                 continue
@@ -488,7 +536,9 @@ def merge_catalog_routes(
                 continue
             seen_ids.add(rid)
             if rid == "all":
-                rules_text, desc_text = _format_all_route_copy(raw_entry, active_caps)
+                rules_text, desc_text = _format_all_route_copy(
+                    raw_entry, active_caps, excluded_sources=excluded
+                )
             else:
                 rules_text = _normalize_rules_text(raw_entry.get("rules"))
                 desc_text = str(raw_entry.get("description") or "").strip() or "未写说明"
@@ -518,6 +568,23 @@ def merge_catalog_routes(
             if spec.research_connector is not None and spec.research_connector.server_name:
                 row["server_name"] = spec.research_connector.server_name
             merged.append(row)
+
+    if not bridge_on or excluded:
+        _all_subsource_ids = (
+            frozenset(
+                {
+                    "company-wiki",
+                    "sales-notes",
+                    "tmtb",
+                    "funda-ai",
+                    "guidepoint",
+                    "alphaengine",
+                }
+            )
+            | extra_all_ids
+        )
+        if not any(item["id"] in _all_subsource_ids for item in merged):
+            merged = [item for item in merged if item["id"] != "all"]
 
     return merged
 
@@ -587,6 +654,7 @@ def _build_data_map_lines(
     include_x_search: bool,
     include_top_subjects: bool,
     active_caps: frozenset[CapabilityId],
+    excluded_sources: frozenset[str] = frozenset(),
 ) -> list[str]:
     has_conv_cap = CapabilityId.CONVERSATION_ARCHIVE in active_caps
     section1_heading = (
@@ -699,7 +767,9 @@ def _build_data_map_lines(
             continue
         uid = str(item.get("id") or "").strip()
         utitle = str(item.get("title") or uid).strip()
-        unote = _resolve_unavailable_source_note(item, active_caps)
+        unote = _resolve_unavailable_source_note(
+            item, active_caps, excluded_sources=excluded_sources
+        )
         if utitle:
             lines.append(f"- {utitle}:{unote}")
 
@@ -718,6 +788,7 @@ def render_data_map_markdown(
     x_search_enabled: bool | None = None,
     max_tokens: int = MAX_DATA_MAP_TOKENS,
     capabilities: frozenset[CapabilityId] | None = None,
+    excluded_sources: frozenset[str] | set[str] | None = None,
 ) -> str:
     """Render the compact Dalton Data Map Markdown block (<= `max_tokens`).
 
@@ -727,6 +798,7 @@ def render_data_map_markdown(
     """
     _ = as_of_date  # Title is date-free to keep the static prompt prefix stable.
     active_caps = effective_capabilities() if capabilities is None else capabilities
+    excluded = _normalize_excluded_sources(excluded_sources)
     loaded_spec = dict(spec) if isinstance(spec, Mapping) else load_sources_spec()
     health_lookup = dict(health_map) if isinstance(health_map, Mapping) else {}
     include_x = _is_x_search_enabled(search_api, x_search_enabled)
@@ -736,6 +808,7 @@ def render_data_map_markdown(
         handoff_routes=handoff_routes,
         spec=loaded_spec,
         capabilities=active_caps,
+        excluded_sources=excluded,
     )
     direct_tools = (
         dict(loaded_spec.get("direct_tools") or {})
@@ -757,6 +830,7 @@ def render_data_map_markdown(
         include_x_search=include_x,
         include_top_subjects=True,
         active_caps=active_caps,
+        excluded_sources=excluded,
     )
     md = "\n".join(lines).strip()
     if estimate_data_map_tokens(md) <= max_tokens:
@@ -772,6 +846,7 @@ def render_data_map_markdown(
         include_x_search=include_x,
         include_top_subjects=False,
         active_caps=active_caps,
+        excluded_sources=excluded,
     )
     md = "\n".join(lines).strip()
     if estimate_data_map_tokens(md) <= max_tokens:
@@ -828,6 +903,7 @@ def render_static_data_map_markdown(
     x_search_enabled: bool | None = None,
     team_memory_enabled: bool = False,
     capabilities: frozenset[CapabilityId] | None = None,
+    excluded_sources: frozenset[str] | set[str] | None = None,
 ) -> str:
     """Render the static fallback data map with all sources marked `未体检` (never touches DB or network)."""
     md = render_data_map_markdown(
@@ -839,6 +915,7 @@ def render_static_data_map_markdown(
         search_api=search_api,
         x_search_enabled=x_search_enabled,
         capabilities=capabilities,
+        excluded_sources=excluded_sources,
     )
     return _apply_team_memory_filter(md, team_memory_enabled)
 
@@ -885,6 +962,7 @@ async def refresh_daily_data_map(
         "capabilities_fingerprint": fp,
         "token_estimate": token_est,
         "health_count": len(health_map),
+        "health_map": health_map,
         "conversation_stats": conv_stats,
     }
     if catalog_routes is not None:
@@ -925,14 +1003,20 @@ async def get_or_build_data_map_markdown(
     timeout_s: float = CACHE_READ_TIMEOUT_S,
     team_memory_enabled: bool = False,
     capabilities_fingerprint: str | None = None,
+    excluded_sources: frozenset[str] | set[str] | None = None,
 ) -> str:
     """Read today's cached data map from Postgres within `timeout_s` (2.0s).
+
+    When ``excluded_sources`` is non-empty (e.g. external caller), renders structurally
+    from the cached payload (or static fallback) after filtering out excluded source
+    entries, rather than post-filtering rendered markdown text.
 
     On cache miss, timeout, or any DB error, returns the static `未体检` map without
     rebuilding, querying archive statistics, or writing to `dalton_data_map_scoped_cache`.
     `asyncio.CancelledError` always propagates.
     """
     target_date = cache_date or today_cache_date()
+    excluded = _normalize_excluded_sources(excluded_sources)
     try:
         read_coro = (
             db_data_map.get_cached_data_map(
@@ -945,6 +1029,23 @@ async def get_or_build_data_map_markdown(
         )
         cached = await asyncio.wait_for(read_coro, timeout=timeout_s)
         if cached and cached.get("rendered_markdown"):
+            if excluded:
+                raw_payload = cached.get("payload")
+                payload = raw_payload if isinstance(raw_payload, Mapping) else {}
+                raw_cat = payload.get("catalog_routes")
+                raw_ho = payload.get("handoff_routes")
+                raw_health = payload.get("health_map")
+                raw_conv = payload.get("conversation_stats")
+                md = render_data_map_markdown(
+                    catalog_routes=raw_cat if isinstance(raw_cat, Sequence) else None,
+                    handoff_routes=frozenset(str(r) for r in raw_ho) if isinstance(raw_ho, Sequence) else None,
+                    health_map=raw_health if isinstance(raw_health, Mapping) else {},
+                    conversation_stats=raw_conv if isinstance(raw_conv, Mapping) else None,
+                    search_api=search_api,
+                    x_search_enabled=x_search_enabled,
+                    excluded_sources=excluded,
+                )
+                return _apply_team_memory_filter(md, team_memory_enabled)
             md = _apply_search_api_filter(
                 str(cached["rendered_markdown"]), search_api, x_search_enabled
             )
@@ -953,6 +1054,7 @@ async def get_or_build_data_map_markdown(
             search_api=search_api,
             x_search_enabled=x_search_enabled,
             team_memory_enabled=team_memory_enabled,
+            excluded_sources=excluded,
         )
     except asyncio.CancelledError:
         raise
@@ -965,6 +1067,7 @@ async def get_or_build_data_map_markdown(
             search_api=search_api,
             x_search_enabled=x_search_enabled,
             team_memory_enabled=team_memory_enabled,
+            excluded_sources=excluded,
         )
 
 
@@ -980,14 +1083,26 @@ async def warm_turn_data_map(
     cache_date: date | None = None,
     conn: Any = None,
     team_memory_enabled: bool = False,
+    caller_tier: str | None = None,
 ) -> str:
     """Read today's cached data map (or static fallback) and bind it to the current turn context."""
+    excluded: frozenset[str] = frozenset()
+    if caller_tier is not None:
+        from src.dalton.sandbox_caller_identity import normalize_caller_tier
+
+        if normalize_caller_tier(caller_tier) == "external":
+            from src.dalton.research_source_access import (
+                resolve_external_unreadable_source_ids_async,
+            )
+
+            excluded = await resolve_external_unreadable_source_ids_async()
     md = await get_or_build_data_map_markdown(
         cache_date=cache_date,
         conn=conn,
         search_api=search_api,
         x_search_enabled=x_search_enabled,
         team_memory_enabled=team_memory_enabled,
+        excluded_sources=excluded,
     )
     set_turn_data_map(md)
     return md

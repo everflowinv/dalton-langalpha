@@ -1317,9 +1317,17 @@ def test_upgrade_backfills_missing_research_host_tokens_and_verifies_wiki_mcp(tm
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
     )
     assert unauth.status_code == 401
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    internal_tok = sign_caller_token({"user": "upgrade-probe", "tier": "internal"}, admin_token=admin_tok)
+    assert internal_tok is not None
     authed = client.post(
         "/mcp/company-wiki",
-        headers={"Authorization": f"Bearer {host_tok}"},
+        headers={
+            "Authorization": f"Bearer {host_tok}",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        },
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
     )
     assert authed.status_code == 200, authed.text
@@ -1423,9 +1431,12 @@ def test_upgrade_backfills_missing_research_host_tokens_and_verifies_wiki_mcp(tm
         ),
         capabilities_provider=lambda: iso_caps,
     )
-    hz_c = TestClient(app_c).get("/healthz").json()
-    assert hz_c["ok"] is True and hz_c["connectors"]["company-wiki"] is False
-    expected_state = "enabled" if hz_c["connectors"]["company-wiki"] else "disabled"
+    tc_c = TestClient(app_c)
+    hz_c = tc_c.get("/healthz").json()
+    assert hz_c["ok"] is True and "connectors" not in hz_c
+    adm_c = tc_c.get("/admin/health", headers={"Authorization": "Bearer tok-c-adm"}).json()
+    assert adm_c["ok"] is True and adm_c["connectors"]["company-wiki"] is False
+    expected_state = "enabled" if adm_c["connectors"]["company-wiki"] else "disabled"
 
     mcp_probe_called = tmp_path / "wiki_disabled_mcp_called"
     fd_c = fb_c / "docker"

@@ -94,6 +94,11 @@ class BbgConnector:
     server_name = "dalton_bbg"
     required_capabilities = (CapabilityId.BBG,)
     require_all_capabilities = True
+    external_readable = True
+    label_zh = "彭博导出数据（BBG）"
+    label_en = "Bloomberg Exports (BBG)"
+    description_zh = "彭博终端导出指标只读查询。"
+    description_en = "Read-only queries over exported Bloomberg terminal datasets."
 
     def __init__(
         self,
@@ -398,6 +403,19 @@ class BbgConnector:
         if fmt == "csv":
             out["csv"] = _bbg_csv.format_bbg_series_csv(matched)
         return out
+
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        _ = (tool_name, arguments)
+        return {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "series_count": 0,
+            "series": [],
+            "warnings": [],
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        }
 
     async def call_tool(
         self,

@@ -40,6 +40,12 @@ class CallerIdentity:
     workspace: str = ""
     thread: str = ""
     run_origin: str = ""
+    tier: str = "external"
+
+    @property
+    def is_internal_or_admin(self) -> bool:
+        """True only for verified ``admin`` or ``internal`` callers (fail-closed)."""
+        return bool(self.verified and self.tier in ("admin", "internal"))
 
     @property
     def caller_key(self) -> str:
@@ -140,12 +146,15 @@ def verify_caller_token(
     if not isinstance(exp, (int, float)) or isinstance(exp, bool) or float(exp) < now_ts:
         return CallerIdentity(verified=False)
 
+    raw_tier = str(payload.get("tier") or "").strip().lower()
+    tier = raw_tier if raw_tier in ("admin", "internal", "external") else "external"
     return CallerIdentity(
         verified=True,
         user=str(payload.get("user") or "").strip(),
         workspace=str(payload.get("workspace") or "").strip(),
         thread=str(payload.get("thread") or "").strip(),
         run_origin="automation" if str(payload.get("run_origin") or "") == "automation" else "",
+        tier=tier,
     )
 
 

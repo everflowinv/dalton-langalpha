@@ -49,7 +49,7 @@ from src.dalton.data_map import builder as dm_builder
 from src.dalton.profile import DeploymentProfile
 from src.dalton.provenance.declared_sources import expand_declared_sources
 from src.dalton.research_host.app import ResearchHostConfig, ResearchHostRuntime, create_app
-from src.dalton.research_host.auth import verify_caller_token
+from src.dalton.research_host.auth import CURRENT_CALLER_IDENTITY, CallerIdentity, verify_caller_token
 from src.dalton.research_host.connector_registry import ConnectorRegistry
 from src.dalton.research_host.federated import FederatedResearchConnector
 from src.dalton.research_host.wiki_store import CompanyWikiConnector, OpenWikiStore
@@ -567,8 +567,11 @@ async def test_research_host_credential_isolation_and_wiki_ingest_idempotency(
     async with httpx.AsyncClient(transport=transport, base_url="http://research-host:8951") as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert "company-wiki" in hz.json()["connectors"]
-        assert "federated" in hz.json()["connectors"]
+        assert hz.json()["ok"] is True
+        adm_hz = await client.get("/admin/health", headers={"Authorization": "Bearer admin-backend-token-bbb"})
+        assert adm_hz.status_code == 200
+        assert "company-wiki" in adm_hz.json()["connectors"]
+        assert "federated" in adm_hz.json()["connectors"]
 
         # Sandbox MCP token rejected on /admin/drain and /ingest/wiki
         assert (
@@ -648,7 +651,7 @@ async def test_research_host_credential_isolation_and_wiki_ingest_idempotency(
 
         # Search via /mcp/company-wiki with sandbox MCP token + signed per-request caller token
         caller_tok = sign_caller_token(
-            {"user": "user-42", "workspace": "ws-1", "thread": "th-1"},
+            {"user": "user-42", "workspace": "ws-1", "thread": "th-1", "tier": "internal"},
             admin_token="hmac-caller-secret-ccc",
         )
         assert caller_tok is not None
@@ -1007,49 +1010,53 @@ async def test_federated_all_per_source_capabilities_partial_timeout_and_alphaen
     )
 
     # 1. `all.read("mail:1")` rejected when sales_notes is disabled
-    denied = await fed.call_tool("read", {"document": "mail:1"}, active_caps=active)
-    assert denied["ok"] is False
-    assert denied["error_code"] == "capability_disabled"
+    tok_id = CURRENT_CALLER_IDENTITY.set(CallerIdentity(verified=True, user="u-int", tier="internal"))
+    try:
+        denied = await fed.call_tool("read", {"document": "mail:1"}, active_caps=active)
+        assert denied["ok"] is False
+        assert denied["error_code"] == "capability_disabled"
 
-    # 2. `sales_mail` with tmtb ON + sales_notes OFF queries ONLY tmtb
-    sm = await fed.call_tool("sales_mail", {"query": "Hyperscaler"}, active_caps=active)
-    assert sm["ok"] is True
-    assert "tmtb" in sm["source_status"]
-    assert "sales-notes" not in sm["source_status"]
+        # 2. `sales_mail` with tmtb ON + sales_notes OFF queries ONLY tmtb
+        sm = await fed.call_tool("sales_mail", {"query": "Hyperscaler"}, active_caps=active)
+        assert sm["ok"] is True
+        assert "tmtb" in sm["source_status"]
+        assert "sales-notes" not in sm["source_status"]
 
-    # 3. `all.search` returns "partial" when guidepoint exceeds grace timeout while wiki/tmtb/alphaengine succeed
-    res = await fed.call_tool("search", {"query": "Hyperscaler"}, active_caps=active)
-    assert res["ok"] is True
-    assert res["status"] == "partial"
-    assert res["source_status"]["guidepoint"]["status"] == "timeout"
-    assert res["source_status"]["company-wiki"]["status"] == "ok"
-    assert res["alphaengine"]["results"][0]["id"] == "ae-99"
-    assert "guidepoint" in res
+        # 3. `all.search` returns "partial" when guidepoint exceeds grace timeout while wiki/tmtb/alphaengine succeed
+        res = await fed.call_tool("search", {"query": "Hyperscaler"}, active_caps=active)
+        assert res["ok"] is True
+        assert res["status"] == "partial"
+        assert res["source_status"]["guidepoint"]["status"] == "timeout"
+        assert res["source_status"]["company-wiki"]["status"] == "ok"
+        assert res["alphaengine"]["results"][0]["id"] == "ae-99"
+        assert "guidepoint" in res
 
-    # 4. `all.read("image:1")` enforces owner source capability (seeded via real research_images.ImageStore schema)
-    rt_scripts = str(REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "scripts")
-    if rt_scripts not in sys.path:
-        sys.path.insert(0, rt_scripts)
-    import research_images as ri_mod
+        # 4. `all.read("image:1")` enforces owner source capability (seeded via real research_images.ImageStore schema)
+        rt_scripts = str(REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "scripts")
+        if rt_scripts not in sys.path:
+            sys.path.insert(0, rt_scripts)
+        import research_images as ri_mod
 
-    img_store = ri_mod.ImageStore(tmp_path)
-    with img_store.connect(write=True) as conn:
-        conn.execute(
-            "INSERT INTO assets (sha, path, preview_path, width, height, mime, bytes, created_at) "
-            "VALUES ('abc', 'state/research-images/assets/a.png', 'state/research-images/assets/a.png', 100, 100, 'image/png', 10, '2026-08-01T00:00:00Z')"
+        img_store = ri_mod.ImageStore(tmp_path)
+        with img_store.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO assets (sha, path, preview_path, width, height, mime, bytes, created_at) "
+                "VALUES ('abc', 'state/research-images/assets/a.png', 'state/research-images/assets/a.png', 100, 100, 'image/png', 10, '2026-08-01T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO refs (id, source, doc_key, asset_sha, title, date, metadata, created_at) "
+                "VALUES (1, 'company-wiki', 'wiki:1', 'abc', 'Chart', '2026-08-01', '{}', '2026-08-01T00:00:00Z')"
+            )
+            conn.commit()
+        img_denied = await fed.call_tool(
+            "read",
+            {"document": "image:1"},
+            active_caps=frozenset({CapabilityId.TMTB}),
         )
-        conn.execute(
-            "INSERT INTO refs (id, source, doc_key, asset_sha, title, date, metadata, created_at) "
-            "VALUES (1, 'company-wiki', 'wiki:1', 'abc', 'Chart', '2026-08-01', '{}', '2026-08-01T00:00:00Z')"
-        )
-        conn.commit()
-    img_denied = await fed.call_tool(
-        "read",
-        {"document": "image:1"},
-        active_caps=frozenset({CapabilityId.TMTB}),
-    )
-    assert img_denied["ok"] is False
-    assert img_denied["error_code"] == "capability_disabled"
+        assert img_denied["ok"] is False
+        assert img_denied["error_code"] == "capability_disabled"
+    finally:
+        CURRENT_CALLER_IDENTITY.reset(tok_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1731,30 +1738,34 @@ async def test_federated_all_two_leg_partial_timeout_and_sources_filter_strippin
     active = frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.TMTB})
 
     # 1. Two-leg fanout: 1 succeeds fast + 1 hangs -> returns partial within grace window (no hang!)
-    res_partial = await fed.call_tool("search", {"query": "Apple"}, active_caps=active)
-    assert res_partial["ok"] is True
-    assert res_partial["status"] == "partial"
-    assert res_partial["source_status"]["company-wiki"]["status"] == "ok"
-    assert res_partial["source_status"]["tmtb"]["status"] == "timeout"
+    tok_id = CURRENT_CALLER_IDENTITY.set(CallerIdentity(verified=True, user="u-int", tier="internal"))
+    try:
+        res_partial = await fed.call_tool("search", {"query": "Apple"}, active_caps=active)
+        assert res_partial["ok"] is True
+        assert res_partial["status"] == "partial"
+        assert res_partial["source_status"]["company-wiki"]["status"] == "ok"
+        assert res_partial["source_status"]["tmtb"]["status"] == "timeout"
 
-    # 2. Explicit sources=['company-wiki'] search strips federated-only `sources` before hitting OpenWikiStore
-    res_wiki_only = await fed.call_tool(
-        "search",
-        {"query": "Apple", "params": {"sources": ["company-wiki"]}},
-        active_caps=active,
-    )
-    assert res_wiki_only["ok"] is True
-    assert res_wiki_only["status"] == "ok"
-    assert len(res_wiki_only["results"]) == 1
+        # 2. Explicit sources=['company-wiki'] search strips federated-only `sources` before hitting OpenWikiStore
+        res_wiki_only = await fed.call_tool(
+            "search",
+            {"query": "Apple", "params": {"sources": ["company-wiki"]}},
+            active_caps=active,
+        )
+        assert res_wiki_only["ok"] is True
+        assert res_wiki_only["status"] == "ok"
+        assert len(res_wiki_only["results"]) == 1
 
-    # 3. `all.read("wiki:1", params={"sources": ["company-wiki"]})` strips `sources` and succeeds
-    res_read = await fed.call_tool(
-        "read",
-        {"document": doc_id, "params": {"sources": ["company-wiki"]}},
-        active_caps=active,
-    )
-    assert res_read["ok"] is True
-    assert "Apple services margin" in res_read["document"]["content"]
+        # 3. `all.read("wiki:1", params={"sources": ["company-wiki"]})` strips `sources` and succeeds
+        res_read = await fed.call_tool(
+            "read",
+            {"document": doc_id, "params": {"sources": ["company-wiki"]}},
+            active_caps=active,
+        )
+        assert res_read["ok"] is True
+        assert "Apple services margin" in res_read["document"]["content"]
+    finally:
+        CURRENT_CALLER_IDENTITY.reset(tok_id)
 
 
 def test_callers_mixed_mcp_config_gp_search_new_shape_and_data_map_routing(
@@ -2305,9 +2316,17 @@ async def test_federated_dynamic_tools_list_param_filtering_and_nonblocking_sqli
         transport=httpx.ASGITransport(app=app),
         base_url="http://127.0.0.1:8951",
     ) as client:
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
+        int_tok = sign_caller_token({"user": "u-int", "tier": "internal"}, admin_token="adm-dyn-2")
+        assert int_tok is not None
         r_list = await client.post(
             "/mcp/federated",
-            headers={"Authorization": "Bearer mcp-dyn-1"},
+            headers={
+                "Authorization": "Bearer mcp-dyn-1",
+                "X-Dalton-Caller-Scope": "per-request",
+                "X-Dalton-Caller-Token": int_tok,
+            },
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
         )
         assert r_list.status_code == 200
@@ -2363,11 +2382,15 @@ async def test_federated_dynamic_tools_list_param_filtering_and_nonblocking_sqli
     assert "sales_mail" in [t["name"] for t in tools_both]
 
     t0 = time.monotonic()
-    res = await fed.call_tool(
-        "search",
-        {"query": "AI", "params": {"sender": "GS", "company": "NVDA", "layer": "digest"}},
-        active_caps=frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.SALES_NOTES}),
-    )
+    tok_id = CURRENT_CALLER_IDENTITY.set(CallerIdentity(verified=True, user="u-int", tier="internal"))
+    try:
+        res = await fed.call_tool(
+            "search",
+            {"query": "AI", "params": {"sender": "GS", "company": "NVDA", "layer": "digest"}},
+            active_caps=frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.SALES_NOTES}),
+        )
+    finally:
+        CURRENT_CALLER_IDENTITY.reset(tok_id)
     elapsed = time.monotonic() - t0
     assert res["ok"] is True and res["status"] == "partial"
     assert res["source_status"]["company-wiki"]["status"] == "ok"
@@ -2766,9 +2789,17 @@ async def test_r6_core_isolation_error_copy_sec_yfinance_and_default_core_health
         capabilities_provider=lambda: frozenset({CapabilityId.COMPANY_WIKI}),
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8951") as client:
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
+        int_tok_core = sign_caller_token({"user": "u-int", "tier": "internal"}, admin_token="tok-core-adm")
+        assert int_tok_core is not None
         r_bad = await client.post(
             "/mcp/federated",
-            headers={"Authorization": "Bearer tok-core-fed"},
+            headers={
+                "Authorization": "Bearer tok-core-fed",
+                "X-Dalton-Caller-Scope": "per-request",
+                "X-Dalton-Caller-Token": int_tok_core,
+            },
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read", "arguments": {"document": ""}}},
         )
         assert r_bad.status_code == 200
@@ -2891,12 +2922,16 @@ async def test_r7_wiki_pause_writes_shared_dotenv_interpolation_host_allowlist_a
         capabilities_provider=lambda: frozenset({CapabilityId.COMPANY_WIKI}),
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8951") as client:
-        # Item #4: Core default `/healthz` MUST NOT expose Everflow-only `alphaengine_usage` or `extra_modules`
+        # Item #4: Core default `/healthz` MUST NOT expose Everflow-only `alphaengine_usage`, `extra_modules`, or `connectors`
         hz = (await client.get("/healthz")).json()
         assert hz["ok"] is True
         assert "alphaengine_usage" not in hz
         assert "extra_modules" not in hz
-        assert hz["connectors"]["company-wiki"] is True
+        assert "connectors" not in hz
+        adm_hz = (await client.get("/admin/health", headers={"Authorization": "Bearer tok-r7-adm"})).json()
+        assert "alphaengine_usage" not in adm_hz
+        assert "extra_modules" not in adm_hz
+        assert adm_hz["connectors"]["company-wiki"] is True
 
         # Unauthenticated pause-writes rejected
         assert (await client.post("/admin/wiki/pause-writes", json={"paused": True})).status_code == 401

@@ -33,6 +33,11 @@ class ExtraResearchConnectorSpec:
     probe_operation: str = "list"
     image_source: bool = False
     entrypoint: Path | None = None
+    external_readable: bool | None = None
+    label_zh: str = ""
+    label_en: str = ""
+    description_zh: str = ""
+    description_en: str = ""
 
 
 @dataclass(frozen=True)
@@ -288,6 +293,8 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
             image_source = bool(raw_rc.get("image_source", dalton_ext.get("image_source", False)))
             entrypoint_path = plugin_dir / "connector.py"
             entrypoint = entrypoint_path if entrypoint_path.is_file() else None
+            raw_ext_readable = raw_rc.get("external_readable")
+            declared_ext_readable = raw_ext_readable if isinstance(raw_ext_readable, bool) else None
             rc_spec = ExtraResearchConnectorSpec(
                 route_id=route_id,
                 server_name=server_name,
@@ -296,6 +303,11 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
                 probe_operation=probe_op,
                 image_source=image_source,
                 entrypoint=entrypoint,
+                external_readable=declared_ext_readable,
+                label_zh=str(raw_rc.get("label_zh") or "").strip(),
+                label_en=str(raw_rc.get("label_en") or "").strip(),
+                description_zh=str(raw_rc.get("description_zh") or "").strip(),
+                description_en=str(raw_rc.get("description_en") or "").strip(),
             )
 
     dm_spec: ExtraDataMapSpec | None = None

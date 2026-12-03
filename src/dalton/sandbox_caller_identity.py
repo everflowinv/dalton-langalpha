@@ -24,15 +24,30 @@ import contextvars
 import hashlib
 import hmac
 import json
+import logging
 import math
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 
-__all__ = ["bound_caller", "caller_env", "sign_caller_token", "verify_caller_token"]
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "abound_caller_from_config",
+    "bound_caller",
+    "bound_caller_from_config",
+    "caller_env",
+    "normalize_caller_tier",
+    "resolve_caller_tier",
+    "resolve_caller_tier_from_config",
+    "sign_caller_token",
+    "sign_caller_token_for_user",
+    "verify_caller_token",
+]
 
 _CALLER_TOKEN_HKDF_INFO = b"dalton-bridge-caller-v1"
 _DEFAULT_EXP_FALLBACK_S = 21600
+_VALID_CALLER_TIERS: frozenset[str] = frozenset({"admin", "internal", "external"})
 
 _current: contextvars.ContextVar[Mapping[str, Any] | None] = contextvars.ContextVar(
     "dalton_caller_identity", default=None
@@ -104,6 +119,44 @@ def _coerce_exp(exp: Any) -> int:
     return _default_exp()
 
 
+def normalize_caller_tier(value: Any) -> str:
+    """Normalize a caller tier to ``admin`` | ``internal`` | ``external`` (fail-closed)."""
+    cleaned = _clean(value).lower()
+    if cleaned in _VALID_CALLER_TIERS:
+        return cleaned
+    if cleaned == "company":
+        return "internal"
+    return "external"
+
+
+async def resolve_caller_tier(user_id: Any) -> str:
+    """Resolve ``user_id``'s tier via ``get_user_tier``; fail closed to ``external``."""
+    uid = _clean(user_id)
+    if not uid:
+        return "external"
+    try:
+        from src.dalton.access_tiers import get_user_tier
+
+        raw_tier = await get_user_tier(uid)
+    except Exception as exc:
+        logger.warning(
+            "resolve_caller_tier failed for user_id=%s (treated as external): %s",
+            uid,
+            type(exc).__name__,
+        )
+        return "external"
+    return normalize_caller_tier(raw_tier)
+
+
+async def resolve_caller_tier_from_config(config: Any) -> str:
+    """Resolve caller tier from a LangGraph ``RunnableConfig`` (cached or live)."""
+    cfg = dict((config or {}).get("configurable") or {})
+    cached = cfg.get("caller_tier")
+    if isinstance(cached, str) and cached.strip():
+        return normalize_caller_tier(cached)
+    return await resolve_caller_tier(cfg.get("user_id"))
+
+
 def sign_caller_token(
     claims: Mapping[str, Any],
     *,
@@ -114,7 +167,7 @@ def sign_caller_token(
 
     Payload fields: ``user``, ``workspace``, ``thread``, ``run_origin``,
     ``run_id``, ``turn_origin_automation_id``, ``automation_execution_id``,
-    and ``exp``.
+    ``tier``, and ``exp``.
     """
     hmac_key = _derive_caller_hmac_key(admin_token)
     if hmac_key is None:
@@ -128,6 +181,7 @@ def sign_caller_token(
         "run_id": _clean(claims.get("run_id")),
         "turn_origin_automation_id": _clean(claims.get("turn_origin_automation_id")),
         "automation_execution_id": _clean(claims.get("automation_execution_id")),
+        "tier": normalize_caller_tier(claims.get("tier")),
         "exp": _coerce_exp(exp if exp is not None else claims.get("exp")),
     }
     payload_bytes = json.dumps(
@@ -136,6 +190,41 @@ def sign_caller_token(
     payload_b64 = _b64url_encode(payload_bytes)
     sig = hmac.new(hmac_key, payload_b64.encode("ascii"), hashlib.sha256).digest()
     return f"{payload_b64}.{_b64url_encode(sig)}"
+
+
+async def sign_caller_token_for_user(
+    user_id: Any,
+    *,
+    workspace_id: Any = "",
+    thread_id: Any = "",
+    run_origin: Any = "",
+    run_id: Any = "",
+    turn_origin_automation_id: Any = "",
+    automation_execution_id: Any = "",
+    exp: int | float | None = None,
+    admin_token: str | None = None,
+) -> str | None:
+    """Resolve ``user_id``'s tier asynchronously and sign a per-request caller token.
+
+    Intended entrypoint for host-side gateways (such as the MCP gateway) that hold
+    a verified ``user_id`` and mint ``X-Dalton-Caller-Token`` on behalf of the caller.
+    Fails closed to ``tier="external"`` when ``user_id`` is blank or tier lookup fails.
+    """
+    tier = await resolve_caller_tier(user_id)
+    return sign_caller_token(
+        {
+            "user": user_id,
+            "workspace": workspace_id,
+            "thread": thread_id,
+            "run_origin": run_origin,
+            "run_id": run_id,
+            "turn_origin_automation_id": turn_origin_automation_id,
+            "automation_execution_id": automation_execution_id,
+            "tier": tier,
+        },
+        exp=exp,
+        admin_token=admin_token,
+    )
 
 
 def verify_caller_token(
@@ -186,6 +275,7 @@ def verify_caller_token(
             "run_id": _clean(claims.get("run_id")),
             "turn_origin_automation_id": _clean(claims.get("turn_origin_automation_id")),
             "automation_execution_id": _clean(claims.get("automation_execution_id")),
+            "tier": normalize_caller_tier(claims.get("tier")),
         }
     except Exception:
         return None
@@ -201,6 +291,7 @@ def bound_caller(
     run_id: Any = None,
     turn_origin_automation_id: Any = None,
     automation_execution_id: Any = None,
+    tier: Any = None,
     exp: int | float | None = None,
 ) -> Iterator[None]:
     """Bind the caller's identity for the awaited body, best effort.
@@ -224,12 +315,66 @@ def bound_caller(
     if not values:
         yield
         return
+    values["tier"] = normalize_caller_tier(tier)
     values["exp"] = _coerce_exp(exp)
     token = _current.set(values)
     try:
         yield
     finally:
         _current.reset(token)
+
+
+def bound_caller_from_config(
+    config: Any,
+    fallback_thread_id: str,
+    *,
+    tier: Any = None,
+) -> contextlib.AbstractContextManager[None]:
+    """Bind caller identity from a LangGraph ``RunnableConfig`` synchronously."""
+    cfg = dict((config or {}).get("configurable") or {})
+    run_origin = "automation" if cfg.get("turn_origin_automation_id") else None
+    run_id = cfg.get("run_id") or cfg.get("response_id")
+    turn_origin_automation_id = cfg.get("turn_origin_automation_id")
+    automation_execution_id = cfg.get("automation_execution_id")
+    effective_tier = tier if tier is not None else cfg.get("caller_tier")
+    raw_deadline = cfg.get("turn_deadline")
+    raw_limit = cfg.get("turn_time_limit")
+    exp: int | None = None
+    if (
+        isinstance(raw_deadline, (int, float))
+        and not isinstance(raw_deadline, bool)
+        and math.isfinite(raw_deadline)
+    ):
+        exp = int(math.ceil(float(raw_deadline)))
+    elif (
+        isinstance(raw_limit, (int, float))
+        and not isinstance(raw_limit, bool)
+        and math.isfinite(raw_limit)
+        and float(raw_limit) > 0
+    ):
+        exp = int(math.ceil(time.time() + float(raw_limit)))
+    return bound_caller(
+        cfg.get("user_id"),
+        cfg.get("workspace_id"),
+        cfg.get("thread_id") or fallback_thread_id,
+        run_origin=run_origin,
+        run_id=run_id,
+        turn_origin_automation_id=turn_origin_automation_id,
+        automation_execution_id=automation_execution_id,
+        tier=effective_tier,
+        exp=exp,
+    )
+
+
+@contextlib.asynccontextmanager
+async def abound_caller_from_config(
+    config: Any,
+    fallback_thread_id: str,
+) -> AsyncIterator[None]:
+    """Resolve caller tier asynchronously and bind caller identity for the awaited body."""
+    caller_tier = await resolve_caller_tier_from_config(config)
+    with bound_caller_from_config(config, fallback_thread_id, tier=caller_tier):
+        yield
 
 
 def caller_env() -> dict[str, str]:

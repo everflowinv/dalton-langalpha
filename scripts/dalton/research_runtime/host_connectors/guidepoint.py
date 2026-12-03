@@ -479,6 +479,12 @@ class GuidepointConnector:
     server_name = "dalton_guidepoint"
     required_capabilities = (CapabilityId.GUIDEPOINT,)
     require_all_capabilities = True
+    external_readable = True
+    label_zh = "专家访谈（Guidepoint）"
+    label_en = "Expert Interviews (Guidepoint)"
+    description_zh = "产业链、渠道与竞品专家访谈纪要。"
+    description_en = "Supply-chain, channel, and industry expert interview transcripts."
+    include_in_federated = True
 
     def __init__(
         self,
@@ -648,6 +654,25 @@ class GuidepointConnector:
         if sources:
             out["_sources"] = sources
         self.token_manager.record_post_refresh_search_ok()
+        return out
+
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        _ = arguments
+        op = str(tool_name or "").strip().lower()
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "cursor": None,
+            "has_more": False,
+            "total_upstream": 0,
+            "returned": 0,
+            "warnings": [],
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if op in ("read", "get_document", "read_document"):
+            out["document"] = None
         return out
 
     async def call_tool(

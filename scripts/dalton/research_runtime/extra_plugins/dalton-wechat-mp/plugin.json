@@ -29,7 +29,12 @@
         "role": "internal_library",
         "prefixes": ["wxmp"],
         "probe_operation": "list",
-        "image_source": true
+        "image_source": true,
+        "external_readable": true,
+        "label_zh": "公众号文章库",
+        "label_en": "WeChat Official Accounts",
+        "description_zh": "已配置投研公众号每日归档全文与向量检索，查产业拆解与买方随笔。",
+        "description_en": "Archived WeChat Official Account investment research articles with full-text and vector search."
       },
       "data_map": {
         "id": "wechat-mp",

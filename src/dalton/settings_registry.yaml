@@ -2085,3 +2085,12 @@ settings:
     cos: excluded:OAuth 2.1 回调 URI 白名单扩展，由运维在部署环境 .env 维护
     profiles: [everflow, core]
     capability: mcp_gateway
+  - key: deployment_settings.DALTON_RESEARCH_SOURCE_EXTERNAL_READABLE
+    stored_in: deployment_settings（name = 'DALTON_RESEARCH_SOURCE_EXTERNAL_READABLE'，pgcrypto 加密，复用 dalton_deployment_settings_audit 审计）
+    web_entry: 设置 → 团队管理 → 数据源访问（/settings?tab=dataSourceAccess）→ 各研究数据源外部成员可读开关
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+    routes:
+      - PUT /api/v1/dalton/deployment-settings/research-sources
+    route_fields:
+      - overrides

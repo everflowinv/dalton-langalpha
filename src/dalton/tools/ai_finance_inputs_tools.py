@@ -87,8 +87,24 @@ def create_ai_finance_inputs_tools() -> list[BaseTool]:
         body = _prepare_body(identity, authorized)
         if body is None:
             return _refuse("invalid_identity", "Server run identity is not a canonical UUID.")
+        from src.dalton.sandbox_caller_identity import sign_caller_token_for_user
+
+        caller_token = await sign_caller_token_for_user(
+            identity["user_id"],
+            workspace_id=identity["workspace_id"],
+            thread_id=identity["thread_id"],
+            run_origin="automation",
+            run_id=identity["run_id"],
+            turn_origin_automation_id=identity["turn_origin_automation_id"],
+            automation_execution_id=identity["automation_execution_id"],
+        )
         try:
-            status, payload = await _post_json(_PREPARE_PATH, body, _PREPARE_HTTP_TIMEOUT_S)
+            status, payload = await _post_json(
+                _PREPARE_PATH,
+                body,
+                _PREPARE_HTTP_TIMEOUT_S,
+                caller_token=caller_token,
+            )
         except asyncio.CancelledError:
             raise
         except httpx.TimeoutException:
@@ -300,6 +316,8 @@ async def _post_json(
     path: str,
     body: Mapping[str, Any],
     timeout: float,
+    *,
+    caller_token: str | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     from src.dalton.capabilities import CapabilityId, has_capability
 
@@ -315,6 +333,9 @@ async def _post_json(
         "Authorization": f"Bearer {token}",
         "X-Dalton-Bridge-Token": token,
     }
+    if caller_token:
+        headers["X-Dalton-Caller-Scope"] = "per-request"
+        headers["X-Dalton-Caller-Token"] = caller_token
     async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         async with client.stream("POST", url, json=dict(body), headers=headers) as resp:
             raw = await _read_capped(resp)

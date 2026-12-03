@@ -46,6 +46,32 @@ from .library_connectors import (
 from .market_regime import MarketRegimeConnector
 from .office import OfficeConnector
 
+# Declared connector classes for source-access discovery (single source of truth).
+CONNECTOR_CLASSES: tuple[type[Any], ...] = (
+    OfficeConnector,
+    AlphaEngineConnector,
+    GuidepointConnector,
+    SalesNotesConnector,
+    TmtbConnector,
+    FundaAiConnector,
+    CnHkConnector,
+    EstimatesConnector,
+    BbgConnector,
+    MarketRegimeConnector,
+    CommunityConnector,
+)
+
+FEDERATED_ALIASES: dict[str, tuple[str, ...]] = {
+    "sales_mail": ("sales-notes", "tmtb"),
+}
+
+
+def get_legacy_bridge_access_module() -> Any:
+    """Return the Everflow legacy-bridge external-access policy & sanitizer module."""
+    from . import legacy_bridge_access
+
+    return legacy_bridge_access
+
 # Credential/runtime keys that `research-host.env` is allowed to populate when this
 # Everflow commercial connector bundle is configured.
 EXTRA_HOST_ENV_KEYS: frozenset[str] = frozenset(
@@ -182,6 +208,7 @@ def register(
             top_level_block=True,
             fuse_local=False,
             provenance_identity="expert",
+            external_readable=True,
         )
 
     # 2. AlphaEngine (Batch 4 ownership-aware `/mcp/alphaengine` + adaptive `/mcp/federated` leg)
@@ -268,6 +295,7 @@ def register(
                     top_level_block=True,
                     fuse_local=False,
                     provenance_identity="internal_note",
+                    external_readable=True,
                 )
         else:
             # b3b_steady: keep AlphaEngine strictly in standby (never acquire lock or open SQLite),
@@ -282,6 +310,7 @@ def register(
                     top_level_block=True,
                     fuse_local=False,
                     provenance_identity="internal_note",
+                    external_readable=True,
                 )
 
         effective_usage_file = usage_file or ae_conn.usage_file
@@ -327,6 +356,7 @@ def register(
                 top_level_block=False,
                 fuse_local=True,
                 provenance_identity="internal_note",
+                external_readable=True,
             )
             registry.register_prefix_reader("mail", CapabilityId.SALES_NOTES, _sn_read, source_id="sales-notes")
             registry.register_prefix_reader("digest", CapabilityId.SALES_NOTES, _sn_read, source_id="sales-notes")
@@ -358,6 +388,7 @@ def register(
                 top_level_block=False,
                 fuse_local=True,
                 provenance_identity="internal_note",
+                external_readable=True,
             )
             registry.register_prefix_reader("tmtb", CapabilityId.TMTB, _tmtb_read, source_id="tmtb")
 
@@ -389,6 +420,7 @@ def register(
             top_level_block=False,
             fuse_local=True,
             provenance_identity="internal_note",
+            external_readable=True,
         )
         registry.register_prefix_reader("funda", CapabilityId.FUNDA_AI, _funda_read, source_id="funda-ai")
 

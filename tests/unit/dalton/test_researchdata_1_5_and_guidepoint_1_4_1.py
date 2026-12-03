@@ -758,6 +758,7 @@ async def test_company_wiki_search_requires_query_and_route_all_strips_gp_params
                 },
             },
         },
+        caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True},
     )
     assert "params" not in recorded_by_route["all"]
     assert recorded_by_route["guidepoint"]["params"] == {

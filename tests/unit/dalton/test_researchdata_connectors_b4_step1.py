@@ -254,12 +254,17 @@ async def test_item1_unified_cutover_gating_on_research_host_and_legacy_bridge(
     hz = client_steady.get("/healthz").json()
     assert hz["ok"] is True
     assert hz["cutover_state"] == "b3b_steady"
-    assert "alphaengine" in hz["probes"]
-    assert hz["probes"]["alphaengine"]["standby"] is True
-    assert hz["probes"]["alphaengine"]["owner_lock_held"] is False
-    assert "federated" in hz["connectors"]
+    assert "probes" not in hz and "connectors" not in hz
+    adm_hz = client_steady.get(
+        "/admin/health",
+        headers={"Authorization": "Bearer host-admin-secret"},
+    ).json()
+    assert "alphaengine" in adm_hz["probes"]
+    assert adm_hz["probes"]["alphaengine"]["standby"] is True
+    assert adm_hz["probes"]["alphaengine"]["owner_lock_held"] is False
+    assert "federated" in adm_hz["connectors"]
     for b4_route in ("alphaengine", "office", "estimates", "cnhk", "market-regime", "community"):
-        assert b4_route not in hz["connectors"]
+        assert b4_route not in adm_hz["connectors"]
         resp = client_steady.post(
             f"/mcp/{b4_route}",
             headers={"Authorization": "Bearer host-mcp-secret"},
@@ -1563,19 +1568,28 @@ async def test_group_e_legacy_bridge_forward_migrated_and_discord_only(
 
     # discord_only mode contract
     monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "discord_only")
-    tools = await bridge.get_filtered_tools()
+    _int_caller_do = {"user": "u-int", "tier": "internal", "_caller_verified": True}
+    tools = await bridge.get_filtered_tools(caller_identity=_int_caller_do)
     assert len(tools) == 1
     assert tools[0]["name"] == "research"
     assert tools[0]["inputSchema"]["properties"]["route"]["enum"] == ["discord-history"]
 
-    r_mig = await bridge.handle_tools_call(20, {"name": "research", "arguments": {"route": "alphaengine", "query": "NVDA"}})
+    r_mig = await bridge.handle_tools_call(
+        20,
+        {"name": "research", "arguments": {"route": "alphaengine", "query": "NVDA"}},
+        caller_identity=_int_caller_do,
+    )
     sc_mig = r_mig["result"]["structuredContent"]
     assert r_mig["result"]["isError"] is True
     assert sc_mig["status"] == "route_migrated"
     assert sc_mig["error_code"] == "bridge_mcp_discord_only"
     assert sc_mig["accepted_routes"] == ["discord-history"]
 
-    r_unk = await bridge.handle_tools_call(21, {"name": "unknown_tool", "arguments": {"route": "bogus_route"}})
+    r_unk = await bridge.handle_tools_call(
+        21,
+        {"name": "unknown_tool", "arguments": {"route": "bogus_route"}},
+        caller_identity=_int_caller_do,
+    )
     sc_unk = r_unk["result"]["structuredContent"]
     assert r_unk["result"]["isError"] is True
     assert sc_unk["status"] == "invalid_arguments"

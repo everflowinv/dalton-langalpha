@@ -535,7 +535,9 @@ def _build_isolated_harness(tmp_path: Path) -> dict[str, Any]:
                     state["draining_8951"] = True
                     state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
                     emit(200, {{"ok": True, "draining": True, "in_flight": int(state.get("in_flight_8951", 0))}})
-                if url.endswith("/healthz"):
+                if url.endswith("/admin/health"):
+                    if cfg_headers.get("authorization") != f"Bearer {{expected_rh_admin}}":
+                        emit(401, {{"ok": False, "error": "Unauthorized"}})
                     if os.environ.get("FAKE_TIMEOUT_8951_HEALTHZ") == "1":
                         timed_out()
                     draining_8951 = bool(state.get("draining_8951", False))
@@ -562,6 +564,25 @@ def _build_isolated_harness(tmp_path: Path) -> dict[str, Any]:
                                     "token_file_exists": tokens_file.is_file(),
                                 }}
                             }},
+                        }},
+                    )
+                if url.endswith("/healthz"):
+                    if os.environ.get("FAKE_TIMEOUT_8951_HEALTHZ") == "1":
+                        timed_out()
+                    draining_8951 = bool(state.get("draining_8951", False))
+                    in_flight_8951 = int(state.get("in_flight_8951", 0))
+                    if in_flight_8951 > 0:
+                        state["in_flight_8951"] = in_flight_8951 - 1
+                        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+                    emit(
+                        200,
+                        {{
+                            "ok": not draining_8951,
+                            "status": "draining" if draining_8951 else "ok",
+                            "service": "dalton-research-host",
+                            "version": "1.0.0",
+                            "draining": draining_8951,
+                            "in_flight": in_flight_8951,
                         }},
                     )
                 if url.endswith("/mcp/guidepoint"):
@@ -1538,7 +1559,7 @@ def test_probe_services_http_double_uses_create_autospec_and_core_package_zero_h
     repo.mkdir(parents=True)
     (repo / ".env").write_text("APP_ENV=dalton\n", encoding="utf-8")
     (home / ".config" / "dalton" / "research-host.env").write_text(
-        "DALTON_RESEARCH_HOST_TOKEN=rh-tok\n", encoding="utf-8"
+        "DALTON_RESEARCH_HOST_TOKEN=rh-tok\nDALTON_RESEARCH_ADMIN_TOKEN=rh-adm-tok\n", encoding="utf-8"
     )
     (home / ".config" / "dalton" / "researchdata-bridge.env").write_text(
         "DALTON_BRIDGE_TOKEN=br-tok\n", encoding="utf-8"
@@ -1670,7 +1691,9 @@ def test_research_host_healthz_requires_probes_guidepoint_owner_lock_held_and_wa
     (home / ".config" / "dalton").mkdir(parents=True)
     repo.mkdir(parents=True)
     (repo / ".env").write_text("APP_ENV=dalton\n", encoding="utf-8")
-    (home / ".config" / "dalton" / "research-host.env").write_text("DALTON_RESEARCH_HOST_TOKEN=rh\n", encoding="utf-8")
+    (home / ".config" / "dalton" / "research-host.env").write_text(
+        "DALTON_RESEARCH_HOST_TOKEN=rh\nDALTON_RESEARCH_ADMIN_TOKEN=rh-adm\n", encoding="utf-8"
+    )
     (home / ".config" / "dalton" / "researchdata-bridge.env").write_text("DALTON_BRIDGE_TOKEN=br\n", encoding="utf-8")
 
     orig_http = preflight._http_request
@@ -1714,6 +1737,7 @@ def test_research_host_healthz_requires_probes_guidepoint_owner_lock_held_and_wa
             "wait-owner",
             "--target", "research-host",
             "--url", "http://127.0.0.1:8951",
+            "--home", str(home),
             "--timeout", "5",
             "--poll-interval", "0.05",
         ]
@@ -1756,8 +1780,12 @@ def test_drain_refresher_waits_in_flight_tmp_and_performs_controlled_refresh_bef
         timeout_s: float = 5.0,
     ) -> tuple[int | None, Any, str | None]:
         call_seq.append((method, url))
-        if method == "GET" and url.endswith("/healthz"):
-            n_health = sum(1 for m, u in call_seq if m == "GET" and u.endswith("/healthz"))
+        if method == "GET" and (url.endswith("/admin/health") or url.endswith("/healthz")):
+            if url.endswith("/admin/health"):
+                assert isinstance(headers, dict) and str(headers.get("Authorization") or "").startswith("Bearer ")
+            n_health = sum(
+                1 for m, u in call_seq if m == "GET" and (u.endswith("/admin/health") or u.endswith("/healthz"))
+            )
             if n_health == 1:
                 return 200, _prod_rh_healthz(owner_lock_held=True, standby=False, in_flight=1, draining=drain_state["draining"]), None
             if n_health == 2:
@@ -1809,9 +1837,9 @@ def test_drain_refresher_waits_in_flight_tmp_and_performs_controlled_refresh_bef
         ]
     )
     assert rc == 0
-    # Verify exact sequence: healthz -> controlled refresh (/mcp/guidepoint) -> /admin/drain -> healthz poll
+    # Verify exact sequence: /admin/health -> controlled refresh (/mcp/guidepoint) -> /admin/drain -> healthz poll
     urls = [u for _, u in call_seq]
-    assert urls[0].endswith("/healthz")
+    assert urls[0].endswith("/admin/health")
     assert urls[1].endswith("/mcp/guidepoint")
     assert urls[2].endswith("/admin/drain")
     assert urls[-1].endswith("/healthz")

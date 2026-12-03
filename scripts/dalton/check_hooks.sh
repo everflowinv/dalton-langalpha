@@ -611,6 +611,10 @@ ALLOWED_HOOKS=(
   # Deployment credentials Batch 1: setup_settings thin hooks, vault invalidation sync,
   # and deployment secret redaction.
   "deployment-credentials"
+  # Research data source external-readability access control: hide external-unreadable
+  # research MCP servers/plugins/data_map rows for external accounts and expose the
+  # admin Data Source Access Settings page.
+  "research-source-access"
   # Production fix: defer and retry automation capacity failures (WriterGuardUnavailable,
   # quota burst 429, credit-gate 503) in Postgres via wait_reason='capacity_limit' up to 15m,
   # and reset conversation_threads.current_status on pre-START automation failure/exit.

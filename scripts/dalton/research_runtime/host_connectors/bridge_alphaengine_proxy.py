@@ -236,6 +236,7 @@ def register_alphaengine_bridge_proxy(
             top_level_block=True,
             fuse_local=False,
             provenance_identity="internal_note",
+            external_readable=True,
         )
     registry.register_health_field(
         "alphaengine_usage",
