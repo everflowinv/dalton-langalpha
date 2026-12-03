@@ -250,7 +250,7 @@ def test_settings_defaults_empty_when_dalton_yaml_missing_and_single_assist_sour
     assert real_settings.models.assist_model != ""
     assert len(settings_mod.get_assist_fallback_models()) >= 1
     assert "ocb-deepseek-deepseek-flash" not in settings_mod.get_assist_fallback_models()
-    assert real_settings.publish.audit_model == "gemini-4-neon-medium-oauth"
+    assert real_settings.publish.audit_model == "gemini-4-hydrogen-medium-oauth"
     assert real_settings.publish.audit_fallback_models == [
         "gpt-6.2-sol-oauth",
         "claude-opus-5-5-oauth",

@@ -119,11 +119,11 @@ publish:
     - "gemini-4-neon-high-oauth"
     - "grok-4.7-oauth"
     - "claude-opus-5-5-oauth"
-  # Number audit (check_draft / publish). User decision 2026-11-21: neon-medium
-  # (was argon-medium, chosen 2026-10 on a 48k-character coverage draft benchmark).
-  audit_model: "gemini-4-neon-medium-oauth"
+  # Number audit (check_draft / publish). User decision 2026-12-03: hydrogen-medium
+  # (was neon-medium; same accuracy on the lane 145 blind drafts, about a third faster).
+  audit_model: "gemini-4-hydrogen-medium-oauth"
   # Language review (check_language). Empty = fall back to audit_model above, so
-  # the effective default stays neon-medium without repeating the key here.
+  # the effective default stays hydrogen-medium without repeating the key here.
   language_model: ""
   audit_fallback_models:
     - "gpt-6.2-sol-oauth"

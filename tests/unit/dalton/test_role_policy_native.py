@@ -205,7 +205,7 @@ def test_glm_coding_role_policy_main_roles() -> None:
             available_models={
                 "claude-opus-5-5-oauth",
                 "gemini-4-hydrogen-low-oauth",
-                "gemini-4-neon-medium-oauth",  # publish.audit_model
+                "gemini-4-hydrogen-medium-oauth",  # publish.audit_model
                 "gpt-6.2-sol-oauth",
                 "deepseek-flash",
                 model_key,
