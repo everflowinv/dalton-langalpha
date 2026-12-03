@@ -18,17 +18,17 @@ All tools:
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import time
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal
 from urllib.parse import quote
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 from fastapi import HTTPException
@@ -36,6 +36,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from psycopg.rows import dict_row
 
+from ptc_agent.core.paths import USER_DATA_DIRS
 from src.dalton.access_tiers import get_user_tier, is_internal_tier
 from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.coverage import service as coverage_service
@@ -46,8 +47,10 @@ from src.dalton.mcp_gateway.guards import (
     DEFAULT_SLICE_CHARS,
     McpToolError,
     extract_markdown_toc_and_section,
+    hash_text_for_audit,
     run_tool,
     slice_text,
+    task_dispatch_admission,
 )
 from src.dalton.mcp_gateway.oauth import _db_get_grant, get_mcp_public_base_url
 from src.dalton.mcp_gateway.server import current_mcp_grant_id, current_mcp_principal
@@ -82,6 +85,36 @@ _IDEM_POLL_INTERVAL_SECONDS: float = 0.1
 _AUTOMATION_PREVIEW_MAX_CHARS: int = 6_000
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WHITESPACE_RE = re.compile(r"\s+")
+_MCP_REQUEST_KEY_NS: UUID = uuid5(NAMESPACE_URL, "dalton:mcp:request_key")
+_EXTERNAL_ALLOWED_VISIBILITIES: frozenset[str] = frozenset({"own", "public"})
+
+# Explicit per-tool audit allowlist: sensitive text (prompt, search query, file path,
+# section) is never logged in plaintext — only length + SHA-256 summary dicts.
+_TOOL_AUDIT_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
+    "list_workspaces": frozenset({"limit", "offset"}),
+    "list_workspace_files": frozenset({"workspace_id", "path_summary"}),
+    "read_workspace_file": frozenset(
+        {"workspace_id", "path_summary", "offset_chars", "max_chars"}
+    ),
+    "submit_research_task": frozenset(
+        {"workspace_id", "ticker", "has_idempotency_key", "prompt_summary"}
+    ),
+    "get_task_status": frozenset({"task_id"}),
+    "get_task_result": frozenset({"task_id", "offset_chars", "max_chars"}),
+    "list_reports_and_cards": frozenset(
+        {"kind", "ticker", "query_summary", "limit", "offset"}
+    ),
+    "read_report_or_card": frozenset(
+        {"item_id", "section_summary", "offset_chars", "max_chars"}
+    ),
+    "list_automations": frozenset({"status", "limit"}),
+    "run_automation": frozenset({"automation_id", "has_idempotency_key"}),
+    "get_automation_runs": frozenset(
+        {"automation_id", "limit", "include_latest_output"}
+    ),
+    "get_watchlist": frozenset({"watchlist_id"}),
+    "get_portfolio": frozenset(),
+}
 
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
@@ -204,6 +237,32 @@ async def _resolve_client_prefix(grant_id: str | None) -> str:
     return cleaned or "MCP"
 
 
+def _audit_args(tool_name: str, fields: dict[str, Any]) -> dict[str, Any]:
+    """Filter ``fields`` strictly to the declared audit allowlist for ``tool_name``."""
+    allowed = _TOOL_AUDIT_ALLOWED_FIELDS[tool_name]
+    return {k: v for k, v in fields.items() if k in allowed}
+
+
+def _is_agents_system_path(path: str | None) -> bool:
+    """Return True when ``path`` targets or resolves inside ``.agents/`` (including virtual files)."""
+    if not path:
+        return False
+    cleaned = str(path).replace("\\", "/").strip()
+    if not cleaned:
+        return False
+    if any(seg.lower() == ".agents" for seg in cleaned.split("/") if seg):
+        return True
+    normalized = posixpath.normpath(cleaned)
+    if any(seg.lower() == ".agents" for seg in normalized.split("/") if seg):
+        return True
+    stripped = normalized.lstrip("/").lower()
+    for vdir in USER_DATA_DIRS:
+        vd = vdir.strip("/").lower()
+        if stripped == vd or stripped.startswith(vd + "/"):
+            return True
+    return False
+
+
 def _compute_request_key(
     *,
     user_id: str,
@@ -211,15 +270,19 @@ def _compute_request_key(
     idempotency_key: str | None,
     implicit_parts: tuple[str, ...],
 ) -> str:
-    """Compute a <=64-char DB-safe ``request_key`` (``mcp_<32-hex>``)."""
+    """Compute a deterministic UUIDv5 key for idempotency and ``ChatRequest.request_key``.
+
+    Explicit ``idempotency_key`` derives a stable UUIDv5 accepted by Postgres
+    ``uq_responses_request_key``; implicit keys omit wall-clock buckets so the
+    10-minute dedup window starts from first acceptance rather than fixed
+    10-minute clock boundaries.
+    """
     if idempotency_key and idempotency_key.strip():
         raw = f"{user_id}:{tool_name}:explicit:{idempotency_key.strip()}"
     else:
-        bucket_10m = int(time.time() // _IDEM_TTL_SECONDS)
         joined = ":".join(implicit_parts)
-        raw = f"{user_id}:{tool_name}:implicit:{bucket_10m}:{joined}"
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
-    return f"mcp_{digest}"
+        raw = f"{user_id}:{tool_name}:implicit:{joined}"
+    return str(uuid5(_MCP_REQUEST_KEY_NS, raw))
 
 
 def _get_idem_redis() -> Any | None:
@@ -239,6 +302,7 @@ async def _idem_acquire(request_key: str) -> tuple[str, dict[str, Any] | None, s
     Returns:
         ``("acquired", None, token)`` — caller owns the in-flight lock.
         ``("hit", cached_dict, None)`` — a completed prior call matched.
+        ``("pending", None, None)`` — a prior call is still in-flight (must not re-execute).
         ``("unavailable", None, None)`` — Redis unavailable; fall through to DB dedup.
     """
     redis_client = _get_idem_redis()
@@ -262,7 +326,10 @@ async def _idem_acquire(request_key: str) -> tuple[str, dict[str, Any] | None, s
                 )
                 if reacquired:
                     return "acquired", None, lock_token
-                return "unavailable", None, None
+                if time.monotonic() >= deadline:
+                    return "pending", None, None
+                await asyncio.sleep(_IDEM_POLL_INTERVAL_SECONDS)
+                continue
             if isinstance(raw, (bytes, bytearray)):
                 raw = raw.decode("utf-8", errors="replace")
             if isinstance(raw, str) and not raw.startswith("pending:"):
@@ -270,21 +337,26 @@ async def _idem_acquire(request_key: str) -> tuple[str, dict[str, Any] | None, s
                 if isinstance(parsed, dict):
                     return "hit", parsed, None
             if time.monotonic() >= deadline:
-                return "unavailable", None, None
+                return "pending", None, None
             await asyncio.sleep(_IDEM_POLL_INTERVAL_SECONDS)
     except Exception as exc:
         logger.debug("MCP idempotency Redis check failed for key=%s: %s", request_key, exc)
         return "unavailable", None, None
 
 
-async def _idem_complete(request_key: str, payload: dict[str, Any]) -> None:
+async def _idem_complete(
+    request_key: str,
+    payload: dict[str, Any],
+    *,
+    ttl_seconds: int = _IDEM_TTL_SECONDS,
+) -> None:
     redis_client = _get_idem_redis()
     if redis_client is None:
         return
     try:
         await redis_client.setex(
             f"dalton:mcp:idem:{request_key}",
-            _IDEM_TTL_SECONDS,
+            max(1, int(ttl_seconds)),
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         )
     except Exception as exc:
@@ -570,7 +642,9 @@ def register_agent_tools(server: MCPServer) -> None:
             "list_workspaces",
             scope="agent:read",
             kind="read",
-            args_summary={"limit": safe_limit, "offset": safe_offset},
+            args_summary=_audit_args(
+                "list_workspaces", {"limit": safe_limit, "offset": safe_offset}
+            ),
             fn=_impl,
         )
 
@@ -587,6 +661,7 @@ def register_agent_tools(server: MCPServer) -> None:
     ) -> dict[str, Any]:
         ws_id = str(workspace_id or "").strip()
         rel_path = str(path or "").strip()
+        _ = include_system  # MCP file tools never expose system directories (.agents/).
 
         async def _impl() -> dict[str, Any]:
             principal = current_mcp_principal()
@@ -596,23 +671,30 @@ def register_agent_tools(server: MCPServer) -> None:
             await require_workspace_access(
                 ws_id, principal.user_id, channel="web", need="read"
             )
+            if _is_agents_system_path(rel_path):
+                raise McpToolError("not_found", "路径不存在或无权访问。")
             listing = await workspace_files_crud.list_workspace_files(
                 workspace_id=ws_id,
                 x_user_id=principal.user_id,
                 path=rel_path or ".",
-                include_system=bool(include_system),
+                include_system=False,
                 pattern="**/*",
                 wait_for_sandbox=False,
                 auto_start=False,
                 backup_ok=True,
             )
+            if _is_agents_system_path(str(listing.get("path") or "")):
+                raise McpToolError("not_found", "路径不存在或无权访问。")
             raw_files = listing.get("files") or []
             entries: list[dict[str, Any]] = []
             for item in raw_files:
                 if isinstance(item, dict):
+                    entry_path = str(item.get("path") or item.get("name") or "")
+                    if _is_agents_system_path(entry_path):
+                        continue
                     entries.append(
                         {
-                            "path": str(item.get("path") or item.get("name") or ""),
+                            "path": entry_path,
                             "type": str(
                                 item.get("type")
                                 or ("dir" if item.get("is_dir") else "file")
@@ -626,9 +708,12 @@ def register_agent_tools(server: MCPServer) -> None:
                         }
                     )
                 else:
+                    entry_path = str(item)
+                    if _is_agents_system_path(entry_path):
+                        continue
                     entries.append(
                         {
-                            "path": str(item),
+                            "path": entry_path,
                             "type": "file",
                             "size_bytes": None,
                             "updated_at": None,
@@ -644,11 +729,13 @@ def register_agent_tools(server: MCPServer) -> None:
             "list_workspace_files",
             scope="agent:read",
             kind="read",
-            args_summary={
-                "workspace_id": ws_id,
-                "path": rel_path,
-                "include_system": bool(include_system),
-            },
+            args_summary=_audit_args(
+                "list_workspace_files",
+                {
+                    "workspace_id": ws_id,
+                    "path_summary": hash_text_for_audit(rel_path) if rel_path else None,
+                },
+            ),
             fn=_impl,
         )
 
@@ -677,6 +764,8 @@ def register_agent_tools(server: MCPServer) -> None:
             await require_workspace_access(
                 ws_id, principal.user_id, channel="web", need="read"
             )
+            if _is_agents_system_path(file_path):
+                raise McpToolError("not_found", "文件不存在或无权访问。")
             try:
                 res = await workspace_files_crud.read_workspace_file(
                     workspace_id=ws_id,
@@ -694,9 +783,17 @@ def register_agent_tools(server: MCPServer) -> None:
                         f"该文件为二进制格式，无法直接按文本读取，请在网页端查看或下载：{_workspace_file_url(ws_id, file_path)}",
                         retryable=False,
                     ) from exc
+                if exc.status_code == 413:
+                    raise McpToolError(
+                        "file_too_large",
+                        f"该文件过大，无法直接按文本读取，请在网页端查看或下载：{_workspace_file_url(ws_id, file_path)}",
+                        retryable=False,
+                    ) from exc
                 raise
 
             resolved_path = str(res.get("path") or file_path)
+            if _is_agents_system_path(resolved_path):
+                raise McpToolError("not_found", "文件不存在或无权访问。")
             raw_content = str(res.get("content") or "")
             sliced = slice_text(
                 raw_content, offset_chars=offset_chars, max_chars=max_chars
@@ -716,12 +813,15 @@ def register_agent_tools(server: MCPServer) -> None:
             "read_workspace_file",
             scope="agent:read",
             kind="read",
-            args_summary={
-                "workspace_id": ws_id,
-                "path": file_path,
-                "offset_chars": offset_chars,
-                "max_chars": max_chars,
-            },
+            args_summary=_audit_args(
+                "read_workspace_file",
+                {
+                    "workspace_id": ws_id,
+                    "path_summary": hash_text_for_audit(file_path),
+                    "offset_chars": offset_chars,
+                    "max_chars": max_chars,
+                },
+            ),
             fn=_impl,
         )
 
@@ -763,7 +863,7 @@ def register_agent_tools(server: MCPServer) -> None:
                 target_ws_id = str(home_ws["workspace_id"])
                 role = "chief_of_staff"
 
-            request_key = _compute_request_key(
+            idem_key = _compute_request_key(
                 user_id=principal.user_id,
                 tool_name="submit_research_task",
                 idempotency_key=idem_arg,
@@ -773,33 +873,66 @@ def register_agent_tools(server: MCPServer) -> None:
                     _normalize_prompt(cleaned_prompt),
                 ),
             )
+            accepted_mono = time.monotonic()
 
-            # Layer 1: Redis 10-minute idempotency window + in-flight dedup lock.
-            idem_state, cached, lock_token = await _idem_acquire(request_key)
+            def _remaining_ttl() -> int:
+                return max(1, int(_IDEM_TTL_SECONDS - (time.monotonic() - accepted_mono)))
+
+            # Layer 1: Redis 10-minute idempotency window (from first acceptance) + in-flight lock.
+            idem_state, cached, lock_token = await _idem_acquire(idem_key)
             if idem_state == "hit" and cached is not None:
                 return {**cached, "deduplicated": True}
+            if idem_state == "pending":
+                raise McpToolError(
+                    "conflict",
+                    "相同研究任务正在处理中，请稍后使用同一 idempotency_key 重试。",
+                    retryable=True,
+                    retry_after_s=5,
+                )
+
+            if idem_arg:
+                dispatch_request_key = idem_key
+            else:
+                run_nonce = lock_token or uuid4().hex
+                dispatch_request_key = str(
+                    uuid5(
+                        _MCP_REQUEST_KEY_NS,
+                        f"{principal.user_id}:submit_research_task:implicit_run:{idem_key}:{run_nonce}",
+                    )
+                )
 
             try:
-                # Layer 2: Database-level dedup via conversation_responses.request_key.
-                existing_run = await tl_db.find_run_by_request_key(request_key)
-                if (
-                    existing_run is not None
-                    and str(existing_run.get("user_id") or "") == principal.user_id
-                ):
-                    existing_tid = str(existing_run["conversation_thread_id"])
-                    existing_rid = str(existing_run["conversation_response_id"])
-                    payload = {
-                        "task_id": existing_tid,
-                        "run_id": existing_rid,
-                        "workspace_id": target_ws_id,
-                        "role": role,
-                        "status": "running",
-                        "deduplicated": True,
-                        "poll_after_s": 30,
-                        "dalton_url": _thread_url(existing_tid),
-                    }
-                    await _idem_complete(request_key, payload)
-                    return payload
+                # Layer 2: Database-level dedup via conversation_responses.request_key
+                # BEFORE consuming daily quota or entering the dispatch concurrency lock.
+                if idem_arg:
+                    existing_run = await tl_db.find_run_by_request_key(
+                        dispatch_request_key
+                    )
+                    if (
+                        existing_run is not None
+                        and str(existing_run.get("user_id") or "") == principal.user_id
+                    ):
+                        existing_tid = str(existing_run["conversation_thread_id"])
+                        existing_rid = str(existing_run["conversation_response_id"])
+                        payload = {
+                            "task_id": existing_tid,
+                            "run_id": existing_rid,
+                            "workspace_id": target_ws_id,
+                            "role": role,
+                            "status": "running",
+                            "deduplicated": True,
+                            "poll_after_s": 30,
+                            "dalton_url": _thread_url(existing_tid),
+                        }
+                        await _idem_complete(
+                            idem_key, payload, ttl_seconds=_remaining_ttl()
+                        )
+                        return payload
+
+                try:
+                    user_tier = await get_user_tier(principal.user_id)
+                except Exception:
+                    user_tier = "external"
 
                 grant_id = current_mcp_grant_id()
                 client_prefix = await _resolve_client_prefix(grant_id)
@@ -809,32 +942,37 @@ def register_agent_tools(server: MCPServer) -> None:
                 )
 
                 thread_id = str(uuid4())
-                await conv_db.create_thread(
-                    conversation_thread_id=thread_id,
-                    workspace_id=target_ws_id,
-                    current_status="pending",
-                    title=title,
-                    platform="mcp",
-                    metadata=origin_meta,
-                    user_id=principal.user_id,
-                    created_by=principal.user_id,
-                )
-
                 dispatch_prompt = (
                     f"[{ticker_arg}] {cleaned_prompt}"
                     if ticker_arg and ticker_arg not in cleaned_prompt.upper()
                     else cleaned_prompt
                 )
-                status_code, resp_data = await _dispatch_thread_message_asgi(
-                    thread_id=thread_id,
-                    workspace_id=target_ws_id,
+
+                # Serialize per-account concurrency check + daily quota + dispatch.
+                async with task_dispatch_admission(
                     user_id=principal.user_id,
-                    prompt=dispatch_prompt,
-                    request_key=request_key,
-                )
+                    user_tier=user_tier,
+                ):
+                    await conv_db.create_thread(
+                        conversation_thread_id=thread_id,
+                        workspace_id=target_ws_id,
+                        current_status="pending",
+                        title=title,
+                        platform="mcp",
+                        metadata=origin_meta,
+                        user_id=principal.user_id,
+                        created_by=principal.user_id,
+                    )
+                    status_code, resp_data = await _dispatch_thread_message_asgi(
+                        thread_id=thread_id,
+                        workspace_id=target_ws_id,
+                        user_id=principal.user_id,
+                        prompt=dispatch_prompt,
+                        request_key=dispatch_request_key,
+                    )
 
                 if status_code == 409:
-                    dup_run = await tl_db.find_run_by_request_key(request_key)
+                    dup_run = await tl_db.find_run_by_request_key(dispatch_request_key)
                     if (
                         dup_run is not None
                         and str(dup_run.get("user_id") or "") == principal.user_id
@@ -851,7 +989,9 @@ def register_agent_tools(server: MCPServer) -> None:
                             "poll_after_s": 30,
                             "dalton_url": _thread_url(dup_tid),
                         }
-                        await _idem_complete(request_key, payload)
+                        await _idem_complete(
+                            idem_key, payload, ttl_seconds=_remaining_ttl()
+                        )
                         return payload
                     raise McpToolError(
                         "conflict",
@@ -868,39 +1008,60 @@ def register_agent_tools(server: MCPServer) -> None:
                         retry_after_s=10 if status_code >= 500 else None,
                     )
 
-                resolved_tid = str(resp_data.get("thread_id") or thread_id)
-                resolved_rid = (
-                    str(resp_data["run_id"])
-                    if resp_data.get("run_id") is not None
-                    else None
-                )
+                # Read authoritative run record by request_key so task_id and run_id
+                # always reflect the actual DB run (even if dedup adopted an earlier run).
+                actual_run = await tl_db.find_run_by_request_key(dispatch_request_key)
+                if (
+                    actual_run is not None
+                    and str(actual_run.get("user_id") or "") == principal.user_id
+                ):
+                    resolved_tid = str(actual_run["conversation_thread_id"])
+                    resolved_rid: str | None = str(
+                        actual_run["conversation_response_id"]
+                    )
+                    was_dedup = resolved_tid != thread_id
+                else:
+                    resolved_tid = str(resp_data.get("thread_id") or thread_id)
+                    resolved_rid = (
+                        str(resp_data["run_id"])
+                        if resp_data.get("run_id") is not None
+                        else None
+                    )
+                    was_dedup = False
+
                 result_payload = {
                     "task_id": resolved_tid,
                     "run_id": resolved_rid,
                     "workspace_id": target_ws_id,
                     "role": role,
                     "status": "running",
-                    "deduplicated": False,
+                    "deduplicated": was_dedup,
                     "poll_after_s": 30,
                     "dalton_url": _thread_url(resolved_tid),
                 }
-                await _idem_complete(request_key, result_payload)
+                await _idem_complete(
+                    idem_key, result_payload, ttl_seconds=_remaining_ttl()
+                )
                 return result_payload
             except BaseException:
-                await _idem_release(request_key, lock_token)
+                await _idem_release(idem_key, lock_token)
                 raise
 
         return await run_tool(
             "submit_research_task",
             scope="agent:run",
             kind="task",
-            args_summary={
-                "workspace_id": ws_arg,
-                "ticker": ticker_arg,
-                "has_idempotency_key": bool(idem_arg),
-                "prompt": cleaned_prompt,
-            },
+            args_summary=_audit_args(
+                "submit_research_task",
+                {
+                    "workspace_id": ws_arg,
+                    "ticker": ticker_arg,
+                    "has_idempotency_key": bool(idem_arg),
+                    "prompt_summary": hash_text_for_audit(cleaned_prompt),
+                },
+            ),
             fn=_impl,
+            defer_task_admission=True,
         )
 
     # 5. get_task_status
@@ -987,7 +1148,7 @@ def register_agent_tools(server: MCPServer) -> None:
             "get_task_status",
             scope="agent:read",
             kind="read",
-            args_summary={"task_id": tid},
+            args_summary=_audit_args("get_task_status", {"task_id": tid}),
             fn=_impl,
         )
 
@@ -1073,11 +1234,14 @@ def register_agent_tools(server: MCPServer) -> None:
             "get_task_result",
             scope="agent:read",
             kind="read",
-            args_summary={
-                "task_id": tid,
-                "offset_chars": offset_chars,
-                "max_chars": max_chars,
-            },
+            args_summary=_audit_args(
+                "get_task_result",
+                {
+                    "task_id": tid,
+                    "offset_chars": offset_chars,
+                    "max_chars": max_chars,
+                },
+            ),
             fn=_impl,
         )
 
@@ -1168,9 +1332,8 @@ def register_agent_tools(server: MCPServer) -> None:
             if kind in ("all", "monitor"):
                 monitors = await monitor_service.list_monitors_for_user(uid)
                 for m in monitors:
-                    vis = str(m.get("visibility") or "").lower()
-                    owner = str(m.get("owner_user_id") or "")
-                    if not is_elevated and vis in ("company", "members") and owner != uid:
+                    vis = str(m.get("visibility") or "").strip().lower()
+                    if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
                         continue
                     mid = str(m.get("monitor_id") or m.get("slug") or "")
                     slug = str(m.get("slug") or "")
@@ -1193,9 +1356,8 @@ def register_agent_tools(server: MCPServer) -> None:
 
                 docs = await shared_documents.list_shared_documents_for_user(uid)
                 for d in docs:
-                    vis = str(d.get("visibility") or "").lower()
-                    owner = str(d.get("owner_user_id") or "")
-                    if not is_elevated and vis in ("company", "members") and owner != uid:
+                    vis = str(d.get("visibility") or "").strip().lower()
+                    if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
                         continue
                     art_id = str(d.get("artifact_id") or d.get("doc_id") or "")
                     art_code = str(d.get("artifact_code") or "")
@@ -1243,13 +1405,18 @@ def register_agent_tools(server: MCPServer) -> None:
             "list_reports_and_cards",
             scope="agent:read",
             kind="read",
-            args_summary={
-                "kind": kind,
-                "ticker": ticker_filter,
-                "query": query_filter,
-                "limit": safe_limit,
-                "offset": safe_offset,
-            },
+            args_summary=_audit_args(
+                "list_reports_and_cards",
+                {
+                    "kind": kind,
+                    "ticker": ticker_filter,
+                    "query_summary": hash_text_for_audit(query_filter)
+                    if query_filter
+                    else None,
+                    "limit": safe_limit,
+                    "offset": safe_offset,
+                },
+            ),
             fn=_impl,
         )
 
@@ -1266,6 +1433,7 @@ def register_agent_tools(server: MCPServer) -> None:
         max_chars: int = DEFAULT_SLICE_CHARS,
     ) -> dict[str, Any]:
         raw_item_id = str(item_id or "").strip()
+        section_arg = str(section).strip() if section else None
 
         async def _impl() -> dict[str, Any]:
             principal = current_mcp_principal()
@@ -1339,6 +1507,8 @@ def register_agent_tools(server: MCPServer) -> None:
                 )
 
             elif prefix in ("mon", "doc"):
+                tier = await get_user_tier(uid)
+                is_elevated = is_internal_tier(tier)
                 monitor = None
                 doc = None
                 if prefix == "mon":
@@ -1346,6 +1516,9 @@ def register_agent_tools(server: MCPServer) -> None:
                     if monitor is None:
                         monitor = await monitor_db.get_monitor_by_slug(target_id)
                 if monitor is not None:
+                    vis = str(getattr(monitor, "visibility", "") or "").strip().lower()
+                    if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
+                        raise McpToolError("not_found", "监控面板不存在或无权访问。")
                     if not await can_view_monitor(monitor, uid):
                         raise McpToolError("not_found", "监控面板不存在或无权访问。")
                     title = str(monitor.title or monitor.slug)
@@ -1361,6 +1534,9 @@ def register_agent_tools(server: MCPServer) -> None:
                         target_id
                     )
                     if doc is None:
+                        raise McpToolError("not_found", "文档不存在或无权访问。")
+                    vis = str(getattr(doc, "visibility", "") or "").strip().lower()
+                    if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
                         raise McpToolError("not_found", "文档不存在或无权访问。")
                     if not await shared_documents.can_view_shared_document(doc, uid):
                         raise McpToolError("not_found", "文档不存在或无权访问。")
@@ -1382,11 +1558,12 @@ def register_agent_tools(server: MCPServer) -> None:
                     "item_id 前缀不受支持，请使用 pub:、verdict:、mon: 或 doc:。",
                 )
 
-            toc, selected_text = extract_markdown_toc_and_section(full_text, section)
-            if section and not selected_text:
+            toc, selected_text = extract_markdown_toc_and_section(full_text, section_arg)
+            if section_arg and not selected_text:
+                section_preview = _short_title_snippet(section_arg, max_len=80)
                 raise McpToolError(
                     "not_found",
-                    f"未找到指定章节「{section}」，请参考目录 toc 或留空 section 按 offset_chars 阅读。",
+                    f"未找到指定章节「{section_preview}」，请参考目录 toc 或留空 section 按 offset_chars 阅读。",
                 )
             sliced = slice_text(
                 selected_text, offset_chars=offset_chars, max_chars=max_chars
@@ -1409,12 +1586,17 @@ def register_agent_tools(server: MCPServer) -> None:
             "read_report_or_card",
             scope="agent:read",
             kind="read",
-            args_summary={
-                "item_id": raw_item_id,
-                "section": section,
-                "offset_chars": offset_chars,
-                "max_chars": max_chars,
-            },
+            args_summary=_audit_args(
+                "read_report_or_card",
+                {
+                    "item_id": raw_item_id,
+                    "section_summary": hash_text_for_audit(section_arg)
+                    if section_arg
+                    else None,
+                    "offset_chars": offset_chars,
+                    "max_chars": max_chars,
+                },
+            ),
             fn=_impl,
         )
 
@@ -1468,7 +1650,9 @@ def register_agent_tools(server: MCPServer) -> None:
             "list_automations",
             scope="agent:read",
             kind="read",
-            args_summary={"status": status_arg, "limit": safe_limit},
+            args_summary=_audit_args(
+                "list_automations", {"status": status_arg, "limit": safe_limit}
+            ),
             fn=_impl,
         )
 
@@ -1501,24 +1685,59 @@ def register_agent_tools(server: MCPServer) -> None:
             ):
                 raise McpToolError("not_found", "自动化任务不存在或无权访问。")
 
-            request_key = _compute_request_key(
+            idem_key = _compute_request_key(
                 user_id=uid,
                 tool_name="run_automation",
                 idempotency_key=idem_arg,
                 implicit_parts=(aid,),
             )
-            idem_state, cached, lock_token = await _idem_acquire(request_key)
+            accepted_mono = time.monotonic()
+
+            def _remaining_ttl() -> int:
+                return max(1, int(_IDEM_TTL_SECONDS - (time.monotonic() - accepted_mono)))
+
+            idem_state, cached, lock_token = await _idem_acquire(idem_key)
             if idem_state == "hit" and cached is not None:
                 return {**cached, "deduplicated": True}
+            if idem_state == "pending":
+                raise McpToolError(
+                    "conflict",
+                    "相同自动化任务正在处理中，请稍后使用同一 idempotency_key 重试。",
+                    retryable=True,
+                    retry_after_s=5,
+                )
 
             try:
-                await enforce_maintenance_admission_for_automation(aid, user_id=uid)
-                res = await automation_lifecycle.trigger_automation(aid, uid)
+                try:
+                    user_tier = await get_user_tier(uid)
+                except Exception:
+                    user_tier = "external"
+
+                async with task_dispatch_admission(
+                    user_id=uid,
+                    user_tier=user_tier,
+                ):
+                    await enforce_maintenance_admission_for_automation(aid, user_id=uid)
+                    res = await automation_lifecycle.trigger_automation(aid, uid)
+
                 execution_id = str(res.get("execution_id") or "")
-                thread_id = (
-                    str(res.get("thread_id") or auto.get("conversation_thread_id") or "")
-                    or None
+                exec_row = (
+                    await exec_db.get_execution_for_settlement(execution_id)
+                    if execution_id and _is_valid_uuid(execution_id)
+                    else None
                 )
+                exec_thread_id: str | None = None
+                if (
+                    isinstance(exec_row, dict)
+                    and (
+                        not exec_row.get("automation_id")
+                        or str(exec_row.get("automation_id")) == aid
+                    )
+                    and exec_row.get("conversation_thread_id")
+                ):
+                    exec_thread_id = str(exec_row["conversation_thread_id"])
+                thread_id = exec_thread_id or (str(res.get("thread_id") or "") or None)
+
                 payload = {
                     "automation_id": aid,
                     "execution_id": execution_id,
@@ -1530,21 +1749,25 @@ def register_agent_tools(server: MCPServer) -> None:
                         _thread_url(thread_id) if thread_id else _automation_url(aid)
                     ),
                 }
-                await _idem_complete(request_key, payload)
+                await _idem_complete(idem_key, payload, ttl_seconds=_remaining_ttl())
                 return payload
             except BaseException:
-                await _idem_release(request_key, lock_token)
+                await _idem_release(idem_key, lock_token)
                 raise
 
         return await run_tool(
             "run_automation",
             scope="agent:run",
             kind="task",
-            args_summary={
-                "automation_id": aid,
-                "has_idempotency_key": bool(idem_arg),
-            },
+            args_summary=_audit_args(
+                "run_automation",
+                {
+                    "automation_id": aid,
+                    "has_idempotency_key": bool(idem_arg),
+                },
+            ),
             fn=_impl,
+            defer_task_admission=True,
         )
 
     # 11. get_automation_runs
@@ -1624,11 +1847,14 @@ def register_agent_tools(server: MCPServer) -> None:
             "get_automation_runs",
             scope="agent:read",
             kind="read",
-            args_summary={
-                "automation_id": aid,
-                "limit": safe_limit,
-                "include_latest_output": bool(include_latest_output),
-            },
+            args_summary=_audit_args(
+                "get_automation_runs",
+                {
+                    "automation_id": aid,
+                    "limit": safe_limit,
+                    "include_latest_output": bool(include_latest_output),
+                },
+            ),
             fn=_impl,
         )
 
@@ -1729,7 +1955,7 @@ def register_agent_tools(server: MCPServer) -> None:
             "get_watchlist",
             scope="agent:read",
             kind="read",
-            args_summary={"watchlist_id": wl_arg},
+            args_summary=_audit_args("get_watchlist", {"watchlist_id": wl_arg}),
             fn=_impl,
         )
 
@@ -1784,7 +2010,7 @@ def register_agent_tools(server: MCPServer) -> None:
             "get_portfolio",
             scope="agent:read",
             kind="read",
-            args_summary={},
+            args_summary=_audit_args("get_portfolio", {}),
             fn=_impl,
         )
 

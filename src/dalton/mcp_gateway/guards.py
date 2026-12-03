@@ -15,14 +15,14 @@ Core-universal module (zero deployment-proprietary or single-vendor identifiers)
 from __future__ import annotations
 
 import asyncio
-import contextvars
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -33,6 +33,7 @@ from psycopg.types.json import Json
 
 from src.dalton.access_tiers import get_user_tier, is_internal_tier
 from src.dalton.mcp_gateway.server import (
+    _current_caller_ip,
     current_mcp_grant_id,
     current_mcp_principal,
     require_mcp_principal,
@@ -53,6 +54,8 @@ MAX_ARGS_SUMMARY_BYTES: int = 1_024
 _MAX_PENDING_AUDIT_TASKS: int = 256
 _MINUTE_TTL_SECONDS: int = 120
 _DAY_TTL_SECONDS: int = 90_000
+_TASK_LOCK_TTL_SECONDS: int = 30
+_TASK_LOCK_POLL_SECONDS: float = 0.05
 
 # Tiered default limits from DESIGN §6.3
 _GLOBAL_PER_MINUTE: dict[str, int] = {"external": 45, "internal": 120}
@@ -67,12 +70,11 @@ _SECRET_KEY_RE = re.compile(
     r"(token|secret|password|passwd|authorization|api[_-]?key|cookie|credential)",
     re.IGNORECASE,
 )
-_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$", re.MULTILINE)
-
-_current_caller_ip: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "dalton_mcp_current_caller_ip",
-    default=None,
+_SENSITIVE_TEXT_KEY_RE = re.compile(
+    r"(^|_)(prompt|query|q|search|keyword|keywords|path|file_path|filepath|section|content|text|message|body|notes?)$",
+    re.IGNORECASE,
 )
+_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$", re.MULTILINE)
 
 _AUDIT_TASKS: set[asyncio.Task[Any]] = set()
 
@@ -164,11 +166,180 @@ async def _incr_window(redis_client: Any, key: str, ttl_seconds: int) -> int:
     return count
 
 
+async def _check_task_concurrency(
+    *,
+    user_id: str,
+    user_tier: str,
+) -> None:
+    """Enforce active-task concurrency cap against Postgres run ledger."""
+    bucket = _limit_bucket(user_tier)
+    max_conc = _TASK_MAX_CONCURRENT[bucket]
+    try:
+        open_runs = await tl_db.open_runs_of_user(user_id)
+    except Exception as exc:
+        logger.warning(
+            "MCP task concurrency check failed for user_id=%s: %s",
+            user_id,
+            type(exc).__name__,
+        )
+        if bucket == "external":
+            raise McpToolError(
+                "service_unavailable",
+                "无法校验当前并发任务数，请稍后重试。",
+                retryable=True,
+                retry_after_s=30,
+                audit_status="rate_limited",
+            ) from exc
+        open_runs = []
+    if len(open_runs) >= max_conc:
+        raise McpToolError(
+            "rate_limited",
+            f"当前并发运行中的后台任务已达上限（{max_conc} 个），请等待现有任务完成后再提交。",
+            retryable=True,
+            retry_after_s=30,
+            audit_status="rate_limited",
+        )
+
+
+async def _consume_task_daily_quota(
+    redis_client: Any,
+    *,
+    user_id: str,
+    user_tier: str,
+) -> None:
+    """Increment and enforce the daily background task submission quota."""
+    bucket = _limit_bucket(user_tier)
+    now_dt = datetime.fromtimestamp(time.time(), tz=timezone.utc)
+    day_str = now_dt.strftime("%Y%m%d")
+    day_retry = _seconds_until_utc_midnight(now_dt)
+    d_limit = _TASK_PER_DAY[bucket]
+    try:
+        d_count = await _incr_window(
+            redis_client,
+            f"dalton:mcp:quota:task:{user_id}:{day_str}",
+            _DAY_TTL_SECONDS,
+        )
+    except Exception as exc:
+        logger.warning(
+            "MCP daily task quota Redis error (user_id=%s tier=%s): %s",
+            user_id,
+            user_tier,
+            type(exc).__name__,
+        )
+        if bucket == "external":
+            raise McpToolError(
+                "rate_limit_unavailable",
+                "限流服务暂不可用，请稍后重试。",
+                retryable=True,
+                retry_after_s=30,
+                audit_status="rate_limited",
+            ) from exc
+        return
+    if d_count > d_limit:
+        raise McpToolError(
+            "rate_limited",
+            f"今日后台任务提交配额（{d_limit} 次/天）已用尽，请明日再试。",
+            retryable=False,
+            retry_after_s=day_retry,
+            audit_status="rate_limited",
+        )
+
+
+async def _release_redis_lock(redis_client: Any, key: str, token: str) -> None:
+    """Release a Redis lock only if it is still owned by ``token``."""
+    try:
+        raw = await redis_client.get(key)
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", errors="replace")
+        if raw == token:
+            await redis_client.delete(key)
+    except Exception:
+        pass
+
+
+@contextlib.asynccontextmanager
+async def task_dispatch_admission(
+    *,
+    user_id: str,
+    user_tier: str,
+) -> AsyncIterator[None]:
+    """Serialize per-account task concurrency check, daily quota charge, and dispatch.
+
+    Holds a short Redis ``SET NX`` lock (30s TTL) per ``user_id`` across the
+    concurrency check and dispatch call, releasing it once dispatch returns.
+    External accounts fail closed when Redis is unavailable.
+    """
+    bucket = _limit_bucket(user_tier)
+    redis_client = _get_redis_client()
+    if redis_client is None:
+        if bucket == "external":
+            raise McpToolError(
+                "rate_limit_unavailable",
+                "限流服务暂不可用，请稍后重试。",
+                retryable=True,
+                retry_after_s=30,
+                audit_status="rate_limited",
+            )
+        logger.warning(
+            "MCP task lock Redis unavailable (degraded allow): user_id=%s tier=%s",
+            user_id,
+            user_tier,
+        )
+        await _check_task_concurrency(user_id=user_id, user_tier=user_tier)
+        yield
+        return
+
+    lock_key = f"dalton:mcp:task_lock:{user_id}"
+    lock_token = f"lock:{uuid4().hex}"
+    lock_acquired = False
+    try:
+        while True:
+            acquired = await redis_client.set(
+                lock_key,
+                lock_token,
+                nx=True,
+                ex=_TASK_LOCK_TTL_SECONDS,
+            )
+            if acquired:
+                lock_acquired = True
+                break
+            await asyncio.sleep(_TASK_LOCK_POLL_SECONDS)
+    except Exception as exc:
+        logger.warning(
+            "MCP task lock Redis error (user_id=%s tier=%s): %s",
+            user_id,
+            user_tier,
+            type(exc).__name__,
+        )
+        if bucket == "external":
+            raise McpToolError(
+                "rate_limit_unavailable",
+                "限流服务暂不可用，请稍后重试。",
+                retryable=True,
+                retry_after_s=30,
+                audit_status="rate_limited",
+            ) from exc
+
+    try:
+        await _check_task_concurrency(user_id=user_id, user_tier=user_tier)
+        if lock_acquired:
+            await _consume_task_daily_quota(
+                redis_client,
+                user_id=user_id,
+                user_tier=user_tier,
+            )
+        yield
+    finally:
+        if lock_acquired:
+            await _release_redis_lock(redis_client, lock_key, lock_token)
+
+
 async def _enforce_rate_limits(
     *,
     user_id: str,
     user_tier: str,
     kind: ToolKind,
+    include_task_admission: bool = True,
 ) -> None:
     """Enforce tiered Redis fixed-window limits and active-task concurrency cap."""
     bucket = _limit_bucket(user_tier)
@@ -180,33 +351,8 @@ async def _enforce_rate_limits(
     day_retry = _seconds_until_utc_midnight(now_dt)
 
     # Task concurrency check against Postgres run ledger before consuming Redis quota.
-    if kind == "task":
-        max_conc = _TASK_MAX_CONCURRENT[bucket]
-        try:
-            open_runs = await tl_db.open_runs_of_user(user_id)
-        except Exception as exc:
-            logger.warning(
-                "MCP task concurrency check failed for user_id=%s: %s",
-                user_id,
-                type(exc).__name__,
-            )
-            if bucket == "external":
-                raise McpToolError(
-                    "service_unavailable",
-                    "无法校验当前并发任务数，请稍后重试。",
-                    retryable=True,
-                    retry_after_s=30,
-                    audit_status="rate_limited",
-                ) from exc
-            open_runs = []
-        if len(open_runs) >= max_conc:
-            raise McpToolError(
-                "rate_limited",
-                f"当前并发运行中的后台任务已达上限（{max_conc} 个），请等待现有任务完成后再提交。",
-                retryable=True,
-                retry_after_s=30,
-                audit_status="rate_limited",
-            )
+    if kind == "task" and include_task_admission:
+        await _check_task_concurrency(user_id=user_id, user_tier=user_tier)
 
     redis_client = _get_redis_client()
     if redis_client is None:
@@ -306,21 +452,12 @@ async def _enforce_rate_limits(
                     retry_after_s=day_retry,
                     audit_status="rate_limited",
                 )
-        elif kind == "task":
-            d_limit = _TASK_PER_DAY[bucket]
-            d_count = await _incr_window(
+        elif kind == "task" and include_task_admission:
+            await _consume_task_daily_quota(
                 redis_client,
-                f"dalton:mcp:quota:task:{user_id}:{day_str}",
-                _DAY_TTL_SECONDS,
+                user_id=user_id,
+                user_tier=user_tier,
             )
-            if d_count > d_limit:
-                raise McpToolError(
-                    "rate_limited",
-                    f"今日后台任务提交配额（{d_limit} 次/天）已用尽，请明日再试。",
-                    retryable=False,
-                    retry_after_s=day_retry,
-                    audit_status="rate_limited",
-                )
     except McpToolError:
         raise
     except Exception as exc:
@@ -341,24 +478,33 @@ async def _enforce_rate_limits(
             ) from exc
 
 
+def hash_text_for_audit(value: str | None) -> dict[str, Any] | None:
+    """Summarize sensitive text (prompt, search query, file path) as length + hash only."""
+    if value is None:
+        return None
+    raw_bytes = value.encode("utf-8", errors="replace")
+    return {
+        "chars": len(value),
+        "bytes": len(raw_bytes),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest()[:16],
+    }
+
+
 def sanitize_args_summary(args_summary: dict[str, Any] | None) -> dict[str, Any]:
-    """Redact secret keys, hash long strings, and bound serialized JSON to <= 1 KB."""
+    """Redact secret keys, hash sensitive/long strings, and bound serialized JSON to <= 1 KB."""
     if not isinstance(args_summary, dict):
         return {}
 
-    def _clean_val(val: Any) -> Any:
+    def _clean_val(val: Any, *, force_hash_str: bool = False) -> Any:
         if val is None or isinstance(val, (bool, int, float)):
             return val
         if isinstance(val, str):
             raw_bytes = val.encode("utf-8", errors="replace")
-            if len(val) > 200 or len(raw_bytes) > 256:
-                return {
-                    "bytes": len(raw_bytes),
-                    "sha256": hashlib.sha256(raw_bytes).hexdigest()[:16],
-                }
+            if force_hash_str or len(val) > 200 or len(raw_bytes) > 256:
+                return hash_text_for_audit(val)
             return val
         if isinstance(val, (list, tuple)):
-            return [_clean_val(item) for item in val[:10]]
+            return [_clean_val(item, force_hash_str=force_hash_str) for item in val[:10]]
         if isinstance(val, dict):
             nested: dict[str, Any] = {}
             for nk, nv in list(val.items())[:10]:
@@ -366,10 +512,13 @@ def sanitize_args_summary(args_summary: dict[str, Any] | None) -> dict[str, Any]
                 if _SECRET_KEY_RE.search(ks):
                     nested[ks] = "[REDACTED]"
                 else:
-                    nested[ks] = _clean_val(nv)
+                    nested[ks] = _clean_val(
+                        nv,
+                        force_hash_str=force_hash_str or bool(_SENSITIVE_TEXT_KEY_RE.search(ks)),
+                    )
             return nested
         text = str(val)
-        return text[:120]
+        return hash_text_for_audit(text) if force_hash_str else text[:120]
 
     cleaned: dict[str, Any] = {}
     for k, v in list(args_summary.items())[:20]:
@@ -377,7 +526,10 @@ def sanitize_args_summary(args_summary: dict[str, Any] | None) -> dict[str, Any]
         if _SECRET_KEY_RE.search(ks):
             cleaned[ks] = "[REDACTED]"
         else:
-            cleaned[ks] = _clean_val(v)
+            cleaned[ks] = _clean_val(
+                v,
+                force_hash_str=bool(_SENSITIVE_TEXT_KEY_RE.search(ks)),
+            )
 
     encoded = json.dumps(cleaned, ensure_ascii=False, default=str).encode("utf-8")
     if len(encoded) <= MAX_ARGS_SUMMARY_BYTES:
@@ -638,6 +790,13 @@ def _map_http_exception(exc: HTTPException) -> McpToolError:
             retry_after_s=5,
             audit_status="tool_error",
         )
+    if status_code == 413:
+        return McpToolError(
+            "file_too_large",
+            "目标文件过大，无法直接读取，请通过网页端下载查看。",
+            retryable=False,
+            audit_status="tool_error",
+        )
     if status_code == 415:
         return McpToolError(
             "unsupported_media_type",
@@ -685,6 +844,7 @@ async def run_tool(
     args_summary: dict[str, Any],
     fn: Callable[[], Awaitable[dict[str, Any]]],
     upstream_sources: list[str] | None = None,
+    defer_task_admission: bool = False,
 ) -> dict[str, Any]:
     """Execute an MCP gateway tool call with scope, rate-limit, timeout, cap, and audit."""
     started_mono = time.monotonic()
@@ -699,9 +859,11 @@ async def run_tool(
     except PermissionError:
         existing = current_mcp_principal()
         if existing is not None:
+            tier = "external"
             try:
-                tier = await get_user_tier(existing.user_id)
-            except Exception:
+                async with asyncio.timeout(TOOL_TIMEOUT_SECONDS):
+                    tier = await get_user_tier(existing.user_id)
+            except BaseException:
                 tier = "external"
             err_result = make_tool_error(
                 "insufficient_scope",
@@ -735,10 +897,7 @@ async def run_tool(
             retry_after_s=None,
         )
 
-    try:
-        user_tier = await get_user_tier(principal.user_id)
-    except Exception:
-        user_tier = "external"
+    user_tier = "external"
 
     def _emit_error(err: McpToolError) -> CallToolResult:
         res = make_tool_error(
@@ -768,12 +927,34 @@ async def run_tool(
         return res
 
     try:
-        await _enforce_rate_limits(
-            user_id=principal.user_id,
-            user_tier=user_tier,
-            kind=kind,
-        )
-        raw_result = await asyncio.wait_for(fn(), timeout=TOOL_TIMEOUT_SECONDS)
+        async with asyncio.timeout(TOOL_TIMEOUT_SECONDS):
+            try:
+                user_tier = await get_user_tier(principal.user_id)
+            except Exception:
+                user_tier = "external"
+
+            if kind == "task":
+                await _enforce_rate_limits(
+                    user_id=principal.user_id,
+                    user_tier=user_tier,
+                    kind=kind,
+                    include_task_admission=False,
+                )
+                if defer_task_admission:
+                    raw_result = await fn()
+                else:
+                    async with task_dispatch_admission(
+                        user_id=principal.user_id,
+                        user_tier=user_tier,
+                    ):
+                        raw_result = await fn()
+            else:
+                await _enforce_rate_limits(
+                    user_id=principal.user_id,
+                    user_tier=user_tier,
+                    kind=kind,
+                )
+                raw_result = await fn()
     except McpToolError as exc:
         return _emit_error(exc)  # type: ignore[return-value]
     except HTTPException as exc:
@@ -849,8 +1030,10 @@ __all__ = [
     "ToolKind",
     "extract_markdown_toc_and_section",
     "flush_audit_tasks",
+    "hash_text_for_audit",
     "make_tool_error",
     "run_tool",
     "sanitize_args_summary",
     "slice_text",
+    "task_dispatch_admission",
 ]

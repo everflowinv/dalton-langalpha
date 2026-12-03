@@ -18,11 +18,13 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
+from starlette.requests import Request
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.config.settings import get_allowed_origins
 from src.dalton.access_tiers import get_user_tier
+from src.dalton.auth.sessions import extract_client_ip
 from src.dalton.capabilities import CapabilityId, has_capability
 from src.dalton.company_identity import is_company_system_user
 from src.dalton.mcp_gateway.oauth import (
@@ -59,6 +61,10 @@ _current_grant_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "dalton_mcp_current_grant_id",
     default=None,
 )
+_current_caller_ip: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "dalton_mcp_current_caller_ip",
+    default=None,
+)
 
 # Shared server and lifespan-managed session manager (populated when mounted).
 _mcp_server_singleton: MCPServer | None = None
@@ -77,6 +83,11 @@ def current_mcp_principal() -> Principal | None:
 def current_mcp_grant_id() -> str | None:
     """Return the OAuth grant UUID (`sid`) for the current `/mcp` tool call."""
     return _current_grant_id.get()
+
+
+def current_mcp_caller_ip() -> str | None:
+    """Return the resolved caller IP for the current `/mcp` request."""
+    return _current_caller_ip.get()
 
 
 def require_mcp_principal(*required_scopes: str) -> Principal:
@@ -345,8 +356,16 @@ class McpGatewayASGIApp:
             scopes=oauth_principal.scopes,
         )
 
+        resolved_ip = extract_client_ip(Request(scope))
+        caller_ip = (
+            None
+            if not resolved_ip or resolved_ip == "unknown"
+            else resolved_ip[:128]
+        )
+
         p_tok = _current_principal.set(principal)
         g_tok = _current_grant_id.set(oauth_principal.sid)
+        ip_tok = _current_caller_ip.set(caller_ip)
         try:
             server = self._resolve_server()
             active_mgr = _active_session_manager
@@ -364,6 +383,7 @@ class McpGatewayASGIApp:
         finally:
             _current_principal.reset(p_tok)
             _current_grant_id.reset(g_tok)
+            _current_caller_ip.reset(ip_tok)
 
 
 @contextlib.asynccontextmanager
@@ -405,6 +425,7 @@ __all__ = [
     "McpConsentCspMiddleware",
     "McpGatewayASGIApp",
     "create_mcp_server",
+    "current_mcp_caller_ip",
     "current_mcp_grant_id",
     "current_mcp_principal",
     "get_mcp_server",

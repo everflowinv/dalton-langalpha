@@ -9,17 +9,20 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, create_autospec
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from alembic.config import Config as AlembicConfig
 from alembic.script import ScriptDirectory
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from mcp.types import CallToolResult
 
 from src.dalton.mcp_gateway import agent_tools, guards, server as mcp_server_mod
-from src.dalton.monitors.models import MonitorRecord
+from src.dalton.monitors.models import MonitorRecord, SharedDocumentRecord
+from src.server.auth.oauth_resource import OAuthPrincipal
 from src.server.dependencies.principal import Principal
+from src.server.models.chat import ChatRequest
 from src.server.services.thread_output import ThreadOutput
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -184,6 +187,36 @@ def _make_monitor(
     )
 
 
+def _make_shared_doc(
+    *,
+    doc_id: str,
+    artifact_id: str,
+    owner_user_id: str,
+    visibility: str,
+    title: str = "Shared Doc",
+    member_user_ids: tuple[str, ...] = (),
+) -> SharedDocumentRecord:
+    now = datetime.now(timezone.utc)
+    return SharedDocumentRecord(
+        doc_id=doc_id,
+        artifact_id=artifact_id,
+        owner_user_id=owner_user_id,
+        title=title,
+        visibility=visibility,  # type: ignore[arg-type]
+        published_seq=1,
+        keep_updated=False,
+        acl_revision=1,
+        created_at=now,
+        updated_at=now,
+        artifact_code=f"doc-{doc_id}",
+        workspace_id=str(uuid4()),
+        entry_path="shared.md",
+        owner_name="Owner",
+        owner_email="owner@example.com",
+        member_user_ids=member_user_ids,
+    )
+
+
 @pytest.fixture
 def mcp_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Wire fake Redis, external tier default, public URL, and autospec audit writer."""
@@ -339,7 +372,8 @@ class TestExternalAccountIsolation:
             spec_set=True,
             return_value=[],
         )
-        # Even if list_monitors_for_user returned a company/members row, defense-in-depth drops it.
+        # Even if list_monitors_for_user returned company/members rows — including ones
+        # owned by the external user — external allowlist permits only own and public.
         monitors_list_mock = create_autospec(
             agent_tools.monitor_service.list_monitors_for_user,
             spec_set=True,
@@ -353,12 +387,12 @@ class TestExternalAccountIsolation:
                     "updated_at": "2026-12-03T01:00:00+00:00",
                 },
                 {
-                    "monitor_id": "mon-members-1",
-                    "slug": "members-board",
-                    "title": "Members Board",
-                    "owner_user_id": "internal-owner",
+                    "monitor_id": "mon-members-own-1",
+                    "slug": "members-own-board",
+                    "title": "Members Own Board",
+                    "owner_user_id": "ext-user-1",
                     "visibility": "members",
-                    "updated_at": "2026-12-03T01:00:00+00:00",
+                    "updated_at": "2026-12-03T01:30:00+00:00",
                 },
                 {
                     "monitor_id": "mon-public-1",
@@ -367,6 +401,14 @@ class TestExternalAccountIsolation:
                     "owner_user_id": "admin-1",
                     "visibility": "public",
                     "updated_at": "2026-12-03T02:00:00+00:00",
+                },
+                {
+                    "monitor_id": "mon-own-1",
+                    "slug": "own-board",
+                    "title": "Own Board",
+                    "owner_user_id": "ext-user-1",
+                    "visibility": "own",
+                    "updated_at": "2026-12-03T01:50:00+00:00",
                 },
             ],
         )
@@ -382,7 +424,25 @@ class TestExternalAccountIsolation:
                     "owner_user_id": "internal-owner",
                     "visibility": "company",
                     "updated_at": "2026-12-03T01:00:00+00:00",
-                }
+                },
+                {
+                    "doc_id": "d-2",
+                    "artifact_id": "art-members-own-1",
+                    "artifact_code": "c2",
+                    "title": "Own Members Doc",
+                    "owner_user_id": "ext-user-1",
+                    "visibility": "members",
+                    "updated_at": "2026-12-03T01:20:00+00:00",
+                },
+                {
+                    "doc_id": "d-3",
+                    "artifact_id": "art-own-1",
+                    "artifact_code": "c3",
+                    "title": "Own Doc",
+                    "owner_user_id": "ext-user-1",
+                    "visibility": "own",
+                    "updated_at": "2026-12-03T01:40:00+00:00",
+                },
             ],
         )
         monkeypatch.setattr(agent_tools.ws_db, "get_workspaces_for_user", ws_list_mock)
@@ -396,7 +456,9 @@ class TestExternalAccountIsolation:
             shared_docs_mock,
         )
 
-        # Direct read of a company monitor must also be refused by can_view_monitor.
+        # Direct read of company or owner's members monitor/doc must be refused for
+        # external accounts BEFORE reaching can_view_* (no owner exception).
+        # Reading an own monitor still runs can_view_monitor.
         company_mon = _make_monitor(
             monitor_id="mon-company-1",
             slug="internal-board",
@@ -404,26 +466,81 @@ class TestExternalAccountIsolation:
             visibility="company",
             title="Internal Board",
         )
+        members_own_mon = _make_monitor(
+            monitor_id="mon-members-own-1",
+            slug="members-own-board",
+            owner_user_id="ext-user-1",
+            visibility="members",
+            title="Members Own Board",
+        )
+        other_own_mon = _make_monitor(
+            monitor_id="mon-other-own-1",
+            slug="other-own-board",
+            owner_user_id="other-user",
+            visibility="own",
+            title="Other Own Board",
+        )
+        monitors_by_id = {
+            "mon-company-1": company_mon,
+            "mon-members-own-1": members_own_mon,
+            "mon-other-own-1": other_own_mon,
+        }
         get_mon_mock = create_autospec(
             agent_tools.monitor_db.get_monitor_by_id,
             spec_set=True,
-            return_value=company_mon,
+            side_effect=lambda mid: monitors_by_id.get(mid),
         )
         can_view_mock = create_autospec(
             agent_tools.can_view_monitor,
             spec_set=True,
             return_value=False,
         )
+        members_own_doc = _make_shared_doc(
+            doc_id="d-2",
+            artifact_id="art-members-own-1",
+            owner_user_id="ext-user-1",
+            visibility="members",
+            title="Own Members Doc",
+        )
+        get_doc_mock = create_autospec(
+            agent_tools.shared_documents.get_shared_document_by_artifact_id,
+            spec_set=True,
+            return_value=members_own_doc,
+        )
+        can_view_doc_mock = create_autospec(
+            agent_tools.shared_documents.can_view_shared_document,
+            spec_set=True,
+            return_value=True,
+        )
         monkeypatch.setattr(agent_tools.monitor_db, "get_monitor_by_id", get_mon_mock)
         monkeypatch.setattr(agent_tools, "can_view_monitor", can_view_mock)
+        monkeypatch.setattr(
+            agent_tools.shared_documents,
+            "get_shared_document_by_artifact_id",
+            get_doc_mock,
+        )
+        monkeypatch.setattr(
+            agent_tools.shared_documents,
+            "can_view_shared_document",
+            can_view_doc_mock,
+        )
 
         tokens = _bind_principal(user_id="ext-user-1")
         try:
             list_res = await mcp_env["server"].call_tool(
                 "list_reports_and_cards", {"kind": "monitor"}
             )
-            read_res = await mcp_env["server"].call_tool(
+            read_company_res = await mcp_env["server"].call_tool(
                 "read_report_or_card", {"item_id": "mon:mon-company-1"}
+            )
+            read_members_own_res = await mcp_env["server"].call_tool(
+                "read_report_or_card", {"item_id": "mon:mon-members-own-1"}
+            )
+            read_members_doc_res = await mcp_env["server"].call_tool(
+                "read_report_or_card", {"item_id": "doc:art-members-own-1"}
+            )
+            read_other_own_res = await mcp_env["server"].call_tool(
+                "read_report_or_card", {"item_id": "mon:mon-other-own-1"}
             )
         finally:
             _unbind_principal(tokens)
@@ -431,11 +548,19 @@ class TestExternalAccountIsolation:
         assert list_res.is_error is False
         listed = _decode_result(list_res)
         item_ids = [it["item_id"] for it in listed["items"]]
-        assert item_ids == ["mon:mon-public-1"]
+        assert item_ids == ["mon:mon-public-1", "mon:mon-own-1", "doc:art-own-1"]
 
-        assert read_res.is_error is True
-        err = _decode_result(read_res)
-        assert err["error"] == "not_found"
+        assert read_company_res.is_error is True
+        assert _decode_result(read_company_res)["error"] == "not_found"
+        assert read_members_own_res.is_error is True
+        assert _decode_result(read_members_own_res)["error"] == "not_found"
+        assert read_members_doc_res.is_error is True
+        assert _decode_result(read_members_doc_res)["error"] == "not_found"
+        can_view_doc_mock.assert_not_awaited()
+
+        # own visibility passed the external allowlist and then reached can_view_monitor.
+        assert read_other_own_res.is_error is True
+        assert _decode_result(read_other_own_res)["error"] == "not_found"
         can_view_mock.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -1186,3 +1311,1027 @@ class TestAdditionalAgentTools:
         assert pf["holdings"][0]["symbol"] == "AAPL"
         assert pf["holdings"][0]["weight_pct"] == 100.0
         port_mock.assert_awaited_once_with("ext-user-1")
+
+
+# ---------------------------------------------------------------------------
+# 7. Round-2 Review Fixes Coverage (Items 1–10)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewRound2Fixes:
+    @pytest.mark.asyncio
+    async def test_submit_validates_uuid5_request_key_through_real_chat_request_model(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 1: real ASGI dispatch + ChatRequest model validation (no dispatch mock)."""
+        home_ws_id = str(uuid4())
+        captured_bodies: list[ChatRequest] = []
+        stored_runs: dict[str, dict[str, Any]] = {}
+
+        mini_app = FastAPI()
+
+        @mini_app.post("/api/v1/threads/{thread_id}/messages")
+        async def _messages_endpoint(thread_id: str, body: ChatRequest) -> dict[str, Any]:
+            captured_bodies.append(body)
+            rid = str(uuid4())
+            assert body.request_key is not None
+            stored_runs[body.request_key] = {
+                "conversation_thread_id": thread_id,
+                "conversation_response_id": rid,
+                "user_id": "ext-user-1",
+                "request_key": body.request_key,
+            }
+            return {
+                "status": "dispatched",
+                "thread_id": thread_id,
+                "run_id": rid,
+                "workspace_id": body.workspace_id,
+            }
+
+        monkeypatch.setattr(agent_tools, "_get_asgi_app", lambda: mini_app)
+        monkeypatch.setattr(
+            agent_tools.ws_db,
+            "get_or_create_home_workspace",
+            create_autospec(
+                agent_tools.ws_db.get_or_create_home_workspace,
+                spec_set=True,
+                return_value={"workspace_id": home_ws_id, "user_id": "ext-user-1"},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_db_get_grant",
+            create_autospec(agent_tools._db_get_grant, spec_set=True, return_value=None),
+        )
+        monkeypatch.setattr(
+            agent_tools.tl_db,
+            "find_run_by_request_key",
+            create_autospec(
+                agent_tools.tl_db.find_run_by_request_key,
+                spec_set=True,
+                side_effect=lambda rk: stored_runs.get(rk),
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "create_thread",
+            create_autospec(
+                agent_tools.conv_db.create_thread,
+                spec_set=True,
+                side_effect=lambda **kw: {"conversation_thread_id": kw["conversation_thread_id"]},
+            ),
+        )
+
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            explicit_res = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "深度复盘光模块产业链", "idempotency_key": "client-key-42"},
+            )
+            implicit_res = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "对比两家晶圆代工厂资本开支"},
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert explicit_res.is_error is False
+        assert implicit_res.is_error is False
+        assert len(captured_bodies) == 2
+
+        explicit_rk = captured_bodies[0].request_key
+        implicit_rk = captured_bodies[1].request_key
+        assert explicit_rk is not None and UUID(explicit_rk).version == 5
+        assert implicit_rk is not None and UUID(implicit_rk).version == 5
+        expected_explicit = agent_tools._compute_request_key(
+            user_id="ext-user-1",
+            tool_name="submit_research_task",
+            idempotency_key="client-key-42",
+            implicit_parts=(),
+        )
+        assert explicit_rk == expected_explicit
+
+    @pytest.mark.asyncio
+    async def test_pending_idem_lock_returns_retryable_conflict_without_reexec_or_quota(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 2: pending: lock returns retryable conflict; retries do not burn daily quota."""
+        home_ws_id = str(uuid4())
+        aid = str(uuid4())
+        monkeypatch.setattr(agent_tools, "_IDEM_WAIT_SECONDS", 0.03)
+        monkeypatch.setattr(agent_tools, "_IDEM_POLL_INTERVAL_SECONDS", 0.01)
+
+        monkeypatch.setattr(
+            agent_tools.ws_db,
+            "get_or_create_home_workspace",
+            create_autospec(
+                agent_tools.ws_db.get_or_create_home_workspace,
+                spec_set=True,
+                return_value={"workspace_id": home_ws_id, "user_id": "ext-user-1"},
+            ),
+        )
+        dispatch_mock = create_autospec(
+            agent_tools._dispatch_thread_message_asgi, spec_set=True
+        )
+        monkeypatch.setattr(agent_tools, "_dispatch_thread_message_asgi", dispatch_mock)
+
+        # Pre-seed an in-flight pending: lock for submit_research_task.
+        rk_submit = agent_tools._compute_request_key(
+            user_id="ext-user-1",
+            tool_name="submit_research_task",
+            idempotency_key="inflight-1",
+            implicit_parts=(home_ws_id, "", "test prompt"),
+        )
+        mcp_env["redis"].store[f"dalton:mcp:idem:{rk_submit}"] = "pending:owner-abc"
+
+        # Pre-seed an in-flight pending: lock for run_automation.
+        rk_auto = agent_tools._compute_request_key(
+            user_id="ext-user-1",
+            tool_name="run_automation",
+            idempotency_key="auto-inflight-1",
+            implicit_parts=(aid,),
+        )
+        mcp_env["redis"].store[f"dalton:mcp:idem:{rk_auto}"] = "pending:owner-xyz"
+        monkeypatch.setattr(
+            agent_tools.auto_db,
+            "get_automation",
+            create_autospec(
+                agent_tools.auto_db.get_automation,
+                spec_set=True,
+                return_value={
+                    "automation_id": aid,
+                    "user_id": "ext-user-1",
+                    "scope": "personal",
+                    "name": "Daily",
+                },
+            ),
+        )
+        trigger_mock = create_autospec(
+            agent_tools.automation_lifecycle.trigger_automation, spec_set=True
+        )
+        monkeypatch.setattr(
+            agent_tools.automation_lifecycle, "trigger_automation", trigger_mock
+        )
+
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            sub_res = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "test prompt", "idempotency_key": "inflight-1"},
+            )
+            auto_res = await mcp_env["server"].call_tool(
+                "run_automation",
+                {"automation_id": aid, "idempotency_key": "auto-inflight-1"},
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert sub_res.is_error is True
+        sub_err = _decode_result(sub_res)
+        assert sub_err["error"] == "conflict"
+        assert sub_err["retryable"] is True
+        dispatch_mock.assert_not_called()
+        assert mcp_env["redis"].store[f"dalton:mcp:idem:{rk_submit}"] == "pending:owner-abc"
+
+        assert auto_res.is_error is True
+        auto_err = _decode_result(auto_res)
+        assert auto_err["error"] == "conflict"
+        assert auto_err["retryable"] is True
+        trigger_mock.assert_not_called()
+        assert mcp_env["redis"].store[f"dalton:mcp:idem:{rk_auto}"] == "pending:owner-xyz"
+
+        # Daily task quota was never incremented on pending conflicts.
+        quota_keys = [k for k in mcp_env["redis"].store if ":quota:task:" in k]
+        assert quota_keys == []
+
+    @pytest.mark.asyncio
+    async def test_dedup_retry_skips_daily_quota_and_run_automation_reads_execution_task_id(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 2: retries hit receipt before charging daily quota; run_automation reads execution row."""
+        home_ws_id = str(uuid4())
+        stored_runs: dict[str, dict[str, Any]] = {}
+
+        monkeypatch.setattr(
+            agent_tools.ws_db,
+            "get_or_create_home_workspace",
+            create_autospec(
+                agent_tools.ws_db.get_or_create_home_workspace,
+                spec_set=True,
+                return_value={"workspace_id": home_ws_id, "user_id": "ext-user-1"},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_db_get_grant",
+            create_autospec(agent_tools._db_get_grant, spec_set=True, return_value=None),
+        )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "create_thread",
+            create_autospec(
+                agent_tools.conv_db.create_thread,
+                spec_set=True,
+                side_effect=lambda **kw: {"conversation_thread_id": kw["conversation_thread_id"]},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.tl_db,
+            "find_run_by_request_key",
+            create_autospec(
+                agent_tools.tl_db.find_run_by_request_key,
+                spec_set=True,
+                side_effect=lambda rk: stored_runs.get(rk),
+            ),
+        )
+
+        async def _fake_dispatch(**kw: Any) -> tuple[int, dict[str, Any]]:
+            rid = str(uuid4())
+            stored_runs[kw["request_key"]] = {
+                "conversation_thread_id": kw["thread_id"],
+                "conversation_response_id": rid,
+                "user_id": kw["user_id"],
+                "request_key": kw["request_key"],
+            }
+            return 200, {"thread_id": kw["thread_id"], "run_id": rid}
+
+        monkeypatch.setattr(
+            agent_tools,
+            "_dispatch_thread_message_asgi",
+            create_autospec(
+                agent_tools._dispatch_thread_message_asgi,
+                spec_set=True,
+                side_effect=_fake_dispatch,
+            ),
+        )
+
+        aid = str(uuid4())
+        exec_id = str(uuid4())
+        stale_auto_tid = str(uuid4())
+        actual_exec_tid = str(uuid4())
+        monkeypatch.setattr(
+            agent_tools.auto_db,
+            "get_automation",
+            create_autospec(
+                agent_tools.auto_db.get_automation,
+                spec_set=True,
+                return_value={
+                    "automation_id": aid,
+                    "user_id": "ext-user-1",
+                    "scope": "personal",
+                    "conversation_thread_id": stale_auto_tid,
+                },
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "enforce_maintenance_admission_for_automation",
+            create_autospec(
+                agent_tools.enforce_maintenance_admission_for_automation,
+                spec_set=True,
+                return_value=None,
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.automation_lifecycle,
+            "trigger_automation",
+            create_autospec(
+                agent_tools.automation_lifecycle.trigger_automation,
+                spec_set=True,
+                return_value={"execution_id": exec_id, "automation_id": aid, "status": "triggered"},
+            ),
+        )
+        exec_lookup_mock = create_autospec(
+            agent_tools.exec_db.get_execution_for_settlement,
+            spec_set=True,
+            return_value={
+                "automation_execution_id": exec_id,
+                "automation_id": aid,
+                "status": "running",
+                "conversation_thread_id": actual_exec_tid,
+            },
+        )
+        monkeypatch.setattr(
+            agent_tools.exec_db, "get_execution_for_settlement", exec_lookup_mock
+        )
+
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            r1 = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "梳理电力设备出口", "idempotency_key": "q-key-1"},
+            )
+            # Retry hitting Redis cache
+            r2 = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "梳理电力设备出口", "idempotency_key": "q-key-1"},
+            )
+            # Evict Redis idem key so 3rd retry hits Postgres request_key dedup
+            for k in [k for k in mcp_env["redis"].store if k.startswith("dalton:mcp:idem:")]:
+                del mcp_env["redis"].store[k]
+            r3 = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "梳理电力设备出口", "idempotency_key": "q-key-1"},
+            )
+            quota_after_submit = sum(
+                int(v) for k, v in mcp_env["redis"].store.items() if ":quota:task:" in k
+            )
+
+            a1 = await mcp_env["server"].call_tool(
+                "run_automation",
+                {"automation_id": aid, "idempotency_key": "auto-q-1"},
+            )
+            a2 = await mcp_env["server"].call_tool(
+                "run_automation",
+                {"automation_id": aid, "idempotency_key": "auto-q-1"},
+            )
+            quota_after_auto = sum(
+                int(v) for k, v in mcp_env["redis"].store.items() if ":quota:task:" in k
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert r1.is_error is False and _decode_result(r1)["deduplicated"] is False
+        assert r2.is_error is False and _decode_result(r2)["deduplicated"] is True
+        assert r3.is_error is False and _decode_result(r3)["deduplicated"] is True
+        assert quota_after_submit == 1
+
+        assert a1.is_error is False
+        a1_body = _decode_result(a1)
+        assert a1_body["execution_id"] == exec_id
+        assert a1_body["task_id"] == actual_exec_tid
+        assert a1_body["task_id"] != stale_auto_tid
+        assert a1_body["dalton_url"] == f"https://dalton.example.com/chat/{actual_exec_tid}"
+        exec_lookup_mock.assert_awaited_once_with(exec_id)
+
+        assert a2.is_error is False and _decode_result(a2)["deduplicated"] is True
+        assert quota_after_auto == 2
+
+    @pytest.mark.asyncio
+    async def test_concurrent_task_submissions_serialized_by_redis_lock(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 3: concurrent submissions for same account cannot bypass concurrency cap."""
+        home_ws_id = str(uuid4())
+        # External concurrency cap is 2; start with 1 active run so only 1 of 2 concurrent calls fits.
+        active_runs: list[dict[str, Any]] = [{"conversation_response_id": str(uuid4())}]
+        mcp_env["open_runs_mock"].side_effect = lambda _uid: list(active_runs)
+        monkeypatch.setattr(guards, "_TASK_LOCK_POLL_SECONDS", 0.01)
+
+        monkeypatch.setattr(
+            agent_tools.ws_db,
+            "get_or_create_home_workspace",
+            create_autospec(
+                agent_tools.ws_db.get_or_create_home_workspace,
+                spec_set=True,
+                return_value={"workspace_id": home_ws_id, "user_id": "ext-user-1"},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_db_get_grant",
+            create_autospec(agent_tools._db_get_grant, spec_set=True, return_value=None),
+        )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "create_thread",
+            create_autospec(
+                agent_tools.conv_db.create_thread,
+                spec_set=True,
+                side_effect=lambda **kw: {"conversation_thread_id": kw["conversation_thread_id"]},
+            ),
+        )
+
+        stored_runs: dict[str, dict[str, Any]] = {}
+        monkeypatch.setattr(
+            agent_tools.tl_db,
+            "find_run_by_request_key",
+            create_autospec(
+                agent_tools.tl_db.find_run_by_request_key,
+                spec_set=True,
+                side_effect=lambda rk: stored_runs.get(rk),
+            ),
+        )
+
+        async def _slow_dispatch(**kw: Any) -> tuple[int, dict[str, Any]]:
+            await asyncio.sleep(0.05)
+            rid = str(uuid4())
+            run_row = {
+                "conversation_thread_id": kw["thread_id"],
+                "conversation_response_id": rid,
+                "user_id": kw["user_id"],
+                "request_key": kw["request_key"],
+            }
+            active_runs.append(run_row)
+            stored_runs[kw["request_key"]] = run_row
+            return 200, {"thread_id": kw["thread_id"], "run_id": rid}
+
+        monkeypatch.setattr(
+            agent_tools,
+            "_dispatch_thread_message_asgi",
+            create_autospec(
+                agent_tools._dispatch_thread_message_asgi,
+                spec_set=True,
+                side_effect=_slow_dispatch,
+            ),
+        )
+
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            res_a, res_b = await asyncio.gather(
+                mcp_env["server"].call_tool(
+                    "submit_research_task",
+                    {"prompt": "任务 A", "idempotency_key": "conc-a"},
+                ),
+                mcp_env["server"].call_tool(
+                    "submit_research_task",
+                    {"prompt": "任务 B", "idempotency_key": "conc-b"},
+                ),
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        results = [res_a, res_b]
+        ok_results = [r for r in results if not r.is_error]
+        err_results = [r for r in results if r.is_error]
+        assert len(ok_results) == 1
+        assert len(err_results) == 1
+        assert _decode_result(err_results[0])["error"] == "rate_limited"
+        assert "dalton:mcp:task_lock:ext-user-1" not in mcp_env["redis"].store
+
+    @pytest.mark.asyncio
+    async def test_audit_never_logs_plaintext_prompt_query_path_or_section(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 4: prompt, search query, file path, and section only record length + hash."""
+        ws_id = str(uuid4())
+        pub_id = str(uuid4())
+        secret_prompt = "CONFIDENTIAL_PROMPT_ALPHA"
+        secret_path = "private_deal/model_v9.md"
+        secret_query = "CONFIDENTIAL_SEARCH_TERM"
+        secret_section = "CONFIDENTIAL_SECTION_HEADING"
+
+        ws_guard = create_autospec(
+            agent_tools.require_workspace_access,
+            spec_set=True,
+            return_value={"workspace_id": ws_id, "user_id": "ext-user-1"},
+        )
+        monkeypatch.setattr(agent_tools, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(
+            agent_tools.workspace_files_crud,
+            "list_workspace_files",
+            create_autospec(
+                agent_tools.workspace_files_crud.list_workspace_files,
+                spec_set=True,
+                return_value={"files": ["private_deal/model_v9.md"]},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.workspace_files_crud,
+            "read_workspace_file",
+            create_autospec(
+                agent_tools.workspace_files_crud.read_workspace_file,
+                spec_set=True,
+                return_value={"path": secret_path, "content": "hello"},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_db_get_grant",
+            create_autospec(agent_tools._db_get_grant, spec_set=True, return_value=None),
+        )
+        monkeypatch.setattr(
+            agent_tools.tl_db,
+            "find_run_by_request_key",
+            create_autospec(
+                agent_tools.tl_db.find_run_by_request_key, spec_set=True, return_value=None
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "create_thread",
+            create_autospec(
+                agent_tools.conv_db.create_thread,
+                spec_set=True,
+                side_effect=lambda **kw: {"conversation_thread_id": kw["conversation_thread_id"]},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_dispatch_thread_message_asgi",
+            create_autospec(
+                agent_tools._dispatch_thread_message_asgi,
+                spec_set=True,
+                return_value=(200, {"run_id": str(uuid4())}),
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.ws_db,
+            "get_workspaces_for_user",
+            create_autospec(
+                agent_tools.ws_db.get_workspaces_for_user,
+                spec_set=True,
+                return_value=([], 0),
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.verdict_db,
+            "list_user_verdicts",
+            create_autospec(
+                agent_tools.verdict_db.list_user_verdicts, spec_set=True, return_value=[]
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.monitor_service,
+            "list_monitors_for_user",
+            create_autospec(
+                agent_tools.monitor_service.list_monitors_for_user,
+                spec_set=True,
+                return_value=[],
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.shared_documents,
+            "list_shared_documents_for_user",
+            create_autospec(
+                agent_tools.shared_documents.list_shared_documents_for_user,
+                spec_set=True,
+                return_value=[],
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.pub_db,
+            "get_publication",
+            create_autospec(
+                agent_tools.pub_db.get_publication,
+                spec_set=True,
+                return_value={
+                    "publication_id": pub_id,
+                    "workspace_id": ws_id,
+                    "user_id": "ext-user-1",
+                    "title": "Report",
+                },
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_get_publication_text",
+            create_autospec(
+                agent_tools._get_publication_text,
+                spec_set=True,
+                return_value=f"## {secret_section}\n\nBody text.",
+            ),
+        )
+
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            await mcp_env["server"].call_tool(
+                "list_workspace_files", {"workspace_id": ws_id, "path": secret_path}
+            )
+            await mcp_env["server"].call_tool(
+                "read_workspace_file", {"workspace_id": ws_id, "path": secret_path}
+            )
+            await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"workspace_id": ws_id, "prompt": secret_prompt},
+            )
+            await mcp_env["server"].call_tool(
+                "list_reports_and_cards", {"query": secret_query}
+            )
+            await mcp_env["server"].call_tool(
+                "read_report_or_card",
+                {"item_id": f"pub:{pub_id}", "section": secret_section},
+            )
+            await guards.flush_audit_tasks()
+        finally:
+            _unbind_principal(tokens)
+
+        dumped = json.dumps(mcp_env["audit_records"], ensure_ascii=False)
+        for sensitive in (secret_prompt, secret_path, secret_query.lower(), secret_section):
+            assert sensitive not in dumped
+
+        by_tool = {r["tool_name"]: r["args_summary"] for r in mcp_env["audit_records"]}
+        assert set(by_tool["submit_research_task"]["prompt_summary"].keys()) == {
+            "chars",
+            "bytes",
+            "sha256",
+        }
+        assert set(by_tool["read_workspace_file"]["path_summary"].keys()) == {
+            "chars",
+            "bytes",
+            "sha256",
+        }
+        assert set(by_tool["list_reports_and_cards"]["query_summary"].keys()) == {
+            "chars",
+            "bytes",
+            "sha256",
+        }
+        assert set(by_tool["read_report_or_card"]["section_summary"].keys()) == {
+            "chars",
+            "bytes",
+            "sha256",
+        }
+
+        # Guard-level defense-in-depth hashes even short sensitive keys directly.
+        direct = guards.sanitize_args_summary(
+            {"prompt": "hi", "query": "nvda", "path": "a.md", "section": "s1"}
+        )
+        for key in ("prompt", "query", "path", "section"):
+            assert isinstance(direct[key], dict)
+            assert set(direct[key].keys()) == {"chars", "bytes", "sha256"}
+
+    @pytest.mark.asyncio
+    async def test_mcp_file_tools_hide_and_block_agents_dir_virtual_and_symlinks(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 5: .agents/ (incl. virtual files & resolved symlinks) is blocked for ALL tiers."""
+        ws_id = str(uuid4())
+        # Even internal tier must never see or read .agents/.
+        mcp_env["tier_mock"].return_value = "internal"
+        ws_guard = create_autospec(
+            agent_tools.require_workspace_access,
+            spec_set=True,
+            return_value={"workspace_id": ws_id, "user_id": "int-user-1"},
+        )
+        list_mock = create_autospec(
+            agent_tools.workspace_files_crud.list_workspace_files,
+            spec_set=True,
+            return_value={
+                "path": ".",
+                "files": [
+                    "reports/nvda.md",
+                    ".agents/user/portfolio.json",
+                    ".agents/automations/daily.json",
+                    ".agents/threads/t1/commands/cmd1.log",
+                    {"path": "sub/../.agents/hidden.txt", "type": "file"},
+                ],
+            },
+        )
+        read_mock = create_autospec(
+            agent_tools.workspace_files_crud.read_workspace_file,
+            spec_set=True,
+            return_value={
+                "workspace_id": ws_id,
+                "path": ".agents/threads/t1/commands/cmd1.log",
+                "content": "SUPER_SECRET_AGENT_LOG",
+            },
+        )
+        monkeypatch.setattr(agent_tools, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(
+            agent_tools.workspace_files_crud, "list_workspace_files", list_mock
+        )
+        monkeypatch.setattr(
+            agent_tools.workspace_files_crud, "read_workspace_file", read_mock
+        )
+
+        tokens = _bind_principal(user_id="int-user-1")
+        try:
+            list_res = await mcp_env["server"].call_tool(
+                "list_workspace_files",
+                {"workspace_id": ws_id, "include_system": True},
+            )
+            list_agents_res = await mcp_env["server"].call_tool(
+                "list_workspace_files",
+                {"workspace_id": ws_id, "path": ".agents/user"},
+            )
+            read_virtual_res = await mcp_env["server"].call_tool(
+                "read_workspace_file",
+                {"workspace_id": ws_id, "path": ".agents/user/portfolio.json"},
+            )
+            read_traversal_res = await mcp_env["server"].call_tool(
+                "read_workspace_file",
+                {"workspace_id": ws_id, "path": "reports/../.agents/threads/a.log"},
+            )
+            # Symlink named innocuously whose resolved canonical path lands in .agents/.
+            read_symlink_res = await mcp_env["server"].call_tool(
+                "read_workspace_file",
+                {"workspace_id": ws_id, "path": "reports/innocent_link.md"},
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert list_res.is_error is False
+        entries = _decode_result(list_res)["entries"]
+        assert [e["path"] for e in entries] == ["reports/nvda.md"]
+        # Always forced include_system=False on underlying CRUD call.
+        assert list_mock.await_args.kwargs["include_system"] is False
+
+        assert list_agents_res.is_error is True
+        assert _decode_result(list_agents_res)["error"] == "not_found"
+
+        assert read_virtual_res.is_error is True
+        assert _decode_result(read_virtual_res)["error"] == "not_found"
+        assert read_traversal_res.is_error is True
+        assert _decode_result(read_traversal_res)["error"] == "not_found"
+
+        assert read_symlink_res.is_error is True
+        symlink_body = _decode_result(read_symlink_res)
+        assert symlink_body["error"] == "not_found"
+        assert "SUPER_SECRET_AGENT_LOG" not in json.dumps(symlink_body)
+        # Underlying read was called only for the symlink (direct .agents/ paths stopped earlier).
+        assert read_mock.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_submit_uses_authoritative_run_record_and_rolling_implicit_window(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 7: task_id/run_id follow DB run row; implicit dedup crosses 10m clock boundary."""
+        home_ws_id = str(uuid4())
+        real_tid = str(uuid4())
+        real_rid = str(uuid4())
+        wrong_tid = str(uuid4())
+        wrong_rid = str(uuid4())
+
+        monkeypatch.setattr(
+            agent_tools.ws_db,
+            "get_or_create_home_workspace",
+            create_autospec(
+                agent_tools.ws_db.get_or_create_home_workspace,
+                spec_set=True,
+                return_value={"workspace_id": home_ws_id, "user_id": "ext-user-1"},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_db_get_grant",
+            create_autospec(agent_tools._db_get_grant, spec_set=True, return_value=None),
+        )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "create_thread",
+            create_autospec(
+                agent_tools.conv_db.create_thread,
+                spec_set=True,
+                side_effect=lambda **kw: {"conversation_thread_id": kw["conversation_thread_id"]},
+            ),
+        )
+
+        dispatched_rks: list[str] = []
+
+        async def _dispatch_returning_wrong_ids(**kw: Any) -> tuple[int, dict[str, Any]]:
+            dispatched_rks.append(kw["request_key"])
+            return 200, {"thread_id": wrong_tid, "run_id": wrong_rid}
+
+        dispatch_mock = create_autospec(
+            agent_tools._dispatch_thread_message_asgi,
+            spec_set=True,
+            side_effect=_dispatch_returning_wrong_ids,
+        )
+        monkeypatch.setattr(agent_tools, "_dispatch_thread_message_asgi", dispatch_mock)
+        monkeypatch.setattr(
+            agent_tools.tl_db,
+            "find_run_by_request_key",
+            create_autospec(
+                agent_tools.tl_db.find_run_by_request_key,
+                spec_set=True,
+                side_effect=lambda rk: (
+                    {
+                        "conversation_thread_id": real_tid,
+                        "conversation_response_id": real_rid,
+                        "user_id": "ext-user-1",
+                        "request_key": rk,
+                    }
+                    if rk in dispatched_rks
+                    else None
+                ),
+            ),
+        )
+
+        # Simulate wall-clock crossing a fixed 10-minute boundary (599 -> 601).
+        wall_clock = iter([599.0, 601.0])
+        monkeypatch.setattr(agent_tools.time, "time", lambda: next(wall_clock, 601.0))
+
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            first_res = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "检查算力租赁回报率"},
+            )
+            second_res = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "检查算力租赁回报率"},
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert first_res.is_error is False
+        first_body = _decode_result(first_res)
+        assert first_body["task_id"] == real_tid
+        assert first_body["run_id"] == real_rid
+        assert first_body["dalton_url"] == f"https://dalton.example.com/chat/{real_tid}"
+
+        assert second_res.is_error is False
+        second_body = _decode_result(second_res)
+        assert second_body["deduplicated"] is True
+        assert second_body["task_id"] == real_tid
+        assert second_body["run_id"] == real_rid
+        assert dispatch_mock.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_timeout_budget_covers_tier_lookup_and_rate_limit_prechecks(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 8: shared 28s deadline spans get_user_tier, rate limiting, and fn()."""
+        monkeypatch.setattr(guards, "TOOL_TIMEOUT_SECONDS", 0.06)
+
+        async def _slow_tier(_uid: str) -> str:
+            await asyncio.sleep(0.04)
+            return "external"
+
+        mcp_env["tier_mock"].side_effect = _slow_tier
+
+        async def _slow_fn() -> dict[str, Any]:
+            await asyncio.sleep(0.04)
+            return {"ok": True}
+
+        # Combined 0.04 + 0.04 = 0.08 > 0.06 even though each individual step < 0.06.
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            res = await guards.run_tool(
+                "list_workspaces",
+                scope="agent:read",
+                kind="read",
+                args_summary={},
+                fn=_slow_fn,
+            )
+            await guards.flush_audit_tasks()
+        finally:
+            _unbind_principal(tokens)
+
+        assert isinstance(res, CallToolResult) and res.is_error is True
+        body = _decode_result(res)
+        assert body["error"] == "timeout"
+        assert body["retryable"] is True
+        assert mcp_env["audit_records"][-1]["status"] == "timeout"
+
+    @pytest.mark.asyncio
+    async def test_read_workspace_file_413_and_missing_section_truncation(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 9: 413 returns file_too_large + download URL; missing section echo is truncated."""
+        ws_id = str(uuid4())
+        pub_id = str(uuid4())
+        monkeypatch.setattr(
+            agent_tools,
+            "require_workspace_access",
+            create_autospec(
+                agent_tools.require_workspace_access,
+                spec_set=True,
+                return_value={"workspace_id": ws_id, "user_id": "ext-user-1"},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.workspace_files_crud,
+            "read_workspace_file",
+            create_autospec(
+                agent_tools.workspace_files_crud.read_workspace_file,
+                spec_set=True,
+                side_effect=HTTPException(status_code=413, detail="Too large"),
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.pub_db,
+            "get_publication",
+            create_autospec(
+                agent_tools.pub_db.get_publication,
+                spec_set=True,
+                return_value={
+                    "publication_id": pub_id,
+                    "workspace_id": ws_id,
+                    "user_id": "ext-user-1",
+                    "title": "Report",
+                },
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_get_publication_text",
+            create_autospec(
+                agent_tools._get_publication_text,
+                spec_set=True,
+                return_value="## 执行摘要\n\n内容。",
+            ),
+        )
+
+        huge_section = "超长不存在章节名" * 80
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            large_res = await mcp_env["server"].call_tool(
+                "read_workspace_file",
+                {"workspace_id": ws_id, "path": "data/huge.csv"},
+            )
+            sec_res = await mcp_env["server"].call_tool(
+                "read_report_or_card",
+                {"item_id": f"pub:{pub_id}", "section": huge_section},
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert large_res.is_error is True
+        large_body = _decode_result(large_res)
+        assert large_body["error"] == "file_too_large"
+        assert large_body["retryable"] is False
+        assert "https://dalton.example.com/chat?workspace=" in large_body["message"]
+        assert "data/huge.csv" in large_body["message"]
+
+        assert sec_res.is_error is True
+        sec_body = _decode_result(sec_res)
+        assert sec_body["error"] == "not_found"
+        assert len(sec_body["message"]) < 200
+        assert huge_section not in sec_body["message"]
+
+    @pytest.mark.asyncio
+    async def test_mcp_entrypoint_sets_caller_ip_from_trusted_proxy_in_audit(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 10: /mcp resolves caller_ip via extract_client_ip and records it in audit."""
+        monkeypatch.setenv("DALTON_TRUSTED_PROXY_HOPS", "1")
+        monkeypatch.setenv("DALTON_TRUSTED_PROXIES", "10.0.0.0/8")
+
+        monkeypatch.setattr(
+            mcp_server_mod,
+            "has_capability",
+            create_autospec(mcp_server_mod.has_capability, spec_set=True, return_value=True),
+        )
+        monkeypatch.setattr(
+            mcp_server_mod,
+            "is_company_system_user",
+            create_autospec(
+                mcp_server_mod.is_company_system_user, spec_set=True, return_value=False
+            ),
+        )
+        monkeypatch.setattr(
+            mcp_server_mod,
+            "is_holder",
+            create_autospec(mcp_server_mod.is_holder, spec_set=True, return_value=False),
+        )
+        monkeypatch.setattr(
+            mcp_server_mod,
+            "verify_mcp_access_token",
+            create_autospec(
+                mcp_server_mod.verify_mcp_access_token,
+                spec_set=True,
+                return_value=OAuthPrincipal(
+                    user_id="ext-user-1",
+                    client_id="https://client.example/mcp.json",
+                    scopes=("agent:read",),
+                    sid=str(uuid4()),
+                    audience="https://dalton.example.com/mcp",
+                ),
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.portfolio_db,
+            "get_user_portfolio",
+            create_autospec(
+                agent_tools.portfolio_db.get_user_portfolio,
+                spec_set=True,
+                return_value=[],
+            ),
+        )
+
+        asgi_app = mcp_server_mod.McpGatewayASGIApp(server=mcp_env["server"])
+        transport = httpx.ASGITransport(app=asgi_app, client=("10.2.3.4", 43210))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="https://dalton.example.com"
+        ) as client:
+            resp = await client.post(
+                "/mcp",
+                headers={
+                    "Authorization": "Bearer valid-test-token",
+                    "Accept": "application/json, text/event-stream",
+                    "X-Forwarded-For": "203.0.113.77",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "get_portfolio", "arguments": {}},
+                },
+            )
+        await guards.flush_audit_tasks()
+
+        assert resp.status_code == 200
+        assert mcp_env["audit_records"]
+        assert mcp_env["audit_records"][-1]["tool_name"] == "get_portfolio"
+        assert mcp_env["audit_records"][-1]["caller_ip"] == "203.0.113.77"
