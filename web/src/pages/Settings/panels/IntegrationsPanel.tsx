@@ -18,7 +18,7 @@ import { DaltonChannelBindingsCard } from './dalton/DaltonChannelBindingsCard';
 import { DaltonNotifyTargetsCard } from './dalton/DaltonNotifyTargetsCard';
 import { DaltonWeixinBindCard } from './dalton/DaltonWeixinBindCard';
 import { PersonalIntegrationsCard } from './dalton/PersonalIntegrationsCard'; // DALTON-HOOK(personal-integrations)
-import { DaltonMcpGrantsCard } from '@/lib/dalton/McpOAuthViews'; // DALTON-HOOK(mcp-gateway)
+import { DaltonMcpGrantsCard, DaltonMcpPatsCard } from '@/lib/dalton/McpOAuthViews'; // DALTON-HOOK(mcp-gateway)
 
 /**
  * Integrations: each chat app with whether it is linked, and the way to set it
@@ -53,8 +53,9 @@ export function IntegrationsPanel() {
     <>
       {/* DALTON-HOOK(personal-integrations): personal calendar & mail OAuth connections */}
       {showPersonalIntegrations && <PersonalIntegrationsCard />}
-      {/* DALTON-HOOK(mcp-gateway): remote MCP OAuth client grants */}
+      {/* DALTON-HOOK(mcp-gateway): remote MCP OAuth client grants & personal access tokens */}
       {showMcpGateway && <DaltonMcpGrantsCard />}
+      {showMcpGateway && <DaltonMcpPatsCard />}
       {/* DALTON-HOOK(settings-reorg): personal notify switches, channel bindings, and WeChat link */}
       {showNotifyTargets && <DaltonNotifyTargetsCard />}
       {showChannelBindings && <DaltonChannelBindingsCard />}

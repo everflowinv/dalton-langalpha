@@ -667,11 +667,12 @@ ALLOWED_HOOKS=(
   # (httpx.AsyncClient SSL/CA init in fmp_client.py, and Path.read_bytes in
   # assets.py, home_handback_transfer.py, transfer.py) via asyncio.to_thread.
   "event-loop-offload"
-  # Lane 187: remote MCP gateway (CapabilityId.MCP_GATEWAY, default off) —
-  # local PEM key warmup & sid grant liveness in oauth_resource.py, conditional
-  # OAuth 2.1 + /mcp mounting & lifespan in setup.py, capability mirror in
-  # useCapabilities.ts, /oauth/mcp/consent route in App.tsx, and grant management
-  # card in IntegrationsPanel.tsx.
+  # Lane 187 / 195: remote MCP gateway (CapabilityId.MCP_GATEWAY, default off) —
+  # local PEM key warmup & sid grant liveness in oauth_resource.py, dmcp_ PAT
+  # rejection before OSS local owner in api.py, /mcp + consent query scrubbing
+  # in private_query.py, conditional OAuth 2.1 + /mcp mounting & lifespan in
+  # setup.py, capability mirror in useCapabilities.ts, /oauth/mcp/consent route
+  # in App.tsx, and grant/PAT management cards in IntegrationsPanel.tsx.
   "mcp-gateway"
   # Lane 192: move workspace sharing entry out of ChatView top bar into the
   # sidebar workspace options menu while keeping ThreadGallery unchanged.

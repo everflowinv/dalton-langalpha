@@ -35,6 +35,11 @@ from src.dalton.mcp_gateway.oauth import (
     validate_mcp_public_base_url,
     verify_mcp_access_token,
 )
+from src.dalton.mcp_gateway.pats import (
+    build_pat_router,
+    is_mcp_pat,
+    verify_mcp_pat,
+)
 from src.server.database.shared_workspaces import is_holder
 from src.server.dependencies.principal import Principal
 from src.server.utils.api import admit_caller
@@ -308,45 +313,116 @@ class McpGatewayASGIApp:
             await resp(scope, receive, send)
             return
 
-        try:
-            oauth_principal = await verify_mcp_access_token(token)
-        except HTTPException as exc:
-            if exc.status_code == 503:
-                headers = dict(exc.headers or {})
+        grant_id_val: str | None = None
+        if is_mcp_pat(token):
+            try:
+                pat_principal = await verify_mcp_pat(token)
+            except HTTPException as exc:
+                if exc.status_code == 503:
+                    headers = dict(exc.headers or {})
+                    resp = JSONResponse(
+                        status_code=503,
+                        content={"detail": exc.detail},
+                        headers=headers,
+                    )
+                elif exc.status_code == 403:
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": "access_denied",
+                            "error_description": "Caller identity is not permitted",
+                        },
+                        headers={"Cache-Control": "no-store"},
+                    )
+                else:
+                    resp = JSONResponse(
+                        status_code=401,
+                        content={
+                            "error": "invalid_token",
+                            "error_description": "Access token is invalid, expired, or revoked",
+                        },
+                        headers={
+                            "WWW-Authenticate": _build_www_authenticate_header(error="invalid_token"),
+                            "Cache-Control": "no-store",
+                        },
+                    )
+                await resp(scope, receive, send)
+                return
+
+            if is_company_system_user(pat_principal.user_id) or is_holder(pat_principal.user_id):
                 resp = JSONResponse(
-                    status_code=503,
-                    content={"detail": exc.detail},
-                    headers=headers,
+                    status_code=403,
+                    content={"error": "access_denied", "error_description": "Caller identity is not permitted"},
+                    headers={"Cache-Control": "no-store"},
                 )
-            else:
+                await resp(scope, receive, send)
+                return
+
+            principal = Principal(
+                user_id=pat_principal.user_id,
+                auth="pat",
+                client_id=None,
+                scopes=pat_principal.scopes,
+            )
+        else:
+            try:
+                oauth_principal = await verify_mcp_access_token(token)
+            except HTTPException as exc:
+                if exc.status_code == 503:
+                    headers = dict(exc.headers or {})
+                    resp = JSONResponse(
+                        status_code=503,
+                        content={"detail": exc.detail},
+                        headers=headers,
+                    )
+                else:
+                    resp = JSONResponse(
+                        status_code=401,
+                        content={
+                            "error": "invalid_token",
+                            "error_description": "Access token is invalid, expired, or revoked",
+                        },
+                        headers={
+                            "WWW-Authenticate": _build_www_authenticate_header(error="invalid_token"),
+                            "Cache-Control": "no-store",
+                        },
+                    )
+                await resp(scope, receive, send)
+                return
+
+            # Defense-in-depth exact audience assertion.
+            expected_resource = get_mcp_resource_url()
+            if not expected_resource or oauth_principal.audience != expected_resource:
                 resp = JSONResponse(
                     status_code=401,
                     content={
                         "error": "invalid_token",
-                        "error_description": "Access token is invalid, expired, or revoked",
+                        "error_description": "Token audience does not match MCP resource URL",
                     },
                     headers={
                         "WWW-Authenticate": _build_www_authenticate_header(error="invalid_token"),
                         "Cache-Control": "no-store",
                     },
                 )
-            await resp(scope, receive, send)
-            return
+                await resp(scope, receive, send)
+                return
 
-        # Defense-in-depth exact audience assertion.
-        expected_resource = get_mcp_resource_url()
-        if not expected_resource or oauth_principal.audience != expected_resource:
-            resp = JSONResponse(
-                status_code=401,
-                content={
-                    "error": "invalid_token",
-                    "error_description": "Token audience does not match MCP resource URL",
-                },
-                headers={
-                    "WWW-Authenticate": _build_www_authenticate_header(error="invalid_token"),
-                    "Cache-Control": "no-store",
-                },
+            if is_company_system_user(oauth_principal.user_id) or is_holder(oauth_principal.user_id):
+                resp = JSONResponse(
+                    status_code=403,
+                    content={"error": "access_denied", "error_description": "Caller identity is not permitted"},
+                    headers={"Cache-Control": "no-store"},
+                )
+                await resp(scope, receive, send)
+                return
+
+            principal = Principal(
+                user_id=oauth_principal.user_id,
+                auth="oauth",
+                client_id=oauth_principal.client_id,
+                scopes=oauth_principal.scopes,
             )
+<<<<<<< HEAD
             await resp(scope, receive, send)
             return
 
@@ -391,6 +467,9 @@ class McpGatewayASGIApp:
             client_id=oauth_principal.client_id,
             scopes=oauth_principal.scopes,
         )
+=======
+            grant_id_val = oauth_principal.sid
+>>>>>>> refs/lanes/l195
 
         resolved_ip = extract_client_ip(Request(scope))
         caller_ip = (
@@ -400,8 +479,12 @@ class McpGatewayASGIApp:
         )
 
         p_tok = _current_principal.set(principal)
+<<<<<<< HEAD
         g_tok = _current_grant_id.set(oauth_principal.sid)
         ip_tok = _current_caller_ip.set(caller_ip)
+=======
+        g_tok = _current_grant_id.set(grant_id_val)
+>>>>>>> refs/lanes/l195
         try:
             server = self._resolve_server()
             active_mgr = _active_session_manager
@@ -444,9 +527,10 @@ async def mcp_gateway_lifespan() -> AsyncIterator[None]:
 
 
 def mount_mcp_gateway(app: FastAPI, *, server: MCPServer | None = None) -> None:
-    """Mount OAuth 2.1 routes, grant management routes, `/mcp`, and consent CSP middleware on ``app``."""
+    """Mount OAuth 2.1 routes, PAT routes, grant management routes, `/mcp`, and consent CSP middleware on ``app``."""
     app.add_middleware(McpConsentCspMiddleware)
     app.include_router(build_oauth_router())
+    app.include_router(build_pat_router())
     endpoint = McpGatewayASGIApp(server=server)
     app.router.routes.append(
         Route("/mcp", endpoint=endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"])
