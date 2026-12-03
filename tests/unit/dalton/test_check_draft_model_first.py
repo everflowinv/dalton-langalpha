@@ -750,10 +750,17 @@ def test_mechanical_verification_quote_units_ratio_ranges_and_derived() -> None:
     )
     assert b_ok == "verified"
 
-    # 2. Model says contradicted, but after unit conversion values are equal -> upgraded to verified
+    # 2. Model says contradicted (`numeric_mismatch`), but after unit conversion values are equal -> upgraded to verified
     b_flip, _ = verify_llm_judge_verdict(
         fig_rev,
-        {"verdict": "contradicted", "matched_source_id": "E-1", "quote": "3Q26 营业利润为 845.0 百万元。", "quote_number_raw": "845.0 百万元"},
+        {
+            "verdict": "contradicted",
+            "conflict_type": "numeric_mismatch",
+            "matched_source_id": "E-1",
+            "quote": "3Q26 营业利润为 845.0 百万元。",
+            "quote_number_raw": "845.0 百万元",
+            "explanation": "8.45 亿元 vs 845.0 百万元",
+        },
         cands_rev,
     )
     assert b_flip == "verified"

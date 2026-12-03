@@ -288,8 +288,8 @@ def _extract_footnote_target_token(raw_rhs: str) -> str:
             return m_cell.group(1).strip().strip("`")
         if m_sheet := _MODEL_FN_SHEET_RE.match(rhs):
             tok = m_sheet.group(1).strip().strip("`")
-            # Strip trailing inline commentary after a separator or space + non-ASCII description
-            tok = re.split(r"\s+(?:[-–—:]|[\u4e00-\u9fff])", tok, maxsplit=1)[0].strip()
+            # Strip trailing inline commentary only after an explicit separator (keep spaces before CJK in sheet names like `#2024 年报`)
+            tok = re.split(r"\s+[-–—:：]", tok, maxsplit=1)[0].strip()
             return tok
     return re.split(r"[\s（(]", rhs, maxsplit=1)[0].strip().strip("`")
 

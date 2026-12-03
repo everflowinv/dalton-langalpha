@@ -280,6 +280,19 @@ def _are_dimensions_compatible(
     return fig_dim in ("count", "other") and src_dim in ("count", "other") and fig.scale == 1.0 and src_scale == 1.0 and fig_mult == 1.0 and src_mult == 1.0
 
 
+def _figure_tol_base(fig: ExtractedFigure, fig_dim: str, src_dim: str | None = None) -> float:
+    """Compute rounding tolerance in unified base units from ``fig``'s displayed precision."""
+    ulp_half = 0.5 * (10.0 ** (-fig.decimals))
+    is_pct = fig_dim == "pct" and (src_dim is None or src_dim == "pct")
+    tol_display = (
+        max(ulp_half, abs(fig.value) * 0.01)
+        if (is_pct and fig.label_hint == "derived" and fig.value != 0)
+        else ulp_half
+    )
+    fig_eff_scale = fig.scale if fig.scale > 1.0 else UNIT_BASE.get(fig.unit, (1.0, ""))[0]
+    return tol_display * fig_eff_scale
+
+
 def values_within_tolerance(
     fig: ExtractedFigure, src_value: float, src_unit: str, src_scale: float = 1.0, *,
     stored_as_ratio: bool = False, pct_from_number_format: bool = False,
@@ -299,9 +312,7 @@ def values_within_tolerance(
     src_base, src_dim = _to_base(eff_v, eff_u, eff_s, eff_c)
 
     ulp_half = 0.5 * (10.0 ** (-fig.decimals))
-    tol_display = (max(0.05, ulp_half, abs(fig.value) * 0.01) if (fig.label_hint == "derived" and fig.value != 0) else max(0.05, ulp_half)) if (fig_dim == "pct" and src_dim == "pct") else ulp_half
-    fig_eff_scale = fig.scale if fig.scale > 1.0 else UNIT_BASE.get(fig.unit, (1.0, ""))[0]
-    tol_base = tol_display * fig_eff_scale
+    tol_base = _figure_tol_base(fig, fig_dim, src_dim)
     dims_compatible = _are_dimensions_compatible(fig, fig_base, fig_dim, eff_u, eff_s, src_base, src_dim)
     loc = fig.location or {}
     fig_lo, fig_hi = loc.get("range_low"), loc.get("range_high")
@@ -324,7 +335,7 @@ def values_within_tolerance(
             return True, False, 0.0
         return False, False, abs(fig_base - src_base)
 
-    if abs(fig.value - eff_v) <= max(0.05, ulp_half) * 1.0001:
+    if abs(fig.value - eff_v) <= ulp_half * 1.0001:
         return False, True, abs(fig_base - src_base)
     return False, False, abs(fig_base - src_base)
 
@@ -379,10 +390,7 @@ class SourceParseCache:
             cand_dims.append(f"{fd}_per_share")
         elif fd in ("count", "other"):
             cand_dims.append("other" if fd == "count" else "count")
-        ulp_half = 0.5 * (10.0 ** (-fig.decimals))
-        tol_display = (max(0.05, ulp_half, abs(fig.value) * 0.01) if (fig.label_hint == "derived" and fig.value != 0) else max(0.05, ulp_half)) if fd == "pct" else ulp_half
-        fig_eff_scale = fig.scale if fig.scale > 1.0 else UNIT_BASE.get(fig.unit, (1.0, ""))[0]
-        tol_base = tol_display * fig_eff_scale * 1.0002 + 1e-9
+        tol_base = _figure_tol_base(fig, fd) * 1.0002 + 1e-9
         if fig_lo is not None and fig_hi is not None:
             lo_b = _to_base(float(fig_lo), fig.unit, fig.scale, fig.currency)[0]
             hi_b = _to_base(float(fig_hi), fig.unit, fig.scale, fig.currency)[0]
@@ -1936,6 +1944,125 @@ def _extract_hit_window_with_span(
     return body[s:e], (s, e)
 
 
+_ISO_DATE_WIN_RE = re.compile(r"(?<![\d])((?:19|20)\d{2})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])(?![\d])")
+_CN_DATE_WIN_RE = re.compile(r"((?:19|20)\d{2})\s*年\s*(0?[1-9]|1[0-2])\s*月\s*(0?[1-9]|[12]\d|3[01])\s*[日号]")
+
+
+def _extract_dates_set(text: str) -> set[str]:
+    out: set[str] = set()
+    for m in _ISO_DATE_WIN_RE.finditer(text or ""):
+        out.add(f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}")
+    for m in _CN_DATE_WIN_RE.finditer(text or ""):
+        out.add(f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}")
+    return out
+
+
+def _extract_semantic_window_with_span(
+    body: str,
+    fig: ExtractedFigure,
+    *,
+    window: int = 1000,
+    local_tokens: set[str] | None = None,
+    m_tokens: set[str] | None = None,
+    local_aliases: set[str] | None = None,
+    q_aliases: set[str] | None = None,
+    metric_aliases: dict[str, list[str]] | None = None,
+    exclude_span: tuple[int, int] | None = None,
+) -> tuple[str, tuple[int, int]] | None:
+    """Locate a semantic window centered on the draft's entity + metric + period outside ``exclude_span``.
+
+    Prevents a same-value hit next to a DIFFERENT entity/period from hiding the paragraph that
+    actually states the draft's entity/metric/period (e.g. a real conflict in a long cited doc).
+    """
+    if not body or len(body) <= window:
+        return None
+    loc_toks = {t for t in (local_tokens or set()) if len(t) >= 2}
+    met_toks = {t for t in (m_tokens or set()) if len(t) >= 2}
+    all_aliases = (local_aliases or set()) | (q_aliases or set())
+    fig_p = normalize_period(fig.period)
+    draft_sent = str((fig.location or {}).get("sentence") or "")
+    draft_dates = _extract_dates_set(fig.period) | _extract_dates_set(draft_sent)
+    if not (loc_toks or met_toks or all_aliases or fig_p or draft_dates):
+        return None
+
+    excl_toks = _extract_recall_tokens(body[exclude_span[0] : exclude_span[1]]) if exclude_span is not None else set()
+    missing_loc_toks = (loc_toks - excl_toks) if exclude_span is not None else set()
+
+    merged_aliases = {**DEFAULT_METRIC_ALIASES, **(metric_aliases or {})} if all_aliases else {}
+    target_alias_words: list[tuple[str, list[str]]] = [
+        (grp, [w.lower() for w in merged_aliases.get(grp, ())]) for grp in all_aliases if grp in merged_aliases
+    ]
+
+    # Split body into paragraph blocks; subdivide oversized blocks into line/half-window slices.
+    blocks: list[tuple[int, int]] = []
+    for pm in re.finditer(r"[^\n]+(?:\n(?!\s*\n)[^\n]+)*", body):
+        bs, be = pm.start(), pm.end()
+        if be - bs <= window:
+            blocks.append((bs, be))
+        else:
+            for lm in re.finditer(r"[^\n]+", body[bs:be]):
+                ls, le = bs + lm.start(), bs + lm.end()
+                if le - ls <= window:
+                    blocks.append((ls, le))
+                else:
+                    step = max(200, window // 2)
+                    pos = ls
+                    while pos < le:
+                        blocks.append((pos, min(le, pos + window)))
+                        pos += step
+
+    best_score: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
+    best_block: tuple[int, int] | None = None
+    for bs, be in blocks:
+        if exclude_span is not None:
+            ov = max(0, min(be, exclude_span[1]) - max(bs, exclude_span[0]))
+            if ov > 0 and ov >= (be - bs) * 0.5:
+                continue
+        b_txt = body[bs:be]
+        b_toks = _extract_recall_tokens(b_txt)
+        miss_hits = len(missing_loc_toks & b_toks) if missing_loc_toks else 0
+        loc_hits = len(loc_toks & b_toks) if loc_toks else 0
+        met_hits = len(met_toks & b_toks) if met_toks else 0
+        al_hits = 0
+        if target_alias_words:
+            b_low = " ".join(b_txt.lower().split())
+            al_hits = sum(1 for _grp, words in target_alias_words if any(_alias_in_metric(w, b_low) for w in words))
+        per_hit = 0
+        if fig_p:
+            b_periods = {normalize_period(m.group(1)) for m in _PERIOD_TOKEN_RE.finditer(b_txt)}
+            if fig_p in b_periods or fig_p.lower() in b_txt.lower():
+                per_hit = 1
+        if not per_hit and draft_dates:
+            if draft_dates & _extract_dates_set(b_txt):
+                per_hit = 1
+        has_metric = bool(met_hits or al_hits)
+        has_digit = bool(re.search(r"\d", b_txt))
+        qualified = (
+            (miss_hits > 0 and (has_metric or per_hit or has_digit))
+            or (has_metric and per_hit and has_digit)
+            or (loc_hits >= 2 and (has_metric or per_hit) and has_digit)
+        )
+        if not qualified:
+            continue
+        score = (miss_hits, int(has_metric and per_hit), per_hit, al_hits, loc_hits, met_hits)
+        if score > best_score:
+            best_score = score
+            best_block = (bs, be)
+
+    if best_block is None:
+        return None
+    center = (best_block[0] + best_block[1]) // 2
+    start = max(0, center - window // 2)
+    end = min(len(body), start + window)
+    start = max(0, end - window)
+    s, e = _expand_span_to_preserve_numbers(body, start, end)
+    if exclude_span is not None:
+        ov_win = max(0, min(e, exclude_span[1]) - max(s, exclude_span[0]))
+        if ov_win >= (e - s) * 0.75:
+            return None
+    return body[s:e], (s, e)
+
+
 def _extract_hit_window(
     body: str, fig: ExtractedFigure, *, window: int = 1000, source_cache: SourceParseCache | None = None,
     q_tokens: set[str] | None = None, m_tokens: set[str] | None = None, has_val_hit: bool | None = None,
@@ -2300,9 +2427,32 @@ def retrieve_candidate_sources(
                     })
                 continue
             win_len = (400 if fact_has_hit else 1000) if fn_hit else 500
-            ref_snip, ref_span = _extract_hit_window_with_span(ref_body, fig, window=win_len, source_cache=cache, q_tokens=q_tokens, m_tokens=m_tokens or local_tokens, has_val_hit=bool(rv))
+            ref_snip, ref_span = _extract_hit_window_with_span(ref_body, fig, window=win_len, source_cache=cache, q_tokens=q_tokens, m_tokens=(m_tokens | local_tokens), has_val_hit=bool(rv))
             combined = f"{base_combined} | Ref({ref_path}): {ref_snip}".strip(" |")
             truncated = len(ref_body) > len(ref_snip)
+            sem_win = _extract_semantic_window_with_span(
+                ref_body,
+                fig,
+                window=1000 if fn_hit else 500,
+                local_tokens=local_tokens,
+                m_tokens=m_tokens,
+                local_aliases=local_aliases,
+                q_aliases=q_aliases,
+                metric_aliases=metric_aliases,
+                exclude_span=ref_span,
+            )
+            if sem_win is not None:
+                sem_snip, sem_span = sem_win
+                sem_combined = f"{base_combined} | Ref({ref_path}): {sem_snip}".strip(" |")
+                sem_v, sem_p = _text_vp(sem_snip)
+                sem_raw = int(bool(fig.raw and fig.raw in sem_snip))
+                _add(fn_hit, sem_combined, max(per_hit, sem_p), sem_v, sem_raw, {
+                    "source_id": eid, "ref": f"evidence:{eid}", "kind": "evidence",
+                    "source_identity": ev_identity, "text": sem_combined, "is_cited": bool(fn_hit),
+                    "source_truncated": len(ref_body) > len(sem_snip), "fact_text": fact_str,
+                    "snippet_span": sem_span, "ref_path": ref_path,
+                    "source_full_text": ref_body, "source_base_text": base_combined,
+                })
         else:
             combined = base_combined
             ref_span = None
@@ -2372,10 +2522,7 @@ def retrieve_candidate_sources(
                     cand_dims.append(f"{fd_c}_per_share")
                 elif fd_c in ("count", "other"):
                     cand_dims.append("other" if fd_c == "count" else "count")
-                ulp_h = 0.5 * (10.0 ** (-fig.decimals))
-                tol_d = max(0.05, ulp_h) if fd_c == "pct" else ulp_h
-                f_es = fig.scale if fig.scale > 1.0 else UNIT_BASE.get(fig.unit, (1.0, ""))[0]
-                tol_b = tol_d * f_es * 1.0002 + 1e-9
+                tol_b = _figure_tol_base(fig, fd_c) * 1.0002 + 1e-9
                 for cd_i in cand_dims:
                     if (dv_entry := c_idx["by_dim_val"].get(cd_i)) is not None:
                         dv_vals, dv_idxs = dv_entry
@@ -2431,7 +2578,9 @@ def retrieve_candidate_sources(
                     "source_id": norm_spec, "ref": f"model:{norm_spec}", "kind": "model", "text": c_text,
                     "cell_value": ci_rec["value"], "cell_unit": "pct" if s_ratio else cu,
                     "cell_currency": None if s_ratio else c_cur, "stored_as_ratio": s_ratio,
-                    "period": ci_rec["period"], "metric": str(c_info.get("metric") or c_info.get("row_label") or ""),
+                    "period": ci_rec["period"], "raw_period": str(c_info.get("period") or ""),
+                    "row_label": str(c_info.get("row_label") or ""), "col_label": str(c_info.get("col_label") or ""),
+                    "metric": str(c_info.get("metric") or c_info.get("row_label") or ""),
                     "source_sha256": str(c_info.get("sha256") or ""), "is_cited": bool(fn_hit),
                     **({"from_sheet_ref": True} if (sheet_cell_hit and not exact_cell_hit) else {}),
                 },
@@ -2470,7 +2619,8 @@ def retrieve_candidate_sources(
                     not q_aliases or not (q_aliases & cache.alias_groups(body, metric_aliases))
                 ):
                     continue
-            p_text, p_span = _extract_hit_window_with_span(body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, m_tokens=m_tokens or local_tokens, has_val_hit=bool(val_hit))
+            p_win_len = 1000 if fn_hit else 500
+            p_text, p_span = _extract_hit_window_with_span(body, fig, window=p_win_len, source_cache=cache, q_tokens=q_tokens, m_tokens=(m_tokens | local_tokens), has_val_hit=bool(val_hit))
             truncated = len(body) > len(p_text)
             entry_p: dict[str, Any] = {
                 "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": p_text,
@@ -2480,6 +2630,27 @@ def retrieve_candidate_sources(
                 entry_p["source_full_text"] = body
                 entry_p["snippet_span"] = p_span
             _add(fn_hit, p_text, per_hit, val_hit, raw_hit, entry_p)
+            if truncated:
+                p_sem = _extract_semantic_window_with_span(
+                    body,
+                    fig,
+                    window=p_win_len,
+                    local_tokens=local_tokens,
+                    m_tokens=m_tokens,
+                    local_aliases=local_aliases,
+                    q_aliases=q_aliases,
+                    metric_aliases=metric_aliases,
+                    exclude_span=p_span,
+                )
+                if p_sem is not None:
+                    p_sem_txt, p_sem_span = p_sem
+                    sv, sp = _text_vp(p_sem_txt)
+                    sr = int(bool(fig.raw and fig.raw in p_sem_txt))
+                    _add(fn_hit, p_sem_txt, sp, sv, sr, {
+                        "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": p_sem_txt,
+                        "source_sha256": sha, "is_cited": bool(fn_hit), "source_truncated": len(body) > len(p_sem_txt),
+                        "source_full_text": body, "snippet_span": p_sem_span,
+                    })
 
     # 4. facts_ledger (uses exact resolved keys from `resolve_citation_targets`)
     if not cited_only or cited_facts_keys:

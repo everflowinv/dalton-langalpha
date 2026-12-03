@@ -101,7 +101,7 @@ _VALUATION_SECTION_RE = re.compile(r"(?:估值|目标价|情景|赔率|定价|dc
 CONTRADICTED_REASONS = frozenset({"source_conflict"})
 
 AUDIT_PROMPT_VERSION = "audit_v9"
-AUDIT_ALGO_VERSION = "audit_v19"
+AUDIT_ALGO_VERSION = "audit_v20"
 _PARA_CACHE_VERSION = 5
 
 _AUDIT_CACHE_TAG_RE = re.compile(r"<!--\s*dalton:audit-cache\b")
@@ -433,6 +433,10 @@ JUDGE_SCHEMA: dict[str, Any] = {
         "quote_direction": {"type": ["integer", "null"], "enum": [1, -1, None]},
         "formula": {"type": ["string", "null"], "enum": ["ratio", "growth", "variance", "diff", "sum", "multiple", "bp_diff", "divide", "multiply", None]},
         "operands": {"type": ["array", "null"], "items": JUDGE_OPERAND_SCHEMA},
+        "conflict_type": {
+            "type": ["string", "null"],
+            "enum": ["numeric_mismatch", "semantic_mismatch", "period_mismatch", "caliber_mismatch", "direction_mismatch", "formula_mismatch", None],
+        },
         "incidental_category": {"type": ["string", "null"]},
         "explanation": {"type": "string"},
     },
@@ -706,6 +710,214 @@ def _extract_quote_numbers(quote: str) -> list[ExtractedFigure]:
     return q_figs
 
 
+@dataclasses.dataclass(frozen=True)
+class _MdTableCell:
+    """Exact aligned cell coordinates and headers inside a single Markdown table."""
+
+    row_idx: int
+    col_idx: int
+    row_header: str
+    col_header: str
+    th0: str
+    cell_text: str
+    pre_lines: tuple[str, ...]
+
+
+_NON_MONETARY_TABLE_HDR_RE = re.compile(
+    r"(?:[%％]|率\b|占比|增速|同比|环比|毛利率|净利率|利润率|份额|市占率|倍数|市盈率|市销率|市净率|"
+    r"股本|股数|万股|亿股|百万股|门店|员工|日活|月活|用户数?|客户数?|销量|出货量|基点|百分点|"
+    r"\b(?:pct|bps?|pp|margin|ratio|rate|share|growth|yoy|qoq|mom|p/e|p/b|p/s|ev/ebitda|ev/sales|multiple|"
+    r"shares?|users?|dau|mau|dap|headcount|employees?|stores?|units?|count)\b)",
+    re.IGNORECASE,
+)
+
+
+def _map_norm_span_to_raw(orig_raw: str, norm_start: int, norm_end: int) -> tuple[int, int] | None:
+    """Map a character span ``[norm_start, norm_end)`` in ``_normalize_ws(orig_raw)`` back to exact offsets in ``orig_raw``."""
+    if not orig_raw or norm_start < 0 or norm_end <= norm_start:
+        return None
+    raw_start: int | None = None
+    raw_end: int | None = None
+    norm_pos = 0
+    for idx, m in enumerate(re.finditer(r"\S+", orig_raw)):
+        if idx > 0:
+            # Single separating space in norm_src at norm_pos
+            if raw_start is None and norm_start == norm_pos:
+                raw_start = m.start()
+            norm_pos += 1
+        tok_len = m.end() - m.start()
+        tok_end = norm_pos + tok_len
+        if raw_start is None and norm_pos <= norm_start < tok_end:
+            raw_start = m.start() + (norm_start - norm_pos)
+        if raw_end is None and norm_pos < norm_end <= tok_end:
+            raw_end = m.start() + (norm_end - norm_pos)
+            break
+        if raw_end is None and norm_end == tok_end + 1:
+            raw_end = m.end()
+            break
+        norm_pos = tok_end
+    if raw_start is None or raw_end is None or raw_end <= raw_start:
+        return None
+    return raw_start, raw_end
+
+
+def _is_md_table_row_str(stripped: str) -> bool:
+    return stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2
+
+
+def _locate_md_table_cell(
+    orig_raw: str, norm_src: str, span: tuple[int, int]
+) -> tuple[bool, _MdTableCell | None]:
+    """Locate the exact Markdown table cell for ``span`` in ``orig_raw``.
+
+    Returns ``(is_table_ctx, cell_or_None)``:
+    - ``(False, None)`` when the number is NOT inside a Markdown table row.
+    - ``(True, _MdTableCell)`` when aligned unambiguously to a specific row & column of its own table.
+    - ``(True, None)`` when inside a Markdown table row that cannot be cleanly aligned to a specific
+      header+separator column (in which case callers must NOT alter units or verify the number).
+    """
+    if not orig_raw:
+        near = norm_src[max(0, span[0] - 40) : min(len(norm_src), span[1] + 40)] if norm_src else ""
+        if near and re.search(r"\|\s*:?-{3,}:?\s*\|", near):
+            return True, None
+        return False, None
+    raw_span = _map_norm_span_to_raw(orig_raw, span[0], span[1])
+    if raw_span is None:
+        return False, None
+    raw_s, raw_e = raw_span
+    raw_lines = orig_raw.splitlines(keepends=True)
+    if not raw_lines:
+        return False, None
+
+    line_starts: list[int] = []
+    pos = 0
+    for ln in raw_lines:
+        line_starts.append(pos)
+        pos += len(ln)
+
+    li = -1
+    for idx, ls in enumerate(line_starts):
+        le = ls + len(raw_lines[idx])
+        if ls <= raw_s < le:
+            li = idx
+            break
+    if li < 0:
+        return False, None
+    raw_line = raw_lines[li]
+    s_ln = raw_line.strip()
+
+    # Single-line flattened markdown table (e.g. newlines stripped) cannot be column-aligned safely
+    if len(raw_lines) == 1:
+        if "|" in raw_line[:raw_s] and "|" in raw_line[raw_e:]:
+            if re.search(r"\|\s*:?-{3,}:?\s*\|", raw_line) or _is_md_table_row_str(s_ln):
+                return True, None
+        return False, None
+
+    if raw_e > line_starts[li] + len(raw_line):
+        # Span crosses a line boundary
+        return (_is_md_table_row_str(s_ln), None)
+
+    if not _is_md_table_row_str(s_ln):
+        return False, None
+
+    # Exact pipe-delimited column alignment on this row
+    rel_s = raw_s - line_starts[li]
+    rel_e = raw_e - line_starts[li]
+    pipe_idxs = [i for i, ch in enumerate(raw_line) if ch == "|"]
+    if len(pipe_idxs) < 2:
+        return True, None
+    col_idx = -1
+    for c_i in range(len(pipe_idxs) - 1):
+        if pipe_idxs[c_i] < rel_s and rel_e <= pipe_idxs[c_i + 1]:
+            col_idx = c_i
+            break
+    if col_idx < 0:
+        return True, None
+
+    # Walk up strictly within THIS contiguous table block (never scanning other tables)
+    top = li
+    while top > 0:
+        prev_s = raw_lines[top - 1].strip()
+        if _is_md_table_row_str(prev_s):
+            top -= 1
+            continue
+        if top - 1 == 0:
+            stripped_wrap = _EVIDENCE_REF_WRAPPER_RE.sub("", prev_s, count=1).strip()
+            if _is_md_table_row_str(stripped_wrap):
+                top -= 1
+        break
+
+    if li <= top + 1 or top + 1 >= len(raw_lines):
+        return True, None
+    hdr_s = raw_lines[top].strip()
+    if top == 0 and not _is_md_table_row_str(hdr_s):
+        hdr_s = _EVIDENCE_REF_WRAPPER_RE.sub("", hdr_s, count=1).strip()
+    sep_s = raw_lines[top + 1].strip()
+    hdr_cells = _split_md_table_row(hdr_s)
+    sep_cells = _split_md_table_row(sep_s)
+    data_cells = _split_md_table_row(s_ln)
+    if not hdr_cells or not _is_separator_row(sep_cells):
+        return True, None
+    if len(hdr_cells) != len(sep_cells) or len(data_cells) != len(hdr_cells) or not (0 <= col_idx < len(hdr_cells)):
+        return True, None
+
+    # Collect up to 3 immediate caption/heading lines directly above THIS table (never crossing another table)
+    pre_lines: list[str] = []
+    k = top - 1
+    blanks = 0
+    while k >= 0 and len(pre_lines) < 3:
+        sk = raw_lines[k].strip()
+        if not sk:
+            blanks += 1
+            if blanks > 1:
+                break
+            k -= 1
+            continue
+        if _is_md_table_row_str(sk):
+            break
+        pre_lines.append(sk)
+        if sk.startswith("#"):
+            break
+        k -= 1
+    pre_lines.reverse()
+
+    return True, _MdTableCell(
+        row_idx=li,
+        col_idx=col_idx,
+        row_header=data_cells[0] if col_idx > 0 else "",
+        col_header=hdr_cells[col_idx],
+        th0=hdr_cells[0] if hdr_cells else "",
+        cell_text=data_cells[col_idx],
+        pre_lines=tuple(pre_lines),
+    )
+
+
+def _apply_parsed_unit_to_fig(sf: ExtractedFigure, parsed_u: Any) -> ExtractedFigure | None:
+    if not parsed_u:
+        return None
+    u_str = str(parsed_u)
+    if u_str == "per_share" and isinstance(parsed_u, _PerShareUnit):
+        return dataclasses.replace(sf, unit=parsed_u, scale=1.0, currency=parsed_u.currency)
+    if u_str in UNIT_BASE:
+        mult, dim = UNIT_BASE[u_str]
+        if dim in ("unknown_currency", "unknown_per_share"):
+            return None
+        cur = dim if dim in _CONCRETE_CURRENCIES else None
+        return dataclasses.replace(sf, unit=u_str, scale=mult, currency=cur)
+    return None
+
+
+def _combine_unknown_scale_with_currency(u_str: str, fallback_texts: list[str]) -> str | None:
+    if not u_str.startswith("unknown_"):
+        return None
+    mag = u_str.split("_", 1)[1]
+    for txt in fallback_texts:
+        cur = _infer_currency_from_text(txt)
+        if cur in _CONCRETE_CURRENCIES and f"{cur}_{mag}" in UNIT_BASE:
+            return f"{cur}_{mag}"
+    return None
+
+
 def _inherit_unit_from_source_context(
     sf: ExtractedFigure,
     orig_raw: str,
@@ -713,71 +925,78 @@ def _inherit_unit_from_source_context(
     norm_num: str,
     norm_src: str,
     exp_span: tuple[int, int],
+    *,
+    table_ctx: bool = False,
+    table_cell: _MdTableCell | None = None,
 ) -> ExtractedFigure:
-    """Recover lost markdown-table header units (e.g. 百万元) or single-currency scale units (e.g. 17,948M -> CNY_mn)."""
-    # 1. Bare unitless number inside a markdown table row: re-parse the enclosing mini-table from original multiline source
-    if sf.unit == "other" and sf.scale == 1.0 and orig_raw and ("|" in norm_q or "|" in norm_src[max(0, exp_span[0] - 40) : min(len(norm_src), exp_span[1] + 40)]):
-        lines = orig_raw.splitlines()
-        target_line_idx = -1
-        for li, ln in enumerate(lines):
-            s_ln = ln.strip()
-            if not (s_ln.startswith("|") and s_ln.endswith("|")):
-                continue
-            n_ln = _normalize_ws(s_ln)
-            if (norm_q in n_ln or n_ln in norm_q) and norm_num in n_ln:
-                target_line_idx = li
-                break
-        if target_line_idx < 0:
-            # Fallback: find any table row containing norm_num and sharing tokens with norm_q
-            q_toks = _extract_recall_tokens(norm_q)
-            best_score = -1
-            for li, ln in enumerate(lines):
-                s_ln = ln.strip()
-                if not (s_ln.startswith("|") and s_ln.endswith("|")):
-                    continue
-                n_ln = _normalize_ws(s_ln)
-                if norm_num not in n_ln:
-                    continue
-                sc = len(q_toks & _extract_recall_tokens(n_ln)) if q_toks else 0
-                if sc > best_score:
-                    best_score = sc
-                    target_line_idx = li
-        if target_line_idx >= 0:
-            # Walk up across contiguous table lines to locate header + separator + preceding unit captions
-            top = target_line_idx
-            while top > 0 and lines[top - 1].strip().startswith("|") and lines[top - 1].strip().endswith("|"):
-                top -= 1
-            hdr_line = lines[top].strip() if top < target_line_idx else ""
-            sep_line = lines[top + 1].strip() if top + 1 < target_line_idx else ""
-            pre_lines: list[str] = []
-            k = top - 1
-            while k >= 0 and len(pre_lines) < 3:
-                sk = lines[k].strip()
-                if sk:
-                    pre_lines.append(sk)
-                    if sk.startswith("#"):
-                        break
-                k -= 1
-            pre_lines.reverse()
-            if hdr_line and sep_line and _is_separator_row(_split_md_table_row(sep_line)):
-                mini_parts = pre_lines + [hdr_line, sep_line, lines[target_line_idx].strip()]
-                mini_figs = extract_figures("\n".join(mini_parts))
-                # Only consider figures extracted from the last line (the data row)
-                data_line_no = len(mini_parts)
-                row_figs = [f for f in mini_figs if (f.location or {}).get("line") == data_line_no]
-                for rf in row_figs:
-                    if abs(rf.value - sf.value) <= 1e-6 and (rf.unit != "other" or rf.scale != 1.0):
-                        return dataclasses.replace(sf, unit=rf.unit, scale=rf.scale, currency=rf.currency)
-            # If table header/caption states a monetary unit (e.g. ### 分部业绩（百万元） / 单位：人民币百万元), inherit it
-            for u_cand_line in ([hdr_line] if hdr_line else []) + list(reversed(pre_lines)):
-                u_parsed = _parse_sheet_level_unit_note(u_cand_line) or _parse_unit_from_label_text(u_cand_line)
-                if u_parsed and str(u_parsed) in UNIT_BASE:
-                    u_str = str(u_parsed)
-                    mult, dim = UNIT_BASE[u_str]
-                    if dim in ("CNY", "USD", "HKD", "TWD", "EUR", "GBP", "JPY"):
-                        return dataclasses.replace(sf, unit=u_str, scale=mult, currency=dim)
+    """Recover exact aligned Markdown-table cell header units or single-currency prose scale units.
 
-    # 2. Scaled currency-less figure (e.g. "17,871 百万" or "17,948M" -> count_mn):
+    When inside a Markdown table:
+    - Uses ONLY the exact aligned cell's column header, row header, corner header, and immediate table caption.
+    - NEVER scans other columns or other tables.
+    - When table alignment fails (``table_ctx=True, table_cell=None``), leaves ``sf`` untouched.
+    """
+    if table_ctx:
+        if table_cell is None:
+            return sf
+        # 1a. Bare unitless number inside an aligned Markdown table cell:
+        if sf.unit == "other" and sf.scale == 1.0:
+            col_h, row_h = table_cell.col_header, table_cell.row_header
+            table_fallbacks = [row_h, table_cell.th0, *reversed(table_cell.pre_lines)]
+            # First: exact column header unit (highest priority)
+            if col_h:
+                u_col = _parse_unit_from_label_text(col_h)
+                if u_col is not None:
+                    if (res := _apply_parsed_unit_to_fig(sf, u_col)) is not None:
+                        return res
+                    if (comb := _combine_unknown_scale_with_currency(str(u_col), table_fallbacks)) is not None:
+                        if (res := _apply_parsed_unit_to_fig(sf, comb)) is not None:
+                            return res
+                elif re.search(r"(?:[%％]|\b(?:pct|bps|bp)\b)", col_h, re.IGNORECASE):
+                    u_p = "bp" if re.search(r"\b(?:bps|bp)\b", col_h, re.IGNORECASE) else "pct"
+                    if (res := _apply_parsed_unit_to_fig(sf, u_p)) is not None:
+                        return res
+            # Second: exact row header unit (skip if column header explicitly marks ratio/count)
+            col_is_non_monetary = bool(col_h and _NON_MONETARY_TABLE_HDR_RE.search(col_h))
+            if row_h and not col_is_non_monetary:
+                u_row = _parse_unit_from_label_text(row_h)
+                if u_row is not None:
+                    if (res := _apply_parsed_unit_to_fig(sf, u_row)) is not None:
+                        return res
+                    if (comb := _combine_unknown_scale_with_currency(str(u_row), [table_cell.th0, *reversed(table_cell.pre_lines)])) is not None:
+                        if (res := _apply_parsed_unit_to_fig(sf, comb)) is not None:
+                            return res
+            # Third: THIS table's corner header (`th0`) or immediate caption (`pre_lines`) ONLY when neither
+            # column header nor row header indicates a non-monetary ratio/multiple/count metric.
+            row_is_non_monetary = bool(row_h and _NON_MONETARY_TABLE_HDR_RE.search(row_h))
+            if not col_is_non_monetary and not row_is_non_monetary:
+                for u_cand_line in ([table_cell.th0] if table_cell.th0 else []) + list(reversed(table_cell.pre_lines)):
+                    u_parsed = _parse_sheet_level_unit_note(u_cand_line) or _parse_unit_from_label_text(u_cand_line)
+                    if u_parsed and str(u_parsed) in UNIT_BASE:
+                        mult, dim = UNIT_BASE[str(u_parsed)]
+                        if dim in _CONCRETE_CURRENCIES:
+                            return dataclasses.replace(sf, unit=str(u_parsed), scale=mult, currency=dim)
+            return sf
+
+        # 1b. Scaled currency-less figure inside an aligned Markdown table cell: infer currency ONLY from this cell/table
+        if sf.unit in ("count_mn", "count") and sf.scale >= 1e4 and sf.currency is None:
+            after_ctx = norm_src[exp_span[1] : min(len(norm_src), exp_span[1] + 16)]
+            before_ctx = norm_src[max(0, exp_span[0] - 24) : exp_span[0]]
+            hdr_non_cur = bool(
+                (table_cell.col_header and _NON_CURRENCY_COUNT_BEFORE_RE.search(table_cell.col_header))
+                or (table_cell.row_header and _NON_CURRENCY_COUNT_BEFORE_RE.search(table_cell.row_header))
+            )
+            if not hdr_non_cur and not _NON_CURRENCY_COUNT_AFTER_RE.match(after_ctx) and not _NON_CURRENCY_COUNT_BEFORE_RE.search(before_ctx):
+                for ctx_s in (table_cell.cell_text, table_cell.col_header, table_cell.row_header, table_cell.th0, *reversed(table_cell.pre_lines)):
+                    cur = _infer_currency_from_text(ctx_s)
+                    if cur in _CONCRETE_CURRENCIES:
+                        scale_sfx = {1e4: "_10k", 1e6: "_mn", 1e8: "_100mn", 1e9: "_bn"}.get(sf.scale, "")
+                        cand_u = f"{cur}{scale_sfx}" if (scale_sfx and f"{cur}{scale_sfx}" in UNIT_BASE) else cur
+                        if cand_u in UNIT_BASE:
+                            return dataclasses.replace(sf, unit=cand_u, currency=cur)
+        return sf
+
+    # 2. Non-table prose: scaled currency-less figure (e.g. "17,871 百万" or "17,948M" -> count_mn):
     #    inherit currency ONLY when the enclosing source context mentions a single unambiguous currency
     #    and the token is NOT followed by a share/user/count unit (e.g. "3,458.36百万股").
     if sf.unit in ("count_mn", "count") and sf.scale >= 1e4 and sf.currency is None:
@@ -829,12 +1048,13 @@ def _extract_source_figure_at_span(
     *,
     orig_raw: str = "",
     allow_range_endpoint: bool = False,
-) -> tuple[ExtractedFigure | None, tuple[int, int] | None]:
+    force_table_unaligned: bool = False,
+) -> tuple[ExtractedFigure | None, tuple[int, int] | None, bool, _MdTableCell | None]:
     """Expand a located numeric token in ``norm_src`` to the full source numeric expression (sign, parens, currency, scale, unit, range)."""
     token_slice = norm_src[src_n_start:src_n_end]
     digit_matches = list(re.finditer(r"\d", token_slice))
     if not digit_matches:
-        return None, None
+        return None, None, False, None
     dig_start = src_n_start + digit_matches[0].start()
     dig_end = src_n_start + digit_matches[-1].end()
 
@@ -873,16 +1093,23 @@ def _extract_source_figure_at_span(
                             location=ep_loc,
                         )
                         exp_span = (src_n_start, src_n_end)
-            if sf.unit == "other" and sf.scale == 1.0:
+            if force_table_unaligned:
+                table_ctx, table_cell = True, None
+            else:
+                table_ctx, table_cell = _locate_md_table_cell(orig_raw, norm_src, exp_span)
+            if sf.unit == "other" and sf.scale == 1.0 and not table_ctx:
                 if (ku := _extract_key_unit_suffix(norm_src, exp_span[0], norm_q)) is not None:
                     sf = dataclasses.replace(sf, unit=ku[0], currency=ku[1])
                 elif (m_unit := _CANONICAL_UNIT_TOKEN_RE.search(norm_q)):
                     canon_u = m_unit.group(1)
                     if canon_u in UNIT_BASE:
                         sf = dataclasses.replace(sf, unit=canon_u)
-            sf = _inherit_unit_from_source_context(sf, orig_raw, norm_q, norm_src[src_n_start:src_n_end], norm_src, exp_span)
-            return sf, exp_span
-    return None, None
+            sf = _inherit_unit_from_source_context(
+                sf, orig_raw, norm_q, norm_src[src_n_start:src_n_end], norm_src, exp_span,
+                table_ctx=table_ctx, table_cell=table_cell,
+            )
+            return sf, exp_span, table_ctx, table_cell
+    return None, None, False, None
 
 
 def _qf_range(qf: ExtractedFigure) -> tuple[float, float] | None:
@@ -1107,6 +1334,25 @@ def _build_model_cell_quote_figure(
 _EVIDENCE_REF_WRAPPER_RE = re.compile(r"^(?:.*?\|\s*)?Ref\([^)]+\)(?:\s*\[\d+/\d+\])?:\s*")
 
 
+def _spans_have_ambiguous_table_cells(
+    orig_raw: str, norm_src: str, spans: list[tuple[int, int]]
+) -> bool:
+    """Return True when multiple located spans fall in distinct Markdown table row/column headers."""
+    if len(spans) <= 1 or not orig_raw:
+        return False
+    distinct_hdrs: set[tuple[str, str]] = set()
+    any_table = False
+    for sp in spans:
+        is_tbl, cell = _locate_md_table_cell(orig_raw, norm_src, sp)
+        if not is_tbl:
+            continue
+        any_table = True
+        if cell is None:
+            return True
+        distinct_hdrs.add((cell.row_header, cell.col_header))
+    return any_table and len(distinct_hdrs) > 1
+
+
 def _verify_quote_location(
     matched_sid: str,
     quote: str,
@@ -1114,17 +1360,17 @@ def _verify_quote_location(
     candidate_sources: list[dict[str, Any]],
     *,
     allow_range_endpoint: bool = False,
-) -> tuple[dict[str, Any] | None, ExtractedFigure | None, tuple[int, int] | None, str, bool, str]:
+) -> tuple[dict[str, Any] | None, ExtractedFigure | None, tuple[int, int] | None, str, bool, bool, _MdTableCell | None, str]:
     """Verify source_id, verbatim quote, and expand the located number against the original untrimmed source."""
     if not matched_sid:
-        return None, None, None, "", False, "缺少来源标识 matched_source_id"
+        return None, None, None, "", False, False, None, "缺少来源标识 matched_source_id"
     if not quote:
-        return None, None, None, "", False, "缺少来源引文 quote"
+        return None, None, None, "", False, False, None, "缺少来源引文 quote"
     if not quote_num_raw:
-        return None, None, None, "", False, "缺少 quote_number_raw"
+        return None, None, None, "", False, False, None, "缺少 quote_number_raw"
     matching_srcs = [src for src in candidate_sources if _source_id_matches(matched_sid, src)]
     if not matching_srcs:
-        return None, None, None, "", False, f"来源 ID {matched_sid!r} 未在候选来源中命中"
+        return None, None, None, "", False, False, None, f"来源 ID {matched_sid!r} 未在候选来源中命中"
     norm_q, norm_num = _normalize_ws(quote), _normalize_ws(quote_num_raw)
 
     located_any = False
@@ -1137,8 +1383,8 @@ def _verify_quote_location(
             located_any = True
             cell_fig, cell_err = _build_model_cell_quote_figure(norm_num, src)
             if cell_fig is None:
-                return None, None, None, "", False, cell_err
-            return src, cell_fig, spans[0], norm_src, True, ""
+                return None, None, None, "", False, False, None, cell_err
+            return src, cell_fig, spans[0], norm_src, True, False, None, ""
 
         # When the candidate snippet came from a windowed/chunked long source, verify verbatim quote
         # and whole-number boundaries against the ORIGINAL untrimmed source text so window edges can
@@ -1159,26 +1405,30 @@ def _verify_quote_location(
                 if not orig_spans:
                     continue
                 located_any = True
+                ambig_tbl = _spans_have_ambiguous_table_cells(orig_multiline, orig_text, orig_spans)
                 for src_st, src_en in orig_spans:
-                    chosen, exp_span = _extract_source_figure_at_span(
-                        orig_text, src_st, src_en, check_q, orig_raw=orig_multiline, allow_range_endpoint=allow_range_endpoint
+                    chosen, exp_span, tbl_ctx, tbl_cell = _extract_source_figure_at_span(
+                        orig_text, src_st, src_en, check_q, orig_raw=orig_multiline,
+                        allow_range_endpoint=allow_range_endpoint, force_table_unaligned=ambig_tbl,
                     )
                     if chosen is not None and exp_span is not None:
-                        return src, chosen, exp_span, orig_text, False, ""
+                        return src, chosen, exp_span, orig_text, False, tbl_ctx, tbl_cell, ""
             continue
 
         located_any = True
         raw_src_multiline = str(src.get("text") or "")
+        ambig_tbl = _spans_have_ambiguous_table_cells(raw_src_multiline, norm_src, spans)
         for src_st, src_en in spans:
-            chosen, exp_span = _extract_source_figure_at_span(
-                norm_src, src_st, src_en, norm_q, orig_raw=raw_src_multiline, allow_range_endpoint=allow_range_endpoint
+            chosen, exp_span, tbl_ctx, tbl_cell = _extract_source_figure_at_span(
+                norm_src, src_st, src_en, norm_q, orig_raw=raw_src_multiline,
+                allow_range_endpoint=allow_range_endpoint, force_table_unaligned=ambig_tbl,
             )
             if chosen is not None and exp_span is not None:
-                return src, chosen, exp_span, norm_src, False, ""
+                return src, chosen, exp_span, norm_src, False, tbl_ctx, tbl_cell, ""
 
     if not located_any:
-        return None, None, None, "", False, f"引文 {quote!r} 或完整数字 token {quote_num_raw!r} 未在来源 {matched_sid!r} 原文中命中"
-    return None, None, None, "", False, f"来源 {matched_sid!r} 原文定位处未解析出 {quote_num_raw!r} 对应的完整数字"
+        return None, None, None, "", False, False, None, f"引文 {quote!r} 或完整数字 token {quote_num_raw!r} 未在来源 {matched_sid!r} 原文中命中"
+    return None, None, None, "", False, False, None, f"来源 {matched_sid!r} 原文定位处未解析出 {quote_num_raw!r} 对应的完整数字"
 
 
 def _sentence_has_other_figure_matching_cell(eff_fig: ExtractedFigure, src: dict[str, Any]) -> bool:
@@ -1247,14 +1497,25 @@ _CN_FULL_DATE_RE = re.compile(r"((?:19|20)\d{2})\s*年\s*(0?[1-9]|1[0-2])\s*月\
 _TRAILING_PAREN_RE = re.compile(r"^\s*[（(]([^）)]{1,40})[）)]")
 
 _NON_GAAP_RE = re.compile(r"(?:(?<![a-z])non[-\s]?gaap(?![a-z])|非\s*gaap|非通用会计准则)", re.IGNORECASE)
-_GAAP_ONLY_RE = re.compile(r"(?<![a-z-])(?<!non[-\s])(?<!非)\bgaap\b", re.IGNORECASE)
+_GAAP_ONLY_RE = re.compile(r"(?:(?<![a-z-])(?<!non[-\s])(?<!非)\bgaap\b|(?<!非)通用会计准则)", re.IGNORECASE)
 _NON_IFRS_RE = re.compile(r"(?:(?<![a-z])non[-\s]?ifrs(?![a-z])|非\s*ifrs|非国际财务报告准则)", re.IGNORECASE)
-_IFRS_ONLY_RE = re.compile(r"(?<![a-z-])(?<!non[-\s])(?<!非)\bifrs\b", re.IGNORECASE)
+_IFRS_ONLY_RE = re.compile(r"(?:(?<![a-z-])(?<!non[-\s])(?<!非)\bifrs\b|(?<!非)国际财务报告准则)", re.IGNORECASE)
 _SEMANTIC_CONFLICT_EXPLANATION_RE = re.compile(
-    r"(?:期间|跨期|归属|错配|口径|会计|主体|对调|混用|非\s*gaap|non[-\s]?gaap|非\s*ifrs|non[-\s]?ifrs|gaap|ifrs|"
-    r"\b(?:period|misattrib|caliber|basis|entity|swap|wrong\s+date|wrong\s+period)\b)",
+    r"(?:期间|跨期|归属|错配|口径|会计|主体|分部|指引|一致预期|预期|预测|实际|同业|竞争|集团|指标|项目|行头|列头|对调|混用|"
+    r"非\s*gaap|non[-\s]?gaap|非\s*ifrs|non[-\s]?ifrs|gaap|ifrs|"
+    r"\b(?:period|misattrib|caliber|basis|entity|segment|guidance|consensus|forecast|actual|peer|competitor|"
+    r"group|metric|scope|company|swap|wrong\s+date|wrong\s+period|semantic)\b)",
     re.IGNORECASE,
 )
+_MODEL_COL_HDR_RE = re.compile(r"列头\s*[:：]\s*([^|]+)")
+_MODEL_ROW_HDR_RE = re.compile(r"行头\s*[:：]\s*([^|]+)")
+_PRIOR_YEAR_REL_RE = re.compile(r"(?:去年同期|上年同期|\bprior\s+year\b|\byear[- ]ago\b|\blast\s+year\b)", re.IGNORECASE)
+_OTHER_REL_PERIOD_RE = re.compile(r"(?:上季度|上季|上期|环比|\bprior\s+quarter\b|\bprior\s+period\b|\bprevious\s+quarter\b)", re.IGNORECASE)
+_CROSS_PERIOD_FORMULA_CUE_RE = re.compile(
+    r"(?:同比|环比|较去年|较上年|较上期|较上季|\b(?:yoy|qoq|mom|year[- ]over[- ]year|quarter[- ]over[- ]quarter)\b)",
+    re.IGNORECASE,
+)
+_YOY_FORMULA_CUE_RE = re.compile(r"(?:同比|较去年同期|较上年同期|\b(?:yoy|year[- ]over[- ]year)\b)", re.IGNORECASE)
 
 
 def _extract_canonical_date(raw_text: str) -> str:
@@ -1308,30 +1569,103 @@ def _accounting_basis_conflict(draft_basis: str, src_basis: str) -> bool:
     return {draft_basis, src_basis} in ({"gaap", "non_gaap"}, {"ifrs", "non_ifrs"})
 
 
+def _extract_enclosing_sentence(text: str, start: int, end: int) -> str:
+    if not text or start < 0 or end <= start or end > len(text):
+        return ""
+    s_lo = 0
+    for idx in range(start - 1, -1, -1):
+        if text[idx] in "。！？!?\n":
+            s_lo = idx + 1
+            break
+    s_hi = len(text)
+    for idx in range(end, len(text)):
+        if text[idx] in "。！？!?\n":
+            s_hi = idx
+            break
+    return text[s_lo:s_hi].strip()
+
+
 def _resolve_draft_accounting_basis(fig: ExtractedFigure, verdict_data: dict[str, Any] | None = None) -> str:
-    v_metric = str((verdict_data or {}).get("metric") or "").strip()
-    if b := _detect_accounting_basis(v_metric):
+    """Resolve accounting basis from the draft's raw text at ``fig``'s position FIRST; model field only supplements."""
+    loc = fig.location or {}
+    d_ctx, d_cs, d_ce = _draft_direction_context(fig)
+    clause = _extract_local_clause(d_ctx, fig.raw, char_start=d_cs, char_end=d_ce)
+    if b := _detect_accounting_basis(clause):
         return b
     if b := _detect_accounting_basis(fig.metric):
         return b
-    d_ctx, d_cs, d_ce = _draft_direction_context(fig)
-    clause = _extract_local_clause(d_ctx, fig.raw, char_start=d_cs, char_end=d_ce)
-    return _detect_accounting_basis(clause)
+    if loc.get("table"):
+        for hdr_part in (str(loc.get("row") or ""), str(loc.get("col") or "")):
+            if b := _detect_accounting_basis(hdr_part):
+                return b
+    if b := _detect_accounting_basis(d_ctx):
+        return b
+    if b := _detect_accounting_basis(str(loc.get("section_chain") or loc.get("section") or "")):
+        return b
+    # Model-filled field supplements ONLY when raw draft text carries no explicit basis qualifier
+    v_metric = str((verdict_data or {}).get("metric") or "").strip()
+    return _detect_accounting_basis(v_metric)
 
 
 def _resolve_source_accounting_basis(
-    quote: str, quote_num_raw: str, quote_metric_raw: str, target_src: dict[str, Any]
+    quote: str,
+    quote_num_raw: str,
+    quote_metric_raw: str,
+    target_src: dict[str, Any],
+    *,
+    norm_src: str = "",
+    src_span: tuple[int, int] | None = None,
+    table_ctx: bool = False,
+    table_cell: _MdTableCell | None = None,
 ) -> str:
-    if b := _detect_accounting_basis(quote_metric_raw):
-        return b
+    """Resolve accounting basis from the source's raw text at the located number FIRST; model field only supplements."""
+    # 1. Structured model cell: row/col header and cell text are authoritative
+    if target_src.get("kind") == "model":
+        for part in (
+            str(target_src.get("row_label") or ""),
+            str(target_src.get("col_label") or ""),
+            str(target_src.get("metric") or ""),
+            str(target_src.get("text") or ""),
+        ):
+            if b := _detect_accounting_basis(part):
+                return b
+        return _detect_accounting_basis(quote_metric_raw)
+
+    # 2. Aligned Markdown table cell: inspect ONLY this cell, its row/col headers, corner header, and caption
+    if table_cell is not None:
+        for part in (
+            table_cell.cell_text,
+            table_cell.row_header,
+            table_cell.col_header,
+            table_cell.th0,
+            *reversed(table_cell.pre_lines),
+        ):
+            if b := _detect_accounting_basis(part):
+                return b
+        return _detect_accounting_basis(quote_metric_raw)
+
+    # 3. Raw untrimmed source around `src_span` (defeats model dropping GAAP/Non-GAAP from `quote`)
+    if norm_src and src_span is not None and not table_ctx:
+        src_clause = _extract_local_clause(norm_src, _normalize_ws(quote_num_raw), char_start=src_span[0], char_end=src_span[1])
+        if b := _detect_accounting_basis(src_clause):
+            return b
+        src_sent = _extract_enclosing_sentence(norm_src, src_span[0], src_span[1])
+        if b := _detect_accounting_basis(src_sent):
+            return b
+
+    # 4. Quote text itself and structured source metric (e.g. facts ledger)
     norm_q = _normalize_ws(quote)
-    if norm_q:
+    if norm_q and not table_ctx:
         clause = _extract_local_clause(norm_q, _normalize_ws(quote_num_raw))
         if b := _detect_accounting_basis(clause):
             return b
         if b := _detect_accounting_basis(norm_q):
             return b
-    return _detect_accounting_basis(str(target_src.get("metric") or ""))
+    if b := _detect_accounting_basis(str(target_src.get("metric") or "")):
+        return b
+
+    # 5. Model-filled `quote_metric_raw` supplements ONLY when raw source text carries no explicit basis qualifier
+    return _detect_accounting_basis(quote_metric_raw)
 
 
 def _extract_canonical_period(raw_period: str) -> str:
@@ -1345,6 +1679,27 @@ def _extract_canonical_period(raw_period: str) -> str:
     if norm and re.fullmatch(r"(?:FY\d{4}|[1-4]Q\d{2}|[12]H\d{2}|9M(?:\d{2})?|LTM|NTM)", norm):
         return norm
     return ""
+
+
+def _shift_canonical_period_years(period: str, delta_years: int) -> str:
+    """Shift a canonical fiscal period (FY2026 / 3Q26 / 1H26 / 9M26) by ``delta_years``."""
+    p = (period or "").strip()
+    if not p:
+        return ""
+    if m := re.fullmatch(r"FY(\d{4})", p):
+        yr = int(m.group(1)) + delta_years
+        return f"FY{yr:04d}" if 1900 <= yr <= 2100 else ""
+    if m := re.fullmatch(r"([1-4]Q|[12]H|9M)(\d{2})", p):
+        yy = int(m.group(2)) + delta_years
+        return f"{m.group(1)}{yy:02d}" if 0 <= yy <= 99 else ""
+    return ""
+
+
+def _is_yoy_period_pair(p_cur: str, p_base: str) -> bool:
+    """Return True when ``p_cur`` is exactly one fiscal year after ``p_base`` with the same granularity."""
+    if not p_cur or not p_base or p_cur == p_base:
+        return False
+    return _shift_canonical_period_years(p_cur, -1) == p_base
 
 
 def _resolve_draft_period_and_date(
@@ -1368,8 +1723,15 @@ def _resolve_draft_period_and_date(
             trail_fp = _extract_canonical_period(par_txt)
             trail_dt = _extract_canonical_date(par_txt)
 
-    fp = trail_fp or _extract_canonical_period(fig.period) or _extract_canonical_period(v_period)
-    dt = trail_dt or _extract_canonical_date(fig.period) or _extract_canonical_date(v_period)
+    tbl_fp, tbl_dt = "", ""
+    if loc.get("table"):
+        col_h = str(loc.get("col") or "")
+        row_h = str(loc.get("row") or "")
+        tbl_fp = _extract_canonical_period(col_h) or _extract_canonical_period(row_h)
+        tbl_dt = _extract_canonical_date(col_h) or _extract_canonical_date(row_h)
+
+    fp = trail_fp or tbl_fp or _extract_canonical_period(fig.period) or _extract_canonical_period(v_period)
+    dt = trail_dt or tbl_dt or _extract_canonical_date(fig.period) or _extract_canonical_date(v_period)
 
     if not dt and sent and isinstance(cs, int) and isinstance(ce, int):
         s_dates = _extract_line_dates(sent)
@@ -1388,26 +1750,110 @@ def _resolve_source_period_and_date(
     target_src: dict[str, Any],
     norm_src: str,
     src_span: tuple[int, int] | None,
+    *,
+    table_ctx: bool = False,
+    table_cell: _MdTableCell | None = None,
 ) -> tuple[str, str]:
     """Resolve ``(fiscal_period, as_of_date)`` bound to ``quote_num_raw`` inside ``quote`` / ``target_src``."""
     norm_q = _normalize_ws(quote)
     norm_num = _normalize_ws(quote_num_raw)
+
+    # 1. Structured model cell: read column header, raw period, normalized period, and row header directly
+    if target_src.get("kind") == "model":
+        src_txt = str(target_src.get("text") or "")
+        col_lbl = str(target_src.get("col_label") or "")
+        row_lbl = str(target_src.get("row_label") or "")
+        if not col_lbl and (mc := _MODEL_COL_HDR_RE.search(src_txt)):
+            col_lbl = mc.group(1).strip()
+        if not row_lbl and (mr := _MODEL_ROW_HDR_RE.search(src_txt)):
+            row_lbl = mr.group(1).strip()
+        raw_p = str(target_src.get("raw_period") or "")
+        norm_p = str(target_src.get("period") or "")
+        fp = (
+            _extract_canonical_period(col_lbl)
+            or _extract_canonical_period(norm_p)
+            or _extract_canonical_period(raw_p)
+            or _extract_canonical_period(row_lbl)
+            or _extract_canonical_period(norm_q)
+        )
+        dt = (
+            _extract_canonical_date(col_lbl)
+            or _extract_canonical_date(raw_p)
+            or _extract_canonical_date(norm_p)
+            or _extract_canonical_date(row_lbl)
+            or _extract_canonical_date(norm_q)
+            or _extract_canonical_date(src_txt)
+        )
+        return fp, dt
+
+    # 2. Exact aligned Markdown table cell: read ONLY this cell, its column header, row header, and caption
+    if table_cell is not None:
+        fp, dt = "", ""
+        ct = table_cell.cell_text
+        if ct:
+            c_pos = ct.find(norm_num) if norm_num else -1
+            c_en = (c_pos + len(norm_num)) if c_pos >= 0 else -1
+            c_periods = _extract_line_periods(ct)
+            if c_periods:
+                if c_pos >= 0:
+                    res_p, _ = _resolve_period_for_number_span(ct, c_periods, num_start=c_pos, num_end=c_en, sent_start=0, sent_end=len(ct))
+                    if res_p:
+                        fp = res_p
+                if not fp and len({p for _, p in c_periods}) == 1:
+                    fp = c_periods[0][1]
+            c_dates = _extract_line_dates(ct)
+            if c_dates:
+                if c_pos >= 0:
+                    res_d, _ = _resolve_period_for_number_span(ct, c_dates, num_start=c_pos, num_end=c_en, sent_start=0, sent_end=len(ct))
+                    if res_d:
+                        dt = res_d
+                if not dt and len({d for _, d in c_dates}) == 1:
+                    dt = c_dates[0][1]
+        if not fp:
+            fp = _extract_canonical_period(table_cell.col_header) or _extract_canonical_period(table_cell.row_header)
+        if not dt:
+            dt = _extract_canonical_date(table_cell.col_header) or _extract_canonical_date(table_cell.row_header)
+        if not fp or not dt:
+            for cap_ln in ([table_cell.th0] if table_cell.th0 else []) + list(reversed(table_cell.pre_lines)):
+                if not fp:
+                    ps = {p for _, p in _extract_line_periods(cap_ln)}
+                    if len(ps) == 1:
+                        fp = next(iter(ps))
+                if not dt:
+                    ds = {d for _, d in _extract_line_dates(cap_ln)}
+                    if len(ds) == 1:
+                        dt = next(iter(ds))
+        return fp, dt
+
+    # Unaligned Markdown table cell: never scan neighboring columns
+    if table_ctx:
+        return "", ""
+
     fp, dt = "", ""
+    local_clause_q = ""
     if norm_q:
         num_pos = norm_q.find(norm_num) if norm_num else -1
         sp_en = (num_pos + len(norm_num)) if num_pos >= 0 else -1
+        local_clause_q = _extract_local_clause(norm_q, norm_num, char_start=(num_pos if num_pos >= 0 else None), char_end=(sp_en if sp_en >= 0 else None))
+        is_rel_prior_y = bool(_PRIOR_YEAR_REL_RE.search(local_clause_q)) and not _extract_line_periods(local_clause_q)
+        is_rel_other = bool(_OTHER_REL_PERIOD_RE.search(local_clause_q)) and not _extract_line_periods(local_clause_q)
         q_periods = _extract_line_periods(norm_q)
-        if q_periods:
-            if num_pos >= 0:
-                res_p, _ = _resolve_period_for_number_span(
-                    norm_q, q_periods, num_start=num_pos, num_end=sp_en, sent_start=0, sent_end=len(norm_q)
-                )
-                if res_p:
-                    fp = res_p
-            if not fp and len({p for _, p in q_periods}) == 1:
-                fp = q_periods[0][1]
+        if q_periods and not is_rel_other:
+            if is_rel_prior_y:
+                distinct_qp = {p for _, p in q_periods}
+                if len(distinct_qp) == 1:
+                    fp = _shift_canonical_period_years(next(iter(distinct_qp)), -1)
+            else:
+                if num_pos >= 0:
+                    res_p, _ = _resolve_period_for_number_span(
+                        norm_q, q_periods, num_start=num_pos, num_end=sp_en, sent_start=0, sent_end=len(norm_q)
+                    )
+                    if res_p:
+                        fp = res_p
+                if not fp and len({p for _, p in q_periods}) == 1:
+                    fp = q_periods[0][1]
         q_dates = _extract_line_dates(norm_q)
-        if q_dates:
+        if q_dates and not (is_rel_prior_y or is_rel_other):
             if num_pos >= 0:
                 res_d, _ = _resolve_period_for_number_span(
                     norm_q, q_dates, num_start=num_pos, num_end=sp_en, sent_start=0, sent_end=len(norm_q)
@@ -1417,9 +1863,10 @@ def _resolve_source_period_and_date(
             if not dt and len({d for _, d in q_dates}) == 1:
                 dt = q_dates[0][1]
     src_p_raw = str(target_src.get("period") or "")
-    if not fp:
+    has_rel_marker = bool(local_clause_q and (_PRIOR_YEAR_REL_RE.search(local_clause_q) or _OTHER_REL_PERIOD_RE.search(local_clause_q)) and not _extract_line_periods(local_clause_q))
+    if not fp and not has_rel_marker:
         fp = _extract_canonical_period(src_p_raw)
-    if not dt:
+    if not dt and not has_rel_marker:
         dt = _extract_canonical_date(src_p_raw)
     if norm_src and src_span is not None and (not fp or not dt):
         s_lo = max(0, src_span[0] - 80)
@@ -1427,27 +1874,30 @@ def _resolve_source_period_and_date(
         local_src = norm_src[s_lo:s_hi]
         rel_st = src_span[0] - s_lo
         rel_en = src_span[1] - s_lo
-        is_table_ctx = "|" in norm_q or "|" in local_src
-        if not fp:
+        src_clause = _extract_local_clause(local_src, norm_num, char_start=rel_st, char_end=rel_en)
+        clause_prior_y = bool(_PRIOR_YEAR_REL_RE.search(src_clause)) and not _extract_line_periods(src_clause)
+        clause_other_rel = bool(_OTHER_REL_PERIOD_RE.search(src_clause)) and not _extract_line_periods(src_clause)
+        if not fp and not clause_other_rel:
             s_periods = _extract_line_periods(local_src)
             if s_periods:
-                distinct_ps = {p for _, p in s_periods}
-                if not (is_table_ctx and len(distinct_ps) > 1):
+                if clause_prior_y:
+                    distinct_ps = {p for _, p in s_periods}
+                    if len(distinct_ps) == 1:
+                        fp = _shift_canonical_period_years(next(iter(distinct_ps)), -1)
+                else:
                     res_p, _ = _resolve_period_for_number_span(
                         local_src, s_periods, num_start=rel_st, num_end=rel_en, sent_start=0, sent_end=len(local_src)
                     )
                     if res_p:
                         fp = res_p
-        if not dt:
+        if not dt and not (clause_prior_y or clause_other_rel):
             s_dates = _extract_line_dates(local_src)
             if s_dates:
-                distinct_ds = {d for _, d in s_dates}
-                if not (is_table_ctx and len(distinct_ds) > 1):
-                    res_d, _ = _resolve_period_for_number_span(
-                        local_src, s_dates, num_start=rel_st, num_end=rel_en, sent_start=0, sent_end=len(local_src)
-                    )
-                    if res_d:
-                        dt = res_d
+                res_d, _ = _resolve_period_for_number_span(
+                    local_src, s_dates, num_start=rel_st, num_end=rel_en, sent_start=0, sent_end=len(local_src)
+                )
+                if res_d:
+                    dt = res_d
     return fp, dt
 
 
@@ -1512,6 +1962,16 @@ def _derived_formula_dimension_compatible(fig: ExtractedFigure, formula: str, op
     return False
 
 
+@dataclasses.dataclass(frozen=True)
+class _VerifiedDerivedOperand:
+    figure: ExtractedFigure
+    source_id: str
+    period: str
+    as_of_date: str
+    basis: str
+    table_unaligned: bool
+
+
 def _verify_draft_operand_location(
     fig: ExtractedFigure, quote: str, quote_num_raw: str
 ) -> tuple[ExtractedFigure | None, tuple[int, int] | None, str, str]:
@@ -1527,7 +1987,7 @@ def _verify_draft_operand_location(
         norm_t = _normalize_ws(raw_t)
         spans = _iter_whole_token_spans_in_source(norm_t, norm_q, norm_num)
         for st, en in spans:
-            chosen, exp_span = _extract_source_figure_at_span(
+            chosen, exp_span, _tbl_ctx, _tbl_cell = _extract_source_figure_at_span(
                 norm_t, st, en, norm_q, orig_raw=raw_t, allow_range_endpoint=True
             )
             if chosen is not None and exp_span is not None:
@@ -1542,7 +2002,7 @@ def _verify_derived_operands(
     candidate_sources: list[dict[str, Any]],
     *,
     allow_draft_operand: bool = False,
-) -> tuple[ExtractedFigure | None, list[tuple[ExtractedFigure, str]], str]:
+) -> tuple[ExtractedFigure | None, list[_VerifiedDerivedOperand], str]:
     """Verify draft direction and both verbatim derived operands against ``candidate_sources`` (and optionally draft premise for conflicts)."""
     if not isinstance(raw_ops, list) or len(raw_ops) != 2:
         return None, [], "推算缺少明确公式或两个操作数出处"
@@ -1550,7 +2010,7 @@ def _verify_derived_operands(
     eff_fig, d_dir, _ = _resolve_signed_figure(fig, draft_dir_arg, d_ctx, char_start=d_cs, char_end=d_ce)
     if d_dir is None:
         return None, [], "推算待核指标方向无法确定或与原文冲突"
-    ops: list[tuple[ExtractedFigure, str]] = []
+    ops: list[_VerifiedDerivedOperand] = []
     has_non_draft_op = False
     for op in raw_ops:
         if not isinstance(op, dict):
@@ -1558,6 +2018,8 @@ def _verify_derived_operands(
         op_sid = str(op.get("source_id") or "").strip()
         op_q = str(op.get("quote") or "").strip()
         op_num = str(op.get("quote_number_raw") or "").strip()
+        op_metric_raw = str(op.get("quote_metric_raw") or "").strip()
+        op_period_arg = str(op.get("period") or "").strip()
         if allow_draft_operand and op_sid.lower() in ("draft", "self"):
             op_qf, op_span, op_norm_src, op_err = _verify_draft_operand_location(fig, op_q, op_num)
             if op_qf is None:
@@ -1568,9 +2030,13 @@ def _verify_derived_operands(
             )
             if op_dir is None:
                 return None, [], "推算操作数方向无法确定或与原文冲突"
-            ops.append((eff_op, "draft"))
+            op_fp, op_dt = _resolve_source_period_and_date(op_q, op_num, {}, op_norm_src, op_span)
+            op_fp = op_fp or _extract_canonical_period(op_period_arg)
+            op_dt = op_dt or _extract_canonical_date(op_period_arg)
+            op_basis = _resolve_source_accounting_basis(op_q, op_num, op_metric_raw, {}, norm_src=op_norm_src, src_span=op_span)
+            ops.append(_VerifiedDerivedOperand(eff_op, "draft", op_fp, op_dt, op_basis, False))
             continue
-        op_src, op_qf, op_span, op_norm_src, op_is_cell, op_err = _verify_quote_location(
+        op_src, op_qf, op_span, op_norm_src, op_is_cell, op_tbl_ctx, op_tbl_cell, op_err = _verify_quote_location(
             op_sid, op_q, op_num, candidate_sources, allow_range_endpoint=True
         )
         if op_src is None or op_qf is None:
@@ -1582,10 +2048,84 @@ def _verify_derived_operands(
         )
         if op_dir is None:
             return None, [], "推算操作数方向无法确定或与原文冲突"
-        ops.append((eff_op, str(op_src.get("source_id") or op_sid)))
+        op_fp, op_dt = _resolve_source_period_and_date(
+            op_q, op_num, op_src, op_norm_src, op_span, table_ctx=op_tbl_ctx, table_cell=op_tbl_cell
+        )
+        # Model-supplied operand `period` supplements ONLY when raw source had no period/date
+        op_fp = op_fp or _extract_canonical_period(op_period_arg)
+        op_dt = op_dt or _extract_canonical_date(op_period_arg)
+        op_basis = _resolve_source_accounting_basis(
+            op_q, op_num, op_metric_raw, op_src,
+            norm_src=op_norm_src, src_span=op_span, table_ctx=op_tbl_ctx, table_cell=op_tbl_cell,
+        )
+        ops.append(_VerifiedDerivedOperand(
+            eff_op, str(op_src.get("source_id") or op_sid), op_fp, op_dt, op_basis, bool(op_tbl_ctx and op_tbl_cell is None)
+        ))
     if not has_non_draft_op:
         return None, [], "推算冲突至少需要一个候选来源操作数"
     return eff_fig, ops, ""
+
+
+def _check_derived_operands_semantics(
+    fig: ExtractedFigure,
+    verdict_data: dict[str, Any],
+    formula: str,
+    ops: list[_VerifiedDerivedOperand],
+) -> tuple[bool, str]:
+    """Validate operand-to-operand and operand-to-draft period, as-of date, accounting basis, and table alignment."""
+    op_a, op_b = ops[0], ops[1]
+    if op_a.table_unaligned or op_b.table_unaligned:
+        return False, "推算操作数所在来源表格未能对准具体行列"
+
+    d_fp, d_dt = _resolve_draft_period_and_date(fig, verdict_data)
+    d_basis = _resolve_draft_accounting_basis(fig, verdict_data)
+
+    # Accounting basis must agree across both operands and with the draft
+    if _accounting_basis_conflict(op_a.basis, op_b.basis):
+        return False, f"推算两操作数会计口径不一致（{op_a.basis} vs {op_b.basis}）"
+    if _accounting_basis_conflict(d_basis, op_a.basis):
+        return False, f"推算操作数与草稿会计口径不一致（草稿 {d_basis} vs 操作数1 {op_a.basis}）"
+    if _accounting_basis_conflict(d_basis, op_b.basis):
+        return False, f"推算操作数与草稿会计口径不一致（草稿 {d_basis} vs 操作数2 {op_b.basis}）"
+
+    f_kind = (formula or "").strip().lower()
+    d_ctx, d_cs, d_ce = _draft_direction_context(fig)
+    d_clause = _extract_local_clause(d_ctx, fig.raw, char_start=d_cs, char_end=d_ce)
+    draft_cue_txt = f"{d_clause} {fig.metric}".strip()
+    is_cross_period = (
+        f_kind == "growth"
+        or (f_kind in ("bp_diff", "diff", "variance") and bool(_CROSS_PERIOD_FORMULA_CUE_RE.search(draft_cue_txt)))
+    )
+
+    if is_cross_period:
+        # Cross-period change (e.g. YoY/QoQ growth or bp_diff): operands MUST come from DIFFERENT periods/dates
+        if op_a.period and op_b.period and op_a.period == op_b.period and not (op_a.as_of_date and op_b.as_of_date and op_a.as_of_date != op_b.as_of_date):
+            return False, f"跨期推算（{f_kind}）两操作数期间相同（均为 {op_a.period}）"
+        if not (op_a.period and op_b.period) and op_a.as_of_date and op_b.as_of_date and op_a.as_of_date == op_b.as_of_date:
+            return False, f"跨期推算（{f_kind}）两操作数截至日相同（均为 {op_a.as_of_date}）"
+        if _YOY_FORMULA_CUE_RE.search(draft_cue_txt) and op_a.period and op_b.period:
+            if not _is_yoy_period_pair(op_a.period, op_b.period):
+                return False, f"同比推算要求操作数为相邻一年同期（实际为 {op_a.period} vs {op_b.period}）"
+        # Target operand (op_a) must align with draft's period / as-of date
+        p_conf_a, d_lbl, a_lbl = _periods_conflict(d_fp, d_dt, op_a.period, op_a.as_of_date)
+        if p_conf_a:
+            return False, f"跨期推算当期操作数与草稿期间/截至日不一致（草稿 {d_lbl} vs 操作数1 {a_lbl}）"
+        return True, ""
+
+    # Same-period formulas (`sum`, `ratio`, `divide`, `multiply`, `multiple`, non-cross-period `diff`/`bp_diff`/`variance`):
+    # Both operands must align on period (and for non-multiple, also on as-of date), and both must align with draft.
+    if f_kind == "multiple":
+        if op_a.period and op_b.period and op_a.period != op_b.period:
+            return False, f"倍数推算两操作数期间不一致（{op_a.period} vs {op_b.period}）"
+    else:
+        p_conf_ab, a_lbl, b_lbl = _periods_conflict(op_a.period, op_a.as_of_date, op_b.period, op_b.as_of_date)
+        if p_conf_ab:
+            return False, f"同期推算（{f_kind}）两操作数期间/截至日不一致（{a_lbl} vs {b_lbl}）"
+    for op_idx, op_m in enumerate((op_a, op_b), start=1):
+        p_conf_d, d_lbl, o_lbl = _periods_conflict(d_fp, d_dt, op_m.period, op_m.as_of_date)
+        if p_conf_d:
+            return False, f"推算操作数{op_idx}与草稿期间/截至日不一致（草稿 {d_lbl} vs 操作数{op_idx} {o_lbl}）"
+    return True, ""
 
 
 def verify_llm_judge_verdict(
@@ -1594,6 +2134,7 @@ def verify_llm_judge_verdict(
     """Mechanically verify a model-first verdict: full source number expansion, cited source match, direction, period/basis, unit, and formula math."""
     verdict = str(verdict_data.get("verdict") or "unverified").strip().lower()
     explanation = str(verdict_data.get("explanation") or "").strip()
+    conflict_type = str(verdict_data.get("conflict_type") or "").strip().lower()
     matched_sid = str(verdict_data.get("matched_source_id") or verdict_data.get("source_id") or "").strip()
     quote = str(verdict_data.get("quote") or "").strip()
     quote_num_raw = str(verdict_data.get("quote_number_raw") or "").strip()
@@ -1616,7 +2157,7 @@ def verify_llm_judge_verdict(
         eff_fig_pre, _, _ = _resolve_signed_figure(fig, draft_dir_arg, d_ctx, char_start=d_cs, char_end=d_ce)
         if (c_src := _check_cited_model_conflict(eff_fig_pre, candidate_sources, meta_metric=meta["metric"])) is not None:
             return "contradicted", {"reason": "source_conflict", "ref": str(c_src.get("source_id") or ""), "quote": str(c_src.get("text") or ""), "hint": f"带假设标签但与所引模型单元格 {c_src.get('source_id')} 数值冲突（{c_src.get('text')}）", **meta}
-        target_src, qf, src_span, norm_src, is_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
+        target_src, qf, src_span, norm_src, is_cell, tbl_ctx, tbl_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
         if target_src is None or qf is None:
             return _unc(f"带脚注假设项原文复核失败（{err}），归为无法判断")
         if not _is_cited_target_source(fig, target_src):
@@ -1649,10 +2190,13 @@ def verify_llm_judge_verdict(
         eff_fig, ops, op_err = _verify_derived_operands(fig, draft_dir_arg, raw_ops, candidate_sources, allow_draft_operand=False)
         if eff_fig is None or op_err:
             return _unc(f"{op_err}，归为无法判断")
-        ok_d, detail_d = verify_derived_formula(eff_fig, formula, ops[0][0], ops[1][0])
+        ok_d, detail_d = verify_derived_formula(eff_fig, formula, ops[0].figure, ops[1].figure)
         if not ok_d:
             return _unc(f"推算公式复核未通过（{detail_d}），归为无法判断")
-        sid_a, sid_b = ops[0][1], ops[1][1]
+        ok_sem, sem_err = _check_derived_operands_semantics(fig, verdict_data, formula, ops)
+        if not ok_sem:
+            return _unc(f"推算语义复核未通过（{sem_err}），拒绝判为已核实，归为无法判断")
+        sid_a, sid_b = ops[0].source_id, ops[1].source_id
         return "verified", {"kind": "derived", "ref": sid_a if sid_a == sid_b else f"{sid_a},{sid_b}", "excerpt": f"已核实（推算）：{detail_d}", "quote": f"{raw_ops[0].get('quote', '')} ; {raw_ops[1].get('quote', '')}", "quote_metric_raw": quote_metric_raw, "sentence": str(fig.location.get("sentence") or ""), "verified_by": "derived", **meta}
 
     if verdict == "contradicted":
@@ -1662,13 +2206,13 @@ def verify_llm_judge_verdict(
             )
             if eff_fig is None or op_err:
                 return _unc(f"模型判推算冲突但操作数复核失败（{op_err}），归为无法判断")
-            ok_d, detail_d = verify_derived_formula(eff_fig, formula, ops[0][0], ops[1][0])
-            if not _derived_formula_dimension_compatible(eff_fig, formula, ops[0][0], ops[1][0]):
+            ok_d, detail_d = verify_derived_formula(eff_fig, formula, ops[0].figure, ops[1].figure)
+            if not _derived_formula_dimension_compatible(eff_fig, formula, ops[0].figure, ops[1].figure):
                 return _unc(f"模型判推算冲突但操作数量纲不兼容（{detail_d}），归为无法判断")
             if ok_d:
                 return _unc(f"模型判推算冲突但公式计算结果（{detail_d}）与草稿 {fig.raw} 一致，归为无法判断")
-            non_draft_sids = [s for _, s in ops if s and s != "draft"]
-            ref_out = ",".join(dict.fromkeys(non_draft_sids)) if non_draft_sids else f"{ops[0][1]},{ops[1][1]}"
+            non_draft_sids = [op_m.source_id for op_m in ops if op_m.source_id and op_m.source_id != "draft"]
+            ref_out = ",".join(dict.fromkeys(non_draft_sids)) if non_draft_sids else f"{ops[0].source_id},{ops[1].source_id}"
             return "contradicted", {
                 "reason": "source_conflict",
                 "ref": ref_out,
@@ -1676,7 +2220,7 @@ def verify_llm_judge_verdict(
                 "hint": explanation or f"推算结果（{detail_d}）与草稿 {fig.raw} 冲突",
                 **meta,
             }
-        target_src, qf, src_span, norm_src, is_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
+        target_src, qf, src_span, norm_src, is_cell, tbl_ctx, tbl_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
         if target_src is None or qf is None:
             return _unc(f"模型判冲突但原文复核失败（{err}），归为无法判断")
         if has_footnote and not _is_cited_target_source(fig, target_src):
@@ -1688,7 +2232,9 @@ def verify_llm_judge_verdict(
             return _unc("模型判冲突但草稿或来源方向无法确定或与原文冲突，归为无法判断")
         if values_within_tolerance(eff_fig, eff_qf.value, eff_qf.unit, eff_qf.scale, src_currency=eff_qf.currency, src_range=_qf_range(eff_qf))[0]:
             d_fp, d_dt = _resolve_draft_period_and_date(fig, verdict_data)
-            s_fp, s_dt = _resolve_source_period_and_date(quote, quote_num_raw, target_src, norm_src, src_span)
+            s_fp, s_dt = _resolve_source_period_and_date(
+                quote, quote_num_raw, target_src, norm_src, src_span, table_ctx=tbl_ctx, table_cell=tbl_cell
+            )
             p_conf, d_plbl, s_plbl = _periods_conflict(d_fp, d_dt, s_fp, s_dt)
             if p_conf:
                 sid_out = str(target_src.get("source_id") or matched_sid)
@@ -1700,7 +2246,10 @@ def verify_llm_judge_verdict(
                     **meta,
                 }
             d_basis = _resolve_draft_accounting_basis(fig, verdict_data)
-            s_basis = _resolve_source_accounting_basis(quote, quote_num_raw, quote_metric_raw, target_src)
+            s_basis = _resolve_source_accounting_basis(
+                quote, quote_num_raw, quote_metric_raw, target_src,
+                norm_src=norm_src, src_span=src_span, table_ctx=tbl_ctx, table_cell=tbl_cell,
+            )
             if _accounting_basis_conflict(d_basis, s_basis):
                 sid_out = str(target_src.get("source_id") or matched_sid)
                 return "contradicted", {
@@ -1710,15 +2259,18 @@ def verify_llm_judge_verdict(
                     "hint": explanation or f"会计口径冲突：草稿写 {d_basis}，来源 {sid_out} 原文「{quote}」为 {s_basis}",
                     **meta,
                 }
-            # Only flip contradicted -> verified on pure unit/scale/cell-format conversion with no semantic conflict explanation
-            is_unit_conversion = (
-                eff_fig.unit != eff_qf.unit
-                or eff_fig.scale != eff_qf.scale
-                or is_cell
-            )
-            if is_unit_conversion and not _SEMANTIC_CONFLICT_EXPLANATION_RE.search(explanation):
+            # Only flip contradicted -> verified on explicit `numeric_mismatch` with real unit/scale conversion
+            # (never on `semantic_mismatch`, never on unaligned table cells, never solely because `is_cell`).
+            if tbl_ctx and tbl_cell is None:
+                return _unc("来源表格单元格未能对准具体行列，拒绝翻转判为已核实，归为无法判断")
+            is_unit_conversion = eff_fig.unit != eff_qf.unit or eff_fig.scale != eff_qf.scale
+            if (
+                conflict_type == "numeric_mismatch"
+                and is_unit_conversion
+                and not _SEMANTIC_CONFLICT_EXPLANATION_RE.search(explanation)
+            ):
                 return _ver(target_src)
-            return _unc("模型判冲突但引文数值与草稿一致且未能机械确认期间或口径差异，归为无法判断")
+            return _unc("模型判冲突但引文数值与草稿一致且非纯单位换算数值差异，归为无法判断")
         fb, fd = _to_base(eff_fig.value, eff_fig.unit, eff_fig.scale, eff_fig.currency)
         qb, qd = _to_base(eff_qf.value, eff_qf.unit, eff_qf.scale, eff_qf.currency)
         if _are_dimensions_compatible(eff_fig, fb, fd, eff_qf.unit, eff_qf.scale, qb, qd):
@@ -1730,9 +2282,11 @@ def verify_llm_judge_verdict(
         if any(c.get("is_cited") and c.get("source_truncated") for c in candidate_sources):
             return _unc("所引来源未读全，不能判为来源里没有 — 交由 PM 决定", inc="source_truncated")
         return "unverified", {"reason": "unverified", "hint": explanation or "来源里没有这一项", **meta}
-    target_src, qf, src_span, norm_src, is_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
+    target_src, qf, src_span, norm_src, is_cell, tbl_ctx, tbl_cell, err = _verify_quote_location(matched_sid, quote, quote_num_raw, candidate_sources)
     if target_src is None or qf is None:
         return _unc(f"原文定位复核失败（{err}），归为无法判断")
+    if tbl_ctx and tbl_cell is None:
+        return _unc("来源表格单元格未能对准具体行列，拒绝判为已核实，归为无法判断")
     if has_footnote and not _is_cited_target_source(fig, target_src):
         return _unc(f"带脚注数字的引文来源 {matched_sid!r} 并非脚注所指来源，归为无法判断")
     eff_fig, d_dir, eff_qf, q_dir = _resolve_pair_directions(
@@ -1742,12 +2296,17 @@ def verify_llm_judge_verdict(
         return _unc("草稿或来源方向无法确定或与原文冲突，归为无法判断")
     if values_within_tolerance(eff_fig, eff_qf.value, eff_qf.unit, eff_qf.scale, src_currency=eff_qf.currency, src_range=_qf_range(eff_qf))[0]:
         d_fp, d_dt = _resolve_draft_period_and_date(fig, verdict_data)
-        s_fp, s_dt = _resolve_source_period_and_date(quote, quote_num_raw, target_src, norm_src, src_span)
+        s_fp, s_dt = _resolve_source_period_and_date(
+            quote, quote_num_raw, target_src, norm_src, src_span, table_ctx=tbl_ctx, table_cell=tbl_cell
+        )
         p_conf, d_plbl, s_plbl = _periods_conflict(d_fp, d_dt, s_fp, s_dt)
         if p_conf:
             return _unc(f"期间不一致（草稿 {d_plbl} vs 来源 {s_plbl}），拒绝判为已核实，归为无法判断")
         d_basis = _resolve_draft_accounting_basis(fig, verdict_data)
-        s_basis = _resolve_source_accounting_basis(quote, quote_num_raw, quote_metric_raw, target_src)
+        s_basis = _resolve_source_accounting_basis(
+            quote, quote_num_raw, quote_metric_raw, target_src,
+            norm_src=norm_src, src_span=src_span, table_ctx=tbl_ctx, table_cell=tbl_cell,
+        )
         if _accounting_basis_conflict(d_basis, s_basis):
             return _unc(f"会计口径不一致（草稿 {d_basis} vs 来源 {s_basis}），拒绝判为已核实，归为无法判断")
         return _ver(target_src)
@@ -2165,11 +2724,11 @@ _JUDGE_INSTRUCTIONS = (
     "(c) SAME fiscal period or balance-sheet as-of date (resolve relative periods like '去年同期', trailing parenthetical dates like '（截至 2025 年 12 月 31 日）', and section-level declarations in `context_prefix`); "
     "(d) DIRECTION: ALWAYS set `direction` (`1` or `-1`) and `quote_direction` (`1` or `-1`) for growth/decline/change/outflow/inflow/bp/pp figures and directional ranges (e.g. '同比下降 15%' or '下降 15–20%' -> `-1`; '同比增长 15%' -> `1`). Do NOT negate positive level endpoints in transitions like '由 1Q25 的 57.3% 下滑至 3Q26 的 51.0%' or '下滑至 107.35 亿元' (`direction: 1`). When the source has an explicit sign (`-15%`, `+15%`), preserve that exact sign in `quote` and `quote_number_raw`.\n"
     "2) `supported` (`verified`): ONLY when one source explicitly states the SAME entity, metric, caliber/accounting basis, period/date, direction, and equivalent value (unit conversion allowed). NEVER mark `supported` if period/date, accounting basis (GAAP vs Non-GAAP), or entity differs! REQUIRED: verbatim `matched_source_id`, `quote`, and `quote_number_raw` (complete numeric token inside `quote` and the source text; for Excel `model:` sources, quote the cell's own value, never a row/col header number).\n"
-    "3) `contradicted`: output `contradicted` (NEVER `unverified` or `supported`!) in ANY of four cases: "
-    "(i) VALUE/DIRECTION CONFLICT: a source explicitly states a DIFFERENT value or OPPOSITE direction for the SAME entity, metric, caliber, and period (including 10x/100x errors); REQUIRED: verbatim `matched_source_id`, `quote`, and `quote_number_raw`; "
-    "(ii) PERIOD MISATTRIBUTION (including balance-sheet as-of dates): no source supports the draft's stated period/date P1, while a source explicitly attributes the same entity+metric's exact value (or referenced trend anchor) to a DIFFERENT period/date P2 (e.g. draft says 'FY25 经营现金流 107.35 亿元', '1Q24 的 57.3%', or '存货 312.61 亿元（截至 2025 年 12 月 31 日）', while source says '2026 年前三季度净流入 107.35 亿元' [9M26], '1Q25 的 57.3%', or '截至2026-09-30存货312.61亿元'); REQUIRED: verbatim `matched_source_id`, `quote` (including P2), `quote_number_raw`, and `explanation` naming P1 vs P2; "
-    "(iii) CALIBER/BASIS/ENTITY MISATTRIBUTION: draft states one accounting basis or entity (e.g. 'Non-GAAP 订阅毛利率达到 77.8%' or swapped peer/segment figures) while the source explicitly states that value belongs to a DIFFERENT basis or entity (e.g. 'GAAP 订阅毛利率 77.8%'); REQUIRED: verbatim `matched_source_id`, `quote` (including the source's basis/entity), `quote_number_raw`, and `explanation`; "
-    "(iv) DERIVED FORMULA CONFLICT: two operands semantically define the draft's ratio/growth/variance/diff/sum/multiple/divide/multiply and their calculation disagrees with the draft's number (e.g. `ratio` 998.48 / 734.53 = 135.9% vs draft 153.9%; `divide` 178.71 亿元 / 4.173 亿 = 42.8 元 vs draft 32.8 元; `multiply` 14.33 港元 * 3,458.36 百万股 = 495.58 亿港元 vs draft 459.58 亿港元; `variance` (3.75 - 3.47) / 3.47 = 8.1% vs draft 18.1%). If one operand is an explicit author premise in the draft sentence (e.g. benchmark 3.75 亿美元 vs source guidance upper bound 3.47 亿美元), set that operand's `source_id` to `\"draft\"` with verbatim quote from the draft sentence, and the other operand to its source's `source_id`; REQUIRED: `formula`, `operands` (both verbatim), `quote_number_raw: null`, and `explanation`. "
+    "3) `contradicted`: output `contradicted` (NEVER `unverified` or `supported`!) and ALWAYS set `conflict_type` in ANY of four cases: "
+    "(i) VALUE/DIRECTION CONFLICT (`conflict_type: \"numeric_mismatch\"` ONLY for pure value/magnitude conflict on the SAME entity, segment, metric, caliber, period/date, and direction; `conflict_type: \"direction_mismatch\"` for opposite sign/direction): a source explicitly states a DIFFERENT value or OPPOSITE direction for the SAME entity, metric, caliber, and period (including 10x/100x errors); REQUIRED: verbatim `matched_source_id`, `quote`, and `quote_number_raw`; "
+    "(ii) PERIOD MISATTRIBUTION (`conflict_type: \"period_mismatch\"`, including balance-sheet as-of dates): no source supports the draft's stated period/date P1, while a source explicitly attributes the same entity+metric's exact value (or referenced trend anchor) to a DIFFERENT period/date P2 (e.g. draft says 'FY25 经营现金流 107.35 亿元', '1Q24 的 57.3%', or '存货 312.61 亿元（截至 2025 年 12 月 31 日）', while source says '2026 年前三季度净流入 107.35 亿元' [9M26], '1Q25 的 57.3%', or '截至2026-09-30存货312.61亿元'); REQUIRED: verbatim `matched_source_id`, `quote` (including P2), `quote_number_raw`, and `explanation` naming P1 vs P2; "
+    "(iii) CALIBER/BASIS/ENTITY MISATTRIBUTION (`conflict_type: \"caliber_mismatch\"` for GAAP/Non-GAAP/IFRS/Non-IFRS basis mismatch, `conflict_type: \"semantic_mismatch\"` for entity/segment/metric/actual-vs-guidance-vs-consensus mismatch): draft states one accounting basis, entity, segment, or guidance/actual scope while the source explicitly states that value belongs to a DIFFERENT one (e.g. 'Non-GAAP 订阅毛利率 77.8%' vs 'GAAP 订阅毛利率 77.8%', or swapped peer/segment figures); REQUIRED: verbatim `matched_source_id`, `quote` (including the source's basis/entity), `quote_number_raw`, and `explanation`; "
+    "(iv) DERIVED FORMULA CONFLICT (`conflict_type: \"formula_mismatch\"`): two operands semantically define the draft's ratio/growth/variance/diff/sum/multiple/divide/multiply and their calculation disagrees with the draft's number (e.g. `ratio` 998.48 / 734.53 = 135.9% vs draft 153.9%; `divide` 178.71 亿元 / 4.173 亿 = 42.8 元 vs draft 32.8 元; `multiply` 14.33 港元 * 3,458.36 百万股 = 495.58 亿港元 vs draft 459.58 亿港元; `variance` (3.75 - 3.47) / 3.47 = 8.1% vs draft 18.1%). If one operand is an explicit author premise in the draft sentence (e.g. benchmark 3.75 亿美元 vs source guidance upper bound 3.47 亿美元), set that operand's `source_id` to `\"draft\"` with verbatim quote from the draft sentence, and the other operand to its source's `source_id`; REQUIRED: `formula`, `operands` (both verbatim), `quote_number_raw: null`, and `explanation`. "
     "Direct same-caliber conflict ALWAYS overrides `derived` and `exempt`.\n"
     "4) `derived`: ONLY when no direct same-caliber match/conflict exists AND two source operands semantically constitute the target metric via `formula` (`ratio`, `growth`, `variance`, `diff`, `sum`, `multiple`, `bp_diff`, `divide`, `multiply`) and match the draft's value. REQUIRED: `operands` with verbatim `source_id` (from `candidate_source_ids`), `quote`, and complete `quote_number_raw` for BOTH operands, plus `explanation` (set top-level `quote_number_raw: null`).\n"
     "5) `exempt`: ONLY for pure author judgement / scenario assumptions / illustrative thresholds. If the figure has `explicit_citations` that cite this specific metric (model cell OR external source), you MUST ALSO provide verbatim `matched_source_id`, `quote`, and `quote_number_raw` from the cited source so code verifies there is no conflict (if the cited source conflicts, output `contradicted` instead). Uncited pure assumptions may set `quote_number_raw: null`.\n"
@@ -2194,106 +2753,16 @@ _ASSUMPTION_CUE_RE = re.compile(
 )
 
 
-def _try_mechanical_pre_verify_figure(
-    fig: ExtractedFigure,
-    out: MatchOutcome,
-    cands: list[dict[str, Any]],
-    metric_aliases: dict[str, list[str]] | None = None,
-) -> MatchOutcome | None:
-    """Mechanically verify unambiguous exact-cited structured ``model:`` cell or ``f:`` facts-ledger figures without calling LLM.
-
-    Requires ALL of: clean unbroken exact ``model:``/``f:`` citations, concrete non-'other' unit, non-range,
-    no assumption cue, unambiguous direction, strict period match, strict accounting-basis match,
-    exact value+unit match, local metric/alias alignment, and zero conflicting cited values.
-    """
-    if out.broken_ref_keys or not (fig.footnote_target or fig.footnote_targets) or not cands:
-        return None
-    if str(fig.unit or "other") in ("", "other") or _qf_range(fig) is not None:
-        return None
-    sent = str((fig.location or {}).get("sentence") or "")
-    if _ASSUMPTION_CUE_RE.search(sent):
-        return None
-    if not all(
-        c.get("is_cited")
-        and not c.get("citation_fallback")
-        and not c.get("from_sheet_ref")
-        and c.get("kind") == "model"
-        for c in cands
-    ):
-        return None
-
-    draft_fp, _draft_dt = _resolve_draft_period_and_date(fig)
-    if not draft_fp:
-        return None
-    d_ctx, d_cs, d_ce = _draft_direction_context(fig)
-    eff_fig, d_dir, d_is_dir = _resolve_signed_figure(fig, None, d_ctx, char_start=d_cs, char_end=d_ce)
-    if d_dir is None:
-        return None
-    draft_basis = _resolve_draft_accounting_basis(fig)
-
-    local_ctx = _extract_local_recall_context(fig)
-    local_toks = _extract_recall_tokens(local_ctx)
-    local_aliases = _alias_groups_in_text(local_ctx, metric_aliases)
-    if not local_toks and not local_aliases:
-        return None
-
-    matched_cands: list[dict[str, Any]] = []
-    for c in cands:
-        raw_v = c.get("cell_value")
-        src_u = str(c.get("cell_unit") or "other")
-        src_cur = c.get("cell_currency")
-        s_ratio = bool(c.get("stored_as_ratio"))
-        if raw_v is None or (not s_ratio and src_u in ("", "other")):
-            continue
-        try:
-            src_v = float(raw_v)
-        except (TypeError, ValueError):
-            continue
-        src_p = _extract_canonical_period(str(c.get("period") or ""))
-        if not src_p or src_p != draft_fp:
-            continue
-        src_metric = str(c.get("metric") or "")
-        src_text = str(c.get("text") or "")
-        src_basis = _detect_accounting_basis(src_metric) or _detect_accounting_basis(src_text)
-        if (draft_basis or src_basis) and draft_basis != src_basis:
-            return None
-        src_toks = _extract_recall_tokens(src_metric)
-        src_aliases = _alias_groups_in_text(f"{src_metric} {src_text}", metric_aliases)
-        semantic_ok = bool((local_aliases and src_aliases and (local_aliases & src_aliases)) or (local_toks and src_toks and (local_toks & src_toks)))
-        if not semantic_ok:
-            continue
-        if values_within_tolerance(eff_fig, src_v, src_u, stored_as_ratio=s_ratio, src_currency=None if s_ratio else src_cur)[0]:
-            if d_is_dir and (eff_fig.value == 0 or (eff_fig.value * src_v <= 0)):
-                return None
-            matched_cands.append(c)
-        else:
-            # Same-period, same-metric cited cell disagrees -> send to LLM so real conflicts are surfaced
-            return None
-
-    if len(matched_cands) != 1:
-        return None
-    hit = matched_cands[0]
-    if hit.get("metric") and not fig.metric:
-        fig.metric = str(hit["metric"])
-    return MatchOutcome(
-        figure=fig,
-        matched=True,
-        kind="model",
-        ref=str(hit.get("source_id") or ""),
-        excerpt=str(hit.get("text") or ""),
-        source_sha256=str(hit.get("source_sha256") or ""),
-    )
-
-
 def _intra_draft_dedup_key(
     fig: ExtractedFigure,
     out: MatchOutcome,
     cands: list[dict[str, Any]],
 ) -> tuple[Any, ...] | None:
-    """Return a strict equivalence key for deduplicating identical repeated figures within the same draft.
+    """Return a strict equivalence key for deduplicating identical repeated figures with identical full semantic context.
 
-    Only groups figures with clean explicit citations, non-empty resolved period/date, unambiguous direction,
-    and identical tight-local tokens so distinct entities/periods/directions/bases are NEVER merged.
+    Requires clean explicit citations, non-empty resolved period/date, unambiguous direction, AND identical
+    section chain, upstream paragraph context (`context_prefix`), table row/col headers, full sentence,
+    and local clause so different sections, entities, table rows/cols, or upstream contexts are NEVER merged.
     """
     if out.broken_ref_keys or not (fig.footnote_target or fig.footnote_targets) or not cands:
         return None
@@ -2311,8 +2780,21 @@ def _intra_draft_dedup_key(
     local_toks = frozenset(_extract_recall_tokens(local_ctx))
     if not local_toks:
         return None
-    sent = str((fig.location or {}).get("sentence") or "")
+    loc = fig.location or {}
+    sent = str(loc.get("sentence") or "")
+    sec_chain = str(loc.get("section_chain") or loc.get("section") or "").strip()
+    ctx_prefix = str(loc.get("context_prefix") or "").strip()
+    is_tbl = bool(loc.get("table"))
+    tbl_row = str(loc.get("row") or "").strip() if is_tbl else ""
+    tbl_col = str(loc.get("col") or "").strip() if is_tbl else ""
     return (
+        sec_chain,
+        ctx_prefix,
+        is_tbl,
+        tbl_row,
+        tbl_col,
+        _normalize_ws(sent),
+        _normalize_ws(local_ctx),
         fig.raw,
         round(float(fig.value), 9),
         str(fig.unit or "other"),
@@ -2930,21 +3412,14 @@ async def aaudit_draft(
         ]
         pending_by_section, pending_cands_by_idx = {}, {}
 
-    pre_verified_count = 0
     dedup_followers_by_rep: dict[int, list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]] = {}
     dedup_reused_count = 0
     if use_llm_judge and pending_by_section and time.monotonic() < deadline:
         filtered_by_section: dict[str, list[tuple[int, ExtractedFigure, list[dict[str, Any]]]]] = {}
-        seen_dedup_rep: dict[tuple[Any, ...], int] = {}
         for sec_k, sec_list in pending_by_section.items():
+            seen_dedup_rep: dict[tuple[Any, ...], int] = {}
             rem_list: list[tuple[int, ExtractedFigure, list[dict[str, Any]]]] = []
             for idx, fig, cands in sec_list:
-                pre_out = _try_mechanical_pre_verify_figure(fig, outcomes[idx], cands, metric_aliases=metric_aliases)
-                if pre_out is not None:
-                    outcomes[idx] = pre_out
-                    pending_cands_by_idx.pop(idx, None)
-                    pre_verified_count += 1
-                    continue
                 dkey = _intra_draft_dedup_key(fig, outcomes[idx], cands)
                 if dkey is not None and dkey in seen_dedup_rep:
                     rep_idx = seen_dedup_rep[dkey]
@@ -2957,17 +3432,14 @@ async def aaudit_draft(
             if rem_list:
                 filtered_by_section[sec_k] = rem_list
         pending_by_section = filtered_by_section
-    if pre_verified_count:
-        labeling_stats["pre_verified_figures"] = pre_verified_count
     if dedup_reused_count:
         labeling_stats["dedup_reused_figures"] = dedup_reused_count
     pending_judge_count = sum(len(v) for v in pending_by_section.values())
     match_recall_ms = int((time.monotonic() - t_match_start) * 1000)
     stage_timings_ms["match_and_recall_ms"] = match_recall_ms
     logger.info(
-        "[AuditStage] stage=match_and_recall draft=%s pre_verified=%d dedup_reused=%d pending_judge=%d elapsed_ms=%d",
+        "[AuditStage] stage=match_and_recall draft=%s dedup_reused=%d pending_judge=%d elapsed_ms=%d",
         draft_path or workspace_id or "",
-        pre_verified_count,
         dedup_reused_count,
         pending_judge_count,
         match_recall_ms,

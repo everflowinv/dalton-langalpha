@@ -1718,15 +1718,27 @@ async def test_r11_pool_span_dedup_context_prefix_append_and_mechanical_pre_veri
     async def _judge_capture(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
         items = []
         for f in payload["figures"]:
-            sent_to_llm.append((f["raw"], str(f.get("sentence") or "")))
-            items.append({
-                "id": f["id"],
-                "verdict": "contradicted",
-                "matched_source_id": "model/m.xlsx#IS!C2",
-                "quote": payload["candidate_sources_pool"][0]["text"],
-                "quote_number_raw": "123060.0",
-                "explanation": "草稿写 FY25，模型单元格为 FY2027",
-            })
+            sent_txt = str(f.get("sentence") or "")
+            sent_to_llm.append((f["raw"], sent_txt))
+            if "FY27E" in sent_txt:
+                items.append({
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": "model/m.xlsx#IS!C2",
+                    "quote": payload["candidate_sources_pool"][0]["text"],
+                    "quote_number_raw": "123060.0",
+                    "explanation": "FY27E 营业收入一致",
+                })
+            else:
+                items.append({
+                    "id": f["id"],
+                    "verdict": "contradicted",
+                    "conflict_type": "period_mismatch",
+                    "matched_source_id": "model/m.xlsx#IS!C2",
+                    "quote": payload["candidate_sources_pool"][0]["text"],
+                    "quote_number_raw": "123060.0",
+                    "explanation": "草稿写 FY25，模型单元格为 FY2027",
+                })
         return AssistResult(ok=True, data={"items": items}, model="m")
 
     monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_capture))
@@ -1736,11 +1748,11 @@ async def test_r11_pool_span_dedup_context_prefix_append_and_mechanical_pre_veri
         use_llm_judge=True,
         user_id="local-dev-user",
     )
-    # FY27E exact match was mechanically pre-verified (never sent to LLM); FY25 period mismatch went to LLM and was caught!
+    # R13: explicit model cells ALWAYS enter LLM judge batch (never bypassed); FY27E verifies & FY25 contradicts!
     assert res_pre.matched == 1
     assert len(res_pre.contradicted) == 1
-    assert res_pre.labeling.get("pre_verified_figures") == 1
-    assert len(sent_to_llm) == 1 and "FY25" in sent_to_llm[0][1]
+    assert len(sent_to_llm) == 2
+    assert any("FY27E" in s for _, s in sent_to_llm) and any("FY25" in s for _, s in sent_to_llm)
 
 
 # ---------------------------------------------------------------------------
@@ -2179,7 +2191,7 @@ async def test_r12_speedups_dedup_preverify_facts_batch_cap_and_ref_dedup(
     from src.dalton.publish.audit import _build_judge_batch_payload, _split_judge_batches_by_budget
     from src.dalton.publish.match import SourceParseCache, retrieve_candidate_sources
 
-    # 1 + 2: Intra-draft dedup (repeated 14.71 亿美元 across 3 sections) + model cell pre-verify with basis guard
+    # 1 + 2: Same-context intra-draft dedup (within identical section & context_prefix) + explicit model cell enters LLM
     model_cells_pre2 = {
         "model/m.xlsx#BS!C5": {
             "value": 99848.0,
@@ -2201,11 +2213,9 @@ async def test_r12_speedups_dedup_preverify_facts_batch_cap_and_ref_dedup(
     }
     draft = (
         "## 摘要\n\n"
-        "2Q27 公司总收入 14.71 亿美元 [引用1]。3Q26 基础净现金 998.48 亿元 [引用2]。\n\n"
-        "## 公司与商业模式\n\n"
-        "2Q27 公司总收入 14.71 亿美元 [引用1]。\n\n"
-        "## 附注\n\n"
-        "2Q27 公司总收入 14.71 亿美元 [引用1]。\n\n"
+        "2Q27 公司总收入 14.71 亿美元 [引用1]。\n"
+        "2Q27 公司总收入 14.71 亿美元 [引用1]。\n"
+        "3Q26 基础净现金 998.48 亿元 [引用2]。\n\n"
         "## 引用\n"
         "[引用1]: evidence:E-REV\n"
         "[引用2]: model:model/m.xlsx#BS!C5\n"
@@ -2214,18 +2224,31 @@ async def test_r12_speedups_dedup_preverify_facts_batch_cap_and_ref_dedup(
 
     async def _judge_dedup(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
         items = []
+        pool_map = {p["source_id"]: p["text"] for p in payload["candidate_sources_pool"]}
         for f in payload["figures"]:
             judged_raws.append(f["raw"])
-            items.append({
-                "id": f["id"],
-                "verdict": "supported",
-                "matched_source_id": "E-REV",
-                "quote": "2Q27 营业收入 14.71 亿美元。",
-                "quote_number_raw": "14.71 亿美元",
-                "metric": "公司总收入",
-                "period": "2Q27",
-                "explanation": "exact match",
-            })
+            if f["raw"] == "14.71 亿美元":
+                items.append({
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": "E-REV",
+                    "quote": "2Q27 营业收入 14.71 亿美元。",
+                    "quote_number_raw": "14.71 亿美元",
+                    "metric": "公司总收入",
+                    "period": "2Q27",
+                    "explanation": "exact match",
+                })
+            else:
+                items.append({
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": "model/m.xlsx#BS!C5",
+                    "quote": pool_map["model/m.xlsx#BS!C5"],
+                    "quote_number_raw": "99848.0",
+                    "metric": "基础净现金",
+                    "period": "3Q26",
+                    "explanation": "exact model cell match",
+                })
         return AssistResult(ok=True, data={"items": items}, model="m")
 
     monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_dedup))
@@ -2236,10 +2259,9 @@ async def test_r12_speedups_dedup_preverify_facts_batch_cap_and_ref_dedup(
         use_llm_judge=True,
         user_id="local-dev-user",
     )
-    assert res.matched == 4
-    assert judged_raws == ["14.71 亿美元"], f"Expected 1 LLM judgment (2 deduped + 1 pre-verified model cell), got {judged_raws}"
-    assert res.labeling.get("pre_verified_figures") == 1
-    assert res.labeling.get("dedup_reused_figures") == 2
+    assert res.matched == 3
+    assert judged_raws == ["14.71 亿美元", "998.48 亿元"], f"Expected same-context dedup + model cell in LLM, got {judged_raws}"
+    assert res.labeling.get("dedup_reused_figures") == 1
     assert isinstance(res.labeling.get("stage_timings_ms"), dict)
     assert "llm_judge_ms" in res.labeling["stage_timings_ms"]
 
@@ -2282,5 +2304,625 @@ async def test_r12_speedups_dedup_preverify_facts_batch_cap_and_ref_dedup(
     ]
     multi_batches = _split_judge_batches_by_budget(multi_items, max_items=50, section_title="估值与赔率")
     assert all(len(b) <= 16 for b in multi_batches), f"Multi-source batches must cap <= 16: {[len(b) for b in multi_batches]}"
+
+
+# ---------------------------------------------------------------------------
+# R13: Closing all review-constructed false-verification paths (zero false verifications)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r13_item1_explicit_model_cell_never_bypasses_llm_and_checks_as_of_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R13 #1: Explicit model cell citations MUST enter the LLM judge batch (never bypass via
+    same-value + shared-alias + same-FY), and conflicting as-of dates between draft and model cell
+    MUST NEVER verify."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+
+    # 1. Different entity (draft 美团 vs cell row_label 京东营收), same value + shared `revenue` alias + same FY25
+    draft = (
+        "## 财务分析\n\n"
+        "FY25 美团营业收入为 100.0 亿元 [引用1]。\n\n"
+        "## 引用\n"
+        "[引用1]: model:model/peers.xlsx#Comp!C4\n"
+    )
+    model_cells = {
+        "model/peers.xlsx#Comp!C4": {
+            "value": 10000.0,
+            "unit": "CNY_mn",
+            "currency": "CNY",
+            "stored_as_ratio": False,
+            "period": "FY2025",
+            "metric": "京东营收",
+            "row_label": "京东营收",
+            "col_label": "FY25",
+            "recalculated": True,
+            "from_xlsx": True,
+        }
+    }
+    sent_to_llm: list[str] = []
+
+    async def _judge_entity(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        cell_txt = payload["candidate_sources_pool"][0]["text"]
+        for f in payload["figures"]:
+            sent_to_llm.append(f["raw"])
+            items.append({
+                "id": f["id"],
+                "verdict": "contradicted",
+                "conflict_type": "semantic_mismatch",
+                "matched_source_id": "model/peers.xlsx#Comp!C4",
+                "quote": cell_txt,
+                "quote_number_raw": "10000.0",
+                "explanation": "草稿写美团营收，模型单元格行头为京东营收，主体错配",
+            })
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_entity))
+    res = await aaudit_draft(draft, model_cells=model_cells, use_llm_judge=True, user_id="local-dev-user")
+    assert sent_to_llm == ["100.0 亿元"], "Explicit model cell MUST enter LLM batch, never mechanically bypass"
+    assert res.matched == 0, f"Cross-entity model cell must NEVER verify: {res.to_dict()}"
+
+    # 2. Both sides parse as-of date (2025-06-30 vs 2025-12-31) with same FY25 -> MUST NOT verify even on `supported`
+    draft_dt = (
+        "## 资产负债表\n\n"
+        "FY25 存货为 312.61 亿元（截至 2025 年 6 月 30 日） [引用1]。\n\n"
+        "## 引用\n"
+        "[引用1]: model:model/bs.xlsx#BS!C8\n"
+    )
+    fig_dt = extract_figures(draft_dt)[0]
+    cand_dt = [{
+        "source_id": "model/bs.xlsx#BS!C8",
+        "kind": "model",
+        "text": "model:model/bs.xlsx#BS!C8 | 行头: 存货 | 列头: FY25 (2025-12-31) | 指标: 存货 | 期间: FY2025 | 数值: 312.61 CNY_100mn",
+        "cell_value": 312.61,
+        "cell_unit": "CNY_100mn",
+        "cell_currency": "CNY",
+        "stored_as_ratio": False,
+        "period": "FY2025",
+        "raw_period": "FY2025",
+        "row_label": "存货",
+        "col_label": "FY25 (2025-12-31)",
+        "metric": "存货",
+        "is_cited": True,
+    }]
+    b_dt, _ = verify_llm_judge_verdict(
+        fig_dt,
+        {
+            "verdict": "supported",
+            "matched_source_id": "model/bs.xlsx#BS!C8",
+            "quote": "数值: 312.61 CNY_100mn",
+            "quote_number_raw": "312.61",
+            "explanation": "matched",
+        },
+        cand_dt,
+    )
+    assert b_dt == "uncertain", f"Conflicting as-of dates on model cell must NEVER verify: {b_dt}"
+
+
+@pytest.mark.asyncio
+async def test_r13_item2_cross_section_and_context_dedup_never_reuses_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R13 #2: Identical sentences in different sections, under different preceding context paragraphs,
+    or in different table rows/cols MUST be judged separately (never reuse verdicts across contexts)."""
+    thesis_doc = {
+        "evidence": [
+            {"id": "E-JD", "period": "FY2025", "fact": "FY25 京东营收 100 亿元；FY25 美团营收 200 亿元。", "figures": []},
+        ]
+    }
+    draft = (
+        "## 京东分析\n\n"
+        "FY25 公司营业收入 100 亿元 [引用1]。\n\n"
+        "## 美团分析\n\n"
+        "FY25 公司营业收入 100 亿元 [引用1]。\n\n"
+        "## 同业对比\n\n"
+        "以下先讨论京东核心业务。\n\n"
+        "FY25 公司营业收入 100 亿元 [引用1]。\n\n"
+        "以下转而讨论美团核心业务。\n\n"
+        "FY25 公司营业收入 100 亿元 [引用1]。\n\n"
+        "| 公司 | FY25 营收 |\n"
+        "| --- | --- |\n"
+        "| 京东 | 100 亿元 [引用1] |\n"
+        "| 美团 | 100 亿元 [引用1] |\n\n"
+        "## 引用\n"
+        "[引用1]: evidence:E-JD\n"
+    )
+    judged_contexts: list[tuple[str, str, str]] = []
+
+    async def _judge_each(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        for f in payload["figures"]:
+            sec = str(f.get("section") or "")
+            row = str(f.get("table_row") or "")
+            ctx = str(f.get("context_prefix") or f.get("context_prefix_append") or "")
+            judged_contexts.append((sec, row, ctx))
+            is_meituan = ("美团" in row) if row else (("美团" in sec) or ("美团" in ctx))
+            if is_meituan:
+                items.append({
+                    "id": f["id"],
+                    "verdict": "contradicted",
+                    "conflict_type": "numeric_mismatch",
+                    "matched_source_id": "E-JD",
+                    "quote": "FY25 美团营收 200 亿元",
+                    "quote_number_raw": "200 亿元",
+                    "explanation": "美团 FY25 营收应为 200 亿元而非 100 亿元",
+                })
+            else:
+                items.append({
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": "E-JD",
+                    "quote": "FY25 京东营收 100 亿元",
+                    "quote_number_raw": "100 亿元",
+                    "explanation": "京东 FY25 营收一致",
+                })
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_each))
+    res = await aaudit_draft(draft, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
+    assert len(judged_contexts) == 6, f"All 6 distinct contexts must be judged separately, got {len(judged_contexts)}: {judged_contexts}"
+    assert res.matched == 3
+    assert len(res.contradicted) == 3
+    assert not res.labeling.get("dedup_reused_figures")
+
+
+def test_r13_item3_contradicted_semantic_mismatch_and_is_cell_never_flip_to_verified() -> None:
+    """R13 #3: `contradicted` on semantic mismatch (entity/segment/guidance/caliber), missing `conflict_type`,
+    or `is_cell` without real unit conversion MUST NEVER flip to `verified`."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+
+    fig_seg = extract_figures("3Q26 云业务收入 8.45 亿元。\n")[0]
+    cand_grp = [{"source_id": "E-1", "kind": "evidence", "text": "3Q26 集团总收入 845.0 百万元。"}]
+
+    # 1. Structured `conflict_type: "semantic_mismatch"` with unit conversion -> MUST NOT flip to verified
+    b_sem, _ = verify_llm_judge_verdict(
+        fig_seg,
+        {
+            "verdict": "contradicted",
+            "conflict_type": "semantic_mismatch",
+            "matched_source_id": "E-1",
+            "quote": "3Q26 集团总收入 845.0 百万元。",
+            "quote_number_raw": "845.0 百万元",
+            "explanation": "845 百万元是集团整体而非单一业务",
+        },
+        cand_grp,
+    )
+    assert b_sem == "uncertain"
+
+    # 2. Missing `conflict_type` even on unit conversion -> MUST NOT flip to verified
+    b_none, _ = verify_llm_judge_verdict(
+        fig_seg,
+        {
+            "verdict": "contradicted",
+            "matched_source_id": "E-1",
+            "quote": "3Q26 集团总收入 845.0 百万元。",
+            "quote_number_raw": "845.0 百万元",
+            "explanation": "来源不同",
+        },
+        cand_grp,
+    )
+    assert b_none == "uncertain"
+
+    # 3. `is_cell=True` with SAME unit/scale and `numeric_mismatch` -> `is_cell` alone MUST NOT flip
+    fig_mn = extract_figures("3Q26 实际收入 845.0 百万元。\n")[0]
+    cand_cell = [{
+        "source_id": "model/m.xlsx#IS!C3",
+        "kind": "model",
+        "text": "model:model/m.xlsx#IS!C3 | 行头: 管理层指引收入 | 列头: 3Q26 | 数值: 845.0 CNY_mn",
+        "cell_value": 845.0,
+        "cell_unit": "CNY_mn",
+        "cell_currency": "CNY",
+        "stored_as_ratio": False,
+        "period": "3Q26",
+        "metric": "管理层指引收入",
+    }]
+    b_cell, _ = verify_llm_judge_verdict(
+        fig_mn,
+        {
+            "verdict": "contradicted",
+            "conflict_type": "numeric_mismatch",
+            "matched_source_id": "model/m.xlsx#IS!C3",
+            "quote": "数值: 845.0 CNY_mn",
+            "quote_number_raw": "845.0",
+            "explanation": "模型单元格为管理层指引而非实际",
+        },
+        cand_cell,
+    )
+    assert b_cell == "uncertain"
+
+    # 4. `numeric_mismatch` + unit conversion BUT explanation names guidance/segment semantic conflict -> MUST NOT flip
+    b_exp, _ = verify_llm_judge_verdict(
+        fig_seg,
+        {
+            "verdict": "contradicted",
+            "conflict_type": "numeric_mismatch",
+            "matched_source_id": "E-1",
+            "quote": "3Q26 集团总收入 845.0 百万元。",
+            "quote_number_raw": "845.0 百万元",
+            "explanation": "草稿写分部收入，来源为集团指引口径",
+        },
+        cand_grp,
+    )
+    assert b_exp == "uncertain"
+
+    # 5. Pure `numeric_mismatch` + genuine unit conversion + no semantic conflict -> flips to verified
+    b_ok, _ = verify_llm_judge_verdict(
+        extract_figures("3Q26 集团总收入 8.45 亿元。\n")[0],
+        {
+            "verdict": "contradicted",
+            "conflict_type": "numeric_mismatch",
+            "matched_source_id": "E-1",
+            "quote": "3Q26 集团总收入 845.0 百万元。",
+            "quote_number_raw": "845.0 百万元",
+            "explanation": "8.45 亿元与 845.0 百万元数值不同",
+        },
+        cand_grp,
+    )
+    assert b_ok == "verified"
+
+
+def test_r13_item4_accounting_basis_verified_from_raw_text_over_model_fields() -> None:
+    """R13 #4: Explicit GAAP/Non-GAAP qualifiers in draft & source raw text MUST take precedence
+    over model-supplied `metric` / `quote_metric_raw` fields (which may only supplement when raw text is silent)."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+
+    fig_ng = extract_figures("2Q27 Non-GAAP 订阅毛利率达到 77.8%。\n")[0]
+    cand_g = [{"source_id": "E-1", "kind": "evidence", "text": "公司披露 2Q27 GAAP 订阅毛利率为 77.8%。"}]
+
+    # Model tries to hide GAAP/Non-GAAP conflict by stripping GAAP from `quote` and overwriting `metric`/`quote_metric_raw`
+    b_hid, _ = verify_llm_judge_verdict(
+        fig_ng,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-1",
+            "quote": "订阅毛利率为 77.8%",
+            "quote_number_raw": "77.8%",
+            "metric": "GAAP 订阅毛利率",
+            "quote_metric_raw": "Non-GAAP 订阅毛利率",
+            "explanation": "matched",
+        },
+        cand_g,
+    )
+    assert b_hid == "uncertain", "Model-filled fields must NEVER override explicit raw-text GAAP vs Non-GAAP qualifiers"
+
+    # Model-filled field still supplements when draft raw text has NO explicit basis qualifier
+    fig_plain = extract_figures("2Q27 订阅毛利率达到 77.8%。\n")[0]
+    b_supp, _ = verify_llm_judge_verdict(
+        fig_plain,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-1",
+            "quote": "2Q27 GAAP 订阅毛利率为 77.8%",
+            "quote_number_raw": "77.8%",
+            "metric": "Non-GAAP 订阅毛利率",
+            "explanation": "matched",
+        },
+        cand_g,
+    )
+    assert b_supp == "uncertain", "Model-filled basis should still act as supplement when raw text is silent"
+
+
+def test_r13_item5_table_verification_aligns_exact_cell_and_no_cross_table_fallback() -> None:
+    """R13 #5: Markdown table verification must align to the exact row & column of the located number,
+    read THAT column's header unit & period, refuse to verify on unaligned/ambiguous cells, and NEVER
+    fall back to scanning another table's header unit."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+
+    multi_col_table = (
+        "### 经营汇总\n"
+        "| 指标 | FY24（百万元） | FY25（亿元） | 占比（%） |\n"
+        "| --- | --- | --- | --- |\n"
+        "| 业务A | 100 | 200 | 50 |\n"
+        "| 业务B | 100 | 100 | 100 |\n"
+    )
+    cand_tbl = [{
+        "source_id": "E-TBL",
+        "kind": "evidence",
+        "text": multi_col_table,
+        "source_full_text": multi_col_table,
+    }]
+
+    # 1. Exact column unit & period: `100` in col 1 is FY24 百万元 (= 1 亿元), NOT FY25 and NOT 100 亿元
+    fig_fy25_wrong = extract_figures("FY25 业务A收入为 1.00 亿元。\n")[0]
+    b_wrong_p, _ = verify_llm_judge_verdict(
+        fig_fy25_wrong,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-TBL",
+            "quote": "| 业务A | 100 | 200 | 50 |",
+            "quote_number_raw": "100",
+            "explanation": "100 百万元 == 1 亿元",
+        },
+        cand_tbl,
+    )
+    assert b_wrong_p == "uncertain", "FY24 column cell must NEVER verify an FY25 draft figure"
+
+    # Control: FY24 业务A 1.00 亿元 matches col 1 (FY24 百万元) cleanly
+    fig_fy24_ok = extract_figures("FY24 业务A收入为 1.00 亿元。\n")[0]
+    b_ok_p, _ = verify_llm_judge_verdict(
+        fig_fy24_ok,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-TBL",
+            "quote": "| 业务A | 100 | 200 | 50 |",
+            "quote_number_raw": "100",
+            "explanation": "FY24 100 百万元 == 1 亿元",
+        },
+        cand_tbl,
+    )
+    assert b_ok_p == "verified"
+
+    # 2. Col 3 (`50` under `占比（%）`) inherits `pct`, NOT `百万元` from col 1
+    fig_pct_wrong_unit = extract_figures("业务A金额 0.50 亿元。\n")[0]
+    b_col3_bad, _ = verify_llm_judge_verdict(
+        fig_pct_wrong_unit,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-TBL",
+            "quote": "| 业务A | 100 | 200 | 50 |",
+            "quote_number_raw": "50",
+            "explanation": "50 百万元",
+        },
+        cand_tbl,
+    )
+    assert b_col3_bad == "uncertain", "Percentage column must NOT inherit 百万元 from another column"
+
+    # 3. Ambiguous duplicate value across different columns in `业务B` (`| 业务B | 100 | 100 | 100 |`) -> MUST NOT verify
+    fig_ambig = extract_figures("FY25 业务B收入为 100 亿元。\n")[0]
+    b_ambig, _ = verify_llm_judge_verdict(
+        fig_ambig,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-TBL",
+            "quote": "| 业务B | 100 | 100 | 100 |",
+            "quote_number_raw": "100",
+            "explanation": "matched",
+        },
+        cand_tbl,
+    )
+    assert b_ambig == "uncertain", "Ambiguous quote matching multiple distinct columns must NEVER verify"
+
+    # 4. Broken/unaligned table row MUST NOT fall back to scanning another table's unit and MUST NOT verify
+    two_tables = (
+        "### 表一（单位：人民币百万元）\n"
+        "| 指标 | FY25 |\n"
+        "| --- | --- |\n"
+        "| 参考项 | 999 |\n\n"
+        "### 表二（损坏表格，无表头分隔行）\n"
+        "| 业务C | 100 |\n"
+    )
+    cand_broken_tbl = [{
+        "source_id": "E-BRK",
+        "kind": "evidence",
+        "text": two_tables,
+        "source_full_text": two_tables,
+    }]
+    fig_brk = extract_figures("FY25 业务C收入 1.00 亿元。\n")[0]
+    b_brk, _ = verify_llm_judge_verdict(
+        fig_brk,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-BRK",
+            "quote": "| 业务C | 100 |",
+            "quote_number_raw": "100",
+            "explanation": "matched",
+        },
+        cand_broken_tbl,
+    )
+    assert b_brk == "uncertain", "Unaligned table row must NOT inherit another table's unit or verify"
+
+
+def test_r13_item6_percentage_tolerance_precision_based_blocks_10x_bp_error() -> None:
+    """R13 #6: Percentage tolerance is determined by draft displayed precision converted to unified units;
+    10x discrepancies like `0.01%` vs `0.1 bp` (`0.001%`) MUST NOT fall within tolerance."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+    from src.dalton.publish.match import values_within_tolerance
+
+    fig_pct = extract_figures("3Q26 费率变动为 0.01%。\n")[0]
+    assert fig_pct.value == 0.01 and fig_pct.decimals == 2 and fig_pct.unit == "pct"
+    assert values_within_tolerance(fig_pct, 0.1, "bp")[0] is False, "0.01% vs 0.1 bp (10x diff) must fail tolerance"
+    assert values_within_tolerance(fig_pct, 1.0, "bp")[0] is True, "0.01% vs 1 bp (exact) must pass"
+    assert values_within_tolerance(fig_pct, 0.014, "pct")[0] is True, "0.01% vs 0.014% (within 0.005% half-ULP) must pass"
+
+    fig_bp = extract_figures("3Q26 费率变动为 0.1 bp。\n")[0]
+    assert values_within_tolerance(fig_bp, 0.01, "pct")[0] is False, "0.1 bp vs 0.01% (10x diff) must fail tolerance"
+    assert values_within_tolerance(fig_bp, 0.001, "pct")[0] is True, "0.1 bp vs 0.001% (exact) must pass"
+
+    b_10x, _ = verify_llm_judge_verdict(
+        fig_pct,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-BP",
+            "quote": "3Q26 费率变动为 0.1 bp。",
+            "quote_number_raw": "0.1 bp",
+            "explanation": "matched",
+        },
+        [{"source_id": "E-BP", "kind": "evidence", "text": "3Q26 费率变动为 0.1 bp。"}],
+    )
+    assert b_10x == "uncertain", "0.01% vs 0.1 bp must NEVER verify"
+
+
+def test_r13_item7_derived_formula_checks_operand_periods_dates_and_basis() -> None:
+    """R13 #7: After arithmetic passes, derived verification MUST enforce operand-to-operand and
+    operand-to-draft period relationships, as-of dates, and accounting basis."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+
+    # 1. Same-FY segment `sum` with cross-period operands (FY24 + FY25) -> MUST NOT verify
+    fig_sum = extract_figures("FY25 集团总收入为 100 亿元。\n")[0]
+    cands_sum = [{"source_id": "E-S", "kind": "evidence", "text": "FY24 国内分部收入 60 亿元；FY25 海外分部收入 40 亿元。"}]
+    b_sum_bad, _ = verify_llm_judge_verdict(
+        fig_sum,
+        {
+            "verdict": "derived",
+            "formula": "sum",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "E-S", "quote": "FY24 国内分部收入 60 亿元", "quote_number_raw": "60 亿元"},
+                {"source_id": "E-S", "quote": "FY25 海外分部收入 40 亿元", "quote_number_raw": "40 亿元"},
+            ],
+            "explanation": "60 + 40 = 100",
+        },
+        cands_sum,
+    )
+    assert b_sum_bad == "uncertain", "Same-FY segment sum with FY24 + FY25 operands must NEVER verify"
+
+    # 2. YoY `growth` with same-period operands (FY25 vs FY25) -> MUST NOT verify
+    fig_yoy = extract_figures("FY25 收入同比增长 20.0%。\n")[0]
+    cands_yoy_bad = [{"source_id": "E-G", "kind": "evidence", "text": "FY25 A业务收入 120 亿元，FY25 B业务收入 100 亿元。"}]
+    b_yoy_bad, _ = verify_llm_judge_verdict(
+        fig_yoy,
+        {
+            "verdict": "derived",
+            "formula": "growth",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "E-G", "quote": "FY25 A业务收入 120 亿元", "quote_number_raw": "120 亿元"},
+                {"source_id": "E-G", "quote": "FY25 B业务收入 100 亿元", "quote_number_raw": "100 亿元"},
+            ],
+            "explanation": "(120 - 100) / 100 = 20%",
+        },
+        cands_yoy_bad,
+    )
+    assert b_yoy_bad == "uncertain", "YoY growth from same-period operands must NEVER verify"
+
+    # 3. Operand accounting basis mismatch (GAAP + Non-GAAP) -> MUST NOT verify
+    fig_basis = extract_figures("FY25 Non-GAAP 总利润为 100 亿元。\n")[0]
+    cands_basis = [{"source_id": "E-B", "kind": "evidence", "text": "FY25 GAAP 国内利润 60 亿元；FY25 Non-GAAP 海外利润 40 亿元。"}]
+    b_basis_bad, _ = verify_llm_judge_verdict(
+        fig_basis,
+        {
+            "verdict": "derived",
+            "formula": "sum",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "E-B", "quote": "FY25 GAAP 国内利润 60 亿元", "quote_number_raw": "60 亿元"},
+                {"source_id": "E-B", "quote": "FY25 Non-GAAP 海外利润 40 亿元", "quote_number_raw": "40 亿元"},
+            ],
+            "explanation": "60 + 40 = 100",
+        },
+        cands_basis,
+    )
+    assert b_basis_bad == "uncertain", "Mixed GAAP + Non-GAAP operands must NEVER verify"
+
+    # 4. As-of date mismatch between operands and draft -> MUST NOT verify
+    fig_asof = extract_figures("截至 2025 年 12 月 31 日，货币资金与理财合计 100 亿元。\n")[0]
+    cands_asof = [{"source_id": "E-D", "kind": "evidence", "text": "截至 2026-09-30 货币资金 60 亿元、短期理财 40 亿元。"}]
+    b_asof_bad, _ = verify_llm_judge_verdict(
+        fig_asof,
+        {
+            "verdict": "derived",
+            "formula": "sum",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "E-D", "quote": "截至 2026-09-30 货币资金 60 亿元", "quote_number_raw": "60 亿元"},
+                {"source_id": "E-D", "quote": "短期理财 40 亿元", "quote_number_raw": "40 亿元"},
+            ],
+            "explanation": "60 + 40 = 100",
+        },
+        cands_asof,
+    )
+    assert b_asof_bad == "uncertain", "Derived operands from 2026-09-30 must NEVER verify a 2025-12-31 draft figure"
+
+    # 5. Controls: valid same-period sum & valid cross-period YoY growth (including relative '去年同期') still verify
+    cands_sum_ok = [{"source_id": "E-SOK", "kind": "evidence", "text": "FY25 国内分部收入 60 亿元；FY25 海外分部收入 40 亿元。"}]
+    b_sum_ok, _ = verify_llm_judge_verdict(
+        fig_sum,
+        {
+            "verdict": "derived",
+            "formula": "sum",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "E-SOK", "quote": "FY25 国内分部收入 60 亿元", "quote_number_raw": "60 亿元"},
+                {"source_id": "E-SOK", "quote": "FY25 海外分部收入 40 亿元", "quote_number_raw": "40 亿元"},
+            ],
+            "explanation": "60 + 40 = 100",
+        },
+        cands_sum_ok,
+    )
+    assert b_sum_ok == "verified"
+
+    fig_yoy_3q = extract_figures("3Q26 收入同比增长 20.0%。\n")[0]
+    cands_yoy_ok = [{"source_id": "E-GOK", "kind": "evidence", "text": "3Q26 收入 120 亿元，去年同期为 100 亿元。"}]
+    b_yoy_ok, _ = verify_llm_judge_verdict(
+        fig_yoy_3q,
+        {
+            "verdict": "derived",
+            "formula": "growth",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "E-GOK", "quote": "3Q26 收入 120 亿元", "quote_number_raw": "120 亿元"},
+                {"source_id": "E-GOK", "quote": "去年同期为 100 亿元", "quote_number_raw": "100 亿元"},
+            ],
+            "explanation": "(120 - 100) / 100 = +20%",
+        },
+        cands_yoy_ok,
+    )
+    assert b_yoy_ok == "verified"
+
+
+def test_r13_item8_same_value_window_preserves_entity_metric_period_conflict_window() -> None:
+    """R13 #8: In a long cited (or uncited) document where the draft's numeric value appears next to
+    a DIFFERENT entity, recall MUST also preserve the window located by the draft's entity/metric/period
+    so the real conflict is sent to the model within existing candidate budget."""
+    from src.dalton.publish.match import retrieve_candidate_sources
+
+    long_doc = (
+        "竞品 Alphabet FY25 营业利润率为 25.3%。\n\n"
+        + ("行业宏观背景与附注说明文字。" * 300)
+        + "\n\n本公司 Meta FY25 营业利润率为 37.8%。\n"
+    )
+    # 1. Cited long provenance document
+    draft_prov = "## 行业对比\n\nMeta FY25 营业利润率为 25.3% [引用1]。\n\n## 引用\n[引用1]: prov:peer_report\n"
+    fig_prov = extract_figures(draft_prov)[0]
+    cands_prov = retrieve_candidate_sources(
+        fig_prov,
+        provenance_records={"peer_report": {"body": long_doc, "result_sha256": "abc"}},
+        limit=8,
+    )
+    combined_prov = "\n".join(c["text"] for c in cands_prov)
+    assert "25.3%" in combined_prov
+    assert "37.8%" in combined_prov and "Meta" in combined_prov, "Meta's true 37.8% paragraph must be sent alongside Alphabet's 25.3% window"
+
+    # 2. Cited long evidence ref body
+    draft_ev = "## 行业对比\n\nMeta FY25 营业利润率为 25.3% [引用1]。\n\n## 引用\n[引用1]: evidence:E-LONG\n"
+    fig_ev = extract_figures(draft_ev)[0]
+    cands_ev = retrieve_candidate_sources(
+        fig_ev,
+        thesis_doc={"evidence": [{"id": "E-LONG", "period": "FY2025", "fact": "同业对比摘要", "source": {"ref": {"path": "sources/peers.md"}}}]},
+        evidence_ref_bodies={"sources/peers.md": long_doc},
+        limit=8,
+    )
+    combined_ev = "\n".join(c["text"] for c in cands_ev)
+    assert "25.3%" in combined_ev
+    assert "37.8%" in combined_ev and "Meta" in combined_ev
+
+    # 3. Uncited long document stays strictly within candidate budget `limit` while preserving BOTH windows
+    fig_uncited = extract_figures("## 行业对比\n\nMeta FY25 营业利润率为 25.3%。\n")[0]
+    extra_provs = {f"p_{i}": {"body": f"无关公司{i} FY25 营业利润率为 {10 + i}.0%。", "result_sha256": f"s{i}"} for i in range(12)}
+    extra_provs["peer_report"] = {"body": long_doc, "result_sha256": "abc"}
+    cands_unc = retrieve_candidate_sources(fig_uncited, provenance_records=extra_provs, limit=8)
+    assert len(cands_unc) <= 8
+    combined_unc = "\n".join(c["text"] for c in cands_unc)
+    assert "37.8%" in combined_unc and "Meta" in combined_unc
+
+
+def test_r13_item9_sheet_only_citation_preserves_space_before_cjk() -> None:
+    """R13 #9: Sheet-only model citations containing spaces followed by CJK characters (e.g. `#2024 年报`)
+    MUST NOT truncate at the space before CJK, while explicit separator commentary is still stripped."""
+    from src.dalton.publish.numbers import parse_footnotes
+
+    draft = (
+        "## 财务\n\n"
+        "FY24 收入 100 亿元 [引用1]，利润 20 亿元 [引用2]。\n\n"
+        "## 引用\n"
+        "[引用1]: model:model/report.xlsx#2024 年报\n"
+        "[引用2]: model:model/report.xlsx#2024 年报 - 利润表汇总\n"
+    )
+    fns = parse_footnotes(draft)
+    assert fns["引用1"] == "model:model/report.xlsx#2024 年报"
+    assert fns["引用2"] == "model:model/report.xlsx#2024 年报"
+
 
 
