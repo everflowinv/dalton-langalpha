@@ -50,7 +50,7 @@ B 和 C 入库要带 `--cross-check`。本周没有印证就传 `none`，这条�
 <!-- /DALTON_CAP -->
 Guidepoint：`dalton_guidepoint.search_library(query=..., start=..., end=..., limit=30, params={"keywords": [...], "recency_bias": 50})`。三个角度：价格与批价、单店与单位经济性、渠道与竞争。优先本周，否则最近 2 周并标背景，再没有就写「本周无相关新增访谈」。逐字引用不超过 20 个英文词，并附 source attribution。不写专家姓名。
 
-网页：`web_search(query, start_date=START, end_date=END, time_range="week")`。`topic` 可以不传。
+网页：`WebSearch(query=..., start_date=START, end_date=END, time_range="week")`。`topic` 可以不传。
 
 <!-- DALTON_CAP:batch4_connectors -->公告：`dalton_cnhk.filings(ticker=..., start=..., end=...)`。社区：`dalton_community.xueqiu(operation="search", query=...)` 或 `dalton_community.last30days(operation="search", query=..., days=7, plan={"subqueries": [{"search_query": "...", "ranking_query": "..."}]})`。社区内容只作发现，销量、价格和份额用一手来源。
 <!-- DALTON_CAP_ELSE -->公告：`finance(route="cn-hk", operation="filings", ticker=..., start=..., end=...)`。社区：`community(route="xueqiu", operation="search", query=...)` 或 `community(route="last30days", operation="search", query=..., days=7, plan={"subqueries": [{"search_query": "...", "ranking_query": "..."}]})`。社区内容只作发现，销量、价格和份额用一手来源。

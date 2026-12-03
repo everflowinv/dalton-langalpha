@@ -9,7 +9,7 @@
 ### 1. 证据笔记必留字段
 
 边查边把已采用的原文短摘和上下文写入 `research/<D>-preview-<季度>/evidence-notes.md`。每条证据记录必须保留以下 12 项字段：
-1. **来源入口**：<!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai|research_all --><!-- DALTON_CAP:alphaengine -->`alphaengine` / <!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`dalton_sales_notes` / <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb` / <!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai` / <!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai,research_all -->`dalton_research_all` / <!-- /DALTON_CAP -->`estimates` / `sec`<!-- DALTON_CAP_ELSE -->`dalton_sec` / `estimates` / `web_search`<!-- /DALTON_CAP -->（及公开社媒 `x_api.search_posts`）
+1. **来源入口**：<!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai|research_all --><!-- DALTON_CAP:alphaengine -->`alphaengine` / <!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`dalton_sales_notes` / <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb` / <!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai` / <!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai,research_all -->`dalton_research_all` / <!-- /DALTON_CAP -->`estimates` / `sec`<!-- DALTON_CAP_ELSE -->`dalton_sec` / `estimates` / `WebSearch`<!-- /DALTON_CAP -->（及公开社媒 `x_api.search_posts`）
 2. **原始 ID / URL**：如 <!-- DALTON_CAP:alphaengine -->`doc_id`、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`mail:<ID>`、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`tmtb:<ID>`、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`funda:<ID>`、<!-- /DALTON_CAP -->SEC accession 或原帖 URL
 3. **文件标题**
 4. **作者与真实身份**：区分买方原话、机构 sales 转述买方、机构 sales 个人观点、卖方分析师、独立研究作者<!-- DALTON_CAP:tmtb|funda_ai -->（FUNDA AI / TMTB）<!-- /DALTON_CAP -->、公司管理层
@@ -112,9 +112,9 @@ dalton_estimates.consensus(ticker="<TICKER>")
 - **FUNDA AI**：属于独立研究来源，观点署名 `FUNDA AI`，**不自动计为卖方一致预期、直接买方证言或公司一手披露**；若与其他卖方或独立研究引用同一份上游数据/研报，只算 **1 条来源链**。原邮件若仅含节选或通知，不得声称已读网页全文。<!-- /DALTON_CAP --><!-- DALTON_CAP:research_all -->
 - **跨库检索辅助**：`dalton_research_all.search(query=..., params={"sources": [...]})` 可用于补充交叉召回；**各已启用入口仍须分别检索并核对覆盖**。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->## 二、公开研究与一致预期检索入口
 
-1. **监管披露与公司 IR（`dalton_sec` / `web_search`）**：美股使用 `dalton_sec.list_filings` 与 `dalton_sec.get_company_facts` 读取上季财报与最新指引原文；港股与 A 股使用 `web_search` 查披露易（`site:hkexnews.hk`）、巨潮资讯及公司 IR 官网。
+1. **监管披露与公司 IR（`dalton_sec` / `WebSearch`）**：美股使用 `dalton_sec.list_filings` 与 `dalton_sec.get_company_facts` 读取上季财报与最新指引原文；港股与 A 股使用 `WebSearch` 查披露易（`site:hkexnews.hk`）、巨潮资讯及公司 IR 官网。
 2. **卖方一致预期与历史财报反应（`estimates`）**：使用公开行情与一致预期工具（如 `yf_fundamentals`、`get_earnings_history`）获取一致预期快照并落盘到 `data/consensus/`。
-3. **卖方前瞻、行业前瞻与高频跟踪（`web_search` / `web_fetch`）**：按“公司名（含常用中英文别名）”与“Ticker”分别检索主流卖方前瞻摘要、行业前瞻、公开电话会纪要及高频行业跟踪数据，优先回溯原始正文核实。<!-- /DALTON_CAP -->
+3. **卖方前瞻、行业前瞻与高频跟踪（`WebSearch` / `web_fetch`）**：按“公司名（含常用中英文别名）”与“Ticker”分别检索主流卖方前瞻摘要、行业前瞻、公开电话会纪要及高频行业跟踪数据，优先回溯原始正文核实。<!-- /DALTON_CAP -->
 
 ---
 
@@ -247,9 +247,9 @@ researchdata.finance(route="estimates", ticker="<TICKER>")
 - **FUNDA AI**：属于独立研究来源，观点署名 `FUNDA AI`，**不自动计为卖方一致预期、直接买方证言或公司一手披露**；若与其他卖方或独立研究引用同一份上游数据/研报，只算 **1 条来源链**。原邮件若仅含节选或通知，不得声称已读网页全文。<!-- /DALTON_CAP --><!-- DALTON_CAP:research_all -->
 - **跨库检索辅助**：`dalton_research_all.search(query=..., params={"sources": [...]})` 可用于补充交叉召回；**各已启用入口仍须分别检索并核对覆盖**。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->## 二、公开研究与一致预期检索入口
 
-1. **监管披露与公司 IR（`dalton_sec` / `web_search`）**：美股使用 `dalton_sec.list_filings` 与 `dalton_sec.get_company_facts` 读取上季财报与最新指引原文；港股与 A 股使用 `web_search` 查披露易（`site:hkexnews.hk`）、巨潮资讯及公司 IR 官网。
+1. **监管披露与公司 IR（`dalton_sec` / `WebSearch`）**：美股使用 `dalton_sec.list_filings` 与 `dalton_sec.get_company_facts` 读取上季财报与最新指引原文；港股与 A 股使用 `WebSearch` 查披露易（`site:hkexnews.hk`）、巨潮资讯及公司 IR 官网。
 2. **卖方一致预期与历史财报反应（`estimates`）**：使用公开行情与一致预期工具（如 `yf_fundamentals`、`get_earnings_history`）获取一致预期快照并落盘到 `data/consensus/`。
-3. **卖方前瞻、行业前瞻与高频跟踪（`web_search` / `web_fetch`）**：按“公司名（含常用中英文别名）”与“Ticker”分别检索主流卖方前瞻摘要、行业前瞻、公开电话会纪要及高频行业跟踪数据，优先回溯原始正文核实。<!-- /DALTON_CAP -->
+3. **卖方前瞻、行业前瞻与高频跟踪（`WebSearch` / `web_fetch`）**：按“公司名（含常用中英文别名）”与“Ticker”分别检索主流卖方前瞻摘要、行业前瞻、公开电话会纪要及高频行业跟踪数据，优先回溯原始正文核实。<!-- /DALTON_CAP -->
 
 ---
 

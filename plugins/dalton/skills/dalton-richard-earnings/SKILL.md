@@ -78,10 +78,10 @@ python3 .agents/skills/dalton-richard-earnings/scripts/richard_earnings.py \
 
 ## 4. 逐家核查
 
-对 `next` 指向的一家公司做检索。每家最多 2 次 `web_search`。`start_date` 是美东今天减 180 天，`end_date` 是美东今天。只传 `query`、`start_date`、`end_date`。一个 `query` 只写一家公司。
+对 `next` 指向的一家公司做检索。每家最多 2 次 `WebSearch`。`start_date` 是美东今天减 180 天，`end_date` 是美东今天。只传 `query`、`start_date`、`end_date`。一个 `query` 只写一家公司。
 
 ```python
-web_search(
+WebSearch(
     query="Affirm AFRM investor relations next earnings date",
     start_date="2026-05-18",
     end_date="2026-11-14",
@@ -97,7 +97,7 @@ web_search(
 - 本季业绩已经发布：`already_reported`。
 - 其余情况：`not_announced`。
 
-`web_search` 返回 `ok` 为 false、`error` 或权限拒绝时，`record` 的 `status` 写 `scan_failed`，失败原因写在 `notes`。`scan_failed` 与 `not_announced` 分开记。`summary` 的「仍待官宣」只数 `not_announced`，「扫描失败」另列公司。
+`WebSearch` 返回 `ok` 为 false、`error` 或权限拒绝时，`record` 的 `status` 写 `scan_failed`，失败原因写在 `notes`。`scan_failed` 与 `not_announced` 分开记。`summary` 的「仍待官宣」只数 `not_announced`，「扫描失败」另列公司。
 
 `earnings_date` 只记业绩发布日（earnings release date），不记电话会日期（earnings call date）。不早于美东今天。材料里没有日期时写 `null`，不补日期。
 
@@ -107,8 +107,8 @@ web_search(
 
 填写 `quarter_label` 时对照两处备注：`list` 返回的 `note`（财年结账月和披露频率），以及 `watchlist.json` 里该公司 `pending` 条目的 `note`（待查的下一期标签）。`Q` 是日历季度，`FQ` 是财季（Fiscal Quarter），`FY` 是财年（Fiscal Year）。港股的中期、全年业绩按公告原文写。
 
-<!-- DALTON_CAP:batch4_connectors -->官方文件核实不计入上面的 2 次 `web_search`。美股调用 `dalton_sec.list_filings(...)`，港股和 A 股调用 `dalton_cnhk.filings(...)`。只在 `dalton_cnhk` 的 `ticker` 参数里去掉 `.HK` / `.SH`：港股补足 5 位数字（`0700.HK` 传 `"00700"`），A 股写 6 位数字（`601100.SH` 传 `"601100"`）。`start` 用今天减 180 天，`end` 用今天。写入 `inbox/<ticker>.json` 和调用 `record` 时，`ticker` 用 `list` 名单里的原始代码，例如 `0700.HK`、`601100.SH`。
-<!-- DALTON_CAP_ELSE -->官方文件核实不计入上面的 2 次 `web_search`。美股调用 `finance(route="sec", ...)`，港股和 A 股调用 `finance(route="cn-hk", ...)`。只在 `cn-hk` 的 `ticker` 参数里去掉 `.HK` / `.SH`：港股补足 5 位数字（`0700.HK` 传 `"00700"`），A 股写 6 位数字（`601100.SH` 传 `"601100"`）。`start` 用今天减 180 天，`end` 用今天。写入 `inbox/<ticker>.json` 和调用 `record` 时，`ticker` 用 `list` 名单里的原始代码，例如 `0700.HK`、`601100.SH`。
+<!-- DALTON_CAP:batch4_connectors -->官方文件核实不计入上面的 2 次 `WebSearch`。美股调用 `dalton_sec.list_filings(...)`，港股和 A 股调用 `dalton_cnhk.filings(...)`。只在 `dalton_cnhk` 的 `ticker` 参数里去掉 `.HK` / `.SH`：港股补足 5 位数字（`0700.HK` 传 `"00700"`），A 股写 6 位数字（`601100.SH` 传 `"601100"`）。`start` 用今天减 180 天，`end` 用今天。写入 `inbox/<ticker>.json` 和调用 `record` 时，`ticker` 用 `list` 名单里的原始代码，例如 `0700.HK`、`601100.SH`。
+<!-- DALTON_CAP_ELSE -->官方文件核实不计入上面的 2 次 `WebSearch`。美股调用 `finance(route="sec", ...)`，港股和 A 股调用 `finance(route="cn-hk", ...)`。只在 `cn-hk` 的 `ticker` 参数里去掉 `.HK` / `.SH`：港股补足 5 位数字（`0700.HK` 传 `"00700"`），A 股写 6 位数字（`601100.SH` 传 `"601100"`）。`start` 用今天减 180 天，`end` 用今天。写入 `inbox/<ticker>.json` 和调用 `record` 时，`ticker` 用 `list` 名单里的原始代码，例如 `0700.HK`、`601100.SH`。
 <!-- /DALTON_CAP -->
 <!-- DALTON_CAP:batch4_connectors -->```python
 dalton_sec.list_filings(ticker="AFRM", forms="8-K")

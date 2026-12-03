@@ -113,7 +113,7 @@ python3 .agents/skills/dalton-bdc-analyst/scripts/enrich_company_db.py \
   --workspace-dir <workspace> --batch 20
 ```
 
-然后由分析师使用 `web_search(query="{COMPANY_NAME} company business industry")` 查询公司主营业务，将补全条目整理成 JSON（`{"COMPANY NAME": {"industry": "...", "sub_industry": "...", "description": "..."}}`），并通过 `enrich_company_db.py --apply`（内部调用带工作区越界检查与文件锁的 `save_db`）安全合并写回 `<workspace>/state/dalton-bdc-analyst/company_db.json`，**不要直接手写该 JSON 文件**，也不得修改技能目录：
+然后由分析师使用 `WebSearch(query="{COMPANY_NAME} company business industry")` 查询公司主营业务，将补全条目整理成 JSON（`{"COMPANY NAME": {"industry": "...", "sub_industry": "...", "description": "..."}}`），并通过 `enrich_company_db.py --apply`（内部调用带工作区越界检查与文件锁的 `save_db`）安全合并写回 `<workspace>/state/dalton-bdc-analyst/company_db.json`，**不要直接手写该 JSON 文件**，也不得修改技能目录：
 
 ```bash
 python3 .agents/skills/dalton-bdc-analyst/scripts/enrich_company_db.py \

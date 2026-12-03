@@ -176,14 +176,14 @@ dalton_sec.list_filings(ticker="{TICKER}", forms="20-F", limit=2)
 <!-- DALTON_CAP:batch4_connectors -->```python
 dalton_sec.list_eight_k_events(ticker="{TICKER}", limit=20)
 dalton_sec.list_filings(ticker="{TICKER}", forms="8-K", limit=20)
-web_search(query='"{COMPANY}" ("executive departure" OR "CFO change" OR "board change" OR "resigned")', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" ("executive departure" OR "CFO change" OR "board change" OR "resigned")', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```<!-- DALTON_CAP_ELSE --><!-- DALTON_CAP:researchdata_bridge -->```python
 researchdata.finance(route="sec", operation="eight-k", ticker="{TICKER}", limit=20)
 researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="8-K", limit=20)
-web_search(query='"{COMPANY}" ("executive departure" OR "CFO change" OR "board change" OR "resigned")', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" ("executive departure" OR "CFO change" OR "board change" OR "resigned")', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```<!-- DALTON_CAP_ELSE -->```python
 dalton_sec.list_filings(ticker="{TICKER}", forms="8-K", limit=20)
-web_search(query='"{COMPANY}" ("executive departure" OR "CFO change" OR "board change" OR "resigned")', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" ("executive departure" OR "CFO change" OR "board change" OR "resigned")', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```<!-- /DALTON_CAP --><!-- /DALTON_CAP -->
 
 ### 必查项目
@@ -204,58 +204,58 @@ dalton_community.employee(operation="blind", company="{COMPANY}", pages=2)
 dalton_community.employee(operation="summary", company="{COMPANY}", pages=40)
 # 仅在用户明确要求开启付费源时，才可加 allow_paid=True 调用 indeed / glassdoor
 # 公开补充：PayScale / Levels.fyi / WARN 裁员记录
-web_search(query='"{COMPANY}" (Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" (Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```
 - Blind 第 31 条起正文为锁死占位文本，**只采信评分与前 30 条**。<!-- DALTON_CAP_ELSE -->```python
 # 公开职场评价与裁员记录（Blind / Glassdoor / PayScale / Levels.fyi / WARN）
-web_search(query='"{COMPANY}" (Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" (Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE --><!-- DALTON_CAP:researchdata_bridge -->```python
 # 默认只调用免费源
 researchdata.community(route="employee", operation="blind", company="{COMPANY}", pages=2)
 researchdata.community(route="employee", operation="summary", company="{COMPANY}", pages=40)
 # 仅在用户明确要求开启付费源时，才可加 allow_paid=True 调用 indeed / glassdoor
 # 公开补充：PayScale / Levels.fyi / WARN 裁员记录
-web_search(query='"{COMPANY}" (Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" (Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```
 - Blind 第 31 条起正文为锁死占位文本，**只采信评分与前 30 条**。<!-- DALTON_CAP_ELSE -->```python
 # 公开职场评价与裁员记录（Blind / Glassdoor / PayScale / Levels.fyi / WARN）
-web_search(query='"{COMPANY}" (Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" (Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```<!-- /DALTON_CAP --><!-- /DALTON_CAP -->
 - 核查：综合评分与趋势、管理层/薪酬/工作量高频投诉词、裁员与冻结调薪记录。
 
 ### 2. 投资者社区与做空机构报告
 <!-- DALTON_CAP:batch4_connectors --><!-- DALTON_CAP:community_sources -->```python
 dalton_community.x_timeline(operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前 YYYY-MM-DD>", until="<今天 YYYY-MM-DD>", count=25)
-web_search(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 dalton_community.last30days(operation="search", query="{COMPANY} {TICKER}", days=30, quick=True)
-web_search(query='"{COMPANY}" ("short report" OR "short thesis") OR "${TICKER}" "short"', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" ("short report" OR "short thesis") OR "${TICKER}" "short"', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```
 - X 平台按原帖 status URL 去重并注明发帖日期。
 - `last30days` 仅用于近 30 天 StockTwits / HN / YouTube / 公开新闻情绪参考。<!-- DALTON_CAP_ELSE -->```python
 x_search(query='"{COMPANY}" (fraud OR short OR "red flag")', from_date="<两年前 YYYY-MM-DD>", to_date="<今天 YYYY-MM-DD>")
-web_search(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
-web_search(query='"{COMPANY}" ("short report" OR "short thesis") OR "${TICKER}" "short"', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" ("short report" OR "short thesis") OR "${TICKER}" "short"', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```
 - X 平台按原帖 status URL 去重并注明发帖日期。
-- 可辅以 `web_search` 检索近 30 天 StockTwits / HN / YouTube / 公开社区的情绪参考。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE --><!-- DALTON_CAP:researchdata_bridge -->```python
+- 可辅以 `WebSearch` 检索近 30 天 StockTwits / HN / YouTube / 公开社区的情绪参考。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE --><!-- DALTON_CAP:researchdata_bridge -->```python
 researchdata.community(route="x-timeline", operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前 YYYY-MM-DD>", until="<今天 YYYY-MM-DD>", count=25)
-web_search(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 researchdata.community(route="last30days", operation="search", query="{COMPANY} {TICKER}", days=30, quick=True)
-web_search(query='"{COMPANY}" ("short report" OR "short thesis") OR "${TICKER}" "short"', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" ("short report" OR "short thesis") OR "${TICKER}" "short"', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```
 - X 平台按原帖 status URL 去重并注明发帖日期。
 - `last30days` 仅用于近 30 天 StockTwits / HN / YouTube / 公开新闻情绪参考。<!-- DALTON_CAP_ELSE -->```python
 x_search(query='"{COMPANY}" (fraud OR short OR "red flag")', from_date="<两年前 YYYY-MM-DD>", to_date="<今天 YYYY-MM-DD>")
-web_search(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
-web_search(query='"{COMPANY}" ("short report" OR "short thesis") OR "${TICKER}" "short"', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" ("short report" OR "short thesis") OR "${TICKER}" "short"', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```
 - X 平台按原帖 status URL 去重并注明发帖日期。
-- 可辅以 `web_search` 检索近 30 天 StockTwits / HN / YouTube / 公开社区的情绪参考。<!-- /DALTON_CAP --><!-- /DALTON_CAP -->
+- 可辅以 `WebSearch` 检索近 30 天 StockTwits / HN / YouTube / 公开社区的情绪参考。<!-- /DALTON_CAP --><!-- /DALTON_CAP -->
 - **Reddit 当前无通路，报告正文与来源节必须写明「Reddit 未覆盖」**。
 
 ### 3. 负面新闻与监管/诉讼
 ```python
-web_search(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR lawsuit)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR lawsuit)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```
 - 遇到关键报道、做空报告或监管公告页面，调用 `WebFetch(url="<真实URL>", prompt="提取核心时间线、指控要点与公司回应")` 读取正文。
 
@@ -274,7 +274,7 @@ dalton_guidepoint.search_library(
 - 每条引用附 `source_attribution.markdown`，verbatim 原文引用不超过 20 词。
 - 初次无结果时放宽到行业/主要竞对查 1 次；仍无结果则如实写「Guidepoint 无覆盖」。<!-- DALTON_CAP_ELSE -->### 5. 产业链与一线从业者公开访谈
 ```python
-web_search(query='"{COMPANY}" (customer churn OR channel inventory OR former executive interview OR supply chain)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
+WebSearch(query='"{COMPANY}" (customer churn OR channel inventory OR former executive interview OR supply chain)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```
 - 重点关注：客户流失/砍单、渠道压货、前员工对管理层与财务文化的公开评价、竞对视角的份额变化。
 - 每条引用附具体来源 URL，原话直接引用不超过 3 句。

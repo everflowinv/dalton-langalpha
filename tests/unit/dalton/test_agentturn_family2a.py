@@ -278,7 +278,7 @@ def test_skill_text_locks_research_and_delivery() -> None:
     assert "`adjusted` 分别为 false 和 true" in weekly_text
     assert "0700.HK" in weekly_text
     assert "趋势影响周扫第 N 步失败" in weekly_text
-    web_blocks = [block for block in _python_blocks(weekly_text) if "web_search" in block]
+    web_blocks = [block for block in _python_blocks(weekly_text) if "WebSearch" in block]
     assert web_blocks
     assert "start_date=START_DATE" in web_blocks[0]
     assert "end_date=END_DATE" in web_blocks[0]
