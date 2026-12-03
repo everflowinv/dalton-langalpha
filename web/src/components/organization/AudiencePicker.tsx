@@ -11,17 +11,19 @@ import { useAccount } from '@/hooks/useAccount';
  * A rule against public links leaves the members choice open: it is the
  * organization sharing inside itself.
  */
-export function AudiencePicker({ value, publicAllowed, disabled, onChange }: {
+export function AudiencePicker({ value, publicAllowed, hideMembers = false, disabled, onChange }: {
   value: ShareAudience;
   /** False under a rule against public links: "Anyone" is shown, not chosen. */
   publicAllowed: boolean;
+  /** DALTON-HOOK(external-share-guard): hide organization option for external members (public-only). */
+  hideMembers?: boolean;
   disabled?: boolean;
   onChange: (audience: ShareAudience) => void;
 }) {
   const { t } = useTranslation();
   const { orgT } = useAccount();
   const name = useId();
-  const options: { audience: ShareAudience; label: string; Icon: typeof Globe; off: boolean }[] = [
+  const allOptions: { audience: ShareAudience; label: string; Icon: typeof Globe; off: boolean }[] = [
     { audience: 'public', label: t('organization.share.audienceAnyone'), Icon: Globe, off: !publicAllowed },
     {
       audience: 'organization',
@@ -30,6 +32,8 @@ export function AudiencePicker({ value, publicAllowed, disabled, onChange }: {
       off: false,
     },
   ];
+  // DALTON-HOOK(external-share-guard): external members see only the public audience option
+  const options = hideMembers ? allOptions.filter((opt) => opt.audience === 'public') : allOptions;
   return (
     <fieldset className="space-y-1.5" disabled={disabled}>
       <legend className="text-xs mb-1.5" style={{ color: 'var(--color-text-tertiary)' }}>

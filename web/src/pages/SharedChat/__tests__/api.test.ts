@@ -5,7 +5,12 @@ vi.mock('@/lib/authToken', () => ({ getAuthHeaders: vi.fn(async () => ({ Authori
 
 import {
   downloadSharedFile,
+  getSharedFiles, // DALTON-HOOK(external-share-guard)
   getSharedMetadata,
+  mintSharedServeGrant, // DALTON-HOOK(external-share-guard)
+  readSharedFile, // DALTON-HOOK(external-share-guard)
+  replaySharedThread, // DALTON-HOOK(external-share-guard)
+  resolveSharedFile, // DALTON-HOOK(external-share-guard)
   servedBytes,
   servedObjectUrl,
   servedReaders,
@@ -114,5 +119,60 @@ describe('getSharedMetadata', () => {
   it('a 404 carries its status on response.status, where the page reads it', async () => {
     fetchMock.mockResolvedValue({ ok: false, status: 404 });
     await expect(getSharedMetadata('nope')).rejects.toMatchObject({ response: { status: 404 } });
+  });
+});
+
+// DALTON-HOOK(external-share-guard): member-grant routes attach session Bearer auth while public tokens stay bearerless
+describe('organization member-grant routes carry session Bearer auth', () => {
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('attaches Authorization header on t1. replay and file calls, not on public tokens', async () => {
+    const grant = 't1.share1234567890.colleague.9999999999.sig';
+    const emptyBody = { getReader: () => ({ read: async () => ({ done: true, value: undefined }) }) };
+    fetchMock.mockResolvedValueOnce({ ok: true, body: emptyBody });
+    await replaySharedThread(grant);
+    expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toEqual({ Authorization: 'Bearer owner-jwt' });
+
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ path: '.', files: [], source: 'database' }) });
+    await getSharedFiles(grant);
+    expect((fetchMock.mock.calls[1][1] as RequestInit).headers).toEqual({ Authorization: 'Bearer owner-jwt' });
+
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'missing', matches: [] }) });
+    await resolveSharedFile(grant, ['a.md']);
+    expect((fetchMock.mock.calls[2][1] as RequestInit).headers).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer owner-jwt',
+    });
+
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ path: 'a.md', content: '', mime: 'text/plain', offset: 0, limit: 10, truncated: false }) });
+    await readSharedFile(grant, 'a.md');
+    expect((fetchMock.mock.calls[3][1] as RequestInit).headers).toEqual({ Authorization: 'Bearer owner-jwt' });
+
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ path: '.', files: [], source: 'database' }) });
+    await getSharedFiles('publictoken123');
+    expect((fetchMock.mock.calls[4][1] as RequestInit).headers).toBeUndefined();
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        grant: 'tf1.share1234567890.colleague.cTE.9999999999.sig',
+        prefix: '/api/v1/public/shared/tf1.share1234567890.colleague.cTE.9999999999.sig/files/serve/',
+        expires_in: 600,
+      }),
+    });
+    const minted = await mintSharedServeGrant(grant, 'results/q1/report.html');
+    expect(minted.expires_in).toBe(600);
+    expect(String(fetchMock.mock.calls[5][0])).toContain(`/api/v1/public/shared/${encodeURIComponent(grant)}/files/serve-grant`);
+    expect((fetchMock.mock.calls[5][1] as RequestInit).headers).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer owner-jwt',
+    });
   });
 });

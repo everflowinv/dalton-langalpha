@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import base64
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, create_autospec, patch  # DALTON-HOOK(external-share-guard)
 
 import pytest
 
@@ -49,7 +49,18 @@ def _no_vault_secrets():
     instead of silently serving unredacted bytes. These tests exercise the
     global-secret tier, so the vault tier answers empty; a test that wants its
     own vault set patches over this one."""
-    with patch(_SHARE_VAULT, AsyncMock(return_value={})):
+    # DALTON-HOOK(external-share-guard): upstream redaction tests use legacy audience-less
+    # fixtures; stub the two-tier audience gate so they continue testing redaction/serve behavior.
+    from src.server.app import share_access
+
+    with (
+        patch(_SHARE_VAULT, AsyncMock(return_value={})),
+        patch.object(
+            share_access,
+            "shared_thread_allows_files",
+            create_autospec(share_access.shared_thread_allows_files, return_value=True),
+        ),
+    ):
         yield
 
 

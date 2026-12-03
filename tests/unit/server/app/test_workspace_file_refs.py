@@ -482,7 +482,8 @@ async def test_a_shared_thread_resolves_against_the_listing_it_browses():
         patch(f"{SHARE}._visible_listing", new_callable=AsyncMock, return_value=(listing, "database")) as list_files,
     ):
         result = await resolve_shared_file("tok", _body("report.md", writes=["archive/report.md"]))
-    resolve.assert_awaited_once_with("tok", require_files=True)
+    # DALTON-HOOK(external-share-guard): resolve_shared_file forwards viewer_id and require_session=True
+    resolve.assert_awaited_once_with("tok", require_files=True, viewer_id=None, require_session=True)
     list_files.assert_awaited_once_with(resolve.return_value, "")
     assert result == {
         "status": "resolved", "path": "archive/report.md", "match": "recent_write",

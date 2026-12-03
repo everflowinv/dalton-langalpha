@@ -543,7 +543,7 @@ class TestImageCapturePrivateBucketContainment:
                 "workspace_id": "ws-1",
                 "user_id": "owner-1",
                 "is_shared": True,
-                "share_permissions": {"allow_files": True, "allow_download": True},
+                "share_permissions": {"audience": "organization", "allow_files": True, "allow_download": True},
             },
         )
         from src.server.database import conversation as conv_db
@@ -707,7 +707,7 @@ class TestImageCapturePrivateBucketContainment:
                 "workspace_id": "ws-2v",
                 "user_id": "owner-1",
                 "is_shared": True,
-                "share_permissions": {"allow_files": True, "allow_download": True},
+                "share_permissions": {"audience": "organization", "allow_files": True, "allow_download": True},
             },
         )
         with (
@@ -1005,7 +1005,7 @@ class TestMultimodalContextPrivateBucketContainment:
                 "workspace_id": "ws-42",
                 "user_id": "owner-1",
                 "is_shared": True,
-                "share_permissions": {"allow_files": True, "allow_download": True},
+                "share_permissions": {"audience": "organization", "allow_files": True, "allow_download": True},
             },
         )
         with (
@@ -1622,7 +1622,10 @@ class TestPublicShareStreamingRoute:
         assert filename in resp.headers.get("content-disposition", "")
         assert b"SUPER_SECRET_TOKEN_999" not in resp.content
         assert b"[REDACTED:API_SECRET]" in resp.content
-        mock_resolve.assert_awaited_once_with("tok-ok", require_download=True)
+        assert mock_resolve.await_count == 1
+        assert mock_resolve.await_args.args == ("tok-ok",)
+        assert mock_resolve.await_args.kwargs["require_download"] is True
+        assert mock_resolve.await_args.kwargs["require_session"] is True
         mock_shared_bytes.assert_not_awaited()
 
     def test_small_file_falls_through_to_upstream_shared_file_bytes(self) -> None:

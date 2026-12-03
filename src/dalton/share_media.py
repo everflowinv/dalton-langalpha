@@ -3468,17 +3468,24 @@ async def _resolve_borrowed_public_media_target(
     )
 
 
+from src.server.utils.api import Viewer as _PageViewer, get_viewer as _get_page_viewer
+
+
 @public_media_router.get("/shared/{share_token}/media/{media_ref}")
 async def serve_shared_thread_media(
     share_token: str,
     media_ref: str,
+    page_viewer: Any = Depends(_get_page_viewer),
 ) -> Response:
     """Serve controlled session media for an ``allow_files=True`` shared thread."""
     from src.dalton.share_redaction import resolve_effective_share_permissions
     from src.server.app.share_access import get_shared_thread
 
+    viewer_id = page_viewer.user_id if isinstance(page_viewer, _PageViewer) else None
     try:
-        thread = await get_shared_thread(share_token)
+        thread = await get_shared_thread(
+            share_token, viewer_id=viewer_id, require_session=True
+        )
     except HTTPException as exc:
         hdrs = dict(exc.headers or {})
         hdrs.setdefault("Cache-Control", "no-store")

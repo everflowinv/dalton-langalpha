@@ -57,7 +57,8 @@ def _thread_share():
     """The thread's row, kept across requests as the share route writes it."""
     row = {
         "is_shared": False, "share_token": None, "workspace_id": WS,
-        "share_permissions": {"allow_files": True, "root_path": "r"},
+        # DALTON-HOOK(external-share-guard): allow_files is valid only on organization-audience shares
+        "share_permissions": {"audience": "organization", "allow_files": True, "root_path": "r"},
     }
 
     async def update(thread_id, *, is_shared, share_permissions=None, shared_at=None):
@@ -102,7 +103,8 @@ async def test_a_thread_link_turned_on_and_off_is_recorded(insert, in_org):
     assert (on["action"], off["action"]) == ("sharing.thread_link_on", "sharing.thread_link_off")
     assert (on["resource_kind"], on["resource_id"]) == ("thread", THREAD)
     assert (on["thread_id"], on["workspace_id"]) == (THREAD, WS)
-    assert on["detail"] == {"allow_files": True}  # flags only, never the path
+    # DALTON-HOOK(external-share-guard): organization-audience thread_link_on detail includes audience
+    assert on["detail"] == {"allow_files": True, "audience": "organization"}  # flags only, never the path
 
 
 async def test_a_link_already_on_records_only_what_its_permissions_changed(insert, in_org):

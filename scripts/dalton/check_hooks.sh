@@ -237,9 +237,13 @@ ALLOWED_HOOKS=(
   # named PDF_RENDER_CONCURRENCY constant, a source-resolving helper in
   # tool_settings.py, and one lifespan line in setup.py. Log-only.
   "concurrency-startup-log"
-  # P2: external members cannot create or enable public share links or thread
-  # public sharing, while closing an existing share remains allowed
-  # (share_links.py, threads/sharing.py, frontend share controls).
+  # Two-tier sharing policy: internal/admin members may share threads with
+  # organization (referenced workspace files allowed, session-verified on every
+  # request with a file-serve-only grant for HTML preview) or public (text-only);
+  # external members may create public text-only thread shares, cannot choose
+  # organization or create public file share links, and may still stop existing
+  # shares (share_links.py, threads/sharing.py, share_access.py, share_files.py,
+  # public.py, share_audience.py, member_grants.py, frontend share controls).
   "external-share-guard"
   # P3: per-automation model selector in MoreOptions and explicit null clearing
   # on PATCH /api/v1/automations/{id}.

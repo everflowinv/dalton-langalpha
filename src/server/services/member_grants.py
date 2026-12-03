@@ -16,6 +16,8 @@ older grant.
 
 from __future__ import annotations
 
+import base64  # DALTON-HOOK(external-share-guard)
+import posixpath  # DALTON-HOOK(external-share-guard)
 import re
 from dataclasses import dataclass
 
@@ -24,6 +26,9 @@ from src.server.services.signed_grants import COUNT, GrantCodec
 #: An hour, renewed by the page before it runs out; a removed member's grant
 #: is refused at once anyway, since membership is read on every request.
 TTL_SECONDS = 3600
+# DALTON-HOOK(external-share-guard): HTML preview serve grant lasts 10 min; PDF loopback render grant is shorter
+SERVE_GRANT_TTL_SECONDS = 10 * 60
+PDF_SERVE_GRANT_TTL_SECONDS = 2 * 60
 
 
 class MemberGrantError(Exception):
@@ -45,6 +50,82 @@ _THREAD = GrantCodec(
     claim_patterns=(_THREAD_TOKEN, VIEWER),
     error=MemberGrantError,
     label="member thread grant",
+)
+# DALTON-HOOK(external-share-guard): file-serve-only member grant scoped to an HTML file's directory (rejected outside scope and on replay/non-serve routes)
+_SCOPE_DIR = re.compile(r"[0-9A-Za-z_-]{1,2048}")
+
+
+def scope_dir_for_file(file_path: str) -> str:
+    """Canonical workspace-relative directory containing ``file_path`` (``""`` for workspace root)."""
+    # DALTON-HOOK(external-share-guard): preserve whitespace in path segments so dirs differing only by spaces stay distinct
+    raw = (file_path or "").replace("\\", "/")
+    if not raw or "\x00" in raw:
+        raise MemberGrantError("invalid serve scope path")
+    stripped = raw.strip("/")
+    if not stripped or ".." in stripped.split("/"):
+        raise MemberGrantError("invalid serve scope path")
+    norm = posixpath.normpath(stripped)
+    if not norm or norm in (".", "..") or norm.startswith(("/", "../")):
+        raise MemberGrantError("invalid serve scope path")
+    parent = posixpath.dirname(norm)
+    return "" if parent in ("", ".") else parent
+
+
+def _normalize_scope_dir(scope_dir: str) -> str:
+    # DALTON-HOOK(external-share-guard): preserve whitespace in directory names (never strip()) so trailing/leading spaces do not widen scope
+    raw = (scope_dir or "").replace("\\", "/")
+    if not raw or raw == ".":
+        return ""
+    if "\x00" in raw or raw.startswith("/") or raw.endswith("/"):
+        raise MemberGrantError("invalid serve scope directory")
+    if ".." in raw.split("/"):
+        raise MemberGrantError("invalid serve scope directory")
+    norm = posixpath.normpath(raw)
+    if norm in ("", "."):
+        return ""
+    if norm == ".." or norm.startswith(("/", "../")):
+        raise MemberGrantError("invalid serve scope directory")
+    return norm
+
+
+def _encode_scope_dir(scope_dir: str) -> str:
+    normalized = _normalize_scope_dir(scope_dir)
+    payload = (normalized or ".").encode("utf-8")
+    encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    if not _SCOPE_DIR.fullmatch(encoded):
+        raise MemberGrantError("serve scope directory too long")
+    return encoded
+
+
+def _decode_scope_dir(encoded: str) -> str:
+    if not _SCOPE_DIR.fullmatch(encoded):
+        raise MemberGrantError("malformed member thread serve grant")
+    padded = encoded + ("=" * ((4 - len(encoded) % 4) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+    except Exception:
+        raise MemberGrantError("malformed member thread serve grant") from None
+    if raw == ".":
+        return ""
+    normalized = _normalize_scope_dir(raw)
+    if normalized != raw:
+        raise MemberGrantError("malformed member thread serve grant")
+    return normalized
+
+
+class _SharedKeyGrantCodec(GrantCodec):
+    async def _signing_key(self) -> bytes:
+        if self._key is not None:
+            return self._key
+        return await _THREAD._signing_key()
+
+
+_THREAD_SERVE = _SharedKeyGrantCodec(
+    key_name="member_share_grant",
+    version="tf1",
+    claim_patterns=(_THREAD_TOKEN, VIEWER, _SCOPE_DIR),
+    error=MemberGrantError,
+    label="member thread serve grant",
 )
 _FILE = GrantCodec(
     key_name="artifact_member_grant",
@@ -81,6 +162,55 @@ async def mint_thread_grant(share_token: str, viewer_id: str) -> ThreadGrant:
 async def verify_thread_grant(value: str) -> ThreadGrant:
     (share_token, viewer_id), expires_at = await _THREAD.verify(value)
     return ThreadGrant(value, share_token, viewer_id, expires_at)
+
+
+# DALTON-HOOK(external-share-guard): dedicated directory-scoped file-serve-only grant helpers for HTML iframe preview
+@dataclass(frozen=True)
+class ThreadServeGrant:
+    token: str
+    share_token: str
+    viewer_id: str
+    scope_dir: str
+    expires_at: int
+
+    def contains(self, relative_path: str) -> bool:
+        if not relative_path:
+            return False
+        if not self.scope_dir:
+            return True
+        return relative_path == self.scope_dir or relative_path.startswith(
+            f"{self.scope_dir}/"
+        )
+
+
+def is_thread_serve_grant(value: str) -> bool:
+    return _THREAD_SERVE.claims_token(value)
+
+
+async def mint_thread_serve_grant(
+    share_token: str,
+    viewer_id: str,
+    *,
+    scope_dir: str,
+    ttl: int = SERVE_GRANT_TTL_SECONDS,
+    now: int | None = None,
+) -> ThreadServeGrant:
+    normalized_scope = _normalize_scope_dir(scope_dir)
+    encoded_scope = _encode_scope_dir(normalized_scope)
+    token, expires_at = await _THREAD_SERVE.mint(
+        (share_token, viewer_id, encoded_scope), ttl=ttl, now=now
+    )
+    return ThreadServeGrant(token, share_token, viewer_id, normalized_scope, expires_at)
+
+
+async def verify_thread_serve_grant(
+    value: str, *, now: int | None = None
+) -> ThreadServeGrant:
+    (share_token, viewer_id, encoded_scope), expires_at = await _THREAD_SERVE.verify(
+        value, now=now
+    )
+    scope_dir = _decode_scope_dir(encoded_scope)
+    return ThreadServeGrant(value, share_token, viewer_id, scope_dir, expires_at)
 
 
 @dataclass(frozen=True)

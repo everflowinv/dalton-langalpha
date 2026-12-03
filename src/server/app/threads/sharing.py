@@ -37,6 +37,7 @@ from src.server.services import activity
 from src.server.services.activity import Action
 from src.server.services.share_audience import (
     ORGANIZATION,
+    PUBLIC,  # DALTON-HOOK(external-share-guard)
     offered,
     refuse_public_link_of,
     require_members_audience,
@@ -46,11 +47,15 @@ from src.server.services.shared_workspaces import access as shared_access
 from src.server.services.shared_workspaces.share_out import refuse_link_change
 from ._deps import router
 
-# DALTON-HOOK(external-share-guard): external members cannot enable public thread sharing
-EXTERNAL_SHARE_FORBIDDEN_DETAIL = "外部成员不能创建公开分享链接"
+# DALTON-HOOK(external-share-guard): two-tier thread sharing policy:
+# - internal/admin members may share with organization (files allowed) or public (text only);
+# - external members may only create public links (text only) and cannot choose organization.
+EXTERNAL_ORG_SHARE_FORBIDDEN_DETAIL = "外部成员仅支持创建公开分享链接"
+PUBLIC_THREAD_FILES_FORBIDDEN_DETAIL = "仅内部成员可在内部可见对话分享中开启工作区文件访问"
 get_user_tier = _default_get_user_tier
 is_dalton_supabase_auth_enabled = _default_is_dalton_supabase_auth_enabled
 is_dalton_multiuser_auth_enabled = _default_is_dalton_multiuser_auth_enabled
+_default_offered = offered
 
 
 def _resolve_tier_fn():
@@ -73,31 +78,50 @@ def _is_multiuser_auth_active() -> bool:
     return is_dalton_multiuser_auth_enabled()
 
 
-async def _require_non_external_for_share(user_id: str | None) -> None:
-    """Reject external members from enabling public thread sharing."""
+def _is_two_tier_policy_active() -> bool:
+    return _is_multiuser_auth_active() or _resolve_tier_fn() is not _default_get_user_tier
+
+
+async def _require_internal_for_org_share(user_id: str | None) -> None:
+    """Reject external members from choosing the organization audience."""
     tier_fn = _resolve_tier_fn()
     if not _is_multiuser_auth_active() and tier_fn is _default_get_user_tier:
         return
-    if await tier_fn(user_id) == "external":
+    if await tier_fn(user_id) not in ("admin", "internal"):
         from src.dalton.auth_guards import raise_external_member_forbidden
 
-        raise_external_member_forbidden(EXTERNAL_SHARE_FORBIDDEN_DETAIL)
+        raise_external_member_forbidden(EXTERNAL_ORG_SHARE_FORBIDDEN_DETAIL)
 
 
-# DALTON-HOOK(monitors): enabling public thread sharing with workspace files
-# exposes non-public monitor source files; require administrator privilege.
-PUBLIC_THREAD_FILES_FORBIDDEN_DETAIL = "仅管理员可开启附带工作区文件的公开对话分享"
-
-
-async def _require_admin_for_share_files(user_id: str | None) -> None:
-    """Reject non-admin users from enabling public thread sharing with workspace file access."""
+# DALTON-HOOK(external-share-guard): gate workspace file access and offered audiences by internal/external tier
+async def _require_internal_for_share_files(user_id: str | None) -> None:
+    """Reject non-internal callers from enabling workspace file access on shared threads."""
     tier_fn = _resolve_tier_fn()
     if not _is_multiuser_auth_active() and tier_fn is _default_get_user_tier:
         return
-    if await tier_fn(user_id) != "admin":
-        from src.dalton.auth_guards import raise_admin_required
+    if await tier_fn(user_id) not in ("admin", "internal"):
+        from src.dalton.auth_guards import raise_external_member_forbidden
 
-        raise_admin_required(PUBLIC_THREAD_FILES_FORBIDDEN_DETAIL)
+        raise_external_member_forbidden(PUBLIC_THREAD_FILES_FORBIDDEN_DETAIL)
+
+
+# DALTON-HOOK(external-share-guard): offer both audiences to internal/admin and public-only to external
+async def _offered_thread_audiences(owner_id: str, user_id: str | None, current: str):
+    if not _is_two_tier_policy_active():
+        return await offered(owner_id, current)
+    tier_fn = _resolve_tier_fn()
+    if await tier_fn(user_id) not in ("admin", "internal"):
+        return [PUBLIC]
+    if offered is not _default_offered:
+        return await offered(owner_id, current)
+    from src.server.database.shared_workspaces import is_holder
+    from src.server.services.membership import teams_door_open
+
+    if teams_door_open():
+        return await offered(owner_id, current)
+    if is_holder(owner_id):
+        return [ORGANIZATION]
+    return [PUBLIC, ORGANIZATION]
 
 
 # =============================================================================
@@ -197,19 +221,15 @@ async def update_thread_share(
         if ws_owner and str(ws_owner) != str(x_user_id):
             raise HTTPException(status_code=403, detail="Forbidden")
 
-    # DALTON-HOOK(external-share-guard): external members cannot enable public
-    # thread sharing regardless of requested audience; when stopping sharing
-    # (is_shared=False), ignore any accompanying permissions payload so legacy
-    # frontend requests can cleanly turn off sharing without hitting 403.
+    # DALTON-HOOK(external-share-guard): external members may create public links (no files)
+    # and cannot choose organization; when stopping sharing (is_shared=False), ignore any
+    # accompanying permissions payload for external callers so legacy requests turn off cleanly.
+    two_tier_active = _is_two_tier_policy_active()
     if request.is_shared:
-        await _require_non_external_for_share(x_user_id)
         effective_req_permissions = request.permissions
     else:
         tier_fn = _resolve_tier_fn()
-        if (
-            (_is_multiuser_auth_active() or tier_fn is not _default_get_user_tier)
-            and await tier_fn(x_user_id) == "external"
-        ):
+        if two_tier_active and await tier_fn(x_user_id) == "external":
             effective_req_permissions = None
         else:
             effective_req_permissions = request.permissions
@@ -221,7 +241,18 @@ async def update_thread_share(
         else thread_audience(_perms(thread.get("share_permissions")))
     )
     if chosen == ORGANIZATION:
-        if (
+        # DALTON-HOOK(external-share-guard): internal/admin members may select organization audience in Dalton multi-user mode; external members are rejected
+        if two_tier_active:
+            await _require_internal_for_org_share(x_user_id)
+            from src.server.services.membership import teams_door_open
+
+            if (
+                teams_door_open()
+                and effective_req_permissions is not None
+                and "audience" in effective_req_permissions.model_fields_set
+            ):
+                await require_members_audience(owner_id)
+        elif (
             effective_req_permissions is not None
             and "audience" in effective_req_permissions.model_fields_set
         ):
@@ -240,13 +271,14 @@ async def update_thread_share(
     if isinstance(existing_perms, str):
         existing_perms = json.loads(existing_perms)
 
-    # DALTON-HOOK(share-redaction): merge permissions, enforce admin gate, atomically update & warm/summarize
+    # DALTON-HOOK(share-redaction): merge permissions, enforce internal/public file rules, atomically update & warm/summarize
     from src.dalton.share_redaction import apply_share_update_request
 
     updated, perms, summary_dict = await apply_share_update_request(
         thread_id, existing_perms, effective_req_permissions,
         is_shared=request.is_shared, shared_at=kwargs.get("shared_at"),
-        x_user_id=x_user_id, require_admin_fn=_require_admin_for_share_files,
+        x_user_id=x_user_id, require_admin_fn=_require_internal_for_share_files,
+        enforce_public_no_files=True,
     )
     _record_share_change(x_user_id, thread_id, thread, updated)
     share_token = updated.get("share_token")
@@ -256,7 +288,8 @@ async def update_thread_share(
         share_token=share_token if updated["is_shared"] else None,
         share_url=f"/s/{share_token}" if updated["is_shared"] and share_token else None,
         permissions=SharePermissions(**(perms if isinstance(perms, dict) else {})),
-        audiences=await offered(owner_id, thread_audience(_perms(perms))),
+        # DALTON-HOOK(external-share-guard): expose organization + public to internal/admin and public-only to external
+        audiences=await _offered_thread_audiences(owner_id, x_user_id, thread_audience(_perms(perms))),
         redaction_summary=ShareRedactionSummary(**summary_dict) if summary_dict is not None else None,
     )
 
@@ -290,7 +323,9 @@ async def get_thread_share(
     # DALTON-HOOK(share-redaction): normalize stored permissions & load DB-only summary only when requested
     from src.dalton.share_redaction import maybe_summarize_thread_share_redaction, normalize_merged_share_permissions
 
-    perms = normalize_merged_share_permissions(perms, None)
+    perms = normalize_merged_share_permissions(
+        perms, None, enforce_public_no_files=True
+    )
     summary_dict = await maybe_summarize_thread_share_redaction(thread_id, include_summary)
     summary_obj = ShareRedactionSummary(**summary_dict) if summary_dict is not None else None
 
@@ -299,6 +334,7 @@ async def get_thread_share(
         share_token=share_token if is_shared else None,
         share_url=f"/s/{share_token}" if is_shared and share_token else None,
         permissions=SharePermissions(**(perms if isinstance(perms, dict) else {})),
-        audiences=await offered(owner_id, thread_audience(_perms(perms))),
+        # DALTON-HOOK(external-share-guard): expose organization + public to internal/admin and public-only to external
+        audiences=await _offered_thread_audiences(owner_id, x_user_id, thread_audience(_perms(perms))),
         redaction_summary=summary_obj,
     )
