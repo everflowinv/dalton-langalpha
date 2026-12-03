@@ -102,15 +102,9 @@ NO_USER_CREDENTIAL = {
     # Large workspace-file download: authenticated by a short-lived HMAC ticket
     # in its handler, which then calls ``admit_caller`` for the ticket's user.
     ("GET", "/api/v1/dalton/workspace-files/download"),
-    # Share links: the owner's public_links policy governs them.
-    ("GET", "/api/v1/public/shared/{share_token}/files"),
-    ("POST", "/api/v1/public/shared/{share_token}/files/resolve"),
-    ("GET", "/api/v1/public/shared/{share_token}/files/read"),
-    ("GET", "/api/v1/public/shared/{share_token}/files/download"),
-    ("GET", "/api/v1/public/shared/{share_token}/files/serve/{path:path}"),
-    ("GET", "/api/v1/public/shared/{share_token}/replay"),
-    # DALTON-HOOK(share-redaction): public shared media route is governed by share token & allow_files policy.
-    ("GET", "/api/v1/public/shared/{share_token}/media/{media_ref}"),
+    # DALTON-HOOK(external-share-guard): share replay, media and file routes now
+    # read the viewer's session (organization-tier shares check it on every
+    # request), so they pass the suspended-account gate instead of being listed here.
     # Share-preview OpenGraph fragment: reads no credential, answers brand-only on any failure.
     ("GET", "/api/v1/public/og-meta"),
     # Redirects an old preview URL to the page that resolves it for its owner.
