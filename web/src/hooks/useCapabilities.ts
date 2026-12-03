@@ -44,6 +44,8 @@ export const CAPABILITY_IDS = [
   'google_gmail',
   // DALTON-HOOK(standalone-core): gate upstream langalpha-research bundle & onboarding
   'upstream_research_skills',
+  // DALTON-HOOK(mcp-gateway): remote MCP gateway (OAuth 2.1 + /mcp, default off in both profiles)
+  'mcp_gateway',
 ] as const;
 
 export type CapabilityId = (typeof CAPABILITY_IDS)[number];
@@ -57,7 +59,7 @@ export const PERSONAL_INTEGRATION_CAPABILITIES: readonly CapabilityId[] = [
 
 /**
  * Everflow build default capability set (all optional capabilities except
- * opt-in `transcription`, `problem_reports`, and `upstream_research_skills`).
+ * opt-in `transcription`, `problem_reports`, `upstream_research_skills`, and `mcp_gateway`).
  * Used on first paint in Everflow builds so existing Everflow views render
  * immediately with zero flicker or extra wait.
  */

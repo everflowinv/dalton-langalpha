@@ -667,6 +667,12 @@ ALLOWED_HOOKS=(
   # (httpx.AsyncClient SSL/CA init in fmp_client.py, and Path.read_bytes in
   # assets.py, home_handback_transfer.py, transfer.py) via asyncio.to_thread.
   "event-loop-offload"
+  # Lane 187: remote MCP gateway (CapabilityId.MCP_GATEWAY, default off) —
+  # local PEM key warmup & sid grant liveness in oauth_resource.py, conditional
+  # OAuth 2.1 + /mcp mounting & lifespan in setup.py, capability mirror in
+  # useCapabilities.ts, /oauth/mcp/consent route in App.tsx, and grant management
+  # card in IntegrationsPanel.tsx.
+  "mcp-gateway"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

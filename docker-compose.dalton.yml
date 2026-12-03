@@ -55,6 +55,10 @@ services:
       # backend to turn it off.
       DALTON_COVERAGE_UNITS_ENABLED: "${DALTON_COVERAGE_UNITS_ENABLED:-1}"
       DALTON_HOST_VAR_DIR: "${DALTON_HOST_VAR_DIR:-${PWD}/var/dalton}"
+      # Trust reverse-proxy chain (Tailscale Funnel -> Caddy edge container -> backend)
+      # so per-IP rate limiting keys on real client IPs instead of the edge container IP.
+      DALTON_TRUSTED_PROXIES: "${DALTON_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}"
+      DALTON_TRUSTED_PROXY_HOPS: "${DALTON_TRUSTED_PROXY_HOPS:-2}"
     volumes:
       - ./agent_config.dalton.yaml:/app/agent_config.dalton.yaml:ro
       - ./config.dalton.yaml:/app/config.dalton.yaml:ro

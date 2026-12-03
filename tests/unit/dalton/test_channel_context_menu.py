@@ -611,7 +611,8 @@ def test_d069_migration_single_head_no_business_imports_and_offline_sql() -> Non
     alembic_cfg = Config(str(REPO_ROOT / "src" / "dalton" / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(REPO_ROOT / "src" / "dalton" / "migrations"))
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["d069"]
+    heads = script.get_heads()
+    assert len(heads) == 1, f"Expected single Dalton migration head, got {heads}"
     rev = script.get_revision("d069")
     assert rev is not None and rev.down_revision == "d068"
 

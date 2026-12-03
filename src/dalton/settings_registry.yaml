@@ -2039,3 +2039,37 @@ settings:
       - tracker_calendar_id
       - allow_create_draft
       - allow_send_mail
+
+  - key: deployment_env.DALTON_CAP_MCP_GATEWAY
+    stored_in: 环境变量 DALTON_CAP_MCP_GATEWAY（默认 false；修改 .env 后重启 backend 生效）
+    web_entry: 仅部署环境变量维护（不在网页端修改）
+    cos: excluded:部署级远程 MCP 网关能力总开关，由运维在部署环境 .env 维护
+    profiles: [everflow, core]
+
+  - key: deployment_env.DALTON_PUBLIC_URL
+    stored_in: 环境变量 DALTON_PUBLIC_URL（MCP 网关公网根地址，用于推导 OAuth iss 与 /mcp aud）
+    web_entry: 仅部署环境变量维护（不在网页端修改）
+    cos: excluded:部署级公网访问根地址，由运维在部署环境 .env 维护
+    profiles: [everflow, core]
+    capability: mcp_gateway
+
+  - key: deployment_env.DALTON_MCP_OAUTH_PRIVATE_KEY_PEM
+    stored_in: 环境变量 DALTON_MCP_OAUTH_PRIVATE_KEY_PEM（RS256 PEM 私钥，严禁入仓或入库）
+    web_entry: 仅部署环境变量维护（不在网页端修改）
+    cos: excluded:OAuth 2.1 RS256 签名私钥，由运维在部署环境 .env 保密维护
+    profiles: [everflow, core]
+    capability: mcp_gateway
+
+  - key: deployment_env.DALTON_MCP_OAUTH_PREV_PUBLIC_KEY_PEM
+    stored_in: 环境变量 DALTON_MCP_OAUTH_PREV_PUBLIC_KEY_PEM（可选，密钥轮换过渡期上一把公钥 PEM）
+    web_entry: 仅部署环境变量维护（不在网页端修改）
+    cos: excluded:OAuth 2.1 密钥轮换过渡期公钥，由运维在部署环境 .env 维护
+    profiles: [everflow, core]
+    capability: mcp_gateway
+
+  - key: deployment_env.DALTON_MCP_ALLOWED_REDIRECT_URIS
+    stored_in: 环境变量 DALTON_MCP_ALLOWED_REDIRECT_URIS（可选，逗号分隔的额外 OAuth 回调白名单）
+    web_entry: 仅部署环境变量维护（不在网页端修改）
+    cos: excluded:OAuth 2.1 回调 URI 白名单扩展，由运维在部署环境 .env 维护
+    profiles: [everflow, core]
+    capability: mcp_gateway

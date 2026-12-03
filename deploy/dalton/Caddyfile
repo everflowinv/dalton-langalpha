@@ -3,6 +3,9 @@
 {
 	auto_https off
 	admin off
+	servers {
+		trusted_proxies static private_ranges
+	}
 }
 
 :8088 {
@@ -22,8 +25,10 @@
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp `(^/+api/v1/public/shared/+|^/+(?:s|a)/+|[?&]path=(?:/+|%2[fF])(?:s|a)(?:/+|%2[fF]))[^/?&#]+|([?&](?:token|dl_token|ticket|code|state)=)[^&#]+` `${1}${2}REDACTED`
-				request>headers>Referer regexp `(https?://[^/?#]+(?:/+api/v1/public/shared/+|/+(?:s|a)/+)|[?&]path=(?:/+|%2[fF])(?:s|a)(?:/+|%2[fF]))[^/?&#]+|([?&](?:token|dl_token|ticket|code|state)=)[^&#]+` `${1}${2}REDACTED`
+				request>uri regexp `(^/+api/v1/public/shared/+|^/+(?:s|a)/+|[?&]path=(?:/+|%2[fF])(?:s|a)(?:/+|%2[fF]))[^/?&#]+|([?&](?:token|dl_token|ticket|code|state|req_id)=)[^&#]+|^/+(?i:oauth/mcp/consent|api/v1/oauth/mcp/consent|api/v1/oauth/mcp/authorize)(?:/+[^#]*|\?[^#]*)` `${1}${2}REDACTED`
+				request>headers>Referer regexp `(https?://[^/?#]+(?:/+api/v1/public/shared/+|/+(?:s|a)/+)|[?&]path=(?:/+|%2[fF])(?:s|a)(?:/+|%2[fF]))[^/?&#]+|([?&](?:token|dl_token|ticket|code|state|req_id)=)[^&#]+|https?://[^/?#]+/+(?i:oauth/mcp/consent|api/v1/oauth/mcp/consent|api/v1/oauth/mcp/authorize)(?:/+[^#]*|\?[^#]*)` `${1}${2}REDACTED`
+				request>headers>Authorization delete
+				request>headers>Cookie delete
 				resp_headers>Location delete
 			}
 		}
@@ -37,6 +42,13 @@
 		Referrer-Policy "strict-origin-when-cross-origin"
 		X-Frame-Options "SAMEORIGIN"
 		-Server
+	}
+
+	# Anti-clickjacking headers on OAuth 2.1 MCP consent page (all path variants, incl. trailing slash).
+	@mcp_consent_page path_regexp mcp_consent_page (?i)^/+oauth/mcp/consent(?:/.*)?$
+	header @mcp_consent_page {
+		Content-Security-Policy "frame-ancestors 'none'"
+		X-Frame-Options "DENY"
 	}
 
 	# 0a. Edge readiness probe (independent of frontend static files so deploy_main.sh
@@ -104,11 +116,13 @@
 		}
 	}
 
-	# 1. Reverse proxy only /api/* and /ws/* to backend:8000.
+	# 1. Reverse proxy /api/*, /ws/*, /mcp, and /.well-known/oauth-* to backend:8000.
 	# Strip external X-Service-Token and X-User-Id headers so the internal service-token
 	# channel cannot be invoked from the public edge.
+	# Whether /mcp and /.well-known/oauth-* are active is decided by the backend capability
+	# switch (returns 404 when CapabilityId.MCP_GATEWAY is off).
 	# flush_interval -1 disables response buffering for SSE streams; WebSocket upgrades are native.
-	@backend_routes path /api/* /ws/*
+	@backend_routes path /api/* /ws/* /mcp /mcp/ /.well-known/oauth-*
 	handle @backend_routes {
 		request_header -X-Service-Token
 		request_header -X-User-Id
