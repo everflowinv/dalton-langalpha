@@ -12,7 +12,7 @@ import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from mcp.server.mcpserver import MCPServer
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -35,6 +35,7 @@ from src.dalton.mcp_gateway.oauth import (
 )
 from src.server.database.shared_workspaces import is_holder
 from src.server.dependencies.principal import Principal
+from src.server.utils.api import admit_caller
 
 logger = logging.getLogger(__name__)
 
@@ -336,6 +337,32 @@ class McpGatewayASGIApp:
                 status_code=403,
                 content={"error": "access_denied", "error_description": "Caller identity is not permitted"},
                 headers={"Cache-Control": "no-store"},
+            )
+            await resp(scope, receive, send)
+            return
+
+        try:
+            await admit_caller(Request(scope), oauth_principal.user_id)
+        except HTTPException as exc:
+            headers = dict(exc.headers or {})
+            headers.setdefault("Cache-Control", "no-store")
+            if isinstance(exc.detail, dict):
+                error_code = str(exc.detail.get("type") or "access_denied")
+                error_desc = str(exc.detail.get("message") or "Account access denied")
+                content: dict[str, Any] = {
+                    "error": error_code,
+                    "error_description": error_desc,
+                    "detail": exc.detail,
+                }
+            else:
+                content = {
+                    "error": "access_denied",
+                    "error_description": str(exc.detail or "Account access denied"),
+                }
+            resp = JSONResponse(
+                status_code=exc.status_code,
+                content=content,
+                headers=headers,
             )
             await resp(scope, receive, send)
             return

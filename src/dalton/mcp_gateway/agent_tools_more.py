@@ -31,6 +31,7 @@ from urllib.parse import quote
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
+from fastapi import HTTPException
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from ptc_agent.core.paths import AGENT_SYSTEM_DIRS, HIDDEN_DIR_NAMES
@@ -46,10 +47,10 @@ from src.dalton.sharing import require_workspace_access
 from src.server.app import calendar as calendar_app
 from src.server.app.workspace_files import crud as workspace_files_crud
 from src.server.database import conversation as conv_db
+from src.server.database.conversation import threads_read as threads_read_db
 from src.server.database import portfolio as portfolio_db
 from src.server.database import watchlist as watchlist_db
 from src.server.database import workspace as ws_db
-from src.server.database import workspace_file as ws_file_db
 from src.server.database.computer import get_primary_computer
 from src.server.database.home_workspace import (
     is_home_id,
@@ -90,6 +91,8 @@ RECENT_EMPTY_WORKSPACE_HOURS: int = 24
 _IDEM_TTL_SECONDS: int = 600
 _IDEM_WAIT_SECONDS: float = 2.0
 _IDEM_POLL_INTERVAL_SECONDS: float = 0.1
+_IDEM_BINDING_KEY: str = "_idem_binding"
+_THREAD_IDEM_BINDING_META_KEY: str = "idempotency_binding"
 _MAX_CALENDAR_DAYS_AHEAD: int = 180
 _MAX_CALENDAR_TICKERS: int = 50
 _MAX_CALENDAR_EVENTS: int = 200
@@ -265,18 +268,105 @@ async def _idem_acquire(request_key: str) -> tuple[str, dict[str, Any] | None, s
         return "unavailable", None, None
 
 
-async def _idem_complete(request_key: str, payload: dict[str, Any]) -> None:
+async def _idem_complete(
+    request_key: str,
+    payload: dict[str, Any],
+    *,
+    binding: dict[str, str] | None = None,
+) -> None:
     redis_client = _get_idem_redis()
     if redis_client is None:
         return
+    stored = dict(payload)
+    if binding is not None:
+        stored[_IDEM_BINDING_KEY] = binding
     try:
         await redis_client.setex(
             f"dalton:mcp:idem:{request_key}",
             _IDEM_TTL_SECONDS,
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(stored, ensure_ascii=False, separators=(",", ":")),
         )
     except Exception as exc:
         logger.debug("MCP idempotency Redis write failed for key=%s: %s", request_key, exc)
+
+
+def _extract_public_idem_payload(cached: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in cached.items() if k != _IDEM_BINDING_KEY}
+
+
+def _build_model_idem_binding(
+    *,
+    workspace_id: str,
+    ticker: str,
+    mode: str,
+    thesis_notes: str,
+) -> dict[str, str]:
+    """Build the canonical parameter binding for an explicit ``run_company_model`` idempotency key."""
+    norm_notes = _normalize_text(thesis_notes)
+    return {
+        "workspace_id": workspace_id,
+        "ticker": ticker,
+        "mode": mode,
+        "thesis_notes_sha256": hashlib.sha256(norm_notes.encode("utf-8")).hexdigest(),
+    }
+
+
+def _assert_idem_binding_matches(
+    stored_binding: Any,
+    expected_binding: dict[str, str],
+) -> None:
+    """Validate that a cached or DB-persisted explicit idempotency binding matches current args."""
+    if not isinstance(stored_binding, dict):
+        raise McpToolError(
+            "conflict",
+            "该 idempotency_key 已绑定其他建模请求，请更换新的 idempotency_key。",
+            retryable=False,
+        )
+    for field, expected_val in expected_binding.items():
+        if stored_binding.get(field) != expected_val:
+            raise McpToolError(
+                "conflict",
+                "该 idempotency_key 已绑定不同的工作区、标的、模式或备注，请更换新的 idempotency_key。",
+                retryable=False,
+            )
+
+
+async def _resolve_existing_run_hit(
+    *,
+    existing_run: dict[str, Any],
+    request_key: str,
+    target_ws_id: str,
+    ticker_arg: str,
+    mode_arg: str,
+    expected_artifacts: list[str],
+    expected_binding: dict[str, str] | None,
+) -> dict[str, Any]:
+    """Validate parameter binding on a DB idempotency hit and warm Redis."""
+    existing_tid = str(existing_run["conversation_thread_id"])
+    existing_rid = str(existing_run["conversation_response_id"])
+    if expected_binding is not None:
+        thread_meta = await threads_read_db.get_thread_metadata(existing_tid)
+        stored_binding = (
+            thread_meta.get(_THREAD_IDEM_BINDING_META_KEY)
+            if isinstance(thread_meta, dict)
+            else None
+        )
+        _assert_idem_binding_matches(stored_binding, expected_binding)
+    payload = {
+        "task_id": existing_tid,
+        "run_id": existing_rid,
+        "workspace_id": target_ws_id,
+        "role": "analyst",
+        "ticker": ticker_arg,
+        "mode": mode_arg,
+        "status": "running",
+        "deduplicated": True,
+        "poll_after_s": 30,
+        "expected_artifacts": expected_artifacts,
+        "dalton_url": _thread_url(existing_tid),
+    }
+    await _idem_complete(request_key, payload, binding=expected_binding)
+    return payload
 
 
 async def _idem_release(request_key: str, lock_token: str | None) -> None:
@@ -384,9 +474,31 @@ async def _is_empty_workspace(workspace_id: str, user_id: str) -> bool:
     )
     if int(total_threads or 0) > 0:
         return False
-    files = await ws_file_db.get_files_for_workspace(workspace_id, include_content=False)
-    for row in files or []:
-        if isinstance(row, dict) and not _is_system_file_path(str(row.get("file_path") or "")):
+    try:
+        listing = await workspace_files_crud.list_workspace_files(
+            workspace_id=workspace_id,
+            x_user_id=user_id,
+            path=".",
+            include_system=False,
+            pattern="**/*",
+            wait_for_sandbox=False,
+            auto_start=False,
+            backup_ok=False,
+        )
+    except Exception:
+        return False
+    if not isinstance(listing, dict) or listing.get("sandbox_ready") is not True:
+        return False
+    raw_files = listing.get("files")
+    if not isinstance(raw_files, list):
+        return False
+    for item in raw_files:
+        file_path = (
+            str(item.get("path") or item.get("file_path") or "")
+            if isinstance(item, dict)
+            else str(item or "")
+        )
+        if not _is_system_file_path(file_path):
             return False
     return True
 
@@ -451,6 +563,43 @@ def validate_relative_write_path(raw_path: str) -> str:
         )
 
     return "/".join(parts)
+
+
+async def _resolve_canonical_write_path(
+    *,
+    workspace_id: str,
+    user_id: str,
+    workspace: dict[str, Any],
+    rel_path: str,
+) -> str:
+    """Resolve symlinks inside the workspace sandbox and re-check system dirs for all callers."""
+    if workspace_files_crud.is_unbound(workspace):
+        raise HTTPException(status_code=400, detail="Home is not on a computer yet")
+    if workspace_files_crud.served_from_mirror(workspace.get("status")):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot write files — workspace is {workspace.get('status')}. "
+                "Wait for it to be running."
+            ),
+        )
+
+    is_shared_ws = workspace_files_crud.is_holder(workspace.get("user_id"))
+    sandbox_owner_id = (
+        user_id if is_shared_ws else str(workspace.get("user_id") or user_id)
+    )
+    paths = workspace_files_crud.RoutePaths.of(workspace, user_id)
+    async with workspace_files_crud.acquire_sandbox_to_change(
+        workspace_id, sandbox_owner_id
+    ) as (sandbox, held_ws):
+        paths = paths.at(held_ws)
+        normalized = await workspace_files_crud.contained_target(
+            sandbox, rel_path, paths.work_dir, paths.previous_dirs
+        )
+        if normalized.rstrip("/") == paths.work_dir.rstrip("/"):
+            raise McpToolError("invalid_argument", "path 必须指向工作区内的有效文件。")
+        client_path = await paths.resolved(sandbox, normalized)
+    return validate_relative_write_path(client_path)
 
 
 def build_company_model_prompt(
@@ -704,14 +853,20 @@ def register_more_agent_tools(server: MCPServer) -> None:
                     retryable=False,
                 )
 
-            await require_workspace_access(
+            ws = await require_workspace_access(
                 ws_id, principal.user_id, channel="web", need="write"
+            )
+            canonical_rel_path = await _resolve_canonical_write_path(
+                workspace_id=ws_id,
+                user_id=principal.user_id,
+                workspace=ws,
+                rel_path=clean_rel_path,
             )
 
             res = await workspace_files_crud.write_workspace_file(
                 workspace_id=ws_id,
                 x_user_id=principal.user_id,
-                path=clean_rel_path,
+                path=canonical_rel_path,
                 body=workspace_files_crud.WriteFileRequest(content=content_str),
             )
             resolved_path = str((res or {}).get("path") or clean_rel_path)
@@ -816,11 +971,25 @@ def register_more_agent_tools(server: MCPServer) -> None:
                     _normalize_text(notes_arg),
                 ),
             )
+            expected_binding = (
+                _build_model_idem_binding(
+                    workspace_id=target_ws_id,
+                    ticker=ticker_arg,
+                    mode=mode_arg,
+                    thesis_notes=notes_arg,
+                )
+                if idem_arg
+                else None
+            )
 
             # Layer 1: Redis 10-minute idempotency window + in-flight dedup lock.
             idem_state, cached, lock_token = await _idem_acquire(request_key)
             if idem_state == "hit" and cached is not None:
-                return {**cached, "deduplicated": True}
+                if expected_binding is not None:
+                    _assert_idem_binding_matches(
+                        cached.get(_IDEM_BINDING_KEY), expected_binding
+                    )
+                return {**_extract_public_idem_payload(cached), "deduplicated": True}
 
             try:
                 # Layer 2: Database-level dedup via conversation_responses.request_key.
@@ -829,23 +998,15 @@ def register_more_agent_tools(server: MCPServer) -> None:
                     existing_run is not None
                     and str(existing_run.get("user_id") or "") == uid
                 ):
-                    existing_tid = str(existing_run["conversation_thread_id"])
-                    existing_rid = str(existing_run["conversation_response_id"])
-                    payload = {
-                        "task_id": existing_tid,
-                        "run_id": existing_rid,
-                        "workspace_id": target_ws_id,
-                        "role": "analyst",
-                        "ticker": ticker_arg,
-                        "mode": mode_arg,
-                        "status": "running",
-                        "deduplicated": True,
-                        "poll_after_s": 30,
-                        "expected_artifacts": expected_artifacts,
-                        "dalton_url": _thread_url(existing_tid),
-                    }
-                    await _idem_complete(request_key, payload)
-                    return payload
+                    return await _resolve_existing_run_hit(
+                        existing_run=existing_run,
+                        request_key=request_key,
+                        target_ws_id=target_ws_id,
+                        ticker_arg=ticker_arg,
+                        mode_arg=mode_arg,
+                        expected_artifacts=expected_artifacts,
+                        expected_binding=expected_binding,
+                    )
 
                 grant_id = current_mcp_grant_id()
                 client_prefix = await _resolve_client_prefix(grant_id)
@@ -854,6 +1015,8 @@ def register_more_agent_tools(server: MCPServer) -> None:
                 origin_meta = _stamp_origin(
                     principal, grant_id=grant_id, client_name=client_prefix
                 )
+                if expected_binding is not None:
+                    origin_meta[_THREAD_IDEM_BINDING_META_KEY] = expected_binding
 
                 thread_id = str(uuid4())
                 await conv_db.create_thread(
@@ -886,23 +1049,15 @@ def register_more_agent_tools(server: MCPServer) -> None:
                         dup_run is not None
                         and str(dup_run.get("user_id") or "") == uid
                     ):
-                        dup_tid = str(dup_run["conversation_thread_id"])
-                        dup_rid = str(dup_run["conversation_response_id"])
-                        payload = {
-                            "task_id": dup_tid,
-                            "run_id": dup_rid,
-                            "workspace_id": target_ws_id,
-                            "role": "analyst",
-                            "ticker": ticker_arg,
-                            "mode": mode_arg,
-                            "status": "running",
-                            "deduplicated": True,
-                            "poll_after_s": 30,
-                            "expected_artifacts": expected_artifacts,
-                            "dalton_url": _thread_url(dup_tid),
-                        }
-                        await _idem_complete(request_key, payload)
-                        return payload
+                        return await _resolve_existing_run_hit(
+                            existing_run=dup_run,
+                            request_key=request_key,
+                            target_ws_id=target_ws_id,
+                            ticker_arg=ticker_arg,
+                            mode_arg=mode_arg,
+                            expected_artifacts=expected_artifacts,
+                            expected_binding=expected_binding,
+                        )
                     raise McpToolError(
                         "conflict",
                         "目标工作区或线程当前繁忙，请稍后重试。",
@@ -937,7 +1092,9 @@ def register_more_agent_tools(server: MCPServer) -> None:
                     "expected_artifacts": expected_artifacts,
                     "dalton_url": _thread_url(resolved_tid),
                 }
-                await _idem_complete(request_key, result_payload)
+                await _idem_complete(
+                    request_key, result_payload, binding=expected_binding
+                )
                 return result_payload
             except BaseException:
                 await _idem_release(request_key, lock_token)

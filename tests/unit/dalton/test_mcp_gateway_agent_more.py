@@ -4,6 +4,7 @@ create_workspace, write_workspace_file, run_company_model, get_earnings_calendar
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 from datetime import date, datetime, timedelta, timezone
@@ -12,15 +13,21 @@ from typing import Any
 from unittest.mock import create_autospec
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from mcp.types import CallToolResult
+from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
 
 from src.dalton.mcp_gateway import agent_tools_more, guards, server as mcp_server_mod
+from src.server.auth.oauth_resource import OAuthPrincipal
 from src.server.database.workspace_names import WorkspaceNameTaken
 from src.server.dependencies.principal import Principal
 from src.server.models.calendar import EarningsCalendarResponse, EarningsEvent
 from src.server.models.chat import ChatRequest
+from src.server.services import account as account_service
+from src.server.services import membership as membership_service
+from src.server.services import workspace_files as workspace_files_service
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -329,7 +336,7 @@ class TestCreateWorkspace:
                 "workspace_id": existing_ws_id,
                 "user_id": "ext-user-1",
                 "name": "AAPL",
-                "status": "stopped",
+                "status": "running",
                 "created_at": now - timedelta(minutes=15),
             },
         )
@@ -344,9 +351,14 @@ class TestCreateWorkspace:
             return_value=([], 0),
         )
         files_mock = create_autospec(
-            agent_tools_more.ws_file_db.get_files_for_workspace,
+            agent_tools_more.workspace_files_crud.list_workspace_files,
             spec_set=True,
-            return_value=[{"file_path": ".agents/skills/readme.md"}],
+            return_value={
+                "workspace_id": existing_ws_id,
+                "path": ".",
+                "files": [".agents/skills/readme.md"],
+                "sandbox_ready": True,
+            },
         )
         create_web_mock = create_autospec(
             agent_tools_more.create_workspace_for_web, spec_set=True
@@ -360,7 +372,7 @@ class TestCreateWorkspace:
             agent_tools_more.conv_db, "get_workspace_threads", ws_threads_mock
         )
         monkeypatch.setattr(
-            agent_tools_more.ws_file_db, "get_files_for_workspace", files_mock
+            agent_tools_more.workspace_files_crud, "list_workspace_files", files_mock
         )
         monkeypatch.setattr(agent_tools_more, "create_workspace_for_web", create_web_mock)
 
@@ -375,6 +387,9 @@ class TestCreateWorkspace:
         assert body["workspace_id"] == existing_ws_id
         assert body["name"] == "AAPL"
         assert body["created"] is False
+        files_mock.assert_awaited_once()
+        assert files_mock.await_args.kwargs["backup_ok"] is False
+        assert files_mock.await_args.kwargs["auto_start"] is False
         create_web_mock.assert_not_called()
 
     @pytest.mark.asyncio
@@ -489,7 +504,7 @@ class TestCreateWorkspace:
                 "workspace_id": raced_ws_id,
                 "user_id": "ext-user-1",
                 "name": "GOOG",
-                "status": "stopped",
+                "status": "running",
                 "created_at": now,
             },
         )
@@ -504,9 +519,14 @@ class TestCreateWorkspace:
             return_value=([], 0),
         )
         files_mock = create_autospec(
-            agent_tools_more.ws_file_db.get_files_for_workspace,
+            agent_tools_more.workspace_files_crud.list_workspace_files,
             spec_set=True,
-            return_value=[],
+            return_value={
+                "workspace_id": raced_ws_id,
+                "path": ".",
+                "files": [],
+                "sandbox_ready": True,
+            },
         )
         gating_mock = create_autospec(
             agent_tools_more.platform_client.platform_gating_active,
@@ -527,7 +547,7 @@ class TestCreateWorkspace:
             agent_tools_more.conv_db, "get_workspace_threads", ws_threads_mock
         )
         monkeypatch.setattr(
-            agent_tools_more.ws_file_db, "get_files_for_workspace", files_mock
+            agent_tools_more.workspace_files_crud, "list_workspace_files", files_mock
         )
         monkeypatch.setattr(
             agent_tools_more.platform_client, "platform_gating_active", gating_mock
@@ -544,6 +564,157 @@ class TestCreateWorkspace:
         body = _decode_result(res)
         assert body["workspace_id"] == raced_ws_id
         assert body["created"] is False
+
+    @pytest.mark.asyncio
+    async def test_create_workspace_rejects_same_name_when_live_workspace_has_real_files(
+        self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        existing_ws_id = str(uuid4())
+        now = datetime.now(timezone.utc)
+        find_mock = create_autospec(
+            agent_tools_more.ws_db.find_workspace_by_name_key,
+            spec_set=True,
+            return_value={"workspace_id": existing_ws_id, "name": "AMZN"},
+        )
+        get_ws_mock = create_autospec(
+            agent_tools_more.ws_db.get_workspace,
+            spec_set=True,
+            return_value={
+                "workspace_id": existing_ws_id,
+                "user_id": "ext-user-1",
+                "name": "AMZN",
+                "status": "running",
+                "created_at": now - timedelta(minutes=5),
+            },
+        )
+        has_threads_mock = create_autospec(
+            agent_tools_more.conv_db.user_has_threads_in_workspace,
+            spec_set=True,
+            return_value=False,
+        )
+        ws_threads_mock = create_autospec(
+            agent_tools_more.conv_db.get_workspace_threads,
+            spec_set=True,
+            return_value=([], 0),
+        )
+        files_mock = create_autospec(
+            agent_tools_more.workspace_files_crud.list_workspace_files,
+            spec_set=True,
+            return_value={
+                "workspace_id": existing_ws_id,
+                "path": ".",
+                "files": ["notes/draft.md"],
+                "sandbox_ready": True,
+            },
+        )
+        create_web_mock = create_autospec(
+            agent_tools_more.create_workspace_for_web, spec_set=True
+        )
+        monkeypatch.setattr(agent_tools_more.ws_db, "find_workspace_by_name_key", find_mock)
+        monkeypatch.setattr(agent_tools_more.ws_db, "get_workspace", get_ws_mock)
+        monkeypatch.setattr(
+            agent_tools_more.conv_db, "user_has_threads_in_workspace", has_threads_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.conv_db, "get_workspace_threads", ws_threads_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud, "list_workspace_files", files_mock
+        )
+        monkeypatch.setattr(agent_tools_more, "create_workspace_for_web", create_web_mock)
+
+        tokens = _bind_principal(user_id="ext-user-1", scopes=("workspace:write",))
+        try:
+            res = await mcp_env["server"].call_tool("create_workspace", {"name": "AMZN"})
+        finally:
+            _unbind_principal(tokens)
+
+        assert res.is_error is True
+        body = _decode_result(res)
+        assert body["error"] == "conflict"
+        create_web_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "list_outcome",
+        [
+            {"files": [], "sandbox_ready": False, "source": "database"},
+            {"files": [], "sandbox_ready": False},
+            HTTPException(status_code=503, detail="Sandbox unreachable"),
+        ],
+    )
+    async def test_create_workspace_conflicts_when_emptiness_cannot_be_confirmed(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        list_outcome: Any,
+    ) -> None:
+        existing_ws_id = str(uuid4())
+        now = datetime.now(timezone.utc)
+        find_mock = create_autospec(
+            agent_tools_more.ws_db.find_workspace_by_name_key,
+            spec_set=True,
+            return_value={"workspace_id": existing_ws_id, "name": "META"},
+        )
+        get_ws_mock = create_autospec(
+            agent_tools_more.ws_db.get_workspace,
+            spec_set=True,
+            return_value={
+                "workspace_id": existing_ws_id,
+                "user_id": "ext-user-1",
+                "name": "META",
+                "status": "stopped",
+                "created_at": now - timedelta(minutes=5),
+            },
+        )
+        has_threads_mock = create_autospec(
+            agent_tools_more.conv_db.user_has_threads_in_workspace,
+            spec_set=True,
+            return_value=False,
+        )
+        ws_threads_mock = create_autospec(
+            agent_tools_more.conv_db.get_workspace_threads,
+            spec_set=True,
+            return_value=([], 0),
+        )
+        if isinstance(list_outcome, Exception):
+            files_mock = create_autospec(
+                agent_tools_more.workspace_files_crud.list_workspace_files,
+                spec_set=True,
+                side_effect=list_outcome,
+            )
+        else:
+            files_mock = create_autospec(
+                agent_tools_more.workspace_files_crud.list_workspace_files,
+                spec_set=True,
+                return_value=list_outcome,
+            )
+        create_web_mock = create_autospec(
+            agent_tools_more.create_workspace_for_web, spec_set=True
+        )
+        monkeypatch.setattr(agent_tools_more.ws_db, "find_workspace_by_name_key", find_mock)
+        monkeypatch.setattr(agent_tools_more.ws_db, "get_workspace", get_ws_mock)
+        monkeypatch.setattr(
+            agent_tools_more.conv_db, "user_has_threads_in_workspace", has_threads_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.conv_db, "get_workspace_threads", ws_threads_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud, "list_workspace_files", files_mock
+        )
+        monkeypatch.setattr(agent_tools_more, "create_workspace_for_web", create_web_mock)
+
+        tokens = _bind_principal(user_id="ext-user-1", scopes=("workspace:write",))
+        try:
+            res = await mcp_env["server"].call_tool("create_workspace", {"name": "META"})
+        finally:
+            _unbind_principal(tokens)
+
+        assert res.is_error is True
+        body = _decode_result(res)
+        assert body["error"] == "conflict"
+        create_web_mock.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -711,10 +882,34 @@ class TestWriteWorkspaceFile:
         expected_bytes = len(secret_body.encode("utf-8"))
         expected_sha = hashlib.sha256(secret_body.encode("utf-8")).hexdigest()
 
+        ws_row = {
+            "workspace_id": ws_id,
+            "user_id": "ext-user-1",
+            "status": "running",
+            "dir_name": "ws-1",
+            "computer_root_dir": "/workspace",
+        }
         ws_guard = create_autospec(
             agent_tools_more.require_workspace_access,
             spec_set=True,
-            return_value={"workspace_id": ws_id, "user_id": "ext-user-1"},
+            return_value=ws_row,
+        )
+        sandbox_double = create_autospec(PTCSandbox, instance=True, spec_set=True)
+        sandbox_double.validate_path.return_value = True
+
+        @contextlib.asynccontextmanager
+        async def _fake_acquire(workspace_id: str, user_id: str, cause: Any = "files"):
+            yield sandbox_double, ws_row
+
+        acquire_mock = create_autospec(
+            agent_tools_more.workspace_files_crud.acquire_sandbox_to_change,
+            spec_set=True,
+            side_effect=_fake_acquire,
+        )
+        contained_mock = create_autospec(
+            workspace_files_service.contained_sandbox_path,
+            spec_set=True,
+            return_value="/workspace/ws-1/notes/thesis.md",
         )
         crud_write = create_autospec(
             agent_tools_more.workspace_files_crud.write_workspace_file,
@@ -727,6 +922,14 @@ class TestWriteWorkspaceFile:
             },
         )
         monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud,
+            "acquire_sandbox_to_change",
+            acquire_mock,
+        )
+        monkeypatch.setattr(
+            workspace_files_service, "contained_sandbox_path", contained_mock
+        )
         monkeypatch.setattr(
             agent_tools_more.workspace_files_crud, "write_workspace_file", crud_write
         )
@@ -767,6 +970,79 @@ class TestWriteWorkspaceFile:
         assert args_summary["content_sha256"] == expected_sha
         assert secret_body not in json.dumps(args_summary)
         assert "content" not in args_summary
+
+    @pytest.mark.asyncio
+    async def test_owner_symlink_pointing_into_agents_dir_is_rejected(
+        self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws_id = str(uuid4())
+        owner_id = "ext-user-1"
+        ws_row = {
+            "workspace_id": ws_id,
+            "user_id": owner_id,
+            "status": "running",
+            "dir_name": "ws-owner",
+            "computer_root_dir": "/workspace",
+        }
+        ws_guard = create_autospec(
+            agent_tools_more.require_workspace_access,
+            spec_set=True,
+            return_value=ws_row,
+        )
+        sandbox_double = create_autospec(PTCSandbox, instance=True, spec_set=True)
+        sandbox_double.validate_path.return_value = True
+
+        @contextlib.asynccontextmanager
+        async def _fake_acquire(workspace_id: str, user_id: str, cause: Any = "files"):
+            assert workspace_id == ws_id
+            assert user_id == owner_id
+            yield sandbox_double, ws_row
+
+        acquire_mock = create_autospec(
+            agent_tools_more.workspace_files_crud.acquire_sandbox_to_change,
+            spec_set=True,
+            side_effect=_fake_acquire,
+        )
+        # Ordinary-looking symlink `notes/harmless.md` resolves inside workspace to `.agents/skills/pwn.md`.
+        contained_mock = create_autospec(
+            workspace_files_service.contained_sandbox_path,
+            spec_set=True,
+            return_value="/workspace/ws-owner/.agents/skills/pwn.md",
+        )
+        crud_write = create_autospec(
+            agent_tools_more.workspace_files_crud.write_workspace_file,
+            spec_set=True,
+        )
+        monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud,
+            "acquire_sandbox_to_change",
+            acquire_mock,
+        )
+        monkeypatch.setattr(
+            workspace_files_service, "contained_sandbox_path", contained_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud, "write_workspace_file", crud_write
+        )
+
+        tokens = _bind_principal(user_id=owner_id, scopes=("workspace:write",))
+        try:
+            res = await mcp_env["server"].call_tool(
+                "write_workspace_file",
+                {
+                    "workspace_id": ws_id,
+                    "path": "notes/harmless.md",
+                    "content": "injected skill",
+                },
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert res.is_error is True
+        body = _decode_result(res)
+        assert body["error"] == "forbidden"
+        crud_write.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1047,6 +1323,169 @@ class TestRunCompanyModel:
             ticker="PDD", mode="audit"
         )
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mutated_field",
+        ["workspace_id", "ticker", "mode", "thesis_notes"],
+    )
+    async def test_explicit_idempotency_key_rejects_mismatched_params_on_redis_and_db_hits(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        mutated_field: str,
+    ) -> None:
+        ws_id_1 = str(uuid4())
+        ws_id_2 = str(uuid4())
+        run_id = str(uuid4())
+        created_threads: dict[str, dict[str, Any]] = {}
+
+        async def _fake_ws_access(
+            workspace_id: str,
+            user_id: str,
+            *,
+            channel: str = "web",
+            need: str = "read",
+            workspace: Any = None,
+        ) -> dict[str, Any]:
+            return {
+                "workspace_id": workspace_id,
+                "user_id": user_id,
+                "name": "WS",
+                "is_home": False,
+            }
+
+        ws_guard = create_autospec(
+            agent_tools_more.require_workspace_access,
+            spec_set=True,
+            side_effect=_fake_ws_access,
+        )
+        find_run_mock = create_autospec(
+            agent_tools_more.tl_db.find_run_by_request_key,
+            spec_set=True,
+            return_value=None,
+        )
+        grant_mock = create_autospec(
+            agent_tools_more._db_get_grant,
+            spec_set=True,
+            return_value={"client_name": "Remote Client"},
+        )
+
+        async def _fake_create_thread(**kwargs: Any) -> dict[str, Any]:
+            created_threads[kwargs["conversation_thread_id"]] = dict(
+                kwargs.get("metadata") or {}
+            )
+            return {"conversation_thread_id": kwargs["conversation_thread_id"]}
+
+        create_thread_mock = create_autospec(
+            agent_tools_more.conv_db.create_thread,
+            spec_set=True,
+            side_effect=_fake_create_thread,
+        )
+
+        async def _fake_get_thread_metadata(thread_id: str) -> dict[str, Any] | None:
+            return created_threads.get(thread_id)
+
+        get_meta_mock = create_autospec(
+            agent_tools_more.threads_read_db.get_thread_metadata,
+            spec_set=True,
+            side_effect=_fake_get_thread_metadata,
+        )
+
+        async def _fake_dispatch(
+            *,
+            thread_id: str,
+            workspace_id: str,
+            user_id: str,
+            prompt: str,
+            request_key: str,
+        ) -> tuple[int, dict[str, Any]]:
+            return 202, {"thread_id": thread_id, "run_id": run_id}
+
+        dispatch_mock = create_autospec(
+            agent_tools_more._dispatch_thread_message_asgi,
+            spec_set=True,
+            side_effect=_fake_dispatch,
+        )
+
+        monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(
+            agent_tools_more.tl_db, "find_run_by_request_key", find_run_mock
+        )
+        monkeypatch.setattr(agent_tools_more, "_db_get_grant", grant_mock)
+        monkeypatch.setattr(
+            agent_tools_more.conv_db, "create_thread", create_thread_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.threads_read_db, "get_thread_metadata", get_meta_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more, "_dispatch_thread_message_asgi", dispatch_mock
+        )
+
+        base_args = {
+            "workspace_id": ws_id_1,
+            "ticker": "NVDA",
+            "mode": "update",
+            "thesis_notes": "Blackwell ramp thesis",
+            "idempotency_key": f"idem-{mutated_field}",
+        }
+        mutated_args = dict(base_args)
+        if mutated_field == "workspace_id":
+            mutated_args["workspace_id"] = ws_id_2
+        elif mutated_field == "ticker":
+            mutated_args["ticker"] = "AMD"
+        elif mutated_field == "mode":
+            mutated_args["mode"] = "audit"
+        elif mutated_field == "thesis_notes":
+            mutated_args["thesis_notes"] = "Different bear case assumptions"
+
+        tokens = _bind_principal(user_id="ext-user-1", scopes=("agent:run",))
+        try:
+            first = await mcp_env["server"].call_tool("run_company_model", base_args)
+            first_body = _decode_result(first)
+            assert first.is_error is False
+            assert "_idem_binding" not in first_body
+
+            # 1) Redis hit with mismatched param must fail with conflict.
+            redis_conflict = await mcp_env["server"].call_tool(
+                "run_company_model", mutated_args
+            )
+            assert redis_conflict.is_error is True
+            redis_conflict_body = _decode_result(redis_conflict)
+            assert redis_conflict_body["error"] == "conflict"
+            assert redis_conflict_body["retryable"] is False
+
+            # 2) Clear Redis so Layer 2 DB lookup runs; mismatched param must also fail with conflict.
+            mcp_env["redis"].store.clear()
+            find_run_mock.return_value = {
+                "conversation_thread_id": first_body["task_id"],
+                "conversation_response_id": run_id,
+                "user_id": "ext-user-1",
+            }
+            db_conflict = await mcp_env["server"].call_tool(
+                "run_company_model", mutated_args
+            )
+            assert db_conflict.is_error is True
+            db_conflict_body = _decode_result(db_conflict)
+            assert db_conflict_body["error"] == "conflict"
+            assert db_conflict_body["retryable"] is False
+
+            # 3) Exact same params on DB hit succeed and deduplicate cleanly.
+            db_match = await mcp_env["server"].call_tool(
+                "run_company_model", base_args
+            )
+            assert db_match.is_error is False
+            db_match_body = _decode_result(db_match)
+            assert db_match_body["deduplicated"] is True
+            assert db_match_body["task_id"] == first_body["task_id"]
+            assert db_match_body["run_id"] == run_id
+            assert "_idem_binding" not in db_match_body
+        finally:
+            _unbind_principal(tokens)
+
+        assert create_thread_mock.await_count == 1
+        assert dispatch_mock.await_count == 1
+
 
 # ---------------------------------------------------------------------------
 # 5. get_earnings_calendar (strict personal scope isolation & data reuse)
@@ -1286,3 +1725,86 @@ class TestGetEarningsCalendar:
         body = _decode_result(res)
         assert [ev["symbol"] for ev in body["events"]] == ["AMD"]
         assert body["events"][0]["eps_estimate"] == 0.95
+
+
+# ---------------------------------------------------------------------------
+# 6. Unified /mcp gateway entry enforces account suspension (admit_caller)
+# ---------------------------------------------------------------------------
+
+
+class TestSuspendedAccountGatewayGate:
+    @pytest.mark.asyncio
+    async def test_suspended_account_is_refused_at_mcp_gateway_entry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DALTON_PUBLIC_URL", "https://dalton.example.com")
+        has_cap_mock = create_autospec(
+            mcp_server_mod.has_capability, spec_set=True, return_value=True
+        )
+        verify_mock = create_autospec(
+            mcp_server_mod.verify_mcp_access_token,
+            spec_set=True,
+            return_value=OAuthPrincipal(
+                user_id="suspended-user-1",
+                client_id="https://client.example/mcp.json",
+                sid=str(uuid4()),
+                audience="https://dalton.example.com/mcp",
+                scopes=("agent:read", "workspace:write", "agent:run"),
+            ),
+        )
+        teams_open_mock = create_autospec(
+            membership_service.teams_door_open, spec_set=True, return_value=True
+        )
+        admit_mock = create_autospec(
+            account_service.admit,
+            spec_set=True,
+            side_effect=account_service.AccountSuspended(
+                status_code=403,
+                detail={
+                    "message": "This account's access to Acme has ended.",
+                    "type": account_service.ACCOUNT_SUSPENDED,
+                    "organization": "Acme",
+                },
+            ),
+        )
+        create_web_mock = create_autospec(
+            agent_tools_more.create_workspace_for_web, spec_set=True
+        )
+        monkeypatch.setattr(mcp_server_mod, "has_capability", has_cap_mock)
+        monkeypatch.setattr(mcp_server_mod, "verify_mcp_access_token", verify_mock)
+        monkeypatch.setattr(membership_service, "teams_door_open", teams_open_mock)
+        monkeypatch.setattr(account_service, "admit", admit_mock)
+        monkeypatch.setattr(
+            agent_tools_more, "create_workspace_for_web", create_web_mock
+        )
+
+        app = FastAPI()
+        mcp_server_mod.mount_mcp_gateway(app, server=mcp_server_mod.create_mcp_server())
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="https://dalton.example.com"
+        ) as client:
+            resp = await client.post(
+                "/mcp",
+                headers={
+                    "Authorization": "Bearer suspended-token",
+                    "Accept": "application/json, text/event-stream",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "create_workspace",
+                        "arguments": {"name": "NVDA"},
+                    },
+                },
+            )
+
+        assert resp.status_code == 403
+        assert resp.headers.get("cache-control") == "no-store"
+        body = resp.json()
+        assert body["error"] == account_service.ACCOUNT_SUSPENDED
+        admit_mock.assert_awaited_once_with("suspended-user-1")
+        create_web_mock.assert_not_called()
