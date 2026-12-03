@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .client import AntigravityApiError, ChatAntigravity
+from .client import AntigravityApiError, ChatAntigravity, is_antigravity_capacity_error
 
 
 def build_antigravity_client(llm: Any) -> ChatAntigravity:
@@ -22,4 +22,9 @@ def build_antigravity_client(llm: Any) -> ChatAntigravity:
     return ChatAntigravity(**params)
 
 
-__all__ = ["AntigravityApiError", "ChatAntigravity", "build_antigravity_client"]
+__all__ = [
+    "AntigravityApiError",
+    "ChatAntigravity",
+    "build_antigravity_client",
+    "is_antigravity_capacity_error",
+]

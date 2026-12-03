@@ -10,6 +10,9 @@ separate because ptc_agent code must not import from src/server.
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator  # DALTON-HOOK(antigravity-capacity-retry)
+from contextlib import contextmanager  # DALTON-HOOK(antigravity-capacity-retry)
+from contextvars import ContextVar  # DALTON-HOOK(antigravity-capacity-retry)
 from datetime import datetime, timezone
 import json
 import math
@@ -148,6 +151,54 @@ def is_mid_stream_error(exc: BaseException) -> bool:
     )
 
 
+def has_streamed_output(exc: BaseException) -> bool:  # DALTON-HOOK(antigravity-capacity-retry)
+    """Whether ``exc`` indicates output had already been emitted to the caller."""
+    for current in iter_exception_chain(exc):
+        if getattr(current, "mid_stream", False) is True:
+            return True
+        if getattr(current, "stream_started", False) is True:
+            return True
+        raw_chunks = getattr(current, "chunks_received", None)
+        if isinstance(raw_chunks, int) and not isinstance(raw_chunks, bool) and raw_chunks > 0:
+            return True
+    return False
+
+
+_model_call_emitted_output: ContextVar[list[bool] | None] = ContextVar(  # DALTON-HOOK(antigravity-capacity-retry)
+    "model_call_emitted_output", default=None
+)
+
+
+@contextmanager
+def track_model_call_output(  # DALTON-HOOK(antigravity-capacity-retry)
+    *, reuse_existing: bool = False
+) -> Iterator[list[bool]]:
+    """Scope emitted-output tracking to a single model-node execution."""
+    existing = _model_call_emitted_output.get()
+    if reuse_existing and existing is not None:
+        yield existing
+        return
+    state = [False]
+    token = _model_call_emitted_output.set(state)
+    try:
+        yield state
+    finally:
+        _model_call_emitted_output.reset(token)
+
+
+def mark_model_call_output_emitted() -> None:  # DALTON-HOOK(antigravity-capacity-retry)
+    """Record that the active model-node execution has emitted output."""
+    state = _model_call_emitted_output.get()
+    if state is not None:
+        state[0] = True
+
+
+def model_call_has_emitted_output() -> bool:  # DALTON-HOOK(antigravity-capacity-retry)
+    """Whether the active model-node execution has already emitted output."""
+    state = _model_call_emitted_output.get()
+    return bool(state and state[0])
+
+
 def refuses_input(exc: BaseException) -> bool:
     """Whether the provider named the request's ``input`` as what it refused.
 
@@ -221,6 +272,17 @@ def is_retryable_error(exc: BaseException, status_code: int | None = None) -> bo
     """
     if status_code is None:
         status_code = extract_status_code(exc)
+    # DALTON-HOOK(antigravity-capacity-retry): Antigravity 503 capacity/UNAVAILABLE errors
+    # are transient and retryable only before any output has been emitted to the user.
+    try:
+        from src.dalton.llm.providers.antigravity.client import (
+            is_antigravity_capacity_error,
+        )
+
+        if is_antigravity_capacity_error(exc):
+            return not has_streamed_output(exc)
+    except Exception:
+        pass
     # DALTON-HOOK(xai-oauth): route Grok billing exhaustion straight to fallback; retry rate_limit only for xAI without overriding non-retryable statuses
     try:
         from src.dalton.llm.providers.xai_grok.client import classify_xai_error

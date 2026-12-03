@@ -8,8 +8,9 @@ instead of the static site brand name.
 Design invariants:
 - Never reads request credentials or performs authentication.
 - Never mutates state (never triggers legacy snapshots or mints grants).
-- Invalid, revoked, organization-only, non-public, or erroring tokens all
-  return HTTP 200 with a uniform brand-only ``<meta>`` fragment.
+- Organization-tier thread shares show their title only; invalid, revoked,
+  members-only file links, non-public, or erroring tokens all return HTTP 200
+  with a uniform brand-only ``<meta>`` fragment.
 - All interpolated values are HTML-escaped with ``quote=True``.
 - Brand name always resolves via ``src.dalton.settings.get_brand_name()``.
 """
@@ -151,7 +152,16 @@ async def _resolve_public_thread_title(share_token: str) -> str | None:
         return None
     perms = get_permissions(thread)
     if thread_audience(perms) == ORGANIZATION:
-        return None
+        # Internal shares go to colleagues in chat apps whose unfurlers fetch
+        # anonymously; the title alone is shown there (user decision 12-03),
+        # while the conversation and its files still need an internal session.
+        # An owner who is no longer internal (or whose tier cannot be read)
+        # gets the brand only, matching the 404 the share itself returns.
+        from src.dalton.access_tiers import is_internal_or_admin
+
+        if not await is_internal_or_admin(thread.get("owner_id")):
+            return None
+        return await _resolve_thread_title(thread, allow_files=True)
     if not await serves_public_links(thread.get("owner_id")):
         return None
     eff = await share_redaction.resolve_effective_share_permissions(thread)
@@ -196,9 +206,10 @@ async def get_public_og_meta(
 ) -> Response:
     """Return a short OpenGraph ``<meta>`` HTML fragment for a public share path.
 
-    Always responds with HTTP 200 and never inspects request credentials. Any
-    invalid, revoked, members-only, or failing lookup falls back to a generic
-    brand-only fragment.
+    Always responds with HTTP 200 and never inspects request credentials.
+    Organization-tier thread shares from an internal owner show their title;
+    any invalid, revoked, members-only file, or failing lookup falls back to a
+    generic brand-only fragment.
     """
     brand = get_brand_name()
     title: str | None = None
