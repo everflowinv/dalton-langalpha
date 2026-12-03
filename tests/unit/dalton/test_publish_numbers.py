@@ -1454,13 +1454,17 @@ async def test_missing_or_nonexistent_citation_locked_unverified_against_derived
         use_llm_judge=True,
         user_id="local-dev-user",
     )
-    assert res.matched == 2
-    assert len(res.unverified) == 2
-    unverified_raws = [u["raw"] for u in res.unverified]
-    assert unverified_raws == ["20%", "20%"]
-    hints = [u["hint"] for u in res.unverified]
+    # Round 10 A2: unreadable cited sources fall back to uncited recall instead of blindly becoming
+    # unverified, while still reporting the invalid citation keys in broken_ref_keys / audit report.
+    assert res.matched == 4
+    assert len(res.unverified) == 0
+    assert "[引用9]" in res.broken_ref_keys
+    assert "evidence:E-DOES-NOT-EXIST" in res.broken_ref_keys
+    hints = [m.get("hint", "") for m in res.matches]
     assert any("[引用9] 在引用表中没有对应项" in h for h in hints)
     assert any("Evidence E-DOES-NOT-EXIST not found" in h for h in hints)
+    md = render_audit_md(res, draft_path="drafts/meta.md")
+    assert "引用失效" in md and "evidence:E-DOES-NOT-EXIST" in md
 
 
 @pytest.mark.asyncio
@@ -1904,15 +1908,13 @@ async def test_multi_citation_with_missing_or_broken_target_locks_unverified(
         use_llm_judge=True,
         user_id="local-dev-user",
     )
-    # Only the first two single-citation [引用1] figures match; all 4 multi-citation figures with a broken ref stay unverified
-    assert res.matched == 2
-    assert len(res.unverified) == 4
-    unverified_raws = [u["raw"] for u in res.unverified]
-    assert unverified_raws == ["20%", "100 亿美元", "$850", "15 亿美元"]
-    assert "[引用9] 在引用表中没有对应项" in res.unverified[0]["hint"]
-    assert "Evidence E-DOES-NOT-EXIST not found" in res.unverified[1]["hint"]
-    assert "[引用9] 在引用表中没有对应项" in res.unverified[2]["hint"]
-    assert "Evidence E-DOES-NOT-EXIST not found" in res.unverified[3]["hint"]
+    # Round 10 A2: when a figure mixes a valid citation with a broken/missing citation, readable sources
+    # and uncited fallback are still judged while broken_ref_keys still flags every invalid citation.
+    assert res.matched == 4
+    assert "[引用9]" in res.broken_ref_keys
+    assert "evidence:E-DOES-NOT-EXIST" in res.broken_ref_keys
+    md_multi = render_audit_md(res, draft_path="drafts/meta.md")
+    assert "引用失效" in md_multi and "[引用9]" in md_multi and "evidence:E-DOES-NOT-EXIST" in md_multi
 
 
 @pytest.mark.asyncio
@@ -2796,7 +2798,7 @@ async def test_model_cell_priority_missing_sheet_and_read_error_in_audit_report(
         items = []
         for f in payload["figures"]:
             cids = f.get("candidate_source_ids") or []
-            if cids and "200" in pool[cids[0]]["text"]:
+            if "目标价" in str(f.get("sentence") or "") and cids and "200" in pool[cids[0]]["text"]:
                 items.append({"id": f["id"], "verdict": "contradicted", "matched_source_id": cids[0], "quote": pool[cids[0]]["text"], "quote_number_raw": "200.0 USD", "explanation": "xlsx value 200 != 100"})
             else:
                 items.append({"id": f["id"], "verdict": "unverified", "explanation": "missing"})

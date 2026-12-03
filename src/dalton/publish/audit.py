@@ -85,7 +85,7 @@ _VALUATION_SECTION_RE = re.compile(r"(?:估值|目标价|情景|赔率|定价|dc
 CONTRADICTED_REASONS = frozenset({"source_conflict"})
 
 AUDIT_PROMPT_VERSION = "audit_v9"
-AUDIT_ALGO_VERSION = "audit_v16"
+AUDIT_ALGO_VERSION = "audit_v17"
 _PARA_CACHE_VERSION = 5
 
 _AUDIT_CACHE_TAG_RE = re.compile(r"<!--\s*dalton:audit-cache\b")
@@ -497,7 +497,9 @@ class AuditResult:
     @property
     def broken_ref_items(self) -> list[dict[str, Any]]: return [u for u in self.unverified if is_broken_ref_item(u)]
     @property
-    def broken_ref_keys(self) -> list[str]: return list(dict.fromkeys(k for u in self.unverified for k in extract_broken_ref_keys(u)))
+    def all_broken_ref_items(self) -> list[dict[str, Any]]: return [it for it in (self.unverified + self.contradicted + self.matches + self.uncertain) if is_broken_ref_item(it)]
+    @property
+    def broken_ref_keys(self) -> list[str]: return list(dict.fromkeys(k for u in self.all_broken_ref_items for k in extract_broken_ref_keys(u)))
     @property
     def true_missing_items(self) -> list[dict[str, Any]]: return [u for u in self.unverified if is_true_missing_item(u)]
     @property
@@ -515,7 +517,7 @@ class AuditResult:
         fn_cnt = sum(1 for m in self.matches if m.get("verified_by") == "footnote")
         llm_cnt = sum(1 for m in self.matches if m.get("verified_by") == "llm_judge")
         der_cnt = sum(1 for m in self.matches if m.get("verified_by") == "derived" or m.get("kind") == "derived")
-        timed_out_list, broken_refs, broken_keys, true_miss = self.timed_out_items, self.broken_ref_items, self.broken_ref_keys, self.true_missing_items
+        timed_out_list, broken_refs, all_broken_refs, broken_keys, true_miss = self.timed_out_items, self.broken_ref_items, self.all_broken_ref_items, self.broken_ref_keys, self.true_missing_items
         unjudged_cnt = self.unjudged_this_round_count
         other_unv = max(0, len(self.unverified) - len(true_miss) - len(broken_refs))
         return {
@@ -529,7 +531,7 @@ class AuditResult:
             "model_unit_warnings": list(self.model_unit_warnings), "model_file_sha256s": dict(self.model_file_sha256s),
             "labeling_incomplete": self.labeling_incomplete, "labeling": self.labeling,
             "verified_by_counts": {"footnote": fn_cnt, "llm_judge": llm_cnt, "derived": der_cnt},
-            "category_counts": {"冲突": len(self.contradicted), "真缺来源": len(true_miss), "引用失效": len(broken_refs), "引用失效键数": len(broken_keys), "来源里没有该项": other_unv, "本轮未核": unjudged_cnt},
+            "category_counts": {"冲突": len(self.contradicted), "真缺来源": len(true_miss), "引用失效": len(all_broken_refs), "引用失效键数": len(broken_keys), "来源里没有该项": other_unv, "本轮未核": unjudged_cnt},
             "broken_ref_keys": broken_keys, "true_missing_count": len(true_miss),
             "unmatched": self.unmatched, "matches": self.matches, "verified_items": self.matches,
             "llm_verified_items": [m for m in self.matches if m.get("verified_by") == "llm_judge"],
@@ -593,8 +595,10 @@ def _source_id_matches(matched_sid: str, src: dict[str, Any]) -> bool:
 
 
 def _is_cited_target_source(fig: ExtractedFigure, target_src: dict[str, Any]) -> bool:
-    """For figures with explicit footnotes, accept only the resolved cited source (exact full ID match)."""
+    """For figures with explicit footnotes, accept resolved cited sources (and fallback uncited sources when a citation was unreadable)."""
     if not (fig.footnote_target or fig.footnote_targets):
+        return True
+    if target_src.get("citation_fallback"):
         return True
     if "is_cited" in target_src:
         return bool(target_src.get("is_cited"))
@@ -866,10 +870,13 @@ def _build_model_cell_quote_figure(
     ), ""
 
 
+_EVIDENCE_REF_WRAPPER_RE = re.compile(r"^(?:.*?\|\s*)?Ref\([^)]+\)(?:\s*\[\d+/\d+\])?:\s*")
+
+
 def _verify_quote_location(
     matched_sid: str, quote: str, quote_num_raw: str, candidate_sources: list[dict[str, Any]]
 ) -> tuple[dict[str, Any] | None, ExtractedFigure | None, tuple[int, int] | None, str, bool, str]:
-    """Verify source_id, verbatim quote, and expand the located number to the full source expression."""
+    """Verify source_id, verbatim quote, and expand the located number against the original untrimmed source."""
     if not matched_sid:
         return None, None, None, "", False, "缺少来源标识 matched_source_id"
     if not quote:
@@ -887,12 +894,39 @@ def _verify_quote_location(
         spans = _iter_whole_token_spans_in_source(norm_src, norm_q, norm_num)
         if not spans:
             continue
-        located_any = True
         if src.get("kind") == "model" and src.get("cell_value") is not None:
+            located_any = True
             cell_fig, cell_err = _build_model_cell_quote_figure(norm_num, src)
             if cell_fig is None:
                 return None, None, None, "", False, cell_err
             return src, cell_fig, spans[0], norm_src, True, ""
+
+        # When the candidate snippet came from a windowed/chunked long source, verify verbatim quote
+        # and whole-number boundaries against the ORIGINAL untrimmed source text so window edges can
+        # never manufacture a fake token (e.g. slicing "120000" into "1200").
+        raw_full = src.get("source_full_text")
+        if isinstance(raw_full, str) and raw_full:
+            raw_base = src.get("source_base_text")
+            orig_candidates: list[tuple[str, str]] = []
+            if isinstance(raw_base, str) and raw_base:
+                orig_candidates.append((_normalize_ws(raw_base), norm_q))
+            norm_full = _normalize_ws(raw_full)
+            orig_candidates.append((norm_full, norm_q))
+            stripped_q = _EVIDENCE_REF_WRAPPER_RE.sub("", norm_q, count=1).strip()
+            if stripped_q and stripped_q != norm_q and norm_num in stripped_q:
+                orig_candidates.append((norm_full, stripped_q))
+            for orig_text, check_q in orig_candidates:
+                orig_spans = _iter_whole_token_spans_in_source(orig_text, check_q, norm_num)
+                if not orig_spans:
+                    continue
+                located_any = True
+                for src_st, src_en in orig_spans:
+                    chosen, exp_span = _extract_source_figure_at_span(orig_text, src_st, src_en, check_q)
+                    if chosen is not None and exp_span is not None:
+                        return src, chosen, exp_span, orig_text, False, ""
+            continue
+
+        located_any = True
         for src_st, src_en in spans:
             chosen, exp_span = _extract_source_figure_at_span(norm_src, src_st, src_en, norm_q)
             if chosen is not None and exp_span is not None:
@@ -910,7 +944,7 @@ def _check_cited_model_conflict(eff_fig: ExtractedFigure, candidate_sources: lis
         return None
     fb, fd = _to_base(eff_fig.value, eff_fig.unit, eff_fig.scale, eff_fig.currency)
     for src in candidate_sources:
-        if src.get("kind") != "model" or src.get("cell_value") is None or _normalize_model_spec(str(src.get("source_id") or "")) not in model_norms:
+        if src.get("kind") != "model" or src.get("cell_value") is None or src.get("from_sheet_ref") or _normalize_model_spec(str(src.get("source_id") or "")) not in model_norms:
             continue
         cv, cu, cc, cr = float(src["cell_value"]), str(src.get("cell_unit") or "other"), src.get("cell_currency"), bool(src.get("stored_as_ratio"))
         if values_within_tolerance(eff_fig, cv, cu, stored_as_ratio=cr, src_currency=cc)[0]:
@@ -939,7 +973,7 @@ def verify_llm_judge_verdict(
         "kind": str(src.get("kind") or "evidence"), "ref": str(src.get("source_id") or matched_sid),
         "excerpt": quote, "quote": quote, "quote_metric_raw": quote_metric_raw,
         "sentence": str(fig.location.get("sentence") or ""), "source_sha256": str(src.get("source_sha256") or ""),
-        "verified_by": "footnote" if fig.footnote_target else "llm_judge", **meta,
+        "verified_by": "footnote" if (fig.footnote_target and not src.get("citation_fallback")) else "llm_judge", **meta,
     })
 
     if verdict == "exempt":
@@ -1128,7 +1162,11 @@ def _build_judge_batch_payload(
                 ek = (sid, _normalize_ws(str(extra.get("text") or "")))
                 if ek not in own_keys:
                     own_keys.add(ek)
-                    merged_cands.append({**extra, "is_cited": any(c.get("is_cited") for c in cands if str(c.get("source_id") or "").strip() == sid)})
+                    merged_cands.append({
+                        **extra,
+                        "is_cited": any(c.get("is_cited") for c in cands if str(c.get("source_id") or "").strip() == sid),
+                        "citation_fallback": any(c.get("citation_fallback") for c in cands if str(c.get("source_id") or "").strip() == sid),
+                    })
         local_map[local_id] = local_map[fig.id] = (idx, fig, merged_cands)
     return {"section_title": section_title, "candidate_sources_pool": list(pool_by_snippet.values()), "figures": figures_payload}, local_map
 
@@ -1331,12 +1369,17 @@ async def _judge_single_batch_call(
     eff_model = audit_model if audit_model is not None else await _resolve_effective_audit_model(user_id)
     eff_fallbacks = audit_fallbacks if audit_fallbacks is not None else await resolve_dalton_audit_fallback_models(user_id)
     eff_timeout_s = batch_timeout_s if batch_timeout_s is not None else min(float(await resolve_dalton_audit_timeout_s(user_id)), _JUDGE_BATCH_TIMEOUT_S)
+    now_mono = time.monotonic()
+    batch_deadline = now_mono + eff_timeout_s
+    if deadline is not None:
+        batch_deadline = min(deadline, batch_deadline)
+    rem_timeout_s = max(0.0, batch_deadline - now_mono)
 
     try:
         res = await assist_json(
             task="audit.judge", instructions=_JUDGE_INSTRUCTIONS, payload=payload, schema=BATCH_JUDGE_SCHEMA,
             user_id=user_id, workspace_id=workspace_id, thread_id=thread_id,
-            timeout_s=eff_timeout_s, model=eff_model, fallback_models=eff_fallbacks, deadline=deadline,
+            timeout_s=rem_timeout_s, model=eff_model, fallback_models=eff_fallbacks, deadline=batch_deadline,
         )
     except TimeoutError:
         is_single_to = deadline is None or time.monotonic() < deadline
@@ -1344,20 +1387,29 @@ async def _judge_single_batch_call(
         return {idx: ("uncertain", {"reason": "uncertain", "hint": "无法判断（TimeoutError）— 交由 PM 决定", "incomplete_reason": inc}) for idx, _, _ in batch_items}, is_single_to
 
     if not res.ok or not isinstance(res.data, dict):
-        is_single_to = _is_single_call_timeout(res, deadline=deadline)
-        inc = "deadline" if (deadline is not None and time.monotonic() >= deadline) else ("timeout" if is_single_to else "llm_error")
+        overall_expired = deadline is not None and time.monotonic() >= deadline
+        err_kind_low = str(getattr(res, "error_kind", "") or "").lower()
+        batch_expired = (not overall_expired) and (
+            time.monotonic() >= batch_deadline or err_kind_low == "deadline"
+        )
+        is_single_to = (not overall_expired) and (
+            batch_expired or _is_single_call_timeout(res, deadline=deadline)
+        )
+        inc = "deadline" if overall_expired else ("timeout" if is_single_to else "llm_error")
         return {idx: ("uncertain", {"reason": "uncertain", "hint": f"无法判断（{res.error or 'assist_failed'}）— 交由 PM 决定", "incomplete_reason": inc}) for idx, _, _ in batch_items}, is_single_to
 
     verified = await asyncio.to_thread(_verify_judge_items, batch_items, res.data, local_map)
     bad_reasons = sorted({str(det.get("incomplete_reason") or "") for _b, det in verified.values() if det.get("incomplete_reason")})
     if bad_reasons:
         inv_id = getattr(res, "invocation_id", None)
-        await _mark_journal_non_replayable(inv_id, reason=",".join(bad_reasons))
-        if _allow_replay_retry and getattr(res, "replayed", False) and inv_id and (deadline is None or time.monotonic() < deadline):
+        within_deadline = (deadline is None or time.monotonic() < deadline) and time.monotonic() < batch_deadline
+        if within_deadline:
+            await _mark_journal_non_replayable(inv_id, reason=",".join(bad_reasons))
+        if _allow_replay_retry and getattr(res, "replayed", False) and inv_id and within_deadline:
             return await _judge_single_batch_call(
                 batch_items, section_title=section_title, user_id=user_id, workspace_id=workspace_id,
                 thread_id=thread_id, deadline=deadline, audit_model=eff_model, audit_fallbacks=eff_fallbacks,
-                batch_timeout_s=eff_timeout_s, _allow_replay_retry=False,
+                batch_timeout_s=max(0.0, batch_deadline - time.monotonic()), _allow_replay_retry=False,
             )
     return verified, False
 
@@ -1605,15 +1657,19 @@ def _build_audit_result(
             continue
         base = {"id": fig.id, "raw": fig.raw, "line": fig.location.get("line", 0), "section": str(fig.location.get("section") or ""), "metric": fig.metric, "period": fig.period, "sentence": fig.location.get("sentence", "")}
         if out.matched:
-            v_by = "derived" if out.kind == "derived" else ("footnote" if fig.footnote_target else "llm_judge")
+            v_by = "derived" if out.kind == "derived" else ("footnote" if (fig.footnote_target and not out.broken_ref_keys) else "llm_judge")
             item = {**base, "kind": out.kind, "ref": out.ref, "excerpt": out.excerpt, "quote": out.excerpt, "verified_by": v_by, "source_sha256": out.source_sha256}
             if out.hint:
                 item["hint"] = out.hint
+            if out.broken_ref_keys:
+                item["broken_ref_keys"] = list(out.broken_ref_keys)
             matched_list.append(item)
         elif out.reason == "uncertain":
             ue = {**base, "reason": "uncertain", "hint": out.hint or "无法判断 — 交由 PM 决定", "candidates": [c.to_dict() for c in out.candidates[:5]]}
             if out.incomplete_reason:
                 ue["incomplete_reason"] = out.incomplete_reason
+            if out.broken_ref_keys:
+                ue["broken_ref_keys"] = list(out.broken_ref_keys)
             unc_list.append(ue)
         else:
             rc = out.reason or "unverified"
@@ -1653,7 +1709,11 @@ def _build_audit_result(
 
 
 def _should_go_to_judge(fig: ExtractedFigure, out: MatchOutcome) -> bool:
-    return not (fig.exempt or out.matched or out.lock_unverified or fig.label_hint == "incidental" or out.reason == "incidental" or out.reason in CONTRADICTED_REASONS or bool(fig.missing_citations) or bool(fig.duplicate_citations))
+    if fig.exempt or out.matched or fig.label_hint == "incidental" or out.reason == "incidental" or out.reason in CONTRADICTED_REASONS or bool(fig.duplicate_citations) or bool(out.incomplete_reason):
+        return False
+    if out.allow_judge_fallback:
+        return True
+    return not (out.lock_unverified or bool(fig.missing_citations))
 
 
 def mark_unjudged_incomplete(outcomes: list[MatchOutcome], judged_indices: set[int]) -> list[MatchOutcome]:
@@ -1901,12 +1961,13 @@ async def aaudit_draft(
             work_event = asyncio.Event()
             work_event.set()
             in_flight = 0
+            stop_claiming = False
 
             async def _worker() -> None:
                 nonlocal in_flight
-                while True:
+                while not stop_claiming:
                     while not work_queue:
-                        if in_flight == 0 or time.monotonic() >= deadline:
+                        if stop_claiming or in_flight == 0 or time.monotonic() >= deadline:
                             return
                         work_event.clear()
                         rem = deadline - time.monotonic()
@@ -1916,7 +1977,7 @@ async def aaudit_draft(
                             await asyncio.wait_for(work_event.wait(), timeout=rem)
                         except asyncio.TimeoutError:
                             return
-                    if time.monotonic() >= deadline:
+                    if stop_claiming or time.monotonic() >= deadline:
                         return
                     sec_title, batch_items, allow_split = work_queue.popleft()
                     if not work_queue:
@@ -1934,7 +1995,7 @@ async def aaudit_draft(
                             audit_fallbacks=_eff_fallbacks,
                             batch_timeout_s=batch_timeout_s,
                         )
-                        if is_single_to and allow_split and len(batch_items) > 1 and time.monotonic() < deadline:
+                        if is_single_to and allow_split and len(batch_items) > 1 and not stop_claiming and time.monotonic() < deadline:
                             mid = len(batch_items) // 2
                             logger.warning(
                                 "Judge batch timed out (%d figures, section=%r); splitting (%d + %d)",
@@ -1964,13 +2025,25 @@ async def aaudit_draft(
                             )
                     finally:
                         in_flight -= 1
-                        if work_queue or in_flight == 0:
+                        if stop_claiming or work_queue or in_flight == 0:
                             work_event.set()
 
             max_possible_batches = sum(2 if len(b) > 1 else 1 for _, b in section_batches)
             worker_count = min(max(1, int(pub.audit_concurrency)), max(1, max_possible_batches))
             workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
-            done, pending = await asyncio.wait(workers, timeout=max(0.0, deadline - time.monotonic()) + _DEADLINE_GRACE_S)
+            try:
+                done, pending = await asyncio.wait(workers, timeout=max(0.0, deadline - time.monotonic()) + _DEADLINE_GRACE_S)
+            except asyncio.CancelledError:
+                stop_claiming = True
+                work_queue.clear()
+                work_event.set()
+                for w_task in workers:
+                    if not w_task.done():
+                        w_task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
+            stop_claiming = True
+            work_event.set()
             for p_task in pending:
                 p_task.cancel()
             if pending:
@@ -1987,28 +2060,54 @@ async def aaudit_draft(
 
             for idx, fig in scheduled_figs_by_idx.items():
                 out = outcomes[idx]
+                orig_broken_keys = list(out.broken_ref_keys)
+                orig_broken_hint = out.hint if (out.unverified_category == "来源不可读" or orig_broken_keys) else ""
                 bucket, detail = _merge_figure_slice_verdicts(slice_verdicts_by_idx.get(idx, []), pending_cands_by_idx.get(idx, []))
                 if detail.get("metric") and not fig.metric:
                     fig.metric = str(detail["metric"])
                 if detail.get("period") and not fig.period:
                     fig.period = str(detail["period"])
                 if bucket == "verified":
-                    outcomes[idx] = MatchOutcome(figure=fig, matched=True, kind=detail.get("kind", "evidence"), ref=detail.get("ref", ""), excerpt=detail.get("excerpt", ""), source_sha256=str(detail.get("source_sha256") or ""))
+                    ver_hint = f"引用无效（{orig_broken_hint}），已通过其他来源核实" if orig_broken_hint else ""
+                    outcomes[idx] = MatchOutcome(
+                        figure=fig, matched=True, kind=detail.get("kind", "evidence"), ref=detail.get("ref", ""),
+                        excerpt=detail.get("excerpt", ""), source_sha256=str(detail.get("source_sha256") or ""),
+                        hint=ver_hint, broken_ref_keys=orig_broken_keys,
+                    )
                 elif bucket == "exempt":
                     fig.exempt, fig.exempt_reason = True, detail.get("exempt_reason", "author_assumption")
-                    outcomes[idx] = MatchOutcome(figure=fig, matched=True, kind="exempt", ref=fig.exempt_reason)
+                    outcomes[idx] = MatchOutcome(figure=fig, matched=True, kind="exempt", ref=fig.exempt_reason, broken_ref_keys=orig_broken_keys)
                 elif bucket == "incidental":
                     fig.label_hint, fig.incidental_category = "incidental", str(detail.get("incidental_category") or "附带数字")
                     outcomes[idx] = MatchOutcome(figure=fig, matched=False, kind="incidental", reason="incidental")
                 elif bucket == "contradicted":
-                    outcomes[idx] = MatchOutcome(figure=fig, matched=False, reason="source_conflict", ref=detail.get("ref"), excerpt=str(detail.get("quote") or ""), hint=str(detail.get("hint") or ""), candidates=out.candidates)
+                    con_hint = str(detail.get("hint") or "")
+                    if orig_broken_hint and orig_broken_hint not in con_hint:
+                        con_hint = f"{con_hint}（同时引用无效：{orig_broken_hint}）" if con_hint else orig_broken_hint
+                    outcomes[idx] = MatchOutcome(
+                        figure=fig, matched=False, reason="source_conflict", ref=detail.get("ref"),
+                        excerpt=str(detail.get("quote") or ""), hint=con_hint, candidates=out.candidates,
+                        broken_ref_keys=orig_broken_keys,
+                    )
                 elif bucket == "uncertain":
-                    outcomes[idx] = MatchOutcome(figure=fig, matched=False, reason="uncertain", hint=str(detail.get("hint") or "无法判断 — 交由 PM 决定"), candidates=out.candidates, incomplete_reason=str(detail.get("incomplete_reason") or ""))
+                    outcomes[idx] = MatchOutcome(
+                        figure=fig, matched=False, reason="uncertain", hint=str(detail.get("hint") or "无法判断 — 交由 PM 决定"),
+                        candidates=out.candidates, incomplete_reason=str(detail.get("incomplete_reason") or ""),
+                        broken_ref_keys=orig_broken_keys,
+                    )
                 elif _is_affected_by_source_read_errors(fig, source_read_errors, facts_ledger):
-                    outcomes[idx] = MatchOutcome(figure=fig, matched=False, reason="uncertain", hint="部分来源读取失败，无法确认来源里没有该项 — 交由 PM 决定", candidates=out.candidates, incomplete_reason="source_read_error")
+                    outcomes[idx] = MatchOutcome(figure=fig, matched=False, reason="uncertain", hint="部分来源读取失败，无法确认来源里没有该项 — 交由 PM 决定", candidates=out.candidates, incomplete_reason="source_read_error", broken_ref_keys=orig_broken_keys)
                 else:
                     has_cit = bool(fig.footnote_target or fig.footnote_targets)
-                    outcomes[idx] = MatchOutcome(figure=fig, matched=False, reason="unverified", hint=str(detail.get("hint") or ("来源里没有这一项" if has_cit else "无引用，未在来源中找到")), candidates=out.candidates, unverified_category="来源里没有该项" if has_cit else "无脚注")
+                    if orig_broken_keys or orig_broken_hint:
+                        det_hint = str(detail.get("hint") or "").strip()
+                        outcomes[idx] = MatchOutcome(
+                            figure=fig, matched=False, reason="unverified", hint=orig_broken_hint or det_hint,
+                            candidates=out.candidates, unverified_category="来源不可读",
+                            broken_ref_keys=orig_broken_keys,
+                        )
+                    else:
+                        outcomes[idx] = MatchOutcome(figure=fig, matched=False, reason="unverified", hint=str(detail.get("hint") or ("来源里没有这一项" if has_cit else "无引用，未在来源中找到")), candidates=out.candidates, unverified_category="来源里没有该项" if has_cit else "无脚注")
         outcomes = await _finalize_outcomes(outcomes, pending_cands_by_idx=pending_cands_by_idx)
     else:
         outcomes = await _finalize_outcomes(outcomes, pending_cands_by_idx=None)
@@ -2036,7 +2135,7 @@ async def aaudit_draft(
 def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
     """Render ``drafts/<slug>.audit.md``: 4-bucket summary, collapsed broken refs, and top ≤ 20 high-confidence issues."""
     counts_str = format_audit_counts_phrase(audit.matched, len(audit.contradicted), len(audit.unverified), audit.not_required_count)
-    unc_str = f"（另有无法判断 {len(audit.uncertain)}，不计入以上四项）" if audit.uncertain else ""
+    unc_str = f"（另有未能判断 {len(audit.uncertain)}，不计入以上四项）" if audit.uncertain else ""
     summary_str = format_audit_summary_from_dict(audit.to_dict())
     lines = [f"# 数字核验报告（Draft Audit）：`{draft_path or 'draft'}`", ""]
 
@@ -2054,7 +2153,7 @@ def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
         lines.extend([f"> ⚠️ **{conflict_lead}**", ""])
 
     unv_counts = count_unverified_by_reason(audit.unverified)
-    broken_items, broken_keys, true_miss = audit.broken_ref_items, audit.broken_ref_keys, audit.true_missing_items
+    broken_items, all_broken_items, broken_keys, true_miss = audit.broken_ref_items, audit.all_broken_ref_items, audit.broken_ref_keys, audit.true_missing_items
     unjudged_cnt = audit.unjudged_this_round_count
     derived_cnt = sum(1 for m in audit.matches if m.get("verified_by") == "derived" or m.get("kind") == "derived")
     other_unv = [u for u in audit.unverified if not is_broken_ref_item(u) and not is_true_missing_item(u)]
@@ -2071,9 +2170,24 @@ def render_audit_md(audit: AuditResult, *, draft_path: str = "") -> str:
         lines.append(f"- **本轮未核**：{unjudged_cnt} 个（因超时、报错或复核未通过本轮未完成核验，不逐条列出）")
     if audit.unverified:
         lines.append(f"- **未核实原因分类**：来源里没有该项 {unv_counts['来源里没有该项']} / 无脚注 {unv_counts['无脚注']} / 来源不可读 {unv_counts['来源不可读']}")
-    lines.append(f"- **分类计数**：冲突 {len(audit.contradicted)} / 真缺来源 {len(true_miss)} / 引用失效 {len(broken_items)}（{len(broken_keys)} 个失效键） / 来源里没有该项 {len(other_unv)} / 无法判断 {len(audit.uncertain)}")
+    lines.append(f"- **分类计数**：冲突 {len(audit.contradicted)} / 真缺来源 {len(true_miss)} / 引用失效 {len(all_broken_items)}（{len(broken_keys)} 个失效键） / 来源里没有该项 {len(other_unv)} / 无法判断 {len(audit.uncertain)}")
     if broken_keys:
-        lines.append(f"- **引用失效（合并 1 条，共 {len(broken_items)} 个数字受影响；未核实：来源不可读）**：{'、'.join(f'`{k}`' for k in broken_keys)}")
+        broken_hints_preview = list(
+            dict.fromkeys(
+                str(u.get("hint") or "").strip()
+                for u in broken_items
+                if str(u.get("hint") or "").strip()
+            )
+        )[:3]
+        broken_reason_suffix = (
+            f"（原因：{'；'.join(broken_hints_preview)}）"
+            if any("模型" in h for h in broken_hints_preview)
+            else ""
+        )
+        if len(all_broken_items) == len(broken_items):
+            lines.append(f"- **引用失效（合并 1 条，共 {len(broken_items)} 个数字受影响；未核实：来源不可读）**：{'、'.join(f'`{k}`' for k in broken_keys)}{broken_reason_suffix}")
+        else:
+            lines.append(f"- **引用失效（合并 1 条，共 {len(all_broken_items)} 个数字受影响，其中 {len(broken_items)} 个未核实；请修复无效引用）**：{'、'.join(f'`{k}`' for k in broken_keys)}{broken_reason_suffix}")
     if other_unv:
         hints = list(dict.fromkeys(str(u.get("hint") or "").strip() for u in other_unv if str(u.get("hint") or "").strip()))[:5]
         cats_label = " / ".join(f"未核实：{c}" for c in sorted({classify_unverified_reason(u) for u in other_unv}))

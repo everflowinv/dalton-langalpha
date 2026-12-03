@@ -52,7 +52,7 @@ from src.server.services.persistence.file import FilePersistenceService  # noqa:
 from src.server.services.persistence.resolve import resolve_file_bytes  # noqa: E402
 
 _MODEL_REF_RE = re.compile(
-    r"\bmodel:([^\s,;)}\]>#!]+\.xlsx[#!]![^\s,;)}\]>]+|[^\s,;)}\]>#!]+\.xlsx[#!][^\s,;)}\]>]+!\$?[A-Za-z]{1,3}\$?\d+)\b",
+    r"\bmodel:([^\s,;)}\]>#!]+\.xlsx[#!][^\n,;)}\]>（(]+?!\$?[A-Za-z]{1,3}\$?\d+|[^\s,;)}\]>#!]+\.xlsx[#!][^\s,;)}\]>#（(]+)",
     re.IGNORECASE,
 )
 _EXPLICIT_FACTS_PATH_REF_RE = re.compile(

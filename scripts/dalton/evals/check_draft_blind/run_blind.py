@@ -397,10 +397,61 @@ def load_answer_key(path: str | Path) -> list[dict[str, Any]]:
                 "snippet": snippet_str,
                 "raw_category": raw_cat_str,
                 "category": normalize_error_category(raw_cat_str),
+                "truth": str(entry.get("truth") or entry.get("原值") or "").strip(),
                 "note": str(entry.get("note") or entry.get("description") or "").strip(),
             }
         )
     return normalized
+
+
+_NUM_CORE_RE = re.compile(r"[+\-−]?\d[\d,]*(?:\.\d+)?")
+
+
+def _find_whole_token_span(haystack: str, needle: str) -> tuple[int, int] | None:
+    """Return the first ``(start, end)`` span where ``needle`` matches as a whole numeric token in ``haystack``."""
+    if not haystack or not needle:
+        return None
+    start = 0
+    n_len = len(needle)
+    h_len = len(haystack)
+    needle_starts_digit = needle[0].isdigit()
+    needle_ends_digit = needle[-1].isdigit()
+
+    while True:
+        pos = haystack.find(needle, start)
+        if pos < 0:
+            return None
+        end = pos + n_len
+        ok = True
+        if pos > 0 and needle_starts_digit:
+            prev = haystack[pos - 1]
+            if prev.isdigit():
+                ok = False
+            elif prev in ".," and pos >= 2 and haystack[pos - 2].isdigit():
+                ok = False
+        if ok and end < h_len and needle_ends_digit:
+            nxt = haystack[end]
+            if nxt.isdigit():
+                ok = False
+            elif nxt in ".," and end + 1 < h_len and haystack[end + 1].isdigit():
+                ok = False
+        if ok:
+            return pos, end
+        start = pos + 1
+
+
+def _snippet_diff_span(snip_nows: str, truth_nows: str) -> tuple[int, int] | None:
+    """Return the changed ``(start, end)`` span inside ``snip_nows`` relative to ``truth_nows``."""
+    if not snip_nows or not truth_nows or snip_nows == truth_nows:
+        return None
+    n_s, n_t = len(snip_nows), len(truth_nows)
+    pre = 0
+    while pre < n_s and pre < n_t and snip_nows[pre] == truth_nows[pre]:
+        pre += 1
+    suf = 0
+    while suf < (n_s - pre) and suf < (n_t - pre) and snip_nows[n_s - 1 - suf] == truth_nows[n_t - 1 - suf]:
+        suf += 1
+    return pre, max(pre + 1, n_s - suf)
 
 
 def _match_answer_entry(
@@ -410,6 +461,8 @@ def _match_answer_entry(
 ) -> tuple[int | None, dict[str, Any] | None, int]:
     """Find the best-matching figure on the same line for an answer-key entry.
 
+    When ``entry`` provides ``truth``, disambiguates multi-figure snippets by preferring
+    the figure overlapping or closest to the mutated span between ``snippet`` and ``truth``.
     Returns ``(candidate_index, matched_figure, tied_candidate_count)``.
     """
     if not same_line_figures:
@@ -417,8 +470,10 @@ def _match_answer_entry(
 
     snip_compact = _compact_ws(entry["snippet"]).lower()
     snip_nows = _no_ws(entry["snippet"])
+    truth_nows = _no_ws(entry.get("truth") or "")
+    diff_span = _snippet_diff_span(snip_nows, truth_nows)
 
-    scored: list[tuple[tuple[int, int, int, int], int, dict[str, Any]]] = []
+    scored: list[tuple[tuple[int, int, int, int, int, int], int, dict[str, Any]]] = []
     for idx, fig in enumerate(same_line_figures):
         raw_nows = _no_ws(fig.get("raw") or "")
         sent_compact = _compact_ws(fig.get("sentence") or "").lower()
@@ -428,12 +483,19 @@ def _match_answer_entry(
 
         tier = 0
         match_len = 0
+        tok_span: tuple[int, int] | None = None
         if raw_nows and raw_nows == snip_nows:
+            tier = 5
+            match_len = len(raw_nows)
+            tok_span = (0, len(snip_nows))
+        elif raw_nows and (sp := _find_whole_token_span(snip_nows, raw_nows)) is not None:
             tier = 4
             match_len = len(raw_nows)
-        elif raw_nows and _contains_whole_number_token(snip_nows, raw_nows):
+            tok_span = sp
+        elif raw_nows and (m_core := _NUM_CORE_RE.search(raw_nows)) and (sp := _find_whole_token_span(snip_nows, m_core.group(0))) is not None:
             tier = 3
-            match_len = len(raw_nows)
+            match_len = len(m_core.group(0))
+            tok_span = sp
         elif raw_nows and _contains_whole_number_token(raw_nows, snip_nows):
             tier = 2
             match_len = len(snip_nows)
@@ -442,15 +504,32 @@ def _match_answer_entry(
             match_len = len(snip_nows)
 
         if tier > 0:
-            # Prefer higher tier, longer matched token, sentence match, then unused figure
-            scored.append(((tier, match_len, in_sentence, unused_bonus), idx, fig))
+            diff_overlap = 0
+            diff_prox = 0
+            if diff_span is not None and tok_span is not None:
+                ds, de = diff_span
+                ts, te = tok_span
+                if ts < de and ds < te:
+                    diff_overlap = 2
+                else:
+                    dist = min(abs(ts - de), abs(ds - te))
+                    diff_overlap = 1
+                    diff_prox = -dist
+            # When truth diff is available, prioritize figures overlapping/closest to the mutated span,
+            # while still preferring actual token matches over sentence-only fallback.
+            has_tok = 1 if tier >= 3 else 0
+            if diff_span is not None:
+                score_key = (has_tok, diff_overlap, diff_prox, tier, match_len, unused_bonus)
+            else:
+                score_key = (tier, match_len, in_sentence, 0, 0, unused_bonus)
+            scored.append((score_key, idx, fig))
 
     if not scored:
         return None, None, 0
 
     scored.sort(key=lambda item: (item[0], -item[1]), reverse=True)
-    best_semantic_key = scored[0][0][:3]
-    tied = [item for item in scored if item[0][:3] == best_semantic_key]
+    best_semantic_key = scored[0][0][:5]
+    tied = [item for item in scored if item[0][:5] == best_semantic_key]
     chosen_idx, chosen_fig = scored[0][1], scored[0][2]
     return chosen_idx, chosen_fig, len(tied)
 
@@ -636,6 +715,7 @@ def build_result_payload(
             "incidental": len(incidental_figures),
             "unverified_by_reason": dict(audit_dict.get("unverified_by_reason") or {}),
             "category_counts": dict(audit_dict.get("category_counts") or {}),
+            "broken_ref_keys": list(audit_dict.get("broken_ref_keys") or []),
         },
         "figures": audited_figures,
         "incidental_figures": incidental_figures,

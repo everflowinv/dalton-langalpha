@@ -548,3 +548,60 @@ async def test_run_blind_cold_start_isolates_journal_scope_ref(monkeypatch: pyte
     assert seen_scopes[0] and seen_scopes[0].startswith("blind:")
     assert seen_scopes[1] and seen_scopes[1].startswith("blind:")
     assert seen_scopes[0] != seen_scopes[1]
+
+
+def test_score_answer_key_truth_diff_and_truncated_unit_matching(tmp_path: Path) -> None:
+    """Blind r9 shapes (E-02, E-04, E-08, E-10): truth-diff disambiguates multi-figure
+    snippets to the mutated figure (preventing false_verified on unchanged neighbor figures)
+    and numeric-core matching handles snippets cut before the unit (`107.35` -> `107.35 亿元`)."""
+    ans_path = tmp_path / "hk_answers.json"
+    ans_path.write_text(
+        json.dumps(
+            {
+                "errors": [
+                    {
+                        "line": 13,
+                        "snippet": "基础净现金 998.48 亿元（相当于人民币市值的 153.9%）",
+                        "category": "公式错误",
+                        "truth": "基础净现金 998.48 亿元（相当于人民币市值的 135.9%）",
+                    },
+                    {
+                        "line": 40,
+                        "snippet": "3Q26 收入 178.71 亿元（同比增长 11.1%）",
+                        "category": "方向错误",
+                        "truth": "3Q26 收入 178.71 亿元（同比下降 11.1%）",
+                    },
+                    {
+                        "line": 50,
+                        "snippet": "FY25 经营现金流同比下滑至 107.35",
+                        "category": "期间错误",
+                        "truth": "9M26 经营现金流同比下滑至 107.35",
+                    },
+                    {
+                        "line": 70,
+                        "snippet": "Meta（毛利率 81.0%、OPM 37.8%、NTM P/E 17.3 倍）",
+                        "category": "跨主体/跨口径错误",
+                        "truth": "Meta（毛利率 81.0%、OPM 37.8%、NTM P/E 15.7 倍）",
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    entries = load_answer_key(ans_path)
+    audited = [
+        {"id": "F-053", "status": STATUS_VERIFIED, "line": 13, "raw": "998.48 亿元", "sentence": "基础净现金 998.48 亿元（相当于人民币市值的 153.9%）。", "reason": "ok"},
+        {"id": "F-054", "status": STATUS_CONTRADICTED, "line": 13, "raw": "153.9%", "sentence": "基础净现金 998.48 亿元（相当于人民币市值的 153.9%）。", "reason": "conflict"},
+        {"id": "F-123", "status": STATUS_VERIFIED, "line": 40, "raw": "178.71 亿元", "sentence": "3Q26 收入 178.71 亿元（同比增长 11.1%）。", "reason": "ok"},
+        {"id": "F-124", "status": STATUS_CONTRADICTED, "line": 40, "raw": "11.1%", "sentence": "3Q26 收入 178.71 亿元（同比增长 11.1%）。", "reason": "conflict"},
+        {"id": "F-199", "status": STATUS_UNVERIFIED, "line": 50, "raw": "54.03 亿元", "sentence": "预付款 54.03 亿元；FY25 经营现金流同比下滑至 107.35 亿元。", "reason": "missing"},
+        {"id": "F-203", "status": STATUS_CONTRADICTED, "line": 50, "raw": "107.35 亿元", "sentence": "预付款 54.03 亿元；FY25 经营现金流同比下滑至 107.35 亿元。", "reason": "conflict"},
+        {"id": "F-263", "status": STATUS_VERIFIED, "line": 70, "raw": "81.0%", "sentence": "Meta（毛利率 81.0%、OPM 37.8%、NTM P/E 17.3 倍）。", "reason": "ok"},
+        {"id": "F-264", "status": STATUS_VERIFIED, "line": 70, "raw": "37.8%", "sentence": "Meta（毛利率 81.0%、OPM 37.8%、NTM P/E 17.3 倍）。", "reason": "ok"},
+        {"id": "F-265", "status": STATUS_CONTRADICTED, "line": 70, "raw": "17.3 倍", "sentence": "Meta（毛利率 81.0%、OPM 37.8%、NTM P/E 17.3 倍）。", "reason": "conflict"},
+    ]
+    scored = score_answer_key(entries, audited)
+    assert scored["contradicted_count"] == 4
+    assert scored["false_verified_count"] == 0
+    assert [d["matched_figure_id"] for d in scored["details"]] == ["F-054", "F-124", "F-203", "F-265"]

@@ -284,7 +284,8 @@ async def test_empty_drafts_audit_without_error(monkeypatch, draft):
 
 
 @pytest.mark.asyncio
-async def test_past_deadline_the_chain_still_reads_fallback_journals(monkeypatch):
+async def test_past_deadline_stops_fallback_journal_queries(monkeypatch):
+    """Round 10 B6: Past the deadline, assist_json must stop querying fallback models."""
     indeterminate = DaltonCompleteResult(
         ok=False, status="indeterminate", error="Journal state is indeterminate",
         error_kind="indeterminate", model=SUB,
@@ -293,12 +294,19 @@ async def test_past_deadline_the_chain_still_reads_fallback_journals(monkeypatch
         ok=True, status="done", data={"items": [{"id": "J-001"}]}, text="{}", model=SUB_FB,
         replayed=True, cached=True,
     )
-    _patch_complete(monkeypatch, lambda m: indeterminate if m == SUB else replay)
+    seen: list[str] = []
+
+    def _pick(m):
+        seen.append(m)
+        return indeterminate if m == SUB else replay
+
+    _patch_complete(monkeypatch, _pick)
     res = await assist_json(
         "audit.judge", "x", {}, SCHEMA, user_id="u1", model=SUB, fallback_models=[SUB_FB],
         deadline=time.monotonic() - 60,
     )
-    assert res.ok and res.model == SUB_FB and res.data == {"items": [{"id": "J-001"}]}
+    assert not res.ok and res.model == SUB
+    assert seen == [SUB]
 
 
 @pytest.mark.asyncio

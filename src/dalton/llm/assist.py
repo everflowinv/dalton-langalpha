@@ -395,6 +395,14 @@ async def assist_json(
             f"{schema_json}"
         )
 
+        def _past_deadline() -> bool:
+            return deadline is not None and time.monotonic() >= deadline
+
+        def _rem_timeout_s() -> float:
+            if deadline is None:
+                return timeout_s
+            return min(timeout_s, max(0.0, deadline - time.monotonic()))
+
         comp = await dalton_complete(
             llm_service=llm_service,
             user_id=user_id,
@@ -405,7 +413,7 @@ async def assist_json(
             request_model=resolved_model,
             response_schema=schema,
             slot="background",
-            timeout_s=timeout_s,
+            timeout_s=_rem_timeout_s(),
             deadline=deadline,
             workspace_id=workspace_id,
             thread_id=thread_id,
@@ -426,21 +434,13 @@ async def assist_json(
         unattended_assist_fallback = is_unattended_quota_fallback_enabled()
 
         def _should_fall_back(c: Any, m: str) -> bool:
-            if c.ok:
+            if c.ok or _past_deadline():
                 return False
             if unattended_assist_fallback:
                 return _is_subscription(m) and is_complete_result_quota_or_auth_trigger(c)
             if _is_safe_to_fallback(c):
                 return True
-            # Past the deadline nothing new can be sent, but a fallback may still have a
-            # journalled answer from an earlier run: let the chain look (replay only —
-            # dalton_complete returns without claiming once past its deadline).
-            if own_chain and deadline is not None and time.monotonic() >= deadline:
-                return True
             return own_chain and _is_subscription(m) and _is_timeout_or_rate_limit(c)
-
-        def _past_deadline() -> bool:
-            return deadline is not None and time.monotonic() >= deadline
 
         used_fallback_system_only = False
         if fb_list and _should_fall_back(comp, resolved_model):
@@ -452,6 +452,8 @@ async def assist_json(
             )
             tried_models = {primary_model}
             for fb_cand in fb_list:
+                if _past_deadline():
+                    break
                 if fb_cand in tried_models:
                     continue
                 if unattended_assist_fallback:
@@ -465,26 +467,16 @@ async def assist_json(
                         ignore_custom_models=True,
                         include_any_cooldown=True,
                     )
-                    if not cand_avail.available:
+                    if not cand_avail.available or _past_deadline():
                         continue
                 tried_models.add(fb_cand)
-                if _past_deadline():
-                    # A5: a replay probe, not a model failure. Logging these as
-                    # "switching to fallback" made one over-budget audit print
-                    # three-model DeadlineBeforeSendError failures for a minute.
-                    logger.info(
-                        "[DaltonAssist] task=%s past deadline; probing journal cache only for fallback=%s",
-                        task,
-                        fb_cand,
-                    )
-                else:
-                    logger.info(
-                        "[DaltonAssist] task=%s primary_model=%s failed (%s); switching to assist_fallback=%s",
-                        task,
-                        resolved_model,
-                        comp.error or comp.status,
-                        fb_cand,
-                    )
+                logger.info(
+                    "[DaltonAssist] task=%s primary_model=%s failed (%s); switching to assist_fallback=%s",
+                    task,
+                    resolved_model,
+                    comp.error or comp.status,
+                    fb_cand,
+                )
                 comp_fb = await dalton_complete(
                     llm_service=llm_service,
                     user_id=user_id,
@@ -495,7 +487,7 @@ async def assist_json(
                     request_model=fb_cand,
                     response_schema=schema,
                     slot="background",
-                    timeout_s=timeout_s,
+                    timeout_s=_rem_timeout_s(),
                     deadline=deadline,
                     workspace_id=workspace_id,
                     thread_id=thread_id,
@@ -564,11 +556,13 @@ async def assist_json(
         try:
             parsed = _parse_assist_payload(comp, schema)
         except _STRUCTURED_OUTPUT_ERRORS as parse_exc:
+            # Past the deadline: skip journal DB writes and repair sends.
+            if _past_deadline():
+                raise
             await _mark_parse_failure_non_replayable(comp, parse_exc)
             # One repair send. A different system prompt and scope_ref make a new
-            # journal invocation, so the cached bad JSON is not replayed. Past the
-            # deadline nothing new may be sent. An upstream failure of the repair
-            # call keeps the original parse error_kind.
+            # journal invocation, so the cached bad JSON is not replayed. An upstream
+            # failure of the repair call keeps the original parse error_kind.
             if _past_deadline():
                 raise
             repair_system = (
@@ -596,7 +590,7 @@ async def assist_json(
                     request_model=resolved_model,
                     response_schema=schema,
                     slot="background",
-                    timeout_s=timeout_s,
+                    timeout_s=_rem_timeout_s(),
                     deadline=deadline,
                     workspace_id=workspace_id,
                     thread_id=thread_id,
@@ -651,7 +645,8 @@ async def assist_json(
             try:
                 parsed = _parse_assist_payload(comp, schema)
             except _STRUCTURED_OUTPUT_ERRORS as repair_parse_exc:
-                await _mark_parse_failure_non_replayable(comp, repair_parse_exc)
+                if not _past_deadline():
+                    await _mark_parse_failure_non_replayable(comp, repair_parse_exc)
                 raise
 
         billed_cost = carried_cost + float(comp.cash_usd or 0.0)

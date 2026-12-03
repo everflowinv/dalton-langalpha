@@ -56,7 +56,9 @@ from src.dalton.publish.match import (
     _normalize_cell_coord,
     _normalize_model_spec,
     count_unrecalculated_formulas,
+    parse_model_spec,
     read_model_cell,
+    read_model_sheet_cells,
     values_within_tolerance,
 )
 from src.dalton.publish.numbers import (
@@ -74,7 +76,7 @@ logger = logging.getLogger(__name__)
 
 _PROV_REF_RE = re.compile(r"\bprov:([0-9a-fA-F-]+)\b")
 _MODEL_REF_RE = re.compile(
-    r"\bmodel:([^\s,;)}\]>#!]+\.xlsx[#!]![^\s,;)}\]>]+|[^\s,;)}\]>#!]+\.xlsx[#!][^\s,;)}\]>]+!\$?[A-Za-z]{1,3}\$?\d+)\b",
+    r"\bmodel:([^\s,;)}\]>#!]+\.xlsx[#!][^\n,;)}\]>（(]+?!\$?[A-Za-z]{1,3}\$?\d+|[^\s,;)}\]>#!]+\.xlsx[#!][^\s,;)}\]>#（(]+)",
     re.IGNORECASE,
 )
 
@@ -197,23 +199,13 @@ async def _load_referenced_model_cells(
     cells_out: dict[str, dict[str, Any]] = {}
 
     for m_spec in specs:
-        if "#" in m_spec:
-            xlsx_path, sheet_cell = m_spec.split("#", 1)
-        elif "!" in m_spec:
-            xlsx_path, sheet_cell = m_spec.split("!", 1)
-        else:
+        xlsx_path, sheet_name, cell_coord = parse_model_spec(m_spec)
+        if not xlsx_path or (not sheet_name and not cell_coord):
             continue
-        xlsx_path = xlsx_path.strip()
-        sheet_cell = sheet_cell.strip()
-        if not xlsx_path or not sheet_cell:
-            continue
-        if "!" in sheet_cell:
-            sheet_name, cell_coord = sheet_cell.split("!", 1)
-        else:
-            sheet_name, cell_coord = "", sheet_cell
-        norm_coord = _normalize_cell_coord(cell_coord)
+        sheet_cell = f"{sheet_name}!{cell_coord}" if (sheet_name and cell_coord) else (cell_coord or sheet_name)
+        norm_coord = _normalize_cell_coord(cell_coord) if cell_coord else ""
         norm_sheet_cell = (
-            f"{sheet_name.strip()}!{norm_coord}" if sheet_name.strip() else norm_coord
+            f"{sheet_name}!{norm_coord}" if (sheet_name and norm_coord) else (norm_coord or sheet_name)
         )
         if xlsx_path not in xlsx_cache:
             xlsx_cache[xlsx_path] = await _read_optional_bytes(backend, xlsx_path)
@@ -237,11 +229,74 @@ async def _load_referenced_model_cells(
             cells_out[_normalize_model_spec(m_spec)] = dl_err
             cells_out[xlsx_path] = dl_err
             continue
+        file_sha = hashlib.sha256(xlsx_bytes).hexdigest()
+        if not norm_coord and sheet_name:
+            # Sheet-only reference (`model:<path>!<Sheet>` or `#<Sheet>`): load all cached numeric cells on that sheet.
+            resolved_sh, sheet_cells, sh_err = await asyncio.to_thread(
+                read_model_sheet_cells, xlsx_bytes, sheet_name
+            )
+            if sh_err is not None:
+                err_entry: dict[str, Any] = {
+                    "value": None,
+                    "unit": "",
+                    "period": "",
+                    "metric": "",
+                    "recalculated": recalc,
+                    "sha256": file_sha,
+                    "file_sha256": file_sha,
+                    "from_xlsx": True,
+                    "error": sh_err,
+                }
+                cells_out[f"{xlsx_path}#{sheet_name}"] = err_entry
+                cells_out[m_spec] = err_entry
+                cells_out[_normalize_model_spec(m_spec)] = err_entry
+                if "读取失败" in sh_err or "没有可用工作表" in sh_err or "模型文件为空" in sh_err:
+                    cells_out[xlsx_path] = err_entry
+                continue
+            cell_keys: list[str] = []
+            for sc in sheet_cells:
+                coord_i = str(sc["coord"])
+                ckey = f"{xlsx_path}#{resolved_sh}!{coord_i}"
+                cell_keys.append(ckey)
+                cells_out.setdefault(
+                    ckey,
+                    {
+                        "value": sc["value"],
+                        "unit": sc["unit"],
+                        "currency": sc["currency"],
+                        "stored_as_ratio": sc["stored_as_ratio"],
+                        "pct_from_number_format": sc["pct_from_number_format"],
+                        "unit_conflict_warning": sc["unit_conflict_warning"],
+                        "row_label": sc["row_label"],
+                        "col_label": sc["col_label"],
+                        "sheet_unit_note": sc["sheet_unit_note"],
+                        "period": sc["period"],
+                        "metric": sc["metric"],
+                        "recalculated": recalc,
+                        "sha256": file_sha,
+                        "file_sha256": file_sha,
+                        "from_xlsx": True,
+                    },
+                )
+            sheet_idx_entry: dict[str, Any] = {
+                "sheet_ref": True,
+                "sheet_name": resolved_sh,
+                "xlsx_path": xlsx_path,
+                "cell_keys": cell_keys,
+                "recalculated": recalc,
+                "sha256": file_sha,
+                "file_sha256": file_sha,
+                "from_xlsx": True,
+            }
+            cells_out[f"{xlsx_path}#{sheet_name}"] = sheet_idx_entry
+            cells_out[f"{xlsx_path}#{resolved_sh}"] = sheet_idx_entry
+            cells_out[m_spec] = sheet_idx_entry
+            cells_out[_normalize_model_spec(m_spec)] = sheet_idx_entry
+            continue
         cell_read = await asyncio.to_thread(
             read_model_cell, xlsx_bytes, sheet_name, cell_coord
         )
         val, unit_hint, err = cell_read
-        file_sha = hashlib.sha256(xlsx_bytes).hexdigest()
         if (
             err is not None
             or val is None

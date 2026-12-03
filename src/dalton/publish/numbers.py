@@ -264,6 +264,34 @@ _DUPLICATE_CITATION_TARGET = "__DUPLICATE_CITATION__"
 _CITATION_SECTION_HEADING_RE = re.compile(r"^##\s+引用\s*$")
 _CITATION_ANY_HEADING_RE = re.compile(r"^##\s+引用")
 _TOP_HEADING_RE = re.compile(r"^#{1,2}\s+")
+_MODEL_FN_CELL_RE = re.compile(
+    r"^(model:[^\s,;)}\]>#!]+\.xlsx[#!][^（(\n—–]+?!\$?[A-Za-z]{1,3}\$?\d+)(?=$|[\s（(，,;；—–`])",
+    re.IGNORECASE,
+)
+_MODEL_FN_SHEET_RE = re.compile(
+    r"^(model:[^\s,;)}\]>#!]+\.xlsx[#!][^\n（(，,;；—–`]+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_footnote_target_token(raw_rhs: str) -> str:
+    """Extract the citation target token from a footnote definition RHS, preserving spaces in Excel sheet names."""
+    rhs = (raw_rhs or "").strip()
+    if not rhs:
+        return ""
+    if rhs.startswith("`"):
+        end_bt = rhs.find("`", 1)
+        if end_bt > 1:
+            return rhs[1:end_bt].strip()
+    if rhs.lower().startswith("model:"):
+        if m_cell := _MODEL_FN_CELL_RE.match(rhs):
+            return m_cell.group(1).strip().strip("`")
+        if m_sheet := _MODEL_FN_SHEET_RE.match(rhs):
+            tok = m_sheet.group(1).strip().strip("`")
+            # Strip trailing inline commentary after a separator or space + non-ASCII description
+            tok = re.split(r"\s+(?:[-–—:]|[\u4e00-\u9fff])", tok, maxsplit=1)[0].strip()
+            return tok
+    return re.split(r"[\s（(]", rhs, maxsplit=1)[0].strip().strip("`")
 
 
 def _parse_footnote_namespaces_with_status(markdown_text: str) -> tuple[dict[str, str], dict[str, str], bool]:
@@ -300,7 +328,7 @@ def _parse_footnote_namespaces_with_status(markdown_text: str) -> tuple[dict[str
         if not m:
             continue
         fn_id = re.sub(r"\s+", "", m.group(1).strip()) if is_cit else m.group(1).strip()
-        target_tok = re.split(r"[\s（(]", m.group(2).strip(), maxsplit=1)[0].strip().strip("`")
+        target_tok = _extract_footnote_target_token(m.group(2))
         ns = citation_table if is_cit else traditional_footnotes
         if fn_id in ns:
             if ns[fn_id] == _DUPLICATE_CITATION_TARGET or ns[fn_id] != target_tok:

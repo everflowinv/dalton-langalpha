@@ -269,12 +269,12 @@ async def test_dalton_complete_past_deadline_never_claims_or_fails_journal(
 
 
 @pytest.mark.asyncio
-async def test_assist_past_deadline_walks_fallbacks_as_cache_probe(
+async def test_assist_past_deadline_stops_fallback_queries(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Past the deadline the fallback chain still looks for journalled answers,
-    but logs a cache probe — not a three-model failure switch."""
+    """Round 10 B6: Past the deadline, assist_json must stop querying fallback models
+    (only primary runs / checks cache, zero fallback calls or fallback-switch logs)."""
     import logging
 
     from src.dalton.llm import assist as assist_mod
@@ -315,13 +315,10 @@ async def test_assist_past_deadline_walks_fallbacks_as_cache_probe(
             deadline=time.monotonic() - 1.0,
         )
     assert res.ok is False
-    # Every fallback was probed (journal replay), not skipped…
-    assert dbl.await_count == 3
-    # …and the logs say cache probe, not "switching to assist_fallback".
+    # Past deadline: fallback models are NOT queried at all.
+    assert dbl.await_count == 1
     switching = [r for r in caplog.records if "switching to assist_fallback" in r.message]
-    probing = [r for r in caplog.records if "probing journal cache only" in r.message]
     assert not switching
-    assert len(probing) == 2
 
 
 def test_audit_extract_and_match_task_shapes() -> None:

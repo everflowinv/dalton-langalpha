@@ -21,11 +21,13 @@ from src.dalton.publish.numbers import (
 )
 
 # Recall-only synonym table (never used for final caliber adjudication).
+# Each group contains strictly same-caliber synonyms only (never mix FCF/OCF, cash/debt, DAU/MAU, TP/close price).
 DEFAULT_METRIC_ALIASES: dict[str, list[str]] = {
     "revenue": ["revenue", "revenues", "total revenue", "sales", "营收", "总营收", "收入", "营业收入", "总收入", "销售额"],
     "subscription_revenue": ["subscription revenue", "订阅收入", "订阅营收"],
-    "arr": ["arr", "annual recurring revenue", "net new arr", "年度经常性收入", "净新增arr", "期末arr"],
-    "ad_revenue": ["ad revenue", "advertising revenue", "广告收入", "广告营收"],
+    "arr": ["arr", "annual recurring revenue", "年度经常性收入", "期末arr"],
+    "net_new_arr": ["net new arr", "净新增arr"],
+    "ad_revenue": ["ad revenue", "advertising revenue", "广告收入", "广告营收", "线上营销收入", "线上营销服务收入"],
     "aws_revenue": ["aws revenue", "aws 收入", "aws 营收", "aws"],
     "cloud_revenue": ["cloud revenue", "google cloud", "云收入", "云业务收入", "azure"],
     "gross_profit": ["gross profit", "毛利", "毛利润"],
@@ -37,18 +39,31 @@ DEFAULT_METRIC_ALIASES: dict[str, list[str]] = {
     "net_margin": ["net margin", "净利率", "净利润率"],
     "eps": ["eps", "diluted eps", "每股收益", "摊薄每股收益", "gaap eps", "non-gaap eps"],
     "capex": ["capex", "capital expenditure", "capital expenditures", "资本开支", "资本支出"],
-    "fcf": ["fcf", "free cash flow", "自由现金流", "经营现金流", "operating cash flow"],
-    "cash_debt": ["cash", "cash and cash equivalents", "net cash", "total debt", "现金", "净现金", "货币资金", "有息负债", "总负债"],
-    "dap": ["dap", "dau", "mau", "family dap", "日活", "月活", "日活跃用户", "月活跃用户"],
-    "retention": ["nrr", "ndr", "net retention", "dollar-based net retention", "gross retention", "留存率", "净留存", "续费率"],
+    "fcf": ["fcf", "free cash flow", "自由现金流"],
+    "ocf": ["ocf", "operating cash flow", "经营现金流", "经营活动现金流", "经营性现金流"],
+    "cash": ["cash", "cash and cash equivalents", "现金", "现金及现金等价物", "货币资金"],
+    "net_cash": ["net cash", "净现金"],
+    "total_debt": ["total debt", "有息负债", "总负债", "总债务"],
+    "dau": ["dau", "dap", "family dap", "日活", "日活跃用户"],
+    "mau": ["mau", "月活", "月活跃用户"],
+    "net_retention": ["nrr", "ndr", "net retention", "dollar-based net retention", "净留存"],
+    "gross_retention": ["gross retention", "总留存", "续费率", "留存率"],
     "gmv": ["gmv", "gross merchandise volume", "交易总额", "电商gmv"],
-    "backlog": ["backlog", "rpo", "remaining performance obligation", "在手订单", "新增订单", "订单"],
-    "pe": ["p/e", "pe", "市盈率", "估值倍数"],
-    "ps_pb_ev": ["p/s", "ps", "p/b", "pb", "ev/ebitda", "ev/sales", "ev/revenue", "市销率", "市净率", "企业价值倍数"],
-    "roe_roic": ["roe", "roic", "roa", "净资产收益率", "投入资本回报率"],
-    "dividend": ["dividend", "dividend yield", "payout ratio", "股息", "股息率", "分红", "派息率", "每股股息"],
+    "backlog": ["backlog", "rpo", "remaining performance obligation", "在手订单"],
+    "pe": ["p/e", "pe", "市盈率"],
+    "ps": ["p/s", "ps", "市销率"],
+    "pb": ["p/b", "pb", "市净率"],
+    "ev_ebitda": ["ev/ebitda", "企业价值倍数"],
+    "ev_sales": ["ev/sales", "ev/revenue"],
+    "roe": ["roe", "净资产收益率"],
+    "roic": ["roic", "投入资本回报率"],
+    "roa": ["roa", "总资产收益率"],
+    "dividend": ["dividend", "股息", "分红", "每股股息"],
+    "dividend_yield": ["dividend yield", "股息率"],
+    "payout_ratio": ["payout ratio", "派息率"],
     "shares": ["shares", "diluted shares", "total shares", "总股本", "股本", "流通股"],
-    "target_price": ["target price", "tp", "目标价", "收盘价", "基准价", "股价"],
+    "target_price": ["target price", "tp", "目标价"],
+    "share_price": ["share price", "closing price", "收盘价", "基准价", "股价", "现价"],
     "irr": ["irr", "内部收益率", "预期回报率"],
     "rd_expense": ["r&d", "research and development", "研发费用", "研发开支", "研发支出", "研发投入"],
     "sm_expense": ["s&m", "sales and marketing", "销售及营销费用", "销售费用", "营销费用"],
@@ -117,6 +132,7 @@ class MatchOutcome:
     unverified_category: str = ""
     broken_ref_keys: list[str] = dataclasses.field(default_factory=list)
     incomplete_reason: str = ""
+    allow_judge_fallback: bool = False
 
 
 def _is_legacy_thesis_evidence(ev: dict[str, Any]) -> bool:
@@ -181,6 +197,10 @@ def _is_draft_provenance_record(prec: dict[str, Any], draft_path: str = "") -> b
 def _alias_in_metric(alias_low: str, metric_low: str) -> bool:
     if not alias_low or not metric_low:
         return False
+    if alias_low == "cash":
+        return bool(re.search(r"(?<![a-z0-9])(?<!net\s)cash(?![a-z0-9])(?!\s+flow\b)", metric_low))
+    if alias_low == "现金":
+        return bool(re.search(r"(?<!净)现金(?!流)", metric_low))
     prefix = r"(?<![a-z0-9])" if alias_low[0].isascii() and alias_low[0].isalnum() else ""
     suffix = r"(?![a-z0-9])" if alias_low[-1].isascii() and alias_low[-1].isalnum() else ""
     return bool(re.search(f"{prefix}{re.escape(alias_low)}{suffix}", metric_low)) if (prefix or suffix) else (alias_low in metric_low)
@@ -195,7 +215,7 @@ def _infer_currency_from_text(text: str) -> str | None:
         found.add("HKD")
     if re.search(r"(?:美元|\busd\b|us\$|(?<![a-z])\$)", re.sub(r"hk\$", " ", s)):
         found.add("USD")
-    if re.search(r"(?:人民币|亿元|百万元|万元|元/股|\bcny\b|\brmb\b|[¥￥]|(?<![美港多纪单])元(?![素年旦气件]))", s):
+    if re.search(r"(?:人民币|亿元|百万元|万元|(?<![美港])元/股|\bcny\b|\brmb\b|[¥￥]|(?<![美港多纪单])元(?![素年旦气件]))", s):
         found.add("CNY")
     return next(iter(found)) if len(found) == 1 else None
 
@@ -454,6 +474,9 @@ def _parse_unit_from_label_text(text: str) -> str | None:
     low, currency = s.lower(), _infer_currency_from_text(s)
     if re.search(r"(?:美元/股|港元/股|港币/股|人民币/股|元/股|\$/sh(?:are)?\b|us\$/sh(?:are)?\b|hk\$/sh(?:are)?\b|(?:usd|hkd|cny|rmb)/sh(?:are)?\b|per\s+share\b|/sh(?:are)?\b|每股)", low):
         return _PerShareUnit("per_share", currency=currency)
+    if m_canon := re.search(r"\b(usd|hkd|cny|rmb)_(100mn|bn|mn)\b", low):
+        c_code = "CNY" if m_canon.group(1) == "rmb" else m_canon.group(1).upper()
+        return f"{c_code}_{m_canon.group(2)}"
     if re.search(r"(?:\bbps\b|\bbp\b|基点)", low):
         return "bp"
     if low in ("%", "pct") or re.search(r"(?:[（\(\[【]\s*(?:%|pct)\s*[）\)\]】]|单位\s*[：:]\s*(?:%|pct\b))", low):
@@ -524,18 +547,43 @@ def _normalize_cell_coord(cell: str) -> str:
     return re.sub(r"[\s$]+", "", (cell or "")).upper()
 
 
-def _normalize_model_spec(m_spec: str) -> str:
+def parse_model_spec(m_spec: str) -> tuple[str, str, str]:
+    """Parse ``<xlsx_path>[#!<Sheet>][!<Cell>]`` into ``(xlsx_path, sheet_name, cell_coord)``.
+
+    Distinguishes cell references (``model.xlsx#B12`` or ``model.xlsx#Valuation Summary!C22``)
+    from sheet-only references (``model.xlsx!Valuation`` or ``model.xlsx#Valuation Summary``).
+    """
     s = (m_spec or "").strip()
     if "#" in s:
         path_part, rest = s.split("#", 1)
     elif "!" in s:
         path_part, rest = s.split("!", 1)
     else:
-        return s
+        return s, "", ""
+    xlsx_path = path_part.strip()
+    rest = rest.strip()
+    if not rest:
+        return xlsx_path, "", ""
     if "!" in rest:
         sh, coord = rest.split("!", 1)
-        return f"{path_part.strip()}#{sh.strip()}!{_normalize_cell_coord(coord)}"
-    return f"{path_part.strip()}#{_normalize_cell_coord(rest)}"
+        return xlsx_path, sh.strip().strip("'\""), _normalize_cell_coord(coord)
+    norm_cand = _normalize_cell_coord(rest)
+    if _split_cell_coord(norm_cand) is not None:
+        return xlsx_path, "", norm_cand
+    return xlsx_path, rest.strip().strip("'\""), ""
+
+
+def _normalize_model_spec(m_spec: str) -> str:
+    xlsx_path, sh, coord = parse_model_spec(m_spec)
+    if not xlsx_path:
+        return (m_spec or "").strip()
+    if sh and coord:
+        return f"{xlsx_path}#{sh}!{coord}"
+    if coord:
+        return f"{xlsx_path}#{coord}"
+    if sh:
+        return f"{xlsx_path}#{sh}"
+    return xlsx_path
 
 
 def _split_cell_coord(coord: str) -> tuple[int, int] | None:
@@ -758,6 +806,169 @@ def _infer_xml_cell_context(
     return resolved_unit, False, None, row_label, col_label, sheet_unit_note
 
 
+def _resolve_sheet_match(sheet_query: str, sheets: list[tuple[str, str]]) -> tuple[str, str] | None:
+    """Resolve ``sheet_query`` against workbook sheets by exact, case-insensitive, or unique prefix match."""
+    q = (sheet_query or "").strip().strip("'\"")
+    if not q or not sheets:
+        return None
+    for sname, spath in sheets:
+        if sname == q:
+            return sname, spath
+    q_low = q.lower()
+    for sname, spath in sheets:
+        if sname.lower() == q_low:
+            return sname, spath
+    pfx_matches = [(sname, spath) for sname, spath in sheets if sname.lower().startswith(q_low)]
+    if len(pfx_matches) == 1:
+        return pfx_matches[0]
+    return None
+
+
+def _infer_period_and_metric_from_headers(row_label: str, col_label: str) -> tuple[str, str]:
+    inferred_period = ""
+    for hdr_text in (col_label, row_label):
+        if not hdr_text:
+            continue
+        pm = _PERIOD_TOKEN_RE.search(hdr_text)
+        if pm:
+            inferred_period = normalize_period(pm.group(1))
+            break
+        m_yr = re.search(r"\b((?:19|20)\d{2})\b", hdr_text)
+        if m_yr:
+            inferred_period = f"FY{m_yr.group(1)}"
+            break
+    inferred_metric = row_label or (col_label if not inferred_period else "")
+    return inferred_period, inferred_metric
+
+
+def read_model_sheet_cells(raw_bytes: bytes, sheet: str) -> tuple[str, list[dict[str, Any]], str | None]:
+    """Read all cached numeric cells and their row/col header metadata from one worksheet using stdlib only."""
+    try:
+        sheet_name = (sheet or "").strip().strip("'\"")
+        if not sheet_name:
+            return "", [], "模型工作表名为空"
+        if not raw_bytes:
+            return "", [], "模型文件为空"
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            sheets = _resolve_workbook_sheets(zf)
+            if not sheets:
+                return "", [], "模型文件中没有可用工作表"
+            matched = _resolve_sheet_match(sheet_name, sheets)
+            if matched is None:
+                return "", [], f"模型文件中没有工作表 {sheet_name}"
+            resolved_sheet, target_ws_path = matched
+            shared_strings, xf_formats = _load_shared_strings(zf), _load_style_num_formats(zf)
+            cells = _parse_worksheet_cells(zf.read(target_ws_path))
+
+            # Precompute header text and unit hints once per row / column / sheet for O(N) sheet scans.
+            row_labels_map: dict[int, tuple[str, str | None]] = {}
+            col_labels_map: dict[int, tuple[str, str | None]] = {}
+            sheet_unit_note = ""
+            sheet_unit: str | None = None
+
+            decoded_cache: dict[str, tuple[float | str | bool | None, str | None]] = {}
+
+            def _dec(coord: str, elem: ET.Element) -> tuple[float | str | bool | None, str | None]:
+                if coord not in decoded_cache:
+                    decoded_cache[coord] = _decode_cell_element(elem, shared_strings, f"{resolved_sheet}!{coord}")
+                return decoded_cache[coord]
+
+            coords_by_rc: list[tuple[int, int, str, ET.Element]] = []
+            rows_present: set[int] = set()
+            cols_present: set[int] = set()
+            for coord, c_elem in cells.items():
+                if (rc := _split_cell_coord(coord)) is not None:
+                    r_i, c_i = rc
+                    coords_by_rc.append((r_i, c_i, coord, c_elem))
+                    rows_present.add(r_i)
+                    cols_present.add(c_i)
+
+            for r in range(1, 6):
+                for c in range(1, 4):
+                    h_coord = f"{_col_idx_to_letters(c)}{r}"
+                    if (h_elem := cells.get(h_coord)) is not None:
+                        h_val, h_err = _dec(h_coord, h_elem)
+                        if h_err is None and isinstance(h_val, str) and h_val.strip():
+                            if u := _parse_sheet_level_unit_note(h_val):
+                                sheet_unit_note = h_val.strip()
+                                sheet_unit = u
+                                break
+                if sheet_unit_note:
+                    break
+
+            for r_i in rows_present:
+                r_lbls: list[str] = []
+                r_unit: str | None = None
+                for c in range(1, 4):
+                    h_coord = f"{_col_idx_to_letters(c)}{r_i}"
+                    if (h_elem := cells.get(h_coord)) is not None:
+                        h_val, h_err = _dec(h_coord, h_elem)
+                        if h_err is None and isinstance(h_val, str) and h_val.strip():
+                            r_lbls.append(h_val.strip())
+                            r_unit = r_unit or _parse_unit_from_label_text(h_val.strip())
+                row_labels_map[r_i] = (" / ".join(dict.fromkeys(r_lbls)), r_unit)
+
+            for c_i in cols_present:
+                c_lbls: list[str] = []
+                c_unit: str | None = None
+                c_letters = _col_idx_to_letters(c_i)
+                for r in range(1, 6):
+                    h_coord = f"{c_letters}{r}"
+                    if (h_elem := cells.get(h_coord)) is not None:
+                        h_val, h_err = _dec(h_coord, h_elem)
+                        if h_err is None and isinstance(h_val, str) and h_val.strip():
+                            c_lbls.append(h_val.strip())
+                            c_unit = c_unit or _parse_unit_from_label_text(h_val.strip())
+                        elif h_err is None and isinstance(h_val, (int, float)) and not isinstance(h_val, bool):
+                            iv = int(h_val)
+                            if float(iv) == float(h_val) and 1900 <= iv <= 2100:
+                                c_lbls.append(str(iv))
+                col_labels_map[c_i] = (" / ".join(dict.fromkeys(c_lbls)), c_unit)
+
+            out_cells: list[dict[str, Any]] = []
+            coords_by_rc.sort(key=lambda t: (t[0], t[1]))
+            for r_i, c_i, coord, c_elem in coords_by_rc:
+                val, err = _dec(coord, c_elem)
+                if err is not None or val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+                    continue
+                # Skip pure calendar-year integers sitting in top column-header rows.
+                if r_i <= 5 and float(int(val)) == float(val) and 1900 <= int(val) <= 2100:
+                    continue
+                row_label, r_unit = row_labels_map.get(r_i, ("", None))
+                col_label, c_unit = col_labels_map.get(c_i, ("", None))
+                stored_as_ratio = _cell_stored_as_ratio(c_elem, xf_formats)
+                label_unit = r_unit or c_unit or sheet_unit
+                if stored_as_ratio:
+                    unit_hint: str | None = _PctNumberFormatUnit("pct")
+                    warn = UNIT_FORMAT_CONFLICT_WARNING if (label_unit is not None and label_unit != "pct") else None
+                else:
+                    unit_hint = label_unit
+                    if unit_hint is None and (s_attr := (c_elem.attrib.get("s") or "").strip()).isdigit() and 0 <= int(s_attr) < len(xf_formats):
+                        unit_hint = _parse_unit_from_number_format(xf_formats[int(s_attr)])
+                    warn = None
+                eff_unit: str = "pct" if stored_as_ratio else (unit_hint if unit_hint else "")
+                cell_currency = None if stored_as_ratio else getattr(unit_hint, "currency", None)
+                inferred_period, inferred_metric = _infer_period_and_metric_from_headers(row_label, col_label)
+                out_cells.append({
+                    "coord": coord,
+                    "sheet_name": resolved_sheet,
+                    "value": float(val),
+                    "unit": eff_unit,
+                    "currency": cell_currency,
+                    "stored_as_ratio": stored_as_ratio,
+                    "pct_from_number_format": stored_as_ratio,
+                    "unit_conflict_warning": warn,
+                    "row_label": row_label,
+                    "col_label": col_label,
+                    "sheet_unit_note": sheet_unit_note,
+                    "period": inferred_period,
+                    "metric": inferred_metric,
+                })
+            return resolved_sheet, out_cells, None
+    except Exception as e:
+        return "", [], f"模型工作表读取失败：{e}"
+
+
 def read_model_cell(raw_bytes: bytes, sheet: str, cell: str) -> ModelCellReadResult:
     """Read value, unit hint, row/col headers, sheet unit note, and error from an ``.xlsx`` cell using stdlib only."""
     try:
@@ -770,13 +981,10 @@ def read_model_cell(raw_bytes: bytes, sheet: str, cell: str) -> ModelCellReadRes
             sheets = _resolve_workbook_sheets(zf)
             target_ws_path, resolved_sheet = "", sheet_name
             if sheet_name:
-                for sname, spath in sheets:
-                    if sname == sheet_name or (not target_ws_path and sname.lower() == sheet_name.lower()):
-                        target_ws_path, resolved_sheet = spath, sname
-                        if sname == sheet_name:
-                            break
-                if not target_ws_path:
+                matched = _resolve_sheet_match(sheet_name, sheets)
+                if matched is None:
                     return ModelCellReadResult(None, None, f"模型文件中没有工作表 {sheet_name}")
+                resolved_sheet, target_ws_path = matched
             elif sheets:
                 resolved_sheet, target_ws_path = sheets[0]
             else:
@@ -907,16 +1115,73 @@ def _merge_model_cells_with_models_doc(
 
 
 # ---------------------------------------------------------------------------
-# Deterministic citation existence & readability check
+# Unified citation target resolution (shared by pre-check and candidate recall)
 # ---------------------------------------------------------------------------
 
+_SCOPED_FACTS_TARGET_RE = re.compile(r"^(?:[\w./-]+[./])?facts\.md#", re.IGNORECASE)
+_SHEET_MODEL_CELL_LIMIT = 12
 
-def _broken(fig: ExtractedFigure, hint: str, keys: list[str] | None = None) -> MatchOutcome:
-    return MatchOutcome(figure=fig, matched=False, reason="unverified", hint=hint, lock_unverified=True, unverified_category="来源不可读", broken_ref_keys=list(keys or ()))
+
+@dataclasses.dataclass
+class ResolvedCitationTargets:
+    """Single source of truth for resolving a figure's explicit citations (pre-check + recall)."""
+
+    evidence_ids: list[str] = dataclasses.field(default_factory=list)
+    prov_ids: list[str] = dataclasses.field(default_factory=list)
+    model_specs: list[str] = dataclasses.field(default_factory=list)
+    model_sheets: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+    facts_keys: list[str] = dataclasses.field(default_factory=list)
+    broken_hints: list[str] = dataclasses.field(default_factory=list)
+    broken_keys: list[str] = dataclasses.field(default_factory=list)
+    uncertain_hints: list[str] = dataclasses.field(default_factory=list)
+    hard_locked: bool = False
+    has_structured_target: bool = False
+    has_any_broken: bool = False
+
+    @property
+    def has_resolved_source(self) -> bool:
+        return bool(
+            self.evidence_ids
+            or self.prov_ids
+            or self.model_specs
+            or self.model_sheets
+            or self.facts_keys
+        )
+
+
+def _is_structured_citation_target(target: str) -> bool:
+    t = (target or "").strip()
+    return t.startswith(("evidence:", "model:", "prov:", "f:")) or bool(_SCOPED_FACTS_TARGET_RE.match(t))
+
+
+def _broken(
+    fig: ExtractedFigure,
+    hint: str,
+    keys: list[str] | None = None,
+    *,
+    allow_judge_fallback: bool = False,
+) -> MatchOutcome:
+    return MatchOutcome(
+        figure=fig,
+        matched=False,
+        reason="unverified",
+        hint=hint,
+        lock_unverified=True,
+        unverified_category="来源不可读",
+        broken_ref_keys=list(keys or ()),
+        allow_judge_fallback=allow_judge_fallback,
+    )
 
 
 def _source_read_uncertain(fig: ExtractedFigure, hint: str) -> MatchOutcome:
-    return MatchOutcome(figure=fig, matched=False, reason="uncertain", hint=hint, lock_unverified=True, incomplete_reason="source_read_error")
+    return MatchOutcome(
+        figure=fig,
+        matched=False,
+        reason="uncertain",
+        hint=hint,
+        lock_unverified=True,
+        incomplete_reason="source_read_error",
+    )
 
 
 def resolve_provenance_target(
@@ -942,82 +1207,250 @@ def resolve_provenance_target(
     return None, None
 
 
-def _check_target_exists(
-    fig: ExtractedFigure, target_ref: str, *,
-    evidence_by_id: dict[str, dict[str, Any]], prov_map: dict[str, dict[str, Any]],
-    facts_map: dict[str, dict[str, Any]], cells_map: dict[str, dict[str, Any]],
-    draft_path: str = "", _visited: set[str] | None = None, _scoped_path: str | None = None,
+def _match_sheet_in_cells_map(
+    xlsx_path: str, sheet_query: str, cells_map: dict[str, dict[str, Any]]
+) -> tuple[str, bool, str | None]:
+    """Resolve a sheet-only ``model:<path>[#!<Sheet>]`` against ``cells_map``.
+
+    Returns ``(resolved_sheet_name, is_recalculated_false, error_msg)``.
+    """
+    norm_xp = _normalize_vpath(xlsx_path)
+    q = (sheet_query or "").strip().strip("'\"")
+    if not norm_xp or not q:
+        return "", False, None
+
+    # 1. Explicit sheet_ref entry loaded from .xlsx
+    for cand_k in (f"{xlsx_path}#{q}", f"{xlsx_path}!{q}", _normalize_model_spec(f"{xlsx_path}#{q}")):
+        entry = cells_map.get(cand_k)
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("error"):
+            return "", False, str(entry["error"])
+        if entry.get("recalculated") is False:
+            return "", True, None
+        if entry.get("sheet_ref") and entry.get("sheet_name"):
+            return str(entry["sheet_name"]), False, None
+
+    # 2. Match against individual cells present in cells_map for this workbook
+    available_sheets: dict[str, bool] = {}
+    for k, ci in cells_map.items():
+        if not isinstance(ci, dict) or ci.get("error") or ci.get("sheet_ref") or ci.get("value") is None:
+            continue
+        c_xp, c_sh, c_coord = parse_model_spec(k)
+        if _normalize_vpath(c_xp) != norm_xp or not c_sh or not c_coord:
+            continue
+        recalc_ok = ci.get("recalculated") is not False
+        available_sheets[c_sh] = available_sheets.get(c_sh, True) and recalc_ok
+    if not available_sheets:
+        # Check if workbook file itself failed to read
+        file_err = cells_map.get(xlsx_path)
+        if isinstance(file_err, dict) and file_err.get("error"):
+            return "", False, str(file_err["error"])
+        return "", False, None
+
+    matched = _resolve_sheet_match(q, [(sh, sh) for sh in available_sheets])
+    if matched is None:
+        return "", False, None
+    resolved_sh = matched[0]
+    if not available_sheets[resolved_sh]:
+        return "", True, None
+    return resolved_sh, False, None
+
+
+def resolve_citation_targets(
+    fig: ExtractedFigure,
+    *,
+    evidence_by_id: dict[str, dict[str, Any]],
+    prov_map: dict[str, dict[str, Any]],
+    facts_map: dict[str, dict[str, Any]],
+    cells_map: dict[str, dict[str, Any]],
+    draft_path: str = "",
     source_read_errors: dict[str, Any] | None = None,
-) -> MatchOutcome | None:
-    if target_ref.startswith("f:") or re.match(r"^(?:[\w./-]+[./])?facts\.md#", target_ref, re.IGNORECASE):
-        raw_ref = target_ref[2:].strip() if target_ref.startswith("f:") else target_ref.strip()
-        exp_path = _scoped_path
-        if "#" in raw_ref:
-            raw_p, fid = raw_ref.split("#", 1)
-            fid = fid.strip()
-            if raw_p.strip().startswith("/"):
-                return _broken(fig, f"脚注 {target_ref} 用了绝对路径；facts 台账引用请写工作区相对路径")
-            norm_p = posixpath.normpath(raw_p.strip()).removeprefix("./")
-            exp_path = norm_p if norm_p not in ("", ".") else "facts.md"
-        else:
-            fid = raw_ref
-        lookup_key = f"{exp_path}#{fid}" if exp_path else fid
-        visited = set(_visited or ())
-        if lookup_key in visited:
-            return _broken(fig, f"事实台账条目 {lookup_key} 存在循环引用（{target_ref}）")
-        visited.add(lookup_key)
-        frow = facts_map.get(lookup_key) if exp_path else (facts_map.get(fid) if facts_map.get(fid) and not facts_map[fid].get("scoped_only") else None)
-        if not frow:
-            return _broken(fig, f"事实台账中没有条目 {lookup_key}，请检查引用的键名和对应的 facts.md 文件", [f"f:{lookup_key}"])
-        ref_str = str(frow.get("ref") or "").strip()
-        if ref_str.startswith(("evidence:", "model:", "prov:", "f:")) or re.match(r"^(?:[\w./-]+[./])?facts\.md#", ref_str, re.IGNORECASE):
-            return _check_target_exists(
-                fig, ref_str, evidence_by_id=evidence_by_id, prov_map=prov_map, facts_map=facts_map,
-                cells_map=cells_map, draft_path=draft_path, _visited=visited, _scoped_path=exp_path,
-                source_read_errors=source_read_errors,
-            )
-        return _broken(fig, f"事实台账条目 {lookup_key} 没有可用的数值") if frow.get("value") is None else None
+) -> ResolvedCitationTargets:
+    """Resolve all explicit citations of ``fig`` once so pre-check and recall share identical semantics."""
+    res = ResolvedCitationTargets()
 
-    if target_ref.startswith("evidence:"):
-        eid = target_ref.split(":", 1)[1].strip()
-        ev = evidence_by_id.get(eid)
-        if not ev:
-            norm_eid = eid.replace("-", "").upper()
-            for k_id, v_ev in evidence_by_id.items():
-                if k_id.replace("-", "").upper() == norm_eid:
-                    ev, eid = v_ev, k_id
-                    break
-        if not ev:
-            if (source_read_errors or {}).get("thesis"):
-                return _source_read_uncertain(fig, f"证据库（thesis）读取失败，无法确认 {target_ref} — 交由 PM 决定")
-            return _broken(fig, f"Evidence {eid} not found in thesis.json", [f"evidence:{eid}"])
-        if _is_legacy_thesis_evidence(ev):
-            return _broken(fig, "旧认知中的说法，尚未用原始来源核实")
-        if _is_draft_self_ref(_extract_evidence_ref_path(ev), draft_path) and not (ev.get("figures") or []):
-            return _broken(fig, f"证据 {eid} 的来源指向草稿自身，不能用于核实")
-        return None
+    def _add_unique(lst: list[Any], val: Any) -> None:
+        if val not in lst:
+            lst.append(val)
 
-    if target_ref.startswith("model:"):
-        m_spec = target_ref.split(":", 1)[1].strip()
-        ci = cells_map.get(m_spec) or cells_map.get(_normalize_model_spec(m_spec)) or cells_map.get(m_spec.replace("!", "#", 1)) or cells_map.get(m_spec.replace("#", "!", 1))
-        if not ci:
-            return _broken(fig, f"Model cell {m_spec} not found", [f"model:{m_spec}"])
-        if ci.get("error"):
-            return _broken(fig, str(ci["error"]))
-        if ci.get("recalculated") is False:
-            return _broken(fig, f"Model {m_spec} has recalculated=false in models.json; run recalc.py first")
-        return _broken(fig, f"Model cell {m_spec} has no numeric value") if ci.get("value") is None else None
+    def _record_broken(hint: str, keys: list[str] | None = None, *, hard_locked: bool = False) -> None:
+        res.has_any_broken = True
+        if hard_locked:
+            res.hard_locked = True
+        if hint:
+            _add_unique(res.broken_hints, hint)
+        for k in keys or ():
+            if k:
+                _add_unique(res.broken_keys, k)
 
-    if target_ref.startswith("prov:"):
-        pid = target_ref.split(":", 1)[1].strip()
-        _resolved_pid, prec = resolve_provenance_target(pid, prov_map)
-        if not prec:
-            if (source_read_errors or {}).get("provenance"):
-                return _source_read_uncertain(fig, f"来源记录（provenance）读取失败，无法确认 {target_ref} — 交由 PM 决定")
-            return _broken(fig, f"Provenance record {pid} not found", [f"prov:{pid}"])
-        return _broken(fig, f"来源记录 {pid} 指向草稿自身，不能用于核实") if _is_draft_provenance_record(prec, draft_path) else None
+    if fig.duplicate_citations:
+        _record_broken(
+            f"{'、'.join(fig.duplicate_citations)} 在引用表中重复定义",
+            list(fig.duplicate_citations),
+            hard_locked=True,
+        )
+    if fig.missing_citations:
+        _record_broken(
+            f"{'、'.join(fig.missing_citations)} 在引用表中没有对应项",
+            list(fig.missing_citations),
+            hard_locked=False,
+        )
 
-    return None
+    raw_targets = list(fig.footnote_targets) if fig.footnote_targets else ([fig.footnote_target] if fig.footnote_target else [])
+    targets: list[str] = []
+    for rt in raw_targets:
+        if not rt or not str(rt).strip():
+            continue
+        for part in str(rt).split(";"):
+            p = part.strip()
+            if p and p not in targets:
+                targets.append(p)
+
+    def _resolve_one(target_ref: str, *, _visited: set[str] | None = None, _scoped_path: str | None = None) -> bool:
+        t = (target_ref or "").strip()
+        if not t:
+            return False
+        if _is_structured_citation_target(t):
+            res.has_structured_target = True
+
+        if t.startswith("f:") or _SCOPED_FACTS_TARGET_RE.match(t):
+            raw_ref = t[2:].strip() if t.startswith("f:") else t
+            exp_path = _scoped_path
+            if "#" in raw_ref:
+                raw_p, fid = raw_ref.split("#", 1)
+                fid = fid.strip()
+                if raw_p.strip().startswith("/"):
+                    _record_broken(f"脚注 {t} 用了绝对路径；facts 台账引用请写工作区相对路径", hard_locked=True)
+                    return False
+                norm_p = posixpath.normpath(raw_p.strip()).removeprefix("./")
+                exp_path = norm_p if norm_p not in ("", ".") else "facts.md"
+            else:
+                fid = raw_ref
+            lookup_key = f"{exp_path}#{fid}" if exp_path else fid
+            visited = set(_visited or ())
+            if lookup_key in visited:
+                _record_broken(f"事实台账条目 {lookup_key} 存在循环引用（{t}）", hard_locked=True)
+                return False
+            visited.add(lookup_key)
+            frow = facts_map.get(lookup_key) if exp_path else (facts_map.get(fid) if facts_map.get(fid) and not facts_map[fid].get("scoped_only") else None)
+            if not frow:
+                # Explicit scoped `<path>/facts.md#<key>` targets stay bound to that company's ledger file
+                # (never silently falling back to another company's default ledger).
+                _record_broken(
+                    f"事实台账中没有条目 {lookup_key}，请检查引用的键名和对应的 facts.md 文件",
+                    [f"f:{lookup_key}"],
+                    hard_locked=bool(exp_path),
+                )
+                return False
+            ref_str = str(frow.get("ref") or "").strip()
+            if _is_structured_citation_target(ref_str):
+                sub_parts = [sp.strip() for sp in ref_str.split(";") if sp.strip()]
+                sub_ok = False
+                for sp in sub_parts:
+                    if _resolve_one(sp, _visited=visited, _scoped_path=exp_path):
+                        sub_ok = True
+                if sub_ok:
+                    _add_unique(res.facts_keys, lookup_key)
+                return sub_ok
+            if frow.get("value") is None:
+                _record_broken(f"事实台账条目 {lookup_key} 没有可用的数值", [f"f:{lookup_key}"])
+                return False
+            _add_unique(res.facts_keys, lookup_key)
+            return True
+
+        if t.startswith("evidence:"):
+            eid = t.split(":", 1)[1].strip()
+            ev = evidence_by_id.get(eid)
+            if not ev:
+                norm_eid = eid.replace("-", "").upper()
+                for k_id, v_ev in evidence_by_id.items():
+                    if k_id.replace("-", "").upper() == norm_eid:
+                        ev, eid = v_ev, k_id
+                        break
+            if not ev:
+                if (source_read_errors or {}).get("thesis"):
+                    _add_unique(res.uncertain_hints, f"证据库（thesis）读取失败，无法确认 {t} — 交由 PM 决定")
+                    return False
+                _record_broken(f"Evidence {eid} not found in thesis.json", [f"evidence:{eid}"])
+                return False
+            if _is_legacy_thesis_evidence(ev):
+                _record_broken("旧认知中的说法，尚未用原始来源核实", hard_locked=True)
+                return False
+            if _is_draft_self_ref(_extract_evidence_ref_path(ev), draft_path) and not (ev.get("figures") or []):
+                _record_broken(f"证据 {eid} 的来源指向草稿自身，不能用于核实", hard_locked=True)
+                return False
+            _add_unique(res.evidence_ids, eid)
+            return True
+
+        if t.startswith("model:"):
+            m_spec = t.split(":", 1)[1].strip()
+            xlsx_path, sheet_name, cell_coord = parse_model_spec(m_spec)
+            if cell_coord:
+                norm_spec = _normalize_model_spec(m_spec)
+                ci = (
+                    cells_map.get(m_spec)
+                    or cells_map.get(norm_spec)
+                    or cells_map.get(m_spec.replace("!", "#", 1))
+                    or cells_map.get(m_spec.replace("#", "!", 1))
+                )
+                if not ci:
+                    _record_broken(f"Model cell {m_spec} not found", [f"model:{m_spec}"])
+                    return False
+                if ci.get("error"):
+                    err_txt = str(ci["error"])
+                    is_unrecalc = "公式没有缓存值" in err_txt or "未重算" in err_txt
+                    _record_broken(
+                        err_txt,
+                        None if is_unrecalc else [f"model:{m_spec}"],
+                        hard_locked=is_unrecalc,
+                    )
+                    return False
+                if ci.get("recalculated") is False:
+                    _record_broken(f"Model {m_spec} has recalculated=false in models.json; run recalc.py first", hard_locked=True)
+                    return False
+                if ci.get("value") is None:
+                    _record_broken(f"Model cell {m_spec} has no numeric value", [f"model:{m_spec}"])
+                    return False
+                _add_unique(res.model_specs, norm_spec)
+                return True
+            if sheet_name:
+                resolved_sh, recalc_false, sh_err = _match_sheet_in_cells_map(xlsx_path, sheet_name, cells_map)
+                if recalc_false:
+                    _record_broken(f"Model {m_spec} has recalculated=false in models.json; run recalc.py first", hard_locked=True)
+                    return False
+                if sh_err:
+                    _record_broken(sh_err, [f"model:{m_spec}"])
+                    return False
+                if not resolved_sh:
+                    _record_broken(f"Model sheet {m_spec} not found", [f"model:{m_spec}"])
+                    return False
+                _add_unique(res.model_sheets, (_normalize_vpath(xlsx_path), resolved_sh))
+                return True
+            _record_broken(f"Model cell {m_spec} not found", [f"model:{m_spec}"])
+            return False
+
+        if t.startswith("prov:"):
+            pid = t.split(":", 1)[1].strip()
+            r_pid, prec = resolve_provenance_target(pid, prov_map)
+            if not prec or not r_pid:
+                if (source_read_errors or {}).get("provenance"):
+                    _add_unique(res.uncertain_hints, f"来源记录（provenance）读取失败，无法确认 {t} — 交由 PM 决定")
+                    return False
+                _record_broken(f"Provenance record {pid} not found", [f"prov:{pid}"])
+                return False
+            if _is_draft_provenance_record(prec, draft_path):
+                _record_broken(f"来源记录 {pid} 指向草稿自身，不能用于核实", hard_locked=True)
+                return False
+            _add_unique(res.prov_ids, r_pid)
+            return True
+
+        return False
+
+    for target in targets:
+        _resolve_one(target)
+
+    return res
 
 
 def match_figures(
@@ -1032,7 +1465,7 @@ def match_figures(
     """Deterministic pre-check: mark structural blockquotes exempt and verify explicit citation keys exist and are readable."""
     evidence_by_id = {str(e["id"]): e for e in ((thesis_doc or {}).get("evidence") or []) if isinstance(e, dict) and "id" in e}
     prov_map, facts_map = provenance_records or {}, facts_ledger or {}
-    cells_map = _merge_model_cells_with_models_doc(model_cells, models_doc)
+    cells_map = source_cache.merged_model_cells(model_cells, models_doc) if source_cache is not None else _merge_model_cells_with_models_doc(model_cells, models_doc)
     outcomes: list[MatchOutcome] = []
 
     for fig in figures:
@@ -1050,31 +1483,26 @@ def match_figures(
             outcomes.append(MatchOutcome(figure=fig, matched=False, reason="unverified", hint="无引用，未在来源中找到", unverified_category="无脚注"))
             continue
 
-        broken_hints: list[str] = []
-        broken_keys: list[str] = []
-        uncertain_hints: list[str] = []
-        if fig.duplicate_citations:
-            broken_hints.append(f"{'、'.join(fig.duplicate_citations)} 在引用表中重复定义")
-            broken_keys.extend(k for k in fig.duplicate_citations if k not in broken_keys)
-        if fig.missing_citations:
-            broken_hints.append(f"{'、'.join(fig.missing_citations)} 在引用表中没有对应项")
-            broken_keys.extend(k for k in fig.missing_citations if k not in broken_keys)
-        for t in targets:
-            if (err_out := _check_target_exists(
-                fig, t, evidence_by_id=evidence_by_id, prov_map=prov_map, facts_map=facts_map,
-                cells_map=cells_map, draft_path=draft_path, source_read_errors=source_read_errors,
-            )) is not None:
-                if err_out.reason == "uncertain":
-                    if err_out.hint and err_out.hint not in uncertain_hints:
-                        uncertain_hints.append(err_out.hint)
-                else:
-                    if err_out.hint and err_out.hint not in broken_hints:
-                        broken_hints.append(err_out.hint)
-                    broken_keys.extend(k for k in err_out.broken_ref_keys if k not in broken_keys)
-        if broken_hints:
-            outcomes.append(_broken(fig, "；".join(broken_hints), broken_keys))
-        elif uncertain_hints:
-            outcomes.append(_source_read_uncertain(fig, "；".join(uncertain_hints)))
+        resolved = resolve_citation_targets(
+            fig,
+            evidence_by_id=evidence_by_id,
+            prov_map=prov_map,
+            facts_map=facts_map,
+            cells_map=cells_map,
+            draft_path=draft_path,
+            source_read_errors=source_read_errors,
+        )
+        if resolved.broken_hints:
+            outcomes.append(
+                _broken(
+                    fig,
+                    "；".join(resolved.broken_hints),
+                    resolved.broken_keys,
+                    allow_judge_fallback=not resolved.hard_locked,
+                )
+            )
+        elif resolved.uncertain_hints:
+            outcomes.append(_source_read_uncertain(fig, "；".join(resolved.uncertain_hints)))
         else:
             outcomes.append(MatchOutcome(figure=fig, matched=False, reason="unverified", hint=f"来源里没有这一项（{targets[0]}）" if targets else "来源里没有这一项", unverified_category="来源里没有该项"))
     return outcomes
@@ -1090,6 +1518,69 @@ def _estimate_text_tokens(text: str) -> int:
         return 0
     non_ascii = sum(1 for ch in text if ord(ch) > 127)
     return non_ascii + (len(text) - non_ascii + 3) // 4
+
+
+_LEFT_CURRENCY_PREFIX_RE = re.compile(
+    r"(?:(?:US|HK|RMB|CNY|USD|HKD|EUR|GBP|JPY)\s*\$?|[¥￥€£$]|人民币|美元|港元|港币)\s*$",
+    re.IGNORECASE,
+)
+_RIGHT_UNIT_SUFFIX_RE = re.compile(
+    r"^(?:\s?(?:%|％|bps|bp|pp|pts|per\s+share|/share|/sh|"
+    r"(?:USD|HKD|CNY|RMB)_(?:100mn|bn|mn)|USD|HKD|CNY|RMB|"
+    r"万亿元|千亿元|百亿元|亿元|千万元|百万元|万元|万亿|千亿|百亿|"
+    r"亿港元|亿美元|百万美元|百万港元|百万|十亿|亿|万|千|"
+    r"元/股|港元/股|港币/股|美元/股|人民币/股|元|港元|港币|美元|人民币|"
+    r"个百分点|百分点|个基点|基点|倍|"
+    r"billions?|millions?|thousands?|bn\b|mn\b|[BMKTbmkt](?![a-zA-Z])|[xX](?![a-zA-Z])))",
+    re.IGNORECASE,
+)
+
+
+def _expand_span_to_preserve_numbers(body: str, start: int, end: int) -> tuple[int, int]:
+    """Expand ``[start, end)`` outward so neither boundary cuts inside a numeric expression or its unit."""
+    n = len(body)
+    s = max(0, min(start, n))
+    e = max(s, min(end, n))
+
+    # Left boundary: if cutting inside/after a numeric token, sign, or currency prefix, walk left.
+    if 0 < s < n:
+        ch_at = body[s]
+        ch_prev = body[s - 1]
+        in_num = (
+            (ch_at.isdigit() and (ch_prev.isdigit() or ch_prev in ".,_+-−($¥￥€£"))
+            or (ch_at in ".,_%％" and ch_prev.isdigit())
+            or (ch_prev.isdigit() and ch_at in "亿万千百元倍xXBMKTbmkt")
+        )
+        if in_num:
+            limit_l = max(0, s - 48)
+            while s > limit_l and (body[s - 1].isdigit() or body[s - 1] in ".,_"):
+                s -= 1
+            if s > limit_l and body[s - 1] in "+-−(":
+                s -= 1
+            prefix_slice = body[max(0, s - 16) : s]
+            if m_cur := _LEFT_CURRENCY_PREFIX_RE.search(prefix_slice):
+                s -= len(m_cur.group(0))
+
+    # Right boundary: if cutting inside a numeric token or right before its unit/scale, walk right.
+    if 0 < e < n:
+        ch_prev = body[e - 1]
+        ch_at = body[e]
+        need_right = (
+            ch_prev.isdigit()
+            or (ch_prev in ".,_+-−$¥￥€£" and ch_at.isdigit())
+            or (ch_prev in "亿万千百" and ch_at in "元港美币")
+        )
+        if need_right:
+            limit_r = min(n, e + 48)
+            while e < limit_r and (body[e].isdigit() or (body[e] in ".,_" and e + 1 < n and body[e + 1].isdigit())):
+                e += 1
+            if e < limit_r and body[e] == ")" and s < e and "(" in body[max(s, e - 24) : e]:
+                e += 1
+            if e < n:
+                if m_u := _RIGHT_UNIT_SUFFIX_RE.match(body[e : min(n, e + 24)]):
+                    e += len(m_u.group(0))
+
+    return s, e
 
 
 def split_text_into_chunks(
@@ -1120,17 +1611,18 @@ def split_text_into_chunks(
                 if body[sep_idx] in "\n。！？!?；;":
                     end = sep_idx + 1
                     break
-        chunks.append(body[start:end])
-        if end >= n:
+        adj_s, adj_e = _expand_span_to_preserve_numbers(body, start, end)
+        chunks.append(body[adj_s:adj_e])
+        if adj_e >= n:
             break
-        eff_overlap = min(overlap_chars, max(0, (end - start) // 4))
-        start = max(start + 1, end - eff_overlap)
+        eff_overlap = min(overlap_chars, max(0, (adj_e - start) // 4))
+        start = max(start + 1, adj_e - eff_overlap)
     return chunks
 
 
 def _extract_hit_window(
     body: str, fig: ExtractedFigure, *, window: int = 1000, source_cache: SourceParseCache | None = None,
-    q_tokens: set[str] | None = None, has_val_hit: bool | None = None,
+    q_tokens: set[str] | None = None, m_tokens: set[str] | None = None, has_val_hit: bool | None = None,
 ) -> str:
     if not body or len(body) <= window:
         return body
@@ -1138,8 +1630,6 @@ def _extract_hit_window(
     if fig.raw:
         if (wm := re.search(rf"(?<![0-9.+\-−]){re.escape(fig.raw)}(?![0-9.+\-−])", body)) is not None:
             hit_span = (wm.start(), wm.end())
-        elif (idx := body.find(fig.raw)) >= 0:
-            hit_span = (idx, idx + len(fig.raw))
     if hit_span is None and has_val_hit is not False:
         sfs = source_cache.figures(body) if source_cache is not None else extract_figures(body)
         line_starts, offset = [], 0
@@ -1165,19 +1655,41 @@ def _extract_hit_window(
             if pos >= 0:
                 hit_span = (pos, pos + len(sf.raw))
                 break
-    if hit_span is None and fig.period and (fp := normalize_period(fig.period)) and (idx := body.lower().find(fp.lower())) >= 0:
-        hit_span = (idx, idx + len(fp))
+    low_body = body.lower()
+    fp_low = normalize_period(fig.period).lower() if fig.period else ""
+    # Prefer centering on a metric token near the figure's period so conflict sources show the target metric.
+    if hit_span is None and m_tokens:
+        for tok in sorted(m_tokens, key=len, reverse=True):
+            if len(tok) < 2:
+                continue
+            if fp_low:
+                cur = 0
+                while (idx := low_body.find(tok, cur)) >= 0:
+                    near = low_body[max(0, idx - window // 2) : min(len(body), idx + len(tok) + window // 2)]
+                    if fp_low in near:
+                        hit_span = (idx, idx + len(tok))
+                        break
+                    cur = idx + len(tok)
+                if hit_span is not None:
+                    break
+            if (idx := low_body.find(tok)) >= 0:
+                hit_span = (idx, idx + len(tok))
+                break
+    if hit_span is None and fp_low and (idx := low_body.find(fp_low)) >= 0:
+        hit_span = (idx, idx + len(fp_low))
     if hit_span is None and q_tokens:
-        low_body = body.lower()
         for tok in sorted(q_tokens, key=len, reverse=True):
             if len(tok) >= 2 and (idx := low_body.find(tok)) >= 0:
                 hit_span = (idx, idx + len(tok))
                 break
     if hit_span is None:
-        return body[:window]
+        s, e = _expand_span_to_preserve_numbers(body, 0, min(len(body), window))
+        return body[s:e]
     start = max(0, (hit_span[0] + hit_span[1]) // 2 - window // 2)
     end = min(len(body), start + window)
-    return body[max(0, end - window) : end]
+    start = max(0, end - window)
+    s, e = _expand_span_to_preserve_numbers(body, start, end)
+    return body[s:e]
 
 
 def _extract_recall_tokens(text: str) -> set[str]:
@@ -1200,27 +1712,6 @@ def _alias_groups_in_text(text: str, aliases: dict[str, list[str]] | None = None
     return {grp for grp, words in merged.items() if any(_alias_in_metric(w.lower(), low) for w in words)}
 
 
-def _expand_cited_targets(raw_targets: set[str], facts_ledger: dict[str, dict[str, Any]] | None) -> set[str]:
-    expanded, queue, seen = set(raw_targets), list(raw_targets), set()
-    if not facts_ledger:
-        return expanded
-    while queue:
-        t = queue.pop()
-        if t in seen:
-            continue
-        seen.add(t)
-        if t.startswith("f:") or re.match(r"^(?:[\w./-]+[./])?facts\.md#", t, re.IGNORECASE):
-            raw_ref = t[2:].strip() if t.startswith("f:") else t.strip()
-            frow = facts_ledger.get(raw_ref)
-            if not frow and "#" in raw_ref:
-                p_part, fid_part = raw_ref.split("#", 1)
-                frow = facts_ledger.get(f"{posixpath.normpath(p_part.strip()).removeprefix('./')}#{fid_part.strip()}")
-            if isinstance(frow, dict) and (sub := str(frow.get("ref") or "").strip()) and sub not in expanded:
-                expanded.add(sub)
-                queue.append(sub)
-    return expanded
-
-
 def _format_model_cell_text(m_spec: str, c_info: dict[str, Any]) -> str:
     val, unit = c_info.get("value"), str(c_info.get("unit") or "")
     s_ratio = bool(c_info.get("stored_as_ratio") or c_info.get("pct_from_number_format"))
@@ -1233,12 +1724,62 @@ def _format_model_cell_text(m_spec: str, c_info: dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
-_SCOPED_FACTS_TARGET_RE = re.compile(r"^(?:[\w./-]+[./])?facts\.md#", re.IGNORECASE)
+def _select_bounded_candidates(
+    entries: list[tuple[tuple[int, ...], int, dict[str, Any]]],
+    cap: int,
+) -> list[dict[str, Any]]:
+    """Select up to ``cap`` uncited/fallback candidates while preserving both same-metric conflict
+    sources (different value) and value-matching sources."""
+    relevant = [item for item in entries if any(item[0])]
+    if len(relevant) <= cap:
+        return [item[2] for item in relevant]
 
+    selected = list(relevant[:cap])
+    rest = relevant[cap:]
+    if cap < 3 or not rest:
+        return [item[2] for item in selected]
 
-def _is_structured_citation_target(target: str) -> bool:
-    t = (target or "").strip()
-    return t.startswith(("evidence:", "model:", "prov:", "f:")) or bool(_SCOPED_FACTS_TARGET_RE.match(t))
+    def _ekey(it: tuple[Any, Any, dict[str, Any]]) -> tuple[str, str]:
+        return (str(it[2].get("source_id") or ""), str(it[2].get("text") or ""))
+
+    def _is_metric_conflict(key: tuple[int, ...]) -> bool:
+        return bool(key[3] and not key[5])  # metric_hit=1 and not (val_hit or raw_hit)
+
+    def _is_val_hit(key: tuple[int, ...]) -> bool:
+        return bool(key[5])  # val_hit or raw_hit
+
+    selected_keys = {_ekey(it) for it in selected}
+    max_reserve = min(2, max(1, cap // 4))
+
+    def _ensure_quota(pred: Any, protect_pred: Any) -> None:
+        present = sum(1 for it in selected if pred(it[0]))
+        if present >= max_reserve:
+            return
+        needed = max_reserve - present
+        additions = [it for it in rest if pred(it[0]) and _ekey(it) not in selected_keys][:needed]
+        for add_it in additions:
+            # Replace the lowest-ranked item in `selected` that does not violate either quota.
+            replace_idx = -1
+            for pos in range(len(selected) - 1, -1, -1):
+                k_pos = selected[pos][0]
+                if pred(k_pos):
+                    continue
+                if protect_pred(k_pos) and sum(1 for it in selected if protect_pred(it[0])) <= max_reserve:
+                    continue
+                replace_idx = pos
+                break
+            if replace_idx < 0:
+                break
+            old_it = selected[replace_idx]
+            selected_keys.discard(_ekey(old_it))
+            selected[replace_idx] = add_it
+            selected_keys.add(_ekey(add_it))
+
+    # Guarantee same-metric conflict sources first, then numeric value hits, strictly within `cap`.
+    _ensure_quota(_is_metric_conflict, _is_val_hit)
+    _ensure_quota(_is_val_hit, _is_metric_conflict)
+    selected.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in selected]
 
 
 def retrieve_candidate_sources(
@@ -1251,45 +1792,87 @@ def retrieve_candidate_sources(
 ) -> list[dict[str, Any]]:
     """Wide-recall candidate source snippets for model-first judging.
 
-    - Figures with structured explicit citations (``evidence:``, ``model:``, ``prov:``, ``f:``,
-      ``facts.md#``) recall ONLY their cited target source(s) (never truncated by ``limit``),
-      matching mechanical verification which rejects uncited sources for footnoted figures.
-    - Uncited figures recall candidates ranked by relevance; when ``limit`` is set, zero-signal
-      noise records are excluded and top value/raw hits are preserved alongside top keyword/alias
-      hits so batching stays compact without hurting conflict or match recall.
+    - Uses ``resolve_citation_targets`` (the exact same resolver as ``match_figures``) so every
+      resolvable cited source (evidence, model cell or sheet, provenance, and facts ledger) is
+      consistently retained.
+    - When all explicit citations resolve cleanly, recalls ONLY those cited sources (never
+      truncated by ``limit``; sheet-only model citations recall the top relevant cells on that
+      sheet).
+    - When any citation is unreadable (non-hard-locked), keeps all resolvable cited sources and
+      falls back to bounded uncited recall (tagged ``citation_fallback=True``) so broken citations
+      still catch real conflicts and matches while the report still warns about invalid citations.
+    - Uncited figures rank candidates by period + metric alignment first, then value match, then
+      keyword overlap, and preserve same-metric different-value conflict sources within ``limit``.
     """
     cache = source_cache if source_cache is not None else SourceParseCache()
-    all_entries: list[tuple[tuple[int, int, int, int, int, int], int, dict[str, Any]]] = []
-    fig_p = normalize_period(fig.period)
-    raw_fn = {t.strip() for t in (fig.footnote_targets or []) if t and t.strip()} | ({fig.footnote_target.strip()} if fig.footnote_target and fig.footnote_target.strip() else set())
-    fn_targets = _expand_cited_targets(raw_fn, facts_ledger)
-    cited_only = any(_is_structured_citation_target(t) for t in fn_targets)
-    fn_targets_norm = {t.replace("-", "").upper() for t in fn_targets}
-    fn_model_norms = {_normalize_model_spec(t.split(":", 1)[1]) for t in fn_targets if t.startswith("model:")}
-    fn_facts_norms: set[str] = set()
-    for t in fn_targets:
-        if t.startswith("f:"):
-            fn_facts_norms.add(t[2:].strip())
-        elif _SCOPED_FACTS_TARGET_RE.match(t) and "#" in t:
-            p_part, fid_part = t.split("#", 1)
-            fn_facts_norms.add(t)
-            fn_facts_norms.add(f"{posixpath.normpath(p_part.strip()).removeprefix('./')}#{fid_part.strip()}")
-    prov_map = provenance_records or {}
-    cited_prov_ids: set[str] = set()
-    for t in fn_targets:
-        if t.startswith("prov:"):
-            r_pid, _ = resolve_provenance_target(t.split(":", 1)[1].strip(), prov_map)
-            if r_pid:
-                cited_prov_ids.add(r_pid)
+    evidence_by_id = {str(e["id"]): e for e in ((thesis_doc or {}).get("evidence") or []) if isinstance(e, dict) and "id" in e}
+    prov_map, facts_map = provenance_records or {}, facts_ledger or {}
+    cells_map = cache.merged_model_cells(model_cells, models_doc)
 
+    resolved = resolve_citation_targets(
+        fig,
+        evidence_by_id=evidence_by_id,
+        prov_map=prov_map,
+        facts_map=facts_map,
+        cells_map=cells_map,
+        draft_path=draft_path,
+    )
+    if resolved.hard_locked:
+        return []
+
+    cited_ev_ids = set(resolved.evidence_ids)
+    cited_prov_ids = set(resolved.prov_ids)
+    cited_model_specs = set(resolved.model_specs)
+    cited_model_sheets = set(resolved.model_sheets)
+    cited_facts_keys = set(resolved.facts_keys)
+
+    # Strict cited-only only when structured citations exist AND all of them resolved cleanly.
+    cited_only = resolved.has_structured_target and resolved.has_resolved_source and not resolved.has_any_broken
+    is_fallback_mode = resolved.has_any_broken
+
+    fig_p = normalize_period(fig.period)
     loc = fig.location or {}
+    m_text = " ".join(str(x or "") for x in (fig.metric, loc.get("row"), loc.get("col")))
     q_text = " ".join(str(x or "") for x in (fig.metric, loc.get("row"), loc.get("col"), loc.get("sentence")))
+    m_tokens = _extract_recall_tokens(m_text)
     q_tokens, q_aliases = _extract_recall_tokens(q_text), _alias_groups_in_text(q_text, metric_aliases)
 
-    def _add(fn_hit: int, text: str, per_hit: int, val_hit: int, raw_hit: int, entry: dict[str, Any]) -> None:
-        kw_ov = len(q_tokens & cache.recall_tokens(text)) if (q_tokens and text) else 0
+    # Sort key: (fn_hit, per_and_metric, pm_kw_ov, metric_hit, per_hit, val_or_raw, val_hit, raw_hit, kw_ov)
+    # Within period+metric matches, higher keyword overlap (caliber/context match) breaks ties ahead of value
+    # match so true same-period same-metric conflicts (e.g. guidance vs actual) rank ahead of wrong-caliber matches.
+    cited_entries: list[tuple[tuple[int, ...], int, dict[str, Any]]] = []
+    sheet_cell_entries: list[tuple[tuple[int, ...], int, dict[str, Any]]] = []
+    uncited_entries: list[tuple[tuple[int, ...], int, dict[str, Any]]] = []
+    seq = 0
+
+    def _add(
+        fn_hit: int,
+        text: str,
+        per_hit: int,
+        val_hit: int,
+        raw_hit: int,
+        entry: dict[str, Any],
+        *,
+        is_sheet_cell: bool = False,
+    ) -> None:
+        nonlocal seq
+        seq += 1
+        src_toks = cache.recall_tokens(text) if text else frozenset()
+        kw_ov = len(q_tokens & src_toks) if (q_tokens and src_toks) else 0
         al_hit = int(bool(q_aliases & cache.alias_groups(text, metric_aliases))) if (q_aliases and text) else 0
-        all_entries.append(((fn_hit, kw_ov, al_hit, per_hit, val_hit, raw_hit), -(len(all_entries) + 1), entry))
+        m_tok_hit = int(bool(m_tokens and src_toks and (m_tokens & src_toks)))
+        metric_hit = 1 if (al_hit or m_tok_hit) else 0
+        per_and_metric = int(bool(per_hit and metric_hit))
+        val_or_raw = int(bool(val_hit or raw_hit))
+        if not fn_hit and is_fallback_mode:
+            entry = {**entry, "citation_fallback": True}
+        key = (fn_hit, per_and_metric, kw_ov if per_and_metric else 0, metric_hit, per_hit, val_or_raw, val_hit, raw_hit, kw_ov)
+        if is_sheet_cell:
+            sheet_cell_entries.append((key, -seq, entry))
+        elif fn_hit:
+            cited_entries.append((key, -seq, entry))
+        else:
+            uncited_entries.append((key, -seq, entry))
 
     def _text_vp(text: str) -> tuple[int, int]:
         if not text:
@@ -1303,7 +1886,7 @@ def retrieve_candidate_sources(
         if not isinstance(ev, dict) or "id" not in ev or _is_legacy_thesis_evidence(ev):
             continue
         eid = str(ev["id"])
-        fn_hit = int(f"evidence:{eid}" in fn_targets or f"EVIDENCE:{eid.replace('-', '').upper()}" in fn_targets_norm)
+        fn_hit = int(eid in cited_ev_ids)
         if cited_only and not fn_hit:
             continue
         fact_str = str(ev.get("fact") or "")
@@ -1343,21 +1926,26 @@ def retrieve_candidate_sources(
                     _add(fn_hit, chunk_combined, per_hit, val_hit, raw_hit, {
                         "source_id": eid, "ref": f"evidence:{eid}", "kind": "evidence",
                         "source_identity": ev_identity, "text": chunk_combined, "is_cited": True,
-                        "source_truncated": False,
+                        "source_truncated": False, "source_full_text": ref_body,
+                        "source_base_text": base_combined,
                     })
                 continue
-            ref_snip = _extract_hit_window(ref_body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, has_val_hit=bool(rv))
+            ref_snip = _extract_hit_window(ref_body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, m_tokens=m_tokens, has_val_hit=bool(rv))
             combined = f"{base_combined} | Ref({ref_path}): {ref_snip}".strip(" |")
             truncated = len(ref_body) > len(ref_snip)
         else:
             combined = base_combined
             truncated = False
         if combined:
-            _add(fn_hit, combined, per_hit, val_hit, raw_hit, {
+            entry_ev: dict[str, Any] = {
                 "source_id": eid, "ref": f"evidence:{eid}", "kind": "evidence",
                 "source_identity": ev_identity, "text": combined, "is_cited": bool(fn_hit),
                 "source_truncated": truncated,
-            })
+            }
+            if ref_body and truncated:
+                entry_ev["source_full_text"] = ref_body
+                entry_ev["source_base_text"] = base_combined
+            _add(fn_hit, combined, per_hit, val_hit, raw_hit, entry_ev)
 
     # 1b. thesis.json market_view.figures[]
     if not cited_only and (mv_figs := (((thesis_doc or {}).get("market_view") or {}).get("figures") or [])):
@@ -1377,17 +1965,20 @@ def retrieve_candidate_sources(
             mv_text = "Market consensus figures: " + "; ".join(mv_lines)
             _add(0, mv_text, per_hit, val_hit, 0, {"source_id": "thesis:market_view", "ref": "thesis:market_view", "kind": "prov", "text": mv_text, "is_cited": False})
 
-    # 2. models.json + model_cells
-    if not cited_only or fn_model_norms:
+    # 2. models.json + model_cells (including sheet-only model citations)
+    if not cited_only or cited_model_specs or cited_model_sheets:
         seen_models: set[str] = set()
-        for m_spec, c_info in cache.merged_model_cells(model_cells, models_doc).items():
-            if c_info.get("error") or c_info.get("value") is None:
+        for m_spec, c_info in cells_map.items():
+            if not isinstance(c_info, dict) or c_info.get("sheet_ref") or c_info.get("error") or c_info.get("value") is None:
                 continue
             norm_spec = _normalize_model_spec(m_spec)
             if norm_spec in seen_models:
                 continue
             seen_models.add(norm_spec)
-            fn_hit = int(f"model:{m_spec}" in fn_targets or f"model:{norm_spec}" in fn_targets or norm_spec in fn_model_norms)
+            c_xp, c_sh, _c_coord = parse_model_spec(norm_spec)
+            exact_cell_hit = norm_spec in cited_model_specs
+            sheet_cell_hit = bool(cited_model_sheets and (_normalize_vpath(c_xp), c_sh) in cited_model_sheets)
+            fn_hit = int(exact_cell_hit or sheet_cell_hit)
             if cited_only and not fn_hit:
                 continue
             cu_obj = c_info.get("unit")
@@ -1400,12 +1991,21 @@ def retrieve_candidate_sources(
             except (TypeError, ValueError):
                 pass
             c_text = _format_model_cell_text(norm_spec, c_info)
-            _add(fn_hit, c_text, int(bool(fig_p and normalize_period(c_info.get("period")) == fig_p)), val_hit, 0, {
-                "source_id": norm_spec, "ref": f"model:{norm_spec}", "kind": "model", "text": c_text,
-                "cell_value": float(c_info["value"]), "cell_unit": "pct" if s_ratio else cu,
-                "cell_currency": None if s_ratio else c_cur, "stored_as_ratio": s_ratio,
-                "source_sha256": str(c_info.get("sha256") or ""), "is_cited": bool(fn_hit),
-            })
+            _add(
+                fn_hit,
+                c_text,
+                int(bool(fig_p and normalize_period(c_info.get("period")) == fig_p)),
+                val_hit,
+                0,
+                {
+                    "source_id": norm_spec, "ref": f"model:{norm_spec}", "kind": "model", "text": c_text,
+                    "cell_value": float(c_info["value"]), "cell_unit": "pct" if s_ratio else cu,
+                    "cell_currency": None if s_ratio else c_cur, "stored_as_ratio": s_ratio,
+                    "source_sha256": str(c_info.get("sha256") or ""), "is_cited": bool(fn_hit),
+                    **({"from_sheet_ref": True} if (sheet_cell_hit and not exact_cell_hit) else {}),
+                },
+                is_sheet_cell=(sheet_cell_hit and not exact_cell_hit),
+            )
 
     # 3. provenance_records
     prov_iter = (
@@ -1428,6 +2028,7 @@ def retrieve_candidate_sources(
                 _add(fn_hit, chunk_txt, per_hit, val_hit, raw_hit, {
                     "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": chunk_txt,
                     "source_sha256": sha, "is_cited": True, "source_truncated": False,
+                    "source_full_text": body,
                 })
         else:
             if not fn_hit and limit is not None and not (val_hit or raw_hit or per_hit):
@@ -1435,18 +2036,22 @@ def retrieve_candidate_sources(
                     not q_aliases or not (q_aliases & cache.alias_groups(body, metric_aliases))
                 ):
                     continue
-            p_text = _extract_hit_window(body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, has_val_hit=bool(val_hit))
-            _add(fn_hit, p_text, per_hit, val_hit, raw_hit, {
+            p_text = _extract_hit_window(body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, m_tokens=m_tokens, has_val_hit=bool(val_hit))
+            truncated = len(body) > len(p_text)
+            entry_p: dict[str, Any] = {
                 "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": p_text,
-                "source_sha256": sha, "is_cited": bool(fn_hit), "source_truncated": len(body) > len(p_text),
-            })
+                "source_sha256": sha, "is_cited": bool(fn_hit), "source_truncated": truncated,
+            }
+            if truncated:
+                entry_p["source_full_text"] = body
+            _add(fn_hit, p_text, per_hit, val_hit, raw_hit, entry_p)
 
-    # 4. facts_ledger
-    if not cited_only or fn_facts_norms:
-        for fid, frow in (facts_ledger or {}).items():
+    # 4. facts_ledger (uses exact resolved keys from `resolve_citation_targets`)
+    if not cited_only or cited_facts_keys:
+        for fid, frow in facts_map.items():
             if not isinstance(frow, dict):
                 continue
-            fn_hit = int(f"f:{fid}" in fn_targets or fid in fn_targets or fid in fn_facts_norms)
+            fn_hit = int(fid in cited_facts_keys)
             if cited_only and not fn_hit:
                 continue
             if (frow.get("scoped_only") or "#" in fid) and not fn_hit:
@@ -1461,26 +2066,27 @@ def retrieve_candidate_sources(
             f_text = f"{frow.get('metric') or ''} ({fp}): {frow.get('value')} {frow.get('unit') or ''} (ref={frow.get('ref') or ''})"
             _add(fn_hit, f_text, int(bool(fig_p and fp == fig_p)), val_hit, 0, {"source_id": fid, "ref": f"f:{fid}", "kind": "facts", "text": f_text, "is_cited": bool(fn_hit)})
 
-    all_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    if cited_only or limit is None:
-        return [item[2] for item in all_entries]
+    cited_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    sheet_cell_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    uncited_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
-    # Bounded recall for uncited figures: drop completely zero-signal records, take top `cap`
-    # by relevance, and reserve up to 2 additional exact value/raw hits so prose-heavy records
-    # never crowd out numeric matches.
-    relevant = [item for item in all_entries if any(item[0])]
-    cap = max(1, int(limit))
-    selected_items = relevant[:cap]
-    selected_keys = {(str(it[2].get("source_id") or ""), str(it[2].get("text") or "")) for it in selected_items}
-    val_bonus = 0
-    for item in relevant[cap:]:
-        key, _, entry = item
-        if key[4] or key[5]:  # val_hit or raw_hit
-            ek = (str(entry.get("source_id") or ""), str(entry.get("text") or ""))
-            if ek not in selected_keys:
-                selected_items.append(item)
-                selected_keys.add(ek)
-                val_bonus += 1
-                if val_bonus >= 2:
-                    break
-    return [item[2] for item in selected_items]
+    result_list: list[dict[str, Any]] = [item[2] for item in cited_entries]
+    if sheet_cell_entries:
+        # For sheet-only model citations, recall the top relevant cells on the sheet (preserving both
+        # same-metric conflict cells and value-matching cells); fall back to first cells if none matched signals.
+        sheet_selected = _select_bounded_candidates(
+            [((0, *it[0][1:]), it[1], it[2]) for it in sheet_cell_entries],
+            cap=_SHEET_MODEL_CELL_LIMIT,
+        )
+        if not sheet_selected:
+            sheet_selected = [it[2] for it in sheet_cell_entries[:_SHEET_MODEL_CELL_LIMIT]]
+        result_list.extend(sheet_selected)
+
+    if cited_only:
+        return result_list
+    if limit is None:
+        result_list.extend(item[2] for item in uncited_entries)
+        return result_list
+
+    result_list.extend(_select_bounded_candidates(uncited_entries, cap=max(1, int(limit))))
+    return result_list

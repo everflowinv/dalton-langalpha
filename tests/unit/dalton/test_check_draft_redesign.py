@@ -776,3 +776,504 @@ async def test_batch_scheduling_variable_latency_and_single_batch_timeout_isolat
     # Only the 1st batch started before deadline; the remaining 5 queued batches never called assist_json
     assert calls_before_deadline == 1, f"Queued past-deadline batches must not call assist_json, got {calls_before_deadline}"
     assert res_dl.timed_out_count >= 5
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 10 offline regression tests (blind r9 Kuaishou shapes + B1-B8)
+# ---------------------------------------------------------------------------
+
+
+def _build_minimal_xlsx_bytes(sheets: dict[str, list[list[Any]]]) -> bytes:
+    """Create a valid stdlib-only .xlsx archive with cached numeric values and shared strings."""
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    shared_strings: list[str] = []
+    ss_idx: dict[str, int] = {}
+
+    def _ss(text: str) -> int:
+        if text not in ss_idx:
+            ss_idx[text] = len(shared_strings)
+            shared_strings.append(text)
+        return ss_idx[text]
+
+    def _col(idx: int) -> str:
+        out: list[str] = []
+        n = idx
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            out.append(chr(ord("A") + rem))
+        return "".join(reversed(out))
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        wb_sheets_xml: list[str] = []
+        rels_xml: list[str] = []
+        for s_i, (sname, rows) in enumerate(sheets.items(), start=1):
+            wb_sheets_xml.append(
+                f'<sheet name="{escape(sname)}" sheetId="{s_i}" r:id="rId{s_i}"/>'
+            )
+            rels_xml.append(
+                f'<Relationship Id="rId{s_i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{s_i}.xml"/>'
+            )
+            row_xml_parts: list[str] = []
+            for r_i, row in enumerate(rows, start=1):
+                c_parts: list[str] = []
+                for c_i, val in enumerate(row, start=1):
+                    if val is None:
+                        continue
+                    coord = f"{_col(c_i)}{r_i}"
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        c_parts.append(f'<c r="{coord}"><v>{val}</v></c>')
+                    else:
+                        idx_s = _ss(str(val))
+                        c_parts.append(f'<c r="{coord}" t="s"><v>{idx_s}</v></c>')
+                if c_parts:
+                    row_xml_parts.append(f'<row r="{r_i}">{"".join(c_parts)}</row>')
+            ws_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(row_xml_parts)}</sheetData></worksheet>'
+            )
+            zf.writestr(f"xl/worksheets/sheet{s_i}.xml", ws_xml)
+
+        wb_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f'<sheets>{"".join(wb_sheets_xml)}</sheets></workbook>'
+        )
+        zf.writestr("xl/workbook.xml", wb_xml)
+        wb_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'{"".join(rels_xml)}</Relationships>'
+        )
+        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        ss_items = "".join(f"<si><t>{escape(s)}</t></si>" for s in shared_strings)
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f"{ss_items}</sst>",
+        )
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_r10_a2_sheet_only_model_ref_and_space_in_sheet_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A2-1 (blind r9 Kuaishou shape): model refs pointing only to a worksheet
+    (`model:model/1024.HK-model-v02.xlsx!Valuation` or `#Valuation Summary`) and
+    multi-word sheet names with spaces (`#Valuation Summary!C4`) resolve cleanly
+    to relevant cells on that sheet instead of failing with `模型单元格坐标无效`."""
+    from src.dalton.publish.match import parse_model_spec, retrieve_candidate_sources
+    from src.dalton.publish.numbers import extract_figures, parse_footnotes
+    from src.dalton.publish.service import _load_referenced_model_cells
+    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+
+    xlsx_bytes = _build_minimal_xlsx_bytes(
+        {
+            "Valuation Summary": [
+                ["指标", "单位：亿元", "FY26E", "FY27E"],
+                ["基础净现金", "CNY_100mn", 998.48, 950.0],
+                ["核心业务估值（港元/股）", "HKD_per_share", 20.1, 24.6],
+            ],
+            "Income Statement": [
+                ["项目", "单位：亿元", "3Q26", "9M26"],
+                ["集团总收入", "CNY_100mn", 315.92, 1008.43],
+                ["直播收入", "CNY_100mn", 77.52, 240.0],
+            ],
+        }
+    )
+
+    draft = (
+        "## 估值与财务\n\n"
+        "FY26E 基础净现金为 998.48 亿元 [引用1]，9M26 集团总收入为 1,008.43 亿元 [引用2]，"
+        "FY27E 核心业务估值为 24.6 港元/股 [引用3]。\n\n"
+        "## 引用\n"
+        "[引用1]: model:model/1024.HK-model-v02.xlsx!Valuation（估值汇总）\n"
+        "[引用2]: model:model/1024.HK-model-v02.xlsx#Income Statement\n"
+        "[引用3]: model:model/1024.HK-model-v02.xlsx#Valuation Summary!D3 说明\n"
+    )
+
+    fns = parse_footnotes(draft)
+    assert fns["引用1"] == "model:model/1024.HK-model-v02.xlsx!Valuation"
+    assert fns["引用2"] == "model:model/1024.HK-model-v02.xlsx#Income Statement"
+    assert fns["引用3"] == "model:model/1024.HK-model-v02.xlsx#Valuation Summary!D3"
+    assert parse_model_spec("model/1024.HK-model-v02.xlsx!Valuation") == (
+        "model/1024.HK-model-v02.xlsx",
+        "Valuation",
+        "",
+    )
+
+    backend = create_autospec(SandboxBackend, instance=True)
+    backend.adownload_file_bytes.side_effect = (
+        lambda p: xlsx_bytes if p == "model/1024.HK-model-v02.xlsx" else None
+    )
+    loaded_cells = await _load_referenced_model_cells(backend, draft)
+    assert "model/1024.HK-model-v02.xlsx#Valuation Summary!C2" in loaded_cells
+    assert "model/1024.HK-model-v02.xlsx#Income Statement!D2" in loaded_cells
+    assert "model/1024.HK-model-v02.xlsx#Valuation Summary!D3" in loaded_cells
+
+    figs = extract_figures(draft)
+    assert len(figs) == 3
+    cands_val = retrieve_candidate_sources(figs[0], model_cells=loaded_cells)
+    assert any(c["source_id"] == "model/1024.HK-model-v02.xlsx#Valuation Summary!C2" and c["is_cited"] for c in cands_val)
+    cands_inc = retrieve_candidate_sources(figs[1], model_cells=loaded_cells)
+    assert any(c["source_id"] == "model/1024.HK-model-v02.xlsx#Income Statement!D2" and c["is_cited"] for c in cands_inc)
+
+    # Full aaudit_draft run: zero "模型单元格坐标无效" broken refs
+    async def _sheet_judge(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        pool = {c["source_id"]: c for c in payload["candidate_sources_pool"]}
+        items = []
+        for f in payload["figures"]:
+            cids = f["candidate_source_ids"]
+            matched_c = next(
+                (pool[cid] for cid in cids if str(round(f["value"], 2)) in pool[cid]["text"]),
+                pool[cids[0]],
+            )
+            num_tok = str(matched_c["text"]).split("数值:")[-1].strip().split()[0]
+            items.append({
+                "id": f["id"],
+                "verdict": "supported",
+                "matched_source_id": matched_c["source_id"],
+                "quote": matched_c["text"],
+                "quote_number_raw": num_tok,
+                "explanation": "sheet cell match",
+            })
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_sheet_judge))
+    res = await aaudit_draft(draft, model_cells=loaded_cells, use_llm_judge=True, user_id="local-dev-user")
+    assert res.matched == 3
+    assert res.broken_ref_keys == []
+    assert len(res.unverified) == 0
+
+
+@pytest.mark.asyncio
+async def test_r10_a2_unreadable_cited_source_falls_back_and_still_flags_invalid_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A2-2 (blind r9 Kuaishou shape): when cited keys (`prov:peers_usd_20261123`,
+    `evidence:ks_3q26_interim`) do not exist, recall falls back to uncited sources so
+    real matches verify and real injected conflicts (`17.3 倍` vs `15.7 倍`, `同比增长 11.1%`
+    vs `同比下降 11.1%`) are judged `contradicted`, while the report still warns `引用失效`."""
+    thesis_doc = {
+        "evidence": [
+            {
+                "id": "E-20261123-04",
+                "period": "3Q26",
+                "fact": "快手 3Q26 线上营销服务收入 178.71 亿元，同比下降 11.1%。",
+                "figures": [],
+            }
+        ]
+    }
+    prov_records = {
+        "uuid-peers-001": {
+            "body": "全球同业估值对照（2026-11-23）：Meta 毛利率 81.0%、OPM 37.8%、NTM P/E 15.7 倍。",
+            "result_sha256": "sha-peers",
+        }
+    }
+    draft = (
+        "## 核心业务与全球对照\n\n"
+        "3Q26 线上营销服务收入 178.71 亿元（同比增长 11.1%） [引用33]。\n"
+        "全球坐标对照：Meta NTM P/E 17.3 倍 [引用46]。\n\n"
+        "## 引用\n"
+        "[引用33]: evidence:ks_3q26_interim\n"
+        "[引用46]: prov:peers_usd_20261123\n"
+    )
+
+    async def _fallback_judge(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        pool = {c["source_id"]: c for c in payload["candidate_sources_pool"]}
+        items = []
+        for f in payload["figures"]:
+            cids = f["candidate_source_ids"]
+            if f["raw"] == "178.71 亿元":
+                assert "E-20261123-04" in cids
+                items.append({
+                    "id": f["id"], "verdict": "supported", "matched_source_id": "E-20261123-04",
+                    "quote": pool["E-20261123-04"]["text"], "quote_number_raw": "178.71 亿元",
+                    "explanation": "matched via fallback",
+                })
+            elif f["raw"] == "11.1%":
+                assert "E-20261123-04" in cids
+                items.append({
+                    "id": f["id"], "verdict": "contradicted", "matched_source_id": "E-20261123-04",
+                    "quote": pool["E-20261123-04"]["text"], "quote_number_raw": "11.1%",
+                    "direction": 1, "quote_direction": -1,
+                    "explanation": "草稿写同比增长 11.1%，原文为同比下降 11.1%",
+                })
+            elif f["raw"] == "17.3 倍":
+                assert "uuid-peers-001" in cids
+                items.append({
+                    "id": f["id"], "verdict": "contradicted", "matched_source_id": "uuid-peers-001",
+                    "quote": pool["uuid-peers-001"]["text"], "quote_number_raw": "15.7 倍",
+                    "explanation": "Meta NTM P/E 原文为 15.7 倍，不是 17.3 倍",
+                })
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_fallback_judge))
+    res = await aaudit_draft(
+        draft,
+        thesis_doc=thesis_doc,
+        provenance_records=prov_records,
+        use_llm_judge=True,
+        user_id="local-dev-user",
+    )
+    assert res.matched == 1
+    assert len(res.contradicted) == 2
+    assert {c["raw"] for c in res.contradicted} == {"11.1%", "17.3 倍"}
+    assert len(res.unverified) == 0
+    # Invalid citations are STILL surfaced in broken_ref_keys and rendered in the report!
+    assert "evidence:ks_3q26_interim" in res.broken_ref_keys
+    assert "prov:peers_usd_20261123" in res.broken_ref_keys
+    md = render_audit_md(res, draft_path="drafts/ks.md")
+    assert "引用失效" in md
+    assert "`evidence:ks_3q26_interim`" in md
+    assert "`prov:peers_usd_20261123`" in md
+
+
+def test_r10_b1_window_preserves_full_number_and_mechanical_verify_checks_original_source() -> None:
+    """B1: 500-char hit window never truncates `120000 万元` into `1200`, and mechanical
+    verification checks quote/number boundaries against the original untrimmed source text."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+    from src.dalton.publish.match import _extract_hit_window, retrieve_candidate_sources
+    from src.dalton.publish.numbers import extract_figures
+
+    # Construct a body where index 500 lands strictly inside "120000 万元" right after "1200"
+    prefix = "甲" * 496
+    orig_body = f"{prefix}120000 万元，后续说明文字" + ("乙" * 200)
+    assert orig_body[496:500] == "1200"
+
+    draft_fig = extract_figures("FY2025 指标为 1,200 万元。")[0]
+    win = _extract_hit_window(orig_body, draft_fig, window=500, has_val_hit=False)
+    assert "120000 万元" in win, f"Window truncated numeric token or unit: {win[-40:]!r}"
+
+    # Even if an adversarial/truncated candidate snippet ends at "1200", carrying `source_full_text`
+    # causes mechanical verification to check boundaries against the original untrimmed source and reject.
+    cands_from_recall = retrieve_candidate_sources(
+        draft_fig,
+        provenance_records={"p-big": {"body": orig_body}},
+        limit=8,
+    )
+    assert cands_from_recall and cands_from_recall[0].get("source_full_text") == orig_body
+
+    fake_truncated_cand = [{
+        "source_id": "p-big",
+        "kind": "prov",
+        "text": orig_body[:500],  # Artificially cuts "120000" into "1200"
+        "source_full_text": orig_body,
+        "source_truncated": True,
+        "is_cited": False,
+    }]
+    bucket, detail = verify_llm_judge_verdict(
+        draft_fig,
+        {
+            "verdict": "supported",
+            "matched_source_id": "p-big",
+            "quote": orig_body[490:500],  # "...1200"
+            "quote_number_raw": "1200",
+            "explanation": "false truncated match",
+        },
+        fake_truncated_cand,
+    )
+    assert bucket == "uncertain", f"Truncated boundary match must never verify: {(bucket, detail)}"
+
+
+def test_r10_b2_alias_groups_separate_distinct_metrics() -> None:
+    """B2: Alias groups must never merge FCF/OCF, target_price/share_price, cash/total_debt, or DAU/MAU."""
+    from src.dalton.publish.match import _alias_groups_in_text
+
+    assert _alias_groups_in_text("自由现金流").isdisjoint(_alias_groups_in_text("经营现金流"))
+    assert _alias_groups_in_text("free cash flow").isdisjoint(_alias_groups_in_text("operating cash flow"))
+    assert _alias_groups_in_text("目标价").isdisjoint(_alias_groups_in_text("收盘价"))
+    assert _alias_groups_in_text("现金").isdisjoint(_alias_groups_in_text("总负债"))
+    assert _alias_groups_in_text("日活").isdisjoint(_alias_groups_in_text("月活"))
+    assert _alias_groups_in_text("DAU").isdisjoint(_alias_groups_in_text("MAU"))
+    # Same-caliber synonyms still group together
+    assert _alias_groups_in_text("经营现金流") == _alias_groups_in_text("operating cash flow")
+    assert _alias_groups_in_text("自由现金流") == _alias_groups_in_text("FCF")
+
+
+def test_r10_b3_recall_ranking_prioritizes_period_metric_and_preserves_conflicts() -> None:
+    """B3 (blind r9 E-08 shape): uncited recall prioritizes period+metric alignment ahead of
+    value hits and keyword overlap, and preserves same-metric different-value conflict sources
+    within the bounded candidate limit."""
+    from src.dalton.publish.match import retrieve_candidate_sources
+    from src.dalton.publish.numbers import extract_figures
+
+    # Blind r9 E-08 shape: draft says "FY25 经营现金流 107.35 亿元" (true FY25 OCF is 280 亿元; 107.35 is 9M26)
+    fig = extract_figures("FY25 经营现金流同比下滑至 107.35 亿元。")[0]
+
+    prov: dict[str, dict[str, Any]] = {}
+    # 10 long prose keyword-noise records (wrong period, wrong metric, high Chinese bigram overlap)
+    for i in range(10):
+        prov[f"p-noise-{i}"] = {
+            "body": f"行业背景观察：同比下滑趋势显著，现金回款与经营波动分析第 {i} 篇，FY23 数据综述。"
+        }
+    # 6 wrong-period exact value hits (9M26 OCF = 107.35 亿元)
+    for i in range(6):
+        prov[f"p-val-9m26-{i}"] = {
+            "body": f"9M26 经营现金流净流入 107.35 亿元（来源 {i}）。"
+        }
+    # 1 true conflict source: SAME period (FY25) + SAME metric (经营现金流), DIFFERENT value (280.5 亿元)
+    prov["p-conflict-fy25-ocf"] = {
+        "body": "FY25 经营现金流净流入 280.50 亿元。"
+    }
+    # 1 unrelated metric (自由现金流) with same period FY25 (must NOT alias-match 经营现金流!)
+    prov["p-fcf-fy25"] = {
+        "body": "FY25 自由现金流 117.74 亿元。"
+    }
+
+    cands = retrieve_candidate_sources(fig, provenance_records=prov, limit=8)
+    cand_ids = [c["source_id"] for c in cands]
+    assert len(cand_ids) <= 8
+    assert cand_ids[0] == "p-conflict-fy25-ocf", f"Same-period same-metric conflict must rank #1: {cand_ids}"
+
+    # Even when 8+ records have SAME period + SAME metric + SAME value (matching), a same-metric
+    # different-value conflict source must still be preserved inside the bounded cap.
+    prov_crowded: dict[str, dict[str, Any]] = {
+        f"p-same-{i}": {"body": f"FY25 经营现金流同比下滑至 107.35 亿元（口径 {i}）。"}
+        for i in range(8)
+    }
+    prov_crowded["p-true-conflict"] = {"body": "FY25 经营现金流为 280.50 亿元。"}
+    cands_crowded = retrieve_candidate_sources(fig, provenance_records=prov_crowded, limit=8)
+    crowded_ids = [c["source_id"] for c in cands_crowded]
+    assert len(crowded_ids) <= 8
+    assert "p-true-conflict" in crowded_ids, f"Same-metric conflict source was dropped under cap: {crowded_ids}"
+
+
+def test_r10_b4_mixed_footnotes_retain_facts_ledger_via_shared_resolver() -> None:
+    """B4: Mixing traditional footnotes and `[引用N]` (including `f:./facts.md#key` and scoped
+    facts delegation) uses the exact same resolver for pre-check and recall and retains every
+    resolvable facts ledger entry."""
+    from src.dalton.publish.match import match_figures, retrieve_candidate_sources
+    from src.dalton.publish.numbers import extract_figures, parse_facts_ledger
+
+    facts_md = (
+        '<!-- DALTON-FACTS-FILE path="research/ks/facts.md" -->\n'
+        "<!-- FACTS-LEDGER -->\n"
+        "| id | metric | period | value | unit | ref |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| rev_3q26 | 集团总收入 | 3Q26 | 315.92 | CNY_100mn | f:rev_base |\n"
+        "| rev_base | 集团总收入 | 3Q26 | 315.92 | CNY_100mn | 3Q26中报 |\n"
+        "<!-- END -->\n"
+        "<!-- /DALTON-FACTS-FILE -->\n"
+    )
+    thesis_doc = {
+        "evidence": [
+            {"id": "E-KS-01", "period": "3Q26", "fact": "3Q26 集团总收入 315.92 亿元。", "figures": []}
+        ]
+    }
+    draft = (
+        "## 财务\n\n"
+        "3Q26 集团总收入为 315.92 亿元 [引用1][^f1]。\n\n"
+        "[^f1]: f:./research/ks/facts.md#rev_3q26\n\n"
+        "## 引用\n"
+        "[引用1]: evidence:E-KS-01\n"
+    )
+    figs = extract_figures(draft)
+    ledger = parse_facts_ledger(facts_md)
+    outcomes = match_figures(figs, thesis_doc=thesis_doc, facts_ledger=ledger)
+    assert not outcomes[0].lock_unverified and not outcomes[0].broken_ref_keys
+
+    cands = retrieve_candidate_sources(figs[0], thesis_doc=thesis_doc, facts_ledger=ledger, limit=8)
+    cand_ids = {c["source_id"] for c in cands if c.get("is_cited")}
+    assert "E-KS-01" in cand_ids
+    assert "research/ks/facts.md#rev_3q26" in cand_ids
+    assert "research/ks/facts.md#rev_base" in cand_ids
+
+
+@pytest.mark.asyncio
+async def test_r10_b5_b6_b7_b8_worker_cancel_shared_batch_deadline_no_post_deadline_write_and_wording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B5: Caller cancellation stops claiming new batches, cancels workers, and awaits exit.
+    B6 & B7: One shared per-batch deadline bounds primary/fallback/repair and suppresses post-deadline
+    verification DB writes (`_mark_journal_non_replayable`).
+    B8: `render_audit_md` uses `另有未能判断`."""
+    import time
+
+    from src.dalton.publish.audit import (
+        AuditResult,
+        _judge_single_batch_call,
+        render_audit_md,
+    )
+
+    # --- B5: Caller cancellation cancels active workers and claims no further batches ---
+    cfg = get_dalton_config()
+    monkeypatch.setattr(cfg.publish, "audit_concurrency", 2)
+    started_batches = 0
+    worker_cancelled_count = 0
+    all_started = asyncio.Event()
+
+    async def _blocking_assist(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        nonlocal started_batches, worker_cancelled_count
+        started_batches += 1
+        if started_batches >= 2:
+            all_started.set()
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            worker_cancelled_count += 1
+            raise
+        return AssistResult(ok=True, data={"items": []}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_blocking_assist))
+    draft_many = "\n".join(f"## 第{i}节\nFY2025 指标{i} 为 {10 + i} 亿元。\n" for i in range(1, 9))
+    outer_task = asyncio.create_task(
+        aaudit_draft(draft_many, thesis_doc={"evidence": []}, use_llm_judge=True, user_id="local-dev-user")
+    )
+    await asyncio.wait_for(all_started.wait(), timeout=2.0)
+    outer_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer_task
+    # All active workers were cancelled & awaited before outer_task exited, and no queued batches started after cancel.
+    assert worker_cancelled_count == 2
+    assert started_batches == 2
+
+    # --- B6 & B7: Shared per-batch deadline + no _mark_journal_non_replayable write after deadline ---
+    captured_deadlines: list[float | None] = []
+    mark_non_replayable_mock = create_autospec(audit_mod._mark_journal_non_replayable, return_value=None)
+    monkeypatch.setattr(audit_mod, "_mark_journal_non_replayable", mark_non_replayable_mock)
+
+    async def _slow_bad_verdict(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        captured_deadlines.append(kw.get("deadline"))
+        await asyncio.sleep(0.08)
+        # Missing item triggers bad_reasons=['missing_item'], which would call _mark_journal_non_replayable if within deadline
+        return AssistResult(ok=True, data={"items": []}, model="m", invocation_id="inv-late-1")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_slow_bad_verdict))
+    fig = extract_figures("FY2025 营收 100 亿元。")[0]
+    t_before = time.monotonic()
+    overall_dl = t_before + 100.0
+    await _judge_single_batch_call(
+        [(0, fig, [])],
+        section_title="财务",
+        user_id="local-dev-user",
+        deadline=overall_dl,
+        audit_model="m",
+        audit_fallbacks=["fb1"],
+        batch_timeout_s=0.04,
+    )
+    # B7: assist_json received the tighter per-batch deadline (~t_before + 0.04), NOT overall_dl (+100s)
+    assert len(captured_deadlines) == 1 and captured_deadlines[0] is not None
+    assert captured_deadlines[0] < t_before + 1.0
+    # B6: Because the response returned after batch_deadline expired, _mark_journal_non_replayable was NOT called
+    mark_non_replayable_mock.assert_not_awaited()
+
+    # --- B8: render_audit_md count line wording ---
+    aud_unc = AuditResult(
+        draft_sha256="a" * 64,
+        figures=2,
+        matched=1,
+        exempt=0,
+        matches=[{"id": "F-001", "raw": "10", "line": 1}],
+        uncertain=[{"id": "F-002", "raw": "20", "line": 2, "reason": "uncertain", "hint": "h"}],
+    )
+    md_unc = render_audit_md(aud_unc, draft_path="drafts/w.md")
+    assert "另有未能判断 1" in md_unc
+    assert "另有无法判断" not in md_unc
