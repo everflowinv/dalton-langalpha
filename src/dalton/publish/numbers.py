@@ -12,6 +12,7 @@ from typing import Any
 # Period tokens: FY2026, FY26, FY26Q3, 3Q26, 3QFY26, Q3 2026, 2026Q3, 1H26, 9M26, 2026年前三季度, LTM, NTM
 _PERIOD_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])("
+    r"(?:"
     r"FY(?:(?:19|20)\d{2}|[12]\d)\s*(?:Q[1-4]|[1-4]Q|H[12]|[12]H)[AEFP]?|"
     r"(?:[1-4]Q|Q[1-4]|[12]H)\s*FY(?:(?:19|20)\d{2}|[12]\d)[AEFP]?|"
     r"FY(?:(?:19|20)\d{2}|[12]\d)[AEFP]?|[1-4]Q(?:(?:19|20)\d{2}|[12]\d)[AEFP]?|(?:20\d{2}|2\d)\s*Q[1-4][AEFP]?|"
@@ -19,7 +20,9 @@ _PERIOD_TOKEN_RE = re.compile(
     r"[12]H(?:(?:19|20)\d{2}|[12]\d)[AEFP]?|(?:20\d{2}|2\d)\s*H[12][AEFP]?|9M(?:(?:19|20)\d{2}|[12]\d)[AEFP]?|"
     r"(?:19|20)\d{2}\s*年?\s*(?:Q[1-4]|[1-4]Q|第?[一二三四1-4]季度|前三季度|前九个月|前9个月|上半年|下半年|全年|财年|年末|年底)|"
     r"fiscal(?:\s+year)?\s+(?:19|20)\d{2}|前三季度|LTM(?:-\d{4}-\d{2})?|NTM|20\d{2}[AEFP]"
-    r")(?![A-Za-z0-9])",
+    r")(?![A-Za-z0-9])|"
+    r"(?<![-–~至/])(?:19|20)\d{2}\s*年(?!\s*(?:(?:1[0-2]|0?[1-9])(?:\s*[-–~至到]\s*(?:1[0-2]|0?[1-9]))?\s*月|[一二三四五六七八九十]{1,2}\s*月|[0-3]?\d\s*[日号]|第?[一二三四1-4]\s*季|季报|中报|[上下]?半年|Q[1-4]|[1-4]Q|H[12]|[12]H|9M|前[一二三四五六七八九十\d]+\s*(?:个?月|季)|[-–~至到/]\s*(?:19|20)?\d{2}))"
+    r")",
     re.IGNORECASE,
 )
 _LTM_EXPR_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?:LTM|TTM)(?![A-Za-z0-9])|(?:过去|近)\s*12\s*个月)", re.IGNORECASE)
@@ -176,7 +179,7 @@ def normalize_period(raw_period: str | None) -> str:
     if m := re.match(r"^(?:19|20)(\d{2})\s*年?\s*(上半年|下半年|全年|财年|年末|年底)$", s):
         yy, kind_cn = m.group(1), m.group(2)
         return f"1H{yy}" if kind_cn == "上半年" else (f"2H{yy}" if kind_cn == "下半年" else f"FY20{yy}")
-    if m := re.match(r"^(?:FISCAL(?:\s+YEAR)?\s+)?((?:19|20)\d{2})$", s):
+    if m := re.match(r"^(?:FISCAL(?:\s+YEAR)?\s+)?((?:19|20)\d{2})(?:\s*年)?$", s):
         return f"FY{m.group(1)}"
     return s
 

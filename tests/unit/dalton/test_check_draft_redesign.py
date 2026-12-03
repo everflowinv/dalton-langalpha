@@ -2925,4 +2925,161 @@ def test_r13_item9_sheet_only_citation_preserves_space_before_cjk() -> None:
     assert fns["引用2"] == "model:model/report.xlsx#2024 年报"
 
 
+# ---------------------------------------------------------------------------
+# 9. Round 14 regression tests (3 targeted production-draft fixes)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r14_item1_same_sentence_two_entities_same_value_judged_separately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R14 #1: Two entities with the same value in comma/semicolon-separated clauses of the same
+    sentence MUST NOT share an intra-draft dedup key; each clause is judged separately."""
+    thesis_doc = {
+        "evidence": [
+            {"id": "E-COMP", "period": "FY2025", "fact": "FY25 京东收入 100 亿元；FY25 美团收入 200 亿元。", "figures": []},
+        ]
+    }
+    draft = (
+        "## 同业对比\n\n"
+        "FY25 京东收入 100 亿元，美团收入 100 亿元 [引用1]。\n\n"
+        "## 引用\n"
+        "[引用1]: evidence:E-COMP\n"
+    )
+    judged_clauses: list[str] = []
+
+    async def _judge_same_sent(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        sent_by_id: dict[str, str] = {}
+        for f in payload["figures"]:
+            sent = str(f.get("sentence") or sent_by_id.get(str(f.get("sentence_ref") or ""), ""))
+            sent_by_id[str(f["id"])] = sent
+            span = f.get("char_span") or [0, 0]
+            prefix = sent[max(0, int(span[0]) - 8) : int(span[0])]
+            judged_clauses.append(prefix)
+            if "美团" in prefix:
+                items.append({
+                    "id": f["id"],
+                    "verdict": "contradicted",
+                    "conflict_type": "numeric_mismatch",
+                    "matched_source_id": "E-COMP",
+                    "quote": "FY25 美团收入 200 亿元",
+                    "quote_number_raw": "200 亿元",
+                    "explanation": "美团 FY25 收入应为 200 亿元而非 100 亿元",
+                })
+            else:
+                items.append({
+                    "id": f["id"],
+                    "verdict": "supported",
+                    "matched_source_id": "E-COMP",
+                    "quote": "FY25 京东收入 100 亿元",
+                    "quote_number_raw": "100 亿元",
+                    "explanation": "京东 FY25 收入一致",
+                })
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_same_sent))
+    res = await aaudit_draft(draft, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
+    assert len(judged_clauses) == 2, f"Both clauses must be sent to the model separately, got {judged_clauses}"
+    assert not res.labeling.get("dedup_reused_figures")
+    assert res.matched == 1
+    assert len(res.contradicted) == 1
+
+
+@pytest.mark.asyncio
+async def test_r14_item2_spaced_non_gaap_detected_as_non_gaap_and_blocks_gaap_verify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R14 #2: Spaced '非 GAAP' / '非 IFRS' / 'non GAAP' must strip non-prefix expressions first so
+    they resolve to 'non_gaap'/'non_ifrs' (not ambiguous) and block false verification against GAAP."""
+    from src.dalton.publish.audit import _detect_accounting_basis
+
+    assert _detect_accounting_basis("非 GAAP") == "non_gaap"
+    assert _detect_accounting_basis("非GAAP") == "non_gaap"
+    assert _detect_accounting_basis("Non-GAAP") == "non_gaap"
+    assert _detect_accounting_basis("non GAAP") == "non_gaap"
+    assert _detect_accounting_basis("非 IFRS") == "non_ifrs"
+    assert _detect_accounting_basis("GAAP") == "gaap"
+    assert _detect_accounting_basis("IFRS") == "ifrs"
+    assert _detect_accounting_basis("非 GAAP 净利润与 GAAP 净利润") == ""
+
+    thesis_doc = {
+        "evidence": [
+            {"id": "E-GAAP", "period": "FY2025", "fact": "FY25 GAAP 净利润为 50 亿元。", "figures": []},
+        ]
+    }
+    draft = (
+        "## 盈利能力\n\n"
+        "FY25 非 GAAP 净利润为 50 亿元 [引用1]。\n\n"
+        "## 引用\n"
+        "[引用1]: evidence:E-GAAP\n"
+    )
+
+    async def _judge_basis(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = [
+            {
+                "id": f["id"],
+                "verdict": "supported",
+                "matched_source_id": "E-GAAP",
+                "quote": "FY25 GAAP 净利润为 50 亿元",
+                "quote_number_raw": "50 亿元",
+                "explanation": "matched",
+            }
+            for f in payload["figures"]
+        ]
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_basis))
+    res = await aaudit_draft(draft, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
+    assert res.matched == 0, f"'非 GAAP' figure must NEVER verify against a GAAP source: {res.to_dict()}"
+    assert len(res.uncertain) == 1
+
+
+@pytest.mark.asyncio
+async def test_r14_item3_bare_chinese_year_recognized_as_fy_and_blocks_period_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R14 #3: Bare '2024年' (not followed by month/day/quarter) resolves to FY2024 like '2024年全年',
+    while '2024年3月' and '2024年第三季度' must NOT resolve to FY2024."""
+    assert extract_figures("2024年公司收入 100 亿元。\n")[0].period == "FY2024"
+    assert extract_figures("2024年全年公司收入 100 亿元。\n")[0].period == "FY2024"
+    assert extract_figures("2024年3月公司收入 10 亿元。\n")[0].period == ""
+    assert extract_figures("2024 年 3 月公司收入 10 亿元。\n")[0].period == ""
+    assert extract_figures("2024年第三季度公司收入 25 亿元。\n")[0].period == "3Q24"
+    assert extract_figures("截至 2024 年 12 月 31 日公司存货 30 亿元。\n")[0].period == ""
+
+    thesis_doc = {
+        "evidence": [
+            {"id": "E-YR", "period": "FY2025", "fact": "2025年全年公司营收为 100 亿元。", "figures": []},
+        ]
+    }
+    draft = (
+        "## 历史业绩\n\n"
+        "2024年公司营收为 100 亿元 [引用1]。\n\n"
+        "## 引用\n"
+        "[引用1]: evidence:E-YR\n"
+    )
+
+    async def _judge_year(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = [
+            {
+                "id": f["id"],
+                "verdict": "supported",
+                "matched_source_id": "E-YR",
+                "quote": "2025年全年公司营收为 100 亿元",
+                "quote_number_raw": "100 亿元",
+                "explanation": "matched",
+            }
+            for f in payload["figures"]
+        ]
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_year))
+    res = await aaudit_draft(draft, thesis_doc=thesis_doc, use_llm_judge=True, user_id="local-dev-user")
+    assert res.matched == 0, f"Bare '2024年' (FY2024) must NEVER verify against a FY2025 source: {res.to_dict()}"
+    assert len(res.uncertain) == 1
+
+
+
 

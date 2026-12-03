@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import threading
 import time
 from typing import Any
@@ -207,6 +208,12 @@ async def test_hotspots_run_off_the_event_loop_thread(monkeypatch):
     assert all(t != loop_thread for t in ran_on.values())
 
 
+def _without_timings(result):
+    """Wall-clock stage timings differ run to run; compare everything else."""
+    labeling = {k: v for k, v in (result.labeling or {}).items() if k != "stage_timings_ms"}
+    return dataclasses.replace(result, labeling=labeling)
+
+
 @pytest.mark.asyncio
 async def test_offloaded_audit_matches_inline_result(monkeypatch):
     _stub_assist(monkeypatch, [])
@@ -217,7 +224,7 @@ async def test_offloaded_audit_matches_inline_result(monkeypatch):
 
     monkeypatch.setattr(asyncio, "to_thread", _inline)
     inline = await audit_mod.aaudit_draft(DRAFT, provenance_records=PROV, use_llm_judge=True, user_id="u1")
-    assert threaded == inline
+    assert _without_timings(threaded) == _without_timings(inline)
 
 
 def test_cached_parse_equals_direct_parse_and_is_per_instance():
@@ -270,7 +277,7 @@ async def test_threaded_audit_equals_inline_reference_with_successful_labels_and
 
     monkeypatch.setattr(asyncio, "to_thread", _inline)
     reference = await audit_mod.aaudit_draft(DRAFT, provenance_records=prov, use_llm_judge=True, user_id="u1")
-    assert threaded == reference
+    assert _without_timings(threaded) == _without_timings(reference)
 
 
 @pytest.mark.asyncio

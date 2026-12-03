@@ -1496,10 +1496,10 @@ _ISO_FULL_DATE_RE = re.compile(r"(?<![\d])((?:19|20)\d{2})[-/.](0?[1-9]|1[0-2])[
 _CN_FULL_DATE_RE = re.compile(r"((?:19|20)\d{2})\s*年\s*(0?[1-9]|1[0-2])\s*月\s*(0?[1-9]|[12]\d|3[01])\s*[日号]")
 _TRAILING_PAREN_RE = re.compile(r"^\s*[（(]([^）)]{1,40})[）)]")
 
-_NON_GAAP_RE = re.compile(r"(?:(?<![a-z])non[-\s]?gaap(?![a-z])|非\s*gaap|非通用会计准则)", re.IGNORECASE)
-_GAAP_ONLY_RE = re.compile(r"(?:(?<![a-z-])(?<!non[-\s])(?<!非)\bgaap\b|(?<!非)通用会计准则)", re.IGNORECASE)
-_NON_IFRS_RE = re.compile(r"(?:(?<![a-z])non[-\s]?ifrs(?![a-z])|非\s*ifrs|非国际财务报告准则)", re.IGNORECASE)
-_IFRS_ONLY_RE = re.compile(r"(?:(?<![a-z-])(?<!non[-\s])(?<!非)\bifrs\b|(?<!非)国际财务报告准则)", re.IGNORECASE)
+_NON_GAAP_RE = re.compile(r"(?:(?<![a-z])non[-\s–—]*gaap(?![a-z])|非\s*gaap(?![a-z])|非\s*通用会计准则)", re.IGNORECASE)
+_GAAP_ONLY_RE = re.compile(r"(?:(?<![a-z])gaap(?![a-z])|通用会计准则)", re.IGNORECASE)
+_NON_IFRS_RE = re.compile(r"(?:(?<![a-z])non[-\s–—]*ifrs(?![a-z])|非\s*ifrs(?![a-z])|非\s*国际财务报告准则)", re.IGNORECASE)
+_IFRS_ONLY_RE = re.compile(r"(?:(?<![a-z])ifrs(?![a-z])|国际财务报告准则)", re.IGNORECASE)
 _SEMANTIC_CONFLICT_EXPLANATION_RE = re.compile(
     r"(?:期间|跨期|归属|错配|口径|会计|主体|分部|指引|一致预期|预期|预测|实际|同业|竞争|集团|指标|项目|行头|列头|对调|混用|"
     r"非\s*gaap|non[-\s]?gaap|非\s*ifrs|non[-\s]?ifrs|gaap|ifrs|"
@@ -1545,10 +1545,12 @@ def _detect_accounting_basis(text: str) -> str:
     s = (text or "").strip()
     if not s:
         return ""
-    has_ng = bool(_NON_GAAP_RE.search(s))
-    has_g = bool(_GAAP_ONLY_RE.search(s))
-    has_ni = bool(_NON_IFRS_RE.search(s))
-    has_i = bool(_IFRS_ONLY_RE.search(s))
+    rem, n_ng = _NON_GAAP_RE.subn(" ", s)
+    rem, n_ni = _NON_IFRS_RE.subn(" ", rem)
+    has_ng = n_ng > 0
+    has_ni = n_ni > 0
+    has_g = bool(_GAAP_ONLY_RE.search(rem))
+    has_i = bool(_IFRS_ONLY_RE.search(rem))
     found: set[str] = set()
     if has_ng:
         found.add("non_gaap")
@@ -2777,6 +2779,7 @@ def _intra_draft_dedup_key(
     if d_dir is None:
         return None
     local_ctx = _extract_local_recall_context(fig)
+    local_clause = _extract_local_clause(d_ctx, fig.raw, char_start=d_cs, char_end=d_ce)
     local_toks = frozenset(_extract_recall_tokens(local_ctx))
     if not local_toks:
         return None
@@ -2795,6 +2798,7 @@ def _intra_draft_dedup_key(
         tbl_col,
         _normalize_ws(sent),
         _normalize_ws(local_ctx),
+        _normalize_ws(local_clause),
         fig.raw,
         round(float(fig.value), 9),
         str(fig.unit or "other"),
