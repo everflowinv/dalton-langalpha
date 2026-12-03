@@ -18,7 +18,7 @@ import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch  # DALTON-HOOK(external-share-guard)
 
 import pytest
 from fastapi import HTTPException
@@ -585,6 +585,20 @@ def test_share_gate_hides_the_users_profile_and_automation_files() -> None:
     assert not shared_path_visible(agents, ".agents/user/profile/watchlist.json")
 
 
+@pytest.fixture(autouse=True)
+def _allow_legacy_share_fixtures_for_containment():
+    # DALTON-HOOK(external-share-guard): upstream containment tests use legacy audience-less
+    # share fixtures; bypass the two-tier audience gate here so path-containment assertions stay covered.
+    from src.server.app import share_access
+
+    with patch.object(
+        share_access,
+        "shared_thread_allows_files",
+        create_autospec(share_access.shared_thread_allows_files, return_value=True),
+    ):
+        yield
+
+
 @pytest.mark.asyncio
 async def test_shared_listing_leaves_out_the_notes_file(tree) -> None:
     rows = [{"path": p} for p in ("agent.md", "docs/agent.md", "work/report.html")]
@@ -733,7 +747,10 @@ async def test_shared_serve_denies_an_unusable_stored_scope(tree) -> None:
 @pytest.mark.asyncio
 async def test_shared_pdf_pulls_subresources_through_the_token(tree) -> None:
     """The renderer carries no token, so the prefix it may fetch under is the gate."""
-    thread = _shared_thread({"allow_files": True, "root_path": "work/report"})
+    # DALTON-HOOK(share-redaction): PDF export requires allow_download in addition to allow_files
+    thread = _shared_thread(
+        {"allow_files": True, "allow_download": True, "root_path": "work/report"}
+    )
     render = AsyncMock(return_value=b"%PDF-1.4")
     with (
         patch(_SHARE_THREAD, AsyncMock(return_value=thread)),
@@ -760,7 +777,10 @@ async def test_shared_pdf_pulls_subresources_through_the_token(tree) -> None:
 
 @pytest.mark.asyncio
 async def test_shared_pdf_refuses_a_path_outside_the_token_scope(tree) -> None:
-    thread = _shared_thread({"allow_files": True, "root_path": "work/report"})
+    # DALTON-HOOK(share-redaction): PDF export requires allow_download in addition to allow_files
+    thread = _shared_thread(
+        {"allow_files": True, "allow_download": True, "root_path": "work/report"}
+    )
     render = AsyncMock(return_value=b"%PDF-1.4")
     with (
         patch(_SHARE_THREAD, AsyncMock(return_value=thread)),

@@ -1410,23 +1410,33 @@ async def test_five_thread_routes_and_external_stop_sharing_legacy_payload(
     assert "share_permissions" not in saved_kwargs
     assert resp_stop.permissions.allow_files is False
 
-    # Enabling sharing (is_shared=True) as external member returns 403 external_member_forbidden
-    # for both default public and organization audience payloads (never audience_unavailable)
-    for req_payload in (
-        ThreadShareRequest(is_shared=True),
+    # Enabling public sharing (is_shared=True) as external member succeeds without files,
+    # while selecting organization audience returns 403 external_member_forbidden.
+    resp_pub = await threads_sharing.update_thread_share(
+        THREAD_ID,
         ThreadShareRequest(
             is_shared=True,
-            permissions=SharePermissions(audience="organization"),
+            permissions=SharePermissions(audience="public", allow_files=True, allow_download=True),
         ),
-    ):
-        with pytest.raises(HTTPException) as exc_start_share:
-            await threads_sharing.update_thread_share(
-                THREAD_ID,
-                req_payload,
-                x_user_id="ext-1",
-            )
-        assert exc_start_share.value.status_code == 403
-        assert exc_start_share.value.detail["code"] == "external_member_forbidden"
+        x_user_id="ext-1",
+    )
+    assert resp_pub.is_shared is True
+    assert resp_pub.permissions.audience == "public"
+    assert resp_pub.permissions.allow_files is False
+    assert resp_pub.permissions.allow_download is False
+    assert resp_pub.audiences == ["public"]
+
+    with pytest.raises(HTTPException) as exc_org_share:
+        await threads_sharing.update_thread_share(
+            THREAD_ID,
+            ThreadShareRequest(
+                is_shared=True,
+                permissions=SharePermissions(audience="organization"),
+            ),
+            x_user_id="ext-1",
+        )
+    assert exc_org_share.value.status_code == 403
+    assert exc_org_share.value.detail["code"] == "external_member_forbidden"
 
 
 # ---------------------------------------------------------------------------

@@ -192,7 +192,7 @@ describe('ThreadSharePanel, ShareButton, and FileHeaderActions permissions', () 
     expect(h.saveThreadSharing.mock.calls[0][2]).not.toHaveProperty('permissions');
   });
 
-  it('hides share URL, copy button, audience picker, file checkboxes, library row, and SharedInWorkspace copy for external members', () => {
+  it('lets external members share publicly (text-only) while hiding organization option, file checkboxes, library row, and SharedInWorkspace copy', async () => {
     setTier('external');
     h.sharedLinks = [
       {
@@ -208,12 +208,42 @@ describe('ThreadSharePanel, ShareButton, and FileHeaderActions permissions', () 
     ];
     renderWithProviders(<ThreadSharePanel threadId="th-1" workspaceId="ws-1" />);
 
-    expect(screen.queryByText(/\/s\/thread-code/)).toBeNull();
-    expect(screen.queryByTitle(/Copy link|复制链接/)).toBeNull();
+    // Share URL and copy button ARE shown for the thread's public link
+    expect(screen.getByText(/\/s\/thread-code/)).toBeInTheDocument();
+    expect(screen.getAllByTitle(/Copy link|复制链接/)).toHaveLength(1);
+    // Audience picker shows ONLY the public radio option (no organization option)
+    const radios = screen.getAllByRole('radio') as HTMLInputElement[];
+    expect(radios).toHaveLength(1);
+    expect(radios[0].value).toBe('public');
+    expect(radios[0].checked).toBe(true);
+    // No file checkboxes, no org library publish row, and SharedInWorkspace still offers Stop without Copy
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(screen.queryByTestId('library-publish-row')).toBeNull();
     expect(screen.getByText('Historical Public Monitor')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Stop|停止/ })).toBeInTheDocument();
+  });
+
+  it('allows external member to enable public sharing with files forced off', async () => {
+    setTier('external');
+    h.shareState = {
+      is_shared: false,
+      share_token: '',
+      share_url: '',
+      permissions: { allow_files: true, allow_download: true, audience: 'organization' },
+      audiences: ['public'],
+    };
+
+    renderWithProviders(<ThreadSharePanel threadId="th-1" workspaceId="ws-1" />);
+    const radios = screen.getAllByRole('radio') as HTMLInputElement[];
+    expect(radios).toHaveLength(1);
+    expect(radios[0].value).toBe('public');
+
+    fireEvent.click(screen.getByRole('switch'));
+    await waitFor(() => expect(h.saveThreadSharing).toHaveBeenCalledTimes(1));
+    expect(h.saveThreadSharing.mock.calls[0][2]).toEqual({
+      is_shared: true,
+      permissions: { audience: 'public', allow_files: false, allow_download: false },
+    });
   });
 
   it('keeps stop clickable during unknown/confirming state while disabling enable and file checkboxes', async () => {
@@ -290,7 +320,7 @@ describe('ThreadSharePanel, ShareButton, and FileHeaderActions permissions', () 
     );
   });
 
-  it('hides ShareButton for external member without active share and disables it for unknown identity without active share', () => {
+  it('shows enabled ShareButton for external member without active share and disables it for unknown identity without active share', () => {
     h.shareState = { is_shared: false, share_token: '', share_url: '', permissions: {} };
     h.sharedLinks = [];
 
@@ -298,7 +328,7 @@ describe('ThreadSharePanel, ShareButton, and FileHeaderActions permissions', () 
     const { unmount } = renderWithProviders(
       <ShareButton threadId="th-1" initialIsShared={false} workspaceId="ws-1" />,
     );
-    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.getByRole('button')).toBeEnabled();
     unmount();
 
     setTier('unknown', { status: 'loading', isConfirming: true });
@@ -383,51 +413,120 @@ describe('ThreadSharePanel, ShareButton, and FileHeaderActions permissions', () 
     expect(screen.getByRole('switch')).not.toBeDisabled();
   });
 
-  it('strips historical allow_files and allow_download when non-admin enables sharing and blocks non-admin checkbox toggles in either direction', async () => {
+  it('lets internal (non-admin) members switch between both tiers and toggle file permissions only on organization tier', async () => {
+    // 1. Turning on sharing on public tier strips stale file permissions
     setTier('internal');
     h.shareState = {
       is_shared: false,
       share_token: '',
       share_url: '',
-      permissions: { allow_files: true, allow_download: true },
+      permissions: { allow_files: true, allow_download: true, audience: 'public' },
+      audiences: ['public', 'organization'],
     };
 
-    const { unmount } = renderWithProviders(<ThreadSharePanel threadId="th-1" workspaceId="ws-1" />);
+    const { unmount: unmountOff } = renderWithProviders(
+      <ThreadSharePanel threadId="th-1" workspaceId="ws-1" />,
+    );
     fireEvent.click(screen.getByRole('switch'));
-
     await waitFor(() => expect(h.saveThreadSharing).toHaveBeenCalledTimes(1));
     expect(h.saveThreadSharing.mock.calls[0][2]).toEqual({
       is_shared: true,
-      permissions: { allow_files: false, allow_download: false },
+      permissions: { audience: 'public', allow_files: false, allow_download: false },
     });
-    unmount();
+    unmountOff();
 
-    // Non-admin sees file permission checkboxes disabled even when already checked.
+    // 2. On public tier, file checkboxes are hidden; switching to organization defaults allow_files + allow_download to true
     h.saveThreadSharing.mockClear();
     h.shareState = {
       is_shared: true,
       share_token: 'thread-code',
       share_url: '/s/thread-code',
-      permissions: { allow_files: true, allow_download: true, audience: 'public' },
+      permissions: { allow_files: false, allow_download: false, audience: 'public' },
       audiences: ['public', 'organization'],
     };
-    const { unmount: unmountInternal } = renderWithProviders(
+    const { unmount: unmountPub } = renderWithProviders(
       <ThreadSharePanel threadId="th-1" workspaceId="ws-1" />,
     );
-    const checkboxes = screen.getAllByRole('checkbox');
-    expect(checkboxes).toHaveLength(2);
-    expect(checkboxes[0]).toBeDisabled();
-    expect(checkboxes[1]).toBeDisabled();
-    unmountInternal();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    const pubRadios = screen.getAllByRole('radio') as HTMLInputElement[];
+    expect(pubRadios.map((r) => r.value)).toEqual(['public', 'organization']);
+    fireEvent.click(pubRadios[1]);
+    await waitFor(() => expect(h.saveThreadSharing).toHaveBeenCalledTimes(1));
+    expect(h.saveThreadSharing.mock.calls[0][2]).toEqual({
+      is_shared: true,
+      permissions: { audience: 'organization', allow_files: true, allow_download: true },
+    });
+    unmountPub();
 
-    // Stale admin closure downgraded to internal synchronously before unchecking is also blocked.
-    setTier('admin');
-    renderWithProviders(<ThreadSharePanel threadId="th-1" workspaceId="ws-1" />);
-    const adminBoxes = screen.getAllByRole('checkbox');
-    expect(adminBoxes[0]).toBeEnabled();
-    setTier('internal');
-    fireEvent.click(adminBoxes[0]);
+    // 3. On organization tier, internal (non-admin) sees BOTH checkboxes checked and ENABLED,
+    //    can uncheck allow_download, and switching to public immediately clears both file permissions
+    h.saveThreadSharing.mockClear();
+    h.shareState = {
+      is_shared: true,
+      share_token: 'thread-code',
+      share_url: '/s/thread-code',
+      permissions: { allow_files: true, allow_download: true, audience: 'organization' },
+      audiences: ['public', 'organization'],
+    };
+    const { unmount: unmountOrg } = renderWithProviders(
+      <ThreadSharePanel threadId="th-1" workspaceId="ws-1" />,
+    );
+    const orgBoxes = screen.getAllByRole('checkbox') as HTMLInputElement[];
+    expect(orgBoxes).toHaveLength(2);
+    expect(orgBoxes[0]).toBeEnabled();
+    expect(orgBoxes[0].checked).toBe(true);
+    expect(orgBoxes[1]).toBeEnabled();
+    expect(orgBoxes[1].checked).toBe(true);
+
+    fireEvent.click(orgBoxes[1]);
+    await waitFor(() => expect(h.saveThreadSharing).toHaveBeenCalledTimes(1));
+    expect(h.saveThreadSharing.mock.calls[0][2]).toEqual({
+      is_shared: true,
+      permissions: { audience: 'organization', allow_files: true, allow_download: false },
+    });
+
+    h.saveThreadSharing.mockClear();
+    const orgRadios = screen.getAllByRole('radio') as HTMLInputElement[];
+    fireEvent.click(orgRadios[0]);
+    await waitFor(() => expect(h.saveThreadSharing).toHaveBeenCalledTimes(1));
+    expect(h.saveThreadSharing.mock.calls[0][2]).toEqual({
+      is_shared: true,
+      permissions: { audience: 'public', allow_files: false, allow_download: false },
+    });
+
+    // 4. Stale internal closure downgraded to external synchronously before unchecking is blocked
+    h.saveThreadSharing.mockClear();
+    setTier('external');
+    fireEvent.click(orgBoxes[0]);
     expect(h.saveThreadSharing).not.toHaveBeenCalled();
+    unmountOrg();
+  });
+
+  it('shows file checkboxes immediately on organization audience before enabling the link and preserves is_shared=false when adjusting them', async () => {
+    setTier('internal');
+    h.shareState = {
+      is_shared: false,
+      share_token: '',
+      share_url: '',
+      permissions: { allow_files: true, allow_download: true, audience: 'organization' },
+      audiences: ['public', 'organization'],
+    };
+
+    renderWithProviders(<ThreadSharePanel threadId="th-1" workspaceId="ws-1" />);
+    const boxes = screen.getAllByRole('checkbox') as HTMLInputElement[];
+    expect(boxes).toHaveLength(2);
+    expect(boxes[0]).toBeEnabled();
+    expect(boxes[0].checked).toBe(true);
+    expect(boxes[1]).toBeEnabled();
+    expect(boxes[1].checked).toBe(true);
+
+    // Unchecking allow_download before enabling the link keeps is_shared: false
+    fireEvent.click(boxes[1]);
+    await waitFor(() => expect(h.saveThreadSharing).toHaveBeenCalledTimes(1));
+    expect(h.saveThreadSharing.mock.calls[0][2]).toEqual({
+      is_shared: false,
+      permissions: { audience: 'organization', allow_files: true, allow_download: false },
+    });
   });
 
   it('shows stop-share button for internal/admin owner in FileHeaderActions when artifact.shared=false but a historical public monitor exists', async () => {

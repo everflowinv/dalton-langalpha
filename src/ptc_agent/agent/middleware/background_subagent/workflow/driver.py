@@ -883,15 +883,16 @@ class WorkflowDriver:
                 effort = raw_model["effort"].strip()
             if isinstance(raw_model.get("display_name"), str) and raw_model["display_name"].strip():
                 display_name = raw_model["display_name"].strip()
-        if provider is None or display_name is None:
+        if provider is None or effort is None or display_name is None:
             try:
-                from src.llms.llm import LLM
+                from src.dalton.llm.antigravity_series import resolve_catalog_model_display
 
-                entry = LLM.get_model_config().get_model_config(key) or {}
-                if provider is None and isinstance(entry.get("provider"), str) and entry["provider"].strip():
-                    provider = entry["provider"].strip()
-                if display_name is None and isinstance(entry.get("display_name"), str) and entry["display_name"].strip():
-                    display_name = entry["display_name"].strip()
+                provider, effort, display_name = resolve_catalog_model_display(
+                    key,
+                    provider=provider,
+                    effort=effort,
+                    display_name=display_name,
+                )
             except Exception:
                 pass
         result: dict[str, Any] = {"id": key}

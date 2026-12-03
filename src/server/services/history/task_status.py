@@ -12,6 +12,7 @@ projection cache, so a liveness snapshot is never frozen into cached items.
 
 from __future__ import annotations
 
+import asyncio  # DALTON-HOOK(subagent-actual-model)
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -53,27 +54,81 @@ def _artifact_run_id(data: Any) -> str | None:
     return str(run_id) if run_id else None
 
 
-def _model(row: dict[str, Any]) -> RunModel | None:
+def _row_needs_model_catalog(row: dict[str, Any]) -> bool:  # DALTON-HOOK(subagent-actual-model)
+    """Whether ``row`` carries a model or final_model that may consult the catalog."""
+    model = row.get("model")
+    if isinstance(model, dict) and model.get("id") and model.get("provider"):
+        return True
+    raw_key = row.get("final_model_key")
+    if isinstance(raw_key, str) and raw_key.strip():
+        return True
+    raw_model = row.get("final_model")
+    return (
+        isinstance(raw_model, dict)
+        and isinstance(raw_model.get("id"), str)
+        and bool(raw_model["id"].strip())
+    )
+
+
+async def _load_replay_model_config() -> Any:  # DALTON-HOOK(subagent-actual-model)
+    """Load the runtime model catalog once off the event loop for a replay batch."""
+    try:
+        from src.llms.llm import LLM
+
+        mc = await asyncio.to_thread(LLM.get_model_config)
+        return mc if mc is not None else {}
+    except Exception:
+        return {}
+
+
+def _model(
+    row: dict[str, Any], *, model_config: Any = None
+) -> RunModel | None:  # DALTON-HOOK(subagent-actual-model)
     """The row's recorded model, or None for a row admitted before every run
     recorded its model."""
     model = row.get("model")
     if not (isinstance(model, dict) and model.get("id") and model.get("provider")):
         return None
+    key = str(model["id"])
+    provider = str(model["provider"])
     effort = model.get("effort")
+    effort_str = effort if isinstance(effort, str) and effort else None
+    raw_display = model.get("display_name")
+    display_name = (
+        raw_display.strip() if isinstance(raw_display, str) and raw_display.strip() else None
+    )
+    # DALTON-HOOK(subagent-actual-model): derive missing display_name (and Antigravity
+    # variant effort) when the catalog entry ships no visible display_name.
+    try:
+        from src.dalton.llm.antigravity_series import resolve_catalog_model_display
+
+        _, effort_str, display_name = resolve_catalog_model_display(
+            key,
+            provider=provider,
+            effort=effort_str,
+            display_name=display_name,
+            model_config=model_config,
+            only_when_catalog_lacks_visible_name=True,
+        )
+    except Exception:
+        pass
     return {
-        "id": str(model["id"]),
-        "provider": str(model["provider"]),
-        **({"effort": effort} if isinstance(effort, str) and effort else {}),
+        "id": key,
+        "provider": provider,
+        **({"effort": effort_str} if effort_str else {}),
+        **({"display_name": display_name} if display_name else {}),
     }
 
 
-def _final_model(row: dict[str, Any]) -> dict[str, Any] | None:  # DALTON-HOOK(subagent-actual-model)
+def _final_model(
+    row: dict[str, Any], *, model_config: Any = None
+) -> dict[str, Any] | None:  # DALTON-HOOK(subagent-actual-model)
     """The confirmed final executed model recorded on terminal finalize, or None
     when no model call ever completed (e.g. cancelled while queued or old row).
 
     Never falls back to admission's ``model`` or ``actual_model_key``. Enriches
     missing provider / display_name from the full runtime catalog (including
-    hidden models not returned by ``/api/v1/models``).
+    hidden models not returned by ``/api/v1/models``) and Antigravity/Muse rules.
     """
     raw_model = row.get("final_model")
     raw_key = row.get("final_model_key")
@@ -95,15 +150,18 @@ def _final_model(row: dict[str, Any]) -> dict[str, Any] | None:  # DALTON-HOOK(s
         if isinstance(raw_model.get("display_name"), str) and raw_model["display_name"].strip():
             display_name = raw_model["display_name"].strip()
 
-    if provider is None or display_name is None:
+    if provider is None or effort is None or display_name is None:
+        # DALTON-HOOK(subagent-actual-model): derive missing display_name / effort for Antigravity & Muse.
         try:
-            from src.llms.llm import LLM
+            from src.dalton.llm.antigravity_series import resolve_catalog_model_display
 
-            entry = LLM.get_model_config().get_model_config(key) or {}
-            if provider is None and isinstance(entry.get("provider"), str) and entry["provider"].strip():
-                provider = entry["provider"].strip()
-            if display_name is None and isinstance(entry.get("display_name"), str) and entry["display_name"].strip():
-                display_name = entry["display_name"].strip()
+            provider, effort, display_name = resolve_catalog_model_display(
+                key,
+                provider=provider,
+                effort=effort,
+                display_name=display_name,
+                model_config=model_config,
+            )
         except Exception:
             pass
 
@@ -117,15 +175,17 @@ def _final_model(row: dict[str, Any]) -> dict[str, Any] | None:  # DALTON-HOOK(s
     return result
 
 
-def _telemetry(row: dict[str, Any]) -> dict[str, Any]:
+def _telemetry(
+    row: dict[str, Any], *, model_config: Any = None
+) -> dict[str, Any]:  # DALTON-HOOK(subagent-actual-model)
     """A run's bounds and model, from its ledger row: no finish while it
     runs, no model for a row that recorded none."""
     # DALTON-HOOK(subagent-actual-model): expose confirmed final_model alongside admission model.
-    final_model = _final_model(row)
+    final_model = _final_model(row, model_config=model_config)
     return {
         "started_ms": epoch_ms(row.get("started_at")),
         "finished_ms": epoch_ms(row.get("finalized_at")),
-        "model": _model(row),
+        "model": _model(row, model_config=model_config),
         **({"final_model": final_model, "final_model_key": final_model["id"]} if final_model else {}),
     }
 
@@ -200,6 +260,13 @@ async def resolve_task_details(
             exc_info=True,
         )
 
+    # DALTON-HOOK(subagent-actual-model): load model catalog at most once per replay batch.
+    model_config: Any = (
+        await _load_replay_model_config()
+        if any(_row_needs_model_catalog(row) for row in ledger.values())
+        else None
+    )
+
     details: dict[str, dict[str, Any]] = {}
     legacy_ids: list[str] = []
     for task_id in task_ids:
@@ -226,7 +293,7 @@ async def resolve_task_details(
                 # vocabulary this codebase writes, never quoted upstream text.
                 "error_type": row.get("error_type") if carries_reason else None,
                 "latest_run_id": row["latest_run_id"],
-                "runs": {row["latest_run_id"]: _telemetry(row)},
+                "runs": {row["latest_run_id"]: _telemetry(row, model_config=model_config)},  # DALTON-HOOK(subagent-actual-model)
             }
             last_activity = epoch_ms(row.get("last_activity_at"))
             if last_activity is not None:
@@ -237,7 +304,7 @@ async def resolve_task_details(
     filed = {rid for d in details.values() for rid in d["runs"]}
     displaced = [rid for rid in dict.fromkeys(run_ids) if rid not in filed]
     if displaced and details:
-        await _resolve_run_telemetry(thread_id, details, displaced)
+        await _resolve_run_telemetry(thread_id, details, displaced, model_config=model_config)  # DALTON-HOOK(subagent-actual-model)
     if legacy_ids:
         for task_id, status in (
             await _resolve_legacy_statuses(thread_id, legacy_ids)
@@ -247,7 +314,11 @@ async def resolve_task_details(
 
 
 async def _resolve_run_telemetry(
-    thread_id: str, details: dict[str, dict[str, Any]], run_ids: list[str]
+    thread_id: str,
+    details: dict[str, dict[str, Any]],
+    run_ids: list[str],
+    *,
+    model_config: Any = None,  # DALTON-HOOK(subagent-actual-model)
 ) -> None:
     """File each displaced run's own times and model under its task's
     ``runs``. Best-effort: a failed read files nothing, so a card that names
@@ -260,10 +331,13 @@ async def _resolve_run_telemetry(
     except Exception:
         logger.warning("[REPLAY] run telemetry read failed", exc_info=True)
         return
+    # DALTON-HOOK(subagent-actual-model): reuse replay catalog or load once for displaced runs.
+    if model_config is None and any(_row_needs_model_catalog(row) for row in rows.values()):
+        model_config = await _load_replay_model_config()
     for run_id, row in rows.items():
         detail = details.get(row["task_id"])
         if detail is not None:
-            detail["runs"][run_id] = _telemetry(row)
+            detail["runs"][run_id] = _telemetry(row, model_config=model_config)  # DALTON-HOOK(subagent-actual-model)
 
 
 async def _resolve_legacy_statuses(

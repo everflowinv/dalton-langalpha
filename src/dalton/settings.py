@@ -47,6 +47,25 @@ class DaltonModelsConfig(BaseModel):
     probe_models: dict[str, str] = Field(default_factory=dict)
 
 
+class DaltonWebSearchConfig(BaseModel):
+    """Default models for direct x_search and Gemini grounding tools (read from ``dalton.yaml``)."""
+
+    x_search_model: str = "grok-4.3"
+    gemini_grounding_model: str = "gemini-2.5-flash"
+
+    @field_validator("x_search_model", mode="before")
+    @classmethod
+    def _default_x_search_model(cls, v: Any) -> str:
+        text = str(v or "").strip()
+        return text or str(cls.model_fields["x_search_model"].default)
+
+    @field_validator("gemini_grounding_model", mode="before")
+    @classmethod
+    def _default_gemini_grounding_model(cls, v: Any) -> str:
+        text = str(v or "").strip()
+        return text or str(cls.model_fields["gemini_grounding_model"].default)
+
+
 class DaltonInternalLLMConfig(BaseModel):
     """Host internal LLM endpoint allowlist (read from `dalton.yaml`)."""
 
@@ -461,6 +480,7 @@ class DaltonConfig(BaseModel):
         default_factory=DaltonChatUploadsConfig
     )
     models: DaltonModelsConfig = Field(default_factory=DaltonModelsConfig)
+    web_search: DaltonWebSearchConfig = Field(default_factory=DaltonWebSearchConfig)
     internal_llm: DaltonInternalLLMConfig = Field(default_factory=DaltonInternalLLMConfig)
     budget: DaltonBudgetDefaults = Field(default_factory=DaltonBudgetDefaults)
     knowledge: DaltonKnowledgeConfig = Field(default_factory=DaltonKnowledgeConfig)
@@ -1114,6 +1134,18 @@ def get_assist_fallback_models() -> list[str]:
     if isinstance(raw, list):
         return [str(m).strip() for m in raw if str(m).strip()]
     return []
+
+
+def get_x_search_model() -> str:
+    """Return configured direct X search model from ``dalton.yaml`` ``web_search.x_search_model``."""
+    configured = str(get_dalton_config().web_search.x_search_model or "").strip()
+    return configured or str(DaltonWebSearchConfig.model_fields["x_search_model"].default)
+
+
+def get_gemini_grounding_model() -> str:
+    """Return configured Gemini grounding default model from ``dalton.yaml`` ``web_search.gemini_grounding_model``."""
+    configured = str(get_dalton_config().web_search.gemini_grounding_model or "").strip()
+    return configured or str(DaltonWebSearchConfig.model_fields["gemini_grounding_model"].default)
 
 
 def get_fake_ip_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:

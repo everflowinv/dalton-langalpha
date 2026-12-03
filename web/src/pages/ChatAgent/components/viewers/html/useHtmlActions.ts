@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n'; // DALTON-HOOK(share-redaction)
+import { getAuthHeaders } from '@/lib/authToken'; // DALTON-HOOK(external-share-guard)
 import { toast } from '@/components/ui/use-toast';
 import { useStableHandler } from '@/hooks/useStableHandler';
 import { desktop } from '@/lib/desktop';
@@ -157,7 +158,13 @@ export async function exportServedPdf({
   const timeout = setTimeout(() => controller.abort(), PDF_FETCH_TIMEOUT_MS);
   try {
     // DALTON-HOOK(share-redaction): bypass HTTP cache on PDF export and do not fall back to print on 401/403
-    const res = await fetch(pdfUrl, { signal: controller.signal, cache: 'no-store' });
+    // DALTON-HOOK(external-share-guard): attach active session bearer on organization member-grant PDF exports
+    const pdfHeaders = /\/public\/shared\/(?:t1|tf1)\./.test(pdfUrl) ? await getAuthHeaders() : undefined;
+    const res = await fetch(pdfUrl, {
+      signal: controller.signal,
+      cache: 'no-store',
+      ...(pdfHeaders && Object.keys(pdfHeaders).length ? { headers: pdfHeaders } : {}),
+    });
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) {
         toast({ description: i18n.t('filePanel:downloadFailed'), variant: 'destructive' });

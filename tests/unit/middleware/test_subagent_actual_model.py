@@ -41,6 +41,7 @@ from src.server.database.runs import subagent_runs as sr_db
 from src.server.services.history.projector import _projected_run_frame
 from src.server.services.history.task_status import (
     resolve_task_details,
+    stamp_replay_task_status,
     stamp_task_artifact_data,
 )
 from src.server.services.subagent_run_coordinator import SubagentRunCoordinator
@@ -494,3 +495,447 @@ async def test_workflow_child_final_model_shared_by_completion_and_cancel():
     assert emitted[1]["event"] == "child_done"
     assert emitted[1]["status"] == "cancelled"
     assert emitted[1]["final_model"] is None
+
+
+@pytest.mark.asyncio
+async def test_task_status_resolves_antigravity_and_muse_display_names_for_final_and_admission_models(
+    monkeypatch,
+):
+    """_final_model and admission _model derive display_name (and Antigravity effort) from
+    antigravity_series + existing catalog entries for Antigravity variants and Muse models."""
+    fake_mc = create_autospec(ModelConfig, instance=True)
+    catalog = {
+        "gemini-4-hydrogen": {
+            "provider": "gemini",
+            "display_name": "Gemini 4 Hydrogen",
+            "visible": True,
+        },
+        "gemini-4-hydrogen-high-oauth": {
+            "provider": "antigravity-oauth",
+            "model_id": "gemini-4-hydrogen-high",
+            "visible": True,
+        },
+        "claude-opus-5-5-medium-oauth": {
+            "provider": "antigravity-oauth",
+            "model_id": "claude-opus-5-5-medium",
+            "visible": True,
+        },
+        "gemini-2.5-pro-oauth": {
+            "provider": "antigravity-oauth",
+            "model_id": "gemini-2.5-pro",
+            "visible": False,
+        },
+        "muse-spark-1.3-oauth": {
+            "provider": "muse-oauth",
+            "model_id": "muse-spark-1.3",
+            "visible": True,
+        },
+        "muse-wonder-full-1.0-oauth": {
+            "provider": "muse-oauth",
+            "model_id": "muse-wonder-full-1.0",
+            "visible": True,
+        },
+        "muse-ember-1.0-oauth": {
+            "provider": "muse-oauth",
+            "model_id": "muse-ember-1.0",
+            "display_name": "Muse Ember 1.0",
+            "visible": True,
+        },
+    }
+    fake_mc.get_model_config.side_effect = catalog.get
+    monkeypatch.setattr(LLM, "get_model_config", classmethod(lambda cls: fake_mc))
+
+    latest_mock = create_autospec(
+        sr_db.get_latest_run_details,
+        return_value={
+            "t-ag-hydrogen": {
+                "status": "completed",
+                "error": None,
+                "error_type": None,
+                "last_activity_at": None,
+                "latest_run_id": "run-ag-1",
+                "started_at": None,
+                "finalized_at": None,
+                "model": {
+                    "id": "gemini-4-hydrogen-high-oauth",
+                    "provider": "antigravity-oauth",
+                },
+                "final_model_key": "gemini-4-hydrogen-high-oauth",
+                "final_model": {
+                    "id": "gemini-4-hydrogen-high-oauth",
+                    "effort": "high",
+                    "provider": "antigravity-oauth",
+                },
+            },
+            "t-ag-claude": {
+                "status": "completed",
+                "error": None,
+                "error_type": None,
+                "last_activity_at": None,
+                "latest_run_id": "run-ag-2",
+                "started_at": None,
+                "finalized_at": None,
+                "model": {
+                    "id": "claude-opus-5-5-medium-oauth",
+                    "provider": "antigravity-oauth",
+                },
+                "final_model_key": "claude-opus-5-5-medium-oauth",
+                "final_model": {
+                    "id": "claude-opus-5-5-medium-oauth",
+                    "provider": "antigravity-oauth",
+                },
+            },
+            "t-ag-retired": {
+                "status": "completed",
+                "error": None,
+                "error_type": None,
+                "last_activity_at": None,
+                "latest_run_id": "run-ag-3",
+                "started_at": None,
+                "finalized_at": None,
+                "model": {
+                    "id": "gemini-4-argon-high-oauth",
+                    "provider": "antigravity-oauth",
+                },
+                "final_model_key": "gemini-4-argon-high-oauth",
+                "final_model": {
+                    "id": "gemini-4-argon-high-oauth",
+                    "provider": "antigravity-oauth",
+                },
+            },
+            "t-muse-spark": {
+                "status": "completed",
+                "error": None,
+                "error_type": None,
+                "last_activity_at": None,
+                "latest_run_id": "run-muse-1",
+                "started_at": None,
+                "finalized_at": None,
+                "model": {
+                    "id": "muse-spark-1.3-oauth",
+                    "provider": "muse-oauth",
+                    "effort": "high",
+                },
+                "final_model_key": "muse-spark-1.3-oauth",
+                "final_model": {
+                    "id": "muse-spark-1.3-oauth",
+                    "provider": "muse-oauth",
+                    "effort": "high",
+                },
+            },
+            "t-muse-wonder": {
+                "status": "completed",
+                "error": None,
+                "error_type": None,
+                "last_activity_at": None,
+                "latest_run_id": "run-muse-2",
+                "started_at": None,
+                "finalized_at": None,
+                "model": {
+                    "id": "muse-wonder-full-1.0-oauth",
+                    "provider": "muse-oauth",
+                },
+                "final_model_key": "muse-wonder-full-1.0-oauth",
+                "final_model": {
+                    "id": "muse-wonder-full-1.0-oauth",
+                    "provider": "muse-oauth",
+                },
+            },
+            "t-muse-ember": {
+                "status": "completed",
+                "error": None,
+                "error_type": None,
+                "last_activity_at": None,
+                "latest_run_id": "run-muse-3",
+                "started_at": None,
+                "finalized_at": None,
+                "model": {
+                    "id": "muse-ember-1.0-oauth",
+                    "provider": "muse-oauth",
+                    "effort": "max",
+                },
+                "final_model_key": "muse-ember-1.0-oauth",
+                "final_model": {
+                    "id": "muse-ember-1.0-oauth",
+                    "provider": "muse-oauth",
+                    "effort": "max",
+                },
+            },
+            "t-unknown": {
+                "status": "completed",
+                "error": None,
+                "error_type": None,
+                "last_activity_at": None,
+                "latest_run_id": "run-unk-1",
+                "started_at": None,
+                "finalized_at": None,
+                "model": {"id": "custom-unlisted", "provider": "openai"},
+                "final_model_key": "custom-unlisted",
+                "final_model": {"id": "custom-unlisted", "provider": "openai"},
+            },
+        },
+    )
+    monkeypatch.setattr(sr_db, "get_latest_run_details", latest_mock)
+
+    task_ids = [
+        "t-ag-hydrogen",
+        "t-ag-claude",
+        "t-ag-retired",
+        "t-muse-spark",
+        "t-muse-wonder",
+        "t-muse-ember",
+        "t-unknown",
+    ]
+    details = await resolve_task_details("thread-ag-muse", task_ids)
+
+    # Antigravity Hydrogen: series display_name + effort on both admission model and final_model
+    ag_h_run = details["t-ag-hydrogen"]["runs"]["run-ag-1"]
+    assert ag_h_run["model"] == {
+        "id": "gemini-4-hydrogen-high-oauth",
+        "provider": "antigravity-oauth",
+        "effort": "high",
+        "display_name": "Gemini 4 Hydrogen",
+    }
+    assert ag_h_run["final_model"] == {
+        "id": "gemini-4-hydrogen-high-oauth",
+        "provider": "antigravity-oauth",
+        "effort": "high",
+        "display_name": "Gemini 4 Hydrogen",
+    }
+
+    # Antigravity Claude Opus 5.5 without explicit base catalog entry: derived via format_series_display_name
+    ag_c_run = details["t-ag-claude"]["runs"]["run-ag-2"]
+    assert ag_c_run["model"] == {
+        "id": "claude-opus-5-5-medium-oauth",
+        "provider": "antigravity-oauth",
+        "effort": "medium",
+        "display_name": "Claude Opus 5.5",
+    }
+    assert ag_c_run["final_model"] == {
+        "id": "claude-opus-5-5-medium-oauth",
+        "provider": "antigravity-oauth",
+        "effort": "medium",
+        "display_name": "Claude Opus 5.5",
+    }
+
+    # Retired historical Antigravity variant absent from live catalog still derives name + effort
+    ag_r_run = details["t-ag-retired"]["runs"]["run-ag-3"]
+    assert ag_r_run["final_model"] == {
+        "id": "gemini-4-argon-high-oauth",
+        "provider": "antigravity-oauth",
+        "effort": "high",
+        "display_name": "Gemini 4 Argon",
+    }
+
+    # Muse entries lacking explicit display_name derive from catalog model_id
+    muse_spark_run = details["t-muse-spark"]["runs"]["run-muse-1"]
+    assert muse_spark_run["model"] == {
+        "id": "muse-spark-1.3-oauth",
+        "provider": "muse-oauth",
+        "effort": "high",
+        "display_name": "Muse Spark 1.3",
+    }
+    assert muse_spark_run["final_model"] == {
+        "id": "muse-spark-1.3-oauth",
+        "provider": "muse-oauth",
+        "effort": "high",
+        "display_name": "Muse Spark 1.3",
+    }
+
+    muse_wonder_run = details["t-muse-wonder"]["runs"]["run-muse-2"]
+    assert muse_wonder_run["final_model"] == {
+        "id": "muse-wonder-full-1.0-oauth",
+        "provider": "muse-oauth",
+        "display_name": "Muse Wonder Full 1.0",
+    }
+
+    # Muse entry with explicit display_name keeps it on final_model
+    muse_ember_run = details["t-muse-ember"]["runs"]["run-muse-3"]
+    assert muse_ember_run["final_model"] == {
+        "id": "muse-ember-1.0-oauth",
+        "provider": "muse-oauth",
+        "effort": "max",
+        "display_name": "Muse Ember 1.0",
+    }
+
+    # Unknown non-catalog model does not fabricate a display_name
+    unk_run = details["t-unknown"]["runs"]["run-unk-1"]
+    assert unk_run["final_model"] == {"id": "custom-unlisted", "provider": "openai"}
+    assert "display_name" not in unk_run["final_model"]
+
+
+@pytest.mark.asyncio
+async def test_event_capture_and_workflow_driver_derive_antigravity_and_muse_display_names(
+    monkeypatch,
+):
+    """Live event capture and workflow child_done also attach Antigravity/Muse display_name + effort."""
+    fake_mc = create_autospec(ModelConfig, instance=True)
+    fake_mc.get_model_config.side_effect = {
+        "gemini-4-hydrogen-high-oauth": {
+            "provider": "antigravity-oauth",
+            "model_id": "gemini-4-hydrogen-high",
+            "visible": True,
+        },
+        "muse-spark-1.3-oauth": {
+            "provider": "muse-oauth",
+            "model_id": "muse-spark-1.3",
+            "visible": True,
+        },
+    }.get
+    monkeypatch.setattr(LLM, "get_model_config", classmethod(lambda cls: fake_mc))
+
+    registry = BackgroundTaskRegistry()
+    task = await registry.register(
+        tool_call_id="tc-ag-live",
+        description="Analyze Sany Heavy",
+        prompt="Analyze Sany Heavy",
+        subagent_type="general-purpose",
+    )
+    mw = SubagentEventCaptureMiddleware(registry=registry)
+
+    ag_client = SimpleNamespace(
+        metadata={
+            "manifest_model": "gemini-4-hydrogen-high-oauth",
+            "pricing_provider": "antigravity-oauth",
+        }
+    )
+
+    async def _ok_handler(req):
+        return SimpleNamespace(result=[AIMessage(content="ok", id="msg-ag")])
+
+    token = current_background_tool_call_id.set("tc-ag-live")
+    try:
+        await mw.awrap_model_call(SimpleNamespace(model=ag_client), _ok_handler)
+    finally:
+        current_background_tool_call_id.reset(token)
+
+    assert task.actual_model == {
+        "id": "gemini-4-hydrogen-high-oauth",
+        "provider": "antigravity-oauth",
+        "effort": "high",
+        "display_name": "Gemini 4 Hydrogen",
+    }
+
+    muse_task = BackgroundTask(
+        tool_call_id="tc-muse-child",
+        task_id="c-muse",
+        description="Muse step",
+        prompt="Muse step",
+        subagent_type="research",
+        actual_model_key="muse-spark-1.3-oauth",
+        actual_model={"id": "muse-spark-1.3-oauth", "provider": "muse-oauth"},
+    )
+    assert WorkflowDriver._final_child_model(muse_task) == {
+        "id": "muse-spark-1.3-oauth",
+        "provider": "muse-oauth",
+        "display_name": "Muse Spark 1.3",
+    }
+
+
+@pytest.mark.asyncio
+async def test_replay_loads_model_catalog_only_once_across_multiple_records_and_displaced_runs(
+    monkeypatch,
+):
+    """A single history replay batch fetches LLM.get_model_config() once across all tasks and displaced runs."""
+    fake_mc = create_autospec(ModelConfig, instance=True)
+    catalog = {
+        "gemini-4-hydrogen-high-oauth": {
+            "provider": "antigravity-oauth",
+            "model_id": "gemini-4-hydrogen-high",
+            "visible": True,
+        },
+        "muse-spark-1.3-oauth": {
+            "provider": "muse-oauth",
+            "model_id": "muse-spark-1.3",
+            "visible": True,
+        },
+        "hidden-b": {
+            "provider": "openai",
+            "display_name": "Team Hidden B",
+            "visible": False,
+        },
+    }
+    fake_mc.get_model_config.side_effect = catalog.get
+    get_mc_spy = create_autospec(LLM.get_model_config, return_value=fake_mc)
+    monkeypatch.setattr(LLM, "get_model_config", get_mc_spy)
+
+    latest_mock = create_autospec(
+        sr_db.get_latest_run_details,
+        return_value={
+            "t-1": {
+                "status": "completed",
+                "error": None,
+                "error_type": None,
+                "last_activity_at": None,
+                "latest_run_id": "run-1b",
+                "started_at": None,
+                "finalized_at": None,
+                "model": {
+                    "id": "gemini-4-hydrogen-high-oauth",
+                    "provider": "antigravity-oauth",
+                },
+                "final_model_key": "gemini-4-hydrogen-high-oauth",
+                "final_model": {
+                    "id": "gemini-4-hydrogen-high-oauth",
+                    "provider": "antigravity-oauth",
+                },
+            },
+            "t-2": {
+                "status": "completed",
+                "error": None,
+                "error_type": None,
+                "last_activity_at": None,
+                "latest_run_id": "run-2",
+                "started_at": None,
+                "finalized_at": None,
+                "model": {
+                    "id": "muse-spark-1.3-oauth",
+                    "provider": "muse-oauth",
+                    "effort": "high",
+                },
+                "final_model_key": "hidden-b",
+                "final_model": {"id": "hidden-b", "effort": "medium"},
+            },
+        },
+    )
+    displaced_mock = create_autospec(
+        sr_db.get_task_run_telemetry,
+        return_value={
+            "run-1a": {
+                "task_id": "t-1",
+                "started_at": None,
+                "finalized_at": None,
+                "model": {
+                    "id": "muse-spark-1.3-oauth",
+                    "provider": "muse-oauth",
+                },
+                "final_model_key": "muse-spark-1.3-oauth",
+                "final_model": {
+                    "id": "muse-spark-1.3-oauth",
+                    "provider": "muse-oauth",
+                },
+            }
+        },
+    )
+    monkeypatch.setattr(sr_db, "get_latest_run_details", latest_mock)
+    monkeypatch.setattr(sr_db, "get_task_run_telemetry", displaced_mock)
+
+    items = [
+        {"event": "artifact", "data": {"artifact_type": "task", "payload": {"task_id": "t-1", "task_run_id": "run-1a"}}},
+        {"event": "artifact", "data": {"artifact_type": "task", "payload": {"task_id": "t-1", "task_run_id": "run-1b"}}},
+        {"event": "artifact", "data": {"artifact_type": "task", "payload": {"task_id": "t-2", "task_run_id": "run-2"}}},
+    ]
+
+    await stamp_replay_task_status("thread-batch-1", items)
+
+    assert get_mc_spy.call_count == 1
+    assert items[0]["data"]["payload"]["final_model"]["display_name"] == "Muse Spark 1.3"
+    assert items[1]["data"]["payload"]["final_model"]["display_name"] == "Gemini 4 Hydrogen"
+    assert items[2]["data"]["payload"]["final_model"]["display_name"] == "Team Hidden B"
+
+    # When LLM.get_model_config() fails, a multi-record replay still attempts it only once.
+    get_mc_spy.reset_mock()
+    get_mc_spy.side_effect = RuntimeError("catalog down")
+    details = await resolve_task_details("thread-batch-err", ["t-1", "t-2"], run_ids=["run-1a", "run-1b", "run-2"])
+    assert get_mc_spy.call_count == 1
+    assert details["t-1"]["runs"]["run-1b"]["final_model"]["display_name"] == "Gemini 4 Hydrogen"

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useState } from 'react';
 import { useOwnFileGrant } from '@/hooks/useOwnFileGrant';
 import { useWorkspaceFileGrant } from '@/hooks/useWorkspaceFileGrant';
+import { useScopedShareServePrefix } from '@/lib/dalton/useScopedShareServePrefix'; // DALTON-HOOK(external-share-guard)
 import { notePageLoads, notePageOpen } from '@/lib/pageLoads';
 import { useWorkspaceFolders } from '../../../contexts/WorkspaceContext';
 import type { FrameSource, HtmlFrameDocState } from './BridgedFrame';
@@ -62,10 +63,12 @@ export function useLiveFrame({
   onOpenLink = null,
 }: LiveFrameOptions): LiveFrame {
   const root = useWorkspaceFolders()?.rootDir;
+  // DALTON-HOOK(external-share-guard): resolve per-HTML directory-scoped `tf1.` serve prefix for organization shares
+  const scopedShare = useScopedShareServePrefix(given, filePath, root);
   const shared = useWorkspaceFileGrant(given || ownGrant ? null : workspaceId);
   const own = useOwnFileGrant(given || !ownGrant ? null : workspaceId);
   const grant = ownGrant ? own : shared;
-  const prefix = given ?? grant.data?.prefix;
+  const prefix = given ? scopedShare.prefix : grant.data?.prefix;
   // The viewer stays mounted from tab to tab, and the panel from workspace to
   // workspace, where the same path is another file. So a file's first fragment
   // is held with its file and never lands on the next one.
@@ -134,8 +137,15 @@ export function useLiveFrame({
     source,
     // A failed renewal keeps the grant it already had, and the frame keeps
     // loading under it; only a grant that never arrived is an error to show.
-    failed: !prefix && !!grant.error,
-    retry: () => void grant.refetch(),
+    // DALTON-HOOK(external-share-guard): surface scoped share serve-grant failure instead of falling back to `t1.`
+    failed: !prefix && Boolean(scopedShare.scoped ? scopedShare.error : grant.error),
+    retry: () => {
+      if (scopedShare.scoped) {
+        scopedShare.retry();
+      } else {
+        void grant.refetch();
+      }
+    },
     bridge,
     // DALTON-HOOK(mobile-web): return frameKey-guarded onBridge and unified docState callbacks
     onBridge,

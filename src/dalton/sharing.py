@@ -1407,6 +1407,7 @@ async def check_borrowed_thread_readable(
     viewer: str,
     *,
     upstream_access: Any = None,
+    conn: Any = None,
 ) -> bool:
     """Check whether ``viewer`` may read borrowed ancestor ``thread_id`` during replay.
 
@@ -1425,19 +1426,31 @@ async def check_borrowed_thread_readable(
     access_fn = upstream_access if upstream_access is not None else default_thread_access
     if not _multiuser_auth_enabled():
         try:
-            await access_fn(thread_id, viewer)
+            await (
+                access_fn(thread_id, viewer, conn=conn)
+                if conn is not None
+                else access_fn(thread_id, viewer)
+            )
         except HTTPException:
             return False
         return True
 
-    meta = await conv_db.get_thread_auth_meta(thread_id)
+    meta = (
+        await conv_db.get_thread_auth_meta(thread_id, conn=conn)
+        if conn is not None
+        else await conv_db.get_thread_auth_meta(thread_id)
+    )
     if not meta:
         return False
     owner_id = str(meta.get("thread_user_id") or meta.get("user_id") or "").strip()
     ws_owner_id = str(meta.get("workspace_owner_id") or "").strip() or None
     if is_holder(owner_id) or (ws_owner_id and is_holder(ws_owner_id)):
         try:
-            await access_fn(thread_id, viewer)
+            await (
+                access_fn(thread_id, viewer, conn=conn)
+                if conn is not None
+                else access_fn(thread_id, viewer)
+            )
         except HTTPException:
             return False
         return True
@@ -1448,6 +1461,7 @@ async def check_borrowed_thread_readable(
             viewer,
             channel="web",
             need="read",
+            conn=conn,
             owner_id=owner_id or None,
             workspace_owner_id=ws_owner_id,
             workspace_id=meta.get("workspace_id"),

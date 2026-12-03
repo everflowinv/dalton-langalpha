@@ -191,6 +191,17 @@ export function ThreadSharePanel({
   });
   const { membersOnly, lockedOut, keptIn, state } = standing;
   const paused = state === 'paused';
+  // DALTON-HOOK(external-share-guard): derive effective audience and file-permission visibility for two-tier sharing
+  const effectiveAudience: ShareAudience = isExternal
+    ? 'public'
+    : permissions.audience === 'organization' || membersOnly
+      ? 'organization'
+      : 'public';
+  const isOrgAudience = effectiveAudience === 'organization';
+  const effectiveAllowFiles = isOrgAudience && permissions.allow_files === true;
+  const effectiveAllowDownload = effectiveAllowFiles && permissions.allow_download === true;
+  const showFilePermissions = !isExternal && isOrgAudience;
+  const canOperateThreadShare = identity.canActAsOwner || isExternal;
 
   const save = useCallback(async (body: ThreadShareUpdateBody) => {
     setUpdating(true);
@@ -211,61 +222,115 @@ export function ThreadSharePanel({
     }
   }, [queryClient, threadId, identity, t]);
 
-  // DALTON-HOOK(external-share-guard): stopping a share sends `{ is_shared: false }` without `permissions`; starting/editing verifies latest identity synchronously and strips file permissions for non-admins
+  // DALTON-HOOK(external-share-guard): stopping a share sends `{ is_shared: false }` without `permissions`;
+  // enabling enforces public-only (no files) for external members, and public (no files) vs organization (files default on) for internal members
   const handleToggleShare = (enabled: boolean) => {
     if (!enabled) {
       return save({ is_shared: false });
     }
     const latest = identity.getLatestIdentity();
-    if (latest.isConfirming || latest.status !== 'ready' || latest.isExternal || !latest.canActAsOwner) {
+    if (latest.isConfirming || latest.status !== 'ready') {
+      return;
+    }
+    if (latest.isExternal) {
+      return save({
+        is_shared: true,
+        permissions: { audience: 'public', allow_files: false, allow_download: false },
+      });
+    }
+    if (!latest.canActAsOwner) {
       return;
     }
     const rawPerms = shareState?.permissions || { allow_files: false, allow_download: false };
-    const perms = latest.isAdmin
-      ? rawPerms
-      : { ...rawPerms, allow_files: false, allow_download: false };
     const toMembers = standing.turnsOnToMembers;
-    return save({ is_shared: true, permissions: toMembers ? { ...perms, audience: 'organization' } : perms });
+    if (latest.isMultiUserAuth) {
+      const targetAudience: ShareAudience =
+        toMembers || rawPerms.audience === 'organization' ? 'organization' : 'public';
+      if (targetAudience === 'organization') {
+        const switchedToMembers = rawPerms.audience !== 'organization';
+        const allowFiles = switchedToMembers ? true : (rawPerms.allow_files ?? true);
+        const allowDownload = switchedToMembers ? true : (allowFiles && (rawPerms.allow_download ?? true));
+        return save({
+          is_shared: true,
+          permissions: {
+            ...rawPerms,
+            audience: 'organization',
+            allow_files: allowFiles,
+            allow_download: allowDownload,
+          },
+        });
+      }
+      return save({
+        is_shared: true,
+        permissions: {
+          ...rawPerms,
+          audience: 'public',
+          allow_files: false,
+          allow_download: false,
+        },
+      });
+    }
+    return save({ is_shared: true, permissions: toMembers ? { ...rawPerms, audience: 'organization' } : rawPerms });
   };
 
+  // DALTON-HOOK(external-share-guard): switching to organization defaults files+download on; switching to public disables both; external members are limited to public
   const handleAudience = (audience: ShareAudience) => {
     const latest = identity.getLatestIdentity();
-    if (latest.isConfirming || latest.status !== 'ready' || latest.isExternal || !latest.canActAsOwner) {
+    if (latest.isConfirming || latest.status !== 'ready') {
       return;
     }
-    if (audience === 'public' && !latest.canPublishPublic) {
+    if (latest.isExternal) {
+      if (audience !== 'public') {
+        return;
+      }
+      return save({
+        is_shared: shareState?.is_shared === true,
+        permissions: { ...shareState?.permissions, audience: 'public', allow_files: false, allow_download: false },
+      });
+    }
+    if (!latest.canActAsOwner) {
       return;
     }
+    const nextPerms: ThreadSharePermissions =
+      audience === 'organization'
+        ? { ...shareState?.permissions, audience: 'organization', allow_files: true, allow_download: true }
+        : { ...shareState?.permissions, audience: 'public', allow_files: false, allow_download: false };
     return save({
       is_shared: shareState?.is_shared === true,
-      permissions: { ...shareState?.permissions, audience },
+      permissions: nextPerms,
     });
   };
 
-  // DALTON-HOOK(external-share-guard): verify latest admin identity synchronously before toggling file permissions
+  // DALTON-HOOK(external-share-guard): internal/admin members may toggle file permissions only on organization-audience shares, before or after enabling the link
   const handlePermissionChange = (key: keyof ThreadSharePermissions, value: boolean) => {
     const latest = identity.getLatestIdentity();
     if (
       latest.isConfirming ||
       latest.status !== 'ready' ||
       latest.isExternal ||
-      !latest.canActAsOwner ||
-      !latest.isAdmin
+      !latest.canActAsOwner
     ) {
       return;
     }
-    const newPerms = { ...shareState?.permissions, [key]: value };
+    if (!isOrgAudience) {
+      return;
+    }
+    const newPerms: ThreadSharePermissions = {
+      ...shareState?.permissions,
+      audience: 'organization',
+      [key]: value,
+    };
     // If disabling files, also disable download
     if (key === 'allow_files' && !value) {
       newPerms.allow_download = false;
     }
-    return save({ is_shared: true, permissions: newPerms });
+    return save({ is_shared: shareState?.is_shared === true, permissions: newPerms });
   };
 
   // DALTON-HOOK(external-share-guard): verify latest identity synchronously before copying thread share link
   const handleCopy = useCallback(() => {
     const latest = identity.getLatestIdentity();
-    if (latest.isConfirming || latest.status !== 'ready' || latest.isExternal || !latest.canActAsOwner) return;
+    if (latest.isConfirming || latest.status !== 'ready' || (!latest.canActAsOwner && !latest.isExternal)) return;
     if (!shareState?.share_url) return;
     const fullUrl = `${window.location.origin}${shareState.share_url}`;
     copyText(fullUrl).then(() => {
@@ -306,18 +371,61 @@ export function ThreadSharePanel({
     );
   }
 
-  const audiencePicker = !isExternal && identity.canActAsOwner && standing.picker && (
+  // DALTON-HOOK(external-share-guard): external members see a public-only audience picker; internal/admin see both tiers
+  const audiencePicker = isExternal && identity.status === 'ready' ? (
+    <AudiencePicker
+      value="public"
+      publicAllowed={!lockedOut}
+      hideMembers
+      disabled={updating || lockedOut || isIdentityBlocked}
+      onChange={(audience) => void handleAudience(audience)}
+    />
+  ) : !isExternal && identity.canActAsOwner && standing.picker ? (
     <AudiencePicker
       {...standing.picker}
       disabled={updating || lockedOut || isIdentityBlocked}
       onChange={(audience) => void handleAudience(audience)}
     />
-  );
+  ) : null;
 
   const toggleDisabled = updating || lockedOut || (!isShared && isIdentityBlocked);
-  // DALTON-HOOK(external-share-guard): hide share URL box while confirming or when caller lacks owner access
+  // DALTON-HOOK(external-share-guard): hide share URL box while confirming or when caller identity is unavailable
   const canShowShareUrl =
-    !isExternal && identity.status === 'ready' && !identity.isConfirming && identity.canActAsOwner;
+    identity.status === 'ready' && !identity.isConfirming && canOperateThreadShare;
+  // DALTON-HOOK(external-share-guard): render file checkboxes immediately on organization audience (before and after enabling)
+  const filePermissionCheckboxes = showFilePermissions ? (
+    <div className="space-y-2 pt-1">
+      <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+        {t('share.permissions')}
+      </p>
+      <label className="flex items-center gap-2 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={effectiveAllowFiles}
+          onChange={(e) => handlePermissionChange('allow_files', e.target.checked)}
+          disabled={updating || lockedOut || isIdentityBlocked}
+          className="rounded border-gray-300"
+        />
+        <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+          {t('share.allowFileBrowsing')}
+        </span>
+      </label>
+      {effectiveAllowFiles && (
+        <label className="flex items-center gap-2 cursor-pointer ml-4">
+          <input
+            type="checkbox"
+            checked={effectiveAllowDownload}
+            onChange={(e) => handlePermissionChange('allow_download', e.target.checked)}
+            disabled={updating || lockedOut || isIdentityBlocked}
+            className="rounded border-gray-300"
+          />
+          <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+            {t('share.allowFileDownload')}
+          </span>
+        </label>
+      )}
+    </div>
+  ) : null;
 
   return (
     <div className="p-4 space-y-3">
@@ -360,12 +468,12 @@ export function ThreadSharePanel({
           )}
           <Heading className="text-sm font-medium" style={{ color: 'var(--color-text-primary)' }}>
             {paused ? t('organization.share.paused')
-              : isShared && membersOnly ? t('organization.share.membersLinkEnabled')
+              : isShared && isOrgAudience ? t('organization.share.membersLinkEnabled')
                 : isShared ? t('share.publicLinkEnabled') : t('share.shareConversation')}
           </Heading>
         </div>
-        {/* Toggle — DALTON-HOOK(external-share-guard): external members only see the switch to close an existing share; stopping stays clickable while confirming/error */}
-        {(!isExternal || isShared) && (isShared || state !== 'blocked') && (
+        {/* Toggle — DALTON-HOOK(external-share-guard): external members may toggle public thread sharing; stopping stays clickable while confirming/error */}
+        {(isShared || state !== 'blocked') && (
           <button
             type="button"
             role="switch"
@@ -388,26 +496,32 @@ export function ThreadSharePanel({
       </div>
 
       {!isShared && (
-        isExternal ? (
-          <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-            {t('share.externalReadOnlyHint')}
-          </p>
-        ) : (
-          <>
-            <LinkRuleNote note={standing.note} />
-            {audiencePicker}
-            {/* DALTON-HOOK(share-redaction): show publishing boundary & hidden item counts before enabling share */}
-            <ShareBoundaryNotice allowFiles={permissions.allow_files === true} summary={shareState?.redaction_summary} />
-          </>
-        )
+        <>
+          <LinkRuleNote note={standing.note} />
+          {audiencePicker}
+          {/* DALTON-HOOK(external-share-guard): show file checkboxes as soon as organization audience is selected, before enabling the link */}
+          {showFilePermissions && !lockedOut && canOperateThreadShare ? (
+            filePermissionCheckboxes
+          ) : (
+            <>
+              {isExternal && (
+                <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+                  {t('share.externalPublicOnlyHint')}
+                </p>
+              )}
+              {!isExternal && !isOrgAudience && (
+                <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+                  {t('share.publicFilesExcludedHint')}
+                </p>
+              )}
+            </>
+          )}
+          {/* DALTON-HOOK(share-redaction): show publishing boundary & hidden item counts before enabling share */}
+          <ShareBoundaryNotice allowFiles={effectiveAllowFiles} summary={shareState?.redaction_summary} />
+        </>
       )}
 
       {isShared && shareState && (
-        isExternal ? (
-          <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-            {t('share.externalStopOnlyHint')}
-          </p>
-        ) : (
         <>
           {/* Share URL — DALTON-HOOK(external-share-guard): hide URL/copy until identity is ready; disable copy while confirming */}
           {canShowShareUrl && (
@@ -438,7 +552,6 @@ export function ThreadSharePanel({
           )}
           {/* DALTON-HOOK(share-redaction): audience-specific preview link (visitor view for public, member view for organization) */}
           {canShowShareUrl && !paused && shareState.share_url && (() => {
-            const isOrgAudience = permissions.audience === 'organization' || membersOnly;
             const previewUrl = isOrgAudience
               ? shareState.share_url
               : `${shareState.share_url}${shareState.share_url.includes('?') ? '&' : '?'}as=visitor`;
@@ -458,53 +571,31 @@ export function ThreadSharePanel({
 
           {paused && <LinkRuleNote note={standing.note} />}
           {audiencePicker}
-          {/* DALTON-HOOK(external-share-guard): gate file permissions and library row on confirmed owner/admin identity */}
-          {!paused && identity.canActAsOwner && (
+          {/* DALTON-HOOK(external-share-guard): show file checkboxes only on organization audience for internal/admin; show text-only notice on public audience */}
+          {!paused && canOperateThreadShare && (
           <>
           {/* Permissions */}
           <div className="space-y-2 pt-1">
-            <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-              {t('share.permissions')}
-            </p>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={permissions.allow_files || false}
-                onChange={(e) => handlePermissionChange('allow_files', e.target.checked)}
-                disabled={updating || lockedOut || isIdentityBlocked || !identity.isAdmin}
-                className="rounded border-gray-300"
-              />
-              <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
-                {t('share.allowFileBrowsing')}
-              </span>
-            </label>
-            {permissions.allow_files && (
-              <label className="flex items-center gap-2 cursor-pointer ml-4">
-                <input
-                  type="checkbox"
-                  checked={permissions.allow_download || false}
-                  onChange={(e) => handlePermissionChange('allow_download', e.target.checked)}
-                  disabled={updating || lockedOut || isIdentityBlocked || !identity.isAdmin}
-                  className="rounded border-gray-300"
-                />
-                <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
-                  {t('share.allowFileDownload')}
-                </span>
-              </label>
+            {showFilePermissions ? (
+              filePermissionCheckboxes
+            ) : (
+              <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+                {isExternal ? t('share.externalPublicOnlyHint') : t('share.publicFilesExcludedHint')}
+              </p>
             )}
             {/* DALTON-HOOK(share-redaction): fixed publishing boundary and DB-only hidden item counts */}
-            <ShareBoundaryNotice allowFiles={permissions.allow_files === true} summary={shareState.redaction_summary} />
+            <ShareBoundaryNotice allowFiles={effectiveAllowFiles} summary={shareState.redaction_summary} />
           </div>
 
           {/* Info: under "no one" the workspace's line says who opens it. */}
           {!keptIn && (
           <p className="text-xs pt-1" style={{ color: 'var(--color-text-tertiary)' }}>
-            {membersOnly ? orgT('organization.share.membersCanView') : t('share.anyoneWithLink')}
+            {isOrgAudience ? orgT('organization.share.membersCanView') : t('share.anyoneWithLink')}
           </p>
           )}
           <LinkRuleNote note={standing.note} />
-          {/* DALTON-HOOK(external-share-guard): hide organization library publish row until identity is ready */}
-          {identity.status === 'ready' && (
+          {/* DALTON-HOOK(external-share-guard): hide organization library publish row for external callers or while identity is unconfirmed */}
+          {!isExternal && identity.status === 'ready' && identity.canActAsOwner && (
             <LibraryPublishRow
               target={{ kind: 'thread', threadId }}
               linkOn={isShared}
@@ -514,7 +605,6 @@ export function ThreadSharePanel({
           </>
           )}
         </>
-        )
       )}
       {/* DALTON-HOOK(external-share-guard): pass unified identity to workspace shared links list */}
       {workspaceId && <SharedInWorkspace workspaceId={workspaceId} identity={identity} />}

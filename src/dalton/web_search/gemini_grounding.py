@@ -1,7 +1,8 @@
 """Web search through the Gemini API with Google Search grounding.
 
 The request matches the OpenClaw gateway's Gemini path: ``generateContent``
-on ``gemini-2.5-flash`` (overridable), ``tools: [{"google_search": {}}]``,
+on the configured Gemini grounding model (``web_search.gemini_grounding_model``
+in ``dalton.yaml``, overridable), ``tools: [{"google_search": {}}]``,
 and the API key only in the ``x-goog-api-key`` header. Date bounds are a
 sentence in the query, the same soft constraint the gateway used, because
 grounding has no date parameter. ``count`` is clamped to 1–10 and the
@@ -34,7 +35,6 @@ from src.dalton.web_search.redirects import resolve_grounding_redirects
 logger = logging.getLogger(__name__)
 
 GEMINI_API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_GEMINI_SEARCH_MODEL = "gemini-2.5-flash"
 DEFAULT_TIMEOUT_SECONDS = 60.0
 SEARCH_ENGINE = "gemini_grounding"
 PROVIDER_NAME = "gemini"
@@ -51,16 +51,26 @@ class GroundingUnavailable(Exception):
     """The Gemini call cannot be completed. The message is safe to show."""
 
 
+def _default_gemini_search_model() -> str:
+    from src.dalton.settings import get_gemini_grounding_model
+
+    return get_gemini_grounding_model()
+
+
+DEFAULT_GEMINI_SEARCH_MODEL = _default_gemini_search_model()
+
+
 def configured_gemini_search_model() -> str:
-    """``web_search.model`` from agent config, or ``gemini-2.5-flash``."""
+    """``web_search.model`` from agent config, else ``web_search.gemini_grounding_model`` from ``dalton.yaml``."""
+    default_model = _default_gemini_search_model()
     try:
         from src.config.tool_settings import _get_tool_config
 
-        raw = _get_tool_config("web_search.model", DEFAULT_GEMINI_SEARCH_MODEL)
+        raw = _get_tool_config("web_search.model", default_model)
     except Exception:
-        return DEFAULT_GEMINI_SEARCH_MODEL
+        return default_model
     model = str(raw or "").strip()
-    return model or DEFAULT_GEMINI_SEARCH_MODEL
+    return model or default_model
 
 
 def clamp_result_count(max_results: int) -> int:
@@ -242,7 +252,7 @@ class GeminiGroundingClient:
             api_key = os.environ.get("GEMINI_API_KEY", "")
         self._api_key = str(api_key or "")
         chosen = (model or configured_gemini_search_model()).strip()
-        self.model = chosen or DEFAULT_GEMINI_SEARCH_MODEL
+        self.model = chosen or _default_gemini_search_model()
         self._timeout = (
             float(timeout_seconds) if timeout_seconds is not None else DEFAULT_TIMEOUT_SECONDS
         )

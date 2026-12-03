@@ -1050,13 +1050,15 @@ def cmd_add(args, config):
     tags_json = None
     related_json = None
     if config.get("tagger", {}).get("enabled", False):
+        from auto_tagger import TaggerConfigError, auto_tag, tags_to_json, related_to_json
         try:
-            from auto_tagger import auto_tag, build_frontmatter, tags_to_json, related_to_json
             tag_result = auto_tag(content, config, get_client_fn=get_genai_client, verbose=VERBOSE,
                                   context=tagger_context(cat_type, cat_name, content_type))
             tags_json = tags_to_json(tag_result)
             related_json = related_to_json(tag_result)
             log(f"Auto-tagged: tags={tag_result.get('tags')}, related={tag_result.get('related_companies')}")
+        except TaggerConfigError as e:
+            fail(f"Auto-tagger config error: {e}")
         except Exception as e:
             log(f"Auto-tagger failed (non-fatal): {e}")
 
@@ -1175,13 +1177,15 @@ def cmd_add_file(args, config):
     tags_json = None
     related_json = None
     if not image_only and config.get("tagger", {}).get("enabled", False):
+        from auto_tagger import TaggerConfigError, auto_tag, tags_to_json, related_to_json
         try:
-            from auto_tagger import auto_tag, build_frontmatter, tags_to_json, related_to_json
             tag_result = auto_tag(content, config, get_client_fn=get_genai_client, verbose=VERBOSE,
                                   context=tagger_context(cat_type, cat_name, content_type))
             tags_json = tags_to_json(tag_result)
             related_json = related_to_json(tag_result)
             log(f"Auto-tagged: tags={tag_result.get('tags')}, related={tag_result.get('related_companies')}")
+        except TaggerConfigError as e:
+            fail(f"Auto-tagger config error: {e}")
         except Exception as e:
             log(f"Auto-tagger failed (non-fatal): {e}")
 
@@ -1883,23 +1887,58 @@ def cmd_self_test(args, config):
 
     # 5. Tagger backend (static check only; agy failures fall back to the Gemini API)
     tagger = config.get("tagger", {})
-    if tagger.get("provider", "agy") == "agy":
-        try:
-            from auto_tagger import AGY_BIN, AGY_AGENT_SRC, SANDBOX_PROFILE, _check_agent_frontmatter
-            missing = [str(p) for p in (AGY_BIN, AGY_AGENT_SRC, SANDBOX_PROFILE) if not p.exists()]
-            if not missing:
-                _check_agent_frontmatter(AGY_AGENT_SRC.read_text(encoding="utf-8"))
-            results["tagger"] = (f"agy:{tagger.get('agy_model', 'gemini-4-hydrogen-low')} "
-                                 + (f"MISSING {missing}, will fall back to API" if missing else "ok"))
-        except Exception as e:
-            results["tagger"] = f"FAIL: {e} (agy calls will fall back to the Gemini API)"
+    tagger_config_ok = True
+    tagger_error: str | None = None
+    if isinstance(tagger, dict) and not tagger.get("enabled", True):
+        results["tagger"] = "disabled"
     else:
-        results["tagger"] = f"gemini-api:{tagger.get('model')}"
+        try:
+            from auto_tagger import (
+                AGY_BIN,
+                AGY_AGENT_SRC,
+                SANDBOX_PROFILE,
+                TaggerConfigError,
+                _check_agent_frontmatter,
+                validate_tagger_config,
+            )
+            provider, model, agy_model = validate_tagger_config(config)
+        except TaggerConfigError as e:
+            results["tagger"] = f"FAIL: {e}"
+            tagger_config_ok = False
+            tagger_error = str(e)
+        except Exception as e:
+            results["tagger"] = f"FAIL: {e}"
+            tagger_config_ok = False
+            tagger_error = str(e)
+        else:
+            if provider == "agy":
+                try:
+                    missing = [str(p) for p in (AGY_BIN, AGY_AGENT_SRC, SANDBOX_PROFILE) if not p.exists()]
+                    if not missing:
+                        _check_agent_frontmatter(AGY_AGENT_SRC.read_text(encoding="utf-8"))
+                    results["tagger"] = (
+                        f"agy:{agy_model} "
+                        + (f"MISSING {missing}, will fall back to API ({model})" if missing else "ok")
+                    )
+                except Exception as e:
+                    results["tagger"] = f"FAIL: {e} (agy calls will fall back to the Gemini API)"
+            else:
+                results["tagger"] = f"gemini-api:{model}"
 
-    all_ok = all(v == "ok" for k, v in results.items()
-                 if k in ["gemini_api_key", "embedding", "wiki_dir_exists", "db"])
+    failed_checks: list[str] = []
+    for k in ("gemini_api_key", "embedding", "wiki_dir_exists", "db"):
+        if results.get(k) != "ok":
+            failed_checks.append(f"{k}: {results.get(k)}")
+    if not tagger_config_ok:
+        failed_checks.append(f"tagger: {tagger_error or results.get('tagger')}")
+
+    all_ok = not failed_checks
     results["ok"] = all_ok
+    if not all_ok:
+        results["error"] = "; ".join(failed_checks)
     output(results)
+    if not all_ok:
+        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------

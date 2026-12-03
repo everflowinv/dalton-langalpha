@@ -1123,8 +1123,8 @@ def test_share_permissions_post_normalization_and_conflict_combinations(
     )
     monkeypatch.setattr(
         threads_sharing,
-        "_require_admin_for_share_files",
-        create_autospec(threads_sharing._require_admin_for_share_files, return_value=None),
+        "_require_internal_for_share_files",
+        create_autospec(threads_sharing._require_internal_for_share_files, return_value=None),
     )
     monkeypatch.setattr(
         threads_sharing,
@@ -1157,7 +1157,7 @@ def test_share_permissions_post_normalization_and_conflict_combinations(
     monkeypatch.setattr(
         share_access,
         "get_shared_thread",
-        create_autospec(share_access.get_shared_thread, side_effect=lambda _tok: dict(db_state)),
+        create_autospec(share_access.get_shared_thread, side_effect=lambda _tok, **_kw: dict(db_state)),
     )
 
     app = FastAPI()
@@ -1735,8 +1735,8 @@ async def test_concurrent_share_permissions_partial_update_and_download_only(
     monkeypatch.setattr(share_redaction, "atomic_update_thread_sharing", upd_mock)
     monkeypatch.setattr(
         threads_sharing,
-        "_require_admin_for_share_files",
-        create_autospec(threads_sharing._require_admin_for_share_files, return_value=None),
+        "_require_internal_for_share_files",
+        create_autospec(threads_sharing._require_internal_for_share_files, return_value=None),
     )
     monkeypatch.setattr(
         threads_sharing,
@@ -1809,8 +1809,8 @@ async def test_concurrent_share_permissions_partial_update_and_download_only(
         assert db_row["share_permissions"]["allow_files"] is False
         assert db_row["share_permissions"]["allow_download"] is False
 
-        # Enable allow_files=True, then submit ONLY allow_download=True
-        db_row["share_permissions"] = {"allow_files": True, "allow_download": False, "audience": "public"}
+        # Enable allow_files=True on organization audience, then submit ONLY allow_download=True
+        db_row["share_permissions"] = {"allow_files": True, "allow_download": False, "audience": "organization"}
         r_dl_true = await client.post(
             f"/api/v1/threads/{tid}/share",
             json={"is_shared": True, "permissions": {"allow_download": True}},

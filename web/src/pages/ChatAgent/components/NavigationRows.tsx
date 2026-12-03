@@ -535,8 +535,8 @@ export function resolveNavThreadPermissions(
     isDispatcherOwnThread: false,
     isIsolatedExternal: false,
     canMutateThread: true,
-    // DALTON-HOOK(external-share-guard): external and unknown-tier members cannot start public thread sharing, only close an existing share
-    canShareThread: callerTier === 'external' || callerTier === 'unknown' ? Boolean(thread?.is_shared) : true,
+    // DALTON-HOOK(external-share-guard): unknown-tier callers stay fail-closed unless closing an existing share; external members may publicly share their own threads
+    canShareThread: callerTier === 'unknown' ? Boolean(thread?.is_shared) : true,
     canCopyOrOpen: true,
   };
 }

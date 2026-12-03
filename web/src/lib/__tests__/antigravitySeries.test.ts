@@ -10,6 +10,7 @@ import {
   formatAntigravityVariantLabel,
   inspectSavedAntigravityModel,
   resolveLowEffortVariantKey,
+  resolveSelectorModelDisplay,
   sameAntigravitySeries,
 } from '../antigravitySeries';
 
@@ -199,5 +200,53 @@ describe('antigravitySeries helpers', () => {
         },
       ),
     ).toEqual(['gemini-4-neon-low-oauth']);
+  });
+
+  it('resolveSelectorModelDisplay falls back to selector naming for retired models and preserves untrimmed authored names', () => {
+    // Retired historical model carrying only model ID (absent from live catalog, no fallbackDisplayName)
+    expect(
+      resolveSelectorModelDisplay('grok-4.6-oauth', {
+        seriesCatalog: catalog,
+        rawMetadata: RAW_METADATA,
+        metadata: RAW_METADATA,
+        customModels: [],
+      }),
+    ).toEqual({
+      name: 'Grok 4.6',
+      seriesEffort: null,
+      hasCatalogName: true,
+    });
+
+    // Authored catalog display_name is returned verbatim without trimming (matches getModelDisplayName)
+    const metaWithUntrimmed: Record<string, ModelMetadataEntry> = {
+      ...RAW_METADATA,
+      'custom-spaced': { provider: 'openai', display_name: '  Custom Spaced  ' },
+    };
+    expect(
+      resolveSelectorModelDisplay('custom-spaced', {
+        seriesCatalog: catalog,
+        rawMetadata: metaWithUntrimmed,
+        metadata: metaWithUntrimmed,
+        customModels: [],
+      }),
+    ).toEqual({
+      name: '  Custom Spaced  ',
+      seriesEffort: null,
+      hasCatalogName: true,
+    });
+
+    // Empty / missing model key produces no display name
+    expect(
+      resolveSelectorModelDisplay('', {
+        seriesCatalog: catalog,
+        rawMetadata: RAW_METADATA,
+        metadata: RAW_METADATA,
+        customModels: [],
+      }),
+    ).toEqual({
+      name: '',
+      seriesEffort: null,
+      hasCatalogName: false,
+    });
   });
 });

@@ -875,3 +875,50 @@ async def test_task_model_gate_maps_antigravity_effort_to_variant_and_omits_raw_
     assert clamped.name == "gemini-4-neon-xhigh-oauth"
     assert clamped.effort == "max"
     assert captured[-1] == ("gemini-4-neon-xhigh-oauth", None)
+
+
+class TestResolveCatalogModelDisplay:
+    def test_resolves_live_catalog_antigravity_and_muse_models(self):
+        from src.dalton.llm.antigravity_series import resolve_catalog_model_display
+
+        mc = LLM.get_model_config()
+        assert resolve_catalog_model_display(
+            "gemini-4-hydrogen-high-oauth", model_config=mc
+        ) == ("antigravity-oauth", "high", "Gemini 4 Hydrogen")
+        assert resolve_catalog_model_display(
+            "claude-opus-5-5-medium-oauth", model_config=mc
+        ) == ("antigravity-oauth", "medium", "Claude Opus 5.5")
+        assert resolve_catalog_model_display(
+            "gemini-2.5-pro-oauth", model_config=mc
+        ) == ("antigravity-oauth", None, "Gemini 2.5 Pro")
+        assert resolve_catalog_model_display(
+            "muse-spark-1.3-oauth", effort="high", model_config=mc
+        ) == ("muse-oauth", "high", "Muse Spark 1.3")
+        assert resolve_catalog_model_display(
+            "muse-wonder-full-1.0-oauth", model_config=mc
+        ) == ("muse-oauth", None, "Muse Wonder Full 1.0")
+        assert resolve_catalog_model_display(
+            "muse-ember-1.0-oauth", effort="max", model_config=mc
+        ) == ("muse-oauth", "max", "Muse Ember 1.0")
+
+        # Admission mode omits display_name for ordinary visible models that already carry one
+        assert resolve_catalog_model_display(
+            "glm-5.3-cn",
+            provider="z-ai-cn",
+            effort="high",
+            model_config=mc,
+            only_when_catalog_lacks_visible_name=True,
+        ) == ("z-ai-cn", "high", None)
+        # Admission mode still provides display_name for Antigravity/Muse entries lacking one
+        assert resolve_catalog_model_display(
+            "gemini-4-hydrogen-high-oauth",
+            provider="antigravity-oauth",
+            model_config=mc,
+            only_when_catalog_lacks_visible_name=True,
+        ) == ("antigravity-oauth", "high", "Gemini 4 Hydrogen")
+        assert resolve_catalog_model_display(
+            "muse-spark-1.3-oauth",
+            provider="muse-oauth",
+            model_config=mc,
+            only_when_catalog_lacks_visible_name=True,
+        ) == ("muse-oauth", None, "Muse Spark 1.3")

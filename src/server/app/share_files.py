@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time  # DALTON-HOOK(external-share-guard)
 from dataclasses import dataclass
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request  # DALTON-HOOK(external-share-guard)
 from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel  # DALTON-HOOK(external-share-guard)
 
 from ptc_agent.core.sandbox.runtime import SandboxGoneError, SandboxTransientError
 from src.server.app.share_access import SharedFileTarget, resolve_shared_files
@@ -39,7 +41,8 @@ from src.server.app.workspace_files.serve import (
     serve_workspace_file,
 )
 from src.server.database.home_workspace import is_unbound
-from src.server.preview_proxy.page_bridge import parse_inject
+from src.server.preview_proxy.page_bridge import is_html, parse_inject  # DALTON-HOOK(external-share-guard)
+from src.server.services.file_grants import seconds_left  # DALTON-HOOK(external-share-guard)
 from src.server.services.persistence.file import FilePersistenceService
 from src.server.services.persistence.resolve import resolve_file_bytes_or_none
 from src.server.services.warm_files import warm_sandbox, warm_sandbox_bytes
@@ -56,6 +59,18 @@ from src.server.services.workspace_files import (
     previous_dir_names_of,
     to_client_path,
 )
+from src.server.services.member_grants import (  # DALTON-HOOK(external-share-guard)
+    MemberGrantError,
+    PDF_SERVE_GRANT_TTL_SECONDS,
+    SERVE_GRANT_TTL_SECONDS,
+    is_thread_grant,
+    is_thread_serve_grant,
+    mint_thread_serve_grant,
+    scope_dir_for_file,
+    verify_thread_grant,
+    verify_thread_serve_grant,
+)
+from src.server.utils.api import Viewer, get_viewer  # DALTON-HOOK(external-share-guard)
 from src.server.utils.error_sanitization import single_line
 from src.server.utils.http_headers import content_disposition
 from src.server.utils.secret_redactor import (
@@ -239,10 +254,17 @@ async def _stored_listing(target: SharedFileTarget, normalized_path: str) -> lis
     ]
 
 
+def _viewer_id(page_viewer: object) -> str | None:
+    # DALTON-HOOK(external-share-guard): safely extract viewer_id for both FastAPI DI and direct unit calls
+    return page_viewer.user_id if isinstance(page_viewer, Viewer) else None
+
+
 @share_files_router.get("/shared/{share_token}/files")
 async def list_shared_files(
     share_token: str,
     path: str = Query(".", description="Directory to list."),
+    # DALTON-HOOK(external-share-guard): require active member session on organization file listing
+    page_viewer: Viewer = Depends(get_viewer),
 ):
     """List files in a shared thread's workspace. Requires allow_files permission."""
     # Reject `..` before it reaches the sandbox path validator, which only
@@ -254,7 +276,12 @@ async def list_shared_files(
     if _has_traversal(path):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
 
-    target = await resolve_shared_files(share_token, require_files=True)
+    target = await resolve_shared_files(
+        share_token,
+        require_files=True,
+        viewer_id=_viewer_id(page_viewer),
+        require_session=True,
+    )
     if is_unbound(target.workspace):
         return {"files": [], "source": "none"}
 
@@ -269,14 +296,24 @@ async def list_shared_files(
 
 
 @share_files_router.post("/shared/{share_token}/files/resolve")
-async def resolve_shared_file(share_token: str, body: ResolveFileRefRequest):
+async def resolve_shared_file(
+    share_token: str,
+    body: ResolveFileRefRequest,
+    # DALTON-HOOK(external-share-guard): require active member session on organization file resolution
+    page_viewer: Viewer = Depends(get_viewer),
+):
     """Resolve a file reference inside a shared thread's workspace.
 
     Matches against the same listing the shared file panel browses, so it never
     wakes a sandbox and never finds a file that listing would hide, the share
     scope included.
     """
-    target = await resolve_shared_files(share_token, require_files=True)
+    target = await resolve_shared_files(
+        share_token,
+        require_files=True,
+        viewer_id=_viewer_id(page_viewer),
+        require_session=True,
+    )
     if is_unbound(target.workspace):
         return {"status": "unavailable", "reason": HOME_NOT_ON_COMPUTER_REASON, "matches": []}
 
@@ -311,6 +348,8 @@ async def read_shared_file(
         le=DEFAULT_READ_LIMIT_LINES,
         description="Max lines.",
     ),
+    # DALTON-HOOK(external-share-guard): require active member session on organization file reads
+    page_viewer: Viewer = Depends(get_viewer),
 ):
     """Read a text file from a shared thread's workspace. Requires allow_files permission."""
     # See list_shared_files: reject `..` before the sandbox validator, which
@@ -318,7 +357,12 @@ async def read_shared_file(
     if _has_traversal(path):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
 
-    target = await resolve_shared_files(share_token, require_files=True)
+    target = await resolve_shared_files(
+        share_token,
+        require_files=True,
+        viewer_id=_viewer_id(page_viewer),
+        require_session=True,
+    )
     normalized_path = contained_relative_path(
         path, target.work_dir, previous_dir_names_of(target.workspace)
     )
@@ -357,6 +401,8 @@ async def read_shared_file(
 async def download_shared_file(
     share_token: str,
     path: str = Query(..., description="File path to download."),
+    # DALTON-HOOK(external-share-guard): require active member session on organization file downloads
+    page_viewer: Viewer = Depends(get_viewer),
 ):
     """Download a raw file from a shared thread's workspace. Requires allow_download permission."""
     # See list_shared_files: reject `..` before the sandbox validator, which
@@ -364,7 +410,12 @@ async def download_shared_file(
     if _has_traversal(path):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
 
-    target = await resolve_shared_files(share_token, require_download=True)
+    target = await resolve_shared_files(
+        share_token,
+        require_download=True,
+        viewer_id=_viewer_id(page_viewer),
+        require_session=True,
+    )
     normalized_path = contained_relative_path(
         path, target.work_dir, previous_dir_names_of(target.workspace)
     )
@@ -405,6 +456,62 @@ async def download_shared_file(
     )
 
 
+# DALTON-HOOK(external-share-guard): mint a 10-minute directory-scoped `tf1.` grant for one allowed HTML preview
+class ServeGrantRequest(BaseModel):
+    path: str = ""
+
+
+@share_files_router.post("/shared/{share_token}/files/serve-grant")
+async def mint_shared_file_serve_grant(
+    share_token: str,
+    body: ServeGrantRequest,
+    page_viewer: Viewer = Depends(get_viewer),
+):
+    """Mint a 10-minute `tf1.` serve grant scoped strictly to one allowed HTML file's directory."""
+    if not is_thread_grant(share_token) or not body.path or _has_traversal(body.path):
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+
+    target = await resolve_shared_files(
+        share_token,
+        require_files=True,
+        viewer_id=_viewer_id(page_viewer),
+        require_session=True,
+        allow_serve_grant=False,
+    )
+    normalized_path = contained_relative_path(
+        body.path, target.work_dir, previous_dir_names_of(target.workspace)
+    )
+    if (
+        normalized_path is None
+        or not target.visible(normalized_path)
+        or not is_html(_mime_for(normalized_path, None))
+    ):
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+
+    try:
+        t_grant = await verify_thread_grant(share_token)
+        now = int(time.time())
+        remaining = t_grant.expires_at - now
+        if remaining <= 0:
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+        scope_dir = scope_dir_for_file(normalized_path)
+        s_grant = await mint_thread_serve_grant(
+            t_grant.share_token,
+            t_grant.viewer_id,
+            scope_dir=scope_dir,
+            ttl=min(SERVE_GRANT_TTL_SECONDS, remaining),
+            now=now,
+        )
+    except MemberGrantError:
+        raise HTTPException(status_code=404, detail=_NOT_FOUND) from None
+
+    return {
+        "grant": s_grant.token,
+        "prefix": f"/api/v1/public/shared/{s_grant.token}/files/serve/",
+        "expires_in": seconds_left(s_grant.expires_at, now=now),
+    }
+
+
 @share_files_router.get("/shared/{share_token}/files/serve/{path:path}")
 async def serve_shared_file(
     request: Request,
@@ -427,6 +534,8 @@ async def serve_shared_file(
     branding: bool = Query(
         True, description="PDF only: stamp 'LangAlpha · <date>' in the footer."
     ),
+    # DALTON-HOOK(external-share-guard): verify active member session on organization serve and PDF export requests
+    page_viewer: Viewer = Depends(get_viewer),
 ) -> Response:
     """Serve a shared thread's workspace file inline with a sandboxed CSP.
 
@@ -454,9 +563,56 @@ async def serve_shared_file(
     """
     prefix = f"/api/v1/public/shared/{share_token}/files/serve/"
     try:
-        target = await resolve_shared_files(share_token, require_files=True)
+        # DALTON-HOOK(share-redaction): PDF export requires allow_download; organization serve requires active session unless using file-serve-only grant for HTML preview
+        is_pdf = format == "pdf"
+        serve_grant_presented = is_thread_serve_grant(share_token)
+        target = await resolve_shared_files(
+            share_token,
+            require_files=True,
+            require_download=is_pdf,
+            viewer_id=_viewer_id(page_viewer),
+            require_session=(is_pdf or not serve_grant_presented),
+            allow_serve_grant=True,
+        )
 
-        if format == "pdf":
+        if is_pdf:
+            # DALTON-HOOK(external-share-guard): mint a fresh shorter-TTL directory-scoped `tf1.` grant for PDF Chromium loopback subresources (never reuse page's grant)
+            if _has_traversal(path):
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            normalized_pdf_path = contained_relative_path(
+                path, target.work_dir, previous_dir_names_of(target.workspace)
+            )
+            if normalized_pdf_path is None or not target.visible(normalized_pdf_path):
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+
+            pdf_prefix = prefix
+            if is_thread_grant(share_token) or serve_grant_presented:
+                try:
+                    now = int(time.time())
+                    pdf_scope_dir = scope_dir_for_file(normalized_pdf_path)
+                    if is_thread_grant(share_token):
+                        caller_grant = await verify_thread_grant(share_token)
+                        remaining = caller_grant.expires_at - now
+                        pdf_ttl = min(PDF_SERVE_GRANT_TTL_SECONDS, remaining)
+                    else:
+                        caller_grant = await verify_thread_serve_grant(share_token)
+                        remaining = caller_grant.expires_at - now
+                        # Strictly shorter than the page's serve grant so it is never reused.
+                        pdf_ttl = min(
+                            PDF_SERVE_GRANT_TTL_SECONDS, max(remaining - 1, 1)
+                        )
+                    if remaining <= 0:
+                        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+                    s_grant = await mint_thread_serve_grant(
+                        caller_grant.share_token,
+                        caller_grant.viewer_id,
+                        scope_dir=pdf_scope_dir,
+                        ttl=max(pdf_ttl, 1),
+                        now=now,
+                    )
+                except MemberGrantError:
+                    raise HTTPException(status_code=404, detail=_NOT_FOUND) from None
+                pdf_prefix = f"/api/v1/public/shared/{s_grant.token}/files/serve/"
             resp = await render_workspace_file_pdf(
                 target.workspace_id,
                 path,
@@ -465,7 +621,7 @@ async def serve_shared_file(
                 page_numbers=page_numbers,
                 branding=branding,
                 visible=target.visible,
-                serve_base=prefix,
+                serve_base=pdf_prefix,
             )
             # DALTON-HOOK(share-redaction): override _WSFILES_CACHE_CONTROL to no-store for public shares
             resp.headers["Cache-Control"] = "no-store"

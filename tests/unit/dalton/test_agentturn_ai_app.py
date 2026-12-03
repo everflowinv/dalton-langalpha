@@ -139,6 +139,14 @@ def test_frontmatter_registry_and_profile() -> None:
     assert (SKILL_NAME, None, ()) in _DALTON_SKILL_SPECS
     assert len(_DALTON_SKILL_SPECS) == 61
     assert PROFILE in REPORT_PROFILES
+    assert "gpt-6.2-sol-oauth" not in text
+    assert "gpt-6.2-astra-oauth" not in text
+    assert "使用自动化设置的模型" in text
+    cron_spec = (SKILL_ROOT / "references" / "cron-spec.yaml").read_text(encoding="utf-8")
+    assert "gpt-6.2-sol-oauth" not in cron_spec
+    assert "gpt-6.2-astra-oauth" not in cron_spec
+    assert "model:" not in cron_spec
+    assert "模型在自动化页设置" in cron_spec
 
 
 def test_skill_tree_has_no_recipient() -> None:

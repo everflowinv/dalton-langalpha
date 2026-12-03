@@ -15,8 +15,8 @@ import auto_tagger as at  # noqa: E402
 SECTORS = [{"id": "global-semiconductor", "label": "Global Semiconductor"},
            {"id": "us-datacenter-infra", "label": "US Data Center Infra"}]
 ALIASES = {"us semiconductor": "global-semiconductor", "美光": "MU"}
-CONFIG = {"tagger": {"enabled": True, "provider": "agy", "model": "google/gemini-4-hydrogen",
-                     "rate_limit_rpm": 6000},
+CONFIG = {"tagger": {"enabled": True, "provider": "agy", "agy_model": "gemini-4-hydrogen-low",
+                     "model": "google/gemini-4-hydrogen", "rate_limit_rpm": 6000},
           "aliases": ALIASES, "sectors": SECTORS}
 GOOD = '{"tags": ["数据中心", "数据中心"], "related_companies": ["MU"], "related_sectors": ["us-semiconductor"]}'
 
@@ -363,6 +363,24 @@ class AutoTagTest(unittest.TestCase):
         with mock.patch.object(at, "_call_agy", autospec=True) as call:
             at.auto_tag("doc", cfg, get_client_fn=lambda: client)
         call.assert_not_called()
+
+    def test_missing_model_in_config_raises_clear_error(self):
+        cfg_no_model = dict(CONFIG, tagger={"enabled": True, "provider": "gemini-api"})
+        with self.assertRaisesRegex(at.TaggerConfigError, "tagger.model"):
+            at.auto_tag("doc", cfg_no_model, get_client_fn=lambda: self._client("{}"))
+
+    def test_missing_agy_model_in_config_raises_clear_error(self):
+        cfg_no_agy = dict(CONFIG, tagger={"enabled": True, "provider": "agy", "model": "google/gemini-4-hydrogen"})
+        get_client = mock.create_autospec(lambda: None)
+        with self.assertRaisesRegex(at.TaggerConfigError, "tagger.agy_model"):
+            at.auto_tag("doc", cfg_no_agy, get_client_fn=get_client)
+        get_client.assert_not_called()
+
+    def test_validate_tagger_config_returns_normalized_models(self):
+        provider, model, agy_model = at.validate_tagger_config(CONFIG)
+        self.assertEqual((provider, model, agy_model), ("agy", "gemini-4-hydrogen", "gemini-4-hydrogen-low"))
+        cfg_api = dict(CONFIG, tagger={"enabled": True, "provider": "gemini-api", "model": "google/gemini-4-hydrogen"})
+        self.assertEqual(at.validate_tagger_config(cfg_api), ("gemini-api", "gemini-4-hydrogen", None))
 
 
 if __name__ == "__main__":

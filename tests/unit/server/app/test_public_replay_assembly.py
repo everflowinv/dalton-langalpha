@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, create_autospec, patch  # DALTON-HOOK(external-share-guard)
 
 import pytest
 import pytest_asyncio
@@ -26,6 +26,20 @@ _READ_PAGE = "src.server.services.history.replay.read_replay_page"
 _TASK_DETAILS = "src.server.services.history.task_status.resolve_task_details"
 # A failed turn's stub re-reads its row for the frame its stream sent.
 _ROW_FACTS = "src.server.database.conversation.replay_rows.get_replay_responses"
+
+
+@pytest.fixture(autouse=True)
+def _allow_legacy_share_fixtures_for_replay_assembly():
+    # DALTON-HOOK(external-share-guard): upstream replay-assembly tests use legacy audience-less
+    # allow_files=True fixtures; bypass the two-tier audience gate so rich-replay assertions stay covered.
+    from src.server.app import share_access
+
+    with patch.object(
+        share_access,
+        "shared_thread_allows_files",
+        create_autospec(share_access.shared_thread_allows_files, return_value=True),
+    ):
+        yield
 
 
 @pytest_asyncio.fixture
