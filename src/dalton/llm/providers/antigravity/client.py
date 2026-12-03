@@ -36,6 +36,7 @@ import uuid
 from typing import Any, AsyncIterator, Iterator, Optional, Sequence
 
 import httpx
+from src.llms.error_classification import mark_model_call_output_emitted
 from langchain_core.callbacks import (
     AsyncCallbackManagerForLLMRun,
     CallbackManagerForLLMRun,
@@ -161,16 +162,26 @@ class _SignatureState:
 class AntigravityApiError(RuntimeError):
     """Upstream Antigravity call failed. ``status`` and ``status_code`` carry the HTTP code."""
 
-    def __init__(self, message: str, status: int | None = None, body: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        status: int | None = None,
+        body: str | None = None,
+        *,
+        mid_stream: bool = False,
+    ):
         super().__init__(message)
         self.status = status
         self.status_code = status
         self.body = body
+        self.mid_stream = bool(mid_stream)
 
 
 # The subscription's quota refusal, as the backend words it (seen 34× on
 # 10/30): a 429 that is really an allowance, naming how long it lasts.
 _ANTIGRAVITY_QUOTA_MARKER = "individual quota reached"
+_ANTIGRAVITY_CAPACITY_MARKER = "no capacity available"
+_ANTIGRAVITY_UNAVAILABLE_RE = re.compile(r"\bUNAVAILABLE\b")
 
 # "... Resets in 6h49m18s." — every unit optional except at least one.
 _ANTIGRAVITY_RESETS_RE = re.compile(
@@ -223,6 +234,75 @@ def antigravity_quota_reset_seconds(err: BaseException | None) -> float | None:
         return math.inf
     total = hours * 3600.0 + minutes * 60.0 + seconds
     return total if total > 0 else math.inf
+
+
+def _body_marks_unavailable(body: Any) -> bool:
+    if isinstance(body, dict):
+        if body.get("status") == "UNAVAILABLE":
+            return True
+        err_obj = body.get("error")
+        return isinstance(err_obj, dict) and err_obj.get("status") == "UNAVAILABLE"
+    if isinstance(body, str) and body:
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and _body_marks_unavailable(parsed):
+            return True
+        return bool(_ANTIGRAVITY_UNAVAILABLE_RE.search(body))
+    return False
+
+
+def is_antigravity_capacity_error(err: BaseException | None) -> bool:
+    """Return True when ``err`` is an Antigravity 503 transient capacity error.
+
+    Matches HTTP 503 responses from Antigravity whose message or body contains
+    ``No capacity available`` (case-insensitive) or marks gRPC/API status
+    ``UNAVAILABLE``. Quota 429s and non-503 errors return ``False``.
+    """
+    if not isinstance(err, BaseException):
+        return False
+    seen: set[int] = set()
+    current: BaseException | None = err
+    is_ag = False
+    is_503 = False
+    has_capacity_signal = False
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, AntigravityApiError):
+            is_ag = True
+        status = getattr(current, "status_code", None)
+        if status is None:
+            status = getattr(current, "status", None)
+        if status is None:
+            response = getattr(current, "response", None)
+            status = getattr(response, "status_code", None)
+        if status == 503:
+            is_503 = True
+        msg = str(current)
+        body = getattr(current, "body", None)
+        body_text = body if isinstance(body, str) else (json.dumps(body) if isinstance(body, dict) else "")
+        combined_lower = f"{msg} {body_text}".lower()
+        if "antigravity" in combined_lower:
+            is_ag = True
+        if (
+            _ANTIGRAVITY_CAPACITY_MARKER in combined_lower
+            or _body_marks_unavailable(body)
+            or bool(_ANTIGRAVITY_UNAVAILABLE_RE.search(msg))
+        ):
+            has_capacity_signal = True
+        current = current.__cause__ or current.__context__
+    return is_ag and is_503 and has_capacity_signal
+
+
+def _chunk_carries_output(chunk: AIMessageChunk) -> bool:
+    extra = chunk.additional_kwargs or {}
+    return bool(
+        chunk.content
+        or chunk.tool_call_chunks
+        or extra.get("reasoning_content")
+        or extra.get("tool_call_chunks")
+    )
 
 
 def _normalize_thinking_level(value: Any) -> Optional[str]:
@@ -996,6 +1076,7 @@ class ChatAntigravity(BaseChatModel):
                 raise AntigravityApiError(
                     f"Antigravity stream error {status}: {json.dumps(error)[:300]}",
                     status=status,
+                    body=json.dumps(error),
                 )
             return []
         candidate = candidates[0]
@@ -1178,11 +1259,27 @@ class ChatAntigravity(BaseChatModel):
     ) -> Iterator[ChatGenerationChunk]:
         sigs = _SignatureState(_signature_family_for_model(self.model))
         payload = self._build_payload(messages, stop=stop, thinking_level_override=kwargs.get("thinking_level"))
-        for envelope in self._stream_raw(payload):
-            for chunk in self._chunks_from_frame(envelope, sigs):
-                if run_manager and chunk.content:
-                    run_manager.on_llm_new_token(chunk.content, chunk=chunk)
-                yield ChatGenerationChunk(message=chunk)
+        emitted_output = False
+        try:
+            for envelope in self._stream_raw(payload):
+                for chunk in self._chunks_from_frame(envelope, sigs):
+                    if run_manager and chunk.content:
+                        run_manager.on_llm_new_token(chunk.content, chunk=chunk)
+                    if _chunk_carries_output(chunk):
+                        emitted_output = True
+                        mark_model_call_output_emitted()
+                    yield ChatGenerationChunk(message=chunk)
+        except Exception as exc:
+            if (
+                emitted_output
+                and is_antigravity_capacity_error(exc)
+                and getattr(exc, "mid_stream", False) is not True
+            ):
+                try:
+                    setattr(exc, "mid_stream", True)
+                except Exception:
+                    pass
+            raise
 
     async def _astream(
         self,
@@ -1193,11 +1290,27 @@ class ChatAntigravity(BaseChatModel):
     ) -> AsyncIterator[ChatGenerationChunk]:
         sigs = _SignatureState(_signature_family_for_model(self.model))
         payload = self._build_payload(messages, stop=stop, thinking_level_override=kwargs.get("thinking_level"))
-        async for envelope in self._astream_raw(payload):
-            for chunk in self._chunks_from_frame(envelope, sigs):
-                if run_manager and chunk.content:
-                    await run_manager.on_llm_new_token(chunk.content, chunk=chunk)
-                yield ChatGenerationChunk(message=chunk)
+        emitted_output = False
+        try:
+            async for envelope in self._astream_raw(payload):
+                for chunk in self._chunks_from_frame(envelope, sigs):
+                    if run_manager and chunk.content:
+                        await run_manager.on_llm_new_token(chunk.content, chunk=chunk)
+                    if _chunk_carries_output(chunk):
+                        emitted_output = True
+                        mark_model_call_output_emitted()
+                    yield ChatGenerationChunk(message=chunk)
+        except Exception as exc:
+            if (
+                emitted_output
+                and is_antigravity_capacity_error(exc)
+                and getattr(exc, "mid_stream", False) is not True
+            ):
+                try:
+                    setattr(exc, "mid_stream", True)
+                except Exception:
+                    pass
+            raise
 
     def _generate(
         self,

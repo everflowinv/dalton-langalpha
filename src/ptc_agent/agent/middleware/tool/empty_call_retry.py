@@ -27,7 +27,10 @@ from langgraph.constants import TAG_NOSTREAM
 from ptc_agent.agent.middleware.model_resilience import RESILIENCE_TRACE_ATTR
 from ptc_agent.agent.middleware.thinking_binding import is_bound_answer
 from ptc_agent.agent.transcript.classify import EMPTY_CALL_RETRY_SOURCE
-from src.llms.error_classification import UnfinishedReplyError
+from src.llms.error_classification import (
+    UnfinishedReplyError,
+    mark_model_call_output_emitted,  # DALTON-HOOK(antigravity-capacity-retry)
+)
 # DALTON-HOOK(empty-turn-guard): how a provider-compaction summary call is
 # told apart from a turn's own model call, so the guard never retries one.
 from src.llms.provider_compaction import is_compaction_request
@@ -516,6 +519,13 @@ class EmptyToolCallRetryMiddleware(AgentMiddleware):
     # DALTON-HOOK(deliverable-text): delegate retry step advancement and terminal
     # policy dispatch to RetryLoopBudget so upstream keeps only thin wrappers.
     def _advance_retry(self, request, ai_msg: AIMessage, kind: str, injected: list, rehintable: bool, *, loop=None) -> tuple[list, bool]:
+        # DALTON-HOOK(antigravity-capacity-retry): preserve emitted-output state into MAX_TOKENS continuations.
+        if kind == "output_cap" and (
+            ai_msg.content
+            or _has_tool_calls(ai_msg)
+            or (getattr(ai_msg, "additional_kwargs", None) or {}).get("reasoning_content")
+        ):
+            mark_model_call_output_emitted()
         budget = loop if loop is not None else _near_empty_reply().RetryLoopBudget(self.max_retries)
         return budget.advance_retry(self, request, ai_msg, kind, injected, rehintable, is_subagent=_subagent_call(), has_tool_calls=_has_tool_calls)
 
