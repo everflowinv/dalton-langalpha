@@ -500,7 +500,7 @@ class TestPublicOgMetaEndpoint:
         assert resp_thread.status_code == 200
         assert _extract_meta(resp_thread.text)["og:title"] == ["Everflow"]
 
-    def test_members_only_shares_return_brand_fallback_even_with_credentials(
+    def test_org_thread_shows_title_and_members_only_file_stays_brand_only(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # 1. Organization-only thread
@@ -533,9 +533,10 @@ class TestPublicOgMetaEndpoint:
             params={"path": "/s/OrgThread001"},
             headers=auth_headers,
         )
+        # Organization-tier thread shares show the title only (user decision 12-03).
         assert resp_thread.status_code == 200
-        assert _extract_meta(resp_thread.text)["og:title"] == ["Everflow"]
-        assert "内部投委会纪要" not in resp_thread.text
+        assert _extract_meta(resp_thread.text)["og:title"] == ["内部投委会纪要"]
+        assert "secret" not in resp_thread.text
 
         # 2. Organization-only file (resolve_link(user_id=None) raises 401 members_only)
         mock_resolve_link.side_effect = HTTPException(
