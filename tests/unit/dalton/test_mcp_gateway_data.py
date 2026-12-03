@@ -2450,3 +2450,366 @@ async def test_r4_plugin_readable_prefixes_follow_own_capabilities_not_connector
         err_s2, res_s2 = await _call_tool(server, "search", {"query": "NVDA"})
         assert err_s2 is False
         assert [r["id"] for r in res_s2["results"]] == ["lib:tmtb:103"]
+
+
+# ---------------------------------------------------------------------------
+# 10. Round-5 review fixes: CN/HK UTC+8 filing dates across timezones,
+#     SEC Content-Length completeness before parse/cache, and CN/HK partial /
+#     page_error lookup returning retryable upstream_error instead of not_found
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r5_cnhk_search_read_cross_timezone_uses_utc8_dates(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """Under US Eastern TZ, Beijing-morning filings get UTC+8 doc_ids and round-trip search -> read cleanly."""
+    from datetime import timedelta
+    import importlib.util
+    import os
+    import sys
+    import time as _time
+    import types
+
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+
+    # Load real fetch_announcements.py (stubbing absent optional OCR libs via create_autospec).
+    for mod_name in ("fitz", "pytesseract"):
+        if mod_name not in sys.modules and importlib.util.find_spec(mod_name) is None:
+            monkeypatch.setitem(
+                sys.modules,
+                mod_name,
+                create_autospec(types.ModuleType, instance=True),
+            )
+    fa_path = (
+        REPO_ROOT
+        / "scripts"
+        / "dalton"
+        / "research_runtime"
+        / "skills"
+        / "cn-hk-findata"
+        / "fetch_announcements.py"
+    )
+    fa_spec = importlib.util.spec_from_file_location("test_r5_fetch_announcements", fa_path)
+    assert fa_spec is not None and fa_spec.loader is not None
+    fa_mod = importlib.util.module_from_spec(fa_spec)
+    fa_spec.loader.exec_module(fa_mod)
+
+    # Published at 08:30 CST (UTC+8) on Beijing today == 19:30 EST / 20:30 EDT previous day in US Eastern.
+    cn_tz = timezone(timedelta(hours=8))
+    today_cn = datetime.now(cn_tz).date()
+    beijing_iso = today_cn.isoformat()
+    eastern_prev_iso = (today_cn - timedelta(days=1)).isoformat()
+    beijing_morning = datetime(
+        today_cn.year, today_cn.month, today_cn.day, 8, 30, 0, tzinfo=cn_tz
+    )
+    ts_ms = int(beijing_morning.timestamp() * 1000)
+    real_resp_cls = fa_mod.requests.Response
+    seen_sedates: list[str] = []
+
+    def _fake_cninfo_post(
+        url: str,
+        data: dict[str, Any] | None = None,
+        headers: Any = None,
+        timeout: float = 20,
+    ) -> Any:
+        del headers, timeout
+        resp = create_autospec(real_resp_cls, instance=True)
+        resp.raise_for_status.return_value = None
+        if "topSearch" in url:
+            resp.json.return_value = [{"orgId": "9900000700"}]
+            return resp
+        se_date = str((data or {}).get("seDate") or "")
+        seen_sedates.append(se_date)
+        d_from, _, d_to = se_date.partition("~")
+        # cninfo filters seDate strictly by Beijing (UTC+8) date: beijing_iso.
+        if d_from <= beijing_iso <= d_to:
+            anns = [
+                {
+                    "announcementTitle": "腾讯控股 2026年第三季度业绩公告",
+                    "announcementTime": ts_ms,
+                    "adjunctUrl": f"finalpage/{beijing_iso}/00700_q3.PDF",
+                }
+            ]
+        else:
+            anns = []
+        resp.json.return_value = {
+            "announcements": anns,
+            "hasMore": False,
+            "totalAnnouncement": len(anns),
+        }
+        return resp
+
+    monkeypatch.setattr(
+        fa_mod.requests,
+        "post",
+        create_autospec(fa_mod.requests.post, side_effect=_fake_cninfo_post),
+    )
+
+    # Run both search and read while process local TZ is US Eastern (America/New_York).
+    prev_tz = os.environ.get("TZ")
+    has_tzset = hasattr(_time, "tzset")
+    os.environ["TZ"] = "America/New_York"
+    if has_tzset:
+        _time.tzset()
+    try:
+        # Sanity check: naive local fromtimestamp would wrongly format as previous day in US Eastern.
+        if has_tzset:
+            assert datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y-%m-%d") == eastern_prev_iso
+
+        rh_calls: list[dict[str, Any]] = []
+
+        async def _fake_rh_call(
+            connector_id: str,
+            tool_name: str,
+            arguments: dict[str, Any],
+            *,
+            user_id: str,
+            timeout_s: float | None = None,
+        ) -> dict[str, Any]:
+            del user_id, timeout_s
+            assert connector_id == "cnhk" and tool_name == "filings"
+            rh_calls.append(dict(arguments))
+            script_out = fa_mod.fetch_announcements(
+                ticker=str(arguments["ticker"]),
+                limit=int(arguments.get("limit") or 20),
+                date_from=str(arguments["start"]),
+                date_to=str(arguments["end"]),
+            )
+            return {
+                "ok": True,
+                "status": "ok",
+                "data": script_out,
+                "rows": script_out["rows"],
+            }
+
+        mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+        mock_client.call_tool.side_effect = _fake_rh_call
+
+        server = MCPServer(name="test-dalton")
+        data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
+
+        with _bind_principal(_make_principal(user_id="ext-r5-cnhk-tz")):
+            err_s, res_s = await _call_tool(
+                server,
+                "cnhk_filings",
+                {"action": "search", "symbol_or_code": "700.HK", "market": "HK", "days": 90},
+            )
+            assert err_s is False
+            assert res_s["count"] == 1
+            filing = res_s["filings"][0]
+            assert filing["date"] == beijing_iso
+            assert filing["doc_id"].startswith(f"cnhk:00700:{beijing_iso}:")
+
+            err_r, res_r = await _call_tool(
+                server,
+                "cnhk_filings",
+                {"action": "read", "doc_id": filing["doc_id"]},
+            )
+            assert err_r is False
+            assert res_r["action"] == "read"
+            assert res_r["doc_id"] == filing["doc_id"]
+            assert res_r["date"] == beijing_iso
+            assert res_r["title"] == "腾讯控股 2026年第三季度业绩公告"
+
+        # Search end date and single-day read lookup both used Beijing UTC+8 date.
+        assert rh_calls[0]["end"] == beijing_iso
+        assert rh_calls[1]["start"] == beijing_iso
+        assert rh_calls[1]["end"] == beijing_iso
+        assert seen_sedates[-1] == f"{beijing_iso}~{beijing_iso}"
+    finally:
+        if prev_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = prev_tz
+        if has_tzset:
+            _time.tzset()
+
+
+@pytest.mark.asyncio
+async def test_r5_sec_http_get_json_rejects_truncated_content_length_without_parsing_or_caching(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+    tmp_path: Path,
+) -> None:
+    """Truncated SEC body (bytes < Content-Length) raises IncompleteRead without JSON parsing or cache write, and maps to upstream_error."""
+    import http.client
+    import urllib.request
+
+    from plugins.dalton_sec import dalton_sec_mcp_server as sec_mod
+
+    monkeypatch.setenv("DALTON_SEC_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(sec_mod, "_LAST_HTTP_TS", 0.0)
+
+    # 1. Premature EOF with syntactically valid JSON shorter than declared Content-Length (12 < 64).
+    orig_urlopen = urllib.request.urlopen
+    trunc_resp = create_autospec(http.client.HTTPResponse, instance=True)
+    trunc_resp.__enter__.return_value = trunc_resp
+    trunc_resp.__exit__.return_value = False
+    trunc_resp.chunked = False
+    trunc_resp.headers = {"Content-Length": "64"}
+    trunc_resp.getheader.side_effect = lambda k, d=None: trunc_resp.headers.get(k, d)
+    trunc_resp.read1.side_effect = [b'{"ok": true}', b""]
+    trunc_resp.read.side_effect = AssertionError("must use read1")
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        create_autospec(orig_urlopen, return_value=trunc_resp),
+    )
+    loads_spy = create_autospec(json.loads, side_effect=json.loads)
+    monkeypatch.setattr(sec_mod.json, "loads", loads_spy)
+
+    with pytest.raises(http.client.IncompleteRead) as exc_info:
+        sec_mod._http_get_json(
+            "https://data.sec.gov/api/xbrl/companyfacts/CIK0001045810.json",
+            "test_r5_sec_truncated",
+            timeout=5.0,
+        )
+    assert exc_info.value.partial == b'{"ok": true}'
+    assert exc_info.value.expected == 52
+    loads_spy.assert_not_called()
+    assert not (tmp_path / "test_r5_sec_truncated.json").exists()
+    assert not (tmp_path / "test_r5_sec_truncated.tmp").exists()
+
+    # 2. End-to-end via MCP gateway sec_filings(xbrl_facts): surfaces retryable upstream_error (not not_found/internal_error).
+    monkeypatch.setattr(
+        sec_mod,
+        "resolve_cik",
+        create_autospec(sec_mod.resolve_cik, return_value=("0001045810", "NVIDIA CORP")),
+    )
+    monkeypatch.setattr(sec_mod, "_LAST_HTTP_TS", 0.0)
+    trunc_resp_2 = create_autospec(http.client.HTTPResponse, instance=True)
+    trunc_resp_2.__enter__.return_value = trunc_resp_2
+    trunc_resp_2.__exit__.return_value = False
+    trunc_resp_2.chunked = False
+    trunc_resp_2.headers = {"Content-Length": "100"}
+    trunc_resp_2.getheader.side_effect = lambda k, d=None: trunc_resp_2.headers.get(k, d)
+    trunc_resp_2.read1.side_effect = [b'{"facts": {}}', b""]
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        create_autospec(orig_urlopen, return_value=trunc_resp_2),
+    )
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, load_plugins=False)
+    with _bind_principal(_make_principal(user_id="ext-r5-sec-trunc")):
+        err_sec, res_sec = await _call_tool(
+            server, "sec_filings", {"action": "xbrl_facts", "symbol": "NVDA"}
+        )
+    assert err_sec is True
+    assert res_sec["error"] == "upstream_error"
+    assert res_sec["retryable"] is True
+    assert not (tmp_path / "companyfacts_0001045810.json").exists()
+
+    # 3. Complete body matching Content-Length parses and caches normally.
+    monkeypatch.setattr(sec_mod, "_LAST_HTTP_TS", 0.0)
+    ok_resp = create_autospec(http.client.HTTPResponse, instance=True)
+    ok_resp.__enter__.return_value = ok_resp
+    ok_resp.__exit__.return_value = False
+    ok_resp.chunked = False
+    ok_resp.headers = {"Content-Length": "12"}
+    ok_resp.getheader.side_effect = lambda k, d=None: ok_resp.headers.get(k, d)
+    ok_resp.read1.side_effect = [b'{"ok": ', b"true}", b""]
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        create_autospec(orig_urlopen, return_value=ok_resp),
+    )
+    parsed = sec_mod._http_get_json(
+        "https://data.sec.gov/api/xbrl/companyfacts/CIK0001045810.json",
+        "test_r5_sec_complete",
+        timeout=5.0,
+    )
+    assert parsed == {"ok": True}
+    assert (tmp_path / "test_r5_sec_complete.json").is_file()
+
+
+@pytest.mark.asyncio
+async def test_r5_cnhk_read_partial_or_page_error_returns_retryable_upstream_error(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """cnhk_filings(read) returns retryable upstream_error when unmatched under status='partial' or page_error, and not_found only when complete."""
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+
+    target_row = {
+        "index": 1,
+        "title": "腾讯控股 2026年第三季度业绩公告",
+        "date": "2026-11-12",
+        "pdf_link": "https://static.cninfo.com.cn/finalpage/2026-11-12/00700_q3.PDF",
+    }
+    other_row = {
+        "index": 1,
+        "title": "翌日披露报表",
+        "date": "2026-11-12",
+        "pdf_link": "https://static.cninfo.com.cn/finalpage/2026-11-12/00700_other.PDF",
+    }
+
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.side_effect = [
+        # 1. search returns target_row -> yields stable doc_id
+        {"ok": True, "status": "ok", "rows": [target_row]},
+        # 2. read gets status="partial" without target_row -> retryable upstream_error
+        {"ok": True, "status": "partial", "pagination_complete": False, "rows": [other_row]},
+        # 3. read gets top-level page_error without target_row -> retryable upstream_error
+        {"ok": True, "status": "ok", "page_error": "ReadTimeout: page 2 timed out", "rows": [other_row]},
+        # 4. read gets nested data.page_error without target_row -> retryable upstream_error
+        {
+            "ok": True,
+            "status": "ok",
+            "data": {"ok": True, "page_error": "ConnectionError: reset", "rows": [other_row]},
+        },
+        # 5. read gets status="partial" WITH target_row present -> succeeds cleanly
+        {"ok": True, "status": "partial", "pagination_complete": False, "rows": [other_row, target_row]},
+        # 6. read gets complete query (status="ok", no page_error) without target_row -> not_found
+        {"ok": True, "status": "ok", "pagination_complete": True, "rows": [other_row]},
+    ]
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
+
+    with _bind_principal(_make_principal(user_id="ext-r5-cnhk-partial")):
+        err_s, res_s = await _call_tool(
+            server,
+            "cnhk_filings",
+            {"action": "search", "symbol_or_code": "700.HK", "market": "HK"},
+        )
+        assert err_s is False
+        doc_id = res_s["filings"][0]["doc_id"]
+
+        # status="partial" + unmatched -> retryable upstream_error
+        e1, r1 = await _call_tool(server, "cnhk_filings", {"action": "read", "doc_id": doc_id})
+        assert e1 is True
+        assert r1["error"] == "upstream_error"
+        assert r1["retryable"] is True
+
+        # top-level page_error + unmatched -> retryable upstream_error
+        e2, r2 = await _call_tool(server, "cnhk_filings", {"action": "read", "doc_id": doc_id})
+        assert e2 is True
+        assert r2["error"] == "upstream_error"
+        assert r2["retryable"] is True
+
+        # nested data.page_error + unmatched -> retryable upstream_error
+        e3, r3 = await _call_tool(server, "cnhk_filings", {"action": "read", "doc_id": doc_id})
+        assert e3 is True
+        assert r3["error"] == "upstream_error"
+        assert r3["retryable"] is True
+
+        # status="partial" + matched -> succeeds
+        e4, r4 = await _call_tool(server, "cnhk_filings", {"action": "read", "doc_id": doc_id})
+        assert e4 is False
+        assert r4["title"] == target_row["title"]
+        assert r4["pdf_link"] == target_row["pdf_link"]
+
+        # complete query + unmatched -> not_found (non-retryable)
+        e5, r5 = await _call_tool(server, "cnhk_filings", {"action": "read", "doc_id": doc_id})
+        assert e5 is True
+        assert r5["error"] == "not_found"
+        assert r5["retryable"] is False

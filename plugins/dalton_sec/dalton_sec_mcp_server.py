@@ -10,6 +10,7 @@ periods) and restatement selection (`as_reported` vs `latest`) with point-in-tim
 from __future__ import annotations
 
 import difflib
+import http.client
 import json
 import math
 import os
@@ -309,12 +310,53 @@ def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
             pass
 
 
+def _expected_content_length(resp: Any) -> int | None:
+    if getattr(resp, "chunked", False) is True:
+        return None
+    headers = getattr(resp, "headers", None)
+    getheader = getattr(resp, "getheader", None)
+
+    def _header_val(name: str) -> Any:
+        if headers is not None:
+            getter = getattr(headers, "get", None)
+            if callable(getter):
+                val = getter(name)
+                if isinstance(val, (str, bytes, int)) and not isinstance(val, bool):
+                    return val
+                val_low = getter(name.lower())
+                if isinstance(val_low, (str, bytes, int)) and not isinstance(val_low, bool):
+                    return val_low
+        if callable(getheader):
+            val = getheader(name)
+            if isinstance(val, (str, bytes, int)) and not isinstance(val, bool):
+                return val
+        return None
+
+    te = _header_val("Transfer-Encoding")
+    if isinstance(te, bytes):
+        te = te.decode("ascii", errors="ignore")
+    if isinstance(te, str) and "chunked" in te.lower():
+        return None
+
+    raw_cl = _header_val("Content-Length")
+    if isinstance(raw_cl, bytes):
+        raw_cl = raw_cl.decode("ascii", errors="ignore")
+    if isinstance(raw_cl, int):
+        return raw_cl if raw_cl >= 0 else None
+    if isinstance(raw_cl, str):
+        cleaned = raw_cl.strip()
+        if cleaned.isdigit():
+            return int(cleaned)
+    return None
+
+
 def _read_response_with_deadline(
     resp: Any,
     *,
     deadline: float,
     chunk_size: int = _HTTP_READ_CHUNK_BYTES,
 ) -> bytes:
+    expected_length = _expected_content_length(resp)
     chunks: list[bytes] = []
     read_chunk = getattr(resp, "read1", None)
     use_read1 = callable(read_chunk)
@@ -329,7 +371,10 @@ def _read_response_with_deadline(
         chunks.append(chunk)
         if deadline - time.monotonic() <= 0:
             raise TimeoutError("SEC response read exceeded deadline")
-    return b"".join(chunks)
+    data = b"".join(chunks)
+    if expected_length is not None and len(data) < expected_length:
+        raise http.client.IncompleteRead(data, expected_length - len(data))
+    return data
 
 
 def _http_get_json(

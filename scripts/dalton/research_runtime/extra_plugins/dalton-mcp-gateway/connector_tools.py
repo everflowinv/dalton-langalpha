@@ -12,8 +12,9 @@ Registers up to 3 read-only commercial connector tools via ``guards.run_tool``:
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import hashlib
+import math
 import re
 from typing import Any, Literal
 
@@ -45,6 +46,60 @@ _READ_ONLY_ANNOTATIONS = ToolAnnotations(
 _HK_DOT_RE = re.compile(r"^0*(\d{1,5})\.HK$", re.IGNORECASE)
 _CN_DOT_RE = re.compile(r"^(\d{6})\.(SH|SZ|SS)$", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_CN_TZ = timezone(timedelta(hours=8))
+
+
+def _cnhk_today() -> date:
+    return datetime.now(_CN_TZ).date()
+
+
+def _extract_cnhk_date_cn(item: dict[str, Any]) -> str:
+    raw_ts = item.get("announcementTime")
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        ts_val = float(raw_ts)
+    elif isinstance(raw_ts, str) and raw_ts.strip().isdigit():
+        ts_val = float(raw_ts.strip())
+    else:
+        ts_val = 0.0
+    if math.isfinite(ts_val) and ts_val > 0:
+        if ts_val >= 1e11:
+            ts_val /= 1000.0
+        return datetime.fromtimestamp(ts_val, tz=_CN_TZ).date().isoformat()
+
+    raw_date = str(
+        item.get("date") or item.get("publish_time") or item.get("published_at") or ""
+    ).strip()
+    if not raw_date:
+        return ""
+    if _ISO_DATE_RE.fullmatch(raw_date):
+        return raw_date
+    try:
+        parsed = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(_CN_TZ).date().isoformat()
+    return parsed.date().isoformat()
+
+
+def _is_cnhk_partial_or_page_error(payload: dict[str, Any]) -> bool:
+    containers: list[dict[str, Any]] = [payload]
+    inner = payload.get("data")
+    if isinstance(inner, dict):
+        containers.append(inner)
+    for obj in containers:
+        if str(obj.get("status") or "").strip().lower() == "partial":
+            return True
+        page_err = obj.get("page_error")
+        if isinstance(page_err, str):
+            if page_err.strip():
+                return True
+        elif page_err:
+            return True
+        page_errs = obj.get("page_errors")
+        if isinstance(page_errs, list) and page_errs:
+            return True
+    return False
 
 
 def _is_valid_cnhk_code(code: str) -> bool:
@@ -74,7 +129,7 @@ def _build_cnhk_doc_id(ticker: str, item: dict[str, Any]) -> str | None:
     clean_ticker = str(ticker or item.get("ticker") or "").strip()
     if not clean_ticker:
         return None
-    filing_date = str(item.get("date") or "").strip()
+    filing_date = _extract_cnhk_date_cn(item)
     date_part = filing_date if _ISO_DATE_RE.fullmatch(filing_date) else "undated"
     title = str(item.get("title") or item.get("name") or "").strip()
     pdf_link = str(item.get("pdf_link") or item.get("url") or "").strip()
@@ -524,7 +579,7 @@ def register_mcp_gateway_tools(
                             "invalid_argument",
                             "action='search' 必须提供可识别的 symbol_or_code（如港股 00700 / 700.HK 或 A 股 600519 / 600519.SH），请提供 symbol_or_code 后重试。",
                         )
-                    end_d = date.today()
+                    end_d = _cnhk_today()
                     start_d = end_d - timedelta(days=safe_days)
                     payload = await rh.call_tool(
                         "cnhk",
@@ -541,6 +596,9 @@ def register_mcp_gateway_tools(
                     items: list[dict[str, Any]] = []
                     for it in _extract_cnhk_raw_items(payload)[:20]:
                         item_copy = dict(it)
+                        cn_date = _extract_cnhk_date_cn(item_copy)
+                        if cn_date:
+                            item_copy["date"] = cn_date
                         built_doc_id = _build_cnhk_doc_id(norm_code, item_copy)
                         if built_doc_id is None:
                             continue
@@ -583,7 +641,7 @@ def register_mcp_gateway_tools(
                         start_iso = target_date
                         end_iso = target_date
                     else:
-                        end_d = date.today()
+                        end_d = _cnhk_today()
                         start_d = end_d - timedelta(days=safe_days)
                         start_iso = start_d.isoformat()
                         end_iso = end_d.isoformat()
@@ -612,6 +670,13 @@ def register_mcp_gateway_tools(
                             matched = it
                             break
                     if matched is None:
+                        if _is_cnhk_partial_or_page_error(payload):
+                            raise McpToolError(
+                                "upstream_error",
+                                "港 A 公告上游查询未完整返回，暂无法确认该公告是否存在，请稍后重试。",
+                                retryable=True,
+                                retry_after_s=5,
+                            )
                         raise McpToolError(
                             "not_found",
                             f"未找到标识为 {clean_doc_id} 的港 A 公告，请先调用 action='search' 获取最新 doc_id。",
@@ -620,7 +685,11 @@ def register_mcp_gateway_tools(
                     title = str(
                         matched.get("title") or matched.get("name") or ""
                     ).strip()
-                    filing_date = str(matched.get("date") or "").strip() or None
+                    filing_date = (
+                        _extract_cnhk_date_cn(matched)
+                        or str(matched.get("date") or "").strip()
+                        or None
+                    )
                     pdf_link = (
                         str(matched.get("pdf_link") or matched.get("url") or "").strip()
                         or None

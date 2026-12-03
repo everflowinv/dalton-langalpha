@@ -90,6 +90,7 @@ CNINFO_PAGE_TIMEOUT_S = 20.0
 CNINFO_ORG_ID_TIMEOUT_S = 15.0
 CNINFO_RETURN_MARGIN_S = 1.5
 CNINFO_DEADLINE_MARGIN_S = CNINFO_RETURN_MARGIN_S
+CN_TZ = dt.timezone(dt.timedelta(hours=8))
 
 
 def _summarize_page_error(exc: Exception) -> str:
@@ -246,7 +247,7 @@ def fetch_announcements(
         for idx, item in enumerate(items):
             title = str(item.get("announcementTitle", "")).replace("<em>", "").replace("</em>", "")
             ts = float(item.get("announcementTime", 0) or 0) / 1000
-            date_str = dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts else ""
+            date_str = dt.datetime.fromtimestamp(ts, tz=CN_TZ).strftime("%Y-%m-%d") if ts else ""
             adjunct_url = str(item.get("adjunctUrl", ""))
             key = (date_str, title, adjunct_url)
             if key in seen:

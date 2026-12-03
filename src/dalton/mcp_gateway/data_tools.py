@@ -24,6 +24,7 @@ import asyncio
 import concurrent.futures
 from datetime import date, timedelta
 import functools
+import http.client
 import logging
 import socket
 import time
@@ -941,6 +942,13 @@ async def _fetch_sec_filings_impl(
                     retryable=True,
                     retry_after_s=5,
                     audit_status="timeout",
+                ) from exc
+            if isinstance(exc, (http.client.HTTPException, urllib.error.URLError)):
+                raise McpToolError(
+                    "upstream_error",
+                    "SEC EDGAR 上游响应不完整或连接异常，请稍后重试。",
+                    retryable=True,
+                    retry_after_s=5,
                 ) from exc
             raise
 
