@@ -2,7 +2,7 @@
 
 Registers 4 tools on the stateless Dalton ``MCPServer`` via
 ``register_more_agent_tools(server)``:
-- ``create_workspace`` (scope ``workspace:write``, same-name recent-empty idempotency)
+- ``create_workspace`` (scope ``workspace:write``, same-name conflict returns existing ``workspace_id`` with ``created=False``)
 - ``write_workspace_file`` (scope ``workspace:write``, relative path only, <= 512 KB,
   audit logs bytes + SHA-256 only)
 - ``run_company_model`` (scope ``agent:run``, ``kind="task"``, UUID5 ``request_key``)
@@ -87,7 +87,6 @@ logger = logging.getLogger(__name__)
 MCP_REQUEST_KEY_NAMESPACE: UUID = uuid5(NAMESPACE_URL, "dalton:mcp:request-key")
 
 MAX_MCP_WRITE_BYTES: int = 512 * 1024  # 512 KB
-RECENT_EMPTY_WORKSPACE_HOURS: int = 24
 _IDEM_TTL_SECONDS: int = 600
 _IDEM_WAIT_SECONDS: float = 2.0
 _IDEM_POLL_INTERVAL_SECONDS: float = 0.1
@@ -301,13 +300,16 @@ def _build_model_idem_binding(
     mode: str,
     thesis_notes: str,
 ) -> dict[str, str]:
-    """Build the canonical parameter binding for an explicit ``run_company_model`` idempotency key."""
-    norm_notes = _normalize_text(thesis_notes)
+    """Build the parameter binding for an explicit ``run_company_model`` idempotency key.
+
+    Hashes the exact ``thesis_notes`` text written into the modeling prompt without
+    case or whitespace normalization.
+    """
     return {
         "workspace_id": workspace_id,
         "ticker": ticker,
         "mode": mode,
-        "thesis_notes_sha256": hashlib.sha256(norm_notes.encode("utf-8")).hexdigest(),
+        "thesis_notes_sha256": hashlib.sha256(thesis_notes.encode("utf-8")).hexdigest(),
     }
 
 
@@ -438,71 +440,6 @@ async def _dispatch_thread_message_asgi(
 # ---------------------------------------------------------------------------
 
 
-def _parse_utc_datetime(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    if isinstance(value, str) and value.strip():
-        try:
-            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-        except ValueError:
-            return None
-    return None
-
-
-def _is_recent_workspace(ws: dict[str, Any]) -> bool:
-    created = _parse_utc_datetime(ws.get("created_at"))
-    if created is None:
-        return False
-    age = datetime.now(timezone.utc) - created
-    return age <= timedelta(hours=RECENT_EMPTY_WORKSPACE_HOURS)
-
-
-def _is_system_file_path(file_path: str) -> bool:
-    clean = str(file_path or "").strip().lstrip("/")
-    if not clean:
-        return True
-    first = clean.split("/", 1)[0].lower()
-    return first in _BLOCKED_TOP_DIRS
-
-
-async def _is_empty_workspace(workspace_id: str, user_id: str) -> bool:
-    if await conv_db.user_has_threads_in_workspace(workspace_id, user_id):
-        return False
-    _threads, total_threads = await conv_db.get_workspace_threads(
-        workspace_id, limit=1, offset=0
-    )
-    if int(total_threads or 0) > 0:
-        return False
-    try:
-        listing = await workspace_files_crud.list_workspace_files(
-            workspace_id=workspace_id,
-            x_user_id=user_id,
-            path=".",
-            include_system=False,
-            pattern="**/*",
-            wait_for_sandbox=False,
-            auto_start=False,
-            backup_ok=False,
-        )
-    except Exception:
-        return False
-    if not isinstance(listing, dict) or listing.get("sandbox_ready") is not True:
-        return False
-    raw_files = listing.get("files")
-    if not isinstance(raw_files, list):
-        return False
-    for item in raw_files:
-        file_path = (
-            str(item.get("path") or item.get("file_path") or "")
-            if isinstance(item, dict)
-            else str(item or "")
-        )
-        if not _is_system_file_path(file_path):
-            return False
-    return True
-
-
 async def _find_existing_owned_workspace(user_id: str, canonical_name: str) -> dict[str, Any] | None:
     key = workspace_name_key(canonical_name)
     holder = await ws_db.find_workspace_by_name_key(user_id, key)
@@ -565,6 +502,45 @@ def validate_relative_write_path(raw_path: str) -> str:
     return "/".join(parts)
 
 
+def _validate_resolved_write_path(client_path: str) -> str:
+    """Validate a sandbox-resolved workspace-relative path segment-by-segment without stripping."""
+    if not isinstance(client_path, str) or not client_path:
+        raise McpToolError("invalid_argument", "path 必须指向工作区内的有效文件。")
+    if _CONTROL_CHAR_RE.search(client_path):
+        raise McpToolError("invalid_argument", "path 包含非法控制字符。")
+    if "\\" in client_path:
+        raise McpToolError(
+            "invalid_argument", "path 必须使用正斜杠相对路径，不允许反斜杠。"
+        )
+    if client_path.startswith("/") or _WINDOWS_DRIVE_RE.match(client_path):
+        raise McpToolError("invalid_argument", "只接受工作区内的相对路径，禁止绝对路径。")
+    if client_path.endswith("/"):
+        raise McpToolError("invalid_argument", "path 必须指向文件，不能以 / 结尾。")
+
+    parts: list[str] = []
+    for seg in client_path.split("/"):
+        if seg == "..":
+            raise McpToolError("invalid_argument", "禁止路径穿越（..）。")
+        if not seg or seg == ".":
+            continue
+        parts.append(seg)
+
+    if not parts:
+        raise McpToolError("invalid_argument", "path 必须指向工作区内的有效文件。")
+
+    if parts[0].lower() in _BLOCKED_TOP_DIRS or any(
+        p.lower() == ".agents" for p in parts
+    ):
+        raise McpToolError(
+            "forbidden",
+            "禁止写入 .agents/ 或系统目录。",
+            retryable=False,
+            audit_status="forbidden",
+        )
+
+    return client_path
+
+
 async def _resolve_canonical_write_path(
     *,
     workspace_id: str,
@@ -599,7 +575,7 @@ async def _resolve_canonical_write_path(
         if normalized.rstrip("/") == paths.work_dir.rstrip("/"):
             raise McpToolError("invalid_argument", "path 必须指向工作区内的有效文件。")
         client_path = await paths.resolved(sandbox, normalized)
-    return validate_relative_write_path(client_path)
+    return _validate_resolved_write_path(client_path)
 
 
 def build_company_model_prompt(
@@ -694,7 +670,7 @@ def register_more_agent_tools(server: MCPServer) -> None:
         name="create_workspace",
         description=(
             "为当前用户创建新工作区（复用网页端创建与配额检查）；"
-            "若近期已存在同名空工作区则直接幂等复用并返回 created=false。"
+            "若已存在同名工作区则不会自动复用，而是返回 conflict 冲突错误并附带已有的 workspace_id 与 created=false，由调用方决定是否直接使用。"
         ),
         annotations=_READ_ONLY_ANNOTATIONS,
     )
@@ -725,22 +701,22 @@ def register_more_agent_tools(server: MCPServer) -> None:
                     retryable=False,
                 ) from exc
 
-            # Same-name idempotency: reuse a recent empty workspace owned by caller.
+            # Never auto-reuse an existing same-name workspace: return conflict with
+            # the existing workspace_id and created=False so the caller decides.
             existing = await _find_existing_owned_workspace(uid, canonical_name)
             if existing is not None:
                 existing_id = str(existing["workspace_id"])
-                if _is_recent_workspace(existing) and await _is_empty_workspace(existing_id, uid):
-                    return {
-                        "workspace_id": existing_id,
-                        "name": str(existing.get("name") or canonical_name),
-                        "status": str(existing.get("status") or ""),
-                        "dalton_url": _workspace_url(existing_id),
-                        "created": False,
-                    }
+                existing_name = str(existing.get("name") or canonical_name)
                 raise McpToolError(
                     "conflict",
-                    f"已存在同名工作区「{existing.get('name') or canonical_name}」，请更换名称或直接使用该工作区。",
+                    f"已存在同名工作区「{existing_name}」，不会自动复用，请更换名称或直接使用该工作区。",
                     retryable=False,
+                    extra={
+                        "workspace_id": existing_id,
+                        "name": existing_name,
+                        "dalton_url": _workspace_url(existing_id),
+                        "created": False,
+                    },
                 )
 
             # Enforce platform computer quota when allocating a user's first computer.
@@ -764,20 +740,26 @@ def register_more_agent_tools(server: MCPServer) -> None:
                 )
             except WorkspaceNameTaken as exc:
                 raced = await _find_existing_owned_workspace(uid, canonical_name)
-                if raced is not None:
-                    raced_id = str(raced["workspace_id"])
-                    if _is_recent_workspace(raced) and await _is_empty_workspace(raced_id, uid):
-                        return {
-                            "workspace_id": raced_id,
-                            "name": str(raced.get("name") or canonical_name),
-                            "status": str(raced.get("status") or ""),
-                            "dalton_url": _workspace_url(raced_id),
-                            "created": False,
-                        }
+                existing_id = (
+                    str(raced["workspace_id"])
+                    if raced is not None
+                    else (str(exc.workspace_id) if exc.workspace_id else None)
+                )
+                existing_name = (
+                    str(raced.get("name") or canonical_name)
+                    if raced is not None
+                    else canonical_name
+                )
+                extra: dict[str, Any] = {"created": False}
+                if existing_id:
+                    extra["workspace_id"] = existing_id
+                    extra["name"] = existing_name
+                    extra["dalton_url"] = _workspace_url(existing_id)
                 raise McpToolError(
                     "conflict",
-                    f"已存在同名工作区「{canonical_name}」，请更换名称。",
+                    f"已存在同名工作区「{existing_name}」，不会自动复用，请更换名称或直接使用该工作区。",
                     retryable=False,
+                    extra=extra,
                 ) from exc
             except WorkspaceNameInvalid as exc:
                 raise McpToolError("invalid_argument", f"工作区名称无效：{exc}") from exc
@@ -869,7 +851,7 @@ def register_more_agent_tools(server: MCPServer) -> None:
                 path=canonical_rel_path,
                 body=workspace_files_crud.WriteFileRequest(content=content_str),
             )
-            resolved_path = str((res or {}).get("path") or clean_rel_path)
+            resolved_path = str((res or {}).get("path") or canonical_rel_path)
             bytes_written = int(
                 res["size"]
                 if isinstance(res, dict) and res.get("size") is not None
@@ -1079,6 +1061,50 @@ def register_more_agent_tools(server: MCPServer) -> None:
                     if resp_data.get("run_id") is not None
                     else None
                 )
+
+                # Dispatch returns HTTP 200 on DuplicateRequestError while echoing the
+                # caller's newly created thread_id alongside the existing run_id.
+                # Verify which thread actually owns the returned run_id before treating
+                # this as a fresh run or updating Redis.
+                dispatched_run = (
+                    await tl_db.get_run(resolved_rid)
+                    if resolved_rid
+                    else await tl_db.find_run_by_request_key(request_key)
+                )
+                if dispatched_run is None and resolved_rid:
+                    dispatched_run = await tl_db.find_run_by_request_key(request_key)
+
+                if dispatched_run is not None:
+                    actual_tid = str(dispatched_run.get("conversation_thread_id") or "")
+                    if actual_tid != thread_id:
+                        if str(dispatched_run.get("user_id") or "") == uid:
+                            return await _resolve_existing_run_hit(
+                                existing_run=dispatched_run,
+                                request_key=request_key,
+                                target_ws_id=target_ws_id,
+                                ticker_arg=ticker_arg,
+                                mode_arg=mode_arg,
+                                expected_artifacts=expected_artifacts,
+                                expected_binding=expected_binding,
+                            )
+                        raise McpToolError(
+                            "conflict",
+                            "该 idempotency_key 已绑定其他建模请求，请更换新的 idempotency_key。",
+                            retryable=False,
+                        )
+                elif resolved_tid != thread_id:
+                    return await _resolve_existing_run_hit(
+                        existing_run={
+                            "conversation_thread_id": resolved_tid,
+                            "conversation_response_id": resolved_rid or "",
+                        },
+                        request_key=request_key,
+                        target_ws_id=target_ws_id,
+                        ticker_arg=ticker_arg,
+                        mode_arg=mode_arg,
+                        expected_artifacts=expected_artifacts,
+                        expected_binding=expected_binding,
+                    )
                 result_payload = {
                     "task_id": resolved_tid,
                     "run_id": resolved_rid,

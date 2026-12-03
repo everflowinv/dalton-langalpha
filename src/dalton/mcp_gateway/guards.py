@@ -88,6 +88,7 @@ class McpToolError(Exception):
         retryable: bool = False,
         retry_after_s: int | None = None,
         audit_status: str = "tool_error",
+        extra: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.error = error
@@ -95,6 +96,7 @@ class McpToolError(Exception):
         self.retryable = retryable
         self.retry_after_s = retry_after_s
         self.audit_status = audit_status
+        self.extra = dict(extra) if extra else None
 
 
 def make_tool_error(
@@ -103,6 +105,7 @@ def make_tool_error(
     *,
     retryable: bool = False,
     retry_after_s: int | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> CallToolResult:
     """Build a structured ``CallToolResult(isError=True)`` payload."""
     payload: dict[str, Any] = {
@@ -111,6 +114,10 @@ def make_tool_error(
         "retryable": retryable,
         "retry_after_s": retry_after_s,
     }
+    if extra:
+        for k, v in extra.items():
+            if k not in payload:
+                payload[k] = v
     text = json.dumps(payload, ensure_ascii=False)
     return CallToolResult(
         isError=True,
@@ -746,6 +753,7 @@ async def run_tool(
             err.message,
             retryable=err.retryable,
             retry_after_s=err.retry_after_s,
+            extra=err.extra,
         )
         _schedule_audit(
             {

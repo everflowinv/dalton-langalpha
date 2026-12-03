@@ -258,7 +258,7 @@ class TestRegistrationAndScopes:
 
 
 # ---------------------------------------------------------------------------
-# 2. create_workspace (web creation, quota, same-name idempotency, external)
+# 2. create_workspace (web creation, quota, same-name conflict, external)
 # ---------------------------------------------------------------------------
 
 
@@ -319,7 +319,7 @@ class TestCreateWorkspace:
         assert call_kwargs["request"].skip_coverage_suggestion is True
 
     @pytest.mark.asyncio
-    async def test_create_workspace_reuses_recent_empty_same_name_workspace(
+    async def test_create_workspace_conflicts_with_existing_workspace_id_and_created_false(
         self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         existing_ws_id = str(uuid4())
@@ -337,28 +337,17 @@ class TestCreateWorkspace:
                 "user_id": "ext-user-1",
                 "name": "AAPL",
                 "status": "running",
-                "created_at": now - timedelta(minutes=15),
+                "created_at": now - timedelta(seconds=30),
             },
         )
         has_threads_mock = create_autospec(
-            agent_tools_more.conv_db.user_has_threads_in_workspace,
-            spec_set=True,
-            return_value=False,
+            agent_tools_more.conv_db.user_has_threads_in_workspace, spec_set=True
         )
         ws_threads_mock = create_autospec(
-            agent_tools_more.conv_db.get_workspace_threads,
-            spec_set=True,
-            return_value=([], 0),
+            agent_tools_more.conv_db.get_workspace_threads, spec_set=True
         )
         files_mock = create_autospec(
-            agent_tools_more.workspace_files_crud.list_workspace_files,
-            spec_set=True,
-            return_value={
-                "workspace_id": existing_ws_id,
-                "path": ".",
-                "files": [".agents/skills/readme.md"],
-                "sandbox_ready": True,
-            },
+            agent_tools_more.workspace_files_crud.list_workspace_files, spec_set=True
         )
         create_web_mock = create_autospec(
             agent_tools_more.create_workspace_for_web, spec_set=True
@@ -382,63 +371,30 @@ class TestCreateWorkspace:
         finally:
             _unbind_principal(tokens)
 
-        assert res.is_error is False
-        body = _decode_result(res)
-        assert body["workspace_id"] == existing_ws_id
-        assert body["name"] == "AAPL"
-        assert body["created"] is False
-        files_mock.assert_awaited_once()
-        assert files_mock.await_args.kwargs["backup_ok"] is False
-        assert files_mock.await_args.kwargs["auto_start"] is False
-        create_web_mock.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_create_workspace_rejects_same_name_when_non_empty_or_old(
-        self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        existing_ws_id = str(uuid4())
-        now = datetime.now(timezone.utc)
-        find_mock = create_autospec(
-            agent_tools_more.ws_db.find_workspace_by_name_key,
-            spec_set=True,
-            return_value={"workspace_id": existing_ws_id, "name": "MSFT"},
-        )
-        get_ws_mock = create_autospec(
-            agent_tools_more.ws_db.get_workspace,
-            spec_set=True,
-            return_value={
-                "workspace_id": existing_ws_id,
-                "user_id": "ext-user-1",
-                "name": "MSFT",
-                "status": "stopped",
-                "created_at": now - timedelta(minutes=10),
-            },
-        )
-        has_threads_mock = create_autospec(
-            agent_tools_more.conv_db.user_has_threads_in_workspace,
-            spec_set=True,
-            return_value=True,
-        )
-        create_web_mock = create_autospec(
-            agent_tools_more.create_workspace_for_web, spec_set=True
-        )
-        monkeypatch.setattr(agent_tools_more.ws_db, "find_workspace_by_name_key", find_mock)
-        monkeypatch.setattr(agent_tools_more.ws_db, "get_workspace", get_ws_mock)
-        monkeypatch.setattr(
-            agent_tools_more.conv_db, "user_has_threads_in_workspace", has_threads_mock
-        )
-        monkeypatch.setattr(agent_tools_more, "create_workspace_for_web", create_web_mock)
-
-        tokens = _bind_principal(user_id="ext-user-1", scopes=("workspace:write",))
-        try:
-            res = await mcp_env["server"].call_tool("create_workspace", {"name": "MSFT"})
-        finally:
-            _unbind_principal(tokens)
-
         assert res.is_error is True
         body = _decode_result(res)
         assert body["error"] == "conflict"
+        assert body["retryable"] is False
+        assert body["workspace_id"] == existing_ws_id
+        assert body["name"] == "AAPL"
+        assert body["created"] is False
+        assert body["dalton_url"] == f"https://dalton.example.com/chat?workspace={existing_ws_id}"
+        has_threads_mock.assert_not_called()
+        ws_threads_mock.assert_not_called()
+        files_mock.assert_not_called()
         create_web_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_workspace_description_documents_same_name_conflict(
+        self, mcp_env: dict[str, Any]
+    ) -> None:
+        tools = await mcp_env["server"].list_tools()
+        tool = next(t for t in tools if t.name == "create_workspace")
+        desc = tool.description or ""
+        assert "conflict" in desc
+        assert "workspace_id" in desc
+        assert "created=false" in desc
+        assert "幂等复用" not in desc
 
     @pytest.mark.asyncio
     async def test_create_workspace_enforces_quota_on_first_computer_allocation(
@@ -487,7 +443,7 @@ class TestCreateWorkspace:
         create_web_mock.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_create_workspace_handles_race_workspace_name_taken_idempotently(
+    async def test_create_workspace_race_workspace_name_taken_returns_conflict_with_existing_id(
         self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         raced_ws_id = str(uuid4())
@@ -508,26 +464,6 @@ class TestCreateWorkspace:
                 "created_at": now,
             },
         )
-        has_threads_mock = create_autospec(
-            agent_tools_more.conv_db.user_has_threads_in_workspace,
-            spec_set=True,
-            return_value=False,
-        )
-        ws_threads_mock = create_autospec(
-            agent_tools_more.conv_db.get_workspace_threads,
-            spec_set=True,
-            return_value=([], 0),
-        )
-        files_mock = create_autospec(
-            agent_tools_more.workspace_files_crud.list_workspace_files,
-            spec_set=True,
-            return_value={
-                "workspace_id": raced_ws_id,
-                "path": ".",
-                "files": [],
-                "sandbox_ready": True,
-            },
-        )
         gating_mock = create_autospec(
             agent_tools_more.platform_client.platform_gating_active,
             spec_set=True,
@@ -541,15 +477,6 @@ class TestCreateWorkspace:
         monkeypatch.setattr(agent_tools_more.ws_db, "find_workspace_by_name_key", find_mock)
         monkeypatch.setattr(agent_tools_more.ws_db, "get_workspace", get_ws_mock)
         monkeypatch.setattr(
-            agent_tools_more.conv_db, "user_has_threads_in_workspace", has_threads_mock
-        )
-        monkeypatch.setattr(
-            agent_tools_more.conv_db, "get_workspace_threads", ws_threads_mock
-        )
-        monkeypatch.setattr(
-            agent_tools_more.workspace_files_crud, "list_workspace_files", files_mock
-        )
-        monkeypatch.setattr(
             agent_tools_more.platform_client, "platform_gating_active", gating_mock
         )
         monkeypatch.setattr(agent_tools_more, "create_workspace_for_web", create_web_mock)
@@ -560,161 +487,14 @@ class TestCreateWorkspace:
         finally:
             _unbind_principal(tokens)
 
-        assert res.is_error is False
+        assert res.is_error is True
         body = _decode_result(res)
+        assert body["error"] == "conflict"
+        assert body["retryable"] is False
         assert body["workspace_id"] == raced_ws_id
+        assert body["name"] == "GOOG"
         assert body["created"] is False
-
-    @pytest.mark.asyncio
-    async def test_create_workspace_rejects_same_name_when_live_workspace_has_real_files(
-        self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        existing_ws_id = str(uuid4())
-        now = datetime.now(timezone.utc)
-        find_mock = create_autospec(
-            agent_tools_more.ws_db.find_workspace_by_name_key,
-            spec_set=True,
-            return_value={"workspace_id": existing_ws_id, "name": "AMZN"},
-        )
-        get_ws_mock = create_autospec(
-            agent_tools_more.ws_db.get_workspace,
-            spec_set=True,
-            return_value={
-                "workspace_id": existing_ws_id,
-                "user_id": "ext-user-1",
-                "name": "AMZN",
-                "status": "running",
-                "created_at": now - timedelta(minutes=5),
-            },
-        )
-        has_threads_mock = create_autospec(
-            agent_tools_more.conv_db.user_has_threads_in_workspace,
-            spec_set=True,
-            return_value=False,
-        )
-        ws_threads_mock = create_autospec(
-            agent_tools_more.conv_db.get_workspace_threads,
-            spec_set=True,
-            return_value=([], 0),
-        )
-        files_mock = create_autospec(
-            agent_tools_more.workspace_files_crud.list_workspace_files,
-            spec_set=True,
-            return_value={
-                "workspace_id": existing_ws_id,
-                "path": ".",
-                "files": ["notes/draft.md"],
-                "sandbox_ready": True,
-            },
-        )
-        create_web_mock = create_autospec(
-            agent_tools_more.create_workspace_for_web, spec_set=True
-        )
-        monkeypatch.setattr(agent_tools_more.ws_db, "find_workspace_by_name_key", find_mock)
-        monkeypatch.setattr(agent_tools_more.ws_db, "get_workspace", get_ws_mock)
-        monkeypatch.setattr(
-            agent_tools_more.conv_db, "user_has_threads_in_workspace", has_threads_mock
-        )
-        monkeypatch.setattr(
-            agent_tools_more.conv_db, "get_workspace_threads", ws_threads_mock
-        )
-        monkeypatch.setattr(
-            agent_tools_more.workspace_files_crud, "list_workspace_files", files_mock
-        )
-        monkeypatch.setattr(agent_tools_more, "create_workspace_for_web", create_web_mock)
-
-        tokens = _bind_principal(user_id="ext-user-1", scopes=("workspace:write",))
-        try:
-            res = await mcp_env["server"].call_tool("create_workspace", {"name": "AMZN"})
-        finally:
-            _unbind_principal(tokens)
-
-        assert res.is_error is True
-        body = _decode_result(res)
-        assert body["error"] == "conflict"
-        create_web_mock.assert_not_called()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "list_outcome",
-        [
-            {"files": [], "sandbox_ready": False, "source": "database"},
-            {"files": [], "sandbox_ready": False},
-            HTTPException(status_code=503, detail="Sandbox unreachable"),
-        ],
-    )
-    async def test_create_workspace_conflicts_when_emptiness_cannot_be_confirmed(
-        self,
-        mcp_env: dict[str, Any],
-        monkeypatch: pytest.MonkeyPatch,
-        list_outcome: Any,
-    ) -> None:
-        existing_ws_id = str(uuid4())
-        now = datetime.now(timezone.utc)
-        find_mock = create_autospec(
-            agent_tools_more.ws_db.find_workspace_by_name_key,
-            spec_set=True,
-            return_value={"workspace_id": existing_ws_id, "name": "META"},
-        )
-        get_ws_mock = create_autospec(
-            agent_tools_more.ws_db.get_workspace,
-            spec_set=True,
-            return_value={
-                "workspace_id": existing_ws_id,
-                "user_id": "ext-user-1",
-                "name": "META",
-                "status": "stopped",
-                "created_at": now - timedelta(minutes=5),
-            },
-        )
-        has_threads_mock = create_autospec(
-            agent_tools_more.conv_db.user_has_threads_in_workspace,
-            spec_set=True,
-            return_value=False,
-        )
-        ws_threads_mock = create_autospec(
-            agent_tools_more.conv_db.get_workspace_threads,
-            spec_set=True,
-            return_value=([], 0),
-        )
-        if isinstance(list_outcome, Exception):
-            files_mock = create_autospec(
-                agent_tools_more.workspace_files_crud.list_workspace_files,
-                spec_set=True,
-                side_effect=list_outcome,
-            )
-        else:
-            files_mock = create_autospec(
-                agent_tools_more.workspace_files_crud.list_workspace_files,
-                spec_set=True,
-                return_value=list_outcome,
-            )
-        create_web_mock = create_autospec(
-            agent_tools_more.create_workspace_for_web, spec_set=True
-        )
-        monkeypatch.setattr(agent_tools_more.ws_db, "find_workspace_by_name_key", find_mock)
-        monkeypatch.setattr(agent_tools_more.ws_db, "get_workspace", get_ws_mock)
-        monkeypatch.setattr(
-            agent_tools_more.conv_db, "user_has_threads_in_workspace", has_threads_mock
-        )
-        monkeypatch.setattr(
-            agent_tools_more.conv_db, "get_workspace_threads", ws_threads_mock
-        )
-        monkeypatch.setattr(
-            agent_tools_more.workspace_files_crud, "list_workspace_files", files_mock
-        )
-        monkeypatch.setattr(agent_tools_more, "create_workspace_for_web", create_web_mock)
-
-        tokens = _bind_principal(user_id="ext-user-1", scopes=("workspace:write",))
-        try:
-            res = await mcp_env["server"].call_tool("create_workspace", {"name": "META"})
-        finally:
-            _unbind_principal(tokens)
-
-        assert res.is_error is True
-        body = _decode_result(res)
-        assert body["error"] == "conflict"
-        create_web_mock.assert_not_called()
+        assert body["dalton_url"] == f"https://dalton.example.com/chat?workspace={raced_ws_id}"
 
 
 # ---------------------------------------------------------------------------
@@ -1044,6 +824,94 @@ class TestWriteWorkspaceFile:
         assert body["error"] == "forbidden"
         crud_write.assert_not_called()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("resolved_abs", "expected_rel"),
+        [
+            ("/workspace/ws-owner/ leading.md", " leading.md"),
+            ("/workspace/ws-owner/notes/ leading.md", "notes/ leading.md"),
+            ("/workspace/ws-owner/ .agents/draft.md", " .agents/draft.md"),
+        ],
+    )
+    async def test_resolved_path_preserves_leading_spaces_without_stripping(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        resolved_abs: str,
+        expected_rel: str,
+    ) -> None:
+        ws_id = str(uuid4())
+        owner_id = "ext-user-1"
+        ws_row = {
+            "workspace_id": ws_id,
+            "user_id": owner_id,
+            "status": "running",
+            "dir_name": "ws-owner",
+            "computer_root_dir": "/workspace",
+        }
+        ws_guard = create_autospec(
+            agent_tools_more.require_workspace_access,
+            spec_set=True,
+            return_value=ws_row,
+        )
+        sandbox_double = create_autospec(PTCSandbox, instance=True, spec_set=True)
+        sandbox_double.validate_path.return_value = True
+
+        @contextlib.asynccontextmanager
+        async def _fake_acquire(workspace_id: str, user_id: str, cause: Any = "files"):
+            yield sandbox_double, ws_row
+
+        acquire_mock = create_autospec(
+            agent_tools_more.workspace_files_crud.acquire_sandbox_to_change,
+            spec_set=True,
+            side_effect=_fake_acquire,
+        )
+        contained_mock = create_autospec(
+            workspace_files_service.contained_sandbox_path,
+            spec_set=True,
+            return_value=resolved_abs,
+        )
+        crud_write = create_autospec(
+            agent_tools_more.workspace_files_crud.write_workspace_file,
+            spec_set=True,
+            return_value={
+                "workspace_id": ws_id,
+                "path": expected_rel,
+                "size": 5,
+            },
+        )
+        monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud,
+            "acquire_sandbox_to_change",
+            acquire_mock,
+        )
+        monkeypatch.setattr(
+            workspace_files_service, "contained_sandbox_path", contained_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud, "write_workspace_file", crud_write
+        )
+
+        tokens = _bind_principal(user_id=owner_id, scopes=("workspace:write",))
+        try:
+            res = await mcp_env["server"].call_tool(
+                "write_workspace_file",
+                {
+                    "workspace_id": ws_id,
+                    "path": "notes/link.md",
+                    "content": "hello",
+                },
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert res.is_error is False
+        body = _decode_result(res)
+        assert body["path"] == expected_rel
+        crud_write.assert_awaited_once()
+        assert crud_write.await_args.kwargs["path"] == expected_rel
+
 
 # ---------------------------------------------------------------------------
 # 4. run_company_model (isolation, UUID5 ChatRequest validation, idempotency)
@@ -1140,6 +1008,16 @@ class TestRunCompanyModel:
             spec_set=True,
             return_value=None,
         )
+        runs_by_id: dict[str, dict[str, Any]] = {}
+
+        async def _fake_get_run(rid: str) -> dict[str, Any] | None:
+            return runs_by_id.get(rid)
+
+        get_run_mock = create_autospec(
+            agent_tools_more.tl_db.get_run,
+            spec_set=True,
+            side_effect=_fake_get_run,
+        )
         grant_mock = create_autospec(
             agent_tools_more._db_get_grant,
             spec_set=True,
@@ -1166,6 +1044,11 @@ class TestRunCompanyModel:
                     "request_key": request_key,
                 }
             )
+            runs_by_id[run_id] = {
+                "conversation_thread_id": thread_id,
+                "conversation_response_id": run_id,
+                "user_id": user_id,
+            }
             return 202, {"thread_id": thread_id, "run_id": run_id}
 
         dispatch_mock = create_autospec(
@@ -1178,6 +1061,7 @@ class TestRunCompanyModel:
         monkeypatch.setattr(
             agent_tools_more.tl_db, "find_run_by_request_key", find_run_mock
         )
+        monkeypatch.setattr(agent_tools_more.tl_db, "get_run", get_run_mock)
         monkeypatch.setattr(agent_tools_more, "_db_get_grant", grant_mock)
         monkeypatch.setattr(agent_tools_more.conv_db, "create_thread", create_thread_mock)
         monkeypatch.setattr(
@@ -1326,7 +1210,14 @@ class TestRunCompanyModel:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "mutated_field",
-        ["workspace_id", "ticker", "mode", "thesis_notes"],
+        [
+            "workspace_id",
+            "ticker",
+            "mode",
+            "thesis_notes",
+            "thesis_notes_case",
+            "thesis_notes_whitespace",
+        ],
     )
     async def test_explicit_idempotency_key_rejects_mismatched_params_on_redis_and_db_hits(
         self,
@@ -1338,6 +1229,7 @@ class TestRunCompanyModel:
         ws_id_2 = str(uuid4())
         run_id = str(uuid4())
         created_threads: dict[str, dict[str, Any]] = {}
+        runs_by_id: dict[str, dict[str, Any]] = {}
 
         async def _fake_ws_access(
             workspace_id: str,
@@ -1363,6 +1255,15 @@ class TestRunCompanyModel:
             agent_tools_more.tl_db.find_run_by_request_key,
             spec_set=True,
             return_value=None,
+        )
+
+        async def _fake_get_run(rid: str) -> dict[str, Any] | None:
+            return runs_by_id.get(rid)
+
+        get_run_mock = create_autospec(
+            agent_tools_more.tl_db.get_run,
+            spec_set=True,
+            side_effect=_fake_get_run,
         )
         grant_mock = create_autospec(
             agent_tools_more._db_get_grant,
@@ -1399,6 +1300,11 @@ class TestRunCompanyModel:
             prompt: str,
             request_key: str,
         ) -> tuple[int, dict[str, Any]]:
+            runs_by_id[run_id] = {
+                "conversation_thread_id": thread_id,
+                "conversation_response_id": run_id,
+                "user_id": user_id,
+            }
             return 202, {"thread_id": thread_id, "run_id": run_id}
 
         dispatch_mock = create_autospec(
@@ -1411,6 +1317,7 @@ class TestRunCompanyModel:
         monkeypatch.setattr(
             agent_tools_more.tl_db, "find_run_by_request_key", find_run_mock
         )
+        monkeypatch.setattr(agent_tools_more.tl_db, "get_run", get_run_mock)
         monkeypatch.setattr(agent_tools_more, "_db_get_grant", grant_mock)
         monkeypatch.setattr(
             agent_tools_more.conv_db, "create_thread", create_thread_mock
@@ -1438,6 +1345,10 @@ class TestRunCompanyModel:
             mutated_args["mode"] = "audit"
         elif mutated_field == "thesis_notes":
             mutated_args["thesis_notes"] = "Different bear case assumptions"
+        elif mutated_field == "thesis_notes_case":
+            mutated_args["thesis_notes"] = "Blackwell Ramp thesis"
+        elif mutated_field == "thesis_notes_whitespace":
+            mutated_args["thesis_notes"] = "Blackwell  ramp\nthesis"
 
         tokens = _bind_principal(user_id="ext-user-1", scopes=("agent:run",))
         try:
@@ -1485,6 +1396,328 @@ class TestRunCompanyModel:
 
         assert create_thread_mock.await_count == 1
         assert dispatch_mock.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_concurrent_same_key_different_params_http200_adopted_run_conflicts_without_overwriting_redis(
+        self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws_id = str(uuid4())
+        run_id_a = str(uuid4())
+        idem_key = "concurrent-key-diff-params"
+        created_threads: dict[str, dict[str, Any]] = {}
+        runs_by_key: dict[str, dict[str, Any]] = {}
+        runs_by_id: dict[str, dict[str, Any]] = {}
+
+        ws_guard = create_autospec(
+            agent_tools_more.require_workspace_access,
+            spec_set=True,
+            return_value={
+                "workspace_id": ws_id,
+                "user_id": "ext-user-1",
+                "name": "WS",
+                "is_home": False,
+            },
+        )
+        grant_mock = create_autospec(
+            agent_tools_more._db_get_grant,
+            spec_set=True,
+            return_value={"client_name": "Remote Client"},
+        )
+
+        async def _fake_create_thread(**kwargs: Any) -> dict[str, Any]:
+            created_threads[kwargs["conversation_thread_id"]] = dict(
+                kwargs.get("metadata") or {}
+            )
+            return {"conversation_thread_id": kwargs["conversation_thread_id"]}
+
+        create_thread_mock = create_autospec(
+            agent_tools_more.conv_db.create_thread,
+            spec_set=True,
+            side_effect=_fake_create_thread,
+        )
+
+        async def _fake_get_thread_metadata(thread_id: str) -> dict[str, Any] | None:
+            return created_threads.get(thread_id)
+
+        get_meta_mock = create_autospec(
+            agent_tools_more.threads_read_db.get_thread_metadata,
+            spec_set=True,
+            side_effect=_fake_get_thread_metadata,
+        )
+        # Both concurrent callers miss Layer-2 pre-check before START commits.
+        find_run_mock = create_autospec(
+            agent_tools_more.tl_db.find_run_by_request_key,
+            spec_set=True,
+            return_value=None,
+        )
+
+        async def _fake_get_run(rid: str) -> dict[str, Any] | None:
+            return runs_by_id.get(rid)
+
+        get_run_mock = create_autospec(
+            agent_tools_more.tl_db.get_run,
+            spec_set=True,
+            side_effect=_fake_get_run,
+        )
+
+        # Simulate messaging.py:1507 — first dispatch commits run_id_a on thread_a;
+        # second concurrent dispatch hits DuplicateRequestError and returns HTTP 200
+        # with caller's newly created thread_b + adopted run_id_a.
+        async def _fake_dispatch(
+            *,
+            thread_id: str,
+            workspace_id: str,
+            user_id: str,
+            prompt: str,
+            request_key: str,
+        ) -> tuple[int, dict[str, Any]]:
+            existing = runs_by_key.get(request_key)
+            if existing is not None:
+                return 200, {
+                    "status": "dispatched",
+                    "thread_id": thread_id,
+                    "run_id": existing["conversation_response_id"],
+                    "workspace_id": workspace_id,
+                }
+            row = {
+                "conversation_thread_id": thread_id,
+                "conversation_response_id": run_id_a,
+                "user_id": user_id,
+                "request_key": request_key,
+            }
+            runs_by_key[request_key] = row
+            runs_by_id[run_id_a] = row
+            return 200, {
+                "status": "dispatched",
+                "thread_id": thread_id,
+                "run_id": run_id_a,
+                "workspace_id": workspace_id,
+            }
+
+        dispatch_mock = create_autospec(
+            agent_tools_more._dispatch_thread_message_asgi,
+            spec_set=True,
+            side_effect=_fake_dispatch,
+        )
+
+        monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(agent_tools_more, "_db_get_grant", grant_mock)
+        monkeypatch.setattr(
+            agent_tools_more.conv_db, "create_thread", create_thread_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.threads_read_db, "get_thread_metadata", get_meta_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.tl_db, "find_run_by_request_key", find_run_mock
+        )
+        monkeypatch.setattr(agent_tools_more.tl_db, "get_run", get_run_mock)
+        monkeypatch.setattr(
+            agent_tools_more, "_dispatch_thread_message_asgi", dispatch_mock
+        )
+
+        tokens = _bind_principal(user_id="ext-user-1", scopes=("agent:run",))
+        try:
+            # Request A commits first and populates Redis.
+            res_a = await mcp_env["server"].call_tool(
+                "run_company_model",
+                {
+                    "workspace_id": ws_id,
+                    "ticker": "NVDA",
+                    "mode": "update",
+                    "thesis_notes": "NVDA thesis",
+                    "idempotency_key": idem_key,
+                },
+            )
+            assert res_a.is_error is False
+            body_a = _decode_result(res_a)
+            rk = agent_tools_more.compute_request_key_uuid5(
+                user_id="ext-user-1",
+                tool_name="run_company_model",
+                idempotency_key=idem_key,
+                implicit_parts=(),
+            )
+            redis_key = f"dalton:mcp:idem:{rk}"
+            redis_before = mcp_env["redis"].store[redis_key]
+
+            # Simulate concurrent Request B that missed Redis lock wait ("unavailable")
+            # and reached dispatch with different params (ticker=AMD).
+            acquire_miss = create_autospec(
+                agent_tools_more._idem_acquire,
+                spec_set=True,
+                return_value=("unavailable", None, None),
+            )
+            monkeypatch.setattr(agent_tools_more, "_idem_acquire", acquire_miss)
+
+            res_b = await mcp_env["server"].call_tool(
+                "run_company_model",
+                {
+                    "workspace_id": ws_id,
+                    "ticker": "AMD",
+                    "mode": "update",
+                    "thesis_notes": "NVDA thesis",
+                    "idempotency_key": idem_key,
+                },
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert res_b.is_error is True
+        body_b = _decode_result(res_b)
+        assert body_b["error"] == "conflict"
+        assert body_b["retryable"] is False
+        # Request A's Redis entry must stay intact (never overwritten by Request B).
+        assert mcp_env["redis"].store[redis_key] == redis_before
+        stored_a = json.loads(mcp_env["redis"].store[redis_key])
+        assert stored_a["task_id"] == body_a["task_id"]
+        assert stored_a["ticker"] == "NVDA"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_same_key_same_params_http200_adopted_run_returns_original_thread(
+        self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws_id = str(uuid4())
+        run_id_a = str(uuid4())
+        idem_key = "concurrent-key-same-params"
+        created_threads: dict[str, dict[str, Any]] = {}
+        runs_by_key: dict[str, dict[str, Any]] = {}
+        runs_by_id: dict[str, dict[str, Any]] = {}
+
+        ws_guard = create_autospec(
+            agent_tools_more.require_workspace_access,
+            spec_set=True,
+            return_value={
+                "workspace_id": ws_id,
+                "user_id": "ext-user-1",
+                "name": "WS",
+                "is_home": False,
+            },
+        )
+        grant_mock = create_autospec(
+            agent_tools_more._db_get_grant,
+            spec_set=True,
+            return_value={"client_name": "Remote Client"},
+        )
+
+        async def _fake_create_thread(**kwargs: Any) -> dict[str, Any]:
+            created_threads[kwargs["conversation_thread_id"]] = dict(
+                kwargs.get("metadata") or {}
+            )
+            return {"conversation_thread_id": kwargs["conversation_thread_id"]}
+
+        create_thread_mock = create_autospec(
+            agent_tools_more.conv_db.create_thread,
+            spec_set=True,
+            side_effect=_fake_create_thread,
+        )
+
+        async def _fake_get_thread_metadata(thread_id: str) -> dict[str, Any] | None:
+            return created_threads.get(thread_id)
+
+        get_meta_mock = create_autospec(
+            agent_tools_more.threads_read_db.get_thread_metadata,
+            spec_set=True,
+            side_effect=_fake_get_thread_metadata,
+        )
+        find_run_mock = create_autospec(
+            agent_tools_more.tl_db.find_run_by_request_key,
+            spec_set=True,
+            return_value=None,
+        )
+
+        async def _fake_get_run(rid: str) -> dict[str, Any] | None:
+            return runs_by_id.get(rid)
+
+        get_run_mock = create_autospec(
+            agent_tools_more.tl_db.get_run,
+            spec_set=True,
+            side_effect=_fake_get_run,
+        )
+
+        async def _fake_dispatch(
+            *,
+            thread_id: str,
+            workspace_id: str,
+            user_id: str,
+            prompt: str,
+            request_key: str,
+        ) -> tuple[int, dict[str, Any]]:
+            existing = runs_by_key.get(request_key)
+            if existing is not None:
+                return 200, {
+                    "status": "dispatched",
+                    "thread_id": thread_id,
+                    "run_id": existing["conversation_response_id"],
+                    "workspace_id": workspace_id,
+                }
+            row = {
+                "conversation_thread_id": thread_id,
+                "conversation_response_id": run_id_a,
+                "user_id": user_id,
+                "request_key": request_key,
+            }
+            runs_by_key[request_key] = row
+            runs_by_id[run_id_a] = row
+            return 200, {
+                "status": "dispatched",
+                "thread_id": thread_id,
+                "run_id": run_id_a,
+                "workspace_id": workspace_id,
+            }
+
+        dispatch_mock = create_autospec(
+            agent_tools_more._dispatch_thread_message_asgi,
+            spec_set=True,
+            side_effect=_fake_dispatch,
+        )
+
+        monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(agent_tools_more, "_db_get_grant", grant_mock)
+        monkeypatch.setattr(
+            agent_tools_more.conv_db, "create_thread", create_thread_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.threads_read_db, "get_thread_metadata", get_meta_mock
+        )
+        monkeypatch.setattr(
+            agent_tools_more.tl_db, "find_run_by_request_key", find_run_mock
+        )
+        monkeypatch.setattr(agent_tools_more.tl_db, "get_run", get_run_mock)
+        monkeypatch.setattr(
+            agent_tools_more, "_dispatch_thread_message_asgi", dispatch_mock
+        )
+
+        same_args = {
+            "workspace_id": ws_id,
+            "ticker": "NVDA",
+            "mode": "update",
+            "thesis_notes": "NVDA thesis",
+            "idempotency_key": idem_key,
+        }
+
+        tokens = _bind_principal(user_id="ext-user-1", scopes=("agent:run",))
+        try:
+            res_a = await mcp_env["server"].call_tool("run_company_model", same_args)
+            assert res_a.is_error is False
+            body_a = _decode_result(res_a)
+
+            acquire_miss = create_autospec(
+                agent_tools_more._idem_acquire,
+                spec_set=True,
+                return_value=("unavailable", None, None),
+            )
+            monkeypatch.setattr(agent_tools_more, "_idem_acquire", acquire_miss)
+
+            res_b = await mcp_env["server"].call_tool("run_company_model", same_args)
+        finally:
+            _unbind_principal(tokens)
+
+        assert res_b.is_error is False
+        body_b = _decode_result(res_b)
+        assert body_b["deduplicated"] is True
+        assert body_b["task_id"] == body_a["task_id"]
+        assert body_b["run_id"] == run_id_a
+        assert body_b["dalton_url"] == f"https://dalton.example.com/chat/{body_a['task_id']}"
 
 
 # ---------------------------------------------------------------------------
