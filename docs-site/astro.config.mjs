@@ -40,6 +40,7 @@ const sidebar = [
       },
       { label: '第一次使用', slug: 'get-started/first-use' },
       { label: '界面导览', slug: 'get-started/interface-tour' },
+      { label: '用 ChatGPT、Claude 等 AI 客户端连接', slug: 'get-started/connect-ai-clients' },
       { label: '集成凭据配置', slug: 'get-started/admin-integrations' },
     ],
   },
@@ -66,6 +67,7 @@ const sidebar = [
           items: [
             { label: '监控面板', slug: 'everflow/monitors' },
             { label: '研究数据源', slug: 'everflow/research-data-sources' },
+            { label: 'MCP 数据源与配额', slug: 'everflow/mcp-data-access' },
             { label: '定时报告与投递', slug: 'everflow/scheduled-reports-and-delivery' },
             { label: '设置页逐组说明', slug: 'everflow/settings-guide' },
             { label: '隐私政策', slug: 'everflow/privacy' },
@@ -111,7 +113,7 @@ export default defineConfig({
     service: passthroughImageService(),
   },
   vite: {
-    plugins: [daltonDocsProfileVitePlugin({ isCore, brandName })],
+    plugins: [daltonDocsProfileVitePlugin({ isCore, brandName, siteOrigin })],
   },
   integrations: [
     starlight({
