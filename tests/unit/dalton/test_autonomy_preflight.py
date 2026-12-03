@@ -8173,3 +8173,172 @@ def test_cnhk_zero_page_local_deadline_is_resumable_not_source_error(monkeypatch
     assert out.get("pagination_complete") is False
     assert out.get("next_page") == 2
     assert not out.get("page_error")
+
+
+@pytest.mark.asyncio
+async def test_precheck_skip_dismisses_latest_undismissed_failed_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """预检跳过时，仅当最近一次非跳过失败超过 24 小时、早于本次运行 created_at、且本次为正常跳过时才清理。"""
+    from contextlib import asynccontextmanager
+    from src.dalton.autonomy import preflight as preflight_mod
+    from src.server.database import automation_executions as exec_db
+    from src.server.database import pool as pool_mod
+
+    auto_id = "11111111-1111-1111-1111-111111111111"
+    failed_exec_id = "22222222-2222-2222-2222-222222222222"
+    precheck_exec_id = "33333333-3333-3333-3333-333333333333"
+    now = datetime.now(timezone.utc)
+
+    state: dict[str, Any] = {"row": None, "sql": "", "params": None}
+
+    class _FakeCur:
+        async def __aenter__(self) -> "_FakeCur":
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            state["sql"] = sql
+            state["params"] = params
+
+        async def fetchone(self) -> Any:
+            return state["row"]
+
+    class _FakeConn:
+        def cursor(self, **_kwargs: Any) -> _FakeCur:
+            return _FakeCur()
+
+    @asynccontextmanager
+    async def _fake_conn():
+        yield _FakeConn()
+
+    monkeypatch.setattr(pool_mod, "get_db_connection", _fake_conn)
+    dismiss_mock = create_autospec(exec_db.dismiss_execution, return_value=True)
+    monkeypatch.setattr(exec_db, "dismiss_execution", dismiss_mock)
+
+    # 1. > 24h old failed run completed before current precheck created_at -> dismissed
+    state["row"] = {
+        "automation_execution_id": failed_exec_id,
+        "status": "failed",
+        "dismissed_at": None,
+        "completed_at": now - timedelta(hours=25),
+        "current_created_at": now,
+    }
+    assert (
+        await preflight_mod.dismiss_stale_failed_execution(
+            auto_id, excluding_execution_id=precheck_exec_id
+        )
+        is True
+    )
+    dismiss_mock.assert_awaited_once_with(failed_exec_id, automation_id=auto_id)
+    assert "skip_reason NOT IN ('thread_busy', 'interrupted', 'precheck')" in state["sql"]
+    assert "l.completed_at < cur.created_at" in state["sql"]
+    assert "INTERVAL '24 hours'" in state["sql"]
+
+    # 2. Failed within 24 hours -> NOT dismissed
+    dismiss_mock.reset_mock()
+    state["row"] = {
+        "automation_execution_id": failed_exec_id,
+        "status": "failed",
+        "dismissed_at": None,
+        "completed_at": now - timedelta(hours=23),
+        "current_created_at": now,
+    }
+    assert (
+        await preflight_mod.dismiss_stale_failed_execution(
+            auto_id, excluding_execution_id=precheck_exec_id
+        )
+        is False
+    )
+    dismiss_mock.assert_not_awaited()
+
+    # 3. Failed run completed AFTER current precheck created_at -> NOT dismissed
+    state["row"] = {
+        "automation_execution_id": failed_exec_id,
+        "status": "failed",
+        "dismissed_at": None,
+        "completed_at": now - timedelta(hours=25),
+        "current_created_at": now - timedelta(hours=26),
+    }
+    assert (
+        await preflight_mod.dismiss_stale_failed_execution(
+            auto_id, excluding_execution_id=precheck_exec_id
+        )
+        is False
+    )
+    dismiss_mock.assert_not_awaited()
+
+    # 4. Already dismissed -> no-op
+    state["row"] = {
+        "automation_execution_id": failed_exec_id,
+        "status": "failed",
+        "dismissed_at": now - timedelta(hours=1),
+        "completed_at": now - timedelta(hours=25),
+        "current_created_at": now,
+    }
+    assert (
+        await preflight_mod.dismiss_stale_failed_execution(
+            auto_id, excluding_execution_id=precheck_exec_id
+        )
+        is False
+    )
+    dismiss_mock.assert_not_awaited()
+
+    # 5. Latest non-skip run succeeded -> no-op
+    state["row"] = {
+        "automation_execution_id": failed_exec_id,
+        "status": "completed",
+        "dismissed_at": None,
+        "completed_at": now - timedelta(hours=25),
+        "current_created_at": now,
+    }
+    assert (
+        await preflight_mod.dismiss_stale_failed_execution(
+            auto_id, excluding_execution_id=precheck_exec_id
+        )
+        is False
+    )
+    dismiss_mock.assert_not_awaited()
+
+    # 6. Normal vs abnormal precheck skip reason allowlist
+    for ok_reason in (
+        "no_new_signals",
+        "triage_skip",
+        "already_claimed_by_concurrent_run",
+        "await_conclude",
+        "体检完成：可用 8/8（不可用 0）",
+    ):
+        assert preflight_mod.is_normal_precheck_skip(
+            preflight_mod.PreflightResult(
+                should_wake=False, decision="skip", reason=ok_reason, signals=[]
+            )
+        ) is True
+
+    for blocked_reason in (
+        "budget_exhausted",
+        "budget_exhausted ($0.00 remaining)",
+        "preflight_error",
+        "preflight_timeout",
+        "sources_degraded",
+        "claim_failed",
+        "missing_user_id",
+        "workspace_access_denied",
+        "体检失败：RuntimeError: boom",
+    ):
+        assert preflight_mod.is_normal_precheck_skip(
+            preflight_mod.PreflightResult(
+                should_wake=False, decision="skip", reason=blocked_reason, signals=[]
+            )
+        ) is False
+
+    assert preflight_mod.is_normal_precheck_skip(
+        preflight_mod.PreflightResult(
+            should_wake=False,
+            decision="skip",
+            reason="no_new_signals",
+            signals=[],
+            degraded_sources=["sec"],
+        )
+    ) is False

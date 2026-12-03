@@ -41,8 +41,8 @@ const h = vi.hoisted(() => ({
     default_model: 'deepseek-flash',
     background_model: 'deepseek-flash',
     fallback_models: [] as string[],
-    dalton_audit_model: 'gemini-4-argon-medium-oauth',
-    dalton_language_model: 'gemini-4-argon-medium-oauth',
+    dalton_audit_model: 'gemini-4-neon-medium-oauth',
+    dalton_language_model: 'gemini-4-neon-medium-oauth',
     dalton_audit_fallback_models: ['gpt-6.1-sol-oauth', 'claude-opus-5-5-oauth'],
     dalton_audit_timeout_s: 300,
   } as Record<string, unknown>,
@@ -263,8 +263,8 @@ beforeEach(() => {
     default_model: 'deepseek-flash',
     background_model: 'deepseek-flash',
     fallback_models: [],
-    dalton_audit_model: 'gemini-4-argon-medium-oauth',
-    dalton_language_model: 'gemini-4-argon-medium-oauth',
+    dalton_audit_model: 'gemini-4-neon-medium-oauth',
+    dalton_language_model: 'gemini-4-neon-medium-oauth',
     dalton_audit_fallback_models: ['gpt-6.1-sol-oauth', 'claude-opus-5-5-oauth'],
     dalton_audit_timeout_s: 300,
   };
@@ -360,8 +360,8 @@ describe('Settings: Auto defaults', () => {
         default_model: 'deepseek-flash',
         background_model: 'deepseek-flash',
         fallback_models: [],
-        dalton_audit_model: 'gemini-4-argon-medium-oauth',
-        dalton_language_model: 'gemini-4-argon-medium-oauth',
+        dalton_audit_model: 'gemini-4-neon-medium-oauth',
+        dalton_language_model: 'gemini-4-neon-medium-oauth',
         dalton_audit_fallback_models: ['gpt-6.1-sol-oauth', 'claude-opus-5-5-oauth'],
         dalton_audit_timeout_s: 300,
       };
@@ -405,7 +405,7 @@ describe('Settings: Dalton routing controls', () => {
     expect(timeoutInput.placeholder).toContain('300');
 
     const auditSelect = screen.getByRole('combobox', { name: 'Figure audit model' }) as HTMLSelectElement;
-    expect(auditSelect.options[0].textContent).toContain('gemini-4-argon-medium-oauth');
+    expect(auditSelect.options[0].textContent).toContain('gemini-4-neon-medium-oauth');
     expect(
       screen.getByText(/gpt-6\.1-sol-oauth, claude-opus-5-5-oauth/),
     ).toBeInTheDocument();
@@ -478,7 +478,7 @@ describe('Settings: Dalton routing controls', () => {
 
     const langSelect = (await screen.findByRole('combobox', { name: 'Language review model' })) as HTMLSelectElement;
     // The empty option carries the effective system default (audit fallback).
-    expect(langSelect.options[0].textContent).toContain('gemini-4-argon-medium-oauth');
+    expect(langSelect.options[0].textContent).toContain('gemini-4-neon-medium-oauth');
 
     fireEvent.change(langSelect, { target: { value: 'gpt-sol' } });
     expect(h.mutate).toHaveBeenLastCalledWith({

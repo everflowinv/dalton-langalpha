@@ -244,7 +244,7 @@ class TestAntigravityMultimodal:
             ToolMessage(content=blocks, tool_call_id="call_pdf", name="Read"),
         ]
 
-        client = ChatAntigravity(model="gemini-4-argon-medium", api_key="fake")
+        client = ChatAntigravity(model="gemini-4-neon-medium", api_key="fake")
         payload = client._build_payload(messages)
         tool_turn = payload["request"]["contents"][2]
 
@@ -357,7 +357,7 @@ class TestAntigravityCrossFamilySignatures:
         }
 
         # Now switch the thread to Antigravity Gemini and replay history.
-        gemini_client = ChatAntigravity(model="gemini-4-argon-high", api_key="fake")
+        gemini_client = ChatAntigravity(model="gemini-4-neon-high", api_key="fake")
         payload = gemini_client._build_payload(
             [
                 HumanMessage(content="inspect files"),
@@ -385,7 +385,7 @@ class TestAntigravityCrossFamilySignatures:
             },
             response_metadata={"model_version": "claude-sonnet-5-5-high"},
         )
-        gemini_client = ChatAntigravity(model="gemini-4-argon-medium", api_key="fake")
+        gemini_client = ChatAntigravity(model="gemini-4-neon-medium", api_key="fake")
         payload = gemini_client._build_payload(
             [
                 HumanMessage(content="go"),
@@ -408,7 +408,7 @@ class TestAntigravityCrossFamilySignatures:
                 _THOUGHT_SIGNATURES_KEY: ["gemini-sig-text", "gemini-sig-call"],
                 _CALL_SIGNATURES_KEY: {"call_g1": "gemini-sig-call"},
             },
-            response_metadata={"model_version": "gemini-4-argon-high"},
+            response_metadata={"model_version": "gemini-4-neon-high"},
         )
         claude_client = ChatAntigravity(model="claude-sonnet-5-5-medium", api_key="fake")
         payload = claude_client._build_payload(
@@ -485,7 +485,7 @@ class TestAntigravityCrossFamilySignatures:
         ]
 
         # Gemini target: preserve call IDs, drop unknown signatures, use existing stand-in path.
-        gemini_client = ChatAntigravity(model="gemini-4-argon-high", api_key="fake")
+        gemini_client = ChatAntigravity(model="gemini-4-neon-high", api_key="fake")
         gemini_payload = gemini_client._build_payload(history)
         gemini_parts = gemini_payload["request"]["contents"][1]["parts"]
         assert len(gemini_parts) == 2
@@ -512,7 +512,7 @@ class TestAntigravityCrossFamilySignatures:
             },
             response_metadata={
                 "model_version": "opaque-release-202611",
-                "catalog_model": "gemini-4-argon-high-oauth",
+                "catalog_model": "gemini-4-neon-high-oauth",
             },
         )
         assert _signature_source_family(legacy_gemini_msg) == "gemini"
@@ -555,7 +555,7 @@ class TestAntigravityCrossFamilySignatures:
 class TestAntigravitySecretRedaction:
     def test_api_key_excluded_from_repr_model_dump_and_langchain_dumpd(self) -> None:
         secret = "ya29.a0HF2_SUPER_SECRET_OAUTH_TOKEN_987654321"
-        client = ChatAntigravity(model="gemini-4-argon-medium", api_key=secret)
+        client = ChatAntigravity(model="gemini-4-neon-medium", api_key=secret)
         bound = client.bind_tools([_DUMMY_READ_TOOL])
 
         for inst in (client, bound):
@@ -571,12 +571,12 @@ class TestAntigravitySecretRedaction:
             assert inst.lc_secrets.get("api_key") == "ANTIGRAVITY_API_KEY"
             assert inst._request_headers()["Authorization"] == f"Bearer {secret}"
 
-        secret_str_client = ChatAntigravity(model="gemini-4-argon-medium", api_key=SecretStr(secret))
+        secret_str_client = ChatAntigravity(model="gemini-4-neon-medium", api_key=SecretStr(secret))
         assert secret_str_client._request_headers()["Authorization"] == f"Bearer {secret}"
         assert secret not in repr(secret_str_client)
         assert secret not in json.dumps(dumpd(secret_str_client))
 
-        empty_client = ChatAntigravity(model="gemini-4-argon-medium", api_key=None)
+        empty_client = ChatAntigravity(model="gemini-4-neon-medium", api_key=None)
         assert empty_client._request_headers()["Authorization"] == "Bearer "
 
     def test_probe_format_safe_error_strips_headers_and_tokens(self) -> None:
@@ -679,7 +679,7 @@ class TestRefusalNoticeAndScope:
         handler = create_autospec(
             _handler_sig,
             side_effect=[
-                _resp(_msg_with_reason("finish_reason", finish_reason, model="gemini-4-argon-medium"))
+                _resp(_msg_with_reason("finish_reason", finish_reason, model="gemini-4-neon-medium"))
             ]
             * 2,
         )
@@ -783,12 +783,12 @@ class TestRefusalNoticeAndScope:
         _patch_config(monkeypatch, _config(platform="feishu", user_id="u-1", thread_id="t-no-switch"))
 
         primary_client = _fake_model("claude-opus-5-5-medium", "claude-opus-5-5-medium-oauth")
-        fallback_client = _fake_model("gemini-4-argon-medium", "gemini-4-argon-medium-oauth")
+        fallback_client = _fake_model("gemini-4-neon-medium", "gemini-4-neon-medium-oauth")
 
         resilience = ModelResilienceMiddleware(
             primary_name="claude-opus-5-5-medium-oauth",
             primary_client=primary_client,
-            fallbacks=[("gemini-4-argon-medium-oauth", fallback_client)],
+            fallbacks=[("gemini-4-neon-medium-oauth", fallback_client)],
             user_id="u-1",
         )
         retry_mw = EmptyToolCallRetryMiddleware(max_retries=2)
@@ -870,7 +870,7 @@ class TestProbeScriptAssets:
     ) -> None:
         # Ensure we exercise the real subscription_route signature (requires keyword-only custom_entry).
         mc = LLMFactory.get_model_config()
-        assert mc.get_model_config("gemini-4-argon-medium-oauth") is not None
+        assert mc.get_model_config("gemini-4-neon-medium-oauth") is not None
 
         # Non-antigravity OAuth model (Claude direct OAuth) must be rejected before any DB/network call.
         get_tokens_mock = create_autospec(oauth_tokens_db.get_oauth_tokens)
@@ -882,7 +882,7 @@ class TestProbeScriptAssets:
         # Valid Antigravity OAuth model resolves read-only via get_oauth_tokens + create_llm.
         from src.llms import llm as llm_mod
 
-        fake_client = _fake_model("gemini-4-argon-medium", "gemini-4-argon-medium-oauth")
+        fake_client = _fake_model("gemini-4-neon-medium", "gemini-4-neon-medium-oauth")
         get_tokens_mock.return_value = {
             "access_token": "tok-readonly-never-logged",
             "refresh_token": "ref-unused",
@@ -891,11 +891,11 @@ class TestProbeScriptAssets:
         create_llm_mock = create_autospec(llm_mod.create_llm, return_value=fake_client)
         monkeypatch.setattr(llm_mod, "create_llm", create_llm_mock)
 
-        client = await _build_readonly_client("gemini-4-argon-medium-oauth", "u-1")
+        client = await _build_readonly_client("gemini-4-neon-medium-oauth", "u-1")
         assert client is fake_client
         get_tokens_mock.assert_awaited_once_with("u-1", "antigravity-oauth")
         create_llm_mock.assert_called_once_with(
-            "gemini-4-argon-medium-oauth", api_key="tok-readonly-never-logged"
+            "gemini-4-neon-medium-oauth", api_key="tok-readonly-never-logged"
         )
         # Help text must not point operators at direct Claude OAuth.
         assert "claude-sonnet-5-5-medium-oauth" in (probe_mod.__doc__ or "")

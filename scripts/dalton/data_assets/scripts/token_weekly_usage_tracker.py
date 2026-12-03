@@ -222,18 +222,27 @@ def _series_report_display_name(entry: dict[str, Any]) -> str:
     return str(entry.get("qualified_display_name") or entry.get("display_name") or prefix)
 
 
+def _load_retired_antigravity_usage_series() -> list[dict[str, Any]]:
+    """Load read-only retired Antigravity series entries for historical usage classification."""
+    mod = usage_sources.load_antigravity_series_module()
+    if mod is not None and hasattr(mod, "retired_antigravity_usage_series"):
+        return [item for item in mod.retired_antigravity_usage_series() if isinstance(item, dict)]
+    return []
+
+
 def build_series_index(series_list: list[dict[str, Any]] | None) -> dict[str, Any]:
-    """Build lookup maps for Antigravity series grouping."""
+    """Build lookup maps for Antigravity series grouping (active + retired usage-only series)."""
     by_series_id: dict[str, dict[str, Any]] = {}
     by_variant_model: dict[str, tuple[dict[str, Any], str]] = {}
     by_prefix: dict[str, dict[str, Any]] = {}
-    for raw in series_list or []:
-        if not isinstance(raw, dict):
-            continue
+
+    def _index_entry(raw: dict[str, Any], *, allow_overwrite: bool) -> None:
         series_id = str(raw.get("series_id") or "").strip()
         series_prefix = str(raw.get("series_prefix") or "").strip()
         if not series_id or not series_prefix:
-            continue
+            return
+        if not allow_overwrite and (series_id in by_series_id or series_prefix in by_prefix):
+            return
         info = {
             "series_id": series_id,
             "series_prefix": series_prefix,
@@ -247,7 +256,14 @@ def build_series_index(series_list: list[dict[str, Any]] | None) -> dict[str, An
         for effort, variant_key in info["variants"].items():
             if isinstance(variant_key, str) and variant_key.strip():
                 eff_str = str(effort) if str(effort) in REASONING_LEVELS else UNKNOWN_EFFORT_BUCKET
-                by_variant_model[variant_key.strip()] = (info, eff_str)
+                if allow_overwrite or variant_key.strip() not in by_variant_model:
+                    by_variant_model[variant_key.strip()] = (info, eff_str)
+
+    for raw in series_list or []:
+        if isinstance(raw, dict):
+            _index_entry(raw, allow_overwrite=True)
+    for retired in _load_retired_antigravity_usage_series():
+        _index_entry(retired, allow_overwrite=False)
     return {
         "by_series_id": by_series_id,
         "by_variant_model": by_variant_model,

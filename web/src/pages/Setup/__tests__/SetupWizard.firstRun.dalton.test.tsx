@@ -1232,8 +1232,8 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
     expect(
       Loaded.connectedModel(
         'antigravity-oauth',
-        { 'antigravity-oauth': { models: ['gemini-4-argon-high-oauth', 'gemini-4-neon-high-oauth'] } },
-        { 'gemini-4-argon-high-oauth': { provider: 'antigravity-oauth', intelligence: 5, speed: 5 } },
+        { 'antigravity-oauth': { models: ['claude-sonnet-5-5-high-oauth', 'gemini-4-neon-high-oauth'] } },
+        { 'claude-sonnet-5-5-high-oauth': { provider: 'antigravity-oauth', intelligence: 5, speed: 5 } },
         null,
         [],
         (p) => p,
@@ -1387,9 +1387,9 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
       model_preference: {
         preferred_model: 'gemini-4-neon-high-oauth',
         preferred_background_model: 'gemini-4-hydrogen-low-oauth',
-        fetch_model: 'gemini-4-argon-high-oauth',
+        fetch_model: 'claude-sonnet-5-5-high-oauth',
         compaction_model: 'gemini-4-hydrogen-low-oauth',
-        fallback_models: ['gemini-4-argon-high-oauth'],
+        fallback_models: ['claude-sonnet-5-5-high-oauth'],
       },
     };
 

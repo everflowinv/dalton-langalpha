@@ -780,7 +780,7 @@ async def test_g32_reviewer_falls_back_to_next_cross_family_candidate(
     candidates = [
         "gpt-6.1-sol-oauth",
         "claude-sonnet-5-5-oauth",
-        "gemini-4-argon-high-oauth",
+        "gemini-4-neon-high-oauth",
         "grok-4.7",
     ]
     called_models: list[str] = []
@@ -844,9 +844,9 @@ async def test_g32_reviewer_falls_back_to_next_cross_family_candidate(
         candidates=candidates,
     )
     assert res.status == "done"
-    assert res.model == "gemini-4-argon-high-oauth"
+    assert res.model == "gemini-4-neon-high-oauth"
     assert res.family == "google-gemini"
-    assert called_models == ["gpt-6.1-sol-oauth", "gemini-4-argon-high-oauth"]
+    assert called_models == ["gpt-6.1-sol-oauth", "gemini-4-neon-high-oauth"]
 
     # When all cross-family candidates fail -> returns unavailable
     called_models.clear()
@@ -3678,7 +3678,7 @@ async def test_audit_config_fingerprint_follows_the_users_resolved_settings(
     raw yaml: changing a user's audit model must invalidate the cache."""
     from src.dalton.publish import audit as audit_mod
 
-    models = {"model": "gemini-4-argon-medium-oauth"}
+    models = {"model": "gemini-4-neon-medium-oauth"}
 
     async def _model(user_id: str | None = None) -> str:
         return models["model"]
@@ -3705,7 +3705,7 @@ async def test_audit_config_fingerprint_follows_the_users_resolved_settings(
     models["model"] = "claude-opus-5-5-oauth"
     second = await audit_mod.resolve_audit_config_fingerprint("u1")
 
-    assert first[0] == "gemini-4-argon-medium-oauth"
+    assert first[0] == "gemini-4-neon-medium-oauth"
     assert second[0] == "claude-opus-5-5-oauth"
     assert first[3] != second[3]
 

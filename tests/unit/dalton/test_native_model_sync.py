@@ -236,7 +236,7 @@ async def test_native_model_fetch_antigravity_dict_response():
                     # Wire shape: dict keyed by full id; internal entries carry
                     # no displayName and come back flagged internal (they still
                     # count for deprecation matching, never as additions).
-                    "gemini-4-argon-high": {
+                    "gemini-4-neon-high": {
                         "displayName": "Gemini 4 Argon (high)",
                         "maxTokens": 1048576,
                         "maxOutputTokens": 65536,
@@ -253,12 +253,12 @@ async def test_native_model_fetch_antigravity_dict_response():
 
     by_id = {m.id: m for m in models}
     assert set(by_id) == {
-        "gemini-4-argon-high",
+        "gemini-4-neon-high",
         "claude-opus-5-5-low",
         "tab_completion",
         "chat_router-tiered",
     }
-    gemini = by_id["gemini-4-argon-high"]
+    gemini = by_id["gemini-4-neon-high"]
     assert gemini.display_name == "Gemini 4 Argon (high)"
     assert gemini.context_window == 1048576
     assert gemini.max_output == 65536
@@ -293,7 +293,7 @@ def test_native_catalog_diff_internal_entry_prevents_deprecation():
         status="ok",
         models=[
             UpstreamModel(id="gemini-2.5-flash", internal=True),
-            UpstreamModel(id="gemini-4-argon-high", display_name="Gemini 4 Argon (high)"),
+            UpstreamModel(id="gemini-4-neon-high", display_name="Gemini 4 Argon (high)"),
         ],
     )
 
@@ -302,7 +302,7 @@ def test_native_catalog_diff_internal_entry_prevents_deprecation():
     deprecated_keys = {d["key"] for d in diff["deprecated"]}
     assert deprecated_keys == {"gemini-old-9-oauth"}
     added_keys = {a["suggested_key"] for a in diff["added"]}
-    assert added_keys == {"gemini-4-argon-high-oauth"}
+    assert added_keys == {"gemini-4-neon-high-oauth"}
     assert diff["unchanged"] == 1
 
 
@@ -341,15 +341,15 @@ def test_native_catalog_key_rules_and_exact_match():
     assert suggest_native_model_key("claude-oauth", "claude-bravo-6-0") == "claude-bravo-6-0-oauth"
     assert suggest_native_model_key("xai-oauth", "grok-4.9") == "grok-4.9-oauth"
     # Full ids match exactly; no effort-suffix stripping.
-    assert nc._entry_matches_upstream({"model_id": "gemini-4-argon-low"}, "gemini-4-argon") is False
-    assert nc._entry_matches_upstream({"model_id": "gemini-4-argon-low"}, "gemini-4-argon-low") is True
+    assert nc._entry_matches_upstream({"model_id": "gemini-4-neon-low"}, "gemini-4-neon") is False
+    assert nc._entry_matches_upstream({"model_id": "gemini-4-neon-low"}, "gemini-4-neon-low") is True
 
 
 def test_native_catalog_diff_added_deprecated_unchanged_and_hidden():
     llm_config = {
         "claude-opus-5-5-oauth": {"model_id": "claude-opus-5-5", "provider": "claude-oauth"},
         "claude-old-4-0-oauth": {"model_id": "claude-old-4-0", "provider": "claude-oauth"},
-        "gemini-4-argon-low-oauth": {"model_id": "gemini-4-argon-low", "provider": "antigravity-oauth"},
+        "gemini-4-neon-low-oauth": {"model_id": "gemini-4-neon-low", "provider": "antigravity-oauth"},
         "grok-4.7": {"model_id": "grok-4.7", "provider": "xai"},
     }
     listings = {
@@ -367,7 +367,7 @@ def test_native_catalog_diff_added_deprecated_unchanged_and_hidden():
             provider="antigravity-oauth",
             display_name="Google Antigravity",
             status="ok",
-            models=[UpstreamModel(id="gemini-4-argon-low")],
+            models=[UpstreamModel(id="gemini-4-neon-low")],
         ),
     }
 
@@ -1224,7 +1224,7 @@ def test_reference_source_agent_config_llm_keys_traversed_generically(monkeypatc
             return_value={
                 "llm": {
                     "name": "claude-opus-5-5-oauth",
-                    "background": "gemini-4-argon-low-oauth",
+                    "background": "gemini-4-neon-low-oauth",
                     # A key LLMConfig has no field for; it still names a model.
                     "assist": "gpt-6.1-sol-oauth",
                     "audit": "",
@@ -1242,7 +1242,7 @@ def test_reference_source_agent_config_llm_keys_traversed_generically(monkeypatc
     refs = mr.agent_config_refs()
 
     assert "agent_config.llm.name" in refs["claude-opus-5-5-oauth"]
-    assert "agent_config.llm.background" in refs["gemini-4-argon-low-oauth"]
+    assert "agent_config.llm.background" in refs["gemini-4-neon-low-oauth"]
     assert "agent_config.llm.assist" in refs["gpt-6.1-sol-oauth"]
     # Blank values name nothing; list items each count under the list's key.
     assert "audit" not in str(refs)
@@ -1545,7 +1545,7 @@ def test_walk_settings_recurses_into_containers():
         }
         panels: list[_Panel]
         # Not a str or str-list, so nothing collects under its own label …
-        mixed_model: list[dict[str, Any]] = [{"deep_model": "gemini-4-argon-low-oauth"}]
+        mixed_model: list[dict[str, Any]] = [{"deep_model": "gemini-4-neon-low-oauth"}]
         ignored: int = 5
 
     class _Root(BaseModel):
@@ -1560,7 +1560,7 @@ def test_walk_settings_recurses_into_containers():
     assert "section.extra.audit_fallback_models" in refs["grok-4.3-oauth"]
     assert "section.panels.panel_model" in refs["claude-opus-5-5-oauth"]
     # … but the recursion still reaches inside it and collects there.
-    assert refs["gemini-4-argon-low-oauth"] == ["section.mixed_model.deep_model"]
+    assert refs["gemini-4-neon-low-oauth"] == ["section.mixed_model.deep_model"]
     assert all("ignored" not in label for labels in refs.values() for label in labels)
 
 
@@ -2237,8 +2237,8 @@ async def test_native_catalog_collect_maps_xai_name_and_levels(monkeypatch):
 
 def test_native_catalog_diff_flags_duplicate_display_names():
     llm_config = {
-        "gemini-4-argon-low-oauth": {
-            "model_id": "gemini-4-argon-low",
+        "gemini-4-neon-low-oauth": {
+            "model_id": "gemini-4-neon-low",
             "provider": "antigravity-oauth",
             "display_name": "Gemini 4 Argion Low",
         },
@@ -2248,7 +2248,7 @@ def test_native_catalog_diff_flags_duplicate_display_names():
         display_name="Google Antigravity",
         status="ok",
         models=[
-            UpstreamModel(id="gemini-4-argon-low"),
+            UpstreamModel(id="gemini-4-neon-low"),
             # Two new ids sharing one display name (old upstream aliases)…
             UpstreamModel(id="gemini-2.5-flash", display_name="Gemini 3.5 Flash Lite"),
             UpstreamModel(id="gemini-2.5-flash-lite", display_name="Gemini 3.5 Flash Lite"),
@@ -2594,7 +2594,7 @@ async def test_user_preference_refs_include_dalton_role_models(monkeypatch):
             {
                 "user_id": "u1",
                 "model_preference": {
-                    "dalton_audit_model": "gemini-4-argon-medium-oauth",
+                    "dalton_audit_model": "gemini-4-neon-medium-oauth",
                     "dalton_reviewer_models": ["grok-4.7-oauth"],
                 },
                 "other_preference": {},
@@ -2606,7 +2606,7 @@ async def test_user_preference_refs_include_dalton_role_models(monkeypatch):
 
     refs = await osync.find_user_referenced_models()
 
-    assert "user:u1:dalton_audit_model" in refs["gemini-4-argon-medium-oauth"]
+    assert "user:u1:dalton_audit_model" in refs["gemini-4-neon-medium-oauth"]
     assert "user:u1:dalton_reviewer_models" in refs["grok-4.7-oauth"]
 
 

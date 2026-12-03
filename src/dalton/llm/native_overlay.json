@@ -1,87 +1,6 @@
 {
   "schema": "dalton-native-overlay/1",
   "models": {
-    "gemini-4-argon-low-oauth": {
-      "prompt_guidance": "lean",
-      "model_id": "gemini-4-argon-low",
-      "provider": "antigravity-oauth",
-      "visible": true,
-      "speed": 3,
-      "intelligence": 5,
-      "context": 1048576,
-      "compaction_profile": "expansive",
-      "input_modalities": [
-        "text",
-        "image",
-        "pdf",
-        "video"
-      ],
-      "parameters": {
-        "include_thoughts": true,
-        "max_output_tokens": 65536
-      },
-      "reasoning": {
-        "efforts": [
-          "low"
-        ],
-        "default": "low",
-        "write": "parameters.thinking_level"
-      }
-    },
-    "gemini-4-argon-medium-oauth": {
-      "prompt_guidance": "lean",
-      "model_id": "gemini-4-argon-medium",
-      "provider": "antigravity-oauth",
-      "visible": true,
-      "speed": 3,
-      "intelligence": 5,
-      "context": 1048576,
-      "compaction_profile": "expansive",
-      "input_modalities": [
-        "text",
-        "image",
-        "pdf",
-        "video"
-      ],
-      "parameters": {
-        "include_thoughts": true,
-        "max_output_tokens": 65536
-      },
-      "reasoning": {
-        "efforts": [
-          "medium"
-        ],
-        "default": "medium",
-        "write": "parameters.thinking_level"
-      }
-    },
-    "gemini-4-argon-high-oauth": {
-      "prompt_guidance": "lean",
-      "model_id": "gemini-4-argon-high",
-      "provider": "antigravity-oauth",
-      "visible": true,
-      "speed": 2,
-      "intelligence": 5,
-      "context": 1048576,
-      "compaction_profile": "expansive",
-      "input_modalities": [
-        "text",
-        "image",
-        "pdf",
-        "video"
-      ],
-      "parameters": {
-        "include_thoughts": true,
-        "max_output_tokens": 65536
-      },
-      "reasoning": {
-        "efforts": [
-          "high"
-        ],
-        "default": "high",
-        "write": "parameters.thinking_level"
-      }
-    },
     "gemini-4-carbon-low-oauth": {
       "prompt_guidance": "lean",
       "model_id": "gemini-4-carbon-low",
@@ -528,28 +447,6 @@
           "high"
         ],
         "default": "high",
-        "write": "parameters.thinking_level"
-      }
-    },
-    "gpt-oss-120b-medium-oauth": {
-      "model_id": "gpt-oss-120b-medium",
-      "provider": "antigravity-oauth",
-      "visible": true,
-      "speed": 4,
-      "intelligence": 3,
-      "context": 131072,
-      "input_modalities": [
-        "text"
-      ],
-      "parameters": {
-        "include_thoughts": true,
-        "max_output_tokens": 32768
-      },
-      "reasoning": {
-        "efforts": [
-          "medium"
-        ],
-        "default": "medium",
         "write": "parameters.thinking_level"
       }
     },
@@ -1176,24 +1073,6 @@
     }
   },
   "dalton_meta": {
-    "gemini-4-argon-low-oauth": {
-      "family": "google-gemini",
-      "billing": "subscription",
-      "notional_ref": "gemini-4-argon",
-      "tool_calling": true
-    },
-    "gemini-4-argon-medium-oauth": {
-      "family": "google-gemini",
-      "billing": "subscription",
-      "notional_ref": "gemini-4-argon",
-      "tool_calling": true
-    },
-    "gemini-4-argon-high-oauth": {
-      "family": "google-gemini",
-      "billing": "subscription",
-      "notional_ref": "gemini-4-argon",
-      "tool_calling": true
-    },
     "gemini-4-carbon-low-oauth": {
       "family": "google-gemini",
       "billing": "subscription",
@@ -1351,12 +1230,6 @@
       "family": "anthropic-claude",
       "billing": "subscription",
       "notional_ref": "claude-sonnet-5-5",
-      "tool_calling": true
-    },
-    "gpt-oss-120b-medium-oauth": {
-      "family": "openai-gpt",
-      "billing": "subscription",
-      "notional_ref": "gpt-oss-120b-groq",
       "tool_calling": true
     },
     "muse-wonder-full-1.0-oauth": {

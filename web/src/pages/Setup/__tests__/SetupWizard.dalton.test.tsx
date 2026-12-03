@@ -160,7 +160,7 @@ vi.mock('@/hooks/useAllModels', () => ({
           'antigravity-oauth': {
             display_name: 'Antigravity',
             models: [
-              'gemini-4-argon-high-oauth',
+              'claude-sonnet-5-5-high-oauth',
               'gemini-4-carbon-medium-oauth',
               'gemini-4-neon-high-oauth',
               'gemini-4-hydrogen-low-oauth',
@@ -185,7 +185,7 @@ vi.mock('@/hooks/useAllModels', () => ({
           'antigravity-oauth': {
             display_name: 'Antigravity',
             models: [
-              'gemini-4-argon-high-oauth',
+              'claude-sonnet-5-5-high-oauth',
               'gemini-4-carbon-medium-oauth',
               'gemini-4-neon-high-oauth',
               'gemini-4-hydrogen-low-oauth',
@@ -209,7 +209,7 @@ vi.mock('@/hooks/useAllModels', () => ({
       'gemini-4-carbon-medium-oauth': { provider: 'antigravity-oauth', intelligence: 5, speed: 3 },
       'gemini-4-hydrogen-low-oauth': { provider: 'antigravity-oauth', intelligence: 4, speed: 5 },
       'gemini-4-hydrogen-high-oauth': { provider: 'antigravity-oauth', intelligence: 4, speed: 5 },
-      'gemini-4-argon-high-oauth': { provider: 'antigravity-oauth', intelligence: 5, speed: 2 },
+      'claude-sonnet-5-5-high-oauth': { provider: 'antigravity-oauth', intelligence: 5, speed: 2 },
       'claude-opus-5-5-oauth': { display_name: 'Claude Opus 5.5', provider: 'claude-oauth', intelligence: 5, speed: 3 },
       'claude-opus-5-5-medium-oauth': { provider: 'antigravity-oauth', intelligence: 5, speed: 3 },
       'gpt-6.2-astra-oauth': { display_name: 'GPT-6.2 Astra', provider: 'codex-oauth', intelligence: 5, speed: 3 },
@@ -255,15 +255,15 @@ vi.mock('@/hooks/useAllModels', () => ({
         },
       },
       {
-        series_id: 'antigravity-oauth:gemini-4-argon',
-        series_prefix: 'gemini-4-argon',
-        display_name: 'Gemini 4 Argon',
-        qualified_display_name: 'Gemini 4 Argon (Antigravity)',
+        series_id: 'antigravity-oauth:claude-sonnet-5-5',
+        series_prefix: 'claude-sonnet-5-5',
+        display_name: 'Claude Sonnet 5.5',
+        qualified_display_name: 'Claude Sonnet 5.5 (Antigravity)',
         provider: 'antigravity-oauth',
         default_effort: 'high',
-        default_model: 'gemini-4-argon-high-oauth',
+        default_model: 'claude-sonnet-5-5-high-oauth',
         efforts: ['high'],
-        variants: { high: 'gemini-4-argon-high-oauth' },
+        variants: { high: 'claude-sonnet-5-5-high-oauth' },
       },
       {
         series_id: 'antigravity-oauth:claude-opus-5-5',
@@ -290,7 +290,7 @@ vi.mock('@/hooks/useAllModels', () => ({
         'gemini-4-carbon-medium-oauth': 'subscription:antigravity-oauth',
         'gemini-4-hydrogen-low-oauth': 'subscription:antigravity-oauth',
         'gemini-4-hydrogen-high-oauth': 'subscription:antigravity-oauth',
-        'gemini-4-argon-high-oauth': 'subscription:antigravity-oauth',
+        'claude-sonnet-5-5-high-oauth': 'subscription:antigravity-oauth',
         'claude-opus-5-5-oauth': 'subscription:claude-oauth',
         'claude-opus-5-5-medium-oauth': 'subscription:antigravity-oauth',
         'gpt-6.2-astra-oauth': 'subscription:codex-oauth',
@@ -578,7 +578,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
       offered: {
         'antigravity-oauth': {
           models: [
-            'gemini-4-argon-high-oauth',
+            'claude-sonnet-5-5-high-oauth',
             'gemini-4-carbon-medium-oauth',
             'gemini-4-neon-high-oauth',
             'gemini-4-hydrogen-low-oauth',
@@ -754,9 +754,9 @@ describe('Dalton SetupWizard external & internal member flows', () => {
       model_preference: {
         preferred_model: 'gemini-4-neon-high-oauth',
         preferred_background_model: 'gemini-4-hydrogen-low-oauth',
-        fetch_model: 'gemini-4-argon-high-oauth',
+        fetch_model: 'claude-sonnet-5-5-high-oauth',
         compaction_model: 'gemini-4-hydrogen-low-oauth',
-        fallback_models: ['gemini-4-argon-high-oauth', 'gemini-4-hydrogen-low-oauth'],
+        fallback_models: ['claude-sonnet-5-5-high-oauth', 'gemini-4-hydrogen-low-oauth'],
       },
     };
     renderWithQuery(<DefaultsStep />);
@@ -777,7 +777,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
     await user.click(screen.getByRole('button', { name: 'Advanced' }));
     const fetchSelect = screen.getByLabelText('Web fetch model') as HTMLSelectElement;
     const compactionSelect = screen.getByLabelText('Compaction model') as HTMLSelectElement;
-    expect(fetchSelect.value).toBe('gemini-4-argon-high-oauth');
+    expect(fetchSelect.value).toBe('claude-sonnet-5-5-high-oauth');
     expect(compactionSelect.value).toBe('gemini-4-hydrogen-low-oauth');
     const fetchGroupOptions = [...fetchSelect.querySelectorAll('optgroup option')].map(
       (o) => (o as HTMLOptionElement).value,
@@ -802,7 +802,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
           preferred_background_model: 'gemini-4-hydrogen-low-oauth',
           fetch_model: 'gpt-6.2-sol-oauth',
           fallback_models: [
-            'gemini-4-argon-high-oauth',
+            'claude-sonnet-5-5-high-oauth',
             'gemini-4-hydrogen-low-oauth',
             'gpt-6.2-astra-oauth',
           ],
@@ -821,7 +821,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
           preferred_background_model: 'gemini-4-hydrogen-low-oauth',
           fetch_model: null,
           fallback_models: [
-            'gemini-4-argon-high-oauth',
+            'claude-sonnet-5-5-high-oauth',
             'gemini-4-hydrogen-low-oauth',
             'gpt-6.2-astra-oauth',
           ],

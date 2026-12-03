@@ -112,7 +112,7 @@ mandate:
 publish:
   reviewer_models:
     - "gpt-6.2-sol-oauth"
-    - "gemini-4-argon-high-oauth"
+    - "gemini-4-neon-high-oauth"
     - "grok-4.7-oauth"
     - "claude-opus-5-5-oauth"
   # Number audit (check_draft / publish). User decision 2026-11-21: neon-medium
@@ -161,7 +161,7 @@ conversations:
 internal_llm:
   allowed_models:
     - "gemini-4-hydrogen-high-oauth"
-    - "gemini-4-argon-medium-oauth"
+    - "gemini-4-neon-medium-oauth"
     - "gpt-6.2-sol-oauth"
 
 channels:

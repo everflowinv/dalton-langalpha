@@ -76,6 +76,9 @@ async def _run_handed_off_execution(
         return_value=True,
     )
     settle_fn = create_autospec(executor_mod.settle, return_value=True)
+    dismiss_stale_mock = create_autospec(
+        dalton_preflight.dismiss_stale_failed_execution, return_value=True
+    )
     target_automation = automation or _dalton_automation()
     get_auto_mock = create_autospec(auto_db.get_automation, return_value=target_automation)
     route_mock = create_autospec(
@@ -110,6 +113,11 @@ async def _run_handed_off_execution(
 
     with ExitStack() as stack:
         stack.enter_context(patch.object(dalton_preflight, "decide", decide_mock))
+        stack.enter_context(
+            patch.object(
+                dalton_preflight, "dismiss_stale_failed_execution", dismiss_stale_mock
+            )
+        )
         stack.enter_context(patch.object(watch_db, "get_preflight_wake_context", get_ctx_mock))
         stack.enter_context(patch.object(exec_db, "begin_execution_if_not_deleted", begin_mock))
         stack.enter_context(patch.object(exec_db, "transition_execution", transition_mock))
@@ -130,6 +138,7 @@ async def _run_handed_off_execution(
 
     return SimpleNamespace(
         decide=decide_mock,
+        dismiss_stale=dismiss_stale_mock,
         get_ctx=get_ctx_mock,
         captured_firings=captured_firings,
         run_turn=run_turn_mock,
@@ -236,6 +245,9 @@ async def test_wait_for_thread_handoff_then_resume_skips_turn_when_no_new_signal
     earlier_mock = create_autospec(exec_db.has_earlier_waiting_execution, return_value=False)
     hand_off_mock = create_autospec(executor_mod.hand_off, return_value=None)
     settle_fn = create_autospec(executor_mod.settle, return_value=True)
+    dismiss_stale_mock = create_autospec(
+        dalton_preflight.dismiss_stale_failed_execution, return_value=True
+    )
     turn_place_mock = create_autospec(
         executor_mod._turn_place,
         return_value=SimpleNamespace(
@@ -252,6 +264,11 @@ async def test_wait_for_thread_handoff_then_resume_skips_turn_when_no_new_signal
 
     with ExitStack() as stack:
         stack.enter_context(patch.object(dalton_preflight, "decide", decide_mock))
+        stack.enter_context(
+            patch.object(
+                dalton_preflight, "dismiss_stale_failed_execution", dismiss_stale_mock
+            )
+        )
         stack.enter_context(patch.object(watch_db, "get_preflight_wake_context", get_ctx_mock))
         stack.enter_context(patch.object(exec_db, "begin_execution_if_not_deleted", begin_mock))
         stack.enter_context(patch.object(exec_db, "transition_execution", transition_mock))
@@ -293,6 +310,10 @@ async def test_wait_for_thread_handoff_then_resume_skips_turn_when_no_new_signal
         workspace_id="ws-nvda-1",
         skip_reason="precheck",
         excerpt="no_new_signals",
+    )
+    dismiss_stale_mock.assert_awaited_once_with(
+        str(pinned_auto["automation_id"]),
+        excluding_execution_id=_EXEC_ID,
     )
 
 
@@ -394,4 +415,40 @@ async def test_get_preflight_wake_context_reads_latest_wake_row_or_none(
     fake_cur.fetchone.return_value = None
     assert await watch_db.get_preflight_wake_context(_EXEC_ID) is None
     assert await watch_db.get_preflight_wake_context("not-a-uuid") is None
+
+
+@pytest.mark.asyncio
+async def test_budget_exhausted_precheck_skip_does_not_dismiss_stale_failure() -> None:
+    """budget_exhausted / preflight_error 等异常预检跳过不清理旧失败；no_new_signals 正常跳过会清理。"""
+    for abnormal_reason in ("budget_exhausted", "preflight_error"):
+        res = await _run_handed_off_execution(
+            None,
+            handed_thread=None,
+            decide_return=dalton_preflight.PreflightResult(
+                should_wake=False,
+                decision="skip",
+                reason=abnormal_reason,
+                signals=[],
+            ),
+        )
+        res.settle.assert_awaited_once()
+        assert res.settle.await_args.args[2] == Outcome.PRECHECK_SKIPPED
+        res.dismiss_stale.assert_not_awaited()
+
+    res_ok = await _run_handed_off_execution(
+        None,
+        handed_thread=None,
+        decide_return=dalton_preflight.PreflightResult(
+            should_wake=False,
+            decision="skip",
+            reason="no_new_signals",
+            signals=[],
+        ),
+    )
+    res_ok.settle.assert_awaited_once()
+    assert res_ok.settle.await_args.args[2] == Outcome.PRECHECK_SKIPPED
+    res_ok.dismiss_stale.assert_awaited_once_with(
+        "auto-dalton-1",
+        excluding_execution_id=_EXEC_ID,
+    )
 

@@ -37,8 +37,9 @@ HARDCODED_LITERAL_ALLOWLIST: dict[tuple[str, str], str] = {
     ("llm/antigravity_series.py", "-oauth"): "Catalog key suffix stripped before parsing the effort",
     ("llm/antigravity_series.py", "gemini-4-neon"): "User-confirmed series default effort table (single config point)",
     ("llm/antigravity_series.py", "gemini-4-hydrogen"): "User-confirmed series default effort table (single config point)",
-    ("llm/antigravity_series.py", "gemini-4-argon"): "User-confirmed series default effort table (single config point)",
     ("llm/antigravity_series.py", "gemini-4-carbon"): "User-confirmed series default effort table (single config point)",
+    ("llm/antigravity_series.py", "gemini-4-argon"): "Retired Antigravity series prefix retained solely for historical usage aggregation",
+    ("llm/antigravity_series.py", "gpt-oss-120b"): "Retired Antigravity series prefix retained solely for historical usage aggregation",
     ("llm/antigravity_series.py", "gemini-"): "Google vendor prefix for Antigravity vendor-level quota cooldown pooling",
     ("llm/antigravity_series.py", "claude-"): "Anthropic vendor prefix for Antigravity vendor-level quota cooldown pooling",
     ("llm/antigravity_series.py", "gpt-"): "OpenAI vendor prefix for Antigravity vendor-level quota cooldown pooling",
@@ -187,7 +188,6 @@ HARDCODED_LITERAL_ALLOWLIST: dict[tuple[str, str], str] = {
     # Fallback nominal rate table in budget/service.py when models.json price card is unavailable
     ("llm/notional_pricing.py", "claude-opus-5-5-high-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
     ("llm/notional_pricing.py", "claude-opus-5-5-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
-    ("llm/notional_pricing.py", "gemini-4-argon-high-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
     ("llm/notional_pricing.py", "gemini-4-neon-low-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
     ("llm/notional_pricing.py", "gemini-4-neon-medium-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
     ("llm/notional_pricing.py", "gemini-4-neon-high-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
@@ -197,7 +197,7 @@ HARDCODED_LITERAL_ALLOWLIST: dict[tuple[str, str], str] = {
     ("llm/notional_pricing.py", "gpt-6.2-astra-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
     ("llm/notional_pricing.py", "gpt-6.2-sol-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
     # Default model field on ChatAntigravity LangChain wrapper
-    ("llm/providers/antigravity/client.py", "gemini-4-argon-medium"): "Default model attribute on ChatAntigravity LangChain wrapper",
+    ("llm/providers/antigravity/client.py", "gemini-4-neon-medium"): "Default model attribute on ChatAntigravity LangChain wrapper",
 }
 
 
@@ -258,7 +258,7 @@ def test_settings_defaults_empty_when_dalton_yaml_missing_and_single_assist_sour
     assert len(real_settings.publish.reviewer_models) >= 1
     assert real_settings.internal_llm.allowed_models == [
         "gemini-4-hydrogen-high-oauth",
-        "gemini-4-argon-medium-oauth",
+        "gemini-4-neon-medium-oauth",
         "gpt-6.2-sol-oauth",
     ]
     assert not hasattr(real_settings.publish, "extract_model")
