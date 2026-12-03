@@ -1,6 +1,6 @@
 {
   "title": "监控面板",
-  "subtitle": "将工作区网页或数据任务看板发布给团队成员浏览",
+  "subtitle": "将工作区网页或数据设置为常驻任务看板",
   "emptyTitle": "暂无可见的监控面板",
   "emptyDesc": "在工作区文件预览中点击发布，即可将页面挂到监控面板栏目。",
   "loadFailed": "加载监控面板失败",
@@ -96,5 +96,6 @@
     "unavailable": "数据暂不可用",
     "dataAsOfPrefix": "数据时间：",
     "requestFailed": "请求失败"
-  }
+  },
+  "refresh": "刷新"
 }

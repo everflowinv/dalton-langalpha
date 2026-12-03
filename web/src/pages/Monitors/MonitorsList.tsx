@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, ExternalLink, FileText, Link2Off, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { toast } from '@/components/ui/use-toast';
 import { ListEmpty, ListError, ListSkeleton, MetaText, SectionHeader, TagBadge } from '@/components/mcp/McpPrimitives';
 import { useAuth } from '@/contexts/AuthContext';
@@ -22,6 +23,7 @@ import {
   type MonitorSummary,
   type SharedDocumentSummary,
 } from './api';
+import '../Automations/Automations.css';
 
 export function MonitorsList(): React.ReactElement {
   const { t } = useTranslation();
@@ -181,30 +183,38 @@ export function MonitorsList(): React.ReactElement {
   };
 
   return (
-    <div className="monitors-page">
-      <div className="monitors-scroll">
-        <div className="monitors-container">
-          <div className="monitors-header">
-            <div className="min-w-0">
-              <h1 className="title-font text-lg font-semibold" style={{ color: 'var(--color-text-primary)' }}>
+    <div className="monitors-page automations-page">
+      <div className="chrome-drag-strip" aria-hidden="true" />
+      <div className="automations-frame">
+        <header className="automations-header" style={{ flexWrap: 'nowrap' }}>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-3">
+              <SidebarReveal />
+              <h1 className="title-font automations-title">
                 {t('monitors:title')}
               </h1>
-              <p className="mt-1 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                {t('monitors:subtitle')}
-              </p>
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="tap-target h-8 gap-1.5 text-xs shrink-0"
-              onClick={handleRefresh}
-              disabled={refreshing}
-            >
-              <RefreshCw className={`h-3.5 w-3.5${refreshing ? ' animate-spin' : ''}`} />
-              {t('common.retry', { defaultValue: 'Refresh' })}
-            </Button>
+            <p className="automations-tagline">
+              {t('monitors:subtitle')}
+            </p>
           </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="tap-target h-8 gap-1.5 text-xs shrink-0"
+            onClick={handleRefresh}
+            disabled={refreshing}
+          >
+            <RefreshCw className={`h-3.5 w-3.5${refreshing ? ' animate-spin' : ''}`} />
+            {t('monitors:refresh')}
+          </Button>
+        </header>
+      </div>
+
+      <div className="automations-body">
+        <div className="automations-scroll">
+          <div className="automations-frame flex flex-col gap-7">
 
           {isLoading || capsLoading ? (
             <ListSkeleton rows={4} />
@@ -331,6 +341,7 @@ export function MonitorsList(): React.ReactElement {
               )}
             </section>
           )}
+          </div>
         </div>
       </div>
 

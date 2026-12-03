@@ -2,7 +2,10 @@ import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
-import { Pin, Pencil, Copy, FolderOutput, Trash2 } from 'lucide-react';
+// DALTON-HOOK(workspace-share-entry): Share2 icon, capabilities, and caller identity for workspace sharing menu entry
+import { Pin, Pencil, Copy, FolderOutput, Share2, Trash2 } from 'lucide-react';
+import { useCapabilities } from '@/hooks/useCapabilities';
+import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
 import { ContextMenuItem, ContextMenuSeparator } from '@/components/ui/context-menu';
 import { toast } from '@/components/ui/use-toast';
@@ -27,6 +30,10 @@ import { WorkspaceMoveOutcomes } from './WorkspaceMoveOutcomes';
 // Lazy: the sidebar mounts these actions on every page, and the dialog brings
 // framer, which stays off the first load.
 const MoveWorkspaceDialog = lazyWithMotion(() => import('./MoveWorkspaceDialog'));
+// DALTON-HOOK(workspace-share-entry): lazy-load WorkspaceSharingModal (pulls ModalShell/framer) off first load
+const LazyWorkspaceSharingModal = lazyWithMotion(() =>
+  import('./dalton/WorkspaceSharingModal').then((m) => ({ default: m.WorkspaceSharingModal })),
+);
 
 /** Minimal workspace shape the menu + actions need — both the gallery's richer
  *  record and the nav tree's loose entry satisfy it. */
@@ -57,6 +64,8 @@ interface WorkspaceMenuItemsProps<W extends MenuWorkspace> {
   onDuplicate: (workspace: W) => void;
   /** Absent where moving isn't offered; shown only when there is somewhere to move to. */
   onMove?: (workspace: W) => void;
+  /** DALTON-HOOK(workspace-share-entry): open workspace sharing settings modal when sharing capabilities apply. */
+  onShare?: (workspace: W) => void;
   onDelete: (workspace: W) => void;
 }
 
@@ -73,6 +82,7 @@ export function WorkspaceMenuItems<W extends MenuWorkspace>({
   onRename,
   onDuplicate,
   onMove,
+  onShare,
   onDelete,
 }: WorkspaceMenuItemsProps<W>) {
   const { t } = useTranslation();
@@ -86,6 +96,14 @@ export function WorkspaceMenuItems<W extends MenuWorkspace>({
     !workspace.is_home
     && !!workspace.computer_id
     && liveComputers(computerData?.computers).filter(takesWorkspaces).length >= 2;
+  // DALTON-HOOK(workspace-share-entry): gate sharing entry on colleague_sharing or internal conversation_archive (matching WorkspaceSharingModal)
+  const { hasCapability } = useCapabilities();
+  const identity = useCallerIdentity();
+  const canShareWorkspace =
+    !!onShare
+    && !workspace.is_home
+    && (hasCapability('colleague_sharing')
+      || (hasCapability('conversation_archive') && identity.isInternal));
   const { Item, Separator } = MENU_PARTS[menu];
 
   return (
@@ -114,6 +132,13 @@ export function WorkspaceMenuItems<W extends MenuWorkspace>({
           {t('workspace.move.menu', 'Move to computer…')}
         </Item>
       )}
+      {/* DALTON-HOOK(workspace-share-entry): workspace sharing settings item in sidebar options & context menus */}
+      {canShareWorkspace && onShare && (
+        <Item data-testid="workspace-menu-sharing" onSelect={() => onShare(workspace)}>
+          <Share2 className="h-4 w-4" />
+          {t('dalton.sharing.menuItem')}
+        </Item>
+      )}
       <Separator />
       <Item variant="destructive" onSelect={() => onDelete(workspace)}>
         <Trash2 className="h-4 w-4" />
@@ -138,6 +163,8 @@ function ownMachineFolder(
 export interface WorkspaceActions {
   openDuplicate: (workspace: MenuWorkspace) => void;
   openMove: (workspace: MenuWorkspace) => void;
+  // DALTON-HOOK(workspace-share-entry): open WorkspaceSharingModal for a workspace row
+  openShare?: (workspace: MenuWorkspace) => void;
   openDelete: (workspace: MenuWorkspace) => void;
   /** Render once at the host's root — the confirm/config dialogs. */
   dialogs: React.ReactNode;
@@ -169,6 +196,8 @@ export function useWorkspaceActions({
   const [duplicateTarget, setDuplicateTarget] = useState<MenuWorkspace | null>(null);
   const [duplicateBusy, setDuplicateBusy] = useState(false);
   const [moveTarget, setMoveTarget] = useState<MenuWorkspace | null>(null);
+  // DALTON-HOOK(workspace-share-entry): target workspace for WorkspaceSharingModal opened from sidebar menu
+  const [shareTarget, setShareTarget] = useState<MenuWorkspace | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<MenuWorkspace | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -251,6 +280,18 @@ export function useWorkspaceActions({
       <MountOnceOpen open={!!moveTarget}>
         <MoveWorkspaceDialog target={moveTarget} onClose={() => setMoveTarget(null)} />
       </MountOnceOpen>
+      {/* DALTON-HOOK(workspace-share-entry): workspace sharing settings modal opened from sidebar menu */}
+      <MountOnceOpen open={!!shareTarget}>
+        {shareTarget && (
+          <LazyWorkspaceSharingModal
+            workspaceId={shareTarget.workspace_id}
+            open={!!shareTarget}
+            onOpenChange={(next) => {
+              if (!next) setShareTarget(null);
+            }}
+          />
+        )}
+      </MountOnceOpen>
       {/* Every host carries it, so an ending is told wherever the user is;
           each one is handed out once however many are mounted. */}
       <WorkspaceMoveOutcomes />
@@ -275,6 +316,8 @@ export function useWorkspaceActions({
   const actions = useMemo<Omit<WorkspaceActions, 'dialogs'>>(() => ({
     openDuplicate: setDuplicateTarget,
     openMove: setMoveTarget,
+    // DALTON-HOOK(workspace-share-entry)
+    openShare: setShareTarget,
     openDelete: (ws) => { setDeleteTarget(ws); setDeleteError(null); setDeleteFiles(false); },
   }), []);
 

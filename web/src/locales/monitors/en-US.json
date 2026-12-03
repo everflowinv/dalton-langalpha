@@ -1,6 +1,6 @@
 {
   "title": "Monitors",
-  "subtitle": "Published workspace pages and scheduled dashboards for the team",
+  "subtitle": "Pin workspace pages or data as always-on dashboards",
   "emptyTitle": "No monitors yet",
   "emptyDesc": "Publish an HTML page or folder from a workspace file preview to pin it here.",
   "loadFailed": "Failed to load monitors",
@@ -96,5 +96,6 @@
     "unavailable": "Data unavailable",
     "dataAsOfPrefix": "Data as of: ",
     "requestFailed": "Request failed"
-  }
+  },
+  "refresh": "Refresh"
 }

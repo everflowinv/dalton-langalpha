@@ -4453,6 +4453,7 @@
     },
     "sharing": {
       "title": "Sharing Settings",
+      "menuItem": "Workspace sharing",
       "cosLabel": "Others' Chief of Staff",
       "webLabel": "Others' Web UI",
       "levelRw": "Read & Write",

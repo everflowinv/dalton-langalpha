@@ -141,6 +141,30 @@ async function replaySharedPage(
       return msg.role === 'assistant' && settledAt !== undefined ? { ...msg, completedAt: settledAt } : msg;
     });
   };
+  // DALTON-HOOK(share-redaction): materialize a hidden-opener report-back turn if assistant frames arrive without a preceding user_message
+  const ensureAssistantTurn = (pairIndex: number, timestamp?: unknown) => {
+    if (!assistantMessagesByPair.has(pairIndex) || !pairStateByPair.has(pairIndex)) {
+      handleHistoryUserMessage({
+        event: {
+          event: 'user_message',
+          turn_index: pairIndex,
+          query_type: 'system',
+          content: '',
+          ...(typeof timestamp === 'string' || typeof timestamp === 'number' ? { timestamp } : {}),
+          metadata: {},
+        },
+        pairIndex,
+        assistantMessagesByPair,
+        pairStateByPair,
+        refs: sharedRefs,
+        setMessages: setPageMessages,
+      });
+    }
+    return {
+      assistantMessageId: assistantMessagesByPair.get(pairIndex),
+      pairState: pairStateByPair.get(pairIndex),
+    };
+  };
 
   await replaySharedThread(token, (event: SSEEvent) => {
     if (opts.signal?.aborted) return;
@@ -200,8 +224,8 @@ async function replaySharedPage(
 
     if (eventType === 'message_chunk' && hasRole && event.role === 'assistant' && hasPairIndex) {
       const pairIndex = event.turn_index as number;
-      const currentAssistantMessageId = assistantMessagesByPair.get(pairIndex);
-      const pairState = pairStateByPair.get(pairIndex);
+      // DALTON-HOOK(share-redaction): ensure report-back turns render even without a preceding user_message
+      const { assistantMessageId: currentAssistantMessageId, pairState } = ensureAssistantTurn(pairIndex, event.timestamp);
       if (!currentAssistantMessageId || !pairState) return;
 
       if (contentType === 'reasoning_signal') {
@@ -277,8 +301,8 @@ async function replaySharedPage(
     // DALTON-HOOK(shared-widgets): replay inline html_widget artifacts (including redacted placeholders)
     if (eventType === 'artifact' && event.artifact_type === 'html_widget' && hasPairIndex) {
       const pairIndex = event.turn_index as number;
-      const currentAssistantMessageId = assistantMessagesByPair.get(pairIndex);
-      const pairState = pairStateByPair.get(pairIndex);
+      // DALTON-HOOK(share-redaction): ensure report-back turn widgets render even without a preceding user_message
+      const { assistantMessageId: currentAssistantMessageId, pairState } = ensureAssistantTurn(pairIndex, event.timestamp);
       if (!currentAssistantMessageId || !pairState) return;
       handleHistoryHtmlWidget({
         assistantMessageId: currentAssistantMessageId,

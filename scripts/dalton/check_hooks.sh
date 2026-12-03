@@ -673,6 +673,9 @@ ALLOWED_HOOKS=(
   # useCapabilities.ts, /oauth/mcp/consent route in App.tsx, and grant management
   # card in IntegrationsPanel.tsx.
   "mcp-gateway"
+  # Lane 192: move workspace sharing entry out of ChatView top bar into the
+  # sidebar workspace options menu while keeping ThreadGallery unchanged.
+  "workspace-share-entry"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

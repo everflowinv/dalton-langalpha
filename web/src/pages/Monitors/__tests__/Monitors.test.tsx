@@ -4,6 +4,8 @@ import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Route, Routes, useLocation } from 'react-router';
 import { renderWithProviders } from '@/test/utils';
+import monitorsEn from '@/locales/monitors/en-US.json';
+import monitorsZh from '@/locales/monitors/zh-CN.json';
 import type { MonitorDetail, MonitorSummary } from '../api';
 
 const bridgeCallbacks = vi.hoisted(() => ({
@@ -257,6 +259,31 @@ describe('Monitors page (Checklist 8)', () => {
     const portfolioSection = screen.getByRole('region', { name: /Portfolio/i });
     expect(within(portfolioSection).getByText('Portfolio Beta Monitor')).toBeInTheDocument();
     expect(within(portfolioSection).queryByText(/Data as of:/i)).not.toBeInTheDocument();
+  });
+
+  it('aligns list header layout and typography with Automations and uses updated subtitles', async () => {
+    mockListMonitors.mockResolvedValue([]);
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/monitors" element={<Monitors />} />
+      </Routes>,
+      { route: '/monitors' },
+    );
+
+    const heading = await screen.findByRole('heading', { level: 1, name: 'Monitors' });
+    expect(heading).toHaveClass('title-font', 'automations-title');
+
+    const subtitle = screen.getByText('Pin workspace pages or data as always-on dashboards');
+    expect(subtitle).toHaveClass('automations-tagline');
+
+    const header = heading.closest('header');
+    expect(header).toHaveClass('automations-header');
+    expect(header?.parentElement).toHaveClass('automations-frame');
+    expect(within(header!).getByRole('button', { name: /Retry|Refresh/i })).toBeInTheDocument();
+
+    expect(monitorsEn.subtitle).toBe('Pin workspace pages or data as always-on dashboards');
+    expect(monitorsZh.subtitle).toBe('将工作区网页或数据设置为常驻任务看板');
   });
 
   it('viewer copies fixed permalink without grant, uses opaque sandbox, and navigates on bridge message', async () => {

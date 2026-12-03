@@ -3973,3 +3973,303 @@ def test_r5_historical_url_decoded_grant_path_and_userinfo_only_redaction(
     assert "s3cr3tpass" not in out
     assert "bob" not in out
     assert "https://bucket.s3.us-east-1.amazonaws.com/blobs/u1/doc.pdf?<redacted>" in out
+
+
+@pytest.mark.asyncio
+async def test_public_replay_no_files_emits_redacted_user_message_for_report_back_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /api/v1/public/shared/{token}/replay (allow_files=False) emits redacted user_message for system report-back turns."""
+    from src.server.services.history.replay.lines import line_of
+
+    tid = str(uuid.uuid4())
+    share_token = "tok-pub-report-back"
+    thread = {
+        "conversation_thread_id": tid,
+        "workspace_id": str(uuid.uuid4()),
+        "user_id": "u1",
+        "owner_id": "u1",
+        "title": "消费专题",
+        "share_token": share_token,
+        "is_shared": True,
+        "share_permissions": {"allow_files": False, "allow_download": False},
+        "created_at": datetime.now(timezone.utc),
+        "updated_at": datetime.now(timezone.utc),
+    }
+
+    monkeypatch.setattr(
+        public_app,
+        "get_shared_thread",
+        create_autospec(public_app.get_shared_thread, return_value=thread),
+    )
+    monkeypatch.setattr(
+        share_redaction,
+        "resolve_effective_share_permissions",
+        create_autospec(
+            share_redaction.resolve_effective_share_permissions,
+            return_value=share_redaction.EffectiveSharePermissions(
+                allow_files=False, allow_download=False
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        share_redaction,
+        "read_strict_public_replay_page",
+        create_autospec(
+            share_redaction.read_strict_public_replay_page,
+            return_value=(
+                ReplayPage(
+                    lines=[
+                        line_of({"event": "user_message", "data": {"turn_index": 0, "content": "整理专题报告"}}),
+                        line_of(
+                            {
+                                "event": "message_chunk",
+                                "data": {
+                                    "turn_index": 0,
+                                    "agent": "main",
+                                    "role": "assistant",
+                                    "content_type": "text",
+                                    "phase": "final_answer",
+                                    "content": "已启动后台调研。",
+                                },
+                            }
+                        ),
+                        line_of(
+                            {
+                                "event": "user_message",
+                                "data": {
+                                    "turn_index": 40,
+                                    "query_type": "system",
+                                    "content": "<system>Subagent task-SECRET_RB_40 in ws-SECRET_WS_40 finished.</system>",
+                                    "timestamp": "2026-12-03T02:00:00Z",
+                                    "run_id": "run-SECRET_40",
+                                    "report_run_id": "rb-SECRET_40",
+                                    "metadata": {
+                                        "msg_type": "ptc",
+                                        "workspace_id": "ws-SECRET_WS_40",
+                                        "report_source": {
+                                            "kind": "task",
+                                            "task_id": "task-SECRET_RB_40",
+                                            "display_id": "Task-40",
+                                            "description": "SECRET_SUBAGENT_BRIEF_40",
+                                            "failed": False,
+                                        },
+                                    },
+                                },
+                            }
+                        ),
+                        line_of(
+                            {
+                                "event": "message_chunk",
+                                "data": {
+                                    "turn_index": 40,
+                                    "agent": "main",
+                                    "role": "assistant",
+                                    "content_type": "text",
+                                    "phase": "final_answer",
+                                    "content": "第二版定稿结论：详见 [消费专题定稿](reports/final_v2.md)。",
+                                },
+                            }
+                        ),
+                    ],
+                    first_turn_index=0,
+                    has_more=False,
+                ),
+                "slices",
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        public_app,
+        "get_replay_thread_data",
+        create_autospec(
+            public_app.get_replay_thread_data,
+            return_value=SimpleNamespace(
+                thread_id=tid,
+                queries=[
+                    {"turn_index": 0, "type": "initial", "content": "整理专题报告", "metadata": {}},
+                    {"turn_index": 40, "type": "system", "content": "<system>SECRET</system>", "metadata": {}},
+                ],
+                responses_by_turn={
+                    0: {"turn_index": 0, "status": "completed", "conversation_response_id": "r0"},
+                    40: {"turn_index": 40, "status": "completed", "conversation_response_id": "r40"},
+                },
+                open_runs=[],
+                run_facts={},
+            ),
+        ),
+    )
+
+    app = FastAPI()
+    app.include_router(public_app.router)
+    client = TestClient(app)
+
+    resp = client.get(f"/api/v1/public/shared/{share_token}/replay")
+    assert resp.status_code == 200
+    body = resp.text
+
+    for forbidden in (
+        "SECRET_RB_40",
+        "SECRET_WS_40",
+        "SECRET_SUBAGENT_BRIEF_40",
+        "run-SECRET_40",
+        "rb-SECRET_40",
+        "report_source",
+        "reports/final_v2.md",
+    ):
+        assert forbidden not in body
+
+    parsed: list[tuple[str, dict[str, Any]]] = []
+    cur_event: str | None = None
+    for line in body.splitlines():
+        if line.startswith("event: "):
+            cur_event = line.removeprefix("event: ").strip()
+        elif line.startswith("data: ") and cur_event:
+            parsed.append((cur_event, json.loads(line.removeprefix("data: "))))
+            cur_event = None
+
+    t40 = [(ev, data) for ev, data in parsed if data.get("turn_index") == 40]
+    assert [ev for ev, _ in t40] == ["user_message", "message_chunk"]
+    assert t40[0][1]["query_type"] == "system"
+    assert t40[0][1]["content"] == ""
+    assert t40[0][1]["metadata"] == {"msg_type": "ptc"}
+    assert "第二版定稿结论" in t40[1][1]["content"]
+    assert "消费专题定稿" in t40[1][1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_public_replay_no_files_silent_report_back_replay_unavailable_shows_no_failure_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Completed silent report-back turn on replay_unavailable fallback emits no FAILED_TURN_NOTICE."""
+    from src.server.services.history.replay import items as replay_items
+    from src.server.services.history.replay import stubs as replay_stubs
+    from src.server.services.history.replay.lines import line_of
+
+    tid = str(uuid.uuid4())
+    share_token = "tok-pub-silent-unavail"
+    thread = {
+        "conversation_thread_id": tid,
+        "workspace_id": str(uuid.uuid4()),
+        "user_id": "u1",
+        "owner_id": "u1",
+        "title": "静默汇报回放降级",
+        "share_token": share_token,
+        "is_shared": True,
+        "share_permissions": {"allow_files": False, "allow_download": False},
+        "created_at": datetime.now(timezone.utc),
+        "updated_at": datetime.now(timezone.utc),
+    }
+
+    unavail = replay_stubs.unavailable_item(tid)
+    replay_items._enrich(unavail, tid, 1, "r1")
+
+    monkeypatch.setattr(
+        public_app,
+        "get_shared_thread",
+        create_autospec(public_app.get_shared_thread, return_value=thread),
+    )
+    monkeypatch.setattr(
+        share_redaction,
+        "resolve_effective_share_permissions",
+        create_autospec(
+            share_redaction.resolve_effective_share_permissions,
+            return_value=share_redaction.EffectiveSharePermissions(
+                allow_files=False, allow_download=False
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        share_redaction,
+        "read_strict_public_replay_page",
+        create_autospec(
+            share_redaction.read_strict_public_replay_page,
+            return_value=(
+                ReplayPage(
+                    lines=[
+                        line_of({"event": "user_message", "data": {"turn_index": 0, "content": "请跟踪后续进展"}}),
+                        line_of(
+                            {
+                                "event": "message_chunk",
+                                "data": {
+                                    "turn_index": 0,
+                                    "agent": "main",
+                                    "role": "assistant",
+                                    "content_type": "text",
+                                    "phase": "final_answer",
+                                    "content": "好的，后台持续跟踪。",
+                                },
+                            }
+                        ),
+                        line_of(
+                            {
+                                "event": "user_message",
+                                "data": {
+                                    "turn_index": 1,
+                                    "query_type": "system",
+                                    "content": "<system>Silent report SECRET_SILENT_01</system>",
+                                    "timestamp": "2026-12-03T02:10:00Z",
+                                    "metadata": {
+                                        "msg_type": "ptc",
+                                        "report_source": {"kind": "task", "task_id": "SECRET_TASK_01"},
+                                    },
+                                },
+                            }
+                        ),
+                        line_of(unavail),
+                    ],
+                    first_turn_index=0,
+                    has_more=False,
+                ),
+                "stubs",
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        public_app,
+        "get_replay_thread_data",
+        create_autospec(
+            public_app.get_replay_thread_data,
+            return_value=SimpleNamespace(
+                thread_id=tid,
+                queries=[
+                    {"turn_index": 0, "type": "initial", "content": "请跟踪后续进展", "metadata": {}},
+                    {"turn_index": 1, "type": "system", "content": "<system>SECRET</system>", "metadata": {}},
+                ],
+                responses_by_turn={
+                    0: {"turn_index": 0, "status": "completed", "conversation_response_id": "r0"},
+                    1: {"turn_index": 1, "status": "completed", "conversation_response_id": "r1"},
+                },
+                open_runs=[],
+                run_facts={},
+            ),
+        ),
+    )
+
+    app = FastAPI()
+    app.include_router(public_app.router)
+    client = TestClient(app)
+
+    resp = client.get(f"/api/v1/public/shared/{share_token}/replay")
+    assert resp.status_code == 200
+    body = resp.text
+
+    assert share_redaction.FAILED_TURN_NOTICE not in body
+    assert share_redaction.REPLAY_UNAVAILABLE_TURN_NOTICE not in body
+    assert "本轮运行失败" not in body
+    assert "SECRET_SILENT_01" not in body
+    assert "SECRET_TASK_01" not in body
+
+    parsed: list[tuple[str, dict[str, Any]]] = []
+    cur_event: str | None = None
+    for line in body.splitlines():
+        if line.startswith("event: "):
+            cur_event = line.removeprefix("event: ").strip()
+        elif line.startswith("data: ") and cur_event:
+            parsed.append((cur_event, json.loads(line.removeprefix("data: "))))
+            cur_event = None
+
+    t1 = [(ev, data) for ev, data in parsed if data.get("turn_index") == 1]
+    assert [ev for ev, _ in t1] == ["user_message"]
+    assert t1[0][1]["query_type"] == "system"
+    assert t1[0][1]["content"] == ""

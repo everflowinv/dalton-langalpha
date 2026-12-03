@@ -191,8 +191,6 @@ import {
 import { useUser } from '@/hooks/useUser';
 // DALTON-HOOK(coverage-tracking): company workspace auto-tracking toggle in thread top bar
 import { WorkspaceTrackingToggle } from './dalton/WorkspaceTrackingToggle';
-// DALTON-HOOK(workspace-sharing-settings): per-workspace sharing settings modal in thread top bar
-import { WorkspaceSharingModal } from './dalton/WorkspaceSharingModal';
 import { useForkThread } from './chatView/useForkThread';
 import { ForkedFromLink } from './chatView/ForkedFromLink';
 import type { SubagentInfo } from './messageList/types';
@@ -249,10 +247,8 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   const resolvedCallerTier = identity.isPlatform
     ? null
     : (identity.status === 'ready' && !identity.isConfirming ? identity.tier : 'unknown');
-  // DALTON-HOOK(mobile-web): gate WorkspaceSharingModal entry when either colleague_sharing or conversation_archive is enabled
+  // DALTON-HOOK(workspace-share-entry): capabilities kept for skill gating (workspace sharing entry moved to sidebar menu)
   const { hasCapability, isLoaded: capabilitiesLoaded } = useCapabilities();
-  const workspaceSharingEntryReady =
-    hasCapability('colleague_sharing') || hasCapability('conversation_archive');
   // DALTON-HOOK(colleague-dispatch): current user for thread ownership check
   const { user: currentUser } = useUser({ enabled: Boolean(workspaceId) });
 
@@ -1983,8 +1979,8 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
 
           <div className={cn('flex items-center', isMobile ? 'gap-2 shrink-0' : 'gap-2')}>
             {/* DALTON-HOOK(coverage-tracking): company workspace auto-tracking toggle in thread top bar */}
-            {/* DALTON-HOOK(workspace-sharing-settings): company workspace sharing settings modal in thread top bar */}
-            {/* DALTON-HOOK(mobile-web): desktop uses a Fragment (zero empty wrapper gap); phones group compact controls with gap-2.5 empty:hidden and gate sharing on confirmed colleague_sharing or conversation_archive */}
+            {/* DALTON-HOOK(mobile-web): desktop renders bare control (zero empty wrapper gap); phones group compact controls with gap-2.5 empty:hidden */}
+            {/* DALTON-HOOK(workspace-share-entry): workspace sharing entry removed from ChatView top bar (moved to sidebar workspace menu; ThreadGallery kept) */}
             {!isHome && workspaceId && (
               isMobile ? (
                 <div className="flex items-center shrink-0 gap-2.5 empty:hidden">
@@ -1993,27 +1989,12 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                     readOnly={teamReadOnly.isColleague}
                     compact
                   />
-                  {workspaceSharingEntryReady && (
-                    <WorkspaceSharingModal
-                      workspaceId={workspaceId}
-                      readOnly={teamReadOnly.isColleague}
-                      compact
-                    />
-                  )}
                 </div>
               ) : (
-                <>
-                  <WorkspaceTrackingToggle
-                    workspaceId={workspaceId}
-                    readOnly={teamReadOnly.isColleague}
-                  />
-                  {workspaceSharingEntryReady && (
-                    <WorkspaceSharingModal
-                      workspaceId={workspaceId}
-                      readOnly={teamReadOnly.isColleague}
-                    />
-                  )}
-                </>
+                <WorkspaceTrackingToggle
+                  workspaceId={workspaceId}
+                  readOnly={teamReadOnly.isColleague}
+                />
               )
             )}
             {/* A phone has no sidebar search row and, mostly, no ⌘K. */}

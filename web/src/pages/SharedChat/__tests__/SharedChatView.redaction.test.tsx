@@ -883,4 +883,111 @@ describe('SharedChatView redaction, paging, downgrade, and regression', () => {
     expect(resolveSignal).toBeInstanceOf(AbortSignal);
     expect(downloadSignal).toBe(resolveSignal);
   });
+
+  it('renders report-back turns with redacted system user_message and without preceding user_message', async () => {
+    h.replayMock.mockImplementationOnce(async (_token, onEvent) => {
+      onEvent?.({
+        event: 'user_message',
+        turn_index: 0,
+        content: '请整理中国消费细分领域专题',
+        timestamp: '2026-12-03T01:00:00Z',
+      });
+      onEvent?.({
+        event: 'message_chunk',
+        turn_index: 0,
+        role: 'assistant',
+        content_type: 'text',
+        phase: 'final_answer',
+        finish_reason: 'stop',
+        content: '已派发后台子代理研究。',
+      });
+      // Report-back turn with redacted system user_message (no user question, no report_source)
+      onEvent?.({
+        event: 'user_message',
+        turn_index: 40,
+        query_type: 'system',
+        content: '',
+        timestamp: '2026-12-03T01:10:00Z',
+        metadata: { msg_type: 'ptc' },
+      });
+      onEvent?.({
+        event: 'message_chunk',
+        turn_index: 40,
+        role: 'assistant',
+        content_type: 'text',
+        phase: 'final_answer',
+        finish_reason: 'stop',
+        content: '第二版定稿已完成：核心结论汇总如下。',
+      });
+      // Report-back turn arriving as assistant message_chunk without any preceding user_message
+      onEvent?.({
+        event: 'message_chunk',
+        turn_index: 41,
+        role: 'assistant',
+        content_type: 'text',
+        phase: 'final_answer',
+        finish_reason: 'stop',
+        content: '补充汇报轮结论：无用户提问仍正常展示。',
+      });
+      onEvent?.({ event: 'replay_done', thread_id: 'thread-1' });
+    });
+
+    const { container } = renderWithProviders(
+      <SharedChatView shareToken="tok-report-back" metadata={makeMetadata(false)} />,
+    );
+
+    expect(await screen.findByText('请整理中国消费细分领域专题')).toBeInTheDocument();
+    expect(await screen.findByText('已派发后台子代理研究。')).toBeInTheDocument();
+    expect(await screen.findByText('第二版定稿已完成：核心结论汇总如下。')).toBeInTheDocument();
+    expect(await screen.findByText('补充汇报轮结论：无用户提问仍正常展示。')).toBeInTheDocument();
+
+    // Only turn 0 renders a user bubble; report-back turns 40 and 41 open hidden (matching owner view without report_source)
+    const userBubbles = container.querySelectorAll('[data-message-role="user"]');
+    expect(userBubbles).toHaveLength(1);
+    const assistantBubbles = container.querySelectorAll('[data-message-role="assistant"]');
+    expect(assistantBubbles).toHaveLength(3);
+  });
+
+  it('renders nothing and shows no failure notice for a completed silent report-back turn on replay fallback', async () => {
+    h.replayMock.mockImplementationOnce(async (_token, onEvent) => {
+      onEvent?.({
+        event: 'user_message',
+        turn_index: 0,
+        content: '请跟踪后台任务进展',
+        timestamp: '2026-12-03T01:00:00Z',
+      });
+      onEvent?.({
+        event: 'message_chunk',
+        turn_index: 0,
+        role: 'assistant',
+        content_type: 'text',
+        phase: 'final_answer',
+        finish_reason: 'stop',
+        content: '已启动跟踪任务。',
+      });
+      // Completed silent report-back turn after replay_unavailable fallback:
+      // redacted system user_message only, no assistant chunk or failure notice.
+      onEvent?.({
+        event: 'user_message',
+        turn_index: 1,
+        query_type: 'system',
+        content: '',
+        timestamp: '2026-12-03T01:10:00Z',
+        metadata: { msg_type: 'ptc' },
+      });
+      onEvent?.({ event: 'replay_done', thread_id: 'thread-1' });
+    });
+
+    const { container } = renderWithProviders(
+      <SharedChatView shareToken="tok-silent-unavail" metadata={makeMetadata(false)} />,
+    );
+
+    expect(await screen.findByText('请跟踪后台任务进展')).toBeInTheDocument();
+    expect(await screen.findByText('已启动跟踪任务。')).toBeInTheDocument();
+    expect(screen.queryByText(/本轮运行失败/)).not.toBeInTheDocument();
+
+    // Silent report-back turn 1 renders neither a user bubble nor an assistant bubble
+    expect(container.querySelectorAll('[data-message-role="user"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-message-role="assistant"]')).toHaveLength(1);
+  });
 });
