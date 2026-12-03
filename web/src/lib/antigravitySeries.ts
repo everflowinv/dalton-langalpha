@@ -1,5 +1,6 @@
 import type { AntigravitySeriesEntry } from '@/api/model';
 import type { CustomModelEntry, ProviderModelsData } from '@/components/model/types';
+import { getModelDisplayName } from '@/components/ui/chat-input.helpers';
 import { customPairKey, type ModelMetadataEntry } from '@/hooks/useFilteredModels';
 import { EFFORT_ORDER, effortLabelFor, resolveEffort } from '@/lib/modelTuning';
 
@@ -226,4 +227,71 @@ export function formatAntigravityVariantLabel(
     (options.t ? effortLabelFor(options.t, hit.effort) : null) ??
     (hit.effort ? hit.effort.charAt(0).toUpperCase() + hit.effort.slice(1) : '');
   return effortText ? `${hit.displayName} · ${effortText}` : hit.displayName;
+}
+
+export interface SelectorModelDisplayOptions extends InspectAntigravityOptions {
+  metadata?: Record<string, ModelMetadataEntry> | null;
+  /** Optional server-provided fallback display name (e.g. hidden/retired models absent from frontend catalog). */
+  fallbackDisplayName?: string | null;
+}
+
+export interface SelectorModelDisplay {
+  /** Full human-readable model name, identical to the composer model selector. */
+  name: string;
+  /** Reasoning effort encoded in an Antigravity variant key, if applicable. */
+  seriesEffort: string | null;
+  /** Whether the model resolved to a known catalog/series name or explicit fallbackDisplayName. */
+  hasCatalogName: boolean;
+}
+
+/**
+ * Single source of truth for resolving a model's display name (and Antigravity
+ * variant effort) across the composer model selector and subagent rows.
+ *
+ * Resolution order:
+ * 1. Built-in Antigravity series (`inspectSavedAntigravityModel`), returning the
+ *    series display name and variant effort.
+ * 2. Authored catalog `metadata[modelKey].display_name`.
+ * 3. Non-Antigravity catalog entry present in `metadata`, formatted via
+ *    `getModelDisplayName` (matches composer selector for entries like Muse
+ *    that omit an explicit `display_name`).
+ * 4. Server-provided `fallbackDisplayName` (covers hidden/retired models absent
+ *    from `GET /api/v1/models` and Antigravity variants before `antigravity_series` loads).
+ * 5. Otherwise fall back to `getModelDisplayName` (matches the composer model
+ *    selector for retired historical records that carry only model ID + provider).
+ */
+export function resolveSelectorModelDisplay(
+  modelKey: string | null | undefined,
+  options: SelectorModelDisplayOptions,
+): SelectorModelDisplay {
+  const { metadata, fallbackDisplayName } = options;
+  if (!modelKey) {
+    return { name: '', seriesEffort: null, hasCatalogName: false };
+  }
+  const seriesMatch = inspectSavedAntigravityModel(modelKey, {
+    seriesCatalog: options.seriesCatalog,
+    rawMetadata: options.rawMetadata ?? metadata,
+    customModels: options.customModels,
+  });
+  if (seriesMatch) {
+    return {
+      name: seriesMatch.displayName,
+      seriesEffort: seriesMatch.effort,
+      hasCatalogName: true,
+    };
+  }
+  const authored = metadata?.[modelKey]?.display_name;
+  if (authored) {
+    return { name: authored, seriesEffort: null, hasCatalogName: Boolean(authored.trim()) };
+  }
+  const derived = getModelDisplayName(modelKey, metadata ?? undefined);
+  const inCatalog = !!metadata && Object.hasOwn(metadata, modelKey);
+  if (inCatalog && metadata[modelKey]?.provider !== ANTIGRAVITY_PROVIDER) {
+    return { name: derived, seriesEffort: null, hasCatalogName: Boolean(derived.trim()) };
+  }
+  const fallback = fallbackDisplayName?.trim();
+  if (fallback) {
+    return { name: fallback, seriesEffort: null, hasCatalogName: true };
+  }
+  return { name: derived, seriesEffort: null, hasCatalogName: Boolean(derived.trim()) };
 }

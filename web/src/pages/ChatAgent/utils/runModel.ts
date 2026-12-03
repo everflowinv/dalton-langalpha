@@ -6,9 +6,23 @@ import type { RunModel } from '@/types/chat';
  *  rather than the model. */
 export function parseRunModel(value: unknown): RunModel | undefined {
   if (!value || typeof value !== 'object') return undefined;
-  const { id, provider, effort } = value as { id?: unknown; provider?: unknown; effort?: unknown };
+  // DALTON-HOOK(subagent-actual-model): preserve server-derived display_name on admission model.
+  const { id, provider, effort, display_name, displayName: camelDisplay } = value as {
+    id?: unknown;
+    provider?: unknown;
+    effort?: unknown;
+    display_name?: unknown;
+    displayName?: unknown;
+  };
   if (typeof id !== 'string' || !id || typeof provider !== 'string' || !provider) return undefined;
-  return typeof effort === 'string' && effort ? { id, provider, effort } : { id, provider };
+  const rawDisplay = display_name ?? camelDisplay;
+  const displayName = typeof rawDisplay === 'string' && rawDisplay.trim() ? rawDisplay.trim() : undefined;
+  return {
+    id,
+    provider,
+    ...(typeof effort === 'string' && effort ? { effort } : {}),
+    ...(displayName ? { displayName } : {}),
+  };
 }
 
 // DALTON-HOOK(subagent-actual-model): parse confirmed final executed model from wire payloads.

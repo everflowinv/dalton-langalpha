@@ -1062,6 +1062,19 @@ async def test_r2_1_thread_share_allow_files_requires_admin_including_historical
             "share_token": "tok-adm",
             "share_permissions": {"allow_files": True, "allow_download": False},
         },
+        "th-int-org": {
+            "conversation_thread_id": "th-int-org",
+            "workspace_id": WS_ID,
+            "user_id": "int-u",
+            "workspace_owner_id": "int-u",
+            "is_shared": True,
+            "share_token": "tok-int-org",
+            "share_permissions": {
+                "audience": "organization",
+                "allow_files": True,
+                "allow_download": True,
+            },
+        },
     }
     monkeypatch.setattr(
         auth_api,
@@ -1084,87 +1097,48 @@ async def test_r2_1_thread_share_allow_files_requires_admin_including_historical
         ),
     )
 
-    # 1a. Internal non-admin cannot enable allow_files=True or allow_download=True
-    with pytest.raises(HTTPException) as exc_files:
-        await threads_sharing.update_thread_share(
-            "th-int",
-            ThreadShareRequest(
-                is_shared=True, permissions=SharePermissions(allow_files=True)
-            ),
-            x_user_id="int-u",
-        )
-    assert exc_files.value.status_code == 403
-
-    # 1b. Non-admin CAN still share conversation content without files
-    conv_only = await threads_sharing.update_thread_share(
+    # 1a. Public tier forces allow_files=False and allow_download=False for both internal and admin
+    pub_int = await threads_sharing.update_thread_share(
         "th-int",
         ThreadShareRequest(
-            is_shared=True, permissions=SharePermissions(allow_files=False)
+            is_shared=True,
+            permissions=SharePermissions(audience="public", allow_files=True, allow_download=True),
         ),
         x_user_id="int-u",
     )
-    assert conv_only.is_shared is True
+    assert pub_int.is_shared is True
+    assert pub_int.permissions.allow_files is False
+    assert pub_int.permissions.allow_download is False
 
-    # 1c. Admin CAN enable allow_files=True
-    adm_files = await threads_sharing.update_thread_share(
+    pub_adm = await threads_sharing.update_thread_share(
         "th-adm",
         ThreadShareRequest(
-            is_shared=True, permissions=SharePermissions(allow_files=True)
+            is_shared=True,
+            permissions=SharePermissions(audience="public", allow_files=True, allow_download=True),
         ),
         x_user_id="adm-u",
     )
-    assert adm_files.permissions.allow_files is True
+    assert pub_adm.is_shared is True
+    assert pub_adm.permissions.allow_files is False
+    assert pub_adm.permissions.allow_download is False
 
-    # 1d. Legacy non-admin share with allow_files=True is blocked at read time (403)
+    # 1b. Internal (non-admin) and admin CAN both enable allow_files/allow_download on organization tier
+    int_org = await threads_sharing.update_thread_share(
+        "th-int-org",
+        ThreadShareRequest(
+            is_shared=True,
+            permissions=SharePermissions(audience="organization", allow_files=True, allow_download=True),
+        ),
+        x_user_id="int-u",
+    )
+    assert int_org.permissions.audience == "organization"
+    assert int_org.permissions.allow_files is True
+    assert int_org.permissions.allow_download is True
+
+    # 1c. Legacy public share with allow_files=True (even owned by admin) is blocked at read time (403)
     # while conversation metadata/replay continues to work with allow_files masked False
     orig_get_shared_thread = share_access.get_shared_thread
     orig_serving_ws = share_access._serving_workspace
-    monkeypatch.setattr(
-        share_access,
-        "get_shared_thread",
-        create_autospec(orig_get_shared_thread, return_value=threads["th-int"]),
-    )
-    monkeypatch.setattr(
-        share_access,
-        "_serving_workspace",
-        create_autospec(
-            orig_serving_ws,
-            return_value=({"workspace_id": WS_ID, "user_id": "int-u"}, "/workspace"),
-        ),
-    )
-    with pytest.raises(HTTPException) as exc_legacy_read:
-        await share_access.resolve_shared_files("tok-int", require_files=True)
-    assert exc_legacy_read.value.status_code == 403
-
-    monkeypatch.setattr(
-        public_app,
-        "resolve_link",
-        create_autospec(public_app.resolve_link, return_value=None),
-    )
-    monkeypatch.setattr(
-        public_app,
-        "get_shared_thread",
-        create_autospec(public_app.get_shared_thread, return_value=threads["th-int"]),
-    )
-    monkeypatch.setattr(
-        public_app,
-        "get_thread_by_share_token",
-        create_autospec(
-            public_app.get_thread_by_share_token,
-            return_value={**threads["th-int"], "owner_id": "int-u"},
-        ),
-    )
-    meta = await public_app.get_shared_thread_metadata(
-        "tok-int",
-        page_viewer=public_app.Viewer(None),
-        response=Response(),
-        view_as=None,
-        path=None,
-    )
-    assert meta["kind"] == "thread"
-    assert meta["permissions"] == {"allow_files": False, "allow_download": False}
-
-    # Admin historical/active file share still resolves
     monkeypatch.setattr(
         share_access,
         "get_shared_thread",
@@ -1178,7 +1152,53 @@ async def test_r2_1_thread_share_allow_files_requires_admin_including_historical
             return_value=({"workspace_id": WS_ID, "user_id": "adm-u"}, "/workspace"),
         ),
     )
-    target = await share_access.resolve_shared_files("tok-adm", require_files=True)
+    with pytest.raises(HTTPException) as exc_legacy_read:
+        await share_access.resolve_shared_files("tok-adm", require_files=True)
+    assert exc_legacy_read.value.status_code == 403
+
+    monkeypatch.setattr(
+        public_app,
+        "resolve_link",
+        create_autospec(public_app.resolve_link, return_value=None),
+    )
+    monkeypatch.setattr(
+        public_app,
+        "get_shared_thread",
+        create_autospec(public_app.get_shared_thread, return_value=threads["th-adm"]),
+    )
+    monkeypatch.setattr(
+        public_app,
+        "get_thread_by_share_token",
+        create_autospec(
+            public_app.get_thread_by_share_token,
+            return_value={**threads["th-adm"], "owner_id": "adm-u"},
+        ),
+    )
+    meta = await public_app.get_shared_thread_metadata(
+        "tok-adm",
+        page_viewer=public_app.Viewer(None),
+        response=Response(),
+        view_as=None,
+        path=None,
+    )
+    assert meta["kind"] == "thread"
+    assert meta["permissions"] == {"allow_files": False, "allow_download": False}
+
+    # 1d. Organization share owned by internal member with allow_files=True resolves files
+    monkeypatch.setattr(
+        share_access,
+        "get_shared_thread",
+        create_autospec(orig_get_shared_thread, return_value=threads["th-int-org"]),
+    )
+    monkeypatch.setattr(
+        share_access,
+        "_serving_workspace",
+        create_autospec(
+            orig_serving_ws,
+            return_value=({"workspace_id": WS_ID, "user_id": "int-u"}, "/workspace"),
+        ),
+    )
+    target = await share_access.resolve_shared_files("tok-int-org", require_files=True)
     assert target.workspace_id == WS_ID
 
 

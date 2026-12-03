@@ -1967,3 +1967,863 @@ def test_open_runs_sorts_check_status_by_run_id_with_failure_text_and_mixed_regi
             == 0
         )
     assert [r["run_id"] for r in STATE.unfinished_runs(ws, "ANT")] == [new_id]
+
+
+def test_permanent_card_rejection_rebuilds_once_then_commits_undelivered(
+    tmp_path: Path,
+) -> None:
+    collect_mod = _load(
+        "test_skill_collect_permanent_reject",
+        "plugins/dalton/skills/dalton-bullbear-tracker/scripts/collect.py",
+    )
+    ws = tmp_path / "ws"
+    tracker = ws / "research" / "tracker"
+    tracker.mkdir(parents=True)
+    (tracker / "thesis.md").write_text(THESIS, encoding="utf-8")
+    snap = ws / "data" / "consensus" / "snap.json"
+    snap.parent.mkdir(parents=True, exist_ok=True)
+    snap.write_text(json.dumps({"ok": True}), encoding="utf-8")
+
+    run_id = "20261126-2321"
+    run_dir = tracker / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "packet.json").write_text(
+        json.dumps(
+            {
+                "ticker": "ANT",
+                "run_id": run_id,
+                "since": "2026-11-25",
+                "until": "2026-11-26",
+                "snapshot_file": "data/consensus/snap.json",
+                "ant_ae_state": {"queries": []},
+                "internal": {"new": {}, "pending": {}, "withheld": {}, "irrelevant": {}},
+                "alphaengine": {"new": {}},
+                "sec": {"new": {}},
+                "x": {"new": {}, "noise_ids": []},
+                "collection_complete": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "card.md").write_text("## 判断\n本轮测试变化。\n", encoding="utf-8")
+    (run_dir / "card.json").write_text(json.dumps({"schema": "2.0"}), encoding="utf-8")
+
+    STATE.save_review(
+        ws,
+        run_id,
+        material="yes",
+        summary="ANT 关键变化",
+        report_run_id=run_id,
+        send_status="pending",
+        card_json=f"research/tracker/{run_id}/card.json",
+        content_kind="cards",
+        ticker="ANT",
+    )
+    review = json.loads((run_dir / "review.json").read_text(encoding="utf-8"))
+
+    # 1. Permanent card rejections trigger one rebuild with a new report_run_id.
+    # Notice platform_error_code and error_message are checked BEFORE error_code="unavailable".
+    permanent_reports = [
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "results": [
+                {
+                    "target": "feishu:chat:oc_test",
+                    "status": "failed",
+                    "error_code": "unavailable",
+                    "attempt_count": 1,
+                    "platform_error_code": "200621",
+                    "error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+                }
+            ],
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "results": [
+                {
+                    "target": "feishu:chat:oc_test",
+                    "status": "failed",
+                    "error_code": "unavailable",
+                    "attempt_count": 1,
+                    "error_message": "parse card json err",
+                }
+            ],
+        },
+        {
+            "ok": False,
+            "status": "card_invalid",
+            "code": "card_invalid",
+            "delivery_confirmed": False,
+            "report_run_id": run_id,
+            "error": "第 1 张卡片缺少 body",
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "error_code": "card_limit_exceeded",
+        },
+    ]
+    for rep in permanent_reports:
+        dec = STATE.next_step(review, rep, committed=False, card_present=True)
+        assert dec["action"] == "rebuild_and_resubmit_cards", rep
+        assert dec["report_action"] == "submit"
+        assert dec["keep_card_bytes"] is False
+        assert dec["rebuild_report_run_id"] == f"{run_id}-rebuild"
+        assert dec["rejection_reason"]
+
+    # 2. If card cannot be regenerated (e.g. card.md missing / render failed), commit undelivered
+    cannot_rebuild = STATE.next_step(
+        review,
+        permanent_reports[0],
+        committed=False,
+        card_present=True,
+        can_rebuild=False,
+    )
+    assert cannot_rebuild["action"] == "commit_undelivered_material_yes"
+    assert cannot_rebuild["commit_material"] == "yes"
+    assert cannot_rebuild["send_status"] == "failed"
+    assert cannot_rebuild["seen_unchanged"] is False
+    assert cannot_rebuild["blocks_new_collect"] is False
+
+    # 3. Retryable or non-card-rejection failures stay retryable (keep_card_bytes=True)
+    retryable_reports = [
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "error_code": "invalid_request",
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "results": [
+                {"target": "feishu:chat:oc_test", "status": "failed", "error_code": "http_400"}
+            ],
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "results": [
+                {
+                    "target": "feishu:chat:oc_test",
+                    "status": "failed",
+                    "error_code": "unavailable",
+                    "platform_error_code": "230001",
+                    "error_message": "ErrCode: 230001; ErrMsg: permission denied",
+                }
+            ],
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "results": [
+                {"target": "feishu:chat:oc_test", "status": "failed", "error_code": "unavailable"}
+            ],
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "error_code": "connection_error",
+            "error_message": "connection reset by peer",
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "error_code": "timeout",
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "error_code": "http_502",
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "error_code": "delivery_uncertain",
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+        },
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": run_id,
+            "results": [
+                {
+                    "target": "feishu:chat:oc_a",
+                    "status": "failed",
+                    "error_code": "unavailable",
+                    "platform_error_code": "200621",
+                },
+                {"target": "feishu:chat:oc_b", "status": "failed", "error_code": "http_503"},
+            ],
+        },
+    ]
+    for rep in retryable_reports:
+        dec = STATE.next_step(review, rep, committed=False, card_present=True)
+        assert dec["action"] == "retry_same_cards", rep
+        assert dec["keep_card_bytes"] is True
+        assert dec["seen_unchanged"] is True
+        assert dec["blocks_new_collect"] is True
+
+    # execution_batch_conflict holds for next round
+    conflict_dec = STATE.next_step(
+        review,
+        {"ok": False, "code": "execution_batch_conflict", "report_run_id": run_id},
+        committed=False,
+        card_present=True,
+    )
+    assert conflict_dec["action"] == "hold"
+    assert conflict_dec["blocks_new_collect"] is True
+
+    # 4. Rebuild card into card-rebuild.json and record rebuild_report_run_id in review.json
+    rebuilt_rel = f"research/tracker/{run_id}/card-rebuild.json"
+    render_res = RENDER.render_card(
+        ws,
+        run_id,
+        f"research/tracker/{run_id}/card.md",
+        rebuilt_rel,
+        ticker="ANT",
+    )
+    assert render_res["ok"] is True
+    assert (ws / rebuilt_rel).is_file()
+
+    rebuild_id = f"{run_id}-rebuild"
+    saved_rebuild = STATE.save_review(
+        ws,
+        run_id,
+        material="yes",
+        summary="ANT 关键变化",
+        report_run_id=run_id,
+        send_status="pending",
+        card_json=f"research/tracker/{run_id}/card.json",
+        content_kind="cards",
+        ticker="ANT",
+        rebuild_report_run_id=rebuild_id,
+        rebuild_card_json=rebuilt_rel,
+    )
+    rebuilt_review = saved_rebuild["review"]
+    assert rebuilt_review["report_run_id"] == run_id
+    assert rebuilt_review["rebuild_report_run_id"] == rebuild_id
+    assert rebuilt_review["rebuild_card_json"] == rebuilt_rel
+
+    # Cannot swap rebuild_report_run_id to a third ID
+    with pytest.raises(STATE.StateError) as exc_info:
+        STATE.save_review(
+            ws,
+            run_id,
+            material="yes",
+            summary="ANT 关键变化",
+            report_run_id=run_id,
+            send_status="pending",
+            card_json=f"research/tracker/{run_id}/card.json",
+            content_kind="cards",
+            ticker="ANT",
+            rebuild_report_run_id=f"{run_id}-rebuild2",
+        )
+    assert exc_info.value.status == "review_identity_conflict"
+
+    # Rebuilt card succeeds -> commit_material_yes
+    sent_rebuilt = STATE.next_step(
+        rebuilt_review,
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": True,
+            "status": "sent",
+            "content_kind": "cards",
+            "report_run_id": rebuild_id,
+        },
+        committed=False,
+        card_present=True,
+    )
+    assert sent_rebuilt["action"] == "commit_material_yes"
+    assert sent_rebuilt["commit_material"] == "yes"
+
+    # Rebuilt card hits non-rejection / retryable errors -> still retry_same_cards
+    for non_rejection in (
+        {"error_code": "timeout"},
+        {"error_code": "invalid_request"},
+        {"results": [{"target": "feishu:chat:oc_test", "status": "failed", "error_code": "http_400"}]},
+        {
+            "results": [
+                {
+                    "target": "feishu:chat:oc_test",
+                    "status": "failed",
+                    "error_code": "unavailable",
+                    "platform_error_code": "230001",
+                }
+            ]
+        },
+        {"results": [{"target": "feishu:chat:oc_test", "status": "failed", "error_code": "unavailable"}]},
+        {},
+    ):
+        retry_rebuilt = STATE.next_step(
+            rebuilt_review,
+            {
+                "ok": True,
+                "found": True,
+                "delivery_confirmed": False,
+                "status": "failed",
+                "content_kind": "cards",
+                "report_run_id": rebuild_id,
+                **non_rejection,
+            },
+            committed=False,
+            card_present=True,
+        )
+        assert retry_rebuilt["action"] == "retry_same_cards", non_rejection
+        assert retry_rebuilt["blocks_new_collect"] is True
+
+    # Rebuilt card still rejected -> commit_undelivered_material_yes
+    still_rejected = STATE.next_step(
+        rebuilt_review,
+        {
+            "ok": True,
+            "found": True,
+            "delivery_confirmed": False,
+            "status": "failed",
+            "content_kind": "cards",
+            "report_run_id": rebuild_id,
+            "results": [
+                {
+                    "target": "feishu:chat:oc_test",
+                    "status": "failed",
+                    "error_code": "unavailable",
+                    "platform_error_code": "200621",
+                    "error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+                }
+            ],
+        },
+        committed=False,
+        card_present=True,
+    )
+    assert still_rejected["action"] == "commit_undelivered_material_yes"
+    assert still_rejected["commit_material"] == "yes"
+    assert still_rejected["send_status"] == "failed"
+    assert still_rejected["seen_unchanged"] is False
+    assert still_rejected["blocks_new_collect"] is False
+
+    # 5. Record local send_status=failed + send_error and commit --material yes -> unblocks open-runs
+    failed_saved = STATE.save_review(
+        ws,
+        run_id,
+        material="yes",
+        summary="ANT 关键变化",
+        report_run_id=run_id,
+        send_status="failed",
+        content_kind="cards",
+        ticker="ANT",
+        send_error="200621 parse card json err",
+    )
+    assert failed_saved["review"]["send_status"] == "failed"
+    assert failed_saved["review"]["send_error"] == "200621 parse card json err"
+    assert failed_saved["review"]["rebuild_report_run_id"] == rebuild_id
+
+    cbuf = StringIO()
+    with redirect_stdout(cbuf):
+        assert (
+            collect_mod.main(
+                [
+                    "commit",
+                    "--ticker",
+                    "ANT",
+                    "--workspace-dir",
+                    str(ws),
+                    "--run-id",
+                    run_id,
+                    "--material",
+                    "yes",
+                    "--summary",
+                    "ANT 关键变化",
+                ]
+            )
+            == 0
+        )
+    assert STATE.unfinished_runs(ws, "ANT") == []
+
+
+def test_bullbear_skill_documents_card_rejection_recovery_without_defensive_negations() -> None:
+    skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    assert "200621" in skill
+    assert "parse card json err" in skill
+    assert "card_invalid" in skill
+    assert "card_limit_exceeded" in skill
+    assert "230001" in skill
+    assert "invalid_request" in skill
+    assert "rebuild_report_run_id" in skill
+    assert "card-rebuild.json" in skill
+    assert "--send-error" in skill
+    assert "send_status=failed" in skill
+    assert "首次提交规则" in skill
+    assert "execution_batch_conflict" in skill
+    for banned in ("不代表", "并非", "而不是", "不能", "不构成", "不应"):
+        assert banned not in skill
+
+
+@pytest.mark.asyncio
+async def test_bullbear_card_rejection_e2e_with_real_automation_report_tool_shape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full loop with real automation_report tool response shape:
+    original card rejected (unavailable + 200621) -> rebuild -> rejected again -> commit --material yes.
+    """
+    from unittest.mock import create_autospec
+
+    from src.dalton.access_tiers import is_internal_or_admin
+    from src.dalton.database import automation_reports as reports
+    from src.dalton.notify.dispatch import dispatch_automation_report
+    from src.dalton.tools import automation_report_tools as report_tools
+    from src.dalton.tools.automation_report_tools import create_automation_report_tools
+
+    collect_mod = _load(
+        "bullbear_collect_e2e",
+        "plugins/dalton/skills/dalton-bullbear-tracker/scripts/collect.py",
+    )
+    ws = tmp_path / "ws"
+    run_id = "20261126-2321"
+    run_dir = ws / "research" / "tracker" / run_id
+    run_dir.mkdir(parents=True)
+    snap = ws / "data" / "consensus" / "snap.json"
+    snap.parent.mkdir(parents=True, exist_ok=True)
+    snap.write_text(json.dumps({"ok": True}), encoding="utf-8")
+    (ws / "research" / "tracker" / "thesis.md").write_text(THESIS, encoding="utf-8")
+    (run_dir / "packet.json").write_text(
+        json.dumps(
+            {
+                "ticker": "ANT",
+                "run_id": run_id,
+                "since": "2026-11-25",
+                "until": "2026-11-26",
+                "snapshot_file": "data/consensus/snap.json",
+                "ant_ae_state": {"queries": []},
+                "internal": {"new": {}, "pending": {}, "withheld": {}, "irrelevant": {}},
+                "alphaengine": {"new": {}},
+                "sec": {"new": {}},
+                "x": {"new": {}, "noise_ids": []},
+                "collection_complete": True,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "card.md").write_text(FIXTURE_MD.read_text(encoding="utf-8"), encoding="utf-8")
+    (run_dir / "card.json").write_text('{"schema": "2.0", "body": {"elements": []}}\n', encoding="utf-8")
+
+    STATE.save_review(
+        ws,
+        run_id,
+        material="yes",
+        summary="ANT 关键变化",
+        report_run_id=run_id,
+        send_status="pending",
+        card_json=f"research/tracker/{run_id}/card.json",
+        content_kind="cards",
+        ticker="ANT",
+    )
+    review = json.loads((run_dir / "review.json").read_text(encoding="utf-8"))
+
+    target = "feishu:chat:oc_ant_e2e"
+    rows_by_report_id: dict[str, list[dict]] = {
+        run_id: [
+            {
+                "delivery_id": "deliv-1",
+                "execution_id": "exec-1",
+                "automation_id": "auto-1",
+                "user_id": "user-1",
+                "channel": "feishu",
+                "target": target,
+                "status": "failed",
+                "attempt_count": 1,
+                "error_code": "unavailable",
+                "payload_json": {
+                    "source": "automation_report",
+                    "profile": "ant-tracker",
+                    "report_run_id": run_id,
+                    "content_kind": "cards",
+                    "content_sha256": "sha-old",
+                    "first_execution_id": "exec-1",
+                    "target_snapshot": [target],
+                    "cards": [{"schema": "2.0", "body": {"elements": []}}],
+                    "last_platform_error_code": "200621",
+                    "last_error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+                },
+            }
+        ]
+    }
+
+    async def fake_read_status(**kwargs):
+        rid = kwargs["report_run_id"]
+        rows = rows_by_report_id.get(rid)
+        if not rows:
+            return {
+                "ok": True,
+                "action": "status",
+                "quiet": False,
+                "found": False,
+                "report_run_id": rid,
+                "delivery_confirmed": False,
+            }
+        res = reports._success_from_rows(rows, created=False)
+        res["action"] = "status"
+        res["found"] = True
+        res.pop("created", None)
+        return res
+
+    async def fake_submit(**kwargs):
+        rid = kwargs["report_run_id"]
+        cards = kwargs["cards"]
+        rows_by_report_id[rid] = [
+            {
+                "delivery_id": f"deliv-{rid}",
+                "execution_id": kwargs["execution_id"],
+                "automation_id": kwargs["automation_id"],
+                "user_id": kwargs["user_id"],
+                "channel": "feishu",
+                "target": target,
+                "status": "failed",
+                "attempt_count": 1,
+                "error_code": "unavailable",
+                "payload_json": {
+                    "source": "automation_report",
+                    "profile": "ant-tracker",
+                    "report_run_id": rid,
+                    "content_kind": "cards",
+                    "content_sha256": f"sha-{rid}",
+                    "first_execution_id": kwargs["execution_id"],
+                    "target_snapshot": [target],
+                    "cards": cards,
+                    "last_platform_error_code": "200621",
+                    "last_error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+                },
+            }
+        ]
+        return reports._success_from_rows(
+            [{**rows_by_report_id[rid][0], "status": "pending", "error_code": None}],
+            created=True,
+        )
+
+    async def fake_dispatch(execution_id: str):
+        return {"ok": True, "delivery_confirmed": False, "status": "failed", "execution_id": execution_id}
+
+    monkeypatch.setattr(
+        report_tools,
+        "read_automation_report_status",
+        create_autospec(reports.read_automation_report_status, side_effect=fake_read_status),
+    )
+    monkeypatch.setattr(
+        report_tools,
+        "submit_automation_report",
+        create_autospec(reports.submit_automation_report, side_effect=fake_submit),
+    )
+    monkeypatch.setattr(
+        report_tools,
+        "dispatch_automation_report",
+        create_autospec(dispatch_automation_report, side_effect=fake_dispatch),
+    )
+    monkeypatch.setattr(
+        report_tools,
+        "is_internal_or_admin",
+        create_autospec(is_internal_or_admin, return_value=True),
+    )
+
+    tool = create_automation_report_tools()[0]
+    cfg = {
+        "configurable": {
+            "user_id": "user-1",
+            "workspace_id": "ws-1",
+            "thread_id": "thread-1",
+            "run_id": "run-1",
+            "turn_origin_automation_id": "auto-1",
+            "automation_execution_id": "exec-2",
+        }
+    }
+
+    # Step 1: Real automation_report(action="status") returns unavailable + 200621 in results
+    status_old = json.loads(
+        await tool.ainvoke({"action": "status", "report_run_id": run_id}, config=cfg)
+    )
+    assert status_old["status"] == "failed"
+    assert status_old["results"][0]["error_code"] == "unavailable"
+    assert status_old["results"][0]["platform_error_code"] == "200621"
+
+    dec1 = STATE.next_step(review, status_old, committed=False, card_present=True)
+    assert dec1["action"] == "rebuild_and_resubmit_cards"
+    rebuild_id = dec1["rebuild_report_run_id"]
+    assert rebuild_id == f"{run_id}-rebuild"
+
+    # Step 2: Regenerate card into card-rebuild.json and submit via real automation_report tool
+    rebuilt_rel = f"research/tracker/{run_id}/card-rebuild.json"
+    render_res = RENDER.render_card(
+        ws,
+        run_id,
+        f"research/tracker/{run_id}/card.md",
+        rebuilt_rel,
+        ticker="ANT",
+    )
+    assert render_res["ok"] is True
+    rebuilt_card = json.loads((ws / rebuilt_rel).read_text(encoding="utf-8"))
+
+    saved_rebuild = STATE.save_review(
+        ws,
+        run_id,
+        material="yes",
+        summary="ANT 关键变化",
+        report_run_id=run_id,
+        send_status="pending",
+        card_json=f"research/tracker/{run_id}/card.json",
+        content_kind="cards",
+        ticker="ANT",
+        rebuild_report_run_id=rebuild_id,
+        rebuild_card_json=rebuilt_rel,
+    )["review"]
+
+    submit_rebuild = json.loads(
+        await tool.ainvoke(
+            {
+                "action": "submit",
+                "report_run_id": rebuild_id,
+                "material": "yes",
+                "cards": [rebuilt_card],
+            },
+            config=cfg,
+        )
+    )
+    assert submit_rebuild["status"] == "failed"
+    assert submit_rebuild["results"][0]["platform_error_code"] == "200621"
+
+    status_rebuild = json.loads(
+        await tool.ainvoke({"action": "status", "report_run_id": rebuild_id}, config=cfg)
+    )
+    assert status_rebuild["report_run_id"] == rebuild_id
+    assert status_rebuild["status"] == "failed"
+    assert status_rebuild["results"][0]["error_code"] == "unavailable"
+    assert status_rebuild["results"][0]["platform_error_code"] == "200621"
+
+    # Step 3: Rebuilt card rejected again -> commit_undelivered_material_yes -> commit --material yes
+    dec2 = STATE.next_step(saved_rebuild, status_rebuild, committed=False, card_present=True)
+    assert dec2["action"] == "commit_undelivered_material_yes"
+    assert dec2["commit_material"] == "yes"
+    assert dec2["send_status"] == "failed"
+
+    STATE.save_review(
+        ws,
+        run_id,
+        material="yes",
+        summary="ANT 关键变化",
+        report_run_id=run_id,
+        send_status="failed",
+        content_kind="cards",
+        ticker="ANT",
+        send_error=dec2["rejection_reason"],
+    )
+    cbuf = StringIO()
+    with redirect_stdout(cbuf):
+        assert (
+            collect_mod.main(
+                [
+                    "commit",
+                    "--ticker",
+                    "ANT",
+                    "--workspace-dir",
+                    str(ws),
+                    "--run-id",
+                    run_id,
+                    "--material",
+                    "yes",
+                    "--summary",
+                    "ANT 关键变化",
+                ]
+            )
+            == 0
+        )
+    assert STATE.unfinished_runs(ws, "ANT") == []
+
+
+def test_bullbear_presubmit_card_rejection_and_skipped_target_rules() -> None:
+    """Pre-submit card_invalid / card_limit_exceeded decisions work directly from submit reply,
+    and skipped targets (e.g. target_revoked) prevent permanent card rejection classification."""
+    run_id = "20261203-0830"
+    review = _review(report_run_id=run_id, send_status="pending")
+    rebuilt_review = {
+        **review,
+        "rebuild_report_run_id": f"{run_id}-rebuild",
+        "rebuild_card_json": f"research/tracker/{run_id}/card-rebuild.json",
+    }
+
+    # 1. Pre-submit card_invalid / card_limit_exceeded (with report_run_id, or omitted on direct submit)
+    for submit_rep in (
+        {
+            "ok": False,
+            "action": "submit",
+            "status": "card_invalid",
+            "code": "card_invalid",
+            "delivery_confirmed": False,
+            "report_run_id": run_id,
+            "error": "第 1 张卡片缺少 body",
+        },
+        {
+            "ok": False,
+            "action": "submit",
+            "code": "card_limit_exceeded",
+            "delivery_confirmed": False,
+            "report_run_id": run_id,
+            "error": "Report content is not a bounded original card batch, text body, or failure text.",
+        },
+        {
+            "ok": False,
+            "action": "submit",
+            "code": "card_limit_exceeded",
+            "delivery_confirmed": False,
+            "error": "Report content is not a bounded original card batch, text body, or failure text.",
+        },
+    ):
+        dec = STATE.next_step(review, submit_rep, committed=False, card_present=True)
+        assert dec["action"] == "rebuild_and_resubmit_cards", submit_rep
+        assert dec["rebuild_report_run_id"] == f"{run_id}-rebuild"
+        assert dec["keep_card_bytes"] is False
+
+        dec_no_rebuild = STATE.next_step(
+            review, submit_rep, committed=False, card_present=True, can_rebuild=False
+        )
+        assert dec_no_rebuild["action"] == "commit_undelivered_material_yes", submit_rep
+        assert dec_no_rebuild["commit_material"] == "yes"
+        assert dec_no_rebuild["send_status"] == "failed"
+
+        rebuilt_rep = (
+            {**submit_rep, "report_run_id": f"{run_id}-rebuild"}
+            if "report_run_id" in submit_rep
+            else submit_rep
+        )
+        dec_rebuilt = STATE.next_step(rebuilt_review, rebuilt_rep, committed=False, card_present=True)
+        assert dec_rebuilt["action"] == "commit_undelivered_material_yes", rebuilt_rep
+        assert dec_rebuilt["commit_material"] == "yes"
+        assert dec_rebuilt["send_status"] == "failed"
+
+    # Mismatched report_run_id on pre-submit rejection still holds
+    mismatched_submit = {
+        "ok": False,
+        "action": "submit",
+        "code": "card_limit_exceeded",
+        "delivery_confirmed": False,
+        "report_run_id": "other-run-id",
+        "error": "card too large",
+    }
+    assert STATE.next_step(review, mismatched_submit, committed=False, card_present=True)["action"] == "hold"
+
+    # Non-submit reply missing report_run_id still holds
+    status_missing_id = {
+        "ok": False,
+        "action": "status",
+        "code": "card_limit_exceeded",
+        "delivery_confirmed": False,
+        "error": "card too large",
+    }
+    assert STATE.next_step(review, status_missing_id, committed=False, card_present=True)["action"] == "hold"
+
+    # 2. Skipped target (e.g. target_revoked) must participate and prevent permanent rejection
+    mixed_with_skipped = {
+        "ok": True,
+        "found": True,
+        "delivery_confirmed": False,
+        "status": "failed",
+        "content_kind": "cards",
+        "report_run_id": run_id,
+        "results": [
+            {
+                "target": "feishu:chat:oc_a",
+                "status": "failed",
+                "error_code": "unavailable",
+                "platform_error_code": "200621",
+                "error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+            },
+            {
+                "target": "feishu:chat:oc_b",
+                "status": "skipped",
+                "error_code": "target_revoked",
+            },
+        ],
+    }
+    assert STATE.classify_card_failure(mixed_with_skipped) == ("retryable", "target_revoked")
+    dec_skipped = STATE.next_step(review, mixed_with_skipped, committed=False, card_present=True)
+    assert dec_skipped["action"] == "retry_same_cards"
+    assert dec_skipped["keep_card_bytes"] is True
+    assert dec_skipped["seen_unchanged"] is True
+    assert dec_skipped["blocks_new_collect"] is True
+
+    only_skipped = {
+        "ok": True,
+        "found": True,
+        "delivery_confirmed": False,
+        "status": "failed",
+        "content_kind": "cards",
+        "report_run_id": run_id,
+        "results": [
+            {
+                "target": "feishu:chat:oc_b",
+                "status": "skipped",
+                "error_code": "target_revoked",
+            },
+        ],
+    }
+    assert STATE.classify_card_failure(only_skipped) == ("retryable", "target_revoked")
+    assert STATE.next_step(review, only_skipped, committed=False, card_present=True)["action"] == "retry_same_cards"
+
+    # SKILL.md documents direct submit rejection handling & not counting unsaved submits
+    skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    assert "不必再查 `status`" in skill
+    assert "服务端未保存报告" in skill

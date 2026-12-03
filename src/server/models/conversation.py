@@ -585,8 +585,11 @@ class SharePermissions(BaseModel):
 
     @model_validator(mode="after")
     def download_requires_files(self):
-        # DALTON-HOOK(share-redaction): collapse allow_download only when allow_files=false is explicitly set; partial patches normalize after DB merge
-        if "allow_files" in self.model_fields_set and not self.allow_files and self.allow_download:
+        # DALTON-HOOK(share-redaction): public audience never grants file/download access; collapse allow_download when allow_files=false is explicitly set; partial patches normalize after DB merge
+        if "audience" in self.model_fields_set and self.audience != "organization":
+            self.allow_files = False
+            self.allow_download = False
+        elif "allow_files" in self.model_fields_set and not self.allow_files and self.allow_download:
             self.allow_download = False
         return self
 

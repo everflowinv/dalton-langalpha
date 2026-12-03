@@ -187,19 +187,19 @@ class SubagentEventCaptureMiddleware(AgentMiddleware):
             if isinstance(meta, dict)
             else None
         )
-        entry: dict[str, Any] = {}
-        try:
-            from src.llms.llm import LLM
-
-            raw_entry = LLM.get_model_config().get_model_config(model_key)
-            if isinstance(raw_entry, dict):
-                entry = raw_entry
-        except Exception:
-            entry = {}
-        if not (isinstance(provider, str) and provider.strip()):
-            provider = entry.get("provider")
-        display_name = entry.get("display_name")
         effort = client_effort(client)
+        display_name: str | None = None
+        # DALTON-HOOK(subagent-actual-model): derive Antigravity/Muse display_name + effort from catalog rules.
+        try:
+            from src.dalton.llm.antigravity_series import resolve_catalog_model_display
+
+            provider, effort, display_name = resolve_catalog_model_display(
+                model_key,
+                provider=provider if isinstance(provider, str) else None,
+                effort=effort,
+            )
+        except Exception:
+            pass
         record: dict[str, Any] = {"id": model_key}
         if isinstance(provider, str) and provider.strip():
             record["provider"] = provider.strip()

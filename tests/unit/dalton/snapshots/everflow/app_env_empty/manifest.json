@@ -189,6 +189,10 @@
     "stop_backup_close_timeout_s": 10.0,
     "stop_backup_total_timeout_s": 120.0,
     "timezone": "Asia/Shanghai",
+    "web_search": {
+      "gemini_grounding_model": "gemini-2.5-flash",
+      "x_search_model": "grok-4.3"
+    },
     "weixin": {
       "allow_external": true,
       "max_concurrent_accounts": 200

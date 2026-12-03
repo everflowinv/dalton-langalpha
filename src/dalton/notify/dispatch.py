@@ -34,7 +34,10 @@ from src.dalton.llm.model_prefs import (
     resolve_dalton_notify_targets,
 )
 from src.dalton.notify.card_normalize import normalize_feishu_card
-from src.dalton.notify.card_validate import log_feishu_card_rejection
+from src.dalton.notify.card_validate import (
+    log_feishu_card_rejection,
+    sanitize_rejection_error_text,
+)
 from src.dalton.notify.channel_transport import (
     GATEWAY_DELIVERY_READ_TIMEOUT_S,
     UNCERTAIN_NOTIFY_ERROR_CODES,
@@ -3304,6 +3307,8 @@ async def mark_target_delivery(
     status: str,
     error_code: str | None = None,
     reason: str | None = None,
+    platform_error_code: str | None = None,
+    error_message: str | None = None,
     expected_status: str | Sequence[str] | None = None,
     expected_attempt_count: int | None = None,
     expected_updated_at: Any = None,
@@ -3330,6 +3335,14 @@ async def mark_target_delivery(
         return False
 
     effective_code = reason if reason is not None else error_code
+    detail_patch: dict[str, str] = {}
+    if status == "failed":
+        clean_pcode = sanitize_rejection_error_text(platform_error_code, max_chars=32)
+        clean_errmsg = sanitize_rejection_error_text(error_message)
+        if clean_pcode:
+            detail_patch["last_platform_error_code"] = clean_pcode
+        if clean_errmsg:
+            detail_patch["last_error_message"] = clean_errmsg
     exp_statuses: tuple[str, ...] = ()
     if isinstance(expected_status, str):
         cleaned = expected_status.strip().lower()
@@ -3340,6 +3353,15 @@ async def mark_target_delivery(
             str(s).strip().lower() for s in expected_status if str(s).strip()
         )
 
+    set_payload_sql = ""
+    set_params: list[Any] = [status, effective_code]
+    if status == "failed" and detail_patch:
+        set_payload_sql = (
+            ",\n                            payload_json = (COALESCE(payload_json, '{}'::jsonb)"
+            " - 'last_platform_error_code' - 'last_error_message') || %s::jsonb"
+        )
+        set_params.append(Json(detail_patch))
+
     async with get_db_connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             if (
@@ -3349,17 +3371,17 @@ async def mark_target_delivery(
             ):
                 if len(exp_statuses) == 1:
                     await cur.execute(
-                        """
+                        f"""
                         UPDATE dalton_notify_deliveries
                         SET status = %s,
-                            error_code = %s,
+                            error_code = %s{set_payload_sql},
                             updated_at = NOW()
                         WHERE execution_id = %s
                           AND channel = %s
                           AND target = %s
                           AND status = %s
                         """,
-                        (status, effective_code, exec_id, ch, tgt, exp_statuses[0]),
+                        (*set_params, exec_id, ch, tgt, exp_statuses[0]),
                     )
                 elif len(exp_statuses) > 1:
                     placeholders = ", ".join(["%s"] * len(exp_statuses))
@@ -3367,27 +3389,27 @@ async def mark_target_delivery(
                         f"""
                         UPDATE dalton_notify_deliveries
                         SET status = %s,
-                            error_code = %s,
+                            error_code = %s{set_payload_sql},
                             updated_at = NOW()
                         WHERE execution_id = %s
                           AND channel = %s
                           AND target = %s
                           AND status IN ({placeholders})
                         """,
-                        (status, effective_code, exec_id, ch, tgt, *exp_statuses),
+                        (*set_params, exec_id, ch, tgt, *exp_statuses),
                     )
                 else:
                     await cur.execute(
-                        """
+                        f"""
                         UPDATE dalton_notify_deliveries
                         SET status = %s,
-                            error_code = %s,
+                            error_code = %s{set_payload_sql},
                             updated_at = NOW()
                         WHERE execution_id = %s
                           AND channel = %s
                           AND target = %s
                         """,
-                        (status, effective_code, exec_id, ch, tgt),
+                        (*set_params, exec_id, ch, tgt),
                     )
             else:
                 clauses: list[str] = [
@@ -3395,7 +3417,7 @@ async def mark_target_delivery(
                     "channel = %s",
                     "target = %s",
                 ]
-                params_list: list[Any] = [status, effective_code, exec_id, ch, tgt]
+                params_list: list[Any] = [*set_params, exec_id, ch, tgt]
                 if len(exp_statuses) == 1:
                     clauses.append("status = %s")
                     params_list.append(exp_statuses[0])
@@ -3429,7 +3451,7 @@ async def mark_target_delivery(
                     f"""
                     UPDATE dalton_notify_deliveries
                     SET status = %s,
-                        error_code = %s,
+                        error_code = %s{set_payload_sql},
                         updated_at = NOW()
                     WHERE {where_sql}
                     """,
@@ -3508,6 +3530,8 @@ async def _invoke_mark_delivery(
     status: str,
     error_code: str | None = None,
     reason: str | None = None,
+    platform_error_code: str | None = None,
+    error_message: str | None = None,
     expected_status: str | Sequence[str] | None = None,
     expected_attempt_count: int | None = None,
     expected_updated_at: Any = None,
@@ -3520,6 +3544,10 @@ async def _invoke_mark_delivery(
     }
     if reason is not None and _callable_accepts_kwarg(mark_fn, "reason"):
         kwargs["reason"] = reason
+    if platform_error_code and _callable_accepts_kwarg(mark_fn, "platform_error_code"):
+        kwargs["platform_error_code"] = platform_error_code
+    if error_message and _callable_accepts_kwarg(mark_fn, "error_message"):
+        kwargs["error_message"] = error_message
     if expected_status is not None and _callable_accepts_kwarg(
         mark_fn, "expected_status"
     ):
@@ -6475,6 +6503,8 @@ async def _mark_saved_report_row(
     error_code: str | None,
     expected_status: str | tuple[str, ...],
     expected_attempt_count: int | None,
+    platform_error_code: str | None = None,
+    error_message: str | None = None,
 ) -> None:
     await _invoke_mark_delivery(
         marker,
@@ -6483,6 +6513,8 @@ async def _mark_saved_report_row(
         target,
         status=status,
         error_code=error_code,
+        platform_error_code=platform_error_code,
+        error_message=error_message,
         expected_status=expected_status,
         expected_attempt_count=expected_attempt_count,
     )
@@ -6676,10 +6708,12 @@ async def _dispatch_one_saved_report_target(
                     expected_attempt_count=claimed_attempt,
                 )
             return False
-        if kind == "failed" and channel == "feishu":
+        err_msg = ""
+        platform_code = ""
+        if kind == "failed":
             err_msg = _extract_native_target_error_message(target, transport)
             platform_code = _extract_native_target_platform_error_code(target, transport)
-            if err_msg or platform_code:
+            if channel == "feishu" and (err_msg or platform_code):
                 raw_payload = row.get("payload_json")
                 report_profile = (
                     str(raw_payload.get("profile") or "").strip()
@@ -6701,6 +6735,8 @@ async def _dispatch_one_saved_report_target(
             target,
             status="skipped" if kind == "skipped" else "failed",
             error_code=code or ("skipped" if kind == "skipped" else "target_failed"),
+            platform_error_code=platform_code or None,
+            error_message=err_msg or None,
             expected_status="pending",
             expected_attempt_count=claimed_attempt,
         )

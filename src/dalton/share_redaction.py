@@ -253,11 +253,15 @@ def track_cold_projection_miss() -> Iterator[list[bool]]:
 def normalize_merged_share_permissions(
     existing_perms: Mapping[str, Any] | None,
     incoming_perms: Any | None,
+    *,
+    enforce_public_no_files: bool = False,
 ) -> dict[str, Any]:
     """Merge incoming permission fields onto ``existing_perms`` without ever elevating ``allow_files``.
 
     Unified AU1 rule: whenever effective ``allow_files`` is False, ``allow_download`` is
-    forced to False. Partial updates (audience-only, download-only, or omitting ``allow_files``)
+    forced to False. When ``enforce_public_no_files`` is True (two-tier sharing policy),
+    any non-organization (``public``) share forces ``allow_files=False, allow_download=False``.
+    Partial updates (audience-only, download-only, or omitting ``allow_files``)
     never flip ``allow_files`` from False to True, while submitting ``allow_download=True`` on a
     thread that already has ``allow_files=True`` preserves ``allow_download=True``.
     """
@@ -270,7 +274,10 @@ def normalize_merged_share_permissions(
             merged.update(incoming_perms.model_dump(exclude_unset=True))
         elif isinstance(incoming_perms, Mapping) and incoming_perms:
             merged.update(incoming_perms)
-    if not merged.get("allow_files"):
+    if (
+        (enforce_public_no_files and merged.get("audience") != "organization")
+        or not merged.get("allow_files")
+    ):
         merged["allow_files"] = False
         merged["allow_download"] = False
     return merged
@@ -279,6 +286,8 @@ def normalize_merged_share_permissions(
 def prepare_share_permissions_update(
     existing_perms: Mapping[str, Any] | None,
     incoming_perms: Any | None,
+    *,
+    enforce_public_no_files: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Return ``(effective_perms, atomic_patch)`` for ``POST /threads/{id}/share``.
 
@@ -291,10 +300,28 @@ def prepare_share_permissions_update(
     fields_set = getattr(incoming_perms, "model_fields_set", None) if incoming_perms is not None else None
     if fields_set:
         patch = dict(incoming_perms.model_dump(exclude_unset=True))
-        effective = normalize_merged_share_permissions(existing, patch)
+    elif isinstance(incoming_perms, Mapping) and incoming_perms:
+        patch = dict(incoming_perms)
+    else:
+        patch = None
+    if patch is not None:
+        effective = normalize_merged_share_permissions(
+            existing, patch, enforce_public_no_files=enforce_public_no_files
+        )
+        if enforce_public_no_files and effective.get("audience") != "organization":
+            patch["allow_files"] = False
+            patch["allow_download"] = False
         return effective, patch
-    effective = normalize_merged_share_permissions(existing, None)
+    effective = normalize_merged_share_permissions(
+        existing, None, enforce_public_no_files=enforce_public_no_files
+    )
     if existing.get("allow_download") and not existing.get("allow_files"):
+        return effective, {}
+    if (
+        enforce_public_no_files
+        and effective.get("audience") != "organization"
+        and (existing.get("allow_files") or existing.get("allow_download"))
+    ):
         return effective, {}
     return effective, None
 
@@ -304,8 +331,23 @@ def append_atomic_share_permissions_set(
     params: list[Any],
     patch: Mapping[str, Any],
     json_wrapper: Any,
+    *,
+    enforce_public_no_files: bool = False,
 ) -> None:
     """Append an atomic PostgreSQL JSONB merge + normalization clause onto ``sets``/``params``."""
+    wrapped = json_wrapper(dict(patch))
+    if enforce_public_no_files:
+        sets.append(
+            "share_permissions = CASE "
+            "WHEN COALESCE((COALESCE(share_permissions, '{}'::jsonb) || %s::jsonb)->>'audience', 'public') = 'organization' "
+            "AND COALESCE((COALESCE(share_permissions, '{}'::jsonb) || %s::jsonb)->>'allow_files', 'false') = 'true' "
+            "THEN COALESCE(share_permissions, '{}'::jsonb) || %s::jsonb "
+            "ELSE (COALESCE(share_permissions, '{}'::jsonb) || %s::jsonb) "
+            "|| '{\"allow_files\": false, \"allow_download\": false}'::jsonb "
+            "END"
+        )
+        params.extend([wrapped, wrapped, wrapped, wrapped])
+        return
     sets.append(
         "share_permissions = CASE "
         "WHEN COALESCE((COALESCE(share_permissions, '{}'::jsonb) || %s::jsonb)->>'allow_files', 'false') = 'true' "
@@ -314,7 +356,6 @@ def append_atomic_share_permissions_set(
         "|| '{\"allow_files\": false, \"allow_download\": false}'::jsonb "
         "END"
     )
-    wrapped = json_wrapper(dict(patch))
     params.extend([wrapped, wrapped, wrapped])
 
 
@@ -325,6 +366,7 @@ async def atomic_update_thread_sharing(
     share_permissions: Mapping[str, Any] | None = None,
     shared_at: Any | None = None,
     share_permissions_patch: Mapping[str, Any] | None = None,
+    enforce_public_no_files: bool = False,
 ) -> dict[str, Any] | None:
     """Dalton-owned atomic JSONB merge UPDATE for ``conversation_threads`` sharing settings.
 
@@ -347,7 +389,11 @@ async def atomic_update_thread_sharing(
 
             if share_permissions_patch is not None:
                 append_atomic_share_permissions_set(
-                    sets, params, share_permissions_patch, Json
+                    sets,
+                    params,
+                    share_permissions_patch,
+                    Json,
+                    enforce_public_no_files=enforce_public_no_files,
                 )
             elif share_permissions is not None:
                 sets.append("share_permissions = %s")
@@ -382,6 +428,7 @@ async def apply_thread_share_update(
     shared_at: Any | None,
     effective_perms: Mapping[str, Any],
     patch: Mapping[str, Any] | None,
+    enforce_public_no_files: bool = False,
 ) -> Any:
     """Update thread sharing using Dalton's atomic SQL JSONB patch merge in production,
     while honoring test monkeypatches on ``sharing.update_thread_sharing``."""
@@ -395,6 +442,7 @@ async def apply_thread_share_update(
             is_shared=is_shared,
             shared_at=shared_at,
             share_permissions_patch=dict(patch) if patch is not None else None,
+            enforce_public_no_files=enforce_public_no_files,
         )
 
     kwargs: dict[str, Any] = {"is_shared": is_shared}
@@ -417,10 +465,11 @@ async def apply_share_update_request(
     shared_at: Any | None,
     x_user_id: str | None,
     require_admin_fn: Any,
+    enforce_public_no_files: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, int] | None]:
     """Full AU1 orchestrator for ``POST /threads/{id}/share`` (thin-hook target for ``sharing.py``).
 
-    Merges permissions, enforces admin gate for file/download access, runs atomic
+    Merges permissions, enforces file-access caller gate, runs atomic
     JSONB update, warms slices / computes DB-only summary, and normalizes response
     permissions.
     """
@@ -429,7 +478,9 @@ async def apply_share_update_request(
     from src.server.app.threads import sharing as sharing_app
 
     effective_perms, perms_patch = prepare_share_permissions_update(
-        existing_perms, effective_req_permissions
+        existing_perms,
+        effective_req_permissions,
+        enforce_public_no_files=enforce_public_no_files,
     )
     if is_shared and (
         effective_perms.get("allow_files") or effective_perms.get("allow_download")
@@ -443,6 +494,7 @@ async def apply_share_update_request(
         shared_at=shared_at,
         effective_perms=effective_perms,
         patch=perms_patch,
+        enforce_public_no_files=enforce_public_no_files,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="Thread not found")
@@ -454,7 +506,9 @@ async def apply_share_update_request(
     raw_perms = updated.get("share_permissions") or {}
     if isinstance(raw_perms, str):
         raw_perms = json.loads(raw_perms)
-    perms = normalize_merged_share_permissions(raw_perms, None)
+    perms = normalize_merged_share_permissions(
+        raw_perms, None, enforce_public_no_files=enforce_public_no_files
+    )
     return updated, perms, summary_dict
 
 
@@ -2604,7 +2658,7 @@ async def enforce_shared_file_permissions(
     eff = await resolve_effective_share_permissions(thread, workspace)
     if not eff.allow_files:
         detail = (
-            "仅管理员开启的公开对话分享允许访问工作区文件"
+            "仅内部可见的对话分享允许访问工作区文件"
             if workspace is not None
             else "Permission 'allow_files' not granted for this shared thread"
         )
@@ -4495,6 +4549,7 @@ async def build_public_replay_response(
     share_token: str,
     *,
     before_turn: int | None = None,
+    viewer_id: str | None = None,
     get_shared_thread_fn: Any = None,
     get_replay_thread_data_fn: Any = None,
     observe_replay_stream_fn: Any = None,
@@ -4530,7 +4585,9 @@ async def build_public_replay_response(
     no_store_headers = {"Cache-Control": "no-store"}
     try:
         try:
-            thread = await get_shared_thread_fn(share_token)
+            thread = await get_shared_thread_fn(
+                share_token, viewer_id=viewer_id, require_session=True
+            )
         except HTTPException as exc:
             hdrs = dict(exc.headers or {})
             hdrs.setdefault("Cache-Control", "no-store")

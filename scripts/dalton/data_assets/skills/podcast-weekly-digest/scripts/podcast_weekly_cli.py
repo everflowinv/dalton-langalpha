@@ -28,6 +28,7 @@ from pathlib import Path
 VERSION = "2.0.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG = SCRIPT_DIR.parent / "references" / "channels.json"
+MODEL_CONFIG = SCRIPT_DIR.parent / "references" / "config.json"
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 
 
@@ -99,7 +100,6 @@ API_SUBMIT = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/submit"
 API_QUERY = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/query"
 RESOURCE_ID = "volc.seedasr.auc"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-GEMINI_FALLBACK_TEXT_MODEL = "gemini-4-neon"
 DALTON_PARALLEL = 3
 WINDOW_SEC = 720          # 12 分钟一段：实测一次视频判人约 68 秒、6.5 万 token
 ASR_POLL_MAX = 3600
@@ -160,6 +160,31 @@ def gemini_key() -> str:
 
 def channels() -> dict:
     return read_json(CONFIG)
+
+
+def model_config() -> dict[str, str]:
+    try:
+        data = read_json(MODEL_CONFIG)
+    except Exception as exc:  # noqa: BLE001
+        raise SkillError(
+            f"无法解析模型配置 {MODEL_CONFIG}: {exc}",
+            "检查 references/config.json 的 JSON 格式",
+        ) from exc
+    if not isinstance(data, dict):
+        raise SkillError(f"缺少或无法读取模型配置: {MODEL_CONFIG}", "检查 references/config.json")
+    models = data.get("models")
+    if not isinstance(models, dict):
+        raise SkillError(f"模型配置缺少 models 字段: {MODEL_CONFIG}", "在 references/config.json 配置 models")
+    out: dict[str, str] = {}
+    for key in ("video_model", "text_model", "gemini_fallback_text_model"):
+        val = str(models.get(key) or "").strip()
+        if not val:
+            raise SkillError(
+                f"模型配置缺少 models.{key}: {MODEL_CONFIG}",
+                f"在 references/config.json 的 models 中设置 {key}",
+            )
+        out[key] = val
+    return out
 
 
 def ledger() -> dict:
@@ -655,15 +680,16 @@ ZH_SCHEMA = {"type": "OBJECT", "properties": {
     "unclear": {"type": "ARRAY", "items": {"type": "STRING"}}}, "required": ["blocks"]}
 
 
-def _gemini_model_for_fallback(model: str, fallback_model: str = GEMINI_FALLBACK_TEXT_MODEL) -> str:
+def _gemini_model_for_fallback(model: str, fallback_model: str | None = None) -> str:
     cleaned = (model or "").strip()
     if not cleaned or cleaned.endswith("-oauth") or "hydrogen" in cleaned:
-        return fallback_model
+        resolved = (fallback_model or "").strip() if fallback_model is not None else ""
+        return resolved or model_config()["gemini_fallback_text_model"]
     return cleaned
 
 
 def stage_translate(vid: str, wd: Path, meta: dict, model: str, backend: str = "dalton",
-                    chunk_words: int = 1200, fallback_model: str = GEMINI_FALLBACK_TEXT_MODEL) -> list[dict]:
+                    chunk_words: int = 1200, fallback_model: str | None = None) -> list[dict]:
     merged = read_json(wd / "merged.json")
     roster = read_json(wd / "turns.json")["roster"]
     rules = (CONFIG.parent / "translation-rules.md").read_text()
@@ -879,6 +905,12 @@ def cmd_list(args):
 
 
 def cmd_pipeline(args):
+    if not args.video_model or not args.text_model:
+        defaults = model_config()
+        if not args.video_model:
+            args.video_model = defaults["video_model"]
+        if not args.text_model:
+            args.text_model = defaults["text_model"]
     if args.video:
         host_map = {c["handle"]: c for c in channels()["channels"]}
         eps = [{"video_id": v, "hosts": host_map.get(args.channel or "", {}).get("hosts", [])} for v in args.video]
@@ -962,6 +994,7 @@ def cmd_self_test(args):
     check("yt-dlp", lambda: need("yt-dlp"))
     check("ffmpeg", lambda: need("ffmpeg"))
     check("channels.json", lambda: f"{len(channels()['channels'])} 个频道")
+    check("config.json", lambda: f"video={model_config()['video_model']} text={model_config()['text_model']}")
     check("translation-rules.md", lambda: f"{len((CONFIG.parent / 'translation-rules.md').read_text())} 字符")
     check("asr-credentials", asr_env)
     check("gemini-key", lambda: "已找到 (GEMINI_API_KEY)" if gemini_key() else "")
@@ -1004,8 +1037,8 @@ def main(argv: list[str] | None = None):
     p.add_argument("--max-episodes", type=int)
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--redo", action="store_true", help="已发布的也重跑")
-    p.add_argument("--video-model", default="gemini-4-neon")
-    p.add_argument("--text-model", default="gemini-4-hydrogen-high-oauth")
+    p.add_argument("--video-model", default=None)
+    p.add_argument("--text-model", default=None)
     p.add_argument("--text-backend", choices=["dalton", "gemini-api"], default="dalton",
                    help="翻译走 Dalton 内部订阅模型接口（默认，失败块退回 Gemini API）或直接走 Gemini API")
     p.set_defaults(func=cmd_pipeline)
@@ -1021,6 +1054,12 @@ def main(argv: list[str] | None = None):
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "pipeline" and (not args.video_model or not args.text_model):
+            defaults = model_config()
+            if not args.video_model:
+                args.video_model = defaults["video_model"]
+            if not args.text_model:
+                args.text_model = defaults["text_model"]
         args.func(args)
     except SkillError as exc:
         emit({"ok": False, "error": str(exc), "hint": exc.hint or "检查参数与环境后重试"}, args.json)

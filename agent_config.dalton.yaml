@@ -95,11 +95,9 @@ subagents:
       model: "grok-4.7-oauth"
 
 # Gemini API + Google Search grounding (OC-5). The backend reads GEMINI_API_KEY from .env.
+# Default model comes from src/dalton/dalton.yaml (web_search.gemini_grounding_model);
+# users can still override via web_search.model in their own config.
 search_api: "gemini_grounding"
-
-# Gemini API + Google Search grounding. Model matches the retired OpenClaw setting.
-web_search:
-  model: gemini-2.5-flash
 
 # Direct xAI Responses x_search. Independent of search_api. Absent means off.
 x_search:

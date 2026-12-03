@@ -14,7 +14,7 @@ the route, across turns and onto the wire.
 from __future__ import annotations
 
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, create_autospec, patch  # DALTON-HOOK(external-share-guard)
 
 import pytest
 import pytest_asyncio
@@ -183,7 +183,17 @@ async def _replay(
     page = ReplayPage(
         lines=[line_of(item) for item in items], first_turn_index=0, has_more=False
     )
+    from src.server.app import share_access  # DALTON-HOOK(external-share-guard)
+
     with (
+        # DALTON-HOOK(external-share-guard): upstream replay-redaction suites share `_replay` with
+        # legacy audience-less allow_files=True fixtures; bypass the two-tier audience gate here
+        # so both test_public_order_privacy and test_public_workspace_id_redaction stay covered.
+        patch.object(
+            share_access,
+            "shared_thread_allows_files",
+            create_autospec(share_access.shared_thread_allows_files, return_value=True),
+        ),
         patch(_THREAD_BY_TOKEN, new=AsyncMock(return_value=thread)),
         patch(
             _REPLAY_DATA,

@@ -27,7 +27,10 @@ from src.server.services.member_grants import (
     MemberGrantError,
     can_hold,
     is_thread_grant,
+    # DALTON-HOOK(external-share-guard): verify file-serve-only member grant separately from thread grant
+    is_thread_serve_grant,
     verify_thread_grant,
+    verify_thread_serve_grant,
 )
 from src.server.services.account import serves_public_links
 from src.server.services.share_audience import (
@@ -52,7 +55,14 @@ logger = logging.getLogger(__name__)
 SHARE_ROOT_PATH_KEY = "root_path"
 
 
-async def get_shared_thread(share_token: str) -> dict[str, Any]:
+async def get_shared_thread(
+    share_token: str,
+    *,
+    # DALTON-HOOK(external-share-guard): verify current member session on organization routes and isolate HTML-preview serve grants
+    viewer_id: str | None = None,
+    require_session: bool | None = None,
+    allow_serve_grant: bool = False,
+) -> dict[str, Any]:
     """Fetch shared thread or raise 404.
 
     Every route a thread token opens starts here, and none of them knows its
@@ -66,6 +76,7 @@ async def get_shared_thread(share_token: str) -> dict[str, Any]:
     access on its next request.
     """
     grant = None
+    is_serve_grant = False
     if is_thread_grant(share_token):
         try:
             grant = await verify_thread_grant(share_token)
@@ -73,13 +84,40 @@ async def get_shared_thread(share_token: str) -> dict[str, Any]:
             logger.info("Refusing shared thread request: %s", e)
             raise HTTPException(status_code=404, detail=LINK_NOT_FOUND) from None
         share_token = grant.share_token
+    # DALTON-HOOK(external-share-guard): accept file-serve-only grant (`tf1.`) strictly on HTML preview serve routes
+    elif allow_serve_grant and is_thread_serve_grant(share_token):
+        try:
+            grant = await verify_thread_serve_grant(share_token)
+        except MemberGrantError as e:
+            logger.info("Refusing shared thread serve request: %s", e)
+            raise HTTPException(status_code=404, detail=LINK_NOT_FOUND) from None
+        share_token = grant.share_token
+        is_serve_grant = True
     thread = await get_thread_by_share_token(share_token)
     if not thread:
         raise HTTPException(status_code=404, detail=LINK_NOT_FOUND)
     owner_id = thread.get("owner_id")
     if thread_audience(get_permissions(thread)) == ORGANIZATION:
+        # DALTON-HOOK(external-share-guard): require current authenticated internal member session on organization share requests
+        from src.dalton.settings import is_dalton_multiuser_auth_enabled
+
+        session_required = (
+            (not is_serve_grant and is_dalton_multiuser_auth_enabled())
+            if require_session is None
+            else require_session
+        )
         if grant is None or not await admits_member(grant.viewer_id, owner_id):
             raise HTTPException(status_code=404, detail=LINK_NOT_FOUND)
+        if session_required:
+            if (
+                viewer_id is None
+                or viewer_id != grant.viewer_id
+                or not await admits_member(viewer_id, owner_id)
+            ):
+                raise HTTPException(status_code=404, detail=LINK_NOT_FOUND)
+        elif viewer_id is not None:
+            if viewer_id != grant.viewer_id or not await admits_member(viewer_id, owner_id):
+                raise HTTPException(status_code=404, detail=LINK_NOT_FOUND)
     elif grant is not None or not await serves_public_links(owner_id):
         raise HTTPException(status_code=404, detail=LINK_NOT_FOUND)
     return thread
@@ -96,12 +134,16 @@ def get_permissions(thread: dict[str, Any]) -> dict[str, Any]:
 get_user_tier = _default_get_user_tier
 
 
-# DALTON-HOOK(monitors): enforce admin-only file access on public shared threads
-# both at enable time and when serving legacy non-admin shared-thread file links.
+# DALTON-HOOK(external-share-guard): allow workspace file access only on organization-audience
+# shared threads owned by internal/admin members; public shares never expose files (including legacy rows).
 async def shared_thread_allows_files(
     thread: dict[str, Any], workspace: dict[str, Any] | None = None
 ) -> bool:
-    """Return True if a shared thread's owner currently satisfies admin-only file-share policy."""
+    """Return True if a shared thread satisfies organization-audience internal-member file-share policy."""
+    # DALTON-HOOK(external-share-guard): reject public/missing-audience shares before single-user shortcut
+    if thread_audience(get_permissions(thread)) != ORGANIZATION:
+        return False
+
     from src.dalton import access_tiers as _access_tiers
     from src.dalton import sharing as _dalton_sharing
 
@@ -132,6 +174,7 @@ async def shared_thread_allows_files(
     for raw in (
         thread.get("user_id"),
         thread.get("owner_user_id"),
+        thread.get("owner_id"),
         workspace.get("user_id") if workspace else None,
     ):
         val = str(raw or "").strip()
@@ -140,7 +183,7 @@ async def shared_thread_allows_files(
     if not owner_candidates:
         return False
     for uid in owner_candidates:
-        if await tier_fn(uid) != "admin":
+        if await tier_fn(uid) not in ("admin", "internal"):
             return False
     return True
 
@@ -161,13 +204,28 @@ class SharedFileTarget:
     workspace: dict[str, Any]
     scope: ShareScope
     work_dir: str
+    # DALTON-HOOK(share-redaction): optional allowlist restricting organization-shared thread files to links in the conversation
+    allowed_paths: frozenset[str] | None = None
+    # DALTON-HOOK(external-share-guard): optional directory scope carried by a `tf1.` HTML preview serve grant
+    serve_scope_dir: str | None = None
 
     @property
     def workspace_id(self) -> str:
         return self.scope.workspace_id
 
     def visible(self, client_path: str) -> bool:
-        return shared_path_visible(self.scope, client_path)
+        if not shared_path_visible(self.scope, client_path):
+            return False
+        # DALTON-HOOK(external-share-guard): restrict `tf1.` preview grants to the HTML file's directory and subdirectories
+        if self.serve_scope_dir is not None and self.serve_scope_dir:
+            if client_path != self.serve_scope_dir and not client_path.startswith(
+                f"{self.serve_scope_dir}/"
+            ):
+                return False
+        # DALTON-HOOK(share-redaction): enforce thread-referenced file allowlist when present
+        if self.allowed_paths is not None:
+            return client_path in self.allowed_paths
+        return True
 
 
 async def _serving_workspace(workspace_id: str) -> tuple[dict[str, Any], str]:
@@ -203,6 +261,10 @@ async def resolve_shared_files(
     *,
     require_files: bool = False,
     require_download: bool = False,
+    # DALTON-HOOK(external-share-guard): forward authenticated viewer session and serve-grant scope to get_shared_thread
+    viewer_id: str | None = None,
+    require_session: bool | None = None,
+    allow_serve_grant: bool = False,
 ) -> SharedFileTarget:
     """Resolve a share token to the thread, workspace, scope and serve root.
 
@@ -216,7 +278,21 @@ async def resolve_shared_files(
     caller which of its checks failed, and the computer root is not a fallback
     for a folder nobody could read.
     """
-    thread = await get_shared_thread(share_token)
+    serve_scope_dir: str | None = None
+    # DALTON-HOOK(external-share-guard): extract directory scope from verified `tf1.` preview serve grants
+    if allow_serve_grant and is_thread_serve_grant(share_token):
+        try:
+            serve_scope_dir = (await verify_thread_serve_grant(share_token)).scope_dir
+        except MemberGrantError as e:
+            logger.info("Refusing shared thread serve request: %s", e)
+            raise HTTPException(status_code=404, detail=LINK_NOT_FOUND) from None
+
+    thread = await get_shared_thread(
+        share_token,
+        viewer_id=viewer_id,
+        require_session=require_session,
+        allow_serve_grant=allow_serve_grant,
+    )
     perms = get_permissions(thread)
 
     # DALTON-HOOK(share-redaction): enforce effective allow_files/allow_download before file access
@@ -230,9 +306,20 @@ async def resolve_shared_files(
     # DALTON-HOOK(share-redaction): re-verify effective permissions with resolved workspace owner
     await enforce_shared_file_permissions(thread, workspace, require_files=require_files, require_download=require_download)
 
+    # DALTON-HOOK(share-redaction): restrict organization-shared thread file access to links present in the thread
+    from src.dalton.share_referenced_files import resolve_thread_allowed_paths
+
+    allowed_paths = await resolve_thread_allowed_paths(thread, workspace, work_dir)
+
     raw_root = perms.get(SHARE_ROOT_PATH_KEY) or ""
     if not raw_root:
-        return SharedFileTarget(workspace, ShareScope(workspace_id, ""), work_dir)
+        return SharedFileTarget(
+            workspace,
+            ShareScope(workspace_id, ""),
+            work_dir,
+            allowed_paths=allowed_paths,
+            serve_scope_dir=serve_scope_dir,
+        )
     root_path = contained_relative_path(
         str(raw_root), work_dir, previous_dir_names_of(workspace)
     )
@@ -242,7 +329,13 @@ async def resolve_shared_files(
             f"{SHARE_ROOT_PATH_KEY}; refusing file access"
         )
         raise HTTPException(status_code=404, detail="File not found")
-    return SharedFileTarget(workspace, ShareScope(workspace_id, root_path), work_dir)
+    return SharedFileTarget(
+        workspace,
+        ShareScope(workspace_id, root_path),
+        work_dir,
+        allowed_paths=allowed_paths,
+        serve_scope_dir=serve_scope_dir,
+    )
 
 
 @dataclass(frozen=True)

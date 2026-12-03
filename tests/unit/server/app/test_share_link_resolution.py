@@ -202,15 +202,35 @@ async def test_non_code_token_falls_through_to_thread_rules():
 
 
 async def test_a_thread_token_still_opens_its_subtree():
-    thread = {
+    # DALTON-HOOK(external-share-guard): two-tier sharing denies files on public/audience-less threads
+    # even in single-user mode; subtree containment applies to organization shares.
+    public_thread = {
         "conversation_thread_id": "thread-fake-1",
         "workspace_id": WS_ID,
         "share_permissions": {"allow_files": True, "root_path": "out"},
         "owner_id": "owner-1",
     }
     with (
-        patch(_ACCESS_THREAD, AsyncMock(return_value=thread)),
+        patch(_ACCESS_THREAD, AsyncMock(return_value=public_thread)),
         patch(_ACCESS_WS, AsyncMock(return_value=_workspace())),
+    ):
+        with pytest.raises(HTTPException) as exc_pub:
+            await resolve_shared_files("share_abc123", require_files=True)
+    assert exc_pub.value.status_code == 403
+
+    org_thread = {
+        "conversation_thread_id": "thread-fake-1",
+        "workspace_id": WS_ID,
+        "share_permissions": {"audience": "organization", "allow_files": True, "root_path": "out"},
+        "owner_id": "owner-1",
+    }
+    with (
+        patch("src.server.app.share_access.get_shared_thread", AsyncMock(return_value=org_thread)),
+        patch(_ACCESS_WS, AsyncMock(return_value=_workspace())),
+        patch(
+            "src.dalton.share_referenced_files.resolve_thread_allowed_paths",
+            AsyncMock(return_value=frozenset({"out/report.html", "report.html"})),
+        ),
     ):
         target = await resolve_shared_files("share_abc123", require_files=True)
     assert target.visible("out/report.html")
@@ -330,10 +350,11 @@ async def test_metadata_thread_token_answers_the_thread():
     body = resp.json()
     assert body["kind"] == "thread"
     assert body["thread_id"] == "thread-fake-1"
-    assert body["permissions"] == {"allow_files": True, "allow_download": False}
-    assert body["root_dir"] == "/home/dev/langalpha"
-    assert body["previous_root_dirs"] == ["/home/old/langalpha"]
-    assert body["dir_name"] == "NVDA"
+    # DALTON-HOOK(external-share-guard): public/missing-audience shares never expose files or workspace paths
+    assert body["permissions"] == {"allow_files": False, "allow_download": False}
+    assert body["root_dir"] is None
+    assert body["previous_root_dirs"] == []
+    assert body["dir_name"] is None
     assert "previous_dir_names" not in body
     link.assert_not_awaited()
 

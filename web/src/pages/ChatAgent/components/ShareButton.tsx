@@ -29,18 +29,13 @@ export default function ShareButton({ threadId, initialIsShared = false, workspa
   // load's answer stands in until it arrives.
   const { data } = useThreadShareStatus(threadId);
   const isShared = data ? data.is_shared === true : initialIsShared;
-  // DALTON-HOOK(external-share-guard): external members cannot start new public shares, only close existing ones; unknown identity stays disabled unless stopping an active share
+  // DALTON-HOOK(external-share-guard): external members may create public thread shares; unknown identity stays disabled unless stopping an active share
   const identity = useCallerIdentity();
-  const isExternal = identity.isExternal;
   const isIdentityUnknown = identity.status !== 'ready';
   const { data: sharedLinks } = useSharedLinks(
-    isExternal || isIdentityUnknown ? workspaceId : null,
+    isIdentityUnknown ? workspaceId : null,
   );
   const hasActiveShare = isShared || Boolean(sharedLinks?.length);
-
-  if (isExternal && !hasActiveShare) {
-    return null;
-  }
 
   const triggerDisabled = isIdentityUnknown && !hasActiveShare;
 

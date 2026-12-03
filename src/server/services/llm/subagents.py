@@ -640,7 +640,26 @@ def card_model(model_pref: dict, client: Any, name: str) -> RunModel | None:
     if not provider:
         return None
     effort = run_effort(client, runs)
-    return {"id": runs, "provider": provider, **({"effort": effort} if effort else {})}
+    display_name: str | None = None
+    # DALTON-HOOK(subagent-actual-model): attach derived display_name (and Antigravity
+    # effort) on admission model when the catalog entry lacks a visible display_name.
+    try:
+        from src.dalton.llm.antigravity_series import resolve_catalog_model_display
+
+        _, effort, display_name = resolve_catalog_model_display(
+            runs,
+            provider=provider,
+            effort=effort,
+            only_when_catalog_lacks_visible_name=True,
+        )
+    except Exception:
+        pass
+    return {
+        "id": runs,
+        "provider": provider,
+        **({"effort": effort} if effort else {}),
+        **({"display_name": display_name} if display_name else {}),
+    }
 
 
 def _serving_provider(model_pref: dict, name: str) -> str | None:

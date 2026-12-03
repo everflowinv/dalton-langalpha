@@ -996,3 +996,31 @@ def test_tool_description_mentions_card_precheck_and_same_report_run_id() -> Non
     desc = _tool().description
     assert "card_invalid" in desc
     assert "report_run_id" in desc
+
+
+@pytest.mark.asyncio
+async def test_submit_merges_per_target_rejection_results_from_refreshed_status(
+    storage: SimpleNamespace,
+) -> None:
+    failed_results = [
+        {
+            "target": "feishu:chat:oc_saved",
+            "status": "failed",
+            "error_code": "unavailable",
+            "attempt_count": 1,
+            "platform_error_code": "200621",
+            "error_message": "ErrCode: 200621; ErrMsg: parse card json err",
+        }
+    ]
+    storage.status.return_value = {
+        **_REFRESH_PENDING,
+        "report_run_id": _REPORT,
+        "status": "failed",
+        "delivery_confirmed": False,
+        "results": failed_results,
+    }
+    res = await _invoke(_submit_args(report_run_id=_REPORT))
+    assert res["ok"] is True
+    assert res["status"] == "failed"
+    assert res["delivery_confirmed"] is False
+    assert res["results"] == failed_results

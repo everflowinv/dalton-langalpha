@@ -40,6 +40,8 @@ export interface SharedThreadMetadata {
   /** A member's grant, which stands in for the token on the replay and file
    *  routes; renewed through this read before `expires_in` runs out. */
   grant?: string;
+  /** DALTON-HOOK(external-share-guard): optional directory-scoped file-serve-only grant (`tf1.`) for HTML preview when a target path was requested. */
+  serve_grant?: string;
   expires_in?: number;
 }
 
@@ -162,13 +164,27 @@ export async function getSharedMetadata(
  * download endpoint is gated on `allow_download` rather than `allow_files`,
  * so its 403 names that.
  */
+// DALTON-HOOK(external-share-guard): attach active session bearer on organization member-grant requests
+function needsMemberAuth(tokenOrUrl: string): boolean {
+  return /^(?:t1|tf1)\./.test(tokenOrUrl) || /\/shared\/(?:t1|tf1)\./.test(tokenOrUrl);
+}
+
+async function memberAuthHeaders(tokenOrUrl: string): Promise<Record<string, string>> {
+  return needsMemberAuth(tokenOrUrl) ? getAuthHeaders() : {};
+}
+
 async function served(
   url: string,
   verb: 'load' | 'read' | 'download' = 'load',
   signal?: AbortSignal,
 ): Promise<Response> {
   // DALTON-HOOK(share-redaction): bypass browser HTTP cache on public served file requests
-  const res = await fetch(url, { cache: 'no-store', ...(signal ? { signal } : {}) });
+  const headers = await memberAuthHeaders(url);
+  const res = await fetch(url, {
+    cache: 'no-store',
+    ...(Object.keys(headers).length ? { headers } : {}),
+    ...(signal ? { signal } : {}),
+  });
   if (res.ok) return res;
   if (res.status === 403) {
     throw sharedFileError(403, verb === 'download' ? 'File download not permitted' : 'File access not permitted');
@@ -267,8 +283,11 @@ export async function replaySharedThread(
   const params = new URLSearchParams();
   if (beforeTurn != null) params.set('before_turn', String(beforeTurn));
   const query = params.toString() ? `?${params}` : '';
+  // DALTON-HOOK(external-share-guard): attach active session bearer when replaying organization member-grant threads
+  const headers = await memberAuthHeaders(shareToken);
   const res = await fetch(`${baseURL}/api/v1/public/shared/${shareToken}/replay${query}`, {
     cache: 'no-store',
+    ...(Object.keys(headers).length ? { headers } : {}),
     ...(signal ? { signal } : {}),
   });
   if (!res.ok) throw new Error(`Failed to replay shared thread (${res.status})`);
@@ -320,8 +339,11 @@ export async function getSharedFiles(
 ): Promise<SharedFileListResponse> {
   const params = new URLSearchParams({ path });
   // DALTON-HOOK(share-redaction): bypass browser HTTP cache on public file list requests
+  // DALTON-HOOK(external-share-guard): attach active session bearer on organization member-grant file listing
+  const headers = await memberAuthHeaders(shareToken);
   const res = await fetch(`${baseURL}/api/v1/public/shared/${shareToken}/files?${params}`, {
     cache: 'no-store',
+    ...(Object.keys(headers).length ? { headers } : {}),
     ...(opts?.signal ? { signal: opts.signal } : {}),
   });
   if (!res.ok) {
@@ -329,6 +351,36 @@ export async function getSharedFiles(
     throw sharedFileError(res.status, `Failed to list shared files (${res.status})`);
   }
   return res.json() as Promise<SharedFileListResponse>;
+}
+
+export interface SharedServeGrantResponse {
+  grant: string;
+  prefix: string;
+  expires_in: number;
+}
+
+/**
+ * DALTON-HOOK(external-share-guard): mint a 10-minute directory-scoped `tf1.` grant
+ * for previewing one allowed HTML file in an organization-shared thread.
+ */
+export async function mintSharedServeGrant(
+  shareToken: string,
+  path: string,
+  opts?: { signal?: AbortSignal },
+): Promise<SharedServeGrantResponse> {
+  const authHeaders = await memberAuthHeaders(shareToken);
+  const res = await fetch(`${baseURL}/api/v1/public/shared/${encodeURIComponent(shareToken)}/files/serve-grant`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
+    body: JSON.stringify({ path }),
+    cache: 'no-store',
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  if (!res.ok) {
+    if (res.status === 403) throw sharedFileError(res.status, 'File access not permitted');
+    throw sharedFileError(res.status, `Failed to mint shared HTML serve grant (${res.status})`);
+  }
+  return res.json() as Promise<SharedServeGrantResponse>;
 }
 
 /**
@@ -341,9 +393,11 @@ export async function resolveSharedFile(
   opts?: { signal?: AbortSignal }, // DALTON-HOOK(share-redaction)
 ): Promise<FileRefResolution> {
   // DALTON-HOOK(share-redaction): bypass browser HTTP cache and forward AbortSignal on public file resolve requests
+  // DALTON-HOOK(external-share-guard): attach active session bearer on organization member-grant file resolve
+  const authHeaders = await memberAuthHeaders(shareToken);
   const res = await fetch(`${baseURL}/api/v1/public/shared/${shareToken}/files/resolve`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify({ candidates, recent_writes: recentWrites }),
     cache: 'no-store',
     ...(opts?.signal ? { signal: opts.signal } : {}),

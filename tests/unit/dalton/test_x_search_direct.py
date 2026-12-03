@@ -662,3 +662,54 @@ async def test_media_flags_are_forwarded_only_when_set(
     await tool.coroutine(query="NVDA", enable_video_understanding=False)
     assert len(seen) == 3
     assert cache.sets[0][0] != cache.sets[2][0]
+
+
+@pytest.mark.asyncio
+async def test_x_search_model_reads_from_dalton_config_and_uses_settings_default_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton.settings import DaltonConfig, DaltonWebSearchConfig, get_dalton_config
+    from src.dalton.web_search.x_search_direct import configured_x_search_model
+
+    assert configured_x_search_model() == "grok-4.3"
+    assert X_SEARCH_MODEL == "grok-4.3"
+
+    base_cfg = get_dalton_config()
+    custom_cfg = base_cfg.model_copy(
+        update={
+            "web_search": DaltonWebSearchConfig(
+                x_search_model="grok-custom-test",
+                gemini_grounding_model=base_cfg.web_search.gemini_grounding_model,
+            )
+        }
+    )
+    monkeypatch.setattr("src.dalton.settings.get_dalton_config", lambda: custom_cfg)
+    assert configured_x_search_model() == "grok-custom-test"
+
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=_sample())
+
+    cache = _Cache()
+    cache.install(monkeypatch)
+    tool = build_direct_x_search_tool(
+        client=DirectXSearchClient(token=TOKEN, transport=httpx.MockTransport(handler))
+    )
+    await tool.coroutine(query="NVDA custom model")
+    assert seen_bodies[0]["model"] == "grok-custom-test"
+
+    # Missing web_search key (or blank value) in dalton.yaml falls back to settings default
+    for missing_cfg in (
+        DaltonConfig.model_validate({}),
+        DaltonConfig.model_validate({"web_search": {}}),
+        DaltonConfig.model_validate({"web_search": {"x_search_model": ""}}),
+    ):
+        monkeypatch.setattr("src.dalton.settings.get_dalton_config", lambda c=missing_cfg: c)
+        assert configured_x_search_model() == "grok-4.3"
+
+    content, artifact = await tool.coroutine(query="NVDA default model fallback")
+    assert seen_bodies[1]["model"] == "grok-4.3"
+    assert "X 搜索暂不可用" not in content
+    assert artifact.get("provider") == "xai"

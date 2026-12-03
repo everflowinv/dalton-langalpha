@@ -318,8 +318,8 @@ export async function fetchControlledMediaBlob(
 
   // Public controlled media
   const parsed = classifyControlledMediaUrl(src);
-  const token = options.shareToken ?? (parsed?.kind === 'public' ? parsed.shareToken : '');
-  const scope = buildSharedImageScope(token, options.allowFiles ?? true);
+  const cacheToken = options.shareToken ?? (parsed?.kind === 'public' ? parsed.shareToken : '');
+  const scope = buildSharedImageScope(cacheToken, options.allowFiles ?? true);
   const cached = getScopedImageUrl(scope, resolvedUrl);
   if (cached) {
     return cached;
@@ -328,10 +328,14 @@ export async function fetchControlledMediaBlob(
   const { epoch, signal: scopedSignal } = beginScopedImageRead(scope);
   const { signal: effectiveSignal, cleanup } = mergeSignals(scopedSignal, options.signal);
   try {
+    const urlToken = parsed?.kind === 'public' ? parsed.shareToken : '';
+    const memberHeaders =
+      urlToken.startsWith('t1.') && isTrustedApiOrigin(resolvedUrl) ? await getAuthHeaders() : undefined;
     const res = await fetch(resolvedUrl, {
       mode: 'cors',
       cache: 'no-store',
       credentials: 'omit',
+      ...(memberHeaders && Object.keys(memberHeaders).length ? { headers: memberHeaders } : {}),
       signal: effectiveSignal,
     });
     if (!res.ok) {

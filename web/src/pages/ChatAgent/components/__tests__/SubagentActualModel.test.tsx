@@ -12,6 +12,8 @@ import { MemoryRouter } from 'react-router';
 import { queryKeys } from '@/lib/queryKeys';
 import type { ModelsResponse } from '@/api/model';
 import type { RunModel } from '@/types/chat';
+import { ChatInputModelMenu } from '@/components/ui/chat-input.modelMenu';
+import { buildSeriesCatalog, resolveSelectorModelDisplay } from '@/lib/antigravitySeries';
 import { RouteLeaveGuardContext } from '../../contexts/RouteLeaveGuardContext';
 
 vi.mock('../Markdown', () => ({
@@ -31,7 +33,7 @@ import {
   type WorkflowRunState,
 } from '../../session/subagents/workflowRunState';
 import { putTaskRun, taskRunFromWire, type TaskRunIndex } from '../../session/subagents/taskRuns';
-import { resolveSubagentDisplayModel, resolveSubagentModelValue } from '../../utils/runModel';
+import { parseRunModel, resolveSubagentDisplayModel, resolveSubagentModelValue } from '../../utils/runModel';
 import { describeMember } from '../messageList/subagentRun/model';
 import { SubagentRow } from '../messageList/subagentRun/SubagentRow';
 import { taskRoster } from '../chatView/delegatedWork';
@@ -107,20 +109,23 @@ describe('SubagentStatusBar — model display via upstream ModelAvatar / ModelNa
     expect(label).not.toHaveTextContent('internal-hidden-v2');
   });
 
-  it('omits the label and keeps robot avatar when no catalog display name is known', () => {
+  it('falls back to selector naming for retired historical models with only id and provider', () => {
     renderWithCatalog(
       <SubagentStatusBar
         agent={baseAgent}
-        model={{ id: 'internal-hidden-no-name', provider: 'openai' }}
+        model={{ id: 'grok-4.6-oauth', provider: 'xai-oauth' }}
       />,
     );
-    expect(screen.queryByTestId('subagent-bar-model')).toBeNull();
-    expect(screen.getByRole('img')).toHaveClass('subagent-avatar-glyph');
+    const label = screen.getByTestId('subagent-bar-model');
+    expect(within(label).getByText('4.6')).toBeInTheDocument();
+    expect(label).toHaveAttribute('title', 'Grok 4.6');
+    expect(label).not.toHaveTextContent('grok-4.6-oauth');
   });
 
-  it('renders no model label when model is absent (old record or cancelled before call)', () => {
+  it('renders no model label and keeps robot avatar when model is absent (old record or cancelled before call)', () => {
     renderWithCatalog(<SubagentStatusBar agent={baseAgent} />);
     expect(screen.queryByTestId('subagent-bar-model')).toBeNull();
+    expect(screen.getByRole('img')).toHaveClass('subagent-avatar-glyph');
   });
 });
 
@@ -472,5 +477,308 @@ describe('resolveSubagentModelValue, taskRunFromWire & describeMember', () => {
     expect(within(trayModels[0]).getByText('Opus 5.5')).toBeInTheDocument();
     expect(within(trayModels[0]).getByText('High')).toBeInTheDocument();
     trayRender.unmount();
+  });
+
+  it('displays models carrying displayName even when absent from frontend catalog, prefers catalog name, and falls back to selector naming for retired records', () => {
+    const t = ((k: string) => k) as unknown as (key: string) => string;
+
+    // 1. parseRunModel preserves wire display_name on admission model
+    expect(
+      parseRunModel({
+        id: 'gemini-4-hydrogen-high-oauth',
+        provider: 'antigravity-oauth',
+        effort: 'high',
+        display_name: 'Gemini 4 Hydrogen',
+      }),
+    ).toEqual({
+      id: 'gemini-4-hydrogen-high-oauth',
+      provider: 'antigravity-oauth',
+      effort: 'high',
+      displayName: 'Gemini 4 Hydrogen',
+    });
+
+    // 2. Antigravity variant absent from frontend catalog shows via RunModel.displayName
+    const agView = describeMember(
+      {
+        subagentId: 'task:ag1',
+        task: {
+          subagentId: 'task:ag1',
+          description: 'Sany Heavy check',
+          prompt: 'Sany Heavy check',
+          type: 'general-purpose',
+          action: 'init',
+          status: 'completed',
+        },
+      },
+      {
+        toolCalls: 1,
+        tokenUsage: { input: 50, output: 20, total: 70 },
+        startedAtMs: 1_000,
+        finishedAtMs: 3_000,
+        finalModel: {
+          id: 'gemini-4-hydrogen-high-oauth',
+          provider: 'antigravity-oauth',
+          effort: 'high',
+          displayName: 'Gemini 4 Hydrogen',
+        },
+      },
+      { pausing: false, t },
+    );
+    const agRender = renderWithCatalog(<SubagentRow view={agView!} now={4_000} />);
+    const agLabel = within(agRender.container).getByTestId('run-model');
+    expect(within(agLabel).getByText('4 Hydrogen')).toBeInTheDocument();
+    expect(within(agLabel).getByText('High')).toBeInTheDocument();
+    expect(agLabel).toHaveAttribute('title', expect.stringContaining('Gemini 4 Hydrogen'));
+    agRender.unmount();
+
+    // 3. Muse model absent from frontend catalog shows full displayName + effort
+    const museView = describeMember(
+      {
+        subagentId: 'task:muse1',
+        task: {
+          subagentId: 'task:muse1',
+          description: 'Muse research',
+          prompt: 'Muse research',
+          type: 'research',
+          action: 'init',
+          status: 'completed',
+        },
+      },
+      {
+        toolCalls: 1,
+        tokenUsage: { input: 50, output: 20, total: 70 },
+        startedAtMs: 1_000,
+        finishedAtMs: 3_000,
+        finalModel: {
+          id: 'muse-spark-1.3-oauth',
+          provider: 'muse-oauth',
+          effort: 'high',
+          displayName: 'Muse Spark 1.3',
+        },
+      },
+      { pausing: false, t },
+    );
+    const museRender = renderWithCatalog(<SubagentRow view={museView!} now={4_000} />);
+    const museLabel = within(museRender.container).getByTestId('run-model');
+    expect(within(museLabel).getByText('Muse Spark 1.3')).toBeInTheDocument();
+    expect(within(museLabel).getByText('High')).toBeInTheDocument();
+    museRender.unmount();
+
+    // 4. When both frontend catalog display_name and RunModel.displayName exist, catalog name wins
+    const prefView = describeMember(
+      {
+        subagentId: 'task:pref1',
+        task: {
+          subagentId: 'task:pref1',
+          description: 'Catalog preference',
+          prompt: 'Catalog preference',
+          type: 'research',
+          action: 'init',
+          status: 'completed',
+        },
+      },
+      {
+        toolCalls: 1,
+        tokenUsage: { input: 10, output: 5, total: 15 },
+        startedAtMs: 1_000,
+        finishedAtMs: 2_000,
+        finalModel: {
+          id: 'gpt-5.4-fallback',
+          provider: 'openai',
+          displayName: 'Stale Wire Name',
+        },
+      },
+      { pausing: false, t },
+    );
+    const prefRender = renderWithCatalog(<SubagentRow view={prefView!} now={3_000} />);
+    const prefLabel = within(prefRender.container).getByTestId('run-model');
+    expect(prefLabel).toHaveAttribute('title', 'GPT-5.4 Fallback');
+    expect(prefLabel).not.toHaveTextContent('Stale Wire Name');
+    prefRender.unmount();
+
+    // 5. Retired historical record carrying only model ID + provider (absent from catalog, no displayName)
+    //    falls back to selector naming instead of hiding the badge
+    const retiredView = describeMember(
+      {
+        subagentId: 'task:retired1',
+        task: {
+          subagentId: 'task:retired1',
+          description: 'Retired Grok check',
+          prompt: 'Retired Grok check',
+          type: 'research',
+          action: 'init',
+          status: 'completed',
+        },
+      },
+      {
+        toolCalls: 1,
+        tokenUsage: { input: 10, output: 5, total: 15 },
+        startedAtMs: 1_000,
+        finishedAtMs: 2_000,
+        finalModel: { id: 'grok-4.6-oauth', provider: 'xai-oauth' },
+      },
+      { pausing: false, t },
+    );
+    const retiredRender = renderWithCatalog(<SubagentRow view={retiredView!} now={3_000} />);
+    const retiredLabel = within(retiredRender.container).getByTestId('run-model');
+    expect(within(retiredLabel).getByText('4.6')).toBeInTheDocument();
+    expect(retiredLabel).toHaveAttribute('title', 'Grok 4.6');
+    expect(retiredLabel).not.toHaveTextContent('grok-4.6-oauth');
+    retiredRender.unmount();
+  });
+
+  it('renders identical model text in the composer model selector and subagent rows for Antigravity, Muse, and Grok', () => {
+    const t = ((k: string) => k) as unknown as (key: string) => string;
+
+    const antigravitySeries = [
+      {
+        series_id: 'antigravity-oauth:gemini-4-hydrogen',
+        series_prefix: 'gemini-4-hydrogen',
+        provider: 'antigravity-oauth',
+        display_name: 'Gemini 4 Hydrogen',
+        qualified_display_name: 'Gemini 4 Hydrogen (Antigravity)',
+        default_effort: 'high',
+        default_model: 'gemini-4-hydrogen-high-oauth',
+        efforts: ['low', 'medium', 'high', 'xhigh'],
+        variants: {
+          low: 'gemini-4-hydrogen-low-oauth',
+          medium: 'gemini-4-hydrogen-medium-oauth',
+          high: 'gemini-4-hydrogen-high-oauth',
+          xhigh: 'gemini-4-hydrogen-xhigh-oauth',
+        },
+      },
+    ];
+    const catalogMeta: ModelsResponse['model_metadata'] = {
+      'gemini-4-hydrogen-high-oauth': {
+        provider: 'antigravity-oauth',
+        model_id: 'gemini-4-hydrogen-high',
+        reasoning_efforts: ['high'],
+        reasoning_effort_default: 'high',
+      },
+      'muse-wonder-1.0-oauth': {
+        provider: 'muse-oauth',
+        model_id: 'muse-wonder-1.0',
+        reasoning_efforts: ['low', 'medium', 'high'],
+        reasoning_effort_default: 'high',
+      },
+      'grok-4.7-oauth': {
+        provider: 'xai-oauth',
+        model_id: 'grok-4.7',
+        display_name: 'Grok 4.7',
+        reasoning_efforts: ['low', 'medium', 'high'],
+        reasoning_effort_default: 'high',
+      },
+    };
+    const seriesCatalog = buildSeriesCatalog(antigravitySeries);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(queryKeys.models.all, {
+      model_metadata: catalogMeta,
+      antigravity_series: antigravitySeries,
+      provider_catalog: [],
+    } satisfies Partial<ModelsResponse>);
+
+    const visibleText = (el: HTMLElement): string => {
+      const clone = el.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll('.sr-only').forEach((n) => n.remove());
+      return (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+    };
+
+    const cases: Array<{ id: string; provider: string; effort: string; expectedFull: string }> = [
+      {
+        id: 'gemini-4-hydrogen-high-oauth',
+        provider: 'antigravity-oauth',
+        effort: 'high',
+        expectedFull: 'Gemini 4 Hydrogen',
+      },
+      {
+        id: 'muse-wonder-1.0-oauth',
+        provider: 'muse-oauth',
+        effort: 'high',
+        expectedFull: 'Muse Wonder 1.0',
+      },
+      {
+        id: 'grok-4.7-oauth',
+        provider: 'xai-oauth',
+        effort: 'high',
+        expectedFull: 'Grok 4.7',
+      },
+    ];
+
+    for (const c of cases) {
+      const resolved = resolveSelectorModelDisplay(c.id, {
+        seriesCatalog,
+        rawMetadata: catalogMeta,
+        metadata: catalogMeta,
+        customModels: [],
+      });
+      expect(resolved.name).toBe(c.expectedFull);
+
+      // Composer model selector pill
+      const selectorRender = render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter>
+            <ChatInputModelMenu
+              selectedModel={c.id}
+              displayName={resolved.name}
+              metadata={catalogMeta}
+              payers={{}}
+              groups={[]}
+              favorites={[]}
+              recent={[]}
+              rowStatus={() => ({})}
+              onToggleFavorite={() => undefined}
+              onSelectModel={() => undefined}
+              dropdownDirection="up"
+              container={null}
+              tuning={{
+                reasoningEffort: resolved.seriesEffort ?? c.effort,
+                defaultEffort: c.effort,
+                onReasoningEffortChange: () => undefined,
+                fastMode: null,
+                onFastModeChange: () => undefined,
+                reasoningEfforts: resolved.seriesEffort ? ['low', 'medium', 'high', 'xhigh'] : undefined,
+              }}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      const pill = selectorRender.container.querySelector('[data-pill="model"]') as HTMLElement;
+      const selectorVisible = visibleText(pill);
+      selectorRender.unmount();
+
+      // Subagent row (even without backend displayName on the wire, frontend selector rule matches)
+      const view = describeMember(
+        {
+          subagentId: `task:${c.id}`,
+          task: {
+            subagentId: `task:${c.id}`,
+            description: `Run on ${c.id}`,
+            prompt: `Run on ${c.id}`,
+            type: 'general-purpose',
+            action: 'init',
+            status: 'completed',
+          },
+        },
+        {
+          toolCalls: 1,
+          tokenUsage: { input: 20, output: 10, total: 30 },
+          startedAtMs: 1_000,
+          finishedAtMs: 2_000,
+          finalModel: { id: c.id, provider: c.provider, effort: c.effort },
+        },
+        { pausing: false, t },
+      );
+      const rowRender = render(
+        <QueryClientProvider client={qc}>
+          <SubagentRow view={view!} now={3_000} />
+        </QueryClientProvider>,
+      );
+      const rowModel = within(rowRender.container).getByTestId('run-model');
+      const rowVisible = visibleText(rowModel);
+      expect(rowVisible).toBe(selectorVisible);
+      expect(rowModel).toHaveAttribute('title', expect.stringContaining(c.expectedFull));
+      rowRender.unmount();
+    }
   });
 });

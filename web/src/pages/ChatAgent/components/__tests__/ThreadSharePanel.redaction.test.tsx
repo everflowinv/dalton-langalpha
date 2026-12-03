@@ -158,10 +158,10 @@ describe('ThreadSharePanel redaction summary, boundary notice, and audience prev
     ).toBeInTheDocument();
     viewZero.unmount();
 
-    // allow_files=true switches to full-file sharing description
+    // allow_files=true on organization tier switches to full-file sharing description
     h.getThreadShareStatus.mockResolvedValueOnce(
       makeShareStatus({
-        permissions: { allow_files: true, allow_download: false, audience: 'public' },
+        permissions: { allow_files: true, allow_download: false, audience: 'organization' },
         redaction_summary: nonZero,
       }),
     );
@@ -170,6 +170,22 @@ describe('ThreadSharePanel redaction summary, boundary notice, and audience prev
       await screen.findByText('已允许访问工作区文件，交互组件、工具调用、图片与工作区文件将一并展示'),
     ).toBeInTheDocument();
     viewFiles.unmount();
+
+    // Legacy public share with allow_files=true still renders text-only redacted boundary
+    h.getThreadShareStatus.mockResolvedValueOnce(
+      makeShareStatus({
+        permissions: { allow_files: true, allow_download: true, audience: 'public' },
+        redaction_summary: nonZero,
+      }),
+    );
+    const viewLegacyPub = renderWithProviders(<ThreadSharePanel threadId="th-legacy-pub" open={true} />);
+    expect(
+      await screen.findByText('公开链接仅分享对话文字，工作区文件仅在「内部人可见」下开放。'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('将自动隐藏本对话中的 2 个交互组件（显示通用占位）、9 次工具调用与思考过程、3 张图片及 1 个附件'),
+    ).toBeInTheDocument();
+    viewLegacyPub.unmount();
 
     // English boundary copy
     await i18n.changeLanguage('en-US');

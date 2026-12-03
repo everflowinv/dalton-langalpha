@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 ANTIGRAVITY_PROVIDER = "antigravity-oauth"
+MUSE_PROVIDER = "muse-oauth"
 
 # Single source of truth for Antigravity upstream vendor quota pools
 # (user decision 2026-11-21: models from the same vendor under one Antigravity
@@ -484,3 +485,133 @@ def quota_cooldown_target(
             return ("vendor", vendor)
 
     return ("model", model_name)
+
+
+def _lookup_catalog_entry(model_config: Any, key: str) -> Mapping[str, Any] | None:
+    """Safely look up a model entry from a ``ModelConfig`` instance or dict."""
+    if not key or model_config is None:
+        return None
+    if isinstance(model_config, Mapping):
+        entry = model_config.get(key)
+        return entry if isinstance(entry, Mapping) else None
+    getter = getattr(model_config, "get_model_config", None)
+    if callable(getter):
+        try:
+            entry = getter(key)
+            return entry if isinstance(entry, Mapping) else None
+        except Exception:
+            return None
+    llm_cfg = getattr(model_config, "llm_config", None)
+    if isinstance(llm_cfg, Mapping):
+        entry = llm_cfg.get(key)
+        return entry if isinstance(entry, Mapping) else None
+    return None
+
+
+def _clean_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return None
+
+
+def resolve_catalog_model_display(
+    key: str,
+    *,
+    provider: str | None = None,
+    effort: str | None = None,
+    display_name: str | None = None,
+    model_config: Any = None,
+    only_when_catalog_lacks_visible_name: bool = False,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve ``(provider, effort, display_name)`` for a catalog model key.
+
+    Reuses ``model_config`` entries and ``antigravity_series`` parsing/formatting
+    rules without maintaining a duplicate name table:
+    - Explicit ``display_name`` on the input or catalog entry wins.
+    - For ``antigravity-oauth`` keys (e.g. ``gemini-4-hydrogen-high-oauth``),
+      derives ``(series_prefix, parsed_effort)`` via ``parse_antigravity_series``,
+      fills missing ``effort`` from the variant suffix, checks any base catalog
+      entry's ``display_name``, and falls back to ``format_series_display_name``.
+    - For ``muse-oauth`` keys whose catalog entry lacks ``display_name``,
+      derives the name from the catalog entry's ``model_id`` (or ``-oauth``-stripped
+      key) via ``format_series_display_name``.
+    - When ``only_when_catalog_lacks_visible_name`` is True (admission ``model``),
+      omits ``display_name`` if the catalog already ships a visible entry with an
+      explicit ``display_name`` (the frontend catalog already carries it).
+    """
+    resolved_provider = _clean_str(provider)
+    resolved_effort = _clean_str(effort)
+    resolved_display = _clean_str(display_name)
+
+    mc = model_config
+    if mc is None:
+        try:
+            from src.llms.llm import LLM
+
+            mc = LLM.get_model_config()
+        except Exception:
+            mc = None
+
+    entry = _lookup_catalog_entry(mc, key)
+    if resolved_provider is None and entry is not None:
+        resolved_provider = _clean_str(entry.get("provider"))
+
+    entry_display = _clean_str(entry.get("display_name")) if entry is not None else None
+    entry_visible = entry.get("visible") is not False if entry is not None else False
+
+    if resolved_provider == ANTIGRAVITY_PROVIDER:
+        parsed = parse_antigravity_series(key)
+        if parsed is not None:
+            series_prefix, parsed_effort = parsed
+            if resolved_effort is None and parsed_effort is not None:
+                resolved_effort = parsed_effort
+            if resolved_display is None:
+                if entry_display is not None:
+                    resolved_display = entry_display
+                else:
+                    base_entry = _lookup_catalog_entry(mc, series_prefix)
+                    base_display = (
+                        _clean_str(base_entry.get("display_name"))
+                        if base_entry is not None
+                        else None
+                    )
+                    resolved_display = base_display or format_series_display_name(series_prefix)
+
+    if resolved_display is None:
+        if entry_display is not None:
+            if not (only_when_catalog_lacks_visible_name and entry_visible):
+                resolved_display = entry_display
+        elif resolved_provider == MUSE_PROVIDER:
+            stem = _clean_str(entry.get("model_id")) if entry is not None else None
+            if stem is None and key.endswith(_OAUTH_SUFFIX):
+                stem = _clean_str(key[: -len(_OAUTH_SUFFIX)])
+            if stem:
+                base_entry = _lookup_catalog_entry(mc, stem)
+                base_display = (
+                    _clean_str(base_entry.get("display_name"))
+                    if base_entry is not None
+                    else None
+                )
+                resolved_display = base_display or format_series_display_name(stem)
+        elif entry is not None:
+            model_id = _clean_str(entry.get("model_id"))
+            if model_id and model_id != key:
+                base_entry = _lookup_catalog_entry(mc, model_id)
+                base_display = (
+                    _clean_str(base_entry.get("display_name"))
+                    if base_entry is not None
+                    else None
+                )
+                if base_display:
+                    resolved_display = base_display
+
+    if (
+        only_when_catalog_lacks_visible_name
+        and _clean_str(display_name) is None
+        and entry_display is not None
+        and entry_visible
+    ):
+        resolved_display = None
+
+    return resolved_provider, resolved_effort, resolved_display
