@@ -40,6 +40,7 @@ from src.dalton.share_redaction import (
     FAILED_TURN_NOTICE,
     IN_PROGRESS_TURN_NOTICE,
     MARKET_ALERT_FIXED_NOTICE,
+    REPLAY_UNAVAILABLE_TURN_NOTICE,
     SAFE_NOTIFICATION_FIELDS,
     TOOLS_ONLY_TURN_NOTICE,
     WAKEUP_FIXED_NOTICE,
@@ -817,3 +818,294 @@ def test_nested_thinking_blocks_stripped_by_depth_in_cold_projection() -> None:
     assert "OUTER_MODE_LEAK_02" not in out_dump
     assert "TOOL_LEAK_03" not in out_dump
     assert "最终安全结论：营收同比增长 20%。" in out_dump
+
+
+def test_strict_redactor_emits_redacted_user_message_for_system_report_back_turns() -> None:
+    """Report-back (query_type='system') turns emit a redacted user_message so replay pairs render."""
+    tid = str(uuid.uuid4())
+    lines = [
+        line_of(
+            {
+                "event": "user_message",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 0,
+                    "content": "请调研中国消费细分领域",
+                    "timestamp": "2026-12-03T01:00:00Z",
+                    "metadata": {"msg_type": "ptc", "workspace_id": "SECRET_WS_00"},
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "message_chunk",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 0,
+                    "agent": "main",
+                    "id": "m-0",
+                    "role": "assistant",
+                    "content": "已派发子任务，完成后汇报。",
+                    "content_type": "text",
+                    "phase": "final_answer",
+                },
+            }
+        ),
+        # Turn 1: completed report-back turn (query_type='system') with sensitive prompt/metadata
+        line_of(
+            {
+                "event": "user_message",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 1,
+                    "query_type": "system",
+                    "content": (
+                        "<system>Background subagent task-SECRET_TASK_01 in workspace "
+                        "SECRET_WS_01 (thread SECRET_DISPATCHED_THREAD_01) finished.</system>"
+                    ),
+                    "timestamp": "2026-12-03T01:10:00Z",
+                    "run_id": "SECRET_RUN_ID_01",
+                    "report_run_id": "SECRET_REPORT_RUN_01",
+                    "run_completed_at": "2026-12-03T01:11:30Z",
+                    "metadata": {
+                        "msg_type": "ptc",
+                        "workspace_id": "SECRET_WS_01",
+                        "user_id": "SECRET_USER_01",
+                        "order_decisions": [{"attempt_id": "SECRET_ORDER_01"}],
+                        "report_source": {
+                            "kind": "task",
+                            "task_id": "SECRET_TASK_01",
+                            "display_id": "Task-SECRET",
+                            "description": "SECRET_TASK_DESC_01",
+                            "workspace_name": "SECRET_WS_NAME_01",
+                            "failed": False,
+                        },
+                    },
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "tool_calls",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 1,
+                    "agent": "main",
+                    "tool_calls": [{"id": "c-rb-1", "name": "Read", "args": {"file_path": "SECRET_FILE_01"}}],
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "message_chunk",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 1,
+                    "agent": "main",
+                    "id": "m-1",
+                    "role": "assistant",
+                    "content": "第二版定稿已完成，见 [完整报告](/api/v1/workspaces/SECRET_WS_01/files/report.md)。",
+                    "content_type": "text",
+                    "phase": "final_answer",
+                },
+            }
+        ),
+        # Turn 2: completed tools-only / quiet system turn (no final_answer text)
+        line_of(
+            {
+                "event": "user_message",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 2,
+                    "query_type": "system",
+                    "content": "<system>SECRET_QUIET_SYSTEM_PROMPT_02</system>",
+                    "timestamp": "2026-12-03T01:12:00Z",
+                    "metadata": {"workspace_id": "SECRET_WS_02"},
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "tool_calls",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 2,
+                    "agent": "main",
+                    "tool_calls": [{"id": "c-rb-2", "name": "Read", "args": {"file_path": "SECRET_FILE_02"}}],
+                },
+            }
+        ),
+    ]
+
+    redactor = StrictNoFilesShareRedactor(
+        thread_id=tid,
+        responses_by_turn={
+            0: {"status": "completed"},
+            1: {"status": "completed"},
+            2: {"status": "completed"},
+        },
+    )
+    out = list(redactor.iter_redacted_events(lines))
+    dumped = json.dumps(out, ensure_ascii=False)
+
+    for forbidden in (
+        "SECRET_WS_00",
+        "SECRET_WS_01",
+        "SECRET_WS_02",
+        "SECRET_WS_NAME_01",
+        "SECRET_USER_01",
+        "SECRET_TASK_01",
+        "SECRET_TASK_DESC_01",
+        "SECRET_DISPATCHED_THREAD_01",
+        "SECRET_ORDER_01",
+        "SECRET_RUN_ID_01",
+        "SECRET_REPORT_RUN_01",
+        "SECRET_FILE_01",
+        "SECRET_FILE_02",
+        "SECRET_QUIET_SYSTEM_PROMPT_02",
+        "report_source",
+        "report_run_id",
+        "run_id",
+    ):
+        assert forbidden not in dumped
+
+    t1_events = [e for e in out if e["data"].get("turn_index") == 1]
+    assert [e["event"] for e in t1_events] == ["user_message", "message_chunk"]
+    t1_user = t1_events[0]["data"]
+    assert t1_user["query_type"] == "system"
+    assert t1_user["content"] == ""
+    assert t1_user["metadata"] == {"msg_type": "ptc"}
+    assert t1_user["run_completed_at"] == "2026-12-03T01:11:30Z"
+    assert "第二版定稿已完成" in t1_events[1]["data"]["content"]
+    assert "完整报告" in t1_events[1]["data"]["content"]
+
+    # Turn 2 (empty system turn) emits only its redacted user_message and no TOOLS_ONLY_TURN_NOTICE
+    t2_events = [e for e in out if e["data"].get("turn_index") == 2]
+    assert [e["event"] for e in t2_events] == ["user_message"]
+    assert t2_events[0]["data"]["query_type"] == "system"
+    assert t2_events[0]["data"]["content"] == ""
+    assert TOOLS_ONLY_TURN_NOTICE not in dumped
+
+
+def test_strict_redactor_distinguishes_replay_unavailable_from_failed_turn() -> None:
+    """Completed silent report-back turns hitting replay_unavailable emit no failure notice."""
+    from src.server.services.history.replay import items as replay_items
+    from src.server.services.history.replay import stubs as replay_stubs
+
+    tid = str(uuid.uuid4())
+
+    unavailable_t0 = replay_stubs.unavailable_item(tid)
+    replay_items._enrich(unavailable_t0, tid, 0, "resp-0")
+    unavailable_t1 = replay_stubs.unavailable_item(tid)
+    replay_items._enrich(unavailable_t1, tid, 1, "resp-1")
+
+    lines = [
+        # Turn 0: completed silent report-back turn falling back to replay_unavailable
+        line_of(
+            {
+                "event": "user_message",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 0,
+                    "query_type": "system",
+                    "content": "<system>Quiet report-back SECRET_RB_UNAVAIL_00</system>",
+                    "timestamp": "2026-12-03T01:20:00Z",
+                    "metadata": {
+                        "msg_type": "ptc",
+                        "workspace_id": "SECRET_WS_UNAVAIL_00",
+                        "report_source": {"kind": "task", "task_id": "SECRET_TASK_UNAVAIL_00"},
+                    },
+                },
+            }
+        ),
+        line_of(unavailable_t0),
+        # Turn 1: completed normal user turn falling back to replay_unavailable
+        line_of(
+            {
+                "event": "user_message",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 1,
+                    "content": "请总结最新财报要点",
+                    "timestamp": "2026-12-03T01:25:00Z",
+                    "metadata": {"msg_type": "ptc"},
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "message_chunk",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 1,
+                    "agent": "main",
+                    "role": "assistant",
+                    "content": "SECRET_PARTIAL_UNAVAIL_01",
+                    "content_type": "text",
+                    "phase": "final_answer",
+                },
+            }
+        ),
+        line_of(unavailable_t1),
+        # Turn 2: real runtime failure still emits FAILED_TURN_NOTICE
+        line_of(
+            {
+                "event": "user_message",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 2,
+                    "content": "执行失败的请求",
+                    "timestamp": "2026-12-03T01:30:00Z",
+                    "metadata": {"msg_type": "ptc"},
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "error",
+                "data": {
+                    "thread_id": tid,
+                    "turn_index": 2,
+                    "agent": "main",
+                    "type": "workflow_error",
+                    "error": "model execution failed",
+                },
+            }
+        ),
+    ]
+
+    redactor = StrictNoFilesShareRedactor(
+        thread_id=tid,
+        responses_by_turn={
+            0: {"status": "completed"},
+            1: {"status": "completed"},
+            2: {"status": "error"},
+        },
+    )
+    out = list(redactor.iter_redacted_events(lines))
+    dumped = json.dumps(out, ensure_ascii=False)
+
+    for forbidden in (
+        "SECRET_RB_UNAVAIL_00",
+        "SECRET_WS_UNAVAIL_00",
+        "SECRET_TASK_UNAVAIL_00",
+        "SECRET_PARTIAL_UNAVAIL_01",
+    ):
+        assert forbidden not in dumped
+
+    # Turn 0 (completed silent report-back + replay_unavailable): only redacted system user_message, no failure/status chunk
+    t0_events = [e for e in out if e["data"].get("turn_index") == 0]
+    assert [e["event"] for e in t0_events] == ["user_message"]
+    assert t0_events[0]["data"]["query_type"] == "system"
+    assert t0_events[0]["data"]["content"] == ""
+
+    # Turn 1 (completed normal user turn + replay_unavailable): neutral replay-unavailable notice, NOT FAILED_TURN_NOTICE
+    t1_events = [e for e in out if e["data"].get("turn_index") == 1]
+    assert [e["event"] for e in t1_events] == ["user_message", "message_chunk"]
+    assert t1_events[1]["data"]["content"] == REPLAY_UNAVAILABLE_TURN_NOTICE
+    assert t1_events[1]["data"]["content"] != FAILED_TURN_NOTICE
+
+    # Turn 2 (real error): still emits FAILED_TURN_NOTICE
+    t2_events = [e for e in out if e["data"].get("turn_index") == 2]
+    assert [e["event"] for e in t2_events] == ["user_message", "message_chunk"]
+    assert t2_events[1]["data"]["content"] == FAILED_TURN_NOTICE
