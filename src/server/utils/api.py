@@ -283,9 +283,11 @@ async def get_optional_user_id(
         elif HOST_MODE == "oss":
             # DALTON-HOOK(standalone-core): dispatch local/invalid Dalton auth modes before upstream OSS owner check
             # DALTON-HOOK(share-redaction): treat remote/proxied unkeyed OSS requests as anonymous on optional auth
+            # DALTON-HOOK(mcp-gateway): reject dmcp_ PAT Bearer before entering single-user OSS local owner branch
             from src.dalton.auth.dispatch import (
                 dispatch_oss_optional_user_id,
                 is_trusted_oss_local_owner,
+                reject_mcp_pat_bearer,
             )
             from src.dalton.settings import get_dalton_auth_mode
 
@@ -293,15 +295,17 @@ async def get_optional_user_id(
                 user_id = await dispatch_oss_optional_user_id(
                     request, credentials, local_dev_user_id=LOCAL_DEV_USER_ID
                 )
-            elif is_trusted_oss_local_owner(request.scope):
-                reject_company_system_auth(LOCAL_DEV_USER_ID)
-                user_id = LOCAL_DEV_USER_ID
-            elif credentials is None:
-                return None
             else:
-                user_id = (await _decode_token(credentials.credentials)).user_id
-                reject_company_system_auth(user_id)
-                refuse_holder_credential(user_id)
+                reject_mcp_pat_bearer(request.scope, credentials)
+                if is_trusted_oss_local_owner(request.scope):
+                    reject_company_system_auth(LOCAL_DEV_USER_ID)
+                    user_id = LOCAL_DEV_USER_ID
+                elif credentials is None:
+                    return None
+                else:
+                    user_id = (await _decode_token(credentials.credentials)).user_id
+                    reject_company_system_auth(user_id)
+                    refuse_holder_credential(user_id)
         elif credentials is None:
             return None
         else:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,8 +22,12 @@ from src.dalton.capabilities import CapabilityId, has_capability
 from src.dalton.mcp_gateway import oauth as mcp_oauth
 from src.dalton.mcp_gateway import pats as mcp_pats
 from src.dalton.mcp_gateway import server as mcp_server_mod
+from src.observability.private_query import AccessLogQueryFilter, drop_span_query
+from src.server.app import skills as skills_app
 from src.server.auth import oauth_resource
 from src.server.dependencies.principal import Principal, require_scopes
+from src.server.services import membership as server_membership
+from src.server.utils import api as server_api
 from src.server.utils.api import get_current_user_id
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -39,6 +44,8 @@ _REAL_CHECK_MEMBER_STATUS_LIVE = mcp_oauth.check_team_member_status_live
 _REAL_IS_OSS_MODE = mcp_oauth.is_dalton_single_user_oss_mode
 _REAL_PAT_GET_USER_TIER = mcp_pats.get_user_tier
 _REAL_SERVER_GET_USER_TIER = mcp_server_mod.get_user_tier
+_REAL_TEAMS_DOOR_OPEN = server_membership.teams_door_open
+_REAL_READ_MEMBERSHIP = server_membership.read_membership
 
 
 class _Clock:
@@ -772,3 +779,166 @@ class TestPatVerificationAndSecurity:
             ).status_code
             == 403
         )
+
+    def test_suspended_account_still_in_member_roster_rejects_preexisting_pat(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, clock, _ = _wire_pat_test_env(
+            monkeypatch,
+            initial_user_id="member-suspended-01",
+            user_tiers={"member-suspended-01": "internal"},
+        )
+        created = _create_pat(client, name="Pre-Suspension PAT", scopes=["agent:read"])
+        token = created["token"]
+        pat_id = created["id"]
+
+        # Valid before account suspension.
+        ok = _mcp_post(
+            client,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            access_token=token,
+        )
+        assert ok.status_code == 200
+        first_used = db.rows[pat_id]["last_used_at"]
+        assert first_used == clock.utc_now()
+
+        # Account stays in the active member roster, but org standing is now suspended.
+        monkeypatch.setattr(
+            mcp_oauth,
+            "check_team_member_status_live",
+            create_autospec(_REAL_CHECK_MEMBER_STATUS_LIVE, return_value="active"),
+        )
+        monkeypatch.setattr(
+            server_membership,
+            "teams_door_open",
+            create_autospec(_REAL_TEAMS_DOOR_OPEN, return_value=True),
+        )
+        monkeypatch.setattr(
+            server_membership,
+            "read_membership",
+            create_autospec(
+                _REAL_READ_MEMBERSHIP,
+                return_value={
+                    "org": {"id": "org-1", "name": "Acme", "suspended": True},
+                    "features": {"teams": True},
+                },
+            ),
+        )
+
+        clock.advance(minutes=5)
+        denied = _mcp_post(
+            client,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            access_token=token,
+        )
+        assert denied.status_code == 403
+        assert denied.json()["error"] == "access_denied"
+        # Suspended request must be refused before updating last_used_at.
+        assert db.rows[pat_id]["last_used_at"] == first_used
+
+    def test_mcp_query_strings_redacted_in_caddyfiles_access_logs_and_traces(self) -> None:
+        # 1) Both Caddyfiles redact /mcp query strings in every request>uri and Referer filter block.
+        for rel in ("deploy/dalton/Caddyfile", "deploy/standalone/Caddyfile"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            uri_patterns = re.findall(
+                r"request>uri regexp `([^`]+)` `\$\{1\}\$\{2\}REDACTED`", text
+            )
+            ref_patterns = re.findall(
+                r"request>headers>Referer regexp `([^`]+)` `\$\{1\}\$\{2\}REDACTED`", text
+            )
+            expected_blocks = 2 if "standalone" in rel else 1
+            assert len(uri_patterns) == expected_blocks, rel
+            assert len(ref_patterns) == expected_blocks, rel
+
+            for uri_pat, ref_pat in zip(uri_patterns, ref_patterns, strict=True):
+                uri_re = re.compile(uri_pat)
+                ref_re = re.compile(ref_pat)
+                # Plain /mcp without query stays readable.
+                assert uri_re.sub(lambda m: f"{m.group(1) or ''}{m.group(2) or ''}REDACTED", "/mcp") == "/mcp"
+                for raw_uri, secret in (
+                    ("/mcp?token=dmcp_secretToken001", "dmcp_secretToken001"),
+                    ("/mcp?access_token=dmcp_secretToken002", "dmcp_secretToken002"),
+                    ("/mcp/?api_key=dmcp_secretToken003&x=1", "dmcp_secretToken003"),
+                    ("//MCP?pat=dmcp_secretToken004", "dmcp_secretToken004"),
+                ):
+                    red = uri_re.sub(
+                        lambda m: f"{m.group(1) or ''}{m.group(2) or ''}REDACTED", raw_uri
+                    )
+                    assert secret not in red, f"{rel} leaked {secret} in {red}"
+                    red_ref = ref_re.sub(
+                        lambda m: f"{m.group(1) or ''}{m.group(2) or ''}REDACTED",
+                        f"https://dalton.example.com{raw_uri}",
+                    )
+                    assert secret not in red_ref, f"{rel} Referer leaked {secret} in {red_ref}"
+
+        # 2) Uvicorn AccessLogQueryFilter strips query string on /mcp and /mcp/.
+        flt = AccessLogQueryFilter()
+        for raw_target, expected_path, secret in (
+            ("/mcp?access_token=dmcp_secretLog001", "/mcp", "dmcp_secretLog001"),
+            ("/mcp/?api_key=dmcp_secretLog002&foo=bar", "/mcp/", "dmcp_secretLog002"),
+            ("//MCP?pat=dmcp_secretLog003", "//MCP", "dmcp_secretLog003"),
+        ):
+            rec = logging.LogRecord(
+                name="uvicorn.access",
+                level=logging.INFO,
+                pathname="",
+                lineno=0,
+                msg='%s - "%s %s HTTP/%s" %d',
+                args=("127.0.0.1", "POST", raw_target, "1.1", 200),
+                exc_info=None,
+            )
+            flt.filter(rec)
+            assert secret not in str(rec.args)
+            assert rec.args[2] == expected_path
+
+        # 3) OpenTelemetry span hook drops /mcp query string attributes.
+        class _FakeSpan:
+            def __init__(self, attrs: dict[str, str]) -> None:
+                self.attributes = dict(attrs)
+
+            def is_recording(self) -> bool:
+                return True
+
+            def set_attribute(self, key: str, value: Any) -> None:
+                self.attributes[key] = value
+
+        span = _FakeSpan(
+            {
+                "http.url": "https://dalton.example.com/mcp?api_key=dmcp_spanSecret1",
+                "url.full": "https://dalton.example.com/mcp?api_key=dmcp_spanSecret1",
+                "http.target": "/mcp?api_key=dmcp_spanSecret1",
+                "url.path": "/mcp",
+                "url.query": "api_key=dmcp_spanSecret1",
+            }
+        )
+        drop_span_query(span, {"path": "/mcp", "query_string": b"api_key=dmcp_spanSecret1"})
+        assert "dmcp_spanSecret1" not in str(span.attributes)
+        assert span.attributes["http.target"] == "/mcp"
+        assert span.attributes["http.url"] == "https://dalton.example.com/mcp"
+        assert span.attributes["url.full"] == "https://dalton.example.com/mcp"
+        assert span.attributes["url.query"] == ""
+
+    def test_single_user_oss_skills_list_rejects_dmcp_bearer_before_local_owner(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from src.dalton import auth as dalton_auth
+        from src.dalton import settings as dalton_settings
+
+        monkeypatch.setattr(server_api, "HOST_MODE", "oss")
+        monkeypatch.setattr(dalton_auth, "is_dalton_supabase_auth_enabled", lambda: False)
+        monkeypatch.setattr(dalton_settings, "get_dalton_auth_mode", lambda: "oss")
+        monkeypatch.delenv("LANGALPHA_OWNER_SECRET", raising=False)
+        monkeypatch.delenv("LANGALPHA_DESKTOP_APP", raising=False)
+
+        app = FastAPI()
+        app.include_router(skills_app.router)
+        client = TestClient(app)
+
+        resp = client.get(
+            "/api/v1/skills",
+            headers={"Authorization": "Bearer dmcp_local_owner_bypass_probe_1234567890"},
+        )
+        assert resp.status_code == 401
+        assert "invalid_token" in resp.headers.get("www-authenticate", "")

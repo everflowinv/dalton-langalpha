@@ -39,6 +39,7 @@ from src.dalton.mcp_gateway.oauth import (
 )
 from src.server.database.pool import get_db_connection
 from src.server.database.shared_workspaces import is_holder
+from src.server.services import account as accounts
 from src.server.utils.api import CurrentUserId
 
 logger = logging.getLogger(__name__)
@@ -297,6 +298,8 @@ async def verify_mcp_pat(token: str) -> McpPatPrincipal:
         raise _pat_unavailable("Member status verification temporarily unavailable") from exc
     if not member_ok:
         raise _pat_unauthorized("Account is no longer active")
+
+    (await accounts.read_standing(user_id, unknown_on_cache_error=True)).refuse_if_suspended()
 
     tier = await get_user_tier(user_id)
     if tier not in _ALLOWED_USER_TIERS:

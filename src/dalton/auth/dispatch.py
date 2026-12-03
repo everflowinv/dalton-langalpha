@@ -779,16 +779,25 @@ def _has_mcp_pat_bearer(scope: Mapping[str, Any] | None) -> bool:
     return False
 
 
-def verify_oss_local_owner(scope: Mapping[str, Any] | None) -> None:
-    """Raise HTTP 401 when ``scope`` fails :func:`is_trusted_oss_local_owner`."""
-    from src.server.auth import owner_requests
-
-    if _has_mcp_pat_bearer(scope):
+def reject_mcp_pat_bearer(
+    scope: Mapping[str, Any] | None,
+    credentials: HTTPAuthorizationCredentials | None = None,
+) -> None:
+    """Reject MCP gateway PAT Bearer tokens (``dmcp_...``) on non-``/mcp`` routes."""
+    token = credentials.credentials if credentials is not None and credentials.credentials else ""
+    if (isinstance(token, str) and token.startswith("dmcp_")) or _has_mcp_pat_bearer(scope):
         raise HTTPException(
             status_code=401,
             detail="MCP gateway tokens are only valid on /mcp",
             headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
         )
+
+
+def verify_oss_local_owner(scope: Mapping[str, Any] | None) -> None:
+    """Raise HTTP 401 when ``scope`` fails :func:`is_trusted_oss_local_owner`."""
+    from src.server.auth import owner_requests
+
+    reject_mcp_pat_bearer(scope)
     if not is_trusted_oss_local_owner(scope):
         raise HTTPException(status_code=401, detail=owner_requests.REFUSAL)
 
@@ -861,6 +870,7 @@ async def dispatch_oss_optional_user_id(
     """
     mode = get_dalton_auth_mode()
     if mode == "oss":
+        reject_mcp_pat_bearer(request.scope, credentials)
         if is_trusted_oss_local_owner(request.scope):
             reject_company_system_auth(local_dev_user_id)
             return local_dev_user_id

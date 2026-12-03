@@ -53,10 +53,10 @@ def is_private(path: str, query: str) -> bool:
     # DALTON-HOOK(personal-integrations): strip OAuth callback query strings (code/state) from access logs and spans
     if "/api/v1/dalton/integrations/" in path and path.rstrip("/").endswith("/callback"):
         return True
-    # DALTON-HOOK(mcp-gateway): strip req_id / PKCE / OAuth params on MCP consent and authorize routes
-    _mcp_norm = path.rstrip("/").lower()
-    if _mcp_norm in ("/oauth/mcp/consent", "/api/v1/oauth/mcp/authorize") or _mcp_norm.startswith(
-        ("/oauth/mcp/consent/", "/api/v1/oauth/mcp/consent/")
+    # DALTON-HOOK(mcp-gateway): strip query strings on /mcp and MCP consent/authorize routes
+    _mcp_norm = "/" + path.strip("/").lower()
+    if _mcp_norm in ("/mcp", "/oauth/mcp/consent", "/api/v1/oauth/mcp/authorize") or _mcp_norm.startswith(
+        ("/mcp/", "/oauth/mcp/consent/", "/api/v1/oauth/mcp/consent/")
     ):
         return True
     # Anywhere in the path, so a server mounted under a root path matches

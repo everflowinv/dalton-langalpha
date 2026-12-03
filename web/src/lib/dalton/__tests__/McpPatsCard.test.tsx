@@ -30,11 +30,12 @@ function renderPatsCard() {
       mutations: { retry: false },
     },
   });
-  return render(
+  const utils = render(
     <QueryClientProvider client={queryClient}>
       <DaltonMcpPatsCard />
     </QueryClientProvider>,
   );
+  return { ...utils, queryClient };
 }
 
 describe('DaltonMcpPatsCard', () => {
@@ -46,7 +47,7 @@ describe('DaltonMcpPatsCard', () => {
     mocks.copyText.mockResolvedValue(undefined);
   });
 
-  it('creates a PAT with selected scopes and expiry, displays plaintext once, and dismisses it', async () => {
+  it('defaults to read-only scopes, keeps plaintext out of React Query cache, and dismisses it', async () => {
     const existing: McpPatRecord[] = [];
     const created: McpPatCreateResponse = {
       id: 'pat-101',
@@ -78,31 +79,31 @@ describe('DaltonMcpPatsCard', () => {
       });
     mocks.post.mockResolvedValueOnce({ data: created });
 
-    renderPatsCard();
+    const { queryClient } = renderPatsCard();
 
     // Wait for initial empty list load.
     await waitFor(() => {
       expect(mocks.get).toHaveBeenCalledWith('/api/v1/oauth/mcp/pats');
     });
 
-    // Open create form.
+    // Open create form and verify default scopes are strictly agent:read and data:read.
     fireEvent.click(screen.getByRole('button', { name: /New token|生成令牌/i }));
     const form = screen.getByTestId('mcp-pat-create-form');
     expect(form).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'agent:read' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'data:read' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'agent:run' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'workspace:write' })).not.toBeChecked();
 
     // Fill token name.
     const nameInput = screen.getByLabelText(/Token name|令牌名称/i);
     fireEvent.change(nameInput, { target: { value: 'Claude Code' } });
 
-    // Uncheck agent:run and workspace:write to keep only agent:read & data:read.
-    fireEvent.click(screen.getByRole('checkbox', { name: 'agent:run' }));
-    fireEvent.click(screen.getByRole('checkbox', { name: 'workspace:write' }));
-
     // Choose 90 days expiry.
     const expirySelect = screen.getByLabelText(/Expiration|有效期/i);
     fireEvent.change(expirySelect, { target: { value: '90' } });
 
-    // Submit form.
+    // Submit form with default scopes.
     fireEvent.click(screen.getByRole('button', { name: /Create token|确认生成/i }));
 
     await waitFor(() => {
@@ -113,9 +114,23 @@ describe('DaltonMcpPatsCard', () => {
       });
     });
 
-    // One-time plaintext token is shown.
+    // One-time plaintext token is shown in component state.
     const plaintextEl = await screen.findByTestId('mcp-pat-plaintext-token');
     expect(plaintextEl).toHaveTextContent(created.token);
+
+    // React Query mutation & query caches retain metadata only—never the plaintext token.
+    const mutations = queryClient.getMutationCache().getAll();
+    expect(mutations.length).toBeGreaterThan(0);
+    const createdMeta = mutations[0]?.state.data as Record<string, unknown> | undefined;
+    expect(createdMeta?.id).toBe(created.id);
+    expect(createdMeta?.token_prefix).toBe(created.token_prefix);
+    expect(createdMeta).not.toHaveProperty('token');
+    for (const m of mutations) {
+      expect(JSON.stringify(m.state.data ?? null)).not.toContain(created.token);
+    }
+    for (const q of queryClient.getQueryCache().getAll()) {
+      expect(JSON.stringify(q.state.data ?? null)).not.toContain(created.token);
+    }
 
     // Copy button copies exact plaintext token.
     fireEvent.click(screen.getByRole('button', { name: /Copy token|复制令牌/i }));
@@ -133,7 +148,7 @@ describe('DaltonMcpPatsCard', () => {
     expect(row).not.toHaveTextContent(created.token);
   });
 
-  it('supports no-expiration PAT creation and revoking an existing PAT', async () => {
+  it('requires confirmation dialog showing token name before revoking a PAT', async () => {
     const initialPat: McpPatRecord = {
       id: 'pat-202',
       name: 'Cursor CLI',
@@ -155,8 +170,24 @@ describe('DaltonMcpPatsCard', () => {
     expect(row).toHaveTextContent('Cursor CLI');
     expect(row).toHaveTextContent('dmcp_XYZ…');
 
-    // Click Revoke.
-    fireEvent.click(screen.getByRole('button', { name: /Revoke|吊销/i }));
+    // Clicking Revoke opens ConfirmDialog showing the token name instead of calling API directly.
+    fireEvent.click(screen.getByTestId('mcp-pat-revoke-pat-202'));
+    expect(mocks.delete).not.toHaveBeenCalled();
+
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Cursor CLI');
+
+    // Canceling closes the dialog without revoking.
+    fireEvent.click(screen.getByRole('button', { name: /Cancel|取消/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(mocks.delete).not.toHaveBeenCalled();
+
+    // Confirming calls DELETE and removes the row.
+    fireEvent.click(screen.getByTestId('mcp-pat-revoke-pat-202'));
+    await screen.findByRole('dialog');
+    fireEvent.click(screen.getByRole('button', { name: /Revoke token|确认吊销/i }));
 
     await waitFor(() => {
       expect(mocks.delete).toHaveBeenCalledWith('/api/v1/oauth/mcp/pats/pat-202');
@@ -167,7 +198,7 @@ describe('DaltonMcpPatsCard', () => {
     });
   });
 
-  it('sends expires_in_days=null when No expiration is chosen', async () => {
+  it('sends expires_in_days=null when No expiration is chosen and supports opting into write scopes', async () => {
     mocks.get.mockResolvedValue({ data: { pats: [] } });
     mocks.post.mockResolvedValueOnce({
       data: {
@@ -191,6 +222,8 @@ describe('DaltonMcpPatsCard', () => {
     fireEvent.change(screen.getByLabelText(/Token name|令牌名称/i), {
       target: { value: 'SDK Forever' },
     });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'agent:run' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'workspace:write' }));
     fireEvent.change(screen.getByLabelText(/Expiration|有效期/i), {
       target: { value: 'never' },
     });
@@ -219,10 +252,58 @@ describe('DaltonMcpPatsCard', () => {
     fireEvent.change(screen.getByLabelText(/Token name|令牌名称/i), {
       target: { value: 'Empty Scopes' },
     });
-    for (const scope of ['agent:read', 'data:read', 'agent:run', 'workspace:write']) {
+    for (const scope of ['agent:read', 'data:read']) {
       fireEvent.click(screen.getByRole('checkbox', { name: scope }));
     }
     fireEvent.click(screen.getByRole('button', { name: /Create token|确认生成/i }));
     expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it('maps API errors by status/code to localized messages instead of showing raw backend English', async () => {
+    const existingPat: McpPatRecord = {
+      id: 'pat-404',
+      name: 'Stale Token',
+      token_prefix: 'dmcp_OLD',
+      scopes: ['agent:read'],
+      created_at: '2026-12-01T10:00:00Z',
+      last_used_at: null,
+      expires_at: null,
+    };
+    mocks.get.mockResolvedValue({ data: { pats: [existingPat] } });
+    mocks.post.mockRejectedValueOnce({
+      response: { status: 403, data: { detail: 'Account must be an active member' } },
+    });
+    mocks.delete.mockRejectedValueOnce({
+      response: { status: 404, data: { detail: 'Personal access token not found' } },
+    });
+
+    renderPatsCard();
+    await screen.findByTestId('mcp-pat-row-pat-404');
+
+    // Create failure: 403 maps to localized authRequired instead of raw backend English.
+    fireEvent.click(screen.getByRole('button', { name: /New token|生成令牌/i }));
+    fireEvent.change(screen.getByLabelText(/Token name|令牌名称/i), {
+      target: { value: 'Blocked Token' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Create token|确认生成/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Please sign in again to continue|请重新登录后继续操作/i),
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Account must be an active member/i)).not.toBeInTheDocument();
+
+    // Revoke failure: 404 maps to localized revokeNotFound instead of raw backend English.
+    fireEvent.click(screen.getByTestId('mcp-pat-revoke-pat-404'));
+    await screen.findByRole('dialog');
+    fireEvent.click(screen.getByRole('button', { name: /Revoke token|确认吊销/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/already been removed|该令牌已失效或已移除/i),
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Personal access token not found/i)).not.toBeInTheDocument();
   });
 });

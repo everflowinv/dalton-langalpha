@@ -6,6 +6,7 @@ import { useLocation } from 'react-router';
 import { api } from '@/api/client';
 import { BrandMark } from '@/components/brand/BrandMark';
 import {
+  DaltonActionConfirmButton,
   DaltonInlineNotice,
   DaltonItemRow,
   DaltonLoadingRow,
@@ -26,6 +27,7 @@ const LoginPage = React.lazy(() => import('@/pages/Login/LoginPage'));
 const MCP_GRANTS_QUERY_KEY = ['dalton', 'mcp-grants'] as const;
 const MCP_PATS_QUERY_KEY = ['dalton', 'mcp-pats'] as const;
 const PAT_RESOURCE_SCOPES = ['agent:read', 'data:read', 'agent:run', 'workspace:write'] as const;
+const DEFAULT_PAT_SCOPES = ['agent:read', 'data:read'] as const;
 const RESOURCE_SCOPES = new Set<string>(PAT_RESOURCE_SCOPES);
 
 type McpPatExpiryChoice = '30' | '90' | 'never';
@@ -103,23 +105,59 @@ const TIER_LABELS: Record<string, string> = {
   external: '外部账号',
 };
 
-function extractApiError(err: unknown, fallback: string): string {
-  if (err && typeof err === 'object') {
-    const resp = (err as { response?: { data?: { detail?: unknown; message?: unknown } } }).response;
-    const detail = resp?.data?.detail;
-    if (typeof detail === 'string' && detail.trim()) {
-      return detail;
-    }
-    if (detail && typeof detail === 'object' && typeof (detail as { message?: unknown }).message === 'string') {
-      return String((detail as { message: string }).message);
-    }
-    if (typeof resp?.data?.message === 'string' && resp.data.message.trim()) {
-      return resp.data.message;
-    }
-    const msg = (err as { message?: unknown }).message;
-    if (typeof msg === 'string' && msg.trim()) {
-      return msg;
-    }
+function parseApiErrorMeta(err: unknown): { status?: number; code?: string } {
+  if (!err || typeof err !== 'object') return {};
+  const errObj = err as {
+    status?: unknown;
+    code?: unknown;
+    response?: {
+      status?: unknown;
+      data?: {
+        code?: unknown;
+        error?: unknown;
+        type?: unknown;
+        detail?: unknown;
+      };
+    };
+  };
+  const status =
+    typeof errObj.response?.status === 'number'
+      ? errObj.response.status
+      : typeof errObj.status === 'number'
+        ? errObj.status
+        : undefined;
+  const data = errObj.response?.data;
+  const detail = data?.detail;
+  const detailObj =
+    detail && typeof detail === 'object'
+      ? (detail as { code?: unknown; type?: unknown; error?: unknown })
+      : null;
+  const rawCode =
+    detailObj?.code ??
+    detailObj?.type ??
+    detailObj?.error ??
+    data?.code ??
+    data?.error ??
+    data?.type ??
+    errObj.code;
+  const code = typeof rawCode === 'string' && rawCode.trim() ? rawCode.trim() : undefined;
+  return { status, code };
+}
+
+function resolveApiErrorMessage(
+  err: unknown,
+  fallback: string,
+  options?: {
+    byCode?: Record<string, string>;
+    byStatus?: Record<number, string>;
+  },
+): string {
+  const { status, code } = parseApiErrorMeta(err);
+  if (code && options?.byCode?.[code]) {
+    return options.byCode[code];
+  }
+  if (typeof status === 'number' && options?.byStatus?.[status]) {
+    return options.byStatus[status];
   }
   return fallback;
 }
@@ -272,11 +310,26 @@ export function OAuthMcpConsentPage() {
         payload,
       );
       if (!data?.redirect_url || !isSafeRedirectUrl(data.redirect_url)) {
-        throw new Error('服务器返回了无效的回调地址');
+        setSubmitError('回调地址格式需核对，请返回客户端重新发起连接。');
+        setSubmitting(null);
+        return;
       }
       window.location.assign(data.redirect_url);
     } catch (err: unknown) {
-      setSubmitError(extractApiError(err, '授权提交失败，请返回客户端重试'));
+      setSubmitError(
+        resolveApiErrorMessage(err, '授权提交失败，请返回客户端重试', {
+          byCode: {
+            account_suspended: '请确认当前账号权限后再发起授权。',
+          },
+          byStatus: {
+            401: '请重新登录后继续完成授权。',
+            403: '请确认当前账号权限后再发起授权。',
+            404: '授权请求已过期，请返回客户端重新发起连接。',
+            409: '该授权请求已处理，请返回客户端查看连接状态。',
+            503: '授权服务正在恢复中，请稍后重试。',
+          },
+        }),
+      );
       setSubmitting(null);
     }
   };
@@ -307,7 +360,22 @@ export function OAuthMcpConsentPage() {
         {reqId && consentQuery.isError && (
           <div className="login-page__form">
             <div className="login-page__error" role="alert">
-              {extractApiError(consentQuery.error, '授权请求不存在或已过期，请从客户端重新发起连接。')}
+              {resolveApiErrorMessage(
+                consentQuery.error,
+                '授权请求已过期，请从客户端重新发起连接。',
+                {
+                  byCode: {
+                    account_suspended: '请确认当前账号权限后再发起授权。',
+                  },
+                  byStatus: {
+                    401: '请登录后继续完成授权。',
+                    403: '请确认当前账号权限后再发起授权。',
+                    404: '授权请求已过期，请从客户端重新发起连接。',
+                    410: '授权请求已过期，请从客户端重新发起连接。',
+                    503: '授权服务正在恢复中，请稍后重试。',
+                  },
+                },
+              )}
             </div>
           </div>
         )}
@@ -505,7 +573,17 @@ export function DaltonMcpGrantsCard() {
       void queryClient.invalidateQueries({ queryKey: MCP_GRANTS_QUERY_KEY });
     },
     onError: (err: unknown) => {
-      setNotice({ tone: 'error', text: extractApiError(err, '断开授权失败，请稍后重试。') });
+      setNotice({
+        tone: 'error',
+        text: resolveApiErrorMessage(err, '断开授权失败，请稍后重试。', {
+          byStatus: {
+            401: '请重新登录后继续操作。',
+            403: '请确认当前账号权限后再试。',
+            404: '该客户端授权已断开，请刷新列表查看最新状态。',
+            503: '服务正在恢复中，请稍后重试。',
+          },
+        }),
+      });
     },
     onSettled: () => {
       setRevokingId(null);
@@ -533,7 +611,13 @@ export function DaltonMcpGrantsCard() {
       {grantsQuery.isError && (
         <div className="px-4 py-3">
           <DaltonInlineNotice tone="error">
-            {extractApiError(grantsQuery.error, '无法加载外部 MCP 授权列表。')}
+            {resolveApiErrorMessage(grantsQuery.error, '无法加载外部 MCP 授权列表。', {
+              byStatus: {
+                401: '请重新登录后查看授权列表。',
+                403: '请确认当前账号权限后再试。',
+                503: '服务正在恢复中，请稍后刷新。',
+              },
+            })}
           </DaltonInlineNotice>
         </div>
       )}
@@ -614,13 +698,21 @@ export function DaltonMcpPatsCard() {
   const queryClient = useQueryClient();
   const [formOpen, setFormOpen] = useState(false);
   const [name, setName] = useState('');
-  const [selectedScopes, setSelectedScopes] = useState<string[]>([...PAT_RESOURCE_SCOPES]);
+  const [selectedScopes, setSelectedScopes] = useState<string[]>([...DEFAULT_PAT_SCOPES]);
   const [expiry, setExpiry] = useState<McpPatExpiryChoice>('30');
   const [formError, setFormError] = useState<string | null>(null);
-  const [createdPat, setCreatedPat] = useState<McpPatCreateResponse | null>(null);
+  const [createdPat, setCreatedPat] = useState<{ id: string; token: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const patsQuery = useQuery<McpPatsListResponse>({
     queryKey: MCP_PATS_QUERY_KEY,
@@ -636,23 +728,39 @@ export function DaltonMcpPatsCard() {
       name: string;
       scopes: string[];
       expires_in_days: 30 | 90 | null;
-    }) => {
+    }): Promise<McpPatRecord> => {
       const { data } = await api.post<McpPatCreateResponse>('/api/v1/oauth/mcp/pats', payload);
-      return data;
+      const { token, ...metadata } = data;
+      if (mountedRef.current) {
+        setCreatedPat({ id: metadata.id, token });
+      }
+      return metadata;
     },
-    onSuccess: (created) => {
-      setCreatedPat(created);
+    onSuccess: () => {
       setCopied(false);
       setFormOpen(false);
       setName('');
-      setSelectedScopes([...PAT_RESOURCE_SCOPES]);
+      setSelectedScopes([...DEFAULT_PAT_SCOPES]);
       setExpiry('30');
       setFormError(null);
       setNotice(null);
       void queryClient.invalidateQueries({ queryKey: MCP_PATS_QUERY_KEY });
     },
     onError: (err: unknown) => {
-      setFormError(extractApiError(err, t('settings:dalton.mcpPats.createError')));
+      setFormError(
+        resolveApiErrorMessage(err, t('settings:dalton.mcpPats.createError'), {
+          byCode: {
+            account_suspended: t('settings:dalton.mcpPats.authRequired'),
+          },
+          byStatus: {
+            400: t('settings:dalton.mcpPats.createInvalidInput'),
+            401: t('settings:dalton.mcpPats.authRequired'),
+            403: t('settings:dalton.mcpPats.authRequired'),
+            422: t('settings:dalton.mcpPats.createInvalidInput'),
+            503: t('settings:dalton.mcpPats.serviceUnavailable'),
+          },
+        }),
+      );
     },
   });
 
@@ -670,7 +778,17 @@ export function DaltonMcpPatsCard() {
     onError: (err: unknown) => {
       setNotice({
         tone: 'error',
-        text: extractApiError(err, t('settings:dalton.mcpPats.revokeError')),
+        text: resolveApiErrorMessage(err, t('settings:dalton.mcpPats.revokeError'), {
+          byCode: {
+            account_suspended: t('settings:dalton.mcpPats.authRequired'),
+          },
+          byStatus: {
+            401: t('settings:dalton.mcpPats.authRequired'),
+            403: t('settings:dalton.mcpPats.authRequired'),
+            404: t('settings:dalton.mcpPats.revokeNotFound'),
+            503: t('settings:dalton.mcpPats.serviceUnavailable'),
+          },
+        }),
       });
     },
     onSettled: () => {
@@ -939,7 +1057,16 @@ export function DaltonMcpPatsCard() {
       {patsQuery.isError && (
         <div className="px-4 py-3">
           <DaltonInlineNotice tone="error">
-            {extractApiError(patsQuery.error, t('settings:dalton.mcpPats.loadError'))}
+            {resolveApiErrorMessage(patsQuery.error, t('settings:dalton.mcpPats.loadError'), {
+              byCode: {
+                account_suspended: t('settings:dalton.mcpPats.authRequired'),
+              },
+              byStatus: {
+                401: t('settings:dalton.mcpPats.authRequired'),
+                403: t('settings:dalton.mcpPats.authRequired'),
+                503: t('settings:dalton.mcpPats.serviceUnavailable'),
+              },
+            })}
           </DaltonInlineNotice>
         </div>
       )}
@@ -998,21 +1125,23 @@ export function DaltonMcpPatsCard() {
             subtitle={scopeSummary || pat.scopes.join(', ')}
             meta={meta}
             trailing={
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={busy}
-                onClick={() => revokeMutation.mutate(pat.id)}
-                className="h-8 gap-1.5 text-xs"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>
-                  {busy
+              <DaltonActionConfirmButton
+                label={
+                  busy
                     ? t('settings:dalton.mcpPats.revoking')
-                    : t('settings:dalton.mcpPats.revoke')}
-                </span>
-              </Button>
+                    : t('settings:dalton.mcpPats.revoke')
+                }
+                confirmTitle={t('settings:dalton.mcpPats.revokeConfirmTitle')}
+                confirmMessage={t('settings:dalton.mcpPats.revokeConfirmMessage', {
+                  name: pat.name,
+                })}
+                confirmLabel={t('settings:dalton.mcpPats.revokeConfirmAction')}
+                icon={<Trash2 className="h-3.5 w-3.5" />}
+                busy={busy}
+                onConfirm={() => revokeMutation.mutate(pat.id)}
+                className="h-8 gap-1.5 text-xs"
+                testId={`mcp-pat-revoke-${pat.id}`}
+              />
             }
           />
         );
