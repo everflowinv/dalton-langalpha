@@ -20,8 +20,8 @@ from pydantic.json_schema import SkipJsonSchema
 from ptc_agent.agent.backends.sandbox import SandboxBackend
 from ptc_agent.agent.tools import command_handoff
 # DALTON-HOOK(alphaengine-cache): reuse caller-identity binding helper for bash jobs
-# DALTON-HOOK(sandbox-caller-identity): resolve caller tier for signed caller tokens
-from ptc_agent.agent.tools.code_execution import _bound_caller_identity, _resolve_caller_tier
+# DALTON-HOOK(sandbox-caller-identity): bind caller identity & tier via Dalton delegate
+from ptc_agent.agent.tools.code_execution import _abound_caller_identity
 from ptc_agent.agent.tools.command_handoff import CommandCall, HandOff
 from ptc_agent.agent.tools.command_wake import Wake
 from ptc_agent.agent.tools.mount_guard import run_guarded
@@ -380,8 +380,7 @@ def create_execute_bash_tool(
 
         # DALTON-HOOK(alphaengine-cache): bind caller identity so Bash jobs carry DALTON_CALLER_*
         # DALTON-HOOK(sandbox-caller-identity): resolve caller tier before binding
-        caller_tier = await _resolve_caller_tier(call.config)
-        with _bound_caller_identity(call.config, thread_id, tier=caller_tier):
+        async with _abound_caller_identity(call.config, thread_id):
             try:
                 return await command_handoff.run_command(
                     backend,

@@ -545,10 +545,12 @@ export const queryKeys = {
   // DALTON-HOOK(query-keys): Dalton native-model sync, budget, and coverage board query keys
     // DALTON-HOOK(standalone-core): runtime capabilities query key
     // DALTON-HOOK(deployment-credentials): deployment-level integration credentials query key
+    // DALTON-HOOK(research-source-access): research data source external-readability query key
   dalton: {
     all:             ['dalton'],
     capabilities:    () => [...queryKeys.dalton.all, 'capabilities'],
     deploymentSettings: () => [...queryKeys.dalton.all, 'deployment-settings'],
+    researchSourceAccess: () => [...queryKeys.dalton.all, 'research-source-access'],
     nativeModelsStatus: () => [...queryKeys.dalton.all, 'native-models', 'status'],
     providersStatus: () => [...queryKeys.dalton.all, 'providers', 'status'],
     modelsAvailable: () => [...queryKeys.dalton.all, 'models', 'available'],

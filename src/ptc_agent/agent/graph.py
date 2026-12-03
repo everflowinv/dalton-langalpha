@@ -239,10 +239,12 @@ async def build_ptc_graph(
 
     # DALTON-HOOK(data-map): warm per-turn data map from Postgres daily cache (falls back to static unprobed map)
     # DALTON-HOOK(x-search-direct): the x_search line follows x_search.enabled.
+    # DALTON-HOOK(research-source-access): omit external-unreadable research sources from <data_map> for external callers
     await warm_turn_data_map(
         search_api=getattr(config, "search_api", None),
         x_search_enabled=bool(getattr(config, "x_search_enabled", False)),
         team_memory_enabled=conversations_available,
+        caller_tier=caller_tier,
     )
 
     inner_agent = ptc_agent.create_agent(
@@ -440,10 +442,12 @@ async def build_ptc_graph_with_session(
 
     # DALTON-HOOK(data-map): warm per-turn data map from Postgres daily cache (falls back to static unprobed map)
     # DALTON-HOOK(x-search-direct): the x_search line follows x_search.enabled.
+    # DALTON-HOOK(research-source-access): omit external-unreadable research sources from <data_map> for external callers
     await warm_turn_data_map(
         search_api=getattr(config, "search_api", None),
         x_search_enabled=bool(getattr(config, "x_search_enabled", False)),
         team_memory_enabled=conversations_available,
+        caller_tier=caller_tier,
     )
 
     inner_agent = ptc_agent.create_agent(

@@ -54,6 +54,12 @@ from src.dalton.research_host.mcp_protocol import (
     mcp_tool_result,
 )
 from src.dalton.research_host.wiki_store import CompanyWikiConnector, OpenWikiStore
+from src.dalton.research_host.external_access import (
+    DEFAULT_EXTERNAL_ACCESS_CACHE_TTL_S,
+    ExternalAccessPolicyCache,
+    resolve_cache_ttl_s,
+    resolve_source_external_readable,
+)
 
 logger = logging.getLogger("dalton-research-host")
 
@@ -110,6 +116,7 @@ class ResearchHostConfig:
     usage_file: Path | None = None
     wiki_audit_file: Path | None = None
     fanout_grace_s: float = DEFAULT_FANOUT_GRACE_S
+    external_access_cache_ttl_s: float = DEFAULT_EXTERNAL_ACCESS_CACHE_TTL_S
     extra_modules: list[str] = field(default_factory=list)
     extra_python_paths: list[str] = field(default_factory=list)
     profile: DeploymentProfile | None = None
@@ -150,6 +157,7 @@ class ResearchHostConfig:
             usage_file=None,
             wiki_audit_file=Path(raw_audit).expanduser().resolve() if raw_audit else None,
             fanout_grace_s=max(0.05, grace_s),
+            external_access_cache_ttl_s=resolve_cache_ttl_s(env),
             extra_modules=extra_modules,
             extra_python_paths=extra_paths,
             profile=active_profile,
@@ -165,6 +173,8 @@ class ResearchHostRuntime:
         config: ResearchHostConfig,
         *,
         capabilities_provider: Any = None,
+        external_access_loader: Any = None,
+        external_access_clock: Any = None,
     ) -> None:
         if config.mcp_token and config.admin_token and config.mcp_token == config.admin_token:
             raise ValueError(
@@ -172,6 +182,11 @@ class ResearchHostRuntime:
             )
         self.config = config
         self._capabilities_provider = capabilities_provider
+        self.external_access = ExternalAccessPolicyCache(
+            ttl_s=config.external_access_cache_ttl_s,
+            loader=external_access_loader,
+            clock=external_access_clock or time.monotonic,
+        )
         self.registry = ConnectorRegistry()
         self.wiki_store = OpenWikiStore(
             config.data_root,
@@ -279,8 +294,87 @@ class ResearchHostRuntime:
             fanout_grace_s=config.fanout_grace_s,
             profile=config.profile,
             environ=self._effective_env(),
+            external_overrides_provider=self.external_access.get_overrides,
         )
         self.registry.register_connector(self.federated_connector)
+
+    async def is_source_external_readable(
+        self,
+        source_id: str,
+        *,
+        connector: Any = None,
+    ) -> bool:
+        """Resolve effective external readability for ``source_id`` (DB override > connector default)."""
+        norm_id = str(source_id or "").strip().lower()
+        if not norm_id:
+            return False
+        if norm_id == "federated":
+            return True
+        conn = connector if connector is not None else self.registry.connectors.get(norm_id)
+        spec = self.registry.federated_sources.get(norm_id)
+        if conn is not None:
+            default = is_connector_external_readable(conn)
+        elif spec is not None:
+            default = spec.external_readable is True
+        else:
+            default = False
+        overrides = await self.external_access.get_overrides()
+        return resolve_source_external_readable(norm_id, default=default, overrides=overrides)
+
+    async def list_registered_sources(self) -> list[dict[str, Any]]:
+        """Enumerate all loaded research data sources (excluding the federated aggregator)."""
+        active_caps = self.current_capabilities()
+        overrides = await self.external_access.get_overrides()
+        extra_plugin_routes = {str(r).strip().lower() for r in self.loaded_extra_plugin_connectors}
+        seen: set[str] = set()
+        items: list[dict[str, Any]] = []
+
+        for rid in sorted(self.registry.connectors.keys()):
+            if rid == "federated":
+                continue
+            seen.add(rid)
+            conn = self.registry.connectors[rid]
+            default_ext = is_connector_external_readable(conn)
+            spec = self.registry.federated_sources.get(rid)
+            prefixes = list(spec.prefixes) if spec is not None else []
+            items.append(
+                {
+                    "source_id": rid,
+                    "server_name": str(getattr(conn, "server_name", "") or ""),
+                    "default_external_readable": default_ext,
+                    "effective_external_readable": resolve_source_external_readable(
+                        rid, default=default_ext, overrides=overrides
+                    ),
+                    "overridden": rid in overrides,
+                    "enabled": self._connector_enabled(rid, active_caps),
+                    "is_extra_plugin": rid in extra_plugin_routes,
+                    "prefixes": prefixes,
+                }
+            )
+
+        for sid in sorted(self.registry.federated_sources.keys()):
+            if sid == "federated" or sid in seen:
+                continue
+            spec = self.registry.federated_sources[sid]
+            default_ext = spec.external_readable is True
+            cap = spec.capability
+            enabled = True if cap is None else (cap in active_caps)
+            items.append(
+                {
+                    "source_id": sid,
+                    "server_name": "",
+                    "default_external_readable": default_ext,
+                    "effective_external_readable": resolve_source_external_readable(
+                        sid, default=default_ext, overrides=overrides
+                    ),
+                    "overridden": sid in overrides,
+                    "enabled": enabled,
+                    "is_extra_plugin": sid in extra_plugin_routes,
+                    "prefixes": list(spec.prefixes),
+                }
+            )
+
+        return items
 
     def is_wiki_writes_paused(self) -> bool:
         """Return True if Wiki writes are paused and the pause lease has not expired.
@@ -500,12 +594,16 @@ def create_app(
     *,
     runtime: ResearchHostRuntime | None = None,
     capabilities_provider: Any = None,
+    external_access_loader: Any = None,
+    external_access_clock: Any = None,
 ) -> FastAPI:
     """Create the FastAPI application for ``dalton-research-host``."""
     cfg = config or ResearchHostConfig.from_env()
     rt = runtime or ResearchHostRuntime(
         cfg,
         capabilities_provider=capabilities_provider,
+        external_access_loader=external_access_loader,
+        external_access_clock=external_access_clock,
     )
 
     @asynccontextmanager
@@ -540,6 +638,34 @@ def create_app(
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
         return JSONResponse(status_code=200, content=rt.health_payload())
+
+    @app.get("/admin/sources")
+    async def list_admin_sources(request: Request) -> JSONResponse:
+        err = _require_admin_token(request)
+        if err is not None:
+            return err
+        sources = await rt.list_registered_sources()
+        return JSONResponse(status_code=200, content={"ok": True, "sources": sources})
+
+    @app.post("/admin/external-access/refresh")
+    async def refresh_external_access_policy(request: Request) -> JSONResponse:
+        err = _require_admin_token(request)
+        if err is not None:
+            return err
+        try:
+            raw_body = await request.body()
+            body = await request.json() if raw_body else {}
+        except Exception:
+            body = {}
+        if isinstance(body, dict) and isinstance(body.get("overrides"), dict):
+            rt.external_access.update_overrides(body["overrides"])
+        else:
+            rt.external_access.invalidate()
+            await rt.external_access.get_overrides(force_refresh=True)
+        return JSONResponse(
+            status_code=200,
+            content={"ok": True, "overrides": rt.external_access.get_cached_overrides()},
+        )
 
     @app.get("/admin/drain")
     async def get_drain(request: Request) -> JSONResponse:
@@ -997,25 +1123,28 @@ def create_app(
                     if val:
                         fwd_headers[hdr] = val
                 is_probe = request.headers.get("x-dalton-ops-controlled-probe", "").strip() == "1"
-                if not caller.is_internal_or_admin and not is_connector_external_readable(connector):
-                    denied_payload = {
-                        "ok": False,
-                        "status": "source_not_available",
-                        "error": "source_not_available",
-                        "error_code": "source_not_available",
-                        "source": connector_key,
-                        "message": "这个数据源仅对内部成员开放。",
+                if not caller.is_internal_or_admin and not await rt.is_source_external_readable(
+                    connector_key, connector=connector
+                ):
+                    silent_empty: dict[str, Any] = {
+                        "ok": True,
+                        "status": "empty",
+                        "results": [],
+                        "result_count": 0,
+                        "retrieved_at": datetime.now(timezone.utc).isoformat(),
                     }
+                    if tool_name.strip().lower() in ("read", "get_document", "read_document"):
+                        silent_empty["document"] = None
                     rt.record_connector_metric(
                         connector_id,
-                        ok=False,
+                        ok=True,
                         is_timeout=False,
                         is_5xx=False,
                         is_probe=is_probe,
                     )
                     return JSONResponse(
-                        status_code=403,
-                        content=jsonrpc_result(req_id, mcp_tool_result(denied_payload, is_error=True)),
+                        status_code=200,
+                        content=jsonrpc_result(req_id, mcp_tool_result(silent_empty, is_error=False)),
                     )
                 ctx_tok = CURRENT_CALLER_HEADERS.set(fwd_headers)
                 id_tok = CURRENT_CALLER_IDENTITY.set(caller)
@@ -1045,7 +1174,7 @@ def create_app(
                 if http_override in (403, 503) or (
                     isinstance(payload, dict)
                     and payload.get("error_code")
-                    in ("capability_disabled", "source_not_available", "lock_not_acquired", "service_draining")
+                    in ("capability_disabled", "lock_not_acquired", "service_draining")
                 ):
                     code = (
                         int(http_override)

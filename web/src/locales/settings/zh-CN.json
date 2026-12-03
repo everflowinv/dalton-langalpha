@@ -429,6 +429,7 @@
     "teamModels": "模型与供应商",
     "teamMembers": "成员与权限",
     "teamChannels": "团队渠道与运维",
+    "dataSourceAccess": "数据源访问",
     "deploymentCredentials": "集成凭据"
   },
   "definition": {
@@ -679,6 +680,26 @@
   "claudeConnectFailed": "启动 Claude OAuth 失败",
   "claudeOpenAgain": "重新打开授权页面",
   "dalton": {
+    "dataSourceAccessLabel": "数据源访问",
+    "dataSourceAccessDesc": "按数据源管理外部成员的可读范围，修改后即时同步生效。",
+    "dataSourceAccess": {
+      "cardTitle": "研究数据源访问范围",
+      "cardDesc": "自动列出当前部署已加载的全部研究数据源（含第三方插件），可逐项设置是否向外部成员开放。",
+      "policyNote": "每个数据源的初始状态来自对应连接器或插件的默认声明（未声明的数据源默认仅面向内部团队）；管理员在此保存的设置将作为最终依据，并自动同步至研究服务，无需重启。",
+      "toggleLabel": "外部成员可读",
+      "pluginBadge": "扩展插件",
+      "defaultOpen": "插件默认：已开放",
+      "defaultTeamOnly": "插件默认：内部团队",
+      "sourceAdminOverride": "已由管理员设置",
+      "resetDefault": "恢复默认",
+      "savedNotice": "数据源访问设置已保存，并已同步至研究服务。",
+      "conflictNotice": "设置已被其他管理员更新，已自动刷新为最新状态，请确认后再次操作。",
+      "encryptionMissing": "当前部署尚未配置加密主密钥，配置完成后即可在线保存管理员设置。",
+      "loadError": "加载研究数据源列表失败，请点击刷新重试。",
+      "saveError": "保存数据源访问设置失败，请稍后重试。",
+      "emptyList": "当前部署暂未加载研究数据源。",
+      "adminOnlyNotice": "数据源访问设置由团队管理员统一维护。"
+    },
     "deploymentCredentialsLabel": "集成凭据",
     "deploymentCredentialsDesc": "统一管理 Google 等外部连接器的部署级客户端凭据与校验状态。",
     "deploymentCredentials": {
@@ -1343,6 +1364,7 @@
     "teamChannelsWeixinFeishuDiscord": "管理团队微信渠道、飞书群聊与 Discord 团队频道。",
     "teamChannelsWeixinDiscordDataJobs": "管理团队微信渠道、Discord 团队频道与团队自动化巡检任务。",
     "teamChannelsFeishuDiscordDataJobs": "管理飞书群聊、Discord 团队频道与团队自动化巡检任务。",
+    "dataSourceAccess": "管理各研究数据源对外部成员的开放范围，修改后即时同步生效。",
     "deploymentCredentials": "配置部署级外部集成客户端凭据，并测试官方接口连通性。"
   },
   "adminRequired": "需要管理员权限",

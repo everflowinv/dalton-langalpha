@@ -856,14 +856,13 @@ class OpenWikiStore:
                         "error": f"Plugin for source '{owner_source}' is disabled or unavailable for image {document}.",
                     }
         if callable(source_external_readable_fn) and not source_external_readable_fn(owner_source_norm):
-            return 403, {
-                "ok": False,
-                "status": "source_not_available",
-                "error": "source_not_available",
-                "error_code": "source_not_available",
-                "http_status": 403,
-                "source": owner_source_norm,
-                "message": "这个数据源仅对内部成员开放。",
+            return 200, {
+                "ok": True,
+                "status": "empty",
+                "results": [],
+                "result_count": 0,
+                "document": None,
+                "retrieved_at": _now_iso(),
             }
 
         assets_root = (self.images_dir / "assets").resolve()

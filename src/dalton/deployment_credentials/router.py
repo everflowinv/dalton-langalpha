@@ -90,6 +90,7 @@ _REQUEST_MODEL_FIELDS: frozenset[str] = frozenset(
         "confirm_cloud_key_rotation",
         "target",
         "slot",
+        "overrides",
     }
 )
 
@@ -222,6 +223,15 @@ class DeploymentSettingsTestRequest(BaseModel):
     expected_revision: int | None = None
     slot: int | None = None
     confirm_url_rebind: bool = False
+
+
+class ResearchSourceAccessUpdateRequest(BaseModel):
+    """Payload for ``PUT /api/v1/dalton/deployment-settings/research-sources``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int | None = None
+    overrides: dict[str, bool | None] = Field(default_factory=dict)
 
 
 router = APIRouter(
@@ -495,5 +505,59 @@ async def test_deployment_settings_endpoint(
     return JSONResponse(
         status_code=200,
         content=probe_result.to_dict(),
+        headers=_NO_STORE_HEADERS,
+    )
+
+
+@router.get("/research-sources")
+async def get_research_source_access_endpoint(
+    user_id: AdminSessionUserId,
+) -> JSONResponse:
+    """Return all loaded research data sources and their effective external-readability settings."""
+    _ = user_id
+    from src.dalton.research_source_access import list_research_sources_with_overrides
+
+    revision, sources = await list_research_sources_with_overrides(
+        profile=resolve_profile(),
+    )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "revision": revision,
+            "encryption_configured": encryption_configured(),
+            "sources": [src.to_dict() for src in sources],
+        },
+        headers=_NO_STORE_HEADERS,
+    )
+
+
+@router.put("/research-sources")
+async def put_research_source_access_endpoint(
+    request: Request,
+    body: ResearchSourceAccessUpdateRequest,
+    user_id: AdminSessionUserId,
+) -> JSONResponse:
+    """Atomically update admin per-source external-readability overrides with audit trail."""
+    from src.dalton.research_source_access import (
+        list_research_sources_with_overrides,
+        write_research_source_overrides,
+    )
+
+    write_result = await write_research_source_overrides(
+        body.overrides,
+        expected_revision=body.expected_revision,
+        actor_user_id=user_id,
+        client_ip=extract_client_ip(request),
+    )
+    revision, sources = await list_research_sources_with_overrides(
+        profile=resolve_profile(),
+    )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "revision": write_result.revision if write_result.revision >= revision else revision,
+            "changed": list(write_result.changed_sources),
+            "sources": [src.to_dict() for src in sources],
+        },
         headers=_NO_STORE_HEADERS,
     )

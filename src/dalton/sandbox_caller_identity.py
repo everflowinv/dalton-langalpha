@@ -27,13 +27,15 @@ import json
 import logging
 import math
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "abound_caller_from_config",
     "bound_caller",
+    "bound_caller_from_config",
     "caller_env",
     "normalize_caller_tier",
     "resolve_caller_tier",
@@ -284,6 +286,59 @@ def bound_caller(
         yield
     finally:
         _current.reset(token)
+
+
+def bound_caller_from_config(
+    config: Any,
+    fallback_thread_id: str,
+    *,
+    tier: Any = None,
+) -> contextlib.AbstractContextManager[None]:
+    """Bind caller identity from a LangGraph ``RunnableConfig`` synchronously."""
+    cfg = dict((config or {}).get("configurable") or {})
+    run_origin = "automation" if cfg.get("turn_origin_automation_id") else None
+    run_id = cfg.get("run_id") or cfg.get("response_id")
+    turn_origin_automation_id = cfg.get("turn_origin_automation_id")
+    automation_execution_id = cfg.get("automation_execution_id")
+    effective_tier = tier if tier is not None else cfg.get("caller_tier")
+    raw_deadline = cfg.get("turn_deadline")
+    raw_limit = cfg.get("turn_time_limit")
+    exp: int | None = None
+    if (
+        isinstance(raw_deadline, (int, float))
+        and not isinstance(raw_deadline, bool)
+        and math.isfinite(raw_deadline)
+    ):
+        exp = int(math.ceil(float(raw_deadline)))
+    elif (
+        isinstance(raw_limit, (int, float))
+        and not isinstance(raw_limit, bool)
+        and math.isfinite(raw_limit)
+        and float(raw_limit) > 0
+    ):
+        exp = int(math.ceil(time.time() + float(raw_limit)))
+    return bound_caller(
+        cfg.get("user_id"),
+        cfg.get("workspace_id"),
+        cfg.get("thread_id") or fallback_thread_id,
+        run_origin=run_origin,
+        run_id=run_id,
+        turn_origin_automation_id=turn_origin_automation_id,
+        automation_execution_id=automation_execution_id,
+        tier=effective_tier,
+        exp=exp,
+    )
+
+
+@contextlib.asynccontextmanager
+async def abound_caller_from_config(
+    config: Any,
+    fallback_thread_id: str,
+) -> AsyncIterator[None]:
+    """Resolve caller tier asynchronously and bind caller identity for the awaited body."""
+    caller_tier = await resolve_caller_tier_from_config(config)
+    with bound_caller_from_config(config, fallback_thread_id, tier=caller_tier):
+        yield
 
 
 def caller_env() -> dict[str, str]:

@@ -980,6 +980,7 @@ async def warm_turn_data_map(
     cache_date: date | None = None,
     conn: Any = None,
     team_memory_enabled: bool = False,
+    caller_tier: str | None = None,
 ) -> str:
     """Read today's cached data map (or static fallback) and bind it to the current turn context."""
     md = await get_or_build_data_map_markdown(
@@ -989,6 +990,19 @@ async def warm_turn_data_map(
         x_search_enabled=x_search_enabled,
         team_memory_enabled=team_memory_enabled,
     )
+    if caller_tier is not None:
+        from src.dalton.sandbox_caller_identity import normalize_caller_tier
+
+        if normalize_caller_tier(caller_tier) == "external":
+            from src.dalton.research_source_access import (
+                filter_data_map_for_external_user,
+                get_backend_external_access_cache,
+                get_external_unreadable_source_ids,
+            )
+
+            overrides = await get_backend_external_access_cache().get_overrides()
+            unreadable = get_external_unreadable_source_ids(overrides=overrides)
+            md = filter_data_map_for_external_user(md, unreadable_sources=unreadable)
     set_turn_data_map(md)
     return md
 

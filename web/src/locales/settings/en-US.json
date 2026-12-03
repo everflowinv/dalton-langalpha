@@ -337,6 +337,7 @@
     "teamModels": "Models & Providers",
     "teamMembers": "Members & Access",
     "teamChannels": "Team Channels & Ops",
+    "dataSourceAccess": "Data Source Access",
     "deploymentCredentials": "Integration Credentials"
   },
   "definition": {
@@ -589,6 +590,26 @@
   "claudeConnectFailed": "Failed to initiate Claude OAuth",
   "claudeOpenAgain": "Open authorize page again",
   "dalton": {
+    "dataSourceAccessLabel": "Data Source Access",
+    "dataSourceAccessDesc": "Manage which research data sources are available to external members with automatic sync.",
+    "dataSourceAccess": {
+      "cardTitle": "Research Data Source Access",
+      "cardDesc": "Lists all research data sources currently loaded in this deployment (including third-party plugins) so admins can choose which ones are readable by external members.",
+      "policyNote": "Each source starts from its connector or plugin default (sources without a declaration stay internal-team only). Any choice saved here takes precedence and syncs to the research host automatically without a restart.",
+      "toggleLabel": "Readable by external members",
+      "pluginBadge": "Plugin",
+      "defaultOpen": "Plugin default: open",
+      "defaultTeamOnly": "Plugin default: internal team",
+      "sourceAdminOverride": "Set by admin",
+      "resetDefault": "Reset to default",
+      "savedNotice": "Data source access settings saved and synced to the research host.",
+      "conflictNotice": "Settings were updated by another admin. The latest state has been loaded; please confirm and try again.",
+      "encryptionMissing": "Configure the deployment encryption key to enable saving admin settings from the web UI.",
+      "loadError": "Could not load the research data source list. Please refresh and try again.",
+      "saveError": "Could not save data source access settings. Please try again shortly.",
+      "emptyList": "No research data sources are currently loaded in this deployment.",
+      "adminOnlyNotice": "Data source access settings are managed by team administrators."
+    },
     "deploymentCredentialsLabel": "Integration Credentials",
     "deploymentCredentialsDesc": "Manage deployment-level OAuth client credentials and endpoint verification.",
     "deploymentCredentials": {
@@ -1253,6 +1274,7 @@
     "teamChannelsWeixinFeishuDiscord": "Manage team WeChat channel access, Feishu team groups, and Discord team channels.",
     "teamChannelsWeixinDiscordDataJobs": "Manage team WeChat channel access, Discord team channels, and scheduled team jobs.",
     "teamChannelsFeishuDiscordDataJobs": "Manage Feishu team groups, Discord team channels, and scheduled team jobs.",
+    "dataSourceAccess": "Manage which research data sources are available to external members with automatic sync.",
     "deploymentCredentials": "Configure deployment-level integration client credentials and verify official endpoints."
   },
   "adminRequired": "Admin permission required",

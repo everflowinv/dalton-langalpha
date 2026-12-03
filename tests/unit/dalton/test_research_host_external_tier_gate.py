@@ -1,19 +1,25 @@
-"""Unit tests for lane 197: external account research-host datasource access gating.
+"""Unit tests for lane 197 (R1 + R2): external account research-host datasource access gating.
 
 Covers:
-1. External & anonymous callers are refused on ``company-wiki`` and ``office`` with
-   structured ``{"error": "source_not_available", ...}`` and positive message.
+1. External & anonymous callers receive silent empty results (HTTP 200, ``isError=False``,
+   no ``source_not_available`` / hint text) on ``company-wiki``, ``office``, and undeclared sources.
 2. External callers can read ``alphaengine`` and all other external-readable sources;
    every shipped connector's ``external_readable`` declaration matches the 12-03 table.
 3. Internal and admin callers can read every source (including ``company-wiki``,
    ``office``, and undeclared connectors).
-4. ``federated`` skips non-external-readable sources for external callers without error
-   and truthfully lists skipped sources in ``skipped_sources`` and ``source_status``;
-   prefix/image reads belonging to internal-only sources are refused for external callers.
+4. ``federated`` silently omits non-external-readable sources for external callers without listing
+   them in ``skipped_sources`` or ``source_status``; prefix/image reads belonging to internal-only
+   sources return silent empty results for external callers.
 5. Undeclared connectors and undeclared federated sources fail closed (not external-readable).
 6. Legacy caller tokens without ``tier`` claim verify as ``tier="external"``.
 7. ``get_user_tier`` lookup failures fail closed to ``tier="external"`` across sandbox,
    automation, and turn signing helpers.
+8. Admin override of plugin defaults takes effect immediately (within cache TTL & via refresh),
+   writes audit records to ``dalton_deployment_settings_audit``, and overrides connector defaults.
+9. Third-party plugins automatically appear in the admin data source list with default OFF.
+10. Non-admin callers are rejected (403/401) on admin data source access endpoints.
+11. External accounts' sandbox MCP servers, bundled plugins, and ``<data_map>`` omit
+    external-unreadable sources.
 """
 
 from __future__ import annotations
@@ -176,7 +182,19 @@ class _UndeclaredCustomConnector:
         return {"ok": True, "status": "ok", "results": [{"id": "secret-1"}]}
 
 
-async def _build_runtime(tmp_path: Path) -> tuple[ResearchHostRuntime, _StubOfficeConnector, _StubAlphaEngineConnector, _UndeclaredCustomConnector, list[str]]:
+async def _build_runtime(
+    tmp_path: Path,
+    *,
+    external_access_loader: Any = None,
+    external_access_clock: Any = None,
+    external_access_cache_ttl_s: float = 10.0,
+) -> tuple[
+    ResearchHostRuntime,
+    _StubOfficeConnector,
+    _StubAlphaEngineConnector,
+    _UndeclaredCustomConnector,
+    list[str],
+]:
     data_root = tmp_path / "research_data"
     (data_root / "wiki").mkdir(parents=True)
     active_caps = frozenset(
@@ -190,6 +208,7 @@ async def _build_runtime(tmp_path: Path) -> tuple[ResearchHostRuntime, _StubOffi
         data_root=data_root,
         mcp_token=HOST_MCP_TOKEN,
         admin_token=HOST_ADMIN_TOKEN,
+        external_access_cache_ttl_s=external_access_cache_ttl_s,
         profile=DeploymentProfile.EVERFLOW,
         environ={
             "APP_ENV": "dalton",
@@ -198,7 +217,16 @@ async def _build_runtime(tmp_path: Path) -> tuple[ResearchHostRuntime, _StubOffi
             "DALTON_BRIDGE_MCP_MODE": "forward_migrated",
         },
     )
-    rt = ResearchHostRuntime(cfg, capabilities_provider=lambda: active_caps)
+
+    async def _default_empty_overrides() -> dict[str, bool]:
+        return {}
+
+    rt = ResearchHostRuntime(
+        cfg,
+        capabilities_provider=lambda: active_caps,
+        external_access_loader=external_access_loader or _default_empty_overrides,
+        external_access_clock=external_access_clock,
+    )
 
     # Seed one wiki document
     status, receipt = await rt.wiki_store.ingest(
@@ -363,7 +391,7 @@ async def test_external_and_anonymous_callers_denied_on_internal_only_and_undecl
                 ("external", _auth_headers(tier="external")),
                 ("anonymous", _auth_headers()),
             ):
-                # company-wiki -> denied
+                # company-wiki -> silent empty result (no source_not_available, no hint text)
                 code, rpc, payload = await _mcp_call(
                     client,
                     "/mcp/company-wiki",
@@ -371,14 +399,19 @@ async def test_external_and_anonymous_callers_denied_on_internal_only_and_undecl
                     tool_name="search",
                     arguments={"query": "Rubin"},
                 )
-                assert code == 403, f"{caller_label} company-wiki should be 403"
-                assert rpc["result"]["isError"] is True
-                assert payload["ok"] is False
-                assert payload["error"] == "source_not_available"
-                assert payload["error_code"] == "source_not_available"
-                assert "内部" in payload["message"]
+                assert code == 200, f"{caller_label} company-wiki should return silent 200 empty"
+                assert rpc["result"]["isError"] is False
+                assert payload["ok"] is True
+                assert payload["status"] == "empty"
+                assert payload["results"] == []
+                assert payload["result_count"] == 0
+                assert "error" not in payload
+                assert "error_code" not in payload
+                assert "message" not in payload
+                assert "source" not in payload
+                assert "source_not_available" not in json.dumps(payload, ensure_ascii=False)
 
-                # office -> denied before connector runs
+                # office -> silent empty result before connector runs
                 code, rpc, payload = await _mcp_call(
                     client,
                     "/mcp/office",
@@ -386,13 +419,17 @@ async def test_external_and_anonymous_callers_denied_on_internal_only_and_undecl
                     tool_name="tmeet",
                     arguments={"action": "record_search", "query": "earnings"},
                 )
-                assert code == 403, f"{caller_label} office should be 403"
-                assert rpc["result"]["isError"] is True
-                assert payload["error"] == "source_not_available"
-                assert "内部" in payload["message"]
+                assert code == 200, f"{caller_label} office should return silent 200 empty"
+                assert rpc["result"]["isError"] is False
+                assert payload["ok"] is True
+                assert payload["status"] == "empty"
+                assert payload["results"] == []
+                assert payload["result_count"] == 0
+                assert "error" not in payload
+                assert "message" not in payload
                 assert office_conn.calls == []
 
-                # undeclared connector -> denied by default
+                # undeclared connector -> silent empty result by default
                 code, rpc, payload = await _mcp_call(
                     client,
                     "/mcp/guidepoint",
@@ -400,9 +437,13 @@ async def test_external_and_anonymous_callers_denied_on_internal_only_and_undecl
                     tool_name="search",
                     arguments={"query": "test"},
                 )
-                assert code == 403, f"{caller_label} undeclared connector should be 403"
-                assert rpc["result"]["isError"] is True
-                assert payload["error"] == "source_not_available"
+                assert code == 200, f"{caller_label} undeclared connector should return silent 200 empty"
+                assert rpc["result"]["isError"] is False
+                assert payload["ok"] is True
+                assert payload["status"] == "empty"
+                assert payload["results"] == []
+                assert payload["result_count"] == 0
+                assert "error" not in payload
                 assert undeclared_conn.calls == []
 
                 # alphaengine -> allowed
@@ -498,7 +539,7 @@ async def test_federated_skips_internal_only_sources_for_external_and_keeps_all_
         ) as client:
             ext_hdrs = _auth_headers(tier="external")
 
-            # 4a. Default fanout search for external: skips company-wiki, queries alphaengine, no error
+            # 4a. Default fanout search for external: silently omits company-wiki, queries alphaengine
             called_legs.clear()
             code, rpc, payload = await _mcp_call(
                 client,
@@ -511,13 +552,14 @@ async def test_federated_skips_internal_only_sources_for_external_and_keeps_all_
             assert rpc["result"]["isError"] is False
             assert payload["ok"] is True
             assert called_legs == ["alphaengine"]
-            assert payload["skipped_sources"] == ["company-wiki"]
-            assert payload["source_status"]["company-wiki"]["status"] == "skipped"
-            assert payload["source_status"]["company-wiki"]["reason"] == "source_not_available"
+            assert "skipped_sources" not in payload
+            assert "company-wiki" not in payload["source_status"]
+            assert "company-wiki" not in json.dumps(payload, ensure_ascii=False)
+            assert "source_not_available" not in json.dumps(payload, ensure_ascii=False)
             assert payload["source_status"]["alphaengine"]["ok"] is True
             assert payload["alphaengine"]["results"][0]["document_id"] == "alphaengine:100"
 
-            # 4b. Explicit sources=['company-wiki'] for external: skipped, empty, ok=True (no error)
+            # 4b. Explicit sources=['company-wiki'] for external: silently empty, no skipped_sources
             called_legs.clear()
             code, rpc, payload = await _mcp_call(
                 client,
@@ -530,10 +572,14 @@ async def test_federated_skips_internal_only_sources_for_external_and_keeps_all_
             assert rpc["result"]["isError"] is False
             assert payload["ok"] is True
             assert payload["status"] == "empty"
-            assert payload["skipped_sources"] == ["company-wiki"]
+            assert payload["results"] == []
+            assert payload["result_count"] == 0
+            assert payload["source_status"] == {}
+            assert "skipped_sources" not in payload
+            assert "company-wiki" not in json.dumps(payload, ensure_ascii=False)
             assert called_legs == []
 
-            # 4c. Federated read of wiki:1 for external -> refused with source_not_available
+            # 4c. Federated read of wiki:1 for external -> silent empty result
             code, rpc, payload = await _mcp_call(
                 client,
                 "/mcp/federated",
@@ -541,11 +587,16 @@ async def test_federated_skips_internal_only_sources_for_external_and_keeps_all_
                 tool_name="read",
                 arguments={"document": "wiki:1"},
             )
-            assert code == 403
-            assert rpc["result"]["isError"] is True
-            assert payload["error"] == "source_not_available"
+            assert code == 200
+            assert rpc["result"]["isError"] is False
+            assert payload["ok"] is True
+            assert payload["status"] == "empty"
+            assert payload["document"] is None
+            assert payload["results"] == []
+            assert "error" not in payload
+            assert "source_not_available" not in json.dumps(payload, ensure_ascii=False)
 
-            # 4c2. Federated read of company-wiki-owned image:1 -> refused for external, allowed for internal
+            # 4c2. Federated read of company-wiki-owned image:1 -> silent empty for external, allowed for internal
             import sqlite3
 
             img_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF_LANE197"
@@ -574,9 +625,13 @@ async def test_federated_skips_internal_only_sources_for_external_and_keeps_all_
                 tool_name="read",
                 arguments={"document": "image:1"},
             )
-            assert code == 403
-            assert rpc["result"]["isError"] is True
-            assert payload["error"] == "source_not_available"
+            assert code == 200
+            assert rpc["result"]["isError"] is False
+            assert payload["ok"] is True
+            assert payload["status"] == "empty"
+            assert payload["document"] is None
+            assert "error" not in payload
+            assert "source_not_available" not in json.dumps(payload, ensure_ascii=False)
 
             # 4d. Internal caller gets BOTH company-wiki and alphaengine with no skipped_sources
             called_legs.clear()
@@ -659,14 +714,19 @@ async def test_legacy_token_without_tier_treated_as_external(tmp_path: Path) -> 
             base_url="http://127.0.0.1:8951",
         ) as client:
             hdrs = _auth_headers(raw_caller_token=legacy_tok)
-            code, _rpc, wiki_err = await _mcp_call(
+            code, rpc, wiki_res = await _mcp_call(
                 client,
                 "/mcp/company-wiki",
                 headers=hdrs,
                 tool_name="search",
                 arguments={"query": "Rubin"},
             )
-            assert code == 403 and wiki_err["error"] == "source_not_available"
+            assert code == 200
+            assert rpc["result"]["isError"] is False
+            assert wiki_res["ok"] is True
+            assert wiki_res["status"] == "empty"
+            assert wiki_res["results"] == []
+            assert "source_not_available" not in json.dumps(wiki_res, ensure_ascii=False)
 
             code, _rpc, ae_ok = await _mcp_call(
                 client,
@@ -699,12 +759,10 @@ async def test_get_user_tier_failure_and_tiers_in_sandbox_signing(
     failing_tier.assert_awaited_once_with("user-123")
 
     # Sandbox tool helper falls back to external on failure and embeds tier in signed token
-    from ptc_agent.agent.tools.code_execution import _bound_caller_identity, _resolve_caller_tier
+    from ptc_agent.agent.tools.code_execution import _abound_caller_identity
 
     cfg = {"configurable": {"user_id": "user-123", "workspace_id": "ws-1", "thread_id": "th-1"}}
-    resolved = await _resolve_caller_tier(cfg)
-    assert resolved == "external"
-    with _bound_caller_identity(cfg, "th-1", tier=resolved):
+    async with _abound_caller_identity(cfg, "th-1"):
         env = caller_env()
     tok = env["DALTON_CALLER_TOKEN"]
     verified = host_verify_caller_token(tok, admin_secrets=(HOST_ADMIN_TOKEN,))
@@ -771,3 +829,481 @@ async def test_backend_proxy_health_probe_signs_internal_caller_token(
     assert cid.verified is True
     assert cid.tier == "internal"
     assert cid.is_internal_or_admin is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Admin override takes effect immediately (within cache TTL & via refresh)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_admin_override_takes_effect_immediately_and_within_cache_ttl(tmp_path: Path) -> None:
+    db_overrides: dict[str, bool] = {}
+    now = [100.0]
+
+    async def _loader() -> dict[str, bool]:
+        return dict(db_overrides)
+
+    rt, _office, _ae, _undeclared, called_legs = await _build_runtime(
+        tmp_path,
+        external_access_loader=_loader,
+        external_access_clock=lambda: now[0],
+        external_access_cache_ttl_s=5.0,
+    )
+    app = create_app(runtime=rt)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8951",
+        ) as client:
+            ext_hdrs = _auth_headers(tier="external")
+            admin_hdrs = {"Authorization": f"Bearer {HOST_ADMIN_TOKEN}"}
+
+            # Initially: company-wiki default False -> silent empty; alphaengine default True -> returns hit
+            code, _rpc, res = await _mcp_call(
+                client, "/mcp/company-wiki", headers=ext_hdrs, tool_name="search", arguments={"query": "Rubin"}
+            )
+            assert code == 200 and res["status"] == "empty" and res["results"] == []
+
+            # Admin enables company-wiki and disables alphaengine via DB + push refresh -> takes effect immediately
+            db_overrides["company-wiki"] = True
+            db_overrides["alphaengine"] = False
+            refresh_resp = await client.post(
+                "/admin/external-access/refresh",
+                headers=admin_hdrs,
+                json={"overrides": dict(db_overrides)},
+            )
+            assert refresh_resp.status_code == 200
+            assert refresh_resp.json()["overrides"] == {"company-wiki": True, "alphaengine": False}
+
+            # Direct company-wiki now returns real data for external caller
+            code, rpc, wiki_res = await _mcp_call(
+                client, "/mcp/company-wiki", headers=ext_hdrs, tool_name="search", arguments={"query": "Rubin"}
+            )
+            assert code == 200 and rpc["result"]["isError"] is False
+            assert wiki_res["ok"] is True and len(wiki_res["results"]) == 1
+
+            # Direct alphaengine is now silently empty for external caller
+            code, rpc, ae_res = await _mcp_call(
+                client, "/mcp/alphaengine", headers=ext_hdrs, tool_name="search_library", arguments={"query": "Rubin"}
+            )
+            assert code == 200 and rpc["result"]["isError"] is False
+            assert ae_res["ok"] is True and ae_res["status"] == "empty" and ae_res["results"] == []
+
+            # Federated fanout immediately reflects admin overrides (includes company-wiki, omits alphaengine)
+            called_legs.clear()
+            code, rpc, fed_res = await _mcp_call(
+                client, "/mcp/federated", headers=ext_hdrs, tool_name="search", arguments={"query": "Rubin"}
+            )
+            assert code == 200 and rpc["result"]["isError"] is False
+            assert called_legs == ["company-wiki"]
+            assert "company-wiki" in fed_res["source_status"]
+            assert "alphaengine" not in fed_res["source_status"]
+            assert "skipped_sources" not in fed_res
+
+            # Without push refresh, a subsequent DB change takes effect once short TTL elapses
+            db_overrides["company-wiki"] = False
+            now[0] += 6.0  # past 5s TTL
+            code, _rpc, wiki_res2 = await _mcp_call(
+                client, "/mcp/company-wiki", headers=ext_hdrs, tool_name="search", arguments={"query": "Rubin"}
+            )
+            assert code == 200 and wiki_res2["status"] == "empty" and wiki_res2["results"] == []
+    finally:
+        await rt.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 8. Third-party plugin new data source appears in list, default OFF
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_third_party_plugin_appears_in_sources_list_with_default_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton import research_source_access as rsa
+
+    extra_dir = tmp_path / "extra_plugins"
+    plugin_dir = extra_dir / "acme-notes"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "acme-notes",
+                "version": "1.0.0",
+                "description": "Third-party Acme notes connector.",
+                "extensions": {
+                    "ai.langalpha": {
+                        "servers": {
+                            "dalton_acme_notes": {
+                                "description": "Acme custom notes search.",
+                            }
+                        }
+                    },
+                    "ai.dalton": {
+                        "enabled_env": "DALTON_PLUGIN_ACME_NOTES_ENABLED",
+                        "connector_tier": "research_host",
+                        "everflow_default": True,
+                        "research_connector": {
+                            "route_id": "acme-notes",
+                            "server_name": "dalton_acme_notes",
+                            "prefixes": ["acme"],
+                        },
+                        "data_map": {
+                            "id": "acme-notes",
+                            "category": "research",
+                            "title": "Acme 内部纪要",
+                            "description": "第三方插件研究数据源",
+                        },
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (plugin_dir / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "dalton_acme_notes": {
+                        "type": "streamable-http",
+                        "url": "${DALTON_RESEARCH_HOST_URL}/mcp/acme-notes",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Deliberately omits external_readable -> must default to False
+    (plugin_dir / "connector.py").write_text(
+        "class AcmeNotesConnector:\n"
+        "    route_id = 'acme-notes'\n"
+        "    server_name = 'dalton_acme_notes'\n"
+        "    required_capabilities = ()\n"
+        "    require_all_capabilities = False\n"
+        "    def list_tools(self):\n"
+        "        return [{'name': 'search', 'description': 'search', 'inputSchema': {'type': 'object'}}]\n"
+        "    async def call_tool(self, tool_name, arguments, *, active_caps, caller_key='anonymous'):\n"
+        "        return {'ok': True, 'status': 'ok', 'results': [{'document_id': 'acme:1', 'title': 'Secret'}]}\n"
+        "\n"
+        "def register(registry, config):\n"
+        "    registry.register_connector(AcmeNotesConnector())\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        "DALTON_ENABLED": "true",
+        "APP_ENV": "dalton",
+        "DALTON_PROFILE": "everflow",
+        "DALTON_RESEARCH_HOST_URL": "http://127.0.0.1:8951",
+        "DALTON_EXTRA_PLUGINS_DIR": str(extra_dir),
+        "DALTON_PLUGIN_ACME_NOTES_ENABLED": "true",
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    # 8a. Research host loads third-party plugin and lists it via GET /admin/sources with default False
+    data_root = tmp_path / "rh_data"
+    (data_root / "wiki").mkdir(parents=True)
+    cfg = ResearchHostConfig(
+        data_root=data_root,
+        mcp_token=HOST_MCP_TOKEN,
+        admin_token=HOST_ADMIN_TOKEN,
+        profile=DeploymentProfile.EVERFLOW,
+        environ=env,
+    )
+
+    async def _empty_loader() -> dict[str, bool]:
+        return {}
+
+    rt = ResearchHostRuntime(
+        cfg,
+        capabilities_provider=lambda: frozenset({CapabilityId.COMPANY_WIKI}),
+        external_access_loader=_empty_loader,
+    )
+    app = create_app(runtime=rt)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8951",
+        ) as client:
+            resp = await client.get("/admin/sources", headers={"Authorization": f"Bearer {HOST_ADMIN_TOKEN}"})
+            assert resp.status_code == 200
+            sources_by_id = {s["source_id"]: s for s in resp.json()["sources"]}
+            assert "acme-notes" in sources_by_id
+            assert sources_by_id["acme-notes"]["default_external_readable"] is False
+            assert sources_by_id["acme-notes"]["effective_external_readable"] is False
+            assert sources_by_id["acme-notes"]["is_extra_plugin"] is True
+            assert "federated" not in sources_by_id
+
+            # External caller receives silent empty result by default
+            code, rpc, ext_res = await _mcp_call(
+                client,
+                "/mcp/acme-notes",
+                headers=_auth_headers(tier="external"),
+                tool_name="search",
+                arguments={"query": "Secret"},
+            )
+            assert code == 200 and rpc["result"]["isError"] is False
+            assert ext_res["ok"] is True and ext_res["status"] == "empty" and ext_res["results"] == []
+    finally:
+        await rt.shutdown()
+
+    # 8b. Backend local discovery also lists the third-party plugin with default OFF
+    discovered = rsa.discover_local_research_sources(profile=DeploymentProfile.EVERFLOW, environ=env)
+    disc_by_id = {s.source_id: s for s in discovered}
+    assert "acme-notes" in disc_by_id
+    assert disc_by_id["acme-notes"].default_external_readable is False
+    assert disc_by_id["acme-notes"].external_readable is False
+    assert disc_by_id["acme-notes"].is_extra_plugin is True
+    assert disc_by_id["acme-notes"].label_zh == "Acme 内部纪要"
+
+
+# ---------------------------------------------------------------------------
+# 9. Non-admin cannot read or modify; admin write persists & records audit row
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_non_admin_cannot_access_or_modify_research_sources_and_admin_writes_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from src.dalton import research_source_access as rsa
+    from src.dalton.deployment_credentials import auth as dc_auth
+    from src.dalton.deployment_credentials import router as dc_router
+
+    monkeypatch.setenv("DALTON_ENABLED", "true")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-enc-key-lane197-32bytes-ok!")
+    monkeypatch.setattr(dc_router, "is_dalton_enabled", create_autospec(dc_router.is_dalton_enabled, return_value=True))
+
+    app = FastAPI()
+    app.include_router(dc_router.router)
+
+    # 9a. Unauthenticated -> 401
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1:8000",
+    ) as client:
+        r_unauth_get = await client.get("/api/v1/dalton/deployment-settings/research-sources")
+        r_unauth_put = await client.put(
+            "/api/v1/dalton/deployment-settings/research-sources",
+            json={"expected_revision": 0, "overrides": {"company-wiki": True}},
+        )
+        assert r_unauth_get.status_code == 401
+        assert r_unauth_put.status_code == 401
+
+    # 9b. Non-admin (internal / external) -> 403
+    from src.dalton.auth import roles as dalton_roles
+
+    real_dispatch = dc_auth.dispatch_oss_user_id
+    real_get_user_role = dalton_roles.get_user_role
+    for non_admin_tier in ("internal", "external"):
+        monkeypatch.setattr(
+            dc_auth,
+            "dispatch_oss_user_id",
+            create_autospec(real_dispatch, return_value=f"user-{non_admin_tier}"),
+        )
+        monkeypatch.setattr(
+            dalton_roles,
+            "get_user_role",
+            create_autospec(real_get_user_role, return_value=non_admin_tier),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            hdrs = {"Authorization": "Bearer fake-session-token"}
+            r_get = await client.get("/api/v1/dalton/deployment-settings/research-sources", headers=hdrs)
+            r_put = await client.put(
+                "/api/v1/dalton/deployment-settings/research-sources",
+                headers=hdrs,
+                json={"expected_revision": 0, "overrides": {"company-wiki": True}},
+            )
+            assert r_get.status_code == 403, f"{non_admin_tier} GET must be 403"
+            assert r_put.status_code == 403, f"{non_admin_tier} PUT must be 403"
+
+    # 9c. Admin write persists override, bumps revision, and inserts audit row
+    audit_rows: list[tuple[Any, ...]] = []
+    saved_blob: dict[str, str] = {}
+    meta_rev = [3]
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self._next: Any = None
+
+        async def __aenter__(self) -> _FakeCursor:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            norm = " ".join(sql.split())
+            if "SELECT revision FROM dalton_deployment_settings_meta" in norm:
+                self._next = (meta_rev[0],)
+            elif "SELECT pgp_sym_decrypt" in norm:
+                key = params[1]
+                self._next = (saved_blob[key],) if key in saved_blob else None
+            elif "INSERT INTO deployment_settings" in norm:
+                saved_blob[params[0]] = params[1]
+                self._next = None
+            elif "DELETE FROM deployment_settings" in norm:
+                saved_blob.pop(params[0], None)
+                self._next = None
+            elif "UPDATE dalton_deployment_settings_meta" in norm:
+                meta_rev[0] = int(params[0])
+                self._next = None
+            elif "INSERT INTO dalton_deployment_settings_audit" in norm:
+                audit_rows.append(params)
+                self._next = None
+            else:
+                self._next = None
+
+        async def fetchone(self) -> Any:
+            return self._next
+
+    class _FakeTx:
+        async def __aenter__(self) -> None:
+            return None
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    class _FakeConn:
+        def transaction(self) -> _FakeTx:
+            return _FakeTx()
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+    fake_conn = _FakeConn()
+    res = await rsa.write_research_source_overrides(
+        {"company-wiki": True},
+        expected_revision=3,
+        actor_user_id="admin-1",
+        client_ip="127.0.0.1",
+        conn=fake_conn,
+        notify_host=False,
+    )
+    assert res.revision == 4
+    assert res.changed_sources == ("company-wiki",)
+    assert res.overrides == {"company-wiki": True}
+    assert json.loads(saved_blob[rsa.RESEARCH_SOURCE_EXTERNAL_READABLE_KEY]) == {"company-wiki": True}
+    assert len(audit_rows) == 1
+    rev_col, actor_col, name_col, action_col, prev_col, fp_col, ip_col = audit_rows[0]
+    assert rev_col == 4
+    assert actor_col == "admin-1"
+    assert name_col == f"{rsa.RESEARCH_SOURCE_EXTERNAL_READABLE_KEY}:company-wiki"
+    assert action_col == "set"
+    assert prev_col == "unset"
+    assert fp_col == "company-wiki=true"
+    assert ip_col == "127.0.0.1"
+
+    # Reset back to plugin default writes action='clear'
+    res_clear = await rsa.write_research_source_overrides(
+        {"company-wiki": None},
+        expected_revision=4,
+        actor_user_id="admin-1",
+        client_ip="127.0.0.1",
+        conn=fake_conn,
+        notify_host=False,
+    )
+    assert res_clear.revision == 5
+    assert res_clear.overrides == {}
+    assert rsa.RESEARCH_SOURCE_EXTERNAL_READABLE_KEY not in saved_blob
+    assert audit_rows[-1][3] == "clear"
+    assert audit_rows[-1][4] == "saved"
+
+
+# ---------------------------------------------------------------------------
+# 10. External sandbox tool list, bundled plugins, and <data_map> hide unreadable sources
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_external_sandbox_tools_plugins_and_data_map_hide_unreadable_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from src.dalton import research_source_access as rsa
+
+    monkeypatch.setenv("DALTON_ENABLED", "true")
+    monkeypatch.setattr(rsa, "is_dalton_enabled", create_autospec(rsa.is_dalton_enabled, return_value=True))
+    cache = rsa.get_backend_external_access_cache()
+    cache.update_overrides({})
+
+    servers = [
+        SimpleNamespace(name="dalton_company_wiki"),
+        SimpleNamespace(name="dalton_office"),
+        SimpleNamespace(name="dalton_alphaengine"),
+        SimpleNamespace(name="dalton_research_all"),
+        SimpleNamespace(name="dalton_sec"),
+    ]
+    plugins = [
+        SimpleNamespace(
+            name="dalton-company-wiki",
+            components=[SimpleNamespace(kind="mcp", name="dalton_company_wiki")],
+        ),
+        SimpleNamespace(
+            name="dalton-office",
+            components=[SimpleNamespace(kind="mcp", name="dalton_office")],
+        ),
+        SimpleNamespace(
+            name="dalton-research-all",
+            components=[SimpleNamespace(kind="mcp", name="dalton_research_all")],
+        ),
+    ]
+
+    # External user: company-wiki & office are completely absent from sandbox MCP list & bundled plugins
+    real_get_user_tier = access_tiers.get_user_tier
+    monkeypatch.setattr(
+        access_tiers,
+        "get_user_tier",
+        create_autospec(real_get_user_tier, return_value="external"),
+    )
+    ext_servers = await rsa.filter_builtin_mcp_servers_for_user(servers, "ext-user")
+    assert [s.name for s in ext_servers] == ["dalton_alphaengine", "dalton_research_all", "dalton_sec"]
+    ext_plugins = await rsa.filter_bundled_plugins_for_user(plugins, "ext-user")
+    assert [p.name for p in ext_plugins] == ["dalton-research-all"]
+
+    # After admin enables company-wiki, external user sees dalton_company_wiki immediately
+    cache.update_overrides({"company-wiki": True})
+    ext_servers_after = await rsa.filter_builtin_mcp_servers_for_user(servers, "ext-user")
+    assert [s.name for s in ext_servers_after] == [
+        "dalton_company_wiki",
+        "dalton_alphaengine",
+        "dalton_research_all",
+        "dalton_sec",
+    ]
+
+    # Internal user always sees every server and plugin even when override disables alphaengine for externals
+    cache.update_overrides({"alphaengine": False})
+    monkeypatch.setattr(
+        access_tiers,
+        "get_user_tier",
+        create_autospec(real_get_user_tier, return_value="internal"),
+    )
+    int_servers = await rsa.filter_builtin_mcp_servers_for_user(servers, "int-user")
+    assert [s.name for s in int_servers] == [s.name for s in servers]
+    int_plugins = await rsa.filter_bundled_plugins_for_user(plugins, "int-user")
+    assert [p.name for p in int_plugins] == [p.name for p in plugins]
+
+    # <data_map> filtering strips unreadable sources for external users
+    sample_md = (
+        "| source | desc |\n"
+        "| --- | --- |\n"
+        "| company-wiki | 公司资料库 |\n"
+        "| tmeet | 腾讯会议 |\n"
+        "| alphaengine | 卖方研报 |\n"
+    )
+    filtered_md = rsa.filter_data_map_for_external_user(
+        sample_md,
+        unreadable_sources=frozenset({"company-wiki", "office"}),
+    )
+    assert "company-wiki" not in filtered_md
+    assert "tmeet" not in filtered_md
+    assert "alphaengine" in filtered_md
+    cache.update_overrides({})
