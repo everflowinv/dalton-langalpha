@@ -82,7 +82,7 @@ const ResetPassword = React.lazy(() => import('./pages/Login/ResetPassword'));
 // DALTON-HOOK(invite-signup): public invite redemption page (/invite#<token>)
 const InviteRedeemPage = React.lazy(() => import('./lib/dalton/InviteRedeemPage'));
 // DALTON-HOOK(mcp-gateway): OAuth 2.1 consent page (/oauth/mcp/consent?req_id=...)
-const OAuthMcpConsentPage = React.lazy(withCopy(() => import('./lib/dalton/McpOAuthViews'), ['mcp']));
+const OAuthMcpConsentPage = React.lazy(withCopy(() => import('./lib/dalton/McpOAuthViews'), ['mcp', 'settings']));
 // DALTON-HOOK(monitors): anonymous read-only viewer route for public monitors (/m/:slug)
 const PublicMonitorPage = React.lazy(withCopy(() => import('./pages/Monitors/PublicMonitorPage'), ['marketView', 'mcp', 'monitors']));
 // DALTON-HOOK(standalone-core): first-admin bootstrap route (/setup/admin) in local auth mode

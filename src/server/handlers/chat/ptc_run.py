@@ -1503,6 +1503,11 @@ async def astream_ptc_workflow(
         # DALTON-HOOK(quota-exhaustion): forward per-turn channel quota fallback controller and unattended turn marker for subagents & send_message
         _channel_quota_fallback = getattr(config, "_dalton_channel_quota_fallback", None)
 
+        # DALTON-HOOK(sandbox-caller-identity): cache turn caller tier once per turn (fail-closed external)
+        from src.dalton.sandbox_caller_identity import resolve_caller_tier
+
+        _turn_caller_tier = await resolve_caller_tier(user_id)
+
         # DALTON-HOOK(colleague-dispatch): stamp turn_admitted_workspace_id and workspace_owner_id in configurable
         extra_configurable = {
             **(extra_configurable or {}),
@@ -1525,6 +1530,8 @@ async def astream_ptc_workflow(
             **({"retried_origin": retried_origin} if retried_origin else {}),
             # DALTON-HOOK(colleague-access): forward agent_role and initial cross-user analyst outbound guard flag
             "agent_role": route.role,
+            # DALTON-HOOK(sandbox-caller-identity): carry resolved caller tier into sandbox/automation caller tokens
+            "caller_tier": _turn_caller_tier,
             # DALTON-HOOK(cos-verbatim-forward): forward pre-injection raw user request (None when turn has no user text) and approved HITL dispatch payloads
             "cos_turn_verbatim_request": turn_verbatim_request,
             **(

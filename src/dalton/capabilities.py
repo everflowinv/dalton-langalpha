@@ -2813,6 +2813,9 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("watchlist.py", "reconcile_watchlist_endpoint"): CORE_CAPABILITY,
         # --- research_host/app.py (standalone research-host service) ---
         ("research_host/app.py", "healthz"): CORE_CAPABILITY,
+        ("research_host/app.py", "admin_health"): CORE_CAPABILITY,
+        ("research_host/app.py", "list_admin_sources"): CORE_CAPABILITY,
+        ("research_host/app.py", "refresh_external_access_policy"): CORE_CAPABILITY,
         ("research_host/app.py", "get_drain"): CORE_CAPABILITY,
         ("research_host/app.py", "set_drain"): CORE_CAPABILITY,
         ("research_host/app.py", "acquire_connector_lock"): CORE_CAPABILITY,
@@ -2830,6 +2833,8 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("deployment_credentials/router.py", "get_deployment_settings_endpoint"): CORE_CAPABILITY,
         ("deployment_credentials/router.py", "put_deployment_settings_endpoint"): CORE_CAPABILITY,
         ("deployment_credentials/router.py", "test_deployment_settings_endpoint"): CORE_CAPABILITY,
+        ("deployment_credentials/router.py", "get_research_source_access_endpoint"): CORE_CAPABILITY,
+        ("deployment_credentials/router.py", "put_research_source_access_endpoint"): CORE_CAPABILITY,
         # --- integrations_router.py (per-service single-capability gating in handlers, §6 item 1) ---
         ("integrations_router.py", "list_personal_integrations_endpoint"): CORE_CAPABILITY,
         ("integrations_router.py", "authorize_personal_integration_endpoint"): CORE_CAPABILITY,

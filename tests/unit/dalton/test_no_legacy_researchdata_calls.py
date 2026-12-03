@@ -157,6 +157,8 @@ _INFRA_EXEMPT_FILES: frozenset[str] = frozenset(
         # Step 3 pending realrun probes (explicitly scheduled in design §6.5 Step 3)
         "scripts/dalton/realrun/g4_autonomy.py",
         "scripts/dalton/realrun/g7_bridge.py",
+        # Recognizes legacy bridge server configs in order to gate them (lane 197); calls nothing
+        "src/dalton/research_source_access.py",
         # Split MCP server docstring referencing legacy contract parity
         "plugins/dalton_macro/dalton_macro_mcp_server.py",
         # Upstream market-data MCP server whose docstring is pinned by agent_docstring_lock.json & check_hooks.sh

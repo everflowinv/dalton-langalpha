@@ -59,6 +59,11 @@ class EstimatesConnector:
     server_name = "dalton_estimates"
     required_capabilities = (CapabilityId.ESTIMATES,)
     require_all_capabilities = True
+    external_readable = True
+    label_zh = "一致预期（Estimates）"
+    label_en = "Consensus Estimates"
+    description_zh = "营收、盈利等市场一致预期快照。"
+    description_en = "Market consensus revenue and earnings estimate snapshots."
 
     def __init__(
         self,

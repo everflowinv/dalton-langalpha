@@ -63,6 +63,7 @@ def _make_bridge(
         monkeypatch.delenv("DALTON_GCAL_CALENDAR_ID", raising=False)
     else:
         monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", calendar_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "gcal-test-admin-token")
     return rb.ResearchDataBridge(rb.BridgeConfig())
 
 
@@ -107,8 +108,16 @@ def _json_out(payload: Any, returncode: int = 0) -> tuple[bytes, bytes, int]:
 
 
 async def _call(bridge: rb.ResearchDataBridge, args: dict[str, Any]) -> dict[str, Any]:
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    int_tok = sign_caller_token(
+        {"user": "gcal-test-internal", "workspace": "ws-1", "thread": "th-1", "tier": "internal"},
+        admin_token=str(getattr(bridge.cfg, "admin_token", "") or "gcal-test-admin-token"),
+    )
     resp = await bridge.handle_tools_call(
-        1, {"name": "research", "arguments": {"route": "gcal", **args}}
+        1,
+        {"name": "research", "arguments": {"route": "gcal", **args}},
+        caller_identity={"token": int_tok} if int_tok else None,
     )
     return json.loads(resp["result"]["content"][0]["text"])
 
@@ -520,10 +529,15 @@ async def test_catalog_injects_gcal_without_calling_gws(
 
     exec_mock.side_effect = _fake_exec
     monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_mock)
-    listed = await bridge.handle_tools_call(2, {"name": "catalog", "arguments": {}})
+    _int_caller = {"user": "u-int", "tier": "internal", "_caller_verified": True}
+    listed = await bridge.handle_tools_call(
+        2, {"name": "catalog", "arguments": {}}, caller_identity=_int_caller
+    )
     listed_body = json.loads(listed["result"]["content"][0]["text"])
     assert any(item.get("id") == "gcal" for item in listed_body["routes"])
-    single = await bridge.handle_tools_call(3, {"name": "catalog", "arguments": {"route": "gcal"}})
+    single = await bridge.handle_tools_call(
+        3, {"name": "catalog", "arguments": {"route": "gcal"}}, caller_identity=_int_caller
+    )
     single_body = json.loads(single["result"]["content"][0]["text"])
     assert single_body["route_count"] == 1
     entry = single_body["routes"][0]

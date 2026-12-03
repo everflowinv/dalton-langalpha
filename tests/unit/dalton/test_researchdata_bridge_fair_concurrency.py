@@ -803,6 +803,7 @@ async def test_caller_identity_propagates_run_origin_automation_to_bridge(
         "run_id": "",
         "turn_origin_automation_id": "auto-uuid-1",
         "automation_execution_id": "",
+        "tier": "external",
         "exp": deadline_ts,
     }
     # Must NOT be signed directly with raw admin token (must use HKDF subkey).

@@ -347,3 +347,54 @@ export function parseDeploymentSettingsError(err: unknown): ParsedDeploymentSett
     isNetworkError,
   };
 }
+
+// ── Research Data Source External Access ─────────────────────────────────────
+
+export interface ResearchSourceAccessItem {
+  source_id: string;
+  server_name: string;
+  label_zh: string;
+  label_en: string;
+  description_zh: string;
+  description_en: string;
+  default_external_readable: boolean;
+  external_readable: boolean;
+  overridden: boolean;
+  enabled: boolean;
+  is_extra_plugin: boolean;
+  prefixes: string[];
+}
+
+export interface ResearchSourceAccessResponse {
+  revision: number;
+  encryption_configured: boolean;
+  sources: ResearchSourceAccessItem[];
+}
+
+export interface ResearchSourceAccessUpdatePayload {
+  expected_revision?: number | null;
+  overrides: Record<string, boolean | null>;
+}
+
+export interface ResearchSourceAccessUpdateResponse {
+  revision: number;
+  changed: string[];
+  sources: ResearchSourceAccessItem[];
+}
+
+export const RESEARCH_SOURCE_ACCESS_ENDPOINT = `${DEPLOYMENT_SETTINGS_ENDPOINT}/research-sources`;
+
+export async function fetchResearchSourceAccess(): Promise<ResearchSourceAccessResponse> {
+  const { data } = await api.get<ResearchSourceAccessResponse>(RESEARCH_SOURCE_ACCESS_ENDPOINT);
+  return data;
+}
+
+export async function updateResearchSourceAccess(
+  payload: ResearchSourceAccessUpdatePayload,
+): Promise<ResearchSourceAccessUpdateResponse> {
+  const { data } = await api.put<ResearchSourceAccessUpdateResponse>(
+    RESEARCH_SOURCE_ACCESS_ENDPOINT,
+    payload,
+  );
+  return data;
+}

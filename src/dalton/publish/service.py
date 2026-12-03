@@ -30,6 +30,7 @@ from src.dalton.knowledge.render import render_published_index_md
 from src.dalton.knowledge.service import apply_update
 from src.dalton.publish.audit import (
     AuditBuildTimeout,
+    AuditResult,
     _is_timeout_uncertain_item,
     aaudit_draft,
     resolve_audit_config_fingerprint,
@@ -37,6 +38,7 @@ from src.dalton.publish.audit import (
     format_audit_summary_from_dict,
     render_annotated_draft,
     render_audit_md,
+    serialize_paragraph_cache,
     try_load_reusable_audit_from_md,
 )
 from src.dalton.publish.files import (
@@ -48,32 +50,34 @@ from src.dalton.publish.files import (
 from src.dalton.publish.match import (
     SourceParseCache,
     _extract_evidence_ref_path,
-    _extract_segment_qualifier,
     _is_draft_provenance_record,
     _is_draft_self_ref,
     _is_legacy_thesis_evidence,
     _normalize_cell_coord,
     _normalize_model_spec,
     count_unrecalculated_formulas,
-    metrics_match,
+    parse_model_spec,
     read_model_cell,
+    read_model_sheet_cells,
+    read_workbook_all_sheets,
     values_within_tolerance,
 )
 from src.dalton.publish.numbers import (
+    _PERIOD_TOKEN_RE,
     extract_figures,
     normalize_period,
     parse_facts_ledger,
     parse_footnotes,
 )
 from src.dalton.publish.review import ReviewBundle, run_review
-from src.dalton.settings import get_dalton_config
+from src.dalton.settings import get_dalton_audit_cache_hmac_key, get_dalton_config
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
 
 _PROV_REF_RE = re.compile(r"\bprov:([0-9a-fA-F-]+)\b")
 _MODEL_REF_RE = re.compile(
-    r"\bmodel:([^\s,;)}\]>#!]+\.xlsx[#!]![^\s,;)}\]>]+|[^\s,;)}\]>#!]+\.xlsx[#!][^\s,;)}\]>]+!\$?[A-Za-z]{1,3}\$?\d+)\b",
+    r"\bmodel:([^\s,;)}\]>#!]+\.xlsx[#!][^\n,;)}\]>（(]+?!\$?[A-Za-z]{1,3}\$?\d+|[^\s,;)}\]>#!]+\.xlsx[#!][^\s,;)}\]>#（(]+)",
     re.IGNORECASE,
 )
 
@@ -83,6 +87,13 @@ def _derive_sidecar_paths(draft_path: str) -> tuple[str, str]:
     stem = p.stem
     parent = str(p.parent) if str(p.parent) != "." else "drafts"
     return f"{parent}/{stem}.audit.md", f"{parent}/{stem}.annotated.md"
+
+
+def _derive_para_cache_path(draft_path: str) -> str:
+    p = Path(draft_path)
+    stem = p.stem
+    parent = str(p.parent) if str(p.parent) != "." else "drafts"
+    return f"{parent}/{stem}.audit.cache.json"
 
 
 async def _read_optional_text(backend: Any, path: str) -> str | None:
@@ -173,7 +184,7 @@ async def _load_referenced_model_cells(
 ) -> dict[str, dict[str, Any]]:
     """Read `.xlsx` cells explicitly referenced by `model:<path>#<Sheet>!<Cell>` in the draft or facts ledger."""
     specs = _extract_referenced_model_specs(draft_text, facts_text)
-    if not specs or backend is None:
+    if backend is None:
         return {}
 
     version_meta: dict[str, tuple[bool, str]] = {}
@@ -185,27 +196,20 @@ async def _load_referenced_model_cells(
                 str(ver.get("sha256") or ""),
             )
 
+    if not specs and not version_meta:
+        return {}
+
     xlsx_cache: dict[str, bytes | None] = {}
     cells_out: dict[str, dict[str, Any]] = {}
 
     for m_spec in specs:
-        if "#" in m_spec:
-            xlsx_path, sheet_cell = m_spec.split("#", 1)
-        elif "!" in m_spec:
-            xlsx_path, sheet_cell = m_spec.split("!", 1)
-        else:
+        xlsx_path, sheet_name, cell_coord = parse_model_spec(m_spec)
+        if not xlsx_path or (not sheet_name and not cell_coord):
             continue
-        xlsx_path = xlsx_path.strip()
-        sheet_cell = sheet_cell.strip()
-        if not xlsx_path or not sheet_cell:
-            continue
-        if "!" in sheet_cell:
-            sheet_name, cell_coord = sheet_cell.split("!", 1)
-        else:
-            sheet_name, cell_coord = "", sheet_cell
-        norm_coord = _normalize_cell_coord(cell_coord)
+        sheet_cell = f"{sheet_name}!{cell_coord}" if (sheet_name and cell_coord) else (cell_coord or sheet_name)
+        norm_coord = _normalize_cell_coord(cell_coord) if cell_coord else ""
         norm_sheet_cell = (
-            f"{sheet_name.strip()}!{norm_coord}" if sheet_name.strip() else norm_coord
+            f"{sheet_name}!{norm_coord}" if (sheet_name and norm_coord) else (norm_coord or sheet_name)
         )
         if xlsx_path not in xlsx_cache:
             xlsx_cache[xlsx_path] = await _read_optional_bytes(backend, xlsx_path)
@@ -229,11 +233,74 @@ async def _load_referenced_model_cells(
             cells_out[_normalize_model_spec(m_spec)] = dl_err
             cells_out[xlsx_path] = dl_err
             continue
+        file_sha = hashlib.sha256(xlsx_bytes).hexdigest()
+        if not norm_coord and sheet_name:
+            # Sheet-only reference (`model:<path>!<Sheet>` or `#<Sheet>`): load all cached numeric cells on that sheet.
+            resolved_sh, sheet_cells, sh_err = await asyncio.to_thread(
+                read_model_sheet_cells, xlsx_bytes, sheet_name
+            )
+            if sh_err is not None:
+                err_entry: dict[str, Any] = {
+                    "value": None,
+                    "unit": "",
+                    "period": "",
+                    "metric": "",
+                    "recalculated": recalc,
+                    "sha256": file_sha,
+                    "file_sha256": file_sha,
+                    "from_xlsx": True,
+                    "error": sh_err,
+                }
+                cells_out[f"{xlsx_path}#{sheet_name}"] = err_entry
+                cells_out[m_spec] = err_entry
+                cells_out[_normalize_model_spec(m_spec)] = err_entry
+                if "读取失败" in sh_err or "没有可用工作表" in sh_err or "模型文件为空" in sh_err:
+                    cells_out[xlsx_path] = err_entry
+                continue
+            cell_keys: list[str] = []
+            for sc in sheet_cells:
+                coord_i = str(sc["coord"])
+                ckey = f"{xlsx_path}#{resolved_sh}!{coord_i}"
+                cell_keys.append(ckey)
+                cells_out.setdefault(
+                    ckey,
+                    {
+                        "value": sc["value"],
+                        "unit": sc["unit"],
+                        "currency": sc["currency"],
+                        "stored_as_ratio": sc["stored_as_ratio"],
+                        "pct_from_number_format": sc["pct_from_number_format"],
+                        "unit_conflict_warning": sc["unit_conflict_warning"],
+                        "row_label": sc["row_label"],
+                        "col_label": sc["col_label"],
+                        "sheet_unit_note": sc["sheet_unit_note"],
+                        "period": sc["period"],
+                        "metric": sc["metric"],
+                        "recalculated": recalc,
+                        "sha256": file_sha,
+                        "file_sha256": file_sha,
+                        "from_xlsx": True,
+                    },
+                )
+            sheet_idx_entry: dict[str, Any] = {
+                "sheet_ref": True,
+                "sheet_name": resolved_sh,
+                "xlsx_path": xlsx_path,
+                "cell_keys": cell_keys,
+                "recalculated": recalc,
+                "sha256": file_sha,
+                "file_sha256": file_sha,
+                "from_xlsx": True,
+            }
+            cells_out[f"{xlsx_path}#{sheet_name}"] = sheet_idx_entry
+            cells_out[f"{xlsx_path}#{resolved_sh}"] = sheet_idx_entry
+            cells_out[m_spec] = sheet_idx_entry
+            cells_out[_normalize_model_spec(m_spec)] = sheet_idx_entry
+            continue
         cell_read = await asyncio.to_thread(
             read_model_cell, xlsx_bytes, sheet_name, cell_coord
         )
         val, unit_hint, err = cell_read
-        file_sha = hashlib.sha256(xlsx_bytes).hexdigest()
         if (
             err is not None
             or val is None
@@ -272,6 +339,22 @@ async def _load_referenced_model_cells(
         unit_conflict_warning = getattr(cell_read, "unit_conflict_warning", None)
         eff_unit = "pct" if stored_as_ratio else (unit_hint if unit_hint else "")
         cell_currency = None if stored_as_ratio else getattr(unit_hint, "currency", None)
+        row_label = str(getattr(cell_read, "row_label", "") or "").strip()
+        col_label = str(getattr(cell_read, "col_label", "") or "").strip()
+        sheet_unit_note = str(getattr(cell_read, "sheet_unit_note", "") or "").strip()
+        inferred_period = ""
+        for hdr_text in (col_label, row_label):
+            if not hdr_text:
+                continue
+            pm = _PERIOD_TOKEN_RE.search(hdr_text)
+            if pm:
+                inferred_period = normalize_period(pm.group(1))
+                break
+            m_yr = re.search(r"\b((?:19|20)\d{2})\b", hdr_text)
+            if m_yr:
+                inferred_period = f"FY{m_yr.group(1)}"
+                break
+        inferred_metric = row_label or (col_label if not inferred_period else "")
         entry = {
             "value": float(val),
             "unit": eff_unit,
@@ -279,8 +362,11 @@ async def _load_referenced_model_cells(
             "stored_as_ratio": stored_as_ratio,
             "pct_from_number_format": stored_as_ratio,
             "unit_conflict_warning": unit_conflict_warning,
-            "period": "",
-            "metric": "",
+            "row_label": row_label,
+            "col_label": col_label,
+            "sheet_unit_note": sheet_unit_note,
+            "period": inferred_period,
+            "metric": inferred_metric,
             "recalculated": recalc,
             "sha256": file_sha,
             "file_sha256": file_sha,
@@ -290,6 +376,45 @@ async def _load_referenced_model_cells(
         cells_out[f"{xlsx_path}#{norm_sheet_cell}"] = entry
         cells_out[m_spec] = entry
         cells_out[_normalize_model_spec(m_spec)] = entry
+
+    # Also scan all worksheets of already-loaded (or models_doc-registered) recalculated workbooks
+    # so fallback/uncited recall can reach unreferenced peer/financial rows (e.g. Comparable Companies).
+    for vpath, (v_recalc, _v_sha) in version_meta.items():
+        if v_recalc and vpath.lower().endswith(".xlsx") and vpath not in xlsx_cache:
+            xlsx_cache[vpath] = await _read_optional_bytes(backend, vpath)
+    for xlsx_path, xlsx_bytes in xlsx_cache.items():
+        if not xlsx_bytes:
+            continue
+        recalc, _sha_meta = version_meta.get(xlsx_path, (True, ""))
+        if not recalc:
+            continue
+        file_sha = hashlib.sha256(xlsx_bytes).hexdigest()
+        all_sheets = await asyncio.to_thread(read_workbook_all_sheets, xlsx_bytes)
+        for resolved_sh, sheet_cells in all_sheets:
+            for sc in sheet_cells:
+                coord_i = str(sc["coord"])
+                ckey = f"{xlsx_path}#{resolved_sh}!{coord_i}"
+                cells_out.setdefault(
+                    ckey,
+                    {
+                        "value": sc["value"],
+                        "unit": sc["unit"],
+                        "currency": sc["currency"],
+                        "stored_as_ratio": sc["stored_as_ratio"],
+                        "pct_from_number_format": sc["pct_from_number_format"],
+                        "unit_conflict_warning": sc["unit_conflict_warning"],
+                        "row_label": sc["row_label"],
+                        "col_label": sc["col_label"],
+                        "sheet_unit_note": sc["sheet_unit_note"],
+                        "period": sc["period"],
+                        "metric": sc["metric"],
+                        "recalculated": recalc,
+                        "sha256": file_sha,
+                        "file_sha256": file_sha,
+                        "from_xlsx": True,
+                        "from_workbook_scan": True,
+                    },
+                )
 
     return cells_out
 
@@ -482,11 +607,25 @@ async def _load_evidence_ref_bodies(
     backend: Any,
     thesis_doc: dict[str, Any] | None,
     draft_path: str = "",
+    *,
+    read_errors: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Load workspace file bodies referenced by `thesis.json` `evidence[].source.ref`, excluding the draft itself."""
     if backend is None or not isinstance(thesis_doc, dict):
         return {}
     out: dict[str, str] = {}
+    failed_paths: dict[str, str] = {}
+
+    def _record_err(ref_p: str, ev_obj: dict[str, Any], err_txt: str) -> None:
+        if read_errors is None:
+            return
+        read_errors.setdefault("evidence_refs", {})[ref_p] = err_txt
+        eid = str(ev_obj.get("id") or "").strip()
+        if eid:
+            ev_ids = read_errors.setdefault("evidence_ids", [])
+            if eid not in ev_ids:
+                ev_ids.append(eid)
+
     for ev in thesis_doc.get("evidence") or []:
         if not isinstance(ev, dict) or _is_legacy_thesis_evidence(ev):
             continue
@@ -495,7 +634,33 @@ async def _load_evidence_ref_bodies(
             continue
         if ref_path in out:
             continue
-        text = await _read_optional_text(backend, ref_path)
+        if ref_path in failed_paths:
+            _record_err(ref_path, ev, failed_paths[ref_path])
+            continue
+        text: str | None = None
+        read_exc: Exception | None = None
+        if hasattr(backend, "aread_text"):
+            try:
+                val = await backend.aread_text(ref_path)
+                text = val if isinstance(val, str) else None
+            except FileNotFoundError:
+                text = None
+            except Exception as exc:
+                read_exc = exc
+        elif hasattr(backend, "adownload_file_bytes"):
+            try:
+                raw = await backend.adownload_file_bytes(ref_path)
+                text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else None
+            except FileNotFoundError:
+                text = None
+            except Exception as exc:
+                read_exc = exc
+        if read_exc is not None:
+            err_msg = str(read_exc) or type(read_exc).__name__
+            logger.warning("Failed to read evidence ref %s: %s", ref_path, err_msg)
+            failed_paths[ref_path] = err_msg
+            _record_err(ref_path, ev, err_msg)
+            continue
         if isinstance(text, str) and text.strip():
             out[ref_path] = text
     return out
@@ -765,13 +930,6 @@ def _prov_hits_all_key_figures(
             for sf in cache.figures(body):
                 if sf.exempt:
                     continue
-                if fig.metric:
-                    if not sf.metric or not metrics_match(fig.metric, sf.metric):
-                        continue
-                    seg1 = _extract_segment_qualifier(fig.metric)
-                    seg2 = _extract_segment_qualifier(sf.metric)
-                    if seg1 and seg2 and seg1 != seg2:
-                        continue
                 sf_p = normalize_period(sf.period)
                 if fig_p:
                     if sf_p and sf_p != fig_p:
@@ -800,6 +958,7 @@ async def _load_workspace_provenance(
     initial_limit: int = 300,
     max_limit: int = 1500,
     deadline: float | None = None,
+    read_errors: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Load provenance records and inline bodies for threads in ``workspace_id`` using tiered + on-demand retrieval.
 
@@ -946,7 +1105,9 @@ async def _load_workspace_provenance(
                         for row in await cur.fetchall():
                             _add_row(row)
     except Exception as e:
-        logger.debug("Could not load provenance records for workspace %s: %s", workspace_id, e)
+        logger.warning("Could not load provenance records for workspace %s: %s", workspace_id, e)
+        if read_errors is not None:
+            read_errors["provenance"] = str(e) or type(e).__name__
     return out
 
 
@@ -990,11 +1151,18 @@ async def run_check_draft(
     # provenance precheck and the reusable-audit hash, which previously ran
     # before the deadline existed and so could burn unbounded CPU (and loop
     # time) before the budgeted phases even began.
-    audit_deadline = time.monotonic() + get_dalton_config().publish.audit_total_timeout_s
+    t_load_start = time.monotonic()
+    audit_deadline = t_load_start + get_dalton_config().publish.audit_total_timeout_s
 
+    source_read_errors: dict[str, Any] = {}
     if thesis_doc is None:
-        t_row = await db_knowledge.latest_valid_version(workspace_id, "thesis")
-        thesis_doc = t_row["content"] if t_row else None
+        try:
+            t_row = await db_knowledge.latest_valid_version(workspace_id, "thesis")
+            thesis_doc = t_row["content"] if t_row else None
+        except Exception as e:
+            logger.warning("Could not load thesis document for workspace %s: %s", workspace_id, e)
+            source_read_errors["thesis"] = str(e) or type(e).__name__
+            thesis_doc = None
     if models_doc is None:
         m_row = await db_knowledge.latest_valid_version(workspace_id, "models")
         models_doc = m_row["content"] if m_row else None
@@ -1014,6 +1182,7 @@ async def run_check_draft(
             draft_text=draft_text,
             referenced_ids=_extract_referenced_prov_ids(draft_text, facts_text),
             deadline=audit_deadline,
+            read_errors=source_read_errors,
         )
     if model_cells is None:
         model_cells = await _load_referenced_model_cells(
@@ -1021,19 +1190,29 @@ async def run_check_draft(
         )
     if evidence_ref_bodies is None:
         evidence_ref_bodies = await _load_evidence_ref_bodies(
-            backend, thesis_doc, draft_path=draft_path
+            backend, thesis_doc, draft_path=draft_path, read_errors=source_read_errors
         )
 
     unrecalc_warnings = await _check_unrecalculated_models(
         backend, draft_text, facts_text
     )
+    logger.info(
+        "[AuditStage] stage=load_inputs draft=%s prov=%d model_cells=%d evidence_refs=%d elapsed_ms=%d",
+        draft_path,
+        len(provenance_records or {}),
+        len(model_cells or {}),
+        len(evidence_ref_bodies or {}),
+        int((time.monotonic() - t_load_start) * 1000),
+    )
     audit_path, annotated_path = _derive_sidecar_paths(draft_path)
+    para_cache_path = _derive_para_cache_path(draft_path)
     existing_audit_md = await _read_optional_text(backend, audit_path)
+    existing_para_cache = await _read_optional_text(backend, para_cache_path)
     # A5: the reusable-audit hash re-serialises every input (all provenance
     # bodies included), so it runs in a subprocess with its own capped sub-budget
     # when an existing sidecar is present.
     cached_audit = None
-    if existing_audit_md:
+    if existing_audit_md and not source_read_errors:
         cache_check_deadline = min(
             audit_deadline, time.monotonic() + _CACHE_CHECK_MAX_S
         )
@@ -1102,7 +1281,10 @@ async def run_check_draft(
             user_id=user_id,
             workspace_id=workspace_id,
             thread_id=thread_id,
+            previous_paragraph_cache=existing_para_cache,
+            require_paragraph_cache_hmac=bool(get_dalton_audit_cache_hmac_key()),
             deadline=audit_deadline,
+            **({"source_read_errors": source_read_errors} if source_read_errors else {}),
         )
     except AuditBuildTimeout as e:
         # The assembly phase died at its grace budget: no sidecars to write,
@@ -1110,10 +1292,20 @@ async def run_check_draft(
         return {"ok": False, "message": str(e)}
     audit.unrecalculated_model_warnings = unrecalc_warnings
 
+    t_write_start = time.monotonic()
     audit_md = await asyncio.to_thread(render_audit_md, audit, draft_path=draft_path)
     annotated_md = await asyncio.to_thread(render_annotated_draft, draft_text, audit)
     await backend.awrite_text(audit_path, audit_md)
     await backend.awrite_text(annotated_path, annotated_md)
+    if audit.paragraph_cache:
+        await backend.awrite_text(
+            para_cache_path, serialize_paragraph_cache(audit.paragraph_cache)
+        )
+    logger.info(
+        "[AuditStage] stage=write_sidecars draft=%s elapsed_ms=%d",
+        draft_path,
+        int((time.monotonic() - t_write_start) * 1000),
+    )
 
     unrecalc_lead = f"{'；'.join(unrecalc_warnings)}。" if unrecalc_warnings else ""
     facts_suffix = f"（{facts_notice}）" if facts_notice else ""
@@ -1493,7 +1685,8 @@ async def _run_publish_state_machine(
     # A5: the publish state machine re-audits through the same wall-clock budget
     # as check_draft — its provenance precheck, reuse hash and audit phases all
     # hang off this one deadline.
-    audit_deadline = time.monotonic() + get_dalton_config().publish.audit_total_timeout_s
+    t_load_start = time.monotonic()
+    audit_deadline = t_load_start + get_dalton_config().publish.audit_total_timeout_s
 
     latest_map = await db_knowledge.list_all_latest_for_workspace(
         workspace_id, valid_only=True
@@ -1722,6 +1915,7 @@ async def _run_publish_state_machine(
     prov_records: dict[str, dict[str, Any]] | None = None
     model_cells: dict[str, dict[str, Any]] | None = None
     evidence_ref_bodies: dict[str, str] | None = None
+    source_read_errors: dict[str, Any] = {}
     if status in ("audit_failed", "review_revise", "review_unavailable") and not created:
         if request_id is not None:
             # Round-5 item 2: an EXPLICIT request_id re-entry never rewrites
@@ -1746,12 +1940,13 @@ async def _run_publish_state_machine(
             draft_text=draft_text,
             referenced_ids=_extract_referenced_prov_ids(draft_text, facts_text),
             deadline=audit_deadline,
+            read_errors=source_read_errors,
         )
         model_cells = await _load_referenced_model_cells(
             backend, draft_text, facts_text, models_doc
         )
         evidence_ref_bodies = await _load_evidence_ref_bodies(
-            backend, thesis_doc, draft_path=draft_path
+            backend, thesis_doc, draft_path=draft_path, read_errors=source_read_errors
         )
         try:
             current_inputs_sha = await run_in_heavy_subprocess(
@@ -1782,10 +1977,12 @@ async def _run_publish_state_machine(
                 if isinstance(prev_audit.get("uncertain"), list)
                 else []
             )
-        prev_timed_out = (
-            int(prev_audit.get("timed_out") or 0) > 0
+        prev_incomplete = (
+            bool(prev_uncertain_items)
+            or bool(prev_audit.get("labeling_incomplete"))
+            or int(prev_audit.get("timed_out") or 0) > 0
             or any(
-                _is_timeout_uncertain_item(u)
+                _is_timeout_uncertain_item(u) or bool(u.get("incomplete_reason"))
                 for u in prev_uncertain_items
                 if isinstance(u, dict)
             )
@@ -1793,7 +1990,7 @@ async def _run_publish_state_machine(
         )
         if (
             row.get("bundle_sha256") == bundle_sha256
-            and not prev_timed_out
+            and not prev_incomplete
             and bool(prev_inputs_sha)
             and prev_inputs_sha == current_inputs_sha
             and bool(prev_cfg_sha)
@@ -1872,6 +2069,7 @@ async def _run_publish_state_machine(
                 draft_text=draft_text,
                 referenced_ids=_extract_referenced_prov_ids(draft_text, facts_text),
                 deadline=audit_deadline,
+                read_errors=source_read_errors,
             )
         if model_cells is None:
             model_cells = await _load_referenced_model_cells(
@@ -1879,12 +2077,14 @@ async def _run_publish_state_machine(
             )
         if evidence_ref_bodies is None:
             evidence_ref_bodies = await _load_evidence_ref_bodies(
-                backend, thesis_doc, draft_path=draft_path
+                backend, thesis_doc, draft_path=draft_path, read_errors=source_read_errors
             )
         audit_path, annotated_path = _derive_sidecar_paths(draft_path)
+        para_cache_path = _derive_para_cache_path(draft_path)
         existing_audit_md = await _read_optional_text(backend, audit_path)
+        existing_para_cache = await _read_optional_text(backend, para_cache_path)
         audit = None
-        if existing_audit_md:
+        if existing_audit_md and not source_read_errors:
             cache_check_deadline = min(
                 audit_deadline, time.monotonic() + _CACHE_CHECK_MAX_S
             )
@@ -1923,33 +2123,71 @@ async def _run_publish_state_machine(
                     user_id=user_id,
                     workspace_id=workspace_id,
                     thread_id=thread_id,
+                    previous_paragraph_cache=existing_para_cache,
+                    require_paragraph_cache_hmac=True,
                     deadline=audit_deadline,
+                    **({"source_read_errors": source_read_errors} if source_read_errors else {}),
                 )
-            except AuditBuildTimeout as e:
-                # A5 review: the request is already 'auditing'; without this
-                # settle the row would sit there forever. Same transition the
-                # not-passed audit takes, with the failure wording saved.
-                logger.error(
-                    "Audit build timed out for request %s: %s", req_id, e
+            except Exception as e:
+                # Design §7.3: audit execution failures (timeout / call error) degrade
+                # to "uncertain" and travel with the approval card to PM rather than
+                # being rejected as "unverified" (来源里没有).
+                err_msg = str(e).strip() or type(e).__name__
+                is_timeout = isinstance(
+                    e, (AuditBuildTimeout, HeavyComputeTimeout, TimeoutError)
+                ) or any(tok in err_msg.lower() for tok in ("超时", "timeout", "timed out", "deadline"))
+                inc_reason = "timeout" if is_timeout else "llm_error"
+                logger.warning(
+                    "Audit execution failed for request %s (%s); degrading to uncertain for PM: %s",
+                    req_id,
+                    inc_reason,
+                    err_msg,
                 )
-                await db_publications.transition(
-                    req_id, ("auditing",), "audit_failed", error=str(e)
-                )
-                return {
-                    "ok": False,
-                    "status": "audit_failed",
-                    "reused": False,
-                    "message": str(e),
+                unc_item = {
+                    "id": "AUDIT-ERR",
+                    "raw": "整稿核验未完成",
+                    "line": 0,
+                    "section": "",
+                    "metric": "",
+                    "period": "",
+                    "sentence": "",
+                    "reason": "uncertain",
+                    "hint": f"审计执行失败（{err_msg}）— 无法判断，交由 PM 决定",
+                    "candidates": [],
+                    "incomplete_reason": inc_reason,
                 }
-            audit.unrecalculated_model_warnings = unrecalc_warnings
+                audit = AuditResult(
+                    draft_sha256=hashlib.sha256(draft_text.encode("utf-8")).hexdigest(),
+                    figures=1,
+                    matched=0,
+                    exempt=0,
+                    unmatched=[],
+                    matches=[],
+                    contradicted=[],
+                    unverified=[],
+                    uncertain=[unc_item],
+                    incidental=[],
+                    outcomes=[],
+                    labeling_incomplete=True,
+                    labeling={
+                        "failed_batches": 1,
+                        "failed_batch_details": [err_msg],
+                        **({"timed_out_unjudged": 1} if is_timeout else {}),
+                    },
+                )
+            audit.unrecalculated_model_warnings = list(unrecalc_warnings or [])
             await backend.awrite_text(
                 audit_path, await asyncio.to_thread(render_audit_md, audit, draft_path=draft_path)
             )
             await backend.awrite_text(
                 annotated_path, await asyncio.to_thread(render_annotated_draft, draft_text, audit)
             )
+            if audit.paragraph_cache and get_dalton_audit_cache_hmac_key() is not None:
+                await backend.awrite_text(
+                    para_cache_path, serialize_paragraph_cache(audit.paragraph_cache)
+                )
         else:
-            audit.unrecalculated_model_warnings = unrecalc_warnings
+            audit.unrecalculated_model_warnings = list(unrecalc_warnings or [])
             if unrecalc_warnings and any(
                 w not in (existing_audit_md or "") for w in unrecalc_warnings
             ):

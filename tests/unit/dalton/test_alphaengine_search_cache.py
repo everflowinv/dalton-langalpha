@@ -1128,7 +1128,9 @@ def test_supervisor_strips_caller_env_and_forwards_per_request_identity(
 
 
 @pytest.mark.asyncio
-async def test_bash_tool_binds_caller_identity(tmp_path: Path) -> None:
+async def test_bash_tool_binds_caller_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DALTON_BRIDGE_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
     captured_caller_env: dict[str, str] = {}
 
     async def _fake_start_bash(

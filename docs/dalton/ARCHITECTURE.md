@@ -27,7 +27,7 @@ Dalton 靠**配置叠加 + 目录隔离 + Hook 标记守卫**三层边界，保�
 
 - `src/dalton/coverage/`：解析标准覆盖名单 `config/dalton/coverage.yaml`（Core 27 + Watch 78，共 105 家）、维护团队全局唯一的公司/行业覆盖单元（`dalton_coverage_units`、`dalton_sector_members`，迁移 `d041`），提供标的和工作区身份解析（`identity.py`）以及新建公司工作区前的模型判重（`dedup.py`）。
 - `src/dalton/knowledge/`：结构化公司与行业研究知识层，维护带版本号（`dalton_knowledge_versions`）和跨模型审阅意见（`dalton_verdicts`）的研究记忆及只读回溯。
-- `src/dalton/publish/`：正式研究发布治理门，校验来源追溯完备性和独立模型家族审阅，通过后生成不可变发布档案（`dalton_publish_requests`、`dalton_publications`）。数字核验与语言审查默认使用 `gemini-4-neon-medium-oauth`。
+- `src/dalton/publish/`：正式研究发布治理门，校验来源追溯完备性和独立模型家族审阅，通过后生成不可变发布档案（`dalton_publish_requests`、`dalton_publications`）。数字核验与语言审查默认使用 `gemini-4-hydrogen-medium-oauth`。
 - `src/dalton/provenance/`：声明来源解析（`declared_sources.py`）和 SEC/研报定位追溯，把 MCP（Model Context Protocol，模型上下文协议）工具返回的 `_declared_sources` 元数据转成结构化来源卡片。
 
 ### 2.3 智能体工具、中间件与外部数据

@@ -397,6 +397,7 @@ async def test_pre_cutover_and_core_profile_do_not_forward(
     resp = await pre_bridge.handle_tools_call(
         9,
         {"name": "research", "arguments": {"route": "company-wiki", "operation": "search", "query": "NVDA"}},
+        caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True},
     )
     assert mock_http.post.await_count == 0
     assert stdio_stub.await_count == 1
@@ -520,7 +521,8 @@ async def test_tools_list_lists_migrated_routes_and_annotates_only_after_cutover
     monkeypatch.setattr(pre_bridge, "ensure_initialized", init_stub)
     monkeypatch.setattr(pre_bridge, "_run_stdio_rpc", stdio_stub)
 
-    pre_tools = await pre_bridge.get_filtered_tools()
+    _int_caller = {"user": "u-int", "tier": "internal", "_caller_verified": True}
+    pre_tools = await pre_bridge.get_filtered_tools(caller_identity=_int_caller)
     pre_research = next(t for t in pre_tools if t["name"] == "research")
     assert "这些数据源请用对应的独立连接器" in pre_research["description"]
     assert "本入口照常可用" not in pre_research["description"]
@@ -544,7 +546,7 @@ async def test_tools_list_lists_migrated_routes_and_annotates_only_after_cutover
     monkeypatch.setattr(post_bridge, "ensure_initialized", init_stub2)
     monkeypatch.setattr(post_bridge, "_run_stdio_rpc", stdio_stub2)
 
-    post_tools = await post_bridge.get_filtered_tools()
+    post_tools = await post_bridge.get_filtered_tools(caller_identity=_int_caller)
     post_research = next(t for t in post_tools if t["name"] == "research")
     enum_routes = set(post_research["inputSchema"]["properties"]["route"]["enum"])
     for expected_r in ("all", "guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai"):
@@ -608,7 +610,7 @@ async def test_end_to_end_forward_against_real_research_host_asgi_app(
     )
     app = create_app(runtime=rt)
     caller_tok = sign_caller_token(
-        {"user": "richard", "workspace": "ws-main", "thread": "th-main"},
+        {"user": "richard", "workspace": "ws-main", "thread": "th-main", "tier": "internal"},
         admin_token="br-adm-tok",
     )
     assert caller_tok is not None
@@ -1151,6 +1153,7 @@ async def test_r2_comparative_legacy_vs_forwarded_response_shape_all_migrated_ro
     legacy_reply = await pre_bridge.handle_tools_call(
         101,
         {"name": "research", "arguments": {"route": route, "operation": operation, **call_args}},
+        caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True},
     )
     legacy_body = json.loads(legacy_reply["result"]["content"][0]["text"])
 
@@ -1176,6 +1179,7 @@ async def test_r2_comparative_legacy_vs_forwarded_response_shape_all_migrated_ro
     fwd_reply = await post_bridge.handle_tools_call(
         101,
         {"name": "research", "arguments": {"route": route, "operation": operation, **call_args}},
+        caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True},
     )
     fwd_body = json.loads(fwd_reply["result"]["content"][0]["text"])
 
@@ -1398,10 +1402,16 @@ async def test_r2_end_to_end_real_research_host_image_read_returns_mcp_image_blo
             base_url="http://127.0.0.1:8951",
         ) as asgi_client:
             bridge._research_host_http = asgi_client
+            caller_tok = sign_caller_token(
+                {"user": "richard", "workspace": "ws-main", "thread": "th-main", "tier": "internal"},
+                admin_token="br-adm-tok",
+            )
+            assert caller_tok is not None
             for route in ("company-wiki", "all"):
                 reply = await bridge.handle_tools_call(
                     41,
                     {"name": "research", "arguments": {"route": route, "operation": "read", "document": "image:1"}},
+                    raw_caller_token=caller_tok,
                 )
                 assert reply["result"]["isError"] is False
                 blocks = reply["result"]["content"]
@@ -1676,6 +1686,7 @@ async def test_r2_all_search_sources_filter_and_alphaengine_pagination_fields(
         top_level_block=True,
         fuse_local=False,
         provenance_identity="internal_note",
+        external_readable=True,
     )
     fed = FederatedResearchConnector(reg, wiki_store, fanout_grace_s=5.0)
     fed_res = await fed.call_tool(

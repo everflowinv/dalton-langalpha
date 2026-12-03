@@ -9,13 +9,55 @@ from unittest.mock import create_autospec
 
 import pytest
 
+from src.dalton.llm.assist import AssistResult, assist_json
 from src.dalton.publish import audit as audit_mod
 from src.dalton.publish.audit import (
     _collect_judge_candidates,
-    _deadline_marked_outcomes,
+    mark_unjudged_incomplete,
 )
 from src.dalton.publish.match import MatchOutcome, match_figures
 from src.dalton.publish.numbers import extract_figures
+
+
+def _install_simple_facts_judge(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Model-first test double (via create_autospec) that matches a figure when its
+    cited candidate source contains its numeric value verbatim."""
+    async def _judge(
+        task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any
+    ) -> AssistResult:
+        pool = {c["source_id"]: c for c in (payload.get("candidate_sources_pool") or [])}
+        items = []
+        for f in payload.get("figures") or []:
+            cids = f.get("candidate_source_ids") or []
+            matched_item = None
+            raw_v = str(f.get("raw") or "")
+            for cid in cids:
+                src = pool.get(cid)
+                if not src:
+                    continue
+                txt = str(src.get("text") or "")
+                if raw_v and raw_v in txt:
+                    matched_item = (cid, txt, raw_v)
+                    break
+                for sf in extract_figures(txt):
+                    if sf.raw in txt and abs(sf.value - float(f.get("value") or 0.0)) <= 1e-6:
+                        matched_item = (cid, txt, sf.raw)
+                        break
+                if matched_item:
+                    break
+            if matched_item:
+                cid, txt, qraw = matched_item
+                items.append({
+                    "id": f["id"], "verdict": "supported", "matched_source_id": cid,
+                    "quote": txt, "quote_number_raw": qraw, "explanation": "matched",
+                })
+            else:
+                items.append({"id": f["id"], "verdict": "unverified", "explanation": "not found"})
+        return AssistResult(ok=True, data={"items": items}, model="test-model")
+
+    stub = create_autospec(assist_json, side_effect=_judge)
+    monkeypatch.setattr(audit_mod, "assist_json", stub)
+    return stub
 
 
 def _figure_with_metric(metric: str = "Revenue") -> Any:
@@ -61,7 +103,12 @@ def test_exempt_and_incidental_keep_their_outcome_at_deadline() -> None:
     figs[0].exempt = True
     figs[0].exempt_reason = "manual-exempt"
     figs[1].label_hint = "incidental"
-    marked = _deadline_marked_outcomes(figs)
+    outcomes = [
+        MatchOutcome(figure=figs[0], matched=True, kind="exempt", ref="manual-exempt"),
+        MatchOutcome(figure=figs[1], matched=False, kind="incidental", reason="incidental"),
+        *[MatchOutcome(figure=f, matched=False, reason="unverified") for f in figs[2:]],
+    ]
+    marked = mark_unjudged_incomplete(outcomes, set())
     assert len(marked) == len(figs)
     assert marked[0].matched and marked[0].kind == "exempt"
     assert marked[1].kind == "incidental" and not marked[1].matched
@@ -152,12 +199,8 @@ async def test_finalize_timeout_keeps_judged_outcomes_and_flags_stats(
     )
     figs = extract_figures("Revenue 为 $1,234 million。")
     outcomes = [MatchOutcome(figure=figs[0], matched=True, kind="footnote", ref="f:1")]
-    stats: dict[str, Any] = {}
-    result = await _finalize_outcomes(
-        outcomes, pending_cands_by_idx=None, with_derived=True, stats=stats
-    )
+    result = await _finalize_outcomes(outcomes, pending_cands_by_idx={0: [{"source_id": "E-1", "text": "x"}]})
     assert result is outcomes  # no re-run, no mutation
-    assert stats.get("derived_matching_incomplete") is True
 
 
 @pytest.mark.asyncio
@@ -226,12 +269,12 @@ async def test_dalton_complete_past_deadline_never_claims_or_fails_journal(
 
 
 @pytest.mark.asyncio
-async def test_assist_past_deadline_walks_fallbacks_as_cache_probe(
+async def test_assist_past_deadline_stops_fallback_queries(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Past the deadline the fallback chain still looks for journalled answers,
-    but logs a cache probe — not a three-model failure switch."""
+    """Round 10 B6: Past the deadline, assist_json must stop querying fallback models
+    (only primary runs / checks cache, zero fallback calls or fallback-switch logs)."""
     import logging
 
     from src.dalton.llm import assist as assist_mod
@@ -272,13 +315,10 @@ async def test_assist_past_deadline_walks_fallbacks_as_cache_probe(
             deadline=time.monotonic() - 1.0,
         )
     assert res.ok is False
-    # Every fallback was probed (journal replay), not skipped…
-    assert dbl.await_count == 3
-    # …and the logs say cache probe, not "switching to assist_fallback".
+    # Past deadline: fallback models are NOT queried at all.
+    assert dbl.await_count == 1
     switching = [r for r in caplog.records if "switching to assist_fallback" in r.message]
-    probing = [r for r in caplog.records if "probing journal cache only" in r.message]
     assert not switching
-    assert len(probing) == 2
 
 
 def test_audit_extract_and_match_task_shapes() -> None:
@@ -287,11 +327,13 @@ def test_audit_extract_and_match_task_shapes() -> None:
     match phases hand to Step D."""
     draft = "2024 财年 Revenue 为 $1,234 million。"
     facts = "| 指标 | 值 |\n| --- | --- |\n| Revenue | 1234 |\n"
-    extracted, ledger = audit_mod._extract_task(draft, facts)
-    assert extracted and extracted[0].metric
+    extracted, ledger, blocks, footnotes = audit_mod._extract_task(draft, facts)
+    assert extracted and extracted[0].raw == "$1,234 million"
     assert isinstance(ledger, dict)
+    assert isinstance(blocks, list)
+    assert isinstance(footnotes, dict)
 
-    outcomes, by_section, cands = audit_mod._match_and_collect_task(
+    outcomes, by_section, cands = audit_mod._prepare_and_recall_task(
         extracted,
         thesis_doc=None,
         models_doc=None,
@@ -308,265 +350,17 @@ def test_audit_extract_and_match_task_shapes() -> None:
     assert isinstance(by_section, dict) and isinstance(cands, dict)
 
 
-def test_audit_md_shows_derived_matching_incomplete_warning() -> None:
-    """The finalize-timeout flag must reach the PM-facing sidecar body."""
-    from src.dalton.publish.audit import AuditResult, render_audit_md
-
-    figs = extract_figures("Revenue 为 $1,234 million。")
-
-    def _result(derived_flag: bool) -> AuditResult:
-        return AuditResult(
-            draft_sha256="sha",
-            figures=1,
-            matched=0,
-            exempt=0,
-            unmatched=[
-                {"id": "F-001", "raw": figs[0].raw, "line": 1, "metric": "Revenue"}
-            ],
-            labeling={"derived_matching_incomplete": derived_flag},
-        )
-
-    flagged = render_audit_md(_result(True), draft_path="d.md")
-    assert "派生匹配因超时未完成" in flagged
-    assert "仍显示为未核实" in flagged
-
-    clean = render_audit_md(_result(False), draft_path="d.md")
-    assert "派生匹配因超时未完成" not in clean
-
-
-def test_match_figures_expired_deadline_still_verifies_footnoted_and_derived_figures() -> None:
-    """Even when `deadline` has already expired before `match_figures` starts,
-    Pass 1 still deterministically matches footnoted figures (and Order 5 derived
-    figures from them) and catches footnoted conflicts, while marking only
-    unfootnoted figures as 核验未完成."""
-    draft = (
-        "# 阳光电源 3Q26 更新\n\n"
-        "2Q26 广告收入为 $59.4bn [引用1]，2Q26 营业收入为 $60.8bn [引用1]，"
-        "2Q26 营业利润为 $24.3bn [引用1]，对应营业利润率 40.0%。\n"
-        "2Q26 净利润为 $99.9bn [引用1]。\n"
-        "无脚注的 2Q26 研发费用为 $11.2bn，无脚注的 2Q26 资本开支为 $8.7bn。\n\n"
-        "## 引用\n"
-        "[引用1]: evidence:E-20261015-01\n"
-    )
-    thesis_doc = {
-        "evidence": [
-            {
-                "id": "E-20261015-01",
-                "fact": "2Q26 ad revenue $59.4B, total revenue $60.8B, operating income $24.3B, net income $15.0B",
-                "figures": [
-                    {"metric": "广告收入", "value": 59.4, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                    {"metric": "营业收入", "value": 60.8, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                    {"metric": "营业利润", "value": 24.3, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                    {"metric": "净利润", "value": 15.0, "unit": "USD_bn", "period": "2Q26", "label": "reported"},
-                ],
-            }
-        ]
-    }
-    figs = extract_figures(draft)
-    outcomes = match_figures(
-        figs,
-        thesis_doc=thesis_doc,
-        deadline=time.monotonic() - 5.0,
-    )
-    by_raw = {o.figure.raw: o for o in outcomes}
-    assert by_raw["$59.4bn"].matched is True
-    assert by_raw["$60.8bn"].matched is True
-    assert by_raw["$24.3bn"].matched is True
-    assert by_raw["40.0%"].matched is True
-    assert by_raw["40.0%"].kind == "derived"
-    # Conflict is still caught — standards are never relaxed
-    assert by_raw["$99.9bn"].matched is False
-    assert by_raw["$99.9bn"].reason == "source_conflict"
-    # Only the unfootnoted figures are marked 核验未完成 due to the expired deadline
-    assert by_raw["$11.2bn"].matched is False
-    assert by_raw["$11.2bn"].reason == "uncertain"
-    assert "截止时间已到" in (by_raw["$11.2bn"].hint or "")
-    assert by_raw["$8.7bn"].matched is False
-    assert by_raw["$8.7bn"].reason == "uncertain"
-
-
-@pytest.mark.asyncio
-async def test_long_draft_footnoted_figures_verified_and_conflicts_caught_when_llm_times_out(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Long report with many footnoted figures (`f:`, `model:`, `evidence:`, `prov:`)
-    and a slow LLM stub:
-    1) Deterministically matchable footnoted figures are verified before Step B and
-       never sent to Step B LLM labeling;
-    2) Footnoted conflicts are still caught as `source_conflict`;
-    3) Unfootnoted figures that time out during Step B/C/D are reported with an
-       explicit `timed_out` count and `因为超时，N 个数字未判断` message + advice."""
-    import asyncio
-    from src.dalton.llm import assist as assist_mod
-    from src.dalton.llm.assist import AssistResult
-    from src.dalton.publish import numbers as numbers_mod
-    from src.dalton.publish.audit import aaudit_draft, render_audit_md
-
-    monkeypatch.setattr(numbers_mod, "_LABEL_DEADLINE_GRACE_S", 0.02)
-    monkeypatch.setattr(audit_mod, "_DEADLINE_GRACE_S", 0.02)
-
-    facts_lines = [
-        "<!-- FACTS-LEDGER -->",
-        "| id | metric | period | value | unit | ref |",
-        "|---|---|---|---|---|---|",
-    ]
-    draft_sections: list[str] = ["# 阳光电源 3Q26 深度更新报告\n"]
-    citation_lines: list[str] = ["## 引用"]
-
-    def _alpha_tag(n: int) -> str:
-        a = chr(ord("A") + ((n - 1) // 26))
-        b = chr(ord("A") + ((n - 1) % 26))
-        return f"{a}{b}"
-
-    # 80 footnoted figures backed by facts.md (f:F001 .. f:F080)
-    for i in range(1, 81):
-        val = round(100.0 + i * 1.25, 2)
-        fid = f"F{i:03d}"
-        cit_idx = i
-        m_name = f"分部{_alpha_tag(i)}营收"
-        facts_lines.append(
-            f"| {fid} | {m_name} | 3Q26 | {val} | USD_mn | SEC 10-Q |"
-        )
-        draft_sections.append(
-            f"3Q26 {m_name}达到 ${val}mn [引用{cit_idx}]。"
-        )
-        citation_lines.append(f"[引用{cit_idx}]: f:{fid}")
-
-    # 1 footnoted conflict against facts.md
-    facts_lines.append("| F_BAD | 核心逆变器毛利率 | 3Q26 | 31.5 | pct | SEC 10-Q |")
-    facts_lines.append("<!-- END -->")
-    draft_sections.append("3Q26 核心逆变器毛利率达到 45.0% [引用81]。")
-    citation_lines.append("[引用81]: f:F_BAD")
-
-    # 20 footnoted figures backed by model cells + 1 footnoted model conflict
-    model_key_outputs: list[dict[str, Any]] = []
-    for j in range(1, 21):
-        mval = round(50.0 + j * 2.5, 1)
-        cell_ref = f"Summary!C{j + 1}"
-        cit_idx = 81 + j
-        m_name = f"区域{_alpha_tag(j)}预测营业利润"
-        model_key_outputs.append(
-            {
-                "name": m_name,
-                "cell": cell_ref,
-                "value": mval,
-                "unit": "USD_bn",
-                "period": "FY2026",
-            }
-        )
-        draft_sections.append(
-            f"FY2026 {m_name}为 ${mval}bn [引用{cit_idx}]。"
-        )
-        citation_lines.append(
-            f"[引用{cit_idx}]: model:model/sungrow_v1.xlsx#{cell_ref}"
-        )
-
-    model_key_outputs.append(
-        {
-            "name": "目标价",
-            "cell": "Summary!Z99",
-            "value": 120.0,
-            "unit": "USD",
-            "period": "FY2026",
-        }
-    )
-    draft_sections.append("我们给予 FY2026 目标价 $180 [引用102]。")
-    citation_lines.append("[引用102]: model:model/sungrow_v1.xlsx#Summary!Z99")
-
-    # 12 unfootnoted figures in a separate section that require LLM Step B / Step D
-    draft_sections.append("\n## 行业背景与未引注讨论\n")
-    for k in range(1, 13):
-        uval = round(300.0 + k * 3.0, 1)
-        m_name = f"行业样本{_alpha_tag(k)}营收"
-        draft_sections.append(f"2025 年{m_name}约为 ${uval}mn。")
-
-    draft_md = "\n".join(draft_sections) + "\n\n" + "\n".join(citation_lines) + "\n"
-    facts_md = "\n".join(facts_lines) + "\n"
-    models_doc = {
-        "schema_version": 1,
-        "current": "v1",
-        "versions": [
-            {
-                "id": "v1",
-                "path": "model/sungrow_v1.xlsx",
-                "sha256": "abc12345",
-                "recalculated": True,
-                "key_outputs": model_key_outputs,
-            }
-        ],
-    }
-
-    seen_step_b_fig_ids: list[str] = []
-
-    async def _slow_llm_assist(
-        task: str,
-        instructions: str,
-        payload: dict[str, Any],
-        schema: dict[str, Any],
-        **kwargs: Any,
-    ) -> AssistResult:
-        if task == "audit.label_figures":
-            for f_item in payload.get("extracted_figures", []):
-                seen_step_b_fig_ids.append(str(f_item.get("raw") or f_item.get("id")))
-        await asyncio.sleep(0.5)
-        return AssistResult(ok=False, status="error", error="Step B/D timed out")
-
-    mock_assist = create_autospec(assist_mod.assist_json, side_effect=_slow_llm_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_assist)
-
-    res = await aaudit_draft(
-        draft_md,
-        models_doc=models_doc,
-        facts_markdown=facts_md,
-        use_llm_judge=True,
-        user_id="local-dev-user",
-        deadline=time.monotonic() + 0.08,
-    )
-
-    # All 100 valid footnoted figures (80 facts.md + 20 model cells) are verified
-    assert res.matched == 100
-    # Both footnoted conflicts (45.0% vs 31.5% in facts.md, $180 vs $120 in model) are caught
-    assert len(res.contradicted) == 2
-    conflict_raws = {c["raw"] for c in res.contradicted}
-    assert conflict_raws == {"45.0%", "$180"}
-
-    # Pre-matched footnoted figures were never sent to Step B LLM labeling
-    assert len(seen_step_b_fig_ids) == 12
-    assert res.labeling.get("pre_matched") == 102
-
-    # Only the 12 unfootnoted figures timed out and were marked uncertain due to deadline
-    assert len(res.uncertain) == 12
-    assert res.timed_out_count == 12
-    audit_dict = res.to_dict()
-    assert audit_dict["timed_out"] == 12
-    assert len(audit_dict["timed_out_items"]) == 12
-
-    summary = res.summary_line("drafts/sungrow.audit.md")
-    assert "因超时未能判断 12" in summary
-    assert "超时未能判断的数字" in summary
-    assert "拆分报告后重试" in summary
-
-    audit_md = render_audit_md(res, draft_path="drafts/sungrow.md")
-    assert "有 12 个数字因超时未能判断" in audit_md
-    assert "拆分报告后重试" in audit_md
-
-
 @pytest.mark.asyncio
 async def test_run_check_draft_auto_loads_facts_md_and_reports_timeout_clearly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`run_check_draft` auto-discovers `facts.md` (including the 5-column / JSON
-    format produced by `scripts/facts.py`) and preserves deterministic matches when
-    the LLM phase times out."""
+    format produced by `scripts/facts.py`) and reports LLM timeouts clearly."""
     import asyncio
     from src.dalton import auth as dalton_auth
     from src.dalton.llm import assist as assist_mod
-    from src.dalton.llm.assist import AssistResult
-    from src.dalton.publish import numbers as numbers_mod
     from src.dalton.publish import service as publish_svc
 
-    monkeypatch.setattr(numbers_mod, "_LABEL_DEADLINE_GRACE_S", 0.02)
     monkeypatch.setattr(audit_mod, "_DEADLINE_GRACE_S", 0.02)
 
     facts_md = (
@@ -609,7 +403,6 @@ async def test_run_check_draft_auto_loads_facts_md_and_reports_timeout_clearly(
         return AssistResult(ok=False, status="error", error="timeout")
 
     mock_assist = create_autospec(assist_mod.assist_json, side_effect=_slow_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
     monkeypatch.setattr(audit_mod, "assist_json", mock_assist)
 
     cfg = publish_svc.get_dalton_config()
@@ -633,10 +426,10 @@ async def test_run_check_draft_auto_loads_facts_md_and_reports_timeout_clearly(
         user_id="local-dev-user",
     )
     assert res["ok"] is True
-    assert res["audit"]["matched"] == 2
-    assert res["audit"]["timed_out"] == 1
+    assert res["facts_path"] == "drafts/aapl.facts.md"
+    assert res["audit"]["timed_out"] == 3
     assert "超时未能判断的数字" in res["message"]
-    assert "因超时未能判断 1" in res["message"]
+    assert "因超时未能判断 3" in res["message"]
 
 
 def test_parse_facts_ledger_preserves_scales_and_currencies() -> None:
@@ -710,7 +503,7 @@ def test_parse_facts_ledger_preserves_scales_and_currencies() -> None:
     assert ok_wrong is False
 
     outcomes = match_figures(figs, facts_ledger=ledger)
-    assert all(o.matched for o in outcomes)
+    assert all(not o.lock_unverified for o in outcomes)
 
 
 @pytest.mark.asyncio
@@ -825,6 +618,7 @@ async def test_deterministic_facts_resolution_rules(
     backend_dual.aread_text.side_effect = lambda p: store_dual.get(p)
     backend_dual.awrite_text.side_effect = lambda p, c: store_dual.__setitem__(p, c)
 
+    _install_simple_facts_judge(monkeypatch)
     res_dual = await publish_svc.run_check_draft(
         workspace_id="ws-test",
         draft_path="drafts/dual.md",
@@ -832,7 +626,7 @@ async def test_deterministic_facts_resolution_rules(
         thesis_doc={"evidence": []},
         models_doc={"versions": []},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert res_dual["ok"] is True
@@ -863,7 +657,7 @@ async def test_deterministic_facts_resolution_rules(
         thesis_doc={"evidence": []},
         models_doc={"versions": []},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert res_conv["audit"]["matched"] == 1
@@ -894,7 +688,7 @@ async def test_deterministic_facts_resolution_rules(
         thesis_doc={"evidence": []},
         models_doc={"versions": []},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert res_exp["audit"]["matched"] == 1
@@ -916,145 +710,12 @@ async def test_deterministic_facts_resolution_rules(
         thesis_doc={"evidence": []},
         models_doc={"versions": []},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert res_root["audit"]["matched"] == 0
     assert res_root["audit"]["unverified"] == 1
     assert "没有找到默认事实台账" in res_root["message"]
-
-
-@pytest.mark.asyncio
-async def test_pre_match_defers_inherited_or_relative_period_to_step_b_and_c(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Item 4:
-    1. Heading says `FY2026` while body prose says '上年营业收入为 80 亿元 [引用1]' — Step A inherits
-       `FY2026` from the heading, which must NOT be pre-settled before Step B corrects the period to `FY2025`.
-    2. Period can only be determined from the preceding sentence ('2025年公司经营稳健。期内营业收入为 80 亿元 [引用1]') —
-       must NOT be pre-settled as verified before Step B confirms the period."""
-    from src.dalton.llm import assist as assist_mod
-    from src.dalton.llm.assist import AssistResult
-    from src.dalton.publish import numbers as numbers_mod
-
-    facts_md = (
-        "<!-- FACTS-LEDGER -->\n"
-        "| key | 指标 | 数值 | 期间 | 来源 |\n"
-        "| --- | --- | --- | --- | --- |\n"
-        "| rev_25 | 营业收入 | 80 亿元 | FY2025 | 年报 |\n"
-        "| rev_26 | 营业收入 | 80 亿元 | FY2026 | 年报 |\n"
-        "<!-- END -->\n"
-    )
-
-    # Case A: Heading has FY2026, prose says "上年营业收入为 80 亿元 [引用1]" pointing to f:rev_25 (or f:rev_26).
-    # Before Step B, Step A extracts period="FY2026" (inherited from heading).
-    # Pre-match must NOT settle it as verified against f:rev_26 or contradicted against f:rev_25;
-    # Step B labels it as period="FY2025", and Step C then matches f:rev_25 and flags f:rev_26!
-    draft_heading_relative = (
-        "## FY2026 业绩展望\n\n"
-        "上年营业收入为 80 亿元 [引用1]。\n\n"
-        "## 引用\n"
-        "[引用1]: f:rev_25\n"
-    )
-    extracted_a = numbers_mod.extract_figures(draft_heading_relative)
-    assert len(extracted_a) == 1
-    assert extracted_a[0].period == "FY2026"
-    assert extracted_a[0].location.get("period_explicit") is False
-
-    settled_a, cands_a = audit_mod._pre_label_match_task(
-        extracted_a,
-        thesis_doc=None,
-        models_doc=None,
-        model_cells=None,
-        provenance_records=None,
-        facts_ledger=numbers_mod.parse_facts_ledger(facts_md),
-        metric_aliases=None,
-        evidence_ref_bodies=None,
-        draft_path="draft.md",
-    )
-    # Not pre-settled before Step B because period came from heading + relative shift "上年"
-    assert extracted_a[0].id not in settled_a
-
-    # Also verify that if it pointed to f:rev_26 (which has period FY2026), it is still NOT pre-settled as matched!
-    # And verify Item 5: MatchCandidate carries the ledger's true value (80.0) and unit ('CNY_100mn'), not fig's own value/unit.
-    draft_heading_wrong_ref = (
-        "## FY2026 业绩展望\n\n"
-        "上年营业收入为 0.008 万亿元 [引用1]。\n\n"
-        "## 引用\n"
-        "[引用1]: f:rev_26\n"
-    )
-    extracted_a2 = numbers_mod.extract_figures(draft_heading_wrong_ref)
-    settled_a2, cands_a2 = audit_mod._pre_label_match_task(
-        extracted_a2,
-        thesis_doc=None,
-        models_doc=None,
-        model_cells=None,
-        provenance_records=None,
-        facts_ledger=numbers_mod.parse_facts_ledger(facts_md),
-        metric_aliases=None,
-        evidence_ref_bodies=None,
-        draft_path="draft.md",
-    )
-    assert extracted_a2[0].id not in settled_a2
-    assert extracted_a2[0].id in cands_a2
-    assert cands_a2[extracted_a2[0].id][0].value == pytest.approx(80.0)
-    assert cands_a2[extracted_a2[0].id][0].unit == "CNY_100mn"
-
-    # Case B: Period only determinable from preceding sentence ("2025年公司经营稳健。期内营业收入为 80 亿元 [引用1]。")
-    draft_prev_sent = (
-        "2025年公司经营稳健。期内营业收入为 80 亿元 [引用1]。\n\n"
-        "## 引用\n"
-        "[引用1]: f:rev_25\n"
-    )
-    extracted_b = numbers_mod.extract_figures(draft_prev_sent)
-    assert len(extracted_b) == 1
-    assert extracted_b[0].location.get("period_explicit") is False
-    settled_b, cands_b = audit_mod._pre_label_match_task(
-        extracted_b,
-        thesis_doc=None,
-        models_doc=None,
-        model_cells=None,
-        provenance_records=None,
-        facts_ledger=numbers_mod.parse_facts_ledger(facts_md),
-        metric_aliases=None,
-        evidence_ref_bodies=None,
-        draft_path="draft.md",
-    )
-    assert extracted_b[0].id not in settled_b
-    assert extracted_b[0].id in cands_b
-
-    # Now run full `aaudit_draft` where Step B LLM resolves the period to "FY2025",
-    # and Step C settles it as matched!
-    async def _fake_label_assist(*args: Any, **kwargs: Any) -> AssistResult:
-        return AssistResult(
-            ok=True,
-            status="ok",
-            data={
-                "items": [
-                    {
-                        "id": "F-001",
-                        "kind": "reported",
-                        "metric": "营业收入",
-                        "period": "FY2025",
-                        "incidental_category": "",
-                    }
-                ],
-                "extra_figures": [],
-            },
-        )
-
-    mock_assist = create_autospec(assist_mod.assist_json, side_effect=_fake_label_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_assist)
-
-    res_a = await audit_mod.aaudit_draft(
-        draft_heading_relative,
-        facts_markdown=facts_md,
-        use_llm_judge=True,
-        user_id="local-dev-user",
-    )
-    assert res_a.matched == 1
-    assert mock_assist.call_count == 1
 
 
 def test_audit_cache_invalidated_by_algo_version_and_timeout_items(
@@ -1243,128 +904,6 @@ def test_parse_facts_ledger_table_headers_na_skip_and_stop_boundary() -> None:
     assert parsed_five["k_rev"]["unit"] == "USD_bn"
     assert "k_na" not in parsed_five
     assert "k_outside" not in parsed_five
-
-
-@pytest.mark.asyncio
-async def test_deferred_relative_period_not_upgraded_to_verified_when_step_b_times_out(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Round 3 Item 1 (Phenomenon A):
-    Heading says `FY2026`, body says `上年营业收入为 80 亿元 [引用1]` pointing to `f:rev_26` (period FY2026, 80 亿元).
-    Pre-match defers settlement; when Step B times out, Step C must NOT upgrade the figure to `已核实` (`matched=True`),
-    and must count it in `timed_out` (`因超时未判断`). Deterministic conflicts and broken refs still report as usual."""
-    import asyncio
-    from src.dalton.llm import assist as assist_mod
-    from src.dalton.llm.assist import AssistResult
-    from src.dalton.publish import numbers as numbers_mod
-
-    monkeypatch.setattr(numbers_mod, "_LABEL_DEADLINE_GRACE_S", 0.02)
-    monkeypatch.setattr(audit_mod, "_DEADLINE_GRACE_S", 0.02)
-
-    facts_md = (
-        "<!-- FACTS-LEDGER -->\n"
-        "| key | 指标 | 数值 | 期间 | 来源 |\n"
-        "| --- | --- | --- | --- | --- |\n"
-        "| rev_26 | 营业收入 | 80 亿元 | FY2026 | 年报 |\n"
-        "| gm_26 | 毛利率 | 45.0% | FY2026 | 年报 |\n"
-        "<!-- END -->\n"
-    )
-    draft = (
-        "## FY2026 业绩展望\n\n"
-        "上年营业收入为 80 亿元 [引用1]。\n"
-        "毛利率为 30.0% [引用2]，净利润为 10 亿元 [引用3]。\n\n"
-        "## 引用\n"
-        "[引用1]: f:rev_26\n"
-        "[引用2]: f:gm_26\n"
-        "[引用3]: f:missing_key\n"
-    )
-
-    async def _slow_assist(*args: Any, **kwargs: Any) -> AssistResult:
-        await asyncio.sleep(0.3)
-        return AssistResult(ok=False, status="error", error="timeout")
-
-    mock_assist = create_autospec(assist_mod.assist_json, side_effect=_slow_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_assist)
-
-    res = await audit_mod.aaudit_draft(
-        draft,
-        facts_markdown=facts_md,
-        use_llm_judge=True,
-        user_id="local-dev-user",
-        deadline=time.monotonic() + 0.05,
-    )
-    # 80 亿元 [引用1] must NOT be verified; it is counted in timed_out
-    assert res.matched == 0
-    assert res.timed_out_count == 1
-    assert any("80 亿元" in u["raw"] for u in res.timed_out_items)
-    # Deterministic conflict (30.0% vs 45.0%) and broken ref (f:missing_key) still reported
-    assert len(res.contradicted) == 1
-    assert len(res.unverified) == 1
-
-
-@pytest.mark.asyncio
-async def test_comma_separated_following_period_not_treated_as_explicit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Round 3 Item 1 (Phenomenon B):
-    In `营业收入为 80 亿元 [引用1]，FY2026 指引收入为 100 亿元`, `80 亿元` must NOT grab `FY2026`
-    from after the comma as `period_explicit=True` and must NOT be pre-settled as verified before Step B."""
-    import asyncio
-    from src.dalton.llm import assist as assist_mod
-    from src.dalton.llm.assist import AssistResult
-    from src.dalton.publish import numbers as numbers_mod
-
-    monkeypatch.setattr(numbers_mod, "_LABEL_DEADLINE_GRACE_S", 0.02)
-    monkeypatch.setattr(audit_mod, "_DEADLINE_GRACE_S", 0.02)
-
-    facts_md = (
-        "<!-- FACTS-LEDGER -->\n"
-        "| key | 指标 | 数值 | 期间 | 来源 |\n"
-        "| --- | --- | --- | --- | --- |\n"
-        "| rev_26 | 营业收入 | 80 亿元 | FY2026 | 年报 |\n"
-        "<!-- END -->\n"
-    )
-    draft = (
-        "营业收入为 80 亿元 [引用1]，FY2026 指引收入为 100 亿元。\n\n"
-        "## 引用\n"
-        "[引用1]: f:rev_26\n"
-    )
-    figs = numbers_mod.extract_figures(draft)
-    fig_80 = next(f for f in figs if "80" in f.raw)
-    assert fig_80.location.get("period_explicit") is False
-    assert fig_80.period == ""
-
-    settled, _ = audit_mod._pre_label_match_task(
-        figs,
-        thesis_doc=None,
-        models_doc=None,
-        model_cells=None,
-        provenance_records=None,
-        facts_ledger=numbers_mod.parse_facts_ledger(facts_md),
-        metric_aliases=None,
-        evidence_ref_bodies=None,
-        draft_path="draft.md",
-    )
-    assert fig_80.id not in settled
-
-    async def _slow_assist(*args: Any, **kwargs: Any) -> AssistResult:
-        await asyncio.sleep(0.3)
-        return AssistResult(ok=False, status="error", error="timeout")
-
-    mock_assist = create_autospec(assist_mod.assist_json, side_effect=_slow_assist)
-    monkeypatch.setattr(numbers_mod, "assist_json", mock_assist)
-    monkeypatch.setattr(audit_mod, "assist_json", mock_assist)
-
-    res = await audit_mod.aaudit_draft(
-        draft,
-        facts_markdown=facts_md,
-        use_llm_judge=True,
-        user_id="local-dev-user",
-        deadline=time.monotonic() + 0.05,
-    )
-    assert res.matched == 0
-    assert any("80 亿元" in u["raw"] for u in res.timed_out_items)
 
 
 @pytest.mark.asyncio
@@ -1706,6 +1245,7 @@ async def test_root_facts_md_hash_ref_and_scoped_delegation_binding(
     backend_with_root.aread_text.side_effect = lambda p: store_with_root.get(p)
     backend_with_root.awrite_text.side_effect = lambda p, c: store_with_root.__setitem__(p, c)
 
+    _install_simple_facts_judge(monkeypatch)
     res_with_root = await publish_svc.run_check_draft(
         workspace_id="ws-test",
         draft_path="drafts/report.md",
@@ -1713,7 +1253,7 @@ async def test_root_facts_md_hash_ref_and_scoped_delegation_binding(
         thesis_doc={"evidence": []},
         models_doc={"versions": []},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert res_with_root["audit"]["matched"] == 2
@@ -1736,7 +1276,7 @@ async def test_root_facts_md_hash_ref_and_scoped_delegation_binding(
         thesis_doc={"evidence": []},
         models_doc={"versions": []},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert res_without_root["audit"]["matched"] == 1
@@ -1918,6 +1458,7 @@ async def test_multiple_facts_attachments_keep_per_path_content(
         create_autospec(publish_svc._load_workspace_provenance, return_value={}),
     )
 
+    _install_simple_facts_judge(monkeypatch)
     res = await publish_svc._run_publish_state_machine(
         user_id="local-dev-user",
         workspace_id="ws-aapl",
@@ -2014,6 +1555,7 @@ async def test_in_workspace_absolute_draft_and_facts_paths_resolved(
     backend.aread_text.side_effect = lambda p: store.get(p)
     backend.awrite_text.side_effect = lambda p, c: store.__setitem__(p, c)
 
+    _install_simple_facts_judge(monkeypatch)
     # 1. In-workspace absolute `draft_path` resolves convention `research/2026-11-01-fc/facts.md`
     res_conv = await publish_svc.run_check_draft(
         workspace_id="ws-test",
@@ -2022,7 +1564,7 @@ async def test_in_workspace_absolute_draft_and_facts_paths_resolved(
         thesis_doc={"evidence": []},
         models_doc={"versions": []},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert res_conv["ok"] is True
@@ -2038,7 +1580,7 @@ async def test_in_workspace_absolute_draft_and_facts_paths_resolved(
         thesis_doc={"evidence": []},
         models_doc={"versions": []},
         provenance_records={},
-        use_llm_judge=False,
+        use_llm_judge=True,
         user_id="local-dev-user",
     )
     assert res_exp["ok"] is True

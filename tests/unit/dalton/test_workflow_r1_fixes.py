@@ -87,7 +87,7 @@ def _make_sample_audit(
     inputs_sha: str = "b" * 64,
     config_sha: str = "c" * 64,
     audit_model: str = "gemini-4-neon-medium-oauth",
-    prompt_version: str = "audit_v8",
+    prompt_version: str = audit_mod.AUDIT_PROMPT_VERSION,
     matches: list[dict[str, Any]] | None = None,
     contradicted: list[dict[str, Any]] | None = None,
     unverified: list[dict[str, Any]] | None = None,
@@ -809,6 +809,9 @@ def test_audit_cache_includes_figure_ids_stable_keys_and_cross_version_diff(
     assert v2_by_key[k_rev]["status"] == "matched"
     assert k_growth_old in v1_by_key and k_growth_old not in v2_by_key
     assert k_growth_new in v2_by_key and v2_by_key[k_growth_new]["status"] == "matched"
+
+    assert audit_mod.build_figure_stable_key("YoY Growth", "FY26", "18.5%") == k_growth_old
+    assert audit_mod.build_figure_stable_key("Operating Margin", "Q2 2026", "41.2%") == k_margin
 
     tampered = dict(cache_v1)
     tampered["figure_ids"] = []

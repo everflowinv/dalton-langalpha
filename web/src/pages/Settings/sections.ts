@@ -4,6 +4,7 @@ import {
   CandlestickChart,
   CircleUser,
   Cpu,
+  Database, // DALTON-HOOK(research-source-access)
   FlaskConical,
   KeyRound, // DALTON-HOOK(deployment-credentials)
   Layers,
@@ -114,6 +115,8 @@ export const SECTIONS = {
   teamModels: { labelKey: 'settings:section.teamModels', descKey: 'settings:sectionDesc.teamModels', icon: ServerCog, minTier: 'admin' },
   teamMembers: { labelKey: 'settings:section.teamMembers', descKey: 'settings:sectionDesc.teamMembers', icon: Users, minTier: 'internal', daltonAuthOnly: true },
   teamChannels: { labelKey: 'settings:section.teamChannels', descKey: 'settings:sectionDesc.teamChannels', icon: Bot, minTier: 'internal' },
+  // DALTON-HOOK(research-source-access): admin-only data source external readability settings tab
+  dataSourceAccess: { labelKey: 'settings:section.dataSourceAccess', descKey: 'settings:sectionDesc.dataSourceAccess', icon: Database, minTier: 'admin' },
   // DALTON-HOOK(deployment-credentials): admin-only deployment credentials tab (renders static notice in OSS mode)
   deploymentCredentials: { labelKey: 'settings:section.deploymentCredentials', descKey: 'settings:sectionDesc.deploymentCredentials', icon: KeyRound, minTier: 'admin' },
   // Upstream stubs retained as permanently hidden sections
@@ -156,6 +159,8 @@ export function sectionShown(
     if (isPlatformMode) return false;
     if (ctx?.isSingleUserOss) return true;
   }
+  // DALTON-HOOK(research-source-access): hide in hosted platform mode; admin-only via minTier
+  if (section === 'dataSourceAccess' && isPlatformMode) return false;
   const meta: SectionMeta = SECTIONS[section];
   if (meta.desktopOnly && !canDesktopSettings()) return false;
   if (meta.selfHostedOnly && isPlatformMode) return false;
@@ -214,7 +219,8 @@ export const GROUPS: readonly { labelKey: string; sections: readonly Section[]; 
   {
     labelKey: 'settings:group.team',
     // DALTON-HOOK(deployment-credentials): add deploymentCredentials under Team Management
-    sections: ['teamModels', 'teamMembers', 'teamChannels', 'deploymentCredentials'],
+    // DALTON-HOOK(research-source-access): add dataSourceAccess under Team Management
+    sections: ['teamModels', 'teamMembers', 'teamChannels', 'dataSourceAccess', 'deploymentCredentials'],
   },
 ];
 
@@ -374,6 +380,8 @@ export const SETTINGS = {
   daltonFeishuGroups: { section: 'teamChannels', anchor: 'dalton-feishu-groups', labelKey: 'settings:dalton.feishuGroupsLabel', descKey: 'settings:dalton.feishuGroupsDesc', keywords: '飞书群 团队群 群聊绑定 feishu groups', capability: 'channel_feishu' },
   daltonDiscordChannels: { section: 'teamChannels', anchor: 'dalton-discord-channels', labelKey: 'settings:dalton.discordChannelsLabel', descKey: 'settings:dalton.discordChannelsDesc', keywords: 'Discord 频道 团队频道 群报告 频道绑定 discord channels', capability: 'channel_discord', visibleWhen: canShowDaltonDiscordChannelsCard },
   daltonSystemJobs: { section: 'teamChannels', anchor: 'dalton-system-jobs', labelKey: 'settings:dalton.systemJobsLabel', descKey: 'settings:dalton.systemJobsDesc', keywords: '自动巡检 团队公共任务 知识库同步 研报增量扫描 公司近况巡检 system jobs cron', capability: 'data_jobs' },
+  // DALTON-HOOK(research-source-access): admin data source external readability entry
+  daltonDataSourceAccess: { section: 'dataSourceAccess', anchor: 'dalton-data-source-access', labelKey: 'settings:dalton.dataSourceAccessLabel', descKey: 'settings:dalton.dataSourceAccessDesc', keywords: '数据源访问 外部成员可读 研究数据源 权限 插件 data source access external readable research connector plugin' },
   // DALTON-HOOK(deployment-credentials): register neutral base keywords; channel tokens appended dynamically by capability
   daltonDeploymentCredentials: { section: 'deploymentCredentials', anchor: 'dalton-deployment-credentials', labelKey: 'settings:dalton.deploymentCredentialsLabel', descKey: 'settings:dalton.deploymentCredentialsDesc', keywords: '集成凭据 部署凭据 OAuth Google 日历 邮箱 搜索 数据源 SEC FMP Tavily Serper Exa Bocha Parallel Firecrawl 沙箱 Daytona E2B 品牌 时区 插件市场 APNs integration credentials calendar email search sandbox marketplace timezone brand' },
 
@@ -453,6 +461,8 @@ const LEGACY_SECTIONS: Record<string, Section> = {
   'team-channels': 'teamChannels',
   // DALTON-HOOK(deployment-credentials): hyphenated tab alias
   'deployment-credentials': 'deploymentCredentials',
+  // DALTON-HOOK(research-source-access): hyphenated tab alias
+  'data-source-access': 'dataSourceAccess',
 };
 
 // DALTON-HOOK(standalone-core): resolve capability-aware section subtitle so disabled integrations never appear

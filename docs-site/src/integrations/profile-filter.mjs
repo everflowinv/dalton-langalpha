@@ -316,21 +316,66 @@ export function transformDocFrontmatter(frontmatterYaml, { isCore, brandName }) 
     .join('\n');
 }
 
-export function transformDocBody(body, { isCore, filePath = '<docs>' }) {
-  return applyConditionalMarkers(body, { isCore, filePath });
+export function resolveDocsSiteOrigin(env = process.env) {
+  const raw = String(
+    env.DOCS_SITE_ORIGIN ||
+      env.DALTON_FRONTEND_URL ||
+      env.PUBLIC_APP_URL ||
+      env.FRONTEND_URL ||
+      '',
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  return /^https?:\/\//i.test(raw) ? raw : '';
 }
 
-export function transformDocSource(raw, { isCore, brandName, filePath = '<docs>' }) {
+export function resolveMcpEndpointUrl({ siteOrigin = '', env = process.env } = {}) {
+  const origin = String(siteOrigin || resolveDocsSiteOrigin(env) || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (/^https:\/\//i.test(origin)) {
+    return `${origin}/mcp`;
+  }
+  return 'https://<你的部署地址>/mcp';
+}
+
+export function transformDocBody(
+  body,
+  { isCore, filePath = '<docs>', siteOrigin = '', mcpEndpointUrl } = {},
+) {
+  const conditional = applyConditionalMarkers(body, { isCore, filePath });
+  if (!conditional.includes('{{MCP_ENDPOINT_URL}}')) return conditional;
+  const resolvedEndpoint =
+    typeof mcpEndpointUrl === 'string' && mcpEndpointUrl.trim()
+      ? mcpEndpointUrl.trim()
+      : resolveMcpEndpointUrl({ siteOrigin });
+  return conditional.replaceAll('{{MCP_ENDPOINT_URL}}', resolvedEndpoint);
+}
+
+export function transformDocSource(
+  raw,
+  { isCore, brandName, filePath = '<docs>', siteOrigin = '', mcpEndpointUrl } = {},
+) {
   const match = raw.match(FRONTMATTER_RE);
   if (!match) {
-    return transformDocBody(raw, { isCore, filePath });
+    return transformDocBody(raw, { isCore, filePath, siteOrigin, mcpEndpointUrl });
   }
   const fm = transformDocFrontmatter(match[1], { isCore, brandName });
-  const body = transformDocBody(raw.slice(match[0].length), { isCore, filePath });
+  const body = transformDocBody(raw.slice(match[0].length), {
+    isCore,
+    filePath,
+    siteOrigin,
+    mcpEndpointUrl,
+  });
   return `---\n${fm}\n---\n${body}`;
 }
 
-export function daltonDocsProfileVitePlugin({ isCore, brandName }) {
+export function daltonDocsProfileVitePlugin({
+  isCore,
+  brandName,
+  siteOrigin = '',
+  mcpEndpointUrl,
+} = {}) {
   return {
     name: 'dalton-docs-profile-filter',
     enforce: 'pre',
@@ -341,6 +386,8 @@ export function daltonDocsProfileVitePlugin({ isCore, brandName }) {
       const transformed = transformDocSource(code, {
         isCore,
         brandName,
+        siteOrigin,
+        mcpEndpointUrl,
         filePath: normalizeDocRelPath(cleanId),
       });
       if (transformed === code) return null;

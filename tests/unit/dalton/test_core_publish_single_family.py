@@ -424,7 +424,7 @@ class TestUnifiedEffectiveRoleModelResolution:
         )
 
         # Everflow reads dalton.yaml role defaults rather than preferred_model.
-        assert await mp_mod.resolve_dalton_audit_model("u-ef") == "gemini-4-neon-medium-oauth"
+        assert await mp_mod.resolve_dalton_audit_model("u-ef") == "gemini-4-hydrogen-medium-oauth"
         assert await assist_mod.resolve_assist_model(role="assist", user_id="u-ef") != "acme-gateway-llm"
 
         # When dalton.yaml has no model configured in Everflow, returns "" (no fallback to preferred_model).

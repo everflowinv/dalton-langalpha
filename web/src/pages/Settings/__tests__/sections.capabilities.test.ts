@@ -303,10 +303,11 @@ describe('Settings sections & search capability gating', () => {
   });
 
   it('gates deploymentCredentials by admin tier in multi-user mode, allows OSS static view, and keeps Core search neutral', () => {
-    // Multi-user admin sees deploymentCredentials
+    // Multi-user admin sees deploymentCredentials and dataSourceAccess
     expect(sectionShown('deploymentCredentials', coreAdminCtx)).toBe(true);
+    expect(sectionShown('dataSourceAccess', coreAdminCtx)).toBe(true);
 
-    // Multi-user non-admin (internal / external / null) cannot see deploymentCredentials
+    // Multi-user non-admin (internal / external / null) cannot see deploymentCredentials or dataSourceAccess
     for (const tier of ['internal', 'external', null] as const) {
       const nonAdminCtx: DaltonSettingVisibilityContext = {
         ...coreAdminCtx,
@@ -314,8 +315,10 @@ describe('Settings sections & search capability gating', () => {
         isSingleUserOss: false,
       };
       expect(sectionShown('deploymentCredentials', nonAdminCtx)).toBe(false);
+      expect(sectionShown('dataSourceAccess', nonAdminCtx)).toBe(false);
       const anchors = new Set(searchableSettings(false, nonAdminCtx).map((e) => e.anchor));
       expect(anchors.has('dalton-deployment-credentials')).toBe(false);
+      expect(anchors.has('dalton-data-source-access')).toBe(false);
     }
 
     // Passwordless OSS single-user mode allows opening the static guidance view even with null callerTier

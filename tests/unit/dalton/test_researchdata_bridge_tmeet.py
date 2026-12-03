@@ -52,6 +52,7 @@ def _make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, tmeet_exist
     monkeypatch.setenv("DALTON_XREACH_BIN", str(dummy_xreach))
     monkeypatch.setenv("DALTON_TMEET_BIN", str(tmeet_bin if tmeet_exists else tmp_path / "missing-tmeet"))
     monkeypatch.setenv("SEED_ASR_ACCESS_KEY", "asr-secret-value")
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "tmeet-test-admin-token")
     return rb.ResearchDataBridge(rb.BridgeConfig())
 
 
@@ -93,7 +94,17 @@ def _json_out(payload: dict[str, Any]) -> tuple[bytes, bytes, int]:
 
 
 async def _call(bridge: rb.ResearchDataBridge, args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    resp = await bridge.handle_tools_call(1, {"name": "research", "arguments": {"route": "tmeet", **args}})
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    int_tok = sign_caller_token(
+        {"user": "tmeet-test-internal", "workspace": "ws-1", "thread": "th-1", "tier": "internal"},
+        admin_token=str(getattr(bridge.cfg, "admin_token", "") or "tmeet-test-admin-token"),
+    )
+    resp = await bridge.handle_tools_call(
+        1,
+        {"name": "research", "arguments": {"route": "tmeet", **args}},
+        caller_identity={"token": int_tok} if int_tok else None,
+    )
     body = json.loads(resp["result"]["content"][0]["text"])
     return resp, body
 
@@ -768,10 +779,15 @@ class TestTmeetRoute:
 
         exec_mock.side_effect = _fake_exec
         monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_mock)
-        listed = await bridge.handle_tools_call(2, {"name": "catalog", "arguments": {}})
+        _int_caller = {"user": "u-int", "tier": "internal", "_caller_verified": True}
+        listed = await bridge.handle_tools_call(
+            2, {"name": "catalog", "arguments": {}}, caller_identity=_int_caller
+        )
         listed_body = json.loads(listed["result"]["content"][0]["text"])
         assert any(item.get("id") == "tmeet" for item in listed_body["routes"])
-        single = await bridge.handle_tools_call(3, {"name": "catalog", "arguments": {"route": "tmeet"}})
+        single = await bridge.handle_tools_call(
+            3, {"name": "catalog", "arguments": {"route": "tmeet"}}, caller_identity=_int_caller
+        )
         single_body = json.loads(single["result"]["content"][0]["text"])
         assert single_body["route_count"] == 1
         entry = single_body["routes"][0]

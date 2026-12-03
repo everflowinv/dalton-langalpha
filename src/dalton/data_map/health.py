@@ -622,6 +622,15 @@ async def default_call_research_host_connector(
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    try:
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
+        caller_tok = sign_caller_token({"user": "system:data-map-probe", "tier": "internal"})
+        if caller_tok:
+            headers["X-Dalton-Caller-Scope"] = "per-request"
+            headers["X-Dalton-Caller-Token"] = caller_tok
+    except Exception:
+        pass
     rpc_list_body = {
         "jsonrpc": "2.0",
         "id": 0,

@@ -243,17 +243,28 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
     assert "wechat-mp" in rt.loaded_extra_plugin_connectors
     assert "wechat-mp" in rt.registry.connectors
     app = create_app(runtime=rt)
-    headers = {"Authorization": "Bearer test-mcp-token"}
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    int_tok = sign_caller_token({"user": "wechat-test-int", "tier": "internal"}, admin_token=cfg.admin_token)
+    assert int_tok is not None
+    headers = {
+        "Authorization": "Bearer test-mcp-token",
+        "X-Dalton-Caller-Scope": "per-request",
+        "X-Dalton-Caller-Token": int_tok,
+    }
 
     async def _exercise() -> None:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://127.0.0.1:8951",
         ) as client:
-            # 1. /healthz reports wechat-mp enabled
+            # 1. /healthz reports ok; /admin/health reports wechat-mp enabled
             h_resp = await client.get("/healthz")
             assert h_resp.status_code == 200
-            assert h_resp.json()["connectors"]["wechat-mp"] is True
+            assert h_resp.json()["ok"] is True
+            adm_resp = await client.get("/admin/health", headers={"Authorization": f"Bearer {cfg.admin_token}"})
+            assert adm_resp.status_code == 200
+            assert adm_resp.json()["connectors"]["wechat-mp"] is True
 
             # 2. /mcp/wechat-mp tools/list
             tl_resp = await client.post(
@@ -638,7 +649,15 @@ def test_wechat_mp_readonly_missing_db_health_unavailable_and_empty_db_returns_e
     )
     rt = ResearchHostRuntime(cfg)
     app = create_app(runtime=rt)
-    headers = {"Authorization": "Bearer test-mcp-token"}
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    int_tok = sign_caller_token({"user": "wechat-test-int", "tier": "internal"}, admin_token=cfg.admin_token)
+    assert int_tok is not None
+    headers = {
+        "Authorization": "Bearer test-mcp-token",
+        "X-Dalton-Caller-Scope": "per-request",
+        "X-Dalton-Caller-Token": int_tok,
+    }
 
     async def _exercise_missing() -> None:
         async with httpx.AsyncClient(
@@ -877,6 +896,7 @@ def test_unmounted_federated_tmtb_and_funda_keep_document_id_identifier(
         top_level_block=False,
         fuse_local=True,
         provenance_identity="internal_note",
+        external_readable=True,
     )
     rt.registry.register_federated_source(
         "funda-ai",
@@ -886,15 +906,22 @@ def test_unmounted_federated_tmtb_and_funda_keep_document_id_identifier(
         top_level_block=False,
         fuse_local=True,
         provenance_identity="internal_note",
+        external_readable=True,
     )
 
-    res = asyncio.run(
-        rt.federated_connector.call_tool(
-            "search",
-            {"query": "算力", "params": {"sources": ["tmtb", "funda-ai"]}},
-            active_caps=frozenset({CapabilityId.TMTB, CapabilityId.FUNDA_AI}),
+    from src.dalton.research_host.auth import CURRENT_CALLER_IDENTITY, CallerIdentity
+
+    _id_tok = CURRENT_CALLER_IDENTITY.set(CallerIdentity(verified=True, user="u-int", tier="internal"))
+    try:
+        res = asyncio.run(
+            rt.federated_connector.call_tool(
+                "search",
+                {"query": "算力", "params": {"sources": ["tmtb", "funda-ai"]}},
+                active_caps=frozenset({CapabilityId.TMTB, CapabilityId.FUNDA_AI}),
+            )
         )
-    )
+    finally:
+        CURRENT_CALLER_IDENTITY.reset(_id_tok)
     assert res["ok"] is True
     by_doc = {s["document_id"]: s for s in res["_sources"]}
     assert by_doc["tmtb:778899"]["identifier"] == "tmtb:778899"

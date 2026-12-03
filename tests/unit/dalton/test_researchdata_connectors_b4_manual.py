@@ -880,7 +880,9 @@ def _build_b4_harness(tmp_path: Path) -> dict[str, Any]:
             if ":8951/" in url:
                 if "com.dalton.research-host" not in loaded:
                     fail_conn()
-                if url.endswith("/healthz"):
+                if url.endswith("/admin/health"):
+                    if headers.get("authorization") != f"Bearer {rh_admin_tok}":
+                        emit(401, {{"ok": False, "error": "Unauthorized"}})
                     if os.environ.get("FAKE_HEALTHZ_TIMEOUT_8951") == "1":
                         fail_conn()
                     ae_held = state.get("ae_holder") == "research_host_8951"
@@ -902,6 +904,14 @@ def _build_b4_harness(tmp_path: Path) -> dict[str, Any]:
                                 "sealed": bool(state.get("rh_sealed")),
                             }},
                         }},
+                    }})
+                if url.endswith("/healthz"):
+                    if os.environ.get("FAKE_HEALTHZ_TIMEOUT_8951") == "1":
+                        fail_conn()
+                    emit(200, {{
+                        "ok": True,
+                        "draining": bool(state.get("rh_draining")),
+                        "in_flight": 0,
                     }})
                 if url.endswith("/admin/drain"):
                     if method == "POST":

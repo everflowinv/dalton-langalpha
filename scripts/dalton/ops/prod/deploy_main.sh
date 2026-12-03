@@ -5242,6 +5242,32 @@ ok = (data.get("ok") is True) and (data.get("draining") is not True) and sv_ok
 sys.exit(0 if ok else 1)' <<<"$body"
 }
 
+_fetch_research_host_health_body() {
+  local max_time="${1:-5}"
+  local _xtrace_was_on=0 token="" rc=0 body=""
+  case "$-" in
+    *x*) _xtrace_was_on=1; set +x ;;
+  esac
+  if token=$(_read_research_host_admin_token 2>/dev/null) && [ -n "$token" ]; then
+    body=$(curl -q -sf --max-time "$max_time" --noproxy '*' -H @- "http://127.0.0.1:${RESEARCH_HOST_PORT}/admin/health" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
+    token=""
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    if [ "$rc" -eq 0 ] && [ -n "$body" ]; then
+      printf '%s' "$body"
+      return 0
+    fi
+    return "${rc:-1}"
+  fi
+  token=""
+  body=$(curl -q -sf --max-time "$max_time" --noproxy '*' "http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz" 2>/dev/null) || rc=$?
+  if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+  if [ "$rc" -eq 0 ] && [ -n "$body" ]; then
+    printf '%s' "$body"
+    return 0
+  fi
+  return "${rc:-1}"
+}
+
 # Resolve and pin the expected Guidepoint target_owner BEFORE draining/restarting research-host.
 # Prints one of: "research_host_8951", "legacy_proxy_8943", or "none" (only when Guidepoint is
 # not configured/active in this checkout or running host). Returns non-zero if production ownership
@@ -5249,7 +5275,7 @@ sys.exit(0 if ok else 1)' <<<"$body"
 _resolve_expected_guidepoint_owner() {
   local py="" live_body=""
   py=$(_resolve_deploy_python) || return 1
-  live_body=$(curl -q -sf --max-time 5 --noproxy '*' "http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz" 2>/dev/null || true)
+  live_body=$(_fetch_research_host_health_body 5 || true)
   "$py" -B - "$REPO_ROOT" "$RESEARCH_HOST_PLIST_FILE" "${RESEARCH_HOST_ENV_FILE:-$HOME/.config/dalton/research-host.env}" "$live_body" <<'PY'
 import importlib
 import json
@@ -5738,7 +5764,7 @@ wait_research_host_health() {
       max_time=1
     fi
     rc=0
-    body=$(curl -q -sf --max-time "$max_time" --noproxy '*' "http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz" 2>/dev/null) || rc=$?
+    body=$(_fetch_research_host_health_body "$max_time") || rc=$?
     if [ "$rc" -eq 0 ] && _research_host_health_body_ok "$body"; then
       ok=1
       break

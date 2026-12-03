@@ -303,6 +303,12 @@ class AlphaEngineConnector:
     server_name = "dalton_alphaengine"
     required_capabilities = (CapabilityId.ALPHAENGINE,)
     require_all_capabilities = True
+    external_readable = True
+    label_zh = "卖方研报与业绩会（AlphaEngine）"
+    label_en = "Sell-Side Research (AlphaEngine)"
+    description_zh = "卖方研究报告、机构会议记录与财报电话会转写。"
+    description_en = "Sell-side research reports, institutional notes, and earnings transcripts."
+    include_in_federated = True
 
     def __init__(
         self,
@@ -1916,6 +1922,26 @@ class AlphaEngineConnector:
             arguments=tr_args,
             caller_key=caller_key,
         )
+
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        _ = arguments
+        op = str(tool_name or "").strip().lower()
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "cursor": None,
+            "has_more": False,
+            "total_upstream": 0,
+            "returned": 0,
+            "warnings": [],
+            "coverage": {"warnings": []},
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if op in ("read", "get_document", "read_document"):
+            out["document"] = None
+        return out
 
     async def call_tool(
         self,

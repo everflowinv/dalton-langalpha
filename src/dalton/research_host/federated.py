@@ -28,7 +28,15 @@ from src.dalton.capabilities import (
     INTERNAL_RESEARCH_CAPABILITIES,
     CapabilityId,
 )
-from src.dalton.research_host.connector_registry import ConnectorRegistry, FederatedSourceSpec
+from src.dalton.research_host.auth import CURRENT_CALLER_IDENTITY
+from src.dalton.research_host.connector_registry import (
+    ConnectorRegistry,
+    FederatedSourceSpec,
+    is_connector_external_readable,
+)
+from src.dalton.research_host.mcp_protocol import make_initialize_result
+
+_EMPTY_OVERRIDES: dict[str, bool] = {}
 from src.dalton.research_host.wiki_store import OpenWikiStore
 
 logger = logging.getLogger("dalton-research-host.federated")
@@ -95,6 +103,7 @@ class FederatedResearchConnector:
     server_name = "dalton_research_all"
     required_capabilities = ALL_INTERNAL_RESEARCH_CAPABILITIES
     require_all_capabilities = False  # Any single enabled internal source mounts the endpoint
+    external_readable = True  # Filters per-source external_readable internally
 
     def __init__(
         self,
@@ -104,12 +113,14 @@ class FederatedResearchConnector:
         fanout_grace_s: float = DEFAULT_FANOUT_GRACE_S,
         profile: Any = None,
         environ: Mapping[str, str] | None = None,
+        external_overrides_provider: Any = None,
     ) -> None:
         self.registry = registry
         self.wiki_store = wiki_store
         self.fanout_grace_s = float(fanout_grace_s)
         self._profile = profile
         self._environ = environ
+        self._external_overrides_provider = external_overrides_provider
 
     def _source_capability(self, source_id: str) -> CapabilityId | None:
         spec = self.registry.federated_sources.get(source_id)
@@ -146,14 +157,41 @@ class FederatedResearchConnector:
             )
         return None
 
-    def _enabled_prefixes_desc(
+    def _visible_sources(
         self,
         active_caps: frozenset[CapabilityId] | None = None,
-    ) -> str:
+        *,
+        is_internal: bool = True,
+        external_overrides: Mapping[str, bool] | None = _EMPTY_OVERRIDES,
+    ) -> list[str]:
         if active_caps is None:
             enabled_sources = list(self.registry.federated_search_legs.keys())
         else:
             enabled_sources = self._enabled_sources(active_caps)
+        if is_internal:
+            return enabled_sources
+        return [
+            src
+            for src in enabled_sources
+            if self._is_source_external_readable(src, overrides=external_overrides)
+        ]
+
+    def _enabled_prefixes_desc(
+        self,
+        active_caps: frozenset[CapabilityId] | None = None,
+        *,
+        sources: list[str] | None = None,
+        is_internal: bool = True,
+        external_overrides: Mapping[str, bool] | None = _EMPTY_OVERRIDES,
+    ) -> str:
+        if sources is not None:
+            enabled_sources = list(sources)
+        else:
+            enabled_sources = self._visible_sources(
+                active_caps,
+                is_internal=is_internal,
+                external_overrides=external_overrides,
+            )
         enabled_prefixes: list[str] = []
         seen_prefs: set[str] = set()
         for src in enabled_sources:
@@ -163,19 +201,69 @@ class FederatedResearchConnector:
                     enabled_prefixes.append(f"'{pref}:'")
         if enabled_prefixes:
             enabled_prefixes.append("'image:'")
-        return ", ".join(enabled_prefixes) if enabled_prefixes else "'wiki:', 'image:'"
+            return ", ".join(enabled_prefixes)
+        if is_internal:
+            return "'wiki:', 'image:'"
+        return "none"
+
+    def initialize_result(
+        self,
+        version: str,
+        *,
+        active_caps: frozenset[CapabilityId] | None = None,
+        is_internal: bool = True,
+        external_overrides: Mapping[str, bool] | None = _EMPTY_OVERRIDES,
+    ) -> dict[str, Any]:
+        """Build caller-scoped MCP ``initialize`` result for ``/mcp/federated``."""
+        res = make_initialize_result(self.server_name, version)
+        visible = self._visible_sources(
+            active_caps,
+            is_internal=is_internal,
+            external_overrides=external_overrides,
+        )
+        prefix_desc = self._enabled_prefixes_desc(
+            active_caps,
+            sources=visible,
+            is_internal=is_internal,
+            external_overrides=external_overrides,
+        )
+        if visible:
+            sources_desc = ", ".join(visible)
+            if is_internal:
+                res["instructions"] = (
+                    f"Federated research connector covering enabled internal sources ({sources_desc}); "
+                    f"document prefixes: {prefix_desc}."
+                )
+            else:
+                res["instructions"] = (
+                    f"Federated research connector covering enabled sources ({sources_desc}); "
+                    f"document prefixes: {prefix_desc}."
+                )
+        else:
+            res["instructions"] = "Federated research connector (no sources available)."
+        return res
 
     def list_tools(
         self,
         *,
         active_caps: frozenset[CapabilityId] | None = None,
+        is_internal: bool = True,
+        external_overrides: Mapping[str, bool] | None = _EMPTY_OVERRIDES,
     ) -> list[dict[str, Any]]:
-        if active_caps is None:
-            enabled_sources = list(self.registry.federated_search_legs.keys())
-        else:
-            enabled_sources = self._enabled_sources(active_caps)
+        enabled_sources = self._visible_sources(
+            active_caps,
+            is_internal=is_internal,
+            external_overrides=external_overrides,
+        )
+        if not is_internal and not enabled_sources:
+            return []
 
-        prefix_desc = self._enabled_prefixes_desc(active_caps)
+        prefix_desc = self._enabled_prefixes_desc(
+            active_caps,
+            sources=enabled_sources,
+            is_internal=is_internal,
+            external_overrides=external_overrides,
+        )
         sources_desc = ", ".join(enabled_sources) if enabled_sources else "enabled research sources"
 
         param_hints = ["sources", "offset", "max_chars"]
@@ -202,10 +290,15 @@ class FederatedResearchConnector:
                 "description": f"Optional route filters ({', '.join(param_hints)})",
             },
         }
+        search_desc = (
+            f"Federated search across enabled internal research sources ({sources_desc})."
+            if is_internal
+            else f"Federated search across enabled research sources ({sources_desc})."
+        )
         tools: list[dict[str, Any]] = [
             {
                 "name": "search",
-                "description": f"Federated search across enabled internal research sources ({sources_desc}).",
+                "description": search_desc,
                 "inputSchema": {"type": "object", "properties": shared_props},
             },
             {
@@ -224,7 +317,7 @@ class FederatedResearchConnector:
                 "inputSchema": {"type": "object", "properties": shared_props},
             },
         ]
-        # Advertise registered alias tools ONLY when at least one backing source is enabled
+        # Advertise registered alias tools ONLY when at least one backing source is enabled & visible
         alias_groups = dict(self.registry.federated_aliases)
         for alias_name, alias_members in alias_groups.items():
             active_members = [s for s in alias_members if s in enabled_sources]
@@ -311,6 +404,59 @@ class FederatedResearchConnector:
                 enabled.append(src_id)
         return enabled
 
+    def _is_internal_caller(self) -> bool:
+        caller = CURRENT_CALLER_IDENTITY.get()
+        return bool(caller is not None and caller.is_internal_or_admin)
+
+    async def _load_external_overrides(self) -> Mapping[str, bool] | None:
+        if callable(self._external_overrides_provider):
+            res = self._external_overrides_provider()
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                res = await res
+            if res is None:
+                return None
+            if isinstance(res, Mapping):
+                return res
+            return None
+        return {}
+
+    def _is_source_external_readable(
+        self,
+        source_id: str,
+        *,
+        overrides: Mapping[str, bool] | None = _EMPTY_OVERRIDES,
+    ) -> bool:
+        if overrides is None:
+            return False
+        norm_id = str(source_id or "").strip().lower()
+        if not norm_id:
+            return False
+        if norm_id in overrides and isinstance(overrides[norm_id], bool):
+            return overrides[norm_id]
+        fed_sources = getattr(self.registry, "federated_sources", None) or {}
+        spec = fed_sources.get(norm_id)
+        if spec is not None:
+            return spec.external_readable is True
+        connectors = getattr(self.registry, "connectors", None) or {}
+        conn = connectors.get(norm_id)
+        if conn is not None:
+            return is_connector_external_readable(conn)
+        return False
+
+    def _has_any_external_readable_source(
+        self,
+        *,
+        overrides: Mapping[str, bool] | None = _EMPTY_OVERRIDES,
+    ) -> bool:
+        if overrides is None:
+            return False
+        fed_sources = getattr(self.registry, "federated_sources", None) or {}
+        connectors = getattr(self.registry, "connectors", None) or {}
+        known = set(fed_sources.keys()) | {
+            k for k in connectors.keys() if k != "federated"
+        }
+        return any(self._is_source_external_readable(sid, overrides=overrides) for sid in known)
+
     def _resolve_prefix_source(self, prefix: str) -> str | None:
         if prefix in self.registry.prefix_to_source:
             return self.registry.prefix_to_source[prefix]
@@ -328,10 +474,16 @@ class FederatedResearchConnector:
         *,
         active_caps: frozenset[CapabilityId],
         allowed_sources: set[str] | None = None,
+        is_internal: bool = False,
+        external_overrides: Mapping[str, bool] | None = _EMPTY_OVERRIDES,
     ) -> dict[str, Any]:
         doc_str = str(document or "").strip()
         if not doc_str or ":" not in doc_str:
-            allowed_prefixes = self._enabled_prefixes_desc(active_caps)
+            allowed_prefixes = self._enabled_prefixes_desc(
+                active_caps,
+                is_internal=is_internal,
+                external_overrides=external_overrides,
+            )
             return {
                 "ok": False,
                 "status": "bad_request",
@@ -339,6 +491,25 @@ class FederatedResearchConnector:
             }
         prefix = doc_str.split(":", 1)[0]
         if prefix == "image":
+            if not is_internal:
+                image_not_found = {
+                    "ok": False,
+                    "status": "not_found",
+                    "error": f"Image {doc_str} not found",
+                }
+                if external_overrides is None or not self._has_any_external_readable_source(
+                    overrides=external_overrides
+                ):
+                    return image_not_found
+                if allowed_sources is not None:
+                    readable_allowed = {
+                        s
+                        for s in allowed_sources
+                        if self._is_source_external_readable(s, overrides=external_overrides)
+                    }
+                    if not readable_allowed:
+                        return image_not_found
+                    allowed_sources = readable_allowed
             _status_code, res = await asyncio.to_thread(
                 self.wiki_store.read_image,
                 doc_str,
@@ -346,6 +517,11 @@ class FederatedResearchConnector:
                 allowed_sources=allowed_sources,
                 profile=self._profile,
                 environ=self._environ,
+                source_external_readable_fn=(
+                    None
+                    if is_internal
+                    else (lambda sid: self._is_source_external_readable(sid, overrides=external_overrides))
+                ),
             )
             return res
 
@@ -357,7 +533,32 @@ class FederatedResearchConnector:
                 "status": "bad_request",
                 "error": f"Unsupported document prefix '{prefix}:'",
             }
+        # External readability check MUST run before allowed_sources/capability 403s
+        # so internal source names and capabilities are never leaked in error responses.
+        if not is_internal and (
+            target_source is None
+            or not self._is_source_external_readable(target_source, overrides=external_overrides)
+        ):
+            return {
+                "ok": True,
+                "status": "empty",
+                "results": [],
+                "result_count": 0,
+                "document": None,
+                "warnings": [],
+                "retrieved_at": _now_iso(),
+            }
         if target_source is not None and allowed_sources is not None and target_source not in allowed_sources:
+            if not is_internal:
+                return {
+                    "ok": True,
+                    "status": "empty",
+                    "results": [],
+                    "result_count": 0,
+                    "document": None,
+                    "warnings": [],
+                    "retrieved_at": _now_iso(),
+                }
             return {
                 "ok": False,
                 "status": "capability_disabled",
@@ -620,6 +821,8 @@ class FederatedResearchConnector:
         start = str(arguments["start"]) if arguments.get("start") is not None else None
         end = str(arguments["end"]) if arguments.get("end") is not None else None
 
+        is_internal = self._is_internal_caller()
+        external_overrides = {} if is_internal else await self._load_external_overrides()
         alias_groups = dict(self.registry.federated_aliases)
 
         if tool_name in alias_groups:
@@ -645,17 +848,26 @@ class FederatedResearchConnector:
                     params,
                     active_caps=active_caps,
                     allowed_sources=set(allowed_members),
+                    is_internal=is_internal,
+                    external_overrides=external_overrides,
                 )
             query = str(arguments.get("query") or arguments.get("ticker") or "").strip()
             if op == "search" and not query:
                 return {"ok": False, "status": "bad_request", "error": f"{tool_name} search requires query"}
+            alias_targets = allowed_members
+            if not is_internal:
+                alias_targets = [
+                    s
+                    for s in allowed_members
+                    if self._is_source_external_readable(s, overrides=external_overrides)
+                ]
             return await self._run_fanout_search(
                 query=query,
                 start=start,
                 end=end,
                 limit=limit,
                 params={"layer": "all", "media": "text", **params},
-                target_sources=allowed_members,
+                target_sources=alias_targets,
                 active_caps=active_caps,
                 caller_key=caller_key,
                 operation=op if op in ("search", "list") else "search",
@@ -665,10 +877,19 @@ class FederatedResearchConnector:
             req_sources_raw = params.get("sources")
             allowed_override: set[str] | None = None
             if isinstance(req_sources_raw, list) and req_sources_raw:
-                allowed_override = {str(s).strip().lower() for s in req_sources_raw}
-                for s in allowed_override:
+                allowed_override = set()
+                for raw_s in req_sources_raw:
+                    s = str(raw_s).strip().lower()
+                    if not s:
+                        continue
+                    if not is_internal and not self._is_source_external_readable(
+                        s, overrides=external_overrides
+                    ):
+                        continue
                     cap = self._source_capability(s)
                     if not self._is_source_enabled(s, cap, active_caps):
+                        if not is_internal:
+                            continue
                         cap_label = cap.value if cap is not None else s
                         return {
                             "ok": False,
@@ -677,11 +898,14 @@ class FederatedResearchConnector:
                             "http_status": 403,
                             "error": f"Capability '{cap_label}' for source '{s}' is disabled.",
                         }
+                    allowed_override.add(s)
             return await self._handle_read(
                 str(arguments.get("document") or ""),
                 params,
                 active_caps=active_caps,
                 allowed_sources=allowed_override,
+                is_internal=is_internal,
+                external_overrides=external_overrides,
             )
 
         if tool_name in ("search", "list"):
@@ -707,6 +931,10 @@ class FederatedResearchConnector:
                         from src.dalton.plugin_loader import find_extra_plugin_by_route_id
 
                         if find_extra_plugin_by_route_id(s_clean, environ=self._environ) is not None:
+                            if not is_internal and not self._is_source_external_readable(
+                                s_clean, overrides=external_overrides
+                            ):
+                                continue
                             return {
                                 "ok": False,
                                 "status": "capability_disabled",
@@ -715,6 +943,10 @@ class FederatedResearchConnector:
                                 "error": f"Capability '{s_clean}' for requested source '{s_clean}' is disabled.",
                             }
                         return {"ok": False, "status": "bad_request", "error": f"Unknown source: {s_clean}"}
+                    if not is_internal and not self._is_source_external_readable(
+                        s_clean, overrides=external_overrides
+                    ):
+                        continue
                     cap = self._source_capability(s_clean)
                     if not self._is_source_enabled(s_clean, cap, active_caps):
                         cap_label = cap.value if cap is not None else s_clean
@@ -728,6 +960,13 @@ class FederatedResearchConnector:
                     target_sources.append(s_clean)
             else:
                 target_sources = self._default_fanout_sources(active_caps)
+
+            if not is_internal:
+                target_sources = [
+                    src
+                    for src in target_sources
+                    if self._is_source_external_readable(src, overrides=external_overrides)
+                ]
 
             return await self._run_fanout_search(
                 query=query,

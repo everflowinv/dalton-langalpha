@@ -10,6 +10,7 @@ periods) and restatement selection (`as_reported` vs `latest`) with point-in-tim
 from __future__ import annotations
 
 import difflib
+import http.client
 import json
 import math
 import os
@@ -295,7 +296,95 @@ def _sec_user_agent() -> str:
     return "DaltonResearch sec-contact@example.com"
 
 
-def _http_get_json(url: str, cache_key: str, ttl_seconds: int = 86400) -> dict[str, Any]:
+_HTTP_READ_CHUNK_BYTES = 65536
+
+
+def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None) or getattr(fp, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        try:
+            sock.settimeout(remaining)
+        except Exception:
+            pass
+
+
+def _expected_content_length(resp: Any) -> int | None:
+    if getattr(resp, "chunked", False) is True:
+        return None
+    headers = getattr(resp, "headers", None)
+    getheader = getattr(resp, "getheader", None)
+
+    def _header_val(name: str) -> Any:
+        if headers is not None:
+            getter = getattr(headers, "get", None)
+            if callable(getter):
+                val = getter(name)
+                if isinstance(val, (str, bytes, int)) and not isinstance(val, bool):
+                    return val
+                val_low = getter(name.lower())
+                if isinstance(val_low, (str, bytes, int)) and not isinstance(val_low, bool):
+                    return val_low
+        if callable(getheader):
+            val = getheader(name)
+            if isinstance(val, (str, bytes, int)) and not isinstance(val, bool):
+                return val
+        return None
+
+    te = _header_val("Transfer-Encoding")
+    if isinstance(te, bytes):
+        te = te.decode("ascii", errors="ignore")
+    if isinstance(te, str) and "chunked" in te.lower():
+        return None
+
+    raw_cl = _header_val("Content-Length")
+    if isinstance(raw_cl, bytes):
+        raw_cl = raw_cl.decode("ascii", errors="ignore")
+    if isinstance(raw_cl, int):
+        return raw_cl if raw_cl >= 0 else None
+    if isinstance(raw_cl, str):
+        cleaned = raw_cl.strip()
+        if cleaned.isdigit():
+            return int(cleaned)
+    return None
+
+
+def _read_response_with_deadline(
+    resp: Any,
+    *,
+    deadline: float,
+    chunk_size: int = _HTTP_READ_CHUNK_BYTES,
+) -> bytes:
+    expected_length = _expected_content_length(resp)
+    chunks: list[bytes] = []
+    read_chunk = getattr(resp, "read1", None)
+    use_read1 = callable(read_chunk)
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("SEC response read exceeded deadline")
+        _set_response_socket_timeout(resp, rem)
+        chunk = read_chunk(chunk_size) if use_read1 else resp.read(chunk_size)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if deadline - time.monotonic() <= 0:
+            raise TimeoutError("SEC response read exceeded deadline")
+    data = b"".join(chunks)
+    if expected_length is not None and len(data) < expected_length:
+        raise http.client.IncompleteRead(data, expected_length - len(data))
+    return data
+
+
+def _http_get_json(
+    url: str,
+    cache_key: str,
+    ttl_seconds: int = 86400,
+    *,
+    timeout: float | None = None,
+    deadline: float | None = None,
+) -> dict[str, Any]:
     global _LAST_HTTP_TS
     cache_file = _cache_dir() / f"{cache_key}.json"
     now = time.time()
@@ -306,10 +395,30 @@ def _http_get_json(url: str, cache_key: str, ttl_seconds: int = 86400) -> dict[s
         except Exception:
             pass
 
+    if deadline is not None:
+        abs_deadline = float(deadline)
+        if timeout is not None:
+            abs_deadline = min(abs_deadline, time.monotonic() + float(timeout))
+    else:
+        eff_timeout = 30.0 if timeout is None else float(timeout)
+        abs_deadline = time.monotonic() + eff_timeout
+
+    rem = abs_deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("SEC request timed out before dispatch")
+
     # Rate limit <= 5 req/s
     elapsed = now - _LAST_HTTP_TS
     if elapsed < 0.21:
-        time.sleep(0.21 - elapsed)
+        wait_s = 0.21 - elapsed
+        rem = abs_deadline - time.monotonic()
+        if wait_s >= rem:
+            raise TimeoutError("SEC request deadline exceeded during rate-limit wait")
+        time.sleep(wait_s)
+
+    rem = abs_deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("SEC request deadline exceeded before connect")
 
     req = urllib.request.Request(
         url,
@@ -319,8 +428,8 @@ def _http_get_json(url: str, cache_key: str, ttl_seconds: int = 86400) -> dict[s
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw_bytes = resp.read()
+    with urllib.request.urlopen(req, timeout=rem) as resp:
+        raw_bytes = _read_response_with_deadline(resp, deadline=abs_deadline)
     _LAST_HTTP_TS = time.time()
     parsed = json.loads(raw_bytes.decode("utf-8"))
     try:
@@ -332,7 +441,7 @@ def _http_get_json(url: str, cache_key: str, ttl_seconds: int = 86400) -> dict[s
     return parsed
 
 
-def resolve_cik(ticker_or_cik: str) -> tuple[str, str]:
+def resolve_cik(ticker_or_cik: str, *, timeout: float | None = None) -> tuple[str, str]:
     """Return `(cik10, company_name)` for a ticker or numeric CIK."""
     cleaned = ticker_or_cik.strip().upper()
     alias_sec = _resolve_sec_issuer_alias(cleaned)
@@ -345,11 +454,19 @@ def resolve_cik(ticker_or_cik: str) -> tuple[str, str]:
     if cleaned in BUILTIN_TICKER_CIKS:
         return BUILTIN_TICKER_CIKS[cleaned]
 
-    data = _http_get_json(
-        "https://www.sec.gov/files/company_tickers.json",
-        "company_tickers",
-        ttl_seconds=7 * 86400,
-    )
+    if timeout is None:
+        data = _http_get_json(
+            "https://www.sec.gov/files/company_tickers.json",
+            "company_tickers",
+            ttl_seconds=7 * 86400,
+        )
+    else:
+        data = _http_get_json(
+            "https://www.sec.gov/files/company_tickers.json",
+            "company_tickers",
+            ttl_seconds=7 * 86400,
+            timeout=timeout,
+        )
     items = data.values() if isinstance(data, dict) else data
     for entry in items:
         if isinstance(entry, dict) and str(entry.get("ticker") or "").upper() == cleaned:
@@ -359,19 +476,33 @@ def resolve_cik(ticker_or_cik: str) -> tuple[str, str]:
     raise ValueError(f"Unknown ticker or CIK: {ticker_or_cik}")
 
 
-def fetch_submissions(cik10: str) -> dict[str, Any]:
+def fetch_submissions(cik10: str, *, timeout: float | None = None) -> dict[str, Any]:
+    if timeout is None:
+        return _http_get_json(
+            f"https://data.sec.gov/submissions/CIK{cik10}.json",
+            f"sub_CIK{cik10}",
+            ttl_seconds=86400,
+        )
     return _http_get_json(
         f"https://data.sec.gov/submissions/CIK{cik10}.json",
         f"sub_CIK{cik10}",
         ttl_seconds=86400,
+        timeout=timeout,
     )
 
 
-def fetch_company_facts(cik10: str) -> dict[str, Any]:
+def fetch_company_facts(cik10: str, *, timeout: float | None = None) -> dict[str, Any]:
+    if timeout is None:
+        return _http_get_json(
+            f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json",
+            f"facts_CIK{cik10}",
+            ttl_seconds=86400,
+        )
     return _http_get_json(
         f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json",
         f"facts_CIK{cik10}",
         ttl_seconds=86400,
+        timeout=timeout,
     )
 
 

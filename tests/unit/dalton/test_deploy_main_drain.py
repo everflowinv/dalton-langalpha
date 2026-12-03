@@ -333,9 +333,18 @@ if echo "$*" | grep -q ":8951/admin/drain"; then
   fi
   exit 0
 fi
-if echo "$*" | grep -q ":8951/healthz"; then
+if echo "$*" | grep -q ":8951/admin/health"; then
+  hdr="$(cat)"
+  if [ "$hdr" != "Authorization: Bearer test-token" ]; then
+    exit 22
+  fi
   echo "curl:research_host_health" >> "{events_trace}"
   echo '{{"ok":true,"draining":false,"guidepoint_owner":"none"}}'
+  exit 0
+fi
+if echo "$*" | grep -q ":8951/healthz"; then
+  echo "curl:research_host_health" >> "{events_trace}"
+  echo '{{"ok":true,"draining":false}}'
   exit 0
 fi
 if echo "$*" | grep -q ":8950/mcp"; then

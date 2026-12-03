@@ -77,6 +77,7 @@ class _AcmeConnector:
     server_name = SERVER_NAME
     required_capabilities = ()
     require_all_capabilities = False
+    external_readable = True
 
     def list_tools(self) -> list[dict[str, Any]]:
         return [
@@ -752,52 +753,57 @@ class TestExtraPluginFederatedAndImages:
                 }
             return _fn
 
-        registry.register_federated_source("acme-notes", None, search_fn=asyncio.run(_make_search("acme-notes")), prefixes=("acme",))
+        registry.register_federated_source("acme-notes", None, search_fn=asyncio.run(_make_search("acme-notes")), prefixes=("acme",), external_readable=True)
         # Orphan capability=None leg with NO matching extra plugin declaration MUST fail closed.
         registry.register_federated_source("orphan-ext", None, search_fn=asyncio.run(_make_search("orphan-ext")), prefixes=("orphan",))
 
+        from src.dalton.research_host.auth import CURRENT_CALLER_IDENTITY, CallerIdentity
+
         fed = FederatedResearchConnector(registry, wiki_store)
+        _id_tok = CURRENT_CALLER_IDENTITY.set(CallerIdentity(verified=True, user="u-int", tier="internal"))
+        try:
+            # Default fanout MUST NOT call orphan-ext (fail-closed) and MUST NOT call acme-notes (include_in_all=False).
+            default_res = asyncio.run(fed.call_tool("search", {"query": "compute"}, active_caps=frozenset()))
+            assert default_res["ok"] is True
+            assert default_res["results"] == []
+            assert called_sources == []
 
-        # Default fanout MUST NOT call orphan-ext (fail-closed) and MUST NOT call acme-notes (include_in_all=False).
-        default_res = asyncio.run(fed.call_tool("search", {"query": "compute"}, active_caps=frozenset()))
-        assert default_res["ok"] is True
-        assert default_res["results"] == []
-        assert called_sources == []
-
-        # Explicit `sources=["orphan-ext"]` fails closed with capability_disabled.
-        orphan_res = asyncio.run(
-            fed.call_tool("search", {"query": "compute", "params": {"sources": ["orphan-ext"]}}, active_caps=frozenset({CapabilityId.COMPANY_WIKI}))
-        )
-        assert orphan_res["ok"] is False
-        assert orphan_res["status"] == "capability_disabled"
-
-        # Explicit `sources=["acme-notes"]` works when plugin is enabled even with include_in_all=False.
-        explicit_res = asyncio.run(
-            fed.call_tool("search", {"query": "compute", "params": {"sources": ["acme-notes"]}}, active_caps=frozenset())
-        )
-        assert explicit_res["ok"] is True
-        assert explicit_res["result_count"] == 1
-        assert called_sources == ["acme-notes"]
-
-        # Flip include_in_all=True -> default fanout now includes acme-notes (still not orphan-ext).
-        called_sources.clear()
-        _write_acme_plugin(extra_root, include_in_all=True)
-        default_on = asyncio.run(fed.call_tool("search", {"query": "compute"}, active_caps=frozenset()))
-        assert default_on["ok"] is True
-        assert default_on["result_count"] == 1
-        assert called_sources == ["acme-notes"]
-
-        # Disable plugin -> explicit `sources=["acme-notes"]` returns capability_disabled.
-        monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "0")
-        disabled_res = asyncio.run(
-            fed.call_tool(
-                "search",
-                {"query": "compute", "params": {"sources": ["acme-notes"]}},
-                active_caps=frozenset({CapabilityId.COMPANY_WIKI}),
+            # Explicit `sources=["orphan-ext"]` fails closed with capability_disabled.
+            orphan_res = asyncio.run(
+                fed.call_tool("search", {"query": "compute", "params": {"sources": ["orphan-ext"]}}, active_caps=frozenset({CapabilityId.COMPANY_WIKI}))
             )
-        )
-        assert disabled_res["ok"] is False
-        assert disabled_res["status"] == "capability_disabled"
+            assert orphan_res["ok"] is False
+            assert orphan_res["status"] == "capability_disabled"
+
+            # Explicit `sources=["acme-notes"]` works when plugin is enabled even with include_in_all=False.
+            explicit_res = asyncio.run(
+                fed.call_tool("search", {"query": "compute", "params": {"sources": ["acme-notes"]}}, active_caps=frozenset())
+            )
+            assert explicit_res["ok"] is True
+            assert explicit_res["result_count"] == 1
+            assert called_sources == ["acme-notes"]
+
+            # Flip include_in_all=True -> default fanout now includes acme-notes (still not orphan-ext).
+            called_sources.clear()
+            _write_acme_plugin(extra_root, include_in_all=True)
+            default_on = asyncio.run(fed.call_tool("search", {"query": "compute"}, active_caps=frozenset()))
+            assert default_on["ok"] is True
+            assert default_on["result_count"] == 1
+            assert called_sources == ["acme-notes"]
+
+            # Disable plugin -> explicit `sources=["acme-notes"]` returns capability_disabled.
+            monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "0")
+            disabled_res = asyncio.run(
+                fed.call_tool(
+                    "search",
+                    {"query": "compute", "params": {"sources": ["acme-notes"]}},
+                    active_caps=frozenset({CapabilityId.COMPANY_WIKI}),
+                )
+            )
+            assert disabled_res["ok"] is False
+            assert disabled_res["status"] == "capability_disabled"
+        finally:
+            CURRENT_CALLER_IDENTITY.reset(_id_tok)
 
     def test_image_source_whitelist_and_wiki_store_read_image_gating(
         self,
@@ -884,19 +890,29 @@ class TestResearchHostStartupBindingHTTP:
         )
         rt = ResearchHostRuntime(cfg)
         assert "acme-notes" in rt.loaded_extra_plugin_connectors
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
         app = create_app(runtime=rt)
-        headers = {"Authorization": "Bearer test-mcp-token"}
+        internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
+        assert internal_tok is not None
+        headers = {
+            "Authorization": "Bearer test-mcp-token",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        }
 
         async def _exercise() -> None:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
                 base_url="http://127.0.0.1:8951",
             ) as client:
-                # 1. /healthz reports acme-notes connector enabled.
+                # 1. /healthz reports ok; /admin/health reports acme-notes connector enabled.
                 h_resp = await client.get("/healthz")
                 assert h_resp.status_code == 200
-                h_body = h_resp.json()
-                assert h_body["connectors"]["acme-notes"] is True
+                assert h_resp.json()["ok"] is True
+                adm_resp = await client.get("/admin/health", headers={"Authorization": f"Bearer {cfg.admin_token}"})
+                assert adm_resp.status_code == 200
+                assert adm_resp.json()["connectors"]["acme-notes"] is True
 
                 # 2. Dedicated route /mcp/acme-notes: tools/list, list (probe), search, read.
                 tl_resp = await client.post(
@@ -1053,8 +1069,16 @@ class TestResearchHostStartupBindingHTTP:
         rt = ResearchHostRuntime(cfg)
         assert rt.loaded_extra_plugin_connectors == []
         assert "acme-notes" not in rt.registry.connectors
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
         app = create_app(runtime=rt)
-        headers = {"Authorization": "Bearer test-mcp-token"}
+        internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
+        assert internal_tok is not None
+        headers = {
+            "Authorization": "Bearer test-mcp-token",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        }
 
         async def _exercise() -> None:
             async with httpx.AsyncClient(
@@ -1410,8 +1434,16 @@ def register(registry: Any, config: Any) -> None:
         assert "hijack-peer" not in dm_md
         assert "dalton_hijack_peer" not in dm_md
 
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
         app = create_app(runtime=rt)
-        headers = {"Authorization": "Bearer test-mcp-token"}
+        internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
+        assert internal_tok is not None
+        headers = {
+            "Authorization": "Bearer test-mcp-token",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        }
 
         async def _exercise() -> None:
             async with httpx.AsyncClient(
@@ -1618,8 +1650,16 @@ def register(registry: Any, config: Any) -> None:
         assert "plain-notes" in dm_ids
         assert "hijack-notes" not in dm_ids
 
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
         app = create_app(runtime=rt)
-        headers = {"Authorization": "Bearer test-mcp-token"}
+        internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
+        assert internal_tok is not None
+        headers = {
+            "Authorization": "Bearer test-mcp-token",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        }
 
         async def _exercise_notes() -> None:
             async with httpx.AsyncClient(
@@ -1760,8 +1800,16 @@ def register(registry: Any, config: Any) -> None:
         assert "boom_probe" not in rt.registry.health_probes
         assert rt.registry.shutdown_hooks == []
 
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+
         app = create_app(runtime=rt)
-        headers = {"Authorization": "Bearer test-mcp-token"}
+        internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
+        assert internal_tok is not None
+        headers = {
+            "Authorization": "Bearer test-mcp-token",
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": internal_tok,
+        }
 
         async def _exercise() -> None:
             async with httpx.AsyncClient(
@@ -1809,7 +1857,7 @@ def register(registry: Any, config: Any) -> None:
                 assert boom_payload["ok"] is False
                 assert boom_payload["status"] == "capability_disabled"
 
-                health = (await client.get("/healthz")).json()
+                health = (await client.get("/admin/health", headers={"Authorization": f"Bearer {cfg.admin_token}"})).json()
                 assert health["connectors"]["dc-notes"] is True
                 assert "boom-notes" not in health["connectors"]
 

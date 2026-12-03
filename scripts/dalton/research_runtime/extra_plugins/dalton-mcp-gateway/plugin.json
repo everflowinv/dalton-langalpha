@@ -1,0 +1,44 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-mcp-gateway",
+  "version": "0.1.0",
+  "description": "Everflow commercial MCP gateway connector tools (transcripts, consensus estimates, CN/HK filings).",
+  "author": { "name": "Dalton" },
+  "license": "Proprietary",
+  "extensions": {
+    "ai.dalton": {
+      "enabled_env": "DALTON_PLUGIN_MCP_GATEWAY_ENABLED",
+      "connector_tier": "mcp_gateway",
+      "everflow_default": true,
+      "core_default": false,
+      "mcp_gateway": {
+        "entrypoint": "connector_tools.py",
+        "register_function": "register_mcp_gateway_tools",
+        "enabled_env": "DALTON_PLUGIN_MCP_GATEWAY_ENABLED",
+        "everflow_default": true,
+        "required_capabilities": [
+          "alphaengine",
+          "estimates",
+          "cn_hk",
+          "sales_notes",
+          "tmtb",
+          "funda_ai"
+        ],
+        "extra_sources": [
+          "sales-notes",
+          "tmtb",
+          "funda-ai",
+          "wechat-mp",
+          "alphaengine",
+          "guidepoint"
+        ],
+        "readable_library_prefixes": {
+          "mail": "sales_notes",
+          "digest": "sales_notes",
+          "tmtb": "tmtb",
+          "funda": "funda_ai"
+        }
+      }
+    }
+  }
+}

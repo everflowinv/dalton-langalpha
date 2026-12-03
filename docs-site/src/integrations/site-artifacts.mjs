@@ -244,7 +244,12 @@ export function everflowSiteArtifacts({
         for (const filePath of files) {
           const rel = path.relative(docsDir, filePath).replace(/\\/g, '/');
           const rawDisk = await fs.readFile(filePath, 'utf-8');
-          const raw = transformDocSource(rawDisk, { isCore, brandName, filePath: rel });
+          const raw = transformDocSource(rawDisk, {
+            isCore,
+            brandName,
+            siteOrigin,
+            filePath: rel,
+          });
           const { meta, body } = parseSimpleFrontmatter(raw);
           const title = meta.title || rel;
           const description = meta.description || '';

@@ -247,6 +247,7 @@ def test_caller_token_signs_and_verifies_execution_triplet(
         "run_id": RUN_ID,
         "turn_origin_automation_id": AUTO_ID,
         "automation_execution_id": EXEC_ID,
+        "tier": "external",
     }
 
 
@@ -888,6 +889,7 @@ async def test_bridge_forwards_raw_caller_token_and_runs_gcal_finish(
             "user": OWNER_ID,
             "workspace": WS_ID,
             "thread": THREAD_ID,
+            "tier": "internal",
             "run_origin": "automation",
             "run_id": RUN_ID,
             "turn_origin_automation_id": AUTO_ID,

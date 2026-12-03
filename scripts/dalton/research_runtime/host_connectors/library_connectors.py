@@ -1211,6 +1211,13 @@ class SalesNotesConnector:
     server_name = "dalton_sales_notes"
     required_capabilities = (CapabilityId.SALES_NOTES,)
     require_all_capabilities = True
+    external_readable = True
+    label_zh = "销售邮件"
+    label_en = "Sales Notes"
+    description_zh = "交易台反馈、市场预期与卖方销售早报。"
+    description_en = "Trading desk commentary, market expectations, and sales morning digests."
+    document_prefixes = ("mail", "digest")
+    include_in_federated = True
 
     def __init__(self, store: MarketDigestPartitionStore) -> None:
         self.store = store
@@ -1229,6 +1236,29 @@ class SalesNotesConnector:
             {"name": "read", "description": "Read a mail:<id> or digest:<id> document.", "inputSchema": {"type": "object", "properties": props, "required": ["document"]}},
             {"name": "list", "description": "List sales-notes documents.", "inputSchema": {"type": "object", "properties": props}},
         ]
+
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        op = "read" if tool_name in ("read", "get_document", "read_document") else str(tool_name or "").strip().lower()
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "cursor": None,
+            "has_more": False,
+            "total_upstream": 0,
+            "returned": 0,
+            "warnings": [],
+            "coverage": {"scope": "local_index_in_requested_window", "layers": {}},
+            "retrieved_at": _now_iso(),
+            "local_only": True,
+        }
+        if op == "read":
+            doc_str = str(arguments.get("document") or "").strip()
+            if doc_str.startswith("image:"):
+                return {"ok": False, "status": "not_found", "error": f"Image {doc_str} not found"}
+            out["document"] = None
+        return out
 
     async def call_tool(
         self,
@@ -1263,6 +1293,13 @@ class TmtbConnector:
     server_name = "dalton_tmtb"
     required_capabilities = (CapabilityId.TMTB,)
     require_all_capabilities = True
+    external_readable = True
+    label_zh = "TMT 总结"
+    label_en = "TMTB Summaries"
+    description_zh = "TMT 行业盘前盘后与收盘总结。"
+    description_en = "TMT sector pre-market, post-market, and daily wrap summaries."
+    document_prefixes = ("tmtb",)
+    include_in_federated = True
 
     def __init__(self, store: MarketDigestPartitionStore) -> None:
         self.store = store
@@ -1281,6 +1318,29 @@ class TmtbConnector:
             {"name": "read", "description": "Read a tmtb:<id> document.", "inputSchema": {"type": "object", "properties": props, "required": ["document"]}},
             {"name": "list", "description": "List TMTB documents.", "inputSchema": {"type": "object", "properties": props}},
         ]
+
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        op = "read" if tool_name in ("read", "get_document", "read_document") else str(tool_name or "").strip().lower()
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "cursor": None,
+            "has_more": False,
+            "total_upstream": 0,
+            "returned": 0,
+            "warnings": [],
+            "coverage": {"scope": "local_index_in_requested_window", "layers": {}},
+            "retrieved_at": _now_iso(),
+            "local_only": True,
+        }
+        if op == "read":
+            doc_str = str(arguments.get("document") or "").strip()
+            if doc_str.startswith("image:"):
+                return {"ok": False, "status": "not_found", "error": f"Image {doc_str} not found"}
+            out["document"] = None
+        return out
 
     async def call_tool(
         self,
@@ -1315,6 +1375,13 @@ class FundaAiConnector:
     server_name = "dalton_funda_ai"
     required_capabilities = (CapabilityId.FUNDA_AI,)
     require_all_capabilities = True
+    external_readable = True
+    label_zh = "FUNDA AI"
+    label_en = "FUNDA AI"
+    description_zh = "AI 算力与科技行业专题拆解与高频图表。"
+    description_en = "AI infrastructure and technology deep-dives with high-frequency charts."
+    document_prefixes = ("funda",)
+    include_in_federated = True
 
     def __init__(self, data_root: Path | str) -> None:
         self.data_root = Path(data_root).expanduser().resolve()
@@ -1396,6 +1463,28 @@ class FundaAiConnector:
         )
         if sources_list:
             out["_sources"] = sources_list
+        return out
+
+    def empty_result(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        op = "read" if tool_name in ("read", "get_document", "read_document") else str(tool_name or "").strip().lower()
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": "empty",
+            "results": [],
+            "result_count": 0,
+            "cursor": None,
+            "has_more": False,
+            "total_upstream": 0,
+            "returned": 0,
+            "warnings": [],
+            "retrieved_at": _now_iso(),
+            "local_only": True,
+        }
+        if op == "read":
+            doc_str = str(arguments.get("document") or "").strip()
+            if doc_str.startswith("image:"):
+                return {"ok": False, "status": "not_found", "error": f"Image {doc_str} not found"}
+            out["document"] = None
         return out
 
     async def call_tool(
