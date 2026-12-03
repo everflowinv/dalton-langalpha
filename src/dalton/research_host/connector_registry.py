@@ -67,6 +67,82 @@ def is_connector_external_readable(connector: Any) -> bool:
 
 
 @dataclass(frozen=True)
+class ConnectorSourceMeta:
+    """Declarative source metadata extracted from a connector class or instance."""
+
+    source_id: str
+    server_name: str = ""
+    required_capabilities: tuple[CapabilityId, ...] = ()
+    require_all_capabilities: bool = True
+    default_external_readable: bool = False
+    label_zh: str = ""
+    label_en: str = ""
+    description_zh: str = ""
+    description_en: str = ""
+    prefixes: tuple[str, ...] = ()
+    include_in_federated: bool = False
+
+
+def extract_connector_source_meta(connector: Any) -> ConnectorSourceMeta | None:
+    """Extract normalized source metadata from a connector class or instance.
+
+    Returns ``None`` for unnamed objects or the ``federated`` meta-aggregator.
+    Undeclared ``external_readable`` fails closed to ``False``.
+    """
+    if connector is None:
+        return None
+    raw_route = str(getattr(connector, "route_id", "") or "").strip().lower()
+    if not raw_route or raw_route == "federated":
+        return None
+    raw_caps = getattr(connector, "required_capabilities", ()) or ()
+    caps = tuple(c for c in raw_caps if isinstance(c, CapabilityId))
+    raw_prefixes = getattr(connector, "document_prefixes", ()) or ()
+    prefixes = tuple(
+        str(p).strip().rstrip(":")
+        for p in raw_prefixes
+        if isinstance(p, str) and str(p).strip().rstrip(":")
+    )
+    return ConnectorSourceMeta(
+        source_id=raw_route,
+        server_name=str(getattr(connector, "server_name", "") or "").strip(),
+        required_capabilities=caps,
+        require_all_capabilities=bool(getattr(connector, "require_all_capabilities", True)),
+        default_external_readable=is_connector_external_readable(connector),
+        label_zh=str(getattr(connector, "label_zh", "") or "").strip(),
+        label_en=str(getattr(connector, "label_en", "") or "").strip(),
+        description_zh=str(getattr(connector, "description_zh", "") or "").strip(),
+        description_en=str(getattr(connector, "description_en", "") or "").strip(),
+        prefixes=prefixes,
+        include_in_federated=getattr(connector, "include_in_federated", False) is True,
+    )
+
+
+def get_module_declared_connector_classes(mod: Any) -> tuple[type[Any], ...]:
+    """Return connector classes declared by an extra research-host module.
+
+    Checks ``mod.declare_connector_classes()`` or ``mod.CONNECTOR_CLASSES`` first,
+    then falls back to top-level classes in ``mod`` declaring ``route_id``.
+    """
+    declare_fn = getattr(mod, "declare_connector_classes", None)
+    if callable(declare_fn):
+        raw = declare_fn()
+        return tuple(cls for cls in raw if isinstance(cls, type))
+    explicit = getattr(mod, "CONNECTOR_CLASSES", None)
+    if explicit is not None:
+        return tuple(cls for cls in explicit if isinstance(cls, type))
+    found: list[type[Any]] = []
+    seen: set[type[Any]] = set()
+    for _name, obj in vars(mod).items():
+        if not isinstance(obj, type) or obj in seen:
+            continue
+        route_id = str(getattr(obj, "route_id", "") or "").strip().lower()
+        if route_id and route_id != "federated":
+            seen.add(obj)
+            found.append(obj)
+    return tuple(found)
+
+
+@dataclass(frozen=True)
 class FederatedSourceSpec:
     """Metadata and handlers for a federated source registered on ``/mcp/federated``."""
 

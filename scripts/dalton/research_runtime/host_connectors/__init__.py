@@ -46,6 +46,32 @@ from .library_connectors import (
 from .market_regime import MarketRegimeConnector
 from .office import OfficeConnector
 
+# Declared connector classes for source-access discovery (single source of truth).
+CONNECTOR_CLASSES: tuple[type[Any], ...] = (
+    OfficeConnector,
+    AlphaEngineConnector,
+    GuidepointConnector,
+    SalesNotesConnector,
+    TmtbConnector,
+    FundaAiConnector,
+    CnHkConnector,
+    EstimatesConnector,
+    BbgConnector,
+    MarketRegimeConnector,
+    CommunityConnector,
+)
+
+FEDERATED_ALIASES: dict[str, tuple[str, ...]] = {
+    "sales_mail": ("sales-notes", "tmtb"),
+}
+
+
+def get_legacy_bridge_access_module() -> Any:
+    """Return the Everflow legacy-bridge external-access policy & sanitizer module."""
+    from . import legacy_bridge_access
+
+    return legacy_bridge_access
+
 # Credential/runtime keys that `research-host.env` is allowed to populate when this
 # Everflow commercial connector bundle is configured.
 EXTRA_HOST_ENV_KEYS: frozenset[str] = frozenset(

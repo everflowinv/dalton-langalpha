@@ -1212,6 +1212,12 @@ class SalesNotesConnector:
     required_capabilities = (CapabilityId.SALES_NOTES,)
     require_all_capabilities = True
     external_readable = True
+    label_zh = "销售邮件"
+    label_en = "Sales Notes"
+    description_zh = "交易台反馈、市场预期与卖方销售早报。"
+    description_en = "Trading desk commentary, market expectations, and sales morning digests."
+    document_prefixes = ("mail", "digest")
+    include_in_federated = True
 
     def __init__(self, store: MarketDigestPartitionStore) -> None:
         self.store = store
@@ -1288,6 +1294,12 @@ class TmtbConnector:
     required_capabilities = (CapabilityId.TMTB,)
     require_all_capabilities = True
     external_readable = True
+    label_zh = "TMT 总结"
+    label_en = "TMTB Summaries"
+    description_zh = "TMT 行业盘前盘后与收盘总结。"
+    description_en = "TMT sector pre-market, post-market, and daily wrap summaries."
+    document_prefixes = ("tmtb",)
+    include_in_federated = True
 
     def __init__(self, store: MarketDigestPartitionStore) -> None:
         self.store = store
@@ -1364,6 +1376,12 @@ class FundaAiConnector:
     required_capabilities = (CapabilityId.FUNDA_AI,)
     require_all_capabilities = True
     external_readable = True
+    label_zh = "FUNDA AI"
+    label_en = "FUNDA AI"
+    description_zh = "AI 算力与科技行业专题拆解与高频图表。"
+    description_en = "AI infrastructure and technology deep-dives with high-frequency charts."
+    document_prefixes = ("funda",)
+    include_in_federated = True
 
     def __init__(self, data_root: Path | str) -> None:
         self.data_root = Path(data_root).expanduser().resolve()

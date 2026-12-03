@@ -141,6 +141,10 @@ class CommunityConnector:
     required_capabilities = (CapabilityId.COMMUNITY_SOURCES,)
     require_all_capabilities = True
     external_readable = True
+    label_zh = "社区与舆情来源"
+    label_en = "Community & Sentiment Sources"
+    description_zh = "雪球、员工评价、社交平台及跨社区讨论检索。"
+    description_en = "Community discussion and sentiment search across social and investor forums."
 
     def __init__(
         self,

@@ -2548,8 +2548,23 @@ async def test_write_overrides_aborts_on_decrypt_failure_and_office_copy_mention
     from src.dalton import research_source_access as rsa
     from src.dalton.deployment_credentials.store import DeploymentSettingConflictError
 
-    # 1. Item 5: Office source copy mentions creating/deleting calendar events in ZH & EN
-    office_meta = rsa._SHIPPED_BY_ID["office"]
+    # 1. Item 5: Office source copy (declared on OfficeConnector) mentions creating/deleting calendar events in ZH & EN
+    assert not hasattr(rsa, "_SHIPPED_SOURCES")
+    assert not hasattr(rsa, "_SHIPPED_BY_ID")
+    everflow_sources = {
+        s.source_id: s
+        for s in rsa.discover_local_research_sources(
+            profile=DeploymentProfile.EVERFLOW,
+            environ={
+                "DALTON_ENABLED": "true",
+                "APP_ENV": "dalton",
+                "DALTON_PROFILE": "everflow",
+                "DALTON_BATCH4_CONNECTORS_ENABLED": "true",
+                "DALTON_BRIDGE_MCP_MODE": "forward_migrated",
+            },
+        )
+    }
+    office_meta = everflow_sources["office"]
     assert "打开后同时包含日历的新增和删除" in office_meta.description_zh
     assert "creating and deleting calendar events" in office_meta.description_en.lower()
 
@@ -2597,3 +2612,362 @@ async def test_write_overrides_aborts_on_decrypt_failure_and_office_copy_mention
         any(kw in sql.upper() for kw in ("INSERT INTO DEPLOYMENT_SETTINGS", "DELETE FROM DEPLOYMENT_SETTINGS", "UPDATE DALTON_DEPLOYMENT_SETTINGS_META"))
         for sql in executed_sql
     )
+
+
+# ---------------------------------------------------------------------------
+# 20. R5 Separation Principle: zero hardcoded Everflow sources in core,
+#     Core-only vs Everflow vs third-party plugin vs live /admin/sources fallback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+    from types import SimpleNamespace
+    from src.dalton import research_source_access as rsa
+
+    # 20a. Core release scan passes with 0 hits & research_source_access.py has zero Everflow source names
+    check_mod_path = REPO_ROOT / "scripts" / "dalton" / "ops" / "check_core_release_package.py"
+    spec = importlib.util.spec_from_file_location("_test_r5_core_pkg_check", str(check_mod_path))
+    assert spec is not None and spec.loader is not None
+    check_mod = importlib.util.module_from_spec(spec)
+    sys.modules["_test_r5_core_pkg_check"] = check_mod
+    spec.loader.exec_module(check_mod)
+
+    pkg_report = check_mod.check_core_release_package(repo_root=REPO_ROOT)
+    assert pkg_report.ok is True
+    assert pkg_report.public_source_hits == []
+
+    rsa_text = (REPO_ROOT / "src" / "dalton" / "research_source_access.py").read_text(encoding="utf-8")
+    assert "_SHIPPED_SOURCES" not in rsa_text
+    assert re.search(r"alphaengine|guidepoint|tmtb|funda|sales-notes|wechat", rsa_text, re.IGNORECASE) is None
+
+    # 20b. Without Everflow plugins & connectors (Core profile): only Core source (or empty when wiki disabled)
+    core_env_wiki_on = {
+        "DALTON_ENABLED": "true",
+        "APP_ENV": "core",
+        "DALTON_PROFILE": "core",
+        "DALTON_RESEARCH_HOST_URL": "http://127.0.0.1:8951",
+        "DALTON_EXTRA_PLUGINS_DIR": "",
+    }
+    core_sources = rsa.discover_local_research_sources(
+        profile=DeploymentProfile.CORE,
+        environ=core_env_wiki_on,
+    )
+    assert [s.source_id for s in core_sources] == ["company-wiki"]
+    assert core_sources[0].default_external_readable is False
+    assert core_sources[0].label_zh == "公司资料库"
+    assert core_sources[0].label_en == "Company Wiki"
+
+    core_env_wiki_off = {
+        **core_env_wiki_on,
+        "DALTON_CAP_COMPANY_WIKI": "false",
+    }
+    assert (
+        rsa.discover_local_research_sources(
+            profile=DeploymentProfile.CORE,
+            environ=core_env_wiki_off,
+        )
+        == []
+    )
+
+    # Also when host_connectors directory is absent on disk, Everflow profile lists only core company-wiki
+    real_default_rt_dir = rsa._default_extra_connector_runtime_dir
+    monkeypatch.setattr(
+        rsa,
+        "_default_extra_connector_runtime_dir",
+        create_autospec(real_default_rt_dir, return_value=None),
+    )
+    no_runtime_sources = rsa.discover_local_research_sources(
+        profile=DeploymentProfile.EVERFLOW,
+        environ={
+            "DALTON_ENABLED": "true",
+            "APP_ENV": "dalton",
+            "DALTON_PROFILE": "everflow",
+            "DALTON_EXTRA_PLUGINS_DIR": "",
+        },
+    )
+    assert [s.source_id for s in no_runtime_sources] == ["company-wiki"]
+    monkeypatch.setattr(rsa, "_default_extra_connector_runtime_dir", real_default_rt_dir)
+
+    # 20c. Everflow deployment: exact 12 sources + defaults + bilingual copy match previous behavior
+    everflow_env = {
+        "DALTON_ENABLED": "true",
+        "APP_ENV": "dalton",
+        "DALTON_PROFILE": "everflow",
+        "DALTON_RESEARCH_HOST_URL": "http://127.0.0.1:8951",
+        "DALTON_BATCH3_CONNECTORS_ENABLED": "true",
+        "DALTON_BATCH4_CONNECTORS_ENABLED": "true",
+        "DALTON_BRIDGE_MCP_MODE": "forward_migrated",
+        "DALTON_EXTRA_PLUGINS_DIR": "",
+    }
+    ef_sources = rsa.discover_local_research_sources(
+        profile=DeploymentProfile.EVERFLOW,
+        environ=everflow_env,
+    )
+    expected_ef_defaults = {
+        "company-wiki": ("dalton_company_wiki", False),
+        "office": ("dalton_office", False),
+        "alphaengine": ("dalton_alphaengine", True),
+        "guidepoint": ("dalton_guidepoint", True),
+        "sales-notes": ("dalton_sales_notes", True),
+        "tmtb": ("dalton_tmtb", True),
+        "funda-ai": ("dalton_funda_ai", True),
+        "cnhk": ("dalton_cnhk", True),
+        "estimates": ("dalton_estimates", True),
+        "bbg": ("dalton_bbg", True),
+        "market-regime": ("dalton_market_regime", True),
+        "community": ("dalton_community", True),
+    }
+    ef_by_id = {s.source_id: s for s in ef_sources}
+    assert set(ef_by_id.keys()) == set(expected_ef_defaults.keys())
+    for sid, (exp_srv, exp_ext) in expected_ef_defaults.items():
+        item = ef_by_id[sid]
+        assert item.server_name == exp_srv
+        assert item.default_external_readable is exp_ext
+        assert item.external_readable is exp_ext
+        assert item.label_zh and item.label_en
+        assert item.description_zh and item.description_en
+
+    # Including Everflow extra_plugins adds wechat-mp with bilingual copy and default True
+    ef_with_plugins = rsa.discover_local_research_sources(
+        profile=DeploymentProfile.EVERFLOW,
+        environ={
+            **everflow_env,
+            "DALTON_EXTRA_PLUGINS_DIR": str(
+                REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "extra_plugins"
+            ),
+            "DALTON_PLUGIN_WECHAT_MP_ENABLED": "true",
+        },
+    )
+    ef_plug_by_id = {s.source_id: s for s in ef_with_plugins}
+    assert "wechat-mp" in ef_plug_by_id
+    assert ef_plug_by_id["wechat-mp"].default_external_readable is True
+    assert ef_plug_by_id["wechat-mp"].label_zh == "公众号文章库"
+    assert ef_plug_by_id["wechat-mp"].label_en == "WeChat Official Accounts"
+
+    # 20d. Third-party plugin declaring bilingual metadata + external_readable=True appears in list
+    third_party_root = tmp_path / "third_party_plugins"
+    tp_dir = third_party_root / "partner-feed"
+    tp_dir.mkdir(parents=True)
+    (tp_dir / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "partner-feed",
+                "version": "1.0.0",
+                "description": "Partner feed connector.",
+                "extensions": {
+                    "ai.langalpha": {
+                        "servers": {
+                            "dalton_partner_feed": {
+                                "description": "Partner research feed.",
+                            }
+                        }
+                    },
+                    "ai.dalton": {
+                        "enabled_env": "DALTON_PLUGIN_PARTNER_FEED_ENABLED",
+                        "connector_tier": "research_host",
+                        "core_default": True,
+                        "everflow_default": True,
+                        "research_connector": {
+                            "route_id": "partner-feed",
+                            "server_name": "dalton_partner_feed",
+                            "prefixes": ["pf"],
+                            "external_readable": True,
+                            "label_zh": "合作方研报源",
+                            "label_en": "Partner Research Feed",
+                            "description_zh": "第三方插件声明的外部可读研报源。",
+                            "description_en": "External-readable research feed declared by a third-party plugin.",
+                        },
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tp_dir / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "dalton_partner_feed": {
+                        "type": "streamable-http",
+                        "url": "${DALTON_RESEARCH_HOST_URL}/mcp/partner-feed",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tp_dir / "connector.py").write_text(
+        "class PartnerFeedConnector:\n"
+        "    route_id = 'partner-feed'\n"
+        "    server_name = 'dalton_partner_feed'\n"
+        "    required_capabilities = ()\n"
+        "    require_all_capabilities = False\n"
+        "    external_readable = True\n"
+        "    def list_tools(self):\n"
+        "        return []\n"
+        "    async def call_tool(self, tool_name, arguments, *, active_caps, caller_key='anonymous'):\n"
+        "        return {'ok': True, 'results': []}\n"
+        "def register(registry, config):\n"
+        "    registry.register_connector(PartnerFeedConnector())\n",
+        encoding="utf-8",
+    )
+    tp_sources = {
+        s.source_id: s
+        for s in rsa.discover_local_research_sources(
+            profile=DeploymentProfile.CORE,
+            environ={
+                **core_env_wiki_on,
+                "DALTON_EXTRA_PLUGINS_DIR": str(third_party_root),
+                "DALTON_PLUGIN_PARTNER_FEED_ENABLED": "true",
+            },
+        )
+    }
+    assert set(tp_sources.keys()) == {"company-wiki", "partner-feed"}
+    pf = tp_sources["partner-feed"]
+    assert pf.default_external_readable is True
+    assert pf.label_zh == "合作方研报源"
+    assert pf.label_en == "Partner Research Feed"
+    assert pf.description_zh == "第三方插件声明的外部可读研报源。"
+    assert pf.description_en == "External-readable research feed declared by a third-party plugin."
+
+    # 20e. Remote host fallback: when connectors cannot be imported directly, backend reads /admin/sources
+    #      (with admin token) for Settings, sandbox filtering, AND data_map; when /admin/sources fails,
+    #      undeclared research-host MCP servers fail closed (hidden from external users).
+    monkeypatch.setenv("DALTON_ENABLED", "true")
+    monkeypatch.setenv("DALTON_PROFILE", "core")
+    monkeypatch.setenv("APP_ENV", "core")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_EXTRA_MODULES", "")
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", "")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+    monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", HOST_ADMIN_TOKEN)
+    monkeypatch.setattr(rsa, "is_dalton_enabled", create_autospec(rsa.is_dalton_enabled, return_value=True))
+    monkeypatch.setattr(
+        access_tiers,
+        "get_user_tier",
+        create_autospec(access_tiers.get_user_tier, return_value="external"),
+    )
+    rsa.get_backend_external_access_cache().update_overrides({})
+    rsa.invalidate_live_source_catalog_cache()
+
+    live_sources_payload = [
+        {
+            "source_id": "remote-open",
+            "server_name": "dalton_remote_open",
+            "label_zh": "远端开放源",
+            "label_en": "Remote Open Source",
+            "description_zh": "宿主声明对外可读",
+            "description_en": "Declared external-readable by host",
+            "default_external_readable": True,
+            "enabled": True,
+            "is_extra_plugin": False,
+            "prefixes": ["ropen"],
+            "include_in_federated": True,
+        },
+        {
+            "source_id": "remote-private",
+            "server_name": "dalton_remote_private",
+            "label_zh": "远端内部源",
+            "label_en": "Remote Private Source",
+            "description_zh": "宿主声明内部专用",
+            "description_en": "Declared internal-only by host",
+            "default_external_readable": False,
+            "enabled": True,
+            "is_extra_plugin": False,
+            "prefixes": ["rpriv"],
+            "include_in_federated": True,
+        },
+    ]
+    real_fetch_catalog = rsa.fetch_live_research_host_catalog
+    monkeypatch.setattr(
+        rsa,
+        "fetch_live_research_host_catalog",
+        create_autospec(real_fetch_catalog, return_value=(live_sources_payload, {})),
+    )
+    monkeypatch.setattr(
+        rsa,
+        "read_research_source_overrides",
+        create_autospec(rsa.read_research_source_overrides, return_value=(1, {}, None)),
+    )
+
+    _rev, settings_sources = await rsa.list_research_sources_with_overrides(profile=DeploymentProfile.CORE)
+    assert [s.source_id for s in settings_sources] == ["remote-open", "remote-private"]
+    assert settings_sources[0].label_zh == "远端开放源"
+    assert settings_sources[0].default_external_readable is True
+    assert settings_sources[1].default_external_readable is False
+
+    sandbox_servers = [
+        SimpleNamespace(name="dalton_remote_open", url="${DALTON_RESEARCH_HOST_URL}/mcp/remote-open"),
+        SimpleNamespace(name="dalton_remote_private", url="${DALTON_RESEARCH_HOST_URL}/mcp/remote-private"),
+        SimpleNamespace(name="dalton_unlisted", url="${DALTON_RESEARCH_HOST_URL}/mcp/unlisted-source"),
+        SimpleNamespace(name="dalton_sec", url=""),
+    ]
+    visible = await rsa.filter_builtin_mcp_servers_for_user(sandbox_servers, "ext-user")
+    assert [s.name for s in visible] == ["dalton_remote_open", "dalton_sec"]
+
+    unreadable_ids = await rsa.resolve_external_unreadable_source_ids_async(profile=DeploymentProfile.CORE)
+    assert "remote-private" in unreadable_ids
+    assert "remote-open" not in unreadable_ids
+
+    # When /admin/sources fails, undeclared research-host servers fail closed (hidden from external users)
+    rsa.invalidate_live_source_catalog_cache()
+    monkeypatch.setattr(
+        rsa,
+        "fetch_live_research_host_catalog",
+        create_autospec(real_fetch_catalog, return_value=None),
+    )
+    visible_on_failure = await rsa.filter_builtin_mcp_servers_for_user(sandbox_servers, "ext-user")
+    assert [s.name for s in visible_on_failure] == ["dalton_sec"]
+    rsa.invalidate_live_source_catalog_cache()
+
+    # 20f. Real ResearchHostRuntime `/admin/sources` returns bilingual metadata from connectors + plugin.json
+    host_data_root = tmp_path / "r5_host_data"
+    (host_data_root / "wiki").mkdir(parents=True)
+    host_env = {
+        **core_env_wiki_on,
+        "DALTON_EXTRA_PLUGINS_DIR": str(third_party_root),
+        "DALTON_PLUGIN_PARTNER_FEED_ENABLED": "true",
+    }
+    host_cfg = ResearchHostConfig(
+        data_root=host_data_root,
+        mcp_token=HOST_MCP_TOKEN,
+        admin_token=HOST_ADMIN_TOKEN,
+        profile=DeploymentProfile.CORE,
+        environ=host_env,
+    )
+
+    async def _host_empty_overrides() -> dict[str, bool]:
+        return {}
+
+    host_rt = ResearchHostRuntime(
+        host_cfg,
+        capabilities_provider=lambda: frozenset({CapabilityId.COMPANY_WIKI}),
+        external_access_loader=_host_empty_overrides,
+    )
+    host_app = create_app(runtime=host_rt)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=host_app),
+            base_url="http://127.0.0.1:8951",
+        ) as client:
+            resp = await client.get(
+                "/admin/sources",
+                headers={"Authorization": f"Bearer {HOST_ADMIN_TOKEN}"},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["ok"] is True
+            by_id = {item["source_id"]: item for item in body["sources"]}
+            assert set(by_id.keys()) == {"company-wiki", "partner-feed"}
+            assert by_id["company-wiki"]["label_zh"] == "公司资料库"
+            assert by_id["company-wiki"]["label_en"] == "Company Wiki"
+            assert by_id["company-wiki"]["default_external_readable"] is False
+            assert by_id["partner-feed"]["label_zh"] == "合作方研报源"
+            assert by_id["partner-feed"]["label_en"] == "Partner Research Feed"
+            assert by_id["partner-feed"]["default_external_readable"] is True
+    finally:
+        await host_rt.shutdown()

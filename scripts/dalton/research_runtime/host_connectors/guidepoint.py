@@ -480,6 +480,11 @@ class GuidepointConnector:
     required_capabilities = (CapabilityId.GUIDEPOINT,)
     require_all_capabilities = True
     external_readable = True
+    label_zh = "专家访谈（Guidepoint）"
+    label_en = "Expert Interviews (Guidepoint)"
+    description_zh = "产业链、渠道与竞品专家访谈纪要。"
+    description_en = "Supply-chain, channel, and industry expert interview transcripts."
+    include_in_federated = True
 
     def __init__(
         self,

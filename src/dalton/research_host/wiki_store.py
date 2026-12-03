@@ -1851,6 +1851,12 @@ class CompanyWikiConnector:
     required_capabilities = (CapabilityId.COMPANY_WIKI,)
     require_all_capabilities = True
     external_readable = False
+    label_zh = "公司资料库"
+    label_en = "Company Wiki"
+    description_zh = "团队沉淀的公司与行业研究笔记、资料文档及关联图表。"
+    description_en = "Team-curated company and sector research notes, documents, and charts."
+    document_prefixes = ("wiki",)
+    include_in_federated = True
 
     def __init__(self, store: OpenWikiStore) -> None:
         self.store = store

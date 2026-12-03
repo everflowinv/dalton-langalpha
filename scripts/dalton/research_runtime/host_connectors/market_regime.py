@@ -82,6 +82,10 @@ class MarketRegimeConnector:
     required_capabilities = (CapabilityId.DATA_JOBS,)
     require_all_capabilities = True
     external_readable = True
+    label_zh = "市场状态与拥挤度"
+    label_en = "Market Regime & Crowding"
+    description_zh = "大盘过热/超卖、拥挤度与杠杆率快照。"
+    description_en = "Market breadth, crowding, and leverage regime indicators."
 
     def __init__(
         self,

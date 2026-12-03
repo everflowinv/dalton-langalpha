@@ -406,6 +406,13 @@ class OfficeConnector:
     required_capabilities = (CapabilityId.FUND_AUTOMATIONS,)
     require_all_capabilities = True
     external_readable = False
+    label_zh = "办公协作（会议与日历）"
+    label_en = "Office (Meetings & Calendar)"
+    description_zh = "腾讯会议录制纪要与内部财报跟踪日历；打开后同时包含日历的新增和删除。"
+    description_en = (
+        "Recorded meeting minutes/transcripts and internal earnings tracker calendar; "
+        "when enabled, also includes creating and deleting calendar events."
+    )
 
     def __init__(
         self,

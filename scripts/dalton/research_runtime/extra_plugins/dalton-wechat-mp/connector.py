@@ -244,6 +244,15 @@ class WechatMpConnector:
     required_capabilities: tuple[Any, ...] = ()
     require_all_capabilities = False
     external_readable = True
+    label_zh = "公众号文章库"
+    label_en = "WeChat Official Accounts"
+    description_zh = "已配置投研公众号每日归档全文与向量检索，查产业拆解与买方随笔。"
+    description_en = (
+        "Archived WeChat Official Account investment research articles "
+        "with full-text and vector search."
+    )
+    document_prefixes = (DOC_PREFIX_BARE,)
+    include_in_federated = True
 
     def __init__(
         self,

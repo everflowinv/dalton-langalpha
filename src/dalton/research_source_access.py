@@ -1,13 +1,19 @@
 """Per-source external readability policy, DB persistence/audit, discovery, and sandbox filtering.
 
 Design (separation principle):
-- Connector / plugin ``external_readable`` declarations provide only the **default**
-  (undeclared sources fail closed to ``False``).
+- Core code contains NO hardcoded Everflow/commercial data source list.
+- Source inventory, default ``external_readable``, bilingual labels/descriptions,
+  and federated prefixes are read exclusively from:
+  1. Built-in / configured research-host connector class declarations;
+  2. Extra plugin ``plugin.json`` + connector declarations;
+  3. The live ``dalton-research-host`` ``GET /admin/sources`` registry (when
+     connector modules are not directly importable in this process).
+- Single core fallback rule: **undeclared sources default to not externally
+  readable (fail closed to ``False``)**.
 - Administrators manage overrides via Settings -> Data Source Access; saved overrides
-  live in the existing ``deployment_settings`` table under
-  ``DALTON_RESEARCH_SOURCE_EXTERNAL_READABLE`` (JSON object ``{source_id: bool}``),
-  sharing ``dalton_deployment_settings_meta`` revisions and the append-only
-  ``dalton_deployment_settings_audit`` trail.
+  live in ``deployment_settings`` under ``DALTON_RESEARCH_SOURCE_EXTERNAL_READABLE``
+  (JSON object ``{source_id: bool}``), sharing ``dalton_deployment_settings_meta``
+  revisions and the append-only ``dalton_deployment_settings_audit`` trail.
 - Both ``dalton-research-host`` and the backend enforce the effective policy using a
   short-TTL cache (default 10s), invalidated immediately on save without restart.
 """
@@ -15,8 +21,13 @@ Design (separation principle):
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import logging
+import os
+import re
+import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,6 +38,7 @@ import httpx
 from psycopg.errors import ExternalRoutineInvocationException
 
 from src.dalton.capabilities import (
+    BATCH4_HOST_CONNECTOR_ROUTES,
     CapabilityId,
     effective_capabilities,
     extra_research_connector_specs,
@@ -40,6 +52,10 @@ from src.dalton.deployment_credentials.store import (
     _col,
 )
 from src.dalton.profile import DeploymentProfile, resolve_profile
+from src.dalton.research_host.connector_registry import (
+    extract_connector_source_meta,
+    get_module_declared_connector_classes,
+)
 from src.dalton.research_host.external_access import (
     RESEARCH_SOURCE_EXTERNAL_READABLE_KEY,
     ExternalAccessPolicyCache,
@@ -66,146 +82,36 @@ from src.server.database.pool import (
 
 logger = logging.getLogger(__name__)
 
+_MCP_ROUTE_RE = re.compile(r"/mcp/([a-z0-9][a-z0-9_-]{0,63})(?:[/?#]|$)", re.IGNORECASE)
+
 
 @dataclass(frozen=True)
-class _ShippedSourceMeta:
+class DeclaredSource:
+    """Normalized source declaration read from a connector class, plugin manifest, or live host."""
+
     source_id: str
-    server_name: str
-    capability: CapabilityId | None
-    default_external_readable: bool
-    label_zh: str
-    label_en: str
-    description_zh: str
-    description_en: str
+    server_name: str = ""
+    required_capabilities: tuple[CapabilityId, ...] = ()
+    require_all_capabilities: bool = True
+    default_external_readable: bool = False
+    label_zh: str = ""
+    label_en: str = ""
+    description_zh: str = ""
+    description_en: str = ""
+    prefixes: tuple[str, ...] = ()
+    include_in_federated: bool = False
+    is_extra_plugin: bool = False
+    mcp_servers: tuple[str, ...] = ()
+    enabled: bool | None = None
 
 
-# Canonical metadata for built-in and shipped host connectors.
-# Default external_readable values mirror each connector class's declaration.
-_SHIPPED_SOURCES: tuple[_ShippedSourceMeta, ...] = (
-    _ShippedSourceMeta(
-        source_id="company-wiki",
-        server_name="dalton_company_wiki",
-        capability=CapabilityId.COMPANY_WIKI,
-        default_external_readable=False,
-        label_zh="公司资料库",
-        label_en="Company Wiki",
-        description_zh="团队沉淀的公司与行业研究笔记、资料文档及关联图表。",
-        description_en="Team-curated company and sector research notes, documents, and charts.",
-    ),
-    _ShippedSourceMeta(
-        source_id="office",
-        server_name="dalton_office",
-        capability=CapabilityId.FUND_AUTOMATIONS,
-        default_external_readable=False,
-        label_zh="办公协作（会议与日历）",
-        label_en="Office (Meetings & Calendar)",
-        description_zh="腾讯会议录制纪要与内部财报跟踪日历；打开后同时包含日历的新增和删除。",
-        description_en="Recorded meeting minutes/transcripts and internal earnings tracker calendar; when enabled, also includes creating and deleting calendar events.",
-    ),
-    _ShippedSourceMeta(
-        source_id="alphaengine",
-        server_name="dalton_alphaengine",
-        capability=CapabilityId.ALPHAENGINE,
-        default_external_readable=True,
-        label_zh="卖方研报与业绩会（AlphaEngine）",
-        label_en="Sell-Side Research (AlphaEngine)",
-        description_zh="卖方研究报告、机构会议记录与财报电话会转写。",
-        description_en="Sell-side research reports, institutional notes, and earnings transcripts.",
-    ),
-    _ShippedSourceMeta(
-        source_id="guidepoint",
-        server_name="dalton_guidepoint",
-        capability=CapabilityId.GUIDEPOINT,
-        default_external_readable=True,
-        label_zh="专家访谈（Guidepoint）",
-        label_en="Expert Interviews (Guidepoint)",
-        description_zh="产业链、渠道与竞品专家访谈纪要。",
-        description_en="Supply-chain, channel, and industry expert interview transcripts.",
-    ),
-    _ShippedSourceMeta(
-        source_id="sales-notes",
-        server_name="dalton_sales_notes",
-        capability=CapabilityId.SALES_NOTES,
-        default_external_readable=True,
-        label_zh="销售邮件",
-        label_en="Sales Notes",
-        description_zh="交易台反馈、市场预期与卖方销售早报。",
-        description_en="Trading desk commentary, market expectations, and sales morning digests.",
-    ),
-    _ShippedSourceMeta(
-        source_id="tmtb",
-        server_name="dalton_tmtb",
-        capability=CapabilityId.TMTB,
-        default_external_readable=True,
-        label_zh="TMT 总结",
-        label_en="TMTB Summaries",
-        description_zh="TMT 行业盘前盘后与收盘总结。",
-        description_en="TMT sector pre-market, post-market, and daily wrap summaries.",
-    ),
-    _ShippedSourceMeta(
-        source_id="funda-ai",
-        server_name="dalton_funda_ai",
-        capability=CapabilityId.FUNDA_AI,
-        default_external_readable=True,
-        label_zh="FUNDA AI",
-        label_en="FUNDA AI",
-        description_zh="AI 算力与科技行业专题拆解与高频图表。",
-        description_en="AI infrastructure and technology deep-dives with high-frequency charts.",
-    ),
-    _ShippedSourceMeta(
-        source_id="cnhk",
-        server_name="dalton_cnhk",
-        capability=CapabilityId.CN_HK,
-        default_external_readable=True,
-        label_zh="港 A 股财务公告",
-        label_en="CN / HK Filings & Financials",
-        description_zh="A 股与港股法定公告、财务及估值查询。",
-        description_en="Mainland China and Hong Kong statutory filings, financials, and valuation queries.",
-    ),
-    _ShippedSourceMeta(
-        source_id="estimates",
-        server_name="dalton_estimates",
-        capability=CapabilityId.ESTIMATES,
-        default_external_readable=True,
-        label_zh="一致预期（Estimates）",
-        label_en="Consensus Estimates",
-        description_zh="营收、盈利等市场一致预期快照。",
-        description_en="Market consensus revenue and earnings estimate snapshots.",
-    ),
-    _ShippedSourceMeta(
-        source_id="bbg",
-        server_name="dalton_bbg",
-        capability=CapabilityId.BBG,
-        default_external_readable=True,
-        label_zh="彭博导出数据（BBG）",
-        label_en="Bloomberg Exports (BBG)",
-        description_zh="彭博终端导出指标只读查询。",
-        description_en="Read-only queries over exported Bloomberg terminal datasets.",
-    ),
-    _ShippedSourceMeta(
-        source_id="market-regime",
-        server_name="dalton_market_regime",
-        capability=CapabilityId.DATA_JOBS,
-        default_external_readable=True,
-        label_zh="市场状态与拥挤度",
-        label_en="Market Regime & Crowding",
-        description_zh="大盘过热/超卖、拥挤度与杠杆率快照。",
-        description_en="Market breadth, crowding, and leverage regime indicators.",
-    ),
-    _ShippedSourceMeta(
-        source_id="community",
-        server_name="dalton_community",
-        capability=CapabilityId.COMMUNITY_SOURCES,
-        default_external_readable=True,
-        label_zh="社区与舆情来源",
-        label_en="Community & Sentiment Sources",
-        description_zh="雪球、员工评价、社交平台及跨社区讨论检索。",
-        description_en="Community discussion and sentiment search across social and investor forums.",
-    ),
-)
+@dataclass(frozen=True)
+class SourceCatalog:
+    """Unified source declaration snapshot shared by Settings, sandbox filtering, and data map."""
 
-_SHIPPED_BY_ID: dict[str, _ShippedSourceMeta] = {m.source_id: m for m in _SHIPPED_SOURCES}
-_SHIPPED_BY_SERVER: dict[str, _ShippedSourceMeta] = {m.server_name: m for m in _SHIPPED_SOURCES}
+    sources: tuple[DeclaredSource, ...]
+    federated_aliases: Mapping[str, tuple[str, ...]]
+    from_live_host: bool = False
 
 
 @dataclass(frozen=True)
@@ -560,6 +466,7 @@ async def write_research_source_overrides(
 
     if result.changed_sources:
         get_backend_external_access_cache().update_overrides(result.overrides)
+        invalidate_live_source_catalog_cache()
         if conn is None:
             await _bump_workspaces_mcp_config_version()
         if notify_host:
@@ -569,6 +476,7 @@ async def write_research_source_overrides(
 
 
 _BACKEND_CACHE: ExternalAccessPolicyCache | None = None
+_LIVE_CATALOG_CACHE: tuple[float, list[dict[str, Any]], dict[str, tuple[str, ...]]] | None = None
 
 
 def get_backend_external_access_cache() -> ExternalAccessPolicyCache:
@@ -581,9 +489,15 @@ def get_backend_external_access_cache() -> ExternalAccessPolicyCache:
     return _BACKEND_CACHE
 
 
+def invalidate_live_source_catalog_cache() -> None:
+    global _LIVE_CATALOG_CACHE
+    _LIVE_CATALOG_CACHE = None
+
+
 def invalidate_backend_external_access_cache() -> None:
     if _BACKEND_CACHE is not None:
         _BACKEND_CACHE.invalidate()
+    invalidate_live_source_catalog_cache()
 
 
 async def notify_research_host_external_access_refresh(
@@ -681,10 +595,216 @@ def _read_plugin_manifest_meta(plugin_dir: Path) -> tuple[str, str, bool | None]
     return top_desc, server_desc, declared_ext
 
 
-async def fetch_live_research_host_sources(
+def _parse_csv_env(raw: str | None) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _default_extra_connector_runtime_dir(environ: Mapping[str, str] | None = None) -> Path | None:
+    """Locate an optional sibling runtime directory hosting extra connector modules."""
+    env = os.environ if environ is None else environ
+    raw_code = str(env.get("DALTON_RESEARCH_CODE") or "").strip()
+    candidates: list[Path] = []
+    if raw_code:
+        candidates.append(Path(raw_code).expanduser().resolve())
+    candidates.append(Path(__file__).resolve().parents[2] / "scripts" / "dalton" / "research_runtime")
+    for candidate in candidates:
+        if (candidate / "host_connectors").is_dir():
+            return candidate
+    return None
+
+
+def _load_declared_extra_connector_modules(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> list[Any]:
+    """Import configured (or locally present non-Core) host connector modules safely."""
+    env = os.environ if environ is None else environ
+    active_profile = resolve_profile() if profile is None else profile
+
+    extra_paths = _parse_csv_env(env.get("DALTON_RESEARCH_HOST_EXTRA_PYTHONPATH"))
+    if "DALTON_RESEARCH_HOST_EXTRA_MODULES" in env:
+        module_names = _parse_csv_env(env.get("DALTON_RESEARCH_HOST_EXTRA_MODULES"))
+    elif active_profile is DeploymentProfile.CORE:
+        module_names = []
+    else:
+        runtime_dir = _default_extra_connector_runtime_dir(env)
+        if runtime_dir is not None:
+            runtime_str = str(runtime_dir)
+            if runtime_str not in extra_paths:
+                extra_paths.append(runtime_str)
+            module_names = ["host_connectors"]
+        else:
+            module_names = []
+
+    for p in extra_paths:
+        if p and p not in sys.path:
+            sys.path.insert(0, p)
+
+    loaded_mods: list[Any] = []
+    for mod_name in module_names:
+        try:
+            loaded_mods.append(importlib.import_module(mod_name))
+        except Exception as exc:
+            logger.debug(
+                "Could not import extra research connector module %r directly (%s); will rely on live host or fail-closed defaults",
+                mod_name,
+                type(exc).__name__,
+            )
+    return loaded_mods
+
+
+def _load_legacy_bridge_access_module(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Any | None:
+    """Resolve optional legacy-bridge access policy module from loaded extra connector modules."""
+    for mod in _load_declared_extra_connector_modules(profile=profile, environ=environ):
+        getter = getattr(mod, "get_legacy_bridge_access_module", None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception as exc:
+                logger.debug("Failed to load legacy bridge access module (%s)", type(exc).__name__)
+    return None
+
+
+def _builtin_core_connector_classes() -> tuple[type[Any], ...]:
+    """Return built-in open-source Core connector classes directly importable from ``research_host``."""
+    from src.dalton.research_host.wiki_store import CompanyWikiConnector
+
+    return (CompanyWikiConnector,)
+
+
+def _declare_from_connector_cls(cls: type[Any]) -> DeclaredSource | None:
+    meta = extract_connector_source_meta(cls)
+    if meta is None:
+        return None
+    mcp_servers = (meta.server_name,) if meta.server_name else ()
+    return DeclaredSource(
+        source_id=meta.source_id,
+        server_name=meta.server_name,
+        required_capabilities=meta.required_capabilities,
+        require_all_capabilities=meta.require_all_capabilities,
+        default_external_readable=meta.default_external_readable,
+        label_zh=meta.label_zh or meta.source_id,
+        label_en=meta.label_en or meta.source_id,
+        description_zh=meta.description_zh,
+        description_en=meta.description_en,
+        prefixes=meta.prefixes,
+        include_in_federated=meta.include_in_federated,
+        is_extra_plugin=False,
+        mcp_servers=mcp_servers,
+    )
+
+
+def _declare_from_extra_plugin_spec(spec: Any) -> DeclaredSource | None:
+    rc = getattr(spec, "research_connector", None)
+    if rc is None or not rc.route_id:
+        return None
+    sid = normalize_source_id(rc.route_id)
+    if not sid or sid in _EXCLUDED_META_ROUTES:
+        return None
+    dm = getattr(spec, "data_map", None)
+    plugin_dir = getattr(spec, "plugin_dir", None)
+    top_desc, server_desc, manifest_decl = (
+        _read_plugin_manifest_meta(plugin_dir) if isinstance(plugin_dir, Path) else ("", "", None)
+    )
+    rc_ext = getattr(rc, "external_readable", None)
+    if isinstance(rc_ext, bool):
+        default_ext = rc_ext
+    elif manifest_decl is not None:
+        default_ext = manifest_decl
+    else:
+        default_ext = _inspect_connector_file_external_readable(getattr(rc, "entrypoint", None))
+
+    title = str(getattr(dm, "title", "") or "").strip() if dm is not None else ""
+    plugin_name = str(getattr(spec, "plugin_name", "") or sid).strip()
+    label_zh = str(getattr(rc, "label_zh", "") or "").strip() or title or plugin_name
+    label_en = str(getattr(rc, "label_en", "") or "").strip() or plugin_name
+    dm_desc = str(getattr(dm, "description", "") or "").strip() if dm is not None else ""
+    desc_zh = str(getattr(rc, "description_zh", "") or "").strip() or dm_desc or server_desc or top_desc
+    desc_en = str(getattr(rc, "description_en", "") or "").strip() or top_desc or desc_zh
+
+    srv_name = str(getattr(rc, "server_name", "") or "").strip()
+    mcp_servers_list: list[str] = []
+    if srv_name:
+        mcp_servers_list.append(srv_name)
+    for m_srv in getattr(spec, "mcp_servers", ()) or ():
+        if isinstance(m_srv, str) and m_srv.strip() and m_srv.strip() not in mcp_servers_list:
+            mcp_servers_list.append(m_srv.strip())
+
+    prefixes = tuple(str(p).strip().rstrip(":") for p in (getattr(rc, "prefixes", ()) or ()) if str(p).strip().rstrip(":"))
+    include_in_fed = bool(dm is not None and getattr(dm, "include_in_all", False))
+
+    return DeclaredSource(
+        source_id=sid,
+        server_name=srv_name,
+        required_capabilities=(),
+        require_all_capabilities=False,
+        default_external_readable=bool(default_ext),
+        label_zh=label_zh,
+        label_en=label_en,
+        description_zh=desc_zh,
+        description_en=desc_en,
+        prefixes=prefixes,
+        include_in_federated=include_in_fed,
+        is_extra_plugin=True,
+        mcp_servers=tuple(mcp_servers_list),
+    )
+
+
+def collect_local_source_catalog(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> SourceCatalog:
+    """Collect declared research sources from directly importable connectors and plugin manifests."""
+    active_profile = resolve_profile() if profile is None else profile
+    sources: list[DeclaredSource] = []
+    seen: set[str] = set()
+    aliases: dict[str, tuple[str, ...]] = {}
+
+    for cls in _builtin_core_connector_classes():
+        decl = _declare_from_connector_cls(cls)
+        if decl is not None and decl.source_id not in seen:
+            seen.add(decl.source_id)
+            sources.append(decl)
+
+    for mod in _load_declared_extra_connector_modules(profile=active_profile, environ=environ):
+        for cls in get_module_declared_connector_classes(mod):
+            decl = _declare_from_connector_cls(cls)
+            if decl is not None and decl.source_id not in seen:
+                seen.add(decl.source_id)
+                sources.append(decl)
+        mod_aliases = getattr(mod, "FEDERATED_ALIASES", None)
+        if isinstance(mod_aliases, Mapping):
+            for alias_name, members in mod_aliases.items():
+                if isinstance(alias_name, str) and alias_name.strip() and isinstance(members, Sequence) and not isinstance(members, (str, bytes)):
+                    cleaned = tuple(normalize_source_id(m) for m in members if normalize_source_id(m))
+                    if cleaned:
+                        aliases[alias_name.strip()] = cleaned
+
+    for spec in extra_research_connector_specs(profile=active_profile, environ=environ):
+        decl = _declare_from_extra_plugin_spec(spec)
+        if decl is not None and decl.source_id not in seen:
+            seen.add(decl.source_id)
+            sources.append(decl)
+
+    return SourceCatalog(
+        sources=tuple(sources),
+        federated_aliases=aliases,
+        from_live_host=False,
+    )
+
+
+async def fetch_live_research_host_catalog(
     *,
     timeout_s: float = 3.0,
-) -> list[dict[str, Any]] | None:
+) -> tuple[list[dict[str, Any]], dict[str, tuple[str, ...]]] | None:
     """Query ``GET /admin/sources`` on the live ``dalton-research-host``, or ``None``."""
     if not has_explicit_research_host_url():
         return None
@@ -701,85 +821,209 @@ async def fetch_live_research_host_sources(
         if resp.status_code != 200:
             return None
         data = resp.json()
-        sources = data.get("sources") if isinstance(data, dict) else None
-        if isinstance(sources, list):
-            return [dict(item) for item in sources if isinstance(item, dict)]
+        if not isinstance(data, dict):
+            return None
+        sources = data.get("sources")
+        if not isinstance(sources, list):
+            return None
+        cleaned_sources = [dict(item) for item in sources if isinstance(item, dict)]
+        aliases: dict[str, tuple[str, ...]] = {}
+        raw_aliases = data.get("federated_aliases")
+        if isinstance(raw_aliases, Mapping):
+            for k, v in raw_aliases.items():
+                if isinstance(k, str) and k.strip() and isinstance(v, Sequence) and not isinstance(v, (str, bytes)):
+                    members = tuple(normalize_source_id(m) for m in v if normalize_source_id(m))
+                    if members:
+                        aliases[k.strip()] = members
+        return cleaned_sources, aliases
     except Exception as exc:
         logger.debug("Live research-host /admin/sources query failed (%s)", type(exc).__name__)
     return None
 
 
-def _extra_plugin_meta_by_route(
+async def fetch_live_research_host_sources(
+    *,
+    timeout_s: float = 3.0,
+) -> list[dict[str, Any]] | None:
+    """Query ``GET /admin/sources`` on the live ``dalton-research-host``, or ``None``."""
+    fetched = await fetch_live_research_host_catalog(timeout_s=timeout_s)
+    if fetched is None:
+        return None
+    return fetched[0]
+
+
+async def _get_cached_live_host_catalog(
+    *,
+    force_refresh: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, tuple[str, ...]]] | None:
+    """Return cached ``GET /admin/sources`` response within the short policy TTL."""
+    global _LIVE_CATALOG_CACHE
+    ttl_s = resolve_cache_ttl_s()
+    now = time.monotonic()
+    if not force_refresh and _LIVE_CATALOG_CACHE is not None:
+        cached_at, cached_sources, cached_aliases = _LIVE_CATALOG_CACHE
+        if (now - cached_at) < ttl_s:
+            return cached_sources, cached_aliases
+    fetched = await fetch_live_research_host_catalog()
+    if fetched is not None:
+        _LIVE_CATALOG_CACHE = (now, fetched[0], fetched[1])
+        return fetched
+    return None
+
+
+def _catalog_from_live_payload(
+    live_sources: Sequence[Mapping[str, Any]],
+    live_aliases: Mapping[str, tuple[str, ...]],
+    local_catalog: SourceCatalog,
+) -> SourceCatalog:
+    local_by_id = {d.source_id: d for d in local_catalog.sources}
+    declared: list[DeclaredSource] = []
+    seen: set[str] = set()
+
+    for raw in live_sources:
+        sid = validate_source_id(raw.get("source_id"))
+        if sid is None or sid in seen:
+            continue
+        seen.add(sid)
+        loc = local_by_id.get(sid)
+        server_name = str(raw.get("server_name") or "").strip() or (loc.server_name if loc else "")
+        raw_lzh = str(raw.get("label_zh") or "").strip()
+        raw_len = str(raw.get("label_en") or "").strip()
+        raw_dzh = str(raw.get("description_zh") or "").strip()
+        raw_den = str(raw.get("description_en") or "").strip()
+
+        label_zh = (
+            raw_lzh
+            if raw_lzh and raw_lzh != sid
+            else ((loc.label_zh if loc and loc.label_zh else "") or raw_lzh or sid)
+        )
+        label_en = (
+            raw_len
+            if raw_len and raw_len != sid
+            else ((loc.label_en if loc and loc.label_en else "") or raw_len or sid)
+        )
+        desc_zh = raw_dzh or (loc.description_zh if loc else "")
+        desc_en = raw_den or (loc.description_en if loc else "")
+
+        raw_prefixes = raw.get("prefixes")
+        prefixes = (
+            tuple(str(p).strip().rstrip(":") for p in raw_prefixes if str(p).strip().rstrip(":"))
+            if isinstance(raw_prefixes, Sequence) and not isinstance(raw_prefixes, (str, bytes))
+            else ()
+        )
+        if not prefixes and loc is not None:
+            prefixes = loc.prefixes
+
+        mcp_servers: list[str] = []
+        if server_name:
+            mcp_servers.append(server_name)
+        if loc is not None:
+            for m in loc.mcp_servers:
+                if m and m not in mcp_servers:
+                    mcp_servers.append(m)
+
+        declared.append(
+            DeclaredSource(
+                source_id=sid,
+                server_name=server_name,
+                required_capabilities=loc.required_capabilities if loc else (),
+                require_all_capabilities=loc.require_all_capabilities if loc else True,
+                default_external_readable=bool(raw.get("default_external_readable") is True),
+                label_zh=label_zh,
+                label_en=label_en,
+                description_zh=desc_zh,
+                description_en=desc_en,
+                prefixes=prefixes,
+                include_in_federated=bool(
+                    raw.get("include_in_federated") is True
+                    or (loc.include_in_federated if loc else False)
+                ),
+                is_extra_plugin=bool(
+                    raw.get("is_extra_plugin", loc.is_extra_plugin if loc else False)
+                ),
+                mcp_servers=tuple(mcp_servers),
+                enabled=bool(raw.get("enabled", True)),
+            )
+        )
+
+    merged_aliases = dict(local_catalog.federated_aliases)
+    merged_aliases.update(live_aliases)
+    return SourceCatalog(
+        sources=tuple(declared),
+        federated_aliases=merged_aliases,
+        from_live_host=True,
+    )
+
+
+async def resolve_source_catalog_async(
     *,
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    by_route: dict[str, Any] = {}
-    for spec in extra_research_connector_specs(profile=profile, environ=environ):
-        rc = getattr(spec, "research_connector", None)
-        if rc is None or not rc.route_id:
-            continue
-        by_route[normalize_source_id(rc.route_id)] = spec
-    return by_route
+    fetch_live: bool = True,
+    force_refresh_live: bool = False,
+) -> SourceCatalog:
+    """Resolve the authoritative source catalog (live host ``/admin/sources`` if reachable, else local declarations)."""
+    active_profile = resolve_profile() if profile is None else profile
+    local_catalog = collect_local_source_catalog(profile=active_profile, environ=environ)
+    if fetch_live and has_explicit_research_host_url() and get_dalton_research_admin_token().strip():
+        live = await _get_cached_live_host_catalog(force_refresh=force_refresh_live)
+        if live is not None:
+            return _catalog_from_live_payload(live[0], live[1], local_catalog)
+    return local_catalog
 
 
 def _build_source_info(
+    decl: DeclaredSource,
     *,
-    source_id: str,
-    server_name: str,
-    default_external_readable: bool,
-    enabled: bool,
-    is_extra_plugin: bool,
-    prefixes: Sequence[str],
     overrides: Mapping[str, bool],
-    extra_spec: Any | None = None,
+    enabled: bool = True,
 ) -> ResearchSourceAccessInfo:
-    norm_id = normalize_source_id(source_id)
-    shipped = _SHIPPED_BY_ID.get(norm_id)
-    label_zh = norm_id
-    label_en = norm_id
-    desc_zh = ""
-    desc_en = ""
-    if shipped is not None:
-        label_zh = shipped.label_zh
-        label_en = shipped.label_en
-        desc_zh = shipped.description_zh
-        desc_en = shipped.description_en
-        if not server_name:
-            server_name = shipped.server_name
-    elif extra_spec is not None:
-        dm = getattr(extra_spec, "data_map", None)
-        plugin_dir = getattr(extra_spec, "plugin_dir", None)
-        top_desc, server_desc, _decl = (
-            _read_plugin_manifest_meta(plugin_dir) if isinstance(plugin_dir, Path) else ("", "", None)
-        )
-        title = str(getattr(dm, "title", "") or "").strip()
-        plugin_name = str(getattr(extra_spec, "plugin_name", "") or norm_id).strip()
-        label_zh = title or plugin_name
-        label_en = plugin_name
-        desc_zh = str(getattr(dm, "description", "") or "").strip() or server_desc or top_desc
-        desc_en = top_desc or desc_zh
-
+    norm_id = normalize_source_id(decl.source_id)
     overridden = norm_id in overrides
     effective = resolve_source_external_readable(
         norm_id,
-        default=default_external_readable,
+        default=decl.default_external_readable,
         overrides=overrides,
     )
     return ResearchSourceAccessInfo(
         source_id=norm_id,
-        server_name=str(server_name or ""),
-        label_zh=label_zh,
-        label_en=label_en,
-        description_zh=desc_zh,
-        description_en=desc_en,
-        default_external_readable=bool(default_external_readable),
+        server_name=decl.server_name,
+        label_zh=decl.label_zh or norm_id,
+        label_en=decl.label_en or norm_id,
+        description_zh=decl.description_zh,
+        description_en=decl.description_en,
+        default_external_readable=bool(decl.default_external_readable),
         external_readable=effective,
         overridden=overridden,
         enabled=bool(enabled),
-        is_extra_plugin=bool(is_extra_plugin),
-        prefixes=tuple(str(p).strip() for p in prefixes if str(p).strip()),
+        is_extra_plugin=bool(decl.is_extra_plugin),
+        prefixes=decl.prefixes,
     )
+
+
+def _is_declared_source_enabled_locally(
+    decl: DeclaredSource,
+    active_caps: frozenset[CapabilityId],
+    *,
+    profile: DeploymentProfile,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    if decl.is_extra_plugin:
+        return True
+    if decl.required_capabilities:
+        if decl.require_all_capabilities:
+            if not all(cap in active_caps for cap in decl.required_capabilities):
+                return False
+        else:
+            if not any(cap in active_caps for cap in decl.required_capabilities):
+                return False
+    if decl.source_id in BATCH4_HOST_CONNECTOR_ROUTES:
+        return is_research_host_connector_enabled_by_cutover(
+            decl.source_id,
+            profile=profile,
+            environ=environ,
+        )
+    return True
 
 
 def discover_local_research_sources(
@@ -788,67 +1032,21 @@ def discover_local_research_sources(
     environ: Mapping[str, str] | None = None,
     overrides: Mapping[str, bool] | None = None,
 ) -> list[ResearchSourceAccessInfo]:
-    """Build the deployed research source list from capabilities + extra plugin registry."""
+    """Build the deployed research source list from local connector & plugin declarations."""
     active_profile = resolve_profile() if profile is None else profile
     active_caps = effective_capabilities(profile=active_profile, environ=environ)
     eff_overrides = overrides or {}
+    catalog = collect_local_source_catalog(profile=active_profile, environ=environ)
     results: list[ResearchSourceAccessInfo] = []
-    seen: set[str] = set()
-
-    for meta in _SHIPPED_SOURCES:
-        if meta.capability is not None and meta.capability not in active_caps:
-            continue
-        if not is_research_host_connector_enabled_by_cutover(
-            meta.source_id,
+    for decl in catalog.sources:
+        if not _is_declared_source_enabled_locally(
+            decl,
+            active_caps,
             profile=active_profile,
             environ=environ,
         ):
-            # In Core or pre-cutover deployments, company-wiki is still mounted when its cap is active.
-            if meta.source_id != "company-wiki":
-                continue
-        seen.add(meta.source_id)
-        results.append(
-            _build_source_info(
-                source_id=meta.source_id,
-                server_name=meta.server_name,
-                default_external_readable=meta.default_external_readable,
-                enabled=True,
-                is_extra_plugin=False,
-                prefixes=(),
-                overrides=eff_overrides,
-            )
-        )
-
-    for spec in extra_research_connector_specs(profile=active_profile, environ=environ):
-        rc = getattr(spec, "research_connector", None)
-        if rc is None or not rc.route_id:
             continue
-        sid = normalize_source_id(rc.route_id)
-        if not sid or sid in _EXCLUDED_META_ROUTES or sid in seen:
-            continue
-        seen.add(sid)
-        plugin_dir = getattr(spec, "plugin_dir", None)
-        _top_desc, _srv_desc, manifest_decl = (
-            _read_plugin_manifest_meta(plugin_dir) if isinstance(plugin_dir, Path) else ("", "", None)
-        )
-        default_ext = (
-            manifest_decl
-            if manifest_decl is not None
-            else _inspect_connector_file_external_readable(getattr(rc, "entrypoint", None))
-        )
-        results.append(
-            _build_source_info(
-                source_id=sid,
-                server_name=str(getattr(rc, "server_name", "") or ""),
-                default_external_readable=default_ext,
-                enabled=True,
-                is_extra_plugin=True,
-                prefixes=tuple(getattr(rc, "prefixes", ()) or ()),
-                overrides=eff_overrides,
-                extra_spec=spec,
-            )
-        )
-
+        results.append(_build_source_info(decl, overrides=eff_overrides, enabled=True))
     return results
 
 
@@ -862,35 +1060,34 @@ async def list_research_sources_with_overrides(
     """Return ``(revision, sources)`` combining live registry (or local discovery) + DB overrides."""
     revision, overrides, _ts = await read_research_source_overrides(conn=conn)
     active_profile = resolve_profile() if profile is None else profile
-    live = await fetch_live_research_host_sources() if fetch_live else None
-    if live is not None:
-        extra_by_route = _extra_plugin_meta_by_route(profile=active_profile, environ=environ)
-        items: list[ResearchSourceAccessInfo] = []
-        seen: set[str] = set()
-        for raw in live:
-            sid = validate_source_id(raw.get("source_id"))
-            if sid is None or sid in seen:
-                continue
-            seen.add(sid)
-            items.append(
-                _build_source_info(
-                    source_id=sid,
-                    server_name=str(raw.get("server_name") or ""),
-                    default_external_readable=bool(raw.get("default_external_readable") is True),
-                    enabled=bool(raw.get("enabled", True)),
-                    is_extra_plugin=bool(raw.get("is_extra_plugin", sid in extra_by_route)),
-                    prefixes=tuple(raw.get("prefixes") or ()),
-                    overrides=overrides,
-                    extra_spec=extra_by_route.get(sid),
-                )
-            )
-        return revision, items
-
-    return revision, discover_local_research_sources(
+    catalog = await resolve_source_catalog_async(
         profile=active_profile,
         environ=environ,
-        overrides=overrides,
+        fetch_live=fetch_live,
+        force_refresh_live=fetch_live,
     )
+    if catalog.from_live_host:
+        return revision, [
+            _build_source_info(
+                decl,
+                overrides=overrides,
+                enabled=bool(decl.enabled if decl.enabled is not None else True),
+            )
+            for decl in catalog.sources
+        ]
+
+    active_caps = effective_capabilities(profile=active_profile, environ=environ)
+    items: list[ResearchSourceAccessInfo] = []
+    for decl in catalog.sources:
+        if not _is_declared_source_enabled_locally(
+            decl,
+            active_caps,
+            profile=active_profile,
+            environ=environ,
+        ):
+            continue
+        items.append(_build_source_info(decl, overrides=overrides, enabled=True))
+    return revision, items
 
 
 def get_external_unreadable_mcp_server_names(
@@ -899,45 +1096,27 @@ def get_external_unreadable_mcp_server_names(
     environ: Mapping[str, str] | None = None,
     overrides: Mapping[str, bool] | None = None,
     fail_closed_all: bool = False,
+    catalog: SourceCatalog | None = None,
 ) -> frozenset[str]:
-    """Return MCP server names (e.g. ``dalton_company_wiki``, ``dalton_office``) hidden from external users."""
+    """Return MCP server names hidden from external users based on declared sources + overrides."""
     eff_overrides = overrides or {}
+    active_catalog = (
+        catalog
+        if catalog is not None
+        else collect_local_source_catalog(profile=profile, environ=environ)
+    )
     hidden: set[str] = set()
-
-    for meta in _SHIPPED_SOURCES:
+    for decl in active_catalog.sources:
         if fail_closed_all or not resolve_source_external_readable(
-            meta.source_id,
-            default=meta.default_external_readable,
+            decl.source_id,
+            default=decl.default_external_readable,
             overrides=eff_overrides,
         ):
-            hidden.add(meta.server_name)
-
-    for spec in extra_research_connector_specs(profile=profile, environ=environ):
-        rc = getattr(spec, "research_connector", None)
-        if rc is None or not rc.route_id:
-            continue
-        sid = normalize_source_id(rc.route_id)
-        plugin_dir = getattr(spec, "plugin_dir", None)
-        _top_desc, _srv_desc, manifest_decl = (
-            _read_plugin_manifest_meta(plugin_dir) if isinstance(plugin_dir, Path) else ("", "", None)
-        )
-        default_ext = (
-            manifest_decl
-            if manifest_decl is not None
-            else _inspect_connector_file_external_readable(getattr(rc, "entrypoint", None))
-        )
-        if fail_closed_all or not resolve_source_external_readable(
-            sid,
-            default=default_ext,
-            overrides=eff_overrides,
-        ):
-            srv_name = str(getattr(rc, "server_name", "") or "").strip()
-            if srv_name:
-                hidden.add(srv_name)
-            for m_srv in getattr(spec, "mcp_servers", ()) or ():
-                if isinstance(m_srv, str) and m_srv.strip():
-                    hidden.add(m_srv.strip())
-
+            if decl.server_name:
+                hidden.add(decl.server_name)
+            for srv in decl.mcp_servers:
+                if srv:
+                    hidden.add(srv)
     return frozenset(hidden)
 
 
@@ -947,410 +1126,91 @@ def get_external_unreadable_source_ids(
     environ: Mapping[str, str] | None = None,
     overrides: Mapping[str, bool] | None = None,
     fail_closed_all: bool = False,
+    catalog: SourceCatalog | None = None,
 ) -> frozenset[str]:
-    """Return research source IDs (e.g. ``company-wiki``, ``office``) hidden from external users."""
+    """Return research source IDs hidden from external users based on declared sources + overrides."""
     eff_overrides = overrides or {}
+    active_catalog = (
+        catalog
+        if catalog is not None
+        else collect_local_source_catalog(profile=profile, environ=environ)
+    )
     hidden: set[str] = set()
-    for meta in _SHIPPED_SOURCES:
+    for decl in active_catalog.sources:
         if fail_closed_all or not resolve_source_external_readable(
-            meta.source_id,
-            default=meta.default_external_readable,
+            decl.source_id,
+            default=decl.default_external_readable,
             overrides=eff_overrides,
         ):
-            hidden.add(meta.source_id)
-    for spec in extra_research_connector_specs(profile=profile, environ=environ):
-        rc = getattr(spec, "research_connector", None)
-        if rc is None or not rc.route_id:
-            continue
-        sid = normalize_source_id(rc.route_id)
-        plugin_dir = getattr(spec, "plugin_dir", None)
-        _top_desc, _srv_desc, manifest_decl = (
-            _read_plugin_manifest_meta(plugin_dir) if isinstance(plugin_dir, Path) else ("", "", None)
-        )
-        default_ext = (
-            manifest_decl
-            if manifest_decl is not None
-            else _inspect_connector_file_external_readable(getattr(rc, "entrypoint", None))
-        )
-        if fail_closed_all or not resolve_source_external_readable(sid, default=default_ext, overrides=eff_overrides):
-            hidden.add(sid)
+            hidden.add(decl.source_id)
     return frozenset(hidden)
 
 
-def _known_all_source_ids(
+async def resolve_external_unreadable_source_ids_async(
     *,
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
-) -> list[str]:
-    out = [m.source_id for m in _SHIPPED_SOURCES]
-    seen = set(out)
-    for spec in extra_research_connector_specs(profile=profile, environ=environ):
-        rc = getattr(spec, "research_connector", None)
-        if rc is None or not rc.route_id:
-            continue
-        sid = normalize_source_id(rc.route_id)
-        if sid and sid not in seen:
-            seen.add(sid)
-            out.append(sid)
-    return out
-
-
-_SHIPPED_FEDERATED_PREFIXES: dict[str, tuple[str, ...]] = {
-    "company-wiki": ("wiki",),
-    "sales-notes": ("mail", "digest"),
-    "tmtb": ("tmtb",),
-    "funda-ai": ("funda",),
-}
-
-_SHIPPED_FEDERATED_ALIAS_MEMBERS: dict[str, tuple[str, ...]] = {
-    "sales_mail": ("sales-notes", "tmtb"),
-}
-
-LEGACY_BRIDGE_ROUTE_TO_SOURCE_ID: dict[str, str] = {
-    "tmeet": "office",
-    "gcal": "office",
-    "company-wiki": "company-wiki",
-    "discord-history": "discord-history",
-    "alphaengine": "alphaengine",
-    "transcript": "alphaengine",
-    "guidepoint": "guidepoint",
-    "sales-notes": "sales-notes",
-    "tmtb": "tmtb",
-    "funda-ai": "funda-ai",
-    "estimates": "estimates",
-    "cn-hk": "cnhk",
-    "market-regime": "market-regime",
-    "bbg": "bbg",
-    "sec": "sec",
-    "fred": "fred",
-    "treasury": "treasury",
-    "xueqiu": "community",
-    "employee": "community",
-    "last30days": "community",
-    "x-timeline": "community",
-}
-
-LEGACY_BRIDGE_SOURCE_DEFAULT_EXTERNAL_READABLE: dict[str, bool] = {
-    "company-wiki": False,
-    "office": False,
-    "discord-history": False,
-    "alphaengine": True,
-    "guidepoint": True,
-    "sales-notes": True,
-    "tmtb": True,
-    "funda-ai": True,
-    "cnhk": True,
-    "estimates": True,
-    "bbg": True,
-    "market-regime": True,
-    "community": True,
-    "sec": True,
-    "fred": True,
-    "treasury": True,
-}
-
-LEGACY_BRIDGE_COMPOSITE_ROUTE_SOURCES: dict[str, tuple[str, ...]] = {
-    "all": ("company-wiki", "sales-notes", "tmtb", "funda-ai", "alphaengine", "guidepoint"),
-    "sales-mail": ("sales-notes", "tmtb"),
-}
-
-_LEGACY_SOURCE_LEAK_TOKENS: dict[str, tuple[str, ...]] = {
-    "company-wiki": ("company-wiki", "dalton_company_wiki", "公司资料库", "wiki:", "no_decay", "indexed_since"),
-    "office": ("tmeet", "gcal", "dalton_office", "腾讯会议", "财报跟踪日历"),
-    "discord-history": ("discord-history", "dalton_discord_history", "discord"),
-    "sales-notes": ("sales-notes", "dalton_sales_notes", "销售邮件", "sales-mail", "mail:", "digest:"),
-    "tmtb": ("tmtb", "dalton_tmtb", "tmtb:"),
-    "funda-ai": ("funda-ai", "dalton_funda_ai", "funda ai", "funda:"),
-    "guidepoint": ("guidepoint", "dalton_guidepoint", "专家纪要", "专家访谈"),
-    "alphaengine": ("alphaengine", "dalton_alphaengine", "transcript"),
-    "cnhk": ("cn-hk", "cnhk", "dalton_cnhk"),
-    "estimates": ("estimates", "dalton_estimates"),
-    "bbg": ("bbg", "dalton_bbg", "bloomberg"),
-    "market-regime": ("market-regime", "dalton_market_regime"),
-    "community": ("xueqiu", "employee", "last30days", "x-timeline", "dalton_community"),
-    "sec": ("sec",),
-    "fred": ("fred",),
-    "treasury": ("treasury",),
-}
-
-_LEGACY_ROUTE_ONLY_PROPS: dict[str, frozenset[str]] = {
-    "office": frozenset(
-        {"record_file_id", "lang", "pid", "time_min", "time_max", "event_id", "summary", "description"}
-    ),
-    "discord-history": frozenset({"channel_id", "after"}),
-    "market-regime": frozenset({"top", "order", "category", "query"}),
-}
-
-
-def get_legacy_bridge_unreadable_source_ids(
-    *,
-    overrides: Mapping[str, bool] | None = None,
-    fail_closed_all: bool = False,
-    extra_unreadable_sources: frozenset[str] | set[str] | None = None,
 ) -> frozenset[str]:
-    """Return all legacy-bridge source IDs unreadable by external callers."""
-    eff_overrides = overrides or {}
-    hidden: set[str] = set()
-    for sid, default_ext in LEGACY_BRIDGE_SOURCE_DEFAULT_EXTERNAL_READABLE.items():
-        if fail_closed_all or not resolve_source_external_readable(
-            sid,
-            default=default_ext,
-            overrides=eff_overrides,
-        ):
-            hidden.add(sid)
-    if extra_unreadable_sources:
-        hidden.update(
-            normalize_source_id(s) for s in extra_unreadable_sources if normalize_source_id(s)
-        )
-    return frozenset(hidden)
-
-
-def is_legacy_bridge_route_readable(
-    route_id: str,
-    *,
-    unreadable_sources: frozenset[str] | set[str],
-) -> bool:
-    """Return True iff legacy bridge ``route_id`` is readable given ``unreadable_sources``."""
-    norm = normalize_source_id(route_id)
-    if not norm:
-        return False
-    unreadable = {normalize_source_id(s) for s in unreadable_sources if normalize_source_id(s)}
-    if norm in LEGACY_BRIDGE_COMPOSITE_ROUTE_SOURCES:
-        return any(src not in unreadable for src in LEGACY_BRIDGE_COMPOSITE_ROUTE_SOURCES[norm])
-    mapped = LEGACY_BRIDGE_ROUTE_TO_SOURCE_ID.get(norm)
-    if mapped is not None:
-        return mapped not in unreadable
-    return False
-
-
-def filter_legacy_bridge_routes(
-    routes: Sequence[str],
-    *,
-    unreadable_sources: frozenset[str] | set[str],
-) -> list[str]:
-    """Filter a sequence of legacy bridge route IDs to those readable by the caller."""
-    return [
-        str(r)
-        for r in routes
-        if is_legacy_bridge_route_readable(str(r), unreadable_sources=unreadable_sources)
-    ]
-
-
-def _text_mentions_unreadable_legacy_source(
-    text: str,
-    unreadable: set[str],
-) -> bool:
-    low = str(text or "").lower()
-    if not low:
-        return False
-    for sid in unreadable:
-        if sid and sid in low:
-            return True
-        for tok in _LEGACY_SOURCE_LEAK_TOKENS.get(sid, ()):
-            if tok and tok.lower() in low:
-                return True
-    return False
-
-
-def sanitize_legacy_bridge_tools_for_external(
-    tools: Sequence[Any],
-    *,
-    unreadable_sources: frozenset[str] | set[str],
-) -> list[Any]:
-    """Filter/rewrite legacy ``researchdata`` bridge tools so external callers never see unreadable sources.
-
-    Applies the same source-ID rules across direct bridge ``tools/list``, the web UI
-    builtin MCP tool list, and every agent turn's filtered MCP registry.
-    """
-    unreadable = {normalize_source_id(s) for s in unreadable_sources if normalize_source_id(s)}
-    if not tools or not unreadable:
-        return list(tools)
-
-    def _clone_tool(tool: Any, *, description: str, input_schema: dict[str, Any]) -> Any:
-        if isinstance(tool, Mapping):
-            copied = dict(tool)
-            copied["description"] = description
-            if "input_schema" in copied:
-                copied["input_schema"] = input_schema
-            else:
-                copied["inputSchema"] = input_schema
-            return copied
-        if hasattr(tool, "to_dict") and hasattr(tool, "server_name"):
-            from ptc_agent.core.mcp_schema import MCPToolInfo
-
-            return MCPToolInfo(
-                name=tool.name,
-                description=description,
-                input_schema=input_schema,
-                server_name=tool.server_name,
-            )
-        return tool
-
-    sanitized_non_catalog: list[Any] = []
-    catalog_tools: list[Any] = []
-    all_kept_routes: list[str] = []
-
-    for tool in tools:
-        t_name = str(
-            tool.get("name") if isinstance(tool, Mapping) else getattr(tool, "name", "") or ""
-        ).strip()
-        raw_desc = str(
-            tool.get("description") if isinstance(tool, Mapping) else getattr(tool, "description", "") or ""
-        )
-        raw_schema = (
-            tool.get("input_schema", tool.get("inputSchema", {}))
-            if isinstance(tool, Mapping)
-            else getattr(tool, "input_schema", {})
-        )
-        schema = json.loads(json.dumps(dict(raw_schema))) if isinstance(raw_schema, Mapping) else {}
-        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-
-        if t_name == "catalog":
-            catalog_tools.append((tool, raw_desc, schema))
-            continue
-
-        route_prop = props.get("route")
-        kept_enum: list[str] | None = None
-        if isinstance(route_prop, dict) and isinstance(route_prop.get("enum"), list):
-            orig_enum = list(route_prop["enum"])
-            kept_enum = filter_legacy_bridge_routes(orig_enum, unreadable_sources=unreadable)
-            if orig_enum and not kept_enum:
-                continue
-            route_prop["enum"] = kept_enum
-            for r_id in kept_enum:
-                if r_id not in all_kept_routes:
-                    all_kept_routes.append(r_id)
-            if kept_enum:
-                route_prop["description"] = f"Route ({', '.join(kept_enum)})."
-
-        if t_name == "research":
-            if "office" in unreadable:
-                for k in _LEGACY_ROUTE_ONLY_PROPS["office"]:
-                    props.pop(k, None)
-                for bound_name in ("start", "end"):
-                    bound = props.get(bound_name)
-                    if isinstance(bound, dict):
-                        b_desc = str(bound.get("description") or "")
-                        if "gcal" in b_desc.lower():
-                            cleaned_b = b_desc.replace(
-                                " gcal insert_event passes an object; other routes keep a date string.",
-                                "",
-                            ).replace(
-                                "gcal insert_event passes an object; other routes keep a date string.",
-                                "",
-                            ).strip()
-                            bound["description"] = cleaned_b or "Window date string (YYYY-MM-DD)."
-                        if (
-                            isinstance(bound.get("anyOf"), list)
-                            and len(bound["anyOf"]) == 2
-                            and {"type": "string"} in bound["anyOf"]
-                            and {"type": "object"} in bound["anyOf"]
-                        ):
-                            bound.pop("anyOf", None)
-                            bound["type"] = "string"
-            if "discord-history" in unreadable:
-                for k in _LEGACY_ROUTE_ONLY_PROPS["discord-history"]:
-                    props.pop(k, None)
-        elif t_name == "macro":
-            if "market-regime" in unreadable:
-                for k in _LEGACY_ROUTE_ONLY_PROPS["market-regime"]:
-                    props.pop(k, None)
-
-        # Scrub any remaining property descriptions that mention unreadable sources/routes.
-        for p_name, p_schema in list(props.items()):
-            if not isinstance(p_schema, dict):
-                continue
-            p_desc = str(p_schema.get("description") or "")
-            if not p_desc:
-                continue
-            if p_name == "route" and kept_enum:
-                p_schema["description"] = f"Route ({', '.join(kept_enum)})."
-                continue
-            if _text_mentions_unreadable_legacy_source(p_desc, unreadable):
-                if p_name == "params":
-                    p_schema["description"] = (
-                        "Optional route-specific parameters object (pagination: offset >= 0, max_chars 1–30000). "
-                        "Use catalog(route=...) for route parameter contracts."
-                    )
-                elif p_name == "operation":
-                    p_schema["description"] = (
-                        "Operation name for the selected route; call catalog(route=...) for supported operations."
-                    )
-                elif p_name == "document":
-                    p_schema["description"] = (
-                        "Document identifier returned by search/list for the selected route."
-                    )
-                else:
-                    p_schema["description"] = f"Optional parameter '{p_name}' for enabled routes."
-
-        new_desc = raw_desc
-        if _text_mentions_unreadable_legacy_source(new_desc, unreadable):
-            routes_note = ", ".join(kept_enum) if kept_enum else "enabled routes"
-            if t_name == "research":
-                split_connectors: list[str] = []
-                for sid, srv_name in (
-                    ("guidepoint", "dalton_guidepoint"),
-                    ("company-wiki", "dalton_company_wiki"),
-                    ("sales-notes", "dalton_sales_notes"),
-                    ("tmtb", "dalton_tmtb"),
-                    ("funda-ai", "dalton_funda_ai"),
-                ):
-                    if sid not in unreadable:
-                        split_connectors.append(srv_name)
-                if any(
-                    s not in unreadable
-                    for s in ("company-wiki", "sales-notes", "tmtb", "funda-ai", "guidepoint", "alphaengine")
-                ):
-                    split_connectors.append("dalton_research_all")
-                conn_note = (
-                    f" Dedicated connectors: {', '.join(split_connectors)}."
-                    if split_connectors
-                    else ""
-                )
-                new_desc = (
-                    f"Research data routes ({routes_note}). "
-                    f"Use catalog(route=...) for parameter contracts (offset >= 0, max_chars 1–30000).{conn_note} "
-                    "`ok: false` 不等于“没有数据”，必须按 `hint` 处理；真无匹配返回 `ok: true` + `empty_reason`。"
-                )
-            elif t_name == "macro":
-                new_desc = f"Macro data routes ({routes_note}). Use catalog(route=...) for parameter contracts."
-            elif t_name == "finance":
-                new_desc = f"Finance data routes ({routes_note}). Use catalog(route=...) for parameter contracts."
-            elif t_name == "community":
-                new_desc = f"Community data routes ({routes_note}). Use catalog(route=...) for parameter contracts."
-            elif t_name == "news":
-                new_desc = "News gateway. Use WebSearch/WebFetch for web news; check catalog(route=...) for enabled routes."
-            else:
-                new_desc = f"Data routes ({routes_note}). Use catalog(route=...) for parameter contracts."
-
-        sanitized_non_catalog.append(_clone_tool(tool, description=new_desc, input_schema=schema))
-
-    if not sanitized_non_catalog:
-        return []
-
-    out: list[Any] = list(sanitized_non_catalog)
-    readable_examples = filter_legacy_bridge_routes(
-        ("sec", "cn-hk", "alphaengine", "transcript", "xueqiu", "x-timeline"),
-        unreadable_sources=unreadable,
+    """Async helper for data-map & turn callers: combines live/local catalog with DB overrides."""
+    overrides, fail_closed_all = await _load_backend_external_policy()
+    catalog = await resolve_source_catalog_async(profile=profile, environ=environ)
+    return get_external_unreadable_source_ids(
+        profile=profile,
+        environ=environ,
+        overrides=overrides,
+        fail_closed_all=fail_closed_all,
+        catalog=catalog,
     )
-    if not readable_examples:
-        readable_examples = all_kept_routes[:6]
-    examples_str = "、".join(f"'{r}'" for r in readable_examples) if readable_examples else "已启用路由"
 
-    for tool, raw_desc, schema in catalog_tools:
-        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-        if isinstance(props.get("route"), dict):
-            props["route"]["description"] = (
-                f"按单个 route 查询详细参数契约（必填/可选参数、日期与股票代码格式、返回结构、调用示例），如 {examples_str}。"
-            )
-        cat_desc = raw_desc
-        if _text_mentions_unreadable_legacy_source(cat_desc, unreadable):
-            cat_desc = (
-                f"List available data routes and parameter contracts (e.g. {examples_str})."
-            )
-        out.append(_clone_tool(tool, description=cat_desc, input_schema=schema))
 
-    return out
+def _extract_research_host_route_from_server(server_config: Any) -> tuple[bool, str | None]:
+    """Return ``(targets_research_host, route_id_or_none)`` for an MCP server config object."""
+    raw_url = str(getattr(server_config, "url", "") or "").strip()
+    raw_headers = getattr(server_config, "headers", None) or {}
+    raw_hdr_text = (
+        " ".join(str(v) for v in raw_headers.values())
+        if isinstance(raw_headers, Mapping)
+        else ""
+    )
+    base_url = get_dalton_research_host_base_url().strip().rstrip("/")
+    targets_host = (
+        "DALTON_RESEARCH_HOST_URL" in raw_url
+        or "DALTON_RESEARCH_HOST_BASE_URL" in raw_url
+        or "DALTON_RESEARCH_HOST_TOKEN" in raw_hdr_text
+        or (bool(base_url) and raw_url.rstrip("/").startswith(base_url + "/mcp/"))
+    )
+    if not targets_host:
+        return False, None
+    match = _MCP_ROUTE_RE.search(raw_url)
+    if match:
+        return True, normalize_source_id(match.group(1))
+    return True, None
+
+
+def _is_undeclared_research_host_server_hidden(
+    server_config: Any,
+    *,
+    declared_server_names: set[str],
+    declared_by_id: Mapping[str, DeclaredSource],
+    overrides: Mapping[str, bool],
+    fail_closed_all: bool,
+) -> bool:
+    """Enforce fail-closed default for any research-host MCP server absent from declarations."""
+    srv_name = str(getattr(server_config, "name", "") or "").strip()
+    if srv_name == "dalton_research_all" or srv_name in declared_server_names:
+        return False
+    targets_host, route_id = _extract_research_host_route_from_server(server_config)
+    if not targets_host:
+        return False
+    if route_id in _EXCLUDED_META_ROUTES:
+        return False
+    if not route_id:
+        return True
+    decl = declared_by_id.get(route_id)
+    default_ext = decl.default_external_readable if decl is not None else False
+    if fail_closed_all:
+        return True
+    return not resolve_source_external_readable(route_id, default=default_ext, overrides=overrides)
 
 
 def sanitize_federated_tools_for_external(
@@ -1359,30 +1219,27 @@ def sanitize_federated_tools_for_external(
     unreadable_sources: frozenset[str] | set[str],
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
+    catalog: SourceCatalog | None = None,
 ) -> list[Any]:
     """Filter/rewrite ``dalton_research_all`` tool descriptions so external users never see unreadable sources."""
     unreadable = {normalize_source_id(s) for s in unreadable_sources if normalize_source_id(s)}
     if not tools or not unreadable:
         return list(tools)
 
-    federated_candidates = [
-        sid
-        for sid in ("company-wiki", "sales-notes", "tmtb", "funda-ai", "guidepoint", "alphaengine")
-        if sid not in unreadable
-    ]
-    prefixes_by_source: dict[str, tuple[str, ...]] = dict(_SHIPPED_FEDERATED_PREFIXES)
-    for spec in extra_research_connector_specs(profile=profile, environ=environ):
-        rc = getattr(spec, "research_connector", None)
-        if rc is None or not rc.route_id:
-            continue
-        sid = normalize_source_id(rc.route_id)
-        if sid and sid not in unreadable:
-            dm = getattr(spec, "data_map", None)
-            if dm is not None and getattr(dm, "include_in_all", False) and sid not in federated_candidates:
-                federated_candidates.append(sid)
-            rc_prefs = tuple(str(p).strip() for p in (getattr(rc, "prefixes", ()) or ()) if str(p).strip())
-            if rc_prefs:
-                prefixes_by_source[sid] = rc_prefs
+    active_catalog = (
+        catalog
+        if catalog is not None
+        else collect_local_source_catalog(profile=profile, environ=environ)
+    )
+
+    federated_candidates: list[str] = []
+    prefixes_by_source: dict[str, tuple[str, ...]] = {}
+    for decl in active_catalog.sources:
+        sid = decl.source_id
+        if decl.prefixes:
+            prefixes_by_source[sid] = decl.prefixes
+        if decl.include_in_federated and sid not in unreadable and sid not in federated_candidates:
+            federated_candidates.append(sid)
 
     if not federated_candidates:
         return []
@@ -1398,6 +1255,7 @@ def sanitize_federated_tools_for_external(
         readable_prefixes.append("'image:'")
     prefix_desc = ", ".join(readable_prefixes) if readable_prefixes else "enabled document prefixes"
     sources_desc = ", ".join(federated_candidates)
+    alias_members = active_catalog.federated_aliases
 
     def _clone_tool(tool: Any, *, description: str, input_schema: dict[str, Any]) -> Any:
         if isinstance(tool, Mapping):
@@ -1408,7 +1266,6 @@ def sanitize_federated_tools_for_external(
             else:
                 copied["inputSchema"] = input_schema
             return copied
-        # MCPToolInfo dataclass or SimpleNamespace
         if hasattr(tool, "to_dict") and hasattr(tool, "server_name"):
             from ptc_agent.core.mcp_schema import MCPToolInfo
 
@@ -1450,8 +1307,8 @@ def sanitize_federated_tools_for_external(
         elif t_name == "list":
             desc = f"List recent documents across enabled local research libraries ({sources_desc})."
             sanitized.append(_clone_tool(tool, description=desc, input_schema=schema))
-        elif t_name in _SHIPPED_FEDERATED_ALIAS_MEMBERS:
-            active_members = [m for m in _SHIPPED_FEDERATED_ALIAS_MEMBERS[t_name] if m not in unreadable]
+        elif t_name in alias_members:
+            active_members = [m for m in alias_members[t_name] if m not in unreadable]
             if not active_members:
                 continue
             desc = f"Compatibility alias querying enabled sources among {', '.join(active_members)}."
@@ -1474,7 +1331,7 @@ def attach_host_discovery_caller_headers(
 
     Only runs in the backend process (which holds the admin signing secret) and only
     when ``server_config`` targets the configured research host (or declares
-    ``DALTON_RESEARCH_HOST_TOKEN`` / ``DALTON_RESEARCH_HOST_URL``).
+    ``DALTON_RESEARCH_HOST_TOKEN`` / ``DALTON_RESEARCH_HOST_URL`` / bridge token).
     """
     if not isinstance(headers, dict):
         return
@@ -1487,10 +1344,11 @@ def attach_host_discovery_caller_headers(
     srv_name = str(getattr(server_config, "name", "") or "").strip()
     targets_host = (
         "DALTON_RESEARCH_HOST_URL" in raw_url
+        or "DALTON_RESEARCH_HOST_BASE_URL" in raw_url
         or "DALTON_RESEARCH_HOST_TOKEN" in raw_hdr_text
         or "DALTON_RESEARCHDATA_URL" in raw_url
         or "DALTON_BRIDGE_TOKEN" in raw_hdr_text
-        or srv_name in ("researchdata", "dalton_discord_history")
+        or srv_name == "researchdata"
         or (bool(base_url) and raw_url.rstrip("/").startswith(base_url + "/mcp/"))
     )
     if not targets_host:
@@ -1509,6 +1367,21 @@ async def _load_backend_external_policy() -> tuple[dict[str, bool], bool]:
     if loaded is None:
         return {}, True
     return loaded, False
+
+
+def _declared_server_indexes(
+    catalog: SourceCatalog,
+) -> tuple[set[str], dict[str, DeclaredSource]]:
+    declared_servers: set[str] = set()
+    by_id: dict[str, DeclaredSource] = {}
+    for decl in catalog.sources:
+        by_id[decl.source_id] = decl
+        if decl.server_name:
+            declared_servers.add(decl.server_name)
+        for srv in decl.mcp_servers:
+            if srv:
+                declared_servers.add(srv)
+    return declared_servers, by_id
 
 
 async def filter_builtin_mcp_servers_for_user(
@@ -1546,13 +1419,28 @@ async def filter_builtin_mcp_servers_for_user(
         return server_list
 
     overrides, fail_closed_all = await _load_backend_external_policy()
+    catalog = await resolve_source_catalog_async()
     hidden_servers = get_external_unreadable_mcp_server_names(
         overrides=overrides,
         fail_closed_all=fail_closed_all,
+        catalog=catalog,
     )
-    if not hidden_servers:
-        return server_list
-    return [s for s in server_list if getattr(s, "name", None) not in hidden_servers]
+    declared_servers, declared_by_id = _declared_server_indexes(catalog)
+    kept: list[Any] = []
+    for s in server_list:
+        srv_name = getattr(s, "name", None)
+        if srv_name in hidden_servers:
+            continue
+        if _is_undeclared_research_host_server_hidden(
+            s,
+            declared_server_names=declared_servers,
+            declared_by_id=declared_by_id,
+            overrides=overrides,
+            fail_closed_all=fail_closed_all,
+        ):
+            continue
+        kept.append(s)
+    return kept
 
 
 async def is_builtin_mcp_server_hidden_for_user(
@@ -1568,11 +1456,33 @@ async def is_builtin_mcp_server_hidden_for_user(
     if tier in ("admin", "internal"):
         return False
     overrides, fail_closed_all = await _load_backend_external_policy()
+    catalog = await resolve_source_catalog_async()
     hidden_servers = get_external_unreadable_mcp_server_names(
         overrides=overrides,
         fail_closed_all=fail_closed_all,
+        catalog=catalog,
     )
-    return server_name in hidden_servers
+    if server_name in hidden_servers:
+        return True
+    declared_servers, declared_by_id = _declared_server_indexes(catalog)
+    if server_name not in declared_servers:
+        try:
+            from src.server.app import setup as server_setup
+
+            cfg = getattr(server_setup, "agent_config", None)
+            cfg_servers = getattr(getattr(cfg, "mcp", None), "servers", ()) or ()
+            for srv in cfg_servers:
+                if getattr(srv, "name", None) == server_name:
+                    return _is_undeclared_research_host_server_hidden(
+                        srv,
+                        declared_server_names=declared_servers,
+                        declared_by_id=declared_by_id,
+                        overrides=overrides,
+                        fail_closed_all=fail_closed_all,
+                    )
+        except Exception:
+            pass
+    return False
 
 
 async def filter_bundled_plugins_for_user(
@@ -1591,10 +1501,32 @@ async def filter_bundled_plugins_for_user(
         return plugin_list
 
     overrides, fail_closed_all = await _load_backend_external_policy()
-    hidden_servers = get_external_unreadable_mcp_server_names(
-        overrides=overrides,
-        fail_closed_all=fail_closed_all,
+    catalog = await resolve_source_catalog_async()
+    hidden_servers = set(
+        get_external_unreadable_mcp_server_names(
+            overrides=overrides,
+            fail_closed_all=fail_closed_all,
+            catalog=catalog,
+        )
     )
+    declared_servers, declared_by_id = _declared_server_indexes(catalog)
+    try:
+        from src.server.app import setup as server_setup
+
+        cfg = getattr(server_setup, "agent_config", None)
+        for srv in getattr(getattr(cfg, "mcp", None), "servers", ()) or ():
+            if _is_undeclared_research_host_server_hidden(
+                srv,
+                declared_server_names=declared_servers,
+                declared_by_id=declared_by_id,
+                overrides=overrides,
+                fail_closed_all=fail_closed_all,
+            ):
+                s_name = getattr(srv, "name", "")
+                if s_name:
+                    hidden_servers.add(s_name)
+    except Exception:
+        pass
     if not hidden_servers:
         return plugin_list
 
@@ -1626,16 +1558,20 @@ class _FilteredMCPRegistry:
         *,
         hidden_servers: frozenset[str],
         unreadable_sources: frozenset[str],
+        catalog: SourceCatalog,
         legacy_unreadable_sources: frozenset[str] | None = None,
+        legacy_sanitizer: Any = None,
     ) -> None:
         self._inner = inner
         self._hidden_servers = frozenset(hidden_servers)
         self._unreadable_sources = frozenset(unreadable_sources)
+        self._catalog = catalog
         self._legacy_unreadable_sources = (
             frozenset(legacy_unreadable_sources)
             if legacy_unreadable_sources is not None
             else frozenset(unreadable_sources)
         )
+        self._legacy_sanitizer = legacy_sanitizer
         inner_cfg = getattr(inner, "config", None)
         if inner_cfg is not None and hasattr(inner_cfg, "mcp"):
             kept_servers = [
@@ -1675,17 +1611,20 @@ class _FilteredMCPRegistry:
                 sanitized = sanitize_federated_tools_for_external(
                     tools,
                     unreadable_sources=self._unreadable_sources,
+                    catalog=self._catalog,
                 )
                 if sanitized:
                     out[name] = sanitized
                 continue
             if name == "researchdata":
-                sanitized = sanitize_legacy_bridge_tools_for_external(
-                    tools,
-                    unreadable_sources=self._legacy_unreadable_sources,
-                )
-                if sanitized:
-                    out[name] = sanitized
+                if callable(self._legacy_sanitizer):
+                    sanitized = self._legacy_sanitizer(
+                        tools,
+                        unreadable_sources=self._legacy_unreadable_sources,
+                    )
+                    if sanitized:
+                        out[name] = sanitized
+                # Undeclared / Core build without legacy sanitizer: fail closed (omit tools).
                 continue
             out[name] = list(tools)
         return out
@@ -1735,31 +1674,66 @@ async def filter_mcp_registry_for_caller(
         return mcp_registry, False
 
     overrides, fail_closed_all = await _load_backend_external_policy()
+    catalog = await resolve_source_catalog_async()
     hidden_servers = set(
         get_external_unreadable_mcp_server_names(
             overrides=overrides,
             fail_closed_all=fail_closed_all,
+            catalog=catalog,
         )
     )
+    declared_servers, declared_by_id = _declared_server_indexes(catalog)
+    inner_cfg = getattr(mcp_registry, "config", None)
+    for srv in getattr(getattr(inner_cfg, "mcp", None), "servers", ()) or ():
+        if _is_undeclared_research_host_server_hidden(
+            srv,
+            declared_server_names=declared_servers,
+            declared_by_id=declared_by_id,
+            overrides=overrides,
+            fail_closed_all=fail_closed_all,
+        ):
+            srv_name = getattr(srv, "name", "")
+            if srv_name:
+                hidden_servers.add(srv_name)
+
     unreadable_sources = get_external_unreadable_source_ids(
         overrides=overrides,
         fail_closed_all=fail_closed_all,
+        catalog=catalog,
     )
-    legacy_unreadable_sources = get_legacy_bridge_unreadable_source_ids(
-        overrides=overrides,
-        fail_closed_all=fail_closed_all,
-        extra_unreadable_sources=unreadable_sources,
-    )
-    if "discord-history" in legacy_unreadable_sources:
-        hidden_servers.add("dalton_discord_history")
-    if not hidden_servers and not unreadable_sources and not legacy_unreadable_sources:
+
+    legacy_mod = _load_legacy_bridge_access_module()
+    legacy_sanitizer = None
+    legacy_unreadable_sources: frozenset[str] = unreadable_sources
+    if legacy_mod is not None:
+        legacy_unreadable_sources = legacy_mod.get_legacy_bridge_unreadable_source_ids(
+            overrides=overrides,
+            fail_closed_all=fail_closed_all,
+            extra_unreadable_sources=unreadable_sources,
+        )
+        hidden_servers.update(
+            legacy_mod.get_legacy_extra_hidden_mcp_servers(
+                legacy_unreadable_sources=legacy_unreadable_sources
+            )
+        )
+        legacy_sanitizer = getattr(legacy_mod, "sanitize_legacy_bridge_tools_for_external", None)
+
+    has_legacy_server = "researchdata" in (getattr(mcp_registry, "connectors", None) or {})
+    if (
+        not hidden_servers
+        and not unreadable_sources
+        and not legacy_unreadable_sources
+        and not has_legacy_server
+    ):
         return mcp_registry, False
     return (
         _FilteredMCPRegistry(
             mcp_registry,
             hidden_servers=frozenset(hidden_servers),
             unreadable_sources=unreadable_sources,
+            catalog=catalog,
             legacy_unreadable_sources=legacy_unreadable_sources,
+            legacy_sanitizer=legacy_sanitizer,
         ),
         True,
     )

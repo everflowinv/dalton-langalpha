@@ -10653,7 +10653,7 @@ class ResearchDataBridge(HostRunnerMixin):
             if is_internal_caller:
                 return base_tools
             unreadable = await self._get_external_unreadable_source_ids()
-            from src.dalton.research_source_access import (
+            from research_runtime.host_connectors.legacy_bridge_access import (
                 sanitize_legacy_bridge_tools_for_external,
             )
 
@@ -10670,7 +10670,7 @@ class ResearchDataBridge(HostRunnerMixin):
             if is_internal_caller:
                 return full_tools
             unreadable = await self._get_external_unreadable_source_ids()
-            from src.dalton.research_source_access import (
+            from research_runtime.host_connectors.legacy_bridge_access import (
                 sanitize_legacy_bridge_tools_for_external,
             )
 
@@ -11023,7 +11023,7 @@ class ResearchDataBridge(HostRunnerMixin):
         if is_internal_caller:
             return filtered
         unreadable = await self._get_external_unreadable_source_ids()
-        from src.dalton.research_source_access import (
+        from research_runtime.host_connectors.legacy_bridge_access import (
             sanitize_legacy_bridge_tools_for_external,
         )
 
@@ -11526,7 +11526,7 @@ class ResearchDataBridge(HostRunnerMixin):
         """Return all legacy-bridge source IDs unreadable by external callers."""
         cache = self._get_external_access_cache()
         overrides = await cache.get_overrides_or_none()
-        from src.dalton.research_source_access import (
+        from research_runtime.host_connectors.legacy_bridge_access import (
             get_legacy_bridge_unreadable_source_ids,
         )
 
@@ -11544,7 +11544,7 @@ class ResearchDataBridge(HostRunnerMixin):
         rid = str(r_item.get("id") or "").strip().lower()
         if rid not in ("all", "sales-mail") or not unreadable_sources:
             return r_item
-        from src.dalton.research_source_access import (
+        from research_runtime.host_connectors.legacy_bridge_access import (
             LEGACY_BRIDGE_COMPOSITE_ROUTE_SOURCES,
             _text_mentions_unreadable_legacy_source,
         )
@@ -16511,7 +16511,7 @@ class ResearchDataBridge(HostRunnerMixin):
                 and isinstance(validation_err, dict)
                 and isinstance(validation_err.get("accepted_routes"), list)
             ):
-                from src.dalton.research_source_access import filter_legacy_bridge_routes
+                from research_runtime.host_connectors.legacy_bridge_access import filter_legacy_bridge_routes
 
                 filtered_acc = sorted(
                     filter_legacy_bridge_routes(
@@ -16546,7 +16546,7 @@ class ResearchDataBridge(HostRunnerMixin):
             if is_internal_caller:
                 allowed_catalog_routes = sorted(ROUTE_CONTRACT_SPECS.keys())
             else:
-                from src.dalton.research_source_access import filter_legacy_bridge_routes
+                from research_runtime.host_connectors.legacy_bridge_access import filter_legacy_bridge_routes
 
                 allowed_catalog_routes = sorted(
                     filter_legacy_bridge_routes(
@@ -16643,7 +16643,7 @@ class ResearchDataBridge(HostRunnerMixin):
                     if r_spec.get("tool") == tool_name
                 )
                 if not is_internal_caller:
-                    from src.dalton.research_source_access import (
+                    from research_runtime.host_connectors.legacy_bridge_access import (
                         filter_legacy_bridge_routes,
                         is_legacy_bridge_route_readable,
                     )
@@ -18396,7 +18396,7 @@ class ResearchDataBridge(HostRunnerMixin):
                         if is_internal_caller:
                             allowed_cat_routes_post = sorted(ROUTE_CONTRACT_SPECS.keys())
                         else:
-                            from src.dalton.research_source_access import (
+                            from research_runtime.host_connectors.legacy_bridge_access import (
                                 filter_legacy_bridge_routes,
                                 is_legacy_bridge_route_readable,
                             )

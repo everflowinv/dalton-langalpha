@@ -304,6 +304,11 @@ class AlphaEngineConnector:
     required_capabilities = (CapabilityId.ALPHAENGINE,)
     require_all_capabilities = True
     external_readable = True
+    label_zh = "卖方研报与业绩会（AlphaEngine）"
+    label_en = "Sell-Side Research (AlphaEngine)"
+    description_zh = "卖方研究报告、机构会议记录与财报电话会转写。"
+    description_en = "Sell-side research reports, institutional notes, and earnings transcripts."
+    include_in_federated = True
 
     def __init__(
         self,

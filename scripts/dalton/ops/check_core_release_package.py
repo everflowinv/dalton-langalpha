@@ -96,6 +96,7 @@ _BINARY_SUFFIXES: frozenset[str] = frozenset(
 
 PUBLIC_MIGRATED_SOURCE_DIRS: tuple[str, ...] = (
     "src/dalton/research_host",
+    "src/dalton/research_source_access.py",
     "plugins/dalton_company_wiki",
     "plugins/dalton_research_all",
     "plugins/dalton_sec",

@@ -39,6 +39,7 @@ from src.dalton.research_host.auth import (
 )
 from src.dalton.research_host.connector_registry import (
     ConnectorRegistry,
+    extract_connector_source_meta,
     is_connector_external_readable,
     load_extra_connector_modules,
     load_extra_plugin_connectors,
@@ -376,20 +377,87 @@ class ResearchHostRuntime:
 
     async def list_registered_sources(self) -> list[dict[str, Any]]:
         """Enumerate all loaded research data sources (excluding the federated aggregator)."""
+        from src.dalton.plugin_loader import find_extra_plugin_by_route_id
+
         active_caps = self.current_capabilities()
         overrides = await self.external_access.get_overrides_or_none()
         extra_plugin_routes = {str(r).strip().lower() for r in self.loaded_extra_plugin_connectors}
+        eff_env = self._effective_env()
         seen: set[str] = set()
         items: list[dict[str, Any]] = []
+
+        def _enrich_from_plugin(
+            sid: str,
+            *,
+            label_zh: str,
+            label_en: str,
+            desc_zh: str,
+            desc_en: str,
+            server_name: str,
+            prefixes: list[str],
+            include_in_federated: bool,
+        ) -> tuple[str, str, str, str, str, list[str], bool]:
+            extra_spec = find_extra_plugin_by_route_id(sid, environ=eff_env)
+            if extra_spec is None:
+                return label_zh, label_en, desc_zh, desc_en, server_name, prefixes, include_in_federated
+            rc = getattr(extra_spec, "research_connector", None)
+            dm = getattr(extra_spec, "data_map", None)
+            if not server_name and rc is not None:
+                server_name = str(getattr(rc, "server_name", "") or "").strip()
+            if not prefixes and rc is not None:
+                prefixes = [str(p).strip() for p in (getattr(rc, "prefixes", ()) or ()) if str(p).strip()]
+            if not include_in_federated and dm is not None and getattr(dm, "include_in_all", False):
+                include_in_federated = True
+            plugin_name = str(getattr(extra_spec, "plugin_name", "") or "").strip()
+            dm_title = str(getattr(dm, "title", "") or "").strip() if dm is not None else ""
+            dm_desc = str(getattr(dm, "description", "") or "").strip() if dm is not None else ""
+            if not label_zh:
+                label_zh = str(getattr(rc, "label_zh", "") or "").strip() if rc is not None else ""
+            if not label_zh:
+                label_zh = dm_title or plugin_name
+            if not label_en:
+                label_en = str(getattr(rc, "label_en", "") or "").strip() if rc is not None else ""
+            if not label_en:
+                label_en = plugin_name or dm_title
+            if not desc_zh:
+                desc_zh = str(getattr(rc, "description_zh", "") or "").strip() if rc is not None else ""
+            if not desc_zh:
+                desc_zh = dm_desc
+            if not desc_en:
+                desc_en = str(getattr(rc, "description_en", "") or "").strip() if rc is not None else ""
+            if not desc_en:
+                desc_en = desc_zh
+            return label_zh, label_en, desc_zh, desc_en, server_name, prefixes, include_in_federated
 
         for rid in sorted(self.registry.connectors.keys()):
             if rid == "federated":
                 continue
             seen.add(rid)
             conn = self.registry.connectors[rid]
-            default_ext = is_connector_external_readable(conn)
+            meta = extract_connector_source_meta(conn)
+            default_ext = meta.default_external_readable if meta is not None else is_connector_external_readable(conn)
             spec = self.registry.federated_sources.get(rid)
-            prefixes = list(spec.prefixes) if spec is not None else []
+            prefixes = (
+                list(spec.prefixes)
+                if spec is not None and spec.prefixes
+                else (list(meta.prefixes) if meta is not None else [])
+            )
+            include_in_fed = (spec is not None) or (meta.include_in_federated if meta is not None else False)
+            server_name = meta.server_name if meta is not None else str(getattr(conn, "server_name", "") or "")
+            label_zh = meta.label_zh if meta is not None else ""
+            label_en = meta.label_en if meta is not None else ""
+            desc_zh = meta.description_zh if meta is not None else ""
+            desc_en = meta.description_en if meta is not None else ""
+            label_zh, label_en, desc_zh, desc_en, server_name, prefixes, include_in_fed = _enrich_from_plugin(
+                rid,
+                label_zh=label_zh,
+                label_en=label_en,
+                desc_zh=desc_zh,
+                desc_en=desc_en,
+                server_name=server_name,
+                prefixes=prefixes,
+                include_in_federated=include_in_fed,
+            )
             effective_ext = (
                 False
                 if overrides is None
@@ -398,13 +466,18 @@ class ResearchHostRuntime:
             items.append(
                 {
                     "source_id": rid,
-                    "server_name": str(getattr(conn, "server_name", "") or ""),
+                    "server_name": server_name,
+                    "label_zh": label_zh or rid,
+                    "label_en": label_en or rid,
+                    "description_zh": desc_zh,
+                    "description_en": desc_en,
                     "default_external_readable": default_ext,
                     "effective_external_readable": effective_ext,
                     "overridden": bool(overrides is not None and rid in overrides),
                     "enabled": self._connector_enabled(rid, active_caps),
                     "is_extra_plugin": rid in extra_plugin_routes,
                     "prefixes": prefixes,
+                    "include_in_federated": include_in_fed,
                 }
             )
 
@@ -415,6 +488,16 @@ class ResearchHostRuntime:
             default_ext = spec.external_readable is True
             cap = spec.capability
             enabled = True if cap is None else (cap in active_caps)
+            label_zh, label_en, desc_zh, desc_en, server_name, prefixes, include_in_fed = _enrich_from_plugin(
+                sid,
+                label_zh="",
+                label_en="",
+                desc_zh="",
+                desc_en="",
+                server_name="",
+                prefixes=list(spec.prefixes),
+                include_in_federated=True,
+            )
             effective_ext = (
                 False
                 if overrides is None
@@ -423,13 +506,18 @@ class ResearchHostRuntime:
             items.append(
                 {
                     "source_id": sid,
-                    "server_name": "",
+                    "server_name": server_name,
+                    "label_zh": label_zh or sid,
+                    "label_en": label_en or sid,
+                    "description_zh": desc_zh,
+                    "description_en": desc_en,
                     "default_external_readable": default_ext,
                     "effective_external_readable": effective_ext,
                     "overridden": bool(overrides is not None and sid in overrides),
                     "enabled": enabled,
                     "is_extra_plugin": sid in extra_plugin_routes,
-                    "prefixes": list(spec.prefixes),
+                    "prefixes": prefixes,
+                    "include_in_federated": include_in_fed,
                 }
             )
 
@@ -734,7 +822,14 @@ def create_app(
         if err is not None:
             return err
         sources = await rt.list_registered_sources()
-        return JSONResponse(status_code=200, content={"ok": True, "sources": sources})
+        federated_aliases = {
+            str(k): list(v)
+            for k, v in sorted(rt.registry.federated_aliases.items())
+        }
+        return JSONResponse(
+            status_code=200,
+            content={"ok": True, "sources": sources, "federated_aliases": federated_aliases},
+        )
 
     @app.post("/admin/external-access/refresh")
     async def refresh_external_access_policy(request: Request) -> JSONResponse:

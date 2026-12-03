@@ -95,6 +95,10 @@ class BbgConnector:
     required_capabilities = (CapabilityId.BBG,)
     require_all_capabilities = True
     external_readable = True
+    label_zh = "彭博导出数据（BBG）"
+    label_en = "Bloomberg Exports (BBG)"
+    description_zh = "彭博终端导出指标只读查询。"
+    description_en = "Read-only queries over exported Bloomberg terminal datasets."
 
     def __init__(
         self,

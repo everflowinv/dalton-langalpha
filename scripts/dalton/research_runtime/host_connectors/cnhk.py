@@ -82,6 +82,10 @@ class CnHkConnector:
     required_capabilities = (CapabilityId.CN_HK,)
     require_all_capabilities = True
     external_readable = True
+    label_zh = "港 A 股财务公告"
+    label_en = "CN / HK Filings & Financials"
+    description_zh = "A 股与港股法定公告、财务及估值查询。"
+    description_en = "Mainland China and Hong Kong statutory filings, financials, and valuation queries."
 
     def __init__(
         self,

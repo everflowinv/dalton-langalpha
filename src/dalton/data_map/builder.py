@@ -1092,15 +1092,10 @@ async def warm_turn_data_map(
 
         if normalize_caller_tier(caller_tier) == "external":
             from src.dalton.research_source_access import (
-                get_backend_external_access_cache,
-                get_external_unreadable_source_ids,
+                resolve_external_unreadable_source_ids_async,
             )
 
-            loaded = await get_backend_external_access_cache().get_overrides_or_none()
-            excluded = get_external_unreadable_source_ids(
-                overrides={} if loaded is None else loaded,
-                fail_closed_all=(loaded is None),
-            )
+            excluded = await resolve_external_unreadable_source_ids_async()
     md = await get_or_build_data_map_markdown(
         cache_date=cache_date,
         conn=conn,
