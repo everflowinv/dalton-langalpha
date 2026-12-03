@@ -38,13 +38,13 @@ def _load_env_file(path: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    os.environ.setdefault("DALTON_RESEARCH_CODE", str(_RESEARCH_CODE))
-    os.environ.setdefault("DALTON_EXTRA_PLUGINS_DIR", str(_EXTRA_PLUGINS_DIR))
-
     host_env_raw = os.environ.get("DALTON_RESEARCH_HOST_ENV_FILE", "").strip()
     _load_env_file(Path(host_env_raw).expanduser() if host_env_raw else _DEFAULT_HOST_ENV)
     repo_env_raw = os.environ.get("DALTON_REPO_ENV_FILE", "").strip()
     _load_env_file(Path(repo_env_raw).expanduser() if repo_env_raw else (_REPO_ROOT / ".env"))
+
+    os.environ.setdefault("DALTON_RESEARCH_CODE", str(_RESEARCH_CODE))
+    os.environ.setdefault("DALTON_EXTRA_PLUGINS_DIR", str(_EXTRA_PLUGINS_DIR))
 
     spec = importlib.util.spec_from_file_location("dalton_wechat_mp_sync", _PLUGIN_SYNC_PATH)
     if spec is None or spec.loader is None:

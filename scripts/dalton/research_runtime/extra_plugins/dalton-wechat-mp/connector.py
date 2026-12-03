@@ -137,7 +137,6 @@ def _row_metadata(row: sqlite3.Row) -> dict[str, Any]:
         "date_basis": "AlphaEngine 公众号发布日期（Asia/Shanghai）",
         "indexed_at": row["indexed_at"],
         "url": row["source_url"],
-        "location": row["raw_path"],
         "evidence_role": "source_document",
         "private": True,
     }
@@ -315,12 +314,11 @@ class WechatMpConnector:
         from google import genai
         from google.genai import types
 
-        model_name = self._get_env("DALTON_EMBEDDING_MODEL") or API_MODEL
         client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=15000))
         result = client.models.embed_content(
-            model=model_name,
+            model=API_MODEL,
             contents=query,
-            config={"task_type": "RETRIEVAL_QUERY"},
+            config={"task_type": "RETRIEVAL_QUERY", "output_dimensionality": DIMS},
         )
         return result.embeddings[0].values
 
@@ -359,6 +357,7 @@ class WechatMpConnector:
                 "error": "公众号文章库索引不存在",
                 "retrieved_at": _now_iso(),
             }
+        resolved_via_alias = False
         with self._connect_readonly() as conn:
             row = conn.execute(
                 "SELECT * FROM documents WHERE ae_doc_id = ?",
@@ -374,6 +373,7 @@ class WechatMpConnector:
                     """,
                     (f"{AE_PREFIX}{ae_doc_id}",),
                 ).fetchone()
+                resolved_via_alias = row is not None
         if row is None or str(row["status"] or "") in _EXCLUDED_STATUSES:
             return {
                 "ok": False,
@@ -388,12 +388,15 @@ class WechatMpConnector:
             stored_sha=str(row["content_sha256"] or ""),
         )
         doc_obj = {**meta, **page_fields}
+        source = _make_source(doc_obj)
+        if resolved_via_alias:
+            source["identifier"] = f"{AE_PREFIX}{ae_doc_id}"[:256]
         return {
             "ok": True,
             "status": "ok",
             "document": doc_obj,
             "warnings": [],
-            "_sources": [_make_source(doc_obj)],
+            "_sources": [source],
             "retrieved_at": _now_iso(),
         }
 
@@ -678,6 +681,20 @@ class WechatMpConnector:
                 _parse_strict_ymd(start)
             if end:
                 _parse_strict_ymd(end)
+            if norm_op == "list":
+                return {
+                    "ok": False,
+                    "status": "source_missing",
+                    "error": "公众号文章库索引不存在",
+                    "results": [],
+                    "result_count": 0,
+                    "cursor": None,
+                    "has_more": False,
+                    "total_upstream": 0,
+                    "returned": 0,
+                    "warnings": [],
+                    "retrieved_at": _now_iso(),
+                }
             return {
                 "ok": True,
                 "status": "empty",

@@ -61,24 +61,23 @@ def _extract_sources(
                         return sources
     for item in results:
         doc_id = str(item.get("document_id") or "").strip()
-        ident = str(item.get("canonical_id") or doc_id).strip()
-        if not ident or ident in seen:
+        if not doc_id or doc_id in seen:
             continue
-        seen.add(ident)
+        seen.add(doc_id)
         src_name = str(item.get("source") or "research")
         spec = specs.get(src_name)
         identity = spec.provenance_identity if spec is not None else "internal_note"
         sources.append(
             {
-                "document_id": (doc_id or ident)[:200],
-                "identifier": ident[:256],
+                "document_id": doc_id[:200],
+                "identifier": doc_id[:200],
                 "route": src_name,
                 "source_type": "research_doc",
                 "identity": identity,
                 "detail": identity,
                 "publisher": str(item.get("original_source") or src_name)[:120],
                 "provider": f"dalton_research_all:{src_name}",
-                "title": str(item.get("title") or doc_id or ident)[:300],
+                "title": str(item.get("title") or doc_id)[:300],
                 "as_of": str(item.get("date") or "")[:10],
                 "url": item.get("url") if isinstance(item.get("url"), str) else None,
                 "private": True,

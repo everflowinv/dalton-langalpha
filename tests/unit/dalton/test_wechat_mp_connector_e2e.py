@@ -64,6 +64,10 @@ def _reset_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "DALTON_BATCH4_CONNECTORS_ENABLED",
         "DALTON_BRIDGE_MCP_MODE",
         "DALTON_PLUGIN_WECHAT_MP_ENABLED",
+        "DALTON_EMBEDDING_MODEL",
+        "DALTON_RESEARCH_CODE",
+        "DALTON_RESEARCH_HOST_ENV_FILE",
+        "DALTON_REPO_ENV_FILE",
         "GEMINI_API_KEY",
         "PTC_CONFIG_FILE",
     ):
@@ -79,7 +83,7 @@ def _seed_wechat_mp_db(data_root: Path) -> None:
         "算力基础设施拆解：GB200 NVL72 液冷机柜出货节奏加快，光模块 1.6T 需求上修。"
         "头部云厂商资本开支指引强于预期，铜缆背板与液冷分配单元成为核心增量。"
     )
-    store.capture(
+    cap_1 = store.capture(
         ae_doc_id="90001001",
         institution_id="INST_SOCIAL_E125F9FA",
         account_name="本分阿卓",
@@ -88,8 +92,10 @@ def _seed_wechat_mp_db(data_root: Path) -> None:
         publish_date="2026-12-01",
         published_at="2026-12-01T08:00:00+08:00",
         source_url="https://mp.weixin.qq.com/s/doc90001001",
+        raw_payload={"doc_id": "90001001", "title": "GB200 液冷与光模块产业链深度拆解", "body": body_1},
         enqueue_images=False,
     )
+    assert cap_1["raw_path"] and (data_root / cap_1["raw_path"]).is_file()
 
     # Doc 2: indexed, axis 2 (semantic-only target for hybrid RRF verification — does NOT contain keyword '液冷')
     body_2 = (
@@ -270,6 +276,10 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
                 "wxmp:90001004",
             ]
             assert list_res["results"][0]["publish_date"] == "2026-12-01"
+            assert list_res["results"][0]["url"] == "https://mp.weixin.qq.com/s/doc90001001"
+            assert "location" not in list_res["results"][0]
+            assert "raw_path" not in list_res["results"][0]
+            assert "originals/" not in json.dumps(list_res, ensure_ascii=False)
             assert list_res["_sources"][0]["identifier"] == "alphaengine:90001001"
             assert list_res["_sources"][0]["document_id"] == "wxmp:90001001"
             assert list_res["_sources"][0]["publisher"] == "本分阿卓"
@@ -290,6 +300,9 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
             assert any("GEMINI_API_KEY" in w and "关键词" in w for w in kw_res["warnings"])
             hit_ids = [r["document_id"] for r in kw_res["results"]]
             assert hit_ids == ["wxmp:90001001", "wxmp:90001004"]
+            assert "location" not in kw_res["results"][0]
+            assert "raw_path" not in kw_res["results"][0]
+            assert "originals/" not in json.dumps(kw_res, ensure_ascii=False)
             src0 = kw_res["_sources"][0]
             assert src0["identifier"] == "alphaengine:90001001"
             assert src0["document_id"] == "wxmp:90001001"
@@ -328,9 +341,27 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
             assert code == 200
             assert [r["document_id"] for r in date_res["results"]] == ["wxmp:90001004"]
 
-            # 5. Hybrid RRF search with vector embedding (matches semantic-only Doc 2 on axis 2 + keyword Doc 1)
-            wxmp_conn = rt.registry.connectors["wechat-mp"]
-            wxmp_conn._embed_query_fn = lambda _q: _basis_vec(2)  # type: ignore[attr-defined]
+            # 5. Hybrid RRF search via real google.genai SDK path:
+            #    ignores global DALTON_EMBEDDING_MODEL and sends connector's fixed API_MODEL / DIMS
+            from types import SimpleNamespace
+            from google import genai
+
+            sdk_calls: list[dict[str, Any]] = []
+
+            class _FakeModels:
+                def embed_content(self, *, model: str, contents: Any, config: Any = None) -> Any:
+                    sdk_calls.append({"model": model, "contents": contents, "config": dict(config or {})})
+                    return SimpleNamespace(embeddings=[SimpleNamespace(values=_basis_vec(2))])
+
+            class _FakeClient:
+                def __init__(self, *, api_key: str, http_options: Any = None) -> None:
+                    self.api_key = api_key
+                    self.http_options = http_options
+                    self.models = _FakeModels()
+
+            monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+            monkeypatch.setenv("DALTON_EMBEDDING_MODEL", "gemini-embedding-2-preview")
+            monkeypatch.setattr(genai, "Client", _FakeClient)
             try:
                 code, hybrid_res = await _mcp_call(
                     client,
@@ -341,9 +372,16 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
                     6,
                 )
             finally:
-                wxmp_conn._embed_query_fn = None  # type: ignore[attr-defined]
+                monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+                monkeypatch.delenv("DALTON_EMBEDDING_MODEL", raising=False)
             assert code == 200
             assert hybrid_res["ok"] is True
+            assert len(sdk_calls) == 1
+            assert sdk_calls[0]["model"] == "gemini-embedding-2"
+            assert sdk_calls[0]["config"] == {
+                "task_type": "RETRIEVAL_QUERY",
+                "output_dimensionality": DIMS,
+            }
             hybrid_ids = [r["document_id"] for r in hybrid_res["results"]]
             # Doc 2 has cosine=1.0 on axis 2 (semantic rank #1); Doc 1 has keyword rank #1
             assert "wxmp:90001002" in hybrid_ids
@@ -364,6 +402,10 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
             assert read_p1["ok"] is True
             assert read_p1["document"]["document_id"] == "wxmp:90001001"
             assert read_p1["document"]["canonical_id"] == "alphaengine:90001001"
+            assert read_p1["document"]["url"] == "https://mp.weixin.qq.com/s/doc90001001"
+            assert "location" not in read_p1["document"]
+            assert "raw_path" not in read_p1["document"]
+            assert "originals/" not in json.dumps(read_p1, ensure_ascii=False)
             assert len(read_p1["document"]["content"]) == 20
             assert read_p1["document"]["truncated"] is True
             assert read_p1["document"]["next_offset"] == 20
@@ -387,7 +429,7 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
                 "算力基础设施拆解：GB200 NVL72"
             )
 
-            # Body-deduped alias resolves to canonical Doc 1
+            # Body-deduped alias resolves to canonical Doc 1 body, while declaring requested upstream ID
             code, alias_read = await _mcp_call(
                 client,
                 "/mcp/wechat-mp",
@@ -399,6 +441,7 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
             assert code == 200
             assert alias_read["ok"] is True
             assert alias_read["document"]["document_id"] == "wxmp:90001001"
+            assert alias_read["_sources"][0]["identifier"] == "alphaengine:90001001_dup"
 
             # Inaccessible sentinel returns not_found
             code, blocked_read = await _mcp_call(
@@ -437,7 +480,7 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
             assert fed_search["source_status"]["wechat-mp"]["ok"] is True
             assert any(r["document_id"] == "wxmp:90001001" for r in fed_search["results"])
             fed_src = next(s for s in fed_search["_sources"] if s["document_id"] == "wxmp:90001001")
-            assert fed_src["identifier"] == "alphaengine:90001001"
+            assert fed_src["identifier"] == "wxmp:90001001"
             assert fed_src["publisher"] == "本分阿卓"
             assert fed_src["identity"] == "news"
             assert fed_src["private"] is True
@@ -575,35 +618,39 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
     asyncio.run(_exercise())
 
 
-def test_wechat_mp_readonly_empty_db_never_creates_sqlite(
+def test_wechat_mp_readonly_missing_db_health_unavailable_and_empty_db_returns_empty(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _reset_env(monkeypatch)
-    monkeypatch.setenv("APP_ENV", "core")
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
     monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
     monkeypatch.setenv("DALTON_PLUGIN_WECHAT_MP_ENABLED", "1")
 
     empty_root = tmp_path / "empty_research_home"
     cfg = ResearchHostConfig(
         data_root=empty_root,
+        code_root=CODE_ROOT,
         mcp_token="test-mcp-token",
         admin_token="test-admin-token",
-        profile=DeploymentProfile.CORE,
+        profile=DeploymentProfile.EVERFLOW,
     )
     rt = ResearchHostRuntime(cfg)
     app = create_app(runtime=rt)
     headers = {"Authorization": "Bearer test-mcp-token"}
 
-    async def _exercise() -> None:
+    async def _exercise_missing() -> None:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://127.0.0.1:8951",
         ) as client:
+            # Missing index: list reports source_missing error so health probes mark unavailable
             code, res_list = await _mcp_call(client, "/mcp/wechat-mp", headers, "list", {"limit": 5}, 1)
             assert code == 200
-            assert res_list["ok"] is True
-            assert res_list["status"] == "empty"
+            assert res_list["ok"] is False
+            assert res_list["status"] == "source_missing"
+            assert "索引不存在" in res_list["error"]
             assert res_list["results"] == []
 
             code, res_search = await _mcp_call(
@@ -630,8 +677,66 @@ def test_wechat_mp_readonly_empty_db_never_creates_sqlite(
             assert res_read["ok"] is False
             assert res_read["status"] == "not_found"
 
-    asyncio.run(_exercise())
+            # Health probe marks wechat-mp unavailable when index file does not exist
+            async def _http_rh_caller(
+                conn_id: str,
+                op_name: str,
+                args: dict[str, Any],
+                *,
+                timeout_s: float = 10.0,
+            ) -> dict[str, Any]:
+                _ = timeout_s
+                if conn_id == "wechat-mp":
+                    _, payload = await _mcp_call(client, "/mcp/wechat-mp", headers, op_name, dict(args), 98)
+                    return payload
+                return {"ok": True, "results": [{"document_id": f"{conn_id}:1", "date": "2026-12-01"}]}
+
+            async def _fake_bridge_caller(
+                tool_name: str,
+                args: dict[str, Any],
+                *,
+                timeout_s: float = 10.0,
+            ) -> dict[str, Any]:
+                _ = (tool_name, args, timeout_s)
+                return {"ok": True, "results": [{"document_id": "bridge:1", "date": "2026-12-01"}]}
+
+            async def _ok_probe(*, timeout_s: float = 10.0) -> dict[str, Any]:
+                _ = timeout_s
+                return {"latest_date": "2026-12-01"}
+
+            summary = await data_map_health.run_all_health_checks(
+                bridge_caller=_fake_bridge_caller,
+                research_host_caller=_http_rh_caller,
+                web_search_prober=_ok_probe,
+                x_search_prober=_ok_probe,
+                market_quote_prober=_ok_probe,
+                sec_filings_prober=_ok_probe,
+                persist=False,
+            )
+            by_id = {row["source_id"]: row for row in summary["results"]}
+            assert by_id["wechat-mp"]["status"] == "unavailable"
+
+    asyncio.run(_exercise_missing())
     assert not (empty_root / "state" / "wechat-mp" / "index.sqlite").exists()
+
+    # Once the index DB exists but has 0 matching rows, list returns ok=True, status='empty'
+    store_mod = _load_plugin_module("test_wxmp_empty_db_store", "store.py")
+    with store_mod.Store(root=empty_root, code_root=CODE_ROOT).connect(write=True):
+        pass
+    assert (empty_root / "state" / "wechat-mp" / "index.sqlite").is_file()
+
+    async def _exercise_initialized_empty() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8951",
+        ) as client:
+            code, res_list = await _mcp_call(client, "/mcp/wechat-mp", headers, "list", {"limit": 5}, 4)
+            assert code == 200
+            assert res_list["ok"] is True
+            assert res_list["status"] == "empty"
+            assert res_list["results"] == []
+
+    asyncio.run(_exercise_initialized_empty())
 
 
 def test_unmounted_or_disabled_leaves_core_unchanged(
@@ -693,33 +798,29 @@ def test_unmounted_or_disabled_leaves_core_unchanged(
     assert "dalton_wechat_mp" not in extra_trusted_provenance_servers()
 
 
-def test_federated_sources_dedup_with_online_alphaengine(
+def test_unmounted_federated_tmtb_and_funda_keep_document_id_identifier(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Online AlphaEngine and local wechat-mp hitting the same doc_id deduplicate to one `_sources` item."""
+    """Without extra plugins mounted, TMTB and FUNDA federated `_sources.identifier` stay `tmtb:` / `funda:`."""
     from src.dalton.capabilities import CapabilityId
 
     _reset_env(monkeypatch)
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
-    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-
-    data_root = tmp_path / "dedup_home"
-    _seed_wechat_mp_db(data_root)
 
     rt = ResearchHostRuntime(
         ResearchHostConfig(
-            data_root=data_root,
-            code_root=CODE_ROOT,
+            data_root=tmp_path / "unmounted_fed_home",
             mcp_token="tok",
             admin_token="adm",
             profile=DeploymentProfile.EVERFLOW,
         )
     )
+    assert rt.loaded_extra_plugin_connectors == []
+    assert "wechat-mp" not in rt.registry.connectors
 
-    async def _fake_ae_leg(
+    async def _fake_tmtb_leg(
         query: str,
         start: str | None,
         end: str | None,
@@ -731,41 +832,132 @@ def test_federated_sources_dedup_with_online_alphaengine(
         return {
             "ok": True,
             "status": "ok",
-            "count": 1,
-            "results": [{"doc_id": "90001001", "title": "GB200 液冷与光模块产业链深度拆解"}],
-            "_sources": [
+            "results": [
                 {
-                    "document_id": "alphaengine:90001001",
-                    "identifier": "alphaengine:90001001",
-                    "route": "alphaengine",
-                    "source_type": "research_doc",
-                    "identity": "news",
-                    "detail": "news",
-                    "publisher": "本分阿卓",
-                    "title": "GB200 液冷与光模块产业链深度拆解",
-                    "as_of": "2026-12-01",
-                    "private": True,
+                    "document_id": "tmtb:778899",
+                    "canonical_id": "alphaengine:778899",
+                    "source": "tmtb",
+                    "original_source": "TMTB",
+                    "title": "TMTB 算力跟踪",
+                    "date": "2026-12-01",
+                }
+            ],
+        }
+
+    async def _fake_funda_leg(
+        query: str,
+        start: str | None,
+        end: str | None,
+        limit: int,
+        params: dict[str, Any],
+        caller_key: str,
+    ) -> dict[str, Any]:
+        _ = (query, start, end, limit, params, caller_key)
+        return {
+            "ok": True,
+            "status": "ok",
+            "results": [
+                {
+                    "document_id": "funda:42",
+                    "canonical_id": "https://fundaai.substack.com/p/demo-42",
+                    "url": "https://fundaai.substack.com/p/demo-42",
+                    "source": "funda-ai",
+                    "original_source": "FUNDA AI",
+                    "title": "FUNDA AI 拆解",
+                    "date": "2026-12-01",
                 }
             ],
         }
 
     rt.registry.register_federated_source(
-        "alphaengine",
-        CapabilityId.ALPHAENGINE,
-        search_fn=_fake_ae_leg,
-        top_level_block=True,
-        fuse_local=False,
+        "tmtb",
+        CapabilityId.TMTB,
+        search_fn=_fake_tmtb_leg,
+        prefixes=("tmtb",),
+        top_level_block=False,
+        fuse_local=True,
+        provenance_identity="internal_note",
+    )
+    rt.registry.register_federated_source(
+        "funda-ai",
+        CapabilityId.FUNDA_AI,
+        search_fn=_fake_funda_leg,
+        prefixes=("funda",),
+        top_level_block=False,
+        fuse_local=True,
         provenance_identity="internal_note",
     )
 
     res = asyncio.run(
         rt.federated_connector.call_tool(
             "search",
-            {"query": "液冷", "params": {"sources": ["alphaengine", "wechat-mp"]}},
-            active_caps=frozenset({CapabilityId.ALPHAENGINE}),
+            {"query": "算力", "params": {"sources": ["tmtb", "funda-ai"]}},
+            active_caps=frozenset({CapabilityId.TMTB, CapabilityId.FUNDA_AI}),
         )
     )
     assert res["ok"] is True
-    matching = [s for s in res["_sources"] if s["identifier"] == "alphaengine:90001001"]
-    assert len(matching) == 1
+    by_doc = {s["document_id"]: s for s in res["_sources"]}
+    assert by_doc["tmtb:778899"]["identifier"] == "tmtb:778899"
+    assert by_doc["funda:42"]["identifier"] == "funda:42"
+
+
+def test_run_wechat_mp_sync_env_file_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`run_wechat_mp_sync.py` loads env files before `setdefault` so host env overrides repo defaults."""
+    import os
+    from types import SimpleNamespace
+
+    _reset_env(monkeypatch)
+    custom_code = tmp_path / "custom_runtime"
+    custom_plugins = tmp_path / "custom_plugins"
+    host_env_file = tmp_path / "research-host.env"
+    host_env_file.write_text(
+        f"DALTON_RESEARCH_CODE={custom_code}\nDALTON_EXTRA_PLUGINS_DIR={custom_plugins}\n",
+        encoding="utf-8",
+    )
+    repo_env_file = tmp_path / "repo.env"
+    repo_env_file.write_text("DALTON_RESEARCH_CODE=/should/not/override\n", encoding="utf-8")
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_ENV_FILE", str(host_env_file))
+    monkeypatch.setenv("DALTON_REPO_ENV_FILE", str(repo_env_file))
+
+    entry_path = REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "run_wechat_mp_sync.py"
+    spec = importlib.util.spec_from_file_location("test_run_wechat_mp_sync_mod", entry_path)
+    assert spec is not None and spec.loader is not None
+    entry_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(entry_mod)
+
+    observed: dict[str, str] = {}
+
+    class _StubLoader:
+        def exec_module(self, mod: Any) -> None:
+            def _stub_main(argv: list[str] | None = None) -> int:
+                _ = argv
+                observed["DALTON_RESEARCH_CODE"] = os.environ.get("DALTON_RESEARCH_CODE", "")
+                observed["DALTON_EXTRA_PLUGINS_DIR"] = os.environ.get("DALTON_EXTRA_PLUGINS_DIR", "")
+                return 0
+
+            mod.main = _stub_main
+
+    monkeypatch.setattr(
+        entry_mod.importlib.util,
+        "spec_from_file_location",
+        lambda name, path: SimpleNamespace(loader=_StubLoader()),
+    )
+    monkeypatch.setattr(
+        entry_mod.importlib.util,
+        "module_from_spec",
+        lambda _spec: SimpleNamespace(),
+    )
+
+    try:
+        rc = entry_mod.main([])
+    finally:
+        os.environ.pop("DALTON_RESEARCH_CODE", None)
+        os.environ.pop("DALTON_EXTRA_PLUGINS_DIR", None)
+    assert rc == 0
+    assert observed["DALTON_RESEARCH_CODE"] == str(custom_code)
+    assert observed["DALTON_EXTRA_PLUGINS_DIR"] == str(custom_plugins)
 
