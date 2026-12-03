@@ -1695,7 +1695,8 @@ class TestReviewRound2Fixes:
     ) -> None:
         """Item 3: concurrent submissions for same account cannot bypass concurrency cap."""
         home_ws_id = str(uuid4())
-        # External concurrency cap is 2; start with 1 active run so only 1 of 2 concurrent calls fits.
+        # Pin the external cap at 2; start with 1 active run so only 1 of 2 concurrent calls fits.
+        monkeypatch.setitem(guards._TASK_MAX_CONCURRENT, "external", 2)
         active_runs: list[dict[str, Any]] = [{"conversation_response_id": str(uuid4())}]
         mcp_env["open_runs_mock"].side_effect = lambda _uid: list(active_runs)
         monkeypatch.setattr(guards, "_TASK_LOCK_POLL_SECONDS", 0.01)

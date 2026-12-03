@@ -1140,7 +1140,8 @@ class TestRunCompanyModel:
         existing_tid = str(uuid4())
         existing_rid = str(uuid4())
 
-        # 1) External account hits active task concurrency cap (kind="task" -> max 2).
+        # 1) External account hits active task concurrency cap (pinned at 2 here).
+        monkeypatch.setitem(guards._TASK_MAX_CONCURRENT, "external", 2)
         mcp_env["open_runs_mock"].return_value = [{"id": "r1"}, {"id": "r2"}]
         tokens = _bind_principal(user_id="ext-user-1", scopes=("agent:run",))
         try:
