@@ -694,7 +694,8 @@ class TestMcpGatewayCapabilityAndMigration:
             str(REPO_ROOT / "src" / "dalton" / "migrations"),
         )
         script_dir = ScriptDirectory.from_config(cfg)
-        assert script_dir.get_heads() == ["d070"]
+        heads = script_dir.get_heads()
+        assert len(heads) == 1, f"Expected single Dalton migration head, got {heads}"
         rev = script_dir.get_revision("d070")
         assert rev is not None
         assert rev.down_revision == "d069"

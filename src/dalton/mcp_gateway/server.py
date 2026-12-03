@@ -124,6 +124,10 @@ def create_mcp_server() -> MCPServer:
             "grant_id": current_mcp_grant_id(),
         }
 
+    from src.dalton.mcp_gateway.agent_tools import register_agent_tools
+
+    register_agent_tools(server)
+
     return server
 
 
