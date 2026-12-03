@@ -419,7 +419,7 @@ async def task_dispatch_admission(
             await _release_redis_lock(redis_client, lock_key, lock_token)
 
 
-async def _enforce_rate_limits(
+async def _enforce_rate_limits_once(
     *,
     user_id: str,
     user_tier: str,
@@ -472,6 +472,7 @@ async def _enforce_rate_limits(
                 retryable=True,
                 retry_after_s=min_retry,
                 audit_status="rate_limited",
+                extra={"window": "minute"},
             )
 
         # 2. Kind-specific limits.
@@ -489,6 +490,7 @@ async def _enforce_rate_limits(
                     retryable=True,
                     retry_after_s=min_retry,
                     audit_status="rate_limited",
+                    extra={"window": "minute"},
                 )
             d_limit = _DATA_PER_DAY[bucket]
             d_count = await _incr_window(
@@ -518,6 +520,7 @@ async def _enforce_rate_limits(
                     retryable=True,
                     retry_after_s=min_retry,
                     audit_status="rate_limited",
+                    extra={"window": "minute"},
                 )
             d_limit = (
                 _external_paid_daily_limit()
@@ -562,6 +565,36 @@ async def _enforce_rate_limits(
                 audit_status="rate_limited",
             ) from exc
 
+
+
+# A per-minute limit waits for the next window instead of failing, while the
+# wait still fits in the tool's 28-second budget; daily quotas and the task
+# concurrency cap answer at once (user decision 12-03).
+_MINUTE_QUEUE_MAX_WAIT_S: float = 20.0
+
+
+async def _enforce_rate_limits(
+    *,
+    user_id: str,
+    user_tier: str,
+    kind: ToolKind,
+    include_task_admission: bool = True,
+) -> None:
+    for attempt in range(2):
+        try:
+            await _enforce_rate_limits_once(
+                user_id=user_id,
+                user_tier=user_tier,
+                kind=kind,
+                include_task_admission=include_task_admission,
+            )
+            return
+        except McpToolError as exc:
+            window = (exc.extra or {}).get("window")
+            wait_s = float(exc.retry_after_s or 0)
+            if attempt or window != "minute" or wait_s > _MINUTE_QUEUE_MAX_WAIT_S:
+                raise
+            await asyncio.sleep(wait_s + 0.2)
 
 def hash_text_for_audit(value: str | None) -> dict[str, Any] | None:
     """Summarize sensitive text (prompt, search query, file path) as length + hash only."""
