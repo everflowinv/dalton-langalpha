@@ -53,13 +53,16 @@ from src.llms.error_classification import (
     DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS,  # DALTON-HOOK(quota-exhaustion)
     UnfinishedReplyError,
     extract_status_code,
+    has_streamed_output,  # DALTON-HOOK(antigravity-capacity-retry)
     is_context_overflow,
     is_mid_stream_error,
     is_retryable_error,
     is_stalled_stream,
+    model_call_has_emitted_output,  # DALTON-HOOK(antigravity-capacity-retry)
     quota_exhaustion_seconds,  # DALTON-HOOK(quota-exhaustion)
     refuses_input,
     sdk_status_code,  # DALTON-HOOK(quota-exhaustion)
+    track_model_call_output,  # DALTON-HOOK(antigravity-capacity-retry)
 )
 from src.llms.provider_errors import is_terminal_refusal
 from src.llms.input_transformations import (
@@ -88,6 +91,35 @@ logger = structlog.get_logger(__name__)
 RESILIENCE_TRACE_ATTR = "__model_resilience__"
 
 _ERROR_SUMMARY_MAX_CHARS = 300
+
+# DALTON-HOOK(antigravity-capacity-retry): Antigravity 503 capacity backoff bounds
+# layered onto initial_delay / backoff_factor / max_delay (~5s, 15s, 30s; <= 60s total).
+_ANTIGRAVITY_CAPACITY_MIN_INITIAL_DELAY = 5.0
+_ANTIGRAVITY_CAPACITY_MIN_BACKOFF_FACTOR = 3.0
+_ANTIGRAVITY_CAPACITY_MAX_STEP_DELAY = 30.0
+_ANTIGRAVITY_CAPACITY_MAX_TOTAL_WAIT_S = 60.0
+
+
+def _is_antigravity_capacity_error(exc: BaseException) -> bool:  # DALTON-HOOK(antigravity-capacity-retry)
+    try:
+        from src.dalton.llm.providers.antigravity.client import (
+            is_antigravity_capacity_error,
+        )
+
+        return is_antigravity_capacity_error(exc)
+    except Exception:
+        return False
+
+
+def _is_cancellation_or_turn_timeout(exc: BaseException) -> bool:  # DALTON-HOOK(antigravity-capacity-retry)
+    try:
+        from langgraph.errors import GraphBubbleUp, NodeCancelledError, NodeTimeoutError
+
+        if isinstance(exc, (GraphBubbleUp, NodeCancelledError, NodeTimeoutError)):
+            return True
+    except Exception:
+        pass
+    return type(exc).__name__ == "TurnTimeLimitError"
 
 _QUOTA_EXHAUSTED_REDIS_PREFIX = "dalton:quota_exhausted"
 _HKT = ZoneInfo("Asia/Hong_Kong")
@@ -1003,19 +1035,57 @@ class ModelResilienceMiddleware(AgentMiddleware):
         except TypeError:
             return req
 
-    def _calculate_delay(self, retry_number: int) -> float:
+    def _calculate_delay(
+        self, retry_number: int, *, capacity_backoff: bool = False  # DALTON-HOOK(antigravity-capacity-retry)
+    ) -> float:
         # Local copy of langchain.agents.middleware._retry.calculate_delay
         # (private module — not imported to survive library refactors).
-        if self.backoff_factor == 0.0:
-            delay = self.initial_delay
+        initial = self.initial_delay
+        factor = self.backoff_factor
+        cap = self.max_delay
+        if capacity_backoff:  # DALTON-HOOK(antigravity-capacity-retry)
+            initial = max(initial, _ANTIGRAVITY_CAPACITY_MIN_INITIAL_DELAY) if initial > 0 else 0.0
+            factor = max(factor, _ANTIGRAVITY_CAPACITY_MIN_BACKOFF_FACTOR) if factor > 0 else 0.0
+            cap = min(cap, _ANTIGRAVITY_CAPACITY_MAX_STEP_DELAY)
+        if factor == 0.0:
+            delay = initial
         else:
-            delay = self.initial_delay * (self.backoff_factor**retry_number)
-        delay = min(delay, self.max_delay)
+            delay = initial * (factor**retry_number)
+        delay = min(delay, cap)
         if self.jitter and delay > 0:
             jitter_amount = delay * 0.25
             delay += random.uniform(-jitter_amount, jitter_amount)
             delay = max(0, delay)
+            if capacity_backoff:  # DALTON-HOOK(antigravity-capacity-retry)
+                delay = min(delay, cap)
         return delay
+
+    @staticmethod
+    def _turn_deadline_remaining_s() -> float | None:  # DALTON-HOOK(antigravity-capacity-retry)
+        """Seconds left until the run's wall-clock deadline, or None when untimed."""
+        try:
+            from langgraph.config import get_config
+            from ptc_agent.agent.middleware.runtime_context.turn import TURN_DEADLINE_KEY
+
+            configurable = get_config().get("configurable") or {}
+        except Exception:
+            return None
+        deadline = configurable.get(TURN_DEADLINE_KEY)
+        if isinstance(deadline, (int, float)) and not isinstance(deadline, bool):
+            return float(deadline) - time.time()
+        return None
+
+    def _fits_capacity_retry_budget(  # DALTON-HOOK(antigravity-capacity-retry)
+        self, delay: float, waited_s: float
+    ) -> bool:
+        """Whether another Antigravity 503 backoff fits inside the 60s wait cap and turn deadline."""
+        remaining_wait_s = _ANTIGRAVITY_CAPACITY_MAX_TOTAL_WAIT_S - waited_s
+        if remaining_wait_s <= 0 or delay > remaining_wait_s:
+            return False
+        remaining_s = self._turn_deadline_remaining_s()
+        if remaining_s is not None and (remaining_s <= 0 or delay >= remaining_s):
+            return False
+        return True
 
     @staticmethod
     def _emit(payload: dict[str, Any]) -> None:
@@ -1040,13 +1110,24 @@ class ModelResilienceMiddleware(AgentMiddleware):
     ) -> None:
         # ``attempt`` counts calls that have failed so far; the retry about to
         # happen is attempt + 1 of max_retries + 1 total.
+        error_summary = _summarize_error(exc)
+        # DALTON-HOOK(antigravity-capacity-retry): log retry attempts so backoff waits are visible in server logs.
+        logger.warning(
+            "[ModelResilience] Retrying model call",
+            model=model,
+            attempt=attempt,
+            max_retries=self.max_retries,
+            status_code=status_code,
+            delay_seconds=round(delay, 2),
+            error=error_summary,
+        )
         self._emit(
             {
                 "type": "model_retry",
                 "model": model,
                 "attempt": attempt,
                 "max_retries": self.max_retries,
-                "error": _summarize_error(exc),
+                "error": error_summary,
                 "status_code": status_code,
                 "delay_seconds": round(delay, 2),
             }
@@ -1139,9 +1220,9 @@ class ModelResilienceMiddleware(AgentMiddleware):
             # primary error still surfaces, just without the trace.
             pass
         logger.warning(
-            "[ModelResilience] All models exhausted"
-            if raised is None
-            else "[ModelResilience] Context overflow, left to compaction",
+            "[ModelResilience] Context overflow, left to compaction"
+            if raised is not None and self._hands_up(raised)
+            else "[ModelResilience] All models exhausted",
             primary_model=primary.model,
             attempted=[r.model for r in records],
         )
@@ -1250,6 +1331,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
         request: ModelRequest,
         *,
         primary_skipped: bool | None = None,
+        raised: Exception | None = None,  # DALTON-HOOK(antigravity-capacity-retry)
     ) -> NoReturn:
         """The total-exhaustion raise, quota-aware.
 
@@ -1274,6 +1356,19 @@ class ModelResilienceMiddleware(AgentMiddleware):
             refusal, status = self._build_benched_refusal(primary_name, remembered)
             primary = _AttemptRecord(primary_name, refusal, status, 0)
             return self._raise_exhausted([primary])
+        # DALTON-HOOK(antigravity-capacity-retry): when a fallback Antigravity model
+        # already emitted output (e.g. MAX_TOKENS continuation or mid-stream) and then
+        # hit a capacity 503, report that 503 instead of an earlier primary 429.
+        if (
+            raised is None
+            and records
+            and _is_antigravity_capacity_error(records[-1].exc)
+            and (
+                has_streamed_output(records[-1].exc)
+                or model_call_has_emitted_output()
+            )
+        ):
+            raised = records[-1].exc
         if records and candidates:
             primary_name, primary_client = candidates[0]
             was_skipped = (
@@ -1288,8 +1383,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 if benched is not None and self._quota_skipped(primary_name, eff_primary):
                     refusal, status = self._build_benched_refusal(primary_name, benched)
                     primary = _AttemptRecord(primary_name, refusal, status, 0)
-                    return self._raise_exhausted([primary, *records])
-        return self._raise_exhausted(records)
+                    return self._raise_exhausted([primary, *records], raised)
+        return self._raise_exhausted(records, raised)
 
     def _raise_overflow(self, records: list[_AttemptRecord], exc: Exception) -> NoReturn:
         """Hand an overflow up to compaction, which sits outside this middleware.
@@ -2348,6 +2443,12 @@ class ModelResilienceMiddleware(AgentMiddleware):
 
     def _classify(self, exc: Exception) -> tuple[int | None, bool]:
         status = extract_status_code(exc)
+        # DALTON-HOOK(antigravity-capacity-retry): Antigravity 503 capacity/UNAVAILABLE errors
+        # retry in place only before any output has been emitted to the user.
+        if _is_antigravity_capacity_error(exc):
+            return 503, not (
+                has_streamed_output(exc) or model_call_has_emitted_output()
+            )
         # DALTON-HOOK(quota-exhaustion): real HTTP 5xx is always a transient upstream error
         # and stays retryable on the primary model even if headers/body contain quota hints
         # (including xAI/Grok billing prose like "usage balance exhausted").
@@ -2438,7 +2539,13 @@ class ModelResilienceMiddleware(AgentMiddleware):
         ):
             retryable = False
         if retryable and attempts <= self.max_retries:
-            return status, _Recovery(delay=self._calculate_delay(attempts - 1))
+            # DALTON-HOOK(antigravity-capacity-retry): apply capacity backoff schedule for Antigravity 503 UNAVAILABLE.
+            return status, _Recovery(
+                delay=self._calculate_delay(
+                    attempts - 1,
+                    capacity_backoff=_is_antigravity_capacity_error(exc),
+                )
+            )
         missing_item = status == 404 and refuses_input(exc)
         if (
             not escalated
@@ -2494,6 +2601,14 @@ class ModelResilienceMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
+        with track_model_call_output():  # DALTON-HOOK(antigravity-capacity-retry)
+            return self._wrap_model_call_inner(request, handler)
+
+    def _wrap_model_call_inner(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelCallResult:
         # Sync twin of awrap_model_call. Unused in production (the graph is
         # only driven async) — time.sleep here would stall an event loop.
         request = _keep_unsent(request)
@@ -2503,6 +2618,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
         # when it declared none), and the refusal compaction is handed.
         refused_at: float | None = None
         overflow: Exception | None = None
+        capacity_wait_s = 0.0  # DALTON-HOOK(antigravity-capacity-retry)
 
         tried_any = False
         primary_skipped = False
@@ -2527,6 +2643,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
             if index > 0:  # DALTON-HOOK(model-fallback-identity)
                 req = self._with_fallback_identity(req, request, name, req.model)
             attempts = 0
+            in_capacity_backoff = False  # DALTON-HOOK(antigravity-capacity-retry)
             escalated = False
             stripped: list[str] = []
             while True:
@@ -2537,9 +2654,12 @@ class ModelResilienceMiddleware(AgentMiddleware):
                     _refuse_unfinished(response)
                     return self._answered(response, name, index, request, stripped)
                 except Exception as exc:
+                    if in_capacity_backoff and _is_cancellation_or_turn_timeout(exc):  # DALTON-HOOK(antigravity-capacity-retry)
+                        raise
                     status, recovery = self._decide(
                         exc, attempts, req, escalated=escalated
                     )
+                    is_capacity_503 = _is_antigravity_capacity_error(exc)  # DALTON-HOOK(antigravity-capacity-retry)
                     # DALTON-HOOK(quota-exhaustion): a quota refusal whose
                     # reset horizon outlasts every backoff this run could wait
                     # gives up on the candidate now, however retryable a 429
@@ -2553,6 +2673,11 @@ class ModelResilienceMiddleware(AgentMiddleware):
                     benched = horizon is not None and horizon > self._retry_budget_s()
                     if benched:
                         recovery = None
+                    if recovery is not None and is_capacity_503:  # DALTON-HOOK(antigravity-capacity-retry)
+                        if not self._fits_capacity_retry_budget(
+                            recovery.delay, capacity_wait_s
+                        ):
+                            recovery = None
                     if recovery is None:
                         if benched and frozen_refusal is not None:
                             try:
@@ -2575,14 +2700,21 @@ class ModelResilienceMiddleware(AgentMiddleware):
                             refused_at = max(refused_at or 0, _window(req.model) or math.inf)
                         break
                     self._emit_retry(name, attempts, exc, status, recovery.delay)
+                    if is_capacity_503:  # DALTON-HOOK(antigravity-capacity-retry)
+                        in_capacity_backoff = True
                     if recovery.request is not None:
                         stripped = _stripped_ids(req.messages, recovery.request.messages)
                         req, escalated = recovery.request, True
                     elif recovery.delay > 0:
+                        if is_capacity_503:  # DALTON-HOOK(antigravity-capacity-retry)
+                            capacity_wait_s += recovery.delay
                         time.sleep(recovery.delay)
                     continue
             # DALTON-HOOK(budget-gate): do not initiate fallback when the budget lease is exhausted
             if self._credit_gate_exhausted():
+                break
+            # DALTON-HOOK(antigravity-capacity-retry): Antigravity 503 capacity errors never switch models.
+            if records and _is_antigravity_capacity_error(records[-1].exc):
                 break
             following = self._next_tried(request, candidates, index, refused_at)
             if following is not None:
@@ -2614,6 +2746,24 @@ class ModelResilienceMiddleware(AgentMiddleware):
         index: int,
     ) -> tuple[ModelCallResult | None, _AttemptRecord | None]:
         """Run one fallback candidate through OAuth 401 refresh, transient retry, and cooldown benching."""
+        with track_model_call_output(reuse_existing=True):  # DALTON-HOOK(antigravity-capacity-retry)
+            return await self._acall_single_candidate_inner(
+                request=request,
+                handler=handler,
+                name=name,
+                client=client,
+                index=index,
+            )
+
+    async def _acall_single_candidate_inner(  # DALTON-HOOK(quota-exhaustion)
+        self,
+        *,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+        name: str,
+        client: Any,
+        index: int,
+    ) -> tuple[ModelCallResult | None, _AttemptRecord | None]:
         req = request.override(model=client)
         base = req.model
         current = self._current_client(base)
@@ -2623,6 +2773,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
             req = self._with_fallback_identity(req, request, name, req.model)
         oauth_refreshed = False
         attempts = 0
+        capacity_wait_s = 0.0  # DALTON-HOOK(antigravity-capacity-retry)
+        in_capacity_backoff = False  # DALTON-HOOK(antigravity-capacity-retry)
         escalated = False
         stripped: list[str] = []
         while True:
@@ -2633,6 +2785,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 _refuse_unfinished(response)
                 return self._answered(response, name, index, request, stripped), None
             except Exception as exc:
+                if in_capacity_backoff and _is_cancellation_or_turn_timeout(exc):  # DALTON-HOOK(antigravity-capacity-retry)
+                    raise
                 if not oauth_refreshed and extract_status_code(exc) == 401:
                     oauth_refreshed = True
                     fresh = await self._refresh_oauth_client(base, req.model)
@@ -2644,6 +2798,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 status, recovery = self._decide(
                     exc, attempts, req, escalated=escalated
                 )
+                is_capacity_503 = _is_antigravity_capacity_error(exc)  # DALTON-HOOK(antigravity-capacity-retry)
                 now_epoch = time.time()
                 horizon, frozen_refusal, frozen_expires_at = self._evaluate_cooldown(
                     exc, now_epoch=now_epoch
@@ -2651,6 +2806,11 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 benched = horizon is not None and horizon > self._retry_budget_s()
                 if benched:
                     recovery = None
+                if recovery is not None and is_capacity_503:  # DALTON-HOOK(antigravity-capacity-retry)
+                    if not self._fits_capacity_retry_budget(
+                        recovery.delay, capacity_wait_s
+                    ):
+                        recovery = None
                 if recovery is None:
                     if benched and frozen_refusal is not None:
                         try:
@@ -2669,10 +2829,14 @@ class ModelResilienceMiddleware(AgentMiddleware):
                         )
                     return None, _AttemptRecord(name, exc, status, attempts)
                 self._emit_retry(name, attempts, exc, status, recovery.delay)
+                if is_capacity_503:  # DALTON-HOOK(antigravity-capacity-retry)
+                    in_capacity_backoff = True
                 if recovery.request is not None:
                     stripped = _stripped_ids(req.messages, recovery.request.messages)
                     req, escalated = recovery.request, True
                 elif recovery.delay > 0:
+                    if is_capacity_503:  # DALTON-HOOK(antigravity-capacity-retry)
+                        capacity_wait_s += recovery.delay
                     await asyncio.sleep(recovery.delay)
                 continue
 
@@ -2749,6 +2913,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 records.append(failed_rec)
                 if self._credit_gate_exhausted() or self._hands_up(failed_rec.exc):
                     return None
+                if _is_antigravity_capacity_error(failed_rec.exc):  # DALTON-HOOK(antigravity-capacity-retry)
+                    return None
                 if is_quota_or_auth_switch_trigger(failed_rec.exc):
                     current_name = cand_name
                     current_client = cand_client
@@ -2761,6 +2927,14 @@ class ModelResilienceMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
+        with track_model_call_output():  # DALTON-HOOK(antigravity-capacity-retry)
+            return await self._awrap_model_call_inner(request, handler)
+
+    async def _awrap_model_call_inner(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelCallResult:
         request = _keep_unsent(request)
         candidates = self._candidates(request)
         records: list[_AttemptRecord] = []
@@ -2768,6 +2942,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
         # when it declared none), and the refusal compaction is handed.
         refused_at: float | None = None
         overflow: Exception | None = None
+        capacity_wait_s = 0.0  # DALTON-HOOK(antigravity-capacity-retry)
 
         # DALTON-HOOK(quota-exhaustion): on subsequent steps of a channel chat turn that
         # already switched mid-turn, stay on the active $0 subscription fallback candidate.
@@ -2834,7 +3009,14 @@ class ModelResilienceMiddleware(AgentMiddleware):
                             0,
                         )
                     )
-                return self._raise_run_exhausted(records, candidates, request)
+                return self._raise_run_exhausted(
+                    records,
+                    candidates,
+                    request,
+                    raised=(  # DALTON-HOOK(antigravity-capacity-retry)
+                        active_exc if _is_antigravity_capacity_error(active_exc) else None
+                    ),
+                )
 
         tried_any = False
         primary_skipped = False
@@ -2867,6 +3049,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 req = self._with_fallback_identity(req, request, name, req.model)
             oauth_refreshed = False
             attempts = 0
+            in_capacity_backoff = False  # DALTON-HOOK(antigravity-capacity-retry)
             escalated = False
             stripped: list[str] = []
             while True:
@@ -2879,6 +3062,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
                         self._channel_quota_fallback.record_model_answered(name)
                     return self._answered(response, name, index, request, stripped)
                 except Exception as exc:
+                    if in_capacity_backoff and _is_cancellation_or_turn_timeout(exc):  # DALTON-HOOK(antigravity-capacity-retry)
+                        raise
                     if not oauth_refreshed and extract_status_code(exc) == 401:
                         oauth_refreshed = True
                         fresh = await self._refresh_oauth_client(base, req.model)
@@ -2892,6 +3077,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
                     status, recovery = self._decide(
                         exc, attempts, req, escalated=escalated
                     )
+                    is_capacity_503 = _is_antigravity_capacity_error(exc)  # DALTON-HOOK(antigravity-capacity-retry)
                     # DALTON-HOOK(quota-exhaustion): a quota refusal whose
                     # reset horizon outlasts every backoff this run could wait
                     # gives up on the candidate now, however retryable a 429
@@ -2905,6 +3091,11 @@ class ModelResilienceMiddleware(AgentMiddleware):
                     benched = horizon is not None and horizon > self._retry_budget_s()
                     if benched:
                         recovery = None
+                    if recovery is not None and is_capacity_503:  # DALTON-HOOK(antigravity-capacity-retry)
+                        if not self._fits_capacity_retry_budget(
+                            recovery.delay, capacity_wait_s
+                        ):
+                            recovery = None
                     if recovery is None:
                         if benched and frozen_refusal is not None:
                             try:
@@ -2927,14 +3118,21 @@ class ModelResilienceMiddleware(AgentMiddleware):
                             refused_at = max(refused_at or 0, _window(req.model) or math.inf)
                         break
                     self._emit_retry(name, attempts, exc, status, recovery.delay)
+                    if is_capacity_503:  # DALTON-HOOK(antigravity-capacity-retry)
+                        in_capacity_backoff = True
                     if recovery.request is not None:
                         stripped = _stripped_ids(req.messages, recovery.request.messages)
                         req, escalated = recovery.request, True
                     elif recovery.delay > 0:
+                        if is_capacity_503:  # DALTON-HOOK(antigravity-capacity-retry)
+                            capacity_wait_s += recovery.delay
                         await asyncio.sleep(recovery.delay)
                     continue
             # DALTON-HOOK(budget-gate): do not initiate fallback when the budget lease is exhausted
             if self._credit_gate_exhausted():
+                break
+            # DALTON-HOOK(antigravity-capacity-retry): Antigravity 503 capacity errors never switch models.
+            if records and _is_antigravity_capacity_error(records[-1].exc):
                 break
             following = await self._anext_tried(request, candidates, index, refused_at)
             if following is not None:

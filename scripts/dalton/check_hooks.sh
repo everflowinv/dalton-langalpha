@@ -680,6 +680,10 @@ ALLOWED_HOOKS=(
   # Lane 192: move workspace sharing entry out of ChatView top bar into the
   # sidebar workspace options menu while keeping ThreadGallery unchanged.
   "workspace-share-entry"
+  # Lane 201: Antigravity 503 No capacity available / UNAVAILABLE transient
+  # backoff retry in place (no model fallback, pre-output only, <= ~60s total,
+  # immediate stop on cancel/turn deadline, retry warning logs).
+  "antigravity-capacity-retry"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)
