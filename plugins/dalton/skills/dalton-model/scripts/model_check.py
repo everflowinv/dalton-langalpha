@@ -48,6 +48,8 @@ _EXCEL_ERRORS = (
     "#NUM!", "#NULL!", "#ERROR!", "#SPILL!", "#CALC!",
 )
 _ERROR_SHAPE = re.compile(r"^#(?:N/A|[A-Z0-9/]+[!?])$")
+_YOY_LABEL_RE = re.compile(r"(?:\byoy\b|y/y|y-o-y|同比)", re.IGNORECASE)
+_CHECK_ROW_LABEL_RE = re.compile(r"(?:\b(?:check|flag|status|test|alert|error|audit)\b|校验|核对|检查)", re.IGNORECASE)
 _SINGLE_ENGINE_LINE = "本轮复算只用一个引擎"
 _NAME_TOKEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_.]{1,})\b")
 _EXCEL_BUILTIN_FUNCS = frozenset({
@@ -583,6 +585,355 @@ def _formula_has_ref_literal(f_txt: str | None) -> bool:
     return "#REF!" in model_fingerprint._EXCEL_STR_RE.sub('""', str(f_txt)).upper()
 
 
+def _is_ratio_row_or_cell(
+    row_meta: dict[str, Any],
+    c_cell: dict[str, Any] | None,
+    b_cell: dict[str, Any] | None,
+    b_row_meta: dict[str, Any] | None = None,
+) -> bool:
+    for rm in (row_meta, b_row_meta):
+        if not rm:
+            continue
+        if rm.get("row_type") == "ratio" or rm.get("formula_hint_type") == "ratio" or rm.get("has_ratio_formula"):
+            return True
+        nf = rm.get("num_fmt")
+        if nf and model_fingerprint._RATIO_FMT_RE.search(str(nf)):
+            return True
+    for cell_d in (c_cell, b_cell):
+        if not cell_d:
+            continue
+        nf = (cell_d.get("role_norm") or {}).get("num_fmt")
+        if nf and model_fingerprint._RATIO_FMT_RE.search(str(nf)):
+            return True
+    if b_cell and model_fingerprint.is_ratio_formula(b_cell.get("formula")):
+        return True
+    return False
+
+
+def _baseline_has_peer_hist_actual_inputs(
+    b_sh: dict[str, Any] | None,
+    b_row_i: int,
+    col_kind: str,
+) -> bool:
+    if not b_sh or col_kind not in ("annual", "quarter"):
+        return False
+    b_lim = b_sh.get("line_item_map") or {}
+    b_rm = b_lim.get(str(b_row_i)) or {}
+    if b_rm.get("row_type") == "ratio" or b_rm.get("formula_hint_type") == "ratio" or b_rm.get("has_ratio_formula"):
+        return False
+    if b_rm.get("num_fmt") and model_fingerprint._RATIO_FMT_RE.search(str(b_rm["num_fmt"])):
+        return False
+    if "hist_actual_input_kinds" in b_rm:
+        return col_kind in (b_rm.get("hist_actual_input_kinds") or ())
+    b_cols = (b_sh.get("period_axis") or {}).get("columns") or {}
+    b_cells = b_sh.get("cells") or {}
+    for bc, bm in b_cols.items():
+        if bm.get("kind") != col_kind or bm.get("is_forecast"):
+            continue
+        cell_d = b_cells.get(f"{bc}{b_row_i}")
+        if cell_d and cell_d.get("category") == "input":
+            nf = str((cell_d.get("role_norm") or {}).get("num_fmt") or "")
+            if not model_fingerprint._RATIO_FMT_RE.search(nf):
+                return True
+    return False
+
+
+def _is_cell_blank(c_cells: dict[str, dict[str, Any]], coord_u: str) -> bool:
+    d = c_cells.get(coord_u)
+    return d is None or (d.get("formula") is None and d.get("cached_value") is None)
+
+
+def _cell_refs_target(
+    c_cells: dict[str, dict[str, Any]],
+    dep_coord_u: str,
+    sh_name: str,
+    target_coord_u: str,
+) -> bool:
+    d_cell = c_cells.get(dep_coord_u)
+    if not d_cell or d_cell.get("category") != "formula" or not d_cell.get("formula"):
+        return False
+    dep_refs = model_fingerprint.extract_formula_refs(str(d_cell["formula"]), sh_name)
+    return any(rsh == sh_name and rc.upper() == target_coord_u for rsh, rc in dep_refs)
+
+
+def _extract_same_col_sum_deps(
+    expr: str | None,
+    sh_name: str,
+    col_s: str,
+    row_i: int,
+) -> list[str]:
+    """Return unique same-column dependency coords if ``expr`` is a same-column SUM/SUBTOTAL or ``+`` aggregation."""
+    if not expr:
+        return []
+    up = str(expr).upper()
+    if "/" in up or "*" in up:
+        return []
+    col_u = col_s.upper()
+    refs = model_fingerprint.extract_formula_refs(expr, sh_name)
+    if len(refs) < 2:
+        return []
+    deps: list[str] = []
+    seen: set[str] = set()
+    for rsh, rcoord in refs:
+        if rsh != sh_name:
+            return []
+        rc_col, rc_row = coordinate_from_string(rcoord.upper())
+        if rc_col.upper() != col_u or rc_row == row_i:
+            return []
+        cu = rcoord.upper()
+        if cu not in seen:
+            seen.add(cu)
+            deps.append(cu)
+    if len(deps) < 2:
+        return []
+    has_sum_fn = bool(re.search(r"(?:SUM|SUBTOTAL)\s*\(", up))
+    if has_sum_fn or "+" in up:
+        return deps
+    return []
+
+
+def _has_usable_same_col_sum_structure(
+    b_formula: str | None,
+    sh_name: str,
+    old_col_s: str,
+    b_row_i: int,
+    cand_col_s: str,
+    cand_row_i: int,
+    cand_coord: str,
+    cm: dict[str, Any],
+    c_cells: dict[str, dict[str, Any]],
+    c_cols: dict[str, dict[str, Any]],
+    col_kind: str,
+) -> bool:
+    """Return True if a non-circular same-column subtotal formula is still usable in ``cand_col_s``.
+
+    1) Baseline formula itself is a same-column SUM/+ aggregation whose mapped candidate details are
+       not all blank and do not reverse-reference ``cand_coord``.
+    2) A peer historical actual column on this row uses a same-column SUM/+ aggregation whose
+       corresponding cells in ``cand_col_s`` are all populated and non-circular.
+    """
+    cand_col_u = cand_col_s.upper()
+    cand_u = cand_coord.upper()
+
+    base_sum_deps = _extract_same_col_sum_deps(b_formula, sh_name, old_col_s, b_row_i)
+    if base_sum_deps:
+        mapped_deps: list[str] = []
+        seen: set[str] = set()
+        for dep in base_sum_deps:
+            nc = model_edit.map_coord_str(cm, sh_name, dep)
+            if not nc:
+                continue
+            nc_u = nc.upper()
+            nc_col, nc_row = coordinate_from_string(nc_u)
+            if nc_col.upper() == cand_col_u and nc_row != cand_row_i and nc_u not in seen:
+                seen.add(nc_u)
+                mapped_deps.append(nc_u)
+        if mapped_deps:
+            has_reverse = any(_cell_refs_target(c_cells, dep, sh_name, cand_u) for dep in mapped_deps)
+            if not has_reverse and any(not _is_cell_blank(c_cells, dep) for dep in mapped_deps):
+                return True
+
+    for pc, pm in c_cols.items():
+        pc_u = pc.upper()
+        if pc_u == cand_col_u or pm.get("kind") != col_kind or pm.get("is_forecast"):
+            continue
+        pcell = c_cells.get(f"{pc_u}{cand_row_i}")
+        if not pcell or pcell.get("category") != "formula" or not pcell.get("formula"):
+            continue
+        p_sum_deps = _extract_same_col_sum_deps(str(pcell["formula"]), sh_name, pc_u, cand_row_i)
+        if not p_sum_deps:
+            continue
+        target_deps = [f"{cand_col_u}{coordinate_from_string(d)[1]}" for d in p_sum_deps]
+        if all(not _is_cell_blank(c_cells, td) for td in target_deps):
+            if not any(_cell_refs_target(c_cells, td, sh_name, cand_u) for td in target_deps):
+                return True
+    return False
+
+
+def _same_col_deps_missing_or_reversed(
+    b_formula: str | None,
+    sh_name: str,
+    old_col_s: str,
+    b_row_i: int,
+    cand_col_s: str,
+    cand_row_i: int,
+    cand_coord: str,
+    cm: dict[str, Any],
+    c_cells: dict[str, dict[str, Any]],
+) -> bool:
+    """Return True when baseline same-column dependencies are all blank in candidate or
+    form a reverse dependency with cand_coord."""
+    if not b_formula:
+        return False
+    old_col_u = old_col_s.upper()
+    cand_col_u = cand_col_s.upper()
+    cand_u = cand_coord.upper()
+    refs = model_fingerprint.extract_formula_refs(b_formula, sh_name)
+    mapped_deps: list[str] = []
+    seen: set[str] = set()
+    for rsh, rcoord in refs:
+        if rsh != sh_name:
+            continue
+        rc_col, rc_row = coordinate_from_string(rcoord.upper())
+        if rc_col.upper() != old_col_u or rc_row == b_row_i:
+            continue
+        nc = model_edit.map_coord_str(cm, sh_name, rcoord.upper())
+        if not nc:
+            continue
+        nc_u = nc.upper()
+        nc_col, nc_row = coordinate_from_string(nc_u)
+        if nc_col.upper() == cand_col_u and nc_row != cand_row_i and nc_u not in seen:
+            seen.add(nc_u)
+            mapped_deps.append(nc_u)
+    if not mapped_deps:
+        return False
+
+    if all(_is_cell_blank(c_cells, dep) for dep in mapped_deps):
+        return True
+    return any(_cell_refs_target(c_cells, dep, sh_name, cand_u) for dep in mapped_deps)
+
+
+def _is_same_row_continuation_formula(
+    b_formula: str | None,
+    sh_name: str,
+    old_col_s: str,
+    b_row_i: int,
+) -> bool:
+    """Return True when baseline formula is a same-row carry-forward assumption (e.g. =BS185, =BT142+0.7%)."""
+    if not b_formula:
+        return False
+    if "*" in b_formula or "/" in b_formula:
+        return False
+    refs = model_fingerprint.extract_formula_refs(b_formula, sh_name)
+    if not refs:
+        return False
+    old_ci = column_index_from_string(old_col_s.upper())
+    for rsh, rcoord in refs:
+        if rsh != sh_name:
+            return False
+        rc_col, rc_row = coordinate_from_string(rcoord.upper())
+        if rc_row != b_row_i or column_index_from_string(rc_col.upper()) >= old_ci:
+            return False
+    return True
+
+
+def _is_positive_amount_formula_user(
+    res_coord: str,
+    res_row: int,
+    res_formula: str,
+    cand_u: str,
+    sh_name: str,
+    c_cells: dict[str, dict[str, Any]],
+    c_lim: dict[str, dict[str, Any]],
+) -> bool:
+    """Return True when ``res_coord`` is an amount/result formula positively computing from ``cand_u``,
+    excluding validation/check formulas (e.g. ``=IF(...,"OK","CHECK")``) and ratio rows."""
+    res_cell = c_cells.get(res_coord) or {}
+    if isinstance(res_cell.get("cached_value"), str):
+        return False
+    res_rm = c_lim.get(str(res_row)) or {}
+    res_lbl = str(res_rm.get("label") or "")
+    if _CHECK_ROW_LABEL_RE.search(res_lbl):
+        return False
+    if _is_ratio_row_or_cell(res_rm, res_cell, None):
+        return False
+    # Exclude string-returning check formulas such as =IF(ABS(L10-0.18)<0.01,"OK","CHECK")
+    if re.search(r'"[^"]*"', res_formula):
+        return False
+    f_no_str = model_fingerprint._EXCEL_STR_RE.sub('""', res_formula).upper()
+    if not any(op in f_no_str for op in ("*", "+", "-", "/")):
+        return False
+    res_refs = model_fingerprint.extract_formula_refs(res_formula, sh_name)
+    return any(rsh == sh_name and rc.upper() == cand_u for rsh, rc in res_refs)
+
+
+def _check_forecast_driver_input_transition(
+    b_formula: str | None,
+    sh_name: str,
+    old_col_s: str,
+    b_row_i: int,
+    cand_col_s: str,
+    cand_row_i: int,
+    cand_coord: str,
+    col_meta: dict[str, Any],
+    row_meta: dict[str, Any],
+    b_row_meta: dict[str, Any],
+    b_cell: dict[str, Any],
+    is_ratio_row: bool,
+    c_cells: dict[str, dict[str, Any]],
+    c_lim: dict[str, dict[str, Any]],
+    c_cols: dict[str, dict[str, Any]],
+    cand_col_formulas: dict[str, list[tuple[str, int, str]]],
+) -> tuple[bool, str | None]:
+    """Validate forecast formula -> driver_input transitions (continuation or ratio direction switch).
+
+    Returns ``(is_allowed, custom_error_message_or_none)``.
+    """
+    if not b_formula:
+        return False, None
+    cand_u = cand_coord.upper()
+    cand_col_u = cand_col_s.upper()
+    same_col_users: list[tuple[str, int, str]] = []
+    for res_coord, res_row, res_formula in cand_col_formulas.get(cand_col_u, ()):
+        if res_row == cand_row_i:
+            continue
+        if _is_positive_amount_formula_user(res_coord, res_row, res_formula, cand_u, sh_name, c_cells, c_lim):
+            same_col_users.append((res_coord, res_row, res_formula))
+
+    lbl = str(row_meta.get("label") or b_row_meta.get("label") or "")
+    if _YOY_LABEL_RE.search(lbl) and col_meta.get("kind") == "quarter" and same_col_users:
+        cur_yr, cur_q = col_meta.get("year"), col_meta.get("quarter")
+        cur_ord = (int(cur_yr) * 4 + int(cur_q)) if (cur_yr and cur_q) else None
+        q_cols_sorted = [
+            c.upper()
+            for c, m in sorted(
+                ((k, v) for k, v in c_cols.items() if v.get("kind") == "quarter"),
+                key=lambda kv: column_index_from_string(kv[0]),
+            )
+        ]
+        q_pos = {c: idx for idx, c in enumerate(q_cols_sorted)}
+        for res_coord, res_row, res_formula in same_col_users:
+            res_refs = model_fingerprint.extract_formula_refs(res_formula, sh_name)
+            deltas: set[int] = set()
+            for rsh, rcoord in res_refs:
+                if rsh != sh_name:
+                    continue
+                rc_col, rc_row = coordinate_from_string(rcoord.upper())
+                rc_u = rc_col.upper()
+                if rc_row != res_row or rc_u == cand_col_u:
+                    continue
+                ref_meta = c_cols.get(rc_u)
+                if not ref_meta or ref_meta.get("kind") != "quarter":
+                    continue
+                ref_yr, ref_q = ref_meta.get("year"), ref_meta.get("quarter")
+                if cur_ord is not None and ref_yr and ref_q:
+                    deltas.add(cur_ord - (int(ref_yr) * 4 + int(ref_q)))
+                elif cand_col_u in q_pos and rc_u in q_pos:
+                    deltas.add(q_pos[cand_col_u] - q_pos[rc_u])
+            if 1 in deltas and 4 not in deltas:
+                return (
+                    False,
+                    f"YoY row {sh_name}!{cand_u} ({lbl}) holds a QoQ driver input referenced by "
+                    f"{res_coord} ({res_formula}); leave YoY blank when prior-year quarter base is "
+                    f"missing instead of writing QoQ growth into a YoY row",
+                )
+
+    b_is_assumption_styled = (b_cell.get("role_norm") or {}).get("fill_rgb") == model_style.ASSUMP_FILL
+    if (is_ratio_row or b_is_assumption_styled) and _is_same_row_continuation_formula(
+        b_formula, sh_name, old_col_s, b_row_i
+    ):
+        return True, None
+
+    b_refs = model_fingerprint.extract_formula_refs(b_formula, sh_name)
+    is_cross_row_ratio = ("/" in b_formula) and any(
+        coordinate_from_string(rc.upper())[1] != b_row_i for _, rc in b_refs
+    )
+    if is_cross_row_ratio and same_col_users:
+        return True, None
+
+    return False, None
+
+
 def _detect_scope_changes(
     base_fp: dict[str, Any],
     cand_fp: dict[str, Any],
@@ -812,6 +1163,7 @@ def run_checks(
     cm.setdefault("added_period_cols", {})
     cm.setdefault("rollover_actual_cols", {})
     cm.setdefault("rollover_actual_cells", {})
+    cm.setdefault("recast_actual_cells", {})
     cm.setdefault("consensus_snapshot_cells", {})
 
     is_unchanged = (cand_sha == base_sha) and not cm.get("ops") and not any(cm["touched_cells"].values())
@@ -1014,6 +1366,12 @@ def run_checks(
         added_cols = {c.upper() for c in (cm["added_period_cols"].get(sh_name) or ())}
         sh_touched = touched_cells.get(sh_name, set())
         sh_roll_cells = rollover_cells.get(sh_name, set())
+        sh_recast_cells = {str(c).upper() for c in (cm.get("recast_actual_cells") or {}).get(sh_name, ())}
+        cand_col_formulas: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+        for fc_coord, fc_cell in c_cells.items():
+            if fc_cell.get("category") == "formula" and fc_cell.get("formula"):
+                f_col, f_row = coordinate_from_string(fc_coord.upper())
+                cand_col_formulas[f_col.upper()].append((fc_coord.upper(), f_row, str(fc_cell["formula"])))
 
         for coord, c_cell in c_cells.items():
             cu = coord.upper()
@@ -1027,8 +1385,9 @@ def run_checks(
             in_scope = (cu in sh_touched) or (col_s in roll_cols) or (col_s in added_cols)
             b_pair = b_mapped_cells.get(cu)
             b_cell = b_pair[1] if b_pair else None
-            b_row_i = coordinate_from_string(b_pair[0])[1] if b_pair else row_i
+            b_col_s, b_row_i = coordinate_from_string(b_pair[0]) if b_pair else (col_s, row_i)
             row_meta = c_lim.get(str(row_i)) or b_lim.get(str(b_row_i)) or {}
+            b_row_meta = b_lim.get(str(b_row_i)) or {}
             is_sub_or_ratio = bool(
                 row_meta.get("is_subtotal_or_ratio")
                 or (b_cell and b_cell.get("is_subtotal_or_ratio_row"))
@@ -1044,27 +1403,108 @@ def run_checks(
                         sheet=sh_name, cell=cu,
                     )
                     continue
-                if col_s in roll_cols:
-                    if is_sub_or_ratio:
+                col_kind = str(col_meta.get("kind") or "")
+                is_ratio_row = _is_ratio_row_or_cell(row_meta, c_cell, b_cell, b_row_meta=b_row_meta)
+                if not col_meta.get("is_forecast"):
+                    is_roll_col = col_s in roll_cols
+                    usable_sum = _has_usable_same_col_sum_structure(
+                        b_cell.get("formula"),
+                        sh_name,
+                        b_col_s,
+                        b_row_i,
+                        col_s,
+                        row_i,
+                        cu,
+                        cm,
+                        c_cells,
+                        c_cols,
+                        col_kind,
+                    )
+                    if c_cell.get("category") == "input" and not is_ratio_row and not usable_sum:
+                        if is_roll_col:
+                            if (
+                                _baseline_has_peer_hist_actual_inputs(b_sh, b_row_i, col_kind)
+                                or _same_col_deps_missing_or_reversed(
+                                    b_cell.get("formula"),
+                                    sh_name,
+                                    b_col_s,
+                                    b_row_i,
+                                    col_s,
+                                    row_i,
+                                    cu,
+                                    cm,
+                                    c_cells,
+                                )
+                                or (cu in sh_roll_cells)
+                                or (not is_sub_or_ratio)
+                            ):
+                                continue
+                        elif cu in sh_recast_cells:
+                            if (
+                                _baseline_has_peer_hist_actual_inputs(b_sh, b_row_i, col_kind)
+                                or _same_col_deps_missing_or_reversed(
+                                    b_cell.get("formula"),
+                                    sh_name,
+                                    b_col_s,
+                                    b_row_i,
+                                    col_s,
+                                    row_i,
+                                    cu,
+                                    cm,
+                                    c_cells,
+                                )
+                            ):
+                                continue
+                    if is_roll_col:
                         _add_finding(
                             findings, "C03", "actionable",
                             f"Subtotal/total/ratio row converted to constant in rollover column {col_s}: {sh_name}!{cu}",
                             sheet=sh_name, cell=cu,
                         )
-                    elif cu in sh_roll_cells:
-                        # Explicitly registered detail rollover actual -> auto-exempt!
-                        continue
                     else:
-                        # Detail/KPI row in rollover column -> allowed
-                        continue
-                else:
-                    # Plugin formula extracted to input+ref is checked by whether formula remains;
-                    # here cell itself lost its formula outside rollover -> actionable!
-                    _add_finding(
-                        findings, "C03", "actionable",
-                        f"Formula degraded to constant: {sh_name}!{cu} (was {b_cell.get('formula')})",
-                        sheet=sh_name, cell=cu,
+                        _add_finding(
+                            findings, "C03", "actionable",
+                            f"Formula degraded to constant: {sh_name}!{cu} (was {b_cell.get('formula')})",
+                            sheet=sh_name, cell=cu,
+                        )
+                    continue
+
+                if col_meta.get("is_forecast") and c_cell.get("category") == "input" and c_cell.get("subcategory") == "driver_input":
+                    allowed_drv, drv_err = _check_forecast_driver_input_transition(
+                        b_cell.get("formula"),
+                        sh_name,
+                        b_col_s,
+                        b_row_i,
+                        col_s,
+                        row_i,
+                        cu,
+                        col_meta,
+                        row_meta,
+                        b_row_meta,
+                        b_cell,
+                        is_ratio_row,
+                        c_cells,
+                        c_lim,
+                        c_cols,
+                        cand_col_formulas,
                     )
+                    if allowed_drv:
+                        continue
+                    if drv_err:
+                        _add_finding(
+                            findings, "C03", "actionable",
+                            drv_err,
+                            sheet=sh_name, cell=cu,
+                        )
+                        continue
+
+                # Plugin formula extracted to input+ref is checked by whether formula remains;
+                # here cell itself lost its formula outside rollover/recast/driver transition -> actionable!
+                _add_finding(
+                    findings, "C03", "actionable",
+                    f"Formula degraded to constant: {sh_name}!{cu} (was {b_cell.get('formula')})",
+                    sheet=sh_name, cell=cu,
+                )
                 continue
 
             # Case 2: Forecast column constant on a newly added/touched cell

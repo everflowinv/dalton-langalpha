@@ -1400,7 +1400,12 @@ def _normalize_temp_file_records(
     return out
 
 
-def _merge_coord_maps(prior_cm: dict[str, Any], delta_cm: dict[str, Any]) -> dict[str, Any]:
+def _merge_coord_maps(
+    prior_cm: dict[str, Any],
+    delta_cm: dict[str, Any],
+    *,
+    invalidated_recast: dict[str, set[str]] | None = None,
+) -> dict[str, Any]:
     """Merge an incremental fix round's ``delta_cm`` onto a prior ``coord_map``."""
     delta_ops = list(delta_cm.get("ops") or [])
 
@@ -1450,23 +1455,32 @@ def _merge_coord_maps(prior_cm: dict[str, Any], delta_cm: dict[str, Any]) -> dic
     touched = _map_cell_sets(prior_cm.get("touched_cells") or {}, delta_cm.get("touched_cells") or {})
     touched_f = _map_cell_sets(prior_cm.get("touched_formula_cells") or {}, delta_cm.get("touched_formula_cells") or {})
     rollover = _map_cell_sets(prior_cm.get("rollover_actual_cells") or {}, delta_cm.get("rollover_actual_cells") or {})
+    recast = _map_cell_sets(prior_cm.get("recast_actual_cells") or {}, delta_cm.get("recast_actual_cells") or {})
     consensus = _map_cell_sets(
         prior_cm.get("consensus_snapshot_cells") or {},
         delta_cm.get("consensus_snapshot_cells") or {},
     )
 
-    # Cells overwritten in this incremental round update their formula vs rollover classification
+    # Cells overwritten in this incremental round update their formula vs rollover/recast classification
     for sh, d_cells in (delta_cm.get("touched_cells") or {}).items():
         d_formulas = {str(c).upper() for c in (delta_cm.get("touched_formula_cells") or {}).get(sh, ())}
         d_rollover = {str(c).upper() for c in (delta_cm.get("rollover_actual_cells") or {}).get(sh, ())}
+        d_recast = {str(c).upper() for c in (delta_cm.get("recast_actual_cells") or {}).get(sh, ())}
         for raw_c in d_cells or ():
             cu = str(raw_c).upper()
             if cu in d_formulas:
                 rollover[sh].discard(cu)
+                recast[sh].discard(cu)
             else:
                 touched_f[sh].discard(cu)
                 if cu not in d_rollover:
                     rollover[sh].discard(cu)
+                if cu not in d_recast:
+                    recast[sh].discard(cu)
+
+    for sh, bad_cs in (invalidated_recast or {}).items():
+        for raw_c in bad_cs or ():
+            recast[sh].discard(str(raw_c).upper())
 
     prior_donor = prior_cm.get("cache_donor_path")
     keep_prior_donor = bool(not delta_ops and prior_donor and Path(str(prior_donor)).is_file())
@@ -1495,6 +1509,7 @@ def _merge_coord_maps(prior_cm: dict[str, Any], delta_cm: dict[str, Any]) -> dic
     merged["touched_cells"] = {sh: sorted(cs) for sh, cs in sorted(touched.items()) if cs}
     merged["touched_formula_cells"] = {sh: sorted(cs) for sh, cs in sorted(touched_f.items()) if cs}
     merged["rollover_actual_cells"] = {sh: sorted(cs) for sh, cs in sorted(rollover.items()) if cs}
+    merged["recast_actual_cells"] = {sh: sorted(cs) for sh, cs in sorted(recast.items()) if cs}
     merged["consensus_snapshot_cells"] = {sh: sorted(cs) for sh, cs in sorted(consensus.items()) if cs}
     merged["added_period_cols"] = _map_col_sets(
         prior_cm.get("added_period_cols") or {}, delta_cm.get("added_period_cols") or {}
@@ -1814,6 +1829,7 @@ def _apply_edit_plan_core(
         "added_period_cols": {},
         "rollover_actual_cols": {},
         "rollover_actual_cells": {},
+        "recast_actual_cells": {},
         "added_rows": {},
         "consensus_snapshot_cells": {},
     }
@@ -1835,14 +1851,57 @@ def _apply_edit_plan_core(
     coord_map["rollover_actual_cols"] = rollover_actual_cols
     coord_map["added_rows"] = added_rows
 
-    # Build lookup of baseline subtotal/ratio rows mapped to new row indices (§8.4)
+    # Build lookup of baseline subtotal/ratio rows, peer historical inputs, and formula cells mapped to new coords (§8.4)
     subtotal_rows_new: dict[str, set[int]] = defaultdict(set)
+    row_is_ratio_new: dict[str, set[int]] = defaultdict(set)
+    row_hist_input_kinds_new: dict[str, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
+    header_row_new: dict[str, int] = {}
+    base_formula_cells_new: dict[str, dict[str, str]] = defaultdict(dict)
     for sh_name, sh_data in (fp.get("sheets") or {}).items():
+        sh_axis = sh_data.get("period_axis") or {}
+        sh_cols = sh_axis.get("columns") or {}
+        base_hdr_r = int(sh_axis.get("header_row") or 1)
+        mapped_hdr = map_coord(coord_map, sh_name, base_hdr_r, 1)
+        header_row_new[sh_name] = mapped_hdr[0] if mapped_hdr is not None else base_hdr_r
+        row_has_explicit_kinds: set[int] = set()
         for row_s, rmeta in (sh_data.get("line_item_map") or {}).items():
+            old_r = int(row_s)
+            mapped = map_coord(coord_map, sh_name, old_r, 1)
+            if mapped is None:
+                continue
+            new_r = mapped[0]
             if rmeta.get("is_subtotal_or_ratio"):
-                mapped = map_coord(coord_map, sh_name, int(row_s), 1)
-                if mapped is not None:
-                    subtotal_rows_new[sh_name].add(mapped[0])
+                subtotal_rows_new[sh_name].add(new_r)
+            if (
+                rmeta.get("row_type") == "ratio"
+                or rmeta.get("formula_hint_type") == "ratio"
+                or rmeta.get("has_ratio_formula")
+                or (rmeta.get("num_fmt") and model_fingerprint._RATIO_FMT_RE.search(str(rmeta["num_fmt"])))
+            ):
+                row_is_ratio_new[sh_name].add(new_r)
+            if "hist_actual_input_kinds" in rmeta:
+                row_has_explicit_kinds.add(old_r)
+                for k in rmeta.get("hist_actual_input_kinds") or ():
+                    row_hist_input_kinds_new[sh_name][new_r].add(str(k))
+        for old_coord, bcell in (sh_data.get("cells") or {}).items():
+            if bcell.get("category") == "formula":
+                f_str = str(bcell.get("formula") or "")
+                nc = map_coord_str(coord_map, sh_name, old_coord)
+                if nc:
+                    base_formula_cells_new[sh_name][nc.upper()] = f_str
+                    if model_fingerprint.is_ratio_formula(f_str):
+                        row_is_ratio_new[sh_name].add(coordinate_from_string(nc.upper())[1])
+            elif bcell.get("category") == "input":
+                oc_s, or_i = coordinate_from_string(str(old_coord).upper())
+                if or_i in row_has_explicit_kinds:
+                    continue
+                cmeta = sh_cols.get(oc_s)
+                if cmeta and cmeta.get("kind") in ("annual", "quarter") and not cmeta.get("is_forecast"):
+                    nf = str((bcell.get("role_norm") or {}).get("num_fmt") or "")
+                    if not model_fingerprint._RATIO_FMT_RE.search(nf):
+                        mapped = map_coord(coord_map, sh_name, or_i, 1)
+                        if mapped is not None and mapped[0] not in row_is_ratio_new[sh_name]:
+                            row_hist_input_kinds_new[sh_name][mapped[0]].add(str(cmeta["kind"]))
 
     # Step 2: Controlled openpyxl edits on per-edit isolated staging copy (bound to run_id + pid + uuid)
     editing_tmp = cand.with_name(f".{cand.stem}.{edit_uid}.editing.tmp.xlsx")
@@ -1853,7 +1912,9 @@ def _apply_edit_plan_core(
     touched_cells: dict[str, set[str]] = defaultdict(set)
     touched_formulas: dict[str, set[str]] = defaultdict(set)
     rollover_actual_cells: dict[str, set[str]] = defaultdict(set)
+    recast_actual_cells: dict[str, set[str]] = defaultdict(set)
     consensus_snap_cells: dict[str, set[str]] = defaultdict(set)
+    numeric_edit_candidates: list[tuple[str, str]] = []
 
     wb = openpyxl.load_workbook(editing_tmp, data_only=False)
     try:
@@ -1903,15 +1964,8 @@ def _apply_edit_plan_core(
                 touched_formulas[sh].add(coord)
             elif edit.get("is_consensus_snapshot"):
                 consensus_snap_cells[sh].add(coord)
-            elif col_s.upper() in rollover_actual_cols.get(sh, ()):
-                # Only register detail / KPI rows in rollover_actual_cells (§8.4 guard!)
-                if isinstance(new_val, (int, float)) and not isinstance(new_val, bool):
-                    row_lbl = model_fingerprint._row_label_text(ws, row_i)
-                    is_sub = (row_i in subtotal_rows_new.get(sh, set())) or model_fingerprint.is_subtotal_or_ratio_row(
-                        row_lbl, num_fmt=str(cell.number_format or "")
-                    )
-                    if not is_sub:
-                        rollover_actual_cells[sh].add(coord)
+            elif isinstance(new_val, (int, float)) and not isinstance(new_val, bool):
+                numeric_edit_candidates.append((sh, coord))
 
             if edit.get("note") is not None:
                 note_col = edit.get("note_col")
@@ -1942,6 +1996,93 @@ def _apply_edit_plan_core(
                     ncell = ws.cell(row_i, nc_i, str(edit["note"]))
                     model_style.apply_cell_style(ncell, "source_note")
                     touched_cells[sh].add(f"{get_column_letter(nc_i)}{row_i}")
+
+        # Classify rollover_actual_cells and recast_actual_cells using POST-EDIT headers & cell values
+        prior_recast_mapped: dict[str, set[str]] = defaultdict(set)
+        if prior_coord_map is not None:
+            for p_sh, p_coords in (prior_coord_map.get("recast_actual_cells") or {}).items():
+                for p_c in p_coords or ():
+                    mc = map_coord_str(coord_map, p_sh, str(p_c)) if ops else str(p_c).upper()
+                    if mc:
+                        prior_recast_mapped[p_sh].add(mc.upper())
+
+        seen_num_candidates: set[tuple[str, str]] = set()
+        for sh, coord in numeric_edit_candidates:
+            if (sh, coord) in seen_num_candidates:
+                continue
+            seen_num_candidates.add((sh, coord))
+            if coord in touched_formulas[sh] or coord in consensus_snap_cells[sh]:
+                continue
+            ws = wb[sh]
+            cell = ws[coord]
+            final_val = cell.value
+            if not (isinstance(final_val, (int, float)) and not isinstance(final_val, bool)):
+                continue
+            col_s, row_i = coordinate_from_string(coord)
+            col_u = col_s.upper()
+            hdr_r = header_row_new.get(sh, 1)
+            if row_i <= hdr_r:
+                continue
+            hdr_val = ws.cell(hdr_r, column_index_from_string(col_u)).value
+            edited_col_meta = model_fingerprint.parse_period_header(hdr_val)
+            if edited_col_meta is None:
+                continue
+            col_kind = edited_col_meta.get("kind")
+            if col_kind not in ("annual", "quarter") or edited_col_meta.get("is_forecast"):
+                continue
+            cell_nf = str(cell.number_format or "")
+            base_f = base_formula_cells_new.get(sh, {}).get(coord)
+            is_ratio = (
+                (row_i in row_is_ratio_new.get(sh, set()))
+                or bool(model_fingerprint._RATIO_FMT_RE.search(cell_nf))
+                or model_fingerprint.is_ratio_formula(base_f)
+            )
+            row_kinds = row_hist_input_kinds_new.get(sh, {}).get(row_i, set())
+            has_peer_hist_input = (not is_ratio) and (col_kind in row_kinds)
+            if col_u in rollover_actual_cols.get(sh, ()):
+                row_lbl = model_fingerprint._row_label_text(ws, row_i)
+                is_sub = is_ratio or (
+                    not has_peer_hist_input
+                    and (
+                        (row_i in subtotal_rows_new.get(sh, set()))
+                        or model_fingerprint.is_subtotal_or_ratio_row(row_lbl, num_fmt=cell_nf)
+                    )
+                )
+                if not is_sub:
+                    rollover_actual_cells[sh].add(coord)
+            elif (base_f is not None and has_peer_hist_input) or (
+                not is_ratio and coord in prior_recast_mapped.get(sh, set())
+            ):
+                recast_actual_cells[sh].add(coord)
+
+        # Re-validate untouched prior recast_actual_cells in case their column header turned forecast or value cleared
+        invalidated_prior_recast: dict[str, set[str]] = defaultdict(set)
+        for p_sh, p_coords in prior_recast_mapped.items():
+            if p_sh not in wb.sheetnames:
+                invalidated_prior_recast[p_sh].update(p_coords)
+                continue
+            ws = wb[p_sh]
+            hdr_r = header_row_new.get(p_sh, 1)
+            for p_coord in p_coords:
+                if p_coord in touched_cells[p_sh]:
+                    continue
+                p_val = ws[p_coord].value
+                if not (isinstance(p_val, (int, float)) and not isinstance(p_val, bool)):
+                    invalidated_prior_recast[p_sh].add(p_coord)
+                    continue
+                p_col, p_row = coordinate_from_string(p_coord)
+                if p_row <= hdr_r:
+                    invalidated_prior_recast[p_sh].add(p_coord)
+                    continue
+                p_hdr_meta = model_fingerprint.parse_period_header(
+                    ws.cell(hdr_r, column_index_from_string(p_col.upper())).value
+                )
+                if (
+                    p_hdr_meta is None
+                    or p_hdr_meta.get("kind") not in ("annual", "quarter")
+                    or p_hdr_meta.get("is_forecast")
+                ):
+                    invalidated_prior_recast[p_sh].add(p_coord)
 
         # Changelog row append on README & Changelog / Change Log (auto-create at END if missing
         # so existing 0-based worksheet indices like localSheetId / activeTab never shift)
@@ -2015,6 +2156,7 @@ def _apply_edit_plan_core(
     coord_map["touched_cells"] = {sh: sorted(cs) for sh, cs in sorted(touched_cells.items())}
     coord_map["touched_formula_cells"] = {sh: sorted(cs) for sh, cs in sorted(touched_formulas.items())}
     coord_map["rollover_actual_cells"] = {sh: sorted(cs) for sh, cs in sorted(rollover_actual_cells.items())}
+    coord_map["recast_actual_cells"] = {sh: sorted(cs) for sh, cs in sorted(recast_actual_cells.items())}
     coord_map["consensus_snapshot_cells"] = {sh: sorted(cs) for sh, cs in sorted(consensus_snap_cells.items())}
 
     keep_cache_spec = _build_keep_cache_spec(
@@ -2079,7 +2221,7 @@ def _apply_edit_plan_core(
         raise
 
     cur_cm_obj: dict[str, Any] = (
-        _merge_coord_maps(prior_coord_map, coord_map)
+        _merge_coord_maps(prior_coord_map, coord_map, invalidated_recast=invalidated_prior_recast)
         if prior_coord_map is not None
         else dict(coord_map)
     )
@@ -2359,7 +2501,7 @@ def _apply_edit_plan_core(
     coord_map["recalc_result"] = recalc_res
 
     if prior_coord_map is not None:
-        coord_map = _merge_coord_maps(prior_coord_map, coord_map)
+        coord_map = _merge_coord_maps(prior_coord_map, coord_map, invalidated_recast=invalidated_prior_recast)
         coord_map["run_id"] = norm_run_id
 
     final_cm_staged, final_cm_sha, final_cm_obj = _stage_post_publish_transition(
