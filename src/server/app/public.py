@@ -303,6 +303,7 @@ async def get_shared_thread_metadata(
             "audience": ORGANIZATION,
             # Stands in for the token on the replay and file routes.
             "grant": member_grant.token,
+            # DALTON-HOOK(external-share-guard): file-only preview grant, never the replay grant.
             **({"serve_grant": serve_grant.token} if serve_grant is not None else {}),
             "expires_in": seconds_left(member_grant.expires_at),
         }
