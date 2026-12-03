@@ -64,6 +64,7 @@ DEFAULT_METRIC_ALIASES: dict[str, list[str]] = {
     "shares": ["shares", "diluted shares", "total shares", "总股本", "股本", "流通股"],
     "target_price": ["target price", "tp", "目标价"],
     "share_price": ["share price", "closing price", "收盘价", "基准价", "股价", "现价"],
+    "market_cap": ["market cap", "market capitalization", "市值", "总市值"],
     "irr": ["irr", "内部收益率", "预期回报率"],
     "rd_expense": ["r&d", "research and development", "研发费用", "研发开支", "研发支出", "研发投入"],
     "sm_expense": ["s&m", "sales and marketing", "销售及营销费用", "销售费用", "营销费用"],
@@ -339,6 +340,8 @@ class SourceParseCache:
         self._aliases: dict[tuple[str, int], frozenset[str]] = {}
         self._merged_cells_key: tuple[int, int] | None = None
         self._merged_cells: dict[str, dict[str, Any]] | None = None
+        self._cells_idx_key: tuple[int, int] | None = None
+        self._cells_idx: dict[str, Any] | None = None
 
     def figures(self, body: str) -> tuple[ExtractedFigure, ...]:
         if (hit := self._figures.get(body)) is None:
@@ -419,7 +422,94 @@ class SourceParseCache:
         if self._merged_cells is None or self._merged_cells_key != key:
             self._merged_cells = _merge_model_cells_with_models_doc(model_cells, models_doc)
             self._merged_cells_key = key
+            self._cells_idx = None
+            self._cells_idx_key = None
         return self._merged_cells
+
+    def cells_index(
+        self, cells_map: dict[str, dict[str, Any]], aliases: dict[str, list[str]] | None = None
+    ) -> dict[str, Any]:
+        """Precompute normalized cell entries and inverted token/alias/period/value indices once per run."""
+        key = (id(cells_map), id(aliases) if aliases else 0)
+        if self._cells_idx is not None and self._cells_idx_key == key:
+            return self._cells_idx
+        items: list[dict[str, Any]] = []
+        by_spec: dict[str, int] = {}
+        by_sheet: dict[tuple[str, str], list[int]] = {}
+        by_token: dict[str, list[int]] = {}
+        by_alias: dict[str, list[int]] = {}
+        by_period: dict[str, list[int]] = {}
+        by_dim_rows: dict[str, list[tuple[float, int]]] = {}
+        seen_models: set[str] = set()
+        for m_spec, c_info in cells_map.items():
+            if not isinstance(c_info, dict) or c_info.get("sheet_ref") or c_info.get("error") or c_info.get("value") is None:
+                continue
+            norm_spec = _normalize_model_spec(m_spec)
+            if norm_spec in seen_models:
+                continue
+            seen_models.add(norm_spec)
+            try:
+                f_val = float(c_info["value"])
+            except (TypeError, ValueError):
+                continue
+            c_xp, c_sh, _c_coord = parse_model_spec(norm_spec)
+            cu_obj = c_info.get("unit")
+            cu: str = cu_obj if isinstance(cu_obj, str) and cu_obj else "other"
+            c_cur = getattr(cu_obj, "currency", None) or c_info.get("currency")
+            s_ratio = bool(
+                c_info.get("stored_as_ratio")
+                or c_info.get("pct_from_number_format")
+                or getattr(cu_obj, "stored_as_ratio", False)
+                or getattr(cu_obj, "is_pct_number_format", False)
+            )
+            c_text = _format_model_cell_text(norm_spec, c_info)
+            src_toks = self.recall_tokens(c_text)
+            src_aliases = self.alias_groups(c_text, aliases)
+            c_period = normalize_period(c_info.get("period"))
+            idx = len(items)
+            items.append({
+                "norm_spec": norm_spec,
+                "c_info": c_info,
+                "norm_xp": _normalize_vpath(c_xp),
+                "sheet": c_sh,
+                "value": f_val,
+                "cu": cu,
+                "c_cur": c_cur,
+                "s_ratio": s_ratio,
+                "c_text": c_text,
+                "src_toks": src_toks,
+                "src_aliases": src_aliases,
+                "period": c_period,
+            })
+            by_spec[norm_spec] = idx
+            if c_sh:
+                by_sheet.setdefault((_normalize_vpath(c_xp), c_sh), []).append(idx)
+            for tok in src_toks:
+                by_token.setdefault(tok, []).append(idx)
+            for al in src_aliases:
+                by_alias.setdefault(al, []).append(idx)
+            if c_period:
+                by_period.setdefault(c_period, []).append(idx)
+            eff_v = f_val * 100.0 if s_ratio else f_val
+            eff_u = "pct" if s_ratio else cu
+            eff_c = None if s_ratio else c_cur
+            cb, cd = _to_base(eff_v, eff_u, 1.0, eff_c)
+            by_dim_rows.setdefault(cd, []).append((cb, idx))
+        by_dim_val: dict[str, tuple[list[float], list[int]]] = {}
+        for cd, rows in by_dim_rows.items():
+            rows.sort(key=lambda r: (r[0], r[1]))
+            by_dim_val[cd] = ([r[0] for r in rows], [r[1] for r in rows])
+        self._cells_idx = {
+            "items": items,
+            "by_spec": by_spec,
+            "by_sheet": by_sheet,
+            "by_token": by_token,
+            "by_alias": by_alias,
+            "by_period": by_period,
+            "by_dim_val": by_dim_val,
+        }
+        self._cells_idx_key = key
+        return self._cells_idx
 
 
 def _dims_compatible_for_multiple(dim_a: str, dim_b: str) -> bool:
@@ -484,9 +574,9 @@ def _parse_unit_from_label_text(text: str) -> str | None:
     if low in ("x", "倍") or re.search(r"(?:[（\(\[【]\s*(?:x|倍)\s*[）\)\]】]|单位\s*[：:]\s*(?:x|倍))", low):
         return "x"
     mag = (
-        "bn" if re.search(r"(?:十亿|\bbillions?\b|\bbn\b|(?:us\$|hk\$|\$|\busd|\bhkd|\bcny|\brmb)[\s_]*b\b|\(\s*b\s*\))", low)
+        "bn" if re.search(r"(?:十亿|\bbillions?\b|\bbn\b|(?:us\$|hk\$|\$|\busd|\bhkd|\bcny|\brmb)(?:[\s_]+in[\s_]+billions?|[\s_]*b\b)|\(\s*b\s*\))", low)
         else ("100mn" if re.search(r"(?<![十百千万])亿", low)
-              else ("mn" if re.search(r"(?:百万|\bmillions?\b|\bmn\b|(?:us\$|hk\$|\$|\busd|\bhkd|\bcny|\brmb)[\s_]*m\b|\(\s*m\s*\))", low) else None))
+              else ("mn" if re.search(r"(?:百万|\bmillions?\b|\bmn\b|(?:us\$|hk\$|\$|\busd|\bhkd|\bcny|\brmb)(?:[\s_]+in[\s_]+millions?|[\s_]*m\b)|\(\s*m\s*\))", low) else None))
     )
     if currency and mag:
         return f"{currency}_{mag}"
@@ -501,8 +591,32 @@ def _parse_unit_from_label_text(text: str) -> str | None:
 
 
 def _parse_sheet_level_unit_note(text: str) -> str | None:
-    m = re.search(r"单位\s*[：:]\s*(.+)", (text or "").strip())
-    return _parse_unit_from_label_text(f"单位：{m.group(1).strip()}") if m else None
+    s = (text or "").strip()
+    if not s:
+        return None
+    if m := re.search(r"(?:单位|units?)\s*[：:]\s*(.+)", s, re.IGNORECASE):
+        return _parse_unit_from_label_text(f"单位：{m.group(1).strip()}")
+    if m_in := re.search(
+        r"(?:(?:all\s+)?(?:figures|amounts|values|numbers)\s+in|\bin)\s+"
+        r"((?:rmb|cny|usd|hkd|twd|eur|gbp|jpy|us\$|hk\$|\$|人民币|美元|港元|港币)[^,;\n）)]{0,32})",
+        s,
+        re.IGNORECASE,
+    ):
+        if u := _parse_unit_from_label_text(m_in.group(1).strip()):
+            if not str(u).startswith("unknown_"):
+                return u
+    for m_par in re.finditer(r"[（(]([^）)]{3,48})[）)]", s):
+        inner = m_par.group(1).strip()
+        if re.search(
+            r"(?:百万元?|亿元?|万元?|\bmillions?\b|\bbillions?\b|\bmn\b|\bbn\b|"
+            r"\b(?:rmb|cny|usd|hkd)\s+[mb]\b)",
+            inner,
+            re.IGNORECASE,
+        ):
+            if u := _parse_unit_from_label_text(inner):
+                if not str(u).startswith("unknown_"):
+                    return u
+    return None
 
 
 def _is_pct_number_format(num_fmt: str) -> bool:
@@ -783,12 +897,23 @@ def _infer_xml_cell_context(
                     iv = int(h_val)
                     if float(iv) == float(h_val) and 1900 <= iv <= 2100:
                         col_labels.append(str(iv))
-        for r in range(1, min(row_idx, 6)):
-            for c in range(1, 4):
+        rows_with_numeric_data: set[int] = set()
+        for k_coord, k_elem in cells.items():
+            if (k_rc := _split_cell_coord(k_coord)) is not None and k_rc[0] < min(row_idx, 9):
+                kv, ke = _decode_cell_element(k_elem, shared_strings, k_coord)
+                if ke is None and isinstance(kv, (int, float)) and not isinstance(kv, bool):
+                    if not (float(int(kv)) == float(kv) and 1900 <= int(kv) <= 2100):
+                        rows_with_numeric_data.add(k_rc[0])
+        for r in range(1, min(row_idx, 9)):
+            for c in range(1, 7):
                 h_coord = f"{_col_idx_to_letters(c)}{r}"
                 if (h_elem := cells.get(h_coord)) is not None:
                     h_val, h_err = _decode_cell_element(h_elem, shared_strings, h_coord)
                     if h_err is None and isinstance(h_val, str) and h_val.strip():
+                        # Only accept implicit parenthesized unit notes from title rows (no numeric data on the row)
+                        is_explicit_note = bool(re.search(r"(?:单位|units?)\s*[：:]", h_val, re.IGNORECASE))
+                        if r in rows_with_numeric_data and not is_explicit_note:
+                            continue
                         if u := _parse_sheet_level_unit_note(h_val):
                             sheet_unit_note = sheet_unit_note or h_val.strip()
                             label_unit = label_unit or u
@@ -841,6 +966,131 @@ def _infer_period_and_metric_from_headers(row_label: str, col_label: str) -> tup
     return inferred_period, inferred_metric
 
 
+def _scan_worksheet_numeric_cells(
+    ws_xml_bytes: bytes,
+    resolved_sheet: str,
+    shared_strings: list[str],
+    xf_formats: list[str],
+) -> list[dict[str, Any]]:
+    """Scan all cached numeric cells and header metadata from one worksheet XML payload."""
+    cells = _parse_worksheet_cells(ws_xml_bytes)
+
+    row_labels_map: dict[int, tuple[str, str | None]] = {}
+    col_labels_map: dict[int, tuple[str, str | None]] = {}
+    sheet_unit_note = ""
+    sheet_unit: str | None = None
+
+    decoded_cache: dict[str, tuple[float | str | bool | None, str | None]] = {}
+
+    def _dec(coord: str, elem: ET.Element) -> tuple[float | str | bool | None, str | None]:
+        if coord not in decoded_cache:
+            decoded_cache[coord] = _decode_cell_element(elem, shared_strings, f"{resolved_sheet}!{coord}")
+        return decoded_cache[coord]
+
+    coords_by_rc: list[tuple[int, int, str, ET.Element]] = []
+    rows_present: set[int] = set()
+    cols_present: set[int] = set()
+    for coord, c_elem in cells.items():
+        if (rc := _split_cell_coord(coord)) is not None:
+            r_i, c_i = rc
+            coords_by_rc.append((r_i, c_i, coord, c_elem))
+            rows_present.add(r_i)
+            cols_present.add(c_i)
+
+    rows_with_numeric_data: set[int] = set()
+    for r_i, _c_i, coord, c_elem in coords_by_rc:
+        if r_i < 9:
+            kv, ke = _dec(coord, c_elem)
+            if ke is None and isinstance(kv, (int, float)) and not isinstance(kv, bool):
+                if not (float(int(kv)) == float(kv) and 1900 <= int(kv) <= 2100):
+                    rows_with_numeric_data.add(r_i)
+
+    for r in range(1, 9):
+        for c in range(1, 7):
+            h_coord = f"{_col_idx_to_letters(c)}{r}"
+            if (h_elem := cells.get(h_coord)) is not None:
+                h_val, h_err = _dec(h_coord, h_elem)
+                if h_err is None and isinstance(h_val, str) and h_val.strip():
+                    is_explicit_note = bool(re.search(r"(?:单位|units?)\s*[：:]", h_val, re.IGNORECASE))
+                    if r in rows_with_numeric_data and not is_explicit_note:
+                        continue
+                    if u := _parse_sheet_level_unit_note(h_val):
+                        sheet_unit_note = h_val.strip()
+                        sheet_unit = u
+                        break
+        if sheet_unit_note:
+            break
+
+    for r_i in rows_present:
+        r_lbls: list[str] = []
+        r_unit: str | None = None
+        for c in range(1, 4):
+            h_coord = f"{_col_idx_to_letters(c)}{r_i}"
+            if (h_elem := cells.get(h_coord)) is not None:
+                h_val, h_err = _dec(h_coord, h_elem)
+                if h_err is None and isinstance(h_val, str) and h_val.strip():
+                    r_lbls.append(h_val.strip())
+                    r_unit = r_unit or _parse_unit_from_label_text(h_val.strip())
+        row_labels_map[r_i] = (" / ".join(dict.fromkeys(r_lbls)), r_unit)
+
+    for c_i in cols_present:
+        c_lbls: list[str] = []
+        c_unit: str | None = None
+        c_letters = _col_idx_to_letters(c_i)
+        for r in range(1, 7):
+            h_coord = f"{c_letters}{r}"
+            if (h_elem := cells.get(h_coord)) is not None:
+                h_val, h_err = _dec(h_coord, h_elem)
+                if h_err is None and isinstance(h_val, str) and h_val.strip():
+                    c_lbls.append(h_val.strip())
+                    c_unit = c_unit or _parse_unit_from_label_text(h_val.strip())
+                elif h_err is None and isinstance(h_val, (int, float)) and not isinstance(h_val, bool):
+                    iv = int(h_val)
+                    if float(iv) == float(h_val) and 1900 <= iv <= 2100:
+                        c_lbls.append(str(iv))
+        col_labels_map[c_i] = (" / ".join(dict.fromkeys(c_lbls)), c_unit)
+
+    out_cells: list[dict[str, Any]] = []
+    coords_by_rc.sort(key=lambda t: (t[0], t[1]))
+    for r_i, c_i, coord, c_elem in coords_by_rc:
+        val, err = _dec(coord, c_elem)
+        if err is not None or val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        if r_i <= 5 and float(int(val)) == float(val) and 1900 <= int(val) <= 2100:
+            continue
+        row_label, r_unit = row_labels_map.get(r_i, ("", None))
+        col_label, c_unit = col_labels_map.get(c_i, ("", None))
+        stored_as_ratio = _cell_stored_as_ratio(c_elem, xf_formats)
+        label_unit = r_unit or c_unit or sheet_unit
+        if stored_as_ratio:
+            unit_hint: str | None = _PctNumberFormatUnit("pct")
+            warn = UNIT_FORMAT_CONFLICT_WARNING if (label_unit is not None and label_unit != "pct") else None
+        else:
+            unit_hint = label_unit
+            if unit_hint is None and (s_attr := (c_elem.attrib.get("s") or "").strip()).isdigit() and 0 <= int(s_attr) < len(xf_formats):
+                unit_hint = _parse_unit_from_number_format(xf_formats[int(s_attr)])
+            warn = None
+        eff_unit: str = "pct" if stored_as_ratio else (unit_hint if unit_hint else "")
+        cell_currency = None if stored_as_ratio else getattr(unit_hint, "currency", None)
+        inferred_period, inferred_metric = _infer_period_and_metric_from_headers(row_label, col_label)
+        out_cells.append({
+            "coord": coord,
+            "sheet_name": resolved_sheet,
+            "value": float(val),
+            "unit": eff_unit,
+            "currency": cell_currency,
+            "stored_as_ratio": stored_as_ratio,
+            "pct_from_number_format": stored_as_ratio,
+            "unit_conflict_warning": warn,
+            "row_label": row_label,
+            "col_label": col_label,
+            "sheet_unit_note": sheet_unit_note,
+            "period": inferred_period,
+            "metric": inferred_metric,
+        })
+    return out_cells
+
+
 def read_model_sheet_cells(raw_bytes: bytes, sheet: str) -> tuple[str, list[dict[str, Any]], str | None]:
     """Read all cached numeric cells and their row/col header metadata from one worksheet using stdlib only."""
     try:
@@ -858,115 +1108,43 @@ def read_model_sheet_cells(raw_bytes: bytes, sheet: str) -> tuple[str, list[dict
                 return "", [], f"模型文件中没有工作表 {sheet_name}"
             resolved_sheet, target_ws_path = matched
             shared_strings, xf_formats = _load_shared_strings(zf), _load_style_num_formats(zf)
-            cells = _parse_worksheet_cells(zf.read(target_ws_path))
-
-            # Precompute header text and unit hints once per row / column / sheet for O(N) sheet scans.
-            row_labels_map: dict[int, tuple[str, str | None]] = {}
-            col_labels_map: dict[int, tuple[str, str | None]] = {}
-            sheet_unit_note = ""
-            sheet_unit: str | None = None
-
-            decoded_cache: dict[str, tuple[float | str | bool | None, str | None]] = {}
-
-            def _dec(coord: str, elem: ET.Element) -> tuple[float | str | bool | None, str | None]:
-                if coord not in decoded_cache:
-                    decoded_cache[coord] = _decode_cell_element(elem, shared_strings, f"{resolved_sheet}!{coord}")
-                return decoded_cache[coord]
-
-            coords_by_rc: list[tuple[int, int, str, ET.Element]] = []
-            rows_present: set[int] = set()
-            cols_present: set[int] = set()
-            for coord, c_elem in cells.items():
-                if (rc := _split_cell_coord(coord)) is not None:
-                    r_i, c_i = rc
-                    coords_by_rc.append((r_i, c_i, coord, c_elem))
-                    rows_present.add(r_i)
-                    cols_present.add(c_i)
-
-            for r in range(1, 6):
-                for c in range(1, 4):
-                    h_coord = f"{_col_idx_to_letters(c)}{r}"
-                    if (h_elem := cells.get(h_coord)) is not None:
-                        h_val, h_err = _dec(h_coord, h_elem)
-                        if h_err is None and isinstance(h_val, str) and h_val.strip():
-                            if u := _parse_sheet_level_unit_note(h_val):
-                                sheet_unit_note = h_val.strip()
-                                sheet_unit = u
-                                break
-                if sheet_unit_note:
-                    break
-
-            for r_i in rows_present:
-                r_lbls: list[str] = []
-                r_unit: str | None = None
-                for c in range(1, 4):
-                    h_coord = f"{_col_idx_to_letters(c)}{r_i}"
-                    if (h_elem := cells.get(h_coord)) is not None:
-                        h_val, h_err = _dec(h_coord, h_elem)
-                        if h_err is None and isinstance(h_val, str) and h_val.strip():
-                            r_lbls.append(h_val.strip())
-                            r_unit = r_unit or _parse_unit_from_label_text(h_val.strip())
-                row_labels_map[r_i] = (" / ".join(dict.fromkeys(r_lbls)), r_unit)
-
-            for c_i in cols_present:
-                c_lbls: list[str] = []
-                c_unit: str | None = None
-                c_letters = _col_idx_to_letters(c_i)
-                for r in range(1, 6):
-                    h_coord = f"{c_letters}{r}"
-                    if (h_elem := cells.get(h_coord)) is not None:
-                        h_val, h_err = _dec(h_coord, h_elem)
-                        if h_err is None and isinstance(h_val, str) and h_val.strip():
-                            c_lbls.append(h_val.strip())
-                            c_unit = c_unit or _parse_unit_from_label_text(h_val.strip())
-                        elif h_err is None and isinstance(h_val, (int, float)) and not isinstance(h_val, bool):
-                            iv = int(h_val)
-                            if float(iv) == float(h_val) and 1900 <= iv <= 2100:
-                                c_lbls.append(str(iv))
-                col_labels_map[c_i] = (" / ".join(dict.fromkeys(c_lbls)), c_unit)
-
-            out_cells: list[dict[str, Any]] = []
-            coords_by_rc.sort(key=lambda t: (t[0], t[1]))
-            for r_i, c_i, coord, c_elem in coords_by_rc:
-                val, err = _dec(coord, c_elem)
-                if err is not None or val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
-                    continue
-                # Skip pure calendar-year integers sitting in top column-header rows.
-                if r_i <= 5 and float(int(val)) == float(val) and 1900 <= int(val) <= 2100:
-                    continue
-                row_label, r_unit = row_labels_map.get(r_i, ("", None))
-                col_label, c_unit = col_labels_map.get(c_i, ("", None))
-                stored_as_ratio = _cell_stored_as_ratio(c_elem, xf_formats)
-                label_unit = r_unit or c_unit or sheet_unit
-                if stored_as_ratio:
-                    unit_hint: str | None = _PctNumberFormatUnit("pct")
-                    warn = UNIT_FORMAT_CONFLICT_WARNING if (label_unit is not None and label_unit != "pct") else None
-                else:
-                    unit_hint = label_unit
-                    if unit_hint is None and (s_attr := (c_elem.attrib.get("s") or "").strip()).isdigit() and 0 <= int(s_attr) < len(xf_formats):
-                        unit_hint = _parse_unit_from_number_format(xf_formats[int(s_attr)])
-                    warn = None
-                eff_unit: str = "pct" if stored_as_ratio else (unit_hint if unit_hint else "")
-                cell_currency = None if stored_as_ratio else getattr(unit_hint, "currency", None)
-                inferred_period, inferred_metric = _infer_period_and_metric_from_headers(row_label, col_label)
-                out_cells.append({
-                    "coord": coord,
-                    "sheet_name": resolved_sheet,
-                    "value": float(val),
-                    "unit": eff_unit,
-                    "currency": cell_currency,
-                    "stored_as_ratio": stored_as_ratio,
-                    "pct_from_number_format": stored_as_ratio,
-                    "unit_conflict_warning": warn,
-                    "row_label": row_label,
-                    "col_label": col_label,
-                    "sheet_unit_note": sheet_unit_note,
-                    "period": inferred_period,
-                    "metric": inferred_metric,
-                })
+            out_cells = _scan_worksheet_numeric_cells(
+                zf.read(target_ws_path), resolved_sheet, shared_strings, xf_formats
+            )
             return resolved_sheet, out_cells, None
     except Exception as e:
         return "", [], f"模型工作表读取失败：{e}"
+
+
+def read_workbook_all_sheets(
+    raw_bytes: bytes, *, max_cells: int = 4000
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Read cached numeric cells across all worksheets in a single ZipFile pass (bounded by ``max_cells``)."""
+    if not raw_bytes:
+        return []
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            sheets = _resolve_workbook_sheets(zf)
+            if not sheets:
+                return []
+            shared_strings, xf_formats = _load_shared_strings(zf), _load_style_num_formats(zf)
+            results: list[tuple[str, list[dict[str, Any]]]] = []
+            total = 0
+            for sname, ws_path in sheets:
+                if total >= max_cells:
+                    break
+                scells = _scan_worksheet_numeric_cells(
+                    zf.read(ws_path), sname, shared_strings, xf_formats
+                )
+                rem = max_cells - total
+                if len(scells) > rem:
+                    scells = scells[:rem]
+                if scells:
+                    results.append((sname, scells))
+                    total += len(scells)
+            return results
+    except Exception:
+        return []
 
 
 def read_model_cell(raw_bytes: bytes, sheet: str, cell: str) -> ModelCellReadResult:
@@ -1620,12 +1798,12 @@ def split_text_into_chunks(
     return chunks
 
 
-def _extract_hit_window(
+def _extract_hit_window_with_span(
     body: str, fig: ExtractedFigure, *, window: int = 1000, source_cache: SourceParseCache | None = None,
     q_tokens: set[str] | None = None, m_tokens: set[str] | None = None, has_val_hit: bool | None = None,
-) -> str:
+) -> tuple[str, tuple[int, int]]:
     if not body or len(body) <= window:
-        return body
+        return body, (0, len(body))
     hit_span: tuple[int, int] | None = None
     if fig.raw:
         if (wm := re.search(rf"(?<![0-9.+\-−]){re.escape(fig.raw)}(?![0-9.+\-−])", body)) is not None:
@@ -1684,12 +1862,71 @@ def _extract_hit_window(
                 break
     if hit_span is None:
         s, e = _expand_span_to_preserve_numbers(body, 0, min(len(body), window))
-        return body[s:e]
+        return body[s:e], (s, e)
     start = max(0, (hit_span[0] + hit_span[1]) // 2 - window // 2)
     end = min(len(body), start + window)
     start = max(0, end - window)
     s, e = _expand_span_to_preserve_numbers(body, start, end)
-    return body[s:e]
+    return body[s:e], (s, e)
+
+
+def _extract_hit_window(
+    body: str, fig: ExtractedFigure, *, window: int = 1000, source_cache: SourceParseCache | None = None,
+    q_tokens: set[str] | None = None, m_tokens: set[str] | None = None, has_val_hit: bool | None = None,
+) -> str:
+    snip, _ = _extract_hit_window_with_span(
+        body, fig, window=window, source_cache=source_cache, q_tokens=q_tokens, m_tokens=m_tokens, has_val_hit=has_val_hit
+    )
+    return snip
+
+
+def _extract_local_recall_context(fig: ExtractedFigure) -> str:
+    """Extract the tight phrase around ``fig`` (including entity head before enclosing parens) for entity/metric disambiguation."""
+    loc = fig.location or {}
+    if loc.get("table"):
+        return " ".join(str(x or "") for x in (fig.metric, loc.get("row"), loc.get("col")) if x).strip()
+    sent = str(loc.get("sentence") or "")
+    if not sent:
+        return str(fig.metric or "")
+    cs, ce = loc.get("char_start"), loc.get("char_end")
+    if not (isinstance(cs, int) and 0 <= cs < len(sent)):
+        pos = sent.find(fig.raw) if fig.raw else -1
+        if pos < 0:
+            return f"{fig.metric} {sent}".strip()
+        cs, ce = pos, pos + len(fig.raw)
+    else:
+        ce = ce if (isinstance(ce, int) and ce >= cs) else min(len(sent), cs + len(fig.raw))
+    # Walk left across at most 90 chars; stop at hard clause separators outside parentheses.
+    depth = 0
+    left = max(0, cs - 90)
+    idx = cs - 1
+    while idx >= left:
+        ch = sent[idx]
+        if ch in "）)":
+            depth += 1
+        elif ch in "（(":
+            if depth > 0:
+                depth -= 1
+            else:
+                # We were inside parens like "Meta（毛利率 81.0%、OPM 37.8%、NTM P/E 17.3 倍）":
+                # step past the entity/subject phrase immediately before the opening paren.
+                e_idx = idx - 1
+                e_limit = max(0, idx - 36)
+                while e_idx >= e_limit and sent[e_idx] not in "。！？!?；;：:，,与和及|":
+                    e_idx -= 1
+                left = e_idx + 1
+                break
+        elif depth == 0 and ch in "。！？!?；;：:与|":
+            left = idx + 1
+            break
+        idx -= 1
+    right = min(len(sent), ce + 24)
+    for r_idx in range(ce, right):
+        if sent[r_idx] in "。！？!?；;）)":
+            right = r_idx + 1
+            break
+    phrase = sent[left:right].strip()
+    return f"{fig.metric} {phrase}".strip() if fig.metric else phrase
 
 
 def _extract_recall_tokens(text: str) -> set[str]:
@@ -1829,17 +2066,74 @@ def retrieve_candidate_sources(
     # Strict cited-only only when structured citations exist AND all of them resolved cleanly.
     cited_only = resolved.has_structured_target and resolved.has_resolved_source and not resolved.has_any_broken
     is_fallback_mode = resolved.has_any_broken
+    # If all resolved citations are pure single-value scalars (`f:` facts or individual `model:` cells)
+    # and NONE has a compatible dimension with `fig` (e.g. derived ratio `153.9%` citing `net_cash_basic` CNY_mn),
+    # retain all cited scalars and supplement with bounded uncited recall so missing operands/conflicts are recalled.
+    if (
+        cited_only
+        and not cited_ev_ids
+        and not cited_prov_ids
+        and not cited_model_sheets
+        and (cited_model_specs or cited_facts_keys)
+    ):
+        fb, fd = _to_base(fig.value, fig.unit, fig.scale, fig.currency)
+        any_scalar_compat = False
+        any_unitless_scalar = False
+        for ms in cited_model_specs:
+            ci = cells_map.get(ms)
+            if not isinstance(ci, dict) or ci.get("value") is None:
+                continue
+            cu_obj = ci.get("unit")
+            cu_s = cu_obj if isinstance(cu_obj, str) and cu_obj else "other"
+            c_cur_s = getattr(cu_obj, "currency", None) or ci.get("currency")
+            sr_s = bool(
+                ci.get("stored_as_ratio")
+                or ci.get("pct_from_number_format")
+                or getattr(cu_obj, "stored_as_ratio", False)
+                or getattr(cu_obj, "is_pct_number_format", False)
+            )
+            if not sr_s and cu_s in ("", "other"):
+                any_unitless_scalar = True
+                break
+            cb_s, cd_s = _to_base(
+                float(ci["value"]) * 100.0 if sr_s else float(ci["value"]),
+                "pct" if sr_s else cu_s,
+                1.0,
+                None if sr_s else c_cur_s,
+            )
+            if _are_dimensions_compatible(fig, fb, fd, "pct" if sr_s else cu_s, 1.0, cb_s, cd_s):
+                any_scalar_compat = True
+                break
+        if not any_scalar_compat and not any_unitless_scalar:
+            for fk in cited_facts_keys:
+                frow = facts_map.get(fk)
+                if not isinstance(frow, dict) or frow.get("value") is None:
+                    continue
+                fu_s = str(frow.get("unit") or "other")
+                if fu_s in ("", "other"):
+                    any_unitless_scalar = True
+                    break
+                fb_s, fd_s = _to_base(float(frow["value"]), fu_s, 1.0, frow.get("currency"))
+                if _are_dimensions_compatible(fig, fb, fd, fu_s, 1.0, fb_s, fd_s):
+                    any_scalar_compat = True
+                    break
+        if not any_scalar_compat and not any_unitless_scalar:
+            cited_only = False
+            is_fallback_mode = True
 
     fig_p = normalize_period(fig.period)
     loc = fig.location or {}
     m_text = " ".join(str(x or "") for x in (fig.metric, loc.get("row"), loc.get("col")))
     q_text = " ".join(str(x or "") for x in (fig.metric, loc.get("row"), loc.get("col"), loc.get("sentence")))
+    local_text = _extract_local_recall_context(fig)
     m_tokens = _extract_recall_tokens(m_text)
     q_tokens, q_aliases = _extract_recall_tokens(q_text), _alias_groups_in_text(q_text, metric_aliases)
+    local_tokens = _extract_recall_tokens(local_text) if local_text else set()
+    local_aliases = _alias_groups_in_text(local_text, metric_aliases) if local_text else set()
 
-    # Sort key: (fn_hit, per_and_metric, pm_kw_ov, metric_hit, per_hit, val_or_raw, val_hit, raw_hit, kw_ov)
-    # Within period+metric matches, higher keyword overlap (caliber/context match) breaks ties ahead of value
-    # match so true same-period same-metric conflicts (e.g. guidance vs actual) rank ahead of wrong-caliber matches.
+    # Sort key: (fn_hit, per_and_metric, pm_ctx_score, metric_hit, per_hit, val_or_raw, local_kw_ov, val_hit, raw_hit, kw_ov)
+    # Within period+metric matches, local-clause entity/metric overlap (3x) + keyword overlap breaks ties ahead of
+    # value match so true same-entity/same-period conflicts (e.g. Meta 15.7x vs Alphabet 17.3x) rank #1.
     cited_entries: list[tuple[tuple[int, ...], int, dict[str, Any]]] = []
     sheet_cell_entries: list[tuple[tuple[int, ...], int, dict[str, Any]]] = []
     uncited_entries: list[tuple[tuple[int, ...], int, dict[str, Any]]] = []
@@ -1854,19 +2148,25 @@ def retrieve_candidate_sources(
         entry: dict[str, Any],
         *,
         is_sheet_cell: bool = False,
+        precomputed_toks: frozenset[str] | None = None,
+        precomputed_aliases: frozenset[str] | None = None,
     ) -> None:
         nonlocal seq
         seq += 1
-        src_toks = cache.recall_tokens(text) if text else frozenset()
+        src_toks = precomputed_toks if precomputed_toks is not None else (cache.recall_tokens(text) if text else frozenset())
+        src_aliases = precomputed_aliases if precomputed_aliases is not None else (cache.alias_groups(text, metric_aliases) if text else frozenset())
         kw_ov = len(q_tokens & src_toks) if (q_tokens and src_toks) else 0
-        al_hit = int(bool(q_aliases & cache.alias_groups(text, metric_aliases))) if (q_aliases and text) else 0
+        local_kw_ov = len(local_tokens & src_toks) if (local_tokens and src_toks) else 0
+        al_hit = int(bool(q_aliases & src_aliases)) if (q_aliases and src_aliases) else 0
+        local_al_hit = int(bool(local_aliases & src_aliases)) if (local_aliases and src_aliases) else 0
         m_tok_hit = int(bool(m_tokens and src_toks and (m_tokens & src_toks)))
-        metric_hit = 1 if (al_hit or m_tok_hit) else 0
+        metric_hit = 1 if (al_hit or local_al_hit or m_tok_hit) else 0
         per_and_metric = int(bool(per_hit and metric_hit))
         val_or_raw = int(bool(val_hit or raw_hit))
         if not fn_hit and is_fallback_mode:
             entry = {**entry, "citation_fallback": True}
-        key = (fn_hit, per_and_metric, kw_ov if per_and_metric else 0, metric_hit, per_hit, val_or_raw, val_hit, raw_hit, kw_ov)
+        pm_ctx_score = (local_kw_ov * 3 + local_al_hit * 2 + kw_ov) if per_and_metric else 0
+        key = (fn_hit, per_and_metric, pm_ctx_score, metric_hit, per_hit, val_or_raw, local_kw_ov, val_hit, raw_hit, kw_ov)
         if is_sheet_cell:
             sheet_cell_entries.append((key, -seq, entry))
         elif fn_hit:
@@ -1930,11 +2230,12 @@ def retrieve_candidate_sources(
                         "source_base_text": base_combined,
                     })
                 continue
-            ref_snip = _extract_hit_window(ref_body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, m_tokens=m_tokens, has_val_hit=bool(rv))
+            ref_snip, ref_span = _extract_hit_window_with_span(ref_body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, m_tokens=m_tokens or local_tokens, has_val_hit=bool(rv))
             combined = f"{base_combined} | Ref({ref_path}): {ref_snip}".strip(" |")
             truncated = len(ref_body) > len(ref_snip)
         else:
             combined = base_combined
+            ref_span = None
             truncated = False
         if combined:
             entry_ev: dict[str, Any] = {
@@ -1942,7 +2243,9 @@ def retrieve_candidate_sources(
                 "source_identity": ev_identity, "text": combined, "is_cited": bool(fn_hit),
                 "source_truncated": truncated,
             }
-            if ref_body and truncated:
+            if ref_body and ref_span is not None:
+                entry_ev["snippet_span"] = ref_span
+                entry_ev["ref_path"] = ref_path
                 entry_ev["source_full_text"] = ref_body
                 entry_ev["source_base_text"] = base_combined
             _add(fn_hit, combined, per_hit, val_hit, raw_hit, entry_ev)
@@ -1965,46 +2268,86 @@ def retrieve_candidate_sources(
             mv_text = "Market consensus figures: " + "; ".join(mv_lines)
             _add(0, mv_text, per_hit, val_hit, 0, {"source_id": "thesis:market_view", "ref": "thesis:market_view", "kind": "prov", "text": mv_text, "is_cited": False})
 
-    # 2. models.json + model_cells (including sheet-only model citations)
-    if not cited_only or cited_model_specs or cited_model_sheets:
-        seen_models: set[str] = set()
-        for m_spec, c_info in cells_map.items():
-            if not isinstance(c_info, dict) or c_info.get("sheet_ref") or c_info.get("error") or c_info.get("value") is None:
-                continue
-            norm_spec = _normalize_model_spec(m_spec)
-            if norm_spec in seen_models:
-                continue
-            seen_models.add(norm_spec)
-            c_xp, c_sh, _c_coord = parse_model_spec(norm_spec)
+    # 2. models.json + model_cells (including sheet-only model citations & indexed workbook recall)
+    if (not cited_only or cited_model_specs or cited_model_sheets) and cells_map:
+        c_idx = cache.cells_index(cells_map, metric_aliases)
+        c_items = c_idx["items"]
+        if cited_only:
+            cand_cell_indices: set[int] = set()
+            for ms in cited_model_specs:
+                if (pos := c_idx["by_spec"].get(ms)) is not None:
+                    cand_cell_indices.add(pos)
+            for sh_key in cited_model_sheets:
+                cand_cell_indices.update(c_idx["by_sheet"].get(sh_key, ()))
+        else:
+            cand_cell_indices = set()
+            for ms in cited_model_specs:
+                if (pos := c_idx["by_spec"].get(ms)) is not None:
+                    cand_cell_indices.add(pos)
+            for sh_key in cited_model_sheets:
+                cand_cell_indices.update(c_idx["by_sheet"].get(sh_key, ()))
+            for tok in q_tokens:
+                cand_cell_indices.update(c_idx["by_token"].get(tok, ()))
+            for al in q_aliases:
+                cand_cell_indices.update(c_idx["by_alias"].get(al, ()))
+            if fig_p:
+                cand_cell_indices.update(c_idx["by_period"].get(fig_p, ()))
+            # Include numeric value hits via bisect on pre-indexed cells
+            fb_c, fd_c = _to_base(fig.value, fig.unit, fig.scale, fig.currency)
+            if fd_c not in ("unknown_currency", "unknown_per_share") and (loc.get("range_low") is None):
+                cand_dims = [fd_c]
+                if fd_c.endswith("_per_share") and fd_c[:-10] in ("USD", "CNY", "HKD"):
+                    cand_dims.append(fd_c[:-10])
+                elif fd_c in ("USD", "CNY", "HKD"):
+                    cand_dims.append(f"{fd_c}_per_share")
+                elif fd_c in ("count", "other"):
+                    cand_dims.append("other" if fd_c == "count" else "count")
+                ulp_h = 0.5 * (10.0 ** (-fig.decimals))
+                tol_d = max(0.05, ulp_h) if fd_c == "pct" else ulp_h
+                f_es = fig.scale if fig.scale > 1.0 else UNIT_BASE.get(fig.unit, (1.0, ""))[0]
+                tol_b = tol_d * f_es * 1.0002 + 1e-9
+                for cd_i in cand_dims:
+                    if (dv_entry := c_idx["by_dim_val"].get(cd_i)) is not None:
+                        dv_vals, dv_idxs = dv_entry
+                        bi = bisect.bisect_left(dv_vals, fb_c - tol_b)
+                        while bi < len(dv_vals) and dv_vals[bi] <= fb_c + tol_b:
+                            cand_cell_indices.add(dv_idxs[bi])
+                            bi += 1
+        for pos in sorted(cand_cell_indices):
+            ci_rec = c_items[pos]
+            norm_spec = ci_rec["norm_spec"]
+            c_info = ci_rec["c_info"]
             exact_cell_hit = norm_spec in cited_model_specs
-            sheet_cell_hit = bool(cited_model_sheets and (_normalize_vpath(c_xp), c_sh) in cited_model_sheets)
+            sheet_cell_hit = bool(cited_model_sheets and (ci_rec["norm_xp"], ci_rec["sheet"]) in cited_model_sheets)
             fn_hit = int(exact_cell_hit or sheet_cell_hit)
             if cited_only and not fn_hit:
                 continue
-            cu_obj = c_info.get("unit")
-            cu: str = cu_obj if isinstance(cu_obj, str) and cu_obj else "other"
-            c_cur = getattr(cu_obj, "currency", None) or c_info.get("currency")
-            s_ratio = bool(c_info.get("stored_as_ratio") or c_info.get("pct_from_number_format") or getattr(cu_obj, "stored_as_ratio", False) or getattr(cu_obj, "is_pct_number_format", False))
-            val_hit = 0
-            try:
-                val_hit = int(values_within_tolerance(fig, float(c_info["value"]), cu, stored_as_ratio=s_ratio, src_currency=None if s_ratio else c_cur)[0])
-            except (TypeError, ValueError):
-                pass
-            c_text = _format_model_cell_text(norm_spec, c_info)
+            cu = ci_rec["cu"]
+            c_cur = ci_rec["c_cur"]
+            s_ratio = ci_rec["s_ratio"]
+            val_hit = int(
+                values_within_tolerance(
+                    fig, ci_rec["value"], cu, stored_as_ratio=s_ratio, src_currency=None if s_ratio else c_cur
+                )[0]
+            )
+            c_text = ci_rec["c_text"]
             _add(
                 fn_hit,
                 c_text,
-                int(bool(fig_p and normalize_period(c_info.get("period")) == fig_p)),
+                int(bool(fig_p and ci_rec["period"] == fig_p)),
                 val_hit,
                 0,
                 {
                     "source_id": norm_spec, "ref": f"model:{norm_spec}", "kind": "model", "text": c_text,
-                    "cell_value": float(c_info["value"]), "cell_unit": "pct" if s_ratio else cu,
+                    "cell_value": ci_rec["value"], "cell_unit": "pct" if s_ratio else cu,
                     "cell_currency": None if s_ratio else c_cur, "stored_as_ratio": s_ratio,
+                    "period": ci_rec["period"], "metric": str(c_info.get("metric") or c_info.get("row_label") or ""),
                     "source_sha256": str(c_info.get("sha256") or ""), "is_cited": bool(fn_hit),
                     **({"from_sheet_ref": True} if (sheet_cell_hit and not exact_cell_hit) else {}),
                 },
                 is_sheet_cell=(sheet_cell_hit and not exact_cell_hit),
+                precomputed_toks=ci_rec["src_toks"],
+                precomputed_aliases=ci_rec["src_aliases"],
             )
 
     # 3. provenance_records
@@ -2036,7 +2379,7 @@ def retrieve_candidate_sources(
                     not q_aliases or not (q_aliases & cache.alias_groups(body, metric_aliases))
                 ):
                     continue
-            p_text = _extract_hit_window(body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, m_tokens=m_tokens, has_val_hit=bool(val_hit))
+            p_text, p_span = _extract_hit_window_with_span(body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, m_tokens=m_tokens or local_tokens, has_val_hit=bool(val_hit))
             truncated = len(body) > len(p_text)
             entry_p: dict[str, Any] = {
                 "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": p_text,
@@ -2044,6 +2387,7 @@ def retrieve_candidate_sources(
             }
             if truncated:
                 entry_p["source_full_text"] = body
+                entry_p["snippet_span"] = p_span
             _add(fn_hit, p_text, per_hit, val_hit, raw_hit, entry_p)
 
     # 4. facts_ledger (uses exact resolved keys from `resolve_citation_targets`)
@@ -2064,7 +2408,18 @@ def retrieve_candidate_sources(
                 except (TypeError, ValueError):
                     pass
             f_text = f"{frow.get('metric') or ''} ({fp}): {frow.get('value')} {frow.get('unit') or ''} (ref={frow.get('ref') or ''})"
-            _add(fn_hit, f_text, int(bool(fig_p and fp == fig_p)), val_hit, 0, {"source_id": fid, "ref": f"f:{fid}", "kind": "facts", "text": f_text, "is_cited": bool(fn_hit)})
+            _add(
+                fn_hit,
+                f_text,
+                int(bool(fig_p and fp == fig_p)),
+                val_hit,
+                0,
+                {
+                    "source_id": fid, "ref": f"f:{fid}", "kind": "facts", "text": f_text,
+                    "is_cited": bool(fn_hit), "period": fp, "metric": str(frow.get("metric") or ""),
+                    "fact_value": frow.get("value"), "fact_unit": fu, "fact_currency": frow.get("currency"),
+                },
+            )
 
     cited_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
     sheet_cell_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)

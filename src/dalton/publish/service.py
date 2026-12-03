@@ -59,6 +59,7 @@ from src.dalton.publish.match import (
     parse_model_spec,
     read_model_cell,
     read_model_sheet_cells,
+    read_workbook_all_sheets,
     values_within_tolerance,
 )
 from src.dalton.publish.numbers import (
@@ -183,7 +184,7 @@ async def _load_referenced_model_cells(
 ) -> dict[str, dict[str, Any]]:
     """Read `.xlsx` cells explicitly referenced by `model:<path>#<Sheet>!<Cell>` in the draft or facts ledger."""
     specs = _extract_referenced_model_specs(draft_text, facts_text)
-    if not specs or backend is None:
+    if backend is None:
         return {}
 
     version_meta: dict[str, tuple[bool, str]] = {}
@@ -194,6 +195,9 @@ async def _load_referenced_model_cells(
                 bool(ver.get("recalculated", True)),
                 str(ver.get("sha256") or ""),
             )
+
+    if not specs and not version_meta:
+        return {}
 
     xlsx_cache: dict[str, bytes | None] = {}
     cells_out: dict[str, dict[str, Any]] = {}
@@ -372,6 +376,45 @@ async def _load_referenced_model_cells(
         cells_out[f"{xlsx_path}#{norm_sheet_cell}"] = entry
         cells_out[m_spec] = entry
         cells_out[_normalize_model_spec(m_spec)] = entry
+
+    # Also scan all worksheets of already-loaded (or models_doc-registered) recalculated workbooks
+    # so fallback/uncited recall can reach unreferenced peer/financial rows (e.g. Comparable Companies).
+    for vpath, (v_recalc, _v_sha) in version_meta.items():
+        if v_recalc and vpath.lower().endswith(".xlsx") and vpath not in xlsx_cache:
+            xlsx_cache[vpath] = await _read_optional_bytes(backend, vpath)
+    for xlsx_path, xlsx_bytes in xlsx_cache.items():
+        if not xlsx_bytes:
+            continue
+        recalc, _sha_meta = version_meta.get(xlsx_path, (True, ""))
+        if not recalc:
+            continue
+        file_sha = hashlib.sha256(xlsx_bytes).hexdigest()
+        all_sheets = await asyncio.to_thread(read_workbook_all_sheets, xlsx_bytes)
+        for resolved_sh, sheet_cells in all_sheets:
+            for sc in sheet_cells:
+                coord_i = str(sc["coord"])
+                ckey = f"{xlsx_path}#{resolved_sh}!{coord_i}"
+                cells_out.setdefault(
+                    ckey,
+                    {
+                        "value": sc["value"],
+                        "unit": sc["unit"],
+                        "currency": sc["currency"],
+                        "stored_as_ratio": sc["stored_as_ratio"],
+                        "pct_from_number_format": sc["pct_from_number_format"],
+                        "unit_conflict_warning": sc["unit_conflict_warning"],
+                        "row_label": sc["row_label"],
+                        "col_label": sc["col_label"],
+                        "sheet_unit_note": sc["sheet_unit_note"],
+                        "period": sc["period"],
+                        "metric": sc["metric"],
+                        "recalculated": recalc,
+                        "sha256": file_sha,
+                        "file_sha256": file_sha,
+                        "from_xlsx": True,
+                        "from_workbook_scan": True,
+                    },
+                )
 
     return cells_out
 
@@ -1108,7 +1151,8 @@ async def run_check_draft(
     # provenance precheck and the reusable-audit hash, which previously ran
     # before the deadline existed and so could burn unbounded CPU (and loop
     # time) before the budgeted phases even began.
-    audit_deadline = time.monotonic() + get_dalton_config().publish.audit_total_timeout_s
+    t_load_start = time.monotonic()
+    audit_deadline = t_load_start + get_dalton_config().publish.audit_total_timeout_s
 
     source_read_errors: dict[str, Any] = {}
     if thesis_doc is None:
@@ -1151,6 +1195,14 @@ async def run_check_draft(
 
     unrecalc_warnings = await _check_unrecalculated_models(
         backend, draft_text, facts_text
+    )
+    logger.info(
+        "[AuditStage] stage=load_inputs draft=%s prov=%d model_cells=%d evidence_refs=%d elapsed_ms=%d",
+        draft_path,
+        len(provenance_records or {}),
+        len(model_cells or {}),
+        len(evidence_ref_bodies or {}),
+        int((time.monotonic() - t_load_start) * 1000),
     )
     audit_path, annotated_path = _derive_sidecar_paths(draft_path)
     para_cache_path = _derive_para_cache_path(draft_path)
@@ -1240,6 +1292,7 @@ async def run_check_draft(
         return {"ok": False, "message": str(e)}
     audit.unrecalculated_model_warnings = unrecalc_warnings
 
+    t_write_start = time.monotonic()
     audit_md = await asyncio.to_thread(render_audit_md, audit, draft_path=draft_path)
     annotated_md = await asyncio.to_thread(render_annotated_draft, draft_text, audit)
     await backend.awrite_text(audit_path, audit_md)
@@ -1248,6 +1301,11 @@ async def run_check_draft(
         await backend.awrite_text(
             para_cache_path, serialize_paragraph_cache(audit.paragraph_cache)
         )
+    logger.info(
+        "[AuditStage] stage=write_sidecars draft=%s elapsed_ms=%d",
+        draft_path,
+        int((time.monotonic() - t_write_start) * 1000),
+    )
 
     unrecalc_lead = f"{'；'.join(unrecalc_warnings)}。" if unrecalc_warnings else ""
     facts_suffix = f"（{facts_notice}）" if facts_notice else ""
@@ -1627,7 +1685,8 @@ async def _run_publish_state_machine(
     # A5: the publish state machine re-audits through the same wall-clock budget
     # as check_draft — its provenance precheck, reuse hash and audit phases all
     # hang off this one deadline.
-    audit_deadline = time.monotonic() + get_dalton_config().publish.audit_total_timeout_s
+    t_load_start = time.monotonic()
+    audit_deadline = t_load_start + get_dalton_config().publish.audit_total_timeout_s
 
     latest_map = await db_knowledge.list_all_latest_for_workspace(
         workspace_id, valid_only=True

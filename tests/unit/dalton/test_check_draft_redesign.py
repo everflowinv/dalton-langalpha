@@ -1277,3 +1277,468 @@ async def test_r10_b5_b6_b7_b8_worker_cancel_shared_batch_deadline_no_post_deadl
     md_unc = render_audit_md(aud_unc, draft_path="drafts/w.md")
     assert "另有未能判断 1" in md_unc
     assert "另有无法判断" not in md_unc
+
+
+# ---------------------------------------------------------------------------
+# 7. Round 11 offline regression tests (blind r10 missed 5 errors + dedup/pre-verify)
+# ---------------------------------------------------------------------------
+
+
+def test_r11_e01_magnitude_conflict_in_markdown_table_inherits_header_unit() -> None:
+    """r10 E-01 (F-103) shape: markdown table row '| 9M26 | 97,237 | ... | 3,606 |' inherits
+    CNY_mn from the multiline table header/caption so mechanical verify confirms the 10x
+    magnitude conflict (10,084.3 亿元 vs 97,237 百万元) instead of downgrading to uncertain.
+    Also verifies single-currency scaled tokens ('17,871 百万', '17,948M') without mixing currencies."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+
+    ref_table_body = (
+        "### 分部业绩（单位：人民币百万元）\n"
+        "| 期间 | 国内收入 | 国内经营利润（OPM） | 海外收入 | 海外经营利润 | 未分摊项目 | 集团经营利润 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| 9M26 | 97,237 | 7,246（7.5%） | 3,606 | (79) | (450) | 6,717 |\n\n"
+        "### 盈利汇总（百万元）\n"
+        "| 指标 | FY23 | FY24 | FY25 |\n"
+        "| --- | --- | --- | --- |\n"
+        "| Non-IFRS 经调整净利润 | 10,271 | 17,716 | 20,647 |\n"
+    )
+    cand_table = [{
+        "source_id": "E-20261123-04",
+        "kind": "evidence",
+        "text": f"分部数据 | Ref(sources/ks_3q26.md): {ref_table_body}",
+        "source_full_text": ref_table_body,
+        "source_base_text": "分部数据",
+        "is_cited": False,
+        "citation_fallback": True,
+    }]
+
+    # E-01: 9M26 集团总收入 10,084.3 亿元 (10x error vs 1,008.43 亿元)
+    fig_e01 = extract_figures("9M26 集团总收入 10,084.3 亿元中，国内分部占 96.4%。\n")[0]
+    b_e01, det_e01 = verify_llm_judge_verdict(
+        fig_e01,
+        {
+            "verdict": "contradicted",
+            "matched_source_id": "E-20261123-04",
+            "quote": "| 9M26 | 97,237 | 7,246（7.5%） | 3,606 | (79) | (450) | 6,717 |",
+            "quote_number_raw": "97,237",
+            "explanation": "9M26 国内 97,237 百万元 + 海外 3,606 百万元 = 1,008.43 亿元，草稿 10,084.3 亿元高出 10 倍",
+        },
+        cand_table,
+    )
+    assert b_e01 == "contradicted", f"E-01 must stay contradicted, got {(b_e01, det_e01)}"
+    assert det_e01["reason"] == "source_conflict"
+
+    # Also resolves table-header-unit verification (F-100 shape: 102.71 亿元 == 10,271 百万元)
+    fig_f100 = extract_figures("FY23 Non-IFRS 经调整净利润为 102.71 亿元。\n")[0]
+    b_f100, _ = verify_llm_judge_verdict(
+        fig_f100,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-20261123-04",
+            "quote": "| Non-IFRS 经调整净利润 | 10,271 | 17,716 | 20,647 |",
+            "quote_number_raw": "10,271",
+            "explanation": "10,271 百万元 == 102.71 亿元",
+        },
+        cand_table,
+    )
+    assert b_f100 == "verified"
+
+    # Single-currency scaled tokens ('17,948M', '17,871 百万') verify against 亿元; mixed currency stays blocked
+    fig_notes = extract_figures("供应链应付票据 179.48 亿元。\n")[0]
+    b_cny, _ = verify_llm_judge_verdict(
+        fig_notes,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-CNY",
+            "quote": "供应链应付票据 17,948M",
+            "quote_number_raw": "17,948M",
+            "explanation": "17,948M 人民币 == 179.48 亿元",
+        },
+        [{"source_id": "E-CNY", "kind": "evidence", "text": "快手 3Q26 人民币负债明细：供应链应付票据 17,948M。"}],
+    )
+    assert b_cny == "verified"
+
+    b_mixed, _ = verify_llm_judge_verdict(
+        fig_notes,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-MIX",
+            "quote": "供应链应付票据 17,948M",
+            "quote_number_raw": "17,948M",
+            "explanation": "mixed currency must not guess",
+        },
+        [{"source_id": "E-MIX", "kind": "evidence", "text": "汇率说明：美元 USD 与人民币 CNY 并列，供应链应付票据 17,948M。"}],
+    )
+    assert b_mixed == "uncertain", "Mixed-currency source must never silently assume CNY"
+
+
+def test_r11_e03_and_e08_period_errors_and_transition_level_direction() -> None:
+    """r10 E-03 (F-117) & E-08 (F-203) shapes:
+    1) Transition endpoints ('由 1Q24 的 57.3% 下滑至 3Q26 的 51.0%', '同比下滑至 107.35 亿元',
+       '同比大降 84% 至 7.90 亿元') are treated as positive levels, not negative deltas.
+    2) Period misattribution where numeric values match (1Q24 vs 1Q25 for 57.3%; FY25 vs 9M26/9M
+       for 107.35 亿元) MUST stay `contradicted` and NEVER flip to `verified`."""
+    from src.dalton.publish.audit import _JUDGE_INSTRUCTIONS, verify_llm_judge_verdict
+
+    assert "PERIOD MISATTRIBUTION" in _JUDGE_INSTRUCTIONS
+
+    # E-03: "由 1Q24 的 57.3% 下滑至 3Q26 的 51.0%" (truth: 1Q25)
+    figs_l39 = extract_figures(
+        "导致 DAU/MAU 粘性连续四个季度由 1Q24 的 57.3% 下滑至 3Q26 的 51.0%。\n"
+    )
+    fig_573, fig_510 = figs_l39[0], figs_l39[1]
+    assert fig_573.raw == "57.3%" and fig_573.period == "1Q24"
+    assert fig_510.raw == "51.0%" and fig_510.period == "3Q26"
+    cand_e03 = [{"source_id": "E-20261123-01", "kind": "evidence", "text": "快手 DAU/MAU 由 1Q25 的 57.3% 四连降至 3Q26 的 51.0%。"}]
+
+    for dir_kw in ({"direction": 1, "quote_direction": 1}, {}):
+        b_e03, det_e03 = verify_llm_judge_verdict(
+            fig_573,
+            {
+                "verdict": "contradicted",
+                "matched_source_id": "E-20261123-01",
+                "quote": "由 1Q25 的 57.3% 四连降至 3Q26 的 51.0%",
+                "quote_number_raw": "57.3%",
+                "explanation": "草稿将 57.3% 写为 1Q24，但来源明确记载为 1Q25",
+                **dir_kw,
+            },
+            cand_e03,
+        )
+        assert b_e03 == "contradicted", f"E-03 period conflict must stay contradicted ({dir_kw}): {(b_e03, det_e03)}"
+
+    # Adjacent endpoint F-118 (3Q26 51.0%) verifies cleanly without direction failure
+    b_510, _ = verify_llm_judge_verdict(
+        fig_510,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-20261123-01",
+            "quote": "四连降至 3Q26 的 51.0%",
+            "quote_number_raw": "51.0%",
+            "direction": 1,
+            "quote_direction": 1,
+            "explanation": "3Q26 DAU/MAU 为 51.0%",
+        },
+        cand_e03,
+    )
+    assert b_510 == "verified"
+
+    # E-08: "第一，FY25 经营现金流同比下滑至 107.35 亿元" (truth: 9M26 / 2026 年前三季度)
+    fig_e08 = extract_figures("第一，FY25 经营现金流同比下滑至 107.35 亿元。\n")[0]
+    assert fig_e08.period == "FY2025"
+    cand_e08 = [{"source_id": "de62d7c4-0f13-4d83-9064-9882e6f849fa", "kind": "prov", "text": "2026 年前三季度净流入107.35亿元。"}]
+    for quote_str in ("2026 年前三季度净流入107.35亿元", "前三季度净流入107.35亿元"):
+        b_e08, det_e08 = verify_llm_judge_verdict(
+            fig_e08,
+            {
+                "verdict": "contradicted",
+                "matched_source_id": "de62d7c4-0f13-4d83-9064-9882e6f849fa",
+                "quote": quote_str,
+                "quote_number_raw": "107.35亿元",
+                "direction": 1,
+                "quote_direction": 1,
+                "explanation": "草稿将 107.35 亿元归属 FY25，但来源明确说明为 2026 年前三季度（9M26）",
+            },
+            cand_e08,
+        )
+        assert b_e08 == "contradicted", f"E-08 period conflict must stay contradicted ({quote_str!r}): {(b_e08, det_e08)}"
+
+    # Transition-to target after delta: "同比大降 84% 至 7.90 亿元" -> 7.90 亿元 is positive level (+1)
+    figs_drop = extract_figures("Non-IFRS 经调整净利润同比大降 84% 至 7.90 亿元。\n")
+    b_lvl, _ = verify_llm_judge_verdict(
+        figs_drop[1],
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-NI",
+            "quote": "经调整净利润 7.90 亿元",
+            "quote_number_raw": "7.90 亿元",
+            "direction": 1,
+            "quote_direction": 1,
+            "explanation": "match",
+        },
+        [{"source_id": "E-NI", "kind": "evidence", "text": "3Q26 经调整净利润 7.90 亿元。"}],
+    )
+    assert b_lvl == "verified"
+
+
+def test_r11_e04_scalar_cited_ratio_supplemental_recall_and_derived_conflict() -> None:
+    """r10 E-04 (F-054) shape: when a derived ratio ('153.9%') cites only scalar CNY_mn facts
+    (`net_cash_basic`, `net_cash_strict`) whose dimension is incompatible with `pct`, recall keeps
+    the cited scalars AND supplements with bounded uncited recall (`E-20261123-06` with RMB market
+    cap 73,453 百万), and `verify_llm_judge_verdict` confirms derived-formula `contradicted`."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+    from src.dalton.publish.match import retrieve_candidate_sources
+    from src.dalton.publish.numbers import parse_facts_ledger
+
+    facts_md = (
+        "<!-- FACTS-LEDGER -->\n"
+        "| id | metric | period | value | unit | ref |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| net_cash_basic | 基础净现金 | 3Q26 | 99848.0 | CNY_mn | 3Q26中报 |\n"
+        "| net_cash_strict | 严格净现金 | 3Q26 | 49762.0 | CNY_mn | 3Q26中报 |\n"
+        "<!-- END -->\n"
+    )
+    thesis_doc = {
+        "evidence": [
+            {
+                "id": "E-20261123-06",
+                "period": "3Q26",
+                "fact": "2026-11-23 快手总市值约人民币 73,453 百万，基础净现金 99,848 百万元。",
+                "figures": [],
+            }
+        ]
+    }
+    draft = (
+        "## 摘要\n\n"
+        "3Q26 基础净现金 998.48 亿元（相当于人民币市值的 153.9%），严格净现金降至 497.62 亿元 [引用19][引用3]。\n\n"
+        "## 引用\n"
+        "[引用19]: f:net_cash_basic\n"
+        "[引用3]: f:net_cash_strict\n"
+    )
+    figs = extract_figures(draft)
+    ledger = parse_facts_ledger(facts_md)
+    fig_cash, fig_ratio = figs[0], figs[1]
+    assert fig_cash.raw == "998.48 亿元"
+    assert fig_ratio.raw == "153.9%"
+
+    # Same-dimension scalar figure (998.48 亿元) stays strictly cited-only
+    cands_cash = retrieve_candidate_sources(fig_cash, thesis_doc=thesis_doc, facts_ledger=ledger, limit=8)
+    assert {c["source_id"] for c in cands_cash} == {"net_cash_basic", "net_cash_strict"}
+
+    # Incompatible-dimension ratio figure (153.9%) supplements cited scalars with market-cap source
+    cands_ratio = retrieve_candidate_sources(fig_ratio, thesis_doc=thesis_doc, facts_ledger=ledger, limit=8)
+    cids_ratio = {c["source_id"] for c in cands_ratio}
+    assert "net_cash_basic" in cids_ratio
+    assert "E-20261123-06" in cids_ratio
+
+    # Mechanical verification confirms derived formula conflict: 99848.0 / 73453 = 135.93% != 153.9%
+    b_con, det_con = verify_llm_judge_verdict(
+        fig_ratio,
+        {
+            "verdict": "contradicted",
+            "formula": "ratio",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "net_cash_basic", "quote": "基础净现金 (3Q26): 99848.0 CNY_mn", "quote_number_raw": "99848.0 CNY_mn"},
+                {"source_id": "E-20261123-06", "quote": "总市值约人民币 73,453 百万", "quote_number_raw": "人民币 73,453 百万"},
+            ],
+            "explanation": "99,848 / 73,453 = 135.9%，而非草稿写的 153.9%",
+        },
+        cands_ratio,
+    )
+    assert b_con == "contradicted", f"Derived formula conflict must verify as contradicted: {(b_con, det_con)}"
+    assert det_con["reason"] == "source_conflict"
+
+    # Guard: if draft had true value 135.9%, contradicted with same operands is rejected (not false conflict)
+    fig_true = extract_figures("3Q26 基础净现金 998.48 亿元（相当于人民币市值的 135.9%）。\n")[1]
+    b_guard, _ = verify_llm_judge_verdict(
+        fig_true,
+        {
+            "verdict": "contradicted",
+            "formula": "ratio",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "net_cash_basic", "quote": "基础净现金 (3Q26): 99848.0 CNY_mn", "quote_number_raw": "99848.0 CNY_mn"},
+                {"source_id": "E-20261123-06", "quote": "总市值约人民币 73,453 百万", "quote_number_raw": "人民币 73,453 百万"},
+            ],
+            "explanation": "false conflict",
+        },
+        cands_ratio,
+    )
+    assert b_guard == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_r11_e10_workbook_scan_comparable_companies_and_local_entity_recall(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """r10 E-10 (F-265) shape:
+    1) `_load_referenced_model_cells` scans all worksheets of referenced `.xlsx` workbooks so
+       unreferenced peer rows in `Comparable Companies` (Meta NTM P/E 15.7x) are loaded, and parses
+       English sheet-level unit notes ('All figures in RMB millions' -> CNY_mn).
+    2) Local-clause entity scoring ranks Meta's NTM P/E (15.7x) ahead of Alphabet's (17.3x) even
+       when both appear in the same multi-company sentence with a broken `prov:` citation."""
+    from src.dalton.publish.match import retrieve_candidate_sources
+    from src.dalton.publish.service import _load_referenced_model_cells
+    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+
+    xlsx_bytes = _build_minimal_xlsx_bytes(
+        {
+            "Comparable Companies": [
+                ["Company", "Gross Margin (%)", "OPM (%)", "NTM P/E (x)", "EV / EBITDA (x)"],
+                ["Meta Platforms", 81.0, 37.8, 15.7, 12.6],
+                ["Alphabet", 58.2, 33.3, 17.3, 13.1],
+                ["Snap", 59.2, 0.1, 45.0, 22.0],
+                ["1024.HK / Kuaishou (FY27E)", 48.7, 8.9, 13.5, 1.27],
+            ],
+            "Revenue Model": [
+                ["Kuaishou Revenue Model (All figures in RMB millions)", None, None],
+                ["Line Item", "FY26E", "FY27E"],
+                ["FY27E Online Marketing Gross Profit", 48000.0, 52194.59],
+            ],
+        }
+    )
+
+    draft = (
+        "## 行业与竞争\n\n"
+        "全球坐标对照 [引用46]：Meta（毛利率 81.0%、OPM 37.8%、NTM P/E 17.3 倍）与 "
+        "Alphabet（OPM 33.3%、NTM P/E 17.3 倍）表现强劲；快手 FY27E EV/EBITDA 为 1.27 倍 [引用47]。\n\n"
+        "## 引用\n"
+        "[引用46]: prov:peers_usd_20261123\n"
+        "[引用47]: model:model/1024.HK-model-v02.xlsx#Comparable Companies!E5\n"
+    )
+    backend = create_autospec(SandboxBackend, instance=True)
+    backend.adownload_file_bytes.side_effect = (
+        lambda p: xlsx_bytes if p == "model/1024.HK-model-v02.xlsx" else None
+    )
+    loaded_cells = await _load_referenced_model_cells(backend, draft)
+
+    # Full workbook scan loaded Meta's NTM P/E cell AND parsed English RMB millions unit note
+    meta_key = "model/1024.HK-model-v02.xlsx#Comparable Companies!D2"
+    assert meta_key in loaded_cells and loaded_cells[meta_key]["value"] == pytest.approx(15.7)
+    assert loaded_cells[meta_key].get("from_workbook_scan") is True
+    rev_key = "model/1024.HK-model-v02.xlsx#Revenue Model!C3"
+    assert rev_key in loaded_cells and loaded_cells[rev_key]["unit"] == "CNY_mn"
+
+    figs = extract_figures(draft)
+    fig_meta_pe = next(f for f in figs if f.raw == "17.3 倍")
+    cands_meta = retrieve_candidate_sources(fig_meta_pe, model_cells=loaded_cells, limit=8)
+    assert cands_meta, "Fallback recall should find Comparable Companies cells"
+    assert cands_meta[0]["source_id"] == meta_key, (
+        f"Meta NTM P/E (15.7x) must rank #1 ahead of Alphabet (17.3x), got {[c['source_id'] for c in cands_meta[:4]]}"
+    )
+
+    # End-to-end aaudit_draft catches Meta 17.3 倍 as contradicted and flags broken prov ref
+    async def _judge_e10(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        pool = {c["source_id"]: c for c in payload["candidate_sources_pool"]}
+        items = []
+        for f in payload["figures"]:
+            cids = f["candidate_source_ids"]
+            if f["raw"] == "17.3 倍" and meta_key in cids and f["char_span"][0] < 55:
+                items.append({
+                    "id": f["id"],
+                    "verdict": "contradicted",
+                    "matched_source_id": meta_key,
+                    "quote": pool[meta_key]["text"],
+                    "quote_number_raw": "15.7",
+                    "explanation": "Meta NTM P/E 为 15.7 倍，草稿误写为 Alphabet 的 17.3 倍",
+                })
+            else:
+                items.append({"id": f["id"], "verdict": "unverified", "quote_number_raw": None, "explanation": "stub"})
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_e10))
+    res = await aaudit_draft(draft, model_cells=loaded_cells, use_llm_judge=True, user_id="local-dev-user")
+    assert any(c["raw"] == "17.3 倍" and c["ref"] == meta_key for c in res.contradicted)
+    assert "prov:peers_usd_20261123" in res.broken_ref_keys
+
+
+@pytest.mark.asyncio
+async def test_r11_pool_span_dedup_context_prefix_append_and_mechanical_pre_verify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Latency compression checks:
+    1) Overlapping hit windows of the same long evidence ref_body merge into 1 contiguous snippet
+       with base_text emitted once, cutting payload tokens dramatically.
+    2) Consecutive paragraphs deduplicate shared context_prefix via context_prefix_ref + context_prefix_append.
+    3) Exact-cited scalar model cell matching value+unit+period+metric is mechanically pre-verified
+       without calling assist_json, while period/value mismatches still go to LLM."""
+    import json
+    from src.dalton.publish.audit import _build_judge_batch_payload, _estimate_json_tokens
+    from src.dalton.publish.match import retrieve_candidate_sources
+
+    # 1. Overlapping hit-window span merging + single base_text emission
+    long_ref = (
+        ("前置背景描述" * 80)
+        + " 3Q26 指标甲 111.1 亿元；3Q26 指标乙 222.2 亿元；3Q26 指标丙 333.3 亿元；3Q26 指标丁 444.4 亿元。"
+        + ("后续说明文字" * 80)
+    )
+    thesis_doc = {
+        "evidence": [
+            {
+                "id": "E-SHARED-LONG",
+                "period": "3Q26",
+                "fact": "UNIQUE_BASE_HEADER：" + ("很长的证据摘要内容用于验证不会重复拼接" * 8),
+                "source": {"ref": {"path": "sources/ks.md"}},
+                "figures": [],
+            }
+        ]
+    }
+    ev_bodies = {"sources/ks.md": long_ref}
+    draft_multi = (
+        "## 业绩\n\n"
+        "3Q26 指标甲 111.1 亿元，3Q26 指标乙 222.2 亿元，3Q26 指标丙 333.3 亿元，3Q26 指标丁 444.4 亿元。\n"
+    )
+    figs_m = extract_figures(draft_multi)
+    batch_items = [
+        (i, f, retrieve_candidate_sources(f, thesis_doc=thesis_doc, evidence_ref_bodies=ev_bodies, limit=8))
+        for i, f in enumerate(figs_m)
+    ]
+    payload, local_map = _build_judge_batch_payload(batch_items, section_title="业绩")
+    pool = payload["candidate_sources_pool"]
+    assert len(pool) == 1, f"Overlapping windows of the same source must merge into 1 snippet, got {len(pool)}"
+    assert pool[0]["text"].count("UNIQUE_BASE_HEADER") == 1
+    assert _estimate_json_tokens(json.dumps(payload, ensure_ascii=False)) < 3000
+
+    # 2. Incremental context_prefix_ref + context_prefix_append
+    p1 = "第一段背景口径说明：" + ("详细分析文字" * 25)
+    p2 = "第二段补充口径说明：" + ("进一步说明文字" * 25)
+    f_a = extract_figures("3Q26 收入 10 亿元。\n")[0]
+    f_b = extract_figures("3Q26 收入 20 亿元。\n")[0]
+    f_a.location["context_prefix"] = p1
+    f_b.location["context_prefix"] = f"{p1}\n{p2}"
+    p_ctx, _ = _build_judge_batch_payload([(0, f_a, []), (1, f_b, [])], section_title="测试")
+    assert p_ctx["figures"][0]["context_prefix"] == p1
+    assert p_ctx["figures"][1].get("context_prefix_ref") == "J-001"
+    assert p_ctx["figures"][1].get("context_prefix_append") == p2
+    assert "context_prefix" not in p_ctx["figures"][1]
+
+    # 3. Mechanical pre-verification skips LLM only when period+metric+value+unit all match
+    draft_pre = (
+        "## 财务\n\n"
+        "FY27E 营业收入为 1,230.6 亿元 [引用1]。\n"
+        "FY25 营业收入为 1,230.6 亿元 [引用1]。\n\n"
+        "## 引用\n"
+        "[引用1]: model:model/m.xlsx#IS!C2\n"
+    )
+    model_cells_pre = {
+        "model/m.xlsx#IS!C2": {
+            "value": 123060.0,
+            "unit": "CNY_mn",
+            "currency": "CNY",
+            "stored_as_ratio": False,
+            "period": "FY2027",
+            "metric": "营业收入",
+            "row_label": "营业收入",
+            "col_label": "FY27E",
+            "recalculated": True,
+            "from_xlsx": True,
+        }
+    }
+    sent_to_llm: list[tuple[str, str]] = []
+
+    async def _judge_capture(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        for f in payload["figures"]:
+            sent_to_llm.append((f["raw"], str(f.get("sentence") or "")))
+            items.append({
+                "id": f["id"],
+                "verdict": "contradicted",
+                "matched_source_id": "model/m.xlsx#IS!C2",
+                "quote": payload["candidate_sources_pool"][0]["text"],
+                "quote_number_raw": "123060.0",
+                "explanation": "草稿写 FY25，模型单元格为 FY2027",
+            })
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_capture))
+    res_pre = await aaudit_draft(
+        draft_pre,
+        model_cells=model_cells_pre,
+        use_llm_judge=True,
+        user_id="local-dev-user",
+    )
+    # FY27E exact match was mechanically pre-verified (never sent to LLM); FY25 period mismatch went to LLM and was caught!
+    assert res_pre.matched == 1
+    assert len(res_pre.contradicted) == 1
+    assert res_pre.labeling.get("pre_verified_figures") == 1
+    assert len(sent_to_llm) == 1 and "FY25" in sent_to_llm[0][1]
+
