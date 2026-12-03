@@ -522,6 +522,10 @@ class TestPublicOgMetaEndpoint:
         monkeypatch.setattr(public_og, "get_thread_by_share_token", mock_get_thread)
         monkeypatch.setattr(public_og, "serves_public_links", mock_serves_public)
         monkeypatch.setattr(public_og, "get_brand_name", mock_brand)
+        from src.dalton import access_tiers
+
+        mock_internal = create_autospec(access_tiers.is_internal_or_admin, return_value=True)
+        monkeypatch.setattr(access_tiers, "is_internal_or_admin", mock_internal)
 
         client = _make_client()
         auth_headers = {
@@ -537,6 +541,12 @@ class TestPublicOgMetaEndpoint:
         assert resp_thread.status_code == 200
         assert _extract_meta(resp_thread.text)["og:title"] == ["内部投委会纪要"]
         assert "secret" not in resp_thread.text
+
+        # Owner no longer internal: brand only, like the share itself (404).
+        mock_internal.return_value = False
+        resp_downgraded = client.get("/api/v1/public/og-meta", params={"path": "/s/OrgThread001"})
+        assert _extract_meta(resp_downgraded.text)["og:title"] == ["Everflow"]
+        assert "内部投委会纪要" not in resp_downgraded.text
 
         # 2. Organization-only file (resolve_link(user_id=None) raises 401 members_only)
         mock_resolve_link.side_effect = HTTPException(
