@@ -236,6 +236,16 @@ def mcp_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     )
     monkeypatch.setattr(guards.tl_db, "open_runs_of_user", open_runs_mock)
 
+    open_execs_mock = create_autospec(
+        guards._open_automation_executions_of_user, spec_set=True, return_value=[]
+    )
+    monkeypatch.setattr(guards, "_open_automation_executions_of_user", open_execs_mock)
+
+    sandbox_if_running_mock = create_autospec(
+        agent_tools.sandbox_if_running, spec_set=True, return_value=None
+    )
+    monkeypatch.setattr(agent_tools, "sandbox_if_running", sandbox_if_running_mock)
+
     audit_records: list[dict[str, Any]] = []
 
     async def _capture_audit(record: dict[str, Any]) -> None:
@@ -253,6 +263,8 @@ def mcp_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "cache": cache,
         "tier_mock": tier_mock,
         "open_runs_mock": open_runs_mock,
+        "open_execs_mock": open_execs_mock,
+        "sandbox_if_running_mock": sandbox_if_running_mock,
         "audit_mock": audit_mock,
         "audit_records": audit_records,
     }
@@ -2249,8 +2261,10 @@ class TestReviewRound2Fixes:
         large_body = _decode_result(large_res)
         assert large_body["error"] == "file_too_large"
         assert large_body["retryable"] is False
-        assert "https://dalton.example.com/chat?workspace=" in large_body["message"]
-        assert "data/huge.csv" in large_body["message"]
+        assert (
+            f"https://dalton.example.com/chat/{ws_id}?file=data%2Fhuge.csv"
+            in large_body["message"]
+        )
 
         assert sec_res.is_error is True
         sec_body = _decode_result(sec_res)
@@ -2335,3 +2349,754 @@ class TestReviewRound2Fixes:
         assert mcp_env["audit_records"]
         assert mcp_env["audit_records"][-1]["tool_name"] == "get_portfolio"
         assert mcp_env["audit_records"][-1]["caller_ip"] == "203.0.113.77"
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-3 Review Fixes Coverage (Items 1–7)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewRound3Fixes:
+    @pytest.mark.asyncio
+    async def test_run_automation_does_not_cache_empty_task_id_and_recovers_on_retry(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 1: empty conversation_thread_id returns starting without caching; retry recovers."""
+        aid = str(uuid4())
+        exec_id = str(uuid4())
+        real_tid = str(uuid4())
+
+        monkeypatch.setattr(
+            agent_tools.auto_db,
+            "get_automation",
+            create_autospec(
+                agent_tools.auto_db.get_automation,
+                spec_set=True,
+                return_value={
+                    "automation_id": aid,
+                    "user_id": "ext-user-1",
+                    "scope": "personal",
+                    "name": "Morning Brief",
+                },
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "enforce_maintenance_admission_for_automation",
+            create_autospec(
+                agent_tools.enforce_maintenance_admission_for_automation,
+                spec_set=True,
+                return_value=None,
+            ),
+        )
+        trigger_mock = create_autospec(
+            agent_tools.automation_lifecycle.trigger_automation,
+            spec_set=True,
+            return_value={"execution_id": exec_id, "automation_id": aid, "status": "triggered"},
+        )
+        monkeypatch.setattr(
+            agent_tools.automation_lifecycle, "trigger_automation", trigger_mock
+        )
+
+        exec_row_state: dict[str, Any] = {
+            "automation_execution_id": exec_id,
+            "automation_id": aid,
+            "status": "pending",
+            "conversation_thread_id": None,
+        }
+        exec_lookup_mock = create_autospec(
+            agent_tools.exec_db.get_execution_for_settlement,
+            spec_set=True,
+            side_effect=lambda _eid: dict(exec_row_state),
+        )
+        monkeypatch.setattr(
+            agent_tools.exec_db, "get_execution_for_settlement", exec_lookup_mock
+        )
+
+        idem_key = agent_tools._compute_request_key(
+            user_id="ext-user-1",
+            tool_name="run_automation",
+            idempotency_key="auto-starting-1",
+            implicit_parts=(aid,),
+        )
+
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            # 1st call: execution has no conversation_thread_id yet -> status=starting, NOT cached.
+            r1 = await mcp_env["server"].call_tool(
+                "run_automation",
+                {"automation_id": aid, "idempotency_key": "auto-starting-1"},
+            )
+            assert r1.is_error is False
+            b1 = _decode_result(r1)
+            assert b1["execution_id"] == exec_id
+            assert b1["status"] == "starting"
+            assert b1["task_id"] is None
+            assert b1["thread_id"] is None
+            assert b1["deduplicated"] is False
+            assert f"dalton:mcp:idem:{idem_key}" not in mcp_env["redis"].store
+            assert mcp_env["redis"].store.get(f"dalton:mcp:idem_exec:{idem_key}") == exec_id
+
+            # 2nd call before thread appears: re-reads by execution_id, does not re-trigger or cache.
+            r2 = await mcp_env["server"].call_tool(
+                "run_automation",
+                {"automation_id": aid, "idempotency_key": "auto-starting-1"},
+            )
+            assert r2.is_error is False
+            b2 = _decode_result(r2)
+            assert b2["execution_id"] == exec_id
+            assert b2["status"] == "starting"
+            assert b2["task_id"] is None
+            assert b2["deduplicated"] is True
+            assert f"dalton:mcp:idem:{idem_key}" not in mcp_env["redis"].store
+
+            # Thread is now associated on the execution row.
+            exec_row_state["status"] = "running"
+            exec_row_state["conversation_thread_id"] = real_tid
+
+            # 3rd call: re-reads by execution_id, sees thread_id, caches completed receipt.
+            r3 = await mcp_env["server"].call_tool(
+                "run_automation",
+                {"automation_id": aid, "idempotency_key": "auto-starting-1"},
+            )
+            assert r3.is_error is False
+            b3 = _decode_result(r3)
+            assert b3["execution_id"] == exec_id
+            assert b3["status"] == "running"
+            assert b3["task_id"] == real_tid
+            assert b3["thread_id"] == real_tid
+            assert b3["deduplicated"] is True
+            assert b3["dalton_url"] == f"https://dalton.example.com/chat/{real_tid}"
+            assert f"dalton:mcp:idem:{idem_key}" in mcp_env["redis"].store
+
+            # 4th call: hits idempotency cache directly without another DB lookup or trigger.
+            r4 = await mcp_env["server"].call_tool(
+                "run_automation",
+                {"automation_id": aid, "idempotency_key": "auto-starting-1"},
+            )
+            assert r4.is_error is False
+            b4 = _decode_result(r4)
+            assert b4["task_id"] == real_tid
+            assert b4["status"] == "running"
+            assert b4["deduplicated"] is True
+        finally:
+            _unbind_principal(tokens)
+
+        trigger_mock.assert_awaited_once_with(aid, "ext-user-1")
+        assert exec_lookup_mock.await_count == 3
+        quota_total = sum(
+            int(v) for k, v in mcp_env["redis"].store.items() if ":quota:task:" in k
+        )
+        assert quota_total == 1
+
+    @pytest.mark.asyncio
+    async def test_workspace_file_deep_link_format_on_413_415_and_success(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 2: file links use build_workspace_file_deep_link (/chat/{ws_id}?file=<quoted>)."""
+        ws_id = str(uuid4())
+        file_path = "reports/Q4 2026/big model.xlsx"
+        expected_url = f"https://dalton.example.com/chat/{ws_id}?file=reports%2FQ4%202026%2Fbig%20model.xlsx"
+
+        monkeypatch.setattr(
+            agent_tools,
+            "require_workspace_access",
+            create_autospec(
+                agent_tools.require_workspace_access,
+                spec_set=True,
+                return_value={"workspace_id": ws_id, "user_id": "ext-user-1"},
+            ),
+        )
+        read_mock = create_autospec(
+            agent_tools.workspace_files_crud.read_workspace_file,
+            spec_set=True,
+            side_effect=[
+                HTTPException(status_code=413, detail="Too large"),
+                HTTPException(status_code=415, detail="Binary"),
+                {"workspace_id": ws_id, "path": file_path, "content": "ok"},
+            ],
+        )
+        monkeypatch.setattr(
+            agent_tools.workspace_files_crud, "read_workspace_file", read_mock
+        )
+
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            r413 = await mcp_env["server"].call_tool(
+                "read_workspace_file", {"workspace_id": ws_id, "path": file_path}
+            )
+            r415 = await mcp_env["server"].call_tool(
+                "read_workspace_file", {"workspace_id": ws_id, "path": file_path}
+            )
+            rok = await mcp_env["server"].call_tool(
+                "read_workspace_file", {"workspace_id": ws_id, "path": file_path}
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert r413.is_error is True
+        assert expected_url in _decode_result(r413)["message"]
+        assert r415.is_error is True
+        assert expected_url in _decode_result(r415)["message"]
+        assert rok.is_error is False
+        assert _decode_result(rok)["dalton_url"] == expected_url
+
+    @pytest.mark.asyncio
+    async def test_task_lock_wait_propagates_timeout_error_without_swallowing(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 3: TimeoutError while waiting for task lock propagates to run_tool as timeout."""
+        monkeypatch.setattr(guards, "TOOL_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(guards, "_TASK_LOCK_POLL_SECONDS", 0.01)
+
+        # Case A: lock already held -> polling times out under run_tool budget.
+        mcp_env["redis"].store["dalton:mcp:task_lock:ext-user-1"] = "lock:other"
+        fn_mock = create_autospec(
+            guards.flush_audit_tasks, spec_set=True, return_value={"ok": True}
+        )
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            res_poll = await guards.run_tool(
+                "submit_research_task",
+                scope="agent:run",
+                kind="task",
+                args_summary={},
+                fn=fn_mock,
+            )
+            await guards.flush_audit_tasks()
+        finally:
+            _unbind_principal(tokens)
+        mcp_env["redis"].store.pop("dalton:mcp:task_lock:ext-user-1", None)
+
+        assert isinstance(res_poll, CallToolResult) and res_poll.is_error is True
+        assert _decode_result(res_poll)["error"] == "timeout"
+        assert mcp_env["audit_records"][-1]["status"] == "timeout"
+        fn_mock.assert_not_awaited()
+
+        # Case B: redis.set raises TimeoutError directly -> neither external nor internal swallows it.
+        timeout_redis = create_autospec(_FakeRedisClient, instance=True, spec_set=True)
+        timeout_redis.incr.return_value = 1
+        timeout_redis.expire.return_value = True
+        timeout_redis.set.side_effect = TimeoutError("lock wait timed out")
+        timeout_cache = _FakeCacheWrapper(timeout_redis, enabled=True)
+        monkeypatch.setattr(guards, "get_cache_client", lambda: timeout_cache)
+
+        for tier in ("external", "internal"):
+            mcp_env["tier_mock"].return_value = tier
+            tokens = _bind_principal(user_id=f"{tier}-user-lock")
+            try:
+                res_err = await guards.run_tool(
+                    "submit_research_task",
+                    scope="agent:run",
+                    kind="task",
+                    args_summary={},
+                    fn=fn_mock,
+                )
+            finally:
+                _unbind_principal(tokens)
+            assert isinstance(res_err, CallToolResult) and res_err.is_error is True
+            assert _decode_result(res_err)["error"] == "timeout"
+            fn_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_post_dispatch_timeout_preserves_idem_lock_and_recovers_after_expiry(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 4: timeout after dispatch preserves idem lock; retries wait then recover via DB/execution_id."""
+        home_ws_id = str(uuid4())
+        monkeypatch.setattr(agent_tools, "_IDEM_WAIT_SECONDS", 0.02)
+        monkeypatch.setattr(agent_tools, "_IDEM_POLL_INTERVAL_SECONDS", 0.01)
+
+        monkeypatch.setattr(
+            agent_tools.ws_db,
+            "get_or_create_home_workspace",
+            create_autospec(
+                agent_tools.ws_db.get_or_create_home_workspace,
+                spec_set=True,
+                return_value={"workspace_id": home_ws_id, "user_id": "ext-user-1"},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_db_get_grant",
+            create_autospec(agent_tools._db_get_grant, spec_set=True, return_value=None),
+        )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "create_thread",
+            create_autospec(
+                agent_tools.conv_db.create_thread,
+                spec_set=True,
+                side_effect=lambda **kw: {"conversation_thread_id": kw["conversation_thread_id"]},
+            ),
+        )
+
+        # --- Part A: submit_research_task explicit idempotency_key ---
+        stored_runs: dict[str, dict[str, Any]] = {}
+        first_dispatched_tid: list[str] = []
+
+        async def _dispatch_and_record(**kw: Any) -> tuple[int, dict[str, Any]]:
+            rid = str(uuid4())
+            first_dispatched_tid.append(kw["thread_id"])
+            stored_runs[kw["request_key"]] = {
+                "conversation_thread_id": kw["thread_id"],
+                "conversation_response_id": rid,
+                "user_id": kw["user_id"],
+                "request_key": kw["request_key"],
+            }
+            # Simulate timeout after dispatch was already received by backend.
+            await asyncio.sleep(0.2)
+            return 200, {"thread_id": kw["thread_id"], "run_id": rid}
+
+        dispatch_mock = create_autospec(
+            agent_tools._dispatch_thread_message_asgi,
+            spec_set=True,
+            side_effect=_dispatch_and_record,
+        )
+        monkeypatch.setattr(agent_tools, "_dispatch_thread_message_asgi", dispatch_mock)
+        monkeypatch.setattr(
+            agent_tools.tl_db,
+            "find_run_by_request_key",
+            create_autospec(
+                agent_tools.tl_db.find_run_by_request_key,
+                spec_set=True,
+                side_effect=lambda rk: stored_runs.get(rk),
+            ),
+        )
+
+        rk_explicit = agent_tools._compute_request_key(
+            user_id="ext-user-1",
+            tool_name="submit_research_task",
+            idempotency_key="timeout-submit-1",
+            implicit_parts=(),
+        )
+        rk_implicit = agent_tools._compute_request_key(
+            user_id="ext-user-1",
+            tool_name="submit_research_task",
+            idempotency_key=None,
+            implicit_parts=(home_ws_id, "", "隐式去重超时测试"),
+        )
+
+        monkeypatch.setattr(guards, "TOOL_TIMEOUT_SECONDS", 0.05)
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            t1 = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "超时测试研究任务", "idempotency_key": "timeout-submit-1"},
+            )
+            assert t1.is_error is True
+            assert _decode_result(t1)["error"] == "timeout"
+            # Idempotency lock MUST still be held as pending: (not released).
+            assert str(mcp_env["redis"].store.get(f"dalton:mcp:idem:{rk_explicit}", "")).startswith(
+                "pending:"
+            )
+
+            # Retry while lock is held -> retryable conflict, no duplicate dispatch.
+            monkeypatch.setattr(guards, "TOOL_TIMEOUT_SECONDS", 5.0)
+            t2 = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "超时测试研究任务", "idempotency_key": "timeout-submit-1"},
+            )
+            assert t2.is_error is True
+            t2_body = _decode_result(t2)
+            assert t2_body["error"] == "conflict"
+            assert t2_body["retryable"] is True
+            assert dispatch_mock.await_count == 1
+
+            # Simulate lock TTL expiry -> retry finds existing run by request_key.
+            del mcp_env["redis"].store[f"dalton:mcp:idem:{rk_explicit}"]
+            t3 = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "超时测试研究任务", "idempotency_key": "timeout-submit-1"},
+            )
+            assert t3.is_error is False
+            t3_body = _decode_result(t3)
+            assert t3_body["task_id"] == first_dispatched_tid[0]
+            assert t3_body["deduplicated"] is True
+            assert dispatch_mock.await_count == 1
+
+            # --- Part B: submit_research_task implicit key (no idempotency_key) ---
+            monkeypatch.setattr(guards, "TOOL_TIMEOUT_SECONDS", 0.05)
+            i1 = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "隐式去重超时测试"},
+            )
+            assert i1.is_error is True
+            assert _decode_result(i1)["error"] == "timeout"
+            assert str(mcp_env["redis"].store.get(f"dalton:mcp:idem:{rk_implicit}", "")).startswith(
+                "pending:"
+            )
+
+            monkeypatch.setattr(guards, "TOOL_TIMEOUT_SECONDS", 5.0)
+            i2 = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "隐式去重超时测试"},
+            )
+            assert i2.is_error is True
+            assert _decode_result(i2)["error"] == "conflict"
+            assert _decode_result(i2)["retryable"] is True
+            assert dispatch_mock.await_count == 2
+
+            # --- Part C: run_automation timeout after trigger_automation ---
+            aid = str(uuid4())
+            exec_id = str(uuid4())
+            auto_tid = str(uuid4())
+            rk_auto = agent_tools._compute_request_key(
+                user_id="ext-user-1",
+                tool_name="run_automation",
+                idempotency_key="timeout-auto-1",
+                implicit_parts=(aid,),
+            )
+            monkeypatch.setattr(
+                agent_tools.auto_db,
+                "get_automation",
+                create_autospec(
+                    agent_tools.auto_db.get_automation,
+                    spec_set=True,
+                    return_value={
+                        "automation_id": aid,
+                        "user_id": "ext-user-1",
+                        "scope": "personal",
+                    },
+                ),
+            )
+            monkeypatch.setattr(
+                agent_tools,
+                "enforce_maintenance_admission_for_automation",
+                create_autospec(
+                    agent_tools.enforce_maintenance_admission_for_automation,
+                    spec_set=True,
+                    return_value=None,
+                ),
+            )
+            trigger_mock = create_autospec(
+                agent_tools.automation_lifecycle.trigger_automation,
+                spec_set=True,
+                return_value={"execution_id": exec_id, "automation_id": aid, "status": "triggered"},
+            )
+            monkeypatch.setattr(
+                agent_tools.automation_lifecycle, "trigger_automation", trigger_mock
+            )
+
+            slow_once = {"done": False}
+
+            async def _slow_then_ready_exec(_eid: str) -> dict[str, Any]:
+                if not slow_once["done"]:
+                    slow_once["done"] = True
+                    await asyncio.sleep(0.2)
+                return {
+                    "automation_execution_id": exec_id,
+                    "automation_id": aid,
+                    "status": "running",
+                    "conversation_thread_id": auto_tid,
+                }
+
+            monkeypatch.setattr(
+                agent_tools.exec_db,
+                "get_execution_for_settlement",
+                create_autospec(
+                    agent_tools.exec_db.get_execution_for_settlement,
+                    spec_set=True,
+                    side_effect=_slow_then_ready_exec,
+                ),
+            )
+
+            monkeypatch.setattr(guards, "TOOL_TIMEOUT_SECONDS", 0.05)
+            a1 = await mcp_env["server"].call_tool(
+                "run_automation",
+                {"automation_id": aid, "idempotency_key": "timeout-auto-1"},
+            )
+            assert a1.is_error is True
+            assert _decode_result(a1)["error"] == "timeout"
+            assert str(mcp_env["redis"].store.get(f"dalton:mcp:idem:{rk_auto}", "")).startswith(
+                "pending:"
+            )
+
+            # Retry while lock is held -> retryable conflict, no duplicate trigger.
+            monkeypatch.setattr(guards, "TOOL_TIMEOUT_SECONDS", 5.0)
+            a2 = await mcp_env["server"].call_tool(
+                "run_automation",
+                {"automation_id": aid, "idempotency_key": "timeout-auto-1"},
+            )
+            assert a2.is_error is True
+            assert _decode_result(a2)["error"] == "conflict"
+            assert _decode_result(a2)["retryable"] is True
+            assert trigger_mock.await_count == 1
+
+            # Simulate lock TTL expiry -> retry recovers existing execution by execution_id.
+            del mcp_env["redis"].store[f"dalton:mcp:idem:{rk_auto}"]
+            a3 = await mcp_env["server"].call_tool(
+                "run_automation",
+                {"automation_id": aid, "idempotency_key": "timeout-auto-1"},
+            )
+            assert a3.is_error is False
+            a3_body = _decode_result(a3)
+            assert a3_body["execution_id"] == exec_id
+            assert a3_body["task_id"] == auto_tid
+            assert a3_body["deduplicated"] is True
+            assert trigger_mock.await_count == 1
+        finally:
+            _unbind_principal(tokens)
+
+    @pytest.mark.asyncio
+    async def test_concurrency_cap_counts_unlinked_automation_executions_without_double_counting(
+        self,
+        mcp_env: dict[str, Any],
+    ) -> None:
+        """Item 5: pending/running automation executions count toward cap without double-counting."""
+        # Case 1: 0 open runs + 2 pending/running automation executions -> hits external cap (2).
+        mcp_env["open_runs_mock"].return_value = []
+        mcp_env["open_execs_mock"].return_value = [
+            {
+                "automation_execution_id": str(uuid4()),
+                "status": "pending",
+                "conversation_response_id": None,
+                "conversation_thread_id": None,
+            },
+            {
+                "automation_execution_id": str(uuid4()),
+                "status": "running",
+                "conversation_response_id": None,
+                "conversation_thread_id": None,
+            },
+        ]
+        with pytest.raises(guards.McpToolError) as exc_info:
+            await guards._check_task_concurrency(user_id="ext-user-1", user_tier="external")
+        assert exc_info.value.error == "rate_limited"
+
+        # Case 2: 1 open run + 1 unlinked pending automation execution -> hits cap (2).
+        run1_id = str(uuid4())
+        tid1 = str(uuid4())
+        mcp_env["open_runs_mock"].return_value = [
+            {"conversation_response_id": run1_id, "conversation_thread_id": tid1}
+        ]
+        mcp_env["open_execs_mock"].return_value = [
+            {
+                "automation_execution_id": str(uuid4()),
+                "status": "pending",
+                "conversation_response_id": None,
+                "conversation_thread_id": None,
+            }
+        ]
+        with pytest.raises(guards.McpToolError) as exc_info2:
+            await guards._check_task_concurrency(user_id="ext-user-1", user_tier="external")
+        assert exc_info2.value.error == "rate_limited"
+
+        # Case 3: 1 open run + 1 running execution for that SAME run (by response_id or thread_id)
+        # must NOT double-count (total active = 1 < 2 -> allowed).
+        mcp_env["open_execs_mock"].return_value = [
+            {
+                "automation_execution_id": str(uuid4()),
+                "status": "running",
+                "conversation_response_id": run1_id,
+                "conversation_thread_id": tid1,
+            },
+            {
+                "automation_execution_id": str(uuid4()),
+                "status": "running",
+                "conversation_response_id": None,
+                "conversation_thread_id": tid1,
+            },
+        ]
+        await guards._check_task_concurrency(user_id="ext-user-1", user_tier="external")
+
+    @pytest.mark.asyncio
+    async def test_list_reports_and_cards_hashes_ticker_in_audit(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 6: list_reports_and_cards records ticker as length+hash only in audit."""
+        secret_ticker = "CONFIDENTIAL_TICKER_99"
+        monkeypatch.setattr(
+            agent_tools.ws_db,
+            "get_workspaces_for_user",
+            create_autospec(
+                agent_tools.ws_db.get_workspaces_for_user,
+                spec_set=True,
+                return_value=([], 0),
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.verdict_db,
+            "list_user_verdicts",
+            create_autospec(
+                agent_tools.verdict_db.list_user_verdicts, spec_set=True, return_value=[]
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.monitor_service,
+            "list_monitors_for_user",
+            create_autospec(
+                agent_tools.monitor_service.list_monitors_for_user,
+                spec_set=True,
+                return_value=[],
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.shared_documents,
+            "list_shared_documents_for_user",
+            create_autospec(
+                agent_tools.shared_documents.list_shared_documents_for_user,
+                spec_set=True,
+                return_value=[],
+            ),
+        )
+
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            res = await mcp_env["server"].call_tool(
+                "list_reports_and_cards",
+                {"ticker": secret_ticker, "query": "earnings"},
+            )
+            await guards.flush_audit_tasks()
+        finally:
+            _unbind_principal(tokens)
+
+        assert res.is_error is False
+        dumped = json.dumps(mcp_env["audit_records"], ensure_ascii=False)
+        assert secret_ticker not in dumped
+        assert secret_ticker.lower() not in dumped
+        args_summary = mcp_env["audit_records"][-1]["args_summary"]
+        assert "ticker" not in args_summary
+        assert set(args_summary["ticker_summary"].keys()) == {"chars", "bytes", "sha256"}
+
+    @pytest.mark.asyncio
+    async def test_workspace_file_tools_hide_and_block_symlinks_to_agents_before_listing_or_open(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Item 7: symlinks resolving to .agents/ are hidden from listing and rejected before open."""
+        ws_id = str(uuid4())
+        work_dir = f"/home/workspace/{ws_id}"
+        ws_row = {"workspace_id": ws_id, "user_id": "int-user-1", "status": "running"}
+
+        class _SandboxStub:
+            def is_ready(self) -> bool:
+                return True
+
+        fake_sandbox = create_autospec(_SandboxStub, instance=True, spec_set=True)
+        fake_sandbox.is_ready.return_value = True
+        mcp_env["sandbox_if_running_mock"].return_value = fake_sandbox
+
+        symlink_targets: dict[str, str | None] = {
+            f"{work_dir}/reports/clean.md": f"{work_dir}/reports/clean.md",
+            f"{work_dir}/reports/link_to_agents_log.md": f"{work_dir}/.agents/threads/t1/commands/c1.log",
+            f"{work_dir}/reports/link_to_shared_agents.md": "/home/workspace/.agents/tools/docs/sec.md",
+            f"{work_dir}/reports/escaped_link.md": None,
+            f"{work_dir}/reports/link_to_agents_dir": f"{work_dir}/.agents/threads",
+            f"{work_dir}/reports/link_to_agents_bin.pdf": f"{work_dir}/.agents/threads/t1/secret.pdf",
+        }
+
+        monkeypatch.setattr(
+            agent_tools,
+            "owner_work_dir",
+            create_autospec(
+                agent_tools.owner_work_dir, spec_set=True, return_value=work_dir
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "previous_dir_names_of",
+            create_autospec(
+                agent_tools.previous_dir_names_of, spec_set=True, return_value=()
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "contained_sandbox_paths",
+            create_autospec(
+                agent_tools.contained_sandbox_paths,
+                spec_set=True,
+                side_effect=lambda _sb, abs_paths, *, work_dir, strict=False: [
+                    symlink_targets.get(p, p) for p in abs_paths
+                ],
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "to_client_path",
+            create_autospec(
+                agent_tools.to_client_path,
+                spec_set=True,
+                side_effect=lambda _sb, canonical, wd: (
+                    canonical[len(wd) + 1 :] if canonical.startswith(f"{wd}/") else canonical
+                ),
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "require_workspace_access",
+            create_autospec(
+                agent_tools.require_workspace_access,
+                spec_set=True,
+                return_value=ws_row,
+            ),
+        )
+        list_mock = create_autospec(
+            agent_tools.workspace_files_crud.list_workspace_files,
+            spec_set=True,
+            return_value={
+                "path": ".",
+                "sandbox_ready": True,
+                "files": [
+                    "reports/clean.md",
+                    "reports/link_to_agents_log.md",
+                    "reports/link_to_shared_agents.md",
+                    "reports/escaped_link.md",
+                ],
+            },
+        )
+        read_mock = create_autospec(
+            agent_tools.workspace_files_crud.read_workspace_file,
+            spec_set=True,
+            side_effect=HTTPException(status_code=415, detail="Binary"),
+        )
+        monkeypatch.setattr(
+            agent_tools.workspace_files_crud, "list_workspace_files", list_mock
+        )
+        monkeypatch.setattr(
+            agent_tools.workspace_files_crud, "read_workspace_file", read_mock
+        )
+
+        tokens = _bind_principal(user_id="int-user-1")
+        try:
+            # 1. Listing directory symlink pointing to .agents/ -> not_found before listing.
+            dir_res = await mcp_env["server"].call_tool(
+                "list_workspace_files",
+                {"workspace_id": ws_id, "path": "reports/link_to_agents_dir"},
+            )
+            # 2. Listing workspace root hides all symlinks resolving into .agents/ or escaping.
+            root_res = await mcp_env["server"].call_tool(
+                "list_workspace_files",
+                {"workspace_id": ws_id},
+            )
+            # 3. Opening symlink to binary file in .agents/ -> not_found BEFORE crud.read is called.
+            read_res = await mcp_env["server"].call_tool(
+                "read_workspace_file",
+                {"workspace_id": ws_id, "path": "reports/link_to_agents_bin.pdf"},
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert dir_res.is_error is True
+        assert _decode_result(dir_res)["error"] == "not_found"
+        # list_workspace_files CRUD called only for root_res, never for symlinked dir.
+        list_mock.assert_awaited_once()
+
+        assert root_res.is_error is False
+        entries = _decode_result(root_res)["entries"]
+        assert [e["path"] for e in entries] == ["reports/clean.md"]
+
+        assert read_res.is_error is True
+        assert _decode_result(read_res)["error"] == "not_found"
+        read_mock.assert_not_called()

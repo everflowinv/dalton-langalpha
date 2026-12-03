@@ -29,7 +29,9 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent
+from psycopg.rows import dict_row
 from psycopg.types.json import Json
+from redis.exceptions import RedisError
 
 from src.dalton.access_tiers import get_user_tier, is_internal_tier
 from src.dalton.mcp_gateway.server import (
@@ -166,16 +168,50 @@ async def _incr_window(redis_client: Any, key: str, ttl_seconds: int) -> int:
     return count
 
 
+async def _open_automation_executions_of_user(user_id: str) -> list[dict[str, Any]]:
+    """Return active (pending/running) automation executions not yet linked to an open run."""
+    async with get_db_connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT e.automation_execution_id,
+                       e.status,
+                       e.conversation_response_id,
+                       e.conversation_thread_id
+                FROM automation_executions e
+                JOIN automations a ON a.automation_id = e.automation_id
+                WHERE a.user_id = %s
+                  AND e.status IN ('pending', 'running')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM conversation_responses r
+                      WHERE r.user_id = a.user_id
+                        AND r.status = 'in_progress'
+                        AND (
+                            (e.conversation_response_id IS NOT NULL
+                             AND r.conversation_response_id = e.conversation_response_id)
+                            OR r.metadata->>'automation_execution_id' = e.automation_execution_id::text
+                            OR (e.status = 'running'
+                                AND e.conversation_thread_id IS NOT NULL
+                                AND r.conversation_thread_id = e.conversation_thread_id)
+                        )
+                  )
+                """,
+                (user_id,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+
 async def _check_task_concurrency(
     *,
     user_id: str,
     user_tier: str,
 ) -> None:
-    """Enforce active-task concurrency cap against Postgres run ledger."""
+    """Enforce active-task concurrency cap against Postgres run and automation ledgers."""
     bucket = _limit_bucket(user_tier)
     max_conc = _TASK_MAX_CONCURRENT[bucket]
     try:
         open_runs = await tl_db.open_runs_of_user(user_id)
+        open_execs = await _open_automation_executions_of_user(user_id)
     except Exception as exc:
         logger.warning(
             "MCP task concurrency check failed for user_id=%s: %s",
@@ -191,7 +227,46 @@ async def _check_task_concurrency(
                 audit_status="rate_limited",
             ) from exc
         open_runs = []
-    if len(open_runs) >= max_conc:
+        open_execs = []
+
+    seen_run_ids: set[str] = set()
+    seen_thread_ids: set[str] = set()
+    seen_exec_ids: set[str] = set()
+    for run in open_runs:
+        if not isinstance(run, dict):
+            continue
+        rid = str(run.get("conversation_response_id") or "")
+        if rid:
+            seen_run_ids.add(rid)
+        tid = str(run.get("conversation_thread_id") or "")
+        if tid:
+            seen_thread_ids.add(tid)
+        meta = run.get("metadata")
+        if isinstance(meta, dict) and meta.get("automation_execution_id"):
+            seen_exec_ids.add(str(meta["automation_execution_id"]))
+
+    extra_execs = 0
+    for ex in open_execs:
+        if not isinstance(ex, dict):
+            extra_execs += 1
+            continue
+        status = str(ex.get("status") or "").strip().lower()
+        if status and status not in ("pending", "running"):
+            continue
+        ex_id = str(ex.get("automation_execution_id") or "")
+        if ex_id and ex_id in seen_exec_ids:
+            continue
+        ex_rid = str(ex.get("conversation_response_id") or "")
+        if ex_rid and ex_rid in seen_run_ids:
+            continue
+        ex_tid = str(ex.get("conversation_thread_id") or "")
+        if status == "running" and ex_tid and ex_tid in seen_thread_ids:
+            continue
+        if ex_id:
+            seen_exec_ids.add(ex_id)
+        extra_execs += 1
+
+    if len(open_runs) + extra_execs >= max_conc:
         raise McpToolError(
             "rate_limited",
             f"当前并发运行中的后台任务已达上限（{max_conc} 个），请等待现有任务完成后再提交。",
@@ -304,7 +379,9 @@ async def task_dispatch_admission(
                 lock_acquired = True
                 break
             await asyncio.sleep(_TASK_LOCK_POLL_SECONDS)
-    except Exception as exc:
+    except TimeoutError:
+        raise
+    except (RedisError, OSError) as exc:
         logger.warning(
             "MCP task lock Redis error (user_id=%s tier=%s): %s",
             user_id,

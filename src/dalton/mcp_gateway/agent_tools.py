@@ -24,6 +24,7 @@ import os
 import posixpath
 import re
 import time
+from collections.abc import Sequence
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal
@@ -58,6 +59,7 @@ from src.dalton.monitors import db as monitor_db
 from src.dalton.monitors import service as monitor_service
 from src.dalton.monitors import shared_documents
 from src.dalton.monitors.permissions import can_view_monitor
+from src.dalton.notify.dispatch import build_workspace_file_deep_link
 from src.dalton.settings import get_dalton_public_app_url
 from src.dalton.sharing import require_thread_access, require_workspace_access
 from src.server.app.workspace_files import crud as workspace_files_crud
@@ -70,16 +72,29 @@ from src.server.database import watchlist as watchlist_db
 from src.server.database import workspace as ws_db
 from src.server.database.pool import get_db_connection
 from src.server.database.runs import lifecycle as tl_db
+from src.server.database.shared_workspaces import is_holder
 from src.server.dependencies.principal import Principal
 from src.server.database.workspace_file_blobs import fetch_blob
+from src.server.models.workspace import served_from_mirror
 from src.server.services.automations import lifecycle as automation_lifecycle
 from src.server.services.thread_output import extract_text_from_thread
 from src.server.services.thread_status import read_thread_runtime_status
+from src.server.services.workspace_file_containment import (
+    contained_absolute_path,
+    contained_sandbox_paths,
+)
+from src.server.services.workspace_files import (
+    owner_work_dir,
+    previous_dir_names_of,
+    sandbox_if_running,
+    to_client_path,
+)
 from src.utils.cache.redis_cache import get_cache_client
 
 logger = logging.getLogger(__name__)
 
 _IDEM_TTL_SECONDS: int = 600
+_IDEM_EXEC_TTL_SECONDS: int = _IDEM_TTL_SECONDS * 2
 _IDEM_WAIT_SECONDS: float = 2.0
 _IDEM_POLL_INTERVAL_SECONDS: float = 0.1
 _AUTOMATION_PREVIEW_MAX_CHARS: int = 6_000
@@ -102,7 +117,7 @@ _TOOL_AUDIT_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
     "get_task_status": frozenset({"task_id"}),
     "get_task_result": frozenset({"task_id", "offset_chars", "max_chars"}),
     "list_reports_and_cards": frozenset(
-        {"kind", "ticker", "query_summary", "limit", "offset"}
+        {"kind", "ticker_summary", "query_summary", "limit", "offset"}
     ),
     "read_report_or_card": frozenset(
         {"item_id", "section_summary", "offset_chars", "max_chars"}
@@ -147,8 +162,16 @@ def _workspace_url(workspace_id: str) -> str:
 
 
 def _workspace_file_url(workspace_id: str, path: str) -> str:
+    clean_path = str(path or "").strip()
+    deep = build_workspace_file_deep_link(
+        {"deep_link_path": clean_path},
+        public_base=_public_base_url(),
+        workspace_id=str(workspace_id),
+    )
+    if deep:
+        return deep
     return _dalton_url(
-        f"/chat?workspace={quote(str(workspace_id), safe='')}&file={quote(path, safe='/')}"
+        f"/chat/{quote(str(workspace_id), safe='')}?file={quote(clean_path, safe='-_.~')}"
     )
 
 
@@ -378,6 +401,131 @@ async def _idem_release(request_key: str, lock_token: str | None) -> None:
             await redis_client.delete(idem_key)
     except Exception:
         pass
+
+
+async def _idem_record_execution_id(
+    request_key: str,
+    execution_id: str,
+    *,
+    ttl_seconds: int = _IDEM_EXEC_TTL_SECONDS,
+) -> None:
+    if not execution_id:
+        return
+    redis_client = _get_idem_redis()
+    if redis_client is None:
+        return
+    try:
+        await redis_client.setex(
+            f"dalton:mcp:idem_exec:{request_key}",
+            max(1, int(ttl_seconds)),
+            execution_id,
+        )
+    except Exception as exc:
+        logger.debug(
+            "MCP idempotency execution_id Redis write failed for key=%s: %s",
+            request_key,
+            exc,
+        )
+
+
+async def _idem_get_execution_id(request_key: str) -> str | None:
+    redis_client = _get_idem_redis()
+    if redis_client is None:
+        return None
+    try:
+        raw = await redis_client.get(f"dalton:mcp:idem_exec:{request_key}")
+    except Exception as exc:
+        logger.debug(
+            "MCP idempotency execution_id Redis read failed for key=%s: %s",
+            request_key,
+            exc,
+        )
+        return None
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="replace")
+    cleaned = str(raw).strip()
+    return cleaned or None
+
+
+async def _read_execution_thread_id(execution_id: str, automation_id: str) -> str | None:
+    if not execution_id or not _is_valid_uuid(execution_id):
+        return None
+    exec_row = await exec_db.get_execution_for_settlement(execution_id)
+    if (
+        isinstance(exec_row, dict)
+        and (
+            not exec_row.get("automation_id")
+            or str(exec_row.get("automation_id")) == automation_id
+        )
+        and exec_row.get("conversation_thread_id")
+    ):
+        return str(exec_row["conversation_thread_id"])
+    return None
+
+
+async def _resolve_workspace_real_targets(
+    workspace: dict[str, Any] | None,
+    caller_user_id: str,
+    paths: Sequence[str],
+) -> dict[str, str | None] | None:
+    """Resolve workspace paths to their canonical targets when a live sandbox is running.
+
+    Returns ``None`` when the workspace is served from backup or has no ready sandbox.
+    Otherwise returns ``{raw_path: resolved_target_or_none}`` where ``None`` indicates
+    an escaped or unresolvable symlink target.
+    """
+    if not paths or not isinstance(workspace, dict):
+        return None
+    ws_id = str(workspace.get("workspace_id") or "").strip()
+    if not ws_id or served_from_mirror(workspace.get("status")):
+        return None
+
+    ws_owner = str(workspace.get("user_id") or caller_user_id)
+    sandbox_owner_id = caller_user_id if is_holder(ws_owner) else ws_owner
+    try:
+        sandbox = await sandbox_if_running(ws_id, sandbox_owner_id)
+    except HTTPException as exc:
+        if exc.status_code in (422, 503):
+            return None
+        raise
+    if sandbox is None or not sandbox.is_ready():
+        return None
+
+    work_dir = owner_work_dir(workspace)
+    previous_dirs = previous_dir_names_of(workspace)
+
+    resolved: dict[str, str | None] = {}
+    probe_keys: list[str] = []
+    probe_abs: list[str] = []
+    for raw_path in paths:
+        abs_path = contained_absolute_path(raw_path, work_dir, previous_dirs)
+        if abs_path is None:
+            resolved[raw_path] = None
+            continue
+        probe_keys.append(raw_path)
+        probe_abs.append(abs_path)
+
+    chunk_size = 100
+    for start in range(0, len(probe_abs), chunk_size):
+        batch_keys = probe_keys[start : start + chunk_size]
+        batch_abs = probe_abs[start : start + chunk_size]
+        canonicals = await contained_sandbox_paths(
+            sandbox, batch_abs, work_dir=work_dir
+        )
+        for raw_path, canonical in zip(batch_keys, canonicals, strict=True):
+            if canonical is None:
+                resolved[raw_path] = None
+                continue
+            client_path = to_client_path(sandbox, canonical, work_dir)
+            if _is_agents_system_path(canonical) or _is_agents_system_path(client_path):
+                resolved[raw_path] = (
+                    canonical if _is_agents_system_path(canonical) else client_path
+                )
+            else:
+                resolved[raw_path] = client_path
+    return resolved
 
 
 def _get_asgi_app() -> Any:
@@ -668,11 +816,19 @@ def register_agent_tools(server: MCPServer) -> None:
             assert principal is not None
             if not ws_id:
                 raise McpToolError("invalid_argument", "workspace_id 不能为空。")
-            await require_workspace_access(
+            ws = await require_workspace_access(
                 ws_id, principal.user_id, channel="web", need="read"
             )
             if _is_agents_system_path(rel_path):
                 raise McpToolError("not_found", "路径不存在或无权访问。")
+            if rel_path and rel_path not in (".", "./", "/"):
+                dir_targets = await _resolve_workspace_real_targets(
+                    ws, principal.user_id, [rel_path]
+                )
+                if dir_targets is not None:
+                    resolved_dir = dir_targets.get(rel_path)
+                    if resolved_dir is None or _is_agents_system_path(resolved_dir):
+                        raise McpToolError("not_found", "路径不存在或无权访问。")
             listing = await workspace_files_crud.list_workspace_files(
                 workspace_id=ws_id,
                 x_user_id=principal.user_id,
@@ -686,13 +842,21 @@ def register_agent_tools(server: MCPServer) -> None:
             if _is_agents_system_path(str(listing.get("path") or "")):
                 raise McpToolError("not_found", "路径不存在或无权访问。")
             raw_files = listing.get("files") or []
-            entries: list[dict[str, Any]] = []
+            candidates: list[dict[str, Any]] = []
             for item in raw_files:
                 if isinstance(item, dict):
                     entry_path = str(item.get("path") or item.get("name") or "")
-                    if _is_agents_system_path(entry_path):
+                    declared_target = str(
+                        item.get("resolved_path")
+                        or item.get("real_path")
+                        or item.get("target")
+                        or ""
+                    )
+                    if _is_agents_system_path(entry_path) or _is_agents_system_path(
+                        declared_target
+                    ):
                         continue
-                    entries.append(
+                    candidates.append(
                         {
                             "path": entry_path,
                             "type": str(
@@ -711,7 +875,7 @@ def register_agent_tools(server: MCPServer) -> None:
                     entry_path = str(item)
                     if _is_agents_system_path(entry_path):
                         continue
-                    entries.append(
+                    candidates.append(
                         {
                             "path": entry_path,
                             "type": "file",
@@ -719,6 +883,21 @@ def register_agent_tools(server: MCPServer) -> None:
                             "updated_at": None,
                         }
                     )
+            if candidates and listing.get("source") != "database":
+                entry_targets = await _resolve_workspace_real_targets(
+                    ws, principal.user_id, [c["path"] for c in candidates]
+                )
+                if entry_targets is not None:
+                    entries = [
+                        c
+                        for c in candidates
+                        if (target := entry_targets.get(c["path"])) is not None
+                        and not _is_agents_system_path(target)
+                    ]
+                else:
+                    entries = candidates
+            else:
+                entries = candidates
             return {
                 "workspace_id": ws_id,
                 "path": rel_path or ".",
@@ -761,11 +940,18 @@ def register_agent_tools(server: MCPServer) -> None:
                 raise McpToolError(
                     "invalid_argument", "workspace_id 与 path 均不能为空。"
                 )
-            await require_workspace_access(
+            ws = await require_workspace_access(
                 ws_id, principal.user_id, channel="web", need="read"
             )
             if _is_agents_system_path(file_path):
                 raise McpToolError("not_found", "文件不存在或无权访问。")
+            file_targets = await _resolve_workspace_real_targets(
+                ws, principal.user_id, [file_path]
+            )
+            if file_targets is not None:
+                resolved_target = file_targets.get(file_path)
+                if resolved_target is None or _is_agents_system_path(resolved_target):
+                    raise McpToolError("not_found", "文件不存在或无权访问。")
             try:
                 res = await workspace_files_crud.read_workspace_file(
                     workspace_id=ws_id,
@@ -901,6 +1087,7 @@ def register_agent_tools(server: MCPServer) -> None:
                     )
                 )
 
+            dispatch_state: Literal["before", "in_flight", "sent"] = "before"
             try:
                 # Layer 2: Database-level dedup via conversation_responses.request_key
                 # BEFORE consuming daily quota or entering the dispatch concurrency lock.
@@ -963,6 +1150,7 @@ def register_agent_tools(server: MCPServer) -> None:
                         user_id=principal.user_id,
                         created_by=principal.user_id,
                     )
+                    dispatch_state = "in_flight"
                     status_code, resp_data = await _dispatch_thread_message_asgi(
                         thread_id=thread_id,
                         workspace_id=target_ws_id,
@@ -970,6 +1158,8 @@ def register_agent_tools(server: MCPServer) -> None:
                         prompt=dispatch_prompt,
                         request_key=dispatch_request_key,
                     )
+                    if status_code < 400:
+                        dispatch_state = "sent"
 
                 if status_code == 409:
                     dup_run = await tl_db.find_run_by_request_key(dispatch_request_key)
@@ -993,6 +1183,7 @@ def register_agent_tools(server: MCPServer) -> None:
                             idem_key, payload, ttl_seconds=_remaining_ttl()
                         )
                         return payload
+                    dispatch_state = "before"
                     raise McpToolError(
                         "conflict",
                         "目标工作区或线程当前繁忙，请稍后重试。",
@@ -1001,6 +1192,7 @@ def register_agent_tools(server: MCPServer) -> None:
                     )
 
                 if status_code >= 400:
+                    dispatch_state = "before"
                     raise McpToolError(
                         "dispatch_failed",
                         "后台任务派发失败，请稍后重试。",
@@ -1043,8 +1235,16 @@ def register_agent_tools(server: MCPServer) -> None:
                     idem_key, result_payload, ttl_seconds=_remaining_ttl()
                 )
                 return result_payload
-            except BaseException:
-                await _idem_release(idem_key, lock_token)
+            except BaseException as exc:
+                keep_lock = dispatch_state == "sent" or (
+                    dispatch_state == "in_flight"
+                    and isinstance(
+                        exc,
+                        (asyncio.CancelledError, TimeoutError, httpx.TimeoutException),
+                    )
+                )
+                if not keep_lock:
+                    await _idem_release(idem_key, lock_token)
                 raise
 
         return await run_tool(
@@ -1409,7 +1609,9 @@ def register_agent_tools(server: MCPServer) -> None:
                 "list_reports_and_cards",
                 {
                     "kind": kind,
-                    "ticker": ticker_filter,
+                    "ticker_summary": hash_text_for_audit(ticker_filter)
+                    if ticker_filter
+                    else None,
                     "query_summary": hash_text_for_audit(query_filter)
                     if query_filter
                     else None,
@@ -1707,7 +1909,38 @@ def register_agent_tools(server: MCPServer) -> None:
                     retry_after_s=5,
                 )
 
+            dispatch_state: Literal["before", "in_flight", "sent"] = "before"
             try:
+                existing_exec_id = await _idem_get_execution_id(idem_key)
+                if existing_exec_id:
+                    exec_thread_id = await _read_execution_thread_id(
+                        existing_exec_id, aid
+                    )
+                    if exec_thread_id:
+                        payload = {
+                            "automation_id": aid,
+                            "execution_id": existing_exec_id,
+                            "thread_id": exec_thread_id,
+                            "task_id": exec_thread_id,
+                            "status": "running",
+                            "deduplicated": True,
+                            "dalton_url": _thread_url(exec_thread_id),
+                        }
+                        await _idem_complete(
+                            idem_key, payload, ttl_seconds=_remaining_ttl()
+                        )
+                        return payload
+                    await _idem_release(idem_key, lock_token)
+                    return {
+                        "automation_id": aid,
+                        "execution_id": existing_exec_id,
+                        "thread_id": None,
+                        "task_id": None,
+                        "status": "starting",
+                        "deduplicated": True,
+                        "dalton_url": _automation_url(aid),
+                    }
+
                 try:
                     user_tier = await get_user_tier(uid)
                 except Exception:
@@ -1718,25 +1951,33 @@ def register_agent_tools(server: MCPServer) -> None:
                     user_tier=user_tier,
                 ):
                     await enforce_maintenance_admission_for_automation(aid, user_id=uid)
+                    dispatch_state = "in_flight"
                     res = await automation_lifecycle.trigger_automation(aid, uid)
+                    dispatch_state = "sent"
 
                 execution_id = str(res.get("execution_id") or "")
-                exec_row = (
-                    await exec_db.get_execution_for_settlement(execution_id)
-                    if execution_id and _is_valid_uuid(execution_id)
-                    else None
-                )
-                exec_thread_id: str | None = None
-                if (
-                    isinstance(exec_row, dict)
-                    and (
-                        not exec_row.get("automation_id")
-                        or str(exec_row.get("automation_id")) == aid
+                if execution_id:
+                    await _idem_record_execution_id(
+                        idem_key,
+                        execution_id,
+                        ttl_seconds=(
+                            _IDEM_EXEC_TTL_SECONDS if idem_arg else _remaining_ttl()
+                        ),
                     )
-                    and exec_row.get("conversation_thread_id")
-                ):
-                    exec_thread_id = str(exec_row["conversation_thread_id"])
+                exec_thread_id = await _read_execution_thread_id(execution_id, aid)
                 thread_id = exec_thread_id or (str(res.get("thread_id") or "") or None)
+
+                if not thread_id:
+                    await _idem_release(idem_key, lock_token)
+                    return {
+                        "automation_id": aid,
+                        "execution_id": execution_id,
+                        "thread_id": None,
+                        "task_id": None,
+                        "status": "starting",
+                        "deduplicated": False,
+                        "dalton_url": _automation_url(aid),
+                    }
 
                 payload = {
                     "automation_id": aid,
@@ -1745,14 +1986,20 @@ def register_agent_tools(server: MCPServer) -> None:
                     "task_id": thread_id,
                     "status": "running",
                     "deduplicated": False,
-                    "dalton_url": (
-                        _thread_url(thread_id) if thread_id else _automation_url(aid)
-                    ),
+                    "dalton_url": _thread_url(thread_id),
                 }
                 await _idem_complete(idem_key, payload, ttl_seconds=_remaining_ttl())
                 return payload
-            except BaseException:
-                await _idem_release(idem_key, lock_token)
+            except BaseException as exc:
+                keep_lock = dispatch_state == "sent" or (
+                    dispatch_state == "in_flight"
+                    and isinstance(
+                        exc,
+                        (asyncio.CancelledError, TimeoutError, httpx.TimeoutException),
+                    )
+                )
+                if not keep_lock:
+                    await _idem_release(idem_key, lock_token)
                 raise
 
         return await run_tool(
