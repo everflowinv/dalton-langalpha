@@ -99,9 +99,62 @@ def _decimal_value(value: Any) -> str | None:
     return str(number)
 
 
-def _http_get_text(url: str, *, timeout: float = 25.0) -> str:
+_HTTP_READ_CHUNK_BYTES = 65536
+
+
+def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None) or getattr(fp, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        try:
+            sock.settimeout(remaining)
+        except Exception:
+            pass
+
+
+def _read_response_with_deadline(
+    resp: Any,
+    *,
+    deadline: float,
+    max_bytes: int = _MAX_RESPONSE_BYTES,
+    chunk_size: int = _HTTP_READ_CHUNK_BYTES,
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("Official endpoint response read exceeded deadline")
+        _set_response_socket_timeout(resp, rem)
+        to_read = min(chunk_size, (max_bytes + 1) - total)
+        chunk = resp.read(to_read)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError("Official endpoint response exceeded maximum allowed size")
+        if deadline - time.monotonic() <= 0:
+            raise TimeoutError("Official endpoint response read exceeded deadline")
+    return b"".join(chunks)
+
+
+def _http_get_text(
+    url: str,
+    *,
+    timeout: float = 25.0,
+    deadline: float | None = None,
+) -> str:
     if not url.startswith("https://"):
         raise ValueError("Only HTTPS official endpoints are permitted")
+    if deadline is not None:
+        abs_deadline = min(float(deadline), time.monotonic() + float(timeout))
+    else:
+        abs_deadline = time.monotonic() + float(timeout)
+    rem = abs_deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("Official endpoint request deadline exceeded")
     req = urllib.request.Request(
         url,
         headers={
@@ -110,10 +163,12 @@ def _http_get_text(url: str, *, timeout: float = 25.0) -> str:
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read(_MAX_RESPONSE_BYTES + 1)
-    if len(raw) > _MAX_RESPONSE_BYTES:
-        raise ValueError("Official endpoint response exceeded maximum allowed size")
+    with urllib.request.urlopen(req, timeout=rem) as resp:
+        raw = _read_response_with_deadline(
+            resp,
+            deadline=abs_deadline,
+            max_bytes=_MAX_RESPONSE_BYTES,
+        )
     return raw.decode("utf-8-sig")
 
 
@@ -185,6 +240,7 @@ def fetch_fred_series(
     limit: int | None = None,
     fetch: Callable[[str], str] = _http_get_text,
     timeout: float | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Fetch a FRED or ALFRED macro series (pure/testable with injectable `fetch`)."""
     cleaned_series = str(series or "").strip()
@@ -211,8 +267,13 @@ def fetch_fred_series(
         else "https://fred.stlouisfed.org/graph/fredgraph.csv"
     )
     url = f"{base_url}?{urlencode(params)}"
-    if timeout is not None:
-        eff_timeout = float(timeout)
+    if deadline is not None or timeout is not None:
+        if deadline is not None:
+            eff_timeout = float(deadline) - time.monotonic()
+            if timeout is not None:
+                eff_timeout = min(eff_timeout, float(timeout))
+        else:
+            eff_timeout = float(timeout)  # type: ignore[arg-type]
         if eff_timeout <= 0:
             raise TimeoutError("FRED request deadline exceeded")
         raw_csv = (

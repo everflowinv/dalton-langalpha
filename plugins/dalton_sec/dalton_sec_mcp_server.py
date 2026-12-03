@@ -295,12 +295,48 @@ def _sec_user_agent() -> str:
     return "DaltonResearch sec-contact@example.com"
 
 
+_HTTP_READ_CHUNK_BYTES = 65536
+
+
+def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None) or getattr(fp, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        try:
+            sock.settimeout(remaining)
+        except Exception:
+            pass
+
+
+def _read_response_with_deadline(
+    resp: Any,
+    *,
+    deadline: float,
+    chunk_size: int = _HTTP_READ_CHUNK_BYTES,
+) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("SEC response read exceeded deadline")
+        _set_response_socket_timeout(resp, rem)
+        chunk = resp.read(chunk_size)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if deadline - time.monotonic() <= 0:
+            raise TimeoutError("SEC response read exceeded deadline")
+    return b"".join(chunks)
+
+
 def _http_get_json(
     url: str,
     cache_key: str,
     ttl_seconds: int = 86400,
     *,
     timeout: float | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     global _LAST_HTTP_TS
     cache_file = _cache_dir() / f"{cache_key}.json"
@@ -312,18 +348,30 @@ def _http_get_json(
         except Exception:
             pass
 
-    eff_timeout = 30.0 if timeout is None else float(timeout)
-    if eff_timeout <= 0:
+    if deadline is not None:
+        abs_deadline = float(deadline)
+        if timeout is not None:
+            abs_deadline = min(abs_deadline, time.monotonic() + float(timeout))
+    else:
+        eff_timeout = 30.0 if timeout is None else float(timeout)
+        abs_deadline = time.monotonic() + eff_timeout
+
+    rem = abs_deadline - time.monotonic()
+    if rem <= 0:
         raise TimeoutError("SEC request timed out before dispatch")
 
     # Rate limit <= 5 req/s
     elapsed = now - _LAST_HTTP_TS
     if elapsed < 0.21:
         wait_s = 0.21 - elapsed
-        if wait_s >= eff_timeout:
+        rem = abs_deadline - time.monotonic()
+        if wait_s >= rem:
             raise TimeoutError("SEC request deadline exceeded during rate-limit wait")
         time.sleep(wait_s)
-        eff_timeout -= wait_s
+
+    rem = abs_deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("SEC request deadline exceeded before connect")
 
     req = urllib.request.Request(
         url,
@@ -333,8 +381,8 @@ def _http_get_json(
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-        raw_bytes = resp.read()
+    with urllib.request.urlopen(req, timeout=rem) as resp:
+        raw_bytes = _read_response_with_deadline(resp, deadline=abs_deadline)
     _LAST_HTTP_TS = time.time()
     parsed = json.loads(raw_bytes.decode("utf-8"))
     try:

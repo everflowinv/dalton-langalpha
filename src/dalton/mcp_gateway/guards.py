@@ -30,6 +30,7 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent
 from psycopg.types.json import Json
+import pydantic_core
 
 from src.dalton.access_tiers import get_user_tier, is_internal_tier
 from src.dalton.mcp_gateway.server import (
@@ -461,13 +462,29 @@ def extract_markdown_toc_and_section(
     return toc, text[start_pos:end_pos].strip()
 
 
-_PRIMARY_TEXT_FIELDS: tuple[str, ...] = (
+_PRIMARY_BODY_FIELDS: tuple[str, ...] = (
     "content",
     "content_slice",
     "answer_slice",
     "text",
     "output_preview",
+)
+_PRIMARY_TEXT_FIELDS: tuple[str, ...] = (
+    *_PRIMARY_BODY_FIELDS,
     "summary",
+)
+_AUXILIARY_LIST_FIELDS: tuple[str, ...] = (
+    "toc",
+    "available_sections",
+)
+_ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_SERIES_DATE_KEYS: tuple[str, ...] = (
+    "observation_date",
+    "record_date",
+    "date",
+    "timestamp",
+    "datetime",
+    "period_end",
 )
 _PRIORITY_LIST_FIELDS: tuple[str, ...] = (
     "rows",
@@ -523,8 +540,50 @@ _PRESERVED_SCALAR_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _serialize_mcp_json(payload: Any) -> str:
+    """Serialize ``payload`` identically to MCP SDK's unstructured TextContent block."""
+    return pydantic_core.to_json(payload, fallback=str, indent=2).decode()
+
+
 def _json_len(payload: Any) -> int:
-    return len(json.dumps(payload, ensure_ascii=False, default=str))
+    return len(_serialize_mcp_json(payload))
+
+
+def _extract_item_date_key(item: Any, *, date_col_idx: int | None) -> str | None:
+    if isinstance(item, dict):
+        for dk in _SERIES_DATE_KEYS:
+            val = item.get(dk)
+            if isinstance(val, str):
+                s = val.strip()
+                if _ISO_DATE_PREFIX_RE.match(s):
+                    return s
+        return None
+    if isinstance(item, (list, tuple)) and item:
+        idx = date_col_idx if date_col_idx is not None else 0
+        if 0 <= idx < len(item) and isinstance(item[idx], str):
+            s = item[idx].strip()
+            if _ISO_DATE_PREFIX_RE.match(s):
+                return s
+    return None
+
+
+def _is_ascending_time_series(result: dict[str, Any], items: list[Any]) -> bool:
+    if len(items) < 2:
+        return False
+    date_col_idx: int | None = None
+    cols = result.get("columns")
+    if isinstance(cols, list):
+        for idx, col in enumerate(cols):
+            if isinstance(col, str) and col.strip().lower() in _SERIES_DATE_KEYS:
+                date_col_idx = idx
+                break
+    dates: list[str] = []
+    for item in items:
+        dk = _extract_item_date_key(item, date_col_idx=date_col_idx)
+        if dk is None:
+            return False
+        dates.append(dk)
+    return dates[0] < dates[-1] and all(a <= b for a, b in zip(dates, dates[1:]))
 
 
 def _shrink_string_field_to_fit(
@@ -547,7 +606,7 @@ def _shrink_string_field_to_fit(
     def _apply(keep: int) -> int:
         result[key] = val[:keep]
         if has_offset:
-            result["next_offset_chars"] = offset_base + keep
+            result["next_offset_chars"] = (offset_base + keep) if keep > 0 else None
         return _json_len(result)
 
     if _apply(0) > MAX_RESPONSE_CHARS:
@@ -591,17 +650,23 @@ def _shrink_list_field_to_fit(result: dict[str, Any], key: str) -> int:
         and not isinstance(result.get("count"), bool)
         and result["count"] == len(orig_list)
     )
+    keep_tail = _is_ascending_time_series(result, orig_list)
     result["truncated"] = True
     if "has_more" in result:
         result["has_more"] = True
 
     def _apply(keep: int) -> int:
-        result[key] = orig_list[:keep]
+        if keep <= 0:
+            result[key] = []
+        elif keep_tail:
+            result[key] = orig_list[-keep:]
+        else:
+            result[key] = orig_list[:keep]
         if sync_count:
             result["count"] = keep
         return _json_len(result)
 
-    # Binary search for the largest prefix that fits within MAX_RESPONSE_CHARS.
+    # Binary search for the largest slice (tail for ascending time series, prefix otherwise) that fits.
     if _apply(0) <= MAX_RESPONSE_CHARS:
         lo, hi = 0, len(orig_list)
         best = 0
@@ -614,9 +679,10 @@ def _shrink_list_field_to_fit(result: dict[str, Any], key: str) -> int:
                 hi = mid - 1
         if best > 0:
             return _apply(best)
-        # Even a single element exceeded the cap (e.g. overview dict): try compacting item 0.
-        compacted_first = _compact_nested_item(orig_list[0])
-        result[key] = [compacted_first]
+        # Even a single element exceeded the cap (e.g. overview dict): try compacting the most relevant item.
+        fallback_item = orig_list[-1] if keep_tail else orig_list[0]
+        compacted_item = _compact_nested_item(fallback_item)
+        result[key] = [compacted_item]
         if sync_count:
             result["count"] = 1
         cur_len = _json_len(result)
@@ -670,36 +736,49 @@ def _shrink_dict_field_to_fit(result: dict[str, Any], key: str) -> int:
 
 
 def _enforce_response_cap(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """Ensure final JSON-serialized response stays strictly <= ``MAX_RESPONSE_CHARS``.
+    """Ensure final MCP-serialized JSON response stays strictly <= ``MAX_RESPONSE_CHARS``.
 
     Preserves the tool's declared return structure (never replaces the payload
-    with a ``preview`` wrapper): shrinks primary text fields first, then
-    prioritized collections (``rows``, ``hits``, ``results``, ``items``, ...),
-    then dict collections and any remaining oversized fields.
+    with a ``preview`` wrapper): shrinks auxiliary collections (such as ``toc``
+    and ``available_sections``), summary text, list/dict collections (retaining
+    the newest records for ascending time series), and non-body strings BEFORE
+    shrinking primary paginated body text so body slices remain non-empty and
+    ``next_offset_chars`` strictly advances.
     """
     cur_len = _json_len(payload)
     if cur_len <= MAX_RESPONSE_CHARS:
         return payload, cur_len
 
     result = dict(payload)
+    has_primary_body = any(
+        isinstance(result.get(k), str) and bool(result[k]) for k in _PRIMARY_BODY_FIELDS
+    )
 
-    # 1. Shrink primary text fields first using exact final JSON length.
-    for key in _PRIMARY_TEXT_FIELDS:
-        if key in result and isinstance(result[key], str):
-            cur_len = _shrink_string_field_to_fit(
-                result, key, update_offset=(key != "summary")
-            )
+    # 1. Shrink auxiliary TOC/section lists first so body text keeps its budget.
+    for key in _AUXILIARY_LIST_FIELDS:
+        if isinstance(result.get(key), list) and result[key]:
+            cur_len = _shrink_list_field_to_fit(result, key)
             if cur_len <= MAX_RESPONSE_CHARS:
                 return result, cur_len
 
-    # 2. Shrink list collections from the tail (prioritized collections first, then any other list).
-    seen_list_keys: set[str] = set()
+    # 2. Shrink secondary summary text before main data collections or primary body.
+    if isinstance(result.get("summary"), str) and result["summary"]:
+        cur_len = _shrink_string_field_to_fit(result, "summary", update_offset=False)
+        if cur_len <= MAX_RESPONSE_CHARS:
+            return result, cur_len
+
+    # 3. Shrink remaining list collections (retaining newest tail for ascending time series).
+    seen_list_keys: set[str] = set(_AUXILIARY_LIST_FIELDS)
     ordered_list_keys = [
-        k for k in _PRIORITY_LIST_FIELDS if isinstance(result.get(k), list)
+        k
+        for k in _PRIORITY_LIST_FIELDS
+        if k not in seen_list_keys and isinstance(result.get(k), list)
     ] + [
         k
         for k, v in result.items()
-        if isinstance(v, list) and k not in _PRIORITY_LIST_FIELDS
+        if isinstance(v, list)
+        and k not in seen_list_keys
+        and k not in _PRIORITY_LIST_FIELDS
     ]
     for key in ordered_list_keys:
         if key in seen_list_keys:
@@ -709,7 +788,7 @@ def _enforce_response_cap(payload: dict[str, Any]) -> tuple[dict[str, Any], int]
         if cur_len <= MAX_RESPONSE_CHARS:
             return result, cur_len
 
-    # 3. Shrink dict collections (e.g. concepts, series, snapshot, metadata) while preserving keys.
+    # 4. Shrink dict collections (e.g. metadata, concepts, series, snapshot) while preserving keys.
     ordered_dict_keys = [
         k for k in _PRIORITY_DICT_FIELDS if isinstance(result.get(k), dict)
     ] + [
@@ -722,14 +801,33 @@ def _enforce_response_cap(payload: dict[str, Any]) -> tuple[dict[str, Any], int]
         if cur_len <= MAX_RESPONSE_CHARS:
             return result, cur_len
 
-    # 4. Shrink any remaining oversized string fields (non-identifier strings first, then all).
+    # 5. If primary body text is present, shrink oversized non-body strings first.
+    if has_primary_body:
+        for key in list(result.keys()):
+            if key in _PRIMARY_BODY_FIELDS or key in _PRESERVED_SCALAR_KEYS:
+                continue
+            if isinstance(result.get(key), str) and len(result[key]) > 256:
+                cur_len = _shrink_string_field_to_fit(result, key, update_offset=False)
+                if cur_len <= MAX_RESPONSE_CHARS:
+                    return result, cur_len
+
+    # 6. Shrink primary body text fields using exact final JSON length; advance next_offset_chars.
+    for key in _PRIMARY_BODY_FIELDS:
+        if key in result and isinstance(result[key], str) and result[key]:
+            cur_len = _shrink_string_field_to_fit(result, key, update_offset=True)
+            if cur_len <= MAX_RESPONSE_CHARS:
+                return result, cur_len
+
+    # 7. Shrink any remaining oversized string fields (non-identifier strings first, then all).
     for pass_preserved in (False, True):
         for key in list(result.keys()):
             if not isinstance(result.get(key), str):
                 continue
             if not pass_preserved and key in _PRESERVED_SCALAR_KEYS:
                 continue
-            cur_len = _shrink_string_field_to_fit(result, key, update_offset=False)
+            cur_len = _shrink_string_field_to_fit(
+                result, key, update_offset=(key in _PRIMARY_BODY_FIELDS)
+            )
             if cur_len <= MAX_RESPONSE_CHARS:
                 return result, cur_len
 

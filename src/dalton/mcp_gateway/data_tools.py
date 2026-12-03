@@ -34,6 +34,7 @@ from urllib.parse import quote
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
+from src.dalton.capabilities import enabled_extra_plugin_dalton_specs
 from src.dalton.mcp_gateway.agent_tools import (
     _dalton_url,
     list_visible_reports_and_cards,
@@ -49,12 +50,12 @@ from src.dalton.mcp_gateway.guards import (
 )
 from src.dalton.mcp_gateway.research_client import (
     ResearchHostClient,
+    enabled_mcp_gateway_readable_prefixes,
     extract_research_document_page,
     get_research_host_client,
     load_mcp_gateway_plugins,
 )
 from src.dalton.mcp_gateway.server import current_mcp_principal
-from src.dalton.plugin_loader import load_extra_plugin_dalton_specs
 
 logger = logging.getLogger(__name__)
 
@@ -68,9 +69,7 @@ _BLOCKING_IO_MAX_WORKERS: int = 8
 _BLOCKING_IO_TIMEOUT_SECONDS: float = 25.0
 _blocking_executor: concurrent.futures.ThreadPoolExecutor | None = None
 
-_BUILTIN_READABLE_LIBRARY_PREFIXES: frozenset[str] = frozenset(
-    {"wiki", "mail", "digest", "tmtb", "funda"}
-)
+_BUILTIN_READABLE_LIBRARY_PREFIXES: frozenset[str] = frozenset({"wiki"})
 
 
 def _get_blocking_executor() -> concurrent.futures.ThreadPoolExecutor:
@@ -105,13 +104,16 @@ def _is_timeout_exception(exc: BaseException) -> bool:
 def _readable_library_prefixes() -> frozenset[str]:
     """Return document prefixes that ``/mcp/federated`` ``read`` can retrieve as text."""
     prefixes = set(_BUILTIN_READABLE_LIBRARY_PREFIXES)
-    for spec in load_extra_plugin_dalton_specs():
+    for spec in enabled_extra_plugin_dalton_specs():
         rc = spec.research_connector
         if rc is not None and rc.prefixes:
             for pref in rc.prefixes:
                 clean_pref = str(pref or "").strip().rstrip(":").lower()
                 if clean_pref and clean_pref != "image":
                     prefixes.add(clean_pref)
+    for pref in enabled_mcp_gateway_readable_prefixes():
+        if pref and pref != "image":
+            prefixes.add(pref)
     return frozenset(prefixes)
 
 
@@ -988,17 +990,19 @@ async def _fetch_macro_data_impl(
                     deadline=deadline,
                 )
             else:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError("FRED request exceeded timeout budget")
-                res = await _run_blocking(
-                    macro_mod.fetch_fred_series,
-                    series=clean_series.upper(),
-                    start=eff_start,
-                    end=today_iso,
-                    limit=safe_limit,
-                    timeout=rem,
-                )
+                def _load_fred() -> dict[str, Any]:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("FRED request exceeded timeout budget")
+                    return macro_mod.fetch_fred_series(
+                        series=clean_series.upper(),
+                        start=eff_start,
+                        end=today_iso,
+                        limit=safe_limit,
+                        timeout=rem,
+                    )
+
+                res = await _run_blocking(_load_fred)
         except ValueError as exc:
             raise McpToolError("invalid_argument", str(exc)) from exc
         except Exception as exc:
@@ -1032,17 +1036,19 @@ async def _fetch_macro_data_impl(
         deadline = time.monotonic() + _BLOCKING_IO_TIMEOUT_SECONDS
 
         async def _one_tenor(sid: str, label: str) -> dict[str, Any]:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError("Yield curve request exceeded timeout budget")
-            res = await _run_blocking(
-                macro_mod.fetch_fred_series,
-                series=sid,
-                start=eff_start,
-                end=today_iso,
-                limit=5,
-                timeout=rem,
-            )
+            def _load_tenor() -> dict[str, Any]:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Yield curve request exceeded timeout budget")
+                return macro_mod.fetch_fred_series(
+                    series=sid,
+                    start=eff_start,
+                    end=today_iso,
+                    limit=5,
+                    timeout=rem,
+                )
+
+            res = await _run_blocking(_load_tenor)
             valid = [r for r in (res.get("rows") or []) if r.get("value") is not None]
             latest = valid[-1] if valid else {}
             return {
@@ -1057,25 +1063,43 @@ async def _fetch_macro_data_impl(
             return_exceptions=True,
         )
         maturities: list[dict[str, Any]] = []
+        failed_maturities: list[str] = []
+        errors: list[BaseException] = []
         as_of: str | None = None
-        for item in results:
+        for (_sid, label), item in zip(_YIELD_CURVE_SERIES, results):
             if isinstance(item, dict):
                 maturities.append(item)
                 obs = item.get("observation_date")
                 if isinstance(obs, str) and (as_of is None or obs > as_of):
                     as_of = obs
+            else:
+                failed_maturities.append(label)
+                if isinstance(item, BaseException):
+                    errors.append(item)
         if not maturities:
+            if any(_is_timeout_exception(err) for err in errors):
+                raise McpToolError(
+                    "timeout",
+                    "美债收益率曲线查询超时，请稍后重试。",
+                    retryable=True,
+                    retry_after_s=5,
+                    audit_status="timeout",
+                )
             raise McpToolError(
                 "upstream_error",
                 "无法获取收益率曲线数据，请稍后重试。",
                 retryable=True,
                 retry_after_s=10,
             )
-        return {
+        out: dict[str, Any] = {
             "action": "yield_curve",
             "as_of": as_of,
             "maturities": maturities,
         }
+        if failed_maturities:
+            out["failed_maturities"] = failed_maturities
+            out["truncated"] = True
+        return out
 
     raise McpToolError(
         "invalid_argument",

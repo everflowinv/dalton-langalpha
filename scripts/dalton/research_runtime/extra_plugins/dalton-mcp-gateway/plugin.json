@@ -24,7 +24,13 @@
           "wechat-mp",
           "alphaengine",
           "guidepoint"
-        ]
+        ],
+        "readable_library_prefixes": {
+          "mail": "sales_notes",
+          "digest": "sales_notes",
+          "tmtb": "tmtb",
+          "funda": "funda_ai"
+        }
       }
     }
   }

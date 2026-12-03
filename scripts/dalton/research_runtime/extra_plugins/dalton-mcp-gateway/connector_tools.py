@@ -13,6 +13,7 @@ Registers up to 3 read-only commercial connector tools via ``guards.run_tool``:
 from __future__ import annotations
 
 from datetime import date, timedelta
+import hashlib
 import re
 from typing import Any, Literal
 
@@ -25,6 +26,7 @@ from src.dalton.mcp_gateway.guards import (
     MAX_SLICE_CHARS,
     McpToolError,
     run_tool,
+    slice_text,
 )
 from src.dalton.mcp_gateway.research_client import (
     ResearchHostClient,
@@ -42,6 +44,84 @@ _READ_ONLY_ANNOTATIONS = ToolAnnotations(
 
 _HK_DOT_RE = re.compile(r"^0*(\d{1,5})\.HK$", re.IGNORECASE)
 _CN_DOT_RE = re.compile(r"^(\d{6})\.(SH|SZ|SS)$", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _cnhk_filing_digest(
+    filing_date: str,
+    title: str,
+    pdf_link: str,
+    index: Any = None,
+) -> str:
+    raw = f"{filing_date}|{title}|{pdf_link}"
+    if raw == "||":
+        raw = f"idx:{index}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _build_cnhk_doc_id(ticker: str, item: dict[str, Any]) -> str:
+    existing = str(item.get("doc_id") or "").strip()
+    if existing.lower().startswith("cnhk:") and len(existing) > 5:
+        return existing
+    clean_ticker = str(ticker or item.get("ticker") or "unknown").strip() or "unknown"
+    filing_date = str(item.get("date") or "").strip()
+    date_part = filing_date if _ISO_DATE_RE.fullmatch(filing_date) else "undated"
+    title = str(item.get("title") or item.get("name") or "").strip()
+    pdf_link = str(item.get("pdf_link") or item.get("url") or "").strip()
+    digest = _cnhk_filing_digest(filing_date, title, pdf_link, item.get("index"))
+    return f"cnhk:{clean_ticker}:{date_part}:{digest}"
+
+
+def _extract_cnhk_raw_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    inner = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    raw_items = (
+        inner.get("filings")
+        or inner.get("items")
+        or inner.get("results")
+        or inner.get("rows")
+        or payload.get("filings")
+        or payload.get("rows")
+        or payload.get("results")
+        or []
+    )
+    if not isinstance(raw_items, list):
+        return []
+    return [it for it in raw_items if isinstance(it, dict)]
+
+
+def _parse_cnhk_doc_id(
+    raw_doc_id: str,
+    *,
+    fallback_ticker: str,
+) -> tuple[str, str | None, str | None, str]:
+    clean = str(raw_doc_id or "").strip()
+    if ":" in clean:
+        prefix, remainder = clean.split(":", 1)
+        if prefix.strip().lower() != "cnhk" or not remainder.strip():
+            raise McpToolError(
+                "invalid_argument",
+                "cnhk_filings 仅接受港 A 公告连接器自身的文档标识（如 cnhk:<ticker>:<date>:<hash> 或公告编号）；跨研究库全文请使用 research_read。",
+            )
+        target_remainder = remainder.strip()
+    else:
+        target_remainder = clean
+
+    parts = target_remainder.split(":")
+    if len(parts) == 3:
+        parsed_ticker, parsed_date, parsed_digest = (
+            parts[0].strip(),
+            parts[1].strip(),
+            parts[2].strip(),
+        )
+        ticker = (
+            parsed_ticker
+            if parsed_ticker and parsed_ticker != "unknown"
+            else fallback_ticker
+        )
+        iso_date = parsed_date if _ISO_DATE_RE.fullmatch(parsed_date) else None
+        return ticker, iso_date, parsed_digest or None, target_remainder
+
+    return fallback_ticker, None, None, target_remainder
 
 
 def _resolve_client(override: ResearchHostClient | None) -> ResearchHostClient:
@@ -403,7 +483,7 @@ def register_mcp_gateway_tools(
 
         @server.tool(
             name="cnhk_filings",
-            description="检索港股与 A 股交易所公告列表（search）或按 doc_id 分段读取公告内容（read）。",
+            description="检索港股与 A 股交易所公告列表（search）或按 doc_id 查询公告元数据与 PDF 链接（read，暂不支持全文）。",
             annotations=_READ_ONLY_ANNOTATIONS,
         )
         async def cnhk_filings(
@@ -454,23 +534,14 @@ def register_mcp_gateway_tools(
                             user_id=principal.user_id,
                         )
                     _raise_if_upstream_error(payload, "检索港 A 公告失败。")
-                    inner = (
-                        payload.get("data")
-                        if isinstance(payload.get("data"), dict)
-                        else payload
-                    )
-                    raw_items = (
-                        inner.get("filings")
-                        or inner.get("items")
-                        or inner.get("results")
-                        or inner.get("rows")
-                        or payload.get("results")
-                        or []
-                    )
                     items: list[dict[str, Any]] = []
-                    for it in raw_items[:20]:
-                        if isinstance(it, dict):
-                            items.append(it)
+                    for it in _extract_cnhk_raw_items(payload)[:20]:
+                        item_copy = dict(it)
+                        item_ticker = norm_code or _normalize_cnhk_code(
+                            str(item_copy.get("ticker") or ""), market
+                        )
+                        item_copy["doc_id"] = _build_cnhk_doc_id(item_ticker, item_copy)
+                        items.append(item_copy)
                     if clean_query and norm_code and items:
                         needle = clean_query.lower()
                         filtered = [
@@ -495,48 +566,114 @@ def register_mcp_gateway_tools(
                             "invalid_argument",
                             "action='read' 必须提供 doc_id。",
                         )
-                    target_cnhk_id = clean_doc_id
-                    if ":" in clean_doc_id:
-                        prefix, remainder = clean_doc_id.split(":", 1)
-                        if prefix.strip().lower() != "cnhk" or not remainder.strip():
-                            raise McpToolError(
-                                "invalid_argument",
-                                "cnhk_filings 仅接受港 A 公告连接器自身的文档标识（如 cnhk:<id> 或公告编号）；跨研究库全文请使用 research_read。",
-                            )
-                        target_cnhk_id = remainder.strip()
-                    safe_offset = max(0, int(offset_chars))
-                    safe_max = max(1, min(int(max_chars), MAX_SLICE_CHARS))
+                    target_ticker, target_date, target_digest, target_remainder = (
+                        _parse_cnhk_doc_id(
+                            clean_doc_id,
+                            fallback_ticker=norm_code,
+                        )
+                    )
+                    if not target_ticker:
+                        raise McpToolError(
+                            "invalid_argument",
+                            "action='read' 需要可识别标的的 doc_id（由 search 返回）或同时提供 symbol_or_code。",
+                        )
+                    if target_date:
+                        start_iso = target_date
+                        end_iso = target_date
+                    else:
+                        end_d = date.today()
+                        start_d = end_d - timedelta(days=safe_days)
+                        start_iso = start_d.isoformat()
+                        end_iso = end_d.isoformat()
+
                     payload = await rh.call_tool(
                         "cnhk",
-                        "ask",
+                        "filings",
                         {
-                            "query": f"read filing {target_cnhk_id}",
-                            "ticker": norm_code or None,
-                            "limit": 10,
+                            "ticker": target_ticker,
+                            "start": start_iso,
+                            "end": end_iso,
+                            "limit": 100,
                         },
                         user_id=principal.user_id,
                     )
-                    _raise_if_upstream_error(payload, "读取港 A 公告内容失败。")
-                    page = extract_research_document_page(
-                        payload,
-                        offset_chars=safe_offset,
-                        max_chars=safe_max,
+                    _raise_if_upstream_error(payload, "读取港 A 公告信息失败。")
+                    candidates = _extract_cnhk_raw_items(payload)
+                    matched: dict[str, Any] | None = None
+                    for it in candidates:
+                        it_doc_id = _build_cnhk_doc_id(target_ticker, it)
+                        if it_doc_id == clean_doc_id:
+                            matched = it
+                            break
+                        if target_digest and it_doc_id.endswith(f":{target_digest}"):
+                            matched = it
+                            break
+                        if (
+                            target_digest is None
+                            and target_remainder.isdigit()
+                            and str(it.get("index") or "") == target_remainder
+                        ):
+                            matched = it
+                            break
+                    if matched is None:
+                        raise McpToolError(
+                            "not_found",
+                            f"未找到标识为 {clean_doc_id} 的港 A 公告，请先调用 action='search' 获取最新 doc_id。",
+                        )
+
+                    title = str(
+                        matched.get("title") or matched.get("name") or ""
+                    ).strip()
+                    filing_date = str(matched.get("date") or "").strip() or None
+                    pdf_link = (
+                        str(matched.get("pdf_link") or matched.get("url") or "").strip()
+                        or None
                     )
-                    primary = page["primary"]
-                    meta = page["metadata"]
+                    if not title and not pdf_link:
+                        raise McpToolError(
+                            "not_found",
+                            "未找到有效的港 A 公告元数据。",
+                        )
+
+                    raw_text = ""
+                    for text_key in ("content", "text", "body"):
+                        cand = matched.get(text_key)
+                        if isinstance(cand, str) and cand.strip():
+                            raw_text = cand
+                            break
+                    if raw_text:
+                        safe_offset = max(0, int(offset_chars))
+                        safe_max = max(1, min(int(max_chars), MAX_SLICE_CHARS))
+                        sliced = slice_text(
+                            raw_text, offset_chars=safe_offset, max_chars=safe_max
+                        )
+                        if not sliced["slice"]:
+                            raise McpToolError(
+                                "not_found",
+                                "请求的分段偏移超出公告正文范围，未读取到正文内容。",
+                            )
+                        return {
+                            "action": "read",
+                            "doc_id": clean_doc_id,
+                            "title": title or clean_doc_id,
+                            "date": filing_date,
+                            "pdf_link": pdf_link,
+                            "full_text_supported": True,
+                            "content_slice": sliced["slice"],
+                            "offset_chars": sliced["offset_chars"],
+                            "next_offset_chars": sliced["next_offset_chars"],
+                            "truncated": sliced["truncated"],
+                        }
+
                     return {
                         "action": "read",
+                        "status": "metadata_only",
+                        "full_text_supported": False,
                         "doc_id": clean_doc_id,
-                        "title": str(
-                            meta.get("title")
-                            or primary.get("title")
-                            or payload.get("title")
-                            or clean_doc_id
-                        ),
-                        "content_slice": page["content_slice"],
-                        "offset_chars": page["offset_chars"],
-                        "next_offset_chars": page["next_offset_chars"],
-                        "truncated": page["truncated"],
+                        "title": title or clean_doc_id,
+                        "date": filing_date,
+                        "pdf_link": pdf_link,
+                        "message": "暂不支持全文读取，请通过 pdf_link 查阅公告原件。",
                     }
 
                 raise McpToolError(

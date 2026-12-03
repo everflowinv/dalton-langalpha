@@ -128,7 +128,7 @@ def extract_research_document_page(
     """Extract body, metadata, and pagination cursor from real ``dalton-research-host`` payloads.
 
     Supports both:
-    - Local library / Wiki / mail / digest / tmtb / funda / wxmp responses where
+    - Local library / Wiki / extra-plugin connector responses where
       body and pagination fields live under ``payload["document"]``.
     - Structured connector responses where body, ``metadata``, and pagination
       fields live under ``payload["data"]["structuredContent"]``.
@@ -481,6 +481,7 @@ class McpGatewayPluginSpec:
     register_fn_name: str = "register_mcp_gateway_tools"
     extra_sources: tuple[str, ...] = ()
     required_capabilities: tuple[str, ...] = ()
+    readable_library_prefixes: tuple[tuple[str, str | None], ...] = ()
     enabled_env: str | None = None
     profile_default_enabled: bool = True
 
@@ -507,6 +508,31 @@ def _parse_str_list(raw: Any) -> tuple[str, ...]:
             if val and val not in seen:
                 seen.add(val)
                 out.append(val)
+    return tuple(out)
+
+
+def _parse_readable_prefixes(raw: Any) -> tuple[tuple[str, str | None], ...]:
+    out: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
+    if isinstance(raw, Mapping):
+        for pref_raw, cap_raw in raw.items():
+            if not isinstance(pref_raw, str):
+                continue
+            pref = pref_raw.strip().rstrip(":").lower()
+            if not pref or pref == "image" or pref in seen:
+                continue
+            cap = str(cap_raw).strip().lower() if isinstance(cap_raw, str) and cap_raw.strip() else None
+            seen.add(pref)
+            out.append((pref, cap))
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+        for item in raw:
+            if not isinstance(item, str):
+                continue
+            pref = item.strip().rstrip(":").lower()
+            if not pref or pref == "image" or pref in seen:
+                continue
+            seen.add(pref)
+            out.append((pref, None))
     return tuple(out)
 
 
@@ -588,6 +614,9 @@ def discover_mcp_gateway_plugins(
                 required_capabilities=_parse_str_list(
                     gw_ext.get("required_capabilities")
                 ),
+                readable_library_prefixes=_parse_readable_prefixes(
+                    gw_ext.get("readable_library_prefixes")
+                ),
                 enabled_env=enabled_env,
                 profile_default_enabled=profile_default,
             )
@@ -619,6 +648,40 @@ def _is_gateway_plugin_enabled(
         if not any(req in cap_values for req in spec.required_capabilities):
             return False
     return True
+
+
+def enabled_mcp_gateway_readable_prefixes(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Return readable library document prefixes declared by enabled MCP gateway plugins."""
+    env = os.environ if environ is None else environ
+    active_profile = (
+        resolve_profile(
+            app_env=env.get("APP_ENV", "") if environ is not None else None,
+            dalton_profile=env.get("DALTON_PROFILE", "") if environ is not None else None,
+        )
+        if profile is None
+        else profile
+    )
+    active_caps = effective_capabilities(profile=active_profile, environ=env)
+    cap_values = {c.value for c in active_caps}
+    prefixes: set[str] = set()
+    for spec in discover_mcp_gateway_plugins(env):
+        if not spec.readable_library_prefixes:
+            continue
+        if not _is_gateway_plugin_enabled(
+            spec,
+            profile=active_profile,
+            active_caps=active_caps,
+            environ=env,
+        ):
+            continue
+        for pref, req_cap in spec.readable_library_prefixes:
+            if req_cap is None or req_cap in cap_values:
+                prefixes.add(pref)
+    return frozenset(prefixes)
 
 
 def load_mcp_gateway_plugins(
@@ -720,6 +783,7 @@ __all__ = [
     "ResearchHostClient",
     "build_research_host_headers",
     "discover_mcp_gateway_plugins",
+    "enabled_mcp_gateway_readable_prefixes",
     "extract_research_document_page",
     "get_research_host_client",
     "load_mcp_gateway_plugins",

@@ -900,22 +900,35 @@ async def test_in_process_market_financials_sec_macro_and_plugin_connectors(
 
 
 @pytest.mark.asyncio
-async def test_cnhk_filings_read_rejects_foreign_prefixes_and_never_calls_federated(
+async def test_cnhk_filings_read_rejects_foreign_prefixes_and_roundtrips_real_listing(
     monkeypatch: pytest.MonkeyPatch,
     patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
 ) -> None:
-    """cnhk_filings(read) rejects wiki:/alphaengine: prefixes so it cannot bypass paid quotas."""
+    """cnhk_filings(read) rejects foreign prefixes, never calls ask/federated, and round-trips real listing doc_ids."""
     monkeypatch.delenv("DALTON_PROFILE", raising=False)
     monkeypatch.delenv("APP_ENV", raising=False)
     monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
 
-    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
-    mock_client.call_tool.return_value = {
+    real_listing_payload = {
         "ok": True,
-        "status": "ok",
-        "title": "00700 Q3 Results",
-        "content": "CN/HK filing body text.",
+        "filings": [
+            {
+                "index": 1,
+                "title": "腾讯控股 2026年第三季度业绩公告",
+                "date": "2026-11-12",
+                "pdf_link": "https://www.hkexnews.hk/listedco/listconews/sehk/2026/1112/00700_q3.pdf",
+            },
+            {
+                "index": 2,
+                "title": "翌日披露报表",
+                "date": "2026-11-12",
+                "pdf_link": "https://www.hkexnews.hk/listedco/listconews/sehk/2026/1112/00700_nd.pdf",
+            },
+        ],
     }
+
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.return_value = real_listing_payload
 
     server = MCPServer(name="test-dalton")
     data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
@@ -931,18 +944,49 @@ async def test_cnhk_filings_read_rejects_foreign_prefixes_and_never_calls_federa
         # Foreign prefixes must never invoke any research-host call.
         mock_client.call_tool.assert_not_awaited()
 
-        # cnhk: prefix routes exclusively to the cnhk connector (never federated).
-        is_err_ok, res_ok = await _call_tool(
+        # Real search -> read round-trip on the exact same filing (no `ask` call).
+        err_s, res_s = await _call_tool(
             server,
             "cnhk_filings",
-            {"action": "read", "symbol_or_code": "700.HK", "doc_id": "cnhk:00700-q3"},
+            {"action": "search", "symbol_or_code": "700.HK", "market": "HK"},
         )
-        assert is_err_ok is False
-        assert res_ok["content_slice"] == "CN/HK filing body text."
+        assert err_s is False
+        assert res_s["count"] == 2
+        target_filing = res_s["filings"][0]
+        assert target_filing["doc_id"].startswith("cnhk:00700:2026-11-12:")
 
-    mock_client.call_tool.assert_awaited_once()
-    assert mock_client.call_tool.call_args.args[0] == "cnhk"
-    assert mock_client.call_tool.call_args.args[1] == "ask"
+        err_r, res_r = await _call_tool(
+            server,
+            "cnhk_filings",
+            {"action": "read", "doc_id": target_filing["doc_id"]},
+        )
+        assert err_r is False
+        assert res_r["action"] == "read"
+        assert res_r["doc_id"] == target_filing["doc_id"]
+        assert res_r["title"] == "腾讯控股 2026年第三季度业绩公告"
+        assert res_r["date"] == "2026-11-12"
+        assert (
+            res_r["pdf_link"]
+            == "https://www.hkexnews.hk/listedco/listconews/sehk/2026/1112/00700_q3.pdf"
+        )
+        assert res_r["full_text_supported"] is False
+        assert "暂不支持全文" in res_r["message"]
+        assert "content_slice" not in res_r
+
+        # Unknown doc_id must fail cleanly (never return success with empty content_slice).
+        err_nf, res_nf = await _call_tool(
+            server,
+            "cnhk_filings",
+            {"action": "read", "doc_id": "cnhk:00700:2026-11-12:000000000000"},
+        )
+        assert err_nf is True
+        assert res_nf["error"] == "not_found"
+
+    # Every research-host call went to cnhk/filings; cnhk/ask was never invoked.
+    assert mock_client.call_tool.await_count == 3
+    for call in mock_client.call_tool.call_args_list:
+        assert call.args[0] == "cnhk"
+        assert call.args[1] == "filings"
 
 
 @pytest.mark.asyncio
@@ -1464,7 +1508,7 @@ async def test_sec_xbrl_and_treasury_enforce_remaining_deadlines_in_bounded_exec
 
 
 def test_enforce_response_cap_bounds_final_json_length_and_preserves_schema() -> None:
-    """_enforce_response_cap bounds final JSON strictly <= MAX_RESPONSE_CHARS and preserves collection schemas without `preview`."""
+    """_enforce_response_cap bounds final indented MCP JSON strictly <= MAX_RESPONSE_CHARS and preserves schemas without `preview`."""
     # 1. Oversized `rows` containing heavy JSON escaping (quotes & backslashes)
     heavy_rows_payload = {
         "action": "daily_bars",
@@ -1476,7 +1520,7 @@ def test_enforce_response_cap_bounds_final_json_length_and_preserves_schema() ->
         "count": 60,
     }
     capped_rows, rows_len = guards._enforce_response_cap(heavy_rows_payload)
-    serialized_rows = json.dumps(capped_rows, ensure_ascii=False, default=str)
+    serialized_rows = guards._serialize_mcp_json(capped_rows)
     assert len(serialized_rows) == rows_len <= guards.MAX_RESPONSE_CHARS
     assert "preview" not in capped_rows
     assert capped_rows["symbol"] == "NVDA"
@@ -1496,7 +1540,7 @@ def test_enforce_response_cap_bounds_final_json_length_and_preserves_schema() ->
         "partial_sources_timed_out": [],
     }
     capped_hits, hits_len = guards._enforce_response_cap(heavy_hits_payload)
-    assert len(json.dumps(capped_hits, ensure_ascii=False, default=str)) == hits_len <= guards.MAX_RESPONSE_CHARS
+    assert len(guards._serialize_mcp_json(capped_hits)) == hits_len <= guards.MAX_RESPONSE_CHARS
     assert "preview" not in capped_hits
     assert isinstance(capped_hits["hits"], list) and 0 < len(capped_hits["hits"]) < 60
     assert capped_hits["truncated"] is True
@@ -1509,7 +1553,7 @@ def test_enforce_response_cap_bounds_final_json_length_and_preserves_schema() ->
         ]
     }
     capped_res, res_len = guards._enforce_response_cap(heavy_results_payload)
-    assert len(json.dumps(capped_res, ensure_ascii=False, default=str)) == res_len <= guards.MAX_RESPONSE_CHARS
+    assert len(guards._serialize_mcp_json(capped_res)) == res_len <= guards.MAX_RESPONSE_CHARS
     assert "preview" not in capped_res
     assert isinstance(capped_res["results"], list) and 0 < len(capped_res["results"]) < 50
     assert capped_res["truncated"] is True
@@ -1517,8 +1561,390 @@ def test_enforce_response_cap_bounds_final_json_length_and_preserves_schema() ->
     # 4. Text field full of quotes whose escaped JSON length is 2x its Python length
     escaped_text_payload = {"content_slice": '"' * 20_000, "offset_chars": 0}
     capped_txt, txt_len = guards._enforce_response_cap(escaped_text_payload)
-    assert len(json.dumps(capped_txt, ensure_ascii=False, default=str)) == txt_len <= guards.MAX_RESPONSE_CHARS
+    assert len(guards._serialize_mcp_json(capped_txt)) == txt_len <= guards.MAX_RESPONSE_CHARS
     assert "preview" not in capped_txt
     assert "content_slice" in capped_txt
     assert capped_txt["truncated"] is True
     assert capped_txt["next_offset_chars"] == len(capped_txt["content_slice"])
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-3 review fixes: MCP text-block length cap, TOC-before-body order,
+#    ascending time-series tail preservation, end-to-end HTTP read deadlines,
+#    yield_curve partial/timeout reporting, and core/plugin prefix separation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_mcp_text_block_respects_cap_and_300_heading_report_paginates(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """First screen of a 300-heading report shrinks TOC first, keeps non-empty body, fits MCP text block <= 24k, and advances pagination."""
+    uid = "ext-report-300"
+    sections = [
+        f"## Section {i:03d}: Detailed Analysis Heading About Semiconductor Supply Chain {i:03d}\n\n"
+        f"Body paragraph for section {i:03d} with concrete metrics and commentary.\n"
+        for i in range(1, 301)
+    ]
+    full_report = "\n".join(sections)
+    assert len(full_report) > 25_000
+
+    monkeypatch.setattr(
+        agent_tools.pub_db,
+        "get_publication",
+        create_autospec(
+            agent_tools.pub_db.get_publication,
+            return_value={
+                "publication_id": "pub-300",
+                "workspace_id": "ws-300",
+                "user_id": uid,
+                "title": "300-Section Deep Dive",
+                "ticker": "NVDA",
+                "audit_summary": {"summary": "Executive summary."},
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        agent_tools,
+        "require_workspace_access",
+        create_autospec(
+            agent_tools.require_workspace_access,
+            return_value={"workspace_id": "ws-300", "user_id": uid},
+        ),
+    )
+    monkeypatch.setattr(
+        agent_tools,
+        "_get_publication_text",
+        create_autospec(agent_tools._get_publication_text, return_value=full_report),
+    )
+
+    server = MCPServer(name="test-dalton")
+    agent_tools.register_agent_tools(server)
+
+    with _bind_principal(_make_principal(user_id=uid)):
+        raw_p1 = await server.call_tool(
+            "read_report_or_card",
+            {"item_id": "pub:pub-300", "offset_chars": 0, "max_chars": 16_000},
+        )
+        assert isinstance(raw_p1, CallToolResult)
+        assert raw_p1.is_error is False
+        text_p1 = raw_p1.content[0].text  # type: ignore[union-attr]
+        assert len(text_p1) <= guards.MAX_RESPONSE_CHARS
+
+        page1 = raw_p1.structured_content
+        assert isinstance(page1, dict)
+        assert page1["truncated"] is True
+        assert len(page1["toc"]) < 300
+        assert len(page1["content_slice"]) > 0
+        assert isinstance(page1["next_offset_chars"], int)
+        assert page1["next_offset_chars"] > 0
+
+        raw_p2 = await server.call_tool(
+            "read_report_or_card",
+            {
+                "item_id": "pub:pub-300",
+                "offset_chars": page1["next_offset_chars"],
+                "max_chars": 16_000,
+            },
+        )
+        assert isinstance(raw_p2, CallToolResult)
+        assert raw_p2.is_error is False
+        text_p2 = raw_p2.content[0].text  # type: ignore[union-attr]
+        assert len(text_p2) <= guards.MAX_RESPONSE_CHARS
+
+        page2 = raw_p2.structured_content
+        assert isinstance(page2, dict)
+        assert page2["offset_chars"] == page1["next_offset_chars"]
+        assert len(page2["content_slice"]) > 0
+        assert (page1["content_slice"] + page2["content_slice"]) == full_report[
+            : len(page1["content_slice"]) + len(page2["content_slice"])
+        ]
+
+
+@pytest.mark.asyncio
+async def test_ascending_time_series_truncation_keeps_newest_rows_and_mcp_text_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """Ascending macro & daily-bar time series retain the newest observations in ascending order within MCP text cap."""
+    from datetime import date, timedelta
+
+    from plugins.dalton_macro import dalton_macro_mcp_server as macro_mod
+
+    start_d = date(2025, 4, 1)
+    tga_rows = [
+        {
+            "observation_date": (start_d + timedelta(days=i)).isoformat(),
+            "value": f"{800000 + i}",
+            "unit": "USD million",
+            "account_type": "Treasury General Account (TGA) Closing Balance",
+            "value_field": "open_today_bal",
+        }
+        for i in range(240)
+    ]
+    latest_date = tga_rows[-1]["observation_date"]
+
+    monkeypatch.setattr(
+        macro_mod,
+        "fetch_treasury_data",
+        create_autospec(
+            macro_mod.fetch_treasury_data,
+            return_value={
+                "source": "us_treasury_fiscaldata",
+                "start": tga_rows[0]["observation_date"],
+                "end": latest_date,
+                "count": len(tga_rows),
+                "rows": tga_rows,
+            },
+        ),
+    )
+
+    ohlcv_bars = [
+        {
+            "date": (start_d + timedelta(days=i)).isoformat(),
+            "open": 100.0 + i,
+            "high": 105.0 + i,
+            "low": 99.0 + i,
+            "close": 102.0 + i,
+            "volume": 10_000_000 + i,
+        }
+        for i in range(240)
+    ]
+    monkeypatch.setattr(
+        market_impl,
+        "fetch_daily_prices",
+        create_autospec(
+            market_impl.fetch_daily_prices,
+            return_value=("NVDA daily", {"symbol": "NVDA", "ohlcv": ohlcv_bars}),
+        ),
+    )
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, load_plugins=False)
+
+    with _bind_principal(_make_principal(user_id="ext-series-cap")):
+        # 1. Treasury TGA series: indented MCP text exceeds 24k -> retains newest rows in ascending order.
+        raw_tga = await server.call_tool(
+            "get_macro_data",
+            {"action": "series", "series_id": "tga", "limit": 240},
+        )
+        assert isinstance(raw_tga, CallToolResult)
+        assert raw_tga.is_error is False
+        assert len(raw_tga.content[0].text) <= guards.MAX_RESPONSE_CHARS  # type: ignore[union-attr]
+        tga_out = raw_tga.structured_content
+        assert isinstance(tga_out, dict)
+        assert tga_out["truncated"] is True
+        assert 0 < len(tga_out["rows"]) < 240
+        assert tga_out["count"] == len(tga_out["rows"])
+        kept_tga_dates = [r["observation_date"] for r in tga_out["rows"]]
+        assert kept_tga_dates[-1] == latest_date
+        assert kept_tga_dates == sorted(kept_tga_dates)
+
+        # 2. Daily bars (list-of-lists): retains newest bars in ascending order within MCP text cap.
+        raw_bars = await server.call_tool(
+            "get_market_data",
+            {"action": "daily_bars", "symbols": ["NVDA"], "period": "1y", "limit": 240},
+        )
+        assert isinstance(raw_bars, CallToolResult)
+        assert raw_bars.is_error is False
+        assert len(raw_bars.content[0].text) <= guards.MAX_RESPONSE_CHARS  # type: ignore[union-attr]
+        bars_out = raw_bars.structured_content
+        assert isinstance(bars_out, dict)
+        assert bars_out["truncated"] is True
+        assert 0 < len(bars_out["rows"]) < 240
+        assert bars_out["count"] == len(bars_out["rows"])
+        kept_bar_dates = [r[0] for r in bars_out["rows"]]
+        assert kept_bar_dates[-1] == latest_date
+        assert kept_bar_dates == sorted(kept_bar_dates)
+
+
+@pytest.mark.asyncio
+async def test_deadline_computed_in_worker_thread_and_enforced_across_http_read_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+    tmp_path: Path,
+) -> None:
+    """FRED remaining time is computed inside the worker thread and SEC/Macro HTTP read loops stop at absolute deadline."""
+    import http.client
+    import time as _time
+    import urllib.request
+
+    from plugins.dalton_macro import dalton_macro_mcp_server as macro_mod
+    from plugins.dalton_sec import dalton_sec_mcp_server as sec_mod
+
+    # 1. Worker-thread queue delay consumes deadline before fetch_fred_series starts -> timeout before dispatch.
+    monkeypatch.setattr(data_tools, "_BLOCKING_IO_TIMEOUT_SECONDS", 0.08)
+    orig_run_blocking = data_tools._run_blocking
+
+    async def _delayed_run_blocking(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        import asyncio
+
+        await asyncio.sleep(0.12)
+        return await orig_run_blocking(fn, *args, **kwargs)
+
+    monkeypatch.setattr(
+        data_tools,
+        "_run_blocking",
+        create_autospec(orig_run_blocking, side_effect=_delayed_run_blocking),
+    )
+    fred_spy = create_autospec(macro_mod.fetch_fred_series)
+    monkeypatch.setattr(macro_mod, "fetch_fred_series", fred_spy)
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, load_plugins=False)
+
+    with _bind_principal(_make_principal(user_id="ext-worker-deadline")):
+        is_err, res = await _call_tool(
+            server, "get_macro_data", {"action": "series", "series_id": "DGS10"}
+        )
+    assert is_err is True
+    assert res["error"] == "timeout"
+    fred_spy.assert_not_called()
+
+    # 2. Macro `_http_get_text` read loop stops when slow trickle chunks exceed one absolute deadline.
+    macro_chunks_read = 0
+
+    def _trickle_macro_read(amt: int | None = None) -> bytes:
+        nonlocal macro_chunks_read
+        del amt
+        macro_chunks_read += 1
+        _time.sleep(0.06)
+        return b"2026-11-01,4.2\n"
+
+    orig_urlopen = urllib.request.urlopen
+
+    fake_macro_resp = create_autospec(http.client.HTTPResponse, instance=True)
+    fake_macro_resp.__enter__.return_value = fake_macro_resp
+    fake_macro_resp.__exit__.return_value = False
+    fake_macro_resp.read.side_effect = _trickle_macro_read
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        create_autospec(orig_urlopen, return_value=fake_macro_resp),
+    )
+    with pytest.raises(TimeoutError):
+        macro_mod._http_get_text("https://fred.stlouisfed.org/graph/fredgraph.csv", timeout=0.1)
+    assert 1 <= macro_chunks_read <= 3
+
+    # 3. SEC `_http_get_json` read loop stops when slow trickle chunks exceed one absolute deadline.
+    monkeypatch.setenv("DALTON_SEC_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(sec_mod, "_LAST_HTTP_TS", 0.0)
+    sec_chunks_read = 0
+
+    def _trickle_sec_read(amt: int | None = None) -> bytes:
+        nonlocal sec_chunks_read
+        del amt
+        sec_chunks_read += 1
+        _time.sleep(0.06)
+        return b'{"part": 1}'
+
+    fake_sec_resp = create_autospec(http.client.HTTPResponse, instance=True)
+    fake_sec_resp.__enter__.return_value = fake_sec_resp
+    fake_sec_resp.__exit__.return_value = False
+    fake_sec_resp.read.side_effect = _trickle_sec_read
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        create_autospec(orig_urlopen, return_value=fake_sec_resp),
+    )
+    with pytest.raises(TimeoutError):
+        sec_mod._http_get_json(
+            "https://data.sec.gov/submissions/CIK0001045810.json",
+            "test_trickle_sec",
+            timeout=0.1,
+        )
+    assert 1 <= sec_chunks_read <= 3
+
+
+@pytest.mark.asyncio
+async def test_yield_curve_marks_failed_maturities_truncated_and_times_out_when_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """Partial yield_curve failures list failed_maturities + truncated=True; total failure returns timeout."""
+    from plugins.dalton_macro import dalton_macro_mcp_server as macro_mod
+
+    def _partial_fred(
+        series: str,
+        start: str,
+        end: str,
+        vintage: str | None = None,
+        *,
+        limit: int | None = None,
+        fetch: Any = None,
+        timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        del start, end, vintage, limit, fetch, timeout, deadline
+        if series in ("DGS10", "DGS30"):
+            raise TimeoutError(f"{series} timed out")
+        return {
+            "rows": [{"observation_date": "2026-12-01", "value": "4.25"}],
+        }
+
+    orig_fetch_fred = macro_mod.fetch_fred_series
+
+    monkeypatch.setattr(
+        macro_mod,
+        "fetch_fred_series",
+        create_autospec(orig_fetch_fred, side_effect=_partial_fred),
+    )
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, load_plugins=False)
+
+    with _bind_principal(_make_principal(user_id="ext-yc-user")):
+        err_p, res_p = await _call_tool(
+            server, "get_macro_data", {"action": "yield_curve"}
+        )
+        assert err_p is False
+        assert res_p["truncated"] is True
+        assert res_p["failed_maturities"] == ["10Y", "30Y"]
+        assert [m["maturity"] for m in res_p["maturities"]] == ["3M", "2Y", "5Y"]
+
+    monkeypatch.setattr(
+        macro_mod,
+        "fetch_fred_series",
+        create_autospec(
+            orig_fetch_fred,
+            side_effect=TimeoutError("all tenors timed out"),
+        ),
+    )
+    with _bind_principal(_make_principal(user_id="ext-yc-user")):
+        err_all, res_all = await _call_tool(
+            server, "get_macro_data", {"action": "yield_curve"}
+        )
+        assert err_all is True
+        assert res_all["error"] == "timeout"
+        assert res_all["retryable"] is True
+
+
+def test_core_readable_library_prefixes_separation_from_plugins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core prefix table only keeps built-in `wiki`; commercial prefixes come from enabled plugins."""
+    assert data_tools._BUILTIN_READABLE_LIBRARY_PREFIXES == frozenset({"wiki"})
+
+    # Core profile without extra plugins: only `wiki` is fetchable.
+    monkeypatch.delenv("DALTON_EXTRA_PLUGINS_DIR", raising=False)
+    monkeypatch.setenv("DALTON_PROFILE", "core")
+    assert data_tools._readable_library_prefixes() == frozenset({"wiki"})
+    assert data_tools._is_fetchable_library_doc_id("wiki:42") is True
+    for non_core in ("mail:1", "digest:2", "tmtb:3", "funda:4"):
+        assert data_tools._is_fetchable_library_doc_id(non_core) is False
+
+    # Everflow profile with extra plugins dir: plugin supplies mail/digest/tmtb/funda gated by capabilities.
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+    ef_prefixes = data_tools._readable_library_prefixes()
+    assert {"wiki", "mail", "digest", "tmtb", "funda"}.issubset(ef_prefixes)
+
+    # Disabling a specific capability removes only its declared prefix.
+    monkeypatch.setenv("DALTON_CAP_TMTB", "0")
+    gated_prefixes = data_tools._readable_library_prefixes()
+    assert "tmtb" not in gated_prefixes
+    assert {"wiki", "mail", "digest", "funda"}.issubset(gated_prefixes)
