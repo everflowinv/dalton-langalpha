@@ -40,6 +40,7 @@ MARKET_ALERT_FIXED_NOTICE = "[行情提醒触发]"
 FAILED_TURN_NOTICE = "*（本轮运行失败，当前分享仅展示正常结束回合的最终回答）*"
 CANCELLED_TURN_NOTICE = "*（本轮已中止，当前分享仅展示正常结束回合的最终回答）*"
 IN_PROGRESS_TURN_NOTICE = "*（本轮尚未结束，当前分享仅展示正常结束回合的最终回答）*"
+REPLAY_UNAVAILABLE_TURN_NOTICE = "*（本轮回复记录暂不可用，当前分享无法展示该回合内容）*"
 TOOLS_ONLY_TURN_NOTICE = "*（本轮仅包含工具操作或文件修改，当前分享已省略执行过程）*"
 FORK_SOURCE_UNAVAILABLE_NOTICE = "原对话已删除或不可见，继承的历史消息未在此分享中显示。"
 
@@ -3486,6 +3487,8 @@ class StrictNoFilesShareRedactor:
             ti = fallback_turn
 
         if ev == "error":
+            if data.get("type") == "replay_unavailable":
+                return ("replay_unavailable", ti, None)
             return ("main_error", ti, None)
 
         if ev == "artifact":
@@ -3520,6 +3523,7 @@ class StrictNoFilesShareRedactor:
         self, turn_index: Any, entries: list[tuple[str, Any]]
     ) -> Iterator[dict[str, Any]]:
         has_main_error = any(k == "main_error" for k, _ in entries)
+        has_replay_unavailable = any(k == "replay_unavailable" for k, _ in entries)
         has_stopped = any(
             k == "message_chunk" and isinstance(p, Mapping) and p.get("finish_reason") == "stopped"
             for k, p in entries
@@ -3544,10 +3548,17 @@ class StrictNoFilesShareRedactor:
         is_in_progress = (not is_failed) and (not is_cancelled) and (
             is_open or resp is None or resp_status in ("in_progress", "active", "interrupted")
         )
+        is_replay_unavailable = (
+            not is_failed
+            and not is_cancelled
+            and not is_in_progress
+            and has_replay_unavailable
+        )
         is_completed = (
             not is_failed
             and not is_cancelled
             and not is_in_progress
+            and not is_replay_unavailable
             and resp_status == "completed"
         )
 
@@ -3596,6 +3607,10 @@ class StrictNoFilesShareRedactor:
                 notice = FAILED_TURN_NOTICE
             elif is_cancelled:
                 notice = CANCELLED_TURN_NOTICE
+            elif is_replay_unavailable:
+                if turn_is_notification or not emitted_any_user_or_steer:
+                    return
+                notice = REPLAY_UNAVAILABLE_TURN_NOTICE
             else:
                 notice = IN_PROGRESS_TURN_NOTICE
             yield {
@@ -3829,9 +3844,6 @@ class StrictNoFilesShareRedactor:
         self, data: Mapping[str, Any], turn_index: Any
     ) -> dict[str, Any] | None:
         qtype = data.get("query_type")
-        if qtype == "system":
-            return None
-
         raw_meta = data.get("metadata")
         safe_meta = rebuild_user_message_metadata(raw_meta)
 
@@ -3852,6 +3864,11 @@ class StrictNoFilesShareRedactor:
         if qtype == "market_target":
             rebuilt["query_type"] = "market_target"
             rebuilt["content"] = MARKET_ALERT_FIXED_NOTICE
+            return rebuilt
+
+        if qtype == "system" or qtype in NOTIFICATION_QUERY_TYPES:
+            rebuilt["query_type"] = qtype
+            rebuilt["content"] = ""
             return rebuilt
 
         raw_content = str(data.get("content") or "")

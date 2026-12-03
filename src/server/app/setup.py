@@ -1251,7 +1251,11 @@ async def _lifespan(app: FastAPI):
 
     settle = asyncio.create_task(heap_settle.run(), name="heap-settle")
 
-    yield  # Server is running
+    # DALTON-HOOK(mcp-gateway): run stateless MCP gateway session manager lifespan when enabled
+    from src.dalton.mcp_gateway.server import mcp_gateway_lifespan as _mcp_gateway_lifespan
+
+    async with _mcp_gateway_lifespan():
+        yield  # Server is running
 
     # Shutdown
     logger.info("Application shutdown started...")
@@ -2196,6 +2200,18 @@ app.include_router(
     automations_router
 )  # /api/v1/automations/* - Scheduled automation triggers
 app.include_router(insights_router)  # /api/v1/insights/* - AI market insights
+# DALTON-HOOK(mcp-gateway): mount OAuth 2.1 + /mcp gateway routes only when CapabilityId.MCP_GATEWAY is enabled
+# Registered ahead of dalton_router (/integrations/{provider}) and upstream oauth_router (/oauth/{key})
+from src.dalton.capabilities import (
+    CapabilityId as _McpGatewayCapabilityId,
+    has_capability as _mcp_gateway_has_capability,
+)
+
+if _mcp_gateway_has_capability(_McpGatewayCapabilityId.MCP_GATEWAY):
+    from src.dalton.mcp_gateway.server import mount_mcp_gateway as _mount_mcp_gateway
+
+    _mount_mcp_gateway(app)
+
 # DALTON-HOOK(router): Dalton's OAuth routes (muse/xai/antigravity under
 # /api/v1/oauth/*) must register BEFORE the upstream OAuth router: its
 # ``/{key}/device/initiate`` wildcard matches those paths first and answers

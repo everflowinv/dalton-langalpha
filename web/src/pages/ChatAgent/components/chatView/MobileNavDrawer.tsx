@@ -110,13 +110,21 @@ export function MobileNavDrawer({ visible, onMinimize, isActive, workspaceId, th
     </>
   ), [onMinimize, t]);
 
+  // DALTON-HOOK(workspace-share-entry): close the drawer (and unmount any portaled modal inside NavigationPanel) when the cached ChatView loses active state
+  const open = visible && isActive;
+  useEffect(() => {
+    if (!isActive && visible) {
+      onMinimize();
+    }
+  }, [isActive, visible, onMinimize]);
+
   // A modal while drawn, as a dialog is (useDialogA11y): a native view under
   // it, the desktop app's browser, would otherwise stay above it and take its taps.
   const backdropRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const node = backdropRef.current;
-    return visible && node ? holdModal(node) : undefined;
-  }, [visible]);
+    return open && node ? holdModal(node) : undefined;
+  }, [open]);
 
   // DALTON-HOOK(mobile-web): gate mobile drawer team workspaces section on colleague_sharing capability
   const { hasCapability } = useCapabilities();
@@ -135,7 +143,8 @@ export function MobileNavDrawer({ visible, onMinimize, isActive, workspaceId, th
   return (
     <>
       {/* Dimmed backdrop behind the drawer */}
-      {visible && (
+      {/* DALTON-HOOK(workspace-share-entry): hide backdrop and unmount drawer immediately when view is inactive */}
+      {open && (
         <div
           ref={backdropRef}
           style={{
@@ -156,35 +165,37 @@ export function MobileNavDrawer({ visible, onMinimize, isActive, workspaceId, th
           bottom: 0,
           width: 'min(320px, calc(100% - 48px))',
           zIndex: 40,
-          pointerEvents: visible ? 'auto' : 'none',
+          pointerEvents: open ? 'auto' : 'none',
         }}
       >
-        <AnimatePresence>
-          {visible && (
-            <motion.div
-              initial={{ x: '-100%', opacity: 0 }}
-              animate={{ x: 0, opacity: 1 }}
-              exit={{ x: '-100%', opacity: 0, transition: TWEEN.exit }}
-              transition={TWEEN.enter}
-              drag="x"
-              dragConstraints={{ left: -320, right: 0 }}
-              dragElastic={{ left: 0.3, right: 0 }}
-              onDragEnd={(_: unknown, info: PanInfo) => {
-                if (info.velocity.x < -300 || info.offset.x < -100) onMinimize();
-              }}
-              style={{ width: '100%', height: '100%', position: 'absolute', left: 0, top: 0 }}
-            >
-              <NavigationPanel
-                headerActions={headerActions}
-                // DALTON-HOOK(mobile-web): coverage tree & team workspaces trailing sections
-                extraSections={extraSections}
-                isActive={isActive}
-                {...navTreeProps}
-                {...picks}
-              />
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {isActive && (
+          <AnimatePresence>
+            {visible && (
+              <motion.div
+                initial={{ x: '-100%', opacity: 0 }}
+                animate={{ x: 0, opacity: 1 }}
+                exit={{ x: '-100%', opacity: 0, transition: TWEEN.exit }}
+                transition={TWEEN.enter}
+                drag="x"
+                dragConstraints={{ left: -320, right: 0 }}
+                dragElastic={{ left: 0.3, right: 0 }}
+                onDragEnd={(_: unknown, info: PanInfo) => {
+                  if (info.velocity.x < -300 || info.offset.x < -100) onMinimize();
+                }}
+                style={{ width: '100%', height: '100%', position: 'absolute', left: 0, top: 0 }}
+              >
+                <NavigationPanel
+                  headerActions={headerActions}
+                  // DALTON-HOOK(mobile-web): coverage tree & team workspaces trailing sections
+                  extraSections={extraSections}
+                  isActive={isActive}
+                  {...navTreeProps}
+                  {...picks}
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        )}
       </div>
     </>
   );

@@ -456,6 +456,12 @@ def _check_period_sequence(
     }
 
 
+_C08_RATIO_LABEL_RE = re.compile(
+    r"\b(?:margin|growth|yoy|qoq|rate|ratio)\b",
+    re.IGNORECASE,
+)
+
+
 def _fmt_category(num_fmt: str | None) -> str:
     s = str(num_fmt or "General").strip()
     if not s or s.lower() == "general" or s == "@":
@@ -1149,6 +1155,7 @@ def run_checks(
     cand_fp = model_fingerprint.build_fingerprint(cand, ticker=tk)
     cand_sha = cand_fp["source_sha256"]
 
+    has_distinct_baseline = (fingerprint is not None) or (baseline_path is not None)
     if fingerprint is not None:
         base_fp = fingerprint
     elif baseline_path is not None:
@@ -2130,6 +2137,29 @@ def run_checks(
                                 sheet=sh_name, cell=f"{rc}{r_idx}",
                             )
 
+        lim_c08_bare = c_sh.get("line_item_map") or {}
+        base_forecast_zero_cells: set[str] = set()
+        if has_distinct_baseline and b_sh:
+            b_cols_c08 = (b_sh.get("period_axis") or {}).get("columns") or {}
+            b_hdr_r_c08 = int((b_sh.get("period_axis") or {}).get("header_row") or 1)
+            for old_coord, bc in (b_sh.get("cells") or {}).items():
+                b_col_s, b_row_i = coordinate_from_string(old_coord.upper())
+                if b_row_i <= b_hdr_r_c08:
+                    continue
+                b_cm = b_cols_c08.get(b_col_s)
+                if (
+                    b_cm
+                    and b_cm.get("kind") in ("annual", "quarter")
+                    and b_cm.get("is_forecast")
+                    and bc.get("category") == "input"
+                    and isinstance(bc.get("cached_value"), (int, float))
+                    and not isinstance(bc.get("cached_value"), bool)
+                    and float(bc["cached_value"]) == 0.0
+                ):
+                    mapped_c = model_edit.map_coord_str(cm, sh_name, old_coord)
+                    if mapped_c:
+                        base_forecast_zero_cells.add(mapped_c.upper())
+
         for cu in sorted(touched_cells.get(sh_name, set())):
             cc = c_cells.get(cu)
             if not cc:
@@ -2137,7 +2167,23 @@ def run_checks(
             col_s, row_i = coordinate_from_string(cu)
             cm_col = c_cols.get(col_s)
             if cm_col and cm_col.get("is_forecast") and cc.get("category") == "input":
-                if isinstance(cc.get("cached_value"), (int, float)) and float(cc["cached_value"]) == 0.0:
+                if (
+                    isinstance(cc.get("cached_value"), (int, float))
+                    and not isinstance(cc.get("cached_value"), bool)
+                    and float(cc["cached_value"]) == 0.0
+                ):
+                    cell_nf = str((cc.get("role_norm") or {}).get("num_fmt") or "")
+                    row_meta_c08 = lim_c08_bare.get(str(row_i)) or {}
+                    row_lbl_c08 = str(row_meta_c08.get("label") or "")
+                    fmt_cat_c08 = _fmt_category(cell_nf)
+                    row_fmt_cat_c08 = _fmt_category(row_meta_c08.get("num_fmt"))
+                    is_pct_or_ratio_zero = (fmt_cat_c08 == "percent") or (
+                        fmt_cat_c08 != "number"
+                        and row_fmt_cat_c08 != "number"
+                        and bool(_C08_RATIO_LABEL_RE.search(row_lbl_c08))
+                    )
+                    if is_pct_or_ratio_zero or cu in base_forecast_zero_cells:
+                        continue
                     has_note = False
                     if note_col:
                         nv = str(c_cells.get(f"{get_column_letter(int(note_col))}{row_i}", {}).get("cached_value") or "").strip()
@@ -2335,10 +2381,20 @@ def run_checks(
                         )
 
         # --- C10 Semantic line-item Annual == Quarterly aggregation (incl. ratio & EPS formulas) ---
+        base_lim_m: dict[int, dict[str, Any]] = {}
+        if has_distinct_baseline and b_sh_m:
+            for old_rs, b_rm in (b_sh_m.get("line_item_map") or {}).items():
+                mapped_r = model_edit.map_coord(cm, sh_name, int(old_rs), 1)
+                if mapped_r is not None:
+                    base_lim_m[mapped_r[0]] = b_rm
         ann_q_map = c_axis.get("annual_sum_quarters") or {}
         for row_s, rmeta in sorted(lim.items(), key=lambda kv: int(kv[0])):
             r_idx = int(row_s)
             rtype = rmeta.get("row_type")
+            b_rmeta = base_lim_m.get(r_idx)
+            if b_rmeta and b_rmeta.get("row_type") == "flow" and rtype != "reconciliation":
+                if rmeta.get("semantic_type") is None or rtype in ("ending_balance", "average", "not_applicable"):
+                    rtype = "flow"
             if rtype == "missing_evidence":
                 _add_finding(
                     findings, "C10", "missing_evidence",
@@ -2346,7 +2402,7 @@ def run_checks(
                     sheet=sh_name, cell=f"D{r_idx}",
                 )
                 continue
-            if rtype in ("not_applicable", "dedup_kpi"):
+            if rtype in ("not_applicable", "dedup_kpi", "reconciliation"):
                 continue
             for ann_col, q_cols in ann_q_map.items():
                 # Only check annual columns in round scope (annual col or any constituent quarter touched)

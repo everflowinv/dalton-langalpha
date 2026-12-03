@@ -18,6 +18,7 @@ import { DaltonChannelBindingsCard } from './dalton/DaltonChannelBindingsCard';
 import { DaltonNotifyTargetsCard } from './dalton/DaltonNotifyTargetsCard';
 import { DaltonWeixinBindCard } from './dalton/DaltonWeixinBindCard';
 import { PersonalIntegrationsCard } from './dalton/PersonalIntegrationsCard'; // DALTON-HOOK(personal-integrations)
+import { DaltonMcpGrantsCard } from '@/lib/dalton/McpOAuthViews'; // DALTON-HOOK(mcp-gateway)
 
 /**
  * Integrations: each chat app with whether it is linked, and the way to set it
@@ -38,6 +39,8 @@ export function IntegrationsPanel() {
   const hasPersonalIntegrations = useHasPersonalIntegrations(!capsLoading);
   const showPersonalIntegrations =
     hasCapability(PERSONAL_INTEGRATION_CAPABILITIES) || hasPersonalIntegrations;
+  // DALTON-HOOK(mcp-gateway): show remote MCP OAuth grant management card when mcp_gateway is enabled
+  const showMcpGateway = hasCapability('mcp_gateway');
   // iMessage depends on the deployment, so it shows once it is linked.
   const apps = MESSAGING_APPS.filter((app) => app !== 'imessage' || linked?.has(app));
   const chatApps = copy(SETTINGS.chatApps);
@@ -50,6 +53,8 @@ export function IntegrationsPanel() {
     <>
       {/* DALTON-HOOK(personal-integrations): personal calendar & mail OAuth connections */}
       {showPersonalIntegrations && <PersonalIntegrationsCard />}
+      {/* DALTON-HOOK(mcp-gateway): remote MCP OAuth client grants */}
+      {showMcpGateway && <DaltonMcpGrantsCard />}
       {/* DALTON-HOOK(settings-reorg): personal notify switches, channel bindings, and WeChat link */}
       {showNotifyTargets && <DaltonNotifyTargetsCard />}
       {showChannelBindings && <DaltonChannelBindingsCard />}

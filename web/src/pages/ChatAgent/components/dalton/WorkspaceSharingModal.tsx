@@ -118,10 +118,14 @@ export function WorkspaceSharingModal({
   workspaceId,
   readOnly = false,
   compact = false,
+  open: controlledOpen,
+  onOpenChange,
 }: {
   workspaceId: string;
   readOnly?: boolean;
   compact?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }): React.ReactElement | null {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -129,16 +133,25 @@ export function WorkspaceSharingModal({
   const cosLegendId = useId();
   const webLegendId = useId();
   const teamMemoryTitleId = useId();
-  const [open, setOpen] = useState(false);
+  const isControlled = controlledOpen !== undefined;
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = isControlled ? controlledOpen : internalOpen;
+  const setOpen = (next: boolean) => {
+    if (!isControlled) {
+      setInternalOpen(next);
+    }
+    onOpenChange?.(next);
+  };
   const identity = useCallerIdentity({ revalidateOnOpen: true, open });
   const { hasCapability } = useCapabilities();
   const sharingCapable = hasCapability('colleague_sharing');
   const teamMemoryCapable = hasCapability('conversation_archive');
+  const queriesEnabled = !isControlled || open;
 
-  const sharingQuery = useWorkspaceSharing(workspaceId, sharingCapable);
+  const sharingQuery = useWorkspaceSharing(workspaceId, sharingCapable && queriesEnabled);
   const settingsQuery = useWorkspaceSettings(
     workspaceId,
-    teamMemoryCapable && identity.isInternal && !readOnly,
+    teamMemoryCapable && identity.isInternal && !readOnly && queriesEnabled,
   );
   const mutation = useUpdateWorkspaceSharing(workspaceId);
   const settingsMutation = useUpdateWorkspaceSettings(workspaceId);
@@ -152,6 +165,20 @@ export function WorkspaceSharingModal({
   const [sharingWriteNotFound, setSharingWriteNotFound] = useState(false);
   const [settingsWriteNotFound, setSettingsWriteNotFound] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [lastOpenedKey, setLastOpenedKey] = useState<string | null>(open ? workspaceId : null);
+
+  const openKey = open ? workspaceId : null;
+  if (openKey !== lastOpenedKey) {
+    setLastOpenedKey(openKey);
+    if (openKey !== null) {
+      setSaveError(null);
+      setCosEdited(false);
+      setWebEdited(false);
+      setTeamMemoryEdited(false);
+      setSharingWriteNotFound(false);
+      setSettingsWriteNotFound(false);
+    }
+  }
 
   useEffect(() => {
     setSharingWriteNotFound(false);
@@ -260,11 +287,18 @@ export function WorkspaceSharingModal({
 
   useEffect(() => {
     if (open && (hiddenByContext || !hasVisibleModalBody)) {
-      setOpen(false);
+      if (!isControlled) {
+        setInternalOpen(false);
+      }
+      onOpenChange?.(false);
     }
-  }, [open, hiddenByContext, hasVisibleModalBody]);
+  }, [open, hiddenByContext, hasVisibleModalBody, isControlled, onOpenChange]);
 
   if (hiddenByContext || (!hasModalContent && (!open || !hasVisibleModalBody))) {
+    return null;
+  }
+
+  if (isControlled && !open) {
     return null;
   }
 
@@ -432,40 +466,11 @@ export function WorkspaceSharingModal({
     setOpen(false);
   };
 
-  return (
-    <div
-      className="inline-flex items-center relative"
-      data-testid="workspace-sharing-control"
-      data-compact={compact ? 'true' : undefined}
-    >
-      <button
-        type="button"
-        onClick={handleOpen}
-        data-testid="workspace-sharing-button"
-        data-compact={compact ? 'true' : undefined}
-        className={cn(
-          TOOLBAR_CHIP_CLASS,
-          'press cursor-pointer hover:bg-(--color-bg-subtle)',
-          compact && 'tap-target w-8 justify-center px-0',
-        )}
-        style={toolbarChipStyle('neutral')}
-        title={t('dalton.sharing.title')}
-        aria-label={compact ? t('dalton.sharing.title') : undefined}
-      >
-        {compact ? (
-          <Users className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
-        ) : (
-          <>
-            <Share2 className="h-3.5 w-3.5 shrink-0 opacity-75" />
-            <span>{t('dalton.sharing.title')}</span>
-          </>
-        )}
-      </button>
-
-      {open &&
-        hasVisibleModalBody &&
-        typeof document !== 'undefined' &&
-        createPortal(
+  const modalPortal =
+    open &&
+    hasVisibleModalBody &&
+    typeof document !== 'undefined'
+      ? createPortal(
           <ModalShell
             labelId={titleId}
             title={t('dalton.sharing.title')}
@@ -773,7 +778,44 @@ export function WorkspaceSharingModal({
             </div>
           </ModalShell>,
           document.body,
+        )
+      : null;
+
+  if (isControlled) {
+    return modalPortal;
+  }
+
+  return (
+    <div
+      className="inline-flex items-center relative"
+      data-testid="workspace-sharing-control"
+      data-compact={compact ? 'true' : undefined}
+    >
+      <button
+        type="button"
+        onClick={handleOpen}
+        data-testid="workspace-sharing-button"
+        data-compact={compact ? 'true' : undefined}
+        className={cn(
+          TOOLBAR_CHIP_CLASS,
+          'press cursor-pointer hover:bg-(--color-bg-subtle)',
+          compact && 'tap-target w-8 justify-center px-0',
         )}
+        style={toolbarChipStyle('neutral')}
+        title={t('dalton.sharing.title')}
+        aria-label={compact ? t('dalton.sharing.title') : undefined}
+      >
+        {compact ? (
+          <Users className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+        ) : (
+          <>
+            <Share2 className="h-3.5 w-3.5 shrink-0 opacity-75" />
+            <span>{t('dalton.sharing.title')}</span>
+          </>
+        )}
+      </button>
+
+      {modalPortal}
     </div>
   );
 }

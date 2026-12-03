@@ -198,10 +198,11 @@ function NavigationPanel({
   const wsActions = useWorkspaceActions({ currentWorkspaceId });
   // The rows get the handlers without the dialogs node, which is new JSX on
   // every render and would defeat their memo.
-  const { openDuplicate, openMove, openDelete } = wsActions;
+  // DALTON-HOOK(workspace-share-entry): forward openShare into memoized row actions
+  const { openDuplicate, openMove, openShare, openDelete } = wsActions;
   const rowActions = useMemo(
-    () => ({ openDuplicate, openMove, openDelete }),
-    [openDuplicate, openMove, openDelete],
+    () => ({ openDuplicate, openMove, openShare, openDelete }),
+    [openDuplicate, openMove, openShare, openDelete],
   );
   // Same reasoning for the thread archive confirm: this panel is the one tree
   // both hosts render, so gating here covers the sidebar and the mobile drawer

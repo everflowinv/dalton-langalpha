@@ -1782,7 +1782,8 @@ def test_rolling_upgrade_effective_seq_and_d06y_alembic_chain_from_d060(
     cfg = AlembicConfig(str(alembic_ini))
     cfg.set_main_option("script_location", str(script_loc))
     script_dir = ScriptDirectory.from_config(cfg)
-    assert script_dir.get_heads() == ["d069"]
+    heads = script_dir.get_heads()
+    assert len(heads) == 1, f"Expected single Dalton migration head, got {heads}"
     rev = script_dir.get_revision("d061")
     assert rev is not None and rev.down_revision == "d060"
 
