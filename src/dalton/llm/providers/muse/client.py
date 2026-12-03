@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import logging
 import secrets
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from src.dalton.llm.providers.muse.oauth import (
@@ -27,6 +29,21 @@ MUSE_CLI_USER_AGENT = (
 )
 MUSE_CLIENT_ID_HEADER = "tbh:exec"
 MUSE_AGENT_ROLE_HEADER = "main"
+
+# Muse-wire alias for the local `Task` tool: outgoing `Task` declarations,
+# `tool_choice`, and history calls map to `DaltonTask` (or a collision-free
+# suffix) on the Muse wire, and incoming tool calls are restored to `Task`
+# so local graph state, middleware, and other providers see only `Task`.
+MUSE_TASK_TOOL_NAME = "Task"
+MUSE_TASK_TOOL_ALIAS = "DaltonTask"
+
+# Per-call sink populated by `_get_request_payload` while `_stream` / `_astream`
+# / `_generate` / `_agenerate` executes; reset before every yield so concurrent
+# calls sharing one `ChatMuseOpenAI` instance never leak alias mappings.
+_muse_tool_alias_sink: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "muse_tool_alias_sink",
+    default=None,
+)
 
 # Fixed epoch anchor (2025-01-01T00:00:00Z in ms) used when deriving a deterministic
 # 48-bit UUIDv7 timestamp from a non-UUID `cache_key`.
@@ -252,6 +269,463 @@ class MuseAuthExpiredError(RuntimeError):
         self.failed_key_fp = str(failed_key_fp or "")[:16]
 
 
+def _tool_def_name(tool: Any) -> str | None:
+    """Return the function name of a Responses- or Chat-format tool dict, or None."""
+    if not isinstance(tool, dict):
+        return None
+    if tool.get("type") != "function":
+        return None
+    if isinstance(tool.get("name"), str) and tool["name"]:
+        return tool["name"]
+    fn = tool.get("function")
+    if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"]:
+        return fn["name"]
+    return None
+
+
+def _collect_wire_tool_names(payload: Mapping[str, Any]) -> tuple[bool, bool, bool, set[str]]:
+    """Inspect wire `tools`, history (`input`/`messages`), and `tool_choice` for `Task` and occupied names."""
+    has_task_tool = False
+    has_task_history = False
+    has_task_choice = False
+    occupied: set[str] = set()
+
+    def _record_tool_list(tools: Any, *, is_declared: bool) -> None:
+        nonlocal has_task_tool
+        if not isinstance(tools, list):
+            return
+        for tool in tools:
+            name = _tool_def_name(tool)
+            if not name:
+                continue
+            if name == MUSE_TASK_TOOL_NAME:
+                if is_declared:
+                    has_task_tool = True
+            else:
+                occupied.add(name)
+
+    _record_tool_list(payload.get("tools"), is_declared=True)
+
+    raw_input = payload.get("input")
+    if isinstance(raw_input, list):
+        for item in raw_input:
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if itype == "function_call":
+                name = item.get("name")
+                if isinstance(name, str) and name:
+                    if name == MUSE_TASK_TOOL_NAME:
+                        has_task_history = True
+                    else:
+                        occupied.add(name)
+            elif itype == "additional_tools":
+                _record_tool_list(item.get("tools"), is_declared=True)
+
+    raw_messages = payload.get("messages")
+    if isinstance(raw_messages, list):
+        for msg in raw_messages:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                for tc in msg["tool_calls"]:
+                    fn = tc.get("function") if isinstance(tc, dict) else None
+                    name = fn.get("name") if isinstance(fn, dict) else None
+                    if isinstance(name, str) and name:
+                        if name == MUSE_TASK_TOOL_NAME:
+                            has_task_history = True
+                        else:
+                            occupied.add(name)
+            elif msg.get("role") == "tool":
+                name = msg.get("name")
+                if isinstance(name, str) and name:
+                    if name == MUSE_TASK_TOOL_NAME:
+                        has_task_history = True
+                    else:
+                        occupied.add(name)
+
+    tool_choice = payload.get("tool_choice")
+    if isinstance(tool_choice, dict):
+        ctype = tool_choice.get("type")
+        if ctype == "function":
+            cname = tool_choice.get("name")
+            if not isinstance(cname, str):
+                fn = tool_choice.get("function")
+                cname = fn.get("name") if isinstance(fn, dict) else None
+            if isinstance(cname, str) and cname:
+                if cname == MUSE_TASK_TOOL_NAME:
+                    has_task_choice = True
+                else:
+                    occupied.add(cname)
+        elif ctype == "allowed_tools" and isinstance(tool_choice.get("tools"), list):
+            for entry in tool_choice["tools"]:
+                cname = _tool_def_name(entry)
+                if not cname:
+                    continue
+                if cname == MUSE_TASK_TOOL_NAME:
+                    has_task_choice = True
+                else:
+                    occupied.add(cname)
+
+    return has_task_tool, has_task_history, has_task_choice, occupied
+
+
+def _resolve_muse_task_alias(occupied: set[str]) -> str:
+    """Pick `DaltonTask` unless already occupied by a native tool or history call."""
+    if MUSE_TASK_TOOL_ALIAS not in occupied:
+        return MUSE_TASK_TOOL_ALIAS
+    suffix = 2
+    while True:
+        candidate = f"{MUSE_TASK_TOOL_ALIAS}_{suffix}"
+        if candidate not in occupied:
+            return candidate
+        suffix += 1
+
+
+def _muse_task_tool_desc_note(alias: str) -> str:
+    return (
+        f"Tool name note: Use `{alias}` wherever instructions refer to "
+        f"`{MUSE_TASK_TOOL_NAME}` (same parameters and behavior)."
+    )
+
+
+def _muse_task_system_note(alias: str) -> str:
+    return (
+        f"Tool name note: The `{MUSE_TASK_TOOL_NAME}` tool referenced in instructions "
+        f"is registered as `{alias}` in this session. Call `{alias}` with the same "
+        f"arguments whenever instructions refer to `{MUSE_TASK_TOOL_NAME}`."
+    )
+
+
+def _rename_tool_def(tool: Any, alias: str) -> Any:
+    """Return a copy of a `Task` tool dict renamed to `alias` with an alias note, leaving other tools untouched."""
+    if _tool_def_name(tool) != MUSE_TASK_TOOL_NAME:
+        return tool
+    note = _muse_task_tool_desc_note(alias)
+    if "function" in tool and isinstance(tool["function"], dict):
+        fn = tool["function"]
+        orig_desc = fn.get("description") or ""
+        new_desc = orig_desc if note in orig_desc else (f"{note}\n\n{orig_desc}" if orig_desc else note)
+        return {**tool, "function": {**fn, "name": alias, "description": new_desc}}
+    orig_desc = tool.get("description") or ""
+    new_desc = orig_desc if note in orig_desc else (f"{note}\n\n{orig_desc}" if orig_desc else note)
+    return {**tool, "name": alias, "description": new_desc}
+
+
+def _append_developer_alias_note_to_input(items: list[Any], alias: str) -> list[Any]:
+    """Append the additive alias note to the leading developer/system message in `input`, if one exists."""
+    note = _muse_task_system_note(alias)
+    for idx, item in enumerate(items):
+        if not (
+            isinstance(item, dict)
+            and item.get("type") == "message"
+            and item.get("role") in ("developer", "system")
+        ):
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            if note in content:
+                return items
+            updated = {**item, "content": f"{content}\n\n{note}" if content else note}
+            return [*items[:idx], updated, *items[idx + 1 :]]
+        if isinstance(content, list):
+            if any(isinstance(b, dict) and isinstance(b.get("text"), str) and note in b["text"] for b in content):
+                return items
+            updated = {**item, "content": [*content, {"type": "input_text", "text": note}]}
+            return [*items[:idx], updated, *items[idx + 1 :]]
+        return items
+    return items
+
+
+def _append_developer_alias_note_to_messages(messages: list[Any], alias: str) -> list[Any]:
+    """Append the additive alias note to the leading system/developer message in Chat Completions `messages`."""
+    note = _muse_task_system_note(alias)
+    for idx, msg in enumerate(messages):
+        if not (isinstance(msg, dict) and msg.get("role") in ("developer", "system")):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            if note in content:
+                return messages
+            updated = {**msg, "content": f"{content}\n\n{note}" if content else note}
+            return [*messages[:idx], updated, *messages[idx + 1 :]]
+        if isinstance(content, list):
+            if any(isinstance(b, dict) and isinstance(b.get("text"), str) and note in b["text"] for b in content):
+                return messages
+            updated = {**msg, "content": [*content, {"type": "text", "text": note}]}
+            return [*messages[:idx], updated, *messages[idx + 1 :]]
+        return messages
+    return messages
+
+
+def _apply_muse_tool_aliases(payload: dict[str, Any]) -> dict[str, str]:
+    """Translate `Task` tool declarations, history calls, and `tool_choice` to a collision-free Muse wire alias.
+
+    Mutates only top-level keys of the freshly built `payload` (never mutating nested
+    caller-owned dicts/lists in place). Returns `{wire_alias: "Task"}` when active,
+    or `{}` when this request does not reference `Task`.
+    """
+    has_task_tool, has_task_history, has_task_choice, occupied = _collect_wire_tool_names(payload)
+    if not (has_task_tool or has_task_history or has_task_choice):
+        return {}
+
+    alias = _resolve_muse_task_alias(occupied)
+
+    if isinstance(payload.get("tools"), list):
+        payload["tools"] = [_rename_tool_def(t, alias) for t in payload["tools"]]
+
+    tool_choice = payload.get("tool_choice")
+    if isinstance(tool_choice, dict):
+        ctype = tool_choice.get("type")
+        if ctype == "function":
+            if tool_choice.get("name") == MUSE_TASK_TOOL_NAME:
+                payload["tool_choice"] = {**tool_choice, "name": alias}
+            elif (
+                isinstance(tool_choice.get("function"), dict)
+                and tool_choice["function"].get("name") == MUSE_TASK_TOOL_NAME
+            ):
+                payload["tool_choice"] = {
+                    **tool_choice,
+                    "function": {**tool_choice["function"], "name": alias},
+                }
+        elif ctype == "allowed_tools" and isinstance(tool_choice.get("tools"), list):
+            new_allowed = []
+            allowed_changed = False
+            for entry in tool_choice["tools"]:
+                if _tool_def_name(entry) == MUSE_TASK_TOOL_NAME:
+                    if "function" in entry and isinstance(entry["function"], dict):
+                        new_allowed.append({**entry, "function": {**entry["function"], "name": alias}})
+                    else:
+                        new_allowed.append({**entry, "name": alias})
+                    allowed_changed = True
+                else:
+                    new_allowed.append(entry)
+            if allowed_changed:
+                payload["tool_choice"] = {**tool_choice, "tools": new_allowed}
+
+    annotated_developer = False
+    if isinstance(payload.get("input"), list):
+        new_input = []
+        input_changed = False
+        for item in payload["input"]:
+            if isinstance(item, dict) and item.get("type") == "function_call" and item.get("name") == MUSE_TASK_TOOL_NAME:
+                new_input.append({**item, "name": alias})
+                input_changed = True
+            elif isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list):
+                renamed_add = [_rename_tool_def(t, alias) for t in item["tools"]]
+                if any(a is not b for a, b in zip(renamed_add, item["tools"])):
+                    new_input.append({**item, "tools": renamed_add})
+                    input_changed = True
+                else:
+                    new_input.append(item)
+            else:
+                new_input.append(item)
+        if has_task_tool:
+            annotated = _append_developer_alias_note_to_input(new_input, alias)
+            if annotated is not new_input:
+                new_input = annotated
+                input_changed = True
+                annotated_developer = True
+        if input_changed:
+            payload["input"] = new_input
+
+    if has_task_tool and not annotated_developer and isinstance(payload.get("instructions"), str) and payload["instructions"]:
+        note = _muse_task_system_note(alias)
+        if note not in payload["instructions"]:
+            payload["instructions"] = f"{payload['instructions']}\n\n{note}"
+
+    if isinstance(payload.get("messages"), list):
+        new_messages = []
+        msgs_changed = False
+        for msg in payload["messages"]:
+            if not isinstance(msg, dict):
+                new_messages.append(msg)
+                continue
+            if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                new_tcs = []
+                tc_changed = False
+                for tc in msg["tool_calls"]:
+                    if (
+                        isinstance(tc, dict)
+                        and isinstance(tc.get("function"), dict)
+                        and tc["function"].get("name") == MUSE_TASK_TOOL_NAME
+                    ):
+                        new_tcs.append({**tc, "function": {**tc["function"], "name": alias}})
+                        tc_changed = True
+                    else:
+                        new_tcs.append(tc)
+                if tc_changed:
+                    new_messages.append({**msg, "tool_calls": new_tcs})
+                    msgs_changed = True
+                else:
+                    new_messages.append(msg)
+            elif msg.get("role") == "tool" and msg.get("name") == MUSE_TASK_TOOL_NAME:
+                new_messages.append({**msg, "name": alias})
+                msgs_changed = True
+            else:
+                new_messages.append(msg)
+        if has_task_tool:
+            annotated_msgs = _append_developer_alias_note_to_messages(new_messages, alias)
+            if annotated_msgs is not new_messages:
+                new_messages = annotated_msgs
+                msgs_changed = True
+        if msgs_changed:
+            payload["messages"] = new_messages
+
+    return {alias: MUSE_TASK_TOOL_NAME}
+
+
+def _restore_message_tool_names(message: Any, reverse_aliases: Mapping[str, str]) -> Any:
+    """Restore wire tool aliases back to canonical local names across content blocks and tool-call fields."""
+    if not reverse_aliases or message is None:
+        return message
+    updates: dict[str, Any] = {}
+
+    content = getattr(message, "content", None)
+    if isinstance(content, list):
+        new_content = []
+        content_changed = False
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") in ("function_call", "tool_use", "tool_call", "tool_call_chunk")
+                and isinstance(block.get("name"), str)
+                and block["name"] in reverse_aliases
+            ):
+                new_content.append({**block, "name": reverse_aliases[block["name"]]})
+                content_changed = True
+            else:
+                new_content.append(block)
+        if content_changed:
+            updates["content"] = new_content
+
+    for field in ("tool_calls", "tool_call_chunks", "invalid_tool_calls"):
+        items = getattr(message, field, None)
+        if isinstance(items, list) and items:
+            new_items = []
+            changed = False
+            for entry in items:
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("name"), str)
+                    and entry["name"] in reverse_aliases
+                ):
+                    new_items.append({**entry, "name": reverse_aliases[entry["name"]]})
+                    changed = True
+                else:
+                    new_items.append(entry)
+            if changed:
+                updates[field] = new_items
+
+    add_kw = getattr(message, "additional_kwargs", None)
+    if isinstance(add_kw, dict) and add_kw:
+        new_add_kw: dict[str, Any] | None = None
+        raw_tcs = add_kw.get("tool_calls")
+        if isinstance(raw_tcs, list):
+            new_raw_tcs = []
+            raw_changed = False
+            for tc in raw_tcs:
+                if (
+                    isinstance(tc, dict)
+                    and isinstance(tc.get("function"), dict)
+                    and isinstance(tc["function"].get("name"), str)
+                    and tc["function"]["name"] in reverse_aliases
+                ):
+                    new_raw_tcs.append(
+                        {
+                            **tc,
+                            "function": {
+                                **tc["function"],
+                                "name": reverse_aliases[tc["function"]["name"]],
+                            },
+                        }
+                    )
+                    raw_changed = True
+                else:
+                    new_raw_tcs.append(tc)
+            if raw_changed:
+                new_add_kw = {**(new_add_kw or add_kw), "tool_calls": new_raw_tcs}
+        raw_fc = add_kw.get("function_call")
+        if (
+            isinstance(raw_fc, dict)
+            and isinstance(raw_fc.get("name"), str)
+            and raw_fc["name"] in reverse_aliases
+        ):
+            new_add_kw = {
+                **(new_add_kw or add_kw),
+                "function_call": {**raw_fc, "name": reverse_aliases[raw_fc["name"]]},
+            }
+        if new_add_kw is not None:
+            updates["additional_kwargs"] = new_add_kw
+
+    if not updates:
+        return message
+    return message.model_copy(update=updates)
+
+
+def _restore_generation_chunk_tool_names(chunk: Any, reverse_aliases: Mapping[str, str]) -> Any:
+    if not reverse_aliases or chunk is None:
+        return chunk
+    msg = getattr(chunk, "message", None)
+    restored = _restore_message_tool_names(msg, reverse_aliases)
+    if restored is msg:
+        return chunk
+    return chunk.model_copy(update={"message": restored})
+
+
+def _restore_chat_result_tool_names(result: Any, reverse_aliases: Mapping[str, str]) -> Any:
+    if not reverse_aliases or result is None:
+        return result
+    generations = getattr(result, "generations", None)
+    if not isinstance(generations, list) or not generations:
+        return result
+    new_gens = []
+    changed = False
+    for gen in generations:
+        msg = getattr(gen, "message", None)
+        restored = _restore_message_tool_names(msg, reverse_aliases)
+        if restored is not msg:
+            new_gens.append(gen.model_copy(update={"message": restored}))
+            changed = True
+        else:
+            new_gens.append(gen)
+    if not changed:
+        return result
+    return result.model_copy(update={"generations": new_gens})
+
+
+class _SyncAliasRestoringRunManager:
+    """Proxy `CallbackManagerForLLMRun` so streamed `on_llm_new_token` callbacks see restored tool names."""
+
+    def __init__(self, inner: Any, reverse_aliases: Mapping[str, str]) -> None:
+        self._inner = inner
+        self._reverse_aliases = reverse_aliases
+
+    def on_llm_new_token(self, token: str, *, chunk: Any = None, **kwargs: Any) -> Any:
+        if chunk is not None and self._reverse_aliases:
+            chunk = _restore_generation_chunk_tool_names(chunk, self._reverse_aliases)
+        return self._inner.on_llm_new_token(token, chunk=chunk, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _AsyncAliasRestoringRunManager:
+    """Proxy `AsyncCallbackManagerForLLMRun` so streamed `on_llm_new_token` callbacks see restored tool names."""
+
+    def __init__(self, inner: Any, reverse_aliases: Mapping[str, str]) -> None:
+        self._inner = inner
+        self._reverse_aliases = reverse_aliases
+
+    async def on_llm_new_token(self, token: str, *, chunk: Any = None, **kwargs: Any) -> Any:
+        if chunk is not None and self._reverse_aliases:
+            chunk = _restore_generation_chunk_tool_names(chunk, self._reverse_aliases)
+        return await self._inner.on_llm_new_token(token, chunk=chunk, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 class ChatMuseOpenAI(ChatCodexOpenAI):
     """ChatCodexOpenAI subclass for Meta Muse (`/v1/responses`).
 
@@ -260,6 +734,8 @@ class ChatMuseOpenAI(ChatCodexOpenAI):
     `x-tbh-parent-thread-id`, and per-request `traceparent`) inside
     `_get_request_payload` via `extra_headers` so `model_copy` copies sharing
     the parent's HTTP client still emit their own subagent headers on the wire.
+    Also transparently aliases Dalton's `Task` tool (`DaltonTask`, or a
+    collision-free suffix) on the Muse wire and restores responses back to `Task`.
     """
 
     muse_cache_key: str | None = None
@@ -293,6 +769,12 @@ class ChatMuseOpenAI(ChatCodexOpenAI):
     def _get_request_payload(self, input_: Any, *, stop: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         payload.pop("prompt_cache_key", None)
+
+        reverse_aliases = _apply_muse_tool_aliases(payload)
+        sink = _muse_tool_alias_sink.get()
+        if sink is not None:
+            sink.clear()
+            sink.update(reverse_aliases)
 
         session_headers = build_muse_session_headers(
             self.muse_cache_key,
@@ -334,21 +816,100 @@ class ChatMuseOpenAI(ChatCodexOpenAI):
                 failed_key_fp=_muse_key_fp(api_key),
             ) from exc
 
-    async def _agenerate(self, *args: Any, **kwargs: Any) -> Any:
+    def _generate(
+        self,
+        messages: Any,
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        reverse_aliases: dict[str, str] = {}
+        token = _muse_tool_alias_sink.set(reverse_aliases)
         try:
-            return await super()._agenerate(*args, **kwargs)
+            result = super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        finally:
+            _muse_tool_alias_sink.reset(token)
+        return _restore_chat_result_tool_names(result, reverse_aliases)
+
+    async def _agenerate(
+        self,
+        messages: Any,
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        reverse_aliases: dict[str, str] = {}
+        token = _muse_tool_alias_sink.set(reverse_aliases)
+        try:
+            result = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
         except MuseAuthExpiredError:
             raise
         except Exception as exc:
             await self._handle_muse_401(exc)
             raise
+        finally:
+            _muse_tool_alias_sink.reset(token)
+        return _restore_chat_result_tool_names(result, reverse_aliases)
 
-    async def _astream(self, *args: Any, **kwargs: Any):
+    def _stream(
+        self,
+        messages: Any,
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ):
+        reverse_aliases: dict[str, str] = {}
+        wrapped_rm = (
+            _SyncAliasRestoringRunManager(run_manager, reverse_aliases)
+            if run_manager is not None
+            else None
+        )
+        stream = iter(
+            super()._stream(messages, stop=stop, run_manager=wrapped_rm, **kwargs)
+        )
+        try:
+            while True:
+                token = _muse_tool_alias_sink.set(reverse_aliases)
+                try:
+                    chunk = next(stream)
+                except StopIteration:
+                    return
+                finally:
+                    _muse_tool_alias_sink.reset(token)
+                yield _restore_generation_chunk_tool_names(chunk, reverse_aliases)
+        finally:
+            close = getattr(stream, "close", None)
+            if close is not None:
+                close()
+
+    async def _astream(
+        self,
+        messages: Any,
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ):
+        reverse_aliases: dict[str, str] = {}
+        wrapped_rm = (
+            _AsyncAliasRestoringRunManager(run_manager, reverse_aliases)
+            if run_manager is not None
+            else None
+        )
         try:
             # aclosing: an early-closed consumer must release the upstream response now, not at GC.
-            async with contextlib.aclosing(super()._astream(*args, **kwargs)) as stream:
-                async for chunk in stream:
-                    yield chunk
+            async with contextlib.aclosing(
+                super()._astream(messages, stop=stop, run_manager=wrapped_rm, **kwargs)
+            ) as stream:
+                aiter = stream.__aiter__()
+                while True:
+                    token = _muse_tool_alias_sink.set(reverse_aliases)
+                    try:
+                        chunk = await aiter.__anext__()
+                    except StopAsyncIteration:
+                        return
+                    finally:
+                        _muse_tool_alias_sink.reset(token)
+                    yield _restore_generation_chunk_tool_names(chunk, reverse_aliases)
         except MuseAuthExpiredError:
             raise
         except Exception as exc:

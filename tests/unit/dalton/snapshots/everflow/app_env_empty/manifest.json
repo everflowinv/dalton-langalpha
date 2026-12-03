@@ -161,11 +161,12 @@
     },
     "publish": {
       "approval_ttl_hours": 168,
-      "audit_concurrency": 4,
+      "audit_concurrency": 8,
       "audit_fallback_models": [
         "gpt-6.2-sol-oauth",
         "claude-opus-5-5-oauth"
       ],
+      "audit_judge_batch_size": 50,
       "audit_model": "gemini-4-hydrogen-medium-oauth",
       "audit_prompt_version": "audit_v1",
       "audit_timeout_s": 300.0,

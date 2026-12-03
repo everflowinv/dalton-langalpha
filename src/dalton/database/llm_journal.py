@@ -1346,6 +1346,38 @@ async def record_journal_replay(invocation_id: str, *, conn: Any = None) -> None
             await _do_inc(db_conn)
 
 
+async def mark_journal_response_non_replayable(
+    invocation_id: str,
+    *,
+    reason: str = "",
+    conn: Any = None,
+) -> bool:
+    """Opt a ``state='done'`` journal response out of future cache replay while preserving billing and attempt history."""
+    if not invocation_id:
+        return False
+
+    async def _do_mark(c: Any) -> bool:
+        async with c.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE dalton_llm_journal
+                SET response = COALESCE(response, '{}'::jsonb) || jsonb_build_object(
+                    'replayable', false,
+                    'non_replayable_reason', %s
+                )
+                WHERE invocation_id = %s AND state = 'done'
+                """,
+                (str(reason or "verification_failed"), invocation_id),
+            )
+            return bool(cur.rowcount)
+
+    if conn is not None:
+        return await _do_mark(conn)
+    async with get_db_connection() as db_conn:
+        async with db_conn.transaction():
+            return await _do_mark(db_conn)
+
+
 async def complete_journal_failed(
     invocation_id: str,
     *,
