@@ -310,6 +310,7 @@ async def get_optional_user_id(
             return None
         else:
             user_id = (await _decode_token(credentials.credentials)).user_id
+            # DALTON-HOOK(mcp-gateway): non-OSS branch unchanged (diff realigned by the OSS re-indent above)
             reject_company_system_auth(user_id)
             refuse_holder_credential(user_id)
     if user_id:

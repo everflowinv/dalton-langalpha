@@ -170,6 +170,7 @@ async def get_builtin_server_tools(name: str, user_id: CurrentUserId) -> dict:
                 "description": tool.description,
                 "input_schema": tool.input_schema,
             }
+            # DALTON-HOOK(research-source-access): tools from the caller-filtered registry
             for tool in raw_tools
         ],
         # The catalog's field, always null here: a builtin is discovered once
