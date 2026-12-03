@@ -267,7 +267,7 @@ def test_settings_defaults_empty_when_dalton_yaml_missing_and_single_assist_sour
     assert not hasattr(real_settings.conversations, "extractor_model")
 
     sys_defaults = mp_mod.get_dalton_system_defaults()
-    assert sys_defaults["dalton_audit_model"] == "gemini-4-neon-medium-oauth"
+    assert sys_defaults["dalton_audit_model"] == "gemini-4-hydrogen-medium-oauth"
     assert sys_defaults["dalton_audit_fallback_models"] == [
         "gpt-6.2-sol-oauth",
         "claude-opus-5-5-oauth",
@@ -728,7 +728,7 @@ async def test_dalton_pref_shadowed_by_later_custom_model_is_ignored(
     }
     assert (
         await mp_mod.dalton_model_pref("user-member", "dalton_audit_model")
-        == "gemini-4-neon-medium-oauth"
+        == "gemini-4-hydrogen-medium-oauth"
     )
     assert await mp_mod.dalton_model_pref(
         "user-member", "dalton_audit_fallback_models"
