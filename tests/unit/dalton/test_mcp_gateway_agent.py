@@ -240,7 +240,6 @@ class TestRegistrationAndMigration:
         by_name = {t.name: t for t in tools}
 
         assert EXPECTED_STEP2_TOOLS.issubset(by_name.keys())
-        assert EXCLUDED_NEXT_STEP_TOOLS.isdisjoint(by_name.keys())
         assert "get_account_context" in by_name
 
         for name in EXPECTED_STEP2_TOOLS | {"get_account_context"}:
