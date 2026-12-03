@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import io
 import posixpath
@@ -312,6 +313,7 @@ class SourceParseCache:
 
     def __init__(self) -> None:
         self._figures: dict[str, tuple[ExtractedFigure, ...]] = {}
+        self._fig_index: dict[str, dict[str, tuple[list[float], list[ExtractedFigure]]]] = {}
         self._periods: dict[str, frozenset[str]] = {}
         self._tokens: dict[str, frozenset[str]] = {}
         self._aliases: dict[tuple[str, int], frozenset[str]] = {}
@@ -322,6 +324,57 @@ class SourceParseCache:
         if (hit := self._figures.get(body)) is None:
             hit = self._figures[body] = tuple(extract_figures(body))
         return hit
+
+    def figure_base_index(self, body: str) -> dict[str, tuple[list[float], list[ExtractedFigure]]]:
+        if (hit := self._fig_index.get(body)) is None:
+            by_dim: dict[str, list[tuple[float, int, ExtractedFigure]]] = {}
+            for pos, sf in enumerate(self.figures(body)):
+                if sf.exempt:
+                    continue
+                sb, sd = _to_base(sf.value, sf.unit, sf.scale, sf.currency)
+                by_dim.setdefault(sd, []).append((sb, pos, sf))
+            built: dict[str, tuple[list[float], list[ExtractedFigure]]] = {}
+            for sd, rows in by_dim.items():
+                rows.sort(key=lambda r: (r[0], r[1]))
+                built[sd] = ([r[0] for r in rows], [r[2] for r in rows])
+            hit = self._fig_index[body] = built
+        return hit
+
+    def has_value_match(self, body: str, fig: ExtractedFigure) -> bool:
+        loc = fig.location or {}
+        if loc.get("range_low") is not None and loc.get("range_high") is not None:
+            return False
+        fb, fd = _to_base(fig.value, fig.unit, fig.scale, fig.currency)
+        if fd in ("unknown_currency", "unknown_per_share"):
+            return False
+        idx = self.figure_base_index(body)
+        if not idx:
+            return False
+        cand_dims = [fd]
+        if fd.endswith("_per_share") and fd[:-10] in ("USD", "CNY", "HKD"):
+            cand_dims.append(fd[:-10])
+        elif fd in ("USD", "CNY", "HKD"):
+            cand_dims.append(f"{fd}_per_share")
+        elif fd in ("count", "other"):
+            cand_dims.append("other" if fd == "count" else "count")
+        ulp_half = 0.5 * (10.0 ** (-fig.decimals))
+        tol_display = (max(0.05, ulp_half, abs(fig.value) * 0.01) if (fig.label_hint == "derived" and fig.value != 0) else max(0.05, ulp_half)) if fd == "pct" else ulp_half
+        fig_eff_scale = fig.scale if fig.scale > 1.0 else UNIT_BASE.get(fig.unit, (1.0, ""))[0]
+        tol_base = tol_display * fig_eff_scale * 1.0002 + 1e-9
+        lo_val, hi_val = fb - tol_base, fb + tol_base
+        for sd in cand_dims:
+            entry = idx.get(sd)
+            if entry is None:
+                continue
+            vals, sfs = entry
+            i = bisect.bisect_left(vals, lo_val)
+            n = len(vals)
+            while i < n and vals[i] <= hi_val:
+                sf = sfs[i]
+                if values_within_tolerance(fig, sf.value, sf.unit, sf.scale)[0]:
+                    return True
+                i += 1
+        return False
 
     def periods(self, body: str) -> frozenset[str]:
         if (hit := self._periods.get(body)) is None:
@@ -1077,7 +1130,7 @@ def split_text_into_chunks(
 
 def _extract_hit_window(
     body: str, fig: ExtractedFigure, *, window: int = 1000, source_cache: SourceParseCache | None = None,
-    q_tokens: set[str] | None = None,
+    q_tokens: set[str] | None = None, has_val_hit: bool | None = None,
 ) -> str:
     if not body or len(body) <= window:
         return body
@@ -1087,7 +1140,7 @@ def _extract_hit_window(
             hit_span = (wm.start(), wm.end())
         elif (idx := body.find(fig.raw)) >= 0:
             hit_span = (idx, idx + len(fig.raw))
-    if hit_span is None:
+    if hit_span is None and has_val_hit is not False:
         sfs = source_cache.figures(body) if source_cache is not None else extract_figures(body)
         line_starts, offset = [], 0
         for chunk in body.splitlines(keepends=True):
@@ -1242,7 +1295,7 @@ def retrieve_candidate_sources(
         if not text:
             return 0, 0
         p_hit = int(bool(fig_p and (fig_p in cache.periods(text) or fig_p.lower() in text.lower())))
-        v_hit = int(any(not sf.exempt and values_within_tolerance(fig, sf.value, sf.unit, sf.scale)[0] for sf in cache.figures(text)))
+        v_hit = int(cache.has_value_match(text, fig))
         return v_hit, p_hit
 
     # 1. thesis.json evidence[]
@@ -1293,7 +1346,7 @@ def retrieve_candidate_sources(
                         "source_truncated": False,
                     })
                 continue
-            ref_snip = _extract_hit_window(ref_body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens)
+            ref_snip = _extract_hit_window(ref_body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, has_val_hit=bool(rv))
             combined = f"{base_combined} | Ref({ref_path}): {ref_snip}".strip(" |")
             truncated = len(ref_body) > len(ref_snip)
         else:
@@ -1377,7 +1430,12 @@ def retrieve_candidate_sources(
                     "source_sha256": sha, "is_cited": True, "source_truncated": False,
                 })
         else:
-            p_text = _extract_hit_window(body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens)
+            if not fn_hit and limit is not None and not (val_hit or raw_hit or per_hit):
+                if (not q_tokens or not (q_tokens & cache.recall_tokens(body))) and (
+                    not q_aliases or not (q_aliases & cache.alias_groups(body, metric_aliases))
+                ):
+                    continue
+            p_text = _extract_hit_window(body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, has_val_hit=bool(val_hit))
             _add(fn_hit, p_text, per_hit, val_hit, raw_hit, {
                 "source_id": pid, "ref": f"prov:{pid}", "kind": "prov", "text": p_text,
                 "source_sha256": sha, "is_cited": bool(fn_hit), "source_truncated": len(body) > len(p_text),

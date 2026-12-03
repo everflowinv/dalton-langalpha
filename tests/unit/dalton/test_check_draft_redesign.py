@@ -709,31 +709,38 @@ async def test_batch_scheduling_variable_latency_and_single_batch_timeout_isolat
     assert res_iso.timed_out_count == 20
     assert len(sec3_calls) >= 2 and all(sz <= 20 for sz in sec3_calls)
 
-    # --- Scenario C: Shared oversized cited source packs across figures by slice position ---
+    # --- Scenario C: Shared oversized cited source packs across figures with varying sentence lengths + sentence_ref dedup ---
     huge_filler = "".join(f"第{k:03d}段公司年报行业与治理结构通用描述，不包含核心营收数据。" for k in range(600))
     prov_shared_huge = {"P-BIG": {"body": f"年报开头。{huge_filler} 财务附注：指标A 10 亿元，指标B 20 亿元，指标C 30 亿元。"}}
+    long_shared_sent = (
+        "综合披露背景说明，本段汇总公司各核心业务分部的经审计财务口径并列示对应金额以供投资委员会复核："
+        "指标A 为 11 亿元、指标B 为 21 亿元，且同步列示参考基数 31 亿元，以上均引自经审计年报原文附注 [引用1]。"
+    )
     draft_shared = (
         "## 财务\n\n"
-        "指标A 为 11 亿元 [引用1]。\n"
-        "指标B 为 21 亿元 [引用1]。\n"
-        "指标C 为 31 亿元 [引用1]。\n\n"
+        f"{long_shared_sent}\n"
+        "指标D 为 41 亿元 [引用1]。\n\n"
         "## 引用\n"
         "[引用1]: prov:P-BIG\n"
     )
     shared_figs = extract_figures(draft_shared)
-    assert len(shared_figs) == 3
+    assert len(shared_figs) == 4
     shared_items = [(i, f, retrieve_candidate_sources(f, provenance_records=prov_shared_huge)) for i, f in enumerate(shared_figs)]
     single_slices = _split_judge_batches_by_budget([shared_items[0]], max_items=50, section_title="财务")
     packed_batches = _split_judge_batches_by_budget(shared_items, max_items=50, section_title="财务")
     assert len(single_slices) > 1
-    assert len(packed_batches) < len(single_slices) * 3, (
-        f"Shared oversized cited source should pack across figures by slice, got {len(packed_batches)} vs {len(single_slices) * 3}"
+    assert len(packed_batches) == len(single_slices), (
+        f"Shared oversized cited source should pack all 4 figures into shared slices, got {len(packed_batches)} vs {len(single_slices)}"
     )
+    saw_sentence_ref = False
     for b in packed_batches:
         idxs = [it[0] for it in b]
         assert len(idxs) == len(set(idxs)), "Same figure index must never appear twice in one batch"
         bp, _ = _build_judge_batch_payload(b, section_title="财务")
         assert _estimate_json_tokens(json.dumps(bp, ensure_ascii=False)) <= _JUDGE_BATCH_TOKEN_BUDGET
+        if any("sentence_ref" in fe for fe in bp["figures"]):
+            saw_sentence_ref = True
+    assert saw_sentence_ref, "Repeated long sentence in the same batch must deduplicate via sentence_ref"
 
     # --- Scenario D: Past-deadline stops queued batches immediately without calling assist_json ---
     cfg = get_dalton_config()
@@ -758,17 +765,7 @@ async def test_batch_scheduling_variable_latency_and_single_batch_timeout_isolat
         )
 
     monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_slow_first_batch))
-    # Give enough time for subprocess extract/match, then set deadline tightly inside assist_json via deadline arg
-    # Wait: use a short draft of 6 sections with concurrency=1 and deadline=now+0.5s after warm extract
     small_draft = "\n".join(f"## 第{i}节\nFY2025 指标{i} 为 {10 + i} 亿元。\n" for i in range(1, 7))
-    monkeypatch.setattr(
-        audit_mod,
-        "run_in_heavy_subprocess",
-        create_autospec(
-            audit_mod.run_in_heavy_subprocess,
-            side_effect=lambda fn, *a, **kw: fn(*a, **{k: v for k, v in kw.items() if k not in ("timeout_s", "deadline", "label")}),
-        ),
-    )
     res_dl = await aaudit_draft(
         small_draft,
         thesis_doc={"evidence": []},
