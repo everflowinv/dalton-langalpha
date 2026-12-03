@@ -2995,6 +2995,7 @@ async def test_p1_r3_citation_audit_pr_ppt_missing_unopenable_sec_segment_and_un
     from plugins.dalton_sec import dalton_sec_mcp_server as sec_srv  # type: ignore[import-not-found]
 
     fake_sec_payload = {
+        "fiscal_year_end_month": 12,
         "facts": {
             "us-gaap": {
                 "NetIncomeLoss": {

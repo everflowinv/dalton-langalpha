@@ -4631,7 +4631,11 @@ def update_p1_ledger(
     cand_sha = model_fingerprint.file_sha256(cand) if cand.is_file() else str(ledger.get("final_model_sha256") or "")
     last_round = dict(rounds[-1])
     evidence = dict(last_round.get("evidence") or {})
-    f_stages = [str(s).strip() for s in (last_round.get("failed_stages") or []) if str(s).strip()]
+    f_stages = [
+        str(s).strip()
+        for s in (last_round.get("failed_stages") or [])
+        if str(s).strip() and str(s).strip() != "p1_ledger"
+    ]
 
     eff_enabled = list(
         dict.fromkeys(
@@ -4889,6 +4893,12 @@ def write_fallback_ledger(
     reason: str | None = None,
     manual: bool = False,
     enabled_stages: list[str] | None = None,
+    review_result: dict[str, Any] | None = None,
+    review_mode: str | None = None,
+    review_note: str | None = None,
+    modeling_model: str | None = None,
+    reviewer_model: str | None = None,
+    review_attached_files: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Write ``model-verification.json`` & ``remaining-issues.md`` when stage reports were never created (§3.2)."""
     if manual and isinstance(run_id, str) and run_id.strip():
@@ -5014,6 +5024,11 @@ def write_fallback_ledger(
     )
     prior_ev = prior_last_round.get("evidence") if isinstance(prior_last_round.get("evidence"), dict) else {}
     prior_round_sha = str(prior_last_round.get("model_sha256") or "").strip().lower()
+    if cand_sha and prior_round_sha == cand_sha.lower():
+        for ps in prior_last_round.get("failed_stages") or []:
+            ps_s = str(ps).strip()
+            if ps_s and ps_s not in ("audit", "review", "check", "consensus", "p1_ledger") and ps_s not in f_stages:
+                f_stages.append(ps_s)
     audit_possible_mismatch_items: list[str] = []
 
     if "audit" in eff_enabled and "audit" not in f_stages:
@@ -5056,16 +5071,73 @@ def write_fallback_ledger(
                 f_stages.append("audit")
 
     if "review" in eff_enabled and "review" not in f_stages:
-        prev_rev = prior_ev.get("review")
-        prev_rev_sha = (
-            str(prev_rev.get("evidence_model_sha256") or "").strip().lower()
-            if isinstance(prev_rev, dict)
-            else ""
-        )
-        if cand_sha and prev_rev_sha == cand_sha.lower():
-            evidence["review"] = dict(prev_rev)
-        else:
-            f_stages.append("review")
+        rev_ev_written = False
+        if isinstance(review_result, dict) and cand_sha:
+            r_verdict = str(review_result.get("verdict") or "").strip().lower()
+            r_must_fix = [str(x).strip() for x in (review_result.get("must_fix") or []) if str(x).strip()]
+            r_notes = [str(x).strip() for x in (review_result.get("notes") or []) if str(x).strip()]
+            if r_verdict in ("pass", "revise"):
+                if r_must_fix and r_verdict == "pass":
+                    r_verdict = "revise"
+                review_pack_p = dump_dir / "model-review-pack.md"
+                rp_file_sha: str | None = None
+                if review_pack_p.is_file() and review_pack_p.stat().st_size > 0:
+                    rp_file_sha = hashlib.sha256(review_pack_p.read_bytes()).hexdigest()
+                eff_rmode = review_mode or (existing or {}).get("review_mode")
+                eff_rnote = review_note if review_note is not None else (existing or {}).get("review_note")
+                if eff_rmode == "same_family_fallback" and not (
+                    eff_rnote and "未能异族审查" in str(eff_rnote)
+                ):
+                    eff_rnote = "未能异族审查（当前仅单一模型家族可用，已按同家族回退执行）"
+                eff_att_list = review_attached_files
+                if not eff_att_list:
+                    tmp_att_p = dump_dir / ".tmp_review_attached.json"
+                    if tmp_att_p.is_file():
+                        try:
+                            parsed_tmp_att = json.loads(tmp_att_p.read_text(encoding="utf-8"))
+                            if isinstance(parsed_tmp_att, list):
+                                eff_att_list = [x for x in parsed_tmp_att if isinstance(x, dict)]
+                        except (ValueError, OSError):
+                            eff_att_list = None
+                rev_ev: dict[str, Any] = {
+                    "review_pack_path": _rel_or_str(review_pack_p, ws) if review_pack_p.is_file() else None,
+                    "review_pack_sha256": rp_file_sha,
+                    "evidence_model_sha256": cand_sha,
+                    "verdict": r_verdict,
+                    "summary": str(review_result.get("summary") or "").strip(),
+                    "must_fix_count": len(r_must_fix),
+                    "must_fix": r_must_fix,
+                    "notes_count": len(r_notes),
+                    "notes": r_notes,
+                    "review_mode": eff_rmode,
+                    "modeling_model": modeling_model or (existing or {}).get("modeling_model"),
+                    "reviewer_model": reviewer_model or (existing or {}).get("reviewer_model"),
+                    "review_note": eff_rnote,
+                }
+                if isinstance(eff_att_list, list) and eff_att_list:
+                    rev_ev["attached_files"] = list(eff_att_list)
+                    for att in eff_att_list:
+                        if (
+                            isinstance(att, dict)
+                            and Path(str(att.get("path") or "")).name.lower() == "model-review-pack.md"
+                        ):
+                            inj_sha = str(att.get("injected_sha256") or "").strip().lower()
+                            if att.get("exists") and _SHA64_RE.match(inj_sha):
+                                rev_ev["injected_review_pack_sha256"] = inj_sha
+                            break
+                evidence["review"] = rev_ev
+                rev_ev_written = True
+        if not rev_ev_written:
+            prev_rev = prior_ev.get("review")
+            prev_rev_sha = (
+                str(prev_rev.get("evidence_model_sha256") or "").strip().lower()
+                if isinstance(prev_rev, dict)
+                else ""
+            )
+            if cand_sha and prev_rev_sha == cand_sha.lower():
+                evidence["review"] = dict(prev_rev)
+            else:
+                f_stages.append("review")
 
     round_entry = {
         "round_index": len(rounds) + 1,
@@ -5643,9 +5715,15 @@ def verify_done(
                                 rp_att = att
                                 break
                     if rp_att is None:
-                        errors.append(
-                            "completed stage 'review' missing injected attachment record for model-review-pack.md"
-                        )
+                        if not (
+                            "p1_ledger" in verified_failed
+                            and att_list is None
+                            and bool(recorded_rp_sha)
+                            and live_rp_sha == recorded_rp_sha
+                        ):
+                            errors.append(
+                                "completed stage 'review' missing injected attachment record for model-review-pack.md"
+                            )
                     elif not rp_att.get("exists"):
                         errors.append(
                             f"completed stage 'review' failed to read model-review-pack.md at injection (status={rp_att.get('status')!r})"
@@ -5730,6 +5808,53 @@ def verify_done(
     }
 
 
+def _load_json_arg_or_file(raw: str) -> Any:
+    """Load a JSON CLI argument from inline JSON text or a file path.
+
+    Checks ``{`` / ``[`` prefix before touching the filesystem and guards
+    ``Path.is_file()`` against ``OSError`` (e.g. ``ENAMETOOLONG`` on Python <= 3.12).
+    """
+    stripped = raw.lstrip()
+    if stripped.startswith(("{", "[")):
+        return json.loads(stripped)
+    rp = Path(raw)
+    try:
+        is_file = rp.is_file()
+    except OSError:
+        is_file = False
+    if is_file:
+        return json.loads(rp.read_text(encoding="utf-8"))
+    return json.loads(raw)
+
+
+def _parse_cli_review_json_args(
+    review_json_arg: str | None,
+    review_attached_files_json_arg: str | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None, str | None]:
+    """Parse ``--review-json`` and ``--review-attached-files-json`` identically for update-p1 and write-ledger."""
+    rev_obj: dict[str, Any] | None = None
+    if review_json_arg:
+        try:
+            parsed_rev = _load_json_arg_or_file(review_json_arg)
+        except (ValueError, OSError) as exc:
+            return None, None, f"failed to read/parse --review-json: {exc}"
+        if not isinstance(parsed_rev, dict):
+            return None, None, "--review-json must decode to a JSON object"
+        rev_obj = parsed_rev
+
+    rev_att_list: list[dict[str, Any]] | None = None
+    if review_attached_files_json_arg:
+        try:
+            parsed_att = _load_json_arg_or_file(review_attached_files_json_arg)
+        except (ValueError, OSError) as exc:
+            return None, None, f"failed to read/parse --review-attached-files-json: {exc}"
+        if not isinstance(parsed_att, list):
+            return None, None, "--review-attached-files-json must decode to a JSON array"
+        rev_att_list = [x for x in parsed_att if isinstance(x, dict)]
+
+    return rev_obj, rev_att_list, None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Modeling v2 checker (check / write-ledger / verify-done)."
@@ -5773,6 +5898,12 @@ def main(argv: list[str] | None = None) -> int:
     p_wl.add_argument("--baseline", default=None)
     p_wl.add_argument("--fix-rounds", type=int, default=None)
     p_wl.add_argument("--reason", default=None)
+    p_wl.add_argument("--review-json", default=None, help="JSON string or file path for model-reviewer verdict")
+    p_wl.add_argument("--review-mode", default=None)
+    p_wl.add_argument("--review-note", default=None)
+    p_wl.add_argument("--modeling-model", default=None)
+    p_wl.add_argument("--reviewer-model", default=None)
+    p_wl.add_argument("--review-attached-files-json", default=None)
 
     p_p1 = sub.add_parser("update-p1", help="Update terminal ledger with P1 audit and independent review results")
     p_p1.add_argument("--workspace", required=True)
@@ -5852,24 +5983,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "update-p1":
         en_list = [s.strip() for s in args.enabled_stages.split(",") if s.strip()] or None
-        rev_obj: dict[str, Any] | None = None
-        if args.review_json:
-            rp = Path(args.review_json)
-            raw_rev = rp.read_text(encoding="utf-8") if rp.is_file() else args.review_json
-            try:
-                parsed_rev = json.loads(raw_rev)
-                if isinstance(parsed_rev, dict):
-                    rev_obj = parsed_rev
-            except Exception:
-                rev_obj = None
-        rev_att_list: list[dict[str, Any]] | None = None
-        if args.review_attached_files_json:
-            try:
-                parsed_att = json.loads(args.review_attached_files_json)
-                if isinstance(parsed_att, list):
-                    rev_att_list = [x for x in parsed_att if isinstance(x, dict)]
-            except Exception:
-                rev_att_list = None
+        rev_obj, rev_att_list, rev_err = _parse_cli_review_json_args(
+            args.review_json,
+            args.review_attached_files_json,
+        )
+        if rev_err is not None:
+            print(json.dumps({"status": "error", "message": rev_err}, ensure_ascii=False), file=sys.stderr)
+            return 1
         try:
             res = update_p1_ledger(
                 workspace_dir=args.workspace,
@@ -5888,10 +6008,10 @@ def main(argv: list[str] | None = None) -> int:
                 review_attached_files=rev_att_list,
                 run_id=args.run_id,
             )
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 1
-        out = {k: v for k, v in res.items() if k != "ledger"}
+        out = {k: v for k, v in res.items() if k not in ("ledger", "audit_missing_evidence_items")}
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
 
@@ -5991,6 +6111,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "write-ledger":
         f_list = [s.strip() for s in args.failed_stages.split(",") if s.strip()]
         en_list = [s.strip() for s in args.enabled_stages.split(",") if s.strip()] or None
+        wl_rev_obj, wl_att_list, wl_rev_err = _parse_cli_review_json_args(
+            args.review_json,
+            args.review_attached_files_json,
+        )
+        if wl_rev_err is not None:
+            print(json.dumps({"status": "error", "message": wl_rev_err}, ensure_ascii=False), file=sys.stderr)
+            return 1
         try:
             res = write_fallback_ledger(
                 workspace_dir=args.workspace,
@@ -6008,8 +6135,14 @@ def main(argv: list[str] | None = None) -> int:
                 reason=args.reason,
                 manual=args.manual,
                 enabled_stages=en_list,
+                review_result=wl_rev_obj,
+                review_mode=args.review_mode,
+                review_note=args.review_note,
+                modeling_model=args.modeling_model,
+                reviewer_model=args.reviewer_model,
+                review_attached_files=wl_att_list,
             )
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 1
         out = {k: v for k, v in res.items() if k != "ledger"}

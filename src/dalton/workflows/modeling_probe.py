@@ -578,6 +578,7 @@ ledger_run_id = None
 ledger_final_status = None
 ledger_final_model_path = None
 ledger_final_model_sha256 = None
+ledger_failed_stages = None
 ledger_error = None
 if ledger_arg:
     ledger_matched = False
@@ -596,6 +597,8 @@ if ledger_arg:
                 ledger_final_model_path = _norm_ws_rel(ld.get('final_model_path'))
                 raw_lsha = str(ld.get('final_model_sha256') or '').strip().lower()
                 ledger_final_model_sha256 = raw_lsha if re.fullmatch(r'[0-9a-f]{64}', raw_lsha) else None
+                raw_lfs = ld.get('failed_stages')
+                ledger_failed_stages = [str(s).strip() for s in raw_lfs if isinstance(s, str) and s.strip()] if isinstance(raw_lfs, list) else None
                 want_cand_rel = _norm_ws_rel(sys.argv[1])
                 if not ok or not sha:
                     ledger_error = 'candidate_unreadable'
@@ -642,6 +645,7 @@ print(json.dumps({
     'ledger_final_status': ledger_final_status,
     'ledger_final_model_path': ledger_final_model_path,
     'ledger_final_model_sha256': ledger_final_model_sha256,
+    'ledger_failed_stages': ledger_failed_stages,
     'ledger_error': ledger_error,
 }))
 """.strip()
@@ -1025,6 +1029,7 @@ async def _probe_via_local_fs(
     ledger_final_status: str | None = None
     ledger_final_model_path: str | None = None
     ledger_final_model_sha256: str | None = None
+    ledger_failed_stages: list[str] | None = None
     ledger_error: str | None = None
     if ledger_norm:
         ledger_matched = False
@@ -1042,6 +1047,12 @@ async def _probe_via_local_fs(
                     ledger_final_status = str(ld.get("final_status") or "").strip() or None
                     ledger_final_model_path = _norm_ws_rel(ld.get("final_model_path"))
                     ledger_final_model_sha256 = _valid_sha(ld.get("final_model_sha256"))
+                    raw_lfs = ld.get("failed_stages")
+                    ledger_failed_stages = (
+                        [str(s).strip() for s in raw_lfs if isinstance(s, str) and s.strip()]
+                        if isinstance(raw_lfs, list)
+                        else None
+                    )
                     exp_m = expected_model_sha256.strip().lower()
                     exp_st = expected_final_status.strip()
                     if not ok or not sha:
@@ -1093,6 +1104,7 @@ async def _probe_via_local_fs(
         "ledger_final_status": ledger_final_status,
         "ledger_final_model_path": ledger_final_model_path,
         "ledger_final_model_sha256": ledger_final_model_sha256,
+        "ledger_failed_stages": ledger_failed_stages,
         "ledger_error": ledger_error,
     }
 
@@ -1326,103 +1338,206 @@ async def _run_modeling_helper_action(
         }
 
     if action == "update_p1":
-        norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
-        rdir_norm = _norm_rel_path(spec.get("research_dir"), workspace_dir)
-        tk = str(spec.get("ticker") or "").strip().upper()
-        en_stages = spec.get("enabled_stages") or ["check", "consensus", "audit", "review"]
-        audit_failed = bool(spec.get("audit_failed"))
-        audit_reused_sha = _valid_sha(spec.get("audit_reused_sha"))
-        review_result = spec.get("review_result") if isinstance(spec.get("review_result"), dict) else None
-        review_failed = bool(spec.get("review_failed"))
-        review_mode = str(spec.get("review_mode") or "").strip() or None
-        review_note = str(spec.get("review_note") or "").strip() or None
-        modeling_model = str(spec.get("modeling_model") or "").strip() or None
-        reviewer_model = str(spec.get("reviewer_model") or "").strip() or None
-        review_attached_files = (
-            list(spec.get("review_attached_files"))
-            if isinstance(spec.get("review_attached_files"), list)
-            else None
-        )
-        want_rid = str(spec.get("expected_run_id") or "").strip() or None
-        if not norm or not rdir_norm:
-            return {"ok": False, "error": "missing candidate_path or research_dir"}
-        if callable(execute):
-            parts = [
-                f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_check.py update-p1",
-                "--workspace .",
-                f"--ticker {shlex.quote(tk)}",
-                f"--research-dir {shlex.quote(rdir_norm)}",
-                f"--candidate {shlex.quote(norm)}",
-                f"--enabled-stages {shlex.quote(','.join(str(s) for s in en_stages))}",
-            ]
-            if audit_failed:
-                parts.append("--audit-failed")
-            if audit_reused_sha:
-                parts.append(f"--audit-reused-sha {shlex.quote(audit_reused_sha)}")
-            if review_failed:
-                parts.append("--review-failed")
-            elif review_result is not None:
+        return await run_update_p1_ledger(backend, spec)
+
+    return {"ok": False, "error": f"unknown action: {action}"}
+
+
+def _extract_trailing_json_object(output: str) -> dict[str, Any] | None:
+    """Extract the trailing JSON object from combined stdout/stderr text.
+
+    Handles single-line and pretty-printed multi-line JSON preceded by harmless
+    warnings (e.g. ``openpyxl`` ``UserWarning`` lines).
+    """
+    text = str(output or "").strip()
+    if not text:
+        return None
+    try:
+        whole = json.loads(text)
+        if isinstance(whole, dict):
+            return whole
+    except ValueError:
+        pass
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                continue
+    decoder = json.JSONDecoder()
+    starts: list[int] = []
+    if text.startswith("{"):
+        starts.append(0)
+    idx = text.find("\n{")
+    while idx != -1:
+        starts.append(idx + 1)
+        idx = text.find("\n{", idx + 2)
+    fallback_obj: dict[str, Any] | None = None
+    for pos in reversed(starts):
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            if not text[end:].strip():
+                return obj
+            if fallback_obj is None:
+                fallback_obj = obj
+    return fallback_obj
+
+
+async def _backend_write_temp_json(
+    backend: Any,
+    rel_path: str,
+    payload: Any,
+    ws_root_raw: Any,
+) -> bool:
+    """Write a temporary JSON file via ``backend.awrite_text`` (or local workspace root)."""
+    text = json.dumps(payload, ensure_ascii=False)
+    awrite = getattr(backend, "awrite_text", None)
+    if callable(awrite):
+        try:
+            res = await awrite(rel_path, text)
+            if res is False:
+                return False
+            if isinstance(res, dict) and (res.get("error") or res.get("success") is False):
+                return False
+            if getattr(res, "error", None):
+                return False
+            if hasattr(res, "success") and getattr(res, "success") is False:
+                return False
+            return True
+        except Exception:
+            pass
+    if ws_root_raw:
+        try:
+            p = Path(str(ws_root_raw)).expanduser().resolve() / rel_path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+            return True
+        except OSError:
+            pass
+    return False
+
+
+async def run_update_p1_ledger(backend: Any, spec: dict[str, Any]) -> dict[str, Any]:
+    """Update the terminal P1 verification ledger via sandbox CLI or local module."""
+    workspace_dir = str(spec.get("workspace_dir") or ".")
+    execute = getattr(backend, "aexecute", None)
+    ws_root_raw = getattr(backend, "workspace_dir", None) or getattr(backend, "root_dir", None)
+
+    norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
+    rdir_norm = _norm_rel_path(spec.get("research_dir"), workspace_dir)
+    tk = str(spec.get("ticker") or "").strip().upper()
+    en_stages = spec.get("enabled_stages") or ["check", "consensus", "audit", "review"]
+    audit_failed = bool(spec.get("audit_failed"))
+    audit_reused_sha = _valid_sha(spec.get("audit_reused_sha"))
+    review_result = spec.get("review_result") if isinstance(spec.get("review_result"), dict) else None
+    review_failed = bool(spec.get("review_failed"))
+    review_mode = str(spec.get("review_mode") or "").strip() or None
+    review_note = str(spec.get("review_note") or "").strip() or None
+    modeling_model = str(spec.get("modeling_model") or "").strip() or None
+    reviewer_model = str(spec.get("reviewer_model") or "").strip() or None
+    review_attached_files = (
+        list(spec.get("review_attached_files"))
+        if isinstance(spec.get("review_attached_files"), list)
+        else None
+    )
+    want_rid = str(spec.get("expected_run_id") or "").strip() or None
+    if not norm or not rdir_norm:
+        return {"ok": False, "error": "missing candidate_path or research_dir"}
+    if callable(execute):
+        dump_dir_rel = f"{rdir_norm.rstrip('/')}/model_dump"
+        parts = [
+            f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_check.py update-p1",
+            "--workspace .",
+            f"--ticker {shlex.quote(tk)}",
+            f"--research-dir {shlex.quote(rdir_norm)}",
+            f"--candidate {shlex.quote(norm)}",
+            f"--enabled-stages {shlex.quote(','.join(str(s) for s in en_stages))}",
+        ]
+        if audit_failed:
+            parts.append("--audit-failed")
+        if audit_reused_sha:
+            parts.append(f"--audit-reused-sha {shlex.quote(audit_reused_sha)}")
+        if review_failed:
+            parts.append("--review-failed")
+        elif review_result is not None:
+            tmp_rev_rel = f"{dump_dir_rel}/.tmp_review_result.json"
+            if await _backend_write_temp_json(backend, tmp_rev_rel, review_result, ws_root_raw):
+                parts.append(f"--review-json {shlex.quote(tmp_rev_rel)}")
+            else:
                 parts.append(f"--review-json {shlex.quote(json.dumps(review_result, ensure_ascii=False))}")
-            if review_mode:
-                parts.append(f"--review-mode {shlex.quote(review_mode)}")
-            if review_note:
-                parts.append(f"--review-note {shlex.quote(review_note)}")
-            if modeling_model:
-                parts.append(f"--modeling-model {shlex.quote(modeling_model)}")
-            if reviewer_model:
-                parts.append(f"--reviewer-model {shlex.quote(reviewer_model)}")
-            if review_attached_files:
+        if review_mode:
+            parts.append(f"--review-mode {shlex.quote(review_mode)}")
+        if review_note:
+            parts.append(f"--review-note {shlex.quote(review_note)}")
+        if modeling_model:
+            parts.append(f"--modeling-model {shlex.quote(modeling_model)}")
+        if reviewer_model:
+            parts.append(f"--reviewer-model {shlex.quote(reviewer_model)}")
+        if review_attached_files:
+            tmp_att_rel = f"{dump_dir_rel}/.tmp_review_attached.json"
+            if await _backend_write_temp_json(backend, tmp_att_rel, review_attached_files, ws_root_raw):
+                parts.append(f"--review-attached-files-json {shlex.quote(tmp_att_rel)}")
+            else:
                 parts.append(
                     f"--review-attached-files-json {shlex.quote(json.dumps(review_attached_files, ensure_ascii=False))}"
                 )
-            if want_rid:
-                parts.append(f"--run-id {shlex.quote(want_rid)}")
-            try:
-                resp = await execute(" ".join(parts))
-                output = str(getattr(resp, "output", "") or "").strip()
-                if int(getattr(resp, "exit_code", 1)) == 0 and output:
-                    data = json.loads(output)
+        if want_rid:
+            parts.append(f"--run-id {shlex.quote(want_rid)}")
+        try:
+            resp = await execute(" ".join(parts))
+            output = str(getattr(resp, "output", "") or "").strip()
+            if int(getattr(resp, "exit_code", 1)) == 0 and output:
+                data = _extract_trailing_json_object(output)
+                if data is not None:
                     return {"ok": True, **data}
-                return {"ok": False, "error": output[:300]}
-            except Exception as exc:
-                return {"ok": False, "error": str(exc)}
-        if ws_root_raw:
-            import sys as _sys
+                return {"ok": False, "error": f"unparseable update-p1 output: {output[:300]}"}
+            return {"ok": False, "error": output[:300]}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+    if ws_root_raw:
+        import sys as _sys
 
-            scripts_dir = str(
-                Path(__file__).resolve().parents[3]
-                / "plugins"
-                / "dalton"
-                / "skills"
-                / "dalton-model"
-                / "scripts"
-            )
-            if scripts_dir not in _sys.path:
-                _sys.path.insert(0, scripts_dir)
-            import model_check  # type: ignore[import-not-found]
+        scripts_dir = str(
+            Path(__file__).resolve().parents[3]
+            / "plugins"
+            / "dalton"
+            / "skills"
+            / "dalton-model"
+            / "scripts"
+        )
+        if scripts_dir not in _sys.path:
+            _sys.path.insert(0, scripts_dir)
+        import model_check  # type: ignore[import-not-found]
 
-            ws_p = Path(str(ws_root_raw)).expanduser().resolve()
-            res = model_check.update_p1_ledger(
-                workspace_dir=ws_p,
-                ticker=tk,
-                research_dir=ws_p / rdir_norm,
-                candidate_path=ws_p / norm,
-                enabled_stages=[str(s) for s in en_stages],
-                audit_failed=audit_failed,
-                audit_reused_sha=audit_reused_sha,
-                review_result=review_result,
-                review_failed=review_failed,
-                review_mode=review_mode,
-                review_note=review_note,
-                modeling_model=modeling_model,
-                reviewer_model=reviewer_model,
-                review_attached_files=review_attached_files,
-                run_id=want_rid,
-            )
-            return {"ok": True, **{k: v for k, v in res.items() if k != "ledger"}}
-        return {"ok": False, "error": "backend supports neither aexecute nor local workspace root"}
-
-    return {"ok": False, "error": f"unknown action: {action}"}
+        ws_p = Path(str(ws_root_raw)).expanduser().resolve()
+        res = model_check.update_p1_ledger(
+            workspace_dir=ws_p,
+            ticker=tk,
+            research_dir=ws_p / rdir_norm,
+            candidate_path=ws_p / norm,
+            enabled_stages=[str(s) for s in en_stages],
+            audit_failed=audit_failed,
+            audit_reused_sha=audit_reused_sha,
+            review_result=review_result,
+            review_failed=review_failed,
+            review_mode=review_mode,
+            review_note=review_note,
+            modeling_model=modeling_model,
+            reviewer_model=reviewer_model,
+            review_attached_files=review_attached_files,
+            run_id=want_rid,
+        )
+        return {
+            "ok": True,
+            **{k: v for k, v in res.items() if k not in ("ledger", "audit_missing_evidence_items")},
+        }
+    return {"ok": False, "error": "backend supports neither aexecute nor local workspace root"}
 
 
 async def _backend_read_text_opt(
@@ -1506,6 +1621,7 @@ async def probe_model_candidate(
         "ledger_final_status": None,
         "ledger_final_model_path": None,
         "ledger_final_model_sha256": None,
+        "ledger_failed_stages": None,
         "ledger_error": None,
         "error": None,
         "error_category": None,
@@ -1645,6 +1761,7 @@ async def probe_model_candidate(
         "ledger_final_status": parsed.get("ledger_final_status"),
         "ledger_final_model_path": parsed.get("ledger_final_model_path"),
         "ledger_final_model_sha256": parsed.get("ledger_final_model_sha256"),
+        "ledger_failed_stages": parsed.get("ledger_failed_stages"),
         "ledger_error": parsed.get("ledger_error"),
         "error": None,
         "error_category": None,
