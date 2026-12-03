@@ -113,7 +113,7 @@ export function DaltonDataSourceAccessPanel() {
     return (
       <div id="dalton-data-source-access" className="space-y-6">
         <DaltonSettingsCard title={t('settings:section.dataSourceAccess')}>
-          <DaltonLoadingRow label={t('common:loading', { defaultValue: 'Loading...' })} />
+          <DaltonLoadingRow label={t('common.loading', { defaultValue: 'Loading...' })} />
         </DaltonSettingsCard>
       </div>
     );
@@ -135,7 +135,7 @@ export function DaltonDataSourceAccessPanel() {
     return (
       <div id="dalton-data-source-access" className="space-y-6">
         <DaltonSettingsCard title={t('settings:section.dataSourceAccess')}>
-          <DaltonLoadingRow label={t('common:loading', { defaultValue: 'Loading...' })} />
+          <DaltonLoadingRow label={t('common.loading', { defaultValue: 'Loading...' })} />
         </DaltonSettingsCard>
       </div>
     );

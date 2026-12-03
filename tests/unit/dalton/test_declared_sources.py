@@ -1177,7 +1177,10 @@ class TestToolsListResearchDescription:
             asyncio, "create_subprocess_exec", _make_subprocess_double(_responder)
         )
 
-        tools = await bridge.get_filtered_tools()
+        # Internal caller: external callers get the source-trimmed description (lane 197).
+        tools = await bridge.get_filtered_tools(
+            caller_identity={"user": "u-int", "tier": "internal", "_caller_verified": True}
+        )
         research_tool = next(t for t in tools if t["name"] == "research")
         catalog_tool = next(t for t in tools if t["name"] == "catalog")
 

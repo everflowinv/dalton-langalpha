@@ -2813,6 +2813,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("watchlist.py", "reconcile_watchlist_endpoint"): CORE_CAPABILITY,
         # --- research_host/app.py (standalone research-host service) ---
         ("research_host/app.py", "healthz"): CORE_CAPABILITY,
+        ("research_host/app.py", "admin_health"): CORE_CAPABILITY,
         ("research_host/app.py", "list_admin_sources"): CORE_CAPABILITY,
         ("research_host/app.py", "refresh_external_access_policy"): CORE_CAPABILITY,
         ("research_host/app.py", "get_drain"): CORE_CAPABILITY,
