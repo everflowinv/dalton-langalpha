@@ -755,7 +755,14 @@ async def read_visible_workspace_file(
     file_path = str(path or "").strip()
     if not ws_id or not file_path:
         raise McpToolError("invalid_argument", "workspace_id 与 path 均不能为空。")
-    await require_workspace_access(ws_id, user_id, channel="web", need="read")
+    ws = await require_workspace_access(ws_id, user_id, channel="web", need="read")
+    if _is_agents_system_path(file_path):
+        raise McpToolError("not_found", "文件不存在或无权访问。")
+    file_targets = await _resolve_workspace_real_targets(ws, user_id, [file_path])
+    if file_targets is not None:
+        resolved_target = file_targets.get(file_path)
+        if resolved_target is None or _is_agents_system_path(resolved_target):
+            raise McpToolError("not_found", "文件不存在或无权访问。")
     try:
         res = await workspace_files_crud.read_workspace_file(
             workspace_id=ws_id,
@@ -773,9 +780,17 @@ async def read_visible_workspace_file(
                 f"该文件为二进制格式，无法直接按文本读取，请在网页端查看或下载：{_workspace_file_url(ws_id, file_path)}",
                 retryable=False,
             ) from exc
+        if exc.status_code == 413:
+            raise McpToolError(
+                "file_too_large",
+                f"该文件过大，无法直接按文本读取，请在网页端查看或下载：{_workspace_file_url(ws_id, file_path)}",
+                retryable=False,
+            ) from exc
         raise
 
     resolved_path = str(res.get("path") or file_path)
+    if _is_agents_system_path(resolved_path):
+        raise McpToolError("not_found", "文件不存在或无权访问。")
     raw_content = str(res.get("content") or "")
     sliced = slice_text(raw_content, offset_chars=offset_chars, max_chars=max_chars)
     return {
@@ -868,9 +883,8 @@ async def list_visible_reports_and_cards(
     if kind in ("all", "monitor"):
         monitors = await monitor_service.list_monitors_for_user(user_id)
         for m in monitors:
-            vis = str(m.get("visibility") or "").lower()
-            owner = str(m.get("owner_user_id") or "")
-            if not is_elevated and vis in ("company", "members") and owner != user_id:
+            vis = str(m.get("visibility") or "").strip().lower()
+            if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
                 continue
             mid = str(m.get("monitor_id") or m.get("slug") or "")
             slug = str(m.get("slug") or "")
@@ -891,9 +905,8 @@ async def list_visible_reports_and_cards(
 
         docs = await shared_documents.list_shared_documents_for_user(user_id)
         for d in docs:
-            vis = str(d.get("visibility") or "").lower()
-            owner = str(d.get("owner_user_id") or "")
-            if not is_elevated and vis in ("company", "members") and owner != user_id:
+            vis = str(d.get("visibility") or "").strip().lower()
+            if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
                 continue
             art_id = str(d.get("artifact_id") or "").strip()
             if not art_id:
@@ -1015,6 +1028,8 @@ async def read_visible_report_or_card(
         )
 
     elif prefix in ("mon", "doc"):
+        tier = await get_user_tier(user_id)
+        is_elevated = is_internal_tier(tier)
         monitor = None
         doc = None
         if prefix == "mon":
@@ -1022,6 +1037,9 @@ async def read_visible_report_or_card(
             if monitor is None:
                 monitor = await monitor_db.get_monitor_by_slug(target_id)
         if monitor is not None:
+            vis = str(getattr(monitor, "visibility", "") or "").strip().lower()
+            if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
+                raise McpToolError("not_found", "监控面板不存在或无权访问。")
             if not await can_view_monitor(monitor, user_id):
                 raise McpToolError("not_found", "监控面板不存在或无权访问。")
             title = str(monitor.title or monitor.slug)
@@ -1042,6 +1060,9 @@ async def read_visible_report_or_card(
                     raise McpToolError("not_found", "文档不存在或无权访问。") from exc
                 raise
             if doc is None:
+                raise McpToolError("not_found", "文档不存在或无权访问。")
+            vis = str(doc.get("visibility") or "").strip().lower()
+            if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
                 raise McpToolError("not_found", "文档不存在或无权访问。")
             art_id = str(doc.get("artifact_id") or target_id)
             entry_path = str(doc.get("entry_path") or "")
@@ -1065,11 +1086,13 @@ async def read_visible_report_or_card(
             "item_id 前缀不受支持，请使用 pub:、verdict:、mon: 或 doc:。",
         )
 
-    toc, selected_text = extract_markdown_toc_and_section(full_text, section)
-    if section and not selected_text:
+    section_arg = str(section).strip() if section else None
+    toc, selected_text = extract_markdown_toc_and_section(full_text, section_arg)
+    if section_arg and not selected_text:
+        section_preview = _short_title_snippet(section_arg, max_len=80)
         raise McpToolError(
             "not_found",
-            f"未找到指定章节「{section}」，请参考目录 toc 或留空 section 按 offset_chars 阅读。",
+            f"未找到指定章节「{section_preview}」，请参考目录 toc 或留空 section 按 offset_chars 阅读。",
         )
     sliced = slice_text(selected_text, offset_chars=offset_chars, max_chars=max_chars)
     return {
@@ -1281,66 +1304,6 @@ def register_agent_tools(server: MCPServer) -> None:
         async def _impl() -> dict[str, Any]:
             principal = current_mcp_principal()
             assert principal is not None
-<<<<<<< HEAD
-            if not ws_id or not file_path:
-                raise McpToolError(
-                    "invalid_argument", "workspace_id 与 path 均不能为空。"
-                )
-            ws = await require_workspace_access(
-                ws_id, principal.user_id, channel="web", need="read"
-            )
-            if _is_agents_system_path(file_path):
-                raise McpToolError("not_found", "文件不存在或无权访问。")
-            file_targets = await _resolve_workspace_real_targets(
-                ws, principal.user_id, [file_path]
-            )
-            if file_targets is not None:
-                resolved_target = file_targets.get(file_path)
-                if resolved_target is None or _is_agents_system_path(resolved_target):
-                    raise McpToolError("not_found", "文件不存在或无权访问。")
-            try:
-                res = await workspace_files_crud.read_workspace_file(
-                    workspace_id=ws_id,
-                    x_user_id=principal.user_id,
-                    path=file_path,
-                    offset=0,
-                    limit=workspace_files_crud.DEFAULT_READ_LIMIT_LINES,
-                    unlimited=True,
-                    backup_ok=True,
-                )
-            except HTTPException as exc:
-                if exc.status_code == 415:
-                    raise McpToolError(
-                        "binary_file",
-                        f"该文件为二进制格式，无法直接按文本读取，请在网页端查看或下载：{_workspace_file_url(ws_id, file_path)}",
-                        retryable=False,
-                    ) from exc
-                if exc.status_code == 413:
-                    raise McpToolError(
-                        "file_too_large",
-                        f"该文件过大，无法直接按文本读取，请在网页端查看或下载：{_workspace_file_url(ws_id, file_path)}",
-                        retryable=False,
-                    ) from exc
-                raise
-
-            resolved_path = str(res.get("path") or file_path)
-            if _is_agents_system_path(resolved_path):
-                raise McpToolError("not_found", "文件不存在或无权访问。")
-            raw_content = str(res.get("content") or "")
-            sliced = slice_text(
-                raw_content, offset_chars=offset_chars, max_chars=max_chars
-            )
-            return {
-                "workspace_id": ws_id,
-                "path": resolved_path,
-                "content": sliced["slice"],
-                "offset_chars": sliced["offset_chars"],
-                "next_offset_chars": sliced["next_offset_chars"],
-                "truncated": sliced["truncated"],
-                "total_chars": sliced["total_chars"],
-                "dalton_url": _workspace_file_url(ws_id, resolved_path),
-            }
-=======
             return await read_visible_workspace_file(
                 user_id=principal.user_id,
                 workspace_id=ws_id,
@@ -1348,7 +1311,6 @@ def register_agent_tools(server: MCPServer) -> None:
                 offset_chars=offset_chars,
                 max_chars=max_chars,
             )
->>>>>>> refs/lanes/l196
 
         return await run_tool(
             "read_workspace_file",
@@ -1821,142 +1783,6 @@ def register_agent_tools(server: MCPServer) -> None:
         async def _impl() -> dict[str, Any]:
             principal = current_mcp_principal()
             assert principal is not None
-<<<<<<< HEAD
-            uid = principal.user_id
-            tier = await get_user_tier(uid)
-            is_elevated = is_internal_tier(tier)
-
-            collected: list[dict[str, Any]] = []
-
-            if kind in ("all", "publication"):
-                own_ws, _ = await ws_db.get_workspaces_for_user(
-                    uid, limit=100, offset=0, include_deleted=False, include_home=False
-                )
-                for ws in own_ws:
-                    ws_id = str(ws["workspace_id"])
-                    pubs = await pub_db.list_publications(ws_id, limit=50)
-                    for pub in pubs:
-                        pub_id = str(pub["publication_id"])
-                        audit_sum = pub.get("audit_summary")
-                        summary_str = ""
-                        if isinstance(audit_sum, dict):
-                            summary_str = str(audit_sum.get("summary") or "")
-                        collected.append(
-                            {
-                                "item_id": f"pub:{pub_id}",
-                                "kind": "publication",
-                                "title": str(pub.get("title") or ""),
-                                "ticker": str(pub.get("ticker") or "") or None,
-                                "summary": summary_str[:240],
-                                "updated_at": _iso(
-                                    pub.get("created_at") or pub.get("published_date")
-                                )
-                                or "",
-                                "dalton_url": _dalton_url(
-                                    f"/chat?workspace={quote(ws_id, safe='')}&publication={quote(pub_id, safe='')}"
-                                ),
-                            }
-                        )
-
-            if kind in ("all", "verdict"):
-                verdicts = await verdict_db.list_user_verdicts(uid, limit=100)
-                for v in verdicts:
-                    vid = str(v["verdict_id"])
-                    v_ws = str(v.get("workspace_id") or "")
-                    v_ticker = str(v.get("ticker") or "") or None
-                    v_word = str(v.get("word") or "")
-                    v_progress = str(v.get("progress") or "")
-                    collected.append(
-                        {
-                            "item_id": f"verdict:{vid}",
-                            "kind": "verdict",
-                            "title": f"{v_ticker or ''} {v_word}".strip() or vid,
-                            "ticker": v_ticker,
-                            "summary": (v_progress or v_word)[:240],
-                            "updated_at": _iso(
-                                v.get("verdict_at") or v.get("created_at")
-                            )
-                            or "",
-                            "dalton_url": _dalton_url(
-                                f"/chat?workspace={quote(v_ws, safe='')}&verdict={quote(vid, safe='')}"
-                            )
-                            if v_ws
-                            else _dalton_url("/chat"),
-                        }
-                    )
-
-            if kind in ("all", "monitor"):
-                monitors = await monitor_service.list_monitors_for_user(uid)
-                for m in monitors:
-                    vis = str(m.get("visibility") or "").strip().lower()
-                    if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
-                        continue
-                    mid = str(m.get("monitor_id") or m.get("slug") or "")
-                    slug = str(m.get("slug") or "")
-                    collected.append(
-                        {
-                            "item_id": f"mon:{mid}",
-                            "kind": "monitor",
-                            "title": str(m.get("title") or slug or mid),
-                            "ticker": None,
-                            "summary": str(m.get("description") or "")[:240],
-                            "updated_at": _iso(
-                                m.get("updated_at") or m.get("created_at")
-                            )
-                            or "",
-                            "dalton_url": _dalton_url(f"/m/{quote(slug, safe='')}")
-                            if slug
-                            else _dalton_url("/chat"),
-                        }
-                    )
-
-                docs = await shared_documents.list_shared_documents_for_user(uid)
-                for d in docs:
-                    vis = str(d.get("visibility") or "").strip().lower()
-                    if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
-                        continue
-                    art_id = str(d.get("artifact_id") or d.get("doc_id") or "")
-                    art_code = str(d.get("artifact_code") or "")
-                    collected.append(
-                        {
-                            "item_id": f"doc:{art_id}",
-                            "kind": "monitor",
-                            "title": str(d.get("title") or d.get("file_name") or art_id),
-                            "ticker": None,
-                            "summary": str(d.get("entry_path") or "")[:240],
-                            "updated_at": _iso(
-                                d.get("updated_at") or d.get("created_at")
-                            )
-                            or "",
-                            "dalton_url": _dalton_url(f"/a/{quote(art_code, safe='')}")
-                            if art_code
-                            else _dalton_url("/chat"),
-                        }
-                    )
-
-            if ticker_filter:
-                collected = [
-                    it
-                    for it in collected
-                    if ticker_filter in str(it.get("ticker") or "").upper()
-                    or ticker_filter in str(it.get("title") or "").upper()
-                ]
-            if query_filter:
-                collected = [
-                    it
-                    for it in collected
-                    if query_filter in str(it.get("title") or "").lower()
-                    or query_filter in str(it.get("summary") or "").lower()
-                    or query_filter in str(it.get("ticker") or "").lower()
-                ]
-
-            collected.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
-            page = collected[safe_offset : safe_offset + safe_limit]
-            return {
-                "items": page,
-                "has_more": safe_offset + len(page) < len(collected),
-            }
-=======
             return await list_visible_reports_and_cards(
                 user_id=principal.user_id,
                 kind=kind,
@@ -1965,7 +1791,6 @@ def register_agent_tools(server: MCPServer) -> None:
                 limit=safe_limit,
                 offset=safe_offset,
             )
->>>>>>> refs/lanes/l196
 
         return await run_tool(
             "list_reports_and_cards",
@@ -2006,144 +1831,12 @@ def register_agent_tools(server: MCPServer) -> None:
         async def _impl() -> dict[str, Any]:
             principal = current_mcp_principal()
             assert principal is not None
-<<<<<<< HEAD
-            uid = principal.user_id
-
-            if ":" not in raw_item_id:
-                raise McpToolError(
-                    "invalid_argument",
-                    "item_id 格式无效，应以 pub:、verdict:、mon: 或 doc: 开头。",
-                )
-            prefix, target_id = raw_item_id.split(":", 1)
-            prefix = prefix.strip().lower()
-            target_id = target_id.strip()
-            if not target_id:
-                raise McpToolError("invalid_argument", "item_id 缺少有效标识。")
-
-            title = ""
-            ticker_val: str | None = None
-            summary = ""
-            full_text = ""
-            url = _dalton_url("/chat")
-
-            if prefix == "pub":
-                pub = await pub_db.get_publication(target_id)
-                if pub is None:
-                    raise McpToolError("not_found", "报告不存在或无权访问。")
-                if pub.get("workspace_id"):
-                    await require_workspace_access(
-                        str(pub["workspace_id"]), uid, channel="web", need="read"
-                    )
-                elif str(pub.get("user_id") or "") != uid:
-                    raise McpToolError("not_found", "报告不存在或无权访问。")
-
-                title = str(pub.get("title") or "")
-                ticker_val = str(pub.get("ticker") or "") or None
-                audit_sum = pub.get("audit_summary")
-                if isinstance(audit_sum, dict):
-                    summary = str(audit_sum.get("summary") or "")[:300]
-                full_text = await _get_publication_text(target_id)
-                ws_id = str(pub.get("workspace_id") or "")
-                url = (
-                    _dalton_url(
-                        f"/chat?workspace={quote(ws_id, safe='')}&publication={quote(target_id, safe='')}"
-                    )
-                    if ws_id
-                    else _dalton_url("/chat")
-                )
-
-            elif prefix == "verdict":
-                row = await _get_verdict_by_id(target_id)
-                if row is None:
-                    raise McpToolError("not_found", "结论卡不存在或无权访问。")
-                if row.get("workspace_id"):
-                    await require_workspace_access(
-                        str(row["workspace_id"]), uid, channel="web", need="read"
-                    )
-                elif str(row.get("user_id") or "") != uid:
-                    raise McpToolError("not_found", "结论卡不存在或无权访问。")
-
-                ticker_val = str(row.get("ticker") or "") or None
-                title = f"{ticker_val or ''} {row.get('word') or ''}".strip() or target_id
-                summary, full_text = _format_verdict_markdown(row)
-                ws_id = str(row.get("workspace_id") or "")
-                url = (
-                    _dalton_url(
-                        f"/chat?workspace={quote(ws_id, safe='')}&verdict={quote(target_id, safe='')}"
-                    )
-                    if ws_id
-                    else _dalton_url("/chat")
-                )
-
-            elif prefix in ("mon", "doc"):
-                tier = await get_user_tier(uid)
-                is_elevated = is_internal_tier(tier)
-                monitor = None
-                doc = None
-                if prefix == "mon":
-                    monitor = await monitor_db.get_monitor_by_id(target_id)
-                    if monitor is None:
-                        monitor = await monitor_db.get_monitor_by_slug(target_id)
-                if monitor is not None:
-                    vis = str(getattr(monitor, "visibility", "") or "").strip().lower()
-                    if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
-                        raise McpToolError("not_found", "监控面板不存在或无权访问。")
-                    if not await can_view_monitor(monitor, uid):
-                        raise McpToolError("not_found", "监控面板不存在或无权访问。")
-                    title = str(monitor.title or monitor.slug)
-                    summary = str(monitor.entry_path or monitor.category or "")[:300]
-                    full_text = await _read_artifact_entry_text(
-                        artifact_id=monitor.artifact_id,
-                        published_seq=monitor.effective_seq,
-                        entry_path=monitor.entry_path or "",
-                    )
-                    url = _dalton_url(f"/m/{quote(monitor.slug, safe='')}")
-                else:
-                    doc = await shared_documents.get_shared_document_by_artifact_id(
-                        target_id
-                    )
-                    if doc is None:
-                        raise McpToolError("not_found", "文档不存在或无权访问。")
-                    vis = str(getattr(doc, "visibility", "") or "").strip().lower()
-                    if not is_elevated and vis not in _EXTERNAL_ALLOWED_VISIBILITIES:
-                        raise McpToolError("not_found", "文档不存在或无权访问。")
-                    if not await shared_documents.can_view_shared_document(doc, uid):
-                        raise McpToolError("not_found", "文档不存在或无权访问。")
-                    title = str(doc.title or doc.entry_path or target_id)
-                    summary = str(doc.entry_path or "")[:300]
-                    full_text = await _read_artifact_entry_text(
-                        artifact_id=doc.artifact_id,
-                        published_seq=doc.published_seq,
-                        entry_path=doc.entry_path,
-                    )
-                    url = (
-                        _dalton_url(f"/a/{quote(doc.artifact_code, safe='')}")
-                        if doc.artifact_code
-                        else _dalton_url("/chat")
-                    )
-            else:
-                raise McpToolError(
-                    "invalid_argument",
-                    "item_id 前缀不受支持，请使用 pub:、verdict:、mon: 或 doc:。",
-                )
-
-            toc, selected_text = extract_markdown_toc_and_section(full_text, section_arg)
-            if section_arg and not selected_text:
-                section_preview = _short_title_snippet(section_arg, max_len=80)
-                raise McpToolError(
-                    "not_found",
-                    f"未找到指定章节「{section_preview}」，请参考目录 toc 或留空 section 按 offset_chars 阅读。",
-                )
-            sliced = slice_text(
-                selected_text, offset_chars=offset_chars, max_chars=max_chars
-=======
             return await read_visible_report_or_card(
                 user_id=principal.user_id,
                 item_id=raw_item_id,
-                section=section,
+                section=section_arg,
                 offset_chars=offset_chars,
                 max_chars=max_chars,
->>>>>>> refs/lanes/l196
             )
 
         return await run_tool(

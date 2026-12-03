@@ -27,15 +27,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
+import pydantic_core
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
-<<<<<<< HEAD
 from redis.exceptions import RedisError
-=======
-import pydantic_core
->>>>>>> refs/lanes/l196
 
 from src.dalton.access_tiers import get_user_tier, is_internal_tier
 from src.dalton.mcp_gateway.server import (

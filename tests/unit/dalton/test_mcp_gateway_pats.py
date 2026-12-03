@@ -274,16 +274,16 @@ def _create_pat(
     return resp.json()
 
 
-class TestMigrationD071:
-    def test_d071_migration_single_head_and_schema(self) -> None:
+class TestMigrationD072:
+    def test_d072_migration_single_head_and_schema(self) -> None:
         cfg = AlembicConfig(str(REPO_ROOT / "src" / "dalton" / "alembic.ini"))
         cfg.set_main_option("script_location", str(REPO_ROOT / "src" / "dalton" / "migrations"))
         script_dir = ScriptDirectory.from_config(cfg)
 
         heads = script_dir.get_heads()
-        assert heads == ["d071"], f"Expected single head ['d071'], got {heads}"
-        rev = script_dir.get_revision("d071")
-        assert rev is not None and rev.down_revision == "d070"
+        assert heads == ["d072"], f"Expected single head ['d072'], got {heads}"
+        rev = script_dir.get_revision("d072")
+        assert rev is not None and rev.down_revision == "d071"
 
         mig_path = (
             REPO_ROOT
@@ -291,7 +291,7 @@ class TestMigrationD071:
             / "dalton"
             / "migrations"
             / "versions"
-            / "d071_add_dalton_mcp_pats.py"
+            / "d072_add_dalton_mcp_pats.py"
         )
         src_text = mig_path.read_text(encoding="utf-8")
         assert "CREATE TABLE IF NOT EXISTS dalton_mcp_pats" in src_text
@@ -307,7 +307,7 @@ class TestMigrationD071:
             "expires_at ",
             "revoked_at ",
         ):
-            assert col in src_text, f"Missing column {col.strip()} in d071 migration"
+            assert col in src_text, f"Missing column {col.strip()} in d072 migration"
         assert "DROP TABLE IF EXISTS dalton_mcp_pats" in src_text
 
 

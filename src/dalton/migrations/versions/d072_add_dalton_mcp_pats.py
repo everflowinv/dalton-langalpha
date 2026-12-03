@@ -1,9 +1,9 @@
-"""Dalton d071: Personal Access Tokens (PAT) for remote MCP gateway clients.
+"""Dalton d072: Personal Access Tokens (PAT) for remote MCP gateway clients.
 
 Creates:
 - ``dalton_mcp_pats`` (SHA-256 hashed static Bearer tokens scoped to ``/mcp``)
 
-Follows ``d070`` (MCP gateway OAuth 2.1 tables).
+Follows ``d071`` (MCP gateway audit logs).
 """
 
 from __future__ import annotations
@@ -12,8 +12,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "d071"
-down_revision: str | None = "d070"
+revision: str = "d072"
+down_revision: str | None = "d071"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

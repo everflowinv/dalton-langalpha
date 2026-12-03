@@ -162,6 +162,11 @@ def mcp_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     )
     monkeypatch.setattr(guards.tl_db, "open_runs_of_user", open_runs_mock)
 
+    open_execs_mock = create_autospec(
+        guards._open_automation_executions_of_user, spec_set=True, return_value=[]
+    )
+    monkeypatch.setattr(guards, "_open_automation_executions_of_user", open_execs_mock)
+
     audit_records: list[dict[str, Any]] = []
 
     async def _capture_audit(record: dict[str, Any]) -> None:

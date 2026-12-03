@@ -12,7 +12,7 @@ import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from mcp.server.mcpserver import MCPServer
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -142,17 +142,12 @@ def create_mcp_server() -> MCPServer:
         }
 
     from src.dalton.mcp_gateway.agent_tools import register_agent_tools
-<<<<<<< HEAD
+    from src.dalton.mcp_gateway.agent_tools_more import register_more_agent_tools
     from src.dalton.mcp_gateway.data_tools import register_data_tools
 
     register_agent_tools(server)
-    register_data_tools(server)
-=======
-    from src.dalton.mcp_gateway.agent_tools_more import register_more_agent_tools
-
-    register_agent_tools(server)
     register_more_agent_tools(server)
->>>>>>> refs/lanes/l200
+    register_data_tools(server)
 
     return server
 
@@ -422,21 +417,10 @@ class McpGatewayASGIApp:
                 client_id=oauth_principal.client_id,
                 scopes=oauth_principal.scopes,
             )
-<<<<<<< HEAD
-            await resp(scope, receive, send)
-            return
-
-        if is_company_system_user(oauth_principal.user_id) or is_holder(oauth_principal.user_id):
-            resp = JSONResponse(
-                status_code=403,
-                content={"error": "access_denied", "error_description": "Caller identity is not permitted"},
-                headers={"Cache-Control": "no-store"},
-            )
-            await resp(scope, receive, send)
-            return
+            grant_id_val = oauth_principal.sid
 
         try:
-            await admit_caller(Request(scope), oauth_principal.user_id)
+            await admit_caller(Request(scope), principal.user_id)
         except HTTPException as exc:
             headers = dict(exc.headers or {})
             headers.setdefault("Cache-Control", "no-store")
@@ -461,16 +445,6 @@ class McpGatewayASGIApp:
             await resp(scope, receive, send)
             return
 
-        principal = Principal(
-            user_id=oauth_principal.user_id,
-            auth="oauth",
-            client_id=oauth_principal.client_id,
-            scopes=oauth_principal.scopes,
-        )
-=======
-            grant_id_val = oauth_principal.sid
->>>>>>> refs/lanes/l195
-
         resolved_ip = extract_client_ip(Request(scope))
         caller_ip = (
             None
@@ -479,12 +453,8 @@ class McpGatewayASGIApp:
         )
 
         p_tok = _current_principal.set(principal)
-<<<<<<< HEAD
-        g_tok = _current_grant_id.set(oauth_principal.sid)
-        ip_tok = _current_caller_ip.set(caller_ip)
-=======
         g_tok = _current_grant_id.set(grant_id_val)
->>>>>>> refs/lanes/l195
+        ip_tok = _current_caller_ip.set(caller_ip)
         try:
             server = self._resolve_server()
             active_mgr = _active_session_manager
