@@ -21,6 +21,7 @@ import asyncio
 from contextlib import contextmanager
 import hashlib
 import json
+import logging
 import re
 import sys
 import time
@@ -838,6 +839,13 @@ def _isolate_cold_start_journal() -> Any:
 
 async def _run_cli(args: argparse.Namespace) -> int:
     _load_dotenv_if_present()
+    pub_logger = logging.getLogger("src.dalton.publish")
+    pub_logger.setLevel(logging.INFO)
+    if not pub_logger.handlers:
+        _h = logging.StreamHandler(sys.stderr)
+        _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        pub_logger.addHandler(_h)
+        pub_logger.propagate = False
     backend = LocalDirBackend(args.export_dir)
     result_json_path = (
         Path(args.result_json).expanduser().resolve()

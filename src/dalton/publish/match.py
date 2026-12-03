@@ -365,8 +365,7 @@ class SourceParseCache:
 
     def has_value_match(self, body: str, fig: ExtractedFigure) -> bool:
         loc = fig.location or {}
-        if loc.get("range_low") is not None and loc.get("range_high") is not None:
-            return False
+        fig_lo, fig_hi = loc.get("range_low"), loc.get("range_high")
         fb, fd = _to_base(fig.value, fig.unit, fig.scale, fig.currency)
         if fd in ("unknown_currency", "unknown_per_share"):
             return False
@@ -384,6 +383,36 @@ class SourceParseCache:
         tol_display = (max(0.05, ulp_half, abs(fig.value) * 0.01) if (fig.label_hint == "derived" and fig.value != 0) else max(0.05, ulp_half)) if fd == "pct" else ulp_half
         fig_eff_scale = fig.scale if fig.scale > 1.0 else UNIT_BASE.get(fig.unit, (1.0, ""))[0]
         tol_base = tol_display * fig_eff_scale * 1.0002 + 1e-9
+        if fig_lo is not None and fig_hi is not None:
+            lo_b = _to_base(float(fig_lo), fig.unit, fig.scale, fig.currency)[0]
+            hi_b = _to_base(float(fig_hi), fig.unit, fig.scale, fig.currency)[0]
+            if lo_b > hi_b:
+                lo_b, hi_b = hi_b, lo_b
+            hit_lo = False
+            hit_hi = False
+            for sd in cand_dims:
+                entry = idx.get(sd)
+                if entry is None:
+                    continue
+                vals, sfs = entry
+                for target_b, is_hi in ((lo_b, False), (hi_b, True), (fb, False)):
+                    i = bisect.bisect_left(vals, target_b - tol_base)
+                    n = len(vals)
+                    while i < n and vals[i] <= target_b + tol_base:
+                        sf = sfs[i]
+                        sf_loc = sf.location or {}
+                        sf_lo, sf_hi = sf_loc.get("range_low"), sf_loc.get("range_high")
+                        if sf_lo is not None and sf_hi is not None:
+                            if values_within_tolerance(fig, sf.value, sf.unit, sf.scale, src_currency=sf.currency, src_range=(float(sf_lo), float(sf_hi)))[0]:
+                                return True
+                        elif abs(vals[i] - lo_b) <= tol_base:
+                            hit_lo = True
+                        elif abs(vals[i] - hi_b) <= tol_base:
+                            hit_hi = True
+                        i += 1
+                    if hit_lo and hit_hi:
+                        return True
+            return False
         lo_val, hi_val = fb - tol_base, fb + tol_base
         for sd in cand_dims:
             entry = idx.get(sd)
@@ -520,14 +549,28 @@ def _dims_compatible_for_multiple(dim_a: str, dim_b: str) -> bool:
     return {dim_a, dim_b} <= {"count", "other"}
 
 
+_CONCRETE_CURRENCIES = frozenset({"USD", "CNY", "HKD", "TWD", "EUR", "GBP", "JPY"})
+
+
+def _base_currency_of_dim(dim: str) -> str | None:
+    if dim in _CONCRETE_CURRENCIES:
+        return dim
+    if dim.endswith("_per_share") and dim[:-10] in _CONCRETE_CURRENCIES:
+        return dim[:-10]
+    return None
+
+
 def verify_derived_formula(fig: ExtractedFigure, formula: str, op_a: ExtractedFigure, op_b: ExtractedFigure) -> tuple[bool, str]:
     """Pure arithmetic and unit-compatibility verification for a model-supplied derived formula and two operands."""
     f_kind = (formula or "").strip().lower()
-    if f_kind not in ("ratio", "growth", "variance", "diff", "sum", "multiple", "bp_diff"):
+    if f_kind not in ("ratio", "growth", "variance", "diff", "sum", "multiple", "bp_diff", "divide", "multiply"):
         return False, f"不支持的推算公式 {formula!r}"
     val_a, dim_a = _to_base(op_a.value, op_a.unit, op_a.scale, op_a.currency)
     val_b, dim_b = _to_base(op_b.value, op_b.unit, op_b.scale, op_b.currency)
+    _fb, fd = _to_base(fig.value, fig.unit, fig.scale, fig.currency)
     same_amt = dim_a == dim_b and dim_a not in ("unknown_currency", "unknown_per_share", "pct", "x")
+    if f_kind == "ratio" and fd != "pct" and _base_currency_of_dim(fd) is not None and fig.scale == 1.0:
+        f_kind = "divide"
     if f_kind == "bp_diff":
         if dim_a != "pct" or dim_b != "pct" or fig.unit not in ("bp", "bps", "pct"):
             return False, "基点/百分点变动推算要求两个操作数均为百分比"
@@ -537,6 +580,29 @@ def verify_derived_formula(fig: ExtractedFigure, formula: str, op_a: ExtractedFi
             return False, "占比/比率推算要求两个同量纲非零数值"
         calc = (val_a / val_b) * 100.0
         return values_within_tolerance(fig, calc, "pct")[0], f"{op_a.raw} / {op_b.raw} = {calc:.2f}%"
+    if f_kind == "divide":
+        if val_b == 0:
+            return False, "单价/人均推算要求分母非零"
+        calc = val_a / val_b
+        cur_a = _base_currency_of_dim(dim_a)
+        if cur_a is not None and dim_b in ("count", "other"):
+            return values_within_tolerance(fig, calc, cur_a, 1.0, src_currency=cur_a)[0], f"{op_a.raw} / {op_b.raw} = {calc:.2f} {cur_a}"
+        if dim_a in ("count", "other") and dim_b in ("count", "other") and op_a.scale == op_b.scale:
+            if _base_currency_of_dim(fd) is not None and fig.scale == 1.0:
+                return values_within_tolerance(fig, calc, fig.unit, 1.0, src_currency=fig.currency)[0], f"{op_a.raw} / {op_b.raw} = {calc:.2f}"
+            if fd in ("count", "other"):
+                return values_within_tolerance(fig, calc, "other", 1.0)[0], f"{op_a.raw} / {op_b.raw} = {calc:.2f}"
+        return False, "单价/人均推算要求分子为金额、分母为数量（或同量级无单位数值）"
+    if f_kind == "multiply":
+        cur_a, cur_b = _base_currency_of_dim(dim_a), _base_currency_of_dim(dim_b)
+        calc = val_a * val_b
+        if cur_a is not None and dim_b in ("count", "other"):
+            return values_within_tolerance(fig, calc, cur_a, 1.0, src_currency=cur_a)[0], f"{op_a.raw} * {op_b.raw} = {calc:.2f} {cur_a}"
+        if cur_b is not None and dim_a in ("count", "other"):
+            return values_within_tolerance(fig, calc, cur_b, 1.0, src_currency=cur_b)[0], f"{op_a.raw} * {op_b.raw} = {calc:.2f} {cur_b}"
+        if dim_a in ("count", "other") and dim_b in ("count", "other"):
+            return values_within_tolerance(fig, calc, "other", 1.0)[0], f"{op_a.raw} * {op_b.raw} = {calc:.2f}"
+        return False, "乘积推算要求金额/单价与数量相乘"
     if f_kind in ("growth", "variance"):
         if not same_amt or val_b == 0:
             return False, "增速/差异推算要求两个同量纲非零数值"
@@ -1980,10 +2046,10 @@ def _select_bounded_candidates(
         return (str(it[2].get("source_id") or ""), str(it[2].get("text") or ""))
 
     def _is_metric_conflict(key: tuple[int, ...]) -> bool:
-        return bool(key[3] and not key[5])  # metric_hit=1 and not (val_hit or raw_hit)
+        return bool(key[3] and key[5] and not key[6])  # metric_hit=1, dim_compat=1, not (val_hit or raw_hit)
 
     def _is_val_hit(key: tuple[int, ...]) -> bool:
-        return bool(key[5])  # val_hit or raw_hit
+        return bool(key[6])  # val_hit or raw_hit
 
     selected_keys = {_ekey(it) for it in selected}
     max_reserve = min(2, max(1, cap // 4))
@@ -2148,6 +2214,7 @@ def retrieve_candidate_sources(
         entry: dict[str, Any],
         *,
         is_sheet_cell: bool = False,
+        dim_compat: int = 1,
         precomputed_toks: frozenset[str] | None = None,
         precomputed_aliases: frozenset[str] | None = None,
     ) -> None:
@@ -2165,8 +2232,8 @@ def retrieve_candidate_sources(
         val_or_raw = int(bool(val_hit or raw_hit))
         if not fn_hit and is_fallback_mode:
             entry = {**entry, "citation_fallback": True}
-        pm_ctx_score = (local_kw_ov * 3 + local_al_hit * 2 + kw_ov) if per_and_metric else 0
-        key = (fn_hit, per_and_metric, pm_ctx_score, metric_hit, per_hit, val_or_raw, local_kw_ov, val_hit, raw_hit, kw_ov)
+        pm_ctx_score = (local_kw_ov * 3 + local_al_hit * 2 + dim_compat * 3 + kw_ov) if per_and_metric else 0
+        key = (fn_hit, per_and_metric, pm_ctx_score, metric_hit, per_hit, dim_compat, val_or_raw, local_kw_ov, val_hit, raw_hit, kw_ov)
         if is_sheet_cell:
             sheet_cell_entries.append((key, -seq, entry))
         elif fn_hit:
@@ -2214,6 +2281,7 @@ def retrieve_candidate_sources(
         base_combined = fact_str
         if fig_lines:
             base_combined = f"{base_combined} | Figures: {'; '.join(fig_lines)}".strip(" |")
+        fact_has_hit = bool(val_hit or raw_hit)
         if ref_body:
             rv, rp = _text_vp(ref_body)
             val_hit, per_hit = max(val_hit, rv), max(per_hit, rp)
@@ -2222,15 +2290,17 @@ def retrieve_candidate_sources(
                 ref_chunks = split_text_into_chunks(ref_body, max_tokens_per_chunk=3500, overlap_chars=120)
                 for c_idx, chunk_txt in enumerate(ref_chunks):
                     prefix = f"{base_combined} | " if (c_idx == 0 and base_combined) else ""
-                    chunk_combined = f"{prefix}Ref({ref_path}) [{c_idx + 1}/{len(ref_chunks)}]: {chunk_txt}".strip(" |")
+                    chunk_tag = f" [{c_idx + 1}/{len(ref_chunks)}]" if len(ref_chunks) > 1 else ""
+                    chunk_combined = f"{prefix}Ref({ref_path}){chunk_tag}: {chunk_txt}".strip(" |")
                     _add(fn_hit, chunk_combined, per_hit, val_hit, raw_hit, {
                         "source_id": eid, "ref": f"evidence:{eid}", "kind": "evidence",
                         "source_identity": ev_identity, "text": chunk_combined, "is_cited": True,
                         "source_truncated": False, "source_full_text": ref_body,
-                        "source_base_text": base_combined,
+                        "source_base_text": base_combined, "fact_text": fact_str,
                     })
                 continue
-            ref_snip, ref_span = _extract_hit_window_with_span(ref_body, fig, window=1000 if fn_hit else 500, source_cache=cache, q_tokens=q_tokens, m_tokens=m_tokens or local_tokens, has_val_hit=bool(rv))
+            win_len = (400 if fact_has_hit else 1000) if fn_hit else 500
+            ref_snip, ref_span = _extract_hit_window_with_span(ref_body, fig, window=win_len, source_cache=cache, q_tokens=q_tokens, m_tokens=m_tokens or local_tokens, has_val_hit=bool(rv))
             combined = f"{base_combined} | Ref({ref_path}): {ref_snip}".strip(" |")
             truncated = len(ref_body) > len(ref_snip)
         else:
@@ -2241,7 +2311,7 @@ def retrieve_candidate_sources(
             entry_ev: dict[str, Any] = {
                 "source_id": eid, "ref": f"evidence:{eid}", "kind": "evidence",
                 "source_identity": ev_identity, "text": combined, "is_cited": bool(fn_hit),
-                "source_truncated": truncated,
+                "source_truncated": truncated, "fact_text": fact_str,
             }
             if ref_body and ref_span is not None:
                 entry_ev["snippet_span"] = ref_span
@@ -2313,6 +2383,7 @@ def retrieve_candidate_sources(
                         while bi < len(dv_vals) and dv_vals[bi] <= fb_c + tol_b:
                             cand_cell_indices.add(dv_idxs[bi])
                             bi += 1
+        fb_fig_m, fd_fig_m = _to_base(fig.value, fig.unit, fig.scale, fig.currency)
         for pos in sorted(cand_cell_indices):
             ci_rec = c_items[pos]
             norm_spec = ci_rec["norm_spec"]
@@ -2330,11 +2401,30 @@ def retrieve_candidate_sources(
                     fig, ci_rec["value"], cu, stored_as_ratio=s_ratio, src_currency=None if s_ratio else c_cur
                 )[0]
             )
+            eff_cu = "pct" if s_ratio else cu
+            eff_cv = ci_rec["value"] * 100.0 if s_ratio else ci_rec["value"]
+            cb_m, cd_m = _to_base(eff_cv, eff_cu, 1.0, None if s_ratio else c_cur)
+            cell_dim_compat = int(
+                eff_cu in ("", "other")
+                or _are_dimensions_compatible(fig, fb_fig_m, fd_fig_m, eff_cu, 1.0, cb_m, cd_m)
+            )
             c_text = ci_rec["c_text"]
+            c_per_hit = int(
+                bool(
+                    fig_p
+                    and (
+                        ci_rec["period"] == fig_p
+                        or (
+                            fig_p == "NTM"
+                            and bool(re.search(r"(?<![a-z])(?:fwd|forward|ntm)(?![a-z])", c_text, re.IGNORECASE))
+                        )
+                    )
+                )
+            )
             _add(
                 fn_hit,
                 c_text,
-                int(bool(fig_p and ci_rec["period"] == fig_p)),
+                c_per_hit,
                 val_hit,
                 0,
                 {
@@ -2346,6 +2436,7 @@ def retrieve_candidate_sources(
                     **({"from_sheet_ref": True} if (sheet_cell_hit and not exact_cell_hit) else {}),
                 },
                 is_sheet_cell=(sheet_cell_hit and not exact_cell_hit),
+                dim_compat=cell_dim_compat,
                 precomputed_toks=ci_rec["src_toks"],
                 precomputed_aliases=ci_rec["src_aliases"],
             )

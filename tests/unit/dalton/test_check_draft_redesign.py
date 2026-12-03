@@ -1742,3 +1742,545 @@ async def test_r11_pool_span_dedup_context_prefix_append_and_mechanical_pre_veri
     assert res_pre.labeling.get("pre_verified_figures") == 1
     assert len(sent_to_llm) == 1 and "FY25" in sent_to_llm[0][1]
 
+
+# ---------------------------------------------------------------------------
+# R12: Zero false verifications, formula & cross-entity recall, HK orig FP fix,
+#      and latency optimizations (all doubles via create_autospec)
+# ---------------------------------------------------------------------------
+
+
+def test_r12_dfdq_e08_date_period_mismatch_never_false_verifies() -> None:
+    """r11 DFDQ E-08 (F-099) shape: balance-sheet as-of date mismatch
+    ('存货 312.61 亿元（截至 2025 年 12 月 31 日）' vs '截至2026-09-30合同负债466.74亿元、存货312.61亿元')
+    MUST stay contradicted when model says contradicted, and MUST downgrade to uncertain (NEVER verified)
+    even if model mistakenly returns supported."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+
+    draft = (
+        "## 公司与商业模式\n\n"
+        "截至 2026 年 9 月 30 日，公司合并资产负债表持有合同负债 466.74 亿元与存货 312.61 亿元（截至 2025 年 12 月 31 日） [引用1]。\n\n"
+        "## 引用\n"
+        "[引用1]: evidence:E-20261130-01\n"
+    )
+    figs = extract_figures(draft)
+    fig_liab, fig_inv = figs[0], figs[1]
+    assert fig_liab.raw == "466.74 亿元" and fig_inv.raw == "312.61 亿元"
+    cands = [{
+        "source_id": "E-20261130-01",
+        "ref": "evidence:E-20261130-01",
+        "kind": "evidence",
+        "text": "截至2026-09-30合同负债466.74亿元、存货312.61亿元",
+        "is_cited": True,
+    }]
+
+    # 1. Model outputs contradicted -> MUST stay contradicted (never flipped to verified)
+    b_con, det_con = verify_llm_judge_verdict(
+        fig_inv,
+        {
+            "verdict": "contradicted",
+            "matched_source_id": "E-20261130-01",
+            "quote": "截至2026-09-30合同负债466.74亿元、存货312.61亿元",
+            "quote_number_raw": "312.61亿元",
+            "metric": "存货",
+            "period": "2025-12-31",
+            "explanation": "草稿将存货归属截至 2025-12-31，但来源明确记载为截至 2026-09-30",
+        },
+        cands,
+    )
+    assert b_con == "contradicted", f"DFDQ E-08 date mismatch must stay contradicted: {(b_con, det_con)}"
+
+    # 2. Even if model wrongly outputs supported -> MUST NOT verify (downgrades to uncertain)
+    b_sup, det_sup = verify_llm_judge_verdict(
+        fig_inv,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-20261130-01",
+            "quote": "截至2026-09-30合同负债466.74亿元、存货312.61亿元",
+            "quote_number_raw": "312.61亿元",
+            "metric": "存货",
+            "period": "2025-12-31",
+            "explanation": "matched",
+        },
+        cands,
+    )
+    assert b_sup == "uncertain", f"Date mismatch on supported must NEVER verify: {(b_sup, det_sup)}"
+
+    # 3. Adjacent same-date figure (466.74 亿元, 2026-09-30 vs 2026-09-30) still verifies cleanly
+    b_ok, _ = verify_llm_judge_verdict(
+        fig_liab,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-20261130-01",
+            "quote": "截至2026-09-30合同负债466.74亿元",
+            "quote_number_raw": "466.74亿元",
+            "metric": "合同负债",
+            "period": "2026-09-30",
+            "explanation": "exact match",
+        },
+        cands,
+    )
+    assert b_ok == "verified"
+
+
+def test_r12_crwd_e10_gaap_vs_nongaap_caliber_mismatch_never_false_verifies() -> None:
+    """r11 CRWD E-10 (F-044) shape: accounting basis mismatch ('Non-GAAP 订阅毛利率达到 77.8%' vs
+    'GAAP 订阅毛利率 77.8%') MUST stay contradicted on contradicted, MUST NOT verify on supported,
+    and same-unit same-value contradicted NEVER flips to verified."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+
+    draft = (
+        "## 公司与商业模式\n\n"
+        "2Q27 订阅收入占总收入的 95.2%，Non-GAAP 订阅毛利率达到 77.8% [引用2]。\n\n"
+        "## 引用\n"
+        "[引用2]: evidence:E-20261120-02\n"
+    )
+    fig_gm = extract_figures(draft)[1]
+    assert fig_gm.raw == "77.8%" and fig_gm.period == "2Q27"
+    cands = [{
+        "source_id": "E-20261120-02",
+        "ref": "evidence:E-20261120-02",
+        "kind": "evidence",
+        "text": "2Q27 GAAP 订阅毛利率 77.8%",
+        "is_cited": True,
+    }]
+
+    # 1. Model outputs contradicted -> stays contradicted (never flipped to verified)
+    b_con, det_con = verify_llm_judge_verdict(
+        fig_gm,
+        {
+            "verdict": "contradicted",
+            "matched_source_id": "E-20261120-02",
+            "quote": "2Q27 GAAP 订阅毛利率 77.8%",
+            "quote_number_raw": "77.8%",
+            "metric": "Non-GAAP 订阅毛利率",
+            "period": "2Q27",
+            "explanation": "草稿写 Non-GAAP 订阅毛利率 77.8%，但来源原文为 GAAP 订阅毛利率 77.8%",
+        },
+        cands,
+    )
+    assert b_con == "contradicted", f"CRWD E-10 basis conflict must stay contradicted: {(b_con, det_con)}"
+
+    # 2. Even if model mistakenly outputs supported -> rejected as uncertain (NEVER verified)
+    b_sup, det_sup = verify_llm_judge_verdict(
+        fig_gm,
+        {
+            "verdict": "supported",
+            "matched_source_id": "E-20261120-02",
+            "quote": "2Q27 GAAP 订阅毛利率 77.8%",
+            "quote_number_raw": "77.8%",
+            "metric": "Non-GAAP 订阅毛利率",
+            "period": "2Q27",
+            "explanation": "matched",
+        },
+        cands,
+    )
+    assert b_sup == "uncertain", f"GAAP vs Non-GAAP mismatch on supported must NEVER verify: {(b_sup, det_sup)}"
+
+    # 3. Same-unit same-value contradicted without explicit basis/period conflict -> uncertain (NEVER verified)
+    fig_peer = extract_figures("2Q27 公司营业利润率 25.3%。\n")[0]
+    b_same, _ = verify_llm_judge_verdict(
+        fig_peer,
+        {
+            "verdict": "contradicted",
+            "matched_source_id": "E-P",
+            "quote": "2Q27 同业公司营业利润率 25.3%。",
+            "quote_number_raw": "25.3%",
+            "explanation": "25.3% 属于同业而非本公司",
+        },
+        [{"source_id": "E-P", "kind": "evidence", "text": "2Q27 同业公司营业利润率 25.3%。"}],
+    )
+    assert b_same == "uncertain"
+
+
+def test_r12_three_formula_misses_hk_e09_dfdq_e04_crwd_e09() -> None:
+    """r11 formula miss shapes across all 3 drafts:
+    1) HK E-09 (F-126): ARPU / divide (178.71 亿元 / 4.173 亿 = 42.83 元 != 32.8 元);
+    2) DFDQ E-04 (F-005): JSON snake_case key unit suffix (`_hkd_mn`: 49558.3 -> 495.58 亿港元 != 459.58 亿港元)
+       + multiply formula (14.33 港元 * 3,458.36 百万股 = 495.58 亿港元) + F-003 shares & F-004 FX pair guards;
+    3) CRWD E-09 (F-166): range hyphen endpoint (`3.43亿美元-3.47亿美元`) + draft premise operand (`source_id='draft'`)."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+
+    # --- 1. HK E-09: ARPU divide (178.71 / 4.173 = 42.83 元 vs draft 32.8 元) ---
+    fig_arpu = extract_figures("3Q26 收入 178.71 亿元，每 DAU 季度线上营销收入由 3Q25 的 48.3 元降至 32.8 元。\n")[2]
+    assert fig_arpu.raw == "32.8 元"
+    cand_arpu = [{"source_id": "E-KS", "kind": "evidence", "text": "3Q26 线上营销收入 178.71 亿元，平均 DAU 为 4.173 亿。"}]
+    for f_name in ("divide", "ratio"):
+        b_arpu, det_arpu = verify_llm_judge_verdict(
+            fig_arpu,
+            {
+                "verdict": "contradicted",
+                "formula": f_name,
+                "quote_number_raw": None,
+                "operands": [
+                    {"source_id": "E-KS", "quote": "3Q26 线上营销收入 178.71 亿元", "quote_number_raw": "178.71 亿元"},
+                    {"source_id": "E-KS", "quote": "平均 DAU 为 4.173 亿", "quote_number_raw": "4.173 亿"},
+                ],
+                "explanation": "178.71 亿元 / 4.173 亿 = 42.8 元，而非草稿 32.8 元",
+            },
+            cand_arpu,
+        )
+        assert b_arpu == "contradicted", f"HK E-09 ({f_name}) must be contradicted: {(b_arpu, det_arpu)}"
+
+    # Bare same-scale operands (exact r11 log shape: 178.71 / 4.173)
+    cand_bare = [{"source_id": "E-KS2", "kind": "evidence", "text": "3Q26 广告 178.71（亿），DAU 4.173（亿）。"}]
+    b_bare, det_bare = verify_llm_judge_verdict(
+        fig_arpu,
+        {
+            "verdict": "contradicted",
+            "formula": "ratio",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "E-KS2", "quote": "3Q26 广告 178.71", "quote_number_raw": "178.71"},
+                {"source_id": "E-KS2", "quote": "DAU 4.173", "quote_number_raw": "4.173"},
+            ],
+            "explanation": "178.71 / 4.173 = 42.83 元 != 32.8 元",
+        },
+        cand_bare,
+    )
+    assert b_bare == "contradicted", f"Bare same-scale ARPU divide conflict failed: {(b_bare, det_bare)}"
+
+    # --- 2. DFDQ E-04: JSON `_hkd_mn` unit suffix + multiply formula + F-003/F-004 guards ---
+    fig_mcap = extract_figures("截至 2026 年 11 月 30 日，港股隐含总市值为 459.58 亿港元。\n")[0]
+    cand_json = [{"source_id": "E-20261130-05", "kind": "evidence", "text": '{"h_anchored_market_cap_hkd_mn": 49558.3}'}]
+    b_json, det_json = verify_llm_judge_verdict(
+        fig_mcap,
+        {
+            "verdict": "contradicted",
+            "matched_source_id": "E-20261130-05",
+            "quote": '"h_anchored_market_cap_hkd_mn": 49558.3',
+            "quote_number_raw": "49558.3",
+            "explanation": "来源为 49,558.3 百万港元即 495.58 亿港元，非 459.58 亿港元",
+        },
+        cand_json,
+    )
+    assert b_json == "contradicted", f"DFDQ E-04 JSON _hkd_mn conflict failed: {(b_json, det_json)}"
+
+    cand_mul = [
+        {"source_id": "E-PX", "kind": "evidence", "text": "2026-11-30 基准价 14.33 港元，公司 A+H 总股本 3,458.36 百万股。"}
+    ]
+    b_mul, det_mul = verify_llm_judge_verdict(
+        fig_mcap,
+        {
+            "verdict": "contradicted",
+            "formula": "multiply",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "E-PX", "quote": "基准价 14.33 港元", "quote_number_raw": "14.33 港元"},
+                {"source_id": "E-PX", "quote": "总股本 3,458.36 百万股", "quote_number_raw": "3,458.36 百万股"},
+            ],
+            "explanation": "14.33 港元 * 3,458.36 百万股 = 495.58 亿港元 != 459.58 亿港元",
+        },
+        cand_mul,
+    )
+    assert b_mul == "contradicted", f"DFDQ E-04 multiply conflict failed: {(b_mul, det_mul)}"
+
+    # F-003 (3,458.36 百万股 in currency-mentioning source) & F-004 (FX pair CNY/HKD = 1.1767)
+    figs_l5 = extract_figures("公司 A+H 总股本为 3,458.36 百万股，当日即期汇率 CNY/HKD 为 1.1767。\n")
+    b_f3, _ = verify_llm_judge_verdict(
+        figs_l5[0],
+        {"verdict": "supported", "matched_source_id": "E-PX", "quote": "公司 A+H 总股本 3,458.36 百万股", "quote_number_raw": "3,458.36 百万"},
+        cand_mul,
+    )
+    assert b_f3 == "verified", "Share count 百万股 must not inherit currency from nearby 港元"
+    b_f4, _ = verify_llm_judge_verdict(
+        figs_l5[1],
+        {"verdict": "supported", "matched_source_id": "E-FX", "quote": "即期汇率 CNY/HKD = 1.1767", "quote_number_raw": "1.1767"},
+        [{"source_id": "E-FX", "kind": "evidence", "text": "2026-11-30 即期汇率 CNY/HKD = 1.1767"}],
+    )
+    assert b_f4 == "verified", "FX pair CNY/HKD must not attach CNY currency unit to exchange rate"
+
+    # --- 3. CRWD E-09: range hyphen endpoint + draft premise operand ---
+    sent_crwd = (
+        "据此，我们取 3.75 亿美元作为 3Q27 财报匹配市场高预期的检验基准，"
+        "该数值较指引上限高出约 18.1%（推导细节见附注）[假设]。\n"
+    )
+    fig_181 = extract_figures(sent_crwd)[1]
+    assert fig_181.raw == "18.1%"
+    cand_crwd = [{
+        "source_id": "E-20261120-09",
+        "kind": "evidence",
+        "text": "2027财年Q3指引如下：a. 年度经常性收入区间为**61.84亿美元-61.88亿美元**，同比增长26%，对应净新增ARR区间为**3.43亿美元-3.47亿美元**，同比增长29%-31%",
+    }]
+    b_crwd, det_crwd = verify_llm_judge_verdict(
+        fig_181,
+        {
+            "verdict": "contradicted",
+            "formula": "variance",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "draft", "quote": "我们取 3.75 亿美元作为 3Q27 财报匹配市场高预期的检验基准", "quote_number_raw": "3.75 亿美元"},
+                {"source_id": "E-20261120-09", "quote": "对应净新增ARR区间为**3.43亿美元-3.47亿美元**", "quote_number_raw": "3.47亿美元"},
+            ],
+            "explanation": "(3.75 - 3.47) / 3.47 = 8.1%，而非草稿写的 18.1%",
+        },
+        cand_crwd,
+    )
+    assert b_crwd == "contradicted", f"CRWD E-09 range-endpoint + draft-premise conflict failed: {(b_crwd, det_crwd)}"
+
+    # Guard: draft operand is NEVER allowed to verify via `derived`
+    b_no_self_ver, _ = verify_llm_judge_verdict(
+        extract_figures("我们取 3.75 亿美元作为检验基准，较指引上限高出约 8.1%。\n")[1],
+        {
+            "verdict": "derived",
+            "formula": "variance",
+            "quote_number_raw": None,
+            "operands": [
+                {"source_id": "draft", "quote": "我们取 3.75 亿美元作为检验基准", "quote_number_raw": "3.75 亿美元"},
+                {"source_id": "E-20261120-09", "quote": "对应净新增ARR区间为**3.43亿美元-3.47亿美元**", "quote_number_raw": "3.47亿美元"},
+            ],
+            "explanation": "self-verify attempt",
+        },
+        cand_crwd,
+    )
+    assert b_no_self_ver == "uncertain"
+
+
+def test_r12_hk_e10_meta_fwd_pe_recall_beats_dim_incompatible_and_alphabet() -> None:
+    """r11 HK E-10 (F-265) shape: Meta NTM P/E 17.3 倍 with broken prov citation recalls
+    `Comparable Companies!I12` (META Fwd P/E 15.7 x, period=3Q26) inside limit=8 ahead of
+    Meta's dimension-incompatible Margin cells and Alphabet's 17.3 x."""
+    from src.dalton.publish.match import retrieve_candidate_sources
+
+    draft = (
+        "## 行业与竞争\n\n"
+        "全球坐标对照：Meta（毛利率 81.0%、OPM 37.8%、NTM P/E 17.3 倍）与 Alphabet（OPM 33.3%、NTM P/E 17.3 倍） [引用46]。\n\n"
+        "## 引用\n"
+        "[引用46]: prov:peers_usd_20261123\n"
+    )
+    figs = extract_figures(draft)
+    fig_meta_pe = next(f for f in figs if f.raw == "17.3 倍" and f.period == "NTM")
+    model_cells: dict[str, dict[str, Any]] = {
+        "model/1024.HK.xlsx#Comparable Companies!G12": {"row_label": "META / Meta Platforms, Inc. (3Q26)", "col_label": "Gross Margin (%)", "metric": "META / Meta Platforms, Inc. (3Q26)", "period": "3Q26", "value": 0.81, "unit": "pct", "stored_as_ratio": True},
+        "model/1024.HK.xlsx#Comparable Companies!H12": {"row_label": "META / Meta Platforms, Inc. (3Q26)", "col_label": "Op Margin (%)", "metric": "META / Meta Platforms, Inc. (3Q26)", "period": "3Q26", "value": 0.378, "unit": "pct", "stored_as_ratio": True},
+        "model/1024.HK.xlsx#Comparable Companies!I12": {"row_label": "META / Meta Platforms, Inc. (3Q26)", "col_label": "Fwd P/E (x)", "metric": "META / Meta Platforms, Inc. (3Q26)", "period": "3Q26", "value": 15.7, "unit": "x", "stored_as_ratio": False},
+        "model/1024.HK.xlsx#Comparable Companies!I13": {"row_label": "GOOGL / Alphabet Inc. (3Q26)", "col_label": "Fwd P/E (x)", "metric": "GOOGL / Alphabet Inc. (3Q26)", "period": "3Q26", "value": 17.3, "unit": "x", "stored_as_ratio": False},
+    }
+    for row_i, peer in enumerate(("Tencent", "Bilibili", "PDD", "Alibaba", "Snap", "Baidu", "JD", "NetEase"), start=14):
+        model_cells[f"model/1024.HK.xlsx#Comparable Companies!I{row_i}"] = {
+            "row_label": f"{peer} (3Q26)", "col_label": "Fwd P/E (x)", "metric": f"{peer} (3Q26)",
+            "period": "3Q26", "value": 12.0 + row_i * 0.1, "unit": "x", "stored_as_ratio": False,
+        }
+    cands = retrieve_candidate_sources(fig_meta_pe, model_cells=model_cells, limit=8)
+    cids = [c["source_id"] for c in cands]
+    assert "model/1024.HK.xlsx#Comparable Companies!I12" in cids, f"Meta Fwd P/E must be recalled: {cids}"
+    assert cids[0] == "model/1024.HK.xlsx#Comparable Companies!I12", f"Meta Fwd P/E should rank #1: {cids}"
+
+
+def test_r12_hk_orig_ten_exempt_model_cell_false_positives_eliminated() -> None:
+    """r11 HK orig 10 false conflicts shape (F-724/725/733/760/780/800/1351/1449/1455/1459):
+    when an `[假设]` figure shares a sentence or table cell with a model-cell citation belonging
+    to a DIFFERENT figure/metric (or is a price-band range around a scalar model cell),
+    `_check_cited_model_conflict` MUST NOT fabricate `contradicted`, while a genuine same-metric
+    conflict (`WACC 10% [假设] [引用1]` vs `WACC 12%`) still returns `contradicted`."""
+    from src.dalton.publish.audit import verify_llm_judge_verdict
+
+    # 1. F-1351: Target net debt weight 0% in same sentence as WACC 12.73% [引用186] -> B21 (Active WACC 12.73%)
+    draft_wacc = (
+        "## 附录\n\n"
+        "净现金公司目标净债务权重 0%（不虚增债务税盾），得出基准 WACC 12.73% [引用186]。\n\n"
+        "## 引用\n"
+        "[引用186]: model:model/1024.HK-model-v02.xlsx#DCF Inputs!B21\n"
+    )
+    fig_0pct = extract_figures(draft_wacc)[0]
+    assert fig_0pct.raw == "0%"
+    cand_b21 = [{
+        "source_id": "model/1024.HK-model-v02.xlsx#DCF Inputs!B21",
+        "kind": "model",
+        "text": "model:model/1024.HK-model-v02.xlsx#DCF Inputs!B21 | 行头: Active WACC (Used in DCF) | 指标: Active WACC (Used in DCF) | 数值: 12.73% (raw 0.1273)",
+        "cell_value": 0.1273,
+        "cell_unit": "pct",
+        "stored_as_ratio": True,
+        "metric": "Active WACC (Used in DCF)",
+        "is_cited": True,
+    }]
+    b_0, _ = verify_llm_judge_verdict(
+        fig_0pct,
+        {"verdict": "exempt", "metric": "目标净债务权重假设", "quote_number_raw": None, "explanation": "作者资本结构假设"},
+        cand_b21,
+    )
+    assert b_0 != "contradicted", "Unrelated 0% assumption must not conflict with WACC 12.73% cell"
+
+    # 2. F-760: Price band 10.92–12.81 [假设] in same table cell as 11.86 [引用7] -> B22 (11.8647 HKD)
+    draft_band = (
+        "## 财务预测与估值\n\n"
+        "| 情景 | 除息目标价与价带（港元） |\n"
+        "| --- | --- |\n"
+        "| 悲观 | 11.86 [引用7]（价带 10.92–12.81 [假设]） |\n\n"
+        "## 引用\n"
+        "[引用7]: model:model/1024.HK-model-v02.xlsx#Valuation Summary!B22\n"
+    )
+    figs_band = extract_figures(draft_band)
+    fig_band = next(f for f in figs_band if "10.92" in f.raw)
+    cand_b22 = [{
+        "source_id": "model/1024.HK-model-v02.xlsx#Valuation Summary!B22",
+        "kind": "model",
+        "text": "model:model/1024.HK-model-v02.xlsx#Valuation Summary!B22 | 行头: SOTP Implied Ex-Div Value per Diluted Share (HKD) | 指标: SOTP Implied Ex-Div Value per Diluted Share (HKD) | 数值: 11.864668 HKD",
+        "cell_value": 11.864668,
+        "cell_unit": "HKD",
+        "cell_currency": "HKD",
+        "stored_as_ratio": False,
+        "metric": "SOTP Implied Ex-Div Value per Diluted Share (HKD)",
+        "is_cited": True,
+    }]
+    b_band, _ = verify_llm_judge_verdict(
+        fig_band,
+        {"verdict": "exempt", "metric": "悲观价带", "quote_number_raw": None, "explanation": "±8% 价带假设"},
+        cand_b22,
+    )
+    assert b_band != "contradicted", "±8% price band range must not conflict with point target cell B22"
+
+    # 3. F-1459: Upgraded hypothetical SOTP 14.82 港元 in sentence already containing model base 11.86 港元 [引用7]
+    draft_upg = (
+        "## 附录\n\n"
+        "在当前悲观除息 SOTP 11.86 港元基础上 [引用7]，核心盈利上修贡献 +1.67 港元，合计重估悲观除息 SOTP = 14.82 港元。\n\n"
+        "## 引用\n"
+        "[引用7]: model:model/1024.HK-model-v02.xlsx#Valuation Summary!B22\n"
+    )
+    figs_upg = extract_figures(draft_upg)
+    fig_1482 = next(f for f in figs_upg if f.raw == "14.82 港元")
+    b_upg, _ = verify_llm_judge_verdict(
+        fig_1482,
+        {"verdict": "exempt", "metric": "升级路径重估悲观除息 SOTP", "quote_number_raw": None, "explanation": "假设重估"},
+        cand_b22,
+    )
+    assert b_upg != "contradicted", "Hypothetical upgraded SOTP must not conflict when 11.86 in same sentence matches B22"
+
+    # 4. Regression guard: genuine conflict WACC 10% [假设] [引用1] vs B5 (WACC 12%) STILL contradicts
+    draft_real = "## 估值\n\nWACC 10% [假设] [引用1]。\n\n## 引用\n[引用1]: model:model/dcf.xlsx#Summary!B5\n"
+    fig_real = extract_figures(draft_real)[0]
+    cand_b5 = [{
+        "source_id": "model/dcf.xlsx#Summary!B5",
+        "kind": "model",
+        "text": "model:model/dcf.xlsx#Summary!B5 | 行头: WACC | 指标: WACC | 数值: 12% (raw 0.12)",
+        "cell_value": 0.12,
+        "cell_unit": "pct",
+        "stored_as_ratio": True,
+        "metric": "WACC",
+        "is_cited": True,
+    }]
+    b_real, _ = verify_llm_judge_verdict(
+        fig_real,
+        {"verdict": "exempt", "metric": "WACC", "quote_number_raw": None, "explanation": "作者假设"},
+        cand_b5,
+    )
+    assert b_real == "contradicted"
+
+
+@pytest.mark.asyncio
+async def test_r12_speedups_dedup_preverify_facts_batch_cap_and_ref_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify r12 latency optimizations without sacrificing accuracy:
+    1) Intra-draft exact duplicate footnoted figures call assist_json once and independently verify all occurrences;
+    2) Structured `f:` facts ledger citations mechanically pre-verify without calling LLM;
+    3) Range `has_value_match` avoids full-file chunk explosion on long cited evidence;
+    4) Shared `Ref(...)` attachment bodies across multiple E-xx deduplicate in batch payload;
+    5) Multi-source batches (`pool_len >= 2`) cap at `<= 16` figures and `stage_timings_ms` is recorded."""
+    from src.dalton.publish.audit import _build_judge_batch_payload, _split_judge_batches_by_budget
+    from src.dalton.publish.match import SourceParseCache, retrieve_candidate_sources
+
+    # 1 + 2: Intra-draft dedup (repeated 14.71 亿美元 across 3 sections) + model cell pre-verify with basis guard
+    model_cells_pre2 = {
+        "model/m.xlsx#BS!C5": {
+            "value": 99848.0,
+            "unit": "CNY_mn",
+            "currency": "CNY",
+            "stored_as_ratio": False,
+            "period": "3Q26",
+            "metric": "基础净现金",
+            "row_label": "基础净现金",
+            "col_label": "3Q26",
+            "recalculated": True,
+            "from_xlsx": True,
+        }
+    }
+    thesis_doc = {
+        "evidence": [
+            {"id": "E-REV", "period": "2Q27", "fact": "2Q27 营业收入 14.71 亿美元。", "figures": []},
+        ]
+    }
+    draft = (
+        "## 摘要\n\n"
+        "2Q27 公司总收入 14.71 亿美元 [引用1]。3Q26 基础净现金 998.48 亿元 [引用2]。\n\n"
+        "## 公司与商业模式\n\n"
+        "2Q27 公司总收入 14.71 亿美元 [引用1]。\n\n"
+        "## 附注\n\n"
+        "2Q27 公司总收入 14.71 亿美元 [引用1]。\n\n"
+        "## 引用\n"
+        "[引用1]: evidence:E-REV\n"
+        "[引用2]: model:model/m.xlsx#BS!C5\n"
+    )
+    judged_raws: list[str] = []
+
+    async def _judge_dedup(task: str, instructions: str, payload: dict[str, Any], schema: dict[str, Any], **kw: Any) -> AssistResult:
+        items = []
+        for f in payload["figures"]:
+            judged_raws.append(f["raw"])
+            items.append({
+                "id": f["id"],
+                "verdict": "supported",
+                "matched_source_id": "E-REV",
+                "quote": "2Q27 营业收入 14.71 亿美元。",
+                "quote_number_raw": "14.71 亿美元",
+                "metric": "公司总收入",
+                "period": "2Q27",
+                "explanation": "exact match",
+            })
+        return AssistResult(ok=True, data={"items": items}, model="m")
+
+    monkeypatch.setattr(audit_mod, "assist_json", create_autospec(assist_json, side_effect=_judge_dedup))
+    res = await aaudit_draft(
+        draft,
+        thesis_doc=thesis_doc,
+        model_cells=model_cells_pre2,
+        use_llm_judge=True,
+        user_id="local-dev-user",
+    )
+    assert res.matched == 4
+    assert judged_raws == ["14.71 亿美元"], f"Expected 1 LLM judgment (2 deduped + 1 pre-verified model cell), got {judged_raws}"
+    assert res.labeling.get("pre_verified_figures") == 1
+    assert res.labeling.get("dedup_reused_figures") == 2
+    assert isinstance(res.labeling.get("stage_timings_ms"), dict)
+    assert "llm_judge_ms" in res.labeling["stage_timings_ms"]
+
+    # 3: Range has_value_match prevents full-file chunk explosion on long cited evidence
+    long_body = ("其他说明文字与表格背景。" * 400) + "\n3Q27 NNARR 区间为 3.43亿美元-3.47亿美元。\n" + ("附注说明。" * 400)
+    fig_rng = extract_figures("## 估值\n\n3Q27 NNARR 指引为 3.43 亿至 3.47 亿美元 [引用1]。\n\n## 引用\n[引用1]: evidence:E-RNG\n")[0]
+    cache = SourceParseCache()
+    assert cache.has_value_match(long_body, fig_rng) is True
+    cands_rng = retrieve_candidate_sources(
+        fig_rng,
+        thesis_doc={"evidence": [{"id": "E-RNG", "period": "3Q27", "fact": "3Q27 指引", "source": {"ref": {"path": "sources/q3.md"}}}]},
+        evidence_ref_bodies={"sources/q3.md": long_body},
+        source_cache=cache,
+    )
+    assert len(cands_rng) == 1, f"Matched range must stay a single window, not explode into chunks: {len(cands_rng)}"
+
+    # 4: Cross-source_id Ref(...) dedup in batch payload
+    shared_ref = "财报正文详细披露数据与附注说明内容。" * 50
+    f1 = extract_figures("2Q27 收入 10 亿元。\n")[0]
+    f2 = extract_figures("2Q27 利润 5 亿元。\n")[0]
+    payload_ref, _ = _build_judge_batch_payload(
+        [
+            (0, f1, [{"source_id": "E-1", "kind": "evidence", "text": f"摘要A | Ref(sources/10q.md): {shared_ref}"}]),
+            (1, f2, [{"source_id": "E-2", "kind": "evidence", "text": f"摘要B | Ref(sources/10q.md): {shared_ref}"}]),
+        ],
+        section_title="财务",
+    )
+    pool_by_sid = {p["source_id"]: p for p in payload_ref["candidate_sources_pool"]}
+    assert pool_by_sid["E-2"].get("same_text_as_source_id") == "E-1"
+    assert "摘要B" in pool_by_sid["E-2"]["text"]
+    assert len(pool_by_sid["E-2"]["text"]) < 100
+
+    # 5: Multi-source batch cap (pool_len >= 2 caps at <= 16 figures)
+    multi_items = [
+        (i, f1, [
+            {"source_id": "E-A", "kind": "evidence", "text": "来源 A 数据"},
+            {"source_id": "E-B", "kind": "evidence", "text": "来源 B 数据"},
+        ])
+        for i in range(40)
+    ]
+    multi_batches = _split_judge_batches_by_budget(multi_items, max_items=50, section_title="估值与赔率")
+    assert all(len(b) <= 16 for b in multi_batches), f"Multi-source batches must cap <= 16: {[len(b) for b in multi_batches]}"
+
+
