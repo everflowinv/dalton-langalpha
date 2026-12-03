@@ -1220,7 +1220,7 @@ def cmd_estimate(args: argparse.Namespace) -> None:
     print(f"  Core: {n_core} companies, searched one by one")
     print(f"  Watch: {n_watch} screened by price/volume; ~{flagged_assumed} flagged for targeted search")
     print(f"  AlphaEngine search_library: core ~{ae_core} (max {n_core * 3}) + watch <= {flagged_assumed} (sequential)")
-    print(f"  web_search: ~{n_core + flagged_assumed}; x-timeline / xueqiu: ~{n_core + flagged_assumed}")
+    print(f"  WebSearch: ~{n_core + flagged_assumed}; x-timeline / xueqiu: ~{n_core + flagged_assumed}")
     print("  AlphaEngine get_document: keep <= 8 per run")
 
 

@@ -87,7 +87,7 @@ dalton_sec.read_filing_item(ticker="{TICKER}", form="20-F", item="6", max_chars=
 ```python
 dalton_sec.list_eight_k_events(ticker="{TICKER}", limit=20)
 dalton_sec.list_filings(ticker="{TICKER}", forms="8-K", limit=20)
-web_search(query='"{COMPANY}" executive departure OR "CFO change" OR "board change"', start_date="<YYYY-MM-DD(两年前)>", end_date="<YYYY-MM-DD(今天)>")
+WebSearch(query='"{COMPANY}" executive departure OR "CFO change" OR "board change"', start_date="<YYYY-MM-DD(两年前)>", end_date="<YYYY-MM-DD(今天)>")
 ```
 
 - **必查内容**：高管离任/新任清单（CFO、Chief Accounting Officer / Controller 变更为重大红旗）；董事会独立董事比例、审计委员会变更、激进投资人（activist investor）进入董事会；离职理由模式（如模糊的 "spend more time with family"、短期密集离职、新任高管集中来自同一关联背景）。
@@ -99,21 +99,21 @@ web_search(query='"{COMPANY}" executive departure OR "CFO change" OR "board chan
 | 来源 | Dalton 调用 | 关键规则 |
 |---|---|---|
 | Blind（免费） | `dalton_community.employee(operation="blind", company="{COMPANY}", pages=2)`<br>`dalton_community.employee(operation="summary", company="{COMPANY}", pages=40)` | Blind 第 31 条起正文为锁死占位文本（`body_locked: true`），只信评分与前 30 条；附原帖/聚合来源 URL |
-| Indeed / Glassdoor（付费） | **默认不开启** | 仅当用户明确要求时才可传 `allow_paid=True` 调用 `operation="indeed"` 或 `operation="glassdoor"`；否则可先用 `web_search` 查公开可见评分与公司主页 URL |
-| X / Twitter | `dalton_community.x_timeline(operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前>", until="<今天>", count=25)`<br>辅以 `web_search(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间；不依赖 `last30days` 替代 X 检索 |
+| Indeed / Glassdoor（付费） | **默认不开启** | 仅当用户明确要求时才可传 `allow_paid=True` 调用 `operation="indeed"` 或 `operation="glassdoor"`；否则可先用 `WebSearch` 查公开可见评分与公司主页 URL |
+| X / Twitter | `dalton_community.x_timeline(operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前>", until="<今天>", count=25)`<br>辅以 `WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间；不依赖 `last30days` 替代 X 检索 |
 | 投资者社区（StockTwits / HN / YouTube / 新闻） | `dalton_community.last30days(operation="search", query="{COMPANY} {TICKER}", days=30, quick=True)` | 仅作近 30 天社区情绪与焦点证据 |
 | Reddit | **当前无通路** | 报告中**必须明写「Reddit 未覆盖」**，严禁伪造 UA/代理/cookie/RSS |
-| 新闻 / 监管 / 诉讼 / 做空报告 | `web_search(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
+| 新闻 / 监管 / 诉讼 / 做空报告 | `WebSearch(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
 <!-- DALTON_CAP:guidepoint -->| Guidepoint 专家访谈 | `dalton_guidepoint.search_library(query="{COMPANY} competitive position customer churn management execution", limit=8, params={"keywords": ["{TICKER}"]})` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；verbatim 引文 ≤20 词并附 `source_attribution.markdown`；无结果时放宽到行业/竞品查 1 次，仍无则写「Guidepoint 无覆盖」 |<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->- **数据源与检索方式（不绕过未覆盖平台）**：
 
 | 来源 | 检索调用 | 关键规则 |
 |---|---|---|
-| 员工口碑（Blind / Glassdoor / PayScale / Levels.fyi / WARN） | `web_search(query='"{COMPANY}" (Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前>", end_date="<今天>")`<br>需要读公开页面时调用 `WebFetch` | 记录公开可见评分、裁员记录与高频投诉词，每条附来源 URL |
-| X / Twitter | `x_search(query='"{COMPANY}" (fraud OR short OR "red flag")', from_date="<两年前>", to_date="<今天>")`<br>辅以 `web_search(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间 |
-| 投资者社区（StockTwits / HN / YouTube / 垂直论坛） | `web_search(query='"{COMPANY}" "{TICKER}" (StockTwits OR "Hacker News" OR "short thesis")', start_date="<近30天>", end_date="<今天>")` | 仅作近 30 天社区情绪与焦点证据 |
+| 员工口碑（Blind / Glassdoor / PayScale / Levels.fyi / WARN） | `WebSearch(query='"{COMPANY}" (Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前>", end_date="<今天>")`<br>需要读公开页面时调用 `WebFetch` | 记录公开可见评分、裁员记录与高频投诉词，每条附来源 URL |
+| X / Twitter | `x_search(query='"{COMPANY}" (fraud OR short OR "red flag")', from_date="<两年前>", to_date="<今天>")`<br>辅以 `WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间 |
+| 投资者社区（StockTwits / HN / YouTube / 垂直论坛） | `WebSearch(query='"{COMPANY}" "{TICKER}" (StockTwits OR "Hacker News" OR "short thesis")', start_date="<近30天>", end_date="<今天>")` | 仅作近 30 天社区情绪与焦点证据 |
 | Reddit | **当前无通路** | 报告中**必须明写「Reddit 未覆盖」**，严禁伪造 UA/代理/cookie/RSS |
-| 新闻 / 监管 / 诉讼 / 做空报告 | `web_search(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
-| 产业链与一线公开访谈 | `web_search(query='"{COMPANY}" (customer churn OR channel inventory OR former executive interview OR supply chain)', start_date="<两年前>", end_date="<今天>")` + `WebFetch` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；每条附来源 URL，无结果则写「公开一线访谈无覆盖」 |<!-- /DALTON_CAP -->
+| 新闻 / 监管 / 诉讼 / 做空报告 | `WebSearch(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
+| 产业链与一线公开访谈 | `WebSearch(query='"{COMPANY}" (customer churn OR channel inventory OR former executive interview OR supply chain)', start_date="<两年前>", end_date="<今天>")` + `WebFetch` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；每条附来源 URL，无结果则写「公开一线访谈无覆盖」 |<!-- /DALTON_CAP -->
 <!-- DALTON_CAP_ELSE -->- **Dalton 取数调用**：
 
 <!-- DALTON_CAP:researchdata_bridge -->```python
@@ -182,10 +182,10 @@ dalton_sec.list_filings(ticker="{TICKER}", forms="20-F", limit=2)
 <!-- DALTON_CAP:researchdata_bridge -->```python
 researchdata.finance(route="sec", operation="eight-k", ticker="{TICKER}", limit=20)
 researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="8-K", limit=20)
-web_search(query='"{COMPANY}" executive departure OR "CFO change" OR "board change"', start_date="<YYYY-MM-DD(两年前)>", end_date="<YYYY-MM-DD(今天)>")
+WebSearch(query='"{COMPANY}" executive departure OR "CFO change" OR "board change"', start_date="<YYYY-MM-DD(两年前)>", end_date="<YYYY-MM-DD(今天)>")
 ```<!-- DALTON_CAP_ELSE -->```python
 dalton_sec.list_filings(ticker="{TICKER}", forms="8-K", limit=20)
-web_search(query='"{COMPANY}" executive departure OR "CFO change" OR "board change"', start_date="<YYYY-MM-DD(两年前)>", end_date="<YYYY-MM-DD(今天)>")
+WebSearch(query='"{COMPANY}" executive departure OR "CFO change" OR "board change"', start_date="<YYYY-MM-DD(两年前)>", end_date="<YYYY-MM-DD(今天)>")
 ```<!-- /DALTON_CAP -->
 
 - **必查内容**：高管离任/新任清单（CFO、Chief Accounting Officer / Controller 变更为重大红旗）；董事会独立董事比例、审计委员会变更、激进投资人（activist investor）进入董事会；离职理由模式（如模糊的 "spend more time with family"、短期密集离职、新任高管集中来自同一关联背景）。
@@ -197,21 +197,21 @@ web_search(query='"{COMPANY}" executive departure OR "CFO change" OR "board chan
 | 来源 | Dalton 调用 | 关键规则 |
 |---|---|---|
 | Blind（免费） | `researchdata.community(route="employee", operation="blind", company="{COMPANY}", pages=2)`<br>`researchdata.community(route="employee", operation="summary", company="{COMPANY}", pages=40)` | Blind 第 31 条起正文为锁死占位文本（`body_locked: true`），只信评分与前 30 条；附原帖/聚合来源 URL |
-| Indeed / Glassdoor（付费） | **默认不开启** | 仅当用户明确要求时才可传 `allow_paid=True` 调用 `operation="indeed"` 或 `operation="glassdoor"`；否则可先用 `web_search` 查公开可见评分与公司主页 URL |
-| X / Twitter | `researchdata.community(route="x-timeline", operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前>", until="<今天>", count=25)`<br>辅以 `web_search(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间；不依赖 `last30days` 替代 X 检索 |
+| Indeed / Glassdoor（付费） | **默认不开启** | 仅当用户明确要求时才可传 `allow_paid=True` 调用 `operation="indeed"` 或 `operation="glassdoor"`；否则可先用 `WebSearch` 查公开可见评分与公司主页 URL |
+| X / Twitter | `researchdata.community(route="x-timeline", operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前>", until="<今天>", count=25)`<br>辅以 `WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间；不依赖 `last30days` 替代 X 检索 |
 | 投资者社区（StockTwits / HN / YouTube / 新闻） | `researchdata.community(route="last30days", operation="search", query="{COMPANY} {TICKER}", days=30, quick=True)` | 仅作近 30 天社区情绪与焦点证据 |
 | Reddit | **当前无通路** | 报告中**必须明写「Reddit 未覆盖」**，严禁伪造 UA/代理/cookie/RSS |
-| 新闻 / 监管 / 诉讼 / 做空报告 | `web_search(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
+| 新闻 / 监管 / 诉讼 / 做空报告 | `WebSearch(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
 <!-- DALTON_CAP:guidepoint -->| Guidepoint 专家访谈 | `dalton_guidepoint.search_library(query="{COMPANY} competitive position customer churn management execution", limit=8, params={"keywords": ["{TICKER}"]})` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；verbatim 引文 ≤20 词并附 `source_attribution.markdown`；无结果时放宽到行业/竞品查 1 次，仍无则写「Guidepoint 无覆盖」 |<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->- **数据源与检索方式（不绕过未覆盖平台）**：
 
 | 来源 | 检索调用 | 关键规则 |
 |---|---|---|
-| 员工口碑（Blind / Glassdoor / PayScale / Levels.fyi / WARN） | `web_search(query='"{COMPANY}" (Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前>", end_date="<今天>")`<br>需要读公开页面时调用 `WebFetch` | 记录公开可见评分、裁员记录与高频投诉词，每条附来源 URL |
-| X / Twitter | `x_search(query='"{COMPANY}" (fraud OR short OR "red flag")', from_date="<两年前>", to_date="<今天>")`<br>辅以 `web_search(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间 |
-| 投资者社区（StockTwits / HN / YouTube / 垂直论坛） | `web_search(query='"{COMPANY}" "{TICKER}" (StockTwits OR "Hacker News" OR "short thesis")', start_date="<近30天>", end_date="<今天>")` | 仅作近 30 天社区情绪与焦点证据 |
+| 员工口碑（Blind / Glassdoor / PayScale / Levels.fyi / WARN） | `WebSearch(query='"{COMPANY}" (Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前>", end_date="<今天>")`<br>需要读公开页面时调用 `WebFetch` | 记录公开可见评分、裁员记录与高频投诉词，每条附来源 URL |
+| X / Twitter | `x_search(query='"{COMPANY}" (fraud OR short OR "red flag")', from_date="<两年前>", to_date="<今天>")`<br>辅以 `WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间 |
+| 投资者社区（StockTwits / HN / YouTube / 垂直论坛） | `WebSearch(query='"{COMPANY}" "{TICKER}" (StockTwits OR "Hacker News" OR "short thesis")', start_date="<近30天>", end_date="<今天>")` | 仅作近 30 天社区情绪与焦点证据 |
 | Reddit | **当前无通路** | 报告中**必须明写「Reddit 未覆盖」**，严禁伪造 UA/代理/cookie/RSS |
-| 新闻 / 监管 / 诉讼 / 做空报告 | `web_search(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
-| 产业链与一线公开访谈 | `web_search(query='"{COMPANY}" (customer churn OR channel inventory OR former executive interview OR supply chain)', start_date="<两年前>", end_date="<今天>")` + `WebFetch` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；每条附来源 URL，无结果则写「公开一线访谈无覆盖」 |<!-- /DALTON_CAP -->
+| 新闻 / 监管 / 诉讼 / 做空报告 | `WebSearch(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
+| 产业链与一线公开访谈 | `WebSearch(query='"{COMPANY}" (customer churn OR channel inventory OR former executive interview OR supply chain)', start_date="<两年前>", end_date="<今天>")` + `WebFetch` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；每条附来源 URL，无结果则写「公开一线访谈无覆盖」 |<!-- /DALTON_CAP -->
 <!-- /DALTON_CAP -->
 ---
 

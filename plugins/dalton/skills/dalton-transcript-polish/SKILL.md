@@ -78,7 +78,7 @@ Company workspace context: .agents/skills/dalton-knowledge/SKILL.md + .agents/sk
 #### Step 1：收集元数据与公司名 P0 核对
 
 确认公司名称（或行业分类）、会议类型、会议日期（默认今天）、参与方。用户消息里已有的直接提取，不反复追问。
-**公司名核对是 P0**：转写常把公司名转错（如"讯策"→"迅策"、"潘提"→"Palantir"），整理前必须用 `web_search` 核实标准中文名、英文名与股票代码。
+**公司名核对是 P0**：转写常把公司名转错（如"讯策"→"迅策"、"潘提"→"Palantir"），整理前必须用 `WebSearch` 核实标准中文名、英文名与股票代码。
 
 #### Step 2：四阶段纪要整理
 

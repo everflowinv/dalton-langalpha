@@ -50,10 +50,10 @@ python3 .agents/skills/dalton-humanoid-robot-weekly/scripts/humanoid_robot_weekl
 
 每周覆盖 arXiv cs.RO 以及相关 cs.AI、cs.LG，OpenReview 上的 CoRL、ICRA、IROS、RSS、NeurIPS、ICML 机器人方向，DeepMind Robotics、NVIDIA Isaac、Physical Intelligence、Skild AI、TRI，以及 Stanford、Berkeley、CMU、MIT、NYU、UT Austin 相关实验室。关键词包括 vision-language-action、robot foundation model、whole-body control、dexterous manipulation、long-horizon、failure recovery、cross-embodiment、sim-to-real。候选按本周问题排序，不按热度排序。
 
-网页检索用 `web_search`。`start_date` 和 `end_date` 用计划窗口。`topic` 可传 `news`，当前实现会忽略它，结果还要再核对发布日期。
+网页检索用 `WebSearch`。`start_date` 和 `end_date` 用计划窗口。`topic` 可传 `news`，当前实现会忽略它，结果还要再核对发布日期。
 
 ```python
-web_search(query=QUERY, start_date=START_DATE, end_date=END_DATE, topic="news")
+WebSearch(query=QUERY, start_date=START_DATE, end_date=END_DATE, topic="news")
 ```
 
 计划里的 `web_search` 列表逐条执行，包括中文、日文、韩文和德文部署查询。

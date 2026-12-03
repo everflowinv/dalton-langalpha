@@ -38,7 +38,7 @@ dalton_alphaengine.search_library(query=NAME_ZH, start=START, end=END,
          limit=20, params={"sort": "relevance", "document_categories": ["foreign_report"]})
 dalton_guidepoint.search_library(query=QUERY, start=START, end=END,
                                  limit=30, params={"keywords": ["running shoe"], "recency_bias": 50})
-web_search(query=QUERY, start_date=START, end_date=END)
+WebSearch(query=QUERY, start_date=START, end_date=END)
 dalton_community.last30days(operation="search", query=QUERY, days=7,
           plan={"subqueries": [{"search_query": QUERY, "ranking_query": QUERY}]})
 dalton_sec.list_filings(ticker=TICKER, forms="8-K")
@@ -48,7 +48,7 @@ research(route="alphaengine", operation="search_library", query=NAME_ZH, start=S
          limit=20, params={"sort": "relevance", "document_categories": ["foreign_report"]})
 dalton_guidepoint.search_library(query=QUERY, start=START, end=END,
                                  limit=30, params={"keywords": ["running shoe"], "recency_bias": 50})
-web_search(query=QUERY, start_date=START, end_date=END)
+WebSearch(query=QUERY, start_date=START, end_date=END)
 community(route="last30days", operation="search", query=QUERY, days=7,
           plan={"subqueries": [{"search_query": QUERY, "ranking_query": QUERY}]})
 finance(route="sec", operation="list-filings", ticker=TICKER, form="8-K")

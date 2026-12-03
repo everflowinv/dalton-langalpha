@@ -21,7 +21,7 @@
 
 3. **名单筛选与多源检索**
    - 运行 `targets` 与 `sales_notes_search.py`，完成 27 家 Core、触发异动阈值的 Watch（命中 Watch）及持仓 Watch（Live Position 当前实盘持仓中的 EchoStar、D.R. Horton、唯品会）的内部库检索。
-   - 按技能要求顺序依次调用 AlphaEngine（外部研报与新闻数据库）、`web_search`（网页搜索）、`community`（社交平台接口：`x-timeline` X 平台检索与 `xueqiu` 雪球）获取数据。
+   - 按技能要求顺序依次调用 AlphaEngine（外部研报与新闻数据库）、`WebSearch`（网页搜索）、`community`（社交平台接口：`x-timeline` X 平台检索与 `xueqiu` 雪球）获取数据。
    - 若 AlphaEngine 达到日内额度上限（退出码 `3`），立即停止后续公司的 AlphaEngine 检索（不再重试 AlphaEngine），保留已完成公司的缓存，继续完成其余来源与成稿，并将未查公司完整记入飞书文档「口径与缺口」（雪球须写明近期帖子抽样范围，调用失败或无返回严禁写成「无讨论」）。
 
 4. **飞书文档生成、防重校验与断点续跑**

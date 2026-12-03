@@ -57,7 +57,7 @@ description: "无人值守的新能源与中概股周报：按35家公司取数�
 
 ```markdown
 - **判断：NA。**
-- NA（已查：AlphaEngine 研报/公告、内部库、web_search 中英文）
+- NA（已查：AlphaEngine 研报/公告、内部库、WebSearch 中英文）
 ```
 
 检索失败要写成检索失败，不要写成无更新。原版按 120 分钟安排。按 `.agents/skills/dalton-mark-weekly-newenergy/references/targets.json` 的公司分组顺序写作，每写完第 N 组，把整篇 `state/mark-weekly-news/runs/<saturday>/draft.md` 写回一次，并在过程说明里写 Batch N（第 N 组已完成）。
