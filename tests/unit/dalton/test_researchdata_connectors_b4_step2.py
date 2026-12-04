@@ -30,6 +30,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import http.client
 import importlib.util
@@ -5049,3 +5050,53 @@ async def test_r8_migrate_automation_merged_archive_rollback_with_plan_file(
             arch_merged, expected_plan=other_plan, report_dir=report_dir
         )
     assert not db_touched
+
+
+@pytest.mark.asyncio
+async def test_ai_finance_transport_maps_container_host_to_loopback_on_the_mac(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shared repo .env names `host.docker.internal:8951` for containers; the host-side
+    bridge must call loopback, as its other forwarders do (that name resolves through the
+    proxy's fake-IP DNS on the Mac and the call gets an empty reply)."""
+    import researchdata_bridge as rb
+
+    seen_urls: list[str] = []
+
+    async def _host_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        body = json.loads(request.content.decode("utf-8"))
+        envelope = {
+            "ok": True,
+            "status": "ok",
+            "executed": True,
+            "data": {"isError": False, "structuredContent": {"authenticated": True}},
+        }
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": json.dumps(envelope)}], "isError": False},
+            },
+        )
+
+    real_exists = rb.os.path.exists
+    monkeypatch.setattr(
+        rb.os.path, "exists", lambda p: False if p == "/.dockerenv" else real_exists(p)
+    )
+    cfg = rb.BridgeConfig()
+    cfg.admin_token = "admin-tok"
+    cfg.research_host_url = "http://host.docker.internal:8951"
+    cfg.research_host_token = "host-tok"
+    bridge = rb.ResearchDataBridge(cfg)
+    loop = asyncio.get_running_loop()
+    caller = {"user": "u", "workspace": "w", "thread": "t"}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_host_handler)) as fake_http:
+        bridge._research_host_http = fake_http
+        _set_state_env(monkeypatch, "b4_forwarding")
+        transport_fn = rb._ai_finance_transport(bridge, loop, caller)
+        with contextlib.suppress(Exception):
+            # Only the address matters here; the reply shape is covered by the test above.
+            await asyncio.to_thread(transport_fn, "auth_status", {}, 15.0)
+    assert seen_urls == ["http://127.0.0.1:8951/mcp/alphaengine"]
