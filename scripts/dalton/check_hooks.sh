@@ -380,6 +380,9 @@ ALLOWED_HOOKS=(
   # TEST-FLAKY-1: FilePanel Excel context test waits up to 5 s for the lazily
   # loaded range picker (FilePanel.excelContext.test.tsx).
   "test-flaky-1"
+  # TEST-ISOLATION: unit tests keep langchain_openai off real sockets and the team
+  # catalog lookup off the database (tests/unit/conftest.py, test_request_lock.py).
+  "test-isolation"
   # UI-MODEL-1: the thread composer holds a picked model as pending until the
   # server confirms it, instead of following a stale row reread (useThreadModel.ts).
   "ui-model-pick"

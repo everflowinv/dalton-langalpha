@@ -38,6 +38,7 @@ _TASK_COSTS_JSON_PATH = _MANIFEST_DIR / "task_costs.json"
 
 _CACHE_LOCK = threading.RLock()
 _COMPILED_BY_REVISION: OrderedDict[tuple[int, str, bool, str, bool], "CompiledCatalog"] = OrderedDict()
+_LAST_DB_CATALOG_BY_SCOPE: dict[tuple[str, bool], "CompiledCatalog"] = {}
 _HIGHEST_PREWARMED_REVISION: int = -1
 
 # Narrow routing/connection keys locked on PINNED_OVERLAY_MODEL_KEYS (e.g. grok-4.7-oauth).
@@ -675,23 +676,8 @@ def compile_catalog_from_payload(
     )
 
 
-def cache_compiled_catalog(compiled: CompiledCatalog) -> None:
-    """Insert ``compiled`` into the bounded per-worker LRU cache and update prewarm watermark."""
-    global _HIGHEST_PREWARMED_REVISION
-    cache_key = (
-        compiled.revision,
-        compiled.overlay_stamp,
-        compiled.oauth_sync_enabled,
-        compiled.legacy_retired_fingerprint,
-        compiled.from_db,
-    )
-    with _CACHE_LOCK:
-        _COMPILED_BY_REVISION[cache_key] = compiled
-        _COMPILED_BY_REVISION.move_to_end(cache_key)
-        while len(_COMPILED_BY_REVISION) > COMPILED_CATALOG_CACHE_MAXSIZE:
-            _COMPILED_BY_REVISION.popitem(last=False)
-        if compiled.from_db and compiled.revision > _HIGHEST_PREWARMED_REVISION:
-            _HIGHEST_PREWARMED_REVISION = compiled.revision
+def _refresh_dependent_caches(compiled: CompiledCatalog) -> None:
+    """Propagate ``compiled`` to downstream LLM env-name and deployment-credential caches."""
     try:
         from src.dalton.settings import refresh_catalog_llm_secret_env_names
 
@@ -708,11 +694,75 @@ def cache_compiled_catalog(compiled: CompiledCatalog) -> None:
         pass
 
 
+def _sync_db_catalog_on_cache_hit(cached: CompiledCatalog) -> CompiledCatalog:
+    """Promote ``cached`` to the scope's last-DB pointer when strictly newer and keep dependents aligned."""
+    global _HIGHEST_PREWARMED_REVISION
+    if not cached.from_db:
+        return cached
+    scope_key = (cached.overlay_stamp, cached.oauth_sync_enabled)
+    should_refresh_dependents = False
+    with _CACHE_LOCK:
+        existing_last = _LAST_DB_CATALOG_BY_SCOPE.get(scope_key)
+        if existing_last is None or cached.revision > existing_last.revision:
+            _LAST_DB_CATALOG_BY_SCOPE[scope_key] = cached
+            should_refresh_dependents = True
+            if cached.revision > _HIGHEST_PREWARMED_REVISION:
+                _HIGHEST_PREWARMED_REVISION = cached.revision
+    if should_refresh_dependents:
+        _refresh_dependent_caches(cached)
+    return cached
+
+
+def cache_compiled_catalog(compiled: CompiledCatalog) -> None:
+    """Insert ``compiled`` into the bounded per-worker LRU cache and update prewarm watermark."""
+    global _HIGHEST_PREWARMED_REVISION
+    cache_key = (
+        compiled.revision,
+        compiled.overlay_stamp,
+        compiled.oauth_sync_enabled,
+        compiled.legacy_retired_fingerprint,
+        compiled.from_db,
+    )
+    scope_key = (compiled.overlay_stamp, compiled.oauth_sync_enabled)
+    with _CACHE_LOCK:
+        existing_last = _LAST_DB_CATALOG_BY_SCOPE.get(scope_key)
+        has_db_entry = existing_last is not None or any(
+            c.from_db
+            and c.overlay_stamp == compiled.overlay_stamp
+            and c.oauth_sync_enabled == compiled.oauth_sync_enabled
+            for c in _COMPILED_BY_REVISION.values()
+        )
+        if compiled.from_db:
+            if existing_last is None or compiled.revision > existing_last.revision:
+                _LAST_DB_CATALOG_BY_SCOPE[scope_key] = compiled
+                should_refresh_dependents = True
+            else:
+                # Out-of-order older (or already-superseded) DB revision must never
+                # regress the last-DB pointer or downstream credential caches.
+                should_refresh_dependents = False
+        else:
+            should_refresh_dependents = not has_db_entry
+        _COMPILED_BY_REVISION[cache_key] = compiled
+        if should_refresh_dependents:
+            _COMPILED_BY_REVISION.move_to_end(cache_key)
+        else:
+            # Never let a factory-only fallback or stale revision shadow a newer DB catalog.
+            _COMPILED_BY_REVISION.move_to_end(cache_key, last=False)
+        while len(_COMPILED_BY_REVISION) > COMPILED_CATALOG_CACHE_MAXSIZE:
+            _COMPILED_BY_REVISION.popitem(last=False)
+        if compiled.from_db and compiled.revision > _HIGHEST_PREWARMED_REVISION:
+            _HIGHEST_PREWARMED_REVISION = compiled.revision
+    if not should_refresh_dependents:
+        return
+    _refresh_dependent_caches(compiled)
+
+
 def invalidate_compiled_catalog_cache() -> None:
     """Clear the process-local compiled catalog cache, dependent caches, and prewarm watermark."""
     global _HIGHEST_PREWARMED_REVISION
     with _CACHE_LOCK:
         _COMPILED_BY_REVISION.clear()
+        _LAST_DB_CATALOG_BY_SCOPE.clear()
         _HIGHEST_PREWARMED_REVISION = -1
     try:
         from src.llms.llm import LLM
@@ -797,10 +847,27 @@ def _extra_readonly_retired_for_failed(
     return set(last_known_legacy_retired) | extract_disk_legacy_retired_readonly()
 
 
+def _get_last_db_cached(stamp: str, oauth_on: bool) -> CompiledCatalog | None:
+    """Return the most recently loaded DB-backed ``CompiledCatalog`` for ``(stamp, oauth_on)``."""
+    with _CACHE_LOCK:
+        last = _LAST_DB_CATALOG_BY_SCOPE.get((stamp, oauth_on))
+        if last is not None:
+            return last
+        for cached in reversed(_COMPILED_BY_REVISION.values()):
+            if (
+                cached.from_db
+                and cached.oauth_sync_enabled == oauth_on
+                and cached.overlay_stamp == stamp
+            ):
+                return cached
+    return None
+
+
 async def get_compiled_catalog_async(
     *,
     conn: Any = None,
     force_reload: bool = False,
+    fail_on_db_error: bool = False,
 ) -> CompiledCatalog:
     """Confirm current revision from PostgreSQL and return its cached/compiled ``CompiledCatalog``."""
     from src.dalton.database.team_model_catalog import (
@@ -814,12 +881,25 @@ async def get_compiled_catalog_async(
     stamp = current_overlay_stamp(force=False) or "-"
 
     head: dict[str, Any] | None = None
+    head_error: Exception | None = None
     try:
         head = await get_catalog_head(conn=conn)
     except Exception as exc:
-        logger.debug("[team_model_catalog] DB head check unavailable; using rev 0 baseline: %s", exc)
+        head_error = exc
+        logger.debug("[team_model_catalog] DB head check unavailable: %s", exc)
 
     if head is None:
+        if head_error is not None:
+            last_db = _get_last_db_cached(stamp, oauth_on)
+            if last_db is not None:
+                logger.warning(
+                    "[team_model_catalog] DB head check failed transiently (%s); retaining cached DB catalog rev %d",
+                    type(head_error).__name__,
+                    last_db.revision,
+                )
+                return last_db
+            if fail_on_db_error:
+                raise head_error
         legacy_fp = _compute_retired_fingerprint("not_applicable", [])
         if not force_reload:
             cached = _get_cached(0, stamp, oauth_on, legacy_fp, from_db=False)
@@ -849,9 +929,22 @@ async def get_compiled_catalog_async(
     if not force_reload:
         cached = _get_cached(rev, stamp, oauth_on, legacy_fp, from_db=True)
         if cached is not None:
-            return cached
+            return _sync_db_catalog_on_cache_hit(cached)
 
-    row = await get_catalog_row(conn=conn)
+    try:
+        row = await get_catalog_row(conn=conn)
+    except Exception as exc:
+        last_db = _get_last_db_cached(stamp, oauth_on)
+        if last_db is not None:
+            logger.warning(
+                "[team_model_catalog] DB row fetch failed transiently (%s); retaining cached DB catalog rev %d",
+                type(exc).__name__,
+                last_db.revision,
+            )
+            return last_db
+        if fail_on_db_error:
+            raise
+        row = None
     if row is None:
         fallback_fp = _compute_retired_fingerprint("not_applicable", [])
         if not force_reload:
@@ -883,9 +976,9 @@ async def get_compiled_catalog_async(
             pass
     row_legacy_fp = _compute_retired_fingerprint(row_status, row_known_retired, row_extra_readonly)
     if not force_reload:
-        cached = _get_cached(row_rev, stamp, oauth_on, row_legacy_fp)
+        cached = _get_cached(row_rev, stamp, oauth_on, row_legacy_fp, from_db=True)
         if cached is not None:
-            return cached
+            return _sync_db_catalog_on_cache_hit(cached)
 
     payload = row.get("payload") or empty_catalog_payload()
     compiled = compile_catalog_from_payload(
@@ -902,36 +995,72 @@ async def get_compiled_catalog_async(
 
 
 def get_cached_compiled_catalog_no_io() -> CompiledCatalog | None:
-    """Return the most recently compiled catalog in worker memory with zero DB or network I/O."""
+    """Return the most recently compiled catalog in worker memory with zero DB or network I/O.
+
+    Always prefers a DB-backed (``from_db=True``) catalog over a factory-only
+    fallback (``from_db=False``) so transient fallback compilations cannot
+    re-expose providers delisted by the team catalog.
+    """
     from src.dalton.llm.overlay import _is_native_oauth_sync_enabled, current_overlay_stamp
 
     oauth_on = _is_native_oauth_sync_enabled()
     stamp = current_overlay_stamp(force=False) or "-"
+    fallback: CompiledCatalog | None = None
     with _CACHE_LOCK:
+        last_db = _LAST_DB_CATALOG_BY_SCOPE.get((stamp, oauth_on))
+        if last_db is not None:
+            return last_db
         for cached in reversed(_COMPILED_BY_REVISION.values()):
             if cached.oauth_sync_enabled == oauth_on and cached.overlay_stamp == stamp:
-                return cached
-    return None
+                if cached.from_db:
+                    return cached
+                if fallback is None:
+                    fallback = cached
+    return fallback
 
 
 def get_compiled_catalog_sync(
-    *, force_reload: bool = False, allow_db: bool = True
+    *,
+    force_reload: bool = False,
+    allow_db: bool = True,
+    fail_on_db_error: bool = False,
 ) -> CompiledCatalog:
     """Synchronous PG-confirmed catalog lookup for sync call sites (e.g. ``LLM.get_model_config``)."""
-    from src.dalton.database.team_model_catalog import get_catalog_head_sync, get_catalog_row_sync
+    from src.dalton.database.team_model_catalog import (
+        get_catalog_head_sync,
+        get_catalog_row_sync,
+        is_conversation_db_pool_open,
+    )
     from src.dalton.llm.overlay import _is_native_oauth_sync_enabled, current_overlay_stamp
 
     oauth_on = _is_native_oauth_sync_enabled()
     stamp = current_overlay_stamp(force=False) or "-"
 
     head: dict[str, Any] | None = None
+    head_error: Exception | None = None
     if allow_db:
         try:
             head = get_catalog_head_sync()
         except Exception as exc:
+            head_error = exc
             logger.debug("[team_model_catalog] sync DB head check skipped: %s", exc)
 
     if head is None:
+        if head_error is not None:
+            last_db = _get_last_db_cached(stamp, oauth_on)
+            if last_db is not None:
+                logger.warning(
+                    "[team_model_catalog] sync DB head check failed transiently (%s); retaining cached DB catalog rev %d",
+                    type(head_error).__name__,
+                    last_db.revision,
+                )
+                return last_db
+            if fail_on_db_error:
+                raise head_error
+        if not allow_db or not is_conversation_db_pool_open():
+            last_db = _get_last_db_cached(stamp, oauth_on)
+            if last_db is not None:
+                return last_db
         if not allow_db and not force_reload:
             in_mem = get_cached_compiled_catalog_no_io()
             if in_mem is not None:
@@ -960,9 +1089,22 @@ def get_compiled_catalog_sync(
     if not force_reload:
         cached = _get_cached(rev, stamp, oauth_on, legacy_fp, from_db=True)
         if cached is not None:
-            return cached
+            return _sync_db_catalog_on_cache_hit(cached)
 
-    row = get_catalog_row_sync()
+    try:
+        row = get_catalog_row_sync()
+    except Exception as exc:
+        last_db = _get_last_db_cached(stamp, oauth_on)
+        if last_db is not None:
+            logger.warning(
+                "[team_model_catalog] sync DB row fetch failed transiently (%s); retaining cached DB catalog rev %d",
+                type(exc).__name__,
+                last_db.revision,
+            )
+            return last_db
+        if fail_on_db_error:
+            raise
+        row = None
     if row is None:
         fallback_fp = _compute_retired_fingerprint("not_applicable", [])
         if not force_reload:
@@ -989,9 +1131,9 @@ def get_compiled_catalog_sync(
     row_extra_readonly = _extra_readonly_retired_for_failed(row_status, row_known_retired)
     row_legacy_fp = _compute_retired_fingerprint(row_status, row_known_retired, row_extra_readonly)
     if not force_reload:
-        cached = _get_cached(row_rev, stamp, oauth_on, row_legacy_fp)
+        cached = _get_cached(row_rev, stamp, oauth_on, row_legacy_fp, from_db=True)
         if cached is not None:
-            return cached
+            return _sync_db_catalog_on_cache_hit(cached)
 
     payload = row.get("payload") or empty_catalog_payload()
     compiled = compile_catalog_from_payload(

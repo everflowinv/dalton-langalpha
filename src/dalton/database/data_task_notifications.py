@@ -93,6 +93,9 @@ class AuthorizedDataTaskTarget:
     create_outer_row: bool = True
     thread_id: str | None = None
     workspace_id: str | None = None
+    ops_notify_source: bool = False
+    is_failure_alert: bool = False
+    outer_channel: str = ""
 
 
 def build_data_task_item_delivery_key(
@@ -101,11 +104,18 @@ def build_data_task_item_delivery_key(
     platform: str,
     recipient_id: str,
     item_index: int,
+    key_scope: str | None = None,
 ) -> str:
     """Construct the deterministic ``dalton_channel_deliveries`` key for one ordered report item."""
     norm_run_id = normalize_run_uuid(run_id)
     cleaned_platform = str(platform or "").strip().lower()
     cleaned_recipient = str(recipient_id or "").strip()
+    cleaned_scope = str(key_scope or "").strip()
+    if cleaned_scope:
+        return (
+            f"data_task:{norm_run_id}:{cleaned_platform}:{cleaned_recipient}"
+            f":{cleaned_scope}:item:{int(item_index)}"
+        )
     return f"data_task:{norm_run_id}:{cleaned_platform}:{cleaned_recipient}:item:{int(item_index)}"
 
 
@@ -457,6 +467,9 @@ def _authorized_target_from_report(decision: Mapping[str, Any]) -> AuthorizedDat
         create_outer_row=False,
         thread_id=thread_id,
         workspace_id=workspace_id,
+        ops_notify_source=bool(decision.get("ops_notify_source")),
+        is_failure_alert=bool(decision.get("is_failure_alert")),
+        outer_channel=str(decision.get("outer_channel") or "").strip().lower(),
     )
 
 
@@ -466,6 +479,7 @@ async def _authorize_saved_report_in_tx(
     *,
     execution_id: str,
     target: str,
+    delivery_source: str | None = None,
     resolve_enabled_fn: Callable[[str | None], Awaitable[bool]] | None = None,
     resolve_overrides_fn: Callable[[str | None], Awaitable[dict[str, bool]]] | None = None,
     resolve_targets_fn: Callable[[str | None], Awaitable[list[str]]] | None = None,
@@ -480,6 +494,7 @@ async def _authorize_saved_report_in_tx(
         conn,
         execution_id=execution_id,
         target=target,
+        delivery_source=delivery_source,
         **_report_resolver_kwargs(
             resolve_enabled_fn=resolve_enabled_fn,
             resolve_overrides_fn=resolve_overrides_fn,
@@ -508,6 +523,7 @@ async def _authorize_run_and_target_in_tx(
     target: str,
     path_map: DataTaskPathMap | None = None,
     require_plan: bool = True,
+    delivery_source: str | None = None,
     resolve_enabled_fn: Callable[[str | None], Awaitable[bool]] | None = None,
     resolve_overrides_fn: Callable[[str | None], Awaitable[dict[str, bool]]] | None = None,
     resolve_targets_fn: Callable[[str | None], Awaitable[list[str]]] | None = None,
@@ -548,6 +564,7 @@ async def _authorize_run_and_target_in_tx(
         conn,
         execution_id=norm_run_id,
         target=cleaned_target,
+        delivery_source=delivery_source,
         resolve_enabled_fn=resolve_enabled_fn,
         resolve_overrides_fn=resolve_overrides_fn,
         resolve_targets_fn=resolve_targets_fn,
@@ -1040,12 +1057,16 @@ async def _persist_reconcile_identity_on_outer_delivery(
     target_kind: str = "",
     raw_ident: str = "",
     create_missing: bool = True,
+    outer_channel: str = "",
+    is_failure_alert: bool = False,
+    ops_notify_source: bool = False,
 ) -> OuterIdentityEnforcementResult:
     """Atomically verify and stamp original recipient and ordered item keys on `dalton_notify_deliveries`."""
     cleaned_recipient = str(recipient_id or "").strip()
     cleaned_canon = str(canonical_target_address or "").strip()
     cleaned_req = str(requested_target or "").strip()
     cleaned_platform = str(platform or "").strip().lower()
+    eff_outer_channel = str(outer_channel or "").strip().lower() or cleaned_platform
     if not delivery_keys or not cleaned_recipient or not cleaned_canon or not cleaned_platform:
         return OuterIdentityEnforcementResult(
             ok=False,
@@ -1083,7 +1104,7 @@ async def _persist_reconcile_identity_on_outer_delivery(
         ORDER BY target ASC, delivery_id ASC
         FOR UPDATE
         """,
-        (run_id, cleaned_platform),
+        (run_id, eff_outer_channel),
     )
     fetched_rows = await cur.fetchall()
     if not isinstance(fetched_rows, list):
@@ -1103,12 +1124,16 @@ async def _persist_reconcile_identity_on_outer_delivery(
     existing_item_rows = await cur.fetchall()
     if isinstance(existing_item_rows, list):
         allowed_key_set = set(delivery_keys)
+        allow_holder_uid_mismatch = bool(ops_notify_source and cleaned_platform == "weixin")
         for ir in existing_item_rows:
             if not isinstance(ir, Mapping):
                 continue
             ir_uid = str(ir.get("user_id") or "").strip()
             ir_key = str(ir.get("delivery_key") or "").strip()
-            if (owner_user_id and ir_uid and ir_uid != owner_user_id) or (
+            ir_is_alert_key = ":failure_alert:item:" in ir_key
+            if ir_is_alert_key != bool(is_failure_alert):
+                continue
+            if (not allow_holder_uid_mismatch and owner_user_id and ir_uid and ir_uid != owner_user_id) or (
                 ir_key and ir_key not in allowed_key_set
             ):
                 return OuterIdentityEnforcementResult(
@@ -1329,6 +1354,7 @@ async def authorize_data_task_notification_plan(
     target: str,
     path_map: DataTaskPathMap | None = None,
     conn: Any = None,
+    delivery_source: str | None = None,
     resolve_enabled_fn: Callable[[str | None], Awaitable[bool]] | None = None,
     resolve_overrides_fn: Callable[[str | None], Awaitable[dict[str, bool]]] | None = None,
     resolve_targets_fn: Callable[[str | None], Awaitable[list[str]]] | None = None,
@@ -1348,6 +1374,7 @@ async def authorize_data_task_notification_plan(
                     target=target,
                     path_map=path_map,
                     require_plan=True,
+                    delivery_source=delivery_source,
                     resolve_enabled_fn=resolve_enabled_fn,
                     resolve_overrides_fn=resolve_overrides_fn,
                     resolve_targets_fn=resolve_targets_fn,
@@ -1362,12 +1389,18 @@ async def authorize_data_task_notification_plan(
                         "message": auth.deny_message,
                     }
 
+                key_scope = (
+                    "failure_alert"
+                    if (auth.is_failure_alert and auth.outer_channel.endswith(":failure_alert"))
+                    else None
+                )
                 delivery_keys = [
                     build_data_task_item_delivery_key(
                         run_id=auth.run_id,
                         platform=auth.platform,
                         recipient_id=auth.recipient_id,
                         item_index=item.item_index,
+                        key_scope=key_scope,
                     )
                     for item in auth.plan.items
                 ]
@@ -1383,6 +1416,9 @@ async def authorize_data_task_notification_plan(
                     recipient_id=auth.recipient_id,
                     delivery_keys=delivery_keys,
                     create_missing=auth.create_outer_row,
+                    outer_channel=auth.outer_channel or auth.platform,
+                    is_failure_alert=bool(key_scope == "failure_alert"),
+                    ops_notify_source=auth.ops_notify_source,
                 )
                 if not identity_outcome.ok:
                     return {
@@ -1553,6 +1589,11 @@ async def authorize_and_claim_data_task_delivery(
                             "is_current": False,
                         }
 
+                claim_delivery_source = (
+                    "automation_report_failure_alert"
+                    if ":failure_alert:item:" in cleaned_key
+                    else None
+                )
                 auth = await _authorize_run_and_target_in_tx(
                     cur,
                     owned_conn,
@@ -1560,6 +1601,7 @@ async def authorize_and_claim_data_task_delivery(
                     target=cleaned_target,
                     path_map=path_map,
                     require_plan=True,
+                    delivery_source=claim_delivery_source,
                     resolve_enabled_fn=resolve_enabled_fn,
                     resolve_overrides_fn=resolve_overrides_fn,
                     resolve_targets_fn=resolve_targets_fn,
@@ -1574,12 +1616,18 @@ async def authorize_and_claim_data_task_delivery(
                         "message": auth.deny_message,
                     }
 
+                key_scope = (
+                    "failure_alert"
+                    if (auth.is_failure_alert and auth.outer_channel.endswith(":failure_alert"))
+                    else None
+                )
                 ordered_expected_keys = [
                     build_data_task_item_delivery_key(
                         run_id=auth.run_id,
                         platform=auth.platform,
                         recipient_id=auth.recipient_id,
                         item_index=item.item_index,
+                        key_scope=key_scope,
                     )
                     for item in auth.plan.items
                 ]
@@ -1604,6 +1652,9 @@ async def authorize_and_claim_data_task_delivery(
                     recipient_id=auth.recipient_id,
                     delivery_keys=ordered_expected_keys,
                     create_missing=auth.create_outer_row,
+                    outer_channel=auth.outer_channel or auth.platform,
+                    is_failure_alert=bool(key_scope == "failure_alert"),
+                    ops_notify_source=auth.ops_notify_source,
                 )
                 if not identity_outcome.ok:
                     return {
@@ -1620,6 +1671,7 @@ async def authorize_and_claim_data_task_delivery(
                 wx_recipient_id: str | None = None
                 wx_ctx_token: str | None = None
                 wx_ctx_version: int | None = None
+                wx_delivery_user_id: str = auth.owner_user_id
                 if auth.platform == "weixin":
                     if gateway_epoch is not None or require_gateway_epoch:
                         await wx_db.verify_gateway_epoch_in_tx(
@@ -1635,66 +1687,136 @@ async def authorize_and_claim_data_task_delivery(
                     )
                     from src.server.database.encryption import get_encryption_key
 
-                    roster = await check_team_member_status_live(
-                        auth.owner_user_id, conn=owned_conn
-                    )
-                    if roster == "lookup_error":
-                        from fastapi import HTTPException
-
-                        raise HTTPException(
-                            status_code=503,
-                            detail={
-                                "code": "roster_lookup_error",
-                                "retryable": True,
-                                "message": "Unable to verify team membership right now.",
-                            },
+                    if auth.ops_notify_source:
+                        await cur.execute(
+                            """
+                            SELECT account_id::text AS account_id, user_id, ilink_bot_id,
+                                   bot_generation, ilink_user_id, status
+                            FROM dalton_channel_weixin_accounts
+                            WHERE status = 'active'
+                              AND ilink_user_id = %s
+                            ORDER BY updated_at DESC, account_id ASC
+                            FOR KEY SHARE
+                            """,
+                            (str(auth.recipient_id),),
                         )
-                    if roster != "active":
-                        return {
-                            "claim_status": "denied",
-                            "status": "failed",
-                            "code": "member_not_in_roster",
-                            "message": "Owner is no longer in the team roster.",
-                        }
-                    await cur.execute(
-                        "SELECT enabled, allow_external FROM dalton_channel_weixin_config WHERE singleton_id = 1"
-                    )
-                    cfg_row = await cur.fetchone()
-                    user_tier = await get_user_tier(auth.owner_user_id)
-                    acc_ok, acc_deny = evaluate_weixin_member_access(
-                        user_tier,
-                        channel_enabled=bool(cfg_row["enabled"]) if cfg_row else True,
-                        db_allow_external=cfg_row["allow_external"] if cfg_row else None,
-                    )
-                    if not acc_ok:
-                        return {
-                            "claim_status": "denied",
-                            "status": "failed",
-                            "code": acc_deny or "weixin_channel_disabled",
-                            "message": "Weixin channel is disabled for this member.",
-                        }
-                    await cur.execute(
-                        """
-                        SELECT account_id::text AS account_id, ilink_bot_id,
-                               bot_generation, ilink_user_id, status
-                        FROM dalton_channel_weixin_accounts
-                        WHERE user_id = %s AND status = 'active'
-                        FOR KEY SHARE
-                        """,
-                        (auth.owner_user_id,),
-                    )
-                    wx_acc = await cur.fetchone()
-                    if (
-                        not wx_acc
-                        or str(wx_acc.get("ilink_user_id") or "").strip()
-                        != str(auth.recipient_id)
-                    ):
-                        return {
-                            "claim_status": "denied",
-                            "status": "failed",
-                            "code": "not_linked",
-                            "message": "Owner has no matching active Weixin account.",
-                        }
+                        wx_acc = await cur.fetchone()
+                        if not wx_acc:
+                            return {
+                                "claim_status": "denied",
+                                "status": "failed",
+                                "code": "not_linked",
+                                "message": "No active Weixin account matches this global ops notify target.",
+                            }
+                        wx_holder_uid = str(wx_acc.get("user_id") or "").strip()
+                        await cur.execute(
+                            "SELECT enabled, allow_external FROM dalton_channel_weixin_config WHERE singleton_id = 1"
+                        )
+                        cfg_row = await cur.fetchone()
+                        if wx_holder_uid:
+                            wx_delivery_user_id = wx_holder_uid
+                            roster = await check_team_member_status_live(
+                                wx_holder_uid, conn=owned_conn
+                            )
+                            if roster == "lookup_error":
+                                from fastapi import HTTPException
+
+                                raise HTTPException(
+                                    status_code=503,
+                                    detail={
+                                        "code": "roster_lookup_error",
+                                        "retryable": True,
+                                        "message": "Unable to verify team membership right now.",
+                                    },
+                                )
+                            if roster != "active":
+                                return {
+                                    "claim_status": "denied",
+                                    "status": "failed",
+                                    "code": "member_not_in_roster",
+                                    "message": "Weixin account holder is no longer in the team roster.",
+                                }
+                            holder_tier = await get_user_tier(wx_holder_uid)
+                            acc_ok, acc_deny = evaluate_weixin_member_access(
+                                holder_tier,
+                                channel_enabled=bool(cfg_row["enabled"]) if cfg_row else True,
+                                db_allow_external=cfg_row["allow_external"] if cfg_row else None,
+                            )
+                            if not acc_ok:
+                                return {
+                                    "claim_status": "denied",
+                                    "status": "failed",
+                                    "code": acc_deny or "weixin_channel_disabled",
+                                    "message": "Weixin channel is disabled for this member.",
+                                }
+                        elif cfg_row is not None and not bool(cfg_row["enabled"]):
+                            return {
+                                "claim_status": "denied",
+                                "status": "failed",
+                                "code": "weixin_channel_disabled",
+                                "message": "Weixin channel is disabled.",
+                            }
+                    else:
+                        roster = await check_team_member_status_live(
+                            auth.owner_user_id, conn=owned_conn
+                        )
+                        if roster == "lookup_error":
+                            from fastapi import HTTPException
+
+                            raise HTTPException(
+                                status_code=503,
+                                detail={
+                                    "code": "roster_lookup_error",
+                                    "retryable": True,
+                                    "message": "Unable to verify team membership right now.",
+                                },
+                            )
+                        if roster != "active":
+                            return {
+                                "claim_status": "denied",
+                                "status": "failed",
+                                "code": "member_not_in_roster",
+                                "message": "Owner is no longer in the team roster.",
+                            }
+                        await cur.execute(
+                            "SELECT enabled, allow_external FROM dalton_channel_weixin_config WHERE singleton_id = 1"
+                        )
+                        cfg_row = await cur.fetchone()
+                        user_tier = await get_user_tier(auth.owner_user_id)
+                        acc_ok, acc_deny = evaluate_weixin_member_access(
+                            user_tier,
+                            channel_enabled=bool(cfg_row["enabled"]) if cfg_row else True,
+                            db_allow_external=cfg_row["allow_external"] if cfg_row else None,
+                        )
+                        if not acc_ok:
+                            return {
+                                "claim_status": "denied",
+                                "status": "failed",
+                                "code": acc_deny or "weixin_channel_disabled",
+                                "message": "Weixin channel is disabled for this member.",
+                            }
+                        await cur.execute(
+                            """
+                            SELECT account_id::text AS account_id, ilink_bot_id,
+                                   bot_generation, ilink_user_id, status
+                            FROM dalton_channel_weixin_accounts
+                            WHERE user_id = %s AND status = 'active'
+                            FOR KEY SHARE
+                            """,
+                            (auth.owner_user_id,),
+                        )
+                        wx_acc = await cur.fetchone()
+                        if (
+                            not wx_acc
+                            or str(wx_acc.get("ilink_user_id") or "").strip()
+                            != str(auth.recipient_id)
+                        ):
+                            return {
+                                "claim_status": "denied",
+                                "status": "failed",
+                                "code": "not_linked",
+                                "message": "Owner has no matching active Weixin account.",
+                            }
                     wx_account_id = str(wx_acc["account_id"])
                     wx_bot_id = str(wx_acc["ilink_bot_id"])
                     wx_bot_gen = int(wx_acc["bot_generation"])
@@ -1737,6 +1859,7 @@ async def authorize_and_claim_data_task_delivery(
                         )
                         VALUES (%s, 'data_task', %s, NULL, %s, %s::uuid, FALSE, %s, %s, %s, 'in_flight', %s, 0, '[]'::jsonb, '[]'::jsonb, %s::uuid, %s, %s, %s, NOW(), NOW())
                         ON CONFLICT (delivery_key) DO UPDATE SET
+                            user_id = EXCLUDED.user_id,
                             status = 'in_flight',
                             total_chunks = EXCLUDED.total_chunks,
                             weixin_account_id = EXCLUDED.weixin_account_id,
@@ -1749,7 +1872,7 @@ async def authorize_and_claim_data_task_delivery(
                         """,
                         (
                             cleaned_key,
-                            auth.owner_user_id,
+                            wx_delivery_user_id,
                             auth.run_id,
                             auth.run_id,
                             bool(has_non_empty_text),
@@ -2095,6 +2218,7 @@ async def _resolve_reconcile_recipient_identity(
     raw_ident: str,
     expected_count: int,
     payload: Mapping[str, Any] | None = None,
+    key_scope: str | None = None,
 ) -> tuple[str, str, list[str]] | None:
     """Resolve immutable `(canonical_target_address, recipient_id, expected_keys)` without querying current bindings.
 
@@ -2139,6 +2263,7 @@ async def _resolve_reconcile_recipient_identity(
                     platform=platform,
                     recipient_id=persisted_recipient,
                     item_index=idx,
+                    key_scope=key_scope,
                 )
                 for idx in range(expected_count)
             ]
@@ -2159,6 +2284,7 @@ async def _resolve_reconcile_recipient_identity(
                 platform=platform,
                 recipient_id=recipient_id,
                 item_index=idx,
+                key_scope=key_scope,
             )
             for idx in range(expected_count)
         ]
@@ -2264,12 +2390,21 @@ async def reconcile_single_data_task_delivery_row(
     if parsed_target is None:
         return False
     platform, target_kind, raw_ident = parsed_target
-    if platform != channel:
+    is_failure_alert_channel = channel.endswith(":failure_alert")
+    base_channel = channel.split(":", 1)[0] if is_failure_alert_channel else channel
+    if platform != base_channel:
         return False
 
     expected_count = _derive_expected_item_count_from_persisted_payload(payload)
     if expected_count is None or expected_count <= 0:
         return False
+
+    key_scope = "failure_alert" if is_failure_alert_channel else None
+    is_ops_weixin = (
+        platform == "weixin"
+        and isinstance(payload, Mapping)
+        and str(payload.get("failure_targets_source") or "").strip() == "ops_settings"
+    )
 
     eff_uncertain_codes = (
         list(uncertain_codes)
@@ -2290,30 +2425,50 @@ async def reconcile_single_data_task_delivery_row(
                         raw_ident=raw_ident,
                         expected_count=expected_count,
                         payload=payload,
+                        key_scope=key_scope,
                     )
                     if resolved_ident is None:
                         return False
                     canonical_target_address, _recipient_id, expected_keys = resolved_ident
 
-                    await cur.execute(
-                        """
-                        SELECT delivery_key, status
-                        FROM dalton_channel_deliveries
-                        WHERE delivery_key = ANY(%s)
-                          AND kind = 'data_task'
-                          AND run_id = %s
-                          AND user_id = %s
-                          AND platform = %s
-                          AND target_address = %s
-                        """,
-                        (
-                            expected_keys,
-                            norm_run_id,
-                            owner_user_id,
-                            platform,
-                            canonical_target_address,
-                        ),
-                    )
+                    if is_ops_weixin:
+                        await cur.execute(
+                            """
+                            SELECT delivery_key, status
+                            FROM dalton_channel_deliveries
+                            WHERE delivery_key = ANY(%s)
+                              AND kind = 'data_task'
+                              AND run_id = %s
+                              AND platform = %s
+                              AND target_address = %s
+                            """,
+                            (
+                                expected_keys,
+                                norm_run_id,
+                                platform,
+                                canonical_target_address,
+                            ),
+                        )
+                    else:
+                        await cur.execute(
+                            """
+                            SELECT delivery_key, status
+                            FROM dalton_channel_deliveries
+                            WHERE delivery_key = ANY(%s)
+                              AND kind = 'data_task'
+                              AND run_id = %s
+                              AND user_id = %s
+                              AND platform = %s
+                              AND target_address = %s
+                            """,
+                            (
+                                expected_keys,
+                                norm_run_id,
+                                owner_user_id,
+                                platform,
+                                canonical_target_address,
+                            ),
+                        )
                     item_rows = await cur.fetchall()
 
             status_by_key = {
@@ -2332,25 +2487,44 @@ async def reconcile_single_data_task_delivery_row(
                         "SELECT pg_advisory_xact_lock(hashtext(%s))",
                         (f"dalton_reconcile:{norm_run_id}:{channel}:{target}",),
                     )
-                    await tx_cur.execute(
-                        """
-                        SELECT delivery_key, status
-                        FROM dalton_channel_deliveries
-                        WHERE delivery_key = ANY(%s)
-                          AND kind = 'data_task'
-                          AND run_id = %s
-                          AND user_id = %s
-                          AND platform = %s
-                          AND target_address = %s
-                        """,
-                        (
-                            expected_keys,
-                            norm_run_id,
-                            owner_user_id,
-                            platform,
-                            canonical_target_address,
-                        ),
-                    )
+                    if is_ops_weixin:
+                        await tx_cur.execute(
+                            """
+                            SELECT delivery_key, status
+                            FROM dalton_channel_deliveries
+                            WHERE delivery_key = ANY(%s)
+                              AND kind = 'data_task'
+                              AND run_id = %s
+                              AND platform = %s
+                              AND target_address = %s
+                            """,
+                            (
+                                expected_keys,
+                                norm_run_id,
+                                platform,
+                                canonical_target_address,
+                            ),
+                        )
+                    else:
+                        await tx_cur.execute(
+                            """
+                            SELECT delivery_key, status
+                            FROM dalton_channel_deliveries
+                            WHERE delivery_key = ANY(%s)
+                              AND kind = 'data_task'
+                              AND run_id = %s
+                              AND user_id = %s
+                              AND platform = %s
+                              AND target_address = %s
+                            """,
+                            (
+                                expected_keys,
+                                norm_run_id,
+                                owner_user_id,
+                                platform,
+                                canonical_target_address,
+                            ),
+                        )
                     tx_items = await tx_cur.fetchall()
                     tx_status_by_key = {
                         str(ir["delivery_key"]): str(ir.get("status") or "").strip().lower()

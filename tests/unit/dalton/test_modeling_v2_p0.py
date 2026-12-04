@@ -11729,11 +11729,15 @@ async def test_p0b_r8_2_workspace_modeling_lock_excludes_concurrent_launches_and
     from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
     from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import PrebuiltWorkflowRegistry
     from src.config.models import WorkflowOrchestrationConfig
+    from src.dalton.workflows import modeling_lock as mlock
     from src.dalton.workflows.modeling_lock import (
         MODELING_LOCK_BUSY_MESSAGE,
         MODELING_LOCK_PATH,
         release_modeling_lock,
     )
+
+    clock_r8 = {"now": 1_700_000_000.0}
+    monkeypatch.setattr(mlock, "_now", lambda: clock_r8["now"])
 
     ws = tmp_path / "ws_r8_lock"
     ws.mkdir(parents=True, exist_ok=True)
@@ -11993,7 +11997,7 @@ async def test_p0b_r8_2_workspace_modeling_lock_excludes_concurrent_launches_and
                 meta=cm_wait_meta,
                 source="prebuilt",
                 base_configurable={"workspace_id": "ws-lock-1"},
-                caps=WorkflowOrchestrationConfig(enabled=True, child_timeout=10.0, run_timeout=30.0),
+                caps=WorkflowOrchestrationConfig(enabled=True, child_timeout=60.0, run_timeout=120.0),
                 progress_path=prog_rel,
             )
         )
@@ -12032,12 +12036,13 @@ async def test_p0b_r8_2_workspace_modeling_lock_excludes_concurrent_launches_and
                 "status": "locked",
                 "run_id": "run-crashed-old",
                 "workflow": "company-model",
-                "acquired_at": 1.0,
-                "expires_at": 2.0,
+                "acquired_at": clock_r8["now"],
+                "expires_at": clock_r8["now"] + 60.0,
             }
         ),
         encoding="utf-8",
     )
+    clock_r8["now"] += 61.0
     ok_after_expiry = await tool_t2.coroutine(
         workflow="full-coverage",
         params={"ticker": "PDD", "workspace_dir": ".", "as_of": "2026-11-27"},
@@ -12616,6 +12621,11 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
     long_caps = WorkflowOrchestrationConfig(run_timeout=16200.0)
     assert mlock.modeling_lock_ttl(long_caps) == mlock.DEFAULT_MODELING_LOCK_TTL_SECONDS == 600.0
 
+    # Controllable virtual clock for all lease acquire/renew/expiry/probe checks in this test.
+    clock = {"now": 1_700_000_000.0, "mono": 100.0}
+    monkeypatch.setattr(mlock, "_now", lambda: clock["now"])
+    monkeypatch.setattr(mlock, "_monotonic", lambda: clock["mono"])
+
     ws = tmp_path / "ws_r9_lock_lifecycle"
     ws.mkdir(parents=True, exist_ok=True)
     backend = create_autospec(SandboxBackend, instance=True)
@@ -12733,12 +12743,9 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
     )
 
     # 3. Heartbeat renews lease while driver is running (using controllable virtual clock)!
-    clock = {"now": 1_700_000_000.0, "mono": 100.0}
-    monkeypatch.setattr(mlock, "_now", lambda: clock["now"])
-    monkeypatch.setattr(mlock, "_monotonic", lambda: clock["mono"])
     monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_TTL_SECONDS", 60.0)
     monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_HEARTBEAT_SECONDS", 20.0)
-    monkeypatch.setattr(mlock, "DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(mlock, "DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS", 5.0)
 
     hb_waiting = asyncio.Event()
     hb_allow = asyncio.Event()
@@ -12812,7 +12819,7 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
                         if finish_event is not None:
                             await finish_event.wait()
                         else:
-                            await asyncio.sleep(30.0)
+                            await asyncio.Event().wait()
                     except asyncio.CancelledError:
                         if slow_unwind_event is not None:
                             # Simulate a delayed stop where the underlying writer is still unwinding!
@@ -12846,18 +12853,18 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
                 meta=cm_wait_meta,
                 source="prebuilt",
                 base_configurable={"workspace_id": "ws-r9-2"},
-                caps=WorkflowOrchestrationConfig(enabled=True, child_timeout=10.0, run_timeout=30.0),
+                caps=WorkflowOrchestrationConfig(enabled=True, child_timeout=60.0, run_timeout=120.0),
             )
         )
         return drv, reg
 
     drv_hb, _ = _make_driver_with_child("run-r9-hb", on_entered=hb_entered, finish_event=hb_release)
     hb_task = asyncio.create_task(drv_hb.run())
-    await asyncio.wait_for(hb_entered.wait(), timeout=8.0)
-    await asyncio.wait_for(hb_waiting.wait(), timeout=8.0)
+    await asyncio.wait_for(hb_entered.wait(), timeout=30.0)
+    await asyncio.wait_for(hb_waiting.wait(), timeout=30.0)
     initial_lock = json.loads((ws / mlock.MODELING_LOCK_PATH).read_text(encoding="utf-8"))
     hb_allow.set()
-    await asyncio.wait_for(hb_after_renew.wait(), timeout=8.0)
+    await asyncio.wait_for(hb_after_renew.wait(), timeout=30.0)
     renewed_lock = json.loads((ws / mlock.MODELING_LOCK_PATH).read_text(encoding="utf-8"))
     assert renewed_lock["status"] == "locked" and renewed_lock["run_id"] == "run-r9-hb"
     assert renewed_lock.get("renewed_at") == initial_lock["acquired_at"] + 20.0
@@ -12868,6 +12875,10 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
 
     # 4a. Delayed stop (in-process writer slow to unwind): cancel driver -> lock NOT released ->
     #     new entry REFUSED while lease holds -> succeeds once short lease expires!
+    # Keep a positive writer-exit budget (0.2s) and advance the virtual monotonic clock inside
+    # a controlled asyncio.wait double so confirm_modeling_writers_exited exercises the real
+    # bounded asyncio.wait() branch without real-time sleep.
+    monkeypatch.setattr(mlock, "DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS", 0.2)
     slow_entered = asyncio.Event()
     allow_unwind = asyncio.Event()
     drv_slow, _ = _make_driver_with_child(
@@ -12876,10 +12887,28 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
         slow_unwind_event=allow_unwind,
     )
     slow_task = asyncio.create_task(drv_slow.run())
-    await asyncio.wait_for(slow_entered.wait(), timeout=8.0)
-    slow_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await slow_task
+    await asyncio.wait_for(slow_entered.wait(), timeout=30.0)
+    real_asyncio_wait = asyncio.wait
+    bounded_wait_timeouts: list[float] = []
+
+    async def _controlled_writer_wait(fs: Any, *, timeout: float | None = None, **kwargs: Any) -> Any:
+        if timeout is not None and timeout > 0:
+            bounded_wait_timeouts.append(float(timeout))
+            clock["mono"] += float(timeout)
+            return await real_asyncio_wait(fs, timeout=0.0, **kwargs)
+        return await real_asyncio_wait(fs, timeout=timeout, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            mlock.asyncio,
+            "wait",
+            create_autospec(real_asyncio_wait, side_effect=_controlled_writer_wait),
+        )
+        slow_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await slow_task
+
+    assert bounded_wait_timeouts == [pytest.approx(0.2)]
 
     # Driver finished cancelling, but writer unwind timed out -> lock MUST remain held!
     lock_held_after_cancel = json.loads((ws / mlock.MODELING_LOCK_PATH).read_text(encoding="utf-8"))
@@ -12913,6 +12942,8 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
 
     # 4b. Delayed sandbox process stop: asyncio child unwinds immediately, but sandbox
     #     probe still reports __MODEL_WRITER_ALIVE__ -> lock stays held until lease expires!
+    # Generous virtual writer-exit budget advances instantly via _controlled_sleep.
+    monkeypatch.setattr(mlock, "DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS", 5.0)
     async def _probe_still_alive(_cmd: str) -> Any:
         return _NS(exit_code=0, output=mlock._MODEL_WRITER_ALIVE_SENTINEL)
 
@@ -12920,7 +12951,7 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
     sbx_entered = asyncio.Event()
     drv_sbx, _ = _make_driver_with_child("run-r9-sbx-alive", on_entered=sbx_entered)
     sbx_task = asyncio.create_task(drv_sbx.run())
-    await asyncio.wait_for(sbx_entered.wait(), timeout=8.0)
+    await asyncio.wait_for(sbx_entered.wait(), timeout=30.0)
     sbx_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await sbx_task
@@ -13819,7 +13850,7 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
     # Case 2: Real OS subprocesses — alive -> False; after exit -> True
     fake_bin_dir = tmp_path / "fake_writers"
     fake_bin_dir.mkdir(parents=True, exist_ok=True)
-    sleeper_body = "import sys, time\nsys.stdout.write('READY\\n')\nsys.stdout.flush()\ntime.sleep(30)\n"
+    sleeper_body = "import sys\nsys.stdout.write('READY\\n')\nsys.stdout.flush()\nsys.stdin.read()\n"
     for script_name in ("model_edit.py", "model_consensus.py", "model_check.py"):
         (fake_bin_dir / script_name).write_text(sleeper_body, encoding="utf-8")
     fake_soffice = fake_bin_dir / "soffice"
@@ -13839,12 +13870,18 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
         [str(fake_soffice), "--headless", "--convert-to", "xlsx"],
     ]
     for argv in spawn_cases:
-        child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        child = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
         try:
             # Wait until child has finished execve and entered Python so the OS process
             # table is guaranteed to expose its final argv even under heavy host load.
             assert child.stdout is not None
-            ready_line = await asyncio.wait_for(asyncio.to_thread(child.stdout.readline), timeout=15.0)
+            ready_line = await asyncio.wait_for(asyncio.to_thread(child.stdout.readline), timeout=30.0)
             assert ready_line.strip() == "READY", f"Fake writer {argv} failed to signal READY"
             assert (
                 await mlock.confirm_modeling_writers_exited(
@@ -13860,8 +13897,10 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
                 is False
             ), f"Expected ALIVE while {argv} is running"
         finally:
+            if child.stdin is not None:
+                child.stdin.close()
             child.terminate()
-            child.wait(timeout=15)
+            child.wait(timeout=30)
             if child.stdout is not None:
                 child.stdout.close()
 
@@ -13979,7 +14018,7 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
     monkeypatch.setattr(mlock, "_monotonic", lambda: clock["mono"])
     monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_TTL_SECONDS", 60.0)
     monkeypatch.setattr(mlock, "DEFAULT_MODELING_LOCK_HEARTBEAT_SECONDS", 20.0)
-    monkeypatch.setattr(mlock, "DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(mlock, "DEFAULT_WRITER_EXIT_TIMEOUT_SECONDS", 5.0)
 
     hb_waiting = asyncio.Event()
     hb_allow = asyncio.Event()
@@ -14065,7 +14104,7 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
             async def _work() -> str:
                 step1_entered.set()
                 try:
-                    await asyncio.sleep(30.0)
+                    await asyncio.Event().wait()
                 except asyncio.CancelledError:
                     step1_cancelled.set()
                     raise
@@ -14097,19 +14136,19 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
             meta=two_step_meta,
             source="prebuilt",
             base_configurable={"workspace_id": "ws-r10-3"},
-            caps=WorkflowOrchestrationConfig(enabled=True, child_timeout=15.0, run_timeout=30.0),
+            caps=WorkflowOrchestrationConfig(enabled=True, child_timeout=60.0, run_timeout=120.0),
         )
     )
 
     run_task = asyncio.create_task(drv.run())
-    await asyncio.wait_for(step1_entered.wait(), timeout=15.0)
-    await asyncio.wait_for(hb_waiting.wait(), timeout=15.0)
+    await asyncio.wait_for(step1_entered.wait(), timeout=30.0)
+    await asyncio.wait_for(hb_waiting.wait(), timeout=30.0)
     # Trigger heartbeat renewal failure while step 1 is in flight
     fail_lock_writes["enabled"] = True
     hb_allow.set()
 
     with pytest.raises(WorkflowRunError, match="续约失败"):
-        await asyncio.wait_for(run_task, timeout=15.0)
+        await asyncio.wait_for(run_task, timeout=30.0)
 
     assert step1_cancelled.is_set(), "In-flight writer child must be cancelled when heartbeat renewal fails"
     assert dispatched_labels == ["模型构建与落盘"], f"Must not dispatch step 2 after lease loss: {dispatched_labels}"

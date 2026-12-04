@@ -354,10 +354,14 @@ DALTON_ASR_STORAGE_REGION=us-east-1
 DALTON_ASR_STORAGE_ADDRESSING_STYLE=path
 
 # OpenAI 兼容 Whisper 接口（可指向 OpenAI、自建 faster-whisper-server 或企业网关）
+# 在步骤 4b（转写容器启动拉取能力）上线前，转写容器实际使用的 Whisper 端点与凭据均写在
+# 转写容器的 .env 中，修改后排空在途任务并重启转写容器生效（详见 §5.5）。
 DALTON_WHISPER_API_BASE_URL=https://api.openai.com/v1
-DALTON_WHISPER_API_KEY=<Whisper API Key，留空时回退 OPENAI_API_KEY>
+DALTON_WHISPER_API_KEY=<Whisper API Key，官方 api.openai.com 留空时回退 OPENAI_API_KEY>
 DALTON_WHISPER_MODEL=whisper-1
 ```
+
+> **当前生效边界（步骤 4b 上线前）**：独立 `transcription` 容器目前仅从容器 `.env` 读取 Whisper 端点与凭据，尚未实现启动时自动拉取网页保存的值；网页「设置 → 团队管理 → 集成凭据 → 语音转写」中保存的 Whisper 参数目前只供后端使用（用于能力开关管理与连通性测试）。修改 `.env` 中的 Whisper 凭据后，请按 §5.5 末尾步骤排空在途任务并重启 `transcription` 容器。
 
 > **内置 MinIO 沙箱上传与安全边界**：核心版默认将 `minio` 隔离在 `core_internal` 内。启用 `--profile transcription` 复用内置 MinIO 时，可同时启动同属 `transcription` profile 的 `minio-s3` 代理容器（复用 `dalton-core-edge` 镜像中的 Caddy，按 `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT=http://minio-s3:9000` 生成预签名上传地址）：
 > - 仅向 `sandbox-net` 暴露 MinIO 的 S3 API 端口（`9000`），并原样透传请求 `Host` 头以匹配 S3v4 签名；
@@ -402,19 +406,30 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
   - **回调域名条件**：Google OAuth 2.0 Web 客户端要求由 `PUBLIC_APP_URL` 拼接生成的 Redirect URI（授权回调地址）为公网可达且具备 Public Suffix（公共顶级域名后缀，如 `.com`、`.cn`、`.org`）的 `https://` 地址，或 Google 允许的本机回环地址（`http://localhost` / `http://127.0.0.1` 配合 `DALTON_AUTH_MODE=local`）。企业内网部署如需启用 Google 连接器，可在企业公网主域名下分配内网解析子域（例如 `https://dalton.corp.example.com`）并搭配 `--tls-mode internal` 或 `--tls-mode custom`；使用裸局域网 IP 或 `.internal` 等私有后缀时，页面会展示具体原因横幅并置灰相关 Google 开关，模型对话与飞书自建应用照常可用。
 - **飞书开放平台应用与事件验签凭据**：企业自建应用双键 `DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET` 以及事件订阅验签双键 `DALTON_FEISHU_ENCRYPT_KEY` / `DALTON_FEISHU_VERIFICATION_TOKEN`。
 - **公开金融市场、搜索、代码沙箱、团队策略与外部扩展**：涵盖 `SEC_USER_AGENT`、`FMP_API_KEY`、五家搜索引擎密钥与 Firecrawl 轮换密钥池、`SANDBOX_PROVIDER` / `DAYTONA_API_KEY` / `E2B_API_KEY`、`BRAND_NAME` / `DALTON_TIMEZONE` / `DALTON_INVITE_EMAIL_DOMAIN` / 团队协作开关、插件市场与 APNs 移动推送。更新 `FMP_API_KEY` 或 `SEC_USER_AGENT` 后，可通过页面 **「管理计算机」** 入口新建工作区电脑，或对存量电脑执行 **「更改规格」** 重新创建以加载新密钥。
+- **兜底模型、向量嵌入与语音转写（按开关与模型目录动态展开）**：
+  - **部署级兜底 LLM（大语言模型）密钥**：按当前启用的模型目录自动列出活跃厂商密钥行，保存后立即热生效并支持官方端点连通性测试；日常团队对话推荐在「模型与供应商」配置共享密钥。
+  - **对话语义归档与向量嵌入**：开启 `DALTON_CAP_CONVERSATION_ARCHIVE` 后即时展开 `DALTON_EMBEDDING_PROVIDER`、`DALTON_EMBEDDING_MODEL`、`DALTON_EMBEDDING_API_MODEL`、`DALTON_EMBEDDING_DIMENSIONS`、`DALTON_EMBEDDING_API_KEY`、`DALTON_EMBEDDING_TASK_TYPE_DOC`、`DALTON_EMBEDDING_TASK_TYPE_QUERY` 与 `DALTON_EMBED_MAX_CONCURRENCY`，支持同一事务提交保存；请保持提供商、模型与向量维度与既有向量索引一致，自定义根地址 `DALTON_EMBEDDING_BASE_URL` 保留在服务器 `.env`。
+  - **语音转写（Whisper）**：在 `.env` 配妥转写对象存储与 `DALTON_TRANSCRIPTION_TOKEN` 后，可在网页维护 `DALTON_CAP_TRANSCRIPTION` 开关并测试 Whisper 参数；在步骤 4b 上线前，网页保存的 Whisper 参数只供后端使用，转写容器实际生效的 Whisper 凭据请写在转写容器的 `.env` 中并按下方步骤重启容器。
 
 所有在网页保存的凭据与审计记录均保存在 PostgreSQL 主库（`deployment_settings`、`dalton_deployment_settings_meta` 与 `dalton_deployment_settings_audit`），随 `scripts/standalone/backup.sh` 与 `restore.sh` 一并备份与恢复（解密依赖原 `.env` 中的 `BYOK_ENCRYPTION_KEY`）。
 
-停服维护前，在 `transcription` 容器内携带容器环境变量 `DALTON_TRANSCRIPTION_TOKEN` 发起停止接单，并轮询确认 `ready_for_handoff` 为 `true` 且 `active_jobs` 归零后再重启容器：
+#### 语音转写（Whisper）配置与更新生效路径（步骤 4b 上线前）
+
+1. **在转写容器的 `.env` 中维护 Whisper 凭据与参数**：将 `DALTON_WHISPER_API_BASE_URL`、`DALTON_WHISPER_API_KEY`、`DALTON_WHISPER_MODEL` 等参数写入服务器 `.env`（网页「设置 → 团队管理 → 集成凭据 → 语音转写」中保存的值当前只供后端使用，独立转写容器尚未在启动时自动拉取）。
+2. **排空在途任务**：修改 `.env` 后，在 `transcription` 容器内携带容器环境变量 `DALTON_TRANSCRIPTION_TOKEN` 发起停止接单，并轮询确认 `ready_for_handoff` 为 `true` 且 `active_jobs` 归零。
+3. **重启转写容器**：使用当前部署的 Compose 参数重启（或重建）`transcription` 容器，使新的 `.env` 凭据生效。
 
 ```bash
-# 1. 在 transcription 容器内发起停止接单（携带 DALTON_TRANSCRIPTION_TOKEN）
+# 第 2 步（a）：在 transcription 容器内发起停止接单（携带 DALTON_TRANSCRIPTION_TOKEN）
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription exec -T transcription \
   sh -c 'curl -sf -X POST -H "Authorization: Bearer ${DALTON_TRANSCRIPTION_TOKEN}" -H "Content-Type: application/json" -d "{\"drain\":true}" http://127.0.0.1:8965/transcriptions/drain'
 
-# 2. 在 transcription 容器内查询停止接单状态，确认 ready_for_handoff=true 且 active_jobs=0
+# 第 2 步（b）：轮询停止接单状态，确认 ready_for_handoff=true 且 active_jobs=0
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription exec -T transcription \
   sh -c 'curl -sf -H "Authorization: Bearer ${DALTON_TRANSCRIPTION_TOKEN}" http://127.0.0.1:8965/transcriptions/drain'
+
+# 第 3 步：任务排空后，用当前部署的 Compose 参数重启（或 up -d 重建以加载新 .env）transcription 容器
+docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription up -d --no-deps transcription
 ```
 
 ### 5.6 对象存储配置（内置主桶、纯内联与外部 S3 兼容主桶）

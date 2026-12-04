@@ -10,7 +10,7 @@ import type {
 } from '@/types/automation';
 import type { ComposerScope } from '@/components/ui/chat-input.types';
 // DALTON-HOOK(report-delivery): extract and compare metadata.report_profile
-import { extractReportProfile, reportProfilesEqual } from '@/lib/dalton/reportProfileUtils';
+import { extractReportProfile, reportProfilesEqual, serializeReportProfileForPayload } from '@/lib/dalton/reportProfileUtils';
 import { deviceTimezone } from '@/lib/deviceTimezone';
 import { DEFAULT_CRON } from './cron';
 import { rezone } from './moments';
@@ -290,10 +290,7 @@ export function formStateToPayload(
     ...(form.report_profile && form.report_profile.profile.trim()
       ? {
           metadata: {
-            report_profile: {
-              ...form.report_profile,
-              profile: form.report_profile.profile.trim(),
-            },
+            report_profile: serializeReportProfileForPayload(form.report_profile),
           },
         }
       : {}),
@@ -361,10 +358,7 @@ export function formStateToUpdatePayload(
             ...(original.metadata && typeof original.metadata === 'object' ? original.metadata : {}),
             report_profile:
               form.report_profile && form.report_profile.profile.trim()
-                ? {
-                    ...form.report_profile,
-                    profile: form.report_profile.profile.trim(),
-                  }
+                ? serializeReportProfileForPayload(form.report_profile)
                 : null,
           },
         }

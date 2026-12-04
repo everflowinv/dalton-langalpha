@@ -34,6 +34,34 @@ BATCH2_SKILL_DIRS: frozenset[str] = frozenset(
     }
 )
 
+# Skills that run as scheduled automation turns (or have a scheduled automation
+# branch that calls automation-only report/ingest tools). Normal-conversation
+# skills outside this set must only call tools mounted on non-automation turns.
+AUTOMATION_TURN_SKILL_DIRS: frozenset[str] = frozenset(
+    {
+        "dalton-ai-app-weekly-monitor",
+        "dalton-ai-finance-daily",
+        "dalton-bullbear-tracker",
+        "dalton-china-consumer-weekly",
+        "dalton-ct-semi-sentiment",
+        "dalton-daily-filing-alert",
+        "dalton-global-consumer-weekly",
+        "dalton-humanoid-robot-weekly",
+        "dalton-mark-weekly-newenergy",
+        "dalton-market-digest",
+        "dalton-podcast-weekly",
+        "dalton-richard-coverage-weekly",
+        "dalton-richard-earnings",
+        "dalton-tmeet-weekly-minutes",
+        "dalton-tob-industry-weekly",
+        "dalton-us-weekly-movers",
+        "dalton-vip-news-alert",
+        "dalton-weekly-trend-impact-scan",
+        "dalton-wiki-auto-ingest",
+        "dalton-x-accounts-daily",
+    }
+)
+
 # Explicit known exceptions in Batch 2 skills (all resolved in Batch 2).
 KNOWN_BATCH2_EXCEPTIONS: dict[tuple[str, int, str], dict[str, str]] = {}
 
@@ -93,8 +121,12 @@ def _collect_sec_mcp_functions() -> tuple[dict[str, set[str]], set[str]]:
 SEC_REGISTERED_TOOLS, SEC_DISALLOWED_FN_NAMES = _collect_sec_mcp_functions()
 
 
-def build_tool_signature_registry() -> dict[str, set[str]]:
-    """Collect parameter names for Dalton direct tools, `dalton_sec.*` MCP tools, and peer tools."""
+def build_tool_signature_registry(*, is_automation_turn: bool = False) -> dict[str, set[str]]:
+    """Collect parameter names for Dalton direct tools, `dalton_sec.*` MCP tools, and peer tools.
+
+    ``is_automation_turn=False`` builds the normal-conversation tool surface;
+    ``is_automation_turn=True`` adds automation-only Dalton tools.
+    """
     registry: dict[str, set[str]] = {}
 
     # 1. Dalton direct tools across roles (`build_dalton_tools`, from `@tool` `args_schema`).
@@ -106,7 +138,11 @@ def build_tool_signature_registry() -> dict[str, set[str]]:
     os.environ["DALTON_COVERAGE_UNITS_ENABLED"] = "1"
     try:
         for role in ("analyst", "chief_of_staff"):
-            for t in build_dalton_tools(role, team_memory_enabled=True):
+            for t in build_dalton_tools(
+                role,
+                team_memory_enabled=True,
+                is_automation_turn=is_automation_turn,
+            ):
                 fields = set(t.args_schema.model_fields.keys()) if t.args_schema else set()
                 registry.setdefault(t.name, set()).update(fields)
     finally:
@@ -669,7 +705,8 @@ def test_skill_markdown_tool_calls_match_signatures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _enable_transcription_tool(monkeypatch)
-    registry = build_tool_signature_registry()
+    normal_registry = build_tool_signature_registry(is_automation_turn=False)
+    automation_registry = build_tool_signature_registry(is_automation_turn=True)
     md_files = sorted(SKILLS_ROOT.rglob("*.md"))
     assert md_files, f"No skill markdown files found under {SKILLS_ROOT}"
 
@@ -686,17 +723,32 @@ def test_skill_markdown_tool_calls_match_signatures(
 
     for md_path in md_files:
         rel_path = md_path.relative_to(SKILLS_ROOT).as_posix()
+        skill_dir = rel_path.split("/", 1)[0]
+        target_registry = (
+            automation_registry
+            if skill_dir in AUTOMATION_TURN_SKILL_DIRS
+            else normal_registry
+        )
         text = md_path.read_text(encoding="utf-8")
-        calls = extract_tool_calls_from_markdown(text, registry)
+        # Extract against the full automation registry so any accidental
+        # automation-only tool call in a normal-conversation skill is still
+        # recognized and flagged as Unknown tool against `normal_registry`.
+        calls = extract_tool_calls_from_markdown(text, automation_registry)
         total_calls += len(calls)
         for err_path, line_no, tool_name, msg in validate_extracted_calls(
-            rel_path, calls, registry
+            rel_path, calls, target_registry
         ):
             key = (err_path, line_no, tool_name)
             if key in KNOWN_BATCH2_EXCEPTIONS:
                 seen_exceptions.add(key)
             else:
                 unexpected_errors.append(f"{err_path}:{line_no}: {msg}")
+
+    # Interactive podcast troubleshooting calls must remain valid on normal turns.
+    assert "podcast_weekly_read" in normal_registry
+    assert "podcast_weekly_write" in normal_registry
+    assert "automation_report" not in normal_registry
+    assert "automation_report" in automation_registry
 
     print(
         f"\n[skill-tool-call-guard] Scanned {total_calls} tool calls across {len(md_files)} skill markdown files "

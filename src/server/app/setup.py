@@ -1231,6 +1231,21 @@ async def _lifespan(app: FastAPI):
             name="dalton-team-model-catalog-follow",
         )
 
+    # DALTON-HOOK(dalton-auth): start Step 1 background batch tier shadow audit (startup + every 30 min)
+    from src.dalton.auth.tier_shadow import (
+        is_tier_shadow_audit_enabled,
+        run_tier_shadow_audit_loop,
+    )
+
+    _dalton_tier_shadow_audit_task = (
+        asyncio.create_task(
+            run_tier_shadow_audit_loop(target_logger=logger),
+            name="dalton-tier-shadow-audit",
+        )
+        if is_tier_shadow_audit_enabled()
+        else None
+    )
+
     # A built-in remote server still down after boot's retry budget is retried
     # in the background, so this worker heals when it answers instead of
     # serving without its tools until a restart. Last, so nothing above can
@@ -1301,6 +1316,11 @@ async def _lifespan(app: FastAPI):
         _dalton_team_catalog_follow_task.cancel()
         await asyncio.gather(_dalton_team_catalog_follow_task, return_exceptions=True)
         _dalton_team_catalog_follow_task = None
+    # DALTON-HOOK(dalton-auth): cancel background batch tier shadow audit task on shutdown
+    if _dalton_tier_shadow_audit_task is not None:
+        _dalton_tier_shadow_audit_task.cancel()
+        await asyncio.gather(_dalton_tier_shadow_audit_task, return_exceptions=True)
+        _dalton_tier_shadow_audit_task = None
     # Awaited, so a warm-up stopped midway releases its lock while Redis is
     # still open; a lock left to expire skips the warm-up of a quick restart.
     # The refreshes go after it, since the warm-up can start them.

@@ -2720,7 +2720,7 @@ while true; do
   if [[ "$remaining" -lt "$q_timeout" ]]; then
     q_timeout="$remaining"
   fi
-  active_conns="$(compose_cmd_timeout "$q_timeout" exec -T postgres psql -U "$MIG_DB_USER" -d "$MIG_DB_NAME" -v ON_ERROR_STOP=1 -Atqc "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state IS NOT NULL;" 2>/dev/null | tr -d '[:space:]' || true)"
+  active_conns="$(compose_cmd_timeout "$q_timeout" exec -T postgres psql -U "$MIG_DB_USER" -d "$MIG_DB_NAME" -v ON_ERROR_STOP=1 -Atqc "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state IS NOT NULL AND state <> 'idle';" 2>/dev/null | tr -d '[:space:]' || true)"
   if [[ "$active_conns" == "0" ]]; then
     db_drained=1
     break

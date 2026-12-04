@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -62,6 +63,7 @@ class DaltonToolRegistration:
     single_tool: bool = False
     setting_gate: str | None = None
     swallow_errors: bool = True
+    automation_only: bool = False
 
 
 # Canonical ordered registry of every Dalton tool factory under `src/dalton/tools/`.
@@ -89,6 +91,7 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         min_tier="non_external",
         capability=CapabilityId.FUND_AUTOMATIONS,
         description="内部定时简报卡片/文本提交与状态查询",
+        automation_only=True,
     ),
     DaltonToolRegistration(
         id="report_delivery_tools",
@@ -109,6 +112,7 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         min_tier="non_external",
         capability=CapabilityId.FUND_AUTOMATIONS,
         description="内部市场摘要批次输入读取",
+        automation_only=True,
     ),
     DaltonToolRegistration(
         id="market_digest_output_tools",
@@ -119,6 +123,7 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         min_tier="non_external",
         capability=CapabilityId.FUND_AUTOMATIONS,
         description="内部市场摘要输出提交",
+        automation_only=True,
     ),
     DaltonToolRegistration(
         id="ai_finance_inputs_tools",
@@ -129,6 +134,7 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         min_tier="non_external",
         capability=CapabilityId.FUND_AUTOMATIONS,
         description="内部 AI Finance 日报数据准备与读取",
+        automation_only=True,
     ),
     DaltonToolRegistration(
         id="ai_finance_signals_tools",
@@ -139,6 +145,7 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         min_tier="non_external",
         capability=CapabilityId.FUND_AUTOMATIONS,
         description="内部 AI Finance 信号管理",
+        automation_only=True,
     ),
     DaltonToolRegistration(
         id="ai_finance_report_tools",
@@ -149,6 +156,7 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         min_tier="non_external",
         capability=CapabilityId.FUND_AUTOMATIONS,
         description="内部 AI Finance 日报提交",
+        automation_only=True,
     ),
     DaltonToolRegistration(
         id="podcast_weekly_tools",
@@ -566,6 +574,7 @@ def build_dalton_tools(
     user_tier: str | None = None,
     team_memory_enabled: bool = False,
     allow_personal_watchlist: bool = True,
+    is_automation_turn: bool = False,
 ) -> list[BaseTool]:
     """Return role- and capability-appropriate Dalton tools for the main agent (`DALTON-HOOK(dalton-tools)`).
 
@@ -609,6 +618,8 @@ def build_dalton_tools(
 
     tools: list[BaseTool] = []
     for entry in DALTON_TOOL_REGISTRY:
+        if entry.automation_only and not is_automation_turn:
+            continue
         if active_role not in entry.roles:
             continue
         if entry.id in _PERSONAL_WATCHLIST_TOOL_IDS and not allow_personal_watchlist:
@@ -657,6 +668,84 @@ def build_dalton_tools(
     return tools
 
 
+def _attempt_is_automation(attempt: Mapping[str, Any] | None) -> bool:
+    """Return True when a persisted run row originated from an automation run."""
+    if not isinstance(attempt, Mapping):
+        return False
+    meta = attempt.get("metadata")
+    if not isinstance(meta, Mapping):
+        return False
+    run_origin = meta.get("run_origin")
+    if run_origin == "automation":
+        return True
+    if meta.get("retried_origin") == "automation":
+        return True
+    if meta.get("automation_tool_mount") is True:
+        return True
+    if meta.get("automation_id") or meta.get("automation_execution_id"):
+        return True
+    if meta.get("automation_source_execution_id") and run_origin in (None, "turn"):
+        return True
+    raw_origin = meta.get("origin")
+    if isinstance(raw_origin, Mapping) and raw_origin.get("type") == "automation":
+        return True
+    if raw_origin == "automation":
+        return True
+    return False
+
+
+def is_automation_tool_mount_turn(
+    *,
+    run_origin: str | None = None,
+    retried_origin: str | None = None,
+    hitl_resume: bool = False,
+    latest_attempt: Mapping[str, Any] | None = None,
+    between_turns: bool = False,
+) -> bool:
+    """Decide whether automation-only Dalton tools should be mounted for a graph build.
+
+    Covers:
+    - Live turns (`between_turns=False`): direct automation runs, report-back
+      continuations and restart resumes (`run_origin == "automation"`), manual
+      retries of automation turns (`retried_origin == "automation"`), and HITL
+      resumes of interrupted automation turns (`hitl_resume=True` with an
+      interrupted automation `latest_attempt`).
+    - Between-turn maintenance builds (`between_turns=True`, e.g. compaction and
+      handoff briefs): matches the thread's latest run so the tool list and
+      provider prompt-cache prefix stay aligned with the next turn.
+    """
+    if run_origin == "automation" or retried_origin == "automation":
+        return True
+    if hitl_resume:
+        return (
+            isinstance(latest_attempt, Mapping)
+            and latest_attempt.get("status") == "interrupted"
+            and _attempt_is_automation(latest_attempt)
+        )
+    if between_turns:
+        return _attempt_is_automation(latest_attempt)
+    return False
+
+
+async def resolve_thread_automation_tool_mount(thread_id: str) -> bool:
+    """Resolve automation-only tool mounting for between-turn builds on ``thread_id``."""
+    from src.server.database.runs import lifecycle as tl_db
+
+    try:
+        latest = await tl_db.get_latest_attempt(thread_id)
+    except Exception:
+        logger.debug(
+            "latest run read failed for automation tool mount on thread %s",
+            thread_id,
+            exc_info=True,
+        )
+        latest = None
+    return is_automation_tool_mount_turn(
+        latest_attempt=latest,
+        between_turns=True,
+    )
+
+
 __all__ = [
     "DALTON_TOOL_REGISTRY",
     "DaltonToolRegistration",
@@ -664,4 +753,6 @@ __all__ = [
     "build_dalton_tools",
     "build_director_tools",
     "build_watchlist_tools",
+    "is_automation_tool_mount_turn",
+    "resolve_thread_automation_tool_mount",
 ]

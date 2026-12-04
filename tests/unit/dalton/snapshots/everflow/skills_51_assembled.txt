@@ -13570,7 +13570,7 @@ automation_report(action="status", report_run_id=RUN_ID)
 
 只有返回里的 `report_run_id` 与 `RUN_ID` 一致，`content_kind` 为 `cards`，并且 `ok` 为 true、`delivery_confirmed` 为 true、`status` 为 `sent`，才算发送成功。
 
-未确认时，保留原卡片，沿用同一个 `RUN_ID`（`report_run_id`）和同一份 `cards` 再提交一次。`content_conflict`（正文冲突）表示这个 `report_run_id` 已经保存了不同正文，保持卡片原样。`code` 为 `not_automation_run`（非自动化触发运行）时停止：最终回复说明本次为手动或非自动化触发运行，省略卡片正文。
+未确认时，保留原卡片，沿用同一个 `RUN_ID`（`report_run_id`）和同一份 `cards` 再提交一次。`content_conflict`（正文冲突）表示这个 `report_run_id` 已经保存了不同正文，保持卡片原样。`code` 为 `not_automation_run`（非自动化触发运行）时停止：最终回复说明本次为手动或非自动化触发运行，省略卡片正文。手动运行时工具列表里没有 `automation_report`：直接在最终回复中说明本次为手动运行并结束，省略卡片正文。
 
 确认发送之后，有抓取或解析缺口就只写一句话，写上有新动态的公司家数，并补上缺口说明（例如「已提交卡片：9 家公司有新动态；300502 公告未取回」）。SEC 结果里任一公司的 `errors` 非空（含映射不唯一被跳过的代码），或 `scan-cn-hk` / `render-card` 结果里的 `day_errors` / 各代码 `errors` 非空（含更正过滤已删公告），务必写进这句，避免只交一张无说明的「无新动态」卡。没有缺口就只输出 `NO_REPLY`。交付后省略卡片正文复述。
 

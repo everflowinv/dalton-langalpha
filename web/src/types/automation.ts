@@ -211,7 +211,7 @@ export interface ReportProfileConfig {
   profile: string;
   report_targets: string[];
   text_targets?: string[] | null;
-  failure_targets: string[];
+  failure_targets?: string[] | null;
 }
 
 /** The settings the form writes: every field on a create, and the whole set

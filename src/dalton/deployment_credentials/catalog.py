@@ -7,6 +7,7 @@ projection of ``KeySpec(name, group, provider)``.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -30,6 +31,8 @@ from src.dalton.settings import (
 if TYPE_CHECKING:
     from src.server.services.setup_settings.catalog import KeySpec
 
+logger = logging.getLogger(__name__)
+
 InputKind = Literal[
     "secret",
     "secret_list",
@@ -52,15 +55,14 @@ RestartKind = Literal[
 BatchNumber = Literal[1, 2, 3, 4]
 
 #: Single authoritative open-batch gate shared by catalog projection, DB row
-#: filtering, store validation, credential probes, and admin REST routes (§2.1, §5.3.2).
-#: Step 3b opens Batch 3 by setting this to ``3``.
-DEFAULT_MAX_BATCH: BatchNumber = 3
+#: filtering, store validation, credential probes, and admin REST routes (§2.1, §5.3.2, §5.4.2).
+#: Step 4d opens Batch 4 by setting this to ``4``.
+DEFAULT_MAX_BATCH: BatchNumber = 4
 
 #: Minimum batch number for which declarative ``owner`` filtering is enforced on
-#: GET / PUT / ``/test`` / runtime ``effective_values``. Batches 1–3 keep their
-#: ``owner`` annotations for metadata and upcoming Step 4d UI collapse/expand
-#: wiring, while preserving main-branch profile visibility and export until Step 4d.
-OWNER_FILTER_MIN_BATCH: BatchNumber = 4
+#: GET / PUT / ``/test`` / runtime ``effective_values``. Step 4d enables owner
+#: filtering across Batches 1–4 together with UI collapse/expand wiring (§2.1, §5.4.2).
+OWNER_FILTER_MIN_BATCH: BatchNumber = 1
 
 ALL_PROFILES: frozenset[DeploymentProfile] = frozenset(
     {DeploymentProfile.CORE, DeploymentProfile.EVERFLOW}
@@ -1728,6 +1730,58 @@ def get_in_memory_model_config() -> Any:
     return get_compiled_catalog_sync(allow_db=False).model_config
 
 
+async def ensure_team_catalog_loaded_for_deployment_credentials() -> Any | None:
+    """Ensure the worker's compiled team model catalog is synced asynchronously before Batch 4 checks.
+
+    When the conversation DB pool is open:
+    - refreshes or confirms the DB-backed compiled catalog asynchronously (zero sync PG I/O);
+    - on transient DB failure, retains the last successful DB-backed catalog;
+    - on cold-start DB failure (no prior DB catalog cached), raises so callers fail the request
+      rather than falling back to the factory catalog and re-exposing delisted providers.
+    """
+    if DEFAULT_MAX_BATCH < 4:
+        return None
+    from src.dalton.database.team_model_catalog import is_conversation_db_pool_open
+    from src.dalton.llm.overlay import (
+        _has_disk_overlay_test_override,
+        _in_upstream_raw_manifest_test,
+    )
+    from src.dalton.services.team_model_catalog.compiled import (
+        get_compiled_catalog_async,
+    )
+    from src.llms.llm import LLM
+
+    if (
+        _is_llm_get_model_config_overridden(LLM)
+        or _in_upstream_raw_manifest_test()
+        or _has_disk_overlay_test_override()
+    ):
+        return None
+    if not is_conversation_db_pool_open():
+        return None
+    return await get_compiled_catalog_async(fail_on_db_error=True)
+
+
+async def try_ensure_team_catalog_loaded_for_deployment_credentials() -> tuple[Any | None, bool]:
+    """Load the team model catalog asynchronously, isolating cold-start DB failures.
+
+    Returns ``(compiled_or_none, catalog_available)``. When ``catalog_available``
+    is ``False``, callers serve/save/probe all non-LLM fields normally while
+    hiding/rejecting (503) catalog-dependent LLM provider fields instead of
+    falling back to the factory catalog or failing the entire request with 500.
+    """
+    try:
+        loaded = await ensure_team_catalog_loaded_for_deployment_credentials()
+        return loaded, True
+    except Exception as exc:
+        logger.warning(
+            "Team model catalog temporarily unavailable for deployment credentials (%s); "
+            "serving non-LLM fields while gating catalog-dependent LLM fields",
+            type(exc).__name__,
+        )
+        return None, False
+
+
 def _derive_llm_specs_cache(model_config: Any) -> _CatalogLlmSpecsCache:
     flat = getattr(model_config, "flat_providers", None) or {}
     specs: list[DaltonDeploymentFieldSpec] = []
@@ -1860,25 +1914,133 @@ def _is_whisper_worker_active(
     env_view: Mapping[str, str],
     caps: frozenset[CapabilityId],
 ) -> bool:
-    """Return True when the active transcription worker is Whisper (not seed_asr/fake/custom)."""
-    mode = str(env_view.get("DALTON_ASR_WORKER_MODE") or "auto").strip().lower() or "auto"
-    if mode == "whisper":
-        return True
-    if mode != "auto":
-        return False
-    if str(env_view.get("DALTON_ASR_WORKER_FACTORY") or "").strip():
-        return False
-    if env_view.get("DALTON_ASR_FAKE_TEXT") or str(
-        env_view.get("DALTON_ASR_FAKE_FAIL_CATEGORY") or ""
-    ).strip():
-        return False
-    from src.dalton.transcription_service.worker_registry import _SEED_ASR_HINT_KEYS
+    """Return True when the active transcription worker resolves to Whisper.
 
-    if any(str(env_view.get(k) or "").strip() for k in _SEED_ASR_HINT_KEYS):
-        return False
-    if CapabilityId.RESEARCHDATA_BRIDGE in caps:
-        return False
-    return True
+    Delegates directly to ``worker_registry.select_worker_adapter`` so admin
+    visibility and backend owner checks match actual worker selection.
+    """
+    from src.dalton.transcription_service.worker_registry import (
+        _has_builtin_seed_asr_script,
+        select_worker_adapter,
+    )
+
+    builtin_seed_available = (
+        CapabilityId.RESEARCHDATA_BRIDGE in caps and _has_builtin_seed_asr_script()
+    )
+    return (
+        select_worker_adapter(
+            environ=env_view,
+            builtin_seed_available=builtin_seed_available,
+        )
+        == "whisper"
+    )
+
+
+def is_whisper_worker_eligible(
+    env_view: Mapping[str, str] | None = None,
+    *,
+    profile: DeploymentProfile | None = None,
+) -> bool:
+    """Return True when this deployment's transcription worker resolves to Whisper.
+
+    Evaluates worker eligibility independently of whether ``DALTON_CAP_TRANSCRIPTION``
+    is currently toggled on so the admin UI can expand or hide the Whisper form
+    accurately while editing capability drafts.
+    """
+    env = os.environ if env_view is None else env_view
+    active_profile = _resolve_profile_from_env(env_view, profile=profile)
+    caps = effective_capabilities(profile=active_profile, environ=env)
+    return _is_whisper_worker_active(env, caps)
+
+
+_EMBEDDING_SHARED_LLM_ENV_KEYS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "gemini": frozenset({GEMINI_API_KEY, GOOGLE_API_KEY}),
+        "openai": frozenset({OPENAI_API_KEY}),
+    }
+)
+
+
+def embedding_shared_llm_env_keys(
+    env_view: Mapping[str, str] | None = None,
+    *,
+    profile: DeploymentProfile | None = None,
+) -> frozenset[str]:
+    """Return LLM provider env keys (and aliases) currently needed by active embeddings.
+
+    When ``CONVERSATION_ARCHIVE`` is enabled and the resolved embedding provider
+    uses a shared LLM provider key (``GEMINI_API_KEY`` / ``GOOGLE_API_KEY`` for
+    Gemini, ``OPENAI_API_KEY`` for OpenAI), runtime export keeps those keys even
+    if the corresponding chat LLM provider is disabled via ``DALTON_DISABLED_PROVIDERS``.
+    """
+    env = os.environ if env_view is None else env_view
+    active_profile = _resolve_profile_from_env(env_view, profile=profile)
+    caps = effective_capabilities(profile=active_profile, environ=env)
+    if CapabilityId.CONVERSATION_ARCHIVE not in caps:
+        return frozenset()
+
+    from src.dalton.embeddings.config import (
+        DEFAULT_EVERFLOW_PROVIDER,
+        EmbeddingConfigError,
+        SUPPORTED_EMBEDDING_PROVIDERS,
+        _infer_provider_from_model,
+        resolve_embedding_config,
+    )
+
+    try:
+        provider = resolve_embedding_config(profile=active_profile, environ=env).provider
+    except EmbeddingConfigError:
+        env_provider = str(env.get(DALTON_EMBEDDING_PROVIDER_KEY) or "").strip().lower()
+        env_model = str(env.get(DALTON_EMBEDDING_MODEL_KEY) or "").strip()
+        if env_provider in SUPPORTED_EMBEDDING_PROVIDERS:
+            provider = env_provider
+        elif env_model and _infer_provider_from_model(env_model):
+            provider = _infer_provider_from_model(env_model) or DEFAULT_EVERFLOW_PROVIDER
+        elif active_profile is DeploymentProfile.EVERFLOW:
+            provider = DEFAULT_EVERFLOW_PROVIDER
+        else:
+            has_openai = bool(str(env.get(OPENAI_API_KEY) or "").strip())
+            has_gemini = bool(
+                str(env.get(GEMINI_API_KEY) or env.get(GOOGLE_API_KEY) or "").strip()
+            )
+            provider = "gemini" if (has_gemini and not has_openai) else "openai"
+    return _EMBEDDING_SHARED_LLM_ENV_KEYS.get(provider, frozenset())
+
+
+def catalog_dependent_llm_env_names() -> frozenset[str]:
+    """Return all catalog-dependent Class d LLM API key names and compat env-lock aliases."""
+    aliases = {
+        alias
+        for group_aliases in _LLM_PROVIDER_ENV_LOCK_ALIASES.values()
+        for alias in group_aliases
+    }
+    return (
+        frozenset(all_catalog_llm_secret_env_names())
+        | frozenset(BATCH4_LLM_SECRET_ENV_NAMES)
+        | aliases
+    )
+
+
+def _page_toggleable_capability_ids(
+    *,
+    profile: DeploymentProfile | None = None,
+    max_batch: int | None = None,
+) -> frozenset[CapabilityId]:
+    """Return capabilities whose ``DALTON_CAP_*`` switch is managed on this page."""
+    from src.dalton.capabilities import CAPABILITY_SPECS
+
+    eff_batch = DEFAULT_MAX_BATCH if max_batch is None else max_batch
+    registered_names = {
+        spec.name
+        for spec in _ACTIVE_FIELD_SPECS
+        if spec.batch <= eff_batch
+        and (profile is None or profile in spec.profiles)
+    }
+    return frozenset(
+        cap_id
+        for cap_id, cap_spec in CAPABILITY_SPECS.items()
+        if cap_spec.env_var in registered_names
+    )
 
 
 def is_field_owner_enabled(
@@ -1927,9 +2089,31 @@ def is_field_owner_enabled(
     raise TypeError(f"Unsupported CredentialOwner: {owner!r}")
 
 
-def is_owner_filter_active(spec: DaltonDeploymentFieldSpec) -> bool:
-    """Return True when declarative ``owner`` filtering is enforced for ``spec.batch``."""
-    return spec.batch >= OWNER_FILTER_MIN_BATCH
+def is_owner_filter_active(
+    spec: DaltonDeploymentFieldSpec,
+    *,
+    profile: DeploymentProfile | None = None,
+    max_batch: int | None = None,
+) -> bool:
+    """Return True when declarative ``owner`` filtering is enforced for ``spec``.
+
+    For ``CapabilityOwner``, filtering applies only when every owning capability
+    has a corresponding ``DALTON_CAP_*`` switch on this page (so personal
+    connector fields such as Google OAuth and Feishu personal connectors keep
+    Batch 3 visibility and export behavior when their switches are not managed here).
+    """
+    if spec.batch < OWNER_FILTER_MIN_BATCH:
+        return False
+    if isinstance(spec.owner, CapabilityOwner):
+        toggleable = _page_toggleable_capability_ids(
+            profile=profile,
+            max_batch=max_batch,
+        )
+        if not spec.owner.capabilities or not all(
+            cap in toggleable for cap in spec.owner.capabilities
+        ):
+            return False
+    return True
 
 
 def iter_active_llm_field_specs(
@@ -1967,6 +2151,7 @@ def get_field_specs(
     env_view: Mapping[str, str] | None = None,
     only_enabled: bool = False,
     include_inactive_llm: bool = False,
+    include_llm: bool = True,
 ) -> tuple[DaltonDeploymentFieldSpec, ...]:
     """Return registered field specs filtered by batch, profile, and optional owner state."""
     eff_batch = DEFAULT_MAX_BATCH if max_batch is None else max_batch
@@ -1979,15 +2164,16 @@ def get_field_specs(
             specs.append(s)
 
     if eff_batch >= 4:
-        llm_specs = (
-            iter_all_catalog_llm_field_specs()
-            if include_inactive_llm
-            else iter_active_llm_field_specs(env_view, profile=profile)
-        )
-        for s in llm_specs:
-            if s.name not in seen:
-                seen.add(s.name)
-                specs.append(s)
+        if include_llm:
+            llm_specs = (
+                iter_all_catalog_llm_field_specs()
+                if include_inactive_llm
+                else iter_active_llm_field_specs(env_view, profile=profile)
+            )
+            for s in llm_specs:
+                if s.name not in seen:
+                    seen.add(s.name)
+                    specs.append(s)
         for s in _ACTIVE_FIELD_SPECS:
             if s.batch == 4 and s.name not in seen:
                 seen.add(s.name)
@@ -1999,7 +2185,7 @@ def get_field_specs(
         specs = [
             s
             for s in specs
-            if not is_owner_filter_active(s)
+            if not is_owner_filter_active(s, profile=profile, max_batch=eff_batch)
             or is_field_owner_enabled(s.owner, env_view, profile=profile)
         ]
     return tuple(specs)

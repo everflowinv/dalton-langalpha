@@ -28,7 +28,6 @@ from src.dalton.capabilities import require_channel_platform_capability
 from src.dalton.notify.failure_receipts import (
     FAILURE_NOTICE_SUBJECT_KINDS,
     failure_notice_delivery_key,
-    normalize_channel_target,
 )
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.database.pool import get_db_connection
@@ -36,7 +35,9 @@ from src.server.database.pool import get_db_connection
 logger = logging.getLogger(__name__)
 
 _FEISHU_USER_RE = re.compile(r"^feishu:user:(ou_[A-Za-z0-9_-]+)$")
+_FEISHU_CHAT_RE = re.compile(r"^feishu:chat:(oc_[A-Za-z0-9_-]{3,128})$")
 _DISCORD_USER_RE = re.compile(r"^discord:user:([0-9]+)$")
+_DISCORD_CHANNEL_RE = re.compile(r"^discord:channel:([0-9]{5,32})$")
 _WEIXIN_USER_RE = re.compile(r"^weixin:user:([^\s:]{1,255})$")
 
 CLAIM_EXPIRED_OR_SUPERSEDED = "claim_expired_or_superseded"
@@ -77,6 +78,38 @@ def _parse_dm_target(target: str | None) -> dict[str, str] | None:
             "target_kind": "dm",
             "canonical_target_address": "weixin:@me",
             "recipient_id": m_wx.group(1),
+        }
+    return None
+
+
+def _parse_failure_notice_target(
+    target: str | None,
+    *,
+    allow_group: bool = False,
+) -> dict[str, str] | None:
+    dm = _parse_dm_target(target)
+    if dm is not None:
+        return dm
+    if not allow_group:
+        return None
+    cleaned = str(target or "").strip()
+    m_fc = _FEISHU_CHAT_RE.match(cleaned)
+    if m_fc:
+        chat_id = m_fc.group(1)
+        return {
+            "platform": "feishu",
+            "target_kind": "group",
+            "canonical_target_address": f"feishu:{chat_id}",
+            "recipient_id": chat_id,
+        }
+    m_dc = _DISCORD_CHANNEL_RE.match(cleaned)
+    if m_dc:
+        chan_id = m_dc.group(1)
+        return {
+            "platform": "discord",
+            "target_kind": "group",
+            "canonical_target_address": f"discord:{chan_id}",
+            "recipient_id": chan_id,
         }
     return None
 
@@ -180,6 +213,36 @@ async def _recheck_lease_in_tx(
     return _is_lease_valid(fresh, claim_token=claim_token, now=now)
 
 
+async def _is_data_task_target_covered_in_tx(
+    cur: Any,
+    *,
+    run_id: str,
+    stored_target: str,
+) -> bool:
+    """Return True only when ``stored_target`` was already successfully delivered for ``run_id``.
+
+    Checks exact per-target rows in ``dalton_notify_deliveries`` (``status = 'sent'`` only).
+    Never consults the task's current notify route at claim time.
+    """
+    norm_rid = _normalize_uuid(run_id)
+    if norm_rid is None:
+        return False
+
+    await cur.execute(
+        """
+        SELECT status
+        FROM dalton_notify_deliveries
+        WHERE lower(execution_id) = lower(%s)
+          AND target = %s
+        """,
+        (norm_rid, stored_target),
+    )
+    del_row = await cur.fetchone()
+    if isinstance(del_row, Mapping):
+        return str(del_row.get("status") or "").strip().lower() == "sent"
+    return False
+
+
 async def _verify_data_task_push_permission_in_tx(
     cur: Any,
     *,
@@ -187,10 +250,16 @@ async def _verify_data_task_push_permission_in_tx(
     run_id: str,
     recipient_user_id: str,
     stored_target: str,
-    platform: str,
+    target_kind: str = "dm",
+    targets_source: str = "",
     conn: Any = None,
-) -> tuple[bool, str, str]:
-    """Re-verify data-task push settings, target routing, and ``notify_on_failure`` overlap at claim time."""
+) -> tuple[bool, str, str, bool]:
+    """Verify data-task push enablement and exact same-run sent dedup from the enqueued snapshot.
+
+    Delivers strictly by the enqueued target snapshot: never re-filters against current
+    global ``DALTON_OPS_NOTIFY_TARGETS`` or current task routes at claim time, so global
+    read errors, global list updates, and pre-migration admin DM receipts remain deliverable.
+    """
     await cur.execute(
         """
         SELECT enabled, notify_enabled
@@ -201,66 +270,57 @@ async def _verify_data_task_push_permission_in_tx(
     )
     def_row = await cur.fetchone()
     if not isinstance(def_row, Mapping):
-        return (False, "unknown_task", "Data-task definition was not found.")
+        return (False, "unknown_task", "Data-task definition was not found.", False)
     if not bool(def_row.get("enabled")):
-        return (False, "task_disabled", "Data task is currently disabled.")
+        return (False, "task_disabled", "Data task is currently disabled.", False)
     if not bool(def_row.get("notify_enabled")):
-        return (False, "task_notify_disabled", "Notifications are disabled for this data task.")
+        return (False, "task_notify_disabled", "Notifications are disabled for this data task.", False)
 
-    from src.dalton.data_jobs.scheduler import build_data_task_notify_automation
-    from src.dalton.notify.dispatch import evaluate_user_notify_eligibility
+    using_ops_targets = target_kind == "group" or targets_source == "ops_settings"
 
-    automation = build_data_task_notify_automation(job_key)
-    allowed, skip_reason, effective_targets = await evaluate_user_notify_eligibility(
-        recipient_user_id,
-        automation,
-        conn=conn,
-        cached=False,
-    )
-    if not allowed:
-        return (
-            False,
-            skip_reason or "toggle_off",
-            "Current user notification preferences disable delivery for this data task.",
-        )
-
-    matched = False
-    for raw_t in effective_targets or ():
-        norm = normalize_channel_target(str(raw_t))
-        if norm is None:
-            continue
-        ch, canon = norm
-        if ch == platform and (canon == stored_target or canon == f"{platform}:@me"):
-            matched = True
-            break
-    if not matched:
-        return (
-            False,
-            "target_not_routed",
-            "Failure notice target is not authorized by the data task's current notification route.",
-        )
-
-    norm_rid = _normalize_uuid(run_id)
-    if norm_rid is not None:
+    if not using_ops_targets:
+        if not recipient_user_id:
+            return (
+                False,
+                "toggle_off",
+                "Failure notice recipient_user_id is missing.",
+                False,
+            )
         await cur.execute(
             """
-            SELECT notify_status
-            FROM dalton_data_task_runs
-            WHERE run_id = %s::uuid
+            SELECT model_preference, other_preference
+            FROM user_preferences
+            WHERE user_id = %s
             """,
-            (norm_rid,),
+            (recipient_user_id,),
         )
-        run_row = await cur.fetchone()
-        if isinstance(run_row, Mapping):
-            run_notify_st = str(run_row.get("notify_status") or "").strip().lower()
-            if run_notify_st in ("pending_dispatch", "dispatched"):
-                return (
-                    False,
-                    "covered_by_existing_delivery",
-                    "Data-task failure target is already handled by existing notify_on_failure delivery.",
-                )
+        pref_row = await cur.fetchone()
+        if isinstance(pref_row, Mapping):
+            for bag_key in ("model_preference", "other_preference"):
+                bag = pref_row.get(bag_key)
+                if isinstance(bag, Mapping) and "dalton_notify_enabled" in bag:
+                    if bag.get("dalton_notify_enabled") is False:
+                        return (
+                            False,
+                            "toggle_off",
+                            "Current user notification preferences disable delivery for this data task.",
+                            False,
+                        )
+                    break
 
-    return (True, "", "")
+    if await _is_data_task_target_covered_in_tx(
+        cur,
+        run_id=run_id,
+        stored_target=stored_target,
+    ):
+        return (
+            False,
+            "covered_by_existing_delivery",
+            "Data-task failure target is already handled by existing notify_on_failure delivery.",
+            using_ops_targets,
+        )
+
+    return (True, "", "", using_ops_targets)
 
 
 async def _dm_identity_matches(
@@ -365,46 +425,32 @@ async def authorize_failure_notice_plan(
                     requested_target=target,
                 )
 
-            parsed = _parse_dm_target(target)
+            parsed = _parse_failure_notice_target(
+                target, allow_group=(subject_kind == "data_task")
+            )
             if parsed is None:
                 return _deny_plan(
                     "failed",
                     "invalid_target",
-                    "Failure notice target must be a Feishu, Discord, or Weixin DM.",
+                    "Failure notice target format is not supported.",
                     requested_target=target,
                 )
 
+            payload = _payload_dict(row.get("payload_json"))
             recipient_user_id = str(row.get("recipient_user_id") or "").strip()
-            if not recipient_user_id:
-                return _deny_plan(
-                    "failed",
-                    "dm_binding_missing",
-                    "Failure notice recipient_user_id is missing.",
-                    requested_target=target,
-                )
-
-            if not await _dm_identity_matches(
-                cur,
-                user_id=recipient_user_id,
-                platform=parsed["platform"],
-                recipient_id=parsed["recipient_id"],
-            ):
-                return _deny_plan(
-                    "failed",
-                    "dm_binding_missing",
-                    "Recipient does not hold a matching active DM binding for this target.",
-                    requested_target=target,
-                )
-
+            using_ops_targets = False
             if subject_kind == "data_task":
-                dt_ok, dt_code, dt_msg = await _verify_data_task_push_permission_in_tx(
-                    cur,
-                    job_key=str(row.get("source_key") or "").strip(),
-                    run_id=str(row.get("subject_id") or "").strip(),
-                    recipient_user_id=recipient_user_id,
-                    stored_target=target,
-                    platform=parsed["platform"],
-                    conn=owned,
+                dt_ok, dt_code, dt_msg, using_ops_targets = (
+                    await _verify_data_task_push_permission_in_tx(
+                        cur,
+                        job_key=str(row.get("source_key") or "").strip(),
+                        run_id=str(row.get("subject_id") or "").strip(),
+                        recipient_user_id=recipient_user_id,
+                        stored_target=target,
+                        target_kind=parsed["target_kind"],
+                        targets_source=str(payload.get("targets_source") or "").strip(),
+                        conn=owned,
+                    )
                 )
                 if not dt_ok:
                     return _deny_plan(
@@ -414,7 +460,46 @@ async def authorize_failure_notice_plan(
                         requested_target=target,
                     )
 
-            payload = _payload_dict(row.get("payload_json"))
+            if using_ops_targets:
+                if parsed["platform"] == "weixin":
+                    await cur.execute(
+                        """
+                        SELECT 1
+                        FROM dalton_channel_weixin_accounts
+                        WHERE status = 'active'
+                          AND ilink_user_id = %s
+                        LIMIT 1
+                        """,
+                        (parsed["recipient_id"],),
+                    )
+                    if (await cur.fetchone()) is None:
+                        return _deny_plan(
+                            "failed",
+                            "weixin_account_inactive",
+                            "No active Weixin account matches this ops notify target.",
+                            requested_target=target,
+                        )
+            else:
+                if not recipient_user_id:
+                    return _deny_plan(
+                        "failed",
+                        "dm_binding_missing",
+                        "Failure notice recipient_user_id is missing.",
+                        requested_target=target,
+                    )
+                if not await _dm_identity_matches(
+                    cur,
+                    user_id=recipient_user_id,
+                    platform=parsed["platform"],
+                    recipient_id=parsed["recipient_id"],
+                ):
+                    return _deny_plan(
+                        "failed",
+                        "dm_binding_missing",
+                        "Recipient does not hold a matching active DM binding for this target.",
+                        requested_target=target,
+                    )
+
             d_key = failure_notice_delivery_key(tr_id)
             await cur.execute(
                 """
@@ -463,9 +548,9 @@ async def authorize_failure_notice_plan(
                 "target_receipt_id": tr_id,
                 "run_id": tr_id,
                 "subject_kind": subject_kind,
-                "owner_user_id": recipient_user_id,
+                "owner_user_id": recipient_user_id or "ops-notify",
                 "platform": parsed["platform"],
-                "target_kind": "dm",
+                "target_kind": parsed["target_kind"],
                 "requested_target": target,
                 "canonical_target_address": parsed["canonical_target_address"],
                 "recipient_id": parsed["recipient_id"],
@@ -603,7 +688,41 @@ async def authorize_and_claim_failure_notice(
                 )
                 locked_wx_accounts: list[Mapping[str, Any]] = []
                 if row_channel == "weixin" or pre_platform == "weixin":
-                    if pre_aid and pre_uid:
+                    row_subj_kind = str(row.get("subject_kind") or "").strip()
+                    row_wx_parsed = (
+                        _parse_dm_target(str(row.get("target") or "").strip())
+                        if row_channel == "weixin"
+                        else None
+                    )
+                    row_wx_ilink_uid = (
+                        row_wx_parsed["recipient_id"]
+                        if row_subj_kind == "data_task"
+                        and row_wx_parsed
+                        and row_wx_parsed["platform"] == "weixin"
+                        else ""
+                    )
+                    if row_wx_ilink_uid:
+                        wx_clauses = ["(status = 'active' AND ilink_user_id = %s)"]
+                        wx_params: list[Any] = [row_wx_ilink_uid]
+                        if pre_uid:
+                            wx_clauses.append("user_id = %s")
+                            wx_params.append(pre_uid)
+                        if pre_aid:
+                            wx_clauses.append("account_id = %s::uuid")
+                            wx_params.append(pre_aid)
+                        await cur.execute(
+                            f"""
+                            SELECT account_id::text AS account_id, user_id, ilink_bot_id,
+                                   bot_generation, ilink_user_id, status
+                            FROM dalton_channel_weixin_accounts
+                            WHERE {' OR '.join(wx_clauses)}
+                            ORDER BY account_id ASC
+                            FOR KEY SHARE
+                            """,
+                            tuple(wx_params),
+                        )
+                        locked_wx_accounts = list(await cur.fetchall() or [])
+                    elif pre_aid and pre_uid:
                         await cur.execute(
                             """
                             SELECT account_id::text AS account_id, user_id, ilink_bot_id,
@@ -710,36 +829,44 @@ async def authorize_and_claim_failure_notice(
                         "Supplied target does not match failure notice target.",
                     )
 
-                parsed = _parse_dm_target(stored_target)
+                parsed = _parse_failure_notice_target(
+                    stored_target, allow_group=(subject_kind == "data_task")
+                )
                 if parsed is None:
                     return _deny_claim(
                         "failed",
                         "invalid_target",
-                        "Failure notice target must be a Feishu, Discord, or Weixin DM.",
+                        "Failure notice target format is not supported.",
                     )
 
                 recipient_user_id = str(row.get("recipient_user_id") or "").strip()
-                if not recipient_user_id:
+
+                require_channel_platform_capability(parsed["platform"])
+
+                row_payload = _payload_dict(row.get("payload_json"))
+                using_ops_targets = False
+                if subject_kind == "data_task":
+                    dt_ok, dt_code, dt_msg, using_ops_targets = (
+                        await _verify_data_task_push_permission_in_tx(
+                            cur,
+                            job_key=str(row.get("source_key") or "").strip(),
+                            run_id=str(row.get("subject_id") or "").strip(),
+                            recipient_user_id=recipient_user_id,
+                            stored_target=stored_target,
+                            target_kind=parsed["target_kind"],
+                            targets_source=str(row_payload.get("targets_source") or "").strip(),
+                            conn=owned,
+                        )
+                    )
+                    if not dt_ok:
+                        return _deny_claim("failed", dt_code, dt_msg)
+
+                if not using_ops_targets and not recipient_user_id:
                     return _deny_claim(
                         "failed",
                         "dm_binding_missing",
                         "Failure notice recipient_user_id is missing.",
                     )
-
-                require_channel_platform_capability(parsed["platform"])
-
-                if subject_kind == "data_task":
-                    dt_ok, dt_code, dt_msg = await _verify_data_task_push_permission_in_tx(
-                        cur,
-                        job_key=str(row.get("source_key") or "").strip(),
-                        run_id=str(row.get("subject_id") or "").strip(),
-                        recipient_user_id=recipient_user_id,
-                        stored_target=stored_target,
-                        platform=parsed["platform"],
-                        conn=owned,
-                    )
-                    if not dt_ok:
-                        return _deny_claim("failed", dt_code, dt_msg)
 
                 wx_account_id: str | None = None
                 wx_bot_id: str | None = None
@@ -747,6 +874,7 @@ async def authorize_and_claim_failure_notice(
                 wx_recipient_id: str | None = None
                 wx_ctx_token: str | None = None
                 wx_ctx_version: int | None = None
+                wx_acc: Mapping[str, Any] | None = None
 
                 if parsed["platform"] == "weixin":
                     if gateway_epoch is not None or require_gateway_epoch:
@@ -758,19 +886,23 @@ async def authorize_and_claim_failure_notice(
                         )
                     from src.server.database.encryption import get_encryption_key
 
-                    wx_acc: Mapping[str, Any] | None = None
                     for acc_row in locked_wx_accounts:
-                        if (
-                            isinstance(acc_row, Mapping)
-                            and str(acc_row.get("user_id") or "").strip() == recipient_user_id
-                            and str(acc_row.get("status") or "").strip().lower() == "active"
-                        ):
+                        if not isinstance(acc_row, Mapping):
+                            continue
+                        if str(acc_row.get("status") or "").strip().lower() != "active":
+                            continue
+                        if str(acc_row.get("ilink_user_id") or "").strip() != parsed["recipient_id"]:
+                            continue
+                        if using_ops_targets:
+                            if wx_acc is None or (
+                                recipient_user_id
+                                and str(acc_row.get("user_id") or "").strip() == recipient_user_id
+                            ):
+                                wx_acc = acc_row
+                        elif str(acc_row.get("user_id") or "").strip() == recipient_user_id:
                             wx_acc = acc_row
                             break
-                    if (
-                        not isinstance(wx_acc, Mapping)
-                        or str(wx_acc.get("ilink_user_id") or "").strip() != parsed["recipient_id"]
-                    ):
+                    if not isinstance(wx_acc, Mapping):
                         return _deny_claim(
                             "failed",
                             "weixin_account_inactive",
@@ -802,7 +934,7 @@ async def authorize_and_claim_failure_notice(
                             "weixin_session_expired",
                             "Weixin reply token is missing.",
                         )
-                else:
+                elif not using_ops_targets:
                     if not await _dm_identity_matches(
                         cur,
                         user_id=recipient_user_id,
@@ -828,6 +960,17 @@ async def authorize_and_claim_failure_notice(
                         "Failure notice claim lease expired or was superseded.",
                     )
 
+                wx_holder_user_id = (
+                    str(wx_acc.get("user_id") or "").strip()
+                    if parsed["platform"] == "weixin" and isinstance(wx_acc, Mapping)
+                    else ""
+                )
+                delivery_user_id = (
+                    (wx_holder_user_id if using_ops_targets and wx_holder_user_id else "")
+                    or recipient_user_id
+                    or wx_holder_user_id
+                    or "ops-notify"
+                )
                 exec_uuid = _normalize_uuid(row.get("subject_id"))
                 if parsed["platform"] == "weixin":
                     await cur.execute(
@@ -861,7 +1004,7 @@ async def authorize_and_claim_failure_notice(
                         """,
                         (
                             cleaned_key,
-                            recipient_user_id,
+                            delivery_user_id,
                             tr_id,
                             exec_uuid,
                             bool(has_non_empty_text),
@@ -898,7 +1041,7 @@ async def authorize_and_claim_failure_notice(
                         """,
                         (
                             cleaned_key,
-                            recipient_user_id,
+                            delivery_user_id,
                             tr_id,
                             exec_uuid,
                             bool(has_non_empty_text),
@@ -913,10 +1056,11 @@ async def authorize_and_claim_failure_notice(
                     "recipient_id": parsed["recipient_id"],
                     "platform": parsed["platform"],
                     "target_address": parsed["canonical_target_address"],
+                    "target_kind": parsed["target_kind"],
                     "is_current": False,
                     "subject_kind": subject_kind,
                     "home_workspace_id": get_home_workspace_id(
-                        recipient_user_id or "failure-notice"
+                        delivery_user_id or "failure-notice"
                     ),
                     "weixin_context_token": wx_ctx_token,
                 }

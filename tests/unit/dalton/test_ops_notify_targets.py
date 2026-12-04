@@ -324,7 +324,8 @@ async def test_write_read_clear_optimistic_lock_audit_and_redis_notify(
     assert store.audit[-1]["action"] == "rotate"
     assert store.audit[-1]["previous_source"] == "saved"
 
-    # Clear deletes the deployment_settings row
+    # Clear persists an explicit empty JSON list so read_ops_notify_targets distinguishes
+    # "admin saved [] (silence)" from "never configured (fallback to primary admin DM)".
     res3 = await mod.write_ops_notify_targets(
         [],
         expected_revision=2,
@@ -332,15 +333,30 @@ async def test_write_read_clear_optimistic_lock_audit_and_redis_notify(
         conn=store.make_conn(),
     )
     assert res3.revision == 3
-    assert res3.configured is False
-    assert store.deleted_names == [mod.OPS_NOTIFY_TARGETS_SETTING_KEY]
+    assert res3.changed is True
+    assert res3.configured is True
+    assert res3.targets == ()
+    assert store.deleted_names == []
+    assert store.rows[mod.OPS_NOTIFY_TARGETS_SETTING_KEY][0] == "[]"
     assert store.audit[-1]["action"] == "clear"
     assert store.audit[-1]["value_fingerprint"] is None
 
     after_clear = await mod.read_ops_notify_targets(conn=store.make_conn())
     assert after_clear.revision == 3
-    assert after_clear.configured is False
+    assert after_clear.configured is True
     assert after_clear.targets == ()
+
+    # Saving [] again when already stored as [] is a no-op with configured=True
+    res4 = await mod.write_ops_notify_targets(
+        [],
+        expected_revision=3,
+        actor_user_id=_ADMIN_UID,
+        conn=store.make_conn(),
+    )
+    assert res4.revision == 3
+    assert res4.changed is False
+    assert res4.configured is True
+    assert res4.targets == ()
 
 
 @pytest.mark.asyncio

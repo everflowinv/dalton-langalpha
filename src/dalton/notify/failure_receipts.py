@@ -838,96 +838,233 @@ async def evaluate_data_task_failure_notice_eligibility(
     task_notify_enabled: bool | None = None,
     notify_status: str | None = None,
     evaluate_eligibility_fn: Callable[..., Awaitable[tuple[bool, str | None, list[str]]]] | None = None,
+    source_out: list[str] | None = None,
 ) -> tuple[bool, str | None, list[tuple[str, str]], set[tuple[str, str]]]:
-    """Evaluate data-task push settings, DM targets, and ``notify_on_failure`` overlap.
+    """Evaluate data-task push settings, ops/fallback targets, and ``notify_on_failure`` overlap.
 
-    Reuses the same push-permission checks as ``dispatch_data_task_run_notification``:
-    - ``dalton_data_task_defs.enabled`` and ``dalton_data_task_defs.notify_enabled``
-    - ``evaluate_user_notify_eligibility(recipient_user_id, build_data_task_notify_automation(job_key))``
-    - Excludes every target already handled by ``notify_status IN ('pending_dispatch', 'dispatched')``.
-
-    Never falls back to ``load_bound_dm_targets`` when targets are empty or disabled.
+    - Enforces ``dalton_data_task_defs.enabled`` and ``dalton_data_task_defs.notify_enabled`` and
+      forwards ``notify_storage_mode`` / ``notify_routes`` to ``build_data_task_notify_automation``.
+    - Reads global ``DALTON_OPS_NOTIFY_TARGETS`` (filtered by enabled channels, allowing both
+      group/channel and DM targets).
+    - Silences (logging INFO) only when admins explicitly saved an empty list
+      (``configured=True, targets=[]``).
+    - When global ops targets are unconfigured (``configured=False``) or unreadable (decrypt/DB
+      error, logged at WARNING), falls back to the primary admin's personal DM eligibility.
+    - Deduplicates ``covered`` strictly per run & exact actual recipient already successfully
+      delivered (never collapsing DMs via ``@me`` wildcards, and never treating
+      ``pending_dispatch`` as covered).
     """
     cleaned_job_key = str(job_key or "").strip()
     cleaned_uid = str(recipient_user_id or "").strip()
-    if not cleaned_job_key or not cleaned_uid:
+    if not cleaned_job_key:
         return (False, "toggle_off", [], set())
 
     if task_notify_enabled is False:
         return (False, "task_notify_disabled", [], set())
 
+    def_storage_mode: str | None = None
+    def_notify_enabled: bool | None = task_notify_enabled
+    def_notify_routes: list[str] | None = None
+    sent_covered: set[tuple[str, str]] = set()
+    norm_rid = _normalize_uuid(run_id) if run_id else None
+
     async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT enabled, notify_enabled, notify_storage_mode, notify_routes
+            FROM dalton_data_task_defs
+            WHERE job_key = %s
+            """,
+            (cleaned_job_key,),
+        )
+        def_row = await cur.fetchone()
         if task_notify_enabled is None:
-            await cur.execute(
-                """
-                SELECT enabled, notify_enabled
-                FROM dalton_data_task_defs
-                WHERE job_key = %s
-                """,
-                (cleaned_job_key,),
-            )
-            def_row = await cur.fetchone()
             if not isinstance(def_row, Mapping):
                 return (False, "unknown_task", [], set())
             if not bool(def_row.get("enabled")):
                 return (False, "task_disabled", [], set())
             if not bool(def_row.get("notify_enabled")):
                 return (False, "task_notify_disabled", [], set())
+        if isinstance(def_row, Mapping):
+            raw_mode = def_row.get("notify_storage_mode")
+            if isinstance(raw_mode, str) and raw_mode.strip():
+                def_storage_mode = raw_mode.strip()
+            if def_notify_enabled is None and def_row.get("notify_enabled") is not None:
+                def_notify_enabled = bool(def_row.get("notify_enabled"))
+            raw_routes = def_row.get("notify_routes")
+            if isinstance(raw_routes, list):
+                def_notify_routes = [str(item).strip() for item in raw_routes if str(item or "").strip()]
 
         eff_notify_status = str(notify_status or "").strip().lower()
-        if not eff_notify_status and run_id:
-            norm_rid = _normalize_uuid(run_id)
-            if norm_rid is not None:
-                await cur.execute(
-                    """
-                    SELECT notify_status
-                    FROM dalton_data_task_runs
-                    WHERE run_id = %s::uuid
-                    """,
-                    (norm_rid,),
-                )
-                run_row = await cur.fetchone()
-                if isinstance(run_row, Mapping):
-                    eff_notify_status = str(run_row.get("notify_status") or "").strip().lower()
+        if not eff_notify_status and norm_rid is not None:
+            await cur.execute(
+                """
+                SELECT notify_status
+                FROM dalton_data_task_runs
+                WHERE run_id = %s::uuid
+                """,
+                (norm_rid,),
+            )
+            run_row = await cur.fetchone()
+            if isinstance(run_row, Mapping):
+                eff_notify_status = str(run_row.get("notify_status") or "").strip().lower()
+
+        if norm_rid is not None:
+            await cur.execute(
+                """
+                SELECT channel, target, status
+                FROM dalton_notify_deliveries
+                WHERE lower(execution_id) = lower(%s)
+                """,
+                (norm_rid,),
+            )
+            delivery_rows = list(await cur.fetchall() or [])
+            if delivery_rows:
+                for d_row in delivery_rows:
+                    if not isinstance(d_row, Mapping):
+                        continue
+                    if str(d_row.get("status") or "").strip().lower() != "sent":
+                        continue
+                    parsed_d = normalize_channel_target(str(d_row.get("target") or ""))
+                    if parsed_d is None:
+                        continue
+                    d_ch, d_canon = parsed_d
+                    if d_canon != f"{d_ch}:@me":
+                        sent_covered.add((d_ch, d_canon))
 
     from src.dalton.data_jobs.scheduler import build_data_task_notify_automation
     from src.dalton.notify.dispatch import evaluate_user_notify_eligibility
+    from src.dalton.ops_notify_targets import read_ops_notify_targets
 
-    automation = build_data_task_notify_automation(cleaned_job_key)
-    if evaluate_eligibility_fn is not None:
-        allowed, skip_reason, effective_targets = await evaluate_eligibility_fn(
-            cleaned_uid, automation
-        )
-    else:
-        allowed, skip_reason, effective_targets = await evaluate_user_notify_eligibility(
-            cleaned_uid,
-            automation,
+    def _normalize_concrete_route(raw_t: str) -> tuple[str, str] | None:
+        parsed_r = normalize_channel_target(raw_t)
+        if parsed_r is not None:
+            r_ch, r_canon = parsed_r
+            return None if r_canon == f"{r_ch}:@me" else (r_ch, r_canon)
+        cleaned_r = str(raw_t or "").strip()
+        if cleaned_r.startswith("feishu:oc_"):
+            ident = cleaned_r.split(":", 1)[1].strip()
+            if _FEISHU_CHAT_RE.match(f"feishu:chat:{ident}"):
+                return ("feishu", f"feishu:chat:{ident}")
+        if cleaned_r.startswith("discord:") and cleaned_r.count(":") == 1:
+            ident = cleaned_r.split(":", 1)[1].strip()
+            if _DISCORD_CHANNEL_RE.match(f"discord:channel:{ident}"):
+                return ("discord", f"discord:channel:{ident}")
+        return None
+
+    ops_read_failed = False
+    ops_snapshot = None
+    try:
+        ops_snapshot = await read_ops_notify_targets(
             conn=conn,
-            cached=False,
+            raise_on_decrypt_error=True,
+            filter_enabled=False,
         )
-    if not allowed:
-        return (False, skip_reason or "toggle_off", [], set())
+    except Exception as exc:
+        ops_read_failed = True
+        logger.warning(
+            "Failed to read global ops notify targets for data task %s (%s); falling back to primary admin DM",
+            cleaned_job_key,
+            type(exc).__name__,
+        )
 
-    dm_targets: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    covered: set[tuple[str, str]] = set()
-    existing_delivery_active = eff_notify_status in ("pending_dispatch", "dispatched")
-
-    for raw in effective_targets or ():
-        parsed = normalize_channel_target(str(raw))
-        if parsed is None:
-            continue
-        ch, canon = parsed
-        if existing_delivery_active:
-            covered.add((ch, canon))
-            if canon == f"{ch}:@me" or _is_dm_target(canon):
-                covered.add((ch, f"{ch}:@me"))
-        if _is_dm_target(canon) and is_channel_target_enabled(canon):
+    raw_ops_count = len(ops_snapshot.targets) if ops_snapshot is not None else 0
+    ops_targets: list[tuple[str, str]] = []
+    ops_seen: set[tuple[str, str]] = set()
+    if ops_snapshot is not None:
+        for raw in ops_snapshot.targets:
+            parsed = normalize_channel_target(str(raw))
+            if parsed is None:
+                continue
+            ch, canon = parsed
+            if not is_channel_target_enabled(canon):
+                continue
             pair = (ch, canon)
-            if pair not in seen:
-                seen.add(pair)
-                dm_targets.append(pair)
+            if pair not in ops_seen:
+                ops_seen.add(pair)
+                ops_targets.append(pair)
 
+    automation = build_data_task_notify_automation(
+        cleaned_job_key,
+        notify_storage_mode=def_storage_mode,
+        notify_enabled=def_notify_enabled,
+        notify_routes=def_notify_routes,
+    )
+
+    # Exclude exact targets already sent in dalton_notify_deliveries PLUS targets owned
+    # by this task's own notify_routes when normal notify_on_failure is active for this run
+    # (pending_dispatch / dispatched), avoiding duplicate delivery between the two paths.
+    covered: set[tuple[str, str]] = set(sent_covered)
+    if eff_notify_status in ("pending_dispatch", "dispatched"):
+        if def_storage_mode == "task_row":
+            for raw_r in def_notify_routes or ():
+                norm_r = _normalize_concrete_route(str(raw_r))
+                if norm_r is not None:
+                    covered.add(norm_r)
+        elif cleaned_uid:
+            if evaluate_eligibility_fn is not None:
+                eff_allowed, _eff_skip, effective_targets = await evaluate_eligibility_fn(
+                    cleaned_uid, automation
+                )
+            else:
+                eff_allowed, _eff_skip, effective_targets = await evaluate_user_notify_eligibility(
+                    cleaned_uid,
+                    automation,
+                    conn=conn,
+                    cached=False,
+                )
+            if eff_allowed:
+                for raw_r in effective_targets or ():
+                    norm_r = _normalize_concrete_route(str(raw_r))
+                    if norm_r is not None:
+                        covered.add(norm_r)
+
+    if ops_targets:
+        if source_out is not None:
+            source_out.append("ops_settings")
+        return (True, None, ops_targets, covered)
+
+    if (
+        not ops_read_failed
+        and ops_snapshot is not None
+        and ops_snapshot.configured
+        and raw_ops_count == 0
+    ):
+        logger.info(
+            "data_task_failure_notice_silenced_ops_targets_empty job_key=%s",
+            cleaned_job_key,
+        )
+        return (False, "ops_targets_silenced", [], set())
+
+    if not ops_read_failed:
+        if ops_snapshot is not None and ops_snapshot.configured and raw_ops_count > 0:
+            logger.warning(
+                "Global ops notify targets were all filtered out by disabled channel capabilities "
+                "for data task %s; falling back to primary admin DM",
+                cleaned_job_key,
+            )
+        else:
+            logger.warning(
+                "Global ops notify targets are not configured for data task %s; "
+                "falling back to primary admin DM",
+                cleaned_job_key,
+            )
+
+    # Fallback when global ops notify targets are unconfigured, unreadable, or filtered
+    # empty by channel capability switches: resolve the primary administrator's DM targets
+    # directly without consulting the task's own notify_routes (which may be group-only).
+    if not cleaned_uid:
+        return (False, "toggle_off", [], set())
+
+    dm_targets = await _resolve_dm_targets_in_tx(
+        conn,
+        cleaned_uid,
+        explicit_targets=None,
+        allow_bound_fallback=True,
+        allow_group_targets=False,
+    )
+    if source_out is not None:
+        source_out.append("admin_fallback")
     return (True, None, dm_targets, covered)
 
 
@@ -937,8 +1074,9 @@ async def _resolve_dm_targets_in_tx(
     *,
     explicit_targets: Sequence[str] | None = None,
     allow_bound_fallback: bool = True,
+    allow_group_targets: bool = False,
 ) -> list[tuple[str, str]]:
-    """Resolve enabled DM targets for ``recipient_user_id`` inside the active transaction."""
+    """Resolve enabled DM targets (or group targets when explicitly enabled) inside the active tx."""
     candidates: list[str] = []
     has_explicit_pref_list = False
     if explicit_targets is not None:
@@ -979,7 +1117,7 @@ async def _resolve_dm_targets_in_tx(
         if parsed is None:
             continue
         ch, canon = parsed
-        if not _is_dm_target(canon):
+        if not allow_group_targets and not _is_dm_target(canon):
             continue
         if not is_channel_target_enabled(canon):
             continue
@@ -1200,12 +1338,14 @@ async def enqueue_failure_notice_in_tx(
             if norm is not None:
                 ch, canon = norm
                 covered.add((ch, canon))
-                if canon == f"{ch}:@me" or _is_dm_target(canon):
+                if kind != "data_task" and (canon == f"{ch}:@me" or _is_dm_target(canon)):
                     covered.add((ch, f"{ch}:@me"))
 
     # 3. Resolve candidate DM targets and deduplicate against automation_finish / notify_on_failure
     ineligible_reason: str | None = None
+    dt_targets_source: str | None = None
     if kind == "data_task" and targets is None:
+        dt_source_out: list[str] = []
         dt_allowed, dt_skip_reason, dt_dm_targets, dt_covered = (
             await evaluate_data_task_failure_notice_eligibility(
                 conn,
@@ -1214,8 +1354,11 @@ async def enqueue_failure_notice_in_tx(
                 run_id=subj_id,
                 task_notify_enabled=data_task_notify_enabled,
                 notify_status=data_task_notify_status,
+                source_out=dt_source_out,
             )
         )
+        if dt_source_out:
+            dt_targets_source = dt_source_out[-1]
         covered.update(dt_covered)
         if not dt_allowed:
             ineligible_reason = dt_skip_reason or "toggle_off"
@@ -1231,6 +1374,7 @@ async def enqueue_failure_notice_in_tx(
             eff_recipient,
             explicit_targets=targets,
             allow_bound_fallback=(kind != "data_task"),
+            allow_group_targets=(kind == "data_task"),
         )
 
     uncovered_targets = [
@@ -1256,7 +1400,13 @@ async def enqueue_failure_notice_in_tx(
 
     # If no targets remain: either disabled/covered (not_applicable) or unconfigured
     if not uncovered_targets:
-        if ineligible_reason in ("task_disabled", "task_notify_disabled", "toggle_off", "unknown_task"):
+        if ineligible_reason in (
+            "task_disabled",
+            "task_notify_disabled",
+            "toggle_off",
+            "unknown_task",
+            "ops_targets_silenced",
+        ):
             terminal_agg = "not_applicable"
         elif (candidate_targets and len(uncovered_targets) == 0) or (not candidate_targets and covered):
             terminal_agg = "not_applicable"
@@ -1422,6 +1572,8 @@ async def enqueue_failure_notice_in_tx(
                 metadata=metadata,
                 channel=ch,
             )
+            if kind == "data_task" and dt_targets_source:
+                payload["targets_source"] = dt_targets_source
             await cur.execute(
                 """
                 INSERT INTO dalton_failure_notice_targets (

@@ -42,6 +42,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
 from src.dalton.bullbear_tickers import bullbear_report_profiles
+from src.dalton.capabilities import is_channel_target_enabled
 from src.dalton.data_jobs.notification_payloads import (
     DataTaskNotificationError,
     extract_feishu_cards_body_fingerprint,
@@ -61,6 +62,8 @@ logger = logging.getLogger(__name__)
 
 REPORT_SOURCE = "automation_report"
 FAILURE_ALERT_SOURCE = "automation_report_failure_alert"
+FAILURE_TARGETS_SOURCE_OPS_SETTINGS = "ops_settings"
+FAILURE_TARGETS_SOURCE_PROFILE = "profile"
 PAYLOAD_VERSION = 1
 # Certain card failures at the attempt cap may notify the saved failure targets.
 # Uncertain native codes stay on reconciliation. Permission and route skips do not.
@@ -150,8 +153,8 @@ MAX_TEXT_CHARS = 40000
 MAX_PROFILE_TARGETS = 5
 QUIET_MATERIALS = frozenset({"no", "no_change", "no-change"})
 
-_PROFILE_REQUIRED_KEYS = frozenset({"profile", "report_targets", "failure_targets"})
-_PROFILE_OPTIONAL_KEYS = frozenset({"text_targets"})
+_PROFILE_REQUIRED_KEYS = frozenset({"profile", "report_targets"})
+_PROFILE_OPTIONAL_KEYS = frozenset({"text_targets", "failure_targets"})
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
@@ -354,11 +357,16 @@ def parse_report_profile(
     if not isinstance(profile_id, str) or profile_id not in REPORT_PROFILES:
         return None, "profile_invalid"
     report_targets = _clean_target_list(raw.get("report_targets"), outcome="cards")
-    failure_targets = _clean_target_list(
-        raw.get("failure_targets"), outcome="failure_text"
-    )
-    if report_targets is None or failure_targets is None:
+    if report_targets is None:
         return None, "profile_invalid"
+    if "failure_targets" in raw:
+        failure_targets = _clean_target_list(
+            raw.get("failure_targets"), outcome="failure_text"
+        )
+        if failure_targets is None:
+            return None, "profile_invalid"
+    else:
+        failure_targets = None
     if "text_targets" in raw:
         text_targets = _clean_target_list(raw.get("text_targets"), outcome="text")
         if text_targets is None:
@@ -548,7 +556,7 @@ def build_failure_alert_payload(
                 "attempt_count": attempt,
             }
         )
-    return {
+    payload: dict[str, Any] = {
         "source": FAILURE_ALERT_SOURCE,
         "version": PAYLOAD_VERSION,
         "original_execution_id": execution_id,
@@ -566,6 +574,9 @@ def build_failure_alert_payload(
         "content_sha256": digest,
         "failed_card_targets": summary,
     }
+    if report_payload.get("failure_targets_source") == FAILURE_TARGETS_SOURCE_OPS_SETTINGS:
+        payload["failure_targets_source"] = FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+    return payload
 
 
 def automation_report_content_sha256(
@@ -1119,9 +1130,39 @@ async def submit_automation_report(
                     exec_unit_id = str(row.get("coverage_unit_id") or "").strip()
                     exec_unit_ver = row.get("coverage_unit_version")
                     gate_include_chats: bool | None = None
+                    content_kind = str(prepared["content_kind"])
+                    resolved_failure_targets, failure_targets_source = (
+                        await _resolve_failure_targets(parsed, conn=owned)
+                    )
+                    is_ops_failure_text = (
+                        content_kind == "failure_text"
+                        and failure_targets_source == FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+                    )
+                    if content_kind == "failure_text" and not resolved_failure_targets:
+                        logger.info(
+                            "report_failure_text_silenced source=%s automation_id=%s execution_id=%s report_run_id=%s",
+                            failure_targets_source,
+                            str(row["automation_id"]),
+                            str(row["automation_execution_id"]),
+                            cleaned_run,
+                        )
+                        return {
+                            "ok": True,
+                            "action": action,
+                            "quiet": True,
+                            "code": "no_failure_targets",
+                            "report_run_id": cleaned_run,
+                            "profile": str(parsed["profile"]),
+                            "content_kind": "failure_text",
+                            "delivery_confirmed": False,
+                            "status": "skipped",
+                            "targets": [],
+                            "results": [],
+                            "created": False,
+                        }
                     from src.dalton.settings import is_coverage_units_enabled
 
-                    if is_coverage_units_enabled():
+                    if is_coverage_units_enabled() and not is_ops_failure_text:
                         from src.dalton.notify.dispatch import (
                             _normalize_coverage_unit_version,
                             _resolve_unit_managed_notify_gate,
@@ -1149,8 +1190,14 @@ async def submit_automation_report(
                         owner_user_id=str(row["user_id"]),
                         automation=_automation_view(row),
                         profile=parsed,
-                        content_kind=str(prepared["content_kind"]),
+                        content_kind=content_kind,
                         include_chat_targets=gate_include_chats,
+                        ops_failure_targets=(
+                            resolved_failure_targets if is_ops_failure_text else None
+                        ),
+                        failure_targets_source=(
+                            failure_targets_source if content_kind == "failure_text" else None
+                        ),
                         resolve_enabled_fn=resolve_enabled_fn,
                         resolve_overrides_fn=resolve_overrides_fn,
                         resolve_targets_fn=resolve_targets_fn,
@@ -1176,6 +1223,8 @@ async def submit_automation_report(
                         owner_user_id=str(row["user_id"]),
                         automation_id=str(row["automation_id"]),
                         targets=targets,
+                        failure_target_snapshot=resolved_failure_targets,
+                        failure_targets_source=failure_targets_source,
                         coverage_unit_id=exec_unit_id or None,
                         coverage_unit_version=exec_unit_ver,
                     )
@@ -1319,7 +1368,7 @@ def _target_allowed(target: str, *, outcome: str) -> bool:
             _FEISHU_CHAT_TARGET_RE.fullmatch(target)
             or _FEISHU_USER_TARGET_RE.fullmatch(target)
         )
-    if outcome == "text":
+    if outcome in ("text", "failure_text"):
         return bool(
             _FEISHU_CHAT_TARGET_RE.fullmatch(target)
             or _FEISHU_USER_TARGET_RE.fullmatch(target)
@@ -1327,7 +1376,95 @@ def _target_allowed(target: str, *, outcome: str) -> bool:
             or _DISCORD_CHANNEL_TARGET_RE.fullmatch(target)
             or _WEIXIN_USER_TARGET_RE.fullmatch(target)
         )
-    return bool(_DISCORD_USER_TARGET_RE.fullmatch(target))
+    return False
+
+
+async def _resolve_primary_admin_dm_targets(conn: Any) -> list[str]:
+    """Resolve enabled DM targets for the primary administrator as ops fallback."""
+    try:
+        from src.dalton.access_tiers import get_primary_admin_user_id
+        from src.dalton.notify.failure_receipts import _resolve_dm_targets_in_tx
+
+        admin_uid = str((await get_primary_admin_user_id(conn=conn)) or "").strip()
+        if not admin_uid:
+            return []
+        pairs = await _resolve_dm_targets_in_tx(
+            conn,
+            admin_uid,
+            explicit_targets=None,
+            allow_bound_fallback=True,
+            allow_group_targets=False,
+        )
+        return [
+            tgt
+            for _ch, tgt in pairs
+            if _target_allowed(tgt, outcome="failure_text") and is_channel_target_enabled(tgt)
+        ]
+    except Exception as exc:
+        logger.warning(
+            "Failed to resolve primary admin DM fallback targets (%s)",
+            type(exc).__name__,
+        )
+        return []
+
+
+async def _resolve_failure_targets(
+    profile: Mapping[str, Any],
+    *,
+    conn: Any,
+) -> tuple[list[str], str]:
+    """Return ``(targets, source)`` for report failure alerts.
+
+    - Explicit ``failure_targets`` list on ``profile`` (including ``[]``) acts as
+      a per-task override (``source="profile"``).
+    - When omitted (``None``), reads global ``DALTON_OPS_NOTIFY_TARGETS``:
+      - Non-empty enabled targets -> use them.
+      - Explicitly saved empty list (``configured=True, targets=[]``) -> silence.
+      - Unconfigured (``configured=False``) or read/decrypt error (logged at
+        WARNING) -> fall back to the primary administrator's DM targets.
+    """
+    explicit = profile.get("failure_targets")
+    if explicit is not None:
+        if not isinstance(explicit, list) or any(not isinstance(item, str) for item in explicit):
+            return [], FAILURE_TARGETS_SOURCE_PROFILE
+        return list(explicit), FAILURE_TARGETS_SOURCE_PROFILE
+
+    from src.dalton.ops_notify_targets import read_ops_notify_targets
+
+    try:
+        snapshot = await read_ops_notify_targets(
+            conn=conn,
+            raise_on_decrypt_error=True,
+            filter_enabled=False,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to read global ops notify targets (%s); falling back to primary admin DM",
+            type(exc).__name__,
+        )
+        fallback_targets = await _resolve_primary_admin_dm_targets(conn)
+        return fallback_targets, FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+
+    raw_targets = [
+        t for t in snapshot.targets if _target_allowed(t, outcome="failure_text")
+    ]
+    targets = [t for t in raw_targets if is_channel_target_enabled(t)]
+    if targets:
+        return targets, FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+    if snapshot.configured and len(snapshot.targets) == 0:
+        logger.info("report_failure_targets_silenced_ops_targets_empty")
+        return [], FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+    if snapshot.configured:
+        logger.warning(
+            "Global ops notify targets were all filtered out by disabled channel capabilities; "
+            "falling back to primary admin DM"
+        )
+    else:
+        logger.warning(
+            "Global ops notify targets are not configured; falling back to primary admin DM"
+        )
+    fallback_targets = await _resolve_primary_admin_dm_targets(conn)
+    return fallback_targets, FAILURE_TARGETS_SOURCE_OPS_SETTINGS
 
 
 def _outcome_targets(profile: Mapping[str, Any], content_kind: str) -> list[str] | None:
@@ -1683,6 +1820,8 @@ def _build_payload(
     owner_user_id: str,
     automation_id: str,
     targets: Sequence[str],
+    failure_target_snapshot: Sequence[str] | None = None,
+    failure_targets_source: str | None = None,
     coverage_unit_id: str | None = None,
     coverage_unit_version: Any = None,
 ) -> dict[str, Any]:
@@ -1708,14 +1847,25 @@ def _build_payload(
             if hasattr(coverage_unit_version, "isoformat")
             else str(coverage_unit_version)
         )
+    resolved_failure_snap = (
+        list(failure_target_snapshot)
+        if failure_target_snapshot is not None
+        else list(profile.get("failure_targets") or [])
+    )
     if prepared["content_kind"] == "cards":
         payload["cards"] = prepared["cards"]
-        payload["failure_target_snapshot"] = list(profile["failure_targets"])
+        payload["failure_target_snapshot"] = resolved_failure_snap
+        if failure_targets_source == FAILURE_TARGETS_SOURCE_OPS_SETTINGS:
+            payload["failure_targets_source"] = FAILURE_TARGETS_SOURCE_OPS_SETTINGS
     elif prepared["content_kind"] == "text":
         payload["text"] = prepared["text"]
-        payload["failure_target_snapshot"] = list(profile["failure_targets"])
+        payload["failure_target_snapshot"] = resolved_failure_snap
+        if failure_targets_source == FAILURE_TARGETS_SOURCE_OPS_SETTINGS:
+            payload["failure_targets_source"] = FAILURE_TARGETS_SOURCE_OPS_SETTINGS
     else:
         payload["failure_text"] = prepared["failure_text"]
+        if failure_targets_source == FAILURE_TARGETS_SOURCE_OPS_SETTINGS:
+            payload["failure_targets_source"] = FAILURE_TARGETS_SOURCE_OPS_SETTINGS
     return payload
 
 
@@ -1924,6 +2074,8 @@ async def _authorize_all_targets(
     profile: Mapping[str, Any],
     content_kind: str,
     include_chat_targets: bool | None = None,
+    ops_failure_targets: Sequence[str] | None = None,
+    failure_targets_source: str | None = None,
     resolve_enabled_fn: Callable[[str | None], Awaitable[bool]] | None,
     resolve_overrides_fn: Callable[[str | None], Awaitable[dict[str, bool]]] | None,
     resolve_targets_fn: Callable[[str | None], Awaitable[list[str]]] | None,
@@ -1934,6 +2086,20 @@ async def _authorize_all_targets(
     from src.dalton.database.channel_gateway import _verify_group_target_deliverable
     from src.dalton.database.data_task_notifications import _parse_requested_notify_target
     from src.dalton.notify.dispatch import evaluate_user_notify_eligibility
+
+    if (
+        content_kind == "failure_text"
+        and failure_targets_source == FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+    ):
+        intended_ops = list(ops_failure_targets or [])
+        if not intended_ops:
+            return None, "no_authorized_target"
+        for target in intended_ops:
+            if _parse_requested_notify_target(target) is None:
+                return None, "profile_invalid"
+            if not is_channel_target_enabled(target):
+                return None, "no_authorized_target"
+        return intended_ops, None
 
     intended = _outcome_targets(profile, content_kind)
     if not intended:
@@ -2076,6 +2242,8 @@ def saved_report_target_still_configured(
     automation: Any,
     payload: Mapping[str, Any],
     target: str,
+    *,
+    ops_notify_targets: Sequence[str] | None = None,
 ) -> tuple[bool, str]:
     """Return whether ``target`` is still on the task's current report profile.
 
@@ -2098,6 +2266,13 @@ def saved_report_target_still_configured(
     if not isinstance(snapshot, list) or cleaned not in snapshot:
         return False, "target_removed"
     kind = str(payload.get("content_kind") or "")
+    if (
+        kind == "failure_text"
+        and payload.get("failure_targets_source") == FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+    ):
+        # Deliver strictly by the enqueued target_snapshot (already verified above);
+        # do not re-filter against current global ops settings at claim time.
+        return True, ""
     intended = _outcome_targets(parsed, kind)
     if intended is None or cleaned not in intended:
         return False, "target_removed"
@@ -2336,13 +2511,15 @@ def _reconcile_lock_names_including_failure_targets(
             continue
         execution_id = str(row.get("execution_id") or "")
         for target in snapshot:
-            name = _reconcile_lock_name(
-                execution_id,
-                target.split(":", 1)[0],
-                target,
-            )
-            if name:
-                names.add(name)
+            base_channel = target.split(":", 1)[0].strip().lower()
+            for lock_ch in (base_channel, f"{base_channel}:failure_alert"):
+                name = _reconcile_lock_name(
+                    execution_id,
+                    lock_ch,
+                    target,
+                )
+                if name:
+                    names.add(name)
     return tuple(sorted(names))
 
 
@@ -2587,6 +2764,12 @@ async def _ensure_report_failure_alert_locked(
     ):
         return _alert_result("failure_snapshot_missing", ok=True)
     if not snapshot:
+        logger.info(
+            "report_failure_alert_silenced source=%s execution_id=%s automation_id=%s",
+            str(report_payload.get("failure_targets_source") or FAILURE_TARGETS_SOURCE_PROFILE),
+            execution_id,
+            str(report_payload.get("automation_id") or ""),
+        )
         return _alert_result("no_failure_targets", ok=True)
 
     reconciler = reconcile_row_fn
@@ -2636,23 +2819,10 @@ async def _ensure_report_failure_alert_locked(
         != str(locked.get("automation_id") or "").lower()
     ):
         raise _FailureAlertConflict()
-    # A failure recipient that already holds this report body cannot take a
-    # second delivery row. Skip it and keep every other failure recipient.
-    body_targets = {str(row.get("target") or "").strip() for row in report_rows}
-    skipped = [target for target in snapshot if target in body_targets]
-    alert_targets = [target for target in snapshot if target not in body_targets]
-    if skipped:
-        logger.warning(
-            "failure_target_is_delivery_target execution_id=%s targets=%s",
-            stored_execution,
-            skipped,
-        )
-    if not alert_targets:
-        return _alert_result(
-            "failure_target_is_delivery_target",
-            ok=True,
-            targets=skipped,
-        )
+    # Failure alerts occupy their own delivery key (channel = "<platform>:failure_alert")
+    # so a failure recipient that overlaps a report delivery target still receives the
+    # failure text without colliding with the report body row.
+    alert_targets = list(snapshot)
     enriched_terminal = await _enrich_terminal_rows_with_channel_errors(cur, terminal)
     expected = build_failure_alert_payload(
         report_payload=report_payload,
@@ -2666,7 +2836,12 @@ async def _ensure_report_failure_alert_locked(
         terminal_rows=terminal,
         failure_targets=alert_targets,
     )
-    by_target = {str(row.get("target") or "").strip(): row for row in rows}
+    existing_alert_rows = [
+        row
+        for row in rows
+        if is_failure_alert_payload(_payload_dict(row.get("payload_json")))
+    ]
+    by_target = {str(row.get("target") or "").strip(): row for row in existing_alert_rows}
     for target in alert_targets:
         existing = by_target.get(target)
         if existing is None:
@@ -2684,7 +2859,8 @@ async def _ensure_report_failure_alert_locked(
     for target in alert_targets:
         if target in by_target:
             continue
-        channel = target.split(":", 1)[0].strip().lower()
+        base_channel = target.split(":", 1)[0].strip().lower()
+        alert_channel = f"{base_channel}:failure_alert"
         await cur.execute(
             """
             INSERT INTO dalton_notify_deliveries (
@@ -2700,7 +2876,7 @@ async def _ensure_report_failure_alert_locked(
                 stored_execution,
                 automation_id,
                 owner_user_id,
-                channel,
+                alert_channel,
                 target,
                 encoded,
             ),
@@ -2708,10 +2884,15 @@ async def _ensure_report_failure_alert_locked(
         if await cur.fetchone() is not None:
             created = True
     refreshed = await _lock_execution_delivery_rows(cur, execution_id)
+    refreshed_alerts = [
+        row
+        for row in refreshed
+        if is_failure_alert_payload(_payload_dict(row.get("payload_json")))
+    ]
     for target in alert_targets:
         matched = [
             row
-            for row in refreshed
+            for row in refreshed_alerts
             if str(row.get("target") or "").strip() == target
         ]
         if len(matched) != 1 or not _failure_alert_payload_matches(
@@ -3209,10 +3390,14 @@ async def _authorize_failure_alert_row(
             message="The task owner no longer matches the saved failure notice.",
         )
     automation = _automation_view(automation_row)
+    is_ops_source = (
+        payload.get("failure_targets_source") == FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+        or parent.get("failure_targets_source") == FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+    )
     gate_include_chats: bool | None = None
     from src.dalton.settings import is_coverage_units_enabled
 
-    if is_coverage_units_enabled():
+    if is_coverage_units_enabled() and not is_ops_source:
         from src.dalton.notify.dispatch import (
             _normalize_coverage_unit_version,
             _resolve_unit_managed_notify_gate,
@@ -3261,13 +3446,14 @@ async def _authorize_failure_alert_row(
             code="profile_invalid",
             message="The current report profile does not match this failure notice.",
         )
-    live_targets = parsed.get("failure_targets")
-    if not isinstance(live_targets, list) or target not in live_targets:
-        return _deny_report(
-            status="skipped",
-            code="target_removed",
-            message="The failure recipient is no longer on the current profile.",
-        )
+    if not is_ops_source:
+        live_targets = parsed.get("failure_targets")
+        if not isinstance(live_targets, list) or target not in live_targets:
+            return _deny_report(
+                status="skipped",
+                code="target_removed",
+                message="The failure recipient is no longer on the current profile.",
+            )
     parsed_target = _parse_requested_notify_target(target)
     if parsed_target is None:
         return _deny_report(
@@ -3276,14 +3462,18 @@ async def _authorize_failure_alert_row(
             message="Saved failure target format is not allowed.",
         )
     platform, target_kind, raw_ident = parsed_target
-    if target_kind != "dm":
+    if target_kind == "group":
+        canonical_target_address = f"{platform}:{raw_ident}"
+        recipient_id = raw_ident
+    elif target_kind == "dm":
+        canonical_target_address = f"{platform}:@me"
+        recipient_id = raw_ident
+    else:
         return _deny_report(
             status="failed",
             code="invalid_target",
-            message="A failure notice is sent only to a bound personal target.",
+            message="Saved failure target format is not allowed.",
         )
-    canonical_target_address = f"{platform}:@me"
-    recipient_id = raw_ident
     frozen_recipient = str(payload.get("reconcile_recipient_id") or "").strip()
     frozen_platform = str(payload.get("reconcile_platform") or "").strip().lower()
     frozen_canon = str(payload.get("reconcile_canonical_target") or "").strip()
@@ -3297,37 +3487,57 @@ async def _authorize_failure_alert_row(
             code="recipient_identity_conflict",
             message="Frozen failure recipient does not match the saved target.",
         )
-    async with _use_held_connection(conn):
-        elig_kwargs = _resolver_kwargs(
-            resolve_enabled_fn=resolve_enabled_fn,
-            resolve_overrides_fn=resolve_overrides_fn,
-            resolve_targets_fn=resolve_targets_fn,
-            resolve_routes_fn=resolve_routes_fn,
-            is_admin_fn=is_admin_fn,
-        )
-        if gate_include_chats is not None:
-            elig_kwargs["include_chat_targets"] = gate_include_chats
-        allowed, reason, _effective = await evaluate_user_notify_eligibility(
-            owner_user_id,
-            automation,
-            target=target,
-            **elig_kwargs,
-        )
-    if not allowed:
-        return _deny_report(
-            status="skipped",
-            code=reason or "toggle_off",
-            message="Current notification settings do not allow this failure recipient.",
-        )
-    bound = await _fetch_bound_dm_platform_user_id_in_tx(
-        cur, owner_user_id=owner_user_id, platform=platform
-    )
-    if not bound or bound != raw_ident:
-        return _deny_report(
-            status="skipped",
-            code="target_revoked",
-            message="The failure recipient is no longer bound to the owner.",
-        )
+    if not is_ops_source:
+        from src.dalton.database import channel_gateway as channel_gateway_db
+
+        async with _use_held_connection(conn):
+            user_tier = await channel_gateway_db.get_user_tier(owner_user_id)
+            elig_kwargs = _resolver_kwargs(
+                resolve_enabled_fn=resolve_enabled_fn,
+                resolve_overrides_fn=resolve_overrides_fn,
+                resolve_targets_fn=resolve_targets_fn,
+                resolve_routes_fn=resolve_routes_fn,
+                is_admin_fn=is_admin_fn,
+            )
+            if gate_include_chats is not None:
+                elig_kwargs["include_chat_targets"] = gate_include_chats
+            allowed, reason, _effective = await evaluate_user_notify_eligibility(
+                owner_user_id,
+                automation,
+                target=target,
+                **elig_kwargs,
+            )
+        if not allowed:
+            return _deny_report(
+                status="skipped",
+                code=reason or "toggle_off",
+                message="Current notification settings do not allow this failure recipient.",
+            )
+        if target_kind == "group":
+            ok_group, group_err, _name = await channel_gateway_db._verify_group_target_deliverable(
+                cur,
+                user_id=owner_user_id,
+                user_tier=user_tier,
+                platform=platform,
+                chat_address=canonical_target_address,
+                conn=conn,
+            )
+            if not ok_group:
+                return _deny_report(
+                    status="skipped",
+                    code="target_revoked",
+                    message=group_err or "Group failure target is no longer deliverable.",
+                )
+        else:
+            bound = await _fetch_bound_dm_platform_user_id_in_tx(
+                cur, owner_user_id=owner_user_id, platform=platform
+            )
+            if not bound or bound != raw_ident:
+                return _deny_report(
+                    status="skipped",
+                    code="target_revoked",
+                    message="The failure recipient is no longer bound to the owner.",
+                )
     # Plan and claim do not receive the worker attempt cap. 3 is the same
     # default ``card_delivery_is_terminal`` and the sender use.
     parent_gate = await _failure_alert_parent_gate(
@@ -3354,7 +3564,7 @@ async def _authorize_failure_alert_row(
         "run_id": stored_execution.lower(),
         "job_key": automation_id.lower(),
         "owner_user_id": owner_user_id,
-        "owner_platform_user_id": recipient_id,
+        "owner_platform_user_id": recipient_id if target_kind == "dm" else None,
         "platform": platform,
         "target_kind": target_kind,
         "requested_target": target,
@@ -3362,6 +3572,9 @@ async def _authorize_failure_alert_row(
         "recipient_id": recipient_id,
         "items": items,
         "payload": payload,
+        "ops_notify_source": is_ops_source,
+        "is_failure_alert": True,
+        "outer_channel": str(row.get("channel") or "").strip().lower(),
     }
 
 
@@ -3371,6 +3584,7 @@ async def authorize_saved_report_target(
     *,
     execution_id: str,
     target: str,
+    delivery_source: str | None = None,
     resolve_enabled_fn: Callable[[str | None], Awaitable[bool]] | None = None,
     resolve_overrides_fn: Callable[[str | None], Awaitable[dict[str, bool]]] | None = None,
     resolve_targets_fn: Callable[[str | None], Awaitable[list[str]]] | None = None,
@@ -3435,7 +3649,30 @@ async def authorize_saved_report_target(
     alert_match = [
         row for row in alert_rows if str(row.get("target") or "").strip() == cleaned_target
     ]
-    if len(alert_match) == 1 and not report_match:
+    cleaned_source = str(delivery_source or "").strip()
+    choose_alert = False
+    if len(alert_match) == 1:
+        if not report_match:
+            choose_alert = True
+        elif len(report_match) == 1:
+            if cleaned_source == FAILURE_ALERT_SOURCE:
+                choose_alert = True
+            elif cleaned_source == REPORT_SOURCE:
+                choose_alert = False
+            else:
+                rep_status = str(report_match[0].get("status") or "").strip().lower()
+                alert_status = str(alert_match[0].get("status") or "").strip().lower()
+                try:
+                    alert_attempts = int(alert_match[0].get("attempt_count") or 0)
+                except (TypeError, ValueError):
+                    alert_attempts = 0
+                if (
+                    card_delivery_is_terminal(report_match[0], max_attempts=3)
+                    or rep_status in ("sent", "skipped")
+                    or (alert_status == "pending" and alert_attempts > 0)
+                ):
+                    choose_alert = True
+    if choose_alert:
         return await _authorize_failure_alert_row(
             cur,
             conn,
@@ -3449,7 +3686,7 @@ async def authorize_saved_report_target(
             resolve_routes_fn=resolve_routes_fn,
             is_admin_fn=is_admin_fn,
         )
-    if len(report_match) != 1 or alert_match:
+    if len(report_match) != 1 or len(alert_match) > 1:
         if report_match or alert_match:
             return _deny_report(
                 status="failed",
@@ -3533,10 +3770,14 @@ async def authorize_saved_report_target(
             message="The task owner no longer matches the saved report.",
         )
     automation = _automation_view(automation_row)
+    is_ops_failure_text = (
+        str(payload.get("content_kind") or "") == "failure_text"
+        and payload.get("failure_targets_source") == FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+    )
     gate_include_chats: bool | None = None
     from src.dalton.settings import is_coverage_units_enabled
 
-    if is_coverage_units_enabled():
+    if is_coverage_units_enabled() and not is_ops_failure_text:
         from src.dalton.notify.dispatch import (
             _normalize_coverage_unit_version,
             _resolve_unit_managed_notify_gate,
@@ -3575,7 +3816,9 @@ async def authorize_saved_report_target(
                 message="The coverage unit handoff or target policy no longer permits delivering this report.",
             )
     configured, config_code = saved_report_target_still_configured(
-        automation, payload, cleaned_target
+        automation,
+        payload,
+        cleaned_target,
     )
     if not configured:
         return _deny_report(
@@ -3610,59 +3853,60 @@ async def authorize_saved_report_target(
             code="recipient_identity_conflict",
             message="Frozen report recipient does not match the saved target.",
         )
-    kwargs: dict[str, Any] = {}
-    if gate_include_chats is not None:
-        kwargs["include_chat_targets"] = gate_include_chats
-    if resolve_enabled_fn is not None:
-        kwargs["resolve_enabled_fn"] = resolve_enabled_fn
-    if resolve_overrides_fn is not None:
-        kwargs["resolve_overrides_fn"] = resolve_overrides_fn
-    if resolve_targets_fn is not None:
-        kwargs["resolve_targets_fn"] = resolve_targets_fn
-    if resolve_routes_fn is not None:
-        kwargs["resolve_routes_fn"] = resolve_routes_fn
-    if is_admin_fn is not None:
-        kwargs["is_admin_fn"] = is_admin_fn
-    async with _use_held_connection(conn):
-        user_tier = await channel_gateway_db.get_user_tier(owner_user_id)
-        allowed, reason, _effective = await evaluate_user_notify_eligibility(
-            owner_user_id,
-            automation,
-            target=cleaned_target,
-            **kwargs,
-        )
-    if not allowed:
-        skip_code = reason or "toggle_off"
-        return _deny_report(
-            status="skipped",
-            code=skip_code,
-            message="Current notification settings do not allow this saved target.",
-        )
-    if target_kind == "group":
-        ok_group, group_err, _name = await channel_gateway_db._verify_group_target_deliverable(
-            cur,
-            user_id=owner_user_id,
-            user_tier=user_tier,
-            platform=platform,
-            chat_address=canonical_target_address,
-            conn=conn,
-        )
-        if not ok_group:
+    if not is_ops_failure_text:
+        kwargs: dict[str, Any] = {}
+        if gate_include_chats is not None:
+            kwargs["include_chat_targets"] = gate_include_chats
+        if resolve_enabled_fn is not None:
+            kwargs["resolve_enabled_fn"] = resolve_enabled_fn
+        if resolve_overrides_fn is not None:
+            kwargs["resolve_overrides_fn"] = resolve_overrides_fn
+        if resolve_targets_fn is not None:
+            kwargs["resolve_targets_fn"] = resolve_targets_fn
+        if resolve_routes_fn is not None:
+            kwargs["resolve_routes_fn"] = resolve_routes_fn
+        if is_admin_fn is not None:
+            kwargs["is_admin_fn"] = is_admin_fn
+        async with _use_held_connection(conn):
+            user_tier = await channel_gateway_db.get_user_tier(owner_user_id)
+            allowed, reason, _effective = await evaluate_user_notify_eligibility(
+                owner_user_id,
+                automation,
+                target=cleaned_target,
+                **kwargs,
+            )
+        if not allowed:
+            skip_code = reason or "toggle_off"
             return _deny_report(
                 status="skipped",
-                code="target_revoked",
-                message=group_err or "Group target is no longer deliverable.",
+                code=skip_code,
+                message="Current notification settings do not allow this saved target.",
             )
-    else:
-        bound = await _fetch_bound_dm_platform_user_id_in_tx(
-            cur, owner_user_id=owner_user_id, platform=platform
-        )
-        if not bound or bound != raw_ident:
-            return _deny_report(
-                status="skipped",
-                code="target_revoked",
-                message="The saved personal target is no longer bound to the owner.",
+        if target_kind == "group":
+            ok_group, group_err, _name = await channel_gateway_db._verify_group_target_deliverable(
+                cur,
+                user_id=owner_user_id,
+                user_tier=user_tier,
+                platform=platform,
+                chat_address=canonical_target_address,
+                conn=conn,
             )
+            if not ok_group:
+                return _deny_report(
+                    status="skipped",
+                    code="target_revoked",
+                    message=group_err or "Group target is no longer deliverable.",
+                )
+        else:
+            bound = await _fetch_bound_dm_platform_user_id_in_tx(
+                cur, owner_user_id=owner_user_id, platform=platform
+            )
+            if not bound or bound != raw_ident:
+                return _deny_report(
+                    status="skipped",
+                    code="target_revoked",
+                    message="The saved personal target is no longer bound to the owner.",
+                )
     resolved_workspace_id = (
         str(automation_row.get("workspace_id") or "").strip() or None
     )
@@ -3704,4 +3948,6 @@ async def authorize_saved_report_target(
         "payload": payload,
         "workspace_id": resolved_workspace_id,
         "thread_id": resolved_thread_id,
+        "ops_notify_source": is_ops_failure_text,
+        "outer_channel": str(row.get("channel") or "").strip().lower(),
     }

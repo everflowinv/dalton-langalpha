@@ -6582,6 +6582,12 @@ async def _dispatch_one_saved_report_target(
     claimed_attempt: int | None = None
     send_started = False
     post_send_uncertain = False
+    raw_row_payload = row.get("payload_json")
+    row_delivery_source = (
+        str(raw_row_payload.get("source") or "").strip() or None
+        if isinstance(raw_row_payload, Mapping)
+        else None
+    )
     try:
         auth = await authorizer(
             run_id=execution_id,
@@ -6590,6 +6596,7 @@ async def _dispatch_one_saved_report_target(
                 authorizer,
                 {
                     "conn": conn,
+                    "delivery_source": row_delivery_source,
                     "resolve_enabled_fn": resolve_enabled_fn,
                     "resolve_overrides_fn": resolve_overrides_fn,
                     "resolve_targets_fn": resolve_targets_fn,

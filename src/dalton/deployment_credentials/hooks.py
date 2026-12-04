@@ -47,6 +47,12 @@ _APNS_KEYS = frozenset(APNS_ENV_LOCK_KEYS)
 _MARKETPLACE_KEYS = frozenset({PLUGIN_MARKETPLACE_URL_KEY, PLUGIN_MARKETPLACE_TOKEN_KEY})
 _DALTON_CONFIG_CACHE_KEYS = frozenset({DALTON_TIMEZONE_KEY, BRAND_NAME_KEY})
 
+# Tracks whether the in-flight boot/refresh snapshot read (serialized under
+# ``setup_settings.apply._lock``) failed to load the team model catalog on a
+# cold worker. When True, Class d LLM provider keys keep their env/previous
+# values while Batches 1–3 and all other fields still load and export normally.
+_snapshot_catalog_unavailable: bool = False
+
 
 @dataclass(frozen=True)
 class DaltonReadState:
@@ -54,6 +60,7 @@ class DaltonReadState:
 
     revision: int
     rows: dict[str, str]
+    catalog_unavailable: bool = False
 
 
 async def read_dalton_snapshot_state() -> DaltonReadState | None:
@@ -61,24 +68,54 @@ async def read_dalton_snapshot_state() -> DaltonReadState | None:
 
     Returns ``None`` when Dalton is disabled so upstream OSS deployments follow
     their original ``read_deployment_settings()`` path unchanged.
+
+    A cold-start team model catalog failure is isolated to catalog-dependent
+    LLM provider keys (logged as a warning) so Batches 1–3 and all other
+    persisted deployment settings still load and export normally.
     """
+    global _snapshot_catalog_unavailable
     if not is_dalton_enabled():
+        _snapshot_catalog_unavailable = False
         return None
+    from src.dalton.deployment_credentials import catalog as dc_catalog
+
+    catalog_unavailable = False
+    try:
+        await dc_catalog.ensure_team_catalog_loaded_for_deployment_credentials()
+    except Exception as exc:
+        catalog_unavailable = True
+        logger.warning(
+            "Team model catalog unavailable during deployment settings snapshot (%s); "
+            "keeping env/previous values for catalog-dependent LLM keys while loading other settings",
+            type(exc).__name__,
+        )
+    _snapshot_catalog_unavailable = catalog_unavailable
     revision, rows = await read_settings_snapshot()
     return DaltonReadState(
         revision=revision,
         rows=rows,
+        catalog_unavailable=catalog_unavailable,
     )
 
 
 def commit_dalton_snapshot(state: DaltonReadState | None) -> None:
     """Atomically install ``state`` as this worker's immutable ``CredentialSnapshot``."""
+    global _snapshot_catalog_unavailable
+    _snapshot_catalog_unavailable = False
     if state is None:
         return
+    rows = state.rows
+    if state.catalog_unavailable:
+        from src.dalton.deployment_credentials.catalog import (
+            catalog_dependent_llm_env_names,
+        )
+
+        llm_keys = catalog_dependent_llm_env_names()
+        rows = {k: v for k, v in state.rows.items() if k not in llm_keys}
     set_active_snapshot(
         build_snapshot(
             state.revision,
-            state.rows,
+            rows,
         )
     )
 
@@ -132,9 +169,14 @@ def filter_dalton_saved_rows(rows: Mapping[str, str]) -> Mapping[str, str]:
     """Filter saved DB rows to ``batch <= DEFAULT_MAX_BATCH`` when Dalton mode is active."""
     if not is_dalton_enabled():
         return rows
-    from src.dalton.deployment_credentials.catalog import allowed_db_setting_names
+    from src.dalton.deployment_credentials.catalog import (
+        allowed_db_setting_names,
+        catalog_dependent_llm_env_names,
+    )
 
     allowed = allowed_db_setting_names()
+    if _snapshot_catalog_unavailable:
+        allowed = allowed - catalog_dependent_llm_env_names()
     return {k: v for k, v in rows.items() if k in allowed}
 
 
@@ -152,14 +194,18 @@ def apply_dalton_effective_overrides(
         APNS_ENV_LOCK_KEYS,
         CREDENTIAL_GROUP_SPECS,
         FIRECRAWL_WEB_POOL_KEYS,
+        LlmProviderOwner,
         SEC_IDENTITY_ENV_KEYS,
         SEC_USER_AGENT_KEY,
+        catalog_dependent_llm_env_names,
+        embedding_shared_llm_env_keys,
         get_field_specs,
         is_field_owner_enabled,
         is_firecrawl_pool_key,
         is_owner_filter_active,
         iter_credential_group_specs,
     )
+    from src.dalton.profile import resolve_profile
     from src.dalton.sec_identity import DEFAULT_SEC_USER_AGENT
 
     # 1. Firecrawl whole-pool trimmed non-empty env lock (blank .env placeholders count as unset).
@@ -236,12 +282,34 @@ def apply_dalton_effective_overrides(
                     raw_env = at_start.get(key)
                     values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
 
-    # 5. Owner-enablement filtering (§2.1): pause runtime export of Batch 4+ fields
-    #    (and their compat env-lock aliases such as GOOGLE_API_KEY) whose owning
-    #    capability or LLM provider is currently disabled while keeping persisted DB
-    #    rows, startup snapshot, and sandbox/log redaction intact. Batches 1–3 retain
-    #    main-branch export behavior until Step 4d wires UI collapse/expand.
+    # 4b. When the team model catalog failed to load on a cold worker, keep
+    #     existing process/startup env values for catalog-dependent Class d LLM
+    #     keys (never exporting unverified DB rows for potentially delisted
+    #     providers) while Batches 1–3 and all non-LLM Batch 4 fields apply normally.
+    if _snapshot_catalog_unavailable:
+        for llm_key in catalog_dependent_llm_env_names():
+            if llm_key in values:
+                existing_val = os.environ.get(llm_key)
+                if isinstance(existing_val, str) and existing_val.strip():
+                    values[llm_key] = existing_val
+                else:
+                    raw_start = at_start.get(llm_key)
+                    values[llm_key] = (
+                        raw_start
+                        if (isinstance(raw_start, str) and raw_start.strip())
+                        else None
+                    )
+
+    # 5. Owner-enablement filtering (§2.1): pause runtime export of active
+    #    owner-filtered fields (and their compat env-lock aliases such as
+    #    GOOGLE_API_KEY) whose owning capability or LLM provider is currently
+    #    disabled, while keeping persisted DB rows, startup snapshot, and
+    #    sandbox/log redaction intact. Fields whose owning capabilities have no
+    #    switch on this page (e.g. personal connectors) stay unfiltered, and
+    #    shared keys still needed by active embeddings (GEMINI_API_KEY /
+    #    GOOGLE_API_KEY / OPENAI_API_KEY) are preserved while archive uses them.
     if dc_catalog.DEFAULT_MAX_BATCH >= dc_catalog.OWNER_FILTER_MIN_BATCH:
+        active_profile = resolve_profile()
         env_view = dict(os.environ)
         for k, v in at_start.items():
             if isinstance(v, str) and v.strip():
@@ -252,6 +320,9 @@ def apply_dalton_effective_overrides(
             else:
                 env_view[k] = v
 
+        shared_embedding_keys = embedding_shared_llm_env_keys(
+            env_view, profile=active_profile
+        )
         groups_by_name = iter_credential_group_specs(
             max_batch=dc_catalog.DEFAULT_MAX_BATCH
         )
@@ -259,9 +330,15 @@ def apply_dalton_effective_overrides(
             max_batch=dc_catalog.DEFAULT_MAX_BATCH,
             include_inactive_llm=True,
         ):
-            if not is_owner_filter_active(field_spec):
+            if _snapshot_catalog_unavailable and isinstance(
+                field_spec.owner, LlmProviderOwner
+            ):
                 continue
-            owner_enabled = is_field_owner_enabled(field_spec.owner, env_view)
+            if not is_owner_filter_active(field_spec, profile=active_profile):
+                continue
+            owner_enabled = is_field_owner_enabled(
+                field_spec.owner, env_view, profile=active_profile
+            )
             alias_keys: tuple[str, ...] = ()
             if field_spec.credential_group:
                 grp_spec = groups_by_name.get(field_spec.credential_group)
@@ -276,6 +353,16 @@ def apply_dalton_effective_overrides(
                         values[alias_key] = raw_alias
                 continue
             if (
+                isinstance(field_spec.owner, LlmProviderOwner)
+                and field_spec.name in shared_embedding_keys
+            ):
+                for alias_key in alias_keys:
+                    if alias_key in shared_embedding_keys:
+                        raw_alias = at_start.get(alias_key)
+                        if isinstance(raw_alias, str) and raw_alias.strip():
+                            values[alias_key] = raw_alias
+                continue
+            if (
                 field_spec.input_kind == "secret_list"
                 and field_spec.credential_group == "firecrawl_keys"
             ):
@@ -285,6 +372,8 @@ def apply_dalton_effective_overrides(
             elif field_spec.name in values:
                 values[field_spec.name] = None
             for alias_key in alias_keys:
+                if alias_key in shared_embedding_keys:
+                    continue
                 if (
                     alias_key in values
                     or alias_key in os.environ
@@ -410,6 +499,8 @@ async def report_dalton_refresh_failed(state: DaltonReadState | None = None) -> 
     reading a new snapshot (``state is None``), keeping the worker visible in
     cross-worker aggregation while it continues serving stale config.
     """
+    global _snapshot_catalog_unavailable
+    _snapshot_catalog_unavailable = False
     _ = state
     if not is_dalton_enabled():
         return

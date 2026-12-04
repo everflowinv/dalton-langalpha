@@ -688,7 +688,15 @@ class TestDaltonToolsRegistrationGate:
                 required_caps = cap if isinstance(cap, tuple) else (cap,)
             cap_label = "|".join(c.value for c in required_caps)
             for role in sorted(entry.roles):
-                mounted_on = {t.name for t in build_dalton_tools(role, None, user_tier="internal")}
+                mounted_on = {
+                    t.name
+                    for t in build_dalton_tools(
+                        role,
+                        None,
+                        user_tier="internal",
+                        is_automation_turn=entry.automation_only,
+                    )
+                }
                 for tname in entry.tool_names:
                     assert tname in mounted_on, (
                         f"Expected {tname!r} to be mounted when {cap_label} is enabled ({role})"
@@ -697,7 +705,15 @@ class TestDaltonToolsRegistrationGate:
             for c in required_caps:
                 monkeypatch.setenv(CAPABILITY_SPECS[c].env_var, "false")
             for role in sorted(entry.roles):
-                mounted_off = {t.name for t in build_dalton_tools(role, None, user_tier="internal")}
+                mounted_off = {
+                    t.name
+                    for t in build_dalton_tools(
+                        role,
+                        None,
+                        user_tier="internal",
+                        is_automation_turn=entry.automation_only,
+                    )
+                }
                 for tname in entry.tool_names:
                     assert tname not in mounted_off, (
                         f"Tool {tname!r} stayed mounted when {cap_label} was disabled ({role})"
@@ -721,7 +737,10 @@ class TestDaltonToolsRegistrationGate:
         monkeypatch.setattr(app_env_mod, "CHANNEL_GATEWAY_URL", "http://127.0.0.1:8962")
         monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "tok-test")
 
-        mounted = {t.name for t in build_dalton_tools(role, None, user_tier=tier)}
+        mounted = {
+            t.name for t in build_dalton_tools(role, None, user_tier=tier, is_automation_turn=True)
+        }
+        mounted |= {t.name for t in build_dalton_tools(role, None, user_tier=tier)}
         mounted |= {t.name for t in messaging_tools_mod.build_messaging_tools(role)}  # type: ignore[arg-type]
 
         leaked = sorted(mounted & EXPLICIT_PROPRIETARY_TOOLS)

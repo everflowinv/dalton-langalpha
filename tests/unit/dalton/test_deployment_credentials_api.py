@@ -227,6 +227,8 @@ def _install_fake_worker_redis(
 def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
     import os
 
+    saved_environ = dict(os.environ)
+
     for key in (
         "DALTON_GOOGLE_OAUTH_CLIENT_ID",
         "DALTON_GOOGLE_OAUTH_CLIENT_SECRET",
@@ -312,10 +314,24 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(setup_apply, "_unapplied", set())
     _install_fake_worker_redis(monkeypatch)
     key_specs.cache_clear()
+    dalton_settings.get_dalton_config.cache_clear()
     dc_snapshot.reset_active_snapshot_for_test()
-    yield
-    dc_snapshot.reset_active_snapshot_for_test()
-    key_specs.cache_clear()
+    try:
+        yield
+    finally:
+        # Restore direct os.environ mutations (from setup_env.export / dc_hooks / setup_apply.refresh)
+        # that bypass monkeypatch tracking and would otherwise leak into later test modules.
+        for k in list(os.environ):
+            if k not in saved_environ:
+                os.environ.pop(k, None)
+        for k, v in saved_environ.items():
+            if os.environ.get(k) != v:
+                os.environ[k] = v
+        dc_snapshot.reset_active_snapshot_for_test()
+        key_specs.cache_clear()
+        dalton_settings.get_dalton_config.cache_clear()
+        dc_catalog.invalidate_catalog_llm_specs_cache()
+        ptc_file_utils.clear_config_cache()
 
 
 def _make_client() -> TestClient:
@@ -476,9 +492,11 @@ class TestReadWriteValidationAndConflicts:
             assert data0["google_redirect_uri_eligible"] is True
             assert data0["google_redirect_uri_reason"] is None
             assert len([f for f in data0["fields"] if f["batch"] == 1]) == 6
-            # Everflow with DEFAULT_MAX_BATCH == 3:
-            # 6 B1 + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 17 B3 = 48
-            assert len(data0["fields"]) == 48
+            # Everflow with DEFAULT_MAX_BATCH == 4:
+            # 6 B1 + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 17 B3
+            # + 13 default active LLM + 1 archive cap + 8 embedding (archive default ON in Everflow)
+            # + 1 transcription cap = 71
+            assert len(data0["fields"]) == 71
             assert all(f["owner_enabled"] is True and isinstance(f["owner"], dict) for f in data0["fields"])
 
             # Write all 6 B1 credentials in one atomic request
@@ -537,14 +555,14 @@ class TestReadWriteValidationAndConflicts:
             r_unknown = client.put(
                 ENDPOINT,
                 headers={"Authorization": "Bearer local-jwt"},
-                json={"expected_revision": 0, "values": {"OPENAI_API_KEY": FAKE_GOOGLE_SECRET}},
+                json={"expected_revision": 0, "values": {"OPENAI_BASE_URL": FAKE_GOOGLE_SECRET}},
             )
             assert r_unknown.status_code == 422
             assert r_unknown.json() == {
                 "code": "validation_error",
                 "errors": [{"setting_name": "_unknown", "reason": "unknown_setting"}],
             }
-            assert "OPENAI_API_KEY" not in r_unknown.text
+            assert "OPENAI_BASE_URL" not in r_unknown.text
             _assert_no_secrets_leaked(r_unknown.text)
 
             # 1b. Secret-like unknown key in values and at top level -> masked as _unknown
@@ -1728,8 +1746,8 @@ class TestBatch2DeploymentCredentials:
     def test_default_max_batch_gating_profile_filtering_and_rollback_silence(
         self, monkeypatch: pytest.MonkeyPatch, max_batch: int
     ) -> None:
-        # Verify production default constant is switched to 3 in Step 3b
-        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        # Verify production default constant is switched to 4 in Step 4d
+        assert dc_catalog.DEFAULT_MAX_BATCH == 4
 
         client, _ = self._setup_batch2_env(
             monkeypatch,
@@ -1747,8 +1765,11 @@ class TestBatch2DeploymentCredentials:
         field_names = {f["name"] for f in body["fields"]}
 
         if max_batch == 1:
-            # Batch 1–3 keep main-branch visibility until Step 4d frontend wiring.
+            # Personal connector caps have no switch on this page, so Batch 1 Google/Feishu
+            # fields retain Batch 3 visibility on Core.
             assert len(field_names) == 6
+            assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in field_names
+            assert "DALTON_FEISHU_APP_ID" in field_names
             assert "FMP_API_KEY" not in field_names
             assert "BRAND_NAME" not in field_names
             # Writing a Batch 2 field is rejected when DEFAULT_MAX_BATCH == 1
@@ -1764,11 +1785,14 @@ class TestBatch2DeploymentCredentials:
             )
             assert probe_res.status_code == 422
         else:
-            # Core profile: 6 B1 + 26 B2 (includes DALTON_INVITE_EMAIL_DOMAIN & colleague dispatch) = 32
-            assert len(field_names) == 32
+            # Core profile: 6 B1 (personal connectors stay visible) + 25 B2 (includes
+            # DALTON_INVITE_EMAIL_DOMAIN, omits DALTON_COLLEAGUE_DISPATCH_ENABLED while
+            # COLLEAGUE_SHARING is off since DALTON_CAP_COLLEAGUE_SHARING is on this page) = 31
+            assert len(field_names) == 31
+            assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in field_names
             assert "FMP_API_KEY" in field_names
             assert "DALTON_INVITE_EMAIL_DOMAIN" in field_names
-            assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" in field_names
+            assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in field_names
 
             # Everflow profile hides Core-only DALTON_INVITE_EMAIL_DOMAIN (6 B1 + 25 B2 = 31 fields)
             monkeypatch.setenv("DALTON_PROFILE", "everflow")
@@ -3404,14 +3428,14 @@ class TestBatch2DeploymentCredentials:
                 by_name["DALTON_CAP_COLLEAGUE_SHARING"]["effective_value"]
                 is has_capability(CapabilityId.COLLEAGUE_SHARING)
             )
-            assert (
-                by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"]
-                is dalton_settings.is_colleague_dispatch_enabled()
-            )
-            assert (
-                by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["owner_enabled"]
-                is has_capability(CapabilityId.COLLEAGUE_SHARING)
-            )
+            if has_capability(CapabilityId.COLLEAGUE_SHARING):
+                assert (
+                    by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"]
+                    is dalton_settings.is_colleague_dispatch_enabled()
+                )
+                assert by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["owner_enabled"] is True
+            else:
+                assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in by_name
             assert (
                 by_name["DALTON_BUDGET_GATE"]["effective_value"]
                 is dalton_settings.is_budget_gate_enabled()
@@ -3431,8 +3455,7 @@ class TestBatch2DeploymentCredentials:
         assert core_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["source"] == "unset"
         assert core_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["effective_value"] is True
         assert core_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["effective_value"] is False
-        assert core_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"] is False
-        assert core_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["owner_enabled"] is False
+        assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in core_by_name
         assert core_by_name["DALTON_BUDGET_GATE"]["effective_value"] is False
 
         # 2. Everflow profile defaults (all unset)
@@ -3995,8 +4018,8 @@ class TestBatch3Step3aDeploymentCredentials:
     def test_default_max_batch_2_gates_batch3_fields_and_discord_probe(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Step 3b opens Batch 3 by default; verify rollback to DEFAULT_MAX_BATCH == 2 gates Batch 3.
-        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        # Step 4d opens Batch 4 by default; verify rollback to DEFAULT_MAX_BATCH == 2 gates Batch 3.
+        assert dc_catalog.DEFAULT_MAX_BATCH == 4
         monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
         key_specs.cache_clear()
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
@@ -4535,7 +4558,9 @@ class TestBatch4Step4cDeploymentCredentials:
     ) -> None:
         from src.dalton import settings as dalton_settings
 
-        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        assert dc_catalog.DEFAULT_MAX_BATCH == 4
+        assert dc_catalog.OWNER_FILTER_MIN_BATCH == 1
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
         assert len(dc_catalog.BATCH4_FIELD_SPECS) == 14
         all_llm_specs = dc_catalog.iter_all_catalog_llm_field_specs()
         active_llm_specs = dc_catalog.iter_active_llm_field_specs(env_view={})
@@ -6172,11 +6197,12 @@ class TestStep4cPrimeOwnerGating:
         assert "DALTON_WHISPER_API_KEY" in ef_wh_names
         assert "DALTON_WHISPER_MODEL" in ef_wh_names
 
-    def test_batch1_to_3_owner_filtering_deferred_discord_disable_keeps_fields_and_reenables(
+    def test_batch1_to_3_owner_filtering_enabled_discord_disable_hides_pauses_and_reenables(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Disabling Discord on Batch 1–3 keeps its fields visible on GET and re-enableable until Step 4d."""
-        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        """Step 4d enables Batch 1–3 owner filtering: disabling Discord hides fields & pauses export while retaining DB rows."""
+        assert dc_catalog.DEFAULT_MAX_BATCH == 4
+        assert dc_catalog.OWNER_FILTER_MIN_BATCH == 1
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.setattr(setup_env, "_at_start", {})
@@ -6216,25 +6242,32 @@ class TestStep4cPrimeOwnerGating:
         assert fake_db.rows["DALTON_DISCORD_BOT_TOKEN"] == discord_token
         setup_env.export(fake_db.rows)
 
-        # GET still returns Discord fields (with owner_enabled=False metadata), and export is untouched.
+        # GET omits Discord subordinate fields while disabled, and runtime export pauses the token.
         g_off = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_off.status_code == 200
         by_name_off = {f["name"]: f for f in g_off.json()["fields"]}
         assert "DALTON_CAP_CHANNEL_DISCORD" in by_name_off
         assert by_name_off["DALTON_CAP_CHANNEL_DISCORD"]["effective_value"] is False
-        assert "DALTON_DISCORD_BOT_TOKEN" in by_name_off
-        assert by_name_off["DALTON_DISCORD_BOT_TOKEN"]["configured"] is True
-        assert by_name_off["DALTON_DISCORD_BOT_TOKEN"]["source"] == "saved"
-        assert by_name_off["DALTON_DISCORD_BOT_TOKEN"]["owner"] == {
-            "kind": "capability",
-            "capabilities": ["channel_discord"],
-        }
-        assert by_name_off["DALTON_DISCORD_BOT_TOKEN"]["owner_enabled"] is False
-        assert "DALTON_DISCORD_APPLICATION_ID" in by_name_off
-        assert "DALTON_DISCORD_ENABLED" in by_name_off
-        assert setup_env.effective_values(fake_db.rows)["DALTON_DISCORD_BOT_TOKEN"] == discord_token
+        assert "DALTON_DISCORD_BOT_TOKEN" not in by_name_off
+        assert "DALTON_DISCORD_APPLICATION_ID" not in by_name_off
+        assert "DALTON_DISCORD_ENABLED" not in by_name_off
+        assert setup_env.effective_values(fake_db.rows)["DALTON_DISCORD_BOT_TOKEN"] is None
 
-        # Admin can turn Discord back on and update its fields cleanly.
+        # Updating a Discord field while capability stays off returns 422 owner_disabled.
+        r_blocked = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 2,
+                "values": {"DALTON_DISCORD_APPLICATION_ID": "999888777666555444"},
+            },
+        )
+        assert r_blocked.status_code == 422
+        assert r_blocked.json()["errors"] == [
+            {"setting_name": "DALTON_DISCORD_APPLICATION_ID", "reason": "owner_disabled"}
+        ]
+
+        # Admin can turn Discord back on and update its fields atomically in one PUT.
         r_on = client.put(
             ENDPOINT,
             headers={"Authorization": "Bearer local-jwt"},
@@ -6248,6 +6281,7 @@ class TestStep4cPrimeOwnerGating:
         )
         assert r_on.status_code == 200
         setup_env.export(fake_db.rows)
+        assert setup_env.effective_values(fake_db.rows)["DALTON_DISCORD_BOT_TOKEN"] == discord_token
         g_on = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_on.status_code == 200
         by_name_on = {f["name"]: f for f in g_on.json()["fields"]}
@@ -6347,12 +6381,13 @@ class TestStep4cPrimeOwnerGating:
     def test_batch3_get_put_and_export_do_not_call_get_model_config(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Under default Batch 3, GET / PUT / export never call LLM.get_model_config or touch the model catalog."""
+        """When rolled back to Batch 3, GET / PUT / export never call LLM.get_model_config or touch the model catalog."""
         from src.dalton.database import team_model_catalog as tmc_db
         from src.dalton.deployment_credentials import router as dc_router
         from src.llms.llm import LLM
 
-        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        assert dc_catalog.DEFAULT_MAX_BATCH == 4
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("TAVILY_API_KEY", raising=False)
@@ -6546,7 +6581,7 @@ class TestStep4cPrimeOwnerGating:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Batch 2 write contract: turning off COLLEAGUE_SHARING alone while dispatch is active returns 422."""
-        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        assert dc_catalog.DEFAULT_MAX_BATCH == 4
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         key_specs.cache_clear()
 
@@ -6629,5 +6664,800 @@ class TestStep4cPrimeOwnerGating:
         assert redacted == "hook=[REDACTED:AUTOMATION_WEBHOOK_SECRET] enc=[REDACTED:BYOK_ENCRYPTION_KEY]"
         assert webhook_val not in redacted
         assert byok_val not in redacted
+
+    def test_put_assist_fallback_model_on_cold_role_policy_cache_never_runs_sync_db_query(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Lane 163 followup 1: PUT DALTON_ASSIST_FALLBACK_MODEL on cold capability cache never hits sync DB."""
+        import copy
+        import psycopg
+
+        from src.dalton.database import team_model_catalog as tmc_db
+        from src.dalton.llm import role_policy
+        from src.dalton.services.team_model_catalog import compiled as tmc_compiled
+        from src.llms.llm import ModelConfig
+
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        key_specs.cache_clear()
+
+        sync_head_spy = create_autospec(
+            tmc_db.get_catalog_head_sync,
+            spec_set=True,
+            side_effect=AssertionError("PUT DALTON_ASSIST_FALLBACK_MODEL must not query sync DB"),
+        )
+        sync_row_spy = create_autospec(
+            tmc_db.get_catalog_row_sync,
+            spec_set=True,
+            side_effect=AssertionError("PUT DALTON_ASSIST_FALLBACK_MODEL must not query sync DB"),
+        )
+        psycopg_spy = create_autospec(
+            psycopg.connect,
+            spec_set=True,
+            side_effect=AssertionError("PUT DALTON_ASSIST_FALLBACK_MODEL must not open sync psycopg conn"),
+        )
+        monkeypatch.setattr(tmc_db, "get_catalog_head_sync", sync_head_spy)
+        monkeypatch.setattr(tmc_db, "get_catalog_row_sync", sync_row_spy)
+        monkeypatch.setattr(psycopg, "connect", psycopg_spy)
+
+        base_compiled = tmc_compiled.get_compiled_catalog_sync(allow_db=False)
+        sample_model = next(iter(base_compiled.model_config.llm_config.keys()))
+        forbidden_model = "team-forbidden-assist-test"
+        custom_llm_cfg = {
+            **copy.deepcopy(base_compiled.model_config.llm_config),
+            forbidden_model: {"provider": "openai", "visible": True},
+        }
+        custom_meta = {
+            **copy.deepcopy(base_compiled.dalton_meta),
+            forbidden_model: {"forbidden_for_roles": True},
+        }
+        custom_mc = ModelConfig.from_compiled(
+            llm_config=custom_llm_cfg,
+            manifest=copy.deepcopy(base_compiled.model_config.manifest),
+            overlay_stamp=f"{base_compiled.overlay_stamp}|rev:41",
+            catalog_revision=41,
+        )
+        async_compiled = tmc_compiled.CompiledCatalog(
+            revision=41,
+            payload_sha256="sha-assist-async-41",
+            overlay_stamp=base_compiled.overlay_stamp,
+            oauth_sync_enabled=base_compiled.oauth_sync_enabled,
+            legacy_sync_import_status=base_compiled.legacy_sync_import_status,
+            legacy_retired_fingerprint=base_compiled.legacy_retired_fingerprint,
+            model_config=custom_mc,
+            dalton_meta=custom_meta,
+            notional_price_index=base_compiled.notional_price_index,
+            task_costs=base_compiled.task_costs,
+            antigravity_series=base_compiled.antigravity_series,
+            provider_variants=base_compiled.provider_variants,
+            variant_bound_urls=base_compiled.variant_bound_urls,
+            factory_retired_keys=base_compiled.factory_retired_keys,
+            readonly_legacy_retired_keys=base_compiled.readonly_legacy_retired_keys,
+            team_retired_keys=base_compiled.team_retired_keys,
+            curated_setup=base_compiled.curated_setup,
+            payload=base_compiled.payload,
+            factory_model_keys=base_compiled.factory_model_keys,
+            from_db=True,
+        )
+
+        async def _fake_async_catalog(**_kwargs: Any) -> tmc_compiled.CompiledCatalog:
+            tmc_compiled.cache_compiled_catalog(async_compiled)
+            return async_compiled
+
+        async_cat_spy = create_autospec(
+            tmc_compiled.get_compiled_catalog_async,
+            side_effect=_fake_async_catalog,
+        )
+        pool_open_spy = create_autospec(tmc_db.is_conversation_db_pool_open, return_value=True)
+        monkeypatch.setattr(tmc_compiled, "get_compiled_catalog_async", async_cat_spy)
+        monkeypatch.setattr(tmc_db, "is_conversation_db_pool_open", pool_open_spy)
+
+        fake_db = _FakeEncryptedStore(revision=1, rows={})
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+
+        client = _make_client()
+        try:
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+            role_policy.clear_tool_capability_cache()
+
+            # 1. Cold role_policy cache: forbidden model from async team catalog is rejected with 422 and zero sync DB calls.
+            r_forb = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={
+                    "expected_revision": 1,
+                    "values": {"DALTON_ASSIST_FALLBACK_MODEL": forbidden_model},
+                },
+            )
+            assert r_forb.status_code == 422
+            assert r_forb.json()["errors"] == [
+                {
+                    "setting_name": "DALTON_ASSIST_FALLBACK_MODEL",
+                    "reason": "forbidden_model_variant",
+                }
+            ]
+            assert sync_head_spy.call_count == 0
+            assert sync_row_spy.call_count == 0
+            assert psycopg_spy.call_count == 0
+            assert async_cat_spy.await_count >= 1
+
+            # 2. Cold role_policy cache again: valid catalog model succeeds with 200 and zero sync DB calls.
+            role_policy.clear_tool_capability_cache()
+            r_ok = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={
+                    "expected_revision": 1,
+                    "values": {"DALTON_ASSIST_FALLBACK_MODEL": sample_model},
+                },
+            )
+            assert r_ok.status_code == 200
+            assert fake_db.rows["DALTON_ASSIST_FALLBACK_MODEL"] == sample_model
+            assert sync_head_spy.call_count == 0
+            assert sync_row_spy.call_count == 0
+            assert psycopg_spy.call_count == 0
+        finally:
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+            role_policy.clear_tool_capability_cache()
+
+    def test_transient_team_catalog_failure_retains_last_catalog_and_fails_cold_without_reexposing_delisted_provider(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Lane 163 followup 2: transient catalog query failure never re-exposes delisted providers or re-exports secrets."""
+        import asyncio
+        import copy
+
+        from src.dalton.database import team_model_catalog as tmc_db
+        from src.dalton.deployment_credentials import hooks as dc_hooks
+        from src.dalton.deployment_credentials import router as dc_router
+        from src.dalton.services.team_model_catalog import compiled as tmc_compiled
+        from src.llms.llm import ModelConfig
+
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        key_specs.cache_clear()
+
+        ds_secret = "sk-deepseek-delisted-secret-0001"
+        fake_db = _FakeEncryptedStore(revision=3, rows={"DEEPSEEK_API_KEY": ds_secret})
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+
+        # Build a DB-backed compiled catalog where deepseek has all its models delisted.
+        base_compiled = tmc_compiled.get_compiled_catalog_sync(allow_db=False)
+        delisted_llm_config = {
+            k: v
+            for k, v in base_compiled.model_config.llm_config.items()
+            if str((v or {}).get("provider") or "").lower() != "deepseek"
+        }
+        delisted_mc = ModelConfig.from_compiled(
+            llm_config=delisted_llm_config,
+            manifest=copy.deepcopy(base_compiled.model_config.manifest),
+            overlay_stamp=f"{base_compiled.overlay_stamp}|rev:7",
+            catalog_revision=7,
+        )
+        delisted_compiled = tmc_compiled.CompiledCatalog(
+            revision=7,
+            payload_sha256="sha-delisted-rev-7",
+            overlay_stamp=base_compiled.overlay_stamp,
+            oauth_sync_enabled=base_compiled.oauth_sync_enabled,
+            legacy_sync_import_status=base_compiled.legacy_sync_import_status,
+            legacy_retired_fingerprint=base_compiled.legacy_retired_fingerprint,
+            model_config=delisted_mc,
+            dalton_meta=base_compiled.dalton_meta,
+            notional_price_index=base_compiled.notional_price_index,
+            task_costs=base_compiled.task_costs,
+            antigravity_series=base_compiled.antigravity_series,
+            provider_variants=base_compiled.provider_variants,
+            variant_bound_urls=base_compiled.variant_bound_urls,
+            factory_retired_keys=base_compiled.factory_retired_keys,
+            readonly_legacy_retired_keys=base_compiled.readonly_legacy_retired_keys,
+            team_retired_keys=base_compiled.team_retired_keys,
+            curated_setup=base_compiled.curated_setup,
+            payload=base_compiled.payload,
+            factory_model_keys=base_compiled.factory_model_keys,
+            from_db=True,
+        )
+
+        client = _make_client()
+        try:
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+            tmc_compiled.cache_compiled_catalog(delisted_compiled)
+
+            pool_open_spy = create_autospec(tmc_db.is_conversation_db_pool_open, return_value=True)
+            failing_head_async = create_autospec(
+                tmc_db.get_catalog_head,
+                side_effect=RuntimeError("transient PG timeout"),
+            )
+            failing_head_sync = create_autospec(
+                tmc_db.get_catalog_head_sync,
+                side_effect=RuntimeError("transient PG timeout"),
+            )
+            monkeypatch.setattr(tmc_db, "is_conversation_db_pool_open", pool_open_spy)
+            monkeypatch.setattr(tmc_db, "get_catalog_head", failing_head_async)
+            monkeypatch.setattr(tmc_db, "get_catalog_head_sync", failing_head_sync)
+
+            # Part A (warm worker): transient DB failure retains last known DB catalog rev 7.
+            retained_async = asyncio.run(tmc_compiled.get_compiled_catalog_async(fail_on_db_error=True))
+            retained_sync = tmc_compiled.get_compiled_catalog_sync(fail_on_db_error=True)
+            assert retained_async.revision == 7 and retained_async.from_db is True
+            assert retained_sync.revision == 7 and retained_sync.from_db is True
+
+            # GET must NOT re-expose delisted provider, and effective_values must NOT re-export its secret.
+            r_warm = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert r_warm.status_code == 200
+            warm_names = {f["name"] for f in r_warm.json()["fields"]}
+            assert "DEEPSEEK_API_KEY" not in warm_names
+            assert setup_env.effective_values(fake_db.rows).get("DEEPSEEK_API_KEY") is None
+
+            # Part B (cold worker): GET, PUT, and POST /test all degrade gracefully:
+            # non-LLM fields stay visible/editable/testable; GET marks model_catalog_available=False
+            # and omits LLM fields (never re-exposing delisted providers); PUT and /test reject
+            # catalog-dependent LLM fields with 503 team_model_catalog_unavailable.
+            from src.dalton.deployment_credentials import probes as dc_probes
+
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+            monkeypatch.setattr(
+                setup_apply,
+                "refresh",
+                create_autospec(_ORIG_SETUP_REFRESH, return_value={}),
+            )
+            monkeypatch.setattr(
+                setup_follow,
+                "publish_changed",
+                create_autospec(setup_follow.publish_changed, return_value=None),
+            )
+            google_probe_spy = create_autospec(
+                dc_probes.probe_google_oauth,
+                return_value=dc_probes.ProbeResult(
+                    ok=True,
+                    network_reachable=True,
+                    credentials_valid=True,
+                    verdict="valid",
+                    detail_code="google_oauth_verified",
+                ),
+            )
+            monkeypatch.setattr(dc_probes, "probe_google_oauth", google_probe_spy)
+
+            r_cold = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert r_cold.status_code == 200
+            cold_body = r_cold.json()
+            assert cold_body["model_catalog_available"] is False
+            cold_names = {f["name"] for f in cold_body["fields"]}
+            assert "DEEPSEEK_API_KEY" not in cold_names
+            assert "OPENAI_API_KEY" not in cold_names
+            assert "FMP_API_KEY" in cold_names
+            assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in cold_names
+
+            # Non-LLM PUT succeeds with 200; LLM PUT returns 503 team_model_catalog_unavailable.
+            r_put_fmp = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"expected_revision": 3, "values": {"FMP_API_KEY": "fmp-cold-ok-0001"}},
+            )
+            assert r_put_fmp.status_code == 200
+            assert fake_db.rows["FMP_API_KEY"] == "fmp-cold-ok-0001"
+
+            r_put_llm = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={
+                    "expected_revision": fake_db.revision,
+                    "values": {"DEEPSEEK_API_KEY": "sk-ds-should-503-0001"},
+                },
+            )
+            assert r_put_llm.status_code == 503
+            assert r_put_llm.json() == {"code": "team_model_catalog_unavailable"}
+
+            # Non-LLM probe succeeds with 200; LLM probe returns 503 team_model_catalog_unavailable.
+            r_probe_google = client.post(
+                f"{ENDPOINT}/test",
+                headers={"Authorization": "Bearer local-jwt"},
+                json={
+                    "target": "google_oauth",
+                    "values": {
+                        "DALTON_GOOGLE_OAUTH_CLIENT_ID": "12345.apps.googleusercontent.com",
+                        "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": "GOCSPX-test-secret-0001",
+                    },
+                },
+            )
+            assert r_probe_google.status_code == 200
+            assert r_probe_google.json()["ok"] is True
+
+            r_probe_llm = client.post(
+                f"{ENDPOINT}/test",
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"target": "deepseek_llm", "values": {"DEEPSEEK_API_KEY": "sk-ds-0001"}},
+            )
+            assert r_probe_llm.status_code == 503
+            assert r_probe_llm.json() == {"code": "team_model_catalog_unavailable"}
+
+            cold_state = asyncio.run(dc_hooks.read_dalton_snapshot_state())
+            assert cold_state is not None
+            assert cold_state.catalog_unavailable is True
+            assert setup_env.effective_values(cold_state.rows).get("DEEPSEEK_API_KEY") is None
+            dc_hooks.commit_dalton_snapshot(cold_state)
+        finally:
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+
+    def test_cold_start_catalog_head_error_still_exports_saved_fmp_and_sandbox_on_boot_and_refresh(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Review item 1: cold-start catalog head failure only affects Class d LLM keys; FMP and sandbox still export on boot and refresh."""
+        import asyncio
+        import logging
+        import os
+
+        from src.dalton.database import team_model_catalog as tmc_db
+        from src.dalton.deployment_credentials import hooks as dc_hooks
+        from src.dalton.deployment_credentials import worker_status as dc_worker_status
+        from src.dalton.services.team_model_catalog import compiled as tmc_compiled
+        from src.server.services.setup_settings import apply as setup_apply
+
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-env-cold-0001")
+        monkeypatch.delenv("FMP_API_KEY", raising=False)
+        monkeypatch.delenv("SANDBOX_PROVIDER", raising=False)
+        monkeypatch.delenv("DAYTONA_API_KEY", raising=False)
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+        key_specs.cache_clear()
+
+        saved_rows = {
+            "FMP_API_KEY": "fmp-saved-cold-0001",
+            "SANDBOX_PROVIDER": "daytona",
+            "DAYTONA_API_KEY": "daytona-saved-cold-0001",
+            "DEEPSEEK_API_KEY": "sk-deepseek-saved-should-wait-0001",
+        }
+        fake_db = _FakeEncryptedStore(revision=4, rows=saved_rows)
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        monkeypatch.setattr(setup_env, "_at_start", None)
+        monkeypatch.setattr(setup_apply, "_unapplied", set())
+        monkeypatch.setattr(
+            setup_apply,
+            "_current_config",
+            create_autospec(setup_apply._current_config, return_value=None),
+        )
+        monkeypatch.setattr(
+            setup_apply,
+            "_reset_market_data",
+            create_autospec(setup_apply._reset_market_data, return_value=None),
+        )
+        monkeypatch.setattr(
+            dc_hooks,
+            "report_worker_applied_state",
+            create_autospec(dc_worker_status.report_worker_applied_state, return_value=None),
+        )
+
+        pool_open_spy = create_autospec(tmc_db.is_conversation_db_pool_open, return_value=True)
+        failing_head_async = create_autospec(
+            tmc_db.get_catalog_head,
+            side_effect=TimeoutError("cold PG catalog head timeout"),
+        )
+        monkeypatch.setattr(tmc_db, "is_conversation_db_pool_open", pool_open_spy)
+        monkeypatch.setattr(tmc_db, "get_catalog_head", failing_head_async)
+
+        try:
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+
+            with caplog.at_level(logging.WARNING):
+                asyncio.run(setup_apply.load_at_boot())
+
+            # Batches 1–3 (FMP + sandbox provider & Daytona key) exported normally from DB.
+            assert os.environ.get("FMP_API_KEY") == "fmp-saved-cold-0001"
+            assert os.environ.get("SANDBOX_PROVIDER") == "daytona"
+            assert os.environ.get("DAYTONA_API_KEY") == "daytona-saved-cold-0001"
+            # Class d LLM keys keep env values and do NOT export unverified DB rows.
+            assert os.environ.get("OPENAI_API_KEY") == "sk-openai-env-cold-0001"
+            assert os.environ.get("DEEPSEEK_API_KEY") is None
+            assert dc_snapshot.get_credential_group("deepseek_llm").source == "unset"
+            assert any(
+                "Team model catalog unavailable during deployment settings snapshot" in rec.message
+                for rec in caplog.records
+            )
+
+            # Subsequent refresh() during continued catalog outage must also succeed and apply Batch 2 updates.
+            fake_db.rows["FMP_API_KEY"] = "fmp-saved-cold-0002"
+            fake_db.revision = 5
+            refreshed = asyncio.run(setup_apply.refresh())
+            assert refreshed["FMP_API_KEY"] == "fmp-saved-cold-0002"
+            assert os.environ.get("FMP_API_KEY") == "fmp-saved-cold-0002"
+            assert os.environ.get("SANDBOX_PROVIDER") == "daytona"
+            assert os.environ.get("DEEPSEEK_API_KEY") is None
+            assert os.environ.get("OPENAI_API_KEY") == "sk-openai-env-cold-0001"
+        finally:
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+
+    def test_out_of_order_catalog_load_never_regresses_last_db_pointer_or_cache_hit_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review item 4: out-of-order older DB revision cannot overwrite newer last-DB pointer; cache hit uses newer object."""
+        import asyncio
+        import copy
+
+        from src.dalton.database import team_model_catalog as tmc_db
+        from src.dalton.deployment_credentials import router as dc_router
+        from src.dalton.services.team_model_catalog import compiled as tmc_compiled
+        from src.llms.llm import ModelConfig
+
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        key_specs.cache_clear()
+
+        fake_db = _FakeEncryptedStore(revision=2, rows={"DEEPSEEK_API_KEY": "sk-ds-delisted-0002"})
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+
+        base_compiled = tmc_compiled.get_compiled_catalog_sync(allow_db=False)
+        rev1_mc = ModelConfig.from_compiled(
+            llm_config=copy.deepcopy(base_compiled.model_config.llm_config),
+            manifest=copy.deepcopy(base_compiled.model_config.manifest),
+            overlay_stamp=f"{base_compiled.overlay_stamp}|rev:1",
+            catalog_revision=1,
+        )
+        rev1_compiled = tmc_compiled.CompiledCatalog(
+            revision=1,
+            payload_sha256="sha-rev-1",
+            overlay_stamp=base_compiled.overlay_stamp,
+            oauth_sync_enabled=base_compiled.oauth_sync_enabled,
+            legacy_sync_import_status="not_applicable",
+            legacy_retired_fingerprint=base_compiled.legacy_retired_fingerprint,
+            model_config=rev1_mc,
+            dalton_meta=base_compiled.dalton_meta,
+            notional_price_index=base_compiled.notional_price_index,
+            task_costs=base_compiled.task_costs,
+            antigravity_series=base_compiled.antigravity_series,
+            provider_variants=base_compiled.provider_variants,
+            variant_bound_urls=base_compiled.variant_bound_urls,
+            factory_retired_keys=base_compiled.factory_retired_keys,
+            readonly_legacy_retired_keys=base_compiled.readonly_legacy_retired_keys,
+            team_retired_keys=base_compiled.team_retired_keys,
+            curated_setup=base_compiled.curated_setup,
+            payload=base_compiled.payload,
+            factory_model_keys=base_compiled.factory_model_keys,
+            from_db=True,
+        )
+        delisted_llm_config = {
+            k: v
+            for k, v in base_compiled.model_config.llm_config.items()
+            if str((v or {}).get("provider") or "").lower() != "deepseek"
+        }
+        rev2_mc = ModelConfig.from_compiled(
+            llm_config=delisted_llm_config,
+            manifest=copy.deepcopy(base_compiled.model_config.manifest),
+            overlay_stamp=f"{base_compiled.overlay_stamp}|rev:2",
+            catalog_revision=2,
+        )
+        rev2_compiled = tmc_compiled.CompiledCatalog(
+            revision=2,
+            payload_sha256="sha-rev-2",
+            overlay_stamp=base_compiled.overlay_stamp,
+            oauth_sync_enabled=base_compiled.oauth_sync_enabled,
+            legacy_sync_import_status="not_applicable",
+            legacy_retired_fingerprint=base_compiled.legacy_retired_fingerprint,
+            model_config=rev2_mc,
+            dalton_meta=base_compiled.dalton_meta,
+            notional_price_index=base_compiled.notional_price_index,
+            task_costs=base_compiled.task_costs,
+            antigravity_series=base_compiled.antigravity_series,
+            provider_variants=base_compiled.provider_variants,
+            variant_bound_urls=base_compiled.variant_bound_urls,
+            factory_retired_keys=base_compiled.factory_retired_keys,
+            readonly_legacy_retired_keys=base_compiled.readonly_legacy_retired_keys,
+            team_retired_keys=base_compiled.team_retired_keys,
+            curated_setup=base_compiled.curated_setup,
+            payload=base_compiled.payload,
+            factory_model_keys=base_compiled.factory_model_keys,
+            from_db=True,
+        )
+
+        client = _make_client()
+        try:
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+
+            # Request B caches rev 2 (DeepSeek delisted), then delayed Request A caches rev 1.
+            tmc_compiled.cache_compiled_catalog(rev2_compiled)
+            tmc_compiled.cache_compiled_catalog(rev1_compiled)
+
+            assert tmc_compiled.get_cached_compiled_catalog_no_io() is rev2_compiled
+            assert dc_catalog.get_in_memory_model_config() is rev2_mc
+
+            # Confirm DB head at rev 2 hits cache and continues using rev 2 for GET and export.
+            monkeypatch.setattr(
+                tmc_db,
+                "is_conversation_db_pool_open",
+                create_autospec(tmc_db.is_conversation_db_pool_open, return_value=True),
+            )
+            monkeypatch.setattr(
+                tmc_db,
+                "get_catalog_head",
+                create_autospec(
+                    tmc_db.get_catalog_head,
+                    return_value={
+                        "revision": 2,
+                        "legacy_sync_import_status": "not_applicable",
+                        "last_known_legacy_retired": [],
+                    },
+                ),
+            )
+            hit = asyncio.run(tmc_compiled.get_compiled_catalog_async(fail_on_db_error=True))
+            assert hit is rev2_compiled
+            assert dc_catalog.get_in_memory_model_config() is rev2_mc
+
+            r_get = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert r_get.status_code == 200
+            assert "DEEPSEEK_API_KEY" not in {f["name"] for f in r_get.json()["fields"]}
+            assert setup_env.effective_values(fake_db.rows).get("DEEPSEEK_API_KEY") is None
+        finally:
+            tmc_compiled.reset_catalog_caches_for_tests()
+            dc_catalog.invalidate_catalog_llm_specs_cache()
+
+    def test_disabling_llm_provider_preserves_shared_embedding_keys_while_archive_uses_them(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review item 5: GEMINI_API_KEY / GOOGLE_API_KEY (and OPENAI_API_KEY) remain exported while active embeddings use that provider."""
+        import os
+
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+        key_specs.cache_clear()
+
+        google_key = "AIza-shared-embedding-google-0001"
+        gemini_key = "AIza-shared-embedding-gemini-0002"
+        monkeypatch.setenv("GOOGLE_API_KEY", google_key)
+        monkeypatch.setenv("GEMINI_API_KEY", gemini_key)
+        monkeypatch.setattr(
+            setup_env,
+            "_at_start",
+            {"GOOGLE_API_KEY": google_key, "GEMINI_API_KEY": gemini_key},
+        )
+
+        # Everflow defaults enable CONVERSATION_ARCHIVE with Gemini embeddings:
+        # disabling Gemini chat models MUST keep GEMINI_API_KEY and GOOGLE_API_KEY exported.
+        eff_keep = setup_env.effective_values({"DALTON_DISABLED_PROVIDERS": "gemini"})
+        assert eff_keep.get("GEMINI_API_KEY") == gemini_key
+        assert eff_keep.get("GOOGLE_API_KEY") == google_key
+        setup_env.export({"DALTON_DISABLED_PROVIDERS": "gemini"})
+        assert os.environ.get("GEMINI_API_KEY") == gemini_key
+        assert os.environ.get("GOOGLE_API_KEY") == google_key
+
+        # Switching archive off removes both keys when Gemini chat models remain disabled.
+        eff_off = setup_env.effective_values(
+            {
+                "DALTON_DISABLED_PROVIDERS": "gemini",
+                "DALTON_CAP_CONVERSATION_ARCHIVE": "false",
+            }
+        )
+        assert eff_off.get("GEMINI_API_KEY") is None
+        assert eff_off.get("GOOGLE_API_KEY") is None
+
+        # Switching embedding provider to OpenAI removes Gemini keys and keeps OPENAI_API_KEY if disabled.
+        openai_key = "sk-shared-embedding-openai-0003"
+        monkeypatch.setenv("OPENAI_API_KEY", openai_key)
+        monkeypatch.setattr(
+            setup_env,
+            "_at_start",
+            {
+                "GOOGLE_API_KEY": google_key,
+                "GEMINI_API_KEY": gemini_key,
+                "OPENAI_API_KEY": openai_key,
+            },
+        )
+        eff_openai_emb = setup_env.effective_values(
+            {
+                "DALTON_DISABLED_PROVIDERS": "gemini,openai",
+                "DALTON_EMBEDDING_PROVIDER": "openai",
+            }
+        )
+        assert eff_openai_emb.get("GEMINI_API_KEY") is None
+        assert eff_openai_emb.get("GOOGLE_API_KEY") is None
+        assert eff_openai_emb.get("OPENAI_API_KEY") == openai_key
+
+    def test_probe_accepts_unsaved_capability_drafts_without_persisting_and_get_reports_whisper_worker_eligible(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review items 7 & 8: POST /test honors unsaved capability_drafts without DB writes; GET exposes whisper_worker_eligible."""
+        from src.dalton.deployment_credentials import probes as dc_probes
+        from src.dalton.deployment_credentials import router as dc_router
+
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("DALTON_ASR_WORKER_MODE", raising=False)
+        monkeypatch.delenv("DALTON_CAP_CONVERSATION_ARCHIVE", raising=False)
+        monkeypatch.delenv("DALTON_CAP_TRANSCRIPTION", raising=False)
+        key_specs.cache_clear()
+
+        fake_db = _FakeEncryptedStore(revision=1, rows={})
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+        emb_probe_spy = create_autospec(
+            dc_probes.probe_embedding,
+            return_value=dc_probes.ProbeResult(
+                ok=True,
+                network_reachable=True,
+                credentials_valid=True,
+                verdict="valid",
+                detail_code="embedding_verified",
+            ),
+        )
+        monkeypatch.setattr(dc_probes, "probe_embedding", emb_probe_spy)
+
+        client = _make_client()
+
+        # Item 8: Core default reports whisper_worker_eligible=True; seed_asr reports False.
+        r_core = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert r_core.status_code == 200
+        assert r_core.json()["whisper_worker_eligible"] is True
+
+        monkeypatch.setenv("DALTON_ASR_WORKER_MODE", "seed_asr")
+        r_seed = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert r_seed.status_code == 200
+        assert r_seed.json()["whisper_worker_eligible"] is False
+        monkeypatch.delenv("DALTON_ASR_WORKER_MODE", raising=False)
+
+        # Item 7: Probing embedding while archive is off returns 422 owner_disabled without draft.
+        r_disabled = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "embedding",
+                "expected_revision": 1,
+                "values": {
+                    "DALTON_EMBEDDING_PROVIDER": "openai",
+                    "DALTON_EMBEDDING_API_KEY": "sk-emb-probe-draft-0001",
+                },
+            },
+        )
+        assert r_disabled.status_code == 422
+        assert r_disabled.json()["errors"] == [
+            {"setting_name": "DALTON_EMBEDDING_PROVIDER", "reason": "owner_disabled"}
+        ]
+
+        # Passing unsaved capability_drafts enables owner check in memory without mutating DB.
+        r_draft_ok = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "embedding",
+                "expected_revision": 1,
+                "values": {
+                    "DALTON_EMBEDDING_PROVIDER": "openai",
+                    "DALTON_EMBEDDING_API_KEY": "sk-emb-probe-draft-0001",
+                },
+                "capability_drafts": {"DALTON_CAP_CONVERSATION_ARCHIVE": True},
+            },
+        )
+        assert r_draft_ok.status_code == 200
+        assert r_draft_ok.json()["ok"] is True
+        assert fake_db.rows == {}
+        assert fake_db.revision == 1
+        assert emb_probe_spy.await_count == 1
+
+        # Unknown key in capability_drafts is rejected with redacted _unknown.
+        r_bad_cap = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "embedding",
+                "expected_revision": 1,
+                "values": {},
+                "capability_drafts": {"NOT_A_CAP": True},
+            },
+        )
+        assert r_bad_cap.status_code == 422
+        assert r_bad_cap.json()["errors"] == [
+            {"setting_name": "_unknown", "reason": "unknown_setting"}
+        ]
+
+    def test_whisper_eligibility_matches_worker_registry_auto_and_channel_saved_switch_states(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Round 3 items 4 & 5: Everflow auto + Whisper base URL resolves whisper_worker_eligible=True; GET exposes saved channel subordinate switch states while gateway is off."""
+        from src.dalton.deployment_credentials import router as dc_router
+        from src.dalton.transcription_service import worker_registry
+
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("DALTON_ASR_WORKER_MODE", raising=False)
+        for seed_key in worker_registry._SEED_ASR_HINT_KEYS:
+            monkeypatch.delenv(seed_key, raising=False)
+        monkeypatch.delenv("DALTON_WHISPER_API_BASE_URL", raising=False)
+        monkeypatch.delenv("DALTON_WHISPER_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        key_specs.cache_clear()
+
+        fake_db = _FakeEncryptedStore(
+            revision=2,
+            rows={
+                "DALTON_CAP_CHANNEL_GATEWAY": "false",
+                "DALTON_CAP_CHANNEL_DISCORD": "true",
+                "DALTON_CAP_CHANNEL_FEISHU": "false",
+                "DALTON_CAP_CHANNEL_WEIXIN": "false",
+            },
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+
+        client = _make_client()
+
+        # 1. Everflow default (researchdata_bridge on, auto, no Whisper hints) -> seed_asr -> False.
+        r_default = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert r_default.status_code == 200
+        body_default = r_default.json()
+        assert body_default["whisper_worker_eligible"] is False
+        # Item 4: Even while gateway is off, GET includes saved subordinate switch states for draft fidelity.
+        sub_states = body_default["channel_subordinate_switch_states"]
+        assert sub_states["DALTON_CAP_CHANNEL_DISCORD"] is True
+        assert sub_states["DALTON_CAP_CHANNEL_FEISHU"] is False
+        assert sub_states["DALTON_CAP_CHANNEL_WEIXIN"] is False
+
+        # 2. Item 5: Everflow with researchdata_bridge on, auto mode, Whisper endpoint configured,
+        #    and no Seed ASR hints -> worker_registry selects whisper -> whisper_worker_eligible=True.
+        monkeypatch.setenv("DALTON_WHISPER_API_BASE_URL", "https://whisper.example.com/v1")
+        monkeypatch.setattr(
+            setup_env,
+            "_at_start",
+            {"DALTON_WHISPER_API_BASE_URL": "https://whisper.example.com/v1"},
+        )
+        assert worker_registry.select_worker_adapter() == "whisper"
+        r_wh = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert r_wh.status_code == 200
+        assert r_wh.json()["whisper_worker_eligible"] is True
 
 

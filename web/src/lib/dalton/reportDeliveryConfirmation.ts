@@ -25,7 +25,7 @@ export interface ReportDeliveryPrecheckResponse {
   profile: string | null;
   report_targets: string[];
   text_targets: string[] | null;
-  failure_targets: string[];
+  failure_targets: string[] | null;
   group_targets: string[];
   non_caller_dm_targets: string[];
   target_labels: Record<string, string>;
@@ -43,7 +43,7 @@ export interface ReportDeliveryConfirmationIssueResponse {
   profile: string | null;
   report_targets: string[];
   text_targets: string[] | null;
-  failure_targets: string[];
+  failure_targets: string[] | null;
   target_labels: Record<string, string>;
 }
 

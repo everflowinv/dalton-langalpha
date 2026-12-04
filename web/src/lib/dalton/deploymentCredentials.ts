@@ -24,7 +24,15 @@ export type DeploymentRestartKind =
 
 export type CloudSandboxProvider = 'daytona' | 'e2b';
 export type SandboxProviderOption = 'docker' | CloudSandboxProvider;
+export type EmbeddingProviderOption = 'openai' | 'gemini';
 export type SearchProviderRouteStatus = 'primary' | 'selectable' | 'standby';
+
+export type DeploymentFieldOwner =
+  | { kind: 'platform'; predicate?: string }
+  | { kind: 'capability'; capabilities: string[]; predicate?: string }
+  | { kind: 'plugin'; plugins: string[] }
+  | { kind: 'web_provider'; provider: string }
+  | { kind: 'llm_provider'; provider: string };
 
 export interface SearchProviderRouteInfo {
   display_name: string;
@@ -63,6 +71,8 @@ export interface DeploymentSettingField {
   requires_restart: DeploymentRestartKind | string;
   test_kind: string | null;
   batch: number;
+  owner?: DeploymentFieldOwner;
+  owner_enabled?: boolean;
   configured: boolean;
   source: CredentialSource;
   readonly: boolean;
@@ -95,6 +105,9 @@ export interface DeploymentSettingsResponse {
   required_cloud_providers?: CloudSandboxProvider[];
   existing_cloud_computer_counts?: Partial<Record<CloudSandboxProvider, number>>;
   search_routing?: SearchRoutingStatus;
+  channel_subordinate_switch_states?: Record<string, boolean>;
+  model_catalog_available?: boolean;
+  whisper_worker_eligible?: boolean;
 }
 
 export interface DeploymentSettingsKeyPoolsPayload {
@@ -116,7 +129,7 @@ export interface DeploymentSettingsUpdateResponse {
   warnings: string[];
 }
 
-export type ProbeTarget =
+export type StaticProbeTarget =
   | 'google_oauth'
   | 'feishu_app'
   | 'fmp'
@@ -129,7 +142,11 @@ export type ProbeTarget =
   | 'daytona'
   | 'e2b'
   | 'plugin_marketplace'
-  | 'discord_bot';
+  | 'discord_bot'
+  | 'embedding'
+  | 'whisper_asr';
+
+export type ProbeTarget = StaticProbeTarget | `${string}_llm`;
 
 export type ProbeVerdict =
   | 'valid'
@@ -170,6 +187,7 @@ export interface TestDeploymentCredentialsOptions {
   expectedRevision?: number;
   slot?: number;
   confirmUrlRebind?: boolean;
+  capabilityDrafts?: Record<string, boolean>;
 }
 
 export const DEPLOYMENT_SETTINGS_ENDPOINT = '/api/v1/dalton/deployment-settings';
@@ -239,6 +257,9 @@ export async function testDeploymentCredentials(
   }
 
   const requestBody: Record<string, unknown> = { target, values };
+  if (options.capabilityDrafts && Object.keys(options.capabilityDrafts).length > 0) {
+    requestBody.capability_drafts = options.capabilityDrafts;
+  }
   if (options.expectedRevision !== undefined) {
     requestBody.expected_revision = options.expectedRevision;
   }

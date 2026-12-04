@@ -820,9 +820,9 @@ class TestDaltonDeploymentSettingsHooks:
     ) -> None:
         from src.dalton.deployment_credentials import catalog as dc_catalog
 
-        # Step 3b opens Batch 3 by default; verify Batch 1 gating, Batch 2 projection,
+        # DALTON-HOOK(deployment-credentials): Step 4d opens Batch 4 by default; verify Batch 1 gating, Batch 2 projection,
         # and rollback 2 -> 1 silence.
-        assert dc_catalog.DEFAULT_MAX_BATCH == 3
+        assert dc_catalog.DEFAULT_MAX_BATCH == 4
         monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 1)
         key_specs.cache_clear()
         names_b1 = {s.name for s in key_specs()}

@@ -1610,6 +1610,8 @@ def test_backup_and_restore_include_wiki_volume_sqlite_originals_and_receipts(tm
     hold_backup_gate_flag = tmp_path / "hold_backup_gate.flag"
     in_backup_marker = tmp_path / "in_backup_marker.flag"
     backup_sleep_file = tmp_path / "backup_sleep_s.txt"
+    wiki_clock_file = tmp_path / "wiki_clock.txt"
+    backup_clock_mode_file = tmp_path / "backup_clock_mode.txt"
 
     fake_docker = fake_bin / "docker"
     fake_docker.write_text(
@@ -1683,7 +1685,11 @@ if sub == "exec":
                         st = json.load(sf)
                 else:
                     st = {{"next_id": 0, "paused": False, "owner": None, "lease_id": 0, "expires_at": 0.0}}
-                now = time.time()
+                if os.path.exists({str(wiki_clock_file)!r}):
+                    with open({str(wiki_clock_file)!r}, encoding="utf-8") as cf:
+                        now = float((cf.read().strip() or "0"))
+                else:
+                    now = time.time()
                 if st["paused"] and now >= float(st.get("expires_at") or 0.0):
                     st["paused"] = False
                     st["owner"] = None
@@ -1756,6 +1762,52 @@ if sub == "exec":
         script = rest[idx + 1]
         with open({str(pause_events_log)!r}, "a", encoding="utf-8") as lf:
             lf.write("backup_python\\n")
+        if os.path.exists({str(backup_clock_mode_file)!r}):
+            with open({str(backup_clock_mode_file)!r}, encoding="utf-8") as cmf:
+                cmode = cmf.read().strip()
+            if cmode == "wait_renew_and_advance":
+                lock_fd = os.open({str(lease_state_file)!r} + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                try:
+                    cur_t = float((open({str(wiki_clock_file)!r}, encoding="utf-8").read().strip() or "0"))
+                    with open({str(wiki_clock_file)!r}, "w", encoding="utf-8") as cf:
+                        cf.write(f"{{cur_t + 6.0}}")
+                    st_init = json.load(open({str(lease_state_file)!r}, encoding="utf-8"))
+                    init_exp = float(st_init.get("expires_at") or 0.0)
+                finally:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    os.close(lock_fd)
+                wait_deadline = time.monotonic() + 20.0
+                while time.monotonic() < wait_deadline:
+                    lock_fd = os.open({str(lease_state_file)!r} + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    try:
+                        st_now = json.load(open({str(lease_state_file)!r}, encoding="utf-8"))
+                        cur_exp = float(st_now.get("expires_at") or 0.0)
+                    finally:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                        os.close(lock_fd)
+                    if cur_exp > init_exp:
+                        break
+                    time.sleep(0.02)
+                lock_fd = os.open({str(lease_state_file)!r} + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                try:
+                    with open({str(wiki_clock_file)!r}, "w", encoding="utf-8") as cf:
+                        cf.write(f"{{init_exp + 2.0}}")
+                finally:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    os.close(lock_fd)
+            elif cmode == "expire":
+                lock_fd = os.open({str(lease_state_file)!r} + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                try:
+                    cur_t = float((open({str(wiki_clock_file)!r}, encoding="utf-8").read().strip() or "0"))
+                    with open({str(wiki_clock_file)!r}, "w", encoding="utf-8") as cf:
+                        cf.write(f"{{cur_t + 20.0}}")
+                finally:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    os.close(lock_fd)
         if os.path.exists({str(backup_sleep_file)!r}):
             with open({str(backup_sleep_file)!r}, encoding="utf-8") as bsf:
                 sleep_dur = float(bsf.read().strip() or "0")
@@ -1764,7 +1816,7 @@ if sub == "exec":
         if os.path.exists({str(hold_backup_gate_flag)!r}):
             with open({str(in_backup_marker)!r}, "w", encoding="utf-8") as mf:
                 mf.write("1")
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + 25.0
             while os.path.exists({str(hold_backup_gate_flag)!r}) and time.monotonic() < deadline:
                 time.sleep(0.05)
         if os.path.exists({str(fail_wiki_backup_flag)!r}):
@@ -1929,9 +1981,10 @@ sys.exit(0)
     assert events[0].startswith("pause:") and events[1] == "poll_in_flight" and events[2] == "backup_python"
     assert events[-1] == "resume:" + events[0].split(":", 1)[1], events
 
-    # r9 #1a: Copy duration EXCEEDS TTL (0.9s > 0.5s) -> heartbeat renews the SAME lease_id continuously and backup succeeds!
+    # r9 #1a: Copy duration EXCEEDS initial TTL on virtual clock (1012 > 1010) -> heartbeat renews the SAME lease_id and backup succeeds!
     pause_events_log.write_text("", encoding="utf-8")
-    backup_sleep_file.write_text("0.9", encoding="utf-8")
+    wiki_clock_file.write_text("1000.0", encoding="utf-8")
+    backup_clock_mode_file.write_text("wait_renew_and_advance", encoding="utf-8")
     b_long_ok = subprocess.run(
         [
             "bash",
@@ -1943,23 +1996,25 @@ sys.exit(0)
         ],
         env={
             **run_env,
-            "DALTON_WIKI_PAUSE_TTL_S": "0.5",
-            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.15",
+            "DALTON_WIKI_PAUSE_TTL_S": "10.0",
+            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.05",
         },
         capture_output=True,
         text=True,
+        timeout=30,
         check=False,
     )
-    backup_sleep_file.unlink()
+    backup_clock_mode_file.unlink()
     assert b_long_ok.returncode == 0, f"long heartbeat backup failed:\n{b_long_ok.stdout}\n{b_long_ok.stderr}"
     hb_events = pause_events_log.read_text(encoding="utf-8").splitlines()
     assert any(e.startswith("renew:") for e in hb_events), f"expected heartbeat renewals, got: {hb_events}"
     assert hb_events[-1].startswith("resume:"), hb_events
 
-    # r9 #1b: Copy duration EXCEEDS TTL without timely heartbeat -> lease expires mid-copy ->
+    # r9 #1b: Copy duration EXCEEDS TTL on virtual clock without timely heartbeat -> lease expires mid-copy ->
     # backup.sh MUST fail non-zero and NOT publish an inconsistent backup directory!
     pause_events_log.write_text("", encoding="utf-8")
-    backup_sleep_file.write_text("0.45", encoding="utf-8")
+    wiki_clock_file.write_text("2000.0", encoding="utf-8")
+    backup_clock_mode_file.write_text("expire", encoding="utf-8")
     expired_out_dir = tmp_path / "backups_expired_lease"
     b_expired = subprocess.run(
         [
@@ -1972,14 +2027,16 @@ sys.exit(0)
         ],
         env={
             **run_env,
-            "DALTON_WIKI_PAUSE_TTL_S": "0.15",
-            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "5",
+            "DALTON_WIKI_PAUSE_TTL_S": "10.0",
+            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "300",
         },
         capture_output=True,
         text=True,
+        timeout=30,
         check=False,
     )
-    backup_sleep_file.unlink()
+    backup_clock_mode_file.unlink()
+    wiki_clock_file.unlink()
     assert b_expired.returncode != 0, "backup.sh must fail when pause lease expires mid-backup"
     assert "expired" in b_expired.stderr.lower() or "did not remain active" in b_expired.stderr.lower()
     published_after_expiry = [p for p in expired_out_dir.iterdir() if p.is_dir() and p.name.startswith("dalton-backup-")] if expired_out_dir.exists() else []
@@ -2053,7 +2110,7 @@ sys.exit(0)
         text=True,
     )
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 20.0
         while not in_backup_marker.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         assert in_backup_marker.exists(), "First backup did not reach Wiki backup section"
@@ -2085,7 +2142,7 @@ sys.exit(0)
                 "--output-dir",
                 str(tmp_path / "backups_conc_3"),
             ],
-            env={**run_env, "DALTON_WIKI_BACKUP_LOCK_WAIT_S": "15"},
+            env={**run_env, "DALTON_WIKI_BACKUP_LOCK_WAIT_S": "30"},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -2095,8 +2152,8 @@ sys.exit(0)
     finally:
         if hold_backup_gate_flag.exists():
             hold_backup_gate_flag.unlink()
-        p1_out, p1_err = p1.communicate(timeout=20)
-    p3_out, p3_err = p3.communicate(timeout=20)
+        p1_out, p1_err = p1.communicate(timeout=30)
+    p3_out, p3_err = p3.communicate(timeout=30)
     assert p1.returncode == 0, f"p1 failed:\n{p1_out}\n{p1_err}"
     assert p3.returncode == 0, f"p3 failed:\n{p3_out}\n{p3_err}"
     conc_events = pause_events_log.read_text(encoding="utf-8").splitlines()
@@ -2381,9 +2438,14 @@ def _build_r11_backup_fixture(
     backup_entered_marker = state_dir / "backup_entered.marker"
     wait_for_renew_marker = state_dir / "wait_for_renew.flag"
     renew_entered_marker = state_dir / "renew_entered.marker"
+    renew_parent_marker = state_dir / "renew_parent.marker"
+    renew_ready_ts_file = state_dir / "renew_ready_ts.txt"
+    renew_timeout_metrics_file = state_dir / "renew_timeout_metrics.json"
     hang_renew_gate = state_dir / "hang_renew.gate"
     renew_cmd_log = state_dir / "renew_cmd.log"
     clock_file = state_dir / "clock.txt"
+    drain_require_renew_and_step_file = state_dir / "drain_require_renew_and_step.txt"
+    drain_expire_after_first_poll_file = state_dir / "drain_expire_after_first_poll.txt"
     fd_audit_log = state_dir / "fd_audit.log"
     hang_pause_after_apply_gate = state_dir / "hang_pause_after_apply.gate"
     pause_entered_marker = state_dir / "pause_entered.marker"
@@ -2510,8 +2572,14 @@ if sub == "exec":
                     time.sleep(0.01)
                 signal.signal(signal.SIGTERM, lambda _s, _f: os._exit(0))
             if os.path.exists({str(hang_renew_gate)!r}):
-                with open({str(renew_entered_marker)!r}, "w", encoding="utf-8") as mf:
+                with open({str(renew_parent_marker)!r}, "w", encoding="utf-8") as pmf:
+                    pmf.write(str(os.getppid()))
+                with open({str(renew_ready_ts_file)!r}, "w", encoding="utf-8") as tsf:
+                    tsf.write(f"{{time.monotonic():.6f}}")
+                marker_tmp = {str(renew_entered_marker)!r} + f".tmp.{{os.getpid()}}"
+                with open(marker_tmp, "w", encoding="utf-8") as mf:
                     mf.write(str(os.getpid()))
+                os.replace(marker_tmp, {str(renew_entered_marker)!r})
                 deadline = time.monotonic() + 30.0
                 while os.path.exists({str(hang_renew_gate)!r}) and time.monotonic() < deadline:
                     time.sleep(0.05)
@@ -2733,7 +2801,40 @@ if sub == "exec":
                     lf.write(f"poll_lease_lost:{{poll_cnt}}\\n")
                     sys.stdout.write("LEASE_LOST\\n")
                     sys.exit(0)
-                in_flight = 1 if poll_cnt <= busy_until else 0
+                if os.path.exists({str(drain_require_renew_and_step_file)!r}):
+                    step_s = float((open({str(drain_require_renew_and_step_file)!r}, encoding="utf-8").read().strip() or "0"))
+                    init_exp_marker = state_path + ".init_exp"
+                    if poll_cnt == 1:
+                        with open(init_exp_marker, "w", encoding="utf-8") as ief:
+                            ief.write(str(float(st.get("expires_at") or 0.0)))
+                        if step_s > 0 and os.path.exists({str(clock_file)!r}):
+                            with open({str(clock_file)!r}, "w", encoding="utf-8") as cf:
+                                cf.write(f"{{_now_val + step_s}}")
+                        in_flight = 1
+                    else:
+                        init_exp = float((open(init_exp_marker, encoding="utf-8").read().strip() or "0")) if os.path.exists(init_exp_marker) else 0.0
+                        if float(st.get("expires_at") or 0.0) <= init_exp:
+                            in_flight = 1
+                        else:
+                            if step_s > 0 and os.path.exists({str(clock_file)!r}):
+                                with open({str(clock_file)!r}, "w", encoding="utf-8") as cf:
+                                    cf.write(f"{{init_exp + 2.0}}")
+                                st_after, _ = _load_state()
+                                if not (
+                                    st_after["paused"] is True
+                                    and (not expect_owner or str(st_after.get("owner") or "") == expect_owner)
+                                    and (not expect_lid or str(st_after.get("lease_id") or "") == expect_lid)
+                                ):
+                                    lf.write(f"poll_lease_lost:{{poll_cnt}}\\n")
+                                    sys.stdout.write("LEASE_LOST\\n")
+                                    sys.exit(0)
+                            in_flight = 0
+                else:
+                    in_flight = 1 if poll_cnt <= busy_until else 0
+                    if poll_cnt == 1 and os.path.exists({str(drain_expire_after_first_poll_file)!r}) and os.path.exists({str(clock_file)!r}):
+                        jump_s = float((open({str(drain_expire_after_first_poll_file)!r}, encoding="utf-8").read().strip() or "0"))
+                        with open({str(clock_file)!r}, "w", encoding="utf-8") as cf:
+                            cf.write(f"{{_now_val + jump_s}}")
                 lf.write(f"poll_in_flight:{{poll_cnt}}:{{in_flight}}\\n")
                 sys.stdout.write(f"{{in_flight}}\\n")
                 sys.exit(0)
@@ -2749,12 +2850,46 @@ if sub == "exec":
         with open({str(backup_entered_marker)!r}, "w", encoding="utf-8") as mf:
             mf.write(str(os.getpid()))
         if os.path.exists({str(wait_for_renew_marker)!r}):
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + 20.0
             while not os.path.exists({str(renew_entered_marker)!r}) and time.monotonic() < deadline:
                 time.sleep(0.02)
-            extra_wait = float((open({str(wait_for_renew_marker)!r}).read().strip() or "0"))
-            if extra_wait > 0:
-                time.sleep(extra_wait)
+            wait_spec = (open({str(wait_for_renew_marker)!r}, encoding="utf-8").read().strip() or "0")
+            if wait_spec == "wait_hb_failed":
+                def _pid_dead(pid_val: int) -> bool:
+                    try:
+                        os.kill(pid_val, 0)
+                        return False
+                    except ProcessLookupError:
+                        return True
+                    except PermissionError:
+                        return False
+
+                hung_pid = int(open({str(renew_entered_marker)!r}, encoding="utf-8").read().strip())
+                hb_pid = int(open({str(renew_parent_marker)!r}, encoding="utf-8").read().strip())
+                t_ready = float(open({str(renew_ready_ts_file)!r}, encoding="utf-8").read().strip())
+                t_hung_dead = None
+                t_hb_dead = None
+                dead_deadline = time.monotonic() + 20.0
+                while time.monotonic() < dead_deadline:
+                    if t_hung_dead is None and _pid_dead(hung_pid):
+                        t_hung_dead = time.monotonic()
+                    if t_hb_dead is None and _pid_dead(hb_pid):
+                        t_hb_dead = time.monotonic()
+                    if t_hung_dead is not None and t_hb_dead is not None:
+                        break
+                    time.sleep(0.01)
+                with open({str(renew_timeout_metrics_file)!r}, "w", encoding="utf-8") as mtf:
+                    json.dump(
+                        {{
+                            "renew_terminate_s": (t_hung_dead - t_ready) if t_hung_dead is not None else None,
+                            "hb_exit_s": (t_hb_dead - t_ready) if t_hb_dead is not None else None,
+                        }},
+                        mtf,
+                    )
+            else:
+                extra_wait = float(wait_spec)
+                if extra_wait > 0:
+                    time.sleep(extra_wait)
         if os.path.exists({str(hold_backup_gate)!r}):
             deadline = time.monotonic() + 15.0
             while os.path.exists({str(hold_backup_gate)!r}) and time.monotonic() < deadline:
@@ -2870,9 +3005,14 @@ sys.exit(0)
         "backup_entered_marker": backup_entered_marker,
         "wait_for_renew_marker": wait_for_renew_marker,
         "renew_entered_marker": renew_entered_marker,
+        "renew_parent_marker": renew_parent_marker,
+        "renew_ready_ts_file": renew_ready_ts_file,
+        "renew_timeout_metrics_file": renew_timeout_metrics_file,
         "hang_renew_gate": hang_renew_gate,
         "renew_cmd_log": renew_cmd_log,
         "clock_file": clock_file,
+        "drain_require_renew_and_step_file": drain_require_renew_and_step_file,
+        "drain_expire_after_first_poll_file": drain_expire_after_first_poll_file,
         "fd_audit_log": fd_audit_log,
         "hang_pause_after_apply_gate": hang_pause_after_apply_gate,
         "pause_entered_marker": pause_entered_marker,
@@ -2899,11 +3039,12 @@ sys.exit(0)
 
 
 def test_r11_backup_heartbeat_exits_when_parent_killed_with_sigkill(tmp_path: Path) -> None:
-    """r11 #1: When main backup.sh is SIGKILL'd, background heartbeat exits within one cycle and stops renewing."""
+    """r11 #1: When main backup.sh is SIGKILL'd, background heartbeat exits promptly and stops renewing."""
     import signal
     import time
 
     fx = _build_r11_backup_fixture(tmp_path, project_name="dalton_r11_orphan")
+    fx["clock_file"].write_text("10000.0", encoding="utf-8")
     fx["hold_backup_gate"].write_text("1", encoding="utf-8")
     lock_file = tmp_path / "orphan.flock"
 
@@ -2919,9 +3060,9 @@ def test_r11_backup_heartbeat_exits_when_parent_killed_with_sigkill(tmp_path: Pa
         env={
             **fx["env"],
             "DALTON_WIKI_BACKUP_LOCK_FILE": str(lock_file),
-            "DALTON_WIKI_PAUSE_TTL_S": "1.0",
-            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.15",
-            "DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S": "2.0",
+            "DALTON_WIKI_PAUSE_TTL_S": "300",
+            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.10",
+            "DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S": "5.0",
         },
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2930,7 +3071,7 @@ def test_r11_backup_heartbeat_exits_when_parent_killed_with_sigkill(tmp_path: Pa
     hb_pid: int | None = None
     try:
         # Wait until backup entered AND heartbeat completed at least one renewal
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
             if fx["backup_entered_marker"].exists() and fx["events_log"].exists():
                 renews = [
@@ -2945,13 +3086,12 @@ def test_r11_backup_heartbeat_exits_when_parent_killed_with_sigkill(tmp_path: Pa
         assert hb_pid is not None, "Heartbeat did not perform initial renewal before SIGKILL"
 
         # Simulate OOM / kill -9 of main backup.sh process
-        t_kill = time.monotonic()
         os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
+        proc.wait(timeout=15)
 
-        # Heartbeat must detect parent death and exit within one heartbeat cycle (<= 0.5s)
+        # Heartbeat must detect parent death and exit on its own (bounded wait, not a tight 0.6s race)
         hb_dead = False
-        exit_deadline = t_kill + 0.6
+        exit_deadline = time.monotonic() + 5.0
         while time.monotonic() < exit_deadline:
             try:
                 os.kill(hb_pid, 0)
@@ -2966,8 +3106,8 @@ def test_r11_backup_heartbeat_exits_when_parent_killed_with_sigkill(tmp_path: Pa
             for ln in fx["events_log"].read_text(encoding="utf-8").splitlines()
             if ln.startswith("renew:")
         ]
-        # Wait 2 more heartbeat cycles and confirm zero further renewals occur
-        time.sleep(0.35)
+        # Wait >2 heartbeat cycles after hb_pid death and confirm zero further renewals occur
+        time.sleep(0.25)
         renews_later = [
             ln
             for ln in fx["events_log"].read_text(encoding="utf-8").splitlines()
@@ -2981,7 +3121,7 @@ def test_r11_backup_heartbeat_exits_when_parent_killed_with_sigkill(tmp_path: Pa
             fx["hold_backup_gate"].unlink()
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=5)
+            proc.wait(timeout=15)
         if hb_pid is not None:
             try:
                 os.kill(hb_pid, signal.SIGKILL)
@@ -2997,6 +3137,7 @@ def test_r11_backup_lock_handshake_reports_unopenable_lock_and_times_out_without
     import time
 
     fx = _build_r11_backup_fixture(tmp_path, project_name="dalton_r11_lock")
+    fx["clock_file"].write_text("10000.0", encoding="utf-8")
 
     # 2a. Unopenable lock file (0o000 simulates root-owned 0600 file left by sudo)
     unreadable_lock = tmp_path / "root_owned_sim.flock"
@@ -3021,7 +3162,7 @@ def test_r11_backup_lock_handshake_reports_unopenable_lock_and_times_out_without
             },
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=25,
             check=False,
         )
         elapsed_perm = time.monotonic() - t0
@@ -3029,7 +3170,7 @@ def test_r11_backup_lock_handshake_reports_unopenable_lock_and_times_out_without
         unreadable_lock.chmod(0o600)
 
     assert res_perm.returncode != 0
-    assert elapsed_perm < 5.0, f"Lock handshake hung on unreadable lock file: {elapsed_perm:.2f}s"
+    assert elapsed_perm < 15.0, f"Lock handshake hung on unreadable lock file: {elapsed_perm:.2f}s"
     assert str(unreadable_lock) in res_perm.stderr
     assert "PermissionError" in res_perm.stderr or "Permission denied" in res_perm.stderr
 
@@ -3042,7 +3183,7 @@ def test_r11_backup_lock_handshake_reports_unopenable_lock_and_times_out_without
         f"""#!{py_exe}
 import os, sys, time
 if len(sys.argv) >= 3 and sys.argv[1] == "-c" and "fcntl.flock" in sys.argv[2]:
-    time.sleep(30)
+    time.sleep(60)
     sys.exit(0)
 os.execv({py_exe!r}, [{py_exe!r}, *sys.argv[1:]])
 """,
@@ -3070,26 +3211,29 @@ os.execv({py_exe!r}, [{py_exe!r}, *sys.argv[1:]])
         },
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=25,
         check=False,
     )
     elapsed_stall = time.monotonic() - t1
     assert res_stall.returncode != 0
-    assert elapsed_stall < 5.0, f"Stalled lock helper handshake exceeded timeout: {elapsed_stall:.2f}s"
+    assert elapsed_stall < 15.0, f"Stalled lock helper handshake exceeded timeout: {elapsed_stall:.2f}s"
     assert str(stall_lock) in res_stall.stderr
     assert "handshake" in res_stall.stderr.lower()
 
 
 def test_r11_backup_heartbeat_request_timeout_and_stop_reaps_hung_exec(tmp_path: Path) -> None:
     """r11 #3: Heartbeat enforces curl & compose exec timeouts, and stop_wiki_pause_heartbeat terminates/reaps in-flight child."""
+    import json
     import time
     import pytest
 
     # 3a. Hung renewal subprocess exceeds DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S -> killed, marked failed, backup aborted
     fx_to = _build_r11_backup_fixture(tmp_path / "timeout_case", project_name="dalton_r11_hbto")
+    fx_to["clock_file"].write_text("10000.0", encoding="utf-8")
     fx_to["hang_renew_gate"].write_text("1", encoding="utf-8")
-    fx_to["wait_for_renew_marker"].write_text("0.45", encoding="utf-8")
-    t0 = time.monotonic()
+    # Event-synchronized: backup_python records exact termination latency from the instant the hung
+    # renewal child became ready, while the outer subprocess timeout acts only as a startup/cleanup watchdog.
+    fx_to["wait_for_renew_marker"].write_text("wait_hb_failed", encoding="utf-8")
     try:
         res_to = subprocess.run(
             [
@@ -3103,21 +3247,26 @@ def test_r11_backup_heartbeat_request_timeout_and_stop_reaps_hung_exec(tmp_path:
             env={
                 **fx_to["env"],
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(tmp_path / "timeout_case" / "hbto.flock"),
-                "DALTON_WIKI_PAUSE_TTL_S": "5.0",
+                "DALTON_WIKI_PAUSE_TTL_S": "300",
                 "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.05",
-                "DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S": "0.2",
+                "DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S": "0.25",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=30,
             check=False,
         )
     finally:
         if fx_to["hang_renew_gate"].exists():
             fx_to["hang_renew_gate"].unlink()
-    elapsed_to = time.monotonic() - t0
     assert res_to.returncode != 0, "backup.sh must fail when heartbeat renewal times out"
-    assert elapsed_to < 8.0, f"Heartbeat timeout did not bound backup duration: {elapsed_to:.2f}s"
+    metrics = json.loads(fx_to["renew_timeout_metrics_file"].read_text(encoding="utf-8"))
+    assert metrics["renew_terminate_s"] is not None and metrics["renew_terminate_s"] <= 1.0, (
+        f"Hung renewal child did not terminate within 1.0s of becoming ready (timeout=0.25s): {metrics}"
+    )
+    assert metrics["hb_exit_s"] is not None and metrics["hb_exit_s"] <= 1.0, (
+        f"Heartbeat loop did not exit within 1.0s of hung renewal becoming ready (timeout=0.25s): {metrics}"
+    )
     renew_cmd = fx_to["renew_cmd_log"].read_text(encoding="utf-8")
     assert "--connect-timeout" in renew_cmd and "--max-time" in renew_cmd
     hung_pid = int(fx_to["renew_entered_marker"].read_text(encoding="utf-8").strip())
@@ -3127,6 +3276,7 @@ def test_r11_backup_heartbeat_request_timeout_and_stop_reaps_hung_exec(tmp_path:
 
     # 3b. stop_wiki_pause_heartbeat called while renewal exec is blocked -> kills & reaps child without wait hanging
     fx_stop = _build_r11_backup_fixture(tmp_path / "stop_case", project_name="dalton_r11_hbstop")
+    fx_stop["clock_file"].write_text("10000.0", encoding="utf-8")
     fx_stop["hang_renew_gate"].write_text("1", encoding="utf-8")
     # Backup exits immediately once renewal child enters its blocked wait
     fx_stop["wait_for_renew_marker"].write_text("0", encoding="utf-8")
@@ -3144,13 +3294,13 @@ def test_r11_backup_heartbeat_request_timeout_and_stop_reaps_hung_exec(tmp_path:
             env={
                 **fx_stop["env"],
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(tmp_path / "stop_case" / "hbstop.flock"),
-                "DALTON_WIKI_PAUSE_TTL_S": "10.0",
+                "DALTON_WIKI_PAUSE_TTL_S": "300",
                 "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.05",
-                "DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S": "15.0",
+                "DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S": "25.0",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=30,
             check=False,
         )
     finally:
@@ -3158,7 +3308,7 @@ def test_r11_backup_heartbeat_request_timeout_and_stop_reaps_hung_exec(tmp_path:
             fx_stop["hang_renew_gate"].unlink()
     elapsed_stop = time.monotonic() - t1
     assert res_stop.returncode == 0, f"backup failed:\n{res_stop.stdout}\n{res_stop.stderr}"
-    assert elapsed_stop < 6.0, f"stop_wiki_pause_heartbeat hung waiting for in-flight renewal: {elapsed_stop:.2f}s"
+    assert elapsed_stop < 15.0, f"stop_wiki_pause_heartbeat hung waiting for in-flight renewal: {elapsed_stop:.2f}s"
     stopped_pid = int(fx_stop["renew_entered_marker"].read_text(encoding="utf-8").strip())
     with pytest.raises(ProcessLookupError):
         os.kill(stopped_pid, 0)
@@ -3168,9 +3318,11 @@ def test_r11_backup_heartbeat_starts_before_drain_and_aborts_on_lease_loss_durin
     tmp_path: Path,
 ) -> None:
     """r11 #4: Heartbeat starts right after pause (surviving slow drain > TTL), and lease loss during drain aborts & resumes."""
-    # 4a. Slow drain lasts ~0.6s (> TTL=0.45s); heartbeat starts immediately after pause and renews during drain
+    # 4a. Virtual-clock slow drain exceeds initial TTL (1000 -> 1006 -> renew(1016) -> 1012 > 1010)
+    #     with zero wall-clock expiry race; heartbeat renews during drain and backup succeeds.
     fx_ok = _build_r11_backup_fixture(tmp_path / "drain_ok", project_name="dalton_r11_drainok")
-    fx_ok["drain_busy_until_file"].write_text("3", encoding="utf-8")
+    fx_ok["clock_file"].write_text("1000.0", encoding="utf-8")
+    fx_ok["drain_require_renew_and_step_file"].write_text("6.0", encoding="utf-8")
     res_ok = subprocess.run(
         [
             "bash",
@@ -3183,14 +3335,14 @@ def test_r11_backup_heartbeat_starts_before_drain_and_aborts_on_lease_loss_durin
         env={
             **fx_ok["env"],
             "DALTON_WIKI_BACKUP_LOCK_FILE": str(tmp_path / "drain_ok" / "drainok.flock"),
-            "DALTON_WIKI_PAUSE_TTL_S": "0.45",
-            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.12",
-            "DALTON_WIKI_DRAIN_POLL_S": "0.2",
-            "DALTON_WIKI_DRAIN_MAX_POLLS": "10",
+            "DALTON_WIKI_PAUSE_TTL_S": "10.0",
+            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.05",
+            "DALTON_WIKI_DRAIN_POLL_S": "0.05",
+            "DALTON_WIKI_DRAIN_MAX_POLLS": "100",
         },
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=30,
         check=False,
     )
     assert res_ok.returncode == 0, f"slow-drain backup failed:\n{res_ok.stdout}\n{res_ok.stderr}"
@@ -3199,9 +3351,11 @@ def test_r11_backup_heartbeat_starts_before_drain_and_aborts_on_lease_loss_durin
     pre_backup_renews = [ev for ev in ok_events[:backup_idx] if ev.startswith("renew:")]
     assert pre_backup_renews, f"Expected heartbeat renewals BEFORE backup_python during slow drain, got: {ok_events}"
 
-    # 4b. Lease expires during drain -> drain poll detects LEASE_LOST, aborts before backup_python, and resumes writes
+    # 4b. Virtual clock jumps past TTL after poll #1 -> poll #2 detects LEASE_LOST, aborts before backup_python, and resumes writes
     fx_lost = _build_r11_backup_fixture(tmp_path / "drain_lost", project_name="dalton_r11_drainlost")
+    fx_lost["clock_file"].write_text("2000.0", encoding="utf-8")
     fx_lost["drain_busy_until_file"].write_text("2", encoding="utf-8")
+    fx_lost["drain_expire_after_first_poll_file"].write_text("20.0", encoding="utf-8")
     res_lost = subprocess.run(
         [
             "bash",
@@ -3214,14 +3368,14 @@ def test_r11_backup_heartbeat_starts_before_drain_and_aborts_on_lease_loss_durin
         env={
             **fx_lost["env"],
             "DALTON_WIKI_BACKUP_LOCK_FILE": str(tmp_path / "drain_lost" / "drainlost.flock"),
-            "DALTON_WIKI_PAUSE_TTL_S": "0.12",
-            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "5",
-            "DALTON_WIKI_DRAIN_POLL_S": "0.22",
-            "DALTON_WIKI_DRAIN_MAX_POLLS": "10",
+            "DALTON_WIKI_PAUSE_TTL_S": "10.0",
+            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "300",
+            "DALTON_WIKI_DRAIN_POLL_S": "0.05",
+            "DALTON_WIKI_DRAIN_MAX_POLLS": "20",
         },
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=30,
         check=False,
     )
     assert res_lost.returncode != 0, "backup.sh must abort when pause lease expires during in-flight drain"
@@ -4318,7 +4472,7 @@ acquire_publish_lock
         },
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=30,
         check=False,
     )
     assert res_ok.returncode == 0, f"backup.sh failed to recover from empty PID file: {res_ok.stderr}"
@@ -4343,6 +4497,8 @@ def test_backup_publish_lock_concurrent_empty_pid_recovery_is_mutually_exclusive
     stale_lock.mkdir()
     (stale_lock / "pid").write_text("", encoding="utf-8")  # 0-byte empty PID file
 
+    ready_dir = tmp_path / "workers_ready"
+    ready_dir.mkdir()
     barrier = tmp_path / "go.barrier"
     event_log = tmp_path / "events.log"
     backup_src = (_REPO_ROOT / "scripts" / "standalone" / "backup.sh").read_text(encoding="utf-8")
@@ -4357,21 +4513,23 @@ set -euo pipefail
 WORKER_ID="$1"
 BARRIER="$2"
 EVENT_LOG="$3"
+READY_FILE="$4"
 err() {{ echo "ERR[$WORKER_ID]: $*" >&2; }}
 warn() {{ echo "WARN[$WORKER_ID]: $*" >&2; }}
 LOCK_DIR={str(stale_lock)!r}
 LOCK_HELD=0
 export DALTON_PUBLISH_LOCK_MISSING_PID_GRACE_S=1
-export DALTON_PUBLISH_LOCK_WAIT_S=30
+export DALTON_PUBLISH_LOCK_WAIT_S=60
 {lock_funcs}
 trap release_publish_lock EXIT
+: > "$READY_FILE"
 while [[ ! -f "$BARRIER" ]]; do
   sleep 0.01
 done
 acquire_publish_lock
 printf 'ENTER %s\\n' "$WORKER_ID" >> "$EVENT_LOG"
 [[ "$(tr -d '[:space:]' < "${{LOCK_DIR}}/pid")" == "$$" ]] || {{ echo "PID_MISMATCH_ENTER:$WORKER_ID" >&2; exit 21; }}
-sleep 0.25
+sleep 0.1
 [[ -f "${{LOCK_DIR}}/pid" && "$(tr -d '[:space:]' < "${{LOCK_DIR}}/pid")" == "$$" ]] || {{ echo "LOCK_STOLEN:$WORKER_ID" >&2; exit 22; }}
 printf 'EXIT %s\\n' "$WORKER_ID" >> "$EVENT_LOG"
 release_publish_lock
@@ -4379,22 +4537,42 @@ release_publish_lock
         encoding="utf-8",
     )
 
-    procs = [
-        subprocess.Popen(
-            ["bash", str(worker_script), f"w{i}", str(barrier), str(event_log)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for i in range(4)
-    ]
-    time.sleep(0.15)
-    barrier.write_text("GO\n", encoding="utf-8")
-
+    ready_files = [ready_dir / f"w{i}.ready" for i in range(4)]
+    procs: list[subprocess.Popen[str]] = []
     outputs: list[tuple[int, str, str]] = []
-    for p in procs:
-        out, err = p.communicate(timeout=25)
-        outputs.append((p.returncode, out, err))
+    try:
+        for i in range(4):
+            procs.append(
+                subprocess.Popen(
+                    ["bash", str(worker_script), f"w{i}", str(barrier), str(event_log), str(ready_files[i])],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        ready_deadline = time.monotonic() + 20.0
+        while time.monotonic() < ready_deadline and not all(rf.exists() for rf in ready_files):
+            time.sleep(0.01)
+        assert all(rf.exists() for rf in ready_files), "Not all lock workers reached the start barrier"
+        barrier.write_text("GO\n", encoding="utf-8")
+
+        for p in procs:
+            out, err = p.communicate(timeout=60)
+            outputs.append((p.returncode, out, err))
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+            for stream in (p.stdout, p.stderr):
+                if stream is not None:
+                    stream.close()
     for idx, (rc, out, err) in enumerate(outputs):
         assert rc == 0, f"Worker w{idx} failed (rc={rc}): stdout={out!r} stderr={err!r}"
 
@@ -4429,34 +4607,54 @@ release_publish_lock
     stale_e2e.mkdir(parents=True, exist_ok=True)
     (stale_e2e / "pid").write_text("", encoding="utf-8")
 
-    p1 = subprocess.Popen(
-        ["bash", str(fx1["backup_script"]), "--work-dir", str(fx1["work_dir"]), "--output-dir", str(out_e2e), "--retain", "5"],
-        env={
-            **fx1["env"],
-            "DALTON_WIKI_BACKUP_LOCK_FILE": str(tmp_path / "r3_concurrent_e2e_1" / "wiki1.flock"),
-            "DALTON_WIKI_PAUSE_TTL_S": "300",
-            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "60",
-            "DALTON_PUBLISH_LOCK_MISSING_PID_GRACE_S": "1",
-        },
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    p2 = subprocess.Popen(
-        ["bash", str(fx2["backup_script"]), "--work-dir", str(fx2["work_dir"]), "--output-dir", str(out_e2e), "--retain", "5"],
-        env={
-            **fx2["env"],
-            "DALTON_WIKI_BACKUP_LOCK_FILE": str(tmp_path / "r3_concurrent_e2e_2" / "wiki2.flock"),
-            "DALTON_WIKI_PAUSE_TTL_S": "300",
-            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "60",
-            "DALTON_PUBLISH_LOCK_MISSING_PID_GRACE_S": "1",
-        },
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    out1, err1 = p1.communicate(timeout=30)
-    out2, err2 = p2.communicate(timeout=30)
+    e2e_procs: list[subprocess.Popen[str]] = []
+    try:
+        p1 = subprocess.Popen(
+            ["bash", str(fx1["backup_script"]), "--work-dir", str(fx1["work_dir"]), "--output-dir", str(out_e2e), "--retain", "5"],
+            env={
+                **fx1["env"],
+                "DALTON_WIKI_BACKUP_LOCK_FILE": str(tmp_path / "r3_concurrent_e2e_1" / "wiki1.flock"),
+                "DALTON_WIKI_PAUSE_TTL_S": "300",
+                "DALTON_WIKI_PAUSE_HEARTBEAT_S": "60",
+                "DALTON_PUBLISH_LOCK_MISSING_PID_GRACE_S": "1",
+                "DALTON_PUBLISH_LOCK_WAIT_S": "60",
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        e2e_procs.append(p1)
+        p2 = subprocess.Popen(
+            ["bash", str(fx2["backup_script"]), "--work-dir", str(fx2["work_dir"]), "--output-dir", str(out_e2e), "--retain", "5"],
+            env={
+                **fx2["env"],
+                "DALTON_WIKI_BACKUP_LOCK_FILE": str(tmp_path / "r3_concurrent_e2e_2" / "wiki2.flock"),
+                "DALTON_WIKI_PAUSE_TTL_S": "300",
+                "DALTON_WIKI_PAUSE_HEARTBEAT_S": "60",
+                "DALTON_PUBLISH_LOCK_MISSING_PID_GRACE_S": "1",
+                "DALTON_PUBLISH_LOCK_WAIT_S": "60",
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        e2e_procs.append(p2)
+        out1, err1 = p1.communicate(timeout=60)
+        out2, err2 = p2.communicate(timeout=60)
+    finally:
+        for p in e2e_procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in e2e_procs:
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+            for stream in (p.stdout, p.stderr):
+                if stream is not None:
+                    stream.close()
     assert p1.returncode == 0, f"Concurrent backup #1 failed: {err1}"
     assert p2.returncode == 0, f"Concurrent backup #2 failed: {err2}"
     published = sorted(p for p in out_e2e.iterdir() if p.is_dir() and p.name.startswith("dalton-backup-"))

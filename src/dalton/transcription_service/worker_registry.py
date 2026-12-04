@@ -310,6 +310,62 @@ def _dedupe_names(names: list[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
+def select_worker_adapter(
+    mode: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    builtin_seed_available: bool | None = None,
+) -> str:
+    """Return the worker adapter name selected for ``mode`` and ``environ``.
+
+    Single authoritative selection rule shared by pre-startup validation and
+    deployment-credential Whisper eligibility checks.
+    """
+    env = os.environ if environ is None else environ
+    eff_mode = (
+        str(mode if mode is not None else env.get("DALTON_ASR_WORKER_MODE", "auto"))
+        .strip()
+        .lower()
+        or "auto"
+    )
+    if eff_mode == "fake":
+        return "fake"
+    factory_spec = str(env.get("DALTON_ASR_WORKER_FACTORY") or "").strip()
+    if eff_mode == "whisper":
+        return "whisper"
+    if eff_mode in ("seed_asr", "real"):
+        return "seed_asr"
+    if eff_mode == "custom":
+        return "custom"
+    if eff_mode in _WORKER_FACTORIES:
+        return eff_mode
+    if eff_mode != "auto":
+        return "unknown"
+
+    if factory_spec:
+        return "custom"
+    if env.get("DALTON_ASR_FAKE_TEXT") or str(env.get("DALTON_ASR_FAKE_FAIL_CATEGORY") or "").strip():
+        return "fake"
+
+    has_seed_hint = any(str(env.get(k) or "").strip() for k in _SEED_ASR_HINT_KEYS)
+    has_whisper_hint = any(str(env.get(k) or "").strip() for k in _WHISPER_HINT_KEYS)
+    seed_script_present = (
+        _has_builtin_seed_asr_script()
+        if builtin_seed_available is None
+        else builtin_seed_available
+    )
+    prefer_seed_asr = (
+        "seed_asr" in _WORKER_FACTORIES
+        or has_seed_hint
+        or (
+            seed_script_present
+            and not has_whisper_hint
+            and not WhisperWorkerConfig.is_configured(env)
+        )
+    )
+    return "seed_asr" if prefer_seed_asr else "whisper"
+
+
 def validate_worker_startup_config(
     *,
     mode: str | None = None,
@@ -400,7 +456,8 @@ def validate_worker_startup_config(
         )
 
     # Auto mode: determine the intended adapter before taking `.owner.lock` or recovering jobs.
-    if factory_spec:
+    selected_auto = select_worker_adapter(mode="auto", environ=env)
+    if selected_auto == "custom":
         missing = []
         try:
             load_worker_factory_from_spec(factory_spec)
@@ -415,21 +472,10 @@ def validate_worker_startup_config(
             missing_config=deduped,
         )
 
-    if env.get("DALTON_ASR_FAKE_TEXT") or str(env.get("DALTON_ASR_FAKE_FAIL_CATEGORY") or "").strip():
+    if selected_auto == "fake":
         return WorkerStartupValidation(ok=True, worker_mode=eff_mode, adapter="fake")
 
-    has_seed_hint = any(str(env.get(k) or "").strip() for k in _SEED_ASR_HINT_KEYS)
-    has_whisper_hint = any(str(env.get(k) or "").strip() for k in _WHISPER_HINT_KEYS)
-    prefer_seed_asr = (
-        "seed_asr" in _WORKER_FACTORIES
-        or has_seed_hint
-        or (
-            _has_builtin_seed_asr_script()
-            and not has_whisper_hint
-            and not WhisperWorkerConfig.is_configured(env)
-        )
-    )
-    if prefer_seed_asr:
+    if selected_auto == "seed_asr":
         missing = _missing_seed_asr_keys(env, factory_spec="") + _missing_binaries(
             env, use_env_path=use_env_path
         )
@@ -605,6 +651,7 @@ __all__ = [
     "load_worker_factory_from_spec",
     "register_worker_factory",
     "resolve_worker",
+    "select_worker_adapter",
     "unregister_worker_factory",
     "validate_worker_startup_config",
 ]

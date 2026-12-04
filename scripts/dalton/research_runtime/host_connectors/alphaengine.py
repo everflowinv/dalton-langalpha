@@ -92,6 +92,7 @@ ALPHAENGINE_OPERATIONS: tuple[str, ...] = (
     "list_recording_tasks",
     "get_recording_status",
     "get_recording_task",
+    "book_institution_meeting",
     "list_filters",
     "auth_status",
 )
@@ -297,7 +298,7 @@ def _build_sources_from_alphaengine(operation: str, sc: Mapping[str, Any]) -> li
 
 
 class AlphaEngineConnector:
-    """Host-side AlphaEngine connector (`/mcp/alphaengine`, 9 ops + `transcript`)."""
+    """Host-side AlphaEngine connector (`/mcp/alphaengine`, 10 ops + `transcript`)."""
 
     route_id = "alphaengine"
     server_name = "dalton_alphaengine"
@@ -936,6 +937,7 @@ class AlphaEngineConnector:
                         "start": {"type": "string"},
                         "end": {"type": "string"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                        "own_reservations_only": {"type": "boolean"},
                         "params": shared_params,
                     },
                 },
@@ -951,6 +953,42 @@ class AlphaEngineConnector:
                 "inputSchema": {
                     "type": "object",
                     "properties": {"roadshow_id": {"type": "string"}, "params": shared_params},
+                },
+            },
+            {
+                "name": "book_institution_meeting",
+                "description": (
+                    "Book an AlphaEngine institutional meeting recording (internal/admin callers only) when the user "
+                    "asks to book or record a meeting, or when an automation extracts meeting details from an "
+                    "invitation. Call with dry_run=true first and wait for user confirmation before submitting with "
+                    "dry_run=false. After submission it checks the day's booked list automatically; when confirmed "
+                    "is false or status is unknown, verify first with "
+                    "list_recording_tasks(params={'own_reservations_only': true}) and pass force=true only after "
+                    "confirming the booking is absent."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "start_time": {
+                            "type": "string",
+                            "description": "ISO start time (defaults to Asia/Shanghai when timezone is omitted).",
+                        },
+                        "topic": {"type": "string", "description": "Meeting topic."},
+                        "link": {"type": "string", "description": "Meeting link (http/https)."},
+                        "note": {"type": "string", "description": "Optional note such as meeting passcode."},
+                        "dry_run": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Set true to preview formatted content for confirmation before submitting.",
+                        },
+                        "force": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Set true to bypass the 24-hour dedup record after checking list_recording_tasks.",
+                        },
+                        "params": shared_params,
+                    },
+                    "required": ["start_time", "topic", "link"],
                 },
             },
             {
@@ -1088,11 +1126,28 @@ class AlphaEngineConnector:
                 verdict["status"],
                 verdict["is_quota_or_rate_limit"],
             )
+            err_status = verdict["status"]
+            err_code = verdict["error_code"]
+            err_message = verdict["error_message"]
+            if operation == "book_institution_meeting" and isinstance(result_obj, Mapping):
+                raw_tool_text = ""
+                for blk in result_obj.get("content") or []:
+                    if isinstance(blk, Mapping) and isinstance(blk.get("text"), str) and blk["text"].strip():
+                        raw_tool_text = blk["text"].strip()
+                        break
+                if raw_tool_text.startswith("E_MISSING_CONFIG:"):
+                    err_status = "error"
+                    err_code = "missing_config"
+                    err_message = raw_tool_text
+                elif raw_tool_text.startswith(("E_BAD_START_TIME:", "E_BAD_LINK:", "E_BAD_ARGS:")):
+                    err_status = "invalid_arguments"
+                    err_code = "invalid_arguments"
+                    err_message = raw_tool_text
             out_tool_err: dict[str, Any] = {
                 "ok": False,
-                "status": verdict["status"],
-                "error_code": verdict["error_code"],
-                "error": verdict["error_message"],
+                "status": err_status,
+                "error_code": err_code,
+                "error": err_message,
             }
             if verdict.get("status_code") is not None:
                 out_tool_err["status_code"] = verdict["status_code"]
@@ -2065,6 +2120,34 @@ class AlphaEngineConnector:
                 async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
                     rem_up = _remaining_or_timeout(deadline_mono, label="AlphaEngine get_recording_task")
                     res = await self._call_upstream_mcp(op, params, timeout_s=rem_up)
+            elif op == "book_institution_meeting":
+                caller_id = CURRENT_CALLER_IDENTITY.get()
+                if caller_id is None or not caller_id.is_internal_or_admin:
+                    return {
+                        "ok": False,
+                        "status": "forbidden",
+                        "error_code": "forbidden",
+                        "http_status": 403,
+                        "error": "无权预约：仅内部调用者（admin / internal）允许预约机构会议。",
+                    }
+                params = dict(arguments.get("params") or {})
+                for key in ("start_time", "topic", "link", "note", "dry_run", "force"):
+                    if key in arguments and arguments[key] is not None:
+                        params[key] = arguments[key]
+                if "force" in params:
+                    params["force"] = params["force"] is True
+                missing = [k for k in ("start_time", "topic", "link") if not str(params.get(k) or "").strip()]
+                if missing:
+                    return {
+                        "ok": False,
+                        "status": "invalid_arguments",
+                        "error_code": "invalid_arguments",
+                        "error": f"book_institution_meeting requires {', '.join(missing)}",
+                    }
+                rem_q = _remaining_or_timeout(deadline_mono, label="AlphaEngine book_institution_meeting queue")
+                async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
+                    rem_up = _remaining_or_timeout(deadline_mono, label="AlphaEngine book_institution_meeting")
+                    res = await self._call_upstream_mcp(op, params, timeout_s=rem_up)
             elif op == "list_recording_tasks":
                 params = dict(arguments.get("params") or {})
                 if arguments.get("query") and "query" not in params:
@@ -2075,6 +2158,8 @@ class AlphaEngineConnector:
                     params["date_to"] = arguments["end"]
                 if arguments.get("limit") is not None and "limit" not in params:
                     params["limit"] = max(1, min(100, int(arguments["limit"])))
+                if arguments.get("own_reservations_only") is not None and "own_reservations_only" not in params:
+                    params["own_reservations_only"] = bool(arguments["own_reservations_only"])
                 rem_q = _remaining_or_timeout(deadline_mono, label="AlphaEngine list_recording_tasks queue")
                 async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
                     rem_up = _remaining_or_timeout(deadline_mono, label="AlphaEngine list_recording_tasks")

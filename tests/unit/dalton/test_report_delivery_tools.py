@@ -328,7 +328,6 @@ async def test_internal_set_authorized_group_member_succeeds_archives_and_notifi
     assert res["report_profile"] == {
         "profile": "daily-filing-alert",
         "report_targets": [_FEISHU_CHAT_AUTH],
-        "failure_targets": [_CALLER_DISCORD_DM],
     }
     mocks["verify_member"].assert_awaited()
     mocks["sync_chats"].assert_awaited_once()
@@ -337,7 +336,6 @@ async def test_internal_set_authorized_group_member_succeeds_archives_and_notifi
     assert patch_arg[rd_svc.DALTON_NOTIFY_OVERRIDES_KEY][f"automation:{_AUTO_UUID}"] is True
     assert set(patch_arg[rd_svc.DALTON_NOTIFY_ROUTES_KEY][f"automation:{_AUTO_UUID}"]) == {
         _FEISHU_CHAT_AUTH,
-        _CALLER_DISCORD_DM,
     }
     mocks["update_auto"].assert_awaited_once()
     assert mocks["update_auto"].await_args.kwargs["actor_user_id"] == _OWNER
@@ -2266,9 +2264,10 @@ async def test_r3_7_8_populate_notify_state_classified_report_task_rest_route_sy
     assert sync_patch[rd_svc.DALTON_NOTIFY_ROUTES_KEY][f"automation:{_AUTO_UUID}"] == [_FEISHU_CHAT_AUTH]
     assert c_resp.route_warning is not None
 
-    # 3. Tool docstring updated for owner's DM default failure_targets and drops user_confirmed=true guidance
+    # 3. Tool docstring updated for 3-state failure_targets (omit/list/[]) and drops user_confirmed=true guidance
     tool = create_report_delivery_tools()[0]
-    assert "任务属主的私信" in (tool.description or "")
+    assert "运维通知发送位置" in (tool.description or "")
+    assert "关闭本任务的失败提醒" in (tool.description or "")
     assert "user_confirmed=true" not in (tool.description or "")
 
 
@@ -4983,7 +4982,7 @@ async def test_ad5_r2_hitl_verified_targets_locked_no_owner_binding_drift(
     async def _dm_adds_new(uid: str, *, conn: Any = None) -> list[dict[str, Any]]:
         if uid == _OTHER_USER:
             dm_calls["n"] += 1
-            if dm_calls["n"] <= 4:
+            if dm_calls["n"] <= 2:
                 return [
                     {
                         "platform": "discord",
@@ -5024,7 +5023,7 @@ async def test_ad5_r2_hitl_verified_targets_locked_no_owner_binding_drift(
             "action": "set",
             "automation_id": _AUTO_UUID,
             "report_targets": [_FEISHU_CHAT_AUTH],
-            # failure_targets omitted -> derived as [old_discord] at precheck
+            "failure_targets": [old_discord],
         },
         config=_cfg(_ADMIN),
     )
@@ -5041,7 +5040,7 @@ async def test_ad5_r2_hitl_verified_targets_locked_no_owner_binding_drift(
     async def _dm_replaces(uid: str, *, conn: Any = None) -> list[dict[str, Any]]:
         if uid == _OTHER_USER:
             dm_calls_b["n"] += 1
-            if dm_calls_b["n"] <= 3:
+            if dm_calls_b["n"] <= 2:
                 return [
                     {
                         "platform": "discord",
@@ -5072,6 +5071,7 @@ async def test_ad5_r2_hitl_verified_targets_locked_no_owner_binding_drift(
             "action": "set",
             "automation_id": _AUTO_UUID,
             "report_targets": [_FEISHU_CHAT_AUTH],
+            "failure_targets": [old_discord],
         },
         config=_cfg(_ADMIN),
     )
@@ -5079,18 +5079,19 @@ async def test_ad5_r2_hitl_verified_targets_locked_no_owner_binding_drift(
     assert res_b["error"] == "dm_not_bound"
     mocks["update_auto"].assert_not_awaited()
 
-    # Case C: service boundary refuses hitl_confirmed=True with failure_targets=None.
-    with pytest.raises(rd_svc.ReportDeliveryError) as exc_none:
-        await rd_svc.set_report_delivery_config(
-            caller_user_id=_ADMIN,
-            automation_id=_AUTO_UUID,
-            profile="daily-filing-alert",
-            report_targets=[_FEISHU_CHAT_AUTH],
-            failure_targets=None,
-            hitl_confirmed=True,
-            expected_config_version=3,
-        )
-    assert exc_none.value.code == "invalid_request"
+    # Case C: omitted failure_targets=None stays absent in report_profile (follows global ops settings)
+    # even with hitl_confirmed=True because no owner DM binding is derived.
+    res_c = await rd_svc.set_report_delivery_config(
+        caller_user_id=_ADMIN,
+        automation_id=_AUTO_UUID,
+        profile="daily-filing-alert",
+        report_targets=[_FEISHU_CHAT_AUTH],
+        failure_targets=None,
+        hitl_confirmed=True,
+        expected_config_version=3,
+    )
+    assert res_c["ok"] is True
+    assert "failure_targets" not in res_c["report_profile"]
 
 
 @pytest.mark.asyncio
@@ -5464,8 +5465,9 @@ async def test_ad5_r3_resume_persists_snapshot_and_handles_reject_before_reprech
     call_args = {
         "action": "set",
         "automation_id": _AUTO_UUID,
-        # Caller's own DM only -> confirmation is triggered solely by owner's default Discord failure_target!
+        # Caller's own DM for report_targets; confirmation is triggered solely by owner's Discord failure_target!
         "report_targets": [_CALLER_FEISHU_DM],
+        "failure_targets": [owner_discord],
     }
 
     # --- Case 1: Pause (GraphInterrupt) -> owner unbinds Discord -> admin clicks REJECT ---

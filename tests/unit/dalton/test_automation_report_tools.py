@@ -205,13 +205,21 @@ def test_schema_takes_only_the_report_arguments() -> None:
 def test_both_roles_mount_the_tool_for_internal_admin_and_unresolved_tier(
     role: str, tier: str | None
 ) -> None:
-    names = {item.name for item in build_dalton_tools(role, user_tier=tier)}
-    assert "automation_report" in names
+    auto_names = {
+        item.name
+        for item in build_dalton_tools(role, user_tier=tier, is_automation_turn=True)
+    }
+    assert "automation_report" in auto_names
+    normal_names = {item.name for item in build_dalton_tools(role, user_tier=tier)}
+    assert "automation_report" not in normal_names
 
 
 @pytest.mark.parametrize("role", _ROLES)
 def test_external_tier_does_not_mount_the_tool(role: str) -> None:
-    names = {item.name for item in build_dalton_tools(role, user_tier="external")}
+    names = {
+        item.name
+        for item in build_dalton_tools(role, user_tier="external", is_automation_turn=True)
+    }
     assert "automation_report" not in names
 
 

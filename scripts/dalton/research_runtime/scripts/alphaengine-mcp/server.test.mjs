@@ -4,11 +4,12 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { searchLibrary, listFilters, listRecordingTasks, getRecordingStatus, getRecordingTask, getDocumentInfo,
+  bookInstitutionMeeting, formatInstitutionMeetingContent, resolveInstitutionChatId, BOOKING_API_PATH,
   compactSearchResult, documentMetadata, resultMatches, requireDatePair,
   createAccountManager, createMacOsKeychain, isValidKeychainAccount, quoteSecurityInteractiveArg,
   classifyUpstreamError, isQuotaOrRateLimitError,
   resolveEndpointQuotaType, formatSanitizedErrorSnippet, fetchWithToken, apiRequest, listAttachments,
-  downloadDocument, authStatus, sendDefaultOpsAlert } from './server.mjs';
+  downloadDocument, authStatus, sendDefaultOpsAlert, TOOLS } from './server.mjs';
 
 const row = (id, extra = {}) => ({id,doc_id:id,code:'summary',title:`Meeting ${id}`,publish_time:'2026-10-28 08:00:00',
   rank_date:'2026-10-28 14:56:43',institution_meeting_flag:true,personal_meeting_flag:false,
@@ -1460,5 +1461,1165 @@ test('R10-1) through the request path, a body status_code of "0" keeps the HTTP 
   } finally {
     globalThis.fetch = origFetch;
     h.cleanup();
+  }
+});
+
+test('book_institution_meeting content formatting: timezone conversion, cross-year, with/without note, invalid inputs', () => {
+  const now2026 = () => Date.parse('2026-12-04T02:00:00Z'); // 2026-12-04 10:00 Beijing
+
+  // 1. Naive ISO time defaults to Asia/Shanghai, same year omits year, no note -> 3 lines
+  const naive = formatInstitutionMeetingContent(
+    {
+      start_time: '2026-12-05T10:00:00',
+      topic: 'Trainium 近况调研',
+      link: 'https://meeting.example.com/dm/room1',
+    },
+    { nowMs: now2026 },
+  );
+  assert.equal(naive.content, '12 月 5 日 10:00\nTrainium 近况调研\nhttps://meeting.example.com/dm/room1');
+  assert.equal(naive.parsedTime.beijingDate, '2026-12-05');
+  assert.equal(naive.parsedTime.beijingDateTime, '2026-12-05 10:00');
+  assert.equal(naive.linkDomain, 'meeting.example.com');
+
+  // 2. Explicit timezone (UTC & US Eastern crossing day boundary) converts to Beijing time
+  const fromUtc = formatInstitutionMeetingContent(
+    {
+      start_time: '2026-12-05T02:00:00Z',
+      topic: 'Trainium 近况调研',
+      link: 'https://meeting.example.com/dm/room1',
+    },
+    { nowMs: now2026 },
+  );
+  assert.equal(fromUtc.content, naive.content);
+
+  const fromEst = formatInstitutionMeetingContent(
+    {
+      start_time: '2026-12-04T21:00:00-05:00',
+      topic: 'Trainium 近况调研',
+      link: 'https://meeting.example.com/dm/room1',
+      note: '入会密码 889900',
+    },
+    { nowMs: now2026 },
+  );
+  assert.equal(
+    fromEst.content,
+    '12 月 5 日 10:00\nTrainium 近况调研\nhttps://meeting.example.com/dm/room1\n入会密码 889900',
+  );
+
+  // 3. Cross-year date (including UTC Dec 31 converting to Beijing Jan 1 next year) & Beijing 00:00 midnight
+  const crossYear = formatInstitutionMeetingContent(
+    {
+      start_time: '2026-12-31T18:30:00Z',
+      topic: '新年展望电话会',
+      link: 'https://zoom.example.com/j/123456',
+      note: '英文会议',
+    },
+    { nowMs: now2026 },
+  );
+  assert.equal(
+    crossYear.content,
+    '2027 年 1 月 1 日 02:30\n新年展望电话会\nhttps://zoom.example.com/j/123456\n英文会议',
+  );
+  assert.equal(crossYear.parsedTime.beijingDate, '2027-01-01');
+
+  const midnight = formatInstitutionMeetingContent(
+    {
+      start_time: '2026-12-05T16:00:00Z', // 2026-12-06 00:00 Beijing
+      topic: '午夜电话会',
+      link: 'https://meeting.example.com/dm/mid',
+    },
+    { nowMs: now2026 },
+  );
+  assert.equal(midnight.content, '12 月 6 日 00:00\n午夜电话会\nhttps://meeting.example.com/dm/mid');
+  assert.equal(midnight.parsedTime.beijingDate, '2026-12-06');
+  assert.equal(midnight.parsedTime.beijingDateTime, '2026-12-06 00:00');
+
+  // 4. Invalid dates and links fail clearly
+  assert.throws(
+    () =>
+      formatInstitutionMeetingContent(
+        { start_time: '2026-02-30T10:00:00', topic: 'Bad Date', link: 'https://meeting.example.com/a' },
+        { nowMs: now2026 },
+      ),
+    /E_BAD_START_TIME/,
+  );
+  assert.throws(
+    () =>
+      formatInstitutionMeetingContent(
+        { start_time: '2026-12-05T10:00:00', topic: 'Bad Link', link: 'not-a-url' },
+        { nowMs: now2026 },
+      ),
+    /E_BAD_LINK/,
+  );
+});
+
+test('book_institution_meeting errors clearly when institution chat ID is unconfigured and sends no request', async () => {
+  let calls = 0;
+  const stubRequest = async () => {
+    calls += 1;
+    return { code: 200, success: true };
+  };
+  await assert.rejects(
+    bookInstitutionMeeting(
+      {
+        start_time: '2026-12-05T10:00:00',
+        topic: 'Trainium 近况调研',
+        link: 'https://meeting.example.com/dm/room1',
+      },
+      stubRequest,
+      { env: {}, envFiles: [], dedupCache: new Map() },
+    ),
+    /未配置机构会话标识/,
+  );
+  assert.equal(calls, 0);
+
+  // Verify env file fallback resolves ALPHAENGINE_INSTITUTION_CHAT_ID
+  const dir = mkdtempSync(path.join(tmpdir(), 'ae-booking-env-'));
+  try {
+    const envPath = path.join(dir, 'alphaengine.env');
+    writeFileSync(envPath, '# comment\nALPHAENGINE_INSTITUTION_CHAT_ID="example@chatroom"\n', 'utf8');
+    assert.equal(resolveInstitutionChatId({ env: {}, envFiles: [envPath] }), 'example@chatroom');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('book_institution_meeting dry_run sends no request and does not block subsequent submission', async () => {
+  const now2026 = () => Date.parse('2026-12-04T02:00:00Z');
+  const dedupCache = new Map();
+  let calls = 0;
+  let posted = false;
+  const stubRequest = async (apiPath) => {
+    calls += 1;
+    if (apiPath === BOOKING_API_PATH) {
+      posted = true;
+      return { code: 200, msg: '成功', data: null, success: true };
+    }
+    return {
+      current_page_num: 1,
+      total: posted ? 1 : 0,
+      results: posted
+        ? [{ roadshow_id: 'rs_1', title: 'Trainium 近况调研', start_time: '2026-12-05 10:00:00', transcribe_state: 1 }]
+        : [],
+    };
+  };
+
+  const preview = await bookInstitutionMeeting(
+    {
+      start_time: '2026-12-05T10:00:00',
+      topic: 'Trainium 近况调研',
+      link: 'https://meeting.example.com/dm/room1',
+      dry_run: true,
+    },
+    stubRequest,
+    {
+      institutionChatId: 'example@chatroom',
+      nowMs: now2026,
+      dedupCache,
+      pollInitialDelayMs: 0,
+      pollIntervalMs: 1,
+      pollTimeoutMs: 10,
+      sleep: async () => {},
+      log: () => {},
+    },
+  );
+  assert.equal(preview.dry_run, true);
+  assert.equal(preview.submitted, false);
+  assert.equal(preview.content, '12 月 5 日 10:00\nTrainium 近况调研\nhttps://meeting.example.com/dm/room1');
+  assert.equal(calls, 0);
+
+  // Subsequent actual submission must not be deduplicated by the earlier dry_run
+  const actual = await bookInstitutionMeeting(
+    {
+      start_time: '2026-12-05T10:00:00',
+      topic: 'Trainium 近况调研',
+      link: 'https://meeting.example.com/dm/room1',
+      dry_run: false,
+    },
+    stubRequest,
+    {
+      institutionChatId: 'example@chatroom',
+      nowMs: now2026,
+      dedupCache,
+      pollInitialDelayMs: 0,
+      pollIntervalMs: 1,
+      pollTimeoutMs: 10,
+      sleep: async () => {},
+      log: () => {},
+    },
+  );
+  assert.equal(actual.submitted, true);
+  assert.equal(actual.confirmed, true);
+  assert.equal(actual.deduplicated, false);
+  assert.equal(calls, 3); // pre-snapshot + POST + 1 poll
+});
+
+test('book_institution_meeting submits, polls booked list until confirmed, and handles poll timeout', async () => {
+  let virtualNow = Date.parse('2026-12-04T02:00:00Z');
+  const postBodies = [];
+  const pollBodies = [];
+  let posted = false;
+  let postPollAttempt = 0;
+
+  const confirmRequest = async (apiPath, options) => {
+    const body = JSON.parse(options.body);
+    if (apiPath === BOOKING_API_PATH) {
+      posted = true;
+      postBodies.push(body);
+      return { code: 200, msg: '成功', data: null, success: true };
+    }
+    if (apiPath === '/summary/search/booked/list') {
+      if (!posted) {
+        return { current_page_num: 1, total: 0, results: [] };
+      }
+      pollBodies.push({ body, hasSignal: Boolean(options.signal) });
+      postPollAttempt += 1;
+      if (postPollAttempt === 1) {
+        return { current_page_num: 1, total: 0, results: [] };
+      }
+      return {
+        current_page_num: 1,
+        total: 1,
+        results: [
+          {
+            roadshow_id: 'rs_confirmed_42',
+            title: 'Trainium 近况调研',
+            start_time: '2026-12-05 10:00:00',
+            transcribe_state: 1,
+            password: 'should-be-stripped',
+          },
+        ],
+      };
+    }
+    throw new Error(`unexpected path: ${apiPath}`);
+  };
+
+  const confirmedRes = await bookInstitutionMeeting(
+    {
+      start_time: '2026-12-05T02:00:00Z',
+      topic: 'Trainium 近况调研',
+      link: 'https://meeting.example.com/dm/abc',
+    },
+    confirmRequest,
+    {
+      institutionChatId: 'example@chatroom',
+      nowMs: () => virtualNow,
+      sleep: async (ms) => { virtualNow += ms; },
+      pollInitialDelayMs: 1000,
+      pollIntervalMs: 2000,
+      pollTimeoutMs: 60000,
+      dedupCache: new Map(),
+      log: () => {},
+    },
+  );
+  assert.equal(confirmedRes.submitted, true);
+  assert.equal(confirmedRes.confirmed, true);
+  assert.equal(confirmedRes.polls, 2);
+  assert.equal(confirmedRes.task.roadshow_id, 'rs_confirmed_42');
+  assert.equal(confirmedRes.task.state_name, '未开始');
+  assert.equal(confirmedRes.task.password, undefined);
+  assert.equal(postBodies.length, 1);
+  assert.deepEqual(postBodies[0], {
+    data_type: 10,
+    business: 'institution',
+    business_id: 'example@chatroom',
+    content: '12 月 5 日 10:00\nTrainium 近况调研\nhttps://meeting.example.com/dm/abc',
+  });
+  assert.equal(pollBodies[0].hasSignal, true);
+  assert.equal(pollBodies[0].body.own_subscribe_flag, true);
+  assert.equal(pollBodies[0].body.query, 'Trainium 近况调研');
+  assert.equal(pollBodies[0].body.start_time, Date.parse('2026-12-05T00:00:00.000+08:00'));
+  assert.equal(pollBodies[0].body.end_time, Date.parse('2026-12-05T23:59:59.999+08:00'));
+
+  // Timeout scenario: never shows up within 60s -> confirmed: false with hint
+  let timeoutNow = Date.parse('2026-12-04T02:00:00Z');
+  let timeoutPosted = false;
+  let timeoutPolls = 0;
+  const timeoutRequest = async (apiPath) => {
+    if (apiPath === BOOKING_API_PATH) {
+      timeoutPosted = true;
+      return { code: 200, msg: '成功', data: null, success: true };
+    }
+    if (apiPath === '/summary/search/booked/list') {
+      if (timeoutPosted) timeoutPolls += 1;
+      return {
+        current_page_num: 1,
+        total: 1,
+        // Wrong time (14:00 instead of 10:00) must not false-confirm
+        results: [{ roadshow_id: 'rs_other', title: 'Trainium 近况调研', start_time: '2026-12-05 14:00:00', transcribe_state: 1 }],
+      };
+    }
+    throw new Error(`unexpected path: ${apiPath}`);
+  };
+  const timeoutRes = await bookInstitutionMeeting(
+    {
+      start_time: '2026-12-05T10:00:00',
+      topic: 'Trainium 近况调研',
+      link: 'https://meeting.example.com/dm/abc',
+    },
+    timeoutRequest,
+    {
+      institutionChatId: 'example@chatroom',
+      nowMs: () => timeoutNow,
+      sleep: async (ms) => { timeoutNow += ms; },
+      pollInitialDelayMs: 2000,
+      pollIntervalMs: 15000,
+      pollTimeoutMs: 60000,
+      dedupCache: new Map(),
+      log: () => {},
+    },
+  );
+  assert.equal(timeoutRes.submitted, true);
+  assert.equal(timeoutRes.confirmed, false);
+  assert.equal(timeoutRes.task, null);
+  assert.ok(timeoutPolls >= 2);
+  assert.match(timeoutRes.message, /已提交，请稍后用\s*`?list_recording_tasks`?\s*核对/);
+});
+
+test('book_institution_meeting persists dedup across restarts (24h TTL), blocks timeout retry, and allows force=true', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ae-booking-dedup-'));
+  const dedupStateFile = path.join(dir, 'alphaengine_booking_dedup.json');
+  try {
+    let virtualNow = Date.parse('2026-12-04T02:00:00Z');
+    let postCount = 0;
+    let shouldTimeout = true;
+    let postedThisRound = false;
+
+    const stubRequest = async (apiPath) => {
+      if (apiPath === BOOKING_API_PATH) {
+        postCount += 1;
+        if (shouldTimeout) {
+          throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+        }
+        postedThisRound = true;
+        return { code: 200, msg: '成功', data: null, success: true };
+      }
+      return {
+        current_page_num: 1,
+        total: postedThisRound ? 1 : 0,
+        results: postedThisRound
+          ? [{ roadshow_id: `rs_${postCount}`, title: 'Trainium 近况调研', start_time: '2026-12-05 10:00:00', transcribe_state: 1 }]
+          : [],
+      };
+    };
+
+    const makeOpts = () => ({
+      institutionChatId: 'example@chatroom',
+      nowMs: () => virtualNow,
+      sleep: async (ms) => { virtualNow += ms; },
+      pollInitialDelayMs: 0,
+      pollIntervalMs: 1000,
+      pollTimeoutMs: 10000,
+      dedupStateFile,
+      dedupCache: new Map(), // simulate fresh process memory on each call
+      log: () => {},
+    });
+
+    // 1. Timeout on POST -> returns status: "unknown" and persists dedup record
+    const first = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00+08:00', topic: 'Trainium 近况调研', link: 'https://meeting.example.com/dm/dup1?pwd=secret' },
+      stubRequest,
+      makeOpts(),
+    );
+    assert.equal(postCount, 1);
+    assert.equal(first.status, 'unknown');
+    assert.equal(first.confirmed, false);
+    assert.equal(first.deduplicated, false);
+    assert.match(first.message, /可能已提交，请先用\s*`?list_recording_tasks`?\s*核对再决定是否重试/);
+
+    // Disk file exists with 0600 permissions and stores NO link, passcode, or institution chat ID
+    assert.equal(statSync(dedupStateFile).mode & 0o777, 0o600);
+    const rawDisk = readFileSync(dedupStateFile, 'utf8');
+    assert.equal(rawDisk.includes('pwd=secret'), false);
+    assert.equal(rawDisk.includes('example@chatroom'), false);
+
+    // 2. After simulated process restart (new dedupCache/memory), retry within 24h does NOT re-POST
+    virtualNow += 12 * 3600 * 1000;
+    shouldTimeout = false;
+    const second = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T02:00:00Z', topic: 'Trainium 近况调研', link: 'https://meeting.example.com/dm/dup1?pwd=secret' },
+      stubRequest,
+      makeOpts(),
+    );
+    assert.equal(postCount, 1);
+    assert.equal(second.deduplicated, true);
+    assert.equal(second.status, 'unknown');
+    assert.equal(second.confirmed, false);
+
+    // 3. Explicit force=true bypasses persisted dedup record and submits
+    const forced = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00+08:00', topic: 'Trainium 近况调研', link: 'https://meeting.example.com/dm/dup1?pwd=secret', force: true },
+      stubRequest,
+      makeOpts(),
+    );
+    assert.equal(postCount, 2);
+    assert.equal(forced.deduplicated, false);
+    assert.equal(forced.status, 'confirmed');
+    assert.equal(forced.confirmed, true);
+    assert.equal(forced.task.roadshow_id, 'rs_2');
+
+    // 4. Within 24h after confirmed, duplicate call returns cached confirmed without re-POST
+    virtualNow += 23 * 3600 * 1000;
+    const cachedConfirmed = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00+08:00', topic: 'Trainium 近况调研', link: 'https://meeting.example.com/dm/dup1?pwd=secret' },
+      stubRequest,
+      makeOpts(),
+    );
+    assert.equal(postCount, 2);
+    assert.equal(cachedConfirmed.deduplicated, true);
+    assert.equal(cachedConfirmed.confirmed, true);
+
+    // 5. After 24h TTL expires -> allows fresh submission again
+    virtualNow += 2 * 3600 * 1000;
+    postedThisRound = false;
+    const afterTtl = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00+08:00', topic: 'Trainium 近况调研', link: 'https://meeting.example.com/dm/dup1?pwd=secret' },
+      stubRequest,
+      makeOpts(),
+    );
+    assert.equal(postCount, 3);
+    assert.equal(afterTtl.deduplicated, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('book_institution_meeting write request never fails over to a second account on quota or ambiguous error', async () => {
+  const h = makeTestHarness();
+  const origFetch = globalThis.fetch;
+  try {
+    const nowSec = Math.floor(Date.parse('2026-11-19T02:00:00Z') / 1000);
+    const tokenA = makeFakeJwt({ user_id: 'acc_a', nickname: 'A', exp: nowSec + 20 * 86400 });
+    const tokenB = makeFakeJwt({ user_id: 'acc_b', nickname: 'B', exp: nowSec + 20 * 86400 });
+    h.setDesktop({ appRunning: true, candidates: [{ userId: 'acc_b', token: tokenB, exp: nowSec + 20 * 86400 }] });
+    h.manager.syncAccounts();
+    h.setDesktop({ appRunning: true, candidates: [{ userId: 'acc_a', token: tokenA, exp: nowSec + 20 * 86400 }] });
+    h.manager.syncAccounts();
+
+    // Case 1: ambiguous_retry ("无查看权限或额度已达上限") must NOT retry on account B
+    const ambigAuths = [];
+    globalThis.fetch = async (_url, init) => {
+      ambigAuths.push(init.headers.Authorization);
+      return new Response(JSON.stringify({ success: false, message: '无查看权限或额度已达上限' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+    await assert.rejects(
+      apiRequest(
+        BOOKING_API_PATH,
+        { method: 'POST', body: JSON.stringify({ data_type: 10, business: 'institution', business_id: 'example@chatroom', content: 'test' }) },
+        h.manager,
+      ),
+      /无查看权限或额度已达上限/,
+    );
+    assert.deepEqual(ambigAuths, [`Bearer ${tokenA}`]);
+
+    // Case 2: HTTP 429 quota error on write must NOT resend on account B
+    const quotaAuths = [];
+    globalThis.fetch = async (_url, init) => {
+      quotaAuths.push(init.headers.Authorization);
+      return new Response(JSON.stringify({ status_code: 429, message: 'Too Many Requests' }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+    await assert.rejects(
+      apiRequest(
+        BOOKING_API_PATH,
+        { method: 'POST', body: JSON.stringify({ data_type: 10, business: 'institution', business_id: 'example@chatroom', content: 'test' }) },
+        h.manager,
+      ),
+      /429/,
+    );
+    assert.deepEqual(quotaAuths, [`Bearer ${tokenA}`]);
+  } finally {
+    globalThis.fetch = origFetch;
+    h.cleanup();
+  }
+});
+
+test('book_institution_meeting strict confirmation: ignores old same-name/minute task, rejects substring/publish_time mismatch, paginates full day, flags ambiguity, and supports ID/link confirmation', async () => {
+  const baseNow = Date.parse('2026-12-04T02:00:00Z');
+
+  // 1. Old booking with identical topic & minute already in pre-snapshot MUST NOT be misattributed,
+  //    and unconfirmed result MUST NOT be cached as confirmed!
+  {
+    let now = baseNow;
+    const dedupCache = new Map();
+    const dedupMemoryEntries = new Map();
+    let postCalls = 0;
+    const oldRow = { roadshow_id: 'rs_old_same', title: '芯片会议', start_time: '2026-12-05 10:00:00', transcribe_state: 1 };
+    // Also a newly appeared misleading row: substring title + mismatched start_time (11:00) with matching publish_time (10:00)
+    const misleadingRow = {
+      roadshow_id: 'rs_mislead',
+      title: '芯片会议复盘',
+      start_time: '2026-12-05 11:00:00',
+      publish_time: '2026-12-05 10:00:00',
+      transcribe_state: 1,
+    };
+    const req = async (apiPath) => {
+      if (apiPath === BOOKING_API_PATH) {
+        postCalls += 1;
+        return { code: 200, msg: '成功', data: null, success: true };
+      }
+      return {
+        current_page_num: 1,
+        total: postCalls ? 2 : 1,
+        results: postCalls ? [oldRow, misleadingRow] : [oldRow],
+      };
+    };
+    const opts = {
+      institutionChatId: 'example@chatroom',
+      nowMs: () => now,
+      sleep: async (ms) => { now += ms; },
+      pollInitialDelayMs: 0,
+      pollIntervalMs: 1000,
+      pollTimeoutMs: 2000,
+      dedupCache,
+      dedupMemoryEntries,
+      dedupStateFile: null,
+      log: () => {},
+    };
+    const res1 = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: '芯片会议', link: 'https://meeting.example.com/dm/new' },
+      req,
+      opts,
+    );
+    assert.equal(res1.confirmed, false);
+    assert.equal(res1.status, 'submitted_unconfirmed');
+    assert.equal(res1.task, null);
+
+    // Repeat call hits dedup without re-POST and still returns confirmed: false (never cached as confirmed)
+    const res2 = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: '芯片会议', link: 'https://meeting.example.com/dm/new' },
+      req,
+      opts,
+    );
+    assert.equal(postCalls, 1);
+    assert.equal(res2.deduplicated, true);
+    assert.equal(res2.confirmed, false);
+    assert.equal(res2.status, 'submitted_unconfirmed');
+  }
+
+  // 2. Multi-page full-day fetch: new matching task appears on page 2 while page 1 has old items
+  {
+    let now = baseNow;
+    let posted = false;
+    const seenPages = [];
+    const req = async (apiPath, options) => {
+      if (apiPath === BOOKING_API_PATH) {
+        posted = true;
+        return { code: 200, msg: '成功', data: null, success: true };
+      }
+      const body = JSON.parse(options.body);
+      if (posted) seenPages.push(body.page_num);
+      const page1 = [
+        { roadshow_id: 'rs_p1_a', title: '芯片会议', start_time: '2026-12-05 10:00:00', transcribe_state: 1 },
+        { roadshow_id: 'rs_p1_b', title: '芯片会议', start_time: '2026-12-05 14:00:00', transcribe_state: 1 },
+      ];
+      const page2 = posted
+        ? [{ roadshow_id: 'rs_p2_new', title: '芯片会议', start_time: '2026-12-05 10:00:00', transcribe_state: 1 }]
+        : [];
+      const total = page1.length + page2.length;
+      return {
+        current_page_num: body.page_num,
+        total,
+        results: body.page_num === 1 ? page1 : page2,
+      };
+    };
+    const res = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: '芯片会议', link: 'https://meeting.example.com/dm/p2' },
+      req,
+      {
+        institutionChatId: 'example@chatroom',
+        nowMs: () => now,
+        sleep: async (ms) => { now += ms; },
+        pollInitialDelayMs: 0,
+        pollIntervalMs: 1000,
+        pollTimeoutMs: 5000,
+        pageSize: 2,
+        dedupCache: new Map(),
+        log: () => {},
+      },
+    );
+    assert.equal(res.confirmed, true);
+    assert.equal(res.task.roadshow_id, 'rs_p2_new');
+    assert.equal(res.match_by, 'snapshot_diff');
+    assert.deepEqual(seenPages, [1, 2]);
+  }
+
+  // 3. Multiple new matching rows -> ambiguous -> confirmed: false with explanation
+  {
+    let now = baseNow;
+    let posted = false;
+    const req = async (apiPath) => {
+      if (apiPath === BOOKING_API_PATH) {
+        posted = true;
+        return { code: 200, msg: '成功', data: null, success: true };
+      }
+      return {
+        current_page_num: 1,
+        total: posted ? 2 : 0,
+        results: posted
+          ? [
+              { roadshow_id: 'rs_dup_1', title: '芯片会议', start_time: '2026-12-05 10:00:00', transcribe_state: 1 },
+              { roadshow_id: 'rs_dup_2', title: '芯片会议', start_time: '2026-12-05 10:00:00', transcribe_state: 1 },
+            ]
+          : [],
+      };
+    };
+    const res = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: '芯片会议', link: 'https://meeting.example.com/dm/amb' },
+      req,
+      {
+        institutionChatId: 'example@chatroom',
+        nowMs: () => now,
+        sleep: async (ms) => { now += ms; },
+        pollInitialDelayMs: 0,
+        pollIntervalMs: 1000,
+        pollTimeoutMs: 5000,
+        dedupCache: new Map(),
+        log: () => {},
+      },
+    );
+    assert.equal(res.confirmed, false);
+    assert.equal(res.task, null);
+    assert.match(res.message, /多条/);
+  }
+
+  // 4. Confirm by task_id returned from POST, or by exact link when row exposes meeting_url
+  {
+    let now = baseNow;
+    let posted = false;
+    const idReq = async (apiPath) => {
+      if (apiPath === BOOKING_API_PATH) {
+        posted = true;
+        return { code: 200, success: true, roadshow_id: 'rs_exact_id' };
+      }
+      return {
+        current_page_num: 1,
+        total: posted ? 2 : 0,
+        results: posted
+          ? [
+              { roadshow_id: 'rs_other_id', title: '芯片会议', start_time: '2026-12-05 10:00:00', transcribe_state: 1 },
+              { roadshow_id: 'rs_exact_id', title: '芯片会议（改名）', start_time: '2026-12-05 10:00:00', transcribe_state: 1 },
+            ]
+          : [],
+      };
+    };
+    const idRes = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: '芯片会议', link: 'https://meeting.example.com/dm/id1' },
+      idReq,
+      {
+        institutionChatId: 'example@chatroom',
+        nowMs: () => now,
+        sleep: async (ms) => { now += ms; },
+        pollInitialDelayMs: 0,
+        pollIntervalMs: 1000,
+        pollTimeoutMs: 5000,
+        dedupCache: new Map(),
+        log: () => {},
+      },
+    );
+    assert.equal(idRes.confirmed, true);
+    assert.equal(idRes.match_by, 'task_id');
+    assert.equal(idRes.task.roadshow_id, 'rs_exact_id');
+
+    posted = false;
+    const linkReq = async (apiPath) => {
+      if (apiPath === BOOKING_API_PATH) {
+        posted = true;
+        return { code: 200, success: true, data: null };
+      }
+      return {
+        current_page_num: 1,
+        total: posted ? 2 : 0,
+        results: posted
+          ? [
+              { roadshow_id: 'rs_wrong_link', title: '芯片会议', start_time: '2026-12-05 10:00:00', meeting_url: 'https://meeting.example.com/dm/other', transcribe_state: 1 },
+              { roadshow_id: 'rs_right_link', title: '芯片会议', start_time: '2026-12-05 10:00:00', meeting_url: 'https://meeting.example.com/dm/target', transcribe_state: 1 },
+            ]
+          : [],
+      };
+    };
+    const linkRes = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: '芯片会议', link: 'https://meeting.example.com/dm/target' },
+      linkReq,
+      {
+        institutionChatId: 'example@chatroom',
+        nowMs: () => now,
+        sleep: async (ms) => { now += ms; },
+        pollInitialDelayMs: 0,
+        pollIntervalMs: 1000,
+        pollTimeoutMs: 5000,
+        dedupCache: new Map(),
+        log: () => {},
+      },
+    );
+    assert.equal(linkRes.confirmed, true);
+    assert.equal(linkRes.match_by, 'link');
+    assert.equal(linkRes.task.roadshow_id, 'rs_right_link');
+    // Sanitized output still omits raw URL
+    assert.equal(linkRes.task.meeting_url, '[link omitted]');
+  }
+});
+
+test('book_institution_meeting audit log omits tokens, truncated URL secrets, and note passcodes, and uses dedicated write quota via apiRequest', async () => {
+  const logs = [];
+  const fakeToken = makeFakeJwt({ user_id: 'acc_log', exp: Math.floor(Date.now() / 1000) + 86400 });
+  const fullLink = 'https://meeting.tencent.com/dm/secret-room-987?pwd=my-secret-pass&token=abc123456';
+
+  let posted = false;
+  const stubRequest = async (apiPath) => {
+    if (apiPath === BOOKING_API_PATH) {
+      posted = true;
+      return { code: 200, msg: '成功', data: null, success: true };
+    }
+    return {
+      current_page_num: 1,
+      total: posted ? 1 : 0,
+      results: posted
+        ? [{ roadshow_id: 'rs_log_1', title: 'AI 芯片调研', start_time: '2026-12-05 10:00:00', transcribe_state: 1 }]
+        : [],
+    };
+  };
+
+  await bookInstitutionMeeting(
+    {
+      start_time: '2026-12-05T10:00:00',
+      topic: 'AI 芯片调研',
+      link: fullLink,
+      note: '密码 secret-note-pass',
+    },
+    stubRequest,
+    {
+      institutionChatId: 'example@chatroom',
+      nowMs: () => Date.parse('2026-12-04T02:00:00Z'),
+      sleep: async () => {},
+      pollInitialDelayMs: 0,
+      pollIntervalMs: 1,
+      pollTimeoutMs: 10,
+      dedupCache: new Map(),
+      knownSecrets: [fakeToken],
+      log: (line) => logs.push(line),
+    },
+  );
+
+  assert.equal(logs.length, 1);
+  const logLine = logs[0];
+  assert.ok(logLine.includes('2026-12-05 10:00'));
+  assert.ok(logLine.includes('AI 芯片调研'));
+  assert.ok(logLine.includes('confirmed'));
+  assert.ok(logLine.includes('meeting.tencent.com'));
+  assert.equal(logLine.includes(fakeToken), false);
+  assert.equal(logLine.includes('secret-room-987'), false);
+  assert.equal(logLine.includes('my-secret-pass'), false);
+  assert.equal(logLine.includes('secret-note-pass'), false);
+  assert.equal(logLine.includes('example@chatroom'), false);
+
+  // Failure log with truncated URL & echoed note passcode must redact both
+  const failLogs = [];
+  const truncatedEchoErr = Object.assign(
+    new Error('E_UPSTREAM_API: rejected echo https://meeting.tencent.com/dm/secret-room-987?pwd=my-secr and note 密码 secret-note-pass'),
+    { httpStatus: 400, upstreamBody: { success: false, msg: 'bad' } },
+  );
+  await assert.rejects(
+    bookInstitutionMeeting(
+      {
+        start_time: '2026-12-05T10:00:00',
+        topic: 'AI 芯片调研',
+        link: fullLink,
+        note: '密码 secret-note-pass',
+      },
+      async (apiPath) => {
+        if (apiPath === BOOKING_API_PATH) throw truncatedEchoErr;
+        return { current_page_num: 1, total: 0, results: [] };
+      },
+      {
+        institutionChatId: 'example@chatroom',
+        nowMs: () => Date.parse('2026-12-04T02:00:00Z'),
+        dedupCache: new Map(),
+        knownSecrets: [fakeToken],
+        log: (line) => failLogs.push(line),
+      },
+    ),
+    /E_UPSTREAM_API/,
+  );
+  assert.equal(failLogs.length, 1);
+  assert.equal(failLogs[0].includes('secret-room-987'), false);
+  assert.equal(failLogs[0].includes('my-secr'), false);
+  assert.equal(failLogs[0].includes('secret-note-pass'), false);
+  assert.ok(failLogs[0].includes('meeting.tencent.com'));
+
+  // Quota rule & fetchWithToken full-path support for /alphameeting/...
+  const warnings = [];
+  const quotaType = resolveEndpointQuotaType(BOOKING_API_PATH, (m) => warnings.push(m));
+  assert.equal(quotaType, 'write');
+  assert.notEqual(quotaType, 'read');
+  assert.equal(warnings.length, 0);
+  assert.ok(TOOLS.book_institution_meeting);
+
+  const origFetch = globalThis.fetch;
+  const seenUrls = [];
+  globalThis.fetch = async (url) => {
+    seenUrls.push(String(url));
+    return new Response(JSON.stringify({ code: 200, msg: '成功', data: null, success: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  try {
+    const res = await fetchWithToken(
+      BOOKING_API_PATH,
+      { method: 'POST', body: JSON.stringify({ data_type: 10, business: 'institution', business_id: 'example@chatroom', content: 'test' }) },
+      fakeToken,
+    );
+    assert.equal(seenUrls[0], `https://www.alphaengine.top${BOOKING_API_PATH}`);
+    assert.equal(res.code, 200);
+    assert.equal(res.success, true);
+
+    // Exhausting read quota must not block booking write quota, and write quota exhaustion must not mark read quota
+    const h = makeTestHarness();
+    try {
+      const nowSec = Math.floor(Date.parse('2026-11-19T02:00:00Z') / 1000);
+      const tokA = makeFakeJwt({ user_id: 'acc_a', exp: nowSec + 20 * 86400 });
+      h.setDesktop({ appRunning: true, candidates: [{ userId: 'acc_a', token: tokA, exp: nowSec + 20 * 86400 }] });
+      h.manager.syncAccounts();
+
+      await assert.rejects(
+        h.manager.executeWithFailover('read', async () => { throw new Error('E_UPSTREAM_HTTP: HTTP 429'); }),
+        /429/,
+      );
+      const writeRes = await apiRequest(
+        BOOKING_API_PATH,
+        { method: 'POST', body: JSON.stringify({ data_type: 10, business: 'institution', business_id: 'example@chatroom', content: 'test' }) },
+        h.manager,
+      );
+      assert.equal(writeRes.success, true);
+    } finally {
+      h.cleanup();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('book_institution_meeting R3: unknown omits error field, write-ahead submitting survives crash/restart, strict boolean force, and Beijing-minute dedup key', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ae-booking-r3-'));
+  const dedupStateFile = path.join(dir, 'alphaengine_booking_dedup.json');
+  try {
+    let virtualNow = Date.parse('2026-12-04T02:00:00Z');
+    let postCount = 0;
+    let sawSubmittingOnDiskBeforePost = false;
+
+    // 1. Write-ahead "submitting" persisted BEFORE POST executes; timeout returns status: "unknown" WITHOUT "error" key
+    const timeoutReq = async (apiPath) => {
+      if (apiPath === BOOKING_API_PATH) {
+        postCount += 1;
+        const diskBeforePost = JSON.parse(readFileSync(dedupStateFile, 'utf8'));
+        const entries = Object.values(diskBeforePost.entries || {});
+        sawSubmittingOnDiskBeforePost = entries.length === 1 && entries[0].status === 'submitting';
+        throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+      }
+      return { current_page_num: 1, total: 0, results: [] };
+    };
+
+    const makeOpts = () => ({
+      institutionChatId: 'example@chatroom',
+      nowMs: () => virtualNow,
+      sleep: async (ms) => { virtualNow += ms; },
+      pollInitialDelayMs: 0,
+      pollIntervalMs: 1000,
+      pollTimeoutMs: 5000,
+      dedupStateFile,
+      dedupCache: new Map(),
+      log: () => {},
+    });
+
+    const r1 = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00+08:00', topic: 'NVIDIA Call', link: 'https://meeting.example.com/dm/r3' },
+      timeoutReq,
+      makeOpts(),
+    );
+    assert.equal(sawSubmittingOnDiskBeforePost, true);
+    assert.equal(r1.status, 'unknown');
+    assert.equal('error' in r1, false);
+    assert.ok(typeof r1.note === 'string' && r1.note.length > 0);
+    assert.match(r1.message, /可能已提交，请先用\s*`?list_recording_tasks`?\s*核对再决定是否重试/);
+
+    // 2. Non-boolean force ("false", "true", 1) must NOT bypass dedup; different seconds in same Beijing minute share dedup key
+    for (const badForce of ['false', 'true', 1]) {
+      const replay = await bookInstitutionMeeting(
+        {
+          start_time: '2026-12-05T10:00:30+08:00',
+          topic: 'NVIDIA Call',
+          link: 'https://meeting.example.com/dm/r3',
+          force: badForce,
+        },
+        timeoutReq,
+        makeOpts(),
+      );
+      assert.equal(postCount, 1);
+      assert.equal(replay.deduplicated, true);
+      assert.equal(replay.status, 'unknown');
+      assert.equal('error' in replay, false);
+    }
+
+    // 3. Simulate mid-POST crash leaving a "submitting" record on disk -> after restart treated as "unknown" without re-POST
+    const crashFile = path.join(dir, 'crash_dedup.json');
+    let crashPosts = 0;
+    let releaseCrashPost;
+    const crashPostStarted = new Promise((resolve) => { releaseCrashPost = resolve; });
+    const hangPromise = bookInstitutionMeeting(
+      { start_time: '2026-12-05T14:00:00+08:00', topic: 'Crash Test', link: 'https://meeting.example.com/dm/crash' },
+      async (apiPath) => {
+        if (apiPath === BOOKING_API_PATH) {
+          crashPosts += 1;
+          releaseCrashPost();
+          return new Promise(() => {}); // simulates process killed mid-POST
+        }
+        return { current_page_num: 1, total: 0, results: [] };
+      },
+      { ...makeOpts(), dedupStateFile: crashFile },
+    );
+    void hangPromise;
+    await crashPostStarted;
+    const rawCrashDisk = JSON.parse(readFileSync(crashFile, 'utf8'));
+    assert.equal(Object.values(rawCrashDisk.entries)[0].status, 'submitting');
+
+    // Fresh process (empty dedupCache) reading crashFile sees "submitting" -> returns status: "unknown", no re-POST
+    const afterRestart = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T14:00:45+08:00', topic: 'Crash Test', link: 'https://meeting.example.com/dm/crash' },
+      async () => {
+        crashPosts += 1;
+        return { code: 200, success: true };
+      },
+      { ...makeOpts(), dedupStateFile: crashFile },
+    );
+    assert.equal(crashPosts, 1);
+    assert.equal(afterRestart.deduplicated, true);
+    assert.equal(afterRestart.status, 'unknown');
+    assert.equal(afterRestart.confirmed, false);
+    assert.equal('error' in afterRestart, false);
+
+    // 4. Definite 400 error clears the write-ahead "submitting" record so retry succeeds without force
+    const defFile = path.join(dir, 'def_err.json');
+    let defPosts = 0;
+    await assert.rejects(
+      bookInstitutionMeeting(
+        { start_time: '2026-12-05T15:00:00+08:00', topic: 'Def Err', link: 'https://meeting.example.com/dm/def' },
+        async (apiPath) => {
+          if (apiPath === BOOKING_API_PATH) {
+            defPosts += 1;
+            const err = new Error('E_UPSTREAM_HTTP: HTTP 400: invalid');
+            err.httpStatus = 400;
+            err.upstreamBody = { message: 'invalid' };
+            throw err;
+          }
+          return { current_page_num: 1, total: 0, results: [] };
+        },
+        { ...makeOpts(), dedupStateFile: defFile },
+      ),
+      /HTTP 400/,
+    );
+    assert.equal(defPosts, 1);
+    const afterDefErrDisk = JSON.parse(readFileSync(defFile, 'utf8'));
+    assert.equal(Object.keys(afterDefErrDisk.entries).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('book_institution_meeting R3: strict confirmation enforces complete list (for ID/link/snapshot), pre-snapshot for link, case-sensitive trimmed topic, and no publish_time fallback', async () => {
+  const baseNow = Date.parse('2026-12-04T02:00:00Z');
+  const makeOpts = (nowRef) => ({
+    institutionChatId: 'example@chatroom',
+    nowMs: () => nowRef.now,
+    sleep: async (ms) => { nowRef.now += ms; },
+    pollInitialDelayMs: 0,
+    pollIntervalMs: 1000,
+    pollTimeoutMs: 2000,
+    dedupCache: new Map(),
+    dedupStateFile: null,
+    log: () => {},
+  });
+
+  // 1. Incomplete list (total=2, page 1 has 1 row, page 2 empty) -> confirmed: false even for ID, link, and snapshot_diff
+  for (const mode of ['id', 'link', 'snapshot']) {
+    const nowRef = { now: baseNow };
+    let posted = false;
+    const req = async (apiPath, options) => {
+      if (apiPath === BOOKING_API_PATH) {
+        posted = true;
+        return mode === 'id' ? { code: 200, success: true, roadshow_id: 'rs_inc_1' } : { code: 200, success: true, data: null };
+      }
+      const body = JSON.parse(options.body);
+      if (!posted) return { current_page_num: 1, total: 0, results: [] };
+      if (body.page_num === 1) {
+        return {
+          current_page_num: 1,
+          total: 2,
+          results: [
+            {
+              roadshow_id: 'rs_inc_1',
+              title: 'NVIDIA Call',
+              start_time: '2026-12-05 10:00:00',
+              ...(mode === 'link' ? { meeting_url: 'https://meeting.example.com/dm/inc' } : {}),
+              transcribe_state: 1,
+            },
+          ],
+        };
+      }
+      return { current_page_num: body.page_num, total: 2, results: [] };
+    };
+    const res = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: 'NVIDIA Call', link: 'https://meeting.example.com/dm/inc' },
+      req,
+      makeOpts(nowRef),
+    );
+    assert.equal(res.confirmed, false, `mode=${mode} must not confirm on incomplete list`);
+    assert.equal(res.status, 'submitted_unconfirmed');
+  }
+
+  // 2. Pre-snapshot fails OR link row already existed in pre-snapshot -> link confirmation MUST return confirmed: false
+  {
+    const nowRef = { now: baseNow };
+    let posted = false;
+    const preFailReq = async (apiPath) => {
+      if (apiPath === BOOKING_API_PATH) {
+        posted = true;
+        return { code: 200, success: true, data: null };
+      }
+      if (!posted) throw new Error('E_UPSTREAM_HTTP: HTTP 500: snapshot failed');
+      return {
+        current_page_num: 1,
+        total: 1,
+        results: [
+          {
+            roadshow_id: 'rs_old_link',
+            title: 'NVIDIA Call',
+            start_time: '2026-12-05 10:00:00',
+            meeting_url: 'https://meeting.example.com/dm/same-link',
+            transcribe_state: 1,
+          },
+        ],
+      };
+    };
+    const rPreFail = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: 'NVIDIA Call', link: 'https://meeting.example.com/dm/same-link' },
+      preFailReq,
+      makeOpts(nowRef),
+    );
+    assert.equal(rPreFail.confirmed, false);
+    assert.equal(rPreFail.status, 'submitted_unconfirmed');
+
+    // Old link row present in pre-snapshot -> not new -> must not confirm
+    const oldLinkRow = {
+      roadshow_id: 'rs_old_link',
+      title: 'NVIDIA Call',
+      start_time: '2026-12-05 10:00:00',
+      meeting_url: 'https://meeting.example.com/dm/same-link',
+      transcribe_state: 1,
+    };
+    const rOldLink = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: 'NVIDIA Call', link: 'https://meeting.example.com/dm/same-link' },
+      async (apiPath) => {
+        if (apiPath === BOOKING_API_PATH) return { code: 200, success: true, data: null };
+        return { current_page_num: 1, total: 1, results: [oldLinkRow] };
+      },
+      makeOpts({ now: baseNow }),
+    );
+    assert.equal(rOldLink.confirmed, false);
+    assert.equal(rOldLink.status, 'submitted_unconfirmed');
+  }
+
+  // 3. Topic comparison is exact trimmed (case-sensitive) and publish_time fallback is removed
+  {
+    let posted = false;
+    const resCaseMismatch = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: 'NVIDIA Call', link: 'https://meeting.example.com/dm/case' },
+      async (apiPath) => {
+        if (apiPath === BOOKING_API_PATH) {
+          posted = true;
+          return { code: 200, success: true, data: null };
+        }
+        return {
+          current_page_num: 1,
+          total: posted ? 2 : 0,
+          results: posted
+            ? [
+                // Lowercase topic must NOT match "NVIDIA Call"
+                { roadshow_id: 'rs_lower', title: 'nvidia call', start_time: '2026-12-05 10:00:00', transcribe_state: 1 },
+                // publish_time only (no start_time) must NOT confirm
+                { roadshow_id: 'rs_pub_only', title: 'NVIDIA Call', publish_time: '2026-12-05 10:00:00', transcribe_state: 1 },
+              ]
+            : [],
+        };
+      },
+      makeOpts({ now: baseNow }),
+    );
+    assert.equal(resCaseMismatch.confirmed, false);
+    assert.equal(resCaseMismatch.status, 'submitted_unconfirmed');
+
+    // Exact topic with leading/trailing whitespace still confirms
+    posted = false;
+    const resTrimmedExact = await bookInstitutionMeeting(
+      { start_time: '2026-12-05T10:00:00', topic: 'NVIDIA Call', link: 'https://meeting.example.com/dm/trim' },
+      async (apiPath) => {
+        if (apiPath === BOOKING_API_PATH) {
+          posted = true;
+          return { code: 200, success: true, data: null };
+        }
+        return {
+          current_page_num: 1,
+          total: posted ? 1 : 0,
+          results: posted
+            ? [{ roadshow_id: 'rs_trim_ok', title: '  NVIDIA Call  ', start_time: '2026-12-05 10:00:00', transcribe_state: 1 }]
+            : [],
+        };
+      },
+      makeOpts({ now: baseNow }),
+    );
+    assert.equal(resTrimmedExact.confirmed, true);
+    assert.equal(resTrimmedExact.task.roadshow_id, 'rs_trim_ok');
+  }
+});
+
+test('book_institution_meeting refuses to POST when the write-ahead dedup record cannot be saved', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ae-booking-presave-'));
+  const blocker = path.join(dir, 'blocker');
+  writeFileSync(blocker, 'not a directory');
+  try {
+    let postCount = 0;
+    const req = async (apiPath) => {
+      if (apiPath === BOOKING_API_PATH) {
+        postCount += 1;
+        return { status: 'reserve_success' };
+      }
+      return { current_page_num: 1, total: 0, results: [] };
+    };
+    let virtualNow = Date.parse('2026-12-04T02:00:00Z');
+    await assert.rejects(
+      bookInstitutionMeeting(
+        { start_time: '2026-12-05T10:00:00+08:00', topic: 'Presave Call', link: 'https://meeting.example.com/dm/presave' },
+        req,
+        {
+          institutionChatId: 'example@chatroom',
+          nowMs: () => virtualNow,
+          sleep: async (ms) => { virtualNow += ms; },
+          pollInitialDelayMs: 0,
+          pollIntervalMs: 1000,
+          pollTimeoutMs: 2000,
+          dedupStateFile: path.join(blocker, 'alphaengine_booking_dedup.json'),
+          dedupCache: new Map(),
+          log: () => {},
+        },
+      ),
+      /E_DEDUP_STORE/,
+    );
+    assert.equal(postCount, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

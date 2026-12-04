@@ -175,10 +175,15 @@ async def brief_for_turn(
         async with asyncio.timeout(_budget()):
             meta = await get_thread_auth_meta(thread_id) or {}
             resolve = await _resolver(user_id, thread_id, meta, route, inputs.identity)
+            # DALTON-HOOK(dalton-tools): align automation-only tool mount with thread's latest run for cache prefix parity
+            from src.dalton.tools import resolve_thread_automation_tool_mount
+
+            is_automation_turn = await resolve_thread_automation_tool_mount(thread_id)
             async for writer in _writers(thread_id, resolve, reader):
                 try:
                     built = await build_ptc_graph_with_session(
                         session=session, config=writer.config, checkpointer=get_checkpointer(),
+                        is_automation_turn=is_automation_turn,  # DALTON-HOOK(dalton-tools)
                         **inputs.build_kwargs(),
                     )
                 except Exception:

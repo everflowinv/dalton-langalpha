@@ -60,6 +60,10 @@ class _InMemoryFailureNoticeDB:
         self.automation_executions: dict[str, dict[str, Any]] = {}
         self.data_task_defs: dict[str, dict[str, Any]] = {}
         self.data_task_runs: dict[str, dict[str, Any]] = {}
+        self.notify_deliveries: list[dict[str, Any]] = []
+        self.ops_notify_targets: list[str] | None = None
+        self.ops_notify_revision: int = 0
+        self.ops_notify_fail_decrypt: bool = False
         self.sql_log: list[str] = []
         self.on_sql: Any = None
 
@@ -128,6 +132,77 @@ class _InMemoryFailureNoticeDB:
                 p = params or ()
                 last_rows = []
                 cur.rowcount = 0
+
+                if s.startswith("SET TRANSACTION"):
+                    return
+
+                if "SELECT revision FROM dalton_deployment_settings_meta" in s:
+                    last_rows = [{"revision": db.ops_notify_revision}]
+                    return
+
+                if "pg_advisory_xact_lock" in s or "INSERT INTO dalton_deployment_settings_meta" in s:
+                    return
+
+                if "UPDATE dalton_deployment_settings_meta" in s:
+                    db.ops_notify_revision = int(p[0])
+                    return
+
+                if "INSERT INTO dalton_deployment_settings_audit" in s:
+                    return
+
+                if "SELECT pgp_sym_decrypt(value, %s) AS plaintext FROM deployment_settings" in s:
+                    if db.ops_notify_fail_decrypt:
+                        from psycopg.errors import ExternalRoutineInvocationException
+
+                        raise ExternalRoutineInvocationException("Wrong decryption key")
+                    if db.ops_notify_targets is not None and p[1] == "DALTON_OPS_NOTIFY_TARGETS":
+                        last_rows = [
+                            {"plaintext": json.dumps(db.ops_notify_targets, separators=(",", ":"))}
+                        ]
+                    return
+
+                if "INSERT INTO deployment_settings (name, value, updated_at)" in s:
+                    name, plaintext, _enc_key = p
+                    if name == "DALTON_OPS_NOTIFY_TARGETS":
+                        db.ops_notify_targets = json.loads(plaintext)
+                    return
+
+                if "SELECT 1 FROM deployment_settings WHERE name = %s" in s:
+                    if db.ops_notify_targets is not None and p[0] == "DALTON_OPS_NOTIFY_TARGETS":
+                        last_rows = [{"?column?": 1}]
+                    return
+
+                if "SELECT pgp_sym_decrypt(value, %s) AS plaintext, updated_at FROM deployment_settings" in s:
+                    if db.ops_notify_fail_decrypt:
+                        from psycopg.errors import ExternalRoutineInvocationException
+
+                        raise ExternalRoutineInvocationException("Wrong decryption key")
+                    if db.ops_notify_targets is not None and p[1] == "DALTON_OPS_NOTIFY_TARGETS":
+                        last_rows = [
+                            {
+                                "plaintext": json.dumps(db.ops_notify_targets, separators=(",", ":")),
+                                "updated_at": db.now,
+                            }
+                        ]
+                    return
+
+                if "FROM dalton_notify_deliveries" in s and "WHERE lower(execution_id) = lower(%s)" in s:
+                    eid = str(p[0]).lower()
+                    if "AND target = %s" in s:
+                        tgt = str(p[1])
+                        last_rows = [
+                            dict(d)
+                            for d in db.notify_deliveries
+                            if str(d.get("execution_id") or "").lower() == eid
+                            and str(d.get("target") or "") == tgt
+                        ]
+                    else:
+                        last_rows = [
+                            dict(d)
+                            for d in db.notify_deliveries
+                            if str(d.get("execution_id") or "").lower() == eid
+                        ]
+                    return
 
                 if "UPDATE automation_executions SET delivery = jsonb_set" in s and "pending_settlement" in s:
                     pjson, eid = p[0], str(p[1])
@@ -209,6 +284,14 @@ class _InMemoryFailureNoticeDB:
                     return
 
                 if "FROM dalton_channel_weixin_accounts" in s and "SELECT 1" in s:
+                    if "WHERE status = 'active' AND ilink_user_id = %s" in s:
+                        pid = p[0]
+                        if any(
+                            acc["status"] == "active" and acc["ilink_user_id"] == pid
+                            for acc in db.weixin_accounts.values()
+                        ):
+                            last_rows = [{"?column?": 1}]
+                        return
                     uid, pid = p[0], p[1]
                     acc = db.weixin_accounts.get(uid)
                     if acc and acc["status"] == "active" and acc["ilink_user_id"] == pid:
@@ -218,7 +301,21 @@ class _InMemoryFailureNoticeDB:
                 if "FROM dalton_channel_weixin_accounts" in s and "FOR KEY SHARE" in s:
                     matched: list[dict[str, Any]] = []
                     for acc in db.weixin_accounts.values():
-                        if "user_id = %s OR account_id = %s::uuid" in s:
+                        if "(status = 'active' AND ilink_user_id = %s)" in s:
+                            ilink_uid = p[0]
+                            hit = (
+                                acc.get("status") == "active"
+                                and acc.get("ilink_user_id") == ilink_uid
+                            )
+                            idx = 1
+                            if "user_id = %s" in s:
+                                hit = hit or acc.get("user_id") == p[idx]
+                                idx += 1
+                            if "account_id = %s::uuid" in s:
+                                hit = hit or acc.get("account_id") == str(p[idx])
+                            if hit:
+                                matched.append(dict(acc))
+                        elif "user_id = %s OR account_id = %s::uuid" in s:
                             if acc.get("user_id") == p[0] or acc.get("account_id") == str(p[1]):
                                 matched.append(dict(acc))
                         elif "WHERE account_id = %s::uuid" in s:
@@ -1824,17 +1921,14 @@ async def test_data_task_enqueue_and_claim_respect_push_settings_and_exclude_not
     assert enq_disabled["aggregate_status"] == "not_applicable"
     assert enq_disabled["target_receipt_ids"] == []
 
-    # 2. User preferences disabled or empty targets -> never falls back to bound DM
+    # 2. Primary admin explicitly cleared personal DM targets -> unconfigured (never falls back to bound DM)
     real_eval_elig = dispatch_mod.evaluate_user_notify_eligibility
     db.data_task_defs["job-empty-targets"] = {"enabled": True, "notify_enabled": True}
-    monkeypatch.setattr(
-        dispatch_mod,
-        "evaluate_user_notify_eligibility",
-        create_autospec(
-            real_eval_elig,
-            return_value=(False, "target_removed", []),
-        ),
-    )
+    db.user_prefs[admin_uid] = {
+        "user_id": admin_uid,
+        "model_preference": {"dalton_notify_enabled": True, "dalton_notify_targets": []},
+        "other_preference": None,
+    }
     enq_empty = await fr_mod.enqueue_failure_notice_in_tx(
         conn,
         subject_kind="data_task",
@@ -1847,8 +1941,9 @@ async def test_data_task_enqueue_and_claim_respect_push_settings_and_exclude_not
     assert enq_empty is not None
     assert enq_empty["aggregate_status"] == "unconfigured"
     assert enq_empty["target_receipt_ids"] == []
+    db.user_prefs.pop(admin_uid, None)
 
-    # 3. notify_on_failure active (notify_status='pending_dispatch') covers the same DM -> excluded (no double notify)
+    # 3. notify_on_failure already dispatched to the same DM -> excluded (no double notify)
     db.data_task_defs["job-nof"] = {"enabled": True, "notify_enabled": True}
     monkeypatch.setattr(
         dispatch_mod,
@@ -1866,7 +1961,7 @@ async def test_data_task_enqueue_and_claim_respect_push_settings_and_exclude_not
         recipient_user_id=admin_uid,
         failure_reason="exit_code_1",
         data_task_notify_enabled=True,
-        data_task_notify_status="pending_dispatch",
+        data_task_notify_status="dispatched",
     )
     assert enq_nof is not None
     assert enq_nof["aggregate_status"] == "not_applicable"
@@ -4789,3 +4884,803 @@ async def test_finish_automation_run_claim_finishing_rechecks_gateway_epoch_in_r
         if "UPDATE dalton_channel_automation_runs SET status = 'finishing'" in q
     )
     assert len(lease_idxs_ok) == 2 and lease_idxs_ok[1] < update_idx_ok
+
+
+@pytest.mark.asyncio
+async def test_data_task_failure_receipt_uses_global_ops_targets_with_group_claim_and_covered_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Data-task failure receipts read global DALTON_OPS_NOTIFY_TARGETS (groups + DMs),
+    keep notify_on_failure covered dedup, and claim group targets without owner DM binding checks."""
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-enc-key-ops-data-task-001")
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    admin_uid = "admin-primary-1"
+    ops_feishu_group = "feishu:chat:oc_example_ops_group"
+    ops_discord_chan = "discord:channel:123456789012345678"
+    ops_other_dm = "feishu:user:ou_oncall_not_primary_admin"
+    db.ops_notify_targets = [ops_feishu_group, ops_discord_chan, ops_other_dm]
+    db.ops_notify_revision = 3
+    db.data_task_defs["job-ops-sync"] = {"enabled": True, "notify_enabled": True}
+    # Primary admin has NO personal bindings at all — ops targets must still authorize & claim.
+    conn = db.make_conn()
+
+    # 1. Enqueue with no active notify_on_failure -> all 3 global ops targets are enqueued
+    enq = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=str(uuid4()),
+        source_key="job-ops-sync",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_1",
+        data_task_notify_enabled=True,
+        data_task_notify_status="skipped",
+    )
+    assert enq is not None
+    assert enq["aggregate_status"] == "retrying"
+    assert len(enq["target_receipt_ids"]) == 3
+    enqueued_targets = {db.targets[tid]["target"] for tid in enq["target_receipt_ids"]}
+    assert enqueued_targets == {ops_feishu_group, ops_discord_chan, ops_other_dm}
+
+    claimed_rows = await fr_mod.claim_due_failure_notice_targets(limit=10, conn=conn)
+    by_target = {r["target"]: r for r in claimed_rows}
+
+    # 2. Feishu group target: plan + claim succeed with target_kind="group" and canonical feishu:oc_*
+    fs_row = by_target[ops_feishu_group]
+    fs_plan = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=fs_row["target_receipt_id"],
+        claim_token=fs_row["claim_token"],
+        conn=conn,
+        now=db.now,
+    )
+    assert fs_plan["authorized"] is True
+    assert fs_plan["target_kind"] == "group"
+    assert fs_plan["platform"] == "feishu"
+    assert fs_plan["canonical_target_address"] == "feishu:oc_example_ops_group"
+    assert fs_plan["recipient_id"] == "oc_example_ops_group"
+
+    fs_claim = await claims_mod.authorize_and_claim_failure_notice(
+        target_receipt_id=fs_row["target_receipt_id"],
+        claim_token=fs_row["claim_token"],
+        conn=conn,
+        now=db.now,
+    )
+    assert fs_claim["claim_status"] == "claimed"
+    assert fs_claim["target_kind"] == "group"
+    assert fs_claim["target_address"] == "feishu:oc_example_ops_group"
+    assert fs_claim["recipient_id"] == "oc_example_ops_group"
+
+    # 3. Discord channel target: plan + claim succeed with target_kind="group" and canonical discord:<id>
+    dc_row = by_target[ops_discord_chan]
+    dc_plan = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=dc_row["target_receipt_id"],
+        claim_token=dc_row["claim_token"],
+        conn=conn,
+        now=db.now,
+    )
+    assert dc_plan["authorized"] is True
+    assert dc_plan["target_kind"] == "group"
+    assert dc_plan["canonical_target_address"] == "discord:123456789012345678"
+
+    dc_claim = await claims_mod.authorize_and_claim_failure_notice(
+        target_receipt_id=dc_row["target_receipt_id"],
+        claim_token=dc_row["claim_token"],
+        conn=conn,
+        now=db.now,
+    )
+    assert dc_claim["claim_status"] == "claimed"
+    assert dc_claim["target_kind"] == "group"
+    assert dc_claim["target_address"] == "discord:123456789012345678"
+
+    # 4. Ops DM target not bound to primary admin: plan + claim succeed under global ops auth
+    dm_row = by_target[ops_other_dm]
+    dm_plan = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=dm_row["target_receipt_id"],
+        claim_token=dm_row["claim_token"],
+        conn=conn,
+        now=db.now,
+    )
+    assert dm_plan["authorized"] is True
+    assert dm_plan["target_kind"] == "dm"
+
+    dm_claim = await claims_mod.authorize_and_claim_failure_notice(
+        target_receipt_id=dm_row["target_receipt_id"],
+        claim_token=dm_row["claim_token"],
+        conn=conn,
+        now=db.now,
+    )
+    assert dm_claim["claim_status"] == "claimed"
+
+    # 5. Covered dedup preserved: notify_on_failure already covers ops_feishu_group -> only remaining targets enqueue
+    db.data_task_defs["job-ops-covered"] = {"enabled": True, "notify_enabled": True}
+    monkeypatch.setattr(
+        dispatch_mod,
+        "evaluate_user_notify_eligibility",
+        create_autospec(
+            dispatch_mod.evaluate_user_notify_eligibility,
+            return_value=(True, None, [ops_feishu_group]),
+        ),
+    )
+    enq_cov = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=str(uuid4()),
+        source_key="job-ops-covered",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_1",
+        data_task_notify_enabled=True,
+        data_task_notify_status="dispatched",
+    )
+    assert enq_cov is not None
+    assert {db.targets[tid]["target"] for tid in enq_cov["target_receipt_ids"]} == {
+        ops_discord_chan,
+        ops_other_dm,
+    }
+
+    # 6. R3 #3: Claim delivers strictly by enqueue snapshot — changing global ops targets or
+    #    failing to decrypt them after enqueue does NOT drop an already-enqueued group receipt.
+    db.data_task_defs["job-ops-snapshot"] = {"enabled": True, "notify_enabled": True}
+    enq_snap = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=str(uuid4()),
+        source_key="job-ops-snapshot",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_1",
+        data_task_notify_enabled=True,
+        data_task_notify_status="skipped",
+    )
+    assert enq_snap is not None
+    snap_claimed = await fr_mod.claim_due_failure_notice_targets(limit=10, conn=conn)
+    snap_group = next(
+        r
+        for r in snap_claimed
+        if r["target_receipt_id"] in enq_snap["target_receipt_ids"]
+        and r["target"] == ops_feishu_group
+    )
+    db.ops_notify_targets = [ops_discord_chan]
+    snap_plan = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=snap_group["target_receipt_id"],
+        claim_token=snap_group["claim_token"],
+        conn=conn,
+        now=db.now,
+    )
+    assert snap_plan["authorized"] is True
+    assert snap_plan["target_kind"] == "group"
+
+    db.ops_notify_fail_decrypt = True
+    snap_claim = await claims_mod.authorize_and_claim_failure_notice(
+        target_receipt_id=snap_group["target_receipt_id"],
+        claim_token=snap_group["claim_token"],
+        conn=conn,
+        now=db.now,
+    )
+    assert snap_claim["claim_status"] == "claimed"
+    assert snap_claim["target_address"] == "feishu:oc_example_ops_group"
+
+
+@pytest.mark.asyncio
+async def test_data_task_failure_receipt_empty_ops_targets_falls_back_to_primary_admin_dm_and_personal_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unconfigured or unreadable DALTON_OPS_NOTIFY_TARGETS falls back to primary admin DM;
+    explicitly saved empty list (configured=True, targets=[]) silences with INFO log;
+    personal_automation and wakeup remain DM-only and unaffected."""
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-enc-key-ops-fallback-002")
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    admin_uid = "admin-primary-fallback"
+    admin_open_id = "ou_admin_fallback_1"
+    db.add_identity(admin_uid, "feishu", admin_open_id)
+    db.data_task_defs["job-fallback-unconf"] = {"enabled": True, "notify_enabled": True}
+    db.ops_notify_targets = None  # unconfigured (configured=False)
+    conn = db.make_conn()
+
+    monkeypatch.setattr(
+        dispatch_mod,
+        "evaluate_user_notify_eligibility",
+        create_autospec(
+            dispatch_mod.evaluate_user_notify_eligibility,
+            return_value=(True, None, [f"feishu:user:{admin_open_id}"]),
+        ),
+    )
+
+    # 1. Unconfigured -> falls back to primary admin DM
+    enq = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=str(uuid4()),
+        source_key="job-fallback-unconf",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_2",
+        data_task_notify_enabled=True,
+        data_task_notify_status="skipped",
+    )
+    assert enq is not None
+    assert enq["aggregate_status"] == "retrying"
+    assert len(enq["target_receipt_ids"]) == 1
+    tr_id = enq["target_receipt_ids"][0]
+    assert db.targets[tr_id]["target"] == f"feishu:user:{admin_open_id}"
+
+    claimed = await fr_mod.claim_due_failure_notice_targets(limit=5, conn=conn)
+    tok = next(r["claim_token"] for r in claimed if r["target_receipt_id"] == tr_id)
+    plan = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=tr_id,
+        claim_token=tok,
+        conn=conn,
+        now=db.now,
+    )
+    assert plan["authorized"] is True
+    assert plan["target_kind"] == "dm"
+    claim = await claims_mod.authorize_and_claim_failure_notice(
+        target_receipt_id=tr_id,
+        claim_token=tok,
+        conn=conn,
+        now=db.now,
+    )
+    assert claim["claim_status"] == "claimed"
+
+    # 2. Decrypt failure reading global ops targets -> logs WARNING and falls back to primary admin DM
+    db.data_task_defs["job-fallback-decrypt"] = {"enabled": True, "notify_enabled": True}
+    db.ops_notify_targets = ["feishu:chat:oc_example_ops_group"]
+    db.ops_notify_fail_decrypt = True
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=fr_mod.__name__):
+        enq_dec = await fr_mod.enqueue_failure_notice_in_tx(
+            conn,
+            subject_kind="data_task",
+            subject_id=str(uuid4()),
+            source_key="job-fallback-decrypt",
+            recipient_user_id=admin_uid,
+            failure_reason="exit_code_2",
+            data_task_notify_enabled=True,
+            data_task_notify_status="skipped",
+        )
+    assert enq_dec is not None
+    assert enq_dec["aggregate_status"] == "retrying"
+    assert len(enq_dec["target_receipt_ids"]) == 1
+    assert db.targets[enq_dec["target_receipt_ids"][0]]["target"] == f"feishu:user:{admin_open_id}"
+    assert any(
+        r.levelno >= logging.WARNING and "Failed to read global ops notify targets" in r.message
+        for r in caplog.records
+    )
+
+    # 3. Explicitly saved empty list (configured=True, targets=[]) -> silences with INFO log
+    db.ops_notify_fail_decrypt = False
+    db.ops_notify_targets = []
+    db.data_task_defs["job-ops-silenced"] = {"enabled": True, "notify_enabled": True}
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=fr_mod.__name__):
+        enq_silenced = await fr_mod.enqueue_failure_notice_in_tx(
+            conn,
+            subject_kind="data_task",
+            subject_id=str(uuid4()),
+            source_key="job-ops-silenced",
+            recipient_user_id=admin_uid,
+            failure_reason="exit_code_2",
+            data_task_notify_enabled=True,
+            data_task_notify_status="skipped",
+        )
+    assert enq_silenced is not None
+    assert enq_silenced["aggregate_status"] == "not_applicable"
+    assert enq_silenced["target_receipt_ids"] == []
+    assert any("data_task_failure_notice_silenced_ops_targets_empty" in r.message for r in caplog.records)
+
+    # 4. Even when global ops targets contain a group, personal_automation & wakeup stay DM-only.
+    db.ops_notify_targets = ["feishu:chat:oc_example_ops_group"]
+    personal_uid = "user-personal-1"
+    personal_open_id = "ou_personal_1"
+    db.add_identity(personal_uid, "feishu", personal_open_id)
+    for kind in ("personal_automation", "wakeup"):
+        enq_p = await fr_mod.enqueue_failure_notice_in_tx(
+            conn,
+            subject_kind=kind,
+            subject_id=str(uuid4()),
+            source_key=f"src-{kind}-keep",
+            recipient_user_id=personal_uid,
+            failure_reason="timeout",
+            targets=["feishu:chat:oc_example_ops_group", f"feishu:user:{personal_open_id}"],
+        )
+        assert enq_p is not None
+        assert len(enq_p["target_receipt_ids"]) == 1
+        assert db.targets[enq_p["target_receipt_ids"][0]]["target"] == f"feishu:user:{personal_open_id}"
+
+
+@pytest.mark.asyncio
+async def test_data_task_covered_dedup_exact_recipient_task_row_routes_and_failed_delivery_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decision #4:
+    1. Another on-call DM on the same platform is NOT falsely covered by @me wildcard.
+    2. task_row notify_storage_mode + notify_routes are forwarded at enqueue & claim so
+       an already-dispatched ops group is not duplicated.
+    3. pending_dispatch is NOT covered, and when normal notify_on_failure fails, the
+       failure receipt claims and delivers.
+    """
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-enc-key-ops-covered-004")
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    admin_uid = "admin-primary-cov"
+    admin_dm = "feishu:user:ou_admin_primary_1"
+    oncall_dm = "feishu:user:ou_oncall_other_2"
+    ops_group = "feishu:chat:oc_example_ops_group"
+    conn = db.make_conn()
+
+    # --- Case 1: Primary admin's Feishu DM succeeded, global ops target is ANOTHER on-call person's Feishu DM ---
+    run_id_1 = str(uuid4())
+    db.data_task_defs["job-other-oncall"] = {"enabled": True, "notify_enabled": True}
+    db.data_task_runs[run_id_1] = {"notify_status": "dispatched"}
+    db.notify_deliveries.append(
+        {
+            "execution_id": run_id_1,
+            "channel": "feishu",
+            "target": admin_dm,
+            "status": "sent",
+        }
+    )
+    db.ops_notify_targets = [oncall_dm]
+    real_eval_elig = dispatch_mod.evaluate_user_notify_eligibility
+    monkeypatch.setattr(
+        dispatch_mod,
+        "evaluate_user_notify_eligibility",
+        create_autospec(real_eval_elig, return_value=(True, None, [admin_dm])),
+    )
+
+    enq_1 = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=run_id_1,
+        source_key="job-other-oncall",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_1",
+        data_task_notify_enabled=True,
+        data_task_notify_status="dispatched",
+    )
+    assert enq_1 is not None
+    assert enq_1["aggregate_status"] == "retrying"
+    assert len(enq_1["target_receipt_ids"]) == 1
+    tr_1 = enq_1["target_receipt_ids"][0]
+    assert db.targets[tr_1]["target"] == oncall_dm
+
+    claimed_1 = await fr_mod.claim_due_failure_notice_targets(limit=5, conn=conn)
+    tok_1 = next(r["claim_token"] for r in claimed_1 if r["target_receipt_id"] == tr_1)
+    plan_1 = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=tr_1,
+        claim_token=tok_1,
+        conn=conn,
+        now=db.now,
+    )
+    assert plan_1["authorized"] is True
+    assert plan_1["requested_target"] == oncall_dm
+    claim_1 = await claims_mod.authorize_and_claim_failure_notice(
+        target_receipt_id=tr_1,
+        claim_token=tok_1,
+        conn=conn,
+        now=db.now,
+    )
+    assert claim_1["claim_status"] == "claimed"
+
+    # --- Case 2: task_row with notify_routes=[ops_group] and pending_dispatch/dispatched ->
+    #     excludes ops_group at enqueue (no double-send with notify_on_failure), while non-routed
+    #     global targets still enqueue ---
+    run_id_2 = str(uuid4())
+    db.data_task_defs["job-group-routed"] = {
+        "enabled": True,
+        "notify_enabled": True,
+        "notify_storage_mode": "task_row",
+        "notify_routes": [ops_group],
+    }
+    db.data_task_runs[run_id_2] = {"notify_status": "pending_dispatch"}
+    db.ops_notify_targets = [ops_group, oncall_dm]
+
+    enq_2 = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=run_id_2,
+        source_key="job-group-routed",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_1",
+        data_task_notify_enabled=True,
+        data_task_notify_status="pending_dispatch",
+    )
+    assert enq_2 is not None
+    assert enq_2["aggregate_status"] == "retrying"
+    assert [db.targets[tid]["target"] for tid in enq_2["target_receipt_ids"]] == [oncall_dm]
+
+    # When ops_group is the ONLY global target and is already in task_row notify_routes -> not_applicable
+    run_id_2b = str(uuid4())
+    db.data_task_runs[run_id_2b] = {"notify_status": "pending_dispatch"}
+    db.ops_notify_targets = [ops_group]
+    enq_2b = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=run_id_2b,
+        source_key="job-group-routed",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_1",
+        data_task_notify_enabled=True,
+        data_task_notify_status="pending_dispatch",
+    )
+    assert enq_2b is not None
+    assert enq_2b["aggregate_status"] == "not_applicable"
+    assert enq_2b["target_receipt_ids"] == []
+
+    # --- Case 3: Target NOT in task_row notify_routes enqueues; failed normal delivery does NOT
+    #     cover it, while exact same-run status='sent' DOES cover it at claim time ---
+    run_id_3 = str(uuid4())
+    db.data_task_defs["job-normal-fails"] = {
+        "enabled": True,
+        "notify_enabled": True,
+        "notify_storage_mode": "task_row",
+        "notify_routes": ["feishu:chat:oc_example_other_group"],
+    }
+    db.data_task_runs[run_id_3] = {"notify_status": "pending_dispatch"}
+    db.ops_notify_targets = [ops_group]
+
+    enq_3 = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=run_id_3,
+        source_key="job-normal-fails",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_1",
+        data_task_notify_enabled=True,
+        data_task_notify_status="pending_dispatch",
+    )
+    assert enq_3 is not None
+    assert enq_3["aggregate_status"] == "retrying"
+    assert len(enq_3["target_receipt_ids"]) == 1
+    tr_3 = enq_3["target_receipt_ids"][0]
+    assert db.targets[tr_3]["target"] == ops_group
+
+    # Normal notify_on_failure delivery fails for ops_group
+    db.notify_deliveries.append(
+        {
+            "execution_id": run_id_3,
+            "channel": "feishu",
+            "target": ops_group,
+            "status": "failed",
+        }
+    )
+    db.data_task_runs[run_id_3] = {"notify_status": "failed"}
+
+    claimed_3 = await fr_mod.claim_due_failure_notice_targets(limit=5, conn=conn)
+    tok_3 = next(r["claim_token"] for r in claimed_3 if r["target_receipt_id"] == tr_3)
+    plan_3 = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=tr_3,
+        claim_token=tok_3,
+        conn=conn,
+        now=db.now,
+    )
+    assert plan_3["authorized"] is True
+    assert plan_3["target_kind"] == "group"
+    claim_3 = await claims_mod.authorize_and_claim_failure_notice(
+        target_receipt_id=tr_3,
+        claim_token=tok_3,
+        conn=conn,
+        now=db.now,
+    )
+    assert claim_3["claim_status"] == "claimed"
+    assert claim_3["target_address"] == "feishu:oc_example_ops_group"
+
+    # Conversely, if normal delivery succeeded for ops_group (status='sent'), claim denies with covered_by_existing_delivery
+    run_id_4 = str(uuid4())
+    db.data_task_defs["job-normal-sent-later"] = {
+        "enabled": True,
+        "notify_enabled": True,
+        "notify_storage_mode": "task_row",
+        "notify_routes": ["feishu:chat:oc_example_other_group"],
+    }
+    db.data_task_runs[run_id_4] = {"notify_status": "pending_dispatch"}
+    enq_4 = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=run_id_4,
+        source_key="job-normal-sent-later",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_1",
+        data_task_notify_enabled=True,
+        data_task_notify_status="pending_dispatch",
+    )
+    assert enq_4 is not None and len(enq_4["target_receipt_ids"]) == 1
+    tr_4 = enq_4["target_receipt_ids"][0]
+    db.notify_deliveries.append(
+        {
+            "execution_id": run_id_4,
+            "channel": "feishu",
+            "target": ops_group,
+            "status": "sent",
+        }
+    )
+    db.data_task_runs[run_id_4] = {"notify_status": "dispatched"}
+    claimed_4 = await fr_mod.claim_due_failure_notice_targets(limit=5, conn=conn)
+    tok_4 = next(r["claim_token"] for r in claimed_4 if r["target_receipt_id"] == tr_4)
+    plan_4 = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=tr_4,
+        claim_token=tok_4,
+        conn=conn,
+        now=db.now,
+    )
+    assert plan_4["authorized"] is False
+    assert plan_4["code"] == "covered_by_existing_delivery"
+
+
+@pytest.mark.asyncio
+async def test_data_task_weixin_ops_target_matches_active_account_by_ilink_user_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Global ops Weixin target claims via active ilink_user_id even when owned by another admin."""
+    from src.dalton.database import weixin_multi_account as wx_db
+
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-enc-key-ops-wx-003")
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    primary_admin = "admin-primary-wx"
+    oncall_admin = "admin-oncall-wx"
+    ilink_uid = "ilink_ops_oncall_99"
+    db.add_identity(oncall_admin, "weixin", ilink_uid)
+    db.ops_notify_targets = [f"weixin:user:{ilink_uid}"]
+    db.data_task_defs["job-ops-wx"] = {"enabled": True, "notify_enabled": True}
+    conn = db.make_conn()
+
+    monkeypatch.setattr(
+        wx_db,
+        "resolve_weixin_account_context_token_in_tx",
+        create_autospec(
+            wx_db.resolve_weixin_account_context_token_in_tx,
+            return_value=("ctx-tok-ops-1", 1, False),
+        ),
+    )
+
+    enq = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=str(uuid4()),
+        source_key="job-ops-wx",
+        recipient_user_id=primary_admin,
+        failure_reason="exit_code_1",
+        data_task_notify_enabled=True,
+        data_task_notify_status="skipped",
+    )
+    assert enq is not None and len(enq["target_receipt_ids"]) == 1
+    tr_id = enq["target_receipt_ids"][0]
+    claimed = await fr_mod.claim_due_failure_notice_targets(limit=5, conn=conn)
+    tok = next(r["claim_token"] for r in claimed if r["target_receipt_id"] == tr_id)
+
+    plan = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=tr_id,
+        claim_token=tok,
+        conn=conn,
+        now=db.now,
+    )
+    assert plan["authorized"] is True
+    assert plan["platform"] == "weixin"
+    assert plan["recipient_id"] == ilink_uid
+
+    claim = await claims_mod.authorize_and_claim_failure_notice(
+        target_receipt_id=tr_id,
+        claim_token=tok,
+        conn=conn,
+        now=db.now,
+    )
+    assert claim["claim_status"] == "claimed"
+    assert claim["weixin_context_token"] == "ctx-tok-ops-1"
+    assert claim["recipient_id"] == ilink_uid
+
+
+@pytest.mark.asyncio
+async def test_data_task_r3_real_write_empty_filtered_empty_legacy_dm_claim_route_change_and_task_row_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Round 3 regressions for data tasks:
+    1. Real write_ops_notify_targets([]) persists configured=True, targets=() -> silence + INFO.
+    2. Global targets filtered empty by disabled channel capability -> WARNING + primary admin DM fallback.
+    3. Pre-migration queued admin DM receipt (no targets_source) still claims to original admin DM after
+       global ops settings switch to a group or fail to decrypt.
+    4. Codex reproduction: normal notify sends only to A (dispatched), then task route is edited to B ->
+       claim for B still succeeds (no false covered_by_existing_delivery).
+    5. task_row group-only data task falling back to primary admin DM ignores task routes and resolves DM.
+    """
+    from src.dalton import ops_notify_targets as ops_mod
+
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-enc-key-r3-dt-all")
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    admin_uid = "admin-r3-dt"
+    admin_feishu_id = "ou_admin_r3_dt"
+    admin_feishu_dm = f"feishu:user:{admin_feishu_id}"
+    admin_discord_id = "888777666555444333"
+    admin_discord_dm = f"discord:user:{admin_discord_id}"
+    ops_group = "feishu:chat:oc_example_ops_group"
+    recipient_a = "feishu:chat:oc_example_group_a"
+    recipient_b = "feishu:chat:oc_example_group_b"
+
+    db.add_identity(admin_uid, "feishu", admin_feishu_id)
+    db.add_identity(admin_uid, "discord", admin_discord_id)
+    conn = db.make_conn()
+
+    # --- R3 #6: task_row group-only task with unconfigured global ops -> falls back to primary admin DM ---
+    db.ops_notify_targets = None
+    db.data_task_defs["job-task-row-group-only"] = {
+        "enabled": True,
+        "notify_enabled": True,
+        "notify_storage_mode": "task_row",
+        "notify_routes": [ops_group],
+    }
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=fr_mod.__name__):
+        enq_fb = await fr_mod.enqueue_failure_notice_in_tx(
+            conn,
+            subject_kind="data_task",
+            subject_id=str(uuid4()),
+            source_key="job-task-row-group-only",
+            recipient_user_id=admin_uid,
+            failure_reason="exit_code_1",
+            data_task_notify_enabled=True,
+            data_task_notify_status="skipped",
+        )
+    assert enq_fb is not None
+    assert enq_fb["aggregate_status"] == "retrying"
+    fb_targets = {db.targets[tid]["target"] for tid in enq_fb["target_receipt_ids"]}
+    assert admin_feishu_dm in fb_targets
+    assert admin_discord_dm in fb_targets
+    assert ops_group not in fb_targets
+    assert any(r.levelno >= logging.WARNING and "not configured" in r.message for r in caplog.records)
+
+    # --- R3 #1: Real write_ops_notify_targets([]) -> read_ops_notify_targets configured=True -> silenced ---
+    wres = await ops_mod.write_ops_notify_targets(
+        [],
+        expected_revision=0,
+        actor_user_id=admin_uid,
+        conn=conn,
+        publish_change=False,
+    )
+    assert wres.changed is True and wres.configured is True and wres.targets == ()
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=fr_mod.__name__):
+        enq_sil = await fr_mod.enqueue_failure_notice_in_tx(
+            conn,
+            subject_kind="data_task",
+            subject_id=str(uuid4()),
+            source_key="job-task-row-group-only",
+            recipient_user_id=admin_uid,
+            failure_reason="exit_code_2",
+            data_task_notify_enabled=True,
+            data_task_notify_status="skipped",
+        )
+    assert enq_sil is not None
+    assert enq_sil["aggregate_status"] == "not_applicable"
+    assert enq_sil["target_receipt_ids"] == []
+    assert any("data_task_failure_notice_silenced_ops_targets_empty" in r.message for r in caplog.records)
+
+    # --- R3 #2: Non-empty Feishu global ops target filtered empty by disabled Feishu capability ->
+    #     WARNING + primary admin's Discord DM fallback ---
+    db.ops_notify_targets = [ops_group]
+    real_cap_enabled = fr_mod.is_channel_target_enabled
+    monkeypatch.setattr(
+        fr_mod,
+        "is_channel_target_enabled",
+        create_autospec(
+            real_cap_enabled,
+            side_effect=lambda tgt, **_kw: str(tgt).startswith("discord:"),
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=fr_mod.__name__):
+        enq_cap = await fr_mod.enqueue_failure_notice_in_tx(
+            conn,
+            subject_kind="data_task",
+            subject_id=str(uuid4()),
+            source_key="job-task-row-group-only",
+            recipient_user_id=admin_uid,
+            failure_reason="exit_code_3",
+            data_task_notify_enabled=True,
+            data_task_notify_status="skipped",
+        )
+    assert enq_cap is not None
+    assert enq_cap["aggregate_status"] == "retrying"
+    assert [db.targets[tid]["target"] for tid in enq_cap["target_receipt_ids"]] == [admin_discord_dm]
+    assert any(
+        r.levelno >= logging.WARNING and "filtered out by disabled channel capabilities" in r.message
+        for r in caplog.records
+    )
+    monkeypatch.setattr(fr_mod, "is_channel_target_enabled", real_cap_enabled)
+
+    # --- R3 #3: Pre-migration queued DM receipt (no targets_source) delivers to original admin DM
+    #     even after global ops settings point only to a group and even if global decrypt fails ---
+    db.ops_notify_targets = [ops_group]
+    db.data_task_defs["job-legacy-dm"] = {"enabled": True, "notify_enabled": True}
+    enq_leg = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=str(uuid4()),
+        source_key="job-legacy-dm",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_1",
+        targets=[admin_feishu_dm],
+        data_task_notify_enabled=True,
+        data_task_notify_status="skipped",
+    )
+    assert enq_leg is not None and len(enq_leg["target_receipt_ids"]) == 1
+    leg_tr_id = enq_leg["target_receipt_ids"][0]
+    # Simulate pre-migration payload with no targets_source key
+    db.targets[leg_tr_id]["payload_json"].pop("targets_source", None)
+    leg_claimed = await fr_mod.claim_due_failure_notice_targets(limit=10, conn=conn)
+    leg_tok = next(r["claim_token"] for r in leg_claimed if r["target_receipt_id"] == leg_tr_id)
+
+    db.ops_notify_fail_decrypt = True
+    leg_plan = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=leg_tr_id,
+        claim_token=leg_tok,
+        conn=conn,
+        now=db.now,
+    )
+    assert leg_plan["authorized"] is True
+    assert leg_plan["requested_target"] == admin_feishu_dm
+    leg_claim = await claims_mod.authorize_and_claim_failure_notice(
+        target_receipt_id=leg_tr_id,
+        claim_token=leg_tok,
+        conn=conn,
+        now=db.now,
+    )
+    assert leg_claim["claim_status"] == "claimed"
+    db.ops_notify_fail_decrypt = False
+
+    # --- R3 #5 (Codex reproduction): B enqueued, normal notify sends only to A (dispatched),
+    #     then task route is edited to B -> claim for B must STILL succeed! ---
+    run_id_codex = str(uuid4())
+    db.data_task_defs["job-codex-repro"] = {
+        "enabled": True,
+        "notify_enabled": True,
+        "notify_storage_mode": "task_row",
+        "notify_routes": [recipient_a],
+    }
+    db.data_task_runs[run_id_codex] = {"notify_status": "pending_dispatch"}
+    db.ops_notify_targets = [recipient_b]
+    enq_b = await fr_mod.enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=run_id_codex,
+        source_key="job-codex-repro",
+        recipient_user_id=admin_uid,
+        failure_reason="exit_code_1",
+        data_task_notify_enabled=True,
+        data_task_notify_status="pending_dispatch",
+    )
+    assert enq_b is not None and len(enq_b["target_receipt_ids"]) == 1
+    b_tr_id = enq_b["target_receipt_ids"][0]
+    assert db.targets[b_tr_id]["target"] == recipient_b
+
+    # Normal notification delivers ONLY to A -> run becomes dispatched
+    db.notify_deliveries.append(
+        {
+            "execution_id": run_id_codex,
+            "channel": "feishu",
+            "target": recipient_a,
+            "status": "sent",
+        }
+    )
+    db.data_task_runs[run_id_codex] = {"notify_status": "dispatched"}
+    # Now operator edits task route to B before B's failure receipt is claimed
+    db.data_task_defs["job-codex-repro"]["notify_routes"] = [recipient_b]
+
+    b_claimed = await fr_mod.claim_due_failure_notice_targets(limit=10, conn=conn)
+    b_tok = next(r["claim_token"] for r in b_claimed if r["target_receipt_id"] == b_tr_id)
+    b_plan = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=b_tr_id,
+        claim_token=b_tok,
+        conn=conn,
+        now=db.now,
+    )
+    assert b_plan["authorized"] is True
+    assert b_plan["requested_target"] == recipient_b
+    b_claim = await claims_mod.authorize_and_claim_failure_notice(
+        target_receipt_id=b_tr_id,
+        claim_token=b_tok,
+        conn=conn,
+        now=db.now,
+    )
+    assert b_claim["claim_status"] == "claimed"
+
