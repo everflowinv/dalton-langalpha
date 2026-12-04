@@ -946,10 +946,10 @@ class TestGenericRedirectUriRules:
     ) -> None:
         client, _, _, _, _ = _wire_gateway_test_env(monkeypatch)
 
-        # DCR rejects localhost, non-loopback http, port 0, wildcard, fragment, userinfo.
+        # DCR rejects https localhost, *.localhost, non-loopback http, port 0, wildcard, fragment, userinfo.
         for bad_uri in (
-            "http://localhost:8080/cb",
             "https://localhost/cb",
+            "http://app.localhost:8080/cb",
             "http://example.com/cb",
             "http://127.0.0.1:0/cb",
             "https://client.example.org/*/cb",
@@ -1869,7 +1869,7 @@ class TestDcrAbuseProtection:
         # Malformed request from IP #1 MUST NOT consume global budget!
         bad_meta = client.post(
             "/api/v1/oauth/mcp/register",
-            json={"client_name": "Bad", "redirect_uris": ["http://localhost:8080/cb"]},
+            json={"client_name": "Bad", "redirect_uris": ["http://example.com/cb"]},
         )
         assert bad_meta.status_code == 400
         assert _register_dcr_client(client, client_name="C1")["client_id"]
@@ -2406,7 +2406,7 @@ class TestRound3SecurityHardening:
         # Visitor A (198.51.100.10) sends 1 bad request -> hits its own 1/hr IP limit on 2nd request.
         bad_a = client.post(
             "/api/v1/oauth/mcp/register",
-            json={"client_name": "BadA", "redirect_uris": ["http://localhost:8080/cb"]},
+            json={"client_name": "BadA", "redirect_uris": ["http://example.com/cb"]},
             headers={"X-Forwarded-For": "198.51.100.10"},
         )
         assert bad_a.status_code == 400
@@ -2757,3 +2757,20 @@ class TestRound3SecurityHardening:
             assert resp.status_code == 200
             assert resp.headers.get("content-security-policy") == "frame-ancestors 'none'"
             assert resp.headers.get("x-frame-options") == "DENY"
+
+
+def test_claude_code_localhost_callback_matches_cimd_registration() -> None:
+    """Claude Code's metadata registers http://localhost/callback and sends a dynamic port."""
+    registered = ["http://localhost/callback", "http://127.0.0.1/callback"]
+    assert mcp_oauth.redirect_uri_matches_registered(
+        "http://localhost:50438/callback", registered, allow_loopback_dynamic_port=True
+    )
+    assert not mcp_oauth.redirect_uri_matches_registered(
+        "http://localhost:50438/other", registered, allow_loopback_dynamic_port=True
+    )
+    assert not mcp_oauth.redirect_uri_matches_registered(
+        "http://localhost:50438/callback", registered, allow_loopback_dynamic_port=False
+    )
+    for bad in ("https://localhost/callback", "http://evil.localhost/callback"):
+        with pytest.raises(ValueError):
+            mcp_oauth.validate_redirect_uri_syntax(bad)

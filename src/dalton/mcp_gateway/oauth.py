@@ -412,9 +412,12 @@ def get_local_verification_keys() -> dict[str, PyJWK]:
 def validate_redirect_uri_syntax(uri: str) -> dict[str, Any]:
     """Validate a redirect URI under generic HTTPS + RFC 8252 numeric loopback rules.
 
-    - Rejects userinfo, fragments, wildcards (``*``), control chars, and ``localhost``.
+    - Rejects userinfo, fragments, wildcards (``*``), control chars, and ``*.localhost``.
     - Allows ``https://<host>[:port]/...`` (any non-localhost host).
-    - Allows ``http://127.0.0.1[:port]/...`` and ``http://[::1][:port]/...`` (RFC 8252).
+    - Allows ``http://127.0.0.1``, ``http://[::1]`` and ``http://localhost`` (any port).
+      RFC 8252 prefers the numeric forms, but Claude Code's client metadata
+      registers and sends ``http://localhost/callback``, so the name is accepted
+      as loopback too (http only).
     """
     if not isinstance(uri, str) or not uri or len(uri) > DCR_MAX_URI_CHARS:
         raise ValueError("Invalid redirect_uri length")
@@ -435,8 +438,8 @@ def validate_redirect_uri_syntax(uri: str) -> dict[str, Any]:
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise ValueError("redirect_uri missing hostname")
-    if hostname == "localhost" or hostname.endswith(".localhost"):
-        raise ValueError("localhost redirect_uri hostname is not accepted; use 127.0.0.1 or [::1]")
+    if hostname.endswith(".localhost") or (hostname == "localhost" and scheme != "http"):
+        raise ValueError("localhost redirect_uri is only accepted as http loopback")
 
     try:
         port = parsed.port
@@ -447,9 +450,9 @@ def validate_redirect_uri_syntax(uri: str) -> dict[str, Any]:
 
     is_loopback = False
     if scheme == "http":
-        if hostname not in ("127.0.0.1", "::1"):
+        if hostname not in ("127.0.0.1", "::1", "localhost"):
             raise ValueError(
-                "http redirect_uri is only allowed for RFC 8252 loopback 127.0.0.1 or [::1]"
+                "http redirect_uri is only allowed for loopback 127.0.0.1, [::1] or localhost"
             )
         is_loopback = True
     elif scheme != "https":
