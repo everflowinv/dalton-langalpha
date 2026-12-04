@@ -296,6 +296,7 @@ class SubagentCompiler:
                 definition.description,
                 path=f"agents/{definition.name}.md",
             )
+            # DALTON-HOOK(standalone-core): keep the research-library wording while any proprietary research connector is on, not only the bridge
             proprietary_research_caps = (
                 CapabilityId.RESEARCHDATA_BRIDGE,
                 CapabilityId.ALPHAENGINE,
