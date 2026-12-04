@@ -924,10 +924,26 @@ def _check_external_member_permissions(
         headers=ext_headers,
         json_body={"is_shared": True},
     )
-    _assert_forbidden_code(
-        own_share_on,
-        "external_member_forbidden",
-        "External POST own thread share (is_shared=True)",
+    # External members may create a public, text-only share of their own thread (lane 191).
+    own_share_perms = own_share_on.json().get("permissions", {}) if own_share_on.status == 200 else {}
+    _assert(
+        own_share_on.status == 200
+        and own_share_perms.get("audience") == "public"
+        and own_share_perms.get("allow_files") is False
+        and own_share_perms.get("allow_download") is False,
+        f"External POST own thread share (is_shared=True): expected 200 public text-only, "
+        f"got status={own_share_on.status}, fields={_lib.response_fields(own_share_on)}",
+    )
+    own_share_org = _lib.http_request(
+        "POST",
+        f"{base}/api/v1/threads/{ext_tid}/share",
+        headers=ext_headers,
+        json_body={"is_shared": True, "permissions": {"audience": "organization"}},
+    )
+    _assert(
+        own_share_org.status == 403,
+        f"External POST own thread share (audience=organization): expected 403, "
+        f"got status={own_share_org.status}, fields={_lib.response_fields(own_share_org)}",
     )
 
     # Prepare an already-shared external own thread (simulating pre-demotion historical share),
