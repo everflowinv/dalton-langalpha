@@ -132,6 +132,7 @@ _DALTON_ROUTE_PROTOCOL_FIELDS: dict[tuple[str, str], frozenset[str]] = {
     ("PUT", "/api/v1/dalton/deployment-settings/research-sources"): frozenset(
         {"expected_revision"}
     ),
+    ("PUT", "/api/v1/dalton/ops-notify-targets"): frozenset({"expected_revision"}),
 }
 
 # Compare-and-set tokens on ThreadUpdateRequest: the client sends the value it last

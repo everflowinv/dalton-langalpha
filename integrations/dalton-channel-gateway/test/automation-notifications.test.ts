@@ -522,7 +522,7 @@ describe("loopback ops alerts", () => {
 
     const dir = mkdtempSync(join(tmpdir(), "dalton-ops-bad-"));
     const configPath = join(dir, "bad.json");
-    writeFileSync(configPath, JSON.stringify({ targets: ["discord:channel:12345"] }));
+    writeFileSync(configPath, JSON.stringify({ targets: ["slack:channel:12345"] }));
     const invalid = await handleOpsAlert({
       body: { code: "backend_recovered" },
       remoteAddress: "::1",

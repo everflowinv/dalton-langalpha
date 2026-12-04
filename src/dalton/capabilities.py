@@ -2633,6 +2633,9 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("router.py", "dalton_notify_feishu_groups_endpoint"): CapabilityId.CHANNEL_FEISHU,
         ("router.py", "dalton_notify_discord_channel_verify_endpoint"): CapabilityId.CHANNEL_DISCORD,
         ("router.py", "dalton_notify_test_endpoint"): CapabilityId.CHANNEL_GATEWAY,
+        ("router.py", "get_ops_notify_targets_endpoint"): CapabilityId.CHANNEL_GATEWAY,
+        ("router.py", "put_ops_notify_targets_endpoint"): CapabilityId.CHANNEL_GATEWAY,
+        ("router.py", "test_ops_notify_target_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("router.py", "report_delivery_precheck_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("router.py", "issue_report_delivery_confirmation_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("router.py", "global_search_endpoint"): CORE_CAPABILITY,
@@ -2738,6 +2741,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
             CapabilityId.CHANNEL_WEIXIN,
         ),
         ("channels_router.py", "internal_failure_notice_plan_endpoint"): CapabilityId.CHANNEL_GATEWAY,
+        ("channels_router.py", "internal_ops_alert_targets_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         # --- automation_notifications_router.py ---
         ("automation_notifications_router.py", "internal_automation_notification_plan_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         # --- data_task_notifications_router.py ---

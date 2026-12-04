@@ -1,12 +1,16 @@
 /**
- * Loopback ops alerts for the host watchdog.
+ * Loopback ops alerts for the host watchdog and admin test dispatch.
  *
- * The backend may be down, so this route does not call it and does not write
- * a delivery row. Targets and the two fixed sentences come from a host file.
- * Text is sent with the plain-text Feishu API, never the card upgrade.
+ * Targets are resolved via OpsAlertTargetResolver (backend internal API with
+ * 30s memory cache, 2s timeout, local `ops-alerts.targets-cache.json` snapshot,
+ * and `ops-alerts.json` fallback). Built-in default messages exist for
+ * `backend_down` and `backend_recovered` and may be overridden via
+ * `ops-alerts.json`.
  */
 
-import { readFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const ALERT_CODES = new Set([
@@ -34,7 +38,6 @@ const DETAIL_ALERT_CODES = new Set([
   "redis_diag_p3",
 ]);
 const ALLOWED_BODY_KEYS = new Set(["code", "detail", "provider", "models"]);
-const ALLOWED_CONFIG_KEYS = new Set(["targets", "messages"]);
 const ALLOWED_MESSAGE_KEYS = new Set([
   "backend_down",
   "backend_recovered",
@@ -49,11 +52,13 @@ const ALLOWED_MESSAGE_KEYS = new Set([
   "redis_diag_p2",
   "redis_diag_p3",
 ]);
-const REQUIRED_MESSAGE_KEYS = new Set(["backend_down", "backend_recovered"]);
-const OPTIONAL_MESSAGE_KEYS = new Set([
-  "alphaengine_login_required",
-  "alphaengine_module_page_required",
-]);
+export const DEFAULT_FIXED_MESSAGES: Readonly<Record<string, string>> = {
+  backend_down: "Dalton 后端服务不可用，请检查后端进程与依赖服务状态。",
+  backend_recovered: "Dalton 后端服务已恢复正常。",
+  alphaengine_login_required: "AlphaEngine 登录态失效，请在宿主机打开 AlphaEngine Desktop 完成登录。",
+  alphaengine_module_page_required:
+    "AlphaEngine 登录态正常，但需要在 AlphaEngine Desktop 打开任意模块页，MCP 才能读取令牌。",
+};
 const DEFAULT_DETAIL_TEMPLATES: Record<string, string> = {
   backup_failed: "Dalton 备份失败：{detail}",
   model_unavailable: "Dalton 模型可用性告警：{detail}",
@@ -64,6 +69,20 @@ const DEFAULT_DETAIL_TEMPLATES: Record<string, string> = {
   redis_diag_p2: "Dalton Redis P2 退化告警：{detail}",
   redis_diag_p3: "Dalton Redis P3 预警：{detail}",
 };
+export const MAX_OPS_ALERT_TARGETS = 10;
+export const OPS_ALERT_TARGETS_CACHE_TTL_MS = 30_000;
+export const OPS_ALERT_TARGETS_FETCH_TIMEOUT_MS = 2_000;
+export const OPS_ALERT_TARGETS_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+export const OPS_ALERT_TARGETS_CACHE_FILENAME = "ops-alerts.targets-cache.json";
+const DEFAULT_TEST_MESSAGE_TEXT =
+  "Dalton 运维通知测试：该接收位置可正常接收系统与任务异常告警。";
+const ALLOWED_TEST_BODY_KEYS = new Set(["target", "text"]);
+
+const FEISHU_CHAT_TARGET_RE = /^feishu:chat:oc_[A-Za-z0-9_-]{3,128}$/;
+const FEISHU_USER_TARGET_RE = /^feishu:user:ou_[A-Za-z0-9_-]{3,128}$/;
+const DISCORD_CHANNEL_TARGET_RE = /^discord:channel:[0-9]{5,32}$/;
+const DISCORD_USER_TARGET_RE = /^discord:user:[0-9]{5,32}$/;
+const WEIXIN_USER_TARGET_RE = /^weixin:user:[^\s:]{1,255}$/;
 const MAX_BACKUP_DETAIL_CHARS = 300;
 const MAX_MODEL_UNAVAILABLE_DETAIL_CHARS = 600;
 const MAX_REDIS_DIAG_DETAIL_CHARS = 600;
@@ -106,80 +125,452 @@ function invalidConfig(): OpsAlertResult {
   };
 }
 
-function isFeishuTarget(value: string): boolean {
-  if (value.startsWith("feishu:user:")) {
-    return value.slice("feishu:user:".length).trim().length > 0;
+export function isValidOpsAlertTarget(value: string): boolean {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    // eslint-disable-next-line no-control-regex
+    /[\x00-\x1f\x7f]/.test(value)
+  ) {
+    return false;
   }
-  if (value.startsWith("feishu:chat:")) {
-    return value.slice("feishu:chat:".length).trim().length > 0;
-  }
-  return false;
+  return (
+    FEISHU_CHAT_TARGET_RE.test(value) ||
+    FEISHU_USER_TARGET_RE.test(value) ||
+    DISCORD_CHANNEL_TARGET_RE.test(value) ||
+    DISCORD_USER_TARGET_RE.test(value) ||
+    WEIXIN_USER_TARGET_RE.test(value)
+  );
 }
 
-async function loadOpsAlertConfig(configPath: string | undefined): Promise<
-  | { ok: true; targets: string[]; messages: Record<string, string> }
-  | { ok: false }
-> {
+function normalizeOpsAlertTargets(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      continue;
+    }
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed) || !isValidOpsAlertTarget(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_OPS_ALERT_TARGETS) {
+      break;
+    }
+  }
+  return out;
+}
+
+export interface OpsAlertTargetsBackendResponse {
+  ok: boolean;
+  revision: number;
+  configured: boolean;
+  targets: string[];
+}
+
+export type OpsAlertTargetsFetcher = (options: {
+  signal: AbortSignal;
+}) => Promise<OpsAlertTargetsBackendResponse>;
+
+export type OpsAlertTargetSource =
+  | "backend"
+  | "memory"
+  | "memory_fallback"
+  | "cache_file_fallback"
+  | "file_unconfigured"
+  | "file_fallback";
+
+export interface ResolvedOpsAlertTargets {
+  targets: string[];
+  source: OpsAlertTargetSource;
+}
+
+export function resolveTargetsCachePath(configPath: string | undefined): string | null {
+  const trimmed = (configPath ?? "").trim();
+  if (trimmed) {
+    return join(dirname(trimmed), OPS_ALERT_TARGETS_CACHE_FILENAME);
+  }
+  return null;
+}
+
+export function createBackendOpsAlertTargetsFetcher(options: {
+  backendUrl: string;
+  serviceToken: string;
+  fetchImpl?: typeof fetch;
+}): OpsAlertTargetsFetcher {
+  const baseUrl = options.backendUrl.trim().replace(/\/+$/, "");
+  const serviceToken = options.serviceToken.trim();
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  return async ({ signal }) => {
+    const resp = await fetchFn(
+      `${baseUrl}/api/v1/dalton/channels/internal/ops-alert-targets`,
+      {
+        method: "GET",
+        headers: {
+          "X-Service-Token": serviceToken,
+          Accept: "application/json",
+        },
+        signal,
+      },
+    );
+    if (!resp.ok) {
+      throw new Error(`ops-alert-targets HTTP ${resp.status}`);
+    }
+    const parsed = (await resp.json()) as unknown;
+    if (
+      !isPlainRecord(parsed) ||
+      parsed.ok !== true ||
+      typeof parsed.configured !== "boolean" ||
+      !Array.isArray(parsed.targets)
+    ) {
+      throw new Error("Invalid ops-alert-targets payload");
+    }
+    const revision =
+      typeof parsed.revision === "number" && Number.isFinite(parsed.revision)
+        ? Math.trunc(parsed.revision)
+        : 0;
+    return {
+      ok: true,
+      revision,
+      configured: parsed.configured,
+      targets: normalizeOpsAlertTargets(parsed.targets),
+    };
+  };
+}
+
+interface TargetsCacheFilePayload {
+  revision: number;
+  configured: boolean;
+  targets: string[];
+  updated_at: string;
+}
+
+type RefreshOutcome =
+  | { ok: true; configured: boolean; targets: string[] }
+  | { ok: false };
+
+export class OpsAlertTargetResolver {
+  private readonly cachePath: string | null;
+  private readonly fetcher?: OpsAlertTargetsFetcher;
+  private readonly ttlMs: number;
+  private readonly timeoutMs: number;
+  private readonly nowFn: () => number;
+
+  private memoryCache: {
+    configured: boolean;
+    revision: number;
+    targets: string[];
+    fetchedAtMs: number;
+  } | null = null;
+  private lastSuccessConfigured: {
+    revision: number;
+    targets: string[];
+  } | null = null;
+  private lastSuccessUnconfigured = false;
+  private latestRevision: number | null = null;
+  private lastWrittenSnapshot: {
+    revision: number;
+    configured: boolean;
+    targetsKey: string;
+  } | null = null;
+  private inFlightRefresh: Promise<RefreshOutcome> | null = null;
+
+  constructor(options: {
+    configPath?: string;
+    cachePath?: string;
+    fetcher?: OpsAlertTargetsFetcher;
+    ttlMs?: number;
+    timeoutMs?: number;
+    nowFn?: () => number;
+  }) {
+    this.cachePath =
+      options.cachePath?.trim() || resolveTargetsCachePath(options.configPath);
+    this.fetcher = options.fetcher;
+    this.ttlMs = options.ttlMs ?? OPS_ALERT_TARGETS_CACHE_TTL_MS;
+    this.timeoutMs = options.timeoutMs ?? OPS_ALERT_TARGETS_FETCH_TIMEOUT_MS;
+    this.nowFn = options.nowFn ?? Date.now;
+  }
+
+  getCachePath(): string | null {
+    return this.cachePath;
+  }
+
+  async refresh(): Promise<void> {
+    if (!this.fetcher) {
+      return;
+    }
+    try {
+      await this.runSingleFlightRefresh();
+    } catch {
+      // Best-effort background refresh; ignore failures.
+    }
+  }
+
+  async warmup(): Promise<void> {
+    await this.refresh();
+  }
+
+  private async readCacheFile(): Promise<{
+    configured: boolean;
+    targets: string[];
+  } | null> {
+    if (!this.cachePath) {
+      return null;
+    }
+    try {
+      const raw = await readFile(this.cachePath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (
+        !isPlainRecord(parsed) ||
+        typeof parsed.configured !== "boolean" ||
+        !Array.isArray(parsed.targets)
+      ) {
+        return null;
+      }
+      return {
+        configured: parsed.configured,
+        targets: normalizeOpsAlertTargets(parsed.targets),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async writeCacheFileAtomic(payload: TargetsCacheFilePayload): Promise<void> {
+    if (!this.cachePath) {
+      return;
+    }
+    const targetsKey = payload.targets.join("\n");
+    if (
+      this.lastWrittenSnapshot &&
+      this.lastWrittenSnapshot.revision === payload.revision &&
+      this.lastWrittenSnapshot.configured === payload.configured &&
+      this.lastWrittenSnapshot.targetsKey === targetsKey
+    ) {
+      return;
+    }
+    const dir = dirname(this.cachePath);
+    const tmpPath = `${this.cachePath}.tmp.${process.pid}.${randomBytes(8).toString("hex")}`;
+    try {
+      await mkdir(dir, { recursive: true });
+      await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      await chmod(tmpPath, 0o600);
+      await rename(tmpPath, this.cachePath);
+      this.lastWrittenSnapshot = {
+        revision: payload.revision,
+        configured: payload.configured,
+        targetsKey,
+      };
+    } catch {
+      try {
+        await unlink(tmpPath);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+  }
+
+  private runSingleFlightRefresh(): Promise<RefreshOutcome> {
+    if (this.inFlightRefresh) {
+      return this.inFlightRefresh;
+    }
+    const task = this.doRefreshFromBackend().finally(() => {
+      if (this.inFlightRefresh === task) {
+        this.inFlightRefresh = null;
+      }
+    });
+    this.inFlightRefresh = task;
+    return task;
+  }
+
+  private async doRefreshFromBackend(): Promise<RefreshOutcome> {
+    if (!this.fetcher) {
+      return { ok: false };
+    }
+    try {
+      const signal = AbortSignal.timeout(this.timeoutMs);
+      const resp = await this.fetcher({ signal });
+      const now = this.nowFn();
+      if (this.latestRevision !== null && resp.revision < this.latestRevision) {
+        if (this.memoryCache) {
+          return {
+            ok: true,
+            configured: this.memoryCache.configured,
+            targets: [...this.memoryCache.targets],
+          };
+        }
+        if (this.lastSuccessConfigured !== null) {
+          return {
+            ok: true,
+            configured: true,
+            targets: [...this.lastSuccessConfigured.targets],
+          };
+        }
+        return { ok: false };
+      }
+      const targets = normalizeOpsAlertTargets(resp.targets);
+      this.latestRevision = resp.revision;
+      if (resp.configured) {
+        this.memoryCache = {
+          configured: true,
+          revision: resp.revision,
+          targets,
+          fetchedAtMs: now,
+        };
+        this.lastSuccessConfigured = {
+          revision: resp.revision,
+          targets,
+        };
+        this.lastSuccessUnconfigured = false;
+        await this.writeCacheFileAtomic({
+          revision: resp.revision,
+          configured: true,
+          targets,
+          updated_at: new Date(now).toISOString(),
+        });
+        return { ok: true, configured: true, targets: [...targets] };
+      }
+      this.memoryCache = {
+        configured: false,
+        revision: resp.revision,
+        targets: [],
+        fetchedAtMs: now,
+      };
+      this.lastSuccessConfigured = null;
+      // Remembered in memory too: if the snapshot write below fails, a later
+      // backend outage must not resurrect the targets the admin just cleared.
+      this.lastSuccessUnconfigured = true;
+      await this.writeCacheFileAtomic({
+        revision: resp.revision,
+        configured: false,
+        targets: [],
+        updated_at: new Date(now).toISOString(),
+      });
+      return { ok: true, configured: false, targets: [] };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async resolve(
+    fileTargetsOrLoader:
+      | readonly string[]
+      | (() => Promise<readonly string[]>),
+  ): Promise<ResolvedOpsAlertTargets> {
+    const loadFileTargets = async (): Promise<string[]> => {
+      if (typeof fileTargetsOrLoader === "function") {
+        return [...(await fileTargetsOrLoader())];
+      }
+      return [...fileTargetsOrLoader];
+    };
+
+    const now = this.nowFn();
+    if (this.memoryCache && now - this.memoryCache.fetchedAtMs < this.ttlMs) {
+      if (this.memoryCache.configured) {
+        return { targets: [...this.memoryCache.targets], source: "memory" };
+      }
+      return { targets: await loadFileTargets(), source: "file_unconfigured" };
+    }
+
+    if (this.fetcher) {
+      const refreshed = await this.runSingleFlightRefresh();
+      if (refreshed.ok) {
+        if (refreshed.configured) {
+          return { targets: [...refreshed.targets], source: "backend" };
+        }
+        return { targets: await loadFileTargets(), source: "file_unconfigured" };
+      }
+    }
+
+    // Fallback 1: last successful configured targets held in memory (ignoring TTL).
+    if (this.lastSuccessConfigured !== null) {
+      return {
+        targets: [...this.lastSuccessConfigured.targets],
+        source: "memory_fallback",
+      };
+    }
+
+    if (this.lastSuccessUnconfigured) {
+      return { targets: await loadFileTargets(), source: "file_unconfigured" };
+    }
+
+    // Fallback 2: cold-start local snapshot `ops-alerts.targets-cache.json`.
+    const cached = await this.readCacheFile();
+    if (cached && cached.configured) {
+      return {
+        targets: [...cached.targets],
+        source: "cache_file_fallback",
+      };
+    }
+
+    // Fallback 3: `ops-alerts.json` file targets (when backend never returned a configured list).
+    return {
+      targets: await loadFileTargets(),
+      source: "file_fallback",
+    };
+  }
+}
+
+function buildDefaultMessages(): Record<string, string> {
+  return {
+    ...DEFAULT_FIXED_MESSAGES,
+    ...DEFAULT_DETAIL_TEMPLATES,
+  };
+}
+
+async function readOpsAlertFileRaw(
+  configPath: string | undefined,
+): Promise<Record<string, unknown> | null> {
   const path = (configPath ?? "").trim();
   if (!path) {
-    return { ok: false };
+    return null;
   }
-  let parsed: unknown;
   try {
     const raw = await readFile(path, "utf8");
-    parsed = JSON.parse(raw) as unknown;
+    const parsed = JSON.parse(raw) as unknown;
+    return isPlainRecord(parsed) ? parsed : null;
   } catch {
-    return { ok: false };
+    return null;
   }
-  if (!isPlainRecord(parsed)) {
-    return { ok: false };
+}
+
+async function loadOpsAlertFileTargets(
+  configPath: string | undefined,
+): Promise<string[]> {
+  const parsed = await readOpsAlertFileRaw(configPath);
+  if (!parsed || !Array.isArray(parsed.targets)) {
+    return [];
   }
-  const extra = Object.keys(parsed).filter((key) => !ALLOWED_CONFIG_KEYS.has(key));
-  if (extra.length > 0 || !Array.isArray(parsed.targets) || !isPlainRecord(parsed.messages)) {
-    return { ok: false };
+  return normalizeOpsAlertTargets(parsed.targets);
+}
+
+async function loadOpsAlertMessages(
+  configPath: string | undefined,
+): Promise<Record<string, string>> {
+  const messages = buildDefaultMessages();
+  const parsed = await readOpsAlertFileRaw(configPath);
+  if (!parsed || !isPlainRecord(parsed.messages)) {
+    return messages;
   }
-  const messageExtra = Object.keys(parsed.messages).filter(
-    (key) => !ALLOWED_MESSAGE_KEYS.has(key),
-  );
-  if (messageExtra.length > 0 || parsed.targets.length === 0) {
-    return { ok: false };
-  }
-  const targets: string[] = [];
-  for (const item of parsed.targets) {
-    if (typeof item !== "string" || !isFeishuTarget(item.trim())) {
-      return { ok: false };
+  for (const [code, text] of Object.entries(parsed.messages)) {
+    if (!ALLOWED_MESSAGE_KEYS.has(code)) {
+      continue;
     }
-    targets.push(item.trim());
-  }
-  const messages: Record<string, string> = {};
-  for (const code of REQUIRED_MESSAGE_KEYS) {
-    const text = parsed.messages[code];
-    if (typeof text !== "string" || text.trim().length === 0) {
-      return { ok: false };
-    }
-    messages[code] = text;
-  }
-  for (const [code, defaultTemplate] of Object.entries(DEFAULT_DETAIL_TEMPLATES)) {
-    const rawDetailTemplate = parsed.messages[code];
-    if (rawDetailTemplate !== undefined) {
-      if (typeof rawDetailTemplate !== "string" || rawDetailTemplate.trim().length === 0) {
-        return { ok: false };
-      }
-      messages[code] = rawDetailTemplate;
-    } else {
-      messages[code] = defaultTemplate;
+    if (typeof text === "string" && text.trim().length > 0) {
+      messages[code] = text;
     }
   }
-  for (const code of OPTIONAL_MESSAGE_KEYS) {
-    const raw = parsed.messages[code];
-    if (raw !== undefined) {
-      if (typeof raw !== "string" || raw.trim().length === 0) {
-        return { ok: false };
-      }
-      messages[code] = raw;
-    }
-  }
-  return { ok: true, targets, messages };
+  return messages;
 }
 
 export function sanitizeAlertDetail(raw: string, maxChars: number): string {
@@ -235,6 +626,7 @@ export async function handleOpsAlert(options: {
   remoteAddress: string | undefined;
   configPath: string | undefined;
   sendPlainText: OpsAlertSender | undefined;
+  targetResolver?: OpsAlertTargetResolver;
 }): Promise<OpsAlertResult> {
   if (!isLoopbackAddress(options.remoteAddress)) {
     return {
@@ -324,10 +716,17 @@ export async function handleOpsAlert(options: {
   if (typeof options.sendPlainText !== "function") {
     return invalidConfig();
   }
-  const config = await loadOpsAlertConfig(options.configPath);
-  if (!config.ok) {
+  const loadFileTargets = () => loadOpsAlertFileTargets(options.configPath);
+  const resolved = options.targetResolver
+    ? await options.targetResolver.resolve(loadFileTargets)
+    : { targets: await loadFileTargets(), source: "file_fallback" as const };
+  if (resolved.targets.length === 0) {
     return invalidConfig();
   }
+  const config = {
+    targets: resolved.targets,
+    messages: await loadOpsAlertMessages(options.configPath),
+  };
   let text: string;
   if (code === "model_released") {
     text = renderModelReleasedMessage(
@@ -377,14 +776,14 @@ export async function handleOpsAlert(options: {
       });
     }
   }
-  if (anyFailed) {
+  if (!anySucceeded) {
     return {
       status: 502,
       data: {
         ok: false,
-        any_succeeded: anySucceeded,
+        any_succeeded: false,
         code,
-        message: "One or more ops alert sends failed.",
+        message: "All ops alert sends failed.",
         results,
       },
     };
@@ -393,11 +792,95 @@ export async function handleOpsAlert(options: {
     status: 200,
     data: {
       ok: true,
-      any_succeeded: anySucceeded,
+      any_succeeded: true,
+      ...(anyFailed ? { partial_failure: true } : {}),
       code,
       results,
     },
   };
+}
+
+export async function handleOpsAlertTest(options: {
+  body: unknown;
+  sendPlainText: OpsAlertSender | undefined;
+}): Promise<OpsAlertResult> {
+  if (!isPlainRecord(options.body)) {
+    return {
+      status: 400,
+      data: {
+        ok: false,
+        code: "invalid_request",
+        message: "Request body must be a JSON object.",
+      },
+    };
+  }
+  const extra = Object.keys(options.body).filter(
+    (key) => !ALLOWED_TEST_BODY_KEYS.has(key),
+  );
+  if (extra.length > 0) {
+    return {
+      status: 400,
+      data: {
+        ok: false,
+        code: "invalid_request",
+        message: "Request body contains unsupported fields.",
+      },
+    };
+  }
+  const target =
+    typeof options.body.target === "string" ? options.body.target.trim() : "";
+  if (!isValidOpsAlertTarget(target)) {
+    return {
+      status: 400,
+      data: {
+        ok: false,
+        code: "invalid_target",
+        message: "Invalid ops alert target format.",
+      },
+    };
+  }
+  let text = DEFAULT_TEST_MESSAGE_TEXT;
+  if (options.body.text !== undefined) {
+    if (
+      typeof options.body.text !== "string" ||
+      options.body.text.trim().length === 0
+    ) {
+      return {
+        status: 400,
+        data: {
+          ok: false,
+          code: "invalid_request",
+          message: "text must be a non-empty string.",
+        },
+      };
+    }
+    text = options.body.text.trim();
+  }
+  if (typeof options.sendPlainText !== "function") {
+    return invalidConfig();
+  }
+  try {
+    const sent = await options.sendPlainText(target, text);
+    return {
+      status: 200,
+      data: {
+        ok: true,
+        target,
+        message_id: sent.messageId,
+      },
+    };
+  } catch (err) {
+    return {
+      status: 502,
+      data: {
+        ok: false,
+        target,
+        code: "send_failed",
+        error: err instanceof Error ? err.name : "Error",
+        message: err instanceof Error ? err.message : "Failed to send test alert.",
+      },
+    };
+  }
 }
 
 export interface RedisDiagClusterSummary {
@@ -606,6 +1089,7 @@ export async function dispatchRedisDiagSummaryAlerts(options: {
   remoteAddress: string | undefined;
   configPath: string | undefined;
   sendPlainText: OpsAlertSender | undefined;
+  targetResolver?: OpsAlertTargetResolver;
 }): Promise<{
   results: Array<{ alert: RedisDiagEvaluatedAlert; result: OpsAlertResult }>;
   nextState: RedisDiagAlertDedupState;
@@ -619,6 +1103,7 @@ export async function dispatchRedisDiagSummaryAlerts(options: {
       remoteAddress: options.remoteAddress,
       configPath: options.configPath,
       sendPlainText: options.sendPlainText,
+      targetResolver: options.targetResolver,
     });
     results.push({ alert, result });
     if (result.status === 200) {
