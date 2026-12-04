@@ -554,7 +554,8 @@ async def _is_workspace_effectively_private_tx(
     if is_holder(ws_owner):
         return False
 
-    ws_stub = {"user_id": ws_owner, "config": ws_config}
+    # is_home_row needs the workspace id: without it Home never matched and fell through to the sharing checks.
+    ws_stub = {"user_id": ws_owner, "workspace_id": workspace_id, "config": ws_config}
     if is_home_row(ws_stub) or is_home_stand_in_row(ws_stub):
         return True
 
