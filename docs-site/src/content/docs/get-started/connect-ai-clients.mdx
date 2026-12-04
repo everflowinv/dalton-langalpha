@@ -1,10 +1,10 @@
 ---
 title: 用 ChatGPT、Claude 等 AI 客户端连接
-description: 使用自己的账号，通过 MCP 协议将 ChatGPT、Claude、Claude Code、Cursor 及 API / SDK 连接到本系统，开展深度研究、数据查询与后台建模。
-lastUpdated: 2026-12-03
+description: 使用自己的账号，通过 MCP 协议将 ChatGPT、Claude、Claude Code、Codex、Cursor 及 API / SDK 连接到本系统，开展深度研究、数据查询与后台建模。
+lastUpdated: 2026-12-04
 ---
 
-这页介绍如何通过 **MCP（Model Context Protocol，模型上下文协议）**，把 ChatGPT、Claude、Claude Code、Cursor 或自研程序接入 {/* DALTON_DOC:everflow */}Everflow{/* DALTON_DOC_ELSE */}Dalton{/* /DALTON_DOC */}，用你自己的账号开展深度研究。
+这页介绍如何通过 **MCP（Model Context Protocol，模型上下文协议）**，把 ChatGPT、Claude、Claude Code、Codex、Cursor 或自研程序接入 {/* DALTON_DOC:everflow */}Everflow{/* DALTON_DOC_ELSE */}Dalton{/* /DALTON_DOC */}，用你自己的账号开展深度研究。
 
 ## 这是什么
 
@@ -32,7 +32,7 @@ MCP 网关采用加密的 **HTTPS（加密超文本传输协议）** 远程接�
 
 系统支持两种认证方式：
 
-- **OAuth 2.1（开放授权协议）浏览器登录**：适合 ChatGPT、Claude 网页版 / 桌面版、Claude Code 与 Cursor，在浏览器中登录账号并勾选权限即可自动续期；
+- **OAuth 2.1（开放授权协议）浏览器登录**：适合 ChatGPT、Claude 网页版 / 桌面版、Claude Code、Codex 与 Cursor，在浏览器中登录账号并勾选权限即可自动续期；
 - **个人访问令牌（PAT，Personal Access Token）**：以 `dmcp_` 开头的固定 **Bearer 令牌（持有者访问令牌）**，适合命令行、配置文件与 **API / SDK（应用程序编程接口 / 软件开发工具包）** 直连。
 
 ### 1. ChatGPT（开发者模式 / 连接器）
@@ -73,7 +73,31 @@ claude mcp add --transport http dalton {{MCP_ENDPOINT_URL}} \
   --header "Authorization: Bearer dmcp_你的个人访问令牌"
 ```
 
-### 4. Cursor（`mcp.json` 配置）
+### 4. Codex（OpenAI 命令行工具）
+
+Codex 同样支持浏览器 OAuth 登录和个人访问令牌两种方式：
+
+**方式一：OAuth 浏览器登录（推荐）**
+
+```bash
+codex mcp add dalton --url {{MCP_ENDPOINT_URL}}
+codex mcp login dalton
+```
+
+运行 `codex mcp login dalton` 后会自动打开浏览器，登录账号并点击 **「允许连接」** 即完成授权，之后会自动续期。重新打开 Codex，输入 `/mcp` 即可看到 `dalton` 及其工具列表。
+
+**方式二：使用个人访问令牌（免浏览器弹窗）**
+
+先在网页设置中生成个人访问令牌（见下文「个人访问令牌」一节），把它写入环境变量（例如加到 `~/.zshrc`），再添加服务器：
+
+```bash
+export DALTON_MCP_TOKEN=dmcp_你的个人访问令牌
+codex mcp add dalton --url {{MCP_ENDPOINT_URL}} --bearer-token-env-var DALTON_MCP_TOKEN
+```
+
+Codex 每次启动时从 `DALTON_MCP_TOKEN` 读取令牌，令牌本身只保存在你的环境变量里。
+
+### 5. Cursor（`mcp.json` 配置）
 
 在项目根目录创建 `.cursor/mcp.json`（仅当前项目生效），或编辑 `~/.cursor/mcp.json`（全局生效），写入以下 **JSON（轻量级数据交换格式）** 配置：
 
@@ -92,7 +116,7 @@ claude mcp add --transport http dalton {{MCP_ENDPOINT_URL}} \
 
 如果希望在 Cursor 中使用浏览器 OAuth 登录，只保留 `"url"` 字段并省略 `"headers"`，保存后在 Cursor 的 MCP 设置页点击连接即可。
 
-### 5. API / SDK 直连
+### 6. API / SDK 直连
 
 通过程序直连时，请先在网页设置中生成一个个人访问令牌（`dmcp_...`），再通过环境变量传入。
 
