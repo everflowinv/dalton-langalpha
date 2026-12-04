@@ -14,11 +14,11 @@ import pytest_socket
 
 
 @pytest.fixture(autouse=True)
-def _no_real_sockets(request, monkeypatch):
+def _no_real_sockets(request, monkeypatch):  # DALTON-HOOK(test-isolation): monkeypatch for keepalive env
     if request.node.get_closest_marker("enable_socket"):
         yield
         return
-    # langchain_openai probes kernel TCP keepalive options via socket.socket(AF_INET)
+    # DALTON-HOOK(test-isolation): langchain_openai probes kernel TCP keepalive options via socket.socket(AF_INET)
     # whenever no proxy env is present; keep it off while unit sockets are blocked.
     monkeypatch.setenv("LANGCHAIN_OPENAI_TCP_KEEPALIVE", "0")
     pytest_socket.disable_socket(allow_unix_socket=True)
