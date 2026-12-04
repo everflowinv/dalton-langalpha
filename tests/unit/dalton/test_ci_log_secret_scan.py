@@ -659,10 +659,29 @@ def test_customer_smoke_refresh_cookie_and_b4_share_token_block_upload(
             return _lib.HttpResponse(200, {}, b'{"ok":true}')
         if url.endswith("/threads/tid-ext-1/share") and method == "POST":
             if isinstance(json_body, dict) and json_body.get("is_shared") is True:
+                # Lane 191: external members may create a public text-only share;
+                # an organization-audience share is still refused.
+                audience = (json_body.get("permissions") or {}).get("audience")
+                if audience == "organization":
+                    return _lib.HttpResponse(
+                        403,
+                        {},
+                        json.dumps({"detail": {"code": "external_member_forbidden"}}).encode("utf-8"),
+                    )
                 return _lib.HttpResponse(
-                    403,
+                    200,
                     {},
-                    json.dumps({"detail": {"code": "external_member_forbidden"}}).encode("utf-8"),
+                    json.dumps(
+                        {
+                            "is_shared": True,
+                            "share_token": "pubtok",
+                            "permissions": {
+                                "allow_files": False,
+                                "allow_download": False,
+                                "audience": "public",
+                            },
+                        }
+                    ).encode("utf-8"),
                 )
             # Simulated regression: stop-share response erroneously retains share_token!
             leaked_tok = seeded_token_holder[0]
