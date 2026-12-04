@@ -76,7 +76,7 @@
 
 ## 2. 来源身份与 <!-- DALTON_CAP:researchdata_bridge -->`researchdata` 的 <!-- /DALTON_CAP -->`_sources.identity` 对照表<!-- DALTON_CAP:researchdata_bridge -->
 
-各来源提供的证据与 `research` 路由选用规则，统一以 `<mcp-servers>` 中 `researchdata` 的说明与 `.agents/tools/docs/researchdata/research.md`（由 `scripts/dalton/researchdata_bridge.py` 的 `RESEARCH_EVIDENCE_AND_ROUTE_GUIDE` 单一来源生成）为准，此处不再重复抄录。<!-- /DALTON_CAP -->
+各来源提供的证据与 `research` 路由选用规则，统一以 `<mcp-servers>` 中 `researchdata` 的说明与 `.agents/tools/docs/researchdata/research.md` 为准，此处不再重复抄录。<!-- /DALTON_CAP -->
 
 下表列明各数据源连接器实际返回的 `_sources.identity` 字段值，以及写作与知识层入库时结合原文判断来源类型的方法：
 
@@ -103,7 +103,7 @@
 ## 3. 来源链去重（Source Chain Deduplication）
 
 - **同源转述只算一条**：同一份大行研报或管理层表态被<!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->邮件（`dalton_sales_notes`）、汇总（`digest`）、`TMTB`、`FUNDA AI` 或<!-- DALTON_CAP_ELSE -->多家媒体、资讯摘要或<!-- /DALTON_CAP -->社媒多次转述时，在证据计数与支撑力度上**只算 1 条来源**，并优先引用最早或最完整的原始报告。
-- **来源身份正面写，不追加否定**：来源用“机构 + 转述 / 估计”正面标明（如“据高盛路演转述”“某卖方估计”“某客户专家称”）；已经标明来源身份后，不再追加“这不是公司一手表态 / 不是管理层原话 / 不是公司披露”。
+- **来源身份正面写**：用“机构 + 转述 / 估计”正面标明来源，写法见系统提示词研究写作规则。
 - **单源标注**：当某个行业数字、供应链传闻或竞争判断只有 1 家独立来源（尤其是单一券商或单一专家）时，正文必须显式标注**"单源观点"**或**"单一来源估计"**。
 - **热度不等于共识**：转发量、点赞数或多封汇总邮件重复提及同一传闻，绝不构成"市场共识"或"多源交叉验证"。
 - **来源冲突登记表（Conflict Register）**：两个来源对重要数字存在分歧时，先核对口径与期间一致，再按 §1 权威度裁决并在工作底稿或文末附注登记：`主张｜来源 A 与数值｜来源 B 与数值｜选用｜理由｜什么能定论`。直接写明选用结果与理由，不取两者平均数；同一权威层级且暂无定论时，两个值都保留，若该主张承重则按 `SKILL.md` §2 将就绪等级降至 `not-ready`。
@@ -182,19 +182,13 @@
 
 <!-- DALTON_CAP:batch4_connectors -->- **目标公司的历史财务数字只取一手法定底表**（美股 SEC 10-K/10-Q/20-F、港股 HKEX 披露易业绩公告与年报/中报、A 股巨潮资讯法定定期报告与公告附注）：研报、新闻、摘要<!-- DALTON_CAP:cn_hk -->或 `dalton_cnhk.ask` 平台财务表<!-- /DALTON_CAP -->里引用的目标公司历史财务数据只能作初筛线索与初值，入表与成稿前美股必须用 `dalton_sec` 核对底表，港股与 A 股必须<!-- DALTON_CAP:cn_hk -->用 `dalton_cnhk.filings(ticker=..., start=..., end=..., limit=...)` 调取官方公告原文/PDF（查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`）<!-- DALTON_CAP_ELSE -->通过 `WebSearch` 查披露易（`site:hkexnews.hk`）、巨潮资讯或交易所官网调取官方公告原文/PDF <!-- /DALTON_CAP -->核实。
 <!-- DALTON_CAP_ELSE -->- **目标公司的历史财务数字只取一手法定底表**（美股 SEC 10-K/10-Q/20-F、港股 HKEX 披露易业绩公告与年报/中报、A 股巨潮资讯法定定期报告与公告附注）：研报、新闻、摘要<!-- DALTON_CAP:researchdata_bridge -->或 `researchdata.finance(route="cn-hk", operation="ask")` 平台财务表<!-- /DALTON_CAP -->里引用的目标公司历史财务数据只能作初筛线索与初值，入表与成稿前美股必须用 `dalton_sec`<!-- DALTON_CAP:researchdata_bridge --> 或 `researchdata.finance(route="sec")`<!-- /DALTON_CAP --> 核对底表，港股与 A 股必须<!-- DALTON_CAP:researchdata_bridge -->用 `researchdata.finance(route="cn-hk", operation="filings", ticker=..., start=..., end=..., limit=...)` 调取官方公告原文/PDF（查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`）<!-- DALTON_CAP_ELSE -->通过 `WebSearch` 查披露易（`site:hkexnews.hk`）、巨潮资讯或交易所官网调取官方公告原文/PDF <!-- /DALTON_CAP -->核实。
-<!-- /DALTON_CAP -->- **拿不到就写"本轮未取得"**：如果某个细分指标底表未披露，直接写"未披露 / 本轮未取得"，**严禁用口径相近但不同的数字顶替**（例如不得用总 GMV 顶替自营 GMV，不得用含税收入顶替不含税收入）。
-<!-- DALTON_CAP:batch4_connectors -->
+<!-- /DALTON_CAP -->- **拿不到就写"本轮未取得"**：如果某个细分指标底表未披露，直接写"未披露 / 本轮未取得"，避免用口径相近但不同的数字顶替（例如总 GMV〔商品交易总额〕与自营 GMV、含税收入与不含税收入须严格区分）。
+
 ---
 
-## 10. 合规口径（全文照录）
+## 10. 合规口径
 
-<!-- DALTON_CAP:guidepoint|alphaengine -->> 专家访谈、管理层交流（包括转入基金 wiki 的材料）以及 Guidepoint 的检索结果，都已经过用户的合规流程，可以使用（2026-10-15 确认，2026-10-18 owner 再次确认范围包括 Guidepoint）。这包括以公司在职员工口吻发言的专家，以及高管小范围交流。照常使用，不要自行以"重大非公开信息"为由排除。
->
-> 引用时写日期和专家身份（写身份，不写姓名），并注明可靠性（已证实、被反驳、互相矛盾）。专家给出的经营数字，标为"单一来源估计"，与公司披露和卖方数据分开写。
->
-> Guidepoint 原文引用不超过 20 个词，并附 `source_attribution`；不得用于 KYC 或合规筛查。
-
-适用范围已定：wiki 里的专家访谈和管理层交流、AlphaEngine 里的专家和调研纪要、Guidepoint 检索结果，一律可用并标专家身份。<!-- DALTON_CAP_ELSE -->> 公开渠道或用户提供的专家访谈、行业会议纪要与管理层交流材料，引用时须写明日期和受访者身份（写身份，不写姓名），并注明可靠性（已证实、被反驳、互相矛盾）。专家给出的经营数字，标为"单一来源估计"，与公司披露和卖方数据分开写。<!-- /DALTON_CAP -->
+专家访谈、管理层交流及合规使用范围、署名与单源标注要求统一见 `dalton-conventions/SKILL.md` §5。
 
 ---
 
@@ -202,7 +196,7 @@
 
 <!-- DALTON_CAP:guidepoint -->- **Guidepoint 专家材料**：单次直接原文引用**不超过 20 个英文词**（或等长中文），且必须附带 `source_attribution`（专家职位/公司身份 + 访谈日期，不写姓名）。
 <!-- /DALTON_CAP -->- **<!-- DALTON_CAP:guidepoint -->其他<!-- /DALTON_CAP -->受版权保护的研报与纪要**：直接原文引用**不超过连续 3 句话**；超出部分必须使用分析性转述并标注来源身份与日期。
-
+<!-- DALTON_CAP:batch4_connectors -->
 ---
 
 <!-- DALTON_CAP:cn_hk -->## 12. 港股与 A 股（`dalton_cnhk`）数据口径与核验纪律
@@ -284,25 +278,6 @@
    - `start`/`end`（`date_from`/`date_to`）按文档发布时间 **`publish_time`** 筛选；**`rank_date`** 是上游入库排序时间（仅精确到秒，**不是会议开始时间**），`sort="newest"` 必须保留上游返回顺序，严禁在本地按 `publish_time` 二次重排。
    - **`source_names` / `sources`** 表示资料发布方（如券商或第三方研究机构名称），而 **`meeting_scope`** 与返回条目中的 **`institution_meeting_flag` / `personal_meeting_flag`** 才表示本机构或个人录制归属，严禁将资料发布方与本机构录制归属混为一谈。<!-- /DALTON_CAP -->
 <!-- DALTON_CAP_ELSE -->
----
-
-## 10. 合规口径（全文照录）
-
-<!-- DALTON_CAP:guidepoint|alphaengine -->> 专家访谈、管理层交流（包括转入基金 wiki 的材料）以及 Guidepoint 的检索结果，都已经过用户的合规流程，可以使用（2026-10-15 确认，2026-10-18 owner 再次确认范围包括 Guidepoint）。这包括以公司在职员工口吻发言的专家，以及高管小范围交流。照常使用，不要自行以"重大非公开信息"为由排除。
->
-> 引用时写日期和专家身份（写身份，不写姓名），并注明可靠性（已证实、被反驳、互相矛盾）。专家给出的经营数字，标为"单一来源估计"，与公司披露和卖方数据分开写。
->
-> Guidepoint 原文引用不超过 20 个词，并附 `source_attribution`；不得用于 KYC 或合规筛查。
-
-适用范围已定：wiki 里的专家访谈和管理层交流、AlphaEngine 里的专家和调研纪要、Guidepoint 检索结果，一律可用并标专家身份。<!-- DALTON_CAP_ELSE -->> 公开渠道或用户提供的专家访谈、行业会议纪要与管理层交流材料，引用时须写明日期和受访者身份（写身份，不写姓名），并注明可靠性（已证实、被反驳、互相矛盾）。专家给出的经营数字，标为"单一来源估计"，与公司披露和卖方数据分开写。<!-- /DALTON_CAP -->
-
----
-
-## 11. 原文引用上限（Verbatim Quote Limits）
-
-<!-- DALTON_CAP:guidepoint -->- **Guidepoint 专家材料**：单次直接原文引用**不超过 20 个英文词**（或等长中文），且必须附带 `source_attribution`（专家职位/公司身份 + 访谈日期，不写姓名）。
-<!-- /DALTON_CAP -->- **<!-- DALTON_CAP:guidepoint -->其他<!-- /DALTON_CAP -->受版权保护的研报与纪要**：直接原文引用**不超过连续 3 句话**；超出部分必须使用分析性转述并标注来源身份与日期。
-
 ---
 
 <!-- DALTON_CAP:researchdata_bridge -->## 12. 港股与 A 股（`cn-hk`）数据口径与核验纪律

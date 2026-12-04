@@ -12,7 +12,7 @@
 | **`THESIS_BROKEN`** | **证伪** | 触发预设的硬性证伪条件（Falsifier / Kill Criteria），核心投资逻辑不复存在。立即启动零基审视并写入复盘教训（`lessons.md`）；动作按下方 stance × verdict 查表。 |
 | **`NEW_THESIS`** | **新论点** | 公司发生重大业务转型、并购重组、新产品周期或管理层更迭，原有框架不再适用，需要新建 Thesis 支柱或 Debate。 |
 
-- **词形硬性规定**：在 JSON（如 `knowledge_append_verdict` 参数）与数据库 `dalton_verdicts`（渲染为 `verdicts.md`）中**一律使用Playbook正式词形**（`NO_CHANGE`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`、`NEW_THESIS`），**严禁使用 `STRENGTHENED`、`WEAKENED`、`BROKEN` 等旧简写**；在给 PM 读的报告正文与笔记中一律只写对应的**中文短标签**（无变化、强化、削弱、证伪、新论点），发给 PM 的个人推送卡片（标题与正文）统一按 `dalton-conventions/SKILL.md` §8 对照表写（维持原看法、原看法增强、原看法削弱、原看法失效、形成新看法），不把英文枚举写进正文。
+- **词形硬性规定**：在 JSON（如 `knowledge_append_verdict` 参数）与数据库 `dalton_verdicts`（渲染为 `verdicts.md`）中**一律使用上述 5 个标准正式词形**（`NO_CHANGE`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`、`NEW_THESIS`）；在给基金经理（PM）读的报告正文与笔记中只写对应的**中文短标签**（无变化、强化、削弱、证伪、新论点），发给 PM 的个人推送卡片（标题与正文）统一按 `dalton-conventions/SKILL.md` §8 对照表书写。
 
 ### 动作映射：按 stance × verdict 查表
 
@@ -35,7 +35,7 @@ verdict（上文五词结论）描述的是论点本身的变化，动作要看 
 每次调用 `knowledge_append_verdict` 或撰写事件点评时，必须完整包含以下五项：
 1. **事件描述与发生日期（Event & Date）**：具体发生了什么客观事件或披露。
 2. **映射的目标节点（Target Pillar / Debate / Driver）**：明确指向知识层中的哪个 Thesis 支柱、哪条核心争议或哪个业务驱动因子（JSON 参数 `affected` 填编号如 `P1`、`D2`、`K1`；报告正文和推送正文用一句话直接写出该支柱、分歧或驱动变量的具体内容，不写编号）。
-3. **五词结论（Verdict）**：JSON 填上述 5 个正式枚举值之一，报告正文写中文短标签（无变化 / 强化 / 削弱 / 证伪 / 新论点），发给 PM 的个人推送卡片统一按 `dalton-conventions/SKILL.md` §8 对照表写（维持原看法 / 原看法增强 / 原看法削弱 / 原看法失效 / 形成新看法）。
+3. **五词结论（Verdict）**：JSON 填上述 5 个正式枚举值之一，报告正文写中文短标签（无变化 / 强化 / 削弱 / 证伪 / 新论点），发给 PM 的个人推送卡片用词见 `dalton-conventions/SKILL.md` §8。
 4. **量化证据与来源（Evidence & Source Attribution）**：实际数字 vs 预期数字（写明公司指引、卖方一致预期或买方 bogey（买方预期门槛）的各自口径与出处）。
 5. **下一项待验证事项与日期（Next Verification & Date）**：为了确认该趋势延续或反转，下一步要看什么具体指标、在什么时间点验证（同步更新至 `agenda.md`）。
 
@@ -66,14 +66,14 @@ verdict（上文五词结论）描述的是论点本身的变化，动作要看 
 - **拒绝噪音与刷存在感**：每日/每周例行扫描时，如果某家公司只有例行公关稿、无新意的卖方重复研报或正常市场随波波动（结论为 `NO_CHANGE` 且无新增高质量证据），**在静默日志中记账即可，不向 PM 推送废话日报**。
 - **推送门槛**：只有当出现改变 Debate 天平的新证据、关键 KPI 触及预警阈值、重要专家/管理层新口径或显著个股 Alpha 异动时，才生成正式简报。
 - **无论是否推送，报告正文必须单独回答“赔率变了没有”**：写明这次事件之后当前价格下的赔率是变好、变差、没变还是尚未评估（缺历史比较基准时），以及原因。正文对照上一版三情景（`Bear`（悲观）/ `Base`（基准）/ `Bull`（乐观））价带与所需胜率。比较依据缺失时，正文写「尚未评估」，不要写成赔率没变。`dalton-stock-move` 与 `dalton-thesis-delta` 的每条 `verdict` 必须把这一判断写进 `payoff_assessment`：比较依据缺失时填 `{"comparable": false, "changed": false, "reason": "none"}`；比过之后赔率没变填 `{"changed": false, "reason": "none"}`，预期收益或所需概率有变化时用 `expected_return_delta`、`required_probability_delta` 写明差额。若仅因股价在原价带内波动产生差额、未触发下列五种情形之一，则 `changed` 仍填 `false`、`reason` 仍填 `"none"`。变了填 `{"changed": true, "reason": "<枚举值>"}`，`reason` 从 `"price_crossed_band"`（我们的三情景假设未改，单纯股价越过上一版三情景或买点价带）、`"scenario_revised"`（我们重算并调整了三情景的 EPS（每股收益）或估值倍数假设）、`"expectations_migrated"`（我们的三情景假设未改，但 Street consensus（卖方一致预期）或买方 bogey（买方预期门槛）明显移动）、`"catalyst_expired"`（支撑催化剂已兑现、落空或过期）、`"protection_failed"`（生存、价值或路径任一下行保护条件失效）中按主因选一个；其他技能暂只在正文回答，不写该字段。
-- **`NO_CHANGE` 但赔率变了，仍要推送（`dalton-stock-move`）**：价格触发异动归因中，若股价越过三情景或买点价带，或三情景假设、市场预期、催化剂、下行保护的变化改变了当前价格下的赔率，即使论点没变（`verdict` 为 `"NO_CHANGE"`、且 `payoff_assessment.changed` 为 `true`），仍必须向 PM 推送：按 `dalton-stock-move` 第 7 步写入推送稿并完成两轮 `check_language`。个人推送卡片的写法与用词遵守 `dalton-conventions/SKILL.md` §8：`## 结论` 首句写明「维持原看法」及具体变化原因（例如「维持原看法。股价涨过基准情景上沿 X 美元，按当前价算的预期回报明显收窄。」；不新增原文没有的操作或仓位建议，通知卡片标题由系统按原因自动生成）。
+- **`NO_CHANGE` 但赔率变了，仍要推送（`dalton-stock-move`）**：价格触发异动归因中，若股价越过三情景或买点价带，或三情景假设、市场预期、催化剂、下行保护的变化改变了当前价格下的赔率，即使论点没变（`verdict` 为 `"NO_CHANGE"`、且 `payoff_assessment.changed` 为 `true`），仍必须向 PM 推送：按 `dalton-stock-move` 与 `dalton-conventions/SKILL.md` §8 写入推送稿、完成两轮语言审查并按个人推送卡片对照表措辞（通知卡片标题由系统按原因自动生成）。
 - **禁止为了触发推送而改写五词结论**：`verdict` 只按论点本身的实际变化填写（见 §1 的动作表），赔率变化只写进 `payoff_assessment`。把 `"NO_CHANGE"` 改写成 `"THESIS_STRENGTHENED"` 等论点变化枚举来换取推送，属于造假，一律禁止。
 
 ---
 
 ## 6. 股价异动归因流程（先量化 Beta/Alpha，再按四步查因）
 
-当覆盖标的出现显著单日或周度异动（如单日涨跌超 ±3% 或显著偏离同组）时，严格按以下两步执行（参考 `stock-move-analyzer` 纪律）：
+当覆盖标的出现显著单日或周度异动（如单日涨跌达到 ±4% 默认触发阈值，或显著偏离同组）时，按以下两步执行（详见 `dalton-stock-move` 技能）：
 
 ### 第一步：先量化，剥离板块 Beta 与个股 Alpha
 - 读取 `coverage.yaml` 中该标的所属的同组公司（`peers`）与板块 ETF（`etfs`），用 `yfinance` 拉取同一时间窗口的涨跌幅。
@@ -83,7 +83,7 @@ verdict（上文五词结论）描述的是论点本身的变化，动作要看 
 - 先定性：**这是全行业共同的板块 Beta（如宏观利率、行业政策、同业龙头财报带动），还是本公司独有的个股 Alpha？**
 
 ### 第二步：按四级顺序排查原因（严禁倒序把股吧传闻当主因）
-1. **监管 Filing 与公司官方公告**：先查 `sec`（8-K、Form 4 内部人减持、13D/G）或交易所公告、公司 IR 新闻稿、高管公开出席行业会议表态。
+1. **监管 Filing 与公司官方公告**：先查 `dalton_sec`（8-K、Form 4 内部人减持、13D/G）或交易所公告、公司 IR 新闻稿、高管公开出席行业会议表态。
 2. **权威财经新闻与同业/上下游联动**：查主流财经通讯社、上下游大客户/供应商最新财报或指引、监管/关税/反垄断动态。
-3. **卖方研报与<!-- DALTON_CAP:sales_notes -->买方销售笔记<!-- DALTON_CAP_ELSE -->机构评论<!-- /DALTON_CAP -->**：<!-- DALTON_CAP:alphaengine|sales_notes|tmtb -->查<!-- DALTON_CAP:alphaengine --> `alphaengine`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->、`dalton_sales_notes`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->、`dalton_tmtb`<!-- /DALTON_CAP -->，核实<!-- DALTON_CAP_ELSE -->通过 `WebSearch` 查主流券商研报摘要与公开机构评论，核实<!-- /DALTON_CAP -->是否有大行升降级（Upgrade/Downgrade）、目标价调整、渠道调研（Channel Check）或专家会纪要流出。
+3. **卖方研报与<!-- DALTON_CAP:sales_notes -->买方销售笔记<!-- DALTON_CAP_ELSE -->机构评论<!-- /DALTON_CAP -->**：按 `dalton-stock-move` 技能的取数步骤检索上述材料，核实是否有大行升降级（Upgrade/Downgrade）、目标价调整、渠道调研（Channel Check）或专家会纪要流出。
 4. **社媒与社区讨论（最后辅助）**：最后才查看市场传闻，且必须在报告中明确标为"市场传闻 / 未经证实"，不得与前三级硬证据混为一谈。
