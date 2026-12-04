@@ -930,7 +930,11 @@ class ChatAntigravity(BaseChatModel):
             target_model=self.model,
         )
 
-        inner: dict[str, Any] = {"contents": contents}
+        request_id = _build_request_id()
+        inner: dict[str, Any] = {
+            "contents": contents,
+            "labels": {"request_id": f"{request_id.split('/')[3]}-0"},
+        }
         if system_instruction:
             inner["systemInstruction"] = system_instruction
         if stop:
@@ -956,7 +960,7 @@ class ChatAntigravity(BaseChatModel):
         return _sanitize_json_non_finite(
             {
                 "project": self.project,
-                "requestId": _build_request_id(),
+                "requestId": request_id,
                 "model": self.model,
                 "userAgent": ANTIGRAVITY_BODY_USER_AGENT,
                 "requestType": "agent",
