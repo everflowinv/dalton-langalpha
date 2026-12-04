@@ -1,7 +1,7 @@
 """Native Google Antigravity chat model (subscription OAuth).
 
 Speaks the Code Assist ``v1internal`` envelope protocol the official `agy`
-CLI uses, reverse-engineered from CLI 1.4.2 traffic:
+CLI uses, aligned with observed CLI 1.5.24 traffic:
 
 - ``POST {base_url}/v1internal:streamGenerateContent?alt=sse``
 - Bearer auth with the Google OAuth access token; a User-Agent naming the
@@ -33,6 +33,7 @@ import math
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any, AsyncIterator, Iterator, Optional, Sequence
 
 import httpx
@@ -60,12 +61,34 @@ logger = logging.getLogger(__name__)
 # call 403s "no valid license"; with it the same call succeeds). Keep the
 # aidev_client token and cl= build number — they are what production checks.
 ANTIGRAVITY_USER_AGENT = (
-    "antigravity/cli/1.4.2 (aidev_client; os_type=darwin; arch=arm64; "
-    "cl=1001591392; auth_method=consumer)"
+    "antigravity/cli/1.5.24 (aidev_client; os_type=darwin; arch=arm64; "
+    "cl=1035940972; auth_method=consumer)"
 )
 ANTIGRAVITY_BODY_USER_AGENT = "antigravity"
+ANTIGRAVITY_TRAJECTORY_SOURCE = "CORTEX_TRAJECTORY_SOURCE_CLI"
 ANTIGRAVITY_DEFAULT_BASE_URL = "https://daily-cloudcode-pa.googleapis.com"
 ANTIGRAVITY_DEFAULT_PROJECT = "aicode-consumers"
+
+_MODEL_ENUMS_PATH = Path(__file__).resolve().with_name("model_enums.json")
+
+
+def _load_model_enums(path: Path = _MODEL_ENUMS_PATH) -> dict[str, str]:
+    """Load exact model-id -> model_enum mappings observed in official CLI captures."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("[antigravity] Failed to load %s: %s", path.name, exc)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k).strip(): str(v).strip()
+        for k, v in raw.items()
+        if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+    }
+
+
+_ANTIGRAVITY_MODEL_ENUMS: dict[str, str] = _load_model_enums()
 
 _EFFORT_SUFFIXES = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
 
@@ -328,6 +351,53 @@ def _derive_thinking_level(model: str) -> Optional[str]:
 
 def _build_request_id() -> str:
     return f"agent/{uuid.uuid4()}/{int(time.time() * 1000)}/{uuid.uuid4()}/1"
+
+
+def _model_usage_labels(model: Any) -> dict[str, str]:
+    """Derive current-model-only ``used_*`` labels without inspecting history."""
+    if not isinstance(model, str):
+        return {}
+    norm = model.strip().lower()
+    if not norm:
+        return {}
+    is_gemini = "gemini" in norm
+    is_claude = "claude" in norm or "anthropic" in norm
+    is_gpt = "gpt" in norm or "openai" in norm
+    if sum((is_gemini, is_claude, is_gpt)) != 1:
+        return {}
+    if is_claude:
+        return {
+            "used_claude": "true",
+            "used_claude_conservative": "true",
+            "used_non_gemini_model": "true",
+        }
+    if is_gemini:
+        return {
+            "used_claude": "false",
+            "used_claude_conservative": "false",
+            "used_non_gemini_model": "false",
+        }
+    return {
+        "used_claude": "false",
+        "used_claude_conservative": "false",
+        "used_non_gemini_model": "true",
+    }
+
+
+def _build_request_labels(model: str, request_id: str) -> dict[str, str]:
+    """Build grounded per-call ``request.labels`` with no cross-turn state."""
+    call_uuid = request_id.split("/")[3]
+    labels: dict[str, str] = {
+        "request_id": f"{call_uuid}-0",
+        "trajectory_id": call_uuid,
+        "trajectory_source": ANTIGRAVITY_TRAJECTORY_SOURCE,
+    }
+    normalized_model = (model or "").strip()
+    model_enum = _ANTIGRAVITY_MODEL_ENUMS.get(normalized_model)
+    if model_enum is not None:
+        labels["model_enum"] = model_enum
+    labels.update(_model_usage_labels(normalized_model))
+    return labels
 
 
 def _content_blocks(message: BaseMessage) -> list[Any]:
@@ -681,7 +751,7 @@ def _messages_to_gemini(
             contents.append({"role": role, "parts": parts})
 
     _flush_tool_batch()
-    system_instruction = {"parts": system_parts} if system_parts else None
+    system_instruction = {"role": "user", "parts": system_parts} if system_parts else None
     return system_instruction, contents
 
 
@@ -832,6 +902,63 @@ def _sanitize_gemini_schema(
     return out
 
 
+_GEMINI_SCHEMA_TYPE_MAP: dict[str, str] = {
+    "string": "STRING",
+    "number": "NUMBER",
+    "integer": "INTEGER",
+    "boolean": "BOOLEAN",
+    "array": "ARRAY",
+    "object": "OBJECT",
+}
+
+
+def _uppercase_gemini_schema_types(schema: Any) -> Any:
+    """Convert Gemini Schema ``type`` keyword values to uppercase protobuf enums.
+
+    Recurses only through schema-valued structural keywords (``properties``
+    values, ``items``, ``anyOf``/``oneOf``/``allOf``, and dict
+    ``additionalProperties``) so property names, ``enum`` values, ``required``
+    entries, and arbitrary strings remain untouched.
+    """
+    if not isinstance(schema, dict):
+        return schema
+
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key == "type":
+            if isinstance(value, str):
+                mapped = _GEMINI_SCHEMA_TYPE_MAP.get(value.strip().lower())
+                out[key] = mapped if mapped is not None else value
+            elif isinstance(value, list):
+                out[key] = [
+                    _GEMINI_SCHEMA_TYPE_MAP.get(item.strip().lower(), item)
+                    if isinstance(item, str)
+                    else item
+                    for item in value
+                ]
+            else:
+                out[key] = value
+        elif key == "properties" and isinstance(value, dict):
+            out[key] = {
+                prop_name: _uppercase_gemini_schema_types(prop_schema)
+                for prop_name, prop_schema in value.items()
+            }
+        elif key == "items":
+            if isinstance(value, dict):
+                out[key] = _uppercase_gemini_schema_types(value)
+            elif isinstance(value, list):
+                out[key] = [_uppercase_gemini_schema_types(item) for item in value]
+            else:
+                out[key] = value
+        elif key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+            out[key] = [_uppercase_gemini_schema_types(branch) for branch in value]
+        elif key == "additionalProperties" and isinstance(value, dict):
+            out[key] = _uppercase_gemini_schema_types(value)
+        else:
+            out[key] = value
+    return out
+
+
 def _openai_tool_to_declaration(tool: dict) -> dict | None:
     """OpenAI-format tool → Gemini functionDeclaration."""
     function = tool.get("function", tool)
@@ -851,7 +978,9 @@ def _openai_tool_to_declaration(tool: dict) -> dict | None:
                 parameters = deref
         except Exception as exc:
             logger.debug("[antigravity] dereference_refs failed for tool %s: %s", name, exc)
-        declaration["parameters"] = _sanitize_gemini_schema(parameters, is_property=False)
+        declaration["parameters"] = _uppercase_gemini_schema_types(
+            _sanitize_gemini_schema(parameters, is_property=False)
+        )
     return declaration
 
 
@@ -933,7 +1062,7 @@ class ChatAntigravity(BaseChatModel):
         request_id = _build_request_id()
         inner: dict[str, Any] = {
             "contents": contents,
-            "labels": {"request_id": f"{request_id.split('/')[3]}-0"},
+            "labels": _build_request_labels(self.model, request_id),
         }
         if system_instruction:
             inner["systemInstruction"] = system_instruction
@@ -953,7 +1082,19 @@ class ChatAntigravity(BaseChatModel):
             }
         inner["generationConfig"] = generation_config
         if self.tools:
-            inner["tools"] = [{"functionDeclarations": self.tools}]
+            inner["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            **decl,
+                            "parameters": _uppercase_gemini_schema_types(decl["parameters"]),
+                        }
+                        if isinstance(decl, dict) and isinstance(decl.get("parameters"), dict)
+                        else decl
+                        for decl in self.tools
+                    ]
+                }
+            ]
         inner["sessionId"] = str(uuid.uuid4().int & ((1 << 63) - 1))
 
         # DALTON-HOOK(antigravity-json-nan): ensure the entire envelope is strict-JSON compliant before httpx serializes it
@@ -969,12 +1110,34 @@ class ChatAntigravity(BaseChatModel):
         )
 
     def _request_headers(self) -> dict[str, str]:
-        return {
-            **self.default_headers,
-            "Authorization": f"Bearer {self._api_key_value()}",
-            "Content-Type": "application/json",
-            "User-Agent": self.user_agent,
-        }
+        headers: dict[str, str] = {}
+        managed = {"authorization", "content-type", "user-agent"}
+        has_accept_encoding = False
+        for key, value in self.default_headers.items():
+            lower = key.lower()
+            if lower in managed:
+                continue
+            if lower == "accept-encoding":
+                has_accept_encoding = True
+            headers[key] = value
+        if not has_accept_encoding:
+            headers["Accept-Encoding"] = "gzip"
+        headers["Authorization"] = f"Bearer {self._api_key_value()}"
+        headers["Content-Type"] = "application/json"
+        headers["User-Agent"] = self.user_agent
+        return headers
+
+    def _make_http_client(self) -> httpx.Client:
+        """Create a sync httpx client without httpx default Accept/Connection headers."""
+        client = httpx.Client(timeout=self.timeout)
+        client.headers.clear()
+        return client
+
+    def _make_async_http_client(self) -> httpx.AsyncClient:
+        """Create an async httpx client without httpx default Accept/Connection headers."""
+        client = httpx.AsyncClient(timeout=self.timeout)
+        client.headers.clear()
+        return client
 
     def _endpoint(self) -> str:
         return f"{self.base_url.rstrip('/')}/v1internal:streamGenerateContent?alt=sse"
@@ -1018,7 +1181,7 @@ class ChatAntigravity(BaseChatModel):
         self, payload: dict
     ) -> AsyncIterator[dict]:
         """Yield parsed SSE envelopes from the stream."""
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with self._make_async_http_client() as client:
             async with client.stream(
                 "POST", self._endpoint(), json=payload, headers=self._request_headers()
             ) as response:
@@ -1037,7 +1200,7 @@ class ChatAntigravity(BaseChatModel):
                         logger.warning("[antigravity] Dropping malformed SSE frame")
 
     def _stream_raw(self, payload: dict) -> Iterator[dict]:
-        with httpx.Client(timeout=self.timeout) as client:
+        with self._make_http_client() as client:
             with client.stream(
                 "POST", self._endpoint(), json=payload, headers=self._request_headers()
             ) as response:
