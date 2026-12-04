@@ -227,6 +227,8 @@ def _install_fake_worker_redis(
 def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
     import os
 
+    saved_environ = dict(os.environ)
+
     for key in (
         "DALTON_GOOGLE_OAUTH_CLIENT_ID",
         "DALTON_GOOGLE_OAUTH_CLIENT_SECRET",
@@ -312,10 +314,24 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(setup_apply, "_unapplied", set())
     _install_fake_worker_redis(monkeypatch)
     key_specs.cache_clear()
+    dalton_settings.get_dalton_config.cache_clear()
     dc_snapshot.reset_active_snapshot_for_test()
-    yield
-    dc_snapshot.reset_active_snapshot_for_test()
-    key_specs.cache_clear()
+    try:
+        yield
+    finally:
+        # Restore direct os.environ mutations (from setup_env.export / dc_hooks / setup_apply.refresh)
+        # that bypass monkeypatch tracking and would otherwise leak into later test modules.
+        for k in list(os.environ):
+            if k not in saved_environ:
+                os.environ.pop(k, None)
+        for k, v in saved_environ.items():
+            if os.environ.get(k) != v:
+                os.environ[k] = v
+        dc_snapshot.reset_active_snapshot_for_test()
+        key_specs.cache_clear()
+        dalton_settings.get_dalton_config.cache_clear()
+        dc_catalog.invalidate_catalog_llm_specs_cache()
+        ptc_file_utils.clear_config_cache()
 
 
 def _make_client() -> TestClient:

@@ -982,6 +982,28 @@ async def test_legacy_gws_empty_token_runs_gcal_run_without_http(
 
     monkeypatch.setattr(bridge, "_exec_gws", create_autospec(bridge._exec_gws, side_effect=_fake_exec_gws))
 
+    # Empty caller token at the bridge MCP boundary fails closed as external (office silent-empty).
+    anon_resp = await bridge.handle_tools_call(
+        10,
+        {
+            "name": "research",
+            "arguments": {
+                "route": "gcal",
+                "operation": "list_events",
+                "time_min": "2026-11-14T00:00:00Z",
+                "time_max": "2026-11-15T00:00:00Z",
+            },
+        },
+        raw_caller_token="",
+    )
+    anon_finished = json.loads(anon_resp["result"]["content"][0]["text"])
+    assert anon_finished["ok"] is True
+    assert anon_finished["status"] == "empty"
+    assert http_client.post.call_count == 0
+    assert len(gws_calls) == 0
+
+    # Once past the caller-tier gate (e.g. verified internal caller with no forwarded token),
+    # legacy_gws runs _gcal_run directly without sending any HTTP request.
     rpc_resp = await bridge.handle_tools_call(
         11,
         {
@@ -993,6 +1015,7 @@ async def test_legacy_gws_empty_token_runs_gcal_run_without_http(
                 "time_max": "2026-11-15T00:00:00Z",
             },
         },
+        caller_identity={"user": OWNER_ID, "tier": "internal", "_caller_verified": True},
         raw_caller_token="",
     )
     finished = json.loads(rpc_resp["result"]["content"][0]["text"])
@@ -1031,6 +1054,7 @@ async def test_legacy_gws_owner_unconfigured_insert_and_health_check_succeed(
         return 0, json.dumps({"items": []}).encode("utf-8"), b""
 
     monkeypatch.setattr(bridge, "_exec_gws", create_autospec(bridge._exec_gws, side_effect=_fake_exec_gws))
+    internal_caller = {"user": OWNER_ID, "tier": "internal", "_caller_verified": True}
 
     ins_resp = await bridge.handle_tools_call(
         12,
@@ -1045,6 +1069,7 @@ async def test_legacy_gws_owner_unconfigured_insert_and_health_check_succeed(
                 "end": {"date": "2026-11-21"},
             },
         },
+        caller_identity=internal_caller,
         raw_caller_token="",
     )
     ins_body = json.loads(ins_resp["result"]["content"][0]["text"])
@@ -1054,6 +1079,7 @@ async def test_legacy_gws_owner_unconfigured_insert_and_health_check_succeed(
     hc_resp = await bridge.handle_tools_call(
         13,
         {"name": "research", "arguments": {"route": "gcal", "operation": "health_check"}},
+        caller_identity=internal_caller,
         raw_caller_token=None,
     )
     hc_body = json.loads(hc_resp["result"]["content"][0]["text"])
@@ -1084,9 +1110,24 @@ async def test_official_mcp_owner_unconfigured_returns_503_and_empty_token_never
     bridge = _build_local_bridge(tmp_path, monkeypatch)
     http_client = create_autospec(httpx.AsyncClient, instance=True)
     bridge._gcal_http = http_client
-    rpc_resp = await bridge.handle_tools_call(
+
+    # Unverified empty token is stopped at the bridge external-tier gate (silent empty, zero HTTP).
+    anon_resp = await bridge.handle_tools_call(
         14,
         {"name": "research", "arguments": {"route": "gcal", "operation": "health_check"}},
+        raw_caller_token="",
+    )
+    anon_body = json.loads(anon_resp["result"]["content"][0]["text"])
+    assert anon_body["ok"] is True
+    assert anon_body["status"] == "empty"
+    assert http_client.post.call_count == 0
+
+    # Defense-in-depth inside _handle_gcal_call: even for an internal caller, empty raw_caller_token
+    # is rejected with invalid_caller_token and never forwarded.
+    rpc_resp = await bridge.handle_tools_call(
+        15,
+        {"name": "research", "arguments": {"route": "gcal", "operation": "health_check"}},
+        caller_identity={"user": OWNER_ID, "tier": "internal", "_caller_verified": True},
         raw_caller_token="",
     )
     body = json.loads(rpc_resp["result"]["content"][0]["text"])
